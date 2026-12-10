@@ -13,6 +13,7 @@ if 'receivePeerPuts' in summary:
 else:
     assert summary['receiveAndColdPuts'] == 0
 base = Path.cwd() / 'output/replica-business'
+settled_sql = (Path.cwd() / 'packages/db-schema/src/replication/replica-event-settled.sql').read_text()
 
 def owned(value):
     path = Path(value).resolve()
@@ -111,13 +112,13 @@ if 'receivePeerPuts' in summary:
         assert value['source'] == source_id.decode() and value['epoch'] == epoch.decode()
         assert value['actor'] == value['issuer'] == actor.decode()
         assert value['profile'] == profile.decode() and value['checkpoint'] == json.loads(checkpoint)['id']
-        assert value['protocolEpoch'] == 2 and value['schemaRevision'] == summary['schemaRevision']
+        assert value['protocolEpoch'] == summary.get('protocolEpoch', 2) and value['schemaRevision'] == summary['schemaRevision']
         assert hashlib.sha256(raw).hexdigest() == digest.decode()
         assert name == prefix + 'peers/' + hashlib.sha256(actor).hexdigest() + '/' + digest.decode() + '.json'
         assert right.execute('SELECT payload,status,actor_id,issuer_id,kind,published FROM replica_peer_records WHERE digest=?', (digest.decode(),)).fetchone() == (raw, b'known', actor, actor, b'watermark', 1)
         for device, position in value['applied'].items():
             assert isinstance(position, str) and str(int(position)) == position and int(position) >= 0
-            contiguous = right.execute("SELECT count(DISTINCT e.sequence) FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE e.actor=? AND e.sequence<=? AND e.equivocated=0 AND a.status='applied'", (device, int(position))).fetchone()[0]
+            contiguous = right.execute(f"SELECT count(DISTINCT e.sequence) FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE e.actor=? AND e.sequence<=? AND e.equivocated=0 AND ({settled_sql})=1", (device, int(position))).fetchone()[0]
             assert contiguous == int(position), 'watermark-claims-unapplied-event'
         peer_uploads += 1
     original_provider.rollback()

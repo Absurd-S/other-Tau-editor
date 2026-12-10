@@ -1,3 +1,4 @@
+import { replicaJoinRollupEpochs } from "@tau/database-replication/rollup-join";
 import { ReplicaHistoryGcEndpoint } from "@tau/database-replication/main/history-gc-endpoint";
 import {
   observeMobileReplicaFileSnapshot,
@@ -6,6 +7,7 @@ import {
 import {
   createMobileChangesetSpools,
   commitMobileBootstrapChanges,
+  openMobileJoinPages,
 } from "../replica-changeset-transfer";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
@@ -16,7 +18,10 @@ import type { LogicalRow } from "@tau/db-schema/replication";
 import { createMobileReplicaEndpoint } from "../replica-endpoint";
 import { createMobileCapturePlanner } from "../replica-capture";
 import { prepareCaptureRegistration } from "@tau/database-replication/capture-registration";
-import { readReplicaJoinSource } from "@tau/database-replication/rollup-join";
+import {
+  cachedReplicaJoinRead,
+  readReplicaJoinSource,
+} from "@tau/database-replication/rollup-join";
 import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
 import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
 import type { ReplicaBootstrapObservation } from "@tau/database-replication/bootstrap";
@@ -127,6 +132,12 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
             }
           : { previousProfiles: options.previousProfiles }),
         ...mainReplicaStoreOptions(options.policies, { content: mobileContentReplicaProjection }),
+        ...(options.protocolEpoch !== undefined
+          ? {
+              protocolEpoch: options.protocolEpoch,
+              compatibleReadEpochs: options.compatibleReadEpochs,
+            }
+          : {}),
       },
     };
     const planningRuntime = await WasmReplicaRuntime.create({
@@ -135,6 +146,13 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
     });
     if (options.bootstrap === "create" || options.bootstrap === "join") {
       const changes = await createMobileChangesetSpools(scope);
+      const cache =
+        options.bootstrap === "join"
+          ? await openMobileJoinPages(scope).catch(() => undefined)
+          : undefined;
+      const fetchJoinObject = (name: string) =>
+        boundary<Uint8Array | undefined>(id => ({ type: "checkpoint", id, name }));
+      const verifyJoin = () => boundary<void>(id => ({ type: "joinSchema", id }));
       try {
         await prepareReplicaBootstrap(
           { ...capturedOptions, configuration: scope.configuration },
@@ -150,7 +168,11 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
               ),
             changes: {
               create: changes.create,
-              commit: input => commitMobileBootstrapChanges(scope, input, transport),
+              commit: async input => {
+                if (input.join && (capturedOptions.storeOptions.protocolEpoch ?? 0) >= 2)
+                  await verifyJoin();
+                return commitMobileBootstrapChanges(scope, input, transport);
+              },
             },
             ...(options.bootstrap === "create"
               ? {
@@ -165,28 +187,26 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
                   checkpoint: (profile: import("@tau/db-schema/replication").ReplicationProfile) =>
                     readReplicaJoinSource(
                       {
-                        get: name =>
-                          boundary<Uint8Array | undefined>(id => ({
-                            type: "checkpoint",
-                            id,
-                            name,
-                          })),
+                        get: cache
+                          ? cachedReplicaJoinRead(fetchJoinObject, cache)
+                          : fetchJoinObject,
                         async list(prefix, after) {
-                          const protocolEpoch = capturedOptions.storeOptions.protocolEpoch;
-                          if (
-                            protocolEpoch === undefined ||
-                            protocolEpoch < 2 ||
-                            after ||
-                            prefix !==
+                          const protocolEpoch = replicaJoinRollupEpochs(
+                            capturedOptions.storeOptions.protocolEpoch,
+                            capturedOptions.storeOptions.compatibleReadEpochs
+                          ).find(
+                            protocolEpoch =>
+                              prefix ===
                               `${replicaRollupObjectRoot({ source: scope.configuration.sourceId, epoch: scope.configuration.epoch, protocolEpoch })}manifests/`
-                          )
+                          );
+                          if (protocolEpoch === undefined)
                             throw new Error("REPLICA_REQUEST_INVALID: 滚动列举越出候选范围");
-                          return {
-                            names: await boundary<readonly string[]>(id => ({
-                              type: "rollups",
-                              id,
-                            })),
-                          };
+                          return boundary<{ names: readonly string[]; next?: string }>(id => ({
+                            type: "rollups",
+                            protocolEpoch,
+                            id,
+                            after,
+                          }));
                         },
                       },
                       profileAnchor ?? {
@@ -197,7 +217,9 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
                       },
                       profile,
                       options.schemaRevision,
-                      capturedOptions.storeOptions.protocolEpoch
+                      capturedOptions.storeOptions.protocolEpoch,
+                      verifyJoin,
+                      capturedOptions.storeOptions.compatibleReadEpochs
                     ),
                 }
               : {}),
@@ -219,6 +241,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
               }),
           }
         );
+        await cache?.clear().catch(() => undefined);
       } finally {
         await changes.close();
       }
@@ -290,7 +313,9 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       diagnostics?.setRound(request.input);
       return;
     case "receive":
-      return value.receive(request.input);
+      return value.receive(request.input.bytes, request.input.sourceProtocolEpoch);
+    case "legacyFieldFrameEpoch":
+      return value.legacyFieldFrameEpoch(request.input);
     case "retryIncompatibleInputs":
       return value.retryIncompatibleInputs();
     case "reconcile":
@@ -315,6 +340,10 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.frames();
     case "schemaHistory":
       return value.schemaHistory();
+    case "readFieldObject":
+      return value.readFieldObject(request.input.kind, request.input.hash);
+    case "writeFieldObject":
+      return value.writeFieldObject(request.input.kind, request.input.hash, request.input.bytes);
     case "schemaMaterial":
       return value.schemaMaterial();
     case "acceptSchema":

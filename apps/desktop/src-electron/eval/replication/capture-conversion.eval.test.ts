@@ -3,9 +3,9 @@ import { decodeStoredKey } from "@tau/database-replication/stored-values";
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
 import Database from "better-sqlite3";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { canonicalJson, type TablePolicy } from "@tau/db-schema/replication";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -21,6 +21,12 @@ import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
+import { tmpdir } from "node:os";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { standaloneImage } from "@tau/database-replication/physical";
+import { createReplicaChangesetFile } from "../../main/modules/database-replication/changeset-file";
+import { createMobileReplicaEndpoint } from "../../../../mobile/src/services/replica-endpoint";
+import { transferMobileReplicaChanges } from "../../../../mobile/src/services/replica-changeset-transfer";
 import { nativeResourcePort, nativeCaptureTail } from "./native-resource-port";
 
 it.runIf(process.env.TAU_CAPTURE_LEGACY_METADATA === "1")(
@@ -615,4 +621,456 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
     }
   },
   240000
+);
+
+it.runIf(process.env.TAU_CAPTURE_PAGED_REGRESSION === "1").each([
+  { count: 8193, kind: "paged" },
+  { count: 1, kind: "small-event" },
+  { count: 1, kind: "over-wire-limit" },
+])(
+  "离线积压和超出软预算的单份本机事务均可按序确认 ($kind, $count 批)",
+  async ({ count, kind }) => {
+    const business = kind !== "paged";
+    const large = business ? "x".repeat(16 * 1024 * 1024) : "";
+    const original = kind === "small-event" ? large : "even";
+    const value = kind === "over-wire-limit" ? large : "odd";
+    const source = new ReplicaDriver();
+    const db = source.db;
+    db.exec(
+      "CREATE TABLE capture_fact(id TEXT PRIMARY KEY NOT NULL, v TEXT);CREATE TABLE capture_private(id INTEGER PRIMARY KEY, v TEXT);INSERT INTO capture_private VALUES(1,'even')"
+    );
+    if (business) db.prepare("INSERT INTO capture_fact VALUES('fact',?)").run(original);
+    const policies: Record<string, TablePolicy> = Object.fromEntries(
+      readReplicationCatalog(db).map(table => [table.name, { scope: "local" }])
+    );
+    policies.capture_fact = {};
+    const baseline = await ReplicaStore.open(source, { ...namespace, actor }, policies);
+    const configuration = {
+      sourceId: namespace.source,
+      generation: "generation",
+      epoch: namespace.epoch,
+      actor,
+      profileHash: baseline.profile.hash,
+      tables: ["capture_fact", "capture_private"],
+    };
+    baseline.close({ keepDatabase: true });
+    const material = JSON.stringify(configuration);
+    db.prepare(
+      "INSERT INTO replica_capture_state VALUES('main',?,(SELECT schema_version FROM pragma_schema_version))"
+    ).run(material);
+    const updateValue = db.prepare(
+      business
+        ? "UPDATE capture_fact SET v=? WHERE id='fact'"
+        : "UPDATE capture_private SET v=? WHERE id=1"
+    );
+    function update(next: string) {
+      source.start([business ? "capture_fact" : "capture_private"]);
+      updateValue.run(next);
+      const bytes = source.take();
+      source.stop();
+      return bytes;
+    }
+    const ascending = update(value),
+      descending = update(original);
+    updateValue.run(value);
+    if (business) expect(ascending.length).toBeGreaterThan(16 * 1024 * 1024);
+    const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+    const parts = [descending, ascending].map(bytes => {
+      const chunks = [];
+      for (let offset = 0; offset < bytes.length; offset += 524288) {
+        const chunk = bytes.subarray(offset, offset + 524288);
+        chunks.push({ bytes: chunk, hash: digest(chunk) });
+      }
+      return { bytes, hash: digest(bytes), chunks };
+    });
+    db.transaction(() => {
+      const header = db.prepare("INSERT INTO replica_capture_batches VALUES(?,?,?,?,?,?)");
+      const part = db.prepare("INSERT INTO replica_capture_parts VALUES(?,?,?,?)");
+      for (let id = 1; id <= count; id++) {
+        const batch = parts[id % 2]!;
+        header.run(id, String(id), material, batch.bytes.length, batch.chunks.length, batch.hash);
+        batch.chunks.forEach((chunk, index) => part.run(id, index, chunk.bytes, chunk.hash));
+      }
+    })();
+    let confirmed = 0;
+    const access: CapturedSourceAccess = {
+      observe: async () => ({ stamp: String(confirmed), pending: confirmed < count }),
+      snapshot: async () => ({ stamp: String(confirmed), image: db.serialize() }),
+      tail: async () => ({ status: "snapshot-required" }),
+      inverse: async receipt => parts[(Number(receipt.id) + 1) % 2]!.bytes,
+      commit: async ({ expected, receipts, bytes }) => {
+        if (bytes.length) db.transaction(() => source.applyCaptured(bytes))();
+        expect(expected).toBe(String(confirmed));
+        for (const receipt of receipts) {
+          confirmed++;
+          expect(receipt).toEqual({
+            id: String(confirmed),
+            transactionId: String(confirmed),
+            payloadHash: parts[confirmed % 2]!.hash,
+          });
+        }
+        return String(confirmed);
+      },
+      check() {},
+    };
+    const planner = new CapturedSourcePlanner(access, {
+      configuration,
+      policies,
+      maxBatches: 256,
+      createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
+    });
+    try {
+      if (kind === "over-wire-limit") {
+        await expect(planner.convert()).rejects.toThrow("复制包超出接纳预算");
+        expect(confirmed).toBe(0);
+        expect(
+          db.prepare("SELECT payload_hash FROM replica_capture_batches").pluck().all()
+        ).toEqual([parts[1]!.hash]);
+        expect(db.prepare("SELECT length(v) FROM capture_fact").pluck().get()).toBe(
+          BigInt(value.length)
+        );
+        return;
+      }
+      while (confirmed < count) {
+        expect(await planner.convert()).toMatchObject({
+          status: "committed",
+          eventCount: business ? 1 : 0,
+          pending: confirmed < count,
+        });
+      }
+      if (business) {
+        const bytes = db.prepare("SELECT payload FROM replica_events").pluck().get() as Buffer;
+        expect(bytes.byteLength).toBeLessThan(16 * 1024 * 1024);
+        expect(JSON.parse(bytes.toString()).mutations).toMatchObject([
+          { kind: "update", fields: { v: { values: [{ kind: "text", value: "odd" }] } } },
+        ]);
+        expect(db.prepare("SELECT event_id FROM replica_outbox").pluck().all()).toEqual([
+          actor + "#1",
+        ]);
+      }
+      expect(confirmed).toBe(count);
+      expect(planner.diagnostics.snapshots).toBe(1);
+    } finally {
+      await planner.close();
+      source.close();
+    }
+  },
+  1200000
+);
+
+it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
+  "旧离线原事务经 WASM 锁外规划和 Rust 分片 CAS 成为小帧，桌面接收原业务字节",
+  async () => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-epoch3-capture-"));
+    const file = join(directory, "main.db");
+    const source = new ReplicaDriver({}, file),
+      db = source.db;
+    const setup =
+      schema +
+      ";CREATE TABLE large_fact(id TEXT PRIMARY KEY NOT NULL,body BLOB NOT NULL);INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)";
+    db.exec(setup + ";INSERT INTO large_fact VALUES('item',x'00')");
+    const policies: Record<string, TablePolicy> = Object.fromEntries(
+      readReplicationCatalog(db).map(table => [table.name, { scope: "local" }])
+    );
+    policies.large_fact = {};
+    const original = await ReplicaStore.open(
+      source,
+      { ...namespace, actor },
+      policies,
+      undefined,
+      undefined,
+      {},
+      { protocolEpoch: 2 }
+    );
+    const checkpoint = original.checkpoint();
+    original.write(() => db.exec("UPDATE large_fact SET body=x'7F'"));
+    const legacy = db
+      .prepare("SELECT payload FROM replica_events WHERE id=?")
+      .pluck()
+      .get(actor + "#1") as Buffer;
+    const configuration = {
+      sourceId: namespace.source,
+      generation: "generation",
+      epoch: namespace.epoch,
+      actor,
+      profileHash: original.profile.hash,
+      tables: ["large_fact"],
+    };
+    original.close({ keepDatabase: true });
+    db.exec("DROP TABLE replica_field_objects");
+    db.prepare(
+      "INSERT INTO replica_capture_state VALUES('main',?,(SELECT schema_version FROM pragma_schema_version))"
+    ).run(JSON.stringify(configuration));
+    const scope = { database: "library", configuration };
+    const port = nativeResourcePort(directory, join(directory, "native.log"), {
+      test: "database::capture::tests::native_capture_ports",
+      environment: { TAU_NATIVE_CAPTURE_DB: file },
+      marker: "TAU_NATIVE_CAPTURE_REPLY:",
+      executable: process.env.TAU_CAPTURE_NATIVE_EXECUTABLE,
+    });
+    const runtime = await WasmReplicaRuntime.create();
+    let planner: CapturedSourcePlanner | undefined, peer: ReplicaStore | undefined;
+    try {
+      await port.request({
+        action: "business",
+        kind: "transaction",
+        sql: "UPDATE large_fact SET body=randomblob(17*1024*1024)",
+      });
+      const large = db.prepare("SELECT body FROM large_fact").pluck().get() as Buffer;
+      expect(
+        db.prepare("SELECT byte_length FROM replica_capture_batches").pluck().get()
+      ).toBeGreaterThan(16n * 1024n * 1024n);
+      const access: CapturedSourceAccess = {
+        observe: () => port.request({ action: "observe", scope }),
+        openSnapshot: async () => {
+          const { stamp } = await access.observe();
+          return { stamp, driver: runtime.open(standaloneImage(db.serialize())) };
+        },
+        snapshot: async () => {
+          throw Error("expected scoped snapshot");
+        },
+        tail: input => nativeCaptureTail(port, configuration, input),
+        localInverse: true,
+        inverse: async () => {
+          throw Error("large reverse changeset crossed IPC");
+        },
+        commit: async () => {
+          throw Error("large install crossed IPC in one message");
+        },
+        stream: {
+          create: async () => {
+            const spool = createReplicaChangesetFile(directory);
+            return { spool, release: async () => spool.close() };
+          },
+          commit: ({ expected, changes, receipts, witness }) =>
+            transferMobileReplicaChanges(
+              scope,
+              { expected, changes, target: { kind: "capture", receipts, witness } },
+              (command, args) => {
+                expect(command).toBe("replica_changeset_transfer");
+                return port.request({ action: "bootstrapStream", payload: args.payload });
+              }
+            ),
+        },
+        check() {},
+      };
+      planner = new CapturedSourcePlanner(access, {
+        configuration,
+        policies,
+        storeOptions: { protocolEpoch: 3, compatibleReadEpochs: [2] },
+        createDriver: image => runtime.open(image),
+      });
+      expect(await planner.convert()).toMatchObject({
+        status: "committed",
+        converted: 1,
+        pending: false,
+        eventCount: 2,
+      });
+      expect(
+        db
+          .prepare("SELECT payload FROM replica_events WHERE id=?")
+          .pluck()
+          .get(actor + "#1")
+      ).toEqual(legacy);
+      expect(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0n);
+      expect(
+        db
+          .prepare(
+            "SELECT schema_cookie=(SELECT schema_version FROM pragma_schema_version) FROM replica_capture_state"
+          )
+          .pluck()
+          .get()
+      ).toBe(1n);
+      const frame = db
+        .prepare("SELECT payload FROM replica_events WHERE id=?")
+        .pluck()
+        .get(actor + "#2") as Buffer;
+      expect(frame.byteLength).toBeLessThan(1024 * 1024);
+      expect(JSON.parse(frame.toString()).mutations[0].fields.body.$tauField).toMatch(
+        /^[0-9a-f]{64}$/
+      );
+      const target = new ReplicaDriver();
+      target.db.exec(setup);
+      peer = await ReplicaStore.open(
+        target,
+        { ...namespace, actor: "node" },
+        policies,
+        checkpoint,
+        undefined,
+        {},
+        { protocolEpoch: 3, compatibleReadEpochs: [2] }
+      );
+      for (const object of db
+        .prepare("SELECT kind,lower(hex(hash)) AS hash,bytes FROM replica_field_objects")
+        .iterate() as Iterable<{
+        kind: "chunks" | "pages" | "roots";
+        hash: string;
+        bytes: Buffer;
+      }>) {
+        peer.writeFieldObject(object.kind, object.hash, object.bytes);
+      }
+      expect(await peer.receive(legacy, 2)).toBe("known");
+      expect(await peer.receive(frame, 3)).toBe("known");
+      peer.reconcile();
+      const received = target.db.prepare("SELECT body FROM large_fact").pluck().get() as Buffer;
+      expect(received.length).toBe(large.length);
+      expect(createHash("sha256").update(received).digest("hex")).toBe(
+        createHash("sha256").update(large).digest("hex")
+      );
+    } finally {
+      peer?.close();
+      await planner?.close();
+      await port.close();
+      if (db.open) db.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+  180000
+);
+
+it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
+  "桌面字段经移动正式读写端口接收，缺片和原生提交被拒保留本地事实",
+  async () => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-epoch3-receive-")),
+      file = join(directory, "main.db");
+    const rawDriver = new ReplicaDriver({}, file),
+      raw = rawDriver.db,
+      desktopDriver = new ReplicaDriver();
+    const setup =
+      schema +
+      ";CREATE TABLE receiving_fact(id TEXT PRIMARY KEY NOT NULL,body BLOB NOT NULL);INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)";
+    desktopDriver.db.exec(setup + ";INSERT INTO receiving_fact VALUES('item',x'00')");
+    raw.exec(setup);
+    const policies: Record<string, TablePolicy> = Object.fromEntries(
+      readReplicationCatalog(raw).map(t => [t.name, { scope: "local" }])
+    );
+    policies.receiving_fact = {};
+    const options = { protocolEpoch: 3, compatibleReadEpochs: [2] };
+    const desktop = await ReplicaStore.open(
+      desktopDriver,
+      { ...namespace, actor: "desktop" },
+      policies,
+      undefined,
+      undefined,
+      {},
+      options
+    );
+    const old = await ReplicaStore.open(
+      rawDriver,
+      { ...namespace, actor },
+      policies,
+      desktop.checkpoint(),
+      undefined,
+      {},
+      options
+    );
+    const configuration = {
+        sourceId: namespace.source,
+        generation: "generation",
+        epoch: namespace.epoch,
+        actor,
+        profileHash: old.profile.hash,
+        tables: ["receiving_fact"],
+      },
+      scope = { database: "library", configuration };
+    old.close({ keepDatabase: true });
+    raw
+      .prepare(
+        "INSERT INTO replica_capture_state VALUES('main',?,(SELECT schema_version FROM pragma_schema_version))"
+      )
+      .run(JSON.stringify(configuration));
+    const port = nativeResourcePort(directory, join(directory, "native.log"), {
+      test: "database::capture::tests::native_capture_ports",
+      environment: { TAU_NATIVE_CAPTURE_DB: file },
+      marker: "TAU_NATIVE_CAPTURE_REPLY:",
+      executable: process.env.TAU_CAPTURE_NATIVE_EXECUTABLE,
+    });
+    let reject = false,
+      mobile: Awaited<ReturnType<typeof createMobileReplicaEndpoint>> | undefined;
+    try {
+      const runtime = await WasmReplicaRuntime.create();
+      mobile = await createMobileReplicaEndpoint(
+        scope,
+        { policies, storeOptions: options },
+        () => {},
+        (command, args) => {
+          if (command === "replica_endpoint")
+            return port.request({
+              action: "endpoint",
+              payload: args.payload,
+              rejectCommit:
+                reject &&
+                (args.payload as { request: { command: string } }).request.command === "commit",
+            });
+          if (command === "replica_changeset_transfer")
+            return port.request({
+              action: "bootstrapStream",
+              payload: args.payload,
+              rejectCommit: reject && (args.payload as { command: string }).command === "commit",
+            });
+          if (command === "replica_capture_observe")
+            return port.request({ action: "observe", scope });
+          throw Error("unexpected IPC " + command);
+        },
+        runtime
+      );
+      const input = Buffer.alloc(17 * 1024 * 1024, 183);
+      input[5] = 1;
+      desktop.write(() => desktopDriver.db.prepare("UPDATE receiving_fact SET body=?").run(input));
+      const frame = desktopDriver.db
+        .prepare("SELECT payload FROM replica_events WHERE id='desktop#1'")
+        .pluck()
+        .get() as Buffer;
+      const objects = desktopDriver.db
+        .prepare(
+          "SELECT kind,lower(hex(hash)) AS hash,bytes FROM replica_field_objects ORDER BY kind DESC"
+        )
+        .all() as { kind: "roots" | "pages" | "chunks"; hash: string; bytes: Buffer }[];
+      const delayed = objects.pop()!;
+      expect(delayed.kind).toBe("chunks");
+      for (const part of objects)
+        await mobile.endpoint.writeFieldObject(part.kind, part.hash, part.bytes);
+      expect(await mobile.endpoint.readFieldObject(delayed.kind, delayed.hash)).toBeUndefined();
+      await expect(mobile.endpoint.receive(frame, 3)).rejects.toThrow("REPLICA_FIELD_PENDING");
+      expect(raw.prepare("SELECT count(*) FROM replica_inbox").pluck().get()).toBe(0n);
+      expect(raw.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(0n);
+      await mobile.endpoint.writeFieldObject(delayed.kind, delayed.hash, delayed.bytes);
+      const restored = await mobile.endpoint.readFieldObject(delayed.kind, delayed.hash);
+      expect(createHash("sha256").update(restored!).digest("hex")).toBe(delayed.hash);
+      expect(await mobile.endpoint.receive(frame, 3)).toBe("known");
+      reject = true;
+      await expect(mobile.endpoint.reconcile()).rejects.toThrow();
+      reject = false;
+      expect(raw.prepare("SELECT hex(body) FROM receiving_fact").pluck().get()).toBe("00");
+      expect(
+        raw
+          .prepare(
+            "SELECT count(*) FROM replica_applications WHERE status='applied' AND event_id='desktop#1'"
+          )
+          .pluck()
+          .get()
+      ).toBe(0n);
+      await mobile.endpoint.reconcile();
+      expect(
+        raw
+          .prepare(
+            "SELECT count(*) FROM replica_applications WHERE status='applied' AND event_id='desktop#1'"
+          )
+          .pluck()
+          .get()
+      ).toBe(1n);
+      const received = raw.prepare("SELECT body FROM receiving_fact").pluck().get() as Buffer;
+      expect(received.length).toBe(input.length);
+      expect(createHash("sha256").update(received).digest("hex")).toBe(
+        createHash("sha256").update(input).digest("hex")
+      );
+    } finally {
+      await mobile?.close();
+      desktop.close();
+      await port.close();
+      if (raw.open) raw.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+  180000
 );

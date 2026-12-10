@@ -766,11 +766,20 @@ fn native_capture_ports() {
                 }
                 let request =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
-                super::super::replica_changeset_transfer::execute(
+                let reject = input["rejectCommit"] == true;
+                if reject {
+                    db.commit_hook(Some(|| true)).map_err(|e| e.to_string())?;
+                }
+                let result = super::super::replica_changeset_transfer::execute(
                     &db,
                     request,
                     &path.with_extension("planning-changes"),
-                )
+                );
+                if reject {
+                    db.commit_hook(None::<fn() -> bool>)
+                        .map_err(|e| e.to_string())?;
+                }
+                result
             }
             "snapshotInventory" => Ok(json!(super::super::replica_snapshot::active_count()?)),
             "snapshotOpen" => {
@@ -852,7 +861,16 @@ fn native_capture_ports() {
             "endpoint" => {
                 let request =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
-                let reply = super::super::replica_exchange::execute(&db, &request)?;
+                let reject = input["rejectCommit"] == true;
+                if reject {
+                    db.commit_hook(Some(|| true)).map_err(|e| e.to_string())?;
+                }
+                let reply = super::super::replica_exchange::execute(&db, &request);
+                if reject {
+                    db.commit_hook(None::<fn() -> bool>)
+                        .map_err(|e| e.to_string())?;
+                }
+                let reply = reply?;
                 if input["crashAfter"] == true && reply.value["applied"] == true {
                     std::process::exit(95);
                 }
@@ -1244,7 +1262,7 @@ fn native_capture_ports() {
                             .map(|bytes| json!(STANDARD.encode(bytes)))
                             .unwrap_or(serde_json::Value::Null))
                         }
-                        ResourceAction::InstallChunk => {
+                        ResourceAction::InstallChunk | ResourceAction::QuarantineChunk => {
                             let part = manifest
                                 .chunks
                                 .get(request.chunk.ok_or("chunk absent")?)
@@ -1255,8 +1273,12 @@ fn native_capture_ports() {
                                 return Err("chunk budget exceeded".into());
                             }
                             let bytes = STANDARD.decode(raw).map_err(|e| e.to_string())?;
-                            crate::replica_resource_files::install_chunk(
-                                &root, part, &bytes, &check,
+                            crate::replica_resource_files::persist_chunk(
+                                &root,
+                                part,
+                                &bytes,
+                                matches!(request.action, ResourceAction::QuarantineChunk),
+                                &check,
                             )?;
                             if input["crashAfter"] == true {
                                 std::process::exit(96);

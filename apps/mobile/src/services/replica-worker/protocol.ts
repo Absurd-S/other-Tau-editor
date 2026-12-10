@@ -97,7 +97,11 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
       compatibleReadEpochs?: readonly number[];
     };
   };
-  receive: { input: Uint8Array; output: "known" | "incompatible" | "invalid" };
+  legacyFieldFrameEpoch: { input: Uint8Array; output: 2 | undefined };
+  receive: {
+    input: { bytes: Uint8Array; sourceProtocolEpoch?: number };
+    output: "known" | "incompatible" | "invalid";
+  };
   retryIncompatibleInputs: { input: undefined; output: number };
   reconcile: { input: undefined; output: void };
   retentionRoots: { input: string; output: ReplicaRetentionRoots };
@@ -113,6 +117,14 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
   prepareReferenceTarget: { input: string; output: void };
   frames: { input: undefined; output: readonly Uint8Array[] };
   schemaHistory: { input: undefined; output: Uint8Array | undefined };
+  readFieldObject: {
+    input: { kind: "chunks" | "pages" | "roots"; hash: string };
+    output: Uint8Array | undefined;
+  };
+  writeFieldObject: {
+    input: { kind: "chunks" | "pages" | "roots"; hash: string; bytes: Uint8Array };
+    output: void;
+  };
   schemaMaterial: { input: undefined; output: Uint8Array };
   acceptSchema: { input: ReplicaSchemaAnnouncement; output: void };
   framesPage: { input: string | undefined; output: ReplicaFramePage };
@@ -150,7 +162,8 @@ export type WorkerReplicaReply =
   | ({ type: "reply"; id: number } & ({ ok: true; value: unknown } | { ok: false; error: string }))
   | { type: "native"; id: number; command: string; args: { payload: unknown } }
   | { type: "checkpoint"; id: number; name: string }
-  | { type: "rollups"; id: number }
+  | { type: "rollups"; id: number; after?: string; protocolEpoch?: number }
+  | { type: "joinSchema"; id: number }
   | { type: "retentionLive"; id: number }
   | { type: "retentionPins"; id: number }
   | { type: "diagnostic"; event: ReplicaDiagnosticEvent }

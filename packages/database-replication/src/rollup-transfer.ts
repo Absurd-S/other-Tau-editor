@@ -7,12 +7,22 @@ import {
   assertCounter,
   type ReplicaCheckpoint,
 } from "@tau/db-schema/replication";
-import { decodeUtf8, encodeUtf8 } from "./bytes";
+import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 import { bytesHash, libraryObjectRoot } from "./objects";
 import { decodeStoredPayload, encodeStoredPayload } from "./stored-payload";
 import type { ReplicaObjectProvider } from "./transport";
 import * as encoding from "lib0/encoding";
-import { StoredValueReader } from "./stored-values";
+import { decodeStoredKey, StoredValueReader } from "./stored-values";
+import { replicaFieldChunkBytes, deflateReplicaFields } from "./large-field";
+import {
+  publishReplicaFieldClosure,
+  replicaFieldObjectName,
+  replicaTransferFieldRoots,
+  receiveReplicaFieldClosure,
+  verifyReplicaFieldClosure,
+  type ReplicaFieldObjects,
+} from "./large-field-transport";
+export type { ReplicaFieldObjects } from "./large-field-transport";
 
 const MANIFEST_BYTES = 4 * 1024 * 1024;
 const PAGE_BYTES = 65 * 1024 * 1024;
@@ -50,14 +60,19 @@ export interface ReplicaRollupHeader {
   readonly clock: string;
 }
 export interface ReplicaRollupManifest extends ReplicaRollupHeader {
+  readonly fieldRoots?: readonly string[];
   readonly parts: readonly ReplicaRollupPart[];
 }
 export interface ReplicaRollupSource {
+  readonly fieldObjects?: Pick<ReplicaFieldObjects, "readFieldObject">;
+  close?(): void | Promise<void>;
   readonly header: ReplicaRollupHeader;
   pages(kind: ReplicaRollupSection): AsyncIterable<readonly Uint8Array[]>;
   check(): void;
 }
 export interface VerifiedReplicaRollup {
+  fields?(item: Uint8Array, kind: ReplicaRollupSection, local?: ReplicaFieldObjects): Promise<void>;
+  frameProtocolEpoch?(frame: Uint8Array): Promise<number>;
   readonly id: string;
   readonly manifest: ReplicaRollupManifest;
   parts(kind: ReplicaRollupSection): AsyncIterable<{
@@ -93,7 +108,13 @@ function checkpoint(value: unknown): ReplicaCheckpoint {
 }
 export function decodeReplicaRollupManifest(
   bytes: Uint8Array,
-  expected: { id: string; source: string; epoch: string; protocolEpoch: number }
+  expected: {
+    id: string;
+    source: string;
+    epoch: string;
+    protocolEpoch: number;
+    compatibleReadEpochs?: readonly number[];
+  }
 ): ReplicaRollupManifest {
   if (bytes.byteLength > MANIFEST_BYTES || bytesHash(bytes) !== expected.id) return invalid();
   const text = decodeUtf8(bytes),
@@ -103,7 +124,8 @@ export function decodeReplicaRollupManifest(
     input.version !== 1 ||
     input.source !== expected.source ||
     input.epoch !== expected.epoch ||
-    input.protocolEpoch !== expected.protocolEpoch ||
+    (input.protocolEpoch !== expected.protocolEpoch &&
+      !expected.compatibleReadEpochs?.includes(Number(input.protocolEpoch))) ||
     count(input.protocolEpoch) < 2 ||
     count(input.schemaRevision) < 1 ||
     !Array.isArray(input.profiles) ||
@@ -146,10 +168,19 @@ export function decodeReplicaRollupManifest(
   });
   if (new Set(parts.map(part => `${part.kind}:${part.hash}`)).size !== parts.length)
     return invalid();
+  const declared = input.fieldRoots;
+  if (
+    declared !== undefined &&
+    (input.protocolEpoch !== 3 ||
+      !Array.isArray(declared) ||
+      !declared.length ||
+      declared.some((h, i) => digest(h) !== h || (i > 0 && h <= declared[i - 1])))
+  )
+    return invalid();
   const manifest: ReplicaRollupManifest = {
     format: "tau-replica-rollup",
     version: 1,
-    protocolEpoch: expected.protocolEpoch,
+    protocolEpoch: count(input.protocolEpoch),
     source: expected.source,
     epoch: expected.epoch,
     schemaRevision: Number(input.schemaRevision),
@@ -160,6 +191,7 @@ export function decodeReplicaRollupManifest(
     profiles,
     covered: readReplicaAppliedVector(input.covered),
     clock: input.clock as string,
+    ...(declared ? { fieldRoots: declared as string[] } : {}),
     parts,
   };
   if (
@@ -186,54 +218,144 @@ async function put(provider: ReplicaObjectProvider, name: string, bytes: Uint8Ar
     return invalid();
 }
 
+function fieldPayload(item: Uint8Array, kind: ReplicaRollupSection) {
+  if (kind === "frames" && item.byteLength > 16 * 1024 * 1024) return invalid();
+  if (kind === "current" || kind === "frames") return item;
+  if (kind === "origins") {
+    const origin = readObject(JSON.parse(decodeUtf8(item)));
+    return origin.baseline === null ? undefined : encodeUtf8(canonicalJson(origin.baseline));
+  }
+  if (kind === "metadata") {
+    const [name, payload] = decodeStoredKey(item);
+    if (name?.kind !== "text" || payload?.kind !== "blob") return invalid();
+    const index =
+      name.value === "replica_events" ? 4 : name.value === "replica_inbox" ? 1 : undefined;
+    if (index !== undefined) {
+      const raw = decodeStoredKey(Buffer.from(payload.value, "hex"))[index];
+      if (raw?.kind !== "blob") return invalid();
+      return Buffer.from(raw.value, "hex");
+    }
+  }
+  return undefined;
+}
+export async function hasLegacyReplicaFieldFrame(
+  provider: Pick<ReplicaObjectProvider, "get"> & Partial<Pick<ReplicaObjectProvider, "list">>,
+  scope: { source: string; epoch: string; original: ReplicaCheckpoint },
+  frame: Uint8Array
+) {
+  const hash = bytesHash(frame),
+    base = libraryObjectRoot(scope.source, scope.epoch);
+  const saved = await provider.get(`${base}data/epoch-2/events/${hash}.bin`);
+  if (saved) {
+    if (bytesHash(saved) !== hash) return invalid();
+    return true;
+  }
+  if (!provider.list) return false;
+  // 已裁剪的旧帧以内容寻址的 v2 清单及其原包页证明所属轨道。
+  const { listReplicaRollupManifests } = await import("./rollup-join");
+  const prior = { source: scope.source, epoch: scope.epoch, protocolEpoch: 2 };
+  for (const name of await listReplicaRollupManifests(provider, prior)) {
+    const old = await readReplicaRollup(provider, {
+      ...prior,
+      id: name.slice(name.lastIndexOf("/") + 1, -5),
+    });
+    if (canonicalJson(old.manifest.original) !== canonicalJson(scope.original)) return invalid();
+    for await (const page of old.pages("frames"))
+      for (const raw of page) if (bytesHash(raw) === hash) return true;
+  }
+  return false;
+}
+async function frameTrack(
+  provider: Pick<ReplicaObjectProvider, "get">,
+  scope: ReplicaRollupHeader,
+  frame: Uint8Array
+) {
+  if (
+    scope.protocolEpoch !== 3 ||
+    frame.length <= replicaFieldChunkBytes ||
+    deflateReplicaFields(frame, () => undefined) === frame
+  )
+    return scope.protocolEpoch;
+  if (!(await hasLegacyReplicaFieldFrame(provider, scope, frame)))
+    throw new Error("REPLICA_LEGACY_FRAME_UNCONFIRMED");
+  return 2;
+}
+
 /** 状态页与原始输入分别封口；来源变化时不发布可见清单，重复发布复用原字节。 */
 export async function publishReplicaRollup(
   provider: ReplicaObjectProvider,
   source: ReplicaRollupSource,
   beforeSeal?: (rollup: VerifiedReplicaRollup) => Promise<void>
 ): Promise<VerifiedReplicaRollup> {
-  source.check();
-  if (source.header.protocolEpoch < 2) throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
-  const prefix = root(source.header),
-    parts: ReplicaRollupPart[] = [];
-  for (const kind of kinds)
-    for await (const page of source.pages(kind)) {
-      source.check();
-      if (!Array.isArray(page) || !page.length || page.length > 1000) return invalid();
-      const encoded = encoding.createEncoder();
-      encoding.writeVarUint(encoded, page.length);
-      for (const item of page) {
-        if (!(item instanceof Uint8Array) || !item.byteLength) return invalid();
-        encoding.writeVarUint8Array(encoded, item);
+  try {
+    source.check();
+    if (source.header.protocolEpoch < 2) throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
+    const declared = new Set<string>();
+    const prefix = root(source.header),
+      parts: ReplicaRollupPart[] = [];
+    for (const kind of kinds)
+      for await (const page of source.pages(kind)) {
+        source.check();
+        if (!Array.isArray(page) || !page.length || page.length > 1000) return invalid();
+        if (source.header.protocolEpoch === 3) {
+          const libraryRoot = libraryObjectRoot(source.header.source, source.header.epoch);
+          for (const item of page) {
+            if (kind === "frames") await frameTrack(provider, source.header, item);
+            const payload = fieldPayload(item, kind);
+            for (const hash of payload
+              ? await replicaTransferFieldRoots(payload, hash =>
+                  source.fieldObjects?.readFieldObject("roots", hash)
+                )
+              : []) {
+              declared.add(hash);
+              if (!source.fieldObjects) throw new Error("REPLICA_FIELD_SCOPE_INVALID");
+              await publishReplicaFieldClosure(provider, libraryRoot, source.fieldObjects, hash);
+            }
+          }
+        }
+        const encoded = encoding.createEncoder();
+        encoding.writeVarUint(encoded, page.length);
+        for (const item of page) {
+          if (!(item instanceof Uint8Array) || !item.byteLength) return invalid();
+          encoding.writeVarUint8Array(encoded, item);
+        }
+        const raw = encoding.toUint8Array(encoded);
+        if (raw.byteLength > PAGE_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
+        const bytes = encodeStoredPayload(raw, raw.byteLength);
+        if (bytes.byteLength > WIRE_PAGE_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
+        const hash = bytesHash(bytes);
+        await put(provider, `${prefix}parts/${hash}.bin`, bytes);
+        parts.push({
+          kind,
+          hash,
+          items: page.length,
+          rawBytes: raw.byteLength,
+          bytes: bytes.byteLength,
+        });
+        if (parts.length * 170 > MANIFEST_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
       }
-      const raw = encoding.toUint8Array(encoded);
-      if (raw.byteLength > PAGE_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
-      const bytes = encodeStoredPayload(raw, raw.byteLength);
-      if (bytes.byteLength > WIRE_PAGE_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
-      const hash = bytesHash(bytes);
-      await put(provider, `${prefix}parts/${hash}.bin`, bytes);
-      parts.push({
-        kind,
-        hash,
-        items: page.length,
-        rawBytes: raw.byteLength,
-        bytes: bytes.byteLength,
-      });
-      if (parts.length * 170 > MANIFEST_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
-    }
-  source.check();
-  const bytes = encodeUtf8(canonicalJson({ ...source.header, parts })),
-    id = bytesHash(bytes);
-  const manifest = decodeReplicaRollupManifest(bytes, {
-    id,
-    source: source.header.source,
-    epoch: source.header.epoch,
-    protocolEpoch: source.header.protocolEpoch,
-  });
-  await beforeSeal?.(verified(provider, id, manifest));
-  source.check();
-  await put(provider, `${prefix}manifests/${id}.json`, bytes);
-  return verified(provider, id, manifest);
+    source.check();
+    const bytes = encodeUtf8(
+        canonicalJson({
+          ...source.header,
+          parts,
+          ...(declared.size ? { fieldRoots: [...declared].sort() } : {}),
+        })
+      ),
+      id = bytesHash(bytes);
+    const manifest = decodeReplicaRollupManifest(bytes, {
+      id,
+      source: source.header.source,
+      epoch: source.header.epoch,
+      protocolEpoch: source.header.protocolEpoch,
+    });
+    await beforeSeal?.(verified(provider, id, manifest));
+    source.check();
+    await put(provider, `${prefix}manifests/${id}.json`, bytes);
+    return verified(provider, id, manifest);
+  } finally {
+    await source.close?.();
+  }
 }
 export async function readReplicaRollup(
   provider: Pick<ReplicaObjectProvider, "get">,
@@ -242,7 +364,16 @@ export async function readReplicaRollup(
   digest(expected.id);
   const bytes = await provider.get(`${root(expected)}manifests/${expected.id}.json`);
   if (!bytes) return invalid();
-  return verified(provider, expected.id, decodeReplicaRollupManifest(bytes, expected));
+  return verified(
+    provider,
+    expected.id,
+    decodeReplicaRollupManifest(bytes, {
+      id: expected.id,
+      source: expected.source,
+      epoch: expected.epoch,
+      protocolEpoch: expected.protocolEpoch,
+    })
+  );
 }
 function verified(
   provider: Pick<ReplicaObjectProvider, "get">,
@@ -258,9 +389,31 @@ function verified(
       yield { part, bytes };
     }
   };
+  const libraryRoot = libraryObjectRoot(manifest.source, manifest.epoch);
   return {
     id,
     manifest,
+    ...(manifest.protocolEpoch === 3
+      ? {
+          async fields(item: Uint8Array, kind: ReplicaRollupSection, local?: ReplicaFieldObjects) {
+            if (kind === "frames") await frameTrack(provider, manifest, item);
+            const payload = fieldPayload(item, kind);
+            for (const hash of payload
+              ? await replicaTransferFieldRoots(
+                  payload,
+                  async hash =>
+                    (await local?.readFieldObject("roots", hash)) ??
+                    provider.get(replicaFieldObjectName(libraryRoot, "roots", hash))
+                )
+              : []) {
+              if (!manifest.fieldRoots?.includes(hash)) return invalid();
+              if (local) await receiveReplicaFieldClosure(provider, libraryRoot, local, hash);
+              else await verifyReplicaFieldClosure(provider, libraryRoot, hash);
+            }
+          },
+          frameProtocolEpoch: (frame: Uint8Array) => frameTrack(provider, manifest, frame),
+        }
+      : {}),
     parts,
     pages: async function* (kind) {
       for await (const item of parts(kind)) yield readReplicaRollupPage(item.bytes, item.part);

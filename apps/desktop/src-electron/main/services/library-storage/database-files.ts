@@ -4,7 +4,7 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { ensureMainSchema } from "../../modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
-import { isMissingFile, LibraryStorageError } from "./error";
+import { isMissingFile, libraryFileDiagnosticCode, LibraryStorageError } from "./error";
 import { requireRegularFile } from "./files";
 
 export interface LibraryDatabaseIdentity {
@@ -65,12 +65,16 @@ export async function withLibraryDatabaseSnapshot<T>(
   } finally {
     db?.close();
     for (const suffix of ["", "-wal", "-shm", "-journal"])
-      await fs
-        .rm(copy + suffix, { force: true })
-        .catch(error => console.warn("[LibraryStorage] 校验副本暂未清理", error));
-    await fs
-      .rmdir(directory)
-      .catch(error => console.warn("[LibraryStorage] 校验临时目录暂未清理", error));
+      await fs.rm(copy + suffix, { force: true }).catch(error =>
+        console.warn("[LibraryStorage] 校验副本暂未清理", {
+          code: libraryFileDiagnosticCode(error),
+        })
+      );
+    await fs.rmdir(directory).catch(error =>
+      console.warn("[LibraryStorage] 校验临时目录暂未清理", {
+        code: libraryFileDiagnosticCode(error),
+      })
+    );
   }
 }
 

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -188,6 +189,20 @@ describe("PluginRecordTable", () => {
       ).toEqual(fresh.map(row => row.raw).sort());
     }
   );
+
+  it("插件迁移能收到包含原始 BOM 的完整旧文本", () => {
+    const record = insert({ legacy: true });
+    const raw = '\ufeff{"legacy":true}';
+    db.prepare("UPDATE plugin_records SET data=? WHERE id=?").run(raw, record.id);
+    const [original] = readPluginStorageValues(
+      db,
+      "library",
+      scope.pluginId,
+      { type: "record", name: scope.collection },
+      1
+    );
+    expect(original?.raw).toBe(raw);
+  });
 
   it("按插件与集合隔离；修改与删除校验 revision", () => {
     const record = insert({ title: "默认", sortIndex: 1, isDefault: true });

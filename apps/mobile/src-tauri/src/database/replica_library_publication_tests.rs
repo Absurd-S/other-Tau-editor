@@ -35,8 +35,14 @@ impl Fixture {
             db.execute_batch("INSERT INTO pdfs(id,create_time,update_time,is_local,remote_url) VALUES(7,1,1,0,'https://example.invalid/fixture.pdf')").unwrap();
         }
         capture::configure(&mut db, &configuration).unwrap();
-        // 此处只验存储保全；编码与真实首次加入由Worker/Rust集成验收覆盖。
-        db.execute("INSERT INTO replica_state VALUES('main','source','epoch',?1,'mobile',1,1,0,x'CAFE',x'BEEF')", [&configuration.profile_hash]).unwrap();
+        // 发布夹具先完成现行本机布局，再产生必须由发布保全的未确认队列。
+        {
+            let tx = db.transaction().unwrap();
+            tx.execute("INSERT INTO replica_state VALUES('main','source','epoch',?1,'mobile',1,1,0,x'CAFE',CAST('replica-rows-v3' AS BLOB))", [&configuration.profile_hash]).unwrap();
+            super::super::replica_reference_storage::finalize_baseline(&tx).unwrap();
+            tx.execute("UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version) WHERE id='main'", []).unwrap();
+            tx.commit().unwrap();
+        }
         db.execute_batch("INSERT INTO replica_events VALUES('unconfirmed','mobile',1,1,x'00FFCAFEBABE',0);INSERT INTO replica_outbox VALUES('unconfirmed')").unwrap();
         db.execute(
             "INSERT INTO home_panel_layout VALUES('local-input',9007199254740993,0,1)",

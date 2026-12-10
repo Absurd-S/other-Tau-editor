@@ -47,17 +47,26 @@ describe("完整库目录复制与失败后的原始字节保全", () => {
 
   it("复制中断回收本次输出后能重新复制，原库的二进制和文本不变", async () => {
     const original = await collectLibraryTree(source);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const privateName = "保密项目-附件";
     const open = fs.open.bind(fs);
     const failure = vi
       .spyOn(fs, "open")
       .mockImplementation(async (...args: Parameters<typeof fs.open>) => {
         if (String(args[0]) === path.join(target, "b.bin"))
-          throw Object.assign(new Error("模拟写入失败"), { code: "ENOSPC" });
+          throw Object.assign(new Error(`ENOSPC: ${target}/${privateName}.bin`), {
+            code: "ENOSPC",
+          });
         return open(...args);
       });
     await expect(copyLibraryTree(source, target, original)).rejects.toMatchObject({
       code: "ENOSPC",
     });
+    const diagnostic = JSON.stringify(logged.mock.calls);
+    expect(diagnostic).toContain("ENOSPC");
+    expect(diagnostic).not.toContain(root);
+    expect(diagnostic).not.toContain(privateName);
+    expect(diagnostic).not.toContain("b.bin");
     expect(await fs.readdir(target)).toEqual([]);
     expect(await fs.readFile(path.join(source, "a.txt"), "utf8")).toBe("迁移资料 你好 100%");
     expect(await fs.readFile(path.join(source, "b.bin"))).toEqual(

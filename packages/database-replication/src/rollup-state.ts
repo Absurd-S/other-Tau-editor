@@ -17,6 +17,7 @@ import type { ReplicaRollupSource, ReplicaRollupSection } from "./rollup-transfe
 import { quoteIdentifier } from "./catalog";
 import { readReplicaFramePage } from "./frame-pages";
 import { bytesHash } from "./objects";
+import { deflateReplicaFields, replicaFieldStorage, type ReplicaFieldKind } from "./large-field";
 
 export const REPLICA_ROLLUP_METADATA = [
   "replica_events",
@@ -27,6 +28,13 @@ export const REPLICA_ROLLUP_METADATA = [
   "replica_publication_links",
   "replica_schema_versions",
 ] as const;
+export function createReplicaRollupFields(db: Database.Database) {
+  db.exec(
+    "CREATE TABLE replica_field_objects(kind TEXT NOT NULL,hash BLOB NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(kind,hash)) WITHOUT ROWID"
+  );
+  const storage = replicaFieldStorage(db);
+  return { ...storage, readFieldObject: storage.get, writeFieldObject: storage.put };
+}
 type Scalar = null | bigint | number | string | Uint8Array;
 
 function* batches(items: Iterable<Uint8Array>): Generator<Uint8Array[]> {
@@ -162,9 +170,14 @@ export async function prepareReplicaRollupSource(
       throw new Error("REPLICA_ROLLUP_SOURCE_CHANGED: 原输入继续保留，请稍后重试");
   };
   check();
+  const fieldScratch = protocolEpoch === 3 ? store.driver.scratch() : undefined;
+  const fields = fieldScratch && createReplicaRollupFields(fieldScratch.db);
+  const wireRow = (row: LogicalRow) => {
+    const bytes = encodeUtf8(canonicalJson(row));
+    return fields ? deflateReplicaFields(bytes, fields.put) : bytes;
+  };
   const currentPages = function* () {
-    for (const page of store.logicalRowPages())
-      for (const row of page) yield encodeUtf8(canonicalJson(row));
+    for (const page of store.logicalRowPages()) for (const row of page) yield wireRow(row);
   };
   const origins = function* () {
     const pages: Iterable<readonly LogicalRow[]> =
@@ -177,10 +190,24 @@ export async function prepareReplicaRollupSource(
       for (const row of page) {
         const baseline = rawBaseline.baseline(row.ref) ?? null;
         if (baseline === null || canonicalJson(baseline) !== canonicalJson(row))
-          yield encodeUtf8(canonicalJson({ ref: row.ref, baseline }));
+          yield encodeUtf8(
+            canonicalJson({
+              ref: row.ref,
+              baseline: fields && baseline ? JSON.parse(decodeUtf8(wireRow(baseline))) : baseline,
+            })
+          );
       }
   };
   return {
+    ...(fields && fieldScratch
+      ? {
+          fieldObjects: {
+            readFieldObject: (kind: ReplicaFieldKind, hash: string) =>
+              fields.get(kind, hash) ?? store.readFieldObject(kind, hash),
+          },
+          close: () => fieldScratch.close(),
+        }
+      : {}),
     header: {
       format: "tau-replica-rollup",
       version: 1,

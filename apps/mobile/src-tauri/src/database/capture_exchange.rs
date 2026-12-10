@@ -15,6 +15,7 @@ pub(crate) const METADATA: &[&str] = &[
     "replica_state",
     "replica_identity",
     "replica_events",
+    "replica_field_objects",
     "replica_inbox",
     "replica_outbox",
     "replica_applications",
@@ -71,6 +72,17 @@ pub(crate) fn read_batch(
     receipt: &CaptureReceipt,
     configuration: &CaptureConfiguration,
 ) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    verify_batch(db, receipt, configuration, Some(&mut bytes))?;
+    Ok(bytes)
+}
+
+fn verify_batch(
+    db: &Connection,
+    receipt: &CaptureReceipt,
+    configuration: &CaptureConfiguration,
+    mut output: Option<&mut Vec<u8>>,
+) -> Result<(), String> {
     let id = batch_id(&receipt.id)?;
     let (transaction,raw,length,count,digest):(String,String,usize,usize,String)=db.query_row("SELECT transaction_id,configuration,byte_length,part_count,payload_hash FROM replica_capture_batches WHERE id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).map_err(|_|"REPLICA_CAPTURE_CONFLICT: 原批次已变化")?;
     if transaction != receipt.transaction_id
@@ -89,7 +101,11 @@ pub(crate) fn read_batch(
         )
         .map_err(|e| e.to_string())?;
     let mut rows = statement.query([id]).map_err(|e| e.to_string())?;
-    let mut result = Vec::with_capacity(length);
+    if let Some(output) = output.as_mut() {
+        output.reserve_exact(length);
+    }
+    let mut verified = 0;
+    let mut hash = Sha256::new();
     let mut index = 0;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let part: i64 = row.get(0).map_err(|e| e.to_string())?;
@@ -98,21 +114,22 @@ pub(crate) fn read_batch(
         if part != index
             || bytes.is_empty()
             || bytes.len() > 512 * 1024
-            || result.len() + bytes.len() > length
+            || verified + bytes.len() > length
             || format!("{:x}", Sha256::digest(&bytes)) != sha
         {
             return Err("REPLICA_CAPTURE_CORRUPT: 捕获分片不完整或摘要错误".into());
         }
-        result.extend(bytes);
+        hash.update(&bytes);
+        verified += bytes.len();
+        if let Some(output) = output.as_mut() {
+            output.extend_from_slice(&bytes);
+        }
         index += 1;
     }
-    if index as usize != count
-        || result.len() != length
-        || format!("{:x}", Sha256::digest(&result)) != digest
-    {
+    if index as usize != count || verified != length || format!("{:x}", hash.finalize()) != digest {
         return Err("REPLICA_CAPTURE_CORRUPT: 原批次摘要不一致".into());
     }
-    Ok(result)
+    Ok(())
 }
 
 pub(crate) fn inverse(
@@ -150,6 +167,7 @@ pub(crate) fn inverse(
     Ok(result)
 }
 
+#[cfg(test)]
 pub(crate) fn commit(
     db: &Connection,
     scope: &CaptureScope,
@@ -157,51 +175,120 @@ pub(crate) fn commit(
     bytes: &[u8],
     receipts: &[CaptureReceipt],
 ) -> Result<Option<String>, String> {
+    commit_with_witness(db, scope, expected, bytes, receipts, None)
+}
+pub(crate) fn commit_with_witness(
+    db: &Connection,
+    scope: &CaptureScope,
+    expected: &str,
+    bytes: &[u8],
+    receipts: &[CaptureReceipt],
+    witness: Option<&str>,
+) -> Result<Option<String>, String> {
     if bytes.len() > MAX_BYTES || receipts.is_empty() || receipts.len() > 256 {
         return Err("REPLICA_CAPTURE_CAPACITY: 转换提交超过预算".into());
     }
+    let mut fields = super::replica_field_objects::Install::default();
     for row in replica_native::inspect(bytes)? {
-        if !METADATA.contains(&row.table()) {
-            return Err("REPLICA_CAPTURE_INVALID: 转换提交不能覆盖业务事实或原批次".into());
-        }
+        capture_row(&row, &mut fields)?;
     }
-    replica_commit::commit_with(db, expected, bytes, &BTreeMap::new(), || {
-        verify_configuration(db, &scope.configuration)?;
-        let state:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)",params![scope.configuration.source_id,scope.configuration.epoch,scope.configuration.actor,scope.configuration.profile_hash],|row|row.get(0)).map_err(|e|e.to_string())?;
-        if !state {
-            return Err("REPLICA_CAPTURE_CONFLICT: 转换后的事件不属于捕获来源".into());
-        }
-        let mut query=db.prepare("SELECT id,transaction_id,payload_hash FROM replica_capture_batches ORDER BY id LIMIT ?1").map_err(|e|e.to_string())?;
-        let heads = query
-            .query_map([receipts.len()], |row| {
-                Ok(CaptureReceipt {
-                    id: row.get::<_, i64>(0)?.to_string(),
-                    transaction_id: row.get(1)?,
-                    payload_hash: row.get(2)?,
-                })
+    replica_commit::commit_observed_checked(
+        db,
+        expected,
+        bytes,
+        &BTreeMap::new(),
+        &[],
+        || fields.prepare(db, &scope.configuration),
+        || {
+            fields.verify(db)?;
+            let originals =
+                super::replica_field_capture::verify(db, scope, receipts, &fields, witness)?;
+            confirm(db, scope, receipts, originals)
+        },
+    )
+}
+
+fn capture_row(
+    row: &replica_native::RowChange,
+    fields: &mut super::replica_field_objects::Install,
+) -> Result<(), String> {
+    if !METADATA.contains(&row.table()) {
+        return Err("REPLICA_CAPTURE_INVALID: 转换提交不能覆盖业务事实或原批次".into());
+    }
+    fields.inspect(row)
+}
+
+pub(super) fn commit_stream(
+    db: &Connection,
+    scope: &CaptureScope,
+    expected: &str,
+    changes: &mut replica_native::ChangesetSource<'_>,
+    receipts: &[CaptureReceipt],
+    witness: Option<&str>,
+) -> Result<Option<String>, String> {
+    if receipts.is_empty() || receipts.len() > 256 {
+        return Err("REPLICA_CAPTURE_CAPACITY: 转换提交超过预算".into());
+    }
+    let mut fields = super::replica_field_objects::Install::default();
+    changes.visit(|row| capture_row(&row, &mut fields))?;
+    replica_commit::commit_stream_checked(
+        db,
+        expected,
+        changes,
+        &BTreeMap::new(),
+        &[],
+        || fields.prepare(db, &scope.configuration),
+        || {
+            fields.verify(db)?;
+            let originals =
+                super::replica_field_capture::verify(db, scope, receipts, &fields, witness)?;
+            confirm(db, scope, receipts, originals)
+        },
+    )
+}
+
+fn confirm(
+    db: &Connection,
+    scope: &CaptureScope,
+    receipts: &[CaptureReceipt],
+    originals_verified: bool,
+) -> Result<(), String> {
+    verify_configuration(db, &scope.configuration)?;
+    let state:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)",params![scope.configuration.source_id,scope.configuration.epoch,scope.configuration.actor,scope.configuration.profile_hash],|row|row.get(0)).map_err(|e|e.to_string())?;
+    if !state {
+        return Err("REPLICA_CAPTURE_CONFLICT: 转换后的事件不属于捕获来源".into());
+    }
+    let mut query=db.prepare("SELECT id,transaction_id,payload_hash FROM replica_capture_batches ORDER BY id LIMIT ?1").map_err(|e|e.to_string())?;
+    let heads = query
+        .query_map([receipts.len()], |row| {
+            Ok(CaptureReceipt {
+                id: row.get::<_, i64>(0)?.to_string(),
+                transaction_id: row.get(1)?,
+                payload_hash: row.get(2)?,
             })
-            .map_err(|e| e.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
-        if heads.len() != receipts.len()
-            || heads.iter().zip(receipts).any(|(a, b)| {
-                a.id != b.id
-                    || a.transaction_id != b.transaction_id
-                    || a.payload_hash != b.payload_hash
-            })
-        {
-            return Err("REPLICA_CAPTURE_CONFLICT: 捕获确认不是准确队首".into());
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    if heads.len() != receipts.len()
+        || heads.iter().zip(receipts).any(|(a, b)| {
+            a.id != b.id || a.transaction_id != b.transaction_id || a.payload_hash != b.payload_hash
+        })
+    {
+        return Err("REPLICA_CAPTURE_CONFLICT: 捕获确认不是准确队首".into());
+    }
+    drop(query);
+    for receipt in receipts {
+        if !originals_verified {
+            verify_batch(db, receipt, &scope.configuration, None)?;
         }
-        drop(query);
-        for receipt in receipts {
-            db.execute(
-                "DELETE FROM replica_capture_batches WHERE id=?1",
-                [batch_id(&receipt.id)?],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    })
+        db.execute(
+            "DELETE FROM replica_capture_batches WHERE id=?1",
+            [batch_id(&receipt.id)?],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -216,6 +303,7 @@ pub struct InverseRequest {
 }
 #[derive(Deserialize)]
 pub struct CommitRequest {
+    pub witness: Option<String>,
     pub scope: CaptureScope,
     pub expected: String,
     pub bytes: String,
@@ -438,12 +526,13 @@ pub async fn replica_capture_commit(
             return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
         }
         let bytes = STANDARD.decode(payload.bytes).map_err(|e| e.to_string())?;
-        commit(
+        commit_with_witness(
             &db,
             &payload.scope,
             &payload.expected,
             &bytes,
             &payload.receipts,
+            payload.witness.as_deref(),
         )
     })
     .await

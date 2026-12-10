@@ -10,6 +10,7 @@ import {
   readFileSync,
   writeFileSync,
   copyFileSync,
+  renameSync,
   readdirSync,
   statSync,
 } from "node:fs";
@@ -142,8 +143,10 @@ for (const backend of ["desktop", "mobile"] as const)
         expect(store.checkpoint()).toEqual(checkpoint);
         const provider = new LoopbackReplicaProvider(relay.url, relay.token),
           writes: string[] = [];
+        let hiddenSource: string | undefined;
         const transport = {
-          get: provider.get.bind(provider),
+          get: (name: string) =>
+            name === hiddenSource ? Promise.resolve(undefined) : provider.get(name),
           list: provider.list.bind(provider),
           async putImmutable(name: string, bytes: Uint8Array) {
             writes.push(name);
@@ -271,9 +274,24 @@ for (const backend of ["desktop", "mobile"] as const)
         files = client();
         expect(await files.sync()).toMatchObject({ pending: 1, failed: [] });
         expect(writes.length).toBe(writesBefore);
+        await files.quarantineBytes(saved, () => undefined);
+        const cache =
+          backend === "desktop"
+            ? join(directory, "files")
+            : join(directory, "replica-resources", hash("library"));
+        const cached = [
+          join(cache, "blobs", id + ".bin"),
+          join(cache, "chunks", part.sha256 + ".part"),
+        ];
+        for (const path of cached) renameSync(path, path + ".offline");
+        hiddenSource = oldName;
+        if (native) await native.request({ action: "reopen" });
+        files = client();
         const releaseInspection = inspectReplicaResourceGc(current, mark, 52);
         expect(await files.prepareGcRelease(releaseInspection, () => undefined)).toBe(true);
         expect(current.resourceCollectionHeld()).toBe(true);
+        for (const path of cached) renameSync(path + ".offline", path);
+        hiddenSource = undefined;
         expect(await provider.get(nextName)).toEqual(Uint8Array.from(original));
         db.prepare("INSERT INTO replica_resource_gc_releases VALUES(?,'released')").run(
           Buffer.from(saved.id, "hex")

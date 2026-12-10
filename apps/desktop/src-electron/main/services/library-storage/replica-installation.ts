@@ -8,6 +8,8 @@ import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-dr
 import { requireCurrentReplicaRegistration } from "@tau/database-replication/registration";
 import {
   readReplicaJoinSource,
+  cachedReplicaJoinRead,
+  assertReplicaJoinSchema,
   type ReplicaJoinObjectProvider,
 } from "@tau/database-replication/rollup-join";
 import {
@@ -19,6 +21,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { desktopReplicaJoinPages } from "../../modules/database-replication/join-pages";
 import { ReplicaDriver } from "../../modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../modules/database-replication/codecs";
 import { createReplicaChangesetFile } from "../../modules/database-replication/changeset-file";
@@ -73,6 +76,12 @@ export async function installDesktopReplicaLibrary(
         ).desktopMainReplicaStoreOptions(policies)
       : {};
     await current();
+    const pageDirectory = path.join(
+      input.profileDirectory,
+      `replica-join-pages-${prepared.candidate.id}`
+    );
+    const pages = desktopReplicaJoinPages(pageDirectory);
+    const cacheRead = cachedReplicaJoinRead(name => input.checkpointProvider.get(name), pages);
     let planningDirectory: string | undefined;
     try {
       await prepareDriverReplicaJoin(
@@ -104,7 +113,19 @@ export async function installDesktopReplicaLibrary(
         },
         {
           check: validate,
-          beforeCommit: current,
+          async beforeCommit() {
+            await current();
+            if (storeOptions.protocolEpoch !== undefined && storeOptions.protocolEpoch >= 2)
+              await assertReplicaJoinSchema(
+                input.checkpointProvider,
+                registration,
+                inspected.profile.hash,
+                SCHEMA_REVISION,
+                storeOptions.protocolEpoch,
+                storeOptions.compatibleReadEpochs
+              );
+            await current();
+          },
           async createDriver(image) {
             await current();
             planningDirectory ??= await fs.mkdtemp(path.join(os.tmpdir(), "tau-replica-plan-"));
@@ -123,7 +144,7 @@ export async function installDesktopReplicaLibrary(
               {
                 async get(name) {
                   await current();
-                  const value = await input.checkpointProvider.get(name);
+                  const value = await cacheRead(name);
                   await current();
                   return value;
                 },
@@ -141,7 +162,9 @@ export async function installDesktopReplicaLibrary(
               registration,
               profile,
               SCHEMA_REVISION,
-              storeOptions.protocolEpoch
+              storeOptions.protocolEpoch,
+              undefined,
+              storeOptions.compatibleReadEpochs
             );
           },
         }
@@ -152,6 +175,7 @@ export async function installDesktopReplicaLibrary(
     await current();
     if (!assertMainReplicaRegistration(db, registration))
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选基线未就绪，禁止发布");
+    await pages.clear().catch(() => undefined);
     registration = await input.registrations.update(registration, { phase: "active" });
     validate();
     return { ...prepared, registration };

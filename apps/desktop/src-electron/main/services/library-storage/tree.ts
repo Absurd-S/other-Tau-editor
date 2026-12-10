@@ -1,8 +1,8 @@
 import fs from "node:fs/promises";
 import { constants, createReadStream } from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
-import { isMissingFile, LibraryStorageError } from "./error";
+import { createHash, randomUUID } from "node:crypto";
+import { isMissingFile, libraryFileDiagnosticCode, LibraryStorageError } from "./error";
 import { containsPath, isAbsoluteDirectory } from "./files";
 import { copyLibraryPermissions, makeLibraryDirectoryPrivate } from "./platform-directories";
 
@@ -271,7 +271,10 @@ async function discardCreated(
         continue;
       if (identity(await fs.lstat(filename)) === identity(info)) await fs.unlink(filename);
     } catch (error) {
-      if (!isMissingFile(error)) console.warn("[LibraryStorage] 保留未能安全回收的候选文件", error);
+      if (!isMissingFile(error))
+        console.warn("[LibraryStorage] 保留未能安全回收的候选文件", {
+          code: libraryFileDiagnosticCode(error),
+        });
     }
   }
   for (const created of [...directories].reverse()) {
@@ -283,7 +286,9 @@ async function discardCreated(
     } catch (error) {
       const code = error instanceof Error && "code" in error ? error.code : undefined;
       if (!isMissingFile(error) && code !== "ENOTEMPTY" && code !== "EEXIST")
-        console.warn("[LibraryStorage] 候选目录清理失败", error);
+        console.warn("[LibraryStorage] 候选目录清理失败", {
+          code: libraryFileDiagnosticCode(error),
+        });
     }
   }
 }
@@ -318,7 +323,7 @@ export async function copyLibraryTree(
   const createdDirectories: Array<{ relative: string; inode: string }> = [];
   const copied: LibraryTree = { files: [], directories: [...original.directories] };
   let bytes = 0;
-  let copyingFile: string | undefined;
+  const operationId = randomUUID();
   try {
     for (const relative of original.directories) {
       if (!relative) continue;
@@ -327,7 +332,6 @@ export async function copyLibraryTree(
       createdDirectories.push({ relative, inode: inode(await fs.lstat(directory)) });
     }
     for (const file of original.files) {
-      copyingFile = file.relative;
       const input = await assertRealFile(source, file.relative);
       if (identity(await fs.lstat(input)) !== file.identity)
         throw new LibraryStorageError("source-changed", "原文件已经变化，请重新准备迁移");
@@ -372,7 +376,9 @@ export async function copyLibraryTree(
             try {
               report?.(bytes, total);
             } catch (error) {
-              console.warn("[LibraryStorage] 复制进度通知失败", error);
+              console.warn("[LibraryStorage] 复制进度通知失败", {
+                code: libraryFileDiagnosticCode(error),
+              });
             }
           }
           await writer.sync();
@@ -389,7 +395,6 @@ export async function copyLibraryTree(
         await reader.close();
       }
     }
-    copyingFile = undefined;
     await copyLibraryPermissions(source, target, [
       ...copied.files.map(file => file.relative),
       ...copied.directories.filter(Boolean).reverse(),
@@ -405,12 +410,10 @@ export async function copyLibraryTree(
     return copied;
   } catch (error) {
     console.error("[LibraryStorage] 复制或逐文件校验失败", {
-      source,
-      target,
-      file: copyingFile,
+      operationId,
+      code: libraryFileDiagnosticCode(error),
       copiedBytes: bytes,
       totalBytes: total,
-      stack: error instanceof Error ? (error.stack ?? error.message) : String(error),
     });
     await discardCreated(source, target, createdFiles, createdDirectories);
     throw error;

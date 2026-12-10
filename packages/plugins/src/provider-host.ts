@@ -56,8 +56,9 @@ export class RendererSyncRegistry {
         "createFileIfAbsent",
       ] as const)
         if (typeof provider?.[method] !== "function") throw new Error("同步提供方实现不完整");
+      const capabilities = { deleteObjects: typeof provider.deleteObjects === "function" };
       this.sessions.set(request.session, { registration, provider, pending: new Set() });
-      return;
+      return capabilities;
     }
     const session = this.sessions.get(request.session);
     if (request.kind === "close") {

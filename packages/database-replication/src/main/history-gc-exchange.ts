@@ -1,8 +1,6 @@
 import {
   canonicalJson,
-  decodeReplicaEvent,
   encodeReplicaEvent,
-  readReplicaPublicationFrame,
   wrapReplicaPublicationFrame,
   replicaEventId,
   referenceKey,
@@ -23,6 +21,7 @@ import { inspectReplicaHistoryGc } from "./history-gc-participant";
 import {
   restoreReplicaHistoryGcAncestors,
   hydrateReplicaHistoryGcPayloads,
+  replicaHistoryPayloadEdges,
   type observeReplicaHistoryGc,
 } from "./history-gc";
 import type { CapturedRow, NativeScalar } from "../driver";
@@ -124,16 +123,16 @@ function frameFor(store: ReplicaStore, event: ReplicaEvent) {
     )
     .pluck()
     .get(event.id);
-  const raw = encodeReplicaEvent(event);
+  const raw = store.driver.db
+    .prepare("SELECT payload FROM replica_events WHERE id=? AND equivocated=0")
+    .pluck()
+    .get(event.id);
+  if (!(raw instanceof Uint8Array)) return invalid();
   if (group === undefined) return raw;
   if (typeof group !== "string") return invalid();
   const frame = wrapReplicaPublicationFrame(raw, group),
-    publication = readReplicaPublicationFrame(frame, store.frameProfile(frame), store.limits);
-  if (
-    !publication ||
-    publication.group.events.length !== 1 ||
-    publication.group.events[0] !== event.id
-  )
+    publication = store.readStoredFrame(frame).group;
+  if (!publication || publication.events.length !== 1 || publication.events[0] !== event.id)
     return invalid();
   return frame;
 }
@@ -149,11 +148,7 @@ export function committedReplicaHistoryGc(store: ReplicaStore, plan: Uint8Array,
     .get(eventId) as { payload: Uint8Array; equivocated: number | bigint } | undefined;
   if (!existing) return;
   if (Number(existing.equivocated)) return invalid();
-  const event = decodeReplicaEvent(
-    existing.payload,
-    store.frameProfile(existing.payload),
-    store.limits
-  );
+  const event = store.readStoredEvent(existing.payload);
   try {
     validateEvent(store, { mark, issuer }, event);
   } catch (error) {
@@ -371,6 +366,13 @@ export function prepareReplicaHistoryGcApply(
     visited = new Set<string>(),
     active = new Set<string>(),
     stack = [...roots].map(id => ({ id, exit: false }));
+  const reference = (value: NativeScalar | undefined) => {
+    if (value === null || (typeof value === "string" && value.length > 0)) return value;
+    throw new Error("REPLICA_HISTORY_GC_INVALID");
+  };
+  const previous = db
+    .prepare("SELECT previous_id FROM content_history_versions WHERE id=?")
+    .pluck();
   while (stack.length) {
     const item = stack.pop()!;
     if (item.exit) {
@@ -393,14 +395,19 @@ export function prepareReplicaHistoryGcApply(
     }
     active.add(item.id);
     stack.push({ id: item.id, exit: true });
-    for (const next of [
-      Number(value.checkpoint) === 1 ? null : value.previous_id,
-      value.target_id,
-    ]) {
-      if (next === null) continue;
-      if (typeof next !== "string" || !next) throw new Error("REPLICA_HISTORY_GC_INVALID");
-      stack.push({ id: next, exit: false });
-    }
+    for (const next of replicaHistoryPayloadEdges(
+      Number(value.checkpoint) === 1,
+      reference(value.previous_id),
+      reference(value.target_id),
+      roots.has(item.id),
+      target =>
+        reference(
+          planned.has(target)
+            ? planned.get(target)!.previous_id
+            : (previous.get(target) as NativeScalar | undefined)
+        )
+    ))
+      if (next !== null) stack.push({ id: next, exit: false });
   }
   if (!needed.size) return;
   const result = hydrateReplicaHistoryGcPayloads(store, needed, replicaHistoryGcOriginals(store));
@@ -429,11 +436,7 @@ export function executeReplicaHistoryGc(
     .get(eventId) as { payload: Uint8Array; equivocated: number | bigint } | undefined;
   if (existing) {
     if (Number(existing.equivocated)) return invalid();
-    const event = decodeReplicaEvent(
-      existing.payload,
-      store.frameProfile(existing.payload),
-      store.limits
-    );
+    const event = store.readStoredEvent(existing.payload);
     validateEvent(store, permission, event);
     const frame = frameFor(store, event);
     return { event: event.id, frame, publication: historyGcPublication(authorization, frame) };
@@ -480,14 +483,7 @@ export function admitReplicaHistoryGcPublication(
     if (permission.mark.scope.protocolEpoch !== store.protocolEpoch) return invalid();
     const phase = replicaCollectionGcPhase(store, permission.id);
     if (purpose === "publish" ? phase !== "held" : phase === "absent") return invalid();
-    const parsed = readReplicaPublicationFrame(
-        input.frame,
-        store.frameProfile(input.frame),
-        store.limits
-      ),
-      event =
-        parsed?.event ??
-        decodeReplicaEvent(input.frame, store.frameProfile(input.frame), store.limits);
+    const { event, eventBytes } = store.readStoredFrame(input.frame);
     validateEvent(store, permission, event);
     const original = store.driver.db
       .prepare("SELECT payload,equivocated FROM replica_events WHERE id=?")
@@ -495,7 +491,7 @@ export function admitReplicaHistoryGcPublication(
     if (
       !original ||
       Number(original.equivocated) ||
-      bytesHash(original.payload) !== bytesHash(encodeReplicaEvent(event)) ||
+      bytesHash(original.payload) !== bytesHash(eventBytes) ||
       bytesHash(frameFor(store, event)) !== bytesHash(input.frame)
     )
       return invalid();
@@ -522,13 +518,8 @@ export async function acceptReplicaHistoryGc(
     permission.mark.scope.profile !== store.frameProfile(frame).hash
   )
     return invalid();
-  const publication = readReplicaPublicationFrame(frame, store.frameProfile(frame), store.limits),
-    event =
-      publication?.event ?? decodeReplicaEvent(frame, store.frameProfile(frame), store.limits);
-  if (
-    publication &&
-    (publication.group.events.length !== 1 || publication.group.events[0] !== event.id)
-  )
+  const { group: publication, event } = store.readStoredFrame(frame);
+  if (publication && (publication.events.length !== 1 || publication.events[0] !== event.id))
     return invalid();
   validateEvent(store, permission, event);
   if (

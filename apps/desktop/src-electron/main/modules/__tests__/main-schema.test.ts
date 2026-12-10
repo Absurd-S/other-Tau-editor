@@ -50,7 +50,21 @@ it("整理完成后捕获状态提交失败可冷重开恢复，隐藏rowid和�
     expect(raw()).toEqual(before);
     database.close();
     database = new Database(file);
-    expect(packReplicaMetadata(database)).toBe(true);
+    const other = new Database(file);
+    try {
+      database.function("compete_for_receipt", () => {
+        expect(() => packReplicaMetadata(other)).toThrow("REPLICA_UPGRADE_STALE");
+        return 1;
+      });
+      database.exec(
+        "CREATE TEMP TRIGGER compete BEFORE UPDATE ON replica_capture_state BEGIN SELECT compete_for_receipt(); END"
+      );
+      expect(packReplicaMetadata(database)).toBe(true);
+      expect(packReplicaMetadata(other)).toBe(false);
+      database.exec("DROP TRIGGER compete");
+    } finally {
+      other.close();
+    }
     expect(replicaSchemaCookieMatches(database, String(cookie))).toBe(true);
     expect(raw()).toEqual(before);
     expect(database.prepare("SELECT schema_cookie FROM replica_capture_state").pluck().get()).toBe(

@@ -2,11 +2,9 @@
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
-import Database from "better-sqlite3";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import type Database from "better-sqlite3";
+import { writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
@@ -19,7 +17,7 @@ import {
 } from "@tau/database-replication/main/storage";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
+import { initializeReplicaMainSchema } from "../../main/modules/main-schema";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
@@ -31,11 +29,14 @@ import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
-import { nativeResourcePort } from "./native-resource-port";
+import {
+  openBusinessBrowserFixture,
+  createBusinessBrowserServer,
+  sourceFileHash,
+} from "./business-browser-fixture";
 import { webLineagePolicies } from "./web-lineage-fixture";
 import type {} from "../../../../mobile/validation/replication/business-entry";
 
-const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const logical = (db: Database.Database) =>
   db
     .prepare(
@@ -47,27 +48,17 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
   "网页剪藏及弱谱系在真实副本双向重映射，同号创建和历史缺失目标不会串绑，失败与重开后收敛",
   async () => {
     const fullProfile = process.env.TAU_STAGE3_BUSINESS_STRESS === "1";
-    const material = JSON.parse(
-      readFileSync(
-        resolve("../../output/replica-business/mobile-resource-input-latest.json"),
-        "utf8"
-      )
-    ) as { directory: string };
-    const sourceFile = join(material.directory, "main.db"),
-      sourceHash = hash(readFileSync(sourceFile));
-    const directory = resolve("../../output/replica-business/web-lineage-browser", randomUUID());
-    mkdirSync(directory, { recursive: true });
-    const original = new Database(sourceFile, { readonly: true, fileMustExist: true }),
-      file = join(directory, "main.db");
-    await original.backup(file);
-    original.close();
-    const db = new Database(file);
-    ensureMainSchema(db);
-    db.pragma("foreign_keys=ON");
-    const documents = db
-      .prepare("SELECT content_id,document_id FROM content_documents ORDER BY document_id LIMIT 2")
-      .all() as { content_id: number; document_id: string }[];
-    if (documents.length !== 2) throw new Error("two actual documents required");
+    const {
+      sourceFile,
+      sourceHash,
+      directory,
+      file,
+      db,
+      sourceId,
+      generation,
+      documents,
+      openNative,
+    } = await openBusinessBrowserFixture("web-lineage-browser");
     CardTable.buildCardFromContent(db, documents[0].content_id);
     const card = db.prepare("SELECT id,content_id FROM cards ORDER BY id LIMIT 1").get() as
       | { id: number; content_id: number }
@@ -76,12 +67,10 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
     const policies = fullProfile
         ? auditMainReplicationCatalog(readReplicationCatalog(db)).policies
         : webLineagePolicies(db),
-      storeOptions = fullProfile
-        ? mainReplicaStoreOptions(policies, { content: contentReplicaProjection })
-        : { projector: contentReplicaProjection };
+      storeOptions = mainReplicaStoreOptions(policies, { content: contentReplicaProjection });
     const baseline = await ReplicaStore.open(
       new ReplicaDriver({}, file),
-      { source: "library", epoch: "web-lineage", actor: "mobile" },
+      { source: sourceId, epoch: "web-lineage", actor: "mobile" },
       policies,
       undefined,
       undefined,
@@ -91,88 +80,25 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
     if (fullProfile) baseline.write(db => rememberMainReplicaProfile(db, baseline.profile));
     const checkpoint = baseline.checkpoint(),
       configuration = {
-        sourceId: "library",
-        generation: "generation",
+        sourceId,
+        generation,
         epoch: "web-lineage",
         actor: "mobile",
         profileHash: baseline.profile.hash,
-        tables: fullProfile
-          ? mainReplicaCaptureTables(policies)
-          : [
-              ...new Set([
-                ...Object.entries(policies)
-                  .filter(([, policy]) => policy.scope !== "local")
-                  .map(([name]) => name),
-              ]),
-            ]
-              .filter(name => !name.startsWith("replica_"))
-              .sort(),
+        tables: mainReplicaCaptureTables(policies),
       };
     baseline.close();
     const savedState = db.prepare("SELECT * FROM replica_state").get() as Record<string, unknown>;
     db.exec("DELETE FROM replica_state");
-    const openNative = () =>
-      nativeResourcePort(directory, join(directory, "native.log"), {
-        test: "database::capture::tests::native_capture_ports",
-        environment: { TAU_NATIVE_CAPTURE_DB: file },
-        marker: "TAU_NATIVE_CAPTURE_REPLY:",
-      });
     let port = openNative();
     let desktop: ReplicaStore | undefined,
       full: ReplicaStore | undefined,
       sync: AutomaticReplicaSync | undefined,
       browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
-    const site = join(directory, "site");
-    await build({
-      configFile: false,
-      root: resolve("../mobile"),
-      logLevel: "error",
-      build: {
-        outDir: site,
-        rolldownOptions: { input: resolve("../mobile/validation/replication/business.html") },
-      },
-    });
-    const server = await createServer({
-      configFile: false,
-      root: site,
-      logLevel: "error",
-      plugins: [
-        {
-          name: "native-web-lineage-verification",
-          configureServer(current) {
-            current.middlewares.use((request, response, next) => {
-              if (request.url !== "/replica-native") {
-                next();
-                return;
-              }
-              void (async () => {
-                try {
-                  let raw = "";
-                  for await (const chunk of request) raw += String(chunk);
-                  const result = await port.request(JSON.parse(raw));
-                  response.setHeader("content-type", "application/json");
-                  response.end(JSON.stringify({ result }));
-                } catch (error) {
-                  response.statusCode = 500;
-                  response.end(
-                    JSON.stringify({
-                      error: error instanceof Error ? error.message : String(error),
-                    })
-                  );
-                }
-              })();
-            });
-          },
-        },
-      ],
-      server: {
-        hmr: false,
-        host: "127.0.0.1",
-        port: 0,
-        proxy: { "/objects": relay.url, "/changes": relay.url },
-      },
-    });
+    const server = await createBusinessBrowserServer(directory, relay.url, input =>
+      port.request(input)
+    );
     let calls = 0,
       faults = 0,
       reopens = 0,
@@ -191,7 +117,7 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
         else driver.db.exec(schema);
         return ReplicaStore.open(
           driver,
-          { source: "library", epoch: configuration.epoch, actor },
+          { source: sourceId, epoch: configuration.epoch, actor },
           policies,
           checkpoint,
           undefined,
@@ -453,7 +379,7 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
       }
       expect(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
       expect(errors).toEqual([]);
-      expect(hash(readFileSync(sourceFile))).toBe(sourceHash);
+      expect(sourceFileHash(sourceFile)).toBe(sourceHash);
       const diagnostics = await page.evaluate(() => window.mobileBusiness.diagnostics());
       await page.evaluate(() => window.mobileBusiness.close());
       await db.backup(join(directory, "final-native.db"));

@@ -10,16 +10,24 @@ type Call = (
 export class PluginReplicaProvider implements ReplicaObjectProvider {
   #closed = false;
   #closing: Promise<void> | undefined;
+  readonly deleteObjects?: NonNullable<ReplicaObjectProvider["deleteObjects"]>;
   constructor(
     readonly root: string,
     private readonly call: Call,
     private readonly release: () => Promise<void>,
     readonly maxObjectBytes = 128 * 1024 * 1024,
-    private readonly current: () => boolean = () => true
+    private readonly current: () => boolean = () => true,
+    capabilities?: unknown
   ) {
     if (!/^tau-replica-v1\/[a-f0-9]{64}\/$/.test(root)) throw new Error("插件复制资料库范围无效");
     if (!Number.isSafeInteger(maxObjectBytes) || maxObjectBytes < 1)
       throw new Error("插件复制对象预算无效");
+    if (
+      capabilities &&
+      typeof capabilities === "object" &&
+      Reflect.get(capabilities, "deleteObjects") === true
+    )
+      this.deleteObjects = names => this.remove(names);
   }
   isCurrent(): boolean {
     return !this.#closed && this.current();
@@ -75,7 +83,7 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
     if (!stored) throw new Error("同步提供方未能确认对象已保存", { cause: writeError });
     if (bytesHash(stored) !== expected) throw new Error("不可变同步对象内容冲突");
   }
-  async list(prefix: string, after?: string): Promise<{ names: string[] }> {
+  async list(prefix: string, after?: string): Promise<{ names: string[]; next?: string }> {
     this.name(prefix, true);
     if (after !== undefined) {
       this.name(after);
@@ -93,10 +101,11 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
       if (seen.has(file.path)) throw new Error("同步插件返回重复对象");
       seen.add(file.path);
     }
-    // 现有 SDK 在插件内完成分页；这里不把完整列举伪装成远端增量游标。
-    return { names: [...seen].filter(name => after === undefined || name > after).sort() };
+    const remaining = [...seen].filter(name => after === undefined || name > after).sort();
+    const names = remaining.slice(0, 256);
+    return remaining.length > names.length ? { names, next: names.at(-1) } : { names };
   }
-  async deleteObjects(input: readonly string[]) {
+  private async remove(input: readonly string[]) {
     const names = replicaDeletionNames(input);
     names.forEach(name => this.name(name));
     if (!names.length) return { deleted: [] };

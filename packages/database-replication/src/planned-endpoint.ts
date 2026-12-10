@@ -1,3 +1,4 @@
+import { readReplicaDelta, type ReplicaDeltaSpool, type ReplicaChangesetSource } from "./changeset";
 import { ReplicaDiagnostics, replicaDiagnosticId } from "./diagnostics";
 import { Buffer } from "./bytes";
 import type Database from "better-sqlite3";
@@ -84,6 +85,14 @@ export interface PlannedReplicaCommit {
   readonly verification?: ReplicaCommitVerification;
 }
 export interface PlannedReplicaAccess {
+  stream?: {
+    create(): Promise<ReplicaDeltaSpool>;
+    commit(input: {
+      expected: string;
+      changes: ReplicaChangesetSource;
+      sequences: Readonly<Record<string, string>>;
+    }): Promise<string | null>;
+  };
   request(input: Readonly<Record<string, unknown>>): Promise<unknown>;
   createDriver(image: Uint8Array): ReplicaDriver;
   openSnapshot?(): Promise<{ token: string; driver: ReplicaDriver }>;
@@ -254,6 +263,7 @@ export class PlannedReplicaEndpoint {
         let stopNotices: (() => void) | undefined;
         let effects: PlannedReplicaEffects | undefined;
         let retention: PlannedReplicaRetention | undefined;
+        let release: (() => Promise<void>) | undefined;
         let attempted = false,
           acknowledged = false;
         try {
@@ -327,30 +337,44 @@ export class PlannedReplicaEndpoint {
           if (retain) retention = await this.access.retention?.(token);
           const result = await operation(store, retention);
           this.access.check();
-          const delta = driver.takeDelta();
+          const staged = await readReplicaDelta(driver, this.access.stream?.create);
+          release = staged.release;
+          const delta = staged.bytes;
+          const length = delta?.length ?? staged.changes!.byteLength;
           const sequences = allocatorSequences(driver, this.access.allocators);
-          if (!delta.length && canonicalJson(sequences) === canonicalJson(originalSequences)) {
+          if (!length && canonicalJson(sequences) === canonicalJson(originalSequences)) {
             effects?.publish();
             return result;
           }
           attempted = true;
-          const verification = store.verifyCommitMaterial({
-            expected: token,
-            bytes: delta,
-            sequences,
-          });
-          const committed = await this.access.request({
-            command: "commit",
-            expected: token,
-            bytes: delta.toString("base64"),
-            sequences,
-            crashBeforeCommit,
-          });
+          const verification =
+            delta &&
+            store.verifyCommitMaterial({
+              expected: token,
+              bytes: delta,
+              sequences,
+            });
+          const appliedToken = staged.changes
+            ? await this.access.stream!.commit({
+                expected: token,
+                changes: staged.changes,
+                sequences,
+              })
+            : undefined;
+          const committed = staged.changes
+            ? { applied: appliedToken !== null, token: appliedToken }
+            : await this.access.request({
+                command: "commit",
+                expected: token,
+                bytes: staged.bytes!.toString("base64"),
+                sequences,
+                crashBeforeCommit,
+              });
           this.access.check();
           if (!committed || typeof committed !== "object") throw new Error("手机提交回执无效");
           if (Reflect.get(committed, "applied") !== true) {
             this.#staleCommits++;
-            this.#trace.emit("commit", "stale", { bytes: delta.length, role: "source" });
+            this.#trace.emit("commit", "stale", { bytes: length, role: "source" });
             this.discardCache();
             continue;
           }
@@ -358,21 +382,22 @@ export class PlannedReplicaEndpoint {
           if (typeof committedToken !== "string") throw new Error("手机提交缺少事务内核验水位");
           acknowledged = true;
           this.#trace.emit("commit", "installed", {
-            bytes: delta.length,
+            bytes: length,
             role: "source",
             tables: [...new Set(notices.flatMap(change => change.tables))],
             commitHash: replicaDiagnosticId(committedToken),
             durationMs: Date.now() - started,
           });
           this.#cache.token = committedToken;
-          this.#deltaBytes += delta.length;
-          await this.access.committed?.({
-            expected: token,
-            token: committedToken,
-            bytes: delta,
-            sequences,
-            verification,
-          });
+          this.#deltaBytes += length;
+          if (delta)
+            await this.access.committed?.({
+              expected: token,
+              token: committedToken,
+              bytes: delta,
+              sequences,
+              verification,
+            });
           effects?.publish();
           for (const change of notices)
             for (const listener of this.#listeners)
@@ -398,7 +423,11 @@ export class PlannedReplicaEndpoint {
             stopNotices?.();
             if (driver?.db.open) driver.stopDelta();
           } finally {
-            await retention?.close();
+            try {
+              await retention?.close();
+            } finally {
+              await release?.();
+            }
           }
         }
       }
@@ -485,14 +514,34 @@ export class PlannedReplicaEndpoint {
   write<T>(body: (database: Database.Database) => T, crashBeforeCommit = false): Promise<T> {
     return this.mutate(store => store.write(body), undefined, crashBeforeCommit);
   }
-  receive(bytes: Uint8Array): Promise<"known" | "incompatible" | "invalid"> {
-    return this.mutate(store => store.receive(bytes));
+  legacyFieldFrameEpoch(frame: Uint8Array): Promise<2 | undefined> {
+    return this.mutate(store => store.legacyFieldFrameEpoch(frame));
+  }
+  receive(
+    bytes: Uint8Array,
+    sourceProtocolEpoch?: number
+  ): Promise<"known" | "incompatible" | "invalid"> {
+    return this.mutate(store => store.receive(bytes, sourceProtocolEpoch));
   }
   retryIncompatibleInputs(): Promise<number> {
     return this.mutate(store => store.retryIncompatibleInputs());
   }
   schemaHistory(): Promise<Uint8Array | undefined> {
     return this.mutate(store => store.schemaHistory());
+  }
+  readFieldObject(
+    kind: "chunks" | "pages" | "roots",
+    hash: string
+  ): Promise<Uint8Array | undefined> {
+    return this.mutate(store => store.readFieldObject(kind, hash));
+  }
+  writeFieldObject(
+    kind: "chunks" | "pages" | "roots",
+    hash: string,
+    bytes: Uint8Array
+  ): Promise<void> {
+    const frozen = Uint8Array.from(bytes);
+    return this.mutate(store => store.writeFieldObject(kind, hash, frozen));
   }
   schemaMaterial(): Promise<Uint8Array> {
     return this.mutate(store => store.schemaMaterial());

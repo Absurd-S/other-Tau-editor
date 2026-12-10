@@ -411,7 +411,7 @@ it("未观察正文准备回执的旧捕获配置拒绝启动规划，等待显�
 });
 
 it.each([1, 2])(
-  "旧调用方参数%d不改写正式协议代次，越库或其他代次不接触提供方",
+  "旧调用方参数%d不改写正式协议代次，只允许同库已登记的当前与旧滚动原件",
   async protocolEpoch => {
     const scope = {
       database: "library",
@@ -430,6 +430,8 @@ it.each([1, 2])(
     const root = rollupRoot(currentEpoch);
     const manifest = `${root}manifests/${"b".repeat(64)}.json`,
       part = `${root}parts/${"c".repeat(64)}.bin`;
+    const previousPart = `${rollupRoot(currentEpoch - 1)}parts/${"c".repeat(64)}.bin`;
+    const canJoinPrevious = currentEpoch === 3 && REPLICA_VERSION.compatibleReadEpochs.includes(2);
     const reads: string[] = [],
       lists: string[] = [],
       results: WorkerNativeReply[] = [];
@@ -437,7 +439,9 @@ it.each([1, 2])(
     let sequence = 0;
     const pending = new Map<number, (reply: WorkerNativeReply) => void>();
     async function send(
-      message: Omit<Extract<WorkerReplicaReply, { type: "checkpoint" }>, "id"> | { type: "rollups" }
+      message:
+        | Omit<Extract<WorkerReplicaReply, { type: "checkpoint" }>, "id">
+        | { type: "rollups" | "joinSchema" }
     ) {
       const id = ++sequence;
       const promise = new Promise<WorkerNativeReply>(resolve => pending.set(id, resolve));
@@ -461,11 +465,12 @@ it.each([1, 2])(
           if (value.method !== "bootstrap") throw new Error("unexpected worker call");
           expect(value.input.options.protocolEpoch).toBe(currentEpoch);
           await send({ type: "rollups" });
+          await send({ type: "joinSchema" });
           for (const name of [
             part,
             manifest,
             `${rollupRoot(currentEpoch + 1)}parts/${"c".repeat(64)}.bin`,
-            `${rollupRoot(currentEpoch - 1)}parts/${"c".repeat(64)}.bin`,
+            previousPart,
             part.replace("tau-replica-v1/", "other-library/"),
           ])
             await send({ type: "checkpoint", name });
@@ -493,13 +498,25 @@ it.each([1, 2])(
           },
           async list(prefix) {
             lists.push(prefix);
-            return { names: [manifest] };
+            return {
+              names: prefix.endsWith("/schema/")
+                ? [prefix + "epoch-2/2/" + "b".repeat(64) + ".json"]
+                : [manifest],
+            };
           },
         }
       );
-      expect(results.map(reply => reply.ok)).toEqual([true, true, true, false, false, false]);
-      expect(reads).toEqual([part, manifest]);
-      expect(lists).toEqual([`${root}manifests/`]);
+      expect(results.map(reply => reply.ok)).toEqual([
+        true,
+        false,
+        true,
+        true,
+        false,
+        canJoinPrevious,
+        false,
+      ]);
+      expect(reads).toEqual([part, manifest, ...(canJoinPrevious ? [previousPart] : [])]);
+      expect(lists).toEqual([`${root}manifests/`, root.split("data/epoch-")[0] + "schema/"]);
     } finally {
       vi.unstubAllGlobals();
     }

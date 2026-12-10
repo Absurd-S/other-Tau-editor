@@ -1,10 +1,13 @@
+import { replicaJoinRollupEpochs } from "@tau/database-replication/rollup-join";
 import type { ReplicaHistoryGcPort } from "@tau/database-replication/main/history-gc-endpoint";
+import { replicaCheckpointPrefix } from "@tau/database-replication/checkpoint-transfer";
 import { replicaPlanningDirectory } from "../replica-file-snapshot";
 import { replicaChangesDirectory } from "../replica-changeset-transfer";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { schemaHistoryObjectName } from "@tau/database-replication/transport";
 import {
-  listReplicaRollupManifests,
+  assertReplicaJoinSchema,
+  readReplicaRollupListPage,
   type ReplicaJoinObjectProvider,
 } from "@tau/database-replication/rollup-join";
 import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
@@ -204,22 +207,58 @@ async function createWorkerClient(
           reply({ type: "nativeReply", id: data.id, ok: true, value });
           return;
         }
-        if (data.type === "rollups") {
+        if (data.type === "rollups" || data.type === "joinSchema") {
           if (
             frozenOptions.bootstrap !== "join" ||
-            !checkpointProvider ||
+            !checkpointProvider?.list ||
             frozenOptions.protocolEpoch === undefined ||
             frozenOptions.protocolEpoch < 2
           )
             throw new Error("REPLICA_REQUEST_INVALID: 工作线程未登记滚动读取");
-          const value = await trackLibraryRequest(
-            listReplicaRollupManifests(checkpointProvider, {
-              source: frozen.configuration.sourceId,
-              epoch: frozen.configuration.epoch,
-              protocolEpoch: frozenOptions.protocolEpoch,
-            }),
-            "replica_rollup_list"
-          );
+          const epoch =
+            data.type === "rollups" && data.protocolEpoch !== undefined
+              ? data.protocolEpoch
+              : frozenOptions.protocolEpoch;
+          if (
+            !replicaJoinRollupEpochs(
+              frozenOptions.protocolEpoch,
+              frozenOptions.compatibleReadEpochs
+            ).includes(epoch)
+          )
+            throw new Error("REPLICA_REQUEST_INVALID");
+          const scope = {
+            source: frozen.configuration.sourceId,
+            epoch: frozen.configuration.epoch,
+            protocolEpoch: epoch,
+          };
+          if (
+            data.type === "rollups" &&
+            data.after !== undefined &&
+            (typeof data.after !== "string" || !data.after || data.after.length > 4096)
+          )
+            throw new Error("REPLICA_REQUEST_INVALID");
+          const value =
+            data.type === "rollups"
+              ? await trackLibraryRequest(
+                  readReplicaRollupListPage(checkpointProvider, scope, data.after),
+                  "replica_rollup_list"
+                )
+              : await trackLibraryRequest(
+                  assertReplicaJoinSchema(
+                    checkpointProvider,
+                    frozenOptions.profileAnchor ?? {
+                      sourceId: scope.source,
+                      epoch: scope.epoch,
+                      schemaRevision: frozenOptions.schemaRevision,
+                      profileHash: frozen.configuration.profileHash,
+                    },
+                    frozen.configuration.profileHash,
+                    frozenOptions.schemaRevision,
+                    scope.protocolEpoch,
+                    frozenOptions.compatibleReadEpochs
+                  ),
+                  "replica_join_schema"
+                );
           active();
           reply({ type: "nativeReply", id: data.id, ok: true, value });
           return;
@@ -236,8 +275,27 @@ async function createWorkerClient(
             schemaRevision: anchor?.schemaRevision ?? frozenOptions.schemaRevision,
             profile: anchor?.profileHash ?? frozen.configuration.profileHash,
           };
-          const prefix = `${libraryObjectRoot(frozen.configuration.sourceId, frozen.configuration.epoch)}data/${origin.schemaRevision}/${origin.profile}/`;
-          const tail = data.name.startsWith(prefix) ? data.name.slice(prefix.length) : "";
+          const libraryRoot = libraryObjectRoot(
+            frozen.configuration.sourceId,
+            frozen.configuration.epoch
+          );
+          const prefixes = [
+            replicaCheckpointPrefix(libraryRoot, origin),
+            replicaCheckpointPrefix(libraryRoot, origin, frozenOptions.protocolEpoch),
+          ];
+          const prefix = prefixes.find(prefix => data.name.startsWith(prefix));
+          const tail = prefix ? data.name.slice(prefix.length) : "";
+          const fieldPrefix = `${libraryRoot}data/epoch-3/fields/`;
+          const field =
+            frozenOptions.protocolEpoch === 3 &&
+            data.name.startsWith(fieldPrefix) &&
+            /^(?:chunks|pages|roots)\/[a-f0-9]{64}\.bin$/.test(data.name.slice(fieldPrefix.length));
+          const legacyEvents = `${libraryRoot}data/epoch-2/events/`;
+          const legacyFrame =
+            frozenOptions.protocolEpoch === 3 &&
+            frozenOptions.compatibleReadEpochs?.includes(2) &&
+            data.name.startsWith(legacyEvents) &&
+            /^[a-f0-9]{64}\.bin$/.test(data.name.slice(legacyEvents.length));
           const history =
             anchor?.schemaHistory &&
             data.name ===
@@ -246,14 +304,18 @@ async function createWorkerClient(
                 frozen.configuration.epoch,
                 anchor.schemaHistory
               );
-          const rollupPrefix =
-            frozenOptions.protocolEpoch !== undefined && frozenOptions.protocolEpoch >= 2
-              ? replicaRollupObjectRoot({
-                  source: frozen.configuration.sourceId,
-                  epoch: frozen.configuration.epoch,
-                  protocolEpoch: frozenOptions.protocolEpoch,
-                })
-              : undefined;
+          const rollupPrefix = replicaJoinRollupEpochs(
+            frozenOptions.protocolEpoch,
+            frozenOptions.compatibleReadEpochs
+          )
+            .map(protocolEpoch =>
+              replicaRollupObjectRoot({
+                source: frozen.configuration.sourceId,
+                epoch: frozen.configuration.epoch,
+                protocolEpoch,
+              })
+            )
+            .find(prefix => data.name.startsWith(prefix));
           const rollup =
             rollupPrefix && data.name.startsWith(rollupPrefix)
               ? data.name.slice(rollupPrefix.length)
@@ -263,6 +325,8 @@ async function createWorkerClient(
           const rollupPart = rollup !== undefined && /^parts\/[a-f0-9]{64}\.bin$/.test(rollup);
           if (
             !history &&
+            !field &&
+            !legacyFrame &&
             !rollupManifest &&
             !rollupPart &&
             tail !== "checkpoint.json" &&
@@ -278,13 +342,15 @@ async function createWorkerClient(
             value !== undefined &&
             (!(value instanceof Uint8Array) ||
               value.byteLength >
-                (history
-                  ? 64
-                  : rollupPart
-                    ? 128
-                    : rollupManifest || tail === "checkpoint.json"
-                      ? 4
-                      : 16) *
+                (field
+                  ? 1
+                  : history
+                    ? 64
+                    : rollupPart
+                      ? 128
+                      : rollupManifest || tail === "checkpoint.json"
+                        ? 4
+                        : 16) *
                   1024 *
                   1024)
           )
@@ -316,8 +382,7 @@ async function createWorkerClient(
           throw new Error("REPLICA_REQUEST_INVALID: 原生请求无效");
         if (
           (data.command === "replica_bootstrap_observe" ||
-            data.command === "replica_bootstrap_commit" ||
-            data.command === "replica_changeset_transfer") &&
+            data.command === "replica_bootstrap_commit") &&
           !frozenOptions.bootstrap &&
           mode !== "upgrade"
         )
@@ -334,18 +399,21 @@ async function createWorkerClient(
             throw new Error("REPLICA_REQUEST_INVALID: 变化流命令无效");
           if (command === "open") {
             const target = Reflect.get(incoming, "target");
-            if (
-              !target ||
-              typeof target !== "object" ||
-              Reflect.get(target, "kind") !== (mode === "upgrade" ? "upgrade" : "bootstrap")
-            )
+            const kind =
+              target && typeof target === "object" ? Reflect.get(target, "kind") : undefined;
+            const capture = kind === "capture" && mode !== "bootstrap";
+            const receive = kind === "receive" && mode === "open";
+            const upgrade = kind === "upgrade" && mode === "upgrade";
+            const bootstrap =
+              kind === "bootstrap" && mode !== "upgrade" && Boolean(frozenOptions.bootstrap);
+            if (!capture && !receive && !upgrade && !bootstrap)
               throw new Error("REPLICA_REQUEST_INVALID: 变化流用途越出线程范围");
             if (
-              mode !== "upgrade" &&
-              (frozenOptions.bootstrap === "join") !== Object.hasOwn(target, "join")
+              bootstrap &&
+              (frozenOptions.bootstrap === "join") !== Object.hasOwn(target as object, "join")
             )
               throw new Error("REPLICA_REQUEST_INVALID: 变化流与登记模式不符");
-            uploadScope = frozen;
+            uploadScope = capture ? captureScope : frozen;
           } else {
             const id = Reflect.get(incoming, "id");
             if (typeof id !== "string" || !uploadScopes.has(id))
@@ -516,7 +584,9 @@ async function createWorkerClient(
             transport("replica_snapshot_release", { payload: { scope: owner } }),
             "replica_snapshot_release"
           ),
-          ...(frozenOptions.bootstrap || mode === "upgrade"
+          ...(frozenOptions.bootstrap ||
+          mode === "upgrade" ||
+          (frozenOptions.protocolEpoch ?? 0) >= 3
             ? [
                 trackLibraryRequest(
                   transport("replica_changeset_transfer", {
@@ -627,7 +697,8 @@ export async function createMobileReplicaWorker(
     } = {
       ...opened,
       setDiagnosticRound: round => request("diagnosticRound", round),
-      receive: bytes => request("receive", bytes),
+      receive: (bytes, sourceProtocolEpoch) => request("receive", { bytes, sourceProtocolEpoch }),
+      legacyFieldFrameEpoch: frame => request("legacyFieldFrameEpoch", frame),
       retryIncompatibleInputs: () => request("retryIncompatibleInputs", undefined),
       reconcile: () => request("reconcile", undefined),
       historyCollection: {
@@ -651,6 +722,8 @@ export async function createMobileReplicaWorker(
       frames: () => request("frames", undefined),
       framesPage: after => request("framesPage", after),
       schemaHistory: () => request("schemaHistory", undefined),
+      readFieldObject: (kind, hash) => request("readFieldObject", { kind, hash }),
+      writeFieldObject: (kind, hash, bytes) => request("writeFieldObject", { kind, hash, bytes }),
       schemaMaterial: () => request("schemaMaterial", undefined),
       acceptSchema: input => request("acceptSchema", input),
       peerPosition: () => request("peerPosition", undefined),

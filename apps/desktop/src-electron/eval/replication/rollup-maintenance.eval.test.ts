@@ -3,11 +3,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { ReplicaStore } from "@tau/database-replication/store";
-import {
-  AutomaticReplicaSync,
-  bytesHash,
-  ReplicaProviderSessionChanged,
-} from "@tau/database-replication/transport";
+import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
 import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { canonicalJson, wrapReplicaPublicationFrame } from "@tau/db-schema/replication";
@@ -57,16 +53,11 @@ it("桌面自动滚动先验证完整恢复，慢移动端确认后才裁剪；�
     deleted: string[] = [],
     snapshots: string[] = [];
   let corrupt = true,
-    loseDelete = true,
-    rebound = false;
+    loseDelete = true;
   let brokenPart: string | undefined;
   const reads = new Map<string, number>();
   const provider = {
     async get(name: string) {
-      if (rebound) {
-        rebound = false;
-        throw new ReplicaProviderSessionChanged("new provider session");
-      }
       const value = objects.get(name);
       const count = (reads.get(name) ?? 0) + 1;
       reads.set(name, count);
@@ -171,7 +162,6 @@ it("桌面自动滚动先验证完整恢复，慢移动端确认后才裁剪；�
       currentPart = current?.parts.find(part => part.kind === "current");
     if (!current || !currentPart) throw new Error("缺少实际当前状态页");
     brokenPart = `${replicaRollupObjectRoot(current)}parts/${currentPart.hash}.bin`;
-    rebound = true;
     await syncA.start();
     await syncA.stop();
     expect(deleted.length).toBe(afterLoss);
@@ -227,7 +217,8 @@ it("桌面自动滚动先验证完整恢复，慢移动端确认后才裁剪；�
     );
     const root = resolve(
       process.cwd(),
-      "../../output/replica-business/rollup-maintenance",
+      process.env.TAU_REPLICA_EVAL_ARTIFACTS ?? "../../output/replica-business",
+      "rollup-maintenance",
       randomUUID()
     );
     mkdirSync(root, { recursive: true });
@@ -445,7 +436,8 @@ it("字节摘要正确但当前值违背原事件的滚动材料不能封口，�
     expect(target.db.prepare("SELECT title FROM entries").all()).toEqual([{ title: "合法修改" }]);
     const root = resolve(
       process.cwd(),
-      "../../output/replica-business/rollup-maintenance-replay",
+      process.env.TAU_REPLICA_EVAL_ARTIFACTS ?? "../../output/replica-business",
+      "rollup-maintenance-replay",
       randomUUID()
     );
     mkdirSync(root, { recursive: true });

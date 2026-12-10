@@ -206,3 +206,11 @@ CREATE TABLE IF NOT EXISTS replica_resource_gc_releases (
     REFERENCES replica_resource_gc_fences(plan_hash) ON DELETE RESTRICT,
   phase TEXT NOT NULL CHECK(phase IN('observed','released'))
 ) WITHOUT ROWID;
+
+-- 字段原件按内容寻址，保留根、分片目录和原字节，供旧事件及未知状态重放。
+CREATE TABLE IF NOT EXISTS replica_field_objects (
+  kind TEXT NOT NULL CHECK(kind IN ('roots','pages','chunks')),
+  hash BLOB NOT NULL CHECK(typeof(hash)='blob' AND length(hash)=32),
+  bytes BLOB NOT NULL CHECK(typeof(bytes)='blob' AND length(bytes) BETWEEN 1 AND 1048576),
+  PRIMARY KEY(kind,hash)
+) WITHOUT ROWID;

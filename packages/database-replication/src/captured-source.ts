@@ -1,3 +1,4 @@
+import { readReplicaDelta, type ReplicaChangesetSource, type ReplicaDeltaSpool } from "./changeset";
 import { ReplicaDiagnostics } from "./diagnostics";
 import { Buffer } from "./bytes";
 import { createHash } from "./crypto";
@@ -33,7 +34,6 @@ export interface CapturedSourceReceipt {
 interface Batch extends CapturedSourceReceipt {
   readonly length: number;
   readonly parts: number;
-  readonly configuration: string;
   readonly bytes?: Buffer;
 }
 export type CapturedSourceTail =
@@ -52,12 +52,23 @@ export interface CapturedSourceAccess {
   tail(input: { expected: string; after: string }): Promise<CapturedSourceTail>;
   snapshot(): Promise<{ stamp: string; image: Uint8Array }>;
   openSnapshot?(): Promise<{ stamp: string; driver: ReplicaDriver }>;
+  readonly localInverse?: true;
   inverse(receipt: CapturedSourceReceipt): Promise<Uint8Array>;
   commit(input: {
     expected: string;
     bytes: Uint8Array;
     receipts: readonly CapturedSourceReceipt[];
+    witness?: string;
   }): Promise<string | null>;
+  stream?: {
+    create(): Promise<ReplicaDeltaSpool>;
+    commit(input: {
+      expected: string;
+      changes: ReplicaChangesetSource;
+      receipts: readonly CapturedSourceReceipt[];
+      witness?: string;
+    }): Promise<string | null>;
+  };
   check(): void;
 }
 export interface CapturedSourceOptions {
@@ -118,13 +129,23 @@ function replayLocalCapture(
   return true;
 }
 
-function readBatches(driver: ReplicaDriver, configuration: CapturedSourceConfiguration): Batch[] {
+const capturePageSize = 128;
+const maxCaptureBytes = 64 * 1024 * 1024;
+
+function readBatchPage(
+  driver: ReplicaDriver,
+  configuration: CapturedSourceConfiguration,
+  descending: boolean,
+  after?: string
+): Batch[] {
   const rows = driver.db
     .prepare(
-      "SELECT id,transaction_id,configuration,byte_length,part_count,payload_hash FROM replica_capture_batches ORDER BY id LIMIT 8193"
+      `SELECT id,transaction_id,configuration,byte_length,part_count,payload_hash
+       FROM replica_capture_batches ${after === undefined ? "" : descending ? "WHERE id<?" : "WHERE id>?"}
+       ORDER BY id ${descending ? "DESC" : "ASC"} LIMIT ${capturePageSize}`
     )
     .safeIntegers(true)
-    .all() as {
+    .all(...(after === undefined ? [] : [BigInt(after)])) as {
     id: bigint;
     transaction_id: string;
     configuration: string;
@@ -132,10 +153,12 @@ function readBatches(driver: ReplicaDriver, configuration: CapturedSourceConfigu
     part_count: bigint;
     payload_hash: string;
   }[];
-  if (rows.length > 8192) throw new Error("捕获队列超过本轮观察预算，原批次保留");
+  const expected = canonicalJson(configuration);
+  let verifiedConfiguration: string | undefined;
   return rows.map(row => {
     if (
-      canonicalJson(JSON.parse(row.configuration)) !== canonicalJson(configuration) ||
+      (row.configuration !== verifiedConfiguration &&
+        canonicalJson(JSON.parse(row.configuration)) !== expected) ||
       row.id <= 0n ||
       row.byte_length <= 0n ||
       row.byte_length > 64n * 1024n * 1024n ||
@@ -144,13 +167,13 @@ function readBatches(driver: ReplicaDriver, configuration: CapturedSourceConfigu
       !/^[a-f0-9]{64}$/.test(row.payload_hash)
     )
       throw new Error("原生捕获批次的来源、身份或容量无效");
+    verifiedConfiguration = row.configuration;
     return {
       id: String(row.id),
       transactionId: row.transaction_id,
       payloadHash: row.payload_hash,
       length: Number(row.byte_length),
       parts: Number(row.part_count),
-      configuration: row.configuration,
     };
   });
 }
@@ -211,7 +234,7 @@ async function openObservation(
     if (typeof stamp !== "string" || !stamp || stamp.length > 1024)
       throw new Error("REPLICA_SNAPSHOT_INVALID: 原观察水位无效");
     const configuration = options.configuration,
-      batches = readBatches(driver, configuration);
+      batches = readBatchPage(driver, configuration, false);
     if (!batches.length) {
       driver.close();
       return;
@@ -226,10 +249,19 @@ async function openObservation(
     )
       throw new Error("原生捕获配置已变化");
     initializeReplicaMetadata(driver.db);
+    const needWitness =
+      options.storeOptions?.protocolEpoch === 3 &&
+      !driver.db
+        .prepare("SELECT 1 FROM replica_schema_versions WHERE profile_hash=?")
+        .get(configuration.profileHash);
+    let witness: string | undefined;
     const profile = await compileReplicationProfile(
       readReplicationCatalog(driver.db),
       { ...options.policies, ...replicaMetadataPolicies },
-      async bytes => hash(bytes)
+      async bytes => {
+        if (needWitness) witness = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        return hash(bytes);
+      }
     );
     access.check();
     if (
@@ -237,24 +269,31 @@ async function openObservation(
       profile.tables.some(table => !configuration.tables.includes(table.name))
     )
       throw new Error("原生捕获没有覆盖准确复制profile，原件保留");
-    for (let index = batches.length - 1; index >= 0; index--) {
-      const batch = batches[index];
-      if (!batch) throw new Error("原生捕获批次缺失");
-      // 锁外原生端口按原身份返回SQLite自身的逆向changeset。
-      readBytes(driver, batch);
-      const inverse = await access.inverse({
-        id: batch.id,
-        transactionId: batch.transactionId,
-        payloadHash: batch.payloadHash,
-      });
-      access.check();
-      const rows = driver.inspect(inverse);
-      if (rows.some(row => !configuration.tables.includes(row.table)))
-        throw new Error("逆向捕获超出已配置物理表");
-      driver.db.transaction(() => {
-        driver.db.pragma("defer_foreign_keys=ON");
-        driver.applyCaptured(inverse);
-      })();
+    let page = readBatchPage(driver, configuration, true);
+    const snapshotLast = page[0]!.id;
+    while (page.length) {
+      for (const batch of page) {
+        const original = readBytes(driver, batch);
+        const inverse = access.localInverse
+          ? original
+          : await access.inverse({
+              id: batch.id,
+              transactionId: batch.transactionId,
+              payloadHash: batch.payloadHash,
+            });
+        access.check();
+        const rows = driver.inspect(inverse);
+        if (rows.some(row => !configuration.tables.includes(row.table)))
+          throw new Error("逆向捕获超出已配置物理表");
+        driver.db.transaction(() => {
+          driver.db.pragma("defer_foreign_keys=ON");
+          driver.applyCaptured(inverse, access.localInverse);
+        })();
+      }
+      page =
+        page.length === capturePageSize
+          ? readBatchPage(driver, configuration, true, page.at(-1)!.id)
+          : [];
     }
     driver.startDelta(metadata);
     store = await ReplicaStore.open(
@@ -270,7 +309,16 @@ async function openObservation(
     access.check();
     const last = batches.at(-1);
     if (!last) throw new Error("原生捕获批次缺失");
-    return { driver, store, batches, after: last.id, stamp, delta: true };
+    return {
+      driver,
+      store,
+      batches,
+      after: snapshotLast,
+      witness,
+      nextPage: last.id !== snapshotLast,
+      stamp,
+      delta: true,
+    };
   } catch (error) {
     if (driver.db.open) {
       driver.stopDelta();
@@ -286,6 +334,8 @@ interface CapturedObservation {
   readonly store: ReplicaStore;
   batches: Batch[];
   after: string;
+  nextPage: boolean;
+  witness?: string;
   stamp: string;
   delta: boolean;
   continuation?: { expected: string; sequences: Readonly<Record<string, string>> };
@@ -413,6 +463,7 @@ export class CapturedSourcePlanner {
   private async run(previous?: string): Promise<CapturedSourceResult> {
     const started = Date.now();
     let committing = false;
+    let release: (() => Promise<void>) | undefined;
     try {
       this.check();
       const current = await this.access.observe();
@@ -435,6 +486,7 @@ export class CapturedSourcePlanner {
             ...(this.access.openSnapshot
               ? { openSnapshot: this.access.openSnapshot.bind(this.access) }
               : {}),
+            localInverse: this.access.localInverse,
             inverse: receipt => this.access.inverse(receipt),
             commit: input => this.access.commit(input),
             check: () => this.check(),
@@ -460,7 +512,7 @@ export class CapturedSourcePlanner {
           (receipts.length > 0 && total + batch.length > this.#budget)
         )
           break;
-        if (batch.length > this.#budget)
+        if (batch.length > (this.options.maxBytes ?? maxCaptureBytes))
           throw new Error("单份原生捕获超过本轮转换预算，原批次保留");
         const bytes = readBytes(driver, batch);
         if (!replayLocalCapture(store, bytes, this.options.policies))
@@ -474,7 +526,7 @@ export class CapturedSourcePlanner {
         total += bytes.length;
       }
       const proof = observed.continuation;
-      if (receipts.length === batches.length && observed.sequences) {
+      if (!observed.nextPage && receipts.length === batches.length && observed.sequences) {
         const sequences = observed.sequences;
         const previousStamp = driver.stamp();
         driver.db.transaction(() =>
@@ -483,22 +535,37 @@ export class CapturedSourcePlanner {
         if (driver.stamp() !== previousStamp)
           store.invalidatePlanning({ previousStamp, changes: [] });
       }
-      const bytes = driver.takeDelta();
+      const delta = await readReplicaDelta(driver, this.access.stream?.create);
+      release = delta.release;
+      const bytes = delta.bytes;
+      const length = bytes?.length ?? delta.changes!.byteLength;
       driver.stopDelta();
       observed.delta = false;
       this.check();
-      if (bytes.length > 64 * 1024 * 1024)
+      if (bytes && bytes.length > 64 * 1024 * 1024)
         throw new Error("捕获转换元数据超过提交预算，原批次保留");
       const eventCount = Number(
         driver.db.prepare("SELECT count(*) FROM replica_events").pluck().get()
       );
       committing = true;
       const continuationMaterial =
-        receipts.length === batches.length && proof
+        bytes && !observed.nextPage && receipts.length === batches.length && proof
           ? { expected: proof.expected, bytes, batches: raw, sequences: proof.sequences }
           : undefined;
       const verification = continuationMaterial && store.verifyCommitMaterial(continuationMaterial);
-      const committed = await this.access.commit({ expected: observed.stamp, bytes, receipts });
+      const committed = delta.changes
+        ? await this.access.stream!.commit({
+            expected: observed.stamp,
+            changes: delta.changes,
+            receipts,
+            witness: observed.witness,
+          })
+        : await this.access.commit({
+            expected: observed.stamp,
+            bytes: delta.bytes,
+            receipts,
+            witness: observed.witness,
+          });
       this.check();
       if (committed === null) {
         this.#trace.emit("capture", "stale", { count: receipts.length });
@@ -507,11 +574,22 @@ export class CapturedSourcePlanner {
       }
       this.#trace.emit("capture", "converted", {
         count: receipts.length,
-        bytes: bytes.length,
+        bytes: length,
         role: "source",
         durationMs: Date.now() - started,
       });
       observed.batches.splice(0, receipts.length);
+      if (!observed.batches.length && observed.nextPage) {
+        observed.batches = readBatchPage(
+          driver,
+          this.options.configuration,
+          false,
+          receipts.at(-1)!.id
+        );
+        const last = observed.batches.at(-1);
+        if (!last) throw new Error("原观察后续队列页缺失");
+        observed.nextPage = last.id !== observed.after;
+      }
       observed.stamp = committed;
       const pending = observed.batches.length > 0;
       if (!pending)
@@ -523,7 +601,7 @@ export class CapturedSourcePlanner {
       if (!pending) observed.sequences = undefined;
       observed.continuation = undefined;
       const continuation =
-        !pending && proof
+        bytes && !pending && proof
           ? {
               expected: proof.expected,
               token: committed,
@@ -545,7 +623,7 @@ export class CapturedSourcePlanner {
         status: "committed",
         converted: receipts.length,
         pending,
-        metadataBytes: bytes.length,
+        metadataBytes: length,
         eventCount,
         continuation,
       };
@@ -558,6 +636,8 @@ export class CapturedSourcePlanner {
       );
       this.discard();
       throw error;
+    } finally {
+      await release?.();
     }
   }
   private async connectPreviousObservation(previous: string): Promise<void> {
@@ -576,7 +656,7 @@ export class CapturedSourcePlanner {
       Object.values(tail.sequences).some(value => typeof value !== "string")
     )
       throw new Error("原生捕获尾段回执无效");
-    if (tail.batches.length !== observed.batches.length) return;
+    if (observed.nextPage || tail.batches.length !== observed.batches.length) return;
     let bytes = 0;
     for (const [index, item] of tail.batches.entries()) {
       const batch = observed.batches[index];
@@ -598,7 +678,7 @@ export class CapturedSourcePlanner {
   }
   private async extend(): Promise<boolean> {
     const observed = this.#observation;
-    if (!observed) return false;
+    if (!observed || observed.nextPage) return false;
     const tail = await this.access.tail({ expected: observed.stamp, after: observed.after });
     this.check();
     if (tail.status === "snapshot-required") return false;
@@ -642,7 +722,6 @@ export class CapturedSourcePlanner {
         ...receipt,
         length: item.bytes.length,
         parts: Math.ceil(item.bytes.length / 524288),
-        configuration: JSON.stringify(this.options.configuration),
         bytes: Buffer.from(item.bytes),
       });
     }

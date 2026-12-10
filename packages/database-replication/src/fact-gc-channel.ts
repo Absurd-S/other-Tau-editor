@@ -115,7 +115,10 @@ export class ReplicaFactGcChannel {
   get canPlan() {
     return Boolean(this.ports.propose);
   }
-  private report(probe: Probe, phase: ReplicaFactGcProgress["phase"]) {
+  private report(
+    probe: { id: string; value: Pick<ReplicaFactGcProbe, "mode" | "entries"> },
+    phase: ReplicaFactGcProgress["phase"]
+  ) {
     if (
       phase === "waiting" &&
       ["done", "aborted", "dry-run"].includes(this.progress.get(probe.id)?.phase ?? "")
@@ -138,7 +141,10 @@ export class ReplicaFactGcChannel {
   private publish(value: ReplicaFactGcControl, check: () => void) {
     return publishReplicaFactGcControl(this.provider, this.ports.scope, value, check);
   }
-  private async member(context: ReplicaMaintenanceContext, probe: ReplicaFactGcProbe) {
+  private async member(
+    context: ReplicaMaintenanceContext,
+    probe: Pick<ReplicaFactGcProbe, "scope" | "actors" | "horizon">
+  ) {
     const peers = await context.peers();
     context.check();
     const membership = replicaResourceGcMembership(peers, probe.scope);
@@ -195,8 +201,8 @@ export class ReplicaFactGcChannel {
         const id = /^([a-f0-9]{64})\.json$/.exec(name.slice(prefix.length))?.[1];
         const bytes = await this.provider.get(name);
         context.check();
-        if (!id || !bytes || ++count > 4096 || (total += bytes.length) > 16 * 1024 * 1024)
-          return invalid();
+        if (!bytes) continue;
+        if (!id || ++count > 4096 || (total += bytes.length) > 16 * 1024 * 1024) return invalid();
         const previous = readReplicaFactGcProbe(bytes, this.ports.scope, id);
         if (
           previous.value.mode !== "execute" ||
@@ -381,26 +387,38 @@ export class ReplicaFactGcChannel {
   private async mark(
     context: ReplicaMaintenanceContext,
     plan: ReplicaLocalResourceGcPlan,
-    probe: Probe
+    original: Probe | undefined
   ) {
-    const { mark, id } = decodeReplicaFactGcMark(plan.bytes, { ...this.ports.scope, id: plan.id }),
-      value = probe.value;
-    const { mode: _mode, issuer: _issuer, actors, ...content } = value;
+    const { mark, id } = decodeReplicaFactGcMark(plan.bytes, { ...this.ports.scope, id: plan.id });
     const { participants, ...marked } = mark;
-    if (
-      value.mode !== "execute" ||
-      !equal(marked, { ...content, kind: "mark", nonce: probe.id }) ||
-      !equal(
-        actors,
-        participants.map(member => member.actor)
+    const actors = participants.map(member => member.actor);
+    const initial = original ? await this.records(mark.nonce, context) : [];
+    if (original) {
+      const { mode, issuer: _issuer, actors: members, ...content } = original.value;
+      const replies = replicaFactGcReplies(initial, "probe", actors, mark.horizon);
+      if (
+        mode !== "execute" ||
+        !equal(marked, { ...content, kind: "mark", nonce: original.id }) ||
+        !equal(actors, members) ||
+        !replies ||
+        replies.some((reply, at) => reply.value.roots !== participants[at]!.roots)
       )
-    )
-      return invalid();
-    const initial = await this.records(probe.id, context),
-      replies = replicaFactGcReplies(initial, "probe", actors, mark.horizon);
-    if (!replies || replies.some((reply, at) => reply.value.roots !== participants[at]!.roots))
-      return invalid();
+        return invalid();
+    }
     const records = await this.records(id, context);
+    const quarantine = records.find(record => record.value.kind === "quarantine")?.value;
+    const issuer =
+      original?.value.issuer ?? (quarantine?.kind === "quarantine" ? quarantine.issuer : undefined);
+    const probe = { id: mark.nonce, value: { mode: "execute" as const, entries: mark.entries } };
+    if (!original && !aborted(records))
+      records.push(await this.abort(id, "changed", context.check));
+    if (!issuer) {
+      // 没有隔离回执不能开启清扫；按本地标记恢复全部原件再解除发布屏障。
+      if (await this.release(context, plan.bytes, true)) this.report(probe, "aborted");
+      return;
+    }
+    if (!actors.includes(issuer)) return invalid();
+    const value = { issuer, actors, horizon: mark.horizon, scope: mark.scope };
     const stopped = records.filter(record => record.value.kind === "stopped"),
       swept = records.filter(record => record.value.kind === "swept");
     if (
@@ -639,7 +657,8 @@ export class ReplicaFactGcChannel {
         if (!id || probes.size >= 4096) return invalid();
         const bytes = await this.provider.get(name);
         context.check();
-        if (!bytes || (bytesRead += bytes.length) > 16 * 1024 * 1024) return invalid();
+        if (!bytes) continue;
+        if ((bytesRead += bytes.length) > 16 * 1024 * 1024) return invalid();
         const probe = readReplicaFactGcProbe(bytes, this.ports.scope, id);
         if (probe.value.handler === this.ports.handler) probes.set(id, probe);
       }
@@ -671,16 +690,34 @@ export class ReplicaFactGcChannel {
         await this.probe(context, probe, marked.has(probe.id));
       }
       for (const plan of local.values()) {
-        const { mark } = decodeReplicaFactGcMark(plan.bytes, { ...this.ports.scope, id: plan.id }),
-          probe = probes.get(mark.nonce);
+        const { mark } = decodeReplicaFactGcMark(plan.bytes, { ...this.ports.scope, id: plan.id });
+        let probe = probes.get(mark.nonce);
         if (!probe) {
-          if (plan.phase === "held") await this.abort(plan.id, "changed", context.check);
-          continue;
+          const bytes = await this.provider.get(factGcProbeName(this.ports.scope, mark.nonce));
+          context.check();
+          if (bytes) probe = readReplicaFactGcProbe(bytes, this.ports.scope, mark.nonce);
         }
         await this.mark(context, plan, probe);
       }
       this.held = false;
       for await (const plan of this.ports.local()) this.held ||= plan.phase === "held";
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        /^REPLICA_(FACT|RESOURCE)_GC_(INVALID|CAPACITY):/.test(error.message)
+      ) {
+        context.check();
+        // 目录中其他轮次的残损材料不能困住已持有的本机队列。缺少探测的路径只允许恢复。
+        for await (const plan of this.ports.local()) {
+          if (plan.phase !== "held") continue;
+          const { mark } = decodeReplicaFactGcMark(plan.bytes, {
+            ...this.ports.scope,
+            id: plan.id,
+          });
+          if (mark.handler === this.ports.handler) await this.mark(context, plan, undefined);
+        }
+      }
+      throw error;
     } finally {
       this.running = false;
     }

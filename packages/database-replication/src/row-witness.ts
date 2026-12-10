@@ -151,11 +151,13 @@ export class ReplicaRowWitnesses {
       throw damagedReplicaStorage();
     return row;
   }
-  retainUnknownRows(): void {
+  retainUnknownRows(
+    source: "replica_unknown_state" | "temp.replica_upgrade_unknown_refs" = "replica_unknown_state"
+  ): void {
     if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='replica_unknown_state'").get())
       return;
     type Ref = { table_name: string; global_key: string; birth: string };
-    const select = "SELECT DISTINCT table_name,global_key,birth FROM replica_unknown_state";
+    const select = `SELECT DISTINCT table_name,global_key,birth FROM ${source}`;
     const first = this.db.prepare(`${select} ORDER BY table_name,global_key,birth LIMIT 64`);
     const next = this.db.prepare(
       `${select} WHERE (table_name,global_key,birth)>(?,?,?) ORDER BY table_name,global_key,birth LIMIT 64`
@@ -179,4 +181,23 @@ export function bindReplicaRowWitnesses(
 }
 export function replicaRowWitnesses(db: Database.Database): ReplicaRowWitnesses | undefined {
   return material.get(db);
+}
+
+/** 原生安装验证需要完整逻辑行，包括本次升级中已经销盒的行。 */
+export function retainNativeUpgradeUnknownRows(db: Database.Database): () => void {
+  if (!db.prepare("SELECT 1 FROM replica_unknown_state LIMIT 1").get()) return () => {};
+  db.exec(
+    "CREATE TEMP TABLE replica_upgrade_unknown_refs(table_name TEXT,global_key TEXT,birth TEXT,PRIMARY KEY(table_name,global_key,birth)) WITHOUT ROWID"
+  );
+  db.exec(
+    "INSERT INTO temp.replica_upgrade_unknown_refs SELECT DISTINCT table_name,global_key,birth FROM main.replica_unknown_state"
+  );
+  return () => {
+    const witnesses = replicaRowWitnesses(db);
+    if (!witnesses) throw new Error("REPLICA_UPGRADE_INVALID: 缺少升级行核验");
+    db.transaction(() => {
+      witnesses.retainUnknownRows("temp.replica_upgrade_unknown_refs");
+      db.exec("DROP TABLE temp.replica_upgrade_unknown_refs");
+    }).immediate();
+  };
 }

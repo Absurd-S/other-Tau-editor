@@ -11,6 +11,8 @@ import { replicaRollupBarrier, type ReplicaRollupWitness } from "./rollup-instal
 import { receiveReplicaRollup } from "./rollup-receive";
 import { prepareReplicaRollupSource } from "./rollup-state";
 import {
+  REPLICA_ROLLUP_SECTIONS,
+  readReplicaRollupPage,
   publishReplicaRollup,
   readReplicaRollup,
   replicaRollupObjectRoot,
@@ -154,6 +156,16 @@ export class ReplicaRollupMaintenance {
     rollup: VerifiedReplicaRollup
   ): Promise<boolean> {
     if (!(await this.barrier(context, rollup))) return false;
+    // 回执证明当时能够恢复；本轮实际删除前重新验证远端替代页。
+    for (const kind of REPLICA_ROLLUP_SECTIONS)
+      for await (const { part, bytes } of rollup.parts(kind)) {
+        context.check();
+        if (rollup.fields)
+          for (const item of readReplicaRollupPage(bytes, part)) {
+            await rollup.fields(item, kind);
+            context.check();
+          }
+      }
     for (const root of context.eventRoots) {
       for await (const names of this.names(context, root)) {
         for (let offset = 0; offset < names.length; offset += 128) {
@@ -265,7 +277,10 @@ export class ReplicaRollupMaintenance {
         receipt && !missing
           ? await readReplicaRollup(this.provider, { ...scope, id: receipt.id })
           : undefined;
-      const due = Boolean(missing) || this.due(receipt);
+      const merge =
+        context.rollupUnion !== undefined &&
+        replicaVectorCovers(this.source.peerPosition().applied, context.rollupUnion);
+      const due = merge || Boolean(missing) || this.due(receipt);
       if (due || (receipt && this.verified !== receipt.id)) {
         if (
           !due &&
@@ -278,6 +293,7 @@ export class ReplicaRollupMaintenance {
         if (
           rollup &&
           due &&
+          !merge &&
           rollup.manifest.current.profile === this.source.profile.hash &&
           !(await this.barrier(context, rollup))
         )

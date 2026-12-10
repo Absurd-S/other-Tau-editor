@@ -142,6 +142,45 @@ fn pack_with(
     if !exists(db, "schema_meta")? {
         return Ok(false);
     }
+    let active: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key=?1)",
+            [KEY],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !start && !active {
+        return Ok(false);
+    }
+    // 独立连接的 OS 写锁跨越 VACUUM 的事务边界，进程退出即释放。
+    let _lease = if let Some(path) = db.path().filter(|path| !path.is_empty()) {
+        let lease = Connection::open_with_flags(
+            std::path::Path::new(path).with_file_name(".tau-replica-pack.lock"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|e| e.to_string())?;
+        lease
+            .busy_timeout(std::time::Duration::ZERO)
+            .map_err(|e| e.to_string())?;
+        lease
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|error| match error {
+                rusqlite::Error::SqliteFailure(ref code, _)
+                    if matches!(
+                        code.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) =>
+                {
+                    "REPLICA_UPGRADE_STALE: 另一连接正在整理原库".to_owned()
+                }
+                _ => error.to_string(),
+            })?;
+        Some(lease)
+    } else {
+        None
+    };
     let pending: Option<String> = db
         .query_row("SELECT value FROM schema_meta WHERE key=?1", [KEY], |row| {
             row.get(0)
@@ -306,6 +345,25 @@ mod tests {
                 .unwrap(),
             "ok"
         );
+        drop(db);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn another_connection_cannot_resume_until_the_receipt_is_committed() {
+        let (directory, db) = fixture();
+        let second = Connection::open(directory.join("main.db")).unwrap();
+        let before = cookie(&db).unwrap();
+        assert!(pack_with(&db, true, |_| {
+            assert!(pack(&second, false)
+                .unwrap_err()
+                .starts_with("REPLICA_UPGRADE_STALE:"));
+            Ok(())
+        })
+        .unwrap());
+        assert!(!pack(&second, false).unwrap());
+        assert_eq!(cookie(&second).unwrap(), before + 1);
+        drop(second);
         drop(db);
         std::fs::remove_dir_all(directory).unwrap();
     }

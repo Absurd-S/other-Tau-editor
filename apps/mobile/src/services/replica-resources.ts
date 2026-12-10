@@ -113,6 +113,7 @@ export class MobileReplicaResources {
       | "readSyncInput"
       | "readSyncState"
       | "installChunk"
+      | "quarantineChunk"
       | "cacheInventory"
       | "evictCache"
       | "retentionPins",
@@ -234,7 +235,7 @@ export class MobileReplicaResources {
         this.check();
         if (!this.published.has(this.objects.name(part.sha256))) {
           const published = await this.objects.publish(part, bytes, this.check);
-          if (!published.available) return false;
+          if (!published.available && !requested) return false;
           if (published.uploaded) {
             this.diagnostics.emit("resource", "upload", {
               bytes: bytes.length,
@@ -242,7 +243,7 @@ export class MobileReplicaResources {
             });
           }
           this.check();
-          this.rememberPublished(published.name);
+          if (published.available) this.rememberPublished(published.name);
         }
       } else {
         const source = await this.objects.read(part, this.check);
@@ -312,37 +313,56 @@ export class MobileReplicaResources {
   retentionPins(): Promise<{ complete: boolean; stamp: string; ids: readonly string[] }> {
     return this.request("retentionPins");
   }
+  async quarantineBytes(
+    mark: import("@tau/database-replication/resource-gc-lifecycle").VerifiedReplicaResourceGcMark,
+    check: () => void
+  ) {
+    await this.objects.quarantine(
+      mark,
+      async (part, bytes) => {
+        for await (const { id, index } of this.chunkLocations(part.sha256)) {
+          if ((await this.request("quarantineChunk", id, index, bytes)) !== true)
+            throw new Error("REPLICA_RESOURCE_GC_INVALID: 隔离分片未耐久保存");
+          return;
+        }
+        throw new Error("REPLICA_RESOURCE_GC_INVALID: 本机缺少隔离分片清单");
+      },
+      check
+    );
+  }
+  private async *chunkLocations(hash: string) {
+    if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error("RESOURCE_INVALID");
+    let after = "",
+      index = -1;
+    for (;;) {
+      const rows = await this.endpoint.rows(
+        `SELECT b.id,c.key AS part FROM resource_blobs b,json_each(b.manifest,'$.chunks') c WHERE json_extract(c.value,'$.sha256')='${hash}' AND (b.id>'${after}' OR (b.id='${after}' AND c.key>${index})) ORDER BY b.id,c.key LIMIT 32`
+      );
+      if (!rows.length) return;
+      for (const row of rows) {
+        const part = Number(row.part);
+        if (typeof row.id !== "string" || !Number.isSafeInteger(part) || part < 0)
+          throw new Error("RESOURCE_INVALID: 本机原件位置无效");
+        resourceReferenceId(`tau-resource:${row.id}`);
+        if (row.id < after || (row.id === after && part <= index))
+          throw new Error("RESOURCE_INVALID: 本机原件游标未前进");
+        after = row.id;
+        index = part;
+        yield { id: after, index };
+      }
+    }
+  }
   async prepareGcRelease(inspection: ReplicaResourceGcInspection): Promise<boolean> {
     await this.refreshObjects();
     return this.objects.prepareGcRelease(
       inspection,
       async part => {
-        if (!/^[a-f0-9]{64}$/.test(part.sha256)) throw new Error("RESOURCE_INVALID");
-        let after = "",
-          index = -1;
-        for (;;) {
-          const rows = await this.endpoint.rows(
-            `SELECT b.id,c.key AS part FROM resource_blobs b,json_each(b.manifest,'$.chunks') c WHERE json_extract(c.value,'$.sha256')='${part.sha256}' AND (b.id>'${after}' OR (b.id='${after}' AND c.key>${index})) ORDER BY b.id,c.key LIMIT 32`
-          );
-          if (!rows.length) return;
-          for (const row of rows) {
-            if (
-              typeof row.id !== "string" ||
-              !Number.isSafeInteger(Number(row.part)) ||
-              Number(row.part) < 0
-            )
-              throw new Error("RESOURCE_INVALID: 本机原件位置无效");
-            resourceReferenceId(`tau-resource:${row.id}`);
-            if (row.id < after || (row.id === after && Number(row.part) <= index))
-              throw new Error("RESOURCE_INVALID: 本机原件游标未前进");
-            after = row.id;
-            index = Number(row.part);
-            const encoded = await this.request<unknown>("readChunk", row.id, index);
-            if (encoded === null) continue;
-            if (typeof encoded !== "string" || encoded.length > Math.ceil(part.size / 3) * 4)
-              throw new Error("RESOURCE_INVALID: 本机原件回执无效");
-            return Buffer.from(encoded, "base64");
-          }
+        for await (const { id, index } of this.chunkLocations(part.sha256)) {
+          const encoded = await this.request<unknown>("readChunk", id, index);
+          if (encoded === null) continue;
+          if (typeof encoded !== "string" || encoded.length > Math.ceil(part.size / 3) * 4)
+            throw new Error("RESOURCE_INVALID: 本机原件回执无效");
+          return Buffer.from(encoded, "base64");
         }
       },
       this.check

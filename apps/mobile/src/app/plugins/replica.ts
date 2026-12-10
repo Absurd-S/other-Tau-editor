@@ -34,7 +34,12 @@ export async function openMobileReplicaProvider(
     }
   };
   const session = crypto.randomUUID();
-  await registry.execute({ kind: "open", session, pluginId: registration.providerId, config });
+  const capabilities = await registry.execute({
+    kind: "open",
+    session,
+    pluginId: registration.providerId,
+    config,
+  });
   const release = async () => {
     await registry.execute({ kind: "close", session });
   };
@@ -47,6 +52,7 @@ export async function openMobileReplicaProvider(
     (method, args) => registry.execute({ kind: "call", session, method, args }),
     release,
     undefined,
-    current
+    current,
+    capabilities
   );
 }

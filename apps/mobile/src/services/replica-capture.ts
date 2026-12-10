@@ -1,3 +1,4 @@
+import { createMobileDeltaSpool, transferMobileReplicaChanges } from "./replica-changeset-transfer";
 import { openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
 import { invoke } from "@tauri-apps/api/core";
 import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
@@ -36,6 +37,25 @@ export async function createMobileCapturePlanner(
   const runtime = planningRuntime ?? (await WasmReplicaRuntime.create({ wasmUrl }));
   check();
   const access: CapturedSourceAccess = {
+    localInverse: true,
+    ...(runtime.planningPool && (options.storeOptions?.protocolEpoch ?? 0) >= 3
+      ? {
+          stream: {
+            create: () => createMobileDeltaSpool(frozen),
+            commit: ({
+              expected,
+              changes,
+              receipts,
+              witness,
+            }: Parameters<NonNullable<CapturedSourceAccess["stream"]>["commit"]>[0]) =>
+              transferMobileReplicaChanges(
+                frozen,
+                { expected, changes, target: { kind: "capture", receipts, witness } },
+                transport
+              ),
+          },
+        }
+      : {}),
     observe: () => request("replica_capture_observe", frozen),
     ...(runtime.planningPool
       ? {

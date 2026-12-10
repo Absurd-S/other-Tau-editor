@@ -85,6 +85,8 @@ it("各端合法的并发父级修改合并成环时拒绝整个候选，双方�
   await deliver(second, left);
   expect(canonicalJson(first.logicalRows())).toBe(canonicalJson(second.logicalRows()));
   expect(first.outcomes()).toEqual(second.outcomes());
+  expect(first.peerPosition().settled).toBe(true);
+  expect(second.peerPosition().settled).toBe(true);
   expect(first.outcomes()).toContainEqual(
     expect.objectContaining({ event: "z#1", status: "conflict" })
   );

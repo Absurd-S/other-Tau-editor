@@ -45,7 +45,12 @@ import {
   type ReplicationStatus,
 } from "@tau/database-replication/transport";
 import type { ReplicaJoinOrigin } from "@tau/database-replication/checkpoint-transfer";
-import { readReplicaJoinSource } from "@tau/database-replication/rollup-join";
+import {
+  assertReplicaJoinSchema,
+  cachedReplicaJoinRead,
+  readReplicaJoinSource,
+} from "@tau/database-replication/rollup-join";
+import { desktopReplicaJoinPages } from "./join-pages";
 import { importReplicaRollup } from "@tau/database-replication/rollup-import";
 import { connectReplicaQueryNotifications } from "./live";
 import { ReplicaResourceFiles } from "./resource-files";
@@ -422,21 +427,55 @@ export class DesktopReplicaHost {
       const hasResources = profile.tables.some(table => table.name === "resource_blobs");
       if (hasResources && !registration.resourceDirectory)
         throw new Error("资料库资源宿主目录尚未配置");
-      const checkpoint =
-        registration.join && !database.prepare("SELECT 1 FROM replica_state LIMIT 1").get()
-          ? await readReplicaJoinSource(
-              provider,
-              registration.joinOrigin ?? {
-                sourceId: registration.configuration.source,
-                epoch: registration.configuration.epoch,
-                profileHash: profile.hash,
-                schemaRevision: registration.schemaRevision,
-              },
-              profile,
-              registration.schemaRevision,
-              storeOptions.protocolEpoch
-            )
+      const joining =
+        registration.join && !database.prepare("SELECT 1 FROM replica_state LIMIT 1").get();
+      const pages =
+        registration.join && database.name && database.name !== ":memory:"
+          ? desktopReplicaJoinPages(database.name + ".replica-join-pages")
           : undefined;
+      const origin = registration.joinOrigin ?? {
+        sourceId: registration.configuration.source,
+        epoch: registration.configuration.epoch,
+        profileHash: profile.hash,
+        schemaRevision: registration.schemaRevision,
+        dataScope: registration.dataScope,
+      };
+      const protocolEpoch = storeOptions.protocolEpoch;
+      const initialOptions =
+        joining && protocolEpoch !== undefined && protocolEpoch >= 2
+          ? {
+              ...storeOptions,
+              beforeCheckpointInstall: async () => {
+                check();
+                await assertReplicaJoinSchema(
+                  provider,
+                  origin,
+                  profile.hash,
+                  registration.schemaRevision,
+                  protocolEpoch,
+                  storeOptions.compatibleReadEpochs
+                );
+                check();
+                registration.validateConnection?.(database);
+              },
+            }
+          : storeOptions;
+      const checkpoint = joining
+        ? await readReplicaJoinSource(
+            pages
+              ? {
+                  get: cachedReplicaJoinRead(name => provider.get(name), pages),
+                  list: provider.list.bind(provider),
+                }
+              : provider,
+            origin,
+            profile,
+            registration.schemaRevision,
+            storeOptions.protocolEpoch,
+            undefined,
+            storeOptions.compatibleReadEpochs
+          )
+        : undefined;
       check();
       initializing = true;
       const codecs = { ...desktopReplicaCodecs, ...registration.codecs };
@@ -450,7 +489,7 @@ export class DesktopReplicaHost {
               schemaRevision: registration.schemaRevision,
               profileHistory: checkpoint.profileHistory,
               codecs,
-              options: storeOptions,
+              options: initialOptions,
             })
           : await ReplicaStore.open(
               driver,
@@ -459,7 +498,7 @@ export class DesktopReplicaHost {
               checkpoint,
               undefined,
               codecs,
-              storeOptions
+              initialOptions
             );
       if (storeOptions.metadataStorage === 2 && !replicaMetadataStorageReady(database)) {
         const previousProfiles = store.previousProfiles;
@@ -492,6 +531,7 @@ export class DesktopReplicaHost {
       }
       check();
       await registration.ready?.();
+      await pages?.clear().catch(() => undefined);
       check();
       const resources =
         hasResources && registration.resourceDirectory
@@ -553,6 +593,7 @@ export class DesktopReplicaHost {
                   replicaLocalResourceGcPlans(activeStore.driver.db, activeStore.configuration),
                 probe: bytes => this.resourceGcProbe(name, bytes, current),
                 participate: request => this.resourceGcParticipation(name, request, current),
+                quarantineBytes: (mark, check) => resources.quarantineBytes(mark, check),
                 prepareRelease: (inspection, check) =>
                   this.prepareGcRelease(name, inspection, () => {
                     current();

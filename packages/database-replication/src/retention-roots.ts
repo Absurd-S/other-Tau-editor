@@ -11,6 +11,7 @@ import {
 import type { ReplicaStore } from "./store";
 import { quoteIdentifier } from "./catalog";
 import { bytesHash } from "./objects";
+import { readReplicaAppliedHorizon } from "./applied-horizon";
 import { Buffer } from "./bytes";
 
 export interface ReplicaLocalRoots {
@@ -62,7 +63,13 @@ export function replicaFieldReferencesTarget(field: ReplicationField, target: st
 export function readReplicaRetentionRoots(input: {
   readonly store: Pick<
     ReplicaStore,
-    "driver" | "profile" | "configuration" | "logicalRowPages" | "logicalRow" | "backlog"
+    | "driver"
+    | "profile"
+    | "configuration"
+    | "logicalRowPages"
+    | "logicalRow"
+    | "backlog"
+    | "replayRetentionReferences"
   >;
   readonly target: string;
   readonly policies: Readonly<Record<string, TablePolicy>>;
@@ -115,11 +122,18 @@ export function readReplicaRetentionRoots(input: {
       )
         throw new Error("REPLICA_ROOTS_INVALID: 实际资料库身份不符");
       revision = String(state.revision);
+      const backlog = store.backlog();
       if (
-        Object.values(store.backlog()).some(Boolean) ||
-        ["replica_capture_batches", "replica_capture_parts", "replica_publication_pending"].some(
-          table => db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()
-        )
+        backlog.waiting ||
+        backlog.invalid ||
+        backlog.incompatible ||
+        (backlog.conflict && !readReplicaAppliedHorizon(db).complete) ||
+        [
+          "replica_capture_batches",
+          "replica_capture_parts",
+          "replica_publication_pending",
+          "replica_publication_disputes",
+        ].some(table => db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get())
       )
         blockers.add("pending-input");
       if (db.prepare("SELECT 1 FROM replica_unknown_state LIMIT 1").get())
@@ -150,6 +164,8 @@ export function readReplicaRetentionRoots(input: {
             }
           }
       }
+      if (backlog.conflict && !blockers.size)
+        for (const ref of store.replayRetentionReferences(target)) retain(ref);
       const local = input.local?.read(db);
       if (!local?.complete) blockers.add("local-roots-unconfirmed");
       if (local) for (const root of local.roots) retain(root);

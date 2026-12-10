@@ -197,8 +197,8 @@ export class ReplicaRows {
   baselineCount(): number {
     return this.records.count("baseline");
   }
-  *baselinePages(size = 500): Generator<LogicalRow[]> {
-    yield* this.pages("baseline", size);
+  *baselinePages(size = 500, table?: string): Generator<LogicalRow[]> {
+    yield* this.pages("baseline", size, table);
   }
   *currentPages(size = 500, table?: string): Generator<LogicalRow[]> {
     yield* this.pages("COALESCE(materialized,baseline)", size, table);

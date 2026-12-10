@@ -57,6 +57,153 @@ fn metadata() -> Vec<u8> {
     bytes
 }
 #[test]
+fn unrelated_but_valid_large_scalar_cannot_replace_the_original_native_capture() {
+    use serde_json::json;
+    let (db, mut scope, receipt) = fixture();
+    let witness = json!({"version":1,"tables":[{"name":"facts","primaryKey":["id"],"fields":[{"id":"label","columns":["label"]}]}]});
+    scope.configuration.profile_hash =
+        super::super::replica_json::canonical_hash(&witness).unwrap();
+    let config = serde_json::to_string(&scope.configuration).unwrap();
+    db.execute(
+        "UPDATE replica_capture_state SET configuration=?1",
+        [&config],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE replica_capture_batches SET configuration=?1",
+        [&config],
+    )
+    .unwrap();
+    db.execute("INSERT INTO replica_state VALUES('main','source','epoch',?1,'native',1,1,0,x'7B7D',x'7B7D')",[&scope.configuration.profile_hash]).unwrap();
+    db.execute(
+        "INSERT INTO replica_identity VALUES('facts','key','birth',?1)",
+        [br#"[{"kind":"integer","value":"1"}]"#.as_slice()],
+    )
+    .unwrap();
+    let (plan, _, _) = fixture();
+    let mut session = Session::new(&plan).unwrap();
+    session.attach(Some("replica_events")).unwrap();
+    session.attach(Some("replica_field_objects")).unwrap();
+    let put = |kind: &str, bytes: &[u8]| {
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        plan.execute(
+            "INSERT OR IGNORE INTO replica_field_objects VALUES(?1,unhex(?2),?3)",
+            params![kind, hash, bytes],
+        )
+        .unwrap();
+        hash
+    };
+    let raw = super::super::replica_json::canonical_bytes(
+        &json!({"kind":"values","values":[{"kind":"text","value":"unrelated".repeat(128*1024)}]}),
+    )
+    .unwrap();
+    let parts = raw
+        .chunks(1024 * 1024)
+        .map(|b| json!([b.len().to_string(), put("chunks", b)]))
+        .collect::<Vec<_>>();
+    let page = put(
+        "pages",
+        json!(["tau.field-parts@1", parts]).to_string().as_bytes(),
+    );
+    let root = put(
+        "roots",
+        json!([
+            "tau.field@1",
+            "canonical-field-json@1",
+            raw.len().to_string(),
+            format!("{:x}", Sha256::digest(&raw)),
+            [[parts.len().to_string(), page]]
+        ])
+        .to_string()
+        .as_bytes(),
+    );
+    let event = json!({"protocol":1,"id":"native#1","mutations":[{"row":{"table":"facts","key":"key","birth":"birth"},"fields":{"label":{"$tauField":root}}}]});
+    plan.execute(
+        "INSERT INTO replica_events VALUES('native#1','native',1,1,?1,0)",
+        [event.to_string().as_bytes()],
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    session.changeset_strm(&mut bytes).unwrap();
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let mut input = std::io::Cursor::new(&bytes);
+    let mut changes =
+        replica_native::ChangesetSource::new(&mut input, bytes.len() as u64, &sha).unwrap();
+    let contract = super::super::replica_json::canonical_bytes(&witness).unwrap();
+    let result = commit_stream(
+        &db,
+        &scope,
+        &replica_commit::token(&db).unwrap(),
+        &mut changes,
+        std::slice::from_ref(&receipt),
+        Some(std::str::from_utf8(&contract).unwrap()),
+    );
+    assert_eq!(result.unwrap_err(), "REPLICA_CAPTURE_FIELD_MISMATCH");
+    assert!(read_batch(&db, &receipt, &scope.configuration).is_ok());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_field_objects", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+#[test]
+fn missing_field_root_or_mutated_object_rolls_back_the_event_and_leaves_the_same_capture_retryable()
+{
+    let (db, scope, receipt) = fixture();
+    let reference = serde_json::json!({"protocol":1,"id":"native#1","mutations":[{"fields":{"body":{"$tauField":"a".repeat(64)}}}]});
+    let (plan, _, _) = fixture();
+    let mut session = Session::new(&plan).unwrap();
+    session.attach(Some("replica_events")).unwrap();
+    plan.execute(
+        "INSERT INTO replica_events VALUES('native#1','native',1,1,?1,0)",
+        [reference.to_string().as_bytes()],
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    session.changeset_strm(&mut bytes).unwrap();
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let mut reader = std::io::Cursor::new(&bytes);
+    let mut changes =
+        replica_native::ChangesetSource::new(&mut reader, bytes.len() as u64, &sha).unwrap();
+    assert!(commit_stream(
+        &db,
+        &scope,
+        &replica_commit::token(&db).unwrap(),
+        &mut changes,
+        std::slice::from_ref(&receipt),
+        None
+    )
+    .unwrap_err()
+    .contains("REPLICA_FIELD_INVALID"));
+    assert!(read_batch(&db, &receipt, &scope.configuration).is_ok());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_events", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let mut session = Session::new(&plan).unwrap();
+    session.attach(Some("replica_field_objects")).unwrap();
+    plan.execute(
+        "INSERT INTO replica_field_objects VALUES('chunks',zeroblob(32),x'61')",
+        [],
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    session.changeset_strm(&mut bytes).unwrap();
+    assert!(commit(
+        &db,
+        &scope,
+        &replica_commit::token(&db).unwrap(),
+        &bytes,
+        std::slice::from_ref(&receipt)
+    )
+    .unwrap_err()
+    .contains("REPLICA_FIELD_INVALID"));
+    assert!(read_batch(&db, &receipt, &scope.configuration).is_ok());
+}
+#[test]
 fn metadata_confirmation_and_queue_removal_are_atomic_without_touching_newer_business() {
     let (db, scope, receipt) = fixture();
     let delta = metadata();

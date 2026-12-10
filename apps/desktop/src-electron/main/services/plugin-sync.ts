@@ -46,7 +46,12 @@ export class PluginSyncSessions {
       if (!current()) throw new DOMException("同步窗口归属已变化", "AbortError");
     };
     assertCurrent();
-    const session = await this.begin(owner, pluginId, config, assertCurrent);
+    const { id: session, capabilities } = await this.openSession(
+      owner,
+      pluginId,
+      config,
+      assertCurrent
+    );
     const valid = () => {
       const active = this.sessions.get(session);
       if (!active || active.closing || !current()) return false;
@@ -66,10 +71,14 @@ export class PluginSyncSessions {
       (method, args) => this.call(owner, session, method, args),
       () => this.end(owner, session),
       undefined,
-      valid
+      valid,
+      capabilities
     );
   }
-  async begin(
+  async begin(owner: number, pluginId: string, config: JsonValue, assertCurrent?: () => void) {
+    return (await this.openSession(owner, pluginId, config, assertCurrent)).id;
+  }
+  private async openSession(
     owner: number,
     pluginId: string,
     config: JsonValue,
@@ -90,9 +99,9 @@ export class PluginSyncSessions {
     };
     this.sessions.set(id, session);
     try {
-      await session.ready;
+      const capabilities = await session.ready;
       if (this.sessions.get(id) !== session) throw new DOMException("同步窗口已关闭", "AbortError");
-      return id;
+      return { id, capabilities };
     } catch (error) {
       this.sessions.delete(id);
       throw error;

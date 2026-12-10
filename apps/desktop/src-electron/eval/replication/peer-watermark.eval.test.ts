@@ -13,11 +13,11 @@ import {
 } from "@tau/db-schema/replication";
 import { readReplicaAppliedHorizon } from "@tau/database-replication/applied-horizon";
 
-it("设备水位只越过连续已应用前缀，接收、等待、冲突和歧义不算接纳", () => {
+it("设备水位只越过连续接纳前缀，缺包、等待、无裁决冲突和歧义均阻塞", () => {
   const db = new Database(":memory:").defaultSafeIntegers();
   try {
     db.exec(
-      "CREATE TABLE replica_events(id TEXT PRIMARY KEY,actor TEXT,sequence INTEGER,equivocated INTEGER);CREATE TABLE replica_applications(event_id TEXT PRIMARY KEY,status TEXT)"
+      "CREATE TABLE replica_events(id TEXT PRIMARY KEY,actor TEXT,sequence INTEGER,equivocated INTEGER);CREATE TABLE replica_applications(event_id TEXT PRIMARY KEY,status TEXT,detail TEXT);CREATE TABLE replica_publication_members(event_id TEXT PRIMARY KEY,publication_id TEXT)"
     );
     const add = (actor: string, sequence: number, status?: string, equivocated = 0) => {
       db.prepare("INSERT INTO replica_events VALUES(?,?,?,?)").run(
@@ -27,7 +27,7 @@ it("设备水位只越过连续已应用前缀，接收、等待、冲突和歧�
         equivocated
       );
       if (status)
-        db.prepare("INSERT INTO replica_applications VALUES(?,?)").run(
+        db.prepare("INSERT INTO replica_applications(event_id,status) VALUES(?,?)").run(
           `${actor}#${sequence}`,
           status
         );
@@ -54,7 +54,7 @@ it("设备水位只越过连续已应用前缀，接收、等待、冲突和歧�
     });
     add("missing", 1, "applied");
     db.exec(
-      "UPDATE replica_applications SET status='applied';INSERT INTO replica_applications VALUES('received#1','applied');UPDATE replica_events SET equivocated=0"
+      "UPDATE replica_applications SET status='applied';INSERT INTO replica_applications(event_id,status) VALUES('received#1','applied');UPDATE replica_events SET equivocated=0"
     );
     expect(readReplicaAppliedHorizon(db)).toEqual({
       complete: true,
@@ -76,7 +76,7 @@ it("压缩后的原事件只能由已验证检查点覆盖前缀续接，不能�
   const db = new Database(":memory:").defaultSafeIntegers();
   try {
     db.exec(
-      "CREATE TABLE replica_events(id TEXT,actor TEXT,sequence INTEGER,equivocated INTEGER);CREATE TABLE replica_applications(event_id TEXT,status TEXT);INSERT INTO replica_events VALUES('a#6','a',6,0),('a#7','a',7,0);INSERT INTO replica_applications VALUES('a#6','applied'),('a#7','applied')"
+      "CREATE TABLE replica_events(id TEXT,actor TEXT,sequence INTEGER,equivocated INTEGER);CREATE TABLE replica_applications(event_id TEXT,status TEXT,detail TEXT);CREATE TABLE replica_publication_members(event_id TEXT PRIMARY KEY,publication_id TEXT);INSERT INTO replica_events VALUES('a#6','a',6,0),('a#7','a',7,0);INSERT INTO replica_applications(event_id,status) VALUES('a#6','applied'),('a#7','applied')"
     );
     expect(readReplicaAppliedHorizon(db)).toEqual({ complete: false, applied: { a: "0" } });
     expect(readReplicaAppliedHorizon(db, { a: "5" })).toEqual({
@@ -86,7 +86,7 @@ it("压缩后的原事件只能由已验证检查点覆盖前缀续接，不能�
     expect(replicaVectorCovers({ a: "7", b: "1" }, { a: "6", b: "2" })).toBe(false);
     expect(replicaVectorCovers({ a: "7", b: "2" }, { a: "6", b: "2" })).toBe(true);
     db.exec(
-      "INSERT INTO replica_events VALUES('a#3','a',3,1);INSERT INTO replica_applications VALUES('a#3','applied')"
+      "INSERT INTO replica_events VALUES('a#3','a',3,1);INSERT INTO replica_applications(event_id,status) VALUES('a#3','applied')"
     );
     expect(readReplicaAppliedHorizon(db, { a: "5" })).toEqual({
       complete: false,

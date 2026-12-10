@@ -20,10 +20,8 @@ const argument = (name, fallback) => {
   return index < 0 ? fallback : process.argv[index + 1];
 };
 const source = resolve(
-  argument(
-    "--source",
+  argument("--source") ??
     join(JSON.parse(readFileSync(join(output, "latest-audit.json"))).directory, "data.db")
-  )
 );
 const storage = argument("--storage", "disk");
 const writes = Number(argument("--writes", "3"));
@@ -159,7 +157,9 @@ if (!process.argv.includes("--worker")) {
     storage === "disk" ? join(dirname(argument("--report")), size + "-source.db") : ":memory:"
   );
   sourceDriver.db.exec(schema);
-  const insert = sourceDriver.db.prepare("INSERT INTO operation VALUES(?,?,?,?,?)");
+  const insert = sourceDriver.db.prepare(
+    "INSERT INTO operation VALUES(" + raw[0].map(() => "?").join(",") + ")"
+  );
   sourceDriver.db.transaction(() => {
     for (const row of raw) insert.run(...row);
   })();

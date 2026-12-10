@@ -25,6 +25,7 @@ pub enum ResourceAction {
     ReadSyncInput,
     ReadSyncState,
     InstallChunk,
+    QuarantineChunk,
     CacheInventory,
     RetentionPins,
     EvictCache,
@@ -681,12 +682,6 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
     let mut execute = |request: &ResourceRequest| -> Result<Value, String> {
         match request.action {
             ResourceAction::Resolve => {
-                if !request.background {
-                    pinned.insert(manifest.root_hash.clone());
-                    with_active(app, &request.scope, &source, token, |db| {
-                        crate::replica_resource_cache::touch(db, &manifest.root_hash)
-                    })?;
-                }
                 if !files::assemble(&root, &manifest, &check)? {
                     check()?;
                     with_active(app, &request.scope, &source, token, |db| {
@@ -704,6 +699,12 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
                 with_active(app, &request.scope, &source, token, |db| {
                     remember(db, &request.scope, &source, &manifest, &path, false)
                 })?;
+                if !request.background {
+                    pinned.insert(manifest.root_hash.clone());
+                    with_active(app, &request.scope, &source, token, |db| {
+                        crate::replica_resource_cache::touch(db, &manifest.root_hash)
+                    })?;
+                }
                 Ok(json!(path.to_string_lossy()))
             }
             ResourceAction::EvictCache => {
@@ -715,7 +716,9 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
                 })
                 .map(|freed| json!(freed))
             }
-            ResourceAction::ReadChunk | ResourceAction::InstallChunk => {
+            ResourceAction::ReadChunk
+            | ResourceAction::InstallChunk
+            | ResourceAction::QuarantineChunk => {
                 let chunk = manifest
                     .chunks
                     .get(request.chunk.ok_or("RESOURCE_INVALID: 缺少分片位置")?)
@@ -740,7 +743,13 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
                         let bytes = STANDARD
                             .decode(raw)
                             .map_err(|_| "RESOURCE_INVALID: 分片编码无效")?;
-                        files::install_chunk(&root, chunk, &bytes, &check)?;
+                        files::persist_chunk(
+                            &root,
+                            chunk,
+                            &bytes,
+                            matches!(request.action, ResourceAction::QuarantineChunk),
+                            &check,
+                        )?;
                         Ok(json!(true))
                     }
                 }

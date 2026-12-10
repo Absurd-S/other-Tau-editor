@@ -3,7 +3,8 @@ import {
   REPLICA_RESOURCE_PAGE_LIMIT,
   replicaResourcePageBudget,
 } from "@tau/database-replication/resource-sync-page";
-import type Database from "better-sqlite3";
+import Database from "better-sqlite3";
+import { lstatSync } from "node:fs";
 import { open, mkdir, lstat, readFile, rename, rm, readdir } from "node:fs/promises";
 import { join, isAbsolute } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -22,6 +23,7 @@ import {
   rootPayload,
   type ChunkManifest,
 } from "@tau/db-schema/sync-protocol";
+import type { VerifiedReplicaResourceGcMark } from "@tau/database-replication/resource-gc-lifecycle";
 import { readLocalFileSlice } from "../../services/chunked-sync";
 import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
 import { libraryObjectRoot } from "@tau/database-replication/transport";
@@ -34,6 +36,7 @@ import {
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
 import type { ReplicaResourceGcInspection } from "@tau/database-replication/resource-gc-participant";
 
+const quarantineApplicationId = 0x54415551; // TAUQ
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 type Check = () => void;
 interface CacheUse {
@@ -164,9 +167,13 @@ export class ReplicaResourceFiles {
       await rm(temporary, { force: true });
     }
   }
-  private async chunk(hash: string, length: number, check: Check): Promise<Uint8Array | undefined> {
+  private async readChunkFile(
+    path: string,
+    hash: string,
+    length: number,
+    check: Check
+  ): Promise<Uint8Array | undefined> {
     this.checked(check);
-    const path = this.chunkPath(hash);
     try {
       const info = await lstat(path);
       if (!info.isFile() || info.isSymbolicLink() || info.size !== length) return;
@@ -176,6 +183,74 @@ export class ReplicaResourceFiles {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+  }
+  // 独立 SQLite 提供跨平台掉电持久性，隔离字节和压页成本不进入主业务库。
+  private withQuarantine<T>(
+    create: boolean,
+    operation: (db: Database.Database) => T
+  ): T | undefined {
+    const path = join(this.directory, ".tau-resource-quarantine.sqlite");
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!create && (!info || info.size === 0)) return;
+    if (info && (!info.isFile() || info.isSymbolicLink()))
+      throw new Error("REPLICA_RESOURCE_GC_INVALID");
+    const db = new Database(path, { fileMustExist: !create });
+    try {
+      db.pragma("synchronous=EXTRA");
+      db.pragma("fullfsync=ON");
+      if (!info || info.size === 0) {
+        db.pragma("auto_vacuum=FULL");
+        db.transaction(() => {
+          db.exec(
+            "CREATE TABLE IF NOT EXISTS chunks(hash TEXT PRIMARY KEY NOT NULL,bytes BLOB NOT NULL) WITHOUT ROWID"
+          );
+          db.pragma(`application_id=${quarantineApplicationId}`);
+        }).immediate();
+      }
+      if (db.pragma("application_id", { simple: true }) !== quarantineApplicationId)
+        throw new Error("REPLICA_RESOURCE_GC_INVALID");
+      return operation(db);
+    } finally {
+      db.close();
+    }
+  }
+  private async chunk(hash: string, length: number, check: Check) {
+    const bytes = await this.readChunkFile(this.chunkPath(hash), hash, length, check);
+    if (bytes) return bytes;
+    this.checked(check);
+    return this.withQuarantine(false, db => {
+      const saved = db.prepare("SELECT bytes FROM chunks WHERE hash=?").pluck().get(hash);
+      return saved instanceof Uint8Array && saved.length === length && digest(saved) === hash
+        ? saved
+        : undefined;
+    });
+  }
+  async quarantineBytes(mark: VerifiedReplicaResourceGcMark, check: Check) {
+    if (!this.objects) throw new Error("REPLICA_RESOURCE_GC_UNAVAILABLE");
+    await this.directories(check);
+    await this.objects.quarantine(
+      mark,
+      async (part, bytes) => {
+        this.checked(check);
+        this.withQuarantine(true, db => {
+          db.prepare("INSERT INTO chunks VALUES(?,?) ON CONFLICT(hash) DO NOTHING").run(
+            part.sha256,
+            bytes
+          );
+          const saved = db
+            .prepare("SELECT bytes FROM chunks WHERE hash=?")
+            .pluck()
+            .get(part.sha256);
+          if (
+            !(saved instanceof Uint8Array) ||
+            saved.length !== part.size ||
+            digest(saved) !== part.sha256
+          )
+            throw new Error("REPLICA_RESOURCE_GC_INVALID: 本机隔离原件校验失败");
+        });
+      },
+      check
+    );
   }
   private manifest(id: string) {
     const value = this.db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id);
@@ -350,28 +425,32 @@ export class ReplicaResourceFiles {
     if (!manifest) return;
     if (isUnavailableResource(manifest))
       throw new Error("RESOURCE_ORIGINAL_UNAVAILABLE: 历史资源原件暂不可用，旧引用已保留");
-    if (foreground) {
-      this.cacheUse.pinned.add(id);
-      await this.cacheUse.eviction;
+    // 在等待文件到齐期间也纳入本机观察；只有经校验的完整文件才成为前台 pin。
+    if (foreground) this.cacheUse.active++;
+    try {
+      if (foreground) await this.cacheUse.eviction;
+      await this.directories(check);
+      if (!(await this.verifyFile(manifest, check))) {
+        this.forget(id, check);
+        if (!foreground || !this.provider || !(await this.transfer(reference, check, true))) return;
+      }
       this.checked(check);
-      if (this.store.configuration)
-        this.store.write(db =>
-          db
-            .prepare(
-              "INSERT INTO replica_resource_cache VALUES(?,?,0) ON CONFLICT(blob_id)DO UPDATE SET last_access=excluded.last_access,evicted=0"
-            )
-            .run(id, Date.now())
-        );
+      this.remember(manifest, check);
+      if (foreground) {
+        if (this.store.configuration)
+          this.store.write(db =>
+            db
+              .prepare(
+                "INSERT INTO replica_resource_cache VALUES(?,?,0) ON CONFLICT(blob_id)DO UPDATE SET last_access=excluded.last_access,evicted=0"
+              )
+              .run(id, Date.now())
+          );
+        this.cacheUse.pinned.add(id);
+      }
+      return this.filePath(id);
+    } finally {
+      if (foreground) this.cacheUse.active--;
     }
-    await this.directories(check);
-    if (!(await this.verifyFile(manifest, check))) {
-      this.forget(id, check);
-      if (foreground && this.provider && (await this.transfer(reference, check, true)))
-        return this.filePath(id);
-      return;
-    }
-    this.remember(manifest, check);
-    return this.filePath(id);
   }
   async transfer(
     reference: string,
@@ -451,7 +530,7 @@ export class ReplicaResourceFiles {
         const name = objects.name(part.sha256);
         if (!this.published.has(name)) {
           const published = await objects.publish(part, bytes, check);
-          if (!published.available) return false;
+          if (!published.available && !requested) return false;
           if (published.uploaded) {
             this.store.diagnostics?.emit("resource", "upload", {
               bytes: bytes.length,
@@ -459,7 +538,7 @@ export class ReplicaResourceFiles {
             });
           }
           this.checked(check);
-          this.rememberPublished(published.name);
+          if (published.available) this.rememberPublished(published.name);
         }
       } else {
         const source = await objects.read(part, check);
@@ -502,8 +581,19 @@ export class ReplicaResourceFiles {
             for (const name of await readdir(join(this.directory, folder))) {
               this.checked(check);
               const info = await lstat(join(this.directory, folder, name));
-              if (info.isFile() && !info.isSymbolicLink()) usedBytes += info.size;
+              if (!info.isFile() || info.isSymbolicLink()) continue;
+              usedBytes += info.size;
             }
+          this.withQuarantine(false, db =>
+            db
+              .transaction(() => {
+                if (!this.cacheUse.active && !replicaResourceCollectionHeld(this.db))
+                  db.exec(
+                    "DELETE FROM chunks WHERE hash=(SELECT hash FROM chunks ORDER BY hash LIMIT 1)"
+                  );
+              })
+              .immediate()
+          );
           const candidates = (
             this.db
               .prepare(

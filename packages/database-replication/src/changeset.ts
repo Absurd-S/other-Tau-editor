@@ -14,6 +14,41 @@ export interface ReplicaChangesetSpool {
   close(): void;
 }
 
+export interface ReplicaDeltaSpool {
+  readonly spool: ReplicaChangesetSpool;
+  release(): Promise<void>;
+}
+
+/** 小变化复用内存回执；大变化由 SQLite 第二次流式导出，不在 Worker 拼接整份数据。 */
+export async function readReplicaDelta(
+  driver: ReplicaDriver,
+  create?: () => Promise<ReplicaDeltaSpool>
+): Promise<
+  | { bytes: Buffer; changes?: undefined; release?: undefined }
+  | { bytes?: undefined; changes: ReplicaChangesetSource; release: () => Promise<void> }
+> {
+  if (!create) return { bytes: driver.takeDelta() };
+  const prefix: Uint8Array[] = [];
+  let length = 0;
+  driver.writeDelta(part => {
+    length += part.length;
+    if (length <= 512 * 1024) prefix.push(Buffer.from(part));
+    else prefix.length = 0;
+  });
+  if (length <= 512 * 1024) return { bytes: Buffer.concat(prefix) };
+  const staged = await create();
+  try {
+    driver.writeDelta(part => staged.spool.write(part));
+    const changes = staged.spool.seal();
+    if (changes.byteLength !== length)
+      throw new Error("REPLICA_CHANGESET_DAMAGED: 导出期间变化长度不符");
+    return { changes, release: staged.release };
+  } catch (error) {
+    await staged.release();
+    throw error;
+  }
+}
+
 /** 每次遍历都核对全部字节；有效前缀或遍历之间被替换的材料不能提交。 */
 export function readVerifiedChanges<T>(
   source: ReplicaChangesetSource,

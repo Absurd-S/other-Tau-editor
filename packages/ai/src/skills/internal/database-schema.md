@@ -2093,6 +2093,16 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 `WITHOUT ROWID`；释放本机参与后保留原计划作为退役见证，不授予远端删除资格。
 
+### `replica_field_objects`
+
+| 字段    | SQLite 定义                              |
+| ------- | ---------------------------------------- |
+| `kind`  | TEXT NOT NULL，取 roots、pages 或 chunks |
+| `hash`  | BLOB NOT NULL，32 字节 SHA-256           |
+| `bytes` | BLOB NOT NULL，1 至 1048576 字节         |
+
+复合主键 `(kind,hash)`，使用 `WITHOUT ROWID`。存储 epoch 3 事件、检查点和未知行引用的本机不可变原件。
+
 ### `content_document_intents`
 
 | 字段         | SQLite 定义                                                                   |

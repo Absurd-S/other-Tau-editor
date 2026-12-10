@@ -34,6 +34,13 @@ pub(crate) fn inventory(
     pinned: &HashSet<String>,
 ) -> Result<Value, String> {
     safe_root(root)?;
+    let held: bool = db
+        .query_row(
+            include_str!("../../../../packages/db-schema/schema/replica-resource-gc-held.sql"),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
     let mut used = 0u64;
     for folder in ["blobs", "chunks"] {
         let entries = match fs::read_dir(root.join(folder)) {
@@ -42,13 +49,26 @@ pub(crate) fn inventory(
             Err(e) => return Err(e.to_string()),
         };
         for entry in entries {
-            let info = entry
-                .map_err(|e| e.to_string())?
-                .path()
-                .symlink_metadata()
-                .map_err(|e| e.to_string())?;
+            let entry = entry.map_err(|e| e.to_string())?;
+            let info = entry.path().symlink_metadata().map_err(|e| e.to_string())?;
             if info.is_file() && !info.file_type().is_symlink() {
-                used += info.len();
+                if !held
+                    && folder == "chunks"
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|name| name.strip_suffix(".part.quarantine"))
+                        .is_some_and(|hash| {
+                            hash.len() == 64
+                                && hash
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        })
+                {
+                    fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+                } else {
+                    used += info.len();
+                }
             }
         }
     }

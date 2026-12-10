@@ -4,12 +4,7 @@ import {
   publishReplicaGcMaterial,
   replicaGcReplies,
 } from "./gc-control";
-import {
-  canonicalJson,
-  readObject,
-  readReplicaAppliedVector,
-  replicaVectorCovers,
-} from "@tau/db-schema/replication";
+import { canonicalJson, readObject, readReplicaAppliedVector } from "@tau/db-schema/replication";
 import { CHUNK_BYTES } from "@tau/db-schema/sync-protocol";
 import { encodeUtf8 } from "./bytes";
 import { bytesHash, libraryObjectRoot } from "./objects";
@@ -19,7 +14,7 @@ import {
   type ReplicaResourceGcScope,
 } from "./resource-gc";
 import { replicaResourceIncarnation, type ReplicaResourceGcMark } from "./resource-gc-lifecycle";
-import type { ReplicaPeerPosition, ReplicaPeerView } from "./peers";
+import type { ReplicaPeerPosition } from "./peers";
 import type { ReplicaObjectProvider } from "./transport";
 
 type Library = { readonly source: string; readonly epoch: string };
@@ -245,36 +240,7 @@ export async function readReplicaResourceGcControls(
   return records;
 }
 
-/** 全成员和已接纳向量缺任一见证即跳过，不用更新时间推断离线设备已退役。 */
-export function replicaResourceGcMembership(peers: ReplicaPeerView, scope: ReplicaResourceGcScope) {
-  if (
-    !peers.verified ||
-    peers.devices.some(device => device.state === "unconfirmed") ||
-    new Set(peers.devices.map(device => device.actor)).size !== peers.devices.length
-  )
-    return;
-  const active = peers.devices.filter(device => device.state === "active"),
-    horizon: Record<string, string> = Object.create(null);
-  if (!active.length || active.length > 256 || !active.some(device => device.current)) return;
-  for (const device of active) {
-    const watermark = device.watermark;
-    if (
-      !watermark ||
-      !watermark.settled ||
-      watermark.source !== scope.source ||
-      watermark.epoch !== scope.epoch ||
-      watermark.profile !== scope.profile ||
-      watermark.checkpoint !== scope.checkpoint ||
-      watermark.protocolEpoch !== scope.protocolEpoch ||
-      watermark.schemaRevision !== scope.schemaRevision
-    )
-      return;
-    for (const [key, sequence] of Object.entries(readReplicaAppliedVector(watermark.applied)))
-      if (BigInt(sequence) > BigInt(horizon[key] ?? "0")) horizon[key] = sequence;
-  }
-  if (active.some(device => !replicaVectorCovers(device.watermark!.applied, horizon))) return;
-  return { actors: active.map(device => device.actor).sort(), horizon };
-}
+export { replicaResourceGcMembership } from "./resource-gc";
 export function replicaResourceGcReplies(
   records: readonly ReplicaResourceGcMaterial<ReplicaResourceGcControl>[],
   phase: ReplicaResourceGcReply["phase"],

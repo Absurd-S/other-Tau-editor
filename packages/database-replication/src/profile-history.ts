@@ -1,7 +1,6 @@
 import {
   classifyReplicaSchemaChange,
   decodeReplicaCheckpoint,
-  decodeReplicaEvent,
   encodeReplicaCheckpoint,
   encodeReplicaEvent,
   readLogicalRows,
@@ -172,8 +171,5 @@ export class ReplicaProfileHistory {
       });
     }
     return event;
-  }
-  event(bytes: Uint8Array, limits: ReplicaDecodeLimits): ReplicaEvent {
-    return this.convert(decodeReplicaEvent(bytes, this.frameProfile(bytes), limits), limits);
   }
 }

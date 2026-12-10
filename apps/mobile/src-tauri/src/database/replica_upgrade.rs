@@ -228,7 +228,7 @@ pub(crate) fn commit_stream(
     }
 }
 
-fn row_basis(db: &Connection) -> Result<(Vec<u8>, String), String> {
+pub(super) fn row_basis(db: &Connection) -> Result<(Vec<u8>, String), String> {
     let checkpoint: Vec<u8> = db
         .query_row(
             "SELECT checkpoint FROM replica_state WHERE id='main'",
@@ -264,6 +264,7 @@ fn validate_metadata_changes(
     (
         super::replica_row_reencoding::RowOriginProofs,
         Option<String>,
+        Option<super::replica_upgrade_unknown::UnknownReplay>,
     ),
     String,
 > {
@@ -288,35 +289,50 @@ fn validate_metadata_changes(
     } else {
         None
     };
+    let profile: Value = if materializing_unknown {
+        serde_json::from_str(&request.witness)
+            .map_err(|_| "REPLICA_UPGRADE_INVALID: 规则见证损坏")?
+    } else {
+        Value::Null
+    };
+    let mut replay = materializing_unknown
+        .then(|| {
+            super::replica_upgrade_unknown::UnknownReplay::load(
+                db,
+                &profile,
+                &request.scope.configuration,
+            )
+        })
+        .transpose()?;
     let mut validate = |row: replica_native::RowChange| {
         let table = row.table();
-        // 未知输入已由旧端按同代次核验；完整重放可按新表约束重新裁决旧操作。
-        if materializing_unknown && tables.iter().any(|name| name == table) {
-            return Ok(());
+        if table == "replica_field_objects" {
+            return super::replica_field_objects::Install::default().inspect(&row);
         }
-        if ![
-            "replica_state",
-            "replica_rows",
-            "replica_row_origins",
-            "replica_reference_basis",
-            "replica_inbox",
-            "replica_identity",
-            "replica_applications",
-            "schema_meta",
-            "replica_unknown_state",
-            "replica_reference_index",
-            "replica_reference_index_state",
-        ]
-        .contains(&table)
+        if !(materializing_unknown && tables.iter().any(|name| name == table))
+            && ![
+                "replica_state",
+                "replica_rows",
+                "replica_row_origins",
+                "replica_reference_basis",
+                "replica_inbox",
+                "replica_identity",
+                "replica_applications",
+                "schema_meta",
+                "replica_unknown_state",
+                "replica_reference_index",
+                "replica_reference_index_state",
+            ]
+            .contains(&table)
         {
             return Err("REPLICA_UPGRADE_INVALID: 升级安装不能覆盖用户事实或原发件".into());
         }
         if !column_names.contains_key(table) {
             let mut query = db
-                .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+                .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
                 .map_err(|e| e.to_string())?;
             let names = query
-                .query_map([], |row| row.get::<_, String>(1))
+                .query_map([table], |row| row.get::<_, String>(0))
                 .map_err(|e| e.to_string())?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|e| e.to_string())?;
@@ -325,6 +341,24 @@ fn validate_metadata_changes(
         let columns = column_names
             .get(table)
             .ok_or("REPLICA_UPGRADE_INVALID: 元数据列缺失")?;
+        // 未知输入已由旧端按同代次核验；完整重放可按新表约束重新裁决旧操作。
+        if let Some(proof) = replay.as_mut() {
+            if tables.iter().any(|name| name == table) {
+                let definition = profile["tables"]
+                    .as_array()
+                    .and_then(|tables| tables.iter().find(|t| t["name"] == table))
+                    .ok_or("REPLICA_UPGRADE_INVALID: 业务表规则缺失")?;
+                return proof.fact(&row, definition, columns);
+            }
+            if table == "replica_unknown_state" && row.operation() == "delete" {
+                proof.remove(&row)?;
+            }
+            if table == "replica_applications"
+                && (row.operation() != "update" || row.changes_column(1))
+            {
+                proof.outcome(&row)?;
+            }
+        }
         let updates_only = |allowed: &[&str]| {
             row.operation() == "update"
                 && columns.iter().enumerate().all(|(index, name)| {
@@ -443,7 +477,10 @@ fn validate_metadata_changes(
         UpgradeChanges::Stream(source) => source.visit(&mut validate)?,
     }
     drop(validate);
-    Ok((origins, original_basis.map(|(_, profile)| profile)))
+    if let Some(replay) = replay.as_mut() {
+        replay.prepare(db, &request.scope.configuration, &profile)?;
+    }
+    Ok((origins, original_basis.map(|(_, profile)| profile), replay))
 }
 fn commit_changes(
     db: &Connection,
@@ -519,18 +556,19 @@ fn commit_changes(
         && db.query_row("SELECT EXISTS(SELECT 1 FROM replica_unknown_state) AND NOT EXISTS(SELECT 1 FROM replica_schema_versions WHERE protocol_epoch NOT IN(SELECT value FROM json_each(?1)))", [readable_epochs], |row| row.get::<_, bool>(0))
             .map_err(|e| e.to_string())?;
     let legacy:bool=db.query_row("SELECT materialized=CAST('replica-rows-v1' AS BLOB) FROM replica_state WHERE id='main'",[],|row|row.get(0)).map_err(|e|e.to_string())?;
-    let mut validation =
-        if request.reference_storage != Some(2) || super::replica_reference_storage::integer(db)? {
-            Some(validate_metadata_changes(
-                db,
-                request,
-                &tables,
-                materializing_unknown,
-                &mut changes,
-            )?)
-        } else {
-            None
-        };
+    let mut validation = if !materializing_unknown
+        && (request.reference_storage != Some(2) || super::replica_reference_storage::integer(db)?)
+    {
+        Some(validate_metadata_changes(
+            db,
+            request,
+            &tables,
+            materializing_unknown,
+            &mut changes,
+        )?)
+    } else {
+        None
+    };
     migrator::upgrade_main_schema(
         db,
         |tx| {
@@ -546,7 +584,7 @@ fn commit_changes(
                 super::replica_reference_storage::migrate(tx)?;
             }
             upgrade_timing(timing, "references-ready", previous);
-            let (origins, original_profile) = match validation.take() {
+            let (origins, original_profile, replay) = match validation.take() {
                 Some(validation) => validation,
                 None => validate_metadata_changes(
                     db,
@@ -567,6 +605,14 @@ fn commit_changes(
                     &BTreeMap::new(),
                     &next.tables,
                 )?,
+            }
+            if let Some(replay) = replay {
+                replay.verify(
+                    tx,
+                    previous,
+                    &serde_json::from_str(&request.witness)
+                        .map_err(|_| "REPLICA_UPGRADE_INVALID: 规则见证损坏")?,
+                )?;
             }
             upgrade_timing(timing, "changes-applied", previous);
             if let Some(profile) = &original_profile {
@@ -1019,6 +1065,15 @@ mod tests {
         ))
         .unwrap();
         let epoch = version["protocolEpoch"].as_u64().unwrap();
+        let definition = json!({"version":1,"tables":[{"name":"home_panel_layout","primaryKey":["panel_id"],"columns":[{"name":"panel_id"},{"name":"sort"},{"name":"hidden"},{"name":"update_time"}],"fields":[{"id":"hidden","columns":["hidden"]}]}]});
+        input.witness = super::super::replica_json::canonical_bytes(&definition)
+            .map(|b| String::from_utf8(b).unwrap())
+            .unwrap();
+        input.next.profile_hash = format!("{:x}", Sha256::digest(input.witness.as_bytes()));
+        input.profile = definition;
+        input.profile["hash"] = json!(input.next.profile_hash);
+        let field = json!({"kind":"values","values":[{"kind":"integer","value":"1"}]});
+        let remote = json!({"id":"remote#1","source":"source","epoch":"epoch","protocol":1,"profile":input.next.profile_hash,"mutations":[{"kind":"update","row":{"table":"home_panel_layout","key":"global","birth":"birth"},"fields":{"hidden":field}}]});
         for connection in [&db, &plan] {
             connection
                 .execute(
@@ -1026,7 +1081,46 @@ mod tests {
                     params![input.next.profile_hash, epoch],
                 )
                 .unwrap();
-            connection.execute("INSERT INTO replica_unknown_state VALUES('future','key','birth','*','unconfirmed',?1,x'7B7D')", [&input.next.profile_hash]).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO replica_events VALUES('remote#1','remote',1,1,?1,0)",
+                    [super::super::replica_json::canonical_bytes(&remote).unwrap()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO replica_applications VALUES('remote#1','applied','{}')",
+                    [],
+                )
+                .unwrap();
+            connection.execute("INSERT INTO replica_unknown_state VALUES('home_panel_layout','global','birth','hidden','remote#1',?1,?2)",params![input.next.profile_hash,super::super::replica_json::canonical_bytes(&field).unwrap()]).unwrap();
+            let partial = json!({"kind":"update","row":{"table":"home_panel_layout","key":"global","birth":"birth"},"fields":{"hidden":field,"future":field}});
+            let packet = json!({"protocol":1,"source":"source","epoch":"epoch","id":"remote#2","profile":input.next.profile_hash,"mutations":[partial]});
+            connection
+                .execute(
+                    "INSERT INTO replica_events VALUES('remote#2','remote',2,2,?1,0)",
+                    [super::super::replica_json::canonical_bytes(&packet).unwrap()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO replica_applications VALUES('remote#2','applied','{}')",
+                    [],
+                )
+                .unwrap();
+            connection.execute("INSERT INTO replica_unknown_state VALUES('home_panel_layout','global','birth','*','remote#2',?1,?2)",params![input.next.profile_hash,super::super::replica_json::canonical_bytes(&partial).unwrap()]).unwrap();
+            connection
+                .execute(
+                    "UPDATE replica_rows SET global_key='global' WHERE row_key='row'",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO replica_identity VALUES('home_panel_layout','global','birth',?1)",
+                    [br#"[{"kind":"text","value":"original"}]"#.as_slice()],
+                )
+                .unwrap();
         }
         let mut session = Session::new(&plan).unwrap();
         for table in [
@@ -1042,7 +1136,13 @@ mod tests {
             [&input.next.profile_hash],
         )
         .unwrap();
-        plan.execute_batch("UPDATE replica_rows SET materialized=x'FF00';UPDATE home_panel_layout SET hidden=1;DELETE FROM replica_unknown_state").unwrap();
+        plan.execute_batch("UPDATE home_panel_layout SET hidden=1;DELETE FROM replica_unknown_state WHERE field_id='hidden'").unwrap();
+        let logical = json!({"ref":{"table":"home_panel_layout","key":"global","birth":"birth"},"deleted":false,"lifecycleEvent":"init","fields":{"hidden":{"event":"remote#1","value":field}}});
+        plan.execute(
+            "UPDATE replica_rows SET materialized=?1",
+            [super::super::replica_json::canonical_bytes(&logical).unwrap()],
+        )
+        .unwrap();
         let mut bytes = Vec::new();
         session.changeset_strm(&mut bytes).unwrap();
         input.bytes = STANDARD.encode(bytes);
@@ -1078,19 +1178,62 @@ mod tests {
             .contains("REPLICA_UPGRADE_INVALID"));
         assert_eq!(material(&db), original);
         input.protocol_epoch = Some(epoch);
+        let valid = input.bytes.clone();
+        for (change, undo) in [
+            (
+                "UPDATE home_panel_layout SET hidden=7",
+                "UPDATE home_panel_layout SET hidden=1",
+            ),
+            (
+                "UPDATE home_panel_layout SET hidden=0",
+                "UPDATE home_panel_layout SET hidden=1",
+            ),
+            (
+                "INSERT INTO home_panel_layout VALUES('sibling',0,1,1)",
+                "DELETE FROM home_panel_layout WHERE panel_id='sibling'",
+            ),
+            (
+                "UPDATE home_panel_layout SET sort=sort+1",
+                "UPDATE home_panel_layout SET sort=sort-1",
+            ),
+        ] {
+            plan.execute_batch(change).unwrap();
+            let mut unrelated = Vec::new();
+            session.changeset_strm(&mut unrelated).unwrap();
+            input.bytes = STANDARD.encode(unrelated);
+            input.expected = replica_commit::token(&db).unwrap();
+            assert!(install(&input)
+                .unwrap_err()
+                .contains("REPLICA_UPGRADE_INVALID"));
+            assert_eq!(material(&db), original);
+            plan.execute_batch(undo).unwrap();
+        }
+        plan.execute("DELETE FROM replica_unknown_state WHERE field_id='*'", [])
+            .unwrap();
+        let mut truncated = Vec::new();
+        session.changeset_strm(&mut truncated).unwrap();
+        input.bytes = STANDARD.encode(truncated);
+        input.expected = replica_commit::token(&db).unwrap();
+        assert!(install(&input)
+            .unwrap_err()
+            .contains("REPLICA_UPGRADE_INVALID"));
+        input.bytes = valid;
+        input.expected = replica_commit::token(&db).unwrap();
         unsafe {
             ffi::sqlite3_set_authorizer(db.handle(), Some(deny_commit), std::ptr::null_mut());
         }
-        assert!(install(&input).unwrap_err().contains("not authorized"));
+        let error = install(&input).unwrap_err();
+        assert!(error.contains("not authorized"), "{error}");
         unsafe {
             ffi::sqlite3_set_authorizer(db.handle(), None, std::ptr::null_mut());
         }
         assert_eq!(material(&db), original);
         assert_eq!(
-            db.query_row("SELECT count(*) FROM replica_unknown_state", [], |row| row
-                .get::<_, i64>(
-                0
-            ))
+            db.query_row(
+                "SELECT count(*) FROM replica_unknown_state WHERE field_id='hidden'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
             .unwrap(),
             1
         );
@@ -1099,16 +1242,26 @@ mod tests {
         install(&input).unwrap();
         assert!(has_new_column(&db));
         assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM replica_unknown_state WHERE field_id='*'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
             db.query_row("SELECT hidden FROM home_panel_layout", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
             1
         );
         assert_eq!(
-            db.query_row("SELECT count(*) FROM replica_unknown_state", [], |row| row
-                .get::<_, i64>(
-                0
-            ))
+            db.query_row(
+                "SELECT count(*) FROM replica_unknown_state WHERE field_id='hidden'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
             .unwrap(),
             0
         );

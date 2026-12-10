@@ -1,5 +1,6 @@
 import { canonicalJson, readReplicaCheckpointIdentity } from "@tau/db-schema/replication";
 import { Buffer, encodeUtf8 } from "./bytes";
+import type { ReplicaFieldObjects } from "./large-field-transport";
 import type { ReplicaEndpoint } from "./transport";
 import type { ReplicaRollupEndpoint, ReplicaRollupWitness } from "./rollup-installation";
 import { readReplicaRollupPage, type VerifiedReplicaRollup } from "./rollup-transfer";
@@ -40,10 +41,14 @@ export async function receiveReplicaRollup(
 ): Promise<{ witness: ReplicaRollupWitness; adopted: boolean }> {
   const { manifest } = rollup;
   const witness = { id: rollup.id, manifest: canonicalJson(manifest) };
+  const historical =
+    endpoint.protocolEpoch === 3 &&
+    endpoint.compatibleReadEpochs?.includes(2) &&
+    manifest.protocolEpoch === 2;
   if (
     manifest.source !== endpoint.configuration.source ||
     manifest.epoch !== endpoint.configuration.epoch ||
-    manifest.protocolEpoch !== endpoint.protocolEpoch ||
+    (manifest.protocolEpoch !== endpoint.protocolEpoch && !historical) ||
     manifest.schemaRevision > schemaRevision
   )
     throw new Error("REPLICA_ROLLUP_INVALID: 滚动接纳范围不符");
@@ -57,9 +62,23 @@ export async function receiveReplicaRollup(
   )
     throw new Error("REPLICA_ROLLUP_INVALID: 原基线不符");
   if (!endpoint.acceptSchema) throw new Error("REPLICA_PROTOCOL_EPOCH_INVALID");
+  const objects =
+    endpoint.readFieldObject && endpoint.writeFieldObject
+      ? (endpoint as ReplicaEndpoint & ReplicaFieldObjects)
+      : undefined;
+  if (rollup.fields) {
+    if (!objects) throw new Error("REPLICA_FIELD_SCOPE_INVALID");
+    for (const kind of ["current", "origins"] as const)
+      for await (const page of rollup.pages(kind))
+        for (const item of page) {
+          check?.();
+          await rollup.fields(item, kind, objects);
+        }
+  }
   for await (const page of rollup.pages("metadata")) {
     check?.();
     for (const bytes of page) {
+      await rollup.fields?.(bytes, "metadata", objects);
       const announcement = schema(bytes);
       if (announcement) await endpoint.acceptSchema(announcement);
     }
@@ -70,14 +89,21 @@ export async function receiveReplicaRollup(
     check?.();
     for (const frame of page) {
       check?.();
-      if (!known.has(bytesHash(frame)) && (await endpoint.receive(frame)) !== "known")
+      await rollup.fields?.(frame, "frames", objects);
+      if (
+        !known.has(bytesHash(frame)) &&
+        (await endpoint.receive(
+          frame,
+          (await rollup.frameProtocolEpoch?.(frame)) ?? manifest.protocolEpoch
+        )) !== "known"
+      )
         throw new Error("REPLICA_ROLLUP_INVALID: 原包未被接纳，原材料保留");
     }
     await endpoint.indexRollupPart({ witness, part, bytes });
   }
   check?.();
   await endpoint.reconcile();
-  if (manifest.current.profile === endpoint.profile.hash) {
+  if (!historical && manifest.current.profile === endpoint.profile.hash) {
     try {
       await endpoint.adoptRollup({ witness, schemaRevision });
       return { witness, adopted: true };

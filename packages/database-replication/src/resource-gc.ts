@@ -150,6 +150,43 @@ export function inspectReplicaResourceGcInventory(input: {
   };
 }
 
+/** 全成员和已接纳向量缺任一见证即跳过，不用更新时间推断离线设备已退役。 */
+function inspectMembership(peers: ReplicaPeerView, scope: ReplicaResourceGcScope) {
+  if (
+    !peers.verified ||
+    peers.devices.some(device => device.state === "unconfirmed") ||
+    new Set(peers.devices.map(device => device.actor)).size !== peers.devices.length
+  )
+    return "peer-unconfirmed" as const;
+  const active = peers.devices.filter(device => device.state === "active"),
+    horizon: Record<string, string> = Object.create(null);
+  if (!active.length || active.length > 256 || !active.some(device => device.current))
+    return "peer-unconfirmed" as const;
+  for (const device of active) {
+    const watermark = device.watermark;
+    if (
+      !watermark ||
+      !watermark.settled ||
+      watermark.source !== scope.source ||
+      watermark.epoch !== scope.epoch ||
+      watermark.profile !== scope.profile ||
+      watermark.checkpoint !== scope.checkpoint ||
+      watermark.protocolEpoch !== scope.protocolEpoch ||
+      watermark.schemaRevision !== scope.schemaRevision
+    )
+      return "peer-unconfirmed" as const;
+    for (const [key, sequence] of Object.entries(readReplicaAppliedVector(watermark.applied)))
+      if (BigInt(sequence) > BigInt(horizon[key] ?? "0")) horizon[key] = sequence;
+  }
+  if (active.some(device => !replicaVectorCovers(device.watermark!.applied, horizon)))
+    return "state-not-converged" as const;
+  return { actors: active.map(device => device.actor).sort(), horizon };
+}
+export function replicaResourceGcMembership(peers: ReplicaPeerView, scope: ReplicaResourceGcScope) {
+  const membership = inspectMembership(peers, scope);
+  if (typeof membership !== "string") return membership;
+}
+
 /** 只读试算不授予删除资格；共享分片按全部清单的持有并集保护，未知原件不猜归属。 */
 export function planReplicaResourceGc(input: {
   readonly scope: ReplicaResourceGcScope;
@@ -170,15 +207,11 @@ export function planReplicaResourceGc(input: {
   const horizon: Record<string, string> = Object.create(null);
   const active = peers.devices.filter(device => device.state === "active");
   const digest = (value: unknown) => bytesHash(Buffer.from(canonicalJson(value)));
-  if (
-    !peers.verified ||
-    !active.some(device => device.current) ||
-    peers.devices.some(device => device.state === "unconfirmed") ||
-    new Set(peers.devices.map(device => device.actor)).size !== peers.devices.length
-  )
-    blockers.add("peer-unconfirmed");
   try {
     readReplicaResourceGcScope(scope);
+    const membership = inspectMembership(peers, scope);
+    if (typeof membership === "string") blockers.add(membership);
+    else Object.assign(horizon, membership.horizon);
     for (const observation of input.observations) {
       const { roots } = observation,
         { digest: hash, ...body } = roots;
@@ -199,22 +232,8 @@ export function planReplicaResourceGc(input: {
     for (const device of active) {
       const watermark = device.watermark,
         observation = observations.get(device.actor);
-      if (
-        !watermark ||
-        watermark.source !== scope.source ||
-        watermark.epoch !== scope.epoch ||
-        watermark.protocolEpoch !== scope.protocolEpoch ||
-        watermark.schemaRevision !== scope.schemaRevision ||
-        watermark.profile !== scope.profile ||
-        watermark.checkpoint !== scope.checkpoint ||
-        !watermark.settled
-      ) {
-        blockers.add("peer-unconfirmed");
-        continue;
-      }
+      if (!watermark) continue;
       const applied = readReplicaAppliedVector(watermark.applied);
-      for (const [actor, sequence] of Object.entries(applied))
-        if (BigInt(sequence) > BigInt(horizon[actor] ?? "0")) horizon[actor] = sequence;
       if (
         !observation ||
         canonicalJson(readReplicaAppliedVector(observation.position.applied)) !==

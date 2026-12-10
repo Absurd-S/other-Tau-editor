@@ -222,55 +222,72 @@ export function observeReplicaHistoryGc(
   };
 }
 
+/** 普通编辑依赖增量前驱；版本预览和撤销差异还需要所展示版本的前态。 */
+export function replicaHistoryPayloadEdges(
+  checkpoint: boolean,
+  previous: string | null,
+  target: string | null,
+  root: boolean,
+  previousOf: (id: string) => string | null
+): (string | null)[] {
+  return [root || !checkpoint ? previous : null, target, target ? previousOf(target) : null];
+}
+
 export function replicaHistoryPayloadDependencies(
   versions: ReadonlyMap<string, HistoryPayload>,
   privateRoots: Iterable<string>
 ) {
   const roots = new Set(privateRoots);
   const blockers = new Set<string>();
+  // 校验所有前驱与撤销目标；检查点只改变回放边界，不使断链或环合法。
   const checked = new Set<string>();
-  for (const row of versions.values()) {
-    if (!row.marked) roots.add(row.id);
-    if (!row.marked && row.target) roots.add(row.target);
-    if (
-      (!row.previous && !row.checkpoint) ||
-      (row.target && versions.get(row.target)?.document !== row.document)
-    )
-      blockers.add("invalid-history-chain");
-    const seen = new Set<string>();
-    let at: HistoryPayload | undefined = row;
-    while (at && !checked.has(at.id)) {
-      if (seen.has(at.id)) {
-        blockers.add("invalid-history-chain");
-        break;
+  for (const version of versions.values()) {
+    if (!version.marked) roots.add(version.id);
+    if (!version.previous && !version.checkpoint) blockers.add("invalid-history-chain");
+    const active = new Set<string>();
+    const stack = [{ id: version.id, exit: false }];
+    while (stack.length) {
+      const { id, exit } = stack.pop()!;
+      if (checked.has(id)) continue;
+      if (exit) {
+        active.delete(id);
+        checked.add(id);
+        continue;
       }
-      seen.add(at.id);
-      if (!at.previous) break;
-      const previous = versions.get(at.previous);
-      if (!previous || previous.document !== at.document) {
+      if (active.has(id)) {
         blockers.add("invalid-history-chain");
-        break;
+        continue;
       }
-      at = previous;
+      active.add(id);
+      stack.push({ id, exit: true });
+      const row = versions.get(id)!;
+      for (const edge of [row.previous, row.target]) {
+        if (!edge) continue;
+        if (versions.get(edge)?.document !== row.document) blockers.add("invalid-history-chain");
+        else stack.push({ id: edge, exit: false });
+      }
     }
-    for (const id of seen) checked.add(id);
   }
   const needed = new Set<string>();
-  const keep = (id: string) => {
-    let row = versions.get(id);
-    while (row && !needed.has(row.id)) {
-      needed.add(row.id);
-      if (row.checkpoint || !row.previous) return;
-      row = versions.get(row.previous);
+  const pending = [...roots];
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (needed.has(id)) continue;
+    needed.add(id);
+    const row = versions.get(id);
+    if (!row) {
+      blockers.add("invalid-history-chain");
+      continue;
     }
-    if (!row) blockers.add("invalid-history-chain");
-  };
-  for (const id of roots) {
-    const target = versions.get(id)?.target;
-    if (target) roots.add(target);
-    keep(id);
-    const previous = versions.get(id)?.previous;
-    if (previous) keep(previous);
+    if (!row.payload) blockers.add("required-payload-missing");
+    for (const edge of replicaHistoryPayloadEdges(
+      row.checkpoint,
+      row.previous,
+      row.target,
+      roots.has(id),
+      target => versions.get(target)?.previous ?? null
+    ))
+      if (edge) pending.push(edge);
   }
   return { needed, blockers };
 }
@@ -316,7 +333,6 @@ export function planReplicaHistoryGc(input: {
     input.observations.flatMap(item => item.roots)
   );
   for (const blocker of dependencies) blockers.add(blocker);
-  if ([...needed].some(id => !versions.get(id)?.payload)) blockers.add("required-payload-missing");
   const eligible = [...versions.values()].filter(
     row => row.marked && row.payload && row.original && !needed.has(row.id)
   );
@@ -405,7 +421,8 @@ export function restoreReplicaHistoryGcAncestors(
     versions,
     local?.complete ? observation.roots : versions.keys()
   );
-  if (blockers.size) throw new Error("REPLICA_HISTORY_GC_INVALID: 历史依赖不完整，原输入保留");
+  if (blockers.has("invalid-history-chain"))
+    throw new Error("REPLICA_HISTORY_GC_INVALID: 历史依赖不完整，原输入保留");
   return hydrateReplicaHistoryGcPayloads(store, needed, originals);
 }
 

@@ -17,6 +17,7 @@ import {
   canDeferReplicaMetadataCompaction,
   replicaMetadataPayloadCounts,
 } from "@tau/database-replication/metadata-maintenance";
+import { retainNativeUpgradeUnknownRows } from "@tau/database-replication/row-witness";
 import { bytesHash } from "@tau/database-replication/transport";
 import {
   recoverMainReplicaProfile,
@@ -175,6 +176,7 @@ export async function upgradeMobileReplica(
         "schema_meta",
       ]);
       rememberMainReplicaProfileStep(driver.db, anchor, profile, SCHEMA_REVISION);
+      const expandUnknownForInstall = retainNativeUpgradeUnknownRows(driver.db);
       const deferCompaction = canDeferReplicaMetadataCompaction(driver.db);
       store = await step("logical-storage-and-profile", () =>
         ReplicaStore.open(
@@ -198,6 +200,7 @@ export async function upgradeMobileReplica(
         driver.db.transaction(() => completeReplicaMetadataStorage(driver.db)).immediate()
       );
       summarizeRows();
+      expandUnknownForInstall();
       const output = await spools.create();
       spool = output;
       await step("export-upgrade-changes", () => driver.writeDelta(bytes => output.write(bytes)));

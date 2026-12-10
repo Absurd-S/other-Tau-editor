@@ -114,6 +114,43 @@ impl SqlValue {
     }
 }
 impl RowChange {
+    pub(super) fn new_blob(&self, column: usize) -> Option<&[u8]> {
+        match self.new_values.get(column)? {
+            SqlValue::Blob(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+    pub(super) fn new_scalar(&self, column: usize) -> Option<serde_json::Value> {
+        Self::typed_scalar(self.new_values.get(column)?)
+    }
+    fn typed_scalar(value: &SqlValue) -> Option<serde_json::Value> {
+        Some(match value {
+            SqlValue::Missing | SqlValue::TextBytes(_) => return None,
+            SqlValue::Null => serde_json::json!({"kind":"null"}),
+            SqlValue::Integer(n) => serde_json::json!({"kind":"integer","value":n}),
+            SqlValue::Real(n) => serde_json::json!({"kind":"real","value":n}),
+            SqlValue::Text(v) => serde_json::json!({"kind":"text","value":v}),
+            SqlValue::Blob(bytes) => {
+                let mut text = String::with_capacity(bytes.len() * 2);
+                for &b in bytes {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    text.push(HEX[(b >> 4) as usize] as char);
+                    text.push(HEX[(b & 15) as usize] as char);
+                }
+                serde_json::json!({"kind":"blob","value":text})
+            }
+        })
+    }
+    pub(crate) fn logical_key(&self, column: usize) -> Option<serde_json::Value> {
+        if self.primary_key.get(column) != Some(&true) {
+            return None;
+        }
+        self.old_values
+            .get(column)
+            .into_iter()
+            .chain(self.new_values.get(column))
+            .find_map(Self::typed_scalar)
+    }
     pub(crate) fn integer_key(&self, column: usize) -> Option<i64> {
         if self.primary_key.get(column) != Some(&true) {
             return None;

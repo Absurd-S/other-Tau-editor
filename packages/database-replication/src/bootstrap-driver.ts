@@ -126,6 +126,7 @@ export async function prepareDriverReplicaJoin(
               epoch: configuration.epoch,
               profile: configuration.profileHash,
               protocolEpoch: options.storeOptions?.protocolEpoch,
+              compatibleReadEpochs: options.storeOptions?.compatibleReadEpochs,
             })
           : undefined;
         const validate = (row: CapturedRow) => {

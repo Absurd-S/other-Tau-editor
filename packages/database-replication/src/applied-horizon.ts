@@ -1,7 +1,8 @@
+import settledEvent from "@tau/db-schema/src/replication/replica-event-settled.sql?raw";
 import type Database from "better-sqlite3";
 import { readReplicaAppliedVector } from "@tau/db-schema/replication";
 
-/** 仅连续、已提交应用的前缀可越过；收到字节或更大序号不能填补缺口。 */
+/** 只有连续的已应用事件或具备确定性约束裁决的事件可以推进水位。 */
 export function readReplicaAppliedHorizon(
   db: Database.Database,
   covered: Readonly<Record<string, string>> = {}
@@ -12,14 +13,16 @@ export function readReplicaAppliedHorizon(
   );
   const blocked = new Set<string>();
   let complete = true;
-  const rows = db.prepare(
-    "SELECT e.actor,e.sequence,e.equivocated,a.status FROM replica_events e LEFT JOIN replica_applications a ON a.event_id=e.id ORDER BY e.actor,e.sequence"
-  );
+  const rows = db
+    .prepare(
+      `SELECT e.actor,e.sequence,e.equivocated,${settledEvent} AS settled FROM replica_events e LEFT JOIN replica_applications a ON a.event_id=e.id ORDER BY e.actor,e.sequence`
+    )
+    .safeIntegers(true);
   for (const row of rows.iterate() as Iterable<{
     actor: string;
     sequence: bigint;
     equivocated: bigint;
-    status: string | null;
+    settled: bigint | null;
   }>) {
     if (row.equivocated !== 0n) {
       applied[row.actor] = "0";
@@ -29,7 +32,7 @@ export function readReplicaAppliedHorizon(
     }
     const floor = BigInt(applied[row.actor] ?? "0");
     if (row.sequence <= floor) {
-      if (row.status !== "applied") {
+      if (row.settled !== 1n) {
         applied[row.actor] = (row.sequence - 1n).toString();
         blocked.add(row.actor);
         complete = false;
@@ -39,7 +42,7 @@ export function readReplicaAppliedHorizon(
     if (
       blocked.has(row.actor) ||
       row.sequence !== floor + 1n ||
-      row.status !== "applied" ||
+      row.settled !== 1n ||
       row.equivocated !== 0n
     ) {
       blocked.add(row.actor);

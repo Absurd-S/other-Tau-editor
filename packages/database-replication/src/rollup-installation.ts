@@ -12,6 +12,13 @@ import { decodeReplicaProfileMaterial } from "./schema-history";
 import { replicaReadProtocolEpochs } from "./protocol-epochs";
 import type { ReplicaPeerView } from "./peers";
 import { bytesHash } from "./objects";
+import { createHash } from "./crypto";
+import {
+  replicaFieldChunkBytes,
+  replicaFieldStorage,
+  readReplicaFieldRoot,
+  readReplicaFieldPage,
+} from "./large-field";
 
 export interface ReplicaRollupWitness {
   readonly id: string;
@@ -72,6 +79,7 @@ export function replicaRollupBarrier(
 export const REPLICA_ROLLUP_INSTALL_METADATA: readonly string[] = [
   ...REPLICA_ROLLUP_METADATA,
   "replica_rollup_state",
+  "replica_field_objects",
 ];
 function invalid(): never {
   throw new Error("REPLICA_ROLLUP_INVALID: 滚动接纳与实际安装不符");
@@ -100,17 +108,66 @@ export function readReplicaRollupSchemas(
 }
 export function readReplicaRollupWitness(
   witness: ReplicaRollupWitness,
-  scope: { source: string; epoch: string; profile: string; protocolEpoch?: number }
+  scope: {
+    source: string;
+    epoch: string;
+    profile: string;
+    protocolEpoch?: number;
+    compatibleReadEpochs?: readonly number[];
+  }
 ): ReplicaRollupManifest {
   if (scope.protocolEpoch === undefined) throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
   const manifest = decodeReplicaRollupManifest(encodeUtf8(witness.manifest), {
     ...scope,
     id: witness.id,
     protocolEpoch: scope.protocolEpoch,
+    compatibleReadEpochs:
+      scope.protocolEpoch === 3 && scope.compatibleReadEpochs?.includes(2) ? [2] : [],
   });
   if (manifest.current.profile !== scope.profile)
     throw new Error("REPLICA_ROLLUP_INVALID: 滚动当前规则与候选不符");
   return manifest;
+}
+
+function verifyInstalledFields(db: Database.Database, manifest: ReplicaRollupManifest) {
+  if (
+    !db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE name='replica_field_objects' AND type='table'")
+      .get()
+  ) {
+    if (manifest.fieldRoots?.length) invalid();
+    return;
+  }
+  const rows = Number(db.prepare("SELECT count(*) FROM replica_field_objects").pluck().get());
+  const seen = new Set<string>(),
+    storage = replicaFieldStorage(db);
+  const get = (kind: "roots" | "pages" | "chunks", hash: string) => {
+    const bytes = storage.get(kind, hash);
+    if (!bytes) return invalid();
+    seen.add(kind + hash);
+    return bytes;
+  };
+  for (const hash of manifest.fieldRoots ?? []) {
+    const root = readReplicaFieldRoot(get("roots", hash), hash),
+      whole = createHash("sha256");
+    let length = 0;
+    for (const page of root.pages) {
+      const chunks = readReplicaFieldPage(get("pages", page.hash), page.hash);
+      if (chunks.length !== page.count) invalid();
+      for (const chunk of chunks) {
+        const bytes = get("chunks", chunk.hash);
+        if (
+          bytes.length !== chunk.size ||
+          chunk.size !== Math.min(replicaFieldChunkBytes, root.length - length)
+        )
+          invalid();
+        whole.update(bytes);
+        length += chunk.size;
+      }
+    }
+    if (length !== root.length || whole.digest("hex") !== root.sha256) invalid();
+  }
+  if (rows !== seen.size) invalid();
 }
 
 /** 最终CAS再次核对滚动见证与实际安装；只有完整无待发状态可成为新加入基线。 */
@@ -120,7 +177,12 @@ export function assertReplicaRollupInstallation(
   manifest: ReplicaRollupManifest,
   compatibleReadEpochs: readonly number[] = []
 ): void {
-  readReplicaRollupSchemas(db, manifest.protocolEpoch, compatibleReadEpochs);
+  readReplicaRollupSchemas(
+    db,
+    manifest.protocolEpoch,
+    compatibleReadEpochs.filter(e => e < manifest.protocolEpoch)
+  );
+  verifyInstalledFields(db, manifest);
   const saved = db
     .prepare("SELECT manifest_hash,manifest FROM replica_rollup_state WHERE id='main'")
     .get() as { manifest_hash: string; manifest: Uint8Array } | undefined;

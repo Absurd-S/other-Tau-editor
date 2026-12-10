@@ -2268,6 +2268,14 @@ CREATE TABLE IF NOT EXISTS replica_resource_gc_releases (
   phase TEXT NOT NULL CHECK(phase IN('observed','released'))
 ) WITHOUT ROWID;
 
+-- 字段原件按内容寻址，保留根、分片目录和原字节，供旧事件及未知状态重放。
+CREATE TABLE IF NOT EXISTS replica_field_objects (
+  kind TEXT NOT NULL CHECK(kind IN ('roots','pages','chunks')),
+  hash BLOB NOT NULL CHECK(typeof(hash)='blob' AND length(hash)=32),
+  bytes BLOB NOT NULL CHECK(typeof(bytes)='blob' AND length(bytes) BETWEEN 1 AND 1048576),
+  PRIMARY KEY(kind,hash)
+) WITHOUT ROWID;
+
 -- 原生标量写入与协同检查点之间的耐久屏障；处理完成前不发布旧状态。
 CREATE TABLE IF NOT EXISTS content_document_intents (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,

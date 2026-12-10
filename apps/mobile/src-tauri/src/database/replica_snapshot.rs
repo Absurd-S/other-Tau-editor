@@ -1020,9 +1020,13 @@ mod tests {
         drop(cache);
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         let library = sha(br#"["source","epoch"]"#);
-        let plan = serde_json::to_vec(&json!({"format":"tau-replica-resource-gc","version":1,"kind":"mark","nonce":"native-retention-plan","scope":{"source":"source","epoch":"epoch","profile":scope.configuration.profile_hash,"checkpoint":"anchor","protocolEpoch":2,"schemaRevision":52},"horizon":{},"participants":[{"actor":"native","roots":"1".repeat(64)}],"objects":[{"name":format!("tau-replica-v1/{library}/resources/chunks/{}.bin",sha(b"original")),"sha256":sha(b"original"),"declaredBytes":8}]})).unwrap();
+        let protocol: Value = serde_json::from_str(include_str!(
+            "../../../../../packages/db-schema/schema/replication-version.json"
+        ))
+        .unwrap();
+        let plan = serde_json::to_vec(&json!({"format":"tau-replica-resource-gc","version":1,"kind":"mark","nonce":"native-retention-plan","scope":{"source":"source","epoch":"epoch","profile":scope.configuration.profile_hash,"checkpoint":"anchor","protocolEpoch":protocol["protocolEpoch"],"schemaRevision":super::super::migrator::main_schema_version()},"horizon":{},"participants":[{"actor":"native","roots":"1".repeat(64)}],"objects":[{"name":format!("tau-replica-v1/{library}/resources/chunks/{}.bin",sha(b"original")),"sha256":sha(b"original"),"declaredBytes":8}]})).unwrap();
         let plan = if fact {
-            serde_json::to_vec(&json!({"format":"tau-replica-fact-gc","version":1,"kind":"mark","handler":"history-payload@1","nonce":"native-retention-plan","scope":{"source":"source","epoch":"epoch","profile":scope.configuration.profile_hash,"checkpoint":"anchor","protocolEpoch":2,"schemaRevision":52},"horizon":{},"participants":[{"actor":"native","roots":"1".repeat(64)}],"entries":[{"id":"fact","payload":sha(b"original"),"original":{"source":"source","epoch":"epoch","row":{"table":"declared_facts","key":"natural-key","birth":"keyed"},"field":"declared_payload","origin":{"kind":"baseline","checkpoint":"anchor"},"sha256":sha(b"original")}}]})).unwrap()
+            serde_json::to_vec(&json!({"format":"tau-replica-fact-gc","version":1,"kind":"mark","handler":"history-payload@1","nonce":"native-retention-plan","scope":{"source":"source","epoch":"epoch","profile":scope.configuration.profile_hash,"checkpoint":"anchor","protocolEpoch":protocol["protocolEpoch"],"schemaRevision":super::super::migrator::main_schema_version()},"horizon":{},"participants":[{"actor":"native","roots":"1".repeat(64)}],"entries":[{"id":"fact","payload":sha(b"original"),"original":{"source":"source","epoch":"epoch","row":{"table":"declared_facts","key":"natural-key","birth":"keyed"},"field":"declared_payload","origin":{"kind":"baseline","checkpoint":"anchor"},"sha256":sha(b"original")}}]})).unwrap()
         } else {
             plan
         };

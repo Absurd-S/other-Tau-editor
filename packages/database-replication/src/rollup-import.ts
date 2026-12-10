@@ -1,14 +1,13 @@
 import type Database from "better-sqlite3";
+import { replicaReadProtocolEpochs } from "./protocol-epochs";
 import {
   canonicalJson,
   decodeReplicaCheckpoint,
-  decodeReplicaEvent,
   encodeReplicaCheckpoint,
   nativeValue,
   readLogicalRows,
   readObject,
   readReference,
-  readReplicaPublicationFrame,
   readReplicaPublicationGroup,
   referenceKey,
   replicaVectorCovers,
@@ -22,6 +21,7 @@ import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 import { quoteIdentifier } from "./catalog";
 import type { ReplicaDriver } from "./driver";
 import { bytesHash } from "./objects";
+import { inflateReplicaFields, replicaFieldStorage, type ReplicaFieldKind } from "./large-field";
 import { ReplicaRows } from "./rows";
 import { ReplicaRowRecords } from "./row-records";
 import { encodeStoredRow } from "./row-encoding";
@@ -29,7 +29,7 @@ import { decodeStoredKey } from "./stored-values";
 import { decodeReplicaProfileMaterial } from "./schema-history";
 import { ReplicaStore, type ReplicaConfiguration, type ReplicaStoreOptions } from "./store";
 import { readReplicaAppliedHorizon } from "./applied-horizon";
-import { REPLICA_ROLLUP_METADATA } from "./rollup-state";
+import { createReplicaRollupFields, REPLICA_ROLLUP_METADATA } from "./rollup-state";
 import { assertReplicaRollupInstallation, readReplicaRollupSchemas } from "./rollup-installation";
 import {
   REPLICA_ROLLUP_SECTIONS,
@@ -106,20 +106,21 @@ function verifyOriginals(
   clock: string
 ) {
   const db = store.driver.db;
-  const event = (bytes: Uint8Array): { event: ReplicaEvent; grouped: boolean } => {
+  const event = (
+    bytes: Uint8Array
+  ): { event: ReplicaEvent; grouped: boolean; eventBytes: Uint8Array } => {
     const input = readObject(JSON.parse(decodeUtf8(bytes))),
       body = input.kind === "publication" ? readObject(input.event) : input;
     const profile = profiles.find(profile => profile.hash === body.profile);
     if (!profile) invalid();
-    const publication = readReplicaPublicationFrame(bytes, profile, store.limits);
+    const { group: publication, event: value, eventBytes } = store.readStoredFrame(bytes, profile);
     if (publication) {
       const manifest = db
         .prepare("SELECT manifest FROM replica_publications WHERE id=?")
         .pluck()
-        .get(publication.group.id);
-      if (manifest !== canonicalJson(publication.group)) invalid();
+        .get(publication.id);
+      if (manifest !== canonicalJson(publication)) invalid();
     }
-    const value = publication?.event ?? decodeReplicaEvent(bytes, profile, store.limits);
     if (
       value.source !== store.configuration.source ||
       value.epoch !== store.configuration.epoch ||
@@ -127,7 +128,7 @@ function verifyOriginals(
       BigInt(value.sequence) > BigInt(covered[value.actor] ?? "0")
     )
       invalid();
-    return { event: value, grouped: !!publication };
+    return { event: value, grouped: !!publication, eventBytes };
   };
   for (const item of db
     .prepare("SELECT * FROM replica_events ORDER BY rowid")
@@ -152,13 +153,9 @@ function verifyOriginals(
   }
   const stored = db.prepare("SELECT payload FROM replica_events WHERE id=?").pluck();
   const known = (bytes: Uint8Array) => {
-    const value = event(bytes).event,
-      saved = stored.get(value.id);
-    if (
-      !(saved instanceof Uint8Array) ||
-      canonicalJson(event(saved).event) !== canonicalJson(value)
-    )
-      invalid();
+    const { event: value, eventBytes } = event(bytes);
+    const saved = stored.get(value.id);
+    if (!(saved instanceof Uint8Array) || bytesHash(saved) !== bytesHash(eventBytes)) invalid();
     return value;
   };
   for (const item of db
@@ -182,7 +179,11 @@ function verifyOriginals(
     .prepare("SELECT * FROM replica_applications ORDER BY rowid")
     .iterate() as Iterable<{ event_id: string; status: string; detail: string }>) {
     const detail = readObject(JSON.parse(item.detail));
-    if (item.status !== "applied" || detail.status !== "applied" || detail.event !== item.event_id)
+    if (
+      !["applied", "conflict"].includes(item.status) ||
+      detail.status !== item.status ||
+      detail.event !== item.event_id
+    )
       invalid();
   }
   for (const item of db
@@ -233,11 +234,16 @@ export async function importReplicaRollup(input: {
 }): Promise<ReplicaStore> {
   const { driver, configuration, rollup, options } = input,
     manifest = rollup.manifest;
+  const readableEpochs = replicaReadProtocolEpochs(
+    options.protocolEpoch,
+    options.compatibleReadEpochs
+  );
+  const previousEpochs = readableEpochs.filter(epoch => epoch < manifest.protocolEpoch);
   if (
     driver.db.inTransaction ||
     manifest.source !== configuration.source ||
     manifest.epoch !== configuration.epoch ||
-    manifest.protocolEpoch !== options.protocolEpoch ||
+    !readableEpochs.includes(manifest.protocolEpoch) ||
     manifest.schemaRevision > input.schemaRevision
   )
     invalid();
@@ -261,10 +267,13 @@ export async function importReplicaRollup(input: {
     spool.db.exec(
       "CREATE TABLE pages(position INTEGER PRIMARY KEY,kind TEXT NOT NULL,part TEXT NOT NULL,payload BLOB NOT NULL);CREATE TABLE origins(row_key TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID"
     );
+    const fields = manifest.protocolEpoch === 3 ? createReplicaRollupFields(spool.db) : undefined;
     const stage = spool.db.prepare("INSERT INTO pages(kind,part,payload) VALUES(?,?,?)");
     for (const kind of REPLICA_ROLLUP_SECTIONS)
       for await (const item of rollup.parts(kind)) {
-        readReplicaRollupPage(item.bytes, item.part);
+        const items = readReplicaRollupPage(item.bytes, item.part);
+        if (fields && rollup.fields)
+          for (const bytes of items) await rollup.fields(bytes, kind, fields);
         stage.run(kind, canonicalJson(item.part), Buffer.from(item.bytes));
       }
     const pages: Pages = function* (kind) {
@@ -278,7 +287,27 @@ export async function importReplicaRollup(input: {
           | undefined;
         if (!row) break;
         after = row.position;
-        yield readReplicaRollupPage(row.payload, JSON.parse(row.part) as ReplicaRollupPart);
+        const items = readReplicaRollupPage(row.payload, JSON.parse(row.part) as ReplicaRollupPart);
+        if (!fields || (kind !== "current" && kind !== "origins")) yield items;
+        else
+          for (const bytes of items) {
+            if (kind === "current") yield [inflateReplicaFields(bytes, fields.get)];
+            else {
+              const item = readObject(JSON.parse(decodeUtf8(bytes)));
+              if (item.baseline === null) yield [bytes];
+              else {
+                const baseline = inflateReplicaFields(
+                  encodeUtf8(canonicalJson(item.baseline)),
+                  fields.get
+                );
+                yield [
+                  encodeUtf8(
+                    canonicalJson({ ...item, baseline: JSON.parse(decodeUtf8(baseline)) })
+                  ),
+                ];
+              }
+            }
+          }
       }
     };
     const profiles: ReplicationProfile[] = [];
@@ -319,11 +348,15 @@ export async function importReplicaRollup(input: {
           );
       })(),
     };
+    await options.beforeCheckpointInstall?.();
     driver.db.exec("SAVEPOINT replica_rollup_import");
     active = true;
     const resolve = options.resolvePreviousProfiles;
     const openOptions: ReplicaStoreOptions = {
       ...options,
+      protocolEpoch: manifest.protocolEpoch,
+      compatibleReadEpochs: previousEpochs,
+      beforeCheckpointInstall: undefined,
       previousProfiles: undefined,
       resolvePreviousProfiles: async (db, current, source) => {
         if (current.hash !== manifest.current.profile) invalid();
@@ -347,13 +380,21 @@ export async function importReplicaRollup(input: {
       input.codecs,
       openOptions
     );
+    if (fields) {
+      const storage = replicaFieldStorage(driver.db);
+      const objects = spool.db.prepare(
+        "SELECT kind,lower(hex(hash)) AS hash,bytes FROM replica_field_objects"
+      );
+      for (const row of objects.iterate() as Iterable<{
+        kind: ReplicaFieldKind;
+        hash: string;
+        bytes: Uint8Array;
+      }>)
+        storage.put(row.kind, row.hash, row.bytes);
+    }
     restoreOrigins(driver, pages, original, manifest.original.id, spool.db);
     restoreMetadata(driver, pages);
-    const schemas = readReplicaRollupSchemas(
-      driver.db,
-      manifest.protocolEpoch,
-      options.compatibleReadEpochs
-    );
+    const schemas = readReplicaRollupSchemas(driver.db, manifest.protocolEpoch, previousEpochs);
     verifyOriginals(
       store,
       [...new Map([...profiles, ...schemas].map(profile => [profile.hash, profile])).values()],
@@ -380,7 +421,7 @@ export async function importReplicaRollup(input: {
     driver.db
       .prepare("INSERT INTO replica_rollup_state VALUES('main',?,?)")
       .run(witness.id, Buffer.from(witness.manifest));
-    assertReplicaRollupInstallation(driver.db, witness, manifest, options.compatibleReadEpochs);
+    assertReplicaRollupInstallation(driver.db, witness, manifest, previousEpochs);
     if ((driver.db.pragma("foreign_key_check") as unknown[]).length) invalid();
     store.close({ keepDatabase: true });
     store = undefined;
@@ -391,7 +432,12 @@ export async function importReplicaRollup(input: {
       undefined,
       undefined,
       input.codecs,
-      { ...openOptions, initialization: "resume" }
+      {
+        ...openOptions,
+        protocolEpoch: options.protocolEpoch,
+        compatibleReadEpochs: options.compatibleReadEpochs,
+        initialization: "resume",
+      }
     );
     if (!store.peerPosition().settled) invalid();
     store.assertOriginalReplay();

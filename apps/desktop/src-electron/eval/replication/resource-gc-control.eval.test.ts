@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import { join, resolve } from "node:path";
 import {
@@ -24,7 +24,11 @@ import {
 import { replicaLocalResourceGcPlans } from "@tau/database-replication/resource-gc-fence";
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
 import { loadReplicaResourceLifecycle } from "@tau/database-replication/resource-gc-lifecycle";
-import { replicaResourceGcProbeName } from "@tau/database-replication/resource-gc-control";
+import {
+  publishReplicaResourceGcControl,
+  readReplicaResourceGcControls,
+  replicaResourceGcProbeName,
+} from "@tau/database-replication/resource-gc-control";
 import {
   AutomaticReplicaSync,
   bytesHash,
@@ -56,6 +60,7 @@ for (const platform of ["node", "wasm"] as const)
         Uint8Array.of(4, 5),
         Uint8Array.of(9, 0, 255),
         Uint8Array.of(6, 0, 128),
+        Uint8Array.of(0x83, 0x4, 0x42),
       ],
       manifests = originals.map(bytes => {
         const value = {
@@ -211,11 +216,21 @@ for (const platform of ["node", "wasm"] as const)
                   : transitionReplicaResourceGc(store, request, 52),
             };
           },
+          quarantineBytes: (mark, check) =>
+            objects.quarantine(
+              mark,
+              async (part, bytes) => {
+                writeFileSync(join(directory, `quarantine-${index}-${part.sha256}`), bytes);
+              },
+              check
+            ),
           async prepareRelease(inspection, check) {
             await objects.refresh(check);
             return objects.prepareGcRelease(
               inspection,
               async part => {
+                const preserved = join(directory, `quarantine-${index}-${part.sha256}`);
+                if (existsSync(preserved)) return readFileSync(preserved);
                 const file = originalFiles.get(part.sha256);
                 return file ? readFileSync(file) : undefined;
               },
@@ -342,6 +357,12 @@ for (const platform of ["node", "wasm"] as const)
       // 重新建立控制器只读耐久参与状态，不重复生成计划或解除屏障。
       channels[1] = client(1);
       await run(1);
+      const retiring = manifests[1]!.chunks[0]!.sha256;
+      originalFiles.delete(retiring);
+      for (const index of [0, 1])
+        expect(readFileSync(join(directory, `quarantine-${index}-${retiring}`))).toEqual(
+          Buffer.from(originals[1]!)
+        );
       loseDeletion = true;
       await expect(run(0)).rejects.toThrow("lost-delete-confirmation");
       expect(await actual.get(names[1]!)).toBeUndefined();
@@ -442,6 +463,61 @@ for (const platform of ["node", "wasm"] as const)
       expect(writes.length).toBe(putCount);
       const coldPuts = writes.length - putCount;
       expect(stores.every(store => !store.resourceCollectionHeld())).toBe(true);
+      const unavailable = await channels[0]!.begin(context(0), "execute", [names[5]!]);
+      for (const peer of [0, 1, 0, 0, 1]) await run(peer);
+      expect(stores.every(store => store.resourceCollectionHeld())).toBe(true);
+      const deleteObjects = provider.deleteObjects!;
+      if (platform === "node") delete provider.deleteObjects;
+      else
+        provider.deleteObjects = async () => {
+          throw new Error("REPLICA_DELETE_UNSUPPORTED");
+        };
+      try {
+        for (
+          let round = 0;
+          round < 5 && stores.some(store => store.resourceCollectionHeld());
+          round++
+        ) {
+          await run(0);
+          await run(1);
+        }
+        expect(stores.every(store => !store.resourceCollectionHeld())).toBe(true);
+        expect(channels[0]!.status.find(plan => plan.id === unavailable.id)?.phase).toBe("aborted");
+        expect(await actual.get(names[5]!)).toEqual(originals[5]);
+      } finally {
+        provider.deleteObjects = deleteObjects;
+      }
+      const mixed = await channels[0]!.begin(context(0), "execute", [names[5]!]);
+      for (const peer of [0, 1, 0, 0, 1, 0]) await run(peer);
+      const mixedMark = (
+        await loadReplicaResourceLifecycle(provider, scope(), () => {})
+      ).marks.find(plan => plan.mark.nonce === mixed.id)!;
+      const mixedRound = (
+        await readReplicaResourceGcControls(provider, scope(), mixedMark.id, () => {})
+      ).find(record => record.value.kind === "quarantine")!;
+      const legacy = mixedMark.mark.participants.find(member => member.actor === actors[1])!;
+      await publishReplicaResourceGcControl(
+        provider,
+        scope(),
+        {
+          format: "tau-replica-resource-gc",
+          version: 1,
+          kind: "reply",
+          subject: mixedRound.id,
+          phase: "confirm",
+          actor: legacy.actor,
+          roots: legacy.roots,
+          ready: true,
+          position: stores[1]!.peerPosition(),
+        },
+        () => {}
+      );
+      await run(0);
+      await run(1);
+      await run(0);
+      expect(channels[0]!.status.find(plan => plan.id === mixed.id)?.phase).toBe("aborted");
+      expect(stores.every(store => !store.resourceCollectionHeld())).toBe(true);
+      expect(await actual.get(names[5]!)).toEqual(originals[5]);
       const damaged = await channels[0]!.begin(context(0), "execute", [names[4]!]);
       await run(0);
       await run(1);

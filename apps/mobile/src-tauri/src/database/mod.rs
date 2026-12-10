@@ -40,6 +40,8 @@ pub(crate) mod pdf_session_preparation;
 pub(crate) mod recovery_rows;
 pub(crate) mod replica_bootstrap;
 pub(crate) mod replica_changeset_transfer;
+mod replica_field_capture;
+mod replica_field_objects;
 mod replica_json;
 pub(crate) mod replica_library;
 pub(crate) mod replica_library_bootstrap;
@@ -52,6 +54,7 @@ pub(crate) mod replica_registration;
 mod replica_rollup;
 mod replica_row_reencoding;
 pub(crate) mod replica_upgrade;
+mod replica_upgrade_unknown;
 pub use operation_preparation::{
     OperationPreparationPage, OperationPreparationPayload, OperationPreparationProgress,
 };

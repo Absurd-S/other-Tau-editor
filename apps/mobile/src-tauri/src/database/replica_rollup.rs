@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const INSTALL_METADATA: &[&str] = &[
     "replica_events",
+    "replica_field_objects",
     "replica_inbox",
     "replica_applications",
     "replica_publications",
@@ -103,8 +104,9 @@ fn manifest(
         return Err(invalid());
     }
     let value: Value = serde_json::from_str(&witness.manifest).map_err(|_| invalid())?;
-    if value.as_object().is_none_or(|value| value.len() != 14)
-        || value.to_string() != witness.manifest
+    if value.as_object().is_none_or(|obj| {
+        obj.len() != 14 + usize::from(protocol_epoch == 3 && obj.contains_key("fieldRoots"))
+    }) || value.to_string() != witness.manifest
         || value["format"] != "tau-replica-rollup"
         || value["version"] != 1
         || protocol_epoch < 2
@@ -206,12 +208,30 @@ pub(super) fn verify(
         "../../../../../packages/db-schema/schema/replication-version.json"
     ))
     .map_err(|_| invalid())?;
-    verify_for_epoch(
-        db,
-        witness,
-        configuration,
-        version["protocolEpoch"].as_u64().ok_or_else(invalid)?,
-    )
+    verify_readable(db, witness, configuration, &version)
+}
+fn verify_readable(
+    db: &Connection,
+    witness: &RollupWitness,
+    configuration: &CaptureConfiguration,
+    version: &Value,
+) -> Result<(), String> {
+    if witness.manifest.len() > 4 * 1024 * 1024 {
+        return Err(invalid());
+    }
+    let value: Value = serde_json::from_str(&witness.manifest).map_err(|_| invalid())?;
+    let epoch = value["protocolEpoch"].as_u64().ok_or_else(invalid)?;
+    let current = version["protocolEpoch"].as_u64().ok_or_else(invalid)?;
+    if epoch != current
+        && !(current == 3
+            && epoch == 2
+            && version["compatibleReadEpochs"]
+                .as_array()
+                .is_some_and(|all| all.contains(&Value::from(epoch))))
+    {
+        return Err(invalid());
+    }
+    verify_for_epoch(db, witness, configuration, epoch)
 }
 fn verify_for_epoch(
     db: &Connection,
@@ -220,6 +240,7 @@ fn verify_for_epoch(
     protocol_epoch: u64,
 ) -> Result<(), String> {
     let material = manifest(witness, configuration, protocol_epoch)?;
+    super::replica_field_objects::verify_rollup(db, protocol_epoch, material.get("fieldRoots"))?;
     let profiles = known_profiles(db, &material, protocol_epoch)?;
     let (saved_hash, saved): (String, Vec<u8>) = db
         .query_row(
@@ -282,7 +303,9 @@ fn verify_for_epoch(
         }
         expected.insert(actor.clone(), counter(value)?);
     }
-    let mut query=db.prepare("SELECT e.actor,e.sequence,e.lamport,e.id,e.payload,e.equivocated,a.status FROM replica_events e LEFT JOIN replica_applications a ON a.event_id=e.id ORDER BY e.actor,e.sequence").map_err(|_|invalid())?;
+    let settled =
+        include_str!("../../../../../packages/db-schema/src/replication/replica-event-settled.sql");
+    let mut query = db.prepare(&format!("SELECT e.actor,e.sequence,e.lamport,e.id,e.payload,e.equivocated,{settled} FROM replica_events e LEFT JOIN replica_applications a ON a.event_id=e.id ORDER BY e.actor,e.sequence")).map_err(|_|invalid())?;
     let mut rows = query.query([]).map_err(|_| invalid())?;
     let mut actual = BTreeMap::<String, i64>::new();
     while let Some(row) = rows.next().map_err(|_| invalid())? {
@@ -292,7 +315,7 @@ fn verify_for_epoch(
         let id: String = row.get(3).map_err(|_| invalid())?;
         let payload: Vec<u8> = row.get(4).map_err(|_| invalid())?;
         let equivocated: i64 = row.get(5).map_err(|_| invalid())?;
-        let status: Option<String> = row.get(6).map_err(|_| invalid())?;
+        let settled: Option<bool> = row.get(6).map_err(|_| invalid())?;
         let event: Value = serde_json::from_slice(&payload).map_err(|_| invalid())?;
         let next = actual
             .get(&actor)
@@ -302,7 +325,7 @@ fn verify_for_epoch(
             .ok_or_else(invalid)?;
         if sequence != next
             || equivocated != 0
-            || status.as_deref() != Some("applied")
+            || settled != Some(true)
             || id != format!("{actor}#{sequence}")
             || event["id"] != id
             || event["actor"] != actor
@@ -365,7 +388,7 @@ mod tests {
             tables: vec!["facts".into()],
         };
         let header = serde_json::json!({"protocol":1,"source":"library","epoch":"epoch","profile":configuration.profile_hash,"id":"original-baseline","rows":[]});
-        let material = serde_json::json!({"format":"tau-replica-rollup","version":1,"protocolEpoch":2,"source":"library","epoch":"epoch","schemaRevision":52,"original":header,"current":header,"baselineRowCount":0,"currentRowCount":0,"profiles":[configuration.profile_hash],"covered":{},"clock":"0","parts":[{"kind":"anchor","hash":"b".repeat(64),"items":1,"rawBytes":10,"bytes":10},{"kind":"profiles","hash":"c".repeat(64),"items":1,"rawBytes":10,"bytes":10}]});
+        let material = serde_json::json!({"format":"tau-replica-rollup","version":1,"protocolEpoch":2,"source":"library","epoch":"epoch","schemaRevision":52,"original":header,"current":header,"baselineRowCount":0,"currentRowCount":0,"profiles":[configuration.profile_hash],"covered":{"other":"1"},"clock":"1","parts":[{"kind":"anchor","hash":"b".repeat(64),"items":1,"rawBytes":10,"bytes":10},{"kind":"profiles","hash":"c".repeat(64),"items":1,"rawBytes":10,"bytes":10}]});
         let text = material.to_string();
         let witness = RollupWitness {
             id: format!("{:x}", Sha256::digest(text.as_bytes())),
@@ -377,11 +400,55 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO replica_state VALUES('main','library','epoch',?1,'joined',0,0,0,?2,x'01')",
+            "INSERT INTO replica_state VALUES('main','library','epoch',?1,'joined',0,1,0,?2,x'01')",
             params![configuration.profile_hash, header.to_string().as_bytes()],
         )
         .unwrap();
+        let event = serde_json::json!({"id":"other#1","actor":"other","sequence":"1","clock":"1","source":"library","epoch":"epoch","profile":configuration.profile_hash});
+        db.execute(
+            "INSERT INTO replica_events VALUES('other#1','other',1,1,?1,0)",
+            [event.to_string().as_bytes()],
+        )
+        .unwrap();
+        let outcome = |reason: &str, subject: &str| {
+            serde_json::json!({
+                "event":"other#1","status":"conflict","reason":reason,
+                "conflictId":serde_json::json!(["constraint",subject,reason]).to_string()
+            })
+            .to_string()
+        };
+        db.execute(
+            "INSERT INTO replica_applications VALUES('other#1','conflict',?1)",
+            [outcome("noncausal-dependency", "other#1")],
+        )
+        .unwrap();
+        assert!(verify_for_epoch(&db, &witness, &configuration, 2).is_err());
+        db.execute(
+            "UPDATE replica_applications SET detail=?1",
+            [outcome("SQLITE_CONSTRAINT_UNIQUE", "wrong#1")],
+        )
+        .unwrap();
+        assert!(verify_for_epoch(&db, &witness, &configuration, 2).is_err());
+        db.execute(
+            "UPDATE replica_applications SET detail=?1",
+            [outcome("SQLITE_CONSTRAINT_UNIQUE", "other#1")],
+        )
+        .unwrap();
         verify_for_epoch(&db, &witness, &configuration, 2).unwrap();
+        verify_readable(
+            &db,
+            &witness,
+            &configuration,
+            &serde_json::json!({"protocolEpoch":3,"compatibleReadEpochs":[2]}),
+        )
+        .unwrap();
+        assert!(verify_readable(
+            &db,
+            &witness,
+            &configuration,
+            &serde_json::json!({"protocolEpoch":3,"compatibleReadEpochs":[]})
+        )
+        .is_err());
         let fingerprint = serde_json::json!({"version":1,"tables":[]});
         let profile_hash = super::super::replica_json::canonical_hash(&fingerprint).unwrap();
         let public =

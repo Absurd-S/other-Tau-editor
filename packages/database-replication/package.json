@@ -22,6 +22,8 @@
     "./event-window": "./src/event-window.ts",
     "./fact-mirror": "./src/fact-mirror.ts",
     "./frame-pages": "./src/frame-pages.ts",
+    "./large-field": "./src/large-field.ts",
+    "./large-field-transport": "./src/large-field-transport.ts",
     "./field-original": "./src/field-original.ts",
     "./fact-gc-mark": "./src/fact-gc-mark.ts",
     "./fact-gc-control": "./src/fact-gc-control.ts",

@@ -82,7 +82,7 @@ node apps/mobile/scripts/run-native-validation.mjs test --manifest-path apps/mob
 - 原路径：`output/replica-business/mobile-resource-input/830bff0e-10fe-4b69-8546-00f60eae204d/main.db`。
 - 大小 25219072 字节，SHA-256 `955a019f8ffa7c832b870e8b38575b1b57a4379e109be94e759ee2e3b3dfef27`。
 - 含 6 份正文、288 份既有归档／资源依据、225 份资源清单，是已准备的真实模拟样本，不能冒充原全库 4291 份正文的验收。
-- 若取得该静止样本，将 `output/replica-business/mobile-resource-input-latest.json` 写为 UTF-8 无 BOM 的 `{"directory":"<包含 main.db 的新绝对目录>"}`。测试只读取该文件的 directory，再以只读连接备份样本。
+- 若取得该静止样本，将 `output/replica-business/mobile-resource-input-latest.json` 写为 UTF-8 无 BOM 的 `{"directory":"<包含 main.db 的新绝对目录>"}`。漫步和网页谱系浏览器验收也可用环境变量 `TAU_REPLICA_BUSINESS_SOURCE` 指定静止样本的 `main.db`，两者均在独立副本上运行。
 - 若没有这个样本，不要把任意未准备原库直接指向局部 profile。准备链从 `mobile-history-preparation.eval.test.ts` 到 `mobile-resource-input.eval.test.ts`；先检查各自环境门控和实际资料前提。
 
 复跑完整正文／新历史压力及独立审计：

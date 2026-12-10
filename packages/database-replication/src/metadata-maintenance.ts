@@ -47,7 +47,15 @@ export function replicaMetadataPayloadCounts(db: Database.Database): {
 
 /** 旧源的隔离观察只补齐引擎本机表，原业务结构和捕获材料继续按旧规则读取。 */
 export function initializeReplicaMetadata(db: Database.Database): void {
-  db.exec(metadataSql);
+  db.transaction(() => {
+    const cookie = db.pragma("schema_version", { simple: true });
+    db.exec(metadataSql);
+    const next = db.pragma("schema_version", { simple: true });
+    if (next !== cookie)
+      db.prepare(
+        "UPDATE replica_capture_state SET schema_cookie=? WHERE id='main' AND schema_cookie=?"
+      ).run(next, cookie);
+  })();
 }
 
 /** 调用方冻结开库并在成功后关闭旧规划会话，后继会话按新布局重新装配。 */
@@ -244,6 +252,41 @@ const capture = (db: Database.Database) =>
 export function packReplicaMetadata(db: Database.Database, start = false): boolean {
   if (db.inTransaction) throw new Error("复制元数据整理需要事务外边界");
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='schema_meta'").get()) return false;
+  const pendingIntent = db.prepare("SELECT value FROM schema_meta WHERE key=?").pluck();
+  if (!start && pendingIntent.get(intentKey) === undefined) return false;
+  // OPFS 规划文件已由独占 VFS 句柄持有；主库在独立 SQLite 连接上跨 VACUUM 保持写租约。
+  if (db.memory || Reflect.get(db, "betterSqlite3") === false) return packUnderLease(db, start);
+  const filename = db
+    .prepare("SELECT file FROM pragma_database_list WHERE name='main'")
+    .pluck()
+    .get();
+  if (typeof filename !== "string" || !filename) throw new Error("复制压页租约缺少文件身份");
+  const NativeDatabase = db.constructor as typeof Database;
+  const separator = filename.startsWith("/")
+    ? filename.lastIndexOf("/")
+    : Math.max(filename.lastIndexOf("/"), filename.lastIndexOf("\\"));
+  const lease = new NativeDatabase(filename.slice(0, separator + 1) + ".tau-replica-pack.lock", {
+    timeout: 0,
+  });
+  try {
+    try {
+      lease.exec("BEGIN IMMEDIATE");
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        ["SQLITE_BUSY", "SQLITE_LOCKED"].includes(String(error.code))
+      )
+        throw new Error("REPLICA_UPGRADE_STALE: 另一连接正在整理原库");
+      throw error;
+    }
+    return packUnderLease(db, start);
+  } finally {
+    lease.close();
+  }
+}
+
+function packUnderLease(db: Database.Database, start: boolean): boolean {
   const pending = db.prepare("SELECT value FROM schema_meta WHERE key=?").pluck().get(intentKey);
   let intent: PackIntent;
   if (pending === undefined) {

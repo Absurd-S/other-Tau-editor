@@ -3,6 +3,7 @@ import { bytesHash, libraryObjectRoot } from "./objects";
 import {
   loadReplicaResourceLifecycle,
   type ReplicaResourceLifecycle,
+  type VerifiedReplicaResourceGcMark,
 } from "./resource-gc-lifecycle";
 import type { ReplicaObjectProvider } from "./transport";
 import type { ReplicaLocalResourceGcPlan } from "./resource-gc-fence";
@@ -58,6 +59,22 @@ export class ReplicaResourceObjects {
       bytesHash(bytes) !== part.sha256
     )
       return invalid();
+  }
+  async quarantine(
+    verified: VerifiedReplicaResourceGcMark,
+    save: (part: Part, bytes: Uint8Array) => Promise<void>,
+    check: () => void
+  ): Promise<void> {
+    await this.refresh(check);
+    if (!this.current().marks.some(mark => mark.id === verified.id)) return invalid();
+    for (const object of verified.mark.objects) {
+      check();
+      const part = { sha256: object.sha256, size: object.declaredBytes };
+      const saved = await this.read(part, check);
+      if (!saved) return invalid();
+      await save(part, saved.bytes);
+    }
+    check();
   }
   async prepareGcRelease(
     inspection: ReplicaResourceGcInspection,

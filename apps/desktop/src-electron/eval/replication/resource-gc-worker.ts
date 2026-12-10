@@ -109,6 +109,7 @@ export async function verifyWorkerResourceGc(input: {
           valid: true,
         };
       },
+      quarantineBytes: (mark, check) => files.quarantineBytes(mark, check),
       prepareRelease: (inspection, check) => files.prepareGcRelease(inspection, check),
     },
     0

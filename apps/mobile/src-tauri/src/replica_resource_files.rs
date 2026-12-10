@@ -117,9 +117,22 @@ pub(crate) fn read_chunk(
     chunk: &Chunk,
     check: &impl Fn() -> Result<(), String>,
 ) -> Result<Option<Vec<u8>>, String> {
-    check()?;
     let path = chunk_path(root, &chunk.sha256);
-    if !ordinary_file(&path, chunk.size)? {
+    for candidate in [&path, &path.with_extension("part.quarantine")] {
+        if let Some(bytes) = verified_chunk(candidate, chunk, check)? {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+fn verified_chunk(
+    path: &Path,
+    chunk: &Chunk,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<Option<Vec<u8>>, String> {
+    check()?;
+    if !ordinary_file(path, chunk.size)? {
         return Ok(None);
     }
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
@@ -133,25 +146,50 @@ pub(crate) fn install_chunk(
     bytes: &[u8],
     check: &impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    persist_chunk(root, chunk, bytes, false, check)
+}
+
+pub(crate) fn persist_chunk(
+    root: &Path,
+    chunk: &Chunk,
+    bytes: &[u8],
+    quarantine: bool,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut path = chunk_path(root, &chunk.sha256);
+    if quarantine {
+        path.set_extension("part.quarantine");
+    }
     if bytes.len() as u64 != chunk.size || hash(bytes) != chunk.sha256 {
         return Err("RESOURCE_CORRUPT: 资源分片校验失败".into());
     }
     directory(root, check)?;
-    if read_chunk(root, chunk, check)?.is_some() {
-        return Ok(());
+    if verified_chunk(&path, chunk, check)?.is_none() {
+        let temporary = TemporaryFile::new_in(root)?;
+        let mut file = File::options()
+            .write(true)
+            .truncate(true)
+            .open(&temporary.path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        drop(file);
+        check()?;
+        fs::rename(&temporary.path, &path).map_err(|e| e.to_string())?;
     }
-    let temporary = TemporaryFile::new_in(root)?;
-    let mut file = File::options()
-        .write(true)
-        .truncate(true)
-        .open(&temporary.path)
-        .map_err(|e| e.to_string())?;
-    file.write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|e| e.to_string())?;
-    drop(file);
-    check()?;
-    fs::rename(&temporary.path, chunk_path(root, &chunk.sha256)).map_err(|e| e.to_string())
+    if quarantine {
+        if verified_chunk(&path, chunk, check)?.is_none() {
+            return Err("RESOURCE_CORRUPT: 隔离分片校验失败".into());
+        }
+        #[cfg(unix)]
+        for directory in [root.join("chunks"), root.to_path_buf()] {
+            File::open(directory)
+                .and_then(|file| file.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn verify(

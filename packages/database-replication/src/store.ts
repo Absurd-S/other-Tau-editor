@@ -17,6 +17,14 @@ import {
 import { createHash, randomUUID } from "./crypto";
 import type Database from "better-sqlite3";
 import {
+  deflateReplicaFields,
+  inflateReplicaFields,
+  validateReplicaFieldWire,
+  replicaFieldMaxBytes,
+  replicaFieldStorage,
+  type ReplicaFieldKind,
+} from "./large-field";
+import {
   appendLocalReplicaEvent,
   canonicalJson,
   compileReplicationProfile,
@@ -32,6 +40,7 @@ import {
   replicaEventId,
   replicationTable,
   referenceKey,
+  valueReferences,
   readReference,
   sqlValue,
   UnsupportedReplicaProtocol,
@@ -99,7 +108,11 @@ import {
   replicaCheckpointReceiptMatchesSource,
   type ReplicaCheckpointPublicationReceipt,
 } from "./checkpoint-transfer";
-import { readReplicaRetentionRoots, type ReplicaRootContributor } from "./retention-roots";
+import {
+  readReplicaRetentionRoots,
+  replicaFieldReferencesTarget,
+  type ReplicaRootContributor,
+} from "./retention-roots";
 import {
   replicaResourceCollectionHeld,
   replicaResourceGcHeldSql,
@@ -242,6 +255,7 @@ export interface ReplicaStoreOptions {
     checkpoint?: ReplicaCheckpointSource
   ) => Promise<readonly ReplicationProfile[]>;
   readonly initialization?: "create" | "resume";
+  readonly beforeCheckpointInstall?: () => Promise<void>;
   /** 捕获排空只转换当前事务，整库旧表示留到独立升级通道。 */
   readonly compactMetadata?: false;
   readonly localScope?: ReplicaLocalScope;
@@ -664,10 +678,11 @@ export class ReplicaStore {
       return store;
     }
     if (checkpoint && "pages" in checkpoint) {
-      await store.importCheckpoint(checkpoint);
+      await store.importCheckpoint(checkpoint, options.beforeCheckpointInstall);
       return store;
     }
     if (checkpoint) {
+      await options.beforeCheckpointInstall?.();
       const bytes = encodeReplicaCheckpoint(checkpoint);
       const original = decodeReplicaCheckpoint(bytes, store.#history.frameProfile(bytes));
       const seed = store.#history.checkpoint(bytes);
@@ -729,7 +744,10 @@ export class ReplicaStore {
     }
     return store;
   }
-  private async importCheckpoint(source: ReplicaCheckpointSource): Promise<void> {
+  private async importCheckpoint(
+    source: ReplicaCheckpointSource,
+    beforeInstall?: () => Promise<void>
+  ): Promise<void> {
     if (!Number.isSafeInteger(source.rowCount) || source.rowCount < 0 || source.header.rows.length)
       throw new Error("分页检查点的行数或头部无效");
     const bytes = encodeReplicaCheckpoint(source.header);
@@ -792,6 +810,7 @@ export class ReplicaStore {
         })
         .immediate();
     }
+    await beforeInstall?.();
     const receipt = readReceipt();
     if (seen !== source.rowCount || !receipt || progress(receipt.detail) !== source.rowCount)
       throw new Error("检查点分页尚未完整，已接纳数据可继续使用");
@@ -1013,10 +1032,78 @@ export class ReplicaStore {
   logicalRow(ref: LogicalRow["ref"]): LogicalRow | undefined {
     return this.rowStorage.current(ref);
   }
+  readFieldObject(kind: ReplicaFieldKind, hash: string) {
+    return replicaFieldStorage(this.driver.db).get(kind, hash);
+  }
+  writeFieldObject(kind: ReplicaFieldKind, hash: string, bytes: Uint8Array) {
+    if (this.protocolEpoch !== 3) throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
+    this.metadataMutation(() => replicaFieldStorage(this.driver.db).put(kind, hash, bytes));
+  }
+  legacyFieldFrameEpoch(frame: Uint8Array): 2 | undefined {
+    if (
+      this.protocolEpoch !== 3 ||
+      !this.compatibleReadEpochs.includes(2) ||
+      frame.byteLength > this.limits.maxBytes
+    )
+      return;
+    const profile = this.frameProfile(frame);
+    const group = readReplicaPublicationFrame(frame, profile, this.limits);
+    const event = group?.event ?? decodeReplicaEvent(frame, profile, this.limits);
+    if (event.source !== this.configuration.source || event.epoch !== this.configuration.epoch)
+      return;
+    const row = this.driver.db
+      .prepare(
+        `SELECT e.payload,p.manifest FROM replica_events e
+       LEFT JOIN replica_publication_members m ON m.event_id=e.id
+       LEFT JOIN replica_publications p ON p.id=m.publication_id
+       WHERE e.id=? AND e.actor=? AND e.sequence=? AND e.equivocated=0
+       AND (EXISTS(SELECT 1 FROM replica_outbox o WHERE o.event_id=e.id)
+         OR EXISTS(SELECT 1 FROM replica_inbox i WHERE i.event_id=e.id AND i.status='known' AND i.payload=?))`
+      )
+      .get(event.id, event.actor, BigInt(event.sequence), frame) as
+      | { payload: Uint8Array; manifest: string | null }
+      | undefined;
+    if (!row || Boolean(group) !== Boolean(row.manifest)) return;
+    const original = row.manifest
+      ? wrapReplicaPublicationFrame(row.payload, row.manifest)
+      : row.payload;
+    if (sameBytes(original, frame)) return 2;
+  }
   frameProfile(bytes: Uint8Array): ReplicationProfile {
     if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > this.limits.maxBytes)
       throw new Error("REPLICA_ADMISSION_INVALID: 原帧超出读取预算");
     return this.#history.frameProfile(bytes);
+  }
+  private logicalFrame(bytes: Uint8Array, sourceProtocolEpoch = this.protocolEpoch) {
+    const logical =
+      this.protocolEpoch === 3 && sourceProtocolEpoch === 3
+        ? inflateReplicaFields(bytes, replicaFieldStorage(this.driver.db).get)
+        : bytes;
+    return {
+      logical,
+      limits: logical === bytes ? this.limits : { ...this.limits, maxBytes: logical.length },
+    };
+  }
+  readStoredEvent(bytes: Uint8Array, profile = this.frameProfile(bytes)) {
+    const { logical, limits } = this.logicalFrame(bytes);
+    return decodeReplicaEvent(logical, profile, limits);
+  }
+  /** 载荷校验使用展开逻辑值；事件身份和发布分叉比较只使用所属轨道实际发送的原件。 */
+  readStoredFrame(
+    bytes: Uint8Array,
+    profile = this.frameProfile(bytes),
+    sourceProtocolEpoch = this.protocolEpoch
+  ) {
+    const { logical, limits } = this.logicalFrame(bytes, sourceProtocolEpoch);
+    const publication = readReplicaPublicationFrame(logical, profile, limits);
+    const event = publication?.event ?? decodeReplicaEvent(logical, profile, limits);
+    const eventBytes = publication
+      ? encodeUtf8(canonicalJson(readObject(JSON.parse(decodeUtf8(bytes))).event))
+      : bytes;
+    return { event, group: publication?.group, eventBytes };
+  }
+  private replayEvent(bytes: Uint8Array): ReplicaEvent {
+    return this.#history.convert(this.readStoredEvent(bytes), this.limits);
   }
   admitMaintenancePublication(request: unknown): ReplicaAdmittedPublication {
     if (!this.#maintenanceAdmission)
@@ -1025,18 +1112,14 @@ export class ReplicaStore {
     if (!(frame instanceof Uint8Array) || !frame.length || frame.length > this.limits.maxBytes)
       throw new Error("REPLICA_ADMISSION_INVALID: 维护核准器未返回有界事实");
     const profile = this.frameProfile(frame),
-      publication = readReplicaPublicationFrame(frame, profile, this.limits),
-      event = publication?.event ?? decodeReplicaEvent(frame, profile, this.limits),
+      { event, eventBytes } = this.readStoredFrame(frame, profile),
       original = this.driver.db
         .prepare(
           "SELECT e.payload FROM replica_events e JOIN replica_outbox o ON o.event_id=e.id WHERE e.id=? AND e.equivocated=0"
         )
         .pluck()
         .get(event.id);
-    if (
-      !(original instanceof Uint8Array) ||
-      bytesHash(original) !== bytesHash(encodeReplicaEvent(event))
-    )
+    if (!(original instanceof Uint8Array) || bytesHash(original) !== bytesHash(eventBytes))
       throw new Error("REPLICA_ADMISSION_INVALID: 核准事实不属于本机保留的发件原件");
     return { frame: Uint8Array.from(frame), profile: structuredClone(profile) };
   }
@@ -1060,8 +1143,7 @@ export class ReplicaStore {
       throw new Error("REPLICA_ADMISSION_INVALID: 维护接纳缺少所属核准或事务仍在使用");
     const frame = this.#maintenanceAdmission(this, request, "apply"),
       profile = this.frameProfile(frame),
-      publication = readReplicaPublicationFrame(frame, profile, this.limits),
-      event = publication?.event ?? decodeReplicaEvent(frame, profile, this.limits),
+      { event } = this.readStoredFrame(frame, profile),
       previousEffects = this.#deferredEffects,
       effects: ReplicaCommitted[] = [],
       materializedProfile = this.#materializedProfile;
@@ -1125,7 +1207,10 @@ export class ReplicaStore {
             ?.fields.some(field => field.id === input.field)
         )
           return;
-        const budget = Math.min(0xffffffff, this.limits.maxBytes * 4),
+        const budget = Math.min(
+            0xffffffff,
+            Math.max(this.limits.maxBytes * 4, this.protocolEpoch === 3 ? replicaFieldMaxBytes : 0)
+          ),
           record = this.rowStorage.baselineRecord(ref, budget);
         if (!record) return;
         const row = readLogicalRows(
@@ -1163,7 +1248,7 @@ export class ReplicaStore {
           .get(input.origin.id);
         if (!(bytes instanceof Uint8Array) || bytes.length !== size) return invalid();
         const profile = this.#history.frameProfile(bytes),
-          event = decodeReplicaEvent(bytes, profile, this.limits);
+          event = this.readStoredEvent(bytes, profile);
         if (
           event.source !== input.source ||
           event.epoch !== input.epoch ||
@@ -1188,6 +1273,54 @@ export class ReplicaStore {
         invalid();
       return result;
     })();
+  }
+  *replayRetentionReferences(target: string): Generator<RowReference> {
+    const original = this.#history.frameProfile(this.state().checkpoint);
+    const baseline = new ReplicaRows(this.driver.db, original);
+    // 迟到输入可交换约束赢家；重放可能恢复落选事务未显式改写的旧字段。
+    const opaque = new Set<string>();
+    for (const profile of [original, ...this.previousProfiles, this.profile])
+      for (const table of profile.tables)
+        if (table.chunkedBlob?.format?.type === "sqlite-row@1") {
+          opaque.add(table.name);
+          opaque.add(table.chunkedBlob.partsTable);
+        }
+    const opaqueOriginal = () => new Error("REPLICA_ROOTS_INVALID: 约束重放可能恢复不透明材料");
+    for (const table of original.tables) {
+      if (opaque.has(table.name) && !baseline.baselinePages(1, table.name).next().done)
+        throw opaqueOriginal();
+      if (!table.fields.some(field => replicaFieldReferencesTarget(field, target))) continue;
+      for (const page of baseline.baselinePages(500, table.name))
+        for (const row of page)
+          for (const field of Object.values(row.fields))
+            for (const ref of valueReferences(field.value))
+              if (ref.target.table === target) yield ref.target;
+    }
+    const packets = this.driver.db.prepare(
+      "SELECT e.id,e.payload,a.status FROM replica_events e JOIN replica_applications a ON a.event_id=e.id ORDER BY e.rowid"
+    );
+    for (const packet of packets.iterate() as Iterable<{
+      id: string;
+      payload: Uint8Array;
+      status: string;
+    }>) {
+      const profile = this.#history.frameProfile(packet.payload);
+      const event = this.readStoredEvent(packet.payload, profile);
+      if (
+        event.id !== packet.id ||
+        event.source !== this.configuration.source ||
+        event.epoch !== this.configuration.epoch
+      )
+        throw new Error("REPLICA_ROOTS_INVALID: 原始事件与当前范围不符");
+      for (const mutation of event.mutations) {
+        if (opaque.has(mutation.row.table)) throw opaqueOriginal();
+        if (packet.status === "conflict" && mutation.row.table === target) yield mutation.row;
+        if (mutation.kind === "delete") continue;
+        for (const field of Object.values(mutation.fields))
+          for (const ref of valueReferences(field))
+            if (ref.target.table === target) yield ref.target;
+      }
+    }
   }
   retentionRoots(
     target: string,
@@ -1398,10 +1531,16 @@ export class ReplicaStore {
           );
           if (captured.event.mutations.length) {
             retainedBindings = captured.retainedBindings;
+            const logical = encodeReplicaEvent(captured.event);
+            const payload =
+              this.protocolEpoch === 3
+                ? deflateReplicaFields(logical, replicaFieldStorage(this.driver.db).put)
+                : logical;
+            if (payload.length > this.limits.maxBytes) throw new Error("复制包超出接纳预算");
             event = decodeReplicaEvent(
-              encodeReplicaEvent(captured.event),
+              logical,
               this.profile,
-              this.limits
+              payload === logical ? this.limits : { ...this.limits, maxBytes: logical.length }
             );
             const rows = appendLocalReplicaEvent(
               this.profile,
@@ -1410,7 +1549,6 @@ export class ReplicaStore {
               this.codecs
             );
             windowEntry = { event, before: captured.observedRows, settled: canSettle };
-            const payload = Buffer.from(encodeReplicaEvent(event));
             this.driver.db
               .prepare(
                 "INSERT INTO replica_events(id,actor,sequence,lamport,payload) VALUES(?,?,?,?,?)"
@@ -1669,7 +1807,10 @@ export class ReplicaStore {
     if (verifiedStamp) this.#verifiedFactsStamp = verifiedStamp;
     return result;
   }
-  async receive(bytes: Uint8Array): Promise<"known" | "incompatible" | "invalid"> {
+  async receive(
+    bytes: Uint8Array,
+    sourceProtocolEpoch?: number
+  ): Promise<"known" | "incompatible" | "invalid"> {
     if (bytes.length > this.limits.maxBytes) throw new Error("复制输入超过接纳预算");
     const payload = Buffer.from(bytes),
       encoding = await digest(payload);
@@ -1681,16 +1822,21 @@ export class ReplicaStore {
       detail: string | null = null;
     try {
       const originalProfile = this.#history.frameProfile(payload);
-      const publication = readReplicaPublicationFrame(payload, originalProfile, this.limits);
-      group = publication?.group;
-      const original =
-        publication?.event ?? decodeReplicaEvent(payload, originalProfile, this.limits);
+      if (sourceProtocolEpoch === 3) {
+        if (this.protocolEpoch !== 3)
+          throw new UnsupportedReplicaProtocol("REPLICA_PROTOCOL_EPOCH_REQUIRED");
+        validateReplicaFieldWire(payload);
+      }
+      const decoded = this.readStoredFrame(payload, originalProfile, sourceProtocolEpoch);
+      const original = decoded.event;
+      group = decoded.group;
       originalEvent = original;
-      if (group) eventPayload = Buffer.from(encodeReplicaEvent(original));
+      eventPayload = Buffer.from(decoded.eventBytes);
       event = this.#history.convert(original, this.limits);
       if (event.source !== this.configuration.source || event.epoch !== this.configuration.epoch)
         throw new Error("复制包属于其他资料库或分支");
     } catch (error) {
+      if (error instanceof Error && error.message === "REPLICA_FIELD_PENDING") throw error;
       status = error instanceof UnsupportedReplicaProtocol ? "incompatible" : "invalid";
       detail = error instanceof Error ? error.message : String(error);
     }
@@ -1761,7 +1907,11 @@ export class ReplicaStore {
           this.driver.db
             .prepare("UPDATE replica_inbox SET status='received' WHERE encoding_id=?")
             .run(encoding);
-        if (changed && !previous && originalEvent) this.#unknownState?.retain(originalEvent);
+        if (changed && !previous && originalEvent)
+          this.#unknownState?.retain(
+            originalEvent,
+            this.protocolEpoch === 3 ? eventPayload : undefined
+          );
         const ownSequence =
           event.actor === state.actor_id ? BigInt(event.sequence) : state.next_sequence;
         const nextSequence = ownSequence > state.next_sequence ? ownSequence : state.next_sequence;
@@ -1822,7 +1972,7 @@ export class ReplicaStore {
     }
     return result;
   }
-  rollupReceipt(): ReplicaRollupWitness | undefined {
+  private storedRollupReceipt() {
     const saved = this.driver.db
       .prepare("SELECT manifest_hash,manifest FROM replica_rollup_state WHERE id='main'")
       .get() as { manifest_hash: string; manifest: Uint8Array } | undefined;
@@ -1831,13 +1981,19 @@ export class ReplicaStore {
       ...this.configuration,
       protocolEpoch: this.protocolEpoch ?? 0,
       id: saved.manifest_hash,
+      compatibleReadEpochs: this.compatibleReadEpochs,
     });
     if (
       canonicalJson(manifest.original) !==
       canonicalJson({ ...readReplicaCheckpointIdentity(this.state().checkpoint), rows: [] })
     )
       throw new Error("REPLICA_ROLLUP_INVALID: 本机接纳原基线不符，原材料保留");
-    return { id: saved.manifest_hash, manifest: decodeUtf8(saved.manifest) };
+    return { id: saved.manifest_hash, manifest, bytes: saved.manifest };
+  }
+  rollupReceipt(): ReplicaRollupWitness | undefined {
+    const saved = this.storedRollupReceipt();
+    if (saved && saved.manifest.protocolEpoch === this.protocolEpoch)
+      return { id: saved.id, manifest: decodeUtf8(saved.bytes) };
   }
   indexRollupPart(input: {
     witness: ReplicaRollupWitness;
@@ -1847,6 +2003,8 @@ export class ReplicaStore {
     const manifest = decodeReplicaRollupManifest(encodeUtf8(input.witness.manifest), {
       ...this.configuration,
       protocolEpoch: this.protocolEpoch ?? 0,
+      compatibleReadEpochs:
+        this.protocolEpoch === 3 && this.compatibleReadEpochs.includes(2) ? [2] : [],
       id: input.witness.id,
     });
     if (
@@ -1909,17 +2067,10 @@ export class ReplicaStore {
             throw new Error("REPLICA_ROLLUP_INVALID: 原基线不符，原输入保留");
           if (!position.settled || !replicaVectorCovers(position.applied, manifest.covered))
             throw new Error("REPLICA_ROLLUP_WAITING: 原包尚未连续应用，接纳回执保留原状态");
-          const saved = this.rollupReceipt();
+          const saved = this.storedRollupReceipt();
           if (saved?.id === witness.id) return;
-          if (saved) {
-            const previous = decodeReplicaRollupManifest(encodeUtf8(saved.manifest), {
-              ...this.configuration,
-              protocolEpoch: this.protocolEpoch ?? 0,
-              id: saved.id,
-            });
-            if (!replicaVectorCovers(manifest.covered, previous.covered))
-              throw new Error("REPLICA_ROLLUP_WAITING: 接纳水位不能倒退或丢失并发输入");
-          }
+          if (saved && !replicaVectorCovers(manifest.covered, saved.manifest.covered))
+            throw new Error("REPLICA_ROLLUP_WAITING: 接纳水位不能倒退或丢失并发输入");
           this.driver.db
             .prepare(
               "INSERT INTO replica_rollup_state VALUES('main',?,?) ON CONFLICT(id) DO UPDATE SET manifest_hash=excluded.manifest_hash,manifest=excluded.manifest"
@@ -1947,7 +2098,7 @@ export class ReplicaStore {
     const backlog = this.backlog();
     const pending = this.driver.db
       .prepare(
-        "SELECT EXISTS(SELECT 1 FROM replica_capture_batches) OR EXISTS(SELECT 1 FROM replica_publication_pending) OR EXISTS(SELECT 1 FROM replica_unknown_state)"
+        "SELECT EXISTS(SELECT 1 FROM replica_capture_batches) OR EXISTS(SELECT 1 FROM replica_publication_pending) OR EXISTS(SELECT 1 FROM replica_publication_disputes) OR EXISTS(SELECT 1 FROM replica_unknown_state)"
       )
       .pluck()
       .get();
@@ -1958,7 +2109,9 @@ export class ReplicaStore {
         complete &&
         !pending &&
         !this.#history.hasFutureSchema &&
-        !Object.values(backlog).some(Boolean) &&
+        !backlog.waiting &&
+        !backlog.incompatible &&
+        !backlog.invalid &&
         state.next_sequence.toString() === (applied[this.configuration.actor] ?? "0"),
     };
   }
@@ -2142,7 +2295,7 @@ export class ReplicaStore {
               if (!this.#publicationPolicy) return true;
               const payload = stored.get(id) as Buffer | undefined;
               if (!payload) return false;
-              const event = this.#history.event(payload, this.limits);
+              const event = this.replayEvent(payload);
               if (event.actor === this.configuration.actor) return true;
               return this.#publicationPolicy
                 .scopes(event, ref => this.rowStorage.current(ref))
@@ -2153,7 +2306,7 @@ export class ReplicaStore {
                 );
             }
           : undefined,
-        bytes => this.#history.event(bytes, this.limits)
+        bytes => this.replayEvent(bytes)
       );
       const publications =
         inputs.incremental || inputs.window

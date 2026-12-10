@@ -357,6 +357,7 @@ export class MobileReplicaHost {
                   ),
                 probe: bytes => endpoint.resourceGcProbe(bytes),
                 participate: request => endpoint.resourceGcParticipation(request),
+                quarantineBytes: (mark, check) => resources.quarantineBytes(mark, check),
                 prepareRelease: inspection => resources.prepareGcRelease(inspection),
               })
             : undefined;

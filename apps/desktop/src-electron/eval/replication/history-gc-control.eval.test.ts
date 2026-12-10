@@ -384,12 +384,32 @@ for (const backend of ["node", "wasm"] as const)
       ).toBe(0n);
       for (const [at, store] of stores.entries())
         writeFileSync(join(directory, `cancelled-${at}.db`), store.driver.db.serialize());
+      blockConfirmation = true;
+      const orphan = await begin("execute");
+      await advance(() => stores.every(store => store.resourceCollectionHeld()));
+      await actual.deleteObjects([`${factGcControlRoot(library)}probes/${orphan.id}.json`]);
+      const unrelated = Buffer.from("{}");
+      const damagedProbe = `${factGcControlRoot(library)}probes/${bytesHash(unrelated)}.json`;
+      await actual.putImmutable(damagedProbe, unrelated);
+      for (const at of [0, 1]) await expect(run(at)).rejects.toThrow("REPLICA_FACT_GC_INVALID");
+      expect(stores.every(store => !store.resourceCollectionHeld())).toBe(true);
+      await actual.deleteObjects([damagedProbe]);
+      await advance(() => stores.every(store => !store.resourceCollectionHeld()));
+      for (const store of stores)
+        expect(
+          store.driver.db
+            .prepare("SELECT count(*) FROM content_history_versions WHERE state IS NULL")
+            .pluck()
+            .get()
+        ).toBe(0n);
+      blockConfirmation = false;
       loseGcAck = true;
       const execute = await begin("execute");
       await advance(() => lost === 1);
       expect(stores.every(store => store.resourceCollectionHeld())).toBe(true);
       for (const [at, store] of stores.entries())
         writeFileSync(join(directory, `committed-${at}.db`), store.driver.db.serialize());
+      await actual.deleteObjects([`${factGcControlRoot(library)}probes/${execute.id}.json`]);
       await reopen(0, true);
       await advance(
         () =>

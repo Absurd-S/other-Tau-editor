@@ -13,7 +13,10 @@ import { ReplicaStore } from "@tau/database-replication/store";
 import { standaloneImage } from "@tau/database-replication/physical";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
+import {
+  readReplicaRowWitness,
+  retainNativeUpgradeUnknownRows,
+} from "@tau/database-replication/row-witness";
 import {
   compactReplicaImmutableRows,
   completeReplicaMetadataStorage,
@@ -174,6 +177,7 @@ it.each(["node", "wasm"] as const)(
       expect(older.frames()).toEqual(originalFrames);
       older.close({ keepDatabase: true });
       right.db.exec(addition);
+      const expandForInstall = retainNativeUpgradeUnknownRows(right.db);
       older = await ReplicaStore.open(
         right,
         { ...configuration, actor: "old" },
@@ -183,6 +187,16 @@ it.each(["node", "wasm"] as const)(
         {},
         { ...options, previousProfiles: [previous], initialization: "resume" }
       );
+      right.db.transaction(() => completeReplicaMetadataStorage(right.db))();
+      expandForInstall();
+      const installed = right.db
+        .prepare(
+          "SELECT COALESCE(r.materialized,r.baseline) FROM replica_rows r JOIN replica_identity i USING(id) WHERE i.row_key=?"
+        )
+        .pluck()
+        .get(new ReplicaIdentities(right.db).key(fact.ref)) as Buffer;
+      expect(installed.length).toBeGreaterThan(0);
+      expect(readReplicaRowWitness(installed)).toBeUndefined();
       expect(right.db.prepare("SELECT * FROM replica_unknown_state").all()).toEqual([]);
       expect(right.db.prepare("SELECT value,future FROM facts").get()).toEqual({
         value: 9223372036854775807n,

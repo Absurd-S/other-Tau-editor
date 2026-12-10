@@ -26,6 +26,13 @@ pub(crate) fn resume_upgrade(
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Target {
+    Capture {
+        witness: Option<String>,
+        receipts: Vec<super::capture_exchange::CaptureReceipt>,
+    },
+    Receive {
+        sequences: BTreeMap<String, String>,
+    },
     Bootstrap {
         #[serde(rename = "metadataStorage", default)]
         metadata_storage: Option<u8>,
@@ -209,6 +216,10 @@ pub(crate) fn execute(
                     replica_bootstrap::uninitialized(db, &scope.configuration)?;
                 }
                 Target::Upgrade { .. } => super::replica_upgrade::ready(db, &scope)?,
+                Target::Capture { .. } => {
+                    super::capture::verify_configuration(db, &scope.configuration)?
+                }
+                Target::Receive { .. } => super::replica_exchange::validate_state(db, &scope)?,
             }
             let mut state = uploads()?;
             if state.files.len() >= 2 {
@@ -321,6 +332,21 @@ pub(crate) fn execute(
                 .map_err(|_| FAILURE)?;
             let upgrading = matches!(target, Target::Upgrade { .. });
             let result = match target {
+                Target::Capture { receipts, witness } => super::capture_exchange::commit_stream(
+                    db,
+                    &scope,
+                    expected,
+                    &mut changes,
+                    receipts,
+                    witness.as_deref(),
+                ),
+                Target::Receive { sequences } => super::replica_exchange::commit_stream(
+                    db,
+                    &scope,
+                    expected,
+                    &mut changes,
+                    sequences,
+                ),
                 Target::Bootstrap {
                     join,
                     preparation,

@@ -62,7 +62,9 @@ export function inspectReplicaHistoryGc(
     versions = new Map(observation.versions.map(version => [version.id, version])),
     dependencies = replicaHistoryPayloadDependencies(versions, observation.roots);
   const all =
-    local?.complete !== true || observation.blockers.length > 0 || dependencies.blockers.size > 0;
+    local?.complete !== true ||
+    observation.blockers.length > 0 ||
+    dependencies.blockers.has("invalid-history-chain");
   const needed = mark.entries.filter(entry => all || dependencies.needed.has(entry.id));
   const protectedPayloads = needed.every(
     entry => versions.get(entry.id)?.payload === entry.payload

@@ -14,6 +14,9 @@ import {
 } from "node:fs";
 import fs from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { cachedReplicaJoinRead } from "@tau/database-replication/rollup-join";
+import { desktopReplicaJoinPages } from "../../main/modules/database-replication/join-pages";
 import { createServer, request as relayRequest } from "node:http";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -113,10 +116,62 @@ it("规划结构和加入端保全已发布的规则见证，等价SQL布局不�
   }
 });
 
+it("缓存按候选隔离，磁盘损坏、页超额或写入失败时沿认证内容地址继续下载", async () => {
+  const root = await fs.mkdtemp(join(tmpdir(), "tau-join-pages-"));
+  const good = Uint8Array.of(3, 4),
+    hash = bytesHash(good),
+    name = `root/checkpoint-parts/${hash}.bin`;
+  const firstPath = join(root, "first"),
+    first = desktopReplicaJoinPages(firstPath),
+    second = desktopReplicaJoinPages(join(root, "second"));
+  const requests: string[] = [];
+  const fetch = async (key: string) => {
+    requests.push(key);
+    return good;
+  };
+  const cached = cachedReplicaJoinRead(fetch, first);
+  try {
+    await cached(name);
+    const reused = await cachedReplicaJoinRead(async () => {
+      throw Error("offline");
+    }, desktopReplicaJoinPages(firstPath))(name);
+    expect(Array.from(reused ?? [])).toEqual([3, 4]);
+    expect(await cachedReplicaJoinRead(fetch, second)(name)).toEqual(good);
+    expect(requests).toEqual([name, name]);
+    await fs.writeFile(join(firstPath, hash), Uint8Array.of(9, 8));
+    const rename = vi
+      .spyOn(fs, "rename")
+      .mockRejectedValueOnce(Object.assign(Error("no space"), { code: "ENOSPC" }));
+    try {
+      expect(await cached(name)).toEqual(good);
+    } finally {
+      rename.mockRestore();
+    }
+    expect(await cached(name)).toEqual(good);
+    expect(requests).toEqual([name, name, name, name]);
+    const file = await fs.open(join(firstPath, hash), "r+");
+    try {
+      await file.truncate(16 * 1024 * 1024 + 1);
+    } finally {
+      await file.close();
+    }
+    expect(await cached(name)).toEqual(good);
+    expect(requests).toHaveLength(5);
+    await first.clear();
+    expect(Array.from((await second.read(hash, good.length)) ?? [])).toEqual([3, 4]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
   "桌面独立候选安装失败保全原文件及队列，重开接续同一基线且不发布旧事实",
   async () => {
-    const directory = resolve("../../output/replica-business/desktop-candidate", randomUUID());
+    const directory = resolve(
+      process.env.TAU_REPLICA_EVAL_ARTIFACTS ?? "../../output/replica-business",
+      "desktop-candidate",
+      randomUUID()
+    );
     mkdirSync(directory, { recursive: true });
     const sourceDb = new Database(join(directory, "source.db"));
     ensureMainSchema(sourceDb);
@@ -429,10 +484,32 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
           if (!paused) throw new Error("missing paused registration");
           await registrations.update(paused, { enabled: true });
         }
+        const unlink = fs.unlink;
+        let failedCleanup = false;
+        const cleanup =
+          scenario === "statement" &&
+          vi.spyOn(fs, "unlink").mockImplementation(async path => {
+            if (String(path).includes("replica-join-pages-")) {
+              failedCleanup = true;
+              throw Object.assign(Error("cache cleanup failed"), { code: "EIO" });
+            }
+            return unlink(path);
+          });
         const installed = await installDesktopReplicaLibrary({
           ...input,
-          checkpointProvider: provider,
+          checkpointProvider: {
+            list: provider.list.bind(provider),
+            async get(name) {
+              // 提交失败前所有页已经下载。重开候选重新检查清单并从磁盘恢复这些页。
+              if (injected && name.includes("/checkpoint-parts/"))
+                throw new Error("verified checkpoint page requested again");
+              return provider.get(name);
+            },
+          },
+        }).finally(() => {
+          if (cleanup) cleanup.mockRestore();
         });
+        if (scenario === "statement") expect(failedCleanup).toBe(true);
         expect(installed.registration.actor).toBe(prepared.registration.actor);
         expect(installed.registration.phase).toBe("active");
         const target = new Database(file);
@@ -463,9 +540,12 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
           oldProfile.hash,
           source.profile.hash,
         ]);
-        expect(target.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(
-          sourceDb.prepare("SELECT checkpoint FROM replica_state").pluck().get()
-        );
+        const header = (db: Database.Database) =>
+          JSON.parse(
+            (db.prepare("SELECT checkpoint FROM replica_state").pluck().get() as Buffer).toString()
+          );
+        const { publicationReceipt: _localReceipt, ...original } = header(sourceDb);
+        expect(header(target)).toEqual(original);
         target.close();
         writeFileSync(join(profileDirectory, "after-install.db"), readFileSync(file));
         let resumeGets = 0;
@@ -562,7 +642,10 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
         )
       );
       writeFileSync(
-        resolve("../../output/replica-business/desktop-candidate-latest.json"),
+        resolve(
+          process.env.TAU_REPLICA_EVAL_ARTIFACTS ?? "../../output/replica-business",
+          "desktop-candidate-latest.json"
+        ),
         JSON.stringify({ directory })
       );
     } finally {

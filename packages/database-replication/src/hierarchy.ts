@@ -33,7 +33,11 @@ export function validateReplicaHierarchies(
       while (current) {
         const id = key(current[0]);
         if (visited.has(id)) break;
-        if (path.has(id)) throw new Error(`复制树存在循环: ${table.name}`);
+        if (path.has(id))
+          throw Object.assign(new Error(`复制树存在循环: ${table.name}`), {
+            code: "declared-hierarchy-constraint",
+            table: table.name,
+          });
         path.add(id);
         if (current[1] === null) break;
         const ancestor = forest.get(key(current[1]));
@@ -42,7 +46,10 @@ export function validateReplicaHierarchies(
           canonicalJson(current.slice(2).map(sqlValue)) !==
           canonicalJson(ancestor.slice(2).map(sqlValue))
         )
-          throw new Error(`复制树跨越分区: ${table.name}`);
+          throw Object.assign(new Error(`复制树跨越分区: ${table.name}`), {
+            code: "declared-hierarchy-constraint",
+            table: table.name,
+          });
         current = ancestor;
       }
       for (const id of path) visited.add(id);

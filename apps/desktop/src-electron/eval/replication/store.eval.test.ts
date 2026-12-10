@@ -19,6 +19,8 @@ import {
   encodeReplicaEvent,
   sqlValue,
 } from "@tau/db-schema/replication";
+import type { ReplicaFieldKind } from "@tau/database-replication/large-field";
+import { wrapReplicaPublicationFrame } from "@tau/db-schema/replication";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaRows } from "@tau/database-replication/rows";
 import { persistBindings, standaloneImage } from "@tau/database-replication/physical";
@@ -1992,3 +1994,72 @@ it.each(["node", "wasm"] as const)(
     }
   }
 );
+
+it("epoch 3 的大字段原件先校验再记入水位，重开重放使用同一规范发布帧", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  const drivers = [new ReplicaDriver(), runtime.open()];
+  const schema = "CREATE TABLE entries(id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL)";
+  for (const driver of drivers) driver.db.exec(schema);
+  const options = { protocolEpoch: 3 };
+  const a = await ReplicaStore.open(
+    drivers[0]!,
+    { source: "fields", epoch: "g", actor: "a" },
+    {},
+    undefined,
+    undefined,
+    {},
+    options
+  );
+  owned.push(a);
+  const b = await ReplicaStore.open(
+    drivers[1]!,
+    { ...a.configuration, actor: "b" },
+    {},
+    a.checkpoint(),
+    undefined,
+    {},
+    options
+  );
+  owned.push(b);
+  const data = Buffer.alloc(600000, 0x89);
+  data[0] = 0;
+  data[data.length - 1] = 255;
+  a.write(db => db.prepare("INSERT INTO entries VALUES('original',?)").run(data));
+  const [raw] = a.frames();
+  if (!raw) throw new Error("缺少发布原件");
+  const wire = wrapReplicaPublicationFrame(raw, canonicalJson({ id: "offline", events: ["a#1"] }));
+  expect(wire.length).toBeLessThan(1024 * 1024);
+  await expect(b.receive(wire, 3)).rejects.toThrow("REPLICA_FIELD_PENDING");
+  expect(b.peerPosition().applied.a).toBeUndefined();
+  expect(drivers[1]!.db.prepare("SELECT payload FROM entries").get()).toBeUndefined();
+  const parts = drivers[0]!.db
+    .prepare(
+      "SELECT kind,lower(hex(hash)) hash,bytes FROM replica_field_objects ORDER BY kind DESC"
+    )
+    .all() as { kind: ReplicaFieldKind; hash: string; bytes: Uint8Array }[];
+  for (const part of parts) b.writeFieldObject(part.kind, part.hash, part.bytes);
+  expect(await b.receive(wire, 3)).toBe("known");
+  b.reconcile();
+  const digest = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
+  const restored = drivers[1]!.db
+    .prepare("SELECT payload FROM entries")
+    .pluck()
+    .get() as Uint8Array;
+  expect(digest(restored)).toBe(digest(data));
+  expect(b.peerPosition().applied.a).toBe("1");
+  const reopened = await ReplicaStore.open(
+    runtime.open(drivers[1]!.db.serialize()),
+    b.configuration,
+    {},
+    undefined,
+    undefined,
+    {},
+    { ...options, initialization: "resume" }
+  );
+  owned.push(reopened);
+  reopened.assertOriginalReplay();
+  expect(reopened.frames().map(digest)).toContain(digest(wire));
+  expect(
+    digest(drivers[1]!.db.prepare("SELECT payload FROM replica_events").pluck().get() as Uint8Array)
+  ).toBe(digest(raw));
+});

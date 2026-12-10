@@ -159,9 +159,12 @@ export class ReplicaDriver {
     });
   }
   /** 本机原始捕获已包含来源触发器结果；仅在隔离规划观察中还原。 */
-  applyCaptured(bytes: Uint8Array): void {
+  applyCaptured(bytes: Uint8Array, inverse = false): void {
     withReplicaInstallScope(this.db, () => {
-      const value = this.command("applyCaptured", Buffer.from(bytes));
+      const value = this.command(
+        inverse ? "applyInverseCaptured" : "applyCaptured",
+        Buffer.from(bytes)
+      );
       if (!value || typeof value !== "object" || Reflect.get(value, "status") !== 0)
         throw new Error("本机捕获还原失败，原批次保留");
     });

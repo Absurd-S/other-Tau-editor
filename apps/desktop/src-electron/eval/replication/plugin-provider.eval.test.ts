@@ -16,6 +16,7 @@ import {
   bytesHash,
   libraryObjectRoot,
 } from "@tau/database-replication/transport";
+import { replicaResourceGcNames } from "@tau/database-replication/resource-gc-control";
 import { PluginReplicaProvider } from "@tau/database-replication/plugin-provider";
 import { openMobileReplicaProvider } from "../../../../mobile/src/app/plugins/replica";
 import { setMobileSettingSnapshot } from "../../../../mobile/src/services/mobileSettingsBridge";
@@ -154,9 +155,7 @@ it("可选删除只处理明确命名的本库对象，旧插件仍可读写且�
     kept = names[1];
   if (!obsolete || !kept) throw new Error("缺少对象材料");
   await legacy.provider.putImmutable(kept, new Uint8Array([9]));
-  await expect(legacy.provider.deleteObjects([obsolete])).rejects.toThrow(
-    "REPLICA_DELETE_UNSUPPORTED"
-  );
+  expect(legacy.provider.deleteObjects).toBeUndefined();
   expect(await legacy.provider.get(kept)).toEqual(new Uint8Array([9]));
   class DeletableStorage extends ObjectStorage {
     invalidReply = false;
@@ -167,6 +166,7 @@ it("可选删除只处理明确命名的本库对象，旧插件仍可读写且�
   }
   const storage = new DeletableStorage(),
     { provider } = await plugin(storage, 20);
+  if (!provider.deleteObjects) throw new Error("已实现的删除端口未传到宿主");
   for (const name of names) await provider.putImmutable(name, new Uint8Array([1, 0, 255]));
   await expect(provider.deleteObjects([obsolete, "other-library/data/file.bin"])).rejects.toThrow(
     "越出"
@@ -198,6 +198,22 @@ it("按完整对象路径补拉，排序与续读不混淆不同目录的同名�
   expect((await provider.list(`${root}data/`, after)).names).toEqual(names.slice(1));
   expect(await provider.get(`${root}data/a/item.bin`)).toEqual(new Uint8Array([9]));
   expect(await provider.get(`${root}data/z/item.bin`)).toEqual(new Uint8Array([7]));
+});
+
+it("旧插件的完整目录可被整理端口连续读完", async () => {
+  const storage = new ObjectStorage(),
+    { provider } = await plugin(storage),
+    prefix = root + "resources/chunks/";
+  const paths = Array.from(
+    { length: 513 },
+    (_, index) => prefix + index.toString(16).padStart(64, "0") + ".bin"
+  );
+  storage.listing = [...paths]
+    .reverse()
+    .map(path => ({ path, name: path.slice(prefix.length), size: 1 }));
+  const result: string[] = [];
+  for await (const name of replicaResourceGcNames(provider, prefix, () => {})) result.push(name);
+  expect(result).toEqual(paths);
 });
 
 it("远端重复路径、穿越路径和跨资料库列表不能作为成功补拉", async () => {

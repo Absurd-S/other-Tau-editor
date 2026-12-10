@@ -1,10 +1,13 @@
 import {
   canonicalJson,
   readReplicaAppliedVector,
+  readObject,
   replicaVectorCovers,
   type ReplicationProfile,
   type ReplicaCheckpoint,
 } from "@tau/db-schema/replication";
+import { bytesHash, libraryObjectRoot } from "./objects";
+import { decodeUtf8 } from "./bytes";
 import { readReplicaJoinCheckpoint, type ReplicaJoinOrigin } from "./checkpoint-transfer";
 import type { ReplicaObjectProvider } from "./transport";
 import type { ReplicaBootstrapJoinSource } from "./bootstrap";
@@ -16,43 +19,211 @@ import {
 
 export type ReplicaJoinObjectProvider = Pick<ReplicaObjectProvider, "get"> &
   Partial<Pick<ReplicaObjectProvider, "list">>;
-export async function listReplicaRollupManifests(
+type RollupScope = { source: string; epoch: string; protocolEpoch: number };
+
+export async function readReplicaRollupListPage(
   provider: ReplicaJoinObjectProvider,
-  scope: { source: string; epoch: string; protocolEpoch: number }
-): Promise<readonly string[]> {
+  scope: RollupScope,
+  after?: string
+) {
   if (!Number.isSafeInteger(scope.protocolEpoch) || scope.protocolEpoch < 2 || !provider.list)
     throw new Error("REPLICA_ROLLUP_DISCOVERY_UNAVAILABLE: 滚动资料须提供有界列举，原请求保留");
-  const prefix = `${replicaRollupObjectRoot(scope)}manifests/`,
-    names = new Set<string>(),
+  const prefix = `${replicaRollupObjectRoot(scope)}manifests/`;
+  const page = await provider.list(prefix, after);
+  if (
+    !page ||
+    !Array.isArray(page.names) ||
+    page.names.length > 256 ||
+    (page.next !== undefined &&
+      (typeof page.next !== "string" ||
+        !page.next ||
+        page.next.length > 4096 ||
+        !page.names.length ||
+        page.next === after)) ||
+    page.names.some(
+      name =>
+        typeof name !== "string" ||
+        !name.startsWith(prefix) ||
+        !/^[a-f0-9]{64}\.json$/.test(name.slice(prefix.length))
+    ) ||
+    new Set(page.names).size !== page.names.length
+  )
+    throw new Error("REPLICA_ROLLUP_INVALID: 滚动列举回执无效");
+  return page;
+}
+
+export async function* scanReplicaRollupNames(
+  provider: ReplicaJoinObjectProvider,
+  scope: RollupScope
+): AsyncGenerator<void, readonly string[]> {
+  const names = new Set<string>(),
     cursors = new Set<string>();
   let after: string | undefined;
   do {
-    const page = await provider.list(prefix, after);
-    if (
-      !page ||
-      !Array.isArray(page.names) ||
-      page.names.length > 256 ||
-      (page.next !== undefined && (typeof page.next !== "string" || page.next.length > 4096))
-    )
-      throw new Error("REPLICA_ROLLUP_INVALID: 滚动列举回执无效");
+    const page = await readReplicaRollupListPage(provider, scope, after);
     for (const name of page.names) {
-      if (
-        typeof name !== "string" ||
-        !name.startsWith(prefix) ||
-        !/^[a-f0-9]{64}\.json$/.test(name.slice(prefix.length)) ||
-        names.has(name)
-      )
-        throw new Error("REPLICA_ROLLUP_INVALID: 滚动列举越界或重复");
+      if (names.has(name)) throw new Error("REPLICA_ROLLUP_INVALID: 滚动列举重复");
       names.add(name);
-      if (names.size > 256)
-        throw new Error("REPLICA_ROLLUP_CAPACITY: 滚动清单超过有界预算，原材料保留");
     }
-    after = page.next || undefined;
-    if (after && (!page.names.length || cursors.has(after)))
-      throw new Error("REPLICA_ROLLUP_INVALID: 滚动列举游标未前进");
-    if (after) cursors.add(after);
+    after = page.next;
+    if (after && cursors.has(after)) throw new Error("REPLICA_ROLLUP_INVALID: 滚动列举游标未前进");
+    if (after) {
+      cursors.add(after);
+      yield;
+    }
   } while (after);
   return [...names].sort();
+}
+
+async function finishScan<T>(scan: AsyncGenerator<void, T>): Promise<T> {
+  let next = await scan.next();
+  while (!next.done) next = await scan.next();
+  return next.value;
+}
+
+export function listReplicaRollupManifests(
+  provider: ReplicaJoinObjectProvider,
+  scope: RollupScope
+) {
+  return finishScan(scanReplicaRollupNames(provider, scope));
+}
+
+export interface ReplicaJoinPageCache {
+  read(hash: string, limit: number): Promise<Uint8Array | undefined>;
+  write(hash: string, bytes: Uint8Array): Promise<void>;
+}
+
+/** 临时副本仅复用已核验的内容寻址页；清单、版本公告始终从本次提供方读取。 */
+export function cachedReplicaJoinRead(
+  fetch: (name: string) => Promise<Uint8Array | undefined>,
+  cache: ReplicaJoinPageCache
+) {
+  return async (name: string) => {
+    const page =
+      /\/(checkpoint-parts|rollups\/parts|fields\/(?:chunks|roots|pages))\/([a-f0-9]{64})\.bin$/.exec(
+        name
+      );
+    if (!page) return fetch(name);
+    const hash = page[2]!;
+    const limit =
+      (page[1] === "checkpoint-parts" ? 16 : page[1] === "rollups/parts" ? 128 : 1) * 1024 * 1024;
+    const saved = await cache.read(hash, limit).catch(() => undefined);
+    if (saved && saved.length <= limit && bytesHash(saved) === hash) return saved;
+    const bytes = await fetch(name);
+    if (bytes && bytes.length <= limit && bytesHash(bytes) === hash)
+      await cache.write(hash, bytes).catch(() => undefined);
+    return bytes;
+  };
+}
+
+/** 旧配对仍标识原基线；首次安装还须支持现在已公告的目标结构。 */
+export async function assertReplicaJoinSchema(
+  provider: ReplicaJoinObjectProvider,
+  origin: ReplicaJoinOrigin,
+  currentHash: string,
+  schemaRevision: number,
+  protocolEpoch: number,
+  compatibleReadEpochs: readonly number[] = []
+): Promise<void> {
+  if (!provider.list) throw new Error("REPLICA_ROLLUP_DISCOVERY_UNAVAILABLE");
+  const prefix = `${libraryObjectRoot(origin.sourceId, origin.epoch)}schema/`;
+  const cursors = new Set<string>();
+  const dataScope = origin.dataScope ?? {
+    profile: origin.profileHash,
+    schemaRevision: origin.schemaRevision,
+  };
+  let after: string | undefined;
+  do {
+    const page = await provider.list(prefix, after);
+    if (!Array.isArray(page.names) || page.names.length > 256)
+      throw new Error("REPLICA_JOIN_SCHEMA_INVALID");
+    for (const name of page.names) {
+      if (typeof name !== "string" || !name.startsWith(prefix))
+        throw new Error("REPLICA_JOIN_SCHEMA_INVALID");
+      const path = /^(?:epoch-([1-9][0-9]*)\/)?([1-9][0-9]*)\/([a-f0-9]{64})\.json$/.exec(
+        name.slice(prefix.length)
+      );
+      if (!path) throw new Error("REPLICA_JOIN_SCHEMA_INVALID");
+      const epoch = Number(path[1] ?? 1),
+        revision = Number(path[2]);
+      if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(revision))
+        throw new Error("REPLICA_JOIN_SCHEMA_INVALID");
+      const relevant =
+        epoch === protocolEpoch ||
+        (protocolEpoch === 3 && epoch === 2 && compatibleReadEpochs.includes(2));
+      if (
+        epoch > protocolEpoch ||
+        (relevant &&
+          (revision > schemaRevision || (revision === schemaRevision && path[3] !== currentHash)))
+      )
+        throw new Error("REPLICA_PROFILE_CHANGED: 首次加入需要支持已公告结构的软件版本");
+      if (!relevant) continue;
+      const bytes = await provider.get(name);
+      if (!bytes || bytes.byteLength > 64 * 1024) throw new Error("REPLICA_JOIN_SCHEMA_INVALID");
+      let descriptor: ReturnType<typeof readObject>;
+      try {
+        descriptor = readObject(JSON.parse(decodeUtf8(bytes)));
+      } catch {
+        throw new Error("REPLICA_JOIN_SCHEMA_INVALID");
+      }
+      const scope = readObject(descriptor.dataScope ?? descriptor);
+      if (
+        descriptor.protocol !== 1 ||
+        descriptor.protocolEpoch !== epoch ||
+        descriptor.schemaRevision !== revision ||
+        descriptor.profile !== path[3] ||
+        scope.profile !== dataScope.profile ||
+        scope.schemaRevision !== dataScope.schemaRevision
+      )
+        throw new Error("REPLICA_DATA_SCOPE_CONFLICT: 加入声明与原配对不一致");
+    }
+    after = page.next;
+    if (
+      after !== undefined &&
+      (typeof after !== "string" ||
+        !after ||
+        after.length > 4096 ||
+        !page.names.length ||
+        cursors.has(after))
+    )
+      throw new Error("REPLICA_JOIN_SCHEMA_INVALID");
+    if (after) cursors.add(after);
+  } while (after);
+}
+
+export function replicaJoinRollupEpochs(
+  current: number | undefined,
+  compatible: readonly number[] = []
+): readonly number[] {
+  if (current === undefined || current < 2) return [];
+  return current === 3 && compatible.includes(2) ? [3, 2] : [current];
+}
+
+export async function* scanReadableRollupNames(
+  provider: ReplicaJoinObjectProvider,
+  scope: RollupScope,
+  compatible: readonly number[] = []
+): AsyncGenerator<void, readonly string[]> {
+  const names: string[] = [];
+  for (const protocolEpoch of replicaJoinRollupEpochs(scope.protocolEpoch, compatible))
+    for (const name of yield* scanReplicaRollupNames(provider, { ...scope, protocolEpoch }))
+      names.push(name);
+  return names.sort();
+}
+
+export function readListedReplicaRollup(
+  provider: ReplicaJoinObjectProvider,
+  scope: RollupScope,
+  name: string,
+  compatible: readonly number[] = []
+) {
+  for (const protocolEpoch of replicaJoinRollupEpochs(scope.protocolEpoch, compatible)) {
+    const track = { ...scope, protocolEpoch },
+      prefix = `${replicaRollupObjectRoot(track)}manifests/`;
+    if (name.startsWith(prefix) && /^[a-f0-9]{64}\.json$/.test(name.slice(prefix.length)))
+      return readReplicaRollup(provider, { ...track, id: name.slice(prefix.length, -5) });
+  }
+  throw new Error("REPLICA_ROLLUP_INVALID");
 }
 
 /** 原检查点头固定配对身份；只有覆盖完整可比水位的当前规则滚动材料能替代分页接纳。 */
@@ -61,28 +232,48 @@ export async function readReplicaJoinSource(
   origin: ReplicaJoinOrigin,
   current: ReplicationProfile,
   schemaRevision: number,
-  protocolEpoch?: number
+  protocolEpoch?: number,
+  verifySchema?: () => Promise<void>,
+  compatibleReadEpochs: readonly number[] = []
 ): Promise<ReplicaBootstrapJoinSource> {
   if (protocolEpoch !== undefined && (!Number.isSafeInteger(protocolEpoch) || protocolEpoch < 1))
     throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
-  const baseline = await readReplicaJoinCheckpoint(provider, origin, current, schemaRevision);
+  if (protocolEpoch !== undefined && protocolEpoch >= 2)
+    await (verifySchema
+      ? verifySchema()
+      : assertReplicaJoinSchema(
+          provider,
+          origin,
+          current.hash,
+          schemaRevision,
+          protocolEpoch,
+          compatibleReadEpochs
+        ));
+  const baseline = await readReplicaJoinCheckpoint(
+    provider,
+    origin,
+    current,
+    schemaRevision,
+    protocolEpoch
+  );
   if (protocolEpoch === undefined || protocolEpoch < 2) return baseline;
   const scope = { source: origin.sourceId, epoch: origin.epoch, protocolEpoch };
-  const names = await listReplicaRollupManifests(provider, scope);
+  const names = await finishScan(scanReadableRollupNames(provider, scope, compatibleReadEpochs));
   const selected = await selectReplicaRollup(provider, names, {
     ...scope,
+    compatibleReadEpochs,
     profile: current.hash,
     schemaRevision,
     original: baseline.header,
     profiles: baseline.profileHistory?.map(step => step.profile.hash),
     joining: true,
   });
-  return selected
-    ? { rollup: selected, schemaRevision, profileHistory: baseline.profileHistory }
-    : baseline;
+  if (selected)
+    return { rollup: selected, schemaRevision, profileHistory: baseline.profileHistory };
+  return baseline;
 }
 
-export async function selectReplicaRollup(
+export async function* scanReplicaRollups(
   provider: ReplicaJoinObjectProvider,
   names: readonly string[],
   scope: {
@@ -93,17 +284,18 @@ export async function selectReplicaRollup(
     schemaRevision: number;
     original: ReplicaCheckpoint;
     profiles?: readonly string[];
+    compatibleReadEpochs?: readonly number[];
     joining?: boolean;
+    onFork?(covered: Readonly<Record<string, string>>, manifests: readonly string[]): void;
   }
-): Promise<VerifiedReplicaRollup | undefined> {
+): AsyncGenerator<void, VerifiedReplicaRollup | undefined> {
   let selected: VerifiedReplicaRollup | undefined;
   let eligible = false;
   let required: Readonly<Record<string, string>> = {};
+  const witnesses = new Map<string, string>();
   for (const name of names) {
-    const rollup = await readReplicaRollup(provider, {
-      ...scope,
-      id: name.slice(name.lastIndexOf("/") + 1, -5),
-    });
+    yield;
+    const rollup = await readListedReplicaRollup(provider, scope, name, scope.compatibleReadEpochs);
     const manifest = rollup.manifest;
     if (canonicalJson(manifest.original) !== canonicalJson(scope.original))
       throw new Error("REPLICA_ROLLUP_INVALID: 滚动原基线与配对不符");
@@ -117,19 +309,32 @@ export async function selectReplicaRollup(
       manifest.current.profile !== scope.profile
     )
       throw new Error("REPLICA_PROFILE_CHANGED: 当前结构版本的滚动规则与本机不符");
-    if (scope.joining && manifest.current.profile !== scope.profile) continue;
-    if (scope.profiles && canonicalJson(scope.profiles) !== canonicalJson(manifest.profiles))
+    const restorable = !scope.joining || manifest.current.profile === scope.profile;
+    if (
+      restorable &&
+      scope.profiles &&
+      canonicalJson(scope.profiles) !== canonicalJson(manifest.profiles)
+    )
       throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 滚动规则路径与配对见证不符");
-    eligible = true;
+    eligible ||= restorable;
     const union: Record<string, string> = { ...required };
     for (const [actor, sequence] of Object.entries(manifest.covered))
-      if (BigInt(sequence) > BigInt(union[actor] ?? "0")) union[actor] = sequence;
+      if (BigInt(sequence) > BigInt(union[actor] ?? "0")) {
+        union[actor] = sequence;
+        if (scope.onFork) witnesses.set(actor, name);
+      }
     required = readReplicaAppliedVector(union);
-    if (replicaVectorCovers(manifest.covered, required)) selected = rollup;
+    if (restorable && replicaVectorCovers(manifest.covered, required)) selected = rollup;
     else if (selected && !replicaVectorCovers(selected.manifest.covered, required))
       selected = undefined;
   }
-  if (eligible && !selected && scope.joining)
-    throw new Error("REPLICA_ROLLUP_WAITING: 并发滚动水位尚待合并，原请求保留");
+  if (eligible && !selected) {
+    if (scope.joining) throw new Error("REPLICA_ROLLUP_WAITING: 并发滚动水位尚待合并，原请求保留");
+    scope.onFork?.(required, [...new Set(witnesses.values())]);
+  }
   return selected;
+}
+
+export async function selectReplicaRollup(...args: Parameters<typeof scanReplicaRollups>) {
+  return finishScan(scanReplicaRollups(...args));
 }

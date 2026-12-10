@@ -994,6 +994,7 @@ fn native_resource_ports() {
                 "resolve" => ResourceAction::Resolve,
                 "read" => ResourceAction::ReadChunk,
                 "install" => ResourceAction::InstallChunk,
+                "quarantineChunk" => ResourceAction::QuarantineChunk,
                 "evictCache" => ResourceAction::EvictCache,
                 "readSyncInput" => ResourceAction::ReadSyncInput,
                 _ => return Err("unknown resource fixture action".into()),
@@ -1035,7 +1036,7 @@ fn native_resource_ports() {
                     )?
                     .map(|b| json!(STANDARD.encode(b)))
                     .unwrap_or(serde_json::Value::Null)),
-                    ResourceAction::InstallChunk => {
+                    ResourceAction::InstallChunk | ResourceAction::QuarantineChunk => {
                         let bytes = STANDARD
                             .decode(
                                 request
@@ -1048,7 +1049,13 @@ fn native_resource_ports() {
                             .chunks
                             .get(request.chunk.ok_or("fixture chunk missing")?)
                             .ok_or("chunk missing")?;
-                        install_chunk(&root, chunk, &bytes, &check)?;
+                        persist_chunk(
+                            &root,
+                            chunk,
+                            &bytes,
+                            matches!(request.action, ResourceAction::QuarantineChunk),
+                            &check,
+                        )?;
                         Ok(json!(true))
                     }
                     _ => Err("unknown resource fixture action".into()),

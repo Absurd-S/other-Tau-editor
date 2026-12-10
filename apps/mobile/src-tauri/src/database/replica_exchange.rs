@@ -162,6 +162,40 @@ pub(crate) fn validate_state(db: &Connection, scope: &CaptureScope) -> Result<()
     Ok(())
 }
 
+pub(super) fn commit_stream(
+    db: &Connection,
+    scope: &CaptureScope,
+    expected: &str,
+    changes: &mut replica_native::ChangesetSource<'_>,
+    sequences: &BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
+    let allowed = &scope.configuration.tables;
+    let mut fields = super::replica_field_objects::Install::default();
+    changes.visit(|row| {
+        if !allowed.iter().any(|n| n == row.table()) && !METADATA.contains(&row.table()) {
+            return Err("REPLICA_INSTALL_INVALID: 安装超出已核验物理范围".into());
+        }
+        fields.inspect(&row)
+    })?;
+    let counters = replica_commit::allocator_counters(sequences, allowed)?;
+    let mut observed = allowed.clone();
+    observed.extend(METADATA.iter().map(|n| n.to_string()));
+    replica_commit::commit_stream_checked(
+        db,
+        expected,
+        changes,
+        &counters,
+        &observed,
+        || {
+            validate_state(db, scope)?;
+            fields.prepare(db, &scope.configuration)
+        },
+        || {
+            fields.verify(db)?;
+            validate_state(db, scope)
+        },
+    )
+}
 fn query(db: &Connection, sql: &str) -> Result<Value, String> {
     if sql.is_empty() || sql.len() > 64 * 1024 || sql.contains('\0') {
         return Err("REPLICA_QUERY_INVALID: 查询超过预算".into());
@@ -228,7 +262,9 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
         }
         let allowed = &input.scope.configuration.tables;
         let mut tables = Vec::new();
+        let mut fields = super::replica_field_objects::Install::default();
         for row in replica_native::inspect(&bytes)? {
+            fields.inspect(&row)?;
             if !allowed.iter().any(|name| name == row.table()) && !METADATA.contains(&row.table()) {
                 return Err("REPLICA_INSTALL_INVALID: 安装超出已核验物理范围".into());
             }
@@ -240,10 +276,21 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
         validate_state(db, &input.scope)?;
         let mut observed = allowed.clone();
         observed.extend(METADATA.iter().map(|name| name.to_string()));
-        let committed =
-            replica_commit::commit_observed(db, expected, &bytes, &counters, &observed, || {
+        let committed = replica_commit::commit_observed_checked(
+            db,
+            expected,
+            &bytes,
+            &counters,
+            &observed,
+            || {
+                validate_state(db, &input.scope)?;
+                fields.prepare(db, &input.scope.configuration)
+            },
+            || {
+                fields.verify(db)?;
                 validate_state(db, &input.scope)
-            })?;
+            },
+        )?;
         if committed.is_none() {
             tables.clear();
         }

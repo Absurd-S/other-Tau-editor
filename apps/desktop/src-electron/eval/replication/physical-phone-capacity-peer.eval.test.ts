@@ -17,7 +17,10 @@ import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { decodeReplicaPeerRecord } from "@tau/db-schema/replication";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import {
+  mainReplicaProtocolOptions,
+  mainReplicaStoreOptions,
+} from "@tau/database-replication/main/storage";
 import {
   describeMainReplicaSchemaHistory,
   recoverMainReplicaProfilePath,
@@ -307,6 +310,7 @@ it.runIf(!!process.env.TAU_PHYSICAL_FULL_PEER)(
         coldPuts: 0,
         providerInputHash,
         schemaRevision: SCHEMA_REVISION,
+        protocolEpoch: mainReplicaProtocolOptions().protocolEpoch,
         livePhoneProviderWritten: false,
         providerConsistentCopy: true,
         physicalPhoneSnapshot: true,

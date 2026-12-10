@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { isMissingFile, LibraryStorageError } from "./error";
+import { isMissingFile, libraryFileDiagnosticCode, LibraryStorageError } from "./error";
 
 export function normalizeLibraryName(value: string): string {
   if (typeof value !== "string") throw new LibraryStorageError("invalid-name", "请输入数据库名称");
@@ -111,8 +111,10 @@ export async function writeJsonAtomically(
     await fs.rename(temporary, filename);
     if (options.durable) await syncLibraryDirectory(path.dirname(filename));
   } finally {
-    await fs
-      .rm(temporary, { force: true })
-      .catch(error => console.warn("[LibraryStorage] 登记临时文件清理失败", error));
+    await fs.rm(temporary, { force: true }).catch(error =>
+      console.warn("[LibraryStorage] 登记临时文件清理失败", {
+        code: libraryFileDiagnosticCode(error),
+      })
+    );
   }
 }

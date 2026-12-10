@@ -266,6 +266,11 @@ class WasmDatabase {
     this.idleStatements.delete(sql);
     return statement ?? this.handle.prepare(sql);
   }
+  statementError(error: unknown) {
+    if (error instanceof this.sqlite.SQLite3Error)
+      return Object.assign(error, { code: this.capi.sqlite3_js_rc_str(error.resultCode) });
+    return error;
+  }
   releaseStatement(sql: string, statement: PreparedStatement): void {
     if (!statement.pointer) return;
     try {
@@ -633,7 +638,7 @@ class WasmDatabase {
       this.streaming = false;
     }
   }
-  private apply(bytes: Uint8Array, captured: boolean): { status: number } {
+  private apply(bytes: Uint8Array, captured: boolean, inverse = false): { status: number } {
     if (!this.inTransaction) throw new Error("WASM应用变化要求外层事务");
     const state = this.wasm.alloc(4);
     try {
@@ -661,7 +666,7 @@ class WasmDatabase {
             0,
             0,
             0,
-            0x0008
+            0x0008 | (inverse ? 0x0002 : 0)
           ),
         }));
       } finally {
@@ -757,7 +762,9 @@ class WasmDatabase {
         break;
       case "apply":
       case "applyCaptured":
-        if (input instanceof Uint8Array) return this.apply(input, name === "applyCaptured");
+      case "applyInverseCaptured":
+        if (input instanceof Uint8Array)
+          return this.apply(input, name !== "apply", name === "applyInverseCaptured");
         break;
       case "diff":
       case "writeDifference": {
@@ -930,7 +937,7 @@ class WasmStatement {
       return statement;
     } catch (error) {
       statement.finalize();
-      throw error;
+      throw this.database.statementError(error);
     }
   }
   *iterate(...args: unknown[]): Generator<unknown> {
@@ -950,7 +957,7 @@ class WasmStatement {
       }
     } catch (error) {
       statement.finalize();
-      throw error;
+      throw this.database.statementError(error);
     } finally {
       this.database.releaseStatement(this.sql, statement);
     }
@@ -980,7 +987,7 @@ class WasmStatement {
       };
     } catch (error) {
       statement.finalize();
-      throw error;
+      throw this.database.statementError(error);
     } finally {
       this.database.releaseStatement(this.sql, statement);
     }

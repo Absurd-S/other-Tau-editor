@@ -1,7 +1,7 @@
 import { canonicalJson, replicaVectorCovers } from "@tau/db-schema/replication";
 import { encodeUtf8 } from "./bytes";
 import { randomUUID } from "./crypto";
-import { libraryObjectRoot } from "./objects";
+import { bytesHash, libraryObjectRoot } from "./objects";
 import { readReplicaDeletedObjects } from "./object-deletion";
 import {
   loadReplicaResourceLifecycle,
@@ -46,6 +46,7 @@ export interface ReplicaResourceGcPorts {
   local(): Iterable<ReplicaLocalResourceGcPlan> | AsyncIterable<ReplicaLocalResourceGcPlan>;
   probe(bytes: Uint8Array): Promise<ReplicaResourceGcProbeInspection>;
   participate(request: ReplicaResourceGcRequest): Promise<ReplicaResourceGcParticipation>;
+  quarantineBytes(mark: VerifiedReplicaResourceGcMark, check: () => void): Promise<void>;
   prepareRelease(inspection: ReplicaResourceGcInspection, check: () => void): Promise<boolean>;
   candidates?(
     names: readonly string[],
@@ -211,7 +212,7 @@ export class ReplicaResourceGcChannel {
       ...header,
       kind: "probe",
       scope: inventory.scope,
-      nonce: randomUUID(),
+      nonce: "q1-" + randomUUID(),
       issuer: this.ports.actor,
       mode,
       horizon: membership.horizon,
@@ -255,7 +256,20 @@ export class ReplicaResourceGcChannel {
       this.report(probe, "dry-run");
       return;
     }
+    if (!marked && value.mode === "execute" && !value.nonce.startsWith("q1-")) {
+      await this.abort(probe.id, "changed", context.check);
+      return;
+    }
     if (marked) return;
+    if (
+      value.mode === "execute" &&
+      value.issuer === this.ports.actor &&
+      !this.provider.deleteObjects
+    ) {
+      await this.abort(probe.id, "changed", context.check);
+      this.report(probe, "aborted");
+      return;
+    }
     if (!value.actors.includes(this.ports.actor)) return;
     if (!(await this.member(context, value))) {
       await this.abort(probe.id, "membership", context.check);
@@ -457,6 +471,15 @@ export class ReplicaResourceGcChannel {
       return;
     }
     if (phase === "released") return;
+    if (
+      !value.nonce.startsWith("q1-") ||
+      (value.issuer === this.ports.actor && !this.provider.deleteObjects)
+    ) {
+      await this.abort(probe.id, "changed", context.check);
+      await this.release(context, bytes);
+      this.report(probe, "aborted");
+      return;
+    }
     if (!(await this.member(context, value))) {
       await this.abort(probe.id, "membership", context.check);
       return;
@@ -496,14 +519,36 @@ export class ReplicaResourceGcChannel {
       await this.abort(probe.id, "changed", context.check);
       return;
     }
-    if (
-      !confirmations.some(
-        record =>
-          record.value.kind === "reply" &&
-          record.value.phase === "confirm" &&
-          record.value.actor === this.ports.actor
-      )
-    )
+    // 已耐久隔离的确认单独绑定轮次，旧客户端的空根回执不能授权删除。
+    const confirmationRoots = new Map(
+      mark.participants.map(({ actor, roots }) => [
+        actor,
+        bytesHash(encodeUtf8(canonicalJson(["local-quarantine-v1", round.id, actor, roots]))),
+      ])
+    );
+    const ownConfirmation = confirmations.find(
+      ({ value }) =>
+        value.kind === "reply" && value.phase === "confirm" && value.actor === this.ports.actor
+    );
+    if (!ownConfirmation) {
+      try {
+        await this.ports.quarantineBytes(verified, context.check);
+      } catch (error) {
+        context.check();
+        await this.abort(probe.id, "changed", context.check);
+        throw error;
+      }
+      context.check();
+      const fresh = await this.ports.participate({ action: "inspect", plan: bytes });
+      if (
+        !fresh.valid ||
+        !fresh.inspection.ready ||
+        !fresh.inspection.initial ||
+        fresh.inspection.phase !== "held"
+      ) {
+        await this.abort(probe.id, "changed", context.check);
+        return;
+      }
       confirmations.push(
         await publishReplicaResourceGcControl(
           this.provider,
@@ -514,19 +559,27 @@ export class ReplicaResourceGcChannel {
             phase: "confirm",
             subject: round.id,
             actor: this.ports.actor,
-            roots: inspected.inspection.roots,
+            roots: confirmationRoots.get(this.ports.actor)!,
             ready: true,
-            position: inspected.inspection.position,
+            position: fresh.inspection.position,
           },
           context.check
         )
       );
+    }
+    const receipts = replicaResourceGcReplies(confirmations, "confirm", actors, value.horizon);
     if (
-      value.issuer !== this.ports.actor ||
-      !replicaResourceGcReplies(confirmations, "confirm", actors, value.horizon) ||
-      !this.provider.deleteObjects
-    )
+      confirmations.some(
+        ({ value }) =>
+          value.kind === "reply" &&
+          value.phase === "confirm" &&
+          value.roots !== confirmationRoots.get(value.actor)
+      )
+    ) {
+      await this.abort(probe.id, "changed", context.check);
       return;
+    }
+    if (value.issuer !== this.ports.actor || !receipts || !this.provider.deleteObjects) return;
     const terminal = await readReplicaResourceGcControls(
       this.provider,
       this.ports.scope,
@@ -549,14 +602,24 @@ export class ReplicaResourceGcChannel {
     if (
       this.aborted(fresh) ||
       this.aborted(confirmed) ||
-      !replicaResourceGcReplies(confirmed, "confirm", actors, value.horizon)
+      !replicaResourceGcReplies(confirmed, "confirm", actors, value.horizon)?.every(
+        receipt => receipt.value.roots === confirmationRoots.get(receipt.value.actor)
+      )
     )
       return;
     const final = await this.ports.participate({ action: "inspect", plan: bytes });
     context.check();
     if (!final.valid || final.inspection.phase !== "held" || !final.inspection.ready) return;
     const names = mark.objects.map(object => object.name);
-    readReplicaDeletedObjects(await this.provider.deleteObjects(names), names);
+    try {
+      readReplicaDeletedObjects(await this.provider.deleteObjects(names), names);
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "REPLICA_DELETE_UNSUPPORTED") throw error;
+      await this.abort(probe.id, "changed", context.check);
+      await this.release(context, bytes);
+      this.report(probe, "aborted");
+      return;
+    }
     context.check();
     for (const name of names) {
       if (await this.provider.get(name)) return;

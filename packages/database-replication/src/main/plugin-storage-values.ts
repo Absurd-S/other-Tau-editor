@@ -195,6 +195,7 @@ export function readPluginStorageValues(
     );
     const decoder = new TextDecoder(String(db.pragma("encoding", { simple: true })).toLowerCase(), {
       fatal: true,
+      ignoreBOM: true,
     });
     const result: PluginStoredValue[] = [];
     for (const location of locations) {

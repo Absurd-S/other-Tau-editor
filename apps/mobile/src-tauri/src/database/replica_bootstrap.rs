@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const BASELINE_METADATA: &[&str] = &[
+    "replica_field_objects",
     "replica_state",
     "replica_identity",
     "replica_rows",
@@ -91,6 +92,17 @@ pub(crate) fn uninitialized(
         "replica_capture_batches",
         "replica_capture_parts",
     ]) {
+        if name == "replica_field_objects"
+            && !db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
+                    [name],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?
+        {
+            continue;
+        }
         let occupied: bool = db
             .query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM \"{name}\")"),
@@ -368,7 +380,9 @@ fn commit_changes(
         capture::validate(db, configuration).map_err(|e| e.to_string())?;
     }
     let mut count = 0u64;
+    let mut fields = super::replica_field_objects::Install::default();
     let mut validate = |row: replica_native::RowChange| {
+        fields.inspect(&row)?;
         count += 1;
         let outside = {
             if row.table() == "schema_meta" {
@@ -461,6 +475,7 @@ fn commit_changes(
         Ok(())
     };
     let validate_commit = || {
+        fields.verify(db)?;
         capture::validate(db, configuration).map_err(|e| e.to_string())?;
         let valid: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)",

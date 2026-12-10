@@ -29,7 +29,7 @@ fn flag(value: &Value) -> Result<bool, String> {
     value.as_bool().ok_or_else(|| DAMAGED.into())
 }
 
-fn json_bytes(value: &Value) -> Result<u64, String> {
+pub(super) fn json_bytes(value: &Value) -> Result<u64, String> {
     fn quoted(value: &str) -> u64 {
         2 + value
             .as_bytes()
@@ -233,6 +233,22 @@ impl<T: Output> Encoded<T> {
     }
 }
 
+pub(super) fn validate_field(value: &Value) -> Result<(), String> {
+    Encoded::<Option<Sha256>>::default().field(value)
+}
+
+pub(super) fn decode_logical_row(
+    bytes: &[u8],
+    reference: [&str; 3],
+    dictionary: &[u8],
+) -> Result<Value, String> {
+    if bytes.starts_with(&[0x54, 0x52]) {
+        stored::decode(bytes, reference, dictionary)
+    } else {
+        serde_json::from_slice(bytes).map_err(|_| DAMAGED.into())
+    }
+}
+
 pub(super) fn decode_sql_key(bytes: &[u8]) -> Result<Value, String> {
     stored::key(bytes)
 }
@@ -268,10 +284,8 @@ pub(crate) fn preserves_row(
     let new_witness = stored::witness(new)?;
     let row: Value = if old_witness.is_some() {
         stored::decode(new, reference, dictionary)?
-    } else if old.starts_with(&[0x54, 0x52]) {
-        stored::decode(old, reference, dictionary)?
     } else {
-        serde_json::from_slice(old).map_err(|_| DAMAGED)?
+        decode_logical_row(old, reference, dictionary)?
     };
     object(
         &row,

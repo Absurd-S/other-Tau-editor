@@ -142,12 +142,13 @@ export class ReplicaUnknownState {
     this.history.registerSchema(profile);
   }
 
-  retain(event: ReplicaEvent): void {
+  retain(event: ReplicaEvent, original?: Uint8Array): void {
+    let packet: { mutations: readonly { fields?: Record<string, unknown> }[] } | undefined;
     let rows: ReplicaRows | undefined;
     const insert = this.db.prepare(
       "INSERT OR IGNORE INTO replica_unknown_state(table_name,global_key,birth,field_id,event_id,profile_hash,payload) VALUES(?,?,?,?,?,?,?)"
     );
-    for (const mutation of event.mutations) {
+    for (const [index, mutation] of event.mutations.entries()) {
       const table = this.current.tables.find(table => table.name === mutation.row.table);
       const entries = !table
         ? [["*", mutation] as const]
@@ -158,7 +159,10 @@ export class ReplicaUnknownState {
             );
       if (entries.length)
         (rows ??= new ReplicaRows(this.db, this.current)).retainFullSnapshot(mutation.row);
-      for (const [field, value] of entries)
+      for (const [field, value] of entries) {
+        // 未知字段归档引用和原帧相同的已核验字节，升级后从原事件重放。
+        if (original) packet ??= JSON.parse(decodeUtf8(original));
+        const raw = packet?.mutations[index];
         insert.run(
           mutation.row.table,
           mutation.row.key,
@@ -166,8 +170,9 @@ export class ReplicaUnknownState {
           field,
           event.id,
           event.profile,
-          Buffer.from(canonicalJson(value))
+          Buffer.from(canonicalJson(raw ? (field === "*" ? raw : raw.fields?.[field]) : value))
         );
+      }
     }
   }
 

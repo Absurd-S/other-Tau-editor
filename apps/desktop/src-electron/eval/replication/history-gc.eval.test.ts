@@ -10,6 +10,8 @@ import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import {
   observeReplicaHistoryGc,
   planReplicaHistoryGc,
+  replicaHistoryPayloadDependencies,
+  type ReplicaHistoryGcObservation,
 } from "@tau/database-replication/main/history-gc";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
@@ -206,3 +208,34 @@ for (const backend of ["node", "wasm"] as const)
       for (const store of stores) store.close();
     }
   });
+
+it("间接撤销目标及其差异前态在检查点之外仍可恢复", () => {
+  const rows = new Map<string, ReplicaHistoryGcObservation["versions"][number]>();
+  for (const [id, previous, target, checkpoint] of [
+    ["base", null, null, true],
+    ["target", "base", null, true],
+    ["undo", "base", "target", true],
+    ["head", "undo", null, false],
+  ] as const)
+    rows.set(id, {
+      id,
+      previous,
+      target,
+      checkpoint,
+      document: "d",
+      marked: id !== "head",
+      retired: false,
+      metadata: "{}",
+      physicalBytes: 1,
+      payload: "present",
+    });
+  expect(replicaHistoryPayloadDependencies(rows, []).needed).toEqual(new Set(rows.keys()));
+  rows.set("target", { ...rows.get("target")!, payload: null });
+  expect(replicaHistoryPayloadDependencies(rows, []).blockers.has("required-payload-missing")).toBe(
+    true
+  );
+  rows.set("target", { ...rows.get("target")!, target: "undo" });
+  expect(replicaHistoryPayloadDependencies(rows, []).blockers.has("invalid-history-chain")).toBe(
+    true
+  );
+});

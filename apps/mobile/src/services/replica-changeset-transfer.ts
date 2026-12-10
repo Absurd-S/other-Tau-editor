@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "@tau/database-replication/crypto";
-import type { ReplicaChangesetSpool } from "@tau/database-replication/changeset";
+import type { ReplicaDeltaSpool, ReplicaChangesetSpool } from "@tau/database-replication/changeset";
 import type { ReplicaBootstrapCommit } from "@tau/database-replication/bootstrap";
 import type { ReplicaChangesetSource } from "@tau/database-replication/changeset";
 import { Buffer } from "@tau/database-replication/bytes";
@@ -17,12 +17,14 @@ interface SyncFile {
 }
 
 /** SQLite回调保持同步，只在打开与回收私有OPFS文件时跨异步边界。 */
-export async function createMobileChangesetSpools(scope: MobileCaptureScope) {
+export async function createMobileChangesetSpools(scope: MobileCaptureScope, isolated = false) {
   if (typeof document !== "undefined")
     throw new Error("REPLICA_WORKER_REQUIRED: 变化流要求专用工作线程");
   const root = await navigator.storage.getDirectory();
   const name = replicaChangesDirectory(scope);
-  const directory = await root.getDirectoryHandle(name, { create: true });
+  const base = await root.getDirectoryHandle(name, { create: true });
+  const owner = isolated ? randomUUID() : undefined;
+  const directory = owner ? await base.getDirectoryHandle(owner, { create: true }) : base;
   const handles = new Set<SyncFile>();
   let closed = false;
   return {
@@ -97,8 +99,68 @@ export async function createMobileChangesetSpools(scope: MobileCaptureScope) {
       closed = true;
       for (const handle of handles) handle.close();
       handles.clear();
-      await root.removeEntry(name, { recursive: true });
+      if (owner) await base.removeEntry(owner, { recursive: true });
+      else await root.removeEntry(name, { recursive: true });
     },
+  };
+}
+
+export async function createMobileDeltaSpool(
+  scope: MobileCaptureScope
+): Promise<ReplicaDeltaSpool> {
+  const group = await createMobileChangesetSpools(scope, true);
+  try {
+    return { spool: await group.create(), release: group.close };
+  } catch (error) {
+    await group.close();
+    throw error;
+  }
+}
+
+export async function openMobileJoinPages(scope: MobileCaptureScope) {
+  const root = await navigator.storage.getDirectory();
+  const generation = createHash("sha256")
+    .update(
+      JSON.stringify([
+        scope.database,
+        scope.configuration.generation,
+        scope.configuration.sourceId,
+        scope.configuration.epoch,
+      ])
+    )
+    .digest("hex");
+  const name = `tau-replica-join-pages-${generation}`;
+  const directory = await root.getDirectoryHandle(name, { create: true });
+  return {
+    async read(hash: string, limit: number) {
+      const file = await (await directory.getFileHandle(hash)).getFile();
+      if (file.size > limit) return;
+      return new Uint8Array(await file.arrayBuffer());
+    },
+    async write(hash: string, bytes: Uint8Array) {
+      const file = await directory.getFileHandle(hash, { create: true });
+      const handle = await (
+        file as FileSystemFileHandle & {
+          createSyncAccessHandle(): Promise<SyncFile & { truncate(size: number): void }>;
+        }
+      ).createSyncAccessHandle();
+      let complete = false;
+      try {
+        handle.truncate(0);
+        if (handle.write(bytes, { at: 0 }) !== bytes.length)
+          throw new Error("REPLICA_JOIN_CACHE_INCOMPLETE");
+        handle.flush();
+        complete = true;
+      } finally {
+        try {
+          // 配额不足可在抛错前写入前缀，仍持有独占句柄时收回空间。
+          if (!complete) handle.truncate(0);
+        } finally {
+          handle.close();
+        }
+      }
+    },
+    clear: () => root.removeEntry(name, { recursive: true }),
   };
 }
 
@@ -116,6 +178,12 @@ export async function commitMobileBootstrapChanges(
 }
 
 export type MobileChangesetTarget =
+  | {
+      kind: "capture";
+      witness?: string;
+      receipts: readonly import("@tau/database-replication/captured-source").CapturedSourceReceipt[];
+    }
+  | { kind: "receive"; sequences: Readonly<Record<string, string>> }
   | ({ kind: "bootstrap" } & Pick<
       ReplicaBootstrapCommit,
       "join" | "preparation" | "metadataStorage"

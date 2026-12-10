@@ -252,7 +252,9 @@ export class ReplicaConstraintPlanner {
           activeTable =
             typeof foreignKeys[0]?.table === "string" ? foreignKeys[0].table : undefined;
           activeRow = undefined;
-          throw new Error("FOREIGN KEY constraint failed");
+          throw Object.assign(new Error("FOREIGN KEY constraint failed"), {
+            code: diagnosticReason,
+          });
         }
         validateImplicitReferences(database, this.profile, tables, scope?.rows);
         blobs.validateOwners(changedBlobs, (table, key) =>

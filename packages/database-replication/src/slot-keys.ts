@@ -27,6 +27,9 @@ export function validateReplicaSlotKeys(
         )
         .get()
     )
-      throw new Error(`复制逻辑槽位重复，原资料保留: ${table.name}`);
+      throw Object.assign(new Error(`复制逻辑槽位重复，原资料保留: ${table.name}`), {
+        code: "declared-unique-constraint",
+        table: table.name,
+      });
   }
 }
