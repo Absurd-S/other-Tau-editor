@@ -1,5 +1,10 @@
 import { copyJson, type StorageAdapter, type StorageScope } from "@tau/plugins/host";
-import { deletePluginKv, getPluginKv, setPluginKv } from "@/commands/plugin-kv";
+import {
+  compareAndDeletePluginKv,
+  deletePluginKv,
+  getPluginKv,
+  setPluginKv,
+} from "@/commands/plugin-kv";
 import { bindDatabaseCommands } from "@/services/command-context";
 
 const KEY_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
@@ -19,7 +24,10 @@ function assertKey(key: string) {
  */
 export function createDatabaseStorage(databaseName: string): StorageAdapter {
   const bound = (signal: AbortSignal) =>
-    bindDatabaseCommands({ getPluginKv, setPluginKv, deletePluginKv }, { databaseName, signal });
+    bindDatabaseCommands(
+      { getPluginKv, setPluginKv, deletePluginKv, compareAndDeletePluginKv },
+      { databaseName, signal }
+    );
   return {
     async get(scope, key) {
       assertStorageActive(scope);
@@ -32,6 +40,16 @@ export function createDatabaseStorage(databaseName: string): StorageAdapter {
       assertKey(key);
       const snapshot = JSON.stringify(copyJson(value));
       await bound(scope.signal).setPluginKv(databaseName, scope.pluginId, key, snapshot);
+    },
+    async compareAndDelete(scope, key, expected) {
+      assertStorageActive(scope);
+      assertKey(key);
+      return bound(scope.signal).compareAndDeletePluginKv(
+        databaseName,
+        scope.pluginId,
+        key,
+        JSON.stringify(copyJson(expected))
+      );
     },
     async delete(scope, key) {
       assertStorageActive(scope);

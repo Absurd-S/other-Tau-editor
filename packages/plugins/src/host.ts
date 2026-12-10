@@ -3336,11 +3336,27 @@ export class PluginHost {
 
   private buildStorageContext(deps: ContextDeps): PluginContext["storage"] {
     const { entry, activation, scope } = deps;
+    const compareAndDelete = this.options.storage.compareAndDelete;
     const prepareStorage = (key: string) => {
       this.assertActive(entry, activation);
       assertLocalId(key);
     };
     return Object.freeze({
+      ...(compareAndDelete
+        ? {
+            compareAndDelete: async (key: string, expected: JsonValue) => {
+              prepareStorage(key);
+              const removed = await compareAndDelete.call(
+                this.options.storage,
+                scope,
+                key,
+                copyJson(expected)
+              );
+              this.assertActive(entry, activation);
+              return removed;
+            },
+          }
+        : {}),
       get: async (key: string) => {
         prepareStorage(key);
         const value = await this.options.storage.get(scope, key);

@@ -9,6 +9,15 @@ vi.mock("@/commands/plugin-kv", () => ({
     mocks.values.get(`${pluginId}/${key}`) ?? null,
   setPluginKv: async (_db: string, pluginId: string, key: string, value: string) =>
     void mocks.values.set(`${pluginId}/${key}`, value),
+  compareAndDeletePluginKv: async (
+    _db: string,
+    pluginId: string,
+    key: string,
+    expected: string
+  ) => {
+    if (mocks.values.get(`${pluginId}/${key}`) !== expected) return false;
+    return mocks.values.delete(`${pluginId}/${key}`);
+  },
   deletePluginKv: async (_db: string, pluginId: string, key: string) =>
     void mocks.values.delete(`${pluginId}/${key}`),
 }));

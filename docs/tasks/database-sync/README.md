@@ -1,6 +1,6 @@
 # Tau 通用数据库增量同步
 
-状态：六阶段工程均已收口，表级pending为0。上线前权威沉淀和串行总检已完成，本轮提交后停止等待用户桌面／手机实际体验；`mainReplicationReleaseReady=false`，任务目录保留，不合入master、不推送、不部署。
+状态：六阶段工程均已收口，表级pending为0。当前用户追加[业务插件适配](plugin-adaptation.md)：核查36个插件，补齐插件侧声明／旧值／本机凭据／远端刷新与SDK候选；上线总门禁继续关闭。上线前权威沉淀和串行总检已完成，本轮提交后停止等待用户桌面／手机实际体验；`mainReplicationReleaseReady=false`，任务目录保留，不合入master、不推送、不部署。
 
 最终同口径指标、六阶段结果、已知缺口与用户操作见[工程收口与人工验收](final-acceptance.md)。详细证据见[b2-results](b2-results.md)，唯一执行台账见[pending-plan](pending-plan.md)。本页后续分批记录保留当时边界，不代表当前仍从零未接。
 

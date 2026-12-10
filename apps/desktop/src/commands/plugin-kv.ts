@@ -21,6 +21,14 @@ export const deletePluginKv = (
   key: string
 ): Promise<void> => invoke("plugin-kv:delete", { databaseName, pluginId, key });
 
+export const compareAndDeletePluginKv = (
+  databaseName: string,
+  pluginId: string,
+  key: string,
+  expected: string
+): Promise<boolean> =>
+  invoke("plugin-kv:compare-and-delete", { databaseName, pluginId, key, expected });
+
 export const clearPluginKv = (databaseName: string, pluginId: string): Promise<number> =>
   invoke("plugin-kv:clear", { databaseName, pluginId });
 

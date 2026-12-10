@@ -86,6 +86,35 @@ pub(super) fn write_value(
     Ok(())
 }
 
+pub(super) fn compare_and_delete(
+    conn: &super::main_connection::MainConnection,
+    plugin_id: &str,
+    key: &str,
+    expected: &str,
+) -> Result<bool, String> {
+    if expected.len() > 1024 * 1024 {
+        return Err("PLUGIN_STORAGE_LIMIT: 单值不能超过 1 MiB".into());
+    }
+    conn.execute(
+        "DELETE FROM plugin_kv WHERE plugin_id=?1 AND key=?2 AND value=?3",
+        params![plugin_id, key, expected],
+    )
+    .map(|count| count == 1)
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn plugin_kv_compare_and_delete(
+    app: AppHandle,
+    database: String,
+    plugin_id: String,
+    key: String,
+    expected: String,
+) -> Result<bool, String> {
+    validate(&[&plugin_id, &key])?;
+    compare_and_delete(&connection(&app, &database)?, &plugin_id, &key, &expected)
+}
+
 #[tauri::command]
 pub fn plugin_kv_clear(
     app: AppHandle,
@@ -166,6 +195,19 @@ mod tests {
             "SELECT (SELECT COUNT(*) FROM plugin_kv WHERE plugin_id=?1),(SELECT COUNT(*) FROM plugin_ref_grants WHERE plugin_id=?1)",
             [plugin], |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap()
+    }
+
+    #[test]
+    fn conditional_delete_preserves_replacements_and_rolls_back_with_the_transaction() {
+        let conn = super::super::main_connection::MainConnection::new(database());
+        assert!(!compare_and_delete(&conn, "alpha", "settings", "null").unwrap());
+        conn.execute_batch("BEGIN").unwrap();
+        assert!(compare_and_delete(&conn, "alpha", "settings", "{}").unwrap());
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(counts(&conn, "alpha").0, 1);
+        assert!(compare_and_delete(&conn, "alpha", "settings", "{}").unwrap());
+        assert!(!compare_and_delete(&conn, "alpha", "settings", "{}").unwrap());
+        assert_eq!(counts(&conn, "beta").0, 1);
     }
 
     #[test]

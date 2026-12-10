@@ -12,6 +12,7 @@ export interface StorageAdapter {
   get(scope: StorageScope, key: string): Promise<JsonValue | undefined>;
   set(scope: StorageScope, key: string, value: JsonValue): Promise<void>;
   delete(scope: StorageScope, key: string): Promise<void>;
+  compareAndDelete?(scope: StorageScope, key: string, expected: JsonValue): Promise<boolean>;
 }
 
 export function assertStorageActive(scope: StorageScope): void {
@@ -38,6 +39,13 @@ export function createMemoryStorage(): StorageAdapter {
     },
     async set(scope, key, value) {
       valuesFor(scope).set(key, copyJson(value));
+    },
+    async compareAndDelete(scope, key, expected) {
+      const values = valuesFor(scope);
+      const current = values.get(key);
+      if (current === undefined || JSON.stringify(current) !== JSON.stringify(copyJson(expected)))
+        return false;
+      return values.delete(key);
     },
     async delete(scope, key) {
       valuesFor(scope).delete(key);

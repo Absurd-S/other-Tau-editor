@@ -62,6 +62,7 @@ try {
   const unifiedEntry = path.join(root, "packages/plugins/src/unified.ts");
   const portableEntry = path.join(root, "packages/plugins/src/portable.ts");
   const backendEntry = path.join(root, "packages/plugins/src/backend.ts");
+  const storageObserverEntry = path.join(root, "packages/plugins/src/storage-observer.ts");
   const agentEntries = Object.fromEntries(
     [
       "agent",
@@ -88,6 +89,7 @@ try {
       portableEntry,
       unifiedEntry,
       backendEntry,
+      storageObserverEntry,
       ...Object.values(agentEntries),
     ],
     options
@@ -248,6 +250,7 @@ try {
       await copyDeclaration(portableEntry);
       await copyDeclaration(unifiedEntry);
       await copyDeclaration(backendEntry);
+      await copyDeclaration(storageObserverEntry);
       await copyDeclaration(whiteboardEntry);
       await copyDeclaration(syncEntry);
       await copyDeclaration(publishEntry);
@@ -263,6 +266,7 @@ try {
           package: packageEntry,
           portable: portableEntry,
           unified: unifiedEntry,
+          "storage-observer": storageObserverEntry,
           ...agentEntries,
         },
         outdir: directory,
@@ -302,6 +306,10 @@ try {
                   "./portable": { types: "./" + targetOf(portableEntry), default: "./portable.js" },
                   "./unified": { types: "./" + targetOf(unifiedEntry), default: "./unified.js" },
                   "./backend": { types: "./" + targetOf(backendEntry), default: "./runtime.js" },
+                  "./storage-observer": {
+                    types: "./" + targetOf(storageObserverEntry),
+                    default: "./storage-observer.js",
+                  },
                   ...Object.fromEntries(
                     Object.entries(agentEntries).map(([name, entry]) => [
                       "./" + name,

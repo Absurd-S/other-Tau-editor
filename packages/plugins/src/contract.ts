@@ -55,6 +55,8 @@ export interface PluginStorage {
   get(key: string): Promise<JsonValue | undefined>;
   set(key: string, value: JsonValue): Promise<void>;
   delete(key: string): Promise<void>;
+  /** 仅删除仍等于期望 JSON 编码的值；旧宿主可能不提供此能力。 */
+  compareAndDelete?(key: string, expected: JsonValue): Promise<boolean>;
 }
 
 export interface PluginSecrets {

@@ -28,6 +28,30 @@ describe("PluginKvTable", () => {
     ).toThrow("1 MB");
   });
 
+  it("条件删除不消费并发替换值，回滚后仍可重试且不越过插件边界", () => {
+    PluginKvTable.set(db, { ...scope, key: "legacy", value: '"new"' });
+    PluginKvTable.set(db, { ...scope, pluginId: "other", key: "legacy", value: '"new"' });
+    expect(PluginKvTable.compareAndDelete(db, { ...scope, key: "legacy", expected: '"old"' })).toBe(
+      false
+    );
+    expect(() =>
+      db.transaction(() => {
+        expect(
+          PluginKvTable.compareAndDelete(db, { ...scope, key: "legacy", expected: '"new"' })
+        ).toBe(true);
+        throw new Error("commit failed");
+      })()
+    ).toThrow("commit failed");
+    expect(PluginKvTable.get(db, { ...scope, key: "legacy" })).toBe('"new"');
+    expect(PluginKvTable.compareAndDelete(db, { ...scope, key: "legacy", expected: '"new"' })).toBe(
+      true
+    );
+    expect(PluginKvTable.get(db, { ...scope, pluginId: "other", key: "legacy" })).toBe('"new"');
+    expect(PluginKvTable.compareAndDelete(db, { ...scope, key: "legacy", expected: '"new"' })).toBe(
+      false
+    );
+  });
+
   it("清除只删除当前插件，不影响其他插件", () => {
     PluginKvTable.set(db, { ...scope, key: "synced", value: '"from-cloud"' });
     PluginKvTable.set(db, { ...scope, key: "local", value: "1" });

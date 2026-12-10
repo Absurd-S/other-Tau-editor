@@ -192,6 +192,17 @@ export function mobilePluginStorage(database: string): StorageAdapter {
       });
       scope.signal.throwIfAborted();
     },
+    async compareAndDelete(scope, key, expected) {
+      scope.signal.throwIfAborted();
+      const removed = await invoke<boolean>("plugin_kv_compare_and_delete", {
+        database,
+        pluginId: scope.pluginId,
+        key,
+        expected: JSON.stringify(copyJson(expected)),
+      });
+      scope.signal.throwIfAborted();
+      return removed;
+    },
     async delete(scope, key) {
       scope.signal.throwIfAborted();
       await invoke("plugin_kv_write", { database, pluginId: scope.pluginId, key, remove: true });

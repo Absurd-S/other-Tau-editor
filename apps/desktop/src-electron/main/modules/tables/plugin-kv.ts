@@ -44,6 +44,7 @@ export default class PluginKvTable {
       "plugin-kv:get": this.get.bind(this),
       "plugin-kv:set": this.set.bind(this),
       "plugin-kv:delete": this.remove.bind(this),
+      "plugin-kv:compare-and-delete": this.compareAndDelete.bind(this),
       "plugin-kv:clear": this.clear.bind(this),
       "plugin-kv:summary": this.summary.bind(this),
     };
@@ -80,6 +81,19 @@ export default class PluginKvTable {
       `INSERT INTO plugin_kv (plugin_id, key, value, update_time) VALUES (?, ?, ?, ?)
        ON CONFLICT (plugin_id, key) DO UPDATE SET value = excluded.value, update_time = excluded.update_time`
     ).run(request.pluginId, request.key, request.value, Date.now());
+  }
+
+  static compareAndDelete(
+    db: Database.Database,
+    request: Scope & { key: string; expected: string }
+  ): boolean {
+    this.assertScope(db, request);
+    this.assertValue(request.expected);
+    return (
+      db
+        .prepare("DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ? AND value = ?")
+        .run(request.pluginId, request.key, request.expected).changes === 1
+    );
   }
 
   static remove(db: Database.Database, request: Scope & { key: string }): void {

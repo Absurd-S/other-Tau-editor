@@ -8,7 +8,7 @@
 
 实际worktree为`/Users/t.xiong/.codex/worktrees/tau-auto-sync/editor`，公共Git目录为`/Users/t.xiong/Desktop/projects/editor/.git`，分支`codex/tau-auto-sync`。原库与资源只读，仅用一致性隔离副本。origin/master允许整合进当前工作分支；禁止将本分支合入master、推送或部署。
 
-当前执行状态：架构沉淀、人工验收材料与最终串行工程总检已完成；保存本轮干净提交后停止等待用户体验。当前真机→桌面独立审计已完整通过，见[阶段6完整收口](b2-results.md#阶段6当前真机与桌面对端的完整独立收口)。Windows／Android真机未实测，旧原件缺口及可选优化明确保留，不计通过。
+当前执行状态：[现有业务插件适配](plugin-adaptation.md)已核查36个插件，11个插件补齐并通过候选构建，SDK需升级至未发布0.77.0候选。声明、迁移、凭据与远端刷新均由插件负责，真实账号／未测平台及SDK未发行边界如实保留。阶段1—6既有结果保持；总门禁false，不推送、部署或重跑大库长测。
 
 本轮最小执行列表（环境没有任务列表工具）：
 

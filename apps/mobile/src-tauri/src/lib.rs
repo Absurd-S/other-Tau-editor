@@ -208,6 +208,7 @@ pub fn run() {
             database::plugin_data_operations,
             database::plugin_kv_read,
             database::plugin_kv_write,
+            database::plugin_kv_compare_and_delete,
             database::plugin_kv_clear,
             setting::bootstrap_app,
             setting::read_setting_json,

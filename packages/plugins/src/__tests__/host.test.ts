@@ -59,6 +59,29 @@ describe("受信任插件 API", () => {
     await host.dispose();
   });
 
+  it("条件消费只删除当前工作区插件的期望值，停用后拒绝消费", async () => {
+    const storage = createMemoryStorage();
+    const host = new PluginHost({ workspaceId: "work", storage });
+    let context!: PluginContext;
+    host.registerTrusted(
+      definition(() => ({
+        activate(ctx) {
+          context = ctx;
+        },
+      }))
+    );
+    await host.enable("example.notes");
+    await context.storage.set("legacy", { value: 2 });
+    expect(await context.storage.compareAndDelete!("legacy", { value: 1 })).toBe(false);
+    expect(await context.storage.get("legacy")).toEqual({ value: 2 });
+    expect(await context.storage.compareAndDelete!("legacy", { value: 2 })).toBe(true);
+    expect(await context.storage.get("legacy")).toBeUndefined();
+    await context.storage.set("legacy", "retained");
+    await host.disable("example.notes");
+    await expect(context.storage.compareAndDelete!("legacy", "retained")).rejects.toThrow();
+    await host.dispose();
+  });
+
   it("激活失败撤销部分注册，修复后可再次启用", async () => {
     const host = new PluginHost({ workspaceId: "work", storage: createMemoryStorage() });
     let fail = true;

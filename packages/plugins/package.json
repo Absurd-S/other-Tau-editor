@@ -1,6 +1,6 @@
 {
   "name": "@tau/plugins",
-  "version": "0.76.0",
+  "version": "0.77.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -60,7 +60,8 @@
     "./asr-host": "./src/asr-host.ts",
     "./tts-host": "./src/tts-host.ts",
     "./images-host": "./src/images-host.ts",
-    "./websocket-bridge": "./src/websocket-bridge.ts"
+    "./websocket-bridge": "./src/websocket-bridge.ts",
+    "./storage-observer": "./src/storage-observer.ts"
   },
   "scripts": {
     "check": "tsc --noEmit",
