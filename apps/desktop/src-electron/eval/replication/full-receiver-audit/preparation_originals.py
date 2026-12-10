@@ -1,6 +1,7 @@
 import collections
 import hashlib
 import json
+import re
 import sqlite3
 import struct
 from pathlib import Path
@@ -22,7 +23,9 @@ class PreparationOriginals:
     def __init__(self, manifest, current):
         self.manifest = Path(manifest).resolve()
         material = json.loads(self.manifest.read_text())
-        assert set(material) == {'version', 'original', 'prepared'} and material['version'] == 1
+        baseline = material.get('version') == 2
+        assert set(material) == ({'version', 'original', 'prepared', 'baselineProof'} if baseline else {'version', 'original', 'prepared'})
+        assert material['version'] in (1, 2)
         self.hashes = {self.manifest: digest(self.manifest)}
         self.databases = []
         self.generated = collections.Counter()
@@ -41,9 +44,43 @@ class PreparationOriginals:
             db.execute('BEGIN')
             assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
             if self.has_table(db, 'replica_state'):
-                assert db.execute('SELECT count(*) FROM replica_state').fetchone()[0] == 0, 'preparation-witness-already-replicated'
+                if not baseline or kind == 'original':
+                    assert db.execute('SELECT count(*) FROM replica_state').fetchone()[0] == 0, 'preparation-witness-already-replicated'
             self.databases.append(db)
         self.original, self.prepared = self.databases
+        if baseline:
+            witness = material['baselineProof']
+            assert set(witness) == {'report', 'sha256'}
+            proof_file = Path(witness['report']).resolve()
+            assert proof_file not in self.hashes and digest(proof_file) == witness['sha256']
+            self.hashes[proof_file] = witness['sha256']
+            proof = json.loads(proof_file.read_text())
+            assert proof['passed'] and proof['ordinaryPreparationComplete'] and proof['sourceBaselineValidated'] and proof['sourceUnchanged']
+            assert proof['preparedDatabaseSha256'] == material['prepared']['sha256']
+            assert proof['frozenSourceSha256'] == material['original']['sha256']
+            assert Path(proof['preparedRoot']).resolve() / 'full-source.db' == Path(material['prepared']['database']).resolve()
+            formal = proof['formalHost']
+            assert formal['registrationActivated'] and formal['actorAndEpochPreserved'] and formal['coldReopenNewEvents'] == 0
+            state = 'SELECT source_id,epoch,profile_hash,actor_id FROM replica_state ORDER BY id'
+            before = self.prepared.execute(state).fetchall()
+            assert len(before) == 1 and before == current.execute(state).fetchall(), 'frozen-baseline-anchor-differs'
+            assert before[0][2] == proof['sourceProfile']
+            headers = [json.loads(db.execute('SELECT checkpoint FROM replica_state').fetchone()[0]) for db in (self.prepared, current)]
+            receipts = [header.pop('publicationReceipt', None) for header in headers]
+            assert headers[0] == headers[1], 'frozen-baseline-checkpoint-differs'
+            if receipts[0] is not None:
+                assert receipts[0] == receipts[1], 'frozen-baseline-publication-receipt-differs'
+            if receipts[1] is not None:
+                receipt = receipts[1]
+                assert set(receipt) == {'version', 'headerHash', 'manifestHash', 'prefixHash', 'rowCount'} and receipt['version'] == 1
+                assert all(re.fullmatch('[a-f0-9]{64}', receipt[key]) for key in ('headerHash', 'manifestHash', 'prefixHash'))
+                raw = json.dumps(headers[0], ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+                assert hashlib.sha256(raw).hexdigest() == receipt['headerHash'] and receipt['rowCount'] == proof['baselineRows']
+            events = 0
+            for ident, payload in self.prepared.execute('SELECT id,payload FROM replica_events ORDER BY id'):
+                assert current.execute('SELECT payload FROM replica_events WHERE id=?', (ident,)).fetchall() == [(payload,)], 'frozen-baseline-event-changed'
+                events += 1
+            assert events > 0 and events == formal['transferredEvents'], 'frozen-baseline-event-inventory-differs'
         generation = "SELECT value FROM schema_meta WHERE key='local_generation'"
         before = self.prepared.execute(generation).fetchall()
         assert before and before == current.execute(generation).fetchall(), 'preparation-witness-generation-differs'

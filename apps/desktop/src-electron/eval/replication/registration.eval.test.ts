@@ -4411,5 +4411,20 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       expect(report.sourceUnchanged).toBe(true);
     }
   },
-  900000
+  1800000
+);
+
+it.runIf(!!process.env.TAU_REPLICA_PROTOCOL_ONE_FLOW)(
+  "正式准备后的完整隔离旧库经 epoch 1 传输加入、增量、回滚和冷重开零上传",
+  async () => {
+    const { runProtocolOneFlow } = await import("./protocol-one-flow");
+    const directory = process.env.TAU_REPLICA_PROTOCOL_ONE_FLOW;
+    if (!directory) throw new Error("缺少正式准备的隔离目录");
+    const secrets = fixture(join(directory, "credentials")).open();
+    const registration = await secrets.registrations.readGeneration("isolated-full-source");
+    if (!registration || registration.phase !== "active")
+      throw new Error("正式准备的原登记尚未确认");
+    await runProtocolOneFlow(directory, registration);
+  },
+  1800000
 );

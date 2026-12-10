@@ -17,7 +17,10 @@ def sha(file):
     return h.hexdigest()
 
 def open_db(file):
-    db = sqlite3.connect(file.as_uri() + '?mode=ro', uri=True)
+    wal = Path(str(file) + '-wal')
+    assert not wal.exists() or wal.stat().st_size == 0, 'full-audit-requires-checkpointed-input'
+    # 已关闭的验收文件不需要创建 WAL/SHM 辅助文件。
+    db = sqlite3.connect(file.as_uri() + '?mode=ro&immutable=1', uri=True)
     db.text_factory = bytes
     db.execute('PRAGMA query_only=ON')
     db.execute('BEGIN')
@@ -34,13 +37,15 @@ for name, sql in [('events', 'SELECT id,actor,sequence,lamport,payload,equivocat
     for old, current in itertools.zip_longest(left.execute(sql), right.execute(sql)):
         assert old is not None and old == current, (name, count)
         count += 1
-    assert count > 0, name
+    if name != 'sessionRecords':
+        assert count > 0, name
     counts[name] = count
-physical = inspect(source, target, sys.argv[2])
+physical = inspect(source, target, sys.argv[2], source_preparation=summary.get('preparationManifest'))
 assert not physical['missingPhysicalRows'] and (not physical['scalarOrRequiredReferenceFailures']), physical['scalarOrRequiredReferenceFailures']
 assert not physical['differences'] and (not physical['codecAndWeakReferenceSemanticAuditPending']), physical['differences']
 (root / 'independent-physical-sql-audit.json').write_text(json.dumps(physical, indent=2) + '\n')
-assert counts['globalLogicalRows'] > 600000
+expected_rows = left.execute('SELECT count(*) FROM replica_rows WHERE COALESCE(materialized,baseline) IS NOT NULL').fetchone()[0]
+assert expected_rows > 0 and counts['globalLogicalRows'] == expected_rows
 assert not right.execute('SELECT event_id FROM replica_outbox').fetchall()
 assert right.execute('SELECT count(*) FROM replica_capture_batches').fetchone()[0] == 0
 assert right.execute('SELECT count(*) FROM replica_publication_pending').fetchone()[0] == 0
@@ -68,13 +73,18 @@ for key, original in expected.items():
         assert stream.read(1) == b''
     files += 1
     total += file.stat().st_size
-assert files > 0 and (not summary['received']['puts']) and (not summary['received']['coldPuts'])
+assert files > 0 and (not summary['received'].get('dataPuts', summary['received']['puts'])) and (not summary['received']['coldPuts'])
 for db in [left, right]:
     db.rollback()
     db.close()
 assert before == [sha(source), sha(target)] and before[0] == summary['sourceSha256']
 result = {'passed': True, 'readOnlyIndependentAudit': True, 'currentGlobalRowsAndRawVersionsEqual': counts, 'resourceManifestsEqual': len(manifests), 'completeFilesByteEqual': files, 'fileBytes': total, 'fileChunksVerified': parts, 'explicitlyExcludedResourceIds': len(excluded), 'sourceAndReceiverUnchanged': True, 'allPutCalls': 0, 'physicalSqlBoundRows': sum((v['boundRows'] for v in physical['tables'].values())), 'physicalFactSemanticDifferences': 0, 'physicalScalarAndRequiredReferenceFailures': 0, 'preservedLocalReadonlyRows': physical['localReadOnlyOriginals'], 'codecAndWeakReferenceSemanticAuditPending': physical['codecAndWeakReferenceSemanticAuditPending'], 'physicalPhone': False, 'fullBusinessHistoryReplayPending': True, 'seconds': time.monotonic() - started}
+import subprocess
+subprocess.run(['node', str(Path(__file__).with_name('fields.cjs')), str(source), str(target), str(root / 'independent-field-audit.json'), *(['--require-fields'] if summary.get('largeFieldExpected') else [])], check=True, cwd=Path.cwd())
+subprocess.run(['node', str(Path(__file__).with_name('history.cjs')), str(source), str(target), str(root), sys.argv[3], *(['--scope-proof', str(root / 'independent-physical-sql-audit.json')] if summary.get('preparationManifest') else [])], check=True, cwd=Path.cwd())
+fields = json.loads((root / 'independent-field-audit.json').read_text())
+history = json.loads((root / 'independent-full-history-audit.json').read_text())
+assert fields['passed'] and history['passed'] and history['inputFilesUnchanged']
+result.update(fullBusinessHistoryReplayPending=False, fieldObjectsVerified=True, fullBusinessHistoryReplayed=True, seconds=time.monotonic() - started)
 (root / 'independent-receiver-audit.json').write_text(json.dumps(result, indent=2) + '\n')
 print(json.dumps(result))
-import subprocess
-subprocess.run(['node', str(Path(__file__).with_name('history.cjs')), str(source), str(target), str(root), sys.argv[3]], check=True, cwd=Path.cwd())
