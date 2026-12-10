@@ -103,7 +103,11 @@ import {
   assertStoredReplicaFacts,
   normalizedMaterializedValues,
 } from "./materialized-audit";
-import { compactReplicaImmutableRows, initializeReplicaMetadata } from "./metadata-maintenance";
+import {
+  compactReplicaImmutableRows,
+  initializeReplicaMetadata,
+  packReplicaMetadata,
+} from "./metadata-maintenance";
 import { bytesHash } from "./objects";
 import { ReplicaPeers, type ReplicaPeerPosition, type ReplicaPeerView } from "./peers";
 import {
@@ -548,6 +552,7 @@ export class ReplicaStore {
     )
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原复制基线缺失，禁止隐式新建");
     initializeReplicaMetadata(driver.db);
+    if (options.metadataStorage === 2) packReplicaMetadata(driver.db);
     if (
       driver.db
         .prepare("SELECT active FROM replica_install_context WHERE id='main'")
@@ -662,6 +667,8 @@ export class ReplicaStore {
     }
     if (checkpoint && "pages" in checkpoint) {
       await store.importCheckpoint(checkpoint, options.beforeCheckpointInstall);
+      // 分页接纳先保存完整载荷，转为物理见证后在交付空目标前压页。
+      if (options.metadataStorage === 2) packReplicaMetadata(driver.db, true);
       return store;
     }
     if (checkpoint) {

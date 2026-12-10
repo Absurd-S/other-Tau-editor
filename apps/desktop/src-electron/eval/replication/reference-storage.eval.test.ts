@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { ReplicaRows } from "@tau/database-replication/rows";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { replicaSchemaCookieMatches } from "@tau/database-replication/metadata-maintenance";
 import {
   decodeStoredReference,
   encodeStoredReference,
@@ -11,10 +12,65 @@ import { canonicalJson, type LogicalRow } from "@tau/db-schema/replication";
 import metadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { policies, schema } from "./fixture";
+
+it("首次分页加入交付前压页，既有语句与结构cookie在压页后仍可捕获新事实", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tau-first-packed-join-"));
+  const source = new ReplicaDriver(),
+    target = new ReplicaDriver({}, new Database(join(directory, "target.db")));
+  const ddl =
+    "CREATE TABLE facts(id INTEGER PRIMARY KEY,body TEXT NOT NULL);CREATE TABLE schema_meta(key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL,updated_at INTEGER NOT NULL DEFAULT 0)";
+  const rules = {
+    facts: {
+      identity: "natural" as const,
+      appendOnly: true,
+      rowSnapshot: "immutable-physical@1" as const,
+    },
+    schema_meta: { scope: "local" as const },
+  };
+  let original: ReplicaStore | undefined, received: ReplicaStore | undefined;
+  try {
+    for (const driver of [source, target]) driver.db.exec(ddl + ";" + metadataSql);
+    source.db.exec("INSERT INTO facts VALUES(1,'original')");
+    original = await ReplicaStore.open(
+      source,
+      { source: "packed-join", epoch: "first", actor: "source" },
+      rules
+    );
+    const cookie = String(target.db.pragma("schema_version", { simple: true }));
+    const statement = target.db.prepare("INSERT INTO facts VALUES(2,'after-join')");
+    received = await ReplicaStore.open(
+      target,
+      { source: "packed-join", epoch: "first", actor: "receiver" },
+      rules,
+      original.checkpointSource(),
+      undefined,
+      undefined,
+      { metadataStorage: 2 }
+    );
+    expect(received.checkpoint()).toEqual(original.checkpoint());
+    expect(String(target.db.pragma("schema_version", { simple: true }))).not.toBe(cookie);
+    expect(replicaSchemaCookieMatches(target.db, cookie)).toBe(true);
+    received.write(() => statement.run());
+    expect(received.frames()).toHaveLength(1);
+    const frame = received.frames()[0];
+    if (!frame) throw new Error("加入后的新输入缺少原包");
+    expect(await original.receive(frame)).toBe("known");
+    original.reconcile();
+    expect(source.db.prepare("SELECT body FROM facts WHERE id=2").pluck().get()).toBe("after-join");
+  } finally {
+    if (original) original.close();
+    else source.close();
+    if (received) received.close();
+    else target.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 it.each(["Node", "WASM"] as const)(
   "%s首次基线跨分页保全后置引用与原类型，最终COMMIT失败回滚后可原库重试",
