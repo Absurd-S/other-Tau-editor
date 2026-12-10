@@ -57,7 +57,11 @@ function decodePath(value: string): string {
 }
 
 function localProtocolPath(value: string): string | null {
-  if (value.startsWith("ltoh:///")) return decodePath(value.slice("ltoh:///".length));
+  if (value.startsWith("ltoh:///")) {
+    // 旧 ltoh 地址直接拼接文件名，裸百分号需保留为字面值。
+    const path = value.slice("ltoh:///".length).replace(/%(?![0-9a-f]{2})/gi, "%25");
+    return decodePath(path);
+  }
   if (!/^file:\/\//i.test(value)) return null;
   const parsed = new URL(value);
   let pathname = decodePath(parsed.pathname);

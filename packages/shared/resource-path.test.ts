@@ -77,6 +77,23 @@ it.each([
 });
 
 it.each([
+  [
+    "ltoh:///C:/Users/user/.editor/resources/100%完成.png",
+    "D:/TauData/工作资料/resources/100%完成.png",
+  ],
+  [
+    "ltoh:///C%3A/Users/user/.editor/resources/%E5%9B%BE%20100%.png",
+    "D:/TauData/工作资料/resources/图 100%.png",
+  ],
+  [
+    "ltoh:///C%3A/Users/user/.editor/resources/literal%2520space.png",
+    "D:/TauData/工作资料/resources/literal%20space.png",
+  ],
+])("旧 ltoh 地址保留裸百分号且只解码一层：%s", (reference, expected) => {
+  expect(resolveLibraryResourcePath(reference, work)).toBe(expected);
+});
+
+it.each([
   ["~/Documents/a.pdf", "C:/Users/user/Documents/a.pdf"],
   ["C:/Users/user/.editor-other/resources/a.png", "C:/Users/user/.editor-other/resources/a.png"],
   ["D:/Other/a.png", "D:/Other/a.png"],
@@ -130,7 +147,14 @@ it.each([
   "http://localhost:24678/resources/%2e%2e/setting.json",
   "http://localhost:24678/resources/a%2Fb.png",
   "http://localhost:24678/resources/a%5Cb.png",
-])("托管资源路径越界或编码分隔符被拒绝：%s", reference => {
+  "ltoh:///C:/Users/user/.editor/resources/100%/%2e%2e/setting.json",
+  "ltoh:///C:/Users/user/.editor/resources/100%%2Fsecret.png",
+  "ltoh:///C:/Users/user/.editor/resources/100%%5csecret.png",
+  "ltoh:///C:/Users/user/.editor/resources/100%%00.png",
+  "ltoh:///C:/Users/user/.editor/resources/a%FF.png",
+  "file:///C:/Users/user/.editor/resources/100%.png",
+  "http://localhost:24678/resources/100%.png",
+])("托管资源越界、非法编码与编码分隔符均被拒绝：%s", reference => {
   expect(() => resolveLibraryResourcePath(reference, work)).toThrow();
 });
 
