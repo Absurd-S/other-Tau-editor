@@ -2345,7 +2345,14 @@ it("实际基线确认失败可沿原身份重开，暂停与冷重开只发送�
       .slice(beforeCold)
   ).toEqual([]);
   expect(cold.prepare("SELECT actor_id FROM replica_state").pluck().get()).toBe(scope.actor);
-  expect(cold.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(checkpoint);
+  const coldCheckpoint = JSON.parse(
+    Buffer.from(
+      cold.prepare("SELECT checkpoint FROM replica_state").pluck().get() as Uint8Array
+    ).toString()
+  );
+  const { publicationReceipt, ...originalCheckpoint } = coldCheckpoint;
+  expect(Buffer.from(canonicalJson(originalCheckpoint))).toEqual(checkpoint);
+  expect(publicationReceipt).toMatchObject({ version: 1 });
   freeze("after-cold.db", coldRaw);
   cold.prepare("UPDATE home_panel_layout SET sort=15 WHERE panel_id='edited'").run();
   await coldHost.start("data.db");
@@ -4403,6 +4410,143 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       report.preparedDatabaseSha256 = await fileDigest(file);
       save();
       expect(report.sourceUnchanged).toBe(true);
+    }
+  },
+  900000
+);
+
+it.runIf(!!process.env.TAU_EPOCH3_REAL_LIBRARIES)(
+  "冻结真实库经正式登记恢复升级 epoch 3，逐字节保留原事件、发件与检查点",
+  async () => {
+    const base = resolve(process.env.TAU_EPOCH3_REAL_LIBRARIES!);
+    const allowed = relative(resolve("../../output/replica-business"), base);
+    if (isAbsolute(allowed) || allowed.startsWith(".."))
+      throw new Error("isolated corpus required");
+    const results: Record<string, unknown>[] = [];
+    for (const label of ["cold360", "legacy630"]) {
+      const directory = join(base, label),
+        input = join(directory, "baseline.db");
+      const file = join(directory, "upgraded.db");
+      const original = new Database(input, { readonly: true, fileMustExist: true });
+      const sourceHash = bytesHash(readFileSync(input));
+      const cookie = Number(original.pragma("schema_version", { simple: true }));
+      try {
+        await original.backup(file);
+      } finally {
+        original.close();
+      }
+      const db = new Database(file);
+      db.unsafeMode(true);
+      db.pragma(`schema_version=${cookie}`);
+      db.unsafeMode(false);
+      const f = fixture(),
+        secrets = f.open();
+      const host = new DesktopReplicaHost(() => undefined);
+      hosts.push({ host, name: `${label}.db` });
+      try {
+        const configuration = JSON.parse(
+          db.prepare("SELECT configuration FROM replica_capture_state").pluck().get() as string
+        );
+        const path = JSON.parse(
+          db
+            .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+            .pluck()
+            .get() as string
+        );
+        const origin = path.steps[0];
+        const saved = {
+          format: "tau-replica-registration",
+          version: 1,
+          sourceId: configuration.sourceId,
+          generation: configuration.generation,
+          epoch: configuration.epoch,
+          actor: configuration.actor,
+          profileHash: origin.profile,
+          schemaRevision: origin.schemaRevision,
+          dataScope: origin,
+          providerId: "isolated.http",
+          initialization: "create",
+          phase: "active",
+          enabled: true,
+          intentId: randomUUID(),
+        };
+        secrets.store.set(workspace, owner, replicaRegistrationKey(saved), canonicalJson(saved));
+        secrets.store.set(
+          workspace,
+          owner,
+          replicaGenerationKey(saved.generation),
+          canonicalJson({ sourceId: saved.sourceId, generation: saved.generation })
+        );
+        const originals = () => ({
+          events: db
+            .prepare("SELECT id,hex(payload) payload FROM replica_events ORDER BY id")
+            .all(),
+          outbox: db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all(),
+          checkpoint: db.prepare("SELECT checkpoint FROM replica_state").pluck().get(),
+          operations: db.prepare("SELECT CAST(count(*) AS TEXT) FROM operation").pluck().get(),
+        });
+        const before = originals();
+        const started = performance.now();
+        expect(
+          await restoreDesktopReplicaRegistration({
+            name: `${label}.db`,
+            database: db,
+            generation: configuration.generation,
+            registrations: secrets.registrations,
+            host,
+            resourceDirectory: join(directory, "resources"),
+            assertCurrentSchema: () => assertCurrentMainSchema(db),
+            migrateSchema: ensureMainSchema,
+            policies: catalog => {
+              const audit = auditMainReplicationCatalog(catalog);
+              expect(audit.issues).toEqual([]);
+              return audit.policies;
+            },
+            provider: async () => {
+              throw new Error("upgrade must not access a network provider");
+            },
+          })
+        ).toBe(true);
+        const upgradeMs = performance.now() - started;
+        const after = originals();
+        expect(after.events).toEqual(before.events);
+        expect(after.outbox).toEqual(before.outbox);
+        expect(after.operations).toBe(before.operations);
+        const oldHead = JSON.parse(Buffer.from(before.checkpoint as Uint8Array).toString());
+        const newHead = JSON.parse(Buffer.from(after.checkpoint as Uint8Array).toString());
+        expect(newHead.id).toBe(oldHead.id);
+        expect(
+          db.prepare("SELECT CAST(count(*) AS TEXT) FROM replica_field_objects").pluck().get()
+        ).toBe("0");
+        const audit = auditMainReplicationCatalog(readReplicationCatalog(db));
+        expect(audit.issues).toEqual([]);
+        expect(bytesHash(readFileSync(input))).toBe(sourceHash);
+        expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+        expect(db.pragma("foreign_key_check")).toEqual([]);
+        db.pragma("wal_checkpoint(TRUNCATE)");
+        const dbstat = db
+          .prepare(
+            "SELECT name,count(*) pages,sum(pgsize) bytes FROM dbstat GROUP BY name ORDER BY name"
+          )
+          .safeIntegers(false)
+          .all();
+        writeFileSync(join(directory, "epoch3-dbstat.json"), JSON.stringify(dbstat, null, 2));
+        results.push({
+          label,
+          upgradeMs,
+          sourceHash,
+          sourceUnchanged: true,
+          operationRows: Number(after.operations),
+          originalEvents: after.events.length,
+          originalOutbox: after.outbox.length,
+          tables: audit.total,
+          database: file,
+          peakRssKiB: process.resourceUsage().maxRSS,
+        });
+      } finally {
+        db.close();
+      }
+      writeFileSync(join(base, "epoch3-upgrades.json"), JSON.stringify(results, null, 2));
     }
   },
   900000

@@ -456,7 +456,6 @@ export class DesktopReplicaHost {
                   storeOptions.compatibleReadEpochs
                 );
                 check();
-                registration.validateConnection?.(database);
               },
             }
           : storeOptions;
