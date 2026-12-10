@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -517,7 +518,25 @@ CREATE TABLE commit_child(id INTEGER REFERENCES commit_parent(id) DEFERRABLE INI
         await sync.start();
         await sync.stop();
         const before = sourceOriginals();
-        const rollup = await publishReplicaRollup(provider, await prepareReplicaRollupSource(a, 1));
+        const source = await prepareReplicaRollupSource(a, 1);
+        const privateAnchor = writer.db
+          .prepare("SELECT checkpoint FROM replica_state")
+          .pluck()
+          .get() as Uint8Array;
+        expect(Object.keys(JSON.parse(new TextDecoder().decode(privateAnchor)))).toContain(
+          "publicationReceipt"
+        );
+        for await (const page of source.pages("anchor"))
+          for (const bytes of page)
+            expect(JSON.parse(new TextDecoder().decode(bytes))).toEqual(source.header.original);
+        // 旧滚动材料曾携带本机回执；接收仍须保全原事件，但不能继承来源的本机回执。
+        const rollup = await publishReplicaRollup(provider, {
+          ...source,
+          async *pages(kind) {
+            if (kind === "anchor") yield [privateAnchor];
+            else yield* source.pages(kind);
+          },
+        });
         const input = {
           driver: candidate,
           configuration: { ...configuration, actor: "joined" },
@@ -612,6 +631,11 @@ CREATE TABLE commit_child(id INTEGER REFERENCES commit_parent(id) DEFERRABLE INI
         expect(sourceOriginals()).toEqual(before);
         receiver = await importReplicaRollup(input);
         expect(receiver.checkpoint()).toEqual(original);
+        expect(
+          Buffer.from(
+            candidate.db.prepare("SELECT checkpoint FROM replica_state").pluck().get() as Uint8Array
+          )
+        ).toEqual(Buffer.from(canonicalJson(source.header.original)));
         const beforeOriginalReads = candidate.db.serialize();
         for (const row of original.rows)
           for (const [field, value] of Object.entries(row.fields))
@@ -769,6 +793,9 @@ it("滚动接纳沿公开历史规则恢复旧基线与原编码，新字段保�
     schemaRevision: 1,
     profile: previous.hash,
   });
+  const originalHeader = driver.db
+    .prepare("SELECT hex(checkpoint) AS bytes FROM replica_state")
+    .get();
   let receiver: ReplicaStore | undefined;
   try {
     await sync.start();
@@ -803,6 +830,9 @@ it("滚动接纳沿公开历史规则恢复旧基线与原编码，新字段保�
       { title: "旧字段修改", extra: "00FF80" },
     ]);
     expect(target.db.prepare("SELECT hex(checkpoint) AS bytes FROM replica_state").get()).toEqual(
+      originalHeader
+    );
+    expect(driver.db.prepare("SELECT hex(checkpoint) AS bytes FROM replica_state").get()).toEqual(
       oldHeader
     );
     expect(

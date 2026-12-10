@@ -12,7 +12,9 @@ const desktopDir = path.resolve(__dirname, "..");
 
 assertPiPackagingBoundary(
   path.join(desktopDir, "node_modules", "@earendil-works", "pi-coding-agent"),
-  [path.join(desktopDir, "src"), path.join(desktopDir, "src-electron")]
+  ["src", "src-electron/main", "src-electron/native", "src-electron/preload", "dist-electron"].map(
+    directory => path.join(desktopDir, directory)
+  )
 );
 
 // 每个后端对应的 NODE_LLAMA_CPP_GPU 取值，用于缺失时显式指定补拉

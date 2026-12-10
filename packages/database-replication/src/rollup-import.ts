@@ -3,6 +3,7 @@ import {
   canonicalJson,
   decodeReplicaCheckpoint,
   decodeReplicaEvent,
+  encodeReplicaCheckpoint,
   nativeValue,
   readLogicalRows,
   readObject,
@@ -300,7 +301,7 @@ export async function importReplicaRollup(input: {
             canonicalJson(manifest.original)
         )
           invalid();
-        anchor = bytes;
+        anchor = encodeReplicaCheckpoint(manifest.original);
       }
     if (!anchor) invalid();
     const checkpoint: ReplicaCheckpointSource = {

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";

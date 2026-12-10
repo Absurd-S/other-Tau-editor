@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import {
   canonicalJson,
+  encodeReplicaCheckpoint,
   readObject,
   sqlValue,
   replicaVectorCovers,
@@ -150,11 +151,7 @@ export async function prepareReplicaRollupSource(
   const rawBaseline = new ReplicaRows(store.driver.db, profile),
     currentRows = new ReplicaRows(store.driver.db, store.profile);
   const profileMaterials = await materials(store, profiles);
-  const anchor = store.driver.db
-    .prepare("SELECT checkpoint FROM replica_state WHERE id='main'")
-    .pluck()
-    .get();
-  if (!(anchor instanceof Uint8Array)) throw new Error("REPLICA_ROLLUP_INVALID");
+  const anchor = encodeReplicaCheckpoint(original.header);
   const clock = store.driver.db
     .prepare("SELECT lamport FROM replica_state WHERE id='main'")
     .pluck()
