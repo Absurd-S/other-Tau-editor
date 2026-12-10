@@ -213,6 +213,62 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
   480000
 );
 
+it.runIf(process.env.TAU_JOIN_CACHE_BROWSER === "1")(
+  "实际 OPFS 页缓存跨 Worker 强杀复用完好页，重拉单字节损坏页并完整清理",
+  async () => {
+    const server = await createServer({
+      configFile: false,
+      root: resolve("../mobile"),
+      logLevel: "error",
+      server: { host: "127.0.0.1", port: 0 },
+    });
+    await server.listen();
+    const address = server.httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("browser server unavailable");
+    const browser = await chromium.launch({
+      headless: true,
+      channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
+    });
+    try {
+      const page = await browser.newPage();
+      await page.goto(`http://127.0.0.1:${address.port}/validation/replication/index.html`);
+      const result = await page.evaluate(async () => {
+        const generation = crypto.randomUUID();
+        const run = async (resume: boolean) => {
+          const worker = new Worker("/validation/replication/join-cache.worker.ts", {
+            type: "module",
+          });
+          try {
+            return await new Promise<Record<string, unknown>>((resolve, reject) => {
+              worker.onerror = event => reject(new Error(event.message));
+              worker.onmessage = event =>
+                event.data.error ? reject(new Error(event.data.error)) : resolve(event.data);
+              worker.postMessage({ generation, resume });
+            });
+          } finally {
+            worker.terminate();
+          }
+        };
+        return { first: await run(false), resumed: await run(true) };
+      });
+      expect(result.first).toEqual({ seeded: true, reads: [0, 1] });
+      expect(result.resumed).toEqual({
+        actual: [
+          [0, 128, 255],
+          [1, 0, 2],
+          [3, 0, 4],
+        ],
+        reads: [0, 2],
+        removed: true,
+      });
+    } finally {
+      await browser.close();
+      await server.close();
+    }
+  },
+  60000
+);
+
 it.runIf(process.env.TAU_WASM_BROWSER === "1")(
   "实际Chromium运行WASM规划器并确认Rust原生捕获，三端HTTP和完整重放保留并发输入",
   async () => {
@@ -368,6 +424,13 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       const page = await browser.newPage();
       const errors: string[] = [];
       page.on("pageerror", error => errors.push(error.message));
+      page.on("console", message =>
+        appendFileSync(join(directory, "browser.log"), `${message.type()} ${message.text()}\n`)
+      );
+      page.on("framenavigated", frame => {
+        if (frame === page.mainFrame())
+          appendFileSync(join(directory, "browser.log"), `navigation ${frame.url()}\n`);
+      });
       await page.goto(`http://127.0.0.1:${address.port}/validation/replication/index.html`);
       await page.waitForFunction(
         () => typeof window.runReplicationBrowser === "function",

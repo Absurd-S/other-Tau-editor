@@ -385,6 +385,53 @@ mod tests {
         db
     }
     #[test]
+    fn independent_epoch_three_vector_matches_all_published_digests() {
+        let db = table();
+        let mut raw = br#"{"kind":"values","values":[{"kind":"text","value":""#.to_vec();
+        raw.extend(std::iter::repeat_n(b'x', 16_777_217));
+        raw.extend_from_slice(br#""}]}"#);
+        assert_eq!(raw.len(), 16_777_272);
+        assert_eq!(
+            hash(&raw),
+            "546c5888acce7821951d8308dc12902fe33a985037c95b009bf0cd534bb0b5cf"
+        );
+        let parts: Vec<Value> = raw
+            .chunks(CHUNK)
+            .map(|bytes| json!([bytes.len().to_string(), put(&db, "chunks", bytes)]))
+            .collect();
+        let page = put(
+            &db,
+            "pages",
+            &serde_json::to_vec(&json!(["tau.field-parts@1", parts])).unwrap(),
+        );
+        assert_eq!(
+            page,
+            "d7b53895b6f5a054b44b5daba2fccec88c02ee0830d5ce15d789741b0062056d"
+        );
+        let root = put(
+            &db,
+            "roots",
+            &serde_json::to_vec(&json!([
+                "tau.field@1",
+                "canonical-field-json@1",
+                raw.len().to_string(),
+                hash(&raw),
+                [[parts.len().to_string(), page]]
+            ]))
+            .unwrap(),
+        );
+        assert_eq!(
+            root,
+            "aa6b069e6803f525f441099ea9c27a6eb7c119941eb20f2bf37c3c03c641473c"
+        );
+        let field = read_root(&db, &root).unwrap();
+        assert_eq!(
+            field["values"][0]["value"].as_str().unwrap().as_bytes(),
+            vec![b'x'; 16_777_217]
+        );
+    }
+
+    #[test]
     fn duplicate_markers_pay_full_frame_size_before_opening_any_page() {
         let db = table();
         let root = put(

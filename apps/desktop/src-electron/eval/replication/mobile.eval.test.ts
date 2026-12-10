@@ -459,12 +459,7 @@ it("声明式唯一关系在 Rust 持久端回滚重复本机写入，并对离�
   await phone.reconcile();
   for (const frame of await phone.frames()) await pc.receive(frame);
   pc.reconcile();
-  const logical = async () =>
-    (
-      await phone.rows(
-        "SELECT CAST(COALESCE(materialized,baseline) AS TEXT) AS payload FROM replica_rows ORDER BY row_key"
-      )
-    ).map(row => JSON.parse(String(row.payload)));
+  const logical = () => phone.collection(store => store.logicalRows());
   expect(canonicalJson(await logical())).toBe(canonicalJson(pc.logicalRows()));
   expect(await phone.rows("SELECT title FROM notes")).toEqual(
     pc.driver.db.prepare("SELECT title FROM notes").all()

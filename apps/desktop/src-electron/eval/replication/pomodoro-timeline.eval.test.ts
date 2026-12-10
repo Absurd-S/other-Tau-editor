@@ -16,6 +16,7 @@ import {
   readReplicaPublicationFrame,
 } from "@tau/db-schema/replication";
 import { referenceKey, type ReplicaEvent } from "@tau/db-schema/replication";
+import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import {
   calendarRecordReplica,
   closeCalendarRecordReplicas,
@@ -329,20 +330,15 @@ it("时间计划不能认领另一会话的日程，远端坏归属隔离后独�
     decodeReplicaEvent(frame, replica.store.profile, replica.store.limits);
   const original = event.mutations.find(mutation => mutation.row.table === "pomodoro_sessions");
   if (!original || original.kind === "delete") throw new Error("实际时间计划没有事实变化");
+  const sessionIdentity = new ReplicaIdentities(replica.store.driver.db).binding(
+    "pomodoro_sessions",
+    [{ kind: "integer", value: "2" }]
+  );
+  if (!sessionIdentity) throw new Error("目标会话身份缺失");
   const session = replica.store
     .logicalRows()
-    .find(
-      row =>
-        row.ref.table === "pomodoro_sessions" &&
-        replica.db
-          .prepare(
-            "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-          )
-          .pluck()
-          .get(row.ref.table, row.ref.key, row.ref.birth) ===
-          JSON.stringify([{ kind: "integer", value: "2" }])
-    );
-  if (!session) throw new Error("目标会话身份缺失");
+    .find(row => referenceKey(row.ref) === referenceKey(sessionIdentity.ref));
+  if (!session) throw new Error("目标会话事实缺失");
   const forged: ReplicaEvent = {
     ...event,
     id: "forged#1",

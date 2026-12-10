@@ -1,5 +1,18 @@
 #[path = "../../../apps/mobile/src-tauri/src/database/capture.rs"]
 pub(crate) mod capture;
+#[path = "../../../apps/mobile/src-tauri/src/database/replica_diagnostics.rs"]
+mod replica_diagnostics;
+mod logger {
+    pub fn info(message: impl AsRef<str>) {
+        eprintln!("{}", message.as_ref());
+    }
+}
+mod chunked_sync {
+    pub fn hash(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+}
 mod database {
     pub(crate) use super::capture;
 }

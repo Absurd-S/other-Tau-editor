@@ -252,6 +252,9 @@ it.runIf(process.env.TAU_REPLICA_RETENTION_ROOTS === "1")(
       cache = new Database(":memory:");
     cache.exec(cacheSchema);
     cache.exec(documentHistorySchema);
+    cache.exec(
+      "CREATE TABLE local_content_history(document_id TEXT,sequence INTEGER,baseline_id TEXT,checkpoint INTEGER,state BLOB,operation_id TEXT,metadata TEXT)"
+    );
     const doc = new Y.Doc({ gc: false });
     Y.applyUpdate(
       doc,

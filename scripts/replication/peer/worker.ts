@@ -8,7 +8,6 @@ import {
   readObject,
   nativeValue,
   sqlValue,
-  readLogicalRows,
 } from "@tau/db-schema/replication";
 import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication";
 import { ReplicaStore, type ReplicaConfiguration } from "@tau/database-replication/store";
@@ -227,17 +226,7 @@ async function run(input: Record<string, unknown>): Promise<unknown> {
         rows = store.logicalRows();
         frames = store.frames();
       } else if (phone) {
-        const values = await phone.rows(
-          "SELECT COALESCE(materialized,baseline) AS payload FROM replica_rows ORDER BY row_key"
-        );
-        rows = readLogicalRows(
-          values.map(value => {
-            const bytes = value.payload;
-            if (!(bytes instanceof Uint8Array)) throw new Error("Missing phone state");
-            return JSON.parse(Buffer.from(bytes).toString());
-          }),
-          phone.profile
-        );
+        rows = await phone.collection(store => store.logicalRows());
         frames = await phone.frames();
       } else throw new Error("Peer unavailable");
       return {

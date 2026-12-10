@@ -29,7 +29,7 @@ it("诊断只允许公开计数和摘要，未知错误与工作线程伪造字�
     storeOptions: { diagnostics: trace },
   });
   stores.push(store);
-  const secret = "private正文聊天标题/Users/private/token=credential";
+  const secret = "私密正文标题/Users/隐私资料/病历文件.txt?token=credential";
   store.write(db => db.prepare("INSERT INTO folders VALUES(1,?)").run(secret));
   const before = canonicalJson(store.logicalRows());
   trace.emit(
@@ -60,11 +60,27 @@ it("诊断只允许公开计数和摘要，未知错误与工作线程伪造字�
     time: 0,
   });
   trace.emit("commit", "rollback", {}, new Error("REPLICA_HTTP_503: " + secret));
+  for (const phase of [
+    "lifecycle",
+    "capture",
+    "plan",
+    "commit",
+    "transport",
+    "resource",
+    "conflict",
+  ] as const)
+    for (const code of ["ENOSPC", "EACCES", "REPLICA_FIELD_INVALID", "REPLICA_RESOURCE_GC_INVALID"])
+      trace.emit(
+        phase,
+        "unconfirmed",
+        { reason: secret, ...({ path: secret, title: secret, token: secret } as object) },
+        Object.assign(new Error(code + ": " + secret), { code })
+      );
   const text = JSON.stringify(trace.snapshot());
   expect(text).not.toContain(secret);
   expect(text).not.toContain("private actor");
   expect(text).not.toContain(namespace.source);
-  expect(events.at(-1)?.errorCode).toBe("REPLICA_HTTP_503");
+  expect(events.find(event => event.errorCode === "REPLICA_HTTP_503")?.phase).toBe("commit");
   expect(events.find(event => event.phase === "resource")?.tables).toEqual(["notes"]);
   expect(replicaDiagnosticError(new Error("REPLICA_PRIVATE_CREDENTIAL: " + secret))).toBe(
     "REPLICA_FAILURE"
@@ -74,7 +90,9 @@ it("诊断只允许公开计数和摘要，未知错误与工作线程伪造字�
     for (const rowHash of ["a".repeat(16), "b".repeat(16)])
       trace.changed("conflict", "prepared", { table: "notes", rowHash, conflicts: 1 });
   }
-  expect(events.filter(event => event.phase === "conflict")).toHaveLength(2);
+  expect(
+    events.filter(event => event.phase === "conflict" && event.action === "prepared")
+  ).toHaveLength(2);
   const throwing = new ReplicaDiagnostics({ ...namespace, actor: "private actor" }, () => {
     throw new Error(secret);
   });
