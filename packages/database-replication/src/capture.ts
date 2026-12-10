@@ -116,6 +116,8 @@ function captureRows(
   >();
   for (const change of changes) {
     const table = replicationTable(profile, change.table);
+    if (change.operation === "delete" && table.appendOnly)
+      throw new Error(`只追加记录不能删除: ${table.name}`);
     if (change.primaryKey.length !== table.columns.length)
       throw new Error("捕获时 schema 发生变化");
     const key = table.primaryKey.map(column => {
@@ -369,7 +371,6 @@ function captureRows(
     if (observed)
       for (const id of rowDependencies(observed)) if (id !== checkpointId) dependencies.add(id);
     if (change.operation === "delete") {
-      if (table.appendOnly) throw new Error(`只追加记录不能删除: ${table.name}`);
       mutations.push({ kind: "delete", row: binding.ref });
       continue;
     }
