@@ -59,25 +59,52 @@ export function mobilePdfSessionSync(
     check();
     return result;
   };
-  const coalesce = (operation: () => Promise<{ count: number; retry: boolean }>) => {
+  const coalesce = (
+    phase: "capture" | "apply",
+    operation: () => Promise<{ count: number; retry: boolean }>
+  ) => {
     let completed: string | undefined;
     return async () => {
       const previous = completed;
       completed = undefined;
+      const started = Date.now();
+      const detail = { tables: ["chat_session_records"], chat: 1 };
+      if (previous === undefined) diagnostics?.changed(phase, "start", detail);
       const observe = async () => {
         const value = await call<unknown>({ action: "observe" });
         if (value !== null && (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value)))
           throw new Error("会话输入见证无效，原材料保留");
         return value as string | null;
       };
-      const before = await observe();
-      if (before !== null && previous === before) {
-        completed = before;
-        return 0;
+      try {
+        const before = await observe();
+        if (before !== null && previous === before) {
+          completed = before;
+          return 0;
+        }
+        if (previous !== undefined)
+          diagnostics?.changed(phase, "start", {
+            ...detail,
+            scopeHash: before === null ? undefined : replicaDiagnosticId(before),
+          });
+        const result = await operation();
+        if (!result.retry && before !== null && (await observe()) === before) completed = before;
+        diagnostics?.emit(phase, "prepared", {
+          ...detail,
+          count: result.count,
+          waiting: Number(result.retry),
+          durationMs: Date.now() - started,
+        });
+        return result.count;
+      } catch (error) {
+        diagnostics?.emit(
+          phase,
+          "rollback",
+          { ...detail, durationMs: Date.now() - started },
+          error
+        );
+        throw error;
       }
-      const result = await operation();
-      if (!result.retry && before !== null && (await observe()) === before) completed = before;
-      return result.count;
     };
   };
   const access: Access = {
@@ -97,11 +124,11 @@ export function mobilePdfSessionSync(
       ),
   };
   return {
-    capture: coalesce(async () => ({
+    capture: coalesce("capture", async () => ({
       count: await prepareMobilePdfSessions(access, captured),
       retry: false,
     })),
-    receive: coalesce(() =>
+    receive: coalesce("apply", () =>
       receiveMobilePdfSessions(
         {
           ...access,

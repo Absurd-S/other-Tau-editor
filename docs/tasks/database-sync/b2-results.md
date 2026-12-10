@@ -5042,3 +5042,15 @@ Node与WASM的首批纯本机捕获、真实确认事务失败／重试通过；
 同一冻结手机库／文件副本及同一实际移动处理器／Rust端口，263会话和3459记录完整处理51100.291毫秒（前块113034.641毫秒，下降约55%）：捕获22246.585毫秒、接收26573.443毫秒。捕获／接收各3196次清单与小材料合并回复，仅各11次大材料分片续读；前块每轮3196次清单加3196次分片。原120秒预算保持；0新增事实、263份派生安装，随后稳定巡视仍只读取见证、0变化。Node进程峰值192480KiB，不含Rust聚合，不计手机成本。见cold-session-probe/aabfdff0-8aa0-4eb2-8122-6ec35c7f0a0a/summary.json与stage6-cold-session-material-probe.log。
 
 独立只读SQL原值／类型／隐藏rowid核对169表1914485行完全一致，12.535秒；输入及目标main／WAL核验期间SHA保持，原29事件／10发件／3459记录不变、捕获队列0，见同目录original-row-differences.json与stage6-session-material-originals.log。两端类型及Vite生产构建、数据库边界、文档与Rust格式检查通过；实际移动聊天12轮及3次COMMIT失败／1次损坏下载、重开和独立对账的现有契约99.63秒通过（包含清理，实际用例耗时见原日志），未选中的桌面项不计通过，见stage6-session-material-chat-pressure.log。文档检查仅2条既有notes超期警告。当前设备仍是旧包，正式手机ready／冷重开0 PUT、当前资源原字节／桌面对端和体积差距仍待终验，mainReplicationReleaseReady=false。
+
+## 阶段6当前真机接续与首个资源回调边界
+
+5b9e04afe专用Debug／Apple Development包118.977秒构建，普通主应用的工程／Info配置已恢复；代码签名、活动入口依赖图、嵌入入口文件名和原生REPLICA_READ_STALE检查通过，未修改主应用。原有资料／配对／未确认队列保留，ordinary resume观察480.794秒仍未就绪，已核对专用PID及可执行文件后停止；0 PUT不计冷重开通过，未运行依赖普通就绪的冷测试。
+
+实际启动：生命周期start位于43.222秒；事实规划94546毫秒、原生提交2184毫秒；632372行原基线处理191050毫秒，于334.810秒完成，随后跳过原29份编码。仅4条本机资源定位完成并准确确认；整个首个资源回调未返回，现有日志尚不能区分其内部资源处理、会话输入见证、捕获及接收的耗时，不将电脑51.100秒映射为手机通过。见physical-ios/stage6-current-5b9e04afe/{upgrade-result,bounded-timeline,embedded-frontend-proof}.json。
+
+915轮进程组采样观测峰值597467384字节，wholeRunPeakVerified=false；主库377786368字节、WAL181312字节，29事件／10发件／0未知状态，捕获批次与分片均0。独立只读169表1914485行、原值／SQL类型／隐藏rowid核验9.650秒：差异仅4条resource_local_files定位，其他事实、历史、身份和原队列逐值保全。4条定位无新增／丢失、同一blob文件后缀保持；实际从停机专用容器只读提取全部4份（7361字节），逐分片SHA及冻结原件逐字节核验一致。此证明只覆盖4份，余下全库原字节仍待终验。远端4790份原对象摘要保持，0新增、0 PUT。见该目录after-bound/{summary,locator-scope}.json、after-bound/audit/original-row-differences.json、after-bound/locator-bytes/summary.json及remote-originals-audit.json。
+
+本块为正式回调补充既有结构化诊断：资源阶段首次开始及慢轮次完成、实际发生的会话捕获／接收开始／完成／失败；未变化而跳过的巡视不产生开始／结束噪音，原值和附件内容不入日志。来源见证、成功标记、失败回退与接收租约逻辑保持。两端类型及现有移动综合契约42.337秒通过；新诊断尚未装入手机，不以缺少分段证据猜测具体阻塞点。下一项调查正式宿主每请求成本及有界批量材料读取，不原样再跑未就绪包，不重开阶段3，不新增持久检查点回执或归档表。
+
+已回收此前5份完成探针的9个可重建目标库／WAL／SHM，逻辑大小1888997376字节；源、最新目标、派生文件和全部核验报告保留。清理前确认无打开句柄并保存摘要，见stage6/completed-session-target-cleanup.json；物理回收量未单独测定。master再次获取仍为fdbef8425，无待合入提交。mainReplicationReleaseReady保持false，体积220—320MiB预期、正式HTTP冷重开、当前真机成本及未测Windows／Android平台缺口继续保留。

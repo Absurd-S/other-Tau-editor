@@ -382,7 +382,18 @@ export class MobileReplicaHost {
           this.registration.pollMilliseconds ?? 1000,
           resources &&
             (async () => {
+              const started = Date.now();
+              this.diagnostics.changed("resource", "start", { tables: ["resource_blobs"] });
               const progress = await resources.sync();
+              const durationMs = Date.now() - started;
+              if (durationMs >= 1000)
+                this.diagnostics.emit("resource", "prepared", {
+                  tables: ["resource_blobs"],
+                  count: progress.examined,
+                  pending: progress.pending,
+                  failed: progress.failed.length,
+                  durationMs,
+                });
               await sessions?.capture();
               await sessions?.receive();
               return progress;
