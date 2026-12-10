@@ -217,6 +217,32 @@ export class ReplicaIdentities {
           .get(ref.table, ref.key, ref.birth);
     return local == null ? undefined : { ref, local: decodeStoredKey(local) };
   }
+  byReferences(refs: readonly RowReference[]): IdentityBinding[] {
+    if (!this.integerRows)
+      return refs.flatMap(ref => {
+        const binding = this.byReference(ref);
+        return binding ? [binding] : [];
+      });
+    const requested = new Map(refs.map(ref => [this.key(ref).toString("hex"), ref]));
+    const keys = [...requested.keys()],
+      result: IdentityBinding[] = [];
+    for (let start = 0; start < keys.length; start += 128) {
+      const page = keys.slice(start, start + 128);
+      const rows = this.statement(
+        `SELECT row_key,table_name,local_key FROM replica_identity WHERE row_key IN(${page.map(() => "?").join(",")})`
+      ).all(...page.map(key => Buffer.from(key, "hex"))) as {
+        row_key: Uint8Array;
+        table_name: string;
+        local_key: Uint8Array | null;
+      }[];
+      for (const row of rows) {
+        const ref = requested.get(Buffer.from(row.row_key).toString("hex"));
+        if (!ref || row.table_name !== ref.table) throw damagedReplicaStorage();
+        if (row.local_key !== null) result.push({ ref, local: decodeStoredKey(row.local_key) });
+      }
+    }
+    return result;
+  }
   binding(table: string, local: readonly SqlValue[]): IdentityBinding | undefined {
     const find = this.statement(
       this.integerRows

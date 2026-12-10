@@ -10,6 +10,7 @@ import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 import { createHash } from "./crypto";
 import { StoredValueReader, damagedReplicaStorage } from "./stored-values";
 import type { ReplicaPhysicalRows } from "./physical-rows";
+import type { StoredReplicaRow } from "./row-encoding";
 
 export const REPLICA_ROW_WITNESS_PREFIX = Buffer.from([0x54, 0x57, 1, 0]);
 export interface ReplicaRowWitness {
@@ -93,15 +94,54 @@ export class ReplicaRowWitnesses {
     encoding.writeVarUint8Array(encoder, Buffer.from(hash, "hex"));
     return Buffer.from(encoding.toUint8Array(encoder));
   }
-  restore = (ref: RowReference, witness: ReplicaRowWitness): LogicalRow => {
-    const origin = this.origin.get(witness.origin) as Origin | undefined;
+  pageReader(records: readonly StoredReplicaRow[]) {
+    const origins = new Map<number, Origin>();
+    const groups = new Map<string, RowReference[]>();
+    let bytes = 0;
+    for (const record of records) {
+      const witness = readReplicaRowWitness(record.payload);
+      if (!witness) continue;
+      bytes += witness.bytes;
+      if (records.length > 1000 || bytes > 4 * 1024 * 1024) return this.restore;
+      let origin = origins.get(witness.origin);
+      if (!origin) {
+        origin = this.origin.get(witness.origin) as Origin | undefined;
+        if (!origin) throw damagedReplicaStorage();
+        origins.set(witness.origin, origin);
+      }
+      const group = groups.get(origin.profile_hash) ?? [];
+      group.push({ table: record.table_name, key: record.global_key, birth: record.birth });
+      groups.set(origin.profile_hash, group);
+    }
+    const budget = { bytes: 4 * 1024 * 1024 };
+    const pages = new Map(
+      [...groups].map(([hash, refs]) => [hash, this.physical(hash).page(refs, budget)])
+    );
+    return (ref: RowReference, witness: ReplicaRowWitness): LogicalRow => {
+      const origin = origins.get(witness.origin);
+      if (!origin) throw damagedReplicaStorage();
+      return this.restoreOrigin(ref, witness, origin, pages.get(origin.profile_hash));
+    };
+  }
+  restore = (ref: RowReference, witness: ReplicaRowWitness): LogicalRow =>
+    this.restoreOrigin(ref, witness, this.origin.get(witness.origin) as Origin | undefined);
+  private restoreOrigin(
+    ref: RowReference,
+    witness: ReplicaRowWitness,
+    origin: Origin | undefined,
+    physical?: ReplicaPhysicalRows
+  ): LogicalRow {
     if (!origin) throw damagedReplicaStorage();
     const lifecycle: Stamp = {
       actor: origin.actor,
       clock: origin.clock,
       sequence: origin.sequence,
     };
-    const row = this.physical(origin.profile_hash).reconstruct(ref, lifecycle, origin.event_id);
+    const row = (physical ?? this.physical(origin.profile_hash)).reconstruct(
+      ref,
+      lifecycle,
+      origin.event_id
+    );
     if (!row) throw damagedReplicaStorage();
     const bytes = encodeUtf8(canonicalJson(row));
     if (
@@ -110,7 +150,7 @@ export class ReplicaRowWitnesses {
     )
       throw damagedReplicaStorage();
     return row;
-  };
+  }
   retainUnknownRows(): void {
     if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='replica_unknown_state'").get())
       return;

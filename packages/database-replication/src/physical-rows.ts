@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import {
   canonicalJson,
+  referenceKey,
   sqlValue,
   type LogicalRow,
   type ReplicaCodecs,
@@ -17,8 +18,11 @@ import { encodeReplicaSqlFields, replicaSqlReader } from "./sql-fields";
 
 export interface ReplicaPhysicalIdentity {
   byReference(ref: RowReference): IdentityBinding | undefined;
+  byReferences?(refs: readonly RowReference[]): IdentityBinding[];
   binding(table: string, key: readonly SqlValue[]): IdentityBinding | undefined;
 }
+
+type PageRow = { binding: IdentityBinding; values?: NativeScalar[] };
 
 /** 只读重建无法证明的行继续使用完整逻辑载荷。 */
 export class ReplicaPhysicalRows {
@@ -32,7 +36,8 @@ export class ReplicaPhysicalRows {
     private readonly profile: ReplicationProfile,
     private readonly codecs: ReplicaCodecs,
     private readonly policies: Readonly<Record<string, TablePolicy>>,
-    private readonly identity: ReplicaPhysicalIdentity
+    private readonly identity: ReplicaPhysicalIdentity,
+    private readonly pageRows?: ReadonlyMap<string, PageRow>
   ) {
     this.unknown = db
       .prepare("SELECT 1 FROM sqlite_schema WHERE name='replica_unknown_state'")
@@ -41,6 +46,81 @@ export class ReplicaPhysicalRows {
           "SELECT 1 FROM replica_unknown_state WHERE table_name=? AND global_key=? AND birth=? LIMIT 1"
         )
       : undefined;
+  }
+  page(refs: readonly RowReference[], budget = { bytes: 4 * 1024 * 1024 }): ReplicaPhysicalRows {
+    if (refs.length > 1000) throw new Error("REPLICA_CAPACITY: 物理重建页超过预算");
+    const bindings =
+      this.identity.byReferences?.(refs) ??
+      refs.flatMap(ref => {
+        const binding = this.identity.byReference(ref);
+        return binding ? [binding] : [];
+      });
+    const rows = new Map<string, PageRow>();
+    for (const binding of bindings) rows.set(referenceKey(binding.ref), { binding });
+    for (const table of this.profile.tables) {
+      if (
+        !table.appendOnly ||
+        table.fields.some(
+          field => field.codec && this.codecs[field.codec]?.physicalReconstruction !== true
+        )
+      )
+        continue;
+      const selected = bindings.filter(binding => binding.ref.table === table.name);
+      if (!selected.length) continue;
+      const sql = replicaSqlReader(this.db, table);
+      const columns = table.primaryKey.map(column =>
+        table.columns.findIndex(item => item.name === column)
+      );
+      const addresses = new Map(
+        selected.map(binding => [canonicalJson(binding.local), binding.ref])
+      );
+      const size = Math.max(1, Math.floor(128 / table.primaryKey.length));
+      for (let start = 0; start < selected.length; start += size) {
+        const page = selected.slice(start, start + size);
+        const predicate = `(${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")})`;
+        const where = page.map(() => predicate).join(" OR ");
+        const parameters = page.flatMap(binding => binding.local.map(bindValue));
+        const sizes = table.columns
+          .map(column => {
+            const name = quoteIdentifier(column.name);
+            return `CASE typeof(${name}) WHEN 'text' THEN octet_length(${name}) WHEN 'blob' THEN octet_length(${name}) ELSE 8 END`;
+          })
+          .join("+");
+        const bytes = Number(
+          this.db
+            .prepare(
+              `SELECT COALESCE(sum(${sizes}),0) FROM ${quoteIdentifier(table.name)} WHERE ${where}`
+            )
+            .pluck()
+            .get(...parameters)
+        );
+        if (!Number.isSafeInteger(bytes) || bytes < 0)
+          throw new Error("REPLICA_STORAGE_DAMAGED: 物理重建页大小损坏");
+        if (bytes > budget.bytes) {
+          for (const binding of page) rows.delete(referenceKey(binding.ref));
+          continue;
+        }
+        budget.bytes -= bytes;
+        const found = this.db
+          .prepare(`${sql.select} WHERE ${where}`)
+          .raw()
+          .all(...parameters) as NativeScalar[][];
+        for (const input of found) {
+          const values = sql.decode(input);
+          const ref = addresses.get(canonicalJson(columns.map(index => sqlValue(values[index]!))));
+          if (!ref) throw new Error("REPLICA_STORAGE_DAMAGED: 物理重建页返回了其他身份");
+          rows.get(referenceKey(ref))!.values = values;
+        }
+      }
+    }
+    return new ReplicaPhysicalRows(
+      this.db,
+      this.profile,
+      this.codecs,
+      this.policies,
+      this.identity,
+      rows
+    );
   }
   reconstruct(ref: RowReference, lifecycle: Stamp, event: string): LogicalRow | undefined {
     const table = this.profile.tables.find(table => table.name === ref.table);
@@ -51,26 +131,31 @@ export class ReplicaPhysicalRows {
       )
     )
       return;
-    const binding = this.identity.byReference(ref);
+    const cached = this.pageRows?.get(referenceKey(ref));
+    const binding = cached?.binding ?? this.identity.byReference(ref);
     if (!binding) return;
-    let reader = this.readers.get(table.name);
-    if (!reader) {
-      const sql = replicaSqlReader(this.db, table);
-      reader = {
-        statement: this.db
-          .prepare(
-            `${sql.select} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-          )
-          .raw(),
-        decode: sql.decode,
-      };
-      this.readers.set(table.name, reader);
+    if (cached && !cached.values) return;
+    let values = cached?.values;
+    if (!values) {
+      let reader = this.readers.get(table.name);
+      if (!reader) {
+        const sql = replicaSqlReader(this.db, table);
+        reader = {
+          statement: this.db
+            .prepare(
+              `${sql.select} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+            )
+            .raw(),
+          decode: sql.decode,
+        };
+        this.readers.set(table.name, reader);
+      }
+      const input = reader.statement.get(...binding.local.map(bindValue)) as
+        | NativeScalar[]
+        | undefined;
+      if (!input) return;
+      values = reader.decode(input);
     }
-    const input = reader.statement.get(...binding.local.map(bindValue)) as
-      | NativeScalar[]
-      | undefined;
-    if (!input) return;
-    const values = reader.decode(input);
     const row = Object.fromEntries(
       table.columns.map((column, index) => [column.name, sqlValue(values[index]!)])
     );

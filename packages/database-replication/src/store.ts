@@ -959,17 +959,16 @@ export class ReplicaStore {
     const original = this.originalCheckpointIdentity();
     if (records.length > 1000 || original.profile !== origin.profile || original.id !== origin.id)
       throw new Error("REPLICA_CHECKPOINT_SOURCE_CHANGED: 原基线读取范围变化");
-    return readLogicalRows(
-      records.map(record =>
-        decodeStoredRow(
-          record,
-          () => encodeUtf8(original.id),
-          0xffffffff,
-          replicaRowWitnesses(this.driver.db)?.restore
-        )
-      ),
-      this.#history.storedProfile(original.profile)
-    );
+    const read = () => {
+      const restore = replicaRowWitnesses(this.driver.db)?.pageReader(records);
+      return readLogicalRows(
+        records.map(record =>
+          decodeStoredRow(record, () => encodeUtf8(original.id), 0xffffffff, restore)
+        ),
+        this.#history.storedProfile(original.profile)
+      );
+    };
+    return this.driver.db.inTransaction ? read() : this.driver.db.transaction(read).deferred();
   }
   *logicalRowPages(table?: string): Generator<LogicalRow[]> {
     if (table !== undefined && !this.profile.tables.some(item => item.name === table))

@@ -922,6 +922,19 @@ it.each(["Node", "WASM"] as const)(
       expect(readReplicaRowWitness(typedPayload)).toMatchObject({
         sha256: createHash("sha256").update(canonicalJson(typedOriginal)).digest("hex"),
       });
+      const storage = new ReplicaRows(db, store.profile);
+      const records = original.rows.map(row => {
+        const record = storage.baselineRecord(row.ref, 4 * 1024 * 1024);
+        if (!record) throw new Error("original baseline page record absent");
+        return record;
+      });
+      const readPage = () => store.readBaselineRecords(records, original);
+      expect(canonicalJson(readPage())).toBe(canonicalJson(original.rows));
+      const title = db.prepare("SELECT title FROM notes WHERE id=41").pluck().get();
+      db.prepare("UPDATE notes SET title='changed after previous page' WHERE id=41").run();
+      expect(readPage).toThrow("REPLICA_STORAGE_DAMAGED");
+      db.prepare("UPDATE notes SET title=? WHERE id=41").run(title);
+      expect(canonicalJson(readPage())).toBe(canonicalJson(original.rows));
       expect(db.pragma("foreign_key_check")).toEqual([]);
       expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
       const profiles = new Map(),

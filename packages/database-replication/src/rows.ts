@@ -191,6 +191,9 @@ export class ReplicaRows {
   byReference(ref: RowReference): IdentityBinding | undefined {
     return this.records.identities.byReference(ref);
   }
+  byReferences(refs: readonly RowReference[]): IdentityBinding[] {
+    return this.records.identities.byReferences(refs);
+  }
   baselineCount(): number {
     return this.records.count("baseline");
   }
