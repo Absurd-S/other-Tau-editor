@@ -8,7 +8,15 @@ const Database = createRequire(path.resolve("apps/desktop/package.json"))("bette
 const [source, target, output, ...flags] = process.argv.slice(2);
 assert(source && target && output);
 assert.notEqual(path.resolve(source), path.resolve(target), "metadata-audit-needs-distinct-files");
-assert(flags.every(flag => ["--subset", "--baseline-only", "--preserve-bindings"].includes(flag)));
+assert(
+  flags.every(flag =>
+    ["--subset", "--baseline-only", "--preserve-bindings", "--bindings-only"].includes(flag)
+  )
+);
+assert(
+  !flags.includes("--bindings-only") ||
+    (flags.includes("--preserve-bindings") && !flags.includes("--baseline-only"))
+);
 function sha(file) {
   const digest = crypto.createHash("sha256"),
     fd = fs.openSync(file, "r"),
@@ -33,6 +41,7 @@ try {
     const db = new Database(file, { readonly: true, fileMustExist: true });
     dbs.push(db);
     db.pragma("query_only=ON");
+    db.pragma("cache_size=-32768");
     db.exec("BEGIN");
     assert.equal(db.pragma("integrity_check", { simple: true }), "ok");
     assert.deepEqual(db.pragma("foreign_key_check"), []);
@@ -43,6 +52,7 @@ try {
     subset: flags.includes("--subset"),
     baselineOnly: flags.includes("--baseline-only"),
     preserveBindings: flags.includes("--preserve-bindings"),
+    bindingsOnly: flags.includes("--bindings-only"),
   });
 } finally {
   for (const db of dbs) db.close();

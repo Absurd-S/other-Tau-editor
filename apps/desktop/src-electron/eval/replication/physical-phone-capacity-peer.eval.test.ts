@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { decodeReplicaPeerRecord } from "@tau/db-schema/replication";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
@@ -24,11 +25,17 @@ import {
 } from "@tau/database-replication/main/profile-material";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { AutomaticReplicaSync, type ReplicaDataScope } from "@tau/database-replication/transport";
+import {
+  AutomaticReplicaSync,
+  bytesHash,
+  libraryObjectRoot,
+  type ReplicaDataScope,
+} from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
+import { ensureMainSchema } from "../../main/modules/main-schema";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
@@ -96,7 +103,8 @@ it.runIf(!!process.env.TAU_PHYSICAL_FULL_PEER)(
       );
     const sourceHash = await hash(source),
       phoneHash = await hash(phone),
-      pristinePhoneHash = await hash(pristinePhone);
+      pristinePhoneHash = await hash(pristinePhone),
+      providerInputHash = await hash(join(input, "objects.db"));
     expect(sourceHash).toBe(fixture.sourceSha256);
     const directory = resolve("../../output/replica-business/phone-capacity-peer", randomUUID());
     mkdirSync(directory, { recursive: true });
@@ -110,6 +118,7 @@ it.runIf(!!process.env.TAU_PHYSICAL_FULL_PEER)(
       phoneCopy = new Database(mappedPhone);
     const phoneActor = phoneCopy.prepare("SELECT actor_id FROM replica_state").pluck().get();
     try {
+      ensureMainSchema(copy);
       const files = join(directory, "original-resources");
       mkdirSync(files);
       for (const row of copy
@@ -192,10 +201,29 @@ it.runIf(!!process.env.TAU_PHYSICAL_FULL_PEER)(
               (await describeMainReplicaSchemaHistory(db, anchor, profile, SCHEMA_REVISION))?.bytes,
           }
         );
-      const puts: string[] = [];
+      const puts: string[] = [],
+        uploaded = new Map<string, Uint8Array>();
+      const originalProvider = new Database(join(input, "objects.db"), { readonly: true });
+      const originalNames = new Set(
+        originalProvider.prepare("SELECT name FROM objects").pluck().all() as string[]
+      );
+      originalProvider.close();
+      expect(originalNames.size).toBeGreaterThan(0);
       class ObservedProvider extends LoopbackReplicaProvider {
         override async putImmutable(name: string, bytes: Uint8Array) {
+          // v2首次接管允许发布本设备水位，既有对象仍禁止重传。
+          expect(originalNames.has(name)).toBe(false);
+          const record = decodeReplicaPeerRecord(bytes);
+          expect(record.kind).toBe("watermark");
+          expect(record.source).toBe(configuration.sourceId);
+          expect(record.epoch).toBe(configuration.epoch);
+          expect(record.actor).toBe(configuration.actor);
+          expect(record.issuer).toBe(configuration.actor);
+          expect(name).toBe(
+            `${libraryObjectRoot(record.source, record.epoch)}peers/${bytesHash(Buffer.from(record.actor))}/${bytesHash(bytes)}.json`
+          );
           puts.push(name);
+          uploaded.set(name, Uint8Array.from(bytes));
           await super.putImmutable(name, bytes);
         }
       }
@@ -231,10 +259,20 @@ it.runIf(!!process.env.TAU_PHYSICAL_FULL_PEER)(
             .get(marker)
         )
       ).toBe(1);
-      expect(puts).toEqual([]);
+      expect(new Set(puts).size).toBe(puts.length);
+      const receivePeerPuts = [...puts];
+      for (const bytes of uploaded.values()) {
+        const row = current.driver.db
+          .prepare("SELECT payload,status,published FROM replica_peer_records WHERE digest=?")
+          .get(bytesHash(bytes)) as { payload: Buffer; status: string; published: bigint };
+        expect(row.payload).toEqual(Buffer.from(bytes));
+        expect(row.status).toBe("known");
+        expect(row.published).toBe(1n);
+      }
       await sync?.stop();
       store?.close();
       store = undefined;
+      puts.length = 0;
       const reopened = await start();
       expect(puts).toEqual([]);
       expect(reopened.driver.db.pragma("integrity_check", { simple: true })).toBe("ok");
@@ -245,6 +283,7 @@ it.runIf(!!process.env.TAU_PHYSICAL_FULL_PEER)(
       expect(await hash(source)).toBe(sourceHash);
       expect(await hash(phone)).toBe(phoneHash);
       expect(await hash(pristinePhone)).toBe(pristinePhoneHash);
+      expect(await hash(join(input, "objects.db"))).toBe(providerInputHash);
       const report = {
         passed: true,
         directory,
@@ -263,7 +302,11 @@ it.runIf(!!process.env.TAU_PHYSICAL_FULL_PEER)(
         pristinePhoneHash,
         sourceAndPristinePhoneUnchanged: true,
         actualPhoneInput: marker,
-        receiveAndColdPuts: 0,
+        receiveDataPuts: 0,
+        receivePeerPuts,
+        coldPuts: 0,
+        providerInputHash,
+        schemaRevision: SCHEMA_REVISION,
         livePhoneProviderWritten: false,
         providerConsistentCopy: true,
         physicalPhoneSnapshot: true,

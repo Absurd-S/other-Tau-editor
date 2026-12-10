@@ -27,6 +27,7 @@ import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
 import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import {
   decodeStoredKey,
+  encodeStoredKey,
   encodeStoredReference,
   decodeStoredReference,
   storedReferenceRange,
@@ -946,6 +947,43 @@ it.each(["Node", "WASM"] as const)(
         expect(compareMetadata(before, after, { preserveBindings: true }).rows).toBe(
           original.rows.length + 1
         );
+        expect(
+          compareMetadata(before, after, { bindingsOnly: true, preserveBindings: true })
+        ).toMatchObject({
+          bindingsOnly: true,
+          rows: 0,
+          payloads: 0,
+          identities: Number(
+            auditSource.prepare("SELECT count(*) FROM replica_identity").pluck().get()
+          ),
+        });
+        const address = new ReplicaIdentities(auditTarget).address(row.ref),
+          local = auditTarget
+            .prepare("SELECT local_key FROM replica_identity WHERE id=?")
+            .pluck()
+            .get(address);
+        auditTarget
+          .prepare("UPDATE replica_identity SET local_key=? WHERE id=?")
+          .run(encodeStoredKey([{ kind: "integer", value: "9876543210" }]), address);
+        expect(() =>
+          compareMetadata(before, after, { bindingsOnly: true, preserveBindings: true })
+        ).toThrow("original-local-binding-differs");
+        auditTarget
+          .prepare("UPDATE replica_identity SET local_key=? WHERE id=?")
+          .run(local, address);
+        const reference = auditTarget
+            .prepare("SELECT row_key FROM replica_identity WHERE id=?")
+            .pluck()
+            .get(address) as Buffer,
+          damagedReference = Buffer.from(reference);
+        damagedReference[damagedReference.length - 1] ^= 1;
+        auditTarget
+          .prepare("UPDATE replica_identity SET row_key=? WHERE id=?")
+          .run(damagedReference, address);
+        expect(() => [...after.identities()]).toThrow("reference-crc-mismatch");
+        auditTarget
+          .prepare("UPDATE replica_identity SET row_key=? WHERE id=?")
+          .run(reference, address);
         const corrupt = Buffer.from(payload);
         corrupt[corrupt.length - 1] ^= 1;
         auditTarget

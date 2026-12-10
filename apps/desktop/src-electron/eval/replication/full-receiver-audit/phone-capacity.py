@@ -7,7 +7,11 @@ root = Path(sys.argv[1]).resolve()
 summary = json.loads((root / 'summary.json').read_text())
 assert summary['passed'] and summary['sourceAndPristinePhoneUnchanged']
 assert summary['physicalPhoneSnapshot'] and summary['providerConsistentCopy']
-assert not summary['livePhoneProviderWritten'] and summary['receiveAndColdPuts'] == 0
+assert not summary['livePhoneProviderWritten']
+if 'receivePeerPuts' in summary:
+    assert summary['receiveDataPuts'] == summary['coldPuts'] == 0
+else:
+    assert summary['receiveAndColdPuts'] == 0
 base = Path.cwd() / 'output/replica-business'
 
 def owned(value):
@@ -23,12 +27,16 @@ def sha(file):
     return digest.hexdigest()
 
 def open_db(file):
+    opened = time.monotonic()
+    print(json.dumps({'auditPhase': 'integrity', 'file': file.name, 'outcome': 'start'}), flush=True)
     db = sqlite3.connect(file.as_uri() + '?mode=ro', uri=True)
     db.text_factory = bytes
     db.execute('PRAGMA query_only=ON')
+    db.execute('PRAGMA cache_size=-32768')
     db.execute('BEGIN')
     assert db.execute('PRAGMA integrity_check').fetchall() == [(b'ok',)]
     assert not db.execute('PRAGMA foreign_key_check').fetchall()
+    print(json.dumps({'auditPhase': 'integrity', 'file': file.name, 'outcome': 'complete', 'seconds': time.monotonic() - opened}), flush=True)
     return db
 
 def captured_batches(db):
@@ -78,6 +86,43 @@ before = list(map(sha, [source, target, original, pristine]))
 assert before[0] == summary['sourceSha256'] and before[2] == fixture['sourceSha256']
 assert before[3] == summary['pristinePhoneHash']
 left, right, old, relay = map(open_db, [source, target, original, owned(root / 'relay.db')])
+peer_uploads, preserved_objects = 0, 0
+if 'receivePeerPuts' in summary:
+    original_provider_file = owned(capacity / 'objects.db')
+    provider_hash = sha(original_provider_file)
+    assert provider_hash == summary['providerInputHash']
+    original_provider = open_db(original_provider_file)
+    original_names = set()
+    for name, digest, raw in original_provider.execute('SELECT name,hash,bytes FROM objects'):
+        assert relay.execute('SELECT hash,bytes FROM objects WHERE name=?', (name.decode(),)).fetchone() == (digest, raw), 'existing-provider-object-rewritten'
+        assert hashlib.sha256(raw).hexdigest() == digest.decode()
+        original_names.add(name.decode())
+    assert original_names, 'original-provider-scan-empty'
+    preserved_objects = len(original_names)
+    added = {name.decode() for name, in relay.execute('SELECT name FROM objects')} - original_names
+    assert len(set(summary['receivePeerPuts'])) == len(summary['receivePeerPuts'])
+    assert added == set(summary['receivePeerPuts']), 'unexpected-provider-object-published'
+    source_id, epoch, actor, profile, checkpoint = right.execute('SELECT source_id,epoch,actor_id,profile_hash,checkpoint FROM replica_state').fetchone()
+    prefix = 'tau-replica-v1/' + hashlib.sha256(json.dumps([source_id.decode(), epoch.decode()], ensure_ascii=False, separators=(',', ':')).encode()).hexdigest() + '/'
+    for name in added:
+        digest, raw = relay.execute('SELECT hash,bytes FROM objects WHERE name=?', (name,)).fetchone()
+        value = json.loads(raw)
+        assert value['format'] == 'tau-replica-peer' and value['version'] == 1 and value['kind'] == 'watermark'
+        assert value['source'] == source_id.decode() and value['epoch'] == epoch.decode()
+        assert value['actor'] == value['issuer'] == actor.decode()
+        assert value['profile'] == profile.decode() and value['checkpoint'] == json.loads(checkpoint)['id']
+        assert value['protocolEpoch'] == 2 and value['schemaRevision'] == summary['schemaRevision']
+        assert hashlib.sha256(raw).hexdigest() == digest.decode()
+        assert name == prefix + 'peers/' + hashlib.sha256(actor).hexdigest() + '/' + digest.decode() + '.json'
+        assert right.execute('SELECT payload,status,actor_id,issuer_id,kind,published FROM replica_peer_records WHERE digest=?', (digest.decode(),)).fetchone() == (raw, b'known', actor, actor, b'watermark', 1)
+        for device, position in value['applied'].items():
+            assert isinstance(position, str) and str(int(position)) == position and int(position) >= 0
+            contiguous = right.execute("SELECT count(DISTINCT e.sequence) FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE e.actor=? AND e.sequence<=? AND e.equivocated=0 AND a.status='applied'", (device, int(position))).fetchone()[0]
+            assert contiguous == int(position), 'watermark-claims-unapplied-event'
+        peer_uploads += 1
+    original_provider.rollback()
+    original_provider.close()
+    assert sha(original_provider_file) == provider_hash
 offline_file = owned(json.loads((capacity / 'offline-phone-sql.json').read_text())['database'])
 assert offline_file.is_relative_to(Path(sequence['offlineSnapshot']).resolve() / 'audit')
 assert fixture['name'] in offline_file.parts, 'offline-snapshot-library-mismatch'
@@ -118,6 +163,20 @@ def compare(sql, name):
     assert count, (name, 'empty scan')
     counts[name] = count
 
+# 跨设备本机编号独立；升级保全须与同一手机的原冻结状态核对。
+previous_phone = owned(sequence.get('stage6PreviousPhoneDatabase', offline_file))
+previous_hash = sha(previous_phone)
+previous = open_db(previous_phone)
+for sql in ["SELECT source_id,epoch,actor_id FROM replica_state", "SELECT value FROM schema_meta WHERE key='local_generation'"]:
+    assert previous.execute(sql).fetchall() == left.execute(sql).fetchall(), 'binding-proof-needs-same-phone-scope'
+previous.rollback()
+previous.close()
+binding_flags = ['--bindings-only', '--preserve-bindings']
+if 'stage6PreviousPhoneDatabase' not in sequence:
+    binding_flags.append('--subset')
+preserved_bindings = compare_metadata(previous_phone, source, root / 'independent-phone-binding-metadata.json', *binding_flags)['identities']
+assert sha(previous_phone) == previous_hash
+
 metadata = compare_metadata(source, target, root / 'independent-phone-metadata.json')
 counts.update(logicalRows=metadata['rows'], identityBindings=metadata['identities'])
 for name, sql in [
@@ -141,7 +200,7 @@ for db in [left, right]:
     for payload, manifest in db.execute('SELECT e.payload,p.manifest FROM replica_outbox o JOIN replica_events e ON e.id=o.event_id LEFT JOIN replica_publication_members m ON m.event_id=e.id LEFT JOIN replica_publications p ON p.id=m.publication_id'):
         expected_frame = (payload, json.loads(manifest) if manifest else None)
         assert expected_frame in remote_events, 'unconfirmed-outbox-payload-or-group'
-old_rows = compare_metadata(original, source, root / 'independent-phone-original-metadata.json', '--subset', '--baseline-only', '--preserve-bindings')['rows']
+old_rows = compare_metadata(original, source, root / 'independent-phone-original-metadata.json', '--subset', '--baseline-only')['rows']
 assert old_rows > 600000
 for row in old.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events'):
     assert left.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events WHERE id=?', (row[0].decode(),)).fetchone() == row, 'old-event-lost-or-rewritten'
@@ -194,6 +253,6 @@ input_file = root / 'expected-phone-document-inputs.json'
 # 此轮真实操作是新建正文；没有伪造一次编辑来制造归档历史。
 input_file.write_text(json.dumps([{'document': input_document, 'text': '容量验收新增正文 ' + fixture['id'], 'currentOnly': True}]) + '\n')
 subprocess.run(['node', str(Path(__file__).with_name('history.cjs')), str(source), str(target), str(root), sys.argv[3], str(input_file)], check=True, cwd=Path.cwd())
-result = {'passed': True, 'physicalPhoneSnapshot': True, 'independentReadOnlyAudit': True, 'counts': counts, 'preservedOriginalBaselines': old_rows, 'offlineDurableCapture': offline_capture, 'preservedPhoneQueue': offline_queue, 'rawResourceFiles': files, 'rawResourceChunks': parts, 'rawResourceBytes': total, 'excludedResources': len(excluded), 'retainedUnavailableResources': len(unavailable), 'resourcesWithoutLocalOriginal': len(missing), 'sourceAndPristinePhoneUnchanged': True, 'actualOfflineInputPresentInBothReplicas': True, 'coldPuts': 0, 'fullObjectiveComplete': False, 'seconds': time.monotonic() - started}
+result = {'passed': True, 'physicalPhoneSnapshot': True, 'independentReadOnlyAudit': True, 'counts': counts, 'preservedOriginalBaselines': old_rows, 'preservedSamePhoneBindings': preserved_bindings, 'offlineDurableCapture': offline_capture, 'preservedPhoneQueue': offline_queue, 'rawResourceFiles': files, 'rawResourceChunks': parts, 'rawResourceBytes': total, 'excludedResources': len(excluded), 'retainedUnavailableResources': len(unavailable), 'resourcesWithoutLocalOriginal': len(missing), 'sourceAndPristinePhoneUnchanged': True, 'actualOfflineInputPresentInBothReplicas': True, 'preservedProviderObjects': preserved_objects, 'initialDeviceWatermarkObjects': peer_uploads, 'coldPuts': 0, 'fullObjectiveComplete': False, 'seconds': time.monotonic() - started}
 (root / 'independent-phone-capacity-audit.json').write_text(json.dumps(result, indent=2) + '\n')
 print(json.dumps(result))

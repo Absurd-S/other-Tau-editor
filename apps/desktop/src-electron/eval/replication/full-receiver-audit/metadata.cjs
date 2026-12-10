@@ -28,6 +28,17 @@ function crc(bytes, seed = 0) {
   for (const byte of bytes) value = (value >>> 8) ^ crcTable[(value ^ byte) & 255];
   return (value ^ 0xffffffff) >>> 0;
 }
+const referenceSeeds = new WeakMap();
+function freezeBasis(value) {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) freezeBasis(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+function referenceSeed(basis) {
+  return referenceSeeds.get(basis) ?? crc(Buffer.from(canonical(basis)));
+}
 class Reader {
   constructor(bytes) {
     this.bytes = bytes;
@@ -213,7 +224,7 @@ function referenceBytes(ref, basis) {
     ...(ref.birth === basis.sharedBirth ? [] : [referenceText(ref.birth)]),
   ]);
   const check = Buffer.alloc(4);
-  check.writeUInt32BE(crc(body, crc(Buffer.from(canonical(basis)))));
+  check.writeUInt32BE(crc(body, referenceSeed(basis)));
   return Buffer.concat([body, check]);
 }
 function reference(raw, basis) {
@@ -221,7 +232,7 @@ function reference(raw, basis) {
   assert.equal(raw[1], 2);
   assert.equal(
     raw.readUInt32BE(raw.length - 4),
-    crc(raw.subarray(0, -4), crc(Buffer.from(canonical(basis)))),
+    crc(raw.subarray(0, -4), referenceSeed(basis)),
     "reference-crc-mismatch"
   );
   const reader = new Reader(raw.subarray(2, -4));
@@ -330,7 +341,8 @@ class Metadata {
       const material = JSON.parse(String(raw));
       assert.equal(hash(canonical(material.basis)), material.sha256);
       assert.equal(material.version, 2);
-      this.basis = material.basis;
+      this.basis = freezeBasis(material.basis);
+      referenceSeeds.set(this.basis, crc(Buffer.from(canonical(this.basis))));
     }
     const header = this.get(`SELECT checkpoint FROM ${this.prefix}replica_state WHERE id='main'`);
     this.dictionary = Buffer.from(JSON.parse(String(header.checkpoint)).id);
@@ -716,20 +728,21 @@ class Metadata {
 }
 function compareMetadata(source, target, options = {}) {
   const result = { rows: 0, identities: 0, payloads: 0, nonNullPayloads: 0 };
-  for (const row of source.rows()) {
-    const received = target.row(row.ref);
-    assert(received, "missing-logical-row");
-    for (const kind of options.baselineOnly ? ["baseline"] : ["baseline", "materialized"]) {
-      assert(
-        canonical(target.logical(received[kind], row.ref)) ===
-          canonical(source.logical(row[kind], row.ref)),
-        `logical-${kind}-differs`
-      );
-      result.payloads++;
-      if (row[kind] !== null) result.nonNullPayloads++;
+  if (!options.bindingsOnly)
+    for (const row of source.rows()) {
+      const received = target.row(row.ref);
+      assert(received, "missing-logical-row");
+      for (const kind of options.baselineOnly ? ["baseline"] : ["baseline", "materialized"]) {
+        assert(
+          canonical(target.logical(received[kind], row.ref)) ===
+            canonical(source.logical(row[kind], row.ref)),
+          `logical-${kind}-differs`
+        );
+        result.payloads++;
+        if (row[kind] !== null) result.nonNullPayloads++;
+      }
+      result.rows++;
     }
-    result.rows++;
-  }
   for (const identity of source.identities()) {
     const received = target.binding(identity.ref);
     assert(received, "missing-global-identity");
@@ -742,14 +755,20 @@ function compareMetadata(source, target, options = {}) {
     result.identities++;
   }
   if (!options.subset) {
-    let rows = 0;
-    for (const _row of target.rows()) rows++;
-    assert.equal(rows, result.rows, "logical-row-count-differs");
+    if (!options.bindingsOnly) {
+      let rows = 0;
+      for (const _row of target.rows()) rows++;
+      assert.equal(rows, result.rows, "logical-row-count-differs");
+    }
     let identities = 0;
     for (const _identity of target.identities()) identities++;
     assert.equal(identities, result.identities, "identity-count-differs");
   }
-  assert(result.rows && result.identities && result.payloads, "metadata-scan-empty");
+  assert(
+    result.identities && (options.bindingsOnly || (result.rows && result.payloads)),
+    "metadata-scan-empty"
+  );
+  if (options.bindingsOnly) result.bindingsOnly = true;
   return result;
 }
 module.exports = {
