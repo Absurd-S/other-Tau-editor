@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { usesIntegerReplicaRows } from "@tau/database-replication/reference-storage";
 
 type SchemaObject = { type: string; name: string; tbl_name: string; sql: string };
 type Column = { name: string; type: string; notnull: number; pk: number; hidden: number };
@@ -25,7 +26,9 @@ export function upgradeReplicationKeys(db: Database.Database, schema: string): v
     .all() as SchemaObject[];
   try {
     expected.exec(schema);
+    const compactMetadata = usesIntegerReplicaRows(db);
     for (const table of objects.filter(object => object.type === "table")) {
+      if (compactMetadata && ["replica_rows", "replica_identity"].includes(table.name)) continue;
       const target = primaryColumns(columnsOf(expected, table.name));
       if (!target.length) continue;
       const columns = columnsOf(db, table.name);

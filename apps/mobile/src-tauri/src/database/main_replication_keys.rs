@@ -56,7 +56,14 @@ pub(super) fn migrate(conn: &Connection, schema: &str) -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let mut upgrades = Vec::new();
+    let compact_metadata: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('replica_rows') WHERE name='id') AND EXISTS(SELECT 1 FROM pragma_table_info('replica_identity') WHERE name='row_key')",
+        [], |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
     for table in objects.iter().filter(|object| object.kind == "table") {
+        if compact_metadata && matches!(table.name.as_str(), "replica_rows" | "replica_identity") {
+            continue;
+        }
         let mut target: Vec<_> = columns(&expected, &table.name)?
             .into_iter()
             .filter(|column| column.primary > 0)
@@ -174,4 +181,55 @@ pub(super) fn migrate(conn: &Connection, schema: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn business_key_upgrade_preserves_compact_replica_keys_and_original_bytes() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE facts(id TEXT,value TEXT);INSERT INTO facts VALUES('kept','original');
+            CREATE TABLE replica_rows(id INTEGER PRIMARY KEY,row_key BLOB UNIQUE NOT NULL,payload BLOB);
+            CREATE TABLE replica_identity(row_key BLOB PRIMARY KEY NOT NULL,local_key BLOB NOT NULL);
+            INSERT INTO replica_rows VALUES(17,x'00FF',x'80FF00');INSERT INTO replica_identity VALUES(x'00FF',x'00FF80');").unwrap();
+        let schema = "CREATE TABLE facts(id TEXT PRIMARY KEY NOT NULL,value TEXT);
+            CREATE TABLE replica_rows(row_key TEXT PRIMARY KEY NOT NULL,payload BLOB);
+            CREATE TABLE replica_identity(table_name TEXT,global_key TEXT,birth TEXT,PRIMARY KEY(table_name,global_key,birth));";
+        let tx = db.transaction().unwrap();
+        migrate(&tx, schema).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT id,hex(row_key),hex(payload) FROM replica_rows",
+                [],
+                |r| Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?
+                ))
+            )
+            .unwrap(),
+            (17, "00FF".into(), "80FF00".into())
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT hex(row_key),hex(local_key) FROM replica_identity",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            )
+            .unwrap(),
+            ("00FF".into(), "00FF80".into())
+        );
+        assert_eq!(
+            db.query_row("SELECT value FROM facts WHERE id='kept'", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "original"
+        );
+        assert!(db
+            .execute("INSERT INTO facts VALUES('kept','duplicate')", [])
+            .is_err());
+    }
 }

@@ -20,11 +20,43 @@ import { canonicalContractJson, prepareContentContract } from "@tau/db-schema/co
 import { readContractDictionary } from "@tau/database-replication/main/content-contract-store";
 import OperationTable from "../tables/operation";
 import { upgradeReplicaMetadata } from "../main-replica-metadata";
+import { upgradeReplicationKeys } from "../main-replication-keys";
 import { ReplicaDriver } from "../database-replication/driver";
 import {
   packReplicaMetadata,
   replicaSchemaCookieMatches,
 } from "@tau/database-replication/metadata-maintenance";
+
+it("业务主键升级保留已紧凑复制元数据的主键、原字节和身份映射", () => {
+  const db = new Database(":memory:");
+  const schema = `CREATE TABLE facts(id TEXT PRIMARY KEY NOT NULL,value TEXT);
+    CREATE TABLE replica_rows(row_key TEXT PRIMARY KEY NOT NULL,payload BLOB);
+    CREATE TABLE replica_identity(table_name TEXT,global_key TEXT,birth TEXT,PRIMARY KEY(table_name,global_key,birth));`;
+  db.exec(`CREATE TABLE facts(id TEXT,value TEXT);INSERT INTO facts VALUES('kept','original');
+    CREATE TABLE replica_rows(id INTEGER PRIMARY KEY,row_key BLOB UNIQUE NOT NULL,payload BLOB);
+    CREATE TABLE replica_identity(row_key BLOB PRIMARY KEY NOT NULL,local_key BLOB NOT NULL);
+    INSERT INTO replica_rows VALUES(17,x'00FF',x'80FF00');INSERT INTO replica_identity VALUES(x'00FF',x'00FF80');`);
+  const metadata = () => [
+    db.prepare("SELECT * FROM replica_rows").all(),
+    db.prepare("SELECT * FROM replica_identity").all(),
+    db
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE name IN ('replica_rows','replica_identity') ORDER BY name"
+      )
+      .all(),
+  ];
+  try {
+    const before = metadata();
+    db.transaction(() => upgradeReplicationKeys(db, schema))();
+    expect(metadata()).toEqual(before);
+    expect(db.prepare("SELECT id,value FROM facts").all()).toEqual([
+      { id: "kept", value: "original" },
+    ]);
+    expect(() => db.exec("INSERT INTO facts VALUES('kept','duplicate')")).toThrow("UNIQUE");
+  } finally {
+    db.close();
+  }
+});
 
 it("整理完成后捕获状态提交失败可冷重开恢复，隐藏rowid和未确认原字节不变", () => {
   const directory = mkdtempSync(join(tmpdir(), "tau-metadata-pack-")),
