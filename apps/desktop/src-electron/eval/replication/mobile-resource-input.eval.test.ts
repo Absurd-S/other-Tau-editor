@@ -815,6 +815,19 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           )
         );
       expect(Buffer.concat(parts)).toEqual(read(large.blob));
+      const batched = await pdfRequest<{ reference: string; material: { data: string } }[]>({
+        action: "resources",
+        references: [small.blob, large.blob],
+      });
+      expect(new TextEncoder().encode(JSON.stringify(batched)).length).toBeLessThanOrEqual(
+        64 * 1024
+      );
+      expect(batched.map(item => item.reference)).toEqual([small.blob, large.blob]);
+      expect("data" in batched[1].material).toBe(false);
+      expect(Buffer.from(batched[0].material.data, "base64")).toEqual(read(small.blob));
+      await expect(
+        pdfRequest({ action: "resources", references: [small.blob, small.blob] })
+      ).rejects.toThrow("REPLICA_CAPACITY");
       let corruptedInline = false;
       const damaged = mobilePdfSessionSync(
         { database: "library", configuration },
@@ -823,6 +836,27 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           const request = (args.payload as { request?: { action: string; inline?: boolean } })
             .request;
           const value = await input.transport<T>(command, args);
+          if (!corruptedInline && request?.action === "resources" && Array.isArray(value)) {
+            const items: unknown[] = value;
+            for (const item of items) {
+              if (!item || typeof item !== "object" || !("material" in item)) continue;
+              const material = item.material;
+              if (
+                !material ||
+                typeof material !== "object" ||
+                !("data" in material) ||
+                typeof material.data !== "string"
+              )
+                continue;
+              const bytes = Buffer.from(material.data, "base64");
+              if (bytes.length) {
+                corruptedInline = true;
+                bytes[0] ^= 1;
+                material.data = bytes.toString("base64");
+                break;
+              }
+            }
+          }
           if (
             !corruptedInline &&
             command === "replica_pdf_sessions" &&

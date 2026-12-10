@@ -8,6 +8,7 @@ import {
 } from "@tau/database-replication/main/session-log";
 import {
   canonicalJson,
+  readObject,
   resourceReferenceId,
   readResourceManifest,
 } from "@tau/db-schema/replication";
@@ -174,10 +175,14 @@ export function mobilePdfSessionSync(
 
 async function readSessionResource(
   access: Access,
-  reference: string
+  reference: string,
+  supplied?: { value: unknown }
 ): Promise<Uint8Array | undefined> {
+  access.check();
   const id = resourceReferenceId(reference);
-  const raw = await access.request<unknown>({ action: "resource", reference, inline: true });
+  const raw = supplied
+    ? supplied.value
+    : await access.request<unknown>({ action: "resource", reference, inline: true });
   if (raw === null) return undefined;
   if (!raw || typeof raw !== "object" || !("manifest" in raw))
     throw new Error("PDF 对话原件回复缺少清单");
@@ -201,6 +206,56 @@ async function readSessionResource(
   }
   access.check();
   return Buffer.concat(chunks);
+}
+
+function sessionResourceReader(access: Access, id: string, log: Record<string, SessionLogRecord>) {
+  const records = Object.values(log);
+  if (records.some(record => record.session !== id))
+    throw new Error("会话材料拥有者不一致，原资料保留");
+  const references = [
+    ...new Set(records.filter(record => record.kind !== "original").map(record => record.blob)),
+  ];
+  const consumed = new Set<string>();
+  const ready = new Map<string, unknown>();
+  let nextReference = 0;
+  return async (reference: string) => {
+    access.check();
+    if (!ready.has(reference) && ready.size) {
+      consumed.add(reference);
+      return readSessionResource(access, reference);
+    }
+    if (!ready.has(reference)) {
+      const requested = [reference];
+      while (requested.length < 16 && nextReference < references.length) {
+        const value = references[nextReference++];
+        if (value !== reference && !consumed.has(value)) requested.push(value);
+      }
+      const reply = await access.request<unknown>({ action: "resources", references: requested });
+      if (
+        !Array.isArray(reply) ||
+        reply.length > requested.length ||
+        new TextEncoder().encode(JSON.stringify(reply)).length > 64 * 1024
+      )
+        throw new Error("会话材料批次回复超过预算，原件保留");
+      const expected = new Set(requested);
+      const values: unknown[] = reply;
+      for (const value of values) {
+        const item = readObject(value);
+        if (
+          typeof item.reference !== "string" ||
+          !expected.has(item.reference) ||
+          ready.has(item.reference) ||
+          !("material" in item)
+        )
+          throw new Error("会话材料批次回复归属无效，原件保留");
+        ready.set(item.reference, item.material);
+      }
+    }
+    consumed.add(reference);
+    const supplied = ready.has(reference) ? { value: ready.get(reference) } : undefined;
+    ready.delete(reference);
+    return readSessionResource(access, reference, supplied);
+  };
 }
 
 async function sessionRecords(
@@ -287,6 +342,7 @@ async function receiveMobilePdfSessions(
         continue;
       }
       const log = await sessionRecords(access, id, revision, recordsRevision);
+      const read = sessionResourceReader(access, id, log);
       const stamp = (value: string) =>
         recordsRevision === undefined
           ? bytesHash(
@@ -306,7 +362,7 @@ async function receiveMobilePdfSessions(
               tables: ["chat_session_records"],
             }),
           check: access.check,
-          read: reference => readSessionResource(access, reference),
+          read,
         });
         if (bytes) {
           const result = await access.install(id, revision, bytes, recordsRevision);
@@ -361,6 +417,7 @@ export async function prepareMobilePdfSessions(
       const { revision, size } = current;
       const request = <T>(data: object) => access.request<T>({ id, revision, ...data });
       const before = await sessionRecords(access, id, revision);
+      const read = sessionResourceReader(access, id, before);
       const bytes = await sessionBytes(access, id, revision, size);
       const ranges = new Map<string, { offset: number; length: number }>();
       let start = 0;
@@ -389,7 +446,7 @@ export async function prepareMobilePdfSessions(
             },
             resource: access.resource,
             read: async reference => {
-              const bytes = await readSessionResource(access, reference);
+              const bytes = await read(reference);
               if (!bytes) throw new Error("PDF 对话原件尚未恢复，原文件保留");
               return bytes;
             },

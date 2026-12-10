@@ -382,54 +382,124 @@ mod tests {
             atomic::{AtomicBool, Ordering},
             Arc,
         };
-        let (original, root, mut request) = fixture();
-        let file = root.0.join("scoped-read.db");
-        let (_, bytes) = crate::database::replica_commit::snapshot(&original).unwrap();
-        fs::write(&file, bytes).unwrap();
-        let mut db = Connection::open(&file).unwrap();
-        db.pragma_update(None, "journal_mode", "WAL").unwrap();
-        capture::configure(&mut db, request.capture.as_ref().unwrap()).unwrap();
-        let committed = Arc::new(AtomicBool::new(false));
-        let changed = committed.clone();
-        db.authorizer(Some(move |context: AuthContext<'_>| {
-            if matches!(
-                context.action,
-                AuthAction::Read {
-                    table_name: "resource_blobs",
-                    column_name: "manifest",
-                    ..
+        for batch in [false, true] {
+            let (original, root, mut request) = fixture();
+            let file = root.0.join("scoped-read.db");
+            let (_, bytes) = crate::database::replica_commit::snapshot(&original).unwrap();
+            fs::write(&file, bytes).unwrap();
+            let mut db = Connection::open(&file).unwrap();
+            db.pragma_update(None, "journal_mode", "WAL").unwrap();
+            capture::configure(&mut db, request.capture.as_ref().unwrap()).unwrap();
+            let committed = Arc::new(AtomicBool::new(false));
+            let changed = committed.clone();
+            db.authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Read {
+                        table_name: "resource_blobs",
+                        column_name: "manifest",
+                        ..
+                    }
+                ) && !changed.swap(true, Ordering::SeqCst)
+                {
+                    let writer = Connection::open(&file).unwrap();
+                    writer
+                        .execute(
+                            "UPDATE schema_meta SET value='replaced' WHERE key='local_generation'",
+                            [],
+                        )
+                        .unwrap();
                 }
-            ) && !changed.swap(true, Ordering::SeqCst)
-            {
-                let writer = Connection::open(&file).unwrap();
-                writer
-                    .execute(
-                        "UPDATE schema_meta SET value='replaced' WHERE key='local_generation'",
-                        [],
-                    )
-                    .unwrap();
-            }
-            Authorization::Allow
-        }))
-        .unwrap();
-        request.request = super::super::Action::Resource {
-            reference: format!("tau-resource:{}", "a".repeat(64)),
-            part: None,
-            inline: true,
-        };
-        let error = super::super::prepare(&db, &root.0, &request).unwrap_err();
-        assert!(committed.load(Ordering::SeqCst));
-        assert!(error.starts_with("REPLICA_READ_STALE:"), "{error}");
-        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                Authorization::Allow
+            }))
             .unwrap();
-        let generation: String = db
-            .query_row(
-                "SELECT value FROM schema_meta WHERE key='local_generation'",
-                [],
-                |r| r.get(0),
+            let reference = format!("tau-resource:{}", "a".repeat(64));
+            request.request = if batch {
+                super::super::Action::Resources {
+                    references: vec![reference],
+                }
+            } else {
+                super::super::Action::Resource {
+                    reference,
+                    part: None,
+                    inline: true,
+                }
+            };
+            let error = super::super::prepare(&db, &root.0, &request).unwrap_err();
+            assert!(committed.load(Ordering::SeqCst));
+            assert!(error.starts_with("REPLICA_READ_STALE:"), "{error}");
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                .unwrap();
+            let generation: String = db
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key='local_generation'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(generation, "replaced");
+            assert!(db.is_autocommit());
+        }
+    }
+    #[test]
+    fn material_batch_keeps_every_small_manifest_within_the_reply_budget() {
+        use crate::chunked_sync::{hash, protocol, Chunk, Manifest};
+        let (db, root, mut request) = fixture();
+        let directory = crate::library_resources::directory(&root.0, &request.source);
+        fs::create_dir_all(directory.join("chunks")).unwrap();
+        let mut references = Vec::new();
+        let mut originals = Vec::new();
+        for seed in 1..=16 {
+            let bytes = vec![seed; 8192];
+            let digest = hash(&bytes);
+            fs::write(
+                directory.join("chunks").join(format!("{digest}.part")),
+                &bytes,
             )
             .unwrap();
-        assert_eq!(generation, "replaced");
+            let mut manifest = Manifest {
+                format: protocol().format.clone(),
+                version: protocol().version,
+                name: "resource".into(),
+                size: bytes.len() as u64,
+                root_hash: String::new(),
+                chunks: vec![Chunk {
+                    size: bytes.len() as u64,
+                    sha256: digest,
+                }],
+            };
+            manifest.root_hash = hash(&manifest.root_payload());
+            db.execute(
+                "INSERT INTO resource_blobs VALUES(?1,?2)",
+                [
+                    &manifest.root_hash,
+                    &serde_json::to_string(&manifest).unwrap(),
+                ],
+            )
+            .unwrap();
+            references.push(format!("tau-resource:{}", manifest.root_hash));
+            originals.push(bytes);
+        }
+        request.request = super::super::Action::Resources {
+            references: references.clone(),
+        };
+        let reply = super::super::prepare(&db, &root.0, &request).unwrap();
+        assert!(serde_json::to_vec(&reply).unwrap().len() <= 64 * 1024);
+        let rows = reply.as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["reference"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            references.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        let mut inlined = 0;
+        for (row, expected) in rows.iter().zip(originals) {
+            if let Some(data) = row["material"]["data"].as_str() {
+                assert_eq!(crate::plugin_files::decode_chunk(data).unwrap(), expected);
+                inlined += 1;
+            }
+        }
+        assert!(inlined > 0 && inlined < references.len());
         assert!(db.is_autocommit());
     }
     #[test]
