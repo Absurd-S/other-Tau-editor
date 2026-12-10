@@ -150,13 +150,20 @@ async function readSessionResource(
   reference: string
 ): Promise<Uint8Array | undefined> {
   const id = resourceReferenceId(reference);
-  const raw = await access.request<unknown>({ action: "resource", reference });
+  const raw = await access.request<unknown>({ action: "resource", reference, inline: true });
   if (raw === null) return undefined;
-  const manifest = readResourceManifest(raw, bytesHash);
+  if (!raw || typeof raw !== "object" || !("manifest" in raw))
+    throw new Error("PDF 对话原件回复缺少清单");
+  const manifest = readResourceManifest(raw.manifest, bytesHash);
   if (manifest.rootHash !== id) throw new Error("PDF 对话原件清单身份不一致");
   const chunks: Uint8Array[] = [];
   for (const [part, expected] of manifest.chunks.entries()) {
-    const data = await access.request<unknown>({ action: "resource", reference, part });
+    const inlined = part === 0 && "data" in raw;
+    if (inlined && (manifest.chunks.length !== 1 || manifest.size > 64 * 1024))
+      throw new Error("PDF 对话内联原件超过预算");
+    const data = inlined
+      ? raw.data
+      : await access.request<unknown>({ action: "resource", reference, part });
     if (data === null) return undefined;
     if (typeof data !== "string" || data.length > Math.ceil(expected.size / 3) * 4)
       throw new Error("PDF 对话原件分片超过预算");

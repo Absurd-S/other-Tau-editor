@@ -376,6 +376,63 @@ mod tests {
             .contains("DATABASE_REPLACED"));
     }
     #[test]
+    fn resource_reply_rejects_other_connection_commit_after_scope_validation() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let (original, root, mut request) = fixture();
+        let file = root.0.join("scoped-read.db");
+        let (_, bytes) = crate::database::replica_commit::snapshot(&original).unwrap();
+        fs::write(&file, bytes).unwrap();
+        let mut db = Connection::open(&file).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        capture::configure(&mut db, request.capture.as_ref().unwrap()).unwrap();
+        let committed = Arc::new(AtomicBool::new(false));
+        let changed = committed.clone();
+        db.authorizer(Some(move |context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "resource_blobs",
+                    column_name: "manifest",
+                    ..
+                }
+            ) && !changed.swap(true, Ordering::SeqCst)
+            {
+                let writer = Connection::open(&file).unwrap();
+                writer
+                    .execute(
+                        "UPDATE schema_meta SET value='replaced' WHERE key='local_generation'",
+                        [],
+                    )
+                    .unwrap();
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+        request.request = super::super::Action::Resource {
+            reference: format!("tau-resource:{}", "a".repeat(64)),
+            part: None,
+            inline: true,
+        };
+        let error = super::super::prepare(&db, &root.0, &request).unwrap_err();
+        assert!(committed.load(Ordering::SeqCst));
+        assert!(error.starts_with("REPLICA_READ_STALE:"), "{error}");
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        let generation: String = db
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key='local_generation'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation, "replaced");
+        assert!(db.is_autocommit());
+    }
+    #[test]
     fn oversized_rows_collections_and_file_sets_fall_back_without_a_partial_witness() {
         let (db, root, request) = fixture();
         assert_eq!(

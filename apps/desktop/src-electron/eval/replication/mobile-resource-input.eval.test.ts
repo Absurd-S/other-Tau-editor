@@ -787,6 +787,66 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
             request,
           },
         });
+      const small = entries.find(([, record]) => record.nativeId === "entry-0")?.[1];
+      const large = entries.find(([, record]) => record.nativeId === "entry-7")?.[1];
+      if (!small || !large) throw new Error("原件预算边界夹具缺失");
+      const compact = await pdfRequest<{ manifest: unknown; data: string }>({
+        action: "resource",
+        reference: small.blob,
+        inline: true,
+      });
+      expect(Buffer.from(compact.data, "base64")).toEqual(read(small.blob));
+      expect(compact.manifest).toEqual(
+        await pdfRequest({ action: "resource", reference: small.blob })
+      );
+      const paged = await pdfRequest<{ manifest: { chunks: unknown[] }; data?: unknown }>({
+        action: "resource",
+        reference: large.blob,
+        inline: true,
+      });
+      expect(read(large.blob).length).toBeGreaterThan(64 * 1024);
+      expect("data" in paged).toBe(false);
+      const parts: Buffer[] = [];
+      for (let part = 0; part < paged.manifest.chunks.length; part++)
+        parts.push(
+          Buffer.from(
+            await pdfRequest<string>({ action: "resource", reference: large.blob, part }),
+            "base64"
+          )
+        );
+      expect(Buffer.concat(parts)).toEqual(read(large.blob));
+      let corruptedInline = false;
+      const damaged = mobilePdfSessionSync(
+        { database: "library", configuration },
+        () => undefined,
+        async <T>(command: string, args: { payload: unknown }) => {
+          const request = (args.payload as { request?: { action: string; inline?: boolean } })
+            .request;
+          const value = await input.transport<T>(command, args);
+          if (
+            !corruptedInline &&
+            command === "replica_pdf_sessions" &&
+            request?.action === "resource" &&
+            request.inline === true &&
+            value &&
+            typeof value === "object" &&
+            "data" in value &&
+            typeof value.data === "string"
+          ) {
+            const bytes = Buffer.from(value.data, "base64");
+            if (bytes.length) {
+              corruptedInline = true;
+              bytes[0] ^= 1;
+              return { ...value, data: bytes.toString("base64") };
+            }
+          }
+          return value;
+        }
+      );
+      const originalMaterials = materials();
+      await expect(damaged.capture()).rejects.toThrow("分片校验失败");
+      expect(corruptedInline).toBe(true);
+      expect(materials()).toEqual(originalMaterials);
       const info = () =>
         port.request<{ revision: string; row: Record<string, unknown> }>({
           action: "aiSession",

@@ -62,6 +62,8 @@ enum Action {
     Resource {
         reference: String,
         part: Option<usize>,
+        #[serde(default)]
+        inline: bool,
     },
     Page {
         after: Option<String>,
@@ -268,6 +270,9 @@ fn guard_scope(db: &Connection, request: &SessionRequest) -> Result<(), String> 
 }
 fn guard(db: &Connection, root: &Path, request: &SessionRequest) -> Result<(), String> {
     guard_scope(db, request)?;
+    guard_material(root, request)
+}
+fn guard_material(root: &Path, request: &SessionRequest) -> Result<(), String> {
     if (Store {
         root: root.into(),
         database: request.scope.database.clone(),
@@ -527,21 +532,52 @@ pub(crate) fn prepare(
             crate::ai::lifecycle::release(lease_id)?;
             return Ok(Json::Null);
         }
-        Action::Resource { reference, part } => {
-            guard(db, root, request)?;
-            let Some(manifest) = library_resources::read_manifest(db, reference)? else {
-                return Ok(Json::Null);
-            };
-            return if let Some(part) = part {
-                let directory = library_resources::directory(root, &request.source);
-                Ok(files::recover_chunk(&directory, &manifest, *part, &|| {
-                    guard(db, root, request)
-                })?
-                .map(|bytes| json!(crate::plugin_files::encode_chunk(&bytes)))
-                .unwrap_or(Json::Null))
+        Action::Resource {
+            reference,
+            part,
+            inline,
+        } => {
+            if *inline && part.is_some() {
+                return Err("PDF 对话内联原件请求不能同时指定分片".into());
+            }
+            let before = super::replica_commit::token(db)?;
+            let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
+                .map_err(|e| e.to_string())?;
+            guard(&tx, root, request)?;
+            // SQL归属在同一快照内核验，文件I/O仍逐步检查未完成日志，提交后拒绝过期快照。
+            let response = if let Some(manifest) = library_resources::read_manifest(&tx, reference)?
+            {
+                let read = |part| {
+                    files::recover_chunk(
+                        &library_resources::directory(root, &request.source),
+                        &manifest,
+                        part,
+                        &|| guard_material(root, request),
+                    )
+                    .map(|bytes| bytes.map(|bytes| crate::plugin_files::encode_chunk(&bytes)))
+                };
+                if let Some(part) = part {
+                    read(*part)?.map(Json::String).unwrap_or(Json::Null)
+                } else if *inline {
+                    let mut response = json!({"manifest":manifest});
+                    if manifest.chunks.len() == 1 && manifest.size <= 64 * 1024 {
+                        response["data"] = json!(read(0)?);
+                    }
+                    response
+                } else {
+                    serde_json::to_value(manifest).map_err(|e| e.to_string())?
+                }
             } else {
-                serde_json::to_value(manifest).map_err(|e| e.to_string())
+                Json::Null
             };
+            tx.commit().map_err(|e| e.to_string())?;
+            if before != super::replica_commit::token(db)? {
+                return Err(
+                    "REPLICA_READ_STALE: 对话原件读取期间资料库已变化，请重试；原材料保留".into(),
+                );
+            }
+            guard_material(root, request)?;
+            return Ok(response);
         }
         Action::Target { id } => {
             let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
