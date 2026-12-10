@@ -17,7 +17,13 @@ export function operationCountPolicies(driver: ReplicaDriver): Record<string, Ta
     readReplicationCatalog(driver.db).map(table => [
       table.name,
       table.name === "operation"
-        ? { ...declarations.operation.policy, appendOnly: false, jsonReferences: {}, codecs: {} }
+        ? {
+            ...declarations.operation.policy,
+            appendOnly: false,
+            rowSnapshot: undefined,
+            jsonReferences: {},
+            codecs: {},
+          }
         : { scope: table.name === "operation_daily_counts" ? "projection" : "local" },
     ])
   );
