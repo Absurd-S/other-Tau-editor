@@ -265,7 +265,9 @@ fn dispatch(conn: &mut Connection, plugin: &str, request: &Value) -> Result<Valu
             let label = text(&request["label"], "label", 100, true)?
                 .trim()
                 .to_string();
-            conn.execute("INSERT INTO excerpt_provider(source_type,label,update_time) VALUES(?1,?2,?3) ON CONFLICT(source_type) DO UPDATE SET label=excluded.label,update_time=excluded.update_time WHERE excerpt_provider.label!=excluded.label",params![plugin,label,common::now_millis()]).map_err(plugin_data::sql_error)?;
+            let tx = crate::database::capture::transaction(conn).map_err(plugin_data::sql_error)?;
+            tx.execute("INSERT INTO excerpt_provider(source_type,label,update_time) VALUES(?1,?2,?3) ON CONFLICT(source_type) DO UPDATE SET label=excluded.label,update_time=excluded.update_time WHERE excerpt_provider.label!=excluded.label",params![plugin,label,common::now_millis()]).map_err(plugin_data::sql_error)?;
+            tx.commit().map_err(plugin_data::sql_error)?;
             Ok(Value::Null)
         }
         Some("replace") => sync(conn, plugin, request, true),
@@ -419,6 +421,44 @@ mod tests {
         let contract = json!({"format":2,"domain":"editor-node","owner":"tau.editor","type":"paragraph","dataVersion":1,"kind":"block","isVoid":false,"textFields":[],"structuredFields":[],"resources":[]});
         let hash = format!("{:x}", Sha256::digest(contract.to_string().as_bytes()));
         json!({"nodes":[{"type":"paragraph","tauContract":hash,"children":[{"text":"原文"}]}],"contracts":{hash:contract},"count":2})
+    }
+
+    #[test]
+    fn provider_registration_is_captured_and_wakes_only_when_the_label_changes() {
+        let mut conn = database();
+        conn.execute_batch(
+            "INSERT INTO library_identity VALUES(1,'source','baseline',NULL,1);
+            INSERT INTO schema_meta VALUES('local_generation','generation',1);",
+        )
+        .unwrap();
+        let configuration = crate::database::capture::CaptureConfiguration {
+            source_id: "source".into(),
+            generation: "generation".into(),
+            epoch: "epoch".into(),
+            actor: "native".into(),
+            profile_hash: "a".repeat(64),
+            tables: vec!["excerpt_provider".into()],
+        };
+        crate::database::capture::configure(&mut conn, &configuration).unwrap();
+        let (sender, wakes) = std::sync::mpsc::channel();
+        crate::database::capture::on_committed(&conn, move |generation| {
+            sender.send(generation).unwrap()
+        })
+        .unwrap();
+        let request = json!({"method":"register","label":"微信读书"});
+        // 提供方注册原先直接执行 SQL，绕过正文同步使用的捕获事务。
+        dispatch(&mut conn, "weread", &request).unwrap();
+        assert_eq!(wakes.try_recv().unwrap(), configuration.generation);
+        assert!(conn
+            .query_row(
+                "SELECT byte_length>0 FROM replica_capture_batches",
+                [],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap());
+        dispatch(&mut conn, "weread", &request).unwrap();
+        assert_eq!(count(&conn, "replica_capture_batches"), 1);
+        assert!(wakes.try_recv().is_err());
     }
 
     #[test]
