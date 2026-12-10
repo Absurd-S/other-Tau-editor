@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 
 const PAGE: &str =
     include_str!("../../../../../packages/db-schema/src/replication/pdf-sessions-page.sql");
+const MISSING_RECORD_RESOURCE: &str = "json_extract(r.material,'$.kind')<>'original' AND NOT EXISTS(SELECT 1 FROM resource_local_files f WHERE f.blob_id=substr(json_extract(r.material,'$.blob'),14))";
+#[path = "session_observation.rs"]
+mod observation;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -34,6 +37,7 @@ pub(crate) struct SessionRequest {
     deny_unknown_fields
 )]
 enum Action {
+    Observe,
     StageOpen,
     StageWrite {
         lease_id: String,
@@ -138,10 +142,7 @@ fn records_revision(db: &Connection, id: &str) -> Result<String, String> {
 
 fn records_ready(db: &Connection, id: &str) -> Result<bool, String> {
     db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM chat_session_records r
-         WHERE r.session_id=?1 AND json_extract(r.material,'$.kind')<>'original'
-         AND NOT EXISTS(SELECT 1 FROM resource_local_files f
-                        WHERE f.blob_id=substr(json_extract(r.material,'$.blob'),14)))",
+        &format!("SELECT NOT EXISTS(SELECT 1 FROM chat_session_records r WHERE r.session_id=?1 AND {MISSING_RECORD_RESOURCE})"),
         [id],
         |row| row.get(0),
     )
@@ -490,6 +491,10 @@ pub(crate) fn prepare(
         }
     }
     match &request.request {
+        Action::Observe => {
+            return serde_json::to_value(observation::observe(db, root, request)?)
+                .map_err(|e| e.to_string())
+        }
         Action::StageOpen => {
             guard(db, root, request)?;
             if request.capture.is_none() {

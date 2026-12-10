@@ -59,6 +59,27 @@ export function mobilePdfSessionSync(
     check();
     return result;
   };
+  const coalesce = (operation: () => Promise<{ count: number; retry: boolean }>) => {
+    let completed: string | undefined;
+    return async () => {
+      const previous = completed;
+      completed = undefined;
+      const observe = async () => {
+        const value = await call<unknown>({ action: "observe" });
+        if (value !== null && (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value)))
+          throw new Error("会话输入见证无效，原材料保留");
+        return value as string | null;
+      };
+      const before = await observe();
+      if (before !== null && previous === before) {
+        completed = before;
+        return 0;
+      }
+      const result = await operation();
+      if (!result.retry && before !== null && (await observe()) === before) completed = before;
+      return result.count;
+    };
+  };
   const access: Access = {
     diagnostics,
     check,
@@ -76,8 +97,11 @@ export function mobilePdfSessionSync(
       ),
   };
   return {
-    capture: () => prepareMobilePdfSessions(access, captured),
-    receive: () =>
+    capture: coalesce(async () => ({
+      count: await prepareMobilePdfSessions(access, captured),
+      retry: false,
+    })),
+    receive: coalesce(() =>
       receiveMobilePdfSessions(
         {
           ...access,
@@ -116,7 +140,8 @@ export function mobilePdfSessionSync(
           },
         },
         received
-      ),
+      )
+    ),
   };
 }
 
@@ -201,9 +226,10 @@ async function receiveMobilePdfSessions(
     ): Promise<{ applied: boolean; revision?: string }>;
   },
   cache = new Map<string, string>()
-): Promise<number> {
+): Promise<{ count: number; retry: boolean }> {
   let after: string | null = null,
-    installed = 0;
+    installed = 0,
+    retry = false;
   const seen = new Set<string>();
   while (true) {
     const { ids, targets }: SessionPage = await access.request({ action: "page", after });
@@ -254,14 +280,14 @@ async function receiveMobilePdfSessions(
             if (typeof result.revision !== "string") throw new Error("PDF 对话接收缺少文件见证");
             cache.set(id, stamp(result.revision));
             installed++;
-          }
-        }
+          } else retry = true;
+        } else retry = true;
       }
       after = id;
     }
   }
   for (const id of cache.keys()) if (!seen.has(id)) cache.delete(id);
-  return installed;
+  return { count: installed, retry };
 }
 
 export async function prepareMobilePdfSessions(

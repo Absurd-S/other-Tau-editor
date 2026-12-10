@@ -644,12 +644,17 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       let receivedRecordPages = 0,
         liveRecordPages = 0,
         sessionBegins = 0,
-        sessionTargets = 0;
+        sessionTargets = 0,
+        sessionPages = 0,
+        sessionInstalls = 0;
       const liveSync = mobilePdfSessionSync(
         { database: "library", configuration },
         () => undefined,
         async <T>(command: string, args: { payload: unknown }) => {
           const request = (args.payload as { request?: { action: string; id?: string } }).request;
+          if (command === "replica_pdf_sessions" && request?.action === "page") sessionPages++;
+          if (command === "replica_pdf_sessions" && request?.action === "install")
+            sessionInstalls++;
           if (command === "replica_pdf_sessions" && request?.action === "records")
             receivedRecordPages++;
           if (request?.action === "records" && request.id === "live-pdf") liveRecordPages++;
@@ -847,6 +852,10 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       });
       await port.request({ action: "aiRun", leaseId: stage.leaseId, active: true });
       await liveSync.receive();
+      const busyAttempts = sessionInstalls;
+      // 租约忙不会改变来源材料，仍须在下一轮重试，不能记作已成功巡视。
+      await liveSync.receive();
+      expect(sessionInstalls).toBeGreaterThan(busyAttempts);
       expect(readFileSync(livePath)).toEqual(liveBytes);
       await port.request({ action: "aiRun", leaseId: stage.leaseId, active: false });
       const stableFile = await pdfRequest<{ revision: string }>({
@@ -926,6 +935,10 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       expect(receivedRecordPages).toBe(stableRecordPages);
       expect(sessionBegins).toBe(stableBegins);
       expect(sessionTargets).toBe(stableTargets);
+      const stablePages = sessionPages;
+      expect(await captureLive()).toBe(0);
+      expect(await liveSync.receive()).toBe(0);
+      expect(sessionPages).toBe(stablePages);
 
       renameSync(livePath, `${livePath}.owned-before-receive`);
       expect(await liveSync.receive()).toBeGreaterThan(0);
