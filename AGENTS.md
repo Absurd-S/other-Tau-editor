@@ -171,6 +171,13 @@ docs/ 按文档生命周期分区，落笔前先答三问：什么类型？唯�
 
 - 修改 `packages/db-schema/schema/` 的表、字段或索引定义前，按 [数据库变更开发手册](/docs/guides/db-change-manual.md) 操作与验证：校验脚本常量、AI Schema 文档随 SQL 同一提交更新，执行 `pnpm db:schema:build / check / prepare`。细则以手册为准，本文件不重复。
 
+## 增量数据库同步开发规范
+
+- 新增或修改表、写入路径、资源引用、衍生队列及插件存储／事件／SyncProvider 前，先读 [接入手册](/docs/guides/dev-database-replication.md)；协议与数据流以 [增量复制架构](/docs/architecture/database-replication.md) 为准。
+- SQL 与相邻 `.replication.ts` 同步声明事实、本机范围、引用和原子组；业务永久触发器须有安装守卫，不绕过 `same_effects` 或协议代次检查。
+- 桌面业务写受管主库；移动业务写事务经 `capture::transaction`／`transaction_with_behavior`，保留捕获、回滚与提交唤醒。
+- 新增资源须核对清单依赖及 `retention-roots`；衍生队列按复制提交通知的源表过滤、异步防抖。插件一次性副作用跳过 `origin.kind === "sync"`，KV 刷新使用 SDK 观察器，同步能力不按插件 ID 硬编码。
+
 ## 桌面端开发规范
 
 桌面端架构：Page 协议（声明式页面 definePage + 纯函数栈机 + Activity 保活 + 自有设计系统），权威交接文档为 [/docs/architecture/desktop/](/docs/architecture/desktop/README.md)（索引 README + 按域分篇）。

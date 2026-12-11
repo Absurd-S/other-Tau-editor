@@ -39,6 +39,7 @@ Notebook 阅读、跨资料检索、摘录与测验导入闪卡的契约见[桌�
 | 开发接入   | [移动页面与浮层](./guides/dev-mobile-pages.md)                 |
 | 开发接入   | [代码风格判据](./guides/dev-code-style.md)                     |
 | 开发接入   | [数据库变更](./guides/db-change-manual.md)                     |
+| 开发接入   | [增量数据库同步](./guides/dev-database-replication.md)         |
 | 开发接入   | [Schema 生成与建库](./guides/db-schema-workflow.md)            |
 | 开发接入   | [存量业务迁移](./guides/dev-domain-migration.md)               |
 | 开发接入   | [插件开发、排障与 Pi 扩展验收](./guides/plugin-development.md) |

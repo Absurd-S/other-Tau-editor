@@ -1,5 +1,7 @@
 # 数据库变更开发手册
 
+修改主库结构或触发器前，先按 [增量同步接入手册](dev-database-replication.md) 核对表分类、复制策略、引用与回放守卫；SQL 生成通过不代替业务同步接入验证。
+
 ## 1. 确定变更与基线
 
 1. 查看 `packages/db-schema/schema/main-version.json` 和目标表分片。
