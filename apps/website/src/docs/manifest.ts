@@ -101,6 +101,11 @@ const DOC_GROUPS: DocGroup[] = [
         title: "查询数据库",
         summary: "用 DSL 或 JavaScript 查询已有内容，按标签、日期和项目组织实时结果。",
       },
+      {
+        slug: "search",
+        title: "搜索与语义检索",
+        summary: "用 ⌘K 全局搜索全部内容与命令，启用嵌入模型让搜索和 AI 按意思找回旧笔记。",
+      },
     ],
   },
   {
