@@ -46,7 +46,7 @@ assert not physical['differences'] and (not physical['codecAndWeakReferenceSeman
 (root / 'independent-physical-sql-audit.json').write_text(json.dumps(physical, indent=2) + '\n')
 expected_rows = left.execute('SELECT count(*) FROM replica_rows WHERE COALESCE(materialized,baseline) IS NOT NULL').fetchone()[0]
 assert expected_rows > 0 and counts['globalLogicalRows'] == expected_rows
-assert not right.execute('SELECT event_id FROM replica_outbox').fetchall()
+receiver_outbox = {row[0].decode() for row in right.execute('SELECT event_id FROM replica_outbox')}
 assert right.execute('SELECT count(*) FROM replica_capture_batches').fetchone()[0] == 0
 assert right.execute('SELECT count(*) FROM replica_publication_pending').fetchone()[0] == 0
 manifests = {key: json.loads(material) for key, material in left.execute('SELECT id,manifest FROM resource_blobs')}
@@ -73,12 +73,38 @@ for key, original in expected.items():
         assert stream.read(1) == b''
     files += 1
     total += file.stat().st_size
-assert files > 0 and (not summary['received'].get('dataPuts', summary['received']['puts'])) and (not summary['received']['coldPuts'])
+data_puts = summary['received'].get('dataPuts', summary['received']['puts'])
+receiver_activity_events = 0
+receiver_event_ids = set()
+if 'receiverDailyActorWrite' in summary:
+    date = summary['receiverDailyActorWrite']['date']
+    actor = right.execute("SELECT actor_id FROM replica_state WHERE id='main'").fetchone()[0].decode()
+    targets = right.execute("SELECT operation_id FROM operation WHERE operation_content_type='replica-acceptance-activity'").fetchall()
+    assert targets and len(targets) == right.execute('SELECT count(*) FROM operation').fetchone()[0], 'receiver-got-foreign-operation-details'
+    expected_count = len(set(targets))
+    assert right.execute('SELECT count FROM operation_daily_actor_counts WHERE date=? AND actor_id=?', (date, actor)).fetchone() == (expected_count,)
+    for ident, payload in right.execute('SELECT id,payload FROM replica_events WHERE actor=?', (actor,)):
+        event = json.loads(payload)
+        receiver_event_ids.add(ident.decode())
+        assert event['actor'] == actor and event['mutations'], 'receiver-event-owner-differs'
+        for mutation in event['mutations']:
+            assert mutation['row']['table'] == 'operation_daily_actor_counts', 'receiver-republished-original-facts'
+            assert mutation['row']['birth'] == 'keyed', 'receiver-activity-identity-is-not-natural'
+            entries = json.loads(mutation['row']['key'])
+            assert len(entries) == len(dict(entries)), 'receiver-activity-key-has-duplicate-columns'
+            assert dict(entries) == {name: {'kind': 'values', 'values': [{'kind': 'text', 'value': value}]} for name, value in [('date', date), ('actor_id', actor)]}, 'receiver-wrote-another-actor-bucket'
+        receiver_activity_events += 1
+    assert receiver_activity_events > 0 and data_puts == receiver_activity_events, 'receiver-data-publishes-differ-from-owned-activity-events'
+    assert receiver_outbox <= receiver_event_ids, 'receiver-queued-foreign-events'
+else:
+    assert not data_puts and not receiver_outbox
+assert files > 0 and not summary['received']['coldPuts']
 for db in [left, right]:
     db.rollback()
     db.close()
 assert before == [sha(source), sha(target)] and before[0] == summary['sourceSha256']
 result = {'passed': True, 'readOnlyIndependentAudit': True, 'currentGlobalRowsAndRawVersionsEqual': counts, 'resourceManifestsEqual': len(manifests), 'completeFilesByteEqual': files, 'fileBytes': total, 'fileChunksVerified': parts, 'explicitlyExcludedResourceIds': len(excluded), 'sourceAndReceiverUnchanged': True, 'allPutCalls': 0, 'physicalSqlBoundRows': sum((v['boundRows'] for v in physical['tables'].values())), 'physicalFactSemanticDifferences': 0, 'physicalScalarAndRequiredReferenceFailures': 0, 'preservedLocalReadonlyRows': physical['localReadOnlyOriginals'], 'codecAndWeakReferenceSemanticAuditPending': physical['codecAndWeakReferenceSemanticAuditPending'], 'physicalPhone': False, 'fullBusinessHistoryReplayPending': True, 'seconds': time.monotonic() - started}
+result['receiverOwnedActivityEventsVerified'] = receiver_activity_events
 import subprocess
 subprocess.run(['node', str(Path(__file__).with_name('fields.cjs')), str(source), str(target), str(root / 'independent-field-audit.json'), *(['--require-fields'] if summary.get('largeFieldExpected') else [])], check=True, cwd=Path.cwd())
 subprocess.run(['node', str(Path(__file__).with_name('history.cjs')), str(source), str(target), str(root), sys.argv[3], *(['--scope-proof', str(root / 'independent-physical-sql-audit.json')] if summary.get('preparationManifest') else [])], check=True, cwd=Path.cwd())

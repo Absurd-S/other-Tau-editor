@@ -508,6 +508,7 @@ export async function runProtocolOneFlow(directory: string, anchor: ProfileAncho
     const summary = {
       passed: true,
       largeFieldExpected: true,
+      receiverDailyActorWrite: { date: activityDate },
       sourceUnchanged: true,
       source: sourceFile,
       target: targetFile,
