@@ -13,8 +13,19 @@ mod chunked_sync {
         format!("{:x}", Sha256::digest(bytes))
     }
 }
+mod common {
+    pub(crate) fn now_millis() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or(0)
+    }
+}
+#[path = "../../../apps/mobile/src-tauri/src/database/plugin_events.rs"]
+pub(crate) mod plugin_events;
 mod database {
     pub(crate) use super::capture;
+    pub(crate) use super::plugin_events;
 }
 
 #[path = "../../../apps/mobile/src-tauri/src/database/main_content_history.rs"]
