@@ -73,6 +73,8 @@ export class MobileReplicaResources {
   private readonly factSql = createReplicaResourceFactReader(sql => this.endpoint.rows(sql));
   private completed = new Set<string>();
   private readonly recheckUploads = new Set<string>();
+  private readonly partialUploads = new Set<string>();
+  private uploadInventory = "";
   private failures = new Map<string, string>();
   private published = new Set<string>();
   private readonly scope: MobileCaptureScope;
@@ -258,7 +260,7 @@ export class MobileReplicaResources {
         }
       } else {
         if (uploadOnly) {
-          if (!this.published.has(this.objects.name(part.sha256))) this.recheckUploads.add(id);
+          if (!this.published.has(this.objects.name(part.sha256))) this.partialUploads.add(id);
           continue;
         }
         const source = await this.objects.read(part, check);
@@ -441,6 +443,16 @@ export class MobileReplicaResources {
       refreshed = true;
     };
     await refresh();
+    // 缺少本机分片的旧原件只在缓存集合变化后重查，避免反复占用上传分页。
+    const uploadInventory = JSON.stringify([
+      [...inventory.blobs].sort(),
+      [...inventory.chunks].sort(),
+    ]);
+    if (uploadInventory !== this.uploadInventory) {
+      for (const id of this.partialUploads) this.completed.delete(id);
+      this.partialUploads.clear();
+      this.uploadInventory = uploadInventory;
+    }
     for (const id of this.recheckUploads) this.completed.delete(id);
     this.recheckUploads.clear();
     const rows = await this.endpoint.rows(

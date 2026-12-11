@@ -74,6 +74,8 @@ export class ReplicaResourceFiles {
   private readonly published = new Set<string>();
   private readonly completed = new Set<string>();
   private readonly recheckUploads = new Set<string>();
+  private readonly partialUploads = new Set<string>();
+  private uploadInventory = "";
   private readonly failures = new Map<string, string>();
   private readonly downloads = new ReplicaResourceDownloads();
   private readonly cacheUse: CacheUse;
@@ -597,7 +599,7 @@ export class ReplicaResourceFiles {
         }
       } else {
         if (uploadOnly) {
-          if (!this.published.has(objects.name(part.sha256))) this.recheckUploads.add(id);
+          if (!this.published.has(objects.name(part.sha256))) this.partialUploads.add(id);
           offset += part.size;
           continue;
         }
@@ -759,6 +761,16 @@ export class ReplicaResourceFiles {
     };
     // 路径见证先刷新，避免旧发布回执使本机原件漏传到退役后的新名字。
     await refresh();
+    // 缺少本机分片的旧原件只在缓存集合变化后重查，避免反复占用上传分页。
+    const uploadInventory = JSON.stringify([
+      [...inventory.blobs].sort(),
+      [...inventory.chunks].sort(),
+    ]);
+    if (uploadInventory !== this.uploadInventory) {
+      for (const id of this.partialUploads) this.completed.delete(id);
+      this.partialUploads.clear();
+      this.uploadInventory = uploadInventory;
+    }
     for (const id of this.recheckUploads) this.completed.delete(id);
     this.recheckUploads.clear();
     const uploads = replicaResourceUploadSql(inventory, this.completed);

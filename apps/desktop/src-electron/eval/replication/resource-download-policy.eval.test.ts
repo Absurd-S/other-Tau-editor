@@ -26,7 +26,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { MobileReplicaResources } from "../../../../mobile/src/services/replica-resources";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
@@ -51,9 +51,18 @@ beforeAll(() => {
     prepareNativeResourceExecutable(join(root, "build.log"));
 }, 120000);
 afterEach(async () => {
-  for (const dispose of cleanup.splice(0).reverse()) await dispose();
+  try {
+    for (const dispose of cleanup.splice(0).reverse()) await dispose();
+  } finally {
+    vi.restoreAllMocks();
+  }
 });
-async function peer(path: string, actor: string, checkpoint?: ReplicaCheckpoint) {
+async function peer(
+  path: string,
+  actor: string,
+  checkpoint?: ReplicaCheckpoint,
+  blacklist = false
+) {
   const db = new Database(path);
   db.exec(schema);
   db.exec(
@@ -66,7 +75,9 @@ async function peer(path: string, actor: string, checkpoint?: ReplicaCheckpoint)
     Object.fromEntries(
       readReplicationCatalog(db).map(table => [
         table.name,
-        table.name === "resource_blobs" ? audit.policies[table.name] : { scope: "local" },
+        table.name === "resource_blobs" || (blacklist && table.name === "resource_sync_blacklist")
+          ? audit.policies[table.name]
+          : { scope: "local" },
       ])
     ),
     checkpoint,
@@ -91,10 +102,18 @@ function deferred() {
   });
   return { promise, resolve };
 }
-async function fixture(backend: "desktop" | "mobile", count = 2, size = 100, quota = 10000) {
+async function fixture(
+  backend: "desktop" | "mobile",
+  count = 2,
+  size = 100,
+  quota = 10000,
+  material?: { originals: string[]; blacklistLast: boolean }
+) {
+  // 合成用例只验证抢占与配额契约；真实材料压测保留实际分页时钟。
+  if (!material) vi.spyOn(performance, "now").mockReturnValue(0);
   const root = mkdtempSync(join(tmpdir(), `tau-download-${backend}-`));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-  const source = await peer(join(root, "source.db"), "source");
+  const source = await peer(join(root, "source.db"), "source", undefined, material?.blacklistLast);
   const objects = new Map<string, Uint8Array>();
   const gets: string[] = [];
   const transfers: { kind: "get" | "put"; name: string }[] = [];
@@ -120,17 +139,37 @@ async function fixture(backend: "desktop" | "mobile", count = 2, size = 100, quo
   const references: string[] = [],
     originals: Buffer[] = [];
   for (let index = 0; index < count; index++) {
-    const bytes = Buffer.alloc(size, index + 1);
+    const bytes = material
+      ? readFileSync(required(material.originals[index]))
+      : Buffer.alloc(size, index + 1);
     const input = join(root, `source-${index}.bin`);
     writeFileSync(input, bytes);
     references.push(await sender.importFile(input));
     originals.push(bytes);
   }
-  expect(await sender.sync()).toMatchObject({ pending: 0, failed: [] });
+  if (material?.blacklistLast)
+    source.write(db =>
+      db
+        .prepare(
+          "INSERT INTO resource_sync_blacklist(file_name,create_time,update_time,resource_id)VALUES('excluded-original',1,1,?)"
+        )
+        .run(resourceReferenceId(required(references.at(-1))))
+    );
+  let uploaded = await sender.sync();
+  for (let page = 0; uploaded.pending > 0 && page < count; page++) {
+    expect(uploaded.failed).toEqual([]);
+    uploaded = await sender.sync();
+  }
+  expect(uploaded).toMatchObject({ pending: 0, failed: [] });
   expect(objects.size).toBeGreaterThan(0);
   const targetRoot = join(root, "target");
   mkdirSync(targetRoot);
-  const target = await peer(join(targetRoot, "main.db"), "target", source.checkpoint());
+  const target = await peer(
+    join(targetRoot, "main.db"),
+    "target",
+    source.checkpoint(),
+    material?.blacklistLast
+  );
   await exchange(source, target);
   const db = target.driver.db;
   let gate = true;
@@ -158,7 +197,11 @@ async function fixture(backend: "desktop" | "mobile", count = 2, size = 100, quo
             epoch: "epoch",
             actor: "target",
             profileHash: target.profile.hash,
-            tables: ["resource_blobs", "resource_local_files"],
+            tables: [
+              "resource_blobs",
+              "resource_local_files",
+              ...(material?.blacklistLast ? ["resource_sync_blacklist"] : []),
+            ],
           },
         },
         {
@@ -229,6 +272,81 @@ async function fixture(backend: "desktop" | "mobile", count = 2, size = 100, quo
   };
 }
 
+it.runIf(Boolean(process.env.TAU_RESOURCE_POLICY_REAL_INPUTS)).each(["desktop", "mobile"] as const)(
+  "%s 真实多类型原件超过三倍配额时保持按需、闲时硬止损和黑名单隔离",
+  async backend => {
+    const input = JSON.parse(
+      readFileSync(required(process.env.TAU_RESOURCE_POLICY_REAL_INPUTS), "utf8")
+    ) as { originals: string[]; reportDirectory: string };
+    const sizes = input.originals.slice(0, -1).map(file => statSync(file).size);
+    const total = sizes.reduce((sum, size) => sum + size, 0);
+    const quota = Math.floor(total / 3);
+    expect(total).toBeGreaterThan(quota * 2.5);
+    const f = await fixture(backend, input.originals.length, 0, quota, {
+      originals: input.originals,
+      blacklistLast: true,
+    });
+    const excluded = resourceReferenceId(required(f.references.at(-1)));
+    const blockedManifest = JSON.parse(
+      f.db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(excluded) as string
+    ) as { chunks: { sha256: string }[] };
+    for (const part of blockedManifest.chunks)
+      expect([...f.objects.keys()].some(name => name.includes(part.sha256))).toBe(false);
+    await f.automatic.syncNow();
+    expect(f.automatic.status).toMatchObject({
+      phase: "idle",
+      resources: { pending: 0, failed: [] },
+    });
+    expect(f.gets).toEqual([]);
+    f.resources.configure("idle-prefetch");
+    for (let page = 0; page < input.originals.length; page++) {
+      expect(await f.sync()).toMatchObject({ pending: 0, failed: [] });
+      expect(new Set(f.gets).size).toBe(f.gets.length);
+    }
+    const prefetched = [...f.gets];
+    for (let round = 0; round < 6; round++)
+      expect(await f.sync()).toMatchObject({ pending: 0, failed: [] });
+    expect(f.gets).toEqual(prefetched);
+    expect(
+      f.db.prepare("SELECT count(*) FROM replica_resource_cache WHERE evicted=1").pluck().get()
+    ).toBe(0n);
+    f.resources.configure("on-demand");
+    for (const [index, reference] of f.references.slice(0, -1).entries()) {
+      f.gets.length = 0;
+      const paths = await Promise.all(
+        Array.from({ length: 4 }, () => f.resources.resolve(reference))
+      );
+      for (const path of paths)
+        expect(hash(readFileSync(required(path)))).toBe(hash(required(f.originals[index])));
+      expect(new Set(f.gets).size).toBe(f.gets.length);
+    }
+    for (const part of blockedManifest.chunks)
+      expect(f.transfers.some(request => request.name.includes(part.sha256))).toBe(false);
+    mkdirSync(input.reportDirectory, { recursive: true });
+    writeFileSync(
+      join(input.reportDirectory, `${backend}.json`),
+      JSON.stringify(
+        {
+          passed: true,
+          originalTypes: input.originals.slice(0, -1).map(extname),
+          originalBytes: total,
+          quotaBytes: quota,
+          quotaRatio: total / quota,
+          backgroundRemoteGets: 0,
+          prefetchGets: prefetched.length,
+          repeatedPrefetchNewGets: 0,
+          concurrentResolvesPerFile: 4,
+          blacklistedOriginalTransferred: false,
+          byteDifferences: 0,
+        },
+        null,
+        2
+      )
+    );
+  },
+  60000
+);
+
 it.each(["desktop", "mobile"] as const)(
   "%s 默认只上传且收敛到idle，按需完整读取与并发请求不重复下载",
   async backend => {
@@ -289,7 +407,7 @@ it.each(["desktop", "mobile"] as const)(
   "%s 闲时按最近访问优先，达到85%物理配额后多轮不继续下载或淘汰",
   async backend => {
     // 每个文件100字节，但分片和拼装各占一份；1000字节配额的安全水位只容纳四份。
-    const f = await fixture(backend, 12, 100, 1000);
+    const f = await fixture(backend, 32, 100, 1000);
     const priority = resourceReferenceId(required(f.references[0]));
     f.db.prepare("INSERT INTO replica_resource_cache VALUES(?,9000,0)").run(priority);
     f.resources.configure("idle-prefetch");
@@ -470,6 +588,48 @@ it("配置缺字段、未知字段与非法下载模式均拒绝，本机存储�
   };
   expect(readReplicaSyncConfiguration(JSON.parse(JSON.stringify(config)))).toEqual(config);
 });
+
+it.each(["desktop", "mobile"] as const)(
+  "%s 部分缓存的大原件不饿死后续上传，新分块落盘后仍重新发布",
+  async backend => {
+    const f = await fixture(backend, 1, CHUNK_BYTES + 5, CHUNK_BYTES * 8);
+    const reference = required(f.references[0]);
+    const manifest = JSON.parse(
+      f.db
+        .prepare("SELECT manifest FROM resource_blobs WHERE id=?")
+        .pluck()
+        .get(resourceReferenceId(reference)) as string
+    ) as { chunks: { sha256: string; size: number }[] };
+    const first = required(manifest.chunks[0]),
+      tail = required(manifest.chunks[1]);
+    mkdirSync(join(f.cache, "chunks"), { recursive: true });
+    writeFileSync(
+      join(f.cache, "chunks", `${first.sha256}.part`),
+      required(f.originals[0]).subarray(0, first.size)
+    );
+    const later = await f.importLocal("after-partial-cache");
+    const tailName = `${libraryObjectRoot("library", "epoch")}resources/chunks/${tail.sha256}.bin`;
+    expect(await f.sync(undefined, 1)).toMatchObject({ examined: 1, pending: 1, failed: [] });
+    expect(await f.sync(undefined, 1)).toMatchObject({ examined: 1, pending: 0, failed: [] });
+    const laterManifest = JSON.parse(
+      f.db
+        .prepare("SELECT manifest FROM resource_blobs WHERE id=?")
+        .pluck()
+        .get(resourceReferenceId(later)) as string
+    ) as { chunks: { sha256: string }[] };
+    const laterName = `${libraryObjectRoot("library", "epoch")}resources/chunks/${required(laterManifest.chunks[0]).sha256}.bin`;
+    expect(f.objects.get(laterName)).toEqual(
+      Buffer.from("locally created backup: after-partial-cache")
+    );
+    expect(f.gets).not.toContain(tailName);
+    f.objects.delete(tailName);
+    const tailBytes = required(f.originals[0]).subarray(first.size);
+    writeFileSync(join(f.cache, "chunks", `${tail.sha256}.part`), tailBytes);
+    expect(await f.sync()).toMatchObject({ pending: 0, failed: [] });
+    expect(f.objects.get(tailName)).toEqual(tailBytes);
+  },
+  60000
+);
 
 it.each(["desktop", "mobile"] as const)(
   "%s 上传分页尚有待办时不预取，闲时模式仍优先发布新原件",
