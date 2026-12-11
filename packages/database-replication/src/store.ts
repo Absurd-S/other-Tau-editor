@@ -604,19 +604,23 @@ export class ReplicaStore {
         ? checkpoint.header.id
         : checkpoint.id
       : randomUUID();
-    if (!driver.db.prepare("SELECT 1 FROM replica_reference_basis WHERE id='main'").get()) {
-      if (driver.db.prepare("SELECT 1 FROM replica_identity LIMIT 1").get())
-        throw new Error("REPLICA_STORAGE_DAMAGED: 复制身份基准缺失");
-      driver.db
-        .transaction(() => {
-          writeReplicaReferenceBasis(driver.db, {
-            sharedBirth: initialCheckpointId,
-            tables: profile.tables.map(table => table.name).sort(),
-          });
-          completeReplicaReferenceStorage(driver.db);
-        })
-        .immediate();
-    }
+    const initializeReferenceStorage = () => {
+      if (!driver.db.prepare("SELECT 1 FROM replica_reference_basis WHERE id='main'").get()) {
+        if (driver.db.prepare("SELECT 1 FROM replica_identity LIMIT 1").get())
+          throw new Error("REPLICA_STORAGE_DAMAGED: 复制身份基准缺失");
+        driver.db
+          .transaction(() => {
+            writeReplicaReferenceBasis(driver.db, {
+              sharedBirth: initialCheckpointId,
+              tables: profile.tables.map(table => table.name).sort(),
+            });
+            completeReplicaReferenceStorage(driver.db);
+          })
+          .immediate();
+      }
+    };
+    if (checkpoint || driver.db.prepare("SELECT 1 FROM replica_state WHERE id='main'").get())
+      initializeReferenceStorage();
     const store = new ReplicaStore(
       driver,
       profile,
@@ -720,6 +724,7 @@ export class ReplicaStore {
       )
         throw new Error("资料库初始化尚未完成，请继续接收原检查点");
       driver.db.transaction(() => {
+        initializeReferenceStorage();
         store.#publicationPolicy?.assertBaselineReady?.();
         store.#chunkedBlobs.validate();
         const id = initialCheckpointId;

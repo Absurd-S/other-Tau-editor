@@ -13,6 +13,8 @@ import {
 import { encodeStoredRow } from "@tau/database-replication/row-encoding";
 import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
 import { ReplicaRows } from "@tau/database-replication/rows";
+import { replicaReferenceStorageCompleted } from "@tau/database-replication/reference-storage";
+import { initializeReplicaMetadata } from "@tau/database-replication/metadata-maintenance";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
@@ -39,6 +41,66 @@ import { binding, exchange, namespace, peer, policies, schema, visible } from ".
 
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
+
+it.each(["readiness", "commit"] as const)(
+  "首次基线在%s失败后仍可重新登记，保留全部业务原件",
+  async failure => {
+    const driver = new ReplicaDriver({ nativeBinding: binding });
+    driver.db.exec(schema);
+    initializeReplicaMetadata(driver.db);
+    driver.db.pragma("foreign_keys=ON");
+    driver.db.exec("INSERT INTO notes(id,title,body)VALUES(1,'original','retained bytes')");
+    const original = driver.db.prepare("SELECT * FROM notes").all();
+    let refusing = true;
+    const options = {
+      publicationPolicy: () => ({
+        scopes: () => [],
+        ready: () => true,
+        assertBaselineReady() {
+          if (refusing && failure === "readiness") throw new Error("REPLICA_BASELINE_NOT_READY");
+        },
+      }),
+    };
+    if (failure === "commit")
+      driver.db.exec(
+        "CREATE TEMP TABLE bootstrap_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE bootstrap_child(id INTEGER REFERENCES bootstrap_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER reject_baseline AFTER INSERT ON main.replica_state BEGIN INSERT INTO bootstrap_child VALUES(1);END"
+      );
+    try {
+      await expect(
+        ReplicaStore.open(
+          driver,
+          { ...namespace, actor: "fresh-source" },
+          policies,
+          undefined,
+          undefined,
+          {},
+          options
+        )
+      ).rejects.toThrow(failure === "readiness" ? "REPLICA_BASELINE_NOT_READY" : "FOREIGN KEY");
+      // 首次准备失败曾留下已完成的引用字典，后续移动登记因而被误判为未接管复制库。
+      expect(replicaReferenceStorageCompleted(driver.db)).toBe(false);
+      expect(driver.db.prepare("SELECT 1 FROM replica_state").get()).toBeUndefined();
+      expect(driver.db.prepare("SELECT * FROM notes").all()).toEqual(original);
+      refusing = false;
+      if (failure === "commit") driver.db.exec("DROP TRIGGER reject_baseline");
+      const store = await ReplicaStore.open(
+        driver,
+        { ...namespace, actor: "fresh-source" },
+        policies,
+        undefined,
+        undefined,
+        {},
+        options
+      );
+      owned.push(store);
+      expect(driver.db.prepare("SELECT * FROM notes").all()).toEqual(original);
+      expect(replicaReferenceStorageCompleted(driver.db)).toBe(true);
+    } catch (error) {
+      driver.close();
+      throw error;
+    }
+  }
+);
 
 it.each(["Node", "WASM"] as const)(
   "%s不可变JSON事实通过别名持有共享正文，空引用与完整墓碑不制造持有",
