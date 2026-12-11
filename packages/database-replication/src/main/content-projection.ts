@@ -11,7 +11,7 @@ import type { CapturedRow } from "../driver";
 import type { ReplicaProjector, ReplicaProjectionScope } from "../projections";
 import {
   retainedReferenceCount,
-  readCodecRetentions,
+  codecRetentionReader,
   entityRetentionProjection,
 } from "./retained-references";
 import { withReplicaInstallScope } from "../install-scope";
@@ -30,6 +30,7 @@ export function contentReplicaProjection(
   scope?: ReplicaProjectionScope
 ): ReplicaProjector {
   const referenceCount = retainedReferenceCount(db, profile, "contents");
+  const codecRetentions = codecRetentionReader(db, profile, "contents");
   const shared = db.prepare("SELECT 1 FROM collaboration_bindings WHERE content_id=?");
   const updateReferences = db.prepare(
     "UPDATE contents SET ref_count=? WHERE id=? AND ref_count IS NOT ?"
@@ -170,19 +171,23 @@ export function contentReplicaProjection(
   return {
     localInputs: contentObservationTables,
     tables,
-    apply(changes) {
+    apply(changes, source) {
       let changed = false;
-      const retentions = readCodecRetentions(db, profile, "contents"),
-        affected = new Set(sources(changes));
+      const affected = new Set(sources(changes));
       const diaryTargets = diary?.targets(changes);
       for (const id of diaryTargets?.contents ?? []) affected.add(id);
+      const retentionChanged = changes?.some(change => codecRetentions.tables.has(change.table));
+      const retentions =
+        source !== "capture" || changes === undefined || affected.size || retentionChanged
+          ? codecRetentions.read()
+          : undefined;
       // 逻辑历史可以新增持有而不改变当前SQL，物理变化表不能证明持有未变。
-      for (const id of retentions.addresses) affected.add(id);
+      for (const id of retentions?.addresses ?? []) affected.add(id);
       for (const contentId of affected) {
         if (scope?.isLocal("contents", [contentId])) continue;
         const references =
           referenceCount(contentId) +
-          (retentions.counts.get(contentId) ?? 0) +
+          (retentions?.counts.get(contentId) ?? 0) +
           Number(localPins?.get(contentId) ?? 0n) -
           (diary?.aliases(contentId) ?? 0);
         if (!Number.isSafeInteger(references) || references < 0)

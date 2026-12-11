@@ -44,44 +44,49 @@ export function retainedReferenceCount(
 }
 
 /** 一个协同字段持有它保留的各份资料，已删除的逻辑拥有者不再制造持有。 */
-export function readCodecRetentions(
+export function codecRetentionReader(
   database: Database.Database,
   profile: ReplicationProfile,
   target: string
 ) {
-  const counts = new Map<number, number>(),
-    addresses = new Set<number>(),
-    tables = new Set<string>();
-  const binding = new ReplicaIdentities(database);
-  for (const table of profile.tables) {
+  const owners = profile.tables.flatMap(table => {
     const fields = table.fields.filter(field =>
       field.codecReferences?.some(
         reference => reference.targetTable === target && reference.retains
       )
     );
-    if (!fields.length) continue;
-    tables.add(table.name);
-    for (const row of new ReplicaRows(database, profile).inTable(table.name))
-      for (const field of fields) {
-        const value = row.fields[field.id]?.value;
-        if (value?.kind !== "values") continue;
-        for (const reference of value.references ?? []) {
-          if (reference.target.table !== target) continue;
-          const local = binding.byReference(reference.target);
-          if (!local) {
-            if (!row.deleted) throw new Error("耐久持有的资料缺少本机地址");
-            continue;
+    return fields.length ? [{ table, fields }] : [];
+  });
+  return {
+    tables: new Set(owners.map(({ table }) => table.name)),
+    read() {
+      const counts = new Map<number, number>(),
+        addresses = new Set<number>();
+      const binding = new ReplicaIdentities(database);
+      for (const { table, fields } of owners) {
+        for (const row of new ReplicaRows(database, profile).inTable(table.name))
+          for (const field of fields) {
+            const value = row.fields[field.id]?.value;
+            if (value?.kind !== "values") continue;
+            for (const reference of value.references ?? []) {
+              if (reference.target.table !== target) continue;
+              const local = binding.byReference(reference.target);
+              if (!local) {
+                if (!row.deleted) throw new Error("耐久持有的资料缺少本机地址");
+                continue;
+              }
+              const key = local.local;
+              if (key.length !== 1) throw new Error("耐久持有需要单列本机地址");
+              const id = Number(nativeValue(readSqlValue(key[0])));
+              if (!Number.isSafeInteger(id) || id <= 0) throw new Error("耐久持有的资料地址无效");
+              addresses.add(id);
+              if (!row.deleted) counts.set(id, (counts.get(id) ?? 0) + 1);
+            }
           }
-          const key = local.local;
-          if (key.length !== 1) throw new Error("耐久持有需要单列本机地址");
-          const id = Number(nativeValue(readSqlValue(key[0])));
-          if (!Number.isSafeInteger(id) || id <= 0) throw new Error("耐久持有的资料地址无效");
-          addresses.add(id);
-          if (!row.deleted) counts.set(id, (counts.get(id) ?? 0) + 1);
-        }
       }
-  }
-  return { counts, addresses, tables };
+      return { counts, addresses };
+    },
+  };
 }
 
 export function entityRetentionProjection(

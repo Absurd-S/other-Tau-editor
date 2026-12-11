@@ -87,8 +87,10 @@ export function mainReplicaStoreOptions(
                 ? [...new Set(projections.flatMap(projection => projection.localInputs ?? []))]
                 : undefined,
               tables: [...new Set(projections.flatMap(projection => projection.tables))],
-              apply(changes) {
-                return [...new Set(projections.flatMap(projection => projection.apply(changes)))];
+              apply(changes, source) {
+                return [
+                  ...new Set(projections.flatMap(projection => projection.apply(changes, source))),
+                ];
               },
             };
           },

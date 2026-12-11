@@ -17,7 +17,11 @@ export interface ReplicaProjector {
   readonly tables: readonly string[];
   /** 本机表读取依赖；未声明时保守重建。 */
   readonly localInputs?: readonly string[];
-  apply(changedFacts: readonly CapturedRow[] | undefined): readonly string[];
+  /** 捕获具有完整SQL改写集合；物化还可能只改变逻辑历史。 */
+  apply(
+    changedFacts: readonly CapturedRow[] | undefined,
+    source?: "capture" | "materialization"
+  ): readonly string[];
 }
 export interface ReplicaProjectionScope {
   isLocal(table: string, key: readonly NativeScalar[]): boolean;
@@ -187,7 +191,10 @@ export class ReplicaProjections {
     const schema = this.driver.db.pragma("schema_version", { simple: true });
     const changes = replicaDataChanges(this.driver.db);
     const apply = () => {
-      const result = this.#projector?.apply(this.#pending ? undefined : changedFacts);
+      const result = this.#projector?.apply(
+        this.#pending ? undefined : changedFacts,
+        before === undefined ? "materialization" : "capture"
+      );
       if (!Array.isArray(result) || result.some(table => !this.tables.includes(table)))
         throw new Error("复制派生更新未返回声明内的变更表");
       if (this.driver.db.pragma("schema_version", { simple: true }) !== schema)

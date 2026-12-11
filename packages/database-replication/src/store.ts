@@ -1557,7 +1557,8 @@ export class ReplicaStore {
               .run(sequence, clock, increment(state.revision), ROW_STORAGE_FORMAT);
           }
         }
-        projected = this.#projections.apply(changes, bytes);
+        // 本机原件接管还会新增未发生SQL改写的事实，需要完整刷新派生读取。
+        projected = this.#projections.apply(retainedBindings.length ? undefined : changes, bytes);
         confirmAdmission = this.#admissions.prepare(
           codecAdmissionChanges(this.profile, this.driver.inspect(this.driver.take()))
         );
