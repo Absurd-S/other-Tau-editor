@@ -310,6 +310,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           "project_item",
           "database_item",
           "vibe_learning_project",
+          "flashcards",
         ]);
         return policies;
       },
