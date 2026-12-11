@@ -88,7 +88,16 @@ async function mount(options: PluginFlashcardCreateOptions = {}) {
   service = createMobileFlashcards(
     "one.db",
     "token",
-    {} as MobileDataAdapter,
+    {
+      prepareContent: async (_context, input) => {
+        if (!input || !("nodes" in input)) throw new Error("测试资料必须提供正文节点");
+        return {
+          nodes: input.nodes,
+          contracts: input.contracts ?? {},
+          count: input.nodes.length ? 2 : 0,
+        };
+      },
+    } as MobileDataAdapter,
     {
       push: (_key, params) => {
         requestId = params?.requestId as number;

@@ -1,4 +1,4 @@
-import { act, forwardRef, useImperativeHandle, type ReactNode } from "react";
+import { act, forwardRef, useImperativeHandle, useRef, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -42,25 +42,30 @@ vi.mock("../../services/editorKit", () => ({
   useMobileContentKit: (_mode: string, kind = "full") => ({ name: kind, extensions: [] }),
 }));
 vi.mock("../../hooks/useLocalContentDocument", () => ({
-  default: (options: any) => {
+  default: function useLocalContentDocumentFixture(options: any) {
     io.local(options);
-    let content = options.content;
+    const state = useRef({ content: options.content, dirty: false });
+    if (!state.current.dirty) state.current.content = options.content;
     return options.metadata
       ? {
           lineage: `local:${options.metadata.librarySourceId}:${options.metadata.documentId}`,
           history: "external",
           initialValue: options.content,
           onChange: (value: Descendant[], contracts: unknown) => {
-            content = value;
+            state.current.content = value;
+            state.current.dirty = true;
             options.onChange(value, contracts);
           },
           readonly: !options.canWrite(),
           flush: io.flush,
           checkpoint: {
-            dirty: true,
+            get dirty() {
+              return state.current.dirty;
+            },
             receive: async () => undefined,
-            save: (write: (payload: unknown) => Promise<ContentDetailResponse>) =>
-              write({
+            save: async (write: (payload: unknown) => Promise<ContentDetailResponse>) => {
+              const content = state.current.content;
+              const saved = await write({
                 contentId: options.metadata.contentId,
                 content,
                 count: 0,
@@ -69,7 +74,10 @@ vi.mock("../../hooks/useLocalContentDocument", () => ({
                 expectedDocumentId: options.metadata.documentId,
                 expectedSourceId: options.metadata.librarySourceId,
                 snapshot: io.snapshot,
-              }),
+              });
+              if (state.current.content === content) state.current.dirty = false;
+              return saved;
+            },
           },
         }
       : undefined;

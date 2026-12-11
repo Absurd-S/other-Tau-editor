@@ -1,4 +1,5 @@
-import { expect, it, vi, afterEach } from "vitest";
+import { expect, it, vi, afterEach, beforeEach } from "vitest";
+import { webcrypto } from "node:crypto";
 import { createValidationAgent, createValidationTools, type ValidationApi } from "./runtime";
 import {
   cardFixture,
@@ -14,6 +15,8 @@ const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("../../src/utils/perf", () => ({ logPerf: vi.fn() }));
 afterEach(() => vi.resetAllMocks());
+beforeEach(() => vi.stubGlobal("crypto", webcrypto));
+afterEach(() => vi.unstubAllGlobals());
 
 it.each<ValidationApi>(["openai-completions", "openai-responses", "anthropic-messages"])(
   "%s 经真实 SDK 解析分片 SSE，完成技能、搜索、读取、编辑五轮循环",
@@ -49,6 +52,7 @@ it.each<ValidationApi>(["openai-completions", "openai-responses", "anthropic-mes
 );
 
 it("接入现有移动卡片命令，IPC 保存携带版本身份并重算字数", async () => {
+  const source = memoryCommands();
   invoke.mockImplementation(async (name, args) => {
     switch (name) {
       case "get_cards_overview":
@@ -56,7 +60,7 @@ it("接入现有移动卡片命令，IPC 保存携带版本身份并重算字数
       case "get_card_detail":
         return structuredClone(cardFixture);
       case "get_content_detail":
-        return structuredClone(documentFixture);
+        return source.commands.getContentDetail(documentFixture.contentId);
       case "update_content":
         return { ...documentFixture, ...args.payload };
       default:
@@ -71,6 +75,9 @@ it("接入现有移动卡片命令，IPC 保存携带版本身份并重算字数
   });
   await agent.prompt("整理卡片");
   expect(agent.state.errorMessage).toBeUndefined();
+  expect(
+    agent.state.messages.filter(message => message.role === "toolResult" && message.isError)
+  ).toEqual([]);
   expect(invoke.mock.calls.map(([name]) => name)).toEqual([
     "get_cards_overview",
     "get_card_detail",

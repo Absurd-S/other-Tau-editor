@@ -11,6 +11,7 @@ import { streamSimple as responses } from "@earendil-works/pi-ai/api/openai-resp
 import { streamSimple as anthropic } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { Type, type TSchema } from "typebox";
 import { Assert } from "typebox/value";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import type * as tauri from "../../src/services/tauri";
 
 export type ValidationApi = "openai-completions" | "openai-responses" | "anthropic-messages";
@@ -18,6 +19,9 @@ export type CardCommands = Pick<
   typeof tauri,
   "getCardsOverview" | "getCardDetail" | "getContentDetail" | "updateContent"
 >;
+
+export const prepareValidationParagraph = () =>
+  prepareContentContract("tau.paragraph", { type: "paragraph", dataVersion: 1, kind: "block" });
 
 const result = (value: unknown) => ({
   content: [{ type: "text" as const, text: JSON.stringify(value) }],
@@ -81,13 +85,19 @@ export function createValidationTools(commands: CardCommands) {
         if (!document?.revision || !document.documentId || !document.librarySourceId)
           throw new Error("必须先读取具有完整版本身份的本地卡片");
         snapshots.delete(args.id);
+        const paragraph = await prepareValidationParagraph();
+        signal?.throwIfAborted();
         const updated = await commands.updateContent({
           contentId: document.contentId,
           content: [
             ...document.content,
-            { type: "paragraph", children: [{ type: "formatted", text: args.text }] },
+            {
+              type: "paragraph",
+              tauContract: paragraph.id,
+              children: [{ type: "formatted", text: args.text }],
+            },
           ],
-          contracts: document.contracts ?? undefined,
+          contracts: { ...document.contracts, [paragraph.id]: paragraph.contract },
           count: 0,
           expectedRevision: document.revision,
           expectedDocumentId: document.documentId,

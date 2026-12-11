@@ -1,5 +1,6 @@
 import type { CardDetailResponse, ContentDetailResponse } from "../../src/types";
 import type { CardCommands, ValidationApi } from "./runtime";
+import { prepareValidationParagraph } from "./runtime";
 
 export type Turn = { text: string } | { name: string; args: Record<string, unknown> };
 const encoder = new TextEncoder();
@@ -209,6 +210,16 @@ export function memoryCommands() {
       return structuredClone(cardFixture);
     },
     async getContentDetail() {
+      const paragraph = await prepareValidationParagraph();
+      document = {
+        ...document,
+        content: document.content.map(node =>
+          node.type === "paragraph" && !("tauContract" in node)
+            ? { ...node, tauContract: paragraph.id }
+            : node
+        ),
+        contracts: { ...document.contracts, [paragraph.id]: paragraph.contract },
+      };
       return structuredClone(document);
     },
     async updateContent(payload) {
@@ -216,6 +227,7 @@ export function memoryCommands() {
       document = {
         ...document,
         content: payload.content as ContentDetailResponse["content"],
+        contracts: payload.contracts,
         revision: "revision-2",
       };
       return document;
