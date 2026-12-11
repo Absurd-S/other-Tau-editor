@@ -3,7 +3,7 @@ import { observeVideoPlayback } from "../../../media-diagnostics";
 import React, { forwardRef, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@tau/ui";
 import { AnimatePresence, motion } from "motion/react";
-import { FastForward, LoaderCircle, Play } from "lucide-react";
+import { FastForward, LoaderCircle, Pause, Play } from "lucide-react";
 import ProgressBar from "./ProgressBar";
 import { formatTime } from "./formatTime";
 import { useMediaController } from "./useMediaController";
@@ -74,6 +74,8 @@ const IDLE_HIDE_MS = 2000;
 const DOUBLE_TAP_MS = 280;
 /** 触屏双击快退 / 快进的秒数 */
 const DOUBLE_TAP_SEEK_SECONDS = 10;
+/** 中途暂停 / 恢复时中央图标反馈的停留时长 */
+const PLAY_FLASH_DURATION_MS = 450;
 const noop = () => undefined;
 
 /**
@@ -285,13 +287,74 @@ const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
       poke();
     }, [fullscreen, poke]);
 
-    const { osd, showOsd } = useOsd();
+    const { osd, showOsd, clearOsd } = useOsd();
+
+    // ---- 区分未播首帧与中途暂停：首帧保留居中播放入口，播过后再暂停仅短暂闪现反馈即清空 ----
+    const [hasStarted, setHasStarted] = useState(false);
+    const hasStartedRef = useRef(false);
+    const prevPlayingRef = useRef(false);
+    const prevSrcRef = useRef(src);
+    const [playFlash, setPlayFlash] = useState<{ kind: "play" | "pause"; id: number } | null>(null);
+    const playFlashTimerRef = useRef<number | undefined>(undefined);
+
+    const clearPlayFlash = useCallback(() => {
+      window.clearTimeout(playFlashTimerRef.current);
+      setPlayFlash(null);
+    }, []);
+
+    const showPlayFlash = useCallback(
+      (kind: "play" | "pause") => {
+        clearOsd();
+        setPlayFlash(prev => ({ kind, id: (prev?.id ?? 0) + 1 }));
+        window.clearTimeout(playFlashTimerRef.current);
+        playFlashTimerRef.current = window.setTimeout(
+          () => setPlayFlash(null),
+          PLAY_FLASH_DURATION_MS
+        );
+      },
+      [clearOsd]
+    );
+
+    useEffect(() => () => window.clearTimeout(playFlashTimerRef.current), []);
+
+    useEffect(() => {
+      if (osd) {
+        clearPlayFlash();
+      }
+    }, [osd, clearPlayFlash]);
+
+    useEffect(() => {
+      if (prevSrcRef.current === src) {
+        return;
+      }
+      prevSrcRef.current = src;
+      clearPlayFlash();
+      const stillPlaying = videoRef.current != null && !videoRef.current.paused;
+      hasStartedRef.current = stillPlaying;
+      setHasStarted(stillPlaying);
+      prevPlayingRef.current = stillPlaying;
+    }, [src, clearPlayFlash]);
 
     // ---- 长按加速 ----
     const [speedUp, setSpeedUp] = useState(false);
     const speedUpRef = useRef(false);
     const pressTimerRef = useRef<number | undefined>(undefined);
     const suppressClickUntilRef = useRef(0);
+
+    useEffect(() => {
+      const prevPlaying = prevPlayingRef.current;
+      prevPlayingRef.current = playing;
+      if (playing && !prevPlaying) {
+        if (!hasStartedRef.current) {
+          hasStartedRef.current = true;
+          setHasStarted(true);
+        } else if (!speedUpRef.current) {
+          showPlayFlash("play");
+        }
+      } else if (!playing && prevPlaying && !videoRef.current?.ended) {
+        showPlayFlash("pause");
+      }
+    }, [playing, showPlayFlash]);
 
     const activateSpeedUp = useCallback(() => {
       speedUpRef.current = true;
@@ -351,7 +414,7 @@ const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
     // 全屏胶囊收起时，触屏点按先唤出控件而不是暂停
     const controlsHiddenRef = useRef(false);
 
-    // 播放中点击画面暂停；暂停时整个画面被覆盖按钮接管，点击任意处播放
+    // 点击画面切换播放 / 暂停（未播首帧由中央覆盖按钮接管，中途暂停后由视频画面直接接管）
     const handleVideoClick = useCallback(
       (event: React.MouseEvent<HTMLVideoElement>) => {
         if (performance.now() < suppressClickUntilRef.current) {
@@ -612,7 +675,7 @@ const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
               src={isHls ? undefined : src}
               playsInline
               preload="metadata"
-              className="block h-full w-full object-contain"
+              className={cn("block h-full w-full object-contain", !playing && "cursor-pointer")}
               style={{ aspectRatio }}
               onClick={handleVideoClick}
               onDoubleClick={event => {
@@ -627,13 +690,13 @@ const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
               {children}
             </video>
 
-            {/* 暂停时整个画面可点击播放（加载中显示旋转指示） */}
-            {!playing && (
+            {/* 未播首帧保留居中播放入口；播过后再暂停不常驻遮挡画面 */}
+            {!playing && !hasStarted && (
               <button
                 type="button"
                 title={t("play.shortcut")}
                 aria-label={t("play")}
-                className="absolute inset-0 grid place-items-center outline-none"
+                className="absolute inset-0 grid cursor-pointer place-items-center outline-none"
                 onClick={() => {
                   // 播放后覆盖按钮会卸载，先归位焦点避免落回 body 导致空格 / K 失效
                   focusContainer();
@@ -655,12 +718,34 @@ const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
               </button>
             )}
 
-            {/* 播放中的加载指示 */}
-            {playing && waiting && (
+            {/* 播放中或中途暂停拖动时的加载指示 */}
+            {(playing || hasStarted) && waiting && (
               <div className="pointer-events-none absolute inset-0 grid place-items-center">
                 <LoaderCircle size={32} className="animate-spin text-white/90" />
               </div>
             )}
+
+            {/* 中途暂停 / 恢复的短暂图标反馈，随即清空以免遮挡画面 */}
+            <AnimatePresence>
+              {playFlash && !waiting && !osd && (
+                <motion.div
+                  key={playFlash.id}
+                  aria-hidden
+                  data-play-flash={playFlash.kind}
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.12 }}
+                  className="bg-ink-1 text-ink-inverse shadow-float pointer-events-none absolute top-1/2 left-1/2 z-30 grid size-12 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full"
+                >
+                  {playFlash.kind === "pause" ? (
+                    <Pause size={18} fill="currentColor" />
+                  ) : (
+                    <Play size={18} className="translate-x-0.5" fill="currentColor" />
+                  )}
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             {/* 长按加速徽标 */}
             <AnimatePresence>

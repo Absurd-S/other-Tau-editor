@@ -203,4 +203,86 @@ describe("VideoPlayer", () => {
     expect(spaceEvent.defaultPrevented).toBe(true);
     expect(play).toHaveBeenCalledTimes(1);
   });
+
+  it("未播首帧保留中央播放钮，中途暂停仅短暂反馈后清空画面，换源后恢复首帧按钮", async () => {
+    vi.useFakeTimers();
+    try {
+      const el = await mount(<VideoPlayer src="a.mp4" />);
+      const video = el.querySelector("video");
+      if (!video) throw new Error("未渲染 video 元素");
+      let paused = true;
+      let ended = false;
+      Object.defineProperty(video, "paused", { configurable: true, get: () => paused });
+      Object.defineProperty(video, "ended", { configurable: true, get: () => ended });
+      const play = vi.spyOn(video, "play").mockImplementation(() => {
+        paused = false;
+        ended = false;
+        video.dispatchEvent(new Event("play"));
+        return Promise.resolve();
+      });
+      const pause = vi.spyOn(video, "pause").mockImplementation(() => {
+        paused = true;
+        video.dispatchEvent(new Event("pause"));
+      });
+
+      const initialOverlay = el.querySelector<HTMLButtonElement>(
+        'button.absolute[aria-label="播放"]'
+      );
+      if (!initialOverlay) throw new Error("未找到首帧中央播放按钮");
+
+      // 首次播放：首帧覆盖按钮消失，不重复闪现播放反馈
+      await act(async () => initialOverlay.click());
+      expect(play).toHaveBeenCalledTimes(1);
+      expect(el.querySelector('button.absolute[aria-label="播放"]')).toBeNull();
+      expect(el.querySelector("[data-play-flash]")).toBeNull();
+
+      // 中途暂停：不再恢复常驻中央按钮，短暂闪现暂停图标后彻底清空
+      await act(async () => {
+        video.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      });
+      expect(pause).toHaveBeenCalledTimes(1);
+      expect(el.querySelector('button.absolute[aria-label="播放"]')).toBeNull();
+      expect(el.querySelector('[data-play-flash="pause"]')).not.toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(el.querySelector("[data-play-flash]")).toBeNull();
+
+      // 中途暂停后直接点击画面恢复播放，闪现播放图标后清空
+      await act(async () => {
+        video.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      });
+      expect(play).toHaveBeenCalledTimes(2);
+      expect(el.querySelector('[data-play-flash="play"]')).not.toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(el.querySelector("[data-play-flash]")).toBeNull();
+
+      // 播放自然结束时不闪现暂停图标，也不遮挡结尾画面
+      await act(async () => {
+        paused = true;
+        ended = true;
+        video.dispatchEvent(new Event("ended"));
+      });
+      expect(el.querySelector('button.absolute[aria-label="播放"]')).toBeNull();
+      expect(el.querySelector("[data-play-flash]")).toBeNull();
+
+      // 切换到新视频源时恢复首帧居中播放按钮
+      await act(async () => {
+        root?.render(<VideoPlayer src="b.mp4" />);
+      });
+      expect(el.querySelector('button.absolute[aria-label="播放"]')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
