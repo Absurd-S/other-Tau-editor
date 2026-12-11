@@ -1,0 +1,1272 @@
+{
+  "date": "2026-12-11",
+  "status": "all seven required tracks passed within documented scope",
+  "platform": "macOS arm64; headless Chrome; actual Rust native test ports; real Go HTTP/WebSocket",
+  "mainStartHead": "6304c538d6ea35d495a13bf7e70960c4b30ea488",
+  "pluginStartHead": "33ec47f5c93dc729a11aea681abd1266f7bafd45",
+  "mainTestsHead": "dff948272380a5d3c72af3e48f4c61ab04ad5b6d",
+  "pluginHead": "cab2a93d71f7a730945438d467393698573bfdc5",
+  "productionFixes": ["78ea9201c", "713160559", "e9f8c689a"],
+  "releaseGate": {
+    "mainReplicationReleaseReady": false,
+    "protocolEpoch": 1,
+    "compatibleReadEpochs": []
+  },
+  "checks": [
+    {
+      "name": "engine-default-verified",
+      "exitCode": 0,
+      "durationSeconds": 401.885,
+      "peakChildRssBytes": 2908094464,
+      "logSha256": "80ab4e39eb043cb05a0010eec8596bd24ae8bcd9595c8f8d206cb36498d87dde",
+      "tests": {
+        "numPassedTests": 772,
+        "numFailedTests": 0,
+        "numPendingTests": 129
+      }
+    },
+    {
+      "name": "engine-pressure-final",
+      "exitCode": 0,
+      "durationSeconds": 1245.85,
+      "peakChildRssBytes": 1787101184,
+      "logSha256": "3a84c4f067dbcb54b2a0aafa2a22f945b8b700d4e3b0ea813823f075966b019d",
+      "tests": {
+        "numPassedTests": 79,
+        "numFailedTests": 0,
+        "numPendingTests": 8
+      }
+    },
+    {
+      "name": "native-multi-peer",
+      "exitCode": 0,
+      "durationSeconds": 14.281,
+      "peakChildRssBytes": 306020352,
+      "logSha256": "9e2954b91325d91fd25180fe1138b9cb50f6c8be812b79cfc3f953832c3ed864"
+    },
+    {
+      "name": "native-logical-audit",
+      "exitCode": 0,
+      "durationSeconds": 273.748,
+      "peakChildRssBytes": 2339913728,
+      "logSha256": "e80f06f298caa504f758ea1282da7c2ad68183e7b41c8d12be7c70c91b2c1848",
+      "tests": {
+        "numPassedTests": 1,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "native-flashcard-complete",
+      "exitCode": 0,
+      "durationSeconds": 114.127,
+      "peakChildRssBytes": 2481668096,
+      "logSha256": "6512854a042db38534fb682f75d4933fbf3192c1659f074964cfbb32cb50d030",
+      "tests": {
+        "numPassedTests": 1,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "native-chat-corrected",
+      "exitCode": 0,
+      "durationSeconds": 85.405,
+      "peakChildRssBytes": 1048608768,
+      "logSha256": "db0b80814fad4e5ae653b93906a6db95760cf3c62624b7b084aa442bc06cadbc",
+      "tests": {
+        "numPassedTests": 1,
+        "numFailedTests": 0,
+        "numPendingTests": 1
+      }
+    },
+    {
+      "name": "native-doc-hmr-fixed",
+      "exitCode": 0,
+      "durationSeconds": 184.012,
+      "peakChildRssBytes": 1708867584,
+      "logSha256": "0b34e6ff85d319938b5c57a3dd2f1fc59278b1ad973bcccd20de2328e3e69557"
+    },
+    {
+      "name": "native-resource-final-verified",
+      "exitCode": 0,
+      "durationSeconds": 283.559,
+      "peakChildRssBytes": 2255503360,
+      "logSha256": "55d191bfd10cec5c4b03944d046a6c92b367883b37fddcbee2778f8bf48b9de7",
+      "tests": {
+        "numPassedTests": 1,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "native-gc-phase-verified",
+      "exitCode": 0,
+      "durationSeconds": 38.27,
+      "peakChildRssBytes": 2480177152,
+      "logSha256": "4c9fba6cd37a308c4796d6ee11e370bf7fa9f41585bdad9f0b2e26b5fd3d4f98",
+      "tests": {
+        "numPassedTests": 1,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "native-history-gc",
+      "exitCode": 0,
+      "durationSeconds": 32.167,
+      "peakChildRssBytes": 3307732992,
+      "logSha256": "dbe275b400dba38812cdcdc10e8f4239969e98668c5101e00622ef248af8dda4",
+      "tests": {
+        "numPassedTests": 1,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "five-library-delete-verified",
+      "exitCode": 0,
+      "durationSeconds": 12.61,
+      "peakChildRssBytes": 802897920,
+      "logSha256": "c6724669ddd06179f171fde18c5ddb6b0727a5567faa062fbe1c2cbe8720274f"
+    },
+    {
+      "name": "ebook-derived-queues",
+      "exitCode": 0,
+      "durationSeconds": 21.507,
+      "peakChildRssBytes": 726990848,
+      "logSha256": "2b8549b965167585ae31b2ee1085a1437d174db012f1f4c441ecbdf842b6c8ac",
+      "tests": {
+        "numPassedTests": 81,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "mixed-event-reset",
+      "exitCode": 0,
+      "durationSeconds": 12.109,
+      "peakChildRssBytes": 609943552,
+      "logSha256": "0f372e538238650065f8730e33e0d105efd87f41909dd3e52665f4373e988aa4",
+      "tests": {
+        "numPassedTests": 22,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "derived-queues-drained",
+      "exitCode": 0,
+      "durationSeconds": 27.8,
+      "peakChildRssBytes": 478216192,
+      "logSha256": "6ecaf045671674b5179a08307551d9ceca5b890505018a43cf3e2ab20172e427",
+      "tests": {
+        "numPassedTests": 20,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "resource-policy-final-verified",
+      "exitCode": 0,
+      "durationSeconds": 45.703,
+      "peakChildRssBytes": 421658624,
+      "logSha256": "9e27123acd5a9d7493e2ecaf82fd3c81e3af8a316d575dcbf38092e8123a866f",
+      "tests": {
+        "numPassedTests": 21,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "desktop-control-verified",
+      "exitCode": 0,
+      "durationSeconds": 27.357,
+      "peakChildRssBytes": 531595264,
+      "logSha256": "201d9f0ac088e2a1cb66f207b07ca036bb0d54d63fb0db5b37eaa1783b0647df",
+      "tests": {
+        "numPassedTests": 70,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "mobile-ui-events",
+      "exitCode": 0,
+      "durationSeconds": 27.308,
+      "peakChildRssBytes": 338001920,
+      "logSha256": "1e645d7a5946cfa50205b739f516b6568b5911d46b37a4cf9818ffdf8829ba73",
+      "tests": {
+        "numPassedTests": 61,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "affected-recurrence-verified",
+      "exitCode": 0,
+      "durationSeconds": 69.289,
+      "peakChildRssBytes": 1206255616,
+      "logSha256": "2d7cc96ab130ce9b567af863b31e934a0ec42adb05a1e96a23df6046a6c91cc1",
+      "tests": {
+        "numPassedTests": 37,
+        "numFailedTests": 0,
+        "numPendingTests": 2
+      }
+    },
+    {
+      "name": "frozen-schedule-complete",
+      "exitCode": 0,
+      "durationSeconds": 18.337,
+      "peakChildRssBytes": 1499217920,
+      "logSha256": "fb94f5caebb283b267dff1cda3463de31a9fda2eb09fe2b96911b3858b7784ee"
+    },
+    {
+      "name": "frozen-recurrence-complete",
+      "exitCode": 0,
+      "durationSeconds": 21.626,
+      "peakChildRssBytes": 1574289408,
+      "logSha256": "d8a3f5a1ce37e15d91354a3baad15b74052f9ed943e98a49e6d2fc3c72dbc4ca",
+      "tests": {
+        "numPassedTests": 2,
+        "numFailedTests": 0,
+        "numPendingTests": 2
+      }
+    },
+    {
+      "name": "rust-lib-complete",
+      "exitCode": 0,
+      "durationSeconds": 220.109,
+      "peakChildRssBytes": 274907136,
+      "logSha256": "a199d5e3e8ce0f94eed677c6a61a3e25434e6eac84c7d617d8ceaba34acbdfd7"
+    },
+    {
+      "name": "rust-clippy-complete",
+      "exitCode": 0,
+      "durationSeconds": 20.634,
+      "peakChildRssBytes": 1431519232,
+      "logSha256": "905f63f1ff7d5618cb5930dc1a91230eecf9bf4ceecb04c5f4fcf41d961bc1b8"
+    },
+    {
+      "name": "plugin-build-final",
+      "exitCode": 0,
+      "durationSeconds": 1.082,
+      "peakChildRssBytes": 193167360,
+      "logSha256": "e6fa974795e9df1949f647193f2251511b091279b2dafaaeb9c00ca7f41c7d8d"
+    },
+    {
+      "name": "plugin-unit-final",
+      "exitCode": 0,
+      "durationSeconds": 9.976,
+      "peakChildRssBytes": 1029898240,
+      "logSha256": "4ea5e74dccb67516ff67597a6e811f4fb084679c7b0fe2d0f94cf71db2436a40"
+    },
+    {
+      "name": "go-race-uncached",
+      "exitCode": 0,
+      "durationSeconds": 4.922,
+      "peakChildRssBytes": 267616256,
+      "logSha256": "68c25d7adc86e1f79c0fe5e330ad9618533df6f549101e651fe3ec74b8ebb330"
+    },
+    {
+      "name": "realtime-final-verified",
+      "exitCode": 0,
+      "durationSeconds": 74.539,
+      "peakChildRssBytes": 1048559616,
+      "logSha256": "336ff54c36382d3dfcc185c56fa67d7765aa7e211e26b89d9da1447309c18da5",
+      "tests": {
+        "numPassedTests": 2,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    {
+      "name": "frozen-baseline",
+      "exitCode": 0,
+      "durationSeconds": 728.705,
+      "peakChildRssBytes": 2767863808,
+      "logSha256": "aeb542b7a84cb035138c9988faedcb467aa20626c554e950f7f10166326046a7",
+      "tests": {
+        "numPassedTests": 1,
+        "numFailedTests": 0,
+        "numPendingTests": 28
+      }
+    },
+    {
+      "name": "frozen-network-final-head",
+      "exitCode": 0,
+      "durationSeconds": 350.093,
+      "peakChildRssBytes": 2444050432,
+      "logSha256": "359f89e4a5fa6e8a12f818bdbe88b3da760b13f5dade83754161ef4186afd748",
+      "tests": {
+        "numPassedTests": 1,
+        "numFailedTests": 0,
+        "numPendingTests": 28
+      }
+    },
+    {
+      "name": "frozen-physical-final",
+      "exitCode": 0,
+      "durationSeconds": 4.909,
+      "peakChildRssBytes": 191873024,
+      "logSha256": "9aa40e62ad207f889bfd8bcf5ed69b6bfd93233ca5169aad3e9956bbd3331715"
+    },
+    {
+      "name": "frozen-metadata-final",
+      "exitCode": 0,
+      "durationSeconds": 7.997,
+      "peakChildRssBytes": 461783040,
+      "logSha256": "7f4b0d16921fddac5313e236d523db146eb05f3b3399dccb07b35a864e6e7b7f"
+    },
+    {
+      "name": "frozen-history-final",
+      "exitCode": 0,
+      "durationSeconds": 4.437,
+      "peakChildRssBytes": 277659648,
+      "logSha256": "09c4033de35c96197c7aab187301f8f5a22a1fbb36b9e156398c8ba4cb1a97dc"
+    },
+    {
+      "name": "activity-retention-final",
+      "exitCode": 0,
+      "durationSeconds": 2.197,
+      "peakChildRssBytes": 95567872,
+      "logSha256": "e4ed0844bb6f42bdda0d8e36dfcb8702ef5674c19dbd9acde345199928a87721"
+    },
+    {
+      "name": "frozen-inputs-retained-final",
+      "exitCode": 0,
+      "durationSeconds": 12.357,
+      "peakChildRssBytes": 244973568,
+      "logSha256": "12b2e9418e9055089395dfe38f8895b33144c8e79fa406c94353a276d9ebadc7"
+    },
+    {
+      "name": "tsc-desktop-final-head",
+      "exitCode": 0,
+      "durationSeconds": 11.568,
+      "peakChildRssBytes": 5466865664,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-mobile-final-head",
+      "exitCode": 0,
+      "durationSeconds": 5.388,
+      "peakChildRssBytes": 2437529600,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "schema-final-head",
+      "exitCode": 0,
+      "durationSeconds": 0.716,
+      "peakChildRssBytes": 166559744,
+      "logSha256": "d19b2409f2021d296d4ec17c6ba8e15a91477e557f4a67d723c8b8d9c282ecb2"
+    },
+    {
+      "name": "database-boundaries-final",
+      "exitCode": 0,
+      "durationSeconds": 7.849,
+      "peakChildRssBytes": 261013504,
+      "logSha256": "6b992e553800ec03353a35832b7ea994c1d2d0a350436575257a9260c3e4743f"
+    },
+    {
+      "name": "tsc-packages-whiteboard",
+      "exitCode": 0,
+      "durationSeconds": 2.324,
+      "peakChildRssBytes": 1066795008,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-asr",
+      "exitCode": 0,
+      "durationSeconds": 1.63,
+      "peakChildRssBytes": 167788544,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-markdown",
+      "exitCode": 0,
+      "durationSeconds": 1.835,
+      "peakChildRssBytes": 166346752,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-editor",
+      "exitCode": 0,
+      "durationSeconds": 2.567,
+      "peakChildRssBytes": 752779264,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-contracts",
+      "exitCode": 0,
+      "durationSeconds": 1.066,
+      "peakChildRssBytes": 169082880,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-plugins",
+      "exitCode": 0,
+      "durationSeconds": 5.612,
+      "peakChildRssBytes": 1265205248,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-epub-engine",
+      "exitCode": 0,
+      "durationSeconds": 0.91,
+      "peakChildRssBytes": 168935424,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-blog",
+      "exitCode": 0,
+      "durationSeconds": 3.523,
+      "peakChildRssBytes": 952287232,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-collaboration",
+      "exitCode": 0,
+      "durationSeconds": 1.03,
+      "peakChildRssBytes": 279609344,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-i18n",
+      "exitCode": 0,
+      "durationSeconds": 1.026,
+      "peakChildRssBytes": 166641664,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-ui",
+      "exitCode": 0,
+      "durationSeconds": 1.102,
+      "peakChildRssBytes": 388464640,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-chat-ui",
+      "exitCode": 0,
+      "durationSeconds": 3.147,
+      "peakChildRssBytes": 550895616,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-content-import",
+      "exitCode": 0,
+      "durationSeconds": 0.729,
+      "peakChildRssBytes": 168083456,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-platform",
+      "exitCode": 0,
+      "durationSeconds": 1.084,
+      "peakChildRssBytes": 166100992,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-database-replication",
+      "exitCode": 0,
+      "durationSeconds": 1.879,
+      "peakChildRssBytes": 538083328,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-database",
+      "exitCode": 0,
+      "durationSeconds": 2.443,
+      "peakChildRssBytes": 577896448,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-shared",
+      "exitCode": 0,
+      "durationSeconds": 3.743,
+      "peakChildRssBytes": 489668608,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-themes",
+      "exitCode": 0,
+      "durationSeconds": 1.221,
+      "peakChildRssBytes": 169263104,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-ai",
+      "exitCode": 0,
+      "durationSeconds": 1.951,
+      "peakChildRssBytes": 403308544,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-editor-source-view",
+      "exitCode": 0,
+      "durationSeconds": 2.22,
+      "peakChildRssBytes": 625917952,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tsc-packages-rpc",
+      "exitCode": 0,
+      "durationSeconds": 1.483,
+      "peakChildRssBytes": 168132608,
+      "logSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "mixedRunsAndSupersession": [
+    {
+      "name": "native-content-plugin-fixed",
+      "exitCode": 1,
+      "cases": [
+        {
+          "file": "flashcard-browser.eval.test.ts",
+          "title": "真实资料副本的闪卡并发复习按逻辑历史重算，撤销暂停和原生确认故障不丢评分或覆盖排期",
+          "status": "failed"
+        },
+        {
+          "file": "mobile-content-browser.eval.test.ts",
+          "title": "真实正文在移动工作线程和Rust主库合入并发修改，投影回滚及重开后契约与任务读取保持同一权威",
+          "status": "passed"
+        },
+        {
+          "file": "plugin-data-browser.eval.test.ts",
+          "title": "插件持久值与内部记录按SDK整值契约双向同步，停用和回滚不传授权，旧编辑不复活删除记录",
+          "status": "passed"
+        }
+      ],
+      "note": "Failed sibling cases were subsequently corrected and rerun individually; see passing checks.",
+      "logSha256": "83a78cf6d6911a00d52bbbbd40ee8d96978cb3f98d79c6a203f7487a6ce55c62"
+    },
+    {
+      "name": "native-extended",
+      "exitCode": 1,
+      "cases": [
+        {
+          "file": "document-tasks-browser.eval.test.ts",
+          "title": "真实正文任务离线转出收敛到同一待办树，排除、别名与日程关联经原生故障和重开保持正确",
+          "status": "failed"
+        },
+        {
+          "file": "learning-browser.eval.test.ts",
+          "title": "学习项目及测验在真实资料副本双向重映射，JSON答案与资源目标在同号并发、删除和原生故障后仍正确",
+          "status": "passed"
+        },
+        {
+          "file": "mobile-resource-browser.eval.test.ts",
+          "title": "实际移动自动宿主分页传输真实附件，坏片缺片及提交后退出重开仍逐字节收敛",
+          "status": "failed"
+        },
+        {
+          "file": "walk-browser.eval.test.ts",
+          "title": "真实资料的漫步并发首次足迹累计不丢次数，牌堆与游标经故障重开保持同一快照",
+          "status": "passed"
+        },
+        {
+          "file": "walk-browser.eval.test.ts",
+          "title": "五类漫步目标跨端重映射与并发计数收敛，读取不发布未变事实",
+          "status": "passed"
+        },
+        {
+          "file": "web-lineage-browser.eval.test.ts",
+          "title": "网页剪藏及弱谱系在真实副本双向重映射，同号创建和历史缺失目标不会串绑，失败与重开后收敛",
+          "status": "passed"
+        }
+      ],
+      "note": "Failed sibling cases were subsequently corrected and rerun individually; see passing checks.",
+      "logSha256": "fea300c369c9332fef05939e071fda68fe76d41538305d9369dc4333add88365"
+    },
+    {
+      "name": "frozen-real-domains-complete",
+      "exitCode": 1,
+      "cases": [
+        {
+          "file": "calendar-records-pressure.eval.test.ts",
+          "title": "三个不同编号池在持续 HTTP 同步下生成本机标记、并发改字段、删除旧编辑和新生命期恢复仍一致",
+          "status": "skipped"
+        },
+        {
+          "file": "calendar-records-pressure.eval.test.ts",
+          "title": "完整声明下周期规则、实例完成改期与番茄钟在离线并发和传输故障后自动收敛，冷重开不重发",
+          "status": "skipped"
+        },
+        {
+          "file": "calendar-records-pressure.eval.test.ts",
+          "title": "真实备份的有正文待办反复重建标记时保留正文与原活动，手动日程仍记录新活动",
+          "status": "passed"
+        },
+        {
+          "file": "calendar-records-pressure.eval.test.ts",
+          "title": "真实资料隔离副本升级规范日程存储时保留全部原列，旧映射保持 legacy 不被猜测成新事实",
+          "status": "passed"
+        },
+        {
+          "file": "calendar-records-pressure.eval.test.ts",
+          "title": "完整规则下未来周期分段与离线旧实例打卡改期自动收敛，保留失活输入且不完成新实例",
+          "status": "skipped"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "Node 旧题目答案的 JSON 键序不影响基线核验，实际答案变化仍须进入复制事务",
+          "status": "skipped"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "WASM 旧题目答案的 JSON 键序不影响基线核验，实际答案变化仍须进入复制事务",
+          "status": "skipped"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "Node 两端离线复习全部计入排期和统计，暂停与另一端评分并发后保持暂停且重放顺序不影响结果",
+          "status": "skipped"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "WASM 两端离线复习全部计入排期和统计，暂停与另一端评分并发后保持暂停且重放顺序不影响结果",
+          "status": "skipped"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "撤销只移除本人最近一次评分，另一端评分到达后旧撤销凭据不能覆盖合并排期",
+          "status": "skipped"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "旧历史只作为保留材料，首次准备保存原排期而新增评分从共同起点推进",
+          "status": "skipped"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "旧卡共同起点失败回滚，带版本评分或未知队列不能被重新解释",
+          "status": "skipped"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "并发改题型与题面按完整题目快照竞争，不拼出混合答案且坏契约写入完整回滚",
+          "status": "skipped"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "完整规则下并发评分及撤销经HTTP故障、真实COMMIT回滚与冷重开后按全部有效评分收敛",
+          "status": "skipped"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "真实全库的重复投影保持原事实和发件，只测量选定业务的刷新成本",
+          "status": "passed"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "学习步跨端重放，重置与改期使用新起点且保留历史",
+          "status": "skipped"
+        },
+        {
+          "file": "flashcard.eval.test.ts",
+          "title": "富文本答案保留图片依赖，出处与牌组父级按远端编号重映射，坏契约写入回滚",
+          "status": "skipped"
+        },
+        {
+          "file": "recurrence-projection-pressure.eval.test.ts",
+          "title": "规范周期事实经三端并发、倒序缺依赖、投影后回滚和重开仍一致且可重建读取行",
+          "status": "skipped"
+        },
+        {
+          "file": "recurrence-projection-pressure.eval.test.ts",
+          "title": "实际资料只读备份经规范周期并发和读取投影保留全部原业务材料及未决孤立规则",
+          "status": "failed"
+        },
+        {
+          "file": "recurrence-schedules-pressure.eval.test.ts",
+          "title": "旧日程整理在映射阶段回滚重开后保全原件，三端不同地址经缺片乱序和真实 HTTP 补齐完成改期",
+          "status": "skipped"
+        },
+        {
+          "file": "recurrence-schedules-pressure.eval.test.ts",
+          "title": "实际资料隔离副本保留原日历并整理旧映射与安排，完成和改期经异地不同编号仍一致",
+          "status": "failed"
+        },
+        {
+          "file": "table-state.eval.test.ts",
+          "title": "完整声明=false 正式表格方法的独立单元格、类型和排序在同号实体碰撞及删除旧编辑后正确合并",
+          "status": "skipped"
+        },
+        {
+          "file": "table-state.eval.test.ts",
+          "title": "完整声明=true 正式表格方法的独立单元格、类型和排序在同号实体碰撞及删除旧编辑后正确合并",
+          "status": "skipped"
+        },
+        {
+          "file": "table-state.eval.test.ts",
+          "title": "实际增量捕获保留两端首次创建同一稳定行列的独立单元格",
+          "status": "skipped"
+        },
+        {
+          "file": "table-state.eval.test.ts",
+          "title": "复合存储声明拒绝半列原子组和重叠范围，失败写入不留下半份表格",
+          "status": "skipped"
+        },
+        {
+          "file": "table-state.eval.test.ts",
+          "title": "真实 Rust 持久存储双向合并表格单元格，提交前退出后重开保留已确认增量",
+          "status": "skipped"
+        },
+        {
+          "file": "table-state.eval.test.ts",
+          "title": "多表离线并发、乱序缺包、重复、事务回滚和重开与完整重放一致",
+          "status": "skipped"
+        },
+        {
+          "file": "table-state.eval.test.ts",
+          "title": "真实资料表格全部无损往返，可独立迁移的业务样本经双向离线编辑与重开保留原值",
+          "status": "passed"
+        },
+        {
+          "file": "whiteboard-state.eval.test.ts",
+          "title": "白板存储类型往返原结构，字段并发和仅删除更新保留共同身份",
+          "status": "skipped"
+        },
+        {
+          "file": "whiteboard-state.eval.test.ts",
+          "title": "坏白板契约、额外根与稳定记录重建拒绝，原模型及状态字节保留",
+          "status": "skipped"
+        },
+        {
+          "file": "whiteboard-state.eval.test.ts",
+          "title": "白板富文本并发和共享信封保持原记录，坏段落及改换共享代次不能接纳",
+          "status": "skipped"
+        },
+        {
+          "file": "whiteboard-state.eval.test.ts",
+          "title": "白板多文档离线编辑和页生命周期在失败、乱序及重开后与完整重放一致",
+          "status": "skipped"
+        },
+        {
+          "file": "whiteboard-state.eval.test.ts",
+          "title": "白板双端离线改字、移动和页面删除在乱序重放与真实 Rust 中一致",
+          "status": "skipped"
+        },
+        {
+          "file": "whiteboard-state.eval.test.ts",
+          "title": "真实旧库白板逐份经同一状态类型还原，修改不触碰原库",
+          "status": "passed"
+        }
+      ],
+      "note": "Failed sibling cases were subsequently corrected and rerun individually; see passing checks.",
+      "logSha256": "a73db3897c5034312ec8db2501c8ae31f6dc940e399099cb42669c67526dfe4e"
+    }
+  ],
+  "frozenInputs": {
+    "passedWithinRetainedScope": true,
+    "initialFiles": 531355,
+    "initialBytes": 184513982175,
+    "retainedFilesVerified": 12573,
+    "retainedBytesVerified": 6746077681,
+    "retainedFileDifferences": [],
+    "userConfirmedExternalCleanup": {
+      "path": "output/replica-business/",
+      "missingFiles": 518782,
+      "missingBytes": 177767904494,
+      "confirmation": "用户确认另行清理空间；这些文件无法完成结束时哈希复核"
+    },
+    "frozenSource": {
+      "bytes": 93380608,
+      "sha256": "0968a737e776382ccc442d108abd1ec6cb5332aaad34161e9a9d5ce2868b2ee2"
+    },
+    "elapsedSeconds": 12.315
+  },
+  "oldLibrary": {
+    "flow": {
+      "passed": true,
+      "protocolEpoch": 1,
+      "compatibleReadEpochs": [],
+      "join": {
+        "rows": 51351,
+        "receiverBytes": 203411456
+      },
+      "attachments": {
+        "baselineOriginals": 3486,
+        "newOriginals": 2,
+        "verifiedBytes": 20175488,
+        "byteDifferences": 0,
+        "backgroundRemoteChunkGets": 0,
+        "foregroundChunkGets": 3487
+      },
+      "newBusiness": {
+        "actors": ["source", "receiver"],
+        "cards": 2,
+        "flashcards": 2,
+        "ebooks": 2,
+        "pluginRecords": 2,
+        "hotWrites": [
+          {
+            "actor": "source",
+            "durationMs": 50.79741699999431
+          },
+          {
+            "actor": "receiver",
+            "durationMs": 44.70741600001929
+          }
+        ]
+      },
+      "heatmap": {
+        "date": "2026-12-11",
+        "base": 30,
+        "sourceAdded": 2,
+        "targetAdded": 3,
+        "sourceCount": 35,
+        "targetCount": 35,
+        "detailsLocal": true
+      },
+      "incremental": {
+        "largeFieldBytes": 2400011,
+        "largeFieldSha256": "94c50415d0daaadf2a3f5a88ce5c0b8a6f4283c41350ba505328ba5f122393e4",
+        "task": true,
+        "calendar": true,
+        "pluginKv": true,
+        "foreignKeyRollbackPreservedQueue": true,
+        "committedResponseLost503": 1
+      },
+      "compact": {
+        "sourceBytes": 227045376,
+        "receiverBytes": 210649088,
+        "logicalRows": "51378",
+        "physicalWitnesses": "12000",
+        "identityBytes": "8811942",
+        "fieldObjects": "5"
+      },
+      "coldPuts": 0,
+      "ghostEpochScans": 0,
+      "listCalls": 5662,
+      "puts": {
+        "source": 3648,
+        "receiver": 11,
+        "bytes": 299355856
+      },
+      "finalFileBytes": {
+        "source": 227045376,
+        "receiver": 210649088
+      },
+      "elapsedMs": 333461.611708,
+      "peakRssKiB": 2386768
+    },
+    "physical": {
+      "passed": true,
+      "inputFilesUnchanged": true,
+      "checks": {
+        "references": 42928,
+        "fields": 250733
+      },
+      "projectionWitnessChecks": {
+        "currentCanonicalPageWitnesses": 40,
+        "directorySnapshotsKeptLocal": 20
+      },
+      "differences": {},
+      "scalarOrRequiredReferenceFailures": {},
+      "missingPhysicalRows": {},
+      "codecAndWeakReferenceSemanticAuditPending": false,
+      "factTableCount": 104,
+      "inputsSha256": [
+        "341036cfb0507a5ebb69764af5a9a716b6660c436130811eada12705b4039d0f",
+        "71a687ba1bb219b9d448e417b7dd2c7f0be4414f6a127d75b9dba3ac1549f35f"
+      ],
+      "localReadOnlyBoundary": {
+        "preservedRawPacketsVerified": 2113,
+        "pluginVersionOriginalPacketsVerified": 0,
+        "unboundOriginalRowsByteVerified": 2113,
+        "preparationGeneratedRowsByteVerified": 272,
+        "preparationMigratedOriginalRowsVerified": 260,
+        "explicitReadOnlyPluginChoices": 4,
+        "unclassifiedUnboundRows": 0
+      }
+    },
+    "metadata": {
+      "passed": true,
+      "independentReadOnlyMetadata": true,
+      "rows": 51378,
+      "identities": 52290,
+      "payloads": 102756,
+      "nonNullPayloads": 51378,
+      "inputFilesUnchanged": true,
+      "sha256": [
+        "341036cfb0507a5ebb69764af5a9a716b6660c436130811eada12705b4039d0f",
+        "71a687ba1bb219b9d448e417b7dd2c7f0be4414f6a127d75b9dba3ac1549f35f"
+      ]
+    },
+    "history": {
+      "passed": true,
+      "fullLibraryScaleRequired": true,
+      "readOnlyIndependentAudit": true,
+      "sourceOnly": false,
+      "scope": "current Yjs states and all existing archived versions; no new user operations generated",
+      "currentDocumentsPerReplica": 4034,
+      "currentTopLevelNodesPerReplica": 21246,
+      "currentManagedReferencesPerReplica": 23,
+      "currentReplays": 8328,
+      "historyVersionsPerReplica": 208,
+      "historyReplays": 428,
+      "distinctHistoricalDocumentOperations": 200,
+      "historyManagedReferencesPerReplica": 0,
+      "retainedUnresolvedHistoricalMaterialsPerReplica": 0,
+      "inputFilesUnchanged": true,
+      "sourceAndReceiverCompared": true,
+      "physicalPhone": false,
+      "expectedNewDocumentInputsPerReplica": 0,
+      "expectedNewArchivedDocumentInputsPerReplica": 0,
+      "expectedNewInitialDocumentInputsPerReplica": 0,
+      "scopeProofSha256": "ab40adc41fffcb6263b13a9b1b9eca4f04f9cb216c3afd4752cd13eafa5e9196",
+      "localOnlyReplayed": [
+        {
+          "currentDocuments": 260,
+          "historyVersions": 12,
+          "currentNodes": 690,
+          "currentManagedReferences": 0,
+          "historyManagedReferences": 0,
+          "unresolvedHistoricalMaterials": 0,
+          "operations": 12
+        },
+        {
+          "currentDocuments": 0,
+          "historyVersions": 0,
+          "currentNodes": 0,
+          "currentManagedReferences": 0,
+          "historyManagedReferences": 0,
+          "unresolvedHistoricalMaterials": 0,
+          "operations": 0
+        }
+      ],
+      "allSourceAndReceiverHistoriesReplayed": true
+    },
+    "activity": {
+      "passed": true,
+      "readOnly": true,
+      "inputSha256": {
+        "audit-frozen-original.db": "20d3bfb379c61ff50aa72f6d84a6ef89d0960955d561d6314b46d3478eedc9f1",
+        "audit-final-source.db": "341036cfb0507a5ebb69764af5a9a716b6660c436130811eada12705b4039d0f",
+        "audit-final-target.db": "71a687ba1bb219b9d448e417b7dd2c7f0be4414f6a127d75b9dba3ac1549f35f"
+      },
+      "inputsUnchanged": true,
+      "originalOperationRows": 580971,
+      "historicalDates": 1005,
+      "legacyDailyUniqueTargets": 28006,
+      "historicalBucketDifferences": 0,
+      "near30DayRowsVerified": 2101,
+      "near30DayChangedOrMissing": 0,
+      "sourceOperationRows": 2131,
+      "prunedBefore": "2026-09-12",
+      "olderThanRetentionRows": 0,
+      "crossDeviceCountRows": 1008,
+      "crossDeviceCountDifferences": 0,
+      "receiverOriginalHistoricalDetails": 0,
+      "timeZone": ["CST", "CST"],
+      "cutoffUtcMs": 1794406198563
+    },
+    "reportSha256": {
+      "frozen-physical-final.audit.json": "ab40adc41fffcb6263b13a9b1b9eca4f04f9cb216c3afd4752cd13eafa5e9196",
+      "frozen-metadata-final.audit.json": "7d94c39bb235694a8af62531e5aed7cb4c23a40d408f9a31e08e6db1054b06a7",
+      "frozen-history-final.audit.json/independent-full-history-audit.json": "dd2fb1a0fe0d10e6f8e2f63e6722ec13df06eb812fd3c37a605d27a12a50dce2",
+      "activity-retention-final.audit.json": "941a0ffae1ab4058304ca96d980b0a2fd84e2d25adc5253f5d43f399dcac9b7e",
+      "preparation-manifest.json": "fc3411061557665e64afa47bf9b0d6cc0c01a8272e19c8bb35e58c342eba0655"
+    }
+  },
+  "realtime": {
+    "isolatedRepeats": [
+      {
+        "passed": true,
+        "devices": ["desktop-a", "desktop-b", "mobile-c"],
+        "mixedRecords": 452,
+        "phaseTimes": {
+          "initial": 14699.393375,
+          "recovered": 41501.772916999995,
+          "slowClientRecovered": 50265.573082999996
+        },
+        "elapsedMs": 54393.28558299999,
+        "peakRssKiB": 1391600,
+        "coldPuts": 0,
+        "resets": [2, 3, 3],
+        "providerOpens": [1, 1, 1],
+        "faultCycles": 3,
+        "slowClientHeldDownloads": 4,
+        "hotWriteMs": {
+          "samples": 113,
+          "median": 15.801125000001775,
+          "p95": 97.6598750000012,
+          "max": 137.8390419999996
+        }
+      },
+      {
+        "passed": true,
+        "devices": ["desktop-a", "desktop-b", "mobile-c"],
+        "mixedRecords": 452,
+        "phaseTimes": {
+          "initial": 10976.199167000002,
+          "recovered": 37276.51487500001,
+          "slowClientRecovered": 45864.563167
+        },
+        "elapsedMs": 50015.55825,
+        "peakRssKiB": 1016800,
+        "coldPuts": 0,
+        "resets": [2, 3, 3],
+        "providerOpens": [1, 1, 1],
+        "faultCycles": 3,
+        "slowClientHeldDownloads": 4,
+        "hotWriteMs": {
+          "samples": 113,
+          "median": 14.894875000001775,
+          "p95": 27.215791000000536,
+          "max": 34.288916999999856
+        }
+      },
+      {
+        "passed": true,
+        "devices": ["desktop-a", "desktop-b", "mobile-c"],
+        "mixedRecords": 452,
+        "phaseTimes": {
+          "initial": 19487.170416,
+          "recovered": 45736.737958,
+          "slowClientRecovered": 54259.269415999996
+        },
+        "elapsedMs": 58455.951958000005,
+        "peakRssKiB": 1443664,
+        "coldPuts": 0,
+        "resets": [3, 3, 3],
+        "providerOpens": [1, 1, 1],
+        "faultCycles": 3,
+        "slowClientHeldDownloads": 4,
+        "hotWriteMs": {
+          "samples": 113,
+          "median": 16.236666999997396,
+          "p95": 113.56104100000084,
+          "max": 133.45633400000224
+        }
+      }
+    ],
+    "postFix": {
+      "passed": true,
+      "devices": ["desktop-a", "desktop-b", "mobile-c"],
+      "mixedRecords": 452,
+      "phaseTimes": {
+        "initial": 12826.508167,
+        "recovered": 43077.387917,
+        "slowClientRecovered": 52264.265875
+      },
+      "elapsedMs": 57008.380875,
+      "peakRssKiB": 1023984,
+      "coldPuts": 0,
+      "resets": [3, 3, 3],
+      "providerOpens": [1, 1, 1],
+      "faultCycles": 3,
+      "slowClientHeldDownloads": 4,
+      "hotWriteMs": {
+        "samples": 113,
+        "median": 16.019208000001527,
+        "p95": 35.07637500000055,
+        "max": 124.24066700000185
+      }
+    }
+  },
+  "resources": {
+    "desktop": {
+      "passed": true,
+      "originalTypes": [".png", ".mp3", ".pdf", ".epub", ".txt", ".bin"],
+      "originalBytes": 16115893,
+      "quotaBytes": 5371964,
+      "quotaRatio": 3.000000186151657,
+      "backgroundRemoteGets": 0,
+      "prefetchGets": 2,
+      "repeatedPrefetchNewGets": 0,
+      "concurrentResolvesPerFile": 4,
+      "blacklistedOriginalTransferred": false,
+      "byteDifferences": 0
+    },
+    "mobile": {
+      "passed": true,
+      "originalTypes": [".png", ".mp3", ".pdf", ".epub", ".txt", ".bin"],
+      "originalBytes": 16115893,
+      "quotaBytes": 5371964,
+      "quotaRatio": 3.000000186151657,
+      "backgroundRemoteGets": 0,
+      "prefetchGets": 2,
+      "repeatedPrefetchNewGets": 0,
+      "concurrentResolvesPerFile": 4,
+      "blacklistedOriginalTransferred": false,
+      "byteDifferences": 0
+    },
+    "nativeFullTransfer": {
+      "captureFaults": 4,
+      "duplicateImports": 6,
+      "crashes": 2,
+      "fileBytes": 183888579,
+      "productionBrowser": true,
+      "automaticMobileResourceHost": true,
+      "fullDeclarations": true,
+      "initialBodiesPreserved": true,
+      "unpreparedBaselineRefused": true,
+      "legacySchemaNormalizedBeforeBaseline": true,
+      "unopenedNativeCardPreparedAfterEnrollment": true,
+      "unopenedNativeCardCommitFailureRecovered": true,
+      "unopenedNativeCardPreparedWhilePaused": true,
+      "factTables": [
+        "articles",
+        "audio_note_entries",
+        "audio_note_sources",
+        "calendar",
+        "calendar_event_exception",
+        "calendar_event_note_link",
+        "calendar_event_records",
+        "calendar_event_recurrence",
+        "calendar_group",
+        "cards",
+        "chat_group",
+        "chat_session",
+        "chat_session_file_archives",
+        "chat_session_records",
+        "collaboration_bindings",
+        "compose_boards",
+        "content_ai_insights",
+        "content_ai_meta",
+        "content_document_states",
+        "content_documents",
+        "content_history_resources",
+        "content_history_retirements",
+        "content_history_versions",
+        "content_import_origins",
+        "content_links",
+        "contents",
+        "daily_notes",
+        "data_table_queries",
+        "data_table_views",
+        "data_tables",
+        "database_item",
+        "diary_entries",
+        "diary_segments",
+        "diary_tag_settings",
+        "doc_task_calendar_link",
+        "doc_task_group_names",
+        "doc_task_settings",
+        "ebook_annotations",
+        "ebook_bookmarks",
+        "ebooks",
+        "entity_identities",
+        "entity_lineage",
+        "excerpt",
+        "excerpt_provider",
+        "flashcard_decks",
+        "flashcard_references",
+        "flashcard_reviews",
+        "flashcards",
+        "home_panel_layout",
+        "item_reminder",
+        "knowledge_ai_insights",
+        "library_identity",
+        "operation_daily_actor_counts",
+        "pdf_annotations",
+        "pdf_bookmarks",
+        "pdfs",
+        "plugin_create_receipts",
+        "plugin_element_resources",
+        "plugin_entities",
+        "plugin_entity_kinds",
+        "plugin_kv",
+        "plugin_links",
+        "plugin_operations",
+        "plugin_records",
+        "pomodoro_calendar_mapping",
+        "pomodoro_presets",
+        "pomodoro_sessions",
+        "project",
+        "project_item",
+        "publish_history",
+        "publish_selections",
+        "recovery_record_parts",
+        "recovery_records",
+        "resource_blobs",
+        "resource_sync_blacklist",
+        "statistic",
+        "task_assistant_operation",
+        "todo_group",
+        "todo_item",
+        "todo_note_link",
+        "todo_occurrence_override",
+        "todo_recurrence_history",
+        "todo_schedule_occurrence",
+        "transcriptions",
+        "vibe_learning_project",
+        "vibe_learning_resources",
+        "video_note_item",
+        "video_notes",
+        "vl_note",
+        "vl_quiz_item",
+        "vl_quiz_record",
+        "vl_quiz_set",
+        "walk_daily_decks",
+        "walk_visits",
+        "web_clip",
+        "web_link",
+        "web_note",
+        "web_page",
+        "web_view_preference",
+        "weread_notebook",
+        "white_board_contents",
+        "white_boards",
+        "whiteboard_documents",
+        "workspace_preferences"
+      ],
+      "missingAndBadPartsRecovered": true,
+      "committedPartsAndReceiptsSurviveCrash": true,
+      "canceledNativeRequestDrained": true,
+      "nativeDesktopAndFullReplayEqual": true,
+      "originalFilesUnchanged": true,
+      "idleDidNotReadChunksAgain": true,
+      "fullObjectiveComplete": false,
+      "recordCount": 27,
+      "diagnostics": {
+        "reads": 178,
+        "uploadedBytes": 8664060,
+        "downloadedBytes": 157068816,
+        "faults": 25,
+        "missingParts": 6,
+        "corruptParts": 18,
+        "lostUploads": 1,
+        "nativeChunkReads": 246,
+        "nativeCalls": 7267,
+        "ordinaryRegistrationRestored": true,
+        "ordinaryRegistrationEnrolled": true
+      },
+      "fixtureScope": "Single-fixture fullObjectiveComplete=false is preserved; it does not claim project-wide or physical-device validation.",
+      "actualMobileEditHistoryCount": 6
+    }
+  },
+  "cleanup": {
+    "externalLargeTemporaryDatabases": [],
+    "pending": false,
+    "temporaryRoot": "tau-full-stress-20261211-js1tq__p",
+    "beforeRemoval": {
+      "databaseFiles": 2496,
+      "databaseBytes": 13896511488,
+      "largeDatabaseFiles": 92,
+      "largeDatabaseBytes": 9549340672,
+      "directoryDuBytes": 44310417408
+    },
+    "temporaryRootRemoved": true,
+    "completedAt": "2026-12-11T23:55:23.402617+08:00"
+  },
+  "limits": [
+    "Native ports and headless browser are not physical iOS/Android/Windows validation.",
+    "No visual verification was performed.",
+    "No historical-version full performance baseline was measured.",
+    "User confirmed external deletion of the preexisting output/replica-business directory; only retained files can be end-hash verified.",
+    "Default Vitest gated skips and Rust ignored ports are reported, never counted as passing tests."
+  ],
+  "repositoryStateBeforeReport": {
+    "mainClean": true,
+    "pluginClean": true
+  },
+  "completedAt": "2026-12-11T23:53:41.127855+08:00",
+  "finalDocumentationCheck": {
+    "command": "pnpm check:docs",
+    "passed": true,
+    "markdownFiles": 615,
+    "existingExpiredNotesWarnings": 2
+  }
+}
