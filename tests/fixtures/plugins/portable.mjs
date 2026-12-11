@@ -40,7 +40,21 @@ export async function portableFixtures() {
     process.execPath,
     [
       "-e",
-      `process.stdout.write(require(${JSON.stringify(esbuild)}).buildSync(${JSON.stringify(options)}).outputFiles[0].text)`,
+      `const { external, ...options } = ${JSON.stringify(options)};
+       require(${JSON.stringify(esbuild)}).build({
+         ...options,
+         plugins: [{
+           name: "shared-plugin-modules",
+           setup(builder) {
+             builder.onResolve({ filter: /.*/ }, args =>
+               external.includes(args.path) ? { path: args.path, external: true } : undefined
+             );
+           }
+         }]
+       }).then(result => process.stdout.write(result.outputFiles[0].text)).catch(error => {
+         console.error(error);
+         process.exitCode = 1;
+       });`,
     ],
     { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }
   );

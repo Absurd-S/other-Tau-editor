@@ -1,4 +1,5 @@
 import { portableFixtures } from "../../../../../../tests/fixtures/plugins/portable.mjs";
+import { version as appVersion } from "../../../../package.json";
 import { evaluatePortablePluginPackage } from "@tau/plugins/rendering";
 import { sharedPluginModules } from "@tau/plugins/shared-modules";
 import { PluginEnvironmentProvider } from "@tau/plugins/environment-host";
@@ -451,7 +452,7 @@ it("统一模板包进入真实桌面 Page，计数、标准 Dialog 与语义侧
   const plugin = evaluatePortablePluginPackage(artifact, sharedPluginModules, {
     environment: desktopPluginEnvironment.getSnapshot(),
 
-    appVersion: "0.59.4",
+    appVersion,
     profiles: ["web-v1"],
   });
   await act(async () => {

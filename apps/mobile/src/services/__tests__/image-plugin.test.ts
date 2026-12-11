@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { transferableAbortController } from "node:util";
 import { build } from "esbuild";
+import { version as appVersion } from "../../../package.json";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as sdk from "@tau/plugins";
 import { buildPortablePluginManifest } from "@tau/plugins/portable";
@@ -49,7 +50,7 @@ it.each(["android", "ios"] as const)(
     const artifact = await verifyMobilePlugin(
       { kind: "plugin", manifest, code },
       environment,
-      "0.2.16"
+      appVersion
     );
     await expect(
       verifyMobilePlugin({ kind: "plugin", manifest, code }, environment, "0.2.15")
@@ -59,7 +60,7 @@ it.each(["android", "ios"] as const)(
       createMemoryStorage(),
       "data.db",
       { push: vi.fn() },
-      "0.2.16"
+      appVersion
     );
     runtime.fetch = vi.fn(
       async () =>
