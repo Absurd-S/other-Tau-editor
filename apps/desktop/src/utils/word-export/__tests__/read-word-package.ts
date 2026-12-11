@@ -12,9 +12,15 @@ export async function readWordPackage(bytes: Uint8Array) {
         "application/xml"
       );
     };
+    const media: Uint8Array[] = [];
+    for (const entry of entries) {
+      if (!entry.directory && entry.filename.startsWith("word/media/"))
+        media.push(await entry.getData(new Uint8ArrayWriter()));
+    }
     return {
       document: await read("word/document.xml"),
       relationships: await read("word/_rels/document.xml.rels"),
+      media,
     };
   } finally {
     await zip.close();

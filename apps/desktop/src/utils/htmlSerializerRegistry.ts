@@ -182,8 +182,8 @@ export class HtmlSerializerRegistry {
    * Serialize Slate content to HTML (async version)
    */
   async serializeAsync(value: Descendant[], options?: HtmlSerializerOptions): Promise<string> {
-    const { getContentKit } = await import("@/services/editorKit");
-    const catalog = await desktopContentPlugins.prepareEditorContracts(getContentKit().extensions);
+    const { prepareContentContracts } = await import("@/services/editorKit");
+    const catalog = await prepareContentContracts();
     await desktopContentPlugins.prepareContracts();
     const inspect = (nodes: Descendant[]) => {
       for (const node of nodes) {

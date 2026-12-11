@@ -1,6 +1,8 @@
 import { escapeHtml } from "@tau/shared/escape-html";
 import { HtmlSerializer } from "../htmlSerializerRegistry";
 import { renderInlineMath } from "./mathjax-renderer";
+import { formatTimestamp, type VideoTimestampElement } from "@/editor-extensions/video-ref/types";
+import { videoReferenceHtml } from "./video-reference";
 
 /**
  * Inline element serializers
@@ -147,5 +149,40 @@ export const inlineSerializers: HtmlSerializer[] = [
         (typeof element.resourceId === "number" ? `#${element.resourceId}` : "资料引用");
       return `<span class="vl-citation">[${escapeHtml(label)}]</span>`;
     },
+  },
+  {
+    type: "video-timestamp",
+    isBlock: false,
+    toHtml: (element: VideoTimestampElement) =>
+      `<span class="video-timestamp">${videoReferenceHtml(element)}</span>`,
+  },
+  {
+    type: "summary-timestamp",
+    isBlock: false,
+    toHtml: element =>
+      `<span>${formatTimestamp(element.start / 1000)}–${formatTimestamp(element.end / 1000)}</span>`,
+  },
+  {
+    type: "pdf-ref",
+    isBlock: false,
+    toHtml: element =>
+      `<span>${escapeHtml(element.label || `PDF · P${element.pageNumber}`)}</span>`,
+  },
+  {
+    type: "ebook-ref",
+    isBlock: false,
+    toHtml: element =>
+      `<span>${escapeHtml(element.label || `EPUB · Ch.${element.chapterIndex + 1}`)}</span>`,
+  },
+  {
+    type: "skill-ref",
+    isBlock: false,
+    toHtml: element => `<span>$${escapeHtml(element.name || element.folderName || "")}</span>`,
+  },
+  {
+    type: "flashcard-blank",
+    isBlock: false,
+    toHtml: (element, childrenHtml) =>
+      `<span>${childrenHtml || escapeHtml(element.answer || "")}</span>`,
   },
 ];

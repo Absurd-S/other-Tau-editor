@@ -1,4 +1,4 @@
-import { extractManagedResourceFileName } from "../../sync-large-files";
+import { extractManagedResourceFileName } from "../../sync-large-files.ts";
 
 export type AttachmentFileCategory =
   | "pdf"

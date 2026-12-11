@@ -1,1 +1,1 @@
-export * from "./src/utils/file-attachment";
+export * from "./src/utils/file-attachment.ts";
