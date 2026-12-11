@@ -1173,7 +1173,12 @@ const getFragmentSelector = (str) => {
   const match = str.match(/\s(id|name|aid)\s*=\s*['"]([^'"]*)['"]/i);
   if (!match) return;
   const [, attr, value] = match;
-  return `[${attr}="${CSS.escape(value)}"]`;
+  // Hex escapes also work in quoted selectors in the DOM-free parser worker.
+  const escaped = Array.from(value, char => {
+    const code = char.codePointAt(0);
+    return code === 0 ? "\uFFFD" : `\\${code.toString(16)} `;
+  }).join("");
+  return `[${attr}="${escaped}"]`;
 };
 
 // replace asynchronously and sequentially

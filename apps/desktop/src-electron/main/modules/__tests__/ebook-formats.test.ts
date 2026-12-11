@@ -1,6 +1,7 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { build } from "esbuild";
 import { beforeAll, afterAll, afterEach, describe, expect, it, vi } from "vitest";
@@ -365,3 +366,22 @@ describe("TXT 与 MOBI/AZW3 格式解析契约", () => {
     await expect(pending).rejects.toThrow("已取消");
   });
 });
+
+// 真实 KF8 章节锚点曾在 Node 解析线程调用浏览器 CSS.escape，令 AZW3 导入失败。
+it.runIf(!!process.env.TAU_AZW3_STRESS_SOURCE)(
+  "无浏览器全局对象时仍解析真实 KF8 章节锚点并保留原件",
+  async () => {
+    const source = process.env.TAU_AZW3_STRESS_SOURCE;
+    if (!source) throw new Error("KF8 regression source is required");
+    const bytes = readFileSync(source);
+    const digest = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
+    const before = digest(bytes);
+    expect(globalThis.CSS).toBeUndefined();
+    const parsed = await parseMobiBuffer(bytes);
+    expect(parsed.sections.some(section => /\s(?:id|name|aid)=["']/.test(section.html))).toBe(true);
+    expect(parsed.tocBySection.size).toBeGreaterThan(0);
+    for (const index of parsed.tocBySection.keys())
+      expect(parsed.sections.some(section => section.index === index)).toBe(true);
+    expect(digest(readFileSync(source))).toBe(before);
+  }
+);
