@@ -679,8 +679,8 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
   expect(derived.profile).toBe(upgradedRemote.profile.hash);
   expect(derived.rows).not.toEqual(original.rows);
   f.loseAcknowledgement();
-  await expect(endpoint.retryIncompatibleInputs()).rejects.toThrow("lost native acknowledgement");
-  await endpoint.retryIncompatibleInputs();
+  await expect(endpoint.retryRejectedInputs()).rejects.toThrow("lost native acknowledgement");
+  await endpoint.retryRejectedInputs();
   await endpoint.reconcile();
   expect(await endpoint.rows("SELECT title,score,extra FROM facts")).toEqual([
     { title: "remote", score: 7n, extra: "new value" },

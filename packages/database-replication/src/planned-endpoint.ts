@@ -518,8 +518,8 @@ export class PlannedReplicaEndpoint {
   ): Promise<"known" | "incompatible" | "invalid"> {
     return this.mutate(store => store.receive(bytes, sourceProtocolEpoch));
   }
-  retryIncompatibleInputs(): Promise<number> {
-    return this.mutate(store => store.retryIncompatibleInputs());
+  retryRejectedInputs(): Promise<number> {
+    return this.mutate(store => store.retryRejectedInputs());
   }
   schemaHistory(): Promise<Uint8Array | undefined> {
     return this.mutate(store => store.schemaHistory());

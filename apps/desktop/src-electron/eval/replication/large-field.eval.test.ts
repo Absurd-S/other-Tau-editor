@@ -13,15 +13,55 @@ import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 import { expect, it } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 const sha = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const mb = 1024 * 1024;
+it.runIf(process.platform === "darwin" && process.env.TAU_REPLICA_JSC_STRESS === "1")(
+  "JavaScriptCore 接收分片还原的大二进制字段，不把合法十六进制误判为损坏",
+  async () => {
+    const bundle = await build({
+      entryPoints: [
+        fileURLToPath(
+          new URL("../../../../../packages/db-schema/src/replication/value.ts", import.meta.url)
+        ),
+      ],
+      bundle: true,
+      write: false,
+      format: "iife",
+      globalName: "replicaValues",
+      target: "es2022",
+    });
+    // 真机曾将 2.6 MB 正文对应的合法 BLOB 拒为损坏；JXA 复现相同引擎的正则栈限制。
+    const result = spawnSync("osascript", ["-l", "JavaScript"], {
+      input: `var TextDecoder = class { decode() { throw new Error("unexpected text decoding"); } };
+${bundle.outputFiles[0]!.text}
+var encoded = "00a57fff".repeat(650000);
+var bytes = replicaValues.nativeValue(replicaValues.readSqlValue({kind:"blob",value:encoded}));
+var expected = [0,165,127,255];
+for (var index=0;index<bytes.length;index++) {
+  if (bytes[index] !== expected[index % expected.length]) throw new Error("binary byte mismatch");
+}
+var rejected = false;
+try { replicaValues.readSqlValue({kind:"blob",value:encoded.slice(0,-1)+"g"}); }
+catch (_) { rejected = true; }
+JSON.stringify({bytes:bytes.length,invalidRejected:rejected});`,
+      encoding: "utf8",
+      timeout: 60000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ bytes: 2600000, invalidRejected: true });
+  }
+);
+
 it("独立规范向量能重建超大文本，缺页、乱序与超额引用均不能产生字段", () => {
   const value = { kind: "values", values: [{ kind: "text", value: "x".repeat(16 * mb + 1) }] };
   const original = Buffer.from(canonicalJson({ mutations: [{ fields: { payload: value } }] }));

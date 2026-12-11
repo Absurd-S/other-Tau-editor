@@ -309,7 +309,7 @@ for (const platform of ["node", "wasm"] as const)
       expect(originals()).toEqual(before);
       right.db.exec("DROP TRIGGER fail_intermediate_material");
       latest.acceptSchema(announcement);
-      expect(await latest.retryIncompatibleInputs()).toBe(1);
+      expect(await latest.retryRejectedInputs()).toBe(1);
       latest.reconcile();
       const expected = [
         {

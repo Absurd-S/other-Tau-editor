@@ -691,7 +691,7 @@ export async function createMobileReplicaWorker(
       protocolEpoch: opened.protocolEpoch ?? 1,
       setDiagnosticRound: round => request("diagnosticRound", round),
       receive: (bytes, sourceProtocolEpoch) => request("receive", { bytes, sourceProtocolEpoch }),
-      retryIncompatibleInputs: () => request("retryIncompatibleInputs", undefined),
+      retryRejectedInputs: () => request("retryRejectedInputs", undefined),
       reconcile: () => request("reconcile", undefined),
       historyCollection: {
         observe: () => request("historyGcObserve", undefined),

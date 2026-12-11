@@ -170,8 +170,11 @@ export function readSqlValue(input: unknown): SqlValue {
       if (typeof value.value !== "string") throw new Error("SQLite 文本无效");
       return { kind: "text", value: unicodeText(value.value) };
     case "blob":
-      if (typeof value.value !== "string" || !/^(?:[0-9a-f]{2})*$/.test(value.value))
+      if (typeof value.value !== "string" || value.value.length % 2)
         throw new Error("SQLite 二进制编码无效");
+      for (let index = 0; index < value.value.length; index++)
+        if ((hexDigits[value.value.charCodeAt(index)] ?? -1) < 0)
+          throw new Error("SQLite 二进制编码无效");
       return { kind: "blob", value: value.value };
     default:
       throw new Error("未知 SQLite 值类型");

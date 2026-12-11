@@ -109,7 +109,7 @@ export interface ReplicaEndpoint
   frames(): readonly Uint8Array[] | Promise<readonly Uint8Array[]>;
   framesPage?(after?: string): Promise<ReplicaFramePage>;
   flushPublications?(): PublicationFlushResult | Promise<PublicationFlushResult>;
-  retryIncompatibleInputs?(): number | Promise<number>;
+  retryRejectedInputs?(): number | Promise<number>;
   knownEncodings(hashes: readonly string[]): readonly string[] | Promise<readonly string[]>;
   receive(
     bytes: Uint8Array,
@@ -885,7 +885,7 @@ export class AutomaticReplicaSync {
       canonicalJson(readDataScope(material.dataScope ?? material)) !== canonicalJson(this.dataScope)
     )
       throw new Error("REPLICA_DATA_SCOPE_CONFLICT: 远端原数据命名空间不同，原队列保留");
-    const recovered = await this.endpoint.retryIncompatibleInputs?.();
+    const recovered = await this.endpoint.retryRejectedInputs?.();
     const peerRound = await this.#peers?.before();
     this.#waitingForPreparation ||= peerRound?.canPublish === false;
     let rollupReady = true;

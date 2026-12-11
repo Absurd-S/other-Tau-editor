@@ -381,7 +381,7 @@ export class ReplicaStore {
         id: string;
       }
     | undefined;
-  #incompatibleAfter = "0";
+  #rejectedAfter = "0";
   private constructor(
     readonly driver: ReplicaDriver,
     readonly profile: ReplicationProfile,
@@ -2179,18 +2179,18 @@ export class ReplicaStore {
     this.#unknownState.accept(input);
     if (owned) this.#verifiedFactsStamp = this.driver.stamp();
   }
-  async retryIncompatibleInputs(): Promise<number> {
+  async retryRejectedInputs(): Promise<number> {
     if (this.driver.db.inTransaction) throw new Error("旧收件接纳不能嵌套业务事务");
     const headers = this.driver.db
       .prepare(
-        "SELECT CAST(rowid AS TEXT) AS position,length(payload) AS bytes FROM replica_inbox WHERE status='incompatible' AND rowid>? ORDER BY rowid LIMIT 64"
+        "SELECT CAST(rowid AS TEXT) AS position,length(payload) AS bytes FROM replica_inbox WHERE status IN('invalid','incompatible') AND rowid>? ORDER BY rowid LIMIT 64"
       )
-      .all(BigInt(this.#incompatibleAfter)) as {
+      .all(BigInt(this.#rejectedAfter)) as {
       position: string;
       bytes: bigint;
     }[];
     if (!headers.length) {
-      this.#incompatibleAfter = "0";
+      this.#rejectedAfter = "0";
       return 0;
     }
     let consumed = 0,
@@ -2201,7 +2201,7 @@ export class ReplicaStore {
         if (consumed && consumed + length > this.limits.maxBytes) return recovered;
         const bytes = this.driver.db
           .prepare(
-            "SELECT payload FROM replica_inbox WHERE rowid=? AND status='incompatible' AND length(payload)<=?"
+            "SELECT payload FROM replica_inbox WHERE rowid=? AND status IN('invalid','incompatible') AND length(payload)<=?"
           )
           .pluck()
           .get(BigInt(header.position), this.limits.maxBytes) as Buffer | undefined;
@@ -2210,7 +2210,7 @@ export class ReplicaStore {
           consumed += bytes.length;
         }
       }
-      this.#incompatibleAfter = header.position;
+      this.#rejectedAfter = header.position;
     }
     return recovered;
   }

@@ -319,8 +319,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return;
     case "receive":
       return value.receive(request.input.bytes, request.input.sourceProtocolEpoch);
-    case "retryIncompatibleInputs":
-      return value.retryIncompatibleInputs();
+    case "retryRejectedInputs":
+      return value.retryRejectedInputs();
     case "reconcile":
       return value.reconcile();
     case "retentionRoots":

@@ -42,6 +42,49 @@ import { binding, exchange, namespace, peer, policies, schema, visible } from ".
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
 
+it("解析器修复后重新接纳隔离原件，坏包与本机未确认队列继续保留", async () => {
+  const source = await peer();
+  owned.push(source);
+  const target = await peer(source.checkpoint());
+  owned.push(target);
+  source.write(db => db.exec("INSERT INTO opaque(bits,wide)VALUES(x'00FF80',9223372036854775806)"));
+  const frame = source.frames()[0]!;
+  const encoding = createHash("sha256").update(frame).digest("hex");
+  // JavaScriptCore 曾将合法大 BLOB 误判为无效；原始收件必须能在升级后重新核验。
+  target.driver.db
+    .prepare("INSERT INTO replica_inbox(encoding_id,payload,status,detail)VALUES(?,?,'invalid',?)")
+    .run(encoding, Buffer.from(frame), "SQLite 二进制编码无效");
+  const damaged = Buffer.from("not a replica frame");
+  expect(await target.receive(damaged)).toBe("invalid");
+  target.write(db => db.exec("INSERT INTO notes(title,body)VALUES('local','retained')"));
+  const pending = target.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all();
+
+  expect(await target.retryRejectedInputs()).toBe(1);
+  target.reconcile();
+
+  expect(
+    target.driver.db
+      .prepare("SELECT lower(hex(bits)) AS bits,CAST(wide AS TEXT) AS wide FROM opaque")
+      .all()
+  ).toEqual([{ bits: "00ff80", wide: "9223372036854775806" }]);
+  expect(target.driver.db.prepare("SELECT title,body FROM notes").all()).toEqual([
+    { title: "local", body: "retained" },
+  ]);
+  expect(target.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all()).toEqual(
+    pending
+  );
+  const retained = target.driver.db
+    .prepare("SELECT payload,status FROM replica_inbox WHERE encoding_id=?")
+    .get(encoding) as { payload: Buffer; status: string };
+  expect(retained).toEqual({ payload: Buffer.from(frame), status: "known" });
+  expect(
+    target.driver.db
+      .prepare("SELECT payload FROM replica_inbox WHERE status='invalid'")
+      .pluck()
+      .all()
+  ).toEqual([damaged]);
+});
+
 it.each(["readiness", "commit"] as const)(
   "首次基线在%s失败后仍可重新登记，保留全部业务原件",
   async failure => {
