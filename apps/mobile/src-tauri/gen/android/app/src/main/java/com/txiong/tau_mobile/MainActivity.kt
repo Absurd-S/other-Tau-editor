@@ -1,5 +1,6 @@
 package com.txiong.tau_mobile
 
+import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -12,10 +13,19 @@ import androidx.core.view.WindowInsetsCompat
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.UUID
 import kotlin.math.max
+import org.json.JSONArray
+import org.json.JSONObject
 
 // 与 Rust 侧 incoming_file::MAX_BYTES 一致：复制到略超上限即停，超限由 Rust 统一报错
 private const val INCOMING_MAX_BYTES = 5L * 1024 * 1024
+// 与 Rust 侧 incoming_share::MAX_SHARE_FILE_BYTES 一致
+private const val SHARE_MAX_FILE_BYTES = 50L * 1024 * 1024
+private const val SHARE_MAX_STREAMS = 14
 
 class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
@@ -58,6 +68,11 @@ class MainActivity : TauriActivity() {
   private var lastKeyboardBounds: Pair<Int, Int>? = null
   private var lastSafeInsets = ""
   private var pendingIncomingPath: String? = null
+  companion object {
+    private val shareExecutor = Executors.newSingleThreadExecutor()
+    private val claimedShareDirs = ConcurrentHashMap.newKeySet<String>()
+    private var shareReceiver = WeakReference<MainActivity>(null)
+  }
 
   private fun resolveWebView(): WebView? {
     return try {
@@ -181,6 +196,156 @@ class MainActivity : TauriActivity() {
     return path
   }
 
+  private fun readSingleStreamUri(intent: Intent): Uri? {
+    return if (android.os.Build.VERSION.SDK_INT >= 33) {
+      intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+    } else {
+      @Suppress("DEPRECATION")
+      intent.getParcelableExtra(Intent.EXTRA_STREAM)
+    }
+  }
+
+  private fun readMultipleStreamUris(intent: Intent): List<Uri> {
+    val list = if (android.os.Build.VERSION.SDK_INT >= 33) {
+      intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+    } else {
+      @Suppress("DEPRECATION")
+      intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+    }
+    return list?.filterNotNull().orEmpty()
+  }
+
+  private fun queryUriSize(uri: Uri): Long? {
+    return try {
+      contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+      }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun copyLimitedTo(input: InputStream, output: OutputStream, maxBytes: Long): Long {
+    val buffer = ByteArray(16384)
+    var total = 0L
+    while (total < maxBytes) {
+      val read = input.read(buffer, 0, minOf(buffer.size.toLong(), maxBytes - total).toInt())
+      if (read < 0) return total
+      output.write(buffer, 0, read)
+      total += read
+    }
+    return total + if (input.read() >= 0) 1 else 0
+  }
+
+  private fun validateShareUri(uri: Uri) {
+    require(uri.scheme == ContentResolver.SCHEME_CONTENT) { "分享来源必须是 content URI" }
+    @Suppress("DEPRECATION")
+    val provider = packageManager.resolveContentProvider(uri.authority ?: "", 0)
+    require(provider != null && provider.applicationInfo.uid != applicationInfo.uid) {
+      "不能通过外部分享读取 Tau 私有文件"
+    }
+  }
+
+  private fun pruneIncomingShares(root: File) {
+    claimedShareDirs.removeIf { !File(it).exists() }
+    val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L
+    root.listFiles()?.forEach { child ->
+      if (!claimedShareDirs.contains(child.absolutePath) && child.lastModified() < cutoff) {
+        child.deleteRecursively()
+      }
+    }
+  }
+
+  private fun receiveIncomingShare(intent: Intent?) {
+    if (intent?.action != Intent.ACTION_SEND && intent?.action != Intent.ACTION_SEND_MULTIPLE) return
+    val incoming = intent
+    shareExecutor.execute {
+      var batchDir: File? = null
+      try {
+        val subject = incoming.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()?.takeIf { it.isNotEmpty() }
+        val text = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        val uris = if (incoming.action == Intent.ACTION_SEND) {
+          listOfNotNull(readSingleStreamUri(incoming))
+        } else {
+          readMultipleStreamUris(incoming)
+        }
+        if (subject == null && text == null && uris.isEmpty()) return@execute
+        val root = File(cacheDir, "incoming-share").apply { mkdirs() }
+        pruneIncomingShares(root)
+        val directory = File(root, UUID.randomUUID().toString()).apply { mkdirs() }
+        batchDir = directory
+        val files = JSONArray()
+        var failedCount = 0
+        for ((index, uri) in uris.take(SHARE_MAX_STREAMS).withIndex()) {
+          var target: File? = null
+          try {
+            validateShareUri(uri)
+            val mime = contentResolver.getType(uri) ?: incoming.type ?: ""
+            val name = incomingFileName(uri, mime)
+            val file = File(directory, "${index}_${name}")
+            target = file
+            val reported = queryUriSize(uri) ?: 0L
+            val size = if (reported > SHARE_MAX_FILE_BYTES) {
+              file.writeBytes(ByteArray(0))
+              reported
+            } else {
+              val copied = contentResolver.openInputStream(uri)?.use { input ->
+                file.outputStream().use { output -> copyLimitedTo(input, output, SHARE_MAX_FILE_BYTES) }
+              } ?: throw IllegalStateException("无法读取分享附件")
+              if (copied > SHARE_MAX_FILE_BYTES) file.writeBytes(ByteArray(0))
+              max(reported, copied)
+            }
+            files.put(JSONObject().apply {
+              put("fileName", name)
+              put("mimeType", mime)
+              put("localPath", file.name)
+              put("size", size)
+            })
+          } catch (failure: Exception) {
+            target?.delete()
+            failedCount += 1
+            android.util.Log.w("TauShare", "分享附件读取失败: ${failure.javaClass.simpleName}")
+          }
+        }
+        val manifest = JSONObject().apply {
+          if (subject != null) put("subject", subject)
+          if (text != null) put("text", text)
+          put("files", files)
+          put("failedCount", failedCount)
+          put("truncatedCount", max(0, uris.size - SHARE_MAX_STREAMS))
+        }
+        val temporary = File(directory, "manifest.tmp")
+        temporary.writeText(manifest.toString(), Charsets.UTF_8)
+        check(temporary.renameTo(File(directory, "manifest.json"))) { "无法提交分享清单" }
+        runOnUiThread { shareReceiver.get()?.notifyIncomingShare() }
+      } catch (failure: Exception) {
+        batchDir?.deleteRecursively()
+        android.util.Log.w("TauShare", "分享接收失败: ${failure.javaClass.simpleName}")
+        runOnUiThread {
+          shareReceiver.get()?.resolveWebView()?.evaluateJavascript(
+            "window.dispatchEvent(new Event('tau:incoming-share-error'))", null
+          )
+        }
+      }
+    }
+  }
+
+  private fun notifyIncomingShare() {
+    val webView = resolveWebView() ?: return
+    webView.post {
+      webView.evaluateJavascript("window.dispatchEvent(new Event('tau:incoming-share'))", null)
+    }
+  }
+
+  fun takeIncomingShare(): String? {
+    val manifest = File(cacheDir, "incoming-share").listFiles()
+      ?.filter { !claimedShareDirs.contains(it.absolutePath) && File(it, "manifest.json").isFile }
+      ?.minWithOrNull(compareBy<File> { it.lastModified() }.thenBy { it.name })
+      ?: return null
+    claimedShareDirs.add(manifest.absolutePath)
+    return File(manifest, "manifest.json").absolutePath
+  }
+
   // 由 Rust 经 JNI 调用；返回值含义见 AppUpdateInstaller
   fun installAppUpdate(path: String): Int = AppUpdateInstaller.install(this, path)
 
@@ -188,11 +353,14 @@ class MainActivity : TauriActivity() {
     super.onNewIntent(intent)
     setIntent(intent)
     receiveIncomingFile(intent)
+    receiveIncomingShare(intent)
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    shareReceiver = WeakReference(this)
+    shareExecutor.execute { pruneIncomingShares(File(cacheDir, "incoming-share")) }
     window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     val rootView = window.decorView
     ViewCompat.setOnApplyWindowInsetsListener(rootView) { _, insets ->
@@ -215,6 +383,7 @@ class MainActivity : TauriActivity() {
     // 配置变更重建时 intent 不变，只在首次创建时接收，避免同一文件重复弹出导入页
     if (savedInstanceState == null) {
       receiveIncomingFile(intent)
+      receiveIncomingShare(intent)
     }
   }
 }

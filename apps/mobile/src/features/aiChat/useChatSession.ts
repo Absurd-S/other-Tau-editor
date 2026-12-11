@@ -62,7 +62,7 @@ export function useChatSession(options: {
   }, [options.sessionId, options.isNew, databaseName]);
 
   const send = async (input: ChatInput | string) => {
-    if (!model || !databaseName) return;
+    if (!model || !databaseName) return false;
     if (!created) {
       try {
         await createChat(databaseName, options.sessionId, model, options.domain);
@@ -71,10 +71,11 @@ export function useChatSession(options: {
         setLoadError(
           error instanceof Error ? error : new WorkspaceError("error.create", "对话创建失败")
         );
-        return;
+        return false;
       }
     }
-    await sendMessage(options.sessionId, input, thinking.level);
+    setLoadError(null);
+    return sendMessage(options.sessionId, input, thinking.level);
   };
 
   const pickModel = (next: LLMUsageConfigV2 | null) => {

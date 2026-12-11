@@ -13,6 +13,11 @@ import { PageQueryProvider } from "../../../router/query/PageQueryProvider";
 import { AppContext, type AppContextValue } from "../../../app/AppContext";
 import { useChatStore, type ChatState } from "../../../services/aiChat/chatController";
 import type { SettingCompat } from "../../../types";
+import {
+  setPendingAiShareImages,
+  getPendingAiShareImages,
+  clearPendingAiShareImages,
+} from "../../shareIntake/shareAiHandoff";
 import "../../cards/pages/home.page";
 import "../pages/aiChat.page";
 import "../pages/aiChatHistory.page";
@@ -695,5 +700,43 @@ it("对话记录：长按弹出重命名与删除，重命名记 titleDirty", as
     );
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("图片分享未配置模型时保留，首次建会话失败后可原样重试，接纳后才清理", async () => {
+  const sessionId = "share-retry";
+  const images = ["data:image/jpeg;base64,AAA", "data:image/jpeg;base64,BBB"];
+  setPendingAiShareImages(sessionId, images);
+  setting = makeSetting(false);
+  service.sessions.create
+    .mockRejectedValueOnce(new Error("资料库暂不可用"))
+    .mockResolvedValue(session(sessionId));
+  service.sessions.patch.mockResolvedValue(session(sessionId, [], "整理图片"));
+  service.runs.start.mockResolvedValue({ runId: "share-run" });
+  service.sessions.get.mockResolvedValue(session(sessionId));
+  try {
+    mount();
+    await open("aiChat", { sessionId, isNew: "1", prompt: "整理图片" });
+    await vi.waitFor(() => expect(activePage().textContent).toContain("选择对话模型"));
+    expect(getPendingAiShareImages(sessionId)).toEqual(images);
+    expect(service.sessions.create).not.toHaveBeenCalled();
+    setting = makeSetting(true);
+    mount();
+    await vi.waitFor(() => expect(activePage().textContent).toContain("资料库暂不可用"));
+    expect(getPendingAiShareImages(sessionId)).toEqual(images);
+    expect(service.runs.start).not.toHaveBeenCalled();
+    await click(pressable(workspaceT("action.retry")));
+    await vi.waitFor(() => expect(getPendingAiShareImages(sessionId)).toEqual([]));
+    expect(service.runs.start).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: [
+          { type: "image", image: images[0] },
+          { type: "image", image: images[1] },
+          { type: "text", text: "整理图片" },
+        ],
+      })
+    );
+  } finally {
+    clearPendingAiShareImages(sessionId);
   }
 });

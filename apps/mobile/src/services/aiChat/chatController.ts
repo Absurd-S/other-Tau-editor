@@ -272,9 +272,9 @@ export async function sendMessage(
 ) {
   const value = typeof input === "string" ? { text: input } : input;
   const message = buildMessage(value);
-  if (!message.length) return;
+  if (!message.length) return false;
   const text = value.text.trim();
-  await runChat(sessionId, message, thinkingLevel, async (service, state, ref) => {
+  return runChat(sessionId, message, thinkingLevel, async (service, state, ref) => {
     // 就近对话的标题是「关于《篇名》」，不随首句改名
     if (state.messages.length || state.title !== "新对话") return;
     const titled = await service.sessions.patch(ref, state.revision, {
@@ -336,17 +336,18 @@ async function runChat(
   ) => Promise<void>
 ) {
   const state = useChatStore.getState().chats[sessionId];
-  if (!state || state.runId) return;
+  if (!state || state.runId) return false;
   if (!state.model) {
     useChatStore.getState().patch(sessionId, {
       error: { code: "AI_MODEL_UNAVAILABLE", message: "还没有为对话选择模型" },
     });
-    return;
+    return false;
   }
   const { service, toolIds } = await capabilitiesFor(state.databaseName);
   const runId = crypto.randomUUID();
   const ref = { databaseName: state.databaseName, sessionId };
   useChatStore.getState().patch(sessionId, { runId, status: "preparing", error: null });
+  let accepted = false;
   try {
     await prepare(service, state, ref);
     const current = useChatStore.getState().chats[sessionId] ?? state;
@@ -367,12 +368,14 @@ async function runChat(
       ],
       interactionMode: "host",
     });
+    accepted = true;
     await follow(service, current, runId);
   } catch (error) {
     useChatStore
       .getState()
       .patch(sessionId, { runId: null, status: "idle", error: toError(error) });
   }
+  return accepted;
 }
 
 function enabledToolIds(service: MobileAiService, databaseName: string, hostToolIds: string[]) {

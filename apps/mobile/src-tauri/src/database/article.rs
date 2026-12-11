@@ -62,6 +62,7 @@ pub struct CreateArticlePayload {
     pub content: Option<Value>,
     pub contracts: Option<Value>,
     pub count: Option<i64>,
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -238,11 +239,20 @@ pub fn article_create(
     app: AppHandle,
     payload: CreateArticlePayload,
 ) -> Result<ArticleDetail, String> {
+    let mut conn = schema::open_active_database(&app)?;
+    let article = create_article(&mut conn, payload)?;
+    super::common::trigger_reconcile(&app);
+    Ok(article)
+}
+
+fn create_article(
+    conn: &mut Connection,
+    payload: CreateArticlePayload,
+) -> Result<ArticleDetail, String> {
     let title = payload.title.trim().to_string();
     if title.is_empty() {
         return Err("ARTICLE_INVALID: title must not be empty".to_string());
     }
-    let mut conn = schema::open_active_database(&app)?;
     let tx = conn
         .transaction()
         .map_err(|e| db_err("ARTICLE_CREATE_FAILED", "begin transaction", e))?;
@@ -260,12 +270,14 @@ pub fn article_create(
         payload.count.unwrap_or(0),
         now,
     )?;
+    let tags = serde_json::to_string(&payload.tags.unwrap_or_default())
+        .map_err(|e| db_err("ARTICLE_CREATE_FAILED", "serialize tags", e))?;
     tx.execute(
         "
         INSERT INTO articles (title, author, create_time, update_time, tags, links, banner_bg, is_top, is_delete, content_id)
-        VALUES (?1, ?2, ?3, ?3, '[]', '[]', '', 0, 0, ?4)
+        VALUES (?1, ?2, ?3, ?3, ?5, '[]', '', 0, 0, ?4)
         ",
-        params![title, payload.author, now, content_id],
+        params![title, payload.author, now, content_id, tags],
     )
     .map_err(|e| db_err("ARTICLE_CREATE_FAILED", "insert article", e))?;
     let article_id = tx.last_insert_rowid();
@@ -274,7 +286,6 @@ pub fn article_create(
         .ok_or_else(|| "ARTICLE_NOT_FOUND: article does not exist".to_string())?;
     tx.commit()
         .map_err(|e| db_err("ARTICLE_CREATE_FAILED", "commit transaction", e))?;
-    super::common::trigger_reconcile(&app);
     Ok(article)
 }
 
@@ -430,5 +441,52 @@ mod tests {
         .unwrap();
         assert_eq!(untagged.total, 1);
         assert_eq!(untagged.items[0].id, 4);
+    }
+
+    #[test]
+    fn creating_article_commits_tags_with_content_and_rolls_back_on_failure() {
+        use sha2::{Digest, Sha256};
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::migrator::ensure_main_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO library_identity VALUES (1,'library','baseline',NULL,1)",
+            [],
+        )
+        .unwrap();
+        let contract = serde_json::json!({"format":2,"domain":"editor-node","owner":"core.paragraph","type":"paragraph","dataVersion":1,"kind":"block","isVoid":false,"textFields":[],"structuredFields":[],"resources":[]});
+        let contract_id = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&contract).unwrap())
+        );
+        let payload = || {
+            serde_json::from_value::<CreateArticlePayload>(serde_json::json!({
+            "title": "外部分享", "tags": ["旅行", "摘录"],
+            "contracts": {contract_id.clone(): contract.clone()},
+            "content": [{ "type": "paragraph", "tauContract": contract_id, "children": [{ "type": "formatted", "text": "保留正文" }] }]
+        })).unwrap()
+        };
+        let before: i64 = conn
+            .query_row("SELECT count(*) FROM contents", [], |row| row.get(0))
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_shared_article BEFORE INSERT ON articles
+            BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END;",
+        )
+        .unwrap();
+        assert!(create_article(&mut conn, payload())
+            .unwrap_err()
+            .contains("storage unavailable"));
+        let after: i64 = conn
+            .query_row("SELECT count(*) FROM contents", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, after);
+        conn.execute_batch("DROP TRIGGER fail_shared_article")
+            .unwrap();
+        let article = create_article(&mut conn, payload()).unwrap();
+        let stored = query_article_by_id(&conn, article.item.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.item.tags, vec!["旅行", "摘录"]);
+        assert!(stored.content.unwrap().to_string().contains("保留正文"));
     }
 }

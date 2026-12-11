@@ -65,6 +65,14 @@ export default defineConfig(async ({ mode }) => {
         ...(!aiEnabled
           ? {
               "@/pages.ai": path.resolve(__dirname, "src/pages.ai.disabled.ts"),
+              "@/components/activeChatActivity.ai": path.resolve(
+                __dirname,
+                "src/components/activeChatActivity.ai.disabled.ts"
+              ),
+              "@/services/ai/hostConfiguration": path.resolve(
+                __dirname,
+                "src/services/ai/hostConfiguration.disabled.ts"
+              ),
               "@/features/settings/components/overview.ai": path.resolve(
                 __dirname,
                 "src/features/settings/components/overview.ai.disabled.ts"

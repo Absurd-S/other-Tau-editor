@@ -17,6 +17,8 @@ export type BottomSheetProps = {
   open: boolean;
   title?: string;
   onClose: () => void;
+  onClosing?: () => void;
+  onClosed?: () => void;
   /**
    * 返回手势是否关闭本面板（默认 true）。
    * 组件内置退场缓冲：所有关闭请求（遮罩/返回手势/下拉）先播完退场动画
@@ -35,6 +37,8 @@ export function BottomSheet({
   open,
   title,
   onClose,
+  onClosing,
+  onClosed,
   backDismiss = true,
   dismissible = true,
   children,
@@ -53,8 +57,9 @@ export function BottomSheet({
   const requestClose = useCallback(() => {
     if (!open || closing || !dismissible) return;
     closeRequestedRef.current = true;
+    onClosing?.();
     setClosing(true);
-  }, [open, closing, dismissible]);
+  }, [open, closing, dismissible, onClosing]);
 
   const { y, dragging, panelBindings } = useSheetDragDismiss({
     enabled: visible && dismissible && !centered,
@@ -94,10 +99,14 @@ export function BottomSheet({
           closeRequestedRef.current = false;
           onClose();
         }
+        onClosed?.();
       }}
     >
       {visible && (
-        <div className="fixed inset-0" style={{ zIndex: Z_INDEX.POPOVER }}>
+        <div
+          className="fixed inset-0"
+          style={{ zIndex: Z_INDEX.POPOVER, pointerEvents: closing ? "none" : undefined }}
+        >
           <motion.div
             key="mask"
             initial={{ opacity: 0 }}

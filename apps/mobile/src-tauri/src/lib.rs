@@ -15,6 +15,7 @@ mod history_payload;
 mod history_retention;
 mod image_settings;
 mod incoming_file;
+mod incoming_share;
 #[cfg(target_os = "ios")]
 mod ios_input_accessory;
 mod library_files;
@@ -419,14 +420,23 @@ pub fn run() {
             database::collab_unbind_content,
             database::collab_project_content,
             incoming_file::incoming_file_take,
+            incoming_share::incoming_share_take,
+            incoming_share::incoming_share_commit_attachment,
+            incoming_share::incoming_share_read_image_data_url,
+            incoming_share::incoming_share_acknowledge,
+            incoming_share::incoming_share_release,
             request_background
         ])
         .setup(|app| {
             database::register_pomodoro_live_app(app.handle().clone());
+            {
+                use tauri::Manager;
+                app.manage(incoming_share::StagedShareBatches::default());
+            }
             #[cfg(target_os = "ios")]
             {
                 use tauri::Manager;
-                app.manage(incoming_file::PendingIncomingFile::default());
+                app.manage(incoming_share::PendingIncomingShare::default());
                 if let Some(main_webview) = app.get_webview_window("main") {
                     let _ = main_webview
                         .with_webview(|webview| ios_input_accessory::hide(webview.inner()));
@@ -448,7 +458,7 @@ pub fn run() {
             }
             #[cfg(target_os = "ios")]
             if let tauri::RunEvent::Opened { urls } = _event {
-                incoming_file::receive_opened(_app, urls);
+                incoming_share::receive_ios_opened(_app, &urls);
             }
         });
 }

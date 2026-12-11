@@ -139,6 +139,8 @@ Notebook 阅读、跨资料检索、摘录与测验导入闪卡的契约见[桌�
 
 [闪卡 P1 专业管理与诊断升级](./tasks/flashcard-p1/README.md) 记录自定义学习与练习模式、今日搁置与手动改期、真实保留率与水蛭卡诊断、30/90 天预测、桌面端大卡库虚拟列表与按需加载，以及层级卡组的方案与交互设计稿位置。
 
+[移动端 OS 系统分享入口](./tasks/mobile-share-intake/README.md) 记录 Android（`ACTION_SEND` / `ACTION_SEND_MULTIPLE`）与 iOS（Share Extension + App Group）的文字、网页链接、图片、文件及 Markdown 快速收入方案与模块化交互设计稿。
+
 ## notes/ — 一次性产物
 
 调研快照、审查结果与验证记录按日期命名，写完冻结，超期评估清理。活文档和代码不得依赖 notes，长期有效的内容应归入对应权威位置。

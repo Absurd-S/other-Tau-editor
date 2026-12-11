@@ -21,7 +21,14 @@ import { useEdgeFade } from "../../../hooks/useScrollState";
 import { getContentLength } from "../../cards/editorContentUtils";
 import { useInvalidateArticles } from "../../articles/queries";
 import { useInvalidateProjects, useProjectsQuery } from "../../projects/queries";
-import { createPageSchema, definePage, paramString, useNavigator, usePage } from "../../../router";
+import {
+  createPageSchema,
+  definePage,
+  paramString,
+  useNavigator,
+  usePage,
+  usePageGuard,
+} from "../../../router";
 import { parseIncomingMarkdown } from "../parseIncomingMarkdown";
 import type { Project } from "../../../types";
 import { usePageResourceEffect } from "../../../router/PageResourceScope";
@@ -29,6 +36,7 @@ import { usePageResourceEffect } from "../../../router/PageResourceScope";
 const markdownImportSchema = createPageSchema({
   title: paramString(""),
   markdown: paramString(""),
+  shareBatchId: paramString(""),
 });
 type MarkdownImportParams = typeof markdownImportSchema.type;
 
@@ -93,6 +101,8 @@ function MarkdownImportScreen() {
   const [tocOpen, setTocOpen] = useState(false);
   const [showStickyTitle, setShowStickyTitle] = useState(false);
   const [importing, setImporting] = useState(false);
+  const importingRef = useRef(false);
+  usePageGuard(() => !importingRef.current);
   const projectsQuery = useProjectsQuery();
   const scrollRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<EditorRef | null>(null);
@@ -202,12 +212,14 @@ function MarkdownImportScreen() {
   // 创建非幂等：single flight 防连点重复导入
   const runImport = useSingleFlight(async (create: () => Promise<void>) => {
     if (!parsed.data) return;
+    importingRef.current = true;
     setImporting(true);
     try {
       await create();
     } catch (error) {
       app.presentError(error, t("importFailed"));
     } finally {
+      importingRef.current = false;
       setImporting(false);
     }
   });
@@ -437,7 +449,8 @@ function MarkdownImportScreen() {
 
 export default definePage({
   key: "markdownImport",
-  match: "single",
+  match: "params",
+  getId: params => params.shareBatchId || "external",
   params: markdownImportSchema.schema,
   component: MarkdownImportScreen,
 });

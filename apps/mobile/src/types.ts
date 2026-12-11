@@ -869,6 +869,41 @@ export interface IncomingMarkdownFile {
   markdown: string;
 }
 
+export interface IncomingShareAttachment {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  kind: "image" | "file";
+  oversized: boolean;
+  previewDataUrl?: string | null;
+}
+
+export interface IncomingShareBatch {
+  batchId: string;
+  sourceApp?: string | null;
+  subject?: string | null;
+  text?: string | null;
+  url?: string | null;
+  attachments: IncomingShareAttachment[];
+  markdownHandoff?: IncomingMarkdownFile | null;
+  truncatedCount: number;
+  failedCount: number;
+}
+
+export type IncomingShareTakeResult =
+  | { status: "batch"; batch: IncomingShareBatch }
+  | { status: "skipped"; error: string }
+  | { status: "empty" };
+
+export interface CommittedShareAttachment {
+  url: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+  isLocal: boolean;
+}
+
 export interface LargeFileCandidate {
   name: string;
   direction: "upload" | "download";

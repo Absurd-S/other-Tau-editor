@@ -32,9 +32,7 @@ test("关闭 AI 时产物不包含对话页面和宿主笔记工具实现", asyn
       "必须检查真实移动端入口的非空产物"
     );
     const leaked = renderedModules.filter(id =>
-      /\/apps\/mobile\/src\/(features\/aiChat\/|services\/aiChat\/(noteTools|hostTools|chatController)\.)/.test(
-        id
-      )
+      /\/apps\/mobile\/src\/(features\/aiChat\/|services\/aiChat\/)/.test(id)
     );
     assert.deepEqual(leaked, [], `非 AI 构建包含 AI 实现：${leaked.join(", ")}`);
   } finally {

@@ -35,7 +35,9 @@ import type {
   ListTodoItemsByTypePayload,
   MoveAndReorderTodoItemPayload,
   ArticleDetail,
+  CommittedShareAttachment,
   IncomingMarkdownFile,
+  IncomingShareTakeResult,
   ArticleListResponse,
   Project,
   ProjectItem,
@@ -1210,6 +1212,7 @@ export async function articleCreate(params: {
   content?: unknown[];
   contracts?: ContentContractDictionary;
   count?: number;
+  tags?: string[];
 }) {
   const document = await prepareCreatedContent(
     params.content ?? [{ type: "paragraph", children: [{ type: "formatted", text: "" }] }],
@@ -1304,6 +1307,37 @@ export function projectItemDelete(id: number) {
 /** 取走外部应用「用其他应用打开」交给 Tau 的 Markdown；无待处理文件返回 null，取走即删 */
 export function takeIncomingFile() {
   return trackedInvoke<IncomingMarkdownFile | null>("incoming_file_take");
+}
+
+/** 领取或重投未确认批次；claimId 标识当前消费者，旧消费者不能确认新领取。 */
+export function takeIncomingShare(claimId: string) {
+  return trackedInvoke<IncomingShareTakeResult>("incoming_share_take", { claimId });
+}
+
+/** 将暂存的分享附件写入当前资料库资源目录，返回可直接落库的地址 */
+export function commitIncomingShareAttachment(batchId: string, attachmentId: string) {
+  return trackedInvoke<CommittedShareAttachment>("incoming_share_commit_attachment", {
+    batchId,
+    attachmentId,
+  });
+}
+
+/** 读取暂存分享图片的压缩 data URL，供满血版转交 AI 识图 */
+export function readIncomingShareImageDataUrl(batchId: string, attachmentId: string) {
+  return trackedInvoke<string>("incoming_share_read_image_data_url", {
+    batchId,
+    attachmentId,
+  });
+}
+
+/** 用户保存或取消后确认当前领取，最后一个读取者结束后清理暂存。 */
+export function acknowledgeIncomingShare(batchId: string, claimId: string) {
+  return trackedInvoke<void>("incoming_share_acknowledge", { batchId, claimId });
+}
+
+/** 消费者卸载时退回领取；内容和已提交附件缓存仍可重投。 */
+export function releaseIncomingShare(claimId: string) {
+  return trackedInvoke<void>("incoming_share_release", { claimId });
 }
 
 /* ── 首页汇总统计 ── */

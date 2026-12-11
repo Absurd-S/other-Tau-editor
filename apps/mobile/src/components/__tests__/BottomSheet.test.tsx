@@ -154,8 +154,22 @@ describe("BottomSheet 下拉关闭手势", () => {
 describe("BottomSheet 关闭缓冲与退出动画", () => {
   it("点击遮罩 → 先播退场动画（期间面板在场），动画完成后才回调 onClose", async () => {
     const { render, cleanup } = setup();
-    const onClose = vi.fn();
-    await render({ open: true, title: "测试", onClose, children: <div>内容</div> });
+    const order: string[] = [];
+    const onClose = vi.fn(() => {
+      order.push("close");
+    });
+    await render({
+      open: true,
+      title: "测试",
+      onClose,
+      onClosing: () => {
+        order.push("closing");
+      },
+      onClosed: () => {
+        order.push("closed");
+      },
+      children: <div>内容</div>,
+    });
     await waitForInAct(() => ["none", "", undefined].includes(getPanel()?.style.transform ?? ""));
 
     await act(async () => {
@@ -165,9 +179,11 @@ describe("BottomSheet 关闭缓冲与退出动画", () => {
     // 退场动画播放中：面板与遮罩仍在，onClose 尚未回调
     expect(getPanel()).toBeTruthy();
     expect(onClose).not.toHaveBeenCalled();
+    expect(order).toEqual(["closing"]);
 
     await waitForInAct(() => onClose.mock.calls.length === 1);
     expect(getPanel()).toBeFalsy();
+    expect(order).toEqual(["closing", "close", "closed"]);
     await cleanup();
   });
 

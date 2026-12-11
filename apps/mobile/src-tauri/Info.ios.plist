@@ -13,7 +13,21 @@
 	</array>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>使用系统语音识别将你说的话实时转换为文字并填入输入框。</string>
-	<!-- 声明可打开 Markdown：微信等应用「用其他应用打开」时列出 Tau；构建时由 Tauri 合并进 gen/apple 的 Info.plist -->
+	<!-- 声明 tau:// URL Scheme，接收 iOS Share Extension 与外部快捷指令分享 -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.txiong.tau-mobile.share</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>tau</string>
+			</array>
+		</dict>
+	</array>
+	<!-- 声明可打开文档类型：微信/文件等应用「用其他应用打开」时列出 Tau；构建时由 Tauri 合并进 gen/apple 的 Info.plist -->
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -26,6 +40,42 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>net.daringfireball.markdown</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Image</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.image</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>PDF Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.adobe.pdf</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Plain Text</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.plain-text</string>
 			</array>
 		</dict>
 	</array>
@@ -47,6 +97,9 @@
 				<array>
 					<string>md</string>
 					<string>markdown</string>
+					<string>mdown</string>
+					<string>mkd</string>
+					<string>mkdn</string>
 				</array>
 				<key>public.mime-type</key>
 				<array>
@@ -55,8 +108,8 @@
 			</dict>
 		</dict>
 	</array>
-	<!-- 导出副本可在系统文件应用访问；导入始终先复制到应用临时目录 -->
+	<!-- 仅接收系统导入副本，不通过字符串路径访问外部原始文档 -->
 	<key>LSSupportsOpeningDocumentsInPlace</key>
-	<true/>
+	<false/>
 </dict>
 </plist>

@@ -195,7 +195,7 @@ iOS 的音频引擎在专用串行后台队列上惰性创建，音频会话激�
 
 ## 本机 AI 服务
 
-AI 入口由编译期开关控制：iOS 默认关闭，Android 默认开启，`TAU_MOBILE_ENABLE_AI` 可显式覆盖，前端与原生使用同一配置。关闭时不注册 AI 与语音合成页面，插件宿主不注入 AI、MCP、聊天、ASR、TTS 和图片生成适配器，也不加载插件 Skill；插件兼容性与运行检查见 [跨端插件宿主](/docs/architecture/plugin-portability.md#中心数据边界)。语音输入保留系统识别，即使本机曾选用插件识别也按系统通道执行。
+AI 入口由编译期开关控制：iOS 默认关闭，Android 默认开启，`TAU_MOBILE_ENABLE_AI` 可显式覆盖，前端与原生使用同一配置。关闭时不注册 AI 与语音合成页面，插件宿主不注入 AI、MCP、聊天、ASR、TTS 和图片生成适配器，也不加载插件 Skill；插件兼容性与运行检查见 [跨端插件宿主](/docs/architecture/plugin-portability.md#中心数据边界)。语音输入保留系统识别，即使本机曾选用插件识别也按系统通道执行。非 AI 产物通过构建别名选择无对话状态的入口订阅和空宿主 AI 配置，不包含 `features/aiChat/` 或 `services/aiChat/` 模块；`ai-isolation.guard.test.mjs` 对真实入口产物检查这两个完整目录。
 
 `services/ai/` 提供不依赖页面挂载的 MobileAiService。明确消费者通过 `createMobileAiService` 创建实例，或调用惰性的 `getMobileAiService`（动态 import，不进首屏包）；服务本身不注册业务工具或功能入口，消费者是插件宿主、语音输入整理与 AI 对话。惰性单例固定 manual 权限（只读不问，写入与执行每次确认），带审批 / 提问回调（挂起到页面经 `interactions.*` 作答或运行结束），仅 `interactionMode: "host"` 的运行注入对话系统提示。公共契约、接口用法与默认行为见 [AI 公共核心](/packages/ai/README.md)。
 
@@ -358,8 +358,21 @@ AppShell 按资料库作用域装配插件，页面和设置复用 router 的身
 Tau 注册为 Markdown 的打开方式，微信等应用「用其他应用打开」`.md` 时可选 Tau；文件进入只读预览页 `markdownImport`（`features/markdownImport/`），由用户选择存为卡片、存为文章或加入项目（项目根目录文档），导入后 `replace` 到对应编辑页。
 
 - **注册**：iOS 在 `src-tauri/Info.ios.plist` 声明 `CFBundleDocumentTypes` 与 `net.daringfireball.markdown` 导入类型（构建时 Tauri 合并进 gen 的 Info.plist），`LSSupportsOpeningDocumentsInPlace=false`，系统先复制进 `Documents/Inbox`。Android 在 `gen/android/.../AndroidManifest.xml` 给 MainActivity 加 `ACTION_VIEW` 过滤器；微信传来的 `content://` 无扩展名、MIME 常为 `application/octet-stream`，故放宽到 markdown / text/plain / octet-stream，再按文件名判定。`gen/` 整体被忽略，该清单与 `MainActivity.kt` 均以 `git add -f` 入库。
-- **交付**：原生只负责把文件落到本机路径并派发窗口事件 `tau:incoming-file`。iOS 经 `RunEvent::Opened` 记录路径（`incoming_file.rs`）；Android 由 MainActivity 复制进 `cacheDir/incoming`（首次创建与 `onNewIntent` 时接收），Rust 经 JNI `takeIncomingFile` 取路径。前端 `IncomingFileHost`（AppShell 挂载）在挂载时与收到事件时调用 `incoming_file_take`：只接受 md/markdown/mdown/mkd/mkdn 扩展名、≤5 MB、UTF-8；读取后删除源文件，同一文件只交付一次。冷启动时事件早于页面加载而丢失，由挂载时主动取兜底。
+- **交付**：Android `ACTION_VIEW` 保留 `incoming_file.rs` 的单篇 Markdown 管线；`ACTION_SEND` / `ACTION_SEND_MULTIPLE` 在后台逐项检查外部 `content://` 来源并有界复制，拒绝读取 Tau 自身 Provider。iOS 的文件打开及 `tau://share` 由 `incoming_share.rs` 统一接收。分享清单使用批次内相对路径；单篇 md/markdown/mdown/mkd/mkdn 在 UTF-8、≤5 MB 且无额外正文/URL 时交给既有预览，其余作为普通附件处理。`IncomingShareHost` 在资料库 ready 后读取持久清单，位于切库时重挂的插件 Provider 外。当前面板退出或 Markdown 导入页结束并确认批次后才继续消费；冷启动和返回前台都会检查持久清单。Markdown 导入页按分享批次区分实例，避免与既有外部打开入口互相覆盖。
+
 - **解析与落库**：标题取文件名（不含扩展名），忽略 YAML 头。已有版本化 Markdown 解析器返回正文及契约，未知插件的无损载荷保留原版本；查询按文件内容与插件快照区分，加载或解析失败时不能提交。预览使用只读节点文档按契约选择渲染器。卡片、文章和项目复用原创建事务保存正文及契约。外部单文件无法携带相对路径资源，本机相对图片不导入，远程地址原样保留。
+
+## 系统分享收集
+
+外部文字、HTTP(S) 链接、最多 9 张图片或 5 个文件进入「保存到 Tau」面板。链接只离线提取标题与地址，不抓取网页；单文件超过 50 MB 时保留超限提示，其余合法项可继续保存。附件读取失败与数量截断均有独立提示。去向按内容类型提供卡片、日记、待办和文章，保存后打开对应内容；文章正文与标签使用同一创建事务，日期型待办截止取当地零点。
+
+`incoming_share_take` 领取尚未确认的批次；原生串行处理领取与确认，重复领取会重投同一批次及已提交附件缓存。消费者卸载通过 `incoming_share_release` 使领取标识失效；迟到请求不能重新领取，旧标识不能确认新领取。只有保存成功或用户取消后调用 `incoming_share_acknowledge` 才清理源目录，未确认目录在正常退出后同样保留。取件结果区分批次、已跳过的坏清单和空队列；坏清单不会阻断后续合法内容，传输错误停止消费并等待重试。
+
+`incoming_share_commit_attachment` 按附件合并并发提交并缓存成功地址，失败可重试。附件上传与识图持有批次租约，确认清理等待读取结束后才删除目录。iOS 主应用与扩展共用批次内 `.lease` 文件锁；启动、接收及扩展再次接收时清理超过一小时且无读取租约的目录，排队本身不豁免过期。预览与识图解码前检查像素和内存预算。
+
+iOS Share Extension 源码位于 `src-tauri/ios-share-extension/`，使用 App Group 暂存，需单独配置 target、App Group 与签名后启用；主应用签名配置不由收集功能自动变更。扩展仅通过 `NSExtensionContext.open` 请求打开 Tau，系统拒绝时保留批次并提示用户在一小时内打开 Tau，主应用在冷启动及回到前台时恢复清单。文档打开关闭原地编辑，由系统交付 `Documents/Inbox` 副本；接收端只从 Inbox 有界复制到私有暂存并清理该副本，不从字符串路径重建 security scope。扩展不通过 responder 链访问 `UIApplication`。
+
+满血版 AI 转交保留全部选中的合法图片；消息被本地会话接纳后才清理内存交接槽，未配置模型或首次发送失败时保留并可重试。
 
 ## 应用内更新（Android）
 
@@ -369,7 +382,7 @@ Tau 注册为 Markdown 的打开方式，微信等应用「用其他应用打开
 - **原生命令**（`src-tauri/src/app_update.rs`）：`app_update_check` 读清单并与 `package_info().version` 比较；`app_update_download` 经 `Channel` 回传进度，下载到 `app_cache_dir()/app-update/`，边下边算 SHA-256，大小或摘要不符即删除，同摘要的已下载文件直接复用，同时只允许一个下载；`app_update_install` 只接受版本号、自行拼出缓存路径，经 JNI 调 `MainActivity.installAppUpdate` → `AppUpdateInstaller` 用 FileProvider 交给系统安装器。下载地址只由固定发布源与校验过的文件名拼出，前端不传 URL 或路径。
 - **安装授权**：清单声明 `REQUEST_INSTALL_PACKAGES`；未获「安装未知应用」授权时打开系统授权页并返回 `permission-required`，用户返回后再点「安装」。覆盖安装要求证书不变，发布脚本以线上清单的 `certSha256` 对账，证书不同拒绝发布。
 - **前端状态**：`useAppUpdate`（zustand，模块级）保存检查结果、阶段、进度与 `checkedAt`，离开关于页下载继续。「我的」页的「关于与更新」行（`AboutUpdateItem`）、关于页与更新内容页挂载时调 `useAutoUpdateCheck`：没检查过或距上次成功检查超过 6 小时才发起，检查/下载中或已下载待安装时不打断。有新版本时「关于与更新」行尾显示红点与版本号。错误码 `APP_UPDATE_*` 映射为中文提示。
-- **JNI 方法保留**：Rust 经 JNI 按名字调用的 Kotlin 方法（`takeIncomingFile`、`installAppUpdate`）在 Kotlin 侧没有调用方，release 构建的 R8 会删掉，调用时 `NoSuchMethodError` 闪退。这类方法一律登记在 `gen/android/app/proguard-jni.pro`（`git add -f` 入库，build.gradle 收集 app 下所有 `*.pro`）；`publish:mobile` 构建后用 dexdump 对照该文件，缺失即拒绝发布。Rust 侧 JNI 调用失败时清掉待处理的 Java 异常，只让该命令报错。
+- **JNI 方法保留**：Rust 经 JNI 按名字调用的 Kotlin 方法（`takeIncomingFile`、`takeIncomingShare`、`installAppUpdate`）在 Kotlin 侧没有调用方，release 构建的 R8 会删掉，调用时 `NoSuchMethodError` 闪退。这类方法一律登记在 `gen/android/app/proguard-jni.pro`（`git add -f` 入库，build.gradle 收集 app 下所有 `*.pro`）；`publish:mobile` 构建后用 dexdump 对照该文件，缺失即拒绝发布。Rust 侧 JNI 调用失败时清掉待处理的 Java 异常，只让该命令报错。
 - **边界**：不做后台静默检查与静默安装；以后进应用商店的渠道包须关闭应用内安装。
 
 ## 正文字体
