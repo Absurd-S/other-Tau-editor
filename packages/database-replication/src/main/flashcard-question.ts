@@ -3,7 +3,12 @@ import {
   inlineDocumentReferences,
 } from "@tau/collaboration/replication";
 import { flashcardSourceReferences } from "@tau/db-schema/schema/main/50_learning.replication.ts";
-import { readObject, type ReplicaValueCodec, type SqlValue } from "@tau/db-schema/replication";
+import {
+  normalizeJsonSql,
+  readObject,
+  type ReplicaValueCodec,
+  type SqlValue,
+} from "@tau/db-schema/replication";
 
 const base = inlineDocumentFieldsReplicaCodec(7, [
   [1, 2],
@@ -27,6 +32,8 @@ export const flashcardQuestionCodec: ReplicaValueCodec = {
   },
   normalizeSql(values) {
     richReferences(values);
-    return base.normalizeSql?.(values) ?? values;
+    return (base.normalizeSql?.(values) ?? values).map((value, index) =>
+      index === 5 ? normalizeJsonSql(value) : value
+    );
   },
 };

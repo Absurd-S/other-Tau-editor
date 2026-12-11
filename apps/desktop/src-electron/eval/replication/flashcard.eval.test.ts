@@ -72,6 +72,7 @@ async function open(
     fullProfile?: boolean;
     fullReplay?: boolean;
     driver?: SharedReplicaDriver;
+    initialize?(database: Database.Database): void;
   } = {}
 ) {
   const driver = options.driver ?? new ReplicaDriver({}, options.filename);
@@ -80,6 +81,7 @@ async function open(
     else ensureMainSchema(driver.db);
   } else driver.db.exec(schema);
   if (seed) driver.db.exec(seed);
+  options.initialize?.(driver.db);
   const policies = options.fullProfile
     ? auditMainReplicationCatalog(readReplicationCatalog(driver.db)).policies
     : flashcardPolicies(driver.db);
@@ -121,6 +123,41 @@ const current = (store: ReplicaStore) => {
     .get() as { id: number; deck_id: number };
   return { managed, card };
 };
+
+it.each(["Node", "WASM"])(
+  "%s 旧题目答案的 JSON 键序不影响基线核验，实际答案变化仍须进入复制事务",
+  async backend => {
+    const runtime = backend === "WASM" ? await WasmReplicaRuntime.create() : undefined;
+    const material = await question("legacy-answer");
+    const data = { explanation: "reason", answer: "original" };
+    // 真实旧库的答案键序曾使首次基线被误判为未捕获写入。
+    const left = await open("legacy-json", undefined, undefined, {
+      driver: runtime?.open(),
+      initialize(db) {
+        const deck = FlashcardTable.createDeck(db, { name: "legacy" });
+        FlashcardTable.createFlashcard(db, {
+          deckId: deck.id,
+          type: "qa",
+          ...material,
+          data,
+        });
+      },
+    });
+    left.reconcile();
+    const right = await open("receiver-json", left.checkpoint(), undefined, {
+      driver: runtime?.open(),
+    });
+    right.reconcile();
+    for (const store of [left, right])
+      expect(
+        JSON.parse(store.driver.db.prepare("SELECT data FROM flashcards").pluck().get() as string)
+      ).toEqual(data);
+    left.driver.db
+      .prepare("UPDATE flashcards SET data=json_set(data,'$.answer','uncaptured')")
+      .run();
+    expect(() => left.reconcile()).toThrow("检测到未进入复制事务的写入");
+  }
+);
 
 it.each(["Node", "WASM"])(
   "%s 两端离线复习全部计入排期和统计，暂停与另一端评分并发后保持暂停且重放顺序不影响结果",
