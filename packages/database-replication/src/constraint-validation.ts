@@ -4,9 +4,54 @@ import { randomUUID } from "./crypto";
 import type { ReplicaRowAddress } from "./codec-admissions";
 import type { SqlValue } from "@tau/db-schema/replication";
 
+export function createReplicaConstraintScope(profile: ReplicationProfile) {
+  const dependents = new Map<string, Set<string>>();
+  const depends = (owner: string, target: string) => {
+    const owners = dependents.get(target) ?? new Set<string>();
+    owners.add(owner);
+    dependents.set(target, owners);
+  };
+  for (const table of profile.tables) {
+    for (const key of table.foreignKeys) depends(table.name, key.targetTable);
+    for (const field of table.fields) {
+      const reference = field.reference;
+      if (reference && reference.required !== false)
+        for (const target of reference.variants
+          ? Object.values(reference.variants)
+          : [reference.table])
+          if (target !== null) depends(table.name, target);
+      for (const reference of field.jsonReferences ?? []) {
+        if (reference.required !== false)
+          for (const target of reference.variants
+            ? Object.values(reference.variants)
+            : [reference.targetTable])
+            if (target !== null) depends(table.name, target);
+        if (reference.relation) depends(table.name, reference.relation.table);
+      }
+    }
+  }
+  return (changes: readonly ReplicaRowAddress[]) => {
+    const rows = new Map<string, (readonly SqlValue[])[]>();
+    for (const change of changes) {
+      const keys = rows.get(change.table) ?? [];
+      keys.push(change.key);
+      rows.set(change.table, keys);
+    }
+    const changed = new Set(rows.keys());
+    // 约束只读取直接目标；实际改写的依赖行已经进入 changed。
+    const affected = new Set(changed);
+    for (const target of changed)
+      for (const owner of dependents.get(target) ?? []) {
+        affected.add(owner);
+        rows.delete(owner);
+      }
+    return { tables: affected, rows };
+  };
+}
+
 /** 私有候选副本的已验证状态；事务回滚也必须撤销可复用证明。 */
 export class ConstraintValidation {
-  readonly #dependents = new Map<string, Set<string>>();
+  readonly #scope: ReturnType<typeof createReplicaConstraintScope>;
   #stamp: string | undefined;
   #token: string | undefined;
   #scopable = false;
@@ -19,30 +64,7 @@ export class ConstraintValidation {
       "CREATE TEMP TABLE IF NOT EXISTS tau_replica_constraint_validation(id INTEGER PRIMARY KEY CHECK(id=1),token TEXT NOT NULL)"
     );
     this.#schema = this.schema();
-    const depends = (owner: string, target: string) => {
-      const owners = this.#dependents.get(target) ?? new Set<string>();
-      owners.add(owner);
-      this.#dependents.set(target, owners);
-    };
-    for (const table of profile.tables) {
-      for (const key of table.foreignKeys) depends(table.name, key.targetTable);
-      for (const field of table.fields) {
-        const reference = field.reference;
-        if (reference && reference.required !== false)
-          for (const target of reference.variants
-            ? Object.values(reference.variants)
-            : [reference.table])
-            if (target !== null) depends(table.name, target);
-        for (const reference of field.jsonReferences ?? []) {
-          if (reference.required !== false)
-            for (const target of reference.variants
-              ? Object.values(reference.variants)
-              : [reference.targetTable])
-              if (target !== null) depends(table.name, target);
-          if (reference.relation) depends(table.name, reference.relation.table);
-        }
-      }
-    }
+    this.#scope = createReplicaConstraintScope(profile);
   }
   private stamp() {
     return `${this.driver.stamp()}:${String(this.driver.db.pragma("temp.schema_version", { simple: true }))}`;
@@ -64,21 +86,7 @@ export class ConstraintValidation {
   }
   scope(changes: readonly ReplicaRowAddress[]) {
     if (!this.#scopable || !this.current()) return;
-    const rows = new Map<string, (readonly SqlValue[])[]>();
-    for (const change of changes) {
-      const keys = rows.get(change.table) ?? [];
-      keys.push(change.key);
-      rows.set(change.table, keys);
-    }
-    const changed = new Set(rows.keys());
-    // 约束只读取直接目标；实际改写的依赖行已经进入 changed。
-    const affected = new Set(changed);
-    for (const target of changed)
-      for (const owner of this.#dependents.get(target) ?? []) {
-        affected.add(owner);
-        rows.delete(owner);
-      }
-    return { tables: affected, rows };
+    return this.#scope(changes);
   }
   prepare(): () => void {
     const token = randomUUID(),

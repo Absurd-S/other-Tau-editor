@@ -11,6 +11,7 @@ import { ReplicaConstraintPlanner } from "@tau/database-replication/constraint-p
 import { createFactMirror } from "@tau/database-replication/fact-mirror";
 import { readBindings } from "@tau/database-replication/physical";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import type { ReplicaDriver as SharedDriver } from "@tau/database-replication/driver";
 
@@ -18,8 +19,9 @@ const owned: (() => void)[] = [];
 afterEach(() => {
   for (const close of owned.splice(0).reverse()) close();
 });
-async function fixture() {
-  const driver = new ReplicaDriver();
+async function fixture(engine: "node" | "wasm" = "node") {
+  const driver =
+    engine === "wasm" ? (await WasmReplicaRuntime.create()).open() : new ReplicaDriver();
   driver.db.exec(`
     CREATE TABLE parents(id INTEGER PRIMARY KEY AUTOINCREMENT,code TEXT NOT NULL UNIQUE);
     CREATE TABLE children(id INTEGER PRIMARY KEY AUTOINCREMENT,parent_id INTEGER REFERENCES parents(id));
@@ -90,7 +92,7 @@ async function fixture() {
       },
     };
   };
-  return { mirror, rows, planner, edit, field };
+  return { store, mirror, rows, planner, edit, field };
 }
 const physical = (mirror: SharedDriver) =>
   mirror.db
@@ -98,6 +100,68 @@ const physical = (mirror: SharedDriver) =>
       "SELECT 'parent' AS kind,id,code AS value FROM parents UNION ALL SELECT 'child',id,parent_id FROM children UNION ALL SELECT 'independent',id,value FROM independent ORDER BY kind,id"
     )
     .all();
+
+for (const engine of ["node", "wasm"] as const) {
+  it.each([
+    {
+      reason: "未改写的JSON引用",
+      sql: "DELETE FROM parents WHERE id=2",
+      error: "JSON 复制引用目标不存在",
+    },
+    {
+      reason: "未改写的JSON归属",
+      sql: "DELETE FROM holds WHERE id=1",
+      error: "JSON 复制引用不属于当前拥有者",
+    },
+    {
+      reason: "未改写的非主键引用",
+      sql: "UPDATE parents SET code='renamed' WHERE id=1",
+      error: "复制引用目标不存在",
+    },
+    {
+      reason: "临时同名表改变的引用读取",
+      sql: "CREATE TEMP TABLE parents(id INTEGER PRIMARY KEY,code TEXT);UPDATE independent SET value='rejected' WHERE id=1",
+      error: "JSON 复制引用目标不存在",
+    },
+  ])(`${engine}捕获仍核验$reason，失败事务及事件回滚后允许继续写入`, async ({ sql, error }) => {
+    const { store } = await fixture(engine);
+    store.reconcile();
+    const current = () => ({
+      rows: physical(store.driver),
+      holds: store.driver.db.prepare("SELECT * FROM holds ORDER BY id").all(),
+      frames: store.frames(),
+    });
+    const before = current();
+    expect(() => store.write(db => db.exec(sql))).toThrow(error);
+    expect(current()).toEqual(before);
+    store.write(db => db.exec("UPDATE independent SET value='continued' WHERE id=1"));
+    expect(store.driver.db.prepare("SELECT value FROM independent").pluck().get()).toBe(
+      "continued"
+    );
+  });
+
+  it(`${engine}间接触发器删除归属关系时回滚整个捕获事务`, async () => {
+    const { store } = await fixture(engine);
+    store.driver.db.exec(
+      "CREATE TEMP TRIGGER remove_hold AFTER UPDATE ON main.independent BEGIN DELETE FROM holds WHERE id=1;END"
+    );
+    store.reconcile();
+    const before = { rows: physical(store.driver), frames: store.frames() };
+    expect(() =>
+      store.write(db => db.exec("UPDATE independent SET value='rejected' WHERE id=1"))
+    ).toThrow("JSON 复制引用不属于当前拥有者");
+    expect({ rows: physical(store.driver), frames: store.frames() }).toEqual(before);
+    expect(store.driver.db.prepare("SELECT owner_id,target_id FROM holds").get()).toEqual({
+      owner_id: 1n,
+      target_id: 2n,
+    });
+    store.driver.db.exec("DROP TRIGGER remove_hold");
+    store.write(db => db.exec("UPDATE independent SET value='continued' WHERE id=1"));
+    expect(store.driver.db.prepare("SELECT value FROM independent").pluck().get()).toBe(
+      "continued"
+    );
+  });
+}
 
 it.each([1, 2])("只改父表删除%d时仍检查未改写的SQL或JSON引用，失败后可继续接纳", async id => {
   const { mirror, rows, planner, edit, field } = await fixture();

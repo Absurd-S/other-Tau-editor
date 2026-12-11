@@ -98,6 +98,7 @@ import {
 } from "./large-field";
 import { findLocalAdoption, stageLocalOriginals, type LocalAdoption } from "./local-adoption";
 import { LocalRows } from "./local-rows";
+import { createReplicaConstraintScope } from "./constraint-validation";
 import {
   assertMaterializedScope,
   assertStoredReplicaFacts,
@@ -332,6 +333,8 @@ export class ReplicaStore {
   readonly #admissions: CodecRowAdmissions;
   readonly #readAdmission: import("./codec-admissions").ReplicaAdmissionRead | undefined;
   readonly #localScope: ReplicaLocalScope;
+  readonly #constraintScope: ReturnType<typeof createReplicaConstraintScope>;
+  readonly #temporaryFactShadows: Database.Statement;
   readonly #projections: ReplicaProjections;
   readonly #localObservationTables: ReadonlySet<string>;
   readonly #cascades: ReplicaCascades;
@@ -423,6 +426,10 @@ export class ReplicaStore {
     );
     this.#materializedProfile = this.stateOrNull()?.profile_hash ?? profile.hash;
     this.#localScope = options.localScope ?? {};
+    this.#constraintScope = createReplicaConstraintScope(profile);
+    this.#temporaryFactShadows = driver.db.prepare(
+      `SELECT 1 FROM temp.sqlite_schema WHERE type IN ('table','view') AND name COLLATE NOCASE IN (${profile.tables.map(() => "?").join(",")}) LIMIT 1`
+    );
     this.#readAdmission = options.readAdmission && (input => options.readAdmission!(this, input));
     this.#admissions = new CodecRowAdmissions(
       driver.db,
@@ -1445,6 +1452,7 @@ export class ReplicaStore {
         }
       | undefined;
     const schema = this.driver.db.pragma("schema_version", { simple: true });
+    const captureTables = this.profile.tables.map(table => table.name);
     const transaction = this.driver.db.transaction(() => {
       if (this.#verifiedFactsStamp !== this.driver.stamp())
         throw new Error("写入开始前数据库发生未核验变化，保留数据并重试");
@@ -1468,7 +1476,7 @@ export class ReplicaStore {
       this.#depth++;
       const previousMode = this.driver.mode;
       this.driver.mode = 0;
-      this.driver.start(this.profile.tables.map(table => table.name));
+      this.driver.start(captureTables);
       try {
         const value = body(this.driver.db);
         if (value && typeof value === "object" && typeof Reflect.get(value, "then") === "function")
@@ -1477,8 +1485,12 @@ export class ReplicaStore {
           throw new Error("复制事务不能执行结构迁移");
         const bytes = this.driver.take();
         const changes = this.driver.inspect(bytes);
-        if (changes.length && !this.#projections.preservesFacts(changes))
-          validateImplicitReferences(this.driver.db, this.profile);
+        if (changes.length && !this.#projections.preservesFacts(changes)) {
+          const scope = this.#temporaryFactShadows.get(...captureTables)
+            ? undefined
+            : this.#constraintScope(codecAdmissionChanges(this.profile, changes));
+          validateImplicitReferences(this.driver.db, this.profile, scope?.tables, scope?.rows);
+        }
         this.#chunkedBlobs.validate(changes, true);
         if (changes.length) {
           const captured = normalizeCapture(
