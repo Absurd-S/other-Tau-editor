@@ -9,10 +9,12 @@ import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
 import type { MobileCaptureScope, ReplicaInvoke } from "../../src/services/replica-capture";
 import type { WorkerReplicaOptions } from "../../src/services/replica-worker/protocol";
 import { settleLibraryRequests } from "../../src/services/ipc-requests";
+import type { ReplicaResourceDownloadMode } from "@tau/database-replication/schedule";
 
 let host: MobileReplicaHost | undefined;
 let registrations: ReplicaRegistrations | undefined;
 let generation = "";
+let downloadMode: ReplicaResourceDownloadMode | undefined;
 let ordinaryRegistrationRestored = false;
 let ordinaryRegistrationEnrolled = false;
 let contentPreparation:
@@ -116,8 +118,15 @@ const transport: ReplicaInvoke = async <T>(
       throw error;
     }
     if (exiting && result !== null) crash = undefined;
-    if (request.action === "readChunk") nativeChunkReads++;
-    if (request.action === "readChunk" && barrier) {
+    if (
+      request.action === "readChunk" ||
+      (request.action === "readSyncInput" &&
+        result &&
+        typeof result === "object" &&
+        typeof Reflect.get(result, "chunk") === "string")
+    )
+      nativeChunkReads++;
+    if ((request.action === "readChunk" || request.action === "readSyncInput") && barrier) {
       const blocked = barrier;
       barrier = undefined;
       blocked.reached();
@@ -371,7 +380,9 @@ const resourceBrowser = {
     relayToken: string;
     schemaRevision?: number;
     ordinaryRegistration?: boolean;
+    resourceDownloadMode?: ReplicaResourceDownloadMode;
   }) {
+    downloadMode = input.resourceDownloadMode;
     const registration: MobileReplicaRegistration = {
       scope: input.scope,
       options: input.options,
@@ -458,6 +469,11 @@ const resourceBrowser = {
       ordinaryRegistrationRestored = true;
     } else host = new MobileReplicaHost(registration, check, transport);
     await host.resume();
+    if (downloadMode)
+      await host.writeSyncConfiguration({
+        ...(await host.readSyncConfiguration()),
+        resourceDownloadMode: downloadMode,
+      });
   },
   setMode(value: typeof mode) {
     mode = value;
@@ -469,6 +485,7 @@ const resourceBrowser = {
     if (!host) throw new Error("resource host absent");
     try {
       await host.resume();
+      await host.syncNow();
       return { status: host.status };
     } catch (error) {
       return { status: host.status, error: error instanceof Error ? error.message : String(error) };
@@ -476,6 +493,11 @@ const resourceBrowser = {
   },
   status() {
     return host?.status;
+  },
+  async resolve(reference: string) {
+    if (!host) throw new Error("resource host absent");
+    await host.resume();
+    return host.resolveResource(reference);
   },
   async pause() {
     await host?.pause();

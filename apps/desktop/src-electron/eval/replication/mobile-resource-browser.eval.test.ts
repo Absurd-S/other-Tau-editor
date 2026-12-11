@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { nativeLogicalRows } from "./table-reference-fixture";
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
 import Database from "better-sqlite3";
@@ -50,6 +51,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
   async () => {
     const resourceGc = process.env.TAU_RESOURCE_GC_WORKER === "1";
     const historyGc = process.env.TAU_HISTORY_GC_WORKER === "1";
+    const resourceDownloadMode = resourceGc || historyGc ? undefined : ("idle-prefetch" as const);
     const fullLibrary = resourceGc || historyGc || process.env.TAU_MOBILE_FULL_LIBRARY === "1";
     const schemaRevision = fullLibrary ? SCHEMA_REVISION : 1;
     const originals =
@@ -216,6 +218,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         },
       ],
       server: {
+        hmr: false,
         host: "127.0.0.1",
         port: 0,
         proxy: { "/objects": relay.url, "/changes": relay.url },
@@ -429,9 +432,10 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         join(directory, "desktop-files"),
         provider
       );
-      sync = new AutomaticReplicaSync(desktop, provider, schemaRevision, 60000, check =>
-        sourceFiles.sync(check)
+      sync = new AutomaticReplicaSync(desktop, provider, schemaRevision, 60000, (check, context) =>
+        sourceFiles.sync(check, undefined, context)
       );
+      if (resourceDownloadMode) sync.configure({ ...sync.configuration, resourceDownloadMode });
       await sync.start();
       const page = await startBrowser();
       await page.evaluate(input => window.resourceBrowser.open(input), {
@@ -440,6 +444,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         relayToken: relay.token,
         schemaRevision,
         ordinaryRegistration: fullLibrary,
+        resourceDownloadMode,
       });
       if (historySeed) {
         await sync.stop();
@@ -608,12 +613,18 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       await sync.flush();
       await page.evaluate(() => window.resourceBrowser.setMode("missing"));
       const absent = await page.evaluate(() => window.resourceBrowser.flush());
-      expect(absent.status?.resources?.pending).toBeGreaterThan(0);
+      expect(absent.error).toContain("REPLICA_RESOURCES_INVALID:");
+      expect(
+        (await page.evaluate(() => window.resourceBrowser.diagnostics())).missingParts
+      ).toBeGreaterThan(0);
       await page.evaluate(() => window.resourceBrowser.setMode("corrupt"));
       let damaged = false;
       for (let pass = 0; pass < 6; pass++) {
         const result = await page.evaluate(() => window.resourceBrowser.flush());
-        damaged ||= Boolean(result.status?.resources?.failed.length);
+        if (result.error) {
+          expect(result.error).toContain("REPLICA_RESOURCES_INVALID:");
+          damaged = true;
+        }
       }
       expect(damaged).toBe(true);
       const lateInput = join(directory, "inputs", "same-path.bin");
@@ -650,10 +661,13 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       });
       await sync.flush();
       const settle = async () => {
+        const progress = [];
         for (let pass = 0; pass < 8; pass++) {
-          await page.evaluate(() => window.resourceBrowser.flush());
+          const result = await page.evaluate(() => window.resourceBrowser.flush());
+          expect(result.error).toBeUndefined();
           await sync?.flush();
           const status = await page.evaluate(() => window.resourceBrowser.status());
+          progress.push({ mobile: status, desktop: sync?.status });
           if (
             status?.resources?.pending === 0 &&
             sync?.status.resources?.pending === 0 &&
@@ -662,8 +676,17 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
           )
             return;
         }
-        throw new Error("resource host did not settle");
+        throw new Error(`resource host did not settle: ${JSON.stringify(progress)}`);
       };
+      await settle();
+      for (const record of records) {
+        const resolved = await page.evaluate(
+          reference => window.resourceBrowser.resolve(reference),
+          record.reference
+        );
+        if (!resolved) throw new Error("foreground native resource unavailable");
+        expect(hash(readFileSync(resolved))).toBe(record.hash);
+      }
       await settle();
       const idleBefore = await page.evaluate(() => window.resourceBrowser.diagnostics());
       for (let pageIndex = 0; pageIndex < 7; pageIndex++)
@@ -691,12 +714,9 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         reference => window.resourceBrowser.armCrash("installChunk", reference),
         target.reference
       );
-      let exited = false;
-      for (let pass = 0; pass < 7 && !exited; pass++) {
-        const result = await page.evaluate(() => window.resourceBrowser.flush());
-        exited = Boolean(result.error);
-      }
-      expect(exited).toBe(true);
+      await expect(
+        page.evaluate(reference => window.resourceBrowser.resolve(reference), target.reference)
+      ).rejects.toThrow(/native resource peer (exited 96|unavailable)/);
       await expect(port.close()).rejects.toThrow("exited 96");
       port = openNative();
       await page.evaluate(() => window.resourceBrowser.pause());
@@ -715,12 +735,9 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         reference => window.resourceBrowser.armCrash("resolve", reference),
         target.reference
       );
-      let receiptFailure: string | undefined;
-      for (let pass = 0; pass < 7 && !receiptFailure; pass++) {
-        const result = await page.evaluate(() => window.resourceBrowser.flush());
-        receiptFailure = result.error;
-      }
-      expect(receiptFailure).toMatch(/native resource peer (exited 96|unavailable)/);
+      await expect(
+        page.evaluate(reference => window.resourceBrowser.resolve(reference), target.reference)
+      ).rejects.toThrow(/native resource peer (exited 96|unavailable)/);
       await expect(port.close()).rejects.toThrow("exited 96");
       port = openNative();
       await page.evaluate(() => window.resourceBrowser.pause());
@@ -731,6 +748,20 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       ).toBe(join(resourceDirectory, "blobs", `${id}.bin`));
       await settle();
       await page.evaluate(() => window.resourceBrowser.pause());
+      const barrierInput = join(directory, "inputs", "cancelled-upload.bin");
+      const barrierBytes = Buffer.from("native upload cancellation keeps its confirmed input");
+      writeFileSync(barrierInput, barrierBytes);
+      const barrierReference = await port.request<string>({
+        action: "importResource",
+        path: barrierInput,
+        scope: resourceScope,
+      });
+      records.push({
+        reference: barrierReference,
+        hash: hash(barrierBytes),
+        bytes: barrierBytes.length,
+        origin: "mobile",
+      });
       await page.evaluate(() => window.resourceBrowser.armBarrier());
       const blocked = page.evaluate(() => window.resourceBrowser.flush());
       await page.evaluate(() => window.resourceBrowser.waitBarrier());
@@ -752,14 +783,8 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         await full.receive(frame);
       }
       full.reconcile();
-      const logical = (connection: Database.Database) =>
-        connection
-          .prepare(
-            "SELECT row_key,COALESCE(materialized,baseline) value FROM replica_rows ORDER BY row_key"
-          )
-          .all();
-      expect(logical(db)).toEqual(logical(desktop.driver.db));
-      expect(logical(db)).toEqual(logical(full.driver.db));
+      expect(nativeLogicalRows(db, desktop, policies)).toEqual(desktop.logicalRows());
+      expect(nativeLogicalRows(db, full, policies)).toEqual(full.logicalRows());
       expect(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
       expect(db.prepare("SELECT count(*) FROM resource_local_files").pluck().get()).toBe(
         records.length
