@@ -592,13 +592,9 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
     if (receivedDisplay?.type !== "custom") throw new Error("接收附件展示记录不可用");
     const reference = (receivedDisplay.data as { content: { file: string }[] }).content[0].file;
     expect(reference).toBe(displayRecord.assets["data.content.0.file"]);
-    const targetFiles = new ReplicaResourceFiles(
-      { driver: { db: target }, write: body => target.transaction(() => body(target))() },
-      join(targetDirectory, "resources")
-    );
     await vi.waitFor(
       async () => {
-        const path = await targetFiles.resolve(reference);
+        const path = await receiver.resolveResource("target.db", reference);
         if (!path) throw new Error("接收附件原字节未就绪");
         expect(readFileSync(path)).toEqual(attachmentBytes);
       },
@@ -698,7 +694,7 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
             Object.fromEntries(rows.map(row => [row.id, JSON.parse(row.material)]))
           );
           const read = async (reference: string) => {
-            const file = await targetFiles.resolve(reference);
+            const file = await receiver.resolveResource("target.db", reference);
             return file ? readFileSync(file) : undefined;
           };
           const record = Object.values(log).find(record => record.nativeId === lastId);
