@@ -569,6 +569,7 @@ it("数据库上传后资源部分失败仍保留数据库结果，并展开失�
     return { ok: false, failedCount: 2, message: "部分资源同步失败" };
   });
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => expect(button("同步到云端").disabled).toBe(false));
   await act(async () => button("同步到云端").click());
   await vi.waitFor(() => expect(button("同步到云端").disabled).toBe(false));
@@ -749,6 +750,7 @@ it.each([1, 2])("本机版本为 %s 且云端为 V1 时，确认后仍能拉取�
   }));
   vi.mocked(getRemoteDatabaseVersion).mockResolvedValue({ version: 1 });
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => expect(button(syncTranslator.t("action.pull"))?.disabled).toBe(false));
   await act(async () => button(syncTranslator.t("action.pull")).click());
   expect(download).not.toHaveBeenCalled();
