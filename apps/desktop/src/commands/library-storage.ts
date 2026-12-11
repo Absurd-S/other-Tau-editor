@@ -5,9 +5,18 @@ import { currentCommandScope } from "@/services/command-context";
 import type { LibraryFileScope } from "./contracts/library-storage";
 import type { ReplicaLibraryPairingRequest } from "@tau/database-replication/main/library-pairing";
 import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
+import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
 
 export const readReplicaDiagnostics = (scope: LibraryFileScope = { ...currentCommandScope() }) =>
   withModule("setting", () => libraryStorageCommands.replicaDiagnostics.call(scope));
+export const readReplicaSchedule = (scope: LibraryFileScope = { ...currentCommandScope() }) =>
+  withModule("setting", () => libraryStorageCommands.replicaSchedule.call(scope));
+export const writeReplicaSchedule = (
+  value: ReplicaSyncConfiguration,
+  scope: LibraryFileScope = { ...currentCommandScope() }
+) => withModule("setting", () => libraryStorageCommands.replicaConfigure.call(value, scope));
+export const syncReplicaNow = (scope: LibraryFileScope = { ...currentCommandScope() }) =>
+  withModule("setting", () => libraryStorageCommands.replicaSyncNow.call(scope));
 export const readReplicaControl = (scope: LibraryFileScope = { ...currentCommandScope() }) =>
   withModule("setting", () => libraryStorageCommands.replicaStatus.call(scope));
 export const setReplicaControl = (

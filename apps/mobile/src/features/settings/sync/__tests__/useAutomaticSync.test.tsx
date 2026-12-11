@@ -6,12 +6,27 @@ import type {
   MainReplicaControlStatus,
 } from "@tau/database-replication/main/registration";
 import { useAutomaticSync } from "../useAutomaticSync";
+import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
 import { setActiveDatabase } from "../../../../services/database-runtime";
 
-const boundary = vi.hoisted(() => ({ read: vi.fn(), set: vi.fn() }));
+const boundary = vi.hoisted(() => ({
+  read: vi.fn(),
+  set: vi.fn(),
+  readSchedule: vi.fn().mockResolvedValue({
+    autoSyncEnabled: true,
+    pollIntervalMs: 300_000,
+    syncOnForeground: true,
+    resourceDownloadMode: "on-demand",
+  }),
+  writeSchedule: vi.fn(),
+  syncNow: vi.fn(),
+}));
 vi.mock("../../../../services/replica-control", () => ({
   readMobileReplicaControl: boundary.read,
   setMobileReplicaControl: boundary.set,
+  readMobileReplicaSyncConfiguration: boundary.readSchedule,
+  writeMobileReplicaSyncConfiguration: boundary.writeSchedule,
+  syncMobileReplicaNow: boundary.syncNow,
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: async (command: string, input: { name: string }) => {
@@ -99,3 +114,59 @@ it.each([undefined, "history"] as const)(
     }
   }
 );
+
+it("配置读取失败时仍可读取登记，但不能用默认值覆盖已关闭的自动同步", async () => {
+  const status: MainReplicaControlStatus = {
+    registration: { enabled: true, phase: "active", intentId: "intent", providerId: "provider" },
+    runtime: { phase: "idle" },
+  };
+  const failure = new Error("schedule unavailable");
+  const saved = {
+    autoSyncEnabled: false,
+    pollIntervalMs: 600_000,
+    syncOnForeground: false,
+    resourceDownloadMode: "on-demand",
+  } as const;
+  boundary.read.mockResolvedValue(status);
+  boundary.readSchedule.mockRejectedValue(failure);
+  let persisted: ReplicaSyncConfiguration = saved;
+  boundary.writeSchedule
+    .mockReset()
+    .mockImplementation(async (_input, config: ReplicaSyncConfiguration) => {
+      persisted = config;
+      return config;
+    });
+  let state: ReturnType<typeof useAutomaticSync> | undefined;
+  const current = () => {
+    if (!state) throw new Error("hook not mounted");
+    return state;
+  };
+  function Screen() {
+    state = useAutomaticSync("schedule-library");
+    return null;
+  }
+  const root = createRoot(document.createElement("div"));
+  setActiveDatabase("schedule-library");
+  try {
+    await act(async () => root.render(<Screen />));
+    expect(current().status).toEqual(status);
+    expect(current().schedule).toBeUndefined();
+    expect(current().error).toBe(failure);
+    await act(async () => {
+      await current().configure({ resourceDownloadMode: "idle-prefetch" });
+    });
+    expect(boundary.writeSchedule).not.toHaveBeenCalled();
+    boundary.readSchedule.mockImplementation(async () => persisted);
+    await act(async () => current().read());
+    await vi.waitFor(() => expect(current().schedule).toEqual(saved));
+    await act(async () => {
+      await current().configure({ resourceDownloadMode: "idle-prefetch" });
+    });
+    expect(current().schedule).toEqual({ ...saved, resourceDownloadMode: "idle-prefetch" });
+    expect(current().error).toBeUndefined();
+  } finally {
+    await act(async () => root.unmount());
+    setActiveDatabase("");
+    vi.clearAllMocks();
+  }
+});

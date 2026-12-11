@@ -23,6 +23,7 @@ import {
   type ProviderForm,
   type ProviderRemoteChoiceField,
 } from "@tau/plugins";
+import { deriveRealtimeUrlHint } from "@tau/plugins/provider-host";
 import { CheckBubble } from "../../../components/CheckBubble";
 import { GroupLabel } from "../../../components/GroupLabel";
 import { PageHeader } from "../../../components/PageHeader";
@@ -58,11 +59,16 @@ function TextFieldRow(props: {
   value: string;
   error?: string;
   disabled: boolean;
+  realtimeUrlHint?: boolean;
   onChange(value: string): void;
 }) {
   useStorageI18n();
   const [visible, setVisible] = useState(false);
   const secret = props.field.type === "secret";
+  const urlHint =
+    props.realtimeUrlHint && props.field.type === "url" && !props.error
+      ? deriveRealtimeUrlHint(props.value)
+      : null;
   return (
     <label className={FIELD_ROW}>
       <FieldLabel field={props.field} error={props.error} />
@@ -99,6 +105,21 @@ function TextFieldRow(props: {
         )}
       </span>
       <FieldError error={props.error} />
+      {urlHint && (
+        <span
+          className={`mt-1 block truncate ${
+            urlHint.kind === "https-required"
+              ? "text-warn text-tau-sm"
+              : "text-ink-3 font-tau-mono text-[11px]"
+          }`}
+        >
+          {urlHint.kind === "https-required"
+            ? storageTranslator.t("form.realtimeHttpsRequired")
+            : urlHint.kind === "ws-local"
+              ? storageTranslator.t("form.realtimeLocalChannel", { url: urlHint.preview ?? "" })
+              : storageTranslator.t("form.realtimeChannel", { url: urlHint.preview ?? "" })}
+        </span>
+      )}
     </label>
   );
 }
@@ -456,6 +477,7 @@ export function MobileProviderForm(props: {
   errors: Readonly<Record<string, string>>;
   disabled: boolean;
   signal: AbortSignal;
+  realtimeUrlHint?: boolean;
   onChange(values: Values, key: string): void;
 }) {
   useStorageI18n();
@@ -512,6 +534,7 @@ export function MobileProviderForm(props: {
                         value={props.values[field.key] ?? ""}
                         error={props.errors[field.key]}
                         disabled={props.disabled}
+                        realtimeUrlHint={props.realtimeUrlHint}
                         onChange={value => patch(field.key, value)}
                       />
                     )

@@ -157,6 +157,8 @@ function readDataScope(input: unknown): ReplicaDataScope {
 export type ReplicationStatus = {
   readonly pendingLocal?: boolean;
   readonly retryAt?: number;
+  readonly watchState?: ReplicaWatchState;
+  readonly lastSyncedAt?: number;
   readonly historyCollection?: {
     readonly canPlan: boolean;
     readonly canExecute: boolean;
@@ -225,6 +227,7 @@ export class AutomaticReplicaSync {
   #pushAvailable = false;
   #watchGeneration = 0;
   #watchState: ReplicaWatchState = "unsupported";
+  #lastSyncedAt: number | undefined;
   #lastForeground = Number.NEGATIVE_INFINITY;
   #stopWatch: (() => void) | undefined;
   #stopLocal: (() => void) | undefined;
@@ -328,7 +331,10 @@ export class AutomaticReplicaSync {
       clearTimeout(this.#localTimer);
       this.#localTimer = undefined;
     }
-    if (previouslyEnabled !== value.autoSyncEnabled) this.bindWatch();
+    if (previouslyEnabled !== value.autoSyncEnabled) {
+      this.bindWatch();
+      this.statusChanged(this.#status);
+    }
     if (!value.autoSyncEnabled && !this.#task)
       this.statusChanged({
         phase: this.#pendingLocal ? "waiting" : "idle",
@@ -474,7 +480,13 @@ export class AutomaticReplicaSync {
     return () => this.#listeners.delete(listener);
   }
   private statusChanged(status: ReplicationStatus): void {
-    status = { ...status, pendingLocal: this.#pendingLocal, retryAt: this.#retryAt };
+    status = {
+      ...status,
+      pendingLocal: this.#pendingLocal,
+      retryAt: this.#retryAt,
+      watchState: this.#watchState,
+      ...(this.#lastSyncedAt !== undefined ? { lastSyncedAt: this.#lastSyncedAt } : {}),
+    };
     if (this.#peerView) status = { ...status, peers: this.#peerView };
     this.#status = status;
     if (status.phase !== "syncing")
@@ -554,6 +566,7 @@ export class AutomaticReplicaSync {
           this.#pushAvailable = state !== "unsupported";
           const previous = this.#watchState;
           this.#watchState = state;
+          if (state !== previous) this.statusChanged(this.#status);
           if (state === "connected" && previous !== "connected") {
             this.#retryAt = undefined;
             this.#wake.push++;
@@ -644,7 +657,9 @@ export class AutomaticReplicaSync {
     if (!this.#task)
       this.#task = (async () => {
         do {
+          const lifecycle = this.#lifecycleGeneration;
           await this.pump();
+          if (!this.#running || lifecycle !== this.#lifecycleGeneration) return;
           if (this.#status.phase === "error") {
             const delay = replicaSyncRetryMilliseconds(this.#failures++, this.pollMilliseconds);
             this.#retryAt = Date.now() + delay;
@@ -656,6 +671,7 @@ export class AutomaticReplicaSync {
         this.#failures = 0;
         this.#retryAt = undefined;
         this.#pendingLocal = Boolean(this.#backlog?.waiting);
+        this.#lastSyncedAt = Date.now();
         if (this.#running) this.statusChanged(this.#status);
       })().finally(() => {
         this.#task = undefined;
@@ -1361,6 +1377,7 @@ export class AutomaticReplicaSync {
     this.#stopLocal = undefined;
     this.#stopWatch?.();
     this.#stopWatch = undefined;
+    this.#watchState = "unsupported";
     await this.#task;
     this.statusChanged({ phase: "stopped" });
   }

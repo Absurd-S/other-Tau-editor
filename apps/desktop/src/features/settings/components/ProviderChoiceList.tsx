@@ -13,7 +13,10 @@ import {
   type JsonValue,
   type PluginProviderSettingsDefinition,
 } from "@tau/plugins";
+import { syncProviderSupportsRealtime } from "@tau/plugins/provider-host";
 import { Button, ROW_DIVIDER, Radio } from "@tau/ui";
+import { rendererSyncRegistry } from "@/app/plugins/sync-registry";
+import { pluginControlsTranslator } from "@/features/plugins/controls.i18n";
 import type { RegisteredPluginSettings } from "@/app/plugins/runtime";
 import { PLUGIN_DETAIL_KEY } from "@/app/plugins/runtime";
 import { useSettingsStore } from "@/app/settingsStore";
@@ -82,6 +85,9 @@ export function ProviderChoiceList({
             ? providerFormSummary(form, stored)
             : "";
         const isCurrent = current === pluginId;
+        const realtimeCapable =
+          section.definition.target === "sync" &&
+          syncProviderSupportsRealtime(rendererSyncRegistry, pluginId, stored);
         return (
           <div
             key={section.key}
@@ -95,10 +101,15 @@ export function ProviderChoiceList({
                 disabled={disabled || !configured || probing === pluginId}
                 onChange={() => onSelect(pluginId, section.definition.title)}
                 label={
-                  <span className="text-tau-body-lg text-ink-1 inline-flex items-center gap-2 font-medium">
+                  <span className="text-tau-body-lg text-ink-1 inline-flex flex-wrap items-center gap-2 font-medium">
                     {section.definition.title}
-                    {isCurrent && (
+                    {realtimeCapable && (
                       <StatusChip tone="accent">
+                        {pluginControlsTranslator.t("provider.realtimeSupported")}
+                      </StatusChip>
+                    )}
+                    {isCurrent && (
+                      <StatusChip tone="ok">
                         {storageTranslator.t("destination.current")}
                       </StatusChip>
                     )}

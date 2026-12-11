@@ -17,6 +17,7 @@ import {
   type ProviderRemoteChoiceField,
   type ProviderServiceChoiceField,
 } from "@tau/plugins";
+import { deriveRealtimeUrlHint } from "@tau/plugins/provider-host";
 import { createContext, useContext, type ReactNode } from "react";
 import { Button, IconButton, Input, Segmented, Select, SettingRow, Switch, cn } from "@tau/ui";
 import { openExternal } from "@/commands/extra";
@@ -238,6 +239,7 @@ function FieldControl(props: {
   disabled: boolean;
   signal: AbortSignal;
   context: PluginContext;
+  realtimeUrlHint?: boolean;
   onChange(value: string): void;
   onPatch(key: string, value: string): void;
 }) {
@@ -286,21 +288,39 @@ function FieldControl(props: {
       />
     );
   if (field.type === "remote-choice") return <RemoteChoice {...props} field={field} />;
+  const urlHint =
+    props.realtimeUrlHint && field.type === "url" ? deriveRealtimeUrlHint(value) : null;
   return (
-    <Input
-      wrapperClassName={width}
-      className={field.type === "url" ? "font-tau-mono" : undefined}
-      aria-label={field.label}
-      aria-invalid={props.invalid}
-      type="text"
-      inputMode={field.type === "url" ? "url" : undefined}
-      value={value}
-      placeholder={field.placeholder}
-      autoComplete="off"
-      spellCheck={false}
-      disabled={props.disabled}
-      onChange={event => props.onChange(event.target.value)}
-    />
+    <div className={width}>
+      <Input
+        wrapperClassName="w-full"
+        className={field.type === "url" ? "font-tau-mono" : undefined}
+        aria-label={field.label}
+        aria-invalid={props.invalid}
+        type="text"
+        inputMode={field.type === "url" ? "url" : undefined}
+        value={value}
+        placeholder={field.placeholder}
+        autoComplete="off"
+        spellCheck={false}
+        disabled={props.disabled}
+        onChange={event => props.onChange(event.target.value)}
+      />
+      {urlHint && (
+        <p
+          className={cn(
+            "text-tau-micro mt-1 truncate",
+            urlHint.kind === "https-required" ? "text-warn" : "font-tau-mono text-ink-3"
+          )}
+        >
+          {urlHint.kind === "wss"
+            ? t("provider.urlWsPreview", { url: urlHint.preview ?? "" })
+            : urlHint.kind === "ws-local"
+              ? t("provider.urlWsLocalPreview", { url: urlHint.preview ?? "" })
+              : t("provider.urlHttpsRequired")}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -366,6 +386,7 @@ export function ProviderFormFields({
   disabled,
   context,
   layout = "rows",
+  realtimeUrlHint = false,
   onChange,
 }: {
   form: ProviderForm;
@@ -378,6 +399,7 @@ export function ProviderFormFields({
    * inline：嵌进宿主已有的分组容器（发布抽屉），不再套面板，行为窄标签 + 整宽控件
    */
   layout?: "rows" | "inline";
+  realtimeUrlHint?: boolean;
   onChange(key: string, value: string): void;
 }) {
   usePluginControlsI18n();
@@ -401,6 +423,7 @@ export function ProviderFormFields({
                 disabled={disabled}
                 signal={context.signal}
                 context={context}
+                realtimeUrlHint={realtimeUrlHint}
                 onChange={value => onChange(field.key, value)}
                 onPatch={onChange}
               />
@@ -426,6 +449,7 @@ export function ProviderFormFields({
                     disabled={disabled}
                     signal={context.signal}
                     context={context}
+                    realtimeUrlHint={realtimeUrlHint}
                     onChange={value => onChange(field.key, value)}
                     onPatch={onChange}
                   />

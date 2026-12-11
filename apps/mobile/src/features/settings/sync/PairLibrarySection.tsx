@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { useMemoizedFn } from "ahooks";
+import { QrCode } from "lucide-react";
 import type { ReplicaLibraryPairingOperation } from "@tau/database-replication/main/library-pairing";
 import { useMobilePlugins } from "../../../app/plugins/context";
 import { useAppContext } from "../../../app/AppContext";
 import { captureContentWriteContext } from "../../../services/content-write-context";
 import { mobileReplicaPairings } from "../../../services/replica-registration-storage";
 import { pairMobileReplicaLibrary } from "../../../services/replica-pairing";
-import { describeMobileReplicaLibrary } from "../../../services/replica-registration";
+import { toast } from "../../../components/toast";
 import { GroupLabel } from "../../../components/GroupLabel";
 import { ActionButton } from "../storage/fields";
+import { usePageLifecycle } from "../../../router";
+import { PairQrScannerSheet } from "./PairQrScannerSheet";
 import { syncTranslator, useSyncI18n } from "./i18n";
 
 export function PairLibrarySection({ providerId }: { providerId: string }) {
@@ -17,15 +20,19 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
   const plugins = useMobilePlugins();
   const [operation, setOperation] = useState<ReplicaLibraryPairingOperation>();
   const [loaded, setLoaded] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  usePageLifecycle({ onPause: () => setScannerOpen(false), onLeave: () => setScannerOpen(false) });
   const [name, setName] = useState("");
   const [pairing, setPairing] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [localPairing, setLocalPairing] = useState("");
   const life = useRef({ active: true });
   const pending =
     operation && operation.phase !== "complete" && !operation.retained ? operation : undefined;
   const pendingId = pending?.request.id;
+  const isOpen = expanded || Boolean(pending) || Boolean(operation?.retained);
+
   const retain = async (retained: boolean) => {
     if (!operation || busy) return;
     setBusy(true);
@@ -40,6 +47,7 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
       if (life.current.active) setBusy(false);
     }
   };
+
   const read = useMemoizedFn(async () => {
     const owner = life.current;
     try {
@@ -53,6 +61,7 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
         setError(failure instanceof Error ? failure.message : String(failure));
     }
   });
+
   useEffect(() => {
     const current = { active: true };
     life.current = current;
@@ -61,11 +70,13 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
       current.active = false;
     };
   }, [read]);
+
   useEffect(() => {
     if (!pendingId) return;
     const timer = setInterval(() => void read(), 1000);
     return () => clearInterval(timer);
   }, [pendingId, read]);
+
   const run = async () => {
     if (busy || !loaded || !plugins) return;
     setBusy(true);
@@ -95,7 +106,7 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
         context,
         registry: plugins.sync,
         check,
-        adopt: name => app.handleSwitchDatabase(name, { report: false }),
+        adopt: nextName => app.handleSwitchDatabase(nextName, { report: false }),
       });
     } catch (failure) {
       if (current.active) setError(failure instanceof Error ? failure.message : String(failure));
@@ -106,109 +117,108 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
       }
     }
   };
-  const describe = async () => {
-    if (busy) return;
-    setBusy(true);
-    setError("");
-    const current = life.current;
-    try {
-      const context = await captureContentWriteContext();
-      const value = await describeMobileReplicaLibrary({
-        context,
-        check: () => {
-          if (!current.active) throw new Error("DATABASE_REPLACED");
-        },
-      });
-      if (current.active) setLocalPairing(value);
-    } catch (failure) {
-      if (current.active) setError(failure instanceof Error ? failure.message : String(failure));
-    } finally {
-      if (current.active) setBusy(false);
-    }
-  };
+
   const field = "bg-page text-ink-1 text-tau-body w-full rounded-xl px-3 py-2";
   return (
     <>
       <GroupLabel>{syncTranslator.t("pair.title")}</GroupLabel>
       <section className="setting-group space-y-3 px-[18px] py-4">
-        <div className="flex">
-          <ActionButton
-            label={syncTranslator.t("pair.describe")}
-            emphasis={false}
-            disabled={busy}
-            onClick={() => void describe()}
-          />
-        </div>
-        {localPairing && (
-          <textarea
-            aria-label={syncTranslator.t("pair.localInfo")}
-            className="bg-page text-ink-1 text-tau-sm w-full rounded-xl p-3"
-            rows={4}
-            readOnly
-            value={localPairing}
-            onFocus={event => event.target.select()}
-          />
-        )}
-        <p className="text-ink-2 text-tau-sm">
-          {syncTranslator.t(pending ? "pair.retained" : "pair.description")}
-        </p>
-        {pending ? (
-          <p className="text-ink-1 text-tau-body">{pending.request.name}</p>
-        ) : (
-          <>
-            <label className="text-ink-2 text-tau-sm block">
-              {syncTranslator.t("pair.name")}
-              <input
-                className={field}
-                value={name}
-                disabled={busy || !loaded}
-                onChange={event => setName(event.target.value)}
-              />
-            </label>
-            <label className="text-ink-2 text-tau-sm block">
-              {syncTranslator.t("pair.code")}
-              <textarea
-                className={field}
-                rows={4}
-                value={pairing}
-                disabled={busy || !loaded}
-                onChange={event => setPairing(event.target.value)}
-              />
-            </label>
-          </>
-        )}
-        {error && (
-          <p role="alert" className="text-danger text-tau-sm">
-            {error}
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-ink-2 text-tau-sm min-w-0 flex-1">
+            {syncTranslator.t(pending ? "pair.retained" : "pair.description")}
           </p>
-        )}
-        <div className="flex gap-2">
-          {(pending || operation?.retained) && (
-            <ActionButton
-              emphasis={false}
-              disabled={busy}
-              label={syncTranslator.t(pending ? "pair.retain" : "pair.resumeRetained")}
-              onClick={() => void retain(Boolean(pending))}
-            />
+          {!pending && !operation?.retained && (
+            <button
+              type="button"
+              onClick={() => setExpanded(value => !value)}
+              className="bg-page text-ink-1 text-tau-sm h-8 shrink-0 rounded-full px-3 font-medium"
+            >
+              {syncTranslator.t(isOpen ? "pair.collapse" : "pair.expand")}
+            </button>
           )}
-          {!loaded && (
-            <ActionButton
-              emphasis={false}
-              label={syncTranslator.t("action.retry")}
-              onClick={() => void read()}
-            />
-          )}
-          <ActionButton
-            emphasis
-            label={syncTranslator.t(pending ? "pair.continue" : "pair.add")}
-            busy={busy}
-            disabled={
-              busy || !loaded || !plugins || (!pending && (!name.trim() || !pairing.trim()))
-            }
-            onClick={() => void run()}
-          />
         </div>
+
+        {isOpen && (
+          <div className="border-line-2 space-y-3 border-t pt-3">
+            {pending ? (
+              <p className="text-ink-1 text-tau-body font-medium">{pending.request.name}</p>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={busy || !loaded}
+                  onClick={() => setScannerOpen(true)}
+                  className="border-line-1 bg-page text-ink-1 text-tau-body flex h-11 w-full items-center justify-center gap-2 rounded-[14px] border font-semibold disabled:opacity-50"
+                >
+                  <QrCode size={17} aria-hidden="true" />
+                  {syncTranslator.t("pair.scanQr")}
+                </button>
+                <label className="text-ink-2 text-tau-sm block space-y-1">
+                  <span>{syncTranslator.t("pair.name")}</span>
+                  <input
+                    className={field}
+                    value={name}
+                    disabled={busy || !loaded}
+                    onChange={event => setName(event.target.value)}
+                  />
+                </label>
+                <label className="text-ink-2 text-tau-sm block space-y-1">
+                  <span>{syncTranslator.t("pair.code")}</span>
+                  <textarea
+                    className={`${field} font-tau-mono text-tau-sm`}
+                    rows={3}
+                    value={pairing}
+                    disabled={busy || !loaded}
+                    onChange={event => setPairing(event.target.value)}
+                  />
+                </label>
+              </>
+            )}
+
+            {error && (
+              <p role="alert" className="text-danger text-tau-sm">
+                {error}
+              </p>
+            )}
+
+            <div className="flex gap-2">
+              {(pending || operation?.retained) && (
+                <ActionButton
+                  emphasis={false}
+                  disabled={busy}
+                  label={syncTranslator.t(pending ? "pair.retain" : "pair.resumeRetained")}
+                  onClick={() => void retain(Boolean(pending))}
+                />
+              )}
+              {!loaded && (
+                <ActionButton
+                  emphasis={false}
+                  label={syncTranslator.t("action.retry")}
+                  onClick={() => void read()}
+                />
+              )}
+              <ActionButton
+                emphasis
+                label={syncTranslator.t(pending ? "pair.continue" : "pair.add")}
+                busy={busy}
+                disabled={
+                  busy || !loaded || !plugins || (!pending && (!name.trim() || !pairing.trim()))
+                }
+                onClick={() => void run()}
+              />
+            </div>
+          </div>
+        )}
       </section>
+
+      <PairQrScannerSheet
+        open={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onDetected={value => {
+          setPairing(value);
+          toast.success(syncTranslator.t("pair.qrLoaded"));
+        }}
+      />
     </>
   );
 }

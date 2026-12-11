@@ -163,6 +163,55 @@ it("持续断线仅降级轮询，同一提供方不重绑，停止后旧回调�
   expect(f.sync.status.phase).toBe("stopped");
 });
 
+it("同步进行中关闭自动同步立即发布订阅状态，旧推送不能恢复连接", async () => {
+  const f = await setup();
+  let entered = false;
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const list = f.provider.list;
+  f.provider.list = async (...args) => {
+    entered = true;
+    await gate;
+    return list(...args);
+  };
+  try {
+    f.state("connected");
+    await vi.waitFor(() => expect(entered).toBe(true));
+    f.sync.configure({ ...f.sync.configuration, autoSyncEnabled: false });
+    expect(f.sync.status.watchState).toBe("unsupported");
+    expect(f.sync.status.phase).toBe("syncing");
+    f.state("connected");
+    expect(f.sync.status.watchState).toBe("unsupported");
+  } finally {
+    release();
+    await f.sync.stop();
+  }
+});
+
+it("停止时失败的同步轮次保留上次真实成功时间", async () => {
+  const f = await setup();
+  await f.sync.syncNow();
+  const lastSyncedAt = f.sync.status.lastSyncedAt;
+  vi.setSystemTime(Date.now() + 60_000);
+  let reject: (error: Error) => void = () => undefined;
+  let entered = false;
+  f.provider.list = async () => {
+    entered = true;
+    return new Promise((_resolve, fail) => {
+      reject = fail;
+    });
+  };
+  const syncing = f.sync.syncNow();
+  await vi.waitFor(() => expect(entered).toBe(true));
+  const stopping = f.sync.stop();
+  reject(new Error("SYNC_NETWORK_FAILED"));
+  await Promise.all([syncing, stopping]);
+  expect(f.sync.status.phase).toBe("stopped");
+  expect(f.sync.status.lastSyncedAt).toBe(lastSyncedAt);
+});
+
 it("SDK 游标失效重新获取位置并列举基线，过滤其他库和删除记录不丢后页", async () => {
   const root = libraryObjectRoot("source", "epoch"),
     prefix = `${root}data/epoch-1/events/`;

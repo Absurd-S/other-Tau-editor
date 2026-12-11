@@ -6,6 +6,7 @@ import type {
   MainReplicaControlStatus,
   ReplicaCollectionTarget,
 } from "@tau/database-replication/main/registration";
+import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
 import {
   assertContentWriteContext,
   captureContentWriteContext,
@@ -16,7 +17,10 @@ import {
 } from "../../../services/database-runtime";
 import {
   readMobileReplicaControl,
+  readMobileReplicaSyncConfiguration,
   setMobileReplicaControl,
+  syncMobileReplicaNow,
+  writeMobileReplicaSyncConfiguration,
 } from "../../../services/replica-control";
 
 interface Owner {
@@ -24,6 +28,7 @@ interface Owner {
   active: boolean;
   reading: boolean;
   changing: boolean;
+  configuring: boolean;
   serial: number;
 }
 export function useAutomaticSync(database: string | null) {
@@ -33,12 +38,23 @@ export function useAutomaticSync(database: string | null) {
   const key = JSON.stringify([database, replacement.version]);
   const owner = useRef<Owner | undefined>(undefined);
   const [snapshot, setSnapshot] = useState<{ key: string; status: MainReplicaControlStatus }>();
+  const [scheduleSnapshot, setScheduleSnapshot] = useState<{
+    key: string;
+    config: ReplicaSyncConfiguration;
+  }>();
+  const [syncingNow, setSyncingNow] = useState<string>();
+  const [savingSchedule, setSavingSchedule] = useState<string>();
   const [failure, setFailure] = useState<{ key: string; error: unknown }>();
   const [readFailure, setReadFailure] = useState<{ key: string; error: unknown }>();
   const [changing, setChanging] = useState<string>();
   const read = useMemoizedFn(async (force = false) => {
     const current = owner.current;
-    if (!database || !current?.active || current.key !== key || (!force && current.changing))
+    if (
+      !database ||
+      !current?.active ||
+      current.key !== key ||
+      (!force && (current.changing || current.configuring))
+    )
       return;
     if (current.reading && !force) return;
     current.reading = true;
@@ -50,11 +66,19 @@ export function useAutomaticSync(database: string | null) {
     try {
       const context = await captureContentWriteContext(database);
       check();
-      const status = await readMobileReplicaControl({ context, check });
+      const [status, config] = await Promise.allSettled([
+        readMobileReplicaControl({ context, check }),
+        readMobileReplicaSyncConfiguration({ context, check }),
+      ]);
       check();
       if (serial === current.serial) {
-        setSnapshot({ key, status });
-        setReadFailure(undefined);
+        if (status.status === "fulfilled") setSnapshot({ key, status: status.value });
+        setScheduleSnapshot(
+          config.status === "fulfilled" ? { key, config: config.value } : undefined
+        );
+        const rejected =
+          status.status === "rejected" ? status : config.status === "rejected" ? config : undefined;
+        setReadFailure(rejected ? { key, error: rejected.reason } : undefined);
       }
     } catch (error) {
       if (current.active && owner.current === current && serial === current.serial)
@@ -65,7 +89,14 @@ export function useAutomaticSync(database: string | null) {
   });
   useEffect(() => {
     if (!database || replacement.active) return;
-    const current: Owner = { key, active: true, reading: false, changing: false, serial: 0 };
+    const current: Owner = {
+      key,
+      active: true,
+      reading: false,
+      changing: false,
+      configuring: false,
+      serial: 0,
+    };
     owner.current = current;
     void read();
     const timer = setInterval(() => void read(), 1000);
@@ -75,6 +106,7 @@ export function useAutomaticSync(database: string | null) {
     };
   }, [database, key, replacement.active, read]);
   const status = snapshot?.key === key ? snapshot.status : undefined;
+  const schedule = scheduleSnapshot?.key === key ? scheduleSnapshot.config : undefined;
   const error =
     failure?.key === key ? failure.error : readFailure?.key === key ? readFailure.error : undefined;
   const set = useMemoizedFn(
@@ -135,15 +167,80 @@ export function useAutomaticSync(database: string | null) {
     check();
     return readMobileReplicaDiagnostics(context, check);
   });
+  const configure = useMemoizedFn(async (patch: Partial<ReplicaSyncConfiguration>) => {
+    const current = owner.current;
+    if (
+      !database ||
+      !schedule ||
+      !current?.active ||
+      current.key !== key ||
+      current.changing ||
+      current.configuring
+    )
+      return;
+    current.configuring = true;
+    current.serial++;
+    const nextConfig: ReplicaSyncConfiguration = { ...schedule, ...patch };
+    setSavingSchedule(key);
+    setFailure(undefined);
+    const check = () => {
+      if (!current.active || owner.current !== current)
+        throw new Error("DATABASE_REPLACED: 原同步设置页面已失效");
+    };
+    try {
+      const context = await captureContentWriteContext(database);
+      check();
+      const saved = await writeMobileReplicaSyncConfiguration({ context, check }, nextConfig);
+      check();
+      setScheduleSnapshot({ key, config: saved });
+      await read(true);
+      return saved;
+    } catch (error) {
+      if (current.active && owner.current === current) setFailure({ key, error });
+    } finally {
+      if (current.active && owner.current === current) {
+        current.configuring = false;
+        setSavingSchedule(undefined);
+      }
+    }
+  });
+  const syncNow = useMemoizedFn(async () => {
+    const current = owner.current;
+    if (!database || !current?.active || current.key !== key || current.changing) return;
+    setSyncingNow(key);
+    setFailure(undefined);
+    const check = () => {
+      if (!current.active || owner.current !== current)
+        throw new Error("DATABASE_REPLACED: 原同步页面已失效");
+    };
+    try {
+      const context = await captureContentWriteContext(database);
+      check();
+      const next = await syncMobileReplicaNow({ context, check });
+      check();
+      setSnapshot({ key, status: next });
+      return next;
+    } catch (error) {
+      if (current.active && owner.current === current) setFailure({ key, error });
+      throw error;
+    } finally {
+      if (current.active && owner.current === current) setSyncingNow(undefined);
+    }
+  });
   return {
     diagnostics,
     scopeKey: key,
     status,
+    schedule,
     error,
     loading: !status && error === undefined,
     busy: changing === key,
+    syncingNow: syncingNow === key,
+    savingSchedule: savingSchedule === key,
     blocked: replacement.active || !status || changing === key || Boolean(status.registration),
     read: () => void read(),
+    configure,
+    syncNow,
     set: (enabled: boolean, providerId?: string, localReadOnlyPlugins?: readonly string[]) =>
       void set(enabled, providerId, localReadOnlyPlugins),
     cancelCollection: (id: string, target?: ReplicaCollectionTarget) =>

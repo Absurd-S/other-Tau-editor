@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { PluginHost, createMemoryStorage } from "../host";
-import { RendererSyncRegistry } from "../provider-host";
+import { probeSyncProviderRealtime, RendererSyncRegistry } from "../provider-host";
 import type { SyncProvider, SyncWatchCallbacks, SyncWatchHandle } from "../sync";
 
 afterEach(() => vi.useRealTimers());
@@ -146,4 +146,103 @@ it("增量回执拒绝非法条目，复用会话仍可安全重试", async () =
     resetRequired: false,
   });
   await f.host.dispose();
+});
+
+it.each(["timeout", "unload", "cancel"])("探测%s后迟到的订阅只关闭一次", async reason => {
+  vi.useFakeTimers();
+  let callbacks: SyncWatchCallbacks | undefined;
+  let finish: (handle: SyncWatchHandle) => void = () => undefined;
+  let released = 0;
+  const f = await fixture({
+    watch(value) {
+      callbacks = value;
+      return new Promise(resolve => {
+        finish = resolve;
+      });
+    },
+  });
+  const controller = new AbortController();
+  try {
+    const probing = probeSyncProviderRealtime(
+      f.registry,
+      "test.realtime",
+      {},
+      { timeoutMs: 25, signal: controller.signal }
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    if (reason === "timeout") await vi.advanceTimersByTimeAsync(25);
+    else if (reason === "unload") await f.host.disable("test.realtime");
+    else controller.abort();
+    expect(await probing).toBe("blocked");
+    expect(callbacks?.signal.aborted).toBe(true);
+    finish({
+      close() {
+        released++;
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(released).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    await f.host.dispose();
+  }
+});
+
+it.each(["throw", "reject", "hang"])("订阅关闭%s时探测仍有界结束且异常被接住", async outcome => {
+  vi.useFakeTimers();
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  let callbacks: SyncWatchCallbacks | undefined;
+  let released = 0;
+  const f = await fixture({
+    watch(value) {
+      callbacks = value;
+      return {
+        close() {
+          released++;
+          if (outcome === "throw") throw new Error("close failed");
+          if (outcome === "reject") return Promise.reject(new Error("close failed"));
+          return new Promise<void>(() => undefined);
+        },
+      };
+    },
+  });
+  try {
+    const probing = probeSyncProviderRealtime(f.registry, "test.realtime", {});
+    await vi.advanceTimersByTimeAsync(0);
+    callbacks?.onState("connected");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await probing).toBe("connected");
+    expect(released).toBe(1);
+    expect(callbacks?.signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    warning.mockRestore();
+    await f.host.dispose();
+  }
+});
+
+it("同步确认连接后才交付的句柄即使关闭抛错也不会产生未处理拒绝", async () => {
+  vi.useFakeTimers();
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  let released = 0;
+  const f = await fixture({
+    watch(callbacks) {
+      callbacks.onState("connected");
+      return {
+        close() {
+          released++;
+          throw new Error("late close failed");
+        },
+      };
+    },
+  });
+  try {
+    expect(await probeSyncProviderRealtime(f.registry, "test.realtime", {})).toBe("connected");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(released).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    warning.mockRestore();
+    await f.host.dispose();
+  }
 });

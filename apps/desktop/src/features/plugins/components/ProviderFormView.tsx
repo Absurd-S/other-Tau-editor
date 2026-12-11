@@ -1,4 +1,5 @@
 import type { SettingsDraftFeedback } from "@tau/plugins/settings-draft";
+import { canonicalJson } from "@tau/db-schema/replication";
 import {
   pluginControlsTranslator,
   usePluginControlsI18n,
@@ -15,7 +16,7 @@ import {
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CircleAlert, CircleCheck, Image, LoaderCircle, RefreshCw } from "lucide-react";
+import { CircleAlert, CircleCheck, Copy, Image, LoaderCircle, RefreshCw } from "lucide-react";
 import {
   isProviderFieldError,
   isProviderFormComplete,
@@ -30,7 +31,14 @@ import {
   type ProviderForm,
   type SettingsDraftChange,
 } from "@tau/plugins";
-import { Button, cn } from "@tau/ui";
+import {
+  probeSyncProviderRealtime,
+  REVERSE_PROXY_WS_SNIPPET,
+  syncProviderSupportsRealtime,
+  type SyncRealtimeProbeState,
+} from "@tau/plugins/provider-host";
+import { Button, cn, toast } from "@tau/ui";
+import { rendererSyncRegistry } from "@/app/plugins/sync-registry";
 import { StatusChip } from "@/features/settings/components/StatusChip";
 import useSettingStore, { EImageBed, ESync } from "@/stores/useSettingStore";
 import { useSyncProviderSwitch } from "@/hooks/useSyncProviderSwitch";
@@ -40,7 +48,12 @@ import {
   selectUploadTarget,
 } from "@/services/storage-providers";
 import { ProviderFormFields } from "./ProviderFormFields";
-import { SettingsCard, SettingsCardHeader, SettingsCardIcon } from "./SettingsCard";
+import {
+  SettingsCard,
+  SettingsCardHeader,
+  SettingsCardIcon,
+  SettingsCardSection,
+} from "./SettingsCard";
 const t = pluginControlsTranslator.t;
 
 type Values = Record<string, string>;
@@ -89,16 +102,159 @@ function useIsCurrent(target: "sync" | "upload", pluginId: string) {
   );
 }
 
+type SyncProbeState =
+  | { status: "idle" }
+  | { status: "testing" }
+  | {
+      status: "ok";
+      version: number;
+      latencyMs: number;
+      realtime: SyncRealtimeProbeState;
+    }
+  | { status: "error"; message: string };
+
+function SyncConnectionSection({
+  probe,
+  configured,
+  realtimeCapable,
+  onRetest,
+}: {
+  probe: SyncProbeState;
+  configured: boolean;
+  realtimeCapable: boolean;
+  onRetest(): void;
+}) {
+  usePluginControlsI18n();
+  const [proxyOpen, setProxyOpen] = useState(false);
+  const showRealtime =
+    realtimeCapable || (probe.status === "ok" && probe.realtime !== "unsupported");
+
+  return (
+    <SettingsCardSection
+      title={t("provider.connectionCheck")}
+      action={
+        configured && (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={RefreshCw}
+            loading={probe.status === "testing"}
+            onClick={onRetest}
+          >
+            {t("provider.retest")}
+          </Button>
+        )
+      }
+    >
+      {probe.status === "idle" ? (
+        <p className="text-tau-meta text-ink-3 py-1">{t("provider.checkIdleHint")}</p>
+      ) : probe.status === "testing" ? (
+        <p role="status" className="text-tau-meta text-ink-2 flex items-center gap-2 py-1">
+          <LoaderCircle size={14} className="animate-spin" />
+          {t("provider.connecting")}
+        </p>
+      ) : probe.status === "error" ? (
+        <div className="space-y-2 py-1">
+          <div role="alert" className="text-tau-meta flex items-center gap-2.5">
+            <span aria-hidden className="bg-danger size-[7px] flex-none rounded-full" />
+            <span className="text-ink-1 w-[124px] flex-none font-medium">
+              {showRealtime ? t("provider.channelHttp") : t("provider.channelService")}
+            </span>
+            <span className="text-danger min-w-0 flex-1 break-words">{probe.message}</span>
+          </div>
+          {showRealtime && (
+            <div className="text-tau-meta text-ink-3 flex items-center gap-2.5">
+              <span aria-hidden className="bg-ink-3/50 size-[7px] flex-none rounded-full" />
+              <span className="text-ink-2 w-[124px] flex-none font-medium">
+                {t("provider.channelRealtime")}
+              </span>
+              <span className="min-w-0 flex-1">{t("provider.realtimeWaiting")}</span>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-2 py-1">
+          <div role="status" className="text-tau-meta flex items-center gap-2.5">
+            <span aria-hidden className="bg-ok size-[7px] flex-none rounded-full" />
+            <span className="text-ink-1 w-[124px] flex-none font-medium">
+              {showRealtime ? t("provider.channelHttp") : t("provider.channelService")}
+            </span>
+            <span className="text-ink-2 min-w-0 flex-1 tabular-nums">
+              {probe.version > 0
+                ? t("provider.httpConnectedVersion", {
+                    ms: probe.latencyMs,
+                    version: probe.version,
+                  })
+                : t("provider.httpConnectedEmpty", { ms: probe.latencyMs })}
+            </span>
+          </div>
+          {showRealtime && (
+            <div className="space-y-2">
+              <div className="text-tau-meta flex flex-wrap items-center gap-2.5">
+                <span
+                  aria-hidden
+                  className={cn(
+                    "size-[7px] flex-none rounded-full",
+                    probe.realtime === "connected" ? "bg-ok" : "bg-warn"
+                  )}
+                />
+                <span className="text-ink-1 w-[124px] flex-none font-medium">
+                  {t("provider.channelRealtime")}
+                </span>
+                <span className="text-ink-2 min-w-0 flex-1">
+                  {probe.realtime === "connected"
+                    ? t("provider.realtimeReady")
+                    : t("provider.realtimeBlocked")}
+                </span>
+                {probe.realtime === "blocked" && (
+                  <Button size="sm" variant="ghost" onClick={() => setProxyOpen(value => !value)}>
+                    {proxyOpen ? t("provider.hideProxyConfig") : t("provider.viewProxyConfig")}
+                  </Button>
+                )}
+              </div>
+              {probe.realtime === "blocked" && proxyOpen && (
+                <div className="space-y-2 pt-1">
+                  <pre className="border-line-1 bg-subtle font-tau-mono text-tau-micro text-ink-1 overflow-x-auto rounded-lg border px-3 py-2.5 leading-relaxed">
+                    {REVERSE_PROXY_WS_SNIPPET}
+                  </pre>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={Copy}
+                    onClick={() => {
+                      void navigator.clipboard
+                        ?.writeText(REVERSE_PROXY_WS_SNIPPET)
+                        .then(() => toast.success(t("provider.proxyCopied")));
+                    }}
+                  >
+                    {t("provider.copyProxyConfig")}
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </SettingsCardSection>
+  );
+}
+
 function CapabilityHeader({
   target,
   pluginId,
   name,
   configured,
+  realtimeCapable,
+  realtimeReady,
+  probePassed,
 }: {
   target: "sync" | "upload";
   pluginId: string;
   name: string;
   configured: boolean;
+  realtimeCapable?: boolean;
+  realtimeReady?: boolean;
+  probePassed?: boolean;
 }) {
   usePluginControlsI18n();
   const current = useIsCurrent(target, pluginId);
@@ -113,7 +269,18 @@ function CapabilityHeader({
         />
       }
       title={target === "sync" ? t("provider.sync") : t("provider.storage")}
-      status={current && <StatusChip tone="ok">{t("provider.using")}</StatusChip>}
+      status={
+        (current || realtimeCapable) && (
+          <span className="inline-flex items-center gap-1.5">
+            {current && <StatusChip tone="ok">{t("provider.using")}</StatusChip>}
+            {realtimeCapable && (
+              <StatusChip tone={realtimeReady ? "ok" : "accent"}>
+                {realtimeReady ? t("provider.realtimeReadyBadge") : t("provider.realtimeSupported")}
+              </StatusChip>
+            )}
+          </span>
+        )
+      }
       description={
         current
           ? target === "sync"
@@ -128,6 +295,7 @@ function CapabilityHeader({
           {!current && (
             <Button
               size="sm"
+              variant={probePassed && configured ? "primary" : "secondary"}
               disabled={!configured}
               loading={switcher.probing === pluginId}
               loadingText={t("provider.connecting")}
@@ -158,6 +326,10 @@ export interface ProviderFormBinding {
   saveLabel?: string;
   /** 卡头（选用状态、账号身份等），见 SettingsCardHeader */
   header?: ReactNode;
+  /** 字段之后的附加卡内小节（如同步服务的双通道连接检测） */
+  extraSection?: ReactNode;
+  /** 地址字段是否推导并提示实时通道预览 */
+  realtimeUrlHint?: boolean;
   /** 自动保存（停止输入片刻、离开时落盘），不显示保存栏；所在容器自带「修改自动保存」语义时使用 */
   autoSave?: boolean;
   /** 字段布局，见 ProviderFormFields */
@@ -173,28 +345,84 @@ export function useStorageBinding(
   form: ProviderForm
 ): ProviderFormBinding {
   const stored = useStoredConfig(target, pluginId);
+  const configured = isProviderFormComplete(form, stored);
+  const realtimeCapable =
+    target === "sync" && syncProviderSupportsRealtime(rendererSyncRegistry, pluginId, stored);
+  const storedKey = canonicalJson([target, pluginId, stored ?? null]);
+  const request = useRef<{ key: string; controller: AbortController } | undefined>(undefined);
+  const [probeSnapshot, setProbe] = useState<{ key: string; value: SyncProbeState }>();
+  const probe: SyncProbeState =
+    probeSnapshot?.key === storedKey ? probeSnapshot.value : { status: "idle" };
+  useEffect(() => {
+    if (request.current?.key !== storedKey) request.current?.controller.abort();
+    setProbe(previous => (previous?.key === storedKey ? previous : undefined));
+  }, [storedKey]);
+  useEffect(() => () => request.current?.controller.abort(), []);
+
+  const runProbe = async (config: JsonValue): Promise<SettingsDraftFeedback> => {
+    request.current?.controller.abort();
+    const current = {
+      key: canonicalJson([target, pluginId, config]),
+      controller: new AbortController(),
+    };
+    request.current = current;
+    const active = () => !current.controller.signal.aborted && request.current === current;
+    setProbe({ key: current.key, value: { status: "testing" } });
+    const started = performance.now();
+    try {
+      const remote = await probeRemoteDatabaseVersion(pluginId, config);
+      if (!active()) throw new DOMException("连接检测已失效", "AbortError");
+      const latencyMs = Math.max(1, Math.round(performance.now() - started));
+      const realtime = await probeSyncProviderRealtime(rendererSyncRegistry, pluginId, config, {
+        signal: current.controller.signal,
+      });
+      if (active())
+        setProbe({
+          key: current.key,
+          value: { status: "ok", version: remote.version, latencyMs, realtime },
+        });
+      if (realtime === "connected") return pluginControlsFeedback("provider.connectedRealtime");
+      if (realtime === "blocked")
+        return pluginControlsFeedback("provider.connectedRealtimeBlocked");
+      return remote.version > 0
+        ? pluginControlsFeedback("provider.connectedVersion", { version: remote.version })
+        : pluginControlsFeedback("provider.connectedEmpty");
+    } catch (error) {
+      if (active())
+        setProbe({ key: current.key, value: { status: "error", message: errorText(error) } });
+      throw error;
+    }
+  };
+
   return {
     stored,
     persist: config => saveProviderConfig(target, pluginId, config),
-    afterSave:
-      target === "sync"
-        ? async config => {
-            const remote = await probeRemoteDatabaseVersion(pluginId, config);
-            return remote.version > 0
-              ? pluginControlsFeedback("provider.connectedVersion", { version: remote.version })
-              : pluginControlsFeedback("provider.connectedEmpty");
-          }
-        : undefined,
+    afterSave: target === "sync" ? runProbe : undefined,
     savingText: target === "sync" ? t("provider.savingTest") : undefined,
     saveLabel: target === "sync" ? t("provider.saveTest") : undefined,
+    realtimeUrlHint: realtimeCapable,
     header: (
       <CapabilityHeader
         target={target}
         pluginId={pluginId}
         name={name}
-        configured={isProviderFormComplete(form, stored)}
+        configured={configured}
+        realtimeCapable={realtimeCapable}
+        realtimeReady={probe.status === "ok" && probe.realtime === "connected"}
+        probePassed={probe.status === "ok"}
       />
     ),
+    extraSection:
+      target === "sync" ? (
+        <SyncConnectionSection
+          probe={probe}
+          configured={configured}
+          realtimeCapable={realtimeCapable}
+          onRetest={() => {
+            if (stored !== undefined) void runProbe(stored).catch(() => undefined);
+          }}
+        />
+      ) : undefined,
   };
 }
 
@@ -378,6 +606,7 @@ export function ProviderFormView({
       disabled={(saving || !!draft?.saving) && !binding.autoSave}
       context={context}
       layout={binding.layout}
+      realtimeUrlHint={binding.realtimeUrlHint}
       onChange={patch}
     />
   );
@@ -419,6 +648,7 @@ export function ProviderFormView({
         }
       >
         {fields}
+        {binding.extraSection}
         {children}
       </SettingsCard>
     );
@@ -463,6 +693,7 @@ export function ProviderFormView({
   return (
     <SettingsCard header={binding.header} footer={saveBar}>
       {fields}
+      {binding.extraSection}
       {children}
     </SettingsCard>
   );

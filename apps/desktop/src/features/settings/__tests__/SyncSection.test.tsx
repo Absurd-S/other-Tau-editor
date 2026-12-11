@@ -39,6 +39,10 @@ const mocks = vi.hoisted(() => ({
 const libraries = vi.hoisted(() => ({
   controlRead: vi.fn<(scope?: LibraryFileScope) => Promise<MainReplicaControlStatus>>(),
   controlSet: vi.fn(),
+  scheduleRead: vi.fn(),
+  scheduleWrite: vi.fn(),
+  syncNow: vi.fn(),
+  describePairing: vi.fn(),
   diagnostics: vi.fn(),
   pairingRead: vi.fn(async () => undefined as unknown),
   pairingContinue: vi.fn(),
@@ -54,6 +58,10 @@ const libraries = vi.hoisted(() => ({
 vi.mock("@/commands/library-storage", () => ({
   readReplicaControl: libraries.controlRead,
   readReplicaDiagnostics: libraries.diagnostics,
+  readReplicaSchedule: libraries.scheduleRead,
+  writeReplicaSchedule: libraries.scheduleWrite,
+  syncReplicaNow: libraries.syncNow,
+  describeReplicaLibrary: libraries.describePairing,
   setReplicaControl: libraries.controlSet,
   readReplicaLibraryPairing: libraries.pairingRead,
   continueReplicaLibraryPairing: libraries.pairingContinue,
@@ -147,6 +155,14 @@ const render = () =>
 const text = () => container.textContent ?? "";
 const button = (label: string) =>
   [...container.querySelectorAll("button")].find(b => b.textContent?.includes(label))!;
+const controlElement = (selector: string) => {
+  const element = container.querySelector<HTMLElement>(selector);
+  if (!element) throw new Error(`Missing control: ${selector}`);
+  return element;
+};
+const switchToOverwrite = async () => {
+  await act(async () => controlElement('input[type="radio"][value="overwrite"]').click());
+};
 
 const providerSection = (pluginId: string, title: string) => ({
   key: `plugin:${pluginId}:sync`,
@@ -173,6 +189,15 @@ const providerSection = (pluginId: string, title: string) => ({
 beforeEach(() => {
   libraries.controlRead.mockReset().mockResolvedValue({ runtime: { phase: "stopped" } });
   libraries.controlSet.mockReset();
+  libraries.scheduleRead.mockReset().mockResolvedValue({
+    autoSyncEnabled: true,
+    pollIntervalMs: 300_000,
+    syncOnForeground: true,
+    resourceDownloadMode: "on-demand",
+  });
+  libraries.scheduleWrite.mockReset().mockImplementation(async value => value);
+  libraries.syncNow.mockReset().mockResolvedValue({ runtime: { phase: "idle" } });
+  libraries.describePairing.mockReset().mockResolvedValue("");
   libraries.pairingRead.mockReset().mockResolvedValue(undefined);
   libraries.pairingContinue.mockReset();
   libraries.pairingFinish.mockReset();
@@ -334,6 +359,7 @@ it("配对目标连接成功前不确认完成，接纳沿普通资料库状态�
   await act(async () => connected?.());
   await vi.waitFor(() => expect(libraries.pairingFinish).toHaveBeenCalledWith(request.id));
   await act(async () => vi.advanceTimersByTimeAsync(1000));
+  await act(async () => button(syncTranslator.t("pair.expand")).click());
   expect(button(syncTranslator.t("pair.add")).disabled).toBe(true);
 });
 afterEach(() => {
@@ -346,6 +372,7 @@ afterEach(() => {
 it("已启用插件仍在激活时等待，就绪后自动检查远程版本", async () => {
   mocks.pluginState = "activating";
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => expect(text()).toContain("准备中"));
   expect(button("检查").disabled).toBe(true);
   expect(button("同步到云端").disabled).toBe(true);
@@ -367,6 +394,7 @@ it("已启用插件仍在激活时等待，就绪后自动检查远程版本", a
 it("插件激活失败不发起检查，恢复激活后自动检查", async () => {
   mocks.pluginState = "failed";
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => expect(text()).toContain("插件不可用"));
   expect(getRemoteDatabaseVersion).not.toHaveBeenCalled();
   mocks.pluginState = "active";
@@ -378,6 +406,7 @@ it("插件激活失败不发起检查，恢复激活后自动检查", async () =
 it("真实检查失败保留错误，手动检查成功后清除", async () => {
   vi.mocked(getRemoteDatabaseVersion).mockRejectedValueOnce(new Error("网络不可用"));
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => expect(text()).toContain("检查失败"));
   await act(async () => button("检查").click());
   await vi.waitFor(() => expect(getRemoteDatabaseVersion).toHaveBeenCalledTimes(2));
@@ -386,6 +415,7 @@ it("真实检查失败保留错误，手动检查成功后清除", async () => {
 
 it("云端存储直接显示上传下载明细，两端已有的文件展开后可查", async () => {
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => expect(text()).toContain("ok.png"));
   expect(text()).toContain("new.pdf");
   expect(text()).not.toContain("both.txt");
@@ -482,6 +512,7 @@ it("统一同步先上传数据库再自动衔接资源同步，进行中锁定�
       })
   );
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => expect(button("同步到云端").disabled).toBe(false));
   const syncButton = button("同步到云端");
   await act(async () => {
@@ -539,6 +570,7 @@ it("首次发现超阈值大文件时弹出确认窗，跳过并记住后写入�
   vi.mocked(startResourceSync).mockResolvedValue({ ok: true });
 
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => expect(button("同步到云端").disabled).toBe(false));
   await act(async () => button("同步到云端").click());
   await vi.waitFor(() => expect(document.body.textContent).toContain("demo.mp4"));
@@ -555,6 +587,7 @@ it("首次发现超阈值大文件时弹出确认窗，跳过并记住后写入�
 
 it("在云端存储筛出失败原因，可单独重试该文件", async () => {
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => expect(text()).toContain("broken.png"));
   act(() => container.querySelector<HTMLInputElement>('input[value="error"]')!.click());
   expect(text()).toContain("上传超时");
@@ -644,6 +677,7 @@ it("拉取远程后保留远程版本缓存", async () => {
   });
 
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => {
     expect(
       [...container.querySelector("dl")!.querySelectorAll("dd")]
@@ -672,6 +706,7 @@ it("远程有更新时可确认后强制上传", async () => {
   vi.mocked(getRemoteDatabaseVersion).mockResolvedValue({ version: 3 });
   vi.mocked(upload).mockResolvedValue(true);
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => expect(text()).toContain("远程有更新"));
   await act(async () => button("强制上传").click());
   expect(upload).not.toHaveBeenCalled();
@@ -765,6 +800,7 @@ it("切换语言保留进行中的数据库同步进度，不重发上传或重�
   try {
     await act(async () => desktopLocaleSource.setLocale("zh-CN"));
     render();
+    await switchToOverwrite();
     await vi.waitFor(() => expect(getRemoteDatabaseVersion).toHaveBeenCalled());
     await act(async () => button(syncTranslator.t("action.uploadCloud")).click());
     await act(async () =>
@@ -979,6 +1015,102 @@ it("两库启停请求并行时各自解锁，迟到回执不能改变另一资�
   await vi.waitFor(() => expect(button(syncTranslator.t("automatic.pause")).disabled).toBe(false));
 });
 
+it("配置尚未读取或读取失败时不提供默认设置写入，恢复读取后保留关闭意图", async () => {
+  libraries.controlRead.mockResolvedValue({
+    registration: { enabled: true, phase: "active", intentId: "intent", providerId: "test.sync" },
+    runtime: { phase: "idle" },
+  });
+  let fail: (error: Error) => void = () => undefined;
+  libraries.scheduleRead.mockImplementationOnce(
+    () =>
+      new Promise((_resolve, reject) => {
+        fail = reject;
+      })
+  );
+  render();
+  await vi.waitFor(() => expect(button(syncTranslator.t("automatic.pause")).disabled).toBe(false));
+  expect(container.querySelector('[role="switch"]')).toBeNull();
+  await act(async () => fail(new Error("schedule-unavailable")));
+  await vi.waitFor(() =>
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("schedule-unavailable")
+  );
+  expect(libraries.scheduleWrite).not.toHaveBeenCalled();
+  const saved = {
+    autoSyncEnabled: false,
+    pollIntervalMs: 600_000,
+    syncOnForeground: false,
+    resourceDownloadMode: "on-demand",
+  };
+  libraries.scheduleRead.mockResolvedValue(saved);
+  await act(async () => button(syncTranslator.t("automatic.refresh")).click());
+  await vi.waitFor(() =>
+    expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false")
+  );
+  await act(async () => controlElement('input[value="idle-prefetch"]').click());
+  await vi.waitFor(() =>
+    expect(libraries.scheduleWrite).toHaveBeenCalledWith(
+      { ...saved, resourceDownloadMode: "idle-prefetch" },
+      { databaseName: "data.db", connectionId: "settings-fixture" }
+    )
+  );
+});
+
+it.each(["configure", "syncNow"])("%s的迟到回执只更新原连接缓存", async action => {
+  const registered: MainReplicaControlStatus = {
+    registration: { enabled: true, phase: "active", intentId: "intent", providerId: "test.sync" },
+    runtime: { phase: "idle" },
+  };
+  const fresh: MainReplicaControlStatus = { runtime: { phase: "stopped" } };
+  const config = {
+    autoSyncEnabled: true,
+    pollIntervalMs: 300_000,
+    syncOnForeground: true,
+    resourceDownloadMode: "on-demand",
+  };
+  libraries.controlRead.mockImplementation(async scope =>
+    scope?.connectionId === "reconnected" ? fresh : registered
+  );
+  libraries.scheduleRead.mockResolvedValue(config);
+  let finish: (value: unknown) => void = () => undefined;
+  const pending = new Promise(resolve => {
+    finish = resolve;
+  });
+  if (action === "configure") libraries.scheduleWrite.mockReturnValueOnce(pending);
+  else libraries.syncNow.mockReturnValueOnce(pending);
+  render();
+  await vi.waitFor(() =>
+    expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("true")
+  );
+  await act(async () => {
+    if (action === "configure") controlElement('[role="switch"]').click();
+    else button(syncTranslator.t("automatic.syncNow")).click();
+  });
+  await vi.waitFor(() =>
+    expect(action === "configure" ? libraries.scheduleWrite : libraries.syncNow).toHaveBeenCalled()
+  );
+  await act(async () =>
+    rememberDatabaseConnection({ databaseName: "data.db", connectionId: "reconnected" })
+  );
+  const newControlKey = ["settings", "sync", "automatic", "data.db", "reconnected"];
+  const newScheduleKey = ["settings", "sync", "schedule", "data.db", "reconnected"];
+  await vi.waitFor(() => expect(queryClient.getQueryData(newControlKey)).toEqual(fresh));
+  await vi.waitFor(() => expect(queryClient.getQueryData(newScheduleKey)).toEqual(config));
+  await act(async () =>
+    finish(action === "configure" ? { ...config, autoSyncEnabled: false } : registered)
+  );
+  expect(queryClient.getQueryData(newControlKey)).toEqual(fresh);
+  expect(queryClient.getQueryData(newScheduleKey)).toEqual(config);
+  expect(
+    queryClient.getQueryData([
+      "settings",
+      "sync",
+      action === "configure" ? "schedule" : "automatic",
+      "data.db",
+      "settings-fixture",
+    ])
+  ).toEqual(action === "configure" ? { ...config, autoSyncEnabled: false } : registered);
+});
+
 it("换库后的资源规划与传输使用新连接，原连接不再执行命令", async () => {
   rememberDatabaseConnection({ databaseName: "data.db", connectionId: "before-download" });
   vi.mocked(getRemoteDatabaseVersion).mockResolvedValue({ version: 2 });
@@ -1002,6 +1134,7 @@ it("换库后的资源规划与传输使用新连接，原连接不再执行命�
     return { ok: true };
   });
   render();
+  await switchToOverwrite();
   await vi.waitFor(() => expect(button("拉取远程")).toBeDefined());
   await act(async () => button("拉取远程").click());
   const confirm = [...document.body.querySelectorAll("button")].find(
@@ -1025,6 +1158,7 @@ it("资源比对的任务级失败保留可见错误，不能当成全部已同�
     statusFile: null,
   });
   render();
+  await switchToOverwrite();
   await vi.waitFor(() =>
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("资源清单读取失败")
   );

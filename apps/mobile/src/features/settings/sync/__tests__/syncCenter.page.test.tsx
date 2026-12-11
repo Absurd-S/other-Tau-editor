@@ -154,14 +154,20 @@ function createApp(options: {
         ...setting[section],
         plugin: {
           ...setting[section].plugin,
-          configurations: { ...setting[section].plugin?.configurations, [id]: config },
+          // 原生 JSON 回写允许重排字段，检测归属不能依赖对象键顺序。
+          configurations: {
+            ...setting[section].plugin?.configurations,
+            [id]: Object.fromEntries(Object.entries(config).reverse()),
+          },
         },
       },
     };
   });
   const app = {
     syncSettings: {
-      safeSetting: setting,
+      get safeSetting() {
+        return setting;
+      },
       isSavingSetting: false,
       isSyncing: false,
       updateSetting: vi.fn((updater: (prev: SettingCompat) => SettingCompat) => {
@@ -241,6 +247,12 @@ async function click(element: HTMLElement | null): Promise<void> {
     await Promise.resolve();
     await Promise.resolve();
   });
+}
+
+async function switchToOverwrite(): Promise<void> {
+  await click(
+    activePage()?.querySelector<HTMLInputElement>('input[type="radio"][value="overwrite"]') ?? null
+  );
 }
 
 async function waitFor(condition: () => boolean, timeoutMs = 2000): Promise<void> {
@@ -344,6 +356,7 @@ describe("同步中心", () => {
     expect(
       await mobileReplicaRegistrations.readGeneration("sync-center-generation")
     ).toBeUndefined();
+    await switchToOverwrite();
     await waitFor(() => {
       const button = findButton(syncTranslator.t("action.uploadChanges"), activePage());
       return button instanceof HTMLButtonElement && !button.disabled;
@@ -358,6 +371,7 @@ describe("同步中心", () => {
     const { app } = createApp({ setting: makeSetting("s3"), versions });
     mount(app);
     await openCenter(app);
+    await switchToOverwrite();
 
     expect(app.handleCheckVersions).toHaveBeenCalled();
     expect(activePage()?.textContent).toContain("云端有更新");
@@ -375,6 +389,7 @@ describe("同步中心", () => {
     const { app } = createApp({ setting: makeSetting("s3"), versions });
     mount(app);
     await openCenter(app);
+    await switchToOverwrite();
     expect(activePage()?.textContent).toContain("已是最新");
 
     await click(findButton("立即同步", activePage()));
@@ -412,6 +427,7 @@ describe("同步中心", () => {
     });
     mount(app);
     await openCenter(app);
+    await switchToOverwrite();
     expect(app.handleResourceSyncRefresh).toHaveBeenCalled();
     const row = findButton("资源文件", activePage());
     expect(row?.textContent).toContain("3 个");
@@ -447,6 +463,7 @@ describe("同步中心", () => {
     });
     mount(app);
     await openCenter(app);
+    await switchToOverwrite();
     const row = findButton("资源文件", activePage());
     expect(row?.textContent).toContain("全部已同步");
     expect(row?.textContent).toContain("已同步 2 个");
@@ -469,6 +486,7 @@ describe("同步中心", () => {
     };
     mount(app);
     await openCenter(app);
+    await switchToOverwrite();
     const row = findButton("资源文件", activePage());
     expect(row?.textContent).toContain("同步异常");
     expect(row?.textContent).toContain("云端列表读取失败");
@@ -488,6 +506,7 @@ describe("同步中心", () => {
     });
     mount(app);
     await openCenter(app);
+    await switchToOverwrite();
     await waitFor(() => activePage()?.textContent?.includes("连接失败") ?? false);
     expect(findButton("检查 S3 兼容存储 配置", activePage())).toBeTruthy();
     expect(findButton("重试", activePage())).toBeTruthy();
@@ -667,6 +686,7 @@ describe("同步中心", () => {
     const { app } = createApp({ setting: makeSetting("s3"), versions });
     mount(app);
     await openCenter(app);
+    await switchToOverwrite();
     await click(findButton("整库覆盖", activePage()));
     await waitFor(() => activeTitle() === "整库覆盖");
 
@@ -707,6 +727,7 @@ describe("同步中心", () => {
         await act(() => Promise.resolve());
         expect(app.handleCheckVersions).toHaveBeenCalled();
       });
+      await switchToOverwrite();
       const page = activePage(),
         setting = harness.setting(),
         before = calls();
@@ -748,6 +769,7 @@ describe("同步中心", () => {
     });
     mount(app);
     await openCenter(app);
+    await switchToOverwrite();
     await click(findButton("下载更新", activePage()));
     expect(tauriMock.resourceSyncPlan).not.toHaveBeenCalled();
     expect(app.handleResourceSyncStart).not.toHaveBeenCalled();
@@ -770,6 +792,7 @@ describe("同步中心", () => {
     });
     mount(app);
     await openCenter(app);
+    await switchToOverwrite();
     await click(findButton("下载更新", activePage()));
     await vi.waitFor(() => expect(findButton("selected.mp4")).not.toBeNull());
     expect(app.handleResourceSyncStart).not.toHaveBeenCalled();
@@ -826,6 +849,7 @@ describe("同步中心", () => {
     });
 
     await openCenter(app);
+    await switchToOverwrite();
     expect(activePage()?.textContent).toContain("S3 兼容存储");
 
     await click(findButton("下载更新", activePage()));

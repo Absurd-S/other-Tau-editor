@@ -7,10 +7,11 @@ import {
   normalizeLargeFileThresholdMB,
 } from "@tau/shared/sync-large-files";
 import { syncTranslator, syncCount, useSyncI18n, syncDisplayContext } from "./i18n";
+import { syncProviderSupportsRealtime } from "@tau/plugins/provider-host";
 import { formatRelativeTime } from "../storage/format";
 import { storageDisplayContext } from "../storage/i18n";
 import { formatSyncFileSize } from "./format";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ProgressStatus, Switch } from "@tau/ui";
 import {
   ChevronRight,
@@ -21,8 +22,10 @@ import {
   CloudUpload,
   Database,
   Image as ImageIcon,
+  Layers,
   RefreshCw,
   ShieldAlert,
+  Zap,
 } from "lucide-react";
 import type {
   LargeFileCandidate,
@@ -38,6 +41,8 @@ import type {
   SyncVersionResponse,
 } from "../../../types";
 import * as tauri from "../../../services/tauri";
+import { captureContentWriteContext } from "../../../services/content-write-context";
+import { describeMobileReplicaLibrary } from "../../../services/replica-registration";
 import { waitForMobilePluginReady } from "../../../app/plugins/content";
 import { useMobilePlugins, useMobilePluginStatus } from "../../../app/plugins/context";
 import { GroupLabel } from "../../../components/GroupLabel";
@@ -55,6 +60,7 @@ import { PairLibrarySection } from "./PairLibrarySection";
 import { AutomaticSyncSection } from "./AutomaticSyncSection";
 import { useAutomaticSync } from "./useAutomaticSync";
 import { LargeFileConfirmSheet, type MobileLargeFileDecision } from "./LargeFileConfirmSheet";
+import { SyncHelpButton, SyncHelpSheet, type MobileSyncHelpTopic } from "./SyncHelpSheet";
 
 export type SyncCenterProps = {
   setting: SettingCompat | null;
@@ -119,6 +125,7 @@ function SyncHero(props: {
   hero: SyncHeroState;
   lastSyncText: string | null;
   versions: SyncVersionResponse | null;
+  onOpenHelp: (topic: MobileSyncHelpTopic) => void;
 }) {
   useSyncI18n();
   return (
@@ -128,6 +135,12 @@ function SyncHero(props: {
       >
         <HeroIcon icon={props.hero.icon} />
       </span>
+      <div className="mb-1.5 flex items-center justify-center gap-1.5">
+        <span className="bg-page text-ink-2 text-tau-micro rounded-full px-2.5 py-0.5 font-semibold">
+          {syncTranslator.t("mode.overwrite")}
+        </span>
+        <SyncHelpButton topic="overwriteNoAuto" onOpen={props.onOpenHelp} />
+      </div>
       <h2 className="text-ink-1 text-tau-title-lg font-extrabold tracking-tight">
         {props.hero.title}
       </h2>
@@ -157,6 +170,7 @@ function SyncHero(props: {
 function FirstRunView(props: { setting: SettingCompat; onOpenProvider: (id: string) => void }) {
   useSyncI18n();
   const providers = useSyncProviders();
+  const plugins = useMobilePlugins();
   const navigator = useNavigator();
   return (
     <div className="space-y-1">
@@ -176,20 +190,34 @@ function FirstRunView(props: { setting: SettingCompat; onOpenProvider: (id: stri
       )}
       <GroupLabel>{syncTranslator.t("first.choose")}</GroupLabel>
       <GroupCard>
-        {providers.map(provider => (
-          <GroupRow key={provider.id} onClick={() => props.onOpenProvider(provider.id)}>
-            <LetterTile letter={provider.tile.letter} className={provider.tile.className} />
-            <span className="min-w-0 flex-1">
-              <span className="text-ink-1 text-tau-body block font-medium">{provider.name}</span>
-              <span className="text-ink-3 text-tau-sm block truncate">
-                {provider.isConfigured(props.setting)
-                  ? syncTranslator.t("first.configured")
-                  : provider.summary(props.setting)}
+        {providers.map(provider => {
+          const realtime = syncProviderSupportsRealtime(
+            plugins?.sync,
+            provider.id,
+            provider.stored(props.setting)
+          );
+          return (
+            <GroupRow key={provider.id} onClick={() => props.onOpenProvider(provider.id)}>
+              <LetterTile letter={provider.tile.letter} className={provider.tile.className} />
+              <span className="min-w-0 flex-1">
+                <span className="text-ink-1 text-tau-body inline-flex items-center gap-1.5 font-medium">
+                  <span>{provider.name}</span>
+                  {realtime && (
+                    <span className="bg-accent-soft text-accent-text text-tau-micro rounded-full px-2 py-0.5 font-semibold">
+                      {syncTranslator.t("provider.realtimeSupported")}
+                    </span>
+                  )}
+                </span>
+                <span className="text-ink-3 text-tau-sm block truncate">
+                  {provider.isConfigured(props.setting)
+                    ? syncTranslator.t("first.configured")
+                    : provider.summary(props.setting)}
+                </span>
               </span>
-            </span>
-            <ChevronRight size={16} className="text-ink-3" aria-hidden="true" />
-          </GroupRow>
-        ))}
+              <ChevronRight size={16} className="text-ink-3" aria-hidden="true" />
+            </GroupRow>
+          );
+        })}
         <GroupRow onClick={() => navigator.push("plugins", { tab: "store" })}>
           {syncTranslator.t("first.add")}
         </GroupRow>
@@ -210,6 +238,9 @@ export function SyncCenterSection(props: SyncCenterProps) {
   const [uploadBlacklist, setUploadBlacklist] = useState<ResourceSyncBlacklistItem[]>([]);
   const [localSkipDownloads, setLocalSkipDownloads] = useState<LocalSkipDownloadItem[]>([]);
   const [restoringName, setRestoringName] = useState<string | null>(null);
+  const [helpTopic, setHelpTopic] = useState<MobileSyncHelpTopic | null>(null);
+  const [selectedMode, setSelectedMode] = useState<"incremental" | "overwrite">("incremental");
+  const modeName = useId();
   const pendingPlan = useRef<AbortController | null>(null);
   useEffect(() => () => pendingPlan.current?.abort(), []);
   const errorMessage = failure ? syncFailureText(failure) : null;
@@ -477,10 +508,21 @@ export function SyncCenterSection(props: SyncCenterProps) {
     configured &&
     plugins?.workspaceId === props.activeDatabase &&
     (!originalProvider || originalProvider === provider?.id);
+  const describePairing = useCallback(async () => {
+    const context = await captureContentWriteContext();
+    return describeMobileReplicaLibrary({
+      context,
+      check: () => undefined,
+    });
+  }, []);
+
   const automaticSection = (
     <AutomaticSyncSection
       key={automatic.scopeKey}
       status={automatic.status}
+      schedule={automatic.schedule}
+      scheduleBusy={automatic.savingSchedule}
+      syncingNow={automatic.syncingNow}
       error={automatic.error}
       loading={automatic.loading}
       busy={automatic.busy || busy}
@@ -489,7 +531,10 @@ export function SyncCenterSection(props: SyncCenterProps) {
         automatic.set(enabled, provider?.id, localReadOnlyPlugins)
       }
       onRead={automatic.read}
+      onSyncNow={automatic.syncNow}
+      onConfigure={automatic.configure}
       onDiagnostics={automatic.diagnostics}
+      onDescribePairing={describePairing}
       onRetire={automatic.retire}
       onCancelCollection={automatic.cancelCollection}
     />
@@ -519,13 +564,21 @@ export function SyncCenterSection(props: SyncCenterProps) {
     }
     return (
       <div className="page-enter">
-        {automaticSection}
+        {automatic.status?.registration && automaticSection}
         <FirstRunView setting={props.setting} onOpenProvider={openProvider} />
         <GroupCard>{databaseRow}</GroupCard>
       </div>
     );
   }
 
+  const effectiveMode: "incremental" | "overwrite" = automatic.blocked
+    ? "incremental"
+    : selectedMode;
+  const providerRealtime = syncProviderSupportsRealtime(
+    plugins?.sync,
+    provider.id,
+    provider.stored(props.setting)
+  );
   const databaseName = props.versions?.databaseName ?? props.activeDatabase;
   const lastSyncTime = databaseName ? readLastSyncTime(databaseName) : null;
   const lastSyncText = lastSyncTime
@@ -541,44 +594,126 @@ export function SyncCenterSection(props: SyncCenterProps) {
 
   return (
     <div className="page-enter space-y-1">
-      {automaticSection}
-      {originalProvider && originalProvider !== provider.id && (
-        <p role="alert" className="text-danger text-tau-sm px-[18px] py-2">
-          {syncTranslator.t("automatic.providerFixed")}
-        </p>
-      )}
       {!automatic.blocked && (
-        <SyncHero hero={hero} lastSyncText={lastSyncText} versions={props.versions} />
-      )}
-      <PairLibrarySection key={props.activeDatabase} providerId={provider.id} />
-      {props.isSyncing && props.syncProgress && (
-        <div className="setting-group px-[18px] py-4">
-          <ProgressStatus
-            value={props.syncProgress.value}
-            label={formatDatabaseSyncStatus(props.syncProgress.status, locale)}
-          />
-        </div>
+        <>
+          <GroupLabel>{syncTranslator.t("mode.title")}</GroupLabel>
+          <GroupCard>
+            <div role="radiogroup" aria-label={syncTranslator.t("mode.title")}>
+              <label className="flex w-full items-center gap-3 px-4 py-3 text-left has-[:focus-visible]:shadow-[var(--tau-focus-ring)]">
+                <input
+                  type="radio"
+                  name={modeName}
+                  value="incremental"
+                  checked={effectiveMode === "incremental"}
+                  onChange={() => setSelectedMode("incremental")}
+                  className="sr-only"
+                />
+                <span className="bg-accent-soft text-accent-text grid size-8 shrink-0 place-items-center rounded-xl">
+                  <Zap size={15} strokeWidth={2} aria-hidden="true" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="text-ink-1 text-tau-body inline-flex items-center gap-1.5 font-semibold">
+                    <span>{syncTranslator.t("mode.incremental")}</span>
+                    <span className="bg-accent-soft text-accent-text text-tau-micro rounded-full px-2 py-0.5 font-semibold">
+                      {syncTranslator.t("mode.incrementalBadge")}
+                    </span>
+                  </span>
+                  <span className="text-ink-3 text-tau-sm mt-0.5 block">
+                    {syncTranslator.t("mode.incrementalDesc")}
+                  </span>
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={`grid size-4 shrink-0 place-items-center rounded-full border-2 ${
+                    effectiveMode === "incremental" ? "border-accent" : "border-line-1"
+                  }`}
+                >
+                  {effectiveMode === "incremental" && (
+                    <span className="bg-accent size-2 rounded-full" />
+                  )}
+                </span>
+              </label>
+              <label className="border-line-2 flex w-full items-center gap-3 border-t px-4 py-3 text-left has-[:focus-visible]:shadow-[var(--tau-focus-ring)]">
+                <input
+                  type="radio"
+                  name={modeName}
+                  value="overwrite"
+                  checked={effectiveMode === "overwrite"}
+                  onChange={() => setSelectedMode("overwrite")}
+                  className="sr-only"
+                />
+                <span className="bg-info-soft text-info grid size-8 shrink-0 place-items-center rounded-xl">
+                  <Layers size={15} strokeWidth={2} aria-hidden="true" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="text-ink-1 text-tau-body block font-semibold">
+                    {syncTranslator.t("mode.overwrite")}
+                  </span>
+                  <span className="text-ink-3 text-tau-sm mt-0.5 block">
+                    {syncTranslator.t("mode.overwriteDesc")}
+                  </span>
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={`grid size-4 shrink-0 place-items-center rounded-full border-2 ${
+                    effectiveMode === "overwrite" ? "border-accent" : "border-line-1"
+                  }`}
+                >
+                  {effectiveMode === "overwrite" && (
+                    <span className="bg-accent size-2 rounded-full" />
+                  )}
+                </span>
+              </label>
+            </div>
+          </GroupCard>
+        </>
       )}
 
-      {!automatic.blocked && (
-        <div className="flex gap-2.5 pt-3">
-          {hero.tone === "error" && (
-            <ActionButton
-              label={syncTranslator.t("provider.check", { name: provider.name })}
-              emphasis={false}
-              busy={false}
-              disabled={busy}
-              onClick={() => openProvider(provider.id)}
-            />
+      {effectiveMode === "incremental" ? (
+        <>
+          {automaticSection}
+          {originalProvider && originalProvider !== provider.id && (
+            <p role="alert" className="text-danger text-tau-sm px-[18px] py-2">
+              {syncTranslator.t("automatic.providerFixed")}
+            </p>
           )}
-          <ActionButton
-            label={hero.primaryLabel}
-            emphasis={hero.primaryEmphasis || hero.tone === "error"}
-            busy={syncing || (checking && hero.primaryAction === "check")}
-            disabled={busy}
-            onClick={() => void runPrimary()}
+          <PairLibrarySection key={props.activeDatabase} providerId={provider.id} />
+        </>
+      ) : (
+        <>
+          <SyncHero
+            hero={hero}
+            lastSyncText={lastSyncText}
+            versions={props.versions}
+            onOpenHelp={setHelpTopic}
           />
-        </div>
+          {props.isSyncing && props.syncProgress && (
+            <div className="setting-group px-[18px] py-4">
+              <ProgressStatus
+                value={props.syncProgress.value}
+                label={formatDatabaseSyncStatus(props.syncProgress.status, locale)}
+              />
+            </div>
+          )}
+          <div className="flex gap-2.5 pt-3">
+            {hero.tone === "error" && (
+              <ActionButton
+                label={syncTranslator.t("provider.check", { name: provider.name })}
+                emphasis={false}
+                busy={false}
+                disabled={busy}
+                onClick={() => openProvider(provider.id)}
+              />
+            )}
+            <ActionButton
+              label={hero.primaryLabel}
+              emphasis={hero.primaryEmphasis || hero.tone === "error"}
+              busy={syncing || (checking && hero.primaryAction === "check")}
+              disabled={busy}
+              onClick={() => void runPrimary()}
+            />
+          </div>
+        </>
       )}
 
       <GroupLabel>{syncTranslator.t("service.syncTo")}</GroupLabel>
@@ -591,7 +726,14 @@ export function SyncCenterSection(props: SyncCenterProps) {
         >
           <LetterTile letter={provider.tile.letter} className={provider.tile.className} />
           <span className="min-w-0 flex-1">
-            <span className="text-ink-1 text-tau-body block font-medium">{provider.name}</span>
+            <span className="text-ink-1 text-tau-body inline-flex flex-wrap items-center gap-1.5 font-medium">
+              <span>{provider.name}</span>
+              {providerRealtime && (
+                <span className="bg-accent-soft text-accent-text text-tau-micro rounded-full px-2 py-0.5 font-semibold">
+                  {syncTranslator.t("provider.realtimeSupported")}
+                </span>
+              )}
+            </span>
             <span className="text-ink-3 text-tau-sm block truncate">
               {syncing ? syncTranslator.t("service.cannotSwitch") : provider.summary(props.setting)}
             </span>
@@ -603,7 +745,7 @@ export function SyncCenterSection(props: SyncCenterProps) {
       <GroupLabel>{syncTranslator.t("contents")}</GroupLabel>
       <GroupCard>
         {databaseRow}
-        {!automatic.blocked && (
+        {effectiveMode === "overwrite" && (
           <GroupRow onClick={() => props.onOpenModule("sync-status-resource")}>
             <span className="bg-tag-4-soft text-tag-4 grid h-[34px] w-[34px] shrink-0 place-items-center rounded-xl">
               <ImageIcon size={17} strokeWidth={1.9} aria-hidden="true" />
@@ -633,7 +775,7 @@ export function SyncCenterSection(props: SyncCenterProps) {
         )}
       </GroupCard>
 
-      {!automatic.blocked && (
+      {effectiveMode === "overwrite" && (
         <>
           {props.onUpdateSetting && (
             <>
@@ -743,6 +885,7 @@ export function SyncCenterSection(props: SyncCenterProps) {
           />
         </>
       )}
+      <SyncHelpSheet topic={helpTopic} onClose={() => setHelpTopic(null)} />
     </div>
   );
 }

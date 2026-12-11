@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useMemoizedFn } from "ahooks";
-import { Button, Input } from "@tau/ui";
+import { QrCode } from "lucide-react";
+import { Button, Input, Panel, toast } from "@tau/ui";
 import type { ReplicaLibraryPairingOperation } from "@tau/database-replication/main/library-pairing";
+import { readReplicaPairing } from "@tau/database-replication/registration";
+import { decodeQrFromImageFile } from "@tau/shared/qr-code";
 import {
   beginReplicaLibraryPairing,
   continueReplicaLibraryPairing,
@@ -10,7 +13,6 @@ import {
   readLibraryCatalog,
   readReplicaLibraryPairing,
   retainReplicaLibraryPairing,
-  describeReplicaLibrary,
 } from "@/commands/library-storage";
 import { connectDatabaseByName } from "@/commands/database";
 import { selectFile } from "@/commands/file";
@@ -22,18 +24,22 @@ import { useSyncI18n } from "../sync/i18n";
 export function PairLibrarySection({ providerId, ready }: { providerId: string; ready: boolean }) {
   const { t } = useSyncI18n();
   const queries = useQueryClient();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [operation, setOperation] = useState<ReplicaLibraryPairingOperation>();
   const [loaded, setLoaded] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [name, setName] = useState("");
   const [parent, setParent] = useState("");
   const [pairing, setPairing] = useState("");
   const [busy, setBusy] = useState(false);
+  const [decodingQr, setDecodingQr] = useState(false);
   const [error, setError] = useState("");
-  const [localPairing, setLocalPairing] = useState("");
   const live = useRef({ active: true });
   const pending =
     operation && operation.phase !== "complete" && !operation.retained ? operation : undefined;
   const pendingId = pending?.request.id;
+  const isOpen = expanded || Boolean(pending) || Boolean(operation?.retained);
+
   const retain = async (retained: boolean) => {
     if (!operation || busy) return;
     setBusy(true);
@@ -48,6 +54,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
       if (live.current.active) setBusy(false);
     }
   };
+
   const read = useMemoizedFn(async () => {
     const owner = live.current;
     try {
@@ -65,6 +72,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
         setError(failure instanceof Error ? failure.message : String(failure));
     }
   });
+
   const choose = async () => {
     try {
       const result = await selectFile({ properties: ["openDirectory", "createDirectory"] });
@@ -74,6 +82,28 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
         setError(failure instanceof Error ? failure.message : String(failure));
     }
   };
+
+  const importQrImage = async (file: File | undefined) => {
+    if (!file) return;
+    setDecodingQr(true);
+    setError("");
+    try {
+      const decoded = await decodeQrFromImageFile(file);
+      if (!decoded) {
+        setError(t("pair.qrNotFound"));
+        return;
+      }
+      readReplicaPairing(decoded.trim());
+      setPairing(decoded.trim());
+      toast.success(t("pair.qrLoaded"));
+    } catch {
+      setError(t("pair.qrInvalid"));
+    } finally {
+      setDecodingQr(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
   useEffect(() => {
     const current = { active: true };
     live.current = current;
@@ -82,11 +112,13 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
       current.active = false;
     };
   }, [read]);
+
   useEffect(() => {
     if (!pendingId) return;
     const timer = setInterval(() => void read(), 1000);
     return () => clearInterval(timer);
   }, [pendingId, read]);
+
   const run = async () => {
     if (busy || !loaded || !ready) return;
     setBusy(true);
@@ -120,96 +152,116 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
       }
     }
   };
-  const describe = async () => {
-    if (busy) return;
-    setBusy(true);
-    setError("");
-    const current = live.current;
-    try {
-      const value = await describeReplicaLibrary();
-      if (current.active) setLocalPairing(value);
-    } catch (failure) {
-      if (current.active) setError(failure instanceof Error ? failure.message : String(failure));
-    } finally {
-      if (current.active) setBusy(false);
-    }
-  };
+
   return (
-    <SettingsGroup
-      title={t("pair.title")}
-      description={t(pending ? "pair.retained" : "pair.description")}
-    >
-      <div className="space-y-3">
-        <Button disabled={busy} onClick={() => void describe()}>
-          {t("pair.describe")}
-        </Button>
-        {localPairing && (
-          <textarea
-            aria-label={t("pair.localInfo")}
-            rows={4}
-            readOnly
-            value={localPairing}
-            onFocus={event => event.target.select()}
-            className="bg-page text-ink-1 text-tau-body w-full rounded-lg p-3"
-          />
-        )}
-        {pending ? (
-          <p className="text-tau-body text-ink-1">{pending.request.name}</p>
-        ) : (
-          <>
-            <label className="text-tau-meta text-ink-2 block">
-              {t("pair.name")}
-              <Input
-                value={name}
-                disabled={busy || !loaded}
-                onChange={event => setName(event.target.value)}
-              />
-            </label>
-            <label className="text-tau-meta text-ink-2 block">
-              {t("pair.code")}
-              <textarea
-                className="bg-page text-ink-1 text-tau-body w-full rounded-lg px-3 py-2"
-                rows={4}
-                value={pairing}
-                disabled={busy || !loaded}
-                onChange={event => setPairing(event.target.value)}
-              />
-            </label>
-            <div className="flex items-center gap-2">
-              <span className="text-tau-meta text-ink-2 min-w-0 flex-1 break-all">{parent}</span>
-              <Button disabled={busy || !loaded} onClick={() => void choose()}>
-                {t("pair.location")}
-              </Button>
-            </div>
-          </>
-        )}
-        {error && (
-          <p role="alert" className="text-danger text-tau-meta">
-            {error}
-          </p>
-        )}
-        <div className="flex gap-2">
-          {(pending || operation?.retained) && (
-            <Button disabled={busy} onClick={() => void retain(Boolean(pending))}>
-              {t(pending ? "pair.retain" : "pair.resumeRetained")}
+    <SettingsGroup bare>
+      <Panel pad="none" className="rounded-[14px] px-4 py-3.5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-tau-body text-ink-1 font-medium">{t("pair.title")}</div>
+            <p className="text-tau-sm text-ink-2 mt-0.5">
+              {t(pending ? "pair.retained" : "pair.description")}
+            </p>
+          </div>
+          {!pending && !operation?.retained && (
+            <Button size="sm" variant="secondary" onClick={() => setExpanded(value => !value)}>
+              {isOpen ? t("pair.collapse") : t("pair.expand")}
             </Button>
           )}
-          {!loaded && <Button onClick={() => void read()}>{t("action.retry")}</Button>}
-          <Button
-            variant="primary"
-            loading={busy}
-            disabled={
-              !ready ||
-              !loaded ||
-              busy ||
-              (!pending && (!name.trim() || !pairing.trim() || !parent))
-            }
-            onClick={() => void run()}
-          >
-            {t(pending ? "pair.continue" : "pair.add")}
-          </Button>
         </div>
-      </div>
+
+        {isOpen && (
+          <div className="border-line-2 mt-3.5 space-y-3 border-t pt-3.5">
+            {pending ? (
+              <p className="text-tau-body text-ink-1 font-medium">{pending.request.name}</p>
+            ) : (
+              <>
+                <label className="text-tau-meta text-ink-2 block space-y-1.5">
+                  <span>{t("pair.name")}</span>
+                  <Input
+                    value={name}
+                    disabled={busy || !loaded}
+                    onChange={event => setName(event.target.value)}
+                  />
+                </label>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="desktop-pair-code-input" className="text-tau-meta text-ink-2">
+                      {t("pair.code")}
+                    </label>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={event => void importQrImage(event.currentTarget.files?.[0])}
+                    />
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={QrCode}
+                      loading={decodingQr}
+                      disabled={busy || !loaded}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      {t("pair.importQrImage")}
+                    </Button>
+                  </div>
+                  <textarea
+                    id="desktop-pair-code-input"
+                    className="border-line-1 bg-surface text-ink-1 font-tau-mono text-tau-sm w-full rounded-[10px] border px-3 py-2 outline-none focus:border-[var(--tau-accent)]"
+                    rows={3}
+                    value={pairing}
+                    disabled={busy || !loaded}
+                    onChange={event => setPairing(event.target.value)}
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="font-tau-mono text-tau-sm text-ink-2 min-w-0 flex-1 break-all">
+                    {parent}
+                  </span>
+                  <Button size="sm" disabled={busy || !loaded} onClick={() => void choose()}>
+                    {t("pair.location")}
+                  </Button>
+                </div>
+              </>
+            )}
+
+            {error && (
+              <p role="alert" className="text-danger text-tau-meta">
+                {error}
+              </p>
+            )}
+
+            <div className="flex flex-wrap gap-2">
+              {(pending || operation?.retained) && (
+                <Button size="sm" disabled={busy} onClick={() => void retain(Boolean(pending))}>
+                  {t(pending ? "pair.retain" : "pair.resumeRetained")}
+                </Button>
+              )}
+              {!loaded && (
+                <Button size="sm" onClick={() => void read()}>
+                  {t("action.retry")}
+                </Button>
+              )}
+              <Button
+                variant="primary"
+                size="sm"
+                loading={busy}
+                disabled={
+                  !ready ||
+                  !loaded ||
+                  busy ||
+                  (!pending && (!name.trim() || !pairing.trim() || !parent))
+                }
+                onClick={() => void run()}
+              >
+                {t(pending ? "pair.continue" : "pair.add")}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Panel>
     </SettingsGroup>
   );
 }

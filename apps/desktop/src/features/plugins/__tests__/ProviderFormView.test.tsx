@@ -9,6 +9,7 @@ import {
   type PluginContext,
   type PluginProviderSettingsDefinition,
   type ProviderForm,
+  type JsonValue,
 } from "@tau/plugins";
 import {
   createSettingsDraftController,
@@ -19,12 +20,18 @@ import { UiProvider } from "@tau/ui";
 import useSettingStore, { EImageBed, ESync } from "@/stores/useSettingStore";
 import type { RegisteredPluginSettings } from "@/app/plugins/runtime";
 import { PluginSettingsView } from "../views/PluginSettingsView";
-import { ProviderFormView } from "../components/ProviderFormView";
+import {
+  ProviderFormView,
+  useStorageBinding,
+  type ProviderFormBinding,
+} from "../components/ProviderFormView";
 
 const mocks = vi.hoisted(() => ({
   saveSync: vi.fn(async () => undefined),
   saveUpload: vi.fn(async () => undefined),
-  probe: vi.fn(async () => ({ version: 3 })),
+  probe: vi.fn<(pluginId: string, config: JsonValue) => Promise<{ version: number }>>(async () => ({
+    version: 3,
+  })),
 }));
 vi.mock("@/commands/plugin-local", () => ({
   savePluginSyncConfig: mocks.saveSync,
@@ -492,4 +499,55 @@ it("提供方分组标题换语保留字段节点、密钥显示状态与未保�
   } finally {
     await act(async () => desktopLocaleSource.setLocale(original));
   }
+});
+
+it("新配置检测失败后，旧配置的迟到成功不能清除当前错误", async () => {
+  const firstConfig = { secret: "first", bucket: "first", prefix: "" };
+  const secondConfig = { secret: "second", bucket: "second", prefix: "" };
+  const configured = definition("sync");
+  if (!configured.form) throw new Error("Provider form fixture is missing");
+  const form = configured.form;
+  const storeConfig = (config: typeof firstConfig) =>
+    useSettingStore.setState(state => ({
+      setting: {
+        ...state.setting,
+        sync: {
+          ...state.setting.sync,
+          plugin: { id: "test.s3", configurations: { "test.s3": config } },
+        },
+      },
+    }));
+  let binding: ProviderFormBinding | undefined;
+  function Screen() {
+    binding = useStorageBinding("sync", "test.s3", "S3", form);
+    return binding.extraSection;
+  }
+  const probe = (config: typeof firstConfig) => {
+    if (!binding?.afterSave) throw new Error("binding not mounted");
+    return binding.afterSave(config).catch(() => undefined);
+  };
+  let finishFirst: (value: { version: number }) => void = () => undefined;
+  const firstResult = new Promise<{ version: number }>(resolve => {
+    finishFirst = resolve;
+  });
+  const failure = new Error("second-config-unreachable");
+  mocks.probe.mockImplementation((_id, config) =>
+    config === firstConfig ? firstResult : Promise.reject(failure)
+  );
+  storeConfig(firstConfig);
+  await act(async () => root.render(<Screen />));
+  let first: Promise<unknown> | undefined;
+  await act(async () => {
+    first = probe(firstConfig);
+  });
+  await act(async () => storeConfig(secondConfig));
+  await act(async () => {
+    await probe(secondConfig);
+  });
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain(failure.message);
+  await act(async () => {
+    finishFirst({ version: 1 });
+    await first;
+  });
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain(failure.message);
 });

@@ -372,3 +372,12 @@ export class RendererUploadRegistry {
     }
   }
 }
+
+export {
+  deriveRealtimeUrlHint,
+  probeSyncProviderRealtime,
+  REVERSE_PROXY_WS_SNIPPET,
+  syncProviderSupportsRealtime,
+  type RealtimeUrlHint,
+  type SyncRealtimeProbeState,
+} from "./sync-probe";

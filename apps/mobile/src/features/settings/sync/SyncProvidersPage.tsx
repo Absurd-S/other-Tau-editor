@@ -3,7 +3,9 @@
 import { syncTranslator, useSyncI18n } from "./i18n";
 import { useRef } from "react";
 import { Check, ChevronRight, Info, LoaderCircle, Plus } from "lucide-react";
+import { syncProviderSupportsRealtime } from "@tau/plugins/provider-host";
 import { PortalScope } from "@tau/ui";
+import { useMobilePlugins } from "../../../app/plugins/context";
 import { GroupLabel } from "../../../components/GroupLabel";
 import { PageHeader } from "../../../components/PageHeader";
 import { useAppContext } from "../../../app/AppContext";
@@ -20,6 +22,7 @@ export function SyncProvidersPage() {
   const scrollRef = useRef<HTMLDivElement>(null);
   useEdgeFade(scrollRef);
   const providers = useSyncProviders();
+  const plugins = useMobilePlugins();
   const switcher = useSyncSwitch();
   const setting = app.syncSettings.safeSetting;
   const current = setting?.sync.active === "plugin" ? setting.sync.plugin?.id : undefined;
@@ -43,6 +46,11 @@ export function SyncProvidersPage() {
                 providers.map(provider => {
                   const configured = provider.isConfigured(setting);
                   const isCurrent = provider.id === current;
+                  const realtime = syncProviderSupportsRealtime(
+                    plugins?.sync,
+                    provider.id,
+                    provider.stored(setting)
+                  );
                   return (
                     <GroupRow
                       key={provider.id}
@@ -60,8 +68,13 @@ export function SyncProvidersPage() {
                         className={provider.tile.className}
                       />
                       <span className="min-w-0 flex-1">
-                        <span className="text-ink-1 text-tau-body block font-medium">
-                          {provider.name}
+                        <span className="text-ink-1 text-tau-body inline-flex flex-wrap items-center gap-1.5 font-medium">
+                          <span>{provider.name}</span>
+                          {realtime && (
+                            <span className="bg-accent-soft text-accent-text text-tau-micro rounded-full px-2 py-0.5 font-semibold">
+                              {syncTranslator.t("provider.realtimeSupported")}
+                            </span>
+                          )}
                         </span>
                         <span className="text-ink-3 text-tau-sm block truncate">
                           {provider.summary(setting)}
