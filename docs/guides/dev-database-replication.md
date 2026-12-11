@@ -123,3 +123,14 @@ pnpm check:docs
 ```
 
 按改动范围执行包级类型检查及现有复制 eval、移动捕获、业务回放与衍生队列测试。新增测试只覆盖具体契约回归，不断言文案、类名、常量清单或实现快照；具体投入规则见 [仓库约定](/AGENTS.md)。
+
+## 8. 隔离现场的只读历史审计
+
+停止业务写入后，先导出一致的库副本，运行 `full-receiver-audit/run.mjs --physical` 生成物理对账证明，再把同一对文件与证明交给历史审计。审计前后文件哈希必须一致。
+
+`--history-scoped` 保留真实全库的规模门槛；受控新建的小库使用 `--history-constructed`。新建库模式要求有效的物理证明，并将实际重放的当前文档数量与证明中的全部状态行对账，不跳过正文、历史或资源校验。它不能代替真实老库的规模验收。
+
+```bash
+node apps/desktop/src-electron/eval/replication/full-receiver-audit/run.mjs --physical source.db target.db physical-proof.json
+node apps/desktop/src-electron/eval/replication/full-receiver-audit/run.mjs --history-constructed source.db target.db history-output physical-proof.json
+```

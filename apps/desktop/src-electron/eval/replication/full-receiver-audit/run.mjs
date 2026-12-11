@@ -14,7 +14,8 @@ const physicalPrepared = process.argv[2] === "--physical-prepared";
 const physicalOnly = process.argv[2] === "--physical" || physicalPrepared;
 const negativeControls = process.argv[2] === "--negative-controls";
 const localScopeControls = process.argv[2] === "--local-scope-controls";
-const historyScoped = process.argv[2] === "--history-scoped";
+const historyConstructed = process.argv[2] === "--history-constructed";
+const historyScoped = process.argv[2] === "--history-scoped" || historyConstructed;
 const historyOnly = process.argv[2] === "--history" || historyScoped;
 const nativeMode = ["--native-history", "--native-resources", "--typed-plugin"].includes(
   process.argv[2]
@@ -39,7 +40,7 @@ const args = process.argv
 assert.equal(
   args.length,
   physicalPrepared || historyScoped ? 4 : partial ? 3 : 1,
-  "Expected receiver root; --physical/--history/--negative-controls/--local-scope-controls/--legacy-metadata/--metadata source target output; --physical-prepared source target output preparation-manifest; --history-scoped source target output physical-proof; --native-history/--native-resources/--typed-plugin/--full-business/--phone-capacity/--plugin-sdk/--chat-session output"
+  "Expected receiver root; --physical/--history/--negative-controls/--local-scope-controls/--legacy-metadata/--metadata source target output; --physical-prepared source target output preparation-manifest; --history-scoped/--history-constructed source target output physical-proof; --native-history/--native-resources/--typed-plugin/--full-business/--phone-capacity/--plugin-sdk/--chat-session output"
 );
 const output = join(
   physicalOnly || legacyMetadata || metadataOnly ? dirname(args[2]) : partial ? args[2] : args[0],
@@ -149,7 +150,13 @@ const command = chatSession
                     join(directory, "history.cjs"),
                     ...args.slice(0, 3),
                     support,
-                    ...(historyScoped ? ["--scope-proof", args[3]] : []),
+                    ...(historyScoped
+                      ? [
+                          "--scope-proof",
+                          args[3],
+                          ...(historyConstructed ? ["--constructed-library"] : []),
+                        ]
+                      : []),
                   ]
                 : physicalOnly
                   ? [

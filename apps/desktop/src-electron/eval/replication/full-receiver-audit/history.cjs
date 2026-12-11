@@ -21,6 +21,9 @@ const expectedInputs =
       )
     : new Map();
 const explicitInputsOnly = process.argv[7] === "--explicit-input-only";
+const constructedLibrary = process.argv[8] === "--constructed-library";
+assert(!process.argv[8] || constructedLibrary, "unknown-history-audit-mode");
+assert(!constructedLibrary || scoped, "constructed-history-needs-physical-proof");
 assert(!process.argv[7] || explicitInputsOnly || scoped, "unknown-history-audit-scope");
 if (process.argv[6] && !scoped) assert(expectedInputs.size, "expected-document-input-scan-empty");
 const text = node =>
@@ -153,6 +156,19 @@ for (const file of names) {
   if (explicitInputsOnly) {
     assert(expectedInputs.size > 0, "explicit-document-input-scan-empty");
     assert.equal(current.size, expectedInputs.size, "unaccounted-constructed-document");
+  } else if (constructedLibrary) {
+    const counts = scopeProof.tables.content_document_states;
+    const unbound = file === names[0] ? "unboundSourceRows" : "unboundTargetRows";
+    assert(
+      counts && Number.isSafeInteger(counts.boundRows) && Number.isSafeInteger(counts[unbound]),
+      "constructed-current-state-count-witness-missing"
+    );
+    assert(counts.boundRows + counts[unbound] > 0, "constructed-history-scan-empty");
+    assert.equal(
+      current.size + local.current.size,
+      counts.boundRows + counts[unbound],
+      "constructed-current-state-scan-incomplete"
+    );
   } else assert(current.size + local.current.size > 4000);
   assert.equal(local.current.size, localDocuments.size, "missing-local-current-document");
   const versions = new Map(
@@ -303,7 +319,8 @@ if (scoped) {
 }
 const report = {
   passed: true,
-  fullLibraryScaleRequired: !explicitInputsOnly,
+  fullLibraryScaleRequired: !explicitInputsOnly && !constructedLibrary,
+  constructedLibrary,
   readOnlyIndependentAudit: true,
   sourceOnly: false,
   scope: expectedInputs.size
