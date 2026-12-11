@@ -54,6 +54,7 @@ const integer = (value: unknown) => {
 /** 原表行的变更由上层在同一事务中完成；私有旧材料只能使用本机留底。 */
 export class RecoveryRowStore {
   readonly #tables = new Map<string, Table>();
+  readonly #reads = new Map<string, Database.Statement>();
   readonly #schema: unknown;
   readonly #records: string;
   readonly #parts: string;
@@ -68,6 +69,17 @@ export class RecoveryRowStore {
     this.#schema = db.pragma("schema_version", { simple: true });
     this.#records = storage === "local" ? "local_recovery_records" : "recovery_records";
     this.#parts = storage === "local" ? "local_recovery_record_parts" : "recovery_record_parts";
+  }
+  private statement(sql: string): Database.Statement {
+    let query = this.#reads.get(sql);
+    if (!query) query = this.db.prepare(sql);
+    else this.#reads.delete(sql);
+    this.#reads.set(sql, query);
+    if (this.#reads.size > 128) {
+      const oldest = this.#reads.keys().next().value;
+      if (oldest !== undefined) this.#reads.delete(oldest);
+    }
+    return query;
   }
   private table(name: string): Table {
     if (
@@ -104,10 +116,9 @@ export class RecoveryRowStore {
     if (ref.key.length !== table.keys.length) throw new Error("保全主键列数不符");
     return table.columns.map(column => {
       const name = quoteIdentifier(column.name);
-      const rows = this.db
-        .prepare(
-          `SELECT typeof(${name}),CASE WHEN typeof(${name}) IN('text','blob') THEN length(CAST(${name} AS BLOB)) ELSE 0 END,CASE WHEN typeof(${name}) IN('integer','real') THEN ${name} ELSE NULL END FROM ${quoteIdentifier(ref.table)} WHERE ${table.where} LIMIT 2`
-        )
+      const rows = this.statement(
+        `SELECT typeof(${name}),CASE WHEN typeof(${name}) IN('text','blob') THEN length(CAST(${name} AS BLOB)) ELSE 0 END,CASE WHEN typeof(${name}) IN('integer','real') THEN ${name} ELSE NULL END FROM ${quoteIdentifier(ref.table)} WHERE ${table.where} LIMIT 2`
+      )
         .raw()
         .safeIntegers(true)
         .all(...ref.key.map(binding)) as unknown[][];
@@ -146,11 +157,9 @@ export class RecoveryRowStore {
         write(bytes);
         continue;
       }
-      const query = this.db
-        .prepare(
-          `SELECT substr(CAST(${quoteIdentifier(cell.column.name)} AS BLOB),?,?) FROM ${quoteIdentifier(ref.table)} WHERE ${table.where}`
-        )
-        .pluck();
+      const query = this.statement(
+        `SELECT substr(CAST(${quoteIdentifier(cell.column.name)} AS BLOB),?,?) FROM ${quoteIdentifier(ref.table)} WHERE ${table.where}`
+      ).pluck();
       for (let offset = 0; offset < cell.bytes; offset += RECOVERY_PART_BYTES) {
         const count = Math.min(RECOVERY_PART_BYTES, cell.bytes - offset);
         const bytes = query.get(offset + 1, count, ...ref.key.map(binding));
