@@ -17,6 +17,7 @@ overrides:
 patchedDependencies:
   '@earendil-works/pi-agent-core@1.5.2': b69038e90905e4c3c0f441ad45381c7677426b0c89fa65829099977855c4f949
   '@earendil-works/pi-coding-agent@1.5.2': ef53b8544affa655c1170c5de962a258793667883b16f5b66d2079e447ded3b4
+  '@embedpdf/plugin-annotation@3.5.0': ada4d06c60f3c25d734b4f401585c29d958c3b34b96fa59a23928dd98f94c0c0
   better-sqlite3@12.10.0: 28e507a141733e7011377e4879c00f5fc51e4360f7736bbfeee8fe8ed0c8126f
   lib0@0.2.117: 7018d9bf0b5dff72f694c40dc271b56dd065de05ab53005bc64a1a309b2d0199
   slate-dom@0.126.0: 14d4506500ba5a5aae47f8aa880d9b0262a6cb1f1057a01bf913c3e0005ebd14
@@ -14945,7 +14946,7 @@ snapshots:
       '@embedpdf/core-js-sandbox': 3.5.0
       '@embedpdf/engine-core': 3.5.0
 
-  '@embedpdf/plugin-annotation@3.5.0':
+  '@embedpdf/plugin-annotation@3.5.0(patch_hash=ada4d06c60f3c25d734b4f401585c29d958c3b34b96fa59a23928dd98f94c0c0)':
     dependencies:
       '@embedpdf/core': 3.5.0
       '@embedpdf/core-acrojs': 3.5.0
@@ -14963,14 +14964,14 @@ snapshots:
     dependencies:
       '@embedpdf/core': 3.5.0
       '@embedpdf/engine-core': 3.5.0
-      '@embedpdf/plugin-annotation': 3.5.0
+      '@embedpdf/plugin-annotation': 3.5.0(patch_hash=ada4d06c60f3c25d734b4f401585c29d958c3b34b96fa59a23928dd98f94c0c0)
       '@embedpdf/plugin-stage': 3.5.0
 
   '@embedpdf/plugin-commands@3.5.0':
     dependencies:
       '@embedpdf/core': 3.5.0
       '@embedpdf/core-ui': 3.5.0
-      '@embedpdf/plugin-annotation': 3.5.0
+      '@embedpdf/plugin-annotation': 3.5.0(patch_hash=ada4d06c60f3c25d734b4f401585c29d958c3b34b96fa59a23928dd98f94c0c0)
       '@embedpdf/plugin-i18n': 3.5.0
       '@embedpdf/plugin-interaction': 3.5.0
       '@embedpdf/plugin-render': 3.5.0
@@ -14996,7 +14997,7 @@ snapshots:
       '@embedpdf/core-js-sandbox': 3.5.0
       '@embedpdf/engine-core': 3.5.0
       '@embedpdf/plugin-actions': 3.5.0
-      '@embedpdf/plugin-annotation': 3.5.0
+      '@embedpdf/plugin-annotation': 3.5.0(patch_hash=ada4d06c60f3c25d734b4f401585c29d958c3b34b96fa59a23928dd98f94c0c0)
       '@embedpdf/plugin-fonts': 3.5.0
       '@embedpdf/plugin-i18n': 3.5.0
       '@embedpdf/plugin-interaction': 3.5.0
@@ -15024,7 +15025,7 @@ snapshots:
       '@embedpdf/core-geometry': 3.5.0
       '@embedpdf/engine-core': 3.5.0
       '@embedpdf/plugin-actions': 3.5.0
-      '@embedpdf/plugin-annotation': 3.5.0
+      '@embedpdf/plugin-annotation': 3.5.0(patch_hash=ada4d06c60f3c25d734b4f401585c29d958c3b34b96fa59a23928dd98f94c0c0)
       '@embedpdf/plugin-interaction': 3.5.0
       '@embedpdf/plugin-stage': 3.5.0
 
@@ -15033,7 +15034,7 @@ snapshots:
       '@embedpdf/core': 3.5.0
       '@embedpdf/core-geometry': 3.5.0
       '@embedpdf/engine-core': 3.5.0
-      '@embedpdf/plugin-annotation': 3.5.0
+      '@embedpdf/plugin-annotation': 3.5.0(patch_hash=ada4d06c60f3c25d734b4f401585c29d958c3b34b96fa59a23928dd98f94c0c0)
       '@embedpdf/plugin-interaction': 3.5.0
 
   '@embedpdf/plugin-metadata@3.5.0':
@@ -15059,7 +15060,7 @@ snapshots:
       '@embedpdf/core': 3.5.0
       '@embedpdf/core-geometry': 3.5.0
       '@embedpdf/engine-core': 3.5.0
-      '@embedpdf/plugin-annotation': 3.5.0
+      '@embedpdf/plugin-annotation': 3.5.0(patch_hash=ada4d06c60f3c25d734b4f401585c29d958c3b34b96fa59a23928dd98f94c0c0)
       '@embedpdf/plugin-search': 3.5.0
       '@embedpdf/plugin-selection': 3.5.0
 
@@ -15092,7 +15093,7 @@ snapshots:
       '@embedpdf/core': 3.5.0
       '@embedpdf/core-signature': 3.5.0
       '@embedpdf/engine-core': 3.5.0
-      '@embedpdf/plugin-annotation': 3.5.0
+      '@embedpdf/plugin-annotation': 3.5.0(patch_hash=ada4d06c60f3c25d734b4f401585c29d958c3b34b96fa59a23928dd98f94c0c0)
       '@embedpdf/plugin-form': 3.5.0
       '@embedpdf/plugin-interaction': 3.5.0
       '@embedpdf/plugin-stamp': 3.5.0
@@ -15112,7 +15113,7 @@ snapshots:
       '@embedpdf/core-js-sandbox': 3.5.0
       '@embedpdf/engine-core': 3.5.0
       '@embedpdf/plugin-actions': 3.5.0
-      '@embedpdf/plugin-annotation': 3.5.0
+      '@embedpdf/plugin-annotation': 3.5.0(patch_hash=ada4d06c60f3c25d734b4f401585c29d958c3b34b96fa59a23928dd98f94c0c0)
       '@embedpdf/plugin-form': 3.5.0
 
   '@embedpdf/plugin-view-manager@3.5.0':
@@ -15128,7 +15129,7 @@ snapshots:
       '@embedpdf/core-stage': 3.5.0
       '@embedpdf/core-ui': 3.5.0
       '@embedpdf/plugin-actions': 3.5.0
-      '@embedpdf/plugin-annotation': 3.5.0
+      '@embedpdf/plugin-annotation': 3.5.0(patch_hash=ada4d06c60f3c25d734b4f401585c29d958c3b34b96fa59a23928dd98f94c0c0)
       '@embedpdf/plugin-attachment': 3.5.0
       '@embedpdf/plugin-commands': 3.5.0
       '@embedpdf/plugin-fonts': 3.5.0

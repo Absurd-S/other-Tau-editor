@@ -2,12 +2,12 @@ import { localEngine } from "@embedpdf/engine/portable";
 import { annotationPlugin } from "@embedpdf/react/annotation";
 import { interactionPlugin } from "@embedpdf/react/interaction";
 import { linkPlugin } from "@embedpdf/react/link";
-import { createKernel } from "@embedpdf/react/runtime";
+import { createKernel, type AnyPlugin } from "@embedpdf/react/runtime";
 import { searchPlugin } from "@embedpdf/react/search";
 import { selectionPlugin } from "@embedpdf/react/selection";
 import { stagePlugin } from "@embedpdf/react/stage";
 
-export async function openLinkPdf() {
+export async function openLinkPdf(plugins: AnyPlugin[] = []) {
   const engine = localEngine({ defaultFallbackFonts: false });
   const kernel = createKernel({
     engine,
@@ -22,6 +22,7 @@ export async function openLinkPdf() {
         padding: { top: 0, right: 0, bottom: 0, left: 0 },
         responsive: [],
       }),
+      ...plugins,
     ],
   });
   await kernel.start();

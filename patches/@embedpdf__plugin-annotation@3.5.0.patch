@@ -1,0 +1,146 @@
+diff --git a/dist/index.cjs b/dist/index.cjs
+index 029d3348070806a161b5f516c1a2ddf5f3a3dd01..5464254c4c801ef09237d2ac3117a48a4392b306 100644
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -977,18 +977,19 @@ function createChromeReads(ctx, { store, geometry, behaviors, settings }) {
+ 		const record = id != null ? store.model().byId[id] : void 0;
+ 		return !!record && (0, _embedpdf_core_annotation.isOnTextBox)(record, point, chromeGeomAt(view.scale).handleTol, viewEnv(view.zoom, view.rotation)) ? id : null;
+ 	};
+-	const chromeCache = /* @__PURE__ */ new Map();
++	// Each Stage owns its page refs; weak keys isolate views and release unmounted pages.
++	const chromeCache = /* @__PURE__ */ new WeakMap();
+ 	const chromeNodesOf = (page, scale, rotation, zoom) => {
+ 		const pageObjectNumber = page.objectNumber;
+ 		const model = store.model();
+ 		const cs = chromeSettings();
+-		const cached = chromeCache.get(pageObjectNumber);
++		const cached = chromeCache.get(page);
+ 		if (cached && cached.model === model && cached.cs === cs && cached.scale === scale && cached.rotation === rotation && cached.zoom === zoom) return cached.v;
+ 		const chromeGeometry = chromeGeomAt(scale);
+ 		let nodes = (0, _embedpdf_core_annotation.chrome)(model, page, geometry.pageBoxOf(pageObjectNumber), chromeGeometry.knobOffset, viewEnv(zoom, rotation), chromeGeometry.handleSize);
+ 		if (!cs.guides.enabled) nodes = nodes.filter((node) => node.kind !== "rotate-guides");
+ 		if (!cs.rotationHandle.enabled) nodes = nodes.filter((node) => node.kind !== "rotate-knob");
+-		chromeCache.set(pageObjectNumber, {
++		chromeCache.set(page, {
+ 			model,
+ 			cs,
+ 			scale,
+@@ -1523,7 +1524,8 @@ function programsOf(id, doc, body, bodyPrograms, text) {
+ * picture it had, and a copy of a stamp its original's.
+ */
+ function createRenderReads(ctx, { view: { pageModel }, lending, records, copySources, fonts: fontLookup, textFonts }, ghost, stamps) {
+-	const itemsCache = /* @__PURE__ */ new Map();
++	// Each Stage owns its page refs; weak keys isolate views and release unmounted pages.
++	const itemsCache = /* @__PURE__ */ new WeakMap();
+ 	const fonts = () => ctx.tryGet(_embedpdf_plugin_fonts_contract.FontsToken);
+ 	/**
+ 	* A hovered redaction's label with the fonts its preview draws it in, as
+@@ -1548,10 +1550,10 @@ function createRenderReads(ctx, { view: { pageModel }, lending, records, copySou
+ 		const ghostAt = state.ghostAt?.page.objectNumber === pageObjectNumber ? state.ghostAt : null;
+ 		const placing = state.placing?.page.objectNumber === pageObjectNumber ? state.placing : null;
+ 		const fontsEpoch = fonts()?.getPaintFontsEpoch() ?? 0;
+-		const cached = itemsCache.get(pageObjectNumber);
++		const cached = itemsCache.get(page);
+ 		if (cached && cached.model === model && cached.ghostAt === ghostAt && cached.placing === placing && cached.zoom === view?.zoom && cached.rotation === view?.rotation && cached.fontsEpoch === fontsEpoch) return cached.v;
+ 		const items = [...(0, _embedpdf_core_annotation.pageItems)(model, page, view).map(withLabelFonts), ...ghost.itemsOn(pageObjectNumber, model, view)];
+-		itemsCache.set(pageObjectNumber, {
++		itemsCache.set(page, {
+ 			model,
+ 			ghostAt,
+ 			placing,
+@@ -1562,18 +1564,19 @@ function createRenderReads(ctx, { view: { pageModel }, lending, records, copySou
+ 		});
+ 		return items;
+ 	};
+-	const textsCache = /* @__PURE__ */ new Map();
++	// Each Stage owns its page refs; weak keys isolate views and release unmounted pages.
++	const textsCache = /* @__PURE__ */ new WeakMap();
+ 	const textItemsOf = (page, view) => {
+ 		const pageObjectNumber = page.objectNumber;
+ 		const model = pageModel(pageObjectNumber);
+ 		const fonts = textFonts.version();
+-		const cached = textsCache.get(pageObjectNumber);
++		const cached = textsCache.get(page);
+ 		if (cached && cached.model === model && cached.zoom === view?.zoom && cached.rotation === view?.rotation && cached.fonts === fonts) return cached.v;
+ 		const items = buildTextItems(model, page, view, {
+ 			lookup: fontLookup,
+ 			text: textFonts
+ 		});
+-		textsCache.set(pageObjectNumber, {
++		textsCache.set(page, {
+ 			model,
+ 			zoom: view?.zoom,
+ 			rotation: view?.rotation,
+diff --git a/dist/index.js b/dist/index.js
+index 4f3902c2b9c140ca4ace293975edc2e83c65e172..f1491482b73c911bd7e01d0fbe90c528e7c3332c 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -975,18 +975,19 @@ function createChromeReads(ctx, { store, geometry, behaviors, settings }) {
+ 		const record = id != null ? store.model().byId[id] : void 0;
+ 		return !!record && isOnTextBox(record, point, chromeGeomAt(view.scale).handleTol, viewEnv(view.zoom, view.rotation)) ? id : null;
+ 	};
+-	const chromeCache = /* @__PURE__ */ new Map();
++	// Each Stage owns its page refs; weak keys isolate views and release unmounted pages.
++	const chromeCache = /* @__PURE__ */ new WeakMap();
+ 	const chromeNodesOf = (page, scale, rotation, zoom) => {
+ 		const pageObjectNumber = page.objectNumber;
+ 		const model = store.model();
+ 		const cs = chromeSettings();
+-		const cached = chromeCache.get(pageObjectNumber);
++		const cached = chromeCache.get(page);
+ 		if (cached && cached.model === model && cached.cs === cs && cached.scale === scale && cached.rotation === rotation && cached.zoom === zoom) return cached.v;
+ 		const chromeGeometry = chromeGeomAt(scale);
+ 		let nodes = chrome(model, page, geometry.pageBoxOf(pageObjectNumber), chromeGeometry.knobOffset, viewEnv(zoom, rotation), chromeGeometry.handleSize);
+ 		if (!cs.guides.enabled) nodes = nodes.filter((node) => node.kind !== "rotate-guides");
+ 		if (!cs.rotationHandle.enabled) nodes = nodes.filter((node) => node.kind !== "rotate-knob");
+-		chromeCache.set(pageObjectNumber, {
++		chromeCache.set(page, {
+ 			model,
+ 			cs,
+ 			scale,
+@@ -1521,7 +1522,8 @@ function programsOf(id, doc, body, bodyPrograms, text) {
+ * picture it had, and a copy of a stamp its original's.
+ */
+ function createRenderReads(ctx, { view: { pageModel }, lending, records, copySources, fonts: fontLookup, textFonts }, ghost, stamps) {
+-	const itemsCache = /* @__PURE__ */ new Map();
++	// Each Stage owns its page refs; weak keys isolate views and release unmounted pages.
++	const itemsCache = /* @__PURE__ */ new WeakMap();
+ 	const fonts = () => ctx.tryGet(FontsToken);
+ 	/**
+ 	* A hovered redaction's label with the fonts its preview draws it in, as
+@@ -1546,10 +1548,10 @@ function createRenderReads(ctx, { view: { pageModel }, lending, records, copySou
+ 		const ghostAt = state.ghostAt?.page.objectNumber === pageObjectNumber ? state.ghostAt : null;
+ 		const placing = state.placing?.page.objectNumber === pageObjectNumber ? state.placing : null;
+ 		const fontsEpoch = fonts()?.getPaintFontsEpoch() ?? 0;
+-		const cached = itemsCache.get(pageObjectNumber);
++		const cached = itemsCache.get(page);
+ 		if (cached && cached.model === model && cached.ghostAt === ghostAt && cached.placing === placing && cached.zoom === view?.zoom && cached.rotation === view?.rotation && cached.fontsEpoch === fontsEpoch) return cached.v;
+ 		const items = [...pageItems(model, page, view).map(withLabelFonts), ...ghost.itemsOn(pageObjectNumber, model, view)];
+-		itemsCache.set(pageObjectNumber, {
++		itemsCache.set(page, {
+ 			model,
+ 			ghostAt,
+ 			placing,
+@@ -1560,18 +1562,19 @@ function createRenderReads(ctx, { view: { pageModel }, lending, records, copySou
+ 		});
+ 		return items;
+ 	};
+-	const textsCache = /* @__PURE__ */ new Map();
++	// Each Stage owns its page refs; weak keys isolate views and release unmounted pages.
++	const textsCache = /* @__PURE__ */ new WeakMap();
+ 	const textItemsOf = (page, view) => {
+ 		const pageObjectNumber = page.objectNumber;
+ 		const model = pageModel(pageObjectNumber);
+ 		const fonts = textFonts.version();
+-		const cached = textsCache.get(pageObjectNumber);
++		const cached = textsCache.get(page);
+ 		if (cached && cached.model === model && cached.zoom === view?.zoom && cached.rotation === view?.rotation && cached.fonts === fonts) return cached.v;
+ 		const items = buildTextItems(model, page, view, {
+ 			lookup: fontLookup,
+ 			text: textFonts
+ 		});
+-		textsCache.set(pageObjectNumber, {
++		textsCache.set(page, {
+ 			model,
+ 			zoom: view?.zoom,
+ 			rotation: view?.rotation,
