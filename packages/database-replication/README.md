@@ -76,7 +76,7 @@
 
 `content-document` 工厂共用正文检查与SQL事务，资源准备、实体关系及来源历史通过宿主回调注入；`content-contract-store`、`content-projection`、`history-projection` 和 `retained-references` 共用契约字典、Yjs可读投影、序号及持有计数。`content-contracts` 使用同源校验及同步SHA-256，不加载Node内建模块。正文接收投影只装配安装回调和宿主字数规则，不能代替旧正文基线准备、全部拥有者或来源历史归档。
 
-`content-publication` 工厂共用正文类型的来源发布与接收屏障，沿声明引用定位正文范围，核对意图、共同检查点、资源、历史封口及字段发布依据。默认检查点读取适用于同步SQLite端口，桌面可注入已有原生读取器；移动工作线程从相邻存储声明自动采用该策略。`main/operation-count-projection` 共用活动日期缓存失效；`operations`按相邻存储声明自动装配。`main/task-recurrence-projection`与`main/prepare-task-recurrence`共用周期历史／例外权威、当前规则与打卡投影和首次旧行整理。`recovery-rows`共用按SQLite原存储类型分片保全，不加载Node内建模块；缺拥有者的旧规则与从属材料先同事务保全原行再退出活动表，共享保全在已有复制状态时拒绝旁路。插件声明迁移使用相同原语的`local`存储，将原行留在`local_recovery_records`／`local_recovery_record_parts`，不进入事实或传输；上层须在原受管／捕获事务中提交迁移，保全失败与事实更新一起回滚。`main/prepare-content-headers`在已核验出生与实际分块／完整检查点存在时保全原件并补回缺失主行，检查点内的既有身份／契约可补元数据；未结算输入、退役身份与损坏材料拒绝自动恢复。
+`content-publication` 工厂共用正文类型的来源发布与接收屏障，沿声明引用定位正文范围，核对意图、共同检查点、资源、历史封口及字段发布依据。默认检查点读取适用于同步SQLite端口，桌面可注入已有原生读取器；移动工作线程从相邻存储声明自动采用该策略。`main/operation-counts` 在受管主库事务中结算本机活动日桶及滚动保留；[活动事实边界](/docs/architecture/database-replication.md#主库事实与恢复材料)由主库架构约定。`main/task-recurrence-projection`与`main/prepare-task-recurrence`共用周期历史／例外权威、当前规则与打卡投影和首次旧行整理。`recovery-rows`共用按SQLite原存储类型分片保全，不加载Node内建模块；缺拥有者的旧规则与从属材料先同事务保全原行再退出活动表，共享保全在已有复制状态时拒绝旁路。插件声明迁移使用相同原语的`local`存储，将原行留在`local_recovery_records`／`local_recovery_record_parts`，不进入事实或传输；上层须在原受管／捕获事务中提交迁移，保全失败与事实更新一起回滚。`main/prepare-content-headers`在已核验出生与实际分块／完整检查点存在时保全原件并补回缺失主行，检查点内的既有身份／契约可补元数据；未结算输入、退役身份与损坏材料拒绝自动恢复。
 
 `main/storage` 配套装配存储投影、发布屏障与捕获依赖，包含正文意图、准备回执、共享绑定和本机保留引用；启动检查目标覆盖范围，宿主仍须自动准备来源材料。
 

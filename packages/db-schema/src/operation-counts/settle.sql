@@ -13,4 +13,4 @@ JOIN operation_daily_local_buckets b ON b.id=o.daily_bucket_id
 GROUP BY b.date,b.actor_id
 ON CONFLICT(date,actor_id) DO UPDATE SET
   count=excluded.count,update_time=excluded.update_time
-WHERE operation_daily_actor_counts.count<>excluded.count;
+WHERE operation_daily_actor_counts.count<excluded.count;

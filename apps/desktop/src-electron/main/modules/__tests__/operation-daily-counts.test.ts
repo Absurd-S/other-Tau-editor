@@ -119,3 +119,19 @@ it("活动分析从空 subject 回退到本机目标，范围操作和未解析�
     ]
   ).toMatchObject({ created: [1], edited: [], deleted: [] });
 });
+
+it("恢复旧本机明细后，重算不覆盖已同步的更大日桶计数", () => {
+  const db = database(),
+    at = new Date(2026, 11, 11, 12).getTime();
+  activity(db, at, 1);
+  OperationTable.getOperationDailyCounts(db, 2026);
+  const later = Date.now() + 1000;
+  db.prepare("UPDATE operation_daily_actor_counts SET count=3,update_time=?").run(later);
+  activity(db, at + 1, 1);
+  expect(OperationTable.getOperationDailyCounts(db, 2026)).toEqual([
+    { time: "2026-12-11", count: 3 },
+  ]);
+  expect(db.prepare("SELECT update_time FROM operation_daily_actor_counts").pluck().get()).toBe(
+    later
+  );
+});
