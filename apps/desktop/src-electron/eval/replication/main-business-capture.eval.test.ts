@@ -28,6 +28,7 @@ import {
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { calendarRecordPolicies } from "./calendar-records-fixture";
 import { nativeCaptureTail, nativeResourcePort } from "./native-resource-port";
+import { prepareFlashcardQuestion } from "./flashcard-fixture";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 
@@ -446,7 +447,13 @@ it.runIf(process.env.TAU_MAIN_BUSINESS_CAPTURE === "1")(
         await call({
           kind: "flashcard",
           method: "createCard",
-          request: { deckId: deck.id, type: "qa", prompt: [], detail: [], tags: ["真实捕获"] },
+          request: {
+            deckId: deck.id,
+            type: "qa",
+            ...(await prepareFlashcardQuestion(`真实捕获 ${round}`)),
+            data: { answer: `答案 ${round}` },
+            tags: ["真实捕获"],
+          },
         });
         const diary = await call<{ id: number }>({
           kind: "diary",

@@ -4,6 +4,8 @@ import { join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
 import type { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
+import { nativeValue, readReference } from "@tau/db-schema/replication";
 import { referencedPublicationScopes } from "@tau/database-replication/publication-queue";
 import { peer, policies, visible } from "./fixture";
 
@@ -32,13 +34,15 @@ async function create(path: string, actor: string, checkpoint?: ReplicaCheckpoin
         ready: scope => {
           const ref: unknown = JSON.parse(scope);
           if (!Array.isArray(ref) || ref.length !== 3) throw new Error("压力范围损坏");
+          const binding = new ReplicaIdentities(db).byReference(
+            readReference({ table: ref[0], key: ref[1], birth: ref[2] })
+          );
+          if (!binding) throw new Error("压力范围缺少本机身份");
           return Boolean(
             db
-              .prepare(
-                "SELECT r.ready FROM replica_identity i JOIN preparation_ready r ON r.note_id=CAST(json_extract(i.local_key,'$[0].value') AS INTEGER) WHERE i.table_name=? AND i.global_key=? AND i.birth=?"
-              )
+              .prepare("SELECT ready FROM preparation_ready WHERE note_id=?")
               .pluck()
-              .get(...ref)
+              .get(nativeValue(binding.local[0]))
           );
         },
       }),

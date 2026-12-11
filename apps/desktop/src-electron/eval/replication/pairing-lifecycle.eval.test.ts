@@ -201,6 +201,7 @@ it.runIf(process.env.TAU_PAIRING_LIFECYCLE === "1")(
               ...base,
               policies: () => policies,
               checkpointProvider: {
+                list: (prefix: string, after?: string) => provider.list(prefix, after),
                 get: async (name: string) => {
                   checkpointReads++;
                   return provider.get(name);

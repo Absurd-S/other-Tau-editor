@@ -71,6 +71,13 @@ export async function verifyWorkerResourceGc(input: {
       const result = await input.provider.deleteObjects(names);
       // 设备已确认隔离，此时新输入必须留在来源队列，不依赖已删的无关附件。
       lateCard = await page.evaluate(text => window.resourceBrowser.createClosedCard(text), text);
+      expect(
+        db
+          .prepare(
+            "SELECT 1 FROM replica_resource_gc_fences f LEFT JOIN replica_resource_gc_releases r USING(plan_hash) WHERE r.phase IS NULL"
+          )
+          .get()
+      ).toBeDefined();
       await db.backup(join(directory, "gc-pending-native.db"));
       await desktop.driver.db.backup(join(directory, "gc-before-done-desktop.db"));
       return result;
@@ -179,6 +186,7 @@ export async function verifyWorkerResourceGc(input: {
       await cycle();
     expect(collection.status.find(plan => plan.id === dry.id)?.phase).toBe("dry-run");
     expect(sweepCalls).toBe(0);
+    await page.evaluate(() => window.resourceBrowser.setMode("normal"));
     const execution = await sync.maintain(context => collection.execute(context, dry.id));
     for (let n = 0; n < 8 && !lateCard; n++) await cycle();
     expect(lateCard).toBeDefined();
@@ -190,13 +198,6 @@ export async function verifyWorkerResourceGc(input: {
     expect(
       db.prepare("SELECT count(*) FROM replica_publication_pending").pluck().get()
     ).toBeGreaterThan(0);
-    expect(
-      db
-        .prepare(
-          "SELECT 1 FROM replica_resource_gc_fences f LEFT JOIN replica_resource_gc_releases r USING(plan_hash) WHERE r.phase IS NULL"
-        )
-        .get()
-    ).toBeDefined();
     expect(
       desktop.driver.db
         .prepare("SELECT 1 FROM content_snapshots WHERE content LIKE ?")

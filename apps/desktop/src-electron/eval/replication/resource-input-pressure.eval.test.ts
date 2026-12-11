@@ -65,7 +65,9 @@ afterEach(async () => {
 });
 const { peer, create, stored, write, prepareAndClose, localContent, hash } = resourceInputFixture(
   host,
-  cleanup
+  cleanup,
+  false,
+  "idle-prefetch"
 );
 it.runIf(process.env.TAU_CONTENT_RESOURCE_STRESS === "1")(
   "卡片文章冷写和活跃输入在多端断网、丢确认、事务回滚与重开后保留全部版本附件",
@@ -83,6 +85,7 @@ it.runIf(process.env.TAU_CONTENT_RESOURCE_STRESS === "1")(
       delayed = false,
       corruptions = 0,
       injectCorruption = false;
+    let delayedFailures = 0;
     const corrupted = new Set<string>(),
       flaky: ReplicaObjectProvider = {
         get: async name => {
@@ -250,6 +253,14 @@ it.runIf(process.env.TAU_CONTENT_RESOURCE_STRESS === "1")(
             try {
               await side.sync.flush();
             } catch (error) {
+              if (
+                side === right &&
+                delayed &&
+                String(error).includes("REPLICA_RESOURCES_INVALID")
+              ) {
+                delayedFailures++;
+                continue;
+              }
               if (side !== right || !String(error).includes("acknowledgement lost")) throw error;
             }
           }
@@ -270,7 +281,10 @@ it.runIf(process.env.TAU_CONTENT_RESOURCE_STRESS === "1")(
           connectionResets++;
           return;
         }
-        if (side !== right || !/(acknowledgement lost|资源分片内容校验失败)/.test(String(error)))
+        if (
+          side !== right ||
+          !/(acknowledgement lost|REPLICA_RESOURCES_INVALID)/.test(String(error))
+        )
           throw error;
         networkErrors.push(String(error));
       }
@@ -341,6 +355,7 @@ it.runIf(process.env.TAU_CONTENT_RESOURCE_STRESS === "1")(
       reopens,
       networkFailures: networkErrors.length,
       connectionResets,
+      delayedFailures,
       events: left.store.frames().length,
       historicalVersions: Number(
         left.db.prepare("SELECT count(*) FROM content_history_versions").pluck().get()

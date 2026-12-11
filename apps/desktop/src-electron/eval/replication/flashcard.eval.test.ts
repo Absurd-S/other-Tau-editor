@@ -38,7 +38,6 @@ import {
   fsrsSchedule,
   fsrsGradeOf,
   fsrsElapsedDays,
-  fsrsIntervalMs,
   fsrsStatusAfter,
 } from "@tau/shared/fsrs-schedule";
 import { mkdirSync, writeFileSync, createReadStream } from "node:fs";
@@ -48,6 +47,7 @@ import Database from "better-sqlite3";
 import {
   recoverMainReplicaProfile,
   recoverMainReplicaProfilePath,
+  parseMainReplicaProfilePath,
 } from "@tau/database-replication/main/profile-material";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import type { ReplicaDriver as SharedReplicaDriver } from "@tau/database-replication/driver";
@@ -450,6 +450,7 @@ it.runIf(process.env.TAU_STAGE3_BUSINESS_STRESS === "1")(
   async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(1700000000000);
+    vi.stubEnv("TZ", "UTC");
     const directory = resolve("../../output/replica-business/flashcard-combined", randomUUID());
     mkdirSync(directory, { recursive: true });
     const options = (name: string) => ({
@@ -469,7 +470,17 @@ it.runIf(process.env.TAU_STAGE3_BUSINESS_STRESS === "1")(
     const db = managedReplicaDatabase(left),
       material = await question("full-profile");
     db.transaction(() => {
-      const deck = FlashcardTable.createDeck(db, { name: "full-profile" });
+      const deck = FlashcardTable.createDeck(db, {
+        name: "full-profile",
+        meta: {
+          schedule: {
+            enableFuzz: false,
+            dayCutoffHour: 0,
+            learningStepsMinutes: [],
+            relearningStepsMinutes: [],
+          },
+        },
+      });
       for (let at = 0; at < count; at++)
         FlashcardTable.createFlashcard(db, {
           deckId: deck.id,
@@ -571,7 +582,7 @@ it.runIf(process.env.TAU_STAGE3_BUSINESS_STRESS === "1")(
       const beforeRows = canonicalJson(left.logicalRows()),
         beforeFrames = left.frames();
       left.driver.db.exec(
-        "CREATE TEMP TABLE fail_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE fail_child(id INTEGER REFERENCES fail_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_review_commit AFTER INSERT ON main.flashcard_reviews WHEN NEW.notes='commit-failure' BEGIN INSERT INTO fail_child VALUES(1);END"
+        "CREATE TEMP TABLE fail_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE fail_child(id INTEGER REFERENCES fail_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_review_commit AFTER INSERT ON main.flashcard_reviews WHEN json_extract(NEW.notes,'$.notes')='commit-failure' BEGIN INSERT INTO fail_child VALUES(1);END"
       );
       const first = card(left, 0);
       expect(() =>
@@ -653,7 +664,12 @@ it.runIf(process.env.TAU_STAGE3_BUSINESS_STRESS === "1")(
           );
           memory = next;
           last = review.time;
-          due = last + fsrsIntervalMs(next.intervalDays);
+          const reviewed = new Date(last);
+          due = Date.UTC(
+            reviewed.getUTCFullYear(),
+            reviewed.getUTCMonth(),
+            reviewed.getUTCDate() + Math.max(1, Math.round(next.intervalDays))
+          );
           status = fsrsStatusAfter(next.intervalDays);
         }
         return {
@@ -730,6 +746,7 @@ it.runIf(process.env.TAU_STAGE3_BUSINESS_STRESS === "1")(
       );
       console.info("[flashcard-combined]", directory);
     } finally {
+      vi.unstubAllEnvs();
       for (const sync of syncs) await sync.stop();
       await relay.close();
     }
@@ -814,12 +831,27 @@ it.runIf(Boolean(process.env.TAU_REPLICA_PROJECTION_SOURCE))(
           epoch: string;
           actor_id: string;
         };
-        const path = JSON.parse(
-          db
-            .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
-            .pluck()
-            .get() as string
+        const schemaRevision = Number(
+          db.prepare("SELECT value FROM schema_meta WHERE key='main_schema_version'").pluck().get()
         );
+        const rawPath = db
+          .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+          .pluck()
+          .get() as string | undefined;
+        const path =
+          rawPath === undefined
+            ? parseMainReplicaProfilePath(undefined, {
+                sourceId: current.source_id,
+                epoch: current.epoch,
+                actor: current.actor_id,
+                generation: db
+                  .prepare("SELECT value FROM schema_meta WHERE key='local_generation'")
+                  .pluck()
+                  .get() as string,
+                schemaRevision,
+                profileHash: profile.hash,
+              })
+            : JSON.parse(rawPath);
         const anchor = {
           sourceId: current.source_id,
           epoch: current.epoch,
@@ -828,9 +860,6 @@ it.runIf(Boolean(process.env.TAU_REPLICA_PROJECTION_SOURCE))(
           schemaRevision: path.steps[0].schemaRevision,
           profileHash: path.steps[0].profile,
         };
-        const schemaRevision = Number(
-          db.prepare("SELECT value FROM schema_meta WHERE key='main_schema_version'").pluck().get()
-        );
         observer = await ReplicaStore.open(
           new ReplicaDriver({}, db),
           {

@@ -7,11 +7,16 @@ import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { canonicalJson } from "@tau/db-schema/replication";
+import { canonicalJson, sqlValue } from "@tau/db-schema/replication";
+import type { NativeScalar } from "@tau/database-replication/driver";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { dateTime } from "../../main/modules/task-assistant/common";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
+import { prepareLegacyCalendarRecords } from "@tau/database-replication/main/prepare-calendar-records";
+import { prepareLegacyPomodoroCalendars } from "@tau/database-replication/main/prepare-pomodoro-calendars";
 import TodoRecurrenceCompletionTable from "../../main/modules/tables/todo-recurrence-completion";
+import CalendarEventTable from "../../main/modules/tables/calendar-event";
+import TodoCalendarSyncTable from "../../main/modules/tables/todo-calendar-sync";
 import {
   startLocalReplicaRelay,
   LoopbackReplicaProvider,
@@ -97,6 +102,7 @@ it.runIf(process.env.TAU_RECURRENCE_SCHEDULE_STRESS === "1")(
         randomUUID()
       ),
       filename = join(directory, "left.db");
+    const context = { day: "2026-02-01" };
     mkdirSync(directory, { recursive: true });
     let raw = new Database(filename);
     ensureMainSchema(raw);
@@ -178,11 +184,16 @@ it.runIf(process.env.TAU_RECURRENCE_SCHEDULE_STRESS === "1")(
       if (raw.open) raw.close();
     }
     const left = await recurrenceReplica("a", undefined, filename, {
+        context,
         schedules: true,
         recoveryRecords: true,
+        initialize: db => {
+          TodoCalendarSyncTable.ensureTodoCalendars(db);
+        },
       }),
       checkpoint = left.store.checkpoint();
     const right = await recurrenceReplica("z", checkpoint, join(directory, "right.db"), {
+      context,
       schedules: true,
       recoveryRecords: true,
       initialize: db => shiftAddresses(db, 5000),
@@ -190,6 +201,7 @@ it.runIf(process.env.TAU_RECURRENCE_SCHEDULE_STRESS === "1")(
     const fault = { afterProjection: false, tripped: 0 },
       thirdFile = join(directory, "third.db");
     let third = await recurrenceReplica("third", checkpoint, thirdFile, {
+      context,
       schedules: true,
       recoveryRecords: true,
       fault,
@@ -237,6 +249,7 @@ it.runIf(process.env.TAU_RECURRENCE_SCHEDULE_STRESS === "1")(
         stop();
         third.store.close();
         third = await recurrenceReplica("third", undefined, thirdFile, {
+          context,
           schedules: true,
           recoveryRecords: true,
           fault,
@@ -282,12 +295,25 @@ it.runIf(process.env.TAU_RECURRENCE_SCHEDULE_STRESS === "1")(
         .pluck()
         .all() as string[])
         archive.verify(id);
-      expect(
-        replica.db
-          .prepare("SELECT DISTINCT recurrence_date FROM todo_calendar_mapping")
-          .pluck()
-          .all()
-      ).toEqual([dateTime("2026-02-01")]);
+      const facts = canonicalJson(replica.store.logicalRows());
+      await CalendarEventTable.getEventsByDateRange(
+        replica.db,
+        dateTime("2026-02-12"),
+        dateTime("2026-02-12")
+      );
+      expect(canonicalJson(replica.store.logicalRows())).toBe(facts);
+      const moved = replica.db
+        .prepare(`SELECT t.title,m.recurrence_date,e.start_date
+        FROM todo_calendar_mapping m JOIN calendar_event e ON e.id=m.calendar_event_id
+        JOIN todo_item t ON t.id=m.todo_item_id WHERE m.recurrence_date=? ORDER BY t.title`)
+        .all(dateTime("2026-02-01"));
+      expect(moved).toEqual(
+        Array.from({ length: 48 }, (_, at) => ({
+          title: `replica-projection-${at}`,
+          recurrence_date: dateTime("2026-02-01"),
+          start_date: dateTime("2026-02-12"),
+        })).sort((a, b) => a.title.localeCompare(b.title))
+      );
     }
     expect(
       new Set(
@@ -353,9 +379,27 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
       backup.close();
     }
     const raw = new Database(filename),
-      originalEvents = hashRows(raw, "SELECT * FROM calendar_event ORDER BY id"),
+      originalEvents = raw
+        .prepare("SELECT * FROM calendar_event ORDER BY id")
+        .safeIntegers(true)
+        .all(),
       originalTasks = hashRows(raw, "SELECT * FROM todo_item ORDER BY id"),
       originalContents = hashRows(raw, "SELECT * FROM contents ORDER BY id");
+    const originalEventColumns = (
+      raw.prepare("PRAGMA table_info(calendar_event)").all() as { name: string }[]
+    ).map(column => column.name);
+    const eventKey = (row: unknown) =>
+      canonicalJson(
+        originalEventColumns.map(column => [
+          column,
+          sqlValue((row as Record<string, NativeScalar>)[column]),
+        ])
+      );
+    const originalTaskColumns = (
+      raw.prepare("PRAGMA table_info(todo_item)").all() as { name: string }[]
+    )
+      .map(column => `"${column.name}"`)
+      .join(",");
     const originalEventIds = raw
         .prepare("SELECT id FROM calendar_event ORDER BY id")
         .pluck()
@@ -378,11 +422,21 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
             cursor = batch.after;
             if (!batch.hasMore) break;
           }
+          for (const prepare of [prepareLegacyPomodoroCalendars, prepareLegacyCalendarRecords]) {
+            let after: bigint | undefined;
+            for (;;) {
+              const page = prepare(db, { source: "schedule-preparation", after });
+              expect(page.unresolved).toEqual([]);
+              if (!page.hasMore) break;
+              after = page.after;
+            }
+          }
         },
       }),
       right = await recurrenceReplica("z", left.store.checkpoint(), join(directory, "right.db"), {
         schedules: true,
         recoveryRecords: true,
+        schema: left.store.profile,
         initialize: db => shiftAddresses(db, 10000),
       });
     for (let at = 0; at < 3; at++) {
@@ -394,16 +448,37 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
     expect(canonicalJson(left.store.logicalRows())).toBe(canonicalJson(right.store.logicalRows()));
     expect(scheduleRows(left.db)).toEqual(scheduleRows(right.db));
     expect(scheduleStates(left.db)).toEqual(scheduleStates(right.db));
+    const preservedEvents = new Set(
+      left.db.prepare("SELECT * FROM calendar_event").safeIntegers(true).all().map(eventKey)
+    );
+    const archive = new RecoveryRowStore(left.db, "schedule-preparation", new Set());
+    for (const { id } of left.db
+      .prepare("SELECT id FROM recovery_records WHERE table_name='calendar_event'")
+      .all() as { id: string }[]) {
+      const record = archive.read(id);
+      const values = record.values.map(value =>
+        value.type === "integer"
+          ? BigInt(value.value)
+          : value.type === "null"
+            ? null
+            : value.type === "text"
+              ? new TextDecoder().decode(value.bytes)
+              : value.type === "real"
+                ? Buffer.from(value.bits, "hex").readDoubleBE()
+                : Buffer.from(value.bytes)
+      );
+      preservedEvents.add(
+        eventKey(
+          Object.fromEntries(record.header.columns.map((column, at) => [column.name, values[at]]))
+        )
+      );
+    }
+    for (const original of originalEvents)
+      expect(preservedEvents.has(eventKey(original))).toBe(true);
     expect(
       hashRows(
         left.db,
-        `SELECT * FROM calendar_event WHERE id IN(${originalEventIds.join(",")}) ORDER BY id`
-      )
-    ).toBe(originalEvents);
-    expect(
-      hashRows(
-        left.db,
-        `SELECT * FROM todo_item WHERE id IN(${originalTaskIds.join(",")}) ORDER BY id`
+        `SELECT ${originalTaskColumns} FROM todo_item WHERE id IN(${originalTaskIds.join(",")}) ORDER BY id`
       )
     ).toBe(originalTasks);
     expect(hashRows(left.db, "SELECT * FROM contents ORDER BY id")).toBe(originalContents);
@@ -416,7 +491,7 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
           sourcePath,
           sourceChecksum: beforeChecksum,
           sourceUnchanged: true,
-          originalEventsUnchanged: true,
+          originalEventMaterialsPreserved: true,
           originalTasksUnchanged: true,
           originalContentsUnchanged: true,
           originalEvents: originalEventIds.length,

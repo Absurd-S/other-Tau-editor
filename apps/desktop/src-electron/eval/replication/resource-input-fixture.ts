@@ -6,13 +6,15 @@ import ArticleTable from "../../main/modules/tables/article";
 import ContentTable from "../../main/modules/tables/content";
 import { ContentDocumentTable } from "../../main/modules/tables/content-document";
 import type { Descendant } from "slate";
+import type { ReplicaResourceDownloadMode } from "@tau/database-replication/schedule";
 
 export function resourceInputFixture(
   host: ResourceRuntimeHost,
   cleanup: (() => void | Promise<void>)[],
-  fullLibrary = false
+  fullLibrary = false,
+  resourceDownloadMode: ReplicaResourceDownloadMode = "on-demand"
 ) {
-  const base = contentResourceFixture(host, cleanup, true, fullLibrary);
+  const base = contentResourceFixture(host, cleanup, true, fullLibrary, resourceDownloadMode);
   type Peer = Awaited<ReturnType<typeof base.peer>>;
   async function input(path: string) {
     const { image, paragraph } = await base.contracts();

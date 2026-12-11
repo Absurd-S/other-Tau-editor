@@ -69,12 +69,37 @@ it("原生同步卡片与正文经防抖对账后可检索，无关同步不启�
   state.index = new Database(":memory:");
   state.index.exec(indexSql);
   state.ensures.mockClear();
-  const tables = ["contents", "cards", "operation"];
+  const tables = ["contents", "cards", "articles", "operation"];
+  const expected: string[] = [];
+  state.ensures.mockImplementation(async () => {
+    expect(target.db.inTransaction).toBe(false);
+    return {};
+  });
   try {
     source.start(tables);
-    source.db.exec(
-      `INSERT INTO contents(id,create_time,update_time,content)VALUES(1,1,1,'[{"type":"paragraph","children":[{"type":"formatted","text":"replicasearch"}]}]');INSERT INTO cards(id,create_time,update_time,tags,content_id)VALUES(1,1,1,'[]',1)`
-    );
+    source.db.transaction(() => {
+      for (let id = 1; id <= 150; id++) {
+        for (const [table, kind, content] of [
+          ["cards", "card", id],
+          ["articles", "article", id + 150],
+        ] as const) {
+          source.db
+            .prepare("INSERT INTO contents(id,create_time,update_time,content)VALUES(?,1,1,?)")
+            .run(
+              content,
+              JSON.stringify([
+                { type: "paragraph", children: [{ type: "formatted", text: "replicasearch" }] },
+              ])
+            );
+          source.db
+            .prepare(
+              `INSERT INTO ${table}(id,${table === "articles" ? "title," : ""}create_time,update_time,tags,content_id)VALUES(?,${table === "articles" ? "'batch article'," : ""}1,1,'[]',?)`
+            )
+            .run(id, content);
+          expected.push(`${kind}:${id}`);
+        }
+      }
+    })();
     const bytes = source.take();
     source.stop();
     target.db.transaction(() => target.applyVerified(bytes, tables))();
@@ -83,16 +108,21 @@ it("原生同步卡片与正文经防抖对账后可检索，无关同步不启�
     notify(["plugin_kv", "todo_item"]);
     await vi.advanceTimersByTimeAsync(1000);
     expect(state.ensures).not.toHaveBeenCalled();
-    notify(["cards"]);
-    notify(["contents"]);
+    target.db.transaction(() => {
+      notify(["cards", "articles"]);
+      notify(["contents"]);
+      expect(state.ensures).not.toHaveBeenCalled();
+    })();
     await vi.advanceTimersByTimeAsync(201);
+    await vi.runAllTimersAsync();
     await vi.waitFor(() =>
       expect(
         state.index
           ?.prepare("SELECT prefixed_id FROM content_fts WHERE content_fts MATCH 'replicasearch'")
           .pluck()
           .all()
-      ).toEqual(["card:1"])
+          .sort()
+      ).toEqual(expected.sort())
     );
     expect(state.ensures).toHaveBeenCalledTimes(1);
   } finally {

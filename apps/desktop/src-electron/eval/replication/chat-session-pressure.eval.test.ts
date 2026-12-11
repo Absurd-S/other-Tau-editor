@@ -153,7 +153,7 @@ it.runIf(process.env.TAU_CHAT_SESSION_PRESSURE === "1")(
         return actual.list(prefix, after);
       },
     };
-    const { peer } = contentResourceFixture(host, cleanup, false, true),
+    const { peer } = contentResourceFixture(host, cleanup, false, true, "idle-prefetch"),
       left = await peer(root, "left", provider),
       baseline = left.store.checkpoint(),
       right = await peer(root, "right", provider, baseline),
@@ -446,7 +446,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
         return actual.list(prefix, after);
       },
     };
-    const { peer, namespace } = contentResourceFixture(host, cleanup, false, true);
+    const { peer, namespace } = contentResourceFixture(host, cleanup, false, true, "idle-prefetch");
     const seed = await peer(root, "native", provider, undefined, false, db => {
       db.prepare("UPDATE library_identity SET source_id=?,baseline_id=? WHERE id=1").run(
         namespace.source,
@@ -523,7 +523,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       const leaseId = input.leaseId;
       switch (command) {
         case "ai_library_acquire":
-          return native({ action: "aiLease", method: "acquire" });
+          return native({ action: "aiLease", method: "acquire", databaseName: input.databaseName });
         case "ai_library_assert":
           return native({ action: "aiLease", method: "assert", leaseId });
         case "ai_library_release":
@@ -611,7 +611,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
     let service = new MobileAiService();
     mobileHost.service = service;
     cleanup.push(async () => {
-      await releaseChatLibrary("library.db");
+      await releaseChatLibrary("library");
       await service.lifecycle.dispose();
       mobileHost.service = undefined;
       mobileHost.invoke = undefined;
@@ -643,13 +643,14 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       provider,
       SCHEMA_REVISION,
       60000,
-      async () => {
-        const progress = await resources.sync();
+      async (_check, context) => {
+        const progress = await resources.sync(undefined, context);
         await sessions.capture();
         await sessions.receive();
         return progress;
       }
     );
+    mobileSync.configure({ ...mobileSync.configuration, resourceDownloadMode: "idle-prefetch" });
     cleanup.push(() => mobileSync.stop());
     const desktopSource = (side: typeof desktop) =>
       side.db.prepare("SELECT source_id FROM library_identity").pluck().get() as string;
@@ -743,7 +744,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       throw new Error("mobile chat resources and capture did not drain");
     };
     const model = { providerId: "sync-validation", modelId: "validation-model" };
-    await createChat("library.db", "conversation", model);
+    await createChat("library", "conversation", model);
     expect(await sendMessage("conversation", "共同输入")).toBe(true);
     await service.runs.waitForIdle();
     await mobileSync.start();
@@ -829,7 +830,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
           await oracle.store.receive(frame);
         }
     await flush();
-    await refreshChatLibrary("library.db", () => undefined);
+    await refreshChatLibrary("library", () => undefined);
     for (const [index, projected] of [
       readFileSync(mobileFile()),
       readFileSync(sessionFile(desktop)),
@@ -856,7 +857,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       await captureDesktop(desktop);
       await desktop.sync.flush();
       await mobileSync.flush();
-      await refreshChatLibrary("library.db", () => undefined);
+      await refreshChatLibrary("library", () => undefined);
       expect(readFileSync(mobileFile())).toEqual(activeFile);
       expect(useChatStore.getState().chats.conversation.runId).toBe(activeRun);
     } finally {
@@ -874,7 +875,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       events: raw.prepare("SELECT id,payload FROM replica_events ORDER BY id").all(),
       outbox: raw.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all(),
     };
-    await releaseChatLibrary("library.db");
+    await releaseChatLibrary("library");
     await service.lifecycle.dispose();
     await mobileSync.stop();
     await mobile.close();
@@ -907,13 +908,14 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       provider,
       SCHEMA_REVISION,
       60000,
-      async () => {
-        const progress = await resources.sync();
+      async (_check, context) => {
+        const progress = await resources.sync(undefined, context);
         await sessions.capture();
         await sessions.receive();
         return progress;
       }
     );
+    mobileSync.configure({ ...mobileSync.configuration, resourceDownloadMode: "idle-prefetch" });
     puts.length = 0;
     await mobileSync.start();
     await flush();
@@ -924,7 +926,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
     expect(raw.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all()).toEqual(
       beforeCold.outbox
     );
-    await openChat("library.db", "conversation", model);
+    await openChat("library", "conversation", model);
     expect(await sendMessage("conversation", "冷重开后的移动实际输入")).toBe(true);
     await service.runs.waitForIdle();
     await flush();

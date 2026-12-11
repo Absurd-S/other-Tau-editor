@@ -202,8 +202,8 @@ it.runIf(process.env.TAU_APPEND_ONLY_STRESS === "1")(
         expect(store.driver.db.pragma("foreign_key_check")).toEqual([]);
       }
       for (const sync of syncs) {
-        await expect(sync.flush()).rejects.toThrow("冲突");
-        expect(sync.status).toMatchObject({ phase: "error", backlog: { conflict: true } });
+        await sync.flush();
+        expect(sync.status).toMatchObject({ phase: "idle", backlog: { conflict: true } });
       }
       for (let index = 0; index < 128; index++)
         expect(

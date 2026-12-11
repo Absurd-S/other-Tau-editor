@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { nativeLogicalRows } from "./table-reference-fixture";
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
@@ -36,13 +37,6 @@ import {
 } from "./business-browser-fixture";
 import { webLineagePolicies } from "./web-lineage-fixture";
 import type {} from "../../../../mobile/validation/replication/business-entry";
-
-const logical = (db: Database.Database) =>
-  db
-    .prepare(
-      "SELECT row_key,COALESCE(materialized,baseline) value FROM replica_rows ORDER BY row_key"
-    )
-    .all();
 
 it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
   "网页剪藏及弱谱系在真实副本双向重映射，同号创建和历史缺失目标不会串绑，失败与重开后收敛",
@@ -348,7 +342,7 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
           reopens++;
           await flush();
         }
-        expect(logical(db)).toEqual(logical(peer.driver.db));
+        expect(nativeLogicalRows(db, peer, policies)).toEqual(peer.logicalRows());
       }
       expect(collisions).toBeGreaterThan(0);
       for (const frame of [...peer.frames()].reverse()) {
@@ -356,7 +350,7 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
         await full.receive(frame);
       }
       full.reconcile();
-      expect(logical(db)).toEqual(logical(full.driver.db));
+      expect(nativeLogicalRows(db, full, policies)).toEqual(full.logicalRows());
       const relations = (connection: Database.Database) =>
         connection
           .prepare(

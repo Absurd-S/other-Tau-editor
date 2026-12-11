@@ -66,7 +66,9 @@ afterEach(async () => {
 const { peer, create, documentId, localContent, hash } = contentResourceFixture(
   host,
   cleanup,
-  true
+  true,
+  false,
+  "idle-prefetch"
 );
 type Peer = Awaited<ReturnType<typeof peer>>;
 it.runIf(process.env.TAU_CONTENT_RESOURCE_STRESS === "1")(
@@ -242,18 +244,27 @@ it.runIf(process.env.TAU_CONTENT_RESOURCE_STRESS === "1")(
     await right.close();
     right = await peer(path, "right", receiver);
     peers[1] = right;
-    for (const side of peers) await side.sync.start();
-    for (let pass = 0; pass < 3; pass++) for (const side of peers) await side.sync.flush();
+    let receiverFailure = 0;
+    const syncDelayed = async (side: Peer, start = false) => {
+      try {
+        if (start) await side.sync.start();
+        else await side.sync.flush();
+      } catch (error) {
+        if (side !== right || !String(error).includes("REPLICA_RESOURCES_INVALID")) throw error;
+        receiverFailure++;
+      }
+    };
+    for (const side of peers) await syncDelayed(side, true);
+    for (let pass = 0; pass < 3; pass++) for (const side of peers) await syncDelayed(side);
     expect(right.sync.status.resources?.pending).toBeGreaterThan(0);
     delayed = false;
-    let receiverFailure = 0;
     for (let pass = 0; pass < 24; pass++) {
       for (const side of [...peers, oracle]) {
         if (pass === 0 && side === oracle) await side.sync.start();
         try {
           await side.sync.flush();
         } catch (error) {
-          if (side !== right || !String(error).includes("资源分片内容校验失败")) throw error;
+          if (side !== right || !String(error).includes("REPLICA_RESOURCES_INVALID")) throw error;
           receiverFailure++;
         }
       }
@@ -316,6 +327,14 @@ it.runIf(process.env.TAU_CONTENT_RESOURCE_STRESS === "1")(
     const beforeDeletion = left.store.frames().length,
       deleted = docs[0];
     if (!deleted) throw new Error("delete target missing");
+    const retainedHistory = (side: Peer) =>
+      side.db
+        .prepare(
+          "SELECT v.id,v.metadata,r.data FROM content_history_versions v LEFT JOIN content_history_resources r ON r.version_id=v.id WHERE v.document_id=? ORDER BY v.id"
+        )
+        .all(deleted.document);
+    const beforeHistory = new Map([...peers, oracle].map(side => [side, retainedHistory(side)]));
+    expect(beforeHistory.get(left)!.length).toBeGreaterThan(0);
     CardTable.deleteCard(
       left.db,
       Number(
@@ -325,25 +344,21 @@ it.runIf(process.env.TAU_CONTENT_RESOURCE_STRESS === "1")(
     for (let pass = 0; pass < 2; pass++)
       for (const side of [...peers, oracle]) await side.sync.flush();
     for (const side of [...peers, oracle]) {
+      // 打开的正文与历史仍是保留根，删除卡片不能提前回收这些原件。
+      expect(retainedHistory(side)).toEqual(beforeHistory.get(side));
       expect(
         side.db
           .prepare(
-            "SELECT 1 FROM content_history_resources r JOIN content_history_versions v ON v.id=r.version_id WHERE v.document_id=?"
+            "SELECT 1 FROM cards c JOIN content_documents d ON d.content_id=c.content_id WHERE d.document_id=?"
           )
           .get(deleted.document)
       ).toBeUndefined();
-      expect(
-        side.db
-          .prepare("SELECT 1 FROM content_history_versions WHERE document_id=?")
-          .get(deleted.document)
-      ).toBeUndefined();
       expect(canonicalJson(side.store.logicalRows())).toBe(canonicalJson(left.store.logicalRows()));
-      for (const sample of expected.values())
-        if (sample.document !== deleted.document) {
-          const file = await side.files.resolve(sample.reference);
-          if (!file) throw new Error("other history incorrectly released");
-          expect(hash(readFileSync(file))).toBe(sample.hash);
-        }
+      for (const sample of expected.values()) {
+        const file = await side.files.resolve(sample.reference);
+        if (!file) throw new Error("retained history incorrectly released");
+        expect(hash(readFileSync(file))).toBe(sample.hash);
+      }
     }
     const report = {
       path,

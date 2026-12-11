@@ -13,6 +13,7 @@ import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import type { ReplicaResourceDownloadMode } from "@tau/database-replication/schedule";
 import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
@@ -84,7 +85,8 @@ export function contentResourceFixture(
   host: ResourceRuntimeHost,
   cleanup: (() => void | Promise<void>)[],
   includeHistory = false,
-  fullLibrary = false
+  fullLibrary = false,
+  resourceDownloadMode: ReplicaResourceDownloadMode = "on-demand"
 ) {
   const namespace = { source: "content-resources", epoch: "epoch" };
   const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -157,8 +159,9 @@ export function contentResourceFixture(
       provider,
       fullLibrary ? SCHEMA_REVISION : 1,
       60000,
-      check => files.sync(check, 16)
+      (check, context) => files.sync(check, 16, context)
     );
+    sync.configure({ ...sync.configuration, resourceDownloadMode });
     let closed = false;
     const close = async () => {
       if (closed) return;

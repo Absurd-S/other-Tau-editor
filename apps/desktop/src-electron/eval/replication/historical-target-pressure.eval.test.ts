@@ -6,6 +6,7 @@ import { setImmediate } from "node:timers/promises";
 import { canonicalJson, type ReplicaCheckpoint } from "@tau/db-schema/replication";
 import { peer, policies } from "./fixture";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaRows } from "@tau/database-replication/rows";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import {
   startLocalReplicaRelay,
@@ -52,20 +53,16 @@ function semanticView(store: ReplicaStore) {
       slot: number;
       category: string;
     };
-    const binding = store.driver.db
-      .prepare(
-        "SELECT global_key,birth FROM replica_identity WHERE table_name='notes' AND local_key=?"
-      )
-      .get(canonicalJson([{ kind: "integer", value: String(payload.history) }])) as
-      | { global_key: string; birth: string }
-      | undefined;
+    const binding = new ReplicaRows(store.driver.db, store.profile).binding("notes", [
+      { kind: "integer", value: String(payload.history) },
+    ]);
     if (!binding) throw new Error("历史身份未保存");
     return {
       title: row.title,
       owner: payload.owner,
       slot: payload.slot,
       category: payload.category,
-      target: canonicalJson(binding),
+      target: canonicalJson(binding.ref),
     };
   });
 }
@@ -125,7 +122,7 @@ it.runIf(process.env.TAU_HISTORICAL_TARGET_STRESS === "1")(
           const rows = canonicalJson(store.logicalRows()),
             frames = store.frames(),
             bindings = store.driver.db
-              .prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth")
+              .prepare("SELECT * FROM replica_identity ORDER BY table_name,row_key")
               .all();
           expect(() =>
             store.write(db => {
@@ -137,7 +134,7 @@ it.runIf(process.env.TAU_HISTORICAL_TARGET_STRESS === "1")(
           expect(store.frames()).toEqual(frames);
           expect(
             store.driver.db
-              .prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth")
+              .prepare("SELECT * FROM replica_identity ORDER BY table_name,row_key")
               .all()
           ).toEqual(bindings);
           sourceRollbacks++;

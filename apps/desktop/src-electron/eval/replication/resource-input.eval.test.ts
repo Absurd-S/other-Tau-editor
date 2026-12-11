@@ -1466,6 +1466,163 @@ it("音视频正式生产者跨端保全原字节、正文拥有者及并发说�
   );
 });
 
+it.runIf(process.env.TAU_FIVE_LIBRARY_DELETE_STRESS === "1")(
+  "五类内容库批量删除与离线更新冲突后不复活，原附件及三端全量事实保持一致",
+  async () => {
+    const directory = pathFor("five-library-delete");
+    const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+    cleanup.push(() => relay.close());
+    const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+    const left = await fullPeer(directory, "left", provider);
+    const checkpoint = left.store.checkpoint();
+    const right = await fullPeer(directory, "right", provider, checkpoint);
+    const oracle = await fullPeer(directory, "oracle", provider, checkpoint, true);
+    const imagePath = join(left.directory, "resources", "original.png");
+    const image = await sharp({
+      create: { width: 4, height: 4, channels: 3, background: "green" },
+    })
+      .png()
+      .toBuffer();
+    writeFileSync(imagePath, image);
+    const cards: Awaited<ReturnType<typeof create>>[] = [],
+      articles: Awaited<ReturnType<typeof create>>[] = [],
+      pdfs = [],
+      media = [];
+    const commands = MediaNoteLibraryTable.getListenEvents();
+    const originals = [{ file: imagePath, bytes: image }];
+    for (let index = 0; index < 4; index++) {
+      const card = await create(left, imagePath, "card");
+      const article = await create(left, imagePath, "article");
+      for (const owner of [card, article]) await prepareAndClose(left, owner.contentId);
+      cards.push(card);
+      articles.push(article);
+      const pdfPath = join(left.directory, "resources", `original-${index}.pdf`);
+      const pdfBytes = Buffer.from(`%PDF-1.4\n% stress original ${index}\n%%EOF\n`);
+      writeFileSync(pdfPath, pdfBytes);
+      originals.push({ file: pdfPath, bytes: pdfBytes });
+      const pdf = await executeDatabaseCommand(
+        left.db,
+        PdfTable.getListenEvents()["create-pdf"],
+        left.db,
+        {
+          filePath: pdfPath,
+          fileName: `original-${index}.pdf`,
+          remoteUrl: "",
+          isLocal: true,
+          category: "",
+          tags: [],
+          title: `batch-pdf-${index}`,
+        }
+      );
+      pdfs.push(pdf);
+      for (const kind of ["audio", "video"] as const) {
+        const file = join(left.directory, "resources", `original-${kind}-${index}.bin`);
+        const bytes = Buffer.from([0, 255, kind === "audio" ? 1 : 2, index, 128]);
+        writeFileSync(file, bytes);
+        originals.push({ file, bytes });
+        const item = await executeDatabaseCommand(
+          left.db,
+          commands["media-note:create-item"],
+          left.db,
+          {
+            kind,
+            metaInfo: { type: "local", filePath: file },
+            title: `batch-${kind}-${index}`,
+            tags: [],
+          }
+        );
+        media.push({ kind, id: item.id, title: `batch-${kind}-${index}` });
+      }
+    }
+    const sync = async () => {
+      for (let pass = 0; pass < 2; pass++)
+        for (const side of [left, right, oracle]) await side.sync.flush();
+    };
+    for (const side of [left, right, oracle]) await side.sync.start();
+    await sync();
+    for (const owner of [...cards, ...articles]) {
+      const contentId = localContent(right, owner.document);
+      const reference = stored(right, contentId).content[0]?.url;
+      if (typeof reference !== "string") throw new Error("remote content resource absent");
+      await write(right, contentId, reference, "离线修改仍服从拥有者删除");
+      await prepareAndClose(right, contentId);
+    }
+    for (const pdf of pdfs) {
+      const id = right.db
+        .prepare("SELECT id FROM pdfs WHERE title=?")
+        .pluck()
+        .get(pdf.title) as number;
+      await executeDatabaseCommand(
+        right.db,
+        PdfTable.getListenEvents()["pdf:patch-meta"],
+        right.db,
+        { id, patch: { title: `${pdf.title}-offline` } }
+      );
+    }
+    for (const item of media) {
+      const table = item.kind === "audio" ? "audio_note_sources" : "video_notes";
+      const id = right.db
+        .prepare(`SELECT id FROM ${table} WHERE title=?`)
+        .pluck()
+        .get(item.title) as number;
+      await executeDatabaseCommand(right.db, commands["media-note:patch-meta"], right.db, {
+        ref: { kind: item.kind, id },
+        patch: { title: `${item.title}-offline` },
+      });
+    }
+    left.db.transaction(() => {
+      for (const card of cards) CardTable.deleteCard(left.db, card.id);
+      for (const article of articles) ArticleTable.deleteArticleById(left.db, article.id);
+    })();
+    for (const pdf of pdfs)
+      await executeDatabaseCommand(
+        left.db,
+        PdfTable.getListenEvents()["delete-pdf"],
+        left.db,
+        pdf.id
+      );
+    await executeDatabaseCommand(
+      left.db,
+      commands["media-note:delete-batch"],
+      left.db,
+      media.map(({ kind, id }) => ({ kind, id })),
+      fallbackCommandContext
+    );
+    await sync();
+    const frames = [...left.store.frames(), ...right.store.frames()].reverse();
+    for (const frame of frames)
+      for (const side of [left, right, oracle]) {
+        await side.store.receive(frame);
+        await side.store.receive(frame);
+      }
+    await sync();
+    for (const side of [left, right, oracle]) {
+      for (const table of ["cards", "articles", "pdfs", "audio_note_sources", "video_notes"])
+        expect(side.db.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0);
+      expect(side.store.logicalRows()).toEqual(oracle.store.logicalRows());
+      expect(side.db.pragma("foreign_key_check")).toEqual([]);
+      expect(side.store.outcomes().every(outcome => outcome.status === "applied")).toBe(true);
+    }
+    for (const original of originals) expect(readFileSync(original.file)).toEqual(original.bytes);
+    writeFileSync(
+      join(directory, "report.json"),
+      JSON.stringify({
+        passed: true,
+        actors: 3,
+        ownersDeleted: {
+          cards: cards.length,
+          articles: articles.length,
+          pdfs: pdfs.length,
+          audio: media.filter(item => item.kind === "audio").length,
+          video: media.filter(item => item.kind === "video").length,
+        },
+        originalFilesPreserved: originals.length,
+      })
+    );
+  },
+  120000
+);
+
 it("独立媒体库的真实创建、封面和重定位沿共同资源管道，标签并发与批量删除跨端收敛", async () => {
   const path = pathFor("media-library-input");
   const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });

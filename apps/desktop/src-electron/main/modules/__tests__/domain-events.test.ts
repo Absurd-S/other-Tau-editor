@@ -179,8 +179,22 @@ describe("业务数据变更事件", () => {
     for (const callback of hoisted.prepared) callback("alpha.db", db, true);
     hoisted.db = undefined;
     db.exec("UPDATE replica_install_context SET active=1");
-    for (let id = 1; id <= 600; id++)
+    db.exec("INSERT INTO todo_group(id,title,create_time,update_time)VALUES(1,'catch-up',1,1)");
+    for (let id = 1; id <= 100; id++) {
       db.prepare("INSERT INTO cards(id,create_time,update_time,tags)VALUES(?,1,1,'[]')").run(id);
+      db.prepare(
+        "INSERT INTO articles(id,title,create_time,update_time)VALUES(?,'catch-up',1,1)"
+      ).run(id);
+      db.prepare(
+        "INSERT INTO ebooks(id,create_time,update_time,is_local,file_name,remote_url)VALUES(?,1,1,0,'book.epub','https://example.com/book.epub')"
+      ).run(id);
+      db.prepare(
+        "INSERT INTO todo_item(id,group_id,title,create_time,update_time)VALUES(?,1,'catch-up',1,1)"
+      ).run(id);
+      db.prepare(
+        "INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time)VALUES(?,'catch-up','items','{}',1,1)"
+      ).run(`record-${id}`);
+    }
     await vi.advanceTimersByTimeAsync(2500);
     hoisted.poll?.();
     expect(events()).toEqual([]);
@@ -188,7 +202,7 @@ describe("业务数据变更事件", () => {
     db.exec("UPDATE replica_install_context SET active=0");
     broadcastDatabaseChange("database:replica-committed", "alpha.db", {
       reset: true,
-      tables: ["cards"],
+      tables: ["cards", "articles", "ebooks", "todo_item", "plugin_records"],
     });
     await vi.advanceTimersByTimeAsync(2500);
     expect(events()).toEqual([{ type: "workspace.reset", id: undefined }]);

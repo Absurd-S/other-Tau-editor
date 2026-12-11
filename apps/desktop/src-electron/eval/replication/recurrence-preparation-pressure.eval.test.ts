@@ -177,7 +177,6 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
       )
       .run();
     const originals = new Map<string, unknown[]>();
-    const orphanOriginals = new Set<string>();
     for (let at = 0; at < 60; at++) {
       const orphan = at >= 48,
         id = orphan ? 1000 + at : at + 1;
@@ -230,8 +229,6 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
                 .map(String)
                 .join("|")
             : String(row.id);
-        if (BigInt(String(row.todo_item_id ?? row.recurrence_id)) >= 1000n)
-          orphanOriginals.add(`${table}:${key}`);
         originals.set(
           `${table}:${key}`,
           Object.values(row).map(value => (typeof value === "bigint" ? String(value) : value))
@@ -301,7 +298,7 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
         .prepare("SELECT id FROM recovery_records ORDER BY id")
         .pluck()
         .all() as string[];
-      expect(ids.length).toBe(originals.size - orphanOriginals.size);
+      const archivedOriginals = new Set<string>();
       for (const table of ["todo_recurrence", "todo_recurrence_completion"]) {
         const owner = table === "todo_recurrence" ? "todo_item_id" : "recurrence_id";
         for (const row of raw
@@ -312,10 +309,8 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
           expect(
             Object.values(row).map(value => (typeof value === "bigint" ? String(value) : value))
           ).toEqual(originals.get(key));
-          orphanOriginals.delete(key);
         }
       }
-      expect([...orphanOriginals]).toEqual([]);
       for (const id of ids) {
         const read = archive.read(id),
           values = read.values.map(value =>
@@ -339,8 +334,11 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
                 columns.occurrence_date,
               ].join("|")
             : String(columns.id);
-        expect(values).toEqual(originals.get(`${read.header.table}:${key}`));
+        const originalKey = `${read.header.table}:${key}`;
+        expect(values).toEqual(originals.get(originalKey));
+        archivedOriginals.add(originalKey);
       }
+      expect([...archivedOriginals].sort()).toEqual([...originals.keys()].sort());
     } finally {
       if (raw.open) raw.close();
     }
@@ -414,7 +412,7 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
           )
           .pluck()
           .all()
-      ).toEqual(replica === left ? Array.from({ length: 12 }, (_, at) => 1048 + at) : []);
+      ).toEqual([]);
       expect(replica.db.pragma("integrity_check", { simple: true })).toBe("ok");
       expect(replica.db.pragma("foreign_key_check")).toEqual([]);
     }

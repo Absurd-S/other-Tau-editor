@@ -36,7 +36,7 @@ import { CollaborationLocalStore } from "../../main/modules/collaboration/local-
 import { captureLibraryHistory } from "../../main/modules/content-runtime/library-history";
 import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
 import { sqliteDocumentHistory } from "../../main/modules/content-runtime/closed-content-history";
-import { ordinary } from "./table-reference-fixture";
+import { nativeLogicalRows, ordinary } from "./table-reference-fixture";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
@@ -45,20 +45,6 @@ import { nativeResourcePort } from "./native-resource-port";
 import type {} from "../../../../mobile/validation/replication/business-entry";
 
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-const logical = (db: Database.Database) =>
-  db
-    .prepare(
-      "SELECT row_key,COALESCE(materialized,baseline) value FROM replica_rows ORDER BY row_key"
-    )
-    .all() as { row_key: string; value: Buffer }[];
-function expectLogicalEqual(actual: Database.Database, expected: Database.Database) {
-  const left = logical(actual),
-    right = logical(expected);
-  expect(left.map(row => row.row_key)).toEqual(right.map(row => row.row_key));
-  // 二进制仍比较全部字节，避免通用对象比较器逐属性遍历数千万个字节。
-  for (const [index, row] of left.entries())
-    expect(row.value.equals(right[index].value), `logical row: ${row.row_key}`).toBe(true);
-}
 function state(db: Database.Database, documentId: string) {
   const row = db
     .prepare(
@@ -246,6 +232,7 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
         },
       ],
       server: {
+        hmr: false,
         host: "127.0.0.1",
         port: 0,
         proxy: { "/objects": relay.url, "/changes": relay.url },
@@ -581,7 +568,7 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
             value.doc.destroy();
           }
         }
-        expectLogicalEqual(db, peer.driver.db);
+        expect(nativeLogicalRows(db, peer, policies)).toEqual(peer.logicalRows());
         expect(tasks(db)).toEqual(tasks(peer.driver.db));
         if (round % 4 === 3 && round !== 7) {
           await port.request({ action: "reopen" });
@@ -602,7 +589,7 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
         await full.receive(frame);
       }
       full.reconcile();
-      expectLogicalEqual(db, full.driver.db);
+      expect(nativeLogicalRows(db, full, policies)).toEqual(full.logicalRows());
       expect(tasks(db)).toEqual(tasks(full.driver.db));
       expect(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
       for (const connection of [db, peer.driver.db, full.driver.db]) {

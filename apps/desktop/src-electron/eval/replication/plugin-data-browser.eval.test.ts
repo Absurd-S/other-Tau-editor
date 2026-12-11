@@ -43,6 +43,7 @@ import {
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import { nativeResourcePort } from "./native-resource-port";
+import { nativeLogicalRows } from "./table-reference-fixture";
 import { pluginTypedInputs } from "./plugin-typed-input";
 import type {} from "../../../../mobile/validation/replication/business-entry";
 
@@ -56,12 +57,6 @@ const tables = [
   "plugin_records",
   "plugin_ref_grants",
 ] as const;
-const logical = (db: Database.Database) =>
-  db
-    .prepare(
-      "SELECT row_key,COALESCE(materialized,baseline) value FROM replica_rows ORDER BY row_key"
-    )
-    .all();
 const facts = (db: Database.Database) =>
   tables
     .filter(table => table !== "plugin_ref_grants")
@@ -564,7 +559,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
         }
         await typed?.step(round);
         expect(facts(db)).toEqual(facts(store.driver.db));
-        expect(logical(db)).toEqual(logical(store.driver.db));
+        expect(nativeLogicalRows(db, store, policies)).toEqual(store.logicalRows());
         expect(db.prepare("SELECT * FROM plugin_ref_grants ORDER BY 1,2,3").all()).toEqual(
           grantsNative
         );
@@ -578,7 +573,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
       }
       full.reconcile();
       expect(facts(db)).toEqual(facts(full.driver.db));
-      expect(logical(db)).toEqual(logical(full.driver.db));
+      expect(nativeLogicalRows(db, full, policies)).toEqual(full.logicalRows());
       for (const id of deleted)
         expect(db.prepare("SELECT count(*) FROM plugin_records WHERE id=?").pluck().get(id)).toBe(
           0

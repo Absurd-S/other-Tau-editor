@@ -14,6 +14,7 @@ import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { nativeLogicalRows } from "./table-reference-fixture";
 import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { calendarRecordProjection } from "@tau/database-replication/main/calendar-record-projection";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
@@ -43,12 +44,6 @@ type Item = {
   parentId?: string | null;
   completed?: boolean;
 };
-const logical = (db: Database.Database) =>
-  db
-    .prepare(
-      "SELECT row_key,COALESCE(materialized,baseline) value FROM replica_rows ORDER BY row_key"
-    )
-    .all();
 const visible = (db: Database.Database) =>
   db
     .prepare(
@@ -477,7 +472,7 @@ it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
           await flush();
         }
         expect(visible(db)).toEqual(visible(store.driver.db));
-        expect(logical(db)).toEqual(logical(store.driver.db));
+        expect(nativeLogicalRows(db, store, policies)).toEqual(store.logicalRows());
         const concurrent = db
           .prepare("SELECT priority,tags FROM todo_item WHERE title=?")
           .get(`手机父任务 已改名 ${round}`) as { priority: string; tags: string };
@@ -489,7 +484,7 @@ it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
         await full.receive(frame);
       }
       full.reconcile();
-      expect(logical(db)).toEqual(logical(full.driver.db));
+      expect(nativeLogicalRows(db, full, policies)).toEqual(full.logicalRows());
       expect(visible(db)).toEqual(visible(full.driver.db));
       expect(retained(db)).toEqual(originalRows);
       expect(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);

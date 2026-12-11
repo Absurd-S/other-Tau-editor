@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { nativeLogicalRows } from "./table-reference-fixture";
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
@@ -31,8 +32,6 @@ import {
 import { walkPolicies } from "./walk-fixture";
 import type {} from "../../../../mobile/validation/replication/business-entry";
 
-const logical = (db: Database.Database) =>
-  db.prepare("SELECT row_key,baseline,materialized FROM replica_rows ORDER BY row_key").all();
 const semantic = (db: Database.Database) => ({
   visits: db
     .prepare(
@@ -302,7 +301,7 @@ it.runIf(process.env.TAU_WALK_BROWSER === "1")(
           reopens++;
           await flush();
         }
-        expect(logical(db)).toEqual(logical(peer.driver.db));
+        expect(nativeLogicalRows(db, peer, policies)).toEqual(peer.logicalRows());
         expect(semantic(db)).toEqual(semantic(peer.driver.db));
         markers.push({
           date,
@@ -329,7 +328,7 @@ it.runIf(process.env.TAU_WALK_BROWSER === "1")(
         await full.receive(frame);
       }
       full.reconcile();
-      expect(logical(db)).toEqual(logical(full.driver.db));
+      expect(nativeLogicalRows(db, full, policies)).toEqual(full.logicalRows());
       expect(semantic(db)).toEqual(semantic(full.driver.db));
       for (const connection of [db, peer.driver.db, full.driver.db]) {
         expect(connection.pragma("integrity_check", { simple: true })).toBe("ok");
@@ -391,14 +390,14 @@ it("五类漫步目标跨端重映射与并发计数收敛，读取不发布未�
     const policies = Object.fromEntries(
       readReplicationCatalog(drivers[0].db).map(table => [table.name, { scope: "local" }])
     ) as Record<string, import("@tau/db-schema/replication").TablePolicy>;
-    const { walkVisitsReplicationPolicy, walkDailyDeckReplicationPolicy } =
+    const { walkVisitsReplicationPolicy, walkDailyDeckReplicationPolicy, walkTargetTables } =
       await import("@tau/db-schema/schema/main/50_learning.replication");
     policies.walk_visits = walkVisitsReplicationPolicy;
     policies.walk_daily_decks = walkDailyDeckReplicationPolicy;
     // 此用例只核验漫步地址；目标各自的正文／资源由对应业务契约验收负责。
     const { auditMainReplicationCatalog } = await import("@tau/db-schema/main-replication");
     const declared = auditMainReplicationCatalog(readReplicationCatalog(drivers[0].db)).policies;
-    for (const table of [...targets, "contents", "diary_entries"])
+    for (const table of [...Object.values(walkTargetTables), "contents", "diary_entries"])
       policies[table] = { triggerRoles: declared[table].triggerRoles };
     drivers[0].db
       .exec(`INSERT INTO contents(id,create_time,update_time,content,count,ref_count)VALUES(1,1,1,'[]',0,1);

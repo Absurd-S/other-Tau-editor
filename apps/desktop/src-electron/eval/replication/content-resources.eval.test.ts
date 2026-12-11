@@ -899,7 +899,7 @@ it("普通闪卡写入口保全题面附件和自定义参考正文，失败回�
   await left.sync.flush();
   const targetId = Number(right.db.prepare("SELECT id FROM flashcards").pluck().get());
   const received = FlashcardTable.getFlashcard(right.db, targetId);
-  expect(received?.data).toEqual({ answer: "answer" });
+  expect(received?.data).toEqual(FlashcardTable.getFlashcard(left.db, created.id)?.data);
   expect(received?.references.map(row => row.content?.refCount).toSorted()).toEqual([1, 2]);
   const resolved = await right.files.resolve(reference);
   if (!resolved) throw new Error("闪卡附件尚未到齐");

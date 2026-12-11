@@ -14,6 +14,9 @@ export function documentTaskPolicies(db: Database.Database, calendars = false) {
     for (const name of ["calendar_group", "calendar", "calendar_event"] as const)
       policies[name] = declarations[name].policy;
     policies.calendar_event_records = calendarDeclarations.calendar_event_records.policy;
+    policies.calendar_event_origins = calendarDeclarations.calendar_event_origins.policy;
+    policies.todo_calendar_mapping = declarations.todo_calendar_mapping.policy;
+    policies.pomodoro_calendar_mapping = { scope: "projection" };
   }
   return policies;
 }

@@ -261,6 +261,11 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
       ),
       content = digestRows(before, "SELECT * FROM contents ORDER BY id"),
       tasks = digestRows(before, "SELECT * FROM todo_item ORDER BY id");
+    const originalTaskColumns = (
+      before.prepare("PRAGMA table_info(todo_item)").all() as { name: string }[]
+    )
+      .map(column => `"${column.name}"`)
+      .join(",");
     const originalIds = before
       .prepare("SELECT id FROM todo_item ORDER BY id")
       .pluck()
@@ -270,7 +275,8 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
       right = await recurrenceReplica(
         "right",
         left.store.checkpoint(),
-        join(directory, "right.db")
+        join(directory, "right.db"),
+        { schema: left.store.profile }
       );
     for (let at = 0; at < 3; at++) {
       writeRule(left, "2026-03-01", { ...initialRule, type: "weekly", weekdays: [1, 4] }, at);
@@ -328,7 +334,7 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
     expect(
       digestRows(
         left.db,
-        `SELECT * FROM todo_item WHERE id IN(${originalIds.length ? originalIds.join(",") : "NULL"}) ORDER BY id`
+        `SELECT ${originalTaskColumns} FROM todo_item WHERE id IN(${originalIds.length ? originalIds.join(",") : "NULL"}) ORDER BY id`
       )
     ).toBe(tasks);
     for (const replica of [left, right]) assertIntegrity(replica);

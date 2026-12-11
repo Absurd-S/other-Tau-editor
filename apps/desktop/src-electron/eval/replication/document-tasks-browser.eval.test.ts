@@ -1,4 +1,9 @@
 // @vitest-environment node
+import { nativeLogicalRows } from "./table-reference-fixture";
+import {
+  mainReplicaCaptureTables,
+  mainReplicaStoreOptions,
+} from "@tau/database-replication/main/storage";
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
@@ -43,8 +48,6 @@ import { documentTaskPolicies } from "./document-tasks-fixture";
 import type {} from "../../../../mobile/validation/replication/business-entry";
 
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-const logical = (db: Database.Database) =>
-  db.prepare("SELECT row_key,baseline,materialized FROM replica_rows ORDER BY row_key").all();
 const semantic = (db: Database.Database) => {
   const rows = (sql: string) => db.prepare(sql).safeIntegers(true).all();
   return {
@@ -176,9 +179,7 @@ it.runIf(process.env.TAU_DOCUMENT_TASKS_BROWSER === "1")(
         profileHash: baseline.profile.hash,
         tables: [
           ...new Set([
-            ...Object.entries(policies)
-              .filter(([, policy]) => policy.scope !== "local")
-              .map(([name]) => name),
+            ...mainReplicaCaptureTables(policies),
             "calendar_event_records",
             "calendar_event_origins",
           ]),
@@ -247,6 +248,7 @@ it.runIf(process.env.TAU_DOCUMENT_TASKS_BROWSER === "1")(
       server: {
         host: "127.0.0.1",
         port: 0,
+        hmr: false,
         proxy: { "/objects": relay.url, "/changes": relay.url },
       },
     });
@@ -274,7 +276,10 @@ it.runIf(process.env.TAU_DOCUMENT_TASKS_BROWSER === "1")(
           checkpoint,
           undefined,
           desktopReplicaCodecs,
-          { projector: contentReplicaProjection, eventWindow: actor === "full" ? false : undefined }
+          {
+            ...mainReplicaStoreOptions(policies, { content: contentReplicaProjection }),
+            eventWindow: actor === "full" ? false : undefined,
+          }
         );
       };
       desktop = await create("desktop");
@@ -461,7 +466,7 @@ it.runIf(process.env.TAU_DOCUMENT_TASKS_BROWSER === "1")(
           reopens++;
           await flush();
         }
-        expect(logical(db)).toEqual(logical(peer.driver.db));
+        expect(nativeLogicalRows(db, peer, policies)).toEqual(peer.logicalRows());
         expect(semantic(db)).toEqual(semantic(peer.driver.db));
         markers.push({
           document: document.document_id,
@@ -510,7 +515,7 @@ it.runIf(process.env.TAU_DOCUMENT_TASKS_BROWSER === "1")(
         await full.receive(frame);
       }
       full.reconcile();
-      expect(logical(db)).toEqual(logical(full.driver.db));
+      expect(nativeLogicalRows(db, full, policies)).toEqual(full.logicalRows());
       expect(semantic(db)).toEqual(semantic(full.driver.db));
       for (const connection of [db, peer.driver.db, full.driver.db]) {
         expect(connection.pragma("integrity_check", { simple: true })).toBe("ok");

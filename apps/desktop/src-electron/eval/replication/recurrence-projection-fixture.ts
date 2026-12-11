@@ -1,7 +1,11 @@
 import calendarDeclarations from "@tau/db-schema/schema/main/58_calendar_event_records.replication";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import Database from "better-sqlite3";
-import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication";
+import type {
+  ReplicaCheckpoint,
+  ReplicationProfile,
+  TablePolicy,
+} from "@tau/db-schema/replication";
 import taskDeclarations from "@tau/db-schema/schema/main/50_learning.replication";
 import recurrenceDeclarations from "@tau/db-schema/schema/main/51_task_assistant.replication";
 import recoveryDeclarations from "@tau/db-schema/schema/main/57_recovery_records.replication";
@@ -46,12 +50,34 @@ export async function recurrenceReplica(
     permissive?: boolean;
     recoveryRecords?: boolean;
     schedules?: boolean;
+    schema?: ReplicationProfile;
     fault?: { afterProjection: boolean; tripped: number };
     initialize?(db: Database.Database): void;
   } = {}
 ) {
   const db = new Database(filename);
   ensureMainSchema(db);
+  if (options.schema) {
+    if (!checkpoint || !options.schema.definition)
+      throw new Error("join schema requires checkpoint");
+    const definition = options.schema.definition;
+    const factNames = new Set(options.schema.tables.map(table => table.name));
+    for (const table of definition.catalog.filter(
+      table => factNames.has(table.name) || definition.policies[table.name]?.scope === "projection"
+    )) {
+      if (db.prepare(`SELECT count(*) FROM "${table.name}"`).pluck().get() !== 0)
+        throw new Error("join schema target must be empty");
+      db.exec(`DROP TABLE "${table.name}";${table.sql};`);
+      for (const item of table.indexes) {
+        db.exec(`DROP INDEX IF EXISTS "${item.name}"`);
+        db.exec(item.sql);
+      }
+      for (const item of table.triggers) {
+        db.exec(`DROP TRIGGER IF EXISTS "${item.name}"`);
+        db.exec(item.sql);
+      }
+    }
+  }
   if (
     !checkpoint &&
     !db.prepare("SELECT 1 FROM todo_item WHERE title='replica-projection-0'").get()
@@ -103,6 +129,9 @@ export async function recurrenceReplica(
       "calendar_event",
       "todo_calendar_mapping",
       "todo_schedule_occurrence",
+      "pomodoro_presets",
+      "pomodoro_sessions",
+      "pomodoro_calendar_mapping",
     ] as const)
       policies[name] = declarations[name].policy;
     for (const [table, column] of [
@@ -117,7 +146,6 @@ export async function recurrenceReplica(
       };
     }
   }
-  if (options.schedules) policies.pomodoro_calendar_mapping = { scope: "projection" };
   policies.todo_item = {
     ...policies.todo_item,
     columnScopes: { description_content_id: "local" },

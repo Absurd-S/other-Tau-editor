@@ -5,22 +5,27 @@ import { exchange } from "./fixture";
 
 afterEach(closeOperationReplicas);
 
-it("两台设备同日活动精确累加，重复增量不重复计数，明细始终留在各自设备", async () => {
+it("三台设备同日活动精确累加，重复增量不重复计数，明细始终留在各自设备", async () => {
   const left = await operationCountReplica("pc"),
     right = await operationCountReplica("phone", left.store.checkpoint()),
+    third = await operationCountReplica("tablet", left.store.checkpoint()),
     at = new Date(2026, 11, 11, 12).getTime();
   for (const [peer, targets] of [
     [left, [1, 2, 2]],
     [right, [1, 3, 4, 4]],
+    [third, [1, 2, 2, 5]],
   ] as const) {
     for (const id of targets) OperationTable.insertOperation(peer.db, "card", "update", id, at);
     OperationTable.getOperationDailyCounts(peer.db, 2026);
   }
   await exchange(left.store, right.store);
   await exchange(right.store, left.store);
-  for (const peer of [left, right]) {
+  await exchange(third.store, left.store, true);
+  await exchange(left.store, third.store, true);
+  await exchange(third.store, right.store);
+  for (const peer of [left, right, third]) {
     expect(OperationTable.getOperationDailyCounts(peer.db, 2026)).toEqual([
-      { time: "2026-12-11", count: 5 },
+      { time: "2026-12-11", count: 8 },
     ]);
     expect(peer.store.outcomes().filter(outcome => outcome.status === "conflict")).toEqual([]);
   }
@@ -30,15 +35,22 @@ it("两台设备同日活动精确累加，重复增量不重复计数，明细�
   expect(right.db.prepare("SELECT operation_id FROM operation ORDER BY id").pluck().all()).toEqual([
     1, 3, 4, 4,
   ]);
+  expect(third.db.prepare("SELECT operation_id FROM operation ORDER BY id").pluck().all()).toEqual([
+    1, 2, 2, 5,
+  ]);
   await exchange(left.store, right.store);
   expect(OperationTable.getOperationDailyCounts(right.db, 2026)).toEqual([
-    { time: "2026-12-11", count: 5 },
+    { time: "2026-12-11", count: 8 },
   ]);
   OperationTable.insertOperation(left.db, "card", "update", 5, at);
   OperationTable.getOperationDailyCounts(left.db, 2026);
   await exchange(left.store, right.store);
+  await exchange(left.store, third.store);
   expect(OperationTable.getOperationDailyCounts(right.db, 2026)).toEqual([
-    { time: "2026-12-11", count: 6 },
+    { time: "2026-12-11", count: 9 },
+  ]);
+  expect(OperationTable.getOperationDailyCounts(third.db, 2026)).toEqual([
+    { time: "2026-12-11", count: 9 },
   ]);
 });
 

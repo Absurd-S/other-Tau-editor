@@ -1,5 +1,6 @@
-import { prepareFlashcardQuestion } from "./flashcard-fixture";
 // @vitest-environment node
+import { nativeLogicalRows } from "./table-reference-fixture";
+import { prepareFlashcardQuestion } from "./flashcard-fixture";
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
@@ -39,8 +40,6 @@ import type {} from "../../../../mobile/validation/replication/business-entry";
 
 const sqlText = (value: unknown) => JSON.stringify(value).replaceAll("'", "''");
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-const logical = (db: Database.Database) =>
-  db.prepare("SELECT row_key,baseline,materialized FROM replica_rows ORDER BY row_key").all();
 const semantic = (db: Database.Database) => {
   const rows = (sql: string) => db.prepare(sql).safeIntegers(true).all();
   return {
@@ -434,7 +433,7 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
           faults++;
           await flush();
         }
-        expect(logical(db)).toEqual(logical(peer.driver.db));
+        expect(nativeLogicalRows(db, peer, policies)).toEqual(peer.logicalRows());
         expect(semantic(db)).toEqual(semantic(peer.driver.db));
       }
       expect(collisions).toBeGreaterThan(0);
@@ -494,14 +493,14 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
       expect(
         db.prepare("SELECT count(*) FROM vl_quiz_set WHERE name=?").pluck().get(deletedSet)
       ).toBe(0);
-      expect(logical(db)).toEqual(logical(peer.driver.db));
+      expect(nativeLogicalRows(db, peer, policies)).toEqual(peer.logicalRows());
       expect(semantic(db)).toEqual(semantic(peer.driver.db));
       for (const frame of [...peer.frames()].reverse()) {
         await full.receive(frame);
         await full.receive(frame);
       }
       full.reconcile();
-      expect(logical(db)).toEqual(logical(full.driver.db));
+      expect(nativeLogicalRows(db, full, policies)).toEqual(full.logicalRows());
       expect(semantic(db)).toEqual(semantic(full.driver.db));
       for (const connection of [db, peer.driver.db, full.driver.db]) {
         expect(connection.pragma("integrity_check", { simple: true })).toBe("ok");
