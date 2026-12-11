@@ -31,6 +31,12 @@ export function contentReplicaProjection(
 ): ReplicaProjector {
   const referenceCount = retainedReferenceCount(db, profile, "contents");
   const shared = db.prepare("SELECT 1 FROM collaboration_bindings WHERE content_id=?");
+  const updateReferences = db.prepare(
+    "UPDATE contents SET ref_count=? WHERE id=? AND ref_count IS NOT ?"
+  );
+  const pendingIntent = db.prepare(
+    "SELECT 1 FROM content_document_intents WHERE content_id=? LIMIT 1"
+  );
   const entities = entityRetentionProjection(db, profile, scope);
   const localPins = db
     .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_assistant_content_pin'")
@@ -55,6 +61,9 @@ export function contentReplicaProjection(
       table.fields.some(
         field => field.reference?.table === "contents" && field.columns.includes("content_id")
       )
+  );
+  const titleOwners = titleTables.map(table =>
+    db.prepare(`SELECT 1 FROM "${table.name}" WHERE content_id=? LIMIT 1`)
   );
   const history = historyReplicaProjection(db, profile);
   const diary = diaryContentProjection(db, profile);
@@ -179,11 +188,7 @@ export function contentReplicaProjection(
         if (!Number.isSafeInteger(references) || references < 0)
           throw new Error("正文持有计数无效");
         changed =
-          Boolean(
-            db
-              .prepare("UPDATE contents SET ref_count=? WHERE id=? AND ref_count IS NOT ?")
-              .run(references, contentId, references).changes
-          ) || changed;
+          Boolean(updateReferences.run(references, contentId, references).changes) || changed;
         if (shared.get(contentId)) continue;
         const row = read.get(contentId) as
           | {
@@ -196,18 +201,8 @@ export function contentReplicaProjection(
           | undefined;
         if (!row) continue;
         const hash = createHash("sha256").update(row.state).digest("hex");
-        const pending = Boolean(
-          db
-            .prepare("SELECT 1 FROM content_document_intents WHERE content_id=? LIMIT 1")
-            .get(contentId)
-        );
-        const titlePending =
-          !pending &&
-          titleTables.some(table =>
-            Boolean(
-              db.prepare(`SELECT 1 FROM "${table.name}" WHERE content_id=? LIMIT 1`).get(contentId)
-            )
-          );
+        const pending = Boolean(pendingIntent.get(contentId));
+        const titlePending = !pending && titleOwners.some(owner => Boolean(owner.get(contentId)));
         if (row.state_hash === hash && row.projection_revision === row.revision && !titlePending)
           continue;
         const doc = new Y.Doc({ gc: false });
