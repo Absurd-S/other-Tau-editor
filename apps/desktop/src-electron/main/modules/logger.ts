@@ -1,5 +1,6 @@
 import path from "node:path";
 import fs from "node:fs";
+import { inspect } from "node:util";
 import { ipcMain } from "electron";
 import log from "electron-log";
 import PathUtil from "../utils/PathUtil";
@@ -134,6 +135,15 @@ export function setupLogger() {
   installed = true;
 
   fs.mkdirSync(LOG_DIR, { recursive: true });
+  log.hooks.push(message => ({
+    ...message,
+    data: message.data.map(value =>
+      (typeof value === "string" ? value : inspect(value, { depth: 6, getters: false })).replace(
+        /(?:[A-Za-z]:[\\/]|\/(?:Users|home|private|tmp|var|Volumes|opt|etc)\/)[^\r\n"'`,){}\]]+/g,
+        "[local-path]"
+      )
+    ),
+  }));
   log.transports.file.level = "info";
   log.transports.file.maxSize = LOG_MAX_SIZE;
   log.transports.file.resolvePathFn = () => sessionLogPath;

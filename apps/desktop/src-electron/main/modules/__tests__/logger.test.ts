@@ -26,6 +26,7 @@ vi.mock("electron-log", () => {
     debug: logFn,
     scope: vi.fn(() => rendererLogMock),
     errorHandler: { startCatching: vi.fn() },
+    hooks: [],
     transports: {
       file: { level: "", maxSize: 0, resolvePathFn: null },
       console: { level: "" },
@@ -145,4 +146,33 @@ describe("logger 模块", () => {
     expect(JSON.stringify(incident)).not.toContain("private-error-body");
     dispose();
   });
+});
+
+// 公网真机压测发现冷启动把本机绝对路径写进普通诊断日志。
+it("日志出口保留错误原因，去除字符串、嵌套对象和异常堆栈中的本机路径", async () => {
+  const log = (await import("electron-log")).default;
+  const hook = log.hooks[0];
+  if (!hook) throw new Error("隐私日志出口尚未安装");
+  const error = new Error("resource unavailable");
+  error.stack =
+    "Error: resource unavailable\n    at open (/Users/fixture/My Notes/library.db:12:3)";
+  const result = hook(
+    {
+      data: [
+        "dbPath=/private/tmp/isolated-home/data.db, mode=read",
+        { nested: { path: "C:\\Users\\fixture\\Documents\\Library.db" } },
+        error,
+      ],
+      level: "error",
+      date: new Date(),
+    },
+    log.transports.file,
+    "file"
+  );
+  if (!result) throw new Error("日志脱敏不应丢弃诊断事件");
+  const text = JSON.stringify(result.data);
+  expect(text).toContain("resource unavailable");
+  expect(text).toContain("mode=read");
+  for (const privatePart of ["isolated-home", "fixture", "My Notes", "Library.db"])
+    expect(text).not.toContain(privatePart);
 });
