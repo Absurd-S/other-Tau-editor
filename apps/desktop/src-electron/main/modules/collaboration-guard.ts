@@ -10,19 +10,29 @@ export interface StoredCollaborationBinding {
   source_title?: string;
 }
 
+const bindingReads = new WeakMap<
+  Database.Database,
+  { table: Database.Statement; binding?: Database.Statement }
+>();
+
 export function findCollaborationBinding(
   db: Database.Database,
   contentId: number
 ): StoredCollaborationBinding | undefined {
-  if (
-    !db
-      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collaboration_bindings'")
-      .get()
-  )
-    return undefined;
-  return db.prepare("SELECT * FROM collaboration_bindings WHERE content_id=?").get(contentId) as
-    | StoredCollaborationBinding
-    | undefined;
+  let reads = bindingReads.get(db);
+  if (!reads) {
+    reads = {
+      table: db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='collaboration_bindings'"
+      ),
+    };
+    bindingReads.set(db, reads);
+  }
+  if (!reads.table.get()) return undefined;
+  reads.binding ??= db
+    .prepare("SELECT * FROM collaboration_bindings WHERE content_id=?")
+    .safeIntegers(false);
+  return reads.binding.get(contentId) as StoredCollaborationBinding | undefined;
 }
 
 export function assertContentIsLocal(db: Database.Database, contentId: number) {

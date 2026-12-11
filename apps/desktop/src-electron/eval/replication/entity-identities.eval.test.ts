@@ -127,6 +127,29 @@ const audio = (db: Database.Database, name: string) =>
       .get(name)
   );
 
+it("来源切换或暂时缺失时不沿用旧身份，事务回滚后只认回原来源", async () => {
+  const target = await peer("source-read");
+  const id = createCard(target.db, "identity owner");
+  const reference = ContentIdentityTable.reference(target.db, "card", id);
+  const foreign = { ...reference, sourceId: "other-library" };
+  expect(ContentIdentityTable.resolve(target.db, reference)).toBe(id);
+  const raw = target.store.driver.db;
+  for (const sql of [
+    "UPDATE library_identity SET source_id='other-library' WHERE id=1",
+    "DELETE FROM library_identity WHERE id=1",
+  ]) {
+    expect(() =>
+      raw.transaction(() => {
+        raw.exec(sql);
+        expect(ContentIdentityTable.resolve(target.db, reference)).toBeNull();
+        throw new Error("rolled back source");
+      })()
+    ).toThrow("rolled back source");
+    expect(ContentIdentityTable.resolve(target.db, reference)).toBe(id);
+    expect(ContentIdentityTable.resolve(target.db, foreign)).toBeNull();
+  }
+});
+
 it("音频实体的稳定名称在离线同号、删除竞态、重开和迟到检查点后仍指向原对象", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tau-audio-alias-"));
   let left = await peer("a", undefined, join(directory, "a.db"));

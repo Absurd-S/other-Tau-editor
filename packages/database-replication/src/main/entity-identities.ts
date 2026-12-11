@@ -15,6 +15,8 @@ export interface LibraryIdentity {
   confirmedSnapshot: string | null;
 }
 
+const libraryReads = new WeakMap<Database.Database, Database.Statement>();
+
 export class ContentIdentityTable {
   static requireTarget(
     db: Database.Database,
@@ -46,9 +48,14 @@ export class ContentIdentityTable {
   }
 
   static library(db: Database.Database): LibraryIdentity | null {
-    const row = db
-      .prepare("SELECT source_id,baseline_id,confirmed_snapshot FROM library_identity WHERE id=1")
-      .get() as
+    let read = libraryReads.get(db);
+    if (!read) {
+      read = db.prepare(
+        "SELECT source_id,baseline_id,confirmed_snapshot FROM library_identity WHERE id=1"
+      );
+      libraryReads.set(db, read);
+    }
+    const row = read.get() as
       | { source_id: string; baseline_id: string; confirmed_snapshot: string | null }
       | undefined;
     return row
