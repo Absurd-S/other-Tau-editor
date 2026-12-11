@@ -899,6 +899,9 @@ export function ContentDetailPage(props: ContentDetailPageProps) {
               setDetail(prev =>
                 prev?.card ? { ...prev, card: { ...prev.card, tags: next } } : prev
               );
+              const queryClient = getQueryClient();
+              void queryClient.invalidateQueries({ queryKey: ["cards"] });
+              void queryClient.invalidateQueries({ queryKey: ["card-tags"] });
             }}
             onError={props.onError}
           />

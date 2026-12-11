@@ -21,8 +21,19 @@ const node = (id: number, title: string, children: number[], parents: number[]):
   updateTime: 0,
 });
 
-// 根 → 章节(2) → 小节(3) → 正文(4)
-const items = [node(2, "章节", [3], []), node(3, "小节", [4], [2]), node(4, "正文", [], [3])];
+// 根 → 章节(2) → 小节(3) → 正文(4)、引用文章(5)
+const articleRef: ProjectItem = {
+  ...node(5, "引用文章", [], [3]),
+  refType: "article",
+  refId: 42,
+  contentId: null,
+};
+const items = [
+  node(2, "章节", [3], []),
+  node(3, "小节", [4, 5], [2]),
+  node(4, "正文", [], [3]),
+  articleRef,
+];
 
 const mutation = { mutate: vi.fn(), isPending: false };
 vi.mock("../queries", () => ({
@@ -73,6 +84,7 @@ describe("ProjectDetailPage 层级分页", () => {
     const onJumpToLevel = vi.fn();
     const onBack = vi.fn();
     const onOpenDocEditor = vi.fn();
+    const onOpenArticle = vi.fn();
     act(() => {
       root.render(
         <ProjectDetailPage
@@ -83,11 +95,12 @@ describe("ProjectDetailPage 层级分页", () => {
           onJumpToLevel={onJumpToLevel}
           onOpenDocEditor={onOpenDocEditor}
           onOpenCard={vi.fn()}
+          onOpenArticle={onOpenArticle}
           onError={vi.fn()}
         />
       );
     });
-    return { onOpenLevel, onJumpToLevel, onBack, onOpenDocEditor };
+    return { onOpenLevel, onJumpToLevel, onBack, onOpenDocEditor, onOpenArticle };
   }
 
   const clickText = (text: string) => {
@@ -133,6 +146,17 @@ describe("ProjectDetailPage 层级分页", () => {
     act(() => host.querySelector<HTMLButtonElement>('button[aria-label="返回"]')?.click());
     expect(onBack).toHaveBeenCalledTimes(1);
   });
+  it("点击文章引用节点经 onOpenArticle 跳转源文章，即使节点无直接 contentId", () => {
+    const { onOpenArticle, onOpenDocEditor } = render(3);
+    act(() =>
+      [...host.querySelectorAll<HTMLElement>("p")]
+        .find(p => p.textContent?.startsWith("引用文章"))
+        ?.click()
+    );
+    expect(onOpenArticle).toHaveBeenCalledExactlyOnceWith(42);
+    expect(onOpenDocEditor).not.toHaveBeenCalled();
+  });
+
   it("切换语言保留当前层级和文档节点，打开操作仍指向原文档", () => {
     const originalLocale = mobileLocaleSource.getSnapshot();
     const { onOpenDocEditor } = render(3);

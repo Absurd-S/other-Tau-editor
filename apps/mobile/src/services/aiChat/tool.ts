@@ -21,6 +21,12 @@ export const HOST_TOOL_GROUPS = [
     tools: ["get_current_date", "search_knowledge", "get_content_markdown", "sql_query"],
   },
   {
+    id: "host:notes",
+    name: "卡片与日记",
+    description: "查询日记碎碎念，或在确认后新建卡片与日记片段",
+    tools: ["query_diary", "create_card", "create_diary_moment"],
+  },
+  {
     id: "host:tasks",
     name: "待办与日程",
     description: "查询、创建、修改独立待办与日程。正文里的待办暂不支持",

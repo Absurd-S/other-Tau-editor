@@ -2,12 +2,14 @@
 // 与首页分离：首页只保留仪表盘 + 最近卡片预览，完整列表在这里。
 
 import { useMobileCardsI18n } from "./i18n";
-import { useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { useEdgeFade } from "../../hooks/useScrollState";
 import { Plus, Search } from "lucide-react";
 import { MOBILE_AI_ENABLED } from "../../config/aiFeature";
 import { useWindowClass } from "../../router/windowClass";
 import { HeaderQuickCreateButton } from "../../components/HeaderQuickCreateButton";
+import ContentTagFilterBar, { type TagFilterValue } from "../../components/ContentTagFilterBar";
+import type { TagCountItem } from "../../types";
 import { CardsPage } from "./CardsPage";
 
 type CardsLibraryPageProps = {
@@ -21,6 +23,11 @@ type CardsLibraryPageProps = {
   isLoadingCards: boolean;
   setQueryState: Parameters<typeof CardsPage>[0]["setQueryState"];
   refreshCards: Parameters<typeof CardsPage>[0]["refreshCards"];
+  tags?: readonly TagCountItem[];
+  untaggedCount?: number;
+  totalCardsCount?: number;
+  tagFilter?: TagFilterValue;
+  onTagFilterChange?: (next: TagFilterValue) => void;
 };
 
 export function CardsLibraryPage(props: CardsLibraryPageProps) {
@@ -30,6 +37,10 @@ export function CardsLibraryPage(props: CardsLibraryPageProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   useEdgeFade(scrollRef);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const filterKey = `${props.tagFilter?.mode ?? "all"}\0${props.tagFilter?.mode === "tag" ? props.tagFilter.tag : ""}`;
+  useLayoutEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [filterKey]);
 
   return (
     <div className="bg-page relative flex h-full flex-col">
@@ -69,6 +80,18 @@ export function CardsLibraryPage(props: CardsLibraryPageProps) {
         </div>
       </header>
 
+      {props.onTagFilterChange && props.tagFilter ? (
+        <div className="mx-auto mt-3 w-full max-w-[1120px] px-[18px]">
+          <ContentTagFilterBar
+            tags={props.tags ?? []}
+            untaggedCount={props.untaggedCount ?? 0}
+            totalCount={props.totalCardsCount}
+            value={props.tagFilter}
+            onChange={props.onTagFilterChange}
+          />
+        </div>
+      ) : null}
+
       <div
         ref={scrollRef}
         className="edge-fade-scroll dock-pad scrollbar-hide flex-1 overflow-y-auto overscroll-y-contain"
@@ -85,6 +108,10 @@ export function CardsLibraryPage(props: CardsLibraryPageProps) {
             refreshCards={props.refreshCards}
             scrollContainerRef={scrollRef}
             scrollContentRef={contentRef}
+            isTagFiltered={props.tagFilter ? props.tagFilter.mode !== "all" : false}
+            onClearTagFilter={
+              props.onTagFilterChange ? () => props.onTagFilterChange?.({ mode: "all" }) : undefined
+            }
           />
         </div>
       </div>

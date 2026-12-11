@@ -27,7 +27,7 @@ function SearchScreen() {
   const [isSearching, setIsSearching] = useState(false);
   const requestSeqRef = useRef(0);
 
-  const handleSearch = useMemoizedFn(async (query: string, page = 1) => {
+  const handleSearch = useMemoizedFn(async (query: string, page = 1, types?: string[]) => {
     const requestSeq = ++requestSeqRef.current;
     setIsSearching(true);
     try {
@@ -35,6 +35,7 @@ function SearchScreen() {
         page,
         pageSize: 20,
         query,
+        types: types && types.length > 0 ? types : undefined,
       });
     } catch (error) {
       app.presentError(error, searchTranslator.t("search.failed"));

@@ -9,6 +9,7 @@ import {
   outlineMenuItem,
 } from "../../cards/blockSelection/blockSelectionMenuItem";
 import { ActionSheet } from "../../../components/ActionSheet";
+import { ErrorScreen } from "../../../components/ErrorScreen";
 import { MobileConfirmDialog } from "../../../components/MobileConfirmDialog";
 import { toast } from "../../../components/toast";
 import { useAppContext } from "../../../app/AppContext";
@@ -46,7 +47,7 @@ function ArticleEditorScreen() {
   const navigator = useNavigator();
   const app = useAppContext();
   const invalidate = useInvalidateArticles();
-  const { data: article } = useArticleQuery(params.articleId);
+  const { data: article, isError, error, refetch } = useArticleQuery(params.articleId);
   const [menuOpen, setMenuOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const detailActionsRef = useRef<ContentDetailActions>(null);
@@ -77,6 +78,21 @@ function ArticleEditorScreen() {
       invalidate();
     };
   }, [invalidate]);
+
+  if (isError) {
+    const rawMessage = error instanceof Error ? error.message : String(error ?? "");
+    const notFound = rawMessage.includes("ARTICLE_NOT_FOUND");
+    return (
+      <ErrorScreen
+        title={t(notFound ? "load.notFoundTitle" : "load.failedTitle")}
+        description={t(notFound ? "load.notFoundHint" : "load.failedHint")}
+        detail={notFound ? undefined : rawMessage || undefined}
+        retryLabel={t("load.retry")}
+        onRetry={() => void refetch()}
+        onBack={() => navigator.goBack("ui")}
+      />
+    );
+  }
 
   if (!article) {
     return (

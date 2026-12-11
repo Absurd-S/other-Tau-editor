@@ -2,9 +2,11 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 
 use crate::models::{
-    CardDetailResponse, CardListItem, CardsOverviewResponse, ContentCardMeta, ContentDetailResponse,
+    CardDetailResponse, CardListItem, CardsOverviewResponse, ContentCardMeta,
+    ContentDetailResponse, TagListResponse,
 };
 
+use super::common::{collect_tag_counts, TagFilter};
 use super::search;
 
 #[derive(Debug, Clone)]
@@ -144,37 +146,54 @@ fn normalize_query(query: Option<&str>) -> String {
     query.unwrap_or_default().trim().to_string()
 }
 
+pub fn query_card_tags(conn: &Connection) -> Result<TagListResponse, String> {
+    let mut stmt = conn
+        .prepare("SELECT tags FROM cards")
+        .map_err(|e| format!("DB_OPEN_FAILED: card tags prepare failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, Option<String>>(0))
+        .map_err(|e| format!("DB_OPEN_FAILED: card tags query failed: {e}"))?;
+    let mut raw_tags = Vec::new();
+    for row in rows {
+        raw_tags.push(row.map_err(|e| format!("DB_OPEN_FAILED: card tags row read failed: {e}"))?);
+    }
+    Ok(collect_tag_counts(raw_tags))
+}
+
 fn query_cards_plain(
     conn: &Connection,
     limit: i64,
     offset: i64,
+    tag_filter: &TagFilter,
 ) -> Result<(u64, Vec<RawCardRow>), String> {
-    let total: u64 = conn
-        .query_row(
-            "
-            SELECT COUNT(1)
-            FROM cards c
-            ",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| format!("DB_OPEN_FAILED: count query failed: {e}"))?;
+    let count_clause = tag_filter.sql_clause("c.tags", 1);
+    let count_sql = format!("SELECT COUNT(1) FROM cards c WHERE {count_clause}");
+    let total: u64 = match tag_filter.tag_param() {
+        Some(tag) => conn.query_row(&count_sql, params![tag], |row| row.get(0)),
+        None => conn.query_row(&count_sql, [], |row| row.get(0)),
+    }
+    .map_err(|e| format!("DB_OPEN_FAILED: count query failed: {e}"))?;
 
+    let list_clause = tag_filter.sql_clause("c.tags", 3);
+    let list_sql = format!(
+        "
+        SELECT c.id, c.content_id, c.update_time, c.tags, ct.content
+        FROM cards c
+        LEFT JOIN content_snapshots ct ON c.content_id = ct.id
+        WHERE {list_clause}
+        ORDER BY c.is_top DESC, c.create_time DESC
+        LIMIT ?1 OFFSET ?2
+        "
+    );
     let mut stmt = conn
-        .prepare(
-            "
-            SELECT c.id, c.content_id, c.update_time, c.tags, ct.content
-            FROM cards c
-            LEFT JOIN content_snapshots ct ON c.content_id = ct.id
-            ORDER BY c.is_top DESC, c.create_time DESC
-            LIMIT ?1 OFFSET ?2
-            ",
-        )
+        .prepare(&list_sql)
         .map_err(|e| format!("DB_OPEN_FAILED: card query prepare failed: {e}"))?;
 
-    let mut rows = stmt
-        .query(params![limit, offset])
-        .map_err(|e| format!("DB_OPEN_FAILED: card query failed: {e}"))?;
+    let mut rows = match tag_filter.tag_param() {
+        Some(tag) => stmt.query(params![limit, offset, tag]),
+        None => stmt.query(params![limit, offset]),
+    }
+    .map_err(|e| format!("DB_OPEN_FAILED: card query failed: {e}"))?;
     let mut items = vec![];
     while let Some(row) = rows
         .next()
@@ -443,6 +462,8 @@ pub fn query_cards_overview(
     page: u32,
     page_size: u32,
     query: Option<&str>,
+    tag: Option<&str>,
+    untagged: Option<bool>,
 ) -> Result<CardsOverviewResponse, String> {
     let page = if page == 0 { 1 } else { page };
     let page_size = page_size.clamp(1, 100);
@@ -450,12 +471,13 @@ pub fn query_cards_overview(
     let limit = page_size as i64;
 
     let query = normalize_query(query);
+    let tag_filter = TagFilter::from_options(tag, untagged);
 
     let (search_mode, total, rows) = if query.is_empty() {
-        let (total, rows) = query_cards_plain(conn, limit, offset)?;
+        let (total, rows) = query_cards_plain(conn, limit, offset, &tag_filter)?;
         ("none".to_string(), total, rows)
     } else {
-        let result = search::query_cards_by_search(conn, &query, limit, offset)?;
+        let result = search::query_cards_by_search(conn, &query, limit, offset, &tag_filter)?;
         (result.mode.to_string(), result.total, result.rows)
     };
 
@@ -469,3 +491,135 @@ pub fn query_cards_overview(
     })
 }
 use rusqlite::OptionalExtension;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_cards_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE contents (id INTEGER PRIMARY KEY, content TEXT, update_time INTEGER);
+            CREATE VIEW content_snapshots AS SELECT * FROM contents;
+            CREATE TABLE cards (
+                id INTEGER PRIMARY KEY,
+                content_id INTEGER,
+                create_time INTEGER,
+                update_time INTEGER,
+                tags TEXT,
+                is_top INTEGER DEFAULT 0
+            );
+            INSERT INTO contents VALUES
+              (1, '[{\"text\":\"架构设计\"}]', 10),
+              (2, '[{\"text\":\"同步协议\"}]', 20),
+              (3, '[{\"text\":\"工作台设置\"}]', 30),
+              (4, '[{\"text\":\"特殊标签卡片\"}]', 40),
+              (5, '[{\"text\":\"无标签笔记\"}]', 50);
+            INSERT INTO cards(id, content_id, create_time, update_time, tags) VALUES
+              (1, 1, 10, 10, '[\"工作\",\"工作/架构\"]'),
+              (2, 2, 20, 20, '[\"工作/架构/同步\",\"读书\"]'),
+              (3, 3, 30, 30, '[\"工作台\"]'),
+              (4, 4, 40, 40, '[\"100%_测试/子项\"]'),
+              (5, 5, 50, 50, '[]');
+            ",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn hierarchical_card_tag_counts_and_filter_match_exactly() {
+        let conn = setup_cards_db();
+        let tags = query_card_tags(&conn).unwrap();
+        assert_eq!(tags.untagged_count, 1);
+
+        let count_of = |name: &str| {
+            tags.items
+                .iter()
+                .find(|item| item.tag == name)
+                .map(|item| item.count)
+        };
+        // 卡片 1 同时拥有「工作」与「工作/架构」，在「工作」下只计一次
+        assert_eq!(count_of("工作"), Some(2));
+        assert_eq!(count_of("工作/架构"), Some(2));
+        assert_eq!(count_of("工作/架构/同步"), Some(1));
+        assert_eq!(count_of("工作台"), Some(1));
+        assert_eq!(count_of("100%_测试"), Some(1));
+
+        // 筛选父标签「工作」命中卡片 1 和 2，不能误命中前缀相同的「工作台」
+        let work = query_cards_overview(&conn, 1, 20, None, Some("工作"), None).unwrap();
+        assert_eq!(work.total, 2);
+        let work_ids: Vec<i64> = work.items.iter().map(|item| item.id).collect();
+        assert_eq!(work_ids, vec![2, 1]);
+
+        // 含 SQL LIKE 通配符的标签不误匹配其他标签
+        let special = query_cards_overview(&conn, 1, 20, None, Some("100%_测试"), None).unwrap();
+        assert_eq!(special.total, 1);
+        assert_eq!(special.items[0].id, 4);
+
+        // 搜索与标签筛选叠加
+        let combined =
+            query_cards_overview(&conn, 1, 20, Some("同步"), Some("工作"), None).unwrap();
+        assert_eq!(combined.total, 1);
+        assert_eq!(combined.items[0].id, 2);
+
+        // 无标签筛选
+        let untagged = query_cards_overview(&conn, 1, 20, None, None, Some(true)).unwrap();
+        assert_eq!(untagged.total, 1);
+        assert_eq!(untagged.items[0].id, 5);
+    }
+
+    #[test]
+    fn tag_counts_and_filters_agree_for_dirty_json_whitespace_and_literal_paths() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE tags_fixture(tags TEXT)", [])
+            .unwrap();
+        let rows = vec![
+            None,
+            Some("broken".to_string()),
+            Some("[{},[],null,1]".to_string()),
+            Some(serde_json::json!(["\t\u{3000}\u{85}"]).to_string()),
+            Some(serde_json::json!(["\t工作\u{3000}", "工作/架构", "工作台"]).to_string()),
+            Some(serde_json::json!(["100%_\\/child", "/工作", "工作//架构", "#工作"]).to_string()),
+        ];
+        for row in &rows {
+            conn.execute("INSERT INTO tags_fixture(tags) VALUES(?1)", params![row])
+                .unwrap();
+        }
+        let counts = super::super::common::collect_tag_counts(rows);
+        assert_eq!(counts.untagged_count, 4);
+        let untagged_sql = format!(
+            "SELECT COUNT(*) FROM tags_fixture WHERE {}",
+            TagFilter::Untagged.sql_clause("tags", 1)
+        );
+        assert_eq!(
+            conn.query_row(&untagged_sql, [], |row| row.get::<_, u64>(0))
+                .unwrap(),
+            counts.untagged_count
+        );
+        assert_eq!(
+            counts
+                .items
+                .iter()
+                .find(|tag| tag.tag == "工作")
+                .unwrap()
+                .count,
+            2
+        );
+        for tag in counts.items {
+            let filter = TagFilter::from_options(Some(&tag.tag), None);
+            let sql = format!(
+                "SELECT COUNT(*) FROM tags_fixture WHERE {}",
+                filter.sql_clause("tags", 1)
+            );
+            assert_eq!(
+                conn.query_row(&sql, params![tag.tag], |row| row.get::<_, u64>(0))
+                    .unwrap(),
+                tag.count,
+                "tag={}",
+                tag.tag
+            );
+        }
+    }
+}

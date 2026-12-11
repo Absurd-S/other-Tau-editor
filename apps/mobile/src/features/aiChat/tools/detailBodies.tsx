@@ -4,10 +4,13 @@ import { useConversationI18n } from "../conversation.i18n";
 // 结果行点按打开预览或跳到详情页；没有专门展示的工具只给原始数据。
 
 import type { ReactNode } from "react";
-import { ChevronRight } from "lucide-react";
+import { Calendar, ChevronRight, NotebookPen } from "lucide-react";
 import type { ToolCallExecutionState } from "@tau/shared/chat-renderers";
 import { MarkdownRenderer } from "@tau/chat-ui/conversation";
 import { cn } from "@tau/ui";
+import { normalizeTagName, tagToneVars } from "../../../components/tagTone";
+import { toast } from "../../../components/toast";
+import { useNoteWriteState } from "./useNoteWriteState";
 import { getNavigator } from "../../../router";
 import { canResolveChatReference } from "../references";
 import { FALLBACK_REFERENCE_KIND, referenceKindOf } from "../referenceKinds";
@@ -390,6 +393,193 @@ function WriteBody(props: { output: Data }) {
   );
 }
 
+function DiaryListBody(props: { output: Data; close(): void }) {
+  const context = useToolsI18n();
+  const { t, locale } = context;
+  const moments = list(props.output.moments);
+  if (!moments.length) return <Empty>{t("detail.noDiary")}</Empty>;
+  const total = num(props.output.total) ?? moments.length;
+  return (
+    <div>
+      <div className={cn(GROUP, DIVIDED, "overflow-hidden")}>
+        {moments.map((moment, index) => {
+          const contentId = num(moment.contentId);
+          const date = str(moment.date) ?? "";
+          const textBody = str(moment.text)?.trim() || t("detail.untitled");
+          const tags = Array.isArray(moment.tags)
+            ? moment.tags
+                .filter((item): item is string => typeof item === "string")
+                .map(normalizeTagName)
+                .filter(Boolean)
+            : [];
+          return (
+            <button
+              key={index}
+              type="button"
+              className={cn(ROW, "active:bg-surface-hover py-2.5")}
+              onClick={() => {
+                if (!contentId) return;
+                props.close();
+                getNavigator().push("contentDetail", {
+                  contentId,
+                  fromDiary: true,
+                  ...(date ? { diaryDate: { mode: "daily" as const, baseDate: date } } : {}),
+                });
+              }}
+            >
+              <NotebookPen size={17} aria-hidden className="text-tag-5 shrink-0" />
+              <span className="min-w-0 flex-1">
+                <span className="text-tau-body text-ink-1 line-clamp-2 block leading-[1.45] font-medium">
+                  {textBody}
+                </span>
+                <span className="mt-1 flex flex-wrap items-center gap-1.5">
+                  {date ? (
+                    <span className="text-tau-sm text-ink-3 tabular-nums">{date}</span>
+                  ) : null}
+                  {tags.slice(0, 3).map(tag => {
+                    const tone = tagToneVars(tag);
+                    return (
+                      <span
+                        key={tag}
+                        className="text-tau-micro inline-flex items-center gap-1 rounded-full px-2 py-px font-semibold"
+                        style={{ background: tone.soft, color: tone.color }}
+                      >
+                        <span
+                          className="h-[4.5px] w-[4.5px] shrink-0 rounded-full"
+                          style={{ background: tone.color }}
+                          aria-hidden
+                        />
+                        {tag}
+                      </span>
+                    );
+                  })}
+                </span>
+              </span>
+              {contentId ? (
+                <ChevronRight size={16} aria-hidden className="text-ink-3 shrink-0" />
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+      {total > moments.length && (
+        <Footer>
+          {t("detail.moreDiary", {
+            count: total - moments.length,
+            number: formatCount(total - moments.length, locale),
+          })}
+        </Footer>
+      )}
+    </div>
+  );
+}
+
+function NoteWriteDetailBody(props: {
+  toolName: "create_card" | "create_diary_moment";
+  input: Data;
+  output: Data;
+  close(): void;
+}) {
+  const { t } = useToolsI18n();
+  const host = useChatToolHost();
+  const isCard = props.toolName === "create_card";
+  const record = (isCard ? props.output.card : props.output.diaryMoment) as Data | undefined;
+  const cardId = num(record?.cardId) ?? num(props.output.cardId);
+  const diaryId = num(record?.diaryId) ?? num(props.output.diaryId);
+  const segmentId = num(record?.segmentId) ?? num(props.output.segmentId);
+  const contentId = num(record?.contentId) ?? num(props.output.contentId);
+  const date = str(record?.date) ?? str(props.output.date) ?? str(props.input.date);
+  const markdown = str(record?.markdown) ?? str(props.input.markdown) ?? "";
+  const rawTags = record?.tags ?? props.output.tags ?? props.input.tags;
+  const note = useNoteWriteState({
+    kind: isCard ? "card" : "diary",
+    cardId,
+    diaryId,
+    segmentId,
+    contentId,
+    date,
+  });
+  const tags =
+    note.tags ??
+    (Array.isArray(rawTags)
+      ? rawTags
+          .filter((item): item is string => typeof item === "string")
+          .map(normalizeTagName)
+          .filter(Boolean)
+      : []);
+  const openable = note.ready && (isCard ? Boolean(cardId) : Boolean(contentId));
+
+  return (
+    <div className="space-y-3">
+      {(date || tags.length > 0) && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {date ? (
+            <span className="text-ink-2 text-tau-sm inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium shadow-[inset_0_0_0_1px_var(--tau-line-1)]">
+              <Calendar size={12} aria-hidden />
+              {date}
+            </span>
+          ) : null}
+          {tags.map(tag => {
+            const tone = tagToneVars(tag);
+            return (
+              <span
+                key={tag}
+                className="text-tau-micro inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-semibold"
+                style={{ background: tone.soft, color: tone.color }}
+              >
+                <span
+                  className="h-[5.5px] w-[5.5px] shrink-0 rounded-full"
+                  style={{ background: tone.color }}
+                  aria-hidden
+                />
+                {tag}
+              </span>
+            );
+          })}
+        </div>
+      )}
+      {markdown.trim() ? (
+        <div
+          data-allow-touchmove="true"
+          className={cn(GROUP, "bg-surface text-ink-1 max-h-[42vh] overflow-y-auto px-3.5 py-3")}
+        >
+          <MarkdownRenderer content={markdown} isDark={host.isDark} />
+        </div>
+      ) : (
+        <Empty>{t("detail.noContent")}</Empty>
+      )}
+      {openable ? (
+        <button
+          type="button"
+          onClick={() =>
+            void (async () => {
+              try {
+                if (!(await note.refresh())) return;
+              } catch (error) {
+                toast.error(error instanceof Error ? error.message : t("note.loadFailed"));
+                return;
+              }
+              props.close();
+              if (isCard && cardId) {
+                getNavigator().push("contentDetail", { cardId });
+              } else if (!isCard && contentId) {
+                getNavigator().push("contentDetail", {
+                  contentId,
+                  fromDiary: true,
+                  ...(date ? { diaryDate: { mode: "daily" as const, baseDate: date } } : {}),
+                });
+              }
+            })()
+          }
+          className="bg-accent text-ink-inverse text-tau-body h-[46px] w-full rounded-[14px] font-semibold active:opacity-80"
+        >
+          {t(isCard ? "detail.openCard" : "detail.openDiary")}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 /** 工具的专门展示（有没有由 results.ts 的 hasDetailBody 判断） */
 export function DetailBody(props: {
   execution: ToolCallExecutionState;
@@ -405,6 +595,18 @@ export function DetailBody(props: {
       return <MarkdownBody output={output} close={close} />;
     case "sql_query":
       return <SqlBody input={input} output={output} />;
+    case "query_diary":
+      return <DiaryListBody output={output} close={close} />;
+    case "create_card":
+    case "create_diary_moment":
+      return (
+        <NoteWriteDetailBody
+          toolName={execution.toolName}
+          input={input}
+          output={output}
+          close={close}
+        />
+      );
     case "query_todos":
       return <TodoListBody output={output} close={close} />;
     case "query_calendar_events":

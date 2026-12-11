@@ -17,6 +17,7 @@ import type {
   CreateTodoRecurrencePayload,
   ContentDetailResponse,
   CardsOverviewResponse,
+  TagListResponse,
   UnifiedSearchResponse,
   CollaborationBinding,
   DatabaseItem,
@@ -26,6 +27,8 @@ import type {
   DiaryListPayload,
   DiaryTagSetting,
   DiaryUpsertPayload,
+  DiaryAppendPayload,
+  DiaryAppendResponse,
   DiaryWeatherMood,
   ListPomodoroSessionsPayload,
   ListTodoItemsPayload,
@@ -264,11 +267,21 @@ export function setActiveDatabase(name: string) {
   return trackedInvoke<ActiveDatabaseResponse>("set_active_database", { name });
 }
 
-export function getCardsOverview(params: { page: number; pageSize: number; query?: string }) {
+export function getCardsOverview(params: {
+  page: number;
+  pageSize: number;
+  query?: string;
+  tag?: string;
+  untagged?: boolean;
+}) {
   return withCardTimeout(
     trackedInvoke<CardsOverviewResponse>("get_cards_overview", params),
     "读取卡片列表"
   );
+}
+
+export function getCardTags() {
+  return withCardTimeout(trackedInvoke<TagListResponse>("get_card_tags"), "读取卡片标签");
 }
 
 export function searchAllContent(params: {
@@ -310,6 +323,7 @@ export async function createQuickCard(params: {
   content: unknown[];
   count: number;
   contracts?: ContentContractDictionary;
+  tags?: string[];
 }) {
   const value = await prepareCreatedContent(params.content, params.contracts);
   // 创建是非幂等操作：超时只代表放弃等待，后端事务可能仍会提交，
@@ -428,6 +442,25 @@ export async function diaryUpsertEntry(payload: DiaryUpsertPayload) {
   return trackedInvoke<RawDiaryEntry>("diary_upsert_entry", {
     payload: { ...payload, ...document, wordCount: mobileContentMetrics.count(document.content) },
   }).then(normalizeDiaryEntry);
+}
+
+export function diaryGetEntry(payload: { type: DiaryEntry["type"]; date: string }) {
+  return trackedInvoke<RawDiaryEntry | null>("diary_get_entry", { payload }).then(raw =>
+    raw ? normalizeDiaryEntry(raw) : null
+  );
+}
+
+export async function diaryAppendSegment(
+  payload: DiaryAppendPayload
+): Promise<DiaryAppendResponse> {
+  const document = await prepareCreatedContent(payload.content, payload.contracts);
+  const result = await trackedInvoke<Omit<DiaryAppendResponse, "entry"> & { entry: RawDiaryEntry }>(
+    "diary_append_segment",
+    {
+      payload: { ...payload, ...document, wordCount: mobileContentMetrics.count(document.content) },
+    }
+  );
+  return { ...result, entry: normalizeDiaryEntry(result.entry) };
 }
 
 /** 删除日记片段；返回 null 表示该日记已无片段、后端连空壳 entry 一起删掉了 */
@@ -1157,8 +1190,14 @@ export function remoteResourceToLocal(url: string, fileName?: string) {
 
 /* ── 文章 ── */
 
-export function articleList(params: { offset?: number; limit?: number } = {}) {
+export function articleList(
+  params: { offset?: number; limit?: number; tag?: string; untagged?: boolean } = {}
+) {
   return trackedInvoke<ArticleListResponse>("article_list", { payload: params });
+}
+
+export function articleListTags() {
+  return trackedInvoke<TagListResponse>("article_list_tags");
 }
 
 export function articleGet(id: number) {

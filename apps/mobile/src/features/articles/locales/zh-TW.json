@@ -36,5 +36,10 @@
   "pin.failed": "文章置頂狀態更新失敗",
   "title.failed": "標題儲存失敗",
   "flashcards": "加入閃卡",
+  "load.notFoundTitle": "文章不存在或已刪除",
+  "load.notFoundHint": "這篇被引用的文章可能已被刪除，無法繼續檢視。",
+  "load.failedTitle": "文章載入失敗",
+  "load.failedHint": "讀取這篇文章時遇到問題，請重試。",
+  "load.retry": "重試",
   "time.yesterday": "昨天 {{time}}"
 }

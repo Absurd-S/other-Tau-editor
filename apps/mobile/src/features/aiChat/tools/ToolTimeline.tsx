@@ -29,14 +29,18 @@ type Item =
   /** 行 + 行下的内容（图片） */
   | { kind: "row+"; node: ReactNode };
 
-function classify(execution: ToolCallExecutionState, isDark: boolean): Item {
+function classify(
+  execution: ToolCallExecutionState,
+  isDark: boolean,
+  onOpenDetail: () => void
+): Item {
   if (execution.toolName === ASK_QUESTION_TOOL_NAME) return { kind: "card", node: null };
   if (execution.status === "awaiting-approval") return { kind: "card", node: null };
   if (
     (isWriteTool(execution.toolName) || execution.toolName === "flashcard_prepare_practice") &&
     hasResultCard(execution)
   )
-    return { kind: "card", node: <ResultCard execution={execution} /> };
+    return { kind: "card", node: <ResultCard execution={execution} onOpenDetail={onOpenDetail} /> };
   if (IMAGE_TOOLS.has(execution.toolName)) {
     const running = execution.status === "pending" || execution.status === "executing";
     return running || parseImagePayload(execution)
@@ -74,10 +78,10 @@ export const ToolTimeline = memo(function ToolTimeline(props: {
   return (
     <div className="flex min-w-0 flex-col">
       {props.executions.map(execution => {
-        const item = classify(execution, props.isDark);
+        const open = () => setOpenId(execution.toolCallId);
+        const item = classify(execution, props.isDark, open);
         const linked = previousRow;
         previousRow = item.kind === "row";
-        const open = () => setOpenId(execution.toolCallId);
         let node: ReactNode;
         if (execution.toolName === ASK_QUESTION_TOOL_NAME)
           node = <QuestionCard execution={execution} linked={linked} />;

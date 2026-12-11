@@ -11,6 +11,7 @@ import {
 import type { AiApproval, AiQuestion } from "../../services/ai";
 import {
   answerQuestion,
+  requestApprovalRevision,
   resolveApproval,
   useChatStore,
 } from "../../services/aiChat/chatController";
@@ -22,6 +23,8 @@ const riskLabel = (risk: string) =>
     : risk;
 
 const WRITE_TOOLS = new Set([
+  "create_card",
+  "create_diary_moment",
   "create_todo",
   "update_todo",
   "set_todo_completed",
@@ -96,6 +99,16 @@ function createChatInteractionHost(): ToolInteractionHost {
     },
     riskLabel,
   };
+}
+
+export async function requestToolApprovalRevision(
+  toolCallId: string,
+  feedback: string
+): Promise<boolean> {
+  const found = findBySession(toolCallId);
+  if (!found?.approval) return false;
+  await requestApprovalRevision(found.chat.sessionId, found.approval, feedback);
+  return true;
 }
 
 let configured = false;

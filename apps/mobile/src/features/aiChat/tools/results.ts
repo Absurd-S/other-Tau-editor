@@ -41,6 +41,12 @@ export function hasResultCard(execution: ToolCallExecutionState) {
   if (execution.toolName === "flashcard_manage") {
     return typeof output.action === "string";
   }
+  if (execution.toolName === "create_card") {
+    return typeof output.cardId === "number" || !!output.card;
+  }
+  if (execution.toolName === "create_diary_moment") {
+    return typeof output.segmentId === "number" || !!output.diaryMoment;
+  }
   return !!(output.item || output.event);
 }
 
@@ -48,10 +54,13 @@ const DETAIL_TOOLS = new Set([
   "search_knowledge",
   "get_content_markdown",
   "sql_query",
+  "query_diary",
   "query_todos",
   "query_calendar_events",
   "generate_image",
   "edit_image",
+  "create_card",
+  "create_diary_moment",
   "create_todo",
   "update_todo",
   "set_todo_completed",

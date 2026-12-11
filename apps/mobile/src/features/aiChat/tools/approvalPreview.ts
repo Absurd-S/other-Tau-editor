@@ -22,6 +22,12 @@ export interface ApprovalPreview {
   fields: PreviewField[];
   /** 需要用户特别注意的后果（连同子待办一起删除等） */
   warning?: string;
+  /** 笔记/日记类写入草稿：以富文本渲染预览，不向用户直接暴露原始 Markdown */
+  noteDraft?: {
+    markdown: string;
+    tags: string[];
+    date?: string;
+  };
 }
 
 const TODO_TOOLS = new Set(["update_todo", "set_todo_completed", "delete_todo"]);
@@ -108,6 +114,24 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
 
   const patch = (input.patch ?? {}) as Data;
   switch (toolName) {
+    case "create_card":
+    case "create_diary_moment": {
+      const rawTags = Array.isArray(input.tags)
+        ? input.tags
+            .filter((v): v is string => typeof v === "string")
+            .map(tag => tag.trim().replace(/^#+/, "").trim())
+            .filter(Boolean)
+        : [];
+      const rawDate = toolName === "create_diary_moment" ? str(input.date)?.trim() : undefined;
+      return {
+        fields: [],
+        noteDraft: {
+          markdown: str(input.markdown) ?? "",
+          tags: rawTags,
+          ...(rawDate ? { date: rawDate } : {}),
+        },
+      };
+    }
     case "create_todo": {
       const groupId = Number(str(input.groupId));
       const usable = groups.data?.filter(group => !group.isArchived && !group.isSystem);

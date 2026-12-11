@@ -7,6 +7,7 @@ import {
   Globe,
   FileDown,
   Clapperboard,
+  Newspaper,
   Presentation,
   Table2,
 } from "lucide-react";
@@ -55,7 +56,7 @@ export function projectItemTypeMeta(
     return { label: t("type.card"), icon: FileText, className: "bg-accent-soft text-accent-text" };
   }
   if (item.refType === "article") {
-    return { label: t("type.article"), icon: FileText, className: "bg-tag-5-soft text-tag-5" };
+    return { label: t("type.article"), icon: Newspaper, className: "bg-tag-5-soft text-tag-5" };
   }
   const type = item.projectItemType || "document";
   const { labelKey, ...meta } = TYPE_META[type] ?? TYPE_META.document;

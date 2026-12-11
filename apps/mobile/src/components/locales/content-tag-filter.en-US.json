@@ -1,0 +1,11 @@
+{
+  "all": "All",
+  "untagged": "Untagged",
+  "drawer.trigger": "Tags",
+  "drawer.title": "Filter by tag",
+  "drawer.searchPlaceholder": "Filter tags…",
+  "drawer.noMatch": "No matching tags",
+  "clear": "Clear tag filter",
+  "empty.filtered": "No items match this tag",
+  "empty.showAll": "Show all"
+}

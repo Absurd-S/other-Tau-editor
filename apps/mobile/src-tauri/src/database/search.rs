@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -6,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{PluginEntityKindFilter, UnifiedSearchResult};
 
-use super::common::{json_content_plain_text, parse_id_array};
+use super::common::{json_content_plain_text, parse_id_array, TagFilter};
 use super::query::RawCardRow;
 
 pub struct SearchResult {
@@ -131,43 +132,52 @@ fn query_cards_by_like(
     query: &str,
     limit: i64,
     offset: i64,
+    tag_filter: &TagFilter,
 ) -> Result<SearchResult, String> {
     let like_pattern = format!("%{}%", escape_like_text(query.trim()));
+    let count_tag = tag_filter.sql_clause("c.tags", 2);
+    let count_sql = format!(
+        "
+        SELECT COUNT(1)
+        FROM cards c
+        LEFT JOIN content_snapshots ct ON c.content_id = ct.id
+        WHERE (
+            ct.content LIKE ?1 ESCAPE '\\'
+            OR c.tags LIKE ?1 ESCAPE '\\'
+          )
+          AND {count_tag}
+        "
+    );
 
-    let total: u64 = conn
-        .query_row(
-            "
-            SELECT COUNT(1)
-            FROM cards c
-            LEFT JOIN content_snapshots ct ON c.content_id = ct.id
-            WHERE (
-                ct.content LIKE ?1 ESCAPE '\\'
-                OR c.tags LIKE ?1 ESCAPE '\\'
-              )
-            ",
-            params![like_pattern],
-            |row| row.get(0),
-        )
-        .map_err(|e| format!("DB_OPEN_FAILED: LIKE count query failed: {e}"))?;
+    let total: u64 = match tag_filter.tag_param() {
+        Some(tag) => conn.query_row(&count_sql, params![like_pattern, tag], |row| row.get(0)),
+        None => conn.query_row(&count_sql, params![like_pattern], |row| row.get(0)),
+    }
+    .map_err(|e| format!("DB_OPEN_FAILED: LIKE count query failed: {e}"))?;
 
+    let list_tag = tag_filter.sql_clause("c.tags", 4);
+    let list_sql = format!(
+        "
+        SELECT c.id, c.content_id, c.update_time, c.tags, ct.content
+        FROM cards c
+        LEFT JOIN content_snapshots ct ON c.content_id = ct.id
+        WHERE (
+            ct.content LIKE ?1 ESCAPE '\\'
+            OR c.tags LIKE ?1 ESCAPE '\\'
+          )
+          AND {list_tag}
+        ORDER BY c.is_top DESC, c.create_time DESC
+        LIMIT ?2 OFFSET ?3
+        "
+    );
     let mut stmt = conn
-        .prepare(
-            "
-            SELECT c.id, c.content_id, c.update_time, c.tags, ct.content
-            FROM cards c
-            LEFT JOIN content_snapshots ct ON c.content_id = ct.id
-            WHERE (
-                ct.content LIKE ?1 ESCAPE '\\'
-                OR c.tags LIKE ?1 ESCAPE '\\'
-              )
-            ORDER BY c.is_top DESC, c.create_time DESC
-            LIMIT ?2 OFFSET ?3
-            ",
-        )
+        .prepare(&list_sql)
         .map_err(|e| format!("DB_OPEN_FAILED: LIKE query prepare failed: {e}"))?;
-    let mut rows = stmt
-        .query(params![like_pattern, limit, offset])
-        .map_err(|e| format!("DB_OPEN_FAILED: LIKE query failed: {e}"))?;
+    let mut rows = match tag_filter.tag_param() {
+        Some(tag) => stmt.query(params![like_pattern, limit, offset, tag]),
+        None => stmt.query(params![like_pattern, limit, offset]),
+    }
+    .map_err(|e| format!("DB_OPEN_FAILED: LIKE query failed: {e}"))?;
 
     let mut items = vec![];
     while let Some(row) = rows
@@ -205,67 +215,76 @@ fn query_cards_by_fts(
     match_query: &str,
     limit: i64,
     offset: i64,
+    tag_filter: &TagFilter,
 ) -> Result<SearchResult, String> {
-    let total: u64 = conn
-        .query_row(
-            "
-            WITH hits AS (
-                SELECT prefixed_id, rank,
-                       ROW_NUMBER() OVER (PARTITION BY prefixed_id ORDER BY rank) AS rn
-                FROM idx.content_fts
-                WHERE content_fts MATCH ?1
-                  AND type = 'card'
-            ),
-            best AS (
-                SELECT prefixed_id, rank
-                FROM hits
-                WHERE rn = 1
-            ),
-            ids AS (
-                SELECT CAST(substr(prefixed_id, instr(prefixed_id, ':') + 1) AS INTEGER) AS card_id
-                FROM best
-            )
-            SELECT COUNT(1)
-            FROM ids i
-            JOIN cards c ON c.id = i.card_id
-            ",
-            params![match_query],
-            |row| row.get(0),
+    let count_tag = tag_filter.sql_clause("c.tags", 2);
+    let count_sql = format!(
+        "
+        WITH hits AS (
+            SELECT prefixed_id, rank,
+                   ROW_NUMBER() OVER (PARTITION BY prefixed_id ORDER BY rank) AS rn
+            FROM idx.content_fts
+            WHERE content_fts MATCH ?1
+              AND type = 'card'
+        ),
+        best AS (
+            SELECT prefixed_id, rank
+            FROM hits
+            WHERE rn = 1
+        ),
+        ids AS (
+            SELECT CAST(substr(prefixed_id, instr(prefixed_id, ':') + 1) AS INTEGER) AS card_id
+            FROM best
         )
-        .map_err(|e| format!("FTS_QUERY_FAILED: FTS count query failed: {e}"))?;
+        SELECT COUNT(1)
+        FROM ids i
+        JOIN cards c ON c.id = i.card_id
+        WHERE {count_tag}
+        "
+    );
+    let total: u64 = match tag_filter.tag_param() {
+        Some(tag) => conn.query_row(&count_sql, params![match_query, tag], |row| row.get(0)),
+        None => conn.query_row(&count_sql, params![match_query], |row| row.get(0)),
+    }
+    .map_err(|e| format!("FTS_QUERY_FAILED: FTS count query failed: {e}"))?;
 
-    let mut stmt = conn
-        .prepare(
-            "
-            WITH hits AS (
-                SELECT prefixed_id, rank,
-                       ROW_NUMBER() OVER (PARTITION BY prefixed_id ORDER BY rank) AS rn
-                FROM idx.content_fts
-                WHERE content_fts MATCH ?1
-                  AND type = 'card'
-            ),
-            best AS (
-                SELECT prefixed_id, rank
-                FROM hits
-                WHERE rn = 1
-            ),
-            ids AS (
-                SELECT CAST(substr(prefixed_id, instr(prefixed_id, ':') + 1) AS INTEGER) AS card_id, rank
-                FROM best
-            )
-            SELECT c.id, c.content_id, c.update_time, c.tags, ct.content
-            FROM ids i
-            JOIN cards c ON c.id = i.card_id
-            LEFT JOIN content_snapshots ct ON c.content_id = ct.id
-            ORDER BY c.is_top DESC, i.rank ASC, c.create_time DESC
-            LIMIT ?2 OFFSET ?3
-            ",
+    let list_tag = tag_filter.sql_clause("c.tags", 4);
+    let list_sql = format!(
+        "
+        WITH hits AS (
+            SELECT prefixed_id, rank,
+                   ROW_NUMBER() OVER (PARTITION BY prefixed_id ORDER BY rank) AS rn
+            FROM idx.content_fts
+            WHERE content_fts MATCH ?1
+              AND type = 'card'
+        ),
+        best AS (
+            SELECT prefixed_id, rank
+            FROM hits
+            WHERE rn = 1
+        ),
+        ids AS (
+            SELECT CAST(substr(prefixed_id, instr(prefixed_id, ':') + 1) AS INTEGER) AS card_id, rank
+            FROM best
         )
+        SELECT c.id, c.content_id, c.update_time, c.tags, ct.content
+        FROM ids i
+        JOIN cards c ON c.id = i.card_id
+        LEFT JOIN content_snapshots ct ON c.content_id = ct.id
+        WHERE {list_tag}
+        ORDER BY c.is_top DESC, i.rank ASC, c.create_time DESC
+        LIMIT ?2 OFFSET ?3
+        "
+    );
+    let mut stmt = conn
+        .prepare(&list_sql)
         .map_err(|e| format!("FTS_QUERY_FAILED: FTS query prepare failed: {e}"))?;
 
-    let mut rows = stmt
-        .query(params![match_query, limit, offset])
-        .map_err(|e| format!("FTS_QUERY_FAILED: FTS query failed: {e}"))?;
+    let mut rows = match tag_filter.tag_param() {
+        Some(tag) => stmt.query(params![match_query, limit, offset, tag]),
+        None => stmt.query(params![match_query, limit, offset]),
+    }
+    .map_err(|e| format!("FTS_QUERY_FAILED: FTS query failed: {e}"))?;
     let mut items = vec![];
     while let Some(row) = rows
         .next()
@@ -297,14 +316,15 @@ fn query_cards_by_fts(
     })
 }
 
-pub fn query_cards_by_search(
+pub(crate) fn query_cards_by_search(
     conn: &Connection,
     query: &str,
     limit: i64,
     offset: i64,
+    tag_filter: &TagFilter,
 ) -> Result<SearchResult, String> {
     if query.trim().is_empty() {
-        return query_cards_by_like(conn, query, limit, offset);
+        return query_cards_by_like(conn, query, limit, offset, tag_filter);
     }
 
     let fts_ready = has_fts5_support(conn)
@@ -313,13 +333,13 @@ pub fn query_cards_by_search(
         && is_index_ready(conn);
     if fts_ready {
         if let Some(match_query) = build_match_query(query) {
-            if let Ok(result) = query_cards_by_fts(conn, &match_query, limit, offset) {
+            if let Ok(result) = query_cards_by_fts(conn, &match_query, limit, offset, tag_filter) {
                 return Ok(result);
             }
         }
     }
 
-    query_cards_by_like(conn, query, limit, offset)
+    query_cards_by_like(conn, query, limit, offset, tag_filter)
 }
 
 const SEARCH_TYPES: &[&str] = &[
@@ -729,6 +749,26 @@ fn hit_id(prefixed_id: &str) -> Option<(&str, i64)> {
     Some((result_type, raw_id.parse().ok()?))
 }
 
+fn query_type_counts(
+    conn: &Connection,
+    sql: &str,
+    query_param: &str,
+    allowed: Option<&str>,
+) -> rusqlite::Result<HashMap<String, u64>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![query_param, allowed], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+    })?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (kind, count) = row?;
+        if count > 0 {
+            map.insert(kind, count);
+        }
+    }
+    Ok(map)
+}
+
 pub fn query_unified_search(
     conn: &Connection,
     query: &str,
@@ -736,7 +776,7 @@ pub fn query_unified_search(
     page: u32,
     page_size: u32,
     plugin_entity_kinds: Option<&[PluginEntityKindFilter]>,
-) -> Result<(String, u64, Vec<UnifiedSearchResult>), String> {
+) -> Result<(String, u64, Vec<UnifiedSearchResult>, HashMap<String, u64>), String> {
     let query = query.trim();
     let page = page.max(1);
     let page_size = page_size.clamp(1, 100);
@@ -749,32 +789,49 @@ pub fn query_unified_search(
                 .any(|kind| kind.trim().eq_ignore_ascii_case("plugin-entity"))
         });
     if query.is_empty() && !recent_plugins {
-        return Ok(("none".to_string(), 0, Vec::new()));
+        return Ok(("none".to_string(), 0, Vec::new(), HashMap::new()));
     }
     let allowed = plugin_kind_filter(plugin_entity_kinds)?;
     let types = normalize_search_types(types);
     let type_clause = type_sql(&types);
+    let all_types_clause = SEARCH_TYPES
+        .iter()
+        .map(|value| format!("'{value}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let fts_ready = !recent_plugins
         && has_fts5_support(conn)
         && ensure_index_attached(conn)
         && has_content_fts_table(conn)
         && is_index_ready(conn);
 
-    let (mode, total, hits): (&str, u64, Vec<(String, f64)>) = if fts_ready {
+    let (mode, total, hits, fts_type_counts): (
+        &str,
+        u64,
+        Vec<(String, f64)>,
+        HashMap<String, u64>,
+    ) = if fts_ready {
         if let Some(match_query) = build_match_query(query) {
             let count_sql = format!(
                 "SELECT COUNT(1) FROM (SELECT prefixed_id FROM idx.content_fts
                  WHERE content_fts MATCH ?1 AND type IN ({type_clause}) AND {PLUGIN_KIND_FILTER} AND {TASK_RESULT_FILTER} GROUP BY prefixed_id)"
             );
+            let type_counts_sql = format!(
+                "SELECT type, COUNT(1) FROM (SELECT type, prefixed_id FROM idx.content_fts
+                 WHERE content_fts MATCH ?1 AND type IN ({all_types_clause}) AND {PLUGIN_KIND_FILTER} AND {TASK_RESULT_FILTER}
+                 GROUP BY type, prefixed_id) GROUP BY type"
+            );
             let total = conn.query_row(&count_sql, params![match_query, allowed], |row| {
                 row.get::<_, u64>(0)
             });
+            let counts =
+                query_type_counts(conn, &type_counts_sql, &match_query, allowed.as_deref());
             let result_sql = format!(
                 "SELECT prefixed_id, MIN(rank) FROM idx.content_fts
                  WHERE content_fts MATCH ?1 AND type IN ({type_clause}) AND {PLUGIN_KIND_FILTER} AND {TASK_RESULT_FILTER}
                  GROUP BY prefixed_id ORDER BY MIN(rank) ASC,prefixed_id ASC LIMIT ?3 OFFSET ?4"
             );
-            if let Ok(total) = total {
+            if let (Ok(total), Ok(counts)) = (total, counts) {
                 if let Ok(mut stmt) = conn.prepare(&result_sql) {
                     if let Ok(rows) = stmt
                         .query_map(params![match_query, allowed, limit, offset], |row| {
@@ -782,24 +839,24 @@ pub fn query_unified_search(
                         })
                     {
                         let hits = rows.filter_map(Result::ok).collect::<Vec<_>>();
-                        ("fts", total, hits)
+                        ("fts", total, hits, counts)
                     } else {
-                        ("like", 0, Vec::new())
+                        ("like", 0, Vec::new(), HashMap::new())
                     }
                 } else {
-                    ("like", 0, Vec::new())
+                    ("like", 0, Vec::new(), HashMap::new())
                 }
             } else {
-                ("like", 0, Vec::new())
+                ("like", 0, Vec::new(), HashMap::new())
             }
         } else {
-            ("like", 0, Vec::new())
+            ("like", 0, Vec::new(), HashMap::new())
         }
     } else {
-        ("like", 0, Vec::new())
+        ("like", 0, Vec::new(), HashMap::new())
     };
 
-    if mode == "fts" && !hits.is_empty() {
+    if mode == "fts" && (!hits.is_empty() || !fts_type_counts.is_empty()) {
         let mut items = Vec::new();
         for (prefixed_id, score) in hits {
             if let Some((result_type, id)) = hit_id(&prefixed_id) {
@@ -808,7 +865,7 @@ pub fn query_unified_search(
                 }
             }
         }
-        return Ok((mode.to_string(), total, items));
+        return Ok((mode.to_string(), total, items, fts_type_counts));
     }
 
     let like_pattern = format!("%{}%", escape_like_text(query));
@@ -820,6 +877,13 @@ pub fn query_unified_search(
             row.get::<_, u64>(0)
         })
         .map_err(|e| format!("DB_OPEN_FAILED: unified LIKE count query failed: {e}"))?;
+    let type_counts_sql = format!(
+        "SELECT type, COUNT(DISTINCT prefixed_id) FROM ({base_sql}) AS hits
+         WHERE type IN ({all_types_clause}) AND {PLUGIN_KIND_FILTER}
+         GROUP BY type"
+    );
+    let type_counts = query_type_counts(conn, &type_counts_sql, &like_pattern, allowed.as_deref())
+        .map_err(|e| format!("DB_OPEN_FAILED: unified LIKE type counts query failed: {e}"))?;
     let result_sql = format!(
         "SELECT prefixed_id, type, update_time FROM ({base_sql}) AS hits{type_filter}
          ORDER BY update_time DESC,prefixed_id ASC LIMIT ?3 OFFSET ?4"
@@ -844,6 +908,7 @@ pub fn query_unified_search(
         if recent_plugins { "recent" } else { "like" }.to_string(),
         total,
         items,
+        type_counts,
     ))
 }
 
@@ -897,11 +962,22 @@ mod tests {
         )
         .unwrap();
 
-        let (mode, total, items) =
+        let (mode, total, items, type_counts) =
             query_unified_search(&conn, "统一搜索", None, 1, 20, None).unwrap();
         assert_eq!(mode, "like");
         assert_eq!(total, 7);
         assert_eq!(items.len(), 7);
+        assert_eq!(type_counts.get("card"), Some(&1));
+        assert_eq!(type_counts.get("article"), Some(&1));
+        assert_eq!(type_counts.get("calendar-event"), Some(&1));
+
+        // 筛选单一类型时 type_counts 仍返回全部类型的命中数，供前端类型条展示
+        let only_cards = vec!["card".to_string()];
+        let (_, card_total, card_items, filtered_counts) =
+            query_unified_search(&conn, "统一搜索", Some(&only_cards), 1, 20, None).unwrap();
+        assert_eq!(card_total, 1);
+        assert_eq!(card_items.len(), 1);
+        assert_eq!(filtered_counts, type_counts);
         assert!(items.iter().any(|item| item.result_type == "card"));
         assert!(items.iter().any(|item| item.result_type == "article"));
         assert!(items.iter().any(|item| item.result_type == "project-item"));
@@ -974,10 +1050,21 @@ mod tests {
             )
             .unwrap();
 
-        let (mode, total, items) =
+        let (mode, total, items, type_counts) =
             query_unified_search(&conn, "全文索引", None, 1, 20, None).unwrap();
         assert_eq!(mode, "fts");
         assert_eq!(total, 2);
+        assert_eq!(type_counts.get("article"), Some(&1));
+        assert_eq!(type_counts.get("flashcard"), Some(&1));
+
+        // FTS 下切到 0 命中的类型仍保持 fts 模式与完整的跨类型计数
+        let only_cards = vec!["card".to_string()];
+        let (card_mode, card_total, card_items, card_counts) =
+            query_unified_search(&conn, "全文索引", Some(&only_cards), 1, 20, None).unwrap();
+        assert_eq!(card_mode, "fts");
+        assert_eq!(card_total, 0);
+        assert!(card_items.is_empty());
+        assert_eq!(card_counts, type_counts);
         assert!(items.iter().any(|item| item.result_type == "article"));
         let flashcard = items
             .iter()
@@ -1067,7 +1154,7 @@ mod plugin_entity_tests {
     #[test]
     fn like_search_and_recent_candidates_filter_kinds_before_pagination() {
         let conn = database();
-        let (mode, total, items) =
+        let (mode, total, items, _) =
             query_unified_search(&conn, "原生搜索", Some(&types()), 1, 1, Some(&kinds())).unwrap();
         assert_eq!(mode, "like");
         assert_eq!(total, 2);
@@ -1145,7 +1232,7 @@ mod plugin_entity_tests {
         for id in [1, 2, 3, 999] {
             conn.execute("INSERT INTO idx.content_fts VALUES(?1,1,'原生 搜索 查询 正文','plugin-entity','原生 搜索',0)",[format!("plugin-entity:{id}")]).unwrap();
         }
-        let (mode, total, items) =
+        let (mode, total, items, _) =
             query_unified_search(&conn, "原生搜索", Some(&types()), 1, 1, Some(&kinds())).unwrap();
         assert_eq!(mode, "fts");
         assert_eq!(total, 2);
@@ -1159,7 +1246,7 @@ mod plugin_entity_tests {
         );
         conn.execute("DELETE FROM plugin_entities WHERE id=1", [])
             .unwrap();
-        let (_, total, items) =
+        let (_, total, items, _) =
             query_unified_search(&conn, "原生搜索", Some(&types()), 1, 20, Some(&kinds())).unwrap();
         assert_eq!(total, 1);
         assert_eq!(items[0].id, 2);

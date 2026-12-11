@@ -16,10 +16,12 @@ import {
   Layers,
   ListTodo,
   MessageCircleQuestion,
+  NotebookPen,
   Plug,
   Search,
   Sparkles,
   SquarePen,
+  StickyNote,
   Trash2,
   type LucideIcon,
 } from "lucide-react";
@@ -77,6 +79,22 @@ const imageCount = (output: Data, context: ToolDisplayContext) => {
 };
 const titleOf = (input: Data) => str(input.title)?.trim() || undefined;
 const patchTitle = (input: Data) => str((input.patch as Data | undefined)?.title)?.trim();
+const markdownHeading = (input: Data) => {
+  const raw = str(input.markdown);
+  if (!raw) return undefined;
+  const line = raw
+    .split(/\r?\n/)
+    .map(v =>
+      v
+        .trim()
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/^[-*+]\s+/, "")
+        .replace(/[`*_~]/g, "")
+        .trim()
+    )
+    .find(Boolean);
+  return line ? (line.length > 28 ? `${line.slice(0, 28)}…` : line) : undefined;
+};
 
 const SPECS: Record<string, ToolSpec> = {
   get_current_date: {
@@ -111,6 +129,38 @@ const SPECS: Record<string, ToolSpec> = {
     labelKey: "tool.sql_query",
     meta: (output, _input, context) =>
       countOr(output.rowCount ?? output.returnedRowCount, "count.rows", "count.noRows", context),
+  },
+  query_diary: {
+    icon: NotebookPen,
+    labelKey: "tool.query_diary",
+    subject: (input, _output, context) =>
+      str(input.tag)?.trim() ||
+      str(input.keyword)?.trim() ||
+      formatDayRange(input.startDate, input.endDate, context) ||
+      undefined,
+    meta: (output, _input, context) =>
+      countOr(output.total, "count.moments", "count.none", context),
+  },
+  create_card: {
+    icon: StickyNote,
+    labelKey: "tool.create_card",
+    subject: input => markdownHeading(input),
+    write: {
+      confirm: (_input, context) => context.t("confirm.createCard"),
+      doneKey: "done.createCard",
+    },
+  },
+  create_diary_moment: {
+    icon: NotebookPen,
+    labelKey: "tool.create_diary_moment",
+    subject: (input, _output, context) => {
+      const parsed = parseLocalText(input.date);
+      return parsed ? dayLabel(parsed.date, context) : markdownHeading(input);
+    },
+    write: {
+      confirm: (_input, context) => context.t("confirm.createDiary"),
+      doneKey: "done.createDiary",
+    },
   },
   query_todos: {
     icon: ListTodo,

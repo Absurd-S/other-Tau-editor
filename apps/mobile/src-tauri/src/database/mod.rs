@@ -11,6 +11,7 @@ use tauri::AppHandle;
 use crate::models::{
     ActiveDatabaseResponse, CardDetailResponse, CardListItem, CardsOverviewResponse,
     ContentDetailResponse, DatabaseItem, DatabaseListResponse, DatabaseSchemaStatusResponse,
+    TagListResponse,
 };
 use crate::setting::{
     database_name_key, ensure_database_entry, get_active_database_name, get_database_items,
@@ -96,6 +97,7 @@ pub struct CreateQuickCardPayload {
     pub contracts: Option<Value>,
     pub content: Value,
     pub count: i64,
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -461,9 +463,24 @@ pub fn get_cards_overview(
     page: u32,
     page_size: u32,
     query: Option<String>,
+    tag: Option<String>,
+    untagged: Option<bool>,
 ) -> Result<CardsOverviewResponse, String> {
     let conn = schema::open_active_database(&app)?;
-    query::query_cards_overview(&conn, page, page_size, query.as_deref())
+    query::query_cards_overview(
+        &conn,
+        page,
+        page_size,
+        query.as_deref(),
+        tag.as_deref(),
+        untagged,
+    )
+}
+
+#[tauri::command]
+pub fn get_card_tags(app: AppHandle) -> Result<TagListResponse, String> {
+    let conn = schema::open_active_database(&app)?;
+    query::query_card_tags(&conn)
 }
 
 #[tauri::command]
@@ -478,7 +495,7 @@ pub fn search_all_content(
     let conn = schema::open_active_database(&app)?;
     let page = page.unwrap_or(1);
     let page_size = page_size.unwrap_or(20);
-    let (search_mode, total, items) = search::query_unified_search(
+    let (search_mode, total, items, type_counts) = search::query_unified_search(
         &conn,
         &query,
         types.as_deref(),
@@ -493,6 +510,7 @@ pub fn search_all_content(
         query: query.trim().to_string(),
         search_mode,
         items,
+        type_counts,
     })
 }
 
@@ -562,12 +580,13 @@ pub fn create_quick_card(
         now,
     )?;
 
+    let serialized_tags = normalize_card_tags(payload.tags.unwrap_or_default())?;
     tx.execute(
         "
         INSERT INTO cards (create_time, update_time, tags, content_id, is_top)
         VALUES (?1, ?2, ?3, ?4, 0)
         ",
-        params![now, now, "[]", content_id],
+        params![now, now, serialized_tags, content_id],
     )
     .map_err(|e| format!("CARD_CREATE_FAILED: Failed to insert card: {e}"))?;
     let card_id = tx.last_insert_rowid();

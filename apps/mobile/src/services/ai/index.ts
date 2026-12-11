@@ -44,7 +44,7 @@ export const getMobileAiService = () => {
       // 只有对话页（宿主交互）带系统提示；插件调用不受影响
       preparePrompt: async request =>
         request.interactionMode === "host"
-          ? (await import("../aiChat/hostTools")).buildChatSystemPrompt()
+          ? (await import("../aiChat/systemPrompt")).buildChatSystemPrompt()
           : undefined,
       skillPolicy: applySkillPreferences,
     });

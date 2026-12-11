@@ -217,16 +217,18 @@ async function follow(service: MobileAiService, state: ChatState, runId: string)
           ? toError(result.error)
           : null,
     });
+    const settledState = useChatStore.getState().chats[state.sessionId];
     void invalidateChatLists(state.databaseName);
     void service.sessions
       .get({ databaseName: state.databaseName, sessionId: state.sessionId })
-      .then(snapshot =>
+      .then(snapshot => {
+        if (useChatStore.getState().chats[state.sessionId] !== settledState) return;
         patch(state.sessionId, {
           messages: snapshot.messages,
           revision: snapshot.revision,
           title: snapshot.row.title,
-        })
-      )
+        });
+      })
       .catch(error =>
         console.warn(
           "[ai-chat] 生成结束后重读对话失败",
@@ -405,6 +407,34 @@ export async function resolveApproval(
     revision: approval.revision,
     choice,
   });
+}
+
+/** 放弃当前待确认草稿并把用户的修改意见作为下一轮指令发给模型重新生成 */
+export async function requestApprovalRevision(
+  sessionId: string,
+  approval: AiApproval,
+  feedback: string
+) {
+  const trimmed = feedback.trim();
+  if (!trimmed) return;
+  const state = useChatStore.getState().chats[sessionId];
+  if (!state?.runId) return;
+  const { service } = await capabilitiesFor(state.databaseName);
+  await service.runs.abort(state.runId);
+  const targetLabel =
+    approval.toolName === "create_card"
+      ? "卡片草稿"
+      : approval.toolName === "create_diary_moment"
+        ? "日记草稿"
+        : "内容草稿";
+  const toolHint =
+    approval.toolName === "create_card" || approval.toolName === "create_diary_moment"
+      ? `重新调用 ${approval.toolName} 请我确认`
+      : "重新整理后再发起确认";
+  await sendMessage(
+    sessionId,
+    `请先不要写入刚才那版${targetLabel}，按以下修改意见调整后${toolHint}：\n${trimmed}`
+  );
 }
 
 export async function answerQuestion(

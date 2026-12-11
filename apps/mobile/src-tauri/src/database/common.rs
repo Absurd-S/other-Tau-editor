@@ -201,3 +201,98 @@ pub(crate) fn release_content_reference(tx: &Connection, content_id: i64) -> Res
     write_operation(tx, "content", "update", content_id, now)?;
     Ok(())
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TagFilter {
+    All,
+    Untagged,
+    Tag(String),
+}
+
+const TAG_WHITESPACE: &str = "\u{9}\u{a}\u{b}\u{c}\u{d} \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
+fn trim_tag(tag: &str) -> &str {
+    tag.trim_matches(|ch| TAG_WHITESPACE.contains(ch))
+}
+
+impl TagFilter {
+    pub(crate) fn from_options(tag: Option<&str>, untagged: Option<bool>) -> Self {
+        if untagged == Some(true) {
+            return Self::Untagged;
+        }
+        let normalized = trim_tag(tag.unwrap_or_default());
+        if normalized.is_empty() {
+            Self::All
+        } else {
+            Self::Tag(normalized.to_string())
+        }
+    }
+
+    pub(crate) fn sql_clause(&self, column: &str, param_idx: usize) -> String {
+        let valid_json = format!(
+            "CASE WHEN json_valid({column}) AND json_type({column}) = 'array' THEN {column} ELSE '[]' END"
+        );
+        let tag_value = format!("TRIM(jt.value, '{TAG_WHITESPACE}')");
+        match self {
+            Self::All => "1=1".to_string(),
+            Self::Untagged => format!(
+                "NOT EXISTS (SELECT 1 FROM json_each({valid_json}) jt WHERE jt.type = 'text' AND {tag_value} <> '')"
+            ),
+            Self::Tag(_) => format!(
+                "EXISTS (SELECT 1 FROM json_each({valid_json}) jt WHERE jt.type = 'text' AND ({tag_value} = ?{param_idx} OR SUBSTR({tag_value}, 1, LENGTH(?{param_idx}) + 1) = (?{param_idx} || '/')))"
+            ),
+        }
+    }
+
+    pub(crate) fn tag_param(&self) -> Option<&str> {
+        match self {
+            Self::Tag(tag) => Some(tag.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// 汇总层级标签计数与无标签数；单条记录在所有祖先路径上最多计一次，与 TagFilter 前缀语义严格对账。
+pub(crate) fn collect_tag_counts<I>(rows: I) -> crate::models::TagListResponse
+where
+    I: IntoIterator<Item = Option<String>>,
+{
+    use std::collections::{HashMap, HashSet};
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    let mut untagged_count: u64 = 0;
+
+    for raw in rows {
+        let tags = parse_string_array(raw);
+        let mut seen_for_row: HashSet<String> = HashSet::new();
+        for tag in tags {
+            let trimmed = trim_tag(&tag);
+            if trimmed.is_empty() {
+                continue;
+            }
+            for (idx, _) in trimmed.match_indices('/') {
+                let prefix = &trimmed[..idx];
+                if !prefix.is_empty() {
+                    seen_for_row.insert(prefix.to_string());
+                }
+            }
+            seen_for_row.insert(trimmed.to_string());
+        }
+        if seen_for_row.is_empty() {
+            untagged_count += 1;
+        } else {
+            for tag in seen_for_row {
+                *counts.entry(tag).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut items: Vec<crate::models::TagCountItem> = counts
+        .into_iter()
+        .map(|(tag, count)| crate::models::TagCountItem { tag, count })
+        .collect();
+    items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+    crate::models::TagListResponse {
+        items,
+        untagged_count,
+    }
+}

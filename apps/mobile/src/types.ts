@@ -72,6 +72,16 @@ export interface ContentDetailResponse {
   card: ContentCardMeta | null;
 }
 
+export interface TagCountItem {
+  tag: string;
+  count: number;
+}
+
+export interface TagListResponse {
+  items: TagCountItem[];
+  untaggedCount: number;
+}
+
 export interface CardsOverviewResponse {
   total: number;
   page: number;
@@ -120,12 +130,15 @@ export interface UnifiedSearchResponse {
   query: string;
   searchMode: "none" | "fts" | "like" | string;
   items: UnifiedSearchResult[];
+  typeCounts?: Record<string, number>;
 }
 
 export interface CardsQueryState {
   query: string;
   page: number;
   pageSize: number;
+  tag?: string;
+  untagged?: boolean;
 }
 
 /* ── 文章 ── */
@@ -336,6 +349,19 @@ export interface DiaryUpsertPayload {
   mood?: DiaryWeatherMood | null;
   segmentId?: number;
   newSegment?: boolean;
+}
+
+export interface DiaryAppendPayload {
+  date: string;
+  content: unknown[];
+  contracts?: ContentContractDictionary;
+  tags: { name: string; color: string }[];
+}
+
+export interface DiaryAppendResponse {
+  entry: DiaryEntry;
+  segmentId: number;
+  contentId: number;
 }
 
 /** 日记标签库（diary_tag_settings）：筛选条与标签管理的数据源 */

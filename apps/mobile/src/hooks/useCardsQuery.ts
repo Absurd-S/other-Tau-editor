@@ -3,9 +3,9 @@
 // - "加载更多" = fetchNextPage，缓存恢复由 query 语义承载（gcTime 内返回秒显）
 // - 对外接口与旧 useState 实现保持一致，消费方零改动
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useMemoizedFn } from "ahooks";
-import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Descendant } from "slate";
 import type { CardsOverviewResponse, CardsQueryState } from "../types";
 import * as tauri from "../services/tauri";
@@ -32,17 +32,36 @@ function mergePages(pages: CardsPage[]): CardsOverviewResponse {
   };
 }
 
-export function useCardsQuery(database: string) {
+export function useCardTagsQuery(database: string) {
+  return useQuery({
+    queryKey: ["card-tags", database] as const,
+    enabled: Boolean(database),
+    queryFn: () => tauri.getCardTags(),
+    staleTime: 30_000,
+    gcTime: 5 * 60_000,
+  });
+}
+
+export function useCardsQuery(database: string, filter?: { tag?: string; untagged?: boolean }) {
   const queryClient = useQueryClient();
-  const [queryState, setQueryState] = useState<CardsQueryState>({
+  const normalizedTag = filter?.untagged ? undefined : filter?.tag?.trim() || undefined;
+  const untagged = Boolean(filter?.untagged);
+  const [requestState, setQueryState] = useState<CardsQueryState>({
     query: "",
     page: 1,
     pageSize: DEFAULT_PAGE_SIZE,
+    tag: normalizedTag,
+    untagged,
   });
 
   const queryKey = useMemo(
-    () => ["cards", database, { query: queryState.query }] as const,
-    [database, queryState.query]
+    () =>
+      [
+        "cards",
+        database,
+        { query: requestState.query, tag: normalizedTag ?? "", untagged },
+      ] as const,
+    [database, requestState.query, normalizedTag, untagged]
   );
 
   const infiniteQuery = useInfiniteQuery({
@@ -51,8 +70,10 @@ export function useCardsQuery(database: string) {
     queryFn: ({ pageParam }) =>
       tauri.getCardsOverview({
         page: pageParam,
-        pageSize: queryState.pageSize,
-        query: queryState.query,
+        pageSize: requestState.pageSize,
+        query: requestState.query,
+        tag: normalizedTag,
+        untagged: untagged || undefined,
       }),
     initialPageParam: 1,
     getNextPageParam: (lastPage, allPages) => {
@@ -64,18 +85,17 @@ export function useCardsQuery(database: string) {
     gcTime: 5 * 60_000,
   });
 
-  // query 侧的页码变化（缓存恢复/失效重取）同步回 queryState
   const data = infiniteQuery.data;
-  useEffect(() => {
-    if (!data) return;
-    const last = data.pages[data.pages.length - 1];
-    setQueryState(prev =>
-      prev.page === data.pages.length && prev.pageSize === last.pageSize
-        ? prev
-        : { ...prev, page: data.pages.length, pageSize: last.pageSize }
-    );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data]);
+  const queryState = useMemo<CardsQueryState>(
+    () => ({
+      ...requestState,
+      tag: normalizedTag,
+      untagged,
+      page: data?.pages.length ?? 1,
+      pageSize: data?.pages.at(-1)?.pageSize ?? requestState.pageSize,
+    }),
+    [requestState, normalizedTag, untagged, data]
+  );
 
   const cards = useMemo(() => (data ? mergePages(data.pages) : null), [data]);
 
@@ -88,7 +108,7 @@ export function useCardsQuery(database: string) {
   const refreshCards = useMemoizedFn(
     async (overrides?: Partial<CardsQueryState>): Promise<CardsOverviewResponse | null> => {
       const nextState = { ...queryState, ...overrides };
-      const conditionChanged = nextState.query !== queryState.query;
+      const conditionChanged = nextState.query !== requestState.query;
 
       if (conditionChanged) {
         setQueryState(prev => ({
@@ -100,7 +120,10 @@ export function useCardsQuery(database: string) {
       }
 
       if (nextState.page === 1) {
-        await queryClient.invalidateQueries({ queryKey });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["cards", database] }),
+          queryClient.invalidateQueries({ queryKey: ["card-tags", database] }),
+        ]);
         return cards;
       }
 
@@ -108,8 +131,9 @@ export function useCardsQuery(database: string) {
       const target = Math.max(1, nextState.page ?? 1);
       const loaded = data?.pages.length ?? 0;
       for (let page = loaded + 1; page <= target; page += 1) {
-        const hasNext = await infiniteQuery.fetchNextPage();
-        if (!hasNext) break;
+        const next = await infiniteQuery.fetchNextPage();
+        if (next.isError) throw next.error;
+        if (!next.hasNextPage) break;
       }
       return cards;
     }

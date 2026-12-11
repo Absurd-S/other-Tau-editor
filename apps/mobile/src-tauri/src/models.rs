@@ -82,6 +82,20 @@ pub struct ContentDetailResponse {
     pub card: Option<ContentCardMeta>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagCountItem {
+    pub tag: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagListResponse {
+    pub items: Vec<TagCountItem>,
+    pub untagged_count: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardsOverviewResponse {
@@ -164,6 +178,8 @@ pub struct UnifiedSearchResponse {
     pub query: String,
     pub search_mode: String,
     pub items: Vec<UnifiedSearchResult>,
+    #[serde(default)]
+    pub type_counts: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

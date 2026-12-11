@@ -1,4 +1,5 @@
 import { useMobileCardsI18n } from "./i18n";
+import { useContentTagFilterI18n } from "../../components/ContentTagFilter.i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -19,6 +20,8 @@ type CardsPageProps = {
   scrollContainerRef: RefObject<HTMLDivElement | null>;
   /** 滚动容器的内容包裹层：其尺寸变化（仪表盘加载/模块开关）时重测列表偏移 */
   scrollContentRef?: RefObject<HTMLDivElement | null>;
+  isTagFiltered?: boolean;
+  onClearTagFilter?: () => void;
 };
 
 const CARD_ESTIMATE_SIZE = 220;
@@ -37,13 +40,15 @@ function laneBox(lane: number, lanes: number): { left: string; width: string } {
 
 export function CardsPage(props: CardsPageProps) {
   const { t, locale } = useMobileCardsI18n();
+  const { t: filterT } = useContentTagFilterI18n();
   const items = props.cards?.items ?? [];
   const hasMore = props.queryState.page < props.totalPages;
   const listCount = items.length + (hasMore ? 1 : 0);
   const listRef = useRef<HTMLDivElement>(null);
   const pendingPageRef = useRef<number | null>(null);
   const previewOpenRef = useRef(props.isPreviewOpen);
-  const queryKeyRef = useRef(props.queryState.query);
+  const filterSignature = `${props.queryState.query}\0${props.queryState.tag ?? ""}\0${props.queryState.untagged ? "1" : "0"}`;
+  const queryKeyRef = useRef(filterSignature);
   const [scrollMargin, setScrollMargin] = useState(0);
   const [lanes, setLanes] = useState(1);
   // 列表容器只在有卡片时渲染，出现后再挂尺寸观察
@@ -143,12 +148,11 @@ export function CardsPage(props: CardsPageProps) {
   }, [applyScrollMargin, props.isPreviewOpen]);
 
   useEffect(() => {
-    const queryKey = props.queryState.query;
-    if (queryKeyRef.current !== queryKey) {
-      queryKeyRef.current = queryKey;
+    if (queryKeyRef.current !== filterSignature) {
+      queryKeyRef.current = filterSignature;
       pendingPageRef.current = null;
     }
-  }, [props.queryState.query]);
+  }, [filterSignature]);
 
   useEffect(() => {
     if (pendingPageRef.current !== null && props.queryState.page >= pendingPageRef.current) {
@@ -267,8 +271,20 @@ export function CardsPage(props: CardsPageProps) {
       ) : (
         <div className="py-20 text-center">
           <NotebookPen size={44} className="text-ink-3 mx-auto" aria-hidden="true" />
-          <p className="text-ink-2 mt-4 text-[14px] font-medium">{t("empty.title")}</p>
-          <p className="text-ink-3 mt-1 text-sm">{t("empty.hint")}</p>
+          <p className="text-ink-2 mt-4 text-[14px] font-medium">
+            {props.isTagFiltered ? filterT("empty.filtered") : t("empty.title")}
+          </p>
+          {props.isTagFiltered && props.onClearTagFilter ? (
+            <button
+              type="button"
+              onClick={props.onClearTagFilter}
+              className="bg-accent-soft text-accent-text mt-3 rounded-full px-4 py-1.5 text-[13px] font-bold transition-transform active:scale-95"
+            >
+              {filterT("empty.showAll")}
+            </button>
+          ) : (
+            <p className="text-ink-3 mt-1 text-sm">{t("empty.hint")}</p>
+          )}
         </div>
       )}
     </section>

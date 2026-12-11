@@ -65,6 +65,10 @@ export default defineConfig(async ({ mode }) => {
         ...(!aiEnabled
           ? {
               "@/pages.ai": path.resolve(__dirname, "src/pages.ai.disabled.ts"),
+              "@/features/settings/components/overview.ai": path.resolve(
+                __dirname,
+                "src/features/settings/components/overview.ai.disabled.ts"
+              ),
             }
           : {}),
         "@": path.resolve(__dirname, "src"),

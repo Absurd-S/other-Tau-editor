@@ -236,3 +236,49 @@ it("活跃对话摘要只看当前库并按待审批 > 提问 > 生成中排序"
   });
   expect(selectActiveChatActivity(chats, "")).toBeNull();
 });
+
+it("较早运行的延迟重读不能覆盖后续已完成运行", async () => {
+  let finishOld: ((snapshot: unknown) => void) | undefined;
+  service.sessions.get
+    .mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          finishOld = resolve;
+        })
+    )
+    .mockResolvedValue({ row: { title: "new" }, messages: [], revision: "r3" });
+  const settle = (revision: string) => {
+    const subscription = service.runs.subscribe.mock.calls.at(-1);
+    if (!subscription) throw new Error("运行未订阅");
+    const [runId, notify] = subscription;
+    const session = { databaseName: "one.db", sessionId: "chat-1" };
+    notify({
+      runId,
+      seq: 1,
+      session,
+      event: {
+        type: "settled",
+        result: {
+          runId,
+          session,
+          outcome: "completed",
+          messages: [],
+          committedRevision: revision,
+        },
+      },
+    });
+  };
+  await sendMessage("chat-1", "first");
+  settle("r2");
+  await sendMessage("chat-1", "next");
+  settle("r3");
+  await Promise.resolve();
+  if (!finishOld) throw new Error("旧运行重读未发起");
+  finishOld({ row: { title: "old" }, messages: [], revision: "r2" });
+  await Promise.resolve();
+  expect(useChatStore.getState().chats["chat-1"]).toMatchObject({ revision: "r3", title: "new" });
+  await sendMessage("chat-1", "继续");
+  expect(service.runs.start).toHaveBeenLastCalledWith(
+    expect.objectContaining({ expectedRevision: "r3" })
+  );
+});

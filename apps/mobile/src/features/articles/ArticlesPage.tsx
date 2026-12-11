@@ -27,9 +27,13 @@ import ActionSheet from "../../components/ActionSheet";
 import MobileConfirmDialog from "../../components/MobileConfirmDialog";
 import * as tauri from "../../services/tauri";
 import { PageHeader, PageHeaderButton } from "../../components/PageHeader";
+import ContentTagFilterBar, { type TagFilterValue } from "../../components/ContentTagFilterBar";
+import { useContentTagFilterI18n } from "../../components/ContentTagFilter.i18n";
+import { normalizeTagName, tagToneVars } from "../../components/tagTone";
 import { ArticleCover } from "./ArticleCover";
 import {
   useArticleDelete,
+  useArticleTagsQuery,
   useArticleToggleTop,
   useArticlesQuery,
   useInvalidateArticles,
@@ -44,6 +48,8 @@ type ArticlesPageProps = {
 
 export function ArticlesPage(props: ArticlesPageProps) {
   const { t, locale } = useMobileArticlesI18n();
+  const { t: filterT } = useContentTagFilterI18n();
+  const [tagFilter, setTagFilter] = useState<TagFilterValue>({ mode: "all" });
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [menuArticle, setMenuArticle] = useState<ArticleListItem | null>(null);
@@ -54,7 +60,15 @@ export function ArticlesPage(props: ArticlesPageProps) {
   const mountTimeRef = useRef(performance.now());
   const firstDataLoggedRef = useRef(false);
 
-  const { data, isLoading, isFetchingNextPage, hasNextPage, fetchNextPage } = useArticlesQuery();
+  const filterParams =
+    tagFilter.mode === "tag"
+      ? { tag: tagFilter.tag }
+      : tagFilter.mode === "untagged"
+        ? { untagged: true }
+        : undefined;
+  const { data, isLoading, isFetchingNextPage, hasNextPage, fetchNextPage } =
+    useArticlesQuery(filterParams);
+  const articleTags = useArticleTagsQuery();
   const invalidate = useInvalidateArticles();
   const toggleTop = useArticleToggleTop(article => {
     toast({ type: "success", text: t(article.isTop ? "pin.success" : "unpin.success") });
@@ -149,6 +163,25 @@ export function ArticlesPage(props: ArticlesPageProps) {
     }
   };
 
+  const renderArticleTagPill = (rawTag: string, extraClass = "") => {
+    const label = normalizeTagName(rawTag);
+    if (!label) return null;
+    const tone = tagToneVars(label);
+    return (
+      <span
+        className={`inline-flex max-w-[120px] items-center gap-1 truncate rounded-full px-2 py-[2px] text-[11px] font-semibold ${extraClass}`}
+        style={{ background: tone.soft, color: tone.color }}
+      >
+        <span
+          className="h-[5px] w-[5px] shrink-0 rounded-full"
+          style={{ background: tone.color }}
+          aria-hidden="true"
+        />
+        <span className="truncate">{label}</span>
+      </span>
+    );
+  };
+
   const renderPinnedFeature = (article: ArticleListItem, index: number) => (
     <article
       key={`pinned-${article.id}`}
@@ -184,11 +217,7 @@ export function ArticlesPage(props: ArticlesPageProps) {
               amount: readingMinutes(article.count).toLocaleString(locale),
             })}
           </span>
-          {article.tags.length > 0 ? (
-            <span className="bg-page ml-auto rounded-full px-2.5 py-0.5 text-[11.5px]">
-              #{article.tags[0]}
-            </span>
-          ) : null}
+          {article.tags.length > 0 ? renderArticleTagPill(article.tags[0], "ml-auto") : null}
           <button
             type="button"
             aria-label={t("action.actions")}
@@ -229,10 +258,13 @@ export function ArticlesPage(props: ArticlesPageProps) {
           <span>
             {t("words", { count: article.count, amount: article.count.toLocaleString(locale) })}
           </span>
+          {article.tags.length > 0 ? renderArticleTagPill(article.tags[0], "ml-auto") : null}
           <button
             type="button"
             aria-label={t("action.actions")}
-            className="text-ink-3 active:bg-hover -mr-1 ml-auto grid h-[26px] w-[26px] place-items-center rounded-lg"
+            className={`text-ink-3 active:bg-hover -mr-1 grid h-[26px] w-[26px] place-items-center rounded-lg ${
+              article.tags.length > 0 ? "" : "ml-auto"
+            }`}
             onClick={event => {
               event.stopPropagation();
               setMenuArticle(article);
@@ -268,6 +300,17 @@ export function ArticlesPage(props: ArticlesPageProps) {
         }
       />
 
+      <ContentTagFilterBar
+        tags={articleTags.data?.items ?? []}
+        untaggedCount={articleTags.data?.untaggedCount ?? 0}
+        value={tagFilter}
+        onChange={next => {
+          setTagFilter(next);
+          listRef.current?.scrollTo({ top: 0 });
+        }}
+        className="px-4 pt-1 pb-2"
+      />
+
       <div
         ref={listRef}
         className="edge-fade-scroll mobile-page-scroll scrollbar-hide flex-1 overflow-y-auto overscroll-contain px-4 pt-1"
@@ -281,8 +324,20 @@ export function ArticlesPage(props: ArticlesPageProps) {
         ) : articles.length === 0 ? (
           <div className="py-16 text-center">
             <FileText size={36} strokeWidth={1.4} className="text-ink-3 mx-auto" />
-            <p className="text-ink-2 mt-3 text-sm">{t("empty.title")}</p>
-            <p className="text-ink-3 mt-1 text-xs">{t("empty.hint")}</p>
+            <p className="text-ink-2 mt-3 text-sm">
+              {tagFilter.mode !== "all" ? filterT("empty.filtered") : t("empty.title")}
+            </p>
+            {tagFilter.mode !== "all" ? (
+              <button
+                type="button"
+                onClick={() => setTagFilter({ mode: "all" })}
+                className="bg-accent-soft text-accent-text mt-3 rounded-full px-4 py-1.5 text-[13px] font-bold transition-transform active:scale-95"
+              >
+                {filterT("empty.showAll")}
+              </button>
+            ) : (
+              <p className="text-ink-3 mt-1 text-xs">{t("empty.hint")}</p>
+            )}
           </div>
         ) : (
           <>
