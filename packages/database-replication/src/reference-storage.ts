@@ -141,15 +141,14 @@ export class ReplicaIdentities {
   constructor(readonly db: Database.Database) {}
   get initialized(): boolean {
     if (this.basisValue) return true;
-    const bytes = this.db
-      .prepare("SELECT material FROM replica_reference_basis WHERE id='main'")
+    const bytes = this.statement("SELECT material FROM replica_reference_basis WHERE id='main'")
       .pluck()
       .get();
     if (bytes !== undefined) {
       this.basisValue = decodeReplicaReferenceBasis(bytes);
       return true;
     }
-    if (this.db.prepare("SELECT 1 FROM replica_identity LIMIT 1").get())
+    if (this.statement("SELECT 1 FROM replica_identity LIMIT 1").get())
       throw damagedReplicaStorage();
     return false;
   }
