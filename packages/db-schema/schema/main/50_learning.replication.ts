@@ -39,6 +39,16 @@ const flashcardQuestionReferences = [
   ].map(targetTable => ({ targetTable, required: false })),
 ];
 
+export const flashcardQuestionColumns = [
+  "type",
+  "prompt",
+  "prompt_contracts",
+  "detail",
+  "detail_contracts",
+  "data",
+  "difficulty",
+] as const;
+
 const learningNoteTargets: Readonly<Record<string, string | null>> = {
   card: "cards",
   article: "articles",
@@ -270,15 +280,7 @@ export default {
       ],
       codecGroups: [
         {
-          columns: [
-            "type",
-            "prompt",
-            "prompt_contracts",
-            "detail",
-            "detail_contracts",
-            "data",
-            "difficulty",
-          ],
+          columns: flashcardQuestionColumns,
           codec: "flashcard-question@1",
           references: flashcardQuestionReferences,
         },
