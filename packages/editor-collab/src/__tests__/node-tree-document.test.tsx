@@ -11,12 +11,77 @@ import { defineElement, defineExtension } from "@tau/editor/api";
 import underline, { unwrapUnderline, wrapUnderline } from "@tau/editor/extensions/underline";
 import styledText, { unwrapStyledText, wrapStyledText } from "@tau/editor/extensions/styled-text";
 import { textFormattingExtension } from "@tau/editor/extensions/text-formatting";
-import { NodeTree, validateNodeTree } from "@tau/collaboration";
+import divideLine from "@tau/editor/extensions/divide-line";
+import { NodeTree, validateNodeTree, type ContentNode } from "@tau/collaboration";
 import { ElementContractCatalog } from "../../../plugins/src/editor-contracts";
 import { applyNodeTreeContent, createNodeTreeDocument } from "../nodeTreeDocument";
 import type { NodeTreeEditor } from "../withNodeTree";
 
 describe("稳定节点文档与真实编辑器", () => {
+  it("正文输入 --- 回车生成分割线，支持继续输入、撤销和同步", async () => {
+    // 项目文档的段落与分割线共享结构不同，不能用原地修改 type 完成转换。
+    const kit = createEditorKit({ extensions: [divideLine] });
+    const tree = new NodeTree(new Y.Doc());
+    const peer = new NodeTree(new Y.Doc());
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    let editor: NodeTreeEditor | undefined;
+    vi.stubGlobal("crypto", webcrypto);
+    try {
+      const catalog = await ElementContractCatalog.prepare(
+        kit.extensions.map(({ id, elements }) => ({ owner: id, elements: elements ?? [] }))
+      );
+      await tree.installContracts(catalog.dictionary, null);
+      const initial = await catalog.createDocument([
+        { type: "paragraph", children: [{ type: "formatted", text: "" }] },
+        { type: "paragraph", children: [{ type: "formatted", text: "后文" }] },
+      ]);
+      initial.content.forEach((node, index) =>
+        tree.insertNode(node as ContentNode, null, index, null, true)
+      );
+      const source = createNodeTreeDocument(tree, { versions: catalog });
+      await act(async () =>
+        root.render(
+          <DndProvider backend={HTML5Backend}>
+            <Editor
+              kit={kit}
+              document={source}
+              readonly={false}
+              onInit={value => (editor = value as NodeTreeEditor)}
+            />
+          </DndProvider>
+        )
+      );
+      if (!editor) throw new Error("正文编辑器未初始化");
+      const bound = editor;
+      await act(async () => Transforms.select(bound, SlateEditor.end(bound, [0])));
+      for (const char of "---") await act(async () => bound.insertText(char));
+      const before = tree.read();
+      await act(async () => bound.insertBreak());
+      expect(tree.read().map(node => node.type)).toEqual(["divide-line", "paragraph", "paragraph"]);
+      expect(tree.read().map(node => Node.string(node as Node))).toEqual(["", "", "后文"]);
+      expect(bound.children).toEqual(tree.read());
+      await act(async () => bound.undo());
+      expect(tree.read()).toEqual(before);
+      await act(async () => bound.redo());
+      await act(async () => bound.insertText("继续写"));
+      expect(tree.read().map(node => Node.string(node as Node))).toEqual(["", "继续写", "后文"]);
+      Y.applyUpdate(peer.doc, Y.encodeStateAsUpdate(tree.doc));
+      expect(peer.read()).toEqual(tree.read());
+      await validateNodeTree(tree.doc, "content");
+    } finally {
+      await act(async () => root.unmount());
+      editor?.disposeNodeTree();
+      tree.dispose();
+      peer.dispose();
+      tree.doc.destroy();
+      peer.doc.destroy();
+      container.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("检查点恢复复用已删除的父子节点，支持同步和撤销重做", () => {
     const tree = new NodeTree(new Y.Doc({ gc: false }));
     const peer = new NodeTree(new Y.Doc({ gc: false }));
