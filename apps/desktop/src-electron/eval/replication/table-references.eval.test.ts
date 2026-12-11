@@ -199,6 +199,57 @@ it("真实正文与表格在本机同号碰撞后按稳定身份寻址，替换�
   expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
 });
 
+it("表格改回原SQL后接收新增的逻辑历史持有，无关事实改写不能掩盖它", async () => {
+  const left = await peer("left"),
+    right = await peer("right", left.checkpoint());
+  const a = await createBody(left, "当前正文"),
+    b = await createBody(left, "历史正文");
+  left.write(db => {
+    ArticleTable.buildArticleFromContent(ordinary(db), b);
+    createOwnedTable(db, {
+      columns,
+      rows: [{ id: "row", body: [{ contentId: a, title: "正文" }] }],
+    });
+  });
+  await exchange(left, right);
+  const before = left.driver.db.prepare("SELECT rows,update_time FROM data_tables").get() as {
+    rows: string;
+    update_time: bigint;
+  };
+  const document = left.driver.db
+    .prepare("SELECT document_id FROM content_documents WHERE content_id=?")
+    .pluck()
+    .get(b);
+  const target = right.driver.db
+    .prepare("SELECT content_id FROM content_documents WHERE document_id=?")
+    .pluck()
+    .get(document);
+  const targetBefore = right.driver.db.prepare("SELECT rows,update_time FROM data_tables").get();
+  expect(
+    right.driver.db.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(target)
+  ).toBe(1n);
+  for (const id of [b, a])
+    left.write(db => {
+      DataTableTable.applyChanges(ordinary(db), {
+        id: table(db).id,
+        rows: { upsert: [{ id: "row", body: [{ contentId: id, title: "正文" }] }], remove: [] },
+      });
+      db.prepare("UPDATE data_tables SET update_time=?").run(before.update_time);
+    });
+  left.write(db => db.exec("UPDATE database_item SET title='unrelated'"));
+  expect(left.driver.db.prepare("SELECT rows,update_time FROM data_tables").get()).toEqual(before);
+  for (const frame of left.frames()) await right.receive(frame);
+  const plan = right.prepare();
+  right.commit(plan);
+  expect(right.driver.db.prepare("SELECT rows,update_time FROM data_tables").get()).toEqual(
+    targetBefore
+  );
+  expect(
+    right.driver.db.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(target)
+  ).toBe(2n);
+  assertHealthy(right);
+});
+
 it("引用转换、业务正文持有与事件捕获在来源投影失败后一起回滚，重试不多计持有", async () => {
   const control = { fail: false },
     left = await peer("left", undefined, ":memory:", control);

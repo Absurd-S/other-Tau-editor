@@ -176,8 +176,8 @@ export function contentReplicaProjection(
         affected = new Set(sources(changes));
       const diaryTargets = diary?.targets(changes);
       for (const id of diaryTargets?.contents ?? []) affected.add(id);
-      if (changes?.some(change => retentions.tables.has(change.table)))
-        for (const id of retentions.addresses) affected.add(id);
+      // 逻辑历史可以新增持有而不改变当前SQL，物理变化表不能证明持有未变。
+      for (const id of retentions.addresses) affected.add(id);
       for (const contentId of affected) {
         if (scope?.isLocal("contents", [contentId])) continue;
         const references =
