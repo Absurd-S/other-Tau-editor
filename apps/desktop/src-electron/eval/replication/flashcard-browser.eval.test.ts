@@ -16,6 +16,7 @@ import {
   mainReplicaStoreOptions,
 } from "@tau/database-replication/main/storage";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { nativeLogicalRows } from "./table-reference-fixture";
 import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -40,8 +41,6 @@ import {
 import type {} from "../../../../mobile/validation/replication/business-entry";
 
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-const logical = (db: Database.Database) =>
-  db.prepare("SELECT row_key,baseline,materialized FROM replica_rows ORDER BY row_key").all();
 const semantic = (db: Database.Database) => ({
   cards: db
     .prepare(
@@ -442,7 +441,12 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
         if (round === 3 || round === 8) {
           const card = desktopShared();
           managed.transaction(() =>
-            FlashcardTable.updateFlashcard(managed, { id: card.id, status: "review" })
+            FlashcardTable.updateFlashcard(managed, {
+              id: card.id,
+              status: "review",
+              suspensionToken: FlashcardTable.getFlashcard(managed, card.id)?.data.srs
+                ?.suspensionToken,
+            })
           )();
           await flush();
         }
@@ -463,7 +467,7 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
           reopens++;
           await flush();
         }
-        expect(logical(db)).toEqual(logical(peer.driver.db));
+        expect(nativeLogicalRows(db, peer, policies)).toEqual(peer.logicalRows());
         expect(semantic(db)).toEqual(semantic(peer.driver.db));
         markers.push(
           {
@@ -518,12 +522,24 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
       expect(tail.memory_stability).toBe(expectedTail.stability);
       expect(tail.memory_difficulty).toBe(expectedTail.difficulty);
       await flush();
+      const nativeWritePaths = await nativeCall<string[]>(
+        "flashcardNativePaths",
+        await prepareFlashcardQuestion("all native transaction paths")
+      );
+      await flush();
+      for (const connection of [db, peer.driver.db]) {
+        expect(
+          connection
+            .prepare("SELECT 1 FROM flashcard_decks WHERE name='all native transaction paths'")
+            .get()
+        ).toBeUndefined();
+      }
       for (const frame of [...peer.frames()].reverse()) {
         await full.receive(frame);
         await full.receive(frame);
       }
       full.reconcile();
-      expect(logical(db)).toEqual(logical(full.driver.db));
+      expect(nativeLogicalRows(db, full, policies)).toEqual(full.logicalRows());
       expect(semantic(db)).toEqual(semantic(full.driver.db));
       for (const connection of [db, peer.driver.db, full.driver.db]) {
         expect(connection.pragma("integrity_check", { simple: true })).toBe("ok");
@@ -553,6 +569,7 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
         fullDeclaredProfile: fullProfile,
         sourceFlashcardTablesInitiallyEmpty: true,
         sharedReviews: 25,
+        nativeWritePaths,
         localOnlyReviewNormalizedBeforePeerReceive: true,
         undone,
         nativeDesktopAndFullReplayEqual: true,

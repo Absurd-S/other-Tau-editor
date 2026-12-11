@@ -160,7 +160,16 @@ pub fn flashcard_delete_deck(
     payload: DeleteFlashcardDeckPayload,
 ) -> Result<i64, String> {
     let conn = schema::open_active_database(&app)?;
-    let tx = crate::database::capture::transaction(&conn)
+    let id = delete_deck(&conn, payload)?;
+    crate::database::common::trigger_reconcile(&app);
+    Ok(id)
+}
+
+pub(super) fn delete_deck(
+    conn: &rusqlite::Connection,
+    payload: DeleteFlashcardDeckPayload,
+) -> Result<i64, String> {
+    let tx = crate::database::capture::transaction(conn)
         .map_err(|e| format_db_error("FLASHCARD_DELETE_FAILED", "begin transaction", e))?;
     // 删除父卡组时将直接子卡组自动提升到上一级（对齐桌面 deleteDeck）
     let existing_deck = query_deck_by_id(&tx, payload.id)?
@@ -219,7 +228,5 @@ pub fn flashcard_delete_deck(
     }
     tx.commit()
         .map_err(|e| format_db_error("FLASHCARD_DELETE_FAILED", "commit transaction", e))?;
-    // 级联删除了整组卡，立即触发 reconcile 清扫索引 stale 行
-    crate::database::common::trigger_reconcile(&app);
     Ok(payload.id)
 }

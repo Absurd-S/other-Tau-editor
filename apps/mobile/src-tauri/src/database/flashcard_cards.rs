@@ -562,7 +562,16 @@ pub fn flashcard_delete_card(
     context: Option<FlashcardDatabaseContext>,
 ) -> Result<i64, String> {
     let conn = open_flashcard_database(&app, context.as_ref())?;
-    let tx = crate::database::capture::transaction(&conn)
+    let id = delete_card(&conn, payload)?;
+    crate::database::common::trigger_reconcile(&app);
+    Ok(id)
+}
+
+pub(super) fn delete_card(
+    conn: &rusqlite::Connection,
+    payload: DeleteFlashcardPayload,
+) -> Result<i64, String> {
+    let tx = crate::database::capture::transaction(conn)
         .map_err(|e| format_db_error("FLASHCARD_DELETE_FAILED", "begin transaction", e))?;
     release_references(&tx, ReferenceScope::Card(payload.id))?;
     tx.execute(
@@ -578,7 +587,6 @@ pub fn flashcard_delete_card(
     }
     tx.commit()
         .map_err(|e| format_db_error("FLASHCARD_DELETE_FAILED", "commit transaction", e))?;
-    crate::database::common::trigger_reconcile(&app);
     Ok(payload.id)
 }
 
@@ -709,7 +717,7 @@ pub fn flashcard_bury_card(
     bury_card(&mut conn, payload)
 }
 
-fn bury_card(
+pub(super) fn bury_card(
     conn: &mut rusqlite::Connection,
     payload: BuryFlashcardPayload,
 ) -> Result<FlashcardBuryResult, String> {
@@ -749,7 +757,7 @@ pub fn flashcard_unbury_cards(
     unbury_cards(&mut conn, payload)
 }
 
-fn unbury_cards(
+pub(super) fn unbury_cards(
     conn: &mut rusqlite::Connection,
     payload: UnburyFlashcardsPayload,
 ) -> Result<i64, String> {
@@ -834,7 +842,7 @@ pub fn flashcard_reschedule_cards(
     reschedule_cards(&mut conn, payload)
 }
 
-fn reschedule_cards(
+pub(super) fn reschedule_cards(
     conn: &mut rusqlite::Connection,
     payload: RescheduleFlashcardsPayload,
 ) -> Result<FlashcardRescheduleResult, String> {
@@ -953,7 +961,7 @@ pub fn flashcard_restore_rescheduled(
     restore_rescheduled(&mut conn, payload)
 }
 
-fn restore_rescheduled(
+pub(super) fn restore_rescheduled(
     conn: &mut rusqlite::Connection,
     payload: RestoreRescheduledPayload,
 ) -> Result<Vec<Flashcard>, String> {

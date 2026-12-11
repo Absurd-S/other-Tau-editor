@@ -75,6 +75,65 @@ pub(super) fn plugin_call(
 }
 
 #[cfg(test)]
+pub(super) fn stress_native_writes(
+    conn: &mut rusqlite::Connection,
+    mut question: serde_json::Value,
+) -> Result<Vec<&'static str>, String> {
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
+    fn payload<T: DeserializeOwned>(value: serde_json::Value) -> Result<T, String> {
+        serde_json::from_value(value).map_err(|error| error.to_string())
+    }
+    let mut paths = Vec::new();
+    let deck = flashcard_decks::create_deck(
+        conn,
+        payload(json!({"name":"all native transaction paths"}))?,
+    )?;
+    paths.push("createDeck");
+    question["deckId"] = json!(deck.id);
+    question["type"] = json!("qa");
+    question["data"] = json!({"answer":"retained native answer"});
+    let cards = flashcard_cards::create_cards(conn, payload(json!([question.clone(), question]))?)?;
+    paths.push("createCards");
+    let card = cards.first().ok_or("native pressure card missing")?;
+    flashcard_cards::update_card(
+        conn,
+        payload(json!({"id":card.id,"tags":["native paths"]}))?,
+    )?;
+    paths.push("updateCard");
+    let review = flashcard_review::submit_review(
+        conn,
+        payload(
+            json!({"cardId":card.id,"deckId":deck.id,"rating":"normal","notes":"native path review"}),
+        )?,
+    )?;
+    paths.push("submitReview");
+    flashcard_review::undo_review_on_conn(conn, review.undo, flashcard_common::now_millis())?;
+    paths.push("undoReview");
+    let reset = flashcard_cards::reset_card_progress(conn, card.id)?;
+    paths.push("resetProgress");
+    flashcard_cards::restore_card_progress(conn, reset.previous)?;
+    paths.push("restoreProgress");
+    flashcard_cards::bury_card(
+        conn,
+        payload(json!({"cardId":card.id,"buriedUntil":flashcard_common::now_millis()+3_600_000}))?,
+    )?;
+    paths.push("buryCard");
+    flashcard_cards::unbury_cards(conn, payload(json!({"cardIds":[card.id]}))?)?;
+    paths.push("unburyCards");
+    let scheduled =
+        flashcard_cards::reschedule_cards(conn, payload(json!({"cardIds":[card.id],"days":3}))?)?;
+    paths.push("rescheduleCards");
+    flashcard_cards::restore_rescheduled(conn, payload(json!({"snapshots":scheduled.previous}))?)?;
+    paths.push("restoreRescheduled");
+    flashcard_cards::delete_card(conn, payload(json!({"id":card.id}))?)?;
+    paths.push("deleteCard");
+    flashcard_decks::delete_deck(conn, payload(json!({"id":deck.id}))?)?;
+    paths.push("deleteDeck");
+    Ok(paths)
+}
+
+#[cfg(test)]
 mod plugin_tests {
     use super::*;
     use serde_json::json;
@@ -83,6 +142,51 @@ mod plugin_tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::database::migrator::ensure_main_schema(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn every_native_write_keeps_durable_capture_before_cross_device_conversion() {
+        let mut db = database();
+        db.execute_batch("INSERT INTO library_identity VALUES(1,'source','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)").unwrap();
+        crate::database::capture::configure(
+            &mut db,
+            &crate::database::capture::CaptureConfiguration {
+                source_id: "source".into(),
+                generation: "generation".into(),
+                epoch: "epoch".into(),
+                actor: "native".into(),
+                profile_hash: "a".repeat(64),
+                tables: vec![
+                    "flashcard_decks".into(),
+                    "flashcard_reviews".into(),
+                    "flashcards".into(),
+                ],
+            },
+        )
+        .unwrap();
+        let paths = stress_native_writes(
+            &mut db,
+            json!({"prompt":[],"promptContracts":{},"detail":[],"detailContracts":{}}),
+        )
+        .unwrap();
+        let captures: usize = db
+            .query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            captures,
+            paths.len(),
+            "each native transaction must retain its own input"
+        );
+        for table in ["flashcard_decks", "flashcards", "flashcard_reviews"] {
+            assert_eq!(
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
     }
 
     #[test]

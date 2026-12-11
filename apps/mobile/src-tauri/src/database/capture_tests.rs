@@ -487,8 +487,10 @@ fn native_capture_ports() {
                 use crate::ai::lifecycle;
                 let lease = input["leaseId"].as_str().unwrap_or("");
                 match input["method"].as_str() {
-                    Some("acquire") => serde_json::to_value(lifecycle::acquire("library.db")?)
-                        .map_err(|e| e.to_string()),
+                    Some("acquire") => serde_json::to_value(lifecycle::acquire(
+                        input["databaseName"].as_str().unwrap_or("library.db"),
+                    )?)
+                    .map_err(|e| e.to_string()),
                     Some("assert") => lifecycle::with_lease(lease, |value| {
                         serde_json::to_value(value).map_err(|e| e.to_string())
                     }),
@@ -1139,6 +1141,13 @@ fn native_capture_ports() {
                         input["method"].as_str().ok_or("flashcard method missing")?,
                         input["request"].clone(),
                     ),
+                    "flashcardNativePaths" => {
+                        serde_json::to_value(super::super::flashcard::stress_native_writes(
+                            &mut db,
+                            input["request"].clone(),
+                        )?)
+                        .map_err(|error| error.to_string())
+                    }
                     "flashcardReview" => {
                         serde_json::to_value(super::super::flashcard::submit_review(
                             &mut db,

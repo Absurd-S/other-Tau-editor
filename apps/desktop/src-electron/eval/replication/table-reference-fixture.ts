@@ -24,6 +24,12 @@ import { desktopReplicaCodecs } from "../../main/modules/database-replication/co
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaRows } from "@tau/database-replication/rows";
+import { ReplicaPhysicalRows } from "@tau/database-replication/physical-rows";
+import {
+  bindReplicaRowWitnesses,
+  ReplicaRowWitnesses,
+} from "@tau/database-replication/row-witness";
 import { completeProjectReferences } from "./content-resource-fixture";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 const cleanup: (() => void | Promise<void>)[] = [];
@@ -42,6 +48,45 @@ export function ordinary(db: Database.Database) {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+}
+
+export function nativeLogicalRows(
+  db: Database.Database,
+  store: ReplicaStore,
+  policies: Record<string, TablePolicy>
+) {
+  const profile = store.profile;
+  const connection = new Proxy(db, {
+    get(target, key) {
+      if (key === "prepare") return (sql: string) => target.prepare(sql).safeIntegers(true);
+      const value: unknown = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const codecs = Object.fromEntries(
+    Object.entries(desktopReplicaCodecs).map(([name, codec]) => [
+      name,
+      codec.forProfile?.(profile, desktopReplicaCodecs) ?? codec,
+    ])
+  );
+  const rows = new ReplicaRows(connection, profile);
+  const physical = new ReplicaPhysicalRows(connection, profile, codecs, policies, rows);
+  bindReplicaRowWitnesses(
+    connection,
+    new ReplicaRowWitnesses(
+      connection,
+      [],
+      () => ({ hash: profile.hash, rows: physical }),
+      hash => {
+        if (hash !== profile.hash) throw new Error("Native audit encountered a different profile");
+        return physical;
+      },
+      () => {
+        throw new Error("Native audit must not retain or rewrite facts");
+      }
+    )
+  );
+  return rows.all("current");
 }
 export function policies(
   db: Database.Database,

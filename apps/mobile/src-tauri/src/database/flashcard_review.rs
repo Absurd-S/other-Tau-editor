@@ -435,7 +435,7 @@ pub fn flashcard_undo_review(
     undo_review_on_conn(&mut conn, payload, now_millis())
 }
 
-fn undo_review_on_conn(
+pub(super) fn undo_review_on_conn(
     conn: &mut Connection,
     payload: FlashcardUndoReviewPayload,
     now: i64,
