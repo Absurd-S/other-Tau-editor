@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FETCH_CHUNK_BYTES } from "@tau/plugins/fetch-bridge";
@@ -12,10 +12,13 @@ import {
   connectMobilePluginTransport,
 } from "./transport";
 import type { MobilePluginRuntime } from "./runtime";
+import { setActiveDatabase } from "../../services/database-runtime";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+beforeEach(() => setActiveDatabase("db"));
 afterEach(() => {
+  setActiveDatabase("");
   vi.resetAllMocks();
 });
 const metadata = {
@@ -164,22 +167,24 @@ it("输出逐块等待写入完成，再写下一块", async () => {
 });
 it("本机上传请求串行加载文件，上一提供方执行结束才读下一文件", async () => {
   let receive!: (event: { payload: unknown }) => Promise<void>;
-  vi.mocked(listen).mockImplementation(async (_event, handler) => {
-    receive = handler as typeof receive;
+  vi.mocked(listen).mockImplementation(async (event, handler) => {
+    if (event === "plugin-provider-request") receive = handler as typeof receive;
     return () => undefined;
   });
   vi.mocked(invoke).mockImplementation(async (command, args) =>
-    command === "plugin_data_read"
-      ? { cursor: 0, dataCursor: 0, events: [] }
-      : command === "plugin_permissions_read"
-        ? {}
-        : command === "plugin_transport_connect"
-          ? "token"
-          : command === "plugin_file_read"
-            ? (args as { offset: number }).offset
-              ? null
-              : encodePluginBytes(new Uint8Array([1]))
-            : undefined
+    command === "database_generation"
+      ? "generation"
+      : command === "plugin_data_read"
+        ? { cursor: 0, dataCursor: 0, events: [] }
+        : command === "plugin_permissions_read"
+          ? {}
+          : command === "plugin_transport_connect"
+            ? "token"
+            : command === "plugin_file_read"
+              ? (args as { offset: number }).offset
+                ? null
+                : encodePluginBytes(new Uint8Array([1]))
+              : undefined
   );
   let finish!: () => void;
   const uploadOwned = vi
@@ -225,22 +230,24 @@ it.each(["downloadFile", "uploadFile"] as const)(
   "同步 %s 并发执行，同一会话只打开一次",
   async method => {
     let receive!: (event: { payload: unknown }) => Promise<void>;
-    vi.mocked(listen).mockImplementation(async (_event, handler) => {
-      receive = handler as typeof receive;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      if (event === "plugin-provider-request") receive = handler as typeof receive;
       return () => undefined;
     });
     vi.mocked(invoke).mockImplementation(async (command, args) =>
-      command === "plugin_data_read"
-        ? { cursor: 0, dataCursor: 0, events: [] }
-        : command === "plugin_permissions_read"
-          ? {}
-          : command === "plugin_transport_connect"
-            ? "token"
-            : command === "plugin_file_read"
-              ? (args as { offset: number }).offset
-                ? null
-                : encodePluginBytes(new Uint8Array([1]))
-              : undefined
+      command === "database_generation"
+        ? "generation"
+        : command === "plugin_data_read"
+          ? { cursor: 0, dataCursor: 0, events: [] }
+          : command === "plugin_permissions_read"
+            ? {}
+            : command === "plugin_transport_connect"
+              ? "token"
+              : command === "plugin_file_read"
+                ? (args as { offset: number }).offset
+                  ? null
+                  : encodePluginBytes(new Uint8Array([1]))
+                : undefined
     );
     const complete: ((value: unknown) => void)[] = [];
     const execute = vi.fn(async (request: { kind: string; args?: unknown[] }) =>
@@ -314,22 +321,24 @@ it("宿主可给同步对象设置响应预算，普通公网请求不附加预�
 
 it("并发同步元数据调用共享响应预算，全部完成后才解除", async () => {
   let receive!: (event: { payload: unknown }) => Promise<void>;
-  vi.mocked(listen).mockImplementation(async (_event, handler) => {
-    receive = handler as typeof receive;
+  vi.mocked(listen).mockImplementation(async (event, handler) => {
+    if (event === "plugin-provider-request") receive = handler as typeof receive;
     return () => undefined;
   });
   vi.mocked(invoke).mockImplementation(async command =>
-    command === "plugin_data_read"
-      ? { cursor: 0, dataCursor: 0, events: [] }
-      : command === "plugin_permissions_read"
-        ? {}
-        : command === "plugin_transport_connect"
-          ? "token"
-          : command === "plugin_fetch_open"
-            ? 1
-            : command === "plugin_fetch_response"
-              ? { ...metadata, status: 204, hasBody: false }
-              : undefined
+    command === "database_generation"
+      ? "generation"
+      : command === "plugin_data_read"
+        ? { cursor: 0, dataCursor: 0, events: [] }
+        : command === "plugin_permissions_read"
+          ? {}
+          : command === "plugin_transport_connect"
+            ? "token"
+            : command === "plugin_fetch_open"
+              ? 1
+              : command === "plugin_fetch_response"
+                ? { ...metadata, status: 204, hasBody: false }
+                : undefined
   );
   const complete: ((value: unknown) => void)[] = [];
   const execute = vi.fn(async (request: { kind: string }) =>
