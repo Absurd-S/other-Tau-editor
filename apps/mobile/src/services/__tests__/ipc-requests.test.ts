@@ -30,8 +30,7 @@ import {
   collabResource,
   getContentDetail,
   prepareContentHistory,
-  prepareOperationBackgroundPage,
-  prepareOperationPage,
+  settleOperationDailyCounts,
   remoteResourceToLocal,
   resourceSyncRefresh,
   setActiveDatabase as switchDatabase,
@@ -181,46 +180,23 @@ it("共享受管附件携带原库代次，换库后拒绝交付旧资源结果"
   await rejected;
 });
 
-it.each([prepareOperationPage, prepareOperationBackgroundPage])(
-  "活动分页保留 i64 文本游标，换库后的旧响应不交付且旧上下文不再写入：%#",
-  async prepare => {
-    setActiveDatabase("activity-library");
-    const native = deferred(),
-      requests: unknown[] = [];
-    vi.mocked(invoke).mockImplementation((_command, args) => {
-      requests.push(args);
-      return native.promise;
-    });
-    const context = {
-      database: "activity-library",
-      generation: "generation",
-      version: databaseReplacementState().version,
-    };
-    const pending = prepare(context, { afterId: "9223372036854775800", limit: 8 });
-    setActiveDatabase("other-library");
-    const failure = expect(pending).rejects.toThrow("DATABASE_REPLACED");
-    native.resolve({
-      afterId: "9223372036854775801",
-      hasMore: false,
-      prepared: 1,
-      recovered: 0,
-      issues: [],
-    });
-    await failure;
-    await expect(prepare(context)).rejects.toThrow("DATABASE_REPLACED");
-    expect(requests).toEqual([
-      {
-        payload: {
-          expectedDatabaseName: "activity-library",
-          expectedGeneration: "generation",
-          afterId: "9223372036854775800",
-          limit: 8,
-        },
-      },
-    ]);
-    await expect(settleLibraryRequests()).resolves.toBeUndefined();
-  }
-);
+it("活动日桶结算绑定原资料库，切库后的迟到回执不交付", async () => {
+  setActiveDatabase("activity-library");
+  const native = deferred();
+  vi.mocked(invoke).mockReturnValue(native.promise);
+  const context = {
+    database: "activity-library",
+    generation: "generation",
+    version: databaseReplacementState().version,
+  };
+  const pending = settleOperationDailyCounts(context);
+  setActiveDatabase("other-library");
+  const failure = expect(pending).rejects.toThrow("DATABASE_REPLACED");
+  native.resolve(undefined);
+  await failure;
+  await expect(settleOperationDailyCounts(context)).rejects.toThrow("DATABASE_REPLACED");
+  await expect(settleLibraryRequests()).resolves.toBeUndefined();
+});
 
 it("切库后不交付迟到的共享投影结果，也不为新库触发提醒", async () => {
   setActiveDatabase("shared-source");

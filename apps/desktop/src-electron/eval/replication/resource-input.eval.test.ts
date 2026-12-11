@@ -2555,7 +2555,7 @@ it("助理历史跨端保留原快照与独立请求，另一设备不能恢复�
   );
 });
 
-it("活动与统计快照沿共同装配接收，同日并发只保留完整快照且日期缓存按实际目标失效", async () => {
+it("活动日桶跨端累加，统计同日并发保留完整快照且失败不发布", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date(2026, 11, 5, 12));
   cleanup.push(() => {
@@ -2571,7 +2571,7 @@ it("活动与统计快照沿共同装配接收，同日并发只保留完整快�
   const { default: OperationTable } = await import("../../main/modules/tables/operation");
   const selected = {
     operation: rules.operation.policy,
-    operation_daily_counts: rules.operation_daily_counts.policy,
+    operation_daily_actor_counts: rules.operation_daily_actor_counts.policy,
     statistic: statisticReplicationPolicy,
   };
   const left = await peer(path, "left", provider, undefined, false, undefined, selected);
@@ -2617,11 +2617,14 @@ it("活动与统计快照沿共同装配接收，同日并发只保留完整快�
   ).toBe(1);
   expect(
     right.db
-      .prepare("SELECT count FROM operation_daily_counts WHERE date='2026-12-04'")
+      .prepare("SELECT SUM(count) FROM operation_daily_actor_counts WHERE date='2026-12-04'")
       .pluck()
       .get()
   ).toBe(1);
-  for (const side of [left, right]) await side.sync.start();
+  for (const side of [left, right]) {
+    OperationTable.getOperationDailyCounts(side.db, 2026);
+    await side.sync.start();
+  }
   for (let pass = 0; pass < 3; pass++) for (const side of [left, right]) await side.sync.flush();
   const a = StatisticTable.getStatisticByDateAndType(left.db, "2026-12-04", "card")?.content;
   const b = StatisticTable.getStatisticByDateAndType(right.db, "2026-12-04", "card")?.content;

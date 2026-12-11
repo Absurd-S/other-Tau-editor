@@ -1,6 +1,6 @@
 # 主库复制范围与一次性整理草案
 
-阅读入口：[任务总览](README.md)。本清单基于通用复制实现前的 113 张非系统表，并补入主库正文协同检查点；不包含视图、索引、虚拟索引、独立本机日志库和外部文件。当前schema52主库共 167 张表、171 个命名索引，新增的复制元数据（含本机原生捕获配置／批次／分片、兼容规则见证、未知状态保留盒、已知引用投影及设备水位／退役原件、本机缓存台账、滚动接纳见证、可重建的原包覆盖索引及本机回收参与状态）、本机正文意图／缓存确认、周期投影回执及日程来源回执不属于用户事实；`recovery_records`／`recovery_record_parts` 原始恢复材料参与复制，原编号只作来源证据，`operation_recovery` 保存原始活动包的时间及统计主体。`local_recovery_records`／`local_recovery_record_parts` 复用同一格式保全插件迁移前的私有原行，仅留本机。资源清单 `resource_blobs` 参与复制，本机就绪路径 `resource_local_files` 留本机，资源字节仍是独立文件。用户日程的规范记录另存于 `calendar_event_records`，相邻calendar-records声明自动装配为日程权威，读取事件与自动映射为本机投影。定义见 [复制架构](/docs/architecture/database-replication.md) 与 [正文存储](/docs/architecture/content-storage.md#标题与冷写意图)。模拟始终使用隔离副本，原资料库未写入。
+阅读入口：[任务总览](README.md)。本清单基于通用复制实现前的 113 张非系统表，并补入主库正文协同检查点；不包含视图、索引、虚拟索引、独立本机日志库和外部文件。当前schema56主库共 175 张表、175 个命名索引，新增的复制元数据（含本机原生捕获配置／批次／分片、兼容规则见证、未知状态保留盒、已知引用投影及设备水位／退役原件、本机缓存台账、滚动接纳见证、可重建的原包覆盖索引及本机回收参与状态）、本机正文意图／缓存确认、周期投影回执及日程来源回执不属于用户事实；`recovery_records`／`recovery_record_parts` 原始恢复材料参与复制，原编号只作来源证据，`operation_recovery` 保存原始活动包的时间及统计主体。`local_recovery_records`／`local_recovery_record_parts` 复用同一格式保全插件迁移前的私有原行，仅留本机。资源清单 `resource_blobs` 参与复制，本机就绪路径 `resource_local_files` 留本机，资源字节仍是独立文件。用户日程的规范记录另存于 `calendar_event_records`，相邻calendar-records声明自动装配为日程权威，读取事件与自动映射为本机投影。定义见 [复制架构](/docs/architecture/database-replication.md) 与 [正文存储](/docs/architecture/content-storage.md#标题与冷写意图)。模拟始终使用隔离副本，原资料库未写入。
 
 这是覆盖全部表名的方案盘点，不是已经可编译的完整字段 profile。B2 仍需把每列、UNIQUE、CHECK、JSON／多态引用、触发器和所有实际生产者落实为同源声明与迁移；未核验项必须阻止正式启用，不能因为表在文档里出现就当作接线完成。
 
@@ -84,9 +84,9 @@
 | `knowledge_ai_insights`                | F    | AI 生成产物与来源／成员／模型保留；members／parent／project 引用需声明                                                                   |
 | `library_identity`                     | M    | source 与共同基线是共享身份；本机确认进度／恢复分支不能盲目照抄另一设备                                                                  |
 | `migration_meta`                       | L    | 本机迁移／分配器信息；只由正常迁移维护，不能远端写入序列状态                                                                             |
-| `operation`                            | F    | 不可变活动事件，稳定事件键；目标类型与全局引用一同保存，接收不产生第二次活动                                                             |
-| `operation_recovery`                   | F    | 原始活动包引用、时间与统计主体；两端准备、共同分片及同来源／业务角色准入，跨版本队列迁移留全局门禁                                       |
-| `operation_daily_counts`               | P    | 从保留活动重算；远端旧日期到达须失效旧物化水位，按稳定目标身份聚合                                                                       |
+| `operation`                            | L    | 本机活动明细，历史日桶结算后滚动保留 90 天                                                                                               |
+| `operation_daily_actor_counts`         | F    | 日期与 actor 自然主键，单 actor 写入，跨设备按日求和                                                                                     |
+| `operation_daily_local_buckets`        | L    | 本机明细的短整数桶引用与待结算标记，不由同步回放更新日桶                                                                                 |
 | `pdf_annotations`                      | F    | PDF拥有者与载荷原子组、稳定恢复键、逐条内联笔记及截图资源已接管；旧行准备见执行台账                                                      |
 | `pdf_bookmarks`                        | F    | PDF 引用和用户书签载荷，保留稳定成员身份                                                                                                 |
 | `pdfs`                                 | M    | 元信息、标签、批注归属与阅读进度保留；托管资源规范引用；页数与封面留本机，file_path 的本机解析不作跨端文件地址                           |
@@ -167,7 +167,7 @@
 
 已完成的用户操作历史可以复制；正在执行的助理任务、计时器、撤销租约、阶段回执不应让远端自动继续执行。收到一个待办完成记录也不应重新调用一次“完成待办”的业务命令。数据安装与动作执行分开，避免重复提醒、发布或 AI 任务。
 
-投影包括计数与统计算法的稳定身份口径。`operation_daily_counts` 已保存当地日期区间与时区，来源触发器和显式接收投影在同事务失效受影响日期，读取先按类型与本机目标地址去重，NULL 独立。稳定活动目标和历史生命期仍需接管，不能把当前数字地址当作共享身份，也不复制某台设备的最终 count；当前事实与门禁见 [复制架构](/docs/architecture/database-replication.md#元数据)。
+活动明细保留与跨设备日桶的当前契约见[复制架构](/docs/architecture/database-replication.md#主库事实与恢复材料)。
 
 ### 插件自有数据
 

@@ -31,7 +31,6 @@ const mainSegments = [
   "main/56_system_slots.sql",
   "main/57_recovery_records.sql",
   "main/58_calendar_event_records.sql",
-  "main/59_operation_recovery.sql",
   "main/60_plugin.sql",
   "main/90_indexes.sql",
   "main/91_entity_identity_guards.sql",

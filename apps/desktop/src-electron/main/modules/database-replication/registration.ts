@@ -1,3 +1,4 @@
+import { settleOperationDailyCounts } from "@tau/database-replication/main/operation-counts";
 import { replaceReplicaActor } from "@tau/database-replication/actor-replacement";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { prepareLegacySchema } from "@tau/database-replication/main/legacy-schema";
@@ -359,6 +360,8 @@ export async function requestDesktopReplicaRegistration(input: {
         }
       }
     });
+  if (input.enrollment.initialization === "create" && !observation.hasReplicaMaterial)
+    settleOperationDailyCounts(input.database, { prune: true });
   const registration = await requestMainReplicaRegistrationObservation(
     observeMainReplicaRegistration(database, input.generation),
     input.registrations,

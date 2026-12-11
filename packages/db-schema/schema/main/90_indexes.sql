@@ -1,5 +1,4 @@
 -- 主库索引
-CREATE INDEX IF NOT EXISTS idx_operation_subject_pending ON operation(id) WHERE subject IS NULL;
 CREATE INDEX IF NOT EXISTS idx_contents_update_time ON contents(update_time);
 CREATE INDEX IF NOT EXISTS idx_contents_create_time ON contents(create_time);
 CREATE INDEX IF NOT EXISTS idx_contents_ref_count ON contents(ref_count);
@@ -120,7 +119,6 @@ CREATE INDEX IF NOT EXISTS idx_content_links_target ON content_links(target_cont
 CREATE UNIQUE INDEX IF NOT EXISTS idx_compose_boards_page ON compose_boards(page_id);
 -- 日期区间内按类型和目标去重，覆盖索引避免回读活动载荷。
 CREATE INDEX IF NOT EXISTS idx_operation_time ON operation(operation_time, operation_content_type, operation_id);
-CREATE INDEX IF NOT EXISTS idx_operation_daily_counts_end ON operation_daily_counts(end_ms, start_ms);
 
 CREATE INDEX IF NOT EXISTS idx_content_history_cold ON content_history_versions(json_extract(metadata,'$.time'),document_id,sequence) WHERE payload_codec='raw' AND state IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_content_history_recent ON content_history_versions(document_id,json_extract(metadata,'$.time') DESC,version_key DESC) WHERE retired=0 AND json_extract(metadata,'$.kind')!='baseline';
@@ -143,3 +141,5 @@ CREATE INDEX IF NOT EXISTS idx_audio_note_sources_content_hash ON audio_note_sou
 CREATE INDEX IF NOT EXISTS idx_ebooks_content_hash ON ebooks(content_hash) WHERE content_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_ebook_annotations_book_id ON ebook_annotations(book_id, spine_index);
 CREATE INDEX IF NOT EXISTS idx_ebook_bookmarks_book_id ON ebook_bookmarks(book_id);
+
+CREATE INDEX IF NOT EXISTS idx_operation_daily_bucket ON operation(daily_bucket_id);

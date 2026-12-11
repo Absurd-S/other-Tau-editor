@@ -66,7 +66,6 @@ import {
   readJsonValueReferences,
 } from "@tau/db-schema/replication";
 import { readPomodoroCalendarPlan } from "@tau/db-schema/pomodoro";
-import { validateOperationSubject } from "@tau/db-schema/src/operation-subject";
 import type {
   FieldValue,
   ReplicaCodecs,
@@ -697,32 +696,7 @@ export const standardReplicaCodecs: ReplicaCodecs = {
     rowValidation: createHistoryResourceAdmission().historyResourceRowValidation,
   },
   "data-table@1": tableReplicaCodec,
-  "operation-subject@2": immutableJsonValueReplicaCodec(validateOperationSubject),
-  "operation-recovery@1": {
-    ...immutableJsonValueReplicaCodec(validateOperationSubject),
-    rowValidation: {
-      reads: ["recovery_records"],
-      cacheable: true,
-      validate(row, read) {
-        const id = row.record_id,
-          material = row.subject;
-        if (id?.kind !== "text" || material?.kind !== "text")
-          throw new Error("活动恢复索引缺少原件地址或主体");
-        const record = read("recovery_records", [id]),
-          subject = readObject(JSON.parse(material.value));
-        if (
-          record?.table_name?.kind !== "text" ||
-          record.table_name.value !== "operation" ||
-          record.source_id?.kind !== "text" ||
-          subject.source !== record.source_id.value ||
-          record.component_id?.kind !== "text" ||
-          !/^operation:(0|-?[1-9][0-9]*)$/.test(record.component_id.value) ||
-          !["legacy", "legacy-digest"].includes(String(subject.kind))
-        )
-          throw new Error("活动恢复索引与来源原件不符");
-      },
-    },
-  },
+
   "pomodoro-plan@1": jsonValueReplicaCodec(value => {
     readPomodoroCalendarPlan(value, id => {
       if (

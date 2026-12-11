@@ -1,12 +1,12 @@
 import Database from "better-sqlite3";
 import { afterEach, expect, it } from "vitest";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
-import { prepareLegacyOperations } from "../../main/modules/database-replication/operation-preparation";
+import { captureRawHistory, recoveryInputTables } from "./recovery-admission-fixture";
 import {
-  operationRecoveryReplica,
-  closeOperationRecoveryReplicas,
+  recoveryReplica,
+  closeRecoveryReplicas,
   copyRecoveryFacts,
-} from "./operation-recovery-fixture";
+} from "./recovery-admission-fixture";
 import type { ReplicaStore } from "@tau/database-replication/store";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { canonicalJson, readReplicaPublicationFrame } from "@tau/db-schema/replication";
@@ -19,19 +19,17 @@ import {
   nativePeerRequest,
 } from "../../main/modules/database-replication/native-endpoint";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { operationCountProjection } from "@tau/database-replication/main/operation-count-projection";
 import { binding } from "./fixture";
-import { subjectTable } from "./operation-subject-fixture";
 
-afterEach(closeOperationRecoveryReplicas);
+afterEach(closeRecoveryReplicas);
 function artifact() {
   const db = new Database(":memory:");
   db.exec(MAIN_SQL);
-  db.exec("DROP TRIGGER trg_operation_subject");
-  db.prepare(
-    "INSERT INTO operation(operation_time,operation_id,operation_content_type,operation_action)VALUES(1,42,'custom_subject',?)"
-  ).run("a".repeat(70000));
-  prepareLegacyOperations(db);
+  db.exec(recoveryInputTables);
+  db.prepare("INSERT INTO raw_history(at,target,type,action)VALUES(1,42,'custom_subject',?)").run(
+    "a".repeat(70000)
+  );
+  captureRawHistory(db);
   return db;
 }
 function insert(
@@ -56,7 +54,7 @@ function fill(store: ReplicaStore, source: Database.Database, table: string, whe
 
 it("声明分块材料的来源写入拒绝校验失败的完整包，整笔业务与发件回滚", async () => {
   const source = artifact(),
-    peer = await operationRecoveryReplica("pc");
+    peer = await recoveryReplica("pc");
   try {
     source.exec("UPDATE recovery_record_parts SET data=zeroblob(length(data)) WHERE part_index=1");
     expect(() =>
@@ -74,8 +72,8 @@ it("声明分块材料的来源写入拒绝校验失败的完整包，整笔业�
 
 it("分多笔事务准备一个包时自动耐久等待，组齐才发布，接收缺片不暴露材料", async () => {
   const source = artifact(),
-    left = await operationRecoveryReplica("pc"),
-    right = await operationRecoveryReplica("target", left.store.checkpoint());
+    left = await recoveryReplica("pc"),
+    right = await recoveryReplica("target", left.store.checkpoint());
   try {
     fill(left.store, source, "recovery_records");
     expect(left.store.frames()).toHaveLength(0);
@@ -89,11 +87,11 @@ it("分多笔事务准备一个包时自动耐久等待，组齐才发布，接�
         .prepare("SELECT * FROM recovery_record_parts WHERE part_index>0")
         .all() as Record<string, null | number | bigint | string | Buffer>[])
         insert(db, "recovery_record_parts", row);
-      for (const row of source.prepare("SELECT * FROM operation_recovery").all() as Record<
+      for (const row of source.prepare("SELECT * FROM recovery_links").all() as Record<
         string,
         null | number | bigint | string | Buffer
       >[])
-        insert(db, "operation_recovery", row);
+        insert(db, "recovery_links", row);
     });
     const frames = left.store.frames();
     expect(frames).toHaveLength(3);
@@ -107,7 +105,7 @@ it("分多笔事务准备一个包时自动耐久等待，组齐才发布，接�
     right.store.reconcile();
     expect(right.store.outcomes().every(outcome => outcome.status === "applied")).toBe(true);
     const id = source.prepare("SELECT id FROM recovery_records").pluck().get() as string;
-    new RecoveryRowStore(right.store.driver.db, "read", new Set(["operation"])).verify(id);
+    new RecoveryRowStore(right.store.driver.db, "read", new Set(["raw_history"])).verify(id);
   } finally {
     source.close();
   }
@@ -117,8 +115,8 @@ it.each(["chunked-blob-hash", "chunked-blob-format"] as const)(
   "远端封存组的 %s 保全隔离，整组业务不泄漏而独立事务继续",
   async reason => {
     const material = artifact(),
-      source = await operationRecoveryReplica("pc"),
-      target = await operationRecoveryReplica("target", source.store.checkpoint());
+      source = await recoveryReplica("pc"),
+      target = await recoveryReplica("target", source.store.checkpoint());
     try {
       source.store.write(db => {
         copyRecoveryFacts(material, db);
@@ -191,7 +189,7 @@ it.each(["chunked-blob-hash", "chunked-blob-format"] as const)(
       for (const table of [
         "recovery_records",
         "recovery_record_parts",
-        "operation_recovery",
+        "recovery_links",
         "custom_subject",
       ])
         expect(target.store.driver.db.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(
@@ -212,7 +210,7 @@ it.each(["chunked-blob-hash", "chunked-blob-format"] as const)(
 );
 
 it("坏初始检查点不能安装原件，分页暂存保留输入且不提交半份资料", async () => {
-  const source = await operationRecoveryReplica("pc", undefined, db => {
+  const source = await recoveryReplica("pc", undefined, db => {
       const material = artifact();
       try {
         copyRecoveryFacts(material, db);
@@ -256,7 +254,7 @@ it("坏初始检查点不能安装原件，分页暂存保留输入且不提交�
   const directory = mkdtempSync(join(tmpdir(), "tau-chunked-bootstrap-")),
     filename = join(directory, "invalid.db");
   await expect(
-    operationRecoveryReplica("target", { ...checkpoint, rows }, undefined, filename)
+    recoveryReplica("target", { ...checkpoint, rows }, undefined, filename)
   ).rejects.toThrow(/分块|chunked/);
   const db = new Database(filename);
   try {
@@ -267,7 +265,7 @@ it("坏初始检查点不能安装原件，分页暂存保留输入且不提交�
   }
   const paged = join(directory, "paged.db");
   await expect(
-    operationRecoveryReplica(
+    recoveryReplica(
       "paged",
       {
         header: { ...checkpoint, rows: [] },
@@ -300,12 +298,12 @@ it("本机未完成原件在重开和迟到独立输入引发的重算后仍等�
   const material = artifact(),
     directory = mkdtempSync(join(tmpdir(), "tau-chunked-pending-")),
     filename = join(directory, "main.db");
-  let source = await operationRecoveryReplica("pc", undefined, undefined, filename);
-  const target = await operationRecoveryReplica("earlier", source.store.checkpoint());
+  let source = await recoveryReplica("pc", undefined, undefined, filename);
+  const target = await recoveryReplica("earlier", source.store.checkpoint());
   try {
     fill(source.store, material, "recovery_records");
     source.store.close();
-    source = await operationRecoveryReplica("pc", undefined, undefined, filename);
+    source = await recoveryReplica("pc", undefined, undefined, filename);
     expect(source.store.frames()).toHaveLength(0);
     target.store.write(db =>
       db.exec("INSERT INTO custom_subject(title)VALUES('independent earlier input')")
@@ -320,7 +318,7 @@ it("本机未完成原件在重开和迟到独立输入引发的重算后仍等�
         .get()
     ).toBe(1n);
     source.store.write(db => {
-      for (const table of ["recovery_record_parts", "operation_recovery"])
+      for (const table of ["recovery_record_parts", "recovery_links"])
         for (const row of material.prepare(`SELECT * FROM ${table}`).all() as Record<
           string,
           null | number | bigint | string | Buffer
@@ -330,7 +328,7 @@ it("本机未完成原件在重开和迟到独立输入引发的重算后仍等�
     for (const frame of source.store.frames()) await target.store.receive(frame);
     target.store.reconcile();
     expect(
-      target.store.driver.db.prepare("SELECT count(*) FROM operation_recovery").pluck().get()
+      target.store.driver.db.prepare("SELECT count(*) FROM recovery_links").pluck().get()
     ).toBe(1n);
     expect(target.store.outcomes().every(outcome => outcome.status === "applied")).toBe(true);
     expect(canonicalJson(target.store.logicalRows())).toBe(
@@ -349,15 +347,13 @@ it("自动分块策略保留宿主准备门禁，重开不能遗漏旧的自定�
   const options = {
     publicationPolicy: () => ({ scopes: () => ["host-preparation"], ready: () => ready }),
   };
-  let source = await operationRecoveryReplica("pc", undefined, undefined, filename, options);
+  let source = await recoveryReplica("pc", undefined, undefined, filename, options);
   try {
     source.store.write(db => copyRecoveryFacts(material, db));
     expect(source.store.frames()).toHaveLength(0);
     source.store.close();
-    await expect(operationRecoveryReplica("pc", undefined, undefined, filename)).rejects.toThrow(
-      "发布策略"
-    );
-    source = await operationRecoveryReplica("pc", undefined, undefined, filename, options);
+    await expect(recoveryReplica("pc", undefined, undefined, filename)).rejects.toThrow("发布策略");
+    source = await recoveryReplica("pc", undefined, undefined, filename, options);
     expect(source.store.frames()).toHaveLength(0);
     ready = true;
     source.store.flushPublications();
@@ -369,9 +365,9 @@ it("自动分块策略保留宿主准备门禁，重开不能遗漏旧的自定�
 
 it("Rust 原生来源的分片准备只在原件齐全后发布，坏完整写入不提交且连接保持", async () => {
   const material = artifact(),
-    source = await operationRecoveryReplica("pc"),
+    source = await recoveryReplica("pc"),
     directory = mkdtempSync(join(tmpdir(), "tau-chunked-native-source-")),
-    nativePeer = await openRustReplicaPeer(directory, MAIN_SQL + ";" + subjectTable);
+    nativePeer = await openRustReplicaPeer(directory, MAIN_SQL + ";" + recoveryInputTables);
   let phone: NativeReplicaEndpoint | undefined;
   try {
     phone = await NativeReplicaEndpoint.open(
@@ -381,7 +377,7 @@ it("Rust 原生来源的分片准备只在原件齐全后发布，坏完整写�
       source.policies,
       source.store.checkpoint(),
       standardReplicaCodecs,
-      { projector: operationCountProjection }
+      {}
     );
     await phone.write(db => {
       for (const row of material.prepare("SELECT * FROM recovery_records").all() as Record<
@@ -392,7 +388,7 @@ it("Rust 原生来源的分片准备只在原件齐全后发布，坏完整写�
     });
     expect(await phone.frames()).toHaveLength(0);
     await phone.write(db => {
-      for (const table of ["recovery_record_parts", "operation_recovery"])
+      for (const table of ["recovery_record_parts", "recovery_links"])
         for (const row of material.prepare(`SELECT * FROM ${table}`).all() as Record<
           string,
           null | number | bigint | string | Buffer
@@ -406,7 +402,7 @@ it("Rust 原生来源的分片准备只在原件齐全后发布，坏完整写�
       source.store.reconcile();
     }
     expect(
-      source.store.driver.db.prepare("SELECT count(*) FROM operation_recovery").pluck().get()
+      source.store.driver.db.prepare("SELECT count(*) FROM recovery_links").pluck().get()
     ).toBe(1n);
     const bad = artifact();
     try {
@@ -416,7 +412,7 @@ it("Rust 原生来源的分片准备只在原件齐全后发布，坏完整写�
       bad.close();
     }
     expect(await phone.frames()).toEqual(frames);
-    expect(await phone.rows("SELECT count(*) AS count FROM operation_recovery")).toEqual([
+    expect(await phone.rows("SELECT count(*) AS count FROM recovery_links")).toEqual([
       { count: 1n },
     ]);
     expect(await nativePeerRequest(nativePeer.connection, { command: "snapshot" })).toMatchObject({

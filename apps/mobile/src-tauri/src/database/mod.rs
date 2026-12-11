@@ -34,7 +34,7 @@ mod content_preparation;
 mod file_source_preparation;
 pub(crate) mod legacy_history_payload;
 mod legacy_sync_schema;
-mod operation_preparation;
+mod operation_counts;
 mod pdf_preparation;
 pub(crate) mod pdf_session_preparation;
 pub(crate) mod recovery_rows;
@@ -55,9 +55,7 @@ mod replica_rollup;
 mod replica_row_reencoding;
 pub(crate) mod replica_upgrade;
 mod replica_upgrade_unknown;
-pub use operation_preparation::{
-    OperationPreparationPage, OperationPreparationPayload, OperationPreparationProgress,
-};
+
 mod content_projection;
 pub use content_preparation::{
     ContentCacheConfirmation, ContentPreparationPage, ContentPreparationPagePayload,
@@ -834,39 +832,18 @@ pub fn read_content_preparation_page(
 }
 
 #[tauri::command]
-pub fn prepare_operation_page(
+pub fn settle_operation_daily_counts(
     app: AppHandle,
-    payload: OperationPreparationPayload,
-) -> Result<OperationPreparationPage, String> {
-    let mut conn = schema::open_active_database(&app)?;
-    if conn.database_name() != payload.expected_database_name {
-        return Err("DATABASE_REPLACED: 资料库已切换".into());
+    expected_database_name: String,
+    expected_generation: String,
+) -> Result<(), String> {
+    let conn = schema::open_active_database(&app)?;
+    if conn.database_name() != expected_database_name
+        || schema::database_generation(&conn)? != expected_generation
+    {
+        return Err("DATABASE_REPLACED: 活动统计上下文已失效".into());
     }
-    schema::database_generation(&conn)?;
-    operation_preparation::prepare_page(
-        &mut conn,
-        payload.after_id.as_deref(),
-        payload.limit,
-        Some(&payload.expected_generation),
-    )
-}
-
-#[tauri::command]
-pub fn prepare_operation_background_page(
-    app: AppHandle,
-    payload: OperationPreparationPayload,
-) -> Result<OperationPreparationProgress, String> {
-    let mut conn = schema::open_active_database(&app)?;
-    if conn.database_name() != payload.expected_database_name {
-        return Err("DATABASE_REPLACED: 资料库已切换".into());
-    }
-    schema::database_generation(&conn)?;
-    operation_preparation::prepare_background_page(
-        &mut conn,
-        payload.after_id.as_deref(),
-        payload.limit,
-        Some(&payload.expected_generation),
-    )
+    operation_counts::maintain(&conn, chrono::Utc::now().timestamp_millis(), true)
 }
 
 pub(crate) fn cache_adoption_scope(

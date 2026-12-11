@@ -20,9 +20,8 @@ import tables16 from "../schema/main/54_replication.replication";
 import tables17 from "../schema/main/55_content_intents.replication";
 import tables18 from "../schema/main/57_recovery_records.replication";
 import tables19 from "../schema/main/58_calendar_event_records.replication";
-import tables20 from "../schema/main/59_operation_recovery.replication";
-import tables21 from "../schema/main/60_plugin.replication";
-import tables22 from "../schema/main/93_plugin_events.replication";
+import tables20 from "../schema/main/60_plugin.replication";
+import tables21 from "../schema/main/93_plugin_events.replication";
 
 export const mainReplicationSources = [
   { source: "main/00_meta.sql", tables: tables0 },
@@ -45,7 +44,6 @@ export const mainReplicationSources = [
   { source: "main/55_content_intents.sql", tables: tables17 },
   { source: "main/57_recovery_records.sql", tables: tables18 },
   { source: "main/58_calendar_event_records.sql", tables: tables19 },
-  { source: "main/59_operation_recovery.sql", tables: tables20 },
-  { source: "main/60_plugin.sql", tables: tables21 },
-  { source: "main/93_plugin_events.sql", tables: tables22 },
+  { source: "main/60_plugin.sql", tables: tables20 },
+  { source: "main/93_plugin_events.sql", tables: tables21 },
 ] as const satisfies readonly MainReplicationSource[];

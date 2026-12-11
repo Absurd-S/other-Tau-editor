@@ -335,46 +335,15 @@ export function getContentDetail(contentId: number) {
   return trackedInvoke<ContentDetailResponse>("get_content_detail", { contentId });
 }
 
-export async function prepareOperationPage(
-  context: import("./content-write-context").ContentWriteContext,
-  options: { afterId?: string; limit?: number } = {}
-) {
+export async function settleOperationDailyCounts(
+  context: import("./content-write-context").ContentWriteContext
+): Promise<void> {
   assertContentWriteContext(context);
-  const page = await trackedInvoke<{
-    afterId: string;
-    hasMore: boolean;
-    prepared: number;
-    recovered: number;
-    issues: readonly { id: string; reason: string }[];
-  }>("prepare_operation_page", {
-    payload: {
-      expectedDatabaseName: context.database,
-      expectedGeneration: context.generation,
-      afterId: options.afterId ?? null,
-      limit: options.limit ?? 500,
-    },
+  await trackedInvoke<void>("settle_operation_daily_counts", {
+    expectedDatabaseName: context.database,
+    expectedGeneration: context.generation,
   });
   assertContentWriteContext(context);
-  return page;
-}
-
-export async function prepareOperationBackgroundPage(
-  context: import("./content-write-context").ContentWriteContext,
-  options: { afterId?: string; limit?: number } = {}
-) {
-  assertContentWriteContext(context);
-  const page = await trackedInvoke<
-    import("@tau/db-schema/operation-subject").OperationPreparationProgress
-  >("prepare_operation_background_page", {
-    payload: {
-      expectedDatabaseName: context.database,
-      expectedGeneration: context.generation,
-      afterId: options.afterId ?? null,
-      limit: options.limit ?? 128,
-    },
-  });
-  assertContentWriteContext(context);
-  return page;
 }
 
 export async function readContentPreparationPage(

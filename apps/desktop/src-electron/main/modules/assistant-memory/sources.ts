@@ -13,7 +13,8 @@ import { CHAT_SUMMARY_ANCHOR, type MemoryPart } from "./extraction";
 
 const CHUNK = 3600;
 const MIN_TIME = 0;
-const activityTarget = "CAST(json_extract(o.subject,'$.target') AS INTEGER)";
+const activityTarget =
+  "COALESCE(CAST(json_extract(o.subject,'$.target') AS INTEGER),o.operation_id)";
 const activityQuery = (filter = "") => `SELECT CAST(${activityTarget} AS TEXT) || ':' ||
       date(o.operation_time/1000,'unixepoch','localtime') AS id,
       MIN(o.operation_time) AS create_time,MAX(o.operation_time) AS update_time,
@@ -22,7 +23,7 @@ const activityQuery = (filter = "") => `SELECT CAST(${activityTarget} AS TEXT) |
       CAST((MAX(o.operation_time) - MIN(o.operation_time)) / 60000 AS INTEGER) AS active_minutes
     FROM operation o JOIN content_snapshots c ON c.id=${activityTarget} AND c.ref_count>0
     WHERE o.operation_content_type='content' AND o.operation_action='update'
-      AND json_extract(o.subject,'$.kind')='entity' AND json_extract(o.subject,'$.table')='contents'
+      AND (o.subject IS NULL OR (json_extract(o.subject,'$.kind')='entity' AND json_extract(o.subject,'$.table')='contents'))
       AND o.operation_time >= (CAST(strftime('%s','now') AS INTEGER)*1000-2592000000)
       ${filter}
     GROUP BY ${activityTarget},date(o.operation_time/1000,'unixepoch','localtime')`;

@@ -3,6 +3,10 @@ import {
   knowledgeInsightSqlReferences,
 } from "@tau/db-schema/schema/main/10_core.replication";
 import { chatSessionOwnerSqlReferences } from "@tau/db-schema/schema/main/20_content.replication";
+import {
+  flashcardQuestionColumns,
+  flashcardSourceReferences,
+} from "@tau/db-schema/schema/main/50_learning.replication";
 import { storedFieldModels } from "@tau/database/model";
 import { PLUGIN_REFERENCE_TABLES } from "@tau/db-schema/plugin-storage";
 import { mainReplicationSources } from "@tau/db-schema/src/main-replication-sources.generated";
@@ -38,6 +42,14 @@ export const auditDeclarations = {
     "chat-owner@1": { ownerDefinition: chatSessionOwnerSqlReferences[0] },
     "content-insights@1": { sqlReferences: contentInsightSqlReferences },
     "knowledge-insights@1": { sqlReferences: knowledgeInsightSqlReferences },
+    "flashcard-question@1": {
+      sqlReferences: [
+        {
+          column: flashcardQuestionColumns.indexOf("data"),
+          definitions: flashcardSourceReferences,
+        },
+      ],
+    },
   },
   dataTableModels: Object.fromEntries(
     storedFieldModels.map(model => [

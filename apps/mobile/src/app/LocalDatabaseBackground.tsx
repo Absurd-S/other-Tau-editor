@@ -77,39 +77,32 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
 
   useEffect(() => {
     if (!database || replacement.active) return;
-    let disposed = false,
-      migrationReported = false;
+    let disposed = false;
     let lastErrorName: string | undefined;
-    let worker: import("../services/operation-preparation").LocalOperationPreparation | undefined;
     let task: Promise<void> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const check = () => {
       if (disposed || document.visibilityState === "hidden")
-        throw new Error("DATABASE_REPLACED: 活动后台准备已暂停");
+        throw new Error("DATABASE_REPLACED: 活动日桶结算已暂停");
     };
     const run = () => {
       if (disposed || task || document.visibilityState === "hidden") return;
       clearTimeout(timer);
-      let delay = 1000;
+      const delay = 1000;
       task = (async () => {
         const context = await captureContentWriteContext(database);
         check();
-        const { LocalOperationPreparation } = await import("../services/operation-preparation");
+        const { settleOperationDailyCounts } = await import("../services/tauri");
         check();
-        worker ??= new LocalOperationPreparation();
-        const page = await worker.flush(context, check);
+        await settleOperationDailyCounts(context);
         check();
         lastErrorName = undefined;
-        if (page.phase === "migration-required" && !migrationReported)
-          console.warn("[database-preparation] 旧活动等待显式日志迁移");
-        migrationReported = page.phase === "migration-required";
-        if (page.hasMore) delay = 0;
       })()
         .catch(error => {
           const errorName = error instanceof Error ? error.name : "Error";
           if (!disposed && document.visibilityState !== "hidden" && lastErrorName !== errorName) {
             lastErrorName = errorName;
-            console.warn("[database-preparation] 活动准备中断，原记录与游标保留", {
+            console.warn("[database] 活动日桶结算失败，明细保留", {
               errorName,
             });
           }
@@ -125,7 +118,6 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
       disposed = true;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", run);
-      worker?.stop();
     };
   }, [database, replacement.active, replacement.version]);
   return null;

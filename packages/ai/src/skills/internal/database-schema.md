@@ -786,24 +786,41 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `operation`
 
-| 字段                     | SQLite 定义                         |
-| ------------------------ | ----------------------------------- |
-| `id`                     | `INTEGER PRIMARY KEY AUTOINCREMENT` |
-| `operation_time`         | `INTEGER NOT NULL`                  |
-| `operation_id`           | `INTEGER`                           |
-| `operation_content_type` | `TEXT`                              |
-| `operation_action`       | `TEXT`                              |
-| `subject`                | `TEXT`                              |
+| 字段                     | SQLite 定义                                            |
+| ------------------------ | ------------------------------------------------------ |
+| `id`                     | `INTEGER PRIMARY KEY AUTOINCREMENT`                    |
+| `operation_time`         | `INTEGER NOT NULL`                                     |
+| `operation_id`           | `INTEGER`                                              |
+| `operation_content_type` | `TEXT`                                                 |
+| `operation_action`       | `TEXT`                                                 |
+| `subject`                | `TEXT`                                                 |
+| `daily_bucket_id`        | `INTEGER REFERENCES operation_daily_local_buckets(id)` |
 
-### `operation_daily_counts`
+### `operation_daily_actor_counts`
 
-| 字段        | SQLite 定义                 |
-| ----------- | --------------------------- |
-| `date`      | `TEXT PRIMARY KEY NOT NULL` |
-| `count`     | `INTEGER NOT NULL`          |
-| `start_ms`  | `INTEGER`                   |
-| `end_ms`    | `INTEGER`                   |
-| `time_zone` | `TEXT`                      |
+跨设备年度热力图按日期和设备写入 actor 分桶；读取按日期汇总 count。
+
+| 字段          | SQLite 定义                          |
+| ------------- | ------------------------------------ |
+| `date`        | `TEXT NOT NULL`                      |
+| `actor_id`    | `TEXT NOT NULL`                      |
+| `count`       | `INTEGER NOT NULL CHECK(count >= 0)` |
+| `update_time` | `INTEGER NOT NULL`                   |
+
+复合主键 `(date, actor_id)`，`WITHOUT ROWID`。
+
+### `operation_daily_local_buckets`
+
+本机明细归属与待结算标记；短整数引用避免在每条明细重复日期和 actor 字符串，统计事实只保存在同步日桶中。
+
+| 字段       | SQLite 定义                                          |
+| ---------- | ---------------------------------------------------- |
+| `id`       | `INTEGER PRIMARY KEY AUTOINCREMENT`                  |
+| `date`     | `TEXT NOT NULL`                                      |
+| `actor_id` | `TEXT NOT NULL`                                      |
+| `pending`  | `INTEGER NOT NULL DEFAULT 1 CHECK(pending IN (0,1))` |
+
+唯一键 `(date, actor_id)`。
 
 ### `statistic`
 
@@ -2261,14 +2278,6 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | ------------------- | -------------------------------------------------------------------- |
 | `calendar_event_id` | `INTEGER PRIMARY KEY NOT NULL`                                       |
 | `kind`              | `TEXT NOT NULL CHECK(kind IN ('manual','todo','pomodoro','legacy'))` |
-
-### `operation_recovery`
-
-| 字段             | SQLite 定义                                                                    |
-| ---------------- | ------------------------------------------------------------------------------ |
-| `record_id`      | `TEXT PRIMARY KEY NOT NULL REFERENCES recovery_records(id) ON DELETE RESTRICT` |
-| `operation_time` | `INTEGER`                                                                      |
-| `subject`        | `TEXT NOT NULL`                                                                |
 
 ### `plugin_event_log`
 

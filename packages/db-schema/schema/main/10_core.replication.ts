@@ -454,34 +454,11 @@ export default {
   diary_tag_settings: { policy: {} },
   home_panel_layout: { policy: {} },
   workspace_preferences: { policy: workspacePreferenceReplicationPolicy },
-  operation: {
-    storage: "operations",
-    policy: {
-      appendOnly: true,
-      rowSnapshot: "immutable-physical@1",
-      codecs: { subject: "operation-subject@2" },
-      jsonReferences: {
-        subject: [
-          {
-            path: ["target"],
-            targetTable: "contents",
-            required: false,
-            discriminator: "table",
-            targetCatalog: "single-key-facts",
-          },
-        ],
-      },
-      triggerRoles: {
-        trg_operation_subject: "fact",
-        trg_operation_daily_insert: "projection",
-        trg_operation_daily_update: "projection",
-        trg_operation_daily_delete: "projection",
-      },
-    },
+  operation: { policy: { scope: "local" } },
+  operation_daily_actor_counts: {
+    policy: { identity: "natural", atomicGroups: [["count", "update_time"]] },
   },
-  operation_daily_counts: {
-    policy: { scope: "projection" },
-  },
+  operation_daily_local_buckets: { policy: { scope: "local" } },
   statistic: { policy: statisticReplicationPolicy },
   video_note_item: {
     policy: {

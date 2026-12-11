@@ -44,7 +44,8 @@ import {
   setDesktopReplicaControl,
 } from "./database-replication/control";
 import { DesktopReplicaHost } from "./database-replication/host";
-import { OperationPreparationService } from "./database-replication/operation-preparation-service";
+import { OperationCountsService } from "./operation-counts-service";
+import { settleOperationDailyCounts } from "@tau/database-replication/main/operation-counts";
 import { restoreDesktopReplicaRegistration } from "./database-replication/registration";
 import { desktopReplicaRegistrations } from "./database-replication/registration-storage";
 import { ReplicaResourceFiles } from "./database-replication/resource-files";
@@ -320,7 +321,7 @@ class DatabaseModule implements Module {
   private readonly syncReconnectTasks = new Map<string, Promise<void>>();
   private readyDatabaseTasks: Map<string, Promise<Database.Database>> = new Map();
   private databaseWriteCallbacks: Array<(dbName: string, eventName: string) => void> = [];
-  private readonly operationPreparation = new OperationPreparationService(() => this.databases);
+  private readonly operationCounts = new OperationCountsService(() => this.databases);
   private readonly replicaHost = new DesktopReplicaHost(notice => {
     broadcastDatabaseChange("database:replica-committed", notice.databaseName, { ...notice });
     const database = this.databases.get(notice.databaseName);
@@ -907,6 +908,7 @@ class DatabaseModule implements Module {
 
   private maintainDatabase(database: Database.Database, name: string, physical: Database.Database) {
     const maintenanceStartAt = Date.now();
+    settleOperationDailyCounts(database, { prune: true });
     TodoGroupTable.ensureSystemGroups(database);
     DiaryTable.ensureDefaultTagSettings(database);
     TodoCalendarSyncTable.ensureTodoCalendars(database);
@@ -952,7 +954,10 @@ class DatabaseModule implements Module {
     const pageCount = Number(database.pragma("page_count", { simple: true }));
     const freelistCount = Number(database.pragma("freelist_count", { simple: true }));
     const pageSize = Number(database.pragma("page_size", { simple: true }));
-    if (shouldVacuumDatabase({ pageCount, freelistCount, pageSize })) {
+    if (
+      !mainReplicaMaterial(physical) &&
+      shouldVacuumDatabase({ pageCount, freelistCount, pageSize })
+    ) {
       try {
         const vacuumStartAt = Date.now();
         physical.exec("VACUUM");
@@ -1182,6 +1187,7 @@ class DatabaseModule implements Module {
       }
       withLocalHistoryStore(store => captureLibraryHistory(db, store, undefined, replace), name);
       if (!this.forceCheckpoint(name)) throw new Error("数据库仍在使用，不能安全关闭和同步");
+      settleOperationDailyCounts(db);
       this.notifyDatabaseClosing(name);
       closeImportTables(db);
       await this.replicaHost.close(name);
@@ -1211,7 +1217,7 @@ class DatabaseModule implements Module {
     ipcMain.handle("database-replica:status", (_event, name: string) =>
       this.replicaHost.status(name)
     );
-    this.operationPreparation.start();
+    this.operationCounts.start();
     // 无来源上下文（联动调用链）的全广播出口，须早于任何命令调用装配
     setCommandBroadcastSink((channel, args) => {
       for (const window of BrowserWindow.getAllWindows()) {

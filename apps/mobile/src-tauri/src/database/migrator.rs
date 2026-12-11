@@ -527,28 +527,14 @@ fn prepare_main_schema(
         }
         tx.execute_batch("DROP TRIGGER IF EXISTS trg_operation_subject")
             .map_err(|e| e.to_string())?;
-        let operation_count_columns = tx
-            .prepare("PRAGMA table_info(operation_daily_counts)")
-            .map_err(|e| e.to_string())?
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|e| e.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
-        if !operation_count_columns.is_empty() {
-            for (name, kind) in [
-                ("start_ms", "INTEGER"),
-                ("end_ms", "INTEGER"),
-                ("time_zone", "TEXT"),
-            ] {
-                if !operation_count_columns.iter().any(|column| column == name) {
-                    tx.execute_batch(&format!(
-                        "ALTER TABLE operation_daily_counts ADD COLUMN {name} {kind}"
-                    ))
-                    .map_err(|e| e.to_string())?;
-                }
-            }
+        if !operation_columns.is_empty()
+            && !operation_columns
+                .iter()
+                .any(|column| column == "daily_bucket_id")
+        {
+            tx.execute_batch("ALTER TABLE operation ADD COLUMN daily_bucket_id INTEGER REFERENCES operation_daily_local_buckets(id)").map_err(|e|e.to_string())?;
         }
-        tx.execute_batch("DROP INDEX IF EXISTS idx_operation_time;DROP TRIGGER IF EXISTS trg_operation_daily_insert;DROP TRIGGER IF EXISTS trg_operation_daily_update;DROP TRIGGER IF EXISTS trg_operation_daily_delete;").map_err(|e|e.to_string())?;
+        tx.execute_batch("DROP INDEX IF EXISTS idx_operation_time;DROP TRIGGER IF EXISTS trg_operation_daily_insert;DROP TRIGGER IF EXISTS trg_operation_daily_update;DROP TRIGGER IF EXISTS trg_operation_daily_delete;DROP TABLE IF EXISTS operation_daily_counts;DROP TABLE IF EXISTS operation_recovery;DROP INDEX IF EXISTS idx_operation_subject_pending;").map_err(|e|e.to_string())?;
         let recurrence_columns = tx
             .prepare("PRAGMA table_info(todo_recurrence_history)")
             .map_err(|e| e.to_string())?
@@ -923,6 +909,10 @@ fn prepare_main_schema(
             MAIN_SCHEMA_SQL
         })
         .map_err(|e| format!("DB_SCHEMA_MIGRATION_FAILED: Failed to apply main schema: {e}"))?;
+        tx.execute_batch(include_str!(
+            "../../../../../packages/db-schema/src/operation-counts/initialize.sql"
+        ))
+        .map_err(|e| e.to_string())?;
         if assistant_upgrade {
             tx.execute_batch(include_str!(
                 "../../../../../packages/db-schema/src/task-assistant/upgrade.sql"

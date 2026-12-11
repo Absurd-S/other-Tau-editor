@@ -1,6 +1,5 @@
 import { taskRecurrenceProjection } from "./task-recurrence-projection";
 import { tableReplicaProjection } from "./table-projection";
-import { operationCountProjection } from "./operation-count-projection";
 import { whiteboardReplicaProjection } from "./whiteboard-projection";
 import {
   mainReplicaStorageTypes,
@@ -63,7 +62,6 @@ export function mainReplicaStoreOptions(
     flashcards: flashcardReplicaProjection,
     "calendar-records": calendarRecordProjection,
     "chat-sessions": chatSessionReplicaProjection,
-    operations: operationCountProjection,
     tables: tableReplicaProjection,
     "task-recurrence": (database, profile) =>
       taskRecurrenceProjection(database, profile, ports.taskDay),

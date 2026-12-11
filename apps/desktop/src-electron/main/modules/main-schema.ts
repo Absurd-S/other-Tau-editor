@@ -1,3 +1,4 @@
+import OPERATION_COUNTS_INITIALIZE_SQL from "@tau/db-schema/src/operation-counts/initialize.sql?raw";
 import REPLICA_SCHEMA_SQL from "@tau/db-schema/schema/main-replica.sql?raw";
 import MAIN_SCHEMA_VERSION from "@tau/db-schema/schema/main-version.json";
 import MAIN_SCHEMA_SQL from "@tau/db-schema/schema/main.sql?raw";
@@ -286,17 +287,20 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
       const operationColumns = db.pragma("table_info(operation)") as { name: string }[];
       if (operationColumns.length && !operationColumns.some(column => column.name === "subject"))
         db.exec("ALTER TABLE operation ADD COLUMN subject TEXT");
-      const operationCountColumns = db.pragma("table_info(operation_daily_counts)") as {
-        name: string;
-      }[];
-      if (operationCountColumns.length)
-        for (const [name, type] of [
-          ["start_ms", "INTEGER"],
-          ["end_ms", "INTEGER"],
-          ["time_zone", "TEXT"],
-        ])
-          if (!operationCountColumns.some(column => column.name === name))
-            db.exec(`ALTER TABLE operation_daily_counts ADD COLUMN ${name} ${type}`);
+      if (
+        operationColumns.length &&
+        !operationColumns.some(column => column.name === "daily_bucket_id")
+      )
+        db.exec(
+          "ALTER TABLE operation ADD COLUMN daily_bucket_id INTEGER REFERENCES operation_daily_local_buckets(id)"
+        );
+      db.exec(`DROP TRIGGER IF EXISTS trg_operation_subject;
+        DROP TRIGGER IF EXISTS trg_operation_daily_insert;
+        DROP TRIGGER IF EXISTS trg_operation_daily_update;
+        DROP TRIGGER IF EXISTS trg_operation_daily_delete;
+        DROP TABLE IF EXISTS operation_daily_counts;
+        DROP TABLE IF EXISTS operation_recovery;
+        DROP INDEX IF EXISTS idx_operation_subject_pending;`);
       db.exec("DROP INDEX IF EXISTS idx_operation_time");
       const pomodoroColumns = db.pragma("table_info(pomodoro_sessions)") as { name: string }[];
       if (
@@ -562,6 +566,7 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
       }
       db.exec("DROP VIEW IF EXISTS document_task_invalid_parts");
       db.exec(replicaGeneration === undefined ? MAIN_SCHEMA_SQL : REPLICA_SCHEMA_SQL);
+      db.exec(OPERATION_COUNTS_INITIALIZE_SQL);
       if (assistantUpgradeNeeded) db.exec(assistantUpgrade);
       bootstrapCalendarRecords(db, calendarRecordsBootstrap);
       db.exec(`UPDATE content_documents SET state_established=1 WHERE state_established=0

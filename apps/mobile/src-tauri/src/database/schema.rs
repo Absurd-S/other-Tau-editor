@@ -42,6 +42,7 @@ pub(super) fn ensure_main_file(root: &std::path::Path, name: &str) -> Result<Con
     }
     migrator::ensure_main_schema(&conn)?;
     migrator::finish_main_schema_data_migrations(&conn)?;
+    super::operation_counts::maintain(&conn, chrono::Utc::now().timestamp_millis(), true)?;
     super::replica_metadata_pack::compact_if_eligible(&conn)?;
     Ok(conn)
 }

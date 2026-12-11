@@ -288,7 +288,7 @@ PDF三表已销项。pdfs的托管资源读写、索引／缩略图就绪、双�
 | [operation](/packages/db-schema/schema/main/10_core.replication.ts#L191)                          | 已闭环：不可变主体、出生引用、实际生产者及旧分页准备           |
 | [operation_daily_counts](/packages/db-schema/schema/main/10_core.replication.ts#L215)             | 已闭环：共享存储装配、原时间区间失效与两端重算                 |
 | [statistic](/packages/db-schema/schema/main/10_core.replication.ts#L218)                          | 已闭环：日期／类型逻辑槽、完整历史快照及稳定读取               |
-| [operation_recovery](/packages/db-schema/schema/main/59_operation_recovery.replication.ts#L4)     | 已闭环：共同原件格式／分片、来源角色约束及双端准备／确认       |
+| [operation_recovery](/docs/architecture/database-replication.md#主库事实与恢复材料)               | 已闭环：共同原件格式／分片、来源角色约束及双端准备／确认       |
 | [workspace_preferences](/packages/db-schema/schema/main/10_core.replication.ts#L189)              | 已闭环：共同白名单语义及本机执行配置隔离                       |
 
 ### 3 · 白板、表格、项目与动态拥有者

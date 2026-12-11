@@ -126,8 +126,13 @@ it("真实数据库 IPC 按会话库执行，checkpoint 被占用时拒绝关闭
     expect(a.prepare("SELECT COUNT(*) AS n FROM contents").get()).toEqual({ n: 1 });
     expect(b.prepare("SELECT COUNT(*) AS n FROM contents").get()).toEqual({ n: 0 });
     await vi.waitFor(() => {
-      const subject = a.prepare("SELECT subject FROM operation WHERE id=?").pluck().get(legacy);
-      expect(typeof subject === "string" ? JSON.parse(subject).kind : null).toBe("legacy");
+      expect(a.prepare("SELECT COUNT(*) FROM operation WHERE id=?").pluck().get(legacy)).toBe(0);
+      expect(
+        a
+          .prepare("SELECT SUM(count) FROM operation_daily_actor_counts WHERE date='1970-01-01'")
+          .pluck()
+          .get()
+      ).toBe(1);
     });
     a.pragma("wal_checkpoint(TRUNCATE)");
     reader = new Database(join(paths.root, "a.db"));

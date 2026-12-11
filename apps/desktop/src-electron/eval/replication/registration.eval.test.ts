@@ -2690,6 +2690,11 @@ it.each(["普通事实", "独占正文"])(
         oldOutbox = database.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all();
       expect(oldEvents.length).toBeGreaterThan(0);
       expect(oldOutbox.length).toBeGreaterThan(0);
+      const snapshotOperations = database
+        .prepare(
+          "SELECT operation_time,operation_id,operation_content_type,operation_action,subject FROM operation ORDER BY operation_time,id"
+        )
+        .all();
       await database.backup(backup);
       local.prepare("UPDATE home_panel_layout SET hidden=0 WHERE panel_id='original'").run();
       if (privateContentId !== undefined)
@@ -2700,11 +2705,6 @@ it.each(["普通事实", "独占正文"])(
         .pluck()
         .get(requested.actor) as string;
       const published = database.prepare("SELECT id,payload FROM replica_events ORDER BY id").all();
-      const publishedOperations = database
-        .prepare(
-          "SELECT operation_time,operation_id,operation_content_type,operation_action,subject FROM operation ORDER BY operation_time,id"
-        )
-        .all();
       await originalHost.close("source.db");
       restored = new Database(backup);
       puts.length = 0;
@@ -2794,12 +2794,7 @@ it.each(["普通事实", "独占正文"])(
             "SELECT operation_time,operation_id,operation_content_type,operation_action,subject FROM operation ORDER BY operation_time,id"
           )
           .all() as { subject: string }[];
-        expect(operations.map(row => ({ ...row, subject: JSON.parse(row.subject) }))).toEqual(
-          (publishedOperations as { subject: string }[]).map(row => ({
-            ...row,
-            subject: JSON.parse(row.subject),
-          }))
-        );
+        expect(operations).toEqual(snapshotOperations);
       }
       expect(
         Number(

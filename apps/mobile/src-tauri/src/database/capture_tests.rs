@@ -57,6 +57,51 @@ fn count(db: &Connection) -> i64 {
 }
 
 #[test]
+fn daily_actor_settlement_is_captured_and_replay_has_only_the_declared_effects() {
+    let mut source = database();
+    let target = database();
+    let mut scope = configuration();
+    scope.tables = vec!["operation_daily_actor_counts".into()];
+    configure(&mut source, &scope).unwrap();
+    let tx = transaction(&source).unwrap();
+    tx.execute_batch("INSERT INTO operation(operation_time,operation_id,operation_content_type) VALUES(1796986800000,1,'card'),(1796986800001,1,'card'),(1796986800002,2,'card')").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(count(&source), 0);
+    super::super::operation_counts::maintain(&source, 1796986800010, false).unwrap();
+    let bytes = batch(&source, 1);
+    let mut observed = rusqlite::session::Session::new(&target).unwrap();
+    observed
+        .attach(Some("operation_daily_actor_counts"))
+        .unwrap();
+    target.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let applied = super::super::replica_native::apply(&target, &bytes).unwrap();
+    assert_eq!(applied.status, rusqlite::ffi::SQLITE_OK);
+    let mut effects = Vec::new();
+    observed.changeset_strm(&mut effects).unwrap();
+    assert!(super::super::replica_native::same_effects(&bytes, &effects).unwrap());
+    target.execute_batch("COMMIT").unwrap();
+    assert_eq!(
+        target
+            .query_row(
+                "SELECT actor_id,count FROM operation_daily_actor_counts",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            )
+            .unwrap(),
+        ("native".into(), 2)
+    );
+    assert_eq!(
+        target
+            .query_row("SELECT count(*) FROM operation", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    super::super::operation_counts::maintain(&source, 1796986800020, false).unwrap();
+    assert_eq!(count(&source), 1);
+}
+
+#[test]
 fn transaction_and_fragment_journal_commit_atomically_and_replay_original_types() {
     let mut source = database();
     let target = database();
@@ -979,6 +1024,14 @@ fn native_capture_ports() {
                 tx.execute_batch(input["sql"].as_str().ok_or("fixture SQL missing")?)
                     .map_err(|e| e.to_string())?;
                 tx.commit().map_err(|e| e.to_string())?;
+                Ok(json!(true))
+            }
+            "settleOperationCounts" => {
+                super::super::operation_counts::maintain(
+                    &db,
+                    input["now"].as_i64().ok_or("maintenance time missing")?,
+                    true,
+                )?;
                 Ok(json!(true))
             }
             "unmanaged" => {

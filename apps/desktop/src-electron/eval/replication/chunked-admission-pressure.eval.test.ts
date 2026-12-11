@@ -6,21 +6,17 @@ import { join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { canonicalJson, readReplicaPublicationFrame } from "@tau/db-schema/replication";
-import {
-  operationRecoveryReplica,
-  closeOperationRecoveryReplicas,
-} from "./operation-recovery-fixture";
-import { prepareLegacyOperations } from "../../main/modules/database-replication/operation-preparation";
+import { recoveryReplica, closeRecoveryReplicas } from "./recovery-admission-fixture";
+import { captureRawHistory, recoveryInputTables } from "./recovery-admission-fixture";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import {
   startLocalReplicaRelay,
   LoopbackReplicaProvider,
 } from "../../main/modules/database-replication/local-relay";
-import OperationTable from "../../main/modules/tables/operation";
 import type { ReplicaStore } from "@tau/database-replication/store";
 
-afterEach(closeOperationRecoveryReplicas);
+afterEach(closeRecoveryReplicas);
 type Row = Record<string, null | number | bigint | string | Buffer>;
 function insert(db: Database.Database, table: string, row: Row) {
   const names = Object.keys(row);
@@ -51,8 +47,8 @@ function copyPacket(
   if (phase === "finish")
     insert(
       target,
-      "operation_recovery",
-      source.prepare("SELECT * FROM operation_recovery WHERE record_id=?").get(id) as Row
+      "recovery_links",
+      source.prepare("SELECT * FROM recovery_links WHERE record_id=?").get(id) as Row
     );
 }
 function publishedManifest(store: ReplicaStore, id: string) {
@@ -74,9 +70,7 @@ it.runIf(process.env.TAU_CHUNKED_ADMISSION_STRESS === "1")(
     mkdirSync(directory, { recursive: true });
     const artifact = new Database(join(directory, "artifacts.db"));
     artifact.exec(MAIN_SQL);
-    artifact.exec(
-      "DROP TRIGGER trg_operation_subject;INSERT INTO schema_meta(key,value,updated_at)VALUES('operation_subject_source','admission-origin',1)"
-    );
+    artifact.exec(recoveryInputTables);
     const expected: { slot: number; id: string; kind: string; payloadHash: string }[] = [];
     for (let slot = 0; slot < 32; slot++) {
       const at = new Date(2026, 1, 1 + (slot % 4), 12).getTime(),
@@ -84,13 +78,13 @@ it.runIf(process.env.TAU_CHUNKED_ADMISSION_STRESS === "1")(
       if (slot % 2)
         artifact
           .prepare(
-            "INSERT INTO operation(id,operation_time,operation_id,operation_content_type,operation_action)VALUES(?,?,?,'custom_subject',CAST(? AS TEXT))"
+            "INSERT INTO raw_history(id,at,target,type,action)VALUES(?,?,?,'custom_subject',CAST(? AS TEXT))"
           )
           .run(slot + 1, at, slot + 100, bytes);
       else
         artifact
           .prepare(
-            "INSERT INTO operation(id,operation_time,operation_id,operation_content_type,operation_action)VALUES(?,?,?,CAST(? AS TEXT),'update')"
+            "INSERT INTO raw_history(id,at,target,type,action)VALUES(?,?,?,CAST(? AS TEXT),'update')"
           )
           .run(slot + 1, at, slot + 100, bytes);
       expected.push({
@@ -100,20 +94,20 @@ it.runIf(process.env.TAU_CHUNKED_ADMISSION_STRESS === "1")(
         payloadHash: createHash("sha256").update(bytes).digest("hex"),
       });
     }
-    expect(prepareLegacyOperations(artifact)).toMatchObject({ prepared: 0, recovered: 32 });
+    expect(captureRawHistory(artifact)).toMatchObject({ captured: 32 });
     for (const row of artifact.prepare("SELECT id,component_id FROM recovery_records").all() as {
       id: string;
       component_id: string;
     }[])
-      expected[Number(row.component_id.slice("operation:".length)) - 1].id = row.id;
+      expected[Number(row.component_id.slice("record:".length)) - 1].id = row.id;
     const leftFile = join(directory, "left.db"),
       rightFile = join(directory, "right.db"),
       thirdFile = join(directory, "third.db");
-    let left = await operationRecoveryReplica("a", undefined, undefined, leftFile);
+    let left = await recoveryReplica("a", undefined, undefined, leftFile);
     const checkpoint = left.store.checkpoint();
-    let right = await operationRecoveryReplica("b", checkpoint, undefined, rightFile),
-      third = await operationRecoveryReplica("c", checkpoint, undefined, thirdFile);
-    const oracle = await operationRecoveryReplica(
+    let right = await recoveryReplica("b", checkpoint, undefined, rightFile),
+      third = await recoveryReplica("c", checkpoint, undefined, thirdFile);
+    const oracle = await recoveryReplica(
       "oracle",
       checkpoint,
       undefined,
@@ -132,7 +126,7 @@ it.runIf(process.env.TAU_CHUNKED_ADMISSION_STRESS === "1")(
           const archive = new RecoveryRowStore(
             third.store.driver.db,
             "read",
-            new Set(["operation"])
+            new Set(["raw_history"])
           );
           for (const row of third.store.driver.db
             .prepare("SELECT id FROM recovery_records")
@@ -163,8 +157,8 @@ it.runIf(process.env.TAU_CHUNKED_ADMISSION_STRESS === "1")(
       }
       left.store.close();
       right.store.close();
-      left = await operationRecoveryReplica("a", undefined, undefined, leftFile);
-      right = await operationRecoveryReplica("b", undefined, undefined, rightFile);
+      left = await recoveryReplica("a", undefined, undefined, leftFile);
+      right = await recoveryReplica("b", undefined, undefined, rightFile);
       reopens += 2;
       for (const record of expected) {
         for (const peer of assigned(record.slot))
@@ -314,7 +308,7 @@ it.runIf(process.env.TAU_CHUNKED_ADMISSION_STRESS === "1")(
         if (offset % 42 === 0) {
           stopObserve();
           third.store.close();
-          third = await operationRecoveryReplica("c", undefined, undefined, thirdFile);
+          third = await recoveryReplica("c", undefined, undefined, thirdFile);
           stopObserve = observe();
           reopens++;
         }
@@ -362,18 +356,15 @@ it.runIf(process.env.TAU_CHUNKED_ADMISSION_STRESS === "1")(
             peer.store.outcomes().filter(outcome => outcome.status === "conflict")
           ).toHaveLength(24);
           expect(
-            peer.store.driver.db.prepare("SELECT count(*) FROM operation_recovery").pluck().get()
+            peer.store.driver.db.prepare("SELECT count(*) FROM recovery_links").pluck().get()
           ).toBe(32n);
           expect(
             peer.store.driver.db.prepare("SELECT count(*) FROM custom_subject").pluck().get()
           ).toBe(8n);
-          expect(OperationTable.getOperationDailyCounts(peer.store.driver.db, 2026)).toEqual(
-            [4, 3, 2, 1].map(day => ({ time: `2026-02-0${day}`, count: 8 }))
-          );
           const archive = new RecoveryRowStore(
             peer.store.driver.db,
             "read",
-            new Set(["operation"])
+            new Set(["raw_history"])
           );
           for (const record of expected) {
             const read = archive.read(record.id),

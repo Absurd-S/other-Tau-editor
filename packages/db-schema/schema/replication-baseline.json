@@ -1,9 +1,9 @@
 {
   "protocolEpoch": 1,
-  "schemaRevision": 53,
+  "schemaRevision": 56,
   "profile": {
     "version": 1,
-    "hash": "a1fc279a3089cbf18bcfb97c0425cde413215eaf9075c6381f0f0f2ad5fee2d1",
+    "hash": "b5584d03c218946ab6cd695bcdae10f092171726633acdb0078545fc633cb0d2",
     "tables": [
       {
         "name": "articles",
@@ -244,6 +244,10 @@
         ],
         "foreignKeys": [],
         "indexes": [
+          {
+            "name": "idx_audio_note_entries_content",
+            "sql": "CREATE INDEX idx_audio_note_entries_content ON audio_note_entries(content_id)"
+          },
           {
             "name": "idx_audio_note_entries_source",
             "sql": "CREATE INDEX idx_audio_note_entries_source ON audio_note_entries(source_id)"
@@ -4154,6 +4158,493 @@
         "columnDefaults": {}
       },
       {
+        "name": "ebook_annotations",
+        "sql": "CREATE TABLE ebook_annotations (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        create_time INTEGER NOT NULL,\n        update_time INTEGER NOT NULL,\n        book_id INTEGER NOT NULL,\n        cfi TEXT NOT NULL,\n        spine_index INTEGER NOT NULL DEFAULT 0,\n        chapter_title TEXT NOT NULL DEFAULT '',\n        progress REAL NOT NULL DEFAULT 0,\n        quote_text TEXT NOT NULL DEFAULT '',\n        quote_context TEXT NOT NULL DEFAULT '{}',\n        color TEXT NOT NULL DEFAULT 'yellow',\n        style TEXT NOT NULL DEFAULT 'highlight',\n        notes TEXT NOT NULL DEFAULT '[]'\n      )",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 1,
+            "defaultValue": null
+          },
+          {
+            "name": "create_time",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "update_time",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "book_id",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          { "name": "cfi", "type": "TEXT", "notNull": true, "primaryKey": 0, "defaultValue": null },
+          {
+            "name": "spine_index",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "0"
+          },
+          {
+            "name": "chapter_title",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "''"
+          },
+          {
+            "name": "progress",
+            "type": "REAL",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "0"
+          },
+          {
+            "name": "quote_text",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "''"
+          },
+          {
+            "name": "quote_context",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "'{}'"
+          },
+          {
+            "name": "color",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "'yellow'"
+          },
+          {
+            "name": "style",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "'highlight'"
+          },
+          {
+            "name": "notes",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "'[]'"
+          }
+        ],
+        "foreignKeys": [],
+        "indexes": [
+          {
+            "name": "idx_ebook_annotations_book_id",
+            "sql": "CREATE INDEX idx_ebook_annotations_book_id ON ebook_annotations(book_id, spine_index)"
+          }
+        ],
+        "triggers": [],
+        "identity": "allocated",
+        "allocator": "ebook_annotations",
+        "primaryKey": ["id"],
+        "keyFields": [],
+        "fields": [
+          {
+            "id": "$ref:[\"book_id\"]",
+            "columns": ["book_id"],
+            "reference": { "table": "ebooks", "columns": ["id"], "retains": true }
+          },
+          { "id": "cfi", "columns": ["cfi"] },
+          { "id": "chapter_title", "columns": ["chapter_title"] },
+          { "id": "color", "columns": ["color"] },
+          { "id": "create_time", "columns": ["create_time"] },
+          {
+            "id": "notes",
+            "columns": ["notes"],
+            "codec": "inline-notes@1",
+            "codecReferences": [
+              { "targetTable": "entity_identities", "required": false },
+              { "targetTable": "resource_blobs", "required": true }
+            ]
+          },
+          { "id": "progress", "columns": ["progress"] },
+          { "id": "quote_context", "columns": ["quote_context"] },
+          { "id": "quote_text", "columns": ["quote_text"] },
+          { "id": "spine_index", "columns": ["spine_index"] },
+          { "id": "style", "columns": ["style"] },
+          { "id": "update_time", "columns": ["update_time"] }
+        ],
+        "groups": [
+          [
+            "$ref:[\"book_id\"]",
+            "cfi",
+            "chapter_title",
+            "progress",
+            "quote_context",
+            "quote_text",
+            "spine_index"
+          ],
+          ["color"],
+          ["create_time"],
+          ["notes"],
+          ["style"],
+          ["update_time"]
+        ],
+        "triggerRoles": {},
+        "columnScopes": {},
+        "columnDefaults": {}
+      },
+      {
+        "name": "ebook_bookmarks",
+        "sql": "CREATE TABLE ebook_bookmarks (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        create_time INTEGER NOT NULL,\n        update_time INTEGER NOT NULL,\n        book_id INTEGER NOT NULL,\n        cfi TEXT NOT NULL,\n        spine_index INTEGER NOT NULL DEFAULT 0,\n        chapter_title TEXT NOT NULL DEFAULT '',\n        excerpt TEXT NOT NULL DEFAULT '',\n        progress REAL NOT NULL DEFAULT 0\n      )",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 1,
+            "defaultValue": null
+          },
+          {
+            "name": "create_time",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "update_time",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "book_id",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          { "name": "cfi", "type": "TEXT", "notNull": true, "primaryKey": 0, "defaultValue": null },
+          {
+            "name": "spine_index",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "0"
+          },
+          {
+            "name": "chapter_title",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "''"
+          },
+          {
+            "name": "excerpt",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "''"
+          },
+          {
+            "name": "progress",
+            "type": "REAL",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "0"
+          }
+        ],
+        "foreignKeys": [],
+        "indexes": [
+          {
+            "name": "idx_ebook_bookmarks_book_id",
+            "sql": "CREATE INDEX idx_ebook_bookmarks_book_id ON ebook_bookmarks(book_id)"
+          }
+        ],
+        "triggers": [],
+        "identity": "allocated",
+        "allocator": "ebook_bookmarks",
+        "primaryKey": ["id"],
+        "keyFields": [],
+        "fields": [
+          {
+            "id": "$ref:[\"book_id\"]",
+            "columns": ["book_id"],
+            "reference": { "table": "ebooks", "columns": ["id"], "retains": true }
+          },
+          { "id": "cfi", "columns": ["cfi"] },
+          { "id": "chapter_title", "columns": ["chapter_title"] },
+          { "id": "create_time", "columns": ["create_time"] },
+          { "id": "excerpt", "columns": ["excerpt"] },
+          { "id": "progress", "columns": ["progress"] },
+          { "id": "spine_index", "columns": ["spine_index"] },
+          { "id": "update_time", "columns": ["update_time"] }
+        ],
+        "groups": [
+          ["$ref:[\"book_id\"]", "cfi", "chapter_title", "excerpt", "progress", "spine_index"],
+          ["create_time"],
+          ["update_time"]
+        ],
+        "triggerRoles": {},
+        "columnScopes": {},
+        "columnDefaults": {}
+      },
+      {
+        "name": "ebooks",
+        "sql": "CREATE TABLE ebooks (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        format TEXT NOT NULL DEFAULT 'epub',\n        create_time INTEGER NOT NULL,\n        update_time INTEGER NOT NULL,\n        is_local INTEGER NOT NULL,\n        file_name TEXT NOT NULL,\n        file_path TEXT NOT NULL DEFAULT '',\n        remote_url TEXT NOT NULL DEFAULT '',\n        title TEXT,\n        author TEXT,\n        publisher TEXT,\n        pub_year INTEGER,\n        isbn TEXT,\n        language TEXT,\n        summary TEXT,\n        tags TEXT NOT NULL DEFAULT '[]',\n        reading_status TEXT NOT NULL DEFAULT 'unread' CHECK(reading_status IN ('unread','reading','done','archived')),\n        last_open_time INTEGER,\n        last_cfi TEXT,\n        last_chapter_title TEXT,\n        progress REAL NOT NULL DEFAULT 0,\n        chapter_count INTEGER,\n        cover_path TEXT,\n        content_hash TEXT,\n        parse_options TEXT\n      )",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 1,
+            "defaultValue": null
+          },
+          {
+            "name": "format",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "'epub'"
+          },
+          {
+            "name": "create_time",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "update_time",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "is_local",
+            "type": "INTEGER",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "file_name",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "file_path",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "''"
+          },
+          {
+            "name": "remote_url",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "''"
+          },
+          {
+            "name": "title",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "author",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "publisher",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "pub_year",
+            "type": "INTEGER",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "isbn",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "language",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "summary",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "tags",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "'[]'"
+          },
+          {
+            "name": "reading_status",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "'unread'"
+          },
+          {
+            "name": "last_open_time",
+            "type": "INTEGER",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "last_cfi",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "last_chapter_title",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "progress",
+            "type": "REAL",
+            "notNull": true,
+            "primaryKey": 0,
+            "defaultValue": "0"
+          },
+          {
+            "name": "chapter_count",
+            "type": "INTEGER",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "cover_path",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "content_hash",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
+            "name": "parse_options",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          }
+        ],
+        "foreignKeys": [],
+        "indexes": [
+          {
+            "name": "idx_ebooks_content_hash",
+            "sql": "CREATE INDEX idx_ebooks_content_hash ON ebooks(content_hash) WHERE content_hash IS NOT NULL"
+          }
+        ],
+        "triggers": [],
+        "identity": "allocated",
+        "allocator": "ebooks",
+        "primaryKey": ["id"],
+        "keyFields": [],
+        "fields": [
+          {
+            "id": "$codec:[\"file_path\",\"is_local\",\"remote_url\"]",
+            "columns": ["file_path", "is_local", "remote_url"],
+            "codec": "resource-source@2",
+            "codecReferences": [{ "targetTable": "resource_blobs", "required": true }]
+          },
+          { "id": "author", "columns": ["author"] },
+          { "id": "content_hash", "columns": ["content_hash"] },
+          { "id": "create_time", "columns": ["create_time"] },
+          { "id": "file_name", "columns": ["file_name"] },
+          { "id": "format", "columns": ["format"] },
+          { "id": "isbn", "columns": ["isbn"] },
+          { "id": "language", "columns": ["language"] },
+          { "id": "last_cfi", "columns": ["last_cfi"] },
+          { "id": "last_chapter_title", "columns": ["last_chapter_title"] },
+          { "id": "last_open_time", "columns": ["last_open_time"] },
+          { "id": "parse_options", "columns": ["parse_options"] },
+          { "id": "progress", "columns": ["progress"] },
+          { "id": "pub_year", "columns": ["pub_year"] },
+          { "id": "publisher", "columns": ["publisher"] },
+          { "id": "reading_status", "columns": ["reading_status"] },
+          { "id": "summary", "columns": ["summary"] },
+          { "id": "tags", "columns": ["tags"], "codec": "set@1" },
+          { "id": "title", "columns": ["title"] },
+          { "id": "update_time", "columns": ["update_time"] }
+        ],
+        "groups": [
+          ["$codec:[\"file_path\",\"is_local\",\"remote_url\"]"],
+          ["author"],
+          ["content_hash"],
+          ["create_time"],
+          ["file_name"],
+          ["format", "parse_options"],
+          ["isbn"],
+          ["language"],
+          ["last_cfi", "last_chapter_title", "progress"],
+          ["last_open_time"],
+          ["pub_year"],
+          ["publisher"],
+          ["reading_status"],
+          ["summary"],
+          ["tags"],
+          ["title"],
+          ["update_time"]
+        ],
+        "triggerRoles": {},
+        "columnScopes": { "chapter_count": "local", "cover_path": "local" },
+        "columnDefaults": {}
+      },
+      {
         "name": "entity_identities",
         "sql": "CREATE TABLE entity_identities (\n  entity_kind TEXT NOT NULL,\n  entity_id TEXT NOT NULL,\n  local_id INTEGER NOT NULL,\n  created_at INTEGER NOT NULL,\n  retired_at INTEGER,\n  PRIMARY KEY(entity_kind, entity_id)\n)",
         "columns": [
@@ -4338,6 +4829,8 @@
                 "plugin-entity": "plugin_entities",
                 "excerpt": "excerpt",
                 "pdf-annotation": "pdf_annotations",
+                "ebook": "ebooks",
+                "ebook-annotation": "ebook_annotations",
                 "web-clip": "web_clip",
                 "chat-session": "chat_session",
                 "vl-note": "vl_note",
@@ -4369,6 +4862,8 @@
                 "plugin-entity": "plugin_entities",
                 "excerpt": "excerpt",
                 "pdf-annotation": "pdf_annotations",
+                "ebook": "ebooks",
+                "ebook-annotation": "ebook_annotations",
                 "web-clip": "web_clip",
                 "chat-session": "chat_session",
                 "vl-note": "vl_note",
@@ -4679,7 +5174,13 @@
           { "id": "create_time", "columns": ["create_time"] },
           { "id": "description", "columns": ["description"] },
           { "id": "emoji", "columns": ["emoji"] },
-          { "id": "meta", "columns": ["meta"] },
+          {
+            "id": "meta",
+            "columns": ["meta"],
+            "jsonReferences": [
+              { "path": ["parentId"], "targetTable": "flashcard_decks", "required": false }
+            ]
+          },
           { "id": "name", "columns": ["name"] },
           { "id": "sort_order", "columns": ["sort_order"] },
           { "id": "update_time", "columns": ["update_time"] }
@@ -4796,7 +5297,7 @@
       },
       {
         "name": "flashcard_reviews",
-        "sql": "CREATE TABLE flashcard_reviews (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        card_id INTEGER NOT NULL,\n        deck_id INTEGER NOT NULL,\n        rating TEXT NOT NULL,\n        review_time INTEGER NOT NULL,\n        interval INTEGER NOT NULL,\n        stability REAL NOT NULL DEFAULT 0,\n        difficulty REAL NOT NULL DEFAULT 0,\n        notes TEXT,\n        schedule_version INTEGER,\n        FOREIGN KEY(card_id) REFERENCES flashcards(id),\n        FOREIGN KEY(deck_id) REFERENCES flashcard_decks(id)\n      )",
+        "sql": "CREATE TABLE flashcard_reviews (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        card_id INTEGER NOT NULL,\n        deck_id INTEGER NOT NULL,\n        rating TEXT NOT NULL,\n        review_time INTEGER NOT NULL,\n        interval INTEGER NOT NULL,\n        stability REAL NOT NULL DEFAULT 0,\n        difficulty REAL NOT NULL DEFAULT 0,\n        notes TEXT,\n        schedule_version INTEGER,\n        schedule_context TEXT,\n        FOREIGN KEY(card_id) REFERENCES flashcards(id),\n        FOREIGN KEY(deck_id) REFERENCES flashcard_decks(id)\n      )",
         "columns": [
           {
             "name": "id",
@@ -4867,6 +5368,13 @@
             "notNull": false,
             "primaryKey": 0,
             "defaultValue": null
+          },
+          {
+            "name": "schedule_context",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
           }
         ],
         "foreignKeys": [
@@ -4904,6 +5412,7 @@
           { "id": "notes", "columns": ["notes"] },
           { "id": "rating", "columns": ["rating"] },
           { "id": "review_time", "columns": ["review_time"] },
+          { "id": "schedule_context", "columns": ["schedule_context"] },
           { "id": "schedule_version", "columns": ["schedule_version"] },
           { "id": "stability", "columns": ["stability"] }
         ],
@@ -4918,7 +5427,8 @@
             "review_time",
             "schedule_version",
             "stability"
-          ]
+          ],
+          ["schedule_context"]
         ],
         "triggerRoles": {},
         "columnScopes": {},
@@ -4926,7 +5436,7 @@
       },
       {
         "name": "flashcards",
-        "sql": "CREATE TABLE flashcards (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        deck_id INTEGER NOT NULL,\n        type TEXT NOT NULL,\n        prompt TEXT NOT NULL,\n        prompt_contracts TEXT NOT NULL DEFAULT '{}',\n        detail TEXT DEFAULT '',\n        detail_contracts TEXT NOT NULL DEFAULT '{}',\n        data TEXT NOT NULL,\n        tags TEXT DEFAULT '[]',\n        difficulty TEXT DEFAULT 'standard',\n        due_time INTEGER NOT NULL,\n        last_review_time INTEGER,\n        review_count INTEGER DEFAULT 0,\n        memory_stability REAL,\n        memory_difficulty REAL,\n        status TEXT DEFAULT 'new',\n        reference_summary TEXT,\n        create_time INTEGER NOT NULL,\n        update_time INTEGER NOT NULL,\n        schedule_seed TEXT,\n        suspended INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1)),\n        source_quiz_item_id INTEGER REFERENCES vl_quiz_item(id) ON DELETE SET NULL,\n        FOREIGN KEY(deck_id) REFERENCES flashcard_decks(id)\n      )",
+        "sql": "CREATE TABLE flashcards (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        deck_id INTEGER NOT NULL,\n        type TEXT NOT NULL,\n        prompt TEXT NOT NULL,\n        prompt_contracts TEXT NOT NULL DEFAULT '{}',\n        detail TEXT DEFAULT '',\n        detail_contracts TEXT NOT NULL DEFAULT '{}',\n        data TEXT NOT NULL,\n        tags TEXT DEFAULT '[]',\n        difficulty TEXT DEFAULT 'standard',\n        due_time INTEGER NOT NULL,\n        last_review_time INTEGER,\n        review_count INTEGER DEFAULT 0,\n        memory_stability REAL,\n        memory_difficulty REAL,\n        status TEXT DEFAULT 'new',\n        reference_summary TEXT,\n        create_time INTEGER NOT NULL,\n        update_time INTEGER NOT NULL,\n        schedule_seed TEXT,\n        schedule_srs TEXT,\n        suspended INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1)),\n        source_quiz_item_id INTEGER REFERENCES vl_quiz_item(id) ON DELETE SET NULL,\n        FOREIGN KEY(deck_id) REFERENCES flashcard_decks(id)\n      )",
         "columns": [
           {
             "name": "id",
@@ -5069,6 +5579,13 @@
             "defaultValue": null
           },
           {
+            "name": "schedule_srs",
+            "type": "TEXT",
+            "notNull": false,
+            "primaryKey": 0,
+            "defaultValue": null
+          },
+          {
             "name": "suspended",
             "type": "INTEGER",
             "notNull": true,
@@ -5124,7 +5641,17 @@
             ],
             "codec": "flashcard-question@1",
             "codecReferences": [
+              { "targetTable": "articles", "required": false },
+              { "targetTable": "audio_note_entries", "required": false },
+              { "targetTable": "cards", "required": false },
+              { "targetTable": "diary_segments", "required": false },
               { "targetTable": "entity_identities", "required": false },
+              { "targetTable": "excerpt", "required": false },
+              { "targetTable": "pdf_annotations", "required": false },
+              { "targetTable": "pdfs", "required": false },
+              { "targetTable": "project_item", "required": false },
+              { "targetTable": "video_note_item", "required": false },
+              { "targetTable": "web_clip", "required": false },
               { "targetTable": "resource_blobs", "required": true }
             ]
           },
@@ -5158,6 +5685,7 @@
         ],
         "triggerRoles": {},
         "columnScopes": {
+          "schedule_srs": "projection",
           "due_time": "projection",
           "last_review_time": "projection",
           "review_count": "projection",
@@ -5498,271 +6026,53 @@
         "columnDefaults": {}
       },
       {
-        "name": "operation",
-        "sql": "CREATE TABLE operation (\n            id INTEGER PRIMARY KEY AUTOINCREMENT,\n            operation_time INTEGER NOT NULL,\n            operation_id INTEGER,\n            operation_content_type TEXT,\n            operation_action TEXT,\n            subject TEXT\n        )",
+        "name": "operation_daily_actor_counts",
+        "sql": "CREATE TABLE operation_daily_actor_counts (\n  date TEXT NOT NULL,\n  actor_id TEXT NOT NULL,\n  count INTEGER NOT NULL CHECK(count >= 0),\n  update_time INTEGER NOT NULL,\n  PRIMARY KEY(date,actor_id)\n) WITHOUT ROWID",
         "columns": [
           {
-            "name": "id",
-            "type": "INTEGER",
+            "name": "date",
+            "type": "TEXT",
             "notNull": true,
             "primaryKey": 1,
             "defaultValue": null
           },
           {
-            "name": "operation_time",
+            "name": "actor_id",
+            "type": "TEXT",
+            "notNull": true,
+            "primaryKey": 2,
+            "defaultValue": null
+          },
+          {
+            "name": "count",
             "type": "INTEGER",
             "notNull": true,
             "primaryKey": 0,
             "defaultValue": null
           },
           {
-            "name": "operation_id",
+            "name": "update_time",
             "type": "INTEGER",
-            "notNull": false,
-            "primaryKey": 0,
-            "defaultValue": null
-          },
-          {
-            "name": "operation_content_type",
-            "type": "TEXT",
-            "notNull": false,
-            "primaryKey": 0,
-            "defaultValue": null
-          },
-          {
-            "name": "operation_action",
-            "type": "TEXT",
-            "notNull": false,
-            "primaryKey": 0,
-            "defaultValue": null
-          },
-          {
-            "name": "subject",
-            "type": "TEXT",
-            "notNull": false,
+            "notNull": true,
             "primaryKey": 0,
             "defaultValue": null
           }
         ],
         "foreignKeys": [],
-        "indexes": [
-          {
-            "name": "idx_operation_subject_pending",
-            "sql": "CREATE INDEX idx_operation_subject_pending ON operation(id) WHERE subject IS NULL"
-          },
-          {
-            "name": "idx_operation_time",
-            "sql": "CREATE INDEX idx_operation_time ON operation(operation_time, operation_content_type, operation_id)"
-          }
-        ],
-        "triggers": [
-          {
-            "name": "trg_operation_daily_delete",
-            "sql": "CREATE TRIGGER trg_operation_daily_delete\nAFTER DELETE ON operation\nWHEN (SELECT active FROM replica_install_context WHERE id='main')=0\nBEGIN\n  DELETE FROM operation_daily_counts WHERE end_ms>OLD.operation_time AND start_ms<=OLD.operation_time;\nEND"
-          },
-          {
-            "name": "trg_operation_daily_insert",
-            "sql": "CREATE TRIGGER trg_operation_daily_insert\nAFTER INSERT ON operation\nWHEN (SELECT active FROM replica_install_context WHERE id='main')=0\nBEGIN\n  DELETE FROM operation_daily_counts WHERE end_ms>NEW.operation_time AND start_ms<=NEW.operation_time;\nEND"
-          },
-          {
-            "name": "trg_operation_daily_update",
-            "sql": "CREATE TRIGGER trg_operation_daily_update\nAFTER UPDATE OF operation_time,operation_id,operation_content_type,subject ON operation\nWHEN (SELECT active FROM replica_install_context WHERE id='main')=0 AND\n  (OLD.operation_time IS NOT NEW.operation_time OR OLD.operation_id IS NOT NEW.operation_id OR OLD.operation_content_type IS NOT NEW.operation_content_type OR OLD.subject IS NOT NEW.subject)\nBEGIN\n  DELETE FROM operation_daily_counts WHERE\n    (end_ms>OLD.operation_time AND start_ms<=OLD.operation_time) OR\n    (end_ms>NEW.operation_time AND start_ms<=NEW.operation_time);\nEND"
-          },
-          {
-            "name": "trg_operation_subject",
-            "sql": "CREATE TRIGGER trg_operation_subject\nAFTER INSERT ON operation\nWHEN (SELECT active FROM replica_install_context WHERE id='main')=0 AND NEW.subject IS NULL\nBEGIN\n  INSERT OR IGNORE INTO schema_meta(key,value,updated_at)\n    VALUES('operation_subject_source',lower(hex(randomblob(16))),CAST(strftime('%s','now') AS INTEGER)*1000);\n  UPDATE operation SET subject=(\n    WITH target(name) AS (\n      SELECT CASE NEW.operation_content_type\n        WHEN 'content' THEN 'contents' WHEN 'card' THEN 'cards' WHEN 'article' THEN 'articles'\n        WHEN 'document' THEN 'project_item' WHEN 'document_item' THEN 'project_item' WHEN 'project-item' THEN 'project_item'\n        WHEN 'diary-entry' THEN 'diary_entries' WHEN 'diary-moment' THEN 'diary_segments'\n        WHEN 'daily' THEN 'daily_notes' WHEN 'daily-note' THEN 'daily_notes'\n        WHEN 'whiteboard' THEN 'white_boards' WHEN 'whiteboard-content' THEN 'white_board_contents'\n        WHEN 'data-table' THEN 'data_tables' WHEN 'data-table-view' THEN 'data_table_views'\n        WHEN 'database-item' THEN 'database_item' WHEN 'pdf' THEN 'pdfs'\n        WHEN 'video-note' THEN 'video_notes' WHEN 'video-note-item' THEN 'video_note_item'\n        WHEN 'web-note' THEN 'web_note' WHEN 'web-link' THEN 'web_link' WHEN 'web-clip' THEN 'web_clip'\n        WHEN 'todo' THEN 'todo_item' WHEN 'event' THEN 'calendar_event_records' WHEN 'calendar_event' THEN 'calendar_event_records'\n        WHEN 'pomodoro-session' THEN 'pomodoro_sessions' WHEN 'pomodoro-preset' THEN 'pomodoro_presets'\n        ELSE (SELECT name FROM sqlite_schema s WHERE s.type='table' AND s.name=NEW.operation_content_type\n          AND (SELECT count(*) FROM pragma_table_info(s.name) WHERE pk>0)=1) END\n    )\n    SELECT CASE\n      WHEN NEW.operation_id IS NULL OR NEW.operation_id=0 OR NEW.operation_id=''\n        THEN json_object('v',1,'kind','scope','key',json_array(typeof(NEW.operation_content_type),hex(CAST(NEW.operation_content_type AS BLOB)),typeof(NEW.operation_id),hex(CAST(NEW.operation_id AS BLOB))))\n      WHEN name IS NOT NULL AND typeof(NEW.operation_id) IN ('integer','text')\n        THEN json_object('v',1,'kind','entity','table',name,'target',CAST(NEW.operation_id AS TEXT))\n      ELSE json_object('v',1,'kind','unresolved','source',(SELECT value FROM schema_meta WHERE key='operation_subject_source'),\n        'key',json_array(typeof(NEW.operation_content_type),hex(CAST(NEW.operation_content_type AS BLOB)),typeof(NEW.operation_id),hex(CAST(NEW.operation_id AS BLOB))))\n    END FROM target\n  ) WHERE id=NEW.id;\nEND"
-          }
-        ],
-        "identity": "allocated",
-        "appendOnly": true,
-        "allocator": "operation",
-        "primaryKey": ["id"],
-        "keyFields": [],
-        "fields": [
-          { "id": "operation_action", "columns": ["operation_action"] },
-          { "id": "operation_content_type", "columns": ["operation_content_type"] },
-          { "id": "operation_id", "columns": ["operation_id"] },
-          { "id": "operation_time", "columns": ["operation_time"] },
-          {
-            "id": "subject",
-            "columns": ["subject"],
-            "codec": "operation-subject@2",
-            "jsonReferences": [
-              {
-                "path": ["target"],
-                "targetTable": "contents",
-                "required": false,
-                "discriminator": "table",
-                "variants": {
-                  "articles": "articles",
-                  "audio_note_entries": "audio_note_entries",
-                  "audio_note_sources": "audio_note_sources",
-                  "calendar": "calendar",
-                  "calendar_event_exception": "calendar_event_exception",
-                  "calendar_event_note_link": "calendar_event_note_link",
-                  "calendar_event_records": "calendar_event_records",
-                  "calendar_event_recurrence": "calendar_event_recurrence",
-                  "calendar_group": "calendar_group",
-                  "cards": "cards",
-                  "chat_group": "chat_group",
-                  "chat_session": "chat_session",
-                  "chat_session_file_archives": "chat_session_file_archives",
-                  "chat_session_records": "chat_session_records",
-                  "collaboration_bindings": "collaboration_bindings",
-                  "compose_boards": "compose_boards",
-                  "content_ai_insights": "content_ai_insights",
-                  "content_ai_meta": "content_ai_meta",
-                  "content_document_states": "content_document_states",
-                  "content_documents": "content_documents",
-                  "content_history_resources": "content_history_resources",
-                  "content_history_retirements": "content_history_retirements",
-                  "content_history_versions": "content_history_versions",
-                  "content_import_origins": "content_import_origins",
-                  "contents": "contents",
-                  "daily_notes": "daily_notes",
-                  "data_table_queries": "data_table_queries",
-                  "data_table_views": "data_table_views",
-                  "data_tables": "data_tables",
-                  "database_item": "database_item",
-                  "diary_entries": "diary_entries",
-                  "diary_segments": "diary_segments",
-                  "diary_tag_settings": "diary_tag_settings",
-                  "doc_task_calendar_link": "doc_task_calendar_link",
-                  "doc_task_settings": "doc_task_settings",
-                  "entity_lineage": "entity_lineage",
-                  "excerpt": "excerpt",
-                  "excerpt_provider": "excerpt_provider",
-                  "flashcard_decks": "flashcard_decks",
-                  "flashcard_references": "flashcard_references",
-                  "flashcard_reviews": "flashcard_reviews",
-                  "flashcards": "flashcards",
-                  "home_panel_layout": "home_panel_layout",
-                  "knowledge_ai_insights": "knowledge_ai_insights",
-                  "library_identity": "library_identity",
-                  "operation": "operation",
-                  "operation_recovery": "operation_recovery",
-                  "pdf_annotations": "pdf_annotations",
-                  "pdf_bookmarks": "pdf_bookmarks",
-                  "pdfs": "pdfs",
-                  "plugin_entities": "plugin_entities",
-                  "plugin_links": "plugin_links",
-                  "plugin_operations": "plugin_operations",
-                  "plugin_records": "plugin_records",
-                  "pomodoro_calendar_mapping": "pomodoro_calendar_mapping",
-                  "pomodoro_presets": "pomodoro_presets",
-                  "pomodoro_sessions": "pomodoro_sessions",
-                  "project": "project",
-                  "project_item": "project_item",
-                  "publish_history": "publish_history",
-                  "publish_selections": "publish_selections",
-                  "recovery_records": "recovery_records",
-                  "resource_blobs": "resource_blobs",
-                  "resource_sync_blacklist": "resource_sync_blacklist",
-                  "statistic": "statistic",
-                  "task_assistant_operation": "task_assistant_operation",
-                  "todo_group": "todo_group",
-                  "todo_item": "todo_item",
-                  "todo_note_link": "todo_note_link",
-                  "todo_recurrence_history": "todo_recurrence_history",
-                  "todo_schedule_occurrence": "todo_schedule_occurrence",
-                  "transcriptions": "transcriptions",
-                  "vibe_learning_project": "vibe_learning_project",
-                  "vibe_learning_resources": "vibe_learning_resources",
-                  "video_note_item": "video_note_item",
-                  "video_notes": "video_notes",
-                  "vl_note": "vl_note",
-                  "vl_quiz_item": "vl_quiz_item",
-                  "vl_quiz_record": "vl_quiz_record",
-                  "vl_quiz_set": "vl_quiz_set",
-                  "walk_daily_decks": "walk_daily_decks",
-                  "web_clip": "web_clip",
-                  "web_link": "web_link",
-                  "web_note": "web_note",
-                  "web_page": "web_page",
-                  "web_view_preference": "web_view_preference",
-                  "weread_notebook": "weread_notebook",
-                  "white_board_contents": "white_board_contents",
-                  "white_boards": "white_boards",
-                  "whiteboard_documents": "whiteboard_documents",
-                  "workspace_preferences": "workspace_preferences"
-                }
-              }
-            ]
-          }
-        ],
-        "groups": [
-          ["operation_action"],
-          ["operation_content_type"],
-          ["operation_id"],
-          ["operation_time"],
-          ["subject"]
-        ],
-        "triggerRoles": {
-          "trg_operation_subject": "fact",
-          "trg_operation_daily_insert": "projection",
-          "trg_operation_daily_update": "projection",
-          "trg_operation_daily_delete": "projection"
-        },
-        "columnScopes": {},
-        "columnDefaults": {}
-      },
-      {
-        "name": "operation_recovery",
-        "sql": "CREATE TABLE operation_recovery (\n  record_id TEXT PRIMARY KEY NOT NULL REFERENCES recovery_records(id) ON DELETE RESTRICT,\n  operation_time INTEGER,\n  subject TEXT NOT NULL\n)",
-        "columns": [
-          {
-            "name": "record_id",
-            "type": "TEXT",
-            "notNull": true,
-            "primaryKey": 1,
-            "defaultValue": null
-          },
-          {
-            "name": "operation_time",
-            "type": "INTEGER",
-            "notNull": false,
-            "primaryKey": 0,
-            "defaultValue": null
-          },
-          {
-            "name": "subject",
-            "type": "TEXT",
-            "notNull": true,
-            "primaryKey": 0,
-            "defaultValue": null
-          }
-        ],
-        "foreignKeys": [
-          { "columns": ["record_id"], "targetTable": "recovery_records", "targetColumns": ["id"] }
-        ],
-        "indexes": [
-          {
-            "name": "idx_operation_recovery_time",
-            "sql": "CREATE INDEX idx_operation_recovery_time ON operation_recovery(operation_time)"
-          }
-        ],
-        "triggers": [
-          {
-            "name": "trg_operation_recovery_daily_insert",
-            "sql": "CREATE TRIGGER trg_operation_recovery_daily_insert\nAFTER INSERT ON operation_recovery\nWHEN (SELECT active FROM replica_install_context WHERE id='main')=0\nBEGIN\n  DELETE FROM operation_daily_counts WHERE end_ms>NEW.operation_time AND start_ms<=NEW.operation_time;\nEND"
-          }
-        ],
+        "indexes": [],
+        "triggers": [],
         "identity": "natural",
-        "appendOnly": true,
-        "allocator": "operation_recovery",
-        "primaryKey": ["record_id"],
-        "keyFields": ["$ref:[\"record_id\"]"],
+        "allocator": "operation_daily_actor_counts",
+        "primaryKey": ["date", "actor_id"],
+        "keyFields": ["actor_id", "date"],
         "fields": [
-          {
-            "id": "$ref:[\"record_id\"]",
-            "columns": ["record_id"],
-            "reference": { "table": "recovery_records", "columns": ["id"] }
-          },
-          { "id": "operation_time", "columns": ["operation_time"] },
-          { "id": "subject", "columns": ["subject"], "codec": "operation-recovery@1" }
+          { "id": "actor_id", "columns": ["actor_id"] },
+          { "id": "count", "columns": ["count"] },
+          { "id": "date", "columns": ["date"] },
+          { "id": "update_time", "columns": ["update_time"] }
         ],
-        "groups": [["$ref:[\"record_id\"]"], ["operation_time"], ["subject"]],
-        "triggerRoles": { "trg_operation_recovery_daily_insert": "projection" },
+        "groups": [["actor_id"], ["count", "update_time"], ["date"]],
+        "triggerRoles": {},
         "columnScopes": {},
         "columnDefaults": {}
       },
@@ -6280,6 +6590,7 @@
               { "targetTable": "chat_session", "required": false },
               { "targetTable": "contents", "required": false },
               { "targetTable": "diary_segments", "required": false },
+              { "targetTable": "ebook_annotations", "required": false },
               { "targetTable": "entity_identities", "required": false },
               { "targetTable": "excerpt", "required": false },
               { "targetTable": "pdf_annotations", "required": false },
@@ -6496,6 +6807,7 @@
               { "targetTable": "chat_session", "required": false },
               { "targetTable": "contents", "required": false },
               { "targetTable": "diary_segments", "required": false },
+              { "targetTable": "ebook_annotations", "required": false },
               { "targetTable": "excerpt", "required": false },
               { "targetTable": "pdf_annotations", "required": false },
               { "targetTable": "plugin_entities", "required": false },
@@ -6742,6 +7054,7 @@
               { "targetTable": "chat_session", "required": false },
               { "targetTable": "contents", "required": false },
               { "targetTable": "diary_segments", "required": false },
+              { "targetTable": "ebook_annotations", "required": false },
               { "targetTable": "excerpt", "required": false },
               { "targetTable": "pdf_annotations", "required": false },
               { "targetTable": "plugin_entities", "required": false },
@@ -6902,6 +7215,9 @@
               { "targetTable": "diary_tag_settings", "required": false },
               { "targetTable": "doc_task_calendar_link", "required": false },
               { "targetTable": "doc_task_settings", "required": false },
+              { "targetTable": "ebook_annotations", "required": false },
+              { "targetTable": "ebook_bookmarks", "required": false },
+              { "targetTable": "ebooks", "required": false },
               { "targetTable": "entity_identities", "required": false },
               { "targetTable": "entity_lineage", "required": false },
               { "targetTable": "excerpt", "required": false },
@@ -6913,8 +7229,6 @@
               { "targetTable": "home_panel_layout", "required": false },
               { "targetTable": "knowledge_ai_insights", "required": false },
               { "targetTable": "library_identity", "required": false },
-              { "targetTable": "operation", "required": false },
-              { "targetTable": "operation_recovery", "required": false },
               { "targetTable": "pdf_annotations", "required": false },
               { "targetTable": "pdf_bookmarks", "required": false },
               { "targetTable": "pdfs", "required": false },
@@ -7070,6 +7384,7 @@
               { "targetTable": "chat_session", "required": false },
               { "targetTable": "contents", "required": false },
               { "targetTable": "diary_segments", "required": false },
+              { "targetTable": "ebook_annotations", "required": false },
               { "targetTable": "excerpt", "required": false },
               { "targetTable": "pdf_annotations", "required": false },
               { "targetTable": "plugin_entities", "required": false },
@@ -9959,6 +10274,7 @@
                 "variants": {
                   "excerpt": "excerpt",
                   "pdf-annotation": "pdf_annotations",
+                  "ebook-annotation": "ebook_annotations",
                   "web-clip": "web_clip"
                 },
                 "required": false
@@ -10046,6 +10362,10 @@
         ],
         "foreignKeys": [],
         "indexes": [
+          {
+            "name": "idx_video_note_item_content",
+            "sql": "CREATE INDEX idx_video_note_item_content ON video_note_item(content_id)"
+          },
           {
             "name": "idx_video_note_item_video",
             "sql": "CREATE INDEX idx_video_note_item_video ON video_note_item(video_note_id)"
@@ -10572,7 +10892,17 @@
             ],
             "codec": "flashcard-question@1",
             "codecReferences": [
+              { "targetTable": "articles", "required": false },
+              { "targetTable": "audio_note_entries", "required": false },
+              { "targetTable": "cards", "required": false },
+              { "targetTable": "diary_segments", "required": false },
               { "targetTable": "entity_identities", "required": false },
+              { "targetTable": "excerpt", "required": false },
+              { "targetTable": "pdf_annotations", "required": false },
+              { "targetTable": "pdfs", "required": false },
+              { "targetTable": "project_item", "required": false },
+              { "targetTable": "video_note_item", "required": false },
+              { "targetTable": "web_clip", "required": false },
               { "targetTable": "resource_blobs", "required": true }
             ]
           },
@@ -10904,7 +11234,8 @@
                   "article": "articles",
                   "project-item": "project_item",
                   "diary-moment": "diary_segments",
-                  "pdf-annotation": "pdf_annotations"
+                  "pdf-annotation": "pdf_annotations",
+                  "ebook-annotation": "ebook_annotations"
                 },
                 "required": false
               }
@@ -10991,7 +11322,8 @@
                 "article": "articles",
                 "project-item": "project_item",
                 "diary-moment": "diary_segments",
-                "pdf-annotation": "pdf_annotations"
+                "pdf-annotation": "pdf_annotations",
+                "ebook-annotation": "ebook_annotations"
               },
               "discriminator": "kind"
             }

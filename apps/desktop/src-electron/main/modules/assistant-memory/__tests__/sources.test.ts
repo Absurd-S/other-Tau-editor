@@ -8,6 +8,7 @@ import PathUtil from "../../../utils/PathUtil";
 import { LibraryMemorySources } from "../sources";
 import OperationTable from "../../tables/operation";
 import { onOperationRecorded } from "../../operation-events";
+import { settleOperationDailyCounts } from "@tau/database-replication/main/operation-counts";
 
 function present<T>(value: T | null | undefined): T {
   if (value == null) throw new Error("缺少测试资料");
@@ -73,6 +74,16 @@ describe("个人记忆的真实资料来源", () => {
       expect(sources.list("activity", "", 10)).toEqual([]);
       OperationTable.insertOperation(db, "content", "update", 1, at + 1000);
       OperationTable.insertOperation(db, "content", "update", 1, at + 2000);
+      db.prepare(
+        "INSERT INTO operation(operation_time,operation_id,operation_content_type,operation_action)VALUES(?,1,'content','update')"
+      ).run(at - 120 * 86_400_000);
+      settleOperationDailyCounts(db, { prune: true });
+      expect(
+        db
+          .prepare("SELECT COUNT(*) FROM operation WHERE operation_time<?")
+          .pluck()
+          .get(at - 30 * 86_400_000)
+      ).toBe(0);
       const rows = sources.list("activity", "", 10);
       expect(rows).toHaveLength(1);
       expect(recorded).toEqual(["insert", "update", "update"]);

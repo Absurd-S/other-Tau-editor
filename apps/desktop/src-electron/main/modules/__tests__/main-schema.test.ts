@@ -647,44 +647,10 @@ it("摘录展示视图升级失败可重试，原始摘录字节保留且再次�
   expect(original()).toEqual(before);
 });
 
-it("活动恢复索引按同版本结构升级建立，失败回滚且旧活动原始字节不变", () => {
-  db.exec(currentSchema);
-  db.exec(
-    "DROP TABLE operation_recovery;INSERT INTO operation(operation_time,operation_id,operation_content_type,operation_action)VALUES(1,42,CAST(x'61FF' AS TEXT),'update');CREATE TRIGGER reject_activity_recovery_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'activity-recovery-upgrade-failure');END"
-  );
-  const before = db
-    .prepare(
-      "SELECT id,operation_time,operation_id,hex(operation_content_type) AS type,hex(operation_action) AS action FROM operation"
-    )
-    .all();
-  expect(() => ensureMainSchema(db)).toThrow("activity-recovery-upgrade-failure");
-  expect(() => db.prepare("SELECT * FROM operation_recovery")).toThrow();
-  expect(
-    db
-      .prepare(
-        "SELECT id,operation_time,operation_id,hex(operation_content_type) AS type,hex(operation_action) AS action FROM operation"
-      )
-      .all()
-  ).toEqual(before);
-  db.exec("DROP TRIGGER reject_activity_recovery_upgrade");
-  ensureMainSchema(db);
-  expect(db.prepare("SELECT * FROM operation_recovery").all()).toEqual([]);
-  expect(
-    db
-      .prepare(
-        "SELECT id,operation_time,operation_id,hex(operation_content_type) AS type,hex(operation_action) AS action FROM operation"
-      )
-      .all()
-  ).toEqual(before);
-  const changes = db.prepare("SELECT total_changes()").pluck().get();
-  ensureMainSchema(db);
-  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
-});
-
 it("活动目标升级只补空列并保留原始字节，失败时列、索引、触发器和版本一起回滚", () => {
   db.exec(currentSchema);
   db.exec(
-    "DROP TRIGGER trg_operation_subject;DROP INDEX idx_operation_subject_pending;DROP TRIGGER trg_operation_daily_update;ALTER TABLE operation DROP COLUMN subject;INSERT INTO operation(id,operation_time,operation_id,operation_content_type,operation_action)VALUES(9,100,9223372036854775800,CAST(x'61FF0062' AS TEXT),CAST(x'00FF' AS TEXT));CREATE TRIGGER reject_subject_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'subject-upgrade-failure'); END"
+    "ALTER TABLE operation DROP COLUMN subject;INSERT INTO operation(id,operation_time,operation_id,operation_content_type,operation_action)VALUES(9,100,9223372036854775800,CAST(x'61FF0062' AS TEXT),CAST(x'00FF' AS TEXT));CREATE TRIGGER reject_subject_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'subject-upgrade-failure'); END"
   );
   const raw = () =>
     db
@@ -711,57 +677,52 @@ it("活动目标升级只补空列并保留原始字节，失败时列、索引�
     "INSERT INTO operation(operation_time,operation_id,operation_content_type)VALUES(200,42,'todo')"
   );
   expect(
-    JSON.parse(
-      db.prepare("SELECT subject FROM operation WHERE operation_time=200").pluck().get() as string
-    )
-  ).toMatchObject({ kind: "entity", table: "todo_item", target: "42" });
+    db.prepare("SELECT subject FROM operation WHERE operation_time=200").pluck().get()
+  ).toBeNull();
   const changes = db.prepare("SELECT total_changes()").pluck().get();
   ensureMainSchema(db);
   expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
 });
 
-it("活动统计缓存升级保留旧活动和缓存，失败时列、索引和触发器整体回滚", () => {
-  const old = currentSchema
-    .replace(/,\s*start_ms INTEGER,\s*end_ms INTEGER,\s*time_zone TEXT/, "")
-    .replace(
-      /CREATE TRIGGER IF NOT EXISTS trg_operation_daily_(?:insert|update|delete)\b[\s\S]*?END;/g,
-      ""
-    )
-    .replace(/CREATE INDEX IF NOT EXISTS idx_operation_daily_counts_end[^;]*;/, "")
-    .replace(
-      "ON operation(operation_time, operation_content_type, operation_id)",
-      "ON operation(operation_time, operation_id)"
-    );
-  db.exec(old);
-  const at = new Date(2026, 1, 1).getTime();
+it("活动日桶升级保留原始明细，失败时新增列和本机队列一起回滚", () => {
+  db.exec(currentSchema);
+  db.exec(`DROP TRIGGER trg_operation_daily_pending;
+    DROP INDEX idx_operation_daily_bucket;
+    ALTER TABLE operation DROP COLUMN daily_bucket_id;
+    DROP TABLE operation_daily_actor_counts;
+    DROP TABLE operation_daily_local_buckets;
+    CREATE TABLE operation_daily_counts(date TEXT PRIMARY KEY NOT NULL,count INTEGER NOT NULL);
+    INSERT INTO operation_daily_counts VALUES('2020-02-01',777);`);
+  const at = new Date(2020, 1, 1).getTime();
   db.prepare(
     "INSERT INTO operation(operation_time,operation_id,operation_content_type)VALUES(?,1,'card'),(?,1,'article')"
   ).run(at, at);
+  const before = db
+    .prepare("SELECT operation_time,operation_id,operation_content_type FROM operation ORDER BY id")
+    .all();
   db.exec(
-    "INSERT INTO operation_daily_counts VALUES('2026-02-01',777);CREATE TRIGGER fail_count_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'counts-upgrade-failure');END"
+    "CREATE TRIGGER reject_daily_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'counts-upgrade-failure');END"
   );
-  const before = db.prepare("SELECT * FROM operation").all();
   expect(() => ensureMainSchema(db)).toThrow("counts-upgrade-failure");
-  expect(db.prepare("SELECT * FROM operation").all()).toEqual(before);
   expect(db.prepare("SELECT * FROM operation_daily_counts").all()).toEqual([
-    { date: "2026-02-01", count: 777 },
+    { date: "2020-02-01", count: 777 },
+  ]);
+  expect(() => db.prepare("SELECT daily_bucket_id FROM operation")).toThrow();
+  db.exec("DROP TRIGGER reject_daily_upgrade");
+  ensureMainSchema(db);
+  expect(OperationTable.getOperationDailyCounts(db, 2020)).toEqual([
+    { time: "2020-02-01", count: 2 },
   ]);
   expect(
-    db.prepare("SELECT name FROM sqlite_schema WHERE name='trg_operation_daily_insert'").all()
-  ).toEqual([]);
-  db.exec("DROP TRIGGER fail_count_upgrade");
+    db
+      .prepare(
+        "SELECT operation_time,operation_id,operation_content_type FROM operation ORDER BY id"
+      )
+      .all()
+  ).toEqual(before);
+  const counts = db.prepare("SELECT * FROM operation_daily_actor_counts").all();
   ensureMainSchema(db);
-  expect(db.prepare("SELECT * FROM operation_daily_counts").all()).toEqual([
-    { date: "2026-02-01", count: 777, start_ms: null, end_ms: null, time_zone: null },
-  ]);
-  const changes = db.prepare("SELECT total_changes()").pluck().get();
-  ensureMainSchema(db);
-  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
-  expect(OperationTable.getOperationDailyCounts(db, 2026)).toContainEqual({
-    time: "2026-02-01",
-    count: 2,
-  });
-  expect(db.prepare("SELECT * FROM operation").all()).toEqual(before);
+  expect(db.prepare("SELECT * FROM operation_daily_actor_counts").all()).toEqual(counts);
 });
 
 it("规则来源时间升级保留旧行，未知时间保持空值，失败后列和版本一起回滚", () => {

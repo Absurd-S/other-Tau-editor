@@ -32,8 +32,6 @@ mod database {
 mod content_history;
 #[path = "../../../apps/mobile/src-tauri/src/database/legacy_history_payload.rs"]
 mod legacy_history_payload;
-#[path = "../../../apps/mobile/src-tauri/src/database/operation_preparation.rs"]
-mod operation_preparation;
 #[path = "../../../apps/mobile/src-tauri/src/database/recovery_rows.rs"]
 mod recovery_rows;
 #[path = "../../../apps/mobile/src-tauri/src/database/replica_commit.rs"]
@@ -56,30 +54,6 @@ use std::time::Duration;
 
 fn request(connection: &mut Connection, input: &Value) -> Result<Value, String> {
     match input["command"].as_str() {
-        Some("prepareOperationsBackground") => {
-            let page = operation_preparation::prepare_background_page(
-                connection,
-                input["afterId"].as_str(),
-                input["limit"].as_u64().unwrap_or(128) as usize,
-                input["expectedGeneration"].as_str(),
-            )?;
-            serde_json::to_value(page).map_err(|e| e.to_string())
-        }
-        Some("prepareOperations") => {
-            let page = operation_preparation::prepare_page(
-                connection,
-                input["afterId"].as_str(),
-                input["limit"].as_u64().unwrap_or(500) as usize,
-                input["expectedGeneration"].as_str(),
-            )?;
-            serde_json::to_value(page).map_err(|e| e.to_string())
-        }
-        Some("verifyRecovery") => {
-            let id = input["id"].as_str().ok_or("Missing recovery id")?;
-            recovery_rows::RecoveryRowStore::new(connection, "reader", &["operation"])?
-                .verify(id)?;
-            Ok(json!({"verified":true}))
-        }
         Some("stamp") => Ok(json!({"token":replica_commit::token(connection)?})),
         Some("snapshot") => {
             let (token, bytes) = replica_commit::snapshot(connection)?;

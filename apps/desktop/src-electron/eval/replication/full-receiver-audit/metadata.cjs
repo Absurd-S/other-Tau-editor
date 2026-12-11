@@ -284,8 +284,6 @@ const toNative = value =>
         ? Buffer.from(value.value, "hex")
         : value.value;
 const immutableJson = new Set([
-  "operation-subject@2",
-  "operation-recovery@1",
   "resource-manifest@1",
   "resource-manifest@2",
   "history-resources@1",

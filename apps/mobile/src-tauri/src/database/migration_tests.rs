@@ -725,42 +725,10 @@ fn excerpt_display_upgrade_retries_without_changing_original_excerpt_bytes() {
 }
 
 #[test]
-fn activity_recovery_storage_upgrade_rolls_back_without_changing_original_activity() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(MAIN_SCHEMA_SQL).unwrap();
-    conn.execute_batch("DROP TABLE operation_recovery;INSERT INTO operation(operation_time,operation_id,operation_content_type,operation_action)VALUES(1,42,CAST(x'61FF' AS TEXT),'update');CREATE TRIGGER reject_activity_recovery_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'activity-recovery-upgrade-failure');END").unwrap();
-    assert!(ensure_main_schema(&conn)
-        .unwrap_err()
-        .contains("activity-recovery-upgrade-failure"));
-    assert!(conn.prepare("SELECT * FROM operation_recovery").is_err());
-    conn.execute_batch("DROP TRIGGER reject_activity_recovery_upgrade")
-        .unwrap();
-    ensure_main_schema(&conn).unwrap();
-    assert_eq!(
-        conn.query_row(
-            "SELECT hex(operation_content_type) FROM operation",
-            [],
-            |row| row.get::<_, String>(0)
-        )
-        .unwrap(),
-        "61FF"
-    );
-    assert_eq!(
-        conn.query_row("SELECT count(*) FROM operation_recovery", [], |row| row
-            .get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
-    let changes = total_changes(&conn);
-    ensure_main_schema(&conn).unwrap();
-    assert_eq!(total_changes(&conn), changes);
-}
-
-#[test]
 fn operation_subject_upgrade_preserves_original_bytes_and_rolls_back_all_structure() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(MAIN_SCHEMA_SQL).unwrap();
-    conn.execute_batch("DROP TRIGGER trg_operation_subject;DROP INDEX idx_operation_subject_pending;DROP TRIGGER trg_operation_daily_update;ALTER TABLE operation DROP COLUMN subject;INSERT INTO operation(id,operation_time,operation_id,operation_content_type,operation_action)VALUES(9,100,9223372036854775800,CAST(x'61FF0062' AS TEXT),CAST(x'00FF' AS TEXT));CREATE TRIGGER reject_subject_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'subject-upgrade-failure'); END").unwrap();
+    conn.execute_batch("ALTER TABLE operation DROP COLUMN subject;INSERT INTO operation(id,operation_time,operation_id,operation_content_type,operation_action)VALUES(9,100,9223372036854775800,CAST(x'61FF0062' AS TEXT),CAST(x'00FF' AS TEXT));CREATE TRIGGER reject_subject_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'subject-upgrade-failure'); END").unwrap();
     assert!(ensure_main_schema(&conn)
         .unwrap_err()
         .contains("subject-upgrade-failure"));
@@ -771,39 +739,30 @@ fn operation_subject_upgrade_preserves_original_bytes_and_rolls_back_all_structu
     ensure_main_schema(&conn).unwrap();
     assert_eq!(conn.query_row("SELECT operation_id,hex(operation_content_type),hex(operation_action),subject FROM operation",[],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?))).unwrap(),(9223372036854775800,"61FF0062".into(),"00FF".into(),None));
     conn.execute_batch("INSERT INTO operation(operation_time,operation_id,operation_content_type)VALUES(200,42,'todo')").unwrap();
-    assert_eq!(conn.query_row("SELECT json_extract(subject,'$.table'),json_extract(subject,'$.target') FROM operation WHERE operation_time=200",[],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).unwrap(),("todo_item".into(),"42".into()));
+    assert_eq!(
+        conn.query_row(
+            "SELECT subject FROM operation WHERE operation_time=200",
+            [],
+            |row| row.get::<_, Option<String>>(0)
+        )
+        .unwrap(),
+        None
+    );
     let changes = total_changes(&conn);
     ensure_main_schema(&conn).unwrap();
     assert_eq!(total_changes(&conn), changes);
 }
 
 #[test]
-fn operation_count_upgrade_preserves_raw_history_and_rolls_back_cache_shape_and_triggers() {
+fn operation_daily_upgrade_preserves_raw_history_and_rolls_back_settlement_state() {
     let conn = Connection::open_in_memory().unwrap();
-    let old = regex::Regex::new(r",\s*start_ms INTEGER,\s*end_ms INTEGER,\s*time_zone TEXT")
-        .unwrap()
-        .replace(MAIN_SCHEMA_SQL, "")
-        .to_string();
-    let old = regex::Regex::new(
-        r"(?s)CREATE TRIGGER IF NOT EXISTS trg_operation_daily_(?:insert|update|delete)\b.*?END;",
-    )
-    .unwrap()
-    .replace_all(&old, "")
-    .to_string();
-    let old = regex::Regex::new(r"CREATE INDEX IF NOT EXISTS idx_operation_daily_counts_end[^;]*;")
-        .unwrap()
-        .replace(&old, "")
-        .replace(
-            "ON operation(operation_time, operation_content_type, operation_id)",
-            "ON operation(operation_time, operation_id)",
-        );
-    conn.execute_batch(&old).unwrap();
-    conn.execute_batch("INSERT INTO operation(id,operation_time,operation_id,operation_content_type,operation_action)VALUES(7,100,9223372036854775800,CAST(x'61FF0062' AS TEXT),'update');INSERT INTO operation_daily_counts VALUES('old',777);CREATE TRIGGER fail_count_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'counts-upgrade-failure');END").unwrap();
+    conn.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    conn.execute_batch("DROP TRIGGER trg_operation_daily_pending;DROP INDEX idx_operation_daily_bucket;ALTER TABLE operation DROP COLUMN daily_bucket_id;DROP TABLE operation_daily_actor_counts;DROP TABLE operation_daily_local_buckets;CREATE TABLE operation_daily_counts(date TEXT PRIMARY KEY NOT NULL,count INTEGER NOT NULL);INSERT INTO operation_daily_counts VALUES('old',777);INSERT INTO operation(id,operation_time,operation_id,operation_content_type)VALUES(7,100,9223372036854775800,CAST(x'61FF0062' AS TEXT));CREATE TRIGGER reject_daily_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'counts-upgrade-failure');END").unwrap();
     assert!(ensure_main_schema(&conn)
         .unwrap_err()
         .contains("counts-upgrade-failure"));
     assert!(conn
-        .prepare("SELECT start_ms FROM operation_daily_counts")
+        .prepare("SELECT daily_bucket_id FROM operation")
         .is_err());
     assert_eq!(
         conn.query_row("SELECT count FROM operation_daily_counts", [], |row| row
@@ -811,78 +770,38 @@ fn operation_count_upgrade_preserves_raw_history_and_rolls_back_cache_shape_and_
             .unwrap(),
         777
     );
-    conn.execute_batch("DROP TRIGGER fail_count_upgrade")
+    conn.execute_batch("DROP TRIGGER reject_daily_upgrade")
         .unwrap();
     ensure_main_schema(&conn).unwrap();
-    let raw = conn
-        .query_row(
-            "SELECT id,operation_id,hex(operation_content_type) FROM operation",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(raw, (7, 9223372036854775800, "61FF0062".into()));
+    crate::database::operation_counts::maintain(&conn, 1000, false).unwrap();
     assert_eq!(
         conn.query_row(
-            "SELECT count,start_ms,end_ms,time_zone FROM operation_daily_counts",
+            "SELECT operation_id,hex(operation_content_type) FROM operation",
             [],
-            |row| Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<String>>(3)?
-            ))
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         )
         .unwrap(),
-        (777, None, None, None)
+        (9223372036854775800, "61FF0062".into())
     );
-    let changes = total_changes(&conn);
-    ensure_main_schema(&conn).unwrap();
-    assert_eq!(total_changes(&conn), changes);
-    conn.execute_batch("INSERT INTO operation_daily_counts VALUES('dirty',1,0,200,'UTC')")
-        .unwrap();
-    {
-        let tx = conn.unchecked_transaction().unwrap();
-        tx.execute("UPDATE operation SET operation_time=150 WHERE id=7", [])
-            .unwrap();
-        assert_eq!(
-            tx.query_row(
-                "SELECT count(*) FROM operation_daily_counts WHERE date='dirty'",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-    }
     assert_eq!(
         conn.query_row(
-            "SELECT count(*) FROM operation_daily_counts WHERE date='dirty'",
+            "SELECT SUM(count) FROM operation_daily_actor_counts",
             [],
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
         1
     );
-    conn.execute(
-        "INSERT INTO operation(operation_time,operation_id)VALUES(150,2)",
-        [],
-    )
-    .unwrap();
+    ensure_main_schema(&conn).unwrap();
+    crate::database::operation_counts::maintain(&conn, 1000, false).unwrap();
     assert_eq!(
         conn.query_row(
-            "SELECT count(*) FROM operation_daily_counts WHERE date='dirty'",
+            "SELECT SUM(count) FROM operation_daily_actor_counts",
             [],
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        0
+        1
     );
 }
 

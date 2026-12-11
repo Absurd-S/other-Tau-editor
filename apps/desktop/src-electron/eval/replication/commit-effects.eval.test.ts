@@ -21,7 +21,6 @@ import {
   nativePeerRequest,
 } from "../../main/modules/database-replication/native-endpoint";
 import { operationCountReplica, closeOperationReplicas } from "./operation-counts-fixture";
-import { operationCountProjection } from "@tau/database-replication/main/operation-count-projection";
 
 const databases: Database.Database[] = [],
   stops: (() => void)[] = [];
@@ -164,7 +163,12 @@ it("Rust 主库确认后才分发来源通知，真实进程在提交前退出�
     phone: NativeReplicaEndpoint | undefined,
     acknowledged = false;
   const seen: { id: number; acknowledged: boolean }[] = [];
-  const stop = onOperationRecorded(event => seen.push({ id: event.entityId, acknowledged }));
+  const write = (db: Database.Database, id: number) => {
+    db.prepare(
+      "INSERT INTO operation_daily_actor_counts(date,actor_id,count,update_time) VALUES('2026-12-11','phone',?,?) ON CONFLICT(date,actor_id) DO UPDATE SET count=excluded.count,update_time=excluded.update_time"
+    ).run(id, id);
+    afterDatabaseCommit(db, () => seen.push({ id, acknowledged }));
+  };
   try {
     const open = () =>
       NativeReplicaEndpoint.open(
@@ -174,7 +178,7 @@ it("Rust 主库确认后才分发来源通知，真实进程在提交前退出�
         source.policies,
         undefined,
         undefined,
-        { projector: operationCountProjection }
+        {}
       );
     phone = await NativeReplicaEndpoint.open(
       process.connection,
@@ -183,25 +187,23 @@ it("Rust 主库确认后才分发来源通知，真实进程在提交前退出�
       source.policies,
       source.store.checkpoint(),
       undefined,
-      { projector: operationCountProjection }
+      {}
     );
-    await phone.write(db => OperationTable.insertOperation(db, "content", "update", 10, 10));
+    await phone.write(db => write(db, 10));
     acknowledged = true;
     await vi.waitFor(() => expect(seen).toEqual([{ id: 10, acknowledged: true }]));
     acknowledged = false;
-    await expect(
-      phone.write(db => OperationTable.insertOperation(db, "content", "update", 20, 20), true)
-    ).rejects.toThrow();
+    await expect(phone.write(db => write(db, 20), true)).rejects.toThrow();
     await phone.close();
     phone = undefined;
     await process.close();
     process = await openRustReplicaPeer(directory, MAIN_SQL);
     phone = await open();
     expect(seen).toEqual([{ id: 10, acknowledged: true }]);
-    expect(await phone.rows("SELECT operation_id FROM operation ORDER BY id")).toEqual([
-      { operation_id: 10n },
-    ]);
-    await phone.write(db => OperationTable.insertOperation(db, "content", "update", 30, 30));
+    expect(
+      await phone.rows("SELECT count FROM operation_daily_actor_counts WHERE actor_id='phone'")
+    ).toEqual([{ count: 10n }]);
+    await phone.write(db => write(db, 30));
     acknowledged = true;
     await vi.waitFor(() =>
       expect(seen).toEqual([
@@ -213,7 +215,6 @@ it("Rust 主库确认后才分发来源通知，真实进程在提交前退出�
       connectionGeneration: 1,
     });
   } finally {
-    stop();
     await phone?.close();
     await process.close();
     closeOperationReplicas();

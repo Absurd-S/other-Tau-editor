@@ -31,6 +31,7 @@ import TodoItemTable from "../../main/modules/tables/todo-item";
 import CalendarTable from "../../main/modules/tables/calendar";
 import CalendarEventTable from "../../main/modules/tables/calendar-event";
 import PluginKvTable from "../../main/modules/tables/plugin-kv";
+import OperationTable from "../../main/modules/tables/operation";
 import { ordinary } from "./table-reference-fixture";
 
 const databaseBytes = (db: Database.Database) =>
@@ -325,6 +326,30 @@ export async function runProtocolOneFlow(directory: string, anchor: ProfileAncho
       });
       PluginKvTable.set(db, { databaseName: "full-source", pluginId, key: "large", value });
     });
+    const activityTime = Date.now(),
+      activityYear = new Date(activityTime).getFullYear(),
+      activityDate = new Date(activityTime).toLocaleDateString("sv-SE"),
+      daily = (store: ReplicaStore) =>
+        store.write(db => OperationTable.getOperationDailyCounts(db, activityYear)),
+      countToday = (store: ReplicaStore) =>
+        daily(store).find(day => day.time === activityDate)?.count ?? 0,
+      activityBase = countToday(source.store);
+    for (const [store, ids] of [
+      [source.store, [1, 2, 2]],
+      [received, [1, 3, 4, 4]],
+    ] as const) {
+      store.write(db => {
+        for (const id of ids)
+          OperationTable.insertOperation(
+            db,
+            "replica-acceptance-activity",
+            "update",
+            id,
+            activityTime
+          );
+      });
+      daily(store);
+    }
     failNextEvent = true;
     await assert.rejects(left.syncNow(), /503/);
     assert.equal(injectedFailures, 1);
@@ -358,6 +383,29 @@ export async function runProtocolOneFlow(directory: string, anchor: ProfileAncho
       await left.syncNow();
       await right.syncNow();
     }
+    const sourceCount = countToday(source.store),
+      targetCount = countToday(received);
+    assert.equal(sourceCount, activityBase + 2 + 3);
+    assert.equal(targetCount, sourceCount);
+    const localActivities = (db: Database.Database) =>
+      db
+        .prepare(
+          "SELECT operation_id FROM operation WHERE operation_content_type='replica-acceptance-activity' ORDER BY id"
+        )
+        .pluck()
+        .all()
+        .map(Number);
+    assert.deepEqual(localActivities(source.db), [1, 2, 2]);
+    assert.deepEqual(localActivities(target), [1, 3, 4, 4]);
+    report.heatmap = {
+      date: activityDate,
+      base: activityBase,
+      sourceAdded: 2,
+      targetAdded: 3,
+      sourceCount,
+      targetCount,
+      detailsLocal: true,
+    };
     assert(lists.every(prefix => !/epoch-[23](?:\/|$)/.test(prefix)));
     assert(puts.some(item => item.name.includes("/fields/")));
     report.incremental = {

@@ -14,7 +14,6 @@ export type MainReplicaStorage =
   | "flashcards"
   | "whiteboard"
   | "chat-sessions"
-  | "operations"
   | "tables"
   | "task-recurrence";
 
