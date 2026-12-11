@@ -251,6 +251,39 @@ fn receive_rejects_unplanned_configured_effects_and_never_admits_capture_or_fore
 }
 
 #[test]
+fn resource_manifest_queries_filter_chunk_arrays_without_mutating_facts() {
+    let (db, scope) = fixture();
+    for (id, manifest) in [
+        ("a".repeat(64), json!({"chunks": ["first", "second"]})),
+        ("b".repeat(64), json!({"chunks": null})),
+        ("c".repeat(64), json!({})),
+        ("d".repeat(64), json!({"chunks": ["third", "fourth"]})),
+    ] {
+        let mut manifest = manifest;
+        manifest["rootHash"] = json!(id);
+        db.execute(
+            "INSERT INTO resource_blobs VALUES(?1,?2)",
+            params![id, manifest.to_string()],
+        )
+        .unwrap();
+    }
+    let before = replica_commit::token(&db).unwrap();
+    let reply = execute(
+        &db,
+        &ReplicaRequest {
+            scope,
+            request: ReplicaCommand::Query {
+                sql: "WITH ranked AS MATERIALIZED(SELECT id,manifest,ROW_NUMBER()OVER(ORDER BY rowid)AS position FROM resource_blobs WHERE json_type(manifest,'$.chunks')='array') SELECT id,json_extract(manifest,'$.chunks[1]') AS second FROM ranked WHERE position=2 ORDER BY position".into(),
+            },
+        },
+    ).unwrap();
+    assert_eq!(reply.value["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(reply.value["rows"][0]["id"]["value"], "d".repeat(64));
+    assert_eq!(reply.value["rows"][0]["second"]["value"], "fourth");
+    assert_eq!(replica_commit::token(&db).unwrap(), before);
+}
+
+#[test]
 fn bounded_receiver_queries_preserve_native_types_and_reject_writes_without_changing_watermark() {
     let (db, scope) = fixture();
     let before = replica_commit::token(&db).unwrap();

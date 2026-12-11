@@ -47,6 +47,7 @@ unsafe extern "C" fn query_authorizer(
                 | "min"
                 | "max"
                 | "sum"
+                | "row_number"
                 | "coalesce"
                 | "length"
                 | "hex"
@@ -59,6 +60,7 @@ unsafe extern "C" fn query_authorizer(
                 | "instr"
                 | "replace"
                 | "json_extract"
+                | "json_type"
                 | "json_array"
                 | "json_object"
         ),
