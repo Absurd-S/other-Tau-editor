@@ -1,17 +1,13 @@
-import type { ReplicaProjectionScope } from "../projections";
+import type { ReplicaProjectionScope, ReplicaProjectionSource } from "../projections";
+import type { CapturedRow } from "../driver";
 import type Database from "better-sqlite3";
 import { nativeValue, readSqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "../catalog";
 import { ReplicaRows } from "../rows";
 import { ReplicaIdentities } from "../reference-storage";
 
-/** 只有声明为持有的引用参与计数，身份映射和读取投影不制造额外持有。 */
-export function retainedReferenceCount(
-  database: Database.Database,
-  profile: ReplicationProfile,
-  target: string
-): (id: number) => number {
-  const statements = profile.tables.flatMap(table =>
+function retainedReferenceSources(profile: ReplicationProfile, target: string) {
+  return profile.tables.flatMap(table =>
     table.fields.flatMap(field => {
       const reference = field.reference;
       if (!reference?.retains) return [];
@@ -21,6 +17,19 @@ export function retainedReferenceCount(
             .map(([kind]) => kind)
         : undefined;
       if (kinds ? !kinds.length : reference.table !== target) return [];
+      return [{ table, field, reference, kinds }];
+    })
+  );
+}
+
+/** 只有声明为持有的引用参与计数，身份映射和读取投影不制造额外持有。 */
+export function retainedReferenceCount(
+  database: Database.Database,
+  profile: ReplicationProfile,
+  target: string
+): (id: number) => number {
+  const statements = retainedReferenceSources(profile, target).flatMap(
+    ({ table, field, reference, kinds }) => {
       const column = field.columns[0];
       if (!column) throw new Error("持有引用缺少来源列");
       const where = kinds
@@ -33,7 +42,7 @@ export function retainedReferenceCount(
         .safeIntegers(true)
         .pluck();
       return [(id: number) => statement.get(id, ...(kinds ?? [])) as bigint];
-    })
+    }
   );
   return id => {
     const count = statements.reduce((sum, read) => sum + read(id), 0n);
@@ -99,6 +108,26 @@ export function entityRetentionProjection(
       table => table.name === name && table.columnScopes.ref_count === "projection"
     )
   );
+  const inputs = new Set([
+    ...targets,
+    "library_identity",
+    "entity_identities",
+    "content_documents",
+    "content_document_states",
+    "content_entity_relations",
+    "whiteboard_documents",
+    "whiteboard_document_pages",
+    "whiteboard_entity_relations",
+    "white_boards",
+  ]);
+  for (const target of targets)
+    for (const { table } of retainedReferenceSources(profile, target)) inputs.add(table.name);
+  const names = [...inputs];
+  // 临时命名空间变更可能改绑未改写的SQL读取，不能沿用主库捕获范围。
+  const tempSchema = database.pragma("temp.schema_version", { simple: true });
+  const shadow = database.prepare(
+    `SELECT 1 FROM temp.sqlite_schema WHERE type IN ('table','view') AND name COLLATE NOCASE IN (${names.map(() => "?").join(",")}) LIMIT 1`
+  );
   const prepared = targets.map(table => {
     const kind = table === "data_tables" ? "data-table" : "whiteboard-content";
     const owners = retainedReferenceCount(database, profile, table);
@@ -145,6 +174,16 @@ export function entityRetentionProjection(
   });
   return {
     tables: targets,
-    apply: () => prepared.reduce((changed, apply) => apply() || changed, false),
+    apply(changes?: readonly CapturedRow[], source?: ReplicaProjectionSource) {
+      if (
+        source === "capture" &&
+        changes !== undefined &&
+        !changes.some(change => inputs.has(change.table)) &&
+        database.pragma("temp.schema_version", { simple: true }) === tempSchema &&
+        !shadow.get(...names)
+      )
+        return false;
+      return prepared.reduce((changed, apply) => apply() || changed, false);
+    },
   };
 }

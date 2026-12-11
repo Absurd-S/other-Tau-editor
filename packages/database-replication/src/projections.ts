@@ -13,6 +13,7 @@ import type { CapturedRow, ReplicaDriver, NativeScalar } from "./driver";
 import { quoteIdentifier } from "./catalog";
 import { replicaDataChanges } from "./install-scope";
 
+export type ReplicaProjectionSource = "capture" | "materialization";
 export interface ReplicaProjector {
   readonly tables: readonly string[];
   /** 本机表读取依赖；未声明时保守重建。 */
@@ -20,7 +21,7 @@ export interface ReplicaProjector {
   /** 捕获具有完整SQL改写集合；物化还可能只改变逻辑历史。 */
   apply(
     changedFacts: readonly CapturedRow[] | undefined,
-    source?: "capture" | "materialization"
+    source?: ReplicaProjectionSource
   ): readonly string[];
 }
 export interface ReplicaProjectionScope {

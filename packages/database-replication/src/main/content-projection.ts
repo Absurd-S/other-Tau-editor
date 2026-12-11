@@ -282,7 +282,7 @@ export function contentReplicaProjection(
       }
       const historyTables = history.apply(changes);
       if (diary && diaryTargets) changed = diary.apply(diaryTargets.ids) || changed;
-      changed = entities.apply() || changed;
+      changed = entities.apply(changes, source) || changed;
       return changed ? tables : historyTables;
     },
   };

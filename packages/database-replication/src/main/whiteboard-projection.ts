@@ -56,7 +56,7 @@ export function whiteboardReplicaProjection(
   return {
     localInputs: [],
     tables,
-    apply(changes) {
+    apply(changes, source) {
       const ids = new Set<string>();
       if (changes === undefined)
         for (const id of db
@@ -114,7 +114,7 @@ export function whiteboardReplicaProjection(
           doc.destroy();
         }
       }
-      changed = entities.apply() || changed;
+      changed = entities.apply(changes, source) || changed;
       return changed ? tables : [];
     },
   };

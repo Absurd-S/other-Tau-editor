@@ -69,8 +69,8 @@ export async function peer(
           return {
             localInputs: projection.localInputs,
             tables: projection.tables,
-            apply(changes) {
-              const tables = projection.apply(changes);
+            apply(changes, source) {
+              const tables = projection.apply(changes, source);
               if (control.fail) throw new Error("board projection interrupted");
               if (control.corruptLegacy) {
                 db.exec(

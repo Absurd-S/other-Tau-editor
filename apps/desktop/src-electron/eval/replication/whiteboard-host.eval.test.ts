@@ -13,6 +13,7 @@ import type { ReplicaStore } from "@tau/database-replication/store";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
 import { whiteboardReplicaProjection } from "@tau/database-replication/main/whiteboard-projection";
+import { entityRetentionProjection } from "@tau/database-replication/main/retained-references";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
@@ -29,6 +30,50 @@ import {
   fullLibrary,
 } from "./whiteboard-host-fixture";
 afterEach(closeWhiteboardHosts);
+it.each([false, true])(
+  "临时桥表先于计数器=%s，遮蔽和撤销后仍按当前SQL恢复持有",
+  async beforeCounter => {
+    const target = await peer("temporary-retentions");
+    await create(target.db);
+    const driver = target.store.driver,
+      db = driver.db;
+    const counts = () =>
+      db
+        .prepare(
+          "SELECT page_key,ref_count FROM white_board_contents WHERE page_key IS NOT NULL ORDER BY page_key"
+        )
+        .all() as { page_key: string; ref_count: bigint | null }[];
+    const before = counts();
+    expect(before.length).toBeGreaterThan(0);
+    expect(before.every(row => row.ref_count === 1n)).toBe(true);
+    const shadow = () =>
+      db.exec(
+        "CREATE TEMP TABLE whiteboard_document_pages AS SELECT * FROM main.whiteboard_document_pages WHERE 0"
+      );
+    if (beforeCounter) shadow();
+    const projection = entityRetentionProjection(db, target.store.profile);
+    if (!beforeCounter) shadow();
+    let serial = 0;
+    const capture = () => {
+      driver.start(["plugin_kv"]);
+      try {
+        db.prepare(
+          "INSERT INTO plugin_kv(plugin_id,key,value,update_time)VALUES('retention','counter',?,0) ON CONFLICT(plugin_id,key) DO UPDATE SET value=excluded.value"
+        ).run(String(++serial));
+        return driver.inspect(driver.take());
+      } finally {
+        driver.stop();
+      }
+    };
+    db.transaction(() => projection.apply(capture(), "capture"))();
+    expect(counts().every(row => row.ref_count === 0n)).toBe(true);
+    db.exec("DROP TABLE temp.whiteboard_document_pages");
+    db.transaction(() => projection.apply(capture(), "capture"))();
+    const restored = counts();
+    expect(restored.map(row => row.page_key)).toEqual(before.map(row => row.page_key));
+    for (const row of restored) expect(row.ref_count).toBe(1n);
+  }
+);
 it("原白板仓库的目录、稳定页身份和正文在接收端同事务投影，已有本机页编号保留", async () => {
   const left = await peer("a"),
     right = await peer("b", left.store.checkpoint()),
