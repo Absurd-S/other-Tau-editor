@@ -754,9 +754,11 @@ export interface ContextMenuProps {
   /** 菜单内容（与 Menu 的 children 同构） */
   content: ReactNode;
   className?: string;
+  /** 尽量展开：主层与子层高度上限放到视口高度（默认 300px），只有视口放不下才滚动 */
+  fit?: boolean;
 }
 
-export function ContextMenu({ children, content, className }: ContextMenuProps) {
+export function ContextMenu({ children, content, className, fit = false }: ContextMenuProps) {
   const portalContainer = usePortalContainer();
   const pointRef = useRef({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 });
   /** 右键命中的元素：关闭时把焦点还给它（不可聚焦元素 focus() 静默失败，无害） */
@@ -782,21 +784,23 @@ export function ContextMenu({ children, content, className }: ContextMenuProps) 
       >
         {children}
       </div>
-      {createPortal(
-        <MenuSurface
-          open={open}
-          onClose={closeMenu}
-          focusReturn={() => targetRef.current?.focus()}
-          getAnchor={() => pointRef.current}
-          placement="bottom-start"
-          isAnchor={target => targetRef.current?.contains(target) ?? false}
-          getAnchorEl={() => targetRef.current}
-          className={className}
-        >
-          {content}
-        </MenuSurface>,
-        portalContainer
-      )}
+      <MenuFitContext.Provider value={fit}>
+        {createPortal(
+          <MenuSurface
+            open={open}
+            onClose={closeMenu}
+            focusReturn={() => targetRef.current?.focus()}
+            getAnchor={() => pointRef.current}
+            placement="bottom-start"
+            isAnchor={target => targetRef.current?.contains(target) ?? false}
+            getAnchorEl={() => targetRef.current}
+            className={className}
+          >
+            {content}
+          </MenuSurface>,
+          portalContainer
+        )}
+      </MenuFitContext.Provider>
     </MenuRootContext.Provider>
   );
 }

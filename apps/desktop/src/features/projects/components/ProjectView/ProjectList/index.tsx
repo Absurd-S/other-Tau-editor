@@ -796,6 +796,7 @@ const Project = () => {
                   </div>
                 }
                 align="end"
+                fit
               >
                 {renderMenuEntries(addMenuItems, key => void handleAddMenuClick(key))}
               </Menu>
