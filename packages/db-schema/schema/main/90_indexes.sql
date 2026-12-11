@@ -9,7 +9,9 @@ CREATE INDEX IF NOT EXISTS idx_diary_entries_create_time ON diary_entries(create
 CREATE INDEX IF NOT EXISTS idx_diary_segments_diary_id ON diary_segments(diary_id);
 CREATE INDEX IF NOT EXISTS idx_diary_segments_create_time ON diary_segments(create_time);
 CREATE INDEX IF NOT EXISTS idx_video_note_item_video ON video_note_item(video_note_id);
+CREATE INDEX IF NOT EXISTS idx_video_note_item_content ON video_note_item(content_id);
 CREATE INDEX IF NOT EXISTS idx_audio_note_entries_source ON audio_note_entries(source_id);
+CREATE INDEX IF NOT EXISTS idx_audio_note_entries_content ON audio_note_entries(content_id);
 CREATE INDEX IF NOT EXISTS idx_chat_group_parent_id ON chat_group(parent_id);
 CREATE INDEX IF NOT EXISTS idx_chat_group_order_index ON chat_group(order_index);
 CREATE INDEX IF NOT EXISTS idx_chat_session_scope ON chat_session(scope, domain_ref);
@@ -138,3 +140,6 @@ CREATE INDEX IF NOT EXISTS idx_video_notes_status_open ON video_notes(watch_stat
 CREATE INDEX IF NOT EXISTS idx_video_notes_content_hash ON video_notes(content_hash) WHERE content_hash != '';
 CREATE INDEX IF NOT EXISTS idx_audio_note_sources_status_open ON audio_note_sources(watch_status, last_open_time);
 CREATE INDEX IF NOT EXISTS idx_audio_note_sources_content_hash ON audio_note_sources(content_hash) WHERE content_hash != '';
+CREATE INDEX IF NOT EXISTS idx_ebooks_content_hash ON ebooks(content_hash) WHERE content_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_ebook_annotations_book_id ON ebook_annotations(book_id, spine_index);
+CREATE INDEX IF NOT EXISTS idx_ebook_bookmarks_book_id ON ebook_bookmarks(book_id);

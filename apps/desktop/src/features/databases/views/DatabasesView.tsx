@@ -76,22 +76,28 @@ export function DatabasesView() {
             onCreated={created => navigator.push("database-detail", { id: created.id })}
             renderCreateMenu={openBlank => (
               <>
-                <Menu.Item icon={<Table />} onSelect={openBlank}>
-                  <span className="flex flex-col">
-                    {t("view.menu.blank.title")}
-                    <span className="text-ink-3 text-[11.5px]">{t("view.menu.blank.hint")}</span>
+                <Menu.Item icon={<Table />} onSelect={openBlank} className="py-2">
+                  <span className="flex flex-col gap-0.5 whitespace-normal">
+                    <span className="font-medium">{t("view.menu.blank.title")}</span>
+                    <span className="text-ink-3 text-tau-micro leading-[1.4]">
+                      {t("view.menu.blank.hint")}
+                    </span>
                   </span>
                 </Menu.Item>
-                <Menu.Item icon={<Radio />} onSelect={() => setCreating(true)}>
-                  <span className="flex flex-col">
-                    {t("view.menu.live.title")}
-                    <span className="text-ink-3 text-[11.5px]">{t("view.menu.live.hint")}</span>
+                <Menu.Item icon={<Radio />} onSelect={() => setCreating(true)} className="py-2">
+                  <span className="flex flex-col gap-0.5 whitespace-normal">
+                    <span className="font-medium">{t("view.menu.live.title")}</span>
+                    <span className="text-ink-3 text-tau-micro leading-[1.4]">
+                      {t("view.menu.live.hint")}
+                    </span>
                   </span>
                 </Menu.Item>
-                <Menu.Item icon={<FileUp />} onSelect={pickFile}>
-                  <span className="flex flex-col">
-                    {t("view.menu.file.title")}
-                    <span className="text-ink-3 text-[11.5px]">{t("view.menu.file.hint")}</span>
+                <Menu.Item icon={<FileUp />} onSelect={pickFile} className="py-2">
+                  <span className="flex flex-col gap-0.5 whitespace-normal">
+                    <span className="font-medium">{t("view.menu.file.title")}</span>
+                    <span className="text-ink-3 text-tau-micro leading-[1.4]">
+                      {t("view.menu.file.hint")}
+                    </span>
                   </span>
                 </Menu.Item>
               </>

@@ -16,9 +16,10 @@ import type {
   FlashcardType,
   FlashcardReferenceInput,
 } from "@/types";
-import { createEmptyFlashcardData } from "@/utils/flashcard";
-import { Button, Dialog, DialogBody, IconButton, Menu, toast } from "@tau/ui";
-import { CreditCard, MoreHorizontal, Pause, Play, Trash2 } from "lucide-react";
+import { Button, Dialog, DialogBody, IconButton, Loading, Menu, toast } from "@tau/ui";
+import { expandFlashcardDraft } from "@tau/shared/flashcard-variants";
+import { extractPlainText, isEmptyContent, textToDescendants } from "@/utils/flashcard";
+import { CreditCard, MoreHorizontal, Pause, Play, RotateCcw, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { Descendant } from "slate";
 import { MOD } from "../overlay";
@@ -26,6 +27,7 @@ import type { FlashcardMutations } from "../queries";
 
 import {
   createFormReference,
+  changeFormType,
   emptyForm,
   formFromCard,
   validate,
@@ -63,13 +65,58 @@ export function CardEditorDialog({
   useFlashcardsI18n();
   const { isDark } = useTheme();
   const [form, setForm] = useState<FormState | null>(null);
+  const [hydratedCard, setHydratedCard] = useState<Flashcard | null>(null);
   // 富文本编辑器的 initValue 只在挂载时生效：换卡 / 连续新建时递增 key 重建
   const [revision, setRevision] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [loadingCard, setLoadingCard] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
     if (!open) return;
     const deckId = defaultDeckId ?? decks[0]?.id;
+    const getCardFn = typeof mutations.getCard === "function" ? mutations.getCard : undefined;
+    setLoadFailed(false);
+
+    // 未水合的参考正文不能挂载编辑器，否则空值规范化会变成可保存的空正文。
+    if (
+      card &&
+      (card.isSummary ||
+        card.references.some(r => r.content === undefined && r.hasContent !== false))
+    ) {
+      let cancelled = false;
+      setForm(null);
+      setHydratedCard(null);
+      setLoadingCard(true);
+      void (getCardFn ? getCardFn(card.id) : Promise.reject(new Error("Missing card loader")))
+        .then(full => {
+          if (cancelled) return;
+          if (!full) {
+            toast.error(flashcardsTranslator.t("ui.thisFlashcardNoLongerExists"));
+            onClose();
+            return;
+          }
+          setHydratedCard(full);
+          setForm(formFromCard(full));
+          setRevision(r => r + 1);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            toast.error(flashcardsTranslator.t("ui.couldNotLoadFlashcards"));
+            setLoadFailed(true);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingCard(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setLoadingCard(false);
+    setHydratedCard(card);
     setForm(
       card
         ? formFromCard(card)
@@ -83,39 +130,34 @@ export function CardEditorDialog({
     );
     setRevision(r => r + 1);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在打开 / 换卡时初始化
-  }, [open, card?.id]);
+  }, [open, card?.id, loadAttempt]);
 
   const patch = (next: Partial<FormState>) => setForm(prev => (prev ? { ...prev, ...next } : prev));
   const patchData = (next: Partial<FlashcardData>) =>
     setForm(prev => (prev ? { ...prev, data: { ...prev.data, ...next } } : prev));
 
   const changeType = (type: FlashcardType) =>
-    setForm(prev => {
-      if (!prev || prev.type === type) return prev;
-      // 换题型重置答案结构，保留提示与解析
-      const data = createEmptyFlashcardData(type);
-      return {
-        ...prev,
-        type,
-        data: {
-          ...data,
-          hint: prev.data.hint ?? data.hint,
-          explanation: prev.data.explanation ?? data.explanation,
-        },
-      };
-    });
+    setForm(prev => (prev ? changeFormType(prev, type) : prev));
 
   const save = async (continueNext: boolean) => {
-    if (!form || saving) return;
+    if (!form || saving || loadingCard || loadFailed) return;
     const error = validate(form);
     if (error) {
       toast.warning(flashcardsErrorText(error));
       return;
     }
-    const data =
+    const data: FlashcardData =
       form.type === "single-choice" || form.type === "multiple-choice"
         ? { ...form.data, options: (form.data.options ?? []).filter(o => o.label.trim()) }
-        : form.data;
+        : form.type === "qa" && form.data.reversiblePair
+          ? {
+              ...form.data,
+              reversiblePair: {
+                ...form.data.reversiblePair,
+                syncOnEdit: form.syncReversibleSibling,
+              },
+            }
+          : form.data;
     const payload = {
       type: form.type,
       prompt: form.prompt,
@@ -129,15 +171,80 @@ export function CardEditorDialog({
         .filter(ref => ref.title?.trim())
         .map(({ formId: _formId, ...reference }) => reference),
     };
+    if (
+      !card &&
+      form.type === "qa" &&
+      form.createReversible &&
+      !data.answer?.trim() &&
+      (!Array.isArray(data.answerRich) || isEmptyContent(data.answerRich))
+    ) {
+      toast.warning(flashcardsTranslator.t("reversible.needsAnswer"));
+      return;
+    }
     setSaving(true);
     try {
       if (card) {
         await mutations.updateCard({ ...payload, id: card.id, deckId: form.deckId });
+        if (
+          form.type === "qa" &&
+          form.syncReversibleSibling &&
+          data.reversiblePair &&
+          data.siblingGroupId &&
+          typeof mutations.listSiblings === "function"
+        ) {
+          const siblings = await mutations.listSiblings(data.siblingGroupId).catch(() => []);
+          const opposite = siblings.find(s => s.id !== card.id && s.type === "qa");
+          if (opposite) {
+            const swappedPrompt =
+              Array.isArray(data.answerRich) && !isEmptyContent(data.answerRich)
+                ? data.answerRich
+                : textToDescendants(data.answer ?? "");
+            const swappedAnswerText = extractPlainText(form.prompt).trim();
+            await mutations.updateCard({
+              id: opposite.id,
+              deckId: form.deckId,
+              type: "qa",
+              prompt: swappedPrompt,
+              detail: form.detail,
+              difficulty: form.difficulty,
+              tags: form.tags,
+              data: {
+                ...opposite.data,
+                answer: swappedAnswerText,
+                answerRich: form.prompt,
+                hint: data.hint,
+                explanation: data.explanation,
+                explanationRich: data.explanationRich,
+                reversiblePair: {
+                  direction: opposite.data.reversiblePair?.direction ?? "reverse",
+                  syncOnEdit: form.syncReversibleSibling,
+                },
+              },
+            });
+          }
+        }
         toast.success(flashcardsTranslator.t("ui.changesSaved"));
         onClose();
       } else {
-        const created = await mutations.createCard({ ...payload, deckId: form.deckId });
-        onCreated?.(created);
+        const created = await mutations.createCards(
+          expandFlashcardDraft(
+            { ...payload, deckId: form.deckId },
+            {
+              splitClozeGroups: form.splitClozeGroups,
+              reversible: form.createReversible,
+              textToNodes: textToDescendants,
+              plainText: extractPlainText,
+            }
+          )
+        );
+        const createdToast =
+          created.length > 1
+            ? flashcardsTranslator.t(
+                form.type === "cloze" ? "blank.splitCreated" : "reversible.savedPair",
+                { count: created.length }
+              )
+            : flashcardsTranslator.t("ui.flashcardCreated");
+        created.forEach(item => onCreated?.(item));
         if (continueNext) {
           toast.success(flashcardsTranslator.t("ui.savedReadyForTheNextCard"));
           setForm({
@@ -146,7 +253,7 @@ export function CardEditorDialog({
           });
           setRevision(r => r + 1);
         } else {
-          toast.success(flashcardsTranslator.t("ui.flashcardCreated"));
+          toast.success(createdToast);
           onClose();
         }
       }
@@ -157,11 +264,12 @@ export function CardEditorDialog({
     }
   };
 
+  const activeCard = hydratedCard ?? card;
   const deck = form ? decks.find(d => d.id === form.deckId) : undefined;
 
   return (
     <Dialog
-      open={open && form !== null}
+      open={open && (form !== null || loadingCard || loadFailed)}
       onOpenChange={next => !next && onClose()}
       title={
         card
@@ -225,6 +333,32 @@ export function CardEditorDialog({
                   ? flashcardsTranslator.t("ui.resumeReview")
                   : flashcardsTranslator.t("ui.suspendReview")}
               </Menu.Item>
+              <Menu.Item
+                icon={<RotateCcw className="size-[15px]" strokeWidth={1.75} />}
+                onSelect={async () => {
+                  setSaving(true);
+                  try {
+                    const res = await mutations.resetCardProgress(card.id);
+                    toast.success(flashcardsTranslator.t("ui.progressReset"), {
+                      action: {
+                        label: flashcardsTranslator.t("ui.undo"),
+                        onClick: () => {
+                          void mutations.restoreCardProgress(res.previous).catch(() => {
+                            toast.error(flashcardsTranslator.t("ui.couldNotUndo"));
+                          });
+                        },
+                      },
+                    });
+                    onClose();
+                  } catch {
+                    toast.error(flashcardsTranslator.t("ui.couldNotResetProgress"));
+                  } finally {
+                    setSaving(false);
+                  }
+                }}
+              >
+                {flashcardsTranslator.t("ui.resetProgress")}
+              </Menu.Item>
               <Menu.Separator />
               <Menu.Item
                 danger
@@ -249,6 +383,7 @@ export function CardEditorDialog({
           <Button
             variant="primary"
             onClick={() => void save(false)}
+            disabled={loadFailed || loadingCard || !form}
             loading={saving}
             loadingText={flashcardsTranslator.t("ui.saving")}
           >
@@ -258,12 +393,27 @@ export function CardEditorDialog({
       }
     >
       <DialogBody>
-        {form && (
+        {loadingCard && !form ? (
+          <div className="flex min-h-[320px] items-center justify-center">
+            <Loading />
+          </div>
+        ) : loadFailed ? (
+          <div
+            role="alert"
+            className="flex min-h-[320px] flex-col items-center justify-center gap-3"
+          >
+            <p>{flashcardsTranslator.t("ui.couldNotLoadFlashcards")}</p>
+            <Button variant="secondary" onClick={() => setLoadAttempt(n => n + 1)}>
+              {flashcardsTranslator.t("ui.retry")}
+            </Button>
+          </div>
+        ) : form ? (
           <div className="grid grid-cols-[minmax(0,1fr)_236px] gap-[26px]">
             <CardEditorContent
               form={form}
               revision={revision}
               isDark={isDark}
+              isEditing={card !== null}
               patch={patch}
               patchData={patchData}
               changeType={changeType}
@@ -272,13 +422,13 @@ export function CardEditorDialog({
             <CardEditorProperties
               key={revision}
               form={form}
-              card={card}
+              card={activeCard}
               decks={decks}
               now={now}
               patch={patch}
             />
           </div>
-        )}
+        ) : null}
       </DialogBody>
     </Dialog>
   );

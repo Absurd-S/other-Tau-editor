@@ -88,3 +88,71 @@ it("仅调整SQL的引号、列顺序和常量括号不造成伪破坏", async (
   );
   expect(classifyReplicaSchemaChange(old, next).kind).toBe("unchanged");
 });
+
+it("可选引用只向新增表扩展，旧目标改绑仍需新代次", async () => {
+  const sql =
+    "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, target INTEGER)";
+  const reference = {
+    columns: ["target"],
+    targetTable: "entries",
+    targetColumns: ["id"],
+    discriminator: "kind",
+    required: false,
+    variants: { entry: "entries" },
+  };
+  const old = await profile(sql, { references: [reference] });
+  const withBooks = sql + ";CREATE TABLE books(id INTEGER PRIMARY KEY AUTOINCREMENT)";
+  expect(
+    classifyReplicaSchemaChange(
+      old,
+      await profile(withBooks, {
+        references: [{ ...reference, variants: { entry: "entries", book: "books" } }],
+      })
+    ).kind
+  ).toBe("additive");
+  const changes: Record<string, string>[] = [
+    { entry: "books", book: "books" },
+    { entry: "entries", alias: "entries" },
+  ];
+  for (const variants of changes)
+    expect(
+      classifyReplicaSchemaChange(
+        old,
+        await profile(withBooks, {
+          references: [{ ...reference, targetTable: variants.entry, variants }],
+        })
+      ).kind
+    ).toBe("breaking");
+  expect(
+    classifyReplicaSchemaChange(
+      old,
+      await profile(sql.replace(")", ", cache TEXT)"), {
+        references: [reference],
+        columnScopes: { cache: "projection" },
+      })
+    ).kind
+  ).toBe("additive");
+});
+
+it("新增可选 codec 引用目录不改写旧绑定，旧引用的必需性与目标仍受保护", async () => {
+  const policy: TablePolicy = {
+    codecs: { title: "json@1" },
+    codecReferences: { title: [{ targetTable: "entries", required: false }] },
+  };
+  const sql = base + ";CREATE TABLE targets(id INTEGER PRIMARY KEY AUTOINCREMENT)";
+  const old = await profile(sql, policy);
+  const optional = {
+    ...policy,
+    codecReferences: {
+      title: [...policy.codecReferences!.title, { targetTable: "targets", required: false }],
+    },
+  };
+  expect(classifyReplicaSchemaChange(old, await profile(sql, optional)).kind).toBe("additive");
+  const next = {
+    ...policy,
+    codecReferences: {
+      title: [...policy.codecReferences!.title, { targetTable: "entries", required: true }],
+    },
+  };
+  expect(classifyReplicaSchemaChange(old, await profile(sql, next)).kind).toBe("breaking");
+});

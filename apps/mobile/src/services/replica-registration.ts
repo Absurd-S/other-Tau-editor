@@ -12,6 +12,7 @@ import {
 import { prepareLearningResourceSource } from "@tau/database-replication/main/learning-resources";
 import {
   prepareLegacyPdfAnnotation,
+  preparePdfAnnotationMaterial,
   type LegacyPdfAnnotation,
 } from "@tau/database-replication/main/pdf-annotations";
 import {
@@ -263,11 +264,12 @@ export async function requestMobileReplicaRegistration(
       "flashcards",
       "vl_quiz_item",
       "vibe_learning_resources",
+      "ebook_annotations",
     ].flatMap<{ table: string; column?: string }>(table =>
       table === "diary_entries"
         ? ["weather", "mood"].map(column => ({ table, column }))
         : ["flashcards", "vl_quiz_item"].includes(table)
-          ? ["prompt", "detail"].map(column => ({ table, column }))
+          ? ["prompt", "detail", "answerRich", "explanationRich"].map(column => ({ table, column }))
           : [{ table, column: undefined }]
     )) {
       if (!policies[table] || (policies[table].scope ?? "fact") !== "fact") continue;
@@ -323,6 +325,7 @@ export async function requestMobileReplicaRegistration(
               "vibe_learning_project",
               "flashcards",
               "vl_quiz_item",
+              "ebook_annotations",
             ].includes(table)
           ) {
             const { mobileInlineContractExtensions, mobileFlashcardContractGroups } =
@@ -332,43 +335,54 @@ export async function requestMobileReplicaRegistration(
               ? await mobileContentPlugins.prepareElementContracts(mobileFlashcardContractGroups)
               : await mobileContentPlugins.prepareEditorContracts(mobileInlineContractExtensions);
             check();
-            const prepared = await prepareInlineDocumentMaterial(
-              {
-                content: ["flashcards", "vl_quiz_item"].includes(table)
-                  ? readLegacyInlineDocument(meta.raw)
-                  : meta.content,
-                contracts: meta.contracts,
-              },
-              {
-                check,
-                content: (nodes, contracts) =>
-                  catalog.createDocument(nodes as import("slate").Descendant[], contracts),
-                resource: reference =>
-                  archiveMobileReplicaResource(
-                    {
-                      database: input.context.database,
-                      generation: input.context.generation,
-                      sourceId: page.source,
-                    },
-                    reference,
-                    check,
-                    input.transport,
-                    true
-                  ),
+            const access = {
+              check,
+              content: (
+                nodes: readonly unknown[],
+                contracts?: import("@tau/db-schema/content-contracts").ContentContractDictionary
+              ) => catalog.createDocument(nodes as import("slate").Descendant[], contracts),
+              resource: (reference: string) =>
+                archiveMobileReplicaResource(
+                  {
+                    database: input.context.database,
+                    generation: input.context.generation,
+                    sourceId: page.source,
+                  },
+                  reference,
+                  check,
+                  input.transport,
+                  true
+                ),
+            };
+            let metadata: string;
+            if (table === "ebook_annotations") {
+              const prepared = await preparePdfAnnotationMaterial({ notes: meta.notes }, access);
+              metadata = JSON.stringify({ ...meta, notes: prepared.notes });
+            } else {
+              const prepared = await prepareInlineDocumentMaterial(
+                {
+                  content: ["flashcards", "vl_quiz_item"].includes(table)
+                    ? readLegacyInlineDocument(meta.raw)
+                    : meta.content,
+                  contracts: meta.contracts,
+                },
+                access
+              );
+              metadata = JSON.stringify({
+                ...meta,
+                content: prepared.content,
+                contracts: prepared.contracts,
+              });
+              if (
+                ["flashcards", "vl_quiz_item"].includes(table) &&
+                JSON.stringify(prepared.content) === meta.raw &&
+                JSON.stringify(prepared.contracts) === JSON.stringify(meta.contracts)
+              ) {
+                after = row.id;
+                continue;
               }
-            );
-            const metadata = JSON.stringify({
-              ...meta,
-              content: prepared.content,
-              contracts: prepared.contracts,
-            });
-            if (
-              JSON.stringify(prepared.content) !==
-                (["flashcards", "vl_quiz_item"].includes(table)
-                  ? meta.raw
-                  : JSON.stringify(meta.content)) ||
-              JSON.stringify(prepared.contracts) !== JSON.stringify(meta.contracts)
-            )
+            }
+            if (metadata !== row.metadata)
               await requestPdf("replica_file_sources", {
                 table,
                 column,
@@ -470,47 +484,50 @@ export async function requestMobileReplicaRegistration(
       }
     }
   }
-  if (
-    input.enrollment.initialization === "create" &&
-    !observed.hasReplicaMaterial &&
-    observed.sourceId &&
-    policies.pdfs &&
-    (policies.pdfs.scope ?? "fact") === "fact"
-  ) {
-    let after: string | null = null;
-    while (true) {
-      const page: {
-        source: string;
-        rows: {
-          id: string;
-          reference: string;
-          fingerprint: string;
-          originalUnavailable?: boolean;
-        }[];
-      } = await requestPdf("replica_pdf_sources", { after });
-      if (page.source !== observed.sourceId) throw new Error("PDF 原件来源已变化，原行和文件保留");
-      if (!page.rows.length) break;
-      for (const row of page.rows) {
-        if (!row.originalUnavailable && !row.reference.startsWith("tau-resource:")) {
-          const reference = await archiveMobileReplicaResource(
-            {
-              database: input.context.database,
-              generation: input.context.generation,
-              sourceId: page.source,
-            },
-            row.reference,
-            check,
-            input.transport,
-            true
-          );
-          await requestPdf("replica_pdf_sources", {
-            commit: { id: row.id, source: page.source, fingerprint: row.fingerprint, reference },
-          });
+  for (const table of ["pdfs", "ebooks"] as const)
+    if (
+      input.enrollment.initialization === "create" &&
+      !observed.hasReplicaMaterial &&
+      observed.sourceId &&
+      policies[table] &&
+      (policies[table].scope ?? "fact") === "fact"
+    ) {
+      let after: string | null = null;
+      while (true) {
+        const page: {
+          source: string;
+          rows: {
+            id: string;
+            reference: string;
+            fingerprint: string;
+            originalUnavailable?: boolean;
+          }[];
+        } = await requestPdf("replica_pdf_sources", { table, after });
+        if (page.source !== observed.sourceId)
+          throw new Error("PDF 原件来源已变化，原行和文件保留");
+        if (!page.rows.length) break;
+        for (const row of page.rows) {
+          if (!row.originalUnavailable && !row.reference.startsWith("tau-resource:")) {
+            const reference = await archiveMobileReplicaResource(
+              {
+                database: input.context.database,
+                generation: input.context.generation,
+                sourceId: page.source,
+              },
+              row.reference,
+              check,
+              input.transport,
+              true
+            );
+            await requestPdf("replica_pdf_sources", {
+              table,
+              commit: { id: row.id, source: page.source, fingerprint: row.fingerprint, reference },
+            });
+          }
+          after = row.id;
         }
-        after = row.id;
       }
     }
-  }
   if (
     input.enrollment.initialization === "create" &&
     !observed.hasReplicaMaterial &&

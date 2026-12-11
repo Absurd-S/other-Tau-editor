@@ -275,14 +275,26 @@ export function observeMainReplicaRegistration(
   generation: string
 ): MainReplicaRegistrationObservation {
   return database
-    .transaction(() => ({
-      sourceId: mainReplicaSource(database),
-      generation,
-      hasReplicaMaterial: mainReplicaMaterial(database),
-      catalog: readReplicationCatalog(database),
-      state: mainReplicaState(database),
-      pluginStorage: readPluginStorageReadiness(database),
-    }))
+    .transaction(() => {
+      const catalog = readReplicationCatalog(database);
+      const prepared =
+        ["plugin_entities", "plugin_records", "plugin_operations", "schema_meta"].every(name =>
+          catalog.some(table => table.name === name)
+        ) &&
+        ["plugin_entities", "plugin_records"].every(name =>
+          catalog
+            .find(table => table.name === name)
+            ?.columns.some(column => column.name === "storage_contract")
+        );
+      return {
+        sourceId: mainReplicaSource(database),
+        generation,
+        hasReplicaMaterial: mainReplicaMaterial(database),
+        catalog,
+        state: mainReplicaState(database),
+        pluginStorage: prepared ? readPluginStorageReadiness(database) : undefined,
+      };
+    })
     .deferred();
 }
 

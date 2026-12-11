@@ -1,3 +1,4 @@
+import { compatibleReplicaField } from "./profile-upgrade";
 import type { ReplicationProfile, ReplicationTable } from "./profile";
 import { canonicalSql, canonicalTableSql } from "./schema-shape";
 import { canonicalJson } from "./value";
@@ -25,6 +26,11 @@ export function classifyReplicaSchemaChange(
 ): ReplicaSchemaCompatibility {
   if (previous.hash === current.hash) return { kind: "unchanged", reasons: [] };
   const reasons: string[] = [];
+  const addedTables = new Set(
+    current.tables
+      .filter(table => !previous.tables.some(old => old.name === table.name))
+      .map(table => table.name)
+  );
   const names = [...new Set([...previous.tables, ...current.tables].map(table => table.name))];
   for (const old of previous.tables) {
     const next = current.tables.find(table => table.name === old.name);
@@ -36,10 +42,26 @@ export function classifyReplicaSchemaChange(
     const semantics = (table: ReplicationTable) =>
       Object.fromEntries(
         Object.entries(table).filter(
-          ([key]) => !["sql", "columns", "fields", "groups", "indexes"].includes(key)
+          ([key]) =>
+            ![
+              "sql",
+              "columns",
+              "fields",
+              "groups",
+              "indexes",
+              "columnScopes",
+              "columnDefaults",
+            ].includes(key)
         )
       );
     if (!equal(semantics(old), semantics(next))) reject("storage-contract");
+    const existingColumns = new Set(old.columns.map(column => column.name));
+    for (const key of ["columnScopes", "columnDefaults"] as const) {
+      const existing = Object.fromEntries(
+        Object.entries(next[key]).filter(([column]) => existingColumns.has(column))
+      );
+      if (!equal(old[key], existing)) reject(key);
+    }
     for (const column of old.columns) {
       const target = next.columns.find(item => item.name === column.name);
       const shape = (value: typeof column) => ({
@@ -50,7 +72,14 @@ export function classifyReplicaSchemaChange(
       if (!target || !equal(shape(column), shape(target))) reject(`column:${column.name}`);
     }
     for (const field of old.fields)
-      if (!equal(field, next.fields.find(item => item.id === field.id) ?? null))
+      if (
+        !compatibleReplicaField(
+          field,
+          next.fields.find(item => item.id === field.id),
+          addedTables,
+          () => false
+        )
+      )
         reject(`field:${field.id}`);
     const oldFields = new Set(old.fields.map(field => field.id));
     const groups = next.groups.filter(group => group.some(field => oldFields.has(field)));

@@ -22,6 +22,12 @@
     "./pomodoro-cycle": "./pomodoro-cycle.ts",
     "./task-assistant": "./task-assistant.ts",
     "./fsrs-schedule": "./fsrs-schedule.ts",
+    "./flashcard-schedule": "./flashcard-schedule.ts",
+    "./flashcard-analytics": "./flashcard-analytics.ts",
+    "./flashcard-review-usage": "./flashcard-review-usage.ts",
+    "./flashcard-review-usage.sql": "./flashcard-review-usage.sql",
+    "./flashcard-cloze": "./flashcard-cloze.ts",
+    "./flashcard-cloze-context": "./flashcard-cloze-context.ts",
     "./flashcard-options": "./flashcard-options.ts",
     "./chat-renderers": "./chat-renderers.ts",
     "./code-block-language": "./code-block-language.ts",
@@ -65,7 +71,10 @@
     "./qr-code": "./qr-code.ts",
     "./file-attachment": "./file-attachment.ts",
     "./document-media-notice": "./document-media-notice.ts",
-    "./upgrade-prompt": "./upgrade-prompt.ts"
+    "./upgrade-prompt": "./upgrade-prompt.ts",
+    "./flashcard-source-anchor": "./flashcard-source-anchor.ts",
+    "./flashcard-variants": "./flashcard-variants.ts",
+    "./flashcard-generation": "./flashcard-generation.ts"
   },
   "peerDependencies": {
     "react": "19.1.x",

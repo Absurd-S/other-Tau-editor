@@ -29,6 +29,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 regex = "1.12.3"
 ryu-js = "1"
 chrono = "0.4"
+iana-time-zone = "0.1"
 chrono-tz = { version = "0.10", features = ["serde"] }
 rusqlite = { version = "0.43.0", default-features = false, features = ["libsqlite3-sys", "bundled", "cache", "blob", "functions", "hooks", "column_decltype", "session", "fallible_uint"] }
 sqlite-vec = "0.1.3"

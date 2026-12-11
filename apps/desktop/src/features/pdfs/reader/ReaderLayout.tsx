@@ -58,6 +58,7 @@ import { readBinaryFile } from "@/commands/file";
 import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
 import InsertNoteToTreeModal from "@/components/InsertNoteToTreeModal";
 import { openWebInDock } from "@/features/web/openInDock";
+import { openQuickCaptureFlashcard } from "@/services/flashcard-quick-capture";
 import { useOverlayDismiss } from "@/page/PageProvider";
 import { useCurrentDockTarget } from "@/services/active-dock-target";
 import { convertMaterialToCard } from "@/services/material-to-card";
@@ -1198,6 +1199,43 @@ export function ReaderLayout({
             toast.error(error instanceof Error ? error.message : "转为卡片失败");
         });
     },
+    flashcardSelection: () => {
+      const scope = captureActionScope();
+      if (!isMaterialActionActive(scope)) return;
+      void sync
+        .createFromSelection(prefs.lastStyle, prefs.lastColor, {
+          snapshot: selection.getSnapshot(),
+          notes: [],
+          signal: scope.signal ?? AbortSignal.abort(),
+        })
+        .then(created => {
+          if (!isMaterialActionActive(scope)) return;
+          const first = created[0];
+          if (!first) return;
+          const text = quoteOf(first).text || annotationText(first.annotation);
+          if (!text.trim()) return;
+          openQuickCaptureFlashcard(
+            {
+              selectedText: text.trim(),
+              contextText: text.trim(),
+              sourceAnchor: {
+                kind: "material",
+                materialKind: "pdf-annotation",
+                materialId: first.id,
+                pdfId: pdf.id,
+                page: annotationPage(first),
+                title: pdf.fileName || `PDF #${pdf.id}`,
+                excerpt: text.trim().slice(0, 240),
+              },
+            },
+            scope
+          );
+        })
+        .catch(error => {
+          if (isMaterialActionActive(scope))
+            toast.error(error instanceof Error ? error.message : pdfText("card.flashcardFailed"));
+        });
+    },
     askSelection: () => {
       const selectedPages = selection.listSelectedPages();
       const firstPageRef = selectedPages[0];
@@ -1547,6 +1585,28 @@ export function ReaderLayout({
         { kind: "pdf-annotation", id: record.id },
         { ...captureActionScope(), preferDock: true }
       ).then(() => invalidatePdfRelated(mainDbName, pdf.id));
+    },
+    toFlashcard: record => {
+      const scope = captureActionScope();
+      if (!isMaterialActionActive(scope)) return;
+      const text = quoteOf(record).text || annotationText(record.annotation) || noteText(record);
+      if (!text.trim()) return;
+      openQuickCaptureFlashcard(
+        {
+          selectedText: text.trim(),
+          contextText: text.trim(),
+          sourceAnchor: {
+            kind: "material",
+            materialKind: "pdf-annotation",
+            materialId: record.id,
+            pdfId: pdf.id,
+            page: annotationPage(record),
+            title: pdf.fileName || `PDF #${pdf.id}`,
+            excerpt: text.trim().slice(0, 240),
+          },
+        },
+        scope
+      );
     },
     openNote,
     ask: record => askWith(quoteOf(record)),
@@ -2046,6 +2106,7 @@ export function ReaderLayout({
                             onSelectStyle={readerValue.setNewStyle}
                             onNote={readerValue.noteSelection}
                             onToCard={readerValue.cardSelection}
+                            onToFlashcard={readerValue.flashcardSelection}
                             insertToDocLabel={readerValue.insertToDocLabel}
                             onInsertToDoc={readerValue.insertSelectionToDoc}
                             onAsk={readerValue.askSelection}

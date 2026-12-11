@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { collectQueryData, executeQuery, parseQuery } from "../dsl";
 import { validateQueryResult } from "../result";
 import { readQueryDetailTarget } from "../detail";
-import type { QueryContext, QueryDetailTarget, QueryResult } from "../types";
+import type { QueryContext, QueryDetailTarget, QueryResult, QueryReadPage } from "../types";
 
 const context: QueryContext = {
   now: 1,
@@ -20,7 +20,7 @@ describe("查询详情契约", () => {
   it("未选择来源字段也保留正文归属，分页与排序不会串行", async () => {
     const result = await executeQuery(
       parseQuery("TABLE title FROM cards SORT title ASC"),
-      async request =>
+      async (request): Promise<QueryReadPage> =>
         request.cursor
           ? {
               items: [{ id: "card:8", title: "A" }],

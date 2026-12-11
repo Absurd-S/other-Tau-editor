@@ -12,8 +12,20 @@ import {
   FlashcardReviewPayload,
   FlashcardReviewResult,
   FlashcardUndoReviewPayload,
+  FlashcardUndoReviewResult,
   FlashcardQueueRequest,
   FlashcardReviewStats,
+  FlashcardReviewDayStats,
+  FlashcardScheduleConfig,
+  FlashcardTodayUsage,
+  FlashcardProgressSnapshot,
+  FlashcardResetProgressResult,
+  FlashcardBuryResult,
+  FlashcardRescheduleResult,
+  FlashcardRetentionStats,
+  FlashcardSourceAnchor,
+  FlashcardSourceContextSnippet,
+  FlashcardDiagnosisReport,
   ImportQuizFlashcardsInput,
   ImportQuizFlashcardsResult,
 } from "@/types";
@@ -46,8 +58,20 @@ export function listFlashcards(params?: {
   tag?: string;
   limit?: number;
   statuses?: Flashcard["status"][];
+  includeReferenceContent?: boolean;
+  summaryOnly?: boolean;
 }): Promise<Flashcard[]> {
   return invoke("flashcard:list-cards", params ?? {});
+}
+
+export function getFlashcardsByIds(
+  cardIds: number[],
+  options?: { includeReferenceContent?: boolean }
+): Promise<Flashcard[]> {
+  return invoke("flashcard:get-cards-by-ids", {
+    cardIds,
+    includeReferenceContent: options?.includeReferenceContent ?? false,
+  });
 }
 
 export function getFlashcard(id: number): Promise<Flashcard | null> {
@@ -80,6 +104,14 @@ export async function createFlashcard(payload: CreateFlashcardInput): Promise<Fl
   });
 }
 
+export async function createFlashcards(cards: CreateFlashcardInput[]): Promise<Flashcard[]> {
+  const command = bindDatabaseCommands({ invoke }, currentCommandScope());
+  const prepared = await Promise.all(
+    cards.map(async card => ({ ...card, references: await prepareReferences(card.references) }))
+  );
+  return command.invoke("flashcard:create-cards", { cards: prepared });
+}
+
 export async function updateFlashcard(payload: UpdateFlashcardInput): Promise<Flashcard | null> {
   const command = bindDatabaseCommands({ invoke }, currentCommandScope());
   return command.invoke("flashcard:update-card", {
@@ -104,7 +136,7 @@ export function submitFlashcardReview(
 
 export function undoFlashcardReview(
   payload: FlashcardUndoReviewPayload
-): Promise<Flashcard | null> {
+): Promise<FlashcardUndoReviewResult | null> {
   return invoke("flashcard:undo-review", payload);
 }
 
@@ -113,4 +145,92 @@ export function getFlashcardReviewStats(params?: {
   since?: number;
 }): Promise<FlashcardReviewStats> {
   return invoke("flashcard:review-stats", params ?? {});
+}
+
+export function getFlashcardDailyStats(dayStarts: number[]): Promise<FlashcardReviewDayStats[]> {
+  return invoke("flashcard:daily-stats", { dayStarts });
+}
+
+export function getFlashcardSchedule(): Promise<FlashcardScheduleConfig> {
+  return invoke("flashcard:get-schedule");
+}
+
+export function saveFlashcardSchedule(
+  patch: Partial<FlashcardScheduleConfig>
+): Promise<FlashcardScheduleConfig> {
+  return invoke("flashcard:save-schedule", patch);
+}
+
+export function getFlashcardTodayUsage(params?: { nowMs?: number }): Promise<FlashcardTodayUsage> {
+  return invoke("flashcard:today-usage", params ?? {});
+}
+
+export function resetFlashcardProgress(
+  cardId: number
+): Promise<FlashcardResetProgressResult | null> {
+  return invoke("flashcard:reset-card-progress", cardId);
+}
+
+export function restoreFlashcardProgress(
+  snapshot: FlashcardProgressSnapshot
+): Promise<Flashcard | null> {
+  return invoke("flashcard:restore-card-progress", snapshot);
+}
+
+export function buryFlashcard(
+  cardId: number,
+  buriedUntil: number | null
+): Promise<FlashcardBuryResult | null> {
+  return invoke("flashcard:bury-card", { cardId, buriedUntil });
+}
+
+export function unburyFlashcards(params?: {
+  cardIds?: number[];
+  deckIds?: number[];
+}): Promise<number> {
+  return invoke("flashcard:unbury-cards", params ?? {});
+}
+
+export function rescheduleFlashcards(payload: {
+  cardIds: number[];
+  days: number;
+  syncStability?: boolean;
+}): Promise<FlashcardRescheduleResult> {
+  return invoke("flashcard:reschedule-cards", payload);
+}
+
+export function restoreRescheduledFlashcards(
+  snapshots: FlashcardProgressSnapshot[]
+): Promise<Flashcard[]> {
+  return invoke("flashcard:restore-rescheduled", snapshots);
+}
+
+export function getFlashcardRetentionStats(params?: {
+  deckIds?: number[];
+}): Promise<FlashcardRetentionStats> {
+  return invoke("flashcard:retention-stats", params ?? {});
+}
+
+export function getFlashcardSourceContext(
+  anchor: FlashcardSourceAnchor
+): Promise<FlashcardSourceContextSnippet> {
+  return invoke("flashcard:get-source-context", anchor);
+}
+
+export function getFlashcardDiagnosis(params?: {
+  deckId?: number;
+  windowDays?: number;
+}): Promise<FlashcardDiagnosisReport> {
+  return invoke("flashcard:get-diagnosis", params ?? {});
+}
+
+export function listFlashcardSiblings(siblingGroupId: string): Promise<Flashcard[]> {
+  return invoke("flashcard:list-siblings", siblingGroupId);
+}
+
+export function computeFlashcardSemanticDedup(params: {
+  candidates: Array<{ id: string; text: string }>;
+  existing: Array<{ id: number; text: string }>;
+}): Promise<Record<string, Record<number, number>>> {
+  return invoke("flashcard:compute-semantic-dedup", params);
 }

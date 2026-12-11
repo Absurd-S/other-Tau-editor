@@ -1,3 +1,4 @@
+import { resolveActiveClozeGroup } from "@tau/shared/flashcard-cloze";
 /**
  * 沉浸复习 · 一整张纸即题卡：纸顶边一条进度细线 + 顶栏（结束 · 范围 · 本轮评分分布 · 进度）→
  * 中部题目区（720px 内容列，短时垂直居中、超高时顶对齐滚动）→ 纸底停靠操作区（作答 / 评分 + 键位提示），
@@ -10,13 +11,24 @@
  */
 
 import { flashcardsTranslator, useFlashcardsI18n } from "../i18n";
+import {
+  DEFAULT_FLASHCARD_SCHEDULE,
+  resolveDeckSchedule,
+  type FlashcardScheduleConfig,
+} from "@tau/shared/flashcard-schedule";
+import type { ClozeReviewMode } from "@tau/shared/flashcard-cloze";
+import {
+  extractSourceAnchor,
+  type FlashcardSourceAnchor,
+} from "@tau/shared/flashcard-source-anchor";
 import type { Flashcard, FlashcardDeck } from "@/types";
-import { Button, cn } from "@tau/ui";
+import { extractPlainText } from "@/utils/flashcard";
+import { Button, Segmented, cn } from "@tau/ui";
 import { FadeScroll } from "@tau/ui";
-import { Layers, Shuffle, X } from "lucide-react";
+import { Layers, Shuffle, Sparkles, X } from "lucide-react";
 import { motion } from "motion/react";
-import { useEffect, useRef } from "react";
-import { RATINGS, submitsOnPick } from "../model";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { RATINGS, blanksOf, submitsOnPick } from "../model";
 import type { FlashcardMutations } from "../queries";
 import { RATING_BG } from "../reviewStyles";
 import { DeckMark } from "./FlashcardBits";
@@ -29,35 +41,109 @@ import { KeyHints } from "./review/KeyHints";
 import { RatingBar } from "./review/RatingBar";
 import { ReferenceDrawer } from "./review/ReferenceDrawer";
 
+import { useFlashcardTts } from "../hooks/useFlashcardTts";
 import { useReviewKeyboard } from "../hooks/useReviewKeyboard";
 import { useReviewSession } from "../hooks/useReviewSession";
+
+function extractFrontSpeechText(card: Flashcard): string {
+  if (card.type === "cloze") {
+    const activeGroup = resolveActiveClozeGroup(card.prompt, card.data.clozeGroup);
+    const walk = (nodes: unknown[]): string =>
+      nodes
+        .map(raw => {
+          if (!raw || typeof raw !== "object") return "";
+          const node = raw as Record<string, unknown>;
+          if (node.type === "flashcard-blank") {
+            const g = typeof node.group === "number" ? node.group : 1;
+            const isActive = activeGroup == null || g === activeGroup;
+            return isActive ? "，" : String(node.answer ?? "");
+          }
+          if (typeof node.text === "string") return node.text;
+          if (Array.isArray(node.children)) return walk(node.children);
+          return "";
+        })
+        .join("");
+    return walk(card.prompt as unknown[])
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  return extractPlainText(card.prompt).replace(/\s+/g, " ").trim();
+}
+
+function extractBackSpeechText(card: Flashcard): string {
+  if (card.type === "qa") {
+    const rich = Array.isArray(card.data.answerRich) ? extractPlainText(card.data.answerRich) : "";
+    return (rich || card.data.answer || "").replace(/\s+/g, " ").trim();
+  }
+  if (card.type === "cloze") {
+    const active = blanksOf(card.prompt, card.data.clozeGroup);
+    return active.map(b => b.answer).join("；");
+  }
+  if (card.type === "boolean") {
+    return (card.data.booleanAnswer ?? true)
+      ? flashcardsTranslator.t("ui.true")
+      : flashcardsTranslator.t("ui.false");
+  }
+  const correct = (card.data.options ?? []).filter(o => o.isCorrect).map(o => o.label);
+  return correct.join("；");
+}
 
 export function ReviewSession({
   queue,
   cardsById,
+  excludedCardIds,
   decksById,
   scope,
+  mode = "scheduled",
+  sessionTitle,
+  globalSchedule = DEFAULT_FLASHCARD_SCHEDULE,
+  schedule = DEFAULT_FLASHCARD_SCHEDULE,
   mutations,
   onEdit,
+  onReschedule,
   onExit,
 }: {
   queue: number[];
   cardsById: Map<number, Flashcard>;
+  excludedCardIds: ReadonlySet<number>;
   decksById: Map<number, FlashcardDeck>;
   scope: FlashcardDeck | null;
+  mode?: "scheduled" | "practice";
+  sessionTitle?: string;
+  globalSchedule?: FlashcardScheduleConfig;
+  schedule?: FlashcardScheduleConfig;
   mutations: FlashcardMutations;
   onEdit(card: Flashcard): void;
+  onReschedule?(card: Flashcard): void;
   onExit(reviewed: number): void;
 }) {
   useFlashcardsI18n();
-  const session = useReviewSession({ queue, cardsById, mutations, onExit });
+  const session = useReviewSession({
+    queue,
+    cardsById,
+    excludedCardIds,
+    mode,
+    schedule,
+    mutations,
+    onExit,
+    scheduleForCard: card => resolveDeckSchedule(globalSchedule, decksById.get(card.deckId)?.meta),
+  });
   const {
     order,
     index,
+    cardTurn,
     card,
+    relearnCount,
+    remainingBreakdown,
     displayOptions,
     shuffleOptions,
     toggleShuffleOptions,
+    clozeMode,
+    setClozeMode,
+    fuzzyCloze,
+    toggleFuzzyCloze,
+    tappedBlanks,
+    toggleTapBlank,
     revealed,
     answer,
     correct,
@@ -73,6 +159,7 @@ export function ReviewSession({
     submit,
     rate,
     undo,
+    bury,
     suspend,
     skip,
     pickOption,
@@ -80,6 +167,42 @@ export function ReviewSession({
     setAnswer,
     setRefId,
   } = session;
+  const [activeAnchor, setActiveAnchor] = useState<FlashcardSourceAnchor | null>(null);
+  const [sessionTtsRate, setSessionTtsRate] = useState<number | null>(null);
+  const tts = useFlashcardTts();
+
+  const cardSchedule = card
+    ? resolveDeckSchedule(globalSchedule, decksById.get(card.deckId)?.meta)
+    : schedule;
+  const effectiveTtsRate = sessionTtsRate ?? cardSchedule.ttsRate;
+  const cardSourceAnchor = card ? extractSourceAnchor(card.data) : null;
+
+  const cycleTtsRate = useCallback(() => {
+    const rates = [0.8, 1, 1.25, 1.5];
+    const current = sessionTtsRate ?? cardSchedule.ttsRate;
+    const idx = rates.findIndex(r => Math.abs(r - current) < 0.05);
+    const next = rates[(idx + 1) % rates.length];
+    setSessionTtsRate(next);
+  }, [sessionTtsRate, cardSchedule.ttsRate]);
+
+  const toggleSourceAnchor = useCallback(() => {
+    if (!cardSourceAnchor) return;
+    setRefId(null);
+    setActiveAnchor(prev => (prev ? null : cardSourceAnchor));
+  }, [cardSourceAnchor, setRefId]);
+
+  const toggleSpeak = useCallback(() => {
+    if (!card) return;
+    if (tts.speaking || tts.loading) {
+      tts.stop();
+      return;
+    }
+    const text = revealed
+      ? extractBackSpeechText(card) || extractFrontSpeechText(card)
+      : extractFrontSpeechText(card);
+    if (text) tts.speak(text, effectiveTtsRate);
+  }, [card, revealed, tts, effectiveTtsRate]);
+
   useReviewKeyboard({
     card,
     displayOptions,
@@ -89,18 +212,56 @@ export function ReviewSession({
     submit,
     rate,
     undo,
+    bury: () => void bury(),
     suspend,
     pickOption,
     onEdit,
+    onSpeak: toggleSpeak,
   });
 
-  /* 新卡出现时聚焦首个作答输入（填空 / 问答） */
+  useEffect(() => {
+    setActiveAnchor(null);
+    tts.stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 换卡时清理语境抽屉并停止上一张朗读
+  }, [card?.id, cardTurn]);
+
+  const lastAutoPlayedRef = useRef<string>("");
+  useEffect(() => {
+    if (!card) return;
+    const phaseKey = `${card.id}:${cardTurn}:${revealed ? "back" : "front"}`;
+    if (lastAutoPlayedRef.current === phaseKey) return;
+    if (!revealed && cardSchedule.ttsAutoPlayFront) {
+      const text = extractFrontSpeechText(card);
+      if (text) {
+        lastAutoPlayedRef.current = phaseKey;
+        tts.speak(text, effectiveTtsRate);
+      }
+    } else if (revealed && cardSchedule.ttsAutoPlayBack) {
+      const text = extractBackSpeechText(card);
+      if (text) {
+        lastAutoPlayedRef.current = phaseKey;
+        tts.speak(text, effectiveTtsRate);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅随卡片/翻面及朗读配置触发自动朗读
+  }, [
+    card?.id,
+    cardTurn,
+    revealed,
+    cardSchedule.ttsAutoPlayFront,
+    cardSchedule.ttsAutoPlayBack,
+    effectiveTtsRate,
+  ]);
+
+  /* 新卡出现时聚焦首个作答输入（填空打字模式） */
   const stageRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (revealed) return;
-    const first = stageRef.current?.querySelector<HTMLElement>("[data-cloze] input");
+    if (revealed || clozeMode !== "type") return;
+    const first = stageRef.current?.querySelector<HTMLElement>(
+      "[data-cloze] input[data-cloze-input]"
+    );
     first?.focus();
-  }, [card?.id, revealed]);
+  }, [card?.id, revealed, clozeMode]);
 
   const total = order.length;
   const done = index >= total;
@@ -131,7 +292,12 @@ export function ReviewSession({
             {flashcardsTranslator.t("ui.finish")}
           </Button>
           <span className="text-ink-2 text-tau-meta inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap">
-            {scope ? (
+            {sessionTitle ? (
+              <>
+                <Sparkles className="text-accent size-[14px]" strokeWidth={1.75} />
+                <span className="truncate">{sessionTitle}</span>
+              </>
+            ) : scope ? (
               <>
                 <DeckMark deck={scope} size="sm" />
                 <span className="truncate">{scope.name}</span>
@@ -143,22 +309,83 @@ export function ReviewSession({
               </>
             )}
           </span>
+          {mode === "practice" && (
+            <span className="bg-accent-soft text-accent-text shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap">
+              {flashcardsTranslator.t("review.practiceBadge")}
+            </span>
+          )}
           <span className="flex-1" />
-          <button
-            type="button"
-            aria-pressed={shuffleOptions}
-            title={flashcardsTranslator.t("ui.shuffleOptionsHint")}
-            onClick={toggleShuffleOptions}
-            className={cn(
-              "ease-tau-out inline-flex h-7 items-center gap-1.5 rounded-[8px] px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors",
-              shuffleOptions
-                ? "bg-selected text-accent-text"
-                : "text-ink-3 hover:bg-hover hover:text-ink-2"
-            )}
-          >
-            <Shuffle className="size-[13px]" strokeWidth={1.75} />
-            {flashcardsTranslator.t("ui.shuffleOptions")}
-          </button>
+          {card?.type === "cloze" && (
+            <div className="flex items-center gap-1.5">
+              <Segmented
+                size="sm"
+                label={flashcardsTranslator.t("ui.cloze")}
+                value={clozeMode}
+                onValueChange={(v: ClozeReviewMode) => setClozeMode(v)}
+              >
+                <Segmented.Item value="type" label={flashcardsTranslator.t("ui.clozeModeType")} />
+                <Segmented.Item
+                  value="reveal"
+                  label={flashcardsTranslator.t("ui.clozeModeReveal")}
+                />
+              </Segmented>
+              {clozeMode === "type" && (
+                <button
+                  type="button"
+                  aria-pressed={fuzzyCloze}
+                  title={flashcardsTranslator.t("ui.clozeFuzzyHint")}
+                  onClick={toggleFuzzyCloze}
+                  className={cn(
+                    "ease-tau-out inline-flex h-7 items-center rounded-[8px] px-2 text-[11.5px] font-medium whitespace-nowrap transition-colors",
+                    fuzzyCloze
+                      ? "bg-selected text-accent-text"
+                      : "text-ink-3 hover:bg-hover hover:text-ink-2"
+                  )}
+                >
+                  {flashcardsTranslator.t("ui.clozeFuzzy")}
+                </button>
+              )}
+            </div>
+          )}
+          {(card?.type === "single-choice" || card?.type === "multiple-choice") && (
+            <button
+              type="button"
+              aria-pressed={shuffleOptions}
+              title={flashcardsTranslator.t("ui.shuffleOptionsHint")}
+              onClick={toggleShuffleOptions}
+              className={cn(
+                "ease-tau-out inline-flex h-7 items-center gap-1.5 rounded-[8px] px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors",
+                shuffleOptions
+                  ? "bg-selected text-accent-text"
+                  : "text-ink-3 hover:bg-hover hover:text-ink-2"
+              )}
+            >
+              <Shuffle className="size-[13px]" strokeWidth={1.75} />
+              {flashcardsTranslator.t("ui.shuffleOptions")}
+            </button>
+          )}
+          <span className="bg-page inline-flex items-center gap-2.5 rounded-full px-2.5 py-1 text-[11.5px] font-medium tabular-nums">
+            <span
+              className={cn("text-info", card?.status === "new" && "underline underline-offset-2")}
+            >
+              {flashcardsTranslator.t("review.queueNew", { count: remainingBreakdown.fresh })}
+            </span>
+            <span
+              className={cn(
+                "text-warn",
+                card?.status === "learning" && "underline underline-offset-2"
+              )}
+            >
+              {flashcardsTranslator.t("review.queueLearning", {
+                count: remainingBreakdown.learning,
+              })}
+            </span>
+            <span
+              className={cn("text-ok", card?.status === "review" && "underline underline-offset-2")}
+            >
+              {flashcardsTranslator.t("review.queueReview", { count: remainingBreakdown.review })}
+            </span>
+          </span>
           <span
             className="text-ink-3 flex gap-2.5 text-[11.5px] tabular-nums"
             aria-label={flashcardsTranslator.t("ui.ratingDistributionThisSession")}
@@ -206,9 +433,22 @@ export function ReviewSession({
                 <CardMeta
                   card={card}
                   deck={decksById.get(card.deckId)}
+                  relearnCount={relearnCount}
+                  leechThreshold={cardSchedule.leechThreshold}
+                  siblingsAutoBury={Boolean(card.data.siblingGroupId && cardSchedule.burySiblings)}
+                  sourceAnchor={cardSourceAnchor}
+                  sourceAnchorOpen={activeAnchor !== null}
+                  onToggleSourceAnchor={cardSourceAnchor ? toggleSourceAnchor : undefined}
                   canUndo={history.length > 0}
                   busy={busy}
+                  ttsSpeaking={tts.speaking}
+                  ttsLoading={tts.loading}
+                  ttsRate={effectiveTtsRate}
+                  onToggleSpeak={toggleSpeak}
+                  onCycleTtsRate={cycleTtsRate}
                   onEdit={() => onEdit(card)}
+                  onBury={() => void bury()}
+                  onReschedule={onReschedule ? () => onReschedule(card) : undefined}
                   onSuspend={suspend}
                   onUndo={() => void undo()}
                   onSkip={skip}
@@ -218,9 +458,13 @@ export function ReviewSession({
                   options={displayOptions}
                   answer={answer}
                   revealed={revealed}
+                  clozeMode={clozeMode}
+                  fuzzyCloze={fuzzyCloze}
+                  tappedBlanks={tappedBlanks}
                   hintShown={hintShown}
                   onShowHint={() => setHintShown(true)}
                   onAnswer={setAnswer}
+                  onToggleTapBlank={toggleTapBlank}
                   onPick={pickOption}
                   onSubmit={submit}
                 />
@@ -231,7 +475,15 @@ export function ReviewSession({
                     correct={correct}
                     judgement={judgement}
                     activeRef={refId}
-                    onOpenRef={setRefId}
+                    activeAnchorOpen={activeAnchor !== null}
+                    onOpenRef={nextId => {
+                      setActiveAnchor(null);
+                      setRefId(nextId);
+                    }}
+                    onOpenAnchor={anchor => {
+                      setRefId(null);
+                      setActiveAnchor(anchor);
+                    }}
                   />
                 )}
               </motion.div>
@@ -248,6 +500,8 @@ export function ReviewSession({
                 {revealed ? (
                   <RatingBar
                     card={card}
+                    schedule={cardSchedule}
+                    practiceOnly={mode === "practice"}
                     suggestion={suggestion}
                     busy={busy}
                     onRate={r => void rate(r)}
@@ -266,7 +520,12 @@ export function ReviewSession({
       </div>
       <ReferenceDrawer
         reference={card?.references.find(r => r.id === refId) ?? null}
-        onClose={() => setRefId(null)}
+        sourceAnchor={activeAnchor}
+        loadCard={mutations.getCard}
+        onClose={() => {
+          setRefId(null);
+          setActiveAnchor(null);
+        }}
       />
     </div>
   );

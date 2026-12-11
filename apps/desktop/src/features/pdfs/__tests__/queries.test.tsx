@@ -32,7 +32,14 @@ const boundary = vi.hoisted(() => ({
     }>
   >(),
 }));
-vi.mock("@/commands", () => ({
+vi.mock("@/electron", async importOriginal => ({
+  ...(await importOriginal<typeof import("@/electron")>()),
+  on: (channel: string, listener: (...args: unknown[]) => void) =>
+    boundary.listeners.set(channel, listener),
+  invoke: vi.fn(),
+}));
+vi.mock("@/commands", async () => ({
+  ...(await import("@/commands/ebook")),
   getEditorDir: async () => "/home/test/.editor",
   getSep: async () => "/",
   pathExists: async () => true,

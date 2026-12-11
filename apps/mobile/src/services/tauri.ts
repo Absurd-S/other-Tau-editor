@@ -74,11 +74,24 @@ import type {
 } from "../types";
 import type {
   Flashcard,
+  FlashcardBuryResult,
   FlashcardDeck,
+  FlashcardDiagnosisReport,
   FlashcardDifficulty,
+  FlashcardPlanCard,
+  FlashcardProgressSnapshot,
+  FlashcardRescheduleResult,
+  FlashcardResetProgressResult,
+  FlashcardRetentionStats,
   FlashcardReviewDayStats,
   FlashcardReviewRating,
+  FlashcardReviewResult,
+  FlashcardScheduleConfig,
+  FlashcardStatus,
+  FlashcardTodayUsage,
   FlashcardType,
+  FlashcardUndoReviewPayload,
+  FlashcardUndoReviewResult,
 } from "../features/flashcard/types";
 import type {
   Calendar,
@@ -2012,17 +2025,24 @@ export async function collabProjectContent(params: {
 
 /* ── 闪卡 ── */
 
-export function flashcardListDecks() {
-  return trackedInvoke<FlashcardDeck[]>("flashcard_list_decks");
+export function flashcardListDecks(context?: ContentWriteContext) {
+  return trackedInvoke<FlashcardDeck[]>("flashcard_list_decks", context ? { context } : undefined);
 }
 
-export function flashcardCreateDeck(payload: {
-  name: string;
-  description?: string;
-  coverColor?: string;
-  emoji?: string;
-}) {
-  return trackedInvoke<FlashcardDeck>("flashcard_create_deck", { payload });
+export function flashcardCreateDeck(
+  payload: {
+    name: string;
+    description?: string;
+    coverColor?: string;
+    emoji?: string;
+    meta?: Record<string, unknown> | null;
+  },
+  context?: ContentWriteContext
+) {
+  return trackedInvoke<FlashcardDeck>("flashcard_create_deck", {
+    payload,
+    ...(context ? { context } : {}),
+  });
 }
 
 export function flashcardUpdateDeck(
@@ -2032,6 +2052,7 @@ export function flashcardUpdateDeck(
     description?: string;
     coverColor?: string;
     emoji?: string;
+    meta?: unknown;
   }
 ) {
   return trackedInvoke<FlashcardDeck>("flashcard_update_deck", {
@@ -2043,12 +2064,21 @@ export function flashcardDeleteDeck(id: number) {
   return trackedInvoke<number>("flashcard_delete_deck", { payload: { id } });
 }
 
-export function flashcardListCards(params: { deckId: number }) {
-  return trackedInvoke<Flashcard[]>("flashcard_list_cards", { payload: params });
+export function flashcardListCards(
+  params: { deckId?: number; deckIds?: number[] },
+  context?: ContentWriteContext
+) {
+  return trackedInvoke<Flashcard[]>("flashcard_list_cards", {
+    payload: params,
+    ...(context ? { context } : {}),
+  });
 }
 
-export function flashcardGetCard(id: number) {
-  return trackedInvoke<Flashcard | null>("flashcard_get_card", { payload: { id } });
+export function flashcardGetCard(id: number, context?: ContentWriteContext) {
+  return trackedInvoke<Flashcard | null>("flashcard_get_card", {
+    payload: { id },
+    ...(context ? { context } : {}),
+  });
 }
 
 async function prepareFlashcardWrite<
@@ -2057,6 +2087,7 @@ async function prepareFlashcardWrite<
     detail?: unknown[];
     promptContracts?: ContentContractDictionary;
     detailContracts?: ContentContractDictionary;
+    data?: Record<string, unknown>;
   },
 >(input: T) {
   const context = await captureContentWriteContext();
@@ -2073,6 +2104,23 @@ async function prepareFlashcardWrite<
       getMobileFlashcardKit().extensions
     );
     Object.assign(prepared, { [field]: document.content, [property]: document.contracts });
+  }
+  if (input.data) {
+    const data = { ...input.data };
+    for (const field of ["answerRich", "explanationRich"] as const) {
+      const nodes = data[field];
+      if (nodes === undefined) continue;
+      if (!Array.isArray(nodes)) throw new Error("闪卡富文本答案不是数组");
+      const property = field + "Contracts";
+      const document = await prepareCreatedContent(
+        nodes,
+        data[property] as ContentContractDictionary | undefined,
+        context,
+        getMobileFlashcardKit().extensions
+      );
+      Object.assign(data, { [field]: document.content, [property]: document.contracts });
+    }
+    Object.assign(prepared, { data });
   }
   assertContentWriteContext(context);
   return {
@@ -2101,6 +2149,18 @@ export async function flashcardCreateCard(payload: {
   return trackedInvoke<Flashcard>("flashcard_create_card", { payload: prepared });
 }
 
+export async function flashcardCreateCards(
+  cards: Parameters<typeof flashcardCreateCard>[0][],
+  context?: ContentWriteContext
+) {
+  return trackedInvoke<Flashcard[]>("flashcard_create_cards", {
+    cards: await Promise.all(
+      cards.map(card => prepareFlashcardWrite({ ...card, detail: card.detail ?? [] }))
+    ),
+    ...(context ? { context } : {}),
+  });
+}
+
 export async function flashcardUpdateCard(
   id: number,
   payload: {
@@ -2113,23 +2173,48 @@ export async function flashcardUpdateCard(
     data?: Record<string, unknown>;
     tags?: string[];
     difficulty?: FlashcardDifficulty;
-  }
+    status?: FlashcardStatus;
+    suspensionToken?: string;
+  },
+  context?: ContentWriteContext
 ) {
   return trackedInvoke<Flashcard>("flashcard_update_card", {
     payload: { id, ...(await prepareFlashcardWrite(payload)) },
+    ...(context ? { context } : {}),
   });
 }
 
-export function flashcardDeleteCard(id: number) {
-  return trackedInvoke<number>("flashcard_delete_card", { payload: { id } });
+export function flashcardDeleteCard(id: number, context?: ContentWriteContext) {
+  return trackedInvoke<number>("flashcard_delete_card", {
+    payload: { id },
+    ...(context ? { context } : {}),
+  });
 }
 
-export function flashcardGetReviewQueue(payload: { deckId?: number | null; limit?: number }) {
-  return trackedInvoke<Flashcard[]>("flashcard_get_review_queue", {
-    payload: {
-      deckId: payload.deckId ?? null,
-      limit: payload.limit ?? null,
-    },
+export function flashcardPlanCandidates(options?: { includeSuspended?: boolean }) {
+  return trackedInvoke<FlashcardPlanCard[]>("flashcard_plan_candidates", options ?? {});
+}
+
+export function flashcardGetCards(cardIds: number[], context?: ContentWriteContext) {
+  return trackedInvoke<Flashcard[]>("flashcard_get_cards", {
+    payload: { cardIds },
+    ...(context ? { context } : {}),
+  });
+}
+
+export function flashcardListSiblings(siblingGroupId: string) {
+  return trackedInvoke<Flashcard[]>("flashcard_list_siblings", {
+    payload: { siblingGroupId },
+  });
+}
+
+export function flashcardDiagnosis(
+  params?: { deckId?: number; windowDays?: number },
+  context?: ContentWriteContext
+) {
+  return trackedInvoke<FlashcardDiagnosisReport>("flashcard_diagnosis", {
+    payload: params ?? {},
+    ...(context ? { context } : {}),
   });
 }
 
@@ -2144,8 +2229,70 @@ export function flashcardSubmitReview(
   deckId: number,
   rating: FlashcardReviewRating
 ) {
-  return trackedInvoke<Flashcard>("flashcard_submit_review", {
+  return trackedInvoke<FlashcardReviewResult>("flashcard_submit_review", {
     payload: { cardId, deckId, rating, notes: null },
+  });
+}
+
+export function flashcardUndoReview(payload: FlashcardUndoReviewPayload) {
+  return trackedInvoke<FlashcardUndoReviewResult>("flashcard_undo_review", { payload });
+}
+
+export function flashcardGetSchedule() {
+  return trackedInvoke<FlashcardScheduleConfig>("flashcard_get_schedule");
+}
+
+export function flashcardSaveSchedule(patch: Partial<FlashcardScheduleConfig>) {
+  return trackedInvoke<FlashcardScheduleConfig>("flashcard_save_schedule", { payload: patch });
+}
+
+export function flashcardTodayUsage(nowMs = Date.now()) {
+  return trackedInvoke<FlashcardTodayUsage>("flashcard_today_usage", {
+    payload: { nowMs },
+  });
+}
+
+export function flashcardResetCardProgress(id: number) {
+  return trackedInvoke<FlashcardResetProgressResult>("flashcard_reset_card_progress", {
+    payload: { id },
+  });
+}
+
+export function flashcardRestoreCardProgress(payload: FlashcardProgressSnapshot) {
+  return trackedInvoke<Flashcard>("flashcard_restore_card_progress", { payload });
+}
+
+export function flashcardBuryCard(id: number, buriedUntil: number | null) {
+  return trackedInvoke<FlashcardBuryResult>("flashcard_bury_card", {
+    payload: { cardId: id, buriedUntil },
+  });
+}
+
+export function flashcardUnburyCards(params?: { deckIds?: number[]; cardIds?: number[] }) {
+  return trackedInvoke<number>("flashcard_unbury_cards", {
+    payload: params ?? {},
+  });
+}
+
+export function flashcardRescheduleCards(payload: {
+  cardIds: number[];
+  days: number;
+  syncStability?: boolean;
+}) {
+  return trackedInvoke<FlashcardRescheduleResult>("flashcard_reschedule_cards", {
+    payload,
+  });
+}
+
+export function flashcardRestoreRescheduled(previous: FlashcardProgressSnapshot[]) {
+  return trackedInvoke<Flashcard[]>("flashcard_restore_rescheduled", {
+    payload: { snapshots: previous },
+  });
+}
+
+export function flashcardRetentionStats(params?: { deckIds?: number[] }) {
+  return trackedInvoke<FlashcardRetentionStats>("flashcard_retention_stats", {
+    payload: params ?? {},
   });
 }
 

@@ -30,6 +30,7 @@ pub(super) fn preparation_source(db: &Connection, generation: &str) -> Result<St
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SourceRequest {
+    table: Option<String>,
     pub scope: super::replica_registration::RegistrationScope,
     after: Option<String>,
     commit: Option<SourceCommit>,
@@ -44,14 +45,20 @@ struct SourceCommit {
 }
 
 pub(super) fn sources(db: &Connection, request: &SourceRequest) -> Result<Json, String> {
+    let table = match request.table.as_deref() {
+        None | Some("pdfs") => "pdfs",
+        Some("ebooks") => "ebooks",
+        _ => return Err("文档原件表无效".into()),
+    };
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let source = preparation_source(&tx, &request.scope.generation)?;
-    let archive = RecoveryRowStore::new(&tx, &source, &["pdfs"])?;
+    let tables = [table];
+    let archive = RecoveryRowStore::new(&tx, &source, &tables)?;
     let result = if let Some(commit) = &request.commit {
         let id = commit.id.parse::<i64>().map_err(|_| "PDF 编号无效")?;
         if source != commit.source
-            || archive.fingerprint("pdfs", &[Value::Integer(id)])? != commit.fingerprint
+            || archive.fingerprint(table, &[Value::Integer(id)])? != commit.fingerprint
         {
             return Err("PDF 资源准备期间原行或来源已变化，请重新读取后重试".into());
         }
@@ -60,20 +67,20 @@ pub(super) fn sources(db: &Connection, request: &SourceRequest) -> Result<Json, 
         }
         let unchanged: bool = tx
             .query_row(
-                "SELECT file_path IS ?1 FROM pdfs WHERE id=?2",
+                &format!("SELECT file_path IS ?1 FROM {table} WHERE id=?2"),
                 rusqlite::params![commit.reference, id],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
         if !unchanged {
             archive.capture(
-                "pdfs",
+                table,
                 &[Value::Integer(id)],
                 "legacy-pdf-source",
-                &format!("pdfs:{id}"),
+                &format!("{table}:{id}"),
             )?;
             tx.execute(
-                "UPDATE pdfs SET file_path=?1 WHERE id=?2",
+                &format!("UPDATE {table} SET file_path=?1 WHERE id=?2"),
                 rusqlite::params![commit.reference, id],
             )
             .map_err(|e| e.to_string())?;
@@ -88,7 +95,7 @@ pub(super) fn sources(db: &Connection, request: &SourceRequest) -> Result<Json, 
             return Err("PDF 分页无效".into());
         }
         let rows = tx
-            .prepare(SOURCE_PAGE)
+            .prepare(&SOURCE_PAGE.replace("FROM pdfs", &format!("FROM {table}")))
             .map_err(|e| e.to_string())?
             .query_map(
                 rusqlite::named_params! { ":after": request.after, ":limit": 16 },
@@ -117,7 +124,7 @@ pub(super) fn sources(db: &Connection, request: &SourceRequest) -> Result<Json, 
                 return Err("PDF 资源清单缺失，原引用保留".into());
             }
             let key = id.parse::<i64>().map_err(|e| e.to_string())?;
-            prepared.push(json!({"id":id,"reference":reference,"originalUnavailable":original_unavailable,"fingerprint":archive.fingerprint("pdfs", &[Value::Integer(key)])?}));
+            prepared.push(json!({"id":id,"reference":reference,"originalUnavailable":original_unavailable,"fingerprint":archive.fingerprint(table, &[Value::Integer(key)])?}));
         }
         json!({"source":source,"rows":prepared})
     };

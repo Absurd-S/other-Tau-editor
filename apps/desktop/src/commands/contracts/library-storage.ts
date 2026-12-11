@@ -24,6 +24,7 @@ export interface LibraryLocation {
   historicalRoots: string[];
   modelDirectories: Partial<Record<ModelStorageKind, string>>;
   operationId?: string;
+  syncInstallId?: string;
   detached?: boolean;
 }
 

@@ -60,6 +60,7 @@ import {
 import { prepareLegacyLearningResources } from "../content-runtime/learning-resource-input";
 import { withLegacyResourcePreparation } from "../content-runtime/legacy-resources";
 import { prepareLegacyQuestionText } from "../content-runtime/question-input";
+import { prepareLegacyEbookAnnotations } from "../content-runtime/annotation-input";
 import { prepareLegacyTableResources } from "../content-runtime/table-input";
 import { prepareAssistantOrigin } from "../task-assistant/ownership";
 import { desktopReplicaCodecs } from "./codecs";
@@ -258,24 +259,26 @@ export async function requestDesktopReplicaRegistration(input: {
           check();
         }
       }
-      if (
-        policies.pdfs &&
-        (policies.pdfs.scope ?? "fact") === "fact" &&
-        database.prepare("SELECT 1 FROM pdfs LIMIT 1").get()
-      ) {
-        const preparation = replicaFilePreparation(input.database, check);
-        let after: string | undefined;
-        while (true) {
-          const page = await prepareLegacyPdfSources(database, {
-            ...preparation,
-            source: sourceId,
-            after,
-          });
-          if (!page.hasMore) break;
-          after = page.after;
-          await setImmediate();
+      for (const table of ["pdfs", "ebooks"] as const)
+        if (
+          policies[table] &&
+          (policies[table].scope ?? "fact") === "fact" &&
+          database.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()
+        ) {
+          const preparation = replicaFilePreparation(input.database, check);
+          let after: string | undefined;
+          while (true) {
+            const page = await prepareLegacyPdfSources(database, {
+              ...preparation,
+              table,
+              source: sourceId,
+              after,
+            });
+            if (!page.hasMore) break;
+            after = page.after;
+            await setImmediate();
+          }
         }
-      }
       if (policies.pdf_bookmarks && (policies.pdf_bookmarks.scope ?? "fact") === "fact") {
         while (prepareLegacyPdfBookmarks(database, { source: sourceId, check }).hasMore) {
           await setImmediate();
@@ -287,6 +290,8 @@ export async function requestDesktopReplicaRegistration(input: {
           source: sourceId,
           access: inlineDocumentPreparation(input.database, check),
         });
+      if (policies.ebook_annotations && (policies.ebook_annotations.scope ?? "fact") === "fact")
+        await prepareLegacyEbookAnnotations(input.database, sourceId, check);
       // 拥有者范围扫描会读取结构化字段，须先完成这些字段的旧声明与资源准备。
       const preparation = mainReplicaBootstrapPreparation(sourceId, policies);
       if (preparation) {

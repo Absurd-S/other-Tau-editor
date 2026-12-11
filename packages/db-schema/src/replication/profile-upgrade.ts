@@ -19,7 +19,7 @@ export interface ReplicaUpgradeOrigin {
   readonly event: string;
 }
 
-function compatibleField(
+export function compatibleReplicaField(
   previous: ReplicationField,
   current: ReplicationField | undefined,
   addedTables: ReadonlySet<string>,
@@ -48,21 +48,36 @@ function compatibleField(
     return false;
   if (canonicalJson(before) !== canonicalJson(after)) return false;
   if (canonicalJson(beforeReference ?? null) !== canonicalJson(afterReference ?? null)) {
-    if (
-      !beforeReference ||
-      !afterReference ||
-      beforeReference.required !== false ||
-      afterReference.required !== false ||
-      beforeReference.unknownVariant !== undefined ||
-      afterReference.unknownVariant !== "literal"
-    )
-      return false;
-    const { unknownVariant: _, ...unchanged } = afterReference;
-    if (canonicalJson(beforeReference) !== canonicalJson(unchanged)) return false;
+    if (!beforeReference || !afterReference) return false;
+    const variants =
+      afterReference.variants &&
+      Object.fromEntries(
+        Object.entries(afterReference.variants).filter(
+          ([key, target]) =>
+            Object.hasOwn(beforeReference.variants ?? {}, key) ||
+            !target ||
+            !addedTables.has(target)
+        )
+      );
+    const comparable = { ...afterReference, ...(variants ? { variants } : {}) };
+    if (canonicalJson(beforeReference) !== canonicalJson(comparable)) {
+      if (
+        beforeReference.required !== false ||
+        comparable.required !== false ||
+        beforeReference.unknownVariant !== undefined ||
+        comparable.unknownVariant !== "literal"
+      )
+        return false;
+      const { unknownVariant: _, ...unchanged } = comparable;
+      if (canonicalJson(beforeReference) !== canonicalJson(unchanged)) return false;
+    }
   }
   // 新表只扩展可引用目录，不能改绑旧目标或改变既有引用语义。
+  const knownCodecs = new Set((beforeCodecs ?? []).map(reference => canonicalJson(reference)));
   const oldCodecs = (afterCodecs ?? []).filter(
-    reference => !addedTables.has(reference.targetTable)
+    reference =>
+      knownCodecs.has(canonicalJson(reference)) ||
+      (!addedTables.has(reference.targetTable) && reference.required !== false)
   );
   if (canonicalJson(beforeCodecs ?? []) !== canonicalJson(oldCodecs)) return false;
   const appended = (afterJson ?? []).slice(beforeJson?.length ?? 0);
@@ -91,7 +106,8 @@ function compatibleField(
     if (!reference.variants || !next.variants) return false;
     const variants = Object.fromEntries(
       Object.entries(next.variants).filter(
-        ([key, target]) => !(key === target && addedTables.has(target))
+        ([key, target]) =>
+          Object.hasOwn(reference.variants ?? {}, key) || !target || !addedTables.has(target)
       )
     );
     return canonicalJson(reference) === canonicalJson({ ...next, variants });
@@ -136,7 +152,7 @@ export function replicaProfileUpgrade(
     const oldIds = new Set(old.fields.map(field => field.id));
     for (const field of old.fields)
       if (
-        !compatibleField(
+        !compatibleReplicaField(
           field,
           current.fields.find(item => item.id === field.id),
           addedTables,

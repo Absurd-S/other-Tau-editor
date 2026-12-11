@@ -362,41 +362,67 @@ export default class PdfTable {
   }
 
   static async removePdf(db: Database.Database, id: number): Promise<number> {
-    if (db.inTransaction) throw new Error("PDF 删除准备不能持有业务事务");
-    const row = () =>
-      db.prepare("SELECT * FROM pdfs WHERE id=?").safeIntegers(true).get(id) as
-        | Record<string, NativeScalar>
-        | undefined;
-    const original = row();
-    if (!original) return 0;
-    const thumbnailPath = this.getThumbnailPath(db, id, fileIdentity(original));
-    const fingerprint = (value: Record<string, NativeScalar> | undefined) =>
-      value && canonicalJson(Object.entries(value).map(([key, value]) => [key, sqlValue(value)]));
-    const before = fingerprint(original);
-    const removeAnnotations = db.prepare("DELETE FROM pdf_annotations WHERE pdf_id = ?");
-    const removeBookmarks = db.prepare("DELETE FROM pdf_bookmarks WHERE pdf_id = ?");
-    const removePdf = db.prepare("DELETE FROM pdfs WHERE id = ?");
-    const changes = await ChatSessionTable.removeDomainWithOwner(db, "pdf-chat", String(id), () => {
-      if (fingerprint(row()) !== before)
-        throw new Error("删除准备期间 PDF 已变化，原资料保留，请重试");
-      removeAnnotations.run(id);
-      removeBookmarks.run(id);
-      const result = removePdf.run(id);
-      if (result.changes > 0) {
-        EntityLineageTable.removeFromSrc(db, { kind: "pdf", id }, "discussed_in");
-        Operation.insertOperation(db, "pdf", "delete", id, Date.now());
+    const startedAt = Date.now();
+    const context = { databaseName: basename(db.name), pdfId: id };
+    let stage = "database";
+    let changes = 0;
+    log.info("[pdf-delete] database.start", context);
+    try {
+      if (db.inTransaction) throw new Error("PDF 删除准备不能持有业务事务");
+      const row = () =>
+        db.prepare("SELECT * FROM pdfs WHERE id=?").safeIntegers(true).get(id) as
+          | Record<string, NativeScalar>
+          | undefined;
+      const original = row();
+      if (!original) return 0;
+      const thumbnailPath = this.getThumbnailPath(db, id, fileIdentity(original));
+      const fingerprint = (value: Record<string, NativeScalar> | undefined) =>
+        value && canonicalJson(Object.entries(value).map(([key, value]) => [key, sqlValue(value)]));
+      const before = fingerprint(original);
+      const removeAnnotations = db.prepare("DELETE FROM pdf_annotations WHERE pdf_id = ?");
+      const removeBookmarks = db.prepare("DELETE FROM pdf_bookmarks WHERE pdf_id = ?");
+      const removePdf = db.prepare("DELETE FROM pdfs WHERE id = ?");
+      changes = await ChatSessionTable.removeDomainWithOwner(db, "pdf-chat", String(id), () => {
+        if (fingerprint(row()) !== before)
+          throw new Error("删除准备期间 PDF 已变化，原资料保留，请重试");
+        removeAnnotations.run(id);
+        removeBookmarks.run(id);
+        const result = removePdf.run(id);
+        if (result.changes > 0) {
+          EntityLineageTable.removeFromSrc(db, { kind: "pdf", id }, "discussed_in");
+          Operation.insertOperation(db, "pdf", "delete", id, Date.now());
+        }
+        return result.changes;
+      });
+      log.info("[pdf-delete] database.committed", {
+        ...context,
+        changes,
+        elapsedMs: Date.now() - startedAt,
+      });
+      if (changes > 0) {
+        stage = "index-cleanup";
+        pdfIndexDBManager.deleteDatabase(basename(db.name), id);
+        stage = "thumbnail-cleanup";
+        try {
+          rmSync(thumbnailPath, { force: true });
+        } catch (error) {
+          log.error(`[PdfTable] 删除缩略图失败: id=${id}, ${error}`);
+        }
       }
-      return result.changes;
-    });
-    if (changes > 0) {
-      pdfIndexDBManager.deleteDatabase(basename(db.name), id);
-      try {
-        rmSync(thumbnailPath, { force: true });
-      } catch (error) {
-        log.error(`[PdfTable] 删除缩略图失败: id=${id}, ${error}`);
-      }
+      log.info("[pdf-delete] database.done", {
+        ...context,
+        changes,
+        elapsedMs: Date.now() - startedAt,
+      });
+      return changes;
+    } catch (error) {
+      log.error(
+        "[pdf-delete] database.failed",
+        { ...context, stage, changes, elapsedMs: Date.now() - startedAt },
+        error
+      );
+      throw error;
     }
-    return changes;
   }
 
   static getPdfAnnotationById(db: Database.Database, id: number): PdfAnnotation {

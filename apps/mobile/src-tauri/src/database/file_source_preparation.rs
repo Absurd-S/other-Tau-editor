@@ -25,6 +25,7 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
     let table = match request.table.as_str() {
         "diary_entries" => "diary_entries",
         "articles" => "articles",
+        "ebook_annotations" => "ebook_annotations",
         "audio_note_sources" => "audio_note_sources",
         "video_notes" => "video_notes",
         "web_link" => "web_link",
@@ -49,6 +50,8 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         match request.column.as_deref() {
             Some("prompt") => "prompt",
             Some("detail") => "detail",
+            Some("answerRich") => "answerRich",
+            Some("explanationRich") => "explanationRich",
             _ => return Err("闪卡题面字段无效".into()),
         }
     } else {
@@ -101,7 +104,30 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             "legacy-media-source",
             &format!("{table}:{id}"),
         )?;
-        if table == "vibe_learning_resources" {
+        if table == "ebook_annotations" {
+            let notes = meta["notes"].as_array().ok_or("电子书批注笔记不是列表")?;
+            let mut ids = std::collections::HashSet::new();
+            for note in notes {
+                let note_id = note["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or("电子书笔记身份无效")?;
+                if !ids.insert(note_id) {
+                    return Err("电子书笔记身份重复".into());
+                }
+                super::content_contracts::validate_inline(&note["note"], &note["contracts"])?;
+                crate::library_resources::check_content_references(
+                    &tx,
+                    &note["note"],
+                    &note["contracts"],
+                )?;
+            }
+            tx.execute(
+                "UPDATE ebook_annotations SET notes=?1 WHERE id=?2",
+                rusqlite::params![meta["notes"].to_string(), id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else if table == "vibe_learning_resources" {
             let kind: Option<String> = tx
                 .query_row(
                     "SELECT source_type FROM vibe_learning_resources WHERE id=?1",
@@ -204,7 +230,11 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
                 &meta["contracts"],
             )?;
             let update = if ["flashcards", "vl_quiz_item"].contains(&table) {
-                format!("UPDATE {table} SET {column}=?1,{column}_contracts=?2 WHERE id=?3")
+                if ["answerRich", "explanationRich"].contains(&column) {
+                    format!("UPDATE {table} SET data=json_set(data,'$.{column}',json(?1),'$.{column}Contracts',json(?2)) WHERE id=?3")
+                } else {
+                    format!("UPDATE {table} SET {column}=?1,{column}_contracts=?2 WHERE id=?3")
+                }
             } else {
                 format!("UPDATE {table} SET desc=?1,desc_contracts=?2 WHERE id=?3")
             };
@@ -278,11 +308,29 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             .map_err(|e| e.to_string())?;
         let diary_selection =
             format!("id,CAST(COALESCE({column},'{{\"type\":\"absent\"}}') AS BLOB),'{{}}'");
-        let flashcard_selection = format!("id,CAST(json_object('type','inline','raw',{column},'contracts',json({column}_contracts)) AS BLOB),'{{}}'");
+        let rich = ["answerRich", "explanationRich"].contains(&column);
+        let value = if rich {
+            format!("json_extract(data,'$.{column}')")
+        } else {
+            column.to_string()
+        };
+        let contracts = if rich {
+            format!("COALESCE(json_extract(data,'$.{column}Contracts'),'{{}}')")
+        } else {
+            format!("{column}_contracts")
+        };
+        let flashcard_selection = format!("id,CAST(json_object('type','inline','raw',{value},'contracts',json({contracts})) AS BLOB),'{{}}'");
+        let present = if rich {
+            format!("AND json_type(data,'$.{column}') IS NOT NULL")
+        } else {
+            String::new()
+        };
         let selection = if ["flashcards", "vl_quiz_item"].contains(&table) {
             flashcard_selection.as_str()
         } else if ["project", "database_item", "vibe_learning_project"].contains(&table) {
             "id,CAST(json_object('type','inline','content',json(COALESCE(desc,'[]')),'contracts',json(desc_contracts)) AS BLOB),'{}'"
+        } else if table == "ebook_annotations" {
+            "id,CAST(json_object('type','inline-notes','notes',json(notes)) AS BLOB),'{}'"
         } else if table == "vibe_learning_resources" {
             "id,CAST(json_object('type','learning','originalPath',original_path,'sourceType',source_type,'sourceMetaInfo',source_meta_info,'sourceContentId',source_content_id,'thumbnailResource',thumbnail_resource,'markdownResource',markdown_resource,'markdownPath',markdown_path) AS BLOB),'{}'"
         } else if table == "data_tables" {
@@ -302,7 +350,7 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         };
         let mut statement = tx
             .prepare(&format!(
-                "SELECT {selection} FROM {table} WHERE (?1 IS NULL OR id>?1) ORDER BY id LIMIT 16"
+                "SELECT {selection} FROM {table} WHERE (?1 IS NULL OR id>?1) {present} ORDER BY id LIMIT 16"
             ))
             .map_err(|e| e.to_string())?;
         let rows = statement

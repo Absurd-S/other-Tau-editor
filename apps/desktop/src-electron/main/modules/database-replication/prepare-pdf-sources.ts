@@ -497,6 +497,7 @@ export function prepareLegacyPdfBookmarks(
 export async function prepareLegacyPdfSources(
   db: Database.Database,
   input: Parameters<typeof prepareReplicaFileSource>[1] & {
+    readonly table?: "pdfs" | "ebooks";
     readonly source: string;
     readonly limit?: number;
     readonly after?: string;
@@ -507,6 +508,7 @@ export async function prepareLegacyPdfSources(
   hasMore: boolean;
   after?: string;
 }> {
+  const table = input.table ?? "pdfs";
   const limit = input.limit ?? 16;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 64)
     throw new Error("PDF 资源准备分页预算无效");
@@ -514,11 +516,13 @@ export async function prepareLegacyPdfSources(
   if (db.inTransaction) throw new Error("PDF 资源准备不能持有业务写锁");
   const check = preparationCheck(db, input.source, input.check);
   check();
-  const archive = new RecoveryRowStore(db, input.source, new Set(["pdfs"]));
+  const archive = new RecoveryRowStore(db, input.source, new Set([table]));
   const rows = db.transaction(() => {
     check();
     return (
-      db.prepare(sourcePage).all({ after: input.after ?? null, limit: limit + 1 }) as {
+      db
+        .prepare(sourcePage.replace("FROM pdfs", `FROM ${table}`))
+        .all({ after: input.after ?? null, limit: limit + 1 }) as {
         id: string;
         reference: Buffer;
         invalid: number;
@@ -526,7 +530,7 @@ export async function prepareLegacyPdfSources(
       }[]
     ).map(row => ({
       ...row,
-      fingerprint: archive.fingerprint({ table: "pdfs", key: [BigInt(row.id)] }),
+      fingerprint: archive.fingerprint({ table, key: [BigInt(row.id)] }),
     }));
   })();
   const prepared: { id: string; reference: string; original: string }[] = [];
@@ -549,7 +553,7 @@ export async function prepareLegacyPdfSources(
         throw new Error("PDF 资源清单缺失，原引用保留");
       continue;
     }
-    const ref = { table: "pdfs", key: [BigInt(row.id)] };
+    const ref = { table, key: [BigInt(row.id)] };
     const fingerprint = () => db.transaction(() => archive.fingerprint(ref))();
     const current = () => {
       check();
@@ -560,8 +564,8 @@ export async function prepareLegacyPdfSources(
     current();
     const original = db.transaction(() => {
       current();
-      const record = archive.capture(ref, "legacy-pdf-source", `pdfs:${row.id}`);
-      db.prepare("UPDATE pdfs SET file_path=? WHERE id=?").run(reference, BigInt(row.id));
+      const record = archive.capture(ref, "legacy-pdf-source", `${table}:${row.id}`);
+      db.prepare(`UPDATE ${table} SET file_path=? WHERE id=?`).run(reference, BigInt(row.id));
       return record.id;
     })();
     prepared.push({ id: String(row.id), reference, original });

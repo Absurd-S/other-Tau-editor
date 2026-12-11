@@ -35,6 +35,8 @@ import { bindContentWriteConnection } from "./content-events";
 import { createContentAgentCommands } from "./content-runtime/agent/commands";
 import { DATA_TABLE_REPLICA_CHANGED_EVENT } from "./data-table-events";
 import { executeDatabaseCommand, executeDatabaseCommandWithReads } from "./database-command";
+import { recoverLibraryDownload } from "../services/library-storage/sync-download";
+import EbookTable from "./tables/ebook";
 import { shouldVacuumDatabase } from "./database-maintenance";
 import { broadcastDatabaseChange } from "./database-notifications";
 import {
@@ -542,13 +544,16 @@ class DatabaseModule implements Module {
       broadcastDatabaseChange("pdf:changed", dbName);
     }
     if (
-      /^(create-empty-video-note|update-video-note|delete-video-note|update-video-note-.*|import-video-note-captions|video-note-item:(create|update|delete)|create-audio-note|delete-audio-note|update-audio-note-.*|import-audio-note-captions|audio-note-item:(create|update|delete)|video-source:relink-local|create-project|update-project|delete-project|add-root-project-item|add-child-project-item|add-ref-root-project-item|add-ref-child-project-item|remove-root-project-item|remove-child-project-item|delete-project-item|delete-project-items-not-in-any-project|project:mutate-document|project:add-online-media|move-project-tree-item|update-project-item|project-item:update-metadata|audio-note:find-or-create|media-note:(patch-meta|batch-update|record-open|rename-tag|delete-tag|delete-batch|link-to-project|relink-local|create-item|import-folder-items|save-cover|save-transcript-if-empty))$/.test(
+      /^(create-empty-video-note|update-video-note|delete-video-note|update-video-note-.*|import-video-note-captions|video-note-item:(create|update|delete)|create-audio-note|delete-audio-note|update-audio-note-.*|import-audio-note-captions|audio-note-item:(create|update|delete)|video-source:relink-local|create-project|update-project|delete-project|add-root-project-item|add-child-project-item|add-ref-root-project-item|add-ref-child-project-item|remove-root-project-item|remove-child-project-item|delete-project-item|delete-project-items-not-in-any-project|project:mutate-document|project:remove-batch|project:add-online-media|move-project-tree-item|update-project-item|project-item:update-metadata|audio-note:find-or-create|media-note:(patch-meta|batch-update|record-open|rename-tag|delete-tag|delete-batch|delete-selected|link-to-project|relink-local|create-item|import-folder-items|save-cover|save-transcript-if-empty))$/.test(
         eventName
       )
     ) {
       broadcastDatabaseChange("media-note:changed", dbName, {
         projectsChanged:
-          eventName === "media-note:delete-batch" || eventName === "media-note:link-to-project",
+          eventName === "media-note:delete-batch" ||
+          eventName === "media-note:delete-selected" ||
+          eventName === "project:remove-batch" ||
+          eventName === "media-note:link-to-project",
       });
     }
     if (eventName === "media-note:record-progress" && connectionId) {
@@ -713,6 +718,7 @@ class DatabaseModule implements Module {
       ArticleTable,
       ProjectTable,
       PdfTable,
+      EbookTable,
       DailyNoteTable,
       DiaryTable,
       ChatGroupTable,
@@ -1062,6 +1068,7 @@ class DatabaseModule implements Module {
     if (pending) return pending;
     const task = Promise.resolve()
       .then(async () => {
+        await recoverLibraryDownload(libraryRegistry, name, allowOwnedSync);
         await (await import("./domain-events")).default.init();
         const database = await this.openRawDatabase(
           name,

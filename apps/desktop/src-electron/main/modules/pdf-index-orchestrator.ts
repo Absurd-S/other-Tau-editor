@@ -185,16 +185,13 @@ class PdfIndexOrchestrator implements Module {
       await fs.access(resolvedPath);
       check();
       return resolvedPath;
-    } catch {
+    } catch (error) {
+      const details = { pdfId: pdf.id, error };
       if (!pdf.isLocal && pdf.remoteUrl) {
-        log.info(
-          `[PdfIndexOrchestrator] Skip remote PDF because cache path is missing: pdfId=${pdf.id}, fileName=${pdf.fileName}, path=${candidatePath}`
-        );
+        log.info("[PdfIndexOrchestrator] Remote PDF cache unavailable", details);
         return null;
       }
-      log.warn(
-        `[PdfIndexOrchestrator] Skip PDF because local file is missing: pdfId=${pdf.id}, fileName=${pdf.fileName}, path=${candidatePath}`
-      );
+      log.warn("[PdfIndexOrchestrator] Local PDF path unavailable", details);
       return null;
     }
   }

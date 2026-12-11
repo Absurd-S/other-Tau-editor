@@ -2,21 +2,17 @@
 
 import type { MentionRef } from "@tau/shared/chat-core";
 import type { WorkspaceMessageKey } from "./workspace.messages";
+import type { ContentChatTarget } from "../../services/aiChat/chatStore";
 
-export interface ContentChatTarget {
-  contentId: number;
-  entityType: MentionRef["entityType"];
-  entityId: number;
-  title: string;
-  /** 选中的原文；缺省表示整篇提问 */
-  quote?: string;
-}
+export type { ContentChatTarget };
 
 export const CONTENT_KIND_TITLE_KEYS: Record<MentionRef["entityType"], WorkspaceMessageKey> = {
   card: "content.card",
   article: "content.article",
   "project-item": "content.project-item",
   diary: "content.diary",
+  "video-note-item": "content.video-note-item",
+  "audio-note-item": "content.audio-note-item",
 };
 export interface ContentQuickPrompt {
   id: string;

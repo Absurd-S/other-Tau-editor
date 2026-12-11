@@ -1,4 +1,13 @@
-import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { useMemoizedFn } from "ahooks";
 import type { ProjectItem, Whiteboard } from "@/types";
@@ -17,12 +26,24 @@ import {
 } from "./visibleProjectTree";
 import { useAnimatedProjectTreeRows } from "./useAnimatedProjectTreeRows";
 import { useProjectTreeRowItems } from "./useProjectTreeRowItems";
+import { projectNodeSelectionKey } from "./projectBatchModel";
 import { useProjectsI18n } from "@/features/projects/i18n";
+import { projectTagNodeIds } from "./projectTags";
+
+export interface ProjectTreeSelection {
+  selecting: boolean;
+  rootNodeIds: ReadonlySet<string>;
+  inheritedNodeIds: ReadonlySet<string>;
+  descendantCounts: ReadonlyMap<string, number>;
+  onToggle(nodeId: string, shiftKey: boolean): void;
+  onStartMultiSelect(nodeId: string): void;
+}
 
 interface ProjectTreeRowsProps {
   projectId: number;
   databaseName: string;
   treeData: ProjectTreeData;
+  tagFilter?: string | null;
   activeItemId?: number;
   activeAncestorIds?: ReadonlySet<number>;
   whiteboards: Whiteboard[];
@@ -31,12 +52,15 @@ interface ProjectTreeRowsProps {
   onLinkDocument?: (parentProjectItemId: number) => void;
   refreshProject: () => void;
   metadataError?: boolean;
+  selection?: ProjectTreeSelection;
+  visibleSelectionKeysRef?: MutableRefObject<string[]>;
 }
 
 export const ProjectTreeRows = memo(function ProjectTreeRows({
   projectId,
   databaseName,
   treeData,
+  tagFilter = null,
   activeItemId,
   activeAncestorIds,
   whiteboards,
@@ -45,9 +69,34 @@ export const ProjectTreeRows = memo(function ProjectTreeRows({
   onLinkDocument,
   refreshProject,
   metadataError,
+  selection,
+  visibleSelectionKeysRef,
 }: ProjectTreeRowsProps) {
   const viewport = useRef<HTMLDivElement>(null);
   const { t } = useProjectsI18n();
+  const includedNodeIds = useMemo(
+    () => (tagFilter === null ? undefined : projectTagNodeIds(treeData, tagFilter)),
+    [treeData, tagFilter]
+  );
+  const [filterExpansion, setFilterExpansion] = useState({
+    tag: tagFilter,
+    collapsed: new Set<string>(),
+  });
+  const filteredCollapsed = useMemo(
+    () => (filterExpansion.tag === tagFilter ? filterExpansion.collapsed : new Set<string>()),
+    [filterExpansion, tagFilter]
+  );
+  useEffect(() => {
+    setFilterExpansion({ tag: tagFilter, collapsed: new Set() });
+  }, [tagFilter]);
+  const setFilteredOpen = useMemoizedFn((mountKey: string, open: boolean) => {
+    setFilterExpansion(current => {
+      const collapsed = new Set(current.tag === tagFilter ? current.collapsed : []);
+      if (open) collapsed.delete(mountKey);
+      else collapsed.add(mountKey);
+      return { tag: tagFilter, collapsed };
+    });
+  });
   const branchKeys = useMemo(
     () =>
       [...treeData.itemMap.values()]
@@ -69,6 +118,7 @@ export const ProjectTreeRows = memo(function ProjectTreeRows({
       visibleProjectTreeRows(
         treeData,
         node => {
+          if (includedNodeIds) return !filteredCollapsed.has(node.mountKey);
           if (!persisted.current.values.has(node.item.id))
             persisted.current.values.set(
               node.item.id,
@@ -80,9 +130,10 @@ export const ProjectTreeRows = memo(function ProjectTreeRows({
             node.path.length === 1
           );
         },
-        id => Boolean(review?.marksUnder(id).length)
+        id => Boolean(review?.marksUnder(id).length),
+        includedNodeIds
       ),
-    [treeData, expandedBranches, databaseName, review]
+    [treeData, expandedBranches, databaseName, review, includedNodeIds, filteredCollapsed]
   );
   const elements = useRef(new Map<string, HTMLElement>());
   const animation = useAnimatedProjectTreeRows(desired, elements, viewport);
@@ -110,6 +161,12 @@ export const ProjectTreeRows = memo(function ProjectTreeRows({
     return next;
   }, [animation.rows, desiredByKey, effectivePins, treeData.nodeMap]);
   const rows = retention.rows;
+  useEffect(() => {
+    if (!visibleSelectionKeysRef) return;
+    visibleSelectionKeysRef.current = desired.flatMap(row =>
+      row.kind === "item" ? [projectNodeSelectionKey(row.node)] : []
+    );
+  }, [desired, visibleSelectionKeysRef]);
   const getActiveItemId = useMemoizedFn(() => activeItemId);
   const onInteractionChange = useMemoizedFn((key: string, active: boolean) => {
     setPinned(previous => {
@@ -178,6 +235,9 @@ export const ProjectTreeRows = memo(function ProjectTreeRows({
           {t("tree.loadFailed")} · {t("tree.retry")}
         </button>
       ) : null}
+      {tagFilter !== null && desired.length === 0 && !metadataError && (
+        <p className="text-tau-meta text-ink-3 px-2 py-4">{t("tagFilter.noDocuments")}</p>
+      )}
       <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
         {virtualRows.map(virtualRow => {
           const row = rows[virtualRow.index];
@@ -212,7 +272,7 @@ export const ProjectTreeRows = memo(function ProjectTreeRows({
                 }}
               >
                 <div className="min-h-0">
-                  <div className="relative pb-[2px]">
+                  <div className="relative pb-[3px]">
                     {row.ancestors.map((id, depth) => {
                       const next = rows[virtualRow.index + 1];
                       const continues =
@@ -249,11 +309,23 @@ export const ProjectTreeRows = memo(function ProjectTreeRows({
                         projectItem={rowItems.items.get(node.item.id)!}
                         metadata={node.item}
                         mountKey={row.key}
+                        selectionKey={projectNodeSelectionKey(node)}
                         projectItemId={node.item.id}
                         parentProjectItemId={node.parentId}
                         isRoot={node.isRoot}
                         path={node.path}
                         parentChildren={node.parentChildren}
+                        expanded={
+                          includedNodeIds ? !filteredCollapsed.has(node.mountKey) : undefined
+                        }
+                        hasVisibleChildren={
+                          includedNodeIds
+                            ? node.children.some(child => includedNodeIds.has(child.nodeId))
+                            : undefined
+                        }
+                        onExpandedChange={
+                          includedNodeIds ? open => setFilteredOpen(node.mountKey, open) : undefined
+                        }
                         isActive={node.item.id === activeItemId}
                         onProjectItemChange={onProjectItemChange}
                         onOpenItem={onOpenItem}
@@ -262,6 +334,12 @@ export const ProjectTreeRows = memo(function ProjectTreeRows({
                         refreshProject={refreshProject}
                         onInteractionChange={onInteractionChange}
                         getActiveItemId={getActiveItemId}
+                        selecting={selection?.selecting}
+                        isRootSelected={selection?.rootNodeIds.has(node.nodeId)}
+                        isInherited={selection?.inheritedNodeIds.has(node.nodeId)}
+                        descendantCount={selection?.descendantCounts.get(node.nodeId)}
+                        onToggleSelect={selection?.onToggle}
+                        onStartMultiSelect={selection?.onStartMultiSelect}
                       />
                     ) : (
                       <div

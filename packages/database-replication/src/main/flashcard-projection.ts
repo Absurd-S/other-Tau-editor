@@ -1,8 +1,16 @@
 import { diagnoseReplicaDatabase } from "../diagnostics";
 import type Database from "better-sqlite3";
+import rebaseScheduleSql from "@tau/db-schema/src/flashcard-schedule-rebase.sql?raw";
+import {
+  extractCardSrs,
+  normalizeScheduleConfig,
+  scheduleCardReview,
+  type FlashcardSrsState,
+} from "@tau/shared/flashcard-schedule";
 import seedScheduleSql from "@tau/db-schema/src/flashcard-schedule-seed.sql?raw";
 import { mainReplicaMaterial } from "./registration";
 import {
+  canonicalJson,
   compareStamp,
   compareText,
   nativeValue,
@@ -21,7 +29,8 @@ import { ReplicaRows } from "../rows";
 import type { ReplicaProjector } from "../projections";
 
 interface Seed {
-  version: 1;
+  version: 1 | 2;
+  srs?: FlashcardSrsState;
   dueTime: number;
   lastReviewTime: number | null;
   reviewCount: number;
@@ -37,7 +46,7 @@ export function readFlashcardScheduleSeed(raw: unknown): Seed {
   if (!value || typeof value !== "object") throw new Error("闪卡排期起点无效");
   const seed = value as Partial<Seed>;
   if (
-    seed.version !== 1 ||
+    ![1, 2].includes(Number(seed.version)) ||
     !integer(seed.dueTime) ||
     (seed.lastReviewTime !== null && !integer(seed.lastReviewTime)) ||
     !integer(seed.reviewCount) ||
@@ -60,7 +69,7 @@ export function prepareLegacyFlashcardSchedules(db: Database.Database, check: ()
   while (true) {
     check();
     const rows = read.all() as { id: bigint }[];
-    if (!rows.length) return;
+    if (!rows.length) break;
     db.transaction(() => {
       for (const row of rows) {
         if (
@@ -81,6 +90,15 @@ export function prepareLegacyFlashcardSchedules(db: Database.Database, check: ()
       check();
     })();
   }
+  for (const { id } of db
+    .prepare(
+      "SELECT id FROM flashcards WHERE json_extract(schedule_seed,'$.version')=2 OR EXISTS(SELECT 1 FROM flashcard_reviews r WHERE r.card_id=flashcards.id AND r.schedule_version=2)"
+    )
+    .safeIntegers(true)
+    .all() as { id: bigint }[]) {
+    check();
+    db.prepare(rebaseScheduleSql).run(id);
+  }
 }
 
 type Review = {
@@ -88,6 +106,7 @@ type Review = {
   rating: string;
   review_time: bigint;
   schedule_version: bigint | null;
+  schedule_context: string | null;
   row: LogicalRow;
 };
 
@@ -117,7 +136,7 @@ export function flashcardReplicaProjection(
       if (!definition) throw new Error("闪卡评分声明缺失");
       const read = db
         .prepare(
-          "SELECT card_id,rating,review_time,schedule_version FROM flashcard_reviews WHERE id=?"
+          "SELECT card_id,rating,review_time,schedule_version,schedule_context FROM flashcard_reviews WHERE id=?"
         )
         .safeIntegers(true);
       for (const row of rows.inTable("flashcard_reviews")) {
@@ -127,17 +146,30 @@ export function flashcardReplicaProjection(
         const value = read.get(nativeValue(key[0])) as Omit<Review, "row"> | undefined;
         if (!value) throw new Error("闪卡评分事实未物化");
         if (value.schedule_version === null) continue;
-        if (value.schedule_version !== 1n) throw new Error("闪卡评分算法版本不兼容，原输入保留");
+        if (value.schedule_version !== 1n && value.schedule_version !== 2n)
+          throw new Error("闪卡评分算法版本不兼容，原输入保留");
         const list = reviews.get(value.card_id) ?? [];
         list.push({ ...value, row });
         reviews.set(value.card_id, list);
+      }
+      const seedField = profile.tables
+        .find(table => table.name === "flashcards")
+        ?.fields.find(field => field.columns.includes("schedule_seed"));
+      if (!seedField) throw new Error("闪卡共同起点声明缺失");
+      const seedStamps = new Map<bigint, import("@tau/db-schema/replication").Stamp>();
+      for (const row of rows.inTable("flashcards")) {
+        if (row.deleted) continue;
+        const address = rows.byReference(row.ref)?.local;
+        const stamp = row.fields[seedField.id]?.stamp;
+        if (address?.length === 1 && stamp)
+          seedStamps.set(BigInt(String(nativeValue(address[0]))), stamp);
       }
       const cards = db
         .prepare("SELECT id,schedule_seed,suspended FROM flashcards")
         .safeIntegers(true)
         .all() as { id: bigint; schedule_seed: string | null; suspended: bigint }[];
       const update = db.prepare(
-        "UPDATE flashcards SET due_time=?,last_review_time=?,review_count=?,memory_stability=?,memory_difficulty=?,status=?,reference_summary=? WHERE id=? AND (due_time IS NOT ? OR last_review_time IS NOT ? OR review_count IS NOT ? OR memory_stability IS NOT ? OR memory_difficulty IS NOT ? OR status IS NOT ? OR reference_summary IS NOT ?)"
+        "UPDATE flashcards SET due_time=?,last_review_time=?,review_count=?,memory_stability=?,memory_difficulty=?,status=?,reference_summary=?,schedule_srs=? WHERE id=? AND (due_time IS NOT ? OR last_review_time IS NOT ? OR review_count IS NOT ? OR memory_stability IS NOT ? OR memory_difficulty IS NOT ? OR status IS NOT ? OR reference_summary IS NOT ? OR schedule_srs IS NOT ?)"
       );
       let changed = false;
       for (const card of cards) {
@@ -148,7 +180,16 @@ export function flashcardReplicaProjection(
           stability = seed.stability,
           difficulty = seed.difficulty,
           status = seed.status;
-        const ordered = reviews.get(card.id) ?? [];
+        let srs = extractCardSrs({ srs: seed.srs });
+        let projectedSrs = seed.srs !== undefined;
+        const ordered = (reviews.get(card.id) ?? []).filter(review => {
+          if (seed.version !== 2) return true;
+          const stamp = seedStamps.get(card.id);
+          if (!stamp) throw new Error("闪卡重置起点缺少逻辑版本");
+          return (
+            review.row.lifecycle.clock !== "0" && compareStamp(review.row.lifecycle, stamp) > 0
+          );
+        });
         ordered.sort(
           (left, right) =>
             compareStamp(left.row.lifecycle, right.row.lifecycle) ||
@@ -165,17 +206,57 @@ export function flashcardReplicaProjection(
           if (!["hard", "struggle", "normal", "easy"].includes(review.rating))
             throw new Error("闪卡评分无效");
           recomputed++;
-          const next = fsrsSchedule(
-            stability !== null && difficulty !== null ? { stability, difficulty } : null,
-            fsrsElapsedDays(last, time),
-            fsrsGradeOf(review.rating as "hard" | "struggle" | "normal" | "easy")
-          );
-          due = time + fsrsIntervalMs(next.intervalDays);
-          last = time;
-          count++;
-          stability = next.stability;
-          difficulty = next.difficulty;
-          status = fsrsStatusAfter(next.intervalDays);
+          if (review.schedule_version === 2n) {
+            if (typeof review.schedule_context !== "string")
+              throw new Error("闪卡评分缺少调度上下文");
+            const context = JSON.parse(review.schedule_context);
+            if (
+              !context ||
+              !integer(context.cardId) ||
+              typeof context.timeZone !== "string" ||
+              !context.config ||
+              typeof context.config !== "object"
+            )
+              throw new Error("闪卡评分调度上下文无效");
+            const config = normalizeScheduleConfig(context.config);
+            if (canonicalJson(config) !== canonicalJson(context.config))
+              throw new Error("闪卡评分调度配置无效");
+            const outcome = scheduleCardReview(
+              {
+                id: context.cardId,
+                status,
+                reviewCount: count,
+                memoryStability: stability,
+                memoryDifficulty: difficulty,
+                lastReviewTime: last,
+                srs,
+              },
+              review.rating as "hard" | "struggle" | "normal" | "easy",
+              time,
+              config,
+              context.timeZone
+            );
+            due = outcome.dueTime;
+            last = time;
+            count++;
+            stability = outcome.stability;
+            difficulty = outcome.difficulty;
+            status = outcome.status;
+            srs = outcome.srs;
+            projectedSrs = true;
+          } else {
+            const next = fsrsSchedule(
+              stability !== null && difficulty !== null ? { stability, difficulty } : null,
+              fsrsElapsedDays(last, time),
+              fsrsGradeOf(review.rating as "hard" | "struggle" | "normal" | "easy")
+            );
+            due = time + fsrsIntervalMs(next.intervalDays);
+            last = time;
+            count++;
+            stability = next.stability;
+            difficulty = next.difficulty;
+            status = fsrsStatusAfter(next.intervalDays);
+          }
           if (
             !integer(due) ||
             !integer(count) ||
@@ -198,6 +279,7 @@ export function flashcardReplicaProjection(
           difficulty,
           card.suspended === 1n ? "suspended" : status,
           titles.join(" · ") || null,
+          projectedSrs ? canonicalJson({ learning: srs.learning, lapses: srs.lapses }) : null,
         ] as const;
         changed = Boolean(update.run(...state, card.id, ...state).changes) || changed;
       }

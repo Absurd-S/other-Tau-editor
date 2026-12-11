@@ -1,13 +1,13 @@
 import { useProjectsI18n } from "@/features/projects/i18n";
 import { useContext, useEffect, useState, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Network, House, ListTree, Plus } from "lucide-react";
+import { Network, House, ListChecks, ListTree, Plus, Trash2 } from "lucide-react";
 import { ChevronDown } from "lucide-react";
 import { WHITEBOARD_DOCUMENT_VERSION } from "@tau/whiteboard";
 import { DEFAULT_COLUMNS, DEFAULT_ROWS } from "@/constants";
-import { ProjectTreeRows } from "./ProjectTreeRows";
+import { ProjectTreeRows, type ProjectTreeSelection } from "./ProjectTreeRows";
 import { ProjectReviewContext } from "../../../review/ProjectReviewContext";
-import { If } from "@tau/ui";
+import { Button, If, cn } from "@tau/ui";
 import { ResizableAndHideableSidebar as ResizeableAndHideableSidebar } from "@tau/ui";
 
 import { CreateProjectItem, EProjectItemType, Project as IProject, Whiteboard } from "@/types";
@@ -44,6 +44,11 @@ import {
   getProjectItemById,
   linkMediaNotesToProject,
 } from "@/commands";
+import { BatchDeleteDialog } from "@/features/shared/list/BatchControls";
+import { useBatchSelection } from "@/features/shared/list/useBatchSelection";
+import { useListI18n } from "@/features/shared/list/i18n";
+import { analyzeProjectTreeSelection, projectNodeSelectionKey } from "./projectBatchModel";
+import { useProjectBatchDelete } from "./useProjectBatchDelete";
 import {
   useProjectDetail,
   useProjectsList,
@@ -65,7 +70,8 @@ import { getDatabaseConnection } from "@/services/command-context";
 import type { MediaNoteEntry } from "@/types/media-note";
 import { useCreatePdfRecord } from "@/features/pdfs/queries";
 import ProjectMindMapView from "./ProjectMindMapView";
-import { useProjectTreeData } from "./useProjectTreeData";
+import { useProjectTree } from "./useProjectTreeData";
+import { ActiveProjectTagFilter, ProjectTagFilter } from "./ProjectTagFilter";
 import { useProjectTreeReveal } from "./useProjectTreeReveal";
 import { useProjectContext } from "../ProjectContext";
 import { usePage } from "@/page/PageProvider";
@@ -78,12 +84,14 @@ const mediaLinkCommands = { linkMediaNotesToProject, getProjectById };
 const Project = () => {
   const uploadResource = useUploadResource();
   const { t } = useProjectsI18n();
+  const { t: tList } = useListI18n();
   const { projectId: id, itemId } = useProjectContext();
   const reviewTree = useContext(ProjectReviewContext);
   const { navigator } = usePage();
   const { setting } = useSettingStore(state => ({ setting: state.setting }));
   const databaseName = setting.database.active;
   const mediaLink = useDatabaseCommands(mediaLinkCommands, databaseName);
+  const { connectionId: batchConnectionId } = mediaLink;
   // 收起/展开入口在标题栏面包屑（ProjectDetailView），此处只读
   const hideSidebar = useProjectTreeStore(selectTreeCollapsed);
   const [sidebarWidth, setSidebarWidth] = useLocalStorageState("project-list-sidebar-width", {
@@ -97,6 +105,7 @@ const Project = () => {
   const { whiteboards } = useProjectRefWhiteboards();
   const createPdf = useCreatePdfRecord();
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [linkDialogParentId, setLinkDialogParentId] = useState<number | null>(null);
   const [addingParentProjectItemId, setAddingParentProjectItemId] = useState<number | undefined>(
     undefined
@@ -143,7 +152,8 @@ const Project = () => {
     error: treeError,
     reload: reloadProjectTree,
     updateItem,
-  } = useProjectTreeData(project);
+    tagCounts,
+  } = useProjectTree();
   const openItem = useMemoizedFn((itemId: number) => {
     navigator.push("project-detail", { id: Number(id), itemId });
   });
@@ -152,6 +162,63 @@ const Project = () => {
     databaseName,
     itemId,
     treeData
+  );
+
+  const visibleSelectionKeysRef = useRef<string[]>([]);
+  const selectionKeys = useMemo(
+    () => [...new Set([...treeData.nodeMap.values()].map(projectNodeSelectionKey))],
+    [treeData]
+  );
+  const rootSelectionKeys = useMemo(
+    () => [
+      ...new Set(
+        (tagFilter === null
+          ? treeData.nodes
+          : [...treeData.nodeMap.values()].filter(node => node.item.tags?.includes(tagFilter))
+        ).map(projectNodeSelectionKey)
+      ),
+    ],
+    [treeData, tagFilter]
+  );
+  const batchSelection = useBatchSelection(selectionKeys, {
+    scopeKey: `${databaseName}:${batchConnectionId}:${id}`,
+    shortcutsEnabled: sidebarView === "tree" && !hideSidebar,
+    selectAllKeys: rootSelectionKeys,
+    getRangeKeys: () => visibleSelectionKeysRef.current,
+    onRequestDelete: (): void => batchDeletion.requestDelete(),
+  });
+  const {
+    selecting,
+    clear: clearSelection,
+    toggleMode: toggleTreeSelectMode,
+    toggleAll: handleToggleAllTree,
+  } = batchSelection;
+  const handleTagFilterChange = useMemoizedFn((tag: string | null) => {
+    clearSelection();
+    setTagFilter(tag);
+  });
+  const batchAnalysis = useMemo(
+    () => analyzeProjectTreeSelection(treeData, Number(id), batchSelection.selected),
+    [treeData, id, batchSelection.selected]
+  );
+  const batchDeletion = useProjectBatchDelete({
+    databaseName,
+    project,
+    activeItemId: itemId,
+    analysis: batchAnalysis,
+    selection: batchSelection,
+    reloadTree: reloadProjectTree,
+  });
+  const treeSelection = useMemo<ProjectTreeSelection>(
+    () => ({
+      selecting,
+      rootNodeIds: batchAnalysis.rootNodeIds,
+      inheritedNodeIds: batchAnalysis.inheritedNodeIds,
+      descendantCounts: batchAnalysis.descendantCounts,
+      onToggle: batchSelection.toggle,
+      onStartMultiSelect: batchSelection.enterWith,
+    }),
+    [selecting, batchAnalysis, batchSelection.toggle, batchSelection.enterWith]
   );
 
   const saveMindMapViewport = useMemoizedFn(
@@ -676,11 +743,44 @@ const Project = () => {
                 {reviewTree?.button}
               </div>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex shrink-0 items-center gap-2">
+              {sidebarView === "tree" && (
+                <ProjectTagFilter
+                  tags={tagCounts}
+                  selected={tagFilter}
+                  onChange={handleTagFilterChange}
+                  loading={treeLoading}
+                  error={treeError}
+                  onRetry={() => void reloadProjectTree()}
+                />
+              )}
+              {sidebarView === "tree" && project.children.length > 0 && (
+                <Tooltip content={t(selecting ? "batch.exit" : "batch.toggle")}>
+                  <button
+                    type="button"
+                    aria-label={t(selecting ? "batch.exit" : "batch.toggle")}
+                    onClick={toggleTreeSelectMode}
+                    className={cn(
+                      "hover:bg-hover flex size-[26px] cursor-pointer items-center justify-center rounded-[7px] transition-colors",
+                      selecting ? "bg-selected text-accent-text" : "text-ink-2 hover:text-ink-1"
+                    )}
+                  >
+                    <ListChecks className="size-4" strokeWidth={1.75} />
+                  </button>
+                </Tooltip>
+              )}
               <Tooltip content={t(sidebarView === "tree" ? "tree.toMindMap" : "tree.toTree")}>
                 <div
                   className={"mr-1 cursor-pointer transition-colors"}
-                  onClick={() => setSidebarView(sidebarView === "tree" ? "mindmap" : "tree")}
+                  onClick={() => {
+                    const nextView = sidebarView === "tree" ? "mindmap" : "tree";
+                    if (nextView === "mindmap" && selecting) {
+                      clearSelection();
+                      toast.info(t("batch.mindmapExitToast"));
+                    }
+                    if (nextView === "mindmap") handleTagFilterChange(null);
+                    setSidebarView(nextView);
+                  }}
                 >
                   {sidebarView === "tree" ? (
                     <ListTree className="size-4" strokeWidth={1.75} />
@@ -701,6 +801,72 @@ const Project = () => {
               </Menu>
             </div>
           </div>
+          {sidebarView === "tree" && tagFilter !== null && (
+            <ActiveProjectTagFilter tag={tagFilter} onClear={() => handleTagFilterChange(null)} />
+          )}
+          {sidebarView === "tree" && (
+            <div
+              className="ease-tau-out grid flex-none transition-[grid-template-rows] duration-200"
+              style={{ gridTemplateRows: selecting ? "1fr" : "0fr" }}
+              aria-hidden={!selecting}
+              inert={!selecting}
+            >
+              <div className="min-h-0 overflow-hidden">
+                <div
+                  role="toolbar"
+                  aria-label={t("batch.toggle")}
+                  className="border-line-1 bg-surface-hover mb-2 flex flex-col gap-1.5 rounded-[10px] border px-2.5 py-2"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[12px]">
+                    <span className="text-ink-1 min-w-0 truncate font-semibold tabular-nums">
+                      {batchAnalysis.affectedNodeIds.size === 0
+                        ? t("batch.prompt")
+                        : batchAnalysis.cascadeCount > 0
+                          ? t("batch.selectedWithCascade", {
+                              roots: batchAnalysis.roots.length,
+                              total: batchAnalysis.affectedNodeIds.size,
+                            })
+                          : t("batch.selected", { count: batchAnalysis.affectedNodeIds.size })}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleToggleAllTree}
+                      className="text-ink-2 hover:bg-hover hover:text-ink-1 shrink-0 rounded-[6px] px-1.5 py-0.5 text-[11.5px] transition-colors"
+                    >
+                      {rootSelectionKeys.length > 0 &&
+                      rootSelectionKeys.every(key => batchSelection.selected.has(key))
+                        ? t("batch.clear")
+                        : t("batch.selectAll")}
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant={batchAnalysis.hasPermanentDelete ? "danger" : "secondary"}
+                      size="sm"
+                      icon={Trash2}
+                      disabled={batchAnalysis.affectedNodeIds.size === 0}
+                      className="h-[26px] flex-1 text-[11.5px]"
+                      onClick={batchDeletion.requestDelete}
+                    >
+                      {batchAnalysis.affectedNodeIds.size === 0
+                        ? tList("batch.delete")
+                        : batchAnalysis.hasPermanentDelete
+                          ? t("batch.deleteCount", { count: batchAnalysis.affectedNodeIds.size })
+                          : t("batch.removeCount", { count: batchAnalysis.affectedNodeIds.size })}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="h-[26px] px-2 text-[11.5px]"
+                      onClick={clearSelection}
+                    >
+                      {tList("batch.done")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {treeError ? (
               <button type="button" onClick={() => void reloadProjectTree()}>
@@ -739,6 +905,7 @@ const Project = () => {
                   projectId={project.id}
                   databaseName={databaseName}
                   treeData={treeData}
+                  tagFilter={tagFilter}
                   activeItemId={itemId}
                   activeAncestorIds={revealAncestorIds}
                   onProjectItemChange={updateItem}
@@ -747,6 +914,8 @@ const Project = () => {
                   whiteboards={whiteboards}
                   refreshProject={refresh}
                   metadataError={Boolean(treeError)}
+                  selection={treeSelection}
+                  visibleSelectionKeysRef={visibleSelectionKeysRef}
                 />
               </>
             )}
@@ -823,6 +992,10 @@ const Project = () => {
             onConfirm={handleSelectMediaNoteConfirm}
             onCancel={() => closeModal(ModalKey.SelectMediaNote)}
           />
+
+          {batchDeletion.request && (
+            <BatchDeleteDialog {...batchDeletion.request} open={batchDeletion.open} />
+          )}
         </div>
       </ResizeableAndHideableSidebar>
     </>

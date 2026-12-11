@@ -2,6 +2,55 @@ import type { IContent } from "./content";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import type { Descendant } from "slate";
 import type { VLCitationTarget } from "@/utils/vlCitation";
+import type {
+  CustomStudyFilter,
+  CustomStudyOrder,
+  CustomStudyPreset,
+  DeckTreeNode,
+  FlashcardDeckScheduleOverride,
+  FlashcardLeechAction,
+  FlashcardScheduleConfig,
+  FlashcardSrsState,
+  FlashcardTodayUsage,
+} from "@tau/shared/flashcard-schedule";
+import type {
+  FlashcardRetentionStats,
+  RetentionBucket,
+  RetentionWindowStats,
+} from "@tau/shared/flashcard-analytics";
+import type {
+  AiFlashcardGenerationOptions,
+  AiFlashcardGranularity,
+  AiFlashcardStyle,
+  DedupMatchResult,
+  DedupResolution,
+  DedupVerdict,
+} from "@tau/shared/flashcard-generation";
+import type { FlashcardReversibleMeta } from "@tau/shared/flashcard-variants";
+import type { FlashcardSourceAnchor } from "@tau/shared/flashcard-source-anchor";
+
+export type {
+  AiFlashcardGenerationOptions,
+  AiFlashcardGranularity,
+  AiFlashcardStyle,
+  CustomStudyFilter,
+  CustomStudyOrder,
+  CustomStudyPreset,
+  DeckTreeNode,
+  DedupMatchResult,
+  DedupResolution,
+  DedupVerdict,
+  FlashcardDeckScheduleOverride,
+  FlashcardLeechAction,
+  FlashcardRetentionStats,
+  FlashcardReversibleMeta,
+  FlashcardScheduleConfig,
+  FlashcardSourceAnchor,
+  FlashcardSrsState,
+  FlashcardTodayUsage,
+  RetentionBucket,
+  RetentionWindowStats,
+};
 
 export type FlashcardType = "single-choice" | "multiple-choice" | "cloze" | "qa" | "boolean";
 
@@ -23,18 +72,38 @@ export interface FlashcardBlank {
   placeholder: string;
   answer: string;
   alternativeAnswers?: string[];
+  /** 分组填空编号（1..6，默认 1） */
+  group?: number;
 }
 
 export interface FlashcardData {
   options?: FlashcardOption[];
   blanks?: FlashcardBlank[];
   answer?: string;
+  /** 问答题富文本参考答案（存在时优先于 answer 展示，answer 同步存纯文本摘要） */
+  answerRich?: Descendant[];
+  answerRichContracts?: ContentContractDictionary;
   booleanAnswer?: boolean;
   explanation?: string;
+  /** 富文本解析（存在时优先于 explanation 展示，explanation 同步存纯文本摘要） */
+  explanationRich?: Descendant[];
+  explanationRichContracts?: ContentContractDictionary;
   hint?: string;
   referenceNotes?: string;
+  /** 学习步状态与累计遗忘次数（由调度事务维护，内容编辑保留原值） */
+  srs?: FlashcardSrsState;
   /** Notebook 测验题目对应的原文溯源坐标列表 */
   citations?: VLCitationTarget[];
+  /** 来自 Notebook 测验的源题 ID，用于同牌组防重复导入 */
+  sourceQuizItemId?: number;
+  /** 结构化出处锚点（编辑器块 / PDF 标注 / 网页伴读），用于复习翻面语境预览与块级回跳 */
+  sourceAnchor?: FlashcardSourceAnchor;
+  /** 同源子卡组 ID（分组 Cloze 或双向正反卡共用，复习任一张可同日自动搁置其余同源卡） */
+  siblingGroupId?: string;
+  /** 分组 Cloze 当前子卡考察的组号（缺省表示全挖兼容旧卡） */
+  clozeGroup?: number;
+  /** 双向卡方向与编辑同步标记 */
+  reversiblePair?: FlashcardReversibleMeta;
 }
 
 export type FlashcardReferenceType = "content" | "custom";
@@ -53,9 +122,10 @@ export interface FlashcardReference {
   createTime: number;
   updateTime: number;
 
-  // 查询时携带的完整内容（来自 contents 表）
-  // 如果内容被删除，此字段为 null
+  // 查询时携带的完整内容（来自 contents 表）；列表摘要态为 undefined，按需加载后填充，源内容已删为 null
   content?: IContent | null;
+  /** 列表摘要态标明源正文是否仍存在，避免预拉整篇 Slate JSON */
+  hasContent?: boolean;
 }
 
 export interface FlashcardReferenceInput {
@@ -123,6 +193,14 @@ export interface Flashcard {
   status: FlashcardStatus;
   referenceSummary?: string | null;
   references: FlashcardReference[];
+  /** 列表轻量摘要模式标记（不携带 detail/answerRich/explanationRich 与参考资料正文） */
+  isSummary?: boolean;
+  /** 摘要模式下的纯文本题干预览（填空显示为 ＿＿） */
+  promptPreview?: string;
+  /** 摘要模式下的纯文本答案预览 */
+  answerPreview?: string;
+  /** 摘要模式下的参考资料数量 */
+  referenceCount?: number;
   createTime: number;
   updateTime: number;
 }
@@ -156,6 +234,7 @@ export interface UpdateFlashcardInput extends Partial<Omit<CreateFlashcardInput,
   id: number;
   deckId?: number;
   status?: FlashcardStatus;
+  suspensionToken?: string;
 }
 
 export interface FlashcardReview {
@@ -183,14 +262,115 @@ export interface FlashcardUndoReviewPayload {
   cardId: number;
   reviewId: number;
   scheduleToken?: string;
+  /** 本次评分是否因触发水蛭卡阈值而自动暂停（撤销时允许从 suspended 还原） */
+  leechAutoSuspended?: boolean;
+  /** 本次评分顺带自动搁置的同源子卡（撤销时一并恢复原 buriedUntil） */
+  buriedSiblings?: Array<{
+    cardId: number;
+    previousBuriedUntil: number | null;
+    appliedBuriedUntil?: number;
+  }>;
   previous: Pick<
     Flashcard,
     "memoryStability" | "memoryDifficulty" | "dueTime" | "lastReviewTime" | "reviewCount" | "status"
-  >;
+  > & {
+    srs?: FlashcardSrsState;
+  };
+}
+
+export interface FlashcardUndoReviewResult {
+  card: Flashcard;
+  siblings: Flashcard[];
 }
 
 export interface FlashcardReviewResult extends Flashcard {
   undo: FlashcardUndoReviewPayload;
+  /** 本次评分是否落在短时学习/重学步内（提示前端排入本轮重考） */
+  isInSessionStep: boolean;
+  /** 本次遗忘是否达到水蛭卡提醒阈值 */
+  leechTriggered?: boolean;
+  /** 触发水蛭卡规则且配置为自动暂停 */
+  leechAutoSuspended?: boolean;
+  /** 本次评分自动搁置的同源子卡 ID */
+  buriedSiblingIds?: number[];
+}
+
+export interface FlashcardSourceContextSnippet {
+  title: string;
+  locationLabel?: string;
+  prevBlock?: string;
+  hitBlock?: string;
+  nextBlock?: string;
+}
+
+export interface FlashcardDiagnosisLeechItem {
+  id: number;
+  deckId: number;
+  deckName: string;
+  type: FlashcardType;
+  promptPreview: string;
+  lapses: number;
+  reviewCount: number;
+  stability: number | null;
+  status: FlashcardStatus;
+  tags: string[];
+  sourceAnchor?: FlashcardSourceAnchor | null;
+}
+
+export interface FlashcardDiagnosisReport {
+  scopeDeckId: number | null;
+  scopeDeckName: string | null;
+  windowDays: number;
+  targetRetention: number;
+  retention: FlashcardRetentionStats;
+  leechThreshold: number;
+  leeches: FlashcardDiagnosisLeechItem[];
+  recentWrongCardIds: number[];
+  recentWrongCards: Array<{
+    id: number;
+    deckId: number;
+    deckName: string;
+    promptPreview: string;
+    wrongCount: number;
+    lapses: number;
+  }>;
+  weakTags: Array<{ tag: string; wrongCount: number; leechCount: number }>;
+}
+
+export interface FlashcardBuryResult {
+  card: Flashcard;
+  previousBuriedUntil: number | null;
+}
+
+export interface FlashcardRescheduleResult {
+  cards: Flashcard[];
+  previous: FlashcardProgressSnapshot[];
+}
+
+export interface FlashcardProgressSnapshot {
+  resetToken: string;
+  cardId: number;
+  memoryStability: number | null;
+  memoryDifficulty: number | null;
+  dueTime: number;
+  lastReviewTime: number | null;
+  reviewCount: number;
+  status: FlashcardStatus;
+  srs: FlashcardSrsState;
+}
+
+export interface FlashcardResetProgressResult {
+  card: Flashcard;
+  previous: FlashcardProgressSnapshot;
+}
+
+export interface FlashcardReviewDayStats {
+  dayStart: number;
+  count: number;
+  easy: number;
+  normal: number;
+  struggle: number;
+  hard: number;
 }
 
 export interface FlashcardQueueRequest {

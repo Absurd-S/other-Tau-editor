@@ -1,23 +1,24 @@
 // 对话控制器：页面之外持有运行订阅，离开对话页生成照常进行；页面与对话记录订阅同一份状态。
 // 消息以运行快照为准（已投影成 ChatSessionMessage），收尾后重读会话文件校正。
 
-import { create } from "zustand";
 import {
   Role,
   type AskQuestionSubmission,
-  type ChatSessionMessage,
   type MentionRef,
   type MessageContent,
   type ThinkingLevel,
 } from "@tau/shared/chat-core";
 import type { AiModelRef } from "@tau/ai/contracts";
-import type { SessionBranchOption } from "@tau/ai/session";
-import type { AiApproval, AiQuestion, AiRunSnapshot, MobileAiService } from "../ai";
+import type { AiApproval, AiQuestion, MobileAiService } from "../ai";
+import { useChatStore, type ChatState, type ContentChatTarget } from "./chatStore";
+import { getQueryClient } from "../../router/query/PageQueryProvider";
 import { registerHostCapabilities } from "./hostTools";
 import { toolSourceOf } from "./tool";
 import { INTERNAL_SKILL_SOURCE_ID } from "./skills";
 import { isToolEnabled, libraryPreferences } from "./capabilityPreferences";
 import { syncCustomMcpServers } from "./customMcp";
+
+export { useChatStore, type ChatState };
 
 export const CHAT_SCOPE = "main-chat";
 /** 就近对话：domainRef 为 content:<contentId>，同一篇再次打开续上最近一次 */
@@ -31,36 +32,6 @@ export interface ChatInput {
   images?: string[];
   skillIds?: string[];
 }
-
-export interface ChatState {
-  sessionId: string;
-  databaseName: string;
-  title: string;
-  revision: string;
-  messages: ChatSessionMessage[];
-  branches?: SessionBranchOption[];
-  runId: string | null;
-  status: AiRunSnapshot["status"] | "idle";
-  approvals: AiApproval[];
-  questions: AiQuestion[];
-  error: { code: string; message: string } | null;
-  model: AiModelRef | null;
-}
-
-interface Store {
-  chats: Record<string, ChatState>;
-  patch(sessionId: string, next: Partial<ChatState>): void;
-}
-
-export const useChatStore = create<Store>(set => ({
-  chats: {},
-  patch: (sessionId, next) =>
-    set(state => {
-      const current = state.chats[sessionId];
-      if (!current) return state;
-      return { chats: { ...state.chats, [sessionId]: { ...current, ...next } } };
-    }),
-}));
 
 const loadService = () => import("../ai").then(module => module.getMobileAiService());
 
@@ -144,6 +115,13 @@ function setChat(state: ChatState) {
   useChatStore.setState(store => ({ chats: { ...store.chats, [state.sessionId]: state } }));
 }
 
+function invalidateChatLists(databaseName: string) {
+  return getQueryClient().invalidateQueries({
+    queryKey: ["aiChat"],
+    predicate: query => query.queryKey[2] === databaseName,
+  });
+}
+
 async function refreshChatState(service: MobileAiService, before: ChatState, check: () => void) {
   if (before.runId) return;
   const owner = capabilities.get(before.databaseName);
@@ -206,9 +184,17 @@ export async function refreshChatLibrary(databaseName: string, check: () => void
   );
 }
 
-export async function openChat(databaseName: string, sessionId: string, model: AiModelRef | null) {
+export async function openChat(
+  databaseName: string,
+  sessionId: string,
+  model: AiModelRef | null,
+  content?: ContentChatTarget
+) {
   const existing = useChatStore.getState().chats[sessionId];
-  if (existing?.databaseName === databaseName && existing.runId) return existing;
+  if (existing?.databaseName === databaseName && content)
+    useChatStore.getState().patch(sessionId, { content });
+  if (existing?.databaseName === databaseName && existing.runId)
+    return useChatStore.getState().chats[sessionId];
   if (existing?.databaseName !== databaseName)
     setChat({
       sessionId,
@@ -222,6 +208,7 @@ export async function openChat(databaseName: string, sessionId: string, model: A
       questions: [],
       error: null,
       model,
+      ...(content ? { content } : {}),
     });
   const { service } = await capabilitiesFor(databaseName);
   const current = useChatStore.getState().chats[sessionId];
@@ -235,7 +222,7 @@ export async function createChat(
   databaseName: string,
   sessionId: string,
   model: AiModelRef,
-  domain?: { contentId: number; title: string }
+  domain?: ContentChatTarget
 ) {
   const { service } = await capabilitiesFor(databaseName);
   const snapshot = await service.sessions.create({
@@ -258,7 +245,9 @@ export async function createChat(
     questions: [],
     error: null,
     model,
+    ...(domain && { content: domain }),
   });
+  void invalidateChatLists(databaseName);
 }
 
 export function setChatModel(sessionId: string, model: AiModelRef) {
@@ -318,8 +307,16 @@ async function follow(service: MobileAiService, state: ChatState, runId: string)
           ? toError(result.error)
           : null,
     });
+    void invalidateChatLists(state.databaseName);
     const settled = useChatStore.getState().chats[state.sessionId];
-    if (settled) void refreshChatState(service, settled, () => undefined).catch(() => undefined);
+    if (settled)
+      void refreshChatState(service, settled, () => undefined).catch(error =>
+        console.warn(
+          "[ai-chat] 生成结束后重读对话失败",
+          { databaseName: state.databaseName, sessionId: state.sessionId },
+          error
+        )
+      );
   });
   if (finished) unsubscribe();
 }
@@ -368,6 +365,7 @@ export async function sendMessage(
     useChatStore
       .getState()
       .patch(sessionId, { title: titled.row.title, revision: titled.revision });
+    void invalidateChatLists(state.databaseName);
   });
 }
 
@@ -404,6 +402,7 @@ export async function deleteMessage(sessionId: string, index: number) {
   useChatStore
     .getState()
     .patch(sessionId, { messages: edited.messages, revision: edited.revision, error: null });
+  void invalidateChatLists(state.databaseName);
   return true;
 }
 
@@ -539,6 +538,19 @@ export async function listChats(databaseName: string, offset = 0) {
   return { ...page, items: page.items.filter(item => CHAT_SCOPES.has(item.scope)) };
 }
 
+export async function listRecentChats(databaseName: string, limit = 3) {
+  const items: Awaited<ReturnType<typeof listChats>>["items"] = [];
+  let offset = 0;
+  while (items.length < limit) {
+    const page = await listChats(databaseName, offset);
+    items.push(...page.items.slice(0, limit - items.length));
+    if (!page.hasMore) break;
+    if (page.nextOffset <= offset) throw new Error("对话记录分页未前进");
+    offset = page.nextOffset;
+  }
+  return items;
+}
+
 /** 这篇内容最近一次就近对话；没有则返回 null */
 export async function findContentChat(databaseName: string, contentId: number) {
   const { service } = await capabilitiesFor(databaseName);
@@ -559,6 +571,7 @@ export async function renameChat(databaseName: string, sessionId: string, title:
   useChatStore
     .getState()
     .patch(sessionId, { title: patched.row.title, revision: patched.revision });
+  await invalidateChatLists(databaseName);
 }
 
 export async function removeChat(databaseName: string, sessionId: string) {
@@ -571,4 +584,5 @@ export async function removeChat(databaseName: string, sessionId: string) {
     delete chats[sessionId];
     return { chats };
   });
+  await invalidateChatLists(databaseName);
 }

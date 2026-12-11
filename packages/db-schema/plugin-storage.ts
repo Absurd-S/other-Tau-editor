@@ -45,6 +45,7 @@ export const PLUGIN_REFERENCE_TABLES = Object.freeze({
   calendar: "calendar",
   excerpt: "excerpt",
   "pdf-annotation": "pdf_annotations",
+  "ebook-annotation": "ebook_annotations",
   "web-clip": "web_clip",
 } as const);
 

@@ -12,7 +12,13 @@ function FlashcardHomeScreen() {
     <FlashcardHomePage
       onBack={() => navigator.goBack("ui")}
       onOpenDeck={deckId => navigator.push("flashcardDeck", { deckId })}
-      onOpenReview={deckId => navigator.push("flashcardReview", { deckId: deckId ?? -1 })}
+      onOpenReview={(deckId, extraNew) =>
+        navigator.push("flashcardReview", {
+          deckId: deckId ?? -1,
+          ...(extraNew && extraNew > 0 ? { extraNew } : {}),
+        })
+      }
+      onOpenCustomReview={sessionId => navigator.push("flashcardReview", { deckId: -2, sessionId })}
       onOpenStats={() => navigator.push("flashcardStats")}
       onError={(error, fallback) => app.presentError(error, fallback)}
     />

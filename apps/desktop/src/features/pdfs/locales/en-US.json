@@ -480,6 +480,8 @@
   "batch.indexSkipped": "{{count}} queued · {{skipped}} skipped (ready or missing)",
   "batch.indexNothing": "Nothing to index: all selected are ready or missing",
   "batch.deleteTitle": "Delete {{count}} PDFs",
+  "batch.deleteImpactItems": "{{count}} PDF library entries and reading progress",
+  "batch.safeTitle": "Files that will not be affected",
   "batch.deleted": "Deleted {{count}}",
   "batch.failed": "Something went wrong. Try again.",
   "bib.copied": "Copied {{count}} BibTeX entries",
@@ -548,5 +550,7 @@
   "reader.editTags": "Edit tags",
   "reader.addTags": "Add tags",
   "reader.autoReading": "Marked as reading",
-  "reader.autoDone": "Reached the last page — marked as read"
+  "reader.autoDone": "Reached the last page — marked as read",
+  "card.flashcard": "Create flashcard",
+  "card.flashcardFailed": "Could not create a flashcard from the selection"
 }

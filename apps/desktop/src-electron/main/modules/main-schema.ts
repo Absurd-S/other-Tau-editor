@@ -379,13 +379,20 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
           "flashcards",
           [
             ["schedule_seed", "TEXT"],
+            ["schedule_srs", "TEXT"],
             ["source_quiz_item_id", "INTEGER REFERENCES vl_quiz_item(id) ON DELETE SET NULL"],
             ["prompt_contracts", "TEXT NOT NULL DEFAULT '{}'"],
             ["detail_contracts", "TEXT NOT NULL DEFAULT '{}'"],
             ["suspended", "INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1))"],
           ],
         ],
-        ["flashcard_reviews", [["schedule_version", "INTEGER"]]],
+        [
+          "flashcard_reviews",
+          [
+            ["schedule_version", "INTEGER"],
+            ["schedule_context", "TEXT"],
+          ],
+        ],
         [
           "vl_quiz_item",
           [
@@ -433,6 +440,7 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
         ["video_notes", VIDEO_NOTE_META_COLUMNS],
         ["audio_note_sources", AUDIO_NOTE_META_COLUMNS],
         ["pdfs", PDF_META_COLUMNS],
+        ["ebooks", [["parse_options", "TEXT"]]],
       ] as const) {
         if (!tables.some(entry => entry.name === table)) continue;
         const existing = db.pragma(`table_info(${table})`) as { name: string }[];

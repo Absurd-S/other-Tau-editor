@@ -1,5 +1,5 @@
 import MAIN_SCHEMA_SQL from "@tau/db-schema/schema/main.sql?raw";
-import { beforeAll, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, afterEach, expect, it, vi } from "vitest";
 import {
   copyFileSync,
   existsSync,
@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  renameSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,6 +15,13 @@ import { join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { installDatabaseDownload } from "../database-download";
+import { installLibraryDownload } from "../../services/library-storage/sync-download";
+import {
+  libraryDatabaseFiles,
+  probeLegacyLibrary,
+} from "../../services/library-storage/database-files";
+import { libraryRegistry } from "../../services/library-storage/host";
+import { acquireDatabaseSyncLock } from "@tau/db-schema/sync";
 import { must } from "../../test-support";
 const paths = vi.hoisted(() => ({
   root: "",
@@ -58,7 +66,8 @@ beforeAll(async () => {
   paths.root = mkdtempSync(join(tmpdir(), "pi-database-binding-"));
   await import("../database");
   await import("../main-content-index-db");
-}, 30000);
+  await import("../main-content-vec-index-queue");
+}, 60_000);
 async function registerLibraries(names: string[]) {
   for (const name of names) {
     const filename = join(paths.root, name.endsWith(".db") ? name : name + ".db");
@@ -72,6 +81,16 @@ async function registerLibraries(names: string[]) {
 async function closeLibraryRuntimes() {
   (await import("../content-runtime/composition")).shutdownLocalContent();
   (await import("../whiteboard-documents")).default.shutdown();
+}
+beforeEach(async () => {
+  (await import("../content-runtime/composition")).initLocalContent();
+});
+afterEach(closeLibraryRuntimes);
+async function registerFixture(name: string, trackSource = true) {
+  const filename = join(paths.root, name);
+  if (!existsSync(filename)) await libraryDatabaseFiles.create(filename);
+  const source = trackSource ? await probeLegacyLibrary(filename) : undefined;
+  await libraryRegistry.registerLegacy([{ name, ...source }]);
 }
 it("真实数据库 IPC 按会话库执行，checkpoint 被占用时拒绝关闭", async () => {
   const { default: database } = await import("../database");
@@ -88,6 +107,8 @@ it("真实数据库 IPC 按会话库执行，checkpoint 被占用时拒绝关闭
   a.pragma("journal_mode=WAL");
   a.pragma("wal_checkpoint(TRUNCATE)");
   database.databases.set("a", a);
+  await registerFixture("a.db");
+  await registerFixture("b.db");
   database.databases.set("b", b);
   database.windowToDatabase.set(1, "b");
   let reader: Database.Database | undefined;
@@ -159,6 +180,9 @@ it("覆盖拒绝其他窗口及重载后迟到的旧请求，重连不切换活�
   );
   const a = { sender: { id: 1 } },
     b = { sender: { id: 2 } };
+  await registerFixture("A.db");
+  await registerFixture("B.db");
+  await registerFixture("candidate.db");
   try {
     const original = await connect(a, "A.db", false, "normal");
     await database.closeForSync("A.db");
@@ -174,9 +198,15 @@ it("覆盖拒绝其他窗口及重载后迟到的旧请求，重连不切换活�
     const candidate = await database.openDatabase("candidate.db", "normal");
     candidate.prepare("INSERT INTO home_panel_layout VALUES('协调端',0,0,1)").run();
     candidate.close();
-    await database.closeForSync("A.db", true);
-    installDatabaseDownload(join(paths.root, "A.db"), join(paths.root, "candidate.db"), "");
-    await database.reconnectForSync("A.db", "sync_download_reconnect");
+    const release = acquireDatabaseSyncLock(libraryRegistry.databasePath("A.db"));
+    try {
+      await database.closeForSync("A.db", true);
+      renameSync(join(paths.root, "candidate.db"), join(paths.root, "A.db.download.tmp"));
+      await installLibraryDownload(libraryRegistry, "A.db", false);
+      await database.reconnectForSync("A.db", "sync_download_reconnect");
+    } finally {
+      release();
+    }
     expect(old.open).toBe(false);
     expect(database.getCurrentDatabaseName()).toBe("B.db");
     expect(database.windowToDatabase.get(2)).toBe("B.db");
@@ -222,7 +252,7 @@ it.each(["connect", "download"])("%s：版本标记缺失不阻止开库且保�
     "CREATE TABLE chat_message(id INTEGER PRIMARY KEY, create_time INTEGER, update_time INTEGER, messages TEXT)"
   );
   legacy.close();
-  await registerLibraries(["data.db"]);
+  await registerFixture("data.db");
   const { default: database } = await import("../database");
   const { default: indexManager } = await import("../main-content-index-db");
   await database.init();
@@ -294,6 +324,7 @@ it("同内容覆盖复用向量，原始字段变化后只补变化条目", asyn
       },
     ],
   }));
+  await registerFixture("data.db");
   let main = await database.openDatabase("data.db", "normal");
   try {
     main.exec(`
@@ -345,8 +376,7 @@ it("同内容覆盖复用向量，原始字段变化后只补变化条目", asyn
     expect(paths.embed).not.toHaveBeenCalled();
 
     main.prepare("VACUUM INTO ?").run(staged);
-    main.close();
-    database.databases.delete("data.db");
+    await database.closeForSync("data.db", true);
     await indexManager.closeDatabase("data.db");
     const candidate = new Database(staged);
     candidate.exec(`
@@ -401,6 +431,8 @@ it.skipIf(process.env.TAU_DATABASE_RECONNECT_STRESS !== "1")(
     const rounds = 100;
     const readers = 16;
     const oldScopes: Array<{ toolDatabaseName: string; toolDatabaseConnection: string }> = [];
+    await registerFixture("A.db");
+    await registerFixture("B.db");
     try {
       let current = await connect(owner, "A.db", false, "normal");
       const otherConnection = await connect(other, "B.db", false, "normal");
@@ -418,15 +450,21 @@ it.skipIf(process.env.TAU_DATABASE_RECONNECT_STRESS !== "1")(
       }));
       for (let round = 0; round < rounds; round++) {
         oldScopes.push({ toolDatabaseName: "A.db", toolDatabaseConnection: current.connectionId });
-        new Database(join(paths.root, "candidate.db")).close();
+        await registerFixture("candidate.db", false);
         const candidate = await database.openDatabase("candidate.db", "normal");
         candidate
           .prepare("INSERT INTO calendar(create_time,update_time,title,color) VALUES(1,1,?,'blue')")
           .run(`replacement-${round}`);
         candidate.close();
-        await database.closeForSync("A.db", true);
-        installDatabaseDownload(join(paths.root, "A.db"), join(paths.root, "candidate.db"), "");
-        await database.reconnectForSync("A.db", "sync_download_reconnect");
+        const release = acquireDatabaseSyncLock(libraryRegistry.databasePath("A.db"));
+        try {
+          await database.closeForSync("A.db", true);
+          renameSync(join(paths.root, "candidate.db"), join(paths.root, "A.db.download.tmp"));
+          await installLibraryDownload(libraryRegistry, "A.db", false);
+          await database.reconnectForSync("A.db", "sync_download_reconnect");
+        } finally {
+          release();
+        }
         current = database.commandConnection("A.db");
         for (const messages of broadcasts) expect(messages.at(-1)).toEqual(current);
         expect(database.commandConnection("B.db")).toEqual(otherConnection);
@@ -901,11 +939,18 @@ it(
       }
       await database.openDatabase(name, "normal");
       const status = must(paths.handlers.get("database-replica:status"), "replica status handler");
-      await vi.waitFor(() => expect(status({}, name).phase).toBe("idle"), { timeout: 10_000 });
+      await vi.waitFor(
+        async () => {
+          await database.syncReplicaNow(name, () => undefined);
+          expect(status({}, name)).toMatchObject({ phase: "idle" });
+        },
+        { timeout: 10_000 }
+      );
       target = new Database(join(home, "target.db"));
       target.exec(MAIN_SCHEMA_SQL);
       targetHost.register(name, {
         configuration: { source: "closed-history", epoch: "epoch", actor: "target" },
+        resourceDirectory: join(home, "target-resources"),
         schemaRevision: 1,
         join: true,
         policies: catalog => noteValidationPolicies(catalog, true),

@@ -3,8 +3,10 @@ import { asynchronousDatabaseCommand } from "../database-command";
 import { prepareReplicaQuestionInput } from "../content-runtime/question-input";
 import { readContractDictionaries } from "@tau/database-replication/main/content-contract-store";
 import { basename } from "node:path";
+import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
+import rebaseScheduleSql from "@tau/db-schema/src/flashcard-schedule-rebase.sql?raw";
 import seedScheduleSql from "@tau/db-schema/src/flashcard-schedule-seed.sql?raw";
 import log from "electron-log";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
@@ -22,6 +24,7 @@ import {
   FlashcardReviewPayload,
   FlashcardReviewResult,
   FlashcardUndoReviewPayload,
+  FlashcardUndoReviewResult,
   FlashcardQueueRequest,
   FlashcardReviewRating,
   FlashcardReviewStats,
@@ -30,13 +33,52 @@ import {
 } from "@/types";
 import ContentTable from "./content";
 import {
-  fsrsElapsedDays,
-  fsrsGradeOf,
-  fsrsIntervalMs,
-  fsrsSchedule,
-  fsrsStatusAfter,
-  type FsrsMemoryState,
-} from "@tau/shared/fsrs-schedule";
+  FLASHCARD_SCHEDULE_PREF_KEY,
+  computeRescheduleOutcome,
+  didTriggerLeech,
+  extractCardSrs,
+  extractDeckParentId,
+  getDeckSubtreeIds,
+  isCardBuried,
+  isCardLeech,
+  normalizeScheduleConfig,
+  resolveDeckSchedule,
+  scheduleCardReview,
+  studyDayBounds,
+  validateDeckParent,
+  withCardSrs,
+  withDeckParentId,
+  type FlashcardScheduleConfig,
+  type FlashcardTodayUsage,
+} from "@tau/shared/flashcard-schedule";
+import { extractSiblingGroupId } from "@tau/shared/flashcard-variants";
+import {
+  extractSourceAnchor,
+  formatSourceAnchorLocation,
+  type FlashcardSourceAnchor,
+} from "@tau/shared/flashcard-source-anchor";
+import {
+  computeTrueRetention,
+  type FlashcardRetentionStats,
+} from "@tau/shared/flashcard-analytics";
+import type {
+  FlashcardBuryResult,
+  FlashcardDiagnosisLeechItem,
+  FlashcardDiagnosisReport,
+  FlashcardProgressSnapshot,
+  FlashcardRescheduleResult,
+  FlashcardResetProgressResult,
+  FlashcardReviewDayStats,
+  FlashcardSourceContextSnippet,
+} from "@/types";
+
+import REVIEW_USAGE_SQL from "@tau/shared/flashcard-review-usage.sql?raw";
+import {
+  aggregateFlashcardTodayUsage,
+  encodeFlashcardReviewNotes,
+  flashcardUsageBounds,
+  type FlashcardReviewUsageRow,
+} from "@tau/shared/flashcard-review-usage";
 
 type DeckRow = {
   id: number;
@@ -68,6 +110,7 @@ type CardRow = {
   memory_stability: number | null;
   memory_difficulty: number | null;
   status: string;
+  schedule_srs?: string | null;
   reference_summary: string | null;
   create_time: number;
   update_time: number;
@@ -100,6 +143,7 @@ class FlashcardTable {
       "flashcard:update-deck": this.updateDeck.bind(this),
       "flashcard:delete-deck": this.deleteDeck.bind(this),
       "flashcard:list-cards": this.listFlashcards.bind(this),
+      "flashcard:get-cards-by-ids": this.getFlashcardsByIds.bind(this),
       "flashcard:get-card": this.getFlashcard.bind(this),
       "flashcard:create-card": asynchronousDatabaseCommand(
         async (
@@ -133,11 +177,38 @@ class FlashcardTable {
           return this.importQuizFlashcards(db, { ...input, cards }, ctx);
         }
       ),
+      "flashcard:create-cards": asynchronousDatabaseCommand(
+        async (
+          db: Database.Database,
+          input: { cards: CreateFlashcardInput[] },
+          ctx: CommandContext = fallbackCommandContext
+        ) => {
+          const cards: CreateFlashcardInput[] = [];
+          for (const card of input.cards)
+            cards.push(await prepareReplicaQuestionInput(db, "flashcards", card));
+          return this.createFlashcards(db, { cards }, ctx);
+        }
+      ),
       "flashcard:delete-card": this.deleteFlashcard.bind(this),
       "flashcard:get-review-queue": this.getReviewQueue.bind(this),
       "flashcard:submit-review": this.submitReview.bind(this),
       "flashcard:undo-review": this.undoReview.bind(this),
       "flashcard:review-stats": this.getReviewStats.bind(this),
+      "flashcard:daily-stats": this.getDailyReviewStats.bind(this),
+      "flashcard:get-schedule": this.getScheduleConfig.bind(this),
+      "flashcard:save-schedule": this.saveScheduleConfig.bind(this),
+      "flashcard:today-usage": this.getTodayUsage.bind(this),
+      "flashcard:reset-card-progress": this.resetCardProgress.bind(this),
+      "flashcard:restore-card-progress": this.restoreCardProgress.bind(this),
+      "flashcard:bury-card": this.buryCard.bind(this),
+      "flashcard:unbury-cards": this.unburyCards.bind(this),
+      "flashcard:reschedule-cards": this.rescheduleCards.bind(this),
+      "flashcard:restore-rescheduled": this.restoreRescheduledCards.bind(this),
+      "flashcard:retention-stats": this.getRetentionStats.bind(this),
+      "flashcard:get-source-context": this.getSourceBlockContext.bind(this),
+      "flashcard:get-diagnosis": this.getDiagnosis.bind(this),
+      "flashcard:list-siblings": this.listSiblings.bind(this),
+      "flashcard:compute-semantic-dedup": this.computeSemanticDedup.bind(this),
     };
   }
 
@@ -187,6 +258,21 @@ class FlashcardTable {
       updateTime: row.update_time,
       content: content || undefined,
     };
+  }
+
+  private static cardData(row: {
+    data: string;
+    schedule_srs?: string | null;
+  }): Flashcard["data"] & Record<string, unknown> {
+    const data = this.parseJSON<Flashcard["data"] & Record<string, unknown>>(row.data, {});
+    if (row.schedule_srs) {
+      const projected = this.parseJSON<{
+        learning: import("@tau/shared/flashcard-schedule").FlashcardSrsState["learning"];
+        lapses: number;
+      }>(row.schedule_srs, { learning: null, lapses: 0 });
+      return withCardSrs(data, { ...extractCardSrs(data), ...projected });
+    }
+    return data;
   }
 
   private static mapCardRow(row: CardRow, references: FlashcardReference[]): Flashcard {
@@ -240,11 +326,7 @@ class FlashcardTable {
       promptContracts: this.parseJSON<ContentContractDictionary>(row.prompt_contracts, {}),
       detail,
       detailContracts: this.parseJSON<ContentContractDictionary>(row.detail_contracts, {}),
-      data: this.parseJSON(row.data, {
-        options: [],
-        blanks: [],
-        answer: "",
-      }),
+      data: this.cardData(row),
       tags: this.parseJSON<string[]>(row.tags, []),
       difficulty: (row.difficulty || "standard") as Flashcard["difficulty"],
       dueTime: row.due_time,
@@ -270,14 +352,14 @@ class FlashcardTable {
         deck_id,
         COUNT(*) AS total_cards,
         SUM(CASE WHEN review_count = 0 THEN 1 ELSE 0 END) AS new_cards,
-        SUM(CASE WHEN due_time <= ? AND status != 'suspended' THEN 1 ELSE 0 END) AS due_cards,
+        SUM(CASE WHEN due_time <= ? AND status != 'suspended' AND (json_extract(data, '$.srs.buriedUntil') IS NULL OR json_extract(data, '$.srs.buriedUntil') <= ?) THEN 1 ELSE 0 END) AS due_cards,
         SUM(CASE WHEN status = 'learning' THEN 1 ELSE 0 END) AS learning_cards,
         MAX(last_review_time) AS last_review_time
       FROM flashcards
       GROUP BY deck_id
     `
       )
-      .all(now) as {
+      .all(now, now) as {
       deck_id: number;
       total_cards: number;
       new_cards: number | null;
@@ -301,10 +383,39 @@ class FlashcardTable {
 
   private static getReferencesByCardIds(
     db: Database.Database,
-    cardIds: number[]
+    cardIds: number[],
+    includeContent = true
   ): Record<number, FlashcardReference[]> {
     if (!cardIds.length) return {};
     const placeholders = cardIds.map(() => "?").join(",");
+
+    if (!includeContent) {
+      const rows = db
+        .prepare(
+          `SELECT
+            fr.*,
+            CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END AS has_content
+          FROM flashcard_references fr
+          LEFT JOIN content_snapshots c ON fr.content_id = c.id
+          WHERE fr.card_id IN (${placeholders})`
+        )
+        .all(...cardIds) as Array<ReferenceRow & { has_content: number }>;
+
+      return rows.reduce<Record<number, FlashcardReference[]>>((acc, row) => {
+        if (!acc[row.card_id]) acc[row.card_id] = [];
+        acc[row.card_id].push({
+          id: row.id,
+          cardId: row.card_id,
+          contentId: row.content_id,
+          refType: row.ref_type as FlashcardReference["refType"],
+          title: row.title,
+          createTime: row.create_time,
+          updateTime: row.update_time,
+          hasContent: row.has_content === 1,
+        });
+        return acc;
+      }, {});
+    }
 
     // LEFT JOIN content_snapshots to get full content data
     const rows = db
@@ -549,6 +660,94 @@ class FlashcardTable {
     return { ratings, total, dueBuckets };
   }
 
+  /** 按本地日历日聚合复习历史（供热力图消费，与移动端 flashcard_review_stats 同口径） */
+  static getDailyReviewStats(
+    db: Database.Database,
+    params: { dayStarts: number[] }
+  ): FlashcardReviewDayStats[] {
+    const DAY_MS = 86_400_000;
+    const rawStarts = Array.isArray(params?.dayStarts) ? params.dayStarts : [];
+    const sorted = [...new Set(rawStarts)].sort((a, b) => a - b);
+    const byDay = new Map<number, FlashcardReviewDayStats>();
+    for (const dayStart of sorted) {
+      byDay.set(dayStart, { dayStart, count: 0, easy: 0, normal: 0, struggle: 0, hard: 0 });
+    }
+    if (sorted.length > 0) {
+      const first = sorted[0];
+      const last = sorted[sorted.length - 1];
+      const rows = db
+        .prepare(
+          `SELECT rating, review_time FROM flashcard_reviews WHERE review_time >= ? AND review_time < ?`
+        )
+        .all(first, last + DAY_MS + 3_600_000) as { rating: string; review_time: number }[];
+      for (const row of rows) {
+        let lo = 0;
+        let hi = sorted.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (sorted[mid] <= row.review_time) lo = mid + 1;
+          else hi = mid;
+        }
+        if (lo === 0) continue;
+        const stat = byDay.get(sorted[lo - 1]);
+        if (!stat) continue;
+        if (
+          row.rating === "easy" ||
+          row.rating === "normal" ||
+          row.rating === "struggle" ||
+          row.rating === "hard"
+        ) {
+          stat[row.rating] += 1;
+          stat.count += 1;
+        }
+      }
+    }
+    return rawStarts.map(
+      dayStart =>
+        byDay.get(dayStart) ?? { dayStart, count: 0, easy: 0, normal: 0, struggle: 0, hard: 0 }
+    );
+  }
+
+  /** 工作区级闪卡调度配置（存 workspace_preferences，随主库双端同步） */
+  static getScheduleConfig(db: Database.Database): FlashcardScheduleConfig {
+    const row = db
+      .prepare(`SELECT value FROM workspace_preferences WHERE key = ?`)
+      .get(FLASHCARD_SCHEDULE_PREF_KEY) as { value: string } | undefined;
+    if (!row?.value) return normalizeScheduleConfig(null);
+    return normalizeScheduleConfig(this.parseJSON<unknown>(row.value, null));
+  }
+
+  static saveScheduleConfig(
+    db: Database.Database,
+    patch: Partial<FlashcardScheduleConfig>,
+    ctx: CommandContext = fallbackCommandContext
+  ): FlashcardScheduleConfig {
+    const current = this.getScheduleConfig(db);
+    const next = normalizeScheduleConfig({ ...current, ...patch });
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO workspace_preferences (key, value, update_time) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, update_time = excluded.update_time`
+    ).run(FLASHCARD_SCHEDULE_PREF_KEY, JSON.stringify(next), now);
+    this.changed(db, ctx);
+    return next;
+  }
+
+  /** 按当前学习日切点聚合今日已学新卡数（首评落在今天）与已复习旧卡数 */
+  static getTodayUsage(
+    db: Database.Database,
+    params: { nowMs?: number } = {}
+  ): FlashcardTodayUsage {
+    const config = this.getScheduleConfig(db);
+    const nowMs = params.nowMs ?? Date.now();
+    const decks = this.listDecks(db);
+    const bounds = flashcardUsageBounds(decks, config, nowMs);
+    const rows = db
+      .prepare(REVIEW_USAGE_SQL)
+      .all(bounds.startMs, bounds.nextStartMs) as FlashcardReviewUsageRow[];
+    return aggregateFlashcardTodayUsage(rows, decks, config, nowMs);
+  }
+
   static getDeck(db: Database.Database, deckId: number): FlashcardDeck | null {
     const row = db.prepare(`SELECT * FROM flashcard_decks WHERE id = ?`).get(deckId) as
       | DeckRow
@@ -563,6 +762,11 @@ class FlashcardTable {
     payload: CreateFlashcardDeckInput,
     ctx: CommandContext = fallbackCommandContext
   ): FlashcardDeck {
+    const parentId = extractDeckParentId(payload.meta);
+    if (parentId != null) {
+      const check = validateDeckParent(this.listDecks(db), null, parentId);
+      if (!check.ok) throw new Error(`无效的上级卡组（${check.reason}）`);
+    }
     const now = Date.now();
     const stmt = db.prepare(`
       INSERT INTO flashcard_decks (name, description, cover_color, emoji, sort_order, meta, create_time, update_time)
@@ -590,6 +794,11 @@ class FlashcardTable {
   ): FlashcardDeck | null {
     const existing = this.getDeck(db, payload.id);
     if (!existing) return null;
+    if (payload.meta !== undefined) {
+      const nextParentId = extractDeckParentId(payload.meta);
+      const check = validateDeckParent(this.listDecks(db), payload.id, nextParentId);
+      if (!check.ok) throw new Error(`无效的上级卡组（${check.reason}）`);
+    }
     const now = Date.now();
     db.prepare(
       `UPDATE flashcard_decks 
@@ -601,8 +810,10 @@ class FlashcardTable {
       payload.coverColor ?? existing.coverColor,
       payload.emoji ?? existing.emoji,
       payload.sortOrder ?? existing.sortOrder,
-      payload.meta
-        ? JSON.stringify(payload.meta)
+      payload.meta !== undefined
+        ? payload.meta === null
+          ? null
+          : JSON.stringify(payload.meta)
         : existing.meta
           ? JSON.stringify(existing.meta)
           : null,
@@ -618,22 +829,159 @@ class FlashcardTable {
     deckId: number,
     ctx: CommandContext = fallbackCommandContext
   ): boolean {
-    const cardRows = db.prepare(`SELECT id FROM flashcards WHERE deck_id = ?`).all(deckId) as {
-      id: number;
-    }[];
-    const cardIds = cardRows.map(row => row.id);
-    if (cardIds.length) {
-      this.detachReferences(db, cardIds)();
-      const placeholders = cardIds.map(() => "?").join(",");
-      db.prepare(`DELETE FROM flashcard_reviews WHERE card_id IN (${placeholders})`).run(
-        ...cardIds
+    const deleted = db.transaction(() => {
+      const targetRow = db.prepare(`SELECT meta FROM flashcard_decks WHERE id = ?`).get(deckId) as
+        | { meta: string | null }
+        | undefined;
+      if (!targetRow) return false;
+      const promotedParentId = extractDeckParentId(
+        this.parseJSON<Record<string, unknown> | null>(targetRow.meta, null)
       );
-    }
-    db.prepare(`DELETE FROM flashcards WHERE deck_id = ?`).run(deckId);
-    const result = db.prepare(`DELETE FROM flashcard_decks WHERE id = ?`).run(deckId);
-    const deleted = result.changes > 0;
+      // 将直接子卡组上提到被删卡组的上一级，避免误删整棵学科子树
+      const allDecks = db
+        .prepare(`SELECT id, meta FROM flashcard_decks WHERE id != ?`)
+        .all(deckId) as {
+        id: number;
+        meta: string | null;
+      }[];
+      const now = Date.now();
+      const updateChild = db.prepare(
+        `UPDATE flashcard_decks SET meta = ?, update_time = ? WHERE id = ?`
+      );
+      for (const child of allDecks) {
+        const meta = this.parseJSON<Record<string, unknown> | null>(child.meta, null);
+        if (extractDeckParentId(meta) !== deckId) continue;
+        const nextMeta = withDeckParentId(meta, promotedParentId);
+        updateChild.run(nextMeta ? JSON.stringify(nextMeta) : null, now, child.id);
+      }
+
+      const cardRows = db.prepare(`SELECT id FROM flashcards WHERE deck_id = ?`).all(deckId) as {
+        id: number;
+      }[];
+      const cardIds = cardRows.map(row => row.id);
+      if (cardIds.length) {
+        this.detachReferences(db, cardIds)();
+        const placeholders = cardIds.map(() => "?").join(",");
+        db.prepare(`DELETE FROM flashcard_reviews WHERE card_id IN (${placeholders})`).run(
+          ...cardIds
+        );
+      }
+      db.prepare(`DELETE FROM flashcards WHERE deck_id = ?`).run(deckId);
+      const result = db.prepare(`DELETE FROM flashcard_decks WHERE id = ?`).run(deckId);
+      return result.changes > 0;
+    })();
     if (deleted) this.changed(db, ctx);
     return deleted;
+  }
+
+  private static extractPlainText(nodes: unknown, blankToken?: string): string {
+    if (!Array.isArray(nodes)) return "";
+    const parts: string[] = [];
+    const walk = (node: unknown) => {
+      if (!node || typeof node !== "object") return;
+      const el = node as { type?: string; text?: string; answer?: string; children?: unknown[] };
+      if (el.type === "flashcard-blank") {
+        if (blankToken !== undefined) parts.push(blankToken);
+        else if (typeof el.answer === "string" && el.answer) parts.push(el.answer);
+        return;
+      }
+      if (typeof el.text === "string") {
+        parts.push(el.text);
+        return;
+      }
+      if (Array.isArray(el.children)) {
+        for (const child of el.children) walk(child);
+      }
+    };
+    for (const item of nodes) walk(item);
+    return parts.join("").replace(/\s+/g, " ").trim();
+  }
+
+  private static extractClozeAnswers(nodes: unknown): string {
+    if (!Array.isArray(nodes)) return "";
+    const out: string[] = [];
+    const walk = (node: unknown) => {
+      if (!node || typeof node !== "object") return;
+      const el = node as { type?: string; answer?: string; children?: unknown[] };
+      if (el.type === "flashcard-blank" && typeof el.answer === "string" && el.answer) {
+        out.push(el.answer);
+        return;
+      }
+      if (Array.isArray(el.children)) {
+        for (const child of el.children) walk(child);
+      }
+    };
+    for (const item of nodes) walk(item);
+    return out.join("；");
+  }
+
+  private static mapSummaryRow(row: Omit<CardRow, "detail">, referenceCount: number): Flashcard {
+    const promptNodes = this.parseJSON<unknown[]>(row.prompt, []);
+    const rawData = this.cardData(row);
+    const promptPreview = this.extractPlainText(promptNodes, "＿＿").slice(0, 240);
+
+    let answerPreview = "";
+    switch (row.type) {
+      case "single-choice":
+      case "multiple-choice":
+        answerPreview = (rawData.options ?? [])
+          .filter(o => o.isCorrect)
+          .map(o => o.label)
+          .join("；");
+        break;
+      case "cloze":
+        answerPreview = this.extractClozeAnswers(promptNodes);
+        break;
+      case "boolean":
+        answerPreview = "";
+        break;
+      default:
+        answerPreview = (rawData.answer ?? "").trim() || this.extractPlainText(rawData.answerRich);
+        break;
+    }
+
+    const summaryData: Flashcard["data"] = {};
+    if (rawData.srs) summaryData.srs = rawData.srs;
+    if (row.type === "boolean") summaryData.booleanAnswer = rawData.booleanAnswer ?? true;
+    if (rawData.siblingGroupId) summaryData.siblingGroupId = rawData.siblingGroupId;
+    if (typeof rawData.clozeGroup === "number") summaryData.clozeGroup = rawData.clozeGroup;
+    if (rawData.reversiblePair) summaryData.reversiblePair = rawData.reversiblePair;
+    if (rawData.sourceAnchor) summaryData.sourceAnchor = rawData.sourceAnchor;
+
+    return {
+      id: row.id,
+      deckId: row.deck_id,
+      type: row.type as Flashcard["type"],
+      prompt: [],
+      detail: [],
+      data: summaryData,
+      tags: this.parseJSON<string[]>(row.tags, []),
+      difficulty: (row.difficulty || "standard") as Flashcard["difficulty"],
+      dueTime: row.due_time,
+      lastReviewTime: row.last_review_time ?? null,
+      reviewCount: row.review_count ?? 0,
+      memoryStability: row.memory_stability ?? null,
+      memoryDifficulty: row.memory_difficulty ?? null,
+      status: (row.status || "new") as Flashcard["status"],
+      referenceSummary: row.reference_summary ?? null,
+      references: [],
+      isSummary: true,
+      promptPreview,
+      answerPreview: answerPreview.slice(0, 200),
+      referenceCount,
+      createTime: row.create_time,
+      updateTime: row.update_time,
+    };
+  }
+
+  private static getReferenceCounts(db: Database.Database, cardIds: number[]): Map<number, number> {
+    const map = new Map<number, number>();
+    if (!cardIds.length) return map;
+    const rows = db
+      .prepare(`SELECT card_id, COUNT(*) AS cnt FROM flashcard_references GROUP BY card_id`)
+      .all() as Array<{ card_id: number; cnt: number }>;
+    for (const r of rows) map.set(r.card_id, r.cnt);
+    return map;
   }
 
   static listFlashcards(
@@ -644,6 +992,8 @@ class FlashcardTable {
       tag?: string;
       limit?: number;
       statuses?: Flashcard["status"][];
+      includeReferenceContent?: boolean;
+      summaryOnly?: boolean;
     } = {}
   ): Flashcard[] {
     const conditions: string[] = ["1=1"];
@@ -670,6 +1020,20 @@ class FlashcardTable {
       values.push(`%${params.search}%`, `%${params.search}%`);
     }
 
+    if (params.summaryOnly) {
+      let sql = `SELECT id, deck_id, type, prompt, data, schedule_srs, tags, difficulty, due_time, last_review_time, review_count, memory_stability, memory_difficulty, status, reference_summary, create_time, update_time FROM flashcards WHERE ${conditions.join(" AND ")} ORDER BY update_time DESC`;
+      if (params.limit) {
+        sql += " LIMIT ?";
+        values.push(params.limit);
+      }
+      const rows = db.prepare(sql).all(...values) as Omit<CardRow, "detail">[];
+      const refCounts = this.getReferenceCounts(
+        db,
+        rows.map(row => row.id)
+      );
+      return rows.map(row => this.mapSummaryRow(row, refCounts.get(row.id) ?? 0));
+    }
+
     let sql = `SELECT * FROM flashcards WHERE ${conditions.join(" AND ")} ORDER BY update_time DESC`;
     if (params.limit) {
       sql += " LIMIT ?";
@@ -679,9 +1043,39 @@ class FlashcardTable {
     const rows = db.prepare(sql).all(...values) as CardRow[];
     const referenceMap = this.getReferencesByCardIds(
       db,
-      rows.map(row => row.id)
+      rows.map(row => row.id),
+      params.includeReferenceContent !== false
     );
     return rows.map(row => this.mapCardRow(row, referenceMap[row.id] ?? []));
+  }
+
+  /** 按 ID 批量加载完整卡片（复习队列按需拉取，默认不预拉参考资料正文，由 ReferenceDrawer 按需补齐） */
+  static getFlashcardsByIds(
+    db: Database.Database,
+    params: { cardIds: number[]; includeReferenceContent?: boolean }
+  ): Flashcard[] {
+    const ids = [...new Set((params.cardIds ?? []).filter(id => Number.isInteger(id) && id > 0))];
+    if (!ids.length) return [];
+    const out: Flashcard[] = [];
+    const includeRefContent = params.includeReferenceContent === true;
+    // 分块避免超长 IN 子句触发 SQLite 变量数上限
+    const CHUNK = 400;
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const slice = ids.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => "?").join(",");
+      const rows = db
+        .prepare(`SELECT * FROM flashcards WHERE id IN (${placeholders})`)
+        .all(...slice) as CardRow[];
+      const referenceMap = this.getReferencesByCardIds(
+        db,
+        rows.map(r => r.id),
+        includeRefContent
+      );
+      for (const row of rows) {
+        out.push(this.mapCardRow(row, referenceMap[row.id] ?? []));
+      }
+    }
+    return out;
   }
 
   static importQuizFlashcards(
@@ -814,6 +1208,23 @@ class FlashcardTable {
     return this.getFlashcard(db, cardId) as Flashcard;
   }
 
+  static createFlashcards(
+    db: Database.Database,
+    payload: { cards: CreateFlashcardInput[] },
+    ctx: CommandContext = fallbackCommandContext
+  ): Flashcard[] {
+    if (!payload.cards.length) return [];
+    const quiet: CommandContext = {
+      broadcastAll: () => undefined,
+      broadcastOthers: () => undefined,
+    };
+    const cards = db.transaction(() =>
+      payload.cards.map(input => this.createFlashcard(db, input, quiet))
+    )();
+    this.changed(db, ctx);
+    return cards;
+  }
+
   static updateFlashcard(
     db: Database.Database,
     payload: UpdateFlashcardInput,
@@ -827,6 +1238,32 @@ class FlashcardTable {
 
     const promptJson = payload.prompt ? JSON.stringify(payload.prompt) : existingRow.prompt;
     const detailJson = payload.detail ? JSON.stringify(payload.detail) : existingRow.detail;
+    const existingData = this.cardData(existingRow);
+    const srs = extractCardSrs(existingData);
+    let nextStatus = payload.status ?? existingRow.status;
+    if (nextStatus === "suspended" && existingRow.status !== "suspended") {
+      if (
+        existingRow.status === "new" ||
+        existingRow.status === "learning" ||
+        existingRow.status === "review"
+      ) {
+        srs.suspendedStatus = existingRow.status;
+        srs.suspensionToken = randomUUID();
+      }
+    } else if (payload.status !== undefined && nextStatus !== "suspended") {
+      if (existingRow.status !== "suspended" || srs.suspensionToken !== payload.suspensionToken) {
+        throw new Error("暂停状态已变化，无法恢复");
+      }
+      nextStatus = srs.suspendedStatus ?? nextStatus;
+      delete srs.suspendedStatus;
+      delete srs.suspensionToken;
+    }
+    if (nextStatus !== existingRow.status) delete srs.resetToken;
+    // 内容编辑始终保留库中最新的学习步与遗忘次数，防止覆盖并发复习进度
+    const nextDataJson =
+      payload.data || payload.status !== undefined
+        ? JSON.stringify(withCardSrs(payload.data ? { ...payload.data } : existingData, srs))
+        : existingRow.data;
 
     db.prepare(
       `UPDATE flashcards SET
@@ -850,11 +1287,11 @@ class FlashcardTable {
       JSON.stringify(payload.promptContracts ?? this.parseJSON(existingRow.prompt_contracts, {})),
       detailJson,
       JSON.stringify(payload.detailContracts ?? this.parseJSON(existingRow.detail_contracts, {})),
-      payload.data ? JSON.stringify(payload.data) : existingRow.data,
+      nextDataJson,
       payload.tags ? JSON.stringify(payload.tags) : existingRow.tags,
       payload.difficulty ?? existingRow.difficulty,
-      payload.status ?? existingRow.status,
-      (payload.status ?? existingRow.status) === "suspended" ? 1 : 0,
+      nextStatus,
+      nextStatus === "suspended" ? 1 : 0,
       now,
       payload.id
     );
@@ -924,24 +1361,44 @@ class FlashcardTable {
       db,
       rows.map(row => row.id)
     );
-    return rows.map(row => this.mapCardRow(row, referenceMap[row.id] ?? []));
+    return rows
+      .map(row => this.mapCardRow(row, referenceMap[row.id] ?? []))
+      .filter(card => !isCardBuried(card, now));
   }
 
-  /** FSRS 调度：由当前记忆状态与评分推下一次复习安排（与移动端 fsrs crate 逐值一致） */
-  private static calculateSchedule(row: CardRow, rating: FlashcardReviewRating, now: number) {
-    const memory: FsrsMemoryState | null =
-      row.memory_stability != null && row.memory_difficulty != null
-        ? { stability: row.memory_stability, difficulty: row.memory_difficulty }
-        : null;
-    const elapsedDays = fsrsElapsedDays(row.last_review_time ?? null, now);
-    const next = fsrsSchedule(memory, elapsedDays, fsrsGradeOf(rating));
-    const interval = fsrsIntervalMs(next.intervalDays);
+  /** 统一调度（学习步 + FSRS-6 + Fuzz + 日切点对齐，与移动端 Rust 同式） */
+  private static calculateSchedule(
+    db: Database.Database,
+    row: CardRow,
+    rating: FlashcardReviewRating,
+    now: number
+  ) {
+    const globalConfig = this.getScheduleConfig(db);
+    const deckRow = db.prepare(`SELECT meta FROM flashcard_decks WHERE id = ?`).get(row.deck_id) as
+      | { meta: string | null }
+      | undefined;
+    const deckMeta = this.parseJSON<Record<string, unknown> | null>(deckRow?.meta, null);
+    const config = resolveDeckSchedule(globalConfig, deckMeta);
+    const existingData = this.cardData(row);
+    const srs = extractCardSrs(existingData);
     return {
-      stability: next.stability,
-      difficulty: next.difficulty,
-      dueTime: now + interval,
-      interval,
-      status: fsrsStatusAfter(next.intervalDays),
+      config,
+      existingData,
+      previousSrs: srs,
+      outcome: scheduleCardReview(
+        {
+          id: row.id,
+          status: (row.status || "new") as Flashcard["status"],
+          reviewCount: row.review_count ?? 0,
+          memoryStability: row.memory_stability ?? null,
+          memoryDifficulty: row.memory_difficulty ?? null,
+          lastReviewTime: row.last_review_time ?? null,
+          srs,
+        },
+        rating,
+        now,
+        config
+      ),
     };
   }
 
@@ -960,11 +1417,26 @@ class FlashcardTable {
       db.prepare(seedScheduleSql).run(payload.cardId);
 
       const now = Date.now();
-      const { stability, difficulty, dueTime, interval, status } = this.calculateSchedule(
+      const { config, existingData, previousSrs, outcome } = this.calculateSchedule(
+        db,
         row,
         payload.rating,
         now
       );
+      const { stability, difficulty, dueTime, intervalMs, status, srs, isInSessionStep } = outcome;
+      const leechTriggered =
+        payload.rating === "hard" &&
+        didTriggerLeech(previousSrs.lapses, srs.lapses, config.leechThreshold);
+      const leechAutoSuspended = leechTriggered && config.leechAction === "suspend";
+      const finalStatus = leechAutoSuspended ? "suspended" : status;
+      const finalSrs = leechAutoSuspended
+        ? {
+            ...srs,
+            suspendedStatus: status as "new" | "learning" | "review",
+            suspensionToken: randomUUID(),
+          }
+        : srs;
+      const nextData = JSON.stringify(withCardSrs(existingData, finalSrs));
 
       db.prepare(
         `UPDATE flashcards SET
@@ -974,36 +1446,102 @@ class FlashcardTable {
         memory_stability = ?,
         memory_difficulty = ?,
         status = ?,
-        suspended = 0,
+        suspended = (CASE WHEN ? = 'suspended' THEN 1 ELSE 0 END),
+        data = ?,
+        schedule_srs = NULL,
         update_time = ?
        WHERE id = ?`
-      ).run(dueTime, now, stability, difficulty, status, now, payload.cardId);
+      ).run(
+        dueTime,
+        now,
+        stability,
+        difficulty,
+        finalStatus,
+        finalStatus,
+        nextData,
+        now,
+        payload.cardId
+      );
 
       const review = db
         .prepare(
-          `INSERT INTO flashcard_reviews (card_id, deck_id, rating, review_time, interval, stability, difficulty, notes, schedule_version)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
+          `INSERT INTO flashcard_reviews (card_id, deck_id, rating, review_time, interval, stability, difficulty, notes, schedule_version, schedule_context)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 2, ?)`
         )
         .run(
           payload.cardId,
           row.deck_id,
           payload.rating,
           now,
-          interval,
+          intervalMs,
           stability,
           difficulty,
-          payload.notes ?? null
+          encodeFlashcardReviewNotes(
+            {
+              status: row.status,
+              memoryStability: row.memory_stability,
+              data: existingData,
+            },
+            payload.notes
+          ),
+          JSON.stringify({
+            config,
+            cardId: row.id,
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          })
         );
       const reviewId = Number(review.lastInsertRowid);
+
+      // 同日自动搁置同源子卡（分组 Cloze / 双向卡），防同日互相剧透；快照进 undo 一并可撤销
+      const buriedSiblings: Array<{
+        cardId: number;
+        previousBuriedUntil: number | null;
+        appliedBuriedUntil: number;
+      }> = [];
+      const siblingGroupId = extractSiblingGroupId(existingData);
+      if (config.burySiblings !== false && siblingGroupId) {
+        const nextDayStartMs = studyDayBounds(now, config.dayCutoffHour).nextStartMs;
+        const candidateRows = db
+          .prepare(
+            `SELECT id, data FROM flashcards
+             WHERE id != ? AND status != 'suspended' AND data LIKE ?`
+          )
+          .all(payload.cardId, `%${siblingGroupId}%`) as Array<{ id: number; data: string }>;
+        const buryStmt = db.prepare(`UPDATE flashcards SET data = ?, update_time = ? WHERE id = ?`);
+        for (const sib of candidateRows) {
+          const sibData = this.parseJSON<Record<string, unknown>>(sib.data, {});
+          if (extractSiblingGroupId(sibData) !== siblingGroupId) continue;
+          const sibSrs = extractCardSrs(sibData);
+          const prevBuried = sibSrs.buriedUntil ?? null;
+          if (prevBuried != null && prevBuried >= nextDayStartMs) continue;
+          const updatedSibData = JSON.stringify(
+            withCardSrs(sibData, { ...sibSrs, buriedUntil: nextDayStartMs })
+          );
+          buryStmt.run(updatedSibData, now, sib.id);
+          buriedSiblings.push({
+            cardId: sib.id,
+            previousBuriedUntil: prevBuried,
+            appliedBuriedUntil: nextDayStartMs,
+          });
+        }
+      }
 
       const updated = this.getFlashcard(db, payload.cardId);
       if (!updated) throw new Error(`复习后卡片读取失败：${payload.cardId}`);
       return {
         ...updated,
+        isInSessionStep: leechAutoSuspended ? false : isInSessionStep,
+        leechTriggered,
+        leechAutoSuspended,
+        ...(buriedSiblings.length > 0
+          ? { buriedSiblingIds: buriedSiblings.map(item => item.cardId) }
+          : {}),
         undo: {
           cardId: row.id,
           reviewId,
           scheduleToken: this.reviewToken(db, payload.cardId),
+          ...(leechAutoSuspended ? { leechAutoSuspended: true } : {}),
+          ...(buriedSiblings.length > 0 ? { buriedSiblings } : {}),
           previous: {
             memoryStability: row.memory_stability,
             memoryDifficulty: row.memory_difficulty,
@@ -1011,6 +1549,7 @@ class FlashcardTable {
             lastReviewTime: row.last_review_time,
             reviewCount: row.review_count,
             status: row.status as Flashcard["status"],
+            srs: previousSrs,
           },
         },
       };
@@ -1020,13 +1559,13 @@ class FlashcardTable {
   }
 
   /**
-   * 仅撤销凭据指向的最新评分；校验、删除记录与恢复排期在同一事务中完成。
+   * 仅撤销凭据指向的最新评分；校验、删除记录与恢复排期（含学习步状态）在同一事务中完成。
    */
   static undoReview(
     db: Database.Database,
     payload: FlashcardUndoReviewPayload,
     ctx: CommandContext = fallbackCommandContext
-  ): Flashcard | null {
+  ): FlashcardUndoReviewResult | null {
     const { previous } = payload;
     const undo = db.transaction(() => {
       const row = db.prepare(`SELECT * FROM flashcards WHERE id = ?`).get(payload.cardId) as
@@ -1052,10 +1591,13 @@ class FlashcardTable {
         row.last_review_time !== latest.review_time ||
         row.memory_stability !== latest.stability ||
         row.memory_difficulty !== latest.difficulty ||
-        row.status === "suspended"
+        (row.status === "suspended" && !payload.leechAutoSuspended)
       ) {
         throw new Error("评分记录已变化，无法撤销");
       }
+      const existingData = this.cardData(row);
+      const restoredSrs = previous.srs ?? { learning: null, lapses: 0 };
+      const nextData = JSON.stringify(withCardSrs(existingData, restoredSrs));
       db.prepare(`DELETE FROM flashcard_reviews WHERE id = ? AND card_id = ?`).run(
         payload.reviewId,
         payload.cardId
@@ -1068,6 +1610,9 @@ class FlashcardTable {
           memory_stability = ?,
           memory_difficulty = ?,
           status = ?,
+          data = ?,
+          suspended = CASE WHEN ? = 'suspended' THEN 1 ELSE 0 END,
+          schedule_srs = NULL,
           update_time = ?
          WHERE id = ?`
       ).run(
@@ -1077,14 +1622,751 @@ class FlashcardTable {
         previous.memoryStability,
         previous.memoryDifficulty,
         previous.status,
+        nextData,
+        previous.status,
         Date.now(),
         payload.cardId
       );
-      return this.getFlashcard(db, payload.cardId);
+      if (payload.buriedSiblings?.length) {
+        const restoreSibStmt = db.prepare(
+          `UPDATE flashcards SET data = ?, update_time = ? WHERE id = ?`
+        );
+        const nowRestore = Date.now();
+        for (const item of payload.buriedSiblings) {
+          const sibRow = db.prepare(`SELECT data FROM flashcards WHERE id = ?`).get(item.cardId) as
+            | { data: string }
+            | undefined;
+          if (!sibRow) continue;
+          const sibData = this.parseJSON<Record<string, unknown>>(sibRow.data, {});
+          const sibSrs = extractCardSrs(sibData);
+          if (
+            item.appliedBuriedUntil === undefined ||
+            sibSrs.buriedUntil !== item.appliedBuriedUntil
+          )
+            continue;
+          const nextSibData = JSON.stringify(
+            withCardSrs(sibData, { ...sibSrs, buriedUntil: item.previousBuriedUntil })
+          );
+          restoreSibStmt.run(nextSibData, nowRestore, item.cardId);
+        }
+      }
+      const card = this.getFlashcard(db, payload.cardId);
+      if (!card) throw new Error("撤销后卡片读取失败");
+      const siblings = this.getFlashcardsByIds(db, {
+        cardIds: payload.buriedSiblings?.map(item => item.cardId) ?? [],
+      });
+      return { card, siblings };
     });
     const result = undo();
     if (result) this.changed(db, ctx);
     return result;
+  }
+
+  /** 重置单卡记忆进度为新卡，保留复习历史记录并返回快照供 Toast 撤销 */
+  static resetCardProgress(
+    db: Database.Database,
+    cardId: number,
+    ctx: CommandContext = fallbackCommandContext
+  ): FlashcardResetProgressResult | null {
+    const result = db.transaction(() => {
+      const row = db.prepare(`SELECT * FROM flashcards WHERE id = ?`).get(cardId) as
+        | CardRow
+        | undefined;
+      if (!row) return null;
+      const existingData = this.cardData(row);
+      const previous: FlashcardProgressSnapshot = {
+        resetToken: randomUUID(),
+        cardId: row.id,
+        memoryStability: row.memory_stability,
+        memoryDifficulty: row.memory_difficulty,
+        dueTime: row.due_time,
+        lastReviewTime: row.last_review_time,
+        reviewCount: row.review_count,
+        status: row.status as Flashcard["status"],
+        srs: extractCardSrs(existingData),
+      };
+      const now = Date.now();
+      const nextData = JSON.stringify(
+        withCardSrs(existingData, { learning: null, lapses: 0, resetToken: previous.resetToken })
+      );
+      db.prepare(
+        `UPDATE flashcards SET
+          due_time = ?,
+          last_review_time = NULL,
+          review_count = 0,
+          memory_stability = NULL,
+          memory_difficulty = NULL,
+          status = 'new',
+          data = ?,
+          update_time = ?
+         WHERE id = ?`
+      ).run(now, nextData, now, cardId);
+      db.prepare(rebaseScheduleSql).run(cardId);
+      const updated = this.getFlashcard(db, cardId);
+      if (!updated) return null;
+      return { card: updated, previous };
+    })();
+    if (result) this.changed(db, ctx);
+    return result;
+  }
+
+  /** 撤销重置记忆进度，回写原快照 */
+  static restoreCardProgress(
+    db: Database.Database,
+    snapshot: FlashcardProgressSnapshot,
+    ctx: CommandContext = fallbackCommandContext
+  ): Flashcard | null {
+    const result = db.transaction(() => {
+      const row = db.prepare(`SELECT * FROM flashcards WHERE id = ?`).get(snapshot.cardId) as
+        | CardRow
+        | undefined;
+      if (!row) return null;
+      const existingData = this.cardData(row);
+      if (
+        !snapshot.resetToken ||
+        extractCardSrs(existingData).resetToken !== snapshot.resetToken ||
+        row.status !== "new" ||
+        row.review_count !== 0 ||
+        row.last_review_time != null
+      ) {
+        throw new Error("卡片进度已变化，无法撤销重置");
+      }
+      const nextData = JSON.stringify(withCardSrs(existingData, snapshot.srs));
+      db.prepare(
+        `UPDATE flashcards SET
+          due_time = ?,
+          last_review_time = ?,
+          review_count = ?,
+          memory_stability = ?,
+          memory_difficulty = ?,
+          status = ?,
+          data = ?,
+          update_time = ?
+         WHERE id = ?`
+      ).run(
+        snapshot.dueTime,
+        snapshot.lastReviewTime,
+        snapshot.reviewCount,
+        snapshot.memoryStability,
+        snapshot.memoryDifficulty,
+        snapshot.status,
+        nextData,
+        Date.now(),
+        snapshot.cardId
+      );
+      db.prepare(rebaseScheduleSql).run(snapshot.cardId);
+      return this.getFlashcard(db, snapshot.cardId);
+    })();
+    if (result) this.changed(db, ctx);
+    return result;
+  }
+
+  /** 今日搁置单卡（或取消搁置 buriedUntil=null） */
+  static buryCard(
+    db: Database.Database,
+    payload: { cardId: number; buriedUntil: number | null },
+    ctx: CommandContext = fallbackCommandContext
+  ): FlashcardBuryResult | null {
+    const result = db.transaction(() => {
+      const row = db.prepare(`SELECT * FROM flashcards WHERE id = ?`).get(payload.cardId) as
+        | CardRow
+        | undefined;
+      if (!row) return null;
+      const existingData = this.cardData(row);
+      const prevSrs = extractCardSrs(existingData);
+      const previousBuriedUntil = prevSrs.buriedUntil ?? null;
+      const nextData = JSON.stringify(
+        withCardSrs(existingData, {
+          ...prevSrs,
+          buriedUntil: payload.buriedUntil ?? undefined,
+          resetToken: undefined,
+        })
+      );
+      db.prepare(`UPDATE flashcards SET data = ?, update_time = ? WHERE id = ?`).run(
+        nextData,
+        Date.now(),
+        payload.cardId
+      );
+      const updated = this.getFlashcard(db, payload.cardId);
+      if (!updated) return null;
+      return { card: updated, previousBuriedUntil };
+    })();
+    if (result) this.changed(db, ctx);
+    return result;
+  }
+
+  /** 批量取消今日搁置（支持按卡片 ID 或卡组 ID 集合） */
+  static unburyCards(
+    db: Database.Database,
+    payload: { cardIds?: number[]; deckIds?: number[] },
+    ctx: CommandContext = fallbackCommandContext
+  ): number {
+    const count = db.transaction(() => {
+      let rows: Array<{ id: number; data: string }> = [];
+      if (payload.cardIds !== undefined) {
+        if (!payload.cardIds.length) return 0;
+        const placeholders = payload.cardIds.map(() => "?").join(",");
+        rows = db
+          .prepare(`SELECT id, data FROM flashcards WHERE id IN (${placeholders})`)
+          .all(...payload.cardIds) as Array<{ id: number; data: string }>;
+      } else if (payload.deckIds !== undefined) {
+        if (!payload.deckIds.length) return 0;
+        const placeholders = payload.deckIds.map(() => "?").join(",");
+        rows = db
+          .prepare(`SELECT id, data FROM flashcards WHERE deck_id IN (${placeholders})`)
+          .all(...payload.deckIds) as Array<{ id: number; data: string }>;
+      } else {
+        rows = db
+          .prepare(
+            `SELECT id, data FROM flashcards WHERE json_extract(data, '$.srs.buriedUntil') IS NOT NULL`
+          )
+          .all() as Array<{ id: number; data: string }>;
+      }
+      const now = Date.now();
+      const stmt = db.prepare(`UPDATE flashcards SET data = ?, update_time = ? WHERE id = ?`);
+      let changed = 0;
+      for (const row of rows) {
+        const existingData = this.cardData(row);
+        const prevSrs = extractCardSrs(existingData);
+        if (prevSrs.buriedUntil == null) continue;
+        const nextData = JSON.stringify(
+          withCardSrs(existingData, { ...prevSrs, buriedUntil: undefined, resetToken: undefined })
+        );
+        stmt.run(nextData, now, row.id);
+        changed += 1;
+      }
+      return changed;
+    })();
+    if (count > 0) this.changed(db, ctx);
+    return count;
+  }
+
+  /** 手动改期（单卡或批量），返回改期前快照供 Toast 撤销 */
+  static rescheduleCards(
+    db: Database.Database,
+    payload: { cardIds: number[]; days: number; syncStability?: boolean },
+    ctx: CommandContext = fallbackCommandContext
+  ): FlashcardRescheduleResult {
+    const result = db.transaction(() => {
+      const uniqueIds = [...new Set(payload.cardIds)].filter(id => Number.isInteger(id) && id > 0);
+      if (uniqueIds.length === 0) return { cards: [], previous: [] };
+      const globalConfig = this.getScheduleConfig(db);
+      const deckMetaCache = new Map<number, Record<string, unknown> | null>();
+      const getDeckConfig = (deckId: number) => {
+        if (!deckMetaCache.has(deckId)) {
+          const deckRow = db
+            .prepare(`SELECT meta FROM flashcard_decks WHERE id = ?`)
+            .get(deckId) as { meta: string | null } | undefined;
+          deckMetaCache.set(
+            deckId,
+            this.parseJSON<Record<string, unknown> | null>(deckRow?.meta, null)
+          );
+        }
+        return resolveDeckSchedule(globalConfig, deckMetaCache.get(deckId));
+      };
+
+      const now = Date.now();
+      const previous: FlashcardProgressSnapshot[] = [];
+      const updatedCards: Flashcard[] = [];
+      const updateStmt = db.prepare(
+        `UPDATE flashcards SET
+          due_time = ?,
+          memory_stability = ?,
+          memory_difficulty = ?,
+          status = ?,
+          data = ?,
+          update_time = ?
+         WHERE id = ?`
+      );
+
+      for (const cardId of uniqueIds) {
+        const row = db.prepare(`SELECT * FROM flashcards WHERE id = ?`).get(cardId) as
+          | CardRow
+          | undefined;
+        if (!row) continue;
+        const existingData = this.cardData(row);
+        const prevSrs = extractCardSrs(existingData);
+        const token = randomUUID();
+        previous.push({
+          resetToken: token,
+          cardId: row.id,
+          memoryStability: row.memory_stability,
+          memoryDifficulty: row.memory_difficulty,
+          dueTime: row.due_time,
+          lastReviewTime: row.last_review_time,
+          reviewCount: row.review_count,
+          status: row.status as Flashcard["status"],
+          srs: prevSrs,
+        });
+        const config = getDeckConfig(row.deck_id);
+        const outcome = computeRescheduleOutcome(
+          {
+            status: (row.status || "new") as Flashcard["status"],
+            memoryStability: row.memory_stability,
+            memoryDifficulty: row.memory_difficulty,
+            reviewCount: row.review_count,
+            data: existingData,
+          },
+          payload.days,
+          now,
+          config,
+          Boolean(payload.syncStability)
+        );
+        const nextData = JSON.stringify(
+          withCardSrs(existingData, { ...outcome.srs, resetToken: token })
+        );
+        updateStmt.run(
+          outcome.dueTime,
+          outcome.memoryStability,
+          outcome.memoryDifficulty,
+          outcome.status,
+          nextData,
+          now,
+          cardId
+        );
+        db.prepare(rebaseScheduleSql).run(cardId);
+        const card = this.getFlashcard(db, cardId);
+        if (card) updatedCards.push(card);
+      }
+
+      return { cards: updatedCards, previous };
+    })();
+    if (result.cards.length > 0) this.changed(db, ctx);
+    return result;
+  }
+
+  /** 撤销手动改期（单卡或批量），校验 token 防覆盖后续并发复习 */
+  static restoreRescheduledCards(
+    db: Database.Database,
+    snapshots: FlashcardProgressSnapshot[],
+    ctx: CommandContext = fallbackCommandContext
+  ): Flashcard[] {
+    const restored = db.transaction(() => {
+      const out: Flashcard[] = [];
+      const now = Date.now();
+      const stmt = db.prepare(
+        `UPDATE flashcards SET
+          due_time = ?,
+          last_review_time = ?,
+          review_count = ?,
+          memory_stability = ?,
+          memory_difficulty = ?,
+          status = ?,
+          data = ?,
+          update_time = ?
+         WHERE id = ?`
+      );
+      for (const snap of snapshots) {
+        const row = db.prepare(`SELECT * FROM flashcards WHERE id = ?`).get(snap.cardId) as
+          | CardRow
+          | undefined;
+        if (!row) continue;
+        const existingData = this.cardData(row);
+        if (!snap.resetToken || extractCardSrs(existingData).resetToken !== snap.resetToken) {
+          continue;
+        }
+        const nextData = JSON.stringify(withCardSrs(existingData, snap.srs));
+        stmt.run(
+          snap.dueTime,
+          snap.lastReviewTime,
+          snap.reviewCount,
+          snap.memoryStability,
+          snap.memoryDifficulty,
+          snap.status,
+          nextData,
+          now,
+          snap.cardId
+        );
+        db.prepare(rebaseScheduleSql).run(snap.cardId);
+        const card = this.getFlashcard(db, snap.cardId);
+        if (card) out.push(card);
+      }
+      return out;
+    })();
+    if (restored.length > 0) this.changed(db, ctx);
+    return restored;
+  }
+
+  /** 真实保留率统计（幼年/成熟 × 7d/30d/all）与近 7 天错题 ID */
+  static getRetentionStats(
+    db: Database.Database,
+    params: { deckIds?: number[] } = {}
+  ): FlashcardRetentionStats {
+    const rows = db
+      .prepare(
+        `SELECT card_id AS cardId, deck_id AS deckId, rating, review_time AS reviewTime, interval,
+           CASE WHEN json_valid(notes) THEN
+             CASE WHEN json_extract(notes, '$.type') = 'tau.flashcard-review'
+               AND json_extract(notes, '$.usage') IN ('new', 'review', 'learning')
+               THEN json_extract(notes, '$.usage') ELSE 'legacy' END
+             ELSE 'legacy' END AS usageKind
+         FROM flashcard_reviews
+         ORDER BY card_id ASC, review_time ASC, id ASC`
+      )
+      .all() as Array<{
+      cardId: number;
+      deckId: number;
+      rating: string;
+      reviewTime: number;
+      interval: number;
+      usageKind: "new" | "review" | "learning" | "legacy";
+    }>;
+    const scope = params.deckIds?.length ? new Set(params.deckIds) : undefined;
+    return computeTrueRetention(rows, Date.now(), scope);
+  }
+
+  /** 按 siblingGroupId 查询同源子卡（分组 Cloze / 双向正反卡） */
+  static listSiblings(db: Database.Database, siblingGroupId: string): Flashcard[] {
+    const trimmed = siblingGroupId?.trim();
+    if (!trimmed) return [];
+    const rows = db
+      .prepare(`SELECT * FROM flashcards WHERE data LIKE ? ORDER BY id ASC`)
+      .all(`%${trimmed}%`) as CardRow[];
+    const matched = rows.filter(row => {
+      const data = this.cardData(row);
+      return extractSiblingGroupId(data) === trimmed;
+    });
+    if (matched.length === 0) return [];
+    const refsByCard = this.getReferencesByCardIds(
+      db,
+      matched.map(r => r.id),
+      false
+    );
+    return matched.map(row => this.mapCardRow(row, refsByCard[row.id] ?? []));
+  }
+
+  /** 读取结构化出处锚点对应的原处块及前后语境（供复习翻面抽屉即时展示） */
+  static getSourceBlockContext(
+    db: Database.Database,
+    anchor: FlashcardSourceAnchor
+  ): FlashcardSourceContextSnippet {
+    const locationLabel = formatSourceAnchorLocation(anchor) || undefined;
+    const fallback: FlashcardSourceContextSnippet = {
+      title: anchor.title,
+      locationLabel,
+      hitBlock: anchor.excerpt,
+    };
+
+    const readContentBlocks = (
+      contentId: number,
+      blockIndex?: number
+    ): FlashcardSourceContextSnippet | null => {
+      const content = ContentTable.getContentById(db, contentId);
+      const nodes = content?.content;
+      if (!Array.isArray(nodes) || nodes.length === 0) return null;
+      if (
+        blockIndex != null &&
+        (!Number.isSafeInteger(blockIndex) || blockIndex < 0 || blockIndex >= nodes.length)
+      )
+        return null;
+      const idx = blockIndex ?? 0;
+      const textOf = (i: number) =>
+        i >= 0 && i < nodes.length ? this.extractPlainText([nodes[i]], " ").trim() : "";
+      const prevBlock = textOf(idx - 1) || undefined;
+      const hitBlock = textOf(idx) || anchor.excerpt;
+      const nextBlock = textOf(idx + 1) || undefined;
+      return {
+        title: anchor.title,
+        locationLabel: locationLabel ?? `#${idx + 1}`,
+        prevBlock,
+        hitBlock,
+        nextBlock,
+      };
+    };
+
+    try {
+      if (anchor.kind === "entity") {
+        const tableMap: Record<typeof anchor.entityKind, string> = {
+          card: "cards",
+          article: "articles",
+          "project-item": "project_item",
+          "diary-moment": "diary_segments",
+          "video-note-item": "video_note_item",
+          "audio-note-item": "audio_note_entries",
+        };
+        const table = tableMap[anchor.entityKind];
+        const row = db
+          .prepare(`SELECT content_id FROM ${table} WHERE id = ?`)
+          .get(anchor.entityId) as { content_id?: number } | undefined;
+        if (row?.content_id) {
+          return readContentBlocks(row.content_id, anchor.block) ?? fallback;
+        }
+        return fallback;
+      }
+
+      if (anchor.kind === "material") {
+        if (anchor.materialKind === "pdf-annotation") {
+          const row = db
+            .prepare(`SELECT page_num, annotation_payload, notes FROM pdf_annotations WHERE id = ?`)
+            .get(anchor.materialId) as
+            | { page_num: number; annotation_payload: string; notes: string }
+            | undefined;
+          if (row) {
+            const payload = this.parseJSON<Record<string, unknown>>(row.annotation_payload, {});
+            const custom = payload.custom as { text?: string } | undefined;
+            const selected = typeof custom?.text === "string" ? custom.text.trim() : "";
+            const notes = this.parseJSON<Array<{ note?: Descendant[] }>>(row.notes, []);
+            const noteText = Array.isArray(notes)
+              ? notes
+                  .map(note =>
+                    Array.isArray(note.note) ? this.extractPlainText(note.note, " ") : ""
+                  )
+                  .filter(Boolean)
+                  .join("\n")
+              : "";
+            return {
+              title: anchor.title,
+              locationLabel: row.page_num > 0 ? `P${row.page_num}` : locationLabel,
+              hitBlock: selected || anchor.excerpt,
+              nextBlock: noteText || undefined,
+            };
+          }
+          return fallback;
+        }
+        if (anchor.materialKind === "web-clip") {
+          const row = db
+            .prepare(`SELECT content_id FROM web_clip WHERE id = ?`)
+            .get(anchor.materialId) as { content_id?: number } | undefined;
+          if (row?.content_id) {
+            return readContentBlocks(row.content_id, 0) ?? fallback;
+          }
+          return fallback;
+        }
+      }
+    } catch (error) {
+      log.warn("[FlashcardTable] getSourceBlockContext fallback", error);
+    }
+
+    return fallback;
+  }
+
+  /** 只读薄弱点诊断聚合：真实保留率 + Top 水蛭卡 + 近 N 天高频错题 + 薄弱标签 */
+  static getDiagnosis(
+    db: Database.Database,
+    params: { deckId?: number; windowDays?: number } = {}
+  ): FlashcardDiagnosisReport {
+    const decks = this.listDecks(db);
+    const decksById = new Map(decks.map(d => [d.id, d]));
+    const globalConfig = this.getScheduleConfig(db);
+    const windowDays = Math.min(365, Math.max(7, Math.floor(params.windowDays ?? 30)));
+    const scopeDeck = params.deckId !== undefined ? decksById.get(params.deckId) : null;
+    if (params.deckId !== undefined && !scopeDeck)
+      throw new Error("FLASHCARD_NOT_FOUND: 卡组不存在");
+    const scopeDeckIds = scopeDeck ? getDeckSubtreeIds(decks, scopeDeck.id) : undefined;
+    const scopeSet = scopeDeckIds ? new Set(scopeDeckIds) : null;
+
+    const retention = this.getRetentionStats(db, scopeDeckIds ? { deckIds: scopeDeckIds } : {});
+    const scopeConfig = scopeDeck
+      ? resolveDeckSchedule(globalConfig, scopeDeck.meta)
+      : globalConfig;
+
+    const allCards = db
+      .prepare(
+        `SELECT id, deck_id, type, prompt, data, tags, status, review_count, memory_stability
+         FROM flashcards`
+      )
+      .all() as Array<{
+      id: number;
+      deck_id: number;
+      type: string;
+      prompt: string;
+      data: string;
+      tags: string;
+      status: string;
+      review_count: number;
+      memory_stability: number | null;
+    }>;
+
+    const cardMetaById = new Map<
+      number,
+      {
+        deckId: number;
+        deckName: string;
+        type: Flashcard["type"];
+        promptPreview: string;
+        lapses: number;
+        reviewCount: number;
+        stability: number | null;
+        status: Flashcard["status"];
+        tags: string[];
+        sourceAnchor: FlashcardSourceAnchor | null;
+      }
+    >();
+    const leeches: FlashcardDiagnosisLeechItem[] = [];
+    const tagStats = new Map<string, { wrongCount: number; leechCount: number }>();
+
+    for (const row of allCards) {
+      if (scopeSet && !scopeSet.has(row.deck_id)) continue;
+      const deck = decksById.get(row.deck_id);
+      const deckCfg = deck ? resolveDeckSchedule(globalConfig, deck.meta) : globalConfig;
+      const data = this.cardData(row);
+      const srs = extractCardSrs(data);
+      const tags = this.parseJSON<string[]>(row.tags, []);
+      const promptNodes = this.parseJSON<Descendant[]>(row.prompt, []);
+      const promptPreview = this.extractPlainText(promptNodes, "＿＿").slice(0, 180);
+      const sourceAnchor = extractSourceAnchor(data);
+      const deckName = deck?.name ?? `#${row.deck_id}`;
+      const meta = {
+        deckId: row.deck_id,
+        deckName,
+        type: row.type as Flashcard["type"],
+        promptPreview,
+        lapses: srs.lapses,
+        reviewCount: row.review_count,
+        stability: row.memory_stability,
+        status: row.status as Flashcard["status"],
+        tags,
+        sourceAnchor,
+      };
+      cardMetaById.set(row.id, meta);
+
+      if (isCardLeech({ data }, deckCfg.leechThreshold)) {
+        leeches.push({
+          id: row.id,
+          ...meta,
+        });
+        for (const tag of tags) {
+          const cur = tagStats.get(tag) ?? { wrongCount: 0, leechCount: 0 };
+          cur.leechCount += 1;
+          tagStats.set(tag, cur);
+        }
+      }
+    }
+
+    leeches.sort((a, b) => b.lapses - a.lapses || a.id - b.id);
+
+    const sinceMs = Date.now() - Math.min(windowDays, 14) * 86_400_000;
+    const wrongRows = db
+      .prepare(
+        `SELECT card_id AS cardId, COUNT(*) AS wrongCount
+         FROM flashcard_reviews
+         WHERE rating = 'hard' AND review_time >= ?
+           AND card_id IN (SELECT id FROM flashcards WHERE status != 'suspended'${scopeDeckIds ? ` AND deck_id IN (${scopeDeckIds.map(() => "?").join(",")})` : ""})
+         GROUP BY card_id
+         ORDER BY wrongCount DESC, MAX(review_time) DESC
+         LIMIT 30`
+      )
+      .all(sinceMs, ...(scopeDeckIds ?? [])) as Array<{ cardId: number; wrongCount: number }>;
+
+    const recentWrongCards: FlashcardDiagnosisReport["recentWrongCards"] = [];
+    for (const wr of wrongRows) {
+      const meta = cardMetaById.get(wr.cardId);
+      if (!meta || meta.status === "suspended") continue;
+      recentWrongCards.push({
+        id: wr.cardId,
+        deckId: meta.deckId,
+        deckName: meta.deckName,
+        promptPreview: meta.promptPreview,
+        wrongCount: wr.wrongCount,
+        lapses: meta.lapses,
+      });
+      for (const tag of meta.tags) {
+        const cur = tagStats.get(tag) ?? { wrongCount: 0, leechCount: 0 };
+        cur.wrongCount += wr.wrongCount;
+        tagStats.set(tag, cur);
+      }
+    }
+
+    const weakTags = [...tagStats.entries()]
+      .map(([tag, counts]) => ({ tag, ...counts }))
+      .sort((a, b) => b.wrongCount + b.leechCount * 2 - (a.wrongCount + a.leechCount * 2))
+      .slice(0, 10);
+
+    return {
+      scopeDeckId: scopeDeck?.id ?? null,
+      scopeDeckName: scopeDeck?.name ?? null,
+      windowDays,
+      targetRetention: scopeConfig.desiredRetention,
+      retention,
+      leechThreshold: scopeConfig.leechThreshold,
+      leeches: leeches.slice(0, 15),
+      recentWrongCardIds: recentWrongCards.map(c => c.id),
+      recentWrongCards: recentWrongCards.slice(0, 15),
+      weakTags,
+    };
+  }
+
+  /**
+   * AI 制卡可选语义向量去重层：当用户已配置本地或插件嵌入模型时实时计算候选卡与目标子树已有卡的余弦相似度，
+   * 未配置或推理不可用时静默返回空映射，由前端自动回退纯词面去重，不引入任何新表或阻塞制卡流程。
+   */
+  static async computeSemanticDedup(
+    db: Database.Database,
+    params?: {
+      candidates?: Array<{ id: string; text: string }>;
+      existing?: Array<{ id: number; text: string }>;
+    }
+  ): Promise<Record<string, Record<number, number>>> {
+    const candidates = (params?.candidates ?? [])
+      .filter(
+        c => typeof c?.id === "string" && typeof c?.text === "string" && c.text.trim().length > 0
+      )
+      .slice(0, 30);
+    const existing = (params?.existing ?? [])
+      .filter(
+        e => typeof e?.id === "number" && typeof e?.text === "string" && e.text.trim().length > 0
+      )
+      .slice(0, 80);
+    if (candidates.length === 0 || existing.length === 0) return {};
+
+    try {
+      const [
+        { default: userSettingModule },
+        { resolveEmbeddingConfig },
+        { default: embeddingService },
+      ] = await Promise.all([
+        import("../user-setting"),
+        import("../../utils/embedding-config"),
+        import("../embedding-service"),
+      ]);
+      const setting = await userSettingModule.getSettingSnapshot();
+      const config = resolveEmbeddingConfig(setting);
+      if (!config) return {};
+
+      const texts = [
+        ...candidates.map(c => c.text.trim().slice(0, 400)),
+        ...existing.map(e => e.text.trim().slice(0, 400)),
+      ];
+      const vectors = await embeddingService.embedTexts(config, texts, {
+        databaseName: basename(db.name),
+        task: "flashcard-dedup",
+        interactive: true,
+      });
+      if (vectors.length !== texts.length) return {};
+
+      const candVecs = vectors.slice(0, candidates.length);
+      const exVecs = vectors.slice(candidates.length);
+
+      const norms = (vecs: number[][]) =>
+        vecs.map(v => Math.sqrt(v.reduce((acc, x) => acc + x * x, 0)));
+      const candNorms = norms(candVecs);
+      const exNorms = norms(exVecs);
+
+      const scores: Record<string, Record<number, number>> = {};
+      for (let i = 0; i < candidates.length; i++) {
+        const na = candNorms[i];
+        if (!na) continue;
+        const va = candVecs[i];
+        const row: Record<number, number> = {};
+        for (let j = 0; j < existing.length; j++) {
+          const nb = exNorms[j];
+          if (!nb) continue;
+          const vb = exVecs[j];
+          const len = Math.min(va.length, vb.length);
+          let dot = 0;
+          for (let k = 0; k < len; k++) dot += va[k] * vb[k];
+          const cos = Math.max(0, Math.min(1, dot / (na * nb)));
+          if (cos >= 0.35) row[existing[j].id] = Number(cos.toFixed(4));
+        }
+        if (Object.keys(row).length > 0) {
+          scores[candidates[i].id] = row;
+        }
+      }
+      return scores;
+    } catch (error) {
+      log.debug("[FlashcardTable] Semantic dedup skipped (embedding unavailable)", error);
+      return {};
+    }
   }
 }
 

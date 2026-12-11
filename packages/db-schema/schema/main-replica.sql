@@ -163,6 +163,59 @@ CREATE TABLE IF NOT EXISTS pdf_bookmarks (
         pdf_id INTEGER NOT NULL,
         bookmark_payload TEXT NOT NULL
       );
+CREATE TABLE IF NOT EXISTS ebooks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        format TEXT NOT NULL DEFAULT 'epub',
+        create_time INTEGER NOT NULL,
+        update_time INTEGER NOT NULL,
+        is_local INTEGER NOT NULL,
+        file_name TEXT NOT NULL,
+        file_path TEXT NOT NULL DEFAULT '',
+        remote_url TEXT NOT NULL DEFAULT '',
+        title TEXT,
+        author TEXT,
+        publisher TEXT,
+        pub_year INTEGER,
+        isbn TEXT,
+        language TEXT,
+        summary TEXT,
+        tags TEXT NOT NULL DEFAULT '[]',
+        reading_status TEXT NOT NULL DEFAULT 'unread' CHECK(reading_status IN ('unread','reading','done','archived')),
+        last_open_time INTEGER,
+        last_cfi TEXT,
+        last_chapter_title TEXT,
+        progress REAL NOT NULL DEFAULT 0,
+        chapter_count INTEGER,
+        cover_path TEXT,
+        content_hash TEXT,
+        parse_options TEXT
+      );
+CREATE TABLE IF NOT EXISTS ebook_annotations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        create_time INTEGER NOT NULL,
+        update_time INTEGER NOT NULL,
+        book_id INTEGER NOT NULL,
+        cfi TEXT NOT NULL,
+        spine_index INTEGER NOT NULL DEFAULT 0,
+        chapter_title TEXT NOT NULL DEFAULT '',
+        progress REAL NOT NULL DEFAULT 0,
+        quote_text TEXT NOT NULL DEFAULT '',
+        quote_context TEXT NOT NULL DEFAULT '{}',
+        color TEXT NOT NULL DEFAULT 'yellow',
+        style TEXT NOT NULL DEFAULT 'highlight',
+        notes TEXT NOT NULL DEFAULT '[]'
+      );
+CREATE TABLE IF NOT EXISTS ebook_bookmarks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        create_time INTEGER NOT NULL,
+        update_time INTEGER NOT NULL,
+        book_id INTEGER NOT NULL,
+        cfi TEXT NOT NULL,
+        spine_index INTEGER NOT NULL DEFAULT 0,
+        chapter_title TEXT NOT NULL DEFAULT '',
+        excerpt TEXT NOT NULL DEFAULT '',
+        progress REAL NOT NULL DEFAULT 0
+      );
 CREATE TABLE IF NOT EXISTS daily_notes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             date TEXT NOT NULL,
@@ -1085,6 +1138,7 @@ CREATE TABLE IF NOT EXISTS flashcards (
         create_time INTEGER NOT NULL,
         update_time INTEGER NOT NULL,
         schedule_seed TEXT,
+        schedule_srs TEXT,
         suspended INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1)),
         source_quiz_item_id INTEGER REFERENCES vl_quiz_item(id) ON DELETE SET NULL,
         FOREIGN KEY(deck_id) REFERENCES flashcard_decks(id)
@@ -1101,6 +1155,7 @@ CREATE TABLE IF NOT EXISTS flashcard_reviews (
         difficulty REAL NOT NULL DEFAULT 0,
         notes TEXT,
         schedule_version INTEGER,
+        schedule_context TEXT,
         FOREIGN KEY(card_id) REFERENCES flashcards(id),
         FOREIGN KEY(deck_id) REFERENCES flashcard_decks(id)
       );
@@ -2838,7 +2893,9 @@ CREATE INDEX IF NOT EXISTS idx_diary_entries_create_time ON diary_entries(create
 CREATE INDEX IF NOT EXISTS idx_diary_segments_diary_id ON diary_segments(diary_id);
 CREATE INDEX IF NOT EXISTS idx_diary_segments_create_time ON diary_segments(create_time);
 CREATE INDEX IF NOT EXISTS idx_video_note_item_video ON video_note_item(video_note_id);
+CREATE INDEX IF NOT EXISTS idx_video_note_item_content ON video_note_item(content_id);
 CREATE INDEX IF NOT EXISTS idx_audio_note_entries_source ON audio_note_entries(source_id);
+CREATE INDEX IF NOT EXISTS idx_audio_note_entries_content ON audio_note_entries(content_id);
 CREATE INDEX IF NOT EXISTS idx_chat_group_parent_id ON chat_group(parent_id);
 CREATE INDEX IF NOT EXISTS idx_chat_group_order_index ON chat_group(order_index);
 CREATE INDEX IF NOT EXISTS idx_chat_session_scope ON chat_session(scope, domain_ref);
@@ -2967,6 +3024,9 @@ CREATE INDEX IF NOT EXISTS idx_video_notes_status_open ON video_notes(watch_stat
 CREATE INDEX IF NOT EXISTS idx_video_notes_content_hash ON video_notes(content_hash) WHERE content_hash != '';
 CREATE INDEX IF NOT EXISTS idx_audio_note_sources_status_open ON audio_note_sources(watch_status, last_open_time);
 CREATE INDEX IF NOT EXISTS idx_audio_note_sources_content_hash ON audio_note_sources(content_hash) WHERE content_hash != '';
+CREATE INDEX IF NOT EXISTS idx_ebooks_content_hash ON ebooks(content_hash) WHERE content_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_ebook_annotations_book_id ON ebook_annotations(book_id, spine_index);
+CREATE INDEX IF NOT EXISTS idx_ebook_bookmarks_book_id ON ebook_bookmarks(book_id);
 
 -- 物理删除即退役稳定身份，数值主键和创建时间同时复用也不能误读新实体。
 CREATE TRIGGER IF NOT EXISTS trg_entity_identity_white_board_contents_delete

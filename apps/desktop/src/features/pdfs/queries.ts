@@ -25,10 +25,10 @@ import {
   removeFile,
   removePdf,
   batchUpdatePdfs,
-  deletePdfTag,
+  deleteUnifiedEbookTag,
   findPdfsByHash,
   patchPdfMeta,
-  renamePdfTag,
+  renameUnifiedEbookTag,
   savePdfThumbnail,
   selectFile,
   showInFolder,
@@ -39,6 +39,7 @@ import useGlobalStateStore from "@/stores/useGlobalStateStore";
 import useSettingStore from "@/stores/useSettingStore";
 import { remoteResourceToLocal } from "@/utils/resouce";
 import type { Pdf, PdfLibraryItem, PdfMetaPatch } from "@/types";
+import type { EbookParseOptions } from "@tau/epub-engine";
 import type { PdfBatchUpdateInput } from "@/commands/pdf";
 import { normalizeTags } from "@/utils/tags";
 import {
@@ -58,6 +59,7 @@ import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
 import { copyFileToLocal } from "@/utils/resouce";
 import { resolveLocalMediaPath } from "@/utils/localMediaPath";
 import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
+import { ebookLibraryKey, fetchEbookLibrary, invalidateEbookMeta } from "@/features/ebooks/queries";
 
 const hasBridge = typeof window !== "undefined" && Boolean(window.electron);
 const PDF_ACTION_COMMANDS = {
@@ -69,7 +71,7 @@ const PDF_ACTION_COMMANDS = {
   updatePdf,
   captureLibraryFiles,
 };
-const PDF_TAG_COMMANDS = { renamePdfTag, deletePdfTag };
+const PDF_TAG_COMMANDS = { renameUnifiedEbookTag, deleteUnifiedEbookTag };
 
 export const libraryKey = (database: string) => ["pdfs", "library", database] as const;
 const indexKey = (database: string, ids: number[]) => ["pdfs", "index", database, ids] as const;
@@ -173,38 +175,49 @@ export function usePdfTagTree(enabled = false): { tree: PdfTagNode[]; hasFiles: 
     enabled: ready && enabled,
     staleTime: 30_000,
   });
+  const ebookLibrary = useQuery({
+    queryKey: ebookLibraryKey(database),
+    queryFn: fetchEbookLibrary,
+    enabled: ready && enabled,
+    staleTime: 30_000,
+  });
   const drafts = usePdfPrefs(s => s.draftTags[database]);
   return useMemo(
     () => ({
       tree: buildPdfTagTree(
-        (library.data ?? []).map(row => ({ tags: row.item.tags ?? [] })),
+        [
+          ...(library.data ?? []).map(row => ({ tags: row.item.tags ?? [] })),
+          ...(ebookLibrary.data ?? []).map(row => ({ tags: row.item.tags ?? [] })),
+        ],
         drafts ?? []
       ),
-      hasFiles: (library.data?.length ?? 0) > 0,
+      hasFiles: (library.data?.length ?? 0) + (ebookLibrary.data?.length ?? 0) > 0,
     }),
-    [library.data, drafts]
+    [library.data, ebookLibrary.data, drafts]
   );
 }
 
 const within = (tag: string, root: string) => tag === root || tag.startsWith(root + "/");
 
-/** 标签树改名 / 删除 / 新建：改名与删除同步改写草稿标签 */
+/** 标签树改名 / 删除 / 新建：跨 pdfs + ebooks 双表原子更新并同步草稿标签 */
 export function usePdfTagMutations() {
   const client = useQueryClient();
   const { database } = useDatabaseReady();
   const { commands } = useDatabaseCommands(PDF_TAG_COMMANDS, database);
   const setDraftTags = usePdfPrefs(s => s.setDraftTags);
-  const invalidate = () => invalidatePdfMeta(client, database);
+  const invalidate = async () => {
+    await Promise.all([invalidatePdfMeta(client, database), invalidateEbookMeta(client, database)]);
+  };
   return {
     async rename(from: string, to: string) {
-      await commands.renamePdfTag(from, to);
+      await commands.renameUnifiedEbookTag(from, to);
       setDraftTags(database, tags => [
         ...new Set(tags.map(tag => (within(tag, from) ? to + tag.slice(from.length) : tag))),
       ]);
       await invalidate();
     },
     async remove(tag: string) {
-      await commands.deletePdfTag(tag);
+      await commands.deleteUnifiedEbookTag(tag);
       setDraftTags(database, tags => tags.filter(item => !within(item, tag)));
       await invalidate();
     },
@@ -236,6 +249,8 @@ export interface PdfImportItem {
   tags?: string[];
   /** 预览时已算好的内容哈希，避免重复读整份文件 */
   hash?: string;
+  /** 电子书固化的格式解析参数（如 TXT 编码与分章规则） */
+  parseOptions?: EbookParseOptions | null;
 }
 
 /** 内容哈希（SHA-256 十六进制），导入去重用 */
@@ -513,13 +528,46 @@ export function usePdfActions() {
     },
 
     async remove(entry: PdfEntry) {
-      // 先释放这个 PDF 下对话的宿主会话：主进程删 PDF 时连对话文件一起删
-      const { default: useChatSessionStore } = await import("@/stores/useChatSessionStore");
-      await useChatSessionStore
-        .getState()
-        .releaseBucket({ scope: "pdf-chat", domainRef: String(entry.id) });
-      await commands.removePdf(entry.id);
-      await invalidate();
+      const startedAt = Date.now();
+      const context = {
+        databaseName: mainDbName,
+        pdfId: entry.id,
+        isLocal: entry.isLocal,
+        fileMissing: entry.fileMissing,
+      };
+      let stage = "release-chat";
+      console.info("[pdf-delete] start", context);
+      try {
+        // 先释放这个 PDF 下对话的宿主会话：主进程删 PDF 时连对话文件一起删
+        const { default: useChatSessionStore } = await import("@/stores/useChatSessionStore");
+        await useChatSessionStore
+          .getState()
+          .releaseBucket({ scope: "pdf-chat", domainRef: String(entry.id) });
+        console.info("[pdf-delete] chat.released", {
+          ...context,
+          elapsedMs: Date.now() - startedAt,
+        });
+        stage = "delete-record";
+        const changes = await commands.removePdf(entry.id);
+        console.info("[pdf-delete] record.deleted", {
+          ...context,
+          changes,
+          elapsedMs: Date.now() - startedAt,
+        });
+        stage = "refresh-library";
+        await invalidate();
+        console.info("[pdf-delete] completed", {
+          ...context,
+          elapsedMs: Date.now() - startedAt,
+        });
+      } catch (error) {
+        console.error(
+          "[pdf-delete] failed",
+          { ...context, stage, elapsedMs: Date.now() - startedAt },
+          error
+        );
+        throw error;
+      }
     },
   };
 }

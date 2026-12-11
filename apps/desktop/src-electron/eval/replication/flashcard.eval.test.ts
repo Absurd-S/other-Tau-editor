@@ -17,7 +17,11 @@ import {
   prepareFlashcardQuestion as question,
 } from "./flashcard-fixture";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
-import { canonicalJson } from "@tau/db-schema/replication";
+import { canonicalJson, valueReferences } from "@tau/db-schema/replication";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import { ReplicaRows } from "@tau/database-replication/rows";
+import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
+import { bytesHash } from "@tau/database-replication/transport";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
@@ -173,7 +177,11 @@ it.each(["Node", "WASM"])(
     expect(state(left)[0]).toMatchObject({ status: "suspended", suspended: 1n, review_count: 6n });
     const { managed, card } = current(left);
     managed.transaction(() =>
-      FlashcardTable.updateFlashcard(managed, { id: card.id, status: "review" })
+      FlashcardTable.updateFlashcard(managed, {
+        id: card.id,
+        status: "review",
+        suspensionToken: FlashcardTable.getFlashcard(managed, card.id)?.data.srs?.suspensionToken,
+      })
     )();
     await exchange(left, right);
     for (const frame of [...left.frames()].reverse()) await full.receive(frame);
@@ -181,7 +189,12 @@ it.each(["Node", "WASM"])(
     expect(state(full)).toEqual(state(left));
     expect(state(right)).toEqual(state(left));
     expect(
-      left.driver.db.prepare("SELECT notes FROM flashcard_reviews ORDER BY notes").pluck().all()
+      left.driver.db
+        .prepare(
+          "SELECT json_extract(notes,'$.notes') FROM flashcard_reviews ORDER BY json_extract(notes,'$.notes')"
+        )
+        .pluck()
+        .all()
     ).toEqual(["a-0", "a-1", "a-2", "b-0", "b-1", "b-2"]);
     expect(state(left)[0]).toMatchObject({ status: "review", suspended: 0n });
     expect(
@@ -370,7 +383,9 @@ it("并发改题型与题面按完整题目快照竞争，不拼出混合答案�
     return {
       type: row.type,
       text: JSON.parse(row.prompt)[0].children[0].text,
-      data: JSON.parse(row.data),
+      data: Object.fromEntries(
+        Object.entries(JSON.parse(row.data)).filter(([key]) => key !== "srs")
+      ),
     };
   };
   expect([
@@ -626,7 +641,9 @@ it.runIf(process.env.TAU_STAGE3_BUSINESS_STRESS === "1")(
         ).toEqual(expected);
         expect(
           store.driver.db
-            .prepare("SELECT notes FROM flashcard_reviews ORDER BY notes")
+            .prepare(
+              "SELECT json_extract(notes,'$.notes') FROM flashcard_reviews ORDER BY json_extract(notes,'$.notes')"
+            )
             .pluck()
             .all()
         ).toEqual(
@@ -853,3 +870,156 @@ it.runIf(Boolean(process.env.TAU_REPLICA_PROJECTION_SOURCE))(
   },
   process.env.TAU_REPLICA_PROJECTION_CYCLE === "1" ? 600000 : 180000
 );
+
+it("学习步跨端重放，重置与改期使用新起点且保留历史", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.UTC(2026, 0, 1, 8));
+  const left = await open("learning-left"),
+    right = await open("learning-right", left.checkpoint());
+  const db = managedReplicaDatabase(left);
+  const material = await question("steps");
+  const created = db.transaction(() => {
+    const deck = FlashcardTable.createDeck(db, { name: "steps" });
+    FlashcardTable.saveScheduleConfig(db, { learningStepsMinutes: [2, 17] });
+    return FlashcardTable.createFlashcard(db, {
+      deckId: deck.id,
+      type: "qa",
+      ...material,
+      data: { answer: "answer" },
+    });
+  })();
+  FlashcardTable.submitReview(db, { cardId: created.id, deckId: created.deckId, rating: "hard" });
+  await exchange(left, right);
+  const remote = current(right);
+  const read = () => FlashcardTable.getFlashcard(remote.managed, remote.card.id);
+  expect(read()).toMatchObject({
+    status: "learning",
+    reviewCount: 1,
+    dueTime: Date.now() + 120_000,
+    data: { srs: { learning: { kind: "new", stepIndex: 0 } } },
+  });
+  vi.setSystemTime(Date.now() + 120_000);
+  FlashcardTable.submitReview(remote.managed, {
+    cardId: remote.card.id,
+    deckId: remote.card.deck_id,
+    rating: "normal",
+  });
+  await exchange(left, right);
+  expect(FlashcardTable.getFlashcard(db, created.id)?.data.srs?.learning).toEqual({
+    kind: "new",
+    stepIndex: 1,
+  });
+  const reset = FlashcardTable.resetCardProgress(db, created.id);
+  if (!reset) throw new Error("reset missing");
+  await exchange(left, right);
+  expect(read()).toMatchObject({
+    status: "new",
+    reviewCount: 0,
+    memoryStability: null,
+    dueTime: Date.now(),
+  });
+  expect(right.driver.db.prepare("SELECT count(*) FROM flashcard_reviews").pluck().get()).toBe(2n);
+  FlashcardTable.restoreCardProgress(db, reset.previous);
+  await exchange(left, right);
+  expect(read()).toMatchObject({
+    status: "learning",
+    reviewCount: 2,
+    data: { srs: { learning: { kind: "new", stepIndex: 1 } } },
+  });
+  FlashcardTable.rescheduleCards(db, { cardIds: [created.id], days: 10, syncStability: true });
+  await exchange(left, right);
+  expect(read()).toMatchObject({ status: "review", memoryStability: 10 });
+  expect(read()?.dueTime).toBe(FlashcardTable.getFlashcard(db, created.id)?.dueTime);
+});
+
+it("富文本答案保留图片依赖，出处与牌组父级按远端编号重映射，坏契约写入回滚", async () => {
+  const left = await open("answer-left");
+  const right = await open("answer-right", left.checkpoint());
+  right.driver.db.exec(
+    "INSERT INTO sqlite_sequence(name,seq) VALUES('flashcard_decks',100),('cards',200)"
+  );
+  const db = managedReplicaDatabase(left);
+  const image = await prepareContentContract("tau.image", {
+    type: "image",
+    dataVersion: 1,
+    kind: "block",
+    isVoid: true,
+    resources: [{ path: "url", kind: "image", preview: "previewUrl" }],
+  });
+  const manifest = {
+    format: STORAGE_PROTOCOL.format,
+    version: STORAGE_PROTOCOL.version,
+    name: "resource",
+    size: 1,
+    chunks: [{ size: 1, sha256: "a".repeat(64) }],
+    rootHash: "b".repeat(64),
+  };
+  manifest.rootHash = bytesHash(rootPayload(manifest));
+  const hash = manifest.rootHash;
+  const rich = [
+    {
+      type: "image",
+      collabId: "answer-image",
+      tauContract: image.id,
+      url: "tau-resource:" + hash,
+      children: [{ type: "formatted", text: "" }],
+    },
+  ] as unknown as import("slate").Descendant[];
+  const material = await question("rich-answer");
+  db.transaction(() => {
+    db.prepare("INSERT INTO resource_blobs VALUES(?,?)").run(hash, canonicalJson(manifest));
+    const origin = db
+      .prepare("INSERT INTO cards(create_time,update_time) VALUES(10,10)")
+      .run().lastInsertRowid;
+    const parent = FlashcardTable.createDeck(db, { name: "parent" });
+    const child = FlashcardTable.createDeck(db, { name: "child", meta: { parentId: parent.id } });
+    FlashcardTable.createFlashcard(db, {
+      deckId: child.id,
+      type: "qa",
+      ...material,
+      data: {
+        answer: "image answer",
+        answerRich: rich,
+        answerRichContracts: { [image.id]: image.contract },
+        sourceAnchor: {
+          kind: "entity",
+          title: "Origin",
+          entityKind: "card",
+          entityId: Number(origin),
+        },
+      },
+    });
+  })();
+  await exchange(left, right);
+  const remote = current(right);
+  const card = FlashcardTable.getFlashcard(remote.managed, remote.card.id)!;
+  const origin = right.driver.db.prepare("SELECT id FROM cards WHERE create_time=10").get() as {
+    id: bigint;
+  };
+  expect(card.data.sourceAnchor).toMatchObject({ kind: "entity", entityId: Number(origin.id) });
+  expect(Number(origin.id)).toBeGreaterThan(200);
+  const decks = FlashcardTable.listDecks(remote.managed);
+  expect(decks.find(deck => deck.name === "child")?.meta?.parentId).toBe(
+    decks.find(deck => deck.name === "parent")?.id
+  );
+  const row = [...new ReplicaRows(right.driver.db, right.profile).inTable("flashcards")][0]!;
+  expect(
+    Object.values(row.fields)
+      .flatMap(field => valueReferences(field.value))
+      .some(ref => ref.target.table === "resource_blobs" && ref.required)
+  ).toBe(true);
+  const local = current(left);
+  const before = left.frames();
+  expect(() =>
+    local.managed.transaction(() =>
+      FlashcardTable.updateFlashcard(local.managed, {
+        id: local.card.id,
+        data: { answerRich: rich, answerRichContracts: {} },
+      })
+    )()
+  ).toThrow("契约");
+  expect(left.frames()).toEqual(before);
+  expect(FlashcardTable.getFlashcard(local.managed, local.card.id)?.data.answer).toBe(
+    "image answer"
+  );
+});

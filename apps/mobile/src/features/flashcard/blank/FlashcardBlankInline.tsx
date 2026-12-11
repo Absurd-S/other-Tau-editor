@@ -2,8 +2,10 @@
 // 内置返回手势拦截）。配置写回 Slate 节点按 blankId 全树定位，不依赖选区。
 
 import { flashcardTranslator, useFlashcardI18n } from "../i18n";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { InlineChromiumBugfix } from "@tau/editor";
+import { useClozeReviewContext } from "@tau/shared/flashcard-cloze-context";
+import { judgeClozeBlank } from "@tau/shared/flashcard-cloze";
 import type { RenderElementProps } from "slate-react";
 import { useSlateStatic } from "slate-react";
 import { Editor, Transforms } from "slate";
@@ -11,6 +13,66 @@ import { BottomSheet } from "../../../components/BottomSheet";
 import { isBlankElement, type FlashcardBlankElement } from "./flashcardBlankTransforms";
 
 const inputClass = "input-base w-full px-3.5 py-2.5 font-semibold placeholder:font-medium";
+
+function MobileClozeBlankInput({
+  value,
+  placeholder,
+  onChange,
+}: {
+  value: string;
+  placeholder: string;
+  onChange: (value: string) => void;
+}) {
+  const measureRef = useRef<HTMLSpanElement>(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    if (measureRef.current) setWidth(measureRef.current.offsetWidth);
+  }, [value, placeholder]);
+  const sharedFont: CSSProperties = {
+    fontFamily: "inherit",
+    fontSize: "inherit",
+    fontWeight: 700,
+  };
+  return (
+    <span className="inline-block align-baseline">
+      <span
+        ref={measureRef}
+        aria-hidden
+        style={{
+          ...sharedFont,
+          position: "absolute",
+          visibility: "hidden",
+          whiteSpace: "pre",
+          pointerEvents: "none",
+        }}
+      >
+        {value || placeholder}
+      </span>
+      <input
+        data-cloze-input
+        value={value}
+        placeholder={placeholder}
+        onClick={event => event.stopPropagation()}
+        onChange={event => onChange(event.target.value)}
+        autoComplete="off"
+        style={{
+          ...sharedFont,
+          display: "inline-block",
+          width: width > 0 ? `${width + 14}px` : "4.5ch",
+          maxWidth: "70vw",
+          border: "none",
+          borderBottom: "2px solid var(--tau-accent)",
+          background: "transparent",
+          color: "var(--tau-accent)",
+          textAlign: "center",
+          outline: "none",
+          padding: "0 4px 1px",
+          borderRadius: 0,
+        }}
+      />
+    </span>
+  );
+}
 
 export function FlashcardBlankInline({
   attributes,
@@ -23,6 +85,171 @@ export function FlashcardBlankInline({
 }) {
   useFlashcardI18n();
   const [configOpen, setConfigOpen] = useState(false);
+  const reviewCtx = useClozeReviewContext();
+
+  if (reviewCtx) {
+    const blankGroup = element.group ?? 1;
+    const isActiveBlank = reviewCtx.activeGroup == null || blankGroup === reviewCtx.activeGroup;
+    if (!isActiveBlank) {
+      return (
+        <span {...attributes} style={{ display: "inline", verticalAlign: "baseline" }}>
+          <span style={{ display: "none" }}>{children}</span>
+          <span contentEditable={false} className="text-ink-1 font-bold">
+            {element.answer}
+          </span>
+        </span>
+      );
+    }
+
+    const value = reviewCtx.values[element.blankId] ?? "";
+    const tapped = Boolean(reviewCtx.tappedBlanks?.[element.blankId]);
+    let control: React.ReactNode;
+
+    if (!reviewCtx.revealed) {
+      if (reviewCtx.mode === "reveal") {
+        const prefix = reviewCtx.activeGroup != null ? `c${blankGroup} · ` : "";
+        control = (
+          <button
+            type="button"
+            onClick={event => {
+              event.stopPropagation();
+              reviewCtx.onToggleTap?.(element.blankId);
+            }}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              padding: "1px 10px",
+              margin: "0 2px",
+              borderRadius: 8,
+              fontWeight: 700,
+              lineHeight: 1.5,
+              border: tapped ? "1.5px dashed var(--tau-tag-1)" : "1.5px dashed var(--tau-accent)",
+              background: tapped ? "var(--tau-tag-1-soft)" : "var(--tau-accent-soft)",
+              color: tapped ? "var(--tau-tag-1)" : "var(--tau-accent)",
+            }}
+          >
+            {tapped ? element.answer : `[ ${prefix}${element.placeholder || "···"} ]`}
+          </button>
+        );
+      } else {
+        control = (
+          <MobileClozeBlankInput
+            value={value}
+            placeholder={element.placeholder || flashcardTranslator.t("ui.cloze")}
+            onChange={next => reviewCtx.onChange(element.blankId, next)}
+          />
+        );
+      }
+    } else if (reviewCtx.mode === "reveal") {
+      control = (
+        <span
+          style={{
+            display: "inline-block",
+            padding: "0 8px 1px",
+            margin: "0 2px",
+            borderRadius: 8,
+            border: "1.5px dashed var(--tau-tag-1)",
+            fontWeight: 700,
+            lineHeight: 1.5,
+            background: "var(--tau-tag-1-soft)",
+            color: "var(--tau-tag-1)",
+          }}
+        >
+          {element.answer}
+        </span>
+      );
+    } else {
+      const verdict = reviewCtx.judge
+        ? reviewCtx.judge(element.blankId, element.answer, element.alternativeAnswers)
+        : judgeClozeBlank(element, value, { fuzzy: reviewCtx.fuzzy });
+      if (verdict === "exact") {
+        control = (
+          <span
+            style={{
+              display: "inline-block",
+              padding: "0 8px 1px",
+              margin: "0 2px",
+              borderRadius: 8,
+              border: "1.5px dashed var(--tau-tag-1)",
+              fontWeight: 700,
+              lineHeight: 1.5,
+              background: "var(--tau-tag-1-soft)",
+              color: "var(--tau-tag-1)",
+            }}
+          >
+            {value.trim() || element.answer}
+          </span>
+        );
+      } else if (verdict === "fuzzy") {
+        control = (
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "baseline",
+              gap: 4,
+              padding: "0 8px 1px",
+              margin: "0 2px",
+              borderRadius: 8,
+              border: "1.5px dashed var(--tau-tag-4)",
+              fontWeight: 700,
+              lineHeight: 1.5,
+              background: "var(--tau-tag-4-soft)",
+              color: "var(--tau-tag-4)",
+            }}
+          >
+            <span>{value.trim()}</span>
+            <span style={{ fontSize: "0.82em", opacity: 0.85 }}>({element.answer})</span>
+          </span>
+        );
+      } else {
+        control = (
+          <>
+            {value.trim() ? (
+              <span
+                style={{
+                  display: "inline-block",
+                  padding: "0 8px 1px",
+                  margin: "0 2px",
+                  borderRadius: 8,
+                  fontWeight: 700,
+                  lineHeight: 1.5,
+                  textDecoration: "line-through",
+                  background: "var(--tau-tag-5-soft)",
+                  color: "var(--tau-danger)",
+                }}
+              >
+                {value.trim()}
+              </span>
+            ) : null}
+            <span
+              style={{
+                display: "inline-block",
+                padding: "0 8px 1px",
+                margin: "0 2px",
+                borderRadius: 8,
+                border: "1.5px dashed var(--tau-tag-1)",
+                fontWeight: 700,
+                lineHeight: 1.5,
+                background: "var(--tau-tag-1-soft)",
+                color: "var(--tau-tag-1)",
+              }}
+            >
+              {element.answer}
+            </span>
+          </>
+        );
+      }
+    }
+
+    return (
+      <span {...attributes} style={{ display: "inline", verticalAlign: "baseline" }}>
+        <span style={{ display: "none" }}>{children}</span>
+        <span contentEditable={false} style={{ display: "inline" }}>
+          {control}
+        </span>
+      </span>
+    );
+  }
 
   return (
     <span
@@ -39,6 +266,12 @@ export function FlashcardBlankInline({
         verticalAlign: "baseline",
       }}
     >
+      <span
+        contentEditable={false}
+        style={{ marginRight: 4, fontSize: 10, opacity: 0.72, fontWeight: 800, userSelect: "none" }}
+      >
+        c{element.group ?? 1}
+      </span>
       <InlineChromiumBugfix />
       {children}
       <InlineChromiumBugfix />
@@ -83,6 +316,7 @@ function BlankConfigSheet({
   const editor = useSlateStatic();
   const [placeholder, setPlaceholder] = useState(element.placeholder);
   const [answer, setAnswer] = useState(element.answer);
+  const [group, setGroup] = useState(element.group ?? 1);
   const [alternatives, setAlternatives] = useState<string[]>(element.alternativeAnswers ?? []);
 
   // 每次打开重置为节点当前值，取消后再开不残留上次草稿
@@ -90,6 +324,7 @@ function BlankConfigSheet({
     if (open) {
       setPlaceholder(element.placeholder);
       setAnswer(element.answer);
+      setGroup(element.group ?? 1);
       setAlternatives(element.alternativeAnswers ?? []);
     }
   }, [open, element]);
@@ -110,6 +345,7 @@ function BlankConfigSheet({
       {
         placeholder: placeholder.trim(),
         answer: trimmedAnswer,
+        group,
         alternativeAnswers: alternatives.map(item => item.trim()).filter(Boolean),
       } as Partial<FlashcardBlankElement>,
       { at: entry[1] }
@@ -120,6 +356,27 @@ function BlankConfigSheet({
   return (
     <BottomSheet open={open} title={flashcardTranslator.t("ui.configureBlank")} onClose={onClose}>
       <div className="flex flex-col gap-3.5 pb-2">
+        <div>
+          <div className="text-ink-2 mb-1.5 text-[12px] font-extrabold">
+            {flashcardTranslator.t("blank.groupLabel")}
+          </div>
+          <div className="grid grid-cols-6 gap-1.5">
+            {[1, 2, 3, 4, 5, 6].map(g => (
+              <button
+                key={g}
+                type="button"
+                onClick={() => setGroup(g)}
+                className={`rounded-[10px] border py-1.5 text-[12px] font-extrabold transition-colors ${
+                  group === g
+                    ? "border-accent bg-accent-soft text-accent"
+                    : "border-line-1 bg-surface text-ink-2"
+                }`}
+              >
+                c{g}
+              </button>
+            ))}
+          </div>
+        </div>
         <div>
           <div className="text-ink-2 mb-1.5 text-[12px] font-extrabold">
             {flashcardTranslator.t("ui.correctAnswer")}

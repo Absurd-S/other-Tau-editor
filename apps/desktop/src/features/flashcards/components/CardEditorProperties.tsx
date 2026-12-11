@@ -6,10 +6,12 @@ import {
   type FlashcardsMessageKey,
 } from "../i18n";
 import { dueText } from "../format";
+import { extractCardSrs } from "@tau/shared/flashcard-schedule";
 import type { Flashcard, FlashcardDeck, FlashcardDifficulty } from "@/types";
-import { Button, Menu, Segmented } from "@tau/ui";
-import { ChevronDown } from "lucide-react";
+import { Segmented, Select, type SelectOption } from "@tau/ui";
+import { useMemo } from "react";
 import AddTag from "@/components/AddTag";
+import { flattenDeckTree } from "../deckTree";
 import { STATUS_MESSAGE, resumedStatus } from "../model";
 import { DeckMark, StatusDot } from "./FlashcardBits";
 
@@ -36,35 +38,32 @@ export function CardEditorProperties({
   patch(next: Partial<FormState>): void;
 }) {
   useFlashcardsI18n();
-  const deck = decks.find(d => d.id === form.deckId);
+  const deckOptions = useMemo<SelectOption<string>[]>(
+    () =>
+      flattenDeckTree(decks).map(item => ({
+        value: String(item.deck.id),
+        searchText: item.path,
+        label: (
+          <span className="flex min-w-0 items-center gap-2">
+            <DeckMark deck={item.deck} size="xs" />
+            <span className="truncate">{item.path}</span>
+          </span>
+        ),
+      })),
+    [decks]
+  );
   return (
     <div className="flex flex-col gap-4">
       <Field label={flashcardsTranslator.t("ui.deck")}>
-        <Menu
-          trigger={
-            <Button variant="secondary" className="justify-start">
-              {deck ? (
-                <>
-                  <DeckMark deck={deck} size="sm" />
-                  <span className="min-w-0 flex-1 truncate text-left">{deck.name}</span>
-                </>
-              ) : (
-                <span className="flex-1 text-left">{flashcardsTranslator.t("ui.chooseDeck")}</span>
-              )}
-              <ChevronDown size={14} strokeWidth={1.75} />
-            </Button>
-          }
-        >
-          {decks.map(d => (
-            <Menu.Item
-              key={d.id}
-              icon={<DeckMark deck={d} size="xs" />}
-              onSelect={() => patch({ deckId: d.id })}
-            >
-              {d.name}
-            </Menu.Item>
-          ))}
-        </Menu>
+        <Select
+          size="sm"
+          searchable={deckOptions.length > 6}
+          placeholder={flashcardsTranslator.t("ui.chooseDeck")}
+          options={deckOptions}
+          value={form.deckId != null ? String(form.deckId) : null}
+          onValueChange={val => patch({ deckId: Number(val) })}
+          className="w-full"
+        />
       </Field>
 
       <Field label={flashcardsTranslator.t("ui.difficulty")}>
@@ -115,6 +114,14 @@ export function CardEditorProperties({
                         ),
                       }),
               })}
+            </dd>
+            <dt className="text-ink-3">{flashcardsTranslator.t("ui.difficultyScore")}</dt>
+            <dd className="tabular-nums">
+              {card.memoryDifficulty == null ? "—" : `${card.memoryDifficulty.toFixed(1)} / 10`}
+            </dd>
+            <dt className="text-ink-3">{flashcardsTranslator.t("ui.lapsesCount")}</dt>
+            <dd className="tabular-nums">
+              {flashcardsCount("count.reviews", extractCardSrs(card.data).lapses)}
             </dd>
           </dl>
           {card.status === "suspended" && (

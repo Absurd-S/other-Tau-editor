@@ -1,11 +1,11 @@
 import {
-  inlineDocumentFieldsReplicaCodec,
   createResourceSourceCodec,
   jsonValueReplicaCodec,
   standardReplicaCodecs,
   pluginValueReplicaCodec,
   pluginTargetReplicaCodec,
 } from "@tau/collaboration/replication";
+import { flashcardQuestionCodec } from "./flashcard-question";
 import { readTaskRecurrenceRule } from "@tau/shared/task-assistant";
 import { pluginCreateTargets } from "@tau/db-schema/plugin-storage";
 import { CONTENT_ENTITY_TABLES } from "@tau/db-schema/content-identities";
@@ -218,10 +218,7 @@ export const mainReplicaCodecs: ReplicaCodecs = {
       },
     },
   },
-  "flashcard-question@1": inlineDocumentFieldsReplicaCodec(7, [
-    [1, 2],
-    [3, 4],
-  ]),
+  "flashcard-question@1": flashcardQuestionCodec,
   "task-schedule@1": taskScheduleCodec,
   "pomodoro-history@1": {
     ...standardReplicaCodecs["pomodoro-plan@1"],

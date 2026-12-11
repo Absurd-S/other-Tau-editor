@@ -254,8 +254,45 @@ export function SyncSection() {
   const remoteKnown = isReady && remoteQuery.data !== undefined;
   const remoteVersion = remoteQuery.data?.version ?? 0;
   const hasUpdate = remoteKnown && remoteVersion > localVersion;
+  const canPull = remoteKnown && remoteVersion > 0;
 
   const isAnySyncing = isDbSyncing || resourceSync.isSyncing;
+
+  const showResourceResult = (
+    result: Awaited<ReturnType<typeof resourceSync.handleSyncStart>>,
+    databaseResult?: "uploaded" | "downloaded"
+  ) => {
+    if (!result) return;
+    if (result?.cancelled) {
+      toast.warning(
+        syncTranslator.t(
+          databaseResult === "uploaded"
+            ? "feedback.uploadedResourcesStopped"
+            : databaseResult === "downloaded"
+              ? "feedback.downloadedResourcesStopped"
+              : "status.stopped"
+        )
+      );
+    } else if (result?.failedCount) {
+      setFileFilter("error");
+      toast.warning(
+        syncCount(
+          databaseResult === "uploaded"
+            ? "feedback.uploadedResourceFailures"
+            : databaseResult === "downloaded"
+              ? "feedback.downloadedResourceFailures"
+              : "feedback.resourceFailures",
+          result.failedCount
+        )
+      );
+    } else {
+      toast.success(
+        syncTranslator.t(
+          databaseResult === "downloaded" ? "feedback.downloaded" : "feedback.synced"
+        )
+      );
+    }
+  };
 
   const persistLargeDecision = async (decision: LargeFileDecision) => {
     if (!decision.rememberSkipped) return;
@@ -312,13 +349,11 @@ export function SyncSection() {
 
     // 阶段 2：紧接资源同步（独立可停止，不回滚已发布的数据库版本）
     try {
-      await resourceSync.handleSyncStart(approvedLargeFiles);
-      toast.success(syncTranslator.t("feedback.synced"));
+      showResourceResult(await resourceSync.handleSyncStart(approvedLargeFiles), "uploaded");
     } catch (error) {
-      toast.error(
-        syncTranslator.t("error.withReason", {
+      toast.warning(
+        syncTranslator.t("feedback.uploadedResourceError", {
           reason: error instanceof Error ? error.message : String(error),
-          message: syncTranslator.t("error.resource"),
         })
       );
     }
@@ -337,8 +372,8 @@ export function SyncSection() {
         });
         return;
       }
-    } catch {
-      // 本地扫描异常不阻断核心同步
+    } catch (error) {
+      console.warn("[resource-sync] 上传前资源扫描失败，继续上传数据库", error);
     }
     await executeUploadFlow();
   };
@@ -361,7 +396,9 @@ export function SyncSection() {
       const remote = await getRemoteDatabaseVersion();
       const originVersion = remote.version;
       queryClient.setQueryData(remoteKey, remote);
-      if (localVersion < originVersion) {
+      if (originVersion === 0) {
+        toast.warning(syncTranslator.t("remote.missingHint", { name: database.active }));
+      } else if (localVersion < originVersion) {
         toast.success(syncTranslator.t("feedback.remoteVersion", { version: originVersion }));
       } else {
         toast.success(syncTranslator.t("feedback.latest"));
@@ -429,13 +466,11 @@ export function SyncSection() {
       }
       setIsDbSyncing(false);
       setSyncDirection(null);
-      await resourceSync.handleSyncStart();
-      toast.success(syncTranslator.t("feedback.downloaded"));
+      showResourceResult(await resourceSync.handleSyncStart(), "downloaded");
     } catch (error) {
-      toast.error(
-        syncTranslator.t("error.withReason", {
+      toast.warning(
+        syncTranslator.t("feedback.downloadedResourceError", {
           reason: error instanceof Error ? error.message : String(error),
-          message: syncTranslator.t("error.resource"),
         })
       );
     } finally {
@@ -466,19 +501,21 @@ export function SyncSection() {
       return;
     }
     try {
-      await resourceSync.handleSyncStart(decision.approvedNames);
-      toast.success(
-        syncTranslator.t(
-          prompt.mode === "download-resources" ? "feedback.downloaded" : "feedback.synced"
-        )
+      showResourceResult(
+        await resourceSync.handleSyncStart(decision.approvedNames),
+        prompt.mode === "download-resources" ? "downloaded" : undefined
       );
     } catch (error) {
-      toast.error(
-        syncTranslator.t("error.withReason", {
-          reason: error instanceof Error ? error.message : String(error),
-          message: syncTranslator.t("error.resource"),
-        })
-      );
+      const reason = error instanceof Error ? error.message : String(error);
+      if (prompt.mode === "download-resources")
+        toast.warning(syncTranslator.t("feedback.downloadedResourceError", { reason }));
+      else
+        toast.error(
+          syncTranslator.t("error.withReason", {
+            reason,
+            message: syncTranslator.t("error.resource"),
+          })
+        );
     }
   };
 
@@ -497,23 +534,24 @@ export function SyncSection() {
     (resourceSync.progress.status === "error"
       ? resourceSync.progress.message || syncTranslator.t("error.resource")
       : null);
-  const resourceSummaryText = resourceError
-    ? syncTranslator.t("status.error")
-    : resourceSync.progress.status === "cancelled"
-      ? syncTranslator.t("status.stopped")
-      : !resourceSync.statusFile
-        ? syncTranslator.t("status.unchecked")
-        : resourceSync.counts.error > 0
-          ? syncTranslator.t("unified.resourceSummaryFailed", { amount: resourceSync.counts.error })
-          : resourceSync.largePending.length > 0
-            ? syncTranslator.t("unified.resourceSummaryLarge", {
-                amount: resourceSync.largePending.length,
-              })
-            : resourceSync.counts.pending > 0
-              ? syncTranslator.t("unified.resourceSummaryPending", {
-                  amount: resourceSync.counts.pending,
+  const resourceSummaryText =
+    resourceSync.counts.error > 0
+      ? syncCount("unified.resourceSummaryFailed", resourceSync.counts.error)
+      : resourceError
+        ? syncTranslator.t("status.error")
+        : resourceSync.progress.status === "cancelled"
+          ? syncTranslator.t("status.stopped")
+          : !resourceSync.statusFile
+            ? syncTranslator.t("status.unchecked")
+            : resourceSync.largePending.length > 0
+              ? syncTranslator.t("unified.resourceSummaryLarge", {
+                  amount: resourceSync.largePending.length,
                 })
-              : syncTranslator.t("unified.resourceSummaryLatest");
+              : resourceSync.counts.pending > 0
+                ? syncTranslator.t("unified.resourceSummaryPending", {
+                    amount: resourceSync.counts.pending,
+                  })
+                : syncTranslator.t("unified.resourceSummaryLatest");
 
   const statusChip = !isConfigured ? (
     <StatusChip tone="warn">{syncTranslator.t("status.unconfigured")}</StatusChip>
@@ -543,8 +581,12 @@ export function SyncSection() {
     <StatusChip tone="danger">{syncTranslator.t("error.check")}</StatusChip>
   ) : !remoteKnown ? (
     <StatusChip>{syncTranslator.t("status.unchecked")}</StatusChip>
+  ) : remoteVersion === 0 ? (
+    <StatusChip tone="warn">{syncTranslator.t("status.remoteMissing")}</StatusChip>
   ) : hasUpdate ? (
     <StatusChip tone="warn">{syncTranslator.t("status.remoteNewer")}</StatusChip>
+  ) : remoteVersion === localVersion && (resourceError || resourceSync.counts.error > 0) ? (
+    <StatusChip tone="warn">{syncTranslator.t("status.databaseSyncedResourceError")}</StatusChip>
   ) : resourceError ? (
     <StatusChip tone="danger">{syncTranslator.t("status.error")}</StatusChip>
   ) : resourceSync.progress.status === "cancelled" ? (
@@ -710,6 +752,11 @@ export function SyncSection() {
                           <div role="alert" className="text-tau-meta text-danger mt-2">
                             {resourceError}
                           </div>
+                        )}
+                        {remoteKnown && remoteVersion === 0 && !isDbSyncing && (
+                          <p className="text-tau-meta text-ink-2 mt-2">
+                            {syncTranslator.t("remote.missingHint", { name: database.active })}
+                          </p>
                         )}
                         <SyncStats
                           items={[
@@ -882,6 +929,17 @@ export function SyncSection() {
                               >
                                 {syncTranslator.t("action.uploadCloud")}
                               </Button>
+                              {canPull && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  icon={Download}
+                                  disabled={!isReady || isAnySyncing}
+                                  onClick={() => setDownloadConfirmOpen(true)}
+                                >
+                                  {syncTranslator.t("action.pull")}
+                                </Button>
+                              )}
                               <Button
                                 variant="secondary"
                                 size="sm"
@@ -956,7 +1014,7 @@ export function SyncSection() {
       <ConfirmDialog
         open={downloadConfirmOpen}
         onOpenChange={setDownloadConfirmOpen}
-        title={syncTranslator.t("action.downloadUpdate")}
+        title={syncTranslator.t("action.pull")}
         size="lg"
         context={database.active}
         description={
@@ -966,7 +1024,10 @@ export function SyncSection() {
               label={syncStatus ? formatDatabaseSyncStatus(syncStatus, locale) : ""}
             />
           ) : (
-            syncTranslator.t("download.description", { version: remoteVersion })
+            syncTranslator.t("download.description", {
+              version: remoteVersion,
+              local: localVersion,
+            })
           )
         }
         impact={syncTranslator.t("download.backup")}

@@ -12,7 +12,6 @@ import { useLocalStorageState, useSize } from "ahooks";
 import {
   AudioLines,
   ListTree,
-  MessageCircle,
   Mic,
   MoreHorizontal,
   RefreshCw,
@@ -20,7 +19,7 @@ import {
   Upload,
   Zap,
 } from "lucide-react";
-import { Button, ConfirmDialog, IconButton, Loading, Menu, Tooltip, cn, toast } from "@tau/ui";
+import { Button, ConfirmDialog, Loading, Menu, cn, toast } from "@tau/ui";
 import { ResizableAndHideableSidebar } from "@tau/ui";
 import { StageHeader } from "@/components/StageHeader";
 import {
@@ -36,7 +35,7 @@ import {
 } from "@/commands";
 import { useMediaNoteSpeakers } from "@/components/MediaNote/useMediaNoteSpeakers";
 import useSettingStore from "@/stores/useSettingStore";
-import { useShellStore } from "@/app/shellStore";
+import { useFeatureEnabled } from "@/app/featureQueries";
 import {
   openChatWithQuote,
   useActivePageChatContext,
@@ -336,9 +335,11 @@ const AudioNoteView = ({
     id: number;
     itemId?: number;
     chatId?: string;
+    at?: string;
     resumeMs?: number;
     resumeRequest?: number;
     audioNoteItemId?: number;
+    noteItemRequestId?: string;
   }>();
   const { navigator } = usePage();
   const { itemId: activeProjectItemId, containerWidth } = useProjectContext();
@@ -609,10 +610,7 @@ const AudioNoteView = ({
   );
 
   const mainDbName = useSettingStore(state => state.setting.database.active);
-  const chatOpen = useShellStore(s => s.assistView === "chat");
-  const toggleChat = useCallback(() => {
-    useShellStore.getState().toggleAssist();
-  }, []);
+  const chatEnabled = useFeatureEnabled("chat");
 
   const transcriptText = useMemo(
     () => note?.transcript?.trim() || segments?.map(item => item.text).join(" ") || "",
@@ -813,21 +811,6 @@ const AudioNoteView = ({
           actions={
             <>
               {headerExtra}
-              <Tooltip
-                content={chatOpen ? t("chat.collapseShortcut") : t("chat.expandShortcut")}
-                placement="bottom"
-              >
-                <IconButton
-                  aria-label={chatOpen ? t("chat.collapse") : t("chat.expand")}
-                  aria-pressed={!!chatOpen}
-                  onClick={toggleChat}
-                  className={cn(
-                    chatOpen && "bg-selected text-accent-text enabled:hover:bg-selected"
-                  )}
-                >
-                  <MessageCircle className="size-4" strokeWidth={1.75} />
-                </IconButton>
-              </Tooltip>
               <Menu
                 align="end"
                 trigger={
@@ -907,7 +890,7 @@ const AudioNoteView = ({
               chaptersGenerating={chapterState.generating}
               quotedIndexes={quotedIndexes}
               onQuote={handleQuote}
-              onAsk={handleAsk}
+              onAsk={chatEnabled ? handleAsk : undefined}
               onPickSubtitle={openSubtitlePicker}
               {...speakerState.columnProps}
               renderPlayer={attach => (
@@ -949,7 +932,19 @@ const AudioNoteView = ({
             quoteText={quoteText}
             stamp={stamp}
             audioTitle={displayTitle}
-            noteItemId={params.audioNoteItemId ?? initialNoteItemId}
+            noteItemId={
+              embedded ? initialNoteItemId : (params.audioNoteItemId ?? initialNoteItemId)
+            }
+            noteItemRequestId={
+              embedded || (pageKey === "project-detail" && params.itemId !== activeProjectItemId)
+                ? undefined
+                : params.noteItemRequestId
+            }
+            at={
+              embedded || (pageKey === "project-detail" && params.itemId !== activeProjectItemId)
+                ? undefined
+                : params.at
+            }
             onMarkersChange={setNoteMarkers}
           />
         </div>

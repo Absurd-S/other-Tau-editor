@@ -170,6 +170,7 @@
   "library.selection.cancel": "Clear selection (Esc)",
   "library.selection.selected": "Selected ",
   "library.selection.items": " items",
+  "library.selection.count": "{{count}} selected",
   "library.selection.all": "Select all (",
   "library.tags.edit": "Edit tags",
   "library.status.edit": "Change status",
@@ -182,7 +183,11 @@
   "library.delete.done": "Deleted {{value1}} media records from the library",
   "library.delete.failed": "Could not delete. Try again.",
   "library.delete.title": "Permanently delete media from the library?",
+  "library.delete.batchTitle": "Delete {{count}} media records?",
   "library.delete.confirm": "Delete permanently",
+  "library.delete.impactRecords": "{{count}} media library records, indexes, and transcripts",
+  "library.delete.safeTitle": "Content that will not be affected",
+  "library.delete.safeLocalFiles": "Local source media files on disk will not be deleted",
   "library.delete.descriptionStart": "Permanently delete ",
   "library.delete.descriptionItems": " media records",
   "library.delete.descriptionEnd": ". Local source files on disk will remain. Library records and transcripts will be removed.",
@@ -349,5 +354,12 @@
   "library.action.relinkFile": "Relink file",
   "library.action.cancel": "Cancel",
   "library.transcribe.changed": "The transcript or media source changed. Your current content was preserved.",
-  "library.transcribe.assetsMissing": "An offline transcription model or engine is missing. Install it, then retry."
+  "library.transcribe.assetsMissing": "An offline transcription model or engine is missing. Install it, then retry.",
+  "library.close": "Close",
+  "library.add.sourceLabel": "Source",
+  "library.add.directSource": "Direct URL",
+  "library.add.importAs": "Import as",
+  "library.add.audioOnlyHint": "Audio only",
+  "library.add.videoOnlyHint": "Video only",
+  "library.add.onlineAudioDone": "Added {{value1}} online audio items"
 }

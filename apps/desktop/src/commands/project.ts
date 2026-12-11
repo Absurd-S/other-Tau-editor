@@ -1,5 +1,7 @@
 import { bindDatabaseCommands, currentCommandScope } from "@/services/command-context";
 import { invoke } from "@/electron";
+import type { ProjectItemRemovalTarget, ProjectItemRemovalImpact } from "@/types/project";
+import type { BatchDeleteExecutionResult } from "../../shared/batch-deletion";
 import type {
   ContentEntityTarget,
   ContentEntityReference,
@@ -105,6 +107,19 @@ export const getProjectItemsByIds = async (ids: number[]): Promise<ProjectItem[]
 export const getProjectTree = (projectId: number): Promise<ProjectTreeItem[]> =>
   invoke("project:tree", projectId);
 
+export const getProjectItemRemovalImpact = (
+  projectId: number,
+  targets: ProjectItemRemovalTarget[]
+): Promise<ProjectItemRemovalImpact> => invoke("project:remove-impact", projectId, targets);
+
+export const removeProjectItemsBatch = (
+  projectId: number,
+  targets: ProjectItemRemovalTarget[],
+  revision: string,
+  operationId: string
+): Promise<BatchDeleteExecutionResult & { project: Project; remainingItemIds: number[] }> =>
+  invoke("project:remove-batch", projectId, targets, revision, operationId);
+
 export const getProjectItemByRef = async (
   refType: string,
   refId: number
@@ -190,7 +205,7 @@ export const removeRootProjectItem = async (
   projectId: number,
   projectItemId: number,
   notDelete?: boolean
-): Promise<[Project, ProjectItem | null]> => {
+): Promise<[Project, ProjectItem | null] | null> => {
   return await invoke("remove-root-project-item", projectId, projectItemId, notDelete);
 };
 
@@ -199,7 +214,7 @@ export const removeChildProjectItem = async (
   parentProjectItemId: number,
   projectItemId: number,
   notDelete?: boolean
-): Promise<[ProjectItem | null, ProjectItem | null]> => {
+): Promise<[ProjectItem | null, ProjectItem | null] | null> => {
   return await invoke(
     "remove-child-project-item",
     projectId,

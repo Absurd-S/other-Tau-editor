@@ -1,5 +1,43 @@
 import type { MainReplicationDeclarations } from "../../main-replication";
-import { sqlValue, type TablePolicy } from "../../replication";
+import { sqlValue, type TablePolicy, type JsonReferenceDefinition } from "../../replication";
+
+export const flashcardSourceReferences: readonly JsonReferenceDefinition[] = [
+  {
+    path: ["sourceAnchor", "entityId"],
+    targetTable: "cards",
+    discriminator: "entityKind",
+    variants: {
+      card: "cards",
+      article: "articles",
+      "project-item": "project_item",
+      "diary-moment": "diary_segments",
+      "video-note-item": "video_note_item",
+      "audio-note-item": "audio_note_entries",
+    },
+    required: false,
+  },
+  {
+    path: ["sourceAnchor", "materialId"],
+    targetTable: "pdf_annotations",
+    discriminator: "materialKind",
+    variants: { "pdf-annotation": "pdf_annotations", "web-clip": "web_clip", excerpt: "excerpt" },
+    required: false,
+  },
+  { path: ["sourceAnchor", "pdfId"], targetTable: "pdfs", required: false },
+];
+const flashcardQuestionReferences = [
+  { targetTable: "resource_blobs", required: true },
+  { targetTable: "entity_identities", required: false },
+  ...[
+    ...new Set(
+      flashcardSourceReferences.flatMap(reference =>
+        reference.variants
+          ? Object.values(reference.variants).filter((value): value is string => value !== null)
+          : [reference.targetTable]
+      )
+    ),
+  ].map(targetTable => ({ targetTable, required: false })),
+];
 
 const learningNoteTargets: Readonly<Record<string, string | null>> = {
   card: "cards",
@@ -17,6 +55,7 @@ const learningNoteTargets: Readonly<Record<string, string | null>> = {
 const learningMaterialTargets: Readonly<Record<string, string | null>> = {
   excerpt: "excerpt",
   "pdf-annotation": "pdf_annotations",
+  "ebook-annotation": "ebook_annotations",
   "web-clip": "web_clip",
 };
 
@@ -108,10 +147,7 @@ export const vibeLearningQuizItemReplicationPolicy = {
         "difficulty",
       ],
       codec: "flashcard-question@1",
-      references: [
-        { targetTable: "resource_blobs", required: true },
-        { targetTable: "entity_identities", required: false },
-      ],
+      references: flashcardQuestionReferences,
     },
   ],
   codecs: { tags: "set@1" },
@@ -176,6 +212,7 @@ export const walkTargetTables = {
   "project-item": "project_item",
   "diary-moment": "diary_segments",
   "pdf-annotation": "pdf_annotations",
+  "ebook-annotation": "ebook_annotations",
 } as const;
 export const walkVisitsReplicationPolicy = {
   identity: "natural",
@@ -217,7 +254,12 @@ export default {
     policy: walkDailyDeckReplicationPolicy,
   },
   flashcard_decks: {
-    policy: { atomicGroups: [["meta"]] },
+    policy: {
+      atomicGroups: [["meta"]],
+      jsonReferences: {
+        meta: [{ path: ["parentId"], targetTable: "flashcard_decks", required: false }],
+      },
+    },
   },
   flashcards: {
     storage: "flashcards",
@@ -238,15 +280,13 @@ export default {
             "difficulty",
           ],
           codec: "flashcard-question@1",
-          references: [
-            { targetTable: "resource_blobs", required: true },
-            { targetTable: "entity_identities", required: false },
-          ],
+          references: flashcardQuestionReferences,
         },
       ],
       atomicGroups: [["schedule_seed"]],
       codecs: { tags: "set@1" },
       columnScopes: {
+        schedule_srs: "projection",
         due_time: "projection",
         last_review_time: "projection",
         review_count: "projection",

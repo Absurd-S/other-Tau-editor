@@ -256,6 +256,43 @@ export const pdfReplicationPolicy = {
     },
   ],
 } satisfies TablePolicy;
+export const ebookReplicationPolicy = {
+  codecs: { tags: "set@1" },
+  codecGroups: [
+    {
+      columns: ["file_path", "is_local", "remote_url"],
+      codec: "resource-source@2",
+      references: [{ targetTable: "resource_blobs", required: true }],
+    },
+  ],
+  atomicGroups: [
+    ["format", "parse_options"],
+    ["last_cfi", "last_chapter_title", "progress"],
+  ],
+  columnScopes: { chapter_count: "local", cover_path: "local" },
+} satisfies TablePolicy;
+export const ebookAnnotationReplicationPolicy = {
+  references: [
+    { columns: ["book_id"], targetTable: "ebooks", targetColumns: ["id"], retains: true },
+  ],
+  atomicGroups: [
+    ["book_id", "cfi", "spine_index", "chapter_title", "progress", "quote_text", "quote_context"],
+  ],
+  codecs: { notes: "inline-notes@1" },
+  codecReferences: {
+    notes: [
+      { targetTable: "resource_blobs", required: true },
+      { targetTable: "entity_identities", required: false },
+    ],
+  },
+} satisfies TablePolicy;
+export const ebookBookmarkReplicationPolicy = {
+  references: [
+    { columns: ["book_id"], targetTable: "ebooks", targetColumns: ["id"], retains: true },
+  ],
+  atomicGroups: [["book_id", "cfi", "spine_index", "chapter_title", "excerpt", "progress"]],
+} satisfies TablePolicy;
+
 export const pdfAnnotationReplicationPolicy = {
   slotKey: "annotation_key",
   references: [{ columns: ["pdf_id"], targetTable: "pdfs", targetColumns: ["id"], retains: true }],
@@ -400,6 +437,9 @@ export default {
     policy: collaborationBindingReplicationPolicy,
   },
   pdfs: { policy: pdfReplicationPolicy },
+  ebooks: { policy: ebookReplicationPolicy },
+  ebook_annotations: { policy: ebookAnnotationReplicationPolicy },
+  ebook_bookmarks: { policy: ebookBookmarkReplicationPolicy },
   pdf_annotations: { policy: pdfAnnotationReplicationPolicy },
   pdf_bookmarks: { policy: pdfBookmarkReplicationPolicy },
   daily_notes: {

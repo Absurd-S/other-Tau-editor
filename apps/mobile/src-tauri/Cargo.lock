@@ -14,6 +14,7 @@ dependencies = [
  "fsrs",
  "futures-util",
  "httpdate",
+ "iana-time-zone",
  "icu_normalizer",
  "image",
  "jieba-rs",

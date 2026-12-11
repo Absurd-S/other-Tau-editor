@@ -10,6 +10,8 @@ export const lineageTargetTables = {
   "plugin-entity": "plugin_entities",
   excerpt: "excerpt",
   "pdf-annotation": "pdf_annotations",
+  ebook: "ebooks",
+  "ebook-annotation": "ebook_annotations",
   "web-clip": "web_clip",
   "chat-session": "chat_session",
   "vl-note": "vl_note",

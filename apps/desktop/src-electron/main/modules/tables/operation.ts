@@ -191,12 +191,13 @@ export default class OperationTable {
     operationContentType: string,
     operationAction: string,
     operationId: number | bigint,
-    operationTime: number
+    operationTime: number,
+    subject?: string
   ) {
     const stmt = db.prepare(
-      `INSERT INTO operation (operation_content_type, operation_action, operation_id, operation_time) VALUES (?, ?, ?, ?)`
+      `INSERT INTO operation (operation_content_type, operation_action, operation_id, operation_time, subject) VALUES (?, ?, ?, ?, ?)`
     );
-    stmt.run(operationContentType, operationAction, operationId, operationTime);
+    stmt.run(operationContentType, operationAction, operationId, operationTime, subject ?? null);
     emitOperationRecorded(
       db,
       operationContentType,

@@ -29,7 +29,7 @@ describe("command 契约工厂", () => {
     const register = vi.fn();
     setCommandBridge({ register });
     const ref = command<[number], number>("test.register");
-    const handler = async (_event, value: number) => value * 2;
+    const handler = async (_event: unknown, value: number) => value * 2;
     ref.register(handler);
     expect(register).toHaveBeenCalledWith("test.register", handler);
   });

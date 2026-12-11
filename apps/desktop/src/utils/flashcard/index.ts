@@ -1,5 +1,8 @@
 import { FlashcardType, FlashcardData } from "@/types";
 import type { Descendant } from "slate";
+import { isContentEmpty } from "@tau/db-schema/content-metrics";
+import { parseClozeTextSegments } from "@tau/shared/flashcard-cloze";
+import { desktopContentMetrics } from "../../../shared/content-metrics";
 
 const genId = () => {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -104,47 +107,35 @@ export const parseTextWithBlanks = (text: string): Descendant[] => {
     return [{ type: "paragraph", children: [{ type: "formatted", text: "" }] }];
   }
 
-  const blankPattern = /\{\{blank:([^}]+)\}\}/g;
-  if (!blankPattern.test(text)) {
-    // No blanks, return as normal text
+  const hasMarker = /\{\{(?:c[1-6]::|blank:)[^}]+\}\}/i.test(text);
+  if (!hasMarker) {
     return textToDescendants(text);
   }
 
-  // Split text by lines to preserve paragraph structure
   const lines = text.split("\n");
   const paragraphs: Descendant[] = [];
 
   lines.forEach(line => {
-    // 行内节点按开放形状收集（blank 节点与声明类型的必选字段存在既有出入），入段落时统一断言
     const children: Array<Record<string, unknown>> = [];
-    let lastIndex = 0;
-    const lineBlankPattern = /\{\{blank:([^}]+)\}\}/g;
-    let match;
+    const segments = parseClozeTextSegments(line);
 
-    while ((match = lineBlankPattern.exec(line)) !== null) {
-      if (match.index > lastIndex) {
-        const textBefore = line.slice(lastIndex, match.index);
-        children.push({ type: "formatted", text: textBefore });
+    for (const seg of segments) {
+      if (seg.kind === "text") {
+        if (seg.text) children.push({ type: "formatted", text: seg.text });
+      } else {
+        const answer = seg.answer ?? seg.text;
+        children.push({
+          type: "flashcard-blank",
+          blankId: genId(),
+          answer,
+          placeholder: seg.placeholder ?? "",
+          alternativeAnswers: [],
+          group: seg.group ?? 1,
+          children: [{ type: "formatted", text: answer }],
+        });
       }
-
-      const answer = match[1].trim();
-      children.push({
-        type: "flashcard-blank",
-        blankId: genId(),
-        answer,
-        placeholder: "",
-        alternativeAnswers: [],
-        children: [{ type: "formatted", text: answer }],
-      });
-
-      lastIndex = match.index + match[0].length;
     }
 
-    if (lastIndex < line.length) {
-      children.push({ type: "formatted", text: line.slice(lastIndex) });
-    }
-
-    // If no children were added (empty line), add empty text node
     if (children.length === 0) {
       children.push({ type: "formatted", text: "" });
     }
@@ -164,30 +155,12 @@ export const parseTextWithBlanks = (text: string): Descendant[] => {
  * Extract plain text from Descendant[] for search/preview
  */
 export const extractPlainText = (descendants: Descendant[]): string => {
-  // Slate 节点的最小递归形状：叶子读 text，容器递归 children
-  const extractFromNode = (node: { text?: unknown; children?: unknown } | string): string => {
-    if (typeof node === "string") {
-      return node;
-    }
-    if (node.text !== undefined) {
-      return node.text as string;
-    }
-    if (node.children && Array.isArray(node.children)) {
-      return node.children.map(extractFromNode).join("");
-    }
-    return "";
-  };
-
-  return descendants.map(extractFromNode).join("\n").trim();
+  return desktopContentMetrics.extractText(descendants).trim();
 };
 
 /**
  * Check if Descendant[] is empty
  */
 export const isEmptyContent = (descendants: Descendant[]): boolean => {
-  if (!descendants || descendants.length === 0) {
-    return true;
-  }
-  const text = extractPlainText(descendants);
-  return text.trim() === "";
+  return !descendants || isContentEmpty(descendants);
 };

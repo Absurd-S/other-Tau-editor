@@ -655,6 +655,70 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `pdf_id`           | `INTEGER NOT NULL`                  |
 | `bookmark_payload` | `TEXT NOT NULL`                     |
 
+### `ebooks`
+
+| 字段                 | SQLite 定义                                                                                      |
+| -------------------- | ------------------------------------------------------------------------------------------------ |
+| `id`                 | `INTEGER PRIMARY KEY AUTOINCREMENT`                                                              |
+| `format`             | `TEXT NOT NULL DEFAULT 'epub'`                                                                   |
+| `create_time`        | `INTEGER NOT NULL`                                                                               |
+| `update_time`        | `INTEGER NOT NULL`                                                                               |
+| `is_local`           | `INTEGER NOT NULL`                                                                               |
+| `file_name`          | `TEXT NOT NULL`                                                                                  |
+| `file_path`          | `TEXT NOT NULL DEFAULT ''`                                                                       |
+| `remote_url`         | `TEXT NOT NULL DEFAULT ''`                                                                       |
+| `title`              | `TEXT`                                                                                           |
+| `author`             | `TEXT`                                                                                           |
+| `publisher`          | `TEXT`                                                                                           |
+| `pub_year`           | `INTEGER`                                                                                        |
+| `isbn`               | `TEXT`                                                                                           |
+| `language`           | `TEXT`                                                                                           |
+| `summary`            | `TEXT`                                                                                           |
+| `tags`               | `TEXT NOT NULL DEFAULT '[]'`                                                                     |
+| `reading_status`     | `TEXT NOT NULL DEFAULT 'unread' CHECK(reading_status IN ('unread','reading','done','archived'))` |
+| `last_open_time`     | `INTEGER`                                                                                        |
+| `last_cfi`           | `TEXT`                                                                                           |
+| `last_chapter_title` | `TEXT`                                                                                           |
+| `progress`           | `REAL NOT NULL DEFAULT 0`                                                                        |
+| `chapter_count`      | `INTEGER`                                                                                        |
+| `cover_path`         | `TEXT`                                                                                           |
+| `content_hash`       | `TEXT`                                                                                           |
+| `parse_options`      | `TEXT`                                                                                           |
+
+非 PDF 电子书主表（支持 `epub`/`mobi`/`azw3`/`txt` 等格式），在统一「电子书」入口中与 `pdfs` 合并展示。`tags` 为层级标签 JSON 数组，`reading_status` 与 `pdfs` 同口径，`progress` 为 `0.0–1.0`，`last_cfi` 记录上次阅读定位，`parse_options` 保存每本书固化的格式解析参数（如 TXT 编码与分章规则 JSON）。
+
+### `ebook_annotations`
+
+| 字段            | SQLite 定义                         |
+| --------------- | ----------------------------------- |
+| `id`            | `INTEGER PRIMARY KEY AUTOINCREMENT` |
+| `create_time`   | `INTEGER NOT NULL`                  |
+| `update_time`   | `INTEGER NOT NULL`                  |
+| `book_id`       | `INTEGER NOT NULL`                  |
+| `cfi`           | `TEXT NOT NULL`                     |
+| `spine_index`   | `INTEGER NOT NULL DEFAULT 0`        |
+| `chapter_title` | `TEXT NOT NULL DEFAULT ''`          |
+| `progress`      | `REAL NOT NULL DEFAULT 0`           |
+| `quote_text`    | `TEXT NOT NULL DEFAULT ''`          |
+| `quote_context` | `TEXT NOT NULL DEFAULT '{}'`        |
+| `color`         | `TEXT NOT NULL DEFAULT 'yellow'`    |
+| `style`         | `TEXT NOT NULL DEFAULT 'highlight'` |
+| `notes`         | `TEXT NOT NULL DEFAULT '[]'`        |
+
+### `ebook_bookmarks`
+
+| 字段            | SQLite 定义                         |
+| --------------- | ----------------------------------- |
+| `id`            | `INTEGER PRIMARY KEY AUTOINCREMENT` |
+| `create_time`   | `INTEGER NOT NULL`                  |
+| `update_time`   | `INTEGER NOT NULL`                  |
+| `book_id`       | `INTEGER NOT NULL`                  |
+| `cfi`           | `TEXT NOT NULL`                     |
+| `spine_index`   | `INTEGER NOT NULL DEFAULT 0`        |
+| `chapter_title` | `TEXT NOT NULL DEFAULT ''`          |
+| `excerpt`       | `TEXT NOT NULL DEFAULT ''`          |
+| `progress`      | `REAL NOT NULL DEFAULT 0`           |
+
 ### `daily_notes`
 
 | 字段         | SQLite 定义                         |
@@ -752,6 +816,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `video_note_item`
 
+索引 `idx_video_note_item_content(content_id)` 支持从正文反查视频笔记条目。
+
 | 字段            | SQLite 定义                         |
 | --------------- | ----------------------------------- |
 | `id`            | `INTEGER PRIMARY KEY AUTOINCREMENT` |
@@ -792,6 +858,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `content_hash`             | `TEXT NOT NULL DEFAULT ''`                                                                            |
 
 ### `audio_note_entries`
+
+索引 `idx_audio_note_entries_content(content_id)` 支持从正文反查音频笔记条目。
 
 | 字段          | SQLite 定义                         |
 | ------------- | ----------------------------------- |
@@ -1544,6 +1612,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `create_time`         | `INTEGER NOT NULL`                                       |
 | `update_time`         | `INTEGER NOT NULL`                                       |
 | `schedule_seed`       | `TEXT`                                                   |
+| `schedule_srs`        | `TEXT`                                                   |
 | `suspended`           | `INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1))`   |
 | `source_quiz_item_id` | `INTEGER REFERENCES vl_quiz_item(id) ON DELETE SET NULL` |
 
@@ -1563,6 +1632,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `difficulty`       | `REAL NOT NULL DEFAULT 0`           |
 | `notes`            | `TEXT`                              |
 | `schedule_version` | `INTEGER`                           |
+| `schedule_context` | `TEXT`                              |
 
 ### `flashcard_references`
 

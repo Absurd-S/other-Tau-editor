@@ -2,8 +2,10 @@ import { flashcardsTranslator, useFlashcardsI18n } from "../i18n";
 import ReferenceEditor from "@/components/FlashcardEditor/components/ReferenceEditor";
 import RichTextEditor from "@/components/FlashcardEditor/components/RichTextEditor";
 import type { FlashcardData, FlashcardType } from "@/types";
-import { textToDescendants } from "@/utils/flashcard";
-import { Input, Segmented, Textarea } from "@tau/ui";
+import { extractPlainText, isEmptyContent, textToDescendants } from "@/utils/flashcard";
+import { Input, Segmented, Switch } from "@tau/ui";
+import { extractClozeGroupsFromNodes } from "@tau/shared/flashcard-cloze";
+import { ArrowLeftRight, Layers } from "lucide-react";
 import { TYPE_MESSAGE, TYPE_ORDER } from "../model";
 import { TYPE_ICON } from "../typeIcons";
 
@@ -15,6 +17,7 @@ export function CardEditorContent({
   form,
   revision,
   isDark,
+  isEditing = false,
   patch,
   patchData,
   changeType,
@@ -22,29 +25,47 @@ export function CardEditorContent({
   form: FormState;
   revision: number;
   isDark: boolean;
+  isEditing?: boolean;
   patch(next: Partial<FormState>): void;
   patchData(next: Partial<FlashcardData>): void;
   changeType(type: FlashcardType): void;
 }) {
   useFlashcardsI18n();
+  const clozeGroups = form.type === "cloze" ? extractClozeGroupsFromNodes(form.prompt) : [];
   return (
     <div className="flex min-w-0 flex-col gap-4">
-      <Segmented
-        size="sm"
-        label={flashcardsTranslator.t("ui.questionType")}
-        value={form.type}
-        onValueChange={(v: FlashcardType) => changeType(v)}
-        className="self-start"
-      >
-        {TYPE_ORDER.map(type => (
-          <Segmented.Item
-            key={type}
-            value={type}
-            icon={TYPE_ICON[type]}
-            label={flashcardsTranslator.t(TYPE_MESSAGE[type])}
-          />
-        ))}
-      </Segmented>
+      <div className="flex flex-wrap items-center gap-2">
+        <Segmented
+          size="sm"
+          label={flashcardsTranslator.t("ui.questionType")}
+          value={form.type}
+          onValueChange={(v: FlashcardType) => changeType(v)}
+          className="self-start"
+        >
+          {TYPE_ORDER.map(type => (
+            <Segmented.Item
+              key={type}
+              value={type}
+              icon={TYPE_ICON[type]}
+              label={flashcardsTranslator.t(TYPE_MESSAGE[type])}
+            />
+          ))}
+        </Segmented>
+        {isEditing && form.type === "cloze" && form.data.clozeGroup != null && (
+          <span className="bg-accent-soft text-accent-text inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium">
+            <Layers className="size-3" strokeWidth={1.75} />
+            {flashcardsTranslator.t("blank.groupBadge", { group: form.data.clozeGroup })}
+          </span>
+        )}
+        {isEditing && form.type === "qa" && form.data.reversiblePair && (
+          <span className="bg-accent-soft text-accent-text inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium">
+            <ArrowLeftRight className="size-3" strokeWidth={1.75} />
+            {form.data.reversiblePair.direction === "reverse"
+              ? flashcardsTranslator.t("reversible.reverseBadge")
+              : flashcardsTranslator.t("reversible.forwardBadge")}
+          </span>
+        )}
+      </div>
 
       <Field
         label={flashcardsTranslator.t("ui.prompt")}
@@ -85,7 +106,64 @@ export function CardEditorContent({
         />
       </Field>
 
-      <AnswerFields form={form} patchData={patchData} />
+      <AnswerFields form={form} revision={revision} isDark={isDark} patchData={patchData} />
+
+      {!isEditing && form.type === "cloze" && clozeGroups.length > 1 && (
+        <div className="border-line-1 flex items-center justify-between gap-3 rounded-[10px] border px-3 py-2">
+          <div className="min-w-0">
+            <div className="text-ink-1 text-[12.5px] font-medium">
+              {flashcardsTranslator.t("blank.splitLabel", {
+                count: clozeGroups.length,
+                groups: clozeGroups.map(g => `c${g}`).join(" / "),
+              })}
+            </div>
+            <div className="text-ink-3 text-[11.5px]">
+              {flashcardsTranslator.t("blank.splitHint")}
+            </div>
+          </div>
+          <Switch
+            size="sm"
+            checked={form.splitClozeGroups}
+            onCheckedChange={checked => patch({ splitClozeGroups: checked })}
+          />
+        </div>
+      )}
+
+      {!isEditing && form.type === "qa" && (
+        <div className="border-line-1 flex items-center justify-between gap-3 rounded-[10px] border px-3 py-2">
+          <div className="min-w-0">
+            <div className="text-ink-1 text-[12.5px] font-medium">
+              {flashcardsTranslator.t("reversible.createLabel")}
+            </div>
+            <div className="text-ink-3 text-[11.5px]">
+              {flashcardsTranslator.t("reversible.createHint")}
+            </div>
+          </div>
+          <Switch
+            size="sm"
+            checked={form.createReversible}
+            onCheckedChange={checked => patch({ createReversible: checked })}
+          />
+        </div>
+      )}
+
+      {isEditing && form.type === "qa" && form.data.reversiblePair && form.data.siblingGroupId && (
+        <div className="border-line-1 flex items-center justify-between gap-3 rounded-[10px] border px-3 py-2">
+          <div className="min-w-0">
+            <div className="text-ink-1 text-[12.5px] font-medium">
+              {flashcardsTranslator.t("reversible.syncLabel")}
+            </div>
+            <div className="text-ink-3 text-[11.5px]">
+              {flashcardsTranslator.t("reversible.syncHint")}
+            </div>
+          </div>
+          <Switch
+            size="sm"
+            checked={form.syncReversibleSibling}
+            onCheckedChange={checked => patch({ syncReversibleSibling: checked })}
+          />
+        </div>
+      )}
 
       <Field
         label={flashcardsTranslator.t("ui.hint")}
@@ -102,11 +180,24 @@ export function CardEditorContent({
         label={flashcardsTranslator.t("ui.explanation")}
         aux={flashcardsTranslator.t("ui.optionalShownAfterRevealingTheAnswer")}
       >
-        <Textarea
-          value={form.data.explanation ?? ""}
-          onChange={e => patchData({ explanation: e.target.value })}
+        <RichTextEditor
+          key={`explanation-${revision}`}
+          initialValue={
+            Array.isArray(form.data.explanationRich) && form.data.explanationRich.length > 0
+              ? form.data.explanationRich
+              : textToDescendants(form.data.explanation ?? "")
+          }
+          allowBlanks={false}
+          isDark={isDark}
           placeholder={flashcardsTranslator.t("ui.whyIsThisTheAnswer")}
-          rows={3}
+          minHeight="72px"
+          onChange={value => {
+            const empty = isEmptyContent(value);
+            patchData({
+              explanationRich: empty ? undefined : value,
+              explanation: empty ? "" : extractPlainText(value).trim(),
+            });
+          }}
         />
       </Field>
 

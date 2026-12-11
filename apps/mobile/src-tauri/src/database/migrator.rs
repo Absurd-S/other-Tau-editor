@@ -693,6 +693,7 @@ fn prepare_main_schema(
                 "flashcards",
                 vec![
                     ("schedule_seed", "TEXT"),
+                    ("schedule_srs", "TEXT"),
                     (
                         "source_quiz_item_id",
                         "INTEGER REFERENCES vl_quiz_item(id) ON DELETE SET NULL",
@@ -705,7 +706,13 @@ fn prepare_main_schema(
                     ),
                 ],
             ),
-            ("flashcard_reviews", vec![("schedule_version", "INTEGER")]),
+            (
+                "flashcard_reviews",
+                vec![
+                    ("schedule_version", "INTEGER"),
+                    ("schedule_context", "TEXT"),
+                ],
+            ),
             (
                 "vl_quiz_item",
                 vec![
@@ -731,6 +738,7 @@ fn prepare_main_schema(
             ("video_notes", VIDEO_NOTE_META_COLUMNS.to_vec()),
             ("audio_note_sources", AUDIO_NOTE_META_COLUMNS.to_vec()),
             ("pdfs", PDF_META_COLUMNS.to_vec()),
+            ("ebooks", vec![("parse_options", "TEXT")]),
         ] {
             let columns: Vec<String> = tx
                 .prepare(&format!("PRAGMA table_info({table})"))

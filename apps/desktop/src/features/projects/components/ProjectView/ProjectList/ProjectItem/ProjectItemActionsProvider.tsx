@@ -8,8 +8,10 @@ import {
   type ReactNode,
 } from "react";
 import { useMemoizedFn } from "ahooks";
+import { ListChecks } from "lucide-react";
 import { toast } from "@tau/ui";
 import { useProjectsI18n } from "@/features/projects/i18n";
+import { useListI18n } from "@/features/shared/list/i18n";
 import { useFeatureEnabled } from "@/app/featureQueries";
 import useContentShared from "@/hooks/useContentShared";
 import { usePublicShareMenuLabel } from "@/features/public-share/views/PublicShareEntry";
@@ -33,6 +35,7 @@ interface ActionRequest {
 }
 type ActionTarget = Omit<UseProjectItemMoreActionsOptions, "projectItem"> & {
   projectItem?: ProjectTreeItem;
+  onStartMultiSelect?: () => void;
 };
 type DispatchAction = (target: ActionTarget, key: string) => void;
 const ActionsContext = createContext<DispatchAction | null>(null);
@@ -51,6 +54,13 @@ export function ProjectItemActionsProvider({ children }: { children: ReactNode }
     const preparation = { id: target.projectItem.id, latest: undefined as ProjectItem | undefined };
     preparing.current = preparation;
     const scope = currentCommandScope();
+    const deletion = {
+      databaseName: scope?.databaseName,
+      projectId: target.projectId,
+      itemId: target.projectItem.id,
+      parentId: target.isRoot ? 0 : target.parentProjectItemId,
+    };
+    if (key === "remove") console.info("[project-item-delete] target.read.start", deletion);
     const commands = bindDatabaseCommands({ getProjectItemById }, scope);
     void commands
       .getProjectItemById(target.projectItem.id)
@@ -58,8 +68,10 @@ export function ProjectItemActionsProvider({ children }: { children: ReactNode }
         if (
           sequence.current !== ticket ||
           currentCommandScope()?.connectionId !== scope?.connectionId
-        )
+        ) {
+          if (key === "remove") console.info("[project-item-delete] target.discarded", deletion);
           return;
+        }
         if (!projectItem) throw new Error("CONTENT_NOT_FOUND");
         const latest = preparation.latest;
         const next = {
@@ -73,6 +85,11 @@ export function ProjectItemActionsProvider({ children }: { children: ReactNode }
           sequence: ticket,
           connectionId: scope?.connectionId,
         };
+        if (key === "remove")
+          console.info("[project-item-delete] target.ready", {
+            ...deletion,
+            queued: !ready.current,
+          });
         if (ready.current) setRequest(next);
         else queued.current = next;
       })
@@ -82,7 +99,8 @@ export function ProjectItemActionsProvider({ children }: { children: ReactNode }
           currentCommandScope()?.connectionId !== scope?.connectionId
         )
           return;
-        console.error("读取项目条目操作目标失败:", error);
+        if (key === "remove") console.error("[project-item-delete] target.failed", deletion, error);
+        else console.error("读取项目条目操作目标失败:", error);
         if (error instanceof Error) toast.error(error.message);
       });
   });
@@ -177,6 +195,7 @@ export function ProjectItemActionsProvider({ children }: { children: ReactNode }
 export function useProjectItemActions(options: ActionTarget) {
   const dispatch = useContext(ActionsContext);
   const { t } = useProjectsI18n();
+  const { t: tList } = useListI18n();
   const shared = useContentShared(options.projectItem?.contentId);
   const flashcardsEnabled = useFeatureEnabled("review");
   const publicShareMenu = usePublicShareMenuLabel(
@@ -204,9 +223,32 @@ export function useProjectItemActions(options: ActionTarget) {
       publicShareMenu,
     ]
   );
-  const moreMenuItems = plugins.insert(builtin);
+  const withPlugins = plugins.insert(builtin);
+  const multiSelectLabel = tList("batch.multiSelect");
+  const hasMultiSelect = Boolean(options.onStartMultiSelect);
+  const moreMenuItems = useMemo(() => {
+    if (!hasMultiSelect) return withPlugins;
+    const entry = {
+      key: "multi-select",
+      label: multiSelectLabel,
+      icon: <ListChecks className="size-[15px] shrink-0" strokeWidth={1.75} />,
+    };
+    const dividerIndex = withPlugins.findIndex(item => item.key === "remove-divider");
+    if (dividerIndex >= 0) {
+      return [...withPlugins.slice(0, dividerIndex), entry, ...withPlugins.slice(dividerIndex)];
+    }
+    const removeIndex = withPlugins.findIndex(item => item.key === "remove");
+    if (removeIndex >= 0) {
+      return [...withPlugins.slice(0, removeIndex), entry, ...withPlugins.slice(removeIndex)];
+    }
+    return [...withPlugins, entry];
+  }, [withPlugins, hasMultiSelect, multiSelectLabel]);
   const handleMoreMenuClick = useMemoizedFn((key: string) => {
     if (plugins.select(key)) return;
+    if (key === "multi-select" && options.onStartMultiSelect) {
+      options.onStartMultiSelect();
+      return;
+    }
     if (key === "edit-title" && options.onRequestInlineTitleEdit) {
       options.onRequestInlineTitleEdit();
       return;

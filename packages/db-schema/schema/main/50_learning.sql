@@ -278,6 +278,7 @@ CREATE TABLE IF NOT EXISTS flashcards (
         create_time INTEGER NOT NULL,
         update_time INTEGER NOT NULL,
         schedule_seed TEXT,
+        schedule_srs TEXT,
         suspended INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1)),
         source_quiz_item_id INTEGER REFERENCES vl_quiz_item(id) ON DELETE SET NULL,
         FOREIGN KEY(deck_id) REFERENCES flashcard_decks(id)
@@ -294,6 +295,7 @@ CREATE TABLE IF NOT EXISTS flashcard_reviews (
         difficulty REAL NOT NULL DEFAULT 0,
         notes TEXT,
         schedule_version INTEGER,
+        schedule_context TEXT,
         FOREIGN KEY(card_id) REFERENCES flashcards(id),
         FOREIGN KEY(deck_id) REFERENCES flashcard_decks(id)
       );

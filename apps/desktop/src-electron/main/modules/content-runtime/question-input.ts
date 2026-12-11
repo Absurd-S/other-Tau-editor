@@ -23,12 +23,18 @@ type Input = {
   detail?: Descendant[];
   detailContracts?: ContentContractDictionary;
   references?: FlashcardReferenceInput[];
+  data?: {
+    answerRich?: Descendant[];
+    explanationRich?: Descendant[];
+    answerRichContracts?: ContentContractDictionary;
+    explanationRichContracts?: ContentContractDictionary;
+  };
 };
 const fields = ["prompt", "detail"] as const;
 const witness = (db: Database.Database, table: QuestionTable, id: number) =>
   db
     .prepare(
-      `SELECT prompt,prompt_contracts,detail,detail_contracts,CAST(create_time AS TEXT) AS birth FROM ${table} WHERE id=?`
+      `SELECT prompt,prompt_contracts,detail,detail_contracts,data,CAST(create_time AS TEXT) AS birth FROM ${table} WHERE id=?`
     )
     .get(id) as { prompt_contracts: string; detail_contracts: string } | undefined;
 
@@ -86,6 +92,7 @@ export async function prepareReplicaQuestionInput<T extends Input>(
       [property]: prepared.contracts,
     });
   }
+  if (result.data) result.data = await prepareQuestionRichData(db, result.data, check);
   if (input.references)
     result.references = await Promise.all(
       input.references.map(async reference => {
@@ -113,11 +120,12 @@ export async function prepareLegacyQuestionText(
   while (true) {
     const rows = db
       .prepare(
-        `SELECT id,prompt,prompt_contracts,detail,detail_contracts,CAST(prompt AS BLOB) prompt_bytes,CAST(detail AS BLOB) detail_bytes FROM ${table} WHERE id>? ORDER BY id LIMIT 64`
+        `SELECT id,prompt,prompt_contracts,detail,detail_contracts,data,CAST(prompt AS BLOB) prompt_bytes,CAST(detail AS BLOB) detail_bytes FROM ${table} WHERE id>? ORDER BY id LIMIT 64`
       )
       .safeIntegers(true)
       .all(after) as {
       id: bigint;
+      data: string;
       prompt: string;
       prompt_contracts: string;
       detail: string | null;
@@ -142,6 +150,7 @@ export async function prepareLegacyQuestionText(
           detail: readLegacyInlineDocument(row.detail) as Descendant[],
           promptContracts: JSON.parse(row.prompt_contracts),
           detailContracts: JSON.parse(row.detail_contracts),
+          data: JSON.parse(row.data),
         },
         true,
         check
@@ -151,11 +160,13 @@ export async function prepareLegacyQuestionText(
         JSON.stringify(prepared.promptContracts),
         JSON.stringify(prepared.detail),
         JSON.stringify(prepared.detailContracts),
+        JSON.stringify(prepared.data),
       ];
       if (
         values.every(
           (value, index) =>
-            value === [row.prompt, row.prompt_contracts, row.detail, row.detail_contracts][index]
+            value ===
+            [row.prompt, row.prompt_contracts, row.detail, row.detail_contracts, row.data][index]
         )
       ) {
         after = row.id;
@@ -165,7 +176,7 @@ export async function prepareLegacyQuestionText(
         check();
         const current = db
           .prepare(
-            `SELECT prompt,prompt_contracts,detail,detail_contracts FROM ${table} WHERE id=?`
+            `SELECT prompt,prompt_contracts,detail,detail_contracts,data FROM ${table} WHERE id=?`
           )
           .get(row.id);
         if (
@@ -175,15 +186,35 @@ export async function prepareLegacyQuestionText(
             prompt_contracts: row.prompt_contracts,
             detail: row.detail,
             detail_contracts: row.detail_contracts,
+            data: row.data,
           })
         )
           throw new Error("旧题目准备期间原行已变化，原件保留");
         archive.capture({ table, key: [row.id] }, "legacy-inline-question", `${table}:${row.id}`);
         db.prepare(
-          `UPDATE ${table} SET prompt=?,prompt_contracts=?,detail=?,detail_contracts=? WHERE id=?`
+          `UPDATE ${table} SET prompt=?,prompt_contracts=?,detail=?,detail_contracts=?,data=? WHERE id=?`
         ).run(...values, row.id);
       })();
       after = row.id;
     }
   }
+}
+
+async function prepareQuestionRichData<T extends NonNullable<Input["data"]>>(
+  db: Database.Database,
+  input: T,
+  check: () => void
+): Promise<T> {
+  const result = structuredClone(input);
+  for (const field of ["answerRich", "explanationRich"] as const) {
+    const nodes = input[field];
+    if (nodes === undefined) continue;
+    const property = field === "answerRich" ? "answerRichContracts" : "explanationRichContracts";
+    const prepared = await prepareInlineDocumentMaterial(
+      { content: nodes, contracts: input[property] },
+      inlineDocumentPreparation(db, check)
+    );
+    Object.assign(result, { [field]: prepared.content, [property]: prepared.contracts });
+  }
+  return result;
 }

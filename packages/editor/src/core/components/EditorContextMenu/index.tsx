@@ -245,10 +245,11 @@ const EditorContextMenu = memo(
                 {/* 子菜单：支持多级嵌套 */}
                 {hasChildren && level < 3 && (
                   <>
-                    {/* 安全三角区 */}
+                    {/* 缓冲区跟随相邻子菜单的实际展开方向，避免跨越间隙时关闭。 */}
                     <div
                       className={cn(
                         "absolute right-[-8px] top-0 hidden h-full w-[16px]",
+                        "has-[+[data-placement=left]]:right-auto has-[+[data-placement=left]]:left-[-8px]",
                         isOpen && "block"
                       )}
                     />
@@ -256,7 +257,7 @@ const EditorContextMenu = memo(
                         并外扩到最外缘，与一级菜单的贴边描边对齐（不留无框玻璃圈） */}
                     <div
                       className={cn(
-                        "absolute left-[calc(100%+8px)] top-0 box-border hidden min-w-[160px] max-w-[240px] overflow-visible rounded-[18px] border-[6px] border-solid border-transparent p-[8px]",
+                        "absolute left-[calc(100%+8px)] top-0 z-[1] box-border hidden min-w-[160px] max-w-[240px] overflow-visible rounded-[18px] border-[6px] border-solid border-transparent p-[8px]",
                         menuGlassClass,
                         "before:pointer-events-none before:absolute before:-inset-[6px] before:rounded-[inherit] before:border before:border-solid before:border-[var(--ed-border-soft)] before:content-['']",
                         "data-[placement=left]:left-auto data-[placement=left]:right-[calc(100%+8px)]",
