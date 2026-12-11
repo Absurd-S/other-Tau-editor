@@ -58,7 +58,7 @@ export function DocsHeader({ current, nav, search }: DocsHeaderProps) {
   }, [mobileMenuOpen]);
 
   return (
-    <header className="border-line-1 bg-page/85 sticky top-0 z-50 border-b backdrop-blur-md">
+    <header className="border-line-1 bg-page/85 sticky top-0 z-50 shrink-0 border-b backdrop-blur-md">
       <div className="mx-auto flex h-[60px] max-w-[1440px] items-center gap-3 px-6 max-sm:px-4 sm:gap-4 lg:gap-6">
         {nav && (
           <button
