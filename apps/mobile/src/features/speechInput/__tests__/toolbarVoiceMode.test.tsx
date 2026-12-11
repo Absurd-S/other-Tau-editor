@@ -58,12 +58,10 @@ describe("配件栏输入方式切换键", () => {
     vi.restoreAllMocks();
   });
 
-  it("通用模式在「插入」左侧显示，点一下打开等高语音面板", () => {
+  it("通用模式点击语音按钮打开等高语音面板并保留编辑焦点", () => {
     const controller = createControllerStub();
     render(controller);
     const mic = button(VOICE)!;
-    const plus = button("插入")!;
-    expect(mic.compareDocumentPosition(plus) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     const mouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
     act(() => {

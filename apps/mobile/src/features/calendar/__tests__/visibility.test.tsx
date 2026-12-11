@@ -94,9 +94,13 @@ async function setup() {
 
 it("同一日历提交期间禁用重复切换，保存后与数据库状态一致", async () => {
   const { button, pending, stored } = await setup();
-  await act(async () => button(1).click());
-  expect(button(1).disabled).toBe(true);
-  await act(async () => button(1).click());
+  await act(async () => {
+    button(1).click();
+    button(1).click();
+  });
+  await act(async () => {
+    await vi.waitFor(() => expect(button(1).disabled).toBe(true));
+  });
   expect(transport.update).toHaveBeenCalledOnce();
   await act(async () => pending.get(1)?.resolve());
   await act(async () => {
