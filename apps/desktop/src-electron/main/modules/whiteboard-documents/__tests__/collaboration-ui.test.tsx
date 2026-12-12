@@ -41,7 +41,7 @@ vi.mock("../realtime", () => ({
   },
 }));
 vi.mock("electron", () => ({
-  app: { on: vi.fn() },
+  app: { on: vi.fn(), off: vi.fn() },
   ipcMain: { handle: (name: string, fn: (...args: any[]) => any) => state.handlers.set(name, fn) },
   BrowserWindow: {
     getAllWindows: () => state.windows,
@@ -69,7 +69,8 @@ vi.mock("../../database", () => ({
     databases: state.databases,
     windowToDatabase: state.windowToDatabase,
     getDatabase: (name: string) => state.databases.get(name),
-    onDatabaseConnected: vi.fn(),
+    notifyExternalWrite: vi.fn(),
+    onDatabaseConnected: vi.fn(() => vi.fn()),
   },
 }));
 vi.mock("../../../utils/PathUtil", () => ({ default: { getAppDir: () => state.dir } }));
@@ -147,15 +148,14 @@ async function side(nickname: string, window: number, database: string): Promise
   state.databases.set(database, db);
   state.windowToDatabase.set(window, database);
   state.handlers.clear();
-  const module = (await import("../index")).default as any;
+  const { WhiteboardDocumentsModule } = await import("../index");
+  const module = new WhiteboardDocumentsModule();
   await module.init();
   const store = state.store,
     dir = state.dir;
   cleanup.push(() => {
-    module.sessions.dispose();
-    module.sessions.journal.close();
+    module.shutdown();
     db.close();
-    store.db.close();
     rmSync(dir, { recursive: true, force: true });
   });
   return {
@@ -251,8 +251,8 @@ vi.mock("@/services/whiteboard-documents/outbox", () => ({
     async put(row: any) {
       this.rows.set(row.batchId, row);
     }
-    async remove(id: string) {
-      this.rows.delete(id);
+    async remove(ids: readonly string[]) {
+      for (const id of ids) this.rows.delete(id);
     }
   },
 }));
@@ -273,7 +273,10 @@ vi.mock("@/stores/useCollaborationStore", () => {
     }),
   };
 });
-vi.mock("@/page/PageProvider", () => ({ usePage: () => ({ registerLeaveGuard: () => () => {} }) }));
+vi.mock("@/page/PageProvider", () => {
+  const usePage = () => ({ registerLeaveGuard: () => () => {} });
+  return { usePage, usePageOptional: usePage };
+});
 vi.mock("@/features/shared/whiteboard/editorKit", async () => {
   const { createEditorKit } = await import("@tau/editor");
   const kit = createEditorKit();

@@ -79,6 +79,8 @@ it("复用线程的多次校验保留本次状态并拒绝并行提交", async (
 it("一次校验失败不污染下一次候选，关闭后不再接受提交", async () => {
   const worker = new WhiteboardAppendWorker(fixture.workerPath);
   try {
+    const invalid = { ...input(), unexpected: () => {} };
+    await expect(worker.prepare(invalid)).rejects.toThrow();
     await expect(worker.prepare({ ...input(), state: Uint8Array.from([255]) })).rejects.toThrow();
     const accepted = await worker.prepare(input());
     expect(accepted.projection.title).toBe("甲");
@@ -86,4 +88,29 @@ it("一次校验失败不污染下一次候选，关闭后不再接受提交", a
     await worker.dispose();
   }
   await expect(worker.prepare(input())).rejects.toThrow("关闭");
+});
+
+it("拒绝以相同标题重建页面文字根，后续合法增量仍能基于原检查点保存", async () => {
+  const worker = new WhiteboardAppendWorker(fixture.workerPath);
+  const request = input();
+  const doc = new Y.Doc({ gc: false });
+  const model = new WhiteboardModel(doc);
+  try {
+    Y.applyUpdate(doc, request.state);
+    const vector = Y.encodeStateVector(doc);
+    const page = model.pages.get("page");
+    if (!page) throw new Error("缺少原页面");
+    page.set("title", new Y.Text("页面"));
+    await expect(
+      worker.prepare({
+        ...request,
+        update: Y.encodeStateAsUpdate(doc, vector),
+      })
+    ).rejects.toThrow("重建稳定记录");
+    const accepted = await worker.prepare(request);
+    expect(accepted.projection.title).toBe("甲");
+  } finally {
+    doc.destroy();
+    await worker.dispose();
+  }
 });

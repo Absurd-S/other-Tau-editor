@@ -10,7 +10,11 @@ import {
 } from "@/commands/whiteboard-document";
 import type { WhiteboardDocumentTarget } from "@/types/whiteboard-document";
 const outbox = new IndexedWhiteboardOutbox();
-const entries = new Map<string, WhiteboardDocumentEntry>();
+// 未提交的 React 渲染也会查询入口，不能只依赖挂载后的 release 清理注册表。
+const entries = new Map<string, WeakRef<WhiteboardDocumentEntry>>();
+const retiredEntries = new FinalizationRegistry<string>(key => {
+  if (!entries.get(key)?.deref()) entries.delete(key);
+});
 const remotes = new WeakMap<WhiteboardDocumentClient, WhiteboardRemoteSync>();
 
 /** 共享状态控制器随客户端存活，确认绑定后才执行远端同步。 */
@@ -188,10 +192,11 @@ export function whiteboardDocumentEntry(
   documentId: string
 ): WhiteboardDocumentEntry {
   const key = JSON.stringify([target.databaseName, documentId]);
-  let entry = entries.get(key);
+  let entry = entries.get(key)?.deref();
   if (!entry) {
     entry = new WhiteboardDocumentEntry(target, documentId);
-    entries.set(key, entry);
+    entries.set(key, new WeakRef(entry));
+    retiredEntries.register(entry, key);
   }
   return entry;
 }

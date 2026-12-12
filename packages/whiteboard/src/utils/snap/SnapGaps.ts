@@ -43,27 +43,33 @@ export const collectGaps = (candidates: SnapBounds[], axis: SnapAxis): SnapGap[]
 
   const across = crossAxis(axis);
   const gaps: SnapGap[] = [];
-  for (const start of candidates) {
-    const startSpan = span(start, axis);
-    const startAcross = span(start, across);
-    let nearest: { end: SnapBounds; across: Span; min: number } | null = null;
-
-    for (const end of candidates) {
-      if (end === start) continue;
-      const endMin = span(end, axis).min;
-      if (endMin - startSpan.max <= GAP_EPSILON) continue;
-      if (nearest && endMin >= nearest.min) continue;
-      const shared = overlap(startAcross, span(end, across));
-      if (shared) nearest = { end, across: shared, min: endMin };
+  const entries = candidates.map(bounds => ({
+    bounds,
+    along: span(bounds, axis),
+    across: span(bounds, across),
+  }));
+  // 稳定排序保留同距候选的原始优先级，间距本身仍按起点的画布顺序输出。
+  const sorted = entries.slice().sort((a, b) => a.along.min - b.along.min);
+  for (const start of entries) {
+    let lo = 0,
+      hi = sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (sorted[mid].along.min - start.along.max <= GAP_EPSILON) lo = mid + 1;
+      else hi = mid;
     }
-
-    if (nearest) {
+    for (let i = lo; i < sorted.length; i++) {
+      const end = sorted[i];
+      if (end.bounds === start.bounds) continue;
+      const shared = overlap(start.across, end.across);
+      if (!shared) continue;
       gaps.push({
-        start,
-        end: nearest.end,
-        length: nearest.min - startSpan.max,
-        across: nearest.across,
+        start: start.bounds,
+        end: end.bounds,
+        length: end.along.min - start.along.max,
+        across: shared,
       });
+      break;
     }
   }
 

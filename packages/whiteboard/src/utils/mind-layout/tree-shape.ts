@@ -107,6 +107,10 @@ export function shrinkRangesBeforeRemoval(
  */
 export function reconcileRanges(root: MindNodeElement, bothSides: boolean) {
   const walk = (node: MindNodeElement) => {
+    if (!node.boundaries && !node.children.some(isSummary)) {
+      node.children.forEach(walk);
+      return;
+    }
     const siblings = rangeChildren(node);
     const byId = new Map(siblings.map(child => [child.id, child]));
     const resolve = createRangeResolver(siblings, bothSides);

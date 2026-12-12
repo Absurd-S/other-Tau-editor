@@ -26,7 +26,7 @@ import { seedInk } from "./whiteboard-ink/fixture";
 import { addMixedScene } from "./whiteboard-mixed-fixture";
 
 const sample = "abcdefghijklmnopqrstuvwx";
-const rates = [1, 4, 4, 1, 1, 4];
+const rates = [1, 4, 1, 4, 4, 1, 1, 4];
 
 const percentile95 = (values: number[]) =>
   values.toSorted((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1];
@@ -52,7 +52,10 @@ async function measure(page: Page, rate: number) {
     const capture = await page.evaluateHandle(() => {
       let last: number | undefined, frameId: number;
       const frames: number[] = [],
-        keys: number[] = [];
+        keys: number[] = [],
+        visible: number[] = [];
+      const editor = document.activeElement;
+      if (!editor) throw new Error("输入焦点已丢失");
       function frame(now: number) {
         if (last !== undefined) frames.push(now - last);
         last = now;
@@ -60,6 +63,11 @@ async function measure(page: Page, rate: number) {
       }
       function key(event: KeyboardEvent) {
         const start = event.timeStamp;
+        const before = editor.textContent;
+        requestAnimationFrame(() => {
+          if (editor.isConnected && editor.textContent !== before)
+            visible.push(performance.now() - start);
+        });
         requestAnimationFrame(() =>
           requestAnimationFrame(() => keys.push(performance.now() - start))
         );
@@ -69,13 +77,13 @@ async function measure(page: Page, rate: number) {
       return () => {
         cancelAnimationFrame(frameId);
         document.removeEventListener("keydown", key, true);
-        return { frames, keys };
+        return { frames, keys, visible };
       };
     });
     await page.keyboard.type(sample, { delay: 70 });
     // 包含停笔后投影、保存回执和列表预览刷新。
     await page.waitForTimeout(700);
-    const { frames, keys } = await capture.evaluate(stop => stop());
+    const { frames, keys, visible } = await capture.evaluate(stop => stop());
     await capture.dispose();
     const completed = new Promise(resolve => cdp.once("Tracing.tracingComplete", resolve));
     await cdp.send("Tracing.end");
@@ -86,6 +94,9 @@ async function measure(page: Page, rate: number) {
     return {
       rate,
       keypressP95Ms: percentile95(dispatch),
+      changedAtNextFrame: visible.length,
+      nextFrameP95Ms: visible.length ? percentile95(visible) : null,
+      ...(process.env.WHITEBOARD_RAW ? { dispatch, frames, keys, visible } : {}),
       twoFrameP95Ms: percentile95(keys),
       longestFrameMs: Math.max(...frames),
       slowFrames: frames.filter(ms => ms >= 49.9).length,
@@ -117,7 +128,7 @@ test("混合白板文本输入的按键耗时、帧间隔与保存", async () =>
     const page = windows.find(window => window.role === "main")?.page;
     if (!page) throw new Error("找不到白板主窗口");
     const title = "白板文字输入";
-    await invoke(page, "create-or-connect-database", "data.db");
+    await invoke(page, "create-or-connect-database", "default.db");
     await invoke(page, "create-card", (await prepareParagraphFixture())(title));
     const schema = await prepareBuiltinWhiteboardTypes();
     seedInk(model, schema, process.env.INSIGHT_SCENE === "plain" ? 0 : 240);
@@ -128,7 +139,7 @@ test("混合白板文本输入的按键耗时、帧间隔与保存", async () =>
         (
           await window.electron.invoke<{ contentIds: number[] }>(
             "whiteboard-document:create",
-            "data.db",
+            "default.db",
             title,
             Uint8Array.from(bytes),
             "board"
@@ -142,8 +153,7 @@ test("混合白板文本输入的按键耗时、帧间隔与保存", async () =>
     await page.bringToFront();
     const root = page.locator("[data-whiteboard-root]:visible").first();
     const rich = root.locator("#rich-text-container-text-0");
-    await root.getByRole("button", { name: "切换指针模式" }).click();
-    await page.getByRole("menuitemradio", { name: "文本", exact: true }).click();
+    await root.getByRole("button", { name: "内容框", exact: true }).click();
     await rich.click({ position: { x: 35, y: 10 } });
     const editor = rich.locator('[contenteditable="true"]').first();
     await expect(editor).toBeFocused();
@@ -285,7 +295,7 @@ test("混合白板文本输入的按键耗时、帧间隔与保存", async () =>
                     const bytes = await page.evaluate(async id => {
                       const opened = await window.electron.invoke<WhiteboardDocumentOpen>(
                         "whiteboard-document:open",
-                        "data.db",
+                        "default.db",
                         id,
                         "typing-round-verify"
                       );
@@ -386,7 +396,10 @@ test("混合白板文本输入的按键耗时、帧间隔与保存", async () =>
       }
     } else {
       for (const [index, rate] of rates.entries()) {
-        console.log("WHITEBOARD_TYPING", JSON.stringify(await measure(page, rate)));
+        console.log(
+          "WHITEBOARD_TYPING",
+          JSON.stringify({ index, warmup: index < 2, ...(await measure(page, rate)) })
+        );
         expect(await editor.textContent()).toContain(sample.repeat(index + 1));
       }
       finalText = sample.repeat(rates.length);
@@ -408,7 +421,7 @@ test("混合白板文本输入的按键耗时、帧间隔与保存", async () =>
     const state = await page.evaluate(async id => {
       const opened = await window.electron.invoke<WhiteboardDocumentOpen>(
         "whiteboard-document:open",
-        "data.db",
+        "default.db",
         id,
         "typing-verify"
       );
@@ -428,9 +441,12 @@ test("混合白板文本输入的按键耗时、帧间隔与保存", async () =>
     if (process.env.WHITEBOARD_TYPING_INSIGHTS) {
       await close(app);
       running = undefined;
-      const database = new DatabaseSync(join(directory, "home/.editor/data.db"), {
-        readOnly: true,
-      });
+      const database = new DatabaseSync(
+        join(directory, "home/.editor/libraries/default/default.db"),
+        {
+          readOnly: true,
+        }
+      );
       const doc = new Y.Doc({ gc: false });
       const verified = new WhiteboardModel(doc);
       try {

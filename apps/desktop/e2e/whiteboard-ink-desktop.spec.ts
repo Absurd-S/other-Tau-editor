@@ -1,5 +1,6 @@
 import { test, expect, type ElectronApplication } from "@playwright/test";
 import { pathToFileURL } from "node:url";
+import { writeFile } from "node:fs/promises";
 import * as Y from "yjs";
 import { WhiteboardModel } from "@tau/collaboration";
 import { prepareBuiltinWhiteboardTypes } from "@tau/whiteboard/contracts";
@@ -22,7 +23,8 @@ import type { WhiteboardDocumentOpen } from "@/types/whiteboard-document";
 
 test("密集手写的桌面帧间隔与持久化采样点", async () => {
   test.skip(!process.env.WHITEBOARD_INK_DESKTOP);
-  test.setTimeout(240_000);
+  const rate = Number(process.env.WHITEBOARD_INK_CPU ?? 1);
+  test.setTimeout(rate > 1 ? 600_000 : 240_000);
   const directory = await createSandbox("tau-ink-desktop-");
   let running: ElectronApplication | undefined;
   const doc = new Y.Doc({ gc: false });
@@ -48,7 +50,7 @@ test("密集手写的桌面帧间隔与持久化采样点", async () => {
     const page = windows.find(window => window.role === "main")!.page;
     if (process.env.WHITEBOARD_RENDERER_HTML)
       await page.goto(pathToFileURL(process.env.WHITEBOARD_RENDERER_HTML).href);
-    await invoke(page, "create-or-connect-database", "data.db");
+    await invoke(page, "create-or-connect-database", "default.db");
     const paragraph = await prepareParagraphFixture();
     await invoke(page, "create-card", paragraph(title));
     const renderErrors: string[] = [];
@@ -63,7 +65,7 @@ test("密集手写的桌面帧间隔与持久化采样点", async () => {
         (
           await window.electron.invoke<{ contentIds: number[] }>(
             "whiteboard-document:create",
-            "data.db",
+            "default.db",
             "ink-bench",
             Uint8Array.from(bytes),
             "board"
@@ -117,6 +119,7 @@ test("密集手写的桌面帧间隔与持久化采样点", async () => {
         })
       : null;
     const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setCPUThrottlingRate", { rate });
     const pen = (
       type: "mousePressed" | "mouseMoved" | "mouseReleased",
       x: number,
@@ -134,9 +137,14 @@ test("密集手写的桌面帧间隔与持久化采样点", async () => {
         clickCount: 1,
       });
     for (let round = 0; round < 4; round++) {
-      const sample = await page.evaluateHandle(() => {
+      const profile = round === 0 && process.env.WHITEBOARD_INK_PROFILE;
+      if (profile) {
+        await cdp.send("Profiler.enable");
+        await cdp.send("Profiler.start");
+      }
+      const sample = await page.evaluateHandle(async () => {
         const frames: number[] = [];
-        let last = performance.now(),
+        let last = await new Promise<number>(resolve => requestAnimationFrame(resolve)),
           handle = 0;
         function frame(now: number) {
           frames.push(now - last);
@@ -146,8 +154,11 @@ test("密集手写的桌面帧间隔与持久化采样点", async () => {
         handle = requestAnimationFrame(frame);
         return async () => {
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const active = frames.length;
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          await new Promise(resolve => requestAnimationFrame(resolve));
           cancelAnimationFrame(handle);
-          return frames.slice(1);
+          return { frames: frames.slice(0, active), tail: frames.slice(active) };
         };
       });
       for (const [index, n] of steps.entries()) {
@@ -165,13 +176,23 @@ test("密集手写的桌面帧间隔与持久化采样点", async () => {
           );
         await pen("mouseReleased", penX(n), y + 16 * Math.sin(n / 4));
       }
-      const frames = await sample.evaluate(stop => stop());
+      const { frames, tail } = await sample.evaluate(stop => stop());
+      if (profile) {
+        const result = await cdp.send("Profiler.stop");
+        await cdp.send("Profiler.disable");
+        await writeFile(profile, JSON.stringify(result.profile));
+      }
       console.log(
         "INK_DESKTOP",
         JSON.stringify({
           round,
+          warmup: round === 0,
+          rate,
           frames: frames.length,
+          ...(process.env.WHITEBOARD_RAW ? { intervals: frames, tail } : {}),
           maxMs: Math.max(...frames),
+          tailMaxMs: Math.max(...tail),
+          tailSlow: tail.filter(ms => ms >= 49.9).length,
           slow: frames.filter(ms => ms >= 49.9).length,
         })
       );
@@ -195,12 +216,12 @@ test("密集手写的桌面帧间隔与持久化采样点", async () => {
         running = value;
       });
       verifyPage = reopened.page;
-      await invoke(verifyPage, "create-or-connect-database", "data.db");
+      await invoke(verifyPage, "create-or-connect-database", "default.db");
     }
     const points = await verifyPage.evaluate(async id => {
       const opened = await window.electron.invoke<WhiteboardDocumentOpen>(
         "whiteboard-document:open",
-        "data.db",
+        "default.db",
         id,
         "ink-bench-verify"
       );

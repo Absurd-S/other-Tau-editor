@@ -93,17 +93,17 @@ export const getCommandTargets = (board: Board, payload?: unknown): BoardElement
 
 /** 去掉祖先也在选区里的元素（选中画框时只操作画框本身） */
 export const dropSelectedDescendants = (board: Board, elements: BoardElement[]) => {
-  const paths = elements.map(element => PathUtil.getPathByElement(board, element));
-  return elements.filter((_, index) => {
-    const path = paths[index];
-    if (!path) return false;
-    return !paths.some(
-      (other, otherIndex) =>
-        otherIndex !== index &&
-        !!other &&
-        other.length < path.length &&
-        other.every((step, depth) => step === path[depth])
-    );
+  if (elements.length < 2)
+    return elements.filter(element => PathUtil.getPathByElement(board, element));
+  const selected = new Set(elements.map(element => element.id));
+  return elements.filter(element => {
+    if (!BoardUtil.getElementById(board, element.id)) return false;
+    let parent = BoardUtil.getParent(board, element);
+    while (parent) {
+      if (selected.has(parent.id)) return false;
+      parent = BoardUtil.getParent(board, parent);
+    }
+    return true;
   });
 };
 
@@ -209,10 +209,8 @@ export const getGroupUnavailableReason = (
   if (targets.length < 2) return "count";
   if (targets.some(isElementLocked)) return "locked";
   if (targets.some(element => NOT_GROUPABLE.has(element.type))) return "type";
-  const parents = targets.map(element =>
-    PathUtil.getPathByElement(board, element)?.slice(0, -1).join(".")
-  );
-  return parents.every(parent => parent !== undefined && parent === parents[0]) ? null : "parent";
+  const parent = BoardUtil.getParent(board, targets[0]);
+  return targets.every(element => BoardUtil.getParent(board, element) === parent) ? null : "parent";
 };
 
 /** 选区正好是一整个组时返回组 id */

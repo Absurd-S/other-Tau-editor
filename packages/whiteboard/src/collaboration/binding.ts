@@ -311,6 +311,7 @@ export class CanvasBinding implements WhiteboardDocumentBinding {
     this.editors.clear();
     this.documents.clear();
     this.projections.clear();
+    this.localEntities.clear();
     clearProjectionCache(this);
     this.pending = [];
     this.idleGestureHistory?.destroy();

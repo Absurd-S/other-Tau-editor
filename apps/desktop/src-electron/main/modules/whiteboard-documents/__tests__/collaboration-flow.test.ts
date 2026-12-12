@@ -56,7 +56,7 @@ vi.mock("../realtime", () => ({
   },
 }));
 vi.mock("electron", () => ({
-  app: { on: vi.fn() },
+  app: { on: vi.fn(), off: vi.fn() },
   ipcMain: { handle: (name: string, fn: (...args: any[]) => any) => state.handlers.set(name, fn) },
   BrowserWindow: {
     getAllWindows: () => state.windows,
@@ -84,7 +84,8 @@ vi.mock("../../database", () => ({
     databases: state.databases,
     windowToDatabase: state.windowToDatabase,
     getDatabase: (name: string) => state.databases.get(name),
-    onDatabaseConnected: vi.fn(),
+    notifyExternalWrite: vi.fn(),
+    onDatabaseConnected: vi.fn(() => vi.fn()),
   },
 }));
 vi.mock("../../../utils/PathUtil", () => ({ default: { getAppDir: () => state.dir } }));
@@ -167,15 +168,14 @@ async function side(nickname: string, window: number, database: string): Promise
   state.databases.set(database, db);
   state.windowToDatabase.set(window, database);
   state.handlers.clear();
-  const module = (await import("../index")).default as any;
+  const { WhiteboardDocumentsModule } = await import("../index");
+  const module = new WhiteboardDocumentsModule();
   await module.init();
   const store = state.store,
     dir = state.dir;
   cleanup.push(() => {
-    module.sessions.dispose();
-    module.sessions.journal.close();
+    module.shutdown();
     db.close();
-    store.db.close();
     rmSync(dir, { recursive: true, force: true });
   });
   return {

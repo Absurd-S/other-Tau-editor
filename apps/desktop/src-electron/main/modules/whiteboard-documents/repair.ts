@@ -4,6 +4,7 @@ import { join } from "node:path";
 import * as Y from "yjs";
 import {
   WhiteboardModel,
+  assertWhiteboardBudget,
   createWhiteboardBaseline,
   whiteboardTransferResources,
   type WhiteboardSnapshot,
@@ -54,35 +55,48 @@ async function rebuildFromSnapshot(row: Row): Promise<Uint8Array> {
   }
 }
 
-async function readable(state: Buffer): Promise<boolean> {
+export async function loadWhiteboardCheckpoint(state: Uint8Array): Promise<WhiteboardModel> {
+  assertWhiteboardBudget({ documentBytes: state.byteLength });
   const doc = new Y.Doc({ gc: false }),
     model = new WhiteboardModel(doc);
   try {
-    return (await model.receive(new Uint8Array(state))).status === "applied";
-  } catch {
-    return false;
-  } finally {
-    model.dispose();
+    // 新文档本身就是隔离候选，校验通过前不发布给会话。
+    Y.applyUpdate(doc, state);
+    await model.validate();
+    return model;
+  } catch (error) {
     doc.destroy();
+    throw error;
   }
+}
+
+export interface CheckedCheckpoint {
+  hash: string;
+  model: WhiteboardModel;
 }
 
 /**
  * 白板打开前自愈主库检查点：检查点摘要不符或字节读不出时，按主库快照投影重建状态
  * （快照与状态由同一事务写入），原始行先备份到 `repairs/`。来源基线与拥有者错位不在此处理，
  * 保持原错误：那表示身份出了问题，改写会掩盖它。快照也读不出时保持原错误，不伪造内容。
- * 返回是否改写。
+ * 返回可复用的私有候选，调用方负责接管或销毁。
  */
 export async function repairWhiteboardDocument(
   db: Database.Database,
   documentId: string,
   backupDirectory: string
-): Promise<boolean> {
+): Promise<CheckedCheckpoint | undefined> {
   const row = db
     .prepare("SELECT * FROM whiteboard_documents WHERE document_id=?")
     .get(documentId) as Row | undefined;
-  if (!row) return false;
-  if (stateHash(row.state) === row.revision_hash && (await readable(row.state))) return false;
+  if (!row) return;
+  if (stateHash(row.state) === row.revision_hash) {
+    try {
+      return { hash: row.revision_hash, model: await loadWhiteboardCheckpoint(row.state) };
+    } catch {
+      // 摘要一致也可能是不可解码的旧检查点，仍按快照备份修复。
+    }
+  }
   const state = await rebuildFromSnapshot(row);
   mkdirSync(backupDirectory, { recursive: true, mode: 0o700 });
   writeFileSync(
@@ -101,5 +115,4 @@ export async function repairWhiteboardDocument(
     ).run(stateHash(state), Buffer.from(state), Date.now(), documentId);
   })();
   console.warn(`[whiteboard-repair] 白板 ${documentId} 已自愈，原记录备份在 ${backupDirectory}`);
-  return true;
 }

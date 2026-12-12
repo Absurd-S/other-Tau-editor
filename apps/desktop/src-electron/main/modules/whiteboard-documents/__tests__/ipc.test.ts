@@ -62,6 +62,7 @@ vi.mock("../../database", () => ({
     databases: state.databases,
     windowToDatabase: state.windowToDatabase,
     getDatabase: (name: string) => state.databases.get(name),
+    notifyExternalWrite: vi.fn(),
     onDatabaseConnected: vi.fn(() => vi.fn()),
     formatDatabaseName: (name: string) => name.replace(/\.db$/, ""),
   },

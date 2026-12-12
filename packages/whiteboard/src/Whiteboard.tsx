@@ -37,6 +37,7 @@ import {
   type PointerViewportStore,
 } from "./context";
 import {
+  allowsElementInteraction,
   ARROW_CONNECT_PROXIMITY_HIDE_DELAY,
   ARROW_CONNECT_PROXIMITY_RADIUS,
   BOARD_TO_CONTAINER,
@@ -327,13 +328,19 @@ const WhiteboardCanvas = forwardRef<WhiteboardRef, WhiteboardProps & { board: Bo
       const unsubscribe = pointerViewportStore.subscribe(() => {
         connectPointOwnerStore.setPointer(pointerViewportStore.getSnapshot());
       });
-      const stopMotion = board.framePresentation.subscribe(() =>
+      // 创建工具隐藏悬停连接点，保留指针位置供切回选择工具时重新命中。
+      const updateSuspended = () =>
         connectPointOwnerStore.setSuspended(
-          board.framePresentation.isMoving() || board.framePresentation.isRebasing()
-        )
-      );
+          !allowsElementInteraction(board.activeTool) ||
+            board.framePresentation.isMoving() ||
+            board.framePresentation.isRebasing()
+        );
+      board.on("active-tool:change", updateSuspended);
+      const stopMotion = board.framePresentation.subscribe(updateSuspended);
+      updateSuspended();
       return () => {
         unsubscribe();
+        board.off("active-tool:change", updateSuspended);
         stopMotion();
         connectPointOwnerStore.dispose();
       };

@@ -22,6 +22,18 @@ describe("collectGaps", () => {
   it("垂直方向不重叠的元素不构成间距", () => {
     expect(collectGaps([rect(0, 0), rect(150, 500)], "x")).toEqual([]);
   });
+
+  it("同距候选按原顺序取首个有重叠的邻居，贴边不算间距", () => {
+    const start = rect(0, 0);
+    const first = rect(150, 60);
+    const gaps = collectGaps([rect(150, 100), first, rect(150, 30), start, rect(100, 0)], "x");
+    expect(gaps.find(gap => gap.start === start)).toEqual({
+      start,
+      end: first,
+      length: 50,
+      across: { min: 60, max: 100 },
+    });
+  });
 });
 
 describe("snapMove 等距", () => {

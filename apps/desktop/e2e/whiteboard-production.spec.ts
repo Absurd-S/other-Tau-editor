@@ -106,7 +106,7 @@ function acknowledgeBoardDrain(page: Page, leaseId: string) {
 test("白板与正文生产 IPC 往返保留富文本身份、引用计数及共享基线", async () => {
   test.setTimeout(120_000);
   const directory = await createSandbox("tau-g4-whiteboard-");
-  const name = "production-whiteboard-roundtrip";
+  const name = "default.db";
   const result = join(output, "whiteboard-g4-result.json");
   let running: ElectronApplication | undefined;
   let server: CollaborationTestServer | undefined;
@@ -150,7 +150,9 @@ test("白板与正文生产 IPC 往返保留富文本身份、引用计数及共
         },
       ],
     });
-    const db = new DatabaseSync(join(directory, "home/.editor", `${name}.db`), { readOnly: true });
+    const db = new DatabaseSync(join(directory, "home/.editor/libraries/default", name), {
+      readOnly: true,
+    });
     inspector = db;
     const refCount = (id: number) =>
       db.prepare("SELECT ref_count FROM white_board_contents WHERE id=?").get(id)?.ref_count;
@@ -295,7 +297,12 @@ test("白板与正文生产 IPC 往返保留富文本身份、引用计数及共
 
     const pending = await boardCall<number>(page, "copy-content", moved.leaseId, "rich-node");
     const pendingHead = db
-      .prepare("SELECT document_id,contracts FROM content_documents WHERE content_id=?")
+      .prepare(
+        `SELECT d.document_id, json_group_object(c.hash, json(c.definition)) AS contracts
+         FROM content_documents d JOIN json_each(d.contract_ids) ids
+         JOIN content_contract_definitions c ON c.hash=ids.value
+         WHERE d.content_id=? GROUP BY d.document_id`
+      )
       .get(pending);
     expect(pendingHead?.document_id).not.toBe(board.documentId);
     expect(JSON.parse(String(pendingHead?.contracts))).toMatchObject(contracts);

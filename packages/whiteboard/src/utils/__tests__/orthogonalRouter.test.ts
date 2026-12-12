@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { ARROW_CONNECT_ID } from "../../constants";
 import type { ElementBounds, Point } from "../../types";
 import { ArrowUtil } from "../ArrowUtil";
+import Board from "../../Board";
+import { EMarkerType } from "../../types";
 
 function segmentHitsRectInterior(a: Point, b: Point, rect: ElementBounds, eps = 0.5): boolean {
   if (Math.abs(a.y - b.y) <= eps) {
@@ -31,6 +33,40 @@ function expectOrthogonalAndClear(points: Point[], rects: ElementBounds[]) {
 }
 
 describe("正交线避障路由", () => {
+  it("障碍物亚像素位移越过避障边距后，未改动的连线也要重新绕行", () => {
+    const block = { id: "block", type: "rect", x: 130, y: 37.95, width: 30, height: 30 };
+    const board = new Board(
+      [
+        block,
+        ...Array.from({ length: 80 }, (_, i) => ({ ...block, id: "far-" + i, x: 900 + 80 * i })),
+      ],
+      { minX: 0, minY: 0, width: 500, height: 300, zoom: 1 },
+      { selectedElements: [], selectArea: null }
+    );
+    const arrow = {
+      id: "link",
+      points: [
+        { x: 0, y: 30.3 },
+        { x: 300, y: 30.3 },
+      ],
+      source: { marker: EMarkerType.None, connectId: ARROW_CONNECT_ID.RIGHT },
+      target: { marker: EMarkerType.Arrow, connectId: ARROW_CONNECT_ID.LEFT },
+    };
+    const route = () => ArrowUtil.getCachedOrthogonalPoints(board, () => null, arrow);
+    try {
+      expect(route().every(point => point.y === 30.3)).toBe(true);
+      board.apply({
+        type: "set_node",
+        path: [0],
+        properties: { y: block.y },
+        newProperties: { y: 37.65 },
+      });
+      expectOrthogonalAndClear(route(), [{ minX: 122, minY: 29.65, maxX: 168, maxY: 75.65 }]);
+    } finally {
+      board.destroy();
+    }
+  });
+
   it("顺向且无障碍时保持原有对称 Z 型路径", () => {
     const sourceBounds = { minX: 0, minY: 0, maxX: 100, maxY: 60 };
     const targetBounds = { minX: 300, minY: 100, maxX: 400, maxY: 160 };

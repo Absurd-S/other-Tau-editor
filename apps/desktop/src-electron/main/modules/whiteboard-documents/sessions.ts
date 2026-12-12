@@ -22,7 +22,11 @@ import { WhiteboardJournal, journalKey, stateHash, type JournalDocument } from "
 import { WhiteboardDocumentRepository, type WhiteboardRelationCounter } from "./repository";
 import { IdleWhiteboardReclaims } from "./idle-reclaim";
 import { shouldReclaimWhiteboard } from "@tau/collaboration/whiteboard-checkpoint";
-import { repairWhiteboardDocument } from "./repair";
+import {
+  loadWhiteboardCheckpoint,
+  repairWhiteboardDocument,
+  type CheckedCheckpoint,
+} from "./repair";
 import { dirname, join } from "node:path";
 import { WhiteboardAppendWorker } from "./append-worker";
 import { prepareAppend, type PreparedAppend, type AppendInput } from "./prepare-append";
@@ -282,38 +286,52 @@ export class WhiteboardDocumentSessions {
     )
       throw new Error("白板会话目标无效");
     const repo = this.repository(databaseName);
-    await this.heal(repo, contentId);
-    const mapping = repo.byPage(contentId);
-    if (!mapping) throw new Error("白板页面尚未接入文档会话");
-    const key = journalKey(mapping.document);
-    let session = this.sessions.get(key);
-    if (!session) {
-      let pending = this.opening.get(key);
-      if (!pending) {
-        pending = this.restore(repo, mapping.document);
-        this.opening.set(key, pending);
+    const checked = await this.heal(repo, contentId);
+    let session: Session | undefined;
+    let pageId: string;
+    try {
+      const mapping = repo.byPage(contentId);
+      if (!mapping) throw new Error("白板页面尚未接入文档会话");
+      pageId = mapping.pageId;
+      const key = journalKey(mapping.document);
+      session = this.sessions.get(key);
+      if (!session) {
+        let pending = this.opening.get(key);
+        if (!pending) {
+          pending = this.restore(repo, mapping.document, checked);
+          this.opening.set(key, pending);
+        }
+        try {
+          session = await pending;
+        } finally {
+          if (this.opening.get(key) === pending) this.opening.delete(key);
+        }
       }
-      try {
-        session = await pending;
-      } finally {
-        if (this.opening.get(key) === pending) this.opening.delete(key);
-      }
+    } finally {
+      if (checked && session?.model !== checked.model) checked.model.doc.destroy();
     }
-    this.connection(session);
+    const key = journalKey(session.value);
     const existing = [...this.leases.values()].find(
       lease => lease.owner === owner && lease.viewId === viewId
     );
-    if (existing && existing.key !== key) throw new Error("视图身份不能跨文档复用");
+    try {
+      this.connection(session);
+      if (existing && existing.key !== key) throw new Error("视图身份不能跨文档复用");
+    } catch (error) {
+      // 让等待同一次恢复的其他视图先取得租约，再清理无人接管的文档及线程。
+      queueMicrotask(() => this.evict(key));
+      throw error;
+    }
     const lease = existing ?? {
       id: randomUUID(),
       owner,
       viewId,
       key,
-      pageId: mapping.pageId,
+      pageId,
       seals: new Set<string>(),
     };
     if (lease.seals.size) throw new Error("视图正在关闭或切库");
-    lease.pageId = mapping.pageId;
+    lease.pageId = pageId;
     this.leases.set(lease.id, lease);
     return {
       identity: {
@@ -325,13 +343,14 @@ export class WhiteboardDocumentSessions {
       },
       leaseId: lease.id,
       pageId: lease.pageId,
-      state: Y.encodeStateAsUpdate(session.model.doc),
+      state: new Uint8Array(session.value.state),
       ...this.receipt(session),
     };
   }
   private async restore(
     repo: WhiteboardDocumentRepository,
-    source: NonNullable<ReturnType<WhiteboardDocumentRepository["read"]>>
+    source: NonNullable<ReturnType<WhiteboardDocumentRepository["read"]>>,
+    checked?: CheckedCheckpoint
   ): Promise<Session> {
     if (this.blocked(source.databaseName, source.documentId))
       throw new Error("白板共享提交尚未完成，请重试");
@@ -374,11 +393,11 @@ export class WhiteboardDocumentSessions {
       projectedRevision: source.revision,
       projectedHash: source.hash,
     };
-    const doc = new Y.Doc({ gc: false }),
-      model = new WhiteboardModel(doc);
+    // 日志可能领先主库，只有实际选中的检查点摘要相同时才能接管候选。
+    const model =
+      checked?.hash === value.hash ? checked.model : await loadWhiteboardCheckpoint(value.state);
+    const doc = model.doc;
     try {
-      if ((await model.receive(value.state)).status !== "applied")
-        throw new Error("白板日志缺少依赖，材料已保留");
       if (this.repository(source.databaseName).db !== repo.db)
         throw new Error("恢复期间数据库连接已变化");
       if (!cached)
@@ -392,18 +411,21 @@ export class WhiteboardDocumentSessions {
       this.sessions.set(key, session);
       return session;
     } catch (error) {
-      model.dispose();
-      doc.destroy();
+      if (checked?.model !== model) doc.destroy();
       throw error;
     }
   }
   /** 页读取（white-board-content:get-by-id）前调用，与打开会话同一份检查点修复 */
   async healPage(databaseName: string, contentId: number): Promise<void> {
     if (!Number.isSafeInteger(contentId) || contentId <= 0) return;
-    await this.heal(this.repository(databaseName), contentId);
+    const checked = await this.heal(this.repository(databaseName), contentId);
+    checked?.model.doc.destroy();
   }
   /** 打开前修复主库检查点（摘要不符、字节读不出）；有内存会话时以会话为准，不修复 */
-  private async heal(repo: WhiteboardDocumentRepository, contentId: number): Promise<void> {
+  private async heal(
+    repo: WhiteboardDocumentRepository,
+    contentId: number
+  ): Promise<CheckedCheckpoint | undefined> {
     const row = repo.db
       .prepare("SELECT document_id FROM whiteboard_document_pages WHERE content_id=?")
       .get(contentId) as { document_id: string } | undefined;
@@ -413,7 +435,7 @@ export class WhiteboardDocumentSessions {
       session => session.value.documentId === row.document_id && session.db === repo.db
     );
     if (live) return;
-    await repairWhiteboardDocument(repo.db, row.document_id, this.repairs);
+    return repairWhiteboardDocument(repo.db, row.document_id, this.repairs);
   }
   private require(
     leaseId: string,
@@ -690,7 +712,7 @@ export class WhiteboardDocumentSessions {
       },
       leaseId,
       pageId: lease.pageId,
-      state: Y.encodeStateAsUpdate(session.model.doc),
+      state: new Uint8Array(session.value.state),
       ...this.receipt(session),
     };
   }

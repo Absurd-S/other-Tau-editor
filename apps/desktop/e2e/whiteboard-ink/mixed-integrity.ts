@@ -130,7 +130,9 @@ export function verifyMixedDocument(
         );
     });
   });
-  const db = new DatabaseSync(join(directory, "home/.editor/data.db"), { readOnly: true });
+  const db = new DatabaseSync(join(directory, "home/.editor/libraries/default/default.db"), {
+    readOnly: true,
+  });
   try {
     const row = db
       .prepare(

@@ -156,7 +156,7 @@ test("从右侧对话发起画图，左侧出现新节点，主库保留操作�
       throw new Error(
         "未找到主窗口 " + JSON.stringify(windows.map(w => [w.role, w.page.url().split("/").pop()]))
       );
-    await invoke(page, "create-or-connect-database", "data.db");
+    await invoke(page, "create-or-connect-database", "default.db");
     const paragraph = await prepareContentContract("tau.paragraph", {
       type: "paragraph",
       dataVersion: 1,
@@ -218,7 +218,9 @@ test("从右侧对话发起画图，左侧出现新节点，主库保留操作�
       canvas.locator('[data-layer="main-elements"]').getByText("归档", { exact: true }).first()
     ).toBeVisible();
     await expect(canvas.locator("[data-whiteboard-presence]").getByText("助手")).toHaveCount(0);
-    const db = new DatabaseSync(join(dir, "home/.editor/data.db"), { readOnly: true });
+    const db = new DatabaseSync(join(dir, "home/.editor/libraries/default/default.db"), {
+      readOnly: true,
+    });
     try {
       const row = db.prepare("SELECT snapshot FROM whiteboard_documents").get();
       const nodes = JSON.parse(String(row?.snapshot)).pages[0].children;

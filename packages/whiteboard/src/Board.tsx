@@ -157,6 +157,7 @@ class Board {
       }
       if (sequences) this.presentationManager.publishSequences(sequences);
       this.submissionVersion++;
+      this.submissionTokens.clear();
       this.replaceChildrenSilently(children);
       if (
         body &&
@@ -230,7 +231,7 @@ class Board {
     };
   }
   private submissionVersion = 0;
-  private removedElementVersions = new Map<string, number>();
+  private submissionTokens = new Map<string, symbol>();
   setActive(active: boolean) {
     if (!active) {
       this.enteredGroupId = null;
@@ -248,7 +249,16 @@ class Board {
   }
   captureSubmission(element?: BoardElement) {
     const version = this.submissionVersion;
-    const elementVersion = element ? (this.removedElementVersions.get(element.id) ?? 0) : 0;
+    // 删除时撤销令牌，恢复同一 id 也不会复活旧提交，且无须永久记录已删除的 id。
+    let token: symbol | undefined;
+    if (element) {
+      token = this.submissionTokens.get(element.id);
+      if (!token) {
+        if (BoardUtil.getElementById(this, element.id)?.type !== element.type) return () => false;
+        token = Symbol();
+        this.submissionTokens.set(element.id, token);
+      }
+    }
     return () =>
       !this.isDestroyed &&
       !this.projectingDocument &&
@@ -259,7 +269,7 @@ class Board {
       !this.document?.isBlocked?.() &&
       version === this.submissionVersion &&
       (!element ||
-        ((this.removedElementVersions.get(element.id) ?? 0) === elementVersion &&
+        (this.submissionTokens.get(element.id) === token &&
           BoardUtil.getElementById(this, element.id)?.type === element.type));
   }
   public getFontSize() {
@@ -527,6 +537,7 @@ class Board {
     this.snap.dispose();
     this.interactions.destroy();
     this.framePresentation.destroy();
+    this.submissionTokens.clear();
     this.eventListeners.clear();
     this.plugins = [];
   }
@@ -1219,10 +1230,7 @@ class Board {
         while (removed.length) {
           const element = removed.pop();
           if (!element) break;
-          this.removedElementVersions.set(
-            element.id,
-            (this.removedElementVersions.get(element.id) ?? 0) + 1
-          );
+          this.submissionTokens.delete(element.id);
           if (element.children) removed.push(...element.children);
         }
         this.emit("element:remove", metadata.removedElements);

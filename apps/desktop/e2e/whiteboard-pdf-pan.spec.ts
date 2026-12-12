@@ -38,7 +38,7 @@ test(
       if (process.env.WHITEBOARD_RENDERER_HTML) {
         await page.goto(pathToFileURL(process.env.WHITEBOARD_RENDERER_HTML).href);
       }
-      await invoke(page, "create-or-connect-database", "data.db");
+      await invoke(page, "create-or-connect-database", "default.db");
       const paragraph = await prepareParagraphFixture();
       await invoke(page, "create-card", paragraph("白板基准资料库"));
       const filePath = join(directory, "sample.pdf");
@@ -63,7 +63,7 @@ test(
       const entity = await invoke<ContentEntityReference>(
         page,
         "whiteboard-document:reference-entity",
-        "data.db",
+        "default.db",
         "pdf",
         pdf.id
       );
@@ -106,7 +106,7 @@ test(
           bytes =>
             window.electron.invoke<{ contentIds: number[] }>(
               "whiteboard-document:create",
-              "data.db",
+              "default.db",
               "bench-pdf",
               Uint8Array.from(bytes),
               "board"
@@ -120,11 +120,19 @@ test(
       }
       await page.reload();
       await page.getByText("白板", { exact: true }).first().click();
-      await page
+      const cardEntry = page
         .locator("article[data-whiteboard-id]")
         .filter({ hasText: title })
-        .first()
-        .click({ timeout: 15_000 });
+        .first();
+      await cardEntry.waitFor();
+      await cardEntry.evaluate(entry => {
+        entry.addEventListener(
+          "pointerdown",
+          event => performance.mark("board-open", { startTime: event.timeStamp }),
+          { once: true, capture: true }
+        );
+      });
+      await cardEntry.click({ timeout: 15_000 });
       const canvas = page.locator("svg[data-whiteboard-canvas]:visible").first();
       if (mixed) {
         await expect(canvas.locator('[id^="rich-text-container-text-"]').first()).toBeVisible();
@@ -140,6 +148,10 @@ test(
             )
         )
         .toBe(12);
+      const openMs = await page.evaluate(async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return performance.measure("board-ready", "board-open").duration;
+      });
       const root = canvas.locator("xpath=ancestor::*[@data-whiteboard-root][1]");
       const box = (await root.boundingBox())!;
       const x = box.x + box.width * 0.45;
@@ -174,6 +186,7 @@ test(
       console.log(
         "PDF_IDLE",
         JSON.stringify({
+          openMs,
           p95: idle[56],
           images: await canvas.locator("[data-pdf-face] img").count(),
         })
@@ -344,7 +357,7 @@ test(
               const bytes = await page.evaluate(async id => {
                 const opened = await window.electron.invoke<{ leaseId: string; state: Uint8Array }>(
                   "whiteboard-document:open",
-                  "data.db",
+                  "default.db",
                   id,
                   "verify-final-position"
                 );

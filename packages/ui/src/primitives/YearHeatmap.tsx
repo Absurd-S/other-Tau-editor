@@ -7,7 +7,7 @@ import { useUiI18n } from "../i18n";
  */
 
 import clsx from "clsx";
-import { useMemo, type ReactNode } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 function dateStr(timestamp: number): string {
   const date = new Date(timestamp);
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
@@ -48,9 +48,25 @@ export interface YearHeatmapDay {
   count: number;
 }
 
-export function YearHeatmap({ days, caption }: { days: YearHeatmapDay[]; caption?: ReactNode }) {
+interface YearHeatmapProps {
+  days: YearHeatmapDay[];
+  caption?: ReactNode;
+}
+
+export function YearHeatmap({ days, caption }: YearHeatmapProps) {
+  return <YearGrid days={days} caption={caption} today={dateStr(Date.now())} />;
+}
+
+// 页面保活时，其他页面的交互不应反复格式化全年的日期及计数。
+const YearGrid = memo(function YearGrid({
+  days,
+  caption,
+  today,
+}: YearHeatmapProps & { today: string }) {
   const { t, locale } = useUiI18n();
   const number = new Intl.NumberFormat(locale);
+  const monthFormat = new Intl.DateTimeFormat(locale, { month: "short" });
+  const year = Number(today.slice(0, 4));
   const dateFormat = new Intl.DateTimeFormat(locale, {
     year: "numeric",
     month: "short",
@@ -58,7 +74,6 @@ export function YearHeatmap({ days, caption }: { days: YearHeatmapDay[]; caption
   });
   const { weeks, monthSpans, countByDate } = useMemo(() => {
     const countByDate = new Map(days.map(i => [i.date, i.count]));
-    const year = new Date().getFullYear();
     const start = new Date(year, 0, 1);
     const end = new Date(year, 11, 31);
     const weeks: string[][] = [];
@@ -84,15 +99,12 @@ export function YearHeatmap({ days, caption }: { days: YearHeatmapDay[]; caption
       monthSpans[monthSpans.length - 1].weeks += 1;
     }
     return { weeks, monthSpans, countByDate };
-  }, [days]);
-
-  const today = dateStr(Date.now());
+  }, [days, year]);
 
   // 连续活跃天数：从今天（或昨天）往前数 count > 0 的连续天数
   const streak = useMemo(() => {
     let n = 0;
-    let d = new Date();
-    d.setHours(12, 0, 0, 0);
+    let d = new Date(`${today}T12:00:00`);
     // 今天没数据则从昨天起算
     if ((countByDate.get(dateStr(d.getTime())) ?? 0) === 0) d = prevDay(d);
     for (;;) {
@@ -102,16 +114,14 @@ export function YearHeatmap({ days, caption }: { days: YearHeatmapDay[]; caption
       } else break;
     }
     return n;
-  }, [countByDate]);
+  }, [countByDate, today]);
 
   return (
     <div>
       <div className="text-ink-3 mb-[5px] flex text-[10.5px]">
         {monthSpans.map(span => (
           <span key={span.month} className="truncate" style={{ flex: `${span.weeks} 1 0` }}>
-            {new Intl.DateTimeFormat(locale, { month: "short" }).format(
-              new Date(new Date().getFullYear(), span.month - 1, 1)
-            )}
+            {monthFormat.format(new Date(year, span.month - 1, 1))}
           </span>
         ))}
       </div>
@@ -162,4 +172,4 @@ export function YearHeatmap({ days, caption }: { days: YearHeatmapDay[]; caption
       </div>
     </div>
   );
-}
+});

@@ -7,6 +7,7 @@ import SpatialHitIndex, { getHitTestChildren } from "./SpatialHitIndex";
 import { TreePath as SlatePath } from "./TreePath";
 
 export class BoardUtil {
+  private static parentIndexCache = new WeakMap<BoardElement[], Map<string, BoardElement>>();
   private static elementIndexCache = new WeakMap<BoardElement[], Map<string, BoardElement>>();
 
   private static hitIndexCache = new WeakMap<
@@ -130,7 +131,8 @@ export class BoardUtil {
     quickQuit = false
   ): boolean | void {
     if (!this.isBoard(node)) {
-      visit(node);
+      const result = visit(node);
+      if (quickQuit && result) return result;
     }
     const children = node.children;
     if (children) {
@@ -809,20 +811,23 @@ export class BoardUtil {
   };
 
   static getParent(board: Board, element: BoardElement): BoardElement | null {
-    let parent: BoardElement | null = null;
-
-    this.dfs(
-      board,
-      node => {
-        if (node.children?.some(child => child.id === element.id) && !parent) {
-          parent = node;
-          return true;
+    const roots = board.children;
+    let parents = this.parentIndexCache.get(roots);
+    if (!parents) {
+      // 多选拖动会为每个选中项查询布局容器，只索引有父节点的元素。
+      const index = new Map<string, BoardElement>();
+      const visit = (node: BoardElement) => {
+        if (!node.children) return;
+        for (const child of node.children) {
+          index.set(child.id, node);
+          visit(child);
         }
-      },
-      true
-    );
-
-    return parent;
+      };
+      for (const root of roots) if (root.children) visit(root);
+      this.parentIndexCache.set(roots, index);
+      parents = index;
+    }
+    return parents.get(element.id) ?? null;
   }
 
   static resolveSelection(

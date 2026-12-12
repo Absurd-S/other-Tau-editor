@@ -25,7 +25,7 @@ export interface WhiteboardOutbox {
     includeDatabaseAlias?: boolean
   ): Promise<PendingWhiteboardUpdate[]>;
   put(update: PendingWhiteboardUpdate): Promise<void>;
-  remove(batchId: string): Promise<void>;
+  remove(batchIds: readonly string[]): Promise<void>;
 }
 export interface WhiteboardDocumentBackend {
   open(target: WhiteboardDocumentTarget, viewId: string): Promise<WhiteboardDocumentOpen>;
@@ -44,7 +44,9 @@ export interface WhiteboardSaveState extends WhiteboardDocumentReceipt {
   frozen: boolean;
   pending: number;
 }
-const scopeOf = (opened: WhiteboardDocumentOpen) =>
+type OpenLease = Pick<WhiteboardDocumentOpen, "leaseId" | "pageId" | "identity">;
+
+const scopeOf = (opened: OpenLease) =>
   JSON.stringify([
     opened.identity.databaseName,
     opened.identity.documentId,
@@ -76,7 +78,7 @@ export class WhiteboardDocumentClient {
   readonly model = new WhiteboardModel(this.doc);
   readonly viewId = crypto.randomUUID();
   readonly ready: Promise<void>;
-  private opened?: WhiteboardDocumentOpen;
+  private opened?: OpenLease;
   private state: WhiteboardSaveState = {
     phase: "loading",
     frozen: false,
@@ -210,7 +212,8 @@ export class WhiteboardDocumentClient {
   private async initialize(): Promise<void> {
     try {
       const opened = await this.backend.open(this.target, this.viewId);
-      this.opened = opened;
+      const { leaseId, pageId, identity } = opened;
+      this.opened = { leaseId, pageId, identity };
       if ((await this.model.receive(opened.state)).status !== "applied")
         throw new Error("白板基线不完整");
       this.observedRevision = opened.revision;
@@ -307,7 +310,7 @@ export class WhiteboardDocumentClient {
     this.persisted.set(record.batchId, writing);
     return writing;
   }
-  private async repairDependencies(opened: WhiteboardDocumentOpen): Promise<void> {
+  private async repairDependencies(opened: OpenLease): Promise<void> {
     const snapshot = await this.backend.snapshot(opened.leaseId);
     if (this.closed || this.stale || scopeOf(snapshot) !== scopeOf(opened))
       throw new Error("白板基线已变化，原草稿已保留，不能自动补齐");
@@ -449,10 +452,8 @@ export class WhiteboardDocumentClient {
               revision: receipt.revision,
               elapsedMs: Math.round(performance.now() - started),
             });
-            for (const record of records) {
-              await this.outbox.remove(record.batchId);
-              this.persisted.delete(record.batchId);
-            }
+            await this.outbox.remove(records.map(record => record.batchId));
+            for (const record of records) this.persisted.delete(record.batchId);
             this.pending.splice(0, records.length);
             this.set(receipt);
             if (receipt.error) throw new Error(receipt.error);

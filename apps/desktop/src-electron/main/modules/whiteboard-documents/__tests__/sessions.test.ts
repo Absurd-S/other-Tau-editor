@@ -190,6 +190,19 @@ describe("W4 主进程白板会话与耐久投影", () => {
     expect(f.sessions.snapshot(b.leaseId, 2).pageId).toBe(f.p2);
     expect(() => f.sessions.snapshot(b.leaseId, 1)).toThrow("失效");
   });
+  it("视图跨文档打开失败时释放未接管的文档，保留原租约", async () => {
+    const f = await fixture();
+    const original = await f.sessions.open("A", f.created.contentIds[0], 1, "a");
+    const other = await f.sessions.create(
+      "A",
+      "other",
+      Y.encodeStateAsUpdate(f.model.doc),
+      "board"
+    );
+    await expect(f.sessions.open("A", other.contentIds[0], 1, "a")).rejects.toThrow("跨文档");
+    expect(f.sessions.isActive("A", "other")).toBe(false);
+    expect(f.sessions.snapshot(original.leaseId, 1).pageId).toBe(f.p1);
+  });
   it("增量先落日志，再更新所有页投影，重复批次不重复提交", async () => {
     const f = await fixture(),
       a = await f.sessions.open("A", f.created.contentIds[0], 1, "a"),

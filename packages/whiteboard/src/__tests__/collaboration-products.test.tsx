@@ -824,6 +824,24 @@ it("引用正文的文字解析本机身份，移动与重开后仍复用原正�
   expect(reopened.model.read().pages[0].children[0].body).toEqual([]);
   await reopened.model.validate();
 });
+it("撤销后重建同一引用，早先发出的身份解析不能覆盖新结果", async () => {
+  const pending: ((id: number) => void)[] = [];
+  const f = await setup(undefined, {
+    resolveEntity: () => new Promise<number>(resolve => pending.push(resolve)),
+  });
+  const entity = { sourceId: "source", kind: "content" as const, entityId: "body" };
+  f.insert(base("richtext", { entity, content: [] }));
+  f.board.undo();
+  f.board.redo();
+  const [original, restored] = pending;
+  restored(9);
+  await Promise.resolve();
+  expect(f.board.children[0].contentId).toBe(9);
+  original(7);
+  await Promise.resolve();
+  expect(f.board.children[0].contentId).toBe(9);
+  expect(f.model.read().pages[0].children[0].entity).toEqual(entity);
+});
 it("多富文本根跨页保留身份，图形文字属性与正文不互相覆盖", async () => {
   const f = await setup();
   const node = nodes[1];

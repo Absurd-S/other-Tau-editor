@@ -682,6 +682,7 @@ export function withNodeTree<T extends Editor>(
     releaseOrigin = history.retainOrigin(origin);
     connected = true;
     tree.doc.on("afterTransaction", refresh);
+    if (suppliedHistory) tree.doc.on("destroy", editor.disposeNodeTree);
     try {
       projecting = Boolean(configuration.readonly);
       try {
@@ -714,6 +715,7 @@ export function withNodeTree<T extends Editor>(
   editor.disconnectNodeTree = () => {
     editor.flushNodeTreeInputs();
     tree.doc.off("afterTransaction", refresh);
+    if (suppliedHistory) tree.doc.off("destroy", editor.disposeNodeTree);
     connected = false;
     releaseRepairs().forEach(ref => ref.unref());
     releaseOrigin?.();
@@ -729,7 +731,8 @@ export function withNodeTree<T extends Editor>(
     tree.doc.off("destroy", editor.disposeNodeTree);
     if (!suppliedHistory) history.destroy();
   };
-  tree.doc.on("destroy", editor.disposeNodeTree);
+  // 自有历史需随文档销毁；借用宿主历史的编辑器只在连接期间持有监听。
+  if (!suppliedHistory) tree.doc.on("destroy", editor.disposeNodeTree);
 
   editor.openNodeTextField = (element, field) => {
     if (disposed) throw new Error("编辑器节点绑定已释放");

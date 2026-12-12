@@ -9,7 +9,7 @@ interface Bucket {
     fields?: Record<string, unknown>;
     error?: unknown;
   };
-  timer?: number;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 const buckets = new Map<string, Bucket>();
@@ -55,10 +55,13 @@ export function logThrottled(
     // 上个窗口的汇总定时器还没来得及触发时先补上，条数不能丢
     if (current) flush(key);
     write(level, message, fields, error);
-    buckets.set(key, { windowEnd: now + intervalMs, suppressed: 0 });
+    buckets.set(key, {
+      windowEnd: now + intervalMs,
+      suppressed: 0,
+      timer: setTimeout(() => flush(key), intervalMs),
+    });
     return;
   }
   current.suppressed++;
   current.last = { level, message, fields, error };
-  if (!current.timer) current.timer = window.setTimeout(() => flush(key), current.windowEnd - now);
 }

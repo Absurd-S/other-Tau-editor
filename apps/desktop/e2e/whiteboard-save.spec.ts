@@ -38,7 +38,7 @@ test("真实粘贴经 IndexedDB 和 IPC 保存，日志写入失败硬杀后恢�
       dataVersion: 1,
       kind: "block",
     });
-    await invoke(page, "create-or-connect-database", "data.db");
+    await invoke(page, "create-or-connect-database", "default.db");
     await invoke(page, "create-card", {
       tags: [],
       isTop: false,
@@ -92,15 +92,17 @@ test("真实粘贴经 IndexedDB 和 IPC 保存，日志写入失败硬杀后恢�
       async state =>
         window.electron.invoke<{ documentId: string; boardId: number }>(
           "whiteboard-document:create",
-          "data.db",
+          "default.db",
           "save-regression",
           Uint8Array.from(state),
           "board"
         ),
       state
     );
-    inspector = new DatabaseSync(join(directory, "home/.editor/data.db"));
-    journal = new DatabaseSync(join(directory, "home/.editor/whiteboard-documents/journal.db"));
+    inspector = new DatabaseSync(join(directory, "home/.editor/libraries/default/default.db"));
+    journal = new DatabaseSync(
+      join(directory, "home/.editor/libraries/default/whiteboard-documents/journal.db")
+    );
     const read = () => {
       const row = inspector!
         .prepare("SELECT snapshot FROM whiteboard_documents WHERE document_id=?")

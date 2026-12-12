@@ -1,9 +1,5 @@
 import * as Y from "yjs";
-import {
-  createSharedTextField,
-  createNodeTreeDocument,
-  type NodeTreeEditor,
-} from "@tau/editor-collab";
+import { createSharedTextField, createNodeTreeDocument } from "@tau/editor-collab";
 import type { EditorTextField } from "@tau/editor/source-contracts";
 import type { EditorDocument } from "@tau/editor";
 import { canvasElement, flattenModel, authorElement, refresh } from "./projection";
@@ -147,6 +143,7 @@ export function textDocument(binding: CanvasBinding, id: string): EditorDocument
     );
     document = createNodeTreeDocument(tree, {
       history: binding.history,
+      connectedEditors: binding.editors,
       versions: binding.options.editorVersions,
       normalizeOnConnect: false,
       canWrite: () => canEditElement(binding, id),
@@ -178,14 +175,6 @@ export function textDocument(binding: CanvasBinding, id: string): EditorDocument
         }
       },
     });
-    const documentBinding = document.binding;
-    if (!documentBinding) throw new Error("文档绑定尚未初始化");
-    const install = documentBinding.install;
-    documentBinding.install = editor => {
-      const bound = install(editor) as NodeTreeEditor;
-      binding.editors.add(bound);
-      return bound;
-    };
     binding.documents.set(id, document);
   }
   return document;

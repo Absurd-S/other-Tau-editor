@@ -1,3 +1,4 @@
+import RBush from "rbush";
 import {
   EArrowLineType,
   EMarkerType,
@@ -22,24 +23,56 @@ const ORTHO_CORRIDOR_PADDING = 320;
 const ORTHO_MAX_OBSTACLES = 40;
 const NON_OBSTACLE_TYPES = new Set(["arrow", "frame", "column", "handwrite"]);
 
-interface ObstacleEntry {
+interface ObstacleEntry extends ElementBounds {
   id: string;
+  order: number;
   bounds: ElementBounds;
   cx: number;
   cy: number;
+}
+
+interface Corridor extends ElementBounds {
+  id: string;
+  sourceId?: string;
+  targetId?: string;
+  obstacles: readonly ElementBounds[];
+}
+
+function sameBounds(a: ElementBounds, b: ElementBounds) {
+  return a.minX === b.minX && a.minY === b.minY && a.maxX === b.maxX && a.maxY === b.maxY;
+}
+
+function changedRegion(before: ObstacleEntry[], after: ObstacleEntry[]): ElementBounds | undefined {
+  if (before.length !== after.length) return;
+  const region = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+  for (let i = 0; i < after.length; i++) {
+    const a = before[i],
+      b = after[i];
+    if (a.id !== b.id) return;
+    if (sameBounds(a, b)) continue;
+    region.minX = Math.min(region.minX, a.minX, b.minX);
+    region.minY = Math.min(region.minY, a.minY, b.minY);
+    region.maxX = Math.max(region.maxX, a.maxX, b.maxX);
+    region.maxY = Math.max(region.maxY, a.maxY, b.maxY);
+  }
+  return region;
 }
 
 interface BoardOrthogonalCache {
   version: number;
   childrenRef: readonly BoardElement[];
   obstacles?: ObstacleEntry[];
+  index?: RBush<ObstacleEntry>;
+  corridors: WeakMap<object, Corridor>;
+  previous?: { obstacles: ObstacleEntry[]; corridors: WeakMap<object, Corridor> };
+  changes?: ElementBounds;
+  routes: WeakMap<object, { key: string; signature: string; points: Point[] }>;
   routePoints: Map<string, Point[]>;
 }
 
 const boardOrthogonalCaches = new WeakMap<object, BoardOrthogonalCache>();
 
-const formatOffsetKey = (offset?: CustomOffset) =>
-  offset ? `${offset.u.toFixed(4)},${offset.v.toFixed(4)}` : "";
+const formatOffsetKey = (offset?: CustomOffset) => (offset ? `${offset.u},${offset.v}` : "");
 
 const formatWaypointsKey = (waypoints?: readonly Point[]) =>
   sanitizeOrthogonalWaypoints(waypoints)
@@ -130,6 +163,12 @@ export class ArrowUtil {
     const next: BoardOrthogonalCache = {
       version,
       childrenRef: board.children,
+      corridors: new WeakMap(),
+      previous:
+        cached?.index && cached.obstacles
+          ? { obstacles: cached.obstacles, corridors: cached.corridors }
+          : undefined,
+      routes: cached?.routes ?? new WeakMap(),
       routePoints: new Map(),
     };
     boardOrthogonalCaches.set(board, next);
@@ -154,7 +193,9 @@ export class ArrowUtil {
         const bounds = board.getBounds(node);
         if (!bounds) continue;
         obstacles.push({
+          ...bounds,
           id: node.id,
+          order: obstacles.length,
           bounds,
           cx: (bounds.minX + bounds.maxX) / 2,
           cy: (bounds.minY + bounds.maxY) / 2,
@@ -164,6 +205,13 @@ export class ArrowUtil {
 
     visit(board.children);
     cache.obstacles = obstacles;
+    if (
+      obstacles.length > ORTHO_MAX_OBSTACLES &&
+      obstacles.every(box => box.minX <= box.maxX && box.minY <= box.maxY)
+    ) {
+      cache.index = new RBush<ObstacleEntry>().load(obstacles);
+      if (cache.previous) cache.changes = changedRegion(cache.previous.obstacles, obstacles);
+    }
     return obstacles;
   }
 
@@ -208,14 +256,43 @@ export class ArrowUtil {
     const midX = (minX + maxX) / 2;
     const midY = (minY + maxY) / 2;
 
-    const candidates: Array<{ bounds: ElementBounds; dist: number }> = [];
-    const excludedIds = new Set<string>([arrow.id]);
-    if (arrow.source.bindId) excludedIds.add(arrow.source.bindId);
-    if (arrow.target.bindId) excludedIds.add(arrow.target.bindId);
-
-    const indexedObstacles = this.getOrthogonalObstacles(board);
-    for (const entry of indexedObstacles) {
-      if (excludedIds.has(entry.id)) continue;
+    const candidates: Array<{ bounds: ElementBounds; dist: number; order: number }> = [];
+    const obstacles = this.getOrthogonalObstacles(board);
+    const { index, changes, previous, corridors } = this.getBoardOrthogonalCache(board);
+    // 只跨相邻版本复用。旧、新障碍范围都在走廊外且遍历次序不变时，最近候选集不变。
+    const old = changes && previous?.corridors.get(arrow);
+    if (
+      changes &&
+      old &&
+      old.id === arrow.id &&
+      old.sourceId === arrow.source.bindId &&
+      old.targetId === arrow.target.bindId &&
+      old.minX === minX &&
+      old.minY === minY &&
+      old.maxX === maxX &&
+      old.maxY === maxY &&
+      (changes.maxX < searchMinX ||
+        changes.minX > searchMaxX ||
+        changes.maxY < searchMinY ||
+        changes.minY > searchMaxY)
+    ) {
+      corridors.set(arrow, old);
+      return { sourceBounds, targetBounds, obstacles: old.obstacles };
+    }
+    const nearby =
+      index?.search({
+        minX: searchMinX,
+        minY: searchMinY,
+        maxX: searchMaxX,
+        maxY: searchMaxY,
+      }) ?? obstacles;
+    for (const entry of nearby) {
+      if (
+        entry.id === arrow.id ||
+        entry.id === arrow.source.bindId ||
+        entry.id === arrow.target.bindId
+      )
+        continue;
       const { bounds } = entry;
       if (
         bounds.maxX < searchMinX ||
@@ -225,12 +302,28 @@ export class ArrowUtil {
       ) {
         continue;
       }
-      candidates.push({ bounds, dist: Math.hypot(entry.cx - midX, entry.cy - midY) });
+      candidates.push({
+        bounds,
+        dist: Math.hypot(entry.cx - midX, entry.cy - midY),
+        order: entry.order,
+      });
     }
 
-    candidates.sort((a, b) => a.dist - b.dist);
-    const obstacles = candidates.slice(0, ORTHO_MAX_OBSTACLES).map(item => item.bounds);
-    return { sourceBounds, targetBounds, obstacles };
+    // 等距障碍仍按原先的遍历次序截断，不能让空间索引的返回顺序改变路径。
+    candidates.sort((a, b) => a.dist - b.dist || a.order - b.order);
+    const nearest = candidates.slice(0, ORTHO_MAX_OBSTACLES).map(item => item.bounds);
+    if (index)
+      corridors.set(arrow, {
+        id: arrow.id,
+        sourceId: arrow.source.bindId,
+        targetId: arrow.target.bindId,
+        minX,
+        minY,
+        maxX,
+        maxY,
+        obstacles: nearest,
+      });
+    return { sourceBounds, targetBounds, obstacles: nearest };
   }
 
   /** 带版本缓存的两点正交线路径点：同版本内命中测试、包围盒、视口剔除与渲染共用一次路由 */
@@ -253,6 +346,13 @@ export class ArrowUtil {
     const routeContext = hasManualWaypoints
       ? undefined
       : this.getOrthogonalRouteContext(board, find, arrow);
+    // 其他区域编辑只使障碍索引失效，走廊和端点都未变化时保留精确路径。
+    const previous = cache.routes.get(arrow);
+    const signature = this.getOrthogonalRouteSignature(routeContext);
+    if (previous?.key === key && previous.signature === signature) {
+      cache.routePoints.set(key, previous.points);
+      return previous.points;
+    }
     const points = this.getOrthogonalPoints(
       arrow.points[0],
       arrow.points[1],
@@ -266,6 +366,7 @@ export class ArrowUtil {
       waypoints
     );
     cache.routePoints.set(key, points);
+    cache.routes.set(arrow, { key, signature, points });
     return points;
   }
 
@@ -279,10 +380,7 @@ export class ArrowUtil {
   /** 正交线避障上下文的轻量签名：用于判断走廊内障碍几何是否变化 */
   static getOrthogonalRouteSignature(context?: OrthogonalRouteContext): string {
     if (!context) return "";
-    const fmt = (b?: ElementBounds | null) =>
-      b
-        ? `${Math.round(b.minX)},${Math.round(b.minY)},${Math.round(b.maxX)},${Math.round(b.maxY)}`
-        : "";
+    const fmt = (b?: ElementBounds | null) => (b ? `${b.minX},${b.minY},${b.maxX},${b.maxY}` : "");
     const obs = context.obstacles?.map(b => fmt(b)).join(";") ?? "";
     return `${fmt(context.sourceBounds)}|${fmt(context.targetBounds)}|${obs}`;
   }

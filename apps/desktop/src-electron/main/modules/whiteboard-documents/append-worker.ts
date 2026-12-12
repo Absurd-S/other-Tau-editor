@@ -39,7 +39,10 @@ export class WhiteboardAppendWorker {
       try {
         this.worker.postMessage(input);
       } catch (error) {
-        this.fail(error instanceof Error ? error : new Error(String(error)));
+        // 同步克隆失败时消息还没发出，线程仍可复用。
+        this.pending = undefined;
+        this.worker.unref();
+        reject(error);
       }
     });
   }

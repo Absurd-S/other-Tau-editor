@@ -38,8 +38,8 @@ export class Outbox implements WhiteboardOutbox {
     if (this.fail) throw new Error("outbox full");
     this.records.set(record.batchId, structuredClone(record));
   }
-  async remove(id: string) {
-    this.records.delete(id);
+  async remove(ids: readonly string[]) {
+    for (const id of ids) this.records.delete(id);
   }
 }
 export async function fixture(directory?: string) {

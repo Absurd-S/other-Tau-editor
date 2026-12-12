@@ -28,6 +28,8 @@ export interface NodeTreeDocumentOptions {
   collaboration?: ContentCollaborationBinding;
   cursors?: boolean;
   history?: NodeTreeHistory;
+  /** 多正文宿主在离页时只排空仍连接的编辑器。 */
+  connectedEditors?: Set<NodeTreeEditor>;
   mutate?: import("./withNodeTree").NodeTreeEditorConfiguration["mutate"];
   canWrite?: () => boolean;
   normalizeOnConnect?: boolean;
@@ -74,7 +76,7 @@ export function createNodeTreeDocument(
   const renderers = new WeakMap<ElementSpec, ReturnType<typeof renderElementSpec>>();
   const editors = options.collaboration
     ? (collaborationEditors.get(options.collaboration) ?? new Set<NodeTreeEditor>())
-    : new Set<NodeTreeEditor>();
+    : (options.connectedEditors ?? new Set<NodeTreeEditor>());
   if (options.collaboration) collaborationEditors.set(options.collaboration, editors);
   const retainEditor = (editor: NodeTreeEditor) => {
     editors.add(editor);

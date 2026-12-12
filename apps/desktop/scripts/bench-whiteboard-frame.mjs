@@ -544,6 +544,7 @@ async function sample(page, url, cases, rounds, options = {}) {
                 longFrameRecords,
                 inputs,
                 positions,
+                p50MotionMs: motion[Math.ceil(motion.length * 0.5) - 1],
                 p95MotionMs: motion[Math.ceil(motion.length * 0.95) - 1],
                 maxMotionMs: Math.max(0, ...motion),
                 maxObservedMotionMs: positions.reduce(
@@ -558,6 +559,7 @@ async function sample(page, url, cases, rounds, options = {}) {
                   0,
                   ...positions.map(point => point.senderToVisualMs ?? 0)
                 ),
+                p50: frames[Math.ceil(frames.length * 0.5) - 1],
                 p95: frames[Math.ceil(frames.length * 0.95) - 1],
                 max: Math.max(0, ...frames),
                 longFrames: frames.filter(t => t >= 50).length,
@@ -638,7 +640,6 @@ async function sample(page, url, cases, rounds, options = {}) {
                         : action === "exit"
                           ? [145, 185, -130, 0]
                           : [145, 185, 200, 30];
-            await page.keyboard.down("Alt");
             await page.mouse.move(x, y);
             const button = action === "pan" ? "right" : "left";
             await page.mouse.down({ button });
@@ -649,7 +650,6 @@ async function sample(page, url, cases, rounds, options = {}) {
                   type: "mouseMoved",
                   ...point,
                   buttons: button === "left" ? 1 : 2,
-                  modifiers: 1,
                 })
               );
               await page.evaluate(
@@ -704,7 +704,6 @@ async function sample(page, url, cases, rounds, options = {}) {
                     x: x + (dx * i) / steps,
                     y: y + (dy * i) / steps,
                     buttons: button === "left" ? 1 : 2,
-                    modifiers: 1,
                   })
                 );
               }
@@ -730,7 +729,6 @@ async function sample(page, url, cases, rounds, options = {}) {
               await page.mouse.move(x + dx, y + dy);
             } else await page.mouse.move(x + dx, y + dy, { steps });
             await page.mouse.up({ button });
-            await page.keyboard.up("Alt");
           }
           await page.evaluate(
             () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
