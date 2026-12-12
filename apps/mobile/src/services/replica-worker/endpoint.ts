@@ -52,6 +52,25 @@ const nativeCommands = new Set([
   "replica_capture_commit",
   "replica_endpoint",
 ]);
+// iOS WebKit 在 terminate 返回后仍可能短暂持有 OPFS 同步句柄，释放前不能交接同库目录。
+export async function removeReplicaWorkerDirectory(
+  root: Pick<FileSystemDirectoryHandle, "removeEntry">,
+  directory: string
+): Promise<void> {
+  const delays = [25, 75, 200, 500, 1000];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await root.removeEntry(directory, { recursive: true });
+      return;
+    } catch (error) {
+      if (!(error instanceof DOMException)) throw error;
+      if (error.name === "NotFoundError") return;
+      if (error.name !== "NoModificationAllowedError" || attempt >= delays.length) throw error;
+      await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+    }
+  }
+}
+
 /** 线程只持有规划副本；原生请求由当前WebView核验作用域并纳入切库排空。 */
 async function createWorkerClient(
   mode: "open" | "bootstrap" | "upgrade",
@@ -607,11 +626,7 @@ async function createWorkerClient(
             replicaPlanningDirectory(frozen),
             replicaChangesDirectory(frozen),
           ]) {
-            try {
-              await root.removeEntry(directory, { recursive: true });
-            } catch (error) {
-              if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;
-            }
+            await removeReplicaWorkerDirectory(root, directory);
           }
         } catch (error) {
           if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;

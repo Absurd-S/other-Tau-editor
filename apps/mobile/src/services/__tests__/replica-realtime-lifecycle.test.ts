@@ -8,6 +8,7 @@ import {
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
 import { defaultReplicaSyncConfiguration } from "@tau/database-replication/schedule";
 import { bindMobileReplicaLifecycle } from "../replica-host";
+import { removeReplicaWorkerDirectory } from "../replica-worker/endpoint";
 import { subscribeReplicaCaptured } from "../replica-notices";
 import { setActiveDatabase } from "../database-runtime";
 
@@ -160,6 +161,49 @@ it("隐藏释放真实同步订阅，回到前台重连后在周期前补齐后�
     target.close();
     if (previous) Object.defineProperty(document, "visibilityState", previous);
     else delete (document as unknown as Record<string, unknown>).visibilityState;
+    vi.useRealTimers();
+  }
+});
+
+it("暂停时等待工作线程释放私有文件，持续占用或权限错误仍阻止交接", async () => {
+  vi.useFakeTimers();
+  try {
+    // 真机 WebKit 终止 Worker 后，OPFS 同步句柄可能尚未释放。
+    let locked = true;
+    const files = new Set(["plan", "other"]);
+    const root = {
+      async removeEntry(name: string) {
+        if (locked) throw new DOMException("busy", "NoModificationAllowedError");
+        if (!files.delete(name)) throw new DOMException("gone", "NotFoundError");
+      },
+    };
+    const pending = removeReplicaWorkerDirectory(root, "plan");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(files.has("plan")).toBe(true);
+    locked = false;
+    await vi.runAllTimersAsync();
+    await pending;
+    await removeReplicaWorkerDirectory(root, "plan");
+    expect([...files]).toEqual(["other"]);
+
+    locked = true;
+    const blocked = expect(removeReplicaWorkerDirectory(root, "other")).rejects.toMatchObject({
+      name: "NoModificationAllowedError",
+    });
+    await vi.runAllTimersAsync();
+    await blocked;
+    const denied = new DOMException("denied", "NotAllowedError");
+    await expect(
+      removeReplicaWorkerDirectory(
+        {
+          removeEntry: async () => {
+            throw denied;
+          },
+        },
+        "other"
+      )
+    ).rejects.toBe(denied);
+  } finally {
     vi.useRealTimers();
   }
 });
