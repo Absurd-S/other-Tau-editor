@@ -33,14 +33,17 @@ import {
   type SettingsDraftController,
 } from "@tau/plugins/settings-draft";
 import {
-  installState,
-  installedPlugins,
-  pendingCount,
+  type InstallState,
   versionRows,
   type InstalledPlugin,
   type VersionRowModel,
 } from "../model";
-import { usePluginCatalog, usePluginRelease, usePluginVersions } from "../queries";
+import {
+  usePluginInventory,
+  usePluginCatalog,
+  usePluginRelease,
+  usePluginVersions,
+} from "../queries";
 import { usePluginControl } from "../usePluginControl";
 import { PluginIcon } from "../components/PluginIcon";
 import { CategoryTag } from "../components/CategoryTag";
@@ -90,9 +93,8 @@ export function PluginDetailView() {
   const params = usePageParams<PluginDetailParams>();
   const catalog = usePluginCatalog();
   const entry = catalog.data?.items.find(item => item.pluginId === params.pluginId);
-  const installed = runtime
-    ? installedPlugins(runtime).find(item => item.info.id === params.pluginId)
-    : undefined;
+  const inventory = usePluginInventory(runtime);
+  const installed = inventory.installed.find(item => item.info.id === params.pluginId);
   const release = usePluginRelease(installed?.releaseId ?? entry?.latest.releaseId);
   // 设置分区的草稿跟随详情页实例：切 tab、切分组、离开页面都先问
   const [draft] = useState(() => createSettingsDraftController());
@@ -214,11 +216,17 @@ export function PluginDetailView() {
   return (
     <Paper>
       <div className="mb-4 empty:hidden">
-        <RestartBar count={pendingCount(runtime)} />
+        <RestartBar count={inventory.restartCount} />
       </div>
       <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_280px] grid-rows-[minmax(0,1fr)] gap-10">
         <div className="flex min-h-0 min-w-0 flex-col">
-          <Header runtime={runtime} id={params.pluginId} plugin={installed} entry={entry} />
+          <Header
+            state={entry && inventory.stateFor(entry)}
+            runtime={runtime}
+            id={params.pluginId}
+            plugin={installed}
+            entry={entry}
+          />
           <Tabs<DetailTab>
             className="mt-5 min-h-0 flex-1"
             panelClassName="flex min-h-0 flex-1 flex-col"
@@ -260,6 +268,7 @@ function Paper({ children }: { children: ReactNode }) {
 }
 
 function Header({
+  state,
   runtime,
   id,
   plugin,
@@ -267,6 +276,7 @@ function Header({
 }: {
   runtime: DesktopPluginRuntime;
   id: string;
+  state?: InstallState;
   plugin?: InstalledPlugin;
   entry?: PluginCatalogEntry;
 }) {
@@ -299,18 +309,9 @@ function Header({
           </div>
         </div>
         {plugin ? (
-          <InstalledActions runtime={runtime} plugin={plugin} entry={entry} displayName={name} />
+          <InstalledActions runtime={runtime} plugin={plugin} state={state} displayName={name} />
         ) : (
-          entry && (
-            <InstallButton
-              name={name}
-              state={installState(
-                entry,
-                undefined,
-                runtime.local?.updates.find(u => u.id === id)
-              )}
-            />
-          )
+          state && <InstallButton name={name} state={state} />
         )}
       </div>
       {description && <p className="text-tau-body text-ink-2 mt-3 max-w-[70ch]">{description}</p>}
@@ -321,19 +322,18 @@ function Header({
 function InstalledActions({
   runtime,
   plugin,
-  entry,
+  state,
   displayName,
 }: {
   runtime: DesktopPluginRuntime;
   plugin: InstalledPlugin;
-  entry?: PluginCatalogEntry;
+  state?: InstallState;
   displayName: string;
 }) {
   usePluginI18n();
   const control = usePluginControl(runtime, plugin);
   const [uninstalling, setUninstalling] = useState(false);
   const { navigator } = usePage();
-  const state = entry ? installState(entry, plugin, plugin.update) : undefined;
   const error = installedPluginError(plugin, control.error);
   return (
     <div className="flex flex-none flex-col items-end gap-1.5">
@@ -523,7 +523,7 @@ function VersionAction({
         <Button
           variant="ghost"
           size="sm"
-          disabled={update?.pending || update?.blocked}
+          disabled={control.busy || update?.pending || update?.blocked}
           onClick={() => void control.restorePrevious()}
         >
           {t("detail.restoreVersion")}

@@ -6,7 +6,7 @@ import useSettingStore from "@/stores/useSettingStore";
 import { DesktopPluginRuntime, PLUGIN_DETAIL_KEY } from "./runtime";
 import { PluginRuntimeContext, PluginRuntimeErrorContext } from "./context";
 import { desktopFetch } from "@/commands/fetch";
-import { isElectron, on, off } from "@/electron";
+import { isElectron, on } from "@/electron";
 import { getPluginWorkspace } from "@/commands/plugin-local";
 import { createDesktopExcerpts } from "./excerpts";
 import { createDesktopData } from "./data";
@@ -126,10 +126,15 @@ export function DesktopPluginProvider({ children }: { children: ReactNode }) {
     const startup = beginAgentExtensions(workspaceId);
     let current: DesktopPluginRuntime | undefined;
     let cancelled = false;
-    const onLocalState = () => {
-      void current?.local?.refresh().catch(() => undefined);
+    const onLocalState = (_event: unknown, initiator?: string) => {
+      const local = current?.local;
+      // 发起安装的实例会主动等待刷新，切库后的新实例仍需接收通知。
+      if (!local || local.instanceId === initiator) return;
+      void local.refresh().catch(() => undefined);
     };
-    if (isElectron) on("plugin-local:state-changed", onLocalState);
+    const unsubscribeLocal = isElectron
+      ? on("plugin-local:state-changed", onLocalState)
+      : undefined;
     const previousCleanup = pendingCleanup;
     const preparation = Promise.resolve()
       .then(async () => {
@@ -236,7 +241,7 @@ export function DesktopPluginProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
       startup.dispose();
-      if (isElectron) off("plugin-local:state-changed", onLocalState);
+      unsubscribeLocal?.();
       pendingCleanup = Promise.allSettled([
         previousCleanup,
         isElectron ? releaseSyncRenderer() : Promise.resolve(),

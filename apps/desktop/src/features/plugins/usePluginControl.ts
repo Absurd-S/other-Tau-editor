@@ -27,7 +27,7 @@ export function usePluginControl(runtime: DesktopPluginRuntime, plugin: Installe
     }
   };
   const manager = runtime.local?.owns(id) ? runtime.local : runtime.host;
-  const managing = busy || Boolean(runtime.local?.busy());
+  const managing = busy || Boolean(plugin.updating || runtime.local?.busy());
   const transitioning = state === "activating" || state === "deactivating";
   const refreshLocal = async () => {
     await runtime.local?.refresh();

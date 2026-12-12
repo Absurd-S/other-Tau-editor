@@ -46,11 +46,16 @@ export function useSkipInstallNotice() {
 }
 
 /** 待重启生效的暂存数，插件页与详情页共用。 */
-export const pendingCount = (runtime: DesktopPluginRuntime | null) =>
-  new Set([
-    ...(runtime?.local?.updates.filter(item => item.pending).map(item => item.id) ?? []),
-    ...(runtime?.local?.pendingContentIds?.() ?? []),
-  ]).size;
+export const pendingCount = (
+  runtime: DesktopPluginRuntime | null,
+  installing: ReadonlySet<string>
+) =>
+  new Set(
+    [
+      ...(runtime?.local?.updates.filter(item => item.pending).map(item => item.id) ?? []),
+      ...(runtime?.local?.pendingContentIds?.() ?? []),
+    ].filter(id => !installing.has(id))
+  ).size;
 
 export type PluginSourceKind = "center" | "zip";
 
@@ -58,6 +63,7 @@ export type PluginSourceKind = "center" | "zip";
 export type StaticPackageKind = "template" | "skills";
 
 export interface InstalledPlugin {
+  updating?: boolean;
   packageKind?: StaticPackageKind;
   info: PluginInfo;
   source: PluginSourceKind;
@@ -117,12 +123,18 @@ export const needsAttention = (plugin: InstalledPlugin) =>
   Boolean(plugin.update?.blocked);
 
 /** 插件中心卡片与详情页安装按钮的状态，同一按钮位按此切换。 */
+export type InstallTarget = {
+  kind: "available" | "update";
+  pluginId: string;
+  releaseId: string;
+  version: string;
+};
+
 export type InstallState =
-  | { kind: "available"; releaseId: string; version: string }
+  | (InstallTarget & { pending?: boolean; error?: Error })
   | { kind: "incompatible"; minAppVersion: string }
   | { kind: "staged"; version: string }
   | { kind: "installed" }
-  | { kind: "update"; releaseId: string; version: string }
   | { kind: "local" };
 
 export function installState(
@@ -134,16 +146,26 @@ export function installState(
   const target = entry.compatible;
   if (!installed) {
     if (!target) return { kind: "incompatible", minAppVersion: entry.latest.minAppVersion };
-    return { kind: "available", releaseId: target.releaseId, version: target.version };
+    return {
+      kind: "available",
+      pluginId: entry.pluginId,
+      releaseId: target.releaseId,
+      version: target.version,
+    };
   }
   // 本地 ZIP / 开发 / 内置同 ID 不由中心接管，换源需先卸载。
   if (installed.source !== "center") return { kind: "local" };
   if (target && comparePluginVersions(target.version, installed.info.version) > 0)
-    return { kind: "update", releaseId: target.releaseId, version: target.version };
+    return {
+      kind: "update",
+      pluginId: entry.pluginId,
+      releaseId: target.releaseId,
+      version: target.version,
+    };
   return { kind: "installed" };
 }
 
-/** 已安装且中心有更高兼容版本、尚未下载的更新；更新标签的「全部更新」与侧栏角标共用。 */
+/** 已安装且中心有更高兼容版本、尚未暂存的更新，供侧栏角标统计。 */
 export function availableUpdates(
   entries: readonly PluginCatalogEntry[],
   installed: readonly InstalledPlugin[]
@@ -224,10 +246,11 @@ export function matchesQuery(text: readonly (string | undefined)[], query: strin
 /** 从当前库留存数据中过滤掉仍在安装、暂存或有扫描问题的插件，只保留已卸载插件的数据 */
 export function uninstalledPluginData(
   runtime: DesktopPluginRuntime,
-  summaries: readonly RetainedPluginData[]
+  summaries: readonly RetainedPluginData[],
+  installed: readonly InstalledPlugin[]
 ): RetainedPluginData[] {
   const present = new Set<string>([
-    ...installedPlugins(runtime).map(item => item.info.id),
+    ...installed.map(item => item.info.id),
     ...(runtime.local?.issues.map(item => item.id) ?? []),
     ...(runtime.local?.updates.map(item => item.id) ?? []),
   ]);

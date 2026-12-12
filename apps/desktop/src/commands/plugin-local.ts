@@ -91,8 +91,11 @@ export const addPluginComment = (
 export const deletePluginComment = (id: string, commentId: string): Promise<{ deleted: boolean }> =>
   withModule("plugin-local", () => invoke("plugin-local:delete-comment", id, commentId));
 /** 下载、核对并安装插件中心版本；涉及已启用内容快照的更新延至重启。 */
-export const stagePluginRelease = (id: string): Promise<{ id: string; version: string }> =>
-  withModule("plugin-local", () => invoke("plugin-local:stage-release", id));
+export const stagePluginRelease = (
+  id: string,
+  initiator: string
+): Promise<{ id: string; version: string }> =>
+  withModule("plugin-local", () => invoke("plugin-local:stage-release", id, initiator));
 export const uninstallLocalPlugin = (id: string): Promise<void> =>
   withModule("plugin-local", () => invoke("plugin-local:uninstall", id));
 /** 待生效的安装与更新在完整重启时切换。 */

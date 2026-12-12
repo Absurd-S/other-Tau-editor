@@ -29,6 +29,7 @@ interface LocalPluginRecord {
 }
 
 export class LocalPluginManager {
+  readonly instanceId = crypto.randomUUID();
   templates: readonly import("@tau/plugins/template").TemplateManifest[] = [];
   skillPackages: readonly import("@tau/plugins/template").SkillPackageManifest[] = [];
   directory = "";

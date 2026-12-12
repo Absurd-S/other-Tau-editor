@@ -19,7 +19,7 @@ const mock = vi.hoisted(() => ({
   scan: vi.fn<() => Promise<LocalPluginScan>>(),
   catalog: vi.fn<() => Promise<PluginCatalog>>(),
   release: vi.fn(),
-  stage: vi.fn<(id: string) => Promise<{ id: string; version: string }>>(),
+  stage: vi.fn<(id: string, initiator: string) => Promise<{ id: string; version: string }>>(),
   uninstall: vi.fn<(id: string) => Promise<void>>(),
   relaunch: vi.fn(async () => undefined),
   community: vi.fn<() => Promise<PluginCommunity>>(),
@@ -240,7 +240,10 @@ it("发现页安装后立即登记并启用，用户可从已安装停用", asyn
   expect(mock.stage).not.toHaveBeenCalled();
   expect(dialog().textContent).toContain("可以读取和修改你的笔记数据");
   await click("安装", dialog());
-  expect(mock.stage).toHaveBeenCalledWith("r1");
+  expect(mock.stage).toHaveBeenCalledWith("r1", runtime.local?.instanceId);
+  await act(async () => {
+    await vi.waitFor(() => expect(client.isMutating()).toBe(0));
+  });
   expect(page().textContent).toContain("已安装");
   expect(page().textContent).not.toContain("重启后生效");
   expect(mock.relaunch).not.toHaveBeenCalled();
@@ -269,7 +272,7 @@ it("旧缓存中的未知分类不阻断浏览、详情与安装", async () => {
   await settle();
   await click("安装");
   await click("安装", dialog());
-  expect(mock.stage).toHaveBeenCalledWith("r1");
+  expect(mock.stage).toHaveBeenCalledWith("r1", runtime.local?.instanceId);
   expect(runtime.host.getState(ID)).toBe("active");
 });
 
@@ -285,7 +288,7 @@ it("勾选不再提示后再次安装普通插件直接开始，可从插件页�
   await settle();
   await click("安装");
   expect(document.querySelector('[role="dialog"]')).toBeNull();
-  expect(mock.stage).toHaveBeenCalledWith("r1");
+  expect(mock.stage).toHaveBeenCalledWith("r1", runtime.local?.instanceId);
 
   mock.stage.mockClear();
   scan = { ...scan, entries: [] };
@@ -328,7 +331,7 @@ it("含后台的插件即使勾选过不再提示也每次提示风险", async (
   expect(dialog().textContent).toContain("调用本机 OCR 程序");
   expect(dialog().querySelector('input[type="checkbox"]')).toBeNull();
   await click("安装", dialog());
-  expect(mock.stage).toHaveBeenCalledWith("r1");
+  expect(mock.stage).toHaveBeenCalledWith("r1", runtime.local?.instanceId);
 });
 
 it("发现页卡片右上角的开关直接启用和停用已安装插件", async () => {
@@ -575,21 +578,65 @@ it("更新页「全部更新」并行下载全部可更新插件，单项按钮�
     ...catalog,
     items: [next(ID, "中心插件", "r-a2"), next(second, "第二插件", "r-b2")],
   });
-  const finishes: (() => void)[] = [];
-  mock.stage.mockImplementation(
-    id => new Promise(resolve => finishes.push(() => resolve({ id, version: "1.1.0" })))
-  );
+  const first = Promise.withResolvers<{ id: string; version: string }>();
+  const other = Promise.withResolvers<{ id: string; version: string }>();
+  mock.stage
+    .mockImplementationOnce(() => first.promise)
+    .mockImplementationOnce(() => other.promise);
   await act(async () => navigator?.push("plugins", { tab: "updates" }));
   await settle();
   await click("全部更新 2");
   expect(mock.stage.mock.calls.map(([id]) => id)).toEqual(["r-a2", "r-b2"]);
-  expect(page().textContent).toContain("下载校验中");
+  const updateButton = (name: string) => {
+    const label = pluginTranslator.t("install.updatePlugin", { name, version: "1.1.0" });
+    return page().querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+  };
+  const expectUpdating = (name: string) => {
+    const button = updateButton(name);
+    expect(button?.getAttribute("aria-busy")).toBe("true");
+    expect(button?.disabled).toBe(true);
+  };
+  expectUpdating("中心插件");
+  expectUpdating("第二插件");
   expect(page().textContent).not.toContain("全部更新");
-  await act(async () => {
-    for (const finish of finishes) finish();
-  });
+
+  // 并发重扫可能先看到暂存包，再看到旧实例已经注销、新版还没登记。
+  const entries = scan.entries;
+  scan = {
+    ...scan,
+    entries: [entries[0]],
+    updates: [{ id: ID, pending: true, pendingVersion: "1.1.0" }],
+  };
+  await act(async () => runtime.local?.refresh());
+  expectUpdating("中心插件");
+  expectUpdating("第二插件");
+  await act(async () => navigator?.push(PLUGIN_DETAIL_KEY, { pluginId: ID }));
   await settle();
-  expect(mock.stage).toHaveBeenCalledTimes(2);
+  expectUpdating("中心插件");
+  scan = { ...scan, entries };
+  await act(async () => first.resolve({ id: ID, version: "1.1.0" }));
+  await settle();
+  expect(updateButton("中心插件")).toBeNull();
+  await act(async () => navigator?.back());
+  await settle();
+  expect(updateButton("中心插件")).toBeNull();
+  expectUpdating("第二插件");
+
+  await act(async () => other.reject(new Error("下载失败")));
+  await settle();
+  const retry = updateButton("第二插件");
+  expect(retry?.disabled).toBe(false);
+  expect(page().querySelector('[role="alert"]')).not.toBeNull();
+  mock.stage.mockResolvedValueOnce({ id: second, version: "1.1.0" });
+  scan = {
+    ...scan,
+    updates: [...(scan.updates ?? []), { id: second, pending: true, pendingVersion: "1.1.0" }],
+  };
+  await act(async () => retry?.click());
+  await settle();
+  expect(mock.stage.mock.calls.map(([id]) => id)).toEqual(["r-a2", "r-b2", "r-b2"]);
+  expect(page().querySelector('[role="alert"]')).toBeNull();
+  expect(updateButton("第二插件")).toBeNull();
 });
 
 it("换语保留搜索与安装确认，安装目标和风险选择不变且只安装一次", async () => {
@@ -629,7 +676,7 @@ it("换语保留搜索与安装确认，安装目标和风险选择不变且只�
       expect(mock.catalog).toHaveBeenCalledTimes(catalogs);
     }
     await click(pluginTranslator.t("common.install"), confirmation);
-    expect(mock.stage).toHaveBeenCalledExactlyOnceWith("r1");
+    expect(mock.stage).toHaveBeenCalledExactlyOnceWith("r1", runtime.local?.instanceId);
     expect(runtime.host.getState(ID)).toBe("active");
     expect(runtime.host.listPlugins().find(plugin => plugin.id === ID)?.name).toBe("中心插件");
     expect(mock.relaunch).not.toHaveBeenCalled();

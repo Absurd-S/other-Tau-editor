@@ -38,11 +38,8 @@ import { openPluginDirectory, stagePluginZip } from "@/commands/plugin-local";
 import type { PluginCategory } from "@tau/plugins/package";
 import type { PluginCatalogEntry, PluginCatalogSort } from "@/types/plugin-center";
 import {
-  availableUpdates,
   catalogCategories,
-  pendingCount,
-  installState,
-  installedPlugins,
+  type InstallState,
   matchesQuery,
   needsAttention,
   saveSkipInstallNotice,
@@ -52,7 +49,7 @@ import {
 } from "../model";
 import {
   useInstallRelease,
-  useInstallingReleases,
+  usePluginInventory,
   usePluginCatalog,
   useRetainedPluginData,
 } from "../queries";
@@ -93,8 +90,8 @@ export function PluginsView() {
   const skipInstallNotice = useSkipInstallNotice();
   const catalog = usePluginCatalog("", tab === "discover" ? sort : "updated");
   const retainedQuery = useRetainedPluginData(runtime);
-  const installed = runtime ? installedPlugins(runtime) : [];
-  const retained = runtime ? uninstalledPluginData(runtime, retainedQuery.data) : [];
+  const { installed, stateFor, restartCount } = usePluginInventory(runtime);
+  const retained = runtime ? uninstalledPluginData(runtime, retainedQuery.data, installed) : [];
   const [retainedOpen, setRetainedOpen] = useState(false);
   const [retainedHighlighted, setRetainedHighlighted] = useState(false);
   const retainedRef = useRef<HTMLElement | null>(null);
@@ -145,8 +142,10 @@ export function PluginsView() {
 
   const updates = (catalog.data?.items ?? []).flatMap(entry => {
     const plugin = installed.find(item => item.info.id === entry.pluginId);
-    const state = installState(entry, plugin, plugin?.update);
-    return plugin && (state.kind === "update" || state.kind === "staged") ? [entry] : [];
+    const state = stateFor(entry);
+    return plugin && (state.kind === "update" || state.kind === "staged")
+      ? [{ entry, plugin, state }]
+      : [];
   });
   const openDetail = (pluginId: string) => navigator.push("plugin-detail", { pluginId });
   const run = (action: () => Promise<unknown>) => {
@@ -288,7 +287,7 @@ export function PluginsView() {
 
         <FadeScroll className="mb-4 min-h-0 flex-1 pt-4 pr-[26px] pb-2 pl-8">
           <div className="mb-4 flex flex-col gap-2 empty:hidden">
-            <RestartBar count={pendingCount(runtime)} />
+            <RestartBar count={restartCount} />
             {tab === "discover" && catalog.data && catalog.error && (
               <p role="alert" className="text-tau-meta text-danger">
                 {t("center.stale")}
@@ -305,6 +304,7 @@ export function PluginsView() {
             <p className="text-tau-body text-ink-2">{startupError ? "" : t("center.preparing")}</p>
           ) : tab === "discover" ? (
             <Discover
+              stateFor={stateFor}
               runtime={runtime}
               installed={installed}
               query={query}
@@ -331,8 +331,7 @@ export function PluginsView() {
             />
           ) : (
             <Updates
-              installed={installed}
-              entries={updates.filter(entry => matchesQuery(pluginSearchTerms(entry), query))}
+              entries={updates.filter(({ entry }) => matchesQuery(pluginSearchTerms(entry), query))}
               catalogError={catalog.error}
               onOpen={openDetail}
             />
@@ -389,6 +388,7 @@ function CategoryMenu({
 }
 
 function Discover({
+  stateFor,
   runtime,
   installed,
   query,
@@ -401,6 +401,7 @@ function Discover({
   installed: InstalledPlugin[];
   query: string;
   category: PluginCategory | null;
+  stateFor: (entry: PluginCatalogEntry) => InstallState;
   catalog: ReturnType<typeof usePluginCatalog>;
   onOpen: (id: string) => void;
   onClearCategory: () => void;
@@ -459,6 +460,7 @@ function Discover({
     <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-3.5">
       {entries.map(entry => (
         <CatalogCard
+          state={stateFor(entry)}
           key={entry.pluginId}
           entry={entry}
           runtime={runtime}
@@ -471,19 +473,20 @@ function Discover({
 }
 
 function CatalogCard({
+  state,
   entry,
   runtime,
   installed,
   onOpen,
 }: {
   entry: PluginCatalogEntry;
+  state: InstallState;
   runtime: DesktopPluginRuntime;
   installed?: InstalledPlugin;
   onOpen: () => void;
 }) {
   const { locale } = usePluginI18n();
   const display = resolvePluginMetadata(entry, locale);
-  const pending = runtime.local?.updates.find(item => item.id === entry.pluginId);
   return (
     <article
       tabIndex={0}
@@ -523,11 +526,7 @@ function CatalogCard({
           </span>
         )}
         <span className="ml-auto" onClick={event => event.stopPropagation()}>
-          <InstallButton
-            name={display.name}
-            state={installState(entry, installed, pending)}
-            onCancel={undefined}
-          />
+          <InstallButton name={display.name} state={state} />
         </span>
       </div>
     </article>
@@ -758,7 +757,7 @@ export function PluginMenu({
   onUninstall: () => void;
 }) {
   usePluginI18n();
-  const local = runtime.local?.owns(plugin.info.id);
+  const local = plugin.updating || runtime.local?.owns(plugin.info.id);
   const update = plugin.update;
   return (
     <MoreButton label={t("center.morePlugin", { name: plugin.info.name })}>
@@ -770,7 +769,7 @@ export function PluginMenu({
       )}
       {update?.previousVersion && (
         <Menu.Item
-          disabled={update.pending || update.blocked}
+          disabled={control.busy || update.pending || update.blocked}
           onSelect={() => void control.restorePrevious()}
         >
           {t("center.restore")}
@@ -780,7 +779,7 @@ export function PluginMenu({
       {local && (
         <>
           <Menu.Separator />
-          <Menu.Item danger onSelect={onUninstall}>
+          <Menu.Item danger disabled={control.busy} onSelect={onUninstall}>
             {t("center.uninstall")}
           </Menu.Item>
         </>
@@ -790,21 +789,19 @@ export function PluginMenu({
 }
 
 function Updates({
-  installed,
   entries,
   catalogError,
   onOpen,
 }: {
-  installed: InstalledPlugin[];
-  entries: PluginCatalogEntry[];
+  entries: { entry: PluginCatalogEntry; plugin: InstalledPlugin; state: InstallState }[];
   catalogError: string;
   onOpen: (id: string) => void;
 }) {
   const { locale } = usePluginI18n();
-  const install = useInstallRelease(useDesktopPlugins());
-  const installing = useInstallingReleases();
-  // 已下载待重启的条目与正在下载的版本不再重复发起
-  const pending = availableUpdates(entries, installed).filter(id => !installing.includes(id));
+  const { install } = useInstallRelease(useDesktopPlugins());
+  const pending = entries.flatMap(({ state }) =>
+    state.kind === "update" && !state.pending ? [state] : []
+  );
   if (!entries.length)
     return (
       <Empty
@@ -824,16 +821,14 @@ function Updates({
             variant="soft"
             size="sm"
             icon={ArrowUpCircle}
-            onClick={() => pending.forEach(releaseId => install.mutate(releaseId))}
+            onClick={() => pending.forEach(install)}
           >
             {pluginCount("center.updateAllCount", pending.length)}
           </Button>
         )
       }
     >
-      {entries.map(entry => {
-        const plugin = installed.find(item => item.info.id === entry.pluginId);
-        if (!plugin) return null;
+      {entries.map(({ entry, plugin, state }) => {
         const displayName = resolvePluginMetadata(entry, locale).name;
         return (
           <div
@@ -845,14 +840,12 @@ function Updates({
             <div className="min-w-0 flex-1">
               <b className="text-[13.5px] font-medium">{displayName}</b>
               <span className="text-tau-sm text-ink-3 ml-2 tabular-nums">
-                {plugin.info.version} → {entry.compatible?.version}
+                {plugin.info.version} →{" "}
+                {"version" in state ? state.version : entry.compatible?.version}
               </span>
             </div>
             <span onClick={event => event.stopPropagation()}>
-              <InstallButton
-                name={displayName}
-                state={installState(entry, plugin, plugin.update)}
-              />
+              <InstallButton name={displayName} state={state} />
             </span>
           </div>
         );

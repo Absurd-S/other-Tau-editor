@@ -6,8 +6,8 @@ import { usePluginI18n, pluginCount, pluginNumber } from "../i18n";
 
 import { useDesktopPlugins } from "@/app/plugins/context";
 import { usePluginPermissionUi } from "@/app/plugins/permissions";
-import { availableUpdates, installedPlugins } from "../model";
-import { usePluginCatalog } from "../queries";
+import { availableUpdates } from "../model";
+import { usePluginCatalog, usePluginInventory } from "../queries";
 
 const PILL =
   "min-w-[18px] shrink-0 rounded-full px-[5px] text-center text-[11px] font-[600] tabular-nums leading-[18px]";
@@ -16,8 +16,9 @@ const PILL =
 function useUpdateCount() {
   const runtime = useDesktopPlugins();
   const catalog = usePluginCatalog("", "updated");
+  const { installed } = usePluginInventory(runtime);
   if (!runtime || !catalog.data) return 0;
-  return availableUpdates(catalog.data.items, installedPlugins(runtime)).length;
+  return availableUpdates(catalog.data.items, installed).length;
 }
 
 export function PluginNavBadge({ collapsed }: { collapsed: boolean }) {

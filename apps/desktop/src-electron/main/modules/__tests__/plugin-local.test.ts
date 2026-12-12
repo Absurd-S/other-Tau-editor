@@ -292,10 +292,11 @@ it.each([false, true])("中心版本安装即启用，更新保留意图，内�
       manifest: JSON.parse(archive.readAsText(`${id}/manifest.json`)),
       apiOrigin: "https://plugins-api.taunote.app",
     };
-    mock.download.mockResolvedValueOnce({ bytes: archive.toBuffer(), source });
-    return source;
+    const downloaded = Promise.resolve({ bytes: archive.toBuffer(), source });
+    mock.download.mockReturnValueOnce(downloaded);
+    return { source, downloaded };
   };
-  const source = download("1.0.0");
+  const { source } = download("1.0.0");
   expect(await invoke("plugin-local:stage-release", "r1")).toEqual({ id, version: "1.0.0" });
   expect(mock.download).toHaveBeenCalledWith("r1", "0.59.0");
   const listed = (await invoke("plugin-local:scan")) as LocalPluginScan;
@@ -321,9 +322,12 @@ it.each([false, true])("中心版本安装即启用，更新保留意图，内�
   });
   mock.handlers.clear();
   await (await import("../plugin-local")).default.init();
-  const updatedSource = download("1.1.0");
-  await invoke("plugin-local:stage-release", "r2");
-  expect(await invoke("plugin-local:scan", {})).toMatchObject({
+  const { source: updatedSource, downloaded } = download("1.1.0");
+  const installing = invoke("plugin-local:stage-release", "r2");
+  // 另一窗口在下载完成后重扫，只能读到完整的切换结果或真正需要重启的版本。
+  await downloaded;
+  const [, snapshot] = await Promise.all([installing, invoke("plugin-local:scan")]);
+  expect(snapshot).toMatchObject({
     entries: [
       {
         id,

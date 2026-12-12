@@ -3,6 +3,7 @@ import { act, StrictMode, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { initThemeRuntime } from "@tau/themes/react";
+import { on } from "@/electron";
 import { DesktopPluginProvider } from "@/app/plugins/PluginProvider";
 import { useDesktopPlugins } from "@/app/plugins/context";
 import type { DesktopPluginRuntime } from "@/app/plugins/runtime";
@@ -149,6 +150,25 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
+it("安装通知跳过主动刷新的实例，新实例仍能接收旧实例发起的安装", async () => {
+  const initiator = getRuntime().local?.instanceId;
+  const notify = () => {
+    const listener = vi
+      .mocked(on)
+      .mock.calls.findLast(([channel]) => channel === "plugin-local:state-changed")?.[1];
+    if (!listener) throw new Error("未订阅插件安装通知");
+    listener({}, initiator);
+  };
+  vi.mocked(scanLocalPlugins).mockResolvedValue({ directory: "/next", entries: [] });
+  const directory = getRuntime().local?.directory;
+  await act(async () => notify());
+  expect(getRuntime().local?.directory).toBe(directory);
+  await remount();
+  vi.mocked(scanLocalPlugins).mockResolvedValue({ directory: "/after-install", entries: [] });
+  await act(async () => notify());
+  expect(getRuntime().local?.directory).toBe("/after-install");
+});
+
 it.each([false, true])("DEV=%s时不自动装配任何插件，正式入口只从中心安装", async dev => {
   vi.stubEnv("DEV", dev);
   await remount();
@@ -284,6 +304,9 @@ it("正式 Provider 启动发现本地包，管理启用后重建恢复，刷新
   expect(getRuntime().host.getState("test.local")).toBe("disabled");
   expect(getRuntime().host.listCommands()).toEqual([]);
   await setEnabled(true, "本地插件");
+  await act(async () => {
+    await vi.waitFor(() => expect(getRuntime().host.getState("test.local")).toBe("active"));
+  });
   expect(await getRuntime().host.executeCommand("test.local:run")).toBe(42);
   await remount();
   await act(async () => {

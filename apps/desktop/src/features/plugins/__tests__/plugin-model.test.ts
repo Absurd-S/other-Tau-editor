@@ -36,6 +36,7 @@ const installed = (source: InstalledPlugin["source"], current = "1.0.0"): Instal
 it("安装按钮按兼容版本、来源与暂存状态切换", () => {
   expect(installState(entry(version("1.1.0")), undefined, undefined)).toEqual({
     kind: "available",
+    pluginId: "test.center",
     releaseId: "r-1.1.0",
     version: "1.1.0",
   });

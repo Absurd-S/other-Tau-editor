@@ -284,21 +284,22 @@ export default {
     installAgentRuntimePackageIpc(directory());
     if (!app.isPackaged)
       ipcMain.handle("plugin-local:portable-development", () => portableDevelopmentArtifacts());
-    const broadcast = (channel: string) => {
+    const broadcast = (channel: string, ...args: unknown[]) => {
       for (const window of BrowserWindow.getAllWindows()) {
         try {
           if (window.isDestroyed() || window.webContents.isDestroyed()) continue;
-          window.webContents.send(channel);
+          window.webContents.send(channel, ...args);
         } catch (error) {
           log.warn(`插件状态通知失败：${channel}`, error);
         }
       }
     };
-    const stateChanged = () => broadcast("plugin-local:state-changed");
+    const stateChanged = (initiator?: string) => broadcast("plugin-local:state-changed", initiator);
     /** 首次安装：插件中心来源直接启用，本地 ZIP 默认停用；更新保留原启用意图。 */
     const applyInstalled = async (
       installed: { id: string; version: string },
-      enableOnInstall = false
+      enableOnInstall = false,
+      initiator?: string
     ) => {
       let fresh = false;
       const applied = await pluginPublishSessions.protect(installed.id, () =>
@@ -328,7 +329,7 @@ export default {
         await protectPluginTasks(installed.id, () => preferences.set(installed.id, true));
         void activatePluginBackends().catch(() => undefined);
       }
-      stateChanged();
+      stateChanged(initiator);
       return installed;
     };
     const imagesChanged = () => broadcast("plugin-images:changed");
@@ -541,7 +542,14 @@ export default {
       if (!preferences.enabled(id, false)) throw new Error("插件未启用");
       return artifact;
     });
-    ipcMain.handle("plugin-local:scan", async () => {
+    // 下载仍可并行，扫描不能在暂存和应用之间读取半次安装的结果。
+    let installation: Promise<unknown> = Promise.resolve();
+    const withStablePackages = <T>(action: () => Promise<T>) => {
+      const next = installation.catch(() => undefined).then(action);
+      installation = next;
+      return next;
+    };
+    const scan = async () => {
       const maintenance = await updates.list();
       const result = await discoverPlugins(directory(), app.getVersion());
       const sources = await updates.sources(result.entries.map(entry => entry.id));
@@ -577,7 +585,8 @@ export default {
             : sourced;
         }),
       };
-    });
+    };
+    ipcMain.handle("plugin-local:scan", () => withStablePackages(scan));
     ipcMain.handle("plugin-local:stage-zip", async event => {
       if (app.isPackaged) throw new Error("请从插件中心安装插件");
       const window = BrowserWindow.fromWebContents(event.sender);
@@ -588,7 +597,9 @@ export default {
         filters: [{ name: "插件 ZIP", extensions: ["zip"] }],
       });
       if (selected.canceled || !selected.filePaths[0]) return null;
-      return applyInstalled(await updates.stageZip(selected.filePaths[0]));
+      return withStablePackages(async () =>
+        applyInstalled(await updates.stageZip(selected.filePaths[0]))
+      );
     });
     ipcMain.handle(
       "plugin-local:sync-begin",
@@ -679,9 +690,11 @@ export default {
     ipcMain.handle("plugin-local:versions", (_event, pluginId: string) =>
       fetchPluginVersions(app.getVersion(), pluginId)
     );
-    ipcMain.handle("plugin-local:stage-release", async (_event, id: string) => {
+    ipcMain.handle("plugin-local:stage-release", async (_event, id: string, initiator?: string) => {
       const { bytes, source } = await downloadPluginRelease(id, app.getVersion());
-      return applyInstalled(await updates.stageRelease(bytes, source), true);
+      return withStablePackages(async () =>
+        applyInstalled(await updates.stageRelease(bytes, source), true, initiator)
+      );
     });
     // 走正常退出流程，窗口的关闭守卫仍生效；用户取消退出时重启在下次退出后执行。
     ipcMain.handle("plugin-local:relaunch", async () => {
@@ -709,7 +722,9 @@ export default {
       stateChanged();
     });
     ipcMain.handle("plugin-local:restore", async (_event, id: string) =>
-      applyInstalled(await protectPluginTasks(id, () => updates.restore(id)))
+      withStablePackages(async () =>
+        applyInstalled(await protectPluginTasks(id, () => updates.restore(id)))
+      )
     );
     ipcMain.handle("plugin-local:cancel-update", (_event, id: string) => updates.cancel(id));
     ipcMain.handle("plugin-local:open-directory", async () => {

@@ -17,7 +17,15 @@ import {
   deletePluginComment,
 } from "@/commands/plugin-local";
 import type { DesktopPluginRuntime } from "@/app/plugins/runtime";
-import type { PluginCatalogSort } from "@/types/plugin-center";
+import {
+  installedPlugins,
+  installState,
+  pendingCount,
+  type InstalledPlugin,
+  type InstallState,
+  type InstallTarget,
+} from "./model";
+import type { PluginCatalogEntry, PluginCatalogSort } from "@/types/plugin-center";
 
 export function usePluginCommunity(pluginId: string) {
   const client = useQueryClient();
@@ -132,46 +140,95 @@ export function usePurgeRetainedPluginData(runtime: DesktopPluginRuntime | null)
 
 const INSTALL_RELEASE_KEY = ["plugins", "install-release"] as const;
 
-/**
- * 下载并安装后刷新本地登记；需要更新内容快照的包保留为待生效。
- * 不同版本可并行下载，主进程串行落盘；进度与失败经 mutationKey 共享，单个按钮与「全部更新」看到同一状态。
- */
+interface ReleaseInstall {
+  target: InstallTarget;
+  previous?: InstalledPlugin;
+  index: number;
+  instanceId: string;
+}
+
 export function useInstallRelease(runtime: DesktopPluginRuntime | null) {
   const client = useQueryClient();
-  return useMutation({
+  const { mutate, isPending, variables } = useMutation({
     mutationKey: INSTALL_RELEASE_KEY,
-    mutationFn: async (releaseId: string) => {
-      const staged = await stagePluginRelease(releaseId);
+    mutationFn: async ({ target, instanceId }: ReleaseInstall) => {
+      await stagePluginRelease(target.releaseId, instanceId);
       await runtime?.local?.refresh();
-      return staged;
     },
     onSettled: () => {
       void client.invalidateQueries({ queryKey: ["plugins", "catalog"] });
       void client.invalidateQueries({ queryKey: ["plugins", "retained-data"] });
     },
   });
-}
-
-/** 某个发布版本最近一次安装的状态；无论由哪个入口发起。 */
-export function useReleaseInstallState(releaseId: string | undefined) {
-  const states = useMutationState({
-    filters: {
-      mutationKey: INSTALL_RELEASE_KEY,
-      predicate: mutation => !!releaseId && mutation.state.variables === releaseId,
-    },
-    select: mutation => mutation.state,
-  });
-  const latest = states.at(-1);
-  return {
-    pending: latest?.status === "pending",
-    error: latest?.status === "error" ? latest.error : null,
+  const install = ({ kind, pluginId, releaseId, version }: InstallTarget) => {
+    if (
+      !runtime?.local ||
+      client.isMutating({
+        mutationKey: INSTALL_RELEASE_KEY,
+        predicate: mutation =>
+          (mutation.state.variables as ReleaseInstall).target.pluginId === pluginId,
+      })
+    )
+      return;
+    const installed = installedPlugins(runtime);
+    const index = installed.findIndex(item => item.info.id === pluginId);
+    mutate({
+      target: { kind, pluginId, releaseId, version },
+      previous: installed[index],
+      index,
+      instanceId: runtime.local.instanceId,
+    });
   };
+  return { install, pendingId: isPending ? variables.target.pluginId : undefined };
 }
 
-/** 正在下载安装的发布版本。 */
-export function useInstallingReleases() {
-  return useMutationState({
-    filters: { mutationKey: INSTALL_RELEASE_KEY, status: "pending" },
-    select: mutation => mutation.state.variables as string,
+/** 暂存、注销和重新登记都会触发通知。安装结束前仅保留该插件操作前的展示状态。 */
+export function usePluginInventory(runtime: DesktopPluginRuntime | null) {
+  const operations = useMutationState({
+    filters: { mutationKey: INSTALL_RELEASE_KEY },
+    select: ({ state }) => ({
+      install: state.variables as ReleaseInstall | undefined,
+      status: state.status,
+      error: state.error,
+    }),
   });
+  const latest = new Map<string, (typeof operations)[number]>();
+  for (const operation of operations) {
+    const { install } = operation;
+    if (install && install.instanceId === runtime?.local?.instanceId)
+      latest.set(install.target.pluginId, operation);
+  }
+  const installing = new Set<string>();
+  const snapshots: ReleaseInstall[] = [];
+  for (const [id, operation] of latest) {
+    if (operation.status !== "pending" || !operation.install) continue;
+    installing.add(id);
+    snapshots.push(operation.install);
+  }
+  const installed = runtime
+    ? installedPlugins(runtime).filter(item => !installing.has(item.info.id))
+    : [];
+  for (const { previous, index } of snapshots.sort((a, b) => a.index - b.index)) {
+    if (previous) installed.splice(index, 0, { ...previous, updating: true });
+  }
+  const stateFor = (entry: PluginCatalogEntry): InstallState => {
+    const id = entry.pluginId;
+    const operation = latest.get(id);
+    if (operation?.status === "pending" && operation.install)
+      return { ...operation.install.target, pending: true };
+    const plugin = installed.find(item => item.info.id === id);
+    const state = installState(
+      entry,
+      plugin,
+      plugin?.update ?? runtime?.local?.updates.find(item => item.id === id)
+    );
+    if (
+      operation?.error &&
+      "releaseId" in state &&
+      operation.install?.target.releaseId === state.releaseId
+    )
+      return { ...state, error: operation.error };
+    return state;
+  };
+  return { installed, stateFor, restartCount: pendingCount(runtime, installing) };
 }

@@ -23,7 +23,7 @@ import {
   type InstallState,
   type PluginSourceKind,
 } from "../model";
-import { pluginReleaseQuery, useInstallRelease, useReleaseInstallState } from "../queries";
+import { pluginReleaseQuery, useInstallRelease } from "../queries";
 const t = pluginTranslator.t;
 
 const CHIP = "text-tau-sm inline-flex h-5 items-center gap-1 whitespace-nowrap rounded-full px-2";
@@ -66,8 +66,7 @@ export function InstallButton({
 }) {
   usePluginI18n();
   const runtime = useDesktopPlugins();
-  const install = useInstallRelease(runtime);
-  const progress = useReleaseInstallState("releaseId" in state ? state.releaseId : undefined);
+  const { install, pendingId } = useInstallRelease(runtime);
   const client = useQueryClient();
   const [confirm, setConfirm] = useState<InstallConfirm>({ kind: "plain" });
   const [confirming, setConfirming] = useState(false);
@@ -116,7 +115,7 @@ export function InstallButton({
       </button>
     );
   const update = state.kind === "update";
-  const start = () => install.mutate(state.releaseId);
+  const start = () => install(state);
   const request = async () => {
     setChecking(true);
     // 读不到发布记录时无法确认是否含后台，按普通提示处理，安装本身会在主进程再校验。
@@ -133,8 +132,11 @@ export function InstallButton({
         variant={update ? "soft" : "secondary"}
         size="sm"
         icon={update ? ArrowUpCircle : Download}
-        loading={progress.pending || checking}
-        loadingText={checking ? t("install.reading") : t("install.downloading")}
+        loading={state.pending || pendingId === state.pluginId || checking}
+        disabled={confirming}
+        loadingText={
+          checking ? t("install.reading") : t(update ? "install.updating" : "install.installing")
+        }
         aria-label={
           update
             ? t("install.updatePlugin", { name, version: state.version })
@@ -148,9 +150,9 @@ export function InstallButton({
       >
         {update ? t("install.updateVersion", { version: state.version }) : t("common.install")}
       </Button>
-      {progress.error && (
+      {state.error && (
         <span role="alert" className="text-tau-sm text-danger max-w-[220px] text-right">
-          {progress.error instanceof Error ? progress.error.message : t("common.installFailed")}
+          {state.error instanceof Error ? state.error.message : t("common.installFailed")}
         </span>
       )}
       <ConfirmDialog
