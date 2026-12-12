@@ -148,12 +148,12 @@ export function WaveformStrip({
           type="button"
           aria-label={playing ? t("player.pause") : t("player.play")}
           onClick={() => (audio?.paused ? void audio.play() : audio?.pause())}
-          className="bg-accent text-ink-inv mx-1 grid size-8 shrink-0 cursor-pointer place-items-center rounded-full"
+          className="bg-accent text-ink-inverse hover:bg-accent-hover mx-1 grid size-8 shrink-0 cursor-pointer place-items-center rounded-full transition-colors"
         >
           {playing ? (
             <Pause className="size-4" strokeWidth={2} />
           ) : (
-            <Play className="size-4" strokeWidth={2} />
+            <Play className="size-4 translate-x-px" strokeWidth={2} />
           )}
         </button>
         <IconButton aria-label={t("player.forward")} onClick={() => seek(time + SKIP_SECONDS)}>
