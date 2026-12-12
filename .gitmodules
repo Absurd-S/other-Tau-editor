@@ -118,3 +118,6 @@
 [submodule "plugins/tau-plugin-openlist"]
 	path = plugins/tau-plugin-openlist
 	url = https://github.com/LastKnightCoder/tau-plugin-openlist.git
+[submodule "plugins/tau-plugin-sync-server"]
+	path = plugins/tau-plugin-sync-server
+	url = https://github.com/LastKnightCoder/tau-plugin-sync-server.git

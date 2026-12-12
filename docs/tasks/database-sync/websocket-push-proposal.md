@@ -6,7 +6,7 @@
 
 用户已授权完成 Phase A（SDK `listChanges/watch`、桌面／移动桥接、统一调度、Rust 本机捕获唤醒）与 Phase B（独立 `plugins/tau-plugin-sync-server` 仓库中的 Go 自部署服务和跨端插件），并分别验证与提交。首版采用同类插件可选能力、signal-only 推送、前台连接、内存游标；关闭自动同步仍允许手动同步。冷启动及游标失效先基线列举；connected 必补拉，断线仅降级不重绑。本机写入对实时提供方有界约 1 秒防抖，保留 1／5／10 分钟兜底、前台冷却与失败退避。
 
-禁止改同步设置页面 UI、硬编码插件 ID、更改 `mainReplicationReleaseReady=false`、触碰 `output/` 真实数据库或泄露 Token／业务内容。Phase B 使用独立 Git 仓库，不写 `.gitmodules`，服务为纯 Go SQLite、独立字节／索引／通知／鉴权接口；验证真实双引擎、WS 重连补偿、竞态、静态编译、脚本运行及可用时的 Docker。
+禁止改同步设置页面 UI、硬编码插件 ID、更改 `mainReplicationReleaseReady=false`、触碰 `output/` 真实数据库或泄露 Token／业务内容。Phase B 使用独立 Git 仓库，服务为纯 Go SQLite、独立字节／索引／通知／鉴权接口；验证真实双引擎、WS 重连补偿、竞态、静态编译、脚本运行及可用时的 Docker。
 
 当前环境没有任务列表工具，沿用任务文档维护最小任务列表，始终只将一项标为进行中。
 
@@ -24,7 +24,7 @@
 
 协议归零沿用 `b52541bc2`，分钟调度及本机配置端口沿用独立工作树已保存的共同提交 `ce8d06954`。本轮只在此基础上增加实时能力、桥接和原生唤醒，不修改另一位 Agent 的 `tau-auto-sync-engine` 工作树，不重复开展其冻结原库压测，不退役数据库同步总任务目录。
 
-权威现状已替换更新至 [数据库增量复制](/docs/architecture/database-replication.md)；包级可选契约见 [SDK 说明](/packages/plugins/README.md)。自部署服务和插件保存在独立 Git 仓库 `plugins/tau-plugin-sync-server`，不加入 `.gitmodules`、不改动既有同步插件仓库。该服务的 HTTP／WS 协议与部署步骤分别维护在其 `docs/protocol-v1.md` 和 `README.md`。
+权威现状已替换更新至 [数据库增量复制](/docs/architecture/database-replication.md)；包级可选契约见 [SDK 说明](/packages/plugins/README.md)。自部署服务和跨端插件由公开仓库 [tau-plugin-sync-server](https://github.com/LastKnightCoder/tau-plugin-sync-server) 维护，主仓通过 Git 子模块 `plugins/tau-plugin-sync-server` 固定版本。该服务的 HTTP／WS 协议与部署步骤分别维护在其 `docs/protocol-v1.md` 和 `README.md`。
 
 ## 机器验收（2026-12-11）
 

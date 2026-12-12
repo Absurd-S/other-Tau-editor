@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -44,21 +45,42 @@ const results = [];
 let reportWrite = Promise.resolve();
 await mkdir(path.dirname(reportPath), { recursive: true });
 
+const candidates = [
+  { name: "plugins", version: sdkVersion, archive: sdk },
+  { name: "ui", version: uiVersion, archive: ui },
+];
+
+async function prepareCandidate(author) {
+  const manifest = path.join(author, "package.json");
+  const pkg = JSON.parse(await readFile(manifest, "utf8"));
+  await mkdir(path.join(author, ".sdk"), { recursive: true });
+  for (const { name, archive } of candidates) {
+    const key = `@tau/${name}`;
+    const group = pkg.dependencies?.[key] !== undefined ? pkg.dependencies : pkg.devDependencies;
+    const current = group?.[key];
+    if (name === "ui" && current === undefined) continue;
+    if (!current?.startsWith("file:.sdk/") && !current?.startsWith(`npm:@xiongtao.xt/tau-${name}@`))
+      throw new Error(`${key} 依赖来源不符合预期`);
+    const bytes = await readFile(archive);
+    const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+    const target = `.sdk/${name}-${hash}.tgz`;
+    await writeFile(path.join(author, target), bytes);
+    group[key] = `file:${target}`;
+  }
+  await writeFile(manifest, JSON.stringify(pkg, null, 2) + "\n");
+}
+
 async function recordCandidateLock(source, author) {
   const original = JSON.parse(await readFile(path.join(root, source, "package.json"), "utf8"));
   const local = JSON.parse(await readFile(path.join(author, "package.json"), "utf8"));
   let lock = await readFile(path.join(author, "pnpm-lock.yaml"), "utf8");
-  for (const [name, version] of [
-    ["plugins", sdkVersion],
-    ["ui", uiVersion],
-  ]) {
+  for (const { name, version } of candidates) {
     const key = `@tau/${name}`;
     const dependency = local.dependencies?.[key] ?? local.devDependencies?.[key];
+    const declared = original.dependencies?.[key] ?? original.devDependencies?.[key];
+    if (name === "ui" && declared === undefined && dependency === undefined) continue;
     const expected = `npm:@xiongtao.xt/tau-${name}@${version}`;
-    if (
-      !dependency?.startsWith("file:.sdk/") ||
-      (original.dependencies?.[key] ?? original.devDependencies?.[key]) !== expected
-    )
+    if (!dependency?.startsWith("file:.sdk/") || declared !== expected)
       throw new Error("候选依赖与待写入的公开声明不一致");
     lock = lock
       .replaceAll(`@xiongtao.xt/tau-${name}@${dependency}`, `@xiongtao.xt/tau-${name}@${version}`)
@@ -112,16 +134,7 @@ async function verify(source) {
       if (dependency !== `npm:@xiongtao.xt/tau-plugins@${sdkVersion}`)
         throw new Error("正式验证要求固定 npm SDK 依赖");
     } else {
-      await cp(
-        path.join(root, "plugins/tau-plugin-template/use-local-sdk.mjs"),
-        path.join(author, "use-local-sdk.mjs")
-      );
-      await run(
-        author,
-        process.execPath,
-        ["use-local-sdk.mjs", sdk, ui],
-        path.join(logs, "sdk.log")
-      );
+      await prepareCandidate(author);
       await run(
         author,
         "pnpm",
