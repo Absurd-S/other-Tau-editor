@@ -33,7 +33,8 @@ function adler32(bytes: Uint8Array, initial = 1): number {
 export function encodeStoredPayload(
   bytes: Uint8Array,
   logicalByteLength: number,
-  dictionary?: Uint8Array
+  dictionary?: Uint8Array,
+  level: 0 | 6 = 6
 ): Buffer {
   if (
     !bytes.length ||
@@ -43,7 +44,7 @@ export function encodeStoredPayload(
     logicalByteLength > 0xffffffff
   )
     throw damagedReplicaStorage();
-  const compressed = zlibSync(bytes, { level: 6, ...(dictionary ? { dictionary } : {}) });
+  const compressed = zlibSync(bytes, { level, ...(dictionary ? { dictionary } : {}) });
   const header = encoding.createEncoder();
   encoding.writeUint8Array(header, prefix);
   encoding.writeUint8Array(header, encodeUtf8(String(logicalByteLength) + "|"));

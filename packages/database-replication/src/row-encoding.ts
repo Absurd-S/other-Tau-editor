@@ -73,7 +73,11 @@ function readField(reader: StoredValueReader): FieldValue {
   return { kind: "values", values, ...(references === undefined ? {} : { references }) };
 }
 
-export function encodeStoredRow(row: LogicalRow, dictionary?: Uint8Array): Buffer {
+export function encodeStoredRow(
+  row: LogicalRow,
+  dictionary?: Uint8Array,
+  temporary = false
+): Buffer {
   const canonical = canonicalJson(row);
   const versions: { stamp: Stamp; event: string }[] = [],
     known = new Map<string, number>();
@@ -113,7 +117,8 @@ export function encodeStoredRow(row: LogicalRow, dictionary?: Uint8Array): Buffe
   return encodeStoredPayload(
     encoding.toUint8Array(encoder),
     encodeUtf8(canonical).length,
-    dictionary
+    dictionary,
+    temporary ? 0 : 6
   );
 }
 

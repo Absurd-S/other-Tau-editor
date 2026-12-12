@@ -225,7 +225,12 @@ export class ReplicaRows {
         if (canonicalJson(this.decodeRaw(known)) !== canonicalJson(row))
           throw new Error("重复的检查点行内容不同，保留已接纳数据");
       } else {
-        this.records.write(row.ref, "baseline", this.encode(row, "baseline"), ordinal++);
+        // 不可变行装入后将转成物理见证，接纳期间仍保留可校验、可续传的完整原文。
+        const temporary = replicaRowWitnesses(this.db)?.tables.includes(row.ref.table);
+        const bytes = temporary
+          ? encodeStoredRow(row, undefined, true)
+          : this.encode(row, "baseline");
+        this.records.write(row.ref, "baseline", bytes, ordinal++);
         count++;
       }
     }
