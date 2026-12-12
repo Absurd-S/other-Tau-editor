@@ -33,6 +33,7 @@
   "nav.archived": "已封存",
   "nav.restoreHint": "已封存專案 · 按一下還原",
   "group.updated": "專案已更新",
+  "group.ungrouped": "未分組",
   "group.empty": "尚無進行中的專案",
   "group.emptyHint": "待辦屬於專案，先建立一個，例如「工作」或「生活」",
   "group.deleteDescription": "專案中的待辦、子待辦、打卡記錄及筆記連結將一併刪除。",

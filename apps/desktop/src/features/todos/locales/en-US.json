@@ -33,6 +33,7 @@
   "nav.archived": "Archived",
   "nav.restoreHint": "Archived projects · Click to restore",
   "group.updated": "Project updated",
+  "group.ungrouped": "Ungrouped",
   "group.empty": "No active projects",
   "group.emptyHint": "Tasks belong to projects. Create one, such as Work or Life.",
   "group.deleteDescription": "Tasks, subtasks, check-in records and note links in this project will be deleted.",

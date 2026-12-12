@@ -26,6 +26,13 @@ const mocks = vi.hoisted(() => ({
   ensureDatabaseReady: vi.fn(),
   snapshot: undefined as TodoSnapshot | undefined,
 }));
+vi.mock("@/electron", async importOriginal => ({
+  ...(await importOriginal<typeof import("@/electron")>()),
+  invoke: async (channel: string) => {
+    if (channel === "quick-todo:resize" || channel === "quick-todo:hide") return;
+    throw new Error(`未配置的 Electron 调用：${channel}`);
+  },
+}));
 vi.mock("@/app/databaseReady", () => ({ ensureDatabaseReady: mocks.ensureDatabaseReady }));
 vi.mock("@/app/useThemeRuntime", () => ({ useThemeRuntime: () => undefined }));
 vi.mock("@/page/PageProvider", () => ({
