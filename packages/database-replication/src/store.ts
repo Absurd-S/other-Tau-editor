@@ -62,6 +62,7 @@ import { ReplicaCascades } from "./cascade-install";
 import { quoteIdentifier, readReplicationCatalog } from "./catalog";
 import {
   readReplicaCheckpointPublicationReceipt,
+  takeDownloadedCheckpointReceipt,
   replicaCheckpointReceiptMatchesSource,
   type ReplicaCheckpointPublicationReceipt,
 } from "./checkpoint-transfer";
@@ -795,7 +796,7 @@ export class ReplicaStore {
         throw new Error("检查点接纳进度损坏");
       return received;
     };
-    this.driver.db
+    const fresh = this.driver.db
       .transaction(() => {
         const pending = readReceipt();
         if (pending && (pending.encoding_id !== key || !pending.payload.equals(payload)))
@@ -807,10 +808,12 @@ export class ReplicaStore {
             "INSERT OR IGNORE INTO replica_inbox(encoding_id,payload,status,detail) VALUES(?,?,'received',?)"
           )
           .run(key, payload, canonicalJson({ kind: "bootstrap", received: 0 }));
+        return !pending;
       })
       .immediate();
     let seen = 0;
-    for await (const input of source.pages) {
+    const pages = source.pages;
+    for await (const input of pages) {
       if (!input.length || input.length > 1000) throw new Error("检查点分页行数无效");
       const rows = readLogicalRows(input, originalProfile);
       seen += rows.length;
@@ -841,6 +844,7 @@ export class ReplicaStore {
       this.profile.tables.filter(table => table.identity !== "natural").map(table => table.name)
     );
     const reservations = new Map<string, bigint>();
+    const published = fresh && takeDownloadedCheckpointReceipt({ header, pages, rowCount: seen });
     this.driver.db
       .transaction(() => {
         this.driver.db.pragma("defer_foreign_keys=ON");
@@ -925,7 +929,10 @@ export class ReplicaStore {
         const foreignKeys = this.driver.db.pragma("foreign_key_check") as Record<string, unknown>[];
         if (foreignKeys.length) throw new Error("检查点安装未通过外键核验");
         this.#chunkedBlobs.validate();
-        this.insertState(header, header.rows);
+        this.insertState(
+          published ? { ...header, publicationReceipt: published } : header,
+          header.rows
+        );
         this.driver.db.prepare("DELETE FROM replica_inbox WHERE encoding_id=?").run(key);
       })
       .immediate();
@@ -941,7 +948,7 @@ export class ReplicaStore {
     return state;
   }
   private insertState(
-    checkpoint: ReplicaCheckpoint,
+    checkpoint: ReplicaCheckpoint & { publicationReceipt?: ReplicaCheckpointPublicationReceipt },
     rows: readonly LogicalRow[],
     local?: LocalRows
   ): void {

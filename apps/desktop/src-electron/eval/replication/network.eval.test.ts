@@ -244,7 +244,7 @@ it("原基线重开只补缺片，清单冲突与损坏分页不覆盖原材料�
   const { provider, objects, writes } = memoryObjects(),
     prefix = "checkpoint-resume/";
   const original = source.driver.db.serialize();
-  await publishReplicaCheckpoint(provider, prefix, source.checkpointSource());
+  const published = await publishReplicaCheckpoint(provider, prefix, source.checkpointSource());
   const part = [...objects.keys()].find(name => name.includes("/checkpoint-parts/"));
   if (!part) throw new Error("nonempty checkpoint fixture required");
   const originalPart = objects.get(part),
@@ -252,6 +252,15 @@ it("原基线重开只补缺片，清单冲突与损坏分页不覆盖原材料�
     originalManifest = objects.get(manifestName);
   if (!originalPart || !originalManifest)
     throw new Error("checkpoint fixture missing original bytes");
+  const joined = await peer(await readReplicaCheckpoint(provider, prefix, source.profile));
+  stores.push(joined);
+  expect(joined.checkpointPublicationReceipt()).toEqual(published);
+  const invalidSize = JSON.parse(Buffer.from(originalManifest).toString("utf8"));
+  invalidSize.parts[0].rawBytes++;
+  objects.set(manifestName, Buffer.from(canonicalJson(invalidSize)));
+  const invalid = await readReplicaCheckpoint(provider, prefix, source.profile);
+  await expect(peer(invalid)).rejects.toThrow();
+  objects.set(manifestName, originalManifest);
   objects.delete(part);
   const before = writes.length;
   await publishReplicaCheckpoint(provider, prefix, source.checkpointSource());

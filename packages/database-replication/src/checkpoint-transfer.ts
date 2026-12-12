@@ -415,6 +415,18 @@ export async function publishReplicaCheckpoint(
   };
 }
 
+// 只信任本进程已遍历到末尾的下载流，外部清单不能自带发布回执。
+const downloaded = new WeakMap<
+  ReplicaCheckpointSource["pages"],
+  ReplicaCheckpointPublicationReceipt
+>();
+
+export function takeDownloadedCheckpointReceipt(source: ReplicaCheckpointSource) {
+  const receipt = downloaded.get(source.pages);
+  downloaded.delete(source.pages);
+  return receipt && replicaCheckpointReceiptMatchesSource(receipt, source) ? receipt : undefined;
+}
+
 export async function readReplicaCheckpoint(
   provider: Pick<ReplicaObjectProvider, "get">,
   prefix: string,
@@ -429,66 +441,73 @@ export async function readReplicaCheckpoint(
   if (header.rows.length) throw new Error("检查点清单头无效");
   const parts = value.parts;
   if (value.fieldRoots.length && !fieldLibraryRoot) throw new Error("REPLICA_FIELD_SCOPE_INVALID");
-  return {
-    header,
-    rowCount: value.rowCount,
-    pages: (async function* () {
-      const report = downloadProgress(parts, onProgress);
-      report();
-      const declared = new Set(value.fieldRoots),
-        seen = new Set<string>();
-      for (const part of parts) {
-        const bytes = await provider.get(`${prefix}checkpoint-parts/${part.hash}.bin`);
-        if (!bytes || bytes.length !== part.bytes || hash(bytes) !== part.hash)
-          throw new Error("检查点分页校验失败，已接纳数据保持可恢复");
-        const raw =
-          part.bytes === part.rawBytes
-            ? { bytes, logicalByteLength: bytes.length }
-            : decodeStoredPayload(bytes, () => undefined, part.rawBytes);
-        if (!raw || raw.bytes.length !== part.rawBytes || raw.logicalByteLength !== part.rawBytes)
-          throw new Error("检查点分页展开长度不符，已接纳数据保持可恢复");
-        const input: unknown = JSON.parse(decodeUtf8(raw.bytes));
-        if (!Array.isArray(input) || input.length !== part.rows)
-          throw new Error("检查点分页行数不匹配");
-        report(part);
-        if (!fieldLibraryRoot) {
-          yield readLogicalRows(input, profile);
+  const manifestHash = hash(bytes);
+  const headerHash = hash(encode(value.header));
+  async function* readPages() {
+    const report = downloadProgress(parts, onProgress);
+    report();
+    const declared = new Set(value.fieldRoots),
+      seen = new Set<string>();
+    for (const part of parts) {
+      const bytes = await provider.get(`${prefix}checkpoint-parts/${part.hash}.bin`);
+      if (!bytes || bytes.length !== part.bytes || hash(bytes) !== part.hash)
+        throw new Error("检查点分页校验失败，已接纳数据保持可恢复");
+      const raw =
+        part.bytes === part.rawBytes
+          ? { bytes, logicalByteLength: bytes.length }
+          : decodeStoredPayload(bytes, () => undefined, part.rawBytes);
+      if (!raw || raw.bytes.length !== part.rawBytes || raw.logicalByteLength !== part.rawBytes)
+        throw new Error("检查点分页展开长度不符，已接纳数据保持可恢复");
+      const input: unknown = JSON.parse(decodeUtf8(raw.bytes));
+      if (!Array.isArray(input) || input.length !== part.rows)
+        throw new Error("检查点分页行数不匹配");
+      report(part);
+      if (!fieldLibraryRoot) {
+        yield readLogicalRows(input, profile);
+        continue;
+      }
+      let pending: unknown[] = [];
+      for (const row of input) {
+        const raw = encode(row);
+        if (
+          raw.length > replicaFieldChunkBytes &&
+          deflateReplicaFields(raw, () => undefined) !== raw
+        )
+          throw new Error("REPLICA_FIELD_INVALID: 新基线不能内联大字段");
+        const roots = replicaFieldRoots(raw);
+        for (const root of roots) {
+          if (!declared.has(root)) throw new Error("REPLICA_FIELD_INVALID");
+          seen.add(root);
+        }
+        if (!roots.length) {
+          pending.push(row);
           continue;
         }
-        let pending: unknown[] = [];
-        for (const row of input) {
-          const raw = encode(row);
-          if (
-            raw.length > replicaFieldChunkBytes &&
-            deflateReplicaFields(raw, () => undefined) !== raw
-          )
-            throw new Error("REPLICA_FIELD_INVALID: 新基线不能内联大字段");
-          const roots = replicaFieldRoots(raw);
-          for (const root of roots) {
-            if (!declared.has(root)) throw new Error("REPLICA_FIELD_INVALID");
-            seen.add(root);
-          }
-          if (!roots.length) {
-            pending.push(row);
-            continue;
-          }
-          if (pending.length) {
-            yield readLogicalRows(pending, profile);
-            pending = [];
-          }
-          const restored = await receiveReplicaCheckpointRow(
-            provider,
-            fieldLibraryRoot,
-            raw,
-            checkpointProtocolEpoch(prefix)
-          );
-          yield readLogicalRows([JSON.parse(decodeUtf8(restored))], profile);
+        if (pending.length) {
+          yield readLogicalRows(pending, profile);
+          pending = [];
         }
-        if (pending.length) yield readLogicalRows(pending, profile);
+        const restored = await receiveReplicaCheckpointRow(
+          provider,
+          fieldLibraryRoot,
+          raw,
+          checkpointProtocolEpoch(prefix)
+        );
+        yield readLogicalRows([JSON.parse(decodeUtf8(restored))], profile);
       }
-      if (seen.size !== declared.size) throw new Error("REPLICA_FIELD_INVALID");
-    })(),
-  };
+      if (pending.length) yield readLogicalRows(pending, profile);
+    }
+    if (seen.size !== declared.size) throw new Error("REPLICA_FIELD_INVALID");
+    downloaded.set(pages, {
+      version: 1,
+      prefixHash: hash(encodeUtf8(prefix)),
+      headerHash,
+      rowCount: value.rowCount,
+      manifestHash,
+    });
+  }
+  const pages = readPages();
+  return { header, rowCount: value.rowCount, pages };
 }
 
 function checkpointProtocolEpoch(prefix: string): number {
