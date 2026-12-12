@@ -1,3 +1,7 @@
+import {
+  ReplicaResourceUploadProgress,
+  type ReplicaResourceUpload,
+} from "@tau/database-replication/progress";
 import { createReplicaResourceFactReader } from "@tau/database-replication/resource-facts";
 import {
   REPLICA_RESOURCE_PAGE_LIMIT,
@@ -72,6 +76,7 @@ export async function archiveMobileReplicaResource(
 export class MobileReplicaResources {
   private readonly factSql = createReplicaResourceFactReader(sql => this.endpoint.rows(sql));
   private completed = new Set<string>();
+  private readonly uploadProgress = new ReplicaResourceUploadProgress();
   private readonly recheckUploads = new Set<string>();
   private readonly partialUploads = new Set<string>();
   private uploadInventory = "";
@@ -185,6 +190,7 @@ export class MobileReplicaResources {
     if (await this.objects.refresh(this.check)) {
       this.published.clear();
       this.completed.clear();
+      this.uploadProgress.reset();
       this.failures.clear();
     }
   }
@@ -193,7 +199,7 @@ export class MobileReplicaResources {
     manifest: ChunkManifest,
     requested = false,
     refresh = () => this.refreshObjects(),
-    uploadOnly = false,
+    upload?: ReplicaResourceUpload,
     check = this.check
   ): Promise<boolean> {
     if (!requested && (await this.readSyncState(id)).evicted) return true;
@@ -233,7 +239,10 @@ export class MobileReplicaResources {
       check();
       const part = manifest.chunks[index];
       if (!part) throw new Error("RESOURCE_INVALID: 分片位置缺失");
-      if (typeof ready === "string" && this.published.has(this.objects.name(part.sha256))) continue;
+      if (typeof ready === "string" && this.published.has(this.objects.name(part.sha256))) {
+        upload?.confirmed(part.size);
+        continue;
+      }
       const encoded =
         input && index === 0 && readFirst
           ? input.chunk
@@ -246,9 +255,11 @@ export class MobileReplicaResources {
         if (bytes.length !== part.size || (await chunkHash(bytes)) !== part.sha256)
           throw new Error("RESOURCE_INVALID: 原生分片回执校验失败");
         check();
+        let uploaded = false;
         if (!this.published.has(this.objects.name(part.sha256))) {
           const published = await this.objects.publish(part, bytes, check);
           if (!published.available && !requested) return false;
+          uploaded = published.uploaded;
           if (published.uploaded) {
             this.diagnostics.emit("resource", "upload", {
               bytes: bytes.length,
@@ -258,9 +269,11 @@ export class MobileReplicaResources {
           check();
           if (published.available) this.rememberPublished(published.name);
         }
+        upload?.confirmed(part.size, uploaded);
       } else {
-        if (uploadOnly) {
+        if (upload) {
           if (!this.published.has(this.objects.name(part.sha256))) this.partialUploads.add(id);
+          else upload.confirmed(part.size);
           continue;
         }
         const source = await this.objects.read(part, check);
@@ -284,7 +297,7 @@ export class MobileReplicaResources {
         if (published.available) this.rememberPublished(published.name);
       }
     }
-    if (uploadOnly) return true;
+    if (upload) return true;
     const assembled =
       typeof ready === "string" ? ready : await this.request<unknown>("resolve", id);
     if (assembled !== null && typeof assembled !== "string")
@@ -425,7 +438,7 @@ export class MobileReplicaResources {
     // 原生查询有独立的 SQL 长度预算，缓存和已完成集合只能在分页结果上做交集。
     const blobs = new Set(inventory.blobs);
     const chunks = new Set(inventory.chunks);
-    const candidates = new Set<string>();
+    const candidates = new Map<string, number>();
     let after: bigint | undefined;
     for (;;) {
       const rows = await this.endpoint.rows(`WITH page AS MATERIALIZED (
@@ -435,7 +448,7 @@ export class MobileReplicaResources {
         ), bounded AS (
           SELECT position, SUM(bytes) OVER (ORDER BY position) AS bytes FROM page
         )
-        SELECT b.rowid AS position, b.id, f.blob_id AS local,
+        SELECT b.rowid AS position, b.id, f.blob_id AS local, json_extract(b.manifest,'$.size') AS size,
           CASE WHEN f.blob_id IS NULL THEN json_extract(b.manifest,'$.chunks') END AS chunks
         FROM bounded JOIN resource_blobs b ON b.rowid=bounded.position
         LEFT JOIN resource_local_files f ON f.blob_id=b.id
@@ -451,10 +464,10 @@ export class MobileReplicaResources {
         after = position;
         const id = resourceReferenceId(`tau-resource:${row.id}`);
         if (this.completed.has(id)) continue;
-        if (row.local === id || blobs.has(id)) candidates.add(id);
+        if (row.local === id || blobs.has(id)) candidates.set(id, Number(row.size));
         else if (chunks.size && typeof row.chunks === "string") {
           const parts = JSON.parse(row.chunks) as ChunkManifest["chunks"];
-          if (parts.some(part => chunks.has(part.sha256))) candidates.add(id);
+          if (parts.some(part => chunks.has(part.sha256))) candidates.set(id, Number(row.size));
         }
       }
     }
@@ -471,8 +484,10 @@ export class MobileReplicaResources {
       ? " AND resource_blobs.id NOT IN(SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL)"
       : "";
     const fact = `${await this.factSql("resource_blobs.id")} AND json_type(manifest,'$.chunks')='array'${blacklist}`;
-    if (!(await this.endpoint.rows(`SELECT 1 FROM resource_blobs WHERE ${fact} LIMIT 1`)).length)
+    if (!(await this.endpoint.rows(`SELECT 1 FROM resource_blobs WHERE ${fact} LIMIT 1`)).length) {
+      this.uploadProgress.reset();
       return { examined: 0, pending: 0, failed: [] };
+    }
     const inventory = readReplicaResourceInventory(await this.request("cacheInventory"));
     let refreshed = false;
     const refresh = async () => {
@@ -494,7 +509,7 @@ export class MobileReplicaResources {
     for (const id of this.recheckUploads) this.completed.delete(id);
     this.recheckUploads.clear();
     const candidates = await this.uploadCandidates(fact, inventory);
-    const page = [...candidates].slice(0, limit);
+    const page = [...candidates.keys()].slice(0, limit);
     const rows = page.length
       ? await this.endpoint.rows(
           replicaResourcePageSql(
@@ -506,13 +521,7 @@ export class MobileReplicaResources {
       : [];
     const withinBudget = replicaResourcePageBudget();
     let examined = 0;
-    const report = () =>
-      context?.onProgress?.({
-        stage: "syncing-resources",
-        completed: examined,
-        total: rows.length,
-      });
-    report();
+    const upload = this.uploadProgress.page(candidates, context?.onProgress);
     for (const row of rows) {
       if (!withinBudget(examined)) break;
       const id = resourceReferenceId(`tau-resource:${row.id}`);
@@ -522,20 +531,21 @@ export class MobileReplicaResources {
         const manifest = readResourceMaterial(JSON.parse(row.manifest), bytesHash);
         if (manifest.rootHash !== id || isUnavailableResource(manifest))
           throw new Error("RESOURCE_INVALID");
-        if (await this.transfer(id, manifest, false, refresh, true)) this.completed.add(id);
+        if (await upload(id, part => this.transfer(id, manifest, false, refresh, part)))
+          this.completed.add(id);
         this.failures.delete(id);
       } catch (error) {
         this.check();
         this.diagnostics.changed("resource", "upload", { eventHash: id }, error);
         this.failures.set(id, error instanceof Error ? error.message : String(error));
       }
-      report();
     }
     const outstanding = examined ? await this.uploadCandidates(fact, inventory) : candidates;
     const pending = outstanding.size;
     const failed = [...this.failures]
       .filter(([id]) => outstanding.has(id))
       .map(([id, error]) => ({ id, error }));
+    if (!pending) this.uploadProgress.reset();
     if (examined && !pending && !failed.length) await this.trimCache();
     const allowed = () =>
       this.canIdlePrefetch() &&
@@ -572,7 +582,7 @@ export class MobileReplicaResources {
           if (usedBytes + manifest.size * 2 > Math.floor(this.quotaBytes * 0.85)) break;
           examined++;
           const downloaded = await this.downloads.download(id, () =>
-            this.transfer(id, manifest, false, refresh, false, check)
+            this.transfer(id, manifest, false, refresh, undefined, check)
           );
           usedBytes = readReplicaResourceInventory(await this.request("cacheInventory")).usedBytes;
           if (!downloaded) break;

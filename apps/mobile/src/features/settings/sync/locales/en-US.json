@@ -331,6 +331,7 @@
   "progress.checking-remote": "Checking for remote changes…",
   "progress.downloading-changes": "Downloading remote changes",
   "progress.applying": "Merging changes locally…",
+  "progress.remaining": "About {{time}} left",
   "progress.syncing-resources": "Syncing attachments",
   "progress.reading-manifest": "Reading the remote manifest…",
   "progress.downloading": "Downloading library",

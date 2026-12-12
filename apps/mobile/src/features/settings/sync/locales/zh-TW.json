@@ -324,6 +324,7 @@
   "progress.checking-remote": "正在檢查雲端變化…",
   "progress.downloading-changes": "正在下載雲端變更",
   "progress.applying": "正在合併寫入本機…",
+  "progress.remaining": "預計剩餘 {{time}}",
   "progress.syncing-resources": "正在同步附件",
   "progress.reading-manifest": "正在讀取雲端資料清單…",
   "progress.downloading": "正在下載資料",

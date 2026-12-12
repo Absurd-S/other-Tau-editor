@@ -1,4 +1,5 @@
 // @vitest-environment node
+import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import {
   defaultReplicaSyncConfiguration,
@@ -264,9 +265,9 @@ async function fixture(
     onGet(fn?: typeof onGet) {
       onGet = fn;
     },
-    async importLocal(label = "local") {
+    async importLocal(label = "local", bytes = Buffer.from(`locally created backup: ${label}`)) {
       const path = join(root, `${label}.bin`);
-      writeFileSync(path, Buffer.from(`locally created backup: ${label}`));
+      writeFileSync(path, bytes);
       return new ReplicaResourceFiles(target, cache).importFile(path);
     },
   };
@@ -588,6 +589,76 @@ it("配置缺字段、未知字段与非法下载模式均拒绝，本机存储�
   };
   expect(readReplicaSyncConfiguration(JSON.parse(JSON.stringify(config)))).toEqual(config);
 });
+
+it.each(["desktop", "mobile"] as const)(
+  "%s 附件进度跨页累计，重试已确认的分片不重复计数，排空后新任务单独计算",
+  async backend => {
+    // 每轮只能传完一个附件时，页内计数曾反复显示 0 / 32。
+    const f = await fixture(backend, 1, 100, CHUNK_BYTES * 8);
+    const small = Buffer.from("first"),
+      tail = Buffer.from("last chunk");
+    const large = Buffer.concat([Buffer.alloc(CHUNK_BYTES, 18), tail]);
+    await f.importLocal("small", small);
+    await f.importLocal("large", large);
+    const events: ReplicaSyncProgress[] = [];
+    const page = () =>
+      f.sync(
+        {
+          configuration: defaultReplicaSyncConfiguration,
+          canIdlePrefetch: () => false,
+          onProgress: value => events.push(value),
+        },
+        1
+      );
+    const bytesTotal = small.length + large.length;
+    await page();
+    expect(events.at(-1)).toMatchObject({
+      completed: 1,
+      total: 2,
+      bytesCompleted: small.length,
+      bytesTotal,
+    });
+    events.length = 0;
+    f.onGet(name => {
+      if (name.includes(hash(tail))) throw new Error("interrupted");
+    });
+    expect((await page()).pending).toBe(1);
+    expect(events[0]).toMatchObject({
+      completed: 1,
+      total: 2,
+      bytesCompleted: small.length,
+      bytesTotal,
+    });
+    const partial = {
+      completed: 1,
+      total: 2,
+      bytesCompleted: small.length + CHUNK_BYTES,
+      bytesTotal,
+    };
+    expect(events.at(-1)).toMatchObject(partial);
+    events.length = 0;
+    f.onGet();
+    expect((await page()).pending).toBe(0);
+    expect(events[0]).toMatchObject(partial);
+    expect(events.every(event => (event.bytesCompleted ?? 0) <= bytesTotal)).toBe(true);
+    expect(events.at(-1)).toMatchObject({
+      completed: 2,
+      total: 2,
+      bytesCompleted: bytesTotal,
+      bytesTotal,
+    });
+    events.length = 0;
+    await f.importLocal("next", tail);
+    await page();
+    expect(events[0]).toMatchObject({
+      completed: 0,
+      total: 1,
+      bytesCompleted: 0,
+      bytesTotal: tail.length,
+    });
+  },
+  60000
+);
 
 it.each(["desktop", "mobile"] as const)(
   "%s 部分缓存的大原件不饿死后续上传，新分块落盘后仍重新发布",

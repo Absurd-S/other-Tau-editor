@@ -351,6 +351,7 @@
   "progress.checking-remote": "正在检查云端变化…",
   "progress.downloading-changes": "正在下载云端改动",
   "progress.applying": "正在合并写入本机…",
+  "progress.remaining": "预计剩余 {{time}}",
   "progress.syncing-resources": "正在同步附件",
   "progress.reading-manifest": "正在读取云端资料清单…",
   "progress.downloading": "正在下载资料",

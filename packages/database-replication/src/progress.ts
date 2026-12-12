@@ -19,6 +19,7 @@ export interface ReplicaSyncProgress {
   readonly total?: number;
   readonly bytesCompleted?: number;
   readonly bytesTotal?: number;
+  readonly bytesPerSecond?: number;
   readonly rowsCompleted?: number;
   readonly rowsTotal?: number;
 }
@@ -32,6 +33,7 @@ export function throttleReplicaProgress(send: ReplicaProgressListener): ReplicaP
     if (
       last?.stage === progress.stage &&
       now - at < 200 &&
+      !(progress.stage === "syncing-resources" && last.completed !== progress.completed) &&
       !(progress.total && progress.completed === progress.total)
     )
       return;
@@ -39,6 +41,89 @@ export function throttleReplicaProgress(send: ReplicaProgressListener): ReplicaP
     at = now;
     send(progress);
   };
+}
+
+export interface ReplicaResourceUpload {
+  confirmed(size: number, uploaded?: boolean): void;
+}
+
+/** 分页只限制调度。排空前保留本次队列的完成量和每个重试文件已确认的字节数。 */
+export class ReplicaResourceUploadProgress {
+  private readonly finished = new Map<string, number>();
+  private readonly partial = new Map<string, number>();
+  private uploaded = 0;
+  private elapsed = 0;
+
+  reset() {
+    this.finished.clear();
+    this.partial.clear();
+    this.uploaded = 0;
+    this.elapsed = 0;
+  }
+
+  page(pending: ReadonlyMap<string, number>, send?: ReplicaProgressListener) {
+    if (!pending.size) this.reset();
+    let bytesCompleted = 0;
+    for (const [id, size] of this.finished) {
+      if (pending.has(id)) this.finished.delete(id);
+      else bytesCompleted += size;
+    }
+    let bytesTotal = bytesCompleted;
+    for (const size of pending.values()) bytesTotal += size;
+    for (const [id, bytes] of this.partial) {
+      if (pending.has(id)) bytesCompleted += bytes;
+      else this.partial.delete(id);
+    }
+    let total = this.finished.size + pending.size;
+    const report = () => {
+      if (!total) return;
+      send?.({
+        stage: "syncing-resources",
+        completed: this.finished.size,
+        total,
+        bytesCompleted,
+        bytesTotal,
+        bytesPerSecond:
+          this.elapsed >= 1000 && this.uploaded && bytesCompleted < bytesTotal
+            ? (this.uploaded * 1000) / this.elapsed
+            : undefined,
+      });
+    };
+    report();
+    return async (id: string, transfer: (upload: ReplicaResourceUpload) => Promise<boolean>) => {
+      const size = pending.get(id);
+      let confirmed = 0;
+      let started = performance.now();
+      const success = await transfer({
+        confirmed: (bytes, uploaded) => {
+          const now = performance.now();
+          if (uploaded) {
+            this.uploaded += bytes;
+            this.elapsed += now - started;
+          }
+          started = now;
+          confirmed += bytes;
+          const previous = this.partial.get(id) ?? 0;
+          if (size === undefined || confirmed <= previous) return;
+          this.partial.set(id, confirmed);
+          bytesCompleted += confirmed - previous;
+          if (confirmed < size) report();
+        },
+      });
+      if (success && size !== undefined) {
+        // 仅有部分缓存、被淘汰或等待重新检查的附件不算整件上传成功。
+        if (confirmed === size) this.finished.set(id, size);
+        else {
+          total--;
+          bytesTotal -= size;
+          bytesCompleted -= this.partial.get(id) ?? 0;
+        }
+        this.partial.delete(id);
+        report();
+      }
+      return success;
+    };
+  }
 }
 
 export function downloadProgress(
@@ -64,7 +149,19 @@ export function downloadProgress(
   };
 }
 
-export function describeReplicaProgress(p: ReplicaSyncProgress, stage: string) {
+function remainingTime(seconds: number) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const parts = [minutes, seconds % 60];
+  if (hours) parts.unshift(hours);
+  return parts.map(part => String(part).padStart(2, "0")).join(":");
+}
+
+export function describeReplicaProgress(
+  p: ReplicaSyncProgress,
+  stage: string,
+  remainingLabel?: (time: string) => string
+) {
   const ratio = (value: number, total?: number) => (total ? value + " / " + total : String(value));
   const details = [stage];
   if (p.rowsTotal && !p.total) details.push(ratio(p.rowsCompleted ?? 0, p.rowsTotal));
@@ -77,6 +174,25 @@ export function describeReplicaProgress(p: ReplicaSyncProgress, stage: string) {
       ratio(size(p.bytesCompleted), p.bytesTotal ? size(p.bytesTotal) : undefined) +
         (unit === 1024 ? " KiB" : " MiB")
     );
+  }
+  if (
+    p.bytesPerSecond &&
+    p.bytesTotal &&
+    p.bytesCompleted !== undefined &&
+    p.bytesCompleted < p.bytesTotal
+  ) {
+    const speed = p.bytesPerSecond;
+    details.push(
+      speed >= 1048576
+        ? `${(speed / 1048576).toFixed(2)} MiB/s`
+        : speed >= 1024
+          ? `${(speed / 1024).toFixed(1)} KiB/s`
+          : `${Math.round(speed)} B/s`
+    );
+    if (remainingLabel)
+      details.push(
+        remainingLabel(remainingTime(Math.ceil((p.bytesTotal - p.bytesCompleted) / speed)))
+      );
   }
   const fraction = p.bytesTotal
     ? (p.bytesCompleted ?? 0) / p.bytesTotal

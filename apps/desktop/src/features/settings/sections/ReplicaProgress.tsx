@@ -10,13 +10,18 @@ export function ReplicaProgress({ progress }: { progress?: ReplicaSyncProgress }
   if (!progress) return null;
   const { label, value } = describeReplicaProgress(
     progress,
-    syncTranslator.t(`progress.${progress.stage}`)
+    syncTranslator.t(`progress.${progress.stage}`),
+    time => syncTranslator.t("progress.remaining", { time })
   );
   return value === undefined ? (
     <p role="status" className="text-tau-sm text-ink-2">
       {label}
     </p>
   ) : (
-    <ProgressStatus label={label} value={value} />
+    <ProgressStatus
+      label={label}
+      value={value}
+      fractionDigits={progress.stage === "syncing-resources" ? 1 : 0}
+    />
   );
 }
