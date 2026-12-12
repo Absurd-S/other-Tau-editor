@@ -121,17 +121,22 @@ it("推送在低频周期前即时拉取，重复唤醒和重连补偿保留全�
   expect(f.counts().connections).toBe(1);
 });
 
-it("连续写入采用有界一秒防抖，关闭总闸不建立监听且手动同步仍可完整发布", async () => {
+it("连续写入合并且后续提交不会推迟首笔发布，关闭总闸不建立监听且手动同步仍可完整发布", async () => {
   const f = await setup();
   f.state("connected");
   await vi.waitFor(() => expect(f.sync.status.phase).toBe("idle"));
   f.target.write(db => db.exec("INSERT INTO folders(title)VALUES('local')"));
   const frame = f.target.frames().at(-1)!;
   const name = `${f.sync.eventsRoot}${bytesHash(frame)}.bin`;
-  await vi.advanceTimersByTimeAsync(999);
+  await vi.advanceTimersByTimeAsync(100);
+  f.target.write(db => db.exec("INSERT INTO folders(title)VALUES('next')"));
+  const next = f.target.frames().at(-1)!;
   expect(f.objects.has(name)).toBe(false);
-  await vi.advanceTimersByTimeAsync(1);
-  await vi.waitFor(() => expect(f.objects.has(name)).toBe(true));
+  await vi.advanceTimersByTimeAsync(50);
+  for (const bytes of [frame, next]) {
+    const saved = f.objects.get(`${f.sync.eventsRoot}${bytesHash(bytes)}.bin`);
+    expect(saved && Buffer.from(saved)).toEqual(Buffer.from(bytes));
+  }
   const disabled = await setup(false);
   disabled.target.write(db => db.exec("INSERT INTO folders(title)VALUES('manual')"));
   await vi.advanceTimersByTimeAsync(600_000);

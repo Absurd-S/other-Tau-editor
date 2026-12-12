@@ -393,7 +393,7 @@ export class AutomaticReplicaSync {
       this.#localTimer = setTimeout(() => {
         this.#localTimer = undefined;
         this.schedule();
-      }, 1000);
+      }, 150);
       this.#localTimer.unref?.();
     }
   }
