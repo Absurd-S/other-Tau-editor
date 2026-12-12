@@ -187,7 +187,6 @@ pub fn init(app: &AppHandle) {
             return;
         }
     };
-    let path = session.path.display().to_string();
     {
         let mut state = lock();
         let pending = match &mut *state {
@@ -201,7 +200,7 @@ pub fn init(app: &AppHandle) {
         *state = State::Ready(session);
     }
     info(format!(
-        "日志系统初始化 version={} os={} arch={} session={path}",
+        "日志系统初始化 version={} os={} arch={}",
         app.package_info().version,
         std::env::consts::OS,
         std::env::consts::ARCH
