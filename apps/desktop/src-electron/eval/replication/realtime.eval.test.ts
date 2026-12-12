@@ -334,3 +334,96 @@ it("服务端重建游标后自动同步重新列举基线，保全断线期间�
   ]);
   expect(target.frames().map(bytesHash).sort()).toEqual(source.frames().map(bytesHash).sort());
 });
+
+it("重开复用本机传输回执，漏收与游标失效能补齐，换空间不沿用原确认", async () => {
+  const source = await peer(),
+    target = await peer(source.checkpoint());
+  const root = libraryObjectRoot(source.configuration.source, source.configuration.epoch);
+  const objects = new Map<string, Uint8Array>();
+  const changes: string[] = [];
+  let floor = 0,
+    puts = 0,
+    listed = 0,
+    corrupt = false;
+  const connect = (store: typeof source, space: string) => {
+    const provider = new PluginReplicaProvider(
+      root,
+      async (method, args) => {
+        const path = args[0] as string;
+        if (method === "listFiles") {
+          listed++;
+          return [...objects.keys()].filter(key => key.startsWith(path)).map(path => ({ path }));
+        }
+        if (method === "listChanges") {
+          const position = path === undefined ? changes.length : Number(path);
+          return {
+            cursor: String(changes.length),
+            resetRequired: position < floor,
+            changes: changes.slice(position).map(path => ({ path, type: "put" })),
+          };
+        }
+        if (method === "createFileIfAbsent") {
+          puts++;
+          if (objects.has(path)) return false;
+          objects.set(path, (args[1] as Uint8Array).slice());
+          changes.push(path);
+          return true;
+        }
+        if (method === "fileExists") return objects.has(path);
+        if (method === "downloadFile") {
+          if (corrupt && path.includes("/events/")) return new Uint8Array([0]);
+          return objects.get(path);
+        }
+        throw new Error("unexpected operation");
+      },
+      async () => undefined,
+      undefined,
+      undefined,
+      { listChanges: true },
+      undefined,
+      { pluginId: "test.sync", config: { space } }
+    );
+    const sync = new AutomaticReplicaSync(store, provider);
+    cleanup.push(async () => {
+      await sync.stop();
+      await provider.close();
+    });
+    return sync;
+  };
+  cleanup.push(async () => {
+    source.close();
+    target.close();
+  });
+  const sender = connect(source, "original");
+  source.write(db => db.exec("INSERT INTO folders(title) VALUES ('first')"));
+  await sender.start();
+  const reader = connect(target, "original");
+  await reader.start();
+  await reader.stop();
+  puts = listed = 0;
+  const resumed = connect(target, "original");
+  await resumed.start();
+  expect({ puts, listed }).toEqual({ puts: 0, listed: 0 });
+  source.write(db => db.exec("INSERT INTO folders(title) VALUES ('second')"));
+  await sender.flush();
+  corrupt = true;
+  await expect(resumed.flush()).rejects.toThrow("REPLICA_OBJECT_HASH_MISMATCH");
+  await resumed.stop();
+  corrupt = false;
+  const recovered = connect(target, "original");
+  await recovered.start();
+  const titles = () =>
+    target.driver.db.prepare("SELECT title FROM folders ORDER BY title").pluck().all();
+  expect(titles()).toEqual(["first", "second"]);
+  source.write(db => db.exec("INSERT INTO folders(title) VALUES ('third')"));
+  await sender.flush();
+  floor = changes.length;
+  await recovered.flush();
+  expect(titles()).toEqual(["first", "second", "third"]);
+  await recovered.stop();
+  objects.clear();
+  const switched = connect(target, "different");
+  await switched.start();
+  for (const bytes of source.frames())
+    expect(objects.get(switched.eventsRoot + bytesHash(bytes) + ".bin")).toEqual(bytes);
+});

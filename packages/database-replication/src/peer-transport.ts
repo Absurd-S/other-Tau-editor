@@ -25,6 +25,7 @@ export class ReplicaPeerChannel {
   private readonly actorHash: string;
   private healthy = true;
   private ownUnconfirmed = false;
+  private currentDigest?: string;
   constructor(
     private readonly endpoint: ReplicaEndpoint & ReplicaPeerEndpoint,
     private readonly provider: ReplicaObjectProvider,
@@ -41,13 +42,13 @@ export class ReplicaPeerChannel {
     return `${this.root}${bytesHash(Buffer.from(record.actor))}/${bytesHash(bytes)}.json`;
   }
 
-  private async publish(bytes: Uint8Array): Promise<void> {
+  private async publish(bytes: Uint8Array, fresh = false): Promise<void> {
     const name = this.name(bytes),
       hash = bytesHash(bytes);
-    let saved = await this.provider.get(name);
+    let saved = fresh ? undefined : await this.provider.get(name);
     if (!saved) {
       await this.provider.putImmutable(name, bytes);
-      saved = await this.provider.get(name);
+      saved = await (this.provider.getListed?.(name) ?? this.provider.get(name));
     }
     if (!saved || bytesHash(saved) !== hash)
       throw new Error("REPLICA_PEER_INVALID: 设备声明尚未确认");
@@ -59,10 +60,14 @@ export class ReplicaPeerChannel {
     return { ...view, verified: view.verified && this.healthy };
   }
 
-  async before(): Promise<{ publishedSequence: string; canPublish: boolean }> {
+  async before(
+    changes?: readonly string[]
+  ): Promise<{ publishedSequence: string; canPublish: boolean; complete: boolean }> {
     this.healthy = true;
     this.ownUnconfirmed = false;
-    const names = await this.names(this.root);
+    this.currentDigest = undefined;
+    const names =
+      changes?.filter(name => name.startsWith(this.root)) ?? (await this.names(this.root));
     for (let offset = 0; offset < names.length; offset += 128) {
       const batch = names.slice(offset, offset + 128).map(name => ({
         name,
@@ -96,7 +101,7 @@ export class ReplicaPeerChannel {
           }
           continue;
         }
-        const bytes = await this.provider.get(name);
+        const bytes = await (this.provider.getListed?.(name) ?? this.provider.get(name));
         if (!bytes || bytesHash(bytes) !== digest) {
           this.healthy = false;
           if (own) this.ownUnconfirmed = true;
@@ -115,9 +120,18 @@ export class ReplicaPeerChannel {
       }
     }
     let retired = false;
-    for (const record of await this.endpoint.peerRecords()) {
-      await this.publish(record);
+    const records = await this.endpoint.peerRecords();
+    const confirmed = new Set<string>();
+    if (changes) {
+      for (const receipt of await this.endpoint.knownPeerRecords(records.map(bytesHash)))
+        if (receipt.status === "known" && receipt.published === 1n) confirmed.add(receipt.digest);
+    }
+    for (const record of records) {
+      const digest = bytesHash(record);
+      if (!confirmed.has(digest)) await this.publish(record);
       const value = decodeReplicaPeerRecord(record);
+      if (value.kind === "watermark" && value.actor === this.endpoint.configuration.actor)
+        this.currentDigest = digest;
       retired ||= value.kind === "retirement" && value.actor === this.endpoint.configuration.actor;
     }
     let current = (await this.endpoint.peerView()).devices.find(device => device.current);
@@ -143,19 +157,20 @@ export class ReplicaPeerChannel {
         BigInt(confirmedSequence) > BigInt(position.localSequence)
           ? confirmedSequence
           : position.localSequence,
+      complete: this.healthy,
       canPublish: !this.ownUnconfirmed && current?.state !== "retired",
     };
   }
 
-  async after(publishedSequence: string | undefined): Promise<ReplicaPeerView> {
-    if (publishedSequence !== undefined)
-      await this.publish(
-        await this.endpoint.preparePeerWatermark({
-          schemaRevision: this.schemaRevision,
-          publishedSequence,
-          now: Date.now(),
-        })
-      );
+  async after(publishedSequence: string | undefined, indexed = false): Promise<ReplicaPeerView> {
+    if (publishedSequence !== undefined) {
+      const record = await this.endpoint.preparePeerWatermark({
+        schemaRevision: this.schemaRevision,
+        publishedSequence,
+        now: Date.now(),
+      });
+      if (!indexed || this.currentDigest !== bytesHash(record)) await this.publish(record, indexed);
+    }
     return this.view();
   }
 

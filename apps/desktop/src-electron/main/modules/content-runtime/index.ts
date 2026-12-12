@@ -14,6 +14,7 @@ import type {
   SourceBinding,
 } from "@tau/collaboration";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
+import { onDatabaseChangeBroadcast } from "../database-notifications";
 import databaseModule from "../database";
 import { restoreContentBinding } from "../collaboration/content-repository";
 import {
@@ -129,6 +130,8 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
 
   protected stopDocumentDrain?: () => void;
 
+  private stopPreparationWake?: () => void;
+  private preparationWake?: ReturnType<typeof setTimeout>;
   private stopDatabaseReconnect?: () => void;
 
   private stopLocalIpc?: () => void;
@@ -362,6 +365,23 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
     const { store, contentState, assets, nodeUpdates } = this.storage;
     this.initDurability(true);
     for (const db of databaseModule.databases.values()) requestHistoryCompression(db);
+    this.stopPreparationWake = onDatabaseChangeBroadcast((channel, name, notice) => {
+      if (
+        channel !== "database:replica-committed" ||
+        notice?.origin !== "local" ||
+        !Array.isArray(notice.tables) ||
+        !notice.tables.includes("contents") ||
+        !databaseModule.replicaIncludes(name, "content_document_states") ||
+        this.preparationWake
+      )
+        return;
+      // 事务结束后合并同批正文唤醒；周期任务继续负责补追和断点恢复。
+      this.preparationWake = setTimeout(() => {
+        this.preparationWake = undefined;
+        this.flushPendingContent();
+      }, 25);
+      this.preparationWake.unref();
+    });
     this.stopDatabaseReconnect = databaseModule.onDatabaseConnected((name, reason) => {
       const db = databaseModule.getDatabase(name);
       if (db) requestHistoryCompression(db);
@@ -452,6 +472,10 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
     this.stopContentRetention = undefined;
     this.stopDocumentDrain?.();
     this.stopDocumentDrain = undefined;
+    this.stopPreparationWake?.();
+    this.stopPreparationWake = undefined;
+    clearTimeout(this.preparationWake);
+    this.preparationWake = undefined;
     this.stopDatabaseReconnect?.();
     this.stopDatabaseReconnect = undefined;
     this.stopLocalIpc?.();
@@ -676,6 +700,23 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
     return releaseLibrary(this, name);
   }
 
+  private flushPendingContent() {
+    if (!this.sharedEffects)
+      void this.preparePendingContent()
+        .then(page => {
+          const failed = page?.results.filter(result => result.status === "failed");
+          if (failed?.length)
+            console.warn("[content-save] 后台正文准备保留待处理项", {
+              contentIds: failed.map(result => result.contentId),
+            });
+        })
+        .catch(error => {
+          console.warn("[content-save] 后台正文准备中断，意图已保留", {
+            errorName: error instanceof Error ? error.name : "Error",
+          });
+        });
+  }
+
   startAutoFlush() {
     this.autoFlushInterval = setInterval(() => {
       for (const session of this.sessions.values()) {
@@ -699,20 +740,7 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
           this.changed(session);
         }
       }
-      if (!this.sharedEffects)
-        void this.preparePendingContent()
-          .then(page => {
-            const failed = page?.results.filter(result => result.status === "failed");
-            if (failed?.length)
-              console.warn("[content-save] 后台正文准备保留待处理项", {
-                contentIds: failed.map(result => result.contentId),
-              });
-          })
-          .catch(error => {
-            console.warn("[content-save] 后台正文准备中断，意图已保留", {
-              errorName: error instanceof Error ? error.name : "Error",
-            });
-          });
+      this.flushPendingContent();
       this.sharedEffects?.flushResources();
     }, 1000);
     this.autoFlushInterval.unref();

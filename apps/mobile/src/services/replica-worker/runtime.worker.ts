@@ -354,6 +354,10 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.schemaMaterial();
     case "acceptSchema":
       return value.acceptSchema(request.input);
+    case "transferReceipt":
+      return value.transferReceipt();
+    case "confirmTransfer":
+      return value.confirmTransfer(request.input);
     case "checkpointPublicationReceipt":
       return value.checkpointPublicationReceipt();
     case "confirmCheckpointPublication":

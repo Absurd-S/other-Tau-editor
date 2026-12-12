@@ -24,6 +24,7 @@ import { Buffer, isReplicaBytes } from "./bytes";
 import type { CapturedSourceCommit } from "./captured-source";
 import { replicaCascadeTables } from "./cascade-install";
 import { readReplicaDelta, type ReplicaChangesetSource, type ReplicaDeltaSpool } from "./changeset";
+import type { ReplicaTransferReceipt } from "./transfer-receipt";
 import type { ReplicaCheckpointPublicationReceipt } from "./checkpoint-transfer";
 import { ReplicaDiagnostics, replicaDiagnosticId } from "./diagnostics";
 import type { CapturedRow, ReplicaDriver } from "./driver";
@@ -442,6 +443,13 @@ export class PlannedReplicaEndpoint {
   }
   checkpointSource(): Promise<ReplicaCheckpointSource> {
     return this.readCheckpointSource(false);
+  }
+  transferReceipt() {
+    return this.mutate(store => store.transferReceipt());
+  }
+  confirmTransfer(receipt: ReplicaTransferReceipt) {
+    const frozen = { ...receipt };
+    return this.mutate(store => store.confirmTransfer(frozen));
   }
   checkpointPublicationReceipt() {
     return this.mutate(store => store.checkpointPublicationReceipt());

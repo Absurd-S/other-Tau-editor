@@ -86,6 +86,11 @@ import { ReplicaDriver, type CapturedRow, type NativeScalar } from "./driver";
 import { ReplicaEventWindow, type EventWindowLimits } from "./event-window";
 import { createFactMirror, syncFactProjections, syncFactSequences } from "./fact-mirror";
 import type { ReplicaFieldOriginal, ReplicaFieldOriginalRequest } from "./field-original";
+import {
+  readTransferReceipt,
+  sealTransferReceipt,
+  type ReplicaTransferReceipt,
+} from "./transfer-receipt";
 import { readReplicaFramePage, type ReplicaFramePage } from "./frame-pages";
 import { readReplicaInputs } from "./inputs";
 import { withReplicaInstallScope } from "./install-scope";
@@ -991,6 +996,24 @@ export class ReplicaStore {
         yield* rows.baselinePages();
       })(),
     };
+  }
+  transferReceipt(): ReplicaTransferReceipt | undefined {
+    const value = readObject(JSON.parse(decodeUtf8(this.state().checkpoint)));
+    return readTransferReceipt(value.transferReceipt);
+  }
+  confirmTransfer(input: ReplicaTransferReceipt): void {
+    const receipt = sealTransferReceipt(input);
+    if (!readTransferReceipt(receipt)) throw new Error("REPLICA_TRANSFER_INVALID");
+    if (this.#depth || this.driver.db.inTransaction) throw new Error("传输回执需要空闲观察");
+    // 与原检查点发布回执同属本机头部，解码对外检查点时不会携带传输状态。
+    const before = this.state().checkpoint;
+    const value = readObject(JSON.parse(decodeUtf8(before)));
+    if (!Array.isArray(value.rows) || value.rows.length) return;
+    const bytes = Buffer.from(canonicalJson({ ...value, transferReceipt: receipt }));
+    if (Buffer.from(before).equals(bytes)) return;
+    this.metadataMutation(() => {
+      this.driver.db.prepare("UPDATE replica_state SET checkpoint=? WHERE id='main'").run(bytes);
+    });
   }
   checkpointPublicationReceipt(): ReplicaCheckpointPublicationReceipt | undefined {
     const value = readObject(JSON.parse(decodeUtf8(this.state().checkpoint)));

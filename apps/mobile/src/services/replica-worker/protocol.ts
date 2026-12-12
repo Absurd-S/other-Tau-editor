@@ -1,3 +1,4 @@
+import type { ReplicaTransferReceipt } from "@tau/database-replication/transport";
 import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 import type { ReplicaBacklog } from "@tau/database-replication/backlog";
 import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
@@ -136,6 +137,8 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
   backlog: { input: undefined; output: ReplicaBacklog };
   flushPublications: { input: undefined; output: PublicationFlushResult };
   refreshProjections: { input: undefined; output: void };
+  transferReceipt: { input: undefined; output: ReplicaTransferReceipt | undefined };
+  confirmTransfer: { input: ReplicaTransferReceipt; output: void };
   checkpointPublicationReceipt: {
     input: undefined;
     output: ReplicaCheckpointPublicationReceipt | undefined;

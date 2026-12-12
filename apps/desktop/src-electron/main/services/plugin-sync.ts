@@ -83,7 +83,8 @@ export class PluginSyncSessions {
           if (!valid()) return;
           if (event.type === "change") changed();
           else state?.(event.state);
-        })
+        }),
+      { pluginId, config }
     );
   }
   acceptEvent(owner: number, event: SyncRendererEvent): void {
@@ -219,6 +220,27 @@ const pending = new Map<
 >();
 const owners = new WeakSet<object>();
 const readyOwners = new Map<number, string>();
+const readyListeners = new Set<() => void>();
+
+export function waitForSyncRenderer(ready: () => boolean, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  if (ready()) return Promise.resolve();
+  return new Promise(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      readyListeners.delete(check);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const check = () => {
+      if (ready()) finish();
+    };
+    const timer = setTimeout(finish, 2000);
+    signal.addEventListener("abort", finish, { once: true });
+    readyListeners.add(check);
+  });
+}
+
 export function syncRendererWorkspace(owner: number): string | undefined {
   return readyOwners.get(owner);
 }
@@ -228,6 +250,7 @@ export function markSyncRendererReady(owner: number, workspace: string): void {
   observeOwner(owner, target);
   if (readyOwners.has(owner) && readyOwners.get(owner) !== workspace) releaseSyncRenderer(owner);
   readyOwners.set(owner, workspace);
+  for (const check of readyListeners) check();
 }
 export function releaseSyncRenderer(owner: number) {
   readyOwners.delete(owner);

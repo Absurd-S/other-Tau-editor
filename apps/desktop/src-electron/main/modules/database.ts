@@ -239,8 +239,10 @@ class DatabaseModule implements Module {
     signal: AbortSignal
   ) {
     signal.throwIfAborted();
-    const [{ pluginSyncSessions, syncRendererWorkspace }, { default: settings }] =
-      await Promise.all([import("../services/plugin-sync"), import("./user-setting")]);
+    const [
+      { pluginSyncSessions, syncRendererWorkspace, waitForSyncRenderer },
+      { default: settings },
+    ] = await Promise.all([import("../services/plugin-sync"), import("./user-setting")]);
     const owns = (window: BrowserWindow) => {
       if (window.isDestroyed()) return false;
       const workspace = syncRendererWorkspace(window.webContents.id);
@@ -251,6 +253,9 @@ class DatabaseModule implements Module {
           this.windowToDatabase.get(window.id)) === name
       );
     };
+    // 开库早于渲染端插件登记，等待同库窗口就绪，随后仍按当前归属选取。
+    await waitForSyncRenderer(() => BrowserWindow.getAllWindows().some(owns), signal);
+    signal.throwIfAborted();
     const window = BrowserWindow.getAllWindows().find(owns);
     if (!window) throw new Error("复制提供方等待所属资料库窗口就绪");
     const setting = (await settings.getSettingSnapshot()) as {

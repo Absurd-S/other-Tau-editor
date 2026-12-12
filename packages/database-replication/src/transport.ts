@@ -1,3 +1,5 @@
+import type { ReplicaIndex, ReplicaTransferReceipt } from "./transfer-receipt";
+export type { ReplicaTransferReceipt } from "./transfer-receipt";
 export type { ReplicaSyncProgress } from "./progress";
 import {
   throttleReplicaProgress,
@@ -76,6 +78,8 @@ export class ReplicaProviderCursorExpired extends Error {}
 export class ReplicaProviderSessionChanged extends Error {}
 export type ReplicaWatchState = "connected" | "reconnecting" | "disconnected" | "unsupported";
 export interface ReplicaObjectProvider {
+  index?(scope: string, receipt?: ReplicaTransferReceipt): Promise<ReplicaIndex | undefined>;
+  getListed?(name: string): Promise<Uint8Array | undefined>;
   get(name: string): Promise<Uint8Array | undefined>;
   putImmutable(name: string, bytes: Uint8Array): Promise<void>;
   list(
@@ -107,6 +111,11 @@ export interface ReplicaEndpoint
   schemaHistory?(): Promise<Uint8Array | undefined>;
   checkpointSource(): ReplicaCheckpointSource | Promise<ReplicaCheckpointSource>;
   publicationCheckpointSource?(): ReplicaCheckpointSource | Promise<ReplicaCheckpointSource>;
+  transferReceipt?():
+    | ReplicaTransferReceipt
+    | undefined
+    | Promise<ReplicaTransferReceipt | undefined>;
+  confirmTransfer?(receipt: ReplicaTransferReceipt): void | Promise<void>;
   checkpointPublicationReceipt?():
     | ReplicaCheckpointPublicationReceipt
     | undefined
@@ -137,6 +146,7 @@ export interface ReplicaDataScope {
   readonly profile: string;
 }
 export interface ReplicaMaintenanceContext {
+  readonly noRemoteCollection?: boolean;
   readonly onProgress?: ReplicaProgressListener;
   readonly rollupUnion?: Readonly<Record<string, string>>;
   readonly generation: number;
@@ -220,6 +230,9 @@ export class AutomaticReplicaSync {
   #providerGeneration = 0;
   #waitingForPreparation = false;
   #backlog: ReplicaBacklog | undefined;
+  #receipt?: ReplicaTransferReceipt;
+  #savedReceipt?: ReplicaTransferReceipt;
+  #restoreReceipt = true;
   #frameCursor: string | undefined;
   #providerCursor: string | undefined;
   #published = new Set<string>();
@@ -741,6 +754,8 @@ export class AutomaticReplicaSync {
     }
   }
   private resetTransfers(providerChanged = false): void {
+    this.#receipt = undefined;
+    this.#restoreReceipt = false;
     this.#providerGeneration++;
     if (providerChanged) {
       this.#schemaHistoryUploaded = false;
@@ -795,40 +810,7 @@ export class AutomaticReplicaSync {
         );
     }
   }
-  private async once(): Promise<void> {
-    this.#activePhase = "capture";
-    if (this.control && this.#running && this.#peers && (this.endpoint.protocolEpoch ?? 1) >= 1) {
-      try {
-        await this.control(this.maintenanceContext());
-      } catch (error) {
-        if (
-          error instanceof ReplicaProviderSessionChanged ||
-          (error instanceof DOMException && error.name === "AbortError")
-        )
-          throw error;
-        this.diagnostics.changed("resource", "unconfirmed", {}, error);
-      }
-    }
-    if (await this.endpoint.resourceCollectionHeld?.()) {
-      this.#waitingForPreparation = true;
-      this.#backlog = await this.endpoint.backlog();
-      return;
-    }
-    const now = new Date();
-    const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}:${now.getTimezoneOffset()}`;
-    if (this.#projectionDay !== day) {
-      await this.endpoint.refreshProjections?.();
-      this.#projectionDay = day;
-    }
-    const preparation = await this.endpoint.flushPublications?.();
-    this.#waitingForPreparation = Boolean(preparation?.pending);
-    if (preparation)
-      this.diagnostics.changed("capture", "publication", {
-        pending: preparation.pending ? 1 : 0,
-        failed: preparation.failed.length,
-      });
-    this.#activePhase = "transport";
-    this.progress({ stage: "checking-remote" });
+  private async checkSchema(): Promise<void> {
     const descriptors = await this.names(`${this.libraryRoot}schema/`);
     await this.acceptCompatibleSchemas(descriptors);
     if (!this.#schemaHistoryUploaded) {
@@ -856,18 +838,6 @@ export class AutomaticReplicaSync {
       }
       this.#schemaHistoryUploaded = true;
     }
-    const checkpoint = !this.#checkpointUploaded
-      ? await (this.endpoint.publicationCheckpointSource?.() ?? this.endpoint.checkpointSource())
-      : undefined;
-    if (
-      checkpoint &&
-      (checkpoint.header.source !== this.endpoint.configuration.source ||
-        checkpoint.header.epoch !== this.endpoint.configuration.epoch ||
-        checkpoint.header.profile !== this.dataScope.profile)
-    )
-      throw new Error(
-        "REPLICA_DATA_SCOPE_MIGRATION_REQUIRED: 检查点与原数据命名空间不符，原队列保留"
-      );
     const descriptor = Buffer.from(
       canonicalJson({
         protocol: 1,
@@ -901,11 +871,127 @@ export class AutomaticReplicaSync {
       canonicalJson(readDataScope(material.dataScope ?? material)) !== canonicalJson(this.dataScope)
     )
       throw new Error("REPLICA_DATA_SCOPE_CONFLICT: 远端原数据命名空间不同，原队列保留");
+  }
+  private async remoteIndex(): Promise<ReplicaIndex | undefined> {
+    if (
+      !this.provider.index ||
+      !this.endpoint.framesPage ||
+      !this.endpoint.transferReceipt ||
+      !this.endpoint.confirmTransfer ||
+      this.#readEventRoots.length !== 1
+    )
+      return;
+    if (this.#restoreReceipt) {
+      this.#receipt = await this.endpoint.transferReceipt();
+      this.#savedReceipt = this.#receipt;
+      this.#restoreReceipt = false;
+    }
+    const scope = canonicalJson([
+      this.endpoint.configuration.actor,
+      this.eventsRoot,
+      this.dataScope,
+      this.schemaRevision,
+      this.endpoint.profile.hash,
+    ]);
+    let index = await this.provider.index(scope, this.#receipt);
+    if (!index) {
+      this.#receipt = undefined;
+      return;
+    }
+    if (
+      !index.baseline &&
+      index.names.some(name =>
+        [
+          "schema/",
+          "profiles/",
+          "schema-history/",
+          this.dataRoot.slice(this.libraryRoot.length),
+        ].some(prefix => name.startsWith(this.libraryRoot + prefix))
+      )
+    ) {
+      index = await this.provider.index(scope);
+      if (!index?.baseline) throw new Error("复制提供方未能重新确认基线");
+    }
+    if (index.baseline) {
+      if (this.#receipt) {
+        this.diagnostics.emit("transport", "cursor-reset");
+        this.resetTransfers(true);
+      }
+    } else {
+      if (this.#receipt?.binding !== index.binding) throw new Error("同步提供方身份不匹配");
+      this.#frameCursor = this.#receipt.frameCursor;
+      this.#checkpointUploaded = true;
+      this.#schemaHistoryUploaded = true;
+    }
+    return index;
+  }
+  private async once(): Promise<void> {
+    const index = await this.remoteIndex();
+    const maintenance =
+      !index ||
+      Boolean(this.#receipt?.maintenance) ||
+      index.names.some(
+        name =>
+          name.startsWith(this.libraryRoot + "resources/gc/") ||
+          name.startsWith(this.libraryRoot + "facts/gc/") ||
+          name.startsWith(
+            replicaRollupObjectRoot({
+              ...this.endpoint.configuration,
+              protocolEpoch: this.endpoint.protocolEpoch,
+            })
+          )
+      );
+    this.#activePhase = "capture";
+    if (this.control && this.#running && this.#peers && (this.endpoint.protocolEpoch ?? 1) >= 1) {
+      try {
+        await this.control({ ...this.maintenanceContext(), noRemoteCollection: !maintenance });
+      } catch (error) {
+        if (
+          error instanceof ReplicaProviderSessionChanged ||
+          (error instanceof DOMException && error.name === "AbortError")
+        )
+          throw error;
+        this.diagnostics.changed("resource", "unconfirmed", {}, error);
+      }
+    }
+    if (await this.endpoint.resourceCollectionHeld?.()) {
+      this.#waitingForPreparation = true;
+      this.#backlog = await this.endpoint.backlog();
+      return;
+    }
+    const now = new Date();
+    const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}:${now.getTimezoneOffset()}`;
+    if (this.#projectionDay !== day) {
+      await this.endpoint.refreshProjections?.();
+      this.#projectionDay = day;
+    }
+    const preparation = await this.endpoint.flushPublications?.();
+    this.#waitingForPreparation = Boolean(preparation?.pending);
+    if (preparation)
+      this.diagnostics.changed("capture", "publication", {
+        pending: preparation.pending ? 1 : 0,
+        failed: preparation.failed.length,
+      });
+    this.#activePhase = "transport";
+    this.progress({ stage: "checking-remote" });
+    if (!index || index.baseline) await this.checkSchema();
+    const checkpoint = !this.#checkpointUploaded
+      ? await (this.endpoint.publicationCheckpointSource?.() ?? this.endpoint.checkpointSource())
+      : undefined;
+    if (
+      checkpoint &&
+      (checkpoint.header.source !== this.endpoint.configuration.source ||
+        checkpoint.header.epoch !== this.endpoint.configuration.epoch ||
+        checkpoint.header.profile !== this.dataScope.profile)
+    )
+      throw new Error(
+        "REPLICA_DATA_SCOPE_MIGRATION_REQUIRED: 检查点与原数据命名空间不符，原队列保留"
+      );
     const recovered = await this.endpoint.retryRejectedInputs?.();
-    const peerRound = await this.#peers?.before();
+    const peerRound = await this.#peers?.before(index && !index.baseline ? index.names : undefined);
     this.#waitingForPreparation ||= peerRound?.canPublish === false;
     let rollupReady = true;
-    if (peerRound?.canPublish !== false) {
+    if (peerRound?.canPublish !== false && (maintenance || index?.baseline || this.#rollupScan)) {
       try {
         await this.receiveRollups();
       } catch (error) {
@@ -964,6 +1050,7 @@ export class AutomaticReplicaSync {
       this.#checkpointUploaded = true;
     }
     const eventsRoot = this.eventsRoot;
+    const indexedEvents = index && new Set(index.names.filter(name => name.startsWith(eventsRoot)));
     const outgoingReady = true;
     let scannedFrames = 0;
     let scanFrameCursor = this.#frameCursor;
@@ -972,6 +1059,11 @@ export class AutomaticReplicaSync {
       page = this.endpoint.framesPage
         ? await this.endpoint.framesPage(scanFrameCursor)
         : { frames: await this.endpoint.frames(), cursor: "fallback", hasMore: false };
+      if (index && !index.baseline && page.restarted) {
+        this.resetTransfers(true);
+        this.#dirty = true;
+        return;
+      }
       if (page.hasMore && (!page.frames.length || page.cursor === scanFrameCursor))
         throw new Error("复制发件分页没有前进");
       const frames = [
@@ -1006,7 +1098,9 @@ export class AutomaticReplicaSync {
               }
               await this.fieldClosure(frame, "publish");
               if (
-                !(await replicaObjectExists(this.provider, name)) &&
+                !(indexedEvents
+                  ? indexedEvents.has(name)
+                  : await replicaObjectExists(this.provider, name)) &&
                 (replicaFieldRoots(frame).length > 0 ||
                   !(await this.publishedInPreviousTrack(frame)))
               ) {
@@ -1038,7 +1132,9 @@ export class AutomaticReplicaSync {
     for (const root of this.#readEventRoots)
       if (root !== eventsRoot && !(await this.receiveNames(root, await this.names(root))))
         fieldsReady = false;
-    if (this.provider.changes) {
+    if (indexedEvents) {
+      if (!(await this.receiveNames(eventsRoot, [...indexedEvents]))) fieldsReady = false;
+    } else if (this.provider.changes) {
       let more = true;
       let scanCursor = this.#providerCursor;
       let persistCursor = true;
@@ -1080,10 +1176,16 @@ export class AutomaticReplicaSync {
     this.progress({ stage: "applying" });
     await this.endpoint.reconcile();
     this.#backlog = await this.endpoint.backlog();
+    // 发布组未封口、成员尚未到齐或已有下一轮时，暂不发布中间水位，也不授予回收资格。
+    const deferWatermark =
+      !maintenance && (this.#dirty || this.#waitingForPreparation || this.#backlog.waiting);
     if (this.#peers && fieldsReady)
-      this.#peerView = await this.#peers.after(
-        peerRound?.canPublish ? peerRound.publishedSequence : undefined
-      );
+      this.#peerView = deferWatermark
+        ? { ...(await this.#peers.view()), verified: false }
+        : await this.#peers.after(
+            peerRound?.canPublish ? peerRound.publishedSequence : undefined,
+            Boolean(index)
+          );
     if (this.#running && this.syncResources) {
       this.progress({ stage: "syncing-resources" });
       this.#activePhase = "resource";
@@ -1135,10 +1237,39 @@ export class AutomaticReplicaSync {
     if (this.#resources?.failed.length)
       throw new Error(`部分附件等待重试: ${this.#resources.failed[0]?.error}`);
     if (
+      index &&
+      fieldsReady &&
+      !this.#rollupScan &&
+      this.#checkpointUploaded &&
+      this.#frameCursor &&
+      peerRound?.canPublish !== false &&
+      peerRound?.complete !== false &&
+      this.#running
+    ) {
+      const receipt = {
+        binding: index.binding,
+        cursor: index.cursor,
+        frameCursor: this.#frameCursor,
+        maintenance,
+      };
+      if (
+        !this.#dirty &&
+        !index.baseline &&
+        (!this.#savedReceipt || canonicalJson(this.#savedReceipt) !== canonicalJson(receipt))
+      ) {
+        await this.endpoint.confirmTransfer?.(receipt);
+        this.#savedReceipt = receipt;
+      }
+      this.#receipt = receipt;
+      // 基线前取得的游标必须再追一轮，关闭并发列举的发现空窗。
+      if (index.baseline) this.#dirty = true;
+    }
+    if (
       this.#running &&
       this.#peers &&
       this.endpoint.protocolEpoch !== undefined &&
       this.endpoint.protocolEpoch >= 1 &&
+      !deferWatermark &&
       !this.#rollupScan &&
       fieldsReady
     )
@@ -1347,7 +1478,7 @@ export class AutomaticReplicaSync {
       const batch = missing.slice(offset, offset + 4);
       const results = await Promise.allSettled(
         batch.map(async ({ name, hash }) => {
-          const frame = await this.provider.get(name);
+          const frame = await (this.provider.getListed?.(name) ?? this.provider.get(name));
           if (!frame) throw new Error("已列出的同步对象不可读取");
           if (eventsRoot === this.eventsRoot && frame.byteLength > 16 * 1024 * 1024)
             throw new Error("REPLICA_CAPACITY");
@@ -1405,6 +1536,7 @@ export class AutomaticReplicaSync {
         this.rememberPublished(name);
       }
     }
+    if (missing.length && complete && this.#receipt) this.#dirty = true;
     return complete;
   }
   async stop(): Promise<void> {

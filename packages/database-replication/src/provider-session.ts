@@ -1,3 +1,4 @@
+import type { ReplicaTransferReceipt } from "./transfer-receipt";
 import type { ReplicaObjectProvider, ReplicaWatchState } from "./transport";
 import { ReplicaProviderSessionChanged } from "./transport";
 import { replicaDeletionNames, readReplicaDeletedObjects } from "./object-deletion";
@@ -152,6 +153,12 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
     this.pending.add(task);
     void task.finally(() => this.pending.delete(task)).catch(() => undefined);
     return task;
+  }
+  index(scope: string, receipt?: ReplicaTransferReceipt) {
+    return this.request(async provider => provider.index?.(scope, receipt));
+  }
+  getListed(name: string) {
+    return this.request(provider => provider.getListed?.(name) ?? provider.get(name));
   }
   get(name: string): Promise<Uint8Array | undefined> {
     return this.request(provider => provider.get(name));

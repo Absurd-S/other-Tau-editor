@@ -646,6 +646,7 @@ export class ReplicaResourceGcChannel {
     const local = new Map<string, ReplicaLocalResourceGcPlan>();
     for await (const plan of this.ports.local()) local.set(plan.id, plan);
     this.active = [...local.values()].some(plan => plan.phase === "held");
+    if (context.noRemoteCollection && !local.size) return;
     const lifecycle = await loadReplicaResourceLifecycle(
       this.provider,
       this.ports.scope,

@@ -1,3 +1,6 @@
+import { canonicalJson } from "@tau/db-schema/replication";
+import { createHash } from "./crypto";
+import type { ReplicaIndex, ReplicaTransferReceipt } from "./transfer-receipt";
 import { isReplicaBytes } from "./bytes";
 import { bytesHash, ReplicaProviderCursorExpired } from "./transport";
 import type { ReplicaObjectProvider } from "./transport";
@@ -17,6 +20,7 @@ type Call = (
 export class PluginReplicaProvider implements ReplicaObjectProvider {
   #closed = false;
   #closing: Promise<void> | undefined;
+  readonly index?: NonNullable<ReplicaObjectProvider["index"]>;
   readonly deleteObjects?: NonNullable<ReplicaObjectProvider["deleteObjects"]>;
   readonly changes?: NonNullable<ReplicaObjectProvider["changes"]>;
   readonly watch?: NonNullable<ReplicaObjectProvider["watch"]>;
@@ -27,7 +31,8 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
     readonly maxObjectBytes = 128 * 1024 * 1024,
     private readonly current: () => boolean = () => true,
     capabilities?: unknown,
-    watcher?: ReplicaObjectProvider["watch"]
+    watcher?: ReplicaObjectProvider["watch"],
+    target?: { pluginId: string; config: unknown }
   ) {
     if (!/^tau-replica-v1\/[a-f0-9]{64}\/$/.test(root)) throw new Error("插件复制资料库范围无效");
     if (!Number.isSafeInteger(maxObjectBytes) || maxObjectBytes < 1)
@@ -39,8 +44,19 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
     )
       this.deleteObjects = names => this.remove(names);
     if (capabilities && typeof capabilities === "object") {
-      if (Reflect.get(capabilities, "listChanges") === true)
+      if (Reflect.get(capabilities, "listChanges") === true) {
         this.changes = (prefix, cursor) => this.changedObjects(prefix, cursor);
+        if (target) {
+          const identity = createHash("sha256")
+            .update(canonicalJson([root, target.pluginId, target.config]))
+            .digest("hex");
+          this.index = (scope, receipt) =>
+            this.readIndex(
+              createHash("sha256").update(identity).update(scope).digest("hex"),
+              receipt
+            );
+        }
+      }
       if (Reflect.get(capabilities, "watch") === true && watcher)
         this.watch = (prefix, changed, state) => {
           this.name(prefix, true);
@@ -86,6 +102,18 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
     const exists = await this.request("fileExists", [name]);
     if (typeof exists !== "boolean") throw new Error("同步插件必须返回布尔状态");
     if (!exists) return;
+    return this.download(name);
+  }
+  async getListed(name: string): Promise<Uint8Array | undefined> {
+    this.name(name);
+    try {
+      return await this.download(name);
+    } catch (error) {
+      if ((await this.request("fileExists", [name])) === false) return;
+      throw error;
+    }
+  }
+  private async download(name: string) {
     const value = await this.request("downloadFile", [name]);
     if (!isReplicaBytes(value)) throw new Error("同步插件必须返回文件字节");
     if (value.byteLength > this.maxObjectBytes) throw new Error("同步对象超过接纳预算");
@@ -116,6 +144,14 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
       this.name(after);
       if (!after.startsWith(prefix)) throw new Error("同步对象游标越出列举范围");
     }
+    const remaining = (await this.files(prefix))
+      .filter(name => after === undefined || name > after)
+      .sort();
+    const names = remaining.slice(0, 256);
+    return remaining.length > names.length ? { names, next: names.at(-1) } : { names };
+  }
+  private async files(prefix: string) {
+    this.name(prefix, true);
     const files = await this.request("listFiles", [prefix]);
     if (!Array.isArray(files)) throw new Error("同步插件必须返回文件列表");
     const entries: readonly unknown[] = files;
@@ -128,9 +164,7 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
       if (seen.has(file.path)) throw new Error("同步插件返回重复对象");
       seen.add(file.path);
     }
-    const remaining = [...seen].filter(name => after === undefined || name > after).sort();
-    const names = remaining.slice(0, 256);
-    return remaining.length > names.length ? { names, next: names.at(-1) } : { names };
+    return [...seen];
   }
   private async remove(input: readonly string[]) {
     const names = replicaDeletionNames(input);
@@ -176,6 +210,40 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
       hasMore: Reflect.get(raw, "hasMore") === true,
       resetRequired: Reflect.get(raw, "resetRequired") === true,
     };
+  }
+  private async readIndex(
+    binding: string,
+    receipt?: ReplicaTransferReceipt
+  ): Promise<ReplicaIndex> {
+    if (receipt?.binding === binding) {
+      let cursor = receipt.cursor;
+      const seen = new Set([cursor]);
+      const names = new Set<string>();
+      for (;;) {
+        const page = await this.changeBatch(cursor);
+        if (page.resetRequired) break;
+        if (
+          (page.hasMore && !page.entries.length) ||
+          (seen.has(page.cursor) && (page.entries.length || page.cursor !== cursor))
+        )
+          throw new Error("同步变更游标没有前进");
+        let rebuild = false;
+        for (const item of page.entries) {
+          if (!item.path.startsWith(this.root)) continue;
+          this.name(item.path);
+          // 删除可能撤销先前的发布确认，须先核对远端现有原件再决定是否补传。
+          if (item.type === "delete") rebuild = true;
+          else names.add(item.path);
+        }
+        if (rebuild) break;
+        cursor = page.cursor;
+        if (!page.hasMore) return { binding, cursor, names: [...names], baseline: false };
+        seen.add(cursor);
+      }
+    }
+    const head = await this.changeBatch();
+    if (head.resetRequired || head.hasMore) throw new Error("同步变更基线无效");
+    return { binding, cursor: head.cursor, names: await this.files(this.root), baseline: true };
   }
   private async changedObjects(prefix: string, cursor?: string) {
     this.name(prefix, true);

@@ -646,6 +646,7 @@ export class ReplicaFactGcChannel {
         if (mark.handler === this.ports.handler) local.set(plan.id, plan);
       }
       this.held = [...local.values()].some(plan => plan.phase === "held");
+      if (context.noRemoteCollection && !local.size) return;
       const root = factGcControlRoot(this.ports.scope),
         probes = new Map<string, Probe>();
       for await (const name of replicaResourceGcNames(

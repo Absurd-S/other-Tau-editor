@@ -5,6 +5,7 @@ export interface ReplicaFramePage {
   readonly frames: readonly Uint8Array[];
   readonly cursor: string;
   readonly hasMore: boolean;
+  readonly restarted?: boolean;
 }
 
 interface FrameCursor {
@@ -47,6 +48,14 @@ function readCursor(input?: string): FrameCursor {
   };
 }
 
+export function validReplicaFrameCursor(value: string): boolean {
+  try {
+    return value.length <= 32768 && readCursor(value).schema !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 /** 元数据不做删除压缩时，SQLite rowid 是本机耐久插入顺序，不是跨端事件身份。 */
 export async function readReplicaFramePage(
   query: (sql: string) => Promise<readonly Record<string, unknown>[]>,
@@ -59,6 +68,7 @@ export async function readReplicaFramePage(
   const schema = String((await query("PRAGMA schema_version"))[0]?.schema_version);
   if (!/^[0-9]+$/.test(schema)) throw new Error("复制发件结构水位缺失");
   let cursor = readCursor(after);
+  const restarted = after !== undefined && cursor.schema !== schema;
   if (cursor.schema !== schema)
     cursor = { events: "0", inbox: "0", publications: "0", member: "", schema };
   const frames: Uint8Array[] = [];
@@ -114,7 +124,10 @@ export async function readReplicaFramePage(
   hasMore ||= publications.length > size;
   if (String((await query("PRAGMA schema_version"))[0]?.schema_version) !== schema) {
     if (attempt >= 2) throw new Error("复制发件期间结构持续变化，请稍后补传");
-    return readReplicaFramePage(query, undefined, attempt + 1, size);
+    return {
+      ...(await readReplicaFramePage(query, undefined, attempt + 1, size)),
+      restarted: true,
+    };
   }
-  return { frames, cursor: JSON.stringify(cursor), hasMore };
+  return { frames, cursor: JSON.stringify(cursor), hasMore, ...(restarted ? { restarted } : {}) };
 }

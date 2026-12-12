@@ -28,6 +28,7 @@ export interface ReplicaPeerPosition {
   readonly settled: boolean;
 }
 export interface ReplicaPeerReceipt {
+  readonly published: bigint;
   readonly digest: string;
   readonly status: "known" | "invalid";
   readonly actor: string | null;
@@ -201,7 +202,7 @@ export class ReplicaPeers {
   known(digests: readonly string[]): readonly ReplicaPeerReceipt[] {
     return this.db
       .prepare(
-        "SELECT digest,status,actor_id AS actor FROM replica_peer_records WHERE digest IN(SELECT value FROM json_each(?))"
+        "SELECT digest,status,actor_id AS actor,published FROM replica_peer_records WHERE digest IN(SELECT value FROM json_each(?))"
       )
       .all(JSON.stringify(digests)) as ReplicaPeerReceipt[];
   }

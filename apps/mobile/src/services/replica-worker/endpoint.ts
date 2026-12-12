@@ -765,6 +765,8 @@ export async function createMobileReplicaWorker(
       },
       checkpointSource: () => checkpointSource("current"),
       publicationCheckpointSource: () => checkpointSource("publication"),
+      transferReceipt: () => request("transferReceipt", undefined),
+      confirmTransfer: receipt => request("confirmTransfer", receipt),
       checkpointPublicationReceipt: () => request("checkpointPublicationReceipt", undefined),
       confirmCheckpointPublication: receipt => request("confirmCheckpointPublication", receipt),
     };

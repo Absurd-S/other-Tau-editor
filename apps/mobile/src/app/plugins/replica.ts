@@ -77,6 +77,7 @@ export async function openMobileReplicaProvider(
         stop();
         void registry.execute({ kind: "unwatch", session, subscription }).catch(() => undefined);
       };
-    }
+    },
+    { pluginId: registration.providerId, config }
   );
 }
