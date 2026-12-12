@@ -22,7 +22,8 @@ export function useTableTextLayout(rowHeight: TableRowHeight) {
   }, []);
 
   const maxLines = rowHeight === "tall" ? 4 : 2;
-  const padding = rowHeight === "tall" ? 8 : 16;
+  // medium 与 tall 由 Cell 统一施加 py-2（上下共 16px）
+  const padding = 16;
   const availableHeight = TABLE_ROW_HEIGHT_PX[rowHeight] - padding - 1;
   const lines =
     lineHeight > 0

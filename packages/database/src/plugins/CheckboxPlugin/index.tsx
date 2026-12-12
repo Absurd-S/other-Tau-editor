@@ -1,9 +1,10 @@
 import React from "react";
 import { CellPlugin, CellValue, ColumnDef } from "../../types";
-import { Checkbox } from "@tau/ui";
+import { Checkbox, cn } from "@tau/ui";
 import { SquareCheck } from "lucide-react";
 import { checkboxFieldModel } from "./model";
 import { useDatabaseI18n } from "../../i18n";
+import { TABLE_CELL_FULL_CLASS } from "../../views/TableView/cellLayout";
 
 const Renderer: React.FC<{
   value: CellValue;
@@ -34,17 +35,22 @@ const Renderer: React.FC<{
 
   return (
     <div
-      className="flex h-full w-full items-center px-2"
+      className={cn(TABLE_CELL_FULL_CLASS, "relative px-2")}
       onClick={onClick}
       onDoubleClick={onDoubleClick}
     >
-      <Checkbox
-        checked={checked}
-        disabled={readonly}
-        aria-label={checkLabel}
-        onClick={event => event.stopPropagation()}
-        onChange={event => onCellValueChange(event.target.checked)}
-      />
+      {!readonly && (
+        <span aria-hidden="true" className="absolute inset-0 [[data-row-multiline]_&]:-inset-y-2" />
+      )}
+      <div className="relative flex h-[22px] items-center">
+        <Checkbox
+          checked={checked}
+          disabled={readonly}
+          aria-label={checkLabel}
+          onClick={event => event.stopPropagation()}
+          onChange={event => onCellValueChange(event.target.checked)}
+        />
+      </div>
     </div>
   );
 };

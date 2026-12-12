@@ -1,10 +1,15 @@
 import React, { memo, useState, useRef, useEffect } from "react";
-import { Popover as TauPopover } from "@tau/ui";
+import { cn, Popover as TauPopover } from "@tau/ui";
 import { ChevronLeft, ChevronRight, Plus, X } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import LocalImage from "@/components/LocalImage";
 import useUploadResource from "@/hooks/useUploadResource";
-import { ColumnDef } from "@tau/database";
+import {
+  ColumnDef,
+  TABLE_CELL_FLOATING_ACTION_CLASS,
+  TABLE_CELL_FULL_CLASS,
+  TABLE_CELL_WRAP_CLASS,
+} from "@tau/database";
 import { ImagePluginValue, ImageItem } from "../types";
 import ImageUpload from "./ImageUpload";
 import { v4 as uuid } from "uuid";
@@ -125,8 +130,8 @@ const ImageRenderer: React.FC<ImageRendererProps> = memo(
     });
 
     return (
-      <div className="relative flex h-full w-full items-center gap-2 px-2 py-1">
-        <div className="flex flex-1 flex-nowrap items-center gap-2">
+      <div className={cn("relative gap-2 px-2", TABLE_CELL_FULL_CLASS)}>
+        <div className={cn("flex flex-1 flex-nowrap items-center gap-2", TABLE_CELL_WRAP_CLASS)}>
           {imageList.map((image, index) => (
             <motion.div
               key={image.id}
@@ -138,7 +143,7 @@ const ImageRenderer: React.FC<ImageRendererProps> = memo(
               <LocalImage
                 url={image.url}
                 alt={image.alt || "图片"}
-                className="border-line-1 hover:shadow-lift h-8 w-8 rounded border object-cover transition-shadow"
+                className="border-line-1 hover:shadow-lift h-8 w-8 rounded border object-cover transition-shadow [[data-row-multiline]_&]:h-11 [[data-row-multiline]_&]:w-11"
               />
 
               <AnimatePresence>
@@ -149,7 +154,7 @@ const ImageRenderer: React.FC<ImageRendererProps> = memo(
                     exit={{ scale: 0 }}
                     whileHover={{ scale: 1.1 }}
                     whileTap={{ scale: 0.9 }}
-                    className="bg-ink-1/70 text-ink-inverse absolute -right-1 -top-1 flex h-4 w-4 cursor-pointer items-center justify-center rounded-full shadow-lg"
+                    className="bg-ink-1/70 text-ink-inverse absolute -top-1 -right-1 flex h-4 w-4 cursor-pointer items-center justify-center rounded-full shadow-lg"
                     onClick={e => handleDeleteImage(image.id, e)}
                   >
                     <X className="h-2 w-2" strokeWidth={2.5} />
@@ -174,7 +179,10 @@ const ImageRenderer: React.FC<ImageRendererProps> = memo(
         {!readonly && (
           <div
             ref={addTriggerRef}
-            className="bg-hover hover:bg-press text-ink-2 hover:text-ink-1 rounded-tau-sm absolute right-1 top-1/2 flex -translate-y-1/2 cursor-pointer items-center gap-1 px-1.5 py-1 transition-colors"
+            className={cn(
+              "bg-hover hover:bg-press text-ink-2 hover:text-ink-1 rounded-tau-sm absolute right-1 flex cursor-pointer items-center gap-1 px-1.5 py-1 transition-colors",
+              TABLE_CELL_FLOATING_ACTION_CLASS
+            )}
             role="button"
             aria-label="添加图片"
             onClick={() => setUploadPopoverVisible(v => !v)}
@@ -218,7 +226,7 @@ const ImageRenderer: React.FC<ImageRendererProps> = memo(
                     <motion.button
                       whileHover={{ scale: 1.1 }}
                       whileTap={{ scale: 0.9 }}
-                      className="bg-ink-1/60 text-ink-inverse hover:bg-ink-1/80 absolute left-4 top-1/2 z-10 -translate-y-1/2 rounded-full p-2 transition-colors"
+                      className="bg-ink-1/60 text-ink-inverse hover:bg-ink-1/80 absolute top-1/2 left-4 z-10 -translate-y-1/2 rounded-full p-2 transition-colors"
                       onClick={handlePrevImage}
                     >
                       <ChevronLeft className="h-6 w-6" strokeWidth={1.75} />
@@ -229,7 +237,7 @@ const ImageRenderer: React.FC<ImageRendererProps> = memo(
                     <motion.button
                       whileHover={{ scale: 1.1 }}
                       whileTap={{ scale: 0.9 }}
-                      className="bg-ink-1/60 text-ink-inverse hover:bg-ink-1/80 absolute right-4 top-1/2 z-10 -translate-y-1/2 rounded-full p-2 transition-colors"
+                      className="bg-ink-1/60 text-ink-inverse hover:bg-ink-1/80 absolute top-1/2 right-4 z-10 -translate-y-1/2 rounded-full p-2 transition-colors"
                       onClick={handleNextImage}
                     >
                       <ChevronRight className="h-6 w-6" strokeWidth={1.75} />

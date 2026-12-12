@@ -1,9 +1,15 @@
 import React, { memo, useState, useRef } from "react";
-import { Popover as TauPopover, ConfirmDialog, toast } from "@tau/ui";
+import { cn, Popover as TauPopover, ConfirmDialog, toast } from "@tau/ui";
 import { Cloud, FileText, Folder, Plus, X } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import useUploadResource from "@/hooks/useUploadResource";
-import { ColumnDef } from "@tau/database";
+import {
+  ColumnDef,
+  TABLE_CELL_CHIP_LIST_CLASS,
+  TABLE_CELL_CHIP_VIEWPORT_CLASS,
+  TABLE_CELL_FLOATING_ACTION_CLASS,
+  TABLE_CELL_FULL_CLASS,
+} from "@tau/database";
 import { AttachmentPluginValue, AttachmentItem } from "../types";
 import FileUpload from "./FileUpload";
 import { v4 as uuid } from "uuid";
@@ -109,19 +115,22 @@ const AttachmentRenderer: React.FC<AttachmentRendererProps> = memo(
     });
 
     const handleWheel = useMemoizedFn((e: React.WheelEvent) => {
-      if (scrollContainerRef.current) {
+      if (
+        scrollContainerRef.current &&
+        scrollContainerRef.current.scrollWidth > scrollContainerRef.current.clientWidth
+      ) {
         scrollContainerRef.current.scrollLeft += e.deltaY;
       }
     });
 
     return (
-      <div className="relative h-full w-full items-center" onWheel={handleWheel}>
+      <div className={cn("relative", TABLE_CELL_FULL_CLASS)} onWheel={handleWheel}>
         <div
-          className="scrollbar-hide flex h-full w-full overflow-x-auto px-2 py-1"
+          className={cn("scrollbar-hide", TABLE_CELL_CHIP_VIEWPORT_CLASS)}
           ref={scrollContainerRef}
         >
           <div
-            className="flex flex-1 items-center gap-2"
+            className={TABLE_CELL_CHIP_LIST_CLASS}
             style={{
               scrollbarWidth: "none",
               msOverflowStyle: "none",
@@ -130,13 +139,13 @@ const AttachmentRenderer: React.FC<AttachmentRendererProps> = memo(
             {attachmentList.map(attachment => (
               <motion.div
                 key={attachment.id}
-                className="border-line-1 bg-surface hover:bg-hover rounded-tau-sm group relative flex min-w-0 flex-none cursor-pointer items-center gap-2 overflow-visible border px-2 py-1 transition-colors"
+                className="border-line-1 bg-surface hover:bg-hover rounded-tau-sm group relative flex h-[22px] min-w-0 flex-none cursor-pointer items-center gap-1.5 overflow-visible border px-1.5 transition-colors"
                 onMouseEnter={() => setHoveredAttachmentId(attachment.id)}
                 onMouseLeave={() => setHoveredAttachmentId(null)}
                 onClick={() => handleFileClick(attachment)}
               >
                 <div className="flex flex-none items-center">
-                  <FileText className="text-accent h-4 w-4" strokeWidth={1.75} />
+                  <FileText className="text-accent h-3.5 w-3.5" strokeWidth={1.75} />
                   {attachment.isLocal ? (
                     <span title="本地文件">
                       <Folder className="text-ok -ml-1 h-2 w-2" strokeWidth={1.75} />
@@ -189,7 +198,10 @@ const AttachmentRenderer: React.FC<AttachmentRendererProps> = memo(
         {!readonly && (
           <div
             ref={addTriggerRef}
-            className="bg-hover hover:bg-press text-ink-2 hover:text-ink-1 rounded-tau-sm absolute top-1/2 right-1 flex -translate-y-1/2 cursor-pointer items-center gap-1 px-1.5 py-1 transition-colors"
+            className={cn(
+              "bg-hover hover:bg-press text-ink-2 hover:text-ink-1 rounded-tau-sm absolute right-1 flex cursor-pointer items-center gap-1 px-1.5 py-1 transition-colors",
+              TABLE_CELL_FLOATING_ACTION_CLASS
+            )}
             role="button"
             aria-label="添加附件"
             onClick={() => setUploadPopoverVisible(v => !v)}

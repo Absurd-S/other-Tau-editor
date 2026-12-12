@@ -1,5 +1,11 @@
 import React, { memo } from "react";
-import type { CellValue, ColumnDef } from "@tau/database";
+import { cn } from "@tau/ui";
+import {
+  TABLE_CELL_SLOT_CLASS,
+  TABLE_CELL_WRAP_CLASS,
+  type CellValue,
+  type ColumnDef,
+} from "@tau/database";
 import { useContentLinkHost } from "../../ContentLinkHostContext";
 import { useSharedDatabaseI18n } from "../../i18n";
 import { ContentLinkChip } from "./ContentLinkChip";
@@ -23,7 +29,13 @@ const Renderer: React.FC<{
   const overflow = items.length - visible.length;
 
   return (
-    <div className="flex h-full w-full items-center gap-1 overflow-hidden px-2">
+    <div
+      className={cn(
+        TABLE_CELL_SLOT_CLASS,
+        "flex-nowrap gap-1 overflow-hidden px-2",
+        TABLE_CELL_WRAP_CLASS
+      )}
+    >
       {visible.map(item => {
         const key = contentLinkKey(item);
         const entry = host?.resolved.get(key);

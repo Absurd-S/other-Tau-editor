@@ -1,8 +1,10 @@
 import React, { memo, useRef, useEffect, useState } from "react";
 import { useMemoizedFn, useUnmount } from "ahooks";
+import { cn } from "@tau/ui";
 import { ColumnDef } from "../../../types";
 import { ProgressValue } from "../types";
 import { useDatabaseI18n } from "../../../i18n";
+import { TABLE_CELL_EDITOR_CLASS } from "../../../views/TableView/cellLayout";
 
 interface ProgressEditorProps {
   value: ProgressValue;
@@ -134,8 +136,8 @@ const ProgressEditor: React.FC<ProgressEditorProps> = memo(
 
     if (readonly) {
       return (
-        <div className="flex h-full w-full items-center gap-2 px-2 py-1">
-          <span className="text-ink-1 text-tau-sm tabular-nums">
+        <div className={cn(TABLE_CELL_EDITOR_CLASS, "gap-2 px-2")}>
+          <span className="text-ink-1 text-tau-sm flex h-[22px] items-center tabular-nums">
             {currentValue}/{targetValue}
           </span>
         </div>
@@ -143,31 +145,33 @@ const ProgressEditor: React.FC<ProgressEditorProps> = memo(
     }
 
     return (
-      <div className="flex h-full w-full items-center gap-2 px-2 py-1" onKeyDown={handleKeyDown}>
-        <input
-          ref={currentInputRef}
-          value={currentValue}
-          onChange={handleCurrentChange}
-          onBlur={updateValue}
-          onFocus={() => setFocusedInput("current")}
-          placeholder={t("plugin.progress.current")}
-          className={`${inputClass} ${focusedInput === "current" ? "ring-accent/40 ring-2" : ""}`}
-        />
+      <div className={cn(TABLE_CELL_EDITOR_CLASS, "px-2")} onKeyDown={handleKeyDown}>
+        <div className="flex min-h-[22px] items-center gap-2">
+          <input
+            ref={currentInputRef}
+            value={currentValue}
+            onChange={handleCurrentChange}
+            onBlur={updateValue}
+            onFocus={() => setFocusedInput("current")}
+            placeholder={t("plugin.progress.current")}
+            className={`${inputClass} ${focusedInput === "current" ? "ring-accent/40 ring-2" : ""}`}
+          />
 
-        <span className="text-ink-3 text-tau-sm font-medium">/</span>
+          <span className="text-ink-3 text-tau-sm font-medium">/</span>
 
-        <input
-          ref={targetInputRef}
-          value={targetValue}
-          onChange={handleTargetChange}
-          onBlur={updateValue}
-          onFocus={() => setFocusedInput("target")}
-          placeholder={t("plugin.progress.target")}
-          className={`${inputClass} ${focusedInput === "target" ? "ring-accent/40 ring-2" : ""}`}
-        />
+          <input
+            ref={targetInputRef}
+            value={targetValue}
+            onChange={handleTargetChange}
+            onBlur={updateValue}
+            onFocus={() => setFocusedInput("target")}
+            placeholder={t("plugin.progress.target")}
+            className={`${inputClass} ${focusedInput === "target" ? "ring-accent/40 ring-2" : ""}`}
+          />
 
-        {/* 快捷键提示 */}
-        <div className="text-ink-3 text-tau-sm ml-2 flex-none">Ctrl+← →</div>
+          {/* 快捷键提示 */}
+          <div className="text-ink-3 text-tau-sm ml-2 flex-none">Ctrl+← →</div>
+        </div>
       </div>
     );
   }

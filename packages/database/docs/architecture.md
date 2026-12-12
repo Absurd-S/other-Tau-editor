@@ -46,6 +46,7 @@ React 19（peerDependency，宿主提供）+ TypeScript + Zustand（状态与快
 - 内置列类型：text / number / date（单/区间，兼容旧数据）/ select / multiSelect / checkbox / link / star / progress / formula（表达式存 config，值只在投影派生 `{value, error?}`，可筛选/排序/搜索/分组）/ relation / lookup（见「关联与引用」）。
 - 图片、附件与富文本字段不在包内：由桌面扩展 tau.desktop 经 fieldTypes/fieldOverrides 贡献，缺失插件的字段不可编辑并保留原值。
 - 主列保留字段类型与原始值，表格沿用字段 Renderer 并附加详情入口。画廊、日历和详情标题经 `PluginManager.getCellText` 读取字段 model 的 `toText`，未提供 model 时转为字符串；展示不改写行值或视图配置。
+- 表格行高与单元格对齐：三档行高（`compact` 40px / `medium` 60px / `tall` 112px）的垂直对齐与上下留白由 `Cell`（`data-table-cell` / `data-row-height` / `data-row-multiline` / `data-table-cell-content`）统一承载——紧凑垂直居中，适中与宽松统一顶对齐加 `py-2`。字段渲染器与编辑器默认保持 `22px` 首行槽位的自然高度，复用包根导出的 `TABLE_CELL_*` 布局原语（`views/TableView/cellLayout.ts`）以同时兼容表格、行详情、看板与引用嵌套。
 
 ## 关联与引用
 

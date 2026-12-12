@@ -17,7 +17,7 @@ import { getViewOptions } from "./viewOptions";
 export const TABLE_ROW_HEIGHT_PX: Record<TableRowHeight, number> = {
   compact: TABLE_ROW_HEIGHT,
   medium: 60,
-  tall: 96,
+  tall: 112,
 };
 
 export const TABLE_ROW_HEIGHTS: readonly TableRowHeight[] = ["compact", "medium", "tall"];

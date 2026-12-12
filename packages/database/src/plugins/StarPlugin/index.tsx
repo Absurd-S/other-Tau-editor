@@ -1,8 +1,10 @@
 import React from "react";
+import { cn } from "@tau/ui";
 import { CellPlugin, CellValue, ColumnDef } from "../../types";
 import Star from "./Star";
 import { Star as StarIcon } from "lucide-react";
 import { normalizeStar, starFieldModel, type StarConfig } from "./model";
+import { TABLE_CELL_FULL_CLASS } from "../../views/TableView/cellLayout";
 
 const Renderer: React.FC<{
   value: CellValue;
@@ -27,8 +29,9 @@ const Renderer: React.FC<{
   };
 
   return (
-    <div className="flex h-full w-full items-center px-2" onClick={onClickContainer}>
+    <div className={cn(TABLE_CELL_FULL_CLASS, "px-2")} onClick={onClickContainer}>
       <Star
+        className="h-[22px]"
         value={current}
         onChange={handleChange}
         max={max}

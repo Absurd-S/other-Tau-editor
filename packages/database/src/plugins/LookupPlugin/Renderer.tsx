@@ -1,4 +1,5 @@
 import React, { memo } from "react";
+import { cn } from "@tau/ui";
 import type { LookupColumnConfig } from "@tau/shared/database-types";
 import type { CellValue, ColumnDef } from "../../types";
 import { formatScalar } from "../../core/formula";
@@ -12,6 +13,11 @@ import {
 import { useDatabaseStore } from "../../hooks";
 import { useRelationContext } from "../../RelationHostContext";
 import { useDatabaseI18n } from "../../i18n";
+import {
+  TABLE_CELL_MULTILINE_TEXT_CLASS,
+  TABLE_CELL_SLOT_CLASS,
+  TABLE_CELL_WRAP_CLASS,
+} from "../../views/TableView/cellLayout";
 import { useRelationTarget } from "../RelationPlugin/useRelationTarget";
 
 const noop = () => {};
@@ -63,27 +69,43 @@ const Renderer: React.FC<{ value: CellValue; column: ColumnDef; theme: "light" |
     if (lookupValueType(column) === "number") {
       const formatTarget = target ? pluginManager.getPlugin(target.type)?.formatScalar : undefined;
       return (
-        <div className="flex h-full w-full items-center justify-end px-2 tabular-nums">
-          {typeof value.value === "number"
-            ? formatLookupNumber(value.value, column, target, formatTarget)
-            : ""}
+        <div
+          className={cn(
+            TABLE_CELL_SLOT_CLASS,
+            "overflow-hidden px-2 tabular-nums [[data-table-cell]_&]:justify-end"
+          )}
+        >
+          <span className="truncate">
+            {typeof value.value === "number"
+              ? formatLookupNumber(value.value, column, target, formatTarget)
+              : ""}
+          </span>
         </div>
       );
     }
     const TargetRenderer = target ? pluginManager.getPlugin(target.type)?.Renderer : undefined;
     if (!target || !TargetRenderer)
       return (
-        <div className="flex h-full w-full items-center overflow-hidden px-2 text-ellipsis whitespace-nowrap">
-          {formatScalar(value.value, "text")}
+        <div className={cn(TABLE_CELL_SLOT_CLASS, "overflow-hidden px-2")}>
+          <span className={TABLE_CELL_MULTILINE_TEXT_CLASS}>
+            {formatScalar(value.value, "text")}
+          </span>
         </div>
       );
-    // 原样显示：每个关联行的值用目标字段自己的渲染，压在一行里
+    // 原样显示：每个关联行的值用目标字段自己的渲染，多行行高下自动换行
     return (
-      <div className="flex h-full w-full items-center overflow-hidden">
+      <div
+        data-lookup-values
+        className={cn(
+          TABLE_CELL_SLOT_CLASS,
+          "flex-nowrap gap-y-1 overflow-hidden px-1",
+          TABLE_CELL_WRAP_CLASS
+        )}
+      >
         {value.values.filter(hasValue).map((item, index) => (
           <div
             key={index}
-            className="flex h-full max-w-full flex-none items-center [&>*]:px-1 first:[&>*]:pl-2"
+            className="flex min-h-[22px] max-w-full flex-none items-center [&>*]:px-1"
           >
             <TargetRenderer
               value={pluginManager.transformAfterLoad(target.type, item, target.config)}

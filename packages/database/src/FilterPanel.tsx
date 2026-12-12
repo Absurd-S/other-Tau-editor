@@ -487,7 +487,7 @@ export const FilterValueEditor: React.FC<FilterValueEditorProps> = memo(
     if (plugin?.Editor) {
       const EditorComponent = plugin.Editor;
       return (
-        <div className="h-10 w-full overflow-hidden">
+        <div className="flex h-10 w-full items-center overflow-hidden">
           <EditorComponent
             value={value ?? null}
             column={column}
@@ -502,7 +502,7 @@ export const FilterValueEditor: React.FC<FilterValueEditorProps> = memo(
     } else if (plugin?.Renderer) {
       const RendererComponent = plugin.Renderer;
       return (
-        <div className="h-10 w-full overflow-hidden">
+        <div className="flex h-10 w-full items-center overflow-hidden">
           <RendererComponent
             value={value ?? null}
             column={column}

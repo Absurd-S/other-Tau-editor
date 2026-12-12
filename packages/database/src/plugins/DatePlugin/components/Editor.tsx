@@ -77,7 +77,7 @@ const DateEditor: React.FC<DateEditorProps> = memo(
       const singleValue = dateValue?.start ? dayjs(new Date(dateValue.start)).format(format) : null;
 
       return (
-        <div className="bg-page flex h-full w-full items-center px-1">
+        <div className="bg-page box-border flex h-full w-full items-center px-1 [[data-row-multiline]_&]:items-start [[data-row-multiline]_&]:pt-1.5">
           <DatePicker
             value={singleValue}
             onValueChange={handleSingleChange}
@@ -102,7 +102,7 @@ const DateEditor: React.FC<DateEditorProps> = memo(
         : null;
 
     return (
-      <div className="bg-page flex h-full w-full items-center px-1">
+      <div className="bg-page box-border flex h-full w-full items-center px-1 [[data-row-multiline]_&]:items-start [[data-row-multiline]_&]:pt-1.5">
         <DateRangePicker
           value={rangeValue}
           onValueChange={handleRangeChange}

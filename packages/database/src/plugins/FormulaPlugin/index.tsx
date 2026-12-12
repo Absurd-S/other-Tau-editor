@@ -1,6 +1,7 @@
 import { useDatabaseI18n } from "../../i18n";
 import React, { memo } from "react";
 import { Sigma } from "lucide-react";
+import { cn } from "@tau/ui";
 import type { CellPlugin, CellValue, ColumnDef } from "../../types";
 import type { FormulaColumnConfig } from "@tau/shared/database-types";
 import {
@@ -15,6 +16,10 @@ import {
 import { formulaFieldModel } from "./model";
 import FormulaConfigPanel, { validateFormulaConfig } from "./ConfigPanel";
 import SelectList from "../../views/TableView/components/SelectList";
+import {
+  TABLE_CELL_MULTILINE_TEXT_CLASS,
+  TABLE_CELL_SLOT_CLASS,
+} from "../../views/TableView/cellLayout";
 import {
   SCALAR_FILTERS,
   compareScalars,
@@ -36,18 +41,21 @@ const Renderer: React.FC<{ value: CellValue; column: ColumnDef }> = memo(({ valu
   const color = error ? null : formulaTagColor(column, scalarOf(value));
   if (color)
     return (
-      <div className="flex h-full w-full items-center px-2">
+      <div className={cn(TABLE_CELL_SLOT_CLASS, "px-2")}>
         <SelectList options={[{ id: text, name: text, color }]} />
       </div>
     );
   return (
     <div
-      className={`text-tau-body box-border flex h-full w-full items-center overflow-hidden px-2 py-2 [[data-row-height=medium]_&]:items-start [[data-row-height=tall]_&]:items-start [[data-row-height=tall]_&]:py-1 ${error ? "text-ink-3" : ""} ${output === "number" ? "tabular-nums" : ""}`}
+      className={cn(
+        TABLE_CELL_SLOT_CLASS,
+        "text-tau-body overflow-hidden px-2",
+        error && "text-ink-3",
+        output === "number" && "tabular-nums"
+      )}
       title={error}
     >
-      <span className="block w-full overflow-hidden text-ellipsis whitespace-nowrap [[data-row-height=medium]_&]:line-clamp-[var(--table-text-lines,2)] [[data-row-height=medium]_&]:max-h-[var(--table-text-max-height,none)] [[data-row-height=medium]_&]:leading-[1.45] [[data-row-height=medium]_&]:break-words [[data-row-height=medium]_&]:whitespace-normal [[data-row-height=tall]_&]:line-clamp-[var(--table-text-lines,4)] [[data-row-height=tall]_&]:max-h-[var(--table-text-max-height,none)] [[data-row-height=tall]_&]:leading-[1.45] [[data-row-height=tall]_&]:break-words [[data-row-height=tall]_&]:whitespace-normal">
-        {text}
-      </span>
+      <span className={TABLE_CELL_MULTILINE_TEXT_CLASS}>{text}</span>
     </div>
   );
 });

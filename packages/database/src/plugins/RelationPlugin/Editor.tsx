@@ -3,6 +3,7 @@ import { useMemoizedFn } from "ahooks";
 import { Popover } from "@tau/ui";
 import type { CellPlugin } from "../../types";
 import { relationIdsOf } from "../../core/relations";
+import { TABLE_CELL_EDITOR_CLASS } from "../../views/TableView/cellLayout";
 import Renderer from "./Renderer";
 import { RelationPicker } from "./RelationPicker";
 
@@ -25,7 +26,7 @@ const Editor: React.FC<EditorProps> = ({
     onFinishEdit(true);
   });
   return (
-    <div ref={setAnchor} className="h-full w-full" onClick={() => setOpen(true)}>
+    <div ref={setAnchor} className={TABLE_CELL_EDITOR_CLASS} onClick={() => setOpen(true)}>
       <Renderer value={ids} column={column} />
       <Popover
         anchor={anchor}

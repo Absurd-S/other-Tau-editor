@@ -7,8 +7,9 @@ import {
   percentToInput,
   type NumberFormatConfig,
 } from "../utils/numberUtils";
-import { EditText } from "@tau/ui";
+import { cn, EditText } from "@tau/ui";
 import { useMemoizedFn, useUnmount } from "ahooks";
+import { TABLE_CELL_EDITOR_CLASS } from "../../../views/TableView/cellLayout";
 
 interface NumberEditorProps {
   value: CellValue;
@@ -37,8 +38,13 @@ const NumberEditor: React.FC<NumberEditorProps> = memo(
     });
 
     return (
-      <div className="relative flex h-full w-full items-center gap-0.5 px-2 tabular-nums [[data-table-cell]_&]:justify-end">
-        {prefix && <span className="text-ink-3 shrink-0">{prefix}</span>}
+      <div
+        className={cn(
+          "relative gap-0.5 px-2 tabular-nums [[data-table-cell]_&]:justify-end",
+          TABLE_CELL_EDITOR_CLASS
+        )}
+      >
+        {prefix && <span className="text-ink-3 flex h-[22px] shrink-0 items-center">{prefix}</span>}
         <EditText
           defaultFocus={true}
           defaultValue={initialValue}
@@ -46,10 +52,10 @@ const NumberEditor: React.FC<NumberEditorProps> = memo(
           onChange={handleChange}
           onBlur={onFinishEdit}
           onPressEnter={() => onFinishEdit(true)}
-          className="flex h-full min-w-0 flex-1 items-center py-2 [[data-table-cell]_&]:flex-initial [[data-table-cell]_&]:text-right"
+          className="flex min-h-[22px] min-w-0 flex-1 items-center [[data-table-cell]_&]:flex-initial [[data-table-cell]_&]:text-right"
           isSlateEditor
         />
-        {suffix && <span className="text-ink-3 shrink-0">{suffix}</span>}
+        {suffix && <span className="text-ink-3 flex h-[22px] shrink-0 items-center">{suffix}</span>}
       </div>
     );
   }

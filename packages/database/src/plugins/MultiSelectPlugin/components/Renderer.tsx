@@ -1,5 +1,7 @@
 import React, { memo } from "react";
+import { cn } from "@tau/ui";
 import { CellValue, ColumnDef, SelectOption } from "../../../types";
+import { TABLE_CELL_SLOT_CLASS, TABLE_CELL_WRAP_CLASS } from "../../../views/TableView/cellLayout";
 import SelectList from "../../../views/TableView/components/SelectList";
 
 interface RendererProps {
@@ -28,8 +30,10 @@ const Renderer: React.FC<RendererProps> = memo(({ value, column }) => {
     });
 
     return (
-      <div className="box-border flex h-full w-full items-center px-2 py-1 [[data-row-height=medium]_&]:items-start [[data-row-height=medium]_&]:py-2 [[data-row-height=tall]_&]:items-start [[data-row-height=tall]_&]:py-2">
-        {coloredOptions.length > 0 && <SelectList options={coloredOptions} />}
+      <div className={cn(TABLE_CELL_SLOT_CLASS, "px-2")}>
+        {coloredOptions.length > 0 && (
+          <SelectList options={coloredOptions} className={TABLE_CELL_WRAP_CLASS} />
+        )}
       </div>
     );
   }
