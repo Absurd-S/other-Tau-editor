@@ -22,6 +22,84 @@ import {
 } from "./src/index";
 import { whiteboardParentKey } from "./src/whiteboard-projection";
 
+/** 仅供后台从已接纳基线构造私有候选。未命中或失败后销毁候选，不能将其发布给会话。 */
+export class IsolatedWhiteboardCandidate extends WhiteboardModel {
+  tryElementUpdate(update: Uint8Array, encode: (doc: Y.Doc) => Uint8Array) {
+    const { doc, elements, orders, creations } = this;
+    if (
+      doc.gc ||
+      doc._transaction ||
+      doc._transactionCleanups.length ||
+      doc.store.pendingStructs ||
+      doc.store.pendingDs
+    )
+      return;
+    const original = this.read();
+    const sizes = new Map<object, number>([
+      [elements, elements.size],
+      [orders, orders.size],
+      [creations, creations.size],
+    ]);
+    const roots = doc.share.size;
+    let transaction: Y.Transaction | undefined,
+      count = 0;
+    const observe = (tx: Y.Transaction) => {
+      transaction = tx;
+      count++;
+    };
+    doc.on("afterTransaction", observe);
+    try {
+      Y.applyUpdate(doc, update);
+    } finally {
+      doc.off("afterTransaction", observe);
+    }
+    if (
+      count !== 1 ||
+      !transaction ||
+      roots !== doc.share.size ||
+      doc.store.pendingDs ||
+      doc.store.pendingStructs
+    )
+      return;
+    const changed = new Set<string>();
+    for (const [type, fields] of transaction.changed) {
+      const before = sizes.get(type);
+      if (before !== undefined && type instanceof Y.Map) {
+        // 增长量等于所有触碰的键数才能排除替换、删除既有记录或重建稳定根。
+        if (fields.has(null) || type.size !== before + fields.size) return;
+        continue;
+      }
+      if (type instanceof Y.Array && type.parent === orders) continue;
+      const key = type._item?.parentSub;
+      if (
+        type instanceof Y.Map &&
+        type.parent === elements &&
+        key &&
+        elements.get(key) === type &&
+        fields.size === 1 &&
+        fields.has("geometry")
+      ) {
+        changed.add(key);
+        continue;
+      }
+      return;
+    }
+    const unchanged = new Map<string, WhiteboardElementSnapshot>();
+    const visit = (nodes: readonly WhiteboardElementSnapshot[]) => {
+      for (const node of nodes) {
+        if (!changed.has(node.id)) unchanged.set(node.id, node);
+        visit(node.children);
+      }
+    };
+    for (const page of original.pages) visit(page.children);
+    const state = encode(doc);
+    // 全量核对顺序、可见性、文字根和预算。只有旧记录的不可变载荷与投影可复用。
+    this.validateState(state.length, unchanged);
+    this.buildSnapshot(true, unchanged);
+    return state;
+  }
+}
+
 function cloneValue(value: unknown) {
   return value instanceof Y.AbstractType ? value.clone() : structuredClone(value);
 }
@@ -281,14 +359,20 @@ function reclaimsSharedCapacity(source: WhiteboardModel, retained: RetainedGraph
   );
 }
 
+export function reachedWhiteboardByteThreshold(
+  encodedBytes: number,
+  limitBytes = WHITEBOARD_LIMITS.documentBytes
+) {
+  return encodedBytes >= Math.min(limitBytes, WHITEBOARD_LIMITS.documentBytes) / 2;
+}
+
 /** 判定白板是否达到闲置跨代压缩条件：字节达上限一半，或存在墓碑且页数/元素数/富文本根任一达上限一半。 */
 export function shouldReclaimWhiteboard(
   model: WhiteboardModel,
   encodedBytes: number,
   limitBytes = WHITEBOARD_LIMITS.documentBytes
 ): boolean {
-  const byteLimit = Math.min(limitBytes, WHITEBOARD_LIMITS.documentBytes);
-  if (encodedBytes >= byteLimit / 2) return true;
+  if (reachedWhiteboardByteThreshold(encodedBytes, limitBytes)) return true;
   const pagesTotal = model.pages.size;
   const elementsTotal =
     model.elements.size +

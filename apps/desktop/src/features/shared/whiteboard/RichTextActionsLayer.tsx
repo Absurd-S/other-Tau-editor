@@ -164,11 +164,13 @@ export function RichTextActionsLayer() {
       : undefined
   );
   useEffect(() => {
+    // 文档白板复制独立正文，旧式本地卡片和文章 ID 不属于协同元素。
+    if (getWhiteboardDocument(board)?.createContentCopy) return;
     const hydrate = (children: readonly BoardElement[]) => {
-      const currentElementIds = new Set(children.map(child => child.id));
-      for (const elementId of richTextLinkCheckRef.current.keys()) {
-        if (!currentElementIds.has(elementId)) {
-          richTextLinkCheckRef.current.delete(elementId);
+      if (richTextLinkCheckRef.current.size) {
+        const currentElementIds = new Set(children.map(child => child.id));
+        for (const elementId of richTextLinkCheckRef.current.keys()) {
+          if (!currentElementIds.has(elementId)) richTextLinkCheckRef.current.delete(elementId);
         }
       }
 

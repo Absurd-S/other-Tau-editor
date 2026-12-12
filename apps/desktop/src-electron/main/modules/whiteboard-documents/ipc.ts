@@ -587,8 +587,7 @@ export function registerWhiteboardDocumentIpc(
     module().owner(event, databaseName);
     const db = databaseModule.getDatabase(databaseName);
     const documentId =
-      db &&
-      new WhiteboardDocumentRepository(db, databaseName).byPage(contentId)?.document.documentId;
+      db && new WhiteboardDocumentRepository(db, databaseName).documentIdForOpen(contentId);
     module().assertOpenAllowed(owner, databaseName, documentId);
     const result = await module().prepareView(
       owner,

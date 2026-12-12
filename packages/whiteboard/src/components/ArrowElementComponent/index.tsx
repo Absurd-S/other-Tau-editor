@@ -169,6 +169,7 @@ const ArrowElementComponent = memo((props: ArrowElementProps) => {
   // 正交线在自动路由模式下，走廊内有障碍物移动时同步重算避障路径（仅在走廊签名变化时触发重渲）
   const [routeRevision, setRouteRevision] = useState(0);
   const routeSigRef = useRef("");
+  const checkedRoute = useRef<ReturnType<typeof ArrowUtil.getOrthogonalRouteContext> | null>(null);
   const elementRef = useRef(element);
   elementRef.current = element;
   useEffect(() => {
@@ -179,6 +180,8 @@ const ArrowElementComponent = memo((props: ArrowElementProps) => {
         id => BoardUtil.getElementById(board, id),
         elementRef.current
       );
+      if (checkedRoute.current === nextCtx) return;
+      checkedRoute.current = nextCtx;
       const sig = ArrowUtil.getOrthogonalRouteSignature(nextCtx);
       if (sig !== routeSigRef.current) {
         routeSigRef.current = sig;
@@ -203,6 +206,7 @@ const ArrowElementComponent = memo((props: ArrowElementProps) => {
       id => BoardUtil.getElementById(board, id),
       element
     );
+    checkedRoute.current = ctx;
     routeSigRef.current = ArrowUtil.getOrthogonalRouteSignature(ctx);
     return ctx;
     // routeRevision 驱动走廊障碍变化后重算

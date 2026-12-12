@@ -71,6 +71,23 @@ describe("白板列表数据投影", () => {
       const reopened = await sessions.open("A", saved.whiteboardContentIds[0], 1, "second");
       expect(reopened.identity.documentId).toBe(first.identity.documentId);
       expect(reopened.pageId).not.toBe(first.pageId);
+      // 旧页签的迟到写入不能把已删除页重新记为当前页。
+      expect(() =>
+        WhiteboardTable.rememberPage(db, board.id, board.whiteboardContentIds[0])
+      ).toThrow();
+      const [entry] = WhiteboardTable.getDirectory(db, board.id);
+      expect(entry.activeWhiteboardContentId).toBe(saved.whiteboardContentIds[0]);
+      expect(entry.whiteboardContentList).toEqual([
+        {
+          id: saved.whiteboardContentIds[0],
+          name: "第二页",
+          data: {
+            documentKind: "whiteboard",
+            documentId: first.identity.documentId,
+            pageId: reopened.pageId,
+          },
+        },
+      ]);
     } finally {
       doc.destroy();
       sessions.dispose();

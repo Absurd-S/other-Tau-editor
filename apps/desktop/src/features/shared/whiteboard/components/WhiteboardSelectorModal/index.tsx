@@ -13,7 +13,7 @@ import { Whiteboard as IWhiteboard } from "@/types";
 import { getAllWhiteboards } from "@/commands/white-board";
 import SelectWhiteboardModal from "@/components/SelectWhiteboardModal";
 import { WhiteboardInfoDialog } from "@/features/whiteboards/components/WhiteboardInfoDialog";
-import { useWhiteboardMutations, useWhiteboards } from "@/features/whiteboards/queries";
+import { useWhiteboardMutations, useWhiteboardDirectory } from "@/features/whiteboards/queries";
 import { rankTags } from "@/features/whiteboards/model";
 import { WHITEBOARD_CARD_HEIGHT } from "../WhiteboardCard";
 
@@ -35,7 +35,7 @@ const WhiteboardSelectorModal = ({
   const [allWhiteboards, setAllWhiteboards] = useState<IWhiteboard[]>([]);
   const [loadingWhiteboards, setLoadingWhiteboards] = useState(false);
   const mutations = useWhiteboardMutations();
-  const { items } = useWhiteboards();
+  const { items } = useWhiteboardDirectory();
   const knownTags = useMemo(() => rankTags(items ?? []).map(t => t.name), [items]);
 
   useEffect(() => {

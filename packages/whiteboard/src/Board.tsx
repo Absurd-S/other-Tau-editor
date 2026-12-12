@@ -1100,15 +1100,15 @@ class Board {
       (hasElementMutation || hasSelectionMutation) && data.selection?.selectedElements?.length
     );
     if (hasElementMutation && data.children.some(node => node.type === "arrow")) {
-      const arrows = new Map(
-        data.children.filter(node => node.type === "arrow").map(node => [node.id, node])
-      );
-      data.children = projectArrowTree(this, data.children, node => node.type === "arrow");
-      const projected = new Map(
-        data.children
-          .filter(node => arrows.has(node.id) && arrows.get(node.id) !== node)
-          .map(node => [node.id, node])
-      );
+      const before = data.children;
+      const order = BoardUtil.flatRootOrder(this.children, before);
+      data.children = projectArrowTree(this, before, node => node.type === "arrow", order);
+      if (order) BoardUtil.indexFlatProjection(data.children, order);
+      const projected = new Map<string, BoardElement>();
+      for (let i = 0; i < before.length; i++) {
+        if (before[i].type === "arrow" && before[i] !== data.children[i])
+          projected.set(before[i].id, data.children[i]);
+      }
       const inserted = new Set(metadata.insertedElements.map(node => node.id));
       const changed = new Map(
         metadata.changedElements.map(node => [node.id, projected.get(node.id) ?? node])
@@ -1490,7 +1490,16 @@ class Board {
     elements: BoardElement[],
     expandPixels = 100,
     vp = this.viewPort,
-    retention?: { previous: ReadonlySet<string>; current: Set<string> }
+    retention?: {
+      previous: ReadonlySet<string>;
+      current: Set<string>;
+      sameViewport?: {
+        roots: BoardElement[];
+        geometry: boolean;
+        richtext: boolean;
+        handwrite?: boolean;
+      };
+    }
   ): VisibleElementTree[] {
     // 剔除滞回：进入用紧盒（调用方缓冲），退出用宽盒（约半屏）。
     // 文档等重元素滑过剔除边界时若进出同盒，来回平移会反复卸载/重挂（首渲百 ms 级）；
@@ -1520,7 +1529,24 @@ class Board {
       inherited?: { x: number; y: number }
     ): VisibleElementTree[] => {
       const visited: VisibleElementTree[] = [];
-      for (const element of nodes) {
+      const previous = nodes === elements ? retention?.sameViewport : undefined;
+      for (let index = 0; index < nodes.length; index++) {
+        const element = nodes[index];
+        // 同一视口下，普通图形、手写和文本叶节点的边界只依赖自身，插件自定义边界与连线仍要重算。
+        if (
+          previous &&
+          previous.roots[index] === element &&
+          !element.children?.length &&
+          ((previous.geometry && element.type === "geometry") ||
+            (previous.richtext && element.type === "richtext") ||
+            (previous.handwrite && element.type === "handwrite"))
+        ) {
+          if (retention?.previous.has(element.id)) {
+            retention.current.add(element.id);
+            visited.push({ element, children: [] });
+          }
+          continue;
+        }
         const offset = this.framePresentation.offset(element) ?? inherited;
         const visibleChildren =
           element.children && element.children.length > 0 ? visit(element.children, offset) : [];

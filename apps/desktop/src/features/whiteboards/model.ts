@@ -119,7 +119,7 @@ export interface TagStat {
 }
 
 /** 标签按使用次数降序，同次数按名称 */
-export function rankTags(items: WhiteboardItem[]): TagStat[] {
+export function rankTags(items: Pick<WhiteboardItem, "tags">[]): TagStat[] {
   const counts = new Map<string, number>();
   for (const item of items)
     for (const tag of item.tags) counts.set(tag, (counts.get(tag) ?? 0) + 1);
@@ -128,7 +128,7 @@ export function rankTags(items: WhiteboardItem[]): TagStat[] {
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "zh-CN"));
 }
 
-export const untaggedCount = (items: WhiteboardItem[]) =>
+export const untaggedCount = (items: Pick<WhiteboardItem, "tags">[]) =>
   items.filter(item => item.tags.length === 0).length;
 
 /** 规整用户输入的标签：去首尾空白、去空、去重（保持顺序） */

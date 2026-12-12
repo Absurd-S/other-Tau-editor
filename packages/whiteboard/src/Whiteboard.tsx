@@ -43,6 +43,7 @@ import {
   BOARD_TO_CONTAINER,
   DEFAULT_GRID_SIZE,
   FIT_VIEW_PADDING,
+  HANDWRITE_TOOL_ID,
 } from "./constants";
 import { createConnectPointOwnerStore } from "./utils/ConnectPointOwner";
 import { createWheelGestureHandler } from "./utils/wheelGesture";
@@ -404,6 +405,18 @@ const WhiteboardCanvas = forwardRef<WhiteboardRef, WhiteboardProps & { board: Bo
 
     // 获取画板数据
     const canvasSnapshot = useCanvasSnapshot(board);
+    const drawingInk = useSyncExternalStore(
+      useCallback(
+        listener => {
+          board.on("active-tool:change", listener);
+          return () => {
+            board.off("active-tool:change", listener);
+          };
+        },
+        [board]
+      ),
+      () => board.activeTool === HANDWRITE_TOOL_ID
+    );
     useSyncExternalStore(
       useCallback(
         listener => {
@@ -939,6 +952,11 @@ const WhiteboardCanvas = forwardRef<WhiteboardRef, WhiteboardProps & { board: Bo
 
                           <div
                             data-whiteboard-stage
+                            data-handwrite={
+                              !documentTooNew && !readonly && !isPresentationMode && drawingInk
+                                ? ""
+                                : undefined
+                            }
                             className="absolute inset-0 overflow-hidden"
                             onMouseDownCapture={event => {
                               // 阻止 Windows/Linux Chromium 中键自动滚屏（含命中子元素时）

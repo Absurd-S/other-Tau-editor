@@ -11,8 +11,7 @@ import { createPortal } from "react-dom";
 import { useMemoizedFn } from "ahooks";
 
 import { ARROW_CONNECT_POINT_FILL, ARROW_CONNECT_POINT_RADIUS } from "../../constants";
-import { allowsElementInteraction } from "../../constants/tools";
-import { useActiveTool, useBoard, useBoardState, usePresentationState } from "../../hooks";
+import { useBoard, useBoardState, usePresentationState } from "../../hooks";
 import type { BoardElement, Point } from "../../types";
 import ArrowConnectPoint from "../ArrowConnectPoint";
 import { ArrowConnectPointOverlayContext, StaticSelectionContext } from "../../context";
@@ -59,60 +58,83 @@ const removeMediaQueryChangeListener = (mediaQuery: MediaQueryList, listener: ()
   mediaQuery.removeListener(listener);
 };
 
-const useSupportsHoverPointer = () => {
-  const [supportsHover, setSupportsHover] = useState(() => supportsHoverPointer());
+const hoverListeners = new Set<() => void>();
+let hoverMedia: MediaQueryList[] = [];
+let hoverSupported: boolean | undefined;
+function refreshHover() {
+  hoverSupported = supportsHoverPointer();
+  hoverListeners.forEach(listener => listener());
+}
+function subscribeHover(listener: () => void) {
+  if (!hoverListeners.size && typeof window !== "undefined" && window.matchMedia) {
+    hoverMedia = [
+      "(hover: hover)",
+      "(any-hover: hover)",
+      "(pointer: coarse)",
+      "(any-pointer: fine)",
+    ].map(query => window.matchMedia(query));
+    hoverMedia.forEach(media => addMediaQueryChangeListener(media, refreshHover));
+    hoverSupported = supportsHoverPointer();
+  }
+  hoverListeners.add(listener);
+  return () => {
+    hoverListeners.delete(listener);
+    if (!hoverListeners.size) {
+      hoverMedia.forEach(media => removeMediaQueryChangeListener(media, refreshHover));
+      hoverMedia = [];
+      hoverSupported = undefined;
+    }
+  };
+}
+const useSupportsHoverPointer = () =>
+  useSyncExternalStore(
+    subscribeHover,
+    () => hoverSupported ?? supportsHoverPointer(),
+    () => false
+  );
 
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+const subscribeNone = () => () => {};
 
-    const mediaQueries = [
-      window.matchMedia("(hover: hover)"),
-      window.matchMedia("(any-hover: hover)"),
-      window.matchMedia("(pointer: coarse)"),
-      window.matchMedia("(any-pointer: fine)"),
-    ];
-    const handleMediaQueryChange = () => {
-      setSupportsHover(supportsHoverPointer());
-    };
-
-    mediaQueries.forEach(mediaQuery => {
-      addMediaQueryChangeListener(mediaQuery, handleMediaQueryChange);
-    });
-
-    return () => {
-      mediaQueries.forEach(mediaQuery => {
-        removeMediaQueryChangeListener(mediaQuery, handleMediaQueryChange);
-      });
-    };
-  }, []);
-
-  return supportsHover;
-};
-
-const useIsConnectPointOwner = (elementId: string) => {
+// 未命中的元素只需要跟踪悬停归属。拖动中的起点要存活到同一指针结束。
+const ArrowConnectPointGroup = memo((props: ArrowConnectPointGroupProps) => {
   const store = useBoardState().connectPointOwnerStore;
+  const isOwner = useSyncExternalStore(
+    store?.subscribe ?? subscribeNone,
+    () => store?.getOwner() === props.element.id,
+    () => false
+  );
+  const [dragging, setDragging] = useState(false);
+  if (!props.isSelected && !isOwner && !dragging) return null;
+  return <ActiveConnectPoints {...props} dragging={dragging} setDragging={setDragging} />;
+});
 
-  const subscribe = useMemoizedFn((listener: () => void) => {
-    if (!store) return () => {};
-    return store.subscribe(listener);
+function ActiveConnectPoints({
+  element,
+  points,
+  isSelected,
+  disabled = false,
+  onReleaseInSpace,
+  dragging,
+  setDragging,
+}: ArrowConnectPointGroupProps & { dragging: boolean; setDragging: (value: boolean) => void }) {
+  const elementId = element.id;
+  const store = useBoardState().connectPointOwnerStore;
+  const supportsHover = useSupportsHoverPointer();
+  const overlayRef = useContext(ArrowConnectPointOverlayContext);
+  const { isPresentationMode } = usePresentationState();
+  const board = useBoard();
+  const isolated = useContext(StaticSelectionContext);
+  const subscribeSelection = useMemoizedFn((listener: () => void) => {
+    board.on("selection:change", listener);
+    return () => board.off("selection:change", listener);
   });
-
-  const getSnapshot = useMemoizedFn(() => store?.getOwner() === elementId);
-
-  return useSyncExternalStore(subscribe, getSnapshot, () => false);
-};
-
-const useConnectPointVisibility = ({
-  elementId,
-  enabled,
-}: {
-  elementId: string;
-  enabled: boolean;
-}) => {
-  const store = useBoardState().connectPointOwnerStore;
-  const isOwner = useIsConnectPointOwner(elementId);
-  const [isDraggingFromConnectPoint, setIsDraggingFromConnectPoint] = useState(false);
-  const isDraggingRef = useRef(false);
+  const hasSelectedArrow = useSyncExternalStore(
+    subscribeSelection,
+    () => !isolated && board.selection.selectedElements.some(element => element.type === "arrow"),
+    () => false
+  );
+  const isConnectPointDisabled = disabled || isPresentationMode;
+  const dragCount = useRef(0);
   const hoverCountRef = useRef(0);
   const handlePointPointerEnter = useMemoizedFn(() => {
     hoverCountRef.current += 1;
@@ -121,99 +143,32 @@ const useConnectPointVisibility = ({
 
   const handlePointPointerLeave = useMemoizedFn(() => {
     hoverCountRef.current = Math.max(0, hoverCountRef.current - 1);
-    if (hoverCountRef.current === 0 && !isDraggingRef.current) {
+    if (hoverCountRef.current === 0 && !dragCount.current) {
       store?.unlock(elementId);
     }
   });
 
   const handleConnectStart = useMemoizedFn(() => {
-    isDraggingRef.current = true;
-    setIsDraggingFromConnectPoint(true);
+    dragCount.current++;
+    setDragging(true);
     store?.lock(elementId);
+    return () => {
+      if (--dragCount.current) return;
+      setDragging(false);
+      if (!hoverCountRef.current) store?.unlock(elementId);
+    };
   });
 
   useEffect(() => {
-    if (!isDraggingFromConnectPoint) return;
-
-    const handlePointerEnd = () => {
-      isDraggingRef.current = false;
-      setIsDraggingFromConnectPoint(false);
-      if (hoverCountRef.current === 0) {
-        store?.unlock(elementId);
-      }
-    };
-
-    document.addEventListener("pointerup", handlePointerEnd);
-    document.addEventListener("pointercancel", handlePointerEnd);
-    window.addEventListener("blur", handlePointerEnd);
-    return () => {
-      document.removeEventListener("pointerup", handlePointerEnd);
-      document.removeEventListener("pointercancel", handlePointerEnd);
-      window.removeEventListener("blur", handlePointerEnd);
-    };
-  }, [elementId, isDraggingFromConnectPoint, store]);
-
-  useEffect(() => {
-    if (enabled || isDraggingRef.current) return;
+    if (dragging || (supportsHover && !isConnectPointDisabled && !hasSelectedArrow)) return;
     hoverCountRef.current = 0;
     store?.unlock(elementId);
-  }, [elementId, enabled, store]);
+  }, [elementId, dragging, supportsHover, isConnectPointDisabled, hasSelectedArrow, store]);
+  useEffect(() => () => store?.unlock(elementId), [elementId, store]);
 
-  return {
-    isOwner,
-    isDraggingFromConnectPoint,
-    handlePointPointerEnter,
-    handlePointPointerLeave,
-    handleConnectStart,
-  };
-};
-
-const ArrowConnectPointGroup = memo((props: ArrowConnectPointGroupProps) => {
-  const { element, points, isSelected, disabled = false, onReleaseInSpace } = props;
-
-  const supportsHover = useSupportsHoverPointer();
-  const overlayRef = useContext(ArrowConnectPointOverlayContext);
-  const activeTool = useActiveTool();
-  const { isPresentationMode } = usePresentationState();
-  const board = useBoard();
-  const isolated = useContext(StaticSelectionContext);
-  const selectedArrow = useMemoizedFn(
-    () => !isolated && board.selection.selectedElements.some(element => element.type === "arrow")
-  );
-  const selectedArrowRef = useRef(false);
-  const subscribeSelectedArrow = useMemoizedFn((listener: () => void) => {
-    const change = () => {
-      const next = selectedArrow();
-      if (selectedArrowRef.current === next) return;
-      selectedArrowRef.current = next;
-      listener();
-    };
-    board.on("selection:change", change);
-    return () => {
-      board.off("selection:change", change);
-    };
-  });
-  const hasSelectedArrow = useSyncExternalStore(subscribeSelectedArrow, selectedArrow, () => false);
-  selectedArrowRef.current = hasSelectedArrow;
-  const isCreatingElement = !allowsElementInteraction(activeTool);
-  const isInteractionSuppressed = hasSelectedArrow || isCreatingElement;
-  const isConnectPointDisabled = disabled || isPresentationMode;
-  const {
-    isOwner,
-    isDraggingFromConnectPoint,
-    handlePointPointerEnter,
-    handlePointPointerLeave,
-    handleConnectStart,
-  } = useConnectPointVisibility({
-    elementId: element.id,
-    enabled: supportsHover && !isConnectPointDisabled,
-  });
-
-  const isDisabledByDrop =
-    (isConnectPointDisabled || isInteractionSuppressed) && !isDraggingFromConnectPoint;
   const showConnectPoints =
     !isPresentationMode &&
-    (isSelected || (supportsHover && !isDisabledByDrop && (isOwner || isDraggingFromConnectPoint)));
+    (isSelected || (supportsHover && (dragging || (!isConnectPointDisabled && !hasSelectedArrow))));
   const overlayContainer = overlayRef?.current ?? null;
   const rotation = overlayContainer ? board.getRotation(element) : 0;
   const connectPointNodes = showConnectPoints
@@ -252,6 +207,6 @@ const ArrowConnectPointGroup = memo((props: ArrowConnectPointGroupProps) => {
         (overlayContainer ? createPortal(connectPointNodes, overlayContainer) : connectPointNodes)}
     </>
   );
-});
+}
 
 export default ArrowConnectPointGroup;

@@ -72,7 +72,7 @@ CPU 全部来自 `app.getAppMetrics()`，同时记录按整机归一的 `cpuMach
 
 ## 异常 CPU 调用栈
 
-异常片段根据原因 PID 选择可采样进程，优先 UI 阻塞/无响应，再考虑持续 CPU。新增原因通知采样器重新评估；unsupported、busy、cooldown 等暂未采样状态可在采集窗口内由后续信号或每 5 秒 tick 重新评估，已开始或完成的录制不重复启动。目标或跳过原因变化时保留最近 4 条跳过历史。主进程通过临时 worker 的 inspector `connectToMainThread()` 采样；renderer 使用 `webContents.debugger` 的 CDP Profiler。GPU、utility 与其他进程标为 unsupported-process，不将它们的高占用解释成 renderer 的 JS 热点。采样目标是该进程的 JavaScript 主线程，不涵盖 Web Worker、原生线程或 GPU 栈。
+异常片段根据原因 PID 选择可采样进程，优先 UI 阻塞/无响应，再考虑持续 CPU。渲染进程单独的堆增长照常触发异常留档，CPU 标记为 `skipped/heap-only`，保留采样预算。新增原因通知采样器重新评估；unsupported、busy、cooldown 等暂未采样状态可在采集窗口内由后续信号或每 5 秒 tick 重新评估，已开始或完成的录制不重复启动。目标或跳过原因变化时保留最近 4 条跳过历史。主进程通过临时 worker 的 inspector `connectToMainThread()` 采样；renderer 使用 `webContents.debugger` 的 CDP Profiler。GPU、utility 与其他进程标为 unsupported-process，不将它们的高占用解释成 renderer 的 JS 热点。采样目标是该进程的 JavaScript 主线程，不涵盖 Web Worker、原生线程或 GPU 栈。
 
 常态不开 profiler，不开调试端口。每次默认 5 秒，采样间隔 10,000µs；全局单任务、全局间隔至少 10 秒、同一进程冷却 5 分钟，滚动 30 分钟最多尝试 6 次；资格检查跳过不消耗尝试名额，长会话预算会恢复。已有启动 CPU profile、外部 inspector 或外部 renderer 调试会话时跳过；内部 Media 与 Profiler 通过所有权租约共用连接，消费者只释放自己的租约，最后一个消费者退出才断开连接。DevTools 打开或目标退出会使租约失效，不释放后来建立的外部连接。异常片段的 cpu 字段记录 buildId、目标、状态、时间与失败/跳过原因，CPU 结果更新会沿用原片段写盘，不递归触发新采样。关闭或目标失效时结束本次任务；重启后未完成 CPU 状态读取为 interrupted。
 

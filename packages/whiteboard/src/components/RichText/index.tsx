@@ -47,8 +47,7 @@ import {
   useInertControl,
   useSketch,
 } from "../../hooks";
-import { useBoardState } from "../../hooks/useBoardState";
-import { useZoom } from "../../hooks/useZoom";
+import { useIsLowZoom } from "../../hooks/useZoom";
 import { cn, toast, useScrollState } from "@tau/ui";
 
 const styles = {
@@ -174,8 +173,7 @@ const Richtext = (props: RichTextProps) => {
   const isArrowMoving = useArrowMove();
   const activeTool = useActiveTool();
   const isMoving = useElementMoving(elementId);
-  const zoom = useZoom();
-  const boardState = useBoardState();
+  const isLowZoom = useIsLowZoom();
 
   const textMode = activeTool === RICHTEXT_TOOL_ID;
   const { isSelected: selected, isSelecting } = useSelectState(elementId);
@@ -199,13 +197,7 @@ const Richtext = (props: RichTextProps) => {
     if (!collaborativeDocument) setInitialState(content);
   }, [content, collaborativeDocument]);
 
-  // 判断是否使用简化渲染
-  const useSimplifiedRender = useMemo(() => {
-    const { simplifiedRenderZoomThreshold } = boardState;
-    return (
-      zoom < simplifiedRenderZoomThreshold && !focus && !isSelected && !autoFocus && !focusPreview
-    );
-  }, [zoom, boardState, focus, isSelected, autoFocus, focusPreview]);
+  const useSimplifiedRender = isLowZoom && !focus && !isSelected && !autoFocus && !focusPreview;
 
   const simplifiedSkeletonMeta = useMemo(() => {
     if (!useSimplifiedRender) return null;

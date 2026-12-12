@@ -47,8 +47,16 @@ export const flatten = (nodes: readonly BoardElement[]): BoardElement[] => {
   return result;
 };
 
+// 正文增量只替换一个叶节点。连续键入直接读取这个节点，其余查询仍按当前树建索引。
+const editedLeaves = new WeakMap<BoardElement[], number>();
+export function indexBodyEdit(children: BoardElement[], at: number) {
+  editedLeaves.set(children, at);
+}
+
 const canvasIndexes = new WeakMap<BoardElement[], Map<string, BoardElement>>();
 export function canvasElement(children: BoardElement[], id: string) {
+  const at = editedLeaves.get(children);
+  if (at !== undefined && children[at]?.id === id) return children[at];
   let index = canvasIndexes.get(children);
   if (!index) {
     index = new Map(flatten(children).map(node => [node.id, node]));

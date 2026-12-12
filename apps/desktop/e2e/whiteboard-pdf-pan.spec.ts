@@ -309,7 +309,7 @@ test(
                     const now = performance.now();
                     worst = Math.max(worst, now - last);
                     last = now;
-                    if (now - started >= 500) resolve(worst);
+                    if (now - started >= 1000) resolve(worst);
                     else requestAnimationFrame(sample);
                   };
                   requestAnimationFrame(sample);
@@ -329,9 +329,7 @@ test(
           .poll(async () => (await card.boundingBox())!.x - before.x, { timeout: 3000 })
           .toBeGreaterThan(50);
         const releaseCheckMs = Math.round(performance.now() - beforeRelease);
-        const subsequentGapMs = Math.round(
-          await released.evaluate(measurement => measurement.tail)
-        );
+        const subsequentGapMs = await released.evaluate(measurement => measurement.tail);
         await released.dispose();
         console.log(
           "MIXED_ELEMENT_DRAG",
@@ -339,7 +337,7 @@ test(
             movingMs: Math.round(beforeRelease - dragStart),
             releaseCheckMs,
             subsequentGapMs,
-            releaseFrameMs: Math.round(releaseFrameMs),
+            releaseFrameMs,
             p95FrameMs: motion.p95FrameMs,
             maxFrameMs: motion.maxFrameMs,
           })

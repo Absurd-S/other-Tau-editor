@@ -912,22 +912,32 @@ const browserCapture: CaptureBlob = async (element, options) => {
 export function createExportExtension(captureBlob: CaptureBlob = browserCapture) {
   function ExportLayer() {
     const board = useBoard();
-    const [modal, setModal] = useState<ContextMenuModalPayload | null>(null);
+    const [dialog, setDialog] = useState<{
+      payload: ContextMenuModalPayload;
+      open: boolean;
+    } | null>(null);
     useEffect(() => {
       const open = (payload: ContextMenuModalPayload) => {
-        if (payload.type === "export-image") setModal(payload);
+        if (payload.type === "export-image") setDialog({ payload, open: true });
       };
       board.on("tau.modal.open", open);
       return () => board.off("tau.modal.open", open);
     }, [board]);
+    // 退场期间保留预览，动画结束后释放元素快照和离屏捕获订阅。
+    if (!dialog) return null;
     return (
       <ExportImageModal
-        open={!!modal}
+        open={dialog.open}
         board={board}
         captureBlob={captureBlob}
-        action={modal?.action}
-        selectedElementIds={modal?.selectedElementIds}
-        onClose={() => setModal(null)}
+        action={dialog.payload.action}
+        selectedElementIds={dialog.payload.selectedElementIds}
+        onClose={() =>
+          setDialog(current => (current === dialog ? { ...dialog, open: false } : current))
+        }
+        onAfterClose={() =>
+          setDialog(current => (current === dialog && !current.open ? null : current))
+        }
       />
     );
   }

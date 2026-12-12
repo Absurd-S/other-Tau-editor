@@ -323,6 +323,7 @@ const StyleSetterComponent: React.FC<GeometrySetterComponentProps> = ({ element,
   });
 
   const mode = inferMode(element);
+  const swatches = React.useMemo(() => toSwatches(MODE_COLORS[mode], mode, t), [mode, t]);
   const swatchKey = keyOf({
     fill: element.fill ?? "none",
     stroke: element.stroke ?? "currentColor",
@@ -398,7 +399,7 @@ const StyleSetterComponent: React.FC<GeometrySetterComponentProps> = ({ element,
         />
         <div className="mt-2.5">
           <SwatchRow
-            options={toSwatches(MODE_COLORS[mode], mode, t)}
+            options={swatches}
             value={hueIndex >= 0 ? swatchKey : null}
             onChange={pick}
             custom={{

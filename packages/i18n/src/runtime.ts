@@ -28,8 +28,16 @@ export function createI18nRuntime({ localeSource }: { localeSource: LocaleSource
       const cached = translators.get(definition);
       if (cached) return cached;
       const available = Object.keys(definition.resources);
-      const language = () =>
-        resolveLocale(localeSource.getSnapshot(), available, definition.fallbackLocale);
+      let locale = localeSource.getSnapshot();
+      let resolved = resolveLocale(locale, available, definition.fallbackLocale);
+      const language = () => {
+        const next = localeSource.getSnapshot();
+        if (next !== locale) {
+          resolved = resolveLocale(next, available, definition.fallbackLocale);
+          locale = next;
+        }
+        return resolved;
+      };
       const engine = createInstance();
       // 词典全部随定义提供，初始化和切换均不经过异步加载器。
       void engine.init({

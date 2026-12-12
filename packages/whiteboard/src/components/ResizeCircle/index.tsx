@@ -1,5 +1,4 @@
 import { useContext, useRef, memo } from "react";
-import { useMemoizedFn } from "ahooks";
 
 import { EHandlerPosition, Point } from "../../types";
 import { PointUtil } from "../../utils";
@@ -45,21 +44,11 @@ const ResizeCircle = memo((props: ResizeCircleProps) => {
   const locked = useContext(ElementLockedContext);
   const rotation = useContext(ElementRotationContext);
 
-  const handleOnResize = useMemoizedFn(
-    (startPoint: Point, endPoint: Point, isPreserveRatio?: boolean, isAdsorb?: boolean) => {
-      onResize(position, startPoint, endPoint, isPreserveRatio, isAdsorb);
-    }
-  );
-
-  const handleOnResizeEnd = useMemoizedFn((startPoint: Point, endPoint: Point) => {
-    onResizeEnd?.(position, startPoint, endPoint);
-  });
-
   useResize({
     ref,
     onResizeStart,
-    onResize: handleOnResize,
-    onResizeEnd: handleOnResizeEnd,
+    onResize: (...args) => onResize(position, ...args),
+    onResizeEnd: (...args) => onResizeEnd?.(position, ...args),
     afterResizeCommit,
   });
 

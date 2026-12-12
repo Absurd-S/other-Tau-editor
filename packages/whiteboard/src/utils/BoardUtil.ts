@@ -10,6 +10,28 @@ export class BoardUtil {
   private static parentIndexCache = new WeakMap<BoardElement[], Map<string, BoardElement>>();
   private static elementIndexCache = new WeakMap<BoardElement[], Map<string, BoardElement>>();
 
+  private static flatOrder = new WeakMap<BoardElement[], ReadonlyMap<string, number>>();
+
+  /** 连线投影前后只替换节点，扁平根序未变时路径索引仍有效。 */
+  static flatRootOrder(before: BoardElement[], after: BoardElement[]) {
+    let order = before.length === after.length ? this.flatOrder.get(before) : undefined;
+    for (let i = 0; i < after.length; i++) {
+      if (after[i].children?.length) return;
+      if (order && after[i].id !== before[i].id) order = undefined;
+    }
+    if (!order) {
+      const positions = new Map<string, number>();
+      for (let i = 0; i < after.length; i++) positions.set(after[i].id, i);
+      if (positions.size !== after.length) return;
+      order = positions;
+    }
+    return order;
+  }
+
+  static indexFlatProjection(children: BoardElement[], order: ReadonlyMap<string, number>) {
+    this.flatOrder.set(children, order);
+  }
+
   private static hitIndexCache = new WeakMap<
     Board,
     {
@@ -397,8 +419,9 @@ export class BoardUtil {
 
     const dfs = (node: BoardElement, insideContainer: boolean) => {
       if (insideContainer) ids.add(node.id);
-      const isContainer = capService.isContainer(node);
-      node.children?.forEach(child => dfs(child, insideContainer || isContainer));
+      if (!node.children?.length) return;
+      const nested = insideContainer || capService.isContainer(node);
+      node.children.forEach(child => dfs(child, nested));
     };
 
     board.children.forEach(root => dfs(root, false));
@@ -836,6 +859,11 @@ export class BoardUtil {
     reuseIndex = false
   ): BoardElement[] {
     // 框选时复用同一棵树的索引，内容持续变化时找到目标就停止，避免每帧建全量索引。
+    if (selected.length === 1 && !this.elementIndexCache.has(children)) {
+      const id = selected[0]?.id;
+      const root = children.find(node => node.id === id);
+      if (root) return [root];
+    }
     let resolved = reuseIndex ? this.elementIndex(children) : this.elementIndexCache.get(children);
     if (!resolved) {
       resolved = new Map();
@@ -857,6 +885,11 @@ export class BoardUtil {
   }
 
   static getElementById(board: Pick<Board, "children">, id: string): BoardElement | null {
+    const order = this.flatOrder.get(board.children);
+    if (order) {
+      const at = order.get(id);
+      return at === undefined ? null : board.children[at];
+    }
     return this.elementIndex(board.children).get(id) ?? null;
   }
 

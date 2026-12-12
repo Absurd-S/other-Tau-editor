@@ -183,7 +183,8 @@ describe("白板扩展契约", () => {
     const board = create();
     board.installExtensions([]);
     const api = board.extensions!.api;
-    expect(api.getSnapshot()).toBe(api.getSnapshot());
+    const snapshot = api.getSnapshot();
+    expect(api.getSnapshot()).toBe(snapshot);
     expect(() => {
       api.children[0].x = 999;
     }).toThrow();
@@ -194,6 +195,8 @@ describe("白板扩展契约", () => {
     expect(api).not.toHaveProperty("services");
     expect(api).not.toHaveProperty("getPlugin");
     expect(api.updateElement("a", { x: 42 })).toBe(true);
+    expect(snapshot.children[0].x).toBe(10);
+    expect(api.getSnapshot().children[0].x).toBe(42);
     expect(api.children[0].x).toBe(42);
   });
 

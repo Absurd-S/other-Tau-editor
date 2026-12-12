@@ -260,6 +260,8 @@ describe("Popover", () => {
     const h = render(<Controlled />);
     cleanups.push(h.cleanup);
     expect(h.card.hasAttribute("inert")).toBe(false);
+    // 初始即打开时，卡片要等触发器的 ref 就绪后才挂载，仍需接收键盘焦点。
+    expect(document.activeElement).toBe(h.card);
     const outsider = document.createElement("div");
     document.body.appendChild(outsider);
     outside(outsider);

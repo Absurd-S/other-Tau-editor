@@ -29,6 +29,7 @@ export class DraggingState implements InteractionState {
   isFinished = false;
 
   private moveElements: BoardElement[] | null = null;
+  private origins?: Map<string, { element: BoardElement; path: number[] | null }>;
   private coMovedArrows: CoMovedArrowSnapshot[] = [];
   private startPoint: { x: number; y: number } | null = null;
   private isHitSelected = false;
@@ -123,7 +124,34 @@ export class DraggingState implements InteractionState {
       e.preventDefault();
       window.getSelection?.()?.removeAllRanges();
     }
-    // 拖拽期间隐藏选中态，pointerup 时恢复（点选恢复由选择逻辑负责）
+    if (isHitSelectedGroupBounds || moveElements.length > 1 || moveElements[0].type === "frame")
+      state.clearSelection(board);
+    if (moveElements.length === 1 && moveElements[0].type === "frame") {
+      board.framePresentation.begin(moveElements[0]);
+      if (board.framePresentation.isMoving())
+        board.framePresentation.setFlush(() => state.flushFrame(board));
+    }
+    return state;
+  }
+
+  private originFor(board: Board, element: BoardElement) {
+    // 批量移除、重排或远端更新可能使上帧的路径失效。
+    if (!this.origins) {
+      this.origins = new Map();
+      for (const origin of this.moveElements ?? [])
+        this.origins.set(origin.id, { element: origin, path: null });
+    }
+    const entry = this.origins.get(element.id);
+    if (
+      entry &&
+      (!entry.path || PathUtil.getElement(board.children, entry.path)?.id !== element.id)
+    )
+      entry.path = PathUtil.getPathByElement(board, element);
+    return entry;
+  }
+
+  private clearSelection(board: Board) {
+    if (!board.selection.selectedElements.length) return;
     board.apply(
       {
         type: "set_selection",
@@ -135,12 +163,6 @@ export class DraggingState implements InteractionState {
       },
       false
     );
-    if (moveElements.length === 1 && moveElements[0].type === "frame") {
-      board.framePresentation.begin(moveElements[0]);
-      if (board.framePresentation.isMoving())
-        board.framePresentation.setFlush(() => state.flushFrame(board));
-    }
-    return state;
   }
 
   // 这里需要处理吸附后元素位置问题
@@ -306,7 +328,9 @@ export class DraggingState implements InteractionState {
     if (!this.isMoved) {
       const diffL = Math.hypot(offsetX, offsetY);
       if (diffL > 5) {
+        // 只有越过手势阈值才是拖拽；点选时保持原属性栏直到选区直接切换。
         this.isMoved = true;
+        this.clearSelection(board);
       }
     }
     if (!this.isMoved) return;
@@ -342,9 +366,8 @@ export class DraggingState implements InteractionState {
     >();
 
     movedElements.forEach(movedElement => {
-      const element = this.moveElements?.find(element => element.id === movedElement.id);
-      const path = PathUtil.getPathByElement(board, movedElement);
-      if (!path || !element) return;
+      const path = this.originFor(board, movedElement)?.path;
+      if (!path) return;
 
       // 有序容器的子元素：更新容器的拖拽反馈而不是元素位置
       const managedContainer = this.findManagedChildContainer(board, movedElement);
@@ -528,9 +551,9 @@ export class DraggingState implements InteractionState {
     const commitOps: Operation[] = [];
 
     movedElements.forEach(movedElement => {
-      const originElement = this.moveElements?.find(el => el.id === movedElement.id);
-      const path = PathUtil.getPathByElement(board, movedElement);
-      if (!path || !originElement) return;
+      const entry = this.originFor(board, movedElement);
+      if (!entry?.path) return;
+      const { element: originElement, path } = entry;
 
       // 有序容器的子元素在拖拽中不直接更新位置，
       // 交给容器移动/relayout 处理，因此这里跳过

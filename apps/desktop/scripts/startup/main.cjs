@@ -89,6 +89,7 @@ for (const channel of [
   "get-all-diary-segments-flat",
   "get-all-diary-tag-settings",
   "get-all-white-boards",
+  "get-white-board-directory",
   "todo:list-groups",
   "todo:list-archived-groups",
   "todo:list-items-by-type",

@@ -77,7 +77,15 @@ test("密集手写的桌面帧间隔与持久化采样点", async () => {
     await page.getByText("白板", { exact: true }).first().click();
     await page.locator("article[data-whiteboard-id]").filter({ hasText: title }).first().click();
     const root = page.locator("[data-whiteboard-root]:visible").first();
-    await root.getByRole("button", { name: "手写", exact: true }).click();
+    await (
+      await app.browserWindow(page)
+    ).evaluate(win => {
+      win.show();
+      win.focus();
+    });
+    await page.bringToFront();
+    const penTool = root.getByRole("button", { name: "手写", exact: true });
+    await penTool.click();
     if (mixed) {
       await expect(root.locator('[id^="rich-text-container-text-"]').first()).toBeVisible();
       await expect(root.locator("#frame-title-mixed-frame")).toBeVisible();
@@ -91,13 +99,6 @@ test("密集手写的桌面帧间隔与持久化采样点", async () => {
         : [12, 12, 72, 12, 12];
     if (longStroke) await page.getByRole("button", { name: "展开元素树" }).click();
     const box = (await root.boundingBox())!;
-    await (
-      await app.browserWindow(page)
-    ).evaluate(win => {
-      win.show();
-      win.focus();
-    });
-    await page.bringToFront();
     const captured = mixed
       ? await root.evaluateHandle(element => {
           const svg = element.querySelector<SVGSVGElement>("svg[data-whiteboard-canvas]")!;
@@ -137,6 +138,8 @@ test("密集手写的桌面帧间隔与持久化采样点", async () => {
         clickCount: 1,
       });
     for (let round = 0; round < 4; round++) {
+      // 工具点击未生效时笔事件会进入框选，不能将其计为手写。
+      await expect(penTool).toHaveAttribute("aria-pressed", "true");
       const profile = round === 0 && process.env.WHITEBOARD_INK_PROFILE;
       if (profile) {
         await cdp.send("Profiler.enable");

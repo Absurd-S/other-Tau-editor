@@ -36,6 +36,7 @@ import {
   projectWhiteboardRouting,
   sameWhiteboardParent,
   whiteboardParentKey,
+  type WhiteboardRouteNode,
   type WhiteboardRouting,
 } from "./whiteboard-projection";
 import type {
@@ -84,9 +85,9 @@ function geometry(value: WhiteboardGeometry): void {
   )
     throw new Error("白板几何无效");
 }
-function frozen<T>(value: T): T {
-  if (value && typeof value === "object") {
-    Object.values(value).forEach(frozen);
+function frozen<T>(value: T, reused?: ReadonlySet<object>): T {
+  if (value && typeof value === "object" && !reused?.has(value)) {
+    for (const child of Object.values(value)) frozen(child, reused);
     Object.freeze(value);
   }
   return value;
@@ -528,17 +529,23 @@ export class WhiteboardModel {
     if (marks.some(([, value]) => !scalarMark(value))) return;
     let formatBytes = bytes(edit.marks) + 64 * marks.length;
     let items = 0;
+    let tail: Y.Item | undefined;
     for (let item = content._start; item; item = item.right) {
       if (++items > 256) return;
       if (item.deleted) continue;
-      if (item.content instanceof Y.ContentString) continue;
+      if (item.content instanceof Y.ContentString) {
+        if (!item.right && item.id.client === this.doc.clientID) tail = item;
+        continue;
+      }
       if (!(item.content instanceof Y.ContentFormat) || !scalarMark(item.content.value)) return;
       formatBytes += bytes([item.content.key, item.content.value]) + 64;
     }
     // 每个物理项预留分裂引用、格式边界和删除区间的编码空间。临界时回退精确编码。
     const upperBytes = proof.upperBytes + 4 * (edit.text.length + formatBytes) + 128 * (items + 8);
     if (upperBytes > WHITEBOARD_LIMITS.documentBytes) return;
-    this.doc.transact(transaction => {
+    const oldLength = tail?.length ?? 0;
+    const atEnd = edit.offset === content.length;
+    const transaction = this.doc.transact(transaction => {
       if (
         transaction.changed.size ||
         transaction.deleteSet.clients.size ||
@@ -549,10 +556,36 @@ export class WhiteboardModel {
       if (edit.action === "insert")
         tree.insertText(edit.nodeId, edit.offset, edit.text, origin, edit.marks);
       else tree.deleteText(edit.nodeId, edit.offset, edit.text.length, origin);
+      return transaction;
     }, origin);
     const isolated =
       this.revision === proof.revision + 1 && this.doc.share.size === proof.rootCount;
-    if (isolated) this.translationBudget = { ...proof, upperBytes, revision: this.revision };
+    if (isolated) {
+      // V1 合并到已有字符串末项时，只增长 UTF-8 数据和长度前缀。准入仍使用上面的完整保守上界。
+      const merged =
+        atEnd &&
+        tail &&
+        edit.action === "insert" &&
+        !tail.right &&
+        !tail.deleted &&
+        tail.length === oldLength + edit.text.length &&
+        transaction.beforeState.get(tail.id.client) === tail.id.clock + oldLength &&
+        transaction.changed.size === 1 &&
+        Object.is(transaction.changed.keys().next().value, content) &&
+        !transaction.deleteSet.clients.size &&
+        transaction.afterState.size === transaction.beforeState.size &&
+        [...transaction.afterState].every(
+          ([client, end]) =>
+            end ===
+            (transaction.beforeState.get(client) ?? 0) +
+              (client === tail.id.client ? edit.text.length : 0)
+        );
+      this.translationBudget = {
+        ...proof,
+        upperBytes: merged ? proof.upperBytes + 4 * edit.text.length + 10 : upperBytes,
+        revision: this.revision,
+      };
+    }
     return { isolated };
   }
 
@@ -1469,7 +1502,31 @@ export class WhiteboardModel {
         this.elementUsage() + newElements > WHITEBOARD_LIMITS.elements
       )
         return;
-      return { ...proof, upperBytes };
+      const budget = { ...proof, upperBytes };
+      const base = this.structure;
+      if (base?.revision !== proof.revision || (existing && !base.nodes.has(strokeId)))
+        return { budget };
+
+      // 把小候选已验证的笔迹和分段写入同一份结构草稿，避免停笔后重读全部历史点。
+      const draft = new WhiteboardStructureDraft(base);
+      for (const plan of plans) {
+        const command = plan.command;
+        if (command.type === "create") {
+          if (base.references.has(`${plan.id}:${plan.token}`)) return;
+          draft.create(frozen(trial.snapshotElement(plan.id, [])), command.parent, command);
+        } else if (command.type === "set_node" && existing && command.patch.geometry) {
+          draft.patch(strokeId, { geometry: Object.freeze({ ...command.patch.geometry }) });
+        }
+      }
+      const next = draft.finish(proof.revision + 1);
+      return {
+        budget,
+        publish: () => {
+          next.commit();
+          for (const plan of plans)
+            if (plan.command.type === "create") base.references.add(`${plan.id}:${plan.token}`);
+        },
+      };
     } finally {
       trial.dispose();
       doc.destroy();
@@ -1506,7 +1563,8 @@ export class WhiteboardModel {
     const createdIds = plans
       .filter(plan => plan.command.type === "create" || plan.command.type === "create_page")
       .map(plan => plan.id);
-    const proof = additions.size || validate ? undefined : this.strokeTrial(plans);
+    const stroke = additions.size || validate ? undefined : this.strokeTrial(plans);
+    const proof = stroke?.budget;
     if (!proof) {
       const trial = this.clone();
       try {
@@ -1540,7 +1598,10 @@ export class WhiteboardModel {
     }, origin);
     const isolated =
       proof && this.revision === proof.revision + 1 && proof.rootCount === this.doc.share.size;
-    if (isolated) this.translationBudget = { ...proof, revision: this.revision };
+    if (isolated) {
+      stroke?.publish?.();
+      this.translationBudget = { ...proof, revision: this.revision };
+    }
     return Object.freeze({
       ...(isolated ? { isolatedStroke: true as const } : {}),
       createdIds: Object.freeze(createdIds),
@@ -1688,18 +1749,19 @@ export class WhiteboardModel {
     keys(value.parent, ["kind", "id"]);
     return value;
   }
-  private routing(): WhiteboardRouting {
+  private routing(unchanged?: ReadonlyMap<string, WhiteboardElementSnapshot>): WhiteboardRouting {
     const livePages = new Set(
       [...this.pages].filter(([, record]) => this.visible(record)).map(([key]) => key)
     );
-    const nodes = new Map(
-      [...this.elements]
-        .filter(([, record]) => this.visible(record))
-        .map(([key, record]) => [
-          key,
-          { placement: this.placement(record), contract: this.contract(record) },
-        ])
-    );
+    const nodes = new Map<string, WhiteboardRouteNode>();
+    for (const [key, record] of this.elements) {
+      const known = unchanged?.has(key);
+      if (!known && !this.visible(record)) continue;
+      const placement = known
+        ? (record.get("placement") as WhiteboardPlacement)
+        : this.placement(record);
+      nodes.set(key, { placement, contract: this.contract(record) });
+    }
     return projectWhiteboardRouting(nodes, livePages);
   }
   private destination(
@@ -2117,7 +2179,10 @@ export class WhiteboardModel {
       reclaimable ? { reclaimable } : undefined
     );
   }
-  private validateState(encodedBytes?: number): void {
+  protected validateState(
+    encodedBytes?: number,
+    unchanged?: ReadonlyMap<string, WhiteboardElementSnapshot>
+  ): void {
     if (
       (this.pages.size || this.elements.size || this.meta.has("profile")) &&
       this.meta.get("profile") !== PROFILE
@@ -2153,6 +2218,17 @@ export class WhiteboardModel {
       orderKeys.add(whiteboardParentKey({ kind: "page", id: pageId }));
     }
     for (const [elementId, record] of this.elements) {
+      const previous = unchanged?.get(elementId);
+      if (
+        previous &&
+        !previous.fieldBindings.body &&
+        !Object.keys(previous.fieldBindings.data).length
+      ) {
+        // 已接纳的无文字记录没有需要重新登记的根，仍参加全局位置对账。
+        placements.set(elementId, record.get("placement") as WhiteboardPlacement);
+        orderKeys.add(whiteboardParentKey({ kind: "element", id: elementId }));
+        continue;
+      }
       id(elementId);
       keys(Object.fromEntries(record), [
         "identity",
@@ -2184,12 +2260,14 @@ export class WhiteboardModel {
       keys(bindings.data, contract.textFields);
       if (!(record.get("data") instanceof Y.Map) || !(record.get("style") instanceof Y.Map))
         throw new Error("白板属性根无效");
-      const data = readWhiteboardData(record.get("data") as Y.Map<unknown>, field =>
-        assertWhiteboardDataPatch(contract, { [field]: [] })
-      );
-      for (const [key, value] of Object.entries(data))
-        assertWhiteboardDataPatch(contract, { [key]: value });
-      assertWhiteboardJson(Object.fromEntries(record.get("style") as Y.Map<unknown>));
+      if (!unchanged?.has(elementId)) {
+        const data = readWhiteboardData(record.get("data") as Y.Map<unknown>, field =>
+          assertWhiteboardDataPatch(contract, { [field]: [] })
+        );
+        for (const [key, value] of Object.entries(data))
+          assertWhiteboardDataPatch(contract, { [key]: value });
+        assertWhiteboardJson(Object.fromEntries(record.get("style") as Y.Map<unknown>));
+      }
       for (const field of contract.textFields) {
         const rootId = bindings.data[field];
         id(rootId);
@@ -2361,10 +2439,31 @@ export class WhiteboardModel {
     const stable = !this.doc._transaction && !this.doc._transactionCleanups.length;
     const cached = stable && (this.readIncrementalSnapshot() ?? this.snapshot);
     if (cached) return cached;
+    return this.buildSnapshot(stable);
+  }
+
+  protected buildSnapshot(
+    stable: boolean,
+    unchanged?: ReadonlyMap<string, WhiteboardElementSnapshot>
+  ) {
     const revision = this.revision;
-    const routing = this.routing();
-    const element = (id: string): WhiteboardElementSnapshot =>
-      this.snapshotElement(id, children({ kind: "element", id }), routing.recovered.get(id));
+    const routing = this.routing(unchanged);
+    const reused = unchanged && new Set<object>();
+    const element = (id: string): WhiteboardElementSnapshot => {
+      const nested = children({ kind: "element", id });
+      const reason = routing.recovered.get(id);
+      const previous = unchanged?.get(id);
+      if (
+        previous &&
+        previous.recoveryReason === reason &&
+        previous.children.length === nested.length &&
+        nested.every((child, index) => previous.children[index] === child)
+      ) {
+        reused?.add(previous);
+        return previous;
+      }
+      return this.snapshotElement(id, nested, reason);
+    };
     const children = (parent: WhiteboardParent): WhiteboardElementSnapshot[] =>
       this.order(parent)
         .toArray()
@@ -2375,7 +2474,7 @@ export class WhiteboardModel {
             selected &&
             sameWhiteboardParent(selected, parent) &&
             record &&
-            this.placement(record).token === reference.token
+            (record.get("placement") as WhiteboardPlacement).token === reference.token
           );
         })
         .map(reference => element(reference.id));
@@ -2397,29 +2496,39 @@ export class WhiteboardModel {
       children: children({ kind: "page", id: reference.id }),
       recovery: recovered(reference.id),
     }));
-    const snapshot = frozen({
-      title: this.title.toString(),
-      pages,
-      recovery: recovered(null),
-      ...(this.presentations.records.size ? { presentations: this.presentations.read() } : {}),
-    });
+    const snapshot = frozen(
+      {
+        title: this.title.toString(),
+        pages,
+        recovery: recovered(null),
+        ...(this.presentations.records.size ? { presentations: this.presentations.read() } : {}),
+      },
+      reused
+    );
     if (stable && revision === this.revision) this.snapshot = snapshot;
     return snapshot;
   }
 
   /** 服务端校验完整候选，已有记录的物理身份不能被普通更新替换。 */
   async validate(previous?: WhiteboardModel): Promise<void> {
+    await this.validateAndEncode(previous);
+  }
+
+  /** 隔离候选的容量检查和落盘使用同一份 V1 字节。 */
+  async validateAndEncode(previous?: WhiteboardModel): Promise<Uint8Array> {
     this.active();
     if (this.doc.store.pendingStructs || this.doc.store.pendingDs)
       throw new Error("MISSING_DEPENDENCIES");
     await validateContentContracts(this.contracts.toJSON());
-    this.validateState();
+    const state = Y.encodeStateAsUpdate(this.doc);
+    this.validateState(state.byteLength);
     if (previous) {
       for (const [key, value] of previous.contracts)
         if (!sharedValueEquals(value, this.contracts.get(key)))
           throw new Error("远端不能改写已有契约");
       previous.assertStableRecords(this);
     }
+    return state;
   }
 
   /** 因果缺口保存在有界内存队列；不物化、不记历史，也不冒充耐久接纳。 */

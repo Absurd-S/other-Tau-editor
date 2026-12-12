@@ -2,13 +2,13 @@ import type Database from "better-sqlite3";
 import * as Y from "yjs";
 import {
   whiteboardRelationKey,
-  type WhiteboardModel,
+  WhiteboardModel,
   type WhiteboardEntityRelation,
 } from "@tau/collaboration";
 import { ContentIdentityTable } from "../tables/content-identity";
 import type { WhiteboardDocumentIdentity } from "@/types/whiteboard-document";
 import type { JournalDocument, WhiteboardCheckpoint } from "./journal";
-import { stateHash } from "./journal";
+import { stateHash, matchesCheckpoint } from "./journal";
 import { prepareProjection, type PreparedProjection } from "./projection";
 
 export interface StoredWhiteboardDocument extends WhiteboardDocumentIdentity {
@@ -39,7 +39,7 @@ const parse = (databaseName: string, row: StoredRow): StoredWhiteboardDocument =
   revision: row.revision,
   hash: row.revision_hash,
   creationHash: row.creation_hash,
-  state: new Uint8Array(row.state),
+  state: new Uint8Array(row.state.buffer, row.state.byteOffset, row.state.byteLength),
   boardId: row.board_id,
 });
 
@@ -56,13 +56,24 @@ export class WhiteboardDocumentRepository {
     readonly databaseName: string,
     private readonly counts?: WhiteboardRelationCounter
   ) {}
-  read(documentId: string): StoredWhiteboardDocument | null {
+  read(
+    documentId: string,
+    verified?: Pick<JournalDocument, "hash" | "state">
+  ): StoredWhiteboardDocument | null {
     const row = this.db
       .prepare(
         "SELECT document_id,source_id,baseline_id,epoch,revision,revision_hash,creation_hash,state,board_id,board_created_at FROM whiteboard_documents WHERE document_id=?"
       )
       .get(documentId) as StoredRow | undefined;
     if (!row) return null;
+    this.assertIdentity(row);
+    if (!matchesCheckpoint(row.state, row.revision_hash, verified))
+      throw new Error("白板检查点摘要损坏");
+    return parse(this.databaseName, row);
+  }
+  private assertIdentity(
+    row: Pick<StoredRow, "source_id" | "baseline_id" | "board_id" | "board_created_at">
+  ): void {
     const identity = ContentIdentityTable.library(this.db);
     if (!identity || identity.sourceId !== row.source_id || identity.baselineId !== row.baseline_id)
       throw new Error("白板资料库基线已变化，旧材料须先保全");
@@ -72,8 +83,25 @@ export class WhiteboardDocumentRepository {
         .get(row.board_id) as { create_time: number } | undefined;
       if (board?.create_time !== row.board_created_at) throw new Error("白板拥有者已变化");
     }
-    if (stateHash(row.state) !== row.revision_hash) throw new Error("白板检查点摘要损坏");
-    return parse(this.databaseName, row);
+  }
+  /** 会话自愈前只读页面映射与拥有者，损坏的摘要由修复流程处理。 */
+  documentIdForOpen(contentId: number): string | undefined {
+    const row = this.db
+      .prepare(`
+      SELECT p.document_id,p.content_created_at,c.create_time,d.source_id,d.baseline_id,d.board_id,d.board_created_at
+      FROM whiteboard_document_pages p JOIN white_board_contents c ON c.id=p.content_id
+      LEFT JOIN whiteboard_documents d ON d.document_id=p.document_id WHERE p.content_id=?
+    `)
+      .get(contentId) as
+      | (Pick<
+          StoredRow,
+          "document_id" | "source_id" | "baseline_id" | "board_id" | "board_created_at"
+        > & { content_created_at: number; create_time: number })
+      | undefined;
+    if (!row) return;
+    if (row.content_created_at !== row.create_time) throw new Error("白板页面身份已变化");
+    this.assertIdentity(row);
+    return row.document_id;
   }
   byPage(contentId: number): { document: StoredWhiteboardDocument; pageId: string } | null {
     const row = this.db
@@ -132,8 +160,15 @@ export class WhiteboardDocumentRepository {
     }
     const library = ContentIdentityTable.library(this.db);
     if (!library) throw new Error("资料库尚未建立来源基线，不能隐式转换旧库");
-    const snapshot = model.read();
-    if (!snapshot.pages.length) throw new Error("白板至少需要一页");
+    const identity = {
+      databaseName: this.databaseName,
+      documentId,
+      sourceId: library.sourceId,
+      baselineId: library.baselineId,
+      epoch: 0,
+    };
+    const prepared = prepareProjection(identity, model, 0, state);
+    if (!prepared.pages.some(page => page.index >= 0)) throw new Error("白板至少需要一页");
     return this.db.transaction(() => {
       const now = Date.now();
       let boardId: number | null = null;
@@ -143,7 +178,7 @@ export class WhiteboardDocumentRepository {
             .prepare(
               "INSERT INTO white_boards(create_time,update_time,tags,title,description,snapshot,white_board_content_ids) VALUES(?,?,'[]',?,'','','[]')"
             )
-            .run(now, now, snapshot.title).lastInsertRowid
+            .run(now, now, prepared.title).lastInsertRowid
         );
       this.db
         .prepare("INSERT INTO whiteboard_documents VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?,?)")
@@ -156,20 +191,13 @@ export class WhiteboardDocumentRepository {
           boardId === null ? null : now,
           hash,
           hash,
-          Buffer.from(state),
-          JSON.stringify(model.contracts.toJSON()),
-          JSON.stringify(snapshot),
+          Buffer.from(state.buffer, state.byteOffset, state.byteLength),
+          prepared.contracts,
+          prepared.snapshot,
           now,
           now
         );
-      const identity = {
-        databaseName: this.databaseName,
-        documentId,
-        sourceId: library.sourceId,
-        baselineId: library.baselineId,
-        epoch: 0,
-      };
-      this.writeProjection(identity, model, 0, hash);
+      this.writeProjection(identity, 0, hash, prepared, undefined, true);
       const created = this.read(documentId);
       if (!created) throw new Error(`白板文档写入后读取失败：${documentId}`);
       return created;
@@ -208,9 +236,14 @@ export class WhiteboardDocumentRepository {
       if (this.read(previous.documentId)?.hash !== hash) throw new Error("白板清理读回失败");
     })();
   }
-  project(value: JournalDocument, model: WhiteboardModel, prepared?: PreparedProjection): void {
+  project(
+    value: JournalDocument,
+    model: WhiteboardModel | undefined,
+    prepared?: PreparedProjection,
+    verified?: JournalDocument
+  ): void {
     this.db.transaction(() => {
-      const current = this.read(value.documentId);
+      const current = this.read(value.documentId, verified);
       if (
         !current ||
         current.sourceId !== value.sourceId ||
@@ -221,7 +254,25 @@ export class WhiteboardDocumentRepository {
       if (current.revision === value.revision && current.hash === value.hash) return;
       if (current.revision !== value.projectedRevision || current.hash !== value.projectedHash)
         throw new Error("主库投影与本机日志分叉，不能用旧会话覆盖");
-      this.writeProjection(value, model, value.revision, value.hash, prepared);
+      const projection = prepared ?? (model && prepareProjection(value, model, value.revision));
+      if (projection) {
+        this.writeProjection(value, value.revision, value.hash, projection, current);
+        return;
+      }
+      // 只有故障恢复需要用已验证的耐久状态重建缺失投影。
+      const recovery = new WhiteboardModel(new Y.Doc({ gc: false }));
+      try {
+        Y.applyUpdate(recovery.doc, value.state);
+        this.writeProjection(
+          value,
+          value.revision,
+          value.hash,
+          prepareProjection(value, recovery, value.revision),
+          current
+        );
+      } finally {
+        recovery.doc.destroy();
+      }
     })();
   }
   installBaseline(
@@ -328,17 +379,18 @@ export class WhiteboardDocumentRepository {
             .prepare("INSERT INTO whiteboard_document_pages VALUES(?,?,?,?,1,0)")
             .run(target.documentId, page.pageId, page.contentId, page.createdAt);
       }
+      const identity = {
+        databaseName: this.databaseName,
+        documentId: target.documentId,
+        sourceId: library.sourceId,
+        baselineId: library.baselineId,
+        epoch: target.epoch,
+      };
       this.writeProjection(
-        {
-          databaseName: this.databaseName,
-          documentId: target.documentId,
-          sourceId: library.sourceId,
-          baselineId: library.baselineId,
-          epoch: target.epoch,
-        },
-        model,
+        identity,
         revision,
-        hash
+        hash,
+        prepareProjection(identity, model, revision, state)
       );
       // 未进入新投影的旧页仍保有原内容，但不再是可写页面。
       const pages = new Set(model.read().pages.map(page => page.id));
@@ -359,15 +411,15 @@ export class WhiteboardDocumentRepository {
   }
   private writeProjection(
     identity: WhiteboardDocumentIdentity,
-    model: WhiteboardModel,
     revision: number,
     hash: string,
-    prepared = prepareProjection(identity, model, revision)
+    prepared: PreparedProjection,
+    document = this.read(identity.documentId),
+    inserted = false
   ): void {
     const db = this.db,
       state = prepared.state;
     if (stateHash(state) !== hash) throw new Error("白板候选修订不匹配");
-    const document = this.read(identity.documentId);
     if (!document) throw new Error(`白板文档读取失败：${identity.documentId}`);
     const prior = db
       .prepare("SELECT * FROM whiteboard_entity_relations WHERE document_id=?")
@@ -404,6 +456,15 @@ export class WhiteboardDocumentRepository {
         ref.target.kind,
         ref.target.entityId
       );
+    // SQLite 将 BLOB 转为 TEXT 时按数据库编码解释，兼容非 UTF-8 的旧资料库。
+    const utf8 =
+      typeof prepared.snapshot !== "string" && db.pragma("encoding", { simple: true }) === "UTF-8";
+    const text = (value: string | Uint8Array) =>
+      typeof value === "string"
+        ? value
+        : utf8
+          ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+          : new TextDecoder().decode(value);
     const pageIds: number[] = [];
     for (const { pageId, title, index, data } of prepared.pages) {
       const now = Date.now();
@@ -418,9 +479,9 @@ export class WhiteboardDocumentRepository {
         const id = Number(
           db
             .prepare(
-              "INSERT INTO white_board_contents(create_time,update_time,name,data,ref_count,img_url) VALUES(?,?,?,?,1,'')"
+              "INSERT INTO white_board_contents(create_time,update_time,name,data,ref_count,img_url) VALUES(?,?,?,CAST(? AS TEXT),1,'')"
             )
-            .run(now, now, title, data).lastInsertRowid
+            .run(now, now, title, text(data)).lastInsertRowid
         );
         mapping = { content_id: id, content_created_at: now };
         db.prepare("INSERT INTO whiteboard_document_pages VALUES(?,?,?,?,?,?)").run(
@@ -438,29 +499,27 @@ export class WhiteboardDocumentRepository {
           .get(mapping.content_id) as { create_time: number } | undefined;
         if (row?.create_time !== mapping.content_created_at)
           throw new Error("白板页面被删除或重建");
-        db.prepare("UPDATE white_board_contents SET name=?,data=?,update_time=? WHERE id=?").run(
-          title,
-          data,
-          now,
-          mapping.content_id
-        );
+        db.prepare(
+          "UPDATE white_board_contents SET name=?,data=CAST(? AS TEXT),update_time=? WHERE id=?"
+        ).run(title, text(data), now, mapping.content_id);
         db.prepare(
           "UPDATE whiteboard_document_pages SET visible=?,page_index=? WHERE document_id=? AND page_id=?"
         ).run(index >= 0 ? 1 : 0, index, identity.documentId, pageId);
       }
       if (index >= 0) pageIds[index] = mapping.content_id;
     }
-    db.prepare(
-      "UPDATE whiteboard_documents SET revision=?,revision_hash=?,state=?,contracts=?,snapshot=?,update_time=? WHERE document_id=?"
-    ).run(
-      revision,
-      hash,
-      Buffer.from(state),
-      prepared.contracts,
-      prepared.snapshot,
-      Date.now(),
-      identity.documentId
-    );
+    if (!inserted)
+      db.prepare(
+        "UPDATE whiteboard_documents SET revision=?,revision_hash=?,state=?,contracts=?,snapshot=CAST(? AS TEXT),update_time=? WHERE document_id=?"
+      ).run(
+        revision,
+        hash,
+        Buffer.from(state.buffer, state.byteOffset, state.byteLength),
+        prepared.contracts,
+        text(prepared.snapshot),
+        Date.now(),
+        identity.documentId
+      );
     if (document.boardId !== null)
       db.prepare(
         "UPDATE white_boards SET title=?,white_board_content_ids=?,active_white_board_content_id=CASE WHEN active_white_board_content_id IN (SELECT content_id FROM whiteboard_document_pages WHERE document_id=? AND visible=1) THEN active_white_board_content_id ELSE ? END,update_time=? WHERE id=?"

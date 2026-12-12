@@ -55,6 +55,24 @@ async function rebuildFromSnapshot(row: Row): Promise<Uint8Array> {
   }
 }
 
+// 只缓存本进程完成过完整模型校验的字节摘要，不保留文档、宿主连接或数据内容。
+interface CheckpointFacts {
+  shared: boolean;
+  needsReclaim: boolean;
+  emptyHolds: boolean;
+}
+const validated = new Map<string, CheckpointFacts>();
+export const validatedCheckpoint = (hash: string) => validated.get(hash);
+
+export function rememberValidatedCheckpoint(hash: string, facts: CheckpointFacts): void {
+  validated.delete(hash);
+  validated.set(hash, facts);
+  if (validated.size > 64) {
+    const first = validated.keys().next();
+    if (!first.done) validated.delete(first.value);
+  }
+}
+
 export async function loadWhiteboardCheckpoint(state: Uint8Array): Promise<WhiteboardModel> {
   assertWhiteboardBudget({ documentBytes: state.byteLength });
   const doc = new Y.Doc({ gc: false }),
@@ -71,6 +89,7 @@ export async function loadWhiteboardCheckpoint(state: Uint8Array): Promise<White
 }
 
 export interface CheckedCheckpoint {
+  bytes: number;
   hash: string;
   model: WhiteboardModel;
 }
@@ -86,17 +105,27 @@ export async function repairWhiteboardDocument(
   documentId: string,
   backupDirectory: string
 ): Promise<CheckedCheckpoint | undefined> {
-  const row = db
-    .prepare("SELECT * FROM whiteboard_documents WHERE document_id=?")
-    .get(documentId) as Row | undefined;
-  if (!row) return;
-  if (stateHash(row.state) === row.revision_hash) {
+  const checkpoint = db
+    .prepare("SELECT revision_hash,state FROM whiteboard_documents WHERE document_id=?")
+    .get(documentId) as Pick<Row, "revision_hash" | "state"> | undefined;
+  if (!checkpoint) return;
+  if (stateHash(checkpoint.state) === checkpoint.revision_hash) {
+    if (validated.has(checkpoint.revision_hash)) return;
     try {
-      return { hash: row.revision_hash, model: await loadWhiteboardCheckpoint(row.state) };
+      return {
+        hash: checkpoint.revision_hash,
+        bytes: checkpoint.state.length,
+        model: await loadWhiteboardCheckpoint(checkpoint.state),
+      };
     } catch {
       // 摘要一致也可能是不可解码的旧检查点，仍按快照备份修复。
     }
   }
+  const row = db
+    .prepare("SELECT * FROM whiteboard_documents WHERE document_id=?")
+    .get(documentId) as Row | undefined;
+  if (!row || row.revision_hash !== checkpoint.revision_hash || !row.state.equals(checkpoint.state))
+    throw new Error("白板在修复期间已变化，请重试");
   const state = await rebuildFromSnapshot(row);
   mkdirSync(backupDirectory, { recursive: true, mode: 0o700 });
   writeFileSync(
@@ -106,9 +135,16 @@ export async function repairWhiteboardDocument(
   );
   db.transaction(() => {
     const current = db
-      .prepare("SELECT revision_hash FROM whiteboard_documents WHERE document_id=?")
-      .get(documentId) as { revision_hash: string } | undefined;
-    if (current?.revision_hash !== row.revision_hash)
+      .prepare(
+        "SELECT revision_hash,state,contracts,snapshot FROM whiteboard_documents WHERE document_id=?"
+      )
+      .get(documentId) as Row | undefined;
+    if (
+      current?.revision_hash !== row.revision_hash ||
+      !current.state.equals(row.state) ||
+      current.snapshot !== row.snapshot ||
+      current.contracts !== row.contracts
+    )
       throw new Error("白板在修复期间已变化，请重试");
     db.prepare(
       "UPDATE whiteboard_documents SET revision_hash=?,state=?,update_time=? WHERE document_id=?"

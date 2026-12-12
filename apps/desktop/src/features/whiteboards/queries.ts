@@ -9,10 +9,12 @@ import {
   duplicateSubWhiteboard,
   getAllWhiteboards,
   getWhiteboardById,
+  getWhiteboardDirectory,
   getWhiteboardByContentId,
   renameSubWhiteboard,
   reorderSubWhiteboard,
   setActiveSubWhiteboard,
+  rememberWhiteboardPage,
   getFileBaseName,
   getProjectById,
   getProjectItemByRef,
@@ -31,7 +33,7 @@ import { whiteboardShareStatusKey } from "@/services/whiteboard-documents/keys";
 import useSettingStore from "@/stores/useSettingStore";
 import { WHITEBOARD_DOCUMENT_VERSION } from "@tau/whiteboard";
 import type { ContentEntityTarget } from "@tau/db-schema/content-identities";
-import type { Whiteboard, WhiteboardPageHeader } from "@/types";
+import type { Whiteboard, WhiteboardDirectoryEntry, WhiteboardPageHeader } from "@/types";
 import { toast } from "@tau/ui";
 import { normalizeTags, toItem, type WhiteboardItem } from "./model";
 
@@ -59,7 +61,7 @@ const unsubscribeProjected = onWhiteboardDocumentProjected(
           void appQueryClient.invalidateQueries({
             predicate: ({ queryKey, state }) => {
               if (queryKey[0] !== "whiteboards" || !queryKey.includes(databaseName)) return false;
-              if (queryKey[1] === "list") return true;
+              if (queryKey[1] === "list") return queryKey[3] !== "directory";
               if (queryKey[1] !== "detail" && queryKey[1] !== "owner") return false;
               const cached = state.data as Whiteboard | null | undefined;
               return !cached?.documentId || documents.has(cached.documentId);
@@ -92,6 +94,8 @@ import.meta.hot?.dispose(() => {
 });
 
 const listKey = (database: string) => ["whiteboards", "list", database] as const;
+const directoryKey = (database: string) => [...listKey(database), "directory"] as const;
+const tabsKey = (database: string, id: number) => ["whiteboards", "tabs", database, id] as const;
 const detailKey = (database: string, id: number) =>
   ["whiteboards", "detail", database, id] as const;
 const contentTargetKey = (target: ContentEntityTarget) =>
@@ -116,9 +120,20 @@ export function useWhiteboards() {
   return { items: query.data ?? null, loading: query.isPending };
 }
 
+export function useWhiteboardDirectory() {
+  const database = useSettingStore(state => state.setting.database.active);
+  const query = useQuery({
+    queryKey: directoryKey(database),
+    queryFn: () => (hasBridge ? getWhiteboardDirectory() : []),
+    staleTime: 30_000,
+    refetchOnWindowFocus: true,
+  });
+  return { items: query.data ?? null, loading: query.isPending };
+}
+
 /** 侧栏标签子项槽「是否有内容」：有白板带标签才展开 */
 export function useWhiteboardNavHasContent() {
-  const { items } = useWhiteboards();
+  const { items } = useWhiteboardDirectory();
   return Boolean(items?.some(item => item.tags.length > 0));
 }
 
@@ -155,7 +170,9 @@ export function useWhiteboardMutations() {
       client.setQueryData<WhiteboardItem[]>(listKey(database), prev =>
         prev?.map(item => (item.id === board.id ? toItem(board) : item))
       );
+      client.setQueryData(tabsKey(database, board.id), board);
       client.setQueryData(detailKey(database, board.id), board);
+      void client.invalidateQueries({ queryKey: directoryKey(database) });
     };
     const updateMeta = async (
       id: number,
@@ -209,13 +226,14 @@ export function useWhiteboardMutations() {
 
       async remove(item: WhiteboardItem) {
         await deleteWhiteboard(item.id);
+        void client.invalidateQueries({ queryKey: directoryKey(database) });
         client.setQueryData<WhiteboardItem[]>(listKey(database), prev =>
           prev?.filter(x => x.id !== item.id)
         );
       },
 
       /** 从所有白板上摘掉这个标签（侧栏子项右键「清理」） */
-      async clearTag(name: string, items: WhiteboardItem[]) {
+      async clearTag(name: string, items: Pick<WhiteboardItem, "id" | "tags">[]) {
         for (const item of items) {
           if (!item.tags.includes(name)) continue;
           await updateMeta(item.id, { tags: item.tags.filter(t => t !== name) });
@@ -228,6 +246,17 @@ export function useWhiteboardMutations() {
 /* ───────── 详情（多页） ───────── */
 
 /** 一块白板及其页顺序（详情页的页签栏用；页内容各自经 useWhiteboardContent 读取）；传 null 不查询 */
+export function useWhiteboardTabs(id: number | null) {
+  const database = useSettingStore(state => state.setting.database.active);
+  const query = useQuery({
+    queryKey: tabsKey(database, id ?? -1),
+    queryFn: async () => (await getWhiteboardDirectory(id ?? -1))[0] ?? null,
+    enabled: hasBridge && id !== null,
+  });
+  return { board: query.data ?? null, loading: query.isPending, error: query.isError };
+}
+
+/** 白板卡片需要封面、元素数和示意图。 */
 export function useWhiteboardDetail(id: number | null) {
   const database = useSettingStore(state => state.setting.database.active);
   const query = useQuery({
@@ -248,6 +277,7 @@ export function useWhiteboardPageMutations(boardId: number) {
 
   return useMemo(() => {
     const setBoard = (board: Whiteboard) => {
+      client.setQueryData(tabsKey(database, boardId), board);
       client.setQueryData(detailKey(database, boardId), board);
       void invalidateList(client);
     };
@@ -256,13 +286,28 @@ export function useWhiteboardPageMutations(boardId: number) {
     return {
       /** 记住停留的页（查看状态，不刷新更新时间） */
       async setActive(pageId: number) {
-        client.setQueryData<Whiteboard>(detailKey(database, boardId), prev =>
+        client.setQueryData<WhiteboardDirectoryEntry>(tabsKey(database, boardId), prev =>
           prev ? { ...prev, activeWhiteboardContentId: pageId } : prev
         );
         client.setQueryData<WhiteboardItem[]>(listKey(database), prev =>
           prev?.map(item => (item.id === boardId ? { ...item, activePageId: pageId } : item))
         );
-        await setActiveSubWhiteboard(boardId, pageId);
+        client.setQueryData<Whiteboard>(detailKey(database, boardId), prev =>
+          prev ? { ...prev, activeWhiteboardContentId: pageId } : prev
+        );
+        client.setQueryData<WhiteboardDirectoryEntry[]>(directoryKey(database), prev =>
+          prev?.map(item =>
+            item.id === boardId ? { ...item, activeWhiteboardContentId: pageId } : item
+          )
+        );
+        try {
+          await rememberWhiteboardPage(boardId, pageId);
+        } catch (error) {
+          void client.invalidateQueries({ queryKey: tabsKey(database, boardId) });
+          void client.invalidateQueries({ queryKey: detailKey(database, boardId) });
+          void client.invalidateQueries({ queryKey: listKey(database) });
+          throw error;
+        }
       },
 
       /** 新建空白页并设为当前页，返回新页 id */
@@ -296,7 +341,7 @@ export function useWhiteboardPageMutations(boardId: number) {
 
       async reorder(orderedIds: number[]) {
         // 先乐观排好，页签不跳回原位
-        client.setQueryData<Whiteboard>(detailKey(database, boardId), prev => {
+        client.setQueryData<WhiteboardDirectoryEntry>(tabsKey(database, boardId), prev => {
           if (!prev) return prev;
           const byId = new Map(prev.whiteboardContentList.map(p => [p.id, p]));
           return {

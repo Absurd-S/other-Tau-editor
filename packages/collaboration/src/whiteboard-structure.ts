@@ -86,6 +86,7 @@ export class WhiteboardStructureDraft {
   readonly parents = new Map<string, WhiteboardParent>();
   readonly removed = new Set<string>();
   private lists = new Map<string, string[]>();
+  private lastRemoval = 0;
   private dirty = new Set<string>();
   private dirtyPages = new Set<string>();
   constructor(readonly base: WhiteboardStructure) {
@@ -170,14 +171,20 @@ export class WhiteboardStructureDraft {
     this.dirty.add(node.id);
     this.insert(node.id, parent, anchor);
   }
-  move(id: string, parent: WhiteboardParent, anchor: WhiteboardAnchor) {
-    this.anchor(parent, anchor, id);
+  private detach(id: string, action: "移动" | "删除") {
     const previous = this.parent(id);
-    const list = this.list(previous),
-      at = list.indexOf(id);
-    if (at < 0) throw new Error("白板移动目标不在原父级");
+    const list = this.list(previous);
+    // 连续收纳和解散通常按兄弟正序或逆序执行，只有身份吻合才能沿用上次位置。
+    let at = this.lastRemoval;
+    if (list[at] !== id) at = at > 0 && list[at - 1] === id ? at - 1 : list.indexOf(id);
+    if (at < 0) throw new Error(`白板${action}目标不在原父级`);
+    this.lastRemoval = at;
     list.splice(at, 1);
     this.mark(previous);
+  }
+  move(id: string, parent: WhiteboardParent, anchor: WhiteboardAnchor) {
+    this.anchor(parent, anchor, id);
+    this.detach(id, "移动");
     this.insert(id, parent, anchor);
   }
   patch(id: string, patch: Partial<WhiteboardElementSnapshot>) {
@@ -186,14 +193,7 @@ export class WhiteboardStructureDraft {
     this.mark(this.parent(id));
   }
   remove(ids: readonly string[]) {
-    for (const id of ids) {
-      const parent = this.parent(id),
-        list = this.list(parent);
-      const at = list.indexOf(id);
-      if (at < 0) throw new Error("白板删除目标不在原父级");
-      list.splice(at, 1);
-      this.mark(parent);
-    }
+    for (const id of ids) this.detach(id, "删除");
     ids.forEach(id => this.removed.add(id));
   }
   hasOrphans() {

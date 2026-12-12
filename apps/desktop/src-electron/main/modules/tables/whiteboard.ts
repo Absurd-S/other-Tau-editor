@@ -5,7 +5,7 @@ import {
 import { assertLegacyWhiteboard, assertLegacyWhiteboardPage } from "../whiteboard-document-guard";
 import Database from "better-sqlite3";
 import type { ContentEntityTarget } from "@tau/db-schema/content-identities";
-import { Whiteboard, WhiteboardContent } from "@/types";
+import { Whiteboard, WhiteboardContent, type WhiteboardDirectoryEntry } from "@/types";
 import Operation from "./operation";
 import Project from "./project";
 import WhiteboardContentTable from "./white-board-content";
@@ -61,6 +61,7 @@ export default class WhiteboardTable {
         (await import("../whiteboard-documents")).default.deleteBoard(db, id)
       ),
       "get-white-board-by-id": this.getWhiteboard.bind(this),
+      "get-white-board-directory": this.getDirectory.bind(this),
       "get-all-white-boards": this.getAllWhiteboards.bind(this),
       "update-white-board": this.updateWhiteboard.bind(this),
       "update-white-board-meta": this.updateWhiteboardMeta.bind(this),
@@ -70,6 +71,7 @@ export default class WhiteboardTable {
       "delete-sub-white-board": this.deleteSubWhiteboard.bind(this),
       "update-sub-white-board": this.updateSubWhiteboard.bind(this),
       "set-active-sub-white-board": this.setActiveSubWhiteboard.bind(this),
+      "remember-white-board-page": this.rememberPage.bind(this),
       "reorder-sub-white-board": this.reorderSubWhiteboard.bind(this),
       "rename-sub-white-board": this.renameSubWhiteboard.bind(this),
       "duplicate-sub-white-board": this.duplicateSubWhiteboard.bind(this),
@@ -455,16 +457,33 @@ export default class WhiteboardTable {
     whiteboardId: number,
     whiteboardContentId: number | null
   ): Whiteboard {
-    const whiteboard = this.getWhiteboard(db, whiteboardId);
-    if (
-      whiteboardContentId !== null &&
-      !whiteboard.whiteboardContentIds.includes(whiteboardContentId)
-    ) {
+    return db.transaction(() => {
+      this.rememberPage(db, whiteboardId, whiteboardContentId);
+      return this.getWhiteboard(db, whiteboardId);
+    })();
+  }
+
+  static rememberPage(
+    db: Database.Database,
+    whiteboardId: number,
+    whiteboardContentId: number | null
+  ): void {
+    const row = db
+      .prepare(
+        "SELECT white_board_content_ids,active_white_board_content_id FROM white_boards WHERE id=?"
+      )
+      .get(whiteboardId) as
+      | { white_board_content_ids: string; active_white_board_content_id: number | null }
+      | undefined;
+    if (!row) throw new Error(`Whiteboard with id ${whiteboardId} not found`);
+    const ids: number[] = JSON.parse(row.white_board_content_ids || "[]");
+    if (whiteboardContentId !== null && !ids.includes(whiteboardContentId)) {
       throw new Error(
         `Whiteboard content ${whiteboardContentId} not found in whiteboard ${whiteboardId}`
       );
     }
 
+    if (row.active_white_board_content_id === whiteboardContentId) return;
     // 停留在哪一页是查看状态，不算修改：不刷新 update_time（否则只是翻看也会排到「最近更新」最前）
     const stmt = db.prepare(`
       UPDATE white_boards
@@ -472,8 +491,6 @@ export default class WhiteboardTable {
       WHERE id = ?
     `);
     stmt.run(whiteboardContentId, whiteboardId);
-
-    return this.getWhiteboard(db, whiteboardId);
   }
 
   static reorderSubWhiteboard(
@@ -547,6 +564,49 @@ export default class WhiteboardTable {
       view === "preview" ? contentList.map(toListContent) : contentList;
 
     return this.parseWhiteboard(whiteboard);
+  }
+
+  static getDirectory(db: Database.Database, id?: number): WhiteboardDirectoryEntry[] {
+    const entries = db
+      .prepare(`
+      SELECT b.id,b.title,b.description,b.tags,b.white_board_content_ids,
+             b.active_white_board_content_id,d.document_id
+      FROM white_boards b LEFT JOIN whiteboard_documents d ON d.board_id=b.id
+      ${id === undefined ? "" : "WHERE b.id=?"}
+    `)
+      .all(...(id === undefined ? [] : [id])) as SqliteRow[];
+    const page = db.prepare(`
+      SELECT c.name,p.document_id,p.page_id FROM white_board_contents c
+      LEFT JOIN whiteboard_document_pages p ON p.content_id=c.id AND p.content_created_at=c.create_time
+      WHERE c.id=?
+    `);
+    return entries.map(row => {
+      const board = this.parseWhiteboard(row);
+      return {
+        id: board.id,
+        documentId: board.documentId,
+        title: board.title,
+        description: board.description,
+        tags: board.tags,
+        activeWhiteboardContentId: board.activeWhiteboardContentId,
+        whiteboardContentIds: board.whiteboardContentIds,
+        whiteboardContentList: board.whiteboardContentIds.flatMap(id => {
+          const header = page.get(id) as
+            | { name: string; document_id: string | null; page_id: string | null }
+            | undefined;
+          if (!header) return [];
+          const data =
+            header.document_id && header.page_id
+              ? {
+                  documentKind: "whiteboard",
+                  documentId: header.document_id,
+                  pageId: header.page_id,
+                }
+              : {};
+          return [{ id, name: header.name, data }];
+        }),
+      };
+    });
   }
 
   static getAllWhiteboards(db: Database.Database): Whiteboard[] {

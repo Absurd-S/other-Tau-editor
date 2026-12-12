@@ -2,7 +2,7 @@ import { useContext, useMemo, type ComponentProps } from "react";
 import { produce } from "immer";
 import { NumberInput, Popover, Tooltip, cn, type TooltipPlacement } from "@tau/ui";
 import { useAttributeI18n, type AttributeTranslate } from "../../attributes-i18n";
-import { AttrBarContext, stopCanvasEvents } from "../../chrome";
+import { AttrBarContext, panelEvents } from "../../chrome";
 import { useBoard } from "../../hooks";
 import type { BoardElement } from "../../types";
 import {
@@ -115,7 +115,7 @@ function FontScaleStripPopover({
         />
       }
     >
-      <div {...stopCanvasEvents} className="flex items-center gap-0.5 p-1">
+      <div {...panelEvents} className="flex items-center gap-0.5 p-1">
         {FONT_SCALE_PRESETS.map(preset => {
           const active = percent === preset.percent;
           return (

@@ -1,5 +1,5 @@
-import { useRef, useSyncExternalStore } from "react";
-import { useBoard, useSelection, usePresentationState } from "../../hooks";
+import { memo, useRef, useSyncExternalStore } from "react";
+import { useBoard, useBoardState, useSelection, usePresentationState } from "../../hooks";
 import { BoardElement, type Selection } from "../../types";
 import { SelectionContext } from "../../context";
 import {
@@ -15,7 +15,11 @@ import { LockButton, LockedBar, MoreMenuButton } from "./EditActions";
 import FloatingAttrBar from "./FloatingAttrBar";
 import { TiltSetter } from "./TiltSetter";
 
-const AttributeSetterContent = ({ suspended = false }: { suspended?: boolean }) => {
+const AttributeSetterContent = memo(function AttributeSetterContent({
+  suspended = false,
+}: {
+  suspended?: boolean;
+}) {
   const selection = useSelection();
   const board = useBoard();
   const inspectors = board.extensions?.inspectors ?? {};
@@ -39,10 +43,9 @@ const AttributeSetterContent = ({ suspended = false }: { suspended?: boolean }) 
 
   // 多选对齐时剔除连线、锁定元素与容器（Frame/Column/MindNode 等）的内部元素，
   // 避免内部元素被独立平移破坏容器布局；容器自身移动已通过子树平移携带子元素。
-  const alignElements = getArrangeTargets(board, validElements);
-
   // 多选元素的情况：对齐 / 均分只作用于可对齐元素，笔触作用于全部选中元素（含连线）
   if (validElements.length > 1) {
+    const alignElements = getArrangeTargets(board, validElements);
     const MultiSelectComponent = inspectors.multiselect;
     if (!MultiSelectComponent) return null;
     return (
@@ -86,7 +89,7 @@ const AttributeSetterContent = ({ suspended = false }: { suspended?: boolean }) 
   }
 
   return null;
-};
+});
 
 const AttributeSetter = () => {
   const board = useBoard(),
@@ -96,6 +99,13 @@ const AttributeSetter = () => {
     () => board.framePresentation.isMoving() || board.framePresentation.isRebasing(),
     () => false
   );
+  const { movingStore } = useBoardState();
+  const dragging = useSyncExternalStore(
+    movingStore.subscribe,
+    movingStore.getBoardMoving,
+    () => false
+  );
+  const displayed = useRef<Selection | null>(null);
   const previous = useRef<Selection | null>(null);
   const visible = Boolean(selection?.selectedElements.length);
   if (visible)
@@ -112,8 +122,10 @@ const AttributeSetter = () => {
     (moving || board.selection.selectedElements.some(node => node.id === id));
   if (!visible && !retain) previous.current = null;
   const suspended = Boolean(retain);
+  // 拖动期间属性栏已经隐藏，保持其子树和输入状态，结束时一次切回最新选区。
+  if (!dragging || !displayed.current || !visible) displayed.current = selection;
   return (
-    <SelectionContext.Provider value={suspended ? cached : selection}>
+    <SelectionContext.Provider value={suspended ? cached : displayed.current}>
       <div style={{ visibility: suspended ? "hidden" : undefined }} inert={suspended || undefined}>
         <AttributeSetterContent suspended={suspended} />
       </div>

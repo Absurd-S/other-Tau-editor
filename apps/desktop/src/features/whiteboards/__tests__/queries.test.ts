@@ -16,8 +16,8 @@ vi.mock("@/stores/useSettingStore", () => ({ default: vi.fn() }));
 it("已打开的白板在页增删落库后刷新本库页签", async () => {
   vi.useFakeTimers();
   let pages = ["导图"];
-  const queryKey = ["whiteboards", "detail", "读书", 1];
-  const otherBoard = ["whiteboards", "detail", "工作", 1];
+  const queryKey = ["whiteboards", "tabs", "读书", 1];
+  const otherBoard = ["whiteboards", "tabs", "工作", 1];
   queryClient.setQueryData(queryKey, pages);
   queryClient.setQueryData(otherBoard, ["周报"]);
   const observer = new QueryObserver(queryClient, { queryKey, queryFn: async () => pages });
@@ -47,11 +47,13 @@ it("连续修改正文后刷新对应预览，页头和其他白板的缓存保�
   vi.useFakeTimers();
   const list = ["whiteboards", "list", "读书"];
   const board = ["whiteboards", "detail", "读书", 1];
+  const tabs = ["whiteboards", "tabs", "读书", 1];
   const other = ["whiteboards", "detail", "读书", 2];
   const header = ["whiteboard-content", "读书", 3];
   const share = ["whiteboard-share", "读书", "board"];
   queryClient.setQueryData(list, []);
   queryClient.setQueryData(board, { documentId: "board" });
+  queryClient.setQueryData(tabs, { documentId: "board" });
   queryClient.setQueryData(other, { documentId: "other" });
   queryClient.setQueryData(header, { name: "第一页" });
   queryClient.setQueryData(share, { binding: null });
@@ -70,7 +72,7 @@ it("连续修改正文后刷新对应预览，页头和其他白板的缓存保�
     await vi.advanceTimersByTimeAsync(450);
     for (const key of [list, board])
       expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
-    for (const key of [other, header, share])
+    for (const key of [tabs, other, header, share])
       expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false);
   } finally {
     queryClient.clear();

@@ -230,14 +230,21 @@ export class ExtensionRuntime {
     this.hostServices = services;
     const clone = <T,>(value: T): T => structuredClone(value);
     const readSnapshot = createSnapshotReader();
-    let source = board.getSnapshot();
-    let snapshot = readSnapshot(source);
+    type Snapshot = ReturnType<Board["getSnapshot"]>;
+    let cached: { source: Snapshot; value: Snapshot } | undefined;
     const getSnapshot = () => {
-      if (source !== board.getSnapshot()) {
-        source = board.getSnapshot();
-        snapshot = readSnapshot(source);
-      }
-      return snapshot;
+      const source = board.getSnapshot();
+      if (cached?.source === source) return cached.value;
+      // 属性栏只读画风，访问元素树时才复制该版本的不可变子树。
+      const { children, ...metadata } = source;
+      const value = Object.freeze({
+        ...readSnapshot(metadata),
+        get children() {
+          return readSnapshot(children);
+        },
+      });
+      cached = { source, value };
+      return value;
     };
     const listeners = new Map<string, Map<(...args: any[]) => void, (...args: any[]) => void>>();
     this.api = Object.freeze({
@@ -245,13 +252,13 @@ export class ExtensionRuntime {
       getSketch: (element, owner) =>
         resolveSketch(board.sketch, element, owner, this.supportsSketch(element.type)),
       get children() {
-        return getSnapshot().children;
+        return readSnapshot(board.getSnapshot().children);
       },
       get selection() {
-        return getSnapshot().selection;
+        return readSnapshot(board.getSnapshot().selection);
       },
       get viewPort() {
-        return getSnapshot().viewPort;
+        return readSnapshot(board.getSnapshot().viewPort);
       },
       get readonly() {
         return board.readonly;

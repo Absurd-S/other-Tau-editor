@@ -19,7 +19,20 @@ export function projectArrow(
       target && board.getArrowBindPoint(target, end.connectId, end.customOffset, children);
     if (point && at >= 0) points[at] = point;
   }
-  if (JSON.stringify(points) === JSON.stringify(node.points)) return node;
+  if (
+    node.points?.length === points.length &&
+    points.every((point, i) => {
+      const old = node.points[i];
+      if (point === old) return true;
+      if (!point || !old || point.x !== old.x || point.y !== old.y) return false;
+      // 扩展点可能还携带额外字段，不能单凭坐标吞掉这类变化。
+      return (
+        (Object.keys(old).length === 2 && Object.keys(point).length === 2) ||
+        JSON.stringify(old) === JSON.stringify(point)
+      );
+    })
+  )
+    return node;
 
   // 双端绑定节点整体同移预览（如拖动画框或多选）时，同步刚性平移手动拐点
   if (
@@ -41,8 +54,18 @@ export function projectArrow(
 export function projectArrowTree(
   board: Board,
   children: BoardElement[],
-  eligible: (node: BoardElement) => boolean
+  eligible: (node: BoardElement) => boolean,
+  order?: ReadonlyMap<string, number>
 ): BoardElement[] {
+  if (order) {
+    const find = (id: string) => {
+      const at = order.get(id);
+      return at === undefined ? undefined : children[at];
+    };
+    return children.map(node =>
+      eligible(node) ? projectArrow(board, node, find, children) : node
+    );
+  }
   const index = new Map<string, BoardElement>();
   let arrows = false;
   const collect = (nodes: BoardElement[]) => {

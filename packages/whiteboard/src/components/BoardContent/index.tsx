@@ -1,4 +1,4 @@
-import { memo, SVGProps, forwardRef, useMemo, useRef, useLayoutEffect } from "react";
+import { memo, useState, SVGProps, forwardRef, useMemo, useRef, useLayoutEffect } from "react";
 import type { RefObject } from "react";
 import { BoardElement, Selection, ViewPort } from "../../types";
 import { CULL_CELL_PX, viewportCellStart } from "../../utils/ViewportUtil";
@@ -12,7 +12,7 @@ import { ArrowMarkerSvg } from "../ArrowMarkers";
 import ArrowCustomConnectOverlay from "../ArrowCustomConnectOverlay";
 import MindDragOverlay from "../MindDragOverlay";
 import MindRelationOverlay from "../MindRelationOverlay";
-import { CreationPreview } from "../CreationPreview";
+import { CreationPreview, InkPreview } from "../CreationPreview";
 import Board from "../../Board";
 import { SelectionScope } from "../SelectionScope";
 import { useSelection } from "../../hooks/useSelection";
@@ -22,6 +22,7 @@ import {
   alignPeerSelections,
 } from "../../collaboration/presence";
 import type { WhiteboardPeer } from "@tau/collaboration";
+import { hasCommonBounds } from "../../plugins/CommonPlugin";
 import { ElementLayer } from "./ElementLayer";
 
 interface BoardContentProps extends SVGProps<SVGSVGElement> {
@@ -56,13 +57,35 @@ function useVisibleLayer(
   liveText: boolean,
   stableFrames = false
 ) {
-  const retained = useRef(new Set<string>());
+  const retained = useRef<{
+    viewport: ViewPort | null;
+    roots?: BoardElement[];
+    current: Set<string>;
+    geometry: boolean;
+    richtext: boolean;
+    handwrite: boolean;
+  } | null>(null);
   const layer = useMemo(() => {
     const current = new Set<string>();
+    const previous = retained.current;
+    const stable =
+      !!viewport && !board.framePresentation.isMoving() && !board.framePresentation.isRebasing();
+    const geometry = stable && hasCommonBounds(board.getPlugin("geometry"));
+    const richtext = stable && hasCommonBounds(board.getPlugin("richtext"));
+    const handwrite = stable && hasCommonBounds(board.getPlugin("handwrite"));
     const visible = viewport
       ? board.filterElementsInViewport(elements, CULL_CELL_PX, viewport, {
-          previous: retained.current,
+          previous: previous?.current ?? new Set(),
           current,
+          sameViewport:
+            stable && viewport === previous?.viewport && previous.roots
+              ? {
+                  roots: previous.roots,
+                  geometry: previous.geometry && geometry,
+                  richtext: previous.richtext && richtext,
+                  handwrite: previous.handwrite && handwrite,
+                }
+              : undefined,
         })
       : undefined;
     const nodes = visible ? (
@@ -74,10 +97,18 @@ function useVisibleLayer(
     ) : (
       board.renderElements(elements)
     );
-    return { current, nodes };
+    return {
+      current,
+      nodes,
+      viewport,
+      geometry,
+      richtext,
+      handwrite,
+      roots: stable ? elements : undefined,
+    };
   }, [board, elements, viewport, liveText, stableFrames]);
   useLayoutEffect(() => {
-    retained.current = layer.current;
+    retained.current = layer;
   }, [layer]);
   return layer.nodes;
 }
@@ -180,6 +211,9 @@ const BoardContent = memo(
 
     const svgViewport = cullViewport ?? viewPort;
     const svgSize = cullViewport ? `calc(100% + ${CULL_CELL_PX}px)` : "100%";
+    const viewBox = `${svgViewport.minX} ${svgViewport.minY} ${svgViewport.width} ${svgViewport.height}`;
+    const [inkFailed, setInkFailed] = useState(false);
+    const separateInk = !inkFailed && liveText && !peers.length && typeof Path2D === "function";
     const svg = (
       <ArrowMarkerSvg
         {...svgProps}
@@ -195,7 +229,7 @@ const BoardContent = memo(
             : svgProps.style
         }
         data-whiteboard-canvas="true"
-        viewBox={`${svgViewport.minX} ${svgViewport.minY} ${svgViewport.width} ${svgViewport.height}`}
+        viewBox={viewBox}
       >
         {backgroundColor && (
           <rect x={minX} y={minY} width={width} height={height} fill={backgroundColor} />
@@ -215,7 +249,7 @@ const BoardContent = memo(
         <MindDragOverlay board={board} />
         <MindRelationOverlay board={board} />
         {/* 创建手势预览：所有元素之上、选择/辅助层之下，不参与命中 */}
-        <CreationPreview board={board} zoom={zoom} />
+        <CreationPreview board={board} zoom={zoom} separateInk={separateInk} />
         {showAssistLayers && (
           <>
             <WhiteboardPresenceOverlay peers={alignedPeers} zoom={zoom} />
@@ -246,6 +280,9 @@ const BoardContent = memo(
         }}
       >
         {svg}
+        {separateInk && (
+          <InkPreview board={board} viewport={svgViewport} onFailure={setInkFailed} />
+        )}
       </div>
     ) : (
       svg

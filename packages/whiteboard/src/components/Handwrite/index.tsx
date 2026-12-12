@@ -15,7 +15,7 @@ import {
 } from "../../constants";
 import { denormalizeOutline, outlineToSvgPath, PointUtil } from "../../utils";
 import { useBoard, useDropArrow, useSelectState } from "../../hooks";
-import { getDefaultThemeColorId, getThemeColorById } from "../../constants/theme-colors";
+import { handwriteFill } from "../../utils/HandwriteUtil";
 import useTheme from "../../hooks/useTheme";
 import type { HandwriteElement } from "../../plugins/HandwritePlugin";
 const styles = { container: "", strokePath: "[pointer-events:visiblePainted]" };
@@ -63,14 +63,7 @@ const Handwrite = memo((props: HandwriteProps) => {
 
   const pathData = useMemo(() => outlineToSvgPath(outlinePoints), [outlinePoints]);
 
-  const themeColorPair = getThemeColorById(style.themeColorId || getDefaultThemeColorId());
-  const fillColor = themeColorPair
-    ? isDark
-      ? themeColorPair.dark
-      : themeColorPair.light
-    : isDark
-      ? "#f5f5f5"
-      : "#1f1f1f";
+  const fillColor = handwriteFill(style, isDark);
 
   const resizePoints = useMemo(() => {
     return PointUtil.getResizePointFromRect({

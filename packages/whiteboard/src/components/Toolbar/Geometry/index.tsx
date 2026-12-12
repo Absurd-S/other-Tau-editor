@@ -8,7 +8,7 @@ import { geometryItems, type GeometryItemConfig } from "./config";
 
 import { useBoard, useActiveTool } from "../../../hooks";
 import { transformPath } from "../../../utils";
-import { ChromeButton, stopCanvasEvents } from "../../../chrome";
+import { ChromeButton, panelEvents } from "../../../chrome";
 import { GEOMETRY_TOOL_ID } from "../../../constants/tools";
 
 /** 当前形状的小图（按 Lucide 24×24 坐标内缩 3px，与相邻工具图标保持统一光学尺度与描边粗细） */
@@ -86,7 +86,7 @@ const Geometry = memo(({ run }: WhiteboardToolProps) => {
         </ChromeButton>
       }
     >
-      <div {...stopCanvasEvents} className="grid grid-cols-5 gap-1 p-1.5">
+      <div {...panelEvents} className="grid grid-cols-5 gap-1 p-1.5">
         {geometryItems.map(item => (
           <button
             key={item.geometryType}
