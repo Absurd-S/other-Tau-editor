@@ -182,7 +182,7 @@ export function PluginDetail() {
   );
   const status = installed ? lifecycleOf(installed, phase, task?.error) : null;
   const hasStoreAction = !installed || primary.kind !== "installed" || !!phase;
-  const hasUpdate = primary.kind === "update";
+  const hasUpdate = primary.kind === "update" && !phase;
   const hasPendingPermissions = Boolean(
     installed && runtime?.permissions && runtime.permissions.pendingFor(pluginId).length > 0
   );
@@ -264,7 +264,9 @@ export function PluginDetail() {
         {storeActionReason(primary) && (
           <p className="text-ink-3 text-[12px]">{storeActionReason(primary)}</p>
         )}
-        {installed && hasPendingChange(installed) && <PluginChangesBanner changes={[name]} />}
+        {installed && task?.status !== "pending" && hasPendingChange(installed) && (
+          <PluginChangesBanner changes={[name]} />
+        )}
         {installed?.error && (
           <p
             role="alert"

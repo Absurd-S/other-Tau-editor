@@ -91,7 +91,7 @@ it("安装校验审核清单与摘要后才走中心提交，不走开发提交"
     host: {
       ...centerHost,
       platform: "ios",
-      appVersion: "0.2.7",
+      appVersion: iosTarget.minAppVersion,
     },
     installationEnabled: true,
   };

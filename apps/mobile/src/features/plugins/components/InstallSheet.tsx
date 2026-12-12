@@ -16,8 +16,12 @@ export type InstallSheetState =
       permissions: readonly string[];
       newPermissions?: readonly string[];
     }
-  | { kind: "installing"; phase: "queued" | "downloading" | "checking"; version?: string }
-  | { kind: "done"; version: string }
+  | {
+      kind: "installing";
+      phase: "queued" | "downloading" | "checking" | "applying";
+      version?: string;
+    }
+  | { kind: "done"; version: string; pending?: boolean }
   | { kind: "failed"; version: string; message: string };
 
 const PHASE_LABELS = {
@@ -26,6 +30,9 @@ const PHASE_LABELS = {
   },
   get downloading() {
     return t("install.downloading");
+  },
+  get applying() {
+    return t("install.applying");
   },
   get checking() {
     return t("install.verifying");
@@ -108,14 +115,19 @@ export function InstallSheet({
             <p role="status" className="text-ink-2">
               {PHASE_LABELS[state.phase]}
             </p>
-            <p className="text-ink-3">{t("install.closeHint")}</p>
+            {state.phase !== "applying" && <p className="text-ink-3">{t("install.closeHint")}</p>}
           </div>
         )}
         {state.kind === "done" && (
           <p role="status" className="text-ok text-[13px]">
-            {mode === "install"
-              ? t("install.doneInstall", { version: state.version })
-              : t("install.doneUpdate", { version: state.version })}
+            {t(
+              state.pending
+                ? "install.pendingVersion"
+                : mode === "install"
+                  ? "install.doneInstall"
+                  : "install.doneUpdate",
+              { version: state.version }
+            )}
           </p>
         )}
         {state.kind === "failed" && (
@@ -137,6 +149,10 @@ export function InstallSheet({
                 })}
               </Button>
             </>
+          ) : installing && state.phase === "applying" ? (
+            <Button className="col-span-2 min-h-11" onClick={onClose}>
+              {t("common.close")}
+            </Button>
           ) : installing ? (
             <>
               <Button className="min-h-11" onClick={onCancelInstall}>

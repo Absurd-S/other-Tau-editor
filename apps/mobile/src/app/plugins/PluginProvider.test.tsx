@@ -13,7 +13,7 @@ vi.mock("../../features/plugins/PluginEntityPicker", () => ({
     request: import("./app-types").MobileEntityPickRequest | null;
   }) => (request ? <button onClick={request.cancel}>选择窗口已挂载</button> : null),
 }));
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, it, vi } from "vitest";
@@ -23,6 +23,7 @@ import { MobilePluginRuntime } from "./runtime";
 import { mobilePluginState } from "./content";
 import { useMobilePluginStatus } from "./context";
 import { getMobileCenterInstallStore } from "./center-install";
+import { usePluginManager } from "../../features/plugins/data/usePluginManager";
 import { createMobileApp } from "./app";
 import { connectMobilePluginTransport } from "./transport";
 
@@ -245,6 +246,27 @@ it("中心更新下载完成且队列清空后自动重建会话，不需要点�
   const center = await import("../../services/pluginCenter");
   const plugins = await import("../../services/plugins");
   const finish: (() => void)[] = [];
+  const inventory = (version: string) => ({
+    platform: "ios" as const,
+    appVersion: "0.2.0",
+    development: true,
+    packages: ["test.a", "test.b"].map(id => ({ id, enabled: true, currentVersion: version })),
+  });
+  vi.mocked(plugins.readMobilePlugins).mockResolvedValue(inventory("1.0.0"));
+  let manager!: ReturnType<typeof usePluginManager>;
+  const renders: { version: string | null | undefined; busy: boolean }[] = [];
+  function Inventory() {
+    manager = usePluginManager();
+    useLayoutEffect(() => {
+      const task = manager.centerTasks.get("test.a");
+      if (task)
+        renders.push({
+          version: manager.items.find(item => item.id === task.pluginId)?.version,
+          busy: task.status === "pending",
+        });
+    });
+    return null;
+  }
   const install = vi
     .spyOn(center, "installMobileCenterRelease")
     .mockImplementation(() => new Promise<void>(resolve => finish.push(resolve)));
@@ -265,7 +287,7 @@ it("中心更新下载完成且队列清空后自动重建会话，不需要点�
       root.render(
         <QueryClientProvider client={client}>
           <MobilePluginProvider database="A.db">
-            <p>工作区</p>
+            <Inventory />
           </MobilePluginProvider>
         </QueryClientProvider>
       )
@@ -292,14 +314,36 @@ it("中心更新下载完成且队列清空后自动重建会话，不需要点�
       finish[0]();
       await first;
     });
-    await settle(() => false);
-    // 还有任务在下载，不中途重建
+    // 第一项已经提交，仍要等第二项，再一起生效。
+    expect(store.getSnapshot().get("test.a")?.status).toBe("pending");
+    expect(manager.items[0].actions.disable.allowed).toBe(false);
+    await expect(store.install("test.a", "rel-a")).rejects.toThrow("已有安装");
     expect(start).toHaveBeenCalledTimes(1);
+    let resume!: () => void;
+    const activating = new Promise<void>(resolve => {
+      resume = resolve;
+    });
+    start.mockImplementationOnce(() => activating);
+    vi.mocked(plugins.readMobilePlugins).mockResolvedValue(inventory("1.1.0"));
     await act(async () => {
       finish[1]();
       await second;
     });
     await settle(() => start.mock.calls.length === 2);
+    expect(manager.items.map(item => item.version)).toEqual(["1.0.0", "1.0.0"]);
+    expect(store.getSnapshot().get("test.a")?.status).toBe("pending");
+    expect(store.getSnapshot().get("test.b")?.status).toBe("pending");
+    await act(async () => resume());
+    await settle(() => store.getSnapshot().get("test.b")?.status === "success");
+    expect(store.getSnapshot().get("test.a")?.status).toBe("success");
+    expect(store.getSnapshot().get("test.b")?.status).toBe("success");
+    expect(manager.items.map(item => item.version)).toEqual(["1.1.0", "1.1.0"]);
+    expect(renders).toContainEqual({ version: "1.0.0", busy: true });
+    expect(renders).toContainEqual({ version: "1.1.0", busy: false });
+    for (const frame of renders) {
+      expect(["1.0.0", "1.1.0"]).toContain(frame.version);
+      if (!frame.busy) expect(frame.version).toBe("1.1.0");
+    }
     expect(start).toHaveBeenCalledTimes(2);
   } finally {
     await act(async () => root.unmount());

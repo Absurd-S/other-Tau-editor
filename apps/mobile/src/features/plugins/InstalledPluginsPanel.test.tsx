@@ -1,6 +1,5 @@
 import { mobileLocaleSource } from "../../services/i18n";
 import { pluginTranslator } from "./i18n";
-import { pluginManagerKey } from "./data/usePluginManager";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -8,7 +7,11 @@ import { expect, it, vi } from "vitest";
 import { createMemoryStorage } from "@tau/plugins/host";
 import { createPluginEnvironmentStore } from "@tau/plugins/environment-host";
 import { MobilePluginRuntime } from "../../app/plugins/runtime";
-import { readMobilePlugins, setMobilePluginEnabled } from "../../services/plugins";
+import {
+  pluginManagerKey,
+  readMobilePlugins,
+  setMobilePluginEnabled,
+} from "../../services/plugins";
 import { centerHost, centerRelease } from "../../../../../tests/fixtures/plugins/center";
 import { InstalledPluginsPanel } from "./InstalledPluginsPanel";
 

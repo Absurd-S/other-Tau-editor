@@ -9,6 +9,7 @@ import { PLATFORM_LABELS } from "./centerDisplay";
 export type PluginLifecycleView =
   | { kind: "downloading"; progress: number | null }
   | { kind: "verifying" }
+  | { kind: "applying" }
   /** version 为 null 表示清单只知道有待生效版本、不知道版本号。 */
   | { kind: "pending"; version: string | null }
   | { kind: "running" }
@@ -39,6 +40,12 @@ export const STATUS_DISPLAY: Record<
   downloading: {
     get label() {
       return t("status.downloading");
+    },
+    tone: "info",
+  },
+  applying: {
+    get label() {
+      return t("install.applying");
     },
     tone: "info",
   },
@@ -151,6 +158,7 @@ export function lifecycleOf(
   phase: StoreTaskPhase = null,
   taskError?: unknown
 ): PluginLifecycleView {
+  if (phase === "applying") return { kind: "applying" };
   if (phase === "checking") return { kind: "verifying" };
   if (phase === "downloading" || phase === "queued") return { kind: "downloading", progress: null };
   if (item.revoked) return { kind: "revoked", reason: item.revoked.reason };

@@ -53,17 +53,12 @@ export function storePrimaryAction(input: {
   };
 }
 
-/** 应用级安装任务落到某个插件上的阶段：排队/下载/校验中、失败可重试，其余为 null。 */
+/** 应用级安装任务落到某个插件上的阶段：排队/下载/校验/生效中、失败可重试，其余为 null。 */
 export function storeTaskPhase(
   task: Pick<CenterInstallTask, "status" | "phase"> | null
 ): StoreTaskPhase {
   if (!task) return null;
-  if (task.status === "pending")
-    return task.phase === "checking"
-      ? "checking"
-      : task.phase === "queued"
-        ? "queued"
-        : "downloading";
+  if (task.status === "pending") return task.phase === "pending" ? "applying" : task.phase;
   return task.status === "error" ? "failed" : null;
 }
 

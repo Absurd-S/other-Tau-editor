@@ -11,7 +11,10 @@ import { projectManagedPlugin } from "./usePluginManager";
 
 let runtime: MobilePluginRuntime;
 let inventory: services.MobilePluginInventory;
-vi.mock("../../../app/plugins/context", () => ({ useMobilePlugins: () => runtime }));
+vi.mock("../../../app/plugins/context", () => ({
+  useMobilePlugins: () => runtime,
+  useMobilePluginStatus: () => ({ database: runtime.workspaceId, phase: "ready" }),
+}));
 vi.mock("../../../services/plugins", async original => ({
   ...(await original<typeof import("../../../services/plugins")>()),
   readMobilePlugins: vi.fn(async () => inventory),

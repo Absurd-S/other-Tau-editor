@@ -1,10 +1,11 @@
 import { pluginTranslator, usePluginI18n, pluginError } from "./i18n";
 import { useState } from "react";
+import { useMobilePluginStatus } from "../../app/plugins/context";
 import { comparePluginVersions } from "@tau/plugins/package";
 import { describeCenterPermissions } from "@tau/plugins/center";
 import { InstallSheet, type InstallSheetState } from "./components/InstallSheet";
 import { releasePermissions } from "./components/centerDisplay";
-import { installClosedReason } from "./components/storeActions";
+import { installClosedReason, storeTaskPhase } from "./components/storeActions";
 import {
   useMobileCenterInstall,
   useMobileCenterResolution,
@@ -12,7 +13,7 @@ import {
 } from "./data/center-queries";
 const t = pluginTranslator.t;
 
-/** 选版 → 确认 → 下载/校验 → 待生效；挂载即打开，由调用方在 onClose 后卸载。下载中关闭面板不影响任务。 */
+/** 选版 → 确认 → 下载/校验 → 生效；挂载即打开，由调用方在 onClose 后卸载。下载中关闭面板不影响任务。 */
 export function CenterInstallSheet({
   pluginId,
   name,
@@ -31,18 +32,20 @@ export function CenterInstallSheet({
   const { config, query } = useMobileCenterResolution(pluginId);
   const task = install.task(pluginId);
   const taskRelease = useMobileCenterRelease(task?.releaseId ?? null);
-  const [doneVersion, setDoneVersion] = useState<string | null>(null);
+  const [target, setTarget] = useState<{ releaseId: string; version: string } | null>(null);
   const release = query.data?.release ?? null;
-  const mode = installedVersion ? "update" : "install";
+  const [mode] = useState<"install" | "update">(installedVersion ? "update" : "install");
+  const session = useMobilePluginStatus();
+  const phase = storeTaskPhase(task);
   const taskVersion =
     taskRelease.data?.version ??
     (task && task.releaseId === release?.releaseId ? release.version : undefined);
 
   let state: InstallSheetState;
-  if (task?.status === "pending")
+  if (phase && phase !== "failed")
     state = {
       kind: "installing",
-      phase: task.phase === "checking" || task.phase === "queued" ? task.phase : "downloading",
+      phase,
       version: taskVersion,
     };
   else if (task?.status === "error")
@@ -51,7 +54,12 @@ export function CenterInstallSheet({
       version: taskVersion ?? "",
       message: pluginError(task.error),
     };
-  else if (doneVersion) state = { kind: "done", version: doneVersion };
+  else if (target && task?.status === "success" && task.releaseId === target.releaseId)
+    state = {
+      kind: "done",
+      version: target.version,
+      pending: session.phase === "safe" || session.phase === "failed",
+    };
   else if (config.isError)
     state = { kind: "unavailable", reasons: [], message: String(config.error) };
   else if (config.data && !config.data.host)
@@ -83,12 +91,9 @@ export function CenterInstallSheet({
 
   const start = () => {
     if (!release) return;
-    const version = release.version;
-    // 失败与取消都落在应用级任务上，由上面的状态投影呈现
-    install
-      .install(pluginId, release.releaseId)
-      .then(() => setDoneVersion(version))
-      .catch(() => undefined);
+    setTarget({ releaseId: release.releaseId, version: release.version });
+    // 原生提交早于会话生效，面板只从共享任务读取完成状态。
+    void install.install(pluginId, release.releaseId).catch(() => undefined);
   };
 
   return (

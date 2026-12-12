@@ -202,13 +202,12 @@ export async function validateMobileCenter(
       if (store.getSnapshot().get(abc)?.status !== "success")
         throw new Error(String(store.getSnapshot().get(abc)?.error));
       const current = await item();
-      if (current?.currentVersion !== "1.0.0" || current.pendingVersion !== "1.0.1")
-        throw new Error("更新提前切换当前版本");
+      if (current?.currentVersion !== "1.0.1" || current.pending)
+        throw new Error("下载完成后未自动切换到新版本");
       await assertData();
       await manager();
-      if (!(await row()).textContent?.includes("待生效 v1.0.1") || !button("立即生效"))
-        throw new Error("更新版本未展示");
-      checks.push("详情页更新、慢速下载跨两层页面继续、旧版本运行与新版本待生效分离");
+      if (!(await row()).textContent?.includes("v1.0.1")) throw new Error("更新版本未展示");
+      checks.push("详情页更新、慢速下载跨两层页面继续、队列清空后自动切换到新版");
       await report("publish-corrupt", "failure");
       return;
     }

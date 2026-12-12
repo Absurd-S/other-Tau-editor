@@ -4,7 +4,7 @@ import { storeActionReason, type StorePrimaryAction } from "./storeActions";
 const t = pluginTranslator.t;
 
 /** 本插件当前的中心安装任务阶段；无任务时为 null。 */
-export type StoreTaskPhase = "queued" | "downloading" | "checking" | "failed" | null;
+export type StoreTaskPhase = "queued" | "downloading" | "checking" | "applying" | "failed" | null;
 
 const SIZE = {
   sm: "h-[30px] min-w-[62px] rounded-full px-3.5 text-[13px]",
@@ -43,7 +43,7 @@ function ProgressRing({ spinning }: { spinning: boolean }) {
 
 /**
  * 商店主按钮：列表行（sm）与详情头部（lg）共用同一状态机。
- * 排队与下载中点按即取消；校验阶段不可取消；失败可重试。
+ * 排队与下载中点按即取消；校验和生效阶段不可取消；失败可重试。
  */
 export function StoreActionButton({
   primary,
@@ -66,35 +66,45 @@ export function StoreActionButton({
     "inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap font-bold transition active:scale-95 disabled:opacity-50 disabled:active:scale-100",
     SIZE[size]
   );
-  if (phase === "queued" || phase === "downloading" || phase === "checking") {
-    const checking = phase === "checking";
+  if (phase && phase !== "failed") {
+    const locked = phase === "checking" || phase === "applying";
     if (!large)
       return (
         <button
           type="button"
-          aria-label={checking ? t("install.checking") : t("install.cancelDownload")}
-          disabled={checking}
+          aria-label={
+            phase === "applying"
+              ? t("install.applying")
+              : locked
+                ? t("install.checking")
+                : t("install.cancelDownload")
+          }
+          aria-busy="true"
+          disabled={locked}
           onClick={onCancel}
-          className="shrink-0 disabled:opacity-100"
+          className="flex min-w-[62px] shrink-0 justify-center disabled:opacity-100"
         >
-          <ProgressRing spinning={checking} />
+          <ProgressRing spinning={locked} />
         </button>
       );
     return (
       <button
         type="button"
-        disabled={checking}
+        aria-busy="true"
+        disabled={locked}
         onClick={onCancel}
         className={cn(base, TONE.muted, "disabled:opacity-100")}
       >
         <span className="scale-75">
-          <ProgressRing spinning={checking} />
+          <ProgressRing spinning={locked} />
         </span>
-        {checking
-          ? t("install.checkingBusy")
-          : phase === "queued"
-            ? t("install.queuedCancel")
-            : t("install.downloadingCancel")}
+        {phase === "applying"
+          ? t("install.applying")
+          : locked
+            ? t("install.checkingBusy")
+            : phase === "queued"
+              ? t("install.queuedCancel")
+              : t("install.downloadingCancel")}
       </button>
     );
   }

@@ -60,7 +60,7 @@ function Row({
       name={displayName}
       version={item.version}
       status={lifecycleOf(item, storeTaskPhase(task), task?.error)}
-      update={update?.version ?? null}
+      update={task?.status === "pending" || !checksUpdate(item) ? null : (update?.version ?? null)}
       enabled={item.enabled}
       toggle={manager.managementEnabled ? item.actions[toggle] : null}
       divider={divider}
@@ -146,13 +146,21 @@ export function InstalledPluginsPanel({ q = "" }: { q?: string }) {
   };
   const installing = manager.operation?.kind === "installDevelopment";
   const items = manager.items.filter(item => matches(item, q));
+  const applying = [...manager.centerTasks.values()].some(
+    task => storeTaskPhase(task) === "applying"
+  );
   return (
     <div className="flex flex-col gap-3">
-      <PluginChangesBanner
-        changes={manager.items
-          .filter(hasPendingChange)
-          .map(item => resolvePluginMetadata(item, locale).name)}
-      />
+      {!applying && (
+        <PluginChangesBanner
+          changes={manager.items
+            .filter(
+              item =>
+                manager.centerTasks.get(item.id)?.status !== "pending" && hasPendingChange(item)
+            )
+            .map(item => resolvePluginMetadata(item, locale).name)}
+        />
+      )}
       <UpdateAllBar items={manager.items} />
       {manager.actionError && (
         <p role="alert" className="bg-danger-soft text-danger rounded-xl px-3 py-2 text-[13px]">

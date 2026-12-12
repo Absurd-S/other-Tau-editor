@@ -18,7 +18,7 @@ import {
   type MobileCenterConfig,
 } from "../../../services/pluginCenter";
 import { getMobileCenterInstallStore } from "../../../app/plugins/center-install";
-import { MOBILE_PLUGIN_QUERY, readMobilePlugins } from "../../../services/plugins";
+import { pluginInventoryKey, readMobilePlugins } from "../../../services/plugins";
 import { comparePluginVersions } from "@tau/plugins/package";
 
 const client = createMobilePluginCenterClient();
@@ -190,7 +190,7 @@ export function useAvailablePluginUpdates(items: readonly UpdateCandidate[]) {
 /** 插件中心入口的可更新数：读本机清单后复用同一更新口径与选版缓存。 */
 export function useInstalledPluginUpdateCount() {
   const inventory = useQuery({
-    queryKey: [...MOBILE_PLUGIN_QUERY, "inventory"],
+    queryKey: pluginInventoryKey,
     queryFn: readMobilePlugins,
     staleTime: 60_000,
     refetchOnWindowFocus: true,

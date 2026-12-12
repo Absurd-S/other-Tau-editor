@@ -296,7 +296,9 @@ it("商店列表：获取按钮确认后按 releaseId 安装，整行经导航�
   const compatible = centerRelease("1.4.0", "r1");
   state.catalog = [entry(latest, compatible)];
   state.resolution = resolution(compatible);
-  state.install.mockResolvedValue(undefined);
+  state.install.mockImplementation(async (pluginId: string, releaseId: string) => {
+    setTask(pluginId, { releaseId, phase: "pending", status: "pending", error: null });
+  });
   await mount(<PluginStorePanel q="" />);
   await click(
     [...document.body.querySelectorAll("button")].find(item => item.textContent?.includes("计数器"))
@@ -310,7 +312,20 @@ it("商店列表：获取按钮确认后按 releaseId 安装，整行经导航�
   await act(async () => {
     await Promise.resolve();
   });
-  expect(document.body.textContent).toContain("已安装 v1.4.0，正在启用");
+  const action = document.querySelector<HTMLButtonElement>(
+    '[data-plugin-id="example.counter"] button[aria-busy=true]'
+  );
+  expect(action?.disabled).toBe(true);
+  expect(document.querySelector('[role="status"]')).not.toBeNull();
+  await act(async () => {
+    setTask("example.counter", {
+      releaseId: "r1",
+      phase: "pending",
+      status: "success",
+      error: null,
+    });
+  });
+  expect(button("完成")?.disabled).toBe(false);
 });
 
 it("首装待生效（尚无当前版本）在商店显示待生效，不再提示获取", async () => {

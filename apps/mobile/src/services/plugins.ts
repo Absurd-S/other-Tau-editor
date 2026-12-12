@@ -212,6 +212,9 @@ export function mobilePluginStorage(database: string): StorageAdapter {
 }
 
 export const MOBILE_PLUGIN_QUERY = ["mobile-plugins"] as const;
+export const pluginManagerKey = (workspace: string | null) =>
+  [...MOBILE_PLUGIN_QUERY, "manager", workspace] as const;
+export const pluginInventoryKey = [...MOBILE_PLUGIN_QUERY, "inventory"] as const;
 
 export async function clearMobilePluginData(
   database: string,

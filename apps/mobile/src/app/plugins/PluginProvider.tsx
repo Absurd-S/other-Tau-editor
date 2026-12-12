@@ -24,6 +24,8 @@ import {
 import { useNavigator } from "../../router";
 import {
   MOBILE_PLUGIN_QUERY,
+  pluginManagerKey,
+  pluginInventoryKey,
   readMobilePlugins,
   applyPendingMobilePlugins,
   mobilePluginStorage,
@@ -34,7 +36,7 @@ import { MobilePluginRuntime } from "./runtime";
 import { connectMobilePluginTransport } from "./transport";
 import { MobilePluginReloadContext, MobilePluginsContext } from "./context";
 import { subscribePluginForeground, connectPluginForeground } from "./foreground";
-import { getMobileCenterInstallStore } from "./center-install";
+import { getMobileCenterInstallStore, type CenterInstallTask } from "./center-install";
 import { disposeMobileRuntimeStyles } from "../../services/runtimeStyles";
 import { installMobileEntityHost } from "../../services/pluginEntities";
 import { installMobileImageHost } from "../../services/plugin-images";
@@ -78,7 +80,12 @@ export function MobilePluginProvider({
   const [generation, setGeneration] = useState(0);
   const [permissions, setPermissions] = useState<PluginPermissionBroker | null>(null);
   const [app, setApp] = useState<MobileAppAdapter | null>(null);
-  const [session, setSession] = useState<MobilePluginRuntime | null>(null);
+  const store = getMobileCenterInstallStore(client);
+  const [ready, setReady] = useState<{
+    runtime: MobilePluginRuntime;
+    batch: CenterInstallTask[];
+  } | null>(null);
+  const session = ready?.runtime ?? null;
   const reload = useCallback(() => setGeneration(value => value + 1), []);
 
   useEffect(() => {
@@ -90,11 +97,12 @@ export function MobilePluginProvider({
     let disconnectImages: (() => void) | undefined;
     let stopStatusRefresh: (() => void) | undefined;
     const previous = cleanup;
-    setSession(null);
+    setReady(null);
     mobilePluginState.set({ database, phase: "starting", message: "" });
     const preparation = (async () => {
       await previous;
       if (cancelled) return;
+      const batch = store.committed();
       await applyPendingMobilePlugins();
       const data = await client.fetchQuery({
         queryKey: [...MOBILE_PLUGIN_QUERY, "startup", database, sessionId, generation],
@@ -157,7 +165,15 @@ export function MobilePluginProvider({
       );
       if (cancelled) return;
       localStorage.removeItem(STARTING_KEY);
-      setSession(runtime);
+      // 用本次启动实际读取的清单交接版本，不能让更早发出的查询覆盖它。
+      const managerKey = pluginManagerKey(database);
+      await Promise.all(
+        [managerKey, pluginInventoryKey].map(queryKey => client.cancelQueries({ queryKey }))
+      );
+      if (cancelled) return;
+      client.setQueryData(managerKey, data);
+      client.setQueryData(pluginInventoryKey, data);
+      setReady({ runtime, batch });
       mobilePluginState.set(
         safe
           ? { database, phase: "safe", message: SAFE_MESSAGE }
@@ -238,6 +254,7 @@ export function MobilePluginProvider({
         if (cancelled) return;
         console.error("[plugins] 插件会话启动失败", error);
         mobilePluginState.set({ database, phase: "failed", message: String(error) });
+        void store.drain();
         toast({
           type: "error",
           text: `插件启动失败：${String(error)}`,
@@ -265,7 +282,7 @@ export function MobilePluginProvider({
         mobilePluginElementSupport.clear();
       });
     };
-  }, [client, database, navigator, sessionId, generation, reload]);
+  }, [client, database, navigator, sessionId, generation, reload, store]);
 
   useEffect(() => {
     let cancelled = false;
@@ -287,38 +304,22 @@ export function MobilePluginProvider({
     };
   }, [database, reload]);
 
-  // 安装队列清空后重建一次会话，让新装与更新的插件直接生效；安全模式下不自动加载插件
+  useEffect(
+    () =>
+      store.connect(() => {
+        const { phase } = mobilePluginState.get();
+        if (phase === "ready") reload();
+        return phase === "ready" || phase === "starting";
+      }),
+    [store, reload]
+  );
+
+  // 等新会话已交给页面，再撤下进度，避免按钮短暂读到旧版或空会话。
   useEffect(() => {
-    const store = getMobileCenterInstallStore(client);
-    let previous = store.getSnapshot();
-    let finished = new Set<string>();
-    let cancelled = false;
-    const stop = store.subscribe(() => {
-      const snapshot = store.getSnapshot();
-      for (const task of snapshot.values())
-        if (task.status === "success" && previous.get(task.pluginId) !== task)
-          finished.add(task.pluginId);
-      previous = snapshot;
-      if (!finished.size || [...snapshot.values()].some(task => task.status === "pending")) return;
-      const ids = finished;
-      finished = new Set();
-      if (mobilePluginState.get().phase === "safe") return;
-      void readMobilePlugins()
-        .then(inventory => {
-          if (
-            !cancelled &&
-            mobilePluginState.get().phase !== "safe" &&
-            inventory.packages.some(item => ids.has(item.id))
-          )
-            reload();
-        })
-        .catch(() => undefined);
-    });
-    return () => {
-      cancelled = true;
-      stop();
-    };
-  }, [client, reload]);
+    if (!ready) return;
+    store.finish(ready.batch);
+    void store.drain();
+  }, [ready, store]);
 
   return (
     <MobilePluginReloadContext.Provider value={reload}>

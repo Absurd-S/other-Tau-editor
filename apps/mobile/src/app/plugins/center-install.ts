@@ -24,6 +24,7 @@ class MobileCenterInstallStore {
   private snapshot: CenterInstallSnapshot = new Map();
   private listeners = new Set<() => void>();
   private controllers = new Map<string, AbortController>();
+  private requestReload?: () => boolean;
   private running = 0;
   private waiting: (() => void)[] = [];
 
@@ -40,6 +41,9 @@ class MobileCenterInstallStore {
     const next = new Map(this.snapshot);
     if (task) next.set(pluginId, task);
     else next.delete(pluginId);
+    this.publish(next);
+  }
+  private publish(next: CenterInstallSnapshot) {
     this.snapshot = next;
     for (const listener of this.listeners) listener();
   }
@@ -53,6 +57,39 @@ class MobileCenterInstallStore {
       this.client.invalidateQueries({ queryKey: ["mobile-plugin-center"] }),
     ]);
   };
+  connect(requestReload: () => boolean) {
+    this.requestReload = requestReload;
+    return () => {
+      if (this.requestReload === requestReload) this.requestReload = undefined;
+    };
+  }
+
+  committed() {
+    return [...this.snapshot.values()].filter(
+      task => task.status === "pending" && task.phase === "pending"
+    );
+  }
+
+  // 只结束本次会话开始前已提交的任务，启动期间新提交的包留给下一批。
+  finish(batch: readonly CenterInstallTask[]) {
+    if (!batch.length) return;
+    const next = new Map(this.snapshot);
+    for (const task of batch) {
+      if (next.get(task.pluginId) === task) next.set(task.pluginId, { ...task, status: "success" });
+    }
+    this.publish(next);
+    void this.client.invalidateQueries({ queryKey: ["mobile-plugin-center"] });
+  }
+
+  async drain() {
+    if (this.controllers.size) return;
+    const batch = this.committed();
+    if (!batch.length || this.requestReload?.()) return;
+    // 安全模式不自动启动插件，清单刷新后交给用户手动生效。
+    await this.client.invalidateQueries({ queryKey: MOBILE_PLUGIN_QUERY });
+    this.finish(batch);
+  }
+
   private async acquire(signal: AbortSignal) {
     if (this.running < MAX_PARALLEL) {
       this.running++;
@@ -78,7 +115,8 @@ class MobileCenterInstallStore {
   }
 
   install = async (pluginId: string, releaseId: string) => {
-    if (this.controllers.has(pluginId)) throw new Error("该插件已有安装操作正在进行");
+    if (this.snapshot.get(pluginId)?.status === "pending")
+      throw new Error("该插件已有安装操作正在进行");
     const controller = new AbortController();
     this.controllers.set(pluginId, controller);
     this.write(pluginId, { pluginId, releaseId, phase: "queued", status: "pending", error: null });
@@ -86,28 +124,29 @@ class MobileCenterInstallStore {
       await this.acquire(controller.signal);
       try {
         this.patch(pluginId, { phase: "downloading" });
-        await installMobileCenterRelease(pluginId, releaseId, controller.signal, phase =>
-          this.patch(pluginId, { phase })
-        );
+        await installMobileCenterRelease(pluginId, releaseId, controller.signal, phase => {
+          if (phase !== "pending") this.patch(pluginId, { phase });
+        });
         controller.signal.throwIfAborted();
       } finally {
         this.release();
       }
-      this.patch(pluginId, { phase: "pending", status: "success" });
+      this.patch(pluginId, { phase: "pending" });
     } catch (error) {
       if (controller.signal.aborted) this.write(pluginId, null);
       else this.patch(pluginId, { status: "error", error });
       throw error;
     } finally {
       this.controllers.delete(pluginId);
-      await this.refresh();
+      await this.drain();
     }
   };
   cancel = async (pluginId: string) => {
     const controller = this.controllers.get(pluginId);
-    if (!controller) return;
+    const phase = this.snapshot.get(pluginId)?.phase;
+    if (!controller || phase === "pending") return;
     // 排队中的任务还没碰原生暂存区；原生取消会清掉已有的待生效包，不能误调
-    const started = this.snapshot.get(pluginId)?.phase !== "queued";
+    const started = phase !== "queued";
     controller.abort();
     if (started) await cancelMobilePlugin(pluginId);
   };

@@ -430,7 +430,7 @@ it("安装面板覆盖不可安装、下载中可取消、待生效与失败重�
   await act(async () =>
     root?.render(<InstallSheet {...props} state={{ kind: "done", version: "1.0.0" }} />)
   );
-  expect(document.body.textContent).toContain("已安装 v1.0.0，正在启用");
+  expect(button("完成")?.disabled).toBe(false);
   await act(async () =>
     root?.render(
       <InstallSheet

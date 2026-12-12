@@ -1,9 +1,10 @@
 import { PluginUiError, type PluginMessageKey } from "../i18n";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMobilePlugins } from "../../../app/plugins/context";
+import { useMobilePlugins, useMobilePluginStatus } from "../../../app/plugins/context";
 import {
   MOBILE_PLUGIN_QUERY,
+  pluginManagerKey,
   readMobilePlugins,
   clearMobilePluginData,
   installMobilePlugin,
@@ -50,8 +51,6 @@ export interface ManagedPluginItem {
   settings: { id: string; title: string }[];
   actions: Record<PluginManagerAction, PluginActionAvailability>;
 }
-export const pluginManagerKey = (workspace: string | null) =>
-  [...MOBILE_PLUGIN_QUERY, "manager", workspace] as const;
 interface PluginActionReason { message: string; code?: PluginMessageKey }
 const reason = (message: string, code?: PluginMessageKey): PluginActionReason => ({ message, code });
 const permission = (value: PluginActionReason | null): PluginActionAvailability => ({
@@ -119,6 +118,8 @@ type ManagerCommand =
 
 export function usePluginManager() {
   const runtime = useMobilePlugins();
+  const { database, phase } = useMobilePluginStatus();
+  const workspace = runtime?.workspaceId ?? database ?? null;
   const client = useQueryClient();
   const centerInstall = getMobileCenterInstallStore(client);
   const centerTasks = useSyncExternalStore(
@@ -127,7 +128,7 @@ export function usePluginManager() {
     centerInstall.getSnapshot
   );
   const query = useQuery({
-    queryKey: pluginManagerKey(runtime?.workspaceId ?? null),
+    queryKey: pluginManagerKey(workspace),
     queryFn: readMobilePlugins,
     staleTime: 0,
     refetchOnWindowFocus: true,
@@ -163,7 +164,11 @@ export function usePluginManager() {
     },
     [runtime]
   );
-  const blockedReason = () => {
+  const blockedReason = (id?: string) => {
+    if (id && centerInstall.getSnapshot().get(id)?.status === "pending")
+      return reason("已有插件操作正在进行", "manage.busy");
+    if (!current.current.runtime && phase !== "failed" && phase !== "safe")
+      return reason("插件会话未就绪", "manage.sessionUnready");
     const value = current.current.query;
     if (!(value.data?.managementEnabled ?? value.data?.development)) return reason("当前构建未开放插件管理操作", "manage.closed");
     if (value.isError || value.isPending) return reason("请先刷新插件清单", "manage.refreshFirst");
@@ -184,7 +189,7 @@ export function usePluginManager() {
         (runtime && !runtime.isAvailable)
       )
         throw new PluginUiError("manage.expired", "插件会话已失效");
-      const blocked = blockedReason();
+      const blocked = blockedReason("id" in command ? command.id : undefined);
       if (blocked) throw new PluginUiError(blocked.code, blocked.message);
       if (command.kind === "installDevelopment") {
         if (!import.meta.env.DEV || !current.current.query.data?.development)
@@ -265,13 +270,23 @@ export function usePluginManager() {
     }
   }
   const blocked = blockedReason() || (operation ? reason("已有插件操作正在进行", "manage.busy") : null);
+  // 会话重建时沿用同一资料库的运行标记，管理动作仍按当前会话复验。
+  const lastActive = useRef<{ workspace: string; ids: Set<string> } | null>(null);
+  const items = (query.data?.packages ?? []).map(item => {
+    const task = centerTasks.get(item.id);
+    const installing = task?.status === "pending" ? reason("已有插件操作正在进行", "manage.busy") : null;
+    const projected = projectManagedPlugin(item, runtime, blocked ?? installing);
+    if (!runtime && phase !== "failed" && phase !== "safe" && lastActive.current?.workspace === workspace)
+      projected.active = lastActive.current.ids.has(item.id);
+    return { ...projected, retryAvailable: task?.status === "error" };
+  });
+  useEffect(() => {
+    if (runtime?.isAvailable && phase === "ready")
+      lastActive.current = { workspace: runtime.workspaceId, ids: new Set(items.filter(item => item.active).map(item => item.id)) };
+  }, [runtime, phase, items]);
   return {
     managementEnabled: (query.data?.managementEnabled ?? query.data?.development) === true,
-    items:
-      query.data?.packages.map(item => ({
-        ...projectManagedPlugin(item, runtime, blocked),
-        retryAvailable: centerTasks.get(item.id)?.status === "error",
-      })) ?? [],
+    items,
     centerTasks,
     loading: query.isPending,
     refreshing: query.isFetching,
