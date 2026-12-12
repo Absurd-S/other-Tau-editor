@@ -36,10 +36,12 @@ import type { ContentEntityTarget } from "@tau/db-schema/content-identities";
 import type { Whiteboard, WhiteboardDirectoryEntry, WhiteboardPageHeader } from "@/types";
 import { toast } from "@tau/ui";
 import { normalizeTags, toItem, type WhiteboardItem } from "./model";
-import { useDatabaseConnectionId } from "@/hooks/useDatabaseCommands";
+import { useDatabaseCommands, useDatabaseConnectionId } from "@/hooks/useDatabaseCommands";
 import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
 
+const pagePreferences = { rememberWhiteboardPage };
 const whiteboardReads = {
+  getWhiteboardDirectory,
   getAllWhiteboards,
   getWhiteboardById,
   getWhiteboardByContentId,
@@ -137,12 +139,17 @@ export function useWhiteboards() {
 
 export function useWhiteboardDirectory() {
   const database = useSettingStore(state => state.setting.database.active);
-  const query = useQuery({
-    queryKey: directoryKey(database),
-    queryFn: () => (hasBridge ? getWhiteboardDirectory() : []),
-    staleTime: 30_000,
-    refetchOnWindowFocus: true,
-  });
+  const connectionId = useDatabaseConnectionId(database);
+  const query = useDatabaseQuery(
+    whiteboardReads,
+    { databaseName: database, connectionId },
+    {
+      queryKey: directoryKey(database),
+      queryFn: commands => (hasBridge ? commands.getWhiteboardDirectory() : []),
+      staleTime: 30_000,
+      refetchOnWindowFocus: true,
+    }
+  );
   return { items: query.data ?? null, loading: query.isPending };
 }
 
@@ -263,11 +270,16 @@ export function useWhiteboardMutations() {
 /** 一块白板及其页顺序（详情页的页签栏用；页内容各自经 useWhiteboardContent 读取）；传 null 不查询 */
 export function useWhiteboardTabs(id: number | null) {
   const database = useSettingStore(state => state.setting.database.active);
-  const query = useQuery({
-    queryKey: tabsKey(database, id ?? -1),
-    queryFn: async () => (await getWhiteboardDirectory(id ?? -1))[0] ?? null,
-    enabled: hasBridge && id !== null,
-  });
+  const connectionId = useDatabaseConnectionId(database);
+  const query = useDatabaseQuery(
+    whiteboardReads,
+    { databaseName: database, connectionId },
+    {
+      queryKey: tabsKey(database, id ?? -1),
+      queryFn: async commands => (await commands.getWhiteboardDirectory(id ?? -1))[0] ?? null,
+      enabled: hasBridge && id !== null,
+    }
+  );
   return { board: query.data ?? null, loading: query.isPending, error: query.isError };
 }
 
@@ -295,6 +307,8 @@ export function useWhiteboardPageMutations(boardId: number) {
   const client = useQueryClient();
   const database = useSettingStore(state => state.setting.database.active);
 
+  const { commands } = useDatabaseCommands(pagePreferences, database);
+
   return useMemo(() => {
     const setBoard = (board: Whiteboard) => {
       client.setQueryData(tabsKey(database, boardId), board);
@@ -321,7 +335,7 @@ export function useWhiteboardPageMutations(boardId: number) {
           )
         );
         try {
-          await rememberWhiteboardPage(boardId, pageId);
+          await commands.rememberWhiteboardPage(boardId, pageId);
         } catch (error) {
           void client.invalidateQueries({ queryKey: tabsKey(database, boardId) });
           void client.invalidateQueries({ queryKey: detailKey(database, boardId) });
@@ -373,7 +387,7 @@ export function useWhiteboardPageMutations(boardId: number) {
         setBoard(await reorderSubWhiteboard(boardId, orderedIds));
       },
     };
-  }, [client, database, boardId]);
+  }, [client, database, boardId, commands]);
 }
 
 /* ───────── 引用 ───────── */

@@ -11,6 +11,8 @@ vi.mock("@/electron", () => ({
 }));
 vi.mock("@/commands", () => ({
   getAllWhiteboards: vi.fn(),
+  getWhiteboardDirectory: vi.fn(),
+  rememberWhiteboardPage: vi.fn(),
   getWhiteboardById: vi.fn(),
   getWhiteboardByContentId: vi.fn(),
   getWhiteboardPageHeader: vi.fn(),

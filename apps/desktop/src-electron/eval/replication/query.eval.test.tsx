@@ -489,3 +489,44 @@ it("现有日历目录和待办安排 hook 由真实 SQL 依赖原位更新", as
   expect(rootElement.querySelector("input")).toBe(input);
   expect(input.value).toBe("未保存输入");
 });
+
+it("远端改名后，已挂载的白板目录和页签按页面读取依赖一起刷新", async () => {
+  const { db, scope } = source();
+  ensureMainSchema(db);
+  rememberDatabaseConnection(scope);
+  const { default: WhiteboardTable } = await import("../../main/modules/tables/whiteboard");
+  const { useWhiteboardDirectory, useWhiteboardTabs } =
+    await import("../../../src/features/whiteboards/queries");
+  for (const [channel, handler] of Object.entries(WhiteboardTable.getListenEvents()))
+    handlers.set(channel, handler as Handler);
+  db.exec(`
+    INSERT INTO white_board_contents(id,create_time,update_time,name) VALUES(1,1,1,'原页');
+    INSERT INTO white_boards(id,create_time,update_time,title,white_board_content_ids)
+    VALUES(1,1,1,'画布','[1]');
+  `);
+  const cache = client();
+  const element = document.createElement("div");
+  const root = createRoot(element);
+  roots.push(root);
+  function Screen() {
+    const directory = useWhiteboardDirectory();
+    const tabs = useWhiteboardTabs(1);
+    return (
+      <output>
+        {directory.items?.[0]?.whiteboardContentList[0]?.name}|
+        {tabs.board?.whiteboardContentList[0]?.name}
+      </output>
+    );
+  }
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={cache}>
+        <Screen />
+      </QueryClientProvider>
+    )
+  );
+  await act(async () => vi.waitFor(() => expect(element.textContent).toBe("原页|原页")));
+  db.prepare("UPDATE white_board_contents SET name=? WHERE id=1").run("新页");
+  await act(async () => refreshDatabaseQueries(cache, notice(scope, ["white_board_contents"])));
+  await act(async () => vi.waitFor(() => expect(element.textContent).toBe("新页|新页")));
+});
