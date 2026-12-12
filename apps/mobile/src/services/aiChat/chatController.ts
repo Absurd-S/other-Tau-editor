@@ -424,16 +424,16 @@ export async function requestApprovalRevision(
   if (!state?.runId) return;
   const { service } = await capabilitiesFor(state.databaseName);
   await service.runs.abort(state.runId);
-  const targetLabel =
-    approval.toolName === "create_card"
-      ? "卡片草稿"
-      : approval.toolName === "create_diary_moment"
-        ? "日记草稿"
-        : "内容草稿";
-  const toolHint =
-    approval.toolName === "create_card" || approval.toolName === "create_diary_moment"
-      ? `重新调用 ${approval.toolName} 请我确认`
-      : "重新整理后再发起确认";
+  const DRAFT_LABELS: Record<string, string> = {
+    create_card: "卡片草稿",
+    create_diary_moment: "日记草稿",
+    create_article: "文章草稿",
+    create_project_document: "项目文档草稿",
+  };
+  const targetLabel = DRAFT_LABELS[approval.toolName] ?? "内容草稿";
+  const toolHint = DRAFT_LABELS[approval.toolName]
+    ? `重新调用 ${approval.toolName} 请我确认`
+    : "重新整理后再发起确认";
   await sendMessage(
     sessionId,
     `请先不要写入刚才那版${targetLabel}，按以下修改意见调整后${toolHint}：\n${trimmed}`

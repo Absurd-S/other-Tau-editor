@@ -945,7 +945,7 @@ export function createScenes(timeline: Timeline): Record<string, Scene> {
             presentPressed={tools.pressing("present-btn") ? 1 : 0}
             zoomText={`${Math.round(boardView.zoom * 100)}%`}
             extensions
-            v2Toolbar
+            contentBoxToolbar
             pages={pages}
             overlay={opts.overlay}
           />
@@ -986,7 +986,7 @@ export function createScenes(timeline: Timeline): Record<string, Scene> {
               sketch
               zoomText={`${Math.round(zoom * 100)}%`}
               extensions
-              v2Toolbar
+              contentBoxToolbar
               pages={pages}
             />
           </AppWindow>
@@ -1078,7 +1078,7 @@ export function createScenes(timeline: Timeline): Record<string, Scene> {
                     tool="select"
                     sketch={false}
                     zoomText="100%"
-                    v2Toolbar
+                    contentBoxToolbar
                     embedded
                   />
                 </WhiteboardDockShell>

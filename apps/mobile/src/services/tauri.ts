@@ -304,9 +304,15 @@ export function searchAllContent(params: {
   );
 }
 
-export function getCardDetail(id: number) {
+function databaseContextArgs(context?: ContentWriteContext) {
+  if (!context) return {};
+  assertContentWriteContext(context);
+  return { context: { database: context.database, generation: context.generation } };
+}
+
+export function getCardDetail(id: number, context?: ContentWriteContext) {
   return withCardTimeout(
-    trackedInvoke<CardDetailResponse>("get_card_detail", { id }),
+    trackedInvoke<CardDetailResponse>("get_card_detail", { id, ...databaseContextArgs(context) }),
     "读取卡片详情"
   );
 }
@@ -369,10 +375,14 @@ export async function updateContent(params: {
   );
 }
 
-export function updateCardTags(params: { id: number; tags: string[] }) {
+export function updateCardTags(
+  params: { id: number; tags: string[] },
+  context?: ContentWriteContext
+) {
   return withCardTimeout(
     trackedInvoke<CardDetailResponse>("update_card_tags", {
       payload: params,
+      ...databaseContextArgs(context),
     }),
     "更新卡片标签"
   );
@@ -394,6 +404,18 @@ export function updateCardLinks(params: { id: number; links: number[] }) {
     }),
     "更新卡片关联"
   );
+}
+
+export function addContentLink(fromContentId: number, toContentId: number) {
+  return trackedInvoke<boolean>("add_content_link", {
+    payload: { fromContentId, toContentId },
+  });
+}
+
+export function removeContentLink(fromContentId: number, toContentId: number) {
+  return trackedInvoke<boolean>("remove_content_link", {
+    payload: { fromContentId, toContentId },
+  });
 }
 
 export function entityContextGet(kind: string, id: number) {
@@ -431,8 +453,11 @@ export function entityRefsApply(payload: {
   return trackedInvoke<void>("entity_refs_apply", { payload });
 }
 
-export function deleteCard(id: number) {
-  return withCardTimeout(trackedInvoke<number>("delete_card", { id }), "删除卡片");
+export function deleteCard(id: number, context?: ContentWriteContext) {
+  return withCardTimeout(
+    trackedInvoke<number>("delete_card", { id, ...databaseContextArgs(context) }),
+    "删除卡片"
+  );
 }
 
 export async function createContent(params: {
@@ -460,10 +485,14 @@ export async function diaryUpsertEntry(payload: DiaryUpsertPayload) {
   }).then(normalizeDiaryEntry);
 }
 
-export function diaryGetEntry(payload: { type: DiaryEntry["type"]; date: string }) {
-  return trackedInvoke<RawDiaryEntry | null>("diary_get_entry", { payload }).then(raw =>
-    raw ? normalizeDiaryEntry(raw) : null
-  );
+export function diaryGetEntry(
+  payload: { type: DiaryEntry["type"]; date: string },
+  context?: ContentWriteContext
+) {
+  return trackedInvoke<RawDiaryEntry | null>("diary_get_entry", {
+    payload,
+    ...databaseContextArgs(context),
+  }).then(raw => (raw ? normalizeDiaryEntry(raw) : null));
 }
 
 export async function diaryAppendSegment(
@@ -480,18 +509,29 @@ export async function diaryAppendSegment(
 }
 
 /** 删除日记片段；返回 null 表示该日记已无片段、后端连空壳 entry 一起删掉了 */
-export function diaryDeleteSegment(diaryId: number, segmentId: number) {
+export function diaryDeleteSegment(
+  diaryId: number,
+  segmentId: number,
+  context?: ContentWriteContext
+) {
   return trackedInvoke<RawDiaryEntry | null>("diary_delete_segment", {
     payload: { diaryId, segmentId },
+    ...databaseContextArgs(context),
   }).then(raw => (raw ? normalizeDiaryEntry(raw) : null));
 }
 
-export function diaryGetTagSettings() {
-  return trackedInvoke<DiaryTagSetting[]>("diary_get_tag_settings");
+export function diaryGetTagSettings(context?: ContentWriteContext) {
+  return trackedInvoke<DiaryTagSetting[]>("diary_get_tag_settings", databaseContextArgs(context));
 }
 
-export function diaryUpsertTagSetting(payload: { name: string; color: string }) {
-  return trackedInvoke<DiaryTagSetting[]>("diary_upsert_tag_setting", { payload });
+export function diaryUpsertTagSetting(
+  payload: { name: string; color: string },
+  context?: ContentWriteContext
+) {
+  return trackedInvoke<DiaryTagSetting[]>("diary_upsert_tag_setting", {
+    payload,
+    ...databaseContextArgs(context),
+  });
 }
 
 export function diaryRenameTagSetting(payload: { name: string; newName: string }) {
@@ -505,8 +545,14 @@ export function diaryDeleteTagSetting(name: string) {
 }
 
 // 标签按片段更新（产品设计：标签与具体 segment 绑定，一天多条日记互不影响）
-export function diaryUpdateTags(payload: { segmentId: number; tags: string[] }) {
-  return trackedInvoke<RawDiaryEntry>("diary_update_tags", { payload }).then(normalizeDiaryEntry);
+export function diaryUpdateTags(
+  payload: { segmentId: number; tags: string[] },
+  context?: ContentWriteContext
+) {
+  return trackedInvoke<RawDiaryEntry>("diary_update_tags", {
+    payload,
+    ...databaseContextArgs(context),
+  }).then(normalizeDiaryEntry);
 }
 
 export function todoListGroups() {
@@ -830,8 +876,14 @@ export async function todoGetRecurrenceDays(
 
 /* ── 番茄专注 ── */
 
-export function pomodoroListPresets() {
-  return trackedInvoke<PomodoroPreset[]>("pomodoro_list_presets");
+function pomodoroContextArgs(context?: ContentWriteContext, sessionId?: number) {
+  if (!context) return {};
+  assertContentWriteContext(context);
+  return { context: { database: context.database, generation: context.generation, sessionId } };
+}
+
+export function pomodoroListPresets(context?: ContentWriteContext) {
+  return trackedInvoke<PomodoroPreset[]>("pomodoro_list_presets", pomodoroContextArgs(context));
 }
 
 export function pomodoroCreatePreset(
@@ -839,9 +891,13 @@ export function pomodoroCreatePreset(
     name: string;
     mode: PomodoroMode;
     durationMin?: number;
-  } & Partial<PomodoroCycleSettings>
+  } & Partial<PomodoroCycleSettings>,
+  context?: ContentWriteContext
 ) {
-  return trackedInvoke<PomodoroPreset>("pomodoro_create_preset", { payload });
+  return trackedInvoke<PomodoroPreset>("pomodoro_create_preset", {
+    payload,
+    ...pomodoroContextArgs(context),
+  });
 }
 
 export function pomodoroUpdatePreset(
@@ -850,21 +906,35 @@ export function pomodoroUpdatePreset(
     name?: string;
     mode?: PomodoroMode;
     durationMin?: number;
-  } & Partial<PomodoroCycleSettings>
+  } & Partial<PomodoroCycleSettings>,
+  context?: ContentWriteContext
 ) {
-  return trackedInvoke<PomodoroPreset>("pomodoro_update_preset", { payload });
+  return trackedInvoke<PomodoroPreset>("pomodoro_update_preset", {
+    payload,
+    ...pomodoroContextArgs(context),
+  });
 }
 
-export function pomodoroArchivePreset(id: number, archived: boolean) {
-  return trackedInvoke<number>("pomodoro_archive_preset", { payload: { id, archived } });
+export function pomodoroArchivePreset(
+  id: number,
+  archived: boolean,
+  context?: ContentWriteContext
+) {
+  return trackedInvoke<number>("pomodoro_archive_preset", {
+    payload: { id, archived },
+    ...pomodoroContextArgs(context),
+  });
 }
 
 export function pomodoroReorderPresets(orderedIds: number[]) {
   return trackedInvoke<number>("pomodoro_reorder_presets", { payload: { orderedIds } });
 }
 
-export function pomodoroDeletePreset(id: number) {
-  return trackedInvoke<number>("pomodoro_delete_preset", { payload: { id } });
+export function pomodoroDeletePreset(id: number, context?: ContentWriteContext) {
+  return trackedInvoke<number>("pomodoro_delete_preset", {
+    payload: { id },
+    ...pomodoroContextArgs(context),
+  });
 }
 
 export interface PomodoroLiveSnapshot {
@@ -885,8 +955,9 @@ export interface PomodoroLiveSnapshot {
 }
 
 /** 读取活动会话；循环会话里已经到点的阶段会先结算（到点的专注随之落库） */
-export function pomodoroGetActiveSession() {
+export function pomodoroGetActiveSession(context?: ContentWriteContext) {
   return trackedInvoke<PomodoroSession | null>("pomodoro_get_active_session", {
+    ...pomodoroContextArgs(context),
     timeZone: localTimeZone(),
   });
 }
@@ -917,8 +988,11 @@ export async function pomodoroStartSession(
   });
 }
 
-export async function pomodoroUpdateBinding(target: PomodoroBindTarget | null) {
-  const scope = await captureContentWriteContext();
+export async function pomodoroUpdateBinding(
+  target: PomodoroBindTarget | null,
+  context?: ContentWriteContext
+) {
+  const scope = context ?? (await captureContentWriteContext());
   assertContentWriteContext(scope);
   return trackedInvoke<PomodoroSession | null>("pomodoro_update_binding", {
     payload: { target, expectedGeneration: scope.generation, expectedDatabaseName: scope.database },
@@ -926,32 +1000,43 @@ export async function pomodoroUpdateBinding(target: PomodoroBindTarget | null) {
   });
 }
 
-export function pomodoroPauseSession() {
+export function pomodoroPauseSession(context?: ContentWriteContext, sessionId?: number) {
   return trackedInvoke<PomodoroSession | null>("pomodoro_pause_session", {
+    ...pomodoroContextArgs(context, sessionId),
     timeZone: localTimeZone(),
   });
 }
 
 /** 跳过休息：普通休息进下一轮专注，长休息直接收组（返回 null） */
-export function pomodoroSkipBreak() {
+export function pomodoroSkipBreak(context?: ContentWriteContext, sessionId?: number) {
   return trackedInvoke<PomodoroSession | null>("pomodoro_skip_break", {
+    ...pomodoroContextArgs(context, sessionId),
     timeZone: localTimeZone(),
   });
 }
 
 /** 停住等确认时继续下一阶段 */
-export function pomodoroAdvancePhase() {
+export function pomodoroAdvancePhase(context?: ContentWriteContext, sessionId?: number) {
   return trackedInvoke<PomodoroSession | null>("pomodoro_advance_phase", {
+    ...pomodoroContextArgs(context, sessionId),
     timeZone: localTimeZone(),
   });
 }
 
-export function pomodoroResumeSession() {
-  return trackedInvoke<PomodoroSession | null>("pomodoro_resume_session");
+export function pomodoroResumeSession(context?: ContentWriteContext, sessionId?: number) {
+  return trackedInvoke<PomodoroSession | null>(
+    "pomodoro_resume_session",
+    pomodoroContextArgs(context, sessionId)
+  );
 }
 
-export function pomodoroStopSession(asComplete = true) {
+export function pomodoroStopSession(
+  asComplete = true,
+  context?: ContentWriteContext,
+  sessionId?: number
+) {
   return trackedInvoke<PomodoroSession | null>("pomodoro_stop_session", {
+    ...pomodoroContextArgs(context, sessionId),
     payload: { asComplete },
     timeZone: localTimeZone(),
   });
@@ -1271,8 +1356,11 @@ export function articleListTags() {
   return trackedInvoke<TagListResponse>("article_list_tags");
 }
 
-export function articleGet(id: number) {
-  return trackedInvoke<ArticleDetail>("article_get", { payload: { id } });
+export function articleGet(id: number, context?: ContentWriteContext) {
+  return trackedInvoke<ArticleDetail>("article_get", {
+    payload: { id },
+    ...databaseContextArgs(context),
+  });
 }
 
 export async function articleCreate(params: {
@@ -1292,20 +1380,29 @@ export async function articleCreate(params: {
   });
 }
 
-export function articleUpdate(params: {
-  id: number;
-  title?: string;
-  author?: string;
-  tags?: string[];
-  bannerBg?: string;
-  bannerPosition?: string;
-  isTop?: boolean;
-}) {
-  return trackedInvoke<ArticleDetail>("article_update", { payload: params });
+export function articleUpdate(
+  params: {
+    id: number;
+    title?: string;
+    author?: string;
+    tags?: string[];
+    bannerBg?: string;
+    bannerPosition?: string;
+    isTop?: boolean;
+  },
+  context?: ContentWriteContext
+) {
+  return trackedInvoke<ArticleDetail>("article_update", {
+    payload: params,
+    ...databaseContextArgs(context),
+  });
 }
 
-export function articleDelete(id: number) {
-  return trackedInvoke<number>("article_delete", { payload: { id } });
+export function articleDelete(id: number, context?: ContentWriteContext) {
+  return trackedInvoke<number>("article_delete", {
+    payload: { id },
+    ...databaseContextArgs(context),
+  });
 }
 
 /* ── 项目 ── */
@@ -1314,12 +1411,15 @@ export function projectList(params: { offset?: number; limit?: number } = {}) {
   return trackedInvoke<ProjectListResponse>("project_list", { payload: params });
 }
 
-export function projectGet(id: number) {
-  return trackedInvoke<Project>("project_get", { payload: { id } });
+export function projectGet(id: number, context?: ContentWriteContext) {
+  return trackedInvoke<Project>("project_get", {
+    payload: { id },
+    ...databaseContextArgs(context),
+  });
 }
 
-export function projectItemList() {
-  return trackedInvoke<ProjectItem[]>("project_item_list");
+export function projectItemList(context?: ContentWriteContext) {
+  return trackedInvoke<ProjectItem[]>("project_item_list", databaseContextArgs(context));
 }
 
 export function projectCreate(params: { title: string; desc?: string }) {
@@ -1344,6 +1444,7 @@ export async function projectItemCreate(params: {
   projectId: number;
   parentId?: number;
   title: string;
+  tags?: string[];
   itemType?: string;
   refType?: string;
   refId?: number;
@@ -1363,12 +1464,64 @@ export async function projectItemCreate(params: {
   });
 }
 
-export function projectItemUpdate(params: { id: number; title?: string; tags?: string[] }) {
-  return trackedInvoke<number>("project_item_update", { payload: params });
+export function projectItemUpdate(
+  params: { id: number; title?: string; tags?: string[] },
+  context?: ContentWriteContext
+) {
+  return trackedInvoke<number>("project_item_update", {
+    payload: params,
+    ...databaseContextArgs(context),
+  });
 }
 
 export function projectItemDelete(id: number) {
   return trackedInvoke<number>("project_item_delete", { payload: { id } });
+}
+
+export interface ProjectDocumentMutationResult {
+  projectId: number;
+  parentId: number;
+  documentId: number;
+  contentId: number;
+  index: number;
+  stillMounted: boolean;
+  changed?: boolean;
+}
+
+export function projectItemLink(payload: {
+  projectId: number;
+  parentId: number;
+  sourceType: "card" | "article" | "document";
+  sourceId: number;
+}) {
+  return trackedInvoke<ProjectDocumentMutationResult>("project_item_link", { payload });
+}
+
+export function projectItemRemoveAt(
+  payload: {
+    projectId: number;
+    parentId: number;
+    documentId: number;
+  },
+  context?: ContentWriteContext
+) {
+  return trackedInvoke<ProjectDocumentMutationResult>("project_item_remove_at", {
+    payload,
+    ...databaseContextArgs(context),
+  });
+}
+
+export function projectItemMove(payload: {
+  projectId: number;
+  parentId: number;
+  documentId: number;
+  documentTitle: string;
+  targetProjectId: number;
+  targetDocumentId: number;
+  placement: "before" | "after" | "inside";
+  targetParentId?: number;
+}) {
+  return trackedInvoke<ProjectDocumentMutationResult>("project_item_move", { payload });
 }
 
 /* ── 外部打开的文件 ── */

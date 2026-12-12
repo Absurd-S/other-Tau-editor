@@ -2,11 +2,13 @@ use rusqlite::params;
 use tauri::AppHandle;
 
 use super::pomodoro_common::{
-    format_db_error, now_millis, parse_preset_row, query_preset_by_id, PRESET_COLUMNS,
+    format_db_error, now_millis, open_pomodoro_database, parse_preset_row, query_preset_by_id,
+    PRESET_COLUMNS,
 };
 use super::pomodoro_types::{
     ArchivePomodoroPresetPayload, CreatePomodoroPresetPayload, DeletePomodoroPresetPayload,
-    PomodoroCyclePatch, PomodoroPreset, ReorderPomodoroPresetsPayload, UpdatePomodoroPresetPayload,
+    PomodoroCommandContext, PomodoroCyclePatch, PomodoroPreset, ReorderPomodoroPresetsPayload,
+    UpdatePomodoroPresetPayload,
 };
 use crate::database::schema;
 
@@ -40,8 +42,11 @@ fn normalize_cycle(
 // ── 预设命令 ──
 
 #[tauri::command]
-pub fn pomodoro_list_presets(app: AppHandle) -> Result<Vec<PomodoroPreset>, String> {
-    let conn = schema::open_active_database(&app)?;
+pub fn pomodoro_list_presets(
+    app: AppHandle,
+    context: Option<PomodoroCommandContext>,
+) -> Result<Vec<PomodoroPreset>, String> {
+    let conn = open_pomodoro_database(&app, context.as_ref())?;
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {PRESET_COLUMNS} FROM pomodoro_presets \
@@ -64,6 +69,7 @@ pub fn pomodoro_list_presets(app: AppHandle) -> Result<Vec<PomodoroPreset>, Stri
 pub fn pomodoro_create_preset(
     app: AppHandle,
     payload: CreatePomodoroPresetPayload,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<PomodoroPreset, String> {
     let name = payload.name.trim();
     if name.is_empty() {
@@ -73,7 +79,7 @@ pub fn pomodoro_create_preset(
         return Err("POMODORO_INVALID_MODE: 模式必须是 countdown 或 countup".to_string());
     }
     let duration_min = payload.duration_min.unwrap_or(25).max(1);
-    let conn = schema::open_active_database(&app)?;
+    let conn = open_pomodoro_database(&app, context.as_ref())?;
     let now = now_millis();
     let max_order: i64 = conn
         .query_row(
@@ -109,8 +115,9 @@ pub fn pomodoro_create_preset(
 pub fn pomodoro_update_preset(
     app: AppHandle,
     payload: UpdatePomodoroPresetPayload,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<PomodoroPreset, String> {
-    let conn = schema::open_active_database(&app)?;
+    let conn = open_pomodoro_database(&app, context.as_ref())?;
     let existing = query_preset_by_id(&conn, payload.id)?
         .ok_or_else(|| "POMODORO_NOT_FOUND: 预设不存在".to_string())?;
     let name = match payload.name.as_deref() {
@@ -167,8 +174,9 @@ pub fn pomodoro_update_preset(
 pub fn pomodoro_archive_preset(
     app: AppHandle,
     payload: ArchivePomodoroPresetPayload,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<i64, String> {
-    let conn = schema::open_active_database(&app)?;
+    let conn = open_pomodoro_database(&app, context.as_ref())?;
     conn.execute(
         "UPDATE pomodoro_presets SET archived = ?1, update_time = ?2 WHERE id = ?3",
         params![
@@ -207,8 +215,9 @@ pub fn pomodoro_reorder_presets(
 pub fn pomodoro_delete_preset(
     app: AppHandle,
     payload: DeletePomodoroPresetPayload,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<i64, String> {
-    let conn = schema::open_active_database(&app)?;
+    let conn = open_pomodoro_database(&app, context.as_ref())?;
     conn.execute(
         "DELETE FROM pomodoro_presets WHERE id = ?1",
         params![payload.id],

@@ -16,7 +16,7 @@ import {
   listCatalogModels,
   listCatalogProviders,
   resolveThinkingLevels,
-  resolveV2Providers,
+  resolveConfiguredProviders,
   type ProviderRegistry,
 } from "./pi-ai-runtime-core";
 import { discoverProviderModels, ModelDiscoveryError } from "./pi-model-discovery";
@@ -36,12 +36,12 @@ class PiAiRuntimeModule {
     PiAiRuntimeModule.registry = createProviderRegistry();
 
     userSettingModule.onSettingChanged(({ newSetting }) => {
-      void PiAiRuntimeModule.syncProviders(resolveV2Providers(newSetting));
-      void PiAiRuntimeModule.backfillCatalogCosts(resolveV2Providers(newSetting));
+      void PiAiRuntimeModule.syncProviders(resolveConfiguredProviders(newSetting));
+      void PiAiRuntimeModule.backfillCatalogCosts(resolveConfiguredProviders(newSetting));
     });
     PiAiRuntimeModule.initialSync = userSettingModule.getSettingSnapshot().then(async setting => {
-      await PiAiRuntimeModule.syncProviders(resolveV2Providers(setting));
-      void PiAiRuntimeModule.backfillCatalogCosts(resolveV2Providers(setting));
+      await PiAiRuntimeModule.syncProviders(resolveConfiguredProviders(setting));
+      void PiAiRuntimeModule.backfillCatalogCosts(resolveConfiguredProviders(setting));
     });
 
     ipcMain.handle("pi-ai:single-shot", async (event, request: PiSingleShotRequest) => {
@@ -116,7 +116,7 @@ class PiAiRuntimeModule {
       // 查目录是异步的：写回前取最新设置，只补仍然空缺的，避免覆盖期间的用户修改
       let updated = false;
       await userSettingModule.updateSetting(latest => {
-        const next = applyCatalogCostFills(resolveV2Providers(latest), fills);
+        const next = applyCatalogCostFills(resolveConfiguredProviders(latest), fills);
         if (!next) return latest;
         updated = true;
         return { ...latest, llmProviders: next };

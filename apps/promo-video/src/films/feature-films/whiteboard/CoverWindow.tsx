@@ -22,7 +22,7 @@ export function WhiteboardCoverWindow({ view, sketch }: { view: BoardView; sketc
         sketch={sketch}
         zoomText={`${Math.round(view.zoom * 100)}%`}
         extensions
-        v2Toolbar
+        contentBoxToolbar
         pages={PAGES}
       />
     </AppWindow>

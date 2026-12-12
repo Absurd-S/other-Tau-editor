@@ -14,7 +14,7 @@ export {
 } from "@tau/ai/models";
 /**
  * pi-ai 运行时核心（纯逻辑，无 Electron 依赖，可单测）：
- * 设置 v2（LLMProviderSetting）→ pi Provider/Model 的构建、provider 注册表同步、单发请求组装。
+ * 模型设置（LLMProviderSetting）→ pi Provider/Model 的构建、provider 注册表同步、单发请求组装。
  * 模块壳（IPC/设置订阅）在 pi-ai-runtime.ts。
  */
 import { createModelRequestProvider } from "@tau/ai/model-request";
@@ -30,11 +30,8 @@ import type {
   PiThinkingLevel,
 } from "@/types/pi-llm";
 
-/**
- * 从设置快照解析 v2 provider 列表：v2 字段 llmProviders 上线前，
- * 现场把旧 llmConfigs 转换兜底（与 pi-dev 面板同源），store 切换后旧分支自然失效
- */
-export function resolveV2Providers(
+/** 从设置快照读取配置的服务商列表；未配置时返回空列表。 */
+export function resolveConfiguredProviders(
   setting: Record<string, unknown> | undefined | null
 ): LLMProviderSetting[] {
   const providers = setting?.llmProviders;
@@ -200,7 +197,7 @@ export function applyCatalogCostFills(
   return changed ? next : null;
 }
 
-/** 设置 v2 → pi Provider（内置目录兜底后）；apiKey 从设置内存值经 auth resolve 注入（BYO 网关模式） */
+/** 模型设置 → pi Provider（内置目录兜底后）；apiKey 从设置内存值经 auth resolve 注入（BYO 网关模式） */
 export async function buildPiProvider(setting: LLMProviderSetting): Promise<Provider> {
   const builtin = await resolveBuiltinId(setting);
   const models: Model<Api>[] = [];

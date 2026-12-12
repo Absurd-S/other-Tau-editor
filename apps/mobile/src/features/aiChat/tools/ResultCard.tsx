@@ -10,6 +10,8 @@ import {
   ChevronRight,
   CircleCheck,
   Eye,
+  FileText,
+  FolderGit2,
   Hash,
   Layers,
   NotebookPen,
@@ -36,6 +38,12 @@ import { Chip, TodoMark } from "./parts";
 import { presentTool } from "./presenters";
 import { GROUP } from "./results";
 import { useNoteWriteState } from "./useNoteWriteState";
+import {
+  ContentLinkCard,
+  EntityMutationCard,
+  OpenTargetCard,
+  PomodoroResultCard,
+} from "./ActionResultCards";
 
 type Data = Record<string, unknown>;
 
@@ -305,8 +313,14 @@ function readTags(value: unknown): string[] {
     .filter(Boolean);
 }
 
+type NoteWriteToolName =
+  | "create_card"
+  | "create_diary_moment"
+  | "create_article"
+  | "create_project_document";
+
 function NoteWriteResultCard(props: {
-  toolName: "create_card" | "create_diary_moment";
+  toolName: NoteWriteToolName;
   output: Data;
   input: Data;
   done: string;
@@ -315,22 +329,43 @@ function NoteWriteResultCard(props: {
   const { t } = useToolsI18n();
   const toolHost = useChatToolHost();
   const isCard = props.toolName === "create_card";
-  const record = (isCard ? props.output.card : props.output.diaryMoment) as Data | undefined;
+  const isArticle = props.toolName === "create_article";
+  const isProjectDoc = props.toolName === "create_project_document";
+  const isDiary = props.toolName === "create_diary_moment";
+  const record = (
+    isCard
+      ? props.output.card
+      : isArticle
+        ? props.output.article
+        : isProjectDoc
+          ? props.output.projectDocument
+          : props.output.diaryMoment
+  ) as Data | undefined;
 
   const cardId = num(record?.cardId) ?? num(props.output.cardId);
   const diaryId = num(record?.diaryId) ?? num(props.output.diaryId);
   const segmentId = num(record?.segmentId) ?? num(props.output.segmentId);
+  const articleId = num(record?.articleId) ?? num(props.output.articleId);
+  const projectItemId = num(record?.documentId) ?? num(props.output.documentId);
+  const projectId = num(record?.projectId) ?? num(props.output.projectId);
+  const parentId = num(record?.parentId) ?? num(props.output.parentId);
   const contentId = num(record?.contentId) ?? num(props.output.contentId);
   const date = str(record?.date) ?? str(props.output.date) ?? str(props.input.date);
+  const path = str(record?.path);
+  const projectTitle = str(record?.projectTitle) ?? "";
   const markdown = str(record?.markdown) ?? str(props.input.markdown) ?? "";
-  const title = str(record?.title) ?? str(record?.excerpt) ?? "";
+  const title = str(record?.title) ?? str(props.input.title) ?? str(record?.excerpt) ?? "";
   const initialTags = readTags(record?.tags ?? props.output.tags ?? props.input.tags);
 
   const note = useNoteWriteState({
-    kind: isCard ? "card" : "diary",
+    kind: isCard ? "card" : isArticle ? "article" : isProjectDoc ? "project-item" : "diary",
     cardId,
     diaryId,
     segmentId,
+    articleId,
+    projectItemId,
+    projectId,
+    parentId,
     contentId,
     date,
   });
@@ -342,9 +377,33 @@ function NoteWriteResultCard(props: {
   const [draftTags, setDraftTags] = useState<string[]>(initialTags);
   const [tagInput, setTagInput] = useState("");
 
-  const canView = note.ready && (isCard ? Boolean(cardId) : Boolean(contentId));
-  const canEditTags = note.ready && (isCard ? Boolean(cardId) : Boolean(segmentId));
-  const canUndo = note.ready && (isCard ? Boolean(cardId) : Boolean(diaryId && segmentId));
+  const canView =
+    note.ready &&
+    (isCard
+      ? Boolean(cardId)
+      : isArticle
+        ? Boolean(articleId)
+        : isProjectDoc
+          ? Boolean(projectItemId)
+          : Boolean(contentId));
+  const canEditTags =
+    note.ready &&
+    (isCard
+      ? Boolean(cardId)
+      : isArticle
+        ? Boolean(articleId)
+        : isProjectDoc
+          ? Boolean(projectItemId)
+          : Boolean(segmentId));
+  const canUndo =
+    note.canUndo &&
+    (isCard
+      ? Boolean(cardId)
+      : isArticle
+        ? Boolean(articleId)
+        : isProjectDoc
+          ? Boolean(projectItemId)
+          : Boolean(diaryId && segmentId));
 
   const openNote = async () => {
     if (!canView || note.busy) return;
@@ -361,7 +420,15 @@ function NoteWriteResultCard(props: {
       getNavigator().push("contentDetail", { cardId });
       return;
     }
-    if (!isCard && contentId) {
+    if (isArticle && articleId) {
+      getNavigator().push("articleEditor", { articleId });
+      return;
+    }
+    if (isProjectDoc && projectItemId) {
+      getNavigator().push("projectDocEditor", { itemId: projectItemId, projectTitle });
+      return;
+    }
+    if (isDiary && contentId) {
       getNavigator().push("contentDetail", {
         contentId,
         fromDiary: true,
@@ -419,7 +486,7 @@ function NoteWriteResultCard(props: {
     }
   };
 
-  const Icon = isCard ? StickyNote : NotebookPen;
+  const Icon = isCard ? StickyNote : isArticle ? FileText : isProjectDoc ? FolderGit2 : NotebookPen;
 
   return (
     <>
@@ -467,12 +534,26 @@ function NoteWriteResultCard(props: {
             {undone ? (
               <>
                 <div className="text-tau-body text-ink-3 line-clamp-2 leading-[1.45] line-through">
-                  {title || t(isCard ? "tool.create_card" : "tool.create_diary_moment")}
+                  {title ||
+                    t(
+                      isCard
+                        ? "tool.create_card"
+                        : isArticle
+                          ? "tool.create_article"
+                          : isProjectDoc
+                            ? "tool.create_project_document"
+                            : "tool.create_diary_moment"
+                    )}
                 </div>
                 <div className="text-tau-sm text-ink-3 mt-1">{t("note.undoneHint")}</div>
               </>
             ) : (
               <>
+                {(isArticle || isProjectDoc) && title ? (
+                  <div className="text-tau-body text-ink-1 mb-1 leading-[1.35] font-semibold break-words">
+                    {title}
+                  </div>
+                ) : null}
                 {markdown.trim() ? (
                   <div className="text-ink-1 relative max-h-[104px] overflow-hidden">
                     <MarkdownRenderer content={markdown.slice(0, 500)} isDark={toolHost.isDark} />
@@ -483,11 +564,17 @@ function NoteWriteResultCard(props: {
                       />
                     ) : null}
                   </div>
-                ) : (
+                ) : !isArticle && !isProjectDoc ? (
                   <div className="text-tau-body text-ink-1 font-semibold">{title}</div>
-                )}
-                {(date || tags.length > 0) && (
+                ) : null}
+                {(path || date || tags.length > 0) && (
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {path ? (
+                      <span className="text-ink-2 text-tau-micro inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium shadow-[inset_0_0_0_1px_var(--tau-line-1)]">
+                        <FolderGit2 size={11} aria-hidden />
+                        {path}
+                      </span>
+                    ) : null}
                     {date ? (
                       <span className="text-ink-2 text-tau-micro inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium shadow-[inset_0_0_0_1px_var(--tau-line-1)]">
                         <Calendar size={11} aria-hidden />
@@ -645,7 +732,15 @@ function NoteWriteResultCard(props: {
       <MobileConfirmDialog
         open={undoConfirmOpen}
         title={t("note.undoTitle")}
-        description={t(isCard ? "note.undoCardDesc" : "note.undoDiaryDesc")}
+        description={t(
+          isCard
+            ? "note.undoCardDesc"
+            : isArticle
+              ? "note.undoArticleDesc"
+              : isProjectDoc
+                ? "note.undoProjectDocDesc"
+                : "note.undoDiaryDesc"
+        )}
         danger
         loading={undoing}
         onCancel={() => {
@@ -666,6 +761,24 @@ export function ResultCard(props: {
   const { t } = context;
   const { execution } = props;
   const output = parseObject(execution.output);
+  if (output && execution.toolName === "open_app_target") {
+    return <OpenTargetCard output={output} />;
+  }
+  if (output && execution.toolName === "pomodoro_control") {
+    return <PomodoroResultCard output={output} />;
+  }
+  if (
+    output &&
+    (execution.toolName === "add_content_link" || execution.toolName === "remove_content_link")
+  ) {
+    return (
+      <ContentLinkCard
+        toolName={execution.toolName}
+        output={output}
+        metadata={execution.metadata as Record<string, unknown> | undefined}
+      />
+    );
+  }
   if (output && execution.toolName === "flashcard_prepare_practice") {
     return <FlashcardPracticeCard output={output} />;
   }
@@ -675,7 +788,10 @@ export function ResultCard(props: {
   const done = presentTool(execution, context).write?.done ?? t("action.done");
   if (
     output &&
-    (execution.toolName === "create_card" || execution.toolName === "create_diary_moment")
+    (execution.toolName === "create_card" ||
+      execution.toolName === "create_diary_moment" ||
+      execution.toolName === "create_article" ||
+      execution.toolName === "create_project_document")
   ) {
     return (
       <NoteWriteResultCard
@@ -694,5 +810,15 @@ export function ResultCard(props: {
     return <TodoCard toolName={execution.toolName} item={item} before={before} done={done} />;
   if (event)
     return <EventCard toolName={execution.toolName} event={event} before={before} done={done} />;
+  if (output) {
+    return (
+      <EntityMutationCard
+        toolName={execution.toolName}
+        output={output}
+        before={before}
+        done={done}
+      />
+    );
+  }
   return null;
 }

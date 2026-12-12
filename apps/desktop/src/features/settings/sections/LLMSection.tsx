@@ -45,7 +45,7 @@ import useSettingStore, { type ISetting } from "@/stores/useSettingStore";
 import type {
   LLMModelSetting,
   LLMProviderSetting,
-  LLMUsageConfigV2,
+  ModelUsageConfig,
   PiThinkingLevel,
 } from "@/types/pi-llm";
 import { SettingsGroup } from "../components/SettingsGroup";
@@ -279,8 +279,8 @@ function capabilityLabels(model: LLMModelSetting): string[] {
 
 /** 引用命中的功能槽位清单（删除保护的提示来源） */
 function featuresUsing(
-  usageSettings: Record<string, LLMUsageConfigV2 | null>,
-  match: (usage: LLMUsageConfigV2) => boolean
+  usageSettings: Record<string, ModelUsageConfig | null>,
+  match: (usage: ModelUsageConfig) => boolean
 ): FeatureKey[] {
   return (Object.keys(usageSettings) as FeatureKey[]).filter(key => {
     const usage = usageSettings[key];
@@ -534,7 +534,7 @@ function AssignmentRow({
   updateUsage,
 }: {
   feature: FeatureDef;
-  usage: LLMUsageConfigV2 | null;
+  usage: ModelUsageConfig | null;
   modelEntries: { provider: LLMProviderSetting; model: LLMModelSetting }[];
   modelOptions: {
     value: string;
@@ -542,7 +542,7 @@ function AssignmentRow({
     label: ReactNode;
     searchText: string;
   }[];
-  updateUsage: (feature: FeatureKey, config: LLMUsageConfigV2 | null) => void;
+  updateUsage: (feature: FeatureKey, config: ModelUsageConfig | null) => void;
 }) {
   useLlmSettingsI18n();
 
@@ -671,16 +671,16 @@ export function LLMSection() {
    * 盖回新状态，表现为删掉的服务商又冒出来（见交接文档坑 16）。
    */
   const mutateProvidersAndUsage = (
-    fn: (providers: LLMProviderSetting[], slots: Record<string, LLMUsageConfigV2 | null>) => void
+    fn: (providers: LLMProviderSetting[], slots: Record<string, ModelUsageConfig | null>) => void
   ) => {
     useSettingStore.setState(s => ({
       setting: produce(s.setting, draft =>
-        fn(draft.llmProviders, draft.llmUsageSettings as Record<string, LLMUsageConfigV2 | null>)
+        fn(draft.llmProviders, draft.llmUsageSettings as Record<string, ModelUsageConfig | null>)
       ),
     }));
   };
 
-  const mutateUsage = (fn: (slots: Record<string, LLMUsageConfigV2 | null>) => void) => {
+  const mutateUsage = (fn: (slots: Record<string, ModelUsageConfig | null>) => void) => {
     useSettingStore.setState(s => ({
       setting: produce(s.setting, draft => fn(draft.llmUsageSettings)),
     }));

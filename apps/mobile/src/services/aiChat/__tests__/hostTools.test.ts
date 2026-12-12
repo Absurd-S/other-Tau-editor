@@ -54,6 +54,7 @@ vi.mock("../../image-generation", () => ({
 vi.mock("../../editorMarkdown", () => ({ mobileMarkdown: {} }));
 vi.mock("../../../features/calendar/cache", () => ({ invalidateCalendarQueries: vi.fn() }));
 
+import { HOST_TOOL_GROUPS, toolSourceOf } from "../tool";
 import { registerHostCapabilities } from "../hostTools";
 import { buildChatSystemPrompt } from "../systemPrompt";
 import { internalSkillSource } from "../skills";
@@ -117,26 +118,80 @@ it("注册与桌面同名的宿主工具，读写风险分级，释放后全部�
       "sql_query",
       "query_diary",
       "create_card",
+      "delete_card",
+      "set_card_pinned",
+      "update_card_tags",
       "create_diary_moment",
+      "manage_diary_segment",
+      "create_article",
+      "delete_article",
+      "update_article_title",
+      "set_article_pinned",
+      "update_article_tags",
+      "manage_project",
+      "create_project_document",
+      "update_project_document_title",
+      "update_project_document_tags",
+      "delete_project_document",
+      "link_to_project",
+      "move_project_document",
+      "add_content_link",
+      "remove_content_link",
+      "pomodoro_query",
+      "pomodoro_control",
       "query_todos",
       "create_todo",
       "delete_calendar_event",
       "flashcard_query",
       "flashcard_prepare_practice",
       "flashcard_manage",
+      "get_current_context",
+      "open_app_target",
+      "get_app_info",
       "ask-question",
       "generate_image",
       "edit_image",
     ])
   );
   expect(toolIds).toHaveLength(specs.length);
+  // 除 ask-question 外，每个已注册宿主工具都必须归属到一个显式功能组
+  const groupedIds = new Set(HOST_TOOL_GROUPS.map(g => g.id));
+  for (const spec of specs) {
+    if (spec.name === "ask-question") continue;
+    expect(groupedIds.has(toolSourceOf(spec) as (typeof HOST_TOOL_GROUPS)[number]["id"])).toBe(
+      true
+    );
+  }
   const risk = Object.fromEntries(specs.map(spec => [spec.name, spec.risk]));
   expect(risk).toMatchObject({
     search_knowledge: "read",
     sql_query: "read",
     query_diary: "read",
+    pomodoro_query: "read",
+    get_current_context: "read",
+    open_app_target: "read",
+    get_app_info: "read",
     create_card: "write",
+    delete_card: "write",
+    set_card_pinned: "write",
+    update_card_tags: "write",
     create_diary_moment: "write",
+    manage_diary_segment: "write",
+    create_article: "write",
+    delete_article: "write",
+    update_article_title: "write",
+    set_article_pinned: "write",
+    update_article_tags: "write",
+    manage_project: "write",
+    create_project_document: "write",
+    update_project_document_title: "write",
+    update_project_document_tags: "write",
+    delete_project_document: "write",
+    link_to_project: "write",
+    move_project_document: "write",
+    add_content_link: "write",
+    remove_content_link: "write",
+    pomodoro_control: "write",
     query_todos: "read",
     create_todo: "write",
     update_todo: "write",

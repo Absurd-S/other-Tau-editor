@@ -16,6 +16,11 @@ import {
 import { TASK_TOOLS } from "./taskTools";
 import { FLASHCARD_TOOLS } from "./flashcardTools";
 import { NOTE_TOOLS } from "./noteTools";
+import { ARTICLE_TOOLS } from "./articleTools";
+import { CONTENT_LINK_TOOLS } from "./contentLinkTools";
+import { PROJECT_TOOLS } from "./projectTools";
+import { POMODORO_TOOLS } from "./pomodoroTools";
+import { CONTEXT_TOOLS } from "./contextTools";
 import { createMobileImageTools, latestUserImages } from "./imageTools";
 import { HOST_TOOL_SOURCE, hostToolId, type HostTool } from "./tool";
 
@@ -31,8 +36,13 @@ export function hostToolsFor(
     getContentMarkdownTool,
     sqlQueryTool(() => databaseName),
     ...NOTE_TOOLS,
+    ...ARTICLE_TOOLS,
+    ...PROJECT_TOOLS,
+    ...CONTENT_LINK_TOOLS,
+    ...POMODORO_TOOLS,
     ...TASK_TOOLS,
     ...FLASHCARD_TOOLS,
+    ...CONTEXT_TOOLS,
     ...createMobileImageTools(databaseName, imageDependencies),
   ];
 }

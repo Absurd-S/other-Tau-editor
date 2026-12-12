@@ -3,8 +3,75 @@ use std::sync::Mutex;
 use tauri::AppHandle;
 
 use super::pomodoro_types::{
-    ActivePomodoro, PomodoroBindTarget, PomodoroPauseSpan, PomodoroPreset, PomodoroSession,
+    ActivePomodoro, PomodoroBindTarget, PomodoroCommandContext, PomodoroPauseSpan, PomodoroPreset,
+    PomodoroSession,
 };
+
+pub(super) fn open_pomodoro_database(
+    app: &AppHandle,
+    context: Option<&PomodoroCommandContext>,
+) -> Result<crate::database::schema::ActiveConnection, String> {
+    let conn = crate::database::schema::open_active_database(app)?;
+    if let Some(context) = context {
+        validate_pomodoro_context(&conn, conn.database_name(), context)?;
+    }
+    Ok(conn)
+}
+
+fn validate_pomodoro_context(
+    conn: &Connection,
+    database: &str,
+    context: &PomodoroCommandContext,
+) -> Result<(), String> {
+    if context.database != database
+        || context.generation != crate::database::schema::database_generation(conn)?
+    {
+        return Err("DATABASE_REPLACED: 专注操作所属资料库已变化".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_other_database_or_replaced_generation() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER);
+          INSERT INTO schema_meta VALUES('local_generation','first',1);",
+        )
+        .unwrap();
+        let context = PomodoroCommandContext {
+            database: "first.db".into(),
+            generation: "first".into(),
+            session_id: None,
+        };
+        validate_pomodoro_context(&conn, "first.db", &context).unwrap();
+        assert!(validate_pomodoro_context(&conn, "other.db", &context).is_err());
+        conn.execute("UPDATE schema_meta SET value='replaced'", [])
+            .unwrap();
+        assert!(validate_pomodoro_context(&conn, "first.db", &context).is_err());
+    }
+}
+
+pub(super) fn validate_active_context(
+    app: &AppHandle,
+    slot: &Option<ActivePomodoro>,
+    context: Option<&PomodoroCommandContext>,
+) -> Result<(), String> {
+    let Some(context) = context else {
+        return Ok(());
+    };
+    let _conn = open_pomodoro_database(app, Some(context))?;
+    if let Some(expected) = context.session_id {
+        if slot.as_ref().map(|active| active.session.id) != Some(expected) {
+            return Err("POMODORO_SESSION_CHANGED: 专注会话已变化，请重新读取状态".into());
+        }
+    }
+    Ok(())
+}
 
 pub(crate) const MIN_FOCUS_MS: i64 = 5 * 60 * 1000;
 pub(crate) static ACTIVE_POMODORO: Mutex<Option<ActivePomodoro>> = Mutex::new(None);

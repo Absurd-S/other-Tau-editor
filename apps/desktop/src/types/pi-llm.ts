@@ -7,7 +7,7 @@ export type {
   LLMModelCost,
   LLMModelSetting,
   LLMProviderSetting,
-  LLMUsageConfigV2,
+  ModelUsageConfig,
 } from "@tau/ai/models";
 import type { PiThinkingLevel } from "@tau/ai/models";
 import type { UsageSource } from "./model-usage";

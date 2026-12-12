@@ -3,7 +3,7 @@ import { PluginAIService } from "../services/plugin-ai";
 import piAi from "./pi-ai-runtime";
 import usage from "./model-usage";
 import settings from "./user-setting";
-import { resolveV2Providers } from "./pi-ai-runtime-core";
+import { resolveConfiguredProviders } from "./pi-ai-runtime-core";
 import type { PluginAIOutcome } from "@/types/plugin-ai";
 
 const service = new PluginAIService({
@@ -92,7 +92,7 @@ export default {
     ipcMain.handle("plugin-ai:running", () => service.running());
     ipcMain.handle("plugin-ai:cancel", (_event, requestId) => service.cancel(requestId));
     ipcMain.handle("plugin-ai:models", async () =>
-      resolveV2Providers(await settings.getSettingSnapshot()).flatMap(provider =>
+      resolveConfiguredProviders(await settings.getSettingSnapshot()).flatMap(provider =>
         provider.models.map(model => ({
           providerId: provider.id,
           modelId: model.id,

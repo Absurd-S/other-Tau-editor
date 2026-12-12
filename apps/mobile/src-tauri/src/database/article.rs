@@ -228,8 +228,12 @@ pub fn article_list_tags(app: AppHandle) -> Result<TagListResponse, String> {
 }
 
 #[tauri::command]
-pub fn article_get(app: AppHandle, payload: ArticleIdPayload) -> Result<ArticleDetail, String> {
-    let conn = schema::open_active_database(&app)?;
+pub fn article_get(
+    app: AppHandle,
+    payload: ArticleIdPayload,
+    context: Option<super::common::DatabaseCommandContext>,
+) -> Result<ArticleDetail, String> {
+    let conn = super::common::open_scoped_database(&app, context.as_ref())?;
     query_article_by_id(&conn, payload.id)?
         .ok_or_else(|| "ARTICLE_NOT_FOUND: article does not exist".to_string())
 }
@@ -293,8 +297,9 @@ fn create_article(
 pub fn article_update(
     app: AppHandle,
     payload: UpdateArticlePayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<ArticleDetail, String> {
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     let tx = conn
         .transaction()
         .map_err(|e| db_err("ARTICLE_UPDATE_FAILED", "begin transaction", e))?;
@@ -336,8 +341,12 @@ pub fn article_update(
 }
 
 #[tauri::command]
-pub fn article_delete(app: AppHandle, payload: ArticleIdPayload) -> Result<i64, String> {
-    let mut conn = schema::open_active_database(&app)?;
+pub fn article_delete(
+    app: AppHandle,
+    payload: ArticleIdPayload,
+    context: Option<super::common::DatabaseCommandContext>,
+) -> Result<i64, String> {
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     let tx = conn
         .transaction()
         .map_err(|e| db_err("ARTICLE_DELETE_FAILED", "begin transaction", e))?;

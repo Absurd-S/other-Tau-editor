@@ -6,6 +6,7 @@ import * as tauri from "../tauri";
 import { getQueryClient } from "../../router/query/PageQueryProvider";
 import { pickPresetColor } from "../../features/diary/DiaryTagSheets";
 import { useDiaryStore } from "../../features/diary/store/useDiaryStore";
+import { invalidateNoteQueries, readAllDiaryEntries } from "./noteQueries";
 import type { DiaryEntry } from "../../types";
 import { parseIncomingMarkdown } from "../../features/markdownImport/parseIncomingMarkdown";
 import { clampText, richTextPlainText } from "../../utils/richTextText";
@@ -33,7 +34,7 @@ function parseIsoDay(raw: unknown, fallback?: string): string | null {
   return trimmed;
 }
 
-function parseTagsInput(
+export function parseTagsInput(
   raw: unknown
 ): { ok: true; tags: string[] } | { ok: false; message: string } {
   if (raw === undefined) return { ok: true, tags: [] };
@@ -58,7 +59,7 @@ function parseTagsInput(
   return { ok: true, tags: normalized };
 }
 
-function extractTitleFromMarkdown(markdown: string): string {
+export function extractTitleFromMarkdown(markdown: string): string {
   const firstLine = markdown
     .split(/\r?\n/)
     .map(line =>
@@ -83,7 +84,7 @@ function normalizeDiaryDay(entryDate: string, createTime: number): string {
   return entryDate;
 }
 
-function invalidateSafely(keys: readonly (readonly unknown[])[]) {
+export function invalidateSafely(keys: readonly (readonly unknown[])[]) {
   try {
     const client = getQueryClient();
     if (!client) return;
@@ -92,17 +93,6 @@ function invalidateSafely(keys: readonly (readonly unknown[])[]) {
     }
   } catch {
     // 测试环境未挂载 QueryClient 时忽略刷新
-  }
-}
-
-async function readAllDiaryEntries(signal: AbortSignal): Promise<DiaryEntry[]> {
-  const pageSize = 100;
-  const entries: DiaryEntry[] = [];
-  for (;;) {
-    signal.throwIfAborted();
-    const page = await tauri.diaryListEntries({ limit: pageSize, offset: entries.length });
-    entries.push(...page);
-    if (page.length < pageSize) return entries;
   }
 }
 
@@ -227,7 +217,7 @@ const createCardTool: HostTool = {
       tags: parsedTags.tags,
     });
 
-    invalidateSafely([["cards"], ["card-tags"], ["home", "stats"]]);
+    invalidateNoteQueries();
 
     const plain = richTextPlainText(created.content);
     const title = extractTitleFromMarkdown(markdown) || clampText(plain, 48);
@@ -295,7 +285,7 @@ const createDiaryMomentTool: HostTool = {
     });
 
     useDiaryStore.getState().syncEntry(saved.entry.id, saved.entry);
-    invalidateSafely([["diary"], ["home", "stats"]]);
+    invalidateNoteQueries();
     const segment = saved.entry.segments.find(item => item.id === saved.segmentId);
     if (!segment) {
       return failure("DIARY_CREATE_FAILED", "日记片段创建后未返回结果");
@@ -327,8 +317,294 @@ const createDiaryMomentTool: HostTool = {
   },
 };
 
+async function ensureDiaryTagsExist(tags: string[]): Promise<void> {
+  if (tags.length === 0) return;
+  const existing = await tauri.diaryGetTagSettings();
+  const known = new Set(existing.map(item => item.name));
+  for (const name of tags) {
+    if (known.has(name)) continue;
+    known.add(name);
+    await tauri.diaryUpsertTagSetting({ name, color: pickPresetColor(name) });
+  }
+}
+
+async function findDiarySegment(
+  segmentId: number,
+  signal: AbortSignal
+): Promise<{
+  entry: DiaryEntry;
+  segment: DiaryEntry["segments"][number];
+  date: string;
+} | null> {
+  const entries = await readAllDiaryEntries(signal);
+  for (const entry of entries) {
+    const segment = (entry.segments ?? []).find(item => item.id === segmentId);
+    if (segment) {
+      return {
+        entry,
+        segment,
+        date: normalizeDiaryDay(entry.date, segment.createTime),
+      };
+    }
+  }
+  return null;
+}
+
+const positiveId = (input: Record<string, unknown>, key: string) => {
+  const value = integer(input, key);
+  return value !== undefined && value > 0 ? value : undefined;
+};
+
+const deleteCardTool: HostTool = {
+  name: "delete_card",
+  risk: "write",
+  description:
+    "按卡片实体 ID 删除卡片。可用 search_knowledge 查找实体 ID。共用正文的其他实体保留。",
+  inputSchema: objectSchema(
+    {
+      cardId: { type: "integer", minimum: 1, description: "卡片实体 ID，不是 contentId。" },
+    },
+    ["cardId"]
+  ),
+  async execute(input, context) {
+    const cardId = positiveId(input, "cardId");
+    if (!cardId) return failure("INVALID_PARAMS", "cardId 必须是正整数卡片 ID，不能使用 contentId");
+    let title = "";
+    try {
+      const existing = await tauri.getCardDetail(cardId);
+      title = clampText(richTextPlainText(existing.content), 48);
+    } catch {
+      // 删除本身会校验是否存在
+    }
+    context.signal.throwIfAborted();
+    const changed = await tauri.deleteCard(cardId);
+    if (!changed) return failure("NOT_FOUND", "卡片不存在或已删除", { cardId });
+    invalidateNoteQueries();
+    return ok({ success: true, cardId, title, deleted: true });
+  },
+};
+
+const setCardPinnedTool: HostTool = {
+  name: "set_card_pinned",
+  risk: "write",
+  description:
+    "设置卡片的置顶状态。pinned 为 true 表示置顶，为 false 表示取消置顶；重复设置不会反转状态。" +
+    "cardId 是卡片实体 ID，不是正文 contentId，可从 search_knowledge 的 card 类型结果中取得 id。保留正文与标签。",
+  inputSchema: objectSchema(
+    {
+      cardId: { type: "integer", minimum: 1, description: "卡片 ID，不是 contentId。" },
+      pinned: { type: "boolean", description: "是否置顶：true 置顶，false 取消置顶。" },
+    },
+    ["cardId", "pinned"]
+  ),
+  async execute(input, context) {
+    const cardId = positiveId(input, "cardId");
+    if (!cardId) return failure("INVALID_PARAMS", "cardId 必须是正整数卡片 ID，不能使用 contentId");
+    if (typeof input.pinned !== "boolean") return failure("INVALID_PARAMS", "pinned 必须是布尔值");
+    let prevPinned: boolean | undefined;
+    try {
+      const existing = await tauri.getCardDetail(cardId);
+      prevPinned = Boolean(existing.isTop);
+    } catch {
+      return failure("NOT_FOUND", "卡片不存在或已删除", { cardId });
+    }
+    context.signal.throwIfAborted();
+    const updated = await tauri.updateCardTop({ id: cardId, isTop: input.pinned });
+    invalidateNoteQueries();
+    const title = clampText(richTextPlainText(updated.content), 48);
+    return ok(
+      {
+        success: true,
+        card: {
+          id: updated.id,
+          contentId: updated.contentId,
+          title,
+          isTop: Boolean(updated.isTop),
+          tags: updated.tags,
+          updateTime: updated.updateTime,
+        },
+      },
+      prevPinned !== undefined ? { before: { isTop: prevPinned } } : undefined
+    );
+  },
+};
+
+const updateCardTagsTool: HostTool = {
+  name: "update_card_tags",
+  risk: "write",
+  description:
+    "整体替换卡片的 tags 标签列表，传 [] 清空标签；自动去除标签首尾空白和重复项，不接受空白标签。" +
+    "仅增删部分标签时，先用只读 sql_query 读取该卡片当前 tags，再提交完整列表以保留其他标签。" +
+    "标签使用名称字符串，层级标签保留斜杠。cardId 是卡片实体 ID，不是正文 contentId。保留正文与置顶状态。",
+  inputSchema: objectSchema(
+    {
+      cardId: { type: "integer", minimum: 1, description: "卡片 ID，不是 contentId。" },
+      tags: {
+        type: "array",
+        items: { type: "string", minLength: 1 },
+        description: "更新后的完整标签名称列表，传 [] 清空。",
+      },
+    },
+    ["cardId", "tags"]
+  ),
+  async execute(input, context) {
+    const cardId = positiveId(input, "cardId");
+    if (!cardId) return failure("INVALID_PARAMS", "cardId 必须是正整数卡片 ID，不能使用 contentId");
+    if (!Array.isArray(input.tags))
+      return failure("INVALID_PARAMS", "tags 必须是标签名称字符串数组");
+    const parsed = parseTagsInput(input.tags);
+    if (!parsed.ok) return failure("INVALID_PARAMS", parsed.message);
+    let prevTags: string[] = [];
+    try {
+      const existing = await tauri.getCardDetail(cardId);
+      prevTags = existing.tags ?? [];
+    } catch {
+      return failure("NOT_FOUND", "卡片不存在或已删除", { cardId });
+    }
+    context.signal.throwIfAborted();
+    const updated = await tauri.updateCardTags({ id: cardId, tags: parsed.tags });
+    invalidateNoteQueries();
+    const title = clampText(richTextPlainText(updated.content), 48);
+    return ok(
+      {
+        success: true,
+        card: {
+          id: updated.id,
+          contentId: updated.contentId,
+          title,
+          isTop: Boolean(updated.isTop),
+          tags: updated.tags,
+          updateTime: updated.updateTime,
+        },
+      },
+      { before: { tags: prevTags } }
+    );
+  },
+};
+
+const manageDiarySegmentTool: HostTool = {
+  name: "manage_diary_segment",
+  risk: "write",
+  description:
+    "修改已有日记片段的标签（set_tags）、删除指定日记片段（delete）或全局清理某个日记标签（delete_tag）。",
+  inputSchema: objectSchema(
+    {
+      action: {
+        type: "string",
+        enum: ["set_tags", "delete", "delete_tag"],
+        description:
+          "操作类型：set_tags 整体替换片段标签；delete 删除片段；delete_tag 全局清理标签。",
+      },
+      segmentId: {
+        type: "integer",
+        minimum: 1,
+        description: "action 为 set_tags 或 delete 时必填，日记片段 ID。",
+      },
+      tags: {
+        type: "array",
+        items: { type: "string", minLength: 1 },
+        description: "action=set_tags 时必填，更新后的完整标签列表（传 [] 清空）。",
+      },
+      tagName: {
+        type: "string",
+        minLength: 1,
+        description: "action=delete_tag 时必填，要全局清理的标签名。",
+      },
+    },
+    ["action"]
+  ),
+  async execute(input, context) {
+    const action = text(input, "action") ?? "";
+
+    if (action === "set_tags") {
+      const segmentId = positiveId(input, "segmentId");
+      if (!segmentId || !Array.isArray(input.tags)) {
+        return failure("INVALID_PARAMS", "set_tags 必须提供正整数 segmentId 与 tags 数组");
+      }
+      const parsed = parseTagsInput(input.tags);
+      if (!parsed.ok) return failure("INVALID_PARAMS", parsed.message);
+      const found = await findDiarySegment(segmentId, context.signal);
+      if (!found) return failure("NOT_FOUND", `日记片段 ${segmentId} 不存在或已删除`);
+      const prevTags = found.segment.tags ?? [];
+      await ensureDiaryTagsExist(parsed.tags);
+      context.signal.throwIfAborted();
+      const updated = await tauri.diaryUpdateTags({ segmentId, tags: parsed.tags });
+      useDiaryStore.getState().syncEntry(updated.id, updated);
+      invalidateNoteQueries();
+      const nextSegment = updated.segments.find(item => item.id === segmentId);
+      const excerpt = clampText(
+        richTextPlainText(nextSegment?.content ?? found.segment.content),
+        80
+      );
+      return ok(
+        {
+          success: true,
+          action,
+          segmentId,
+          diaryId: updated.id,
+          contentId: found.segment.contentId,
+          date: found.date,
+          excerpt,
+          tags: nextSegment?.tags ?? parsed.tags,
+        },
+        { before: { tags: prevTags } }
+      );
+    }
+
+    if (action === "delete") {
+      const segmentId = positiveId(input, "segmentId");
+      if (!segmentId) return failure("INVALID_PARAMS", "delete 必须提供正整数 segmentId");
+      const found = await findDiarySegment(segmentId, context.signal);
+      if (!found) return failure("NOT_FOUND", `日记片段 ${segmentId} 不存在或已删除`);
+      const excerpt = clampText(richTextPlainText(found.segment.content), 80);
+      context.signal.throwIfAborted();
+      const updated = await tauri.diaryDeleteSegment(found.entry.id, segmentId);
+      useDiaryStore.getState().syncEntry(found.entry.id, updated);
+      invalidateNoteQueries();
+      return ok({
+        success: true,
+        action,
+        segmentId,
+        diaryId: found.entry.id,
+        date: found.date,
+        excerpt,
+        deleted: true,
+        entryDeleted: updated === null,
+      });
+    }
+
+    if (action === "delete_tag") {
+      const tagName = text(input, "tagName")?.trim() ?? "";
+      if (!tagName) return failure("INVALID_PARAMS", "delete_tag 必须提供非空 tagName");
+      const entries = await readAllDiaryEntries(context.signal);
+      let affectedSegments = 0;
+      for (const entry of entries) {
+        for (const segment of entry.segments ?? []) {
+          if ((segment.tags ?? []).includes(tagName)) affectedSegments += 1;
+        }
+      }
+      context.signal.throwIfAborted();
+      await tauri.diaryDeleteTagSetting(tagName);
+      invalidateNoteQueries();
+      return ok({
+        success: true,
+        action,
+        tagName,
+        affectedSegments,
+        deleted: true,
+      });
+    }
+
+    return failure("INVALID_PARAMS", `不支持的 action：${action}`);
+  },
+};
+
 export const NOTE_TOOLS: readonly HostTool[] = [
   queryDiaryTool,
   createCardTool,
+  deleteCardTool,
+  setCardPinnedTool,
+  updateCardTagsTool,
   createDiaryMomentTool,
+  manageDiarySegmentTool,
 ];

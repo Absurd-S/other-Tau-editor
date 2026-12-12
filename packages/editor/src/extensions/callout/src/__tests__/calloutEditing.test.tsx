@@ -1,4 +1,3 @@
-// 内置扩展迁到 v2 的行为回归（用例原文迁自 core/__tests__/define-extension.test.tsx）
 import { act, createRef } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
@@ -22,7 +21,7 @@ const services = (events: ExtensionErrorEvent[] = []) =>
     register => register(IExtensionErrorReporter, { report: event => events.push(event) }),
   ] satisfies Parameters<typeof createEditorKit>[0]["services"];
 
-describe("内置扩展迁到 v2：callout（插件改写转声明式行为，语义不变）", () => {
+describe("callout 编辑行为", () => {
   const callout = (children: Descendant[]) =>
     ({ type: "callout", calloutType: "tip", title: "", children }) as never;
 

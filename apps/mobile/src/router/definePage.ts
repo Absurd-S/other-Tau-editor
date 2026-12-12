@@ -55,7 +55,7 @@ export type PageDefinitionArgs<F extends ParamFields> = {
   /** 离开守卫：返回 false 阻止离开（未保存提示等） */
   canLeave?: (ctx: CanLeaveContext) => boolean | Promise<boolean>;
   data?: PageDataDefinition<F>;
-  /** 页面私有 store 初始状态（zustand 工厂，Phase 3 接线） */
+  /** 页面私有 store 初始状态（zustand 工厂） */
   store?: (params: InferFields<F>) => Record<string, unknown>;
   component: ComponentType;
 };

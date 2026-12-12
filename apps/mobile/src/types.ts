@@ -769,13 +769,13 @@ export type AiSettingsMutation =
   | {
       kind: "assign";
       feature: LlmFeatureKey;
-      model: import("@tau/ai/models").LLMUsageConfigV2 | null;
+      model: import("@tau/ai/models").ModelUsageConfig | null;
     }
   | { kind: "setSpeechRefinement"; style: "light" | "paragraphs" };
 
 export interface AiSettingsSnapshot {
   llmProviders: MobileLlmProvider[];
-  llmUsageSettings: Partial<Record<string, import("@tau/ai/models").LLMUsageConfigV2 | null>>;
+  llmUsageSettings: Partial<Record<string, import("@tau/ai/models").ModelUsageConfig | null>>;
   speechInput?: import("@tau/asr").SpeechInputSetting;
 }
 

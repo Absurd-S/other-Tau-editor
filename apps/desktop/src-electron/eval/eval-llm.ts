@@ -12,7 +12,7 @@ import { resolveUsageSlot, type LlmRef } from "../main/modules/llm-usage-slot";
 import {
   buildSingleShotContext,
   createProviderRegistry,
-  resolveV2Providers,
+  resolveConfiguredProviders,
 } from "../main/modules/pi-ai-runtime-core";
 import { must } from "../main/test-support";
 
@@ -36,7 +36,7 @@ export async function createEvalCompleter(
   if (!slotName) return null;
   const slot = must(resolveUsageSlot(setting, slotName), "resolveUsageSlot(setting, slotName)");
   const registry = createProviderRegistry();
-  await registry.syncProviders(resolveV2Providers(setting));
+  await registry.syncProviders(resolveConfiguredProviders(setting));
   const model = registry.resolveModel(slot.providerId, slot.modelId);
   if (!model) throw new Error(`模型未注册：${slot.providerId}/${slot.modelId}`);
   const usage = { input: 0, output: 0, calls: 0 };

@@ -64,8 +64,8 @@ const TOOL_GROUPS: { key: string; icon: LucideIcon }[][] = [
   ],
 ];
 
-/** 0.72+ 真实工具栏顺序：选择/抓手拆分键 | 内容框(SquareMenu) 形状 箭头 手写 思维导图 | 图片 视频 音频 网页 | 文档 白板 | 画框 分栏 */
-const V2_TOOL_GROUPS: { key: string; icon: LucideIcon }[][] = [
+/** 含内容框的工具栏顺序：选择/抓手拆分键 | 内容框(SquareMenu) 形状 箭头 手写 思维导图 | 图片 视频 音频 网页 | 文档 白板 | 画框 分栏 */
+const CONTENT_BOX_TOOL_GROUPS: { key: string; icon: LucideIcon }[][] = [
   [{ key: "select", icon: MousePointer2 }],
   [
     { key: "contentBox", icon: SquareMenu },
@@ -94,7 +94,7 @@ const CHROME_BAR = "bg-surface shadow-lift ring-line-2 absolute z-[6] flex items
 const CHROME_BUTTON = "text-ink-2 relative inline-grid size-[30px] flex-none place-items-center rounded-[8px] [&_svg]:size-4 [&_svg]:shrink-0";
 const GHOST = "text-tau-meta text-ink-2 inline-flex h-[30px] items-center gap-[6px] whitespace-nowrap rounded-[8px] px-2.5 font-[550]";
 
-/** 工具栏按钮的左缘（ChromeBar p-1 + 按钮 30 + 间距 2，组间 ChromeGap 8 + 两侧间距；v2 选择键旁多出 18px 拆分箭头） */
+/** 工具栏按钮的左缘（ChromeBar p-1 + 按钮 30 + 间距 2，组间 ChromeGap 8 + 两侧间距；选择/抓手拆分键旁多出 18px 拆分箭头） */
 function toolLeft(key: string, groups = TOOL_GROUPS, splitPointer = false) {
   let left = 4;
   for (let g = 0; g < groups.length; g++) {
@@ -115,7 +115,7 @@ export type BoardSheetTab = { id: string; name: string; active?: boolean };
 /**
  * tool 为当前工具；toolFrom / toolMix 让高亮底块在两个工具间滑动（同软件 180ms 过渡）。
  * sketchPressed / presentPressed 是状态栏按钮被按下的高亮。extensions 为真时显示「扩展工具」。
- * v2Toolbar 开启 0.72+ 新版工具栏顺序（内容框独立居首）；pages 传入多页时渲染多页 SheetBar；embedded 用于右侧停靠白板（无外层页边距）。
+ * contentBoxToolbar 开启含内容框的工具栏顺序（内容框独立居首）；pages 传入多页时渲染多页 SheetBar；embedded 用于右侧停靠白板（无外层页边距）。
  */
 export function WhiteboardPage({
   canvas,
@@ -128,7 +128,7 @@ export function WhiteboardPage({
   zoomText = "100%",
   chrome = 1,
   extensions = false,
-  v2Toolbar = false,
+  contentBoxToolbar = false,
   pages,
   embedded = false,
   overlay,
@@ -143,15 +143,15 @@ export function WhiteboardPage({
   zoomText?: string;
   chrome?: number;
   extensions?: boolean;
-  v2Toolbar?: boolean;
+  contentBoxToolbar?: boolean;
   pages?: readonly BoardSheetTab[];
   embedded?: boolean;
   /** 画在工具栏之上的浮层（面板、菜单） */
   overlay?: ReactNode;
 }) {
-  const baseGroups = v2Toolbar ? V2_TOOL_GROUPS : TOOL_GROUPS;
+  const baseGroups = contentBoxToolbar ? CONTENT_BOX_TOOL_GROUPS : TOOL_GROUPS;
   const groups = extensions ? [...baseGroups, EXTENSION_GROUP] : baseGroups;
-  const slider = mix(toolLeft(toolFrom ?? tool, groups, v2Toolbar), toolLeft(tool, groups, v2Toolbar), toolMix);
+  const slider = mix(toolLeft(toolFrom ?? tool, groups, contentBoxToolbar), toolLeft(tool, groups, contentBoxToolbar), toolMix);
   const inner = (
     <div className={clsx("bg-surface relative min-h-0 flex-1 overflow-hidden", !embedded && "shadow-card rounded-tau-lg")}>
       {canvas}
@@ -164,7 +164,7 @@ export function WhiteboardPage({
               <span key={g} className="contents">
                 {g > 0 && <span className="size-2 flex-none" />}
                 {group.map(t =>
-                  v2Toolbar && t.key === "select" ? (
+                  contentBoxToolbar && t.key === "select" ? (
                     <span key={t.key} className="inline-flex items-center">
                       <span data-hit="tool:select" className={clsx(CHROME_BUTTON, tool === "select" && toolMix > 0.5 && "text-accent-text")}>
                         <t.icon strokeWidth={1.75} />

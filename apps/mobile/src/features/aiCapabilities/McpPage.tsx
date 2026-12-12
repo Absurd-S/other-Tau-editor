@@ -1,18 +1,26 @@
 // MCP 管理：我添加的远程服务器 / Tau 自带工具组 / 插件提供的服务器，行尾整组开关；
 // 有连接失败时顶部提示。stdio 不受支持，插件声明时显示为失败并说明原因。
 
+import { useState } from "react";
 import { sourceDisplayName, useMcpI18n } from "./mcp.i18n";
 import {
   BookOpen,
   ChevronRight,
   CircleAlert,
+  Compass,
+  FileCode2,
+  FolderGit2,
   Image as ImageIcon,
+  Layers,
   ListChecks,
   Plus,
   Puzzle,
   Server,
+  StickyNote,
   Store,
+  Timer,
 } from "lucide-react";
+import { BottomSheet } from "../../components/BottomSheet";
 import { GroupLabel } from "../../components/GroupLabel";
 import { PageHeaderButton } from "../../components/PageHeader";
 import { useNavigator } from "../../router";
@@ -36,11 +44,21 @@ export function SourceIcon(props: { source: ToolSource; large?: boolean }) {
       </Tile>
     );
   const Icon =
-    props.source.id === "host:tasks"
-      ? ListChecks
-      : props.source.id === "host:images"
-        ? ImageIcon
-        : BookOpen;
+    props.source.id === "host:notes"
+      ? StickyNote
+      : props.source.id === "host:projects"
+        ? FolderGit2
+        : props.source.id === "host:pomodoro"
+          ? Timer
+          : props.source.id === "host:tasks"
+            ? ListChecks
+            : props.source.id === "host:flashcards"
+              ? Layers
+              : props.source.id === "host:context"
+                ? Compass
+                : props.source.id === "host:images"
+                  ? ImageIcon
+                  : BookOpen;
   return (
     <Tile tone="accent" large={props.large}>
       <Icon size={size} aria-hidden="true" />
@@ -52,6 +70,7 @@ export function McpPage() {
   const context = useMcpI18n();
   const { t } = context;
   const navigator = useNavigator();
+  const [addSheetOpen, setAddSheetOpen] = useState(false);
   const { databaseName, host, plugin, custom, all } = useToolSources();
   const { isEnabled, setEnabled } = useSourceEnabled(databaseName);
   const failed = all.filter(source => isEnabled(source) && source.status === "error");
@@ -89,7 +108,7 @@ export function McpPage() {
         <PageHeaderButton
           aria-label={t("addRemote")}
           icon={<Plus />}
-          onClick={() => navigator.push("aiMcpServer", {})}
+          onClick={() => setAddSheetOpen(true)}
         />
       }
     >
@@ -130,6 +149,52 @@ export function McpPage() {
       </GroupCard>
       <GroupNote>{t("list.safety")}</GroupNote>
       {!custom.length && <GroupNote className="pt-1">{t("list.remoteHint")}</GroupNote>}
+      <BottomSheet
+        open={addSheetOpen}
+        title={t("addRemote")}
+        onClose={() => setAddSheetOpen(false)}
+      >
+        <GroupCard>
+          <GroupRow
+            onClick={() => {
+              setAddSheetOpen(false);
+              navigator.push("aiMcpServer", {});
+            }}
+          >
+            <Tile tone="rose">
+              <Server size={16} aria-hidden="true" />
+            </Tile>
+            <span className="min-w-0 flex-1">
+              <span className="text-ink-1 text-tau-body block font-medium">
+                {t("addSheet.manual")}
+              </span>
+              <span className="text-ink-3 text-tau-sm block truncate">
+                {t("addSheet.manualDesc")}
+              </span>
+            </span>
+            <ChevronRight size={16} className="text-ink-3 shrink-0" aria-hidden="true" />
+          </GroupRow>
+          <GroupRow
+            onClick={() => {
+              setAddSheetOpen(false);
+              navigator.push("aiMcpImport", {});
+            }}
+          >
+            <Tile tone="accent">
+              <FileCode2 size={16} aria-hidden="true" />
+            </Tile>
+            <span className="min-w-0 flex-1">
+              <span className="text-ink-1 text-tau-body block font-medium">
+                {t("addSheet.import")}
+              </span>
+              <span className="text-ink-3 text-tau-sm block truncate">
+                {t("addSheet.importDesc")}
+              </span>
+            </span>
+            <ChevronRight size={16} className="text-ink-3 shrink-0" aria-hidden="true" />
+          </GroupRow>
+        </GroupCard>
+      </BottomSheet>
     </CapabilityPage>
   );
 }

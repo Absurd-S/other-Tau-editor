@@ -1,4 +1,3 @@
-// 内置扩展迁到 v2 的行为回归（用例原文迁自 core/__tests__/define-extension.test.tsx）
 import { act, createRef } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
@@ -22,7 +21,7 @@ const services = (events: ExtensionErrorEvent[] = []) =>
     register => register(IExtensionErrorReporter, { report: event => events.push(event) }),
   ] satisfies Parameters<typeof createEditorKit>[0]["services"];
 
-describe("内置扩展迁到 v2：check-list 的 Tab 命令", () => {
+describe("check-list 的 Tab 命令", () => {
   it("Tab 把第二项缩进为第一项的子勾选项，shift+Tab 提升", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);

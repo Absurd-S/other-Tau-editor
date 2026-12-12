@@ -20,7 +20,7 @@ export interface TTSModelSetting {
   label?: string;
 }
 
-/** 当前使用的语音服务（对齐 LLMUsageConfigV2，多一个 voiceId） */
+/** 当前使用的语音服务（对齐 ModelUsageConfig，多一个 voiceId） */
 export interface TTSUsageConfig {
   providerId: string;
   modelId: string;

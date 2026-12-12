@@ -2,13 +2,14 @@ use rusqlite::params;
 use tauri::AppHandle;
 
 use super::pomodoro_common::{
-    format_db_error, now_millis, query_preset_by_id, refresh_binding, resolve_binding, with_active,
-    MIN_FOCUS_MS,
+    format_db_error, now_millis, query_preset_by_id, refresh_binding, resolve_binding,
+    validate_active_context, with_active, MIN_FOCUS_MS,
 };
 use super::pomodoro_cycle::{enter_phase, settle, skip_break, PhaseStep};
 use super::pomodoro_types::{
-    ActivePomodoro, PomodoroCycleState, PomodoroPauseSpan, PomodoroPhase, PomodoroSession,
-    StartPomodoroSessionPayload, StopPomodoroSessionPayload, UpdatePomodoroBindingPayload,
+    ActivePomodoro, PomodoroCommandContext, PomodoroCycleState, PomodoroPauseSpan, PomodoroPhase,
+    PomodoroSession, StartPomodoroSessionPayload, StopPomodoroSessionPayload,
+    UpdatePomodoroBindingPayload,
 };
 use crate::database::calendar_time::CalendarTimeZone;
 use crate::database::schema;
@@ -95,8 +96,10 @@ pub(crate) fn settle_active(
 pub fn pomodoro_get_active_session(
     app: AppHandle,
     time_zone: CalendarTimeZone,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<Option<PomodoroSession>, String> {
     with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         settle_active(&app, slot, time_zone)?;
         Ok(slot.as_ref().map(|a| a.session.clone()))
     })
@@ -226,8 +229,10 @@ pub fn pomodoro_update_binding(
 pub fn pomodoro_pause_session(
     app: AppHandle,
     time_zone: CalendarTimeZone,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<Option<PomodoroSession>, String> {
     with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         settle_active(&app, slot, time_zone)?;
         let Some(active) = slot.as_mut() else {
             return Err("POMODORO_NO_ACTIVE: 没有进行中的专注".to_string());
@@ -254,8 +259,12 @@ pub fn pomodoro_pause_session(
 }
 
 #[tauri::command]
-pub fn pomodoro_resume_session(app: AppHandle) -> Result<Option<PomodoroSession>, String> {
+pub fn pomodoro_resume_session(
+    app: AppHandle,
+    context: Option<PomodoroCommandContext>,
+) -> Result<Option<PomodoroSession>, String> {
     with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         let Some(active) = slot.as_mut() else {
             return Err("POMODORO_NO_ACTIVE: 没有进行中的专注".to_string());
         };
@@ -287,9 +296,11 @@ pub fn pomodoro_stop_session(
     app: AppHandle,
     payload: StopPomodoroSessionPayload,
     time_zone: CalendarTimeZone,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<Option<PomodoroSession>, String> {
     // 锁内结算并取出会话，锁外落库；落库失败且槽位未被新会话占用时放回，避免误丢
     let taken = with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         let had_session = slot.is_some();
         settle_active(&app, slot, time_zone)?;
         Ok((had_session, slot.take()))
@@ -398,8 +409,10 @@ pub fn pomodoro_stop_session(
 pub fn pomodoro_skip_break(
     app: AppHandle,
     time_zone: CalendarTimeZone,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<Option<PomodoroSession>, String> {
     with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         settle_active(&app, slot, time_zone)?;
         let Some(active) = slot.as_mut() else {
             return Err("POMODORO_NO_ACTIVE: 没有进行中的专注".to_string());
@@ -429,8 +442,10 @@ pub fn pomodoro_skip_break(
 pub fn pomodoro_advance_phase(
     app: AppHandle,
     time_zone: CalendarTimeZone,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<Option<PomodoroSession>, String> {
     with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         settle_active(&app, slot, time_zone)?;
         let Some(active) = slot.as_mut() else {
             return Err("POMODORO_NO_ACTIVE: 没有进行中的专注".to_string());

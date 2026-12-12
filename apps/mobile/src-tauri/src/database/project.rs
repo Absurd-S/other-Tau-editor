@@ -71,6 +71,7 @@ pub struct CreateProjectItemPayload {
     pub project_id: i64,
     pub parent_id: Option<i64>,
     pub title: String,
+    pub tags: Option<Vec<String>>,
     pub item_type: Option<String>,
     pub ref_type: Option<String>,
     pub ref_id: Option<i64>,
@@ -78,6 +79,49 @@ pub struct CreateProjectItemPayload {
     pub content: Option<Value>,
     pub contracts: Option<Value>,
     pub count: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDocumentMutationResult {
+    pub project_id: i64,
+    pub parent_id: i64,
+    pub document_id: i64,
+    pub content_id: i64,
+    pub index: usize,
+    pub still_mounted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkProjectItemPayload {
+    pub project_id: i64,
+    pub parent_id: i64,
+    pub source_type: String,
+    pub source_id: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveProjectItemAtPayload {
+    pub project_id: i64,
+    pub parent_id: i64,
+    pub document_id: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveProjectItemPayload {
+    pub project_id: i64,
+    pub parent_id: i64,
+    pub document_id: i64,
+    pub document_title: String,
+    pub target_project_id: i64,
+    pub target_document_id: i64,
+    pub placement: String,
+    pub target_parent_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -292,6 +336,269 @@ mod project_model_tests {
         let desc: serde_json::Value =
             serde_json::from_str(&description_json("说明".into())).unwrap();
         assert_eq!(desc[0]["children"][0]["text"], "说明");
+    }
+
+    #[test]
+    fn link_card_increments_ref_count_and_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO project(id,title,children,create_time,update_time) VALUES(1,'甲','[]',1,1);
+             INSERT INTO contents(id,create_time,update_time,content,count,ref_count) VALUES(50,1,1,'[{\"type\":\"paragraph\",\"children\":[{\"type\":\"formatted\",\"text\":\"卡片首行\"}]}]',4,1);
+             INSERT INTO cards(id,create_time,update_time,tags,content_id) VALUES(7,1,1,'[]',50);",
+        )
+        .unwrap();
+
+        let payload = LinkProjectItemPayload {
+            project_id: 1,
+            parent_id: 0,
+            source_type: "card".to_string(),
+            source_id: 7,
+        };
+        let first = link_project_item_in_tx(&conn, &payload).unwrap();
+        assert_eq!(first.changed, Some(true));
+        assert_eq!(first.content_id, 50);
+        assert_eq!(first.index, 0);
+        assert_eq!(
+            conn.query_row("SELECT ref_count FROM contents WHERE id=50", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT title FROM project_item WHERE id=?1",
+                [first.document_id],
+                |r| { r.get::<_, String>(0) }
+            )
+            .unwrap(),
+            "卡片首行"
+        );
+
+        let second = link_project_item_in_tx(&conn, &payload).unwrap();
+        assert_eq!(second.changed, Some(false));
+        assert_eq!(second.document_id, first.document_id);
+        assert_eq!(
+            conn.query_row("SELECT ref_count FROM contents WHERE id=50", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn link_document_propagates_subtree_and_blocks_cycle() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO project(id,title,children,create_time,update_time) VALUES(1,'甲','[10]',1,1),(2,'乙','[]',1,1);
+             INSERT INTO project_item(id,title,children,parents,projects,project_item_type,create_time,update_time)
+             VALUES(10,'父','[11]','[]','[1]','document',1,1),(11,'子','[]','[10]','[1]','document',1,1);",
+        )
+        .unwrap();
+
+        // 禁止把父文档关联到自身或子文档下
+        let cycle = link_project_item_in_tx(
+            &conn,
+            &LinkProjectItemPayload {
+                project_id: 1,
+                parent_id: 11,
+                source_type: "document".to_string(),
+                source_id: 10,
+            },
+        );
+        assert!(cycle.is_err());
+
+        // 关联到项目 2 根目录，子树节点 11 的 projects 同步更新为 [1,2]
+        let linked = link_project_item_in_tx(
+            &conn,
+            &LinkProjectItemPayload {
+                project_id: 2,
+                parent_id: 0,
+                source_type: "document".to_string(),
+                source_id: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(linked.changed, Some(true));
+        assert_eq!(
+            conn.query_row("SELECT projects FROM project_item WHERE id=11", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "[1,2]"
+        );
+    }
+
+    #[test]
+    fn move_document_across_projects_and_validates_constraints() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO project(id,title,children,create_time,update_time) VALUES(1,'甲','[10,12]',1,1),(2,'乙','[20]',1,1);
+             INSERT INTO project_item(id,title,children,parents,projects,project_item_type,create_time,update_time)
+             VALUES(10,'调研','[11]','[]','[1]','document',1,1),
+                   (11,'附记','[]','[10]','[1]','document',1,1),
+                   (12,'其他','[]','[]','[1]','document',1,1),
+                   (20,'目标目录','[]','[]','[2]','document',1,1);",
+        )
+        .unwrap();
+
+        // 标题不匹配拒绝
+        let mismatch = move_project_item_in_tx(
+            &conn,
+            &MoveProjectItemPayload {
+                project_id: 1,
+                parent_id: 0,
+                document_id: 10,
+                document_title: "错误标题".to_string(),
+                target_project_id: 2,
+                target_document_id: 20,
+                placement: "inside".to_string(),
+                target_parent_id: None,
+            },
+        );
+        assert!(mismatch.is_err());
+
+        // 禁止移入后代
+        let cycle = move_project_item_in_tx(
+            &conn,
+            &MoveProjectItemPayload {
+                project_id: 1,
+                parent_id: 0,
+                document_id: 10,
+                document_title: "调研".to_string(),
+                target_project_id: 1,
+                target_document_id: 11,
+                placement: "inside".to_string(),
+                target_parent_id: None,
+            },
+        );
+        assert!(cycle.is_err());
+
+        // 跨项目移入目标目录 20，子树 projects 刷新为 [2]
+        let moved = move_project_item_in_tx(
+            &conn,
+            &MoveProjectItemPayload {
+                project_id: 1,
+                parent_id: 0,
+                document_id: 10,
+                document_title: "调研".to_string(),
+                target_project_id: 2,
+                target_document_id: 20,
+                placement: "inside".to_string(),
+                target_parent_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(moved.project_id, 2);
+        assert_eq!(moved.parent_id, 20);
+        assert_eq!(moved.index, 0);
+        assert_eq!(
+            query_project_by_id(&conn, 1).unwrap().unwrap().children,
+            vec![12]
+        );
+        assert_eq!(load_item_children(&conn, 20).unwrap(), vec![10]);
+        assert_eq!(
+            conn.query_row("SELECT projects FROM project_item WHERE id=11", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "[2]"
+        );
+
+        // 同级排序：把 10 移到项目 2 根目录下 20 之前
+        let reordered = move_project_item_in_tx(
+            &conn,
+            &MoveProjectItemPayload {
+                project_id: 2,
+                parent_id: 20,
+                document_id: 10,
+                document_title: "调研".to_string(),
+                target_project_id: 2,
+                target_document_id: 20,
+                placement: "before".to_string(),
+                target_parent_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(reordered.parent_id, 0);
+        assert_eq!(reordered.index, 0);
+        assert_eq!(
+            query_project_by_id(&conn, 2).unwrap().unwrap().children,
+            vec![10, 20]
+        );
+    }
+
+    #[test]
+    fn remove_at_preserves_shared_mount_and_deletes_last_mount() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO project(id,title,children,create_time,update_time) VALUES(1,'甲','[10]',1,1),(2,'乙','[10]',1,1);
+             INSERT INTO contents(id,create_time,update_time,content,count,ref_count) VALUES(80,1,1,'[]',0,1);
+             INSERT INTO project_item(id,title,children,parents,projects,project_item_type,content_id,create_time,update_time)
+             VALUES(10,'共享','[11]','[]','[1,2]','document',80,1,1),
+                   (11,'子节点','[]','[10]','[1,2]','document',NULL,1,1);",
+        )
+        .unwrap();
+
+        let mut media = MediaCleanup::default();
+        let detached = remove_project_item_at_in_tx(
+            &conn,
+            &RemoveProjectItemAtPayload {
+                project_id: 1,
+                parent_id: 0,
+                document_id: 10,
+            },
+            &mut media,
+        )
+        .unwrap();
+        assert!(detached.still_mounted);
+        assert_eq!(
+            conn.query_row("SELECT projects FROM project_item WHERE id=11", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "[2]"
+        );
+        assert_eq!(
+            conn.query_row("SELECT parents FROM project_item WHERE id=11", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "[10]"
+        );
+
+        let deleted = remove_project_item_at_in_tx(
+            &conn,
+            &RemoveProjectItemAtPayload {
+                project_id: 2,
+                parent_id: 0,
+                document_id: 10,
+            },
+            &mut media,
+        )
+        .unwrap();
+        assert!(!deleted.still_mounted);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM project_item", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 }
 
@@ -573,7 +880,149 @@ impl MediaCleanup {
     }
 }
 
-/// 删除子树：被其他项目/库外父节点引用的项只做脱离，其余连同 contents 一并删除
+/// 重新计算一组子树根及其后代的 projects 归属，并记录受影响的项目 ID。
+fn recompute_subtree_memberships(
+    tx: &Connection,
+    roots: &[i64],
+    affected_projects: &mut std::collections::BTreeSet<i64>,
+) -> Result<(), String> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let subtree = collect_subtree(tx, roots)?;
+    if subtree.is_empty() {
+        return Ok(());
+    }
+    let subtree_set: std::collections::HashSet<i64> = subtree.iter().copied().collect();
+    let mut parents_map: std::collections::HashMap<i64, Vec<i64>> =
+        std::collections::HashMap::with_capacity(subtree.len());
+    let mut children_map: std::collections::HashMap<i64, Vec<i64>> =
+        std::collections::HashMap::with_capacity(subtree.len());
+    let mut old_projects_map: std::collections::HashMap<i64, Vec<i64>> =
+        std::collections::HashMap::with_capacity(subtree.len());
+    let mut computed: std::collections::HashMap<i64, std::collections::BTreeSet<i64>> =
+        std::collections::HashMap::with_capacity(subtree.len());
+
+    let mut external_cache: std::collections::HashMap<i64, Vec<i64>> =
+        std::collections::HashMap::new();
+
+    for &id in &subtree {
+        let row = tx
+            .query_row(
+                "SELECT parents, children, projects FROM project_item WHERE id = ?1 LIMIT 1",
+                params![id],
+                |row| {
+                    Ok((
+                        parse_id_array(row.get::<_, Option<String>>(0)?),
+                        parse_id_array(row.get::<_, Option<String>>(1)?),
+                        parse_id_array(row.get::<_, Option<String>>(2)?),
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| db_err("PROJECT_UPDATE_FAILED", "read subtree item", e))?;
+        let Some((parents, children, old_projects)) = row else {
+            continue;
+        };
+        for &p in &old_projects {
+            affected_projects.insert(p);
+        }
+        let mut init = std::collections::BTreeSet::new();
+        // 直接挂在哪些项目根目录
+        let mut stmt = tx
+            .prepare(
+                "SELECT id FROM project WHERE EXISTS (SELECT 1 FROM json_each(COALESCE(children, '[]')) WHERE CAST(value AS INTEGER) = ?1)",
+            )
+            .map_err(|e| db_err("PROJECT_UPDATE_FAILED", "prepare root project lookup", e))?;
+        let direct_rows = stmt
+            .query_map(params![id], |row| row.get::<_, i64>(0))
+            .map_err(|e| db_err("PROJECT_UPDATE_FAILED", "query direct projects", e))?;
+        for row in direct_rows {
+            init.insert(
+                row.map_err(|e| db_err("PROJECT_UPDATE_FAILED", "read direct project", e))?,
+            );
+        }
+        // 来自子树外父节点的项目归属
+        for &parent_id in &parents {
+            if subtree_set.contains(&parent_id) {
+                continue;
+            }
+            let parent_projects = if let Some(cached) = external_cache.get(&parent_id) {
+                cached.clone()
+            } else {
+                let raw = tx
+                    .query_row(
+                        "SELECT projects FROM project_item WHERE id = ?1 LIMIT 1",
+                        params![parent_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .map_err(|e| db_err("PROJECT_UPDATE_FAILED", "read external parent", e))?
+                    .flatten();
+                let parsed = parse_id_array(raw);
+                external_cache.insert(parent_id, parsed.clone());
+                parsed
+            };
+            init.extend(parent_projects);
+        }
+        parents_map.insert(id, parents);
+        children_map.insert(id, children);
+        old_projects_map.insert(id, old_projects);
+        computed.insert(id, init);
+    }
+
+    // 沿子树有向边传播归属直到不动点
+    loop {
+        let mut changed = false;
+        for &id in &subtree {
+            let Some(current) = computed.get(&id).cloned() else {
+                continue;
+            };
+            let Some(children) = children_map.get(&id) else {
+                continue;
+            };
+            for &child in children {
+                if let Some(child_set) = computed.get_mut(&child) {
+                    for &p in &current {
+                        if child_set.insert(p) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let now = now_millis();
+    for &id in &subtree {
+        let Some(next_set) = computed.get(&id) else {
+            continue;
+        };
+        let Some(old_vec) = old_projects_map.get(&id) else {
+            continue;
+        };
+        let old_set: std::collections::BTreeSet<i64> = old_vec.iter().copied().collect();
+        if &old_set != next_set {
+            let next_vec: Vec<i64> = next_set.iter().copied().collect();
+            for &p in &next_vec {
+                affected_projects.insert(p);
+            }
+            tx.execute(
+                "UPDATE project_item SET projects = ?1, update_time = ?2 WHERE id = ?3",
+                params![serialize_id_array(&next_vec), now, id],
+            )
+            .map_err(|e| db_err("PROJECT_UPDATE_FAILED", "update subtree projects", e))?;
+            write_operation(tx, "project-item", "update", id, now)?;
+        }
+    }
+    let _ = parents_map;
+    Ok(())
+}
+
+/// 删除子树：仍被任意项目根目录或子树外父节点可达的项保留并重算归属，其余连同 contents 一并删除
 fn detach_or_delete_subtree(
     tx: &Connection,
     root_parent: Option<i64>,
@@ -581,64 +1030,105 @@ fn detach_or_delete_subtree(
     owner_project_id: i64,
     media: &mut MediaCleanup,
 ) -> Result<i64, String> {
-    let subtree = collect_subtree(tx, &[root_id])?;
-    let in_subtree = |id: i64| subtree.contains(&id);
-    let mut deleted_ids: Vec<i64> = Vec::new();
-    let mut deleted = 0i64;
     let now = now_millis();
 
-    // 先脱离根节点与直接父级的连接
+    // 1. 先脱离根节点与直接父级/项目根的连接
     detach_item_from_parent(tx, root_parent, root_id, owner_project_id)?;
+    if let Some(rp) = root_parent {
+        let parents_raw = tx
+            .query_row(
+                "SELECT parents FROM project_item WHERE id = ?1 LIMIT 1",
+                params![root_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| db_err("PROJECT_DELETE_FAILED", "query root parents", e))?
+            .flatten();
+        let next_parents: Vec<i64> = parse_id_array(parents_raw)
+            .into_iter()
+            .filter(|&p| p != rp)
+            .collect();
+        tx.execute(
+            "UPDATE project_item SET parents = ?1, update_time = ?2 WHERE id = ?3",
+            params![serialize_id_array(&next_parents), now, root_id],
+        )
+        .map_err(|e| db_err("PROJECT_DELETE_FAILED", "prune root parent", e))?;
+    }
 
-    // 自底向上处理，保证父级 children 先清空
+    // 2. 收集子树并识别仍从外部可达（挂在任意项目根或存在子树外父节点）的存活集合
+    let subtree = collect_subtree(tx, &[root_id])?;
+    let subtree_set: std::collections::HashSet<i64> = subtree.iter().copied().collect();
+    let mut external_roots: Vec<i64> = Vec::new();
+    for &id in &subtree {
+        let at_root: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM project WHERE EXISTS(SELECT 1 FROM json_each(COALESCE(children, '[]')) WHERE CAST(value AS INTEGER) = ?1))",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|e| db_err("PROJECT_DELETE_FAILED", "check root mount", e))?;
+        if at_root {
+            external_roots.push(id);
+            continue;
+        }
+        let parents_raw = tx
+            .query_row(
+                "SELECT parents FROM project_item WHERE id = ?1 LIMIT 1",
+                params![id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| db_err("PROJECT_DELETE_FAILED", "check item parents", e))?
+            .flatten();
+        if parse_id_array(parents_raw)
+            .into_iter()
+            .any(|p| !subtree_set.contains(&p))
+        {
+            external_roots.push(id);
+        }
+    }
+
+    let surviving: std::collections::HashSet<i64> = if external_roots.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        collect_subtree(tx, &external_roots)?.into_iter().collect()
+    };
+
+    // 3. 删除不可达节点（自底向上）
+    let mut deleted_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut deleted = 0i64;
     for id in subtree.iter().rev().copied() {
+        if surviving.contains(&id) {
+            continue;
+        }
         let row = tx
             .query_row(
-                "SELECT parents, projects, content_id, project_item_type, ref_id FROM project_item WHERE id = ?1 LIMIT 1",
+                "SELECT content_id, project_item_type, ref_id FROM project_item WHERE id = ?1 LIMIT 1",
                 params![id],
                 |row| {
                     Ok((
-                        parse_id_array(row.get::<_, Option<String>>(0)?),
-                        parse_id_array(row.get::<_, Option<String>>(1)?),
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                        row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        row.get::<_, Option<i64>>(2)?.unwrap_or(0),
                     ))
                 },
             )
             .optional()
             .map_err(|e| db_err("PROJECT_DELETE_FAILED", "query item refs", e))?;
-        let Some((parents, projects, content_id, kind, ref_id)) = row else {
+        let Some((content_id, kind, ref_id)) = row else {
             continue;
         };
-        // 子树外的父节点或其他项目仍在引用：从该节点移除指向子树内的父子关系与本项目引用，保留节点
-        let external_parent = parents
-            .iter()
-            .any(|p| !in_subtree(*p) && Some(*p) != root_parent);
-        let external_project = projects.iter().any(|p| *p != owner_project_id);
-        if external_parent || external_project {
-            let next_parents: Vec<i64> = parents
-                .into_iter()
-                .filter(|p| !in_subtree(*p) && Some(*p) != root_parent)
-                .collect();
-            let next_projects: Vec<i64> = projects
-                .into_iter()
-                .filter(|p| *p != owner_project_id)
-                .collect();
-            tx.execute(
-                "UPDATE project_item SET parents = ?1, projects = ?2, update_time = ?3 WHERE id = ?4",
-                params![serialize_id_array(&next_parents), serialize_id_array(&next_projects), now, id],
-            )
-            .map_err(|e| db_err("PROJECT_DELETE_FAILED", "detach external refs", e))?;
-            continue;
-        }
         tx.execute("DELETE FROM project_item WHERE id = ?1", params![id])
             .map_err(|e| db_err("PROJECT_DELETE_FAILED", "delete item", e))?;
         write_operation(tx, "project-item", "delete", id, now)?;
         if matches!(kind.as_str(), "audio-note" | "video-note") {
-            let retained: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM project_item WHERE project_item_type=?1 AND ref_id=?2)",
-                params![kind, ref_id], |row| row.get(0)).map_err(|e| e.to_string())?;
+            let retained: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_item WHERE project_item_type=?1 AND ref_id=?2)",
+                    params![kind, ref_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
             if !retained {
                 media.collect(tx, &kind, ref_id)?;
             }
@@ -646,29 +1136,60 @@ fn detach_or_delete_subtree(
         if let Some(content_id) = content_id {
             release_content_reference(tx, content_id)?;
         }
-        deleted_ids.push(id);
+        deleted_ids.insert(id);
         deleted += 1;
     }
-    // 清理保留节点 children 中指向已删除子节点的悬挂引用
-    for id in subtree.iter().copied() {
-        if deleted_ids.contains(&id) {
-            continue;
+
+    // 4. 清理存活节点的悬挂父子引用，并重算其 projects 归属
+    if !surviving.is_empty() {
+        for &id in &subtree {
+            if !surviving.contains(&id) {
+                continue;
+            }
+            let row = tx
+                .query_row(
+                    "SELECT parents, children FROM project_item WHERE id = ?1 LIMIT 1",
+                    params![id],
+                    |row| {
+                        Ok((
+                            parse_id_array(row.get::<_, Option<String>>(0)?),
+                            parse_id_array(row.get::<_, Option<String>>(1)?),
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| db_err("PROJECT_DELETE_FAILED", "read surviving item", e))?;
+            let Some((parents, children)) = row else {
+                continue;
+            };
+            let next_parents: Vec<i64> = parents
+                .iter()
+                .copied()
+                .filter(|p| !deleted_ids.contains(p))
+                .collect();
+            let next_children: Vec<i64> = children
+                .iter()
+                .copied()
+                .filter(|c| !deleted_ids.contains(c))
+                .collect();
+            if next_parents.len() != parents.len() || next_children.len() != children.len() {
+                tx.execute(
+                    "UPDATE project_item SET parents = ?1, children = ?2, update_time = ?3 WHERE id = ?4",
+                    params![
+                        serialize_id_array(&next_parents),
+                        serialize_id_array(&next_children),
+                        now,
+                        id
+                    ],
+                )
+                .map_err(|e| db_err("PROJECT_DELETE_FAILED", "prune surviving refs", e))?;
+            }
         }
-        let children = load_item_children(tx, id)?;
-        if children.is_empty() {
-            continue;
-        }
-        let filtered: Vec<i64> = children
-            .iter()
-            .copied()
-            .filter(|c| !deleted_ids.contains(c))
-            .collect();
-        if filtered.len() != children.len() {
-            tx.execute(
-                "UPDATE project_item SET children = ?1, update_time = ?2 WHERE id = ?3",
-                params![serialize_id_array(&filtered), now, id],
-            )
-            .map_err(|e| db_err("PROJECT_DELETE_FAILED", "prune dangling children", e))?;
+        let mut affected = std::collections::BTreeSet::new();
+        recompute_subtree_memberships(tx, &external_roots, &mut affected)?;
+        affected.remove(&owner_project_id);
+        if !affected.is_empty() {
+            touch_projects(tx, &affected)?;
         }
     }
     Ok(deleted)
@@ -711,8 +1232,12 @@ pub fn project_list(
 }
 
 #[tauri::command]
-pub fn project_get(app: AppHandle, payload: ProjectIdPayload) -> Result<Project, String> {
-    let conn = schema::open_active_database(&app)?;
+pub fn project_get(
+    app: AppHandle,
+    payload: ProjectIdPayload,
+    context: Option<super::common::DatabaseCommandContext>,
+) -> Result<Project, String> {
+    let conn = super::common::open_scoped_database(&app, context.as_ref())?;
     conn.query_row(
         "SELECT p.id, p.title, p.desc, p.children, p.archived, p.pinned,
                 p.create_time, p.update_time,
@@ -727,8 +1252,11 @@ pub fn project_get(app: AppHandle, payload: ProjectIdPayload) -> Result<Project,
 }
 
 #[tauri::command]
-pub fn project_item_list(app: AppHandle) -> Result<Vec<ProjectItem>, String> {
-    let conn = schema::open_active_database(&app)?;
+pub fn project_item_list(
+    app: AppHandle,
+    context: Option<super::common::DatabaseCommandContext>,
+) -> Result<Vec<ProjectItem>, String> {
+    let conn = super::common::open_scoped_database(&app, context.as_ref())?;
     let mut stmt = conn
         .prepare(
             "SELECT pi.id, pi.title, pi.children, pi.parents, pi.projects, pi.project_item_type,
@@ -920,13 +1448,15 @@ pub fn project_item_create(
     } else {
         None
     };
+    let tags = payload.tags.unwrap_or_default();
+    let tags_json = serde_json::json!(&tags).to_string();
     tx.execute(
         "
         INSERT INTO project_item
-        (title, children, parents, projects, project_item_type, ref_type, ref_id, content_id, white_board_content_id, create_time, update_time)
-        VALUES (?1, '[]', '[]', '[]', ?2, ?3, ?4, ?5, NULL, ?6, ?6)
+        (title, tags, children, parents, projects, project_item_type, ref_type, ref_id, content_id, white_board_content_id, create_time, update_time)
+        VALUES (?1, ?7, '[]', '[]', '[]', ?2, ?3, ?4, ?5, NULL, ?6, ?6)
         ",
-        params![title, item_type, ref_type, ref_id, content_id, now],
+        params![title, item_type, ref_type, ref_id, content_id, now, tags_json],
     )
     .map_err(|e| db_err("PROJECT_ITEM_CREATE_FAILED", "insert item", e))?;
     let item_id = tx.last_insert_rowid();
@@ -938,7 +1468,7 @@ pub fn project_item_create(
     Ok(ProjectItem {
         id: item_id,
         title,
-        tags: Vec::new(),
+        tags,
         children: Vec::new(),
         parents: payload.parent_id.map(|p| vec![p]).unwrap_or_default(),
         projects: vec![payload.project_id],
@@ -956,8 +1486,9 @@ pub fn project_item_create(
 pub fn project_item_update(
     app: AppHandle,
     payload: UpdateProjectItemPayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<i64, String> {
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     let tx = conn
         .transaction()
         .map_err(|e| db_err("PROJECT_ITEM_UPDATE_FAILED", "begin transaction", e))?;
@@ -1008,4 +1539,595 @@ pub fn project_item_delete(app: AppHandle, payload: ProjectIdPayload) -> Result<
     }
     trigger_reconcile(&app);
     Ok(deleted)
+}
+
+fn children_at(tx: &Connection, project_id: i64, parent_id: i64) -> Result<Vec<i64>, String> {
+    let project = query_project_by_id(tx, project_id)?
+        .ok_or_else(|| "PROJECT_NOT_FOUND: project does not exist".to_string())?;
+    if parent_id == 0 {
+        return Ok(project.children);
+    }
+    let row = tx
+        .query_row(
+            "SELECT projects, children FROM project_item WHERE id = ?1 LIMIT 1",
+            params![parent_id],
+            |row| {
+                Ok((
+                    parse_id_array(row.get::<_, Option<String>>(0)?),
+                    parse_id_array(row.get::<_, Option<String>>(1)?),
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| db_err("PROJECT_QUERY_FAILED", "query parent children", e))?;
+    let Some((projects, children)) = row else {
+        return Err("PROJECT_ITEM_NOT_FOUND: 父文档不在指定项目中".to_string());
+    };
+    if !projects.contains(&project_id) {
+        return Err("PROJECT_ITEM_INVALID: 父文档不在指定项目中".to_string());
+    }
+    Ok(children)
+}
+
+fn set_children_at(
+    tx: &Connection,
+    project_id: i64,
+    parent_id: i64,
+    children: &[i64],
+    now: i64,
+) -> Result<(), String> {
+    if parent_id == 0 {
+        tx.execute(
+            "UPDATE project SET children = ?1, update_time = MAX(update_time+1,?2) WHERE id = ?3",
+            params![serialize_id_array(children), now, project_id],
+        )
+        .map_err(|e| db_err("PROJECT_UPDATE_FAILED", "update project children", e))?;
+    } else {
+        tx.execute(
+            "UPDATE project_item SET children = ?1, update_time = MAX(update_time+1,?2) WHERE id = ?3",
+            params![serialize_id_array(children), now, parent_id],
+        )
+        .map_err(|e| db_err("PROJECT_UPDATE_FAILED", "update parent children", e))?;
+        write_operation(tx, "project-item", "update", parent_id, now)?;
+    }
+    Ok(())
+}
+
+fn is_descendant(
+    tx: &Connection,
+    ancestor_id: i64,
+    maybe_descendant_id: i64,
+) -> Result<bool, String> {
+    let subtree = collect_subtree(tx, &[ancestor_id])?;
+    Ok(subtree.iter().skip(1).any(|&id| id == maybe_descendant_id))
+}
+
+fn content_fallback_title(
+    tx: &Connection,
+    content_id: i64,
+    fallback: &str,
+) -> Result<String, String> {
+    let raw = tx
+        .query_row(
+            "SELECT content FROM content_snapshots WHERE id = ?1 LIMIT 1",
+            params![content_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|e| db_err("PROJECT_QUERY_FAILED", "query content title", e))?
+        .flatten();
+    let plain = super::common::json_content_plain_text(raw);
+    let trimmed = plain.trim();
+    if trimmed.is_empty() {
+        return Ok(fallback.to_string());
+    }
+    let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+    let title: String = first_line.chars().take(30).collect();
+    if title.is_empty() {
+        Ok(fallback.to_string())
+    } else {
+        Ok(title)
+    }
+}
+
+fn link_project_item_in_tx(
+    tx: &Connection,
+    payload: &LinkProjectItemPayload,
+) -> Result<ProjectDocumentMutationResult, String> {
+    let children = children_at(tx, payload.project_id, payload.parent_id)?;
+    let parent_opt = (payload.parent_id != 0).then_some(payload.parent_id);
+
+    if payload.source_type == "document" {
+        let row = tx
+            .query_row(
+                "SELECT project_item_type, content_id FROM project_item WHERE id = ?1 LIMIT 1",
+                params![payload.source_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?
+                            .unwrap_or_else(|| "document".to_string()),
+                        row.get::<_, Option<i64>>(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| db_err("PROJECT_ITEM_LINK_FAILED", "query source document", e))?;
+        let Some((item_type, content_id)) = row else {
+            return Err("PROJECT_ITEM_NOT_FOUND: 来源项目文档不存在".to_string());
+        };
+        if item_type != "document" {
+            return Err("PROJECT_ITEM_INVALID: 来源项目文档不存在".to_string());
+        }
+        let cid = content_id.unwrap_or(0);
+        if let Some(index) = children.iter().position(|&id| id == payload.source_id) {
+            return Ok(ProjectDocumentMutationResult {
+                project_id: payload.project_id,
+                parent_id: payload.parent_id,
+                document_id: payload.source_id,
+                content_id: cid,
+                index,
+                still_mounted: true,
+                changed: Some(false),
+            });
+        }
+        if payload.parent_id == payload.source_id
+            || (payload.parent_id != 0 && is_descendant(tx, payload.source_id, payload.parent_id)?)
+        {
+            return Err("PROJECT_ITEM_INVALID: 不能将文档关联到自身或子文档下".to_string());
+        }
+        attach_item(tx, payload.project_id, parent_opt, payload.source_id)?;
+        let mut affected = std::collections::BTreeSet::new();
+        recompute_subtree_memberships(tx, &[payload.source_id], &mut affected)?;
+        if !affected.is_empty() {
+            touch_projects(tx, &affected)?;
+        }
+        return Ok(ProjectDocumentMutationResult {
+            project_id: payload.project_id,
+            parent_id: payload.parent_id,
+            document_id: payload.source_id,
+            content_id: cid,
+            index: children.len(),
+            still_mounted: true,
+            changed: Some(true),
+        });
+    }
+
+    if payload.source_type != "card" && payload.source_type != "article" {
+        return Err("PROJECT_ITEM_INVALID: 无效的关联来源".to_string());
+    }
+    let source = if payload.source_type == "card" {
+        tx.query_row(
+            "SELECT c.id, '' FROM cards e JOIN contents c ON c.id = e.content_id WHERE e.id = ?1 LIMIT 1",
+            params![payload.source_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|e| db_err("PROJECT_ITEM_LINK_FAILED", "query source card", e))?
+    } else {
+        tx.query_row(
+            "SELECT c.id, e.title FROM articles e JOIN contents c ON c.id = e.content_id WHERE e.id = ?1 AND e.is_delete = 0 LIMIT 1",
+            params![payload.source_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|e| db_err("PROJECT_ITEM_LINK_FAILED", "query source article", e))?
+    };
+    let Some((content_id, source_title)) = source else {
+        return Err(if payload.source_type == "card" {
+            "PROJECT_ITEM_NOT_FOUND: 来源卡片或正文不存在".to_string()
+        } else {
+            "PROJECT_ITEM_NOT_FOUND: 来源文章或正文不存在".to_string()
+        });
+    };
+
+    // 幂等检查：目标目录下已有相同 (ref_type, ref_id, content_id) 挂载
+    let existing = tx
+        .query_row(
+            "SELECT i.id, CAST(edge.key AS INTEGER) FROM json_each(?1) edge
+             JOIN project_item i ON i.id = CAST(edge.value AS INTEGER)
+             WHERE i.ref_type = ?2 AND i.ref_id = ?3 AND i.content_id = ?4
+             ORDER BY CAST(edge.key AS INTEGER) LIMIT 1",
+            params![
+                serialize_id_array(&children),
+                payload.source_type,
+                payload.source_id,
+                content_id
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as usize)),
+        )
+        .optional()
+        .map_err(|e| db_err("PROJECT_ITEM_LINK_FAILED", "check existing link", e))?;
+    if let Some((document_id, index)) = existing {
+        return Ok(ProjectDocumentMutationResult {
+            project_id: payload.project_id,
+            parent_id: payload.parent_id,
+            document_id,
+            content_id,
+            index,
+            still_mounted: true,
+            changed: Some(false),
+        });
+    }
+
+    let now = now_millis();
+    let title = if !source_title.trim().is_empty() {
+        source_title.trim().to_string()
+    } else {
+        content_fallback_title(
+            tx,
+            content_id,
+            if payload.source_type == "card" {
+                "未命名卡片"
+            } else {
+                "未命名文章"
+            },
+        )?
+    };
+
+    tx.execute(
+        "UPDATE contents SET ref_count = ref_count + 1, update_time = ?2 WHERE id = ?1",
+        params![content_id, now],
+    )
+    .map_err(|e| db_err("PROJECT_ITEM_LINK_FAILED", "increment content ref_count", e))?;
+    tx.execute(
+        "DELETE FROM content_pending_releases WHERE content_id = ?1",
+        params![content_id],
+    )
+    .map_err(|e| db_err("PROJECT_ITEM_LINK_FAILED", "clear pending release", e))?;
+    write_operation(tx, "content", "update", content_id, now)?;
+
+    tx.execute(
+        "INSERT INTO project_item
+         (title, tags, children, parents, projects, project_item_type, ref_type, ref_id, content_id, white_board_content_id, create_time, update_time)
+         VALUES (?1, '[]', '[]', '[]', '[]', 'document', ?2, ?3, ?4, NULL, ?5, ?5)",
+        params![title, payload.source_type, payload.source_id, content_id, now],
+    )
+    .map_err(|e| db_err("PROJECT_ITEM_LINK_FAILED", "insert linked project item", e))?;
+    let document_id = tx.last_insert_rowid();
+    write_operation(tx, "project-item", "insert", document_id, now)?;
+    attach_item(tx, payload.project_id, parent_opt, document_id)?;
+
+    Ok(ProjectDocumentMutationResult {
+        project_id: payload.project_id,
+        parent_id: payload.parent_id,
+        document_id,
+        content_id,
+        index: children.len(),
+        still_mounted: true,
+        changed: Some(true),
+    })
+}
+
+fn remove_project_item_at_in_tx(
+    tx: &Connection,
+    payload: &RemoveProjectItemAtPayload,
+    media: &mut MediaCleanup,
+) -> Result<ProjectDocumentMutationResult, String> {
+    let source = children_at(tx, payload.project_id, payload.parent_id)?;
+    let Some(source_index) = source.iter().position(|&id| id == payload.document_id) else {
+        return Err("PROJECT_ITEM_NOT_FOUND: 文档已不在指定位置，请重新读取目录".to_string());
+    };
+    let row = tx
+        .query_row(
+            "SELECT project_item_type, content_id FROM project_item WHERE id = ?1 LIMIT 1",
+            params![payload.document_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?
+                        .unwrap_or_else(|| "document".to_string()),
+                    row.get::<_, Option<i64>>(1)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| db_err("PROJECT_ITEM_DELETE_FAILED", "query document", e))?;
+    let Some((item_type, content_id)) = row else {
+        return Err("PROJECT_ITEM_NOT_FOUND: 文档已不在指定位置，请重新读取目录".to_string());
+    };
+    if item_type != "document" {
+        return Err("PROJECT_ITEM_INVALID: 指定条目不是项目文档".to_string());
+    }
+    let root_parent = (payload.parent_id != 0).then_some(payload.parent_id);
+    detach_or_delete_subtree(
+        tx,
+        root_parent,
+        payload.document_id,
+        payload.project_id,
+        media,
+    )?;
+    let still_mounted: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_item WHERE id = ?1)",
+            params![payload.document_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| db_err("PROJECT_ITEM_DELETE_FAILED", "check still mounted", e))?;
+    Ok(ProjectDocumentMutationResult {
+        project_id: payload.project_id,
+        parent_id: payload.parent_id,
+        document_id: payload.document_id,
+        content_id: content_id.unwrap_or(0),
+        index: source_index,
+        still_mounted,
+        changed: None,
+    })
+}
+
+fn move_project_item_in_tx(
+    tx: &Connection,
+    payload: &MoveProjectItemPayload,
+) -> Result<ProjectDocumentMutationResult, String> {
+    let source = children_at(tx, payload.project_id, payload.parent_id)?;
+    let Some(source_index) = source.iter().position(|&id| id == payload.document_id) else {
+        return Err("PROJECT_ITEM_NOT_FOUND: 文档已不在指定位置，请重新读取目录".to_string());
+    };
+    let row = tx
+        .query_row(
+            "SELECT title, content_id, parents FROM project_item WHERE id = ?1 LIMIT 1",
+            params![payload.document_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    parse_id_array(row.get::<_, Option<String>>(2)?),
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| db_err("PROJECT_ITEM_MOVE_FAILED", "query source document", e))?;
+    let Some((title, content_id, mut parents)) = row else {
+        return Err("PROJECT_ITEM_NOT_FOUND: 文档已不在指定位置，请重新读取目录".to_string());
+    };
+    if title != payload.document_title {
+        return Err(
+            "PROJECT_ITEM_INVALID: 源文档 ID 与标题不匹配，请重新核对要移动的文档及其当前标题"
+                .to_string(),
+        );
+    }
+    if payload.target_document_id == payload.document_id {
+        return Err("PROJECT_ITEM_INVALID: 不能相对于文档自身移动".to_string());
+    }
+
+    let (target_parent_id, insert_index) = match payload.placement.as_str() {
+        "inside" => {
+            if payload.target_parent_id.is_some() {
+                return Err(
+                    "PROJECT_ITEM_INVALID: inside 不接受 targetParentId，请直接指定要移入的 targetDocumentId"
+                        .to_string(),
+                );
+            }
+            let target_children =
+                children_at(tx, payload.target_project_id, payload.target_document_id)?;
+            let filtered_len = target_children
+                .iter()
+                .filter(|&&id| id != payload.document_id)
+                .count();
+            (payload.target_document_id, filtered_len)
+        }
+        "before" | "after" => {
+            if payload.target_document_id == 0 {
+                return Err("PROJECT_ITEM_INVALID: 项目根目录只支持 inside".to_string());
+            }
+            let target_project = query_project_by_id(tx, payload.target_project_id)?
+                .ok_or_else(|| "PROJECT_NOT_FOUND: project does not exist".to_string())?;
+            let anchor_parents_raw = tx
+                .query_row(
+                    "SELECT parents FROM project_item WHERE id = ?1 LIMIT 1",
+                    params![payload.target_document_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(|e| db_err("PROJECT_ITEM_MOVE_FAILED", "query anchor document", e))?;
+            let Some(anchor_parents_raw) = anchor_parents_raw else {
+                return Err("PROJECT_ITEM_NOT_FOUND: 目标文档不存在，请重新读取目录".to_string());
+            };
+            let resolved_parent = if let Some(tp) = payload.target_parent_id {
+                tp
+            } else {
+                let mut candidate_parents = Vec::new();
+                for p in parse_id_array(anchor_parents_raw) {
+                    let parent_row = tx
+                        .query_row(
+                            "SELECT projects, children FROM project_item WHERE id = ?1 LIMIT 1",
+                            params![p],
+                            |row| {
+                                Ok((
+                                    parse_id_array(row.get::<_, Option<String>>(0)?),
+                                    parse_id_array(row.get::<_, Option<String>>(1)?),
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(|e| {
+                            db_err("PROJECT_ITEM_MOVE_FAILED", "query anchor parent", e)
+                        })?;
+                    if let Some((p_projects, p_children)) = parent_row {
+                        if p_projects.contains(&payload.target_project_id)
+                            && p_children.contains(&payload.target_document_id)
+                        {
+                            candidate_parents.push(p);
+                        }
+                    }
+                }
+                if target_project
+                    .children
+                    .contains(&payload.target_document_id)
+                {
+                    candidate_parents.push(0);
+                }
+                if candidate_parents.is_empty() {
+                    return Err(
+                        "PROJECT_ITEM_NOT_FOUND: 目标文档不在指定项目中，请重新读取目录"
+                            .to_string(),
+                    );
+                }
+                if candidate_parents.len() > 1 {
+                    return Err(
+                        "PROJECT_ITEM_INVALID: 目标文档在该项目有多处挂载，请用 targetParentId 指定目标挂载的父文档"
+                            .to_string(),
+                    );
+                }
+                candidate_parents[0]
+            };
+            let filtered: Vec<i64> = children_at(tx, payload.target_project_id, resolved_parent)?
+                .into_iter()
+                .filter(|&id| id != payload.document_id)
+                .collect();
+            let Some(anchor_index) = filtered
+                .iter()
+                .position(|&id| id == payload.target_document_id)
+            else {
+                return Err(
+                    "PROJECT_ITEM_NOT_FOUND: 目标文档已不在指定父目录，请重新读取目录".to_string(),
+                );
+            };
+            let offset = if payload.placement == "after" { 1 } else { 0 };
+            (resolved_parent, anchor_index + offset)
+        }
+        _ => {
+            return Err(
+                "PROJECT_ITEM_INVALID: placement 必须是 before、after 或 inside".to_string(),
+            )
+        }
+    };
+
+    if target_parent_id == payload.document_id
+        || (target_parent_id != 0 && is_descendant(tx, payload.document_id, target_parent_id)?)
+    {
+        return Err(
+            "PROJECT_ITEM_INVALID: 不能移动到该位置，请核对目标是否为自己或后代".to_string(),
+        );
+    }
+
+    let same_dir = payload.parent_id == target_parent_id
+        && (target_parent_id != 0 || payload.project_id == payload.target_project_id);
+    let target_children_before = children_at(tx, payload.target_project_id, target_parent_id)?;
+    if !same_dir && target_children_before.contains(&payload.document_id) {
+        return Err("PROJECT_ITEM_INVALID: 目标位置已挂载此文档".to_string());
+    }
+
+    if !same_dir || insert_index != source_index {
+        let now = now_millis();
+        let mut affected =
+            std::collections::BTreeSet::from([payload.project_id, payload.target_project_id]);
+        for parent in [payload.parent_id, target_parent_id] {
+            if parent != 0 {
+                let raw = tx
+                    .query_row(
+                        "SELECT projects FROM project_item WHERE id = ?1 LIMIT 1",
+                        params![parent],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .map_err(|e| db_err("PROJECT_ITEM_MOVE_FAILED", "query parent projects", e))?
+                    .flatten();
+                affected.extend(parse_id_array(raw));
+            }
+        }
+
+        // 从源目录摘除
+        let next_source: Vec<i64> = source
+            .into_iter()
+            .filter(|&id| id != payload.document_id)
+            .collect();
+        set_children_at(tx, payload.project_id, payload.parent_id, &next_source, now)?;
+
+        // 插入目标目录指定位置
+        let mut next_target: Vec<i64> =
+            children_at(tx, payload.target_project_id, target_parent_id)?
+                .into_iter()
+                .filter(|&id| id != payload.document_id)
+                .collect();
+        let bounded = insert_index.min(next_target.len());
+        next_target.insert(bounded, payload.document_id);
+        set_children_at(
+            tx,
+            payload.target_project_id,
+            target_parent_id,
+            &next_target,
+            now,
+        )?;
+
+        // 更新 document.parents
+        if payload.parent_id != 0 {
+            parents.retain(|&p| p != payload.parent_id);
+        }
+        if target_parent_id != 0 && !parents.contains(&target_parent_id) {
+            parents.push(target_parent_id);
+        }
+        tx.execute(
+            "UPDATE project_item SET parents = ?1, update_time = ?2 WHERE id = ?3",
+            params![serialize_id_array(&parents), now, payload.document_id],
+        )
+        .map_err(|e| db_err("PROJECT_ITEM_MOVE_FAILED", "update document parents", e))?;
+        write_operation(tx, "project-item", "update", payload.document_id, now)?;
+
+        recompute_subtree_memberships(tx, &[payload.document_id], &mut affected)?;
+        touch_projects(tx, &affected)?;
+    }
+
+    Ok(ProjectDocumentMutationResult {
+        project_id: payload.target_project_id,
+        parent_id: target_parent_id,
+        document_id: payload.document_id,
+        content_id: content_id.unwrap_or(0),
+        index: insert_index,
+        still_mounted: true,
+        changed: None,
+    })
+}
+
+#[tauri::command]
+pub fn project_item_link(
+    app: AppHandle,
+    payload: LinkProjectItemPayload,
+) -> Result<ProjectDocumentMutationResult, String> {
+    let mut conn = schema::open_active_database(&app)?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| db_err("PROJECT_ITEM_LINK_FAILED", "begin transaction", e))?;
+    let result = link_project_item_in_tx(&tx, &payload)?;
+    tx.commit()
+        .map_err(|e| db_err("PROJECT_ITEM_LINK_FAILED", "commit transaction", e))?;
+    if result.changed == Some(true) {
+        trigger_reconcile(&app);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn project_item_remove_at(
+    app: AppHandle,
+    payload: RemoveProjectItemAtPayload,
+    context: Option<super::common::DatabaseCommandContext>,
+) -> Result<ProjectDocumentMutationResult, String> {
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| db_err("PROJECT_ITEM_DELETE_FAILED", "begin transaction", e))?;
+    let mut media = MediaCleanup::default();
+    let result = remove_project_item_at_in_tx(&tx, &payload, &mut media)?;
+    tx.commit()
+        .map_err(|e| db_err("PROJECT_ITEM_DELETE_FAILED", "commit transaction", e))?;
+    if let Err(error) = media.remove_files(&app, conn.database_name()) {
+        crate::logger::warn(format!("媒体笔记文件清理失败: {error}"));
+    }
+    trigger_reconcile(&app);
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn project_item_move(
+    app: AppHandle,
+    payload: MoveProjectItemPayload,
+) -> Result<ProjectDocumentMutationResult, String> {
+    let mut conn = schema::open_active_database(&app)?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| db_err("PROJECT_ITEM_MOVE_FAILED", "begin transaction", e))?;
+    let result = move_project_item_in_tx(&tx, &payload)?;
+    tx.commit()
+        .map_err(|e| db_err("PROJECT_ITEM_MOVE_FAILED", "commit transaction", e))?;
+    trigger_reconcile(&app);
+    Ok(result)
 }

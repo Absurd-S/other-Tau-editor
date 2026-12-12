@@ -1,8 +1,7 @@
-// 内置扩展迁到 v2 的行为回归（用例原文迁自 core/__tests__/define-extension.test.tsx）
 import { act, createRef } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
-import { Editor as SlateEditor, Element, Transforms, type Descendant } from "slate";
+import { Editor as SlateEditor, Element, Transforms } from "slate";
 import { DndProvider } from "react-dnd";
 import { HTML5Backend } from "react-dnd-html5-backend";
 
@@ -13,8 +12,10 @@ import { standardExtensions } from "@tau/editor/presets/standard";
 import { createDefaultEditorSlots } from "@tau/editor/extensions/media/slots";
 import { IEditorSlots } from "@tau/editor/extensions/media/services";
 
-const text = (value: string) => ({ type: "formatted" as const, text: value });
-const paragraph = (value: string) => ({ type: "paragraph" as const, children: [text(value)] });
+const paragraph = (value: string) => ({
+  type: "paragraph" as const,
+  children: [{ type: "formatted" as const, text: value }],
+});
 
 const services = (events: ExtensionErrorEvent[] = []) =>
   [
@@ -22,8 +23,8 @@ const services = (events: ExtensionErrorEvent[] = []) =>
     register => register(IExtensionErrorReporter, { report: event => events.push(event) }),
   ] satisfies Parameters<typeof createEditorKit>[0]["services"];
 
-describe("内置扩展迁到 v2：highlight-block（插件改写转声明式行为，语义不变）", () => {
-  const mount = async (initValue: Descendant[]) => {
+describe("divide-line", () => {
+  it("段落里输入 --- 回车变分割线，下方补空段落", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -32,30 +33,25 @@ describe("内置扩展迁到 v2：highlight-block（插件改写转声明式行�
     await act(async () => {
       root.render(
         <DndProvider backend={HTML5Backend}>
-          <Editor ref={ref} kit={kit} readonly={false} initValue={initValue} />
+          <Editor ref={ref} kit={kit} readonly={false} initValue={[paragraph("---")] as never} />
         </DndProvider>
       );
     });
-    return {
-      editor: ref.current!.getEditor(),
-      done: async () => {
-        await act(async () => root.unmount());
-        container.remove();
-      },
-    };
-  };
-
-  const typesOf = (editor: ReturnType<EditorRef["getEditor"]>) =>
-    editor.children.map(node => (node as Element).type);
-
-  it("highlight-block 最后一个空段落回车：删该段并在下方补空段落", async () => {
-    const { editor, done } = await mount([
-      { type: "highlight-block", children: [paragraph("x"), paragraph("")] } as never,
-    ]);
-    Transforms.select(editor, SlateEditor.end(editor, [0, 1]));
+    const editor = ref.current!.getEditor();
+    Transforms.select(editor, SlateEditor.end(editor, [0]));
     await act(async () => editor.insertBreak());
-    expect((editor.children[0] as Element).children).toHaveLength(1);
-    expect(typesOf(editor)).toEqual(["highlight-block", "paragraph"]);
-    await done();
+    expect(editor.children.map(node => (node as Element).type)).toEqual([
+      "divide-line",
+      "paragraph",
+    ]);
+    expect(editor.isVoid(editor.children[0] as Element)).toBe(true);
+    expect(container.querySelector('[data-slate-void="true"]')).not.toBeNull();
+
+    // 普通段落回车不受影响
+    Transforms.select(editor, SlateEditor.end(editor, [1]));
+    await act(async () => editor.insertBreak());
+    expect(editor.children).toHaveLength(3);
+    await act(async () => root.unmount());
+    container.remove();
   });
 });

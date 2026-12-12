@@ -18,7 +18,7 @@ import type {
   PiPromptDisplay,
   PiPromptImage,
   PiPromptRetry,
-  PiSessionCreateRequestV2,
+  PiRendererSessionCreateRequest,
   PiSessionLocation,
   PiToolCallPayload,
   PiToolApprovalChoice,
@@ -48,7 +48,7 @@ import type {
   PiSessionControlResult,
 } from "@/types/pi-session";
 
-export type PiSessionCreateOptions = Omit<PiSessionCreateRequestV2, "sessionId">;
+export type PiSessionCreateOptions = Omit<PiRendererSessionCreateRequest, "sessionId">;
 
 interface Outcome {
   ok: boolean;

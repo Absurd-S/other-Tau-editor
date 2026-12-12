@@ -15,24 +15,13 @@ import {
   resolveApproval,
   useChatStore,
 } from "../../services/aiChat/chatController";
+import { isWriteTool } from "./tools/presenters";
 
 const interactionText = mobileI18n.get(askMessages).t;
 const riskLabel = (risk: string) =>
   risk === "read" || risk === "write" || risk === "execute"
     ? interactionText(`risk.${risk}`)
     : risk;
-
-const WRITE_TOOLS = new Set([
-  "create_card",
-  "create_diary_moment",
-  "create_todo",
-  "update_todo",
-  "set_todo_completed",
-  "delete_todo",
-  "create_calendar_event",
-  "update_calendar_event",
-  "delete_calendar_event",
-]);
 
 function findBySession(toolCallId: string) {
   for (const chat of Object.values(useChatStore.getState().chats)) {
@@ -53,7 +42,7 @@ function approvalView(approval: AiApproval) {
     view = {
       requestId: approval.requestId,
       toolName: approval.toolName,
-      risk: WRITE_TOOLS.has(approval.toolName) ? "write" : "execute",
+      risk: isWriteTool(approval.toolName) ? "write" : "execute",
       input: JSON.stringify(approval.input ?? {}),
     };
     approvalViews.set(approval, view);

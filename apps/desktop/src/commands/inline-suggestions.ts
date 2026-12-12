@@ -1,11 +1,11 @@
 import type { InlineSuggestionProvider } from "@tau/editor";
 import { invoke } from "@/electron";
 import type { InlineSuggestionRequest } from "@/types/inline-suggestions";
-import type { LLMUsageConfigV2 } from "@/types/pi-llm";
+import type { ModelUsageConfig } from "@/types/pi-llm";
 import { withModule } from "./module-init";
 
 export function createDesktopInlineSuggestionProvider(
-  model: LLMUsageConfigV2,
+  model: ModelUsageConfig,
   shared: boolean
 ): InlineSuggestionProvider {
   return {

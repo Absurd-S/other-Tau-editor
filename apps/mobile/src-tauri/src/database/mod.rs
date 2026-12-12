@@ -518,8 +518,12 @@ pub fn search_all_content(
 }
 
 #[tauri::command]
-pub fn get_card_detail(app: AppHandle, id: i64) -> Result<CardDetailResponse, String> {
-    let conn = schema::open_active_database(&app)?;
+pub fn get_card_detail(
+    app: AppHandle,
+    id: i64,
+    context: Option<common::DatabaseCommandContext>,
+) -> Result<CardDetailResponse, String> {
+    let conn = common::open_scoped_database(&app, context.as_ref())?;
     query::query_card_detail(&conn, id)
 }
 
@@ -704,9 +708,10 @@ fn normalize_card_tags(tags: Vec<String>) -> Result<String, String> {
 pub fn update_card_tags(
     app: AppHandle,
     payload: UpdateCardTagsPayload,
+    context: Option<common::DatabaseCommandContext>,
 ) -> Result<CardDetailResponse, String> {
     let serialized_tags = normalize_card_tags(payload.tags)?;
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = common::open_scoped_database(&app, context.as_ref())?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -919,6 +924,96 @@ pub fn update_card_links(
     query::query_card_detail(&conn, self_id)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentLinkPayload {
+    pub from_content_id: i64,
+    pub to_content_id: i64,
+}
+
+fn content_exists(conn: &rusqlite::Connection, content_id: i64) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM contents WHERE id = ?1)",
+        params![content_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("CONTENT_LINK_FAILED: Failed to query content: {e}"))
+}
+
+fn add_content_link_in_conn(
+    conn: &rusqlite::Connection,
+    from_content_id: i64,
+    to_content_id: i64,
+    now: i64,
+) -> Result<bool, String> {
+    if from_content_id <= 0 || to_content_id <= 0 || from_content_id == to_content_id {
+        return Ok(false);
+    }
+    if !content_exists(conn, from_content_id)? || !content_exists(conn, to_content_id)? {
+        return Ok(false);
+    }
+    let (low, high) = if from_content_id < to_content_id {
+        (from_content_id, to_content_id)
+    } else {
+        (to_content_id, from_content_id)
+    };
+    let changed = conn
+        .execute(
+            "INSERT OR IGNORE INTO content_links (content_id, target_content_id, create_time) VALUES (?1, ?2, ?3)",
+            params![low, high, now],
+        )
+        .map_err(|e| format!("CONTENT_LINK_FAILED: Failed to insert link: {e}"))?;
+    Ok(changed > 0)
+}
+
+fn remove_content_link_in_conn(
+    conn: &rusqlite::Connection,
+    from_content_id: i64,
+    to_content_id: i64,
+) -> Result<bool, String> {
+    if from_content_id <= 0 || to_content_id <= 0 || from_content_id == to_content_id {
+        return Ok(false);
+    }
+    let (low, high) = if from_content_id < to_content_id {
+        (from_content_id, to_content_id)
+    } else {
+        (to_content_id, from_content_id)
+    };
+    let changed = conn
+        .execute(
+            "DELETE FROM content_links WHERE content_id = ?1 AND target_content_id = ?2",
+            params![low, high],
+        )
+        .map_err(|e| format!("CONTENT_LINK_FAILED: Failed to delete link: {e}"))?;
+    Ok(changed > 0)
+}
+
+#[tauri::command]
+pub fn add_content_link(app: AppHandle, payload: ContentLinkPayload) -> Result<bool, String> {
+    let conn = schema::open_active_database(&app)?;
+    let changed = add_content_link_in_conn(
+        &conn,
+        payload.from_content_id,
+        payload.to_content_id,
+        common::now_millis(),
+    )?;
+    if changed {
+        common::trigger_reconcile(&app);
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub fn remove_content_link(app: AppHandle, payload: ContentLinkPayload) -> Result<bool, String> {
+    let conn = schema::open_active_database(&app)?;
+    let changed =
+        remove_content_link_in_conn(&conn, payload.from_content_id, payload.to_content_id)?;
+    if changed {
+        common::trigger_reconcile(&app);
+    }
+    Ok(changed)
+}
+
 #[tauri::command]
 pub fn get_cards_by_ids(
     app: AppHandle,
@@ -929,8 +1024,12 @@ pub fn get_cards_by_ids(
 }
 
 #[tauri::command]
-pub fn delete_card(app: AppHandle, id: i64) -> Result<i64, String> {
-    let mut conn = schema::open_active_database(&app)?;
+pub fn delete_card(
+    app: AppHandle,
+    id: i64,
+    context: Option<common::DatabaseCommandContext>,
+) -> Result<i64, String> {
+    let mut conn = common::open_scoped_database(&app, context.as_ref())?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -1129,5 +1228,28 @@ mod content_link_tests {
             1
         );
         assert!(common::release_content_reference(&conn, victim).is_err());
+    }
+
+    #[test]
+    fn content_link_add_and_remove_normalize_undirected_edges() {
+        let conn = setup();
+        let a = insert_content(&conn, "节点A");
+        let b = insert_content(&conn, "节点B");
+
+        // 自连与缺失节点返回 false，不写入
+        assert!(!add_content_link_in_conn(&conn, a, a, 10).unwrap());
+        assert!(!add_content_link_in_conn(&conn, a, 9999, 10).unwrap());
+        assert_eq!(edge_count(&conn), 0);
+
+        // 逆序传入也能规范化为无向边，重复添加幂等
+        assert!(add_content_link_in_conn(&conn, b, a, 11).unwrap());
+        assert!(has_edge(&conn, a, b));
+        assert!(!add_content_link_in_conn(&conn, a, b, 12).unwrap());
+        assert_eq!(edge_count(&conn), 1);
+
+        // 任意方向移除并幂等
+        assert!(remove_content_link_in_conn(&conn, a, b).unwrap());
+        assert!(!has_edge(&conn, a, b));
+        assert!(!remove_content_link_in_conn(&conn, b, a).unwrap());
     }
 }

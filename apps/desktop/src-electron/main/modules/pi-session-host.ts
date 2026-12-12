@@ -5,7 +5,7 @@
  * AgentSessionEvent 经 pi-session-event 通道按 sessionId 路由回创建窗口。
  * 桌面工具经 pi-tool-call 桥回渲染端 ToolRegistry 执行（结果经 pi-session:tool-* 回传）；
  * 历史（桌面 chat-core 消息）在 create 时转换灌入（desktopMessagesToPi）。
- * 模型注册中心与设置订阅复用 pi-ai 模块的同一数据源（v2 llmProviders）。
+ * 模型注册中心与设置订阅复用 pi-ai 模块的同一数据源（llmProviders）。
  */
 import { ipcMain, webContents } from "electron";
 import type { JsonValue } from "@tau/plugins";
@@ -94,7 +94,7 @@ import type {
 import { PiSessionInteractions } from "./pi-session-interactions";
 import { ownsPPTDraft } from "./ppt-workspace";
 import { normalizePermissionMode } from "@/services/tool-permission/mode";
-import { resolveV2Providers } from "./pi-ai-runtime-core";
+import { resolveConfiguredProviders } from "./pi-ai-runtime-core";
 import PiAiRuntimeModule from "./pi-ai-runtime";
 import modelUsageModule from "./model-usage";
 import {
@@ -1140,7 +1140,7 @@ class PiSessionHostModule {
           }),
         initialization: {
           modules: moduleLoads,
-          providers: resolveV2Providers(setting),
+          providers: resolveConfiguredProviders(setting),
           modelRef: request.modelRef,
           authPath: join(PathUtil.getAppDir(), "pi", "auth.json"),
           sessionDir,

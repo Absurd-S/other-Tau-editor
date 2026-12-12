@@ -30,11 +30,37 @@ export function parseImagePayload(execution: ToolCallExecutionState): ImagePaylo
   return images.length ? { prompt: str(source.prompt) ?? "", images } : null;
 }
 
+const SIMPLE_RESULT_TOOLS = new Set([
+  "pomodoro_control",
+  "create_article",
+  "delete_article",
+  "update_article_title",
+  "set_article_pinned",
+  "update_article_tags",
+  "delete_card",
+  "set_card_pinned",
+  "update_card_tags",
+  "manage_diary_segment",
+  "add_content_link",
+  "remove_content_link",
+  "manage_project",
+  "create_project_document",
+  "update_project_document_title",
+  "update_project_document_tags",
+  "delete_project_document",
+  "link_to_project",
+  "move_project_document",
+]);
+
 /** 这次调用能画成独立结果 / 动作卡 */
 export function hasResultCard(execution: ToolCallExecutionState) {
   if (execution.status !== "success") return false;
   const output = parseObject(execution.output);
   if (!output || output.success === false) return false;
+  if (execution.toolName === "open_app_target") {
+    const target = output.target as Record<string, unknown> | undefined;
+    return !!target && typeof target.routeKey === "string";
+  }
   if (execution.toolName === "flashcard_prepare_practice") {
     return Array.isArray(output.cardIds) && output.cardIds.length > 0;
   }
@@ -47,6 +73,7 @@ export function hasResultCard(execution: ToolCallExecutionState) {
   if (execution.toolName === "create_diary_moment") {
     return typeof output.segmentId === "number" || !!output.diaryMoment;
   }
+  if (SIMPLE_RESULT_TOOLS.has(execution.toolName)) return true;
   return !!(output.item || output.event);
 }
 
@@ -57,10 +84,15 @@ const DETAIL_TOOLS = new Set([
   "query_diary",
   "query_todos",
   "query_calendar_events",
+  "pomodoro_query",
+  "get_current_context",
+  "get_app_info",
   "generate_image",
   "edit_image",
   "create_card",
   "create_diary_moment",
+  "create_article",
+  "create_project_document",
   "create_todo",
   "update_todo",
   "set_todo_completed",

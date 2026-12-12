@@ -330,11 +330,11 @@ fn dispatch_live_action(
     let action_result: Result<(), String> = match action {
         "pause" => {
             mutated = true;
-            pomodoro_pause_session(app.clone(), time_zone).map(|_| ())
+            pomodoro_pause_session(app.clone(), time_zone, None).map(|_| ())
         }
         "resume" => {
             mutated = true;
-            pomodoro_resume_session(app.clone()).map(|_| ())
+            pomodoro_resume_session(app.clone(), None).map(|_| ())
         }
         "stop" => {
             mutated = true;
@@ -342,16 +342,17 @@ fn dispatch_live_action(
                 app.clone(),
                 StopPomodoroSessionPayload { as_complete: true },
                 time_zone,
+                None,
             )
             .map(|_| ())
         }
         "skip_break" => {
             mutated = true;
-            pomodoro_skip_break(app.clone(), time_zone).map(|_| ())
+            pomodoro_skip_break(app.clone(), time_zone, None).map(|_| ())
         }
         "advance" => {
             mutated = true;
-            pomodoro_advance_phase(app.clone(), time_zone).map(|_| ())
+            pomodoro_advance_phase(app.clone(), time_zone, None).map(|_| ())
         }
         "settle_due" => {
             let before = with_active(app, |slot, _| {
@@ -384,6 +385,7 @@ fn dispatch_live_action(
                         app.clone(),
                         StopPomodoroSessionPayload { as_complete: true },
                         time_zone,
+                        None,
                     )
                     .map(|_| ())
                 }

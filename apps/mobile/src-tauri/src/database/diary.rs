@@ -377,8 +377,9 @@ pub fn diary_list_entries(
 pub fn diary_get_entry(
     app: AppHandle,
     payload: DiaryGetPayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<Option<DiaryEntry>, String> {
-    let conn = schema::open_active_database(&app)?;
+    let conn = super::common::open_scoped_database(&app, context.as_ref())?;
     let diary_type = normalize_diary_type(&payload.diary_type)?;
     let date = payload.date.trim().to_string();
     if !validate_diary_date(&diary_type, &date) {
@@ -707,8 +708,9 @@ pub(super) fn touch_content_diaries(
 pub fn diary_delete_segment(
     app: AppHandle,
     payload: DiaryDeleteSegmentPayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<Option<DiaryEntry>, String> {
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     delete_segment(&mut conn, payload.diary_id, payload.segment_id)
 }
 
@@ -867,8 +869,11 @@ where
 }
 
 #[tauri::command]
-pub fn diary_get_tag_settings(app: AppHandle) -> Result<Vec<DiaryTagSetting>, String> {
-    let conn = schema::open_active_database(&app)?;
+pub fn diary_get_tag_settings(
+    app: AppHandle,
+    context: Option<super::common::DatabaseCommandContext>,
+) -> Result<Vec<DiaryTagSetting>, String> {
+    let conn = super::common::open_scoped_database(&app, context.as_ref())?;
     query_tag_settings(&conn)
 }
 
@@ -894,8 +899,9 @@ fn upsert_tag_setting(
 pub fn diary_upsert_tag_setting(
     app: AppHandle,
     payload: DiaryTagSettingPayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<Vec<DiaryTagSetting>, String> {
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     upsert_tag_setting(&mut conn, &payload.name, &payload.color)
 }
 
@@ -1029,8 +1035,9 @@ fn update_segment_tags(
 pub fn diary_update_tags(
     app: AppHandle,
     payload: DiaryUpdateTagsPayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<DiaryEntry, String> {
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     update_segment_tags(&mut conn, payload.segment_id, payload.tags)
 }
 

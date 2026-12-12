@@ -1,4 +1,4 @@
-import type { LLMUsageConfigV2 } from "@tau/ai/models";
+import type { ModelUsageConfig } from "@tau/ai/models";
 import type {
   AiSettingsMutation,
   AiSettingsSnapshot,
@@ -46,6 +46,6 @@ export function findAssignedModel(
 
 export const modelLabel = (model: { id: string; name?: string }) => model.name || model.id;
 
-export function sameUsage(a: LLMUsageConfigV2 | null | undefined, b: LLMUsageConfigV2 | null) {
+export function sameUsage(a: ModelUsageConfig | null | undefined, b: ModelUsageConfig | null) {
   return !!a && !!b && a.providerId === b.providerId && a.modelId === b.modelId;
 }

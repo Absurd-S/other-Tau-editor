@@ -2,14 +2,22 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { CardDetailResponse } from "../../../../types";
+import type { CardDetailResponse, ProjectItem } from "../../../../types";
 import * as tauri from "../../../../services/tauri";
-import { useNoteWriteState } from "../useNoteWriteState";
+import { useNoteWriteState, type NoteWriteTarget } from "../useNoteWriteState";
+import { invalidateNoteQueries } from "../../../../services/aiChat/noteQueries";
+import { setActiveDatabase } from "../../../../services/database-runtime";
+import { invoke } from "@tauri-apps/api/core";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 vi.mock("../../../../services/tauri", () => ({
   getCardDetail: vi.fn(),
   updateCardTags: vi.fn(),
   deleteCard: vi.fn(),
+  projectItemList: vi.fn(),
+  projectGet: vi.fn(),
+  projectItemRemoveAt: vi.fn(),
 }));
 
 let root: Root;
@@ -17,8 +25,9 @@ let host: HTMLDivElement;
 let client: QueryClient;
 let current: ReturnType<typeof useNoteWriteState>;
 let card: CardDetailResponse | null;
+let target: NoteWriteTarget;
 function Probe() {
-  current = useNoteWriteState({ kind: "card", cardId: 7, contentId: 70 });
+  current = useNoteWriteState(target);
   return null;
 }
 const flush = () =>
@@ -42,6 +51,9 @@ async function remount() {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
+  setActiveDatabase("original.db");
+  vi.mocked(invoke).mockResolvedValue("first");
+  target = { kind: "card", cardId: 7, contentId: 70 };
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   host = document.createElement("div");
   document.body.append(host);
@@ -139,4 +151,103 @@ it("标签写入期间拒绝重复操作，失败后保留原标签并允许重�
   });
   await flush();
   expect(current.tags).toEqual(["C"]);
+});
+
+it("外部修改标签或删除时同步已经挂载的结果卡", async () => {
+  await mount();
+  if (!card) throw new Error("Missing initial card");
+  card = { ...card, tags: ["shared"] };
+  await act(async () => invalidateNoteQueries(client));
+  await flush();
+  expect(current.tags).toEqual(["shared"]);
+  card = null;
+  await act(async () => invalidateNoteQueries(client));
+  await flush();
+  expect(current.removed).toBe(true);
+});
+
+it("撤销项目根目录的创建只移除原挂载，保留后续共享挂载和可读状态", async () => {
+  target = { kind: "project-item", projectItemId: 7, contentId: 70, projectId: 5, parentId: 0 };
+  let mountedAtOrigin = true;
+  const document: ProjectItem = {
+    id: 7,
+    title: "Shared document",
+    contentId: 70,
+    tags: ["shared"],
+    parents: [9],
+    projects: [2, 5],
+    children: [],
+    projectItemType: "document",
+    refType: "",
+    refId: 0,
+    count: 0,
+    createTime: 1,
+    updateTime: 1,
+  };
+  vi.mocked(tauri.projectItemList).mockImplementation(async () => [
+    { ...document, projects: mountedAtOrigin ? [2, 5] : [2] },
+    { ...document, id: 9, children: [7], parents: [], projects: [2], tags: [] },
+  ]);
+  vi.mocked(tauri.projectGet).mockImplementation(async () => ({
+    id: 5,
+    title: "Original",
+    children: mountedAtOrigin ? [7] : [],
+    descText: "",
+    archived: false,
+    pinned: false,
+    createTime: 1,
+    updateTime: 1,
+    itemCount: 1,
+  }));
+  vi.mocked(tauri.projectItemRemoveAt).mockImplementation(async payload => {
+    expect(payload).toEqual({ projectId: 5, parentId: 0, documentId: 7 });
+    mountedAtOrigin = false;
+    return { ...payload, contentId: 70, index: 0, stillMounted: true };
+  });
+  await mount();
+  await act(async () => {
+    expect(await current.undo()).toBe(true);
+  });
+  await flush();
+  expect(current.removed).toBe(false);
+  expect(current.ready).toBe(true);
+  expect(current.canUndo).toBe(false);
+  expect(current.tags).toEqual(["shared"]);
+  await act(async () => {
+    expect(await current.undo()).toBe(false);
+  });
+  expect(tauri.projectItemRemoveAt).toHaveBeenCalledTimes(1);
+});
+
+it("撤销等待笔记读取时切换资料库，不删除新资料库中相同 ID 的笔记", async () => {
+  await mount();
+  let release!: (value: CardDetailResponse) => void;
+  vi.mocked(tauri.getCardDetail).mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        release = resolve;
+      })
+  );
+  let result!: Promise<unknown>;
+  await act(async () => {
+    result = current.undo().catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  setActiveDatabase("other.db");
+  await act(async () => {
+    release(card!);
+    expect(String(await result)).toContain("DATABASE_REPLACED");
+  });
+  expect(tauri.deleteCard).not.toHaveBeenCalled();
+});
+
+it("改标签向原生命令传递开始时的资料库代次", async () => {
+  await mount();
+  await act(async () => {
+    await current.saveTags(["B"]);
+  });
+  expect(tauri.updateCardTags).toHaveBeenCalledWith(
+    { id: 7, tags: ["B"] },
+    expect.objectContaining({ database: "original.db", generation: "first" })
+  );
 });

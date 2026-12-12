@@ -37,7 +37,9 @@ function classify(
   if (execution.toolName === ASK_QUESTION_TOOL_NAME) return { kind: "card", node: null };
   if (execution.status === "awaiting-approval") return { kind: "card", node: null };
   if (
-    (isWriteTool(execution.toolName) || execution.toolName === "flashcard_prepare_practice") &&
+    (isWriteTool(execution.toolName) ||
+      execution.toolName === "flashcard_prepare_practice" ||
+      execution.toolName === "open_app_target") &&
     hasResultCard(execution)
   )
     return { kind: "card", node: <ResultCard execution={execution} onOpenDetail={onOpenDetail} /> };

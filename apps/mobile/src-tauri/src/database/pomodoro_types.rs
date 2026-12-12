@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PomodoroCommandContext {
+    pub database: String,
+    pub generation: String,
+    pub session_id: Option<i64>,
+}
+
 // ── 数据类型（serde camelCase，与前端 types.ts / 桌面端 pomodoro.ts 一致） ──
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

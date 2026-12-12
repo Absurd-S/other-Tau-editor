@@ -1,4 +1,5 @@
 import { useToolsI18n } from "../tools.i18n";
+import { useConversationI18n } from "../conversation.i18n";
 // 确认卡：写入与执行类工具等待用户确认时，在它执行顺序的位置出现。
 // 字段与结果卡同一口径；卡片/日记草稿直接渲染为富文本预览（不向用户暴露原始 Markdown），支持查看全文与提意见让 AI 重写。
 
@@ -6,10 +7,13 @@ import { useState } from "react";
 import {
   Calendar,
   CircleAlert,
+  FolderGit2,
+  Link2,
   Maximize2,
   MessageSquareText,
   ShieldAlert,
   Trash2,
+  Unlink2,
 } from "lucide-react";
 import type { ToolCallExecutionState } from "@tau/shared/chat-renderers";
 import {
@@ -23,7 +27,8 @@ import { BottomSheet } from "../../../components/BottomSheet";
 import { tagToneVars } from "../../../components/tagTone";
 import { toast } from "../../../components/toast";
 import { requestToolApprovalRevision } from "../interactions";
-import { useApprovalPreview } from "./approvalPreview";
+import { FALLBACK_REFERENCE_KIND, referenceKindOf } from "../referenceKinds";
+import { useApprovalPreview, type PreviewField } from "./approvalPreview";
 import { useChatToolHost } from "./context";
 import { parseObject } from "./format";
 import { FieldList } from "./parts";
@@ -34,6 +39,7 @@ import { TimelineRow, ToolTitle } from "./ToolRow";
 export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?: boolean }) {
   const context = useToolsI18n();
   const { t } = context;
+  const { t: referenceT } = useConversationI18n();
   const { execution } = props;
   const toolHost = useChatToolHost();
   const pending = useToolInteraction(execution, (host, item) => host.approvalOf(item), undefined);
@@ -62,9 +68,88 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
   }
 
   const danger = !!presentation.write?.danger;
+  const allowDisabled = submitting || preview === null || preview.blocked === true;
   const noteDraft = preview?.noteDraft;
+  const linkPair = preview?.linkPair;
+
+  const renderTagPill = (tag: string, variant?: "old" | "added") => {
+    const tone = tagToneVars(tag);
+    return (
+      <span
+        key={`${variant ?? "keep"}-${tag}`}
+        className={cn(
+          "text-tau-micro inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-semibold whitespace-nowrap",
+          variant === "old" && "opacity-60 line-through"
+        )}
+        style={
+          variant === "old"
+            ? {
+                background: "transparent",
+                color: "var(--tau-ink-3)",
+                boxShadow: "inset 0 0 0 1px var(--tau-line-1)",
+              }
+            : { background: tone.soft, color: tone.color }
+        }
+      >
+        <span
+          className="h-[5.5px] w-[5.5px] shrink-0 rounded-full"
+          style={{ background: variant === "old" ? "var(--tau-ink-3)" : tone.color }}
+          aria-hidden
+        />
+        {tag}
+      </span>
+    );
+  };
+
+  const renderFieldValue = (field: PreviewField) => {
+    if (field.tagPill) {
+      return (
+        <div className="flex flex-wrap items-center gap-1.5">{renderTagPill(field.tagPill)}</div>
+      );
+    }
+    if (field.tagDiff) {
+      const before = field.tagDiff.before ?? [];
+      const after = field.tagDiff.after;
+      const beforeSet = new Set(before);
+      const afterSet = new Set(after);
+      const removed = before.filter(tag => !afterSet.has(tag));
+      if (removed.length === 0 && after.length === 0) {
+        return <span className="text-ink-3">{t("field.noTags")}</span>;
+      }
+      return (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {removed.map(tag => renderTagPill(tag, "old"))}
+          {after.map(tag => renderTagPill(tag, beforeSet.has(tag) ? undefined : "added"))}
+        </div>
+      );
+    }
+    if (field.before) {
+      const stack = field.before.length + field.value.length > 26;
+      if (stack) {
+        return (
+          <div className="space-y-0.5">
+            <div className="text-tau-sm text-ink-3 line-through">{field.before}</div>
+            <div>{field.value}</div>
+          </div>
+        );
+      }
+      return (
+        <>
+          <span className="text-ink-3 mr-1.5 line-through">{field.before}</span>
+          {field.value}
+        </>
+      );
+    }
+    if (field.tone === "strike") {
+      return <span className="text-ink-3 line-through">{field.value}</span>;
+    }
+    if (field.tone === "accent") {
+      return <span className="text-accent-text font-semibold">{field.value}</span>;
+    }
+    return field.value;
+  };
   const decide = async (choice: ToolApprovalChoice) => {
-    if (!host || submitting) return;
+    if (!host || submitting || (choice !== "deny" && allowDisabled)) return;
     setSubmitting(true);
     try {
       await host.decideApproval(execution, pending, choice);
@@ -140,55 +225,107 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
           <div className="text-tau-meta text-ink-3 mb-3 px-1">{t("approval.loading")}</div>
         ) : noteDraft ? (
           <div className={cn(GROUP, "bg-surface mb-3 overflow-hidden")}>
-            {(noteDraft.date || noteDraft.tags.length > 0) && (
-              <div className="border-line-1 flex flex-wrap items-center gap-1.5 border-b px-3.5 py-2">
-                {noteDraft.date ? (
-                  <span className="text-ink-2 text-tau-sm inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium shadow-[inset_0_0_0_1px_var(--tau-line-1)]">
-                    <Calendar size={12} aria-hidden />
-                    {noteDraft.date}
-                  </span>
+            {(noteDraft.title || noteDraft.path || noteDraft.date || noteDraft.tags.length > 0) && (
+              <div className="border-line-1 space-y-1.5 border-b px-3.5 py-2.5">
+                {noteDraft.path ? (
+                  <div className="text-ink-3 text-tau-sm flex items-center gap-1.5 truncate">
+                    <FolderGit2 size={13} aria-hidden className="shrink-0" />
+                    <span className="truncate">{noteDraft.path}</span>
+                  </div>
                 ) : null}
-                {noteDraft.tags.map(tag => {
-                  const tone = tagToneVars(tag);
-                  return (
-                    <span
-                      key={tag}
-                      className="text-tau-micro inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-semibold"
-                      style={{ background: tone.soft, color: tone.color }}
-                    >
-                      <span
-                        className="h-[5.5px] w-[5.5px] shrink-0 rounded-full"
-                        style={{ background: tone.color }}
-                        aria-hidden
-                      />
-                      {tag}
-                    </span>
-                  );
-                })}
+                {noteDraft.title ? (
+                  <div className="text-ink-1 text-tau-body leading-[1.35] font-semibold break-words">
+                    {noteDraft.title}
+                  </div>
+                ) : null}
+                {(noteDraft.date || noteDraft.tags.length > 0) && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {noteDraft.date ? (
+                      <span className="text-ink-2 text-tau-sm inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium shadow-[inset_0_0_0_1px_var(--tau-line-1)]">
+                        <Calendar size={12} aria-hidden />
+                        {noteDraft.date}
+                      </span>
+                    ) : null}
+                    {noteDraft.tags.map(tag => renderTagPill(tag))}
+                  </div>
+                )}
               </div>
             )}
-            <div
-              className="text-ink-1 relative max-h-[184px] overflow-hidden px-3.5 py-2.5"
-              onClick={() => setFullPreviewOpen(true)}
-            >
-              <MarkdownRenderer content={noteDraft.markdown} isDark={toolHost.isDark} />
-              {noteDraft.markdown.length > 140 ? (
-                <div
-                  aria-hidden
-                  className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-[var(--tau-bg-surface)] to-transparent"
-                />
-              ) : null}
-            </div>
-            <div className="border-line-1 flex items-center justify-end border-t px-3 py-1.5">
-              <button
-                type="button"
+            {noteDraft.markdown.trim() ? (
+              <div
+                className="text-ink-1 relative max-h-[184px] overflow-hidden px-3.5 py-2.5"
                 onClick={() => setFullPreviewOpen(true)}
-                className="text-accent-text text-tau-sm inline-flex items-center gap-1 rounded-lg px-2 py-1 font-semibold active:opacity-70"
               >
-                <Maximize2 size={13} aria-hidden />
-                {t("approval.viewFull")}
-              </button>
-            </div>
+                <MarkdownRenderer content={noteDraft.markdown} isDark={toolHost.isDark} />
+                {noteDraft.markdown.length > 140 ? (
+                  <div
+                    aria-hidden
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-[var(--tau-bg-surface)] to-transparent"
+                  />
+                ) : null}
+              </div>
+            ) : null}
+            {noteDraft.markdown.trim() ? (
+              <div className="border-line-1 flex items-center justify-end border-t px-3 py-1.5">
+                <button
+                  type="button"
+                  onClick={() => setFullPreviewOpen(true)}
+                  className="text-accent-text text-tau-sm inline-flex items-center gap-1 rounded-lg px-2 py-1 font-semibold active:opacity-70"
+                >
+                  <Maximize2 size={13} aria-hidden />
+                  {t("approval.viewFull")}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : linkPair ? (
+          <div className={cn(GROUP, "bg-surface mb-3 px-3.5 py-3")}>
+            {(() => {
+              const fromKind = referenceKindOf(linkPair.from.type ?? "") ?? FALLBACK_REFERENCE_KIND;
+              const toKind = referenceKindOf(linkPair.to.type ?? "") ?? FALLBACK_REFERENCE_KIND;
+              const FromIcon = fromKind.icon;
+              const ToIcon = toKind.icon;
+              const ConnectorIcon = linkPair.removing ? Unlink2 : Link2;
+              return (
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2">
+                    <FromIcon size={15} aria-hidden className={cn("shrink-0", fromKind.text)} />
+                    <span className="text-ink-1 text-tau-body min-w-0 flex-1 truncate font-medium">
+                      {linkPair.from.title}
+                    </span>
+                    {linkPair.from.type ? (
+                      <span className="text-ink-3 text-tau-micro shrink-0">
+                        {referenceT(fromKind.labelKey)}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-2 pl-0.5">
+                    <span
+                      className={cn(
+                        "text-tau-micro inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-semibold",
+                        linkPair.removing
+                          ? "bg-danger-soft text-danger"
+                          : "bg-accent-soft text-accent-text"
+                      )}
+                    >
+                      <ConnectorIcon size={11} aria-hidden />
+                      {t(linkPair.removing ? "link.removed" : "link.bidirectional")}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <ToIcon size={15} aria-hidden className={cn("shrink-0", toKind.text)} />
+                    <span className="text-ink-1 text-tau-body min-w-0 flex-1 truncate font-medium">
+                      {linkPair.to.title}
+                    </span>
+                    {linkPair.to.type ? (
+                      <span className="text-ink-3 text-tau-micro shrink-0">
+                        {referenceT(toKind.labelKey)}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         ) : (
           preview.fields.length > 0 && (
@@ -197,14 +334,7 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
                 fields={preview.fields.map(field => ({
                   id: field.id,
                   label: field.label,
-                  value: field.before ? (
-                    <>
-                      <span className="text-ink-3 mr-1.5 line-through">{field.before}</span>
-                      {field.value}
-                    </>
-                  ) : (
-                    field.value
-                  ),
+                  value: renderFieldValue(field),
                 }))}
               />
             </div>
@@ -241,7 +371,7 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
             </div>
             <button
               type="button"
-              disabled={submitting}
+              disabled={allowDisabled}
               onClick={() => void decide("allow")}
               className="bg-accent text-tau-body text-ink-inverse h-[46px] w-full rounded-[14px] font-semibold active:opacity-80 disabled:opacity-50"
             >
@@ -260,7 +390,7 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
             </button>
             <button
               type="button"
-              disabled={submitting}
+              disabled={allowDisabled}
               onClick={() => void decide("allow")}
               className={cn(
                 "text-tau-body text-ink-inverse h-[46px] flex-1 rounded-[14px] font-semibold active:opacity-80 disabled:opacity-50",
@@ -274,7 +404,7 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
 
         <button
           type="button"
-          disabled={submitting}
+          disabled={allowDisabled}
           onClick={() => void decide("allow-session")}
           className="text-tau-sm text-ink-2 mt-1 flex h-9 w-full items-center justify-center disabled:opacity-50"
         >
@@ -292,31 +422,30 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
             title={t("approval.fullPreviewTitle")}
             onClose={() => setFullPreviewOpen(false)}
           >
-            {(noteDraft.date || noteDraft.tags.length > 0) && (
-              <div className="mb-3 flex flex-wrap items-center gap-1.5">
-                {noteDraft.date ? (
-                  <span className="text-ink-2 text-tau-sm inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium shadow-[inset_0_0_0_1px_var(--tau-line-1)]">
-                    <Calendar size={12} aria-hidden />
-                    {noteDraft.date}
-                  </span>
+            {(noteDraft.path || noteDraft.title || noteDraft.date || noteDraft.tags.length > 0) && (
+              <div className="mb-3 space-y-1.5">
+                {noteDraft.path ? (
+                  <div className="text-ink-3 text-tau-sm flex items-center gap-1.5">
+                    <FolderGit2 size={13} aria-hidden className="shrink-0" />
+                    <span className="truncate">{noteDraft.path}</span>
+                  </div>
                 ) : null}
-                {noteDraft.tags.map(tag => {
-                  const tone = tagToneVars(tag);
-                  return (
-                    <span
-                      key={tag}
-                      className="text-tau-micro inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-semibold"
-                      style={{ background: tone.soft, color: tone.color }}
-                    >
-                      <span
-                        className="h-[5.5px] w-[5.5px] shrink-0 rounded-full"
-                        style={{ background: tone.color }}
-                        aria-hidden
-                      />
-                      {tag}
-                    </span>
-                  );
-                })}
+                {noteDraft.title ? (
+                  <div className="text-ink-1 text-tau-body font-semibold break-words">
+                    {noteDraft.title}
+                  </div>
+                ) : null}
+                {(noteDraft.date || noteDraft.tags.length > 0) && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {noteDraft.date ? (
+                      <span className="text-ink-2 text-tau-sm inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium shadow-[inset_0_0_0_1px_var(--tau-line-1)]">
+                        <Calendar size={12} aria-hidden />
+                        {noteDraft.date}
+                      </span>
+                    ) : null}
+                    {noteDraft.tags.map(tag => renderTagPill(tag))}
+                  </div>
+                )}
               </div>
             )}
             <div
@@ -339,7 +468,7 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
               </button>
               <button
                 type="button"
-                disabled={submitting}
+                disabled={allowDisabled}
                 onClick={() => {
                   setFullPreviewOpen(false);
                   void decide("allow");

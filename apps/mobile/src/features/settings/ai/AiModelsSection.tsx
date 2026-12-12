@@ -8,7 +8,7 @@ import { GroupLabel } from "../../../components/GroupLabel";
 import { toast } from "../../../components/toast";
 import { useNavigator } from "../../../router";
 import { LLM_FEATURES, findAssignedModel, modelLabel } from "../../../services/ai-settings";
-import type { LLMUsageConfigV2 } from "@tau/ai/models";
+import type { ModelUsageConfig } from "@tau/ai/models";
 import type { LlmFeatureKey } from "../../../types";
 import { GroupCard, GroupNote, GroupRow } from "../components/ui";
 import { AiBadge, ModelPickerSheet, ProviderTile } from "./AiUi";
@@ -36,7 +36,7 @@ export function AiModelsSection() {
   const pickingFeature = LLM_FEATURES.find(feature => feature.key === picking);
   const openProvider = (providerId: string) => navigator.push("aiProvider", { providerId });
 
-  const assign = async (feature: LlmFeatureKey, model: LLMUsageConfigV2 | null) => {
+  const assign = async (feature: LlmFeatureKey, model: ModelUsageConfig | null) => {
     setBusy(true);
     try {
       await mutate({ kind: "assign", feature, model });

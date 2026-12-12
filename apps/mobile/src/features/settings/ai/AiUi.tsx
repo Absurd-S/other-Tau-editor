@@ -5,7 +5,7 @@ import { BottomSheet } from "../../../components/BottomSheet";
 import { CheckBubble } from "../../../components/CheckBubble";
 import { GroupLabel } from "../../../components/GroupLabel";
 import { cn } from "@tau/ui";
-import type { LLMUsageConfigV2 } from "@tau/ai/models";
+import type { ModelUsageConfig } from "@tau/ai/models";
 import type { MobileLlmProvider } from "../../../types";
 import { modelLabel, sameUsage } from "../../../services/ai-settings";
 import { GroupCard, GroupRow, LetterTile } from "../components/ui";
@@ -85,11 +85,11 @@ export function ModelPickerSheet(props: {
   title: string;
   description?: string;
   providers: MobileLlmProvider[];
-  value: LLMUsageConfigV2 | null | undefined;
+  value: ModelUsageConfig | null | undefined;
   busy?: boolean;
   /** 允许「不使用模型」清除分配（功能分配用）；对话里临时切换不提供 */
   clearable?: boolean;
-  onSelect: (value: LLMUsageConfigV2 | null) => void;
+  onSelect: (value: ModelUsageConfig | null) => void;
   onOpenProvider: (providerId: string) => void;
   onClose: () => void;
 }) {

@@ -172,7 +172,7 @@ export interface PiBrowserSessionInfo {
 }
 
 /** 会话创建参数（PiSessionCreateRequest 的渲染端形状） */
-export interface PiSessionCreateRequestV2 {
+export interface PiRendererSessionCreateRequest {
   toolSetId?: string;
   extensions?: import("@tau/plugins/agent").PreparedAgentExtension[];
   toolScope?: string;

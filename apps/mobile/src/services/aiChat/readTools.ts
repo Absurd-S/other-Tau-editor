@@ -90,10 +90,18 @@ export const searchKnowledgeTool: HostTool = {
   },
 };
 
-/** contentId 归属的实体，供对话里显示「读取「标题」」并打开预览；查不到时省略 */
+import { richTextPlainText } from "../../utils/richTextText";
+
+export interface ContentOwnerSummary {
+  type: string;
+  id: number;
+  title: string;
+}
+
+/** contentId 归属的实体，供对话里显示「读取「标题」」/双链卡片并打开预览；查不到时省略 */
 const OWNER_SQL = `
 SELECT 'card' AS type, id, '' AS title FROM cards WHERE content_id = :contentId
-UNION ALL SELECT 'article', id, title FROM articles WHERE content_id = :contentId
+UNION ALL SELECT 'article', id, title FROM articles WHERE content_id = :contentId AND is_delete = 0
 UNION ALL SELECT 'project-item', id, title FROM project_item WHERE content_id = :contentId
 UNION ALL SELECT 'diary-moment', s.id, d.date FROM diary_segments s
   JOIN diary_entries d ON d.id = s.diary_id WHERE s.content_id = :contentId
@@ -101,7 +109,11 @@ UNION ALL SELECT 'diary-daily', id, date FROM diary_entries WHERE content_id = :
 UNION ALL SELECT 'plugin-entity', id, title FROM plugin_entities WHERE content_id = :contentId
 LIMIT 1`;
 
-async function contentOwner(databaseName: string, contentId: number, markdown: string) {
+export async function resolveContentOwner(
+  databaseName: string,
+  contentId: number,
+  markdown?: string
+): Promise<ContentOwnerSummary | undefined> {
   try {
     const { rows } = await tauri.aiSqlQuery(databaseName, {
       sql: OWNER_SQL,
@@ -109,12 +121,23 @@ async function contentOwner(databaseName: string, contentId: number, markdown: s
     });
     const row = rows[0] as { type?: unknown; id?: unknown; title?: unknown } | undefined;
     if (!row || typeof row.type !== "string" || typeof row.id !== "number") return undefined;
-    // 卡片没有标题字段，取正文第一行
-    const firstLine = markdown
-      .split("\n")
-      .map(line => line.replace(/^[#>\-*\s]+/, "").trim())
-      .find(Boolean);
-    const title = (typeof row.title === "string" && row.title) || firstLine?.slice(0, 40) || "";
+    let title = typeof row.title === "string" ? row.title.trim() : "";
+    if (!title) {
+      let plain = markdown;
+      if (plain === undefined) {
+        try {
+          const detail = await tauri.getContentDetail(contentId);
+          plain = richTextPlainText(detail.content);
+        } catch {
+          plain = "";
+        }
+      }
+      const firstLine = plain
+        .split("\n")
+        .map(line => line.replace(/^[#>\-*\s]+/, "").trim())
+        .find(Boolean);
+      title = firstLine?.slice(0, 40) || "";
+    }
     return { type: row.type, id: row.id, title };
   } catch {
     return undefined;
@@ -157,7 +180,7 @@ export const getContentMarkdownTool: HostTool = {
     const end = range
       ? Math.min(markdown.length, Math.floor(range[1] ?? markdown.length))
       : markdown.length;
-    const entity = await contentOwner(context.session.databaseName, contentId, markdown);
+    const entity = await resolveContentOwner(context.session.databaseName, contentId, markdown);
     return ok({
       success: true,
       contentId,

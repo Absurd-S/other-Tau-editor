@@ -33,8 +33,18 @@ function hostGroup(source: ToolSource) {
   switch (source.id) {
     case "host:knowledge":
       return "knowledge";
+    case "host:notes":
+      return "notes";
+    case "host:projects":
+      return "projects";
+    case "host:pomodoro":
+      return "pomodoro";
     case "host:tasks":
       return "tasks";
+    case "host:flashcards":
+      return "flashcards";
+    case "host:context":
+      return "context";
     case "host:images":
       return "images";
     default:

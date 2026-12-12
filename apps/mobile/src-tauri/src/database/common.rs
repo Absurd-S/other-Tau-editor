@@ -3,6 +3,61 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use tauri::AppHandle;
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseCommandContext {
+    pub database: String,
+    pub generation: String,
+}
+
+pub(crate) fn open_scoped_database(
+    app: &AppHandle,
+    context: Option<&DatabaseCommandContext>,
+) -> Result<super::schema::ActiveConnection, String> {
+    let conn = super::schema::open_active_database(app)?;
+    if let Some(context) = context {
+        validate_database_context(&conn, conn.database_name(), context)?;
+    }
+    Ok(conn)
+}
+
+fn validate_database_context(
+    conn: &Connection,
+    database: &str,
+    context: &DatabaseCommandContext,
+) -> Result<(), String> {
+    if context.database != database
+        || context.generation != super::schema::database_generation(conn)?
+    {
+        return Err("DATABASE_REPLACED: 笔记操作所属资料库已变化".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_other_database_and_replaced_generation() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER);
+             INSERT INTO schema_meta VALUES('local_generation','first',1);",
+        )
+        .unwrap();
+        let context = DatabaseCommandContext {
+            database: "first.db".into(),
+            generation: "first".into(),
+        };
+        validate_database_context(&conn, "first.db", &context).unwrap();
+        assert!(validate_database_context(&conn, "other.db", &context).is_err());
+        conn.execute("UPDATE schema_meta SET value='replaced'", [])
+            .unwrap();
+        assert!(validate_database_context(&conn, "first.db", &context).is_err());
+    }
+}
+
 /// 让 JSON 中的「字段存在且为 null」与「字段缺省」可区分（`None` = 不改，`Some(None)` = 清空）
 pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,

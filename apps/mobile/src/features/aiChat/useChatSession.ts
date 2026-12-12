@@ -1,7 +1,7 @@
 // 对话页（含就近对话）：模型（默认分配 + 会话内临时切换）、思考强度、读取 / 首发建会话、发送。
 
 import { useEffect, useMemo, useState } from "react";
-import type { LLMUsageConfigV2 } from "@tau/ai/models";
+import type { ModelUsageConfig } from "@tau/ai/models";
 import { useAppContext } from "../../app/AppContext";
 import { findAssignedModel } from "../../services/ai-settings";
 import {
@@ -36,7 +36,7 @@ export function useChatSession(options: {
   const [loadError, setLoadError] = useState<Error | null>(null);
   const [created, setCreated] = useState(!options.isNew);
   // 会话建好前临时选的模型；建好后以会话状态里的为准
-  const [override, setOverride] = useState<LLMUsageConfigV2 | null>(null);
+  const [override, setOverride] = useState<ModelUsageConfig | null>(null);
   const model = chat?.model ?? override ?? defaultModel;
   const modelInfo = useMemo(() => {
     const provider = providers.find(item => item.id === model?.providerId);
@@ -78,7 +78,7 @@ export function useChatSession(options: {
     return sendMessage(options.sessionId, input, thinking.level);
   };
 
-  const pickModel = (next: LLMUsageConfigV2 | null) => {
+  const pickModel = (next: ModelUsageConfig | null) => {
     if (!next) return;
     if (chat) setChatModel(options.sessionId, next);
     else setOverride(next);
