@@ -1,3 +1,5 @@
+import { replicaFeedbackMessage } from "@tau/database-replication/feedback";
+import { type ReplicaSyncProgress } from "@tau/database-replication/progress";
 // @vitest-environment node
 import { afterEach, expect, it } from "vitest";
 import { canonicalJson } from "@tau/db-schema/replication";
@@ -161,6 +163,10 @@ it("真实收发关联同一轮次，空闲轮询不刷日志，故障重试后�
     trace
   );
   try {
+    const progress: ReplicaSyncProgress[] = [];
+    sync.onStatus(status => {
+      if (status.progress) progress.push(status.progress);
+    });
     await sync.start();
     const idle = events.length;
     await sync.flush();
@@ -168,13 +174,22 @@ it("真实收发关联同一轮次，空闲轮询不刷日志，故障重试后�
     expect(events).toHaveLength(idle);
     target.write(db => db.exec("INSERT INTO folders VALUES(1,'private-change')"));
     await sync.flush();
+    const uploads = progress.filter(p => p.stage === "uploading-changes");
+    expect(uploads.at(-1)?.total).toBeGreaterThan(0);
+    expect(uploads.at(-1)?.completed).toBe(uploads.at(-1)?.total);
+    expect(
+      uploads.every((item, index) => (item.completed ?? 0) >= (uploads[index - 1]?.completed ?? 0))
+    ).toBe(true);
+    expect(sync.status.progress).toBeUndefined();
     const upload = events.find(event => event.action === "upload");
     expect(upload?.bytes).toBeGreaterThan(0);
     expect(upload?.syncRound).not.toBe("local");
     offline = true;
     await expect(sync.flush()).rejects.toThrow("REPLICA_HTTP_503");
+    expect(sync.status.progress).toBeUndefined();
     const error = events.find(event => event.errorCode === "REPLICA_HTTP_503");
-    expect(error?.phase).toBe("transport");
+    if (!error) throw new Error("missing redacted transport failure");
+    expect(error.phase).toBe("transport");
     const failed = events.length;
     await expect(sync.flush()).rejects.toThrow();
     expect(events).toHaveLength(failed);
@@ -186,8 +201,18 @@ it("真实收发关联同一轮次，空闲轮询不刷日志，故障重试后�
     for (let index = 0; index < 200; index++) trace.emit("capture", "converted", { count: index });
     expect(trace.snapshot().recent.length).toBeLessThanOrEqual(128);
     expect(JSON.stringify(trace.snapshot())).not.toContain("private-");
+    const message = replicaFeedbackMessage(
+      "issue",
+      { ...target.diagnosticSummary(), recent: [...trace.snapshot().recent, error] },
+      4000
+    );
+    expect(message.length).toBeLessThanOrEqual(4000);
+    expect(message.endsWith("…")).toBe(true);
+    expect(message).toContain("REPLICA_HTTP_503");
+    expect(message).not.toContain("private-");
   } finally {
     await sync.stop();
+    expect(sync.status.progress).toBeUndefined();
     await relay.close();
   }
 });

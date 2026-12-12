@@ -4,6 +4,7 @@ import { syncTranslator, useSyncI18n } from "./i18n";
 export type MobileSyncHelpTopic =
   | "legacyPlugins"
   | "diagnostics"
+  | "errorRecovery"
   | "frequency"
   | "downloadMode"
   | "overwriteNoAuto"

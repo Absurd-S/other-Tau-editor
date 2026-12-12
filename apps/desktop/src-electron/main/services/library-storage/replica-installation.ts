@@ -1,3 +1,4 @@
+import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
 import {
   initializeMainReplicaProfileHistory,
@@ -32,6 +33,7 @@ import {
 
 export async function installDesktopReplicaLibrary(
   input: Parameters<typeof prepareDesktopReplicaLibrary>[0] & {
+    readonly onProgress?: ReplicaProgressListener;
     readonly checkpointProvider: ReplicaJoinObjectProvider;
     readonly signal?: AbortSignal;
   }
@@ -114,6 +116,7 @@ export async function installDesktopReplicaLibrary(
         {
           check: validate,
           async beforeCommit() {
+            input.onProgress?.({ stage: "installing" });
             await current();
             if (storeOptions.protocolEpoch !== undefined && storeOptions.protocolEpoch >= 1)
               await assertReplicaJoinSchema(
@@ -164,7 +167,8 @@ export async function installDesktopReplicaLibrary(
               SCHEMA_REVISION,
               storeOptions.protocolEpoch,
               undefined,
-              storeOptions.compatibleReadEpochs
+              storeOptions.compatibleReadEpochs,
+              input.onProgress
             );
           },
         }
@@ -176,6 +180,7 @@ export async function installDesktopReplicaLibrary(
     if (!assertMainReplicaRegistration(db, registration))
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选基线未就绪，禁止发布");
     await pages.clear().catch(() => undefined);
+    input.onProgress?.({ stage: "registering" });
     registration = await input.registrations.update(registration, { phase: "active" });
     validate();
     return { ...prepared, registration };

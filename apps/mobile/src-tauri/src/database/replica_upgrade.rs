@@ -65,6 +65,26 @@ pub(crate) fn prepare_file(db: &Connection) -> Result<(), String> {
     )
 }
 
+pub(super) fn copy_database(db: &Connection, candidate: &Connection) -> Result<(), String> {
+    unsafe {
+        let backup = ffi::sqlite3_backup_init(
+            candidate.handle(),
+            c"main".as_ptr(),
+            db.handle(),
+            c"main".as_ptr(),
+        );
+        if backup.is_null() {
+            return Err("REPLICA_UPGRADE_FAILED: 无法复制预检映像".into());
+        }
+        let copied = ffi::sqlite3_backup_step(backup, -1);
+        let finished = ffi::sqlite3_backup_finish(backup);
+        if copied != ffi::SQLITE_DONE || finished != ffi::SQLITE_OK {
+            return Err("REPLICA_UPGRADE_FAILED: 预检映像复制失败，原材料保留".into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn preview(db: &Connection, scope: &CaptureScope) -> Result<Value, String> {
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
     ready(&tx, scope)?;
@@ -80,22 +100,7 @@ pub(crate) fn preview(db: &Connection, scope: &CaptureScope) -> Result<Value, St
     let expected = replica_commit::token(&tx)?;
     let candidate = Connection::open_in_memory().map_err(|e| e.to_string())?;
     // 同一原生SQLite复制一致性读事务，不把用户库落到临时目录。
-    unsafe {
-        let backup = ffi::sqlite3_backup_init(
-            candidate.handle(),
-            c"main".as_ptr(),
-            tx.handle(),
-            c"main".as_ptr(),
-        );
-        if backup.is_null() {
-            return Err("REPLICA_UPGRADE_FAILED: 无法复制预检映像".into());
-        }
-        let copied = ffi::sqlite3_backup_step(backup, -1);
-        let finished = ffi::sqlite3_backup_finish(backup);
-        if copied != ffi::SQLITE_DONE || finished != ffi::SQLITE_OK {
-            return Err("REPLICA_UPGRADE_FAILED: 预检映像复制失败，原材料保留".into());
-        }
-    }
+    copy_database(&tx, &candidate)?;
     migrator::upgrade_main_schema(
         &candidate,
         |_| Ok(()),

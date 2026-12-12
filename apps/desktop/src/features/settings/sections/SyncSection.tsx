@@ -1,10 +1,12 @@
+import { on, off } from "@/electron";
+import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 /** 统一云端同步：数据库、对话记录与资源文件合为一次同步流程，大文件按阈值温和拦截。 */
 
 import { formatDatabaseSyncStatus, type DatabaseSyncStatus } from "@tau/shared/sync-progress";
 import type { LargeFileCandidate } from "@tau/shared/sync-large-files";
 import { syncCount, syncDisplayContext, syncTranslator, useSyncI18n } from "../sync/i18n";
 import { formatSyncFileSize } from "../sync/format";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useMemoizedFn } from "ahooks";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Cloud, CloudOff, CloudUpload, Download, RefreshCw, Square } from "lucide-react";
@@ -81,7 +83,8 @@ export function SyncSection() {
   const [largePrompt, setLargePrompt] = useState<PendingLargePrompt | null>(null);
 
   const [tab, setTab] = useState<SyncTab>("overview");
-  const [selectedMode, setSelectedMode] = useState<DesktopSyncMode>("incremental");
+  const [selectedMode, setSelectedMode] = useState<DesktopSyncMode>("overwrite");
+  useEffect(() => setSelectedMode("overwrite"), [database.active]);
   const [fileFilter, setFileFilter] = useState<FileFilter>("all");
   const resourceSync = useResourceSyncModel();
 
@@ -108,13 +111,10 @@ export function SyncSection() {
   const activeControl =
     !!connection &&
     connection.databaseName.replace(/\.db$/, "") === database.active.replace(/\.db$/, "");
-  const controlKey = [
-    "settings",
-    "sync",
-    "automatic",
-    controlScope.databaseName,
-    controlScope.connectionId,
-  ];
+  const controlKey = useMemo(
+    () => ["settings", "sync", "automatic", controlScope.databaseName, controlScope.connectionId],
+    [controlScope.databaseName, controlScope.connectionId]
+  );
   const automatic = useQuery({
     queryKey: controlKey,
     queryFn: () => readReplicaControl(controlScope),
@@ -122,6 +122,19 @@ export function SyncSection() {
     refetchInterval: 1000,
     enabled: activeControl,
   });
+  useEffect(() => {
+    if (!activeControl) return;
+    const receive = (event: { databaseName: string; progress?: ReplicaSyncProgress }) => {
+      if (event.databaseName !== controlScope.databaseName) return;
+      queryClient.setQueryData<typeof automatic.data>(controlKey, current =>
+        current
+          ? { ...current, runtime: { ...current.runtime, progress: event.progress } }
+          : current
+      );
+    };
+    on("database:replica-progress", receive);
+    return () => off("database:replica-progress", receive);
+  }, [activeControl, controlScope.databaseName, controlKey, queryClient]);
   const scheduleKey = [
     "settings",
     "sync",

@@ -160,6 +160,14 @@ const controlElement = (selector: string) => {
   if (!element) throw new Error(`Missing control: ${selector}`);
   return element;
 };
+const switchToIncremental = async () => {
+  await vi.waitFor(() =>
+    expect(
+      (controlElement('input[type="radio"][value="overwrite"]') as HTMLInputElement).checked
+    ).toBe(true)
+  );
+  await act(async () => controlElement('input[type="radio"][value="incremental"]').click());
+};
 const switchToOverwrite = async () => {
   await act(async () => controlElement('input[type="radio"][value="overwrite"]').click());
 };
@@ -348,6 +356,7 @@ it("配对目标连接成功前不确认完成，接纳沿普通资料库状态�
     libraries.pairingRead.mockResolvedValue({ ...operation, phase: "complete" });
   });
   render();
+  await switchToIncremental();
   await vi.waitFor(() => expect(button(syncTranslator.t("pair.continue")).disabled).toBe(false));
   await act(async () => button(syncTranslator.t("pair.continue")).click());
   await vi.waitFor(() =>
@@ -359,6 +368,7 @@ it("配对目标连接成功前不确认完成，接纳沿普通资料库状态�
   await act(async () => connected?.());
   await vi.waitFor(() => expect(libraries.pairingFinish).toHaveBeenCalledWith(request.id));
   await act(async () => vi.advanceTimersByTimeAsync(1000));
+  await switchToIncremental();
   await act(async () => button(syncTranslator.t("pair.expand")).click());
   expect(button(syncTranslator.t("pair.add")).disabled).toBe(true);
 });
@@ -919,6 +929,7 @@ it("旧插件资料须明确选择本机只读，选择不能带到另一个资�
     runtime: { phase: "idle" },
   });
   render();
+  await switchToIncremental();
   const checkbox = () =>
     [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find(input =>
       input.closest("label")?.textContent?.includes(syncTranslator.t("automatic.pluginLocalOnly"))
@@ -939,6 +950,7 @@ it("旧插件资料须明确选择本机只读，选择不能带到另一个资�
     }));
     rememberDatabaseConnection({ databaseName: "other.db", connectionId: "other-connection" });
   });
+  await switchToIncremental();
   await vi.waitFor(() => expect(checkbox()?.checked).toBe(false));
   expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(true);
   await act(async () => checkbox().click());
@@ -1035,6 +1047,7 @@ it("两库启停请求并行时各自解锁，迟到回执不能改变另一资�
     }));
     rememberDatabaseConnection({ databaseName: "other.db", connectionId: "other-connection" });
   });
+  await switchToIncremental();
   await vi.waitFor(() => expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(false));
   let failNew: ((error: Error) => void) | undefined;
   libraries.controlSet.mockImplementationOnce(
@@ -1255,6 +1268,7 @@ it("复制诊断先取得剪贴板用户手势，异步摘要完成后复制且�
   });
   try {
     render();
+    await switchToIncremental();
     await vi.waitFor(() =>
       expect(button(syncTranslator.t("automatic.diagnostics")).disabled).toBe(false)
     );

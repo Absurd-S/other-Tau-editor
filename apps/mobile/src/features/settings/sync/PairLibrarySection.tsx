@@ -1,3 +1,5 @@
+import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
+import { ReplicaProgress } from "./ReplicaProgress";
 import { useEffect, useRef, useState } from "react";
 import { useMemoizedFn } from "ahooks";
 import { QrCode } from "lucide-react";
@@ -25,6 +27,7 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
   usePageLifecycle({ onPause: () => setScannerOpen(false), onLeave: () => setScannerOpen(false) });
   const [name, setName] = useState("");
   const [pairing, setPairing] = useState("");
+  const [progress, setProgress] = useState<ReplicaSyncProgress>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const life = useRef({ active: true });
@@ -102,6 +105,9 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
           pairing,
         }));
       await pairMobileReplicaLibrary({
+        onProgress: value => {
+          if (current.active) setProgress(value);
+        },
         id: request.request.id,
         context,
         registry: plugins.sync,
@@ -112,6 +118,7 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
       if (current.active) setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
       if (current.active) {
+        setProgress(undefined);
         setBusy(false);
         await read();
       }
@@ -175,6 +182,7 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
               </>
             )}
 
+            <ReplicaProgress progress={progress} />
             {error && (
               <p role="alert" className="text-danger text-tau-sm">
                 {error}

@@ -13,6 +13,8 @@ pub struct RegistrationScope {
     pub local_read_only_plugins: Option<Vec<String>>,
     #[serde(default)]
     pub schema_tables: Option<Vec<String>>,
+    #[serde(default)]
+    pub backup_before_create: bool,
 }
 
 pub(super) fn has_replica_material(db: &Connection) -> Result<bool, String> {
@@ -445,6 +447,43 @@ pub async fn replica_registration_prepare(
     .map_err(|_| "REPLICA_REGISTRATION_FAILED: 登记准备中断，原材料保留".to_string())?
 }
 
+fn backup_before_create(db: &Connection, root: &std::path::Path, name: &str) -> Result<(), String> {
+    use std::fs;
+    let registered: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key='replica_registration_generation')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let directory = root
+        .join("backup")
+        .join(crate::chunked_sync::hash(name.as_bytes()));
+    if registered && directory.join("before-incremental-sync.db").is_file() {
+        return Ok(());
+    }
+    let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let save = || -> Result<(), String> {
+        fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+        let snapshot = Connection::open(&temporary).map_err(|e| e.to_string())?;
+        super::replica_upgrade::copy_database(db, &snapshot)?;
+        let check: String = snapshot
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if check != "ok" {
+            return Err(check);
+        }
+        snapshot.close().map_err(|(_, e)| e.to_string())?;
+        fs::rename(&temporary, directory.join("before-incremental-sync.db"))
+            .map_err(|e| e.to_string())
+    };
+    let result = save();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result.map_err(|_| "REPLICA_BACKUP_FAILED".into())
+}
+
 #[tauri::command]
 pub async fn replica_registration_observe(
     app: AppHandle,
@@ -453,11 +492,20 @@ pub async fn replica_registration_observe(
 ) -> Result<RegistrationObservation, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let root = crate::setting::resolve_app_dir(&app)?;
+        let _ownership = payload
+            .backup_before_create
+            .then(|| super::replica_library_lock::acquire(&root, &payload.database))
+            .transpose()?;
         let db = super::open_active_database(&app)?;
         if db.database_name() != payload.database {
             return Err("DATABASE_REPLACED: 同步登记资料库已切换".into());
         }
-        observe(&db, &payload.generation)
+        let observation = observe(&db, &payload.generation)?;
+        if payload.backup_before_create {
+            backup_before_create(&db, &root, &payload.database)?;
+        }
+        Ok(observation)
     })
     .await
     .map_err(|_| "REPLICA_REGISTRATION_FAILED: 登记观察中断，原材料保留".to_string())?
@@ -467,6 +515,38 @@ pub async fn replica_registration_observe(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn backup_failure_preserves_source_and_registered_resume_preserves_snapshot() {
+        let (root, db) = registration_fixture();
+        let blocked = root.join("backup");
+        fs::write(&blocked, b"blocked").unwrap();
+        let before = fs::read(root.join("data.db")).unwrap();
+        assert_eq!(
+            backup_before_create(&db, &root, "data.db").unwrap_err(),
+            "REPLICA_BACKUP_FAILED"
+        );
+        assert_eq!(before, fs::read(root.join("data.db")).unwrap());
+        fs::remove_file(&blocked).unwrap();
+        backup_before_create(&db, &root, "data.db").unwrap();
+        prepare_registration(&db, "original-generation").unwrap();
+        db.execute_batch("DELETE FROM home_panel_layout").unwrap();
+        backup_before_create(&db, &root, "data.db").unwrap();
+        let file = blocked
+            .join(crate::chunked_sync::hash(b"data.db"))
+            .join("before-incremental-sync.db");
+        let snapshot = Connection::open(file).unwrap();
+        assert_eq!(
+            snapshot
+                .query_row("SELECT panel_id FROM home_panel_layout", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "original"
+        );
+        drop(snapshot);
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn registration_fixture() -> (std::path::PathBuf, Connection) {
         let root = std::env::temp_dir().join(format!("tau-registration-{}", uuid::Uuid::new_v4()));

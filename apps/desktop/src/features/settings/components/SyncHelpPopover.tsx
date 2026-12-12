@@ -4,6 +4,7 @@ import { useSyncI18n } from "../sync/i18n";
 export type SyncHelpTopic =
   | "legacyPlugins"
   | "diagnostics"
+  | "errorRecovery"
   | "frequency"
   | "downloadMode"
   | "overwriteNoAuto"

@@ -1,3 +1,4 @@
+import { downloadProgress, type ReplicaProgressListener } from "./progress";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
 import {
   canonicalJson,
@@ -40,7 +41,8 @@ export async function readReplicaJoinCheckpoint(
   current: ReplicationProfile,
   schemaRevision: number,
   protocolEpoch = 1,
-  compatibleReadEpochs: readonly number[] = []
+  compatibleReadEpochs: readonly number[] = [],
+  onProgress?: ReplicaProgressListener
 ): Promise<ReplicaCheckpointSource> {
   const scope = origin.dataScope ?? {
     schemaRevision: origin.schemaRevision,
@@ -89,7 +91,13 @@ export async function readReplicaJoinCheckpoint(
     }
   }
   if (!prefix) throw new Error("检查点清单缺失，原材料保留");
-  const checkpoint = await readReplicaCheckpoint(provider, prefix, first.profile, libraryRoot);
+  const checkpoint = await readReplicaCheckpoint(
+    provider,
+    prefix,
+    first.profile,
+    libraryRoot,
+    onProgress
+  );
   if (checkpoint.header.source !== origin.sourceId || checkpoint.header.epoch !== origin.epoch)
     throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 原基线不属于配对资料库");
   return { ...checkpoint, profileHistory };
@@ -280,7 +288,8 @@ export async function publishReplicaCheckpoint(
   provider: ReplicaObjectProvider,
   prefix: string,
   source: ReplicaCheckpointSource,
-  fieldLibraryRoot?: string
+  fieldLibraryRoot?: string,
+  onProgress?: ReplicaProgressListener
 ): Promise<ReplicaCheckpointPublicationReceipt> {
   if (source.header.rows.length || !Number.isSafeInteger(source.rowCount) || source.rowCount < 0)
     throw new Error("检查点发布头无效");
@@ -299,6 +308,23 @@ export async function publishReplicaCheckpoint(
     length = 2,
     partRows = 0,
     groupRows = 0;
+  const knownBytes = existing?.parts.reduce((sum, part) => sum + part.bytes, 0);
+  let bytesCompleted = 0,
+    rowsCompleted = 0;
+  const report = () =>
+    onProgress?.({
+      stage: "uploading-checkpoint",
+      completed: parts.length,
+      bytesCompleted,
+      rowsCompleted,
+      rowsTotal: source.rowCount,
+      total: existing?.parts.length,
+      bytesTotal: knownBytes,
+      ...(rowsCompleted === source.rowCount
+        ? { total: parts.length, bytesTotal: bytesCompleted }
+        : {}),
+    });
+  report();
   const flush = async () => {
     if (!partRows) return;
     const bytes = Buffer.concat([Buffer.from("["), ...fragments, Buffer.from("]")], length),
@@ -313,6 +339,9 @@ export async function publishReplicaCheckpoint(
     const name = `${prefix}checkpoint-parts/${digest}.bin`;
     if (!(await replicaObjectExists(provider, name))) await provider.putImmutable(name, bytes);
     parts.push(part);
+    bytesCompleted += part.bytes;
+    rowsCompleted += part.rows;
+    report();
     fragments = [];
     length = 2;
     partRows = 0;
@@ -384,7 +413,8 @@ export async function readReplicaCheckpoint(
   provider: Pick<ReplicaObjectProvider, "get">,
   prefix: string,
   profile: ReplicationProfile,
-  fieldLibraryRoot?: string
+  fieldLibraryRoot?: string,
+  onProgress?: ReplicaProgressListener
 ): Promise<ReplicaCheckpointSource> {
   const bytes = await provider.get(`${prefix}checkpoint.json`);
   if (!bytes) throw new Error("检查点清单缺失或超出预算");
@@ -397,6 +427,8 @@ export async function readReplicaCheckpoint(
     header,
     rowCount: value.rowCount,
     pages: (async function* () {
+      const report = downloadProgress(parts, onProgress);
+      report();
       const declared = new Set(value.fieldRoots),
         seen = new Set<string>();
       for (const part of parts) {
@@ -406,6 +438,7 @@ export async function readReplicaCheckpoint(
         const input: unknown = JSON.parse(decodeUtf8(bytes));
         if (!Array.isArray(input) || input.length !== part.rows)
           throw new Error("检查点分页行数不匹配");
+        report(part);
         if (!fieldLibraryRoot) {
           yield readLogicalRows(input, profile);
           continue;

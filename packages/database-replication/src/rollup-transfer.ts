@@ -1,3 +1,4 @@
+import { downloadProgress, type ReplicaProgressListener } from "./progress";
 import {
   assertCounter,
   canonicalJson,
@@ -238,7 +239,8 @@ function fieldPayload(item: Uint8Array, kind: ReplicaRollupSection) {
 export async function publishReplicaRollup(
   provider: ReplicaObjectProvider,
   source: ReplicaRollupSource,
-  beforeSeal?: (rollup: VerifiedReplicaRollup) => Promise<void>
+  beforeSeal?: (rollup: VerifiedReplicaRollup) => Promise<void>,
+  onProgress?: ReplicaProgressListener
 ): Promise<VerifiedReplicaRollup> {
   try {
     source.check();
@@ -246,6 +248,7 @@ export async function publishReplicaRollup(
     const declared = new Set<string>();
     const prefix = root(source.header),
       parts: ReplicaRollupPart[] = [];
+    let bytesCompleted = 0;
     for (const kind of kinds)
       for await (const page of source.pages(kind)) {
         source.check();
@@ -290,6 +293,8 @@ export async function publishReplicaRollup(
           rawBytes: raw.byteLength,
           bytes: bytes.byteLength,
         });
+        bytesCompleted += bytes.byteLength;
+        onProgress?.({ stage: "uploading-checkpoint", completed: parts.length, bytesCompleted });
         if (parts.length * 170 > MANIFEST_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
       }
     source.check();
@@ -307,6 +312,13 @@ export async function publishReplicaRollup(
       epoch: source.header.epoch,
       protocolEpoch: source.header.protocolEpoch,
     });
+    onProgress?.({
+      stage: "uploading-checkpoint",
+      completed: parts.length,
+      total: parts.length,
+      bytesCompleted,
+      bytesTotal: bytesCompleted,
+    });
     await beforeSeal?.(verified(provider, id, manifest));
     source.check();
     await put(provider, `${prefix}manifests/${id}.json`, bytes);
@@ -322,7 +334,8 @@ export async function readReplicaRollup(
     source: string;
     epoch: string;
     protocolEpoch: number;
-  }
+  },
+  onProgress?: ReplicaProgressListener
 ): Promise<VerifiedReplicaRollup> {
   digest(expected.id);
   const bytes = await provider.get(`${root(expected)}manifests/${expected.id}.json`);
@@ -335,20 +348,28 @@ export async function readReplicaRollup(
       source: expected.source,
       epoch: expected.epoch,
       protocolEpoch: expected.protocolEpoch,
-    })
+    }),
+    onProgress
   );
 }
 function verified(
   provider: Pick<ReplicaObjectProvider, "get">,
   id: string,
-  manifest: ReplicaRollupManifest
+  manifest: ReplicaRollupManifest,
+  onProgress?: ReplicaProgressListener
 ): VerifiedReplicaRollup {
+  let report: ReturnType<typeof downloadProgress> | undefined;
   const parts: VerifiedReplicaRollup["parts"] = async function* (kind) {
+    if (onProgress && !report) {
+      report = downloadProgress(manifest.parts, onProgress);
+      report();
+    }
     if (!kinds.includes(kind)) return invalid();
     for (const part of manifest.parts.filter(part => part.kind === kind)) {
       const bytes = await provider.get(`${root(manifest)}parts/${part.hash}.bin`);
       if (!bytes || bytes.byteLength !== part.bytes || bytesHash(bytes) !== part.hash)
         return invalid();
+      report?.(part);
       yield { part, bytes };
     }
   };

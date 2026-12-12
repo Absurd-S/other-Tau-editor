@@ -1,3 +1,4 @@
+import { syncTranslator } from "../../settings/sync/i18n";
 /**
  * 反馈窗口（路由 /feedback，首次请求时创建的单例置顶小窗）：
  * 「发送反馈」写反馈、截取任一 Tau 窗口、标注打码、选择附带的日志后提交；
@@ -21,6 +22,7 @@ import {
   markFeedbackSeen,
   onFeedbackCloseRequested,
   onOpenFeedbackThread,
+  onSyncFeedback,
   onPendingCaptures,
   setFeedbackAnnotating,
   submitFeedback,
@@ -103,6 +105,25 @@ export default function FeedbackWindow() {
   const replyDirty = useRef(false);
   replyDirty.current = reply.dirty;
 
+  const syncDraft = useRef(false);
+  const { update } = draft;
+  useEffect(
+    () =>
+      onSyncFeedback(message => {
+        if (dirty.current && !window.confirm(syncTranslator.t("automatic.replaceDraft"))) return;
+        submission.current++;
+        setSending(false);
+        reset();
+        clearReply();
+        replyTo.current = null;
+        setError(null);
+        setConfirm(null);
+        update({ kind: "bug", message, includeContext: true, logs: { app: true, perf: false } });
+        syncDraft.current = true;
+        setView({ name: "form" });
+      }),
+    [update, reset, clearReply]
+  );
   const threadId = view.name === "thread" ? view.id : null;
   const thread = useFeedbackInboxStore(state =>
     threadId ? state.items.find(item => item.id === threadId) : undefined
@@ -218,6 +239,7 @@ export default function FeedbackWindow() {
 
   const closeWindow = useCallback(() => {
     submission.current++;
+    syncDraft.current = false;
     reset();
     clearReply();
     replyTo.current = null;
@@ -238,6 +260,7 @@ export default function FeedbackWindow() {
 
   const resetCompose = () => {
     submission.current++;
+    syncDraft.current = false;
     draft.reset();
     setSending(false);
     setError(null);
@@ -298,8 +321,10 @@ export default function FeedbackWindow() {
       if (current !== submission.current) return;
       // 发出去的内容不再留在草稿里：从「已发送」切去别的视图也不会把它带回来
       if (result.ok) {
-        if (draft.resetSubmitted(input.clientRequestId) && viewRef.current.name === "form")
-          setView({ name: "done" });
+        if (draft.resetSubmitted(input.clientRequestId) && viewRef.current.name === "form") {
+          setView(syncDraft.current ? { name: "inbox" } : { name: "done" });
+          syncDraft.current = false;
+        }
       } else setError({ kind: "response", response: result });
     } catch (cause) {
       if (current === submission.current)

@@ -351,6 +351,12 @@ describe("同步中心", () => {
     });
     mount(app);
     await openCenter(app);
+    expect(activePage()?.querySelector<HTMLInputElement>('input[value="overwrite"]')?.checked).toBe(
+      true
+    );
+    await click(
+      activePage()?.querySelector<HTMLInputElement>('input[value="incremental"]') ?? null
+    );
     await click(findButton(syncTranslator.t("automatic.enable"), activePage()));
     await waitFor(() => Boolean(activePage()?.querySelector('[role="alert"]')));
     expect(

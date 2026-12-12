@@ -1,3 +1,9 @@
+import { replicaFeedbackMessage } from "@tau/database-replication/feedback";
+import type { ReplicaDiagnosticSummary } from "@tau/database-replication/diagnostics";
+import { getNavigator } from "../../../router";
+import { prepareSyncFeedback, hasFeedbackDraft } from "../feedback/useFeedbackDraft";
+import { APP_FEEDBACK_LIMITS } from "../../../services/appFeedback";
+import { ReplicaProgress } from "./ReplicaProgress";
 import { toast } from "../../../components/toast";
 import type {
   MainReplicaControlStatus,
@@ -46,7 +52,7 @@ export function AutomaticSyncSection(props: {
   readonly onRead: () => void;
   readonly onSyncNow?: () => Promise<unknown> | void;
   readonly onConfigure?: (patch: Partial<ReplicaSyncConfiguration>) => Promise<unknown> | void;
-  readonly onDiagnostics?: () => Promise<unknown>;
+  readonly onDiagnostics?: () => Promise<ReplicaDiagnosticSummary>;
   readonly onDescribePairing?: () => Promise<string>;
   readonly onRetire?: (actor: string) => void;
   readonly onCancelCollection?: (id: string, target?: ReplicaCollectionTarget) => void;
@@ -142,6 +148,29 @@ export function AutomaticSyncSection(props: {
     }
   };
 
+  const [pendingMessage, setPendingMessage] = useState<string>();
+  const openReport = (message: string) => {
+    prepareSyncFeedback(message);
+    getNavigator().push("settingsModule", { module: "feedback" });
+  };
+  const reportIssue = async () => {
+    if (!props.onDiagnostics) return;
+    setCopying(true);
+    try {
+      const message = replicaFeedbackMessage(
+        syncTranslator.t("automatic.feedbackIntro"),
+        await props.onDiagnostics(),
+        APP_FEEDBACK_LIMITS.message,
+        props.status?.runtime.phase
+      );
+      if (hasFeedbackDraft()) setPendingMessage(message);
+      else openReport(message);
+    } catch {
+      toast.error(syncTranslator.t("automatic.feedbackFailed"));
+    } finally {
+      setCopying(false);
+    }
+  };
   const handleCopyDiagnostics = async () => {
     if (!props.onDiagnostics) return;
     setCopying(true);
@@ -166,6 +195,44 @@ export function AutomaticSyncSection(props: {
     }
   };
 
+  const feedbackActions = props.onDiagnostics && (
+    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+      <button
+        type="button"
+        disabled={copying || props.busy}
+        className="text-tau-sm text-accent-text"
+        onClick={() => void reportIssue()}
+      >
+        {syncTranslator.t("automatic.feedback")}
+      </button>
+      <SyncHelpButton topic="errorRecovery" onOpen={setHelpTopic} />
+      <button
+        type="button"
+        disabled={copying || props.loading || props.busy}
+        onClick={() => void handleCopyDiagnostics()}
+        className="text-ink-2 text-tau-sm inline-flex items-center gap-1 font-medium disabled:opacity-50"
+      >
+        <Copy size={13} aria-hidden="true" />
+        {syncTranslator.t("automatic.diagnostics")}
+      </button>
+      <SyncHelpButton topic="diagnostics" onOpen={setHelpTopic} />
+      <MobileConfirmDialog
+        open={pendingMessage !== undefined}
+        title={syncTranslator.t("automatic.replaceDraft")}
+        onCancel={() => setPendingMessage(undefined)}
+        onConfirm={() => {
+          if (!pendingMessage) return;
+          try {
+            openReport(pendingMessage);
+          } catch {
+            toast.error(syncTranslator.t("automatic.feedbackFailed"));
+          } finally {
+            setPendingMessage(undefined);
+          }
+        }}
+      />
+    </div>
+  );
   /* ── 未启用增量同步：紧凑引导卡 ── */
   if (!registration) {
     return (
@@ -178,9 +245,14 @@ export function AutomaticSyncSection(props: {
             </p>
           </div>
           <p className="text-ink-2 text-tau-sm">{syncTranslator.t("automatic.enableHint")}</p>
+          {props.busy && <ReplicaProgress progress={{ stage: "preparing" }} />}
           {failure !== undefined && (
             <p role="alert" className="text-danger text-tau-sm">
-              {failure instanceof Error ? failure.message : String(failure)}
+              {String(failure).includes("REPLICA_BACKUP_FAILED")
+                ? syncTranslator.t("automatic.backupFailed")
+                : failure instanceof Error
+                  ? failure.message
+                  : String(failure)}
             </p>
           )}
           {pending.length > 0 && (
@@ -239,6 +311,7 @@ export function AutomaticSyncSection(props: {
               />
             )}
           </div>
+          {feedbackActions}
         </section>
         <SyncHelpSheet topic={helpTopic} onClose={() => setHelpTopic(null)} />
       </>
@@ -334,6 +407,10 @@ export function AutomaticSyncSection(props: {
           <h2 role="status" className="text-ink-1 text-tau-title-lg font-extrabold tracking-tight">
             {hero.title}
           </h2>
+          <ReplicaProgress progress={props.status?.runtime.progress} />
+          {phase === "error" && (
+            <p className="text-tau-sm text-ink-2">{syncTranslator.t("help.errorRecovery.body")}</p>
+          )}
           {hero.desc && <p className="text-ink-2 text-tau-sm mt-1 leading-relaxed">{hero.desc}</p>}
           {hero.desc && lastSyncedLine && hero.desc !== lastSyncedLine && phase !== "error" && (
             <p className="text-ink-3 text-tau-sm mt-0.5">{lastSyncedLine}</p>
@@ -379,20 +456,7 @@ export function AutomaticSyncSection(props: {
               />
             )}
           </div>
-          {props.onDiagnostics && (
-            <div className="flex items-center justify-center gap-2 pt-1">
-              <button
-                type="button"
-                disabled={copying || props.loading || props.busy}
-                onClick={() => void handleCopyDiagnostics()}
-                className="text-ink-2 text-tau-sm inline-flex items-center gap-1 font-medium disabled:opacity-50"
-              >
-                <Copy size={13} aria-hidden="true" />
-                {syncTranslator.t("automatic.diagnostics")}
-              </button>
-              <SyncHelpButton topic="diagnostics" onOpen={setHelpTopic} />
-            </div>
-          )}
+          {feedbackActions}
         </div>
 
         {pairingOpen && (

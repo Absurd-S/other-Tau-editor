@@ -64,6 +64,7 @@ export interface FeedbackCapture {
 }
 
 export interface AppFeedbackOpenOptions {
+  syncMessage?: string;
   /** 主窗口栈顶页面 key，作为环境信息里的「当前页面」 */
   page?: string | null;
   /** 先截取发起窗口，再打开反馈窗口 */

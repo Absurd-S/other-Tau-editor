@@ -151,7 +151,13 @@ export class DesktopReplicaHost {
   private readonly registrationOwners = new Map<string, object>();
   private readonly sessions = new Map<string, Session>();
   private readonly openings = new Map<string, Opening>();
-  constructor(private readonly notify: (notice: DatabaseReplicaNotice) => void) {}
+  constructor(
+    private readonly notify: (notice: DatabaseReplicaNotice) => void,
+    private readonly notifyProgress?: (
+      name: string,
+      progress: ReplicationStatus["progress"]
+    ) => void
+  ) {}
 
   register(name: string, registration: DesktopReplicaRegistration): void {
     if (this.sessions.has(key(name)) || this.openings.has(key(name)))
@@ -869,7 +875,10 @@ export class DesktopReplicaHost {
         .map(([, session]) => session.sync.foreground())
     );
   }
-  async start(name: string, options: { foreground?: boolean } = {}): Promise<void> {
+  async start(
+    name: string,
+    options: { foreground?: boolean; explicit?: boolean } = {}
+  ): Promise<void> {
     const session = this.sessions.get(key(name));
     if (session?.closing) throw new DOMException("资料库复制正在关闭", "AbortError");
     if (!session) return;
@@ -899,7 +908,13 @@ export class DesktopReplicaHost {
         if (!wanted()) return;
         await session.provider.resume();
         if (!wanted()) return;
-        await session.sync.start(options);
+        if (
+          options.explicit &&
+          session.sync.status.retryAt &&
+          session.sync.configuration.autoSyncEnabled
+        )
+          await session.sync.syncNow();
+        else await session.sync.start(options);
       });
     session.lifecycle = task;
     try {
@@ -914,6 +929,7 @@ export class DesktopReplicaHost {
   private bindRecovery(name: string, session: Session): void {
     session.stopStatus();
     session.stopStatus = session.sync.onStatus(status => {
+      this.notifyProgress?.(name, status.progress);
       if (status.phase !== "error" || !status.error?.includes("REPLICA_DEVICE_RETIRED")) return;
       if (!this.registrations.get(key(name))?.rejoin) return;
       session.needsRecovery = true;

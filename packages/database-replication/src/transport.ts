@@ -1,3 +1,9 @@
+export type { ReplicaSyncProgress } from "./progress";
+import {
+  throttleReplicaProgress,
+  type ReplicaProgressListener,
+  type ReplicaSyncProgress,
+} from "./progress";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
 import {
   canonicalJson,
@@ -131,6 +137,7 @@ export interface ReplicaDataScope {
   readonly profile: string;
 }
 export interface ReplicaMaintenanceContext {
+  readonly onProgress?: ReplicaProgressListener;
   readonly rollupUnion?: Readonly<Record<string, string>>;
   readonly generation: number;
   readonly dataRoot: string;
@@ -140,6 +147,7 @@ export interface ReplicaMaintenanceContext {
   publishAdmitted?(request: unknown): Promise<string>;
 }
 export interface ReplicaResourceSyncContext {
+  readonly onProgress?: ReplicaProgressListener;
   readonly configuration: ReplicaSyncConfiguration;
   canIdlePrefetch(): boolean;
 }
@@ -155,6 +163,7 @@ function readDataScope(input: unknown): ReplicaDataScope {
   return { schemaRevision: Number(value.schemaRevision), profile: value.profile };
 }
 export type ReplicationStatus = {
+  readonly progress?: ReplicaSyncProgress;
   readonly pendingLocal?: boolean;
   readonly retryAt?: number;
   readonly watchState?: ReplicaWatchState;
@@ -403,6 +412,10 @@ export class AutomaticReplicaSync {
   get status(): ReplicationStatus {
     return this.#status;
   }
+  private readonly progress = throttleReplicaProgress(progress => {
+    if (this.#running && this.#status.phase === "syncing")
+      this.statusChanged({ ...this.#status, progress });
+  });
   private maintenanceContext(): ReplicaMaintenanceContext {
     const generation = this.#providerGeneration;
     const lifecycle = this.#lifecycleGeneration;
@@ -415,6 +428,7 @@ export class AutomaticReplicaSync {
     };
     return {
       generation,
+      onProgress: this.progress,
       dataRoot: this.dataRoot,
       eventRoots: [this.eventsRoot],
       rollupUnion: this.#rollupUnion,
@@ -482,6 +496,7 @@ export class AutomaticReplicaSync {
   private statusChanged(status: ReplicationStatus): void {
     status = {
       ...status,
+      progress: status.phase === "syncing" ? status.progress : undefined,
       pendingLocal: this.#pendingLocal,
       retryAt: this.#retryAt,
       watchState: this.#watchState,
@@ -684,7 +699,7 @@ export class AutomaticReplicaSync {
     try {
       while (this.#running && this.#dirty) {
         this.#dirty = false;
-        this.statusChanged({ phase: "syncing" });
+        this.statusChanged({ phase: "syncing", progress: { stage: "preparing" } });
         try {
           const round = `${this.#session}-${++this.#round}`;
           this.diagnostics.setRound(round);
@@ -813,6 +828,7 @@ export class AutomaticReplicaSync {
         failed: preparation.failed.length,
       });
     this.#activePhase = "transport";
+    this.progress({ stage: "checking-remote" });
     const descriptors = await this.names(`${this.libraryRoot}schema/`);
     await this.acceptCompatibleSchemas(descriptors);
     if (!this.#schemaHistoryUploaded) {
@@ -935,7 +951,8 @@ export class AutomaticReplicaSync {
             this.provider,
             prefix,
             checkpoint,
-            this.libraryRoot
+            this.libraryRoot,
+            this.progress
           );
           await this.endpoint.confirmCheckpointPublication?.(published);
         }
@@ -948,6 +965,7 @@ export class AutomaticReplicaSync {
     }
     const eventsRoot = this.eventsRoot;
     const outgoingReady = true;
+    let scannedFrames = 0;
     let scanFrameCursor = this.#frameCursor;
     let page: ReplicaFramePage;
     do {
@@ -972,6 +990,12 @@ export class AutomaticReplicaSync {
             hashes: frames.slice(offset, offset + 512).map(item => bytesHash(item.frame)),
           }))
             archived.add(hash);
+      if (frames.length && peerRound?.canPublish !== false)
+        this.progress({
+          stage: "uploading-changes",
+          completed: scannedFrames,
+          total: scannedFrames + frames.length,
+        });
       for (let offset = 0; offset < frames.length && peerRound?.canPublish !== false; offset += 4) {
         const results = await Promise.allSettled(
           frames.slice(offset, offset + 4).map(async ({ name, frame }) => {
@@ -999,10 +1023,17 @@ export class AutomaticReplicaSync {
         );
         const failed = results.find(result => result.status === "rejected");
         if (failed?.status === "rejected") throw failed.reason;
+        this.progress({
+          stage: "uploading-changes",
+          completed: scannedFrames + offset + results.length,
+          total: scannedFrames + frames.length,
+        });
       }
+      scannedFrames += frames.length;
       scanFrameCursor = page.cursor;
       if (outgoingReady && peerRound?.canPublish !== false) this.#frameCursor = page.cursor;
     } while (page.hasMore && this.#running && peerRound?.canPublish !== false);
+    this.progress({ stage: "checking-remote" });
     let fieldsReady = outgoingReady && rollupReady;
     for (const root of this.#readEventRoots)
       if (root !== eventsRoot && !(await this.receiveNames(root, await this.names(root))))
@@ -1046,6 +1077,7 @@ export class AutomaticReplicaSync {
       fieldsReady = false;
     this.#waitingForPreparation ||= !fieldsReady;
     this.#activePhase = "plan";
+    this.progress({ stage: "applying" });
     await this.endpoint.reconcile();
     this.#backlog = await this.endpoint.backlog();
     if (this.#peers && fieldsReady)
@@ -1053,6 +1085,7 @@ export class AutomaticReplicaSync {
         peerRound?.canPublish ? peerRound.publishedSequence : undefined
       );
     if (this.#running && this.syncResources) {
+      this.progress({ stage: "syncing-resources" });
       this.#activePhase = "resource";
       const previousPending = this.#resources?.pending ?? Number.POSITIVE_INFINITY;
       const pendingLocal = (await this.endpoint.localPending?.()) ?? false;
@@ -1065,6 +1098,7 @@ export class AutomaticReplicaSync {
           get configuration() {
             return readConfiguration();
           },
+          onProgress: this.progress,
           canIdlePrefetch: () =>
             this.#running &&
             !this.#dirty &&
@@ -1307,6 +1341,8 @@ export class AutomaticReplicaSync {
       this.diagnostics.emit("transport", "skip", { count: this.#known });
       this.#known = 0;
     }
+    if (missing.length)
+      this.progress({ stage: "downloading-changes", completed: 0, total: missing.length });
     for (let offset = 0; offset < missing.length; offset += 4) {
       const batch = missing.slice(offset, offset + 4);
       const results = await Promise.allSettled(
@@ -1327,6 +1363,12 @@ export class AutomaticReplicaSync {
           return frame;
         })
       );
+      if (results.every(r => r.status === "fulfilled"))
+        this.progress({
+          stage: "downloading-changes",
+          completed: offset + batch.length,
+          total: missing.length,
+        });
       for (const [index, result] of results.entries()) {
         if (result.status === "rejected") throw result.reason;
         try {

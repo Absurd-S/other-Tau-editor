@@ -791,6 +791,13 @@ export class ReplicaResourceFiles {
     }[];
     const withinBudget = replicaResourcePageBudget();
     let examined = 0;
+    const report = () =>
+      context?.onProgress?.({
+        stage: "syncing-resources",
+        completed: examined,
+        total: rows.length,
+      });
+    report();
     for (const { id } of rows) {
       if (!withinBudget(examined)) break;
       examined++;
@@ -803,6 +810,7 @@ export class ReplicaResourceFiles {
         this.store.diagnostics?.changed("resource", "upload", { eventHash: id }, error);
         this.failures.set(id, error instanceof Error ? error.message : String(error));
       }
+      report();
     }
     const pending = Number(
       this.db

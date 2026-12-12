@@ -1,3 +1,8 @@
+import { replicaFeedbackMessage } from "@tau/database-replication/feedback";
+import type { ReplicaDiagnosticSummary } from "@tau/database-replication/diagnostics";
+import { openFeedbackWindow } from "@/commands/feedback";
+import { APP_FEEDBACK_LIMITS } from "@/types/app-feedback";
+import { ReplicaProgress } from "./ReplicaProgress";
 import type {
   MainReplicaControlStatus,
   ReplicaCollectionRequest,
@@ -79,7 +84,7 @@ export function AutomaticSyncSection({
   onRead: () => void;
   onSyncNow?: () => Promise<void> | void;
   onConfigure?: (patch: Partial<ReplicaSyncConfiguration>) => Promise<void> | void;
-  onDiagnostics?: () => Promise<unknown>;
+  onDiagnostics?: () => Promise<ReplicaDiagnosticSummary>;
   onDescribePairing?: () => Promise<string>;
   onRetire?: (actor: string) => void;
   onCollection?: (request: ReplicaCollectionRequest) => void;
@@ -193,6 +198,23 @@ export function AutomaticSyncSection({
     }
   };
 
+  const reportIssue = async () => {
+    if (!onDiagnostics) return;
+    setCopying(true);
+    try {
+      const message = replicaFeedbackMessage(
+        t("automatic.feedbackIntro"),
+        await onDiagnostics(),
+        APP_FEEDBACK_LIMITS.message,
+        status?.runtime.phase
+      );
+      await openFeedbackWindow({ syncMessage: message });
+    } catch {
+      toast.error(t("automatic.feedbackFailed"));
+    } finally {
+      setCopying(false);
+    }
+  };
   const handleCopyDiagnostics = async () => {
     if (!onDiagnostics) return;
     setCopying(true);
@@ -234,6 +256,24 @@ export function AutomaticSyncSection({
     }
   };
 
+  const feedbackActions = (
+    <>
+      <Button size="sm" disabled={copying || loading || busy} onClick={() => void reportIssue()}>
+        {t("automatic.feedback")}
+      </Button>
+      <SyncHelpPopover topic="errorRecovery" />
+      <Button
+        size="sm"
+        variant="ghost"
+        icon={Copy}
+        disabled={copying || loading || busy}
+        onClick={() => void handleCopyDiagnostics()}
+      >
+        {t("automatic.diagnostics")}
+      </Button>
+      <SyncHelpPopover topic="diagnostics" />
+    </>
+  );
   /* ── 未启用增量同步：单卡引导开启（含旧插件本机只读确认） ── */
   if (!registration) {
     return (
@@ -250,6 +290,7 @@ export function AutomaticSyncSection({
         }
       >
         <div className="space-y-4 px-1 py-1">
+          {busy && <ReplicaProgress progress={{ stage: "preparing" }} />}
           <dl className="grid grid-cols-2 gap-3">
             <div className="min-w-0">
               <dt className="text-tau-sm text-ink-3">{t("automatic.statService")}</dt>
@@ -274,7 +315,11 @@ export function AutomaticSyncSection({
 
           {failure !== undefined && (
             <p role="alert" className="text-danger text-tau-meta">
-              {failure instanceof Error ? failure.message : String(failure)}
+              {String(failure).includes("REPLICA_BACKUP_FAILED")
+                ? t("automatic.backupFailed")
+                : failure instanceof Error
+                  ? failure.message
+                  : String(failure)}
             </p>
           )}
 
@@ -331,21 +376,10 @@ export function AutomaticSyncSection({
                 {t("automatic.refresh")}
               </Button>
             )}
-            {pending.length === 0 && (
-              <span className="text-tau-sm text-ink-3">{t("automatic.enableHint")}</span>
-            )}
+            <span className="text-tau-sm text-ink-3">{t("automatic.enableHint")}</span>
             {onDiagnostics && (
-              <span className="ml-auto inline-flex items-center gap-1.5">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={Copy}
-                  disabled={copying || loading || busy}
-                  onClick={() => void handleCopyDiagnostics()}
-                >
-                  {t("automatic.diagnostics")}
-                </Button>
-                <SyncHelpPopover topic="diagnostics" />
+              <span className="ml-auto inline-flex flex-wrap items-center gap-1.5">
+                {feedbackActions}
               </span>
             )}
           </div>
@@ -420,6 +454,7 @@ export function AutomaticSyncSection({
             <p role="status" className="text-tau-body-lg text-ink-1 font-semibold">
               {statusDisplay.title}
             </p>
+            <ReplicaProgress progress={status?.runtime.progress} />
             {(statusDisplay.desc || lastSyncedText) && (
               <p className="text-tau-meta text-ink-2 mt-0.5">
                 {[
@@ -436,7 +471,11 @@ export function AutomaticSyncSection({
 
           {failure !== undefined && (
             <p role="alert" className="text-danger text-tau-meta mt-2.5">
-              {failure instanceof Error ? failure.message : String(failure)}
+              {String(failure).includes("REPLICA_BACKUP_FAILED")
+                ? t("automatic.backupFailed")
+                : failure instanceof Error
+                  ? failure.message
+                  : String(failure)}
             </p>
           )}
 
@@ -506,23 +545,17 @@ export function AutomaticSyncSection({
             >
               {t(registration.enabled ? "automatic.pause" : "automatic.resume")}
             </Button>
+            {phase === "error" && (
+              <p className="text-tau-sm text-ink-2 w-full">{t("help.errorRecovery.body")}</p>
+            )}
             {phase === "error" && registration.enabled && (
               <Button size="sm" disabled={busy || loading || !ready} onClick={() => onSet(true)}>
                 {t("action.retry")}
               </Button>
             )}
             {onDiagnostics && (
-              <span className="ml-auto inline-flex items-center gap-1.5">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={Copy}
-                  disabled={copying || loading || busy}
-                  onClick={() => void handleCopyDiagnostics()}
-                >
-                  {t("automatic.diagnostics")}
-                </Button>
-                <SyncHelpPopover topic="diagnostics" />
+              <span className="ml-auto inline-flex flex-wrap items-center gap-1.5">
+                {feedbackActions}
                 <Button
                   size="sm"
                   variant="ghost"

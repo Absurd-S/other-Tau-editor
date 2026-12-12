@@ -47,6 +47,15 @@ function loadFields(): FeedbackFields {
   return EMPTY_FIELDS;
 }
 
+export function hasFeedbackDraft() {
+  return Boolean(loadFields().message.trim());
+}
+
+export function prepareSyncFeedback(message: string) {
+  const fields: FeedbackFields = { kind: "bug", message, includeContext: true, includeLogs: true };
+  localStorage.setItem(DRAFT_KEY, JSON.stringify(fields));
+}
+
 export function useFeedbackDraft() {
   const [fields, setFields] = useState<FeedbackFields>(loadFields);
   const staged = useStagedImages();

@@ -239,7 +239,8 @@ export function SyncCenterSection(props: SyncCenterProps) {
   const [localSkipDownloads, setLocalSkipDownloads] = useState<LocalSkipDownloadItem[]>([]);
   const [restoringName, setRestoringName] = useState<string | null>(null);
   const [helpTopic, setHelpTopic] = useState<MobileSyncHelpTopic | null>(null);
-  const [selectedMode, setSelectedMode] = useState<"incremental" | "overwrite">("incremental");
+  const [selectedMode, setSelectedMode] = useState<"incremental" | "overwrite">("overwrite");
+  useEffect(() => setSelectedMode("overwrite"), [props.activeDatabase]);
   const modeName = useId();
   const pendingPlan = useRef<AbortController | null>(null);
   useEffect(() => () => pendingPlan.current?.abort(), []);

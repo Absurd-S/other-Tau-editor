@@ -54,6 +54,8 @@
     "./peers": "./src/peers.ts",
     "./slot-keys": "./src/slot-keys.ts",
     "./store": "./src/store.ts",
+    "./feedback": "./src/feedback.ts",
+    "./progress": "./src/progress.ts",
     "./transport": "./src/transport.ts",
     "./unique-keys": "./src/unique-keys.ts",
     "./driver": "./src/driver.ts",

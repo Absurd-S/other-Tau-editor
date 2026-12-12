@@ -322,27 +322,30 @@ class DatabaseModule implements Module {
   private readyDatabaseTasks: Map<string, Promise<Database.Database>> = new Map();
   private databaseWriteCallbacks: Array<(dbName: string, eventName: string) => void> = [];
   private readonly operationCounts = new OperationCountsService(() => this.databases);
-  private readonly replicaHost = new DesktopReplicaHost(notice => {
-    broadcastDatabaseChange("database:replica-committed", notice.databaseName, { ...notice });
-    const database = this.databases.get(notice.databaseName);
-    if (
-      database &&
-      notice.tables.some(table =>
-        [
-          "data_tables",
-          "data_table_views",
-          "data_table_queries",
-          "database_item",
-          "project",
-          "contents",
-          "content_documents",
-          "content_document_states",
-          ...Object.values(TABLE_CONTENT_LINK_TARGETS),
-        ].includes(table)
+  private readonly replicaHost = new DesktopReplicaHost(
+    notice => {
+      broadcastDatabaseChange("database:replica-committed", notice.databaseName, { ...notice });
+      const database = this.databases.get(notice.databaseName);
+      if (
+        database &&
+        notice.tables.some(table =>
+          [
+            "data_tables",
+            "data_table_views",
+            "data_table_queries",
+            "database_item",
+            "project",
+            "contents",
+            "content_documents",
+            "content_document_states",
+            ...Object.values(TABLE_CONTENT_LINK_TARGETS),
+          ].includes(table)
+        )
       )
-    )
-      this.notifyDatabaseWrite(notice.databaseName, DATA_TABLE_REPLICA_CHANGED_EVENT);
-  });
+        this.notifyDatabaseWrite(notice.databaseName, DATA_TABLE_REPLICA_CHANGED_EVENT);
+    },
+    (name, progress) => broadcastDatabaseChange("database:replica-progress", name, { progress })
+  );
 
   private installReplicaDerivedSubscriptions() {
     onReplicaTablesChanged(["pdfs", "resource_local_files"], async name => {

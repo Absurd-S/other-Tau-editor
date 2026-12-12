@@ -116,3 +116,13 @@ export function setFeedbackAnnotating(annotating: boolean) {
 export function submitFeedback(input: AppFeedbackSubmitInput) {
   return feedbackInvoke<AppFeedbackResult>("app-feedback:submit", input);
 }
+
+export function onSyncFeedback(listener: (message: string) => void) {
+  const pull = () =>
+    void request<string | null>("app-feedback:take-sync-message").then(message => {
+      if (message) listener(message);
+    });
+  on("app-feedback:sync-message", pull);
+  pull();
+  return () => off("app-feedback:sync-message", pull);
+}

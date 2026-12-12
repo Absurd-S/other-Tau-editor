@@ -1,3 +1,6 @@
+import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
+import { on, off } from "@/electron";
+import { ReplicaProgress } from "./ReplicaProgress";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useMemoizedFn } from "ahooks";
@@ -31,6 +34,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
   const [name, setName] = useState("");
   const [parent, setParent] = useState("");
   const [pairing, setPairing] = useState("");
+  const [progress, setProgress] = useState<ReplicaSyncProgress>();
   const [busy, setBusy] = useState(false);
   const [decodingQr, setDecodingQr] = useState(false);
   const [error, setError] = useState("");
@@ -135,7 +139,13 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
           pairing,
         }));
       if (!current.active) return;
-      const published = await continueReplicaLibraryPairing(request.request.id);
+      const receive = (value: { id: string; progress: ReplicaSyncProgress }) => {
+        if (current.active && value.id === request.request.id) setProgress(value.progress);
+      };
+      on("database:pair-progress", receive);
+      const published = await continueReplicaLibraryPairing(request.request.id).finally(() =>
+        off("database:pair-progress", receive)
+      );
       if (!current.active || !published.location) return;
       const catalog = await readLibraryCatalog();
       if (!current.active) return;
@@ -147,6 +157,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
       if (current.active) setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
       if (current.active) {
+        setProgress(undefined);
         setBusy(false);
         await read();
       }
@@ -227,6 +238,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
               </>
             )}
 
+            <ReplicaProgress progress={progress} />
             {error && (
               <p role="alert" className="text-danger text-tau-meta">
                 {error}

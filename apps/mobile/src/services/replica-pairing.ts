@@ -1,3 +1,4 @@
+import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import {
   completeReplicaLibraryPairing,
   type ReplicaLibraryPairingRequest,
@@ -12,6 +13,7 @@ import { openMobileReplicaProvider } from "../app/plugins/replica";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
 
 export async function pairMobileReplicaLibrary(input: {
+  readonly onProgress?: ReplicaProgressListener;
   readonly id: string;
   readonly context: ContentWriteContext;
   readonly registry: RendererSyncRegistry;
@@ -42,6 +44,7 @@ export async function pairMobileReplicaLibrary(input: {
     id: input.id,
     check,
     async install(request) {
+      input.onProgress?.({ stage: "reading-manifest" });
       const pairing = readReplicaPairing(request.pairing);
       const provider = new ReplicaProviderSession(signal =>
         openMobileReplicaProvider(
@@ -53,7 +56,11 @@ export async function pairMobileReplicaLibrary(input: {
       );
       let failure: unknown;
       try {
-        await installMobileReplicaLibrary({ ...options(request), checkpointProvider: provider });
+        await installMobileReplicaLibrary({
+          ...options(request),
+          checkpointProvider: provider,
+          onProgress: input.onProgress,
+        });
       } catch (error) {
         failure = error;
       }
@@ -67,7 +74,10 @@ export async function pairMobileReplicaLibrary(input: {
       }
       if (failure !== undefined) throw failure;
     },
-    publish: request => publishMobileReplicaLibrary(options(request)),
+    publish: request => {
+      input.onProgress?.({ stage: "registering" });
+      return publishMobileReplicaLibrary(options(request));
+    },
     adopt: result => input.adopt(result.database),
   });
 }

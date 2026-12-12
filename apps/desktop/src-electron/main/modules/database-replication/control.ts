@@ -1,4 +1,7 @@
-import type Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
+import { mkdir, rename, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import Database from "better-sqlite3";
 import { acquireDatabaseSyncLock, assertDatabaseSyncLockOwned } from "@tau/db-schema/sync";
 import {
   assertMainReplicaRegistration,
@@ -20,6 +23,30 @@ import {
   confirmDesktopReplicaActor,
 } from "./registration";
 import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
+
+async function backupBeforeEnrollment(database: Database.Database) {
+  const directory = join(dirname(database.name), "backup");
+  const temporary = join(directory, randomUUID() + ".tmp");
+  try {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await database.backup(temporary);
+    const snapshot = new Database(temporary, { readonly: true, fileMustExist: true });
+    try {
+      if (snapshot.pragma("quick_check", { simple: true }) !== "ok") throw new Error();
+    } finally {
+      snapshot.close();
+    }
+    await rename(temporary, join(directory, "before-incremental-sync.db"));
+  } catch {
+    throw new Error("REPLICA_BACKUP_FAILED");
+  } finally {
+    await Promise.all(
+      ["", "-wal", "-shm", "-journal"].map(suffix =>
+        rm(temporary + suffix, { force: true }).catch(() => undefined)
+      )
+    );
+  }
+}
 
 interface ControlInput {
   readonly name: string;
@@ -129,6 +156,10 @@ export async function setDesktopReplicaControl(
       return readDesktopReplicaControl(input);
     }
     if (request.enabled) {
+      if (!saved && request.providerId) {
+        await backupBeforeEnrollment(replicaDatabasePhysicalConnection(input.database));
+        check();
+      }
       if (request.localReadOnlyPlugins !== undefined) {
         if (saved) throw conflict();
         confirmPluginStorageReadOnly(
@@ -157,7 +188,7 @@ export async function setDesktopReplicaControl(
           throw new Error("REPLICA_CONNECTION_CONFLICT: 普通连接入口不能在启用时更换");
       }
       check();
-      void input.host.start(input.name).catch(input.report);
+      void input.host.start(input.name, { explicit: true }).catch(input.report);
     } else {
       if (!saved) throw conflict();
       await input.registrations.update(saved, { enabled: false });

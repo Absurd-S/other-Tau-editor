@@ -167,12 +167,13 @@ async function fixture(name: string, intercept?: (value: string) => Promise<void
   return { input, raw, values, reports, directory, freeze };
 }
 
-it("普通启用尊重完整门禁及整库文件租约，拒绝时原数据与登记均不改写", async () => {
+it("普通启用尊重安全备份及整库文件租约，拒绝时原数据与登记均不改写", async () => {
   const f = await fixture("gate");
+  writeFileSync(join(f.directory, "backup"), "blocked");
   const original = f.raw.serialize();
   const request = { enabled: true, providerId: "control.bytes" };
   await expect(setDesktopReplicaControl({ ...f.input, request })).rejects.toThrow(
-    "尚未满足增量同步条件"
+    "REPLICA_BACKUP_FAILED"
   );
   expect(f.raw.serialize().equals(original)).toBe(true);
   expect([...f.values]).toEqual([]);
@@ -259,6 +260,17 @@ it("普通启用在离线时交付原连接，暂停继续捕获，恢复沿原�
     },
   });
   await vi.waitFor(() => expect(input.host.status(input.name).phase).toBe("idle"));
+  const snapshot = new Database(join(f.directory, "backup", "before-incremental-sync.db"), {
+    readonly: true,
+    fileMustExist: true,
+  });
+  try {
+    expect(snapshot.prepare("SELECT panel_id FROM home_panel_layout").pluck().all()).toEqual([
+      "untouched",
+    ]);
+  } finally {
+    snapshot.close();
+  }
   const resumed = await input.registrations.readGeneration(input.generation);
   expect(resumed?.actor).toBe(saved.actor);
   expect(resumed?.epoch).toBe(saved.epoch);

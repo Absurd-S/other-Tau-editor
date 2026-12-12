@@ -126,6 +126,17 @@ export function mobileReplicaBackgroundDiagnostics(context: ContentWriteContext)
   assertContentWriteContext(context);
   return owner && ownsContext(owner, context) ? owner.diagnostics?.snapshot() : undefined;
 }
+const progressListeners = new Set<
+  (database: string, progress: ReplicationStatus["progress"]) => void
+>();
+export function subscribeMobileReplicaProgress(
+  listener: (database: string, progress: ReplicationStatus["progress"]) => void
+) {
+  progressListeners.add(listener);
+  return () => {
+    progressListeners.delete(listener);
+  };
+}
 export function mobileReplicaBackgroundStatus(context: ContentWriteContext): ReplicationStatus {
   assertContentWriteContext(context);
   return owner && ownsContext(owner, context)
@@ -261,7 +272,10 @@ export function startMobileReplicaBackground(
         throw error;
       }
       const unsubscribe = host.onStatus(status => {
-        if (owner === currentOwner && !lease.closed) currentOwner.status = status;
+        if (owner === currentOwner && !lease.closed) {
+          currentOwner.status = status;
+          for (const listener of progressListeners) listener(current.database, status.progress);
+        }
       });
       currentOwner.status = host.status;
       currentOwner.diagnostics = host.diagnostics;

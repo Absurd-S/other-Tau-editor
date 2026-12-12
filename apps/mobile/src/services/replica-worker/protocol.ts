@@ -1,3 +1,4 @@
+import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 import type { ReplicaBacklog } from "@tau/database-replication/backlog";
 import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
 import type { ReplicaCheckpointPublicationReceipt } from "@tau/database-replication/checkpoint-transfer";
@@ -162,6 +163,7 @@ export type WorkerNativeReply = { type: "nativeReply"; id: number } & (
   | { ok: false; error: string }
 );
 export type WorkerReplicaReply =
+  | { type: "progress"; progress: ReplicaSyncProgress }
   | ({ type: "reply"; id: number } & ({ ok: true; value: unknown } | { ok: false; error: string }))
   | { type: "native"; id: number; command: string; args: { payload: unknown } }
   | { type: "checkpoint"; id: number; name: string }

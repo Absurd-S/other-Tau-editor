@@ -135,6 +135,9 @@ it("文档加载结束但监听器未挂载时，通知的对话请求仍留待�
   await invoke("app-feedback:open", { feedbackId: "a" });
   expect(await invoke("app-feedback:take-thread")).toBe("a");
   expect(await invoke("app-feedback:take-thread")).toBeNull();
+  await invoke("app-feedback:open", { syncMessage: "redacted diagnostics" });
+  expect(await invoke("app-feedback:take-sync-message")).toBe("redacted diagnostics");
+  expect(await invoke("app-feedback:take-sync-message")).toBeNull();
 });
 
 it("回复已成功时保存失败不改报发送失败，原缓存仍是完整文件", async () => {

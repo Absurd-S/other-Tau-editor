@@ -10,8 +10,7 @@ vi.mock("../../../modules/video-note-index-queue");
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { ReplicaRegistrations } from "@tau/database-replication/registration";
-import { publishReplicaCheckpoint } from "@tau/database-replication/checkpoint-transfer";
-import { libraryObjectRoot } from "@tau/database-replication/transport";
+import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication";
 import schemaRevision from "@tau/db-schema/schema/main-version.json";
 import type { TablePolicy } from "@tau/db-schema/replication";
@@ -91,28 +90,34 @@ async function setup() {
   );
   const objects = new Map<string, Uint8Array>();
   const checkpointProvider = {
+    async list(prefix: string, after?: string) {
+      return {
+        names: [...objects.keys()]
+          .filter(name => name.startsWith(prefix) && (!after || name > after))
+          .sort(),
+      };
+    },
     async get(name: string) {
       return objects.get(name);
     },
   };
   try {
-    await publishReplicaCheckpoint(
+    const sync = new AutomaticReplicaSync(
+      store,
       {
         ...checkpointProvider,
-        async list(prefix, after) {
-          return {
-            names: [...objects.keys()]
-              .filter(name => name.startsWith(prefix) && (!after || name > after))
-              .sort(),
-          };
-        },
         async putImmutable(name, bytes) {
           objects.set(name, bytes);
         },
       },
-      `${libraryObjectRoot(identity.sourceId, "publication")}data/${schemaRevision}/${store.profile.hash}/`,
-      store.checkpointSource()
+      schemaRevision,
+      60000
     );
+    try {
+      await sync.start();
+    } finally {
+      await sync.stop();
+    }
     const records = new Map<string, string>();
     const registrations = new ReplicaRegistrations({
       async read(key) {
@@ -146,7 +151,14 @@ async function setup() {
       check: () => undefined,
       policies: () => policies,
     };
-    const prepared = await installDesktopReplicaLibrary({ ...input, checkpointProvider });
+    const downloads: import("@tau/database-replication/progress").ReplicaSyncProgress[] = [];
+    const prepared = await installDesktopReplicaLibrary({
+      ...input,
+      checkpointProvider,
+      onProgress: progress => {
+        if (progress.stage === "downloading") downloads.push(progress);
+      },
+    });
     const directory = prepared.directory,
       filename = path.join(directory, "data.db");
     await fs.mkdir(path.join(directory, "originals", "nested"), { recursive: true });
@@ -168,6 +180,7 @@ async function setup() {
     return {
       input,
       checkpointProvider,
+      downloads,
       directory,
       filename,
       records,
@@ -221,9 +234,13 @@ async function verifyPublished() {
 
 describe("独立候选的耐久发布", () => {
   it("完整门禁先于冻结，正式发布保留固定身份、实际增量及主库外原字节", async () => {
+    const last = fixture.downloads.at(-1);
+    expect(last?.bytesTotal).toBeGreaterThan(0);
+    expect(last?.bytesCompleted).toBe(last?.bytesTotal);
+    expect(last?.completed).toBe(last?.total);
     await expect(
       publishDesktopReplicaLibrary({ ...fixture.input, policies: undefined })
-    ).rejects.toThrow("尚未满足增量同步条件");
+    ).rejects.toThrow("REPLICA_PROFILE_PATH_INVALID");
     await expect(fs.lstat(path.join(fixture.directory, "publication.json"))).rejects.toMatchObject({
       code: "ENOENT",
     });

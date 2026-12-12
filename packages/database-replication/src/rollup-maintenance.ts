@@ -304,7 +304,8 @@ export class ReplicaRollupMaintenance {
             rollup = await publishReplicaRollup(
               this.provider,
               await prepareReplicaRollupSource(snapshot.store, this.schemaRevision),
-              candidate => this.verify(snapshot.store, candidate)
+              candidate => this.verify(snapshot.store, candidate),
+              context.onProgress
             );
           if (!rollup) return;
           context.check();

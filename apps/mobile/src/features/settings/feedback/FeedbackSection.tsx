@@ -89,7 +89,7 @@ export function FeedbackSection() {
       const result = await submitFeedback(input);
       if (result.ok) {
         toast.success(feedbackTranslator.t("done.title"));
-        draft.resetSubmitted(input.clientRequestId, input.imageIds);
+        if (draft.resetSubmitted(input.clientRequestId, input.imageIds)) setTab("mine");
       } else {
         setError({ kind: "response", response: result });
       }

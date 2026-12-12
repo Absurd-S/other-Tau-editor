@@ -506,6 +506,13 @@ export class MobileReplicaResources {
       : [];
     const withinBudget = replicaResourcePageBudget();
     let examined = 0;
+    const report = () =>
+      context?.onProgress?.({
+        stage: "syncing-resources",
+        completed: examined,
+        total: rows.length,
+      });
+    report();
     for (const row of rows) {
       if (!withinBudget(examined)) break;
       const id = resourceReferenceId(`tau-resource:${row.id}`);
@@ -522,6 +529,7 @@ export class MobileReplicaResources {
         this.diagnostics.changed("resource", "upload", { eventHash: id }, error);
         this.failures.set(id, error instanceof Error ? error.message : String(error));
       }
+      report();
     }
     const outstanding = examined ? await this.uploadCandidates(fact, inventory) : candidates;
     const pending = outstanding.size;

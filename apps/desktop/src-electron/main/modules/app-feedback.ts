@@ -71,6 +71,7 @@ const STARTUP_POLL_DELAY_MS = 15_000;
 const NOTICE_EXCERPT = 60;
 
 const pendingCaptures: FeedbackCapture[] = [];
+let pendingSyncMessage: string | null = null;
 /** 要打开的对话：窗口还在加载时先放着，挂载后由渲染端取走 */
 let pendingThread: string | null = null;
 let sourcePage: string | null = null;
@@ -122,6 +123,10 @@ async function openFeedback(source: BrowserWindow | null, options: AppFeedbackOp
   if (options.capture && source && !source.isDestroyed())
     pendingCaptures.push(await capture(source));
   const win = showFeedbackWindow(source);
+  if (typeof options.syncMessage === "string" && options.syncMessage) {
+    pendingSyncMessage = options.syncMessage;
+    win.webContents.send("app-feedback:sync-message");
+  }
   if (options.feedbackId) pendingThread = options.feedbackId;
   // 事件只提醒取走暂存内容；监听尚未挂载时由挂载后的首次读取补上。
   if (pendingThread) win.webContents.send("app-feedback:open-thread");
@@ -406,6 +411,11 @@ const init = async () => {
     feedbackResult(() => openFeedback(senderWindow(event), options))
   );
   ipcMain.handle("app-feedback:take-pending", () => pendingCaptures.splice(0));
+  ipcMain.handle("app-feedback:take-sync-message", () => {
+    const message = pendingSyncMessage;
+    pendingSyncMessage = null;
+    return message;
+  });
   ipcMain.handle("app-feedback:take-thread", () => {
     const id = pendingThread;
     pendingThread = null;

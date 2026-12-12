@@ -1,3 +1,4 @@
+import { type ReplicaProgressListener } from "./progress";
 import {
   canonicalJson,
   readObject,
@@ -213,13 +214,18 @@ export function readListedReplicaRollup(
   provider: ReplicaJoinObjectProvider,
   scope: RollupScope,
   name: string,
-  compatible: readonly number[] = []
+  compatible: readonly number[] = [],
+  onProgress?: ReplicaProgressListener
 ) {
   for (const protocolEpoch of replicaJoinRollupEpochs(scope.protocolEpoch, compatible)) {
     const track = { ...scope, protocolEpoch },
       prefix = `${replicaRollupObjectRoot(track)}manifests/`;
     if (name.startsWith(prefix) && /^[a-f0-9]{64}\.json$/.test(name.slice(prefix.length)))
-      return readReplicaRollup(provider, { ...track, id: name.slice(prefix.length, -5) });
+      return readReplicaRollup(
+        provider,
+        { ...track, id: name.slice(prefix.length, -5) },
+        onProgress
+      );
   }
   throw new Error("REPLICA_ROLLUP_INVALID");
 }
@@ -232,8 +238,10 @@ export async function readReplicaJoinSource(
   schemaRevision: number,
   protocolEpoch = 1,
   verifySchema?: () => Promise<void>,
-  compatibleReadEpochs: readonly number[] = []
+  compatibleReadEpochs: readonly number[] = [],
+  onProgress?: ReplicaProgressListener
 ): Promise<ReplicaBootstrapJoinSource> {
+  onProgress?.({ stage: "reading-manifest" });
   if (!Number.isSafeInteger(protocolEpoch) || protocolEpoch < 1)
     throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
   if (protocolEpoch !== undefined && protocolEpoch >= 1)
@@ -253,7 +261,8 @@ export async function readReplicaJoinSource(
     current,
     schemaRevision,
     protocolEpoch ?? 1,
-    compatibleReadEpochs
+    compatibleReadEpochs,
+    onProgress
   );
   const scope = { source: origin.sourceId, epoch: origin.epoch, protocolEpoch };
   const names = await finishScan(scanReadableRollupNames(provider, scope, compatibleReadEpochs));
@@ -265,6 +274,7 @@ export async function readReplicaJoinSource(
     original: baseline.header,
     profiles: baseline.profileHistory?.map(step => step.profile.hash),
     joining: true,
+    onProgress,
   });
   if (selected)
     return { rollup: selected, schemaRevision, profileHistory: baseline.profileHistory };
@@ -284,6 +294,7 @@ export async function* scanReplicaRollups(
     profiles?: readonly string[];
     compatibleReadEpochs?: readonly number[];
     joining?: boolean;
+    onProgress?: ReplicaProgressListener;
     onFork?(covered: Readonly<Record<string, string>>, manifests: readonly string[]): void;
   }
 ): AsyncGenerator<void, VerifiedReplicaRollup | undefined> {
@@ -293,7 +304,13 @@ export async function* scanReplicaRollups(
   const witnesses = new Map<string, string>();
   for (const name of names) {
     yield;
-    const rollup = await readListedReplicaRollup(provider, scope, name, scope.compatibleReadEpochs);
+    const rollup = await readListedReplicaRollup(
+      provider,
+      scope,
+      name,
+      scope.compatibleReadEpochs,
+      scope.onProgress
+    );
     const manifest = rollup.manifest;
     if (canonicalJson(manifest.original) !== canonicalJson(scope.original))
       throw new Error("REPLICA_ROLLUP_INVALID: 滚动原基线与配对不符");

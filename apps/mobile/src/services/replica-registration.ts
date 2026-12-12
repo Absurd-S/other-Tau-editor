@@ -1,3 +1,4 @@
+import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { isSafeResource } from "@tau/collaboration";
 import { isResourceAppearanceLiteral, mediaSourceLocation } from "@tau/collaboration/replication";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
@@ -62,6 +63,7 @@ export type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservat
   readonly capture?: CapturedSourceConfiguration;
 };
 interface ObservationInput {
+  readonly backupBeforeCreate?: boolean;
   readonly localReadOnlyPlugins?: readonly string[];
   readonly schemaTables?: readonly string[];
   readonly context: ContentWriteContext;
@@ -99,6 +101,7 @@ export async function observeMobileReplicaRegistration(
       payload: {
         database: input.context.database,
         generation: input.context.generation,
+        ...(input.backupBeforeCreate ? { backupBeforeCreate: true } : {}),
         ...(command === "replica_registration_prepare" && input.localReadOnlyPlugins !== undefined
           ? { localReadOnlyPlugins: input.localReadOnlyPlugins }
           : {}),
@@ -221,7 +224,10 @@ export async function requestMobileReplicaRegistration(
     input.check();
     assertContentWriteContext(input.context);
   };
-  const observed = await observeMobileReplicaRegistration(input);
+  const observed = await observeMobileReplicaRegistration({
+    ...input,
+    backupBeforeCreate: input.enrollment.initialization === "create",
+  });
   const policies = (input.policies ?? requireMainReplicationPolicies)(observed.catalog);
   const requestPdf = async <T>(
     command:
@@ -701,6 +707,7 @@ export async function prepareMobileReplicaLibrary(input: {
 
 export async function installMobileReplicaLibrary(
   input: Parameters<typeof prepareMobileReplicaLibrary>[0] & {
+    readonly onProgress?: ReplicaProgressListener;
     readonly checkpointProvider: Pick<ReplicaObjectProvider, "get"> &
       Partial<Pick<ReplicaObjectProvider, "list">>;
     readonly signal?: AbortSignal;
@@ -824,7 +831,8 @@ export async function installMobileReplicaLibrary(
           return value;
         },
       },
-      input.signal
+      input.signal,
+      input.onProgress
     );
     await current();
     if (
@@ -834,6 +842,7 @@ export async function installMobileReplicaLibrary(
       })
     )
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选基线未就绪，禁止发布");
+    input.onProgress?.({ stage: "registering" });
     registration = await registrations.update(await current(), { phase: "active" });
     check();
     result = { ok: true, value: { ...prepared, registration } };

@@ -1,3 +1,4 @@
+import { subscribeMobileReplicaProgress } from "../../../services/replica-background";
 import { readMobileReplicaDiagnostics } from "../../../services/replica-diagnostics";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useMemoizedFn } from "ahooks";
@@ -38,6 +39,21 @@ export function useAutomaticSync(database: string | null) {
   const key = JSON.stringify([database, replacement.version]);
   const owner = useRef<Owner | undefined>(undefined);
   const [snapshot, setSnapshot] = useState<{ key: string; status: MainReplicaControlStatus }>();
+  useEffect(
+    () =>
+      subscribeMobileReplicaProgress((name, progress) => {
+        if (name === database)
+          setSnapshot(previous =>
+            previous?.key === key
+              ? {
+                  key,
+                  status: { ...previous.status, runtime: { ...previous.status.runtime, progress } },
+                }
+              : previous
+          );
+      }),
+    [database, key]
+  );
   const [scheduleSnapshot, setScheduleSnapshot] = useState<{
     key: string;
     config: ReplicaSyncConfiguration;

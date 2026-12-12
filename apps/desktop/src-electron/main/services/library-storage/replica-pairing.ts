@@ -1,3 +1,4 @@
+import { throttleReplicaProgress } from "@tau/database-replication/progress";
 import { app, BrowserWindow, type WebContents } from "electron";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { describeMainReplicaSchemaHistory } from "@tau/database-replication/main/profile-material";
@@ -95,6 +96,10 @@ export async function continueDesktopReplicaPairing(event: PairingEvent, id: str
     registrations: desktopReplicaRegistrations,
     check,
   });
+  const onProgress = throttleReplicaProgress(progress => {
+    if (!sender.isDestroyed()) sender.send("database:pair-progress", { id, progress });
+  });
+  onProgress({ stage: "reading-manifest" });
   const result = await publishReplicaLibraryPairing({
     pairings: desktopReplicaPairings,
     id,
@@ -132,7 +137,11 @@ export async function continueDesktopReplicaPairing(event: PairingEvent, id: str
       });
       let failure: unknown;
       try {
-        await installDesktopReplicaLibrary({ ...options(request), checkpointProvider: provider });
+        await installDesktopReplicaLibrary({
+          ...options(request),
+          checkpointProvider: provider,
+          onProgress,
+        });
       } catch (error) {
         failure = error;
       }
@@ -147,6 +156,7 @@ export async function continueDesktopReplicaPairing(event: PairingEvent, id: str
       if (failure !== undefined) throw failure;
     },
     async publish(request) {
+      onProgress({ stage: "registering" });
       if (!request.parent) throw new Error("REPLICA_PAIRING_TARGET_INVALID: 原配对目标位置缺失");
       return publishDesktopReplicaLibrary({
         ...options(request),

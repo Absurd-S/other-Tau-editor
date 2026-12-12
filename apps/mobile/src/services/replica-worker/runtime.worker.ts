@@ -1,3 +1,4 @@
+import { throttleReplicaProgress } from "@tau/database-replication/progress";
 import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
 import type { ReplicaBootstrapObservation } from "@tau/database-replication/bootstrap";
 import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
@@ -174,6 +175,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
             changes: {
               create: changes.create,
               commit: async input => {
+                if (input.join) post({ type: "progress", progress: { stage: "installing" } });
                 if (input.join && (capturedOptions.storeOptions.protocolEpoch ?? 1) >= 1)
                   await verifyJoin();
                 return commitMobileBootstrapChanges(scope, input, transport);
@@ -224,7 +226,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
                       options.schemaRevision,
                       capturedOptions.storeOptions.protocolEpoch,
                       verifyJoin,
-                      capturedOptions.storeOptions.compatibleReadEpochs
+                      capturedOptions.storeOptions.compatibleReadEpochs,
+                      throttleReplicaProgress(progress => post({ type: "progress", progress }))
                     ),
                 }
               : {}),

@@ -1,3 +1,4 @@
+import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { readCaptureRegistration } from "@tau/database-replication/capture-registration";
 import { replicaCheckpointPrefix } from "@tau/database-replication/checkpoint-transfer";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
@@ -64,7 +65,8 @@ async function createWorkerClient(
     source: scope.configuration.sourceId,
     epoch: scope.configuration.epoch,
     actor: scope.configuration.actor,
-  })
+  }),
+  onProgress?: ReplicaProgressListener
 ) {
   check();
   if (signal?.aborted) throw new Error("REPLICA_CLOSED: 规划工作线程已取消");
@@ -149,6 +151,10 @@ async function createWorkerClient(
   worker.onmessageerror = () => terminate(new Error("REPLICA_WORKER_FAILED: 规划回执无法解码"));
   worker.onmessage = ({ data }: MessageEvent<WorkerReplicaReply>) => {
     if (closed) return;
+    if (data.type === "progress") {
+      onProgress?.(data.progress);
+      return;
+    }
     if (data.type === "diagnostic") {
       diagnostics.forward(data.event);
       return;
@@ -771,7 +777,8 @@ export async function bootstrapMobileReplicaWorker(
   check: () => void,
   transport: ReplicaInvoke,
   checkpointProvider: ReplicaJoinObjectProvider,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onProgress?: ReplicaProgressListener
 ): Promise<void> {
   const client = await createWorkerClient(
     "bootstrap",
@@ -780,7 +787,9 @@ export async function bootstrapMobileReplicaWorker(
     check,
     transport,
     signal,
-    checkpointProvider
+    checkpointProvider,
+    undefined,
+    onProgress
   );
   try {
     if (client.options.bootstrap !== "join")
