@@ -143,6 +143,33 @@ it("旧本机会话历史仅凭可核验的原始基线接纳，归档原件不�
   }
 });
 
+it("桌面归档的旧会话基线须与正文、原件摘要和元数据一致才能回放后续编辑", async () => {
+  // 桌面归档保留 local 会话身份，版本键记录主库正文 ID 或本机缓存的复合 ID。
+  const f = await sample(`local:${"a".repeat(64)}`);
+  const revision = digest(f.state);
+  const replay = (source: string, hash = revision, metadata = '{"kind":"baseline"}') => {
+    const candidate = structuredClone(f.candidate);
+    const [base, edit] = candidate.chain;
+    if (!base || !edit) throw new Error("fixture chain missing");
+    base.version_key = `observed-base:${JSON.stringify([source, hash, metadata])}`;
+    base.id = JSON.stringify([base.document_id, base.version_key]);
+    edit.previous_id = base.id;
+    return calculateHistoryResourceCandidate(candidate, () => undefined);
+  };
+  const cache = '["library","doc"]';
+  for (const source of ["doc", cache]) {
+    const result = await replay(source);
+    expect(result.value.stateHash).toBe(digest(f.after));
+    expect(result.value.resources).toEqual([f.stable]);
+  }
+  await expect(replay('["library","other"]')).rejects.toThrow("回放无效");
+  await expect(replay('["","doc"]')).rejects.toThrow("回放无效");
+  await expect(replay(cache, digest(f.after))).rejects.toThrow("回放无效");
+  await expect(replay(cache, revision, '{"kind":"baseline","sequence":7}')).rejects.toThrow(
+    "回放无效"
+  );
+});
+
 it("浏览器历史回放包含删除节点的资源，旧路径仅记录摘要并保持归档原字节", async () => {
   const f = await sample(),
     before = JSON.stringify(f.candidate),

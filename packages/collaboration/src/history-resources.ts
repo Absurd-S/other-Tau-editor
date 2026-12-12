@@ -119,6 +119,26 @@ export function historyResourceChain(
   return chain.reverse();
 }
 
+function matchesLocalBaseline(part: HistoryResourceVersion): boolean {
+  if (part.checkpoint !== 1 || !part.state || JSON.parse(part.metadata).kind !== "baseline")
+    return false;
+  const revision = bytesToHex(sha256(part.state));
+  if (part.version_key === `base:${revision}`) return true;
+
+  // 主库归档以正文 ID 为来源，桌面缓存则以 [资料库来源, 正文 ID] 为来源。
+  const prefix = "observed-base:";
+  if (!part.version_key.startsWith(prefix)) return false;
+  const key: unknown = JSON.parse(part.version_key.slice(prefix.length));
+  if (!Array.isArray(key) || typeof key[0] !== "string") return false;
+  const source = key[0];
+  if (source !== part.document_id) {
+    const cache: unknown = JSON.parse(source);
+    if (!Array.isArray(cache) || typeof cache[0] !== "string" || !cache[0]) return false;
+    if (source !== canonicalJson([cache[0], part.document_id])) return false;
+  }
+  return part.version_key === prefix + canonicalJson([source, revision, part.metadata]);
+}
+
 export function replayHistoryResourceChain(
   target: HistoryResourceVersion,
   chain: readonly HistoryResourceVersion[]
@@ -131,14 +151,10 @@ export function replayHistoryResourceChain(
       if (doc.store.pendingStructs || doc.store.pendingDs) throw new Error("历史准入缺少先行结构");
       const current = readDocumentIdentity(doc);
       if (!identity) {
-        // 早期本机归档以原始基线摘要绑定，载荷内的会话身份保持原样。
-        const legacy =
-          /^local:[a-f0-9]{64}$/.test(current.documentId) &&
-          part.checkpoint === 1 &&
-          JSON.parse(part.metadata).kind === "baseline" &&
-          part.state &&
-          part.version_key === `base:${bytesToHex(sha256(part.state))}`;
-        if (current.documentId !== target.document_id && !legacy)
+        if (
+          current.documentId !== target.document_id &&
+          (!/^local:[a-f0-9]{64}$/.test(current.documentId) || !matchesLocalBaseline(part))
+        )
           throw new Error("历史准入的正文身份不匹配");
         identity = current;
       } else if (
