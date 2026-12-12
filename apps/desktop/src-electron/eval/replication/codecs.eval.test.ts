@@ -33,6 +33,104 @@ import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { projectSessionLog, prepareSessionLog } from "@tau/database-replication/main/session-log";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { parseSessionFile } from "@tau/ai/session";
+
+it("会话原件并行读取且乱序到达时仍按父子依赖重建，缺片不生成半份文件", async () => {
+  // 大型旧库的会话恢复曾逐片等待公网往返，首次接收长时间停在后台重建。
+  const payloads = new Map<string, Uint8Array>();
+  const archive = (text: string) => {
+    const bytes = encodeUtf8(text);
+    const reference = `tau-resource:${createHash("sha256").update(bytes).digest("hex")}`;
+    payloads.set(reference, bytes);
+    return reference;
+  };
+  const header = {
+    type: "session",
+    version: 3,
+    id: "parallel",
+    timestamp: "2026-12-12T00:00:00Z",
+    cwd: "",
+  };
+  const log: ReturnType<typeof sessionLogRecord> = {};
+  const add = (
+    kind: "header" | "entry" | "original",
+    nativeId: string,
+    parent: string | null,
+    text: string
+  ) => {
+    const record = sessionLogRecord({
+      session: "parallel",
+      kind,
+      nativeId,
+      parent,
+      links: {},
+      blob: archive(text),
+      assets: {},
+      unverifiedAssets: [],
+    });
+    Object.assign(log, record);
+    return Object.keys(record)[0];
+  };
+  const lines = [JSON.stringify(header)];
+  add("header", "parallel", null, lines[0]);
+  let parent: string | null = null;
+  const expected = Array.from({ length: 8 }, (_, index) => ({
+    type: "message",
+    message: { role: "user", content: `message-${index}` },
+  }));
+  for (const [index, entry] of expected.entries()) {
+    const line = JSON.stringify({
+      ...entry,
+      id: `native-${index}`,
+      parentId: index ? `native-${index - 1}` : null,
+      timestamp: "2026-12-12T00:00:00Z",
+    });
+    lines.push(line);
+    parent = add("entry", `native-${index}`, parent, line);
+  }
+  add("original", "parallel", null, lines.join("\n") + "\n");
+  const waiting: Array<() => void> = [];
+  let released = false;
+  const receiving = projectSessionLog("parallel", log, undefined, "", {
+    check: () => undefined,
+    read: async reference => {
+      if (!released) await new Promise<void>(resolve => waiting.push(resolve));
+      return payloads.get(reference);
+    },
+  });
+  const overlapping = waiting.length;
+  released = true;
+  for (const release of waiting.reverse()) release();
+  const bytes = await receiving;
+  expect(overlapping).toBeGreaterThan(1);
+  if (!bytes) throw new Error("会话文件未重建");
+  const document = parseSessionFile(decodeUtf8(bytes));
+  const messages = document.entries.filter(entry => entry.type === "message");
+  expect(document.diagnostics).toEqual([]);
+  expect(messages).toMatchObject(expected);
+  expect(messages.map(entry => entry.parentId)).toEqual([
+    null,
+    ...messages.slice(0, -1).map(entry => entry.id),
+  ]);
+  const missing = Object.values(log).find(record => record.kind === "entry")?.blob;
+  expect(
+    await projectSessionLog("parallel", log, undefined, "", {
+      check: () => undefined,
+      read: async reference => (reference === missing ? undefined : payloads.get(reference)),
+    })
+  ).toBeUndefined();
+  const unavailableHeader = Object.values(log).find(record => record.kind === "header")?.blob;
+  expect(
+    await projectSessionLog("parallel", log, undefined, "", {
+      check: () => undefined,
+      read: async reference => {
+        if (reference === unavailableHeader) return undefined;
+        if (reference === missing) throw new Error("后继原件暂时不可读");
+        return payloads.get(reference);
+      },
+    })
+  ).toBeUndefined();
+});
 
 const stores: ReplicaStore[] = [];
 it.each(["native", "wasm"] as const)(

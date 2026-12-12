@@ -295,16 +295,27 @@ export async function projectSessionLog(
   if (branches) access.onBranches?.(branches);
   const raw = new Map<string, Uint8Array>();
   const nativeEntries = new Map<string, string[]>();
-  for (const [id, record] of Object.entries(log)) {
-    if (record.kind === "original") continue;
+  const records = Object.entries(log).filter(([, record]) => record.kind !== "original");
+  // 原件相互独立，限定并发避免每条记录都等待一次公网往返。
+  for (let offset = 0; offset < records.length; offset += 4) {
     access.check();
-    const bytes = await access.read(record.blob);
-    if (!bytes) return undefined;
-    raw.set(id, bytes);
-    if (record.kind === "entry") {
-      const entries = nativeEntries.get(record.nativeId) ?? [];
-      entries.push(id);
-      nativeEntries.set(record.nativeId, entries);
+    const reads = await Promise.allSettled(
+      records.slice(offset, offset + 4).map(async ([id, record]) => {
+        access.check();
+        return { id, record, bytes: await access.read(record.blob) };
+      })
+    );
+    access.check();
+    for (const result of reads) {
+      if (result.status === "rejected") throw result.reason;
+      const { id, record, bytes } = result.value;
+      if (!bytes) return undefined;
+      raw.set(id, bytes);
+      if (record.kind === "entry") {
+        const entries = nativeEntries.get(record.nativeId) ?? [];
+        entries.push(id);
+        nativeEntries.set(record.nativeId, entries);
+      }
     }
   }
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

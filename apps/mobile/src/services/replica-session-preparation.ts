@@ -225,43 +225,52 @@ function sessionResourceReader(access: Access, id: string, log: Record<string, S
   const consumed = new Set<string>();
   const ready = new Map<string, unknown>();
   let nextReference = 0;
+  let allocating = Promise.resolve();
   return async (reference: string) => {
-    access.check();
-    if (!ready.has(reference) && ready.size) {
-      consumed.add(reference);
-      return readSessionResource(access, reference);
-    }
-    if (!ready.has(reference)) {
-      const requested = [reference];
-      while (requested.length < 16 && nextReference < references.length) {
-        const value = references[nextReference++];
-        if (value !== reference && !consumed.has(value)) requested.push(value);
+    // 批次共用游标和缓存；串行分配材料，原件字节仍可并行读取。
+    const allocation = allocating.then(async () => {
+      access.check();
+      if (!ready.has(reference) && ready.size) {
+        consumed.add(reference);
+        return undefined;
       }
-      const reply = await access.request<unknown>({ action: "resources", references: requested });
-      if (
-        !Array.isArray(reply) ||
-        reply.length > requested.length ||
-        new TextEncoder().encode(JSON.stringify(reply)).length > 64 * 1024
-      )
-        throw new Error("会话材料批次回复超过预算，原件保留");
-      const expected = new Set(requested);
-      const values: unknown[] = reply;
-      for (const value of values) {
-        const item = readObject(value);
+      if (!ready.has(reference)) {
+        const requested = [reference];
+        while (requested.length < 16 && nextReference < references.length) {
+          const value = references[nextReference++];
+          if (value !== reference && !consumed.has(value)) requested.push(value);
+        }
+        const reply = await access.request<unknown>({ action: "resources", references: requested });
         if (
-          typeof item.reference !== "string" ||
-          !expected.has(item.reference) ||
-          ready.has(item.reference) ||
-          !("material" in item)
+          !Array.isArray(reply) ||
+          reply.length > requested.length ||
+          new TextEncoder().encode(JSON.stringify(reply)).length > 64 * 1024
         )
-          throw new Error("会话材料批次回复归属无效，原件保留");
-        ready.set(item.reference, item.material);
+          throw new Error("会话材料批次回复超过预算，原件保留");
+        const expected = new Set(requested);
+        const values: unknown[] = reply;
+        for (const value of values) {
+          const item = readObject(value);
+          if (
+            typeof item.reference !== "string" ||
+            !expected.has(item.reference) ||
+            ready.has(item.reference) ||
+            !("material" in item)
+          )
+            throw new Error("会话材料批次回复归属无效，原件保留");
+          ready.set(item.reference, item.material);
+        }
       }
-    }
-    consumed.add(reference);
-    const supplied = ready.has(reference) ? { value: ready.get(reference) } : undefined;
-    ready.delete(reference);
-    return readSessionResource(access, reference, supplied);
+      consumed.add(reference);
+      const supplied = ready.has(reference) ? { value: ready.get(reference) } : undefined;
+      ready.delete(reference);
+      return supplied;
+    });
+    allocating = allocation.then(
+      () => undefined,
+      () => undefined
+    );
+    return readSessionResource(access, reference, await allocation);
   };
 }
 
