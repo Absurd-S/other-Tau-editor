@@ -540,12 +540,24 @@ export function EbookReader({
     applyRendererLayout(view.renderer, typography, css);
   }, [typography, isDark]);
 
+  const layoutRef = useRef(applyThemeAndLayout);
+  layoutRef.current = applyThemeAndLayout;
+
+  const pinFrame = useRef<number | null>(null);
+  const scheduleMarginPins = useCallback(() => {
+    if (pinFrame.current !== null) return;
+    pinFrame.current = window.requestAnimationFrame(() => {
+      pinFrame.current = null;
+      refreshMarginPins();
+    });
+  }, [refreshMarginPins]);
+
   const syncAnnotationsToView = useCallback(() => {
     const view = viewRef.current;
     if (!view) return;
     syncEbookAnnotationOverlays(view, annotationsRef.current);
-    refreshMarginPins();
-  }, [refreshMarginPins]);
+    scheduleMarginPins();
+  }, [scheduleMarginPins]);
 
   const createAnnotationNow = useCallback(
     async (
@@ -629,7 +641,7 @@ export function EbookReader({
       };
       setLocation(nextLoc);
       onProgressChange(nextLoc);
-      window.requestAnimationFrame(() => refreshMarginPins());
+      scheduleMarginPins();
     };
 
     const handleDrawAnnotation = (event: Event) => {
@@ -871,13 +883,6 @@ export function EbookReader({
           }
         });
       }
-
-      // 应用排版样式与当前章节标注
-      const hostPalette = readHostPaperPalette(isDark);
-      const palette = resolveEbookPalette(typographyRef.current.pageTheme, hostPalette);
-      const css = buildEbookContentCss(typographyRef.current, palette);
-      applyRendererLayout(view.renderer, typographyRef.current, css);
-      syncAnnotationsToView();
     };
 
     view.addEventListener("relocate", handleRelocate);
@@ -890,6 +895,14 @@ export function EbookReader({
 
     void (async () => {
       try {
+        let started = performance.now();
+        const recordStage = (stage: string) => {
+          const now = performance.now();
+          const durationMs = Math.round(now - started);
+          if (durationMs >= 200)
+            console.warn("[ebooks] 阅读器加载耗时", { format: book.format, stage, durationMs });
+          started = now;
+        };
         if (book.format === "txt") {
           const options = normalizeTxtParseOptions(book.parseOptions?.txt);
           const decoded = decodeTxtBytes(bytes, options.encoding);
@@ -900,6 +913,7 @@ export function EbookReader({
             listeners.signal
           );
           if (cancelled) return;
+          recordStage("txt-split");
           await view.open(createTxtBookFromSplit(split, book.fileName));
         } else if (book.format === "mobi" || book.format === "azw3") {
           if (isMobiDrmProtected(bytes)) {
@@ -920,20 +934,19 @@ export function EbookReader({
           view.remove();
           return;
         }
+        recordStage("open");
+        // 分页器会将样式应用到后续章节，首次定位也应使用最终排版。
+        layoutRef.current();
         setToc(view.book?.toc ?? []);
         const startLoc =
           openedBookRef.current === book.id ? book.lastCfi : initialCfi || book.lastCfi;
         await initializeEbookLocation(view, startLoc, book.progress);
+        recordStage("initial-location");
         if (cancelled) {
           view.close();
           view.remove();
           return;
         }
-        const hostPalette = readHostPaperPalette(isDark);
-        const palette = resolveEbookPalette(typographyRef.current.pageTheme, hostPalette);
-        const css = buildEbookContentCss(typographyRef.current, palette);
-        applyRendererLayout(view.renderer, typographyRef.current, css);
-        syncAnnotationsToView();
         openedBookRef.current = book.id;
         setViewReady(true);
       } catch (error) {
@@ -961,6 +974,8 @@ export function EbookReader({
       cancelled = true;
       listeners.abort();
       if (readerLifetimeRef.current === listeners) readerLifetimeRef.current = null;
+      if (pinFrame.current !== null) window.cancelAnimationFrame(pinFrame.current);
+      pinFrame.current = null;
       for (const timer of timeouts) window.clearTimeout(timer);
       ++findSeqRef.current;
       if (hoverFootnoteTimerRef.current !== null)
@@ -987,9 +1002,8 @@ export function EbookReader({
 
   // 排版设置或应用明暗主题切换时即时生效，不重载整书
   useEffect(() => {
-    if (!viewReady) return;
     applyThemeAndLayout();
-  }, [viewReady, applyThemeAndLayout]);
+  }, [applyThemeAndLayout]);
 
   // 标注列表变更后同步绘制到当前页
   useEffect(() => {

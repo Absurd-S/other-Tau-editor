@@ -232,7 +232,8 @@ const setStylesImportant = (el, styles) => {
 };
 
 class View {
-  #observer = new ResizeObserver(() => this.expand());
+  #expandFrame = null;
+  #observer = new ResizeObserver(() => this.scheduleExpand());
   #element = document.createElement("div");
   #iframe = document.createElement("iframe");
   #contentRange = document.createRange();
@@ -285,12 +286,14 @@ class View {
         this.#cancelLoad = null;
         resolve(false);
       };
+      const loadStarted = performance.now();
       const onLoad = () => {
         this.#cancelLoad = null;
         if (this.#destroyed) return cancel();
         try {
           const doc = this.document;
           if (!doc?.body) throw new Error("EPUB 章节缺少正文");
+          const loaded = performance.now();
           afterLoad?.(doc);
           if (this.#destroyed) return cancel();
 
@@ -311,11 +314,15 @@ class View {
           this.#iframe.style.display = "block";
           this.render(layout);
           this.#observer.observe(doc.body);
+          const loadMs = Math.round(loaded - loadStarted);
+          const layoutMs = Math.round(performance.now() - loaded);
+          if (loadMs >= 200 || layoutMs >= 200)
+            console.warn("[ebooks] 章节加载耗时", { loadMs, layoutMs });
 
           // the resize observer above doesn't work in Firefox
           // (see https://bugzilla.mozilla.org/show_bug.cgi?id=1832939)
           // until the bug is fixed we can at least account for font load
-          doc.fonts?.ready?.then(() => { if (!this.#destroyed) this.expand(); });
+          doc.fonts?.ready?.then(() => this.scheduleExpand());
 
           resolve(true);
         } catch (error) {
@@ -451,8 +458,17 @@ class View {
     }
     return 1.0;
   }
+  scheduleExpand() {
+    if (this.#destroyed || this.#expandFrame !== null) return;
+    this.#expandFrame = requestAnimationFrame(() => {
+      this.#expandFrame = null;
+      this.expand();
+    });
+  }
   expand() {
     if (this.#destroyed || !this.document) return;
+    if (this.#expandFrame !== null) cancelAnimationFrame(this.#expandFrame);
+    this.#expandFrame = null;
     const { documentElement } = this.document;
     if (this.#column) {
       const side = this.#vertical ? "height" : "width";
@@ -519,6 +535,7 @@ class View {
   }
   destroy() {
     this.#destroyed = true;
+    if (this.#expandFrame !== null) cancelAnimationFrame(this.#expandFrame);
     this.#cancelLoad?.();
     this.#observer.disconnect();
     this.#element.remove();
@@ -539,7 +556,23 @@ export class Paginator extends HTMLElement {
     "max-column-count",
   ];
   #root = this.attachShadow({ mode: "open" });
-  #observer = new ResizeObserver(() => this.render());
+  #layoutWidth;
+  #layoutHeight;
+  #resizeTimer;
+  #observer = new ResizeObserver(([entry]) => {
+    clearTimeout(this.#resizeTimer);
+    if (this.#destroyed || !this.#view || !entry) return;
+    const { width, height } = entry.contentRect;
+    if (!width || !height || (width === this.#layoutWidth && height === this.#layoutHeight)) return;
+    // Window animations deliver intermediate sizes that would each repaginate the chapter.
+    this.#resizeTimer = setTimeout(() => {
+      if (this.#destroyed || !this.#view) return;
+      const started = performance.now();
+      this.render();
+      const durationMs = Math.round(performance.now() - started);
+      if (durationMs >= 200) console.warn("[ebooks] 窗口重排耗时", { durationMs });
+    }, 80);
+  });
   #top;
   #background;
   #container;
@@ -767,7 +800,8 @@ export class Paginator extends HTMLElement {
     };
     this.#mediaQuery.addEventListener("change", this.#mediaQueryListener);
   }
-  attributeChangedCallback(name, _, value) {
+  attributeChangedCallback(name, previous, value) {
+    if (previous === value) return;
     switch (name) {
       case "flow":
         this.render();
@@ -861,6 +895,9 @@ export class Paginator extends HTMLElement {
     this.#top.classList.toggle("vertical", vertical);
 
     const { width, height } = this.#container.getBoundingClientRect();
+    clearTimeout(this.#resizeTimer);
+    this.#layoutWidth = width;
+    this.#layoutHeight = height;
     const size = vertical ? height : width;
 
     const style = getComputedStyle(this.#top);
@@ -971,7 +1008,6 @@ export class Paginator extends HTMLElement {
         background: this.#view.docBackground,
       }),
     );
-    this.#scrollToAnchor(this.#anchor);
   }
   get scrolled() {
     return this.getAttribute("flow") === "scrolled";
@@ -1494,7 +1530,8 @@ export class Paginator extends HTMLElement {
     });
 
     // needed because the resize observer doesn't work in Firefox
-    this.#view?.document?.fonts?.ready?.then(() => this.#view?.expand());
+    const view = this.#view;
+    view?.document?.fonts?.ready?.then(() => view.scheduleExpand());
   }
   focusView() {
     this.#view.document.defaultView.focus();
@@ -1502,6 +1539,7 @@ export class Paginator extends HTMLElement {
   destroy() {
     this.#destroyed = true;
     ++this.#navigation;
+    clearTimeout(this.#resizeTimer);
     this.#observer.disconnect();
     this.#view?.destroy();
     this.#view = null;
