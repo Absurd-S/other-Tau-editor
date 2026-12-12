@@ -1,10 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/header-dark.webp" />
-  <source media="(prefers-color-scheme: light)" srcset=".github/assets/header-light.webp" />
-  <img src=".github/assets/header-light.webp" width="760" alt="Tau — 让想法，长成体系。本地优先的个人知识工作台" />
-</picture>
+<img src=".github/assets/header.webp" width="760" alt="Tau — 让想法，长成体系。本地优先的个人知识工作台" />
 
 <br />
 

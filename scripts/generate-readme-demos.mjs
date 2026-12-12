@@ -905,48 +905,18 @@ async function saveShowcase(
   console.log(`✓ ${outName}  ${(stat.size / 1024).toFixed(1)} KB`);
 }
 
-/** 0a. README 顶部透明底品牌头图（亮色 + 暗色双版本，配合 <picture> 适配 GitHub 亮暗模式） */
+/** 0a. README 顶部透明底品牌头图（无框单图，经 WCAG 对比度校准，亮暗双底色与本地预览器均清晰可读） */
 async function captureHeaderBanners(browser, _url, tmpDir) {
   const iconBuf = await fs.readFile(path.join(WEBSITE_DIR, "public", "tau-icon.png"));
   const iconDataUri = `data:image/png;base64,${iconBuf.toString("base64")}`;
 
-  const palettes = [
-    {
-      name: "header-light",
-      ink1: "#1f1a15",
-      ink2: "#5f5549",
-      ink3: "#8f8375",
-      line: "rgba(31, 26, 21, 0.14)",
-      pillBg: "rgba(184, 92, 56, 0.08)",
-      pillBorder: "rgba(184, 92, 56, 0.22)",
-      pillText: "#a24a28",
-      grad: "linear-gradient(115deg, #a84925 0%, #c46838 50%, #c79046 100%)",
-      rule: "linear-gradient(90deg, transparent 0%, rgba(196,104,56,0.45) 50%, transparent 100%)",
-      iconShadow: "0 10px 26px -8px rgba(31, 26, 21, 0.22), 0 0 0 1px rgba(31, 26, 21, 0.07)",
-    },
-    {
-      name: "header-dark",
-      ink1: "#f3eee4",
-      ink2: "#b8aea2",
-      ink3: "#8f8579",
-      line: "rgba(243, 238, 228, 0.16)",
-      pillBg: "rgba(224, 134, 90, 0.12)",
-      pillBorder: "rgba(224, 134, 90, 0.28)",
-      pillText: "#e6a07a",
-      grad: "linear-gradient(115deg, #e07b4f 0%, #e49c5d 52%, #ecc078 100%)",
-      rule: "linear-gradient(90deg, transparent 0%, rgba(228,156,93,0.5) 50%, transparent 100%)",
-      iconShadow: "0 10px 28px -6px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.12)",
-    },
-  ];
-
-  for (const p of palettes) {
-    const context = await browser.newContext({
-      viewport: { width: 880, height: 248 },
-      deviceScaleFactor: 2,
-    });
-    const page = await context.newPage();
-    try {
-      await page.setContent(`<!doctype html>
+  const context = await browser.newContext({
+    viewport: { width: 880, height: 248 },
+    deviceScaleFactor: 2,
+  });
+  const page = await context.newPage();
+  try {
+    await page.setContent(`<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
@@ -978,7 +948,7 @@ async function captureHeaderBanners(browser, _url, tmpDir) {
     width: 48px;
     height: 48px;
     border-radius: 13px;
-    box-shadow: ${p.iconShadow};
+    box-shadow: 0 8px 22px -8px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(130, 106, 85, 0.22);
     display: block;
   }
   .wordmark {
@@ -986,22 +956,22 @@ async function captureHeaderBanners(browser, _url, tmpDir) {
     font-size: 34px;
     font-weight: 700;
     letter-spacing: -0.02em;
-    color: ${p.ink1};
+    color: #826a55;
     line-height: 1;
   }
   .sep {
     width: 1px;
     height: 18px;
-    background: ${p.line};
+    background: rgba(135, 114, 94, 0.35);
     margin: 0 2px;
   }
   .tag {
     font-size: 13px;
     font-weight: 500;
     letter-spacing: 0.16em;
-    color: ${p.pillText};
-    background: ${p.pillBg};
-    border: 1px solid ${p.pillBorder};
+    color: #c2582e;
+    background: rgba(194, 88, 46, 0.1);
+    border: 1px solid rgba(194, 88, 46, 0.28);
     padding: 4px 11px 4px 13px;
     border-radius: 999px;
     line-height: 1.2;
@@ -1013,10 +983,10 @@ async function captureHeaderBanners(browser, _url, tmpDir) {
     font-weight: 700;
     letter-spacing: 0.02em;
     line-height: 1.18;
-    color: ${p.ink1};
+    color: #826a55;
   }
   .slogan .accent {
-    background: ${p.grad};
+    background: linear-gradient(115deg, #c2582e 0%, #d2763b 55%, #dc9b45 100%);
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
@@ -1025,23 +995,23 @@ async function captureHeaderBanners(browser, _url, tmpDir) {
     width: 140px;
     height: 1.5px;
     margin: 16px auto 14px;
-    background: ${p.rule};
+    background: linear-gradient(90deg, transparent 0%, rgba(194, 88, 46, 0.48) 50%, transparent 100%);
     border-radius: 1px;
   }
   .desc {
     font-size: 15px;
     font-weight: 400;
-    color: ${p.ink2};
+    color: #87725e;
     letter-spacing: 0.02em;
     line-height: 1.6;
   }
   .desc b {
-    font-weight: 500;
-    color: ${p.ink1};
+    font-weight: 600;
+    color: #c2582e;
   }
   .desc span {
     margin: 0 7px;
-    color: ${p.ink3};
+    color: rgba(135, 114, 94, 0.65);
   }
 </style>
 </head>
@@ -1059,16 +1029,15 @@ async function captureHeaderBanners(browser, _url, tmpDir) {
   </div>
 </body>
 </html>`);
-      await page.evaluate(() => document.fonts.ready);
-      await saveShowcase(page, tmpDir, p.name, {
-        filename: `${p.name}.webp`,
-        targetWidth: 1520,
-        quality: 94,
-        transparent: true,
-      });
-    } finally {
-      await context.close();
-    }
+    await page.evaluate(() => document.fonts.ready);
+    await saveShowcase(page, tmpDir, "header", {
+      filename: "header.webp",
+      targetWidth: 1520,
+      quality: 94,
+      transparent: true,
+    });
+  } finally {
+    await context.close();
   }
 }
 
