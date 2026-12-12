@@ -34,18 +34,22 @@ pub struct LocalCachePreparationPage {
 }
 
 #[tauri::command]
-pub fn collab_local_cache_preparation_page(
+pub async fn collab_local_cache_preparation_page(
     app: AppHandle,
     payload: LocalCachePreparationPayload,
 ) -> Result<LocalCachePreparationPage, String> {
-    let source = database::content_preparation_scope(
-        &app,
-        &payload.expected_database_name,
-        &payload.expected_generation,
-    )?;
-    // 主库作用域检查先释放连接，再进入缓存锁，避免两个持久存储互相等待。
-    let _lock = CACHE_WRITE_LOCK.lock().map_err(|_| "缓存保存锁不可用")?;
-    read_page(&session_store(&app)?, &payload, &source)
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = database::content_preparation_scope(
+            &app,
+            &payload.expected_database_name,
+            &payload.expected_generation,
+        )?;
+        // 主库作用域检查先释放连接，再进入缓存锁，避免两个持久存储互相等待。
+        let _lock = CACHE_WRITE_LOCK.lock().map_err(|_| "缓存保存锁不可用")?;
+        read_page(&session_store(&app)?, &payload, &source)
+    })
+    .await
+    .map_err(|_| "CONTENT_PREPARATION_FAILED: 本机缓存准备分页读取中断".to_owned())?
 }
 
 pub(super) fn read_page(
@@ -216,27 +220,31 @@ pub(super) fn recovery_page(
     resolve_recovery_page(main, payload, &source, rows, has_more)
 }
 #[tauri::command]
-pub fn collab_local_recovery_preparation_page(
+pub async fn collab_local_recovery_preparation_page(
     app: AppHandle,
     payload: LocalCachePreparationPayload,
 ) -> Result<LocalCachePreparationPage, String> {
-    let source = database::content_preparation_scope(
-        &app,
-        &payload.expected_database_name,
-        &payload.expected_generation,
-    )?;
-    let (rows, has_more) = {
-        let _lock = CACHE_WRITE_LOCK.lock().map_err(|_| "缓存保存锁不可用")?;
-        recovery_candidates(&session_store(&app)?, &source, &payload)?
-    };
-    let mut main = database::open_active_database(&app)?;
-    if main.database_name() != payload.expected_database_name {
-        return Err("DATABASE_REPLACED: 原件发现资料库已切换".into());
-    }
-    let tx = main.transaction().map_err(|e| e.to_string())?;
-    let page = resolve_recovery_page(&tx, &payload, &source, rows, has_more)?;
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(page)
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = database::content_preparation_scope(
+            &app,
+            &payload.expected_database_name,
+            &payload.expected_generation,
+        )?;
+        let (rows, has_more) = {
+            let _lock = CACHE_WRITE_LOCK.lock().map_err(|_| "缓存保存锁不可用")?;
+            recovery_candidates(&session_store(&app)?, &source, &payload)?
+        };
+        let mut main = database::open_active_database(&app)?;
+        if main.database_name() != payload.expected_database_name {
+            return Err("DATABASE_REPLACED: 原件发现资料库已切换".into());
+        }
+        let tx = main.transaction().map_err(|e| e.to_string())?;
+        let page = resolve_recovery_page(&tx, &payload, &source, rows, has_more)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(page)
+    })
+    .await
+    .map_err(|_| "CONTENT_PREPARATION_FAILED: 本机缓存准备分页读取中断".to_owned())?
 }
 
 #[tauri::command]
