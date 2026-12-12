@@ -4,16 +4,9 @@ import { pomoText, usePomodoroI18n } from "../i18n";
  * 两者都经主进程广播到播放页；音量拖动时本地即时跟手，松手才落到主进程，避免拖动过程连发请求。
  */
 
-import {
-  useEffect,
-  useState,
-  type ComponentProps,
-  type CSSProperties,
-  type ReactElement,
-  type ReactNode,
-} from "react";
+import { useEffect, useState, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { Bell, Music, Volume2 } from "lucide-react";
-import { Popover, cn, toast } from "@tau/ui";
+import { Popover, Slider, cn, toast } from "@tau/ui";
 import { BACKGROUND_SOUND_OPTIONS } from "@/constants/backgroundSounds";
 import type { PomodoroCueSound } from "@/types/pomodoro";
 import { pomodoroActions, usePomodoroTimer } from "../timerStore";
@@ -141,32 +134,25 @@ function VolumeSlider({
   const [draft, setDraft] = useState(value);
   useEffect(() => setDraft(value), [value]);
   return (
-    <label
-      className={cn(
-        "text-ink-2 text-tau-sm mt-3 flex items-center gap-2.5",
-        disabled && "pointer-events-none opacity-45"
-      )}
-    >
-      <Volume2 className="size-[15px] shrink-0" strokeWidth={1.75} aria-hidden />
-      <input
-        type="range"
+    <div className="text-ink-2 text-tau-sm mt-3 flex items-center gap-2.5">
+      <Volume2
+        className={cn("size-[15px] shrink-0", disabled && "opacity-55")}
+        strokeWidth={1.75}
+        aria-hidden
+      />
+      <Slider
+        size="sm"
         min={0}
         max={100}
         value={draft}
+        disabled={disabled}
         aria-label={label}
-        onChange={e => setDraft(Number(e.target.value))}
-        onPointerUp={() => onCommit(draft)}
-        onKeyUp={() => onCommit(draft)}
-        style={{ "--v": `${draft}%` } as CSSProperties}
-        className={cn(
-          "h-1 flex-1 cursor-pointer appearance-none rounded-full",
-          "bg-[linear-gradient(to_right,var(--tau-accent)_0_var(--v),var(--tau-bg-track)_var(--v)_100%)]",
-          // 圆钮：accent 实心 + 一圈 surface 描边——明暗主题下都与弹层底色拉开（surface 实心在深色下会隐没）
-          "[&::-webkit-slider-thumb]:bg-accent [&::-webkit-slider-thumb]:size-3.5 [&::-webkit-slider-thumb]:appearance-none",
-          "[&::-webkit-slider-thumb]:shadow-lift [&::-webkit-slider-thumb]:ring-surface [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:ring-2"
-        )}
+        aria-valuetext={`${draft}%`}
+        onValueChange={setDraft}
+        onValueCommit={onCommit}
+        className="flex-1"
       />
-      <span className="w-9 text-right tabular-nums">{draft}%</span>
-    </label>
+      <span className={cn("w-9 text-right tabular-nums", disabled && "opacity-55")}>{draft}%</span>
+    </div>
   );
 }

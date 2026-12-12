@@ -99,7 +99,7 @@ export function DesktopReviewHeatmap({ stats }: { stats: FlashcardReviewDayStats
         ))}
       </div>
       {selected && (
-        <div className="bg-page text-ink-2 mt-2 rounded-[8px] px-2.5 py-1.5 text-[11.5px] tabular-nums">
+        <div className="border-line-1 bg-surface text-ink-2 mt-2 rounded-[8px] border px-2.5 py-1.5 text-[11.5px] tabular-nums">
           {flashcardsTranslator.t("heatmap.dayDetail", {
             date: monthDay(selected.dayStart, flashcardsDisplayContext().locale),
             count: selected.count,

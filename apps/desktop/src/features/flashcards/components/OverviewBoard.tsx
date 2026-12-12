@@ -255,7 +255,7 @@ export function OverviewBoard({
                           e.stopPropagation();
                           toggleCollapse(deck.id);
                         }}
-                        className="text-ink-3 hover:text-ink-1 hover:bg-page -ml-1 grid size-5 shrink-0 place-items-center rounded-[5px] transition-colors"
+                        className="text-ink-3 hover:text-ink-1 hover:bg-hover -ml-1 grid size-5 shrink-0 place-items-center rounded-[5px] transition-colors"
                       >
                         {isCollapsed ? (
                           <ChevronRight size={13} strokeWidth={2} />
@@ -271,14 +271,14 @@ export function OverviewBoard({
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-[13.5px] font-medium">{deck.name}</span>
                         {hasChildren && (
-                          <span className="bg-page text-ink-3 shrink-0 rounded-[5px] px-1.5 py-px text-[10.5px] tabular-nums">
+                          <span className="border-line-1 bg-surface text-ink-3 shrink-0 rounded-[5px] border px-1.5 py-px text-[10.5px] tabular-nums">
                             {flashcardsTranslator.t("deck.subDeckCount", {
                               count: childIds.length,
                             })}
                           </span>
                         )}
                         {override?.desiredRetention != null && (
-                          <span className="bg-page text-ink-3 shrink-0 rounded-[5px] px-1.5 py-px font-mono text-[10.5px]">
+                          <span className="border-line-1 bg-surface text-ink-3 shrink-0 rounded-[5px] border px-1.5 py-px font-mono text-[10.5px]">
                             R {override.desiredRetention.toFixed(2)}
                           </span>
                         )}

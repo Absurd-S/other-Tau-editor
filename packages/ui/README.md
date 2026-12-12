@@ -25,7 +25,7 @@ Dialog 内自动提供局部 Portal 容器，挂载点位于当前遮罩内、�
 
 提供 Button、IconButton、Panel、Loading、Toast、Tooltip、Select、Menu、Dialog、ConfirmDialog、Popover 与 YearHeatmap。
 
-值输入与展示包括 Input/Textarea/NumberInput、FormField、Checkbox/RadioGroup/Switch、Tabs、Tag/ColorSwatch、InlineEdit、Rating、ProgressBar、CalendarPanel/TimeField/DatePicker/DateRangePicker 与 ImagePreview。Select 支持多选；选项 CRUD 由上层字段编辑器负责。
+值输入与展示包括 Input/Textarea/NumberInput、FormField、Checkbox/RadioGroup/Switch/Slider、Tabs、Tag/ColorSwatch、InlineEdit、Rating、ProgressBar、CalendarPanel/TimeField/DatePicker/DateRangePicker 与 ImagePreview。Select 支持多选；选项 CRUD 由上层字段编辑器负责。
 
 日期面板提供单日、范围、清空和分钟精度时刻选择，可独立放进其他容器。布局密度和业务浮层返回由宿主选择；包不导入 Page 或移动 router。
 

@@ -39,7 +39,7 @@ import {
   Search,
   Type,
 } from "lucide-react";
-import { Button, IconButton, Menu, Popover, cn } from "@tau/ui";
+import { Button, IconButton, Menu, Popover, Slider, cn } from "@tau/ui";
 import type { EHighlightColor, EbookRelatedItems } from "@/types";
 import { COLOR_SPECS, PICKABLE_COLORS } from "@/features/pdfs/reader/annotationModel";
 import { pdfText, usePdfI18n } from "@/features/pdfs/i18n";
@@ -286,17 +286,17 @@ export function EbookHud(props: EbookHudProps) {
                 </span>
               </div>
               <div className="relative flex flex-col gap-1">
-                <input
-                  type="range"
+                <Slider
+                  size="sm"
                   min={0}
                   max={1000}
                   value={Math.round(Math.max(0, Math.min(1, props.progress)) * 1000)}
-                  onChange={e => props.onSeekFraction(Number(e.target.value) / 1000)}
+                  onValueChange={val => props.onSeekFraction(val / 1000)}
                   aria-label={ebookText("reader.progressTitle")}
-                  className="w-full cursor-pointer accent-[var(--tau-accent)]"
+                  aria-valuetext={`${pct}%`}
                 />
                 {props.sectionCount > 1 && (
-                  <div aria-hidden className="pointer-events-none relative mx-[6px] h-1.5">
+                  <div aria-hidden className="pointer-events-none relative mx-[7px] h-1.5">
                     {Array.from({ length: Math.min(props.sectionCount, 40) }, (_, i) => {
                       const totalTicks = Math.min(props.sectionCount, 40);
                       const leftPct = totalTicks > 1 ? (i / (totalTicks - 1)) * 100 : 0;
@@ -467,16 +467,16 @@ export function EbookHud(props: EbookHudProps) {
               <div className="flex items-center justify-between gap-2">
                 <span className="text-tau-micro text-ink-3">{ebookText("reader.lineHeight")}</span>
                 <div className="flex items-center gap-2">
-                  <input
-                    type="range"
+                  <Slider
+                    size="sm"
                     min={130}
                     max={220}
                     step={5}
                     value={Math.round(typography.lineHeight * 100)}
-                    onChange={e =>
-                      props.onPatchTypography({ lineHeight: Number(e.target.value) / 100 })
-                    }
-                    className="w-[130px] accent-[var(--tau-accent)]"
+                    onValueChange={val => props.onPatchTypography({ lineHeight: val / 100 })}
+                    aria-label={ebookText("reader.lineHeight")}
+                    aria-valuetext={typography.lineHeight.toFixed(2)}
+                    className="w-[130px]"
                   />
                   <span className="text-tau-micro text-ink-2 w-8 text-right tabular-nums">
                     {typography.lineHeight.toFixed(2)}
