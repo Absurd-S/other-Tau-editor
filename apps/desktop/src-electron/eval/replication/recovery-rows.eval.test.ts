@@ -303,7 +303,8 @@ it.each(["node", "wasm"] as const)(
   "%s未声明的本机行与强弱引用者保留原位，迁移后按新事实一起接入且禁止退回本机",
   async kind => {
     const runtime = kind === "wasm" ? await WasmReplicaRuntime.create() : undefined;
-    const source = `CREATE TABLE private_values(id INTEGER PRIMARY KEY AUTOINCREMENT,entity_key TEXT NOT NULL UNIQUE,raw TEXT,storage_contract TEXT); CREATE TABLE private_links(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER NOT NULL REFERENCES private_values(id),label TEXT); CREATE TABLE private_optional_links(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER,label TEXT);`;
+    const source = `CREATE TABLE private_values(id INTEGER PRIMARY KEY AUTOINCREMENT,entity_key TEXT NOT NULL UNIQUE,raw TEXT,storage_contract TEXT); CREATE TABLE private_links(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER NOT NULL REFERENCES private_values(id),label TEXT); CREATE TABLE private_optional_links(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER,label TEXT);
+    CREATE TABLE private_cycle(id INTEGER PRIMARY KEY AUTOINCREMENT,next_id INTEGER REFERENCES private_cycle(id),owner_id INTEGER REFERENCES private_values(id));`;
     const { jsonValueReplicaCodec } = await import("@tau/collaboration/replication");
     const codecs = {
       "declared-value@1": {
@@ -337,7 +338,8 @@ it.each(["node", "wasm"] as const)(
       initialize(db) {
         db.exec(
           source +
-            `INSERT INTO private_values VALUES(1,'original-key',' {"legacy":"readable"} ',NULL); INSERT INTO private_links VALUES(1,1,'unchanged child'); INSERT INTO private_optional_links VALUES(1,1,'unchanged weak relation');`
+            `INSERT INTO private_values VALUES(1,'original-key',' {"legacy":"readable"} ',NULL); INSERT INTO private_links VALUES(1,1,'unchanged child'); INSERT INTO private_optional_links VALUES(1,1,'unchanged weak relation');
+            INSERT INTO private_cycle VALUES(1,2,1),(2,1,NULL);`
         );
       },
     });
@@ -355,6 +357,8 @@ it.each(["node", "wasm"] as const)(
       .get();
     expect(pc.logicalRows().some(row => row.ref.table.startsWith("private_"))).toBe(false);
     expect(target.driver.db.prepare("SELECT * FROM private_values").all()).toEqual([]);
+    // 从第二行回到第一行时，第一行还有一条尚未检查的本机引用。
+    expect(target.driver.db.prepare("SELECT * FROM private_cycle").all()).toEqual([]);
     target.write(db => db.exec("INSERT INTO folders(title) VALUES('remote write')"));
     await exchange(target, pc, true);
     expect(
@@ -374,6 +378,14 @@ it.each(["node", "wasm"] as const)(
       .prepare("SELECT c.label,p.raw FROM private_links c JOIN private_values p ON p.id=c.owner_id")
       .get();
     expect(joined).toEqual({ label: "unchanged child", raw: ' {"legacy":"readable"} ' });
+    expect(
+      target.driver.db
+        .prepare(
+          "SELECT p.entity_key FROM private_cycle a JOIN private_cycle b ON a.next_id=b.id AND b.next_id=a.id JOIN private_values p ON a.owner_id=p.id"
+        )
+        .pluck()
+        .all()
+    ).toEqual(["original-key"]);
     expect(
       target.driver.db
         .prepare(

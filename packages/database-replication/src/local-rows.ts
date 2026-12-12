@@ -42,7 +42,7 @@ export interface LocalRowsOptions extends ReplicaLocalScope {
 export class LocalRows {
   readonly tables = new Set<string>();
   readonly #snapshotReferences = new Map<string, ScopeReference[]>();
-  #cycle = 0;
+  #blockedDepth = Infinity;
   readonly #local = new Set<string>();
   readonly #localTables = new Set<string>();
   readonly #directTables = new Set<string>();
@@ -549,7 +549,11 @@ export class LocalRows {
       });
     });
   }
-  private exclusivelyLocal(table: ReplicationTable, row: SqlRow, path: Set<string>): boolean {
+  private exclusivelyLocal(
+    table: ReplicationTable,
+    row: SqlRow,
+    path: Map<string, number>
+  ): boolean {
     let local = false;
     for (const owner of this.profile.tables)
       for (const field of owner.fields) {
@@ -593,7 +597,7 @@ export class LocalRows {
   isLocal(
     table: ReplicationTable,
     row: SqlRow,
-    visiting = new Set<string>(),
+    visiting = new Map<string, number>(),
     global = false
   ): boolean {
     if (!this.tables.has(table.name) || (global && !this.#directTables.has(table.name)))
@@ -604,22 +608,35 @@ export class LocalRows {
     );
     if (this.#local.has(key)) return true;
     if (this.#global.has(key)) return false;
-    if (visiting.has(key)) {
-      this.#cycle++;
+    const depth = visiting.get(key);
+    if (depth !== undefined) {
+      this.#blockedDepth = Math.min(this.#blockedDepth, depth);
       return false;
     }
-    const cycle = this.#cycle;
-    const result = this.resolveLocal(table, row, key, new Set(visiting).add(key), global);
-    // 由递归环截断的否定结论依赖入口路径，不能成为其他拥有者的依据。
-    if (!result && this.options.bootstrap && cycle === this.#cycle && this.#global.size < 65536)
-      this.#global.add(key);
-    return result;
+    const parent = this.#blockedDepth;
+    this.#blockedDepth = Infinity;
+    visiting.set(key, visiting.size);
+    try {
+      const result = this.resolveLocal(table, row, key, visiting, global);
+      // 只有指向更早祖先的回边仍依赖入口。闭合环本身不能证明存在本机原件。
+      if (
+        !result &&
+        this.options.bootstrap &&
+        this.#blockedDepth >= visiting.size - 1 &&
+        this.#global.size < 65536
+      )
+        this.#global.add(key);
+      return result;
+    } finally {
+      visiting.delete(key);
+      this.#blockedDepth = Math.min(parent, this.#blockedDepth);
+    }
   }
   private resolveLocal(
     table: ReplicationTable,
     row: SqlRow,
     key: string,
-    path: Set<string>,
+    path: Map<string, number>,
     global: boolean
   ): boolean {
     const values = Object.fromEntries(
