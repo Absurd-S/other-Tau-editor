@@ -6,6 +6,7 @@ data class PomodoroLiveSnapshot(
   val sessionId: Long,
   val owner: String,
   val presetName: String,
+  val boundTitle: String? = null,
   val status: String,
   val mode: String,
   val phase: String,
@@ -17,6 +18,7 @@ data class PomodoroLiveSnapshot(
   val targetAt: Long?,
   val syncedAt: Long,
 ) {
+  val displayTitle: String get() = boundTitle?.takeIf { it.isNotBlank() } ?: presetName
   val isRunning: Boolean get() = status == "running"
   val isPaused: Boolean get() = status == "paused"
   val isWaiting: Boolean get() = status == "waiting"
@@ -41,6 +43,7 @@ data class PomodoroLiveSnapshot(
     .put("mode", mode)
     .put("phase", phase)
     .apply {
+      if (!boundTitle.isNullOrBlank()) put("boundTitle", boundTitle)
       if (waitingNext != null) put("waitingNext", waitingNext)
       if (round != null) put("round", round)
       if (rounds != null) put("rounds", rounds)
@@ -55,6 +58,7 @@ data class PomodoroLiveSnapshot(
       sessionId = json.optLong("sessionId", 0L),
       owner = json.optString("owner", "pomodoro:0"),
       presetName = json.optString("presetName", ""),
+      boundTitle = json.optString("boundTitle", "").ifBlank { null },
       status = json.optString("status", "running"),
       mode = json.optString("mode", "countdown"),
       phase = json.optString("phase", "focus"),
@@ -249,11 +253,10 @@ data class PomodoroLiveUi(
       snapshot.isPaused -> pausedLabel
       snapshot.phase == "long-break" -> longBreakLabel
       snapshot.phase == "break" -> breakLabel
-      else -> snapshot.presetName.ifBlank { focusLabel }
+      else -> focusLabel
     }
     return when {
       roundSuffix != null && !snapshot.isWaiting -> "$base · $roundSuffix"
-      snapshot.isPaused && snapshot.presetName.isNotBlank() && roundSuffix == null -> "$base · ${snapshot.presetName}"
       else -> base
     }
   }

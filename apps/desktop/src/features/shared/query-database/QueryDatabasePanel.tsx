@@ -14,6 +14,7 @@ import { ChevronUp, MoreHorizontal, Plus } from "lucide-react";
 import Database, {
   defineDatabaseExtension,
   RowDetailCloseContext,
+  TABLE_CELL_SLOT_CLASS,
   type DatabaseProps,
   type DatabaseRef,
   type CellPlugin,
@@ -83,7 +84,10 @@ const entityPlugin: CellPlugin<unknown> = {
       <button
         type="button"
         title={t("entity.open")}
-        className="text-ink-1 decoration-line-1 w-full truncate px-2 text-left underline-offset-[3px] hover:underline"
+        className={cn(
+          TABLE_CELL_SLOT_CLASS,
+          "text-ink-1 decoration-line-1 overflow-hidden px-2 text-left underline-offset-[3px] hover:underline"
+        )}
         onClick={event => {
           event.stopPropagation();
           void (async () => {
@@ -92,7 +96,7 @@ const entityPlugin: CellPlugin<unknown> = {
           })().catch(error => toast.error(queryUiErrorText(error)));
         }}
       >
-        {String(value.title ?? value.id)}
+        <span className="truncate">{String(value.title ?? value.id)}</span>
       </button>
     );
   },

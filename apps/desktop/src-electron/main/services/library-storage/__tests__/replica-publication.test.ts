@@ -259,6 +259,16 @@ describe("独立候选的耐久发布", () => {
     ).rejects.toThrow("PUBLICATION_CHANGED");
   });
 
+  it("磁盘不支持硬链接时仍能发布并重开同一份资料和未确认增量", async () => {
+    vi.spyOn(fs, "link").mockRejectedValue(
+      Object.assign(new Error("unsupported"), { code: "ENOTSUP" })
+    );
+    const published = await publishDesktopReplicaLibrary(fixture.input);
+    const reopened = await publishDesktopReplicaLibrary(fixture.input);
+    expect(reopened.location.id).toBe(published.location.id);
+    await verifyPublished();
+  });
+
   it("原候选已移除仍沿已发布库恢复，期间的新输入和未确认队列不回退", async () => {
     const first = await publishDesktopReplicaLibrary(fixture.input);
     await writeLocal(fixture.targetFile, fixture.input, [

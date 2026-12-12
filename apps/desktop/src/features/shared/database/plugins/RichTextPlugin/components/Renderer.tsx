@@ -1,10 +1,16 @@
 import React, { memo, useState, useRef, useEffect } from "react";
-import { Button, ConfirmDialog, toast } from "@tau/ui";
+import { Button, cn, ConfirmDialog, toast } from "@tau/ui";
 import { FileText, Folder, Plus, StickyNote, X } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { useMemoizedFn } from "ahooks";
 import { v4 as uuid } from "uuid";
-import { ColumnDef } from "@tau/database";
+import {
+  ColumnDef,
+  TABLE_CELL_CHIP_LIST_CLASS,
+  TABLE_CELL_CHIP_VIEWPORT_CLASS,
+  TABLE_CELL_FLOATING_ACTION_CLASS,
+  TABLE_CELL_FULL_CLASS,
+} from "@tau/database";
 import { RichTextPluginValue, RichTextItem } from "../types";
 import { ContentEditDialog } from "@/components/ContentEditDialog";
 import { createPendingContent } from "@/commands/content";
@@ -50,7 +56,7 @@ const RichTextRenderer: React.FC<RichTextRendererProps> = memo(
     }, []);
 
     const getTypeIcon = (type: RichTextItem["type"]) => {
-      const iconProps = "w-4 h-4";
+      const iconProps = "w-3.5 h-3.5";
       switch (type) {
         case "card":
           return <StickyNote className={`${iconProps} text-accent`} strokeWidth={1.75} />;
@@ -145,7 +151,10 @@ const RichTextRenderer: React.FC<RichTextRendererProps> = memo(
     });
 
     const handleWheel = useMemoizedFn((e: React.WheelEvent) => {
-      if (scrollContainerRef.current) {
+      if (
+        scrollContainerRef.current &&
+        scrollContainerRef.current.scrollWidth > scrollContainerRef.current.clientWidth
+      ) {
         scrollContainerRef.current.scrollLeft += e.deltaY;
       }
     });
@@ -189,13 +198,13 @@ const RichTextRenderer: React.FC<RichTextRendererProps> = memo(
     });
 
     return (
-      <div className="relative h-full w-full items-center" onWheel={handleWheel}>
+      <div className={cn("relative", TABLE_CELL_FULL_CLASS)} onWheel={handleWheel}>
         <div
-          className="scrollbar-hide flex h-full w-full overflow-x-auto px-2 py-1"
+          className={cn("scrollbar-hide", TABLE_CELL_CHIP_VIEWPORT_CLASS)}
           ref={scrollContainerRef}
         >
           <div
-            className="flex flex-1 items-center gap-2"
+            className={TABLE_CELL_CHIP_LIST_CLASS}
             style={{
               scrollbarWidth: "none",
               msOverflowStyle: "none",
@@ -204,7 +213,7 @@ const RichTextRenderer: React.FC<RichTextRendererProps> = memo(
             {richTextList.map(item => (
               <motion.div
                 key={item.id}
-                className="border-line-1 bg-surface hover:bg-hover rounded-tau-sm group relative flex min-w-0 flex-none cursor-pointer items-center gap-2 overflow-visible border px-2 py-1 transition-colors"
+                className="border-line-1 bg-surface hover:bg-hover rounded-tau-sm group relative flex h-[22px] min-w-0 flex-none cursor-pointer items-center gap-1.5 overflow-visible border px-1.5 transition-colors"
                 onMouseEnter={() => setHoveredItemId(item.id)}
                 onMouseLeave={() => setHoveredItemId(null)}
                 onClick={() => handleItemClick(item)}
@@ -240,7 +249,10 @@ const RichTextRenderer: React.FC<RichTextRendererProps> = memo(
           <button
             type="button"
             disabled={creating}
-            className="bg-hover hover:bg-press text-ink-2 hover:text-ink-1 rounded-tau-sm absolute top-1/2 right-1 flex -translate-y-1/2 cursor-pointer items-center gap-1 px-1.5 py-1 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+            className={cn(
+              "bg-hover hover:bg-press text-ink-2 hover:text-ink-1 rounded-tau-sm absolute right-1 flex cursor-pointer items-center gap-1 px-1.5 py-1 transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+              TABLE_CELL_FLOATING_ACTION_CLASS
+            )}
             aria-label={t("editor.add.aria")}
             onClick={() => void handleCreateDocument()}
           >

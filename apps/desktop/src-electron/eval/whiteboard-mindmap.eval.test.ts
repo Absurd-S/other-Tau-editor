@@ -10,7 +10,10 @@ import { normalizeContext, type Context, type AssistantMessage } from "@earendil
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { WhiteboardModel } from "@tau/collaboration";
 import { resolveUsageSlot } from "../main/modules/llm-usage-slot";
-import { createProviderRegistry, resolveV2Providers } from "../main/modules/pi-ai-runtime-core";
+import {
+  createProviderRegistry,
+  resolveConfiguredProviders,
+} from "../main/modules/pi-ai-runtime-core";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { WhiteboardJournal } from "../main/modules/whiteboard-documents/journal";
 import { WhiteboardDocumentSessions } from "../main/modules/whiteboard-documents/sessions";
@@ -26,7 +29,7 @@ it("使用本机对话模型编辑隔离导图，并根据真实错误修正操�
   const slot = resolveUsageSlot(setting, "chat");
   if (!slot) throw new Error("本机没有配置对话模型");
   const providers = createProviderRegistry();
-  await providers.syncProviders(resolveV2Providers(setting));
+  await providers.syncProviders(resolveConfiguredProviders(setting));
   const model = providers.resolveModel(slot.providerId, slot.modelId);
   if (!model) throw new Error("本机对话模型未注册");
   const directory = mkdtempSync(join(tmpdir(), "tau-mindmap-model-"));

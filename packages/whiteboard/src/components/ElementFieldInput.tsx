@@ -111,7 +111,7 @@ export function ElementFieldInput({
         <input {...shared} size={Math.max(1, value.length)} />
       )}
       {failure && (
-        <span role="alert" className="text-tau-caption text-ink-2">
+        <span role="alert" className="text-tau-sm text-ink-2">
           {formatTextFieldInputFailure(failure, locale)}
         </span>
       )}

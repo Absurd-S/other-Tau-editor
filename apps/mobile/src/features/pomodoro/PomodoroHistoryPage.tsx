@@ -326,14 +326,19 @@ export function PomodoroHistoryPage({
                         />
                         <div className="min-w-0 flex-1">
                           <p className="text-ink-1 flex items-center gap-1.5 text-[13px] font-extrabold">
-                            <span className="truncate">{presetNameOf(presets, session)}</span>
+                            <span className="truncate">
+                              {session.boundTitle?.trim() || presetNameOf(presets, session)}
+                            </span>
                             {session.status !== "completed" ? (
-                              <span className="bg-tag-4-soft text-tag-4 rounded-full px-1.5 py-0.5 text-[9.5px] leading-none font-bold">
+                              <span className="bg-tag-4-soft text-tag-4 shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] leading-none font-bold">
                                 {pomoText("ui.endedEarly")}
                               </span>
                             ) : null}
                           </p>
-                          <p className="text-ink-3 mt-0.5 text-[10.5px] font-semibold tabular-nums">
+                          <p className="text-ink-3 mt-0.5 truncate text-[10.5px] font-semibold tabular-nums">
+                            {session.boundTitle?.trim()
+                              ? `${presetNameOf(presets, session)} · `
+                              : ""}
                             {formatTimeOfDay(session.startTime)} –{" "}
                             {formatTimeOfDay(session.endTime ?? session.startTime)}
                             {session.pauseCount > 0
@@ -366,7 +371,11 @@ export function PomodoroHistoryPage({
 
       <ActionSheet
         open={moreSession != null}
-        title={moreSession ? presetNameOf(presets, moreSession) : undefined}
+        title={
+          moreSession
+            ? moreSession.boundTitle?.trim() || presetNameOf(presets, moreSession)
+            : undefined
+        }
         kind={pomoText("ui.records")}
         items={moreSession ? moreItems(moreSession) : []}
         onClose={() => setMoreSession(null)}

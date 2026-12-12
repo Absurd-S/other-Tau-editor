@@ -171,7 +171,11 @@ let elementGroups: readonly ElementContractGroup[] | null = null;
 
 /** 正文可能出现的全部节点声明：编辑器内置节点（描述底座）加宿主节点持久化声明，不装配界面扩展 */
 function contentElementGroups(): readonly ElementContractGroup[] {
-  return (elementGroups ??= [...getDescriptionKit().extensions, ...hostElementGroups]);
+  return (elementGroups ??= [
+    ...getDescriptionKit().extensions,
+    ...hostElementGroups,
+    flashcardBlankExtension,
+  ]);
 }
 
 /** 无界面转换（Markdown 互转、后台建文档）用的契约目录 */

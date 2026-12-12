@@ -861,7 +861,7 @@ fn check_event_revision(expected: Option<i64>, current: i64) -> Result<(), Strin
 }
 
 pub(crate) fn delete_event_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     event_id: i64,
     expected_update_time: Option<i64>,
 ) -> Result<(), String> {

@@ -278,7 +278,7 @@ export function FlashcardHomePage({
                 type="button"
                 aria-label={flashcardTranslator.t("ui.viewReviewStatistics")}
                 onClick={onOpenStats}
-                className="grid h-[52px] w-[52px] place-items-center rounded-[18px] bg-white/[0.18] text-[24px] active:scale-90"
+                className="bg-ink-inverse/[0.16] grid h-[52px] w-[52px] place-items-center rounded-[18px] text-[24px] active:scale-90"
               >
                 🧠
               </button>
@@ -293,7 +293,7 @@ export function FlashcardHomePage({
                   void todayUsageQuery.refetch();
                   void candidatesQuery.refetch();
                 }}
-                className="mt-4 w-full rounded-[17px] bg-white/20 py-3 text-center text-[14px] font-bold"
+                className="bg-ink-inverse/[0.16] mt-4 w-full rounded-[17px] py-3 text-center text-[14px] font-bold"
               >
                 {flashcardTranslator.t(planError ? "ui.retry" : "ui.loading")}
               </button>
@@ -301,12 +301,12 @@ export function FlashcardHomePage({
               <button
                 type="button"
                 onClick={() => onOpenReview(null, extraNew)}
-                className="text-accent mt-4 w-full rounded-[17px] bg-white py-3 text-[15px] font-extrabold active:scale-[0.98]"
+                className="bg-ink-inverse text-accent mt-4 w-full rounded-[17px] py-3 text-[15px] font-extrabold active:scale-[0.98]"
               >
                 {flashcardTranslator.t("ui.startReview")}
               </button>
             ) : decks.length > 0 ? (
-              <div className="mt-4 rounded-[17px] bg-white/20 py-3 text-center text-[14px] font-bold">
+              <div className="bg-ink-inverse/[0.16] mt-4 rounded-[17px] py-3 text-center text-[14px] font-bold">
                 {flashcardTranslator.t("ui.allDoneForTodaySeeYouTomorrow")}
               </div>
             ) : null}
@@ -315,7 +315,7 @@ export function FlashcardHomePage({
                 <button
                   type="button"
                   onClick={() => setCustomStudyOpen(true)}
-                  className="flex flex-1 items-center justify-center gap-1.5 rounded-[14px] bg-white/[0.18] py-2 text-[12px] font-bold text-white active:scale-[0.98]"
+                  className="bg-ink-inverse/[0.14] text-ink-inverse flex flex-1 items-center justify-center gap-1.5 rounded-[14px] py-2 text-[12px] font-bold active:scale-[0.98]"
                 >
                   <Sparkles size={13} />
                   {flashcardTranslator.t("ui.customStudy")}
@@ -332,7 +332,7 @@ export function FlashcardHomePage({
                       text: flashcardTranslator.t("home.extraNewApplied", { amount: 10 }),
                     });
                   }}
-                  className="flex-1 rounded-[14px] bg-white/[0.16] py-2 text-[12px] font-bold text-white active:scale-[0.98]"
+                  className="bg-ink-inverse/[0.14] text-ink-inverse flex-1 rounded-[14px] py-2 text-[12px] font-bold active:scale-[0.98]"
                 >
                   {flashcardTranslator.t("ui.addExtraNewCards")}
                 </button>

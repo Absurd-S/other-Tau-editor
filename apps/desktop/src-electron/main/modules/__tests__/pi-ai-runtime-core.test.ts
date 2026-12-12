@@ -1,5 +1,5 @@
 /**
- * pi-ai-runtime-core 验证：设置 v2 → pi Provider 的桥接 + 真实 HTTP 层流式行为。
+ * pi-ai-runtime-core 验证：模型设置 → pi Provider 的桥接 + 真实 HTTP 层流式行为。
  * 用本地 mock OpenAI 兼容网关（SSE）覆盖三块历史痛点：纯文本流、<think> 标签归一化、
  * tool_calls 参数分片重组——对应自研 adapter 时代修 bug 最多的区域。
  */
@@ -109,7 +109,7 @@ if (typeof AbortSignal.any !== "function") {
 }
 
 describe("pi-ai-runtime-core", () => {
-  it("buildPiProvider：模型元数据按 v2 设置落位", async () => {
+  it("buildPiProvider：模型元数据按设置落位", async () => {
     const provider = await buildPiProvider({
       id: "gw",
       name: "网关",

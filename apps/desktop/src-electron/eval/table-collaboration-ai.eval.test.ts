@@ -9,7 +9,10 @@ import { createHash } from "node:crypto";
 import { Transforms } from "slate";
 import { normalizeContext, type Context, type AssistantMessage } from "@earendil-works/pi-ai";
 import { resolveUsageSlot } from "../main/modules/llm-usage-slot";
-import { createProviderRegistry, resolveV2Providers } from "../main/modules/pi-ai-runtime-core";
+import {
+  createProviderRegistry,
+  resolveConfiguredProviders,
+} from "../main/modules/pi-ai-runtime-core";
 import { openContentToolHost } from "@/mcp/providers/__tests__/content-edit-tool-host";
 import { initial, row, leaf } from "@/mcp/providers/__tests__/table-collaboration-fixtures";
 import { contentEditToolsProvider } from "@/mcp/providers/content-edit-tools";
@@ -41,7 +44,7 @@ it.runIf(process.env.TAU_TABLE_COEDIT_LIVE_AI === "1")(
     const slot = resolveUsageSlot(setting, "chat");
     if (!slot) throw new Error("本机 chat 槽未配置");
     const providers = createProviderRegistry();
-    await providers.syncProviders(resolveV2Providers(setting));
+    await providers.syncProviders(resolveConfiguredProviders(setting));
     const model = providers.resolveModel(slot.providerId, slot.modelId);
     if (!model) throw new Error("本机 chat 模型未注册");
     const native = transferableAbortController();

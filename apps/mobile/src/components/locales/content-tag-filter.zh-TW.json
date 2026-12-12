@@ -1,0 +1,11 @@
+{
+  "all": "全部",
+  "untagged": "無標籤",
+  "drawer.trigger": "標籤",
+  "drawer.title": "按標籤篩選",
+  "drawer.searchPlaceholder": "篩選標籤…",
+  "drawer.noMatch": "沒有符合的標籤",
+  "clear": "清除標籤篩選",
+  "empty.filtered": "目前標籤下暫無內容",
+  "empty.showAll": "檢視全部"
+}

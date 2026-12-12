@@ -194,7 +194,7 @@ export function MediaInfoDialog({
               {tags.map(tag => (
                 <span
                   key={tag}
-                  className="bg-hover text-ink-1 rounded-tau-xs inline-flex items-center gap-1 px-2 py-0.5 text-[11px]"
+                  className="bg-hover text-ink-1 inline-flex items-center gap-1 rounded-[6px] px-2 py-0.5 text-[11px]"
                 >
                   {tag}
                   <button
@@ -220,7 +220,7 @@ export function MediaInfoDialog({
                 trigger={
                   <button
                     type="button"
-                    className="border-line-1 text-ink-2 hover:bg-hover hover:text-ink-1 rounded-tau-xs inline-flex h-6 cursor-pointer items-center gap-1 border px-2 text-[11px]"
+                    className="border-line-1 text-ink-2 hover:bg-hover hover:text-ink-1 inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border px-2 text-[11px]"
                   >
                     <Plus className="size-3" />
                     {mediaNoteT("library.add.action")}
@@ -286,7 +286,7 @@ export function MediaInfoDialog({
               {entry.linkedProjects.map(p => (
                 <span
                   key={p.id}
-                  className="bg-info-soft text-info rounded-tau-xs px-2 py-0.5 text-[11px] font-medium"
+                  className="bg-info-soft text-info rounded-[6px] px-2 py-0.5 text-[11px] font-medium"
                 >
                   {p.title}
                 </span>

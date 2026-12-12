@@ -108,9 +108,7 @@ function BootState({
             <div className="text-ink-1 p-6">
               <p className="text-danger mb-3">{t("shell.dbFailed")}</p>
               {bootError && (
-                <p className="text-ink-2 text-tau-caption mb-3 max-w-2xl break-words">
-                  {bootError}
-                </p>
+                <p className="text-ink-2 text-tau-sm mb-3 max-w-2xl break-words">{bootError}</p>
               )}
               <div className="flex gap-2">
                 <button

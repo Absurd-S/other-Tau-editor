@@ -3,7 +3,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { getQueryClient } from "../../router";
-import type { PomodoroPreset } from "../../types";
+import type { PomodoroBindTarget, PomodoroPreset } from "../../types";
 import * as tauri from "../../services/tauri";
 import { startOfWeek, todayRange } from "./timer";
 
@@ -90,6 +90,32 @@ export function usePomodoroSessions(params: PomodoroSessionsParams = {}, enabled
       }),
     staleTime: POMODORO_STALE_MS,
     enabled,
+  });
+}
+
+export function usePomodoroActiveSession(enabled = true) {
+  return useQuery({
+    queryKey: ["pomodoro", "active"],
+    queryFn: () => tauri.pomodoroGetActiveSession(),
+    staleTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: "always",
+    enabled,
+  });
+}
+
+export function usePomodoroTargetSummary(target: PomodoroBindTarget | null, enabled = true) {
+  const keyPart =
+    target == null
+      ? null
+      : target.kind === "todo"
+        ? `todo:${target.todoId}`
+        : `event:${target.eventId}`;
+  return useQuery({
+    queryKey: ["pomodoro", "summary", "target", keyPart],
+    queryFn: () => tauri.pomodoroSummaryByTarget(target!),
+    staleTime: POMODORO_STALE_MS,
+    enabled: enabled && target != null,
   });
 }
 

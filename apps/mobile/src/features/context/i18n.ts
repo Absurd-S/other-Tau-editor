@@ -28,6 +28,7 @@ const KINDS = [
   "video-note-item",
   "audio-note-item",
   "todo",
+  "calendar-event",
   "notebook",
 ] as const;
 type ContextKind = (typeof KINDS)[number];

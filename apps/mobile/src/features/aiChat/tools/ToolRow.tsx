@@ -9,6 +9,7 @@ import {
   ChevronRight,
   RotateCw,
   ShieldAlert,
+  ShieldBan,
   TriangleAlert,
   type LucideIcon,
 } from "lucide-react";
@@ -16,6 +17,7 @@ import type { ToolCallExecutionState } from "@tau/shared/chat-renderers";
 import { formatElapsed } from "@tau/chat-ui/conversation";
 import { Spinner, cn } from "@tau/ui";
 import { formatCount, parseObject, softFailure } from "./format";
+import { useReadImagePreviewSrc, type ReadImagePreviewMeta } from "./useReadImagePreviewSrc";
 import { presentTool } from "./presenters";
 
 type RowTone = "default" | "dim" | "danger" | "warn";
@@ -171,15 +173,19 @@ function rowState(
       };
     }
     case "success": {
-      const failure = softFailure(parseObject(execution.output), t);
-      return failure
-        ? {
-            tone: "danger" as const,
-            meta: t("state.unsuccessful"),
-            note: failure,
-            icon: icon(TriangleAlert),
-          }
-        : { tone: "default" as const, meta };
+      const outputObj = parseObject(execution.output);
+      const failure = softFailure(outputObj, t);
+      if (failure) {
+        const blocked =
+          execution.toolName === "http_fetch" && outputObj?.errorCode === "BLOCKED_HOST";
+        return {
+          tone: "danger" as const,
+          meta: t(blocked ? "state.blocked" : "state.unsuccessful"),
+          note: failure,
+          icon: icon(blocked ? ShieldBan : TriangleAlert),
+        };
+      }
+      return { tone: "default" as const, meta };
     }
   }
 }
@@ -194,16 +200,29 @@ export const ToolRow = memo(function ToolRow(props: {
   const presentation = presentTool(props.execution, context);
   const state = rowState(props.execution, presentation.meta, context);
   const Icon = presentation.icon;
+  const readImagePreview =
+    props.execution.toolName === "read_image" && state.tone === "default"
+      ? (props.execution.metadata?.imagePreview as ReadImagePreviewMeta | undefined)
+      : undefined;
+  const thumbUrl = useReadImagePreviewSrc(readImagePreview, true);
   return (
     <TimelineRow
       linked={props.linked}
       tone={state.tone}
       icon={
-        state.icon ?? (
-          <Icon
-            strokeWidth={1.9}
-            className={state.tone === "dim" ? undefined : presentation.tone}
+        thumbUrl ? (
+          <img
+            src={thumbUrl}
+            alt=""
+            className="size-[22px] rounded-[6px] object-cover shadow-[inset_0_0_0_1px_var(--tau-line-1)]"
           />
+        ) : (
+          (state.icon ?? (
+            <Icon
+              strokeWidth={1.9}
+              className={state.tone === "dim" ? undefined : presentation.tone}
+            />
+          ))
         )
       }
       title={

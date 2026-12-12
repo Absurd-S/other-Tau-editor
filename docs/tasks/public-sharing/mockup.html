@@ -1,0 +1,3275 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper" data-mode="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>公开分享页重设计 · 交互设计稿</title>
+<style>
+/* ==========================================================================
+   Tau 暖纸主题 Token（与 packages/themes/src/tokens.css 逐项一致）
+   ========================================================================== */
+:root,
+[data-mode="light"] {
+  color-scheme: light;
+  --wb-canvas: #ebe4d4;
+  --tau-bg-page: #f3eee2;
+  --tau-bg-surface: #fffdf9;
+  --tau-bg-surface-hover: #f6f3ef;
+  --tau-bg-track: #e0d6c3;
+  --tau-bg-hover: rgba(67, 57, 44, 0.05);
+  --tau-bg-press: rgba(67, 57, 44, 0.09);
+  --tau-bg-selected: rgba(217, 119, 87, 0.12);
+
+  --tau-ink-1: #43392c;
+  --tau-ink-2: #6a5c49;
+  --tau-ink-3: #a89a85;
+  --tau-ink-inverse: #fff8ef;
+
+  --tau-line-1: #e9e1d2;
+  --tau-line-2: rgba(233, 225, 210, 0.55);
+
+  --tau-accent: hsl(22 58% 42%);
+  --tau-accent-hover: hsl(22 58% 35%);
+  --tau-accent-soft: hsla(22, 58%, 42%, 0.12);
+  --tau-accent-text: #a05236;
+  --tau-focus-ring: 0 0 0 3px rgba(217, 119, 87, 0.28);
+
+  --tau-ok: #61795f;
+  --tau-ok-soft: #e5ede2;
+  --tau-warn: #a38c4d;
+  --tau-warn-soft: #f6efd6;
+  --tau-danger: #b0564d;
+  --tau-danger-soft: #f6e3e0;
+  --tau-info: #5c7d99;
+  --tau-info-soft: #e2ebf3;
+
+  --tau-overlay: rgba(67, 57, 44, 0.35);
+  --tau-shadow-card: 0 1px 2px rgba(120, 100, 70, 0.05), 0 10px 24px -14px rgba(120, 100, 70, 0.18);
+  --tau-shadow-lift: 0 1px 2px rgba(120, 100, 70, 0.06), 0 6px 16px -10px rgba(120, 100, 70, 0.22);
+  --tau-shadow-float: 0 16px 40px -12px rgba(120, 100, 70, 0.4), 0 0 0 1px rgba(120, 100, 70, 0.08);
+  --tau-selected-ring: inset 0 0 0 1px rgba(169, 86, 45, 0.24);
+
+  --tau-radius-sm: 8px;
+  --tau-radius-md: 12px;
+  --tau-radius-lg: 16px;
+  --tau-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --tau-font: -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif;
+  --tau-font-mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+}
+
+[data-mode="dark"] {
+  color-scheme: dark;
+  --wb-canvas: #18140f;
+  --tau-bg-page: #221d16;
+  --tau-bg-surface: #2e2820;
+  --tau-bg-surface-hover: #39332b;
+  --tau-bg-track: #463d31;
+  --tau-bg-hover: rgba(236, 226, 208, 0.06);
+  --tau-bg-press: rgba(236, 226, 208, 0.11);
+  --tau-bg-selected: hsla(22, 62%, 65%, 0.2);
+
+  --tau-ink-1: #ece2d0;
+  --tau-ink-2: #a89a85;
+  --tau-ink-3: #857768;
+  --tau-ink-inverse: #241a10;
+
+  --tau-line-1: #3a3227;
+  --tau-line-2: rgba(58, 50, 39, 0.55);
+
+  --tau-accent: hsl(22 62% 65%);
+  --tau-accent-hover: hsl(22 62% 72%);
+  --tau-accent-soft: hsla(22, 62%, 65%, 0.16);
+  --tau-accent-text: hsl(22 66% 70%);
+  --tau-focus-ring: 0 0 0 3px hsla(22, 62%, 65%, 0.4);
+
+  --tau-ok: #8cab87;
+  --tau-ok-soft: #243023;
+  --tau-warn: #c4a458;
+  --tau-warn-soft: #302917;
+  --tau-danger: #d97e66;
+  --tau-danger-soft: #34201a;
+  --tau-info: #83aecf;
+  --tau-info-soft: #1e2a35;
+
+  --tau-overlay: rgba(10, 8, 5, 0.55);
+  --tau-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24), 0 10px 24px -14px rgba(0, 0, 0, 0.5);
+  --tau-shadow-lift: 0 1px 2px rgba(0, 0, 0, 0.26), 0 6px 16px -10px rgba(0, 0, 0, 0.52);
+  --tau-shadow-float: 0 16px 40px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(236, 226, 208, 0.08);
+  --tau-selected-ring: inset 0 0 0 1px rgba(224, 148, 102, 0.3);
+}
+
+/* ==========================================================================
+   Reset & Base
+   ========================================================================== */
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--wb-canvas); color: var(--tau-ink-1); }
+body {
+  font: 13px/1.55 var(--tau-font);
+  -webkit-font-smoothing: antialiased;
+  padding-bottom: 64px;
+}
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+button:disabled { opacity: 0.42; cursor: not-allowed; }
+input { font: inherit; color: inherit; }
+.ico { flex: none; display: block; }
+.tnum { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--tau-font-mono); }
+
+/* ==========================================================================
+   Review Workbench Chrome（页面最顶部的方案与场景切换栏）
+   ========================================================================== */
+.wb-head {
+  position: sticky;
+  top: 0;
+  z-index: 60;
+  background: var(--wb-canvas);
+  border-bottom: 1px solid var(--tau-line-2);
+  padding: 12px 28px;
+}
+.wb-head-inner {
+  max-width: 1420px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wb-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.wb-title h1 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wb-badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.wb-title p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+}
+.wb-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.seg {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--tau-bg-hover);
+  border: 1px solid var(--tau-line-1);
+  gap: 2px;
+}
+.seg button {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  transition: background 150ms var(--tau-ease-out), color 150ms var(--tau-ease-out);
+  white-space: nowrap;
+}
+.seg button:hover { color: var(--tau-ink-1); }
+.seg button.on {
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  font-weight: 600;
+  box-shadow: var(--tau-shadow-lift);
+}
+.wb-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 150ms var(--tau-ease-out), color 150ms var(--tau-ease-out);
+}
+.wb-btn:hover { background: var(--tau-bg-surface-hover); color: var(--tau-ink-1); }
+
+.wb-scenes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.wb-label {
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  margin-right: 2px;
+}
+.scene-btn {
+  height: 27px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  transition: background 150ms var(--tau-ease-out), color 150ms var(--tau-ease-out);
+}
+.scene-btn:hover { background: var(--tau-bg-press); color: var(--tau-ink-1); }
+.scene-btn.on {
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  font-weight: 600;
+  box-shadow: var(--tau-shadow-lift);
+}
+.wb-hint {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+}
+
+/* ==========================================================================
+   Main Stage & Desktop Window Frame（还原 Tau AppShell 骨架）
+   ========================================================================== */
+.stage {
+  max-width: 1420px;
+  margin: 18px auto 0;
+  padding: 0 28px;
+}
+.win {
+  position: relative;
+  height: 780px;
+  border-radius: 14px;
+  background: var(--tau-bg-page);
+  box-shadow: var(--tau-shadow-float);
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+}
+
+/* 左侧栏 */
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 10px;
+  user-select: none;
+  overflow-y: auto;
+}
+.mac-dots {
+  display: flex;
+  gap: 7px;
+  padding: 4px 8px 14px;
+}
+.mac-dots i {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--tau-line-1);
+  display: block;
+}
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.sidebar-brand .mark {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  display: grid;
+  place-items: center;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.sidebar-brand small {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--tau-ink-3);
+}
+.nav-group {
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  padding: 10px 10px 4px;
+}
+.nav-item {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--tau-ink-2);
+  width: 100%;
+  text-align: left;
+  transition: background 150ms var(--tau-ease-out), color 150ms var(--tau-ease-out);
+}
+.nav-item:hover { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+.nav-item.active {
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  font-weight: 600;
+  box-shadow: var(--tau-shadow-lift);
+}
+.nav-item .nav-dot {
+  margin-left: auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tau-warn);
+}
+.nav-foot {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--tau-line-2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* 右列：Titlebar + 单张大纸 */
+.shell-right {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.titlebar {
+  height: 44px;
+  flex: none;
+  padding: 0 18px 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tb-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.tb-crumb {
+  font-size: 12.5px;
+  color: var(--tau-ink-2);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 4px;
+}
+.tb-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.page-wrap {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  padding: 2px 14px 14px 2px;
+  display: flex;
+}
+
+/* 一整张纸：全页唯一主平面（纸内不再叠阴影白卡！） */
+.paper {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: var(--tau-bg-surface);
+  border-radius: var(--tau-radius-lg);
+  box-shadow: var(--tau-shadow-card);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+/* ==========================================================================
+   Common Tau Controls（完全遵循无纸内 bg-page 凹槽契约）
+   ========================================================================== */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--tau-radius-sm);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--tau-ink-1);
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  white-space: nowrap;
+  transition: background 150ms var(--tau-ease-out), border-color 150ms var(--tau-ease-out), color 150ms var(--tau-ease-out);
+}
+.btn:hover:not(:disabled) { background: var(--tau-bg-hover); }
+.btn:focus-visible { outline: none; box-shadow: var(--tau-focus-ring); }
+.btn.sm { height: 26px; padding: 0 9px; font-size: 12px; gap: 5px; }
+.btn.xs { height: 24px; padding: 0 8px; font-size: 11.5px; gap: 4px; border-radius: 7px; }
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--tau-ink-2);
+}
+.btn.ghost:hover:not(:disabled) { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+.btn.soft {
+  background: var(--tau-accent-soft);
+  border-color: transparent;
+  color: var(--tau-accent-text);
+}
+.btn.soft:hover:not(:disabled) {
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+}
+.btn.primary {
+  background: var(--tau-accent);
+  border-color: transparent;
+  color: var(--tau-ink-inverse);
+}
+.btn.primary:hover:not(:disabled) { background: var(--tau-accent-hover); }
+.btn.danger-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--tau-danger);
+}
+.btn.danger-ghost:hover:not(:disabled) { background: var(--tau-danger-soft); }
+.btn.danger-solid {
+  background: var(--tau-danger);
+  border-color: transparent;
+  color: #fff8ef;
+}
+.btn.danger-solid:hover:not(:disabled) { filter: brightness(0.93); }
+
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-grid;
+  place-items: center;
+  color: var(--tau-ink-2);
+  flex: none;
+  transition: background 150ms var(--tau-ease-out), color 150ms var(--tau-ease-out);
+}
+.icon-btn.sm { width: 26px; height: 26px; border-radius: 7px; }
+.icon-btn:hover:not(:disabled) { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+.icon-btn:focus-visible { outline: none; box-shadow: var(--tau-focus-ring); }
+.icon-btn.ok { color: var(--tau-ok); }
+
+.link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--tau-accent-text);
+  font-weight: 500;
+  border-radius: 6px;
+  padding: 2px 5px;
+  margin-right: -5px;
+  transition: background 150ms var(--tau-ease-out);
+}
+.link-btn:hover { background: var(--tau-accent-soft); }
+
+/* 输入框：常态与聚焦同纸色，靠 line-1 细描边，不用深底凹槽 */
+.search-box {
+  position: relative;
+  width: 224px;
+  flex: 0 1 224px;
+}
+.search-box .ico-lead {
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--tau-ink-3);
+  pointer-events: none;
+}
+.search-box input {
+  width: 100%;
+  height: 30px;
+  padding: 0 28px 0 30px;
+  border-radius: var(--tau-radius-sm);
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 150ms var(--tau-ease-out), box-shadow 150ms var(--tau-ease-out);
+}
+.search-box input::placeholder { color: var(--tau-ink-3); }
+.search-box input:focus {
+  border-color: var(--tau-accent);
+  box-shadow: var(--tau-focus-ring);
+}
+.search-clear {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  color: var(--tau-ink-3);
+}
+.search-clear:hover { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+
+/* 筛选 Pill（与 @tau/ui FilterPill outline 一致） */
+.fpill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  white-space: nowrap;
+  transition: background 150ms var(--tau-ease-out), color 150ms var(--tau-ease-out), border-color 150ms var(--tau-ease-out);
+}
+.fpill:hover { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+.fpill.on {
+  background: var(--tau-bg-selected);
+  border-color: transparent;
+  color: var(--tau-accent-text);
+  font-weight: 600;
+}
+.fpill em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--tau-ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.fpill.on em { color: var(--tau-accent-text); opacity: 0.8; }
+.fpill.warn-tone:not(.on) { color: var(--tau-warn); }
+.fpill.danger-tone:not(.on) { color: var(--tau-danger); }
+
+/* 状态徽标（语义色只归状态与异常） */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.status-pill i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  display: block;
+}
+.status-pill.public { background: var(--tau-ok-soft); color: var(--tau-ok); }
+.status-pill.public i { background: var(--tau-ok); }
+.status-pill.disabled { background: var(--tau-danger-soft); color: var(--tau-danger); }
+.status-pill.disabled i { background: var(--tau-danger); }
+.status-pill.reclaiming { background: var(--tau-warn-soft); color: var(--tau-warn); }
+.status-pill.reclaiming i { background: var(--tau-warn); }
+.status-pill.cancelled { background: var(--tau-bg-hover); color: var(--tau-ink-3); }
+.status-pill.cancelled i { background: var(--tau-ink-3); opacity: 0.6; }
+
+/* 行内提醒小标 */
+.inline-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+}
+.inline-flag.warn { background: var(--tau-warn-soft); color: var(--tau-warn); }
+.inline-flag.ghost-warn { color: var(--tau-warn); padding: 0; height: auto; font-weight: 400; font-size: 11.5px; }
+
+/* ==========================================================================
+   Paper Header（纸顶固定区）
+   ========================================================================== */
+.paper-head {
+  flex: none;
+  padding: 18px 28px 14px;
+  border-bottom: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.paper-head h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.db-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 23px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.head-summary {
+  font-size: 12.5px;
+  color: var(--tau-ink-2);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.head-summary b { color: var(--tau-ink-1); font-weight: 600; }
+.head-summary .sep { color: var(--tau-ink-3); }
+.head-summary .warn-num { color: var(--tau-warn); font-weight: 500; }
+.head-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.refresh-meta {
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   Paper Body — Scheme A & Scheme B Layout Containers
+   ========================================================================== */
+.paper-body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  overflow: hidden;
+}
+.main-col {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 28px 28px;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 方案 A：顶部的「空间与设备概览条」（同纸底 + 细描边，绝不叠阴影、绝不用 bg-page） */
+.ledger-band {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(248px, 1fr);
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-md);
+  background: var(--tau-bg-surface);
+  margin-bottom: 18px;
+  flex: none;
+}
+.ledger-cell {
+  padding: 13px 16px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.ledger-cell + .ledger-cell {
+  border-left: 1px solid var(--tau-line-2);
+}
+.ledger-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+}
+.ledger-top .k {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+.ledger-top .k .ico { color: var(--tau-ink-3); }
+.ledger-top .val {
+  margin-left: auto;
+  font-size: 12.5px;
+  color: var(--tau-ink-2);
+}
+.ledger-top .val b { color: var(--tau-ink-1); font-weight: 600; }
+.ledger-top .val.over b { color: var(--tau-danger); }
+.ledger-sub {
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ledger-sub .dot-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.ledger-sub .dot-seg i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+/* 用量分段轨道 */
+.meter-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--tau-bg-track);
+  display: flex;
+  overflow: hidden;
+  gap: 1px;
+}
+.meter-seg { height: 100%; display: block; transition: width 260ms var(--tau-ease-out); }
+.meter-seg.used { background: var(--tau-accent); }
+.meter-seg.used.over { background: var(--tau-danger); }
+.meter-seg.reserved { background: var(--tau-warn); }
+.meter-seg.reclaiming { background: var(--tau-ink-3); opacity: 0.65; }
+
+/* 设备胶囊列 */
+.device-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.dev-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-2);
+  font-size: 12px;
+  max-width: 185px;
+}
+.dev-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-chip.current { color: var(--tau-ink-1); font-weight: 500; }
+.dev-chip .cur-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tau-ok);
+  flex: none;
+}
+.dev-chip.pending-chip {
+  background: var(--tau-warn-soft);
+  color: var(--tau-warn);
+  font-weight: 500;
+  cursor: pointer;
+}
+.dev-chip.pending-chip:hover { filter: brightness(0.97); }
+
+/* ==========================================================================
+   Contextual Notices（克制的纸内提示条：同纸底 + 细描边 + 左侧语义色线）
+   ========================================================================== */
+.notices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 16px;
+  flex: none;
+}
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 11px 14px;
+  border-radius: var(--tau-radius-md);
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  position: relative;
+  overflow: hidden;
+}
+.notice::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--tau-ink-3);
+}
+.notice.warn::before { background: var(--tau-warn); }
+.notice.danger::before { background: var(--tau-danger); }
+.notice.info::before { background: var(--tau-accent); }
+.notice-ico {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-2);
+}
+.notice.warn .notice-ico { background: var(--tau-warn-soft); color: var(--tau-warn); }
+.notice.danger .notice-ico { background: var(--tau-danger-soft); color: var(--tau-danger); }
+.notice.info .notice-ico { background: var(--tau-accent-soft); color: var(--tau-accent-text); }
+.notice-body { flex: 1; min-width: 0; }
+.notice-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.notice-code {
+  font-family: var(--tau-font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--tau-warn-soft);
+  color: var(--tau-ink-1);
+}
+.notice-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  line-height: 1.55;
+}
+.notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  align-self: center;
+}
+
+/* ==========================================================================
+   Filter & Sort Toolbar（直落纸面，无外框）
+   ========================================================================== */
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  flex: none;
+}
+.toolbar-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.toolbar-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.drop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  transition: background 150ms var(--tau-ease-out), color 150ms var(--tau-ease-out);
+}
+.drop-btn:hover, .drop-btn.open { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+
+/* ==========================================================================
+   Borderless Share List（直落大纸，参照 CardListView / ArticleListRows）
+   ========================================================================== */
+.list-wrap {
+  margin: 0 -10px;
+  display: flex;
+  flex-direction: column;
+}
+.list-head {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) 92px 128px 82px 116px;
+  align-items: center;
+  gap: 14px;
+  height: 30px;
+  padding: 0 12px;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  background: var(--tau-bg-surface);
+  box-shadow: 0 1px 0 var(--tau-line-2);
+  position: sticky;
+  top: 0;
+  z-index: 4;
+}
+.list-head .sort-col {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--tau-ink-3);
+  font-size: 11.5px;
+}
+.list-head .sort-col:hover,
+.list-head .sort-col.on { color: var(--tau-ink-1); font-weight: 500; }
+.list-head .r { justify-self: end; text-align: right; }
+
+/* 窄内容区（抽屉打开或方案 B 双栏）自适应精简列宽 */
+.compact-list .list-head,
+.compact-list .srow {
+  grid-template-columns: minmax(190px, 1fr) 86px 108px 72px 104px;
+  gap: 10px;
+}
+
+.list-rows {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.srow {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) 92px 128px 82px 116px;
+  align-items: center;
+  gap: 14px;
+  min-height: 60px;
+  padding: 9px 12px;
+  border-radius: var(--tau-radius-md);
+  cursor: pointer;
+  transition: background 150ms var(--tau-ease-out), box-shadow 150ms var(--tau-ease-out);
+}
+.srow:hover { background: var(--tau-bg-hover); }
+.srow.selected {
+  background: var(--tau-bg-selected);
+  box-shadow: var(--tau-selected-ring);
+}
+.srow.muted { opacity: 0.76; }
+.srow.muted:hover, .srow.muted.selected { opacity: 1; }
+
+.srow-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.type-ico {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-2);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.srow.selected .type-ico {
+  background: var(--tau-bg-surface);
+  color: var(--tau-accent-text);
+}
+.srow-text { min-width: 0; flex: 1; }
+.srow-title-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.srow-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--tau-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.srow.muted .srow-title { color: var(--tau-ink-2); }
+.srow-sub {
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  min-width: 0;
+}
+.srow-url {
+  font-family: var(--tau-font-mono);
+  color: var(--tau-ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+.srow-url.live:hover {
+  color: var(--tau-accent-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.srow-url.struck { text-decoration: line-through; opacity: 0.72; }
+.srow-reason {
+  color: var(--tau-danger);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pub-cell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.pub-date { font-size: 12.5px; color: var(--tau-ink-2); line-height: 1.35; }
+.pub-dev {
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.size-cell {
+  text-align: right;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+.size-main { font-size: 12.5px; color: var(--tau-ink-2); line-height: 1.35; }
+.size-main.zero { color: var(--tau-ink-3); }
+.size-shared { font-size: 11px; color: var(--tau-ink-3); }
+
+.act-cell {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+}
+
+/* 已取消分层节头 */
+.section-fold {
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--tau-line-2);
+}
+.fold-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 12px 6px;
+  width: 100%;
+  text-align: left;
+  color: var(--tau-ink-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+.fold-head:hover { color: var(--tau-ink-1); }
+.fold-head .fold-cnt {
+  font-weight: 500;
+  color: var(--tau-ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.fold-head .fold-hint {
+  margin-left: 6px;
+  font-weight: 400;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+}
+.fold-head .chev {
+  transition: transform 160ms var(--tau-ease-out);
+  color: var(--tau-ink-3);
+}
+.fold-head.collapsed .chev { transform: rotate(-90deg); }
+
+/* 底部轻盈收束提示（解决少数据时大片空白感） */
+.list-footnote {
+  margin-top: auto;
+  padding-top: 22px;
+}
+.list-footnote-inner {
+  border-top: 1px solid var(--tau-line-2);
+  padding-top: 13px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--tau-ink-3);
+}
+
+/* ==========================================================================
+   Paper-Edge Inspector / Right Rail（方案 A 按需页边注 & 方案 B 常驻右栏）
+   ========================================================================== */
+.side-pane {
+  width: 332px;
+  flex: none;
+  border-left: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+.pane-head {
+  padding: 15px 18px 12px;
+  border-bottom: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: none;
+}
+.pane-head-back {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+}
+.pane-title-wrap { min-width: 0; flex: 1; }
+.pane-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--tau-ink-1);
+  word-break: break-word;
+}
+.pane-meta {
+  margin-top: 5px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+}
+.pane-sec {
+  padding: 15px 18px;
+  border-bottom: 1px solid var(--tau-line-2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pane-sec:last-child { border-bottom: 0; }
+.pane-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pane-sec-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* URL 行（同纸色 + 细描边） */
+.url-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-sm);
+  padding: 4px 4px 4px 10px;
+  background: var(--tau-bg-surface);
+}
+.url-row span {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--tau-font-mono);
+  font-size: 12px;
+  color: var(--tau-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 详情键值对 */
+.kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.kv .k { color: var(--tau-ink-2); display: inline-flex; align-items: center; gap: 6px; }
+.kv .k.mute { color: var(--tau-ink-3); }
+.kv .v { color: var(--tau-ink-1); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.kv .v.mute { color: var(--tau-ink-3); }
+.kv.total {
+  padding-top: 7px;
+  margin-top: 2px;
+  border-top: 1px solid var(--tau-line-2);
+  font-weight: 600;
+}
+
+/* 局部提示框（页边注内，同纸色 + 细描边） */
+.callout {
+  border: 1px solid var(--tau-line-1);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  line-height: 1.55;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.callout.warn { border-color: color-mix(in srgb, var(--tau-warn) 38%, var(--tau-line-1)); }
+.callout.danger { border-color: color-mix(in srgb, var(--tau-danger) 42%, var(--tau-line-1)); }
+.callout-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+.callout.warn .callout-head { color: var(--tau-warn); }
+.callout.danger .callout-head { color: var(--tau-danger); }
+
+/* 右栏设备行 */
+.rail-dev {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+  margin: 0 -8px;
+  border-radius: 9px;
+  transition: background 150ms var(--tau-ease-out);
+}
+.rail-dev:hover { background: var(--tau-bg-hover); }
+.rail-dev-ico {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-2);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.rail-dev-info { min-width: 0; flex: 1; }
+.rail-dev-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--tau-ink-1);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rail-dev-name .cur {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-weight: 500;
+}
+.rail-dev-sub { font-size: 11.5px; color: var(--tau-ink-3); }
+
+/* 原文关联卡 */
+.local-card {
+  border: 1px solid var(--tau-line-1);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.local-card-info { min-width: 0; flex: 1; }
+.local-card-title { font-size: 12.5px; font-weight: 500; color: var(--tau-ink-1); }
+.local-card-sub { font-size: 11.5px; color: var(--tau-ink-3); margin-top: 1px; }
+
+.pane-foot {
+  margin-top: auto;
+  padding: 13px 18px;
+  border-top: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* ==========================================================================
+   Empty / Pairing / Revoked / Error States
+   ========================================================================== */
+.state-switcher {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--tau-line-2);
+}
+.empty-stage {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 36px 20px;
+}
+.empty-card {
+  max-width: 440px;
+  width: 100%;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.empty-icon {
+  width: 54px;
+  height: 54px;
+  border-radius: 16px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  display: grid;
+  place-items: center;
+  margin-bottom: 4px;
+}
+.empty-icon.warn { background: var(--tau-warn-soft); color: var(--tau-warn); }
+.empty-icon.danger { background: var(--tau-danger-soft); color: var(--tau-danger); }
+.empty-icon.mute { background: var(--tau-bg-hover); color: var(--tau-ink-2); }
+.empty-card h2 { margin: 0; font-size: 16px; font-weight: 600; color: var(--tau-ink-1); }
+.empty-card p { margin: 0; font-size: 13px; color: var(--tau-ink-2); line-height: 1.65; }
+.empty-actions { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+
+.pair-code-box {
+  margin: 8px 0 2px;
+  padding: 14px 26px;
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-md);
+  background: var(--tau-bg-surface);
+  font-family: var(--tau-font-mono);
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: 0.28em;
+  padding-left: 34px;
+  color: var(--tau-ink-1);
+}
+.how-steps {
+  margin-top: 18px;
+  width: 100%;
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-md);
+  padding: 12px 16px;
+  text-align: left;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+.how-step b { display: block; font-size: 12px; color: var(--tau-ink-1); margin-bottom: 2px; }
+.how-step span { font-size: 11.5px; color: var(--tau-ink-3); line-height: 1.45; display: block; }
+
+/* ==========================================================================
+   Popover Menu, Modal Dialog & Toast（应用内设计系统浮层）
+   ========================================================================== */
+.layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 40;
+}
+.pop-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
+}
+.menu {
+  position: absolute;
+  min-width: 176px;
+  padding: 5px;
+  border-radius: var(--tau-radius-md);
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  box-shadow: var(--tau-shadow-float);
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.menu-item {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--tau-ink-1);
+  text-align: left;
+  width: 100%;
+  transition: background 120ms var(--tau-ease-out);
+}
+.menu-item:hover:not(:disabled) { background: var(--tau-bg-hover); }
+.menu-item .ico { color: var(--tau-ink-2); }
+.menu-item.active { color: var(--tau-accent-text); font-weight: 500; }
+.menu-item.active .ico { color: var(--tau-accent); }
+.menu-item.danger { color: var(--tau-danger); }
+.menu-item.danger .ico { color: var(--tau-danger); }
+.menu-item.danger:hover:not(:disabled) { background: var(--tau-danger-soft); }
+.menu-sep { height: 1px; background: var(--tau-line-2); margin: 4px 6px; }
+
+.dlg-mask {
+  position: absolute;
+  inset: 0;
+  background: var(--tau-overlay);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  pointer-events: auto;
+}
+.dlg {
+  width: 450px;
+  max-width: 100%;
+  background: var(--tau-bg-surface);
+  border-radius: var(--tau-radius-lg);
+  box-shadow: var(--tau-shadow-float);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.dlg-head {
+  padding: 16px 20px 10px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.dlg-head h3 { margin: 0; font-size: 15px; font-weight: 600; flex: 1; }
+.dlg-body { padding: 4px 20px 16px; display: flex; flex-direction: column; gap: 12px; }
+.dlg-box {
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-md);
+  padding: 12px 14px;
+}
+.dlg-box-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+  margin-bottom: 9px;
+}
+.dlg-foot {
+  padding: 12px 20px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.impact-ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--tau-ink-2);
+  line-height: 1.7;
+}
+
+.toast-wrap {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: none;
+  z-index: 50;
+}
+.toast {
+  background: var(--tau-ink-1);
+  color: var(--tau-ink-inverse);
+  padding: 8px 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  box-shadow: var(--tau-shadow-float);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   Design Rationale Cards（窗口下方设计说明）
+   ========================================================================== */
+.notes {
+  max-width: 1420px;
+  margin: 24px auto 0;
+  padding: 0 28px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.note {
+  background: var(--tau-bg-surface);
+  border-radius: var(--tau-radius-md);
+  box-shadow: var(--tau-shadow-card);
+  padding: 16px 18px;
+}
+.note h3 {
+  margin: 0 0 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+.note p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--tau-ink-2);
+  line-height: 1.68;
+}
+.note code {
+  font-family: var(--tau-font-mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+.spinning { animation: spin 700ms linear infinite; }
+
+@media (max-width: 1080px) {
+  .win { grid-template-columns: 184px minmax(0, 1fr); }
+  .notes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ledger-band { grid-template-columns: 1fr; }
+  .ledger-cell + .ledger-cell { border-left: 0; border-top: 1px solid var(--tau-line-2); }
+}
+@media (max-width: 820px) {
+  .win { grid-template-columns: 1fr; height: auto; min-height: 760px; }
+  .sidebar { display: none; }
+  .notes { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+
+<header class="wb-head">
+  <div class="wb-head-inner">
+    <div class="wb-row">
+      <div class="wb-title">
+        <h1>公开分享页重设计 <span class="wb-badge">交互设计稿</span></h1>
+        <p>去掉纸上再叠阴影卡 · 直落大纸的暖纸清单 · 支持方案 A / B 实时切换、点击检视、筛选排序与浅/深色对照</p>
+      </div>
+      <div class="wb-actions">
+        <div class="seg" role="tablist" aria-label="布局方案切换" id="layoutSeg">
+          <button type="button" data-layout="A" class="on" role="tab" aria-selected="true">方案 A · 通栏清单 + 页边抽屉（推荐）</button>
+          <button type="button" data-layout="B" role="tab" aria-selected="false">方案 B · 纸内双栏（同发布页）</button>
+        </div>
+        <button type="button" class="wb-btn" id="btnMode">深色</button>
+        <button type="button" class="wb-btn" id="btnReset">重置数据</button>
+      </div>
+    </div>
+    <div class="wb-row">
+      <nav class="wb-scenes" id="sceneNav" aria-label="演示场景">
+        <span class="wb-label">场景</span>
+        <button type="button" class="scene-btn on" data-scene="rich">1. 常规多条（混合状态）</button>
+        <button type="button" class="scene-btn" data-scene="two">2. 还原截图（2 条）</button>
+        <button type="button" class="scene-btn" data-scene="alerts">3. 待关联 · 超额 · 旧空间合并</button>
+        <button type="button" class="scene-btn" data-scene="states">4. 空态 · 配对 · 异常</button>
+      </nav>
+      <span class="wb-hint" id="sceneHint">点任意一行可打开纸内「页边注」查看链接、原文关联与去重占用明细</span>
+    </div>
+  </div>
+</header>
+
+<main class="stage">
+  <div class="win" id="win">
+    <aside class="sidebar" aria-label="应用导航">
+      <div class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div class="sidebar-brand">
+        <span class="mark">τ</span>
+        <span>Tau</span>
+        <small>data.db</small>
+      </div>
+
+      <div class="nav-group">日常</div>
+      <button type="button" class="nav-item" data-nav="home"></button>
+      <button type="button" class="nav-item" data-nav="diary"></button>
+
+      <div class="nav-group">知识</div>
+      <button type="button" class="nav-item" data-nav="cards"></button>
+      <button type="button" class="nav-item" data-nav="articles"></button>
+      <button type="button" class="nav-item" data-nav="projects"></button>
+
+      <div class="nav-group">分享</div>
+      <button type="button" class="nav-item" data-nav="collab"></button>
+      <button type="button" class="nav-item active" data-nav="public-share"></button>
+      <button type="button" class="nav-item" data-nav="publish"></button>
+
+      <div class="nav-foot">
+        <button type="button" class="nav-item" data-nav="plugins"></button>
+        <button type="button" class="nav-item" data-nav="settings"></button>
+      </div>
+    </aside>
+
+    <div class="shell-right">
+      <div class="titlebar">
+        <div class="tb-nav">
+          <button type="button" class="icon-btn sm" disabled aria-label="后退" id="tbBack"></button>
+          <button type="button" class="icon-btn sm" disabled aria-label="前进" id="tbFwd"></button>
+        </div>
+        <div class="tb-crumb" id="tbCrumb"></div>
+        <div class="tb-right" id="tbRight"></div>
+      </div>
+
+      <div class="page-wrap">
+        <section class="paper" id="paper" aria-label="公开分享页面"></section>
+      </div>
+    </div>
+
+    <div class="layer" id="layer"></div>
+    <div class="toast-wrap" id="toastWrap" aria-live="polite"></div>
+  </div>
+</main>
+
+<section class="notes" aria-label="本次重设计的核心改进">
+  <article class="note">
+    <h3>① 根治「纸上叠阴影卡」</h3>
+    <p>原实现在已是 <code>bg-surface shadow-card</code> 的大纸内又套了一层默认 <code>variant="raised"</code> 的 <code>&lt;Panel&gt;</code>，同色底仅靠模糊投影分隔。新稿彻底取消内层投影盒：列表直落大纸，靠 <code>line-1 / line-2</code> 细线、圆角行悬停态与留白建立秩序。</p>
+  </article>
+  <article class="note">
+    <h3>② 收拢四层散乱页头，给空间与设备落脚点</h3>
+    <p>去掉复述可见内容的副标题，将搜索与刷新并入纸顶标题行；把原本左右悬空的「资料库/设备」与「分享空间」整合成一条细描边双格概览条（方案 A）或纸内右栏（方案 B），在 2 条少数据态下也稳重平衡。</p>
+  </article>
+  <article class="note">
+    <h3>③ 翻转色彩重心：类型中性，状态表意</h3>
+    <p>原表里绿色「卡片」胶囊比「公开中」状态更抢眼，且看不到短链、设备名被截成 <code>DES...</code>。新稿用中性图标区分卡片/文章/项目文档，语义色只留给状态与异常，行内直接呈现短链、两行发布时间/设备，以及「有未更新修改」直达更新按钮。</p>
+  </article>
+  <article class="note">
+    <h3>④ 活跃与已取消分层，不让失效记录压在最前</h3>
+    <p>在「全部」视图下，公开中与平台停用的有效分享置顶展示；已取消 / 回收中的链接收进下方可折叠的「已取消」分区，不再出现截图里 <code>0 B · 链接已失效</code> 排在第一行压住公开中分享的情况。</p>
+  </article>
+  <article class="note">
+    <h3>⑤ 点击行开「页边注」，不再事事弹模态</h3>
+    <p>遵循「伴随型工作面用纸内页边注，模态只留给决策」：点选任意行即可在纸右缘对照完整链接、原文状态、正文/图片独占与共用资源明细及停用原因，无需进 <code>⋯</code> 菜单翻弹窗；取消分享、合并空间与移除设备保留确认弹窗。</p>
+  </article>
+  <article class="note">
+    <h3>⑥ 方案 A vs 方案 B 如何选？</h3>
+    <p><strong>方案 A（推荐）</strong>：遵循管理页「一整张纸不常驻右栏」偏好，列表吃满横向宽度，点击行按需滑出页边抽屉；<strong>方案 B</strong>：与侧栏紧邻的「发布」页 <code>PublishView</code> 完全同族，空间明细与设备清单常驻右栏，零弹窗即可查看用量与设备，少数据时尤其饱满。</p>
+  </article>
+</section>
+
+<script>
+/* ==========================================================================
+   Inline Lucide-style SVG Icons (1.75px stroke)
+   ========================================================================== */
+const SVG_PATHS = {
+  flame: '<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>',
+  pen: '<path d="M12 20h9"/><path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838a.5.5 0 0 1-.62-.62l.838-2.872a2 2 0 0 1 .506-.854z"/>',
+  layers: '<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>',
+  fileText: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+  folderKanban: '<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M8 10v4"/><path d="M12 10v2"/><path d="M16 10v6"/>',
+  users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+  earth: '<path d="M21.54 15H17a2 2 0 0 0-2 2v4.54"/><path d="M7 3.34V5a3 3 0 0 0 3 3a2 2 0 0 1 2 2c0 1.1.9 2 2 2a2 2 0 0 0 2-2c0-1.1.9-2 2-2h3.17"/><path d="M11 21.95V18a2 2 0 0 0-2-2a2 2 0 0 1-2-2v-1a2 2 0 0 0-2-2H2.05"/><circle cx="12" cy="12" r="10"/>',
+  send: '<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>',
+  blocks: '<rect width="7" height="7" x="14" y="3" rx="1"/><path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"/>',
+  sliders: '<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
+  chevLeft: '<path d="m15 18-6-6 6-6"/>',
+  chevRight: '<path d="m9 18 6-6-6-6"/>',
+  chevDown: '<path d="m6 9 6 6 6-6"/>',
+  search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  database: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/>',
+  hardDrive: '<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/>',
+  laptop: '<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  cloudUpload: '<path d="M12 13v8"/><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="m8 17 4-4 4 4"/>',
+  externalLink: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+  linkOff: '<path d="M9 17H7A5 5 0 0 1 7 7"/><path d="M15 7h2a5 5 0 0 1 4 8"/><line x1="8" x2="12" y1="12" y2="12"/><line x1="2" x2="22" y1="2" y2="22"/>',
+  fileQuestion: '<path d="M12 17h.01"/><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M9.1 9a3 3 0 0 1 5.82 1c0 2-3 3-3 3"/>',
+  info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+  keyRound: '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
+  wifiOff: '<path d="M12 20h.01"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/><path d="M5 12.859a10 10 0 0 1 5.17-2.69"/><path d="M19 12.859a10 10 0 0 0-2.007-1.523"/><path d="M2 8.82a15 15 0 0 1 4.177-2.643"/><path d="M22 8.82a15 15 0 0 0-11.288-3.764"/><path d="m2 2 20 20"/>',
+  history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+  shieldOff: '<path d="m2 2 20 20"/><path d="M5 5a1 1 0 0 0-1 1v7c0 5 3.5 7.5 7.67 8.94a1 1 0 0 0 .67.01c2.35-.82 4.48-1.97 5.9-3.71"/><path d="M9.309 3.652A12.252 12.252 0 0 0 11.24 2.28a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1v7a9.784 9.784 0 0 1-.08 1.264"/>',
+  cloudOff: '<path d="m2 2 20 20"/><path d="M5.782 5.782A7 7 0 0 0 9 19h8.5a4.5 4.5 0 0 0 1.307-.193"/><path d="M21.532 16.5A4.5 4.5 0 0 0 17.5 10h-1.79A7.008 7.008 0 0 0 10 5.07"/>',
+  arrowDown: '<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>',
+  arrowUp: '<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>',
+  arrowUpDown: '<path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/>',
+  filter: '<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+  sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>',
+  message: '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>',
+};
+
+function icon(name, size = 15, cls = '') {
+  return `<svg class="ico ${cls}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SVG_PATHS[name] || ''}</svg>`;
+}
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function fmtBytes(b) {
+  if (b < 1000) return `${Math.round(b)} B`;
+  if (b < 1_000_000) return `${Math.round(b / 1000)} KB`;
+  return `${(b / 1_000_000).toFixed(1)} MB`;
+}
+
+const TYPE_META = {
+  card: { label: '卡片', ico: 'layers' },
+  article: { label: '文章', ico: 'fileText' },
+  doc: { label: '项目文档', ico: 'folderKanban' },
+};
+
+/* ==========================================================================
+   Sample Datasets（100% 对齐 PublicShareOverview / PublicShareRow 真实契约）
+   ========================================================================== */
+function makeRichData() {
+  return {
+    libraryName: 'data.db',
+    fetchedAt: '12月12日 13:28',
+    offline: false,
+    overQuota: false,
+    pendingPairings: [],
+    otherSources: [],
+    devices: [
+      { id: 'd1', name: 'MacBook Pro', current: true, granted: '11月18日', lastUsed: '刚刚' },
+      { id: 'd2', name: 'DESKTOP-Work', current: false, granted: '11月24日', lastUsed: '12月12日' },
+    ],
+    usage: {
+      quotaBytes: 10_000_000,
+      usedBytes: 2_400_000,
+      reservedBytes: 0,
+      reclaimingBytes: 310_000,
+      breakdown: { snapshots: 168_000, images: 2_050_000, customPlugins: 182_000 },
+    },
+    shares: [
+      {
+        shareId: 'k8m2x9',
+        title: '对未来的个人建议：健康、AI协作与长期主义',
+        contentType: 'card',
+        url: 'https://share.taunote.app/k8m2x9',
+        authorState: 'active',
+        moderation: { state: 'allowed' },
+        reclaiming: false,
+        publishedAt: 1797053000000,
+        publishedLabel: '12月12日',
+        publishedTime: '12月12日 11:05',
+        device: 'DESKTOP-Work',
+        publishedHere: false,
+        revision: 3,
+        exclusiveBytes: 7_000,
+        snapshotBytes: 7_000,
+        exclusiveImageBytes: 0,
+        customPluginBytes: 0,
+        sharedResourceCount: 0,
+        local: { kind: 'card', updated: '12月12日 13:10' },
+        modified: true,
+      },
+      {
+        shareId: 'v4r7t2',
+        title: '现代 CSS 布局与暖纸设计系统实践笔记',
+        contentType: 'article',
+        url: 'https://share.taunote.app/v4r7t2',
+        authorState: 'active',
+        moderation: { state: 'allowed' },
+        reclaiming: false,
+        publishedAt: 1796880000000,
+        publishedLabel: '12月10日',
+        publishedTime: '12月10日 20:14',
+        device: '本机',
+        publishedHere: true,
+        revision: 2,
+        exclusiveBytes: 1_810_000,
+        snapshotBytes: 42_000,
+        exclusiveImageBytes: 1_586_000,
+        customPluginBytes: 182_000,
+        sharedResourceCount: 2,
+        local: { kind: 'article', updated: '12月10日 20:12' },
+        modified: false,
+      },
+      {
+        shareId: 'n6q1w5',
+        title: '2026 Q4 产品路线与桌面端架构取舍记录',
+        contentType: 'doc',
+        url: 'https://share.taunote.app/n6q1w5',
+        authorState: 'active',
+        moderation: { state: 'allowed' },
+        reclaiming: false,
+        publishedAt: 1796360000000,
+        publishedLabel: '12月4日',
+        publishedTime: '12月4日 09:40',
+        device: 'DESKTOP-Work',
+        publishedHere: false,
+        revision: 1,
+        exclusiveBytes: 427_000,
+        snapshotBytes: 63_000,
+        exclusiveImageBytes: 364_000,
+        customPluginBytes: 0,
+        sharedResourceCount: 2,
+        local: null,
+        modified: false,
+      },
+      {
+        shareId: 'p3n9q1',
+        title: '第三方模型 API 免费额度与中转站整理（2026）',
+        contentType: 'article',
+        url: 'https://share.taunote.app/p3n9q1',
+        authorState: 'active',
+        moderation: { state: 'disabled', reason: '包含受限第三方推广跳转链接', at: '12月8日 16:40' },
+        reclaiming: false,
+        publishedAt: 1796180000000,
+        publishedLabel: '12月2日',
+        publishedTime: '12月2日 15:22',
+        device: '本机',
+        publishedHere: true,
+        revision: 1,
+        exclusiveBytes: 156_000,
+        snapshotBytes: 56_000,
+        exclusiveImageBytes: 100_000,
+        customPluginBytes: 0,
+        sharedResourceCount: 0,
+        local: { kind: 'article', updated: '12月2日 15:20' },
+        modified: false,
+      },
+      {
+        shareId: 'z1c5b8',
+        title: 'JavaScript 孤立代理码点与 toWellFormed',
+        contentType: 'card',
+        url: 'https://share.taunote.app/z1c5b8',
+        authorState: 'cancelled',
+        moderation: { state: 'allowed' },
+        reclaiming: false,
+        publishedAt: 1796100000000,
+        publishedLabel: '12月1日',
+        publishedTime: '12月1日 18:03',
+        device: '本机',
+        publishedHere: true,
+        revision: 1,
+        exclusiveBytes: 0,
+        snapshotBytes: 0,
+        exclusiveImageBytes: 0,
+        customPluginBytes: 0,
+        sharedResourceCount: 0,
+        local: { kind: 'card', updated: '12月1日 18:00' },
+        modified: false,
+      },
+      {
+        shareId: 'm9t4e3',
+        title: '本地知识库双向同步方案对比草稿',
+        contentType: 'doc',
+        url: 'https://share.taunote.app/m9t4e3',
+        authorState: 'cancelled',
+        moderation: { state: 'allowed' },
+        reclaiming: true,
+        publishedAt: 1795820000000,
+        publishedLabel: '11月28日',
+        publishedTime: '11月28日 22:15',
+        device: '本机',
+        publishedHere: true,
+        revision: 2,
+        exclusiveBytes: 310_000,
+        snapshotBytes: 18_000,
+        exclusiveImageBytes: 292_000,
+        customPluginBytes: 0,
+        sharedResourceCount: 0,
+        local: { kind: 'doc', updated: '11月28日 22:10' },
+        modified: false,
+      },
+    ],
+  };
+}
+
+/* 场景 2：精准还原用户上传截图里的 2 条真实数据，做前后直接对照 */
+function makeTwoData() {
+  return {
+    libraryName: 'data.db',
+    fetchedAt: '12月12日 13:28',
+    offline: false,
+    overQuota: false,
+    pendingPairings: [],
+    otherSources: [],
+    devices: [
+      { id: 'd1', name: 'MacBook Pro', current: true, granted: '12月1日', lastUsed: '刚刚' },
+      { id: 'd2', name: 'DESKTOP-Work', current: false, granted: '12月1日', lastUsed: '12月1日' },
+    ],
+    usage: {
+      quotaBytes: 10_000_000,
+      usedBytes: 7_000,
+      reservedBytes: 0,
+      reclaimingBytes: 0,
+      breakdown: { snapshots: 7_000, images: 0, customPlugins: 0 },
+    },
+    shares: [
+      {
+        shareId: 'k8m2x9',
+        title: '对未来的个人建议：健康、AI协作与长期主义',
+        contentType: 'card',
+        url: 'https://share.taunote.app/k8m2x9',
+        authorState: 'active',
+        moderation: { state: 'allowed' },
+        reclaiming: false,
+        publishedAt: 1796090000000,
+        publishedLabel: '12月1日',
+        publishedTime: '12月1日 14:12',
+        device: 'DESKTOP-Work',
+        publishedHere: false,
+        revision: 1,
+        exclusiveBytes: 7_000,
+        snapshotBytes: 7_000,
+        exclusiveImageBytes: 0,
+        customPluginBytes: 0,
+        sharedResourceCount: 0,
+        local: { kind: 'card', updated: '12月1日 14:10' },
+        modified: false,
+      },
+      {
+        shareId: 'z1c5b8',
+        title: 'JavaScript 孤立代理码点与 toWellFormed',
+        contentType: 'card',
+        url: 'https://share.taunote.app/z1c5b8',
+        authorState: 'cancelled',
+        moderation: { state: 'allowed' },
+        reclaiming: false,
+        publishedAt: 1796100000000,
+        publishedLabel: '12月1日',
+        publishedTime: '12月1日 18:03',
+        device: '本机',
+        publishedHere: true,
+        revision: 1,
+        exclusiveBytes: 0,
+        snapshotBytes: 0,
+        exclusiveImageBytes: 0,
+        customPluginBytes: 0,
+        sharedResourceCount: 0,
+        local: { kind: 'card', updated: '12月1日 18:00' },
+        modified: false,
+      },
+    ],
+  };
+}
+
+function makeAlertsData() {
+  const d = makeRichData();
+  d.overQuota = true;
+  d.usage = {
+    quotaBytes: 10_000_000,
+    usedBytes: 10_120_000,
+    reservedBytes: 0,
+    reclaimingBytes: 310_000,
+    breakdown: { snapshots: 380_000, images: 9_558_000, customPlugins: 182_000 },
+  };
+  d.pendingPairings = [
+    { pairingId: 'p1', deviceName: 'iPad Pro', code: '482915', createdAt: '12月12日 13:26' },
+  ];
+  d.otherSources = [
+    { sourceId: 'old-1', libraryName: 'data.db', shareCount: 3, usedBytes: 840_000 },
+  ];
+  return d;
+}
+
+/* ==========================================================================
+   Application State
+   ========================================================================== */
+const state = {
+  layout: 'A',          // 'A' | 'B'
+  scene: 'rich',        // 'rich' | 'two' | 'alerts' | 'states'
+  subState: 'empty',    // 'empty' | 'needs-pairing' | 'pairing' | 'revoked' | 'error'
+  mode: 'light',
+  data: makeRichData(),
+  filter: 'all',        // 'all' | 'public' | 'modified' | 'disabled' | 'cancelled'
+  typeFilter: 'all',    // 'all' | 'card' | 'article' | 'doc'
+  sort: 'published',    // 'published' | 'bytes' | 'title'
+  search: '',
+  selectedId: null,
+  cancelledCollapsed: false,
+  copiedId: null,
+  refreshing: false,
+  openMenu: null,       // { type, id?, rect }
+  dialog: null,         // { type, payload? }
+};
+
+function rowState(row) {
+  if (row.authorState === 'cancelled') return row.reclaiming ? 'reclaiming' : 'cancelled';
+  if (row.moderation.state === 'disabled') return 'disabled';
+  return 'public';
+}
+
+function loadScene(scene) {
+  state.scene = scene;
+  state.filter = 'all';
+  state.typeFilter = 'all';
+  state.sort = 'published';
+  state.search = '';
+  state.openMenu = null;
+  state.dialog = null;
+  state.cancelledCollapsed = false;
+  if (scene === 'rich') {
+    state.data = makeRichData();
+    state.selectedId = null;
+  } else if (scene === 'two') {
+    state.data = makeTwoData();
+    state.selectedId = null;
+  } else if (scene === 'alerts') {
+    state.data = makeAlertsData();
+    state.selectedId = null;
+  } else {
+    state.data = makeTwoData();
+    state.selectedId = null;
+  }
+  render();
+}
+
+/* ==========================================================================
+   Render Static Chrome
+   ========================================================================== */
+function initStaticChrome() {
+  const navMap = {
+    home: ['flame', '今日'],
+    diary: ['pen', '日记'],
+    cards: ['layers', '卡片库'],
+    articles: ['fileText', '文章'],
+    projects: ['folderKanban', '项目'],
+    collab: ['users', '协作'],
+    'public-share': ['earth', '公开分享'],
+    publish: ['send', '发布'],
+    plugins: ['blocks', '插件中心'],
+    settings: ['sliders', '设置'],
+  };
+  document.querySelectorAll('.nav-item[data-nav]').forEach(el => {
+    const [ic, label] = navMap[el.dataset.nav];
+    el.innerHTML = `${icon(ic, 15)}<span>${label}</span>`;
+    el.addEventListener('click', () => {
+      if (el.dataset.nav !== 'public-share') showToast(`当前设计稿聚焦「公开分享」页`);
+    });
+  });
+  document.getElementById('tbBack').innerHTML = icon('chevLeft', 15);
+  document.getElementById('tbFwd').innerHTML = icon('chevRight', 15);
+  document.getElementById('tbCrumb').innerHTML = `<span>公开分享</span>`;
+  document.getElementById('tbRight').innerHTML = `
+    <button type="button" class="icon-btn sm" title="全局搜索 (⌘K)" onclick="showToast('命令面板 ⌘K')">${icon('search', 14)}</button>
+    <button type="button" class="icon-btn sm" title="AI 助手" onclick="showToast('右侧辅助栏')">${icon('message', 14)}</button>
+  `;
+}
+
+/* ==========================================================================
+   Toast Helper
+   ========================================================================== */
+function showToast(msg) {
+  const wrap = document.getElementById('toastWrap');
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.innerHTML = `${icon('check', 14)}<span>${esc(msg)}</span>`;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 2200);
+}
+
+/* ==========================================================================
+   Core Rendering
+   ========================================================================== */
+function computeRows() {
+  const q = state.search.trim().toLowerCase();
+  return state.data.shares
+    .filter(r => {
+      if (q && !r.title.toLowerCase().includes(q) && !r.url.toLowerCase().includes(q)) return false;
+      if (state.typeFilter !== 'all' && r.contentType !== state.typeFilter) return false;
+      const st = rowState(r);
+      if (state.filter === 'all') return true;
+      if (state.filter === 'modified') return st === 'public' && r.modified;
+      if (state.filter === 'cancelled') return st === 'cancelled' || st === 'reclaiming';
+      return st === state.filter;
+    })
+    .sort((a, b) => {
+      if (state.sort === 'bytes') return b.exclusiveBytes - a.exclusiveBytes || b.publishedAt - a.publishedAt;
+      if (state.sort === 'title') return a.title.localeCompare(b.title, 'zh-CN');
+      return b.publishedAt - a.publishedAt;
+    });
+}
+
+function renderUsageMeter(usage, overQuota) {
+  const occupied = usage.usedBytes + usage.reservedBytes + usage.reclaimingBytes;
+  const total = Math.max(usage.quotaBytes, occupied);
+  const pct = v => (v <= 0 ? 0 : Math.min(100, (v / total) * 100));
+  const usedW = usage.usedBytes > 0 ? Math.max(1.2, pct(usage.usedBytes)) : 0;
+  const resW = usage.reservedBytes > 0 ? Math.max(1.2, pct(usage.reservedBytes)) : 0;
+  const recW = usage.reclaimingBytes > 0 ? Math.max(1.2, pct(usage.reclaimingBytes)) : 0;
+  return `
+    <div class="meter-track" role="meter" aria-label="分享空间用量" aria-valuemin="0" aria-valuemax="${usage.quotaBytes}" aria-valuenow="${occupied}">
+      ${usedW ? `<i class="meter-seg used ${overQuota ? 'over' : ''}" style="width:${usedW}%"></i>` : ''}
+      ${resW ? `<i class="meter-seg reserved" style="width:${resW}%"></i>` : ''}
+      ${recW ? `<i class="meter-seg reclaiming" style="width:${recW}%"></i>` : ''}
+    </div>
+  `;
+}
+
+function renderPaperHeader() {
+  const d = state.data;
+  const isReady = state.scene !== 'states';
+  const activeCount = d.shares.filter(r => r.authorState === 'active').length;
+  const modCount = d.shares.filter(r => r.authorState === 'active' && r.modified).length;
+
+  return `
+    <header class="paper-head">
+      <h1>公开分享</h1>
+      <span class="db-pill" title="当前资料库">${icon('database', 12)}<span>${esc(d.libraryName)}</span></span>
+      ${isReady ? `
+        <div class="head-summary">
+          <span class="sep">·</span>
+          <span><b class="tnum">${activeCount}</b> 条公开链接</span>
+          ${modCount > 0 ? `<span class="sep">·</span><span class="warn-num tnum">${modCount} 条待更新</span>` : ''}
+        </div>
+        <div class="head-right">
+          <div class="search-box">
+            ${icon('search', 13, 'ico-lead')}
+            <input id="searchInput" type="text" value="${esc(state.search)}" placeholder="搜索标题或链接" aria-label="搜索标题或链接" />
+            ${state.search ? `<button type="button" class="search-clear" id="btnClearSearch" aria-label="清空搜索">${icon('x', 12)}</button>` : ''}
+          </div>
+          <span class="refresh-meta tnum">${d.offline ? '离线缓存' : esc(d.fetchedAt) + ' 刷新'}</span>
+          <button type="button" class="icon-btn" id="btnRefresh" title="刷新列表" aria-label="刷新列表">
+            ${icon('refresh', 14, state.refreshing ? 'spinning' : '')}
+          </button>
+        </div>
+      ` : ''}
+    </header>
+  `;
+}
+
+function renderNotices() {
+  const d = state.data;
+  const list = [];
+
+  if (d.offline) {
+    list.push(`
+      <div class="notice">
+        <span class="notice-ico">${icon('wifiOff', 15)}</span>
+        <div class="notice-body">
+          <div class="notice-title">当前离线，显示的是 ${esc(d.fetchedAt)} 的缓存记录</div>
+          <div class="notice-desc">仍可浏览链接与本地原文，恢复联网后才能更新或取消分享。</div>
+        </div>
+        <div class="notice-actions">
+          <button type="button" class="btn sm" data-action="toggle-offline">恢复联网</button>
+        </div>
+      </div>
+    `);
+  }
+
+  for (const req of d.pendingPairings) {
+    list.push(`
+      <div class="notice warn">
+        <span class="notice-ico">${icon('keyRound', 15)}</span>
+        <div class="notice-body">
+          <div class="notice-title">
+            <span>「${esc(req.deviceName)}」请求管理本资料库的分享</span>
+            <span class="notice-code">${esc(req.code.slice(0, 3))} ${esc(req.code.slice(3))}</span>
+          </div>
+          <div class="notice-desc">请核对对方设备上的配对码完全一致后再同意；授权后可查看、更新与取消全部分享。</div>
+        </div>
+        <div class="notice-actions">
+          <button type="button" class="btn sm ghost" data-action="decide-pair" data-id="${req.pairingId}" data-ok="0">拒绝</button>
+          <button type="button" class="btn sm primary" data-action="decide-pair" data-id="${req.pairingId}" data-ok="1">同意</button>
+        </div>
+      </div>
+    `);
+  }
+
+  if (d.overQuota) {
+    const occ = d.usage.usedBytes + d.usage.reservedBytes + d.usage.reclaimingBytes;
+    list.push(`
+      <div class="notice danger">
+        <span class="notice-ico">${icon('hardDrive', 15)}</span>
+        <div class="notice-body">
+          <div class="notice-title">分享空间已超额（${fmtBytes(occ)} / ${fmtBytes(d.usage.quotaBytes)}）</div>
+          <div class="notice-desc">已有分享照常公开，也可取消和清理；新发布与增加内容的更新暂停，直到用量低于额度。</div>
+        </div>
+        <div class="notice-actions">
+          <button type="button" class="btn sm" data-action="open-usage">查看明细</button>
+        </div>
+      </div>
+    `);
+  }
+
+  if (state.layout === 'A') {
+    for (const src of d.otherSources) {
+      list.push(`
+        <div class="notice info">
+          <span class="notice-ico">${icon('history', 15)}</span>
+          <div class="notice-body">
+            <div class="notice-title">还有 ${src.shareCount} 条分享属于覆盖前的资料库「${esc(src.libraryName)}」</div>
+            <div class="notice-desc">下载远端数据库后，本机仍保留对原分享空间的管理权。可继续查看管理，或与当前空间合并（共用一份 10 MB 额度）。</div>
+          </div>
+          <div class="notice-actions">
+            <button type="button" class="btn sm" data-action="open-merge" data-id="${src.sourceId}">合并…</button>
+          </div>
+        </div>
+      `);
+    }
+  }
+
+  if (state.scene === 'alerts' && !d.offline) {
+    list.push(`
+      <div style="display:flex;justify-content:flex-end;margin-top:-2px;">
+        <button type="button" class="link-btn" data-action="toggle-offline" style="font-size:11.5px;color:var(--tau-ink-3);">切换离线缓存态预览</button>
+      </div>
+    `);
+  }
+
+  return list.length ? `<div class="notices">${list.join('')}</div>` : '';
+}
+
+function renderLedgerBand() {
+  const d = state.data;
+  const u = d.usage;
+  const occ = u.usedBytes + u.reservedBytes + u.reclaimingBytes;
+  const free = Math.max(0, u.quotaBytes - occ);
+  const parts = [];
+  if (u.breakdown.snapshots > 0) parts.push(`正文 ${fmtBytes(u.breakdown.snapshots)}`);
+  if (u.breakdown.images > 0) parts.push(`图片去重 ${fmtBytes(u.breakdown.images)}`);
+  if (u.breakdown.customPlugins > 0) parts.push(`本地插件 ${fmtBytes(u.breakdown.customPlugins)}`);
+  if (u.reclaimingBytes > 0) parts.push(`<span class="dot-seg"><i style="background:var(--tau-ink-3);opacity:.65"></i>待回收 ${fmtBytes(u.reclaimingBytes)}</span>`);
+  if (!d.overQuota && parts.length <= 2) parts.push(`剩余 ${fmtBytes(free)}`);
+
+  const pendingCount = d.pendingPairings.length;
+  return `
+    <div class="ledger-band" aria-label="空间与设备概览">
+      <div class="ledger-cell">
+        <div class="ledger-top">
+          <span class="k">${icon('hardDrive', 14)}<span>分享空间</span></span>
+          <span class="val tnum ${d.overQuota ? 'over' : ''}"><b>${fmtBytes(occ)}</b> / ${fmtBytes(u.quotaBytes)}</span>
+          <button type="button" class="link-btn" data-action="open-usage">明细${icon('chevRight', 13)}</button>
+        </div>
+        ${renderUsageMeter(u, d.overQuota)}
+        <div class="ledger-sub tnum">${parts.join('<span>·</span>')}</div>
+      </div>
+      <div class="ledger-cell">
+        <div class="ledger-top">
+          <span class="k">${icon('laptop', 14)}<span>可管理设备</span></span>
+          <span class="val tnum">${d.devices.length} 台</span>
+          <button type="button" class="link-btn" data-action="open-devices">管理${icon('chevRight', 13)}</button>
+        </div>
+        <div class="device-chips">
+          ${d.devices.map(dev => `
+            <span class="dev-chip ${dev.current ? 'current' : ''}" title="${esc(dev.name)} · 最近使用 ${esc(dev.lastUsed)}">
+              ${dev.current ? '<i class="cur-dot"></i>' : ''}
+              <span>${dev.current ? '本机 · ' : ''}${esc(dev.name)}</span>
+            </span>
+          `).join('')}
+          ${pendingCount > 0 ? `<button type="button" class="dev-chip pending-chip" data-action="open-devices">+${pendingCount} 待确认</button>` : ''}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderToolbar() {
+  const shares = state.data.shares;
+  const counts = {
+    all: shares.length,
+    public: shares.filter(r => rowState(r) === 'public').length,
+    modified: shares.filter(r => rowState(r) === 'public' && r.modified).length,
+    disabled: shares.filter(r => rowState(r) === 'disabled').length,
+    cancelled: shares.filter(r => { const s = rowState(r); return s === 'cancelled' || s === 'reclaiming'; }).length,
+  };
+  const typeLabel = state.typeFilter === 'all' ? '全部类型' : TYPE_META[state.typeFilter].label;
+  const sortLabel = state.sort === 'published' ? '最近发布' : state.sort === 'bytes' ? '独占空间' : '按标题';
+
+  return `
+    <div class="toolbar">
+      <div class="toolbar-pills" role="group" aria-label="按状态筛选">
+        <button type="button" class="fpill ${state.filter === 'all' ? 'on' : ''}" data-filter="all">全部 <em>${counts.all}</em></button>
+        <button type="button" class="fpill ${state.filter === 'public' ? 'on' : ''}" data-filter="public">公开中 <em>${counts.public}</em></button>
+        ${counts.modified > 0 ? `<button type="button" class="fpill warn-tone ${state.filter === 'modified' ? 'on' : ''}" data-filter="modified">待更新 <em>${counts.modified}</em></button>` : ''}
+        ${counts.disabled > 0 ? `<button type="button" class="fpill danger-tone ${state.filter === 'disabled' ? 'on' : ''}" data-filter="disabled">平台停用 <em>${counts.disabled}</em></button>` : ''}
+        ${counts.cancelled > 0 ? `<button type="button" class="fpill ${state.filter === 'cancelled' ? 'on' : ''}" data-filter="cancelled">已取消 <em>${counts.cancelled}</em></button>` : ''}
+      </div>
+      <div class="toolbar-right">
+        <button type="button" class="drop-btn ${state.openMenu?.type === 'type' ? 'open' : ''}" data-menu="type">
+          ${icon('filter', 13)}<span>${typeLabel}</span>${icon('chevDown', 13)}
+        </button>
+        <button type="button" class="drop-btn ${state.openMenu?.type === 'sort' ? 'open' : ''}" data-menu="sort">
+          ${icon('arrowUpDown', 13)}<span>${sortLabel}</span>${icon('chevDown', 13)}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderShareRow(row) {
+  const st = rowState(row);
+  const active = row.authorState === 'active';
+  const tm = TYPE_META[row.contentType];
+  const shortUrl = row.url.replace(/^https?:\/\//, '');
+  const canUpdate = active && st !== 'disabled' && Boolean(row.local) && !state.data.offline;
+  const selected = state.selectedId === row.shareId;
+  const copied = state.copiedId === row.shareId;
+
+  const statusHtml = st === 'public'
+    ? `<span class="status-pill public"><i></i>公开中</span>`
+    : st === 'disabled'
+      ? `<span class="status-pill disabled"><i></i>平台停用</span>`
+      : st === 'reclaiming'
+        ? `<span class="status-pill reclaiming"><i></i>回收中</span>`
+        : `<span class="status-pill cancelled"><i></i>已取消</span>`;
+
+  let subParts = [];
+  if (st === 'public') {
+    subParts.push(`<span class="srow-url live" data-copy-url="${esc(row.url)}" data-id="${row.shareId}" title="点击复制链接">${esc(shortUrl)}</span>`);
+    subParts.push(`<span>${tm.label}</span>`);
+    if (!row.local) {
+      subParts.push(`<span class="inline-flag ghost-warn">${icon('fileQuestion', 12)}本机无原文</span>`);
+    } else if (row.sharedResourceCount > 0) {
+      subParts.push(`<span>共用 ${row.sharedResourceCount} 项资源</span>`);
+    }
+  } else if (st === 'disabled') {
+    subParts.push(`<span class="srow-url struck">${esc(shortUrl)}</span>`);
+    subParts.push(`<span>${tm.label}</span>`);
+    subParts.push(`<span class="srow-reason">原因：${esc(row.moderation.reason || '未说明')}</span>`);
+  } else if (st === 'reclaiming') {
+    subParts.push(`<span>链接已失效</span>`);
+    subParts.push(`<span>${tm.label}</span>`);
+    subParts.push(`<span>独占资源约 1 天内清理释放</span>`);
+  } else {
+    subParts.push(`<span>链接已失效</span>`);
+    subParts.push(`<span>${tm.label}</span>`);
+  }
+
+  return `
+    <div class="srow ${selected ? 'selected' : ''} ${!active ? 'muted' : ''}" role="row" tabindex="0" data-row-id="${row.shareId}">
+      <div class="srow-main">
+        <span class="type-ico" title="${tm.label}">${icon(tm.ico, 16)}</span>
+        <div class="srow-text">
+          <div class="srow-title-line">
+            <span class="srow-title">${esc(row.title)}</span>
+            ${row.modified && active ? `<span class="inline-flag warn">有未更新修改</span>` : ''}
+          </div>
+          <div class="srow-sub">${subParts.join('<span aria-hidden="true">·</span>')}</div>
+        </div>
+      </div>
+      <div>${statusHtml}</div>
+      <div class="pub-cell">
+        <span class="pub-date tnum">${esc(row.publishedLabel)}</span>
+        <span class="pub-dev" title="${esc(row.device)}">${esc(row.device)}</span>
+      </div>
+      <div class="size-cell">
+        <span class="size-main tnum ${row.exclusiveBytes === 0 ? 'zero' : ''}">${fmtBytes(row.exclusiveBytes)}</span>
+        ${active && row.sharedResourceCount > 0 ? `<span class="size-shared tnum">+ ${row.sharedResourceCount} 共用</span>` : ''}
+      </div>
+      <div class="act-cell" data-stop="1">
+        ${row.modified && canUpdate ? `
+          <button type="button" class="btn xs soft" data-action="update-row" data-id="${row.shareId}" title="同步最新正文到公开链接">更新</button>
+        ` : ''}
+        ${active && st !== 'disabled' ? `
+          <button type="button" class="icon-btn sm ${copied ? 'ok' : ''}" data-action="copy-row" data-id="${row.shareId}" title="复制链接" aria-label="复制链接">
+            ${icon(copied ? 'check' : 'copy', 14)}
+          </button>
+        ` : st === 'disabled' ? `
+          <button type="button" class="icon-btn sm" data-action="inspect-row" data-id="${row.shareId}" title="查看停用原因" aria-label="查看停用原因">
+            ${icon('info', 14)}
+          </button>
+        ` : ''}
+        <button type="button" class="icon-btn sm" data-menu="row" data-id="${row.shareId}" title="更多操作" aria-label="更多操作">
+          ${icon('more', 15)}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderListSection() {
+  const rows = computeRows();
+  if (rows.length === 0) {
+    return `
+      <div class="empty-stage" style="padding:48px 16px;">
+        <div class="empty-card">
+          <span class="empty-icon mute">${icon('search', 22)}</span>
+          <h2>没有符合条件的分享</h2>
+          <p>尝试更换关键词，或清空状态与类型筛选。</p>
+          <div class="empty-actions">
+            <button type="button" class="btn sm" data-action="clear-filters">重置筛选</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const splitCancelled = state.filter === 'all';
+  const primaryRows = splitCancelled ? rows.filter(r => r.authorState === 'active') : rows;
+  const cancelledRows = splitCancelled ? rows.filter(r => r.authorState === 'cancelled') : [];
+
+  const compact = (state.layout === 'A' && Boolean(state.selectedId)) || state.layout === 'B';
+
+  return `
+    <div class="list-wrap ${compact ? 'compact-list' : ''}" role="table" aria-label="公开分享列表">
+      <div class="list-head" role="row">
+        <span>内容与链接</span>
+        <span>状态</span>
+        <button type="button" class="sort-col ${state.sort === 'published' ? 'on' : ''}" data-sort="published">
+          最近发布 ${state.sort === 'published' ? icon('arrowDown', 11) : ''}
+        </button>
+        <button type="button" class="sort-col r ${state.sort === 'bytes' ? 'on' : ''}" data-sort="bytes">
+          独占空间 ${state.sort === 'bytes' ? icon('arrowDown', 11) : ''}
+        </button>
+        <span></span>
+      </div>
+
+      ${primaryRows.length > 0 ? `
+        <div class="list-rows">
+          ${primaryRows.map(renderShareRow).join('')}
+        </div>
+      ` : ''}
+
+      ${cancelledRows.length > 0 ? `
+        <div class="section-fold">
+          <button type="button" class="fold-head ${state.cancelledCollapsed ? 'collapsed' : ''}" data-action="toggle-cancelled">
+            ${icon('chevDown', 13, 'chev')}
+            <span>已取消</span>
+            <span class="fold-cnt">${cancelledRows.length}</span>
+            <span class="fold-hint">链接已失效，保留记录以追踪空间回收</span>
+          </button>
+          ${!state.cancelledCollapsed ? `<div class="list-rows">${cancelledRows.map(renderShareRow).join('')}</div>` : ''}
+        </div>
+      ` : ''}
+    </div>
+
+    <div class="list-footnote">
+      <div class="list-footnote-inner">
+        ${icon('sparkles', 13)}
+        <span>在任意卡片、文章或项目文档的 ⋯ 菜单选择「公开分享」，即可将当前版本发布为公开链接；修改原文后需手动更新。</span>
+      </div>
+    </div>
+  `;
+}
+
+/* ==========================================================================
+   Right Pane: Item Inspector（方案 A 抽屉 & 方案 B 详情态共用）
+   ========================================================================== */
+function renderInspectorPane(row, showBackToOverview) {
+  const st = rowState(row);
+  const active = row.authorState === 'active';
+  const tm = TYPE_META[row.contentType];
+  const shortUrl = row.url.replace(/^https?:\/\//, '');
+  const canUpdate = active && st !== 'disabled' && Boolean(row.local) && !state.data.offline;
+  const copied = state.copiedId === row.shareId;
+
+  const statusPill = st === 'public'
+    ? `<span class="status-pill public"><i></i>公开中</span>`
+    : st === 'disabled'
+      ? `<span class="status-pill disabled"><i></i>平台停用</span>`
+      : st === 'reclaiming'
+        ? `<span class="status-pill reclaiming"><i></i>正在回收空间</span>`
+        : `<span class="status-pill cancelled"><i></i>已取消</span>`;
+
+  return `
+    <aside class="side-pane" aria-label="分享详情">
+      ${showBackToOverview ? `
+        <div class="pane-head-back">
+          <button type="button" class="btn xs ghost" data-action="close-inspect">${icon('chevLeft', 13)}<span>返回空间概览</span></button>
+          <span class="tnum" style="font-size:11.5px;color:var(--tau-ink-3);">第 ${row.revision} 版</span>
+        </div>
+      ` : ''}
+      <div class="pane-head">
+        <span class="type-ico">${icon(tm.ico, 16)}</span>
+        <div class="pane-title-wrap">
+          <h2 class="pane-title">${esc(row.title)}</h2>
+          <div class="pane-meta">
+            ${statusPill}
+            <span>${tm.label}</span>
+            ${!showBackToOverview ? `<span class="tnum">· 第 ${row.revision} 版</span>` : ''}
+          </div>
+        </div>
+        ${!showBackToOverview ? `<button type="button" class="icon-btn sm" data-action="close-inspect" title="关闭详情" aria-label="关闭详情">${icon('x', 14)}</button>` : ''}
+      </div>
+
+      ${active && row.modified && st !== 'disabled' ? `
+        <div class="pane-sec">
+          <div class="callout warn">
+            <div class="callout-head">${icon('cloudUpload', 14)}<span>原文有未同步的修改</span></div>
+            <div>公开链接仍展示 ${esc(row.publishedTime)} 发布的快照。手动更新会原地替换同一链接的内容。</div>
+            <div>
+              <button type="button" class="btn sm primary" data-action="update-row" data-id="${row.shareId}" ${!canUpdate ? 'disabled' : ''}>立即更新分享</button>
+            </div>
+          </div>
+        </div>
+      ` : ''}
+
+      ${st === 'disabled' ? `
+        <div class="pane-sec">
+          <div class="callout danger">
+            <div class="callout-head">${icon('shieldOff', 14)}<span>已被平台停止公开</span></div>
+            <div>原因：${esc(row.moderation.reason || '未说明')}（${esc(row.moderation.at)}）。访客当前看到「此内容已停止公开」，作者更新不会自动恢复。</div>
+            <div>
+              <button type="button" class="btn sm" onclick="showToast('已打开反馈窗口并附上分享链接')">反馈异议</button>
+            </div>
+          </div>
+        </div>
+      ` : ''}
+
+      ${active ? `
+        <div class="pane-sec">
+          <div class="pane-sec-head"><span class="pane-sec-title">公开链接</span></div>
+          <div class="url-row">
+            <span title="${esc(row.url)}">${esc(shortUrl)}</span>
+            <button type="button" class="icon-btn sm ${copied ? 'ok' : ''}" data-action="copy-row" data-id="${row.shareId}" title="复制链接">${icon(copied ? 'check' : 'copy', 14)}</button>
+            <button type="button" class="icon-btn sm" data-action="open-browser" data-id="${row.shareId}" title="在浏览器打开">${icon('externalLink', 14)}</button>
+          </div>
+        </div>
+      ` : `
+        <div class="pane-sec">
+          <div class="callout">
+            <div class="callout-head">${icon('linkOff', 14)}<span>链接已失效</span></div>
+            <div>${st === 'reclaiming' ? `这条分享的独占资源（${fmtBytes(row.exclusiveBytes)}）正在等待清理，约 1 天后释放；其他分享仍在引用的资源会保留。` : '链接已失效，原有独占资源已回收完成。重新分享同一篇文档会生成新链接。'}</div>
+          </div>
+        </div>
+      `}
+
+      <div class="pane-sec">
+        <div class="pane-sec-head"><span class="pane-sec-title">关联原文</span></div>
+        ${row.local ? `
+          <div class="local-card">
+            <div class="local-card-info">
+              <div class="local-card-title">${tm.label} · 位于当前资料库</div>
+              <div class="local-card-sub tnum">原文最近编辑：${esc(row.local.updated)}</div>
+            </div>
+            <button type="button" class="btn xs" data-action="open-original" data-id="${row.shareId}">打开原文</button>
+          </div>
+        ` : `
+          <div class="callout warn">
+            <div class="callout-head">${icon('fileQuestion', 14)}<span>本机找不到原文</span></div>
+            <div>原文可能已在其他设备删除或被整库覆盖。仍可复制链接、在浏览器查看和取消分享，但不能用本机内容更新它。</div>
+          </div>
+        `}
+      </div>
+
+      <div class="pane-sec">
+        <div class="pane-sec-head">
+          <span class="pane-sec-title">资源与空间占用</span>
+          <span class="tnum" style="font-size:12px;color:var(--tau-ink-2);">独占 ${fmtBytes(row.exclusiveBytes)}</span>
+        </div>
+        <div class="kv-list">
+          <div class="kv"><span class="k">正文快照</span><span class="v">${fmtBytes(row.snapshotBytes)}</span></div>
+          <div class="kv"><span class="k">独占图片</span><span class="v">${fmtBytes(row.exclusiveImageBytes)}</span></div>
+          ${row.customPluginBytes > 0 ? `<div class="kv"><span class="k">本地插件构建</span><span class="v">${fmtBytes(row.customPluginBytes)}</span></div>` : ''}
+          <div class="kv"><span class="k mute">与其他分享共用资源</span><span class="v mute">${row.sharedResourceCount} 项</span></div>
+        </div>
+        <div style="font-size:11.5px;color:var(--tau-ink-3);line-height:1.55;">
+          共用资源在空间总量里只计一次，取消这篇分享时会自动保留。
+        </div>
+      </div>
+
+      <div class="pane-sec">
+        <div class="pane-sec-head"><span class="pane-sec-title">发布记录</span></div>
+        <div class="kv-list">
+          <div class="kv"><span class="k">最近发布</span><span class="v">${esc(row.publishedTime)}</span></div>
+          <div class="kv"><span class="k">发布设备</span><span class="v">${esc(row.device)}</span></div>
+        </div>
+      </div>
+
+      ${active ? `
+        <div class="pane-foot">
+          <button type="button" class="btn sm danger-ghost" data-action="ask-cancel" data-id="${row.shareId}" ${state.data.offline ? 'disabled' : ''}>
+            ${icon('linkOff', 14)}<span>取消分享…</span>
+          </button>
+          ${st !== 'disabled' && !row.modified ? `
+            <button type="button" class="btn sm" data-action="update-row" data-id="${row.shareId}" ${!canUpdate ? 'disabled' : ''}>
+              ${icon('cloudUpload', 14)}<span>重新发布</span>
+            </button>
+          ` : ''}
+        </div>
+      ` : ''}
+    </aside>
+  `;
+}
+
+/* ==========================================================================
+   Right Rail Overview（方案 B 常驻右栏默认态：空间明细 + 设备 + 旧空间）
+   ========================================================================== */
+function renderSpaceRail() {
+  const d = state.data;
+  const u = d.usage;
+  const occ = u.usedBytes + u.reservedBytes + u.reclaimingBytes;
+  const activeCount = d.shares.filter(r => r.authorState === 'active').length;
+
+  return `
+    <aside class="side-pane" aria-label="空间与设备概览">
+      <div class="pane-sec">
+        <div class="pane-sec-head">
+          <span class="pane-sec-title">${icon('hardDrive', 14)}<span>分享空间</span></span>
+          <span class="tnum" style="font-size:12.5px;color:${d.overQuota ? 'var(--tau-danger)' : 'var(--tau-ink-1)'};font-weight:600;">
+            ${fmtBytes(occ)} <span style="font-weight:400;color:var(--tau-ink-3);">/ ${fmtBytes(u.quotaBytes)}</span>
+          </span>
+        </div>
+        ${renderUsageMeter(u, d.overQuota)}
+        <div class="kv-list" style="margin-top:4px;">
+          <div class="kv"><span class="k">正文快照（${activeCount} 篇）</span><span class="v">${fmtBytes(u.breakdown.snapshots)}</span></div>
+          <div class="kv"><span class="k">图片（去重后）</span><span class="v">${fmtBytes(u.breakdown.images)}</span></div>
+          <div class="kv"><span class="k">本地插件</span><span class="v">${fmtBytes(u.breakdown.customPlugins)}</span></div>
+          ${u.reservedBytes > 0 ? `<div class="kv"><span class="k mute">进行中预占</span><span class="v mute">${fmtBytes(u.reservedBytes)}</span></div>` : ''}
+          ${u.reclaimingBytes > 0 ? `<div class="kv"><span class="k mute">待回收（约 1 天内释放）</span><span class="v mute">${fmtBytes(u.reclaimingBytes)}</span></div>` : ''}
+        </div>
+        <div style="font-size:11.5px;color:var(--tau-ink-3);line-height:1.55;">
+          外链图片和插件中心发行不占空间；同一张图片被多篇引用只计一次。
+        </div>
+      </div>
+
+      <div class="pane-sec">
+        <div class="pane-sec-head">
+          <span class="pane-sec-title">${icon('laptop', 14)}<span>可管理设备</span></span>
+          <span class="tnum" style="font-size:11.5px;color:var(--tau-ink-3);">${d.devices.length} 台</span>
+        </div>
+        <div>
+          ${d.devices.map(dev => `
+            <div class="rail-dev">
+              <span class="rail-dev-ico">${icon('laptop', 15)}</span>
+              <div class="rail-dev-info">
+                <div class="rail-dev-name">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(dev.name)}</span>
+                  ${dev.current ? '<span class="cur">本机</span>' : ''}
+                </div>
+                <div class="rail-dev-sub tnum">${dev.current ? '首次关联 ' + esc(dev.granted) : '最近使用 ' + esc(dev.lastUsed)}</div>
+              </div>
+              ${!dev.current ? `<button type="button" class="btn xs danger-ghost" data-action="ask-revoke" data-id="${dev.id}">移除</button>` : ''}
+            </div>
+          `).join('')}
+        </div>
+      </div>
+
+      ${d.otherSources.length > 0 ? `
+        <div class="pane-sec">
+          <div class="pane-sec-head">
+            <span class="pane-sec-title">${icon('history', 14)}<span>覆盖前的分享空间</span></span>
+          </div>
+          ${d.otherSources.map(src => `
+            <div class="callout">
+              <div>资料库「${esc(src.libraryName)}」覆盖前保留 <b>${src.shareCount}</b> 条分享（${fmtBytes(src.usedBytes)}）。</div>
+              <div>
+                <button type="button" class="btn sm" data-action="open-merge" data-id="${src.sourceId}">查看并合并…</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+
+      <div class="pane-sec" style="margin-top:auto;">
+        <div style="font-size:11.5px;color:var(--tau-ink-3);line-height:1.6;">
+          点选左侧任意一条分享，即可在此处查看公开链接、原文关联与独占资源占用明细。
+        </div>
+      </div>
+    </aside>
+  `;
+}
+
+/* ==========================================================================
+   Scene 4: Non-Ready States（空态 / 需配对 / 等待配对 / 移除授权 / 失败）
+   ========================================================================== */
+function renderNonReadyStates() {
+  const tabs = [
+    ['empty', '首次空态'],
+    ['needs-pairing', '需关联设备'],
+    ['pairing', '等待配对确认'],
+    ['revoked', '授权已被移除'],
+    ['error', '连接失败'],
+  ];
+
+  let inner = '';
+  if (state.subState === 'empty') {
+    inner = `
+      <div class="empty-card">
+        <span class="empty-icon">${icon('earth', 24)}</span>
+        <h2>还没有公开分享</h2>
+        <p>在任意卡片、文章或项目文档的 ⋯ 菜单中选择「公开分享」，即可将当前版本发布为任何人可打开的只读链接。</p>
+        <div class="empty-actions">
+          <button type="button" class="btn sm" data-action="open-pairing">在其他设备上分享过？关联这台设备</button>
+        </div>
+        <div class="how-steps">
+          <div class="how-step"><b>1. 快照发布</b><span>只上传当前正文与必要图片，私有笔记不会外泄</span></div>
+          <div class="how-step"><b>2. 手动更新</b><span>后续编辑原文不自动同步，确认后原地更新同一链接</span></div>
+          <div class="how-step"><b>3. 10 MB 空间</b><span>多篇共用图片去重计数，随时可取消分享释放</span></div>
+        </div>
+      </div>
+    `;
+  } else if (state.subState === 'needs-pairing') {
+    inner = `
+      <div class="empty-card">
+        <span class="empty-icon warn">${icon('keyRound', 24)}</span>
+        <h2>这台设备还不能管理本资料库的分享</h2>
+        <p>资料库「data.db」已在其他设备上发布过分享。在已关联的设备上核对配对码并同意后，这台设备就能查看并管理全部分享。</p>
+        <div class="empty-actions">
+          <button type="button" class="btn primary" data-action="open-pairing">关联这台设备</button>
+        </div>
+      </div>
+    `;
+  } else if (state.subState === 'pairing') {
+    inner = `
+      <div class="empty-card">
+        <span class="empty-icon warn">${icon('keyRound', 24)}</span>
+        <h2>正在等待另一台设备确认</h2>
+        <p>在已经能管理分享的设备上打开侧栏「公开分享」，确认两边配对码一致后点击「同意」。</p>
+        <div class="pair-code-box tnum">619 304</div>
+        <p style="font-size:12px;color:var(--tau-ink-3);">13:38 前有效 · 正在等待确认…</p>
+        <div class="empty-actions">
+          <button type="button" class="btn ghost sm" data-sub="needs-pairing">取消配对</button>
+          <button type="button" class="btn sm" onclick="loadScene('rich');showToast('已关联本机，正在同步分享列表')">模拟对方已同意</button>
+        </div>
+      </div>
+    `;
+  } else if (state.subState === 'revoked') {
+    inner = `
+      <div class="empty-card">
+        <span class="empty-icon danger">${icon('shieldOff', 24)}</span>
+        <h2>这台设备的分享管理权已被移除</h2>
+        <p>可能在另一台设备的「可管理设备」中移除了本机。已发布的公开分享不受影响，重新关联后即可继续管理。</p>
+        <div class="empty-actions">
+          <button type="button" class="btn primary" data-action="open-pairing">重新关联</button>
+        </div>
+      </div>
+    `;
+  } else {
+    inner = `
+      <div class="empty-card">
+        <span class="empty-icon mute">${icon('cloudOff', 24)}</span>
+        <h2>无法读取分享列表</h2>
+        <p>连接分享服务超时（NETWORK_TIMEOUT）。你已发布的公开分享不会受到影响，稍后可重试。</p>
+        <div class="empty-actions">
+          <button type="button" class="btn primary" onclick="loadScene('rich');showToast('已重新连接并刷新')">重试</button>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="main-col">
+      <div class="state-switcher" role="tablist" aria-label="非就绪态切换">
+        <span class="wb-label">状态预览</span>
+        ${tabs.map(([k, lbl]) => `
+          <button type="button" class="fpill ${state.subState === k ? 'on' : ''}" data-sub="${k}">${lbl}</button>
+        `).join('')}
+      </div>
+      <div class="empty-stage">${inner}</div>
+    </div>
+  `;
+}
+
+/* ==========================================================================
+   Menus & Dialogs
+   ========================================================================== */
+function renderOverlays() {
+  const layer = document.getElementById('layer');
+  let html = '';
+
+  if (state.openMenu) {
+    const m = state.openMenu;
+    const winRect = document.getElementById('win').getBoundingClientRect();
+    let left = m.rect.right - winRect.left - 178;
+    let top = m.rect.bottom - winRect.top + 6;
+    if (left < 16) left = 16;
+    if (top > 560) top = m.rect.top - winRect.top - 190;
+
+    let items = '';
+    if (m.type === 'type') {
+      const opts = [['all', '全部类型', 'filter'], ['card', '卡片', 'layers'], ['article', '文章', 'fileText'], ['doc', '项目文档', 'folderKanban']];
+      items = opts.map(([v, lbl, ic]) => `
+        <button type="button" class="menu-item ${state.typeFilter === v ? 'active' : ''}" data-set-type="${v}">
+          ${icon(ic, 14)}<span>${lbl}</span>
+        </button>
+      `).join('');
+    } else if (m.type === 'sort') {
+      const opts = [['published', '按最近发布'], ['bytes', '按独占空间'], ['title', '按标题排序']];
+      items = opts.map(([v, lbl]) => `
+        <button type="button" class="menu-item ${state.sort === v ? 'active' : ''}" data-set-sort="${v}">
+          ${icon(state.sort === v ? 'check' : 'arrowUpDown', 14)}<span>${lbl}</span>
+        </button>
+      `).join('');
+    } else if (m.type === 'row') {
+      const row = state.data.shares.find(r => r.shareId === m.id);
+      if (row) {
+        const active = row.authorState === 'active';
+        const st = rowState(row);
+        const canUpdate = active && st !== 'disabled' && Boolean(row.local) && !state.data.offline;
+        items = `
+          ${active ? `
+            <button type="button" class="menu-item" data-action="open-browser" data-id="${row.shareId}">${icon('externalLink', 14)}<span>在浏览器打开</span></button>
+            <button type="button" class="menu-item" data-action="copy-row" data-id="${row.shareId}">${icon('copy', 14)}<span>复制链接</span></button>
+            <button type="button" class="menu-item" data-action="update-row" data-id="${row.shareId}" ${!canUpdate ? 'disabled' : ''}>${icon('cloudUpload', 14)}<span>更新分享</span></button>
+            <div class="menu-sep"></div>
+          ` : ''}
+          <button type="button" class="menu-item" data-action="open-original" data-id="${row.shareId}" ${!row.local ? 'disabled' : ''}>${icon('fileText', 14)}<span>打开原文</span></button>
+          <button type="button" class="menu-item" data-action="inspect-row" data-id="${row.shareId}">${icon('hardDrive', 14)}<span>查看资源与占用</span></button>
+          ${active ? `
+            <div class="menu-sep"></div>
+            <button type="button" class="menu-item danger" data-action="ask-cancel" data-id="${row.shareId}" ${state.data.offline ? 'disabled' : ''}>${icon('linkOff', 14)}<span>取消分享…</span></button>
+          ` : ''}
+        `;
+      }
+    }
+    html += `
+      <div class="pop-backdrop" data-close-menu="1"></div>
+      <div class="menu" style="left:${left}px;top:${top}px;" role="menu">${items}</div>
+    `;
+  }
+
+  if (state.dialog) {
+    const dlg = state.dialog;
+    let title = '', headIco = '', body = '', foot = '';
+
+    if (dlg.type === 'usage') {
+      const u = state.data.usage;
+      const occ = u.usedBytes + u.reservedBytes + u.reclaimingBytes;
+      const activeCount = state.data.shares.filter(r => r.authorState === 'active').length;
+      title = '分享空间明细';
+      headIco = icon('hardDrive', 16);
+      body = `
+        ${renderUsageMeter(u, state.data.overQuota)}
+        <div class="dlg-box">
+          <div class="dlg-box-title">按类别统计（去重口径）</div>
+          <div class="kv-list">
+            <div class="kv"><span class="k">正文快照（${activeCount} 篇）</span><span class="v">${fmtBytes(u.breakdown.snapshots)}</span></div>
+            <div class="kv"><span class="k">图片（去重后）</span><span class="v">${fmtBytes(u.breakdown.images)}</span></div>
+            <div class="kv"><span class="k">本地插件</span><span class="v">${fmtBytes(u.breakdown.customPlugins)}</span></div>
+            <div class="kv"><span class="k mute">进行中的发布预占</span><span class="v mute">${fmtBytes(u.reservedBytes)}</span></div>
+            <div class="kv"><span class="k mute">待回收（清理中）</span><span class="v mute">${fmtBytes(u.reclaimingBytes)}</span></div>
+            <div class="kv total"><span class="k">合计</span><span class="v">${fmtBytes(occ)} / ${fmtBytes(u.quotaBytes)}</span></div>
+          </div>
+        </div>
+        <div style="font-size:12px;color:var(--tau-ink-3);line-height:1.6;">外链图片和插件中心的插件不占空间。同一张图片被多篇分享引用只算一次。</div>
+      `;
+      foot = `<button type="button" class="btn primary" data-close-dlg="1">完成</button>`;
+    } else if (dlg.type === 'devices') {
+      title = '可管理分享的设备';
+      headIco = icon('laptop', 16);
+      body = `
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          ${state.data.devices.map(dev => `
+            <div class="rail-dev" style="margin:0;padding:8px 10px;border:1px solid var(--tau-line-1);">
+              <span class="rail-dev-ico">${icon('laptop', 15)}</span>
+              <div class="rail-dev-info">
+                <div class="rail-dev-name">
+                  <span>${esc(dev.name)}</span>
+                  ${dev.current ? '<span class="cur">本机</span>' : ''}
+                </div>
+                <div class="rail-dev-sub tnum">${dev.current ? '首次关联 ' + esc(dev.granted) : '最近使用 ' + esc(dev.lastUsed)}</div>
+              </div>
+              ${!dev.current ? `<button type="button" class="btn sm danger-ghost" data-action="confirm-revoke" data-id="${dev.id}">移除</button>` : ''}
+            </div>
+          `).join('')}
+        </div>
+        <div style="font-size:12px;color:var(--tau-ink-3);line-height:1.6;">移除设备后，该设备无法再查看、更新或取消本资料库的分享，已发布的链接不受影响。</div>
+      `;
+      foot = `<button type="button" class="btn primary" data-close-dlg="1">关闭</button>`;
+    } else if (dlg.type === 'cancel') {
+      const row = state.data.shares.find(r => r.shareId === dlg.id);
+      title = `取消分享「${row?.title ?? ''}」？`;
+      headIco = `<span style="color:var(--tau-danger);display:grid;place-items:center;">${icon('linkOff', 16)}</span>`;
+      body = `
+        <ul class="impact-ul">
+          <li>链接 <span class="mono">${esc(row.url.replace(/^https?:\/\//, ''))}</span> 立即失效，已打开的页面无法收回。</li>
+          <li>只被这篇使用的资源（${fmtBytes(row.exclusiveBytes)}）约一天后回收，期间仍计入空间。</li>
+          <li>其他分享仍在用的资源会保留。</li>
+          <li>原文不受影响；以后重新分享会生成新链接。</li>
+        </ul>
+      `;
+      foot = `
+        <button type="button" class="btn ghost" data-close-dlg="1">保留</button>
+        <button type="button" class="btn danger-solid" data-action="do-cancel" data-id="${row.shareId}">取消分享</button>
+      `;
+    } else if (dlg.type === 'merge') {
+      const src = state.data.otherSources.find(s => s.sourceId === dlg.id);
+      const curCount = state.data.shares.filter(r => r.authorState === 'active').length;
+      title = '合并分享空间';
+      headIco = icon('history', 16);
+      body = `
+        <div class="dlg-box">
+          <div class="dlg-box-title">两个空间</div>
+          <div class="kv-list">
+            <div class="kv"><span class="k">当前资料库「${esc(state.data.libraryName)}」</span><span class="v">${curCount} 条 · ${fmtBytes(state.data.usage.usedBytes)}</span></div>
+            <div class="kv"><span class="k">覆盖前的资料库「${esc(src.libraryName)}」</span><span class="v">${src.shareCount} 条 · ${fmtBytes(src.usedBytes)}</span></div>
+            <div class="kv total"><span class="k">合并后最多</span><span class="v">${curCount + src.shareCount} 条 · ${fmtBytes(state.data.usage.usedBytes + src.usedBytes)} / ${fmtBytes(state.data.usage.quotaBytes)}</span></div>
+          </div>
+          <div style="font-size:11.5px;color:var(--tau-ink-3);margin-top:8px;">两边共用的图片只算一次，实际用量可能更少。</div>
+        </div>
+        <div style="font-size:12.5px;color:var(--tau-ink-2);line-height:1.6;">所有链接保持不变；已取消和被平台停用的分享维持原状态。合并后两边共用一份额度，无法撤销。</div>
+      `;
+      foot = `
+        <button type="button" class="btn ghost" data-close-dlg="1">取消</button>
+        <button type="button" class="btn primary" data-action="do-merge" data-id="${src.sourceId}">合并</button>
+      `;
+    } else if (dlg.type === 'pairing') {
+      title = '关联这台设备';
+      headIco = `<span style="color:var(--tau-accent);display:grid;place-items:center;">${icon('keyRound', 16)}</span>`;
+      body = `
+        <div style="font-size:12.5px;color:var(--tau-ink-2);line-height:1.6;">在已经能管理分享的设备上打开侧栏「公开分享」，会看到一条关联请求。确认两边的配对码一致后同意。</div>
+        <div style="text-align:center;">
+          <div class="pair-code-box tnum" style="display:inline-block;">619 304</div>
+          <div style="font-size:12px;color:var(--tau-ink-3);margin-top:6px;">13:38 前有效 · 正在等待确认…</div>
+        </div>
+      `;
+      foot = `
+        <button type="button" class="btn ghost" data-close-dlg="1">取消</button>
+        <button type="button" class="btn primary" data-action="sim-paired">模拟对方同意</button>
+      `;
+    }
+
+    html += `
+      <div class="dlg-mask" data-close-dlg="1">
+        <div class="dlg" role="dialog" aria-modal="true" data-stop="1">
+          <div class="dlg-head">
+            ${headIco}
+            <h3>${esc(title)}</h3>
+            <button type="button" class="icon-btn sm" data-close-dlg="1" aria-label="关闭">${icon('x', 14)}</button>
+          </div>
+          <div class="dlg-body">${body}</div>
+          <div class="dlg-foot">${foot}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  layer.innerHTML = html;
+}
+
+function render() {
+  document.documentElement.dataset.mode = state.mode;
+  document.getElementById('btnMode').textContent = state.mode === 'light' ? '深色' : '浅色';
+
+  document.querySelectorAll('#layoutSeg button').forEach(b => {
+    const on = b.dataset.layout === state.layout;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+  });
+  document.querySelectorAll('#sceneNav button').forEach(b => {
+    b.classList.toggle('on', b.dataset.scene === state.scene);
+  });
+
+  const hint = document.getElementById('sceneHint');
+  if (state.scene === 'two') {
+    hint.textContent = '直接对比你上传的 2 条真实数据：已取消不再压在首行，纸面有明确结构重心';
+  } else if (state.layout === 'B') {
+    hint.textContent = '方案 B 与「发布」页同族：右栏常驻空间明细与设备，点击行原位切为单篇详情';
+  } else {
+    hint.textContent = '点任意一行可打开纸内「页边注」查看链接、原文关联与去重占用明细';
+  }
+
+  const paper = document.getElementById('paper');
+  const selectedRow = state.data.shares.find(r => r.shareId === state.selectedId) || null;
+
+  if (state.scene === 'states') {
+    paper.innerHTML = `${renderPaperHeader()}<div class="paper-body">${renderNonReadyStates()}</div>`;
+  } else if (state.layout === 'A') {
+    paper.innerHTML = `
+      ${renderPaperHeader()}
+      <div class="paper-body">
+        <div class="main-col">
+          ${renderNotices()}
+          ${renderLedgerBand()}
+          ${renderToolbar()}
+          ${renderListSection()}
+        </div>
+        ${selectedRow ? renderInspectorPane(selectedRow, false) : ''}
+      </div>
+    `;
+  } else {
+    paper.innerHTML = `
+      ${renderPaperHeader()}
+      <div class="paper-body">
+        <div class="main-col">
+          ${renderNotices()}
+          ${renderToolbar()}
+          ${renderListSection()}
+        </div>
+        ${selectedRow ? renderInspectorPane(selectedRow, true) : renderSpaceRail()}
+      </div>
+    `;
+  }
+
+  // Keep search input focus cleanly if user was typing
+  const searchInput = document.getElementById('searchInput');
+  if (searchInput) {
+    searchInput.addEventListener('input', e => {
+      state.search = e.target.value;
+      const pos = e.target.selectionStart;
+      render();
+      const next = document.getElementById('searchInput');
+      if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+    });
+  }
+
+  renderOverlays();
+}
+
+/* ==========================================================================
+   Unified Event Delegation
+   ========================================================================== */
+document.getElementById('layoutSeg').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-layout]');
+  if (!btn) return;
+  state.layout = btn.dataset.layout;
+  state.openMenu = null;
+  render();
+});
+
+document.getElementById('sceneNav').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-scene]');
+  if (!btn) return;
+  loadScene(btn.dataset.scene);
+});
+
+document.getElementById('btnMode').addEventListener('click', () => {
+  state.mode = state.mode === 'light' ? 'dark' : 'light';
+  render();
+});
+
+document.getElementById('btnReset').addEventListener('click', () => {
+  loadScene(state.scene);
+  showToast('已重置当前场景数据');
+});
+
+document.getElementById('win').addEventListener('click', e => {
+  const target = e.target;
+
+  if (target.closest('[data-close-menu]')) {
+    state.openMenu = null;
+    renderOverlays();
+    return;
+  }
+
+  if (target.closest('[data-close-dlg]') && !target.closest('[data-stop]')) {
+    state.dialog = null;
+    renderOverlays();
+    return;
+  }
+  const explicitDlgClose = target.closest('button[data-close-dlg]');
+  if (explicitDlgClose) {
+    state.dialog = null;
+    renderOverlays();
+    return;
+  }
+
+  if (target.closest('#btnClearSearch')) {
+    state.search = '';
+    render();
+    return;
+  }
+
+  if (target.closest('#btnRefresh')) {
+    state.refreshing = true;
+    render();
+    setTimeout(() => {
+      state.refreshing = false;
+      state.data.fetchedAt = '12月12日 13:29';
+      render();
+      showToast('分享列表已更新');
+    }, 520);
+    return;
+  }
+
+  const subBtn = target.closest('[data-sub]');
+  if (subBtn) {
+    state.subState = subBtn.dataset.sub;
+    render();
+    return;
+  }
+
+  const fBtn = target.closest('[data-filter]');
+  if (fBtn) {
+    state.filter = fBtn.dataset.filter;
+    render();
+    return;
+  }
+
+  const sortBtn = target.closest('[data-sort]');
+  if (sortBtn) {
+    state.sort = sortBtn.dataset.sort;
+    render();
+    return;
+  }
+
+  const setType = target.closest('[data-set-type]');
+  if (setType) {
+    state.typeFilter = setType.dataset.setType;
+    state.openMenu = null;
+    render();
+    return;
+  }
+
+  const setSort = target.closest('[data-set-sort]');
+  if (setSort) {
+    state.sort = setSort.dataset.setSort;
+    state.openMenu = null;
+    render();
+    return;
+  }
+
+  const menuBtn = target.closest('[data-menu]');
+  if (menuBtn) {
+    e.stopPropagation();
+    const type = menuBtn.dataset.menu;
+    const id = menuBtn.dataset.id;
+    if (state.openMenu && state.openMenu.type === type && state.openMenu.id === id) {
+      state.openMenu = null;
+    } else {
+      state.openMenu = { type, id, rect: menuBtn.getBoundingClientRect() };
+    }
+    renderOverlays();
+    return;
+  }
+
+  const urlSpan = target.closest('[data-copy-url]');
+  if (urlSpan) {
+    e.stopPropagation();
+    copyShare(urlSpan.dataset.id);
+    return;
+  }
+
+  const actBtn = target.closest('[data-action]');
+  if (actBtn) {
+    e.stopPropagation();
+    const act = actBtn.dataset.action;
+    const id = actBtn.dataset.id;
+    state.openMenu = null;
+
+    if (act === 'open-usage') state.dialog = { type: 'usage' };
+    else if (act === 'open-devices') state.dialog = { type: 'devices' };
+    else if (act === 'open-pairing') state.dialog = { type: 'pairing' };
+    else if (act === 'open-merge') state.dialog = { type: 'merge', id };
+    else if (act === 'ask-cancel') state.dialog = { type: 'cancel', id };
+    else if (act === 'close-inspect') state.selectedId = null;
+    else if (act === 'inspect-row') state.selectedId = id;
+    else if (act === 'toggle-cancelled') state.cancelledCollapsed = !state.cancelledCollapsed;
+    else if (act === 'clear-filters') { state.filter = 'all'; state.typeFilter = 'all'; state.search = ''; }
+    else if (act === 'toggle-offline') { state.data.offline = !state.data.offline; }
+    else if (act === 'copy-row') { copyShare(id); return; }
+    else if (act === 'open-browser') {
+      const r = state.data.shares.find(x => x.shareId === id);
+      showToast(`已在浏览器打开 ${r.url.replace(/^https?:\/\//, '')}`);
+    } else if (act === 'open-original') {
+      const r = state.data.shares.find(x => x.shareId === id);
+      showToast(`已打开原文：${r.title}`);
+    } else if (act === 'update-row') {
+      const r = state.data.shares.find(x => x.shareId === id);
+      if (r) {
+        r.modified = false;
+        r.revision += 1;
+        r.publishedLabel = '刚刚';
+        r.publishedTime = '12月12日 13:29';
+        r.device = '本机';
+        showToast(`已更新「${r.title}」的公开快照`);
+      }
+    } else if (act === 'do-cancel') {
+      const r = state.data.shares.find(x => x.shareId === id);
+      if (r) {
+        r.authorState = 'cancelled';
+        r.reclaiming = r.exclusiveBytes > 0;
+        r.modified = false;
+        if (r.exclusiveBytes > 0) {
+          state.data.usage.usedBytes = Math.max(0, state.data.usage.usedBytes - r.exclusiveBytes);
+          state.data.usage.reclaimingBytes += r.exclusiveBytes;
+        }
+        state.dialog = null;
+        showToast('已取消分享，链接立即失效');
+      }
+    } else if (act === 'decide-pair') {
+      const ok = actBtn.dataset.ok === '1';
+      const req = state.data.pendingPairings.find(p => p.pairingId === id);
+      state.data.pendingPairings = state.data.pendingPairings.filter(p => p.pairingId !== id);
+      if (ok && req) {
+        state.data.devices.push({ id: 'd-new-' + Date.now(), name: req.deviceName, current: false, granted: '12月12日', lastUsed: '刚刚' });
+        showToast(`已允许「${req.deviceName}」管理分享`);
+      } else if (req) {
+        showToast(`已拒绝「${req.deviceName}」的请求`);
+      }
+    } else if (act === 'confirm-revoke' || act === 'ask-revoke') {
+      const dev = state.data.devices.find(x => x.id === id);
+      state.data.devices = state.data.devices.filter(x => x.id !== id);
+      if (dev) showToast(`已移除设备「${dev.name}」`);
+    } else if (act === 'do-merge') {
+      state.data.otherSources = state.data.otherSources.filter(s => s.sourceId !== id);
+      state.dialog = null;
+      showToast('已合并分享空间');
+    } else if (act === 'sim-paired') {
+      state.dialog = null;
+      loadScene('rich');
+      showToast('设备关联成功');
+      return;
+    }
+
+    render();
+    return;
+  }
+
+  const rowEl = target.closest('.srow[data-row-id]');
+  if (rowEl && !target.closest('[data-stop]')) {
+    const id = rowEl.dataset.rowId;
+    state.selectedId = state.selectedId === id ? null : id;
+    state.openMenu = null;
+    render();
+  }
+});
+
+function copyShare(id) {
+  const r = state.data.shares.find(x => x.shareId === id);
+  if (!r) return;
+  navigator.clipboard?.writeText(r.url).catch(() => {});
+  state.copiedId = id;
+  render();
+  showToast('链接已复制');
+  setTimeout(() => {
+    if (state.copiedId === id) {
+      state.copiedId = null;
+      render();
+    }
+  }, 1500);
+}
+
+/* Esc 按 LIFO 关闭菜单 -> 弹窗 -> 页边注；行内回车打开详情 */
+window.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.matches?.('.srow[data-row-id]')) {
+    const id = e.target.dataset.rowId;
+    state.selectedId = state.selectedId === id ? null : id;
+    state.openMenu = null;
+    render();
+    return;
+  }
+  if (e.key !== 'Escape') return;
+  if (state.openMenu) { state.openMenu = null; renderOverlays(); }
+  else if (state.dialog) { state.dialog = null; renderOverlays(); }
+  else if (state.selectedId) { state.selectedId = null; render(); }
+});
+
+initStaticChrome();
+render();
+</script>
+</body>
+</html>

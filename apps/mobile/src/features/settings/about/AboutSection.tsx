@@ -49,7 +49,7 @@ const LINKS = [
   {
     label: "links.source",
     detail: "GitHub",
-    url: "https://github.com/LastKnightCoder/editor",
+    url: "https://github.com/LastKnightCoder/tau",
     icon: Github,
   },
 ] as const;

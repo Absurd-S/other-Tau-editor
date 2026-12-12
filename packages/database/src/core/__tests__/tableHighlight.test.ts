@@ -266,7 +266,7 @@ describe("buildTableVirtualItems 行高参数", () => {
 
     expect(items).toHaveLength(3);
     expect(items[0]).toMatchObject({ type: "group-header", height: TABLE_GROUP_HEADER_HEIGHT });
-    expect(items[1]).toMatchObject({ type: "row", height: 96 });
-    expect(items[2]).toMatchObject({ type: "row", height: 96 });
+    expect(items[1]).toMatchObject({ type: "row", height: TABLE_ROW_HEIGHT_PX.tall });
+    expect(items[2]).toMatchObject({ type: "row", height: TABLE_ROW_HEIGHT_PX.tall });
   });
 });

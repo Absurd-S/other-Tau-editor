@@ -12,7 +12,7 @@
  * 后面的依次补位，计数标签只报数不可点，另有「全部清除」。
  * 停留：sticky（需作答）常驻；否则 8s 自动关，悬停与作答中冻结。
  * 作答：onClick 返回 promise 时该按钮 loading、整条锁定；兑现 → 有 resolvedText 收成
- * 结果行 1.6s 后退场，否则直接退场；拒绝 → 说明位换成错误文案、按钮解锁。
+ * 结果行 1.6s 后退场，否则直接退场；拒绝 → 卡内报错，查看动作改为关闭，其余动作解锁。
  * 不抢焦点（role=status + aria-live polite），不接 Esc（非阻断浮层，同 Toast）。
  * 层级 z-[190]：Toast（200）压在通知之上，回执不被卡栈挡住。
  *
@@ -98,6 +98,8 @@ export interface NotificationItem extends Omit<
   resolvedText?: string;
   /** 作答失败文案（替换说明位） */
   error?: string;
+  /** 查看失败的动作下标；保留错误并将该动作改为关闭 */
+  failedReveal?: number;
   leaving?: boolean;
 }
 
@@ -162,6 +164,7 @@ function runAction(id: string, index: number, menuIndex?: number) {
   if (
     !item ||
     !action ||
+    item.failedReveal === index ||
     item.busy !== undefined ||
     item.leaving ||
     item.resolvedText !== undefined
@@ -175,7 +178,11 @@ function runAction(id: string, index: number, menuIndex?: number) {
     setTimeout(() => useNotificationStore.getState().leave(id), RESOLVED_STAY);
   };
   const fail = (err: unknown) =>
-    useNotificationStore.getState().update(id, { busy: undefined, error: errorText(err) });
+    useNotificationStore.getState().update(id, {
+      busy: undefined,
+      error: errorText(err),
+      ...(baseAction?.reveal ? { failedReveal: index } : {}),
+    });
 
   let result: unknown;
   try {
@@ -204,7 +211,12 @@ export function notify(options: NotificationOptions): string {
 
 /** 原位改内容（如「发布失败」重试成功后改成「站点已发布」）；同时清掉作答中/错误态 */
 notify.update = (id: string, patch: Partial<Omit<NotificationOptions, "id">>) =>
-  useNotificationStore.getState().update(id, { busy: undefined, error: undefined, ...patch });
+  useNotificationStore.getState().update(id, {
+    busy: undefined,
+    error: undefined,
+    failedReveal: undefined,
+    ...patch,
+  });
 
 /** 关闭一条（带退场动画）；不传 id 关闭全部 */
 notify.dismiss = (id?: string) => {
@@ -290,7 +302,10 @@ export function NotificationCard({
   const Icon = resolved ? Check : (item.icon ?? TONE_ICON[tone]);
   const actions = item.actions?.slice(0, 3) ?? [];
   const locked = item.busy !== undefined;
-  const activeMenu = openMenuIndex !== null ? actions[openMenuIndex]?.menu : undefined;
+  const activeMenu =
+    openMenuIndex !== null && openMenuIndex !== item.failedReveal
+      ? actions[openMenuIndex]?.menu
+      : undefined;
 
   return (
     <div
@@ -368,7 +383,8 @@ export function NotificationCard({
         <div className="col-span-2 mt-[13px] flex flex-col gap-2">
           <div className="flex gap-2">
             {actions.map((action, index) => {
-              const hasMenu = Boolean(action.menu && action.menu.length > 0);
+              const failed = item.failedReveal === index;
+              const hasMenu = !failed && Boolean(action.menu && action.menu.length > 0);
               const expanded = hasMenu && openMenuIndex === index;
               return (
                 <Button
@@ -380,7 +396,9 @@ export function NotificationCard({
                   aria-expanded={hasMenu ? expanded : undefined}
                   className="h-[30px] flex-1 rounded-[9px] px-2.5"
                   onClick={() => {
-                    if (hasMenu) {
+                    if (failed) {
+                      onClose?.();
+                    } else if (hasMenu) {
                       setOpenMenuIndex(prev => (prev === index ? null : index));
                     } else {
                       setOpenMenuIndex(null);
@@ -389,7 +407,7 @@ export function NotificationCard({
                   }}
                 >
                   <span className="inline-flex items-center gap-1">
-                    {action.label}
+                    {failed ? t("close") : action.label}
                     {hasMenu && (
                       <ChevronDown
                         size={12}
@@ -518,9 +536,11 @@ function HostedCard({
 
   const revealIndex = item.actions?.findIndex(action => action.reveal) ?? -1;
   const clickBody =
-    revealIndex >= 0
-      ? () => runAction(item.id, revealIndex)
-      : onCardClick && (() => onCardClick(item.id));
+    item.failedReveal !== undefined
+      ? undefined
+      : revealIndex >= 0
+        ? () => runAction(item.id, revealIndex)
+        : onCardClick && (() => onCardClick(item.id));
   const dx = item.leaving ? 32 : entered ? 0 : 28;
   // bottom 锚定是排布的纯镜像：slot.y 改解释为「卡片底边到容器内底边的距离」，取负即向上排
   const dy = placement === "bottom-right" ? -slot.y : slot.y;

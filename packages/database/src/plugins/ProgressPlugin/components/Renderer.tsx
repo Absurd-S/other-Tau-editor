@@ -1,8 +1,9 @@
 import React, { memo } from "react";
-import { ProgressBar } from "@tau/ui";
+import { cn, ProgressBar } from "@tau/ui";
 import { ColumnDef } from "../../../types";
 import { ProgressValue } from "../types";
 import { useDatabaseI18n } from "../../../i18n";
+import { TABLE_CELL_SLOT_CLASS } from "../../../views/TableView/cellLayout";
 
 interface ProgressRendererProps {
   value: ProgressValue;
@@ -20,8 +21,12 @@ const ProgressRenderer: React.FC<ProgressRendererProps> = memo(({ value }) => {
       : { current: 0, target: 100 };
 
   return (
-    <div className="flex h-full w-full items-center gap-2 px-2 py-1">
-      <ProgressBar value={progressValue.current} max={progressValue.target} label={t("plugin.progress.label")} />
+    <div className={cn(TABLE_CELL_SLOT_CLASS, "gap-2 px-2")}>
+      <ProgressBar
+        value={progressValue.current}
+        max={progressValue.target}
+        label={t("plugin.progress.label")}
+      />
 
       <div className="font-tau-mono text-ink-2 text-tau-sm tabular-nums">
         {progressValue.current}/{progressValue.target}

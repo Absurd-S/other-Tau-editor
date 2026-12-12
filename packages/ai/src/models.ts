@@ -1,5 +1,5 @@
 /**
- * LLM 设置模型 v2：字段与语义对齐 pi agent（@earendil-works/pi-ai）。
+ * LLM 设置模型：字段与语义对齐 pi agent（@earendil-works/pi-ai）。
  * provider = createProvider 的直接输入；model 字段映射 pi Model 元数据
  * （samplingParams 承载 temperature、headers 承载自定义 User-Agent）。
  */
@@ -125,8 +125,8 @@ export interface LLMProviderSetting {
   models: LLMModelSetting[];
 }
 
-/** 按功能分配模型（原 LLMUsageConfig，model 主键从 name 改为 id） */
-export interface LLMUsageConfigV2 {
+/** 按功能分配模型，使用服务商 ID 与模型 ID 定位 */
+export interface ModelUsageConfig {
   providerId: string;
   modelId: string;
   /** 该功能的推理档位；空 = 交给 pi 按模型能力取默认（即模型设置里的 thinkingLevel） */
@@ -243,7 +243,7 @@ export type AiPublicProvider = Omit<LLMProviderSetting, "apiKey"> & { configured
 
 export interface AiModelConfig {
   llmProviders: AiPublicProvider[];
-  llmUsageSettings: Record<string, LLMUsageConfigV2>;
+  llmUsageSettings: Record<string, ModelUsageConfig>;
 }
 
 const supportedApis = new Set<PiApiKind>([

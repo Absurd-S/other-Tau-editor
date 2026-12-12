@@ -6,8 +6,9 @@ import { produce } from "immer";
 
 import { CellValue, ColumnDef, SelectOption } from "../../../types";
 import { SELECT_COLORS } from "../../../constants";
-import { Popover } from "@tau/ui";
+import { cn, Popover } from "@tau/ui";
 import { useDatabaseI18n } from "../../../i18n";
+import { TABLE_CELL_EDITOR_CLASS, TABLE_CELL_WRAP_CLASS } from "../cellLayout";
 import SelectList from "./SelectList";
 import VerticalSelectList from "./VerticalSelectList";
 
@@ -231,13 +232,16 @@ const SelectEditor: React.FC<SelectEditorProps> = ({
 
   return (
     <div
-      className="relative h-full w-full px-2 py-0"
+      className={cn("relative px-2", TABLE_CELL_EDITOR_CLASS)}
       onClick={() => {
         setIsOpen(!isOpen);
       }}
       ref={containerRef}
     >
-      <SelectList options={selectedOptions} />
+      <SelectList
+        options={selectedOptions}
+        className={isMultiSelect ? TABLE_CELL_WRAP_CLASS : undefined}
+      />
       <Popover
         anchor={containerRef.current}
         placement="bottom"

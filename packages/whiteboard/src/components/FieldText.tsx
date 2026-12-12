@@ -88,7 +88,7 @@ const BoundFieldText = forwardRef<EditTextHandle, Props>(function BoundFieldText
         }}
       />
       {error && (
-        <span role="alert" className="text-tau-caption text-ink-2">
+        <span role="alert" className="text-tau-sm text-ink-2">
           {error}
         </span>
       )}

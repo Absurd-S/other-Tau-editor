@@ -1,0 +1,5 @@
+"share.preparing" = "正在接收分享…";
+"share.done" = "完成";
+"share.unavailable" = "暂时无法分享，请打开 Tau 后重试。";
+"share.failed" = "无法接收这次分享，请重试。";
+"share.openTau" = "分享已暂存。请在一小时内打开 Tau 完成保存。";

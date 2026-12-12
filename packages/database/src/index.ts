@@ -125,3 +125,13 @@ export {
   ImportNewDatabaseDialog,
   type ImportedDatabase,
 } from "./components/DataTransfer/ImportNewDatabaseDialog";
+export {
+  TABLE_CELL_SLOT_CLASS,
+  TABLE_CELL_FULL_CLASS,
+  TABLE_CELL_EDITOR_CLASS,
+  TABLE_CELL_WRAP_CLASS,
+  TABLE_CELL_CHIP_VIEWPORT_CLASS,
+  TABLE_CELL_CHIP_LIST_CLASS,
+  TABLE_CELL_MULTILINE_TEXT_CLASS,
+  TABLE_CELL_FLOATING_ACTION_CLASS,
+} from "./views/TableView/cellLayout";

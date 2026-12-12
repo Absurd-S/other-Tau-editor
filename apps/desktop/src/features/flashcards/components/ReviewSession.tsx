@@ -364,7 +364,7 @@ export function ReviewSession({
               {flashcardsTranslator.t("ui.shuffleOptions")}
             </button>
           )}
-          <span className="bg-page inline-flex items-center gap-2.5 rounded-full px-2.5 py-1 text-[11.5px] font-medium tabular-nums">
+          <span className="border-line-1 bg-surface inline-flex items-center gap-2.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium tabular-nums">
             <span
               className={cn("text-info", card?.status === "new" && "underline underline-offset-2")}
             >

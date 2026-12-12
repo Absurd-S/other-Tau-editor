@@ -64,6 +64,7 @@ type TodoPageProps = {
   isVisible?: boolean;
   /** 从 FAB「新任务」进入时自动弹出创建面板 */
   autoOpenCreate?: boolean;
+  createRequestId?: number;
 };
 
 const TYPE_LABELS: Record<TodoItemType, string> = {
@@ -158,6 +159,7 @@ export function TodoPage({
   databaseName,
   isVisible = true,
   autoOpenCreate = false,
+  createRequestId,
 }: TodoPageProps) {
   const { t: translate, locale } = useTodoI18n();
   const store = useTodoStore();
@@ -600,7 +602,7 @@ export function TodoPage({
       openCreateItemSheet();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [store.pendingCreateRequest]);
+  }, [store.pendingCreateRequest, autoOpenCreate, createRequestId]);
 
   const plusSheetItems: ActionSheetItem[] = [
     {

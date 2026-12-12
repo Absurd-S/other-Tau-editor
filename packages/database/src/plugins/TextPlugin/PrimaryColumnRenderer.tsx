@@ -2,9 +2,10 @@ import React from "react";
 import { FileText, ListChecks, PanelRight, Rows3 } from "lucide-react";
 import { CellPlugin, CellValue, ColumnDef, RowData } from "../../types";
 import { useMemoizedFn } from "ahooks";
-import { Tooltip } from "@tau/ui";
+import { cn, Tooltip } from "@tau/ui";
 import { useDatabaseI18n } from "../../i18n";
 import { useDatabaseSlots, type RowDetailForm } from "../../DatabaseHostContext";
+import { TABLE_CELL_FLOATING_ACTION_CLASS } from "../../views/TableView/cellLayout";
 
 // 入口图标随详情形态：正文详情、任务面板、只有字段
 const FORM_ICON: Record<RowDetailForm, typeof PanelRight> = {
@@ -40,9 +41,12 @@ const PrimaryColumnRenderer: React.FC<{
   });
 
   return (
-    <div className="relative flex h-full w-full items-center">
-      <div className="flex h-full min-w-0 flex-1 items-center">
-        <div className="h-full min-w-0 flex-1">
+    <div className="relative flex h-full w-full items-center [[data-row-multiline]_&]:items-start">
+      <div className="flex h-full min-w-0 flex-1 items-center [[data-row-multiline]_&]:items-start">
+        <div
+          data-table-cell-primary-slot
+          className="flex h-full min-w-0 flex-1 items-center [[data-row-multiline]_&]:items-start"
+        >
           <Renderer
             value={value}
             column={column}
@@ -52,22 +56,27 @@ const PrimaryColumnRenderer: React.FC<{
           />
         </div>
         {showBodyIndicator && (
-          <Tooltip content={t("table.row.hasBody")} delay={400}>
-            <button
-              type="button"
-              aria-label={t("table.row.hasBody")}
-              onClick={handleOpenDetail}
-              onMouseDown={e => e.stopPropagation()}
-              className="text-ink-3 hover:text-ink-1 mr-2 inline-flex shrink-0 cursor-pointer items-center opacity-75 transition-opacity group-hover/row:opacity-0"
-            >
-              <FileText className="size-3" strokeWidth={1.75} />
-            </button>
-          </Tooltip>
+          <div className="flex h-[22px] shrink-0 items-center">
+            <Tooltip content={t("table.row.hasBody")} delay={400}>
+              <button
+                type="button"
+                aria-label={t("table.row.hasBody")}
+                onClick={handleOpenDetail}
+                onMouseDown={e => e.stopPropagation()}
+                className="text-ink-3 hover:text-ink-1 mr-2 inline-flex shrink-0 cursor-pointer items-center opacity-75 transition-opacity group-hover/row:opacity-0"
+              >
+                <FileText className="size-3" strokeWidth={1.75} />
+              </button>
+            </Tooltip>
+          </div>
         )}
       </div>
       {onOpenDetail && (
         <div
-          className="pointer-events-none absolute top-1/2 right-1.5 z-[2] -translate-y-1/2 opacity-0 transition-opacity duration-150 group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100"
+          className={cn(
+            "pointer-events-none absolute right-1.5 z-[2] opacity-0 transition-opacity duration-150 group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
+            TABLE_CELL_FLOATING_ACTION_CLASS
+          )}
           onDoubleClick={e => {
             e.stopPropagation();
             e.preventDefault();

@@ -144,6 +144,7 @@ const ProjectMindMapItemActions = memo(
     return (
       <>
         <ContextMenu
+          fit
           content={renderMenuEntries(moreMenuItems, key => {
             handleMoreMenuClick?.(key);
           })}
@@ -347,6 +348,7 @@ const ProjectMindMapNodeActions = memo(
         open={open}
         onOpenChange={setOpen}
         align="end"
+        fit
         trigger={
           <button
             type="button"

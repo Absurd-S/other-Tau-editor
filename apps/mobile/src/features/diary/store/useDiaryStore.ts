@@ -41,6 +41,7 @@ type DiaryStoreActions = {
   appendSegment: () => Promise<void>;
   deleteCurrentSegment: () => Promise<void>;
   clearError: () => void;
+  syncEntry: (entryId: number, entry: DiaryEntry | null) => void;
 };
 
 const EMPTY_DIARY_CONTENT = normalizeEditorContent(EMPTY_EDITOR_CONTENT);
@@ -318,6 +319,20 @@ export const useDiaryStore = create<DiaryStoreState & DiaryStoreActions>((set, g
     if (get().currentEntry?.segments?.some(segment => segment.id === segmentId)) {
       set({ activeSegmentId: segmentId });
     }
+  },
+
+  syncEntry: (entryId, entry) => {
+    writeDiaryEntries(prev =>
+      entry ? mergeEntries(prev, entry) : prev.filter(item => item.id !== entryId)
+    );
+    const state = get();
+    if (state.currentEntry?.id !== entryId) return;
+    set({
+      currentEntry: entry,
+      activeSegmentId: entry?.segments.some(segment => segment.id === state.activeSegmentId)
+        ? state.activeSegmentId
+        : (latestSegment(entry)?.id ?? null),
+    });
   },
 
   appendSegment: async () => {

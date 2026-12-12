@@ -291,6 +291,7 @@ const Cell: React.FC<CellProps> = memo(
           style={cellStyle}
           data-table-cell
           data-row-height={rowHeight}
+          data-row-multiline={rowHeight !== "compact" ? "true" : undefined}
         >
           {plugin?.Editor ? (
             <MemoizedEditor
@@ -337,6 +338,7 @@ const Cell: React.FC<CellProps> = memo(
         // 表格格子标记：字段渲染器据此只在表格里调整对齐（如数字右对齐），行详情与卡片不受影响
         data-table-cell
         data-row-height={rowHeight}
+        data-row-multiline={rowHeight !== "compact" ? "true" : undefined}
         data-cell-highlight={cellHighlightColor ?? undefined}
         data-frozen-col={isFrozen ? "true" : undefined}
         onClick={handleClick}
@@ -385,7 +387,12 @@ const Cell: React.FC<CellProps> = memo(
           <div className="bg-warn pointer-events-none absolute right-1 bottom-0 left-1 h-0.5 rounded-full" />
         )}
         <div
-          className={classNames("h-full w-full overflow-hidden", hasFillPreview && "opacity-60")}
+          data-table-cell-content
+          className={classNames(
+            "box-border flex h-full w-full overflow-hidden",
+            rowHeight === "compact" ? "items-center" : "items-start py-2",
+            hasFillPreview && "opacity-60"
+          )}
         >
           {column.isPrimary && row && plugin && plugin.type !== "unsupported" ? (
             <PrimaryColumnRenderer

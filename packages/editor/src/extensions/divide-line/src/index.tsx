@@ -1,5 +1,12 @@
-import { Editor, Transforms } from "slate";
-import { defineElement, defineExtension } from "@tau/editor/api";
+import { Editor, Path, Transforms } from "slate";
+import {
+  allowsParagraphBlockInsertion,
+  createParagraph,
+  defineElement,
+  defineExtension,
+  replaceNode,
+  withNewUndoStep,
+} from "@tau/editor/api";
 import { editorT } from "../../../i18n-runtime";
 import "./augmentations";
 
@@ -17,14 +24,20 @@ const convertDashesToDivideLine = (
   const [text] = paragraph.children;
   if (paragraph.children.length !== 1 || text.type !== "formatted") return false;
   if ((text as FormattedText).text !== "---") return false;
-  Transforms.delete(editor, {
-    at: { anchor: { path: [...path, 0], offset: 0 }, focus: { path: [...path, 0], offset: 3 } },
-  });
-  Transforms.setNodes(editor, { type: "divide-line" }, { at: path });
-  Transforms.insertNodes(editor, {
-    type: "paragraph",
-    children: [{ type: "formatted", text: "" }],
-  });
+  if (!allowsParagraphBlockInsertion(editor)) return false;
+  withNewUndoStep(
+    editor,
+    () =>
+      Editor.withoutNormalizing(editor, () => {
+        replaceNode(
+          editor,
+          { type: "divide-line", children: [{ type: "formatted", text: "" }] },
+          node => node === paragraph
+        );
+        Transforms.insertNodes(editor, createParagraph(), { at: Path.next(path), select: true });
+      }),
+    { isolate: true }
+  );
   return true;
 };
 

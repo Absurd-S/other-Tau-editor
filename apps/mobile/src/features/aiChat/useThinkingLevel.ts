@@ -2,7 +2,7 @@
 // 没选过时显示模型设置里的默认档；换到不支持该档的模型时落到可选集合内，显示与实际发送一致。
 
 import { useMemo, useState } from "react";
-import { thinkingLevelsOf, type LLMUsageConfigV2 } from "@tau/ai/models";
+import { thinkingLevelsOf, type ModelUsageConfig } from "@tau/ai/models";
 import { clampThinkingLevel, isThinkingLevel, type ThinkingLevel } from "@tau/shared/chat-core";
 import type { MobileLlmProvider } from "../../types";
 
@@ -19,7 +19,7 @@ function readStored(): ThinkingLevel | null {
 
 export function useThinkingLevel(
   providers: readonly MobileLlmProvider[],
-  model: LLMUsageConfigV2 | null,
+  model: ModelUsageConfig | null,
   modelDefault: ThinkingLevel | undefined
 ) {
   const [stored, setStored] = useState(readStored);

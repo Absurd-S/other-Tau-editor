@@ -16,6 +16,11 @@ import { useChatStore, type ChatState } from "../../../services/aiChat/chatContr
 import type { SettingCompat } from "../../../types";
 import { subscribeReplicaNotices } from "../../../services/replica-notices";
 import { setActiveDatabase } from "../../../services/database-runtime";
+import {
+  setPendingAiShareImages,
+  getPendingAiShareImages,
+  clearPendingAiShareImages,
+} from "../../shareIntake/shareAiHandoff";
 import "../../cards/pages/home.page";
 import "../pages/aiChat.page";
 import "../pages/aiChatHistory.page";
@@ -192,6 +197,7 @@ const assistantTool = (toolCallId: string, toolName: string, input: object) => (
         toolCallId,
         toolName,
         status: "awaiting-approval",
+        metadata: { interactionExecutionId: "e1" },
         input: JSON.stringify(input),
         timestamp: Date.now(),
       },
@@ -224,6 +230,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => mobileLocaleSource.setLocale("zh-CN"));
   act(() => root.unmount());
+  setActiveDatabase("");
   host.remove();
 });
 
@@ -572,13 +579,36 @@ it("从输入框选择手动 Skill，发送携带选择并清空待发送标签"
   expect(pressable("移除 Skill：周报整理")).toBeUndefined();
 });
 
-it("写入工具等待审批：确认条可见，点「允许」经宿主作答", async () => {
+it("两个会话复用同一工具调用编号时，只能批准当前执行", async () => {
+  setActiveDatabase("data.db");
   setting = makeSetting(true);
   service.sessions.get.mockResolvedValue(session("s2", [], "建待办"));
   service.sessions.patch.mockResolvedValue(session("s2"));
   service.runs.start.mockResolvedValue({ runId: "x" });
   useChatStore.setState({
     chats: {
+      other: {
+        sessionId: "other",
+        databaseName: "data.db",
+        title: "另一个会话",
+        revision: "r1",
+        messages: [],
+        runId: "other-run",
+        status: "waiting-approval",
+        approvals: [
+          {
+            requestId: "other-request",
+            executionId: "other-execution",
+            toolCallId: "call-1",
+            toolName: "create_todo",
+            input: { title: "其他任务" },
+            revision: 1,
+          },
+        ],
+        questions: [],
+        error: null,
+        model: null,
+      },
       s2: {
         sessionId: "s2",
         databaseName: "data.db",
@@ -626,6 +656,7 @@ it("写入工具等待审批：确认条可见，点「允许」经宿主作答"
   await waitFor(() => text().includes("新建这条待办？"));
   expect(text()).toContain("修改你的数据");
   expect(text()).toContain("交周报");
+  expect(text()).not.toContain("其他任务");
   expect(pressable("本次对话不再询问")).toBeTruthy();
   await click(pressable("允许"));
   await waitFor(() => service.interactions.resolveApproval.mock.calls.length === 1);
@@ -944,4 +975,42 @@ it("收到并发分支后可切换回答，草稿和本机模型保持，运行�
   expect(service.runs.start).not.toHaveBeenCalled();
   act(() => useChatStore.getState().patch("branches", { runId: "active-run" }));
   expect((pressable(workspaceT("chat.branches")) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("图片分享未配置模型时保留，首次建会话失败后可原样重试，接纳后才清理", async () => {
+  const sessionId = "share-retry";
+  const images = ["data:image/jpeg;base64,AAA", "data:image/jpeg;base64,BBB"];
+  setPendingAiShareImages(sessionId, images);
+  setting = makeSetting(false);
+  service.sessions.create
+    .mockRejectedValueOnce(new Error("资料库暂不可用"))
+    .mockResolvedValue(session(sessionId));
+  service.sessions.patch.mockResolvedValue(session(sessionId, [], "整理图片"));
+  service.runs.start.mockResolvedValue({ runId: "share-run" });
+  service.sessions.get.mockResolvedValue(session(sessionId));
+  try {
+    mount();
+    await open("aiChat", { sessionId, isNew: "1", prompt: "整理图片" });
+    await vi.waitFor(() => expect(activePage().textContent).toContain("选择对话模型"));
+    expect(getPendingAiShareImages(sessionId)).toEqual(images);
+    expect(service.sessions.create).not.toHaveBeenCalled();
+    setting = makeSetting(true);
+    mount();
+    await vi.waitFor(() => expect(activePage().textContent).toContain("资料库暂不可用"));
+    expect(getPendingAiShareImages(sessionId)).toEqual(images);
+    expect(service.runs.start).not.toHaveBeenCalled();
+    await click(pressable(workspaceT("action.retry")));
+    await vi.waitFor(() => expect(getPendingAiShareImages(sessionId)).toEqual([]));
+    expect(service.runs.start).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: [
+          { type: "image", image: images[0] },
+          { type: "image", image: images[1] },
+          { type: "text", text: "整理图片" },
+        ],
+      })
+    );
+  } finally {
+    clearPendingAiShareImages(sessionId);
+  }
 });

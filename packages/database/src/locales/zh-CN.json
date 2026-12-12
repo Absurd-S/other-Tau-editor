@@ -817,7 +817,7 @@
   "table.rowHeight.medium": "适中",
   "table.rowHeight.mediumHint": "2 行换行 · 60px",
   "table.rowHeight.tall": "宽松",
-  "table.rowHeight.tallHint": "4 行展开 · 96px",
+  "table.rowHeight.tallHint": "4 行展开 · 112px",
   "table.freeze.title": "冻结左侧列",
   "table.freeze.hint": "横向滚动时固定序号列与前几列",
   "table.freeze.none": "不冻结",

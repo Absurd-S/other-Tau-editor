@@ -6,9 +6,9 @@
  */
 import { describe, expect, it } from "vitest";
 import { produce } from "immer";
-import type { LLMProviderSetting, LLMUsageConfigV2 } from "@/types/pi-llm";
+import type { LLMProviderSetting, ModelUsageConfig } from "@/types/pi-llm";
 
-type Slots = Record<string, LLMUsageConfigV2 | null>;
+type Slots = Record<string, ModelUsageConfig | null>;
 
 const provider = (id: string, models: string[]): LLMProviderSetting => ({
   id,

@@ -63,4 +63,4 @@
 
 ## 联系我们
 
-对本政策有疑问，请在 [GitHub](https://github.com/LastKnightCoder/editor/issues) 提交 Issue。
+对本政策有疑问，请在 [GitHub](https://github.com/LastKnightCoder/tau/issues) 提交 Issue。

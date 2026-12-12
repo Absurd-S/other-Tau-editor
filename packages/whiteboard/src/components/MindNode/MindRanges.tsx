@@ -121,7 +121,7 @@ export function MindRanges({
                   autoFocus
                   defaultValue={title ?? ""}
                   placeholder={t("nodes.mind.boundaryTitle")}
-                  className="w-full rounded-[4px] border border-[var(--tau-line-1)] bg-[var(--tau-surface-1)] px-1.5 text-[11.5px] font-semibold text-[var(--tau-ink-1)] outline-none"
+                  className="w-full rounded-[4px] border border-[var(--tau-line-1)] bg-[var(--tau-bg-surface)] px-1.5 text-[11.5px] font-semibold text-[var(--tau-ink-1)] outline-none"
                   onPointerDown={e => e.stopPropagation()}
                   onKeyDown={e => {
                     e.stopPropagation();

@@ -690,12 +690,13 @@ export function PdfsView() {
               )}
               {!filtering && layout === "cover" && recent.length > 0 && (
                 <div
-                  className="ease-tau-out grid transition-[grid-template-rows] duration-200"
+                  // 外扩水平裁切边界，容下 RecentCard 的 -mx-3.5 悬停底色与 3px focus ring
+                  className="ease-tau-out -mx-5 grid transition-[grid-template-rows] duration-200"
                   style={{ gridTemplateRows: selection.selecting ? "0fr" : "1fr" }}
                   aria-hidden={selection.selecting}
                   inert={selection.selecting}
                 >
-                  <div className="min-h-0 overflow-hidden">
+                  <div className="min-h-0 overflow-hidden px-5">
                     <section className="mb-6">
                       <SectionTitle title={pdfText("sort.opened")} hint={pdfText("recent.hint")} />
                       <div className="-mx-3.5 grid grid-cols-[repeat(auto-fill,minmax(300px,1fr))] gap-1">

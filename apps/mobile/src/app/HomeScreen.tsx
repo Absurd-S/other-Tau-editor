@@ -84,6 +84,7 @@ export function HomeScreen() {
     navigator.push("todoDetail", { todoId, groupId });
   });
   const onOpenPomodoro = useMemoizedFn(() => navigator.push("pomodoro"));
+  const onOpenWalk = useMemoizedFn((from?: string) => navigator.push("walk", from ? { from } : {}));
   const onOpenCalendar = useMemoizedFn(() => navigator.push("calendarHome"));
   const onOpenFlashcards = useMemoizedFn(() => navigator.push("flashcardHome"));
   const onStartFlashcardReview = useMemoizedFn(() =>
@@ -160,9 +161,11 @@ export function HomeScreen() {
         <div className="mx-auto w-full max-w-[960px]">
           <PluginHomePanels />
           <HomeDashboard
+            database={app.bootstrap.databases?.activeDatabase ?? ""}
             cardsTotal={cards?.total ?? 0}
             recentCards={recentItems}
             isLoadingCards={app.cards.isLoadingCards}
+            onOpenWalk={onOpenWalk}
             onOpenCards={onOpenCards}
             onOpenTodo={onOpenTodo}
             onOpenTodoDetail={onOpenTodoDetail}

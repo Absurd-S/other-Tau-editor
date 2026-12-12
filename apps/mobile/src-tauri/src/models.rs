@@ -40,7 +40,11 @@ pub struct ActiveDatabaseResponse {
 pub struct CardListItem {
     pub id: i64,
     pub content_id: i64,
+    pub create_time: i64,
     pub update_time: i64,
+    pub is_top: bool,
+    pub count: i64,
+    pub link_count: i64,
     pub tags: Vec<String>,
     pub excerpt: String,
     pub content: serde_json::Value,
@@ -53,6 +57,7 @@ pub struct CardDetailResponse {
     pub content_id: i64,
     pub create_time: i64,
     pub update_time: i64,
+    pub is_top: bool,
     pub tags: Vec<String>,
     pub links: Vec<i64>,
     pub content: serde_json::Value,
@@ -65,6 +70,7 @@ pub struct ContentCardMeta {
     pub id: i64,
     pub create_time: i64,
     pub update_time: i64,
+    pub is_top: bool,
     pub tags: Vec<String>,
     pub links: Vec<i64>,
 }
@@ -86,6 +92,20 @@ pub struct ContentDetailResponse {
     pub content: serde_json::Value,
     pub count: i64,
     pub card: Option<ContentCardMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagCountItem {
+    pub tag: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagListResponse {
+    pub items: Vec<TagCountItem>,
+    pub untagged_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +190,8 @@ pub struct UnifiedSearchResponse {
     pub query: String,
     pub search_mode: String,
     pub items: Vec<UnifiedSearchResult>,
+    #[serde(default)]
+    pub type_counts: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

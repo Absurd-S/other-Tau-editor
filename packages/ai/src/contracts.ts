@@ -108,11 +108,23 @@ export interface AiToolExecutionContext {
   toolCallId: string;
   signal: AbortSignal;
   operationId: string;
+  /** 当前轮次所用模型的只读能力摘要，供视觉读图等工具在执行前校验模态能力 */
+  model?: {
+    id: string;
+    name?: string;
+    input: readonly string[];
+  };
 }
+
+export type AiToolModelContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; image: string }
+  | { type: "image"; data: string; mimeType: string };
 
 export interface AiToolResult {
   content: string;
-  modelContent?: string;
+  /** 多模态结果中的图片仅供本轮模型使用，历史消息由 content 提供文本摘要。 */
+  modelContent?: string | AiToolModelContentBlock[];
   metadata?: Record<string, unknown>;
 }
 

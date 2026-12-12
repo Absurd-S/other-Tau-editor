@@ -62,6 +62,9 @@ import { StartupCodeFailure } from "./StartupFailure";
 import { databaseDisplayName } from "../services/database-name";
 import { writeLastSyncTime } from "../features/settings/sync/syncState";
 import { IncomingFileHost } from "../features/markdownImport/IncomingFileHost";
+import { IncomingShareHost } from "../features/shareIntake/IncomingShareHost";
+import { QuickActionHost } from "../features/quickActions/QuickActionHost";
+import { WidgetSnapshotSyncHost } from "../features/quickActions/WidgetSnapshotSyncHost";
 import { setActiveDatabase } from "../services/database-runtime";
 import { ReminderHost } from "../features/reminders/ReminderHost";
 import { FeedbackInboxHost } from "../features/settings/feedback/FeedbackInboxHost";
@@ -605,12 +608,15 @@ function AppShellInner() {
                       <ToastViewport />
                       <UpgradePromptSheet />
                       <IncomingFileHost />
+                      <WidgetSnapshotSyncHost />
                       <ReminderHost />
                       <FeedbackInboxHost />
                       <SyncLaunchProbeHost />
                       {import.meta.env.DEV && <RouterDevTools />}
                     </main>
                   </MobilePluginProvider>
+                  <QuickActionHost />
+                  <IncomingShareHost />
                 </RouterProvider>
               </AppContext.Provider>
             </PageQueryProvider>

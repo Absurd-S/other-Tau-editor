@@ -4,7 +4,6 @@ import type { AIJudgementResult } from "@tau/ai/flashcards";
 import { useAppContext } from "../../app/AppContext";
 import { findAssignedModel } from "../../services/ai-settings";
 import { judgeFlashcardAnswer } from "../../services/flashcardJudgement";
-import { MOBILE_AI_ENABLED } from "../../config/aiFeature";
 import type { Flashcard } from "./types";
 
 type JudgementState = {
@@ -16,7 +15,9 @@ const IDLE: JudgementState = { status: "idle", result: null, error: null };
 
 export function useAnswerJudgement() {
   const setting = useAppContext().syncSettings.safeSetting;
-  const assigned = MOBILE_AI_ENABLED ? findAssignedModel(setting, "flashcardGeneration") : null;
+  const assigned = __TAU_MOBILE_AI_ENABLED__
+    ? findAssignedModel(setting, "flashcardGeneration")
+    : null;
   const databaseName = setting?.database?.active ?? "";
   const providerId = assigned?.provider.id;
   const modelId = assigned?.model.id;
@@ -36,7 +37,7 @@ export function useAnswerJudgement() {
       active.current = controller;
       setState({ status: "loading", result: null, error: null });
       try {
-        if (!providerId || !modelId || !databaseName)
+        if (!__TAU_MOBILE_AI_ENABLED__ || !providerId || !modelId || !databaseName)
           throw new FlashcardError(
             "请先在设置中配置闪卡模型",
             "ui.configureAFlashcardModelInSettingsFirst"

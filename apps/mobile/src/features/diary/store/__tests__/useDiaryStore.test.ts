@@ -287,4 +287,28 @@ describe("diary/useDiaryStore", () => {
     expect(useDiaryStore.getState().activeSegmentId).toBeNull();
     expect(getQueryClient().getQueryData(["diary", "entries"])).toEqual([]);
   });
+  it("外部追加与删除同步查询缓存和当前日记，保留仍存在的活动片段", () => {
+    const segment = {
+      id: 11,
+      diaryId: 1,
+      contentId: 101,
+      tags: [],
+      content: [],
+      wordCount: 0,
+      createTime: 1,
+      updateTime: 1,
+    };
+    const before = makeDiaryEntry({ segments: [segment] });
+    getQueryClient().setQueryData(["diary", "entries"], [before]);
+    useDiaryStore.setState({ currentEntry: before, activeSegmentId: 11 });
+    const appended = { ...before, segments: [segment, { ...segment, id: 12, contentId: 102 }] };
+    useDiaryStore.getState().syncEntry(before.id, appended);
+    expect(useDiaryStore.getState().currentEntry?.segments.map(item => item.id)).toEqual([11, 12]);
+    expect(useDiaryStore.getState().activeSegmentId).toBe(11);
+    expect(getQueryClient().getQueryData(["diary", "entries"])).toEqual([appended]);
+    useDiaryStore.getState().syncEntry(before.id, null);
+    expect(useDiaryStore.getState().currentEntry).toBeNull();
+    expect(useDiaryStore.getState().activeSegmentId).toBeNull();
+    expect(getQueryClient().getQueryData(["diary", "entries"])).toEqual([]);
+  });
 });

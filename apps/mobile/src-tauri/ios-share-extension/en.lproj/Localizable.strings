@@ -1,0 +1,5 @@
+"share.preparing" = "Preparing your share…";
+"share.done" = "Done";
+"share.unavailable" = "Sharing is unavailable. Open Tau and try again.";
+"share.failed" = "Could not prepare this share. Please try again.";
+"share.openTau" = "Your share is ready. Open Tau within an hour to finish saving it.";

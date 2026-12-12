@@ -32,7 +32,7 @@ export function flashcardDisplayContext() {
   return { locale: mobileI18n.getSnapshot(), t: flashcardTranslator.t };
 }
 export function flashcardErrorText(error: unknown): string {
-  if (error instanceof AnswerJudgementResponseError)
+  if (__TAU_MOBILE_AI_ENABLED__ && error instanceof AnswerJudgementResponseError)
     return flashcardTranslator.t("ui.evaluationFailedCompareWithTheAnswerToRateYourself");
   return error instanceof FlashcardError
     ? flashcardTranslator.t(error.messageKey)

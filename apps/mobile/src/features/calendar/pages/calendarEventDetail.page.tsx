@@ -37,6 +37,7 @@ function CalendarEventDetailScreen() {
           .catch(error => app.presentError(error, calendarTranslator.t("error.deleteEvent")));
       }}
       onOpenPomodoroHistory={day => navigator.push("pomodoroHistory", { day })}
+      onOpenPomodoroFocus={() => navigator.push("pomodoroFocus")}
       onOpenTodo={todoId =>
         todoId != null ? navigator.push("todoDetail", { todoId }) : navigator.push("todo")
       }

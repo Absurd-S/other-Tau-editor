@@ -34,7 +34,7 @@ export enum EPublishProvider {
   Local = "local",
 }
 
-import type { LLMProviderSetting, LLMUsageConfigV2 } from "@/types/pi-llm";
+import type { LLMProviderSetting, ModelUsageConfig } from "@/types/pi-llm";
 import {
   DEFAULT_TOOL_PERMISSION_MODE,
   type ToolPermissionMode,
@@ -197,21 +197,21 @@ export interface ISetting {
     defaultCwd: string;
   };
   llmUsageSettings: {
-    chat: LLMUsageConfigV2 | null;
-    titleSummary: LLMUsageConfigV2 | null;
-    webClip: LLMUsageConfigV2 | null;
-    flashcardGeneration: LLMUsageConfigV2 | null;
-    transcriptionOptimization: LLMUsageConfigV2 | null;
-    speechInputRefinement: LLMUsageConfigV2 | null;
-    videoSummary: LLMUsageConfigV2 | null;
-    videoEbookRewrite: LLMUsageConfigV2 | null;
-    vibeLearningImageDescription: LLMUsageConfigV2 | null;
+    chat: ModelUsageConfig | null;
+    titleSummary: ModelUsageConfig | null;
+    webClip: ModelUsageConfig | null;
+    flashcardGeneration: ModelUsageConfig | null;
+    transcriptionOptimization: ModelUsageConfig | null;
+    speechInputRefinement: ModelUsageConfig | null;
+    videoSummary: ModelUsageConfig | null;
+    videoEbookRewrite: ModelUsageConfig | null;
+    vibeLearningImageDescription: ModelUsageConfig | null;
     /** 笔记元信息（卡片 AI 标题、要点等）：配上即在后台处理全部笔记 */
-    assistantMemory: LLMUsageConfigV2 | null;
-    contentMetadata: LLMUsageConfigV2 | null;
+    assistantMemory: ModelUsageConfig | null;
+    contentMetadata: ModelUsageConfig | null;
     /** AI 洞见：在详情页点「AI 洞见」时对这一篇分析一次 */
-    contentInsights: LLMUsageConfigV2 | null;
-    inlineSuggestion: LLMUsageConfigV2 | null;
+    contentInsights: ModelUsageConfig | null;
+    inlineSuggestion: ModelUsageConfig | null;
   };
   chatCompactionPercent?: number | null;
   inlineSuggestionShared: boolean;
@@ -278,7 +278,7 @@ interface IActions {
   onFontSettingChange: (fontSetting: ISetting["fontSetting"]) => void;
   updateLLMUsageSetting: (
     feature: keyof ISetting["llmUsageSettings"],
-    config: LLMUsageConfigV2 | null
+    config: ModelUsageConfig | null
   ) => void;
   updateTTSUsageSetting: (config: TTSUsageConfig | null) => void;
   setToolPermissionMode: (mode: ToolPermissionMode) => void;

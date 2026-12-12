@@ -37,6 +37,7 @@ Notebook 阅读、跨资料检索、摘录与测验导入闪卡的契约见[桌�
 | ---------- | -------------------------------------------------------------- |
 | 开发接入   | [桌面页面与 UI](./guides/dev-desktop-ui.md)                    |
 | 开发接入   | [移动页面与浮层](./guides/dev-mobile-pages.md)                 |
+| 开发接入   | [移动端小组件与快捷入口](./guides/dev-mobile-widgets.md)       |
 | 开发接入   | [代码风格判据](./guides/dev-code-style.md)                     |
 | 开发接入   | [数据库变更](./guides/db-change-manual.md)                     |
 | 开发接入   | [增量数据库同步](./guides/dev-database-replication.md)         |
@@ -140,6 +141,10 @@ Notebook 阅读、跨资料检索、摘录与测验导入闪卡的契约见[桌�
 [闪卡 P0 专业体验升级](./tasks/flashcard-p0/README.md) 记录同轮学习步重考、每日限额与学习日切点、FSRS-6 可配置参数、复用 Editor 的富文本填空/答案/解析，以及桌面与移动端补齐对齐方案与交互设计稿位置。
 
 [闪卡 P1 专业管理与诊断升级](./tasks/flashcard-p1/README.md) 记录自定义学习与练习模式、今日搁置与手动改期、真实保留率与水蛭卡诊断、30/90 天预测、桌面端大卡库虚拟列表与按需加载，以及层级卡组的方案与交互设计稿位置。
+
+[移动端 OS 系统分享入口](./tasks/mobile-share-intake/README.md) 记录 Android（`ACTION_SEND` / `ACTION_SEND_MULTIPLE`）与 iOS（Share Extension + App Group）的文字、网页链接、图片、文件及 Markdown 快速收入方案与模块化交互设计稿。
+
+[移动端「漫步回顾 · 公开分享管理 · 批量整理」补强](./tasks/mobile-review-organize-pack/README.md) 记录零 Schema 变更复用的移动端漫步与首页轻回顾、公开分享管理页与配对审批、卡片库/文章库多选批量整理方案及高保真可交互设计稿。
 
 ## notes/ — 一次性产物
 

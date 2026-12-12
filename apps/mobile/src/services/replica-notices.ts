@@ -4,7 +4,6 @@ import type { QueryClient } from "@tanstack/react-query";
 import { getQueryClient } from "../router/query/PageQueryProvider";
 import { publishReminderChange } from "../features/reminders/changes";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
-import { MOBILE_AI_ENABLED } from "../config/aiFeature";
 
 export async function subscribeReplicaCaptured(
   context: ContentWriteContext,
@@ -96,7 +95,8 @@ export async function subscribeReplicaNotices(
     }
   };
   const refreshChats = () => {
-    if (chatsTask || !chatsDirty || !MOBILE_AI_ENABLED || !active()) return;
+    if (!__TAU_MOBILE_AI_ENABLED__) return;
+    if (chatsTask || !chatsDirty || !active()) return;
     chatsDirty = false;
     chatsTask = import("./aiChat/chatController")
       .then(async ({ refreshChatLibrary }) => {

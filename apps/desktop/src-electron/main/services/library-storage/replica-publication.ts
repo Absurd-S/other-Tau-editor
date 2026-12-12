@@ -19,6 +19,7 @@ import { withLibraryDatabaseSnapshot } from "./database-files";
 import {
   canonicalDirectory,
   claimLibraryFile,
+  linkOrCopyExclusive,
   normalizeLibraryName,
   requireRegularFile,
   syncLibraryDirectory,
@@ -242,7 +243,7 @@ async function stage(
       }))
     )
       continue;
-    await fs.link(inputFile, path.join(payload, value.request.name + suffix));
+    await linkOrCopyExclusive(inputFile, path.join(payload, value.request.name + suffix));
     await fs.unlink(inputFile);
   }
   await claimJson(payload, "library.json", marker(value), staging);

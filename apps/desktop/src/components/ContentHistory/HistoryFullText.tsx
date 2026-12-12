@@ -34,7 +34,9 @@ export function HistoryFullText({
         <div className="edge-fade-scroll min-h-0 flex-1 overflow-y-auto">
           <div className={`mx-auto max-w-[640px] px-8 pt-8 ${READER_BOTTOM_SPACE_CLASS}`}>
             {preview.value.title && (
-              <h3 className="text-tau-heading mb-4">{preview.value.title}</h3>
+              <h3 className="text-tau-title-lg text-ink-1 mb-4 font-semibold">
+                {preview.value.title}
+              </h3>
             )}
             <ContentEditor
               readonly

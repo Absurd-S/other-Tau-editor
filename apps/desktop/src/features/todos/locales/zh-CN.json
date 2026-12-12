@@ -33,6 +33,7 @@
   "nav.archived": "已归档",
   "nav.restoreHint": "已归档项目 · 点击恢复",
   "group.updated": "项目已更新",
+  "group.ungrouped": "未分组",
   "group.empty": "还没有进行中的项目",
   "group.emptyHint": "任务归属于项目——先建一个，比如「工作」「生活」",
   "group.deleteDescription": "项目下的任务、子任务、打卡记录与关联笔记链接会一起删除。",

@@ -69,7 +69,7 @@ export class MobilePluginRuntime {
   speech?: import("@tau/plugins/host").SpeechAdapter;
   aiMcp?: ReturnType<typeof import("./ai-mcp").createMobilePluginMcp>;
   aiSkills?: ReturnType<typeof import("./ai-skills").createMobilePluginAiSkills>;
-  readonly aiChat = createMobilePluginChat();
+  readonly aiChat = __TAU_MOBILE_AI_ENABLED__ ? createMobilePluginChat() : undefined;
   private readonly aiPackages = new Map<string, MobileAiSkillPackage>();
   private readonly skillCounts = new Map<string, number>();
   private readonly skillEligibility = new Set<string>();
@@ -127,7 +127,7 @@ export class MobilePluginRuntime {
       environmentSource: environment,
       storage,
       secrets: mobilePluginSecrets,
-      ...(MOBILE_AI_ENABLED
+      ...(this.aiChat
         ? {
             ai: {
               bind: (...args) => this.aiAdapter().adapter.bind(...args),
@@ -783,7 +783,7 @@ export class MobilePluginRuntime {
       Promise.resolve().then(() => this.aiMcp?.dispose()),
       Promise.resolve().then(() => this.aiSkills?.dispose()),
     ]);
-    this.aiChat.dispose();
+    this.aiChat?.dispose();
     this.aiPackages.clear();
     this.skillInventoryEpoch++;
     this.skillEligibility.clear();

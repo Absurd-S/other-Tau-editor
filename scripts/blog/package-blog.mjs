@@ -309,7 +309,7 @@ await writeFile(
       description: "Tau 博客模板：数据读取、搜索、正文渲染与内容插件接入",
       repository: {
         type: "git",
-        url: "git+https://github.com/LastKnightCoder/editor.git",
+        url: "git+https://github.com/LastKnightCoder/tau.git",
         directory: "packages/blog",
       },
       publishConfig: { access: "public", registry: "https://registry.npmjs.org" },

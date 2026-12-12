@@ -10,6 +10,7 @@ import {
 import { useMinuteClock } from "../hooks/useMinuteClock";
 import { DatePluginConfig, DateValue } from "../index";
 import { useDatabaseI18n } from "../../../i18n";
+import { TABLE_CELL_SLOT_CLASS } from "../../../views/TableView/cellLayout";
 
 interface DateRendererProps {
   value: CellValue;
@@ -17,8 +18,10 @@ interface DateRendererProps {
 }
 
 // 看板卡片会把 .whitespace-nowrap / .flex-nowrap 改成可换行，这里用 text-nowrap 保持单行
-const CELL_CLASS =
-  "@container box-border flex h-full w-full min-w-0 items-center overflow-hidden px-2 py-2 text-tau-body tabular-nums text-nowrap [[data-row-height=medium]_&]:items-start [[data-row-height=tall]_&]:items-start";
+const CELL_CLASS = cn(
+  "@container min-w-0 overflow-hidden px-2 text-tau-body tabular-nums text-nowrap",
+  TABLE_CELL_SLOT_CLASS
+);
 
 // 窄列退化：先隐藏相对提示，再隐藏时间，主文案最后截断
 const HINT_CLASS = "text-tau-sm shrink-0 @max-[190px]:hidden";

@@ -24,7 +24,28 @@ export default defineConfig(async ({ mode }) => {
     build: {
       target: ["chrome107", "edge107", "firefox104", "safari16"],
       // 共用模块分块后仍按源码依赖初始化，避免提前调用尚未赋值的CommonJS包装器。
-      rolldownOptions: { output: { strictExecutionOrder: true } },
+      rolldownOptions: {
+        output: { strictExecutionOrder: true },
+        // 关闭 AI 时允许移除仅由编译期分支引用的适配器，保留其他模块的初始化顺序。
+        treeshake: aiEnabled
+          ? undefined
+          : {
+              moduleSideEffects: [
+                {
+                  test: /\/apps\/mobile\/src\/app\/plugins\/ai(-chat|-mcp|-skills)?\.ts$/,
+                  sideEffects: false,
+                },
+                {
+                  test: /\/apps\/mobile\/src\/services\/(flashcardJudgement|speechRefinement)\.ts$/,
+                  sideEffects: false,
+                },
+                {
+                  test: /\/packages\/ai\/src\/(flashcards|tool-identity)\.ts$/,
+                  sideEffects: false,
+                },
+              ],
+            },
+      },
     },
     define: {
       __TAU_MOBILE_AI_ENABLED__: JSON.stringify(aiEnabled),
@@ -93,6 +114,18 @@ export default defineConfig(async ({ mode }) => {
         ...(!aiEnabled
           ? {
               "@/pages.ai": path.resolve(__dirname, "src/pages.ai.disabled.ts"),
+              "@/components/activeChatActivity.ai": path.resolve(
+                __dirname,
+                "src/components/activeChatActivity.ai.disabled.ts"
+              ),
+              "@/services/ai/hostConfiguration": path.resolve(
+                __dirname,
+                "src/services/ai/hostConfiguration.disabled.ts"
+              ),
+              "@/features/settings/components/overview.ai": path.resolve(
+                __dirname,
+                "src/features/settings/components/overview.ai.disabled.ts"
+              ),
             }
           : {}),
         "@": path.resolve(__dirname, "src"),

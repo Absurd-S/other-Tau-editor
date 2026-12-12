@@ -384,12 +384,14 @@ footer.site {
 }
 footer.site .wrap {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 28px;
+  gap: 16px 28px;
 }
 footer.site .brand {
   font-size: 18px;
   color: var(--tau-ink-1);
+  flex-shrink: 0;
 }
 footer.site .brand img {
   width: 24px;
@@ -397,6 +399,13 @@ footer.site .brand img {
 }
 footer.site nav {
   display: flex;
-  gap: 22px;
+  flex-wrap: wrap;
+  gap: 10px 22px;
   margin-left: auto;
+}
+footer.site nav a {
+  white-space: nowrap;
+}
+footer.site nav a:hover {
+  color: var(--tau-ink-1);
 }

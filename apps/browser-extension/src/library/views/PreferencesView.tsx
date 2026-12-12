@@ -55,7 +55,7 @@ export function PreferencesView() {
     <main className="bg-surface min-h-0 flex-1 overflow-y-auto px-8 py-7">
       <div className="mx-auto max-w-[740px] space-y-7">
         <header className="space-y-1">
-          <h1 className="text-tau-h2 text-ink-1 font-semibold">{t("prefs.title")}</h1>
+          <h1 className="text-tau-title-lg text-ink-1 font-semibold">{t("prefs.title")}</h1>
           <p className="text-tau-meta text-ink-3">{t("prefs.subtitle")}</p>
         </header>
 

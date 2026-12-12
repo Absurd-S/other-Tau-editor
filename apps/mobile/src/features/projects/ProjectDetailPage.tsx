@@ -6,12 +6,14 @@ import { useProjectsI18n } from "./i18n";
 import { useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ChevronRight,
+  CreditCard,
   Ellipsis,
   FileText,
   FilePlus2,
   FolderPlus,
   FolderTree,
   ListTree,
+  Newspaper,
   Plus,
   Star,
   Trash2,
@@ -75,6 +77,7 @@ type ProjectDetailPageProps = {
   onJumpToLevel: (itemId: number | null) => void;
   onOpenDocEditor: (item: ProjectItem, projectTitle: string) => void;
   onOpenCard: (cardId: number) => void;
+  onOpenArticle: (articleId: number) => void;
   onError: (error: unknown, fallback: string) => void;
 };
 
@@ -200,21 +203,44 @@ export function ProjectDetailPage(props: ProjectDetailPageProps) {
     );
   };
 
+  const canOpenItemContent = (item: ProjectItem) =>
+    (item.refType === "card" && item.refId > 0) ||
+    (item.refType === "article" && item.refId > 0) ||
+    (item.projectItemType === "document" && Boolean(item.contentId && item.contentId > 0));
+
+  const openItemContent = (item: ProjectItem): boolean => {
+    if (item.refType === "card" && item.refId > 0) {
+      props.onOpenCard(item.refId);
+      return true;
+    }
+    if (item.refType === "article" && item.refId > 0) {
+      props.onOpenArticle(item.refId);
+      return true;
+    }
+    if (item.projectItemType === "document" && item.contentId && item.contentId > 0) {
+      props.onOpenDocEditor(item, project?.title ?? "");
+      return true;
+    }
+    return false;
+  };
+
   const openItem = (item: ProjectItem) => {
     if (item.children.length > 0) {
       props.onOpenLevel(item.id);
       return;
     }
-    if (item.refType === "card" && item.refId > 0) {
-      props.onOpenCard(item.refId);
-      return;
-    }
-    if (item.projectItemType === "document" && item.contentId && item.contentId > 0) {
-      props.onOpenDocEditor(item, project?.title ?? "");
+    if (openItemContent(item)) {
       return;
     }
     const meta = projectItemTypeMeta(item, t);
     toast({ type: "info", text: t("type.unavailable", { type: meta.label }) });
+  };
+
+  const currentItem = currentId !== null ? itemMap.get(currentId) : undefined;
+  const openActionLabel = (item: ProjectItem) => {
+    if (item.refType === "article") return t("open.article");
+    if (item.refType === "card") return t("open.card");
+    return t("open.editor");
   };
 
   if (!project) {
@@ -323,6 +349,15 @@ export function ProjectDetailPage(props: ProjectDetailPageProps) {
               </span>
             ))}
           </div>
+          {currentItem && canOpenItemContent(currentItem) ? (
+            <button
+              type="button"
+              onClick={() => openItemContent(currentItem)}
+              className="bg-accent-soft text-accent-text shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-bold transition-transform active:scale-95"
+            >
+              {openActionLabel(currentItem)}
+            </button>
+          ) : null}
           <button
             type="button"
             aria-label={t("structure.view")}
@@ -355,6 +390,7 @@ export function ProjectDetailPage(props: ProjectDetailPageProps) {
               const itemMeta = projectItemTypeMeta(item, t);
               const Icon = itemMeta.icon;
               const isCardRef = item.refType === "card";
+              const isArticleRef = item.refType === "article";
               return (
                 <div
                   key={item.id}
@@ -368,10 +404,14 @@ export function ProjectDetailPage(props: ProjectDetailPageProps) {
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className="text-ink-1 flex items-center gap-1.5 truncate text-[15px] font-bold">
-                      {item.title}
+                      <span className="truncate">{item.title}</span>
                       {isCardRef ? (
-                        <span className="bg-accent-soft text-accent-text rounded-full px-1.5 py-px text-[10px] font-bold">
+                        <span className="bg-accent-soft text-accent-text shrink-0 rounded-full px-1.5 py-px text-[10px] font-bold">
                           {t("type.card")}
+                        </span>
+                      ) : isArticleRef ? (
+                        <span className="bg-tag-5-soft text-tag-5 shrink-0 rounded-full px-1.5 py-px text-[10px] font-bold">
+                          {t("type.article")}
                         </span>
                       ) : null}
                     </p>
@@ -456,7 +496,7 @@ export function ProjectDetailPage(props: ProjectDetailPageProps) {
           setTreeOpen(false);
           if (
             item.children.length > 0 ||
-            (item.projectItemType !== "document" && !item.contentId)
+            (!canOpenItemContent(item) && item.projectItemType !== "document")
           ) {
             if (item.id !== currentId) props.onOpenLevel(item.id);
             return;
@@ -571,18 +611,27 @@ export function ProjectDetailPage(props: ProjectDetailPageProps) {
         kind={t("node.kind")}
         onClose={() => setMenuItem(null)}
         items={[
-          ...(menuItem &&
-          menuItem.children.length === 0 &&
-          menuItem.projectItemType === "document" &&
-          menuItem.contentId
+          ...(menuItem && menuItem.children.length === 0 && canOpenItemContent(menuItem)
             ? [
                 {
-                  label: t("open.editor"),
-                  icon: <FileText size={18} />,
-                  tone: "lilac" as const,
+                  label: openActionLabel(menuItem),
+                  icon:
+                    menuItem.refType === "article" ? (
+                      <Newspaper size={18} />
+                    ) : menuItem.refType === "card" ? (
+                      <CreditCard size={18} />
+                    ) : (
+                      <FileText size={18} />
+                    ),
+                  tone:
+                    menuItem.refType === "article"
+                      ? ("apricot" as const)
+                      : menuItem.refType === "card"
+                        ? ("sage" as const)
+                        : ("lilac" as const),
                   onClick: () => {
                     if (menuItem) {
-                      props.onOpenDocEditor(menuItem, project.title);
+                      openItemContent(menuItem);
                     }
                     setMenuItem(null);
                   },

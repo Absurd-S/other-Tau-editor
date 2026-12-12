@@ -45,6 +45,7 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./session-file": "./session-file.ts",
     "./chat-core": {
       "types": "./src/chat-core/index.ts",
       "default": "./chat-core.ts"

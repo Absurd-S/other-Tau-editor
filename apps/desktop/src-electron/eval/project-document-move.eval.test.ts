@@ -16,7 +16,10 @@ import type { ToolExecutionResult } from "@/types/tool";
 import ProjectTable from "../main/modules/tables/project";
 import { executeDatabaseCommand } from "../main/modules/database-command";
 import { resolveUsageSlot } from "../main/modules/llm-usage-slot";
-import { createProviderRegistry, resolveV2Providers } from "../main/modules/pi-ai-runtime-core";
+import {
+  createProviderRegistry,
+  resolveConfiguredProviders,
+} from "../main/modules/pi-ai-runtime-core";
 import { must } from "../main/test-support";
 
 vi.mock("electron");
@@ -199,7 +202,7 @@ it.runIf(process.env.TAU_PROJECT_MOVE_LIVE_AI === "1")(
     );
     const slot = must(resolveUsageSlot(setting, "chat"), "本机 chat 槽未配置");
     const providers = createProviderRegistry();
-    await providers.syncProviders(resolveV2Providers(setting));
+    await providers.syncProviders(resolveConfiguredProviders(setting));
     const model = must(providers.resolveModel(slot.providerId, slot.modelId));
     const native = transferableAbortController();
     const oldController = globalThis.AbortController;

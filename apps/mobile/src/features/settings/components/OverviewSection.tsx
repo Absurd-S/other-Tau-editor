@@ -8,7 +8,7 @@ import { APP_LANGUAGES, normalizeLanguagePreference } from "@tau/shared/language
 // 数据库同步（同步中心：状态 + 服务 + 数据库切换）/ 资源与存储（资源同步 + 存储目标）。
 // 外观（主题 / 图片渲染 / 代码块 / 背景高亮 / 正文字体 overlay 路由页）/ 编辑器（打开文档时）/ 关于与更新（版本、新版本提示）。
 
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   type ImageBorderRadiusPreset,
@@ -28,15 +28,13 @@ import {
   IconCloud,
   IconCode,
   IconFolder,
+  IconGlobe,
   IconHighlighter,
   IconImage,
   IconLanguages,
   IconMessageSquare,
   IconMic,
   IconMoon,
-  IconPlug,
-  IconSparkles,
-  IconWandSparkles,
   IconType,
   IconUsers,
 } from "./ui";
@@ -59,13 +57,15 @@ import { normalizeReadingFontId } from "../readingFont/fonts";
 import { normalizeHighlightStyle } from "./highlightStyle";
 import { useInstalledReadingFonts } from "../readingFont/queries";
 import type { SettingModule } from "./types";
-import { findAssignedModel, modelLabel } from "../../../services/ai-settings";
-import { useSkillCatalog, useToolSources } from "../../aiCapabilities/data";
-import { useSourceEnabled } from "../../aiCapabilities/sources";
-import { skillModeOf, useLibraryPreferences } from "../../../services/aiChat/capabilityPreferences";
 import { MOBILE_AI_ENABLED } from "../../../config/aiFeature";
 import { feedbackText } from "../feedback/i18n";
 import { useFeedbackUnread } from "../feedback/inboxStore";
+import { publicShareKeys, usePublicShareLibraryScope } from "../../contentExport/publicShare";
+import { usePublicShareManageI18n } from "../../publicShareManage/i18n";
+
+import { SettingsGroup, ListItem } from "./OverviewItems";
+
+import AiOverviewGroup from "@/features/settings/components/overview.ai";
 
 export const APPEARANCE_LABELS = { light: "浅色", dark: "深色", system: "跟随系统" } as const;
 
@@ -169,26 +169,10 @@ export function OverviewSection(props: OverviewSectionProps) {
           label={t("module.collaboration")}
           onClick={() => props.onOpenModule("collaboration")}
         />
+        <PublicShareOverviewItem onOpen={() => props.onOpenModule("public-share")} />
       </SettingsGroup>
 
-      {MOBILE_AI_ENABLED && (
-        <SettingsGroup title={t("group.ai")}>
-          <AiModelsItem onOpen={() => props.onOpenModule("ai-models")} />
-          <ListItem
-            icon={<IconImage />}
-            label={t("module.image-generation")}
-            value={
-              syncSettings.safeSetting?.imageGeneration?.providers.find(
-                account =>
-                  account.id === syncSettings.safeSetting?.imageGeneration?.currentProviderId
-              )?.name ?? t("notConfigured")
-            }
-            onClick={() => props.onOpenModule("image-generation")}
-          />
-          <SkillsItem />
-          <McpItem />
-        </SettingsGroup>
-      )}
+      {MOBILE_AI_ENABLED && <AiOverviewGroup onOpenModule={props.onOpenModule} />}
 
       <SettingsGroup title={t("group.voice")}>
         {MOBILE_AI_ENABLED && (
@@ -265,70 +249,45 @@ export function OverviewSection(props: OverviewSectionProps) {
   );
 }
 
-function SettingsGroup({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="space-y-4">
-      <h2 className="text-ink-1 px-1 text-[16.5px] font-extrabold">{title}</h2>
-      <div className="list-group">{children}</div>
-    </section>
-  );
-}
-
-/** 「Skill」：行尾显示可用（未停用）的数量 */
-function SkillsItem() {
-  const { t, locale } = useSettingsShellI18n();
-  const navigator = useNavigator();
-  const { databaseName, items, query } = useSkillCatalog();
-  const preferences = useLibraryPreferences(databaseName);
-  const available = items.filter(item => skillModeOf(preferences, item.skill) !== "off").length;
-  return (
-    <ListItem
-      icon={<IconWandSparkles />}
-      label="Skill"
-      value={query.isSuccess ? t("count", { amount: available.toLocaleString(locale) }) : undefined}
-      onClick={() => navigator.push("aiSkills", {})}
-    />
-  );
-}
-
-/** 「MCP 服务器」：正常显示来源数，有连接失败时换成红色提示 */
-function McpItem() {
-  const { t, locale } = useSettingsShellI18n();
-  const navigator = useNavigator();
-  const { databaseName, all } = useToolSources({ passive: true });
-  const { isEnabled } = useSourceEnabled(databaseName);
-  const failed = all.filter(source => isEnabled(source) && source.status === "error").length;
-  const enabled = all.filter(source => isEnabled(source) && source.status !== "unavailable").length;
-  return (
-    <ListItem
-      icon={<IconPlug />}
-      label={t("mcp")}
-      value={
-        failed
-          ? t("mcp.failed", { count: failed, amount: failed.toLocaleString(locale) })
-          : t("count", { amount: enabled.toLocaleString(locale) })
-      }
-      valueTone={failed ? "danger" : "muted"}
-      onClick={() => navigator.push("aiMcp", {})}
-    />
-  );
-}
-
-/** 「AI 模型」：行尾显示对话所用模型，未分配时提示去设置 */
-function AiModelsItem(props: { onOpen: () => void }) {
+function PublicShareOverviewItem(props: { onOpen: () => void }) {
   const { t } = useSettingsShellI18n();
-  const setting = useAppContext().syncSettings.safeSetting;
-  const chat = findAssignedModel(setting, "chat");
-  const value = chat
-    ? modelLabel(chat.model)
-    : setting?.llmProviders?.length
-      ? t("notAssigned")
-      : t("notConfigured");
+  const { t: psT } = usePublicShareManageI18n();
+  const scope = usePublicShareLibraryScope();
+  const query = useQuery({
+    queryKey: publicShareKeys.overview(scope.database, scope.version),
+    enabled: Boolean(scope.database && !scope.active),
+    staleTime: 0,
+    retry: false,
+    networkMode: "always",
+    refetchInterval: query => (query.state.data?.spaceId ? 30_000 : false),
+    queryFn: () => tauri.publicShareOverview({ refresh: false }),
+  });
+  const overview = !query.isError && query.data?.status === "ready" ? query.data : undefined;
+  const pendingCount =
+    overview?.pendingPairings.filter(item => item.expiresAt > Date.now()).length ?? 0;
+  const liveCount =
+    overview?.shares.filter(
+      item => item.authorState === "active" && item.moderation.state === "allowed"
+    ).length ?? 0;
+
   return (
     <ListItem
-      icon={<IconSparkles />}
-      label={t("module.ai-models")}
-      value={value}
+      icon={<IconGlobe />}
+      label={t("module.public-share")}
+      value={
+        pendingCount > 0
+          ? undefined
+          : overview?.spaceId
+            ? psT("entry.publicCount", { count: liveCount })
+            : undefined
+      }
+      badge={
+        pendingCount > 0 ? (
+          <span className="bg-warn-soft text-warn rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums">
+            {psT("entry.pendingPairing", { count: pendingCount })}
+          </span>
+        ) : undefined
+      }
       onClick={props.onOpen}
     />
   );
@@ -437,46 +396,6 @@ function UpdateBadge({ version }: { version: string }) {
       <span className="bg-danger h-1.5 w-1.5 rounded-full" aria-hidden="true" />
       {t("update.badge", { version })}
     </span>
-  );
-}
-
-function ListItem({
-  icon,
-  label,
-  value,
-  valueTone = "muted",
-  badge,
-  onClick,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  value?: string;
-  /** danger 用于提示异常（如 MCP 连接失败） */
-  valueTone?: "muted" | "danger";
-  badge?: React.ReactNode;
-  onClick?: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="list-item w-full gap-3 text-left"
-      disabled={!onClick}
-    >
-      {icon}
-      <span className="text-ink-1 flex-1 text-[14px] font-medium">{label}</span>
-      <span className="flex max-w-[55%] items-center gap-1.5">
-        {badge}
-        {value && (
-          <span
-            className={`truncate text-[12.5px] ${valueTone === "danger" ? "text-danger" : "text-ink-3"}`}
-          >
-            {value}
-          </span>
-        )}
-        {onClick && <span className="text-ink-3">›</span>}
-      </span>
-    </button>
   );
 }
 

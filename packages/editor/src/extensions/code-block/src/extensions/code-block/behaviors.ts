@@ -2,7 +2,12 @@ import { Editor, Element as SlateElement, Transforms } from "slate";
 
 import type { ElementBehaviors, ParagraphElement } from "@tau/editor/api";
 import type { CodeBlockElement } from "../../types";
-import { isAtParagraphStart, isParagraphAndEmpty, isParagraphElement } from "@tau/editor/api";
+import {
+  allowsParagraphBlockInsertion,
+  isAtParagraphStart,
+  isParagraphAndEmpty,
+  isParagraphElement,
+} from "@tau/editor/api";
 import { insertCodeBlock } from "../../insert";
 import { codeBlockMap } from "./utils/controllerMaps";
 
@@ -41,6 +46,7 @@ const insertBreak: ElementBehaviors<ParagraphElement>["insertBreak"] = (editor, 
   const [text] = children;
   if (text.type !== "formatted") return false;
   if (!text.text.startsWith("```")) return false;
+  if (!allowsParagraphBlockInsertion(editor)) return false;
 
   Editor.withoutNormalizing(editor, () => {
     Transforms.delete(editor, {

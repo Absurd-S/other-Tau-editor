@@ -3,8 +3,15 @@ import React, { memo, useState, useRef, useMemo } from "react";
 import { Link2, Plus, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useMemoizedFn } from "ahooks";
-import { toast } from "@tau/ui";
-import { ColumnDef, CellValue } from "@tau/database";
+import { cn, toast } from "@tau/ui";
+import {
+  ColumnDef,
+  CellValue,
+  TABLE_CELL_CHIP_LIST_CLASS,
+  TABLE_CELL_CHIP_VIEWPORT_CLASS,
+  TABLE_CELL_FLOATING_ACTION_CLASS,
+  TABLE_CELL_FULL_CLASS,
+} from "@tau/database";
 import classNames from "classnames";
 import ContentSelectorModal from "@/components/ContentSelectorModal";
 import { useAddContentLink, useRemoveContentLink } from "@/features/context/queries";
@@ -50,19 +57,22 @@ const CardLinksRenderer: React.FC<CardLinksRendererProps> = memo(({ value, colum
   );
 
   const handleWheel = useMemoizedFn((e: React.WheelEvent) => {
-    if (scrollContainerRef.current) {
+    if (
+      scrollContainerRef.current &&
+      scrollContainerRef.current.scrollWidth > scrollContainerRef.current.clientWidth
+    ) {
       scrollContainerRef.current.scrollLeft += e.deltaY;
     }
   });
 
   return (
-    <div className="relative h-full w-full items-center" onWheel={handleWheel}>
+    <div className={cn("relative", TABLE_CELL_FULL_CLASS)} onWheel={handleWheel}>
       <div
-        className="scrollbar-hide flex h-full w-full overflow-x-auto px-2 py-1"
+        className={cn("scrollbar-hide", TABLE_CELL_CHIP_VIEWPORT_CLASS)}
         ref={scrollContainerRef}
       >
         <div
-          className="flex flex-1 items-center gap-2"
+          className={TABLE_CELL_CHIP_LIST_CLASS}
           style={{
             scrollbarWidth: "none",
             msOverflowStyle: "none",
@@ -75,7 +85,7 @@ const CardLinksRenderer: React.FC<CardLinksRendererProps> = memo(({ value, colum
               <motion.div
                 key={key}
                 className={classNames(
-                  "border-line-1 bg-surface hover:bg-hover rounded-tau-sm group relative flex min-w-0 flex-none cursor-pointer items-center gap-2 overflow-visible border px-2 py-1 transition-colors",
+                  "border-line-1 bg-surface hover:bg-hover rounded-tau-sm group relative flex h-[22px] min-w-0 flex-none cursor-pointer items-center gap-1.5 overflow-visible border px-1.5 transition-colors",
                   {
                     "cursor-default opacity-60": isReadonly,
                   }
@@ -87,7 +97,7 @@ const CardLinksRenderer: React.FC<CardLinksRendererProps> = memo(({ value, colum
                 }}
               >
                 <div className="flex flex-none items-center">
-                  <Link2 className="text-accent h-4 w-4" strokeWidth={1.75} />
+                  <Link2 className="text-accent h-3.5 w-3.5" strokeWidth={1.75} />
                 </div>
 
                 <span className="text-ink-1 text-tau-sm max-w-24 truncate" title={item.title}>
@@ -135,7 +145,10 @@ const CardLinksRenderer: React.FC<CardLinksRendererProps> = memo(({ value, colum
       {!readonly && cell?.self && (
         <button
           type="button"
-          className="bg-surface-hover text-ink-2 hover:text-ink-1 rounded-tau-sm absolute top-1/2 right-1 flex -translate-y-1/2 cursor-pointer items-center gap-1 px-1.5 py-1 transition-colors"
+          className={cn(
+            "bg-surface-hover text-ink-2 hover:text-ink-1 rounded-tau-sm absolute right-1 flex cursor-pointer items-center gap-1 px-1.5 py-1 transition-colors",
+            TABLE_CELL_FLOATING_ACTION_CLASS
+          )}
           aria-label={t("links.add")}
           onClick={() => setSelectorModalVisible(true)}
         >

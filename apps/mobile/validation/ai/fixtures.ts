@@ -171,7 +171,7 @@ export const documentFixture: ContentDetailResponse = {
   documentId: "local-document-101",
   librarySourceId: "validation-library",
   contracts: {},
-  card: { id: 1, createTime: 1, updateTime: 1, tags: [], links: [] },
+  card: { id: 1, createTime: 1, updateTime: 1, isTop: false, tags: [], links: [] },
 };
 export const cardFixture: CardDetailResponse = {
   id: 1,
@@ -180,6 +180,7 @@ export const cardFixture: CardDetailResponse = {
   count: 4,
   createTime: 1,
   updateTime: 1,
+  isTop: false,
   tags: [],
   links: [],
 };
@@ -189,7 +190,7 @@ export const searchFixture = {
   pageSize: 10,
   query: "会议",
   searchMode: "like",
-  items: [{ ...cardFixture, excerpt: "会议记录" }],
+  items: [{ ...cardFixture, linkCount: 0, excerpt: "会议记录" }],
 };
 export const cardTurns: Turn[] = [
   { name: "load_skill", args: { name: "card-summary" } },

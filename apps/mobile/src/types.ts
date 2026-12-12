@@ -32,10 +32,16 @@ export interface ActiveDatabaseResponse {
   replicaUpgradeRequired?: boolean;
 }
 
+export type CardListSort = "created" | "updated" | "words" | "links";
+
 export interface CardListItem {
   id: number;
   contentId: number;
+  createTime: number;
   updateTime: number;
+  isTop: boolean;
+  count: number;
+  linkCount: number;
   tags: string[];
   excerpt: string;
   content: Descendant[];
@@ -46,6 +52,7 @@ export interface CardDetailResponse {
   contentId: number;
   createTime: number;
   updateTime: number;
+  isTop: boolean;
   tags: string[];
   links: number[];
   content: Descendant[];
@@ -56,6 +63,7 @@ export interface ContentCardMeta {
   id: number;
   createTime: number;
   updateTime: number;
+  isTop: boolean;
   tags: string[];
   links: number[];
 }
@@ -74,6 +82,16 @@ export interface ContentDetailResponse {
   content: Descendant[];
   count: number;
   card: ContentCardMeta | null;
+}
+
+export interface TagCountItem {
+  tag: string;
+  count: number;
+}
+
+export interface TagListResponse {
+  items: TagCountItem[];
+  untaggedCount: number;
 }
 
 export interface CardsOverviewResponse {
@@ -124,12 +142,16 @@ export interface UnifiedSearchResponse {
   query: string;
   searchMode: "none" | "fts" | "like" | string;
   items: UnifiedSearchResult[];
+  typeCounts?: Record<string, number>;
 }
 
 export interface CardsQueryState {
   query: string;
   page: number;
   pageSize: number;
+  tag?: string;
+  untagged?: boolean;
+  sort?: CardListSort;
 }
 
 /* ── 文章 ── */
@@ -342,6 +364,19 @@ export interface DiaryUpsertPayload {
   newSegment?: boolean;
 }
 
+export interface DiaryAppendPayload {
+  date: string;
+  content: unknown[];
+  contracts?: ContentContractDictionary;
+  tags: { name: string; color: string }[];
+}
+
+export interface DiaryAppendResponse {
+  entry: DiaryEntry;
+  segmentId: number;
+  contentId: number;
+}
+
 /** 日记标签库（diary_tag_settings）：筛选条与标签管理的数据源 */
 export interface DiaryTagSetting {
   name: string;
@@ -407,6 +442,10 @@ export interface PomodoroPauseSpan {
   end?: number;
 }
 
+export type PomodoroBindTarget =
+  | { kind: "todo"; todoId: number }
+  | { kind: "event"; eventId: number };
+
 export interface PomodoroSession {
   id: number;
   presetId: number;
@@ -420,6 +459,10 @@ export interface PomodoroSession {
   status: PomodoroStatus;
   createTime: number;
   updateTime: number;
+  /** 可选绑定的日程/待办与快照标题 */
+  boundEventId?: number | null;
+  boundTodoId?: number | null;
+  boundTitle?: string | null;
   /** 已落库记录所属的组与轮次 */
   cycleId?: number | null;
   cycleRound?: number | null;
@@ -602,7 +645,7 @@ export interface UpdateTodoItemPayload {
 
 export interface TodoBatchUndoSnapshotItem {
   id: number;
-  action: "reschedule" | "setPriority" | "addTags" | "moveGroup";
+  action: "reschedule" | "setPriority" | "addTags" | "moveGroup" | "complete";
   expectedFingerprint: string;
   dueAt: number | null;
   type: TodoItemType;
@@ -612,10 +655,19 @@ export interface TodoBatchUndoSnapshotItem {
   parentId: number | null;
   sortIndex: number;
   reminders: number[];
+  isCompleted?: boolean;
+  completedAt?: number | null;
 }
 
 export interface TodoBatchUpdatePayload {
-  action: "reschedule" | "setPriority" | "addTags" | "moveGroup" | "delete" | "restoreSnapshot";
+  action:
+    | "reschedule"
+    | "setPriority"
+    | "addTags"
+    | "moveGroup"
+    | "complete"
+    | "delete"
+    | "restoreSnapshot";
   ids?: number[];
   dueAt?: number | null;
   preserveTime?: boolean;
@@ -623,6 +675,7 @@ export interface TodoBatchUpdatePayload {
   tags?: string[];
   groupId?: number;
   snapshot?: TodoBatchUndoSnapshotItem[];
+  expectedUpdateTime?: number;
 }
 
 export interface TodoBatchUpdateResult {
@@ -720,13 +773,13 @@ export type AiSettingsMutation =
   | {
       kind: "assign";
       feature: LlmFeatureKey;
-      model: import("@tau/ai/models").LLMUsageConfigV2 | null;
+      model: import("@tau/ai/models").ModelUsageConfig | null;
     }
   | { kind: "setSpeechRefinement"; style: "light" | "paragraphs" };
 
 export interface AiSettingsSnapshot {
   llmProviders: MobileLlmProvider[];
-  llmUsageSettings: Partial<Record<string, import("@tau/ai/models").LLMUsageConfigV2 | null>>;
+  llmUsageSettings: Partial<Record<string, import("@tau/ai/models").ModelUsageConfig | null>>;
   speechInput?: import("@tau/asr").SpeechInputSetting;
 }
 
@@ -845,6 +898,82 @@ export interface CollaborationBinding {
 export interface IncomingMarkdownFile {
   title: string;
   markdown: string;
+}
+
+export interface IncomingShareAttachment {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  kind: "image" | "file";
+  oversized: boolean;
+  previewDataUrl?: string | null;
+}
+
+export interface IncomingShareBatch {
+  batchId: string;
+  sourceApp?: string | null;
+  subject?: string | null;
+  text?: string | null;
+  url?: string | null;
+  attachments: IncomingShareAttachment[];
+  markdownHandoff?: IncomingMarkdownFile | null;
+  truncatedCount: number;
+  failedCount: number;
+}
+
+export type IncomingShareTakeResult =
+  | { status: "batch"; batch: IncomingShareBatch }
+  | { status: "skipped"; error: string }
+  | { status: "empty" };
+
+export interface CommittedShareAttachment {
+  url: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+  isLocal: boolean;
+}
+
+export type QuickActionKind = "voice" | "capture" | "todo" | "flashcard" | "agenda";
+
+export interface QuickActionPayload {
+  action: QuickActionKind;
+  targetId?: string | null;
+}
+
+export interface WidgetAgendaItem {
+  id: string;
+  kind: "calendar" | "todo";
+  time: string;
+  title: string;
+  done: boolean;
+}
+
+export interface WidgetSnapshot {
+  version: number;
+  date: string;
+  updatedAt: number;
+  themeMode: "light" | "dark";
+  summaryMeta: string;
+  flashcards: {
+    dueCount: number;
+    reviewedToday: number;
+    dailyGoal: number;
+    topDeckId?: number | null;
+    topDeckName: string;
+  };
+  todos: {
+    todayRemaining: number;
+    overdueCount: number;
+    totalCompleted: number;
+    totalCount: number;
+  };
+  agenda: WidgetAgendaItem[];
+  diary: {
+    writtenToday: boolean;
+    streak: number;
+  };
 }
 
 export interface LargeFileCandidate {

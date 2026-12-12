@@ -2,9 +2,10 @@
 // 打开即编辑（无阅读/预览切换），入口收敛在「我的 · 功能」Hub。
 
 import { useMobileArticlesI18n } from "./i18n";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  CheckSquare,
   Ellipsis,
   FileDown,
   FileText,
@@ -27,9 +28,20 @@ import ActionSheet from "../../components/ActionSheet";
 import MobileConfirmDialog from "../../components/MobileConfirmDialog";
 import * as tauri from "../../services/tauri";
 import { PageHeader, PageHeaderButton } from "../../components/PageHeader";
+import { useWindowClass } from "../../router/windowClass";
+import { useLibraryItemPress } from "../../components/batch/useLibraryItemPress";
+import { BatchActions } from "../../components/batch/BatchActions";
+import { BatchSelectIndicator } from "../../components/batch/BatchSelectIndicator";
+import { BatchSelectionHeader } from "../../components/batch/BatchSelectionHeader";
+import { useMobileBatchI18n } from "../../components/batch/i18n";
+import { useBatchSelection } from "../../components/batch/useBatchSelection";
+import ContentTagFilterBar, { type TagFilterValue } from "../../components/ContentTagFilterBar";
+import { useContentTagFilterI18n } from "../../components/ContentTagFilter.i18n";
+import { normalizeTagName, tagToneVars } from "../../components/tagTone";
 import { ArticleCover } from "./ArticleCover";
 import {
   useArticleDelete,
+  useArticleTagsQuery,
   useArticleToggleTop,
   useArticlesQuery,
   useInvalidateArticles,
@@ -42,8 +54,19 @@ type ArticlesPageProps = {
   onError: (error: unknown, fallback: string) => void;
 };
 
+const LANE_GAP = 12;
+
+function laneBox(lane: number, lanes: number): { left: string; width: string } {
+  if (lanes <= 1) return { left: "0", width: "100%" };
+  const width = `calc((100% - ${LANE_GAP * (lanes - 1)}px) / ${lanes})`;
+  return { left: `calc((${width} + ${LANE_GAP}px) * ${lane})`, width };
+}
+
 export function ArticlesPage(props: ArticlesPageProps) {
   const { t, locale } = useMobileArticlesI18n();
+  const { t: filterT } = useContentTagFilterI18n();
+  const { t: batchT } = useMobileBatchI18n();
+  const [tagFilter, setTagFilter] = useState<TagFilterValue>({ mode: "all" });
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [menuArticle, setMenuArticle] = useState<ArticleListItem | null>(null);
@@ -54,7 +77,15 @@ export function ArticlesPage(props: ArticlesPageProps) {
   const mountTimeRef = useRef(performance.now());
   const firstDataLoggedRef = useRef(false);
 
-  const { data, isLoading, isFetchingNextPage, hasNextPage, fetchNextPage } = useArticlesQuery();
+  const filterParams =
+    tagFilter.mode === "tag"
+      ? { tag: tagFilter.tag }
+      : tagFilter.mode === "untagged"
+        ? { untagged: true }
+        : undefined;
+  const { data, isLoading, isFetchingNextPage, hasNextPage, fetchNextPage } =
+    useArticlesQuery(filterParams);
+  const articleTags = useArticleTagsQuery();
   const invalidate = useInvalidateArticles();
   const toggleTop = useArticleToggleTop(article => {
     toast({ type: "success", text: t(article.isTop ? "pin.success" : "unpin.success") });
@@ -64,6 +95,19 @@ export function ArticlesPage(props: ArticlesPageProps) {
   });
 
   const articles = useMemo(() => data?.pages.flatMap(page => page.items) ?? [], [data]);
+  const batch = useBatchSelection(
+    articles,
+    data?.pages[0]?.total ?? 0,
+    {
+      kind: "article",
+      ...filterParams,
+    },
+    invalidate
+  );
+  const allKnownTags = useMemo(
+    () => (articleTags.data?.items ?? []).map(item => item.tag),
+    [articleTags.data?.items]
+  );
   const pinned = articles.filter(a => a.isTop);
   const totalWords = articles.reduce((sum, a) => sum + a.count, 0);
   // 只让首屏这批行播入场动画：虚拟列表会随滚动反复挂载行，若每行都播，
@@ -74,6 +118,33 @@ export function ArticlesPage(props: ArticlesPageProps) {
       ? { animation: "pop-in .5s var(--ease-bounce) backwards", animationDelay: `${index * 0.05}s` }
       : undefined;
   const listRef = useRef<HTMLDivElement | null>(null);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const summaryRef = useRef<HTMLDivElement>(null);
+  const lanes = useWindowClass() === "compact" ? 1 : 2;
+  const [scrollMargin, setScrollMargin] = useState(0);
+  const hasArticles = articles.length > 0;
+  const bindPress = useLibraryItemPress<ArticleListItem>(
+    article => (batch.selecting ? batch.toggle(article.id) : props.onOpenArticle(article.id)),
+    batch.selecting ? undefined : setMenuArticle
+  );
+
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    const scroller = listRef.current;
+    if (!grid || !scroller) return;
+    const measure = () => {
+      setScrollMargin(
+        grid.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(scroller);
+    if (summaryRef.current) observer.observe(summaryRef.current);
+    return () => observer.disconnect();
+  }, [hasArticles, lanes]);
+
   useEdgeFade(listRef, { bottom: false });
   const virtualizer = useVirtualizer({
     count: articles.length + (hasNextPage ? 1 : 0),
@@ -81,6 +152,8 @@ export function ArticlesPage(props: ArticlesPageProps) {
     estimateSize: index =>
       index === articles.length ? 48 : index === 0 && pinned.length > 0 ? 250 : 126,
     getItemKey: index => (index < articles.length ? articles[index].id : "articles-load-more"),
+    lanes,
+    scrollMargin,
     overscan: 8,
   });
 
@@ -114,7 +187,7 @@ export function ArticlesPage(props: ArticlesPageProps) {
   const handleCreate = async () => {
     setCreating(true);
     try {
-      const article = await tauri.articleCreate({ title: "无标题文章" });
+      const article = await tauri.articleCreate({ title: t("create.untitled") });
       invalidate();
       setCreateOpen(false);
       props.onOpenArticle(article.id);
@@ -149,195 +222,299 @@ export function ArticlesPage(props: ArticlesPageProps) {
     }
   };
 
-  const renderPinnedFeature = (article: ArticleListItem, index: number) => (
-    <article
-      key={`pinned-${article.id}`}
-      className="card overflow-hidden transition-transform active:scale-[0.98]"
-      style={enterAnimationStyle(index)}
-      onClick={() => props.onOpenArticle(article.id)}
-    >
-      <ArticleCover article={article} variant="feature">
-        <span className="absolute top-3 left-3 z-10 inline-flex items-center gap-1 rounded-full bg-[rgba(255,253,249,.88)] px-2.5 py-1 text-[11px] font-bold text-[#4a3a2c] backdrop-blur">
-          <Star size={11} fill="currentColor" />
-          {t("pinned")}
-        </span>
-      </ArticleCover>
-      <div className="p-4">
-        <p className="text-ink-1 mobile-reading-font text-[18.5px] leading-snug font-extrabold tracking-tight">
-          {article.title}
-        </p>
-        <p className="text-ink-2 mobile-reading-font mt-1.5 line-clamp-2 text-[13px] leading-relaxed">
-          {clampText(article.excerpt, 64)}
-        </p>
-        <div className="text-ink-3 mt-2.5 flex items-center gap-2 text-[11.5px] tabular-nums">
-          <span>
-            {formatListTime(article.createTime, locale, time => t("time.yesterday", { time }))}
-          </span>
-          <span>·</span>
-          <span>
-            {t("words", { count: article.count, amount: article.count.toLocaleString(locale) })}
-          </span>
-          <span>·</span>
-          <span>
-            {t("reading", {
-              count: readingMinutes(article.count),
-              amount: readingMinutes(article.count).toLocaleString(locale),
-            })}
-          </span>
-          {article.tags.length > 0 ? (
-            <span className="bg-page ml-auto rounded-full px-2.5 py-0.5 text-[11.5px]">
-              #{article.tags[0]}
-            </span>
-          ) : null}
-          <button
-            type="button"
-            aria-label={t("action.actions")}
-            className={`text-ink-3 active:bg-hover -mr-1 grid h-[26px] w-[26px] place-items-center rounded-lg ${
-              article.tags.length > 0 ? "" : "ml-auto"
-            }`}
-            onClick={event => {
-              event.stopPropagation();
-              setMenuArticle(article);
-            }}
-          >
-            <Ellipsis size={16} />
-          </button>
-        </div>
-      </div>
-    </article>
-  );
+  const renderArticleTagPill = (rawTag: string, extraClass = "") => {
+    const label = normalizeTagName(rawTag);
+    if (!label) return null;
+    const tone = tagToneVars(label);
+    return (
+      <span
+        className={`inline-flex max-w-[120px] items-center gap-1 truncate rounded-full px-2 py-[2px] text-[11px] font-semibold ${extraClass}`}
+        style={{ background: tone.soft, color: tone.color }}
+      >
+        <span
+          className="h-[5px] w-[5px] shrink-0 rounded-full"
+          style={{ background: tone.color }}
+          aria-hidden="true"
+        />
+        <span className="truncate">{label}</span>
+      </span>
+    );
+  };
 
-  const renderArticleCard = (article: ArticleListItem, index: number) => (
-    <article
-      key={article.id}
-      className="card flex items-stretch gap-3.5 p-4 transition-transform active:scale-[0.98]"
-      style={enterAnimationStyle(index)}
-      onClick={() => props.onOpenArticle(article.id)}
-    >
-      <div className="flex min-w-0 flex-1 flex-col">
-        <p className="text-ink-1 mobile-reading-font line-clamp-2 text-[15.5px] leading-normal font-bold">
-          {article.title}
-        </p>
-        <p className="text-ink-2 mobile-reading-font mt-1 line-clamp-2 text-[12.5px] leading-relaxed">
-          {clampText(article.excerpt, 48)}
-        </p>
-        <div className="text-ink-3 mt-auto flex items-center gap-2 pt-2 text-[11px] tabular-nums">
-          <span>
-            {formatListTime(article.createTime, locale, time => t("time.yesterday", { time }))}
+  const renderPinnedFeature = (article: ArticleListItem, index: number) => {
+    const selected = batch.selectedIds?.has(article.id) ?? false;
+    return (
+      <article
+        key={`pinned-${article.id}`}
+        aria-selected={batch.selecting ? selected : undefined}
+        className={`card overflow-hidden transition-[transform,box-shadow,background-color] active:scale-[0.98] ${
+          selected ? "ring-accent/55 bg-selected/45 ring-[1.5px] ring-inset" : ""
+        }`}
+        style={enterAnimationStyle(index)}
+        onContextMenu={!batch.selecting ? event => event.preventDefault() : undefined}
+        {...bindPress(article)}
+      >
+        <ArticleCover article={article} variant="feature">
+          <span className="absolute top-3 left-3 z-10 inline-flex items-center gap-1 rounded-full bg-[rgba(255,253,249,.88)] px-2.5 py-1 text-[11px] font-bold text-[#4a3a2c] backdrop-blur">
+            <Star size={11} fill="currentColor" />
+            {t("pinned")}
           </span>
-          <span>·</span>
-          <span>
-            {t("words", { count: article.count, amount: article.count.toLocaleString(locale) })}
-          </span>
-          <button
-            type="button"
-            aria-label={t("action.actions")}
-            className="text-ink-3 active:bg-hover -mr-1 ml-auto grid h-[26px] w-[26px] place-items-center rounded-lg"
-            onClick={event => {
-              event.stopPropagation();
-              setMenuArticle(article);
-            }}
-          >
-            <Ellipsis size={16} />
-          </button>
+        </ArticleCover>
+        <div className="p-4">
+          <div className="flex items-start gap-2.5">
+            {batch.selecting ? (
+              <div className="pt-0.5">
+                <BatchSelectIndicator checked={selected} />
+              </div>
+            ) : null}
+            <p className="text-ink-1 mobile-reading-font min-w-0 flex-1 text-[18.5px] leading-snug font-extrabold tracking-tight">
+              {article.title}
+            </p>
+          </div>
+          <p className="text-ink-2 mobile-reading-font mt-1.5 line-clamp-2 text-[13px] leading-relaxed">
+            {clampText(article.excerpt, 64)}
+          </p>
+          <div className="text-ink-3 mt-2.5 flex flex-wrap items-center gap-2 text-[11.5px] tabular-nums">
+            <span>
+              {formatListTime(article.createTime, locale, time => t("time.yesterday", { time }))}
+            </span>
+            <span>·</span>
+            <span>
+              {t("words", { count: article.count, amount: article.count.toLocaleString(locale) })}
+            </span>
+            <span>·</span>
+            <span>
+              {t("reading", {
+                count: readingMinutes(article.count),
+                amount: readingMinutes(article.count).toLocaleString(locale),
+              })}
+            </span>
+            {article.tags.length > 0 ? renderArticleTagPill(article.tags[0], "ml-auto") : null}
+            {!batch.selecting ? (
+              <button
+                type="button"
+                aria-label={t("action.actions")}
+                className={`text-ink-3 active:bg-hover -mr-1 grid h-[26px] w-[26px] place-items-center rounded-lg ${
+                  article.tags.length > 0 ? "" : "ml-auto"
+                }`}
+                onClick={event => {
+                  event.stopPropagation();
+                  setMenuArticle(article);
+                }}
+              >
+                <Ellipsis size={16} />
+              </button>
+            ) : null}
+          </div>
         </div>
-      </div>
-      <ArticleCover article={article} variant="thumb" />
-    </article>
-  );
+      </article>
+    );
+  };
+
+  const renderArticleCard = (article: ArticleListItem, index: number) => {
+    const selected = batch.selectedIds?.has(article.id) ?? false;
+    return (
+      <article
+        key={article.id}
+        aria-selected={batch.selecting ? selected : undefined}
+        className={`card flex items-stretch gap-3.5 p-4 transition-[transform,box-shadow,background-color] active:scale-[0.98] ${
+          selected ? "ring-accent/55 bg-selected/45 ring-[1.5px] ring-inset" : ""
+        }`}
+        style={enterAnimationStyle(index)}
+        onContextMenu={!batch.selecting ? event => event.preventDefault() : undefined}
+        {...bindPress(article)}
+      >
+        {batch.selecting ? (
+          <div className="flex items-start pt-0.5">
+            <BatchSelectIndicator checked={selected} />
+          </div>
+        ) : null}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <p className="text-ink-1 mobile-reading-font line-clamp-2 text-[15.5px] leading-normal font-bold">
+            {article.title}
+          </p>
+          <p className="text-ink-2 mobile-reading-font mt-1 line-clamp-2 text-[12.5px] leading-relaxed">
+            {clampText(article.excerpt, 48)}
+          </p>
+          <div className="text-ink-3 mt-auto flex flex-wrap items-center gap-2 pt-2 text-[11px] tabular-nums">
+            <span>
+              {formatListTime(article.createTime, locale, time => t("time.yesterday", { time }))}
+            </span>
+            <span>·</span>
+            <span>
+              {t("words", { count: article.count, amount: article.count.toLocaleString(locale) })}
+            </span>
+            {article.tags.length > 0 ? renderArticleTagPill(article.tags[0], "ml-auto") : null}
+            {!batch.selecting ? (
+              <button
+                type="button"
+                aria-label={t("action.actions")}
+                className={`text-ink-3 active:bg-hover -mr-1 grid h-[26px] w-[26px] place-items-center rounded-lg ${
+                  article.tags.length > 0 ? "" : "ml-auto"
+                }`}
+                onClick={event => {
+                  event.stopPropagation();
+                  setMenuArticle(article);
+                }}
+              >
+                <Ellipsis size={16} />
+              </button>
+            ) : null}
+          </div>
+        </div>
+        <ArticleCover article={article} variant="thumb" />
+      </article>
+    );
+  };
 
   return (
     <div className="mobile-kb-screen bg-page fixed inset-0 z-50 flex flex-col">
-      <PageHeader
-        title={t("title")}
-        onBack={props.onBack}
-        actions={
-          <>
-            <PageHeaderButton
-              icon={<Search size={17} strokeWidth={2} />}
-              aria-label={t("action.search")}
-              onClick={props.onOpenSearch}
-            />
-            <PageHeaderButton
-              icon={<Plus size={18} strokeWidth={2.6} />}
-              variant="brand"
-              aria-label={t("action.create")}
-              onClick={() => setCreateOpen(true)}
-            />
-          </>
-        }
-      />
+      {batch.selecting ? (
+        <BatchSelectionHeader
+          kind="article"
+          busy={batch.busy}
+          selectedCount={batch.selectedItems.length}
+          allSelected={batch.allSelected}
+          onDone={batch.exit}
+          onToggleAll={batch.toggleAll}
+        />
+      ) : (
+        <PageHeader
+          title={t("title")}
+          onBack={props.onBack}
+          actions={
+            <>
+              <PageHeaderButton
+                icon={<Search size={17} strokeWidth={2} />}
+                aria-label={t("action.search")}
+                onClick={props.onOpenSearch}
+              />
+              <PageHeaderButton
+                icon={<Plus size={18} strokeWidth={2.6} />}
+                variant="brand"
+                aria-label={t("action.create")}
+                onClick={() => setCreateOpen(true)}
+              />
+            </>
+          }
+        />
+      )}
+
+      <div inert={batch.busy} className="mx-auto w-full max-w-[1120px] px-4 pt-1 pb-2">
+        <ContentTagFilterBar
+          tags={articleTags.data?.items ?? []}
+          untaggedCount={articleTags.data?.untaggedCount ?? 0}
+          value={tagFilter}
+          onChange={next => {
+            setTagFilter(next);
+            listRef.current?.scrollTo({ top: 0 });
+          }}
+        />
+      </div>
 
       <div
         ref={listRef}
-        className="edge-fade-scroll mobile-page-scroll scrollbar-hide flex-1 overflow-y-auto overscroll-contain px-4 pt-1"
+        className={`edge-fade-scroll mobile-page-scroll scrollbar-hide flex-1 overflow-y-auto overscroll-contain px-4 pt-1 ${
+          batch.selecting ? "pb-[calc(92px+var(--mobile-safe-bottom))]" : ""
+        }`}
       >
-        {isLoading ? (
-          <div className="card space-y-3 p-4">
-            <div className="bg-page h-4 w-2/5 animate-pulse rounded" />
-            <div className="bg-page h-4 w-4/5 animate-pulse rounded" />
-            <div className="bg-page h-4 w-full animate-pulse rounded" />
-          </div>
-        ) : articles.length === 0 ? (
-          <div className="py-16 text-center">
-            <FileText size={36} strokeWidth={1.4} className="text-ink-3 mx-auto" />
-            <p className="text-ink-2 mt-3 text-sm">{t("empty.title")}</p>
-            <p className="text-ink-3 mt-1 text-xs">{t("empty.hint")}</p>
-          </div>
-        ) : (
-          <>
-            <div className="text-ink-3 mt-1 mb-3.5 flex items-center gap-2 px-0.5 text-xs tabular-nums">
-              {t("summary", { articles: "\uFFFC", words: "\uFFFD" })
-                .split(/([\uFFFC\uFFFD])/)
-                .map((part, index) =>
-                  part === "\uFFFC" || part === "\uFFFD" ? (
-                    <b key={index} className="text-ink-2 font-bold">
-                      {(part === "\uFFFC" ? articles.length : totalWords).toLocaleString(locale)}
-                    </b>
-                  ) : (
-                    part
-                  )
-                )}
+        <div className="mx-auto w-full max-w-[1120px]">
+          {isLoading ? (
+            <div className="card space-y-3 p-4">
+              <div className="bg-hover h-4 w-2/5 animate-pulse rounded" />
+              <div className="bg-hover h-4 w-4/5 animate-pulse rounded" />
+              <div className="bg-hover h-4 w-full animate-pulse rounded" />
             </div>
-            <div className="relative" style={{ height: virtualizer.getTotalSize() }}>
-              {virtualItems.map(virtualRow => {
-                if (virtualRow.index >= articles.length) {
+          ) : articles.length === 0 ? (
+            <div className="py-16 text-center">
+              <FileText size={36} strokeWidth={1.4} className="text-ink-3 mx-auto" />
+              <p className="text-ink-2 mt-3 text-sm">
+                {tagFilter.mode !== "all" ? filterT("empty.filtered") : t("empty.title")}
+              </p>
+              {tagFilter.mode !== "all" ? (
+                <button
+                  type="button"
+                  onClick={() => setTagFilter({ mode: "all" })}
+                  className="bg-accent-soft text-accent-text mt-3 rounded-full px-4 py-1.5 text-[13px] font-bold transition-transform active:scale-95"
+                >
+                  {filterT("empty.showAll")}
+                </button>
+              ) : (
+                <p className="text-ink-3 mt-1 text-xs">{t("empty.hint")}</p>
+              )}
+            </div>
+          ) : (
+            <>
+              <div
+                ref={summaryRef}
+                className="text-ink-3 mt-1 mb-3.5 flex items-center gap-2 px-0.5 text-xs tabular-nums"
+              >
+                {t("summary", { articles: "\uFFFC", words: "\uFFFD" })
+                  .split(/([\uFFFC\uFFFD])/)
+                  .map((part, index) =>
+                    part === "\uFFFC" || part === "\uFFFD" ? (
+                      <b key={index} className="text-ink-2 font-bold">
+                        {(part === "\uFFFC" ? articles.length : totalWords).toLocaleString(locale)}
+                      </b>
+                    ) : (
+                      part
+                    )
+                  )}
+              </div>
+              <div
+                ref={gridRef}
+                className="relative"
+                style={{ height: virtualizer.getTotalSize() }}
+              >
+                {virtualItems.map(virtualRow => {
+                  if (virtualRow.index >= articles.length) {
+                    return (
+                      <div
+                        key={virtualRow.key}
+                        ref={virtualizer.measureElement}
+                        data-index={virtualRow.index}
+                        className="text-ink-3 absolute py-4 text-center text-xs"
+                        style={{
+                          top: 0,
+                          ...laneBox(virtualRow.lane, lanes),
+                          transform: `translateY(${virtualRow.start - scrollMargin}px)`,
+                        }}
+                      >
+                        {t(isFetchingNextPage ? "more.loading" : "more.scroll")}
+                      </div>
+                    );
+                  }
+                  const article = articles[virtualRow.index];
                   return (
                     <div
                       key={virtualRow.key}
                       ref={virtualizer.measureElement}
                       data-index={virtualRow.index}
-                      className="text-ink-3 absolute right-0 left-0 py-4 text-center text-xs"
-                      style={{ transform: `translateY(${virtualRow.start}px)` }}
+                      className="pb-2.5"
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        ...laneBox(virtualRow.lane, lanes),
+                        transform: `translateY(${virtualRow.start - scrollMargin}px)`,
+                        boxSizing: "border-box",
+                      }}
                     >
-                      {t(isFetchingNextPage ? "more.loading" : "more.scroll")}
+                      {article.isTop
+                        ? renderPinnedFeature(article, virtualRow.index)
+                        : renderArticleCard(article, virtualRow.index)}
                     </div>
                   );
-                }
-                const article = articles[virtualRow.index];
-                return (
-                  <div
-                    key={virtualRow.key}
-                    ref={virtualizer.measureElement}
-                    data-index={virtualRow.index}
-                    className="absolute right-0 left-0 pb-2.5"
-                    style={{ transform: `translateY(${virtualRow.start}px)` }}
-                  >
-                    {article.isTop
-                      ? renderPinnedFeature(article, virtualRow.index)
-                      : renderArticleCard(article, virtualRow.index)}
-                  </div>
-                );
-              })}
-            </div>
-            <p className="text-ink-3 py-4 text-center text-xs">
-              {t(hasNextPage ? "loaded" : "loaded.all", {
-                count: articles.length,
-                amount: articles.length.toLocaleString(locale),
-              })}
-            </p>
-          </>
-        )}
+                })}
+              </div>
+              <p className="text-ink-3 py-4 text-center text-xs">
+                {t(hasNextPage ? "loaded" : "loaded.all", {
+                  count: articles.length,
+                  amount: articles.length.toLocaleString(locale),
+                })}
+              </p>
+            </>
+          )}
+        </div>
       </div>
 
       <BottomSheet
@@ -350,7 +527,7 @@ export function ArticlesPage(props: ArticlesPageProps) {
             type="button"
             disabled={creating}
             onClick={handleCreate}
-            className="bg-page flex w-full items-center gap-3.5 rounded-[18px] p-4 text-left transition-transform active:scale-[0.97] disabled:opacity-60"
+            className="bg-surface border-line-1 flex w-full items-center gap-3.5 rounded-[18px] border p-4 text-left transition-transform active:scale-[0.97] disabled:opacity-60"
           >
             <span className="bg-tag-2-soft text-tag-2 grid h-[46px] w-[46px] shrink-0 place-items-center rounded-2xl">
               <FileText size={21} strokeWidth={1.9} />
@@ -366,7 +543,7 @@ export function ArticlesPage(props: ArticlesPageProps) {
               setCreateOpen(false);
               toast({ type: "info", text: t("import.soon") });
             }}
-            className="bg-page flex w-full items-center gap-3.5 rounded-[18px] p-4 text-left transition-transform active:scale-[0.97]"
+            className="bg-surface border-line-1 flex w-full items-center gap-3.5 rounded-[18px] border p-4 text-left transition-transform active:scale-[0.97]"
           >
             <span className="bg-tag-1-soft text-tag-1 grid h-[46px] w-[46px] shrink-0 place-items-center rounded-2xl">
               <FileDown size={21} strokeWidth={1.9} />
@@ -420,6 +597,18 @@ export function ArticlesPage(props: ArticlesPageProps) {
             },
           },
           {
+            label: batchT("menu.select"),
+            desc: batchT("menu.selectDesc"),
+            icon: <CheckSquare size={18} />,
+            tone: "apricot",
+            onClick: () => {
+              if (menuArticle) {
+                batch.enterWith(menuArticle.id);
+              }
+              setMenuArticle(null);
+            },
+          },
+          {
             label: t("delete.action"),
             danger: true,
             icon: <Trash2 size={18} />,
@@ -430,6 +619,8 @@ export function ArticlesPage(props: ArticlesPageProps) {
           },
         ]}
       />
+
+      <BatchActions batch={batch} allKnownTags={allKnownTags} />
 
       <input
         ref={coverInputRef}

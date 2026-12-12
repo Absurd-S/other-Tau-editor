@@ -980,6 +980,7 @@ const ProjectItem = memo((props: IProjectItemProps) => {
             >
               <Menu
                 align="end"
+                fit
                 onOpenChange={more => setOpenMenus(current => ({ ...current, more }))}
                 trigger={
                   <div className={actionButtonClass}>
@@ -991,6 +992,7 @@ const ProjectItem = memo((props: IProjectItemProps) => {
               </Menu>
               <Menu
                 align="end"
+                fit
                 onOpenChange={add => setOpenMenus(current => ({ ...current, add }))}
                 trigger={
                   <div className={actionButtonClass}>

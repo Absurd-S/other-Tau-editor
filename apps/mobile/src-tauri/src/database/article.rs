@@ -4,10 +4,11 @@ use serde_json::Value;
 use tauri::AppHandle;
 
 use super::common::{
-    db_err, insert_content_record, json_content_plain_text, now_millis, parse_json_content,
-    parse_string_array, release_content_reference, write_operation,
+    collect_tag_counts, db_err, insert_content_record, json_content_plain_text, now_millis,
+    parse_json_content, parse_string_array, release_content_reference, write_operation, TagFilter,
 };
 use super::schema;
+use crate::models::TagListResponse;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +50,8 @@ pub struct ArticleListResponse {
 pub struct ArticleListPayload {
     pub offset: Option<i64>,
     pub limit: Option<i64>,
+    pub tag: Option<String>,
+    pub untagged: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +63,7 @@ pub struct CreateArticlePayload {
     pub content: Option<Value>,
     pub contracts: Option<Value>,
     pub count: Option<i64>,
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -139,6 +143,65 @@ fn query_article_by_id(conn: &Connection, id: i64) -> Result<Option<ArticleDetai
         .map_err(|e| db_err("ARTICLE_QUERY_FAILED", "query article", e))
 }
 
+fn query_article_list(
+    conn: &Connection,
+    payload: &ArticleListPayload,
+) -> Result<ArticleListResponse, String> {
+    let tag_filter = TagFilter::from_options(payload.tag.as_deref(), payload.untagged);
+    let count_clause = tag_filter.sql_clause("a.tags", 1);
+    let count_sql =
+        format!("SELECT COUNT(1) FROM articles a WHERE a.is_delete = 0 AND {count_clause}");
+    let total = match tag_filter.tag_param() {
+        Some(tag) => conn.query_row(&count_sql, params![tag], |row| row.get::<_, i64>(0)),
+        None => conn.query_row(&count_sql, [], |row| row.get::<_, i64>(0)),
+    }
+    .map_err(|e| db_err("ARTICLE_QUERY_FAILED", "count articles", e))?;
+    let offset = payload.offset.unwrap_or(0).max(0);
+    let limit = payload.limit.unwrap_or(50).clamp(1, 200);
+    let list_clause = tag_filter.sql_clause("a.tags", 3);
+    // 列表恒按创建时间倒序（与桌面端 articles 列表一致），a.id 兜底保证同毫秒创建时顺序稳定；
+    // 排序键不可变，正文/属性更新不会让条目跳位，offset 分页也不会因编辑而重复或漏项。
+    let sql = format!(
+        "{ARTICLE_SELECT}
+        AND {list_clause}
+        ORDER BY a.is_top DESC, a.create_time DESC, a.id DESC
+        LIMIT ?1 OFFSET ?2"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| db_err("ARTICLE_QUERY_FAILED", "prepare list query", e))?;
+    let mut rows = match tag_filter.tag_param() {
+        Some(tag) => stmt.query(params![limit, offset, tag]),
+        None => stmt.query(params![limit, offset]),
+    }
+    .map_err(|e| db_err("ARTICLE_QUERY_FAILED", "query articles", e))?;
+    let mut items = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| db_err("ARTICLE_QUERY_FAILED", "read article row", e))?
+    {
+        items.push(
+            parse_article_row(row)
+                .map_err(|e| db_err("ARTICLE_QUERY_FAILED", "parse article row", e))?,
+        );
+    }
+    Ok(ArticleListResponse { items, total })
+}
+
+fn query_article_tags(conn: &Connection) -> Result<TagListResponse, String> {
+    let mut stmt = conn
+        .prepare("SELECT tags FROM articles WHERE is_delete = 0")
+        .map_err(|e| db_err("ARTICLE_QUERY_FAILED", "prepare article tags query", e))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, Option<String>>(0))
+        .map_err(|e| db_err("ARTICLE_QUERY_FAILED", "query article tags", e))?;
+    let mut raw_tags = Vec::new();
+    for row in rows {
+        raw_tags.push(row.map_err(|e| db_err("ARTICLE_QUERY_FAILED", "read article tag row", e))?);
+    }
+    Ok(collect_tag_counts(raw_tags))
+}
+
 #[tauri::command]
 pub fn article_list(
     app: AppHandle,
@@ -147,47 +210,32 @@ pub fn article_list(
     #[cfg(debug_assertions)]
     let started = std::time::Instant::now();
     let conn = schema::open_active_database(&app)?;
-    let total = conn
-        .query_row(
-            "SELECT COUNT(1) FROM articles WHERE is_delete = 0",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|e| db_err("ARTICLE_QUERY_FAILED", "count articles", e))?;
-    let offset = payload.offset.unwrap_or(0).max(0);
-    let limit = payload.limit.unwrap_or(50).clamp(1, 200);
-    // 列表恒按创建时间倒序（与桌面端 articles 列表一致），a.id 兜底保证同毫秒创建时顺序稳定；
-    // 排序键不可变，正文/属性更新不会让条目跳位，offset 分页也不会因编辑而重复或漏项。
-    let sql = format!(
-        "{ARTICLE_SELECT}
-        ORDER BY a.is_top DESC, a.create_time DESC, a.id DESC
-        LIMIT ?1 OFFSET ?2"
-    );
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| db_err("ARTICLE_QUERY_FAILED", "prepare list query", e))?;
-    let rows = stmt
-        .query_map(params![limit, offset], parse_article_row)
-        .map_err(|e| db_err("ARTICLE_QUERY_FAILED", "query articles", e))?;
-    let mut items = Vec::new();
-    for row in rows {
-        items.push(row.map_err(|e| db_err("ARTICLE_QUERY_FAILED", "parse article row", e))?);
-    }
+    let response = query_article_list(&conn, &payload)?;
     // perf 日志只在 debug 构建存在，与上方 started 的 cfg 保持对称，release 下零开销
     #[cfg(debug_assertions)]
     crate::logger::debug(format!(
         "[perf] article_list offset={} items={}/{} {:?}",
-        offset,
-        items.len(),
-        total,
+        payload.offset.unwrap_or(0).max(0),
+        response.items.len(),
+        response.total,
         started.elapsed()
     ));
-    Ok(ArticleListResponse { items, total })
+    Ok(response)
 }
 
 #[tauri::command]
-pub fn article_get(app: AppHandle, payload: ArticleIdPayload) -> Result<ArticleDetail, String> {
+pub fn article_list_tags(app: AppHandle) -> Result<TagListResponse, String> {
     let conn = schema::open_active_database(&app)?;
+    query_article_tags(&conn)
+}
+
+#[tauri::command]
+pub fn article_get(
+    app: AppHandle,
+    payload: ArticleIdPayload,
+    context: Option<super::common::DatabaseCommandContext>,
+) -> Result<ArticleDetail, String> {
+    let conn = super::common::open_scoped_database(&app, context.as_ref())?;
     query_article_by_id(&conn, payload.id)?
         .ok_or_else(|| "ARTICLE_NOT_FOUND: article does not exist".to_string())
 }
@@ -197,18 +245,26 @@ pub fn article_create(
     app: AppHandle,
     payload: CreateArticlePayload,
 ) -> Result<ArticleDetail, String> {
-    let title = payload.title.trim().to_string();
-    if title.is_empty() {
-        return Err("ARTICLE_INVALID: title must not be empty".to_string());
-    }
     let mut conn = schema::open_active_database(&app)?;
     crate::library_resources::check_write_scope(
         &conn,
         conn.database_name(),
         payload.resource_scope.as_ref(),
     )?;
-    let tx = conn
-        .transaction()
+    let article = create_article(&mut conn, payload)?;
+    super::common::trigger_reconcile(&app);
+    Ok(article)
+}
+
+fn create_article(
+    conn: &mut Connection,
+    payload: CreateArticlePayload,
+) -> Result<ArticleDetail, String> {
+    let title = payload.title.trim().to_string();
+    if title.is_empty() {
+        return Err("ARTICLE_INVALID: title must not be empty".to_string());
+    }
+    let tx = super::capture::transaction(conn)
         .map_err(|e| db_err("ARTICLE_CREATE_FAILED", "begin transaction", e))?;
     let now = now_millis();
     let content = payload.content.unwrap_or_else(|| {
@@ -224,12 +280,14 @@ pub fn article_create(
         payload.count.unwrap_or(0),
         now,
     )?;
+    let tags = serde_json::to_string(&payload.tags.unwrap_or_default())
+        .map_err(|e| db_err("ARTICLE_CREATE_FAILED", "serialize tags", e))?;
     tx.execute(
         "
         INSERT INTO articles (title, author, create_time, update_time, tags, links, banner_bg, is_top, is_delete, content_id)
-        VALUES (?1, ?2, ?3, ?3, '[]', '[]', '', 0, 0, ?4)
+        VALUES (?1, ?2, ?3, ?3, ?5, '[]', '', 0, 0, ?4)
         ",
-        params![title, payload.author, now, content_id],
+        params![title, payload.author, now, content_id, tags],
     )
     .map_err(|e| db_err("ARTICLE_CREATE_FAILED", "insert article", e))?;
     let article_id = tx.last_insert_rowid();
@@ -238,7 +296,6 @@ pub fn article_create(
         .ok_or_else(|| "ARTICLE_NOT_FOUND: article does not exist".to_string())?;
     tx.commit()
         .map_err(|e| db_err("ARTICLE_CREATE_FAILED", "commit transaction", e))?;
-    super::common::trigger_reconcile(&app);
     Ok(article)
 }
 
@@ -246,8 +303,9 @@ pub fn article_create(
 pub fn article_update(
     app: AppHandle,
     payload: UpdateArticlePayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<ArticleDetail, String> {
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     crate::library_resources::check_write_scope(
         &conn,
         conn.database_name(),
@@ -297,8 +355,12 @@ pub fn article_update(
 }
 
 #[tauri::command]
-pub fn article_delete(app: AppHandle, payload: ArticleIdPayload) -> Result<i64, String> {
-    let mut conn = schema::open_active_database(&app)?;
+pub fn article_delete(
+    app: AppHandle,
+    payload: ArticleIdPayload,
+    context: Option<super::common::DatabaseCommandContext>,
+) -> Result<i64, String> {
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     let tx = conn
         .transaction()
         .map_err(|e| db_err("ARTICLE_DELETE_FAILED", "begin transaction", e))?;
@@ -325,4 +387,131 @@ pub fn article_delete(app: AppHandle, payload: ArticleIdPayload) -> Result<i64, 
         .map_err(|e| db_err("ARTICLE_DELETE_FAILED", "commit transaction", e))?;
     super::common::trigger_reconcile(&app);
     Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn article_hierarchical_tags_exclude_deleted_and_match_prefix() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE contents (id INTEGER PRIMARY KEY, content TEXT, count INTEGER, update_time INTEGER);
+            CREATE VIEW content_snapshots AS SELECT * FROM contents;
+            CREATE TABLE articles (
+                id INTEGER PRIMARY KEY,
+                title TEXT,
+                author TEXT,
+                tags TEXT,
+                banner_bg TEXT,
+                banner_position TEXT,
+                is_top INTEGER,
+                is_delete INTEGER,
+                content_id INTEGER,
+                create_time INTEGER,
+                update_time INTEGER
+            );
+            INSERT INTO contents VALUES
+              (1, '[{\"text\":\"长文一\"}]', 100, 10),
+              (2, '[{\"text\":\"长文二\"}]', 200, 20),
+              (3, '[{\"text\":\"已删长文\"}]', 300, 30),
+              (4, '[{\"text\":\"无标签长文\"}]', 400, 40);
+            INSERT INTO articles VALUES
+              (1, '文章1', NULL, '[\"技术/移动端\"]', '', '', 0, 0, 1, 10, 10),
+              (2, '文章2', NULL, '[\"技术\",\"技术/前端\"]', '', '', 0, 0, 2, 20, 20),
+              (3, '已删除', NULL, '[\"技术/移动端\"]', '', '', 0, 1, 3, 30, 30),
+              (4, '无标签', NULL, '[]', '', '', 0, 0, 4, 40, 40);
+            ",
+        )
+        .unwrap();
+
+        let tags = query_article_tags(&conn).unwrap();
+        assert_eq!(tags.untagged_count, 1);
+        let count_of = |name: &str| {
+            tags.items
+                .iter()
+                .find(|item| item.tag == name)
+                .map(|item| item.count)
+        };
+        assert_eq!(count_of("技术"), Some(2));
+        assert_eq!(count_of("技术/移动端"), Some(1));
+        assert_eq!(count_of("技术/前端"), Some(1));
+
+        let filtered = query_article_list(
+            &conn,
+            &ArticleListPayload {
+                offset: Some(0),
+                limit: Some(20),
+                tag: Some("技术".into()),
+                untagged: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(filtered.total, 2);
+        assert_eq!(filtered.items.len(), 2);
+
+        let untagged = query_article_list(
+            &conn,
+            &ArticleListPayload {
+                offset: Some(0),
+                limit: Some(20),
+                tag: None,
+                untagged: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(untagged.total, 1);
+        assert_eq!(untagged.items[0].id, 4);
+    }
+
+    #[test]
+    fn creating_article_commits_tags_with_content_and_rolls_back_on_failure() {
+        use sha2::{Digest, Sha256};
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::migrator::ensure_main_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO library_identity VALUES (1,'library','baseline',NULL,1)",
+            [],
+        )
+        .unwrap();
+        let contract = serde_json::json!({"format":2,"domain":"editor-node","owner":"core.paragraph","type":"paragraph","dataVersion":1,"kind":"block","isVoid":false,"textFields":[],"structuredFields":[],"resources":[]});
+        let contract_id = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&contract).unwrap())
+        );
+        let payload = || {
+            serde_json::from_value::<CreateArticlePayload>(serde_json::json!({
+            "title": "外部分享", "tags": ["旅行", "摘录"],
+            "contracts": {contract_id.clone(): contract.clone()},
+            "content": [{ "type": "paragraph", "tauContract": contract_id, "children": [{ "type": "formatted", "text": "保留正文" }] }]
+        })).unwrap()
+        };
+        super::super::capture::enable_for_test(&mut conn, &["articles", "contents"]);
+        let before: i64 = conn
+            .query_row("SELECT count(*) FROM contents", [], |row| row.get(0))
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_shared_article BEFORE INSERT ON articles
+            BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END;",
+        )
+        .unwrap();
+        assert!(create_article(&mut conn, payload())
+            .unwrap_err()
+            .contains("storage unavailable"));
+        let after: i64 = conn
+            .query_row("SELECT count(*) FROM contents", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, after);
+        conn.execute_batch("DROP TRIGGER fail_shared_article")
+            .unwrap();
+        let article = create_article(&mut conn, payload()).unwrap();
+        assert_eq!(super::super::capture::pending_for_test(&conn), 1);
+        let stored = query_article_by_id(&conn, article.item.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.item.tags, vec!["旅行", "摘录"]);
+        assert!(stored.content.unwrap().to_string().contains("保留正文"));
+    }
 }

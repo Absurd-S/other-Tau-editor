@@ -138,4 +138,105 @@ describe("工具权限与注册快照", () => {
     ).rejects.toMatchObject({ code: "AI_TOOL_UNAVAILABLE" });
     expect(replacement).not.toHaveBeenCalled();
   });
+
+  it.each(["manual", "acceptEdits", "bypass"] as const)(
+    "%s 模式下预演失败直接返回错误，不进入确认或执行",
+    async permissionMode => {
+      const registry = new AiToolRegistry();
+      const approve = vi.fn(async (): Promise<AiToolApprovalChoice> => "allow");
+      const execute = vi.fn(async () => ({ content: "已写入" }));
+      const blockedResult = { content: JSON.stringify({ errorCode: "CONFLICT" }) };
+      registry.register({ ...spec("write"), approvalPolicy: () => ({ blockedResult }) }, execute);
+      const result = await registry
+        .capture(["cards:read"])
+        .execute("cards:read", { id: 1 }, context(), {
+          interactionMode: "host",
+          permissionMode,
+          approve,
+        });
+      expect(JSON.parse(result.content)).toMatchObject({ errorCode: "CONFLICT" });
+      expect(approve).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+    }
+  );
+
+  it("禁止会话授权后忽略原有授权，强制确认也约束自动编辑模式", async () => {
+    const registry = new AiToolRegistry();
+    let policy = { allowSession: true, forceAsk: false };
+    registry.register({ ...spec("write"), approvalPolicy: () => policy }, async () => ({
+      content: "已执行",
+    }));
+    const snapshot = registry.capture(["cards:read"]);
+    await snapshot.execute("cards:read", { id: 1 }, context(), {
+      interactionMode: "host",
+      approve: async () => "allow-session",
+    });
+    policy = { allowSession: false, forceAsk: false };
+    await expect(
+      snapshot.execute("cards:read", { id: 1 }, context(), { interactionMode: "none" })
+    ).rejects.toMatchObject({ code: "AI_INTERACTION_UNAVAILABLE" });
+    policy = { allowSession: true, forceAsk: true };
+    await expect(
+      snapshot.execute("cards:read", { id: 1 }, context(), {
+        interactionMode: "none",
+        permissionMode: "acceptEdits",
+      })
+    ).rejects.toMatchObject({ code: "AI_INTERACTION_UNAVAILABLE" });
+  });
+
+  it("approvalPolicy 支持按作用域收敛会话授权、强制重审与免审预演", async () => {
+    const registry = new AiToolRegistry();
+    const execute = vi.fn(async () => ({ content: "完成" }));
+    const approve = vi.fn(async (): Promise<AiToolApprovalChoice> => "allow-session");
+    let forceAsk = false;
+    registry.register(
+      {
+        ...spec("execute"),
+        id: "net:fetch",
+        name: "http_fetch",
+        inputSchema: {
+          type: "object",
+          properties: {
+            host: { type: "string" },
+            method: { type: "string" },
+            dryRun: { type: "boolean" },
+          },
+          required: ["host", "method"],
+          additionalProperties: false,
+        },
+        approvalPolicy: raw => {
+          const input = raw as { host: string; method: string; dryRun?: boolean };
+          if (input.dryRun) return { skipApproval: true };
+          if (input.method !== "GET") return { allowSession: false, forceAsk: true };
+          return { scopeKey: `GET:${input.host}`, allowSession: true, forceAsk };
+        },
+      },
+      execute
+    );
+    const snapshot = registry.capture(["net:fetch"]);
+    const options = { interactionMode: "host" as const, approve };
+    // dryRun 跳过确认
+    await snapshot.execute(
+      "net:fetch",
+      { host: "a.com", method: "GET", dryRun: true },
+      context(),
+      options
+    );
+    expect(approve).toHaveBeenCalledTimes(0);
+    // GET a.com 首次确认并授予同域名会话免确认
+    await snapshot.execute("net:fetch", { host: "a.com", method: "GET" }, context(), options);
+    await snapshot.execute("net:fetch", { host: "a.com", method: "GET" }, context(), options);
+    expect(approve).toHaveBeenCalledTimes(1);
+    // 不同域名仍需确认
+    await snapshot.execute("net:fetch", { host: "b.com", method: "GET" }, context(), options);
+    expect(approve).toHaveBeenCalledTimes(2);
+    // POST 即使选 allow-session 也不写入免确认，每次都确认
+    await snapshot.execute("net:fetch", { host: "a.com", method: "POST" }, context(), options);
+    await snapshot.execute("net:fetch", { host: "a.com", method: "POST" }, context(), options);
+    expect(approve).toHaveBeenCalledTimes(4);
+    // 已授权作用域在 forceAsk=true 时仍强制确认
+    forceAsk = true;
+    await snapshot.execute("net:fetch", { host: "a.com", method: "GET" }, context(), options);
+    expect(approve).toHaveBeenCalledTimes(5);
+  });
 });

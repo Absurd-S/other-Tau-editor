@@ -1,3 +1,4 @@
+import { isAppleDoubleFile } from "../../services/appledouble";
 import { replicaResourceFactSql } from "@tau/database-replication/resource-facts";
 import {
   REPLICA_RESOURCE_PAGE_LIMIT,
@@ -737,7 +738,9 @@ export class ReplicaResourceFiles {
     for (const folder of ["blobs", "chunks"]) {
       for (const name of await readdir(join(this.directory, folder))) {
         this.checked(check);
-        const info = await lstat(join(this.directory, folder, name));
+        const filename = join(this.directory, folder, name);
+        if (await isAppleDoubleFile(filename)) continue;
+        const info = await lstat(filename);
         if (!info.isFile() || info.isSymbolicLink()) continue;
         usedBytes += info.size;
         const match = /^([a-f0-9]{64})\.(bin|part)$/.exec(name);

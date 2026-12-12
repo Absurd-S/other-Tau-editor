@@ -12,7 +12,6 @@ import type { AiModelRef } from "@tau/ai/contracts";
 import type { AiApproval, AiQuestion, MobileAiService } from "../ai";
 import { useChatStore, type ChatState, type ContentChatTarget } from "./chatStore";
 import { getQueryClient } from "../../router/query/PageQueryProvider";
-import { registerHostCapabilities } from "./hostTools";
 import { toolSourceOf } from "./tool";
 import { INTERNAL_SKILL_SOURCE_ID } from "./skills";
 import { isToolEnabled, libraryPreferences } from "./capabilityPreferences";
@@ -47,17 +46,21 @@ const historyReads = new WeakMap<object, Map<string, symbol>>();
 function capabilitiesFor(databaseName: string, options: { connectCustomMcp?: boolean } = {}) {
   let entry = capabilities.get(databaseName);
   if (!entry) {
-    entry = loadService().then(service => ({
-      service,
-      ...registerHostCapabilities(service, databaseName),
-    }));
-    entry.catch(() => capabilities.delete(databaseName));
+    entry = Promise.all([loadService(), import("./hostTools")]).then(
+      ([service, { registerHostCapabilities }]) => ({
+        service,
+        ...registerHostCapabilities(service, databaseName),
+      })
+    );
+    entry.catch(() => {
+      if (capabilities.get(databaseName) === entry) capabilities.delete(databaseName);
+    });
     capabilities.set(databaseName, entry);
   }
   if (options.connectCustomMcp !== false)
     void entry.then(
       ({ service }) => {
-        if (capabilities.has(databaseName) && !customMcpSync.has(databaseName))
+        if (capabilities.get(databaseName) === entry && !customMcpSync.has(databaseName))
           customMcpSync.set(databaseName, syncCustomMcpServers(service, databaseName));
       },
       () => undefined
@@ -510,6 +513,35 @@ export async function resolveApproval(
     revision: approval.revision,
     choice,
   });
+}
+
+/** 放弃当前待确认草稿并把用户的修改意见作为下一轮指令发给模型重新生成 */
+export async function requestApprovalRevision(
+  sessionId: string,
+  approval: AiApproval,
+  feedback: string
+) {
+  const trimmed = feedback.trim();
+  if (!trimmed) return;
+  const state = useChatStore.getState().chats[sessionId];
+  if (!state?.runId) return;
+  const { service } = await capabilitiesFor(state.databaseName);
+  await service.runs.abort(state.runId);
+  const DRAFT_LABELS: Record<string, string> = {
+    create_card: "卡片草稿",
+    create_diary_moment: "日记草稿",
+    create_article: "文章草稿",
+    create_project_document: "项目文档草稿",
+    apply_content_edit_operations: "正文修改方案",
+  };
+  const targetLabel = DRAFT_LABELS[approval.toolName] ?? "内容草稿";
+  const toolHint = DRAFT_LABELS[approval.toolName]
+    ? `重新调用 ${approval.toolName} 请我确认`
+    : "重新整理后再发起确认";
+  await sendMessage(
+    sessionId,
+    `请先不要写入刚才那版${targetLabel}，按以下修改意见调整后${toolHint}：\n${trimmed}`
+  );
 }
 
 export async function answerQuestion(

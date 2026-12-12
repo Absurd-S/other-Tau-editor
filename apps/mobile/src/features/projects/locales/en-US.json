@@ -63,6 +63,8 @@
   "document.create": "New document",
   "add.current": "(add to this level)",
   "open.editor": "Open editor",
+  "open.article": "Open article",
+  "open.card": "Open card",
   "time.yesterday": "Yesterday {{time}}",
   "nodes_one": "{{amount}} item",
   "nodes_other": "{{amount}} items",

@@ -16,7 +16,7 @@ pub(crate) fn update_group_in(
         .map_err(|e| format_db_error("TODO_GROUP_UPDATE_FAILED", "query current group", e))?
         .ok_or_else(|| "TODO_GROUP_NOT_FOUND: todo group does not exist".to_string())?;
 
-    let now = now_millis();
+    let now = now_millis().max(current.update_time.saturating_add(1));
     if !current.is_system {
         if let Some(ref title) = payload.title {
             if title != &current.title {
@@ -248,8 +248,12 @@ pub(crate) fn ensure_system_groups(tx: &Transaction<'_>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn todo_list_groups(app: AppHandle) -> Result<Vec<TodoGroup>, String> {
-    let mut conn = schema::open_active_database(&app)?;
+pub fn todo_list_groups(
+    app: AppHandle,
+    include_archived: Option<bool>,
+    context: Option<super::super::common::DatabaseCommandContext>,
+) -> Result<Vec<TodoGroup>, String> {
+    let mut conn = super::super::common::open_scoped_database(&app, context.as_ref())?;
     let tx = conn
         .transaction()
         .map_err(|e| format_db_error("TODO_QUERY_FAILED", "begin transaction", e))?;
@@ -261,13 +265,13 @@ pub fn todo_list_groups(app: AppHandle) -> Result<Vec<TodoGroup>, String> {
                 "
                 SELECT id, title, color, sort_index, is_archived, is_system, system_type, create_time, update_time
                 FROM todo_group
-                WHERE is_archived = 0 AND (is_system = 0 OR system_type = 'inbox')
+                WHERE (?1 OR is_archived = 0) AND (is_system = 0 OR system_type = 'inbox')
                 ORDER BY CASE WHEN system_type = 'inbox' THEN 0 ELSE 1 END, sort_index ASC, create_time ASC
                 ",
             )
             .map_err(|e| format_db_error("TODO_QUERY_FAILED", "prepare list groups", e))?;
         let rows = stmt
-            .query_map([], parse_group_row)
+            .query_map([include_archived.unwrap_or(false)], parse_group_row)
             .map_err(|e| format_db_error("TODO_QUERY_FAILED", "query groups", e))?;
         for row in rows {
             groups
@@ -378,6 +382,105 @@ pub fn todo_archive_group(app: AppHandle, payload: ArchiveTodoGroupPayload) -> R
         .map_err(|e| format_db_error("TODO_GROUP_ARCHIVE_FAILED", "commit transaction", e))?;
     super::super::common::trigger_reconcile(&app);
     Ok(changed as i64)
+}
+
+fn group_delete_items(
+    tx: &Transaction<'_>,
+    id: i64,
+) -> Result<Vec<(i64, Option<i64>, i64, i64)>, String> {
+    let is_system = tx
+        .query_row(
+            "SELECT is_system FROM todo_group WHERE id = ?1 LIMIT 1",
+            params![id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|e| format_db_error("TODO_GROUP_DELETE_FAILED", "query group", e))?
+        .ok_or_else(|| "TODO_GROUP_NOT_FOUND: todo group does not exist".to_string())?;
+    if is_system == 1 {
+        return Err("TODO_GROUP_INVALID: cannot delete system group".to_string());
+    }
+
+    let foreign_child: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM todo_item child JOIN todo_item parent ON child.parent_id=parent.id WHERE parent.group_id=?1 AND child.group_id<>?1)",
+        [id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if foreign_child {
+        return Err("TODO_GROUP_CONFLICT: 清单中存在跨清单子任务，请先调整归属".into());
+    }
+    let mut stmt=tx.prepare("SELECT id,description_content_id,create_time,update_time FROM todo_item WHERE group_id=?1 ORDER BY id").map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn group_delete_preview(tx: &Transaction<'_>, id: i64) -> Result<Value, String> {
+    let items = group_delete_items(tx, id)?;
+    let group =
+        super::super::plugin_task_snapshots::row(tx, "todo_group", id)?.ok_or("清单不存在")?;
+    let revision = super::super::plugin_task_snapshots::digest(&serde_json::json!([group, items]));
+    Ok(serde_json::json!({"title":group["title"],"count":items.len(),"revision":revision}))
+}
+
+#[tauri::command]
+pub fn todo_assistant_group_preview(
+    app: AppHandle,
+    calendar: bool,
+    id: i64,
+    context: super::super::common::DatabaseCommandContext,
+) -> Result<Value, String> {
+    let mut conn = super::super::common::open_scoped_database(&app, Some(&context))?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    if calendar {
+        return super::super::assistant_mutations::calendar_delete_preview(&tx, id);
+    }
+    group_delete_preview(&tx, id)
+}
+
+pub(crate) fn delete_group_in(tx: &Transaction<'_>, id: i64) -> Result<i64, String> {
+    let items = group_delete_items(tx, id)?;
+    for (todo_id, ..) in &items {
+        cleanup_todo_dependencies_in_tx(tx, *todo_id)?;
+    }
+    tx.execute("DELETE FROM todo_item WHERE group_id=?1", [id])
+        .map_err(|e| e.to_string())?;
+    // 引用按待办计数，同一正文的多处引用也应逐一释放。
+    for (_, content_id, ..) in &items {
+        if let Some(cid) = content_id {
+            super::super::common::release_content_reference(tx, *cid)?;
+        }
+    }
+
+    tx.execute("DELETE FROM todo_group WHERE id = ?1", params![id])
+        .map_err(|e| format_db_error("TODO_GROUP_DELETE_FAILED", "delete group", e))?;
+
+    Ok(items.len() as i64)
+}
+
+#[tauri::command]
+pub fn todo_delete_group(
+    app: AppHandle,
+    payload: TodoIdPayload,
+    expected_revision: String,
+    context: super::super::common::DatabaseCommandContext,
+) -> Result<i64, String> {
+    let mut conn = super::super::common::open_scoped_database(&app, Some(&context))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format_db_error("TODO_GROUP_DELETE_FAILED", "begin transaction", e))?;
+    if group_delete_preview(&tx, payload.id)?["revision"] != expected_revision {
+        return Err("TODO_GROUP_CONFLICT: 清单内容在审批期间发生变化，请重新确认".into());
+    }
+    let removed = delete_group_in(&tx, payload.id)?;
+    super::super::common::write_operation(&tx, "todo", "update", 0, now_millis())?;
+    tx.commit()
+        .map_err(|e| format_db_error("TODO_GROUP_DELETE_FAILED", "commit transaction", e))?;
+    super::super::common::trigger_reconcile(&app);
+    Ok(removed)
 }
 
 #[tauri::command]

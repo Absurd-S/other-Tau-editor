@@ -31,7 +31,6 @@ import { createMobilePluginAiSkills } from "./ai-skills";
 import { createMobilePluginSpeech } from "./speech";
 import type { MobileAiService } from "../../services/ai";
 import { setMobileHostFetch } from "./host-fetch";
-const loadMobileAi = () => import("../../services/ai").then(module => module.getMobileAiService());
 
 export function encodePluginBytes(bytes: Uint8Array): string {
   let binary = "";
@@ -174,7 +173,6 @@ export async function connectMobilePluginTransport(
   runtime: MobilePluginRuntime,
   aiHost: MobilePluginAiHostOptions = {}
 ) {
-  const ai = aiHost.ai ?? loadMobileAi;
   let token: string | undefined;
   let disposed = false;
   let stopAiRefresh: (() => void) | undefined;
@@ -287,33 +285,38 @@ export async function connectMobilePluginTransport(
     });
     stopExcerpts = installMobileExcerptHost(runtime.excerpts);
     runtime.speech = createMobilePluginSpeech(runtime.asr);
-    runtime.ai = createMobilePluginAI({
-      databaseName: runtime.workspaceId,
-      token,
-      ai,
-      openSettings: aiHost.openSettings,
-    });
-    runtime.aiMcp = createMobilePluginMcp({
-      databaseName: runtime.workspaceId,
-      ai,
-    });
-    runtime.aiSkills = createMobilePluginAiSkills(runtime.workspaceId, token, {
-      getActivePackages: () => runtime.getActiveAiPackages(),
-      subscribe: listener => runtime.subscribe(listener),
-      registerSource: async source =>
-        (await ai()).skills.registerSource(source, { databaseName: runtime.workspaceId }),
-    });
-    if (typeof document !== "undefined") {
-      const foreground = () => {
-        if (!disposed && document.visibilityState !== "hidden")
-          void runtime.aiSkills?.refresh().catch(() => undefined);
-      };
-      document.addEventListener("visibilitychange", foreground);
-      window.addEventListener("focus", foreground);
-      stopAiRefresh = () => {
-        document.removeEventListener("visibilitychange", foreground);
-        window.removeEventListener("focus", foreground);
-      };
+    if (__TAU_MOBILE_AI_ENABLED__) {
+      const ai =
+        aiHost.ai ??
+        (() => import("../../services/ai").then(module => module.getMobileAiService()));
+      runtime.ai = createMobilePluginAI({
+        databaseName: runtime.workspaceId,
+        token,
+        ai,
+        openSettings: aiHost.openSettings,
+      });
+      runtime.aiMcp = createMobilePluginMcp({
+        databaseName: runtime.workspaceId,
+        ai,
+      });
+      runtime.aiSkills = createMobilePluginAiSkills(runtime.workspaceId, token, {
+        getActivePackages: () => runtime.getActiveAiPackages(),
+        subscribe: listener => runtime.subscribe(listener),
+        registerSource: async source =>
+          (await ai()).skills.registerSource(source, { databaseName: runtime.workspaceId }),
+      });
+      if (typeof document !== "undefined") {
+        const foreground = () => {
+          if (!disposed && document.visibilityState !== "hidden")
+            void runtime.aiSkills?.refresh().catch(() => undefined);
+        };
+        document.addEventListener("visibilitychange", foreground);
+        window.addEventListener("focus", foreground);
+        stopAiRefresh = () => {
+          document.removeEventListener("visibilitychange", foreground);
+          window.removeEventListener("focus", foreground);
+        };
+      }
     }
     runtime.flashcards = createMobileFlashcards(
       runtime.workspaceId,

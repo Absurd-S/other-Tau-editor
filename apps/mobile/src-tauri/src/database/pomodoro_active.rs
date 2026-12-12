@@ -2,12 +2,14 @@ use rusqlite::params;
 use tauri::AppHandle;
 
 use super::pomodoro_common::{
-    format_db_error, now_millis, query_preset_by_id, with_active, MIN_FOCUS_MS,
+    format_db_error, now_millis, query_preset_by_id, refresh_binding, resolve_binding,
+    validate_active_context, with_active, MIN_FOCUS_MS,
 };
 use super::pomodoro_cycle::{enter_phase, settle, skip_break, PhaseStep};
 use super::pomodoro_types::{
-    ActivePomodoro, PomodoroCycleState, PomodoroPauseSpan, PomodoroPhase, PomodoroSession,
-    StartPomodoroSessionPayload, StopPomodoroSessionPayload,
+    ActivePomodoro, PomodoroCommandContext, PomodoroCycleState, PomodoroPauseSpan, PomodoroPhase,
+    PomodoroSession, StartPomodoroSessionPayload, StopPomodoroSessionPayload,
+    UpdatePomodoroBindingPayload,
 };
 use crate::database::calendar_time::CalendarTimeZone;
 use crate::database::schema;
@@ -34,6 +36,15 @@ pub(crate) fn settle_active(
     slot: &mut Option<ActivePomodoro>,
     time_zone: CalendarTimeZone,
 ) -> Result<(), String> {
+    if let Some(active) = slot.as_mut() {
+        let conn = schema::open_active_database(app)?;
+        if conn.database_name() != active.db_name
+            || schema::database_generation(&conn)? != active.generation
+        {
+            return Err("DATABASE_REPLACED: 专注所属资料库已变化".into());
+        }
+        refresh_binding(&conn, &mut active.session);
+    }
     let Some(active) = slot.as_ref() else {
         return Ok(());
     };
@@ -55,7 +66,13 @@ pub(crate) fn settle_active(
         ));
     }
     if !records.is_empty() {
-        if let Err(error) = insert_finished_sessions(app, &mut records, time_zone) {
+        if let Err(error) = insert_finished_sessions(
+            app,
+            &mut records,
+            time_zone,
+            &active.db_name,
+            &active.generation,
+        ) {
             crate::logger::warn(format!("[pomodoro] settle-failed: {error}"));
             return Err(error);
         }
@@ -79,8 +96,10 @@ pub(crate) fn settle_active(
 pub fn pomodoro_get_active_session(
     app: AppHandle,
     time_zone: CalendarTimeZone,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<Option<PomodoroSession>, String> {
     with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         settle_active(&app, slot, time_zone)?;
         Ok(slot.as_ref().map(|a| a.session.clone()))
     })
@@ -92,11 +111,19 @@ pub fn pomodoro_start_session(
     payload: StartPomodoroSessionPayload,
 ) -> Result<PomodoroSession, String> {
     let conn = schema::open_active_database(&app)?;
+    let generation = schema::database_generation(&conn)?;
+    if conn.database_name() != payload.expected_database_name
+        || generation != payload.expected_generation
+    {
+        return Err("DATABASE_REPLACED: 专注目标所属资料库已变化".into());
+    }
     let preset = query_preset_by_id(&conn, payload.preset_id)?
         .ok_or_else(|| "POMODORO_PRESET_NOT_FOUND: 预设不存在".to_string())?;
     if preset.archived {
         return Err("POMODORO_PRESET_ARCHIVED: 预设已归档".to_string());
     }
+    let binding = resolve_binding(&conn, payload.target.as_ref())?;
+    drop(conn);
     let now = now_millis();
     let expected_ms = payload.expected_ms.filter(|v| *v > 0);
     let minute = 60_000;
@@ -127,17 +154,28 @@ pub fn pomodoro_start_session(
         status: "running".to_string(),
         create_time: now,
         update_time: now,
+        bound_event_id: binding.bound_event_id,
+        bound_todo_id: binding.bound_todo_id,
+        bound_title: binding.bound_title,
         cycle_id: None,
         cycle_round: None,
         cycle,
     };
     // "无活动会话"检查与放入在同一临界区：并发 start 只有一个能成功
     with_active(&app, |slot, db_name| {
+        let conn = schema::open_active_database(&app)?;
+        if conn.database_name() != payload.expected_database_name
+            || schema::database_generation(&conn)? != generation
+        {
+            return Err("DATABASE_REPLACED: 资料库已切换".into());
+        }
+        drop(conn);
         if slot.is_some() {
             return Err("POMODORO_ACTIVE_EXISTS: 已有进行中的专注".to_string());
         }
         *slot = Some(ActivePomodoro {
             db_name: db_name.to_string(),
+            generation,
             preset_name: preset.name.clone(),
             session: session.clone(),
         });
@@ -146,12 +184,55 @@ pub fn pomodoro_start_session(
     })
 }
 
+/// 运行或暂停中的会话改绑/解除绑定目标（仅修改内存活动会话，落库时一并写入）。
+#[tauri::command]
+pub fn pomodoro_update_binding(
+    app: AppHandle,
+    payload: UpdatePomodoroBindingPayload,
+    time_zone: CalendarTimeZone,
+) -> Result<Option<PomodoroSession>, String> {
+    let conn = schema::open_active_database(&app)?;
+    if conn.database_name() != payload.expected_database_name
+        || schema::database_generation(&conn)? != payload.expected_generation
+    {
+        return Err("DATABASE_REPLACED: 专注目标所属资料库已变化".into());
+    }
+    let binding = resolve_binding(&conn, payload.target.as_ref())?;
+    drop(conn);
+    with_active(&app, |slot, _| {
+        let conn = schema::open_active_database(&app)?;
+        if conn.database_name() != payload.expected_database_name
+            || schema::database_generation(&conn)? != payload.expected_generation
+        {
+            return Err("DATABASE_REPLACED: 专注目标所属资料库已变化".into());
+        }
+        drop(conn);
+        settle_active(&app, slot, time_zone)?;
+        let Some(active) = slot.as_mut() else {
+            return Err("POMODORO_NO_ACTIVE: 没有进行中的专注".to_string());
+        };
+        if active.db_name != payload.expected_database_name
+            || active.generation != payload.expected_generation
+        {
+            return Err("DATABASE_REPLACED: 专注目标所属资料库已变化".into());
+        }
+        active.session.bound_event_id = binding.bound_event_id;
+        active.session.bound_todo_id = binding.bound_todo_id;
+        active.session.bound_title = binding.bound_title;
+        active.session.update_time = now_millis();
+        log_session("binding-updated", &active.session);
+        Ok(Some(active.session.clone()))
+    })
+}
+
 #[tauri::command]
 pub fn pomodoro_pause_session(
     app: AppHandle,
     time_zone: CalendarTimeZone,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<Option<PomodoroSession>, String> {
     with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         settle_active(&app, slot, time_zone)?;
         let Some(active) = slot.as_mut() else {
             return Err("POMODORO_NO_ACTIVE: 没有进行中的专注".to_string());
@@ -178,8 +259,12 @@ pub fn pomodoro_pause_session(
 }
 
 #[tauri::command]
-pub fn pomodoro_resume_session(app: AppHandle) -> Result<Option<PomodoroSession>, String> {
+pub fn pomodoro_resume_session(
+    app: AppHandle,
+    context: Option<PomodoroCommandContext>,
+) -> Result<Option<PomodoroSession>, String> {
     with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         let Some(active) = slot.as_mut() else {
             return Err("POMODORO_NO_ACTIVE: 没有进行中的专注".to_string());
         };
@@ -211,15 +296,22 @@ pub fn pomodoro_stop_session(
     app: AppHandle,
     payload: StopPomodoroSessionPayload,
     time_zone: CalendarTimeZone,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<Option<PomodoroSession>, String> {
     // 锁内结算并取出会话，锁外落库；落库失败且槽位未被新会话占用时放回，避免误丢
     let taken = with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         let had_session = slot.is_some();
         settle_active(&app, slot, time_zone)?;
         Ok((had_session, slot.take()))
     })?;
-    let (preset_name, mut session) = match taken {
-        (_, Some(active)) => (active.preset_name, active.session),
+    let (database_name, generation, preset_name, mut session) = match taken {
+        (_, Some(active)) => (
+            active.db_name,
+            active.generation,
+            active.preset_name,
+            active.session,
+        ),
         // 结算时整组刚好走完：记录已落库，没有可结束的了
         (true, None) => return Ok(None),
         (false, None) => return Err("POMODORO_NO_ACTIVE: 没有进行中的专注".to_string()),
@@ -284,12 +376,19 @@ pub fn pomodoro_stop_session(
     session.cycle = None;
 
     let mut records = vec![session];
-    if let Err(error) = insert_finished_sessions(&app, &mut records, time_zone) {
+    if let Err(error) =
+        insert_finished_sessions(&app, &mut records, time_zone, &database_name, &generation)
+    {
         crate::logger::warn(format!("[pomodoro] session-save-failed: {error}"));
         let _ = with_active(&app, |slot, db_name| {
-            if slot.is_none() {
+            let conn = schema::open_active_database(&app)?;
+            if slot.is_none()
+                && db_name == database_name
+                && schema::database_generation(&conn)? == generation
+            {
                 *slot = Some(ActivePomodoro {
                     db_name: db_name.to_string(),
+                    generation: generation.clone(),
                     preset_name: preset_name.clone(),
                     session: live,
                 });
@@ -310,8 +409,10 @@ pub fn pomodoro_stop_session(
 pub fn pomodoro_skip_break(
     app: AppHandle,
     time_zone: CalendarTimeZone,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<Option<PomodoroSession>, String> {
     with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         settle_active(&app, slot, time_zone)?;
         let Some(active) = slot.as_mut() else {
             return Err("POMODORO_NO_ACTIVE: 没有进行中的专注".to_string());
@@ -341,8 +442,10 @@ pub fn pomodoro_skip_break(
 pub fn pomodoro_advance_phase(
     app: AppHandle,
     time_zone: CalendarTimeZone,
+    context: Option<PomodoroCommandContext>,
 ) -> Result<Option<PomodoroSession>, String> {
     with_active(&app, |slot, _| {
+        validate_active_context(&app, slot, context.as_ref())?;
         settle_active(&app, slot, time_zone)?;
         let Some(active) = slot.as_mut() else {
             return Err("POMODORO_NO_ACTIVE: 没有进行中的专注".to_string());
@@ -370,8 +473,13 @@ fn insert_finished_sessions(
     app: &AppHandle,
     sessions: &mut [PomodoroSession],
     time_zone: CalendarTimeZone,
+    database_name: &str,
+    generation: &str,
 ) -> Result<(), String> {
     let mut conn = schema::open_active_database(app)?;
+    if conn.database_name() != database_name || schema::database_generation(&conn)? != generation {
+        return Err("DATABASE_REPLACED: 专注所属资料库已变化".into());
+    }
     let tx = conn
         .transaction()
         .map_err(|e| format_db_error("POMODORO_STOP_FAILED", "begin transaction", e))?;
@@ -388,11 +496,12 @@ fn insert_finished_session(
     session: &mut PomodoroSession,
     time_zone: CalendarTimeZone,
 ) -> Result<(), String> {
+    refresh_binding(tx, session);
     tx.execute(
         "INSERT INTO pomodoro_sessions \
          (preset_id, start_time, end_time, expected_ms, focus_ms, pause_total_ms, pause_count, pauses, status, \
-          create_time, update_time, cycle_id, cycle_round) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+          create_time, update_time, bound_event_id, bound_todo_id, bound_title, cycle_id, cycle_round) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             session.preset_id,
             session.start_time,
@@ -406,6 +515,9 @@ fn insert_finished_session(
             session.status,
             session.create_time,
             session.update_time,
+            session.bound_event_id,
+            session.bound_todo_id,
+            session.bound_title,
             session.cycle_id,
             session.cycle_round,
         ],
@@ -417,14 +529,129 @@ fn insert_finished_session(
         .flatten()
         .map(|preset| preset.name)
         .unwrap_or_else(|| "未知".to_string());
+    let calendar_title = session
+        .bound_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(&preset_name);
     let session_end = session.end_time.unwrap_or(session.start_time);
     crate::database::calendar::create_calendar_events_for_session(
         tx,
         session.id,
-        &preset_name,
+        calendar_title,
         session.start_time,
         session_end,
         time_zone,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pomodoro_common::{parse_session_row, SESSION_COLUMNS};
+    use super::super::pomodoro_types::PomodoroBindTarget;
+    use super::*;
+    use rusqlite::Connection;
+
+    fn test_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::migrator::ensure_main_schema(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn binding_resolves_todo_backed_event_refreshes_title_and_writes_calendar_title() {
+        let mut conn = test_db();
+        conn.execute(
+            "INSERT INTO pomodoro_presets (id, name, mode, duration_min, sort_order, archived, create_time, update_time)
+             VALUES (1, '深度专注', 'countdown', 25, 0, 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO todo_group (id, title, sort_index, is_archived, create_time, update_time)
+             VALUES (1, '默认', 0, 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO todo_item (id, group_id, title, is_completed, is_archived, create_time, update_time)
+             VALUES (42, 1, '整理发版说明', 0, 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO calendar (id, create_time, update_time, title, color, archived)
+             VALUES (1, 1, 1, '日程', '#000', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO calendar_event (id, create_time, update_time, calendar_id, title, start_date, todo_item_id)
+             VALUES (11, 1, 1, 1, '整理发版说明（初版）', 1700000000000, 42)",
+            [],
+        )
+        .unwrap();
+
+        let binding =
+            resolve_binding(&conn, Some(&PomodoroBindTarget::Event { event_id: 11 })).unwrap();
+        assert_eq!(binding.bound_event_id, Some(11));
+        assert_eq!(binding.bound_todo_id, Some(42));
+        assert_eq!(binding.bound_title.as_deref(), Some("整理发版说明（初版）"));
+
+        // 专注期间日程改名，落库前应刷新为最新标题并写入番茄日历事件
+        conn.execute(
+            "UPDATE calendar_event SET title = '整理发版说明（终稿）' WHERE id = 11",
+            [],
+        )
+        .unwrap();
+
+        let mut session = PomodoroSession {
+            id: 0,
+            preset_id: 1,
+            start_time: 1_700_000_000_000,
+            end_time: Some(1_700_001_500_000),
+            expected_ms: Some(1_500_000),
+            focus_ms: 1_500_000,
+            pause_total_ms: 0,
+            pause_count: 0,
+            pauses: vec![],
+            status: "completed".to_string(),
+            create_time: 1_700_000_000_000,
+            update_time: 1_700_001_500_000,
+            bound_event_id: binding.bound_event_id,
+            bound_todo_id: binding.bound_todo_id,
+            bound_title: binding.bound_title,
+            cycle_id: None,
+            cycle_round: None,
+            cycle: None,
+        };
+
+        let tx = conn.transaction().unwrap();
+        insert_finished_session(&tx, &mut session, CalendarTimeZone(chrono_tz::UTC)).unwrap();
+        tx.commit().unwrap();
+
+        let loaded = conn
+            .query_row(
+                &format!("SELECT {SESSION_COLUMNS} FROM pomodoro_sessions WHERE id = ?1"),
+                params![session.id],
+                parse_session_row,
+            )
+            .unwrap();
+        assert_eq!(loaded.bound_event_id, Some(11));
+        assert_eq!(loaded.bound_todo_id, Some(42));
+        assert_eq!(loaded.bound_title.as_deref(), Some("整理发版说明（终稿）"));
+
+        let cal_title: String = conn
+            .query_row(
+                "SELECT e.title FROM pomodoro_calendar_mapping m
+                 JOIN calendar_event e ON e.id = m.calendar_event_id
+                 WHERE m.pomodoro_session_id = ?1",
+                params![session.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cal_title, "🍅 整理发版说明（终稿）");
+    }
 }

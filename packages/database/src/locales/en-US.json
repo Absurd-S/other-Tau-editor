@@ -827,7 +827,7 @@
   "table.rowHeight.medium": "Medium",
   "table.rowHeight.mediumHint": "2 lines · 60px",
   "table.rowHeight.tall": "Tall",
-  "table.rowHeight.tallHint": "4 lines · 96px",
+  "table.rowHeight.tallHint": "4 lines · 112px",
   "table.freeze.title": "Freeze columns",
   "table.freeze.hint": "Pin row numbers and leading columns while scrolling",
   "table.freeze.none": "None",

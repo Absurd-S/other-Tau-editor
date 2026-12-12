@@ -308,7 +308,7 @@ const Row: React.FC<RowProps> = memo(
           title={canDragRow ? t("table.dragToReorder") : reorderDisabledReason}
           className={classnames(
             "border-line-2 box-border flex w-[52px] min-w-[52px] select-none justify-center border-r px-1",
-            rowHeight === "compact" ? "items-center" : "items-start pt-2.5",
+            rowHeight === "compact" ? "items-center" : "items-start py-2",
             hasFrozenColumns ? classnames("sticky left-0 z-[7]", indexStickyBg) : "relative",
             canDragRow ? "cursor-grab" : "cursor-default",
             !hasFrozenColumns && inCellRange && !isChecked && "bg-accent-soft"
@@ -323,7 +323,7 @@ const Row: React.FC<RowProps> = memo(
               )}
             />
           )}
-          <div className="text-ink-3 text-tau-sm flex items-center gap-0.5 tabular-nums">
+          <div className="text-ink-3 text-tau-sm flex h-[22px] items-center gap-0.5 tabular-nums">
             {rowMenuContent ? (
               <Menu
                 align="start"

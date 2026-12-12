@@ -11,7 +11,7 @@ import { hostname } from "node:os";
 import PathUtil from "../../utils/PathUtil";
 import databaseModule from "../database";
 import userSettingModule from "../user-setting";
-import { resolveV2Providers } from "../pi-ai-runtime-core";
+import { resolveConfiguredProviders } from "../pi-ai-runtime-core";
 import type { Module } from "../../types/module";
 import type {
   ModelUsageBreakdownQuery,
@@ -70,7 +70,7 @@ class ModelUsageModule implements Module {
 
     const syncProviderNames = (setting: Record<string, unknown> | null | undefined) => {
       this.providerNames = new Map(
-        resolveV2Providers(setting).map(provider => [provider.id, provider.name])
+        resolveConfiguredProviders(setting).map(provider => [provider.id, provider.name])
       );
     };
     userSettingModule.onSettingChanged(({ newSetting }) => syncProviderNames(newSetting));

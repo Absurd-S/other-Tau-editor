@@ -5,6 +5,76 @@ mod update_tests {
     use super::*;
 
     #[test]
+    fn first_recurrence_uses_the_local_calendar_day_and_rebuilds_events() {
+        use crate::database::{
+            assistant_tasks, calendar_time::CalendarTimeZone, plugin_task_dates as dates,
+        };
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::migrator::ensure_main_schema(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO todo_group(id,title,create_time,update_time) VALUES(1,'工作',1,1)",
+        )
+        .unwrap();
+        let zone = CalendarTimeZone(chrono_tz::Asia::Shanghai);
+        let tx = db.transaction().unwrap();
+        let task = create_item_with_payload(
+            &tx,
+            &serde_json::from_value(
+                serde_json::json!({"groupId":1,"title":"阅读","descriptionCount":0}),
+            )
+            .unwrap(),
+            zone,
+        )
+        .unwrap();
+        let today = zone.day(now_millis());
+        let start = zone.day_start(today + 2);
+        let rule=create_recurrence_in_tx(&tx,serde_json::from_value(serde_json::json!({"todoItemId":task.id,"type":"daily","startDate":start,"maxOccurrences":1})).unwrap(),zone).unwrap();
+        assert_eq!(rule.start_date, start);
+        let meta = assistant_tasks::recurrence_state(&tx, task.id).unwrap();
+        assert_eq!(
+            meta["segments"][0]["rule"]["startDate"],
+            dates::day_text(today + 2)
+        );
+        let days = todo_calendar_sync::occurrences_for_metadata(
+            &meta,
+            today,
+            today + 2,
+            zone,
+            &Default::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(days.into_keys().collect::<Vec<_>>(), vec![today + 2]);
+        let mapped = || {
+            tx.query_row(
+                "SELECT recurrence_date FROM todo_calendar_mapping WHERE todo_item_id=?1",
+                [task.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert_eq!(mapped(), Some(start));
+        let current = get_item_by_id(&tx, task.id).unwrap().unwrap();
+        assert!(current.update_time > task.update_time);
+        assistant_tasks::set_rule_in_tx(
+            &tx,
+            task.id,
+            current.update_time,
+            &dates::day_text(zone.day(now_millis())),
+            None,
+            zone,
+        )
+        .unwrap();
+        assert_eq!(mapped(), None);
+        assert!(get_item_by_id(&tx, task.id)
+            .unwrap()
+            .unwrap()
+            .recurrence
+            .is_none());
+    }
+
+    #[test]
     fn recurrence_nullable_fields_distinguish_omission_clearing_and_replacement() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::database::migrator::ensure_main_schema(&db).unwrap();
@@ -70,6 +140,34 @@ mod update_tests {
         );
         tx.commit().unwrap();
     }
+}
+
+pub(crate) fn create_recurrence_in_tx(
+    tx: &Transaction<'_>,
+    payload: CreateTodoRecurrencePayload,
+    zone: crate::database::calendar_time::CalendarTimeZone,
+) -> Result<TodoRecurrence, String> {
+    let id = payload.todo_item_id;
+    let item = get_item_by_id(tx, id)?.ok_or("TASK_NOT_FOUND: 待办不存在")?;
+    if item.recurrence.is_some() {
+        return Err("TODO_RECURRENCE_INVALID: 待办已有周期规则".into());
+    }
+    let expected = item.update_time;
+    chrono::DateTime::from_timestamp_millis(payload.start_date).ok_or("起始日期无效")?;
+    let effective = crate::database::plugin_task_dates::day_text(
+        zone.day(payload.start_date).min(zone.day(now_millis())),
+    );
+    crate::database::assistant_tasks::set_rule_in_tx(
+        tx,
+        id,
+        expected,
+        &effective,
+        Some(payload),
+        zone,
+    )?;
+    get_item_by_id(tx, id)?
+        .and_then(|item| item.recurrence)
+        .ok_or_else(|| "周期创建失败".into())
 }
 
 async fn completion_holidays(
@@ -257,6 +355,7 @@ pub fn todo_create_recurrence(
         .map_err(|e| format_db_error("TODO_RECURRENCE_CREATE_FAILED", "query created recurrence", e))?;
     super::super::assistant_tasks::record_rule_change(&tx, &recurrence, time_zone)?;
     todo_calendar_sync::rematerialize_recurring_item(&tx, payload.todo_item_id, time_zone)?;
+    super::super::assistant_tasks::bump_task_revision(&tx, payload.todo_item_id)?;
     super::super::common::write_operation(&tx, "todo", "update", 0, now_millis())?;
     tx.commit()
         .map_err(|e| format_db_error("TODO_RECURRENCE_CREATE_FAILED", "commit transaction", e))?;
@@ -365,6 +464,7 @@ pub(crate) fn update_recurrence_in_tx(
         .map_err(|e| format_db_error("TODO_RECURRENCE_UPDATE_FAILED", "query updated recurrence", e))?;
     super::super::assistant_tasks::record_rule_change(tx, &recurrence, time_zone)?;
     todo_calendar_sync::rematerialize_recurring_item(tx, current.todo_item_id, time_zone)?;
+    super::super::assistant_tasks::bump_task_revision(tx, current.todo_item_id)?;
     super::super::common::write_operation(tx, "todo", "update", 0, now_millis())?;
     Ok(recurrence)
 }
@@ -423,6 +523,7 @@ pub fn todo_delete_recurrence(
         )
         .map_err(|e| format_db_error("TODO_RECURRENCE_DELETE_FAILED", "delete recurrence", e))?;
     todo_calendar_sync::remove_all_by_todo(&tx, todo_item_id)?;
+    super::super::assistant_tasks::bump_task_revision(&tx, todo_item_id)?;
     super::super::common::write_operation(&tx, "todo", "update", 0, now_millis())?;
     tx.commit()
         .map_err(|e| format_db_error("TODO_RECURRENCE_DELETE_FAILED", "commit transaction", e))?;
@@ -472,6 +573,7 @@ pub fn todo_delete_recurrence_by_item(
         .execute("DELETE FROM todo_recurrence WHERE id = ?1", params![id])
         .map_err(|e| format_db_error("TODO_RECURRENCE_DELETE_FAILED", "delete recurrence", e))?;
     todo_calendar_sync::remove_all_by_todo(&tx, payload.todo_item_id)?;
+    super::super::assistant_tasks::bump_task_revision(&tx, payload.todo_item_id)?;
     super::super::common::write_operation(&tx, "todo", "update", 0, now_millis())?;
     tx.commit()
         .map_err(|e| format_db_error("TODO_RECURRENCE_DELETE_FAILED", "commit transaction", e))?;

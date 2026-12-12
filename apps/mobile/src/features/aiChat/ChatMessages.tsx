@@ -323,6 +323,7 @@ export function ChatMessages(props: {
   /** 回答下方操作与长按菜单；不传则只读 */
   onAction?(action: ChatMessageAction, index: number, text: string): void;
   onMenu?(index: number, text: string): void;
+  onOpenModelPicker?(): void;
 }) {
   const { t } = useConversationI18n();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -342,8 +343,8 @@ export function ChatMessages(props: {
     [databaseName]
   );
   const toolHost = useMemo<ChatToolHost>(
-    () => ({ openReference, isDark }),
-    [openReference, isDark]
+    () => ({ openReference, openModelPicker: props.onOpenModelPicker, isDark }),
+    [openReference, props.onOpenModelPicker, isDark]
   );
 
   useLayoutEffect(() => {

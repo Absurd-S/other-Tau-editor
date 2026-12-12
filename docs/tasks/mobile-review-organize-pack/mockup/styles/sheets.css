@@ -1,0 +1,403 @@
+/*
+ * 移动端 Sheet 家族样式（含平板居中模态自适应）：
+ * 对齐 BottomSheet.tsx / ActionSheet.tsx / ContentTagTreeSheet.tsx + tablet-layout.md
+ */
+
+.m-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--tau-overlay);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.m-sheet-panel {
+  background: var(--tau-bg-surface);
+  border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+  box-shadow: var(--tau-shadow-float);
+  max-height: 86%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 平板宽屏自动切换为居中卡片浮层（对齐 docs/tasks/tablet-layout.md） */
+html[data-device="tablet"] .m-sheet-backdrop {
+  justify-content: center;
+  align-items: center;
+  padding: 24px;
+}
+html[data-device="tablet"] .m-sheet-panel {
+  width: 460px;
+  max-width: 92%;
+  max-height: 84%;
+  border-radius: 24px;
+  border: 1px solid var(--tau-line-1);
+}
+html[data-device="tablet"] .sheet-grab {
+  display: none;
+}
+html[data-device="tablet"] .bs-title {
+  padding-top: 18px;
+}
+html[data-device="tablet"] .as-header {
+  padding-top: 16px;
+}
+
+.sheet-grab {
+  width: 42px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--tau-line-1);
+  margin: 8px auto 12px;
+  flex-shrink: 0;
+}
+
+.bs-title {
+  color: var(--tau-ink-1);
+  padding: 2px 20px 6px;
+  text-align: center;
+  font-size: 15.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.bs-subtitle {
+  color: var(--tau-ink-3);
+  text-align: center;
+  font-size: 12px;
+  margin: -2px 20px 10px;
+  flex-shrink: 0;
+}
+
+.bs-body {
+  padding: 6px 18px 24px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  flex: 1;
+  min-height: 0;
+}
+.bs-body::-webkit-scrollbar {
+  display: none;
+}
+
+/* ActionSheet 头部 */
+.as-header {
+  border-bottom: 1px solid var(--tau-line-2);
+  padding: 4px 22px 14px;
+  flex-shrink: 0;
+}
+.as-kind {
+  color: var(--tau-accent);
+  font-size: 11px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+.as-title {
+  color: var(--tau-ink-1);
+  font-size: 17px;
+  line-height: 1.32;
+  font-weight: 800;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.as-subtitle {
+  color: var(--tau-ink-3);
+  font-size: 12px;
+  margin-top: 3px;
+}
+
+.as-list {
+  padding: 6px 10px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.as-list::-webkit-scrollbar {
+  display: none;
+}
+
+.as-divider {
+  border-top: 1px solid var(--tau-line-2);
+  margin: 6px 18px;
+}
+
+.as-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  border-radius: 14px;
+  padding: 11px 13px;
+  text-align: left;
+  transition: background var(--tau-dur-fast);
+}
+.as-item:hover {
+  background: var(--tau-bg-hover);
+}
+.as-item:active {
+  background: var(--tau-bg-press);
+}
+
+.as-tone-chip {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.as-tone-sage {
+  background: var(--tau-tag-1-soft);
+  color: var(--tau-tag-1);
+}
+.as-tone-sky {
+  background: var(--tau-tag-2-soft);
+  color: var(--tau-tag-2);
+}
+.as-tone-apricot {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.as-tone-lilac {
+  background: var(--tau-tag-3-soft);
+  color: var(--tau-tag-3);
+}
+.as-tone-butter {
+  background: var(--tau-tag-4-soft);
+  color: var(--tau-tag-4);
+}
+.as-tone-rose {
+  background: var(--tau-tag-5-soft);
+  color: var(--tau-tag-5);
+}
+
+.as-item-main {
+  flex: 1;
+  min-width: 0;
+}
+.as-item-label {
+  display: block;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+.as-item-label.danger {
+  color: var(--tau-danger);
+}
+.as-item-desc {
+  display: block;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  margin-top: 2px;
+}
+
+.as-cancel-wrap {
+  padding: 4px 10px 18px;
+  flex-shrink: 0;
+}
+.as-cancel-btn {
+  width: 100%;
+  border-radius: 14px;
+  padding: 11px 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--tau-ink-2);
+}
+.as-cancel-btn:active {
+  background: var(--tau-bg-hover);
+}
+
+.check-bubble {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+/* Sheet 内胶囊搜索框（与纸同底 + 细描边，禁止用 bg-page 凹槽深底） */
+.sheet-search-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 13px;
+  border-radius: 13px;
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  color: var(--tau-ink-3);
+  margin-bottom: 12px;
+}
+.sheet-search-field:focus-within {
+  background: var(--tau-bg-surface);
+  border-color: color-mix(in srgb, var(--tau-accent) 48%, var(--tau-line-1));
+}
+.sheet-search-field input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  outline: none;
+  font-size: 13.5px;
+  color: var(--tau-ink-1);
+}
+.sheet-search-field input::placeholder {
+  color: var(--tau-ink-3);
+}
+.sheet-search-clear {
+  width: 22px;
+  height: 22px;
+  border-radius: 99px;
+  display: grid;
+  place-items: center;
+  color: var(--tau-ink-3);
+  font-size: 13px;
+}
+.sheet-search-clear:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+
+/* Sheet 内暖纸分组卡片（对齐 ContentTagTreeSheet.tsx） */
+.sheet-group-box {
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  border-radius: 15px;
+  overflow: hidden;
+  margin-bottom: 13px;
+}
+.sheet-section-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tau-ink-3);
+  margin: 4px 2px 7px;
+}
+
+/* 重做的批量三态标签行（对齐 ContentTagTreeSheet.tsx） */
+.tag-sheet-list {
+  max-height: 290px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.tag-sheet-list::-webkit-scrollbar {
+  display: none;
+}
+
+.tag-sheet-row {
+  width: 100%;
+  min-height: 46px;
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-bottom: 1px solid var(--tau-line-2);
+  text-align: left;
+  transition: background var(--tau-dur-fast);
+}
+.tag-sheet-row:last-child {
+  border-bottom: 0;
+}
+.tag-sheet-row:hover {
+  background: var(--tau-bg-hover);
+}
+.tag-sheet-row:active {
+  background: var(--tau-bg-press);
+}
+
+.tag-sheet-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--tag-c, var(--tau-accent));
+}
+.tag-sheet-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--tau-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tag-sheet-name.active {
+  font-weight: 700;
+}
+.tag-sheet-name.removing {
+  color: var(--tau-ink-3);
+  text-decoration: line-through;
+}
+
+.tag-sheet-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.tag-sheet-pill.add {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.tag-sheet-pill.remove {
+  background: var(--tau-danger-soft);
+  color: var(--tau-danger);
+}
+.tag-sheet-pill.partial {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-3);
+  font-weight: 600;
+}
+
+.tag-tri-check {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  transition:
+    background var(--tau-dur-fast),
+    border-color var(--tau-dur-fast),
+    color var(--tau-dur-fast);
+}
+.tag-tri-check.none {
+  border: 1.5px solid color-mix(in srgb, var(--tau-ink-3) 65%, transparent);
+  background: transparent;
+}
+.tag-tri-check.all {
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+}
+.tag-tri-check.partial {
+  background: var(--tau-accent-soft);
+  border: 1.5px solid color-mix(in srgb, var(--tau-accent) 45%, transparent);
+  color: var(--tau-accent-text);
+}
+.tag-tri-check.removing {
+  background: var(--tau-danger-soft);
+  border: 1.5px solid color-mix(in srgb, var(--tau-danger) 48%, transparent);
+  color: var(--tau-danger);
+}
+
+.tag-create-row {
+  color: var(--tau-accent-text);
+  font-weight: 700;
+  background: color-mix(in srgb, var(--tau-accent-soft) 52%, var(--tau-bg-surface));
+}
+.tag-create-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}

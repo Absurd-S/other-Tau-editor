@@ -35,6 +35,8 @@ pub struct PomodoroLiveSnapshot {
     pub session_id: i64,
     pub owner: String,
     pub preset_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_title: Option<String>,
     /// running | paused | waiting
     pub status: String,
     /// countdown | countup
@@ -162,6 +164,7 @@ pub(crate) fn build_live_snapshot(
         session_id: session.id,
         owner,
         preset_name: preset_name.to_string(),
+        bound_title: session.bound_title.clone(),
         status,
         mode: mode.to_string(),
         phase,
@@ -327,11 +330,11 @@ fn dispatch_live_action(
     let action_result: Result<(), String> = match action {
         "pause" => {
             mutated = true;
-            pomodoro_pause_session(app.clone(), time_zone).map(|_| ())
+            pomodoro_pause_session(app.clone(), time_zone, None).map(|_| ())
         }
         "resume" => {
             mutated = true;
-            pomodoro_resume_session(app.clone()).map(|_| ())
+            pomodoro_resume_session(app.clone(), None).map(|_| ())
         }
         "stop" => {
             mutated = true;
@@ -339,16 +342,17 @@ fn dispatch_live_action(
                 app.clone(),
                 StopPomodoroSessionPayload { as_complete: true },
                 time_zone,
+                None,
             )
             .map(|_| ())
         }
         "skip_break" => {
             mutated = true;
-            pomodoro_skip_break(app.clone(), time_zone).map(|_| ())
+            pomodoro_skip_break(app.clone(), time_zone, None).map(|_| ())
         }
         "advance" => {
             mutated = true;
-            pomodoro_advance_phase(app.clone(), time_zone).map(|_| ())
+            pomodoro_advance_phase(app.clone(), time_zone, None).map(|_| ())
         }
         "settle_due" => {
             let before = with_active(app, |slot, _| {
@@ -381,6 +385,7 @@ fn dispatch_live_action(
                         app.clone(),
                         StopPomodoroSessionPayload { as_complete: true },
                         time_zone,
+                        None,
                     )
                     .map(|_| ())
                 }
@@ -480,6 +485,9 @@ mod tests {
             status: "running".to_string(),
             create_time: start,
             update_time: start,
+            bound_event_id: None,
+            bound_todo_id: None,
+            bound_title: None,
             cycle_id: None,
             cycle_round: None,
             cycle: None,

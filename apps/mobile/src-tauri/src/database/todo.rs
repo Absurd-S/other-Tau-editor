@@ -97,6 +97,10 @@ pub struct TodoBatchUndoSnapshotItem {
     pub parent_id: Option<i64>,
     pub sort_index: i64,
     pub reminders: Vec<i64>,
+    #[serde(default)]
+    pub is_completed: bool,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +117,7 @@ pub struct TodoBatchUpdatePayload {
     pub group_id: Option<i64>,
     #[serde(default)]
     pub snapshot: Vec<TodoBatchUndoSnapshotItem>,
+    pub expected_update_time: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

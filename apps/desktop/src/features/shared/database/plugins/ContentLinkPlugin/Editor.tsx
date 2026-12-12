@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { useMemoizedFn } from "ahooks";
 import { Popover } from "@tau/ui";
-import type { CellPlugin, ColumnDef } from "@tau/database";
+import { TABLE_CELL_EDITOR_CLASS, type CellPlugin, type ColumnDef } from "@tau/database";
 import { normalizeContentLinkItems } from "@tau/database/model";
 import type { ContentLinkColumnConfig } from "@tau/database/model";
 import Renderer from "./Renderer";
@@ -27,7 +27,7 @@ const Editor: React.FC<EditorProps> = ({
   });
 
   return (
-    <div ref={setAnchor} className="h-full w-full" onClick={() => setOpen(true)}>
+    <div ref={setAnchor} className={TABLE_CELL_EDITOR_CLASS} onClick={() => setOpen(true)}>
       <Renderer
         value={items}
         column={column}

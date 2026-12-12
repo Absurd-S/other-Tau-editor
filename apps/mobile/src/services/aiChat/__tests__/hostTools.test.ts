@@ -1,4 +1,5 @@
 import { FLASHCARD_TOOLS } from "../flashcardTools";
+import { NOTE_TOOLS } from "../noteTools";
 import { beforeEach, expect, it, vi } from "vitest";
 import { setActiveDatabase } from "../../database-runtime";
 import type { AiToolExecutionContext } from "@tau/ai/contracts";
@@ -12,6 +13,16 @@ const reads = vi.hoisted(() => ({
   flashcardCreateCards: vi.fn(),
   flashcardGetCard: vi.fn(),
   flashcardUpdateCard: vi.fn(),
+  createQuickCard: vi.fn(),
+  diaryListEntries: vi.fn(),
+  diaryAppendSegment: vi.fn(),
+  diaryGetTagSettings: vi.fn(),
+  diaryUpsertTagSetting: vi.fn(),
+  diaryUpdateTags: vi.fn(),
+  parseIncomingMarkdown: vi.fn(async (md: string) => ({
+    content: [{ type: "paragraph", children: [{ type: "formatted", text: md }] }],
+    contracts: {},
+  })),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: reads.generation }));
 beforeEach(() => {
@@ -25,6 +36,15 @@ vi.mock("../../tauri", () => ({
   flashcardCreateCards: reads.flashcardCreateCards,
   flashcardGetCard: reads.flashcardGetCard,
   flashcardUpdateCard: reads.flashcardUpdateCard,
+  createQuickCard: reads.createQuickCard,
+  diaryListEntries: reads.diaryListEntries,
+  diaryAppendSegment: reads.diaryAppendSegment,
+  diaryGetTagSettings: reads.diaryGetTagSettings,
+  diaryUpsertTagSetting: reads.diaryUpsertTagSetting,
+  diaryUpdateTags: reads.diaryUpdateTags,
+}));
+vi.mock("../../../features/markdownImport/parseIncomingMarkdown", () => ({
+  parseIncomingMarkdown: reads.parseIncomingMarkdown,
 }));
 vi.mock("../../image-generation", () => ({
   generateMobileImageResources: vi.fn(async () => [
@@ -33,9 +53,10 @@ vi.mock("../../image-generation", () => ({
 }));
 vi.mock("../../editorMarkdown", () => ({ mobileMarkdown: {} }));
 vi.mock("../../../features/calendar/cache", () => ({ invalidateCalendarQueries: vi.fn() }));
-vi.mock("../../../router/query/PageQueryProvider", () => ({ getQueryClient: vi.fn() }));
 
-import { buildChatSystemPrompt, registerHostCapabilities } from "../hostTools";
+import { HOST_TOOL_GROUPS, toolSourceOf } from "../tool";
+import { registerHostCapabilities } from "../hostTools";
+import { buildChatSystemPrompt } from "../systemPrompt";
 import { internalSkillSource } from "../skills";
 import type { MobileAiService } from "../../ai";
 import { generateMobileImageResources } from "../../image-generation";
@@ -95,22 +116,82 @@ it("注册与桌面同名的宿主工具，读写风险分级，释放后全部�
       "search_knowledge",
       "get_content_markdown",
       "sql_query",
+      "query_diary",
+      "create_card",
+      "delete_card",
+      "set_card_pinned",
+      "update_card_tags",
+      "create_diary_moment",
+      "manage_diary_segment",
+      "create_article",
+      "delete_article",
+      "update_article_title",
+      "set_article_pinned",
+      "update_article_tags",
+      "manage_project",
+      "create_project_document",
+      "update_project_document_title",
+      "update_project_document_tags",
+      "delete_project_document",
+      "link_to_project",
+      "move_project_document",
+      "add_content_link",
+      "remove_content_link",
+      "pomodoro_query",
+      "pomodoro_control",
       "query_todos",
       "create_todo",
       "delete_calendar_event",
       "flashcard_query",
       "flashcard_prepare_practice",
       "flashcard_manage",
+      "get_current_context",
+      "open_app_target",
+      "get_app_info",
       "ask-question",
       "generate_image",
       "edit_image",
     ])
   );
   expect(toolIds).toHaveLength(specs.length);
+  // 除 ask-question 外，每个已注册宿主工具都必须归属到一个显式功能组
+  const groupedIds = new Set(HOST_TOOL_GROUPS.map(g => g.id));
+  for (const spec of specs) {
+    if (spec.name === "ask-question") continue;
+    expect(groupedIds.has(toolSourceOf(spec) as (typeof HOST_TOOL_GROUPS)[number]["id"])).toBe(
+      true
+    );
+  }
   const risk = Object.fromEntries(specs.map(spec => [spec.name, spec.risk]));
   expect(risk).toMatchObject({
     search_knowledge: "read",
     sql_query: "read",
+    query_diary: "read",
+    pomodoro_query: "read",
+    get_current_context: "read",
+    open_app_target: "read",
+    get_app_info: "read",
+    create_card: "write",
+    delete_card: "write",
+    set_card_pinned: "write",
+    update_card_tags: "write",
+    create_diary_moment: "write",
+    manage_diary_segment: "write",
+    create_article: "write",
+    delete_article: "write",
+    update_article_title: "write",
+    set_article_pinned: "write",
+    update_article_tags: "write",
+    manage_project: "write",
+    create_project_document: "write",
+    update_project_document_title: "write",
+    update_project_document_tags: "write",
+    delete_project_document: "write",
+    link_to_project: "write",
+    move_project_document: "write",
+    add_content_link: "write",
+    remove_content_link: "write",
+    pomodoro_control: "write",
     query_todos: "read",
     create_todo: "write",
     update_todo: "write",
@@ -289,4 +370,175 @@ it("助手更新纯文本答案与解析后，显示内容不再沿用旧富文�
       .join("\n") ?? saved[key];
   expect(visibleText("answer")).toBe("新答案");
   expect(visibleText("explanation")).toBe("新解析");
+});
+
+it("create_card 与 create_diary_moment 校验入参、解析 Markdown 并补齐缺失的日记标签配置", async () => {
+  const createCard = NOTE_TOOLS.find(tool => tool.name === "create_card");
+  const createDiary = NOTE_TOOLS.find(tool => tool.name === "create_diary_moment");
+  const queryDiary = NOTE_TOOLS.find(tool => tool.name === "query_diary");
+  if (!createCard || !createDiary || !queryDiary) throw new Error("笔记工具未注册");
+
+  // 空正文返回结构化错误，不触发写入
+  const badCard = JSON.parse((await createCard.execute({ markdown: "   " }, context())).content);
+  expect(badCard).toMatchObject({ success: false, errorCode: "INVALID_PARAMS" });
+  expect(reads.createQuickCard).not.toHaveBeenCalled();
+
+  // 正常创建卡片：去除 # 前缀并去重
+  reads.createQuickCard.mockResolvedValue({
+    id: 12,
+    contentId: 120,
+    tags: ["工作/架构", "同步"],
+    content: [{ type: "paragraph", children: [{ type: "formatted", text: "正文" }] }],
+    count: 2,
+  });
+  const createdCard = JSON.parse(
+    (
+      await createCard.execute(
+        { markdown: "### 标题\n\n正文内容", tags: ["#工作/架构", "同步", "同步"] },
+        context()
+      )
+    ).content
+  );
+  expect(reads.createQuickCard).toHaveBeenCalledWith(
+    expect.objectContaining({ tags: ["工作/架构", "同步"] }),
+    expect.objectContaining({ database: "data.db", generation: "generation-a" })
+  );
+  expect(createdCard).toMatchObject({
+    success: true,
+    cardId: 12,
+    contentId: 120,
+    card: expect.objectContaining({ cardId: 12, title: "标题" }),
+  });
+
+  // 非法日期（2 月 30 日）被拦截
+  const badDiary = JSON.parse(
+    (await createDiary.execute({ markdown: "记一笔", date: "2026-02-30" }, context())).content
+  );
+  expect(badDiary).toMatchObject({ success: false, errorCode: "INVALID_PARAMS" });
+  expect(reads.diaryAppendSegment).not.toHaveBeenCalled();
+
+  // 返回顺序不能代替本次创建身份：旧片段可能因设备时钟漂移排在末尾。
+  reads.diaryAppendSegment.mockResolvedValue({
+    segmentId: 81,
+    contentId: 810,
+    entry: {
+      id: 8,
+      type: "daily",
+      date: "2026-12-11",
+      segments: [
+        {
+          id: 81,
+          contentId: 810,
+          tags: ["已有", "新标签"],
+          content: [{ type: "paragraph", children: [{ text: "今天完成搜索优化" }] }],
+          wordCount: 8,
+        },
+        {
+          id: 82,
+          contentId: 820,
+          tags: ["旧标签"],
+          content: [{ type: "paragraph", children: [{ text: "不应修改旧片段" }] }],
+        },
+      ],
+    },
+  });
+
+  const createdDiary = JSON.parse(
+    (
+      await createDiary.execute(
+        { markdown: "今天完成搜索优化", date: "2026-12-11", tags: ["已有", "新标签"] },
+        context()
+      )
+    ).content
+  );
+  expect(createdDiary).toMatchObject({
+    success: true,
+    segmentId: 81,
+    diaryId: 8,
+    contentId: 810,
+    date: "2026-12-11",
+    tags: ["已有", "新标签"],
+  });
+
+  // query_diary 按关键字与标签筛选
+  reads.diaryListEntries.mockResolvedValue([
+    {
+      id: 8,
+      type: "daily",
+      date: "2026-12-11",
+      segments: [
+        {
+          id: 81,
+          contentId: 810,
+          tags: ["新标签"],
+          content: [
+            { type: "paragraph", children: [{ type: "formatted", text: "今天完成搜索优化" }] },
+          ],
+          wordCount: 8,
+          createTime: 20,
+          updateTime: 20,
+        },
+        {
+          id: 82,
+          contentId: 820,
+          tags: ["其他"],
+          content: [{ type: "paragraph", children: [{ type: "formatted", text: "无关片段" }] }],
+          wordCount: 4,
+          createTime: 15,
+          updateTime: 15,
+        },
+      ],
+    },
+  ]);
+  const queried = JSON.parse(
+    (await queryDiary.execute({ tag: "新标签", keyword: "搜索" }, context())).content
+  );
+  expect(queried).toMatchObject({
+    success: true,
+    total: 1,
+    moments: [expect.objectContaining({ segmentId: 81, date: "2026-12-11" })],
+  });
+});
+
+it("日记查询跨过无命中的首页后仍能找到旧日期的片段", async () => {
+  const queryDiary = NOTE_TOOLS.find(tool => tool.name === "query_diary");
+  if (!queryDiary) throw new Error("日记工具未注册");
+  reads.diaryListEntries
+    .mockResolvedValueOnce(
+      Array.from({ length: 100 }, (_, id) => ({
+        id,
+        type: "daily",
+        date: "2026-12-11",
+        segments: [],
+      }))
+    )
+    .mockResolvedValueOnce([
+      {
+        id: 101,
+        type: "daily",
+        date: "2010-01-01",
+        segments: [
+          {
+            id: 801,
+            contentId: 8001,
+            tags: ["旧记录"],
+            content: [{ type: "paragraph", children: [{ text: "早年的旅行" }] }],
+            createTime: 1,
+          },
+        ],
+      },
+    ]);
+  const result = JSON.parse(
+    (
+      await queryDiary.execute(
+        { startDate: "2010-01-01", endDate: "2010-01-01", keyword: "旅行", includeTags: false },
+        context()
+      )
+    ).content
+  );
+  expect(result).toMatchObject({
+    total: 1,
+    moments: [{ segmentId: 801, date: "2010-01-01", text: "早年的旅行" }],
+  });
+  expect(reads.diaryListEntries.mock.calls.map(([page]) => page.offset)).toEqual([0, 100]);
 });

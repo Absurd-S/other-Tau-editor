@@ -1,10 +1,12 @@
 import { useMobileCardsI18n } from "./i18n";
+import { useContentTagFilterI18n } from "../../components/ContentTagFilter.i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { NotebookPen } from "lucide-react";
-import type { CardsOverviewResponse, CardsQueryState } from "../../types";
+import type { CardListItem, CardsOverviewResponse, CardsQueryState } from "../../types";
 import CardItem from "./CardItem";
+import { useWindowClass } from "../../router/windowClass";
 
 type CardsPageProps = {
   cards: CardsOverviewResponse | null;
@@ -13,17 +15,21 @@ type CardsPageProps = {
   isLoadingCards: boolean;
   isPreviewOpen: boolean;
   onPreviewCard: (cardId: number) => void;
+  onLongPressCard?: (item: CardListItem) => void;
   setQueryState: Dispatch<SetStateAction<CardsQueryState>>;
   refreshCards: (overrides?: Partial<CardsQueryState>) => Promise<CardsOverviewResponse | null>;
   /** 列表所在的滚动容器（首页 screen-scroll） */
   scrollContainerRef: RefObject<HTMLDivElement | null>;
   /** 滚动容器的内容包裹层：其尺寸变化（仪表盘加载/模块开关）时重测列表偏移 */
   scrollContentRef?: RefObject<HTMLDivElement | null>;
+  isTagFiltered?: boolean;
+  onClearTagFilter?: () => void;
+  selectionMode?: boolean;
+  selectedIds?: ReadonlySet<number>;
+  onToggleSelect?: (cardId: number) => void;
 };
 
 const CARD_ESTIMATE_SIZE = 220;
-/** 列表宽度达到该值时排两列（平板竖屏、横屏） */
-const TWO_LANE_MIN_WIDTH = 640;
 const LANE_GAP = 12;
 const LOAD_SENTINEL_SIZE = 72;
 const LOAD_MORE_THRESHOLD = 3;
@@ -37,17 +43,18 @@ function laneBox(lane: number, lanes: number): { left: string; width: string } {
 
 export function CardsPage(props: CardsPageProps) {
   const { t, locale } = useMobileCardsI18n();
+  const { t: filterT } = useContentTagFilterI18n();
+  const { refreshCards } = props;
   const items = props.cards?.items ?? [];
   const hasMore = props.queryState.page < props.totalPages;
   const listCount = items.length + (hasMore ? 1 : 0);
   const listRef = useRef<HTMLDivElement>(null);
   const pendingPageRef = useRef<number | null>(null);
   const previewOpenRef = useRef(props.isPreviewOpen);
-  const queryKeyRef = useRef(props.queryState.query);
+  const filterSignature = `${props.queryState.query}\0${props.queryState.tag ?? ""}\0${props.queryState.untagged ? "1" : "0"}\0${props.queryState.sort ?? "created"}`;
+  const queryKeyRef = useRef(filterSignature);
   const [scrollMargin, setScrollMargin] = useState(0);
-  const [lanes, setLanes] = useState(1);
-  // 列表容器只在有卡片时渲染，出现后再挂尺寸观察
-  const hasItems = items.length > 0;
+  const lanes = useWindowClass() === "compact" ? 1 : 2;
 
   // scrollMargin = 列表顶部相对滚动容器内容顶部的距离（虚拟化坐标系原点）
   const measureScrollMargin = useCallback((): number | null => {
@@ -107,17 +114,6 @@ export function CardsPage(props: CardsPageProps) {
     applyScrollMargin();
   }, [applyScrollMargin, listCount, props.isLoadingCards]);
 
-  // 列数跟列表自身宽度走（容器宽度，不看设备）；列宽变化由各项自身的尺寸观察重新测量
-  useEffect(() => {
-    const element = listRef.current;
-    if (!element || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => {
-      setLanes(entry.contentRect.width >= TWO_LANE_MIN_WIDTH ? 2 : 1);
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [hasItems]);
-
   useEffect(() => {
     const wasPreviewOpen = previewOpenRef.current;
     previewOpenRef.current = props.isPreviewOpen;
@@ -143,12 +139,11 @@ export function CardsPage(props: CardsPageProps) {
   }, [applyScrollMargin, props.isPreviewOpen]);
 
   useEffect(() => {
-    const queryKey = props.queryState.query;
-    if (queryKeyRef.current !== queryKey) {
-      queryKeyRef.current = queryKey;
+    if (queryKeyRef.current !== filterSignature) {
+      queryKeyRef.current = filterSignature;
       pendingPageRef.current = null;
     }
-  }, [props.queryState.query]);
+  }, [filterSignature]);
 
   useEffect(() => {
     if (pendingPageRef.current !== null && props.queryState.page >= pendingPageRef.current) {
@@ -167,22 +162,20 @@ export function CardsPage(props: CardsPageProps) {
     if (pendingPageRef.current === nextPage) return;
 
     pendingPageRef.current = nextPage;
-    void props
-      .refreshCards({
-        page: nextPage,
-      })
-      .finally(() => {
-        if (pendingPageRef.current === nextPage) {
-          pendingPageRef.current = null;
-        }
-      });
+    void refreshCards({
+      page: nextPage,
+    }).finally(() => {
+      if (pendingPageRef.current === nextPage) {
+        pendingPageRef.current = null;
+      }
+    });
   }, [
     hasMore,
     items.length,
     lastVisibleIndex,
     props.isLoadingCards,
     props.queryState.page,
-    props.refreshCards,
+    refreshCards,
   ]);
 
   return (
@@ -191,10 +184,10 @@ export function CardsPage(props: CardsPageProps) {
         <div className="space-y-3">
           {[1, 2, 3].map(i => (
             <div key={i} className="card p-4">
-              <div className="bg-page h-4 w-16 animate-pulse rounded-full" />
-              <div className="bg-page mt-3 h-4 w-full animate-pulse rounded" />
-              <div className="bg-page mt-2 h-4 w-2/3 animate-pulse rounded" />
-              <div className="bg-page mt-3 h-3 w-24 animate-pulse rounded-full" />
+              <div className="bg-hover h-4 w-16 animate-pulse rounded-full" />
+              <div className="bg-hover mt-3 h-4 w-full animate-pulse rounded" />
+              <div className="bg-hover mt-2 h-4 w-2/3 animate-pulse rounded" />
+              <div className="bg-hover mt-3 h-3 w-24 animate-pulse rounded-full" />
             </div>
           ))}
         </div>
@@ -249,7 +242,15 @@ export function CardsPage(props: CardsPageProps) {
                     boxSizing: "border-box",
                   }}
                 >
-                  <CardItem item={item} onPreviewCard={props.onPreviewCard} />
+                  <CardItem
+                    item={item}
+                    sort={props.queryState.sort}
+                    onPreviewCard={props.onPreviewCard}
+                    onLongPressCard={props.onLongPressCard}
+                    selectionMode={props.selectionMode}
+                    selected={props.selectedIds?.has(item.id) ?? false}
+                    onToggleSelect={props.onToggleSelect}
+                  />
                 </div>
               );
             })}
@@ -267,8 +268,20 @@ export function CardsPage(props: CardsPageProps) {
       ) : (
         <div className="py-20 text-center">
           <NotebookPen size={44} className="text-ink-3 mx-auto" aria-hidden="true" />
-          <p className="text-ink-2 mt-4 text-[14px] font-medium">{t("empty.title")}</p>
-          <p className="text-ink-3 mt-1 text-sm">{t("empty.hint")}</p>
+          <p className="text-ink-2 mt-4 text-[14px] font-medium">
+            {props.isTagFiltered ? filterT("empty.filtered") : t("empty.title")}
+          </p>
+          {props.isTagFiltered && props.onClearTagFilter ? (
+            <button
+              type="button"
+              onClick={props.onClearTagFilter}
+              className="bg-accent-soft text-accent-text mt-3 rounded-full px-4 py-1.5 text-[13px] font-bold transition-transform active:scale-95"
+            >
+              {filterT("empty.showAll")}
+            </button>
+          ) : (
+            <p className="text-ink-3 mt-1 text-sm">{t("empty.hint")}</p>
+          )}
         </div>
       )}
     </section>

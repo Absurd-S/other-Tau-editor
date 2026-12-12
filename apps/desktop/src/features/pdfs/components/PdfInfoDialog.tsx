@@ -218,7 +218,7 @@ export function PdfInfoDialog({
       open={open}
       onOpenChange={next => !next && onClose()}
       title={pdfText("info.title")}
-      size="md"
+      width={480}
       locked={locked}
       footer={
         <>
@@ -254,19 +254,29 @@ export function PdfInfoDialog({
         <DialogBody className="flex flex-col gap-4">
           <section className="border-line-1 flex flex-col gap-2 rounded-md border p-3">
             <div className="text-ink-2 text-[12px] font-medium">{pdfText("info.lookupTitle")}</div>
-            <div className="flex gap-2">
-              <Input
-                className="min-w-0 flex-1"
-                size="sm"
-                value={lookupInput}
-                placeholder={pdfText("info.lookupPlaceholder")}
-                onChange={e => setLookupInput(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) void runLookup(lookupInput);
-                }}
-              />
+            <Input
+              size="sm"
+              value={lookupInput}
+              placeholder={pdfText("info.lookupPlaceholder")}
+              onChange={e => setLookupInput(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) void runLookup(lookupInput);
+              }}
+            />
+            <div className="flex items-center justify-between gap-2 pt-0.5">
               <Button
-                variant="secondary"
+                variant="ghost"
+                size="sm"
+                icon={FileSearch}
+                className="-ml-2"
+                loading={busy === "extract"}
+                disabled={busy !== null || entry.fileMissing}
+                onClick={() => void extractFromFirstPage()}
+              >
+                {pdfText("info.extract")}
+              </Button>
+              <Button
+                variant={lookupInput.trim() ? "soft" : "secondary"}
                 size="sm"
                 icon={Sparkles}
                 loading={busy === "lookup"}
@@ -275,20 +285,10 @@ export function PdfInfoDialog({
               >
                 {pdfText("info.lookup")}
               </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={FileSearch}
-                loading={busy === "extract"}
-                disabled={busy !== null || entry.fileMissing}
-                onClick={() => void extractFromFirstPage()}
-              >
-                {pdfText("info.extract")}
-              </Button>
             </div>
             {lookupError && <div className="text-danger text-[12px]">{lookupError}</div>}
             {candidate && (
-              <div className="flex flex-col gap-2">
+              <div className="border-line-2 mt-0.5 flex flex-col gap-2 border-t pt-2">
                 {diffs.length === 0 ? (
                   <div className="text-ink-3 text-[12px]">{pdfText("info.noDiff")}</div>
                 ) : (

@@ -2,12 +2,13 @@ import { useWorkspaceI18n } from "./workspace.i18n";
 // 对话页：二级页面（隐藏 Dock）。新对话首条消息发出时才建会话；副标题是当前模型，点按只为本会话切换。
 // 带来源内容时是就近对话：顶部原文条，输入框上方预置整篇 / 选中片段引用与快捷问法。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useMemoizedFn } from "ahooks";
 import type { MentionRef } from "@tau/shared/chat-core";
 import { ChevronDown, CircleAlert, History, SquarePen, GitBranch } from "lucide-react";
 import { PortalScope } from "@tau/ui";
 import { PageHeader, PageHeaderButton } from "../../components/PageHeader";
-import { useNavigator } from "../../router";
+import { useNavigator, usePageLifecycle } from "../../router";
 import { modelLabel } from "../../services/ai-settings";
 import { stopRun, switchChatBranch } from "../../services/aiChat/chatController";
 import { BottomSheet } from "../../components/BottomSheet";
@@ -28,6 +29,7 @@ import { useMessageActions } from "./MessageActions";
 import { SourceBar } from "./SourceBar";
 import { workspaceErrorText } from "./workspace-errors";
 import { useChatSession } from "./useChatSession";
+import { getPendingAiShareImages, clearPendingAiShareImages } from "../shareIntake/shareAiHandoff";
 
 export function ChatPage(props: {
   sessionId: string;
@@ -65,15 +67,36 @@ export function ChatPage(props: {
   const [branchPicker, setBranchPicker] = useState(false);
   const actions = useMessageActions(props.sessionId, thinking.level);
 
-  // 带着预设问题进来时自动发出
   const [promptSent, setPromptSent] = useState(false);
-  useEffect(() => {
-    if (props.prompt && model && !promptSent && props.isNew) {
-      setPromptSent(true);
-      void send(props.prompt);
+  const [promptFailed, setPromptFailed] = useState(false);
+  const promptSending = useRef(false);
+  usePageLifecycle({ onDestroy: () => clearPendingAiShareImages(props.sessionId) });
+  const sendPresetPrompt = useMemoizedFn(async () => {
+    if (!props.prompt || !model || promptSent || promptSending.current || !props.isNew) return;
+    promptSending.current = true;
+    setPromptFailed(false);
+    try {
+      const images = getPendingAiShareImages(props.sessionId);
+      const accepted = await send(
+        images.length > 0 ? { text: props.prompt, images } : props.prompt
+      );
+      if (accepted) {
+        clearPendingAiShareImages(props.sessionId);
+        setPromptSent(true);
+      } else {
+        setPromptFailed(true);
+      }
+    } catch (error) {
+      console.warn("[incoming-share] AI 转交失败", error);
+      setPromptFailed(true);
+    } finally {
+      promptSending.current = false;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.prompt, model]);
+  });
+  useEffect(() => {
+    if (props.prompt && model && !promptSent && !promptFailed && props.isNew)
+      void sendPresetPrompt();
+  }, [props.prompt, props.isNew, model, promptSent, promptFailed, sendPresetPrompt]);
 
   const openSettings = () => navigator.push("settingsModule", { module: "ai-models" });
   const error = chat?.error ? describeChatError(chat.error, t) : null;
@@ -192,6 +215,7 @@ export function ChatPage(props: {
                 }
                 onAction={actions.onAction}
                 onMenu={actions.onMenu}
+                onOpenModelPicker={() => setPicking(true)}
               />
               {(error || loadError) && (
                 <div
@@ -228,6 +252,16 @@ export function ChatPage(props: {
                     </button>
                   )}
                 </div>
+              )}
+              {promptFailed && (
+                <button
+                  type="button"
+                  disabled={running}
+                  onClick={() => void sendPresetPrompt()}
+                  className="text-accent-text mx-4 mb-2 self-start font-semibold"
+                >
+                  {t("action.retry")}
+                </button>
               )}
               <ChatComposer
                 key={databaseName}

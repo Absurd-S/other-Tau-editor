@@ -9,6 +9,7 @@
   "action.actions": "文章操作",
   "action.search": "全局搜索",
   "action.create": "新建文章",
+  "create.untitled": "无标题文章",
   "create.blank": "空白文章",
   "create.hint": "空白页开始，随手开写",
   "create.failed": "新建文章失败",
@@ -36,5 +37,10 @@
   "pin.failed": "文章置顶状态更新失败",
   "title.failed": "标题保存失败",
   "flashcards": "加入闪卡",
+  "load.notFoundTitle": "文章不存在或已删除",
+  "load.notFoundHint": "这篇被引用的文章可能已被删除，无法继续查看。",
+  "load.failedTitle": "文章加载失败",
+  "load.failedHint": "读取这篇文章时遇到问题，请重试。",
+  "load.retry": "重试",
   "time.yesterday": "昨天 {{time}}"
 }

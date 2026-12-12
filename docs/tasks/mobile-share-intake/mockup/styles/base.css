@@ -1,0 +1,358 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background: var(--tau-bg-page);
+  color: var(--tau-ink-1);
+  font-family: var(--tau-font);
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+textarea {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+}
+
+.stage-bar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  padding: 12px 24px;
+  background: color-mix(in srgb, var(--tau-bg-surface) 92%, transparent);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--tau-line-1);
+}
+
+.stage-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.brand-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: var(--tau-accent);
+  box-shadow: 0 0 0 4px var(--tau-accent-soft);
+}
+
+.stage-title {
+  font-size: 14.5px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.stage-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+}
+
+.scene-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.scene-tab {
+  padding: 7px 13px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+  background: var(--tau-bg-surface);
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+  transition:
+    background 160ms,
+    color 160ms,
+    box-shadow 160ms;
+}
+
+.scene-tab:hover {
+  background: var(--tau-bg-surface-hover);
+}
+
+.scene-tab.active {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-weight: 700;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tau-accent) 30%, transparent);
+}
+
+.stage-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.seg-group {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--tau-bg-surface);
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+}
+
+.seg-btn {
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+}
+
+.seg-btn.active {
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+}
+
+.icon-toggle {
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+  background: var(--tau-bg-surface);
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+}
+
+.stage-main {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 26px 24px 48px;
+  display: grid;
+  grid-template-columns: 416px minmax(300px, 1fr);
+  gap: 32px;
+  align-items: start;
+}
+
+@media (max-width: 920px) {
+  .stage-main {
+    grid-template-columns: 1fr;
+    justify-items: center;
+  }
+  .spec-col {
+    width: 100%;
+    max-width: 560px;
+  }
+}
+
+.phone-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.flow-steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--tau-bg-surface);
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+}
+
+.flow-step {
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+}
+
+.flow-step.active {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-weight: 700;
+}
+
+.phone-frame {
+  width: 392px;
+  height: 804px;
+  border-radius: 52px;
+  padding: 12px;
+  background: var(--tau-phone-bezel);
+  box-shadow: var(--tau-shadow-float);
+  display: flex;
+  flex-direction: column;
+}
+
+.phone-statusbar {
+  height: 36px;
+  padding: 0 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+  background: var(--tau-bg-page);
+  border-radius: 40px 40px 0 0;
+  position: relative;
+}
+
+.sb-island {
+  width: 92px;
+  height: 24px;
+  border-radius: 999px;
+  background: #1a1612;
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.phone-screen {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  border-radius: 0 0 40px 40px;
+  background: var(--tau-bg-page);
+  display: flex;
+  flex-direction: column;
+}
+
+/* 右侧设计说明面板 */
+.spec-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.spec-card {
+  background: var(--tau-bg-surface);
+  border-radius: 20px;
+  padding: 18px 20px;
+  box-shadow:
+    var(--tau-shadow-card),
+    inset 0 0 0 1px var(--tau-line-1);
+}
+
+.spec-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+
+.spec-card h2 {
+  margin: 10px 0 6px;
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -0.015em;
+}
+
+.spec-card p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--tau-ink-2);
+}
+
+.spec-list {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.spec-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--tau-ink-2);
+}
+
+.spec-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  margin-top: 7px;
+  flex-shrink: 0;
+  background: var(--tau-accent);
+}
+
+.spec-compare {
+  margin-top: 10px;
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+}
+
+.spec-compare-row {
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.spec-compare-row + .spec-compare-row {
+  border-top: 1px solid var(--tau-line-1);
+}
+
+.spec-compare-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+
+.spec-compare-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--tau-ink-2);
+}
+
+.spec-quick-actions {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.spec-btn {
+  padding: 7px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+}
+
+.spec-btn.active {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tau-accent) 32%, transparent);
+}

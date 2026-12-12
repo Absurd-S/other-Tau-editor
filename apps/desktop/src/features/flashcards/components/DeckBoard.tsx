@@ -358,7 +358,7 @@ export function DeckBoard({
             {(card.tags.length > 0 || lapses >= 2 || cardDeck) && (
               <div className="text-ink-3 mt-0.5 flex items-center gap-1.5 truncate text-[11px]">
                 {cardDeck && (
-                  <span className="bg-page text-ink-2 shrink-0 rounded-[4px] px-1 py-px text-[10.5px]">
+                  <span className="border-line-1 bg-surface text-ink-2 shrink-0 rounded-[4px] border px-1 py-px text-[10.5px]">
                     {cardDeck.name}
                   </span>
                 )}
@@ -432,7 +432,7 @@ export function DeckBoard({
         <button
           type="button"
           onClick={onOpenSchedule}
-          className="border-line-1 bg-page text-ink-2 hover:text-ink-1 hover:border-accent/50 ease-tau-out inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] tabular-nums transition-colors"
+          className="border-line-1 bg-surface text-ink-2 hover:bg-hover hover:text-ink-1 ease-tau-out inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] tabular-nums transition-colors outline-none focus-visible:shadow-[var(--tau-focus-ring)]"
         >
           <SlidersHorizontal size={12} strokeWidth={1.75} />
           <span>
@@ -503,7 +503,7 @@ export function DeckBoard({
 
       {/* 今日搁置提示条 */}
       {buriedCount > 0 && (
-        <div className="border-line-1 bg-page my-1.5 flex items-center justify-between gap-3 rounded-[10px] border px-3 py-1.5 text-[12px]">
+        <div className="border-line-1 bg-surface my-1.5 flex items-center justify-between gap-3 rounded-[10px] border px-3 py-1.5 text-[12px]">
           <span className="text-ink-2 flex items-center gap-1.5">
             <EyeOff size={13} className="text-ink-3 shrink-0" />
             {flashcardsCount("bury.banner", buriedCount)}
@@ -709,7 +709,7 @@ export function DeckBoard({
 
       {/* 原位展开的批量操作条（不压住卡片行） */}
       {batchMode && (
-        <div className="bg-page border-line-1 my-1.5 flex flex-wrap items-center gap-2 rounded-[11px] border px-3 py-2">
+        <div className="bg-surface border-line-1 shadow-card my-1.5 flex flex-wrap items-center gap-2 rounded-[11px] border px-3 py-2">
           <span className="text-ink-1 text-[12.5px] font-semibold tabular-nums">
             {flashcardsCount("batch.selected", selectedCards.length)}
           </span>

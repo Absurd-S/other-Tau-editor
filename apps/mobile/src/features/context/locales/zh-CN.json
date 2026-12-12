@@ -4,6 +4,13 @@
   "inline": "内联",
   "deleted": "已删除",
   "untitled": "未命名条目",
+  "readonly.desktop": "桌面端查看",
+  "readonly.source": "仅来源记录",
+  "preview.openLink": "打开原文",
+  "preview.toggle": "展开或收起来源摘录",
+  "preview.expand": "查看摘录",
+  "preview.collapse": "收起",
+  "preview.desktopLocate": "需桌面端定位原文",
   "empty": "暂无关联",
   "section.sources": "来源",
   "section.links": "连接",
@@ -27,6 +34,7 @@
   "kind.vl-project": "Notebook",
   "kind.video-note-item": "视频笔记",
   "kind.todo": "待办",
+  "kind.calendar-event": "日程",
   "kind.notebook": "Notebook",
   "kind.audio-note-item": "音频笔记"
 }

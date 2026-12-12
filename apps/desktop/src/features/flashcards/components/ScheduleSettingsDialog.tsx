@@ -17,7 +17,18 @@ import {
   type FlashcardScheduleConfig,
 } from "@tau/shared/flashcard-schedule";
 import type { FlashcardDeck } from "@/types";
-import { Button, Dialog, DialogBody, Input, Segmented, Switch, cn, toast } from "@tau/ui";
+import {
+  Button,
+  Dialog,
+  DialogBody,
+  Input,
+  Segmented,
+  Slider,
+  Switch,
+  cn,
+  toast,
+  type SliderMark,
+} from "@tau/ui";
 import { SlidersHorizontal } from "lucide-react";
 import { flattenDeckTree } from "../deckTree";
 import { flashcardsDisplayContext, flashcardsTranslator, useFlashcardsI18n } from "../i18n";
@@ -28,6 +39,12 @@ import { DeckMark } from "./FlashcardBits";
 
 const CUTOFF_OPTIONS = [0, 3, 4, 5, 6] as const;
 const TTS_RATE_OPTIONS = [0.8, 1, 1.25, 1.5] as const;
+const RETENTION_MARKS: readonly SliderMark[] = [
+  { value: 0.75, label: "75%" },
+  { value: 0.85, label: "85%" },
+  { value: 0.9, label: "90%", highlight: true },
+  { value: 0.97, label: "97%" },
+];
 
 export function ScheduleSettingsDialog({
   open,
@@ -192,15 +209,16 @@ export function ScheduleSettingsDialog({
         <div className="flex flex-col gap-5">
           {/* 作用域：全局默认 / 指定卡组 */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto p-0.5">
               <button
                 type="button"
+                aria-pressed={scope === null}
                 onClick={() => loadScope(null)}
                 className={cn(
-                  "ease-tau-out inline-flex h-7 shrink-0 items-center rounded-[8px] px-2.5 text-[12px] font-medium transition-colors",
+                  "ease-tau-out inline-flex h-7 shrink-0 cursor-pointer items-center rounded-[8px] border px-2.5 text-[12px] font-medium outline-none transition-colors focus-visible:shadow-[var(--tau-focus-ring)]",
                   scope === null
-                    ? "bg-selected text-accent-text"
-                    : "bg-page text-ink-2 hover:bg-hover hover:text-ink-1"
+                    ? "border-accent bg-accent-soft text-accent-text"
+                    : "border-line-1 bg-surface text-ink-2 hover:bg-hover hover:text-ink-1"
                 )}
               >
                 {flashcardsTranslator.t("ui.globalDefault")}
@@ -209,12 +227,13 @@ export function ScheduleSettingsDialog({
                 <button
                   key={deck.id}
                   type="button"
+                  aria-pressed={scope === deck.id}
                   onClick={() => loadScope(deck.id)}
                   className={cn(
-                    "ease-tau-out inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] px-2.5 text-[12px] font-medium transition-colors",
+                    "ease-tau-out inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 text-[12px] font-medium outline-none transition-colors focus-visible:shadow-[var(--tau-focus-ring)]",
                     scope === deck.id
-                      ? "bg-selected text-accent-text"
-                      : "bg-page text-ink-2 hover:bg-hover hover:text-ink-1"
+                      ? "border-accent bg-accent-soft text-accent-text"
+                      : "border-line-1 bg-surface text-ink-2 hover:bg-hover hover:text-ink-1"
                   )}
                 >
                   <DeckMark deck={deck} size="xs" />
@@ -279,7 +298,7 @@ export function ScheduleSettingsDialog({
                   />
                 </label>
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="flex flex-col gap-1.5">
                   <span className="text-ink-2 text-[12px]">
                     {flashcardsTranslator.t("ui.queueOrder")}
@@ -387,21 +406,22 @@ export function ScheduleSettingsDialog({
                     {preview.workloadText}
                   </span>
                 </div>
-                <input
-                  type="range"
+                <Slider
                   min={0.75}
                   max={0.97}
                   step={0.01}
                   value={effective.desiredRetention}
-                  onChange={e =>
+                  marks={RETENTION_MARKS}
+                  aria-label={flashcardsTranslator.t("ui.desiredRetention")}
+                  aria-valuetext={`${Math.round(effective.desiredRetention * 100)}%`}
+                  onValueChange={val =>
                     setDraft(d => ({
                       ...d,
-                      desiredRetention: Number(e.target.value),
+                      desiredRetention: Math.round(val * 100) / 100,
                     }))
                   }
-                  className="h-1.5 w-full cursor-pointer accent-[var(--tau-accent)]"
                 />
-                <div className="bg-page text-ink-2 rounded-[10px] px-3 py-2 text-[12px] tabular-nums">
+                <div className="border-line-1 bg-surface text-ink-2 rounded-[10px] border px-3 py-2 text-[12px] tabular-nums">
                   {flashcardsTranslator.t("schedule.preview", {
                     newGood: preview.newGood,
                     revGood: preview.revGood,
@@ -446,8 +466,8 @@ export function ScheduleSettingsDialog({
               <h4 className="text-ink-1 text-[13px] font-semibold">
                 {flashcardsTranslator.t("ui.leechSection")}
               </h4>
-              <div className="grid grid-cols-2 items-start gap-3">
-                <label className="flex flex-col gap-1.5">
+              <div className="flex flex-wrap items-start gap-3">
+                <label className="flex min-w-[200px] flex-1 flex-col gap-1.5">
                   <span className="text-ink-2 text-[12px]">
                     {flashcardsTranslator.t("ui.leechThreshold")}
                   </span>

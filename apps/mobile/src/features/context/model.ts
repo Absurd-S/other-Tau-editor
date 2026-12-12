@@ -5,6 +5,7 @@ import type { LucideIcon } from "lucide-react";
 import {
   Clapperboard,
   AudioLines,
+  CalendarDays,
   FileText,
   FlaskConical,
   FolderKanban,
@@ -42,6 +43,7 @@ export const LINEAGE_KIND_META: Record<string, { label: string; icon: LucideIcon
 
 export const USAGE_KIND_META: Record<string, { label: string; icon: LucideIcon }> = {
   todo: { label: "待办", icon: ListTodo },
+  "calendar-event": { label: "日程", icon: CalendarDays },
   notebook: { label: "Notebook", icon: FlaskConical },
 };
 

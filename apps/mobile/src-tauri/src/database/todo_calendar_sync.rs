@@ -296,6 +296,16 @@ fn collect_metadata_occurrences(
             .signed_duration_since(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
             .num_days())
     };
+    let scheduled_day = |value: &str| -> Result<i64, String> {
+        if value.len() == 10 {
+            return date_index(value);
+        }
+        Ok(zone.day(
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map_err(|e| e.to_string())?
+                .timestamp_millis(),
+        ))
+    };
     let mut result = std::collections::BTreeMap::new();
     for (index, segment) in segments.iter().enumerate() {
         let rule = &segment["rule"];
@@ -329,17 +339,23 @@ fn collect_metadata_occurrences(
             max_occurrences: rule["maxOccurrences"].as_i64(),
             exclude_holidays: rule["excludeHolidays"].as_bool().unwrap_or(false),
         };
-        let mut candidates: std::collections::BTreeSet<i64> =
-            generate_occurrences_in_window(&recurrence, start, end, zone, holidays)
-                .into_iter()
-                .collect();
+        // 改期可从窗口外移入，覆盖记录本身不能凭空生成一个原始实例。
+        let (mut first, mut last) = (start, end);
         if let Some(states) = metadata["occurrenceState"].as_object() {
-            for key in states.keys() {
-                if let Some(day) = key.strip_prefix(&format!("{series}/")) {
-                    candidates.insert(date_index(day)?);
+            let prefix = format!("{series}/");
+            for (key, state) in states {
+                if let (Some(date), Some(actual)) =
+                    (key.strip_prefix(&prefix), state["scheduledAt"].as_str())
+                {
+                    if (start..=end).contains(&scheduled_day(actual)?) {
+                        let original = date_index(date)?;
+                        first = first.min(original);
+                        last = last.max(original);
+                    }
                 }
             }
         }
+        let candidates = generate_occurrences_in_window(&recurrence, first, last, zone, holidays);
         for original in candidates {
             if original < effective || next.is_some_and(|until| original >= until) {
                 continue;
@@ -350,19 +366,11 @@ fn collect_metadata_occurrences(
             if !include_skipped && state["skipped"].as_bool().unwrap_or(false) {
                 continue;
             }
-            let actual = if let Some(value) = state["scheduledAt"].as_str() {
-                if value.len() == 10 {
-                    date_index(value)?
-                } else {
-                    zone.day(
-                        chrono::DateTime::parse_from_rfc3339(value)
-                            .map_err(|e| e.to_string())?
-                            .timestamp_millis(),
-                    )
-                }
-            } else {
-                original
-            };
+            let actual = state["scheduledAt"]
+                .as_str()
+                .map(scheduled_day)
+                .transpose()?
+                .unwrap_or(original);
             if actual >= start && actual <= end {
                 result.insert(original, actual);
             }

@@ -12,6 +12,7 @@ use tauri::AppHandle;
 use crate::models::{
     ActiveDatabaseResponse, CardDetailResponse, CardListItem, CardsOverviewResponse,
     ContentDetailResponse, DatabaseItem, DatabaseListResponse, DatabaseSchemaStatusResponse,
+    TagListResponse,
 };
 use crate::setting::{
     database_name_key, ensure_database_entry, get_active_database_name, get_database_items,
@@ -19,7 +20,9 @@ use crate::setting::{
 };
 
 mod article;
+mod assistant_mutations;
 mod assistant_tasks;
+pub use assistant_mutations::*;
 mod calendar;
 mod calendar_holidays;
 mod calendar_time;
@@ -28,6 +31,7 @@ pub(crate) mod capture_registration;
 mod collaboration;
 mod common;
 mod content_contracts;
+pub(crate) use content_contracts::{ensure_source, entity_reference};
 mod content_intent_history;
 mod content_intents;
 mod content_preparation;
@@ -107,6 +111,7 @@ pub use plugin_kv::*;
 pub(crate) mod capture_exchange;
 mod project;
 mod query;
+mod random_walk;
 mod reconcile;
 mod reminders;
 #[allow(dead_code)]
@@ -137,8 +142,10 @@ pub use home_stats::*;
 pub use index_db::reset_index_database;
 pub use pomodoro::*;
 pub use project::*;
+pub use random_walk::*;
 pub use reminders::*;
 pub use schema::ensure_database_file;
+pub(crate) use schema::{database_generation as connection_generation, ActiveConnection};
 pub(crate) use schema::{install_download, open_active_database};
 pub use sql_query::*;
 pub use todo::*;
@@ -150,6 +157,7 @@ pub struct CreateQuickCardPayload {
     pub contracts: Option<Value>,
     pub content: Value,
     pub count: i64,
+    pub tags: Option<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -167,8 +175,7 @@ pub(crate) fn resource_plugin_read(
     plugin_data::read_content(conn, reference, plugin)
 }
 pub(crate) fn ensure_resource_source(conn: &mut rusqlite::Connection) -> Result<(), String> {
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+    let tx = capture::transaction_with_behavior(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     if tx
         .query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
@@ -582,9 +589,40 @@ pub fn get_cards_overview(
     page: u32,
     page_size: u32,
     query: Option<String>,
+    tag: Option<String>,
+    untagged: Option<bool>,
+    sort: Option<String>,
 ) -> Result<CardsOverviewResponse, String> {
     let conn = schema::open_active_database(&app)?;
-    query::query_cards_overview(&conn, page, page_size, query.as_deref())
+    query::query_cards_overview(
+        &conn,
+        page,
+        page_size,
+        query.as_deref(),
+        tag.as_deref(),
+        untagged,
+        sort.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub async fn get_batch_items(
+    app: AppHandle,
+    payload: query::BatchItemsPayload,
+    context: common::DatabaseCommandContext,
+) -> Result<Vec<query::BatchItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = common::open_scoped_database(&app, Some(&context))?;
+        query::query_batch_items(&conn, &payload)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn get_card_tags(app: AppHandle) -> Result<TagListResponse, String> {
+    let conn = schema::open_active_database(&app)?;
+    query::query_card_tags(&conn)
 }
 
 #[tauri::command]
@@ -599,7 +637,7 @@ pub fn search_all_content(
     let conn = schema::open_active_database(&app)?;
     let page = page.unwrap_or(1);
     let page_size = page_size.unwrap_or(20);
-    let (search_mode, total, items) = search::query_unified_search(
+    let (search_mode, total, items, type_counts) = search::query_unified_search(
         &conn,
         &query,
         types.as_deref(),
@@ -614,12 +652,17 @@ pub fn search_all_content(
         query: query.trim().to_string(),
         search_mode,
         items,
+        type_counts,
     })
 }
 
 #[tauri::command]
-pub fn get_card_detail(app: AppHandle, id: i64) -> Result<CardDetailResponse, String> {
-    let conn = schema::open_active_database(&app)?;
+pub fn get_card_detail(
+    app: AppHandle,
+    id: i64,
+    context: Option<common::DatabaseCommandContext>,
+) -> Result<CardDetailResponse, String> {
+    let conn = common::open_scoped_database(&app, context.as_ref())?;
     query::query_card_detail(&conn, id)
 }
 
@@ -627,8 +670,9 @@ pub fn get_card_detail(app: AppHandle, id: i64) -> Result<CardDetailResponse, St
 pub fn get_content_detail(
     app: AppHandle,
     content_id: i64,
+    context: Option<common::DatabaseCommandContext>,
 ) -> Result<ContentDetailResponse, String> {
-    let conn = schema::open_active_database(&app)?;
+    let conn = common::open_scoped_database(&app, context.as_ref())?;
     query::query_content_detail(&conn, content_id)
 }
 
@@ -695,12 +739,13 @@ pub(crate) fn create_quick_card_in(
         None,
     )?;
 
+    let serialized_tags = normalize_card_tags(payload.tags.unwrap_or_default())?;
     tx.execute(
         "
         INSERT INTO cards (create_time, update_time, tags, content_id, is_top)
         VALUES (?1, ?2, ?3, ?4, 0)
         ",
-        params![now, now, "[]", content_id],
+        params![now, now, serialized_tags, content_id],
     )
     .map_err(|e| format!("CARD_CREATE_FAILED: Failed to insert card: {e}"))?;
     let card_id = tx.last_insert_rowid();
@@ -921,8 +966,6 @@ pub(crate) fn update_content_snapshot(
     database_name: &str,
 ) -> Result<(), String> {
     schema::database_generation(conn)?;
-    // 绑定协作的内容只允许经协作投影管线写入，避免与云端投影互相覆盖
-    collaboration::assert_content_local(conn, payload.content_id)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -938,6 +981,7 @@ pub(crate) fn update_content_snapshot(
     {
         return Err("DATABASE_REPLACED: 正文写入上下文已失效".into());
     }
+    collaboration::assert_content_local(&tx, payload.content_id)?;
     let state_context = content_state::ContentStateContext {
         generation: payload.expected_generation.as_deref(),
         content_id: payload.content_id,
@@ -1011,9 +1055,10 @@ fn normalize_card_tags(tags: Vec<String>) -> Result<String, String> {
 pub fn update_card_tags(
     app: AppHandle,
     payload: UpdateCardTagsPayload,
+    context: Option<common::DatabaseCommandContext>,
 ) -> Result<CardDetailResponse, String> {
     let serialized_tags = normalize_card_tags(payload.tags)?;
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = common::open_scoped_database(&app, context.as_ref())?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -1056,6 +1101,50 @@ pub fn update_card_tags(
     query::query_card_detail(&conn, payload.id)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCardTopPayload {
+    pub id: i64,
+    pub is_top: bool,
+}
+
+#[tauri::command]
+pub fn update_card_top(
+    app: AppHandle,
+    payload: UpdateCardTopPayload,
+    context: Option<common::DatabaseCommandContext>,
+) -> Result<CardDetailResponse, String> {
+    let mut conn = common::open_scoped_database(&app, context.as_ref())?;
+    let now = common::now_millis();
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("CARD_UPDATE_FAILED: Failed to begin transaction: {e}"))?;
+
+    let changed = tx
+        .execute(
+            "UPDATE cards SET is_top = ?1 WHERE id = ?2",
+            params![if payload.is_top { 1 } else { 0 }, payload.id],
+        )
+        .map_err(|e| format!("CARD_UPDATE_FAILED: Failed to update card top: {e}"))?;
+    if changed == 0 {
+        return Err("CARD_NOT_FOUND: card does not exist".to_string());
+    }
+
+    tx.execute(
+        "
+        INSERT INTO operation (operation_time, operation_id, operation_content_type, operation_action)
+        VALUES (?1, ?2, 'card', 'update')
+        ",
+        params![now, payload.id],
+    )
+    .map_err(|e| format!("CARD_UPDATE_FAILED: Failed to write card operation: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("CARD_UPDATE_FAILED: Failed to commit transaction: {e}"))?;
+
+    query::query_card_detail(&conn, payload.id)
+}
+
 /// update_card_links 的核心差量：期望连接（目标卡 → 各自正文）与当前「有卡片投影」的邻居做差，
 /// 只增删涉及的边（无向边规范化单行）。抽出命令壳以便单测直接对内存库执行。
 fn apply_card_links(
@@ -1064,8 +1153,7 @@ fn apply_card_links(
     new_links: &[i64],
     now: i64,
 ) -> Result<(), String> {
-    let tx = conn
-        .transaction()
+    let tx = capture::transaction(conn)
         .map_err(|e| format!("CARD_UPDATE_FAILED: Failed to begin transaction: {e}"))?;
 
     let self_content: Option<i64> = tx
@@ -1183,6 +1271,108 @@ pub fn update_card_links(
     query::query_card_detail(&conn, self_id)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentLinkPayload {
+    pub from_content_id: i64,
+    pub to_content_id: i64,
+}
+
+fn content_exists(conn: &rusqlite::Connection, content_id: i64) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM contents WHERE id = ?1)",
+        params![content_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("CONTENT_LINK_FAILED: Failed to query content: {e}"))
+}
+
+fn add_content_link_in_conn(
+    conn: &rusqlite::Connection,
+    from_content_id: i64,
+    to_content_id: i64,
+    now: i64,
+) -> Result<bool, String> {
+    if from_content_id <= 0 || to_content_id <= 0 || from_content_id == to_content_id {
+        return Ok(false);
+    }
+    let tx = capture::transaction(conn).map_err(|e| e.to_string())?;
+    if !content_exists(&tx, from_content_id)? || !content_exists(&tx, to_content_id)? {
+        return Ok(false);
+    }
+    let (low, high) = if from_content_id < to_content_id {
+        (from_content_id, to_content_id)
+    } else {
+        (to_content_id, from_content_id)
+    };
+    let changed = tx
+        .execute(
+            "INSERT OR IGNORE INTO content_links (content_id, target_content_id, create_time) VALUES (?1, ?2, ?3)",
+            params![low, high, now],
+        )
+        .map_err(|e| format!("CONTENT_LINK_FAILED: Failed to insert link: {e}"))?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+fn remove_content_link_in_conn(
+    conn: &rusqlite::Connection,
+    from_content_id: i64,
+    to_content_id: i64,
+) -> Result<bool, String> {
+    if from_content_id <= 0 || to_content_id <= 0 || from_content_id == to_content_id {
+        return Ok(false);
+    }
+    let (low, high) = if from_content_id < to_content_id {
+        (from_content_id, to_content_id)
+    } else {
+        (to_content_id, from_content_id)
+    };
+    let tx = capture::transaction(conn).map_err(|e| e.to_string())?;
+    let changed = tx
+        .execute(
+            "DELETE FROM content_links WHERE content_id = ?1 AND target_content_id = ?2",
+            params![low, high],
+        )
+        .map_err(|e| format!("CONTENT_LINK_FAILED: Failed to delete link: {e}"))?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+#[tauri::command]
+pub fn add_content_link(
+    app: AppHandle,
+    payload: ContentLinkPayload,
+    context: common::DatabaseCommandContext,
+) -> Result<bool, String> {
+    let conn = common::open_scoped_database(&app, Some(&context))?;
+    let changed = add_content_link_in_conn(
+        &conn,
+        payload.from_content_id,
+        payload.to_content_id,
+        common::now_millis(),
+    )?;
+    if changed {
+        common::trigger_reconcile(&app);
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub fn remove_content_link(
+    app: AppHandle,
+    payload: ContentLinkPayload,
+    context: common::DatabaseCommandContext,
+) -> Result<bool, String> {
+    let conn = common::open_scoped_database(&app, Some(&context))?;
+    let changed =
+        remove_content_link_in_conn(&conn, payload.from_content_id, payload.to_content_id)?;
+    if changed {
+        common::trigger_reconcile(&app);
+    }
+    Ok(changed)
+}
+
 #[tauri::command]
 pub fn get_cards_by_ids(
     app: AppHandle,
@@ -1193,8 +1383,12 @@ pub fn get_cards_by_ids(
 }
 
 #[tauri::command]
-pub fn delete_card(app: AppHandle, id: i64) -> Result<i64, String> {
-    let mut conn = schema::open_active_database(&app)?;
+pub fn delete_card(
+    app: AppHandle,
+    id: i64,
+    context: Option<common::DatabaseCommandContext>,
+) -> Result<i64, String> {
+    let mut conn = common::open_scoped_database(&app, context.as_ref())?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -1318,8 +1512,10 @@ mod content_link_tests {
         )
         .unwrap();
 
+        capture::enable_for_test(&mut conn, &["content_links"]);
         // 移动端整表保存只选了 B：文章侧的边不能被误删
         apply_card_links(&mut conn, card_a, &[card_b], 2).unwrap();
+        assert_eq!(capture::pending_for_test(&conn), 1);
         assert!(has_edge(&conn, a, b));
         assert!(
             has_edge(&conn, a, c),
@@ -1393,5 +1589,31 @@ mod content_link_tests {
             1
         );
         assert!(common::release_content_reference(&conn, victim).is_err());
+    }
+
+    #[test]
+    fn content_link_add_and_remove_normalize_undirected_edges() {
+        let mut conn = setup();
+        let a = insert_content(&conn, "节点A");
+        let b = insert_content(&conn, "节点B");
+
+        capture::enable_for_test(&mut conn, &["content_links"]);
+
+        // 自连与缺失节点返回 false，不写入
+        assert!(!add_content_link_in_conn(&conn, a, a, 10).unwrap());
+        assert!(!add_content_link_in_conn(&conn, a, 9999, 10).unwrap());
+        assert_eq!(edge_count(&conn), 0);
+
+        // 逆序传入也能规范化为无向边，重复添加幂等
+        assert!(add_content_link_in_conn(&conn, b, a, 11).unwrap());
+        assert!(has_edge(&conn, a, b));
+        assert!(!add_content_link_in_conn(&conn, a, b, 12).unwrap());
+        assert_eq!(edge_count(&conn), 1);
+
+        // 任意方向移除并幂等
+        assert!(remove_content_link_in_conn(&conn, a, b).unwrap());
+        assert!(!has_edge(&conn, a, b));
+        assert!(!remove_content_link_in_conn(&conn, b, a).unwrap());
+        assert_eq!(capture::pending_for_test(&conn), 2);
     }
 }

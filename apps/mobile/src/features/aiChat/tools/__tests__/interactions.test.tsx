@@ -14,12 +14,16 @@ const reads = vi.hoisted(() => ({
   groups: vi.fn(async () => [{ id: 19, title: "待办清单", isArchived: false, isSystem: false }]),
   item: vi.fn(),
   siblings: vi.fn(async () => []),
+  presets: vi.fn(),
+  activePomodoro: vi.fn(),
 }));
 vi.mock("../../../../services/tauri", async original => ({
   ...(await original<object>()),
   todoListGroups: reads.groups,
   todoGetItemById: reads.item,
   todoListItems: reads.siblings,
+  pomodoroListPresets: reads.presets,
+  pomodoroGetActiveSession: reads.activePomodoro,
 }));
 
 const approval = {
@@ -95,6 +99,47 @@ const click = async (element: HTMLElement | undefined | null) => {
   if (!element) throw new Error("missing action");
   await act(async () => element.click());
 };
+
+it.each(["active", "failed"])("番茄预览 %s 时阻止单次和会话级批准，但仍可拒绝", async state => {
+  reads.presets.mockResolvedValue([{ id: 3, name: "Focus", mode: "countdown", durationMin: 25 }]);
+  if (state === "active")
+    reads.activePomodoro.mockResolvedValue({
+      id: 8,
+      presetId: 3,
+      status: "paused",
+      pauses: [],
+      pauseTotalMs: 0,
+      startTime: Date.now(),
+    });
+  else reads.activePomodoro.mockRejectedValue(new Error("DB_OPEN_FAILED"));
+  const pending = {
+    ...approval,
+    toolName: "pomodoro_control",
+    input: JSON.stringify({ action: "start", presetId: 3 }),
+  };
+  configureToolInteractions({ ...transport, approvalOf: () => pending });
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <ApprovalCard execution={execution("pomodoro_control")} />
+      </QueryClientProvider>
+    )
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  const allow = button(toolT("approval.allow"));
+  const session = [...host.querySelectorAll("button")].find(item =>
+    item.textContent?.includes(toolT("approval.session"))
+  );
+  expect(allow?.disabled).toBe(true);
+  expect(session?.disabled).toBe(true);
+  await click(allow);
+  await click(session);
+  expect(decide).not.toHaveBeenCalled();
+  await click(button(toolT("approval.deny")));
+  expect(decide).toHaveBeenCalledWith(expect.anything(), pending, "deny");
+});
 
 it("清空标签的审批仍包含新旧值，不能把清空动作隐藏", async () => {
   const tag = "urgent-314";

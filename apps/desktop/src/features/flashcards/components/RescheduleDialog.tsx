@@ -86,7 +86,7 @@ export function RescheduleDialog({
       <DialogBody>
         <div className="flex flex-col gap-4">
           {cardIds && cardIds.length > 1 && (
-            <div className="bg-page text-ink-2 rounded-[9px] px-3 py-2 text-[12px] font-medium tabular-nums">
+            <div className="border-line-1 bg-surface text-ink-2 rounded-[9px] border px-3 py-2 text-[12px] font-medium tabular-nums">
               {flashcardsCount("reschedule.selectedCount", cardIds.length)}
             </div>
           )}
@@ -100,12 +100,13 @@ export function RescheduleDialog({
                 <button
                   key={preset}
                   type="button"
+                  aria-pressed={days === preset}
                   onClick={() => setDays(preset)}
                   className={cn(
-                    "ease-tau-out rounded-[8px] border px-2.5 py-1 text-[12px] font-medium tabular-nums transition-colors",
+                    "ease-tau-out cursor-pointer rounded-[8px] border px-2.5 py-1 text-[12px] font-medium tabular-nums outline-none transition-colors focus-visible:shadow-[var(--tau-focus-ring)]",
                     days === preset
-                      ? "border-accent bg-selected text-accent-text"
-                      : "border-line-1 bg-page text-ink-2 hover:bg-hover hover:text-ink-1"
+                      ? "border-accent bg-accent-soft text-accent-text"
+                      : "border-line-1 bg-surface text-ink-2 hover:bg-hover hover:text-ink-1"
                   )}
                 >
                   {preset === 0

@@ -1,5 +1,7 @@
-// 工具交互宿主：确认卡与提问卡（tools/）经 @tau/chat-ui 的交互宿主从对话状态里读等待项，按 toolCallId 对应到工具行。
+// 工具交互宿主：确认卡与提问卡（tools/）经 @tau/chat-ui 的交互宿主从对话状态里读等待项，按单次执行身份对应到工具行。
 
+import type { ToolCallExecutionState } from "@tau/shared/chat-renderers";
+import { activeDatabase } from "../../services/database-runtime";
 import { mobileI18n } from "../../services/i18n";
 import { askMessages } from "./askMessages";
 import {
@@ -11,9 +13,11 @@ import {
 import type { AiApproval, AiQuestion } from "../../services/ai";
 import {
   answerQuestion,
+  requestApprovalRevision,
   resolveApproval,
   useChatStore,
 } from "../../services/aiChat/chatController";
+import { isWriteTool } from "./tools/presenters";
 
 const interactionText = mobileI18n.get(askMessages).t;
 const riskLabel = (risk: string) =>
@@ -21,20 +25,17 @@ const riskLabel = (risk: string) =>
     ? interactionText(`risk.${risk}`)
     : risk;
 
-const WRITE_TOOLS = new Set([
-  "create_todo",
-  "update_todo",
-  "set_todo_completed",
-  "delete_todo",
-  "create_calendar_event",
-  "update_calendar_event",
-  "delete_calendar_event",
-]);
-
-function findBySession(toolCallId: string) {
+function findBySession(execution: ToolCallExecutionState) {
+  const executionId = execution.metadata?.interactionExecutionId;
+  if (typeof executionId !== "string" || !executionId) return null;
+  const matches = (item: AiApproval | AiQuestion) =>
+    item.executionId === executionId && item.toolCallId === execution.toolCallId;
   for (const chat of Object.values(useChatStore.getState().chats)) {
-    const approval = chat.approvals.find(item => item.toolCallId === toolCallId);
-    const question = chat.questions.find(item => item.toolCallId === toolCallId);
+    if (chat.databaseName !== activeDatabase()) continue;
+    const approval = chat.approvals.find(
+      item => matches(item) && item.toolName === execution.toolName
+    );
+    const question = chat.questions.find(matches);
     if (approval || question) return { chat, approval, question };
   }
   return null;
@@ -50,7 +51,7 @@ function approvalView(approval: AiApproval) {
     view = {
       requestId: approval.requestId,
       toolName: approval.toolName,
-      risk: WRITE_TOOLS.has(approval.toolName) ? "write" : "execute",
+      risk: isWriteTool(approval.toolName) ? "write" : "execute",
       input: JSON.stringify(approval.input ?? {}),
     };
     approvalViews.set(approval, view);
@@ -74,21 +75,22 @@ function createChatInteractionHost(): ToolInteractionHost {
         if (state.chats !== previous.chats) listener();
       }),
     approvalOf: execution => {
-      const approval = findBySession(execution.toolCallId)?.approval;
+      const approval = findBySession(execution)?.approval;
       return approval ? approvalView(approval) : undefined;
     },
     questionOf: execution => {
-      const question = findBySession(execution.toolCallId)?.question;
+      const question = findBySession(execution)?.question;
       return question ? questionView(question) : undefined;
     },
-    isReady: execution => !!findBySession(execution.toolCallId)?.chat.runId,
-    decideApproval: async (execution, _request, choice) => {
-      const found = findBySession(execution.toolCallId);
-      if (found?.approval) await resolveApproval(found.chat.sessionId, found.approval, choice);
+    isReady: execution => !!findBySession(execution)?.chat.runId,
+    decideApproval: async (execution, request, choice) => {
+      const found = findBySession(execution);
+      if (found?.approval?.requestId === request.requestId)
+        await resolveApproval(found.chat.sessionId, found.approval, choice);
     },
-    answerQuestion: async (execution, _request, answers) => {
-      const found = findBySession(execution.toolCallId);
-      if (found?.question)
+    answerQuestion: async (execution, request, answers) => {
+      const found = findBySession(execution);
+      if (found?.question?.requestId === request.requestId)
         await answerQuestion(found.chat.sessionId, found.question, {
           answers,
           submittedAt: Date.now(),
@@ -96,6 +98,17 @@ function createChatInteractionHost(): ToolInteractionHost {
     },
     riskLabel,
   };
+}
+
+export async function requestToolApprovalRevision(
+  execution: ToolCallExecutionState,
+  requestId: string,
+  feedback: string
+): Promise<boolean> {
+  const found = findBySession(execution);
+  if (found?.approval?.requestId !== requestId) return false;
+  await requestApprovalRevision(found.chat.sessionId, found.approval, feedback);
+  return true;
 }
 
 let configured = false;

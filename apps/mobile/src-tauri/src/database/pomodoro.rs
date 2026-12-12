@@ -26,8 +26,9 @@ pub use pomodoro_stats::*;
 pub use pomodoro_types::{
     ArchivePomodoroPresetPayload, CreatePomodoroPresetPayload, DeletePomodoroPresetPayload,
     DeletePomodoroSessionPayload, DeletePomodoroSessionsPayload, ListPomodoroSessionsPayload,
-    PomodoroDailySummary, PomodoroDailySummaryPayload, PomodoroPauseSpan, PomodoroPreset,
-    PomodoroRangePayload, PomodoroSession, PomodoroSummary, ReorderPomodoroPresetsPayload,
-    StartPomodoroSessionPayload, StopPomodoroSessionPayload, UpdatePomodoroPresetPayload,
+    PomodoroBindTarget, PomodoroDailySummary, PomodoroDailySummaryPayload, PomodoroPauseSpan,
+    PomodoroPreset, PomodoroRangePayload, PomodoroSession, PomodoroSummary,
+    PomodoroSummaryByTargetPayload, ReorderPomodoroPresetsPayload, StartPomodoroSessionPayload,
+    StopPomodoroSessionPayload, UpdatePomodoroBindingPayload, UpdatePomodoroPresetPayload,
     UpdatePomodoroSessionPayload,
 };

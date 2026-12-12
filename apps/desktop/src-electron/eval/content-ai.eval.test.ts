@@ -35,7 +35,7 @@ import { resolveUsageSlot } from "../main/modules/llm-usage-slot";
 import {
   buildSingleShotContext,
   createProviderRegistry,
-  resolveV2Providers,
+  resolveConfiguredProviders,
 } from "../main/modules/pi-ai-runtime-core";
 import ContentAiMetaTable from "../main/modules/tables/content-ai-meta";
 import { must } from "../main/test-support";
@@ -157,7 +157,7 @@ it.skipIf(!MAIN)(
     const activeSlot = must(slot, "slot");
     expect(slot, `设置里还没给「笔记元信息」（${CONTENT_AI_SLOT}）配模型`).not.toBeNull();
     const registry = createProviderRegistry();
-    await registry.syncProviders(resolveV2Providers(setting));
+    await registry.syncProviders(resolveConfiguredProviders(setting));
     const model = registry.resolveModel(activeSlot.providerId, activeSlot.modelId);
     expect(model, "模型未注册").toBeTruthy();
 

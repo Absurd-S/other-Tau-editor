@@ -10,11 +10,23 @@ const ARTICLES_STALE_MS = 10_000;
 
 const ARTICLES_PAGE_SIZE = 40;
 
-export function useArticlesQuery() {
+export type ArticleListFilter = {
+  tag?: string;
+  untagged?: boolean;
+};
+
+export function useArticlesQuery(filter?: ArticleListFilter) {
+  const tag = filter?.untagged ? undefined : filter?.tag?.trim() || undefined;
+  const untagged = Boolean(filter?.untagged);
   return useInfiniteQuery({
-    queryKey: ["articles", "list"],
+    queryKey: ["articles", "list", { tag: tag ?? "", untagged }] as const,
     queryFn: async ({ pageParam }) => {
-      const res = await tauri.articleList({ offset: pageParam, limit: ARTICLES_PAGE_SIZE });
+      const res = await tauri.articleList({
+        offset: pageParam,
+        limit: ARTICLES_PAGE_SIZE,
+        tag,
+        untagged: untagged || undefined,
+      });
       // 诊断卡顿：确认列表瘦身后的真实 IPC 负载（应只剩元数据 + 摘要，几十 KB 量级）
       logPerfSize(
         "articles",
@@ -28,6 +40,14 @@ export function useArticlesQuery() {
       const loaded = allPages.reduce((count, page) => count + page.items.length, 0);
       return loaded < lastPage.total ? loaded : undefined;
     },
+    staleTime: ARTICLES_STALE_MS,
+  });
+}
+
+export function useArticleTagsQuery() {
+  return useQuery({
+    queryKey: ["articles", "tags"] as const,
+    queryFn: () => tauri.articleListTags(),
     staleTime: ARTICLES_STALE_MS,
   });
 }

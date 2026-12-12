@@ -74,6 +74,26 @@ pub struct DiaryUpsertPayload {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DiaryAppendPayload {
+    pub resource_scope: Option<crate::library_resources::ResourceScope>,
+    pub date: String,
+    pub content: Value,
+    pub contracts: Option<Value>,
+    pub word_count: i64,
+    #[serde(default)]
+    pub tags: Vec<DiaryTagSettingPayload>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiaryAppendResponse {
+    pub entry: DiaryEntry,
+    pub segment_id: i64,
+    pub content_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiaryDeleteSegmentPayload {
     pub diary_id: i64,
     pub segment_id: i64,
@@ -316,7 +336,7 @@ fn list_entries(
             FROM diary_entries d
             LEFT JOIN content_snapshots c ON c.id = d.content_id
             WHERE d.type = ?1 AND (d.content_id IS NOT NULL OR EXISTS(SELECT 1 FROM diary_segments s WHERE s.diary_id=d.id))
-            ORDER BY d.date DESC
+            ORDER BY d.date DESC, d.id DESC
             LIMIT ?2 OFFSET ?3
             ",
         )
@@ -330,7 +350,7 @@ fn list_entries(
             FROM diary_entries d
             LEFT JOIN content_snapshots c ON c.id = d.content_id
             WHERE d.content_id IS NOT NULL OR EXISTS(SELECT 1 FROM diary_segments s WHERE s.diary_id=d.id)
-            ORDER BY d.date DESC
+            ORDER BY d.date DESC, d.id DESC
             LIMIT ?1 OFFSET ?2
             ",
         )
@@ -367,8 +387,9 @@ fn list_entries(
 pub fn diary_get_entry(
     app: AppHandle,
     payload: DiaryGetPayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<Option<DiaryEntry>, String> {
-    let conn = schema::open_active_database(&app)?;
+    let conn = super::common::open_scoped_database(&app, context.as_ref())?;
     let diary_type = normalize_diary_type(&payload.diary_type)?;
     let date = payload.date.trim().to_string();
     if !validate_diary_date(&diary_type, &date) {
@@ -406,6 +427,117 @@ pub fn diary_upsert_entry(
         payload.resource_scope.as_ref(),
     )?;
     upsert_entry(&mut conn, payload)
+}
+
+#[tauri::command]
+pub fn diary_append_segment(
+    app: AppHandle,
+    payload: DiaryAppendPayload,
+) -> Result<DiaryAppendResponse, String> {
+    let mut conn = schema::open_active_database(&app)?;
+    crate::library_resources::check_write_scope(
+        &conn,
+        conn.database_name(),
+        payload.resource_scope.as_ref(),
+    )?;
+    append_segment(&mut conn, payload)
+}
+
+fn append_segment(
+    conn: &mut rusqlite::Connection,
+    payload: DiaryAppendPayload,
+) -> Result<DiaryAppendResponse, String> {
+    let date = payload.date.trim();
+    if !validate_diary_date("daily", date)
+        || chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err()
+    {
+        return Err("DIARY_INVALID_DATE: invalid daily date".into());
+    }
+    if payload.word_count < 0 || payload.word_count > 9_007_199_254_740_991 {
+        return Err("DIARY_INVALID_WORD_COUNT: invalid word count".into());
+    }
+    let mut tags = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for tag in payload.tags {
+        let name = normalize_tag_name(&tag.name)?;
+        let color = normalize_tag_color(&tag.color)?;
+        if seen.insert(name.clone()) {
+            tags.push((name, color));
+        }
+    }
+    let serialized_tags =
+        normalize_diary_tags(tags.iter().map(|(name, _)| name.clone()).collect())?;
+    let now = now_millis();
+    let tx = super::capture::transaction(conn)
+        .map_err(|e| format_db_error("DIARY_UPSERT_FAILED", "begin append transaction", e))?;
+    let existing = tx
+        .query_row(
+            "SELECT id FROM diary_entries WHERE type='daily' AND date=?1 LIMIT 1",
+            [date],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|e| format_db_error("DIARY_UPSERT_FAILED", "read append entry", e))?;
+    let entry_id = if let Some(id) = existing {
+        tx.execute(
+            "UPDATE diary_entries SET update_time=?1 WHERE id=?2",
+            params![now, id],
+        )
+        .map_err(|e| format_db_error("DIARY_UPSERT_FAILED", "touch append entry", e))?;
+        id
+    } else {
+        tx.execute(
+            "INSERT INTO diary_entries(type,date,create_time,update_time) VALUES('daily',?1,?2,?2)",
+            params![date, now],
+        )
+        .map_err(|e| format_db_error("DIARY_UPSERT_FAILED", "create append entry", e))?;
+        tx.last_insert_rowid()
+    };
+    let (segment_id, content_id) = insert_segment(
+        &tx,
+        entry_id,
+        &payload.content,
+        payload.contracts.as_ref(),
+        payload.word_count,
+        &serialized_tags,
+        now,
+    )?;
+    for (name, color) in tags {
+        tx.execute(
+            "INSERT INTO diary_tag_settings(name,color,sort,create_time,update_time)
+             VALUES(?1,?2,COALESCE((SELECT MAX(sort) FROM diary_tag_settings),-1)+1,?3,?3)
+             ON CONFLICT(name) DO NOTHING",
+            params![name, color, now],
+        )
+        .map_err(|e| format_db_error("DIARY_TAG_SAVE_FAILED", "create append tag setting", e))?;
+    }
+    sync_word_count(&tx, entry_id)?;
+    let entry = query_entry_by_id(&tx, entry_id)?;
+    tx.commit()
+        .map_err(|e| format_db_error("DIARY_UPSERT_FAILED", "commit append transaction", e))?;
+    Ok(DiaryAppendResponse {
+        entry,
+        segment_id,
+        content_id,
+    })
+}
+
+fn insert_segment(
+    tx: &Transaction<'_>,
+    entry_id: i64,
+    content: &Value,
+    contracts: Option<&Value>,
+    word_count: i64,
+    tags: &str,
+    now: i64,
+) -> Result<(i64, i64), String> {
+    let content_id = super::common::insert_content_record(tx, content, contracts, word_count, now)?;
+    tx.execute(
+        "INSERT INTO diary_segments(diary_id,content_id,tags,create_time,update_time) VALUES(?1,?2,?3,?4,?4)",
+        params![entry_id, content_id, tags, now],
+    )
+    .map_err(|e| format_db_error("DIARY_UPSERT_FAILED", "insert diary segment", e))?;
+    Ok((tx.last_insert_rowid(), content_id))
 }
 
 pub(super) fn upsert_entry(
@@ -514,14 +646,15 @@ pub(super) fn upsert_entry(
     if target.is_some() {
         return Err("DIARY_CONTENT_WRITE_REQUIRED: 已有日记正文请通过正文保存入口修改".into());
     }
-    let content_id = super::common::insert_content_record(
+    insert_segment(
         &tx,
+        entry_id,
         &content,
         payload.contracts.as_ref(),
         word_count,
+        "[]",
         now,
     )?;
-    tx.execute("INSERT INTO diary_segments(diary_id,content_id,create_time,update_time) VALUES(?1,?2,?3,?3)", params![entry_id,content_id,now]).map_err(|e| e.to_string())?;
     sync_word_count(&tx, entry_id)?;
 
     tx.commit()
@@ -604,8 +737,9 @@ pub(super) fn touch_content_diaries(
 pub fn diary_delete_segment(
     app: AppHandle,
     payload: DiaryDeleteSegmentPayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<Option<DiaryEntry>, String> {
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     delete_segment(&mut conn, payload.diary_id, payload.segment_id)
 }
 
@@ -755,8 +889,11 @@ where
 }
 
 #[tauri::command]
-pub fn diary_get_tag_settings(app: AppHandle) -> Result<Vec<DiaryTagSetting>, String> {
-    let conn = schema::open_active_database(&app)?;
+pub fn diary_get_tag_settings(
+    app: AppHandle,
+    context: Option<super::common::DatabaseCommandContext>,
+) -> Result<Vec<DiaryTagSetting>, String> {
+    let conn = super::common::open_scoped_database(&app, context.as_ref())?;
     query_tag_settings(&conn)
 }
 
@@ -786,8 +923,9 @@ pub(super) fn upsert_tag_setting(
 pub fn diary_upsert_tag_setting(
     app: AppHandle,
     payload: DiaryTagSettingPayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<Vec<DiaryTagSetting>, String> {
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     upsert_tag_setting(&mut conn, &payload.name, &payload.color)
 }
 
@@ -868,8 +1006,9 @@ fn delete_tag_setting(
 pub fn diary_delete_tag_setting(
     app: AppHandle,
     payload: DiaryDeleteTagSettingPayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<Vec<DiaryTagSetting>, String> {
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     delete_tag_setting(&mut conn, &payload.name)
 }
 
@@ -918,8 +1057,9 @@ fn update_segment_tags(
 pub fn diary_update_tags(
     app: AppHandle,
     payload: DiaryUpdateTagsPayload,
+    context: Option<super::common::DatabaseCommandContext>,
 ) -> Result<DiaryEntry, String> {
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = super::common::open_scoped_database(&app, context.as_ref())?;
     update_segment_tags(&mut conn, payload.segment_id, payload.tags)
 }
 
@@ -953,6 +1093,139 @@ mod tests {
             segment_id,
             new_segment,
         }
+    }
+
+    fn moment_payload(text: &str, tags: &[&str]) -> DiaryAppendPayload {
+        let body = payload(text, None, true);
+        DiaryAppendPayload {
+            resource_scope: None,
+            date: body.date,
+            content: body.content,
+            contracts: body.contracts,
+            word_count: body.word_count,
+            tags: tags
+                .iter()
+                .map(|name| DiaryTagSettingPayload {
+                    name: (*name).into(),
+                    color: "#1890ff".into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn append_preserves_day_metadata_and_returns_the_inserted_segment_despite_clock_skew() {
+        let mut conn = database();
+        let mut old = payload("original", None, false);
+        old.weather = Some(json!({"type":"emoji","value":"sun"}));
+        old.mood = Some(json!({"type":"emoji","value":"happy"}));
+        let before = upsert_entry(&mut conn, old).unwrap();
+        let old_segment = before.segments[0].id;
+        conn.execute(
+            "UPDATE diary_segments SET create_time=?1 WHERE id=?2",
+            params![now_millis() + 86_400_000, old_segment],
+        )
+        .unwrap();
+        upsert_tag_setting(&mut conn, "existing", "#123456").unwrap();
+        super::super::capture::enable_for_test(&mut conn, &["diary_segments"]);
+        let saved = append_segment(
+            &mut conn,
+            moment_payload("new moment", &["existing", "new", "new"]),
+        )
+        .unwrap();
+        assert_eq!(super::super::capture::pending_for_test(&conn), 1);
+        assert_eq!(saved.entry.weather, before.weather);
+        assert_eq!(saved.entry.mood, before.mood);
+        assert_eq!(saved.entry.segments.last().unwrap().id, old_segment);
+        let created = saved
+            .entry
+            .segments
+            .iter()
+            .find(|segment| segment.id == saved.segment_id)
+            .unwrap();
+        assert_ne!(created.id, old_segment);
+        assert_eq!(created.content_id, saved.content_id);
+        assert_eq!(created.tags, vec!["existing", "new"]);
+        let untouched = saved
+            .entry
+            .segments
+            .iter()
+            .find(|segment| segment.id == old_segment)
+            .unwrap();
+        assert_eq!(untouched.content, before.segments[0].content);
+        assert_eq!(untouched.tags, before.segments[0].tags);
+        assert_eq!(
+            query_tag_settings(&conn)
+                .unwrap()
+                .iter()
+                .find(|tag| tag.name == "existing")
+                .unwrap()
+                .color,
+            "#123456"
+        );
+        let remaining = delete_segment(&mut conn, saved.entry.id, saved.segment_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(remaining.segments[0].id, old_segment);
+        assert_eq!(remaining.segments[0].content, before.segments[0].content);
+    }
+
+    #[test]
+    fn append_rolls_back_body_settings_and_metadata_when_tag_setting_write_fails() {
+        let mut conn = database();
+        let before = upsert_entry(&mut conn, payload("original", None, false)).unwrap();
+        let content_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM contents", [], |row| row.get(0))
+            .unwrap();
+        let settings_before = serde_json::to_value(query_tag_settings(&conn).unwrap()).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_moment_tag BEFORE INSERT ON diary_tag_settings WHEN NEW.name='reject' BEGIN SELECT RAISE(ABORT, 'tag write failed'); END;").unwrap();
+        let error = append_segment(
+            &mut conn,
+            moment_payload("must roll back", &["first", "reject"]),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("DIARY_TAG_SAVE_FAILED:"), "{error}");
+        let after = query_entry_by_id(&conn, before.id).unwrap();
+        assert_eq!(after.segments, before.segments);
+        assert_eq!(after.update_time, before.update_time);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM contents", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            content_count
+        );
+        assert_eq!(
+            serde_json::to_value(query_tag_settings(&conn).unwrap()).unwrap(),
+            settings_before
+        );
+        let mut new_day = moment_payload("must not leave empty day", &["reject"]);
+        new_day.date = "2010-01-01".into();
+        assert!(append_segment(&mut conn, new_day).is_err());
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM diary_entries WHERE date='2010-01-01'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn append_rejects_impossible_dates_without_writing() {
+        let mut conn = database();
+        let mut invalid = moment_payload("invalid date", &[]);
+        invalid.date = "2026-02-30".into();
+        assert!(append_segment(&mut conn, invalid)
+            .unwrap_err()
+            .starts_with("DIARY_INVALID_DATE:"));
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM diary_entries", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

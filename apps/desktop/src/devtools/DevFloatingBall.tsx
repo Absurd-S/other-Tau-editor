@@ -163,7 +163,7 @@ export function DevFloatingBall() {
             <div className="flex flex-col gap-3">
               {[...groups].map(([group, list]) => (
                 <section key={group} className="flex flex-col gap-1">
-                  <h3 className="text-ink-3 text-tau-caption px-1 font-medium">{group}</h3>
+                  <h3 className="text-ink-3 text-tau-micro px-1 font-medium">{group}</h3>
                   {list.every(action => action.compact) ? (
                     <div className="flex flex-wrap gap-1 px-1">
                       {list.map(action => (
@@ -205,7 +205,7 @@ export function DevFloatingBall() {
                           {action.label}
                         </span>
                         {action.description && (
-                          <span className="text-ink-3 text-tau-caption">{action.description}</span>
+                          <span className="text-ink-3 text-tau-micro">{action.description}</span>
                         )}
                       </button>
                     ))

@@ -68,6 +68,27 @@ export async function syncLibraryDirectory(filename: string): Promise<void> {
   }
 }
 
+/** exFAT 不支持硬链接，独占复制也必须保留先到的文件。 */
+export async function linkOrCopyExclusive(input: string, output: string): Promise<void> {
+  try {
+    await fs.link(input, output);
+    return;
+  } catch (error) {
+    if (
+      !(error instanceof Error && "code" in error) ||
+      !["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EXDEV"].includes(String(error.code))
+    )
+      throw error;
+  }
+  await fs.copyFile(input, output, fs.constants.COPYFILE_EXCL);
+  const handle = await fs.open(output, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function claimLibraryFile(
   directory: string,
   name: string,
@@ -83,7 +104,7 @@ export async function claimLibraryFile(
     await handle.close();
   }
   try {
-    await fs.link(temporary, path.join(directory, name)).catch(error => {
+    await linkOrCopyExclusive(temporary, path.join(directory, name)).catch(error => {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     });
     await syncLibraryDirectory(directory);

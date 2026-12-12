@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper" data-mode="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tau 移动端 · OS 系统分享入口交互稿</title>
+    <link rel="stylesheet" href="../../../../packages/themes/src/tokens.css" />
+    <link rel="stylesheet" href="./styles/tokens.css" />
+    <link rel="stylesheet" href="./styles/base.css" />
+    <link rel="stylesheet" href="./styles/os-sheet.css" />
+    <link rel="stylesheet" href="./styles/intake-sheet.css" />
+  </head>
+  <body>
+    <header class="stage-bar">
+      <div class="stage-brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <div>
+          <div class="stage-title">Tau 移动端 · OS 系统分享快速收入</div>
+          <div class="stage-sub">文字 / URL / 图片 / 文件统一归档 · 零 Schema 变更 · 兼容 iOS 非满血</div>
+        </div>
+      </div>
+
+      <nav class="scene-tabs" id="scene-tabs" aria-label="分享场景"></nav>
+
+      <div class="stage-controls">
+        <div class="seg-group" id="platform-switch" role="group" aria-label="系统平台">
+          <button type="button" data-platform="android" class="seg-btn active">Android</button>
+          <button type="button" data-platform="ios" class="seg-btn">iOS</button>
+        </div>
+        <div class="seg-group" id="ai-switch" role="group" aria-label="AI 能力版本">
+          <button type="button" data-ai="1" class="seg-btn active">满血版</button>
+          <button type="button" data-ai="0" class="seg-btn">iOS 非满血</button>
+        </div>
+        <button type="button" id="mode-toggle" class="icon-toggle" aria-label="切换浅色或深色主题">
+          暖纸浅色
+        </button>
+      </div>
+    </header>
+
+    <main class="stage-main">
+      <section class="phone-col">
+        <div class="flow-steps" id="flow-steps"></div>
+        <div class="phone-frame" id="phone-frame">
+          <div class="phone-statusbar">
+            <span class="sb-time">23:34</span>
+            <span class="sb-island" aria-hidden="true"></span>
+            <span class="sb-right">5G · 92%</span>
+          </div>
+          <div class="phone-screen" id="phone-screen"></div>
+        </div>
+      </section>
+
+      <aside class="spec-col" id="spec-panel" aria-label="交互与架构说明"></aside>
+    </main>
+
+    <script src="./scripts/icons.js"></script>
+    <script src="./scripts/data.js"></script>
+    <script src="./scripts/render-os.js"></script>
+    <script src="./scripts/render-intake.js"></script>
+    <script src="./scripts/render-result.js"></script>
+    <script src="./scripts/app.js"></script>
+  </body>
+</html>

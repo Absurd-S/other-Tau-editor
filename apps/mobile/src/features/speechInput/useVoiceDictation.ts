@@ -7,7 +7,6 @@ import {
   subscribeMobileSettingSnapshot,
 } from "../../services/mobileSettingsBridge";
 import { prepareSpeechRefinement } from "../../services/speechRefinement";
-import { MOBILE_AI_ENABLED } from "../../config/aiFeature";
 import { useOptionalPageInstanceContext } from "../../router/pageLifecycle";
 import { speechInputNeedsSettings } from "../../services/speechInputState";
 import { speechFailureText } from "./workspace.binding";
@@ -70,7 +69,7 @@ export function useVoiceDictation(options: VoiceDictationOptions) {
     getMobileSettingSnapshot
   );
   const assignedRefine = useMemo(
-    () => (MOBILE_AI_ENABLED ? prepareSpeechRefinement(setting) : undefined),
+    () => (__TAU_MOBILE_AI_ENABLED__ ? prepareSpeechRefinement(setting) : undefined),
     [setting]
   );
   const refine = options.refine ?? assignedRefine;

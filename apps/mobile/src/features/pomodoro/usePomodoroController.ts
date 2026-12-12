@@ -6,8 +6,9 @@ import { pomoText, pomoValue } from "./i18n";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { PomodoroPreset, PomodoroSession } from "../../types";
+import type { PomodoroBindTarget, PomodoroPreset, PomodoroSession } from "../../types";
 import * as tauri from "../../services/tauri";
+import type { ContentWriteContext } from "../../services/content-write-context";
 import { computeElapsedMs, computeRemainMs } from "./timer";
 import { invalidatePomodoroQueries } from "./queries";
 import { primeCueAudio, ringCue } from "./cue";
@@ -15,6 +16,21 @@ import { syncPomodoroLive } from "../reminders/pomodoroLive";
 import { toast } from "../../components/toast";
 
 const MIN_FOCUS_MS = 5 * 60 * 1000;
+
+async function completedCycleSession(session: PomodoroSession): Promise<PomodoroSession> {
+  if (!session.cycle) return session;
+  try {
+    const [completed] = await tauri.pomodoroListSessions({
+      presetId: session.presetId,
+      start: session.cycle.cycleId,
+      limit: 1,
+    });
+    return completed ?? session;
+  } catch (error) {
+    console.warn("[pomodoro] completed-session-query-failed", error);
+    return session;
+  }
+}
 
 export type PomodoroTick = {
   session: PomodoroSession;
@@ -47,7 +63,13 @@ export type UsePomodoroControllerResult = {
   advance: () => Promise<void>;
   clearJustCompleted: () => void;
   /** 成功建立会话返回 true；失败返回 false（错误已上报 onError） */
-  start: (preset: PomodoroPreset) => Promise<boolean>;
+  start: (
+    preset: PomodoroPreset,
+    target?: PomodoroBindTarget | null,
+    context?: ContentWriteContext
+  ) => Promise<boolean>;
+  /** 运行或暂停中改绑/取消绑定目标 */
+  updateBinding: (target: PomodoroBindTarget | null) => Promise<PomodoroSession | null>;
   pause: () => Promise<void>;
   resume: () => Promise<void>;
   /** 结束；不足 5 分钟时由 UI 先行确认，此处直接调用（后端对 <5min 不落库） */
@@ -151,6 +173,7 @@ export function usePomodoroController(
         ringCue(!next ? 3 : cycle.phase === "focus" ? 2 : 1);
         if ("vibrate" in navigator) navigator.vibrate?.(200);
         if (!next) {
+          setLastCompleted(await completedCycleSession(session));
           setCycleResult({ completed: cycle.rounds, rounds: cycle.rounds });
           setJustCompleted(true);
         }
@@ -184,18 +207,40 @@ export function usePomodoroController(
   }, [session, remainMs, stop]);
 
   const start = useCallback(
-    async (preset: PomodoroPreset): Promise<boolean> => {
+    async (
+      preset: PomodoroPreset,
+      target?: PomodoroBindTarget | null,
+      context?: ContentWriteContext
+    ): Promise<boolean> => {
       setBusy(true);
       primeCueAudio();
       setCycleResult(null);
       try {
         const expectedMs = preset.mode === "countdown" ? preset.durationMin * 60 * 1000 : undefined;
-        await tauri.pomodoroStartSession(preset.id, expectedMs);
+        await tauri.pomodoroStartSession(preset.id, expectedMs, target ?? null, context);
         await activeQuery.refetch();
         return true;
       } catch (error) {
         onError(error, pomoText("feedback.startFailed"));
         return false;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [activeQuery, onError]
+  );
+
+  const updateBinding = useCallback(
+    async (target: PomodoroBindTarget | null): Promise<PomodoroSession | null> => {
+      setBusy(true);
+      try {
+        const updated = await tauri.pomodoroUpdateBinding(target);
+        await activeQuery.refetch();
+        invalidatePomodoroQueries();
+        return updated;
+      } catch (error) {
+        onError(error, pomoText("bind.updateFailed"));
+        return null;
       } finally {
         setBusy(false);
       }
@@ -232,11 +277,15 @@ export function usePomodoroController(
       setBusy(true);
       primeCueAudio();
       try {
-        const before = activeQuery.data?.cycle;
+        const beforeSession = activeQuery.data;
+        const before = beforeSession?.cycle;
         const next = await action();
         await activeQuery.refetch();
         // 长休息被跳过即整组收尾
         if (!next && before) {
+          if (beforeSession) {
+            setLastCompleted(await completedCycleSession(beforeSession));
+          }
           setCycleResult({ completed: before.rounds, rounds: before.rounds });
           setJustCompleted(true);
         }
@@ -283,6 +332,7 @@ export function usePomodoroController(
       setCycleResult(null);
     },
     start,
+    updateBinding,
     pause,
     resume,
     stop,

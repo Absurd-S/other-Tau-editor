@@ -14,6 +14,7 @@
   "module.databases": "数据库",
   "module.sync-overwrite": "整库覆盖",
   "module.collaboration": "实时协作",
+  "module.public-share": "公开分享",
   "module.sync-status-resource": "资源文件",
   "module.resource": "图片与附件",
   "module.voice": "语音合成",

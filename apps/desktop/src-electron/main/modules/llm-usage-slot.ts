@@ -1,6 +1,6 @@
-import type { LLMProviderSetting, LLMUsageConfigV2, PiThinkingLevel } from "@/types/pi-llm";
+import type { LLMProviderSetting, ModelUsageConfig, PiThinkingLevel } from "@/types/pi-llm";
 
-/** 设置里分配给某功能槽的模型（llmUsageSettings 的 v2 形态） */
+/** 设置里分配给某功能槽的模型（llmUsageSettings） */
 export interface LlmRef {
   providerId: string;
   modelId: string;
@@ -8,10 +8,10 @@ export interface LlmRef {
   thinkingLevel?: PiThinkingLevel;
 }
 
-/** setting.json 里读功能槽所需的 v2 字段 */
+/** setting.json 里读功能槽所需的字段 */
 export interface SettingForLlmSlots {
   llmProviders?: LLMProviderSetting[];
-  llmUsageSettings?: Record<string, LLMUsageConfigV2 | null | undefined>;
+  llmUsageSettings?: Record<string, ModelUsageConfig | null | undefined>;
 }
 
 /**

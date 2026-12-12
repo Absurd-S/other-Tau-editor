@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { Blob as NodeBlob } from "node:buffer";
 import { definePlugin, defineEditorElement, defineEditorExtension } from "@tau/plugins";
 import { desktopContentPlugins } from "../../../shared/content-plugins";
 import { prepareContentMarkdown } from "../../services/editorKit";
@@ -10,6 +11,7 @@ import { DEFAULT_WINDOW_FONT } from "../../../shared/window-font";
 afterEach(() => {
   desktopContentPlugins.install([]);
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 it("实际桌面导出按保存契约分发新旧源码，并按该版本收集附件", async () => {
   const previous = defineEditorElement({
@@ -193,6 +195,156 @@ it("HTML 按保存版本分发，缺失插件时拒绝丢失，代码步骤逐�
   const html = await htmlSerializerRegistry.serializeAsync(prepared.content);
   expect(html).toContain("first-step");
   expect(html).toContain("second-step");
+}, 20000);
+
+it("视频截图与引用导出 Word 后保留图片、说明、来源和前后正文", async () => {
+  // 用户日志中的 video-screenshot 曾在静态序列化阶段阻断整篇 Word。
+  const { prepareNewContent } = await import("../../services/editorKit");
+  const { buildWordExport } = await import("../word-export");
+  const { platform } = await import("../../platform");
+  await (
+    await import("../../stores/useDynamicExtensionsStore")
+  ).default
+    .getState()
+    .initExtensions();
+  const png = new Uint8Array(
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6McUAAAAASUVORK5CYII=",
+      "base64"
+    )
+  );
+  vi.spyOn(platform.localFile, "readBinaryFile").mockResolvedValue(png);
+  // jsdom 不提供图片解码与 PNG 编码；仅替换这两个浏览器边界。
+  vi.stubGlobal("Blob", NodeBlob);
+  vi.stubGlobal("Image", function () {
+    const image = document.createElement("img");
+    Object.defineProperties(image, {
+      decode: { value: () => Promise.resolve() },
+      naturalWidth: { value: 1 },
+      naturalHeight: { value: 1 },
+    });
+    return image;
+  });
+  vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(callback =>
+    callback(new Blob([png], { type: "image/png" }))
+  );
+  const origin = { title: "课程 & 讨论", url: "https://example.org/watch?a=1&b=2" };
+  const caption = '关键帧 <示例> & "说明"';
+  const prepared = await prepareNewContent([
+    { type: "paragraph", children: [{ type: "formatted", text: "截图之前" }] },
+    {
+      type: "video-screenshot",
+      url: '/frame & "一".png',
+      time: 125,
+      caption,
+      origin,
+      children: [{ type: "formatted", text: "" }],
+    },
+    {
+      type: "paragraph",
+      children: [
+        { type: "formatted", text: "截图之后" },
+        { type: "video-timestamp", time: 125, origin, children: [{ type: "formatted", text: "" }] },
+        { type: "pdf-ref", pdfId: 1, pageNumber: 7, children: [{ type: "formatted", text: "" }] },
+        {
+          type: "ebook-ref",
+          bookId: 1,
+          chapterIndex: 2,
+          label: "原著 <出处>",
+          children: [{ type: "formatted", text: "" }],
+        },
+      ],
+    },
+  ]);
+  const snapshot = structuredClone(prepared);
+  const result = await buildWordExport(prepared, { title: "视频笔记", font: DEFAULT_WINDOW_FONT });
+  const { document: wordDocument, relationships, media } = await readWordPackage(result.bytes);
+  expect(result.warnings).toEqual([]);
+  expect(media).toEqual([png]);
+  expect(wordDocument.getElementsByTagName("w:drawing")).toHaveLength(1);
+  const text = wordDocument.documentElement.textContent;
+  for (const part of [
+    "截图之前",
+    "截图之后",
+    caption,
+    "课程 & 讨论 · 02:05",
+    "PDF · P7",
+    "原著 <出处>",
+  ])
+    expect(text).toContain(part);
+  expect(
+    Array.from(relationships.documentElement.children, node => node.getAttribute("Target"))
+  ).toContain(origin.url);
+  expect(prepared).toEqual(snapshot);
+}, 20000);
+
+it("上下文内置节点与动态块导出 Word 时保留文字、查询源码和显式占位", async () => {
+  const { prepareContentContracts } = await import("../../services/editorKit");
+  const { buildWordExport } = await import("../word-export");
+  const catalog = await prepareContentContracts();
+  const code = 'select "<字段>"\nfrom articles';
+  const prepared = await catalog.createDocument([
+    {
+      type: "paragraph",
+      children: [
+        { type: "formatted", text: "前文" },
+        {
+          type: "summary-timestamp",
+          start: 125000,
+          end: 130000,
+          children: [{ type: "formatted", text: "" }],
+        },
+        {
+          type: "skill-ref",
+          name: "写作 & 校对",
+          folderName: "writing",
+          children: [{ type: "formatted", text: "" }],
+        },
+        {
+          type: "flashcard-blank",
+          answer: "答案",
+          children: [{ type: "formatted", text: "保留正文", bold: true }],
+        },
+      ],
+    },
+    {
+      type: "whiteboard",
+      id: "board",
+      height: 300,
+      whiteboardContentId: 1,
+      children: [{ type: "formatted", text: "" }],
+    },
+    {
+      type: "database",
+      id: "table",
+      height: 300,
+      tableId: 1,
+      children: [{ type: "formatted", text: "" }],
+    },
+    { type: "project-card-list", projectItemId: 1, children: [{ type: "formatted", text: "" }] },
+    {
+      type: "query-database",
+      id: "query",
+      code,
+      language: "dsl",
+      children: [{ type: "formatted", text: "" }],
+    },
+    { type: "paragraph", children: [{ type: "formatted", text: "后文" }] },
+  ] as Descendant[]);
+  const result = await buildWordExport(prepared, { title: "混合正文", font: DEFAULT_WINDOW_FONT });
+  const { document } = await readWordPackage(result.bytes);
+  const text = document.documentElement.textContent;
+  for (const part of ["前文", "后文", "02:05–02:10", "$写作 & 校对", "保留正文"])
+    expect(text).toContain(part);
+  expect(text).not.toContain("答案");
+  expect(document.getElementsByTagName("w:b").length).toBeGreaterThan(0);
+  const paragraphs = Array.from(document.getElementsByTagName("w:p"), node => node.textContent);
+  for (const kind of ["白板", "数据库", "项目列表", "查询结果"])
+    expect(paragraphs.some(text => text?.includes(kind) && text.includes("未导出"))).toBe(true);
+  const codeCell = document.getElementsByTagName("w:tc")[0];
+  expect(
+    Array.from(codeCell.getElementsByTagName("w:p"), node => node.textContent).join("\n")
+  ).toBe(code);
 }, 20000);
 
 it("PDF 单篇与批量导出把保存契约声明的图片和裁剪结果嵌入 HTML", async () => {

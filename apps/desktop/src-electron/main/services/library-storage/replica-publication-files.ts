@@ -8,7 +8,7 @@ import {
   type LibraryTree,
 } from "./tree";
 import { isMissingFile } from "./error";
-import { syncLibraryDirectory } from "./files";
+import { linkOrCopyExclusive, syncLibraryDirectory } from "./files";
 
 async function verifiedFile(filename: string, expected: LibraryFile) {
   const before = await fs.lstat(filename);
@@ -65,7 +65,7 @@ export async function transferReplicaPublication(
     });
     if (!existing) {
       await verifiedFile(input, file);
-      await fs.link(input, output).catch(error => {
+      await linkOrCopyExclusive(input, output).catch(error => {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       });
     }

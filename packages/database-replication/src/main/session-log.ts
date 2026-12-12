@@ -1,4 +1,4 @@
-import { parseSessionFile, type SessionEntry } from "@tau/ai/session";
+import { parseSessionFile, type SessionFileEntry as SessionEntry } from "@tau/shared/session-file";
 import {
   readSessionLog,
   sessionLogRecord,

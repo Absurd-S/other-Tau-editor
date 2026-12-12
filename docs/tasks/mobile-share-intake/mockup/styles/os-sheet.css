@@ -1,0 +1,570 @@
+/* 外部来源应用背景 + 拟真 iOS / Android 系统原生分享面板（示意） + iOS 轻扩展卡 */
+
+.source-app {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  background: var(--tau-bg-surface);
+  overflow: hidden;
+}
+
+.source-app-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--tau-line-1);
+}
+
+.source-app-name {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+
+.source-app-meta {
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+}
+
+.source-app-body {
+  flex: 1;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+}
+
+.source-bubble {
+  padding: 13px 15px;
+  border-radius: 16px;
+  background: var(--tau-bg-page);
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--tau-ink-1);
+}
+
+.source-url-card {
+  padding: 14px;
+  border-radius: 16px;
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+  background: var(--tau-bg-surface);
+}
+
+.source-url-domain {
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  margin-bottom: 4px;
+}
+
+.source-url-title {
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.4;
+  color: var(--tau-ink-1);
+}
+
+.source-url-excerpt {
+  margin-top: 6px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--tau-ink-2);
+}
+
+.source-gallery {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.source-photo {
+  aspect-ratio: 1;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #fff;
+  position: relative;
+}
+
+.source-photo-check {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+/* ── 系统原生分享面板（明确与 Tau 暖纸区分，呈现系统 OS 质感） ── */
+.os-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(18, 18, 22, 0.42);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  z-index: 10;
+}
+
+.os-owner-pill {
+  align-self: center;
+  margin-bottom: 10px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  background: rgba(24, 24, 28, 0.78);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  backdrop-filter: blur(8px);
+}
+
+/* iOS 18 风格原生 Share Sheet */
+.ios-share-sheet {
+  background: #f2f2f7;
+  color: #1c1c1e;
+  border-radius: 26px 26px 0 0;
+  padding: 8px 16px 22px;
+  box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.22);
+}
+
+[data-mode="dark"] .ios-share-sheet {
+  background: #1c1c1e;
+  color: #f2f2f7;
+}
+
+.ios-handle {
+  width: 36px;
+  height: 4.5px;
+  border-radius: 999px;
+  background: rgba(120, 120, 128, 0.34);
+  margin: 0 auto 12px;
+}
+
+.ios-header-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 2px 2px 14px;
+  border-bottom: 0.5px solid rgba(120, 120, 128, 0.24);
+}
+
+.ios-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #55555d;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+[data-mode="dark"] .ios-thumb {
+  background: #2c2c2e;
+  color: #d1d1d6;
+}
+
+.ios-head-title {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ios-head-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: #8e8e93;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ios-close-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: rgba(120, 120, 128, 0.16);
+  color: #636366;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+[data-mode="dark"] .ios-close-btn {
+  color: #aeaeb2;
+}
+
+.ios-apps-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  padding: 16px 0 14px;
+  border-bottom: 0.5px solid rgba(120, 120, 128, 0.24);
+}
+
+.ios-app-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  position: relative;
+}
+
+.ios-squircle {
+  width: 56px;
+  height: 56px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.1);
+  transition: transform 140ms;
+}
+
+.ios-app-btn:active .ios-squircle {
+  transform: scale(0.92);
+}
+
+.ios-app-btn.is-tau .ios-squircle {
+  background: linear-gradient(145deg, #c96e45 0%, #9b4b2a 100%);
+  color: #fff8ef;
+  box-shadow:
+    0 0 0 2.5px #f2f2f7,
+    0 0 0 4.5px var(--tau-accent),
+    0 6px 16px rgba(169, 85, 48, 0.34);
+}
+
+[data-mode="dark"] .ios-app-btn.is-tau .ios-squircle {
+  box-shadow:
+    0 0 0 2.5px #1c1c1e,
+    0 0 0 4.5px var(--tau-accent),
+    0 6px 16px rgba(217, 119, 87, 0.36);
+}
+
+.ios-squircle.airdrop {
+  background: linear-gradient(180deg, #ffffff 0%, #eef2f7 100%);
+  color: #007aff;
+}
+
+.ios-squircle.messages {
+  background: linear-gradient(180deg, #5ef078 0%, #28cd41 100%);
+  color: #ffffff;
+}
+
+.ios-squircle.notes {
+  background: linear-gradient(180deg, #ffd60a 0%, #f5b400 100%);
+  color: #ffffff;
+}
+
+.ios-app-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: inherit;
+}
+
+.ios-app-btn.is-tau .ios-app-label {
+  font-weight: 800;
+  color: var(--tau-accent-text);
+}
+
+.ios-action-group {
+  margin-top: 14px;
+  background: #ffffff;
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+[data-mode="dark"] .ios-action-group {
+  background: #2c2c2e;
+}
+
+.ios-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 15px;
+  font-size: 14px;
+  font-weight: 500;
+  color: inherit;
+}
+
+.ios-action-row + .ios-action-row {
+  border-top: 0.5px solid rgba(120, 120, 128, 0.22);
+}
+
+/* Android 14/15 Material You Sharesheet 风格 */
+.and-share-sheet {
+  background: #f8f7f5;
+  color: #1f1d1a;
+  border-radius: 28px 28px 0 0;
+  padding: 10px 18px 22px;
+  box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.22);
+}
+
+[data-mode="dark"] .and-share-sheet {
+  background: #201f1d;
+  color: #ece9e4;
+}
+
+.and-handle {
+  width: 34px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(128, 124, 118, 0.42);
+  margin: 0 auto 14px;
+}
+
+.and-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.and-sheet-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #6d6962;
+}
+
+[data-mode="dark"] .and-sheet-title {
+  color: #a5a097;
+}
+
+.and-preview-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 13px;
+  border-radius: 18px;
+  background: #efede9;
+  margin-bottom: 14px;
+}
+
+[data-mode="dark"] .and-preview-card {
+  background: #2c2a27;
+}
+
+.and-preview-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: #ffffff;
+  color: #4f4a42;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+[data-mode="dark"] .and-preview-icon {
+  background: #393632;
+  color: #d9d4cb;
+}
+
+.and-chip-row {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.and-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  background: #efede9;
+  color: #3a3630;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+[data-mode="dark"] .and-chip {
+  background: #2c2a27;
+  color: #ded9d0;
+}
+
+.and-apps-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(128, 124, 118, 0.18);
+}
+
+.and-app-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+}
+
+.and-circle {
+  width: 52px;
+  height: 52px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  transition: transform 140ms;
+}
+
+.and-app-btn:active .and-circle {
+  transform: scale(0.92);
+}
+
+.and-app-btn.is-tau .and-circle {
+  background: linear-gradient(145deg, #c96e45 0%, #9b4b2a 100%);
+  color: #fff8ef;
+  box-shadow:
+    0 0 0 2.5px #f8f7f5,
+    0 0 0 4.5px var(--tau-accent),
+    0 6px 16px rgba(169, 85, 48, 0.34);
+}
+
+[data-mode="dark"] .and-app-btn.is-tau .and-circle {
+  box-shadow:
+    0 0 0 2.5px #201f1d,
+    0 0 0 4.5px var(--tau-accent),
+    0 6px 16px rgba(217, 119, 87, 0.36);
+}
+
+.and-circle.wechat {
+  background: #07c160;
+  color: #ffffff;
+}
+
+.and-circle.mail {
+  background: #4285f4;
+  color: #ffffff;
+}
+
+.and-circle.files {
+  background: #f59e0b;
+  color: #ffffff;
+}
+
+.and-app-label {
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.and-app-btn.is-tau .and-app-label {
+  font-weight: 800;
+  color: var(--tau-accent-text);
+}
+
+.os-tap-cue {
+  margin-top: 14px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tau-accent-text);
+}
+
+/* iOS 原生轻量 Share Extension 卡片（悬浮在原应用之上，不切换 App） */
+.ios-ext-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--tau-overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  z-index: 15;
+}
+
+.ios-ext-card {
+  width: 100%;
+  background: var(--tau-bg-surface);
+  border-radius: 22px;
+  overflow: hidden;
+  box-shadow: var(--tau-shadow-float);
+}
+
+.ios-ext-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 15px;
+  border-bottom: 1px solid var(--tau-line-1);
+}
+
+.ios-ext-title {
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--tau-ink-1);
+}
+
+.ios-ext-btn-cancel {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+}
+
+.ios-ext-btn-save {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--tau-accent-text);
+}
+
+.ios-ext-body {
+  padding: 14px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ios-ext-note {
+  width: 100%;
+  min-height: 64px;
+  border: 1px solid var(--tau-line-1);
+  border-radius: 12px;
+  padding: 9px 11px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  background: var(--tau-bg-surface);
+  resize: none;
+  outline: none;
+}
+
+.ios-ext-note:focus {
+  border-color: var(--tau-accent);
+}
+
+.ios-ext-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 15px 13px;
+  border-top: 1px solid var(--tau-line-1);
+}
+
+.ios-ext-mem {
+  font-size: 11px;
+  color: var(--tau-ink-3);
+}
+
+.ios-ext-handoff {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--tau-accent-text);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}

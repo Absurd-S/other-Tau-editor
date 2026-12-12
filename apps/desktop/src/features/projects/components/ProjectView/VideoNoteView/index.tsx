@@ -543,6 +543,7 @@ const VideoNoteView = ({
               {headerExtra}
               <Menu
                 align="end"
+                fit
                 trigger={
                   <button
                     type="button"

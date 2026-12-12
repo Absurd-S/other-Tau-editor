@@ -45,10 +45,16 @@ export interface ContextLineageItem {
   title: string;
   meta: string;
   missing: boolean;
+  deckId?: number;
+  chatScope?: string;
+  contentId?: number;
+  diaryDate?: string;
+  excerpt?: string;
+  url?: string;
 }
 
 export interface ContextUsage {
-  kind: "todo" | "notebook";
+  kind: "todo" | "calendar-event" | "notebook";
   key: string;
   title: string;
   completed: boolean | null;

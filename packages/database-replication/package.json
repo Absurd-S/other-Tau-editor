@@ -134,7 +134,6 @@
     "check": "tsc --noEmit"
   },
   "dependencies": {
-    "@tau/ai": "workspace:*",
     "@tau/shared": "workspace:*",
     "@tau/collaboration": "workspace:*",
     "yjs": "13.6.32",

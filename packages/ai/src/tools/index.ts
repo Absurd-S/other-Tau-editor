@@ -24,7 +24,26 @@ export interface AiToolExecutionOptions {
   permissionMode?: ToolPermissionMode;
   approve?: (request: AiToolApprovalRequest) => Promise<AiToolApprovalChoice>;
 }
-export type AiToolRegistrationSpec = Omit<AiToolSpec, "risk"> & { risk?: AiToolRisk };
+export interface AiToolApprovalDecision {
+  /** 前置校验未通过，直接向模型返回错误，不发起审批或调用执行器 */
+  blockedResult?: AiToolResult;
+  /** 同会话免确认作用域键（如 `GET:https://api.github.com`）；省略表示作用于整个工具 */
+  scopeKey?: string;
+  /** 是否允许本次读取或写入会话免确认集合，默认 true */
+  allowSession?: boolean;
+  /** 为 true 时即使已存在会话授权也强制弹窗确认（如并发冲突或大幅改写） */
+  forceAsk?: boolean;
+  /** 为 true 时本次免审批直接执行（如 dryRun 预演或安全前置校验即刻拦截） */
+  skipApproval?: boolean;
+}
+export type AiToolApprovalPolicy = (
+  input: unknown,
+  context: AiToolExecutionContext
+) => Promise<AiToolApprovalDecision | undefined> | AiToolApprovalDecision | undefined;
+export type AiToolRegistrationSpec = Omit<AiToolSpec, "risk"> & {
+  risk?: AiToolRisk;
+  approvalPolicy?: AiToolApprovalPolicy;
+};
 
 export const normalizeToolPermissionMode = (value: unknown): ToolPermissionMode =>
   value === "acceptEdits" || value === "bypass" ? value : "manual";
@@ -64,6 +83,7 @@ export function waitForSignal<T>(promise: Promise<T>, signal: AbortSignal): Prom
 type Registration = {
   spec: Readonly<AiToolSpec>;
   execute: AiToolExecutor;
+  approvalPolicy?: AiToolApprovalPolicy;
   token: string;
   controller: AbortController;
 };
@@ -95,20 +115,28 @@ export class AiToolRegistry {
       [...this.registrations.values()].some(value => value.spec.name === spec.name)
     )
       throw unavailable("工具身份或模型调用名重复");
-    const risk = spec.risk ?? "execute";
+    const { approvalPolicy, ...wireSpec } = spec;
+    const risk = wireSpec.risk ?? "execute";
     if (!["read", "write", "execute"].includes(risk)) throw unavailable("工具风险类型无效");
     const registration: Registration = {
-      spec: freezeJson(structuredClone({ ...spec, risk })),
+      spec: freezeJson(structuredClone({ ...wireSpec, risk })),
       execute,
+      approvalPolicy,
       token: crypto.randomUUID(),
       controller: new AbortController(),
     };
-    this.registrations.set(spec.id, registration);
+    this.registrations.set(wireSpec.id, registration);
     return () => {
-      if (this.registrations.get(spec.id) !== registration) return;
-      this.registrations.delete(spec.id);
+      if (this.registrations.get(wireSpec.id) !== registration) return;
+      this.registrations.delete(wireSpec.id);
       registration.controller.abort(unavailable());
-      for (const granted of this.granted.values()) granted.delete(registration.token);
+      const prefix = `${registration.token}:`;
+      for (const granted of this.granted.values()) {
+        granted.delete(registration.token);
+        for (const item of granted) {
+          if (item.startsWith(prefix)) granted.delete(item);
+        }
+      }
     };
   }
 
@@ -160,8 +188,22 @@ export class AiToolRegistry {
         try {
           const key = sessionKey(context.session);
           const mode = normalizeToolPermissionMode(options.permissionMode);
-          const granted = this.granted.get(key)?.has(registration.token);
-          if (requiresToolApproval(registration.spec.risk, mode) && !granted) {
+          const needsApproval = requiresToolApproval(registration.spec.risk, mode);
+          const policy = registration.approvalPolicy
+            ? await waitForSignal(
+                Promise.resolve(
+                  registration.approvalPolicy(args, { ...context, signal: controller.signal })
+                ),
+                controller.signal
+              )
+            : undefined;
+          controller.signal.throwIfAborted();
+          if (policy?.blockedResult) return structuredClone(policy.blockedResult);
+          const grantKey = policy?.scopeKey
+            ? `${registration.token}:${policy.scopeKey}`
+            : registration.token;
+          const granted = policy?.allowSession !== false && this.granted.get(key)?.has(grantKey);
+          if (policy?.forceAsk || (needsApproval && !policy?.skipApproval && !granted)) {
             if (options.interactionMode !== "host" || !options.approve)
               throw new AiError(
                 "AI_INTERACTION_UNAVAILABLE",
@@ -179,9 +221,9 @@ export class AiToolRegistry {
             if (choice !== "allow" && choice !== "allow-session")
               throw new AiError("AI_TOOL_DENIED", "用户拒绝工具执行");
             if (!current(id, registration)) throw unavailable();
-            if (choice === "allow-session") {
+            if (choice === "allow-session" && policy?.allowSession !== false) {
               const allowed = this.granted.get(key) ?? new Set<string>();
-              allowed.add(registration.token);
+              allowed.add(grantKey);
               this.granted.set(key, allowed);
             }
           }
@@ -207,6 +249,8 @@ export class AiToolRegistry {
               false,
               { toolId: id }
             );
+          // 审批被拒、超时或宿主在进入工具前失败时，释放预演阶段绑定的资源。
+          if (registration.approvalPolicy) controller.abort();
           throw error;
         } finally {
           for (const signal of signals) signal.removeEventListener("abort", abort);

@@ -390,7 +390,7 @@ fn table_contents(tx: &Transaction, id: i64, delta: i64, now: i64) -> Result<(),
     Ok(())
 }
 
-pub(super) fn entity_reference(
+pub(crate) fn entity_reference(
     tx: &rusqlite::Connection,
     kind: &str,
     id: i64,
@@ -428,7 +428,7 @@ pub(super) fn entity_reference(
     ))
 }
 
-pub(super) fn ensure_source(tx: &rusqlite::Connection, now: i64) -> Result<Option<String>, String> {
+pub(crate) fn ensure_source(tx: &rusqlite::Connection, now: i64) -> Result<Option<String>, String> {
     let mut source: Option<String> = tx
         .query_row(
             "SELECT source_id FROM library_identity WHERE id=1",

@@ -597,5 +597,41 @@ impl CapturedTransaction<'_> {
 }
 
 #[cfg(test)]
+pub(crate) fn enable_for_test(db: &mut Connection, tables: &[&str]) {
+    db.execute_batch(
+        "INSERT OR IGNORE INTO library_identity VALUES(1,'source','baseline',NULL,1);
+        INSERT OR IGNORE INTO schema_meta VALUES('local_generation','generation',1)",
+    )
+    .unwrap();
+    let source_id = db
+        .query_row(
+            "SELECT source_id FROM library_identity WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    configure(
+        db,
+        &CaptureConfiguration {
+            source_id,
+            generation: super::schema::database_generation(db).unwrap(),
+            epoch: "epoch".into(),
+            actor: "native".into(),
+            profile_hash: "a".repeat(64),
+            tables: tables.iter().map(|s| s.to_string()).collect(),
+        },
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn pending_for_test(db: &Connection) -> i64 {
+    db.query_row("SELECT count(*) FROM replica_capture_batches", [], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+#[cfg(test)]
 #[path = "capture_tests.rs"]
 mod tests;

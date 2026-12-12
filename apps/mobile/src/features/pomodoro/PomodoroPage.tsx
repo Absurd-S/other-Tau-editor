@@ -2,20 +2,24 @@ import { pomoText, pomoValue, presetSummary, usePomodoroI18n } from "./i18n";
 // 番茄专注主页（P1·清单式）：统计英雄卡 + 预设纵向列表 + 进行中横条。
 // 计时 UI 由沉浸页（pomodoroFocus）承载；这里只做启动入口与进行中回跳。
 
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Archive,
   ArchiveRestore,
+  CalendarDays,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Clock,
+  Link2,
+  ListTodo,
   MoreHorizontal,
   Pause,
   Pencil,
   Play,
   Plus,
   Trash2,
+  X,
 } from "lucide-react";
 import { Timer } from "@phosphor-icons/react";
 import { PageHeader, PageHeaderButton } from "../../components/PageHeader";
@@ -24,8 +28,15 @@ import type { ActionSheetItem } from "../../components/ActionSheet";
 import { MobileConfirmDialog } from "../../components/MobileConfirmDialog";
 import { useEdgeFade } from "../../hooks/useScrollState";
 import { toast } from "../../components/toast";
+import { useAppContext } from "../../app/AppContext";
+import {
+  databaseReplacementState,
+  subscribeDatabaseReplacement,
+} from "../../services/database-runtime";
 import type { PomodoroPreset } from "../../types";
 import * as tauri from "../../services/tauri";
+import { usePomodoroBindStore } from "./bindStore";
+import { BindTargetSheet, type BindTargetSelection } from "./components/BindTargetSheet";
 import {
   splitPresets,
   usePomodoroPresets,
@@ -100,10 +111,23 @@ export function PomodoroPage({
     [presets]
   );
   const controller = usePomodoroController(presets, onError);
+  const app = useAppContext();
+  const activeDb = app.bootstrap.databases?.activeDatabase ?? "";
+  const bindStoreDb = usePomodoroBindStore(state => state.database);
+  const rawStaged = usePomodoroBindStore(state => state.staged);
+  const setStagedTarget = usePomodoroBindStore(state => state.setStaged);
+  const replacement = useSyncExternalStore(subscribeDatabaseReplacement, databaseReplacementState);
+  const staged =
+    bindStoreDb === activeDb &&
+    rawStaged?.context.version === replacement.version &&
+    !replacement.active
+      ? rawStaged
+      : null;
 
   const [morePreset, setMorePreset] = useState<PomodoroPreset | null>(null);
   const [deletePreset, setDeletePreset] = useState<PomodoroPreset | null>(null);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [bindSheetOpen, setBindSheetOpen] = useState(false);
 
   const todaySummary = todaySummaryQuery.data;
   const weeklyFocusMs = useMemo(
@@ -118,10 +142,41 @@ export function PomodoroPage({
       return;
     }
     // start 内部完成后端建会话并 refetch 活动会话；成功后再推入沉浸页
-    void controller.start(preset).then(started => {
+    void controller.start(preset, staged?.target ?? null, staged?.context).then(started => {
       if (started) onOpenFocus();
     });
   };
+
+  const handleSelectTarget = (selection: BindTargetSelection | null) => {
+    if (controller.session) {
+      void controller.updateBinding(selection?.target ?? null).then(updated => {
+        if (!updated) return;
+        if (selection) {
+          toast.success(pomoText("bind.updated", { title: selection.title }));
+        } else {
+          toast.info(pomoText("bind.cleared"));
+        }
+      });
+      return;
+    }
+    void setStagedTarget(activeDb, selection).catch(error =>
+      onError(error, pomoText("bind.updateFailed"))
+    );
+  };
+
+  const displayedBoundTitle = controller.session
+    ? controller.session.boundTitle?.trim() || null
+    : (staged?.title ?? null);
+  const currentBoundEventId = controller.session
+    ? (controller.session.boundEventId ?? null)
+    : staged?.target.kind === "event"
+      ? staged.target.eventId
+      : null;
+  const currentBoundTodoId = controller.session
+    ? (controller.session.boundTodoId ?? null)
+    : staged?.target.kind === "todo"
+      ? staged.target.todoId
+      : null;
 
   const movePreset = async (preset: PomodoroPreset, direction: -1 | 1) => {
     const index = activePresets.findIndex(item => item.id === preset.id);
@@ -270,7 +325,9 @@ export function PomodoroPage({
                 }}
               />
               <span className="text-ink-1 min-w-0 flex-1 truncate text-[13.5px] font-bold">
-                {controller.preset?.name ?? pomoText("state.focusing")}
+                {controller.session.boundTitle?.trim() ||
+                  controller.preset?.name ||
+                  pomoText("state.focusing")}
                 <span className="text-ink-3 ml-2 text-[11px] font-semibold">
                   {sessionState(controller)}
                 </span>
@@ -349,6 +406,63 @@ export function PomodoroPage({
                 })}
               </span>
             </button>
+          </div>
+
+          {/* 专注于… 目标条（未开始时暂存目标，进行中时直接改绑当前会话） */}
+          <div className="bg-surface shadow-card mx-[18px] mt-3.5 flex w-[calc(100%-36px)] items-center gap-2 rounded-[16px] pr-2 pl-3.5">
+            <button
+              type="button"
+              onClick={() => setBindSheetOpen(true)}
+              className="flex min-w-0 flex-1 items-center gap-2.5 py-3 text-left transition-transform active:scale-[0.99]"
+            >
+              <span
+                className={`grid h-7 w-7 shrink-0 place-items-center rounded-[10px] ${
+                  displayedBoundTitle ? "bg-accent-soft text-accent-text" : "bg-page text-ink-3"
+                }`}
+              >
+                {currentBoundEventId != null ? (
+                  <CalendarDays size={14} strokeWidth={2.2} aria-hidden />
+                ) : currentBoundTodoId != null ? (
+                  <ListTodo size={14} strokeWidth={2.2} aria-hidden />
+                ) : (
+                  <Link2 size={14} strokeWidth={2.2} aria-hidden />
+                )}
+              </span>
+              {displayedBoundTitle ? (
+                <span className="min-w-0 flex-1">
+                  <span className="text-ink-1 block truncate text-[13px] leading-snug font-bold">
+                    {displayedBoundTitle}
+                  </span>
+                  <span className="text-ink-3 mt-0.5 block truncate text-[11px] font-medium">
+                    {currentBoundEventId != null
+                      ? pomoText("bind.hintEvent")
+                      : pomoText("bind.hintTodo")}
+                  </span>
+                </span>
+              ) : (
+                <>
+                  <span className="text-ink-3 shrink-0 text-[12px] font-bold">
+                    {pomoText("bind.label")}
+                  </span>
+                  <span className="text-ink-3 min-w-0 flex-1 truncate text-[13px] font-bold">
+                    {pomoText("bind.placeholder")}
+                  </span>
+                </>
+              )}
+              {!displayedBoundTitle ? (
+                <ChevronRight size={15} className="text-ink-3 mr-1 shrink-0" aria-hidden />
+              ) : null}
+            </button>
+            {displayedBoundTitle ? (
+              <button
+                type="button"
+                aria-label={pomoText("bind.clearAction")}
+                onClick={() => handleSelectTarget(null)}
+                className="text-ink-3 active:bg-hover grid h-8 w-8 shrink-0 place-items-center rounded-full transition-colors"
+              >
+                <X size={15} strokeWidth={2.2} aria-hidden />
+              </button>
+            ) : null}
           </div>
 
           {/* 预设列表（清单式，与任务中心同构） */}
@@ -505,6 +619,14 @@ export function PomodoroPage({
           </button>
         </div>
       </div>
+
+      <BindTargetSheet
+        open={bindSheetOpen}
+        currentEventId={currentBoundEventId}
+        currentTodoId={currentBoundTodoId}
+        onSelect={handleSelectTarget}
+        onClose={() => setBindSheetOpen(false)}
+      />
 
       <ActionSheet
         open={morePreset != null}

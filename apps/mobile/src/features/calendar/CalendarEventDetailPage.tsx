@@ -26,6 +26,7 @@ import {
   Video,
 } from "lucide-react";
 import { MobileNoteLinksCard } from "../../components/MobileNoteLinksCard";
+import { FocusBindCard } from "../pomodoro/components/FocusBindCard";
 import { summarizeMobileEventRecurrence } from "./components/EventRecurrenceSheet";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { summarizeReminders } from "@tau/shared/reminders";
@@ -54,6 +55,7 @@ type CalendarEventDetailPageProps = {
     }
   ) => void;
   onOpenPomodoroHistory: (day: number) => void;
+  onOpenPomodoroFocus?: () => void;
   onOpenTodo: (todoId?: number | null) => void;
 };
 
@@ -63,6 +65,7 @@ export function CalendarEventDetailPage({
   onEdit,
   onDelete,
   onOpenPomodoroHistory,
+  onOpenPomodoroFocus,
   onOpenTodo,
 }: CalendarEventDetailPageProps) {
   const { t: translate, locale } = useCalendarI18n();
@@ -304,6 +307,28 @@ export function CalendarEventDetailPage({
                   {translate(isPomodoroEvent ? "source.pomodoroHint" : "source.todoHint")}
                 </p>
               ) : null}
+            </div>
+          ) : null}
+
+          {!event.isInSystemEvent && onOpenPomodoroFocus ? (
+            <div className="px-[18px] pt-3">
+              <FocusBindCard
+                target={{
+                  kind: "event",
+                  eventId: event.isRecurringOverride
+                    ? event.id
+                    : (event.recurringMasterId ?? event.id),
+                }}
+                title={event.title}
+                linkedTodoId={linkedTodoId}
+                onOpenFocus={onOpenPomodoroFocus}
+                onError={(error, fallback) =>
+                  toast({
+                    type: "error",
+                    text: error instanceof Error ? error.message : fallback,
+                  })
+                }
+              />
             </div>
           ) : null}
 

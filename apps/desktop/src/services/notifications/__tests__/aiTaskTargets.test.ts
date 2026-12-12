@@ -4,6 +4,8 @@ const mocks = vi.hoisted(() => ({
   databaseName: "work.db",
   locate: vi.fn(),
   projectItems: vi.fn(),
+  audioNote: vi.fn(),
+  videoNote: vi.fn(),
   openPage: vi.fn(),
   closeSettings: vi.fn(),
 }));
@@ -14,6 +16,8 @@ vi.mock("@/app/settingsStore", () => ({
   useSettingsStore: { getState: () => ({ closeSettings: mocks.closeSettings }) },
 }));
 vi.mock("@/commands/entity", () => ({ locateEntity: mocks.locate }));
+vi.mock("@/commands/audio-notes", () => ({ getAudioNoteById: mocks.audioNote }));
+vi.mock("@/commands/video-notes", () => ({ getVideoNoteById: mocks.videoNote }));
 vi.mock("@/commands/project", () => ({
   getProjectItemByRef: mocks.projectItems,
   getProjectItemById: vi.fn(),
@@ -34,6 +38,42 @@ describe("AI 通知目标定位", () => {
     await openMediaNoteTarget(media, 7, "work");
     expect(mocks.projectItems).toHaveBeenCalledWith(`${media}-note`, 7);
     expect(mocks.openPage).toHaveBeenCalledWith("project-detail", { id: 3, itemId: 21 });
+  });
+
+  // 独立录音没有项目挂载，不能据此误报为已删除。
+  it.each(["video", "audio"] as const)("%s 笔记未挂载项目时仍可从通知打开", async media => {
+    mocks.projectItems.mockResolvedValue([{ id: 21, projects: [] }]);
+    const loadNote = media === "audio" ? mocks.audioNote : mocks.videoNote;
+    loadNote.mockResolvedValue({ id: 7 });
+
+    await openMediaNoteTarget(media, 7, "work", "session");
+
+    expect(mocks.openPage).toHaveBeenCalledWith(`${media}-note-detail`, {
+      id: 7,
+      chatId: "session",
+    });
+  });
+
+  it.each(["video", "audio"] as const)("%s 笔记已删除时拒绝打开空页面", async media => {
+    mocks.projectItems.mockResolvedValue([]);
+    const loadNote = media === "audio" ? mocks.audioNote : mocks.videoNote;
+    loadNote.mockResolvedValue(null);
+
+    await expect(openMediaNoteTarget(media, 7, "work")).rejects.toThrow();
+
+    expect(mocks.openPage).not.toHaveBeenCalled();
+  });
+
+  it("读取独立笔记期间切库后不打开旧资料库的笔记", async () => {
+    mocks.projectItems.mockResolvedValue([]);
+    mocks.audioNote.mockImplementation(async () => {
+      mocks.databaseName = "other.db";
+      return { id: 7 };
+    });
+
+    await expect(openMediaNoteTarget("audio", 7, "work")).rejects.toThrow();
+
+    expect(mocks.openPage).not.toHaveBeenCalled();
   });
 
   it("定位媒体笔记期间切库后不打开旧资料库的笔记", async () => {

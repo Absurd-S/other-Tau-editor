@@ -17,13 +17,23 @@ import {
   Button,
   Dialog,
   DialogBody,
+  FadeScroll,
   Segmented,
   Select,
   Switch,
+  Tag,
   cn,
   type SelectOption,
 } from "@tau/ui";
-import { CalendarClock, Flame, Layers, Play, Shuffle, Sparkles, Tag } from "lucide-react";
+import {
+  CalendarClock,
+  Flame,
+  Layers,
+  Play,
+  Shuffle,
+  Sparkles,
+  Tag as TagIcon,
+} from "lucide-react";
 import { flattenDeckTree } from "../deckTree";
 import { flashcardsCount, flashcardsTranslator, useFlashcardsI18n } from "../i18n";
 import { DeckMark } from "./FlashcardBits";
@@ -50,7 +60,7 @@ const PRESETS: Array<{
   { id: "cram", labelKey: "custom.presetCram", icon: Sparkles },
   { id: "recent-wrong", labelKey: "custom.presetRecentWrong", icon: Shuffle },
   { id: "leech", labelKey: "custom.presetLeech", icon: Flame },
-  { id: "tag", labelKey: "custom.presetTag", icon: Tag },
+  { id: "tag", labelKey: "custom.presetTag", icon: TagIcon },
   { id: "ahead", labelKey: "custom.presetAhead", icon: CalendarClock },
 ];
 
@@ -260,6 +270,7 @@ export function CustomStudyDialog({
                 <button
                   key={item.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => {
                     setPreset(item.id);
                     setPracticeOnly(item.id !== "ahead");
@@ -267,10 +278,10 @@ export function CustomStudyDialog({
                     else if (item.id === "leech" || item.id === "recent-wrong") setOrder("weakest");
                   }}
                   className={cn(
-                    "ease-tau-out inline-flex h-8 items-center gap-1.5 rounded-[9px] border px-2.5 text-[12.5px] font-medium transition-colors",
+                    "ease-tau-out inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[9px] border px-2.5 text-[12.5px] font-medium outline-none transition-colors focus-visible:shadow-[var(--tau-focus-ring)]",
                     active
                       ? "border-accent bg-accent-soft text-accent-text"
-                      : "border-line-1 bg-page text-ink-2 hover:bg-hover hover:text-ink-1"
+                      : "border-line-1 bg-surface text-ink-2 hover:bg-hover hover:text-ink-1"
                   )}
                 >
                   <Icon size={13} strokeWidth={1.75} />
@@ -314,31 +325,38 @@ export function CustomStudyDialog({
               <span className="text-ink-2 text-[12px] font-medium">
                 {flashcardsTranslator.t("custom.tags")}
               </span>
-              <div className="flex max-h-[84px] flex-wrap gap-1.5 overflow-y-auto">
-                {availableTags.map(tag => {
-                  const active = selectedTags.includes(tag);
-                  return (
-                    <button
-                      key={tag}
-                      type="button"
-                      onClick={() => toggleTag(tag)}
-                      className={cn(
-                        "ease-tau-out rounded-[7px] border px-2 py-0.5 text-[12px] transition-colors",
-                        active
-                          ? "border-accent bg-selected text-accent-text font-medium"
-                          : "border-line-1 bg-page text-ink-2 hover:bg-hover"
-                      )}
-                    >
-                      #{tag}
-                    </button>
-                  );
-                })}
-              </div>
+              <FadeScroll className="max-h-[108px]">
+                <div className="flex flex-wrap gap-1.5 p-0.5">
+                  {availableTags.map(tag => {
+                    const active = selectedTags.includes(tag);
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => toggleTag(tag)}
+                        className="inline-flex max-w-full cursor-pointer rounded-full outline-none focus-visible:shadow-[var(--tau-focus-ring)]"
+                      >
+                        <Tag
+                          color={active ? "orange" : "gray"}
+                          showDot={false}
+                          className={cn(
+                            "ease-tau-out border transition-colors",
+                            active ? "border-accent/45" : "hover:bg-surface-hover hover:text-ink-1"
+                          )}
+                        >
+                          {tag}
+                        </Tag>
+                      </button>
+                    );
+                  })}
+                </div>
+              </FadeScroll>
             </div>
           )}
 
           {/* 顺序与数量 */}
-          <div className="grid grid-cols-2 gap-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex flex-col gap-1.5">
               <span className="text-ink-2 text-[12px] font-medium">
                 {flashcardsTranslator.t("custom.order")}
@@ -385,12 +403,13 @@ export function CustomStudyDialog({
             <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
+                aria-pressed={practiceOnly}
                 onClick={() => setPracticeOnly(true)}
                 className={cn(
-                  "ease-tau-out flex flex-col gap-1 rounded-[10px] border p-2.5 text-left transition-colors",
+                  "ease-tau-out flex cursor-pointer flex-col gap-1 rounded-[10px] border p-2.5 text-left outline-none transition-colors focus-visible:shadow-[var(--tau-focus-ring)]",
                   practiceOnly
                     ? "border-accent bg-accent-soft/60"
-                    : "border-line-1 bg-page hover:bg-hover"
+                    : "border-line-1 bg-surface hover:bg-hover"
                 )}
               >
                 <span
@@ -407,12 +426,13 @@ export function CustomStudyDialog({
               </button>
               <button
                 type="button"
+                aria-pressed={!practiceOnly}
                 onClick={() => setPracticeOnly(false)}
                 className={cn(
-                  "ease-tau-out flex flex-col gap-1 rounded-[10px] border p-2.5 text-left transition-colors",
+                  "ease-tau-out flex cursor-pointer flex-col gap-1 rounded-[10px] border p-2.5 text-left outline-none transition-colors focus-visible:shadow-[var(--tau-focus-ring)]",
                   !practiceOnly
                     ? "border-accent bg-accent-soft/60"
-                    : "border-line-1 bg-page hover:bg-hover"
+                    : "border-line-1 bg-surface hover:bg-hover"
                 )}
               >
                 <span

@@ -1,0 +1,432 @@
+/* 移动端公共暖纸组件：顶栏、卡片、柔彩标签、分组与按钮 */
+
+.m-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding: 0 16px 42px;
+}
+.m-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* Tab 根页大标题 + 二级页顶栏（标题与元信息留出宽松呼吸感） */
+.m-tab-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px 4px;
+  flex-shrink: 0;
+}
+.m-tab-title-group {
+  min-width: 0;
+}
+.m-tab-title {
+  margin: 0;
+  font-size: 24px;
+  line-height: 1.32;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--tau-ink-1);
+}
+.m-tab-meta-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--tau-ink-2);
+}
+.m-tab-sub {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--tau-ink-2);
+}
+
+.m-icon-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.m-icon-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 13px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  box-shadow: var(--tau-shadow-card);
+  display: grid;
+  place-items: center;
+  transition: background var(--tau-dur-fast);
+}
+.m-icon-btn:active {
+  background: var(--tau-bg-press);
+}
+.m-icon-btn.brand {
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  box-shadow: var(--tau-shadow-lift);
+}
+
+.m-page-header {
+  height: 48px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.m-page-header.paper-bg {
+  background: var(--tau-bg-surface);
+  border-bottom: 1px solid var(--tau-line-2);
+}
+.m-header-center {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.m-header-title {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.m-back-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  color: var(--tau-ink-1);
+  flex-shrink: 0;
+}
+.m-back-btn:active {
+  background: var(--tau-bg-press);
+}
+
+.m-header-pill-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  box-shadow: var(--tau-shadow-card);
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.m-header-pill-btn:active {
+  background: var(--tau-bg-press);
+}
+.m-header-pill-btn.active {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+
+/* 柔彩标签体系（复用 @tau/themes 5 组 token） */
+.tag-tone-1 {
+  --tag-c: var(--tau-tag-1);
+  --tag-soft: var(--tau-tag-1-soft);
+}
+.tag-tone-2 {
+  --tag-c: var(--tau-tag-2);
+  --tag-soft: var(--tau-tag-2-soft);
+}
+.tag-tone-3 {
+  --tag-c: var(--tau-tag-3);
+  --tag-soft: var(--tau-tag-3-soft);
+}
+.tag-tone-4 {
+  --tag-c: var(--tau-tag-4);
+  --tag-soft: var(--tau-tag-4-soft);
+}
+.tag-tone-5 {
+  --tag-c: var(--tau-tag-5);
+  --tag-soft: var(--tau-tag-5-soft);
+}
+
+.tone-accent {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.tone-1 {
+  background: var(--tau-tag-1-soft);
+  color: var(--tau-tag-1);
+}
+.tone-2 {
+  background: var(--tau-tag-2-soft);
+  color: var(--tau-tag-2);
+}
+.tone-3 {
+  background: var(--tau-tag-3-soft);
+  color: var(--tau-tag-3);
+}
+.tone-4 {
+  background: var(--tau-tag-4-soft);
+  color: var(--tau-tag-4);
+}
+.tone-5 {
+  background: var(--tau-tag-5-soft);
+  color: var(--tau-tag-5);
+}
+
+/* 标签筛选条 */
+.m-tag-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 18px 12px;
+  flex-shrink: 0;
+}
+.m-tag-strip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px 0;
+}
+.m-tag-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.m-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 31px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  box-shadow: var(--tau-shadow-card);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.m-chip.active {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.m-chip .chip-count {
+  font-size: 11px;
+  color: var(--tau-ink-3);
+  font-weight: 600;
+}
+.m-chip.active .chip-count {
+  color: currentColor;
+  opacity: 0.78;
+}
+.m-tag-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  background: var(--tag-c, var(--tau-accent));
+}
+.m-chip.has-tone {
+  color: var(--tau-ink-1);
+  background: color-mix(in srgb, var(--tag-soft) 44%, var(--tau-bg-surface));
+}
+.m-chip.has-tone.active {
+  background: var(--tag-soft);
+  color: var(--tag-c);
+  box-shadow: inset 0 0 0 1.25px color-mix(in srgb, var(--tag-c) 34%, transparent);
+}
+
+/* 卡片容器 */
+.m-card {
+  background: var(--tau-bg-surface);
+  border-radius: 20px;
+  box-shadow: var(--tau-shadow-card);
+  padding: 13px 15px 14px;
+  margin-bottom: 11px;
+  transition:
+    background var(--tau-dur-fast),
+    box-shadow var(--tau-dur-fast);
+}
+.m-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 7px;
+}
+.m-card-time {
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  margin-left: auto;
+}
+.m-card-body {
+  font-family: var(--tau-font-reading);
+  font-size: 14.5px;
+  line-height: 1.62;
+  color: var(--tau-ink-1);
+}
+.m-card-excerpt {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--tau-ink-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.m-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.m-inline-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tag-c, var(--tau-accent-text));
+  background: var(--tag-soft, var(--tau-accent-soft));
+  padding: 2px 8.5px;
+  border-radius: 999px;
+}
+
+/* 通用卡片分组 */
+.m-group-card {
+  background: var(--tau-bg-surface);
+  border-radius: 20px;
+  box-shadow: var(--tau-shadow-card);
+  overflow: hidden;
+  margin-bottom: 13px;
+}
+.m-group-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--tau-ink-3);
+  padding: 2px 4px 7px;
+}
+.m-row-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 15px;
+  border-bottom: 1px solid var(--tau-line-2);
+  text-align: left;
+  transition: background var(--tau-dur-fast);
+}
+.m-row-btn:last-child {
+  border-bottom: 0;
+}
+.m-row-btn:active {
+  background: var(--tau-bg-hover);
+}
+
+/* 按钮体系（实心主按钮字色一律使用 --tau-ink-inverse，保证 AA 对比度） */
+.m-btn-primary {
+  width: 100%;
+  height: 44px;
+  border-radius: 14px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  box-shadow: var(--tau-shadow-lift);
+  transition: background var(--tau-dur-fast);
+}
+.m-btn-primary:active {
+  background: var(--tau-accent-hover);
+}
+
+.m-btn-secondary {
+  width: 100%;
+  height: 44px;
+  border-radius: 14px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  border: 1px solid var(--tau-line-1);
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+.m-btn-secondary:active {
+  background: var(--tau-bg-hover);
+}
+
+.m-btn-danger {
+  width: 100%;
+  height: 44px;
+  border-radius: 14px;
+  background: var(--tau-danger);
+  color: var(--tau-ink-inverse);
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
+.m-btn-soft {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 11px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-size: 12.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+.m-btn-ghost-sm {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--tau-ink-2);
+  border: 1px solid var(--tau-line-1);
+  font-size: 12.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+.m-btn-ghost-sm:active {
+  background: var(--tau-bg-hover);
+}
+.m-btn-danger-soft {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 10px;
+  background: var(--tau-danger-soft);
+  color: var(--tau-danger);
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}

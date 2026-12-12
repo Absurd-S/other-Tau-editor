@@ -8,6 +8,8 @@ import type { EntityContext } from "../types";
 
 const push = vi.fn();
 const pluginOpen = vi.hoisted(() => vi.fn(async () => undefined));
+const openUrlMock = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: openUrlMock }));
 vi.mock("../../../services/pluginEntities", () => ({ openMobilePluginEntity: pluginOpen }));
 vi.mock("../../../router", () => ({ useNavigator: () => ({ push }) }));
 
@@ -109,5 +111,91 @@ describe("ContextSheet", () => {
     await act(async () => row?.click());
     expect(calls).toEqual(["close", "push"]);
     expect(push).toHaveBeenCalledWith("contentDetail", { cardId: 5 });
+  });
+
+  it("跨实体节点可直达闪卡与日程，桌面独占项无按钮，摘录在浮层内原位展开", async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    const onClose = vi.fn();
+    const rich: EntityContext = {
+      ...context,
+      backlinks: [],
+      backlinkTotal: 0,
+      pluginLinks: [],
+      sources: [
+        {
+          kind: "excerpt",
+          nodeId: "9",
+          relation: "derived",
+          title: "原句摘要",
+          meta: "网页 · 示例文章",
+          missing: false,
+          excerpt: "完整摘录正文内容",
+          url: "https://example.com/article",
+        },
+        {
+          kind: "vl-note",
+          nodeId: "4",
+          relation: "derived",
+          title: "桌面端研究笔记",
+          meta: "Notebook · 研究",
+          missing: false,
+        },
+      ],
+      derived: [
+        {
+          kind: "flashcard",
+          nodeId: "33",
+          relation: "derived",
+          title: "什么是间隔重复",
+          meta: "闪卡 · 默认卡组",
+          missing: false,
+          deckId: 7,
+        },
+      ],
+      usages: [
+        {
+          kind: "calendar-event",
+          key: "calendar-event:21",
+          title: "评审会议",
+          completed: null,
+        },
+      ],
+    };
+
+    await act(async () => root!.render(<ContextSheet open context={rich} onClose={onClose} />));
+
+    // 桌面独占项不生成可点按钮（消除空点死链）
+    const desktopButton = [...document.querySelectorAll("button")].find(button =>
+      button.textContent?.includes("桌面端研究笔记")
+    );
+    expect(desktopButton).toBeUndefined();
+
+    // 摘录点击原位展开不关闭浮层
+    const excerptToggle = [...document.querySelectorAll("button")].find(button =>
+      button.textContent?.includes("原句摘要")
+    );
+    expect(excerptToggle).toBeDefined();
+    expect(excerptToggle?.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => excerptToggle?.click());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(excerptToggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(document.body.textContent).toContain("完整摘录正文内容");
+
+    // 闪卡直达 flashcardCardEdit
+    const flashcardRow = [...document.querySelectorAll("button")].find(button =>
+      button.textContent?.includes("什么是间隔重复")
+    );
+    await act(async () => flashcardRow?.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenCalledWith("flashcardCardEdit", { deckId: 7, cardId: 33 });
+
+    // 日程直达 calendarEventDetail
+    const eventRow = [...document.querySelectorAll("button")].find(button =>
+      button.textContent?.includes("评审会议")
+    );
+    await act(async () => eventRow?.click());
+    expect(push).toHaveBeenCalledWith("calendarEventDetail", { eventId: 21 });
   });
 });

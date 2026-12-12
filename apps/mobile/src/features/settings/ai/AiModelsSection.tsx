@@ -8,16 +8,16 @@ import { GroupLabel } from "../../../components/GroupLabel";
 import { toast } from "../../../components/toast";
 import { useNavigator } from "../../../router";
 import { LLM_FEATURES, findAssignedModel, modelLabel } from "../../../services/ai-settings";
-import type { LLMUsageConfigV2 } from "@tau/ai/models";
+import type { ModelUsageConfig } from "@tau/ai/models";
 import type { LlmFeatureKey } from "../../../types";
 import { GroupCard, GroupNote, GroupRow } from "../components/ui";
 import { AiBadge, ModelPickerSheet, ProviderTile } from "./AiUi";
 import { useAiSettings } from "./useAiSettings";
 
 // 预设目录含全部内置模型元数据，只在打开「添加服务商」时加载
-const AddProviderSheet = lazy(() =>
-  import("./AddProviderSheet").then(module => ({ default: module.AddProviderSheet }))
-);
+const AddProviderSheet =
+  __TAU_MOBILE_AI_ENABLED__ &&
+  lazy(() => import("./AddProviderSheet").then(module => ({ default: module.AddProviderSheet })));
 
 const FEATURE_ICONS: Record<LlmFeatureKey, { icon: typeof AudioLines; tone: string }> = {
   chat: { icon: MessagesSquare, tone: "bg-accent-soft text-accent-text" },
@@ -36,7 +36,7 @@ export function AiModelsSection() {
   const pickingFeature = LLM_FEATURES.find(feature => feature.key === picking);
   const openProvider = (providerId: string) => navigator.push("aiProvider", { providerId });
 
-  const assign = async (feature: LlmFeatureKey, model: LLMUsageConfigV2 | null) => {
+  const assign = async (feature: LlmFeatureKey, model: ModelUsageConfig | null) => {
     setBusy(true);
     try {
       await mutate({ kind: "assign", feature, model });
@@ -138,7 +138,7 @@ export function AiModelsSection() {
           onClose={() => setPicking(null)}
         />
       )}
-      {adding && (
+      {adding && AddProviderSheet && (
         <Suspense fallback={null}>
           <AddProviderSheet
             open={adding}

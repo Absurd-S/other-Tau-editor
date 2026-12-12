@@ -13,6 +13,11 @@ import {
   type TableRowElement,
 } from "@tau/editor/extensions/table/span";
 import { exportRowTint } from "@tau/editor/extensions/text-formatting/palette";
+import {
+  isLegacyScreenshotCaption,
+  type VideoScreenshotElement,
+} from "@/editor-extensions/video-ref/types";
+import { videoReferenceHtml } from "./video-reference";
 
 const DEFAULT_CALLOUT_TITLE: Record<string, string> = {
   tip: "技巧",
@@ -125,6 +130,17 @@ export const blockSerializers: HtmlSerializer[] = [
       const url = element.previewUrl || element.url || "";
       const widthAttr = element.width ? ` width="${element.width}"` : "";
       return `<figure class="image-container"><img src="${url}" alt="${alt}"${widthAttr} class="image" /></figure>`;
+    },
+  },
+
+  {
+    type: "video-screenshot",
+    isBlock: true,
+    toHtml: (element: VideoScreenshotElement) => {
+      const caption =
+        element.caption && !isLegacyScreenshotCaption(element.caption) ? element.caption : "";
+      const description = caption ? `<br/>${escapeHtml(caption).replace(/\r?\n/g, "<br/>")}` : "";
+      return `<figure class="image-container"><img src="${escapeHtml(element.url)}" alt="${escapeHtml(caption || "视频截图")}" class="image" /><figcaption>${videoReferenceHtml(element)}${description}</figcaption></figure>`;
     },
   },
 
@@ -388,6 +404,33 @@ export const blockSerializers: HtmlSerializer[] = [
         ? `<p><a href="${escapeHtml(url)}">${name}</a></p>`
         : `<p>附件：${name}</p>`;
     },
+  },
+
+  {
+    type: "whiteboard",
+    isBlock: true,
+    toHtml: () => "<p>〔白板内容未导出，请在 Tau 中查看〕</p>",
+  },
+  {
+    type: "database",
+    isBlock: true,
+    toHtml: () => "<p>〔数据库内容未导出，请在 Tau 中查看〕</p>",
+  },
+  {
+    type: "project-card-list",
+    isBlock: true,
+    toHtml: () => "<p>〔项目列表内容未导出，请在 Tau 中查看〕</p>",
+  },
+  {
+    type: "query-database",
+    isBlock: true,
+    toHtml: async (element, _children, _parent, options) =>
+      "<p>〔查询结果未导出，以下为查询源码〕</p>" +
+      (await renderCodeWithShiki(
+        element.code || "",
+        element.language === "javascript" ? "javascript" : "text",
+        options?.codeTheme || "github-light"
+      )),
   },
 
   // Tabs

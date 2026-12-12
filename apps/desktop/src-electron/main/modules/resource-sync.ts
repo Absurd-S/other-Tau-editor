@@ -5,6 +5,7 @@ import { ensureDir, pathExists } from "fs-extra/esm";
 
 import BackendWebSocketServer from "../utils/BackendWebSocketServer";
 import type { LibraryLocation } from "@/commands/contracts/library-storage";
+import { isAppleDoubleFile } from "../services/appledouble";
 import { libraryExecution, libraryRegistry } from "../services/library-storage/host";
 import { libraryRequestHandler } from "../services/library-storage/request";
 import { collectLibraryResourceReferences } from "../services/library-storage/resource-references";
@@ -1224,6 +1225,7 @@ class ResourceSyncModule {
       if (entry.isFile() && (!selected || selected.has(entry.name))) {
         const fullPath = path.join(baseDir, entry.name);
         try {
+          if (await isAppleDoubleFile(fullPath)) continue;
           assertFileName(entry.name);
           const stat = await fs.stat(fullPath);
           files.push({ name: entry.name, path: fullPath, size: stat.size });

@@ -92,7 +92,7 @@ export function LeechDiagnosisBlock({
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             {onAiDiagnose && (
-              <Button size="sm" variant="primary" icon={Sparkles} onClick={onAiDiagnose}>
+              <Button size="sm" variant="soft" icon={Sparkles} onClick={onAiDiagnose}>
                 {flashcardsTranslator.t("diagnosis.button")}
               </Button>
             )}

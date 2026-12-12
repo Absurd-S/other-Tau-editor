@@ -99,7 +99,7 @@ export function ComposeCardAccessory({ element }: { element: DocumentElement }) 
         />
       )}
       {number != null && (
-        <span className="bg-info text-surface absolute top-2 left-2 grid size-5 place-items-center rounded-full text-[11px] font-semibold">
+        <span className="bg-info text-ink-inverse absolute top-2 left-2 grid size-5 place-items-center rounded-full text-[11px] font-semibold">
           {number}
         </span>
       )}
@@ -119,7 +119,7 @@ export function ComposeCardAccessory({ element }: { element: DocumentElement }) 
           <button
             type="button"
             onClick={() => insert(session.getState().glow?.block)}
-            className="bg-accent text-surface shrink-0 rounded-[6px] px-2 text-[11.5px] leading-[22px]"
+            className="bg-accent text-ink-inverse shrink-0 rounded-[6px] px-2 text-[11.5px] leading-[22px]"
           >
             {t("board.linkParagraph")}
           </button>

@@ -3,9 +3,9 @@
  * 正文保存与插件提交待办修改也会改变排期。
  */
 const WRITE =
-  /^(todo_(?!list|get)|calendar_event_(create|update|delete)|reminder_set$|plugin_tasks_write$|pomodoro_((start|pause|resume|stop)_session|skip_break|advance_phase)$|update_content$|create_database$|set_active_database$|sync_download_database$)/;
+  /^(todo_(?!list|get)|calendar_event_(create|update|delete)|reminder_set$|plugin_tasks_write$|pomodoro_((start|pause|resume|stop)_session|update_binding|skip_break|advance_phase)$|update_content$|create_database$|set_active_database$|sync_download_database$)/;
 const POMODORO_LIVE_WRITE =
-  /^(pomodoro_((start|pause|resume|stop)_session|skip_break|advance_phase)|create_database|set_active_database|sync_download_database)$/;
+  /^(pomodoro_((start|pause|resume|stop)_session|update_binding|skip_break|advance_phase)|create_database|set_active_database|sync_download_database)$/;
 
 const listeners = new Set<() => void>();
 const pomodoroLiveListeners = new Set<() => void>();

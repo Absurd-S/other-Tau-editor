@@ -1,25 +1,21 @@
 import { beforeEach, expect, it, vi } from "vitest";
+import { setActiveDatabase } from "../../database-runtime";
 import type { AiToolExecutionContext } from "@tau/ai/contracts";
 
 const tauri = vi.hoisted(() => ({
   todoListGroups: vi.fn(),
+  todoAssistantChange: vi.fn(),
   todoListItems: vi.fn(),
   todoListItemsByType: vi.fn(),
   todoGetItemById: vi.fn(),
-  todoCreateItem: vi.fn(),
-  todoUpdateItem: vi.fn(),
-  todoToggleCompleteCascade: vi.fn(),
-  todoDeleteItem: vi.fn(),
-  todoDeleteItemCascade: vi.fn(),
+  todoUpdateOccurrenceOverride: vi.fn(),
   calendarGetAll: vi.fn(),
   calendarEventGetByDateRange: vi.fn(),
   calendarEventGetById: vi.fn(),
-  calendarEventCreate: vi.fn(),
-  calendarEventUpdate: vi.fn(),
-  calendarEventDelete: vi.fn(),
   localTimeZone: () => "Asia/Shanghai",
 }));
-vi.mock("../../tauri", () => tauri);
+vi.mock("../../tauri", () => ({ ...tauri, todoAssistantGroups: tauri.todoListGroups }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: async () => "gen" }));
 vi.mock("../../../features/calendar/cache", () => ({ invalidateCalendarQueries: vi.fn() }));
 vi.mock("../../../router/query/PageQueryProvider", () => ({
   getQueryClient: () => ({ invalidateQueries: vi.fn() }),
@@ -37,7 +33,10 @@ import {
 } from "../taskTools";
 import type { HostTool } from "../tool";
 
-const context = {} as AiToolExecutionContext;
+const context = {
+  session: { databaseName: "data.db", sessionId: "s" },
+  signal: new AbortController().signal,
+} as AiToolExecutionContext;
 const run = async (tool: HostTool, input: Record<string, unknown>) =>
   JSON.parse((await tool.execute(input, context)).content);
 
@@ -85,20 +84,27 @@ it("日程更新与删除拒绝省略版本，并将并发版本冲突返回为�
     expect(
       await run(tool, { eventId: "7", revision: "122", patch: { title: "新会议" } })
     ).toMatchObject({ errorCode: "EVENT_REVISION_CONFLICT" });
-    tauri.calendarEventUpdate.mockRejectedValue("CALENDAR_EVENT_REVISION_CONFLICT: 已修改");
-    tauri.calendarEventDelete.mockRejectedValue("CALENDAR_EVENT_REVISION_CONFLICT: 已修改");
+    tauri.todoAssistantChange.mockRejectedValueOnce("CALENDAR_EVENT_REVISION_CONFLICT: 已修改");
     expect(
       await run(tool, { eventId: "7", revision: "123", patch: { title: "新会议" } })
     ).toMatchObject({ errorCode: "EVENT_REVISION_CONFLICT" });
   }
-  expect(tauri.calendarEventUpdate).toHaveBeenCalledWith(
-    expect.objectContaining({ expectedUpdateTime: 123 })
+  expect(tauri.todoAssistantChange).toHaveBeenCalledWith(
+    "updateEvent",
+    expect.objectContaining({ payload: expect.objectContaining({ expectedUpdateTime: 123 }) }),
+    expect.objectContaining({ database: "data.db", generation: "gen" })
   );
-  expect(tauri.calendarEventDelete).toHaveBeenCalledWith(7, 123);
+  expect(tauri.todoAssistantChange).toHaveBeenCalledWith(
+    "deleteEvent",
+    { id: 7, expectedRevision: 123 },
+    expect.objectContaining({ database: "data.db", generation: "gen" })
+  );
 });
 
 beforeEach(() => {
   vi.clearAllMocks();
+  setActiveDatabase("data.db");
+  tauri.todoAssistantChange.mockReset();
   tauri.todoListGroups.mockResolvedValue([
     { id: 9, title: "全部", isSystem: true, isArchived: false },
     { id: 1, title: "工作", isSystem: false, isArchived: false },
@@ -137,15 +143,24 @@ it("query_todos 按关键词、截止日期筛选，默认排除归档，返回�
 });
 
 it("create_todo 缺省落到第一个非系统清单，解析截止时间", async () => {
-  tauri.todoCreateItem.mockImplementation(async payload => item(7, payload));
+  tauri.todoAssistantChange.mockImplementation(async (_action, { payload }) => ({
+    value: { item: item(7, payload), reminders: [] },
+    undo: { before: { type: "delete_created_todo" } },
+  }));
   const result = await run(createTodoTool, { title: " 买牛奶 ", dueAt: "2026-10-31T09:00" });
-  expect(tauri.todoCreateItem).toHaveBeenCalledWith({
-    groupId: 1,
-    parentId: null,
-    title: "买牛奶",
-    type: "deadline",
-    dueAt: day(2026, 10, 31, 9),
-  });
+  expect(tauri.todoAssistantChange).toHaveBeenCalledWith(
+    "createTodo",
+    expect.objectContaining({
+      payload: expect.objectContaining({
+        groupId: 1,
+        parentId: null,
+        title: "买牛奶",
+        type: "deadline",
+        dueAt: day(2026, 10, 31, 9),
+      }),
+    }),
+    expect.objectContaining({ database: "data.db", generation: "gen" })
+  );
   expect(result).toMatchObject({
     success: true,
     item: { title: "买牛奶", dueAt: "2026-10-31T09:00" },
@@ -156,27 +171,64 @@ it("写入前校验版本：过期版本返回冲突并附最新状态，不写�
   const result = await run(updateTodoTool, { taskRef: "1", revision: "1", patch: { title: "新" } });
   expect(result).toMatchObject({ success: false, errorCode: "TASK_REVISION_CONFLICT" });
   expect(result.current.revision).toBe("101");
-  expect(tauri.todoUpdateItem).not.toHaveBeenCalled();
+  expect(tauri.todoAssistantChange).not.toHaveBeenCalled();
 });
 
 it("update_todo 用 null 清空截止时间", async () => {
-  tauri.todoUpdateItem.mockImplementation(async payload => item(1, payload));
+  tauri.todoAssistantChange.mockImplementation(async (_action, { payload }) => ({
+    value: { item: item(1, payload), reminders: [] },
+    undo: { before: { type: "restore_todo", reminders: [] } },
+  }));
   await run(updateTodoTool, { taskRef: "1", revision: "101", patch: { dueAt: null } });
-  expect(tauri.todoUpdateItem).toHaveBeenCalledWith({ id: 1, dueAt: null });
+  expect(tauri.todoAssistantChange).toHaveBeenCalledWith(
+    "updateTodo",
+    expect.objectContaining({ expectedRevision: 101, payload: { id: 1, dueAt: null } }),
+    expect.objectContaining({ database: "data.db", generation: "gen" })
+  );
 });
 
-it("有子待办时删除须明确 cascade；周期任务不支持单次完成", async () => {
+it("有子待办时删除须明确 cascade；周期任务不传 occurrence 报错，传 occurrence 仅更新单次实例", async () => {
   expect(await run(deleteTodoTool, { taskRef: "2", revision: "102" })).toMatchObject({
     errorCode: "TASK_HAS_CHILDREN",
   });
   await run(deleteTodoTool, { taskRef: "2", revision: "102", children: "cascade" });
-  expect(tauri.todoDeleteItemCascade).toHaveBeenCalledWith(2);
+  expect(tauri.todoAssistantChange).toHaveBeenCalledWith(
+    "deleteTodo",
+    { id: 2, expectedRevision: 102, cascade: true },
+    expect.objectContaining({ database: "data.db" })
+  );
 
-  tauri.todoGetItemById.mockResolvedValueOnce(item(5, { recurrence: { id: 1 } }));
+  tauri.todoGetItemById.mockResolvedValue(item(5, { recurrence: { id: 1 } }));
   expect(
     await run(setTodoCompletedTool, { taskRef: "5", revision: "105", completed: true })
-  ).toMatchObject({ errorCode: "RECURRING_UNSUPPORTED" });
-  expect(tauri.todoToggleCompleteCascade).not.toHaveBeenCalled();
+  ).toMatchObject({ errorCode: "OCCURRENCE_REQUIRED" });
+  expect(tauri.todoAssistantChange.mock.calls.map(([action]) => action)).not.toContain("complete");
+
+  tauri.todoUpdateOccurrenceOverride.mockResolvedValueOnce({
+    todoId: 5,
+    revision: 106,
+    before: { seriesId: "q", occurrenceDate: "2026-11-05", beforeState: null },
+    occurrenceDate: "2026-11-05",
+    state: { completedAt: 1700000000000, skipped: false, scheduledAt: null },
+  });
+  expect(
+    await run(setTodoCompletedTool, {
+      taskRef: "5",
+      revision: "105",
+      completed: true,
+      occurrence: "2026-11-05",
+    })
+  ).toMatchObject({ success: true, occurrence: "2026-11-05" });
+  expect(tauri.todoUpdateOccurrenceOverride).toHaveBeenCalledWith(
+    {
+      todoId: 5,
+      occurrenceDate: "2026-11-05",
+      action: "patch",
+      expectedRevision: 105,
+      completed: true,
+    },
+    expect.objectContaining({ database: "data.db", generation: "gen" })
+  );
 });
 
 it("create_calendar_event：全天 end 不含当天，定时须晚于开始，系统日历不可写", async () => {
@@ -184,11 +236,17 @@ it("create_calendar_event：全天 end 不含当天，定时须晚于开始，�
     { id: 3, title: "待办", isInSystemGroup: true, archived: false },
     { id: 4, title: "个人", isInSystemGroup: false, archived: false },
   ]);
-  tauri.calendarEventCreate.mockImplementation(async payload => ({
-    id: 11,
-    calendarTitle: "个人",
-    isInSystemEvent: false,
-    ...payload,
+  tauri.todoAssistantChange.mockImplementation(async (_action, { payload }) => ({
+    value: {
+      event: {
+        id: 11,
+        calendarTitle: "个人",
+        isInSystemEvent: false,
+        ...payload,
+      },
+      reminders: [],
+    },
+    undo: { before: { type: "delete_created_event" } },
   }));
   await run(createCalendarEventTool, {
     title: "出差",
@@ -196,15 +254,21 @@ it("create_calendar_event：全天 end 不含当天，定时须晚于开始，�
     end: "2026-11-05",
     allDay: true,
   });
-  expect(tauri.calendarEventCreate).toHaveBeenLastCalledWith({
-    calendarId: 4,
-    title: "出差",
-    startDate: day(2026, 11, 2),
-    endDate: day(2026, 11, 4),
-    startTime: null,
-    endTime: null,
-    allDay: true,
-  });
+  expect(tauri.todoAssistantChange).toHaveBeenLastCalledWith(
+    "createEvent",
+    expect.objectContaining({
+      payload: {
+        calendarId: 4,
+        title: "出差",
+        startDate: day(2026, 11, 2),
+        endDate: day(2026, 11, 4),
+        startTime: null,
+        endTime: null,
+        allDay: true,
+      },
+    }),
+    expect.objectContaining({ database: "data.db", generation: "gen" })
+  );
   const meeting = await run(createCalendarEventTool, {
     title: "评审",
     start: "2026-10-30T10:30",
@@ -229,4 +293,19 @@ it("create_calendar_event：全天 end 不含当天，定时须晚于开始，�
       calendarId: "3",
     })
   ).toMatchObject({ errorCode: "CALENDAR_NOT_FOUND" });
+});
+
+it("查询结束前取消执行不会继续发出写命令", async () => {
+  const cancel = new AbortController();
+  tauri.todoGetItemById.mockImplementationOnce(async () => {
+    cancel.abort();
+    return item(1);
+  });
+  await expect(
+    updateTodoTool.execute(
+      { taskRef: "1", revision: "101", patch: { title: "新" } },
+      { ...context, signal: cancel.signal }
+    )
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(tauri.todoAssistantChange).not.toHaveBeenCalled();
 });

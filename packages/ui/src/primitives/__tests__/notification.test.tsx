@@ -114,8 +114,9 @@ describe("Notification 作答", () => {
     expect(cards()).toHaveLength(0);
   });
 
-  it.each(["按钮", "正文"])("从%s查看失败时显示错误并解锁", async entry => {
+  it.each(["按钮", "正文"])("从%s查看失败后可关闭通知，不再重复打开目标", async entry => {
     let fail!: (err: unknown) => void;
+    const openTarget = vi.fn(() => new Promise<void>((_r, reject) => (fail = reject)));
     act(
       () =>
         void notify({
@@ -128,7 +129,7 @@ describe("Notification 作答", () => {
               label: "查看详情",
               primary: true,
               reveal: true,
-              onClick: () => new Promise<void>((_r, reject) => (fail = reject)),
+              onClick: openTarget,
             },
           ],
         })
@@ -140,7 +141,76 @@ describe("Notification 作答", () => {
     act(() => fail(new Error("网络不可用")));
     await flush();
     expect(titles()[0]).toContain("网络不可用");
-    expect(button("查看详情").disabled).toBe(false);
+    act(() => cards()[0].querySelector("p")?.click());
+    expect(openTarget).toHaveBeenCalledTimes(1);
+    act(() => button("关闭").click());
+    advance(LEAVE_BUFFER);
+    expect(cards()).toHaveLength(0);
+  });
+
+  it("查看同步失败后关闭按钮不再执行打开动作", () => {
+    const openTarget = vi.fn(() => {
+      throw new Error("目标不存在");
+    });
+    act(() => {
+      notify({
+        title: "转录完成",
+        actions: [{ label: "查看", reveal: true, onClick: openTarget }],
+      });
+    });
+
+    act(() => button("查看").click());
+    act(() => button("关闭").click());
+    advance(LEAVE_BUFFER);
+
+    expect(openTarget).toHaveBeenCalledTimes(1);
+    expect(cards()).toHaveLength(0);
+  });
+
+  it("查看失败后更新通知可以重新打开新目标", async () => {
+    const openTarget = vi.fn();
+    let id = "";
+    act(() => {
+      id = notify({
+        title: "转录完成",
+        actions: [
+          {
+            label: "查看",
+            reveal: true,
+            onClick: () => Promise.reject(new Error("目标不存在")),
+          },
+        ],
+      });
+    });
+    act(() => button("查看").click());
+    await flush();
+    act(() => {
+      notify.update(id, { actions: [{ label: "查看", reveal: true, onClick: openTarget }] });
+    });
+    act(() => button("查看").click());
+
+    expect(openTarget).toHaveBeenCalledTimes(1);
+    advance(LEAVE_BUFFER);
+    expect(cards()).toHaveLength(0);
+  });
+
+  it("非查看动作失败后仍可重试", async () => {
+    const retry = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("网络不可用"))
+      .mockResolvedValueOnce(undefined);
+    act(() => {
+      notify({ title: "发布失败", actions: [{ label: "重试", onClick: retry }] });
+    });
+
+    act(() => button("重试").click());
+    await flush();
+    act(() => button("重试").click());
+    await flush();
+    advance(LEAVE_BUFFER);
+
+    expect(retry).toHaveBeenCalledTimes(2);
+    expect(cards()).toHaveLength(0);
   });
 
   it("同步动作：点击即离场", () => {

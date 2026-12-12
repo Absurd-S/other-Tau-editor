@@ -290,7 +290,7 @@ try {
           name: `@xiongtao.xt/tau-${name}`,
           version,
           license: "MIT",
-          repository: { type: "git", url: "git+https://github.com/LastKnightCoder/editor.git" },
+          repository: { type: "git", url: "git+https://github.com/LastKnightCoder/tau.git" },
           publishConfig: { access: "public", registry: "https://registry.npmjs.org" },
           type: "module",
           description: "Tau 插件作者类型契约；插件实现由宿主提供，发布数据客户端可独立使用",

@@ -1,10 +1,15 @@
 import React, { useMemo } from "react";
 import { ExternalLink, PanelRight } from "lucide-react";
-import { CellValue, ColumnDef } from "@tau/database";
-import { normalizeUrl } from "@tau/database";
+import {
+  CellValue,
+  ColumnDef,
+  normalizeUrl,
+  TABLE_CELL_FLOATING_ACTION_CLASS,
+  TABLE_CELL_FULL_CLASS,
+} from "@tau/database";
 import { useMemoizedFn } from "ahooks";
 import { openExternal } from "@/commands";
-import { Tooltip, toast } from "@tau/ui";
+import { cn, Tooltip, toast } from "@tau/ui";
 import { openWebInDock } from "@/features/web/openInDock";
 
 const Renderer: React.FC<{
@@ -36,15 +41,18 @@ const Renderer: React.FC<{
   }
 
   return (
-    <div className="relative flex h-full w-full items-center" data-web-link={url}>
-      <div className="max-w-full truncate px-2">
+    <div className={cn("relative", TABLE_CELL_FULL_CLASS)} data-web-link={url}>
+      <div className="flex min-h-[22px] max-w-full min-w-0 items-center truncate px-2">
         <span className="text-accent-text text-tau-body cursor-text truncate underline decoration-1 select-text">
           {String(value)}
         </span>
       </div>
 
       <div
-        className="bg-surface-hover text-ink-2 rounded-tau-sm absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-1 px-1.5 py-1"
+        className={cn(
+          "bg-surface-hover text-ink-2 rounded-tau-sm absolute right-1 flex items-center gap-1 px-1.5 py-1",
+          TABLE_CELL_FLOATING_ACTION_CLASS
+        )}
         onDoubleClick={e => {
           e.stopPropagation();
           e.preventDefault();

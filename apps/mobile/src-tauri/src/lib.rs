@@ -1,4 +1,5 @@
 mod ai;
+mod ai_fetch;
 mod ai_settings;
 mod app_feedback;
 mod app_update;
@@ -6,6 +7,7 @@ mod audio_transcode;
 mod chunked_sync;
 mod collaboration;
 mod collaboration_assets;
+mod content_export;
 mod content_history;
 mod data_change_scope;
 mod database;
@@ -17,6 +19,7 @@ mod history_resources;
 mod history_retention;
 mod image_settings;
 mod incoming_file;
+mod incoming_share;
 #[cfg(target_os = "ios")]
 mod ios_input_accessory;
 mod library_files;
@@ -35,6 +38,7 @@ mod plugin_socket;
 mod plugin_transport;
 mod plugins;
 mod provider_settings;
+mod public_share;
 mod reading_font;
 mod recording;
 mod remote_resource_cache;
@@ -44,6 +48,7 @@ mod resource_upload;
 mod setting;
 mod sync;
 mod tts_settings;
+mod widget_bridge;
 
 use rusqlite::ffi::sqlite3_auto_extension;
 use sqlite_vec::sqlite3_vec_init;
@@ -122,6 +127,14 @@ pub fn run() {
             ai::ai_http_response,
             ai::ai_http_read,
             ai::ai_http_cancel,
+            ai_fetch::ai_http_fetch,
+            database::todo_delete_group,
+            database::todo_convert_event_to_todo,
+            database::todo_unlink_schedule,
+            database::todo_update_occurrence_override,
+            database::todo_set_assistant_recurrence,
+            database::todo_assistant_change,
+            database::todo_assistant_group_preview,
             logger::app_log,
             app_feedback::app_feedback_image_write,
             app_feedback::app_feedback_image_discard,
@@ -219,6 +232,8 @@ pub fn run() {
             database::set_active_database,
             database::get_home_stats,
             database::get_cards_overview,
+            database::get_batch_items,
+            database::get_card_tags,
             database::search_all_content,
             database::get_card_detail,
             database::get_content_detail,
@@ -270,7 +285,10 @@ pub fn run() {
             database::database_generation,
             database::update_content,
             database::update_card_tags,
+            database::update_card_top,
             database::update_card_links,
+            database::add_content_link,
+            database::remove_content_link,
             database::get_cards_by_ids,
             database::delete_card,
             database::entity_context_get,
@@ -282,6 +300,7 @@ pub fn run() {
             database::diary_list_entries,
             database::diary_get_entry,
             database::diary_upsert_entry,
+            database::diary_append_segment,
             database::diary_delete_entry,
             database::diary_delete_segment,
             database::diary_get_tag_settings,
@@ -337,6 +356,7 @@ pub fn run() {
             database::todo_uncomplete_recurrence,
             database::todo_skip_recurrence,
             database::article_list,
+            database::article_list_tags,
             database::article_get,
             database::article_create,
             database::article_update,
@@ -350,6 +370,9 @@ pub fn run() {
             database::project_item_create,
             database::project_item_update,
             database::project_item_delete,
+            database::project_item_link,
+            database::project_item_remove_at,
+            database::project_item_move,
             database::pomodoro_list_presets,
             database::pomodoro_create_preset,
             database::pomodoro_update_preset,
@@ -359,6 +382,7 @@ pub fn run() {
             database::pomodoro_get_active_session,
             database::pomodoro_get_live_snapshot,
             database::pomodoro_start_session,
+            database::pomodoro_update_binding,
             database::pomodoro_pause_session,
             database::pomodoro_resume_session,
             database::pomodoro_stop_session,
@@ -385,6 +409,7 @@ pub fn run() {
             database::pomodoro_summary_today,
             database::pomodoro_summary_total,
             database::pomodoro_summary_daily,
+            database::pomodoro_summary_by_target,
             database::flashcard_list_decks,
             database::flashcard_create_deck,
             database::flashcard_update_deck,
@@ -420,6 +445,8 @@ pub fn run() {
             resource_upload::read_resource_bytes,
             resource_upload::read_image_resource,
             resource_upload::read_resource_thumb,
+            content_export::export_share_file,
+            content_export::export_save_image,
             remote_resource_cache::remote_resource_to_local,
             recording::recording_start,
             recording::recording_pause,
@@ -479,6 +506,33 @@ pub fn run() {
             database::collab_unbind_content,
             database::collab_project_content,
             incoming_file::incoming_file_take,
+            incoming_share::incoming_share_take,
+            incoming_share::incoming_share_commit_attachment,
+            incoming_share::incoming_share_read_image_data_url,
+            incoming_share::incoming_share_acknowledge,
+            incoming_share::incoming_share_release,
+            widget_bridge::quick_action_take,
+            widget_bridge::widget_snapshot_update,
+            public_share::public_share_content_status,
+            public_share::public_share_get_state,
+            public_share::public_share_overview,
+            public_share::public_share_start_pairing,
+            public_share::public_share_poll_pairing,
+            public_share::public_share_cancel_pairing,
+            public_share::public_share_decide_pairing,
+            public_share::public_share_list_devices,
+            public_share::public_share_revoke_device,
+            public_share::public_share_publish,
+            public_share::public_share_check_operation,
+            public_share::public_share_cancel,
+            database::random_walk_daily_deck,
+            database::random_walk_daily_advance,
+            database::random_walk_daily_reroll,
+            database::random_walk_pick,
+            database::random_walk_get,
+            database::random_walk_neighbors,
+            database::random_walk_mark_seen,
+            database::random_walk_mute,
             request_background
         ])
         .setup(|app| {
@@ -486,10 +540,16 @@ pub fn run() {
             logger::init(app.handle());
             history_preparation::start(app.handle().clone());
             database::register_pomodoro_live_app(app.handle().clone());
+            {
+                use tauri::Manager;
+                app.manage(incoming_share::StagedShareBatches::default());
+                app.manage(widget_bridge::PendingQuickActions::default());
+            }
             #[cfg(target_os = "ios")]
             {
                 use tauri::Manager;
-                app.manage(incoming_file::PendingIncomingFile::default());
+                app.manage(incoming_share::PendingIncomingShare::default());
+                widget_bridge::install_ios_shortcut_handler(app.handle());
                 if let Some(main_webview) = app.get_webview_window("main") {
                     let _ = main_webview
                         .with_webview(|webview| ios_input_accessory::hide(webview.inner()));
@@ -509,9 +569,21 @@ pub fn run() {
                 use tauri::Emitter;
                 let _ = _app.emit("app-foreground", ());
             }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if matches!(
+                _event,
+                tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::Suspended,
+                    ..
+                }
+            ) {
+                use tauri::Emitter;
+                let _ = _app.emit("app-background", ());
+            }
             #[cfg(target_os = "ios")]
             if let tauri::RunEvent::Opened { urls } = _event {
-                incoming_file::receive_opened(_app, urls);
+                widget_bridge::receive_ios_opened(_app, &urls);
+                incoming_share::receive_ios_opened(_app, &urls);
             }
         });
 }

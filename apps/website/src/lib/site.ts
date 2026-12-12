@@ -1,5 +1,5 @@
 /** 首页与文档页共用的站点入口：顶部导航、页脚与 GitHub 链接都从这里取 */
-export const GITHUB_REPO = "LastKnightCoder/editor";
+export const GITHUB_REPO = "LastKnightCoder/tau";
 export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
 const PLUGIN_CENTER_URL = "https://plugins.taunote.app";
 const DOCS_PATH = "/docs/";

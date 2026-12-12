@@ -680,39 +680,58 @@ pub async fn read_image_resource(
     window: WebviewWindow,
     database: String,
     path: String,
+    max_bytes: Option<u64>,
 ) -> Result<String, String> {
     window_allowed(&window)?;
     let token = crate::plugin_transport::host_token(&database)?;
     tauri::async_runtime::spawn_blocking(move || {
         crate::plugin_transport::with_database(&token, &database, || Ok(()))?;
         let root = resolve_app_dir(&app)?;
-        let path = Path::new(&path);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
+        let normalized = path.trim().strip_prefix("~/.editor/").or_else(|| {
+            path.trim().strip_prefix("/resources/").map(|rest| {
+                let _ = rest;
+                path.trim().trim_start_matches('/')
+            })
+        });
+        let path = if let Some(rel) = normalized {
+            root.join(rel)
         } else {
-            root.join(path)
+            let p = Path::new(path.trim());
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            }
         };
         let canonical = resolve_resource_path(&app, &path.to_string_lossy())?;
         let size = fs::metadata(&canonical)
             .map_err(|_| "无法读取参考图片")?
             .len();
-        if size == 0 || size > 128 * 1024 * 1024 {
-            return Err("参考图片大小必须在 1 字节到 128 MiB 之间".into());
+        let limit = max_bytes.unwrap_or(u64::MAX).min(128 * 1024 * 1024);
+        let too_large = || format!("RESPONSE_TOO_LARGE: 图片体积超过上限 ({limit} bytes)");
+        if size == 0 {
+            return Err("参考图片不能为空".into());
+        }
+        if size > limit {
+            return Err(too_large());
         }
         let mut bytes = Vec::with_capacity(size as usize);
         fs::File::open(canonical)
             .map_err(|_| "无法读取参考图片")?
-            .take(128 * 1024 * 1024 + 1)
+            .take(limit + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| "无法读取参考图片")?;
-        if bytes.len() > 128 * 1024 * 1024 {
-            return Err("参考图片不能超过 128 MiB".into());
+        if bytes.len() as u64 > limit {
+            return Err(too_large());
         }
         if !matches!(
             image::guess_format(&bytes),
-            Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+            Ok(image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Gif)
         ) {
-            return Err("参考图只支持 PNG、JPEG 或 WebP".into());
+            return Err("参考图只支持 PNG、JPEG、WebP 或 GIF".into());
         }
         crate::plugin_transport::with_database(&token, &database, || {
             Ok(base64::engine::general_purpose::STANDARD.encode(bytes))

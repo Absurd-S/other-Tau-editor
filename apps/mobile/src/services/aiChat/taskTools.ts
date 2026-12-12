@@ -1,5 +1,4 @@
-// 待办与日程工具：与桌面同名、入参取桌面 schema 的子集，执行端是应用自己页面用的原生命令。
-// 手机端只处理独立待办（不含卡片里的勾选项），不支持周期规则、单次实例与撤销；描述里写明。
+// 待办与日程工具：与桌面同名同义，支持独立待办、周期任务、正文待办、提醒与操作回滚。
 
 import * as tauri from "../tauri";
 import { invalidateCalendarQueries } from "../../features/calendar/cache";
@@ -7,6 +6,16 @@ import { getQueryClient } from "../../router/query/PageQueryProvider";
 import type { TodoItem, TodoPriority } from "../../types";
 import { TODO_PRIORITIES } from "../../types";
 import type { CalendarEvent } from "../../features/calendar/types";
+import { TASK_COMPLETION_TOOLS, recurrenceRuleSchema } from "./taskCompletionTools";
+import {
+  dateOnlyReminder,
+  describeRecurrenceRule,
+  formatReminderOffsets,
+  type RecurrenceRuleInput,
+} from "./taskLabels";
+import { assertTaskWrite, guardTaskWrite, recordTaskOperation } from "./taskOperationLog";
+import type { ContentWriteContext } from "../content-write-context";
+import { resolveContentOwner } from "./readTools";
 import { failure, integer, objectSchema, ok, text, type HostTool } from "./tool";
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -26,6 +35,18 @@ const tagsSchema = {
   maxItems: 50,
   description: "标签文本数组",
 };
+const reminderOffsetsSchema = {
+  type: "array",
+  items: { type: "integer", minimum: -86399999, maximum: Number.MAX_SAFE_INTEGER },
+  maxItems: 10,
+  description:
+    "提醒偏移毫秒数组。定时事项用非负提前量，900000=提前15分钟。全天按当天零点计算，-32400000=当天09:00。周期待办仅支持当天时刻（-86399999 至 0）。",
+};
+
+function parseReminderOffsets(value: unknown): number[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v));
+}
 
 function parsePriority(value: unknown): TodoPriority | undefined {
   if (typeof value !== "string") return undefined;
@@ -45,7 +66,10 @@ function prevLocalDay(dayMs: number): number {
 }
 
 function refreshTodos() {
-  void getQueryClient().invalidateQueries({ queryKey: ["todo"] });
+  const qc = getQueryClient();
+  void qc.invalidateQueries({ queryKey: ["todo"] });
+  void qc.invalidateQueries({ queryKey: ["docTasks"] });
+  void qc.invalidateQueries({ queryKey: ["reminders"] });
   void invalidateCalendarQueries();
 }
 
@@ -57,7 +81,7 @@ export function parseLocal(value: string): { day: number; minutes: number | null
   const day = new Date(Number(y), Number(m) - 1, Number(d));
   if (day.getMonth() !== Number(m) - 1 || day.getDate() !== Number(d)) return null;
   const minutes = hh === undefined ? null : Number(hh) * 60 + Number(mm);
-  if (minutes !== null && (minutes < 0 || minutes >= 24 * 60)) return null;
+  if (minutes !== null && (Number(mm) >= 60 || minutes < 0 || minutes >= 24 * 60)) return null;
   return { day: day.getTime(), minutes };
 }
 
@@ -68,7 +92,7 @@ const toEpoch = (value: string) => {
 
 const pad = (value: number) => String(value).padStart(2, "0");
 function formatLocal(epoch: number | null | undefined, withTime = true) {
-  if (!epoch) return null;
+  if (epoch == null) return null;
   const d = new Date(epoch);
   const day = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   return withTime && (d.getHours() || d.getMinutes())
@@ -81,7 +105,24 @@ const minutesText = (minutes: number | null) =>
 /** 版本：桌面以 revision 防止覆盖他人修改，手机端用 updateTime 承担同一语义 */
 const revisionOf = (item: { updateTime: number }) => String(item.updateTime);
 
-export function todoView(item: TodoItem, groups: Map<number, string>) {
+export function todoView(item: TodoItem, groups: Map<number, string>, reminderOffsets?: number[]) {
+  const recurrence = item.recurrence
+    ? {
+        type: item.recurrence.type,
+        interval: item.recurrence.interval,
+        weekdays: item.recurrence.weekdays ?? undefined,
+        monthDay: item.recurrence.monthDay ?? undefined,
+        yearMonth: item.recurrence.yearMonth ?? undefined,
+        yearDay: item.recurrence.yearDay ?? undefined,
+        excludeHolidays: item.recurrence.excludeHolidays,
+        endDate: formatLocal(item.recurrence.endDate, false),
+        maxOccurrences: item.recurrence.maxOccurrences,
+      }
+    : undefined;
+  const recurrenceSummary = recurrence ? describeRecurrenceRule(recurrence) : undefined;
+  const reminderSummary = reminderOffsets?.length
+    ? formatReminderOffsets(reminderOffsets, undefined, dateOnlyReminder(item.dueAt, !!recurrence))
+    : undefined;
   return {
     taskRef: String(item.id),
     revision: revisionOf(item),
@@ -96,13 +137,19 @@ export function todoView(item: TodoItem, groups: Map<number, string>) {
     group: groups.get(item.groupId) ?? null,
     parentRef: item.parentId === null ? null : String(item.parentId),
     recurring: !!item.recurrence,
+    ...(recurrenceSummary ? { recurrenceSummary, recurrence } : {}),
+    ...(reminderOffsets ? { reminderOffsets } : {}),
+    ...(reminderSummary ? { reminderSummary } : {}),
     source: "todo",
   };
 }
 
-export function eventView(event: CalendarEvent) {
+export function eventView(event: CalendarEvent, reminderOffsets?: number[]) {
   const start = formatLocal(event.startDate, false)!;
   const end = formatLocal(event.endDate ?? event.startDate, false)!;
+  const reminderSummary = reminderOffsets?.length
+    ? formatReminderOffsets(reminderOffsets, undefined, event.allDay)
+    : undefined;
   return {
     eventId: String(event.id),
     revision: String(event.updateTime),
@@ -114,6 +161,8 @@ export function eventView(event: CalendarEvent) {
     calendar: event.calendarTitle,
     ...(event.location ? { location: event.location } : {}),
     ...(event.todoItemId != null ? { todoItemId: String(event.todoItemId) } : {}),
+    ...(reminderOffsets ? { reminderOffsets } : {}),
+    ...(reminderSummary ? { reminderSummary } : {}),
     system: event.isInSystemEvent,
   };
 }
@@ -126,15 +175,18 @@ async function loadTodos(includeArchived = false) {
   return { groups: new Map(groups.map(group => [group.id, group.title])), items };
 }
 
-async function findTodo(input: Record<string, unknown>) {
+async function findTodo(input: Record<string, unknown>, scope: ContentWriteContext) {
   const id = Number(text(input, "taskRef"));
   if (!Number.isSafeInteger(id)) return { error: failure("TASK_NOT_FOUND", "taskRef 无效") };
-  const [groupsList, item] = await Promise.all([tauri.todoListGroups(), tauri.todoGetItemById(id)]);
+  const [groupsList, item] = await Promise.all([
+    tauri.todoAssistantGroups(scope),
+    tauri.todoGetItemById(id, scope),
+  ]);
   const groups = new Map(groupsList.map(group => [group.id, group.title]));
   if (!item)
     return { error: failure("TASK_NOT_FOUND", "待办不存在或已删除", { taskRef: String(id) }) };
   const revision = text(input, "revision");
-  if (revision !== undefined && revision !== revisionOf(item))
+  if (revision !== revisionOf(item))
     return {
       error: failure("TASK_REVISION_CONFLICT", "待办已被修改，请先用 query_todos 取得最新版本", {
         current: todoView(item, groups),
@@ -147,8 +199,14 @@ export const queryTodosTool: HostTool = {
   name: "query_todos",
   risk: "read",
   description:
-    "查询独立待办，返回可操作身份（taskRef）和版本（revision）。手机端不含卡片正文里的勾选项与周期实例；复杂聚合用 sql_query。",
+    "查询独立待办、周期待办及笔记正文待办（source=document），返回可操作身份（taskRef）和版本（revision）。复杂聚合用 sql_query。",
   inputSchema: objectSchema({
+    source: {
+      type: "string",
+      enum: ["all", "todo", "document"],
+      description: "来源筛选：todo 独立待办（默认），document 笔记正文勾选框待办，all 两者一起",
+    },
+    contentId: { type: "integer", minimum: 1, description: "限定正文待办所属 contents.id" },
     keyword: { type: "string", description: "标题或标签关键词" },
     completed: { type: "boolean", description: "按完成状态筛选" },
     archived: { type: "boolean", description: "是否包含归档，默认 false" },
@@ -162,8 +220,51 @@ export const queryTodosTool: HostTool = {
     pageSize: { type: "integer", minimum: 1, maximum: 100 },
   }),
   execute: async input => {
-    const { groups, items } = await loadTodos(input.archived === true);
+    const source = text(input, "source") ?? (integer(input, "contentId") ? "document" : "todo");
     const keyword = text(input, "keyword")?.trim().toLowerCase();
+    const contentIdFilter = integer(input, "contentId");
+    const pageSize = Math.min(Math.max(integer(input, "pageSize") ?? 50, 1), 100);
+
+    const loadDocTasks = async () => {
+      const raw = await tauri.docTasksList();
+      return raw
+        .filter(doc => {
+          if (contentIdFilter && doc.contentId !== contentIdFilter) return false;
+          if (typeof input.completed === "boolean" && doc.checked !== input.completed) return false;
+          if (
+            keyword &&
+            !doc.title.toLowerCase().includes(keyword) &&
+            !doc.sourceTitle.toLowerCase().includes(keyword)
+          ) {
+            return false;
+          }
+          return true;
+        })
+        .map(doc => ({
+          taskRef: `doc:${doc.contentId}:${doc.taskId}`,
+          taskId: doc.taskId,
+          contentId: doc.contentId,
+          title: doc.title,
+          completed: doc.checked,
+          source: "document" as const,
+          sourceKind: doc.sourceKind,
+          sourceId: doc.sourceId,
+          sourceTitle: doc.sourceTitle,
+        }));
+    };
+
+    if (source === "document") {
+      const docItems = await loadDocTasks();
+      return ok({
+        success: true,
+        source: "document",
+        total: docItems.length,
+        items: docItems.slice(0, pageSize),
+        truncated: docItems.length > pageSize,
+      });
+    }
+
+    const { groups, items } = await loadTodos(input.archived === true);
     const wantedPriority = parsePriority(input.priority);
     const wantedTags = parseTags(input.tags) ?? [];
     const start = text(input, "start");
@@ -201,12 +302,15 @@ export const queryTodosTool: HostTool = {
           ? b.updateTime - a.updateTime
           : (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity)
     );
-    const pageSize = Math.min(Math.max(integer(input, "pageSize") ?? 50, 1), 100);
+    const todoViews = list.slice(0, pageSize).map(item => todoView(item, groups));
+    const docItems = source === "all" ? await loadDocTasks() : [];
+    const combined = source === "all" ? [...todoViews, ...docItems].slice(0, pageSize) : todoViews;
     return ok({
       success: true,
-      total: list.length,
-      items: list.slice(0, pageSize).map(item => todoView(item, groups)),
-      truncated: list.length > pageSize,
+      source,
+      total: list.length + docItems.length,
+      items: combined,
+      truncated: list.length + docItems.length > pageSize,
       groups: [...groups].map(([id, title]) => ({ groupId: String(id), title })),
     });
   },
@@ -243,7 +347,7 @@ const queryCalendarEventsTool: HostTool = {
     return ok({
       success: true,
       total: events.length,
-      events: events.slice(0, 100).map(eventView),
+      events: events.slice(0, 100).map(event => eventView(event)),
       calendars: calendars.map(calendar => ({
         calendarId: String(calendar.id),
         title: calendar.title,
@@ -256,7 +360,8 @@ const queryCalendarEventsTool: HostTool = {
 export const createTodoTool: HostTool = {
   name: "create_todo",
   risk: "write",
-  description: "创建独立待办，可设截止时间、优先级与标签。手机端暂不支持周期规则与写入卡片正文。",
+  description:
+    "创建独立待办，可设截止时间、优先级、标签、提醒（reminderOffsets）与周期规则（recurrence）。",
   inputSchema: objectSchema(
     {
       title: { type: "string", maxLength: 500 },
@@ -268,13 +373,16 @@ export const createTodoTool: HostTool = {
       dueAt: { ...time, description: "截止时间，" + time.description },
       priority: prioritySchema,
       tags: tagsSchema,
+      reminderOffsets: reminderOffsetsSchema,
+      recurrence: recurrenceRuleSchema,
     },
     ["title"]
   ),
-  execute: async input => {
+  execute: async (input, context) => {
     const title = text(input, "title")?.trim();
     if (!title) return failure("INVALID_TITLE", "标题不能为空");
-    const groups = await tauri.todoListGroups();
+    const writeContext = await guardTaskWrite(context);
+    const groups = await tauri.todoAssistantGroups(writeContext, false);
     const usable = groups.filter(group => !group.isArchived && !group.isSystem);
     const groupId = text(input, "groupId")
       ? Number(text(input, "groupId"))
@@ -290,19 +398,79 @@ export const createTodoTool: HostTool = {
     if (input.priority !== undefined && !priority)
       return failure("INVALID_PRIORITY", "priority 必须是 none / low / medium / high");
     const tags = parseTags(input.tags);
+    const reminderOffsets = parseReminderOffsets(input.reminderOffsets);
+    const recurrence =
+      input.recurrence && typeof input.recurrence === "object"
+        ? (input.recurrence as RecurrenceRuleInput)
+        : undefined;
     const parent = text(input, "parentRef") ? Number(text(input, "parentRef")) : null;
-    const created = await tauri.todoCreateItem({
+    if (parent !== null && (!Number.isSafeInteger(parent) || parent <= 0))
+      return failure("INVALID_PARENT", "父待办 ID 无效");
+    const payload = {
       groupId: groupId!,
       parentId: parent,
       title,
-      type: dueAt != null ? "deadline" : "normal",
+      type: recurrence ? "recurring" : dueAt != null ? "deadline" : "normal",
       dueAt,
       ...(priority ? { priority } : {}),
       ...(tags ? { tags } : {}),
+      descriptionCount: 0,
+    } as const;
+    let rule;
+    if (recurrence) {
+      const startEpoch =
+        (recurrence.startDate ? toEpoch(recurrence.startDate) : null) ??
+        dueAt ??
+        new Date(new Date().setHours(0, 0, 0, 0)).getTime();
+      const endEpoch = recurrence.endDate ? toEpoch(recurrence.endDate) : null;
+      if (
+        (recurrence.startDate !== undefined && !parseLocal(recurrence.startDate)) ||
+        (recurrence.endDate != null && !parseLocal(recurrence.endDate))
+      ) {
+        return failure("INVALID_TIME", "周期日期格式无效");
+      }
+      rule = {
+        todoItemId: 0,
+        type: recurrence.type,
+        interval: recurrence.interval ?? 1,
+        weekdays: recurrence.weekdays ?? null,
+        monthDay: recurrence.monthDay ?? null,
+        yearMonth: recurrence.yearMonth ?? null,
+        yearDay: recurrence.yearDay ?? null,
+        excludeHolidays: recurrence.excludeHolidays ?? false,
+        startDate: startEpoch,
+        endDate: endEpoch,
+        maxOccurrences: recurrence.maxOccurrences ?? null,
+      };
+    }
+    assertTaskWrite(context, writeContext);
+    const {
+      value: { item: created, reminders },
+      undo,
+    } = await tauri.todoAssistantChange(
+      "createTodo",
+      { payload, recurrence: rule, reminders: reminderOffsets },
+      writeContext
+    );
+    assertTaskWrite(context, writeContext);
+    const op = recordTaskOperation({
+      databaseName: writeContext.database,
+      generation: writeContext.generation,
+      toolName: "create_todo",
+      kind: "todo",
+      entityId: created.id,
+      title: created.title,
+      summary: `新建待办「${created.title}」`,
+      undo,
     });
     refreshTodos();
     const map = new Map(groups.map(group => [group.id, group.title]));
-    return ok({ success: true, operation: "create_todo", item: todoView(created, map) });
+    return ok({
+      success: true,
+      operation: "create_todo",
+      operationId: op.operationId,
+      item: todoView(created, map, reminders),
+    });
   },
 };
 
@@ -310,7 +478,7 @@ export const updateTodoTool: HostTool = {
   name: "update_todo",
   risk: "write",
   description:
-    "修改待办标题、截止时间、优先级或标签。省略不改，dueAt=null 清空。须带 query_todos 返回的 revision。",
+    "修改待办标题、截止时间、优先级、标签或提醒（reminderOffsets）。省略不改，dueAt=null 清空。须带 query_todos 返回的 revision。",
   inputSchema: objectSchema(
     {
       taskRef: { type: "string" },
@@ -320,12 +488,14 @@ export const updateTodoTool: HostTool = {
         dueAt: { anyOf: [time, { type: "null" }] },
         priority: prioritySchema,
         tags: tagsSchema,
+        reminderOffsets: reminderOffsetsSchema,
       }),
     },
     ["taskRef", "revision", "patch"]
   ),
-  execute: async input => {
-    const found = await findTodo(input);
+  execute: async (input, context) => {
+    const writeContext = await guardTaskWrite(context);
+    const found = await findTodo(input, writeContext);
     if (found.error) return found.error;
     const patch = (input.patch ?? {}) as Record<string, unknown>;
     const next: Parameters<typeof tauri.todoUpdateItem>[0] = { id: found.item.id };
@@ -353,12 +523,36 @@ export const updateTodoTool: HostTool = {
       if (!tags) return failure("INVALID_TAGS", "tags 必须是字符串数组");
       next.tags = tags;
     }
-    const updated = await tauri.todoUpdateItem(next);
+    const reminderOffsets = parseReminderOffsets(patch.reminderOffsets);
+    assertTaskWrite(context, writeContext);
+    const {
+      value: { item: updated, reminders },
+      undo,
+    } = await tauri.todoAssistantChange(
+      "updateTodo",
+      { payload: next, expectedRevision: found.item.updateTime, reminders: reminderOffsets },
+      writeContext
+    );
+    assertTaskWrite(context, writeContext);
+    const op = recordTaskOperation({
+      databaseName: writeContext.database,
+      generation: writeContext.generation,
+      toolName: "update_todo",
+      kind: "todo",
+      entityId: found.item.id,
+      title: updated.title,
+      summary: `修改待办「${updated.title}」`,
+      undo,
+    });
     refreshTodos();
-    // before 只给对话界面画「旧值 → 新值」，不进模型看到的结果
     return ok(
-      { success: true, operation: "update_todo", item: todoView(updated, found.groups) },
-      { before: todoView(found.item, found.groups) }
+      {
+        success: true,
+        operation: "update_todo",
+        operationId: op.operationId,
+        item: todoView(updated, found.groups, reminders),
+      },
+      { before: todoView(found.item, found.groups, undo.before.reminders) }
     );
   },
 };
@@ -366,23 +560,148 @@ export const updateTodoTool: HostTool = {
 export const setTodoCompletedTool: HostTool = {
   name: "set_todo_completed",
   risk: "write",
-  description: "完成或恢复待办（子待办一并处理）。手机端不支持完成周期任务的单次实例。",
+  description:
+    "完成或恢复待办。独立与周期待办须传查询返回的 revision，周期单次实例另须传 occurrence（YYYY-MM-DD）。笔记正文待办传 taskRef=doc:<contentId>:<taskId>。",
   inputSchema: objectSchema(
-    { taskRef: { type: "string" }, revision: { type: "string" }, completed: { type: "boolean" } },
-    ["taskRef", "revision", "completed"]
+    {
+      taskRef: { type: "string" },
+      revision: { type: "string" },
+      completed: { type: "boolean" },
+      occurrence: { type: "string", description: "周期任务单次实例日期 YYYY-MM-DD" },
+    },
+    ["taskRef", "completed"]
   ),
-  execute: async input => {
-    const found = await findTodo(input);
-    if (found.error) return found.error;
-    if (found.item.recurrence)
-      return failure("RECURRING_UNSUPPORTED", "手机端暂不支持完成周期任务的单次实例");
+  execute: async (input, context) => {
     if (typeof input.completed !== "boolean") return failure("INVALID_INPUT", "completed 必填");
-    await tauri.todoToggleCompleteCascade({ id: found.item.id, isCompleted: input.completed });
+    const writeContext = await guardTaskWrite(context);
+    const rawRef = text(input, "taskRef") ?? "";
+    const docMatch = /^doc:(\d+):(.+)$/.exec(rawRef);
+    if (docMatch) {
+      const contentId = Number(docMatch[1]);
+      const taskId = docMatch[2];
+      const binding = await tauri.collabGetBinding(contentId);
+      if (binding)
+        return failure("COLLAB_DOCUMENT_READ_ONLY", "来源笔记已开启协作共享，不能修改正文待办");
+      assertTaskWrite(context, writeContext);
+      const [docList, sourceEntity] = await Promise.all([
+        tauri.docTasksList(),
+        resolveContentOwner(writeContext.database, contentId),
+      ]);
+      const existingDoc = docList.find(d => d.contentId === contentId && d.taskId === taskId);
+      const docTitle = existingDoc?.title?.trim() || "#" + taskId;
+      assertTaskWrite(context, writeContext);
+      const { undo } = await tauri.todoAssistantChange(
+        "toggleDoc",
+        { id: contentId, taskId, checked: input.completed },
+        writeContext
+      );
+      assertTaskWrite(context, writeContext);
+      const op = recordTaskOperation({
+        databaseName: writeContext.database,
+        generation: writeContext.generation,
+        toolName: "set_todo_completed",
+        kind: "doc-task",
+        entityId: contentId,
+        title: docTitle,
+        summary: `${input.completed ? "完成" : "恢复"}正文待办「${docTitle}」`,
+        undo,
+      });
+      refreshTodos();
+      return ok({
+        success: true,
+        operation: "set_todo_completed",
+        operationId: op.operationId,
+        item: {
+          taskRef: rawRef,
+          contentId,
+          taskId,
+          title: docTitle,
+          completed: input.completed,
+          source: "document",
+          sourceEntity,
+          ...(existingDoc
+            ? {
+                sourceKind: existingDoc.sourceKind,
+                sourceId: existingDoc.sourceId,
+                sourceTitle: existingDoc.sourceTitle,
+              }
+            : {}),
+        },
+      });
+    }
+    const found = await findTodo(input, writeContext);
+    if (found.error) return found.error;
+    if (found.item.recurrence) {
+      const occ = text(input, "occurrence")?.trim();
+      if (!occ || !DATE.test(occ)) {
+        return failure(
+          "OCCURRENCE_REQUIRED",
+          "周期任务必须提供 occurrence（YYYY-MM-DD），不会将整个重复系列标为完成"
+        );
+      }
+      assertTaskWrite(context, writeContext);
+      const updated = await tauri.todoUpdateOccurrenceOverride(
+        {
+          todoId: found.item.id,
+          expectedRevision: found.item.updateTime,
+          occurrenceDate: occ,
+          action: "patch",
+          completed: input.completed,
+        },
+        writeContext
+      );
+      assertTaskWrite(context, writeContext);
+      const op = recordTaskOperation({
+        databaseName: writeContext.database,
+        generation: writeContext.generation,
+        toolName: "set_todo_completed",
+        kind: "recurrence",
+        entityId: found.item.id,
+        title: found.item.title,
+        summary: `${input.completed ? "完成" : "恢复"}周期实例 ${occ}「${found.item.title}」`,
+        undo: {
+          type: "restore_occurrence",
+          entityId: found.item.id,
+          expectedRevision: String(updated.revision),
+          before: updated.before,
+        },
+      });
+      refreshTodos();
+      return ok({
+        success: true,
+        operation: "set_todo_completed",
+        operationId: op.operationId,
+        occurrence: occ,
+        item: {
+          ...todoView(found.item, found.groups),
+          revision: String(updated.revision),
+          completed: input.completed,
+        },
+      });
+    }
+    assertTaskWrite(context, writeContext);
+    const { value: latest, undo } = await tauri.todoAssistantChange(
+      "complete",
+      { id: found.item.id, completed: input.completed, expectedRevision: found.item.updateTime },
+      writeContext
+    );
+    assertTaskWrite(context, writeContext);
+    const op = recordTaskOperation({
+      databaseName: writeContext.database,
+      generation: writeContext.generation,
+      toolName: "set_todo_completed",
+      kind: "todo",
+      entityId: found.item.id,
+      title: found.item.title,
+      summary: `${input.completed ? "完成" : "恢复"}待办「${found.item.title}」`,
+      undo,
+    });
     refreshTodos();
     return ok({
       success: true,
       operation: "set_todo_completed",
-      item: { ...todoView(found.item, found.groups), completed: input.completed },
+      operationId: op.operationId,
+      item: { ...todoView(latest, found.groups), completed: input.completed },
     });
   },
 };
@@ -399,16 +718,25 @@ export const deleteTodoTool: HostTool = {
     },
     ["taskRef", "revision"]
   ),
-  execute: async input => {
-    const found = await findTodo(input);
+  execute: async (input, context) => {
+    const writeContext = await guardTaskWrite(context);
+    const found = await findTodo(input, writeContext);
     if (found.error) return found.error;
     const siblings = await tauri.todoListItems({ groupId: found.item.groupId });
     const hasChildren = siblings.some(item => item.parentId === found.item.id);
     if (hasChildren && text(input, "children") !== "cascade")
       return failure("TASK_HAS_CHILDREN", "该待办有子待办，需明确 children=cascade");
-    await (hasChildren
-      ? tauri.todoDeleteItemCascade(found.item.id)
-      : tauri.todoDeleteItem(found.item.id));
+    assertTaskWrite(context, writeContext);
+    await tauri.todoAssistantChange(
+      "deleteTodo",
+      {
+        id: found.item.id,
+        expectedRevision: found.item.updateTime,
+        cascade: input.children === "cascade",
+      },
+      writeContext
+    );
+    assertTaskWrite(context, writeContext);
     refreshTodos();
     return ok({
       success: true,
@@ -491,19 +819,22 @@ export const createCalendarEventTool: HostTool = {
       allDay: { type: "boolean" },
       calendarId: { type: "string", description: "缺省为第一个非系统日历" },
       location: { type: "string", maxLength: 500, description: "地点或会议链接" },
+      reminderOffsets: reminderOffsetsSchema,
     },
     ["title", "start", "end", "allDay"]
   ),
-  execute: async input => {
+  execute: async (input, context) => {
     const title = text(input, "title")?.trim();
     if (!title) return failure("INVALID_TITLE", "标题不能为空");
     const location = text(input, "location")?.trim();
+    const reminderOffsets = parseReminderOffsets(input.reminderOffsets);
     const schedule = eventSchedule(
       text(input, "start") ?? "",
       text(input, "end") ?? "",
       input.allDay === true
     );
     if (!schedule) return failure("INVALID_TIME", "起止时间无效，或结束不晚于开始");
+    const writeContext = await guardTaskWrite(context);
     const calendars = await tauri.calendarGetAll();
     const usable = calendars.filter(calendar => !calendar.isInSystemGroup && !calendar.archived);
     const calendarId = text(input, "calendarId")
@@ -516,14 +847,41 @@ export const createCalendarEventTool: HostTool = {
           title: calendar.title,
         })),
       });
-    const created = await tauri.calendarEventCreate({
-      calendarId: calendarId!,
-      title,
-      ...schedule,
-      ...(location ? { location } : {}),
+    assertTaskWrite(context, writeContext);
+    const {
+      value: { event: created, reminders },
+      undo,
+    } = await tauri.todoAssistantChange(
+      "createEvent",
+      {
+        payload: {
+          calendarId: calendarId!,
+          title,
+          ...schedule,
+          ...(location ? { location } : {}),
+        },
+        reminders: reminderOffsets,
+      },
+      writeContext
+    );
+    assertTaskWrite(context, writeContext);
+    const op = recordTaskOperation({
+      databaseName: writeContext.database,
+      generation: writeContext.generation,
+      toolName: "create_calendar_event",
+      kind: "event",
+      entityId: created.id,
+      title: created.title,
+      summary: `新建日程「${created.title}」`,
+      undo,
     });
     void invalidateCalendarQueries();
-    return ok({ success: true, operation: "create_calendar_event", event: eventView(created) });
+    return ok({
+      success: true,
+      operation: "create_calendar_event",
+      operationId: op.operationId,
+      event: eventView(created, reminders),
+    });
   },
 };
 
@@ -531,7 +889,7 @@ const updateCalendarEventTool: HostTool = {
   name: "update_calendar_event",
   risk: "write",
   description:
-    "修改用户日程的标题、起止或地点；不能修改系统日程。须带查询返回的 revision。改起止时 start、end、allDay 一起给；location 传空字符串清除地点。",
+    "修改用户日程的标题、起止、地点或提醒；不能修改系统日程。须带查询返回的 revision。改起止时 start、end、allDay 一起给；location 传空字符串清除地点。",
   inputSchema: objectSchema(
     {
       eventId: { type: "string" },
@@ -542,11 +900,13 @@ const updateCalendarEventTool: HostTool = {
         end: time,
         allDay: { type: "boolean" },
         location: { type: "string", maxLength: 500 },
+        reminderOffsets: reminderOffsetsSchema,
       }),
     },
     ["eventId", "revision", "patch"]
   ),
-  execute: async input => {
+  execute: async (input, context) => {
+    const writeContext = await guardTaskWrite(context);
     const found = await findEvent(input);
     if (found.error) return found.error;
     const { event } = found;
@@ -569,23 +929,54 @@ const updateCalendarEventTool: HostTool = {
     }
     const title =
       typeof patch.title === "string" && patch.title.trim() ? patch.title.trim() : event.title;
-    const updated = await tauri
-      .calendarEventUpdate({
-        id: event.id,
-        expectedUpdateTime: found.revision,
-        calendarId: event.calendarId,
-        title,
-        detailContentId: event.detailContentId,
-        color: event.color,
-        ...schedule,
-        ...(typeof patch.location === "string" ? { location: patch.location.trim() || null } : {}),
-      })
+    const reminderOffsets = parseReminderOffsets(patch.reminderOffsets);
+    assertTaskWrite(context, writeContext);
+    const result = await tauri
+      .todoAssistantChange(
+        "updateEvent",
+        {
+          payload: {
+            id: event.id,
+            expectedUpdateTime: found.revision,
+            calendarId: event.calendarId,
+            title,
+            detailContentId: event.detailContentId,
+            color: event.color,
+            ...schedule,
+            ...(typeof patch.location === "string"
+              ? { location: patch.location.trim() || null }
+              : {}),
+          },
+          reminders: reminderOffsets,
+        },
+        writeContext
+      )
       .catch(eventRevisionFailure);
-    if ("content" in updated) return updated;
+    if ("content" in result) return result;
+    assertTaskWrite(context, writeContext);
+    const {
+      value: { event: updated, reminders },
+      undo,
+    } = result;
+    const op = recordTaskOperation({
+      databaseName: writeContext.database,
+      generation: writeContext.generation,
+      toolName: "update_calendar_event",
+      kind: "event",
+      entityId: event.id,
+      title: updated.title,
+      summary: `修改日程「${updated.title}」`,
+      undo,
+    });
     void invalidateCalendarQueries();
     return ok(
-      { success: true, operation: "update_calendar_event", event: eventView(updated) },
-      { before: eventView(event) }
+      {
+        success: true,
+        operation: "update_calendar_event",
+        operationId: op.operationId,
+        event: eventView(updated, reminders),
+      },
+      { before: eventView(event, undo.before.reminders) }
     );
   },
 };
@@ -598,11 +989,18 @@ const deleteCalendarEventTool: HostTool = {
     "eventId",
     "revision",
   ]),
-  execute: async input => {
+  execute: async (input, context) => {
+    const writeContext = await guardTaskWrite(context);
     const found = await findEvent(input);
     if (found.error) return found.error;
     try {
-      await tauri.calendarEventDelete(found.event.id, found.revision);
+      assertTaskWrite(context, writeContext);
+      await tauri.todoAssistantChange(
+        "deleteEvent",
+        { id: found.event.id, expectedRevision: found.revision },
+        writeContext
+      );
+      assertTaskWrite(context, writeContext);
     } catch (error) {
       return eventRevisionFailure(error);
     }
@@ -621,4 +1019,5 @@ export const TASK_TOOLS: readonly HostTool[] = [
   createCalendarEventTool,
   updateCalendarEventTool,
   deleteCalendarEventTool,
+  ...TASK_COMPLETION_TOOLS,
 ];

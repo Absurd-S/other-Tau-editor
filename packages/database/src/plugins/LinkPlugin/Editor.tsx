@@ -1,6 +1,7 @@
 import React, { memo } from "react";
+import { cn, EditText } from "@tau/ui";
 import { CellValue, ColumnDef } from "../../types";
-import { EditText } from "@tau/ui";
+import { TABLE_CELL_EDITOR_CLASS } from "../../views/TableView/cellLayout";
 
 interface LinkEditorProps {
   value: CellValue;
@@ -11,7 +12,7 @@ interface LinkEditorProps {
 
 const LinkEditor: React.FC<LinkEditorProps> = memo(({ value, onCellValueChange, onFinishEdit }) => {
   return (
-    <div className="relative min-h-10 w-full">
+    <div className={cn("relative min-h-10", TABLE_CELL_EDITOR_CLASS)}>
       <EditText
         defaultValue={value?.toString() || ""}
         onChange={onCellValueChange}
@@ -19,7 +20,7 @@ const LinkEditor: React.FC<LinkEditorProps> = memo(({ value, onCellValueChange, 
         onPressEnter={() => onFinishEdit(true)}
         contentEditable={true}
         defaultFocus={true}
-        className="flex min-h-10 w-full items-center px-2 py-2 text-sm"
+        className="text-tau-body flex min-h-[22px] w-full items-center px-2"
         isSlateEditor
       />
     </div>

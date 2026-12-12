@@ -1,88 +1,18 @@
-/** 空间级浮层：关联请求确认、设备列表、占用明细、单篇占用与空间合并。 */
+/** 空间级浮层：设备列表、占用明细与空间合并。 */
 import { useState } from "react";
-import { KeyRound, Laptop } from "lucide-react";
+import { Laptop } from "lucide-react";
 import { Button, ConfirmDialog, Dialog, DialogBody, Loading, toast } from "@tau/ui";
-import type {
-  PendingPairing,
-  PublicShareOverview,
-  PublicShareRow,
-  SpaceUsage,
-} from "@/types/public-share";
-import { formatShareBytes, formatShareDate, formatShareTime } from "../format";
+import type { PublicShareOverview, SpaceUsage } from "@/types/public-share";
+import { formatShareBytes, formatShareDate } from "../format";
 import { usePublicShareI18n } from "../i18n";
 import {
   useInvalidatePublicShare,
   usePublicShareCommands,
   usePublicShareDevices,
 } from "../queries";
-import { Box, Row, Rows, ShareIcon } from "./parts";
+import { Box, Row, Rows, UsageTrack } from "./parts";
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
-
-/** 已授权设备收到的关联请求：核对两边配对码一致后同意。 */
-export function ApprovePairingDialog({
-  spaceId,
-  request,
-}: {
-  spaceId: string;
-  request: PendingPairing;
-}) {
-  const { t, locale } = usePublicShareI18n();
-  const { commands } = usePublicShareCommands();
-  const invalidate = useInvalidatePublicShare();
-  const [open, setOpen] = useState(true);
-  const [busy, setBusy] = useState<"approve" | "reject" | null>(null);
-  const decide = async (approve: boolean) => {
-    setBusy(approve ? "approve" : "reject");
-    try {
-      await commands.decidePublicSharePairing(spaceId, request.pairingId, approve, request.code);
-      toast.show(
-        "success",
-        t(approve ? "approve.approved" : "approve.rejected", { device: request.deviceName })
-      );
-      setOpen(false);
-      void invalidate();
-    } catch (error) {
-      toast.show("error", errorText(error));
-    } finally {
-      setBusy(null);
-    }
-  };
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      title={t("approve.title", { device: request.deviceName })}
-      icon={<ShareIcon icon={KeyRound} className="text-accent" />}
-      width={420}
-      locked={busy !== null}
-      footer={
-        <>
-          <Button variant="ghost" loading={busy === "reject"} onClick={() => void decide(false)}>
-            {t("action.reject")}
-          </Button>
-          <Button variant="primary" loading={busy === "approve"} onClick={() => void decide(true)}>
-            {t("action.approve")}
-          </Button>
-        </>
-      }
-    >
-      <DialogBody>
-        <dl className="text-tau-meta grid grid-cols-[72px_1fr] items-center gap-x-3 gap-y-1.5">
-          <dt className="text-ink-3">{t("approve.code")}</dt>
-          <dd className="text-ink-1 font-mono text-[16px] tracking-[0.2em]">
-            {request.code.slice(0, 3)} {request.code.slice(3)}
-          </dd>
-          <dt className="text-ink-3">{t("approve.time")}</dt>
-          <dd className="text-ink-1">{formatShareTime(request.createdAt, locale)}</dd>
-        </dl>
-        <p className="text-tau-meta text-ink-3 mt-2.5">
-          {t("approve.hint", { device: request.deviceName })}
-        </p>
-      </DialogBody>
-    </Dialog>
-  );
-}
 
 export function DevicesDialog({
   open,
@@ -198,6 +128,9 @@ export function UsageDetailDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange} title={t("usageDetail.title")} width={440}>
       <DialogBody>
+        <div className="mb-3">
+          <UsageTrack usage={usage} ariaLabel={t("usage.title")} />
+        </div>
         <Box title={t("usage.title")}>
           <Rows>
             <Row
@@ -225,50 +158,6 @@ export function UsageDetailDialog({
           </Rows>
         </Box>
         <p className="text-tau-meta text-ink-3 mt-2.5">{t("usageDetail.hint")}</p>
-      </DialogBody>
-    </Dialog>
-  );
-}
-
-export function ShareUsageDialog({
-  row,
-  onClose,
-}: {
-  row: PublicShareRow | null;
-  onClose: () => void;
-}) {
-  const { t, locale } = usePublicShareI18n();
-  return (
-    <Dialog
-      open={row !== null}
-      onOpenChange={next => !next && onClose()}
-      title={t("shareUsage.title")}
-      context={row?.title}
-      width={420}
-    >
-      <DialogBody>
-        {row && (
-          <div className="space-y-2.5">
-            <Box title={t("usage.title")}>
-              <Rows>
-                <Row
-                  name={t("shareUsage.exclusive")}
-                  size={formatShareBytes(row.exclusiveBytes, locale)}
-                />
-                <Row name={t("shareUsage.shared")} size={String(row.sharedResourceCount)} />
-              </Rows>
-            </Box>
-            {row.moderation.state === "disabled" && (
-              <p className="text-tau-meta text-danger">
-                {t("shareUsage.disabled", {
-                  reason: row.moderation.reason || t("disabled.noReason"),
-                  date: row.moderation.at ? formatShareTime(row.moderation.at, locale) : "",
-                })}
-              </p>
-            )}
-            <p className="text-tau-meta text-ink-3">{t("shareUsage.hint")}</p>
-          </div>
-        )}
       </DialogBody>
     </Dialog>
   );

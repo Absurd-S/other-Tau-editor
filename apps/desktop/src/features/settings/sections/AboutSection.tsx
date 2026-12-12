@@ -203,7 +203,7 @@ export function AboutSection() {
 const APP_LINKS = [
   { label: "links.site", detail: "taunote.app", url: "https://taunote.app" },
   { label: "links.docs", detailMessage: "links.docsHint", url: "https://taunote.app/docs/" },
-  { label: "links.source", detail: "GitHub", url: "https://github.com/LastKnightCoder/editor" },
+  { label: "links.source", detail: "GitHub", url: "https://github.com/LastKnightCoder/tau" },
 ] as const;
 
 function UpdateChip({

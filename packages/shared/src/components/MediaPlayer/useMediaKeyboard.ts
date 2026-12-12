@@ -29,13 +29,17 @@ export const shouldFocusMediaContainer = (target: EventTarget | null): boolean =
 export function useOsd() {
   const [osd, setOsd] = useState<{ message: MediaOsdMessage; id: number } | null>(null);
   const timerRef = useRef<number | undefined>(undefined);
+  const clearOsd = useCallback(() => {
+    window.clearTimeout(timerRef.current);
+    setOsd(null);
+  }, []);
   const showOsd = useCallback((message: MediaOsdMessage) => {
     setOsd(prev => ({ message, id: (prev?.id ?? 0) + 1 }));
     window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => setOsd(null), OSD_DURATION_MS);
   }, []);
   useEffect(() => () => window.clearTimeout(timerRef.current), []);
-  return { osd, showOsd };
+  return { osd, showOsd, clearOsd };
 }
 
 /** 静音切换：取消静音时恢复到静音前的音量 */

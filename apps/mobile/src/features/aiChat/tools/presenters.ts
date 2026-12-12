@@ -3,6 +3,7 @@ import type { ToolDisplayContext, ToolMessageKey } from "../tools.messages";
 // 宿主工具按名字查表，插件与 MCP 工具回落为插头图标 + 可读的工具名。
 
 import {
+  ArrowRightLeft,
   BookOpen,
   Calendar,
   CalendarCheck,
@@ -10,17 +11,37 @@ import {
   CalendarPlus,
   CalendarX,
   CircleCheck,
+  Compass,
   Database,
+  ExternalLink,
+  FileDiff,
+  FilePlus2,
+  FileSearch,
   FileText,
+  FolderGit2,
+  FolderPlus,
+  Globe,
+  History,
   Image,
+  Info,
   Layers,
+  Link2,
   ListTodo,
   MessageCircleQuestion,
+  NotebookPen,
+  Pin,
   Plug,
+  Repeat,
+  RotateCcw,
+  ScanEye,
   Search,
   Sparkles,
   SquarePen,
+  StickyNote,
+  Tag,
+  Timer,
   Trash2,
+  Unlink2,
   type LucideIcon,
 } from "lucide-react";
 import type { ToolCallExecutionState } from "@tau/shared/chat-renderers";
@@ -52,7 +73,7 @@ interface ToolSpec {
   write?: {
     confirm(input: Data, context: ToolDisplayContext): string;
     doneKey: ToolMessageKey;
-    danger?: boolean;
+    danger?: boolean | ((input: Data) => boolean);
   };
 }
 
@@ -77,6 +98,22 @@ const imageCount = (output: Data, context: ToolDisplayContext) => {
 };
 const titleOf = (input: Data) => str(input.title)?.trim() || undefined;
 const patchTitle = (input: Data) => str((input.patch as Data | undefined)?.title)?.trim();
+const markdownHeading = (input: Data) => {
+  const raw = str(input.markdown);
+  if (!raw) return undefined;
+  const line = raw
+    .split(/\r?\n/)
+    .map(v =>
+      v
+        .trim()
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/^[-*+]\s+/, "")
+        .replace(/[`*_~]/g, "")
+        .trim()
+    )
+    .find(Boolean);
+  return line ? (line.length > 28 ? `${line.slice(0, 28)}…` : line) : undefined;
+};
 
 const SPECS: Record<string, ToolSpec> = {
   get_current_date: {
@@ -111,6 +148,38 @@ const SPECS: Record<string, ToolSpec> = {
     labelKey: "tool.sql_query",
     meta: (output, _input, context) =>
       countOr(output.rowCount ?? output.returnedRowCount, "count.rows", "count.noRows", context),
+  },
+  query_diary: {
+    icon: NotebookPen,
+    labelKey: "tool.query_diary",
+    subject: (input, _output, context) =>
+      str(input.tag)?.trim() ||
+      str(input.keyword)?.trim() ||
+      formatDayRange(input.startDate, input.endDate, context) ||
+      undefined,
+    meta: (output, _input, context) =>
+      countOr(output.total, "count.moments", "count.none", context),
+  },
+  create_card: {
+    icon: StickyNote,
+    labelKey: "tool.create_card",
+    subject: input => markdownHeading(input),
+    write: {
+      confirm: (_input, context) => context.t("confirm.createCard"),
+      doneKey: "done.createCard",
+    },
+  },
+  create_diary_moment: {
+    icon: NotebookPen,
+    labelKey: "tool.create_diary_moment",
+    subject: (input, _output, context) => {
+      const parsed = parseLocalText(input.date);
+      return parsed ? dayLabel(parsed.date, context) : markdownHeading(input);
+    },
+    write: {
+      confirm: (_input, context) => context.t("confirm.createDiary"),
+      doneKey: "done.createDiary",
+    },
   },
   query_todos: {
     icon: ListTodo,
@@ -275,6 +344,482 @@ const SPECS: Record<string, ToolSpec> = {
         return context.t("confirm.flashcardManage");
       },
       doneKey: "done.flashcardManage",
+      danger: input => str(input.action) === "delete_card",
+    },
+  },
+  pomodoro_query: {
+    icon: Timer,
+    labelKey: "tool.pomodoro_query",
+    subject: (input, _output, context) => {
+      const scope = str(input.scope);
+      if (scope === "status") return context.t("pomodoro.scopeStatus");
+      if (scope === "presets") return context.t("pomodoro.scopePresets");
+      if (scope === "summary") return context.t("pomodoro.scopeSummary");
+      if (scope === "sessions") return context.t("pomodoro.scopeSessions");
+      if (scope === "by_todo") return context.t("pomodoro.scopeByTodo");
+      return undefined;
+    },
+    meta: (output, _input, context) => {
+      const today = output.today as Data | undefined;
+      const focusMs = num(today?.focusMs);
+      if (focusMs !== undefined) {
+        const mins = Math.round(focusMs / 60000);
+        return context.t("count.minutes", {
+          count: mins,
+          number: formatCount(mins, context.locale),
+        });
+      }
+      if (Array.isArray(output.presets)) {
+        return countOr(output.presets.length, "count.presets", "count.none", context);
+      }
+      if (Array.isArray(output.sessions)) {
+        return countOr(output.sessions.length, "count.sessions", "count.none", context);
+      }
+      const summary = output.summary as Data | undefined;
+      const targetFocus = num(summary?.focusMs);
+      if (targetFocus !== undefined) {
+        const mins = Math.round(targetFocus / 60000);
+        return context.t("count.minutes", {
+          count: mins,
+          number: formatCount(mins, context.locale),
+        });
+      }
+      return undefined;
+    },
+  },
+  pomodoro_control: {
+    icon: Timer,
+    labelKey: "tool.pomodoro_control",
+    subject: (input, output) =>
+      str(output?.presetName)?.trim() ||
+      str((output?.preset as Data | undefined)?.name)?.trim() ||
+      str(input.name)?.trim() ||
+      undefined,
+    write: {
+      confirm: (input, context) => {
+        const action = str(input.action);
+        if (action === "start") return context.t("confirm.pomodoroStart");
+        if (action === "pause") return context.t("confirm.pomodoroPause");
+        if (action === "resume") return context.t("confirm.pomodoroResume");
+        if (action === "stop") return context.t("confirm.pomodoroStop");
+        if (action === "skip_break") return context.t("confirm.pomodoroSkipBreak");
+        if (action === "advance") return context.t("confirm.pomodoroAdvance");
+        if (action === "bind") return context.t("confirm.pomodoroBind");
+        if (action === "create_preset") return context.t("confirm.pomodoroCreatePreset");
+        if (action === "update_preset") return context.t("confirm.pomodoroUpdatePreset");
+        if (action === "archive_preset")
+          return context.t(
+            input.archived === false
+              ? "confirm.pomodoroRestorePreset"
+              : "confirm.pomodoroArchivePreset"
+          );
+        if (action === "delete_preset") return context.t("confirm.pomodoroDeletePreset");
+        return context.t("confirm.pomodoroControl");
+      },
+      doneKey: "done.pomodoroControl",
+      danger: input => str(input.action) === "delete_preset",
+    },
+  },
+  create_article: {
+    icon: FilePlus2,
+    labelKey: "tool.create_article",
+    subject: input => titleOf(input) ?? markdownHeading(input),
+    write: {
+      confirm: (_input, context) => context.t("confirm.createArticle"),
+      doneKey: "done.createArticle",
+    },
+  },
+  delete_article: {
+    icon: Trash2,
+    labelKey: "tool.delete_article",
+    subject: (_input, output) => str(output?.title)?.trim() || undefined,
+    write: {
+      confirm: (_input, context) => context.t("confirm.deleteArticle"),
+      doneKey: "done.deleteArticle",
+      danger: true,
+    },
+  },
+  update_article_title: {
+    icon: SquarePen,
+    labelKey: "tool.update_article_title",
+    subject: titleOf,
+    write: {
+      confirm: (_input, context) => context.t("confirm.updateArticleTitle"),
+      doneKey: "done.updateArticleTitle",
+    },
+  },
+  set_article_pinned: {
+    icon: Pin,
+    labelKey: "tool.set_article_pinned",
+    subject: (_input, output) => str((output?.article as Data | undefined)?.title)?.trim(),
+    write: {
+      confirm: (input, context) =>
+        context.t(input.pinned === false ? "confirm.unpinArticle" : "confirm.pinArticle"),
+      doneKey: "done.pinArticle",
+    },
+  },
+  update_article_tags: {
+    icon: Tag,
+    labelKey: "tool.update_article_tags",
+    subject: (_input, output) => str((output?.article as Data | undefined)?.title)?.trim(),
+    write: {
+      confirm: (_input, context) => context.t("confirm.updateArticleTags"),
+      doneKey: "done.updateArticleTags",
+    },
+  },
+  delete_card: {
+    icon: Trash2,
+    labelKey: "tool.delete_card",
+    subject: (_input, output) => str(output?.title)?.trim() || undefined,
+    write: {
+      confirm: (_input, context) => context.t("confirm.deleteCard"),
+      doneKey: "done.deleteCard",
+      danger: true,
+    },
+  },
+  set_card_pinned: {
+    icon: Pin,
+    labelKey: "tool.set_card_pinned",
+    subject: (_input, output) => str((output?.card as Data | undefined)?.title)?.trim(),
+    write: {
+      confirm: (input, context) =>
+        context.t(input.pinned === false ? "confirm.unpinCard" : "confirm.pinCard"),
+      doneKey: "done.pinCard",
+    },
+  },
+  update_card_tags: {
+    icon: Tag,
+    labelKey: "tool.update_card_tags",
+    subject: (_input, output) => str((output?.card as Data | undefined)?.title)?.trim(),
+    write: {
+      confirm: (_input, context) => context.t("confirm.updateCardTags"),
+      doneKey: "done.updateCardTags",
+    },
+  },
+  manage_diary_segment: {
+    icon: NotebookPen,
+    labelKey: "tool.manage_diary_segment",
+    subject: (input, output) =>
+      str(input.tagName)?.trim() || str(output?.date)?.trim() || undefined,
+    write: {
+      confirm: (input, context) => {
+        const action = str(input.action);
+        if (action === "set_tags") return context.t("confirm.diarySetTags");
+        if (action === "delete") return context.t("confirm.diaryDeleteSegment");
+        if (action === "delete_tag") return context.t("confirm.diaryDeleteTag");
+        return context.t("confirm.diaryManage");
+      },
+      doneKey: "done.diaryManage",
+      danger: input => {
+        const action = str(input.action);
+        return action === "delete" || action === "delete_tag";
+      },
+    },
+  },
+  add_content_link: {
+    icon: Link2,
+    labelKey: "tool.add_content_link",
+    write: {
+      confirm: (_input, context) => context.t("confirm.addContentLink"),
+      doneKey: "done.addContentLink",
+    },
+  },
+  remove_content_link: {
+    icon: Unlink2,
+    labelKey: "tool.remove_content_link",
+    write: {
+      confirm: (_input, context) => context.t("confirm.removeContentLink"),
+      doneKey: "done.removeContentLink",
+      danger: true,
+    },
+  },
+  manage_project: {
+    icon: FolderGit2,
+    labelKey: "tool.manage_project",
+    subject: (input, output) => str(output?.title)?.trim() || titleOf(input),
+    write: {
+      confirm: (input, context) => {
+        const action = str(input.action);
+        if (action === "create") return context.t("confirm.projectCreate");
+        if (action === "update") return context.t("confirm.projectUpdate");
+        if (action === "set_pinned")
+          return context.t(input.pinned === false ? "confirm.projectUnpin" : "confirm.projectPin");
+        if (action === "set_archived")
+          return context.t(
+            input.archived === false ? "confirm.projectUnarchive" : "confirm.projectArchive"
+          );
+        if (action === "delete") return context.t("confirm.projectDelete");
+        return context.t("confirm.projectUpdate");
+      },
+      doneKey: "done.projectUpdate",
+      danger: input => str(input.action) === "delete",
+    },
+  },
+  create_project_document: {
+    icon: FilePlus2,
+    labelKey: "tool.create_project_document",
+    subject: titleOf,
+    write: {
+      confirm: (_input, context) => context.t("confirm.createProjectDoc"),
+      doneKey: "done.createProjectDoc",
+    },
+  },
+  update_project_document_title: {
+    icon: SquarePen,
+    labelKey: "tool.update_project_document_title",
+    subject: titleOf,
+    write: {
+      confirm: (_input, context) => context.t("confirm.updateProjectDocTitle"),
+      doneKey: "done.updateProjectDocTitle",
+    },
+  },
+  update_project_document_tags: {
+    icon: Tag,
+    labelKey: "tool.update_project_document_tags",
+    subject: (_input, output) => str(output?.title)?.trim() || undefined,
+    write: {
+      confirm: (_input, context) => context.t("confirm.updateProjectDocTags"),
+      doneKey: "done.updateProjectDocTags",
+    },
+  },
+  delete_project_document: {
+    icon: Trash2,
+    labelKey: "tool.delete_project_document",
+    subject: (_input, output) => str(output?.title)?.trim() || undefined,
+    write: {
+      confirm: (_input, context) => context.t("confirm.deleteProjectDoc"),
+      doneKey: "done.deleteProjectDoc",
+      danger: true,
+    },
+  },
+  link_to_project: {
+    icon: FolderPlus,
+    labelKey: "tool.link_to_project",
+    subject: (_input, output) => str(output?.sourceTitle)?.trim() || undefined,
+    write: {
+      confirm: (_input, context) => context.t("confirm.linkToProject"),
+      doneKey: "done.linkToProject",
+    },
+  },
+  move_project_document: {
+    icon: ArrowRightLeft,
+    labelKey: "tool.move_project_document",
+    subject: input => str(input.documentTitle)?.trim() || undefined,
+    write: {
+      confirm: (_input, context) => context.t("confirm.moveProjectDoc"),
+      doneKey: "done.moveProjectDoc",
+    },
+  },
+  get_current_context: {
+    icon: Compass,
+    labelKey: "tool.get_current_context",
+    meta: output => {
+      const content = output.contentChat as Data | undefined;
+      const prev = output.previousPage as Data | undefined;
+      const page = output.page as Data | undefined;
+      return str(content?.title)?.trim() || str(prev?.label) || str(page?.label) || undefined;
+    },
+  },
+  open_app_target: {
+    icon: ExternalLink,
+    labelKey: "tool.open_app_target",
+    subject: (_input, output) => str((output?.target as Data | undefined)?.title)?.trim(),
+    meta: (_output, _input, context) => context.t("openTarget.ready"),
+  },
+  get_app_info: {
+    icon: Info,
+    labelKey: "tool.get_app_info",
+    meta: output => {
+      const ver = str(output.appVersion);
+      return ver ? `v${ver}` : str(output.platform) || undefined;
+    },
+  },
+  resolve_entity_content_id: {
+    icon: FileSearch,
+    labelKey: "tool.resolve_entity_content_id",
+    subject: (_input, output) => str(output?.title)?.trim() || undefined,
+    meta: output => {
+      const cid = num(output.contentId);
+      return cid !== undefined ? `ID ${cid}` : undefined;
+    },
+  },
+  find_content_ranges: {
+    icon: Search,
+    labelKey: "tool.find_content_ranges",
+    subject: input => str(input.queryText)?.trim()?.slice(0, 24),
+    meta: (output, _input, context) =>
+      countOr(output.count, "count.matches", "count.none", context),
+  },
+  apply_content_edit_operations: {
+    icon: FileDiff,
+    labelKey: "tool.apply_content_edit_operations",
+    subject: (_input, output) => str((output?.entity as Data | undefined)?.title)?.trim(),
+    meta: (output, _input, context) =>
+      countOr(output.hunkCount ?? list(output.hunks).length, "count.hunks", "count.none", context),
+    write: {
+      confirm: (_input, context) => context.t("confirm.editContent"),
+      doneKey: "done.editContent",
+    },
+  },
+  query_task_directories: {
+    icon: FolderPlus,
+    labelKey: "tool.query_task_directories",
+    meta: (output, _input, context) =>
+      countOr(output.total, "count.directories", "count.none", context),
+  },
+  manage_task_directory: {
+    icon: FolderPlus,
+    labelKey: "tool.manage_task_directory",
+    subject: (input, output) =>
+      titleOf(input) || str((output?.directory as Data | undefined)?.title)?.trim(),
+    write: {
+      confirm: (input, context) => {
+        const isCal = str(input.kind) === "calendar";
+        const action = str(input.action);
+        if (action === "create")
+          return context.t(isCal ? "confirm.dirCreateCal" : "confirm.dirCreateList");
+        if (action === "update")
+          return context.t(isCal ? "confirm.dirUpdateCal" : "confirm.dirUpdateList");
+        if (action === "archive") {
+          const archiving = input.archived !== false;
+          if (isCal)
+            return context.t(archiving ? "confirm.dirArchiveCal" : "confirm.dirRestoreCal");
+          return context.t(archiving ? "confirm.dirArchiveList" : "confirm.dirRestoreList");
+        }
+        return context.t(isCal ? "confirm.dirDeleteCal" : "confirm.dirDeleteList");
+      },
+      doneKey: "done.dirUpdateList",
+      danger: input => str(input.action) === "delete",
+    },
+  },
+  manage_task_relation: {
+    icon: Link2,
+    labelKey: "tool.manage_task_relation",
+    write: {
+      confirm: (input, context) => {
+        const action = str(input.action);
+        if (action === "attach_note") return context.t("confirm.attachNote");
+        if (action === "detach_note") return context.t("confirm.detachNote");
+        if (action === "convert_event_to_todo") return context.t("confirm.convertEventToTodo");
+        return context.t("confirm.unlinkSchedule");
+      },
+      doneKey: "done.attachNote",
+    },
+  },
+  get_task_object: {
+    icon: ListTodo,
+    labelKey: "tool.get_task_object",
+    subject: (_input, output) => str((output?.object as Data | undefined)?.title)?.trim(),
+  },
+  query_todo_occurrence_states: {
+    icon: Repeat,
+    labelKey: "tool.query_todo_occurrence_states",
+    subject: (_input, output) => str(output?.title)?.trim(),
+    meta: (output, _input, context) =>
+      countOr(output.total, "count.records", "count.none", context),
+  },
+  set_todo_recurrence: {
+    icon: Repeat,
+    labelKey: "tool.set_todo_recurrence",
+    subject: (_input, output) => str(output?.title)?.trim(),
+    write: {
+      confirm: (input, context) =>
+        context.t(input.rule === null ? "confirm.stopRecurrence" : "confirm.setRecurrence"),
+      doneKey: "done.setRecurrence",
+    },
+  },
+  update_todo_occurrence: {
+    icon: Repeat,
+    labelKey: "tool.update_todo_occurrence",
+    subject: (_input, output) => str(output?.title)?.trim(),
+    write: {
+      confirm: (input, context) => {
+        const action = str(input.action);
+        if (action === "skip") return context.t("confirm.occurrenceSkip");
+        if (action === "restore") return context.t("confirm.occurrenceRestore");
+        if (action === "reschedule") return context.t("confirm.occurrenceReschedule");
+        return context.t("confirm.occurrencePatch");
+      },
+      doneKey: "done.occurrenceUpdated",
+    },
+  },
+  query_task_operations: {
+    icon: History,
+    labelKey: "tool.query_task_operations",
+    meta: (output, _input, context) =>
+      countOr(output.total, "count.records", "count.none", context),
+  },
+  undo_task_operation: {
+    icon: RotateCcw,
+    labelKey: "tool.undo_task_operation",
+    subject: (_input, output) => str(output?.title)?.trim(),
+    write: {
+      confirm: (_input, context) => context.t("confirm.undoTaskOp"),
+      doneKey: "done.undoTaskOp",
+    },
+  },
+  http_fetch: {
+    icon: Globe,
+    labelKey: "tool.http_fetch",
+    subject: (input, output) => {
+      const method = (str(output?.method) || str(input.method) || "GET").toUpperCase();
+      const host = str(output?.host);
+      const path = str(output?.path);
+      if (host) return `${method} ${host}${path && path !== "/" ? path.slice(0, 22) : ""}`;
+      const rawUrl = str(input.url);
+      if (!rawUrl) return undefined;
+      try {
+        const parsed = new URL(rawUrl);
+        return `${method} ${parsed.host}${parsed.pathname !== "/" ? parsed.pathname.slice(0, 22) : ""}`;
+      } catch {
+        return rawUrl.slice(0, 32);
+      }
+    },
+    meta: output => {
+      const status = num(output.status);
+      if (status === undefined) return undefined;
+      const bytes = num(output.byteLength);
+      const size =
+        bytes === undefined
+          ? ""
+          : bytes >= 1024
+            ? ` · ${(bytes / 1024).toFixed(bytes >= 10 * 1024 ? 0 : 1)} KB`
+            : ` · ${bytes} B`;
+      return `${status}${size}`;
+    },
+    write: {
+      confirm: (input, context) => {
+        const method = (str(input.method) || "GET").toUpperCase();
+        return context.t(
+          method === "GET" || method === "HEAD" ? "confirm.httpFetchGet" : "confirm.httpFetchWrite"
+        );
+      },
+      doneKey: "tool.http_fetch",
+    },
+  },
+  read_image: {
+    icon: ScanEye,
+    labelKey: "tool.read_image",
+    subject: input => {
+      const raw = str(input.path)?.trim();
+      if (!raw || raw.startsWith("data:")) return undefined;
+      try {
+        const parsed = new URL(raw);
+        const seg = parsed.pathname.split("/").filter(Boolean).pop();
+        return seg ? seg.slice(0, 24) : parsed.host;
+      } catch {
+        return undefined;
+      }
+    },
+    meta: output => {
+      const mime = str(output.mimeType)
+        ?.replace(/^image\//, "")
+        .toUpperCase();
+      const bytes = num(output.byteLength);
+      if (!mime && bytes === undefined) return undefined;
+      const size =
+        bytes === undefined ? "" : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
+      return [mime, size].filter(Boolean).join(" · ");
     },
   },
 };
@@ -314,7 +859,7 @@ export function presentTool(
       ? {
           confirm: data => write.confirm(data, context),
           done: context.t(write.doneKey),
-          danger: write.danger,
+          danger: typeof write.danger === "function" ? write.danger(input) : write.danger,
         }
       : undefined,
     builtin: true,

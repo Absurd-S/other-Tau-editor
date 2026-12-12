@@ -492,7 +492,7 @@ export function AgendaPanel({
       }).filter(s => s.open.length || s.done.length || s.docs.length);
     }
 
-    return groups
+    const groupSections = groups
       .map((group): Section => {
         const groupOfWithDrag = (e: TodoEntry) =>
           dragPreview?.id === e.id && dragPreview.targetGroupId != null
@@ -549,6 +549,16 @@ export function AgendaPanel({
           dragPreview != null ||
           (groups.length <= 1 && !filtered)
       );
+    const ungroupedDocs = docs.filter(task => task.groupId == null).sort(byDue);
+    if (ungroupedDocs.length)
+      groupSections.push({
+        key: "ungrouped",
+        label: t("group.ungrouped"),
+        open: [],
+        done: [],
+        docs: ungroupedDocs,
+      });
+    return groupSections;
   }, [entries, groups, mode, now, docItems, locale, filtered, dragPreview]);
 
   const visibleIds = useMemo(
@@ -977,7 +987,7 @@ function AgendaRow({
             className={cn(
               "inline-flex size-[17px] items-center justify-center rounded-[5px] border transition-colors",
               batchChecked
-                ? "border-accent bg-accent text-white"
+                ? "border-accent bg-accent text-ink-inverse"
                 : "border-ink-3/70 bg-surface hover:border-accent"
             )}
           >

@@ -23,6 +23,7 @@ import {
   RectangleHorizontal,
   Ruler,
   Share2,
+  SlidersHorizontal,
   SquareCheck,
   SquarePlus,
   Tag as TagIcon,
@@ -41,6 +42,7 @@ import SelectSection from "./SelectSection";
 import InputSection from "./InputSection";
 import CheckboxSection from "./CheckboxSection";
 import SwitchSection from "./SwitchSection";
+import SliderSection from "./SliderSection";
 import RadioSection from "./RadioSection";
 import SegmentedSection from "./SegmentedSection";
 import FilterPillSection from "./FilterPillSection";
@@ -100,6 +102,13 @@ export const SECTIONS: SectionMeta[] = [
     component: CheckboxSection,
   },
   { key: "switch", label: "Switch", group: "基础件", icon: ToggleLeft, component: SwitchSection },
+  {
+    key: "slider",
+    label: "Slider",
+    group: "基础件",
+    icon: SlidersHorizontal,
+    component: SliderSection,
+  },
   { key: "radio", label: "Radio", group: "基础件", icon: CircleDot, component: RadioSection },
   {
     key: "segmented",

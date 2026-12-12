@@ -4,6 +4,13 @@
   "inline": "Inline",
   "deleted": "Deleted",
   "untitled": "Untitled item",
+  "readonly.desktop": "Desktop only",
+  "readonly.source": "Source only",
+  "preview.openLink": "Open link",
+  "preview.toggle": "Toggle source excerpt",
+  "preview.expand": "View excerpt",
+  "preview.collapse": "Hide",
+  "preview.desktopLocate": "Locate original on desktop",
   "empty": "No connections yet",
   "section.sources": "Sources",
   "section.links": "Connections",
@@ -27,6 +34,7 @@
   "kind.vl-project": "Notebook",
   "kind.video-note-item": "Video note",
   "kind.todo": "Todo",
+  "kind.calendar-event": "Event",
   "kind.notebook": "Notebook",
   "kind.audio-note-item": "Audio note"
 }

@@ -1,20 +1,37 @@
 import { useSearchI18n, type MobileSearchKey } from "./i18n";
-import { useState, useRef, useEffect } from "react";
-import { Search, SearchX, Trash2 } from "lucide-react";
+import { useState, useRef, useEffect, useMemo, type ReactNode } from "react";
+import { Puzzle, Search, SearchX, Trash2 } from "lucide-react";
 import { useSearchHistory } from "../../hooks/useSearchHistory";
-import { useEdgeFade } from "../../hooks/useScrollState";
-import type { UnifiedSearchResponse, UnifiedSearchResult } from "../../types";
+import { useEdgeFade, useEdgeFadeX } from "../../hooks/useScrollState";
+import type {
+  UnifiedSearchResponse,
+  UnifiedSearchResult,
+  UnifiedSearchResultType,
+} from "../../types";
 import { SearchField } from "../../components/SearchField";
 import { useMobileEntityHostRevision } from "../../services/pluginEntities";
 import { EntityKindIcon } from "../context/EntityKindIcon";
-import { Puzzle } from "lucide-react";
+
+type SearchFilterType = "all" | UnifiedSearchResultType;
 
 type SearchPageProps = {
   onClose: () => void;
-  onSearch: (query: string, page?: number) => Promise<UnifiedSearchResponse>;
+  onSearch: (query: string, page?: number, types?: string[]) => Promise<UnifiedSearchResponse>;
   onOpenResult: (result: UnifiedSearchResult) => void;
   isSearching: boolean;
 };
+
+const INSTANT_SEARCH_DEBOUNCE_MS = 180;
+
+const CORE_FILTER_TYPES: readonly UnifiedSearchResultType[] = [
+  "card",
+  "article",
+  "project-item",
+  "diary-daily",
+  "flashcard",
+  "todo",
+  "calendar-event",
+];
 
 function relativeTime(ts: number, locale: string, justNow: string): string {
   if (!ts) return "";
@@ -41,11 +58,59 @@ const RESULT_TYPE_KEYS: Record<string, MobileSearchKey> = {
   "calendar-event": "type.calendar-event",
 };
 
-function SearchResultItem({ item, onClick }: { item: UnifiedSearchResult; onClick: () => void }) {
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildHighlightRegex(query: string): RegExp | null {
+  const tokens = Array.from(
+    new Set(
+      query
+        .trim()
+        .split(/\s+/)
+        .map(token => token.trim())
+        .filter(Boolean)
+    )
+  ).sort((a, b) => b.length - a.length);
+  if (tokens.length === 0) return null;
+  return new RegExp(`(${tokens.map(escapeRegExp).join("|")})`, "gi");
+}
+
+function highlightText(text: string, regex: RegExp | null): ReactNode {
+  if (!text || !regex) return text;
+  const parts = text.split(regex);
+  if (parts.length <= 1) return text;
+  return parts.map((part, index) =>
+    index % 2 === 1 ? (
+      <mark
+        key={index}
+        className="bg-accent-soft text-accent-text rounded-[4px] px-0.5 font-semibold"
+      >
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  );
+}
+
+function SearchResultItem({
+  item,
+  highlightRegex,
+  onClick,
+}: {
+  item: UnifiedSearchResult;
+  highlightRegex: RegExp | null;
+  onClick: () => void;
+}) {
   const { t, locale } = useSearchI18n();
   const label =
     item.pluginEntity?.label ||
     (RESULT_TYPE_KEYS[item.type] ? t(RESULT_TYPE_KEYS[item.type]) : item.type);
+  const titleText =
+    item.title ||
+    item.excerpt ||
+    t("result.fallback", { type: label || t("type.content"), id: item.id });
   return (
     <button
       type="button"
@@ -71,12 +136,12 @@ function SearchResultItem({ item, onClick }: { item: UnifiedSearchResult; onClic
         )}
       </div>
       <p className="text-ink-1 mt-2 line-clamp-1 text-[14px] font-bold">
-        {item.title ||
-          item.excerpt ||
-          t("result.fallback", { type: label || t("type.content"), id: item.id })}
+        {highlightText(titleText, highlightRegex)}
       </p>
       {item.excerpt && (
-        <p className="text-ink-2 mt-1 line-clamp-2 text-[12.5px] leading-relaxed">{item.excerpt}</p>
+        <p className="text-ink-2 mt-1 line-clamp-2 text-[12.5px] leading-relaxed">
+          {highlightText(item.excerpt, highlightRegex)}
+        </p>
       )}
     </button>
   );
@@ -85,52 +150,136 @@ function SearchResultItem({ item, onClick }: { item: UnifiedSearchResult; onClic
 export function SearchPage({ onClose, onSearch, onOpenResult, isSearching }: SearchPageProps) {
   const { t, locale } = useSearchI18n();
   const [query, setQuery] = useState("");
+  const [selectedType, setSelectedType] = useState<SearchFilterType>("all");
   const [results, setResults] = useState<UnifiedSearchResponse | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [moreError, setMoreError] = useState(false);
+  const [compositionTick, setCompositionTick] = useState(0);
   const hostRevision = useMobileEntityHostRevision();
   const inputRef = useRef<HTMLInputElement>(null);
+  const isComposingRef = useRef(false);
+  const onSearchRef = useRef(onSearch);
+  onSearchRef.current = onSearch;
   // 请求序号：快速连续搜索时只保留最后一次的结果，防止乱序覆盖
   const searchSeqRef = useRef(0);
+  // 记录已立即发起的 (query, type) 键，避免回车/历史/切换类型后防抖重复请求
+  const lastExecutedKeyRef = useRef("");
+  const resultsKeyRef = useRef("");
+  const firstPagePendingRef = useRef(false);
+  const pagingRef = useRef(false);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const selectedTypeRef = useRef(selectedType);
+  selectedTypeRef.current = selectedType;
   const { history, addHistory, clearHistory } = useSearchHistory();
   const scrollRef = useRef<HTMLDivElement>(null);
+  const chipsRef = useRef<HTMLDivElement>(null);
   useEdgeFade(scrollRef);
+  useEdgeFadeX(chipsRef);
 
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
+
   useEffect(() => {
     searchSeqRef.current++;
+    lastExecutedKeyRef.current = `${queryRef.current.trim()}\0${selectedTypeRef.current}`;
     setResults(null);
     setHasSearched(false);
     setLoadingMore(false);
     setMoreError(false);
+    resultsKeyRef.current = "";
+    firstPagePendingRef.current = false;
+    pagingRef.current = false;
   }, [hostRevision]);
 
-  const handleSearch = async (searchQuery: string) => {
-    const trimmed = searchQuery.trim();
+  const executeSearch = async (
+    rawQuery: string,
+    typeFilter: SearchFilterType,
+    options?: { recordHistory?: boolean }
+  ) => {
+    const trimmed = rawQuery.trim();
     if (!trimmed) return;
 
     const seq = ++searchSeqRef.current;
+    const key = `${trimmed}\0${typeFilter}`;
+    lastExecutedKeyRef.current = key;
+    resultsKeyRef.current = "";
+    firstPagePendingRef.current = true;
+    pagingRef.current = false;
+    setResults(null);
     setHasSearched(true);
     setLoadingMore(false);
     setMoreError(false);
-    addHistory(trimmed);
-    const searchResults = await onSearch(trimmed);
-    if (seq !== searchSeqRef.current) return;
-    setResults(searchResults);
+    if (options?.recordHistory) {
+      addHistory(trimmed);
+    }
+    try {
+      const searchResults =
+        typeFilter === "all"
+          ? await onSearchRef.current(trimmed)
+          : await onSearchRef.current(trimmed, 1, [typeFilter]);
+      if (seq !== searchSeqRef.current) return;
+      resultsKeyRef.current = key;
+      setResults(searchResults);
+    } finally {
+      if (seq === searchSeqRef.current) firstPagePendingRef.current = false;
+    }
   };
 
+  // 即时检索：180ms 防抖 + 中文输入法组字保护；仅清空时还原历史列表
+  useEffect(() => {
+    if (isComposingRef.current) return;
+    const trimmed = query.trim();
+    if (!trimmed) {
+      if (lastExecutedKeyRef.current !== "" || hasSearched) {
+        searchSeqRef.current++;
+        lastExecutedKeyRef.current = "";
+        resultsKeyRef.current = "";
+        firstPagePendingRef.current = false;
+        pagingRef.current = false;
+        setResults(null);
+        setHasSearched(false);
+        setLoadingMore(false);
+        setMoreError(false);
+      }
+      return;
+    }
+
+    const key = `${trimmed}\0${selectedType}`;
+    if (lastExecutedKeyRef.current === key) return;
+
+    const timer = window.setTimeout(() => {
+      if (isComposingRef.current || lastExecutedKeyRef.current === key) return;
+      void executeSearch(trimmed, selectedType);
+    }, INSTANT_SEARCH_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, selectedType, compositionTick]);
+
   const loadMore = async () => {
-    if (!results || loadingMore) return;
+    const key = `${query.trim()}\0${selectedType}`;
+    if (
+      !results ||
+      firstPagePendingRef.current ||
+      pagingRef.current ||
+      resultsKeyRef.current !== key
+    )
+      return;
     const previous = results;
     const seq = searchSeqRef.current;
+    const activeType = selectedType;
+    pagingRef.current = true;
     setLoadingMore(true);
     setMoreError(false);
     try {
-      const next = await onSearch(previous.query, previous.page + 1);
-      if (seq !== searchSeqRef.current) return;
+      const next =
+        activeType === "all"
+          ? await onSearchRef.current(previous.query, previous.page + 1)
+          : await onSearchRef.current(previous.query, previous.page + 1, [activeType]);
+      if (seq !== searchSeqRef.current || resultsKeyRef.current !== key) return;
       if (next.page !== previous.page + 1 || next.query !== previous.query) {
         setMoreError(true);
         return;
@@ -146,30 +295,83 @@ export function SearchPage({ onClose, onSearch, onOpenResult, isSearching }: Sea
     } catch {
       if (seq === searchSeqRef.current) setMoreError(true);
     } finally {
-      if (seq === searchSeqRef.current) setLoadingMore(false);
+      if (seq === searchSeqRef.current) {
+        pagingRef.current = false;
+        setLoadingMore(false);
+      }
     }
   };
 
   const handleHistoryClick = (historyQuery: string) => {
     setQuery(historyQuery);
-    void handleSearch(historyQuery);
+    void executeSearch(historyQuery, selectedType, { recordHistory: true });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter") {
-      void handleSearch(query);
+    if (e.key === "Enter" && !isComposingRef.current && !e.nativeEvent.isComposing) {
+      void executeSearch(query, selectedType, { recordHistory: true });
     }
   };
+
+  const handleSelectType = (nextType: SearchFilterType) => {
+    if (nextType === selectedType) return;
+    setSelectedType(nextType);
+    const trimmed = query.trim();
+    if (trimmed) {
+      void executeSearch(trimmed, nextType);
+    }
+  };
+
+  const handleOpenResult = (item: UnifiedSearchResult) => {
+    const activeQuery = (results?.query || query).trim();
+    if (activeQuery) {
+      addHistory(activeQuery);
+    }
+    onOpenResult(item);
+  };
+
+  const typeCounts = results?.typeCounts;
+  const totalAcrossAll = useMemo(() => {
+    if (!typeCounts) return results?.total ?? 0;
+    return Object.values(typeCounts).reduce((sum, count) => sum + count, 0);
+  }, [typeCounts, results?.total]);
+
+  const filterTypes = useMemo<SearchFilterType[]>(() => {
+    const list: SearchFilterType[] = ["all", ...CORE_FILTER_TYPES];
+    if ((typeCounts?.["plugin-entity"] ?? 0) > 0 || selectedType === "plugin-entity") {
+      list.push("plugin-entity");
+    }
+    return list;
+  }, [typeCounts, selectedType]);
+
+  const highlightRegex = useMemo(
+    () => buildHighlightRegex(results?.query || query),
+    [results?.query, query]
+  );
+
+  const selectedTypeLabel =
+    selectedType === "all"
+      ? t("filter.all")
+      : RESULT_TYPE_KEYS[selectedType]
+        ? t(RESULT_TYPE_KEYS[selectedType])
+        : selectedType;
 
   return (
     <div className="mobile-kb-screen bg-page fixed inset-0 z-50 flex flex-col">
       {/* 搜索栏 */}
-      <div className="mobile-topbar topbar-immersive flex items-center gap-3 px-4 pb-3">
+      <div className="mobile-topbar topbar-immersive flex items-center gap-3 px-4 pb-2.5">
         <SearchField
           inputRef={inputRef}
           tone="surface"
           value={query}
           onValueChange={setQuery}
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            isComposingRef.current = false;
+            setCompositionTick(tick => tick + 1);
+          }}
           onKeyDown={handleKeyDown}
           placeholder={t("placeholder")}
           className="flex-1"
@@ -183,13 +385,57 @@ export function SearchPage({ onClose, onSearch, onOpenResult, isSearching }: Sea
         </button>
       </div>
 
+      {/* 单行类型筛选条 */}
+      <div className="px-4 pb-2">
+        <div
+          ref={chipsRef}
+          className="edge-fade-x-scroll scrollbar-hide flex items-center gap-1.5 overflow-x-auto py-0.5"
+        >
+          {filterTypes.map(typeKey => {
+            const active = selectedType === typeKey;
+            const label =
+              typeKey === "all"
+                ? t("filter.all")
+                : RESULT_TYPE_KEYS[typeKey]
+                  ? t(RESULT_TYPE_KEYS[typeKey])
+                  : typeKey;
+            const count =
+              hasSearched && typeCounts
+                ? typeKey === "all"
+                  ? totalAcrossAll
+                  : (typeCounts[typeKey] ?? 0)
+                : undefined;
+            return (
+              <button
+                key={typeKey}
+                type="button"
+                aria-pressed={active}
+                onClick={() => handleSelectType(typeKey)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-[6px] text-[12.5px] transition-transform active:scale-95 ${
+                  active
+                    ? "bg-accent-soft text-accent-text font-bold shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--tau-accent)_26%,transparent)]"
+                    : "bg-surface text-ink-2 font-semibold shadow-[inset_0_0_0_1px_var(--tau-line-1)]"
+                }`}
+              >
+                <span>{label}</span>
+                {typeof count === "number" && (count > 0 || active) ? (
+                  <span className="text-[11px] font-medium tabular-nums opacity-70">
+                    {count.toLocaleString(locale)}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       <div className="flex min-h-0 flex-1 flex-col">
         <div
           ref={scrollRef}
           className="edge-fade-scroll mobile-page-scroll flex-1 overflow-y-auto overscroll-contain"
         >
           {!hasSearched && history.length > 0 ? (
-            <div className="p-4">
+            <div className="p-4 pt-2">
               <div className="mb-3 flex items-center justify-between px-1">
                 <h3 className="text-ink-1 text-[14px] font-extrabold">{t("history")}</h3>
                 <button
@@ -222,8 +468,8 @@ export function SearchPage({ onClose, onSearch, onOpenResult, isSearching }: Sea
           ) : null}
 
           {hasSearched && (
-            <div className="p-4">
-              {isSearching && !loadingMore ? (
+            <div className="p-4 pt-2">
+              {isSearching && !loadingMore && !results ? (
                 <div className="py-12 text-center">
                   <div className="border-accent mx-auto h-7 w-7 animate-spin rounded-full border-2 border-t-transparent" />
                   <p className="text-ink-3 mt-3 text-sm">{t("searching")}</p>
@@ -240,7 +486,8 @@ export function SearchPage({ onClose, onSearch, onOpenResult, isSearching }: Sea
                     <SearchResultItem
                       key={`${item.type}:${item.id}`}
                       item={item}
-                      onClick={() => onOpenResult(item)}
+                      highlightRegex={highlightRegex}
+                      onClick={() => handleOpenResult(item)}
                     />
                   ))}
                   {results.page * results.pageSize < results.total && (
@@ -254,10 +501,31 @@ export function SearchPage({ onClose, onSearch, onOpenResult, isSearching }: Sea
                     </button>
                   )}
                 </div>
+              ) : isSearching && !loadingMore ? (
+                <div className="py-12 text-center">
+                  <div className="border-accent mx-auto h-7 w-7 animate-spin rounded-full border-2 border-t-transparent" />
+                  <p className="text-ink-3 mt-3 text-sm">{t("searching")}</p>
+                </div>
               ) : (
                 <div className="py-12 text-center">
                   <SearchX size={34} className="text-ink-3 mx-auto" aria-hidden="true" />
-                  <p className="text-ink-3 mt-3 text-sm">{t("empty")}</p>
+                  <p className="text-ink-3 mt-3 text-sm">
+                    {selectedType !== "all" && totalAcrossAll > 0
+                      ? t("empty.inType", { type: selectedTypeLabel })
+                      : t("empty")}
+                  </p>
+                  {selectedType !== "all" && totalAcrossAll > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectType("all")}
+                      className="bg-accent-soft text-accent-text mt-3 rounded-full px-4 py-1.5 text-[13px] font-bold transition-transform active:scale-95"
+                    >
+                      {t("empty.switchAll", {
+                        count: totalAcrossAll,
+                        amount: totalAcrossAll.toLocaleString(locale),
+                      })}
+                    </button>
+                  ) : null}
                 </div>
               )}
             </div>

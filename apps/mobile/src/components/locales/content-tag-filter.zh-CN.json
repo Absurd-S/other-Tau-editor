@@ -1,0 +1,11 @@
+{
+  "all": "全部",
+  "untagged": "无标签",
+  "drawer.trigger": "标签",
+  "drawer.title": "按标签筛选",
+  "drawer.searchPlaceholder": "筛选标签…",
+  "drawer.noMatch": "没有匹配的标签",
+  "clear": "清除标签筛选",
+  "empty.filtered": "当前标签下暂无内容",
+  "empty.showAll": "查看全部"
+}

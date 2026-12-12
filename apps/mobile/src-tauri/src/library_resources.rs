@@ -564,6 +564,22 @@ pub(crate) fn legacy_missing_source(
     Ok(false)
 }
 
+pub(crate) fn resolve_for_share(
+    app: &AppHandle,
+    scope: &ResourceScope,
+    reference: &str,
+) -> Result<Option<PathBuf>, String> {
+    let request = ResourceRequest {
+        scope: scope.clone(),
+        action: ResourceAction::Resolve,
+        reference: reference.to_owned(),
+        chunk: None,
+        bytes: None,
+        background: false,
+    };
+    serde_json::from_value(run(app, &request, None)?).map_err(|e| e.to_string())
+}
+
 fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Result<Value, String> {
     if matches!(request.action, ResourceAction::ReadSyncInput) {
         check_sync_input(request)?;

@@ -3,7 +3,7 @@ import { speechText, useSpeechSettingsI18n } from "./i18n";
 
 import { useState } from "react";
 import { ChevronRight } from "lucide-react";
-import type { LLMUsageConfigV2 } from "@tau/ai/models";
+import type { ModelUsageConfig } from "@tau/ai/models";
 import { DEFAULT_SPEECH_REFINEMENT } from "@tau/asr";
 import { ActionSheet } from "../../../components/ActionSheet";
 import { GroupLabel } from "../../../components/GroupLabel";
@@ -60,7 +60,7 @@ export function SpeechRefinementGroup() {
       setBusy(false);
     }
   };
-  const assign = async (model: LLMUsageConfigV2 | null) => {
+  const assign = async (model: ModelUsageConfig | null) => {
     if (await run(() => mutate({ kind: "assign", feature: "speechInputRefinement", model })))
       setPicking(false);
   };

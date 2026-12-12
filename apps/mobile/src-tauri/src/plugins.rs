@@ -1117,6 +1117,47 @@ pub fn plugin_packages(app: AppHandle) -> Result<Value, String> {
     )
 }
 
+pub(crate) struct SharePluginArtifact {
+    pub manifest: Value,
+    pub code: String,
+    pub css: Option<String>,
+    pub is_center: bool,
+}
+
+/// 供公开分享快照读取已安装插件的构建产物与来源标识。
+pub(crate) fn load_installed_plugin_for_share(
+    app: &AppHandle,
+    id: &str,
+) -> Result<Option<SharePluginArtifact>, String> {
+    identifier(id)?;
+    let _lock = STORE_LOCK.lock().map_err(fail)?;
+    let directory = root(app)?.join(id);
+    let slot = directory.join("current");
+    if !slot.exists() || directory.join("switch.json").exists() {
+        return Ok(None);
+    }
+    let source = read_json(&slot.join(".source.json")).unwrap_or(Value::Null);
+    if source_rejection(&source)
+        .or_else(|| center_block_reason(app, &source))
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let loaded = artifact_for_app(app, &slot)?;
+    if loaded.kind != "plugin" {
+        return Ok(None);
+    }
+    let Some(code) = loaded.code else {
+        return Ok(None);
+    };
+    Ok(Some(SharePluginArtifact {
+        manifest: loaded.manifest,
+        code,
+        css: loaded.css,
+        is_center: crate::plugin_center::trusted_source(&source),
+    }))
+}
+
 pub(crate) fn center_installations(app: &AppHandle) -> Result<Vec<Value>, String> {
     let _lock = STORE_LOCK.lock().map_err(fail)?;
     let mut result = Vec::new();

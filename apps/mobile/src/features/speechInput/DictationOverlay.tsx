@@ -91,7 +91,7 @@ export function DictationOverlay(props: DictationOverlayProps) {
         className={cn(
           "relative mb-[26px] flex items-center justify-center rounded-full shadow-float transition-all duration-150 ease-tau-out",
           cancelArmed
-            ? "bg-danger h-[72px] w-[72px] -translate-y-[7px] text-white"
+            ? "bg-danger text-ink-inverse h-[72px] w-[72px] -translate-y-[7px]"
             : "bg-surface/90 text-ink-2 h-[58px] w-[58px]"
         )}
       >
