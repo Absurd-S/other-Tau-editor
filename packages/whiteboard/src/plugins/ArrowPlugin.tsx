@@ -264,6 +264,8 @@ export class ArrowPlugin implements IBoardPlugin {
     return path;
   }
 
+  private hitPaths = new WeakMap<ArrowElement, { path: string; shape: Path2D }>();
+
   isHit(board: Board, element: ArrowElement, x: number, y: number) {
     const {
       points,
@@ -290,8 +292,13 @@ export class ArrowPlugin implements IBoardPlugin {
           });
 
     if (path) {
-      // 创建路径，判断 isPointInStroke
-      return CanvasUtil.isPointInStroke(new Path2D(path), Math.max(lineWidth, 10), x, y);
+      // 同一箭头可能因别的障碍物移动而换路，只有实际路径相同才复用。
+      let cached = this.hitPaths.get(element);
+      if (cached?.path !== path) {
+        cached = { path, shape: new Path2D(path) };
+        this.hitPaths.set(element, cached);
+      }
+      return CanvasUtil.isPointInStroke(cached.shape, Math.max(lineWidth, 10), x, y);
     }
 
     return false;

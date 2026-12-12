@@ -29,6 +29,7 @@ import {
   measureElement,
   refreshLayout,
   clearProjectionCache,
+  indexBodyEdit,
 } from "./projection";
 import {
   isBlocked,
@@ -311,6 +312,7 @@ export class CanvasBinding implements WhiteboardDocumentBinding {
     this.editors.clear();
     this.documents.clear();
     this.projections.clear();
+    this.localEntities.clear();
     clearProjectionCache(this);
     this.pending = [];
     this.idleGestureHistory?.destroy();
@@ -399,6 +401,7 @@ export class CanvasBinding implements WhiteboardDocumentBinding {
     });
     const rendered = [...board.children];
     rendered[at] = project(this, node);
+    indexBodyEdit(rendered, at);
     board.publishDocument(rendered, undefined, undefined, {
       previous: board.children[at],
       next: rendered[at],
@@ -450,20 +453,28 @@ export class CanvasBinding implements WhiteboardDocumentBinding {
         ))
     )
       return false;
-    const stroke = this.model.readAppendedStroke(id, segmentId, old?.children ?? []);
-    const nodes = [...page.children],
-      rendered = [...board.children];
-    const index = at < 0 ? nodes.length : at;
-    nodes[index] = stroke;
-    rendered[index] = project(this, stroke);
-    this.snapshot = Object.freeze({
-      ...before,
-      pages: Object.freeze(
-        before.pages.map(entry =>
-          entry === page ? Object.freeze({ ...page, children: Object.freeze(nodes) }) : entry
-        )
-      ),
-    });
+    const index = at < 0 ? page.children.length : at;
+    const incremental = this.model.readIncrementalSnapshot();
+    const rendered = [...board.children];
+    if (incremental) {
+      const stroke = incremental.pages.find(entry => entry.id === this.page)?.children[index];
+      if (stroke?.id !== id || stroke.children.at(-1)?.id !== segmentId) return false;
+      rendered[index] = project(this, stroke);
+      this.snapshot = incremental;
+    } else {
+      const stroke = this.model.readAppendedStroke(id, segmentId, old?.children ?? []);
+      const nodes = [...page.children];
+      nodes[index] = stroke;
+      rendered[index] = project(this, stroke);
+      this.snapshot = Object.freeze({
+        ...before,
+        pages: Object.freeze(
+          before.pages.map(entry =>
+            entry === page ? Object.freeze({ ...page, children: Object.freeze(nodes) }) : entry
+          )
+        ),
+      });
+    }
     this.lastCommittedChildren = rendered;
     board.publishDocument(rendered);
     return true;

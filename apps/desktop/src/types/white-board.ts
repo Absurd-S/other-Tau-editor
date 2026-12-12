@@ -43,3 +43,17 @@ export interface WhiteboardPageHeader {
   name: string;
   data: { documentKind?: string; documentId?: string; pageId?: string };
 }
+
+/** 侧栏、面包屑和页签只读取名称与身份，避免跨进程传输元素或封面。 */
+export type WhiteboardDirectoryEntry = Pick<
+  Whiteboard,
+  | "id"
+  | "documentId"
+  | "title"
+  | "description"
+  | "tags"
+  | "activeWhiteboardContentId"
+  | "whiteboardContentIds"
+> & {
+  whiteboardContentList: (WhiteboardPageHeader & { id: number })[];
+};

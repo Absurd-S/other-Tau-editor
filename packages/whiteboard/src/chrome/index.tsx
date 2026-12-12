@@ -17,6 +17,7 @@ import {
   useState,
   type ComponentProps,
   type CSSProperties,
+  type KeyboardEvent,
   type ReactNode,
   type SyntheticEvent,
 } from "react";
@@ -50,6 +51,15 @@ export const stopCanvasEvents = {
   onContextMenu: (e: SyntheticEvent) => {
     e.stopPropagation();
     e.preventDefault();
+  },
+};
+
+// 弹层内部的 Esc 和 Tab 先交给 Popover 处理关闭与还焦，其余按键仍与画布隔离。
+export const panelEvents = {
+  ...stopCanvasEvents,
+  onKeyDown: (event: KeyboardEvent) => {
+    if (event.nativeEvent.isComposing || (event.key !== "Escape" && event.key !== "Tab"))
+      event.stopPropagation();
   },
 };
 
@@ -218,7 +228,7 @@ export function AttrPopover({
       }
     >
       <AttrPeekContext.Provider value={setPeek}>
-        <div {...stopCanvasEvents} ref={panelRef} className="px-3.5 pt-3 pb-3.5" style={{ width }}>
+        <div {...panelEvents} ref={panelRef} className="px-3.5 pt-3 pb-3.5" style={{ width }}>
           <SectionHead label={label} toggle={toggle} />
           {children}
         </div>

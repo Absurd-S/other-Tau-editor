@@ -470,3 +470,12 @@ export abstract class CommonPlugin implements IBoardPlugin {
 }
 
 export default CommonPlugin;
+
+// 扩展运行时用 Proxy 包装方法，直接比较实例方法会把内置边界误判为自定义实现。
+export function hasCommonBounds(plugin?: IBoardPlugin): boolean {
+  return (
+    !!plugin &&
+    !Object.hasOwn(plugin, "getBounds") &&
+    Object.getPrototypeOf(plugin)?.getBounds === CommonPlugin.prototype.getBounds
+  );
+}

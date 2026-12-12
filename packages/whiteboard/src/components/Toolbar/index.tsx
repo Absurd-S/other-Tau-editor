@@ -1,4 +1,5 @@
 import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useMemoizedFn } from "ahooks";
 import { cn } from "@tau/ui";
 import { ChromeBar, ChromeGap, ToolbarContext } from "../../chrome";
 import { useActiveTool, useBoard } from "../../hooks";
@@ -35,27 +36,44 @@ const Toolbar = memo(() => {
   const otherTools = barTools.filter(tool => tool.group !== "base");
   const hasExternalTools = useMemo(() => tools.some(tool => !isTauTool(tool.id)), [tools]);
 
-  // 定位：激活工具的包裱 span（第三方工具对准「扩展工具」入口），找不到时隐藏
+  // 切换工具和画框收纳可能在同一提交内，实时读取按钮偏移会强制重排整个画布。
+  const positions = useRef(new Map<HTMLElement, IndicatorState>());
+  const updateIndicator = useMemoizedFn(() => {
+    for (const [button, next] of positions.current) {
+      const active = isTauTool(activeTool)
+        ? button.dataset.toolId === activeTool
+        : button.hasAttribute("data-extension-tools-entry");
+      if (active) {
+        setIndicator(prev =>
+          prev.left === next.left && prev.width === next.width && prev.opacity ? prev : next
+        );
+        return;
+      }
+    }
+    setIndicator(prev => (prev.opacity ? { ...prev, opacity: 0 } : prev));
+  });
   useLayoutEffect(() => {
     const bar = barRef.current;
     if (!bar) return;
-    // 工具 id 的名称段不受字符集限制，不做属性选择器拼接，按 dataset 逐个比对
-    const target = isTauTool(activeTool)
-      ? [...bar.querySelectorAll<HTMLElement>("[data-tool-id]")].find(
-          element => element.dataset.toolId === activeTool
-        )
-      : (bar.querySelector<HTMLElement>("[data-extension-tools-entry]") ?? undefined);
-    if (!target) {
-      setIndicator(prev => (prev.opacity === 0 ? prev : { ...prev, opacity: 0 }));
-      return;
-    }
-    const next = { left: target.offsetLeft, width: target.offsetWidth, opacity: 1 };
-    setIndicator(prev =>
-      prev.left === next.left && prev.width === next.width && prev.opacity === next.opacity
-        ? prev
-        : next
+    const buttons = bar.querySelectorAll<HTMLElement>(
+      "[data-tool-id], [data-extension-tools-entry]"
     );
-  }, [activeTool, tools, hasExternalTools]);
+    const cache = positions.current;
+    const measure = () => {
+      for (const button of buttons)
+        cache.set(button, { left: button.offsetLeft, width: button.offsetWidth, opacity: 1 });
+      updateIndicator();
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    buttons.forEach(button => observer.observe(button));
+    return () => {
+      observer.disconnect();
+      cache.clear();
+    };
+  }, [isPresentationMode, tools, updateIndicator]);
+  useLayoutEffect(updateIndicator, [activeTool, updateIndicator]);
 
   // 首次定位不带过渡：首帧之后（rAF）再让指示块进入过渡态
   useEffect(() => {

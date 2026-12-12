@@ -1,11 +1,10 @@
-import { useMemoizedFn } from "ahooks";
-import { useRef, useSyncExternalStore } from "react";
-import { useBoard, useSelection, usePresentationState } from "../../hooks";
-import { BoardElement, Operation, type Selection } from "../../types";
+import { memo, useRef, useSyncExternalStore } from "react";
+import { useBoard, useBoardState, useSelection, usePresentationState } from "../../hooks";
+import { BoardElement, type Selection } from "../../types";
 import { SelectionContext } from "../../context";
 import {
   BoardUtil,
-  PathUtil,
+  commitAttributeChange,
   commitElementChanges,
   dropSelectedDescendants,
   getArrangeTargets,
@@ -16,41 +15,16 @@ import { LockButton, LockedBar, MoreMenuButton } from "./EditActions";
 import FloatingAttrBar from "./FloatingAttrBar";
 import { TiltSetter } from "./TiltSetter";
 
-const AttributeSetterContent = ({ suspended = false }: { suspended?: boolean }) => {
+const AttributeSetterContent = memo(function AttributeSetterContent({
+  suspended = false,
+}: {
+  suspended?: boolean;
+}) {
   const selection = useSelection();
   const board = useBoard();
   const inspectors = board.extensions?.inspectors ?? {};
 
   const { isPresentationMode } = usePresentationState();
-
-  const onElementChange = useMemoizedFn((newElement: BoardElement) => {
-    if (!selection || suspended) return;
-    const path = PathUtil.getPathByElement(board, newElement);
-    if (!path) return;
-
-    // 注意：newElement 可能带有 children（例如 Frame/Column/mind-node），不能直接 set_node(newElement)。
-    // 这里只允许 patch 当前节点自身属性，结构变化必须用 move/insert/remove 表达。
-    const currentElement = PathUtil.getElementByPath(board, path);
-    if (!currentElement) return;
-
-    const ops: Operation[] = [
-      ...BoardUtil.diffNodePatchOnly(currentElement, newElement, path),
-      {
-        type: "set_selection",
-        properties: selection,
-        newProperties: {
-          ...selection,
-          selectedElements: [newElement],
-        },
-      },
-    ];
-    board.apply(ops);
-  });
-
-  const onMultiElementsChange = useMemoizedFn((newElements: BoardElement[]) => {
-    if (!selection || suspended) return;
-    commitElementChanges(board, newElements);
-  });
 
   if (isPresentationMode) return null;
 
@@ -69,10 +43,9 @@ const AttributeSetterContent = ({ suspended = false }: { suspended?: boolean }) 
 
   // 多选对齐时剔除连线、锁定元素与容器（Frame/Column/MindNode 等）的内部元素，
   // 避免内部元素被独立平移破坏容器布局；容器自身移动已通过子树平移携带子元素。
-  const alignElements = getArrangeTargets(board, validElements);
-
   // 多选元素的情况：对齐 / 均分只作用于可对齐元素，笔触作用于全部选中元素（含连线）
   if (validElements.length > 1) {
+    const alignElements = getArrangeTargets(board, validElements);
     const MultiSelectComponent = inspectors.multiselect;
     if (!MultiSelectComponent) return null;
     return (
@@ -80,7 +53,9 @@ const AttributeSetterContent = ({ suspended = false }: { suspended?: boolean }) 
         <MultiSelectComponent
           elements={alignElements}
           sketchTargets={validElements}
-          onChange={onMultiElementsChange}
+          onChange={(elements: BoardElement[]) => {
+            if (!suspended) commitElementChanges(board, elements, alignElements);
+          }}
         />
         <MoreMenuButton elements={validElements} />
       </FloatingAttrBar>
@@ -91,6 +66,14 @@ const AttributeSetterContent = ({ suspended = false }: { suspended?: boolean }) 
   if (validElements.length === 1) {
     const element = validElements[0];
 
+    // 导图子节点的属性条也能编辑根节点，回调需保留对应渲染时的基准。
+    const children = board.children;
+    const onElementChange = (next: BoardElement) => {
+      if (suspended) return;
+      const base =
+        element.id === next.id ? element : BoardUtil.getElementById({ children }, next.id);
+      if (base) commitAttributeChange(board, base, next);
+    };
     const Component = inspectors[element.type];
     const tiltMax = board.extensions?.getElementDefinition(element.type)?.interaction?.tilt?.max;
 
@@ -106,7 +89,7 @@ const AttributeSetterContent = ({ suspended = false }: { suspended?: boolean }) 
   }
 
   return null;
-};
+});
 
 const AttributeSetter = () => {
   const board = useBoard(),
@@ -116,6 +99,13 @@ const AttributeSetter = () => {
     () => board.framePresentation.isMoving() || board.framePresentation.isRebasing(),
     () => false
   );
+  const { movingStore } = useBoardState();
+  const dragging = useSyncExternalStore(
+    movingStore.subscribe,
+    movingStore.getBoardMoving,
+    () => false
+  );
+  const displayed = useRef<Selection | null>(null);
   const previous = useRef<Selection | null>(null);
   const visible = Boolean(selection?.selectedElements.length);
   if (visible)
@@ -132,8 +122,10 @@ const AttributeSetter = () => {
     (moving || board.selection.selectedElements.some(node => node.id === id));
   if (!visible && !retain) previous.current = null;
   const suspended = Boolean(retain);
+  // 拖动期间属性栏已经隐藏，保持其子树和输入状态，结束时一次切回最新选区。
+  if (!dragging || !displayed.current || !visible) displayed.current = selection;
   return (
-    <SelectionContext.Provider value={suspended ? cached : selection}>
+    <SelectionContext.Provider value={suspended ? cached : displayed.current}>
       <div style={{ visibility: suspended ? "hidden" : undefined }} inert={suspended || undefined}>
         <AttributeSetterContent suspended={suspended} />
       </div>

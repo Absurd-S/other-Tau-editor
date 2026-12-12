@@ -1,4 +1,4 @@
-import { produce } from "immer";
+import { freeze, produce } from "immer";
 import type { Descendant } from "slate";
 import { v4 as uuid } from "uuid";
 import BoardUtil from "./BoardUtil.ts";
@@ -27,6 +27,27 @@ import { adjacentMindSiblings } from "./mind-structure";
 
 const MIND_DRAG_TARGET_RETENTION_SCALE = 1.2;
 
+// 布局只写节点自身的字段，正文、标注等嵌套数据保持共享。
+function copyLayoutTree(node: MindNodeElement): MindNodeElement {
+  return { ...node, children: node.children.map(copyLayoutTree) };
+}
+
+function shareLayoutTree(previous: MindNodeElement, next: MindNodeElement): MindNodeElement {
+  let sameChildren = true;
+  for (let index = 0; index < next.children.length; index++) {
+    const child = previous.children[index];
+    next.children[index] = shareLayoutTree(child, next.children[index]);
+    if (next.children[index] !== child) sameChildren = false;
+  }
+  if (!sameChildren) return next;
+  next.children = previous.children;
+  const keys = Object.keys(next) as (keyof MindNodeElement)[];
+  return keys.length === Object.keys(previous).length &&
+    keys.every(key => Object.is(next[key], previous[key]))
+    ? previous
+    : next;
+}
+
 /** 去掉正文节点的协作 id，副本写入时重新分配 */
 const stripTextIdentity = (nodes: Descendant[]): Descendant[] =>
   nodes.map(node => {
@@ -42,13 +63,13 @@ export class MindUtil {
 
   /** 按根节点上的 layout 重排整棵树；未知布局回落思维导图 */
   static layout(node: MindNodeElement): MindNodeElement {
-    return produce(node, draft => {
-      const layout = getMindLayout(draft);
-      reconcileRanges(draft, layout.sides.length > 1);
-      normalizeTree(draft, layout.sides.length === 1);
-      layout.place(draft);
-      resolveSummaryCollisions(draft, layout);
-    });
+    const draft = copyLayoutTree(node);
+    const layout = getMindLayout(draft);
+    reconcileRanges(draft, layout.sides.length > 1);
+    normalizeTree(draft, layout.sides.length === 1);
+    layout.place(draft);
+    resolveSummaryCollisions(draft, layout);
+    return freeze(shareLayoutTree(node, draft), true);
   }
 
   static visibleChildren(node: MindNodeElement) {

@@ -63,6 +63,10 @@ import {
 } from "./main-schema";
 import { recordDatabaseCommand, recordIpcCall } from "./perf-monitor";
 import { withPerfTrace } from "./perf-record";
+import {
+  STARTUP_PROGRESS_CHANNEL,
+  type StartupProgressEvent,
+} from "../../../shared/startup-progress";
 import { broadcastScheduleChange, isScheduleWrite } from "./schedule-changes";
 import { executeReadOnlySql, type SqlQueryInput } from "./sql-query";
 import ArticleTable from "./tables/article";
@@ -876,6 +880,24 @@ class DatabaseModule implements Module {
 
       const schemaStartAt = Date.now();
       step = "main-schema";
+      const migrateSchema = (db: Database.Database) =>
+        ensureMainSchema(db, {
+          onUpgradeStart: () => {
+            const payload: StartupProgressEvent = {
+              kind: "database",
+              databaseName: name,
+              phase: "upgrading",
+            };
+            for (const window of BrowserWindow.getAllWindows()) {
+              if (window.isDestroyed() || window.webContents.isDestroyed()) continue;
+              try {
+                window.webContents.send(STARTUP_PROGRESS_CHANNEL, payload);
+              } catch {
+                /* 窗口关闭中忽略 */
+              }
+            }
+          },
+        });
       if (
         this.formatDatabaseName(this.validationDatabase ?? "") !== this.formatDatabaseName(name)
       ) {
@@ -889,12 +911,12 @@ class DatabaseModule implements Module {
           host: this.replicaHost,
           resourceDirectory: libraryRegistry.paths(name).resources,
           assertCurrentSchema: () => assertCurrentMainSchema(database),
-          migrateSchema: ensureMainSchema,
+          migrateSchema,
           provider: (registration, signal) => this.openReplicaProvider(name, registration, signal),
         });
       }
       if (mainReplicaMaterial(database)) assertCurrentMainSchema(database);
-      else ensureMainSchema(database);
+      else migrateSchema(database);
       log.info(
         `[database] openDatabase main schema done: db=${name}, elapsedMs=${Date.now() - schemaStartAt}`
       );

@@ -1,13 +1,13 @@
 import { useRef, useEffect, memo } from "react";
 import type { PointerEventHandler } from "react";
 import { v4 as getUuid } from "uuid";
-import { useMemoizedFn, useThrottleFn } from "ahooks";
+import { throttle } from "lodash";
 
 import { BOARD_TO_CONTAINER } from "../../constants";
-import { useBoard, useZoom } from "../../hooks";
+import { useBoard } from "../../hooks";
 import { PointUtil } from "../../utils";
 import type { ArrowElement, Point, BoardElement } from "../../types";
-import { useMoveArrow } from "../../hooks/useMoveArrow";
+import { ArrowConnectTracker } from "../../utils/ArrowConnectTracker";
 import useMoveInAnimate from "./useMoveInAnimate";
 import { getPrevArrowStylePreset } from "../../utils";
 
@@ -19,7 +19,7 @@ interface ArrowConnectPointProps {
   r: number;
   fill: string;
   fillOpacity?: number;
-  onConnectStart?: () => void;
+  onConnectStart?: () => () => void;
   /**
    * 拖出的箭头松手时没有连到任何元素：返回 true 表示由调用方接手（不提交这条箭头），
    * release 用于在接手结束后撤掉还画着的临时箭头。
@@ -35,73 +35,50 @@ interface ArrowConnectPointProps {
 }
 
 const ArrowConnectPoint = memo((props: ArrowConnectPointProps) => {
-  const {
-    x,
-    y,
-    r,
-    fill,
-    fillOpacity = 0.8,
-    element,
-    connectId,
-    onConnectStart,
-    onReleaseInSpace,
-    onPointerEnter,
-    onPointerLeave,
-  } = props;
+  const { x, y, r, fill, fillOpacity = 0.8, onPointerEnter, onPointerLeave } = props;
 
   const board = useBoard();
-  const zoom = useZoom();
-
   const ref = useRef<SVGCircleElement>(null);
-  const isMoved = useRef(false);
-  const startPoint = useRef<Point | null>(null);
-  const currentPoint = useRef<Point | null>(null);
-  const createdArrow = useRef<ArrowElement | null>(null);
-  const previewId = useRef<string | null>(null);
-  const canSubmit = useRef<(() => boolean) | null>(null);
-
-  const clearPreview = useMemoizedFn((id = previewId.current) => {
-    if (id && board.creationPreview?.element.id === id) board.setCreationPreview(null);
-    if (previewId.current === id) previewId.current = null;
-  });
-
-  const { getUpdateArrowElement, setAltMode } = useMoveArrow({
-    isMoved,
-    currentPoint,
-  });
-
+  const cancel = useRef<(() => void) | undefined>(undefined);
+  const latest = useRef(props);
+  latest.current = props;
   useMoveInAnimate(ref, r);
+  useEffect(() => () => cancel.current?.(), [board]);
 
-  const {
-    run: handlePointerMove,
-    cancel: cancelPointerMove,
-    flush: flushPointerMove,
-  } = useThrottleFn(
-    (e: PointerEvent) => {
-      if (!startPoint.current || !canSubmit.current?.()) return;
-      currentPoint.current = PointUtil.screenToViewPort(board, e.clientX, e.clientY);
-      if (!currentPoint.current) return;
-      if (!isMoved.current) {
-        const diffX = currentPoint.current.x - startPoint.current.x;
-        const diffY = currentPoint.current.y - startPoint.current.y;
-        const diffL = Math.hypot(diffX, diffY);
-        if (diffL * zoom > 5) {
-          isMoved.current = true;
-        }
-      }
-
-      if (!isMoved.current) return;
-
-      // 透传 alt 键状态：按住 alt 时目标端点启用自定义连接点吸附
-      setAltMode(e.altKey);
-
+  // 只有实际按下的连接点需要订阅候选落点；框选时可能同时显示数百个连接点。
+  const handlePointerDown: PointerEventHandler<SVGCircleElement> = event => {
+    if (event.button !== 0 || cancel.current) return;
+    const canSubmit = board.captureSubmission(props.element);
+    if (!canSubmit()) return;
+    event.stopPropagation();
+    event.preventDefault();
+    const container = BOARD_TO_CONTAINER.get(board);
+    const start = PointUtil.screenToViewPort(board, event.clientX, event.clientY);
+    if (!container || !start) return;
+    const pointerId = event.pointerId;
+    let moved = false;
+    let point: Point | null = null;
+    let arrow: ArrowElement | undefined;
+    const tracker = new ArrowConnectTracker(board, {
+      isMoved: () => moved,
+      currentPoint: () => point,
+      zoom: () => board.viewPort.zoom,
+    });
+    const detach = tracker.attach();
+    const releaseOwner = props.onConnectStart?.();
+    const move = throttle((e: PointerEvent) => {
+      if (!canSubmit()) return;
+      point = PointUtil.screenToViewPort(board, e.clientX, e.clientY);
+      if (!point) return;
+      moved ||= Math.hypot(point.x - start.x, point.y - start.y) * board.viewPort.zoom > 5;
+      if (!moved) return;
+      tracker.setAltMode(e.altKey);
+      const { element, connectId } = latest.current;
       const bindStartPoint = board.getArrowBindPoint(element, connectId);
       if (!bindStartPoint) return;
-
-      // 判断创建的箭头是否存在，不存在则创建，存在则更新
-      if (!createdArrow.current) {
+      if (!arrow) {
         const preset = getPrevArrowStylePreset();
-        const createArrow: ArrowElement = {
+        arrow = {
           id: getUuid(),
           type: "arrow",
           lineType: preset.lineType,
@@ -113,7 +90,7 @@ const ArrowConnectPoint = memo((props: ArrowConnectPointProps) => {
           target: {
             marker: preset.targetMarker,
           },
-          points: [bindStartPoint, currentPoint.current],
+          points: [bindStartPoint, point],
           lineWidth: preset.lineWidth,
           themeColorId: preset.themeColorId,
           dashed: preset.dashed,
@@ -121,121 +98,63 @@ const ArrowConnectPoint = memo((props: ArrowConnectPointProps) => {
           animated: preset.animated,
           animationSpeed: preset.animationSpeed,
         };
-        createdArrow.current = createArrow;
-        previewId.current = createArrow.id;
       }
       board.emit("tau.arrow.update", {
-        arrow: createdArrow.current,
+        arrow,
         path: [board.children.length],
-        currentPoint: currentPoint.current,
+        currentPoint: point,
       });
-      createdArrow.current = getUpdateArrowElement(
-        createdArrow.current,
-        currentPoint.current,
-        createdArrow.current.points.length - 1
-      );
-      board.setCreationPreview(createdArrow.current, { bounds: false });
-    },
-    { wait: 25 }
-  );
+      arrow = tracker.getUpdateArrowElement(arrow, point, arrow.points.length - 1);
+      board.setCreationPreview(arrow, { bounds: false });
+    }, 25);
 
-  const cancelPointerMoveSafely = useMemoizedFn(() => {
-    cancelPointerMove();
-  });
-
-  const removeDragListeners = useMemoizedFn((pointerUpListener: () => void) => {
-    cancelPointerMoveSafely();
-    document.removeEventListener("pointerup", pointerUpListener);
-    document.removeEventListener("pointercancel", pointerUpListener);
-    window.removeEventListener("blur", pointerUpListener);
-    const boardContainer = BOARD_TO_CONTAINER.get(board);
-    if (!boardContainer) return;
-    boardContainer.removeEventListener("pointermove", handlePointerMove);
-  });
-
-  const handlePointerUp = useMemoizedFn((event?: Event) => {
-    const isPointerUp = event instanceof PointerEvent && event.type === "pointerup";
-    if (isPointerUp && startPoint.current && canSubmit.current?.()) {
-      handlePointerMove(event);
-      flushPointerMove();
-    }
-    cancelPointerMoveSafely();
-    const arrow = createdArrow.current;
-    const released =
-      !!arrow &&
-      !!currentPoint.current &&
-      isMoved.current &&
-      canSubmit.current?.() &&
-      !arrow.target.bindId &&
-      isPointerUp &&
-      onReleaseInSpace?.({
-        point: currentPoint.current,
-        clientX: event.clientX,
-        clientY: event.clientY,
-        release: () => clearPreview(arrow.id),
-      }) === true;
-    if (released) previewId.current = null;
-    else clearPreview();
-    if (
-      !released &&
-      isPointerUp &&
-      canSubmit.current?.() &&
-      startPoint.current &&
-      currentPoint.current &&
-      isMoved.current &&
-      createdArrow.current
-    ) {
-      board.apply(
-        [
-          {
-            type: "insert_node",
-            path: [board.children.length],
-            node: createdArrow.current,
-          },
-        ],
-        true
-      );
-    }
-
-    startPoint.current = null;
-    currentPoint.current = null;
-    isMoved.current = false;
-    createdArrow.current = null;
-    canSubmit.current = null;
-
-    board.emit("tau.arrow.move-end");
-    removeDragListeners(handlePointerUp);
-  });
-
-  const handlePointerDown: PointerEventHandler<SVGCircleElement> = useMemoizedFn(e => {
-    if (e.button !== 0) return;
-    const submit = board.captureSubmission(element);
-    if (!submit()) return;
-    e.stopPropagation();
-    e.preventDefault();
-    onConnectStart?.();
-    const boardContainer = BOARD_TO_CONTAINER.get(board);
-    if (!boardContainer) return;
-
-    startPoint.current = PointUtil.screenToViewPort(board, e.clientX, e.clientY);
-    if (!startPoint.current) return;
-    clearPreview();
-    canSubmit.current = submit;
-
-    boardContainer.addEventListener("pointermove", handlePointerMove);
-    document.addEventListener("pointerup", handlePointerUp);
-    document.addEventListener("pointercancel", handlePointerUp);
-    window.addEventListener("blur", handlePointerUp);
-  });
-
-  useEffect(() => {
-    return () => {
-      cancelPointerMoveSafely();
-      clearPreview();
-      if (startPoint.current) board.emit("tau.arrow.move-end");
-      removeDragListeners(handlePointerUp);
+    const onMove = (e: PointerEvent) => {
+      if (e.pointerId === pointerId) move(e);
     };
-  }, [board, cancelPointerMoveSafely, clearPreview, handlePointerUp, removeDragListeners]);
+    const finish = (e?: Event) => {
+      if (e && e instanceof PointerEvent && e.pointerId !== pointerId) return;
+      if (!cancel.current) return;
+      cancel.current = undefined;
+      container.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", finish);
+      document.removeEventListener("pointercancel", finish);
+      window.removeEventListener("blur", finish);
+      let handedOff = false;
+      const clear = () => {
+        if (arrow && board.creationPreview?.element.id === arrow.id) board.setCreationPreview(null);
+      };
+      try {
+        if (!e || !(e instanceof PointerEvent) || e.type !== "pointerup" || !canSubmit()) return;
+        move(e);
+        move.flush();
+        if (!arrow || !point || !moved || !canSubmit()) return;
+        handedOff =
+          !arrow.target.bindId &&
+          latest.current.onReleaseInSpace?.({
+            point,
+            clientX: e.clientX,
+            clientY: e.clientY,
+            release: clear,
+          }) === true;
+        if (!handedOff && canSubmit()) {
+          clear();
+          board.apply([{ type: "insert_node", path: [board.children.length], node: arrow }], true);
+        }
+      } finally {
+        releaseOwner?.();
+        move.cancel();
+        detach();
+        if (!handedOff) clear();
+        board.emit("tau.arrow.custom-snap", null);
+        board.emit("tau.arrow.move-end");
+      }
+    };
+    cancel.current = finish;
+    container.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", finish);
+    document.addEventListener("pointercancel", finish);
+    window.addEventListener("blur", finish);
+  };
 
   return (
     <circle

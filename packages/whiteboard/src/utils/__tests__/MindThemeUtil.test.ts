@@ -81,6 +81,26 @@ describe("MindThemeUtil 对比度", () => {
       expect(contrast(hexTone(edge), CANVAS_TONE[mode])).toBeGreaterThanOrEqual(MIN_LINE_CONTRAST);
     }
   );
+
+  // 回归：分支折叠圆圈曾复用较浅的连线色，浅色模式下对比度不足且在二级实心节点旁翻转成黑字
+  it.each(combos.filter(c => c.level > 1))(
+    "分支折叠圆圈文字可读且与实心二级节点一致 %o",
+    ({ palette, style, mode, level, branch }) => {
+      const v = MindThemeUtil.getNodeVisual(
+        { themeId: palette, themeStyle: style },
+        level,
+        branch,
+        mode
+      );
+      expect(contrast(hexTone(v.accentText), hexTone(v.accent))).toBeGreaterThanOrEqual(
+        MIN_TEXT_CONTRAST
+      );
+      if (style === "solid" && level === 2) {
+        expect(v.accent).toBe(v.background);
+        expect(v.accentText).toBe(v.textColor);
+      }
+    }
+  );
 });
 
 describe("MindThemeUtil 分支着色", () => {

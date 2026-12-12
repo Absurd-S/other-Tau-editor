@@ -31,7 +31,9 @@ export class PerfCpuScheduler {
       source: [...incident.events].reverse().find(event => event.source.pid === reason.pid)?.source,
     }));
     const supported = candidates.filter(
-      row => row.source && ["main", "renderer"].includes(row.source.type)
+      row =>
+        row.source?.type === "main" ||
+        (row.source?.type === "renderer" && row.reason.reason !== "heap-growth")
     );
     const selected =
       supported.find(
@@ -56,13 +58,16 @@ export class PerfCpuScheduler {
     const skip =
       !source || !["main", "renderer"].includes(source.type)
         ? "unsupported-process"
-        : this.active
-          ? "busy"
-          : this.attempts.length >= 6
-            ? "window-budget"
-            : now < Math.max(this.nextAllowed, this.nextProcessAllowed.get(processKey) ?? 0)
-              ? "cooldown"
-              : undefined;
+        : // 渲染线程启动 V8 采样会同步遍历代码，且事后 CPU 栈无法归因已经分配的堆。
+          source.type === "renderer" && reason?.reason === "heap-growth"
+          ? "heap-only"
+          : this.active
+            ? "busy"
+            : this.attempts.length >= 6
+              ? "window-budget"
+              : now < Math.max(this.nextAllowed, this.nextProcessAllowed.get(processKey) ?? 0)
+                ? "cooldown"
+                : undefined;
     if (skip || !source) {
       if (incident.cpu?.reason !== skip || incident.cpu?.pid !== value.pid)
         this.options.update(incident.id, { ...value, reason: skip });

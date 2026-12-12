@@ -25,7 +25,8 @@ import {
   WHITEBOARD_PAGE_HOST,
 } from "@/features/shared/whiteboard/components/Document/DocumentHostContext";
 import { WhiteboardInfoDialog } from "../components/WhiteboardInfoDialog";
-import { parseTrail, rankTags, type TrailStep, type WhiteboardItem } from "../model";
+import { parseTrail, rankTags, type TrailStep } from "../model";
+import type { WhiteboardDirectoryEntry } from "@/types";
 import {
   WhiteboardNavContext,
   requestReveal,
@@ -33,10 +34,10 @@ import {
   type WhiteboardNav,
 } from "../navigation";
 import {
-  useWhiteboardDetail,
+  useWhiteboardTabs,
   useWhiteboardMutations,
   useWhiteboardPageMutations,
-  useWhiteboards,
+  useWhiteboardDirectory,
 } from "../queries";
 
 import { useWhiteboardChromeI18n, whiteboardChromeTranslator } from "../i18n-chrome";
@@ -55,10 +56,10 @@ function Detail({ id, page, trailParam }: { id: number; page?: number; trailPara
   const { t } = useWhiteboardI18n();
   const { t: chromeT } = useWhiteboardChromeI18n();
   const { navigator } = usePage();
-  const { board, loading } = useWhiteboardDetail(id);
+  const { board, loading } = useWhiteboardTabs(id);
   const pageMutations = useWhiteboardPageMutations(id);
   const mutations = useWhiteboardMutations();
-  const { items } = useWhiteboards();
+  const { items } = useWhiteboardDirectory();
   const canvasRef = useRef<BoardCanvasHandle>(null);
   const [infoOpen, setInfoOpen] = useState(false);
   const infoTitle = useRef("");
@@ -420,13 +421,13 @@ const MAX_CRUMBS = 3;
 
 function stepLabel(
   step: TrailStep,
-  item: WhiteboardItem | undefined,
+  item: WhiteboardDirectoryEntry | undefined,
   t: WhiteboardTranslator["t"]
 ) {
   if (!item) return t("title");
   const title = displayTitle(item, t);
-  if (item.pages.length <= 1) return title;
-  const page = item.pages.find(p => p.id === step.pageId);
+  if (item.whiteboardContentList.length <= 1) return title;
+  const page = item.whiteboardContentList.find(p => p.id === step.pageId);
   return page ? `${title} · ${page.name || t("unnamed")}` : title;
 }
 
@@ -437,7 +438,7 @@ function TrailCrumbs({
   onSelect,
 }: {
   trail: TrailStep[];
-  itemById: Map<number, WhiteboardItem>;
+  itemById: Map<number, WhiteboardDirectoryEntry>;
   onSelect(index: number): void;
 }) {
   const { t } = useWhiteboardI18n();

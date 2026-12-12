@@ -15,7 +15,7 @@ import {
   useSelection,
 } from "../../hooks";
 import { SketchTransforms } from "../../transforms";
-import { ChromeBar, ChromeButton, ChromeGap, stopCanvasEvents } from "../../chrome";
+import { ChromeBar, ChromeButton, ChromeGap, panelEvents } from "../../chrome";
 
 interface StatusBarProps {
   gridVisible?: boolean;
@@ -258,7 +258,7 @@ function SequenceEntry({
           </Button>
         }
       >
-        <div {...stopCanvasEvents} className="w-[268px] px-2.5 pt-3 pb-2.5">
+        <div {...panelEvents} className="w-[268px] px-2.5 pt-3 pb-2.5">
           <div className="text-ink-1 mb-1.5 px-1.5 text-[12.5px] font-semibold">
             {t("presentation.sequences")}
           </div>

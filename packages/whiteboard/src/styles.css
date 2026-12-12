@@ -1,6 +1,7 @@
 @import "./components/RichText/mask.css";
 
-/* 平移和已降载的整框拖动只读取画布坐标，覆盖层让命中检测停在画布表面。 */
+/* 手写、平移和整框移动只读画布坐标，让命中检测停在舞台表面，避免逐条测试 SVG 轮廓。 */
+[data-whiteboard-stage][data-handwrite]::after,
 [data-whiteboard-stage][data-frame-drag]::after,
 [data-whiteboard-root].cursor-grab > div > [data-whiteboard-stage]::after,
 [data-whiteboard-root][data-panning] > div > [data-whiteboard-stage]::after {

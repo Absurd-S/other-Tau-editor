@@ -35,22 +35,32 @@ export default function FloatingAttrBar({
   const { movingStore } = useBoardState();
   const isMoving = useSyncExternalStore(movingStore.subscribe, movingStore.getBoardMoving);
   const barRef = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState({ w: 0, h: 0 });
+  const container = BOARD_TO_CONTAINER.get(board);
+  const [size, setSize] = useState({ w: 0, h: 0, cw: 0, ch: 0 });
 
   useLayoutEffect(() => {
     const el = barRef.current;
     if (!el) return;
-    const measure = () => setSize({ w: el.offsetWidth, h: el.offsetHeight });
+    const measure = () => {
+      const w = el.offsetWidth,
+        h = el.offsetHeight,
+        cw = container?.clientWidth ?? 0,
+        ch = container?.clientHeight ?? 0;
+      setSize(previous =>
+        previous.w === w && previous.h === h && previous.cw === cw && previous.ch === ch
+          ? previous
+          : { w, h, cw, ch }
+      );
+    };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
+    if (container) ro.observe(container);
     return () => ro.disconnect();
-  }, []);
+  }, [container]);
 
   const rotatable = getRotateTargets(board, elements).length > 0;
-  const container = BOARD_TO_CONTAINER.get(board);
-  const cw = container?.clientWidth ?? 0;
-  const ch = container?.clientHeight ?? 0;
+  const { cw, ch } = size;
   const scale = viewPort.width > 0 ? cw / viewPort.width : viewPort.zoom;
 
   let minX = Infinity,

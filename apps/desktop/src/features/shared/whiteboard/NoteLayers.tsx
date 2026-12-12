@@ -347,12 +347,13 @@ export function NoteLayers() {
       void handleOpenVideoNote(target as VideoElement);
     };
     const unsubscribeOpen = subscribeVideoNoteOpen(openRequested);
-    board.on("value:change", openRequested);
+    // 只需在目标可用时重试，避免为没有待打开笔记的编辑复制整页元素。
+    board.on("change", openRequested);
     openRequested();
     return () => {
       openTicket++;
       unsubscribeOpen();
-      board.off("value:change", openRequested);
+      board.off("change", openRequested);
       board.off("tau.video-note.open", handleOpenVideoNote);
       board.off("element:remove", handleElementRemove);
       board.off("tau.video-note.element-ref", handleVideoElementRef);

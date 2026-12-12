@@ -1,29 +1,93 @@
 import * as Y from "yjs";
-import { collectWhiteboardRelations, WhiteboardModel } from "@tau/collaboration";
+import {
+  assertWhiteboardBudget,
+  collectWhiteboardRelations,
+  WhiteboardModel,
+} from "@tau/collaboration";
+import {
+  IsolatedWhiteboardCandidate,
+  shouldReclaimWhiteboard,
+} from "@tau/collaboration/whiteboard-checkpoint";
 import type { WhiteboardDocumentIdentity } from "@/types/whiteboard-document";
-import { prepareProjection } from "@tau/database-replication/main/whiteboard-snapshot";
+import {
+  prepareProjection,
+  type PreparedProjection,
+} from "@tau/database-replication/main/whiteboard-snapshot";
 
 export interface AppendInput {
   identity: WhiteboardDocumentIdentity;
   revision: number;
   state: Uint8Array;
+  /** 仅由主进程填写，指向已完整接纳的本机会话检查点。 */
+  validatedHash?: string;
   update: Uint8Array;
 }
 
+export function checkpointFacts(model: WhiteboardModel, bytes: number) {
+  return {
+    shared: model.doc.share.has("meta"),
+    needsReclaim: shouldReclaimWhiteboard(model, bytes),
+  };
+}
+
+export function prepareValidatedAppend(
+  identity: WhiteboardDocumentIdentity,
+  revision: number,
+  model: WhiteboardModel,
+  state: Uint8Array,
+  bodyOnly = false
+) {
+  return {
+    projection: prepareProjection(identity, model, revision, state),
+    retained: collectWhiteboardRelations(model, true).map(ref => ref.target),
+    facts: checkpointFacts(model, state.length),
+    bodyOnly,
+  };
+}
+
 export async function prepareAppend(input: AppendInput) {
+  const { result, model } = await prepareCandidate(input);
+  model.doc.destroy();
+  return result;
+}
+
+/** previous 仅由同一线程交接且必须与输入检查点摘要一致。候选始终使用独立文档。 */
+export async function prepareCandidate(input: AppendInput, previous?: WhiteboardModel) {
+  if (!(input.update instanceof Uint8Array)) throw new Error("白板增量必须是二进制");
+  assertWhiteboardBudget({ documentBytes: input.update.byteLength });
+  const baseline = previous ?? new WhiteboardModel(new Y.Doc({ gc: false }));
   const doc = new Y.Doc({ gc: false }),
-    model = new WhiteboardModel(doc);
+    model = new IsolatedWhiteboardCandidate(doc);
   try {
+    if (!previous) Y.applyUpdate(baseline.doc, input.state);
     Y.applyUpdate(doc, input.state);
-    if ((await model.receive(input.update)).status !== "applied")
+    let bodyOnly = false;
+    doc.once("afterTransaction", (transaction: Y.Transaction) => {
+      bodyOnly =
+        transaction.changed.size > 0 &&
+        [...transaction.changed.keys()].every(type => {
+          let root = type;
+          if (!(type instanceof Y.XmlText)) return false;
+          while (root.parent) root = root.parent;
+          return Y.findRootTypeKey(root).startsWith("node-tree:roots:");
+        });
+    });
+    Y.applyUpdate(doc, input.update);
+    if (doc.store.pendingStructs || doc.store.pendingDs)
       throw new Error("MISSING_DEPENDENCIES: 请保留更新并补齐白板基线");
-    return {
-      projection: prepareProjection(input.identity, model, input.revision),
-      retained: collectWhiteboardRelations(model, true).map(ref => ref.target),
-    };
-  } finally {
-    model.dispose();
+    const state = await model.validateAndEncode(baseline);
+    const result = prepareValidatedAppend(input.identity, input.revision, model, state, bodyOnly);
+    return { result, model };
+  } catch (error) {
     doc.destroy();
+    throw error;
+  } finally {
+    if (!previous) baseline.doc.destroy();
   }
 }
-export type PreparedAppend = Awaited<ReturnType<typeof prepareAppend>>;
+export type PreparedAppend<T = string | Uint8Array> = Omit<
+  Awaited<ReturnType<typeof prepareAppend>>,
+  "projection"
+> & {
+  projection: PreparedProjection<T>;
+};

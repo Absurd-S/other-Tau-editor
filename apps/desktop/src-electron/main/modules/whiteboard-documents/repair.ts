@@ -4,6 +4,7 @@ import { join } from "node:path";
 import * as Y from "yjs";
 import {
   WhiteboardModel,
+  assertWhiteboardBudget,
   createWhiteboardBaseline,
   whiteboardTransferResources,
   type WhiteboardSnapshot,
@@ -54,35 +55,77 @@ async function rebuildFromSnapshot(row: Row): Promise<Uint8Array> {
   }
 }
 
-async function readable(state: Buffer): Promise<boolean> {
+// 只缓存本进程完成过完整模型校验的字节摘要，不保留文档、宿主连接或数据内容。
+interface CheckpointFacts {
+  shared: boolean;
+  needsReclaim: boolean;
+  emptyHolds: boolean;
+}
+const validated = new Map<string, CheckpointFacts>();
+export const validatedCheckpoint = (hash: string) => validated.get(hash);
+
+export function rememberValidatedCheckpoint(hash: string, facts: CheckpointFacts): void {
+  validated.delete(hash);
+  validated.set(hash, facts);
+  if (validated.size > 64) {
+    const first = validated.keys().next();
+    if (!first.done) validated.delete(first.value);
+  }
+}
+
+export async function loadWhiteboardCheckpoint(state: Uint8Array): Promise<WhiteboardModel> {
+  assertWhiteboardBudget({ documentBytes: state.byteLength });
   const doc = new Y.Doc({ gc: false }),
     model = new WhiteboardModel(doc);
   try {
-    return (await model.receive(new Uint8Array(state))).status === "applied";
-  } catch {
-    return false;
-  } finally {
-    model.dispose();
+    // 新文档本身就是隔离候选，校验通过前不发布给会话。
+    Y.applyUpdate(doc, state);
+    await model.validate();
+    return model;
+  } catch (error) {
     doc.destroy();
+    throw error;
   }
+}
+
+export interface CheckedCheckpoint {
+  bytes: number;
+  hash: string;
+  model: WhiteboardModel;
 }
 
 /**
  * 白板打开前自愈主库检查点：检查点摘要不符或字节读不出时，按主库快照投影重建状态
  * （快照与状态由同一事务写入），原始行先备份到 `repairs/`。来源基线与拥有者错位不在此处理，
  * 保持原错误：那表示身份出了问题，改写会掩盖它。快照也读不出时保持原错误，不伪造内容。
- * 返回是否改写。
+ * 返回可复用的私有候选，调用方负责接管或销毁。
  */
 export async function repairWhiteboardDocument(
   db: Database.Database,
   documentId: string,
   backupDirectory: string
-): Promise<boolean> {
+): Promise<CheckedCheckpoint | undefined> {
+  const checkpoint = db
+    .prepare("SELECT revision_hash,state FROM whiteboard_documents WHERE document_id=?")
+    .get(documentId) as Pick<Row, "revision_hash" | "state"> | undefined;
+  if (!checkpoint) return;
+  if (stateHash(checkpoint.state) === checkpoint.revision_hash) {
+    if (validated.has(checkpoint.revision_hash)) return;
+    try {
+      return {
+        hash: checkpoint.revision_hash,
+        bytes: checkpoint.state.length,
+        model: await loadWhiteboardCheckpoint(checkpoint.state),
+      };
+    } catch {
+      // 摘要一致也可能是不可解码的旧检查点，仍按快照备份修复。
+    }
+  }
   const row = db
     .prepare("SELECT * FROM whiteboard_documents WHERE document_id=?")
     .get(documentId) as Row | undefined;
-  if (!row) return false;
-  if (stateHash(row.state) === row.revision_hash && (await readable(row.state))) return false;
+  if (!row || row.revision_hash !== checkpoint.revision_hash || !row.state.equals(checkpoint.state))
+    throw new Error("白板在修复期间已变化，请重试");
   const state = await rebuildFromSnapshot(row);
   mkdirSync(backupDirectory, { recursive: true, mode: 0o700 });
   writeFileSync(
@@ -92,14 +135,20 @@ export async function repairWhiteboardDocument(
   );
   db.transaction(() => {
     const current = db
-      .prepare("SELECT revision_hash FROM whiteboard_documents WHERE document_id=?")
-      .get(documentId) as { revision_hash: string } | undefined;
-    if (current?.revision_hash !== row.revision_hash)
+      .prepare(
+        "SELECT revision_hash,state,contracts,snapshot FROM whiteboard_documents WHERE document_id=?"
+      )
+      .get(documentId) as Row | undefined;
+    if (
+      current?.revision_hash !== row.revision_hash ||
+      !current.state.equals(row.state) ||
+      current.snapshot !== row.snapshot ||
+      current.contracts !== row.contracts
+    )
       throw new Error("白板在修复期间已变化，请重试");
     db.prepare(
       "UPDATE whiteboard_documents SET revision_hash=?,state=?,update_time=? WHERE document_id=?"
     ).run(stateHash(state), Buffer.from(state), Date.now(), documentId);
   })();
   console.warn(`[whiteboard-repair] 白板 ${documentId} 已自愈，原记录备份在 ${backupDirectory}`);
-  return true;
 }

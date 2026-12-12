@@ -29,7 +29,7 @@ vi.mock("../realtime", () => ({
   },
 }));
 vi.mock("electron", () => ({
-  app: { on: vi.fn(), getPath: () => "/tmp" },
+  app: { on: vi.fn(), off: vi.fn(), getPath: () => "/tmp" },
   ipcMain: { handle: (name: string, fn: (...args: any[]) => any) => host.handlers.set(name, fn) },
   BrowserWindow: {
     getAllWindows: () => host.windows,
@@ -41,7 +41,8 @@ vi.mock("../../database", () => ({
   default: {
     ...host,
     getDatabase: (name: string) => host.databases.get(name),
-    onDatabaseConnected: vi.fn(),
+    notifyExternalWrite: vi.fn(),
+    onDatabaseConnected: vi.fn(() => vi.fn()),
     replicaIncludes: () => false,
   },
 }));
@@ -97,10 +98,10 @@ async function fixture() {
       },
     },
   ];
-  const { default: libraries, WhiteboardDocumentsModule } = await import("../index");
-  const service = new WhiteboardDocumentsModule() as any;
+  const { WhiteboardDocumentsModule, default: libraries } = await import("../index");
+  const service = new WhiteboardDocumentsModule();
   await service.init();
-  const library = vi.spyOn(libraries, "forLibrary").mockResolvedValue(service);
+  const lookup = vi.spyOn(libraries, "forLibrary").mockResolvedValue(service);
   const table = (await import("../../tables/whiteboard")).default;
   const pages = (await import("../../tables/white-board-content")).default;
   const doc = new Y.Doc(),
@@ -139,14 +140,21 @@ async function fixture() {
   model.dispose();
   doc.destroy();
   cleanup.push(() => {
-    library.mockRestore();
-    service.sessions.dispose();
-    service.journal.close();
+    lookup.mockRestore();
+    service.shutdown();
     db.close();
-    cache.db.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  return { service, db, cache, table, pages, ...created };
+  return {
+    service,
+    db,
+    cache,
+    table,
+    pages,
+    journal: service.sessions.journal,
+    ...created,
+    boardId: must(created.boardId, "整板需有拥有者"),
+  };
 }
 
 it("列表原入口删除拥有者，引用页继续编辑，无引用且过宽限期才整份回收", async () => {
@@ -165,7 +173,7 @@ it("列表原入口删除拥有者，引用页继续编辑，无引用且过宽�
   expect(f.service.collectPendingDocuments(f.db, Date.now(), 1000)).toBe(0);
   expect(f.service.collectPendingDocuments(f.db, Date.now() + 2000, 1000)).toBe(1);
   expect(f.db.prepare("SELECT * FROM whiteboard_document_pages").all()).toEqual([]);
-  expect(f.service.journal.db.prepare("SELECT * FROM documents").all()).toEqual([]);
+  expect(f.journal.db.prepare("SELECT * FROM documents").all()).toEqual([]);
   expect(f.db.prepare("SELECT ref_count FROM data_tables WHERE id=42").get()).toEqual({
     ref_count: 0,
   });
@@ -203,7 +211,7 @@ it("回收日志失败回滚主库，原文档和关系保留，重试不重复�
   const view = await f.service.sessions.open("A", f.contentIds[0], 1, "seed");
   await f.service.sessions.release(view.leaseId, 1);
   await f.service.deleteBoard(f.db, f.boardId);
-  f.service.journal.db.exec(
+  f.journal.db.exec(
     "CREATE TEMP TRIGGER fail_retire BEFORE DELETE ON documents BEGIN SELECT RAISE(ABORT,'journal failed'); END"
   );
   expect(() => f.service.collectPendingDocuments(f.db, Date.now() + 2000, 1000)).toThrow(
@@ -213,7 +221,7 @@ it("回收日志失败回滚主库，原文档和关系保留，重试不重复�
   expect(f.db.prepare("SELECT ref_count FROM data_tables WHERE id=42").get()).toEqual({
     ref_count: 1,
   });
-  f.service.journal.db.exec("DROP TRIGGER fail_retire");
+  f.journal.db.exec("DROP TRIGGER fail_retire");
   expect(f.service.collectPendingDocuments(f.db, Date.now() + 2000, 1000)).toBe(1);
   expect(f.service.collectPendingDocuments(f.db, Date.now() + 2000, 1000)).toBe(0);
 }, 20_000);

@@ -11,9 +11,7 @@ type ElementsSortingResult = {
 
 type RootLayerCache = {
   childrenRef: BoardElement[];
-  rootIdSet: Set<string>;
   rootOrderIndex: Map<string, number>;
-  rootElementById: Map<string, BoardElement>;
   isInteriorById: Map<string, boolean>;
   promotedSelectedRootIds: Set<string>;
   centerConnectArrows: BoardElement[];
@@ -77,7 +75,7 @@ const insertByRootOrder = (
 
 const collectSelectionInfo = (
   selectedElements: BoardElement[],
-  rootIdSet: Set<string>
+  rootOrderIndex: Map<string, number>
 ): SelectionInfo => {
   const selectedRootIds = new Set<string>();
   let hasNestedSelection = false;
@@ -87,7 +85,7 @@ const collectSelectionInfo = (
     if (!id) {
       return;
     }
-    if (rootIdSet.has(id)) {
+    if (rootOrderIndex.has(id)) {
       selectedRootIds.add(id);
     } else {
       hasNestedSelection = true;
@@ -102,20 +100,16 @@ const collectSelectionInfo = (
 
 const buildRootLayerCache = (
   children: BoardElement[],
-  selectedRootIds: Set<string>
+  selectedRootIds: Set<string>,
+  rootOrderIndex: Map<string, number>
 ): RootLayerCache => {
-  const rootIdSet = new Set<string>();
-  const rootOrderIndex = new Map<string, number>();
-  const rootElementById = new Map<string, BoardElement>();
   const isInteriorById = new Map<string, boolean>();
   const centerConnectArrows: BoardElement[] = [];
   const noneCenterConnectArrows: BoardElement[] = [];
   const centerConnectAndSelectedArrows: BoardElement[] = [];
 
-  children.forEach((element, index) => {
-    rootIdSet.add(element.id);
-    rootOrderIndex.set(element.id, index);
-    rootElementById.set(element.id, element);
+  const promotedSelectedRootIds = new Set<string>();
+  children.forEach(element => {
     const isInterior = isCenterConnectElement(element);
     isInteriorById.set(element.id, isInterior);
 
@@ -123,6 +117,7 @@ const buildRootLayerCache = (
     const shouldPromoteSelected =
       isSelected && shouldPromoteSelectedRootElement(element, isInterior);
     if (shouldPromoteSelected) {
+      promotedSelectedRootIds.add(element.id);
       centerConnectAndSelectedArrows.push(element);
       return;
     }
@@ -133,20 +128,9 @@ const buildRootLayerCache = (
     }
   });
 
-  const promotedSelectedRootIds = new Set<string>();
-  selectedRootIds.forEach(id => {
-    const element = rootElementById.get(id);
-    const isInterior = element ? (isInteriorById.get(id) ?? false) : false;
-    if (element && shouldPromoteSelectedRootElement(element, isInterior)) {
-      promotedSelectedRootIds.add(id);
-    }
-  });
-
   return {
     childrenRef: children,
-    rootIdSet,
     rootOrderIndex,
-    rootElementById,
     isInteriorById,
     promotedSelectedRootIds,
     centerConnectArrows,
@@ -155,14 +139,60 @@ const buildRootLayerCache = (
   };
 };
 
+/** 几何修改通常不改变根顺序和分层。只替换发生变化的层，保留其他层的可见集合。 */
+function replaceLayerElements(
+  cache: RootLayerCache,
+  children: BoardElement[]
+): RootLayerCache | undefined {
+  if (cache.childrenRef.length !== children.length) return;
+  let behind: BoardElement[] | undefined;
+  let main: BoardElement[] | undefined;
+  let front: BoardElement[] | undefined;
+  let behindIndex = 0,
+    mainIndex = 0,
+    frontIndex = 0;
+  for (let index = 0; index < children.length; index++) {
+    const previous = cache.childrenRef[index],
+      element = children[index];
+    if (
+      previous !== element &&
+      (previous.id !== element.id ||
+        previous.type !== element.type ||
+        isCenterConnectElement(element) !== cache.isInteriorById.get(element.id))
+    )
+      return;
+    if (cache.noneCenterConnectArrows[mainIndex] === previous) {
+      if (previous !== element)
+        (main ??= cache.noneCenterConnectArrows.slice())[mainIndex] = element;
+      mainIndex++;
+    } else if (cache.centerConnectArrows[behindIndex] === previous) {
+      if (previous !== element)
+        (behind ??= cache.centerConnectArrows.slice())[behindIndex] = element;
+      behindIndex++;
+    } else if (cache.centerConnectAndSelectedArrows[frontIndex] === previous) {
+      if (previous !== element)
+        (front ??= cache.centerConnectAndSelectedArrows.slice())[frontIndex] = element;
+      frontIndex++;
+    } else return;
+  }
+  return {
+    ...cache,
+    childrenRef: children,
+    centerConnectArrows: behind ?? cache.centerConnectArrows,
+    noneCenterConnectArrows: main ?? cache.noneCenterConnectArrows,
+    centerConnectAndSelectedArrows: front ?? cache.centerConnectAndSelectedArrows,
+  };
+}
+
 const updateRootLayerCacheBySelection = (
   cache: RootLayerCache,
   nextSelectedRootIds: Set<string>
 ): RootLayerCache => {
   const nextPromotedSelectedRootIds = new Set<string>();
   nextSelectedRootIds.forEach(id => {
-    const element = cache.rootElementById.get(id);
-    if (!element) return;
+    const index = cache.rootOrderIndex.get(id);
+    if (index === undefined) return;
+    const element = cache.childrenRef[index];
     const isInterior = cache.isInteriorById.get(id) ?? false;
     if (shouldPromoteSelectedRootElement(element, isInterior)) {
       nextPromotedSelectedRootIds.add(id);
@@ -179,8 +209,9 @@ const updateRootLayerCacheBySelection = (
 
   cache.promotedSelectedRootIds.forEach(id => {
     if (nextPromotedSelectedRootIds.has(id)) return;
-    const element = cache.rootElementById.get(id);
-    if (!element) return;
+    const index = cache.rootOrderIndex.get(id);
+    if (index === undefined) return;
+    const element = cache.childrenRef[index];
     centerConnectAndSelectedArrows = removeById(centerConnectAndSelectedArrows, id);
     if (cache.isInteriorById.get(id)) {
       centerConnectArrows = insertByRootOrder(centerConnectArrows, element, cache.rootOrderIndex);
@@ -195,8 +226,9 @@ const updateRootLayerCacheBySelection = (
 
   nextPromotedSelectedRootIds.forEach(id => {
     if (cache.promotedSelectedRootIds.has(id)) return;
-    const element = cache.rootElementById.get(id);
-    if (!element) return;
+    const index = cache.rootOrderIndex.get(id);
+    if (index === undefined) return;
+    const element = cache.childrenRef[index];
     centerConnectAndSelectedArrows = insertByRootOrder(
       centerConnectAndSelectedArrows,
       element,
@@ -230,22 +262,17 @@ const useElementsSorting = (children: BoardElement[], selection: Selection) => {
 
   return useMemo<ElementsSortingResult>(() => {
     const previousCache = cacheRef.current;
-    const childrenChanged = !previousCache || previousCache.childrenRef !== children;
-
-    const initialRootIdSet = childrenChanged
-      ? new Set(children.map(element => element.id))
-      : previousCache.rootIdSet;
-    const selectionInfo = collectSelectionInfo(selection.selectedElements, initialRootIdSet);
-
-    let nextCache: RootLayerCache;
-    if (childrenChanged) {
-      nextCache = buildRootLayerCache(children, selectionInfo.selectedRootIds);
-    } else {
-      nextCache = updateRootLayerCacheBySelection(
-        previousCache as RootLayerCache,
-        selectionInfo.selectedRootIds
-      );
-    }
+    const reusable =
+      previousCache &&
+      (previousCache.childrenRef === children
+        ? previousCache
+        : replaceLayerElements(previousCache, children));
+    const rootOrderIndex =
+      reusable?.rootOrderIndex ?? new Map(children.map((node, i) => [node.id, i]));
+    const selectionInfo = collectSelectionInfo(selection.selectedElements, rootOrderIndex);
+    const nextCache = reusable
+      ? updateRootLayerCacheBySelection(reusable, selectionInfo.selectedRootIds)
+      : buildRootLayerCache(children, selectionInfo.selectedRootIds, rootOrderIndex);
     cacheRef.current = nextCache;
     const hasNonPromotedRootSelection = Array.from(selectionInfo.selectedRootIds).some(
       id => !nextCache.promotedSelectedRootIds.has(id)

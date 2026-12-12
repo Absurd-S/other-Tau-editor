@@ -55,14 +55,5 @@ export function getBoardFindViewChildren(board: Board, source = board.children):
 
 export function getBoardFindElement(board: Board, id: string): BoardElement | null {
   const children = getBoardFindViewChildren(board);
-  if (children === board.children) return BoardUtil.getElementById(board, id);
-  const visit = (nodes: BoardElement[]): BoardElement | null => {
-    for (const node of nodes) {
-      if (node.id === id) return node;
-      const child = node.children && visit(node.children);
-      if (child) return child;
-    }
-    return null;
-  };
-  return visit(children);
+  return BoardUtil.getElementById({ children }, id);
 }

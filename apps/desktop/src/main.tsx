@@ -5,16 +5,21 @@ import "dayjs/locale/zh-cn";
 
 import "./init";
 import { connectPomodoroAudio } from "./features/pomodoro/background-audio";
-import { isMainWindow } from "./utils/window-role";
+import { isMainWindow, isMarkdownWindow } from "./utils/window-role";
 // 命令契约桥装配须早于异步加载的应用模块。
 import "./commands/contracts/install";
 import "./tailwind.css";
 import "./app/base.css";
 // 插件设置页的外观预览也复用这套样式，所以随主入口全局加载。
 import "./app/text-decorations.css";
+import { hydrateCachedWindowFont } from "./hooks/applyWindowFont";
+import { appTranslator } from "./app/i18n/messages";
+import { StartupScreen, type StartupScreenProps } from "./app/StartupScreen";
 import { recordPerfStage } from "./utils/perf-observer";
 import { reactRootErrorHandlers } from "./utils/console-logger";
 
+// 首帧挂载前先恢复本地缓存的用户字体与字号，使启动界面与主应用排版一致。
+hydrateCachedWindowFont();
 if (isMainWindow()) connectPomodoroAudio();
 dayjs.locale("zh-cn");
 
@@ -22,13 +27,44 @@ const rootElement = document.getElementById("root");
 if (!rootElement) throw new Error("找不到 #root 挂载节点");
 const root = ReactDOM.createRoot(rootElement, reactRootErrorHandlers);
 
-// 先挂载轻量启动界面，避免后台模块和编辑器扩展加载期间出现白屏。
-root.render(<StartupSplash label="正在启动…" />);
+if (isMarkdownWindow()) {
+  void bootstrapMarkdownWindow().catch(error => {
+    console.error("Markdown 窗口启动失败", error);
+    renderStartup({ title: appTranslator.t("startup.failed"), error: true });
+  });
+} else {
+  // 先挂载统一启动界面，避免后台模块和编辑器扩展加载期间出现白屏。
+  renderStartup({ title: appTranslator.t("startup.preparing") });
+  void bootstrap().catch(error => {
+    console.error("应用启动失败", error);
+    renderStartup({ title: appTranslator.t("startup.failed"), error: true });
+  });
+}
 
-void bootstrap().catch(error => {
-  console.error("应用启动失败", error);
-  root.render(<StartupSplash label="应用启动失败，请重启后重试。" error />);
-});
+async function bootstrapMarkdownWindow() {
+  const startedAt = performance.now();
+  const [
+    { useBackendWebsocketStore },
+    { QueryClientProvider },
+    { queryClient },
+    { default: MarkdownWindowApp },
+  ] = await Promise.all([
+    import("@/stores/useBackendWebsocketStore"),
+    import("@tanstack/react-query"),
+    import("./queryClient"),
+    import("@/features/markdown-window/MarkdownWindowApp"),
+  ]);
+  recordPerfStage("startup:dynamic-imports", startedAt);
+  useBackendWebsocketStore.getState().initClient();
+  root.render(
+    <StartupCommit startedAt={startedAt}>
+      <QueryClientProvider client={queryClient}>
+        <MarkdownWindowApp />
+      </QueryClientProvider>
+    </StartupCommit>
+  );
+  recordPerfStage("startup:bootstrap-ready", startedAt);
+}
 
 async function bootstrap() {
   const startedAt = performance.now();
@@ -36,10 +72,13 @@ async function bootstrap() {
     import("./features/library-storage/startup-migration"),
     import("./features/library-storage/startup"),
   ]);
-  await waitForLibraryMigration(operation =>
-    root.render(<LibraryMigrationStartup operation={operation} />)
-  );
-  renderStartup("正在加载应用模块…");
+  let showedMigration = false;
+  await waitForLibraryMigration(operation => {
+    showedMigration = true;
+    root.render(<LibraryMigrationStartup operation={operation} />);
+  });
+  if (showedMigration) renderStartup({ title: appTranslator.t("startup.preparing") });
+
   // 应用模块全部改为首帧之后加载，保留原有初始化顺序与依赖关系。
   const [
     { useBackendWebsocketStore },
@@ -77,13 +116,18 @@ async function bootstrap() {
   }
   initSuggestionFollowUps();
 
-  renderStartup("正在装配编辑器扩展…");
   const extensionsStartedAt = performance.now();
   await useDynamicExtensionsStore.getState().initExtensions();
   recordPerfStage("startup:editor-extensions", extensionsStartedAt);
-  renderStartup("正在扫描并装配已启用的内容插件…");
+
   const pluginsStartedAt = performance.now();
-  await initializeContentPlugins();
+  await initializeContentPlugins(progress => {
+    renderStartup({
+      title: appTranslator.t("startup.loadingPlugins"),
+      detail: progress.name,
+      progress: { current: progress.current, total: progress.total },
+    });
+  });
   recordPerfStage("startup:content-plugins", pluginsStartedAt);
 
   root.render(
@@ -103,16 +147,6 @@ function StartupCommit({ startedAt, children }: { startedAt: number; children: R
   return children;
 }
 
-function renderStartup(label: string) {
-  root.render(<StartupSplash label={label} />);
-}
-
-function StartupSplash({ label, error = false }: { label: string; error?: boolean }) {
-  return (
-    <div
-      className={`bg-page text-tau-sm grid h-screen place-items-center p-6 ${error ? "text-danger" : "text-ink-2"}`}
-    >
-      {label}
-    </div>
-  );
+function renderStartup(props: StartupScreenProps) {
+  root.render(<StartupScreen {...props} />);
 }

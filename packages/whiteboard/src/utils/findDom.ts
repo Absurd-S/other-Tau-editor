@@ -8,15 +8,11 @@ interface TextSlice {
 
 /** 只映射能在模型与 DOM 中明确对应的文本段，缺失段落不会借用另一处命中。 */
 export function collectElementDomRanges(
-  container: Element,
+  root: Element,
   elementId: string,
   matches: readonly BoardFindMatch[]
 ): Map<BoardFindMatch, Range> {
-  const escapedId =
-    typeof CSS.escape === "function" ? CSS.escape(elementId) : elementId.replace(/["\\]/g, "\\$&");
-  const root = container.querySelector(`[data-whiteboard-element-id="${escapedId}"]`);
   const ranges = new Map<BoardFindMatch, Range>();
-  if (!root) return ranges;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       const parent = node.parentElement;

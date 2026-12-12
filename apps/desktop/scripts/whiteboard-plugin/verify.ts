@@ -54,6 +54,7 @@ async function verify() {
   ipcMain.handle("module-init:init-module", () => ({ success: true }));
   ipcMain.handle("get-home-dir", () => root);
   ipcMain.handle("get-all-white-boards", () => []);
+  ipcMain.handle("get-white-board-directory", () => []);
   ipcMain.handle("plugin-local:content-startup", () => snapshot);
   ipcMain.handle("plugin-local:scan", async () => {
     const scan = await discoverPlugins(directory, "0.59.0");

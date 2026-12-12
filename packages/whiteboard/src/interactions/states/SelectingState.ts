@@ -124,8 +124,15 @@ export class SelectingState implements InteractionState {
 
   /** 容器 pointerup：提交拖拽阶段（原 MovePlugin.onPointerUp） */
   onPointerUp(e: PointerEvent, board: Board) {
-    this.drag?.onPointerUp(e, board);
-    this.drag = null;
+    const drag = this.drag;
+    if (!drag) return;
+    try {
+      drag.onPointerUp(e, board);
+    } finally {
+      // 单击也可能已启动画框显示位移，不能丢下定时器和提交回调。
+      this.drag = null;
+      drag.onExit(board);
+    }
   }
 
   /** document pointerup：点选/多选切换/框选收尾（原 SelectPlugin.onGlobalPointerUp） */

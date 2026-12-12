@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { produce } from "immer";
 import Board from "../../Board";
 import { DEFAULT_PAGE_SKETCH, type BoardElement, type PageSketch } from "../../types";
 import { SketchTransforms } from "../../transforms";
+import { createRemovalFixture } from "../../collaboration/__tests__/removal-fixture";
+import { commitAttributeChange } from "../ElementEditUtil";
 
 const rect = (id: string): BoardElement => ({
   id,
@@ -138,4 +141,67 @@ describe("Board 页级画风（set_sketch）", () => {
       }),
     ]);
   });
+
+  // 回归：属性条带 set_selection 连续改几何图形填充风格与笔触时，协作文档拆分的 set_selection
+  // 曾将陈旧的元素快照（含旧 projection data）写回选区，导致第二次修改把填充风格覆盖回初始值
+  it.each([false, true])(
+    "协作文档下连续改填充与笔触时保留已有修改并重绑选区，共用渲染快照=%s",
+    async sameRender => {
+      const fixture = await createRemovalFixture();
+      try {
+        const { board } = fixture;
+        fixture.insert({
+          id: "g1",
+          type: "geometry",
+          geometryType: "rectangle",
+          x: 0,
+          y: 0,
+          width: 120,
+          height: 80,
+          fill: "#FFD0CE",
+          stroke: "#FF6A63",
+          strokeWidth: 2,
+          paths: ["M 0 0 L 100 0 L 100 100 L 0 100 Z"],
+          sketch: { mode: "sketch" },
+          text: { content: [], align: "center" },
+        });
+        board.apply(
+          [
+            {
+              type: "set_selection",
+              properties: board.selection,
+              newProperties: { selectArea: null, selectedElements: [board.children[0]] },
+            },
+          ],
+          false
+        );
+
+        const initial = board.selection.selectedElements[0];
+        const applyAttributeChange = (mutate: (draft: BoardElement) => void) => {
+          const base = sameRender ? initial : board.selection.selectedElements[0];
+          commitAttributeChange(board, base, produce(base, mutate));
+        };
+
+        applyAttributeChange(draft => {
+          draft.fillStyle = "hatch";
+          if (sameRender) draft.sketch = { ...draft.sketch, seed: 42 };
+        });
+        expect(board.children[0].fillStyle).toBe("hatch");
+        expect(board.selection.selectedElements[0]).toBe(board.children[0]);
+
+        applyAttributeChange(draft => {
+          draft.sketch = { ...draft.sketch, level: "loose" };
+        });
+        expect(board.children[0].fillStyle).toBe("hatch");
+        expect(board.children[0].sketch).toEqual(
+          sameRender
+            ? { mode: "sketch", level: "loose", seed: 42 }
+            : { mode: "sketch", level: "loose" }
+        );
+        expect(board.selection.selectedElements[0]).toBe(board.children[0]);
+      } finally {
+        fixture.dispose();
+      }
+    }
+  );
 });

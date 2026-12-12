@@ -99,8 +99,11 @@ export function AnchoredPanel({
       className={cn(
         "bg-surface border-line-1 shadow-float group/float",
         "rounded-tau-lg fixed left-0 top-0 z-[250] w-max min-w-[180px] max-w-[340px] border",
-        "ease-tau-out outline-none transition-[opacity,transform,visibility] duration-[160ms]",
-        visible ? "opacity-100" : "invisible translate-y-[4px] scale-[0.98] opacity-0",
+        "ease-tau-out outline-none duration-[160ms]",
+        // 仅退场时延迟隐藏，否则入场的首帧仍会拒绝键盘焦点。
+        visible
+          ? "opacity-100 transition-[opacity,transform]"
+          : "invisible translate-y-[4px] scale-[0.98] opacity-0 transition-[opacity,transform,visibility]",
         !visible && "data-[side=top]:-translate-y-[4px]",
         !visible && "data-[side=left]:-translate-x-[4px]",
         !visible && "data-[side=right]:translate-x-[4px]",

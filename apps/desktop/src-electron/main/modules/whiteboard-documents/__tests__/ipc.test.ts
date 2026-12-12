@@ -148,6 +148,24 @@ async function opened() {
 }
 const requests = () => state.sent.filter(event => event.channel === "whiteboard-document:drain");
 
+it("打开 IPC 在校验页面归属后仍可用快照修复损坏的状态字节", async () => {
+  // 在会话自愈前完整读取检查点会让 IPC 提前失败。
+  const created = await call("create", 1, "A", "doc", Y.encodeStateAsUpdate(source), "board");
+  const db = must(state.databases.get("A"), "database");
+  db.prepare("UPDATE whiteboard_documents SET state=x'ff' WHERE document_id=?").run("doc");
+  const opened = await call("open", 1, "A", created.contentIds[0], "repair");
+  const model = new WhiteboardModel(new Y.Doc({ gc: false }));
+  try {
+    Y.applyUpdate(model.doc, opened.state);
+    expect(model.read().pages.map(page => page.title)).toEqual(["页"]);
+    await call("release", 1, opened.leaseId);
+    const restored = await call("open", 1, "A", created.contentIds[0], "reopen");
+    expect(restored.state).toEqual(opened.state);
+  } finally {
+    model.doc.destroy();
+  }
+});
+
 it("未打开文档的历史持有尚未建立时保守阻止实体回收", async () => {
   const created = await call("create", 1, "A", "doc", Y.encodeStateAsUpdate(source), "board");
   const { hasDurableEntityHold } = await import("../../durable-entity-holds");

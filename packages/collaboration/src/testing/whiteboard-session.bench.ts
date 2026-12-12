@@ -5,6 +5,17 @@ import { canonicalContractJson, prepareWhiteboardContract } from "@tau/db-schema
 import { WhiteboardModel } from "../whiteboard-model";
 import { WHITEBOARD_LIMITS } from "../model-limits";
 
+function distribution(values: number[]) {
+  const sorted = values.slice().sort((a, b) => a - b);
+  return {
+    samples: sorted.length,
+    p50Ms: sorted[Math.ceil(sorted.length * 0.5) - 1],
+    p95Ms: sorted[Math.ceil(sorted.length * 0.95) - 1],
+    maxMs: sorted.at(-1),
+    atLeast50Ms: sorted.filter(value => value >= 50).length,
+  };
+}
+
 it("三端 3600 轮操作、乱序重复、删除撤销及 30 次重连保持身份与内容", async () => {
   const started = performance.now(),
     rssStart = process.memoryUsage().rss;
@@ -42,6 +53,8 @@ it("三端 3600 轮操作、乱序重复、删除撤销及 30 次重连保持身
     histories: ReturnType<WhiteboardModel["createUndoManager"]>[] = [],
     pending: Uint8Array[] = [];
   const samples: number[] = [],
+    rounds: number[] = [],
+    synchronizations: number[] = [],
     checkpoints: { round: number; encodedBytes: number; rssBytes: number; history: number[] }[] =
       [];
   const open = async (index: number, state: Uint8Array) => {
@@ -58,6 +71,7 @@ it("三端 3600 轮操作、乱序重复、删除撤销及 30 次重连保持身
     });
   };
   const synchronize = async () => {
+    const start = performance.now();
     const updates = pending.splice(0);
     for (let client = 0; client < 3; client++) {
       const order = client % 2 ? updates : [...updates].reverse();
@@ -66,6 +80,7 @@ it("三端 3600 轮操作、乱序重复、删除撤销及 30 次重连保持身
     }
     expect(canonicalContractJson(peers[1].read())).toBe(canonicalContractJson(peers[0].read()));
     expect(canonicalContractJson(peers[2].read())).toBe(canonicalContractJson(peers[0].read()));
+    synchronizations.push(performance.now() - start);
   };
   try {
     for (let index = 0; index < 3; index++) await open(index, seed);
@@ -144,6 +159,8 @@ it("三端 3600 轮操作、乱序重复、删除撤销及 30 次重连保持身
         );
         await new Promise<void>(resolve => setImmediate(resolve));
       }
+      // 单独保留含同步、删除撤销、重连和检查点的完整轮次，避免本地提交掩盖长尾。
+      rounds.push(performance.now() - start);
     }
     await synchronize();
     const nodes = peers[0].read().pages.flatMap(page => page.children);
@@ -175,6 +192,9 @@ it("三端 3600 轮操作、乱序重复、删除撤销及 30 次重连保持身
           durationMs: performance.now() - started,
           p50RoundMs: sorted[1800],
           p95RoundMs: sorted[3420],
+          local: distribution(samples),
+          includingSynchronization: distribution(rounds),
+          synchronizationBatches: distribution(synchronizations),
           rssStart,
           rssEnd: process.memoryUsage().rss,
           checkpoints,

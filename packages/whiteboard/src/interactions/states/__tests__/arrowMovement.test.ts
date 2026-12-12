@@ -160,6 +160,24 @@ async function setup(documentMode: boolean, kind = "multi", locked = false) {
   return { board, original, get, currentArrow, persistedArrow, down, select, clearHistory };
 }
 
+it("只点选画框也结束显示位移，下一次拖动从本次坐标开始", async () => {
+  const { board, down, currentArrow, original } = await setup(true, "frame");
+  const interactions = board.interactions;
+  interactions.tryStartPointerGesture(event("pointerdown", down));
+  interactions.routePointerUp(event("pointerup", down));
+  interactions.routeGlobalPointerUp(event("pointerup", down));
+  expect(board.framePresentation.isMoving()).toBe(false);
+  expect(board.canUndo()).toBe(false);
+  const target = { x: down.x + 40, y: down.y + 20 };
+  interactions.tryStartPointerGesture(event("pointerdown", down));
+  interactions.routePointerMove(event("pointermove", target, { ctrlKey: true }));
+  interactions.routePointerUp(event("pointerup", target, { ctrlKey: true }));
+  interactions.routeGlobalPointerUp(event("pointerup", target, { ctrlKey: true }));
+  expect(currentArrow().points).toEqual(shift(original.points, 40, 20));
+  board.undo();
+  expect(currentArrow().points).toEqual(original.points);
+});
+
 for (const documentMode of [false, true]) {
   it(`自由箭头排在多选首位时，绑定箭头仍按节点的实际位移提交，文档=${documentMode}`, async () => {
     const f = await setup(documentMode);

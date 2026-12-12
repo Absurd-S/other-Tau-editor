@@ -6,6 +6,7 @@ export type {
   WhiteboardCheckpoint,
   JournalDocument,
 } from "@tau/database-replication/main/whiteboard-types";
+import { matchesCheckpoint } from "@tau/database-replication/main/whiteboard-repository";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
@@ -57,7 +58,7 @@ export class WhiteboardJournal {
       PRAGMA user_version=2;
     `);
   }
-  load(documentId: string): JournalDocument | null {
+  load(documentId: string, verified?: JournalDocument): JournalDocument | null {
     const row = this.db.prepare("SELECT * FROM documents WHERE document_id=?").get(documentId) as
       | {
           identity: string;
@@ -76,10 +77,11 @@ export class WhiteboardJournal {
       row.projected_revision > row.revision
     )
       throw new Error("白板日志修订损坏，原材料已保留");
-    if (stateHash(row.state) !== row.hash) throw new Error("白板日志摘要损坏，原文件已保留");
+    if (!matchesCheckpoint(row.state, row.hash, verified))
+      throw new Error("白板日志摘要损坏，原文件已保留");
     return {
       ...JSON.parse(row.identity),
-      state: new Uint8Array(row.state),
+      state: new Uint8Array(row.state.buffer, row.state.byteOffset, row.state.byteLength),
       revision: row.revision,
       hash: row.hash,
       projectedRevision: row.projected_revision,
@@ -130,7 +132,7 @@ export class WhiteboardJournal {
         .run(
           journalKey(document),
           JSON.stringify({ databaseName, documentId, sourceId, baselineId, epoch }),
-          Buffer.from(document.state),
+          Buffer.from(document.state.buffer, document.state.byteOffset, document.state.byteLength),
           document.revision,
           document.hash,
           document.projectedRevision,
@@ -272,7 +274,7 @@ export class WhiteboardJournal {
   ): JournalDocument {
     const next = { ...previous, state, revision: previous.revision + 1, hash: stateHash(state) };
     this.db.transaction(() => {
-      const current = this.load(journalKey(previous));
+      const current = this.load(journalKey(previous), previous);
       if (!current || current.revision !== previous.revision || current.hash !== previous.hash)
         throw new Error("白板日志修订冲突");
       this.db
@@ -282,17 +284,33 @@ export class WhiteboardJournal {
           batchId,
           next.revision,
           stateHash(update),
-          Buffer.from(update),
+          Buffer.from(update.buffer, update.byteOffset, update.byteLength),
           next.hash
         );
       this.db
         .prepare("UPDATE documents SET state=?,revision=?,hash=? WHERE document_id=?")
-        .run(Buffer.from(state), next.revision, next.hash, journalKey(next));
+        .run(
+          Buffer.from(state.buffer, state.byteOffset, state.byteLength),
+          next.revision,
+          next.hash,
+          journalKey(next)
+        );
       this.hold(journalKey(next), holds);
     })();
     return next;
   }
   markProjected(document: JournalDocument): void {
+    // 已经确认的检查点在打开和空 flush 时不应重写整行 BLOB。
+    if (
+      document.projectedRevision === document.revision &&
+      document.projectedHash === document.hash &&
+      this.db
+        .prepare(
+          "SELECT 1 FROM documents WHERE document_id=? AND revision=? AND hash=? AND projected_revision=revision AND projected_hash=hash"
+        )
+        .get(journalKey(document), document.revision, document.hash)
+    )
+      return;
     this.db.transaction(() => {
       const result = this.db
         .prepare(

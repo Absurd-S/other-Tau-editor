@@ -2,11 +2,35 @@ import { BoardElement, Operation, Selection, SetNodePatch } from "../types";
 import type Board from "../Board";
 import { boardFlag } from "../constants/boardIdentity";
 import BoardOperations from "./BoardOperations";
+import { patchSketch } from "./sketch/patch";
 import SpatialHitIndex, { getHitTestChildren } from "./SpatialHitIndex";
 import { TreePath as SlatePath } from "./TreePath";
 
 export class BoardUtil {
+  private static parentIndexCache = new WeakMap<BoardElement[], Map<string, BoardElement>>();
   private static elementIndexCache = new WeakMap<BoardElement[], Map<string, BoardElement>>();
+
+  private static flatOrder = new WeakMap<BoardElement[], ReadonlyMap<string, number>>();
+
+  /** 连线投影前后只替换节点，扁平根序未变时路径索引仍有效。 */
+  static flatRootOrder(before: BoardElement[], after: BoardElement[]) {
+    let order = before.length === after.length ? this.flatOrder.get(before) : undefined;
+    for (let i = 0; i < after.length; i++) {
+      if (after[i].children?.length) return;
+      if (order && after[i].id !== before[i].id) order = undefined;
+    }
+    if (!order) {
+      const positions = new Map<string, number>();
+      for (let i = 0; i < after.length; i++) positions.set(after[i].id, i);
+      if (positions.size !== after.length) return;
+      order = positions;
+    }
+    return order;
+  }
+
+  static indexFlatProjection(children: BoardElement[], order: ReadonlyMap<string, number>) {
+    this.flatOrder.set(children, order);
+  }
 
   private static hitIndexCache = new WeakMap<
     Board,
@@ -129,7 +153,8 @@ export class BoardUtil {
     quickQuit = false
   ): boolean | void {
     if (!this.isBoard(node)) {
-      visit(node);
+      const result = visit(node);
+      if (quickQuit && result) return result;
     }
     const children = node.children;
     if (children) {
@@ -394,8 +419,9 @@ export class BoardUtil {
 
     const dfs = (node: BoardElement, insideContainer: boolean) => {
       if (insideContainer) ids.add(node.id);
-      const isContainer = capService.isContainer(node);
-      node.children?.forEach(child => dfs(child, insideContainer || isContainer));
+      if (!node.children?.length) return;
+      const nested = insideContainer || capService.isContainer(node);
+      node.children.forEach(child => dfs(child, nested));
     };
 
     board.children.forEach(root => dfs(root, false));
@@ -411,12 +437,30 @@ export class BoardUtil {
     return operations;
   }
 
-  /**
-   * 获取元素属性变化
-   * @param oldElement 旧元素
-   * @param newElement 新元素
-   * @returns 变化的属性
-   */
+  /** 属性组件可能连续用同一份渲染快照提交，只把本次编辑的字段带到最新节点。 */
+  static rebaseElementEdit(
+    base: BoardElement,
+    next: BoardElement,
+    current: BoardElement
+  ): BoardElement {
+    if (base === current) return next;
+    const result = { ...current };
+    const changes = this.getElementChanges(base, next);
+    for (const key of Object.keys(changes)) {
+      if (key === "sketch") {
+        const patch = Object.fromEntries(
+          (["mode", "level", "seed"] as const)
+            .filter(field => base.sketch?.[field] !== next.sketch?.[field])
+            .map(field => [field, next.sketch?.[field]])
+        );
+        result.sketch = patchSketch(current.sketch, patch);
+        if (!result.sketch) delete result.sketch;
+      } else if (Object.hasOwn(next, key)) result[key] = next[key];
+      else delete result[key];
+    }
+    return result;
+  }
+
   private static getElementChanges(
     oldElement: BoardElement,
     newElement: BoardElement
@@ -790,35 +834,78 @@ export class BoardUtil {
   };
 
   static getParent(board: Board, element: BoardElement): BoardElement | null {
-    let parent: BoardElement | null = null;
-
-    this.dfs(
-      board,
-      node => {
-        if (node.children?.some(child => child.id === element.id) && !parent) {
-          parent = node;
-          return true;
+    const roots = board.children;
+    let parents = this.parentIndexCache.get(roots);
+    if (!parents) {
+      // 多选拖动会为每个选中项查询布局容器，只索引有父节点的元素。
+      const index = new Map<string, BoardElement>();
+      const visit = (node: BoardElement) => {
+        if (!node.children) return;
+        for (const child of node.children) {
+          index.set(child.id, node);
+          visit(child);
         }
-      },
-      true
-    );
-
-    return parent;
+      };
+      for (const root of roots) if (root.children) visit(root);
+      this.parentIndexCache.set(roots, index);
+      parents = index;
+    }
+    return parents.get(element.id) ?? null;
   }
 
-  static getElementById(board: Board, id: string): BoardElement | null {
-    let index = this.elementIndexCache.get(board.children);
+  static resolveSelection(
+    children: BoardElement[],
+    selected: BoardElement[],
+    reuseIndex = false
+  ): BoardElement[] {
+    // 框选时复用同一棵树的索引，内容持续变化时找到目标就停止，避免每帧建全量索引。
+    if (selected.length === 1 && !this.elementIndexCache.has(children)) {
+      const id = selected[0]?.id;
+      const root = children.find(node => node.id === id);
+      if (root) return [root];
+    }
+    let resolved = reuseIndex ? this.elementIndex(children) : this.elementIndexCache.get(children);
+    if (!resolved) {
+      resolved = new Map();
+      const ids = new Set(selected.map(element => element?.id));
+      const stack = [...children];
+      while (stack.length && resolved.size < ids.size) {
+        const node = stack.pop();
+        if (!node) continue;
+        if (ids.has(node.id)) resolved.set(node.id, node);
+        if (node.children) for (const child of node.children) stack.push(child);
+      }
+    }
+    const result: BoardElement[] = [];
+    for (const element of selected) {
+      const current = resolved.get(element?.id);
+      if (current) result.push(current);
+    }
+    return result;
+  }
+
+  static getElementById(board: Pick<Board, "children">, id: string): BoardElement | null {
+    const order = this.flatOrder.get(board.children);
+    if (order) {
+      const at = order.get(id);
+      return at === undefined ? null : board.children[at];
+    }
+    return this.elementIndex(board.children).get(id) ?? null;
+  }
+
+  private static elementIndex(children: BoardElement[]) {
+    let index = this.elementIndexCache.get(children);
     if (!index) {
       index = new Map();
-      const queue = [...board.children];
+      const queue = [...children];
       for (let at = 0; at < queue.length; at++) {
         const node = queue[at];
         if (!index.has(node.id)) index.set(node.id, node);
-        if (node.children) queue.push(...node.children);
+        if (node.children) for (const child of node.children) queue.push(child);
       }
-      this.elementIndexCache.set(board.children, index);
+      this.elementIndexCache.set(children, index);
     }
-    return index.get(id) ?? null;
+    return index;
   }
 }
 

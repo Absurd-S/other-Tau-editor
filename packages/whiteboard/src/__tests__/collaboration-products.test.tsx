@@ -26,7 +26,7 @@ import { prepareWhiteboardContract } from "@tau/db-schema/content-contracts";
 import Board from "../Board";
 import { BoardContext } from "../context";
 import { CreationPreview } from "../components/CreationPreview";
-import ArrowConnectPoint from "../components/ArrowConnectPoint";
+import ArrowConnectPointGroup from "../components/ArrowConnectPointGroup";
 import { ViewPortTransforms } from "../transforms";
 import { createWhiteboardBinding } from "../collaboration/binding";
 import { prepareBuiltinWhiteboardTypes } from "../collaboration/builtins";
@@ -674,42 +674,44 @@ it.each(["pointerup", "pointercancel", "blur", "unmount", "handoff", "snap"] as 
       useDropArrow(target);
       return null;
     }
-    await act(async () => {
-      root.render(
-        <BoardContext.Provider value={f.board}>
-          <svg>
-            <DropTarget />
-            <ArrowConnectPoint
-              element={source}
-              connectId="right"
-              x={start.x}
-              y={start.y}
-              r={4}
-              fill="black"
-              onReleaseInSpace={
-                ending === "handoff"
-                  ? ({ release }) => {
-                      releasePreview = release;
-                      return true;
-                    }
-                  : undefined
-              }
-            />
-            <CreationPreview board={f.board} zoom={1} />
-          </svg>
-        </BoardContext.Provider>
-      );
-    });
-    const fire = async (target: EventTarget, type: string, x: number, y: number) => {
+    const renderSource = (selected: boolean) =>
+      act(async () => {
+        root.render(
+          <BoardContext.Provider value={f.board}>
+            <svg>
+              <DropTarget />
+              <ArrowConnectPointGroup
+                element={source}
+                points={[{ connectId: "right", point: start }]}
+                isSelected={selected}
+                onReleaseInSpace={
+                  ending === "handoff"
+                    ? ({ release }) => {
+                        releasePreview = release;
+                        return true;
+                      }
+                    : undefined
+                }
+              />
+              <CreationPreview board={f.board} zoom={1} />
+            </svg>
+          </BoardContext.Provider>
+        );
+      });
+    await renderSource(true);
+    const fire = async (target: EventTarget, type: string, x: number, y: number, pointerId = 1) => {
       await act(async () => {
         target.dispatchEvent(
-          new PointerEvent(type, {
-            bubbles: true,
-            cancelable: true,
-            button: 0,
-            clientX: x,
-            clientY: y,
-          })
+          Object.assign(
+            new PointerEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              button: 0,
+              clientX: x,
+              clientY: y,
+            }),
+            { pointerId }
+          )
         );
       });
     };
@@ -729,6 +731,12 @@ it.each(["pointerup", "pointercancel", "blur", "unmount", "handoff", "snap"] as 
     expect(f.board.children.map(node => node.id)).toEqual(originalIds);
     expect(f.model.read()).toEqual(before);
     expect(f.binding.history.undoStack.length).toBe(historySize);
+    if (ending === "pointerup") {
+      // 拖动中选区已清空，另一根手指离开不能卸载正在连线的起点。
+      await renderSource(false);
+      await fire(document, "pointercancel", 33, 52, 2);
+      expect(f.board.creationPreview?.element.id).toBe(preview.id);
+    }
     // 节流尾帧尚未执行时松手，必须提交松手位置。
     const end = ending === "snap" ? { x: 400, y: 50 } : { x: 300, y: 200 };
     await fire(host, "pointermove", end.x, end.y);
@@ -823,6 +831,24 @@ it("引用正文的文字解析本机身份，移动与重开后仍复用原正�
   expect(reopened.board.children[0].content).toBeUndefined();
   expect(reopened.model.read().pages[0].children[0].body).toEqual([]);
   await reopened.model.validate();
+});
+it("撤销后重建同一引用，早先发出的身份解析不能覆盖新结果", async () => {
+  const pending: ((id: number) => void)[] = [];
+  const f = await setup(undefined, {
+    resolveEntity: () => new Promise<number>(resolve => pending.push(resolve)),
+  });
+  const entity = { sourceId: "source", kind: "content" as const, entityId: "body" };
+  f.insert(base("richtext", { entity, content: [] }));
+  f.board.undo();
+  f.board.redo();
+  const [original, restored] = pending;
+  restored(9);
+  await Promise.resolve();
+  expect(f.board.children[0].contentId).toBe(9);
+  original(7);
+  await Promise.resolve();
+  expect(f.board.children[0].contentId).toBe(9);
+  expect(f.model.read().pages[0].children[0].entity).toEqual(entity);
 });
 it("多富文本根跨页保留身份，图形文字属性与正文不互相覆盖", async () => {
   const f = await setup();

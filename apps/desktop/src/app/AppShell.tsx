@@ -17,7 +17,7 @@ import { PageProvider, usePage } from "@/page/PageProvider";
 import { PageHost } from "@/page/PageHost";
 import { PageNavigationBridge } from "./PageNavigationBridge";
 import { DesktopPluginProvider } from "./plugins/PluginProvider";
-import { Loading, NotificationHost, ToastHost, cn, initScrollbarAutoHide } from "@tau/ui";
+import { NotificationHost, ToastHost, cn, initScrollbarAutoHide } from "@tau/ui";
 import { SearchPalette } from "@/features/search/SearchPalette";
 import { SettingsScreen } from "@/features/settings/SettingsScreen";
 import { ShortcutsOverlay } from "@/features/shortcuts/ShortcutsOverlay";
@@ -63,30 +63,43 @@ import { parseUpgradeRequiredError } from "@tau/shared/upgrade-prompt";
 import { UpgradePromptCard } from "@/features/upgrade-prompt/UpgradePromptContent";
 import { LibraryGate } from "@/features/library-storage/LibraryGate";
 import { LibraryUnavailable } from "@/features/library-storage/LibraryUnavailable";
+import { libraryDisplayName } from "@/features/library-storage/move-state";
+import { StartupScreen } from "./StartupScreen";
+import { off, on } from "@/electron";
+import { STARTUP_PROGRESS_CHANNEL, type StartupProgressEvent } from "../../shared/startup-progress";
 
 /** 启动态叶子：只订阅语言刷新启动文案，不连带壳层主树重渲染。 */
 function BootState({
   boot,
   bootError,
+  databaseName,
+  upgrading,
   onRetry,
   onEnterAnyway,
   enterAnywayDisabled,
 }: {
   boot: "connecting" | "failed";
   bootError: string;
+  databaseName: string;
+  upgrading: boolean;
   onRetry: () => void;
   onEnterAnyway: () => void;
   enterAnywayDisabled: boolean;
 }) {
   const { t } = useAppI18n();
-  const upgradeMatch = boot === "failed" ? parseUpgradeRequiredError(bootError) : null;
+  const displayName = databaseName ? libraryDisplayName(databaseName) : "";
+  const detail = upgrading
+    ? displayName
+      ? `${displayName} · ${t("shell.dbUpgrading")}`
+      : t("shell.dbUpgrading")
+    : displayName || undefined;
+  if (boot === "connecting") {
+    return <StartupScreen title={t("shell.dbConnecting")} detail={detail} indeterminate />;
+  }
+  const upgradeMatch = parseUpgradeRequiredError(bootError);
   return (
     <div className={shellRootClass}>
-      {boot === "connecting" ? (
-        <div className="col-span-full flex min-w-0 flex-col items-center justify-center p-6">
-          <Loading label={t("shell.dbConnecting")} minHeight={0} className="h-auto" />
-        </div>
-      ) : upgradeMatch ? (
+      {upgradeMatch ? (
         <div className="col-span-full flex min-w-0 flex-col items-center justify-center p-6">
           <UpgradePromptCard
             request={{
@@ -172,18 +185,33 @@ export default function AppShell() {
 
 function ShellBody() {
   const settingInited = useSettingStore(state => state.inited);
+  const databaseName = useSettingStore(state => state.setting.database.active);
   const [boot, setBoot] = useState<"connecting" | "failed" | "ready">("connecting");
   const [bootError, setBootError] = useState("");
+  const [upgrading, setUpgrading] = useState(false);
   const startedAt = useRef(performance.now());
 
   const connect = useCallback(() => {
     setBoot("connecting");
     setBootError("");
+    setUpgrading(false);
     ensureDatabaseReady(setBootError).then(ok => {
       recordPerfStage(ok ? "startup:database-ready" : "startup:database-failed", startedAt.current);
       setBoot(ok ? "ready" : "failed");
     });
   }, []);
+
+  useEffect(() => {
+    if (boot !== "connecting") return;
+    const handleProgress = (_event: unknown, payload: StartupProgressEvent) => {
+      if (payload?.kind !== "database" || payload.phase !== "upgrading") return;
+      if (!databaseName || payload.databaseName === databaseName) {
+        setUpgrading(true);
+      }
+    };
+    on(STARTUP_PROGRESS_CHANNEL, handleProgress);
+    return () => off(STARTUP_PROGRESS_CHANNEL, handleProgress);
+  }, [boot, databaseName]);
 
   useEffect(() => {
     if (settingInited) {
@@ -215,6 +243,8 @@ function ShellBody() {
       <BootState
         boot={boot}
         bootError={bootError}
+        databaseName={databaseName}
+        upgrading={upgrading}
         onRetry={connect}
         onEnterAnyway={() => setBoot("ready")}
         enterAnywayDisabled={/KNOWLEDGE_MIGRATION|DB_MODEL_INCOMPATIBLE|DB_SCHEMA_/.test(bootError)}
@@ -222,17 +252,20 @@ function ShellBody() {
     );
   }
 
-  return <ShellReady startedAt={startedAt.current} />;
+  return <ShellReady startedAt={startedAt.current} databaseName={databaseName} />;
 }
 
 /** 新建的工作区先选用途，再进入主界面；偏好读不到时直接进入 */
-function ShellReady({ startedAt }: { startedAt: number }) {
+function ShellReady({ startedAt, databaseName }: { startedAt: number; databaseName: string }) {
+  const { t } = useAppI18n();
   const preferences = useWorkspacePreferences();
   if (preferences.isPending) {
     return (
-      <div className={shellRootClass}>
-        <div className="col-span-full" />
-      </div>
+      <StartupScreen
+        title={t("shell.dbConnecting")}
+        detail={databaseName ? libraryDisplayName(databaseName) : undefined}
+        indeterminate
+      />
     );
   }
   if (preferences.data?.onboarding === "pending") {

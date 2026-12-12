@@ -204,3 +204,36 @@ it("外部调试会话占用期间不耗尽录制预算，释放后可取得调�
     expect(recorder.snapshot().incidents.at(-1)?.cpu?.status).toBe("complete")
   );
 });
+
+it("打开大画布的堆增长保留异常与采样预算，随后同窗口阻塞仍能取得 CPU 栈", async () => {
+  // 只有堆增长时启动 V8 采样，曾在拖动 PDF 卡后同步阻塞窗口近一秒。
+  let now = 1000;
+  const recorder = new PerfDiagnostics("test", {
+    now: () => now,
+    onIncident: incident => scheduler.consider(incident),
+  });
+  const scheduler = new PerfCpuScheduler({
+    buildId: "test",
+    now: () => now,
+    capture: async () => ({ actualDurationMs: 5000 }),
+    update: (id, value) => recorder.updateCpu(id, value),
+  });
+  const source = { pid: 2, type: "renderer" as const, webContentsId: 3 };
+  recorder.record({ t: now, kind: "heap", values: { usedMB: 70 } }, source);
+  now += 5000;
+  recorder.record({ t: now, kind: "heap", values: { usedMB: 259 } }, source);
+  scheduler.tick(recorder.snapshot().incidents);
+  const incident = recorder.snapshot().incidents[0];
+  expect(incident.reasons).toContainEqual(
+    expect.objectContaining({ reason: "heap-growth", pid: 2 })
+  );
+  expect(incident.cpu).toMatchObject({ status: "skipped", reason: "heap-only" });
+  recorder.record({ t: now, kind: "longtask", ms: 600 }, source);
+  await vi.waitFor(() =>
+    expect(recorder.snapshot().incidents[0].cpu).toMatchObject({
+      status: "complete",
+      pid: 2,
+    })
+  );
+  scheduler.close();
+});

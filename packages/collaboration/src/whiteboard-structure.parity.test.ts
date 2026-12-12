@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { prepareWhiteboardContract } from "@tau/db-schema/content-contracts";
+import {
+  prepareContentContract,
+  prepareWhiteboardContract,
+} from "@tau/db-schema/content-contracts";
 import { WhiteboardModel } from "./whiteboard-model";
 import type { WhiteboardModelCommand } from "./whiteboard-types";
 import { nodeInitializationRanges, preserveNodeInitialization } from "./node-tree-history";
@@ -46,6 +49,57 @@ async function preparedWrite(
 }
 
 describe("白板结构增量与完整模型对账", () => {
+  it("跨页移动与标量修改共用一条历史，后续文本、拒绝批次和外部写入与重开一致", async () => {
+    const { board, page, secondPage, shape } = await fixture();
+    board.doc.gc = false;
+    const id = create(board, shape, pageParent(page), "seed", "原文");
+    const origin = {};
+    const history = board.createUndoManager({
+      trackedOrigins: new Set([origin]),
+      captureTimeout: 0,
+    });
+    const start = board.read();
+    const check = () =>
+      expect(board.read()).toEqual(model(Y.encodeStateAsUpdate(board.doc)).read());
+    board.submit(
+      [
+        { type: "move_node", id, parent: pageParent(secondPage) },
+        { type: "set_node", id, patch: { style: { opacity: 0.5 } } },
+        { type: "set_data", id, patch: { label: "图例" } },
+      ],
+      origin
+    );
+    check();
+    history.undo();
+    expect(board.read()).toEqual(start);
+    history.redo();
+    check();
+    board.submit(
+      [{ type: "edit_text", id, field: null, edit: { offset: 1, remove: 0, text: "🙂" } }],
+      origin
+    );
+    board.submit(
+      [{ type: "edit_text", id, field: "source", edit: { offset: 0, remove: 0, text: "甲" } }],
+      origin
+    );
+    check();
+    const before = Y.encodeStateAsUpdate(board.doc);
+    expect(() =>
+      board.submit(
+        [
+          { type: "move_node", id, parent: pageParent(page) },
+          { type: "set_data", id, patch: { source: "不能覆盖文字根" } },
+        ],
+        origin
+      )
+    ).toThrow("受保护");
+    expect(Y.encodeStateAsUpdate(board.doc)).toEqual(before);
+    board.text(id, "source").insert(1, "乙");
+    expect(flat(board.read())[0].data.source).toBe("甲乙");
+    check();
+    history.destroy();
+  });
+
   it("准备分叉共享不可变正文但不共享结构索引，源文档变化后不复活旧证明", async () => {
     const { board, page, secondPage, container, rich } = await fixture();
     board.doc.gc = false;
@@ -89,8 +143,14 @@ describe("白板结构增量与完整模型对账", () => {
   it("候选交接只重建受影响的父节点，保留正文引用且与完整接纳及撤销重做一致", async () => {
     const { board, page, container, rich } = await fixture();
     board.doc.gc = false;
+    const paragraph = await prepareContentContract("tau.paragraph", {
+      type: "paragraph",
+      dataVersion: 1,
+      kind: "block",
+    });
+    await board.installContracts({ [paragraph.id]: paragraph.contract });
     const leaf = create(board, rich, pageParent(page), "seed", [
-      { type: "paragraph", children: [{ text: "不可丢失的正文" }] },
+      { type: "paragraph", tauContract: paragraph.id, children: [{ text: "不可丢失的正文" }] },
     ]);
     const before = board.read(),
       origin = {},

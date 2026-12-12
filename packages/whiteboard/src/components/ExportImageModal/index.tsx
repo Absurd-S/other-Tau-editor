@@ -31,6 +31,7 @@ interface ExportImageModalProps {
   captureBlob: import("../../hooks/useBoardCapture").CaptureBlob;
   open: boolean;
   onClose: () => void;
+  onAfterClose: () => void;
   board: Board;
   action?: string;
   selectedElementIds?: string[];
@@ -158,6 +159,7 @@ const ExportImageModal = (props: ExportImageModalProps) => {
       <Dialog
         open={open}
         onOpenChange={next => !next && onClose()}
+        onAfterClose={props.onAfterClose}
         title={modalTitle}
         subtitle={
           exportAction === "selection"

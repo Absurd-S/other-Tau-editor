@@ -93,32 +93,59 @@ export const getCommandTargets = (board: Board, payload?: unknown): BoardElement
 
 /** 去掉祖先也在选区里的元素（选中画框时只操作画框本身） */
 export const dropSelectedDescendants = (board: Board, elements: BoardElement[]) => {
-  const paths = elements.map(element => PathUtil.getPathByElement(board, element));
-  return elements.filter((_, index) => {
-    const path = paths[index];
-    if (!path) return false;
-    return !paths.some(
-      (other, otherIndex) =>
-        otherIndex !== index &&
-        !!other &&
-        other.length < path.length &&
-        other.every((step, depth) => step === path[depth])
-    );
+  if (elements.length < 2)
+    return elements.filter(element => PathUtil.getPathByElement(board, element));
+  const selected = new Set(elements.map(element => element.id));
+  return elements.filter(element => {
+    if (!BoardUtil.getElementById(board, element.id)) return false;
+    let parent = BoardUtil.getParent(board, element);
+    while (parent) {
+      if (selected.has(parent.id)) return false;
+      parent = BoardUtil.getParent(board, parent);
+    }
+    return true;
   });
 };
+
+export function commitAttributeChange(board: Board, base: BoardElement, next: BoardElement) {
+  if (base.id !== next.id || base.type !== next.type) return;
+  const path = PathUtil.getPathByElement(board, base);
+  if (!path) return;
+  const current = PathUtil.getElementByPath(board, path);
+  if (current.type !== base.type) return;
+  const edited = BoardUtil.rebaseElementEdit(base, next, current);
+  const ops = BoardUtil.diffNodePatchOnly(current, edited, path);
+  if (!ops.length) return;
+  board.apply([
+    ...ops,
+    {
+      type: "set_selection",
+      properties: board.selection,
+      newProperties: { selectedElements: [edited] },
+    },
+  ]);
+}
+
 /**
  * 把改好的元素写回画布：容器整树平移、其余只 patch 变化字段，同一步撤销；
  * 选区里的旧引用换成新元素。
  */
-export const commitElementChanges = (board: Board, nextElements: BoardElement[]): boolean => {
+export const commitElementChanges = (
+  board: Board,
+  nextElements: BoardElement[],
+  bases?: BoardElement[]
+): boolean => {
   if (nextElements.length === 0 || !board.captureSubmission()()) return false;
   const ops: Operation[] = [];
   const capService = board.capabilityService;
-  nextElements.forEach(next => {
-    const path = PathUtil.getPathByElement(board, next);
+  const originals = bases && new Map(bases.map(element => [element.id, element]));
+  nextElements.forEach(element => {
+    const path = PathUtil.getPathByElement(board, element);
     if (!path) return;
     const current = PathUtil.getElementByPath(board, path);
-    if (!current) return;
+    if (current.type !== element.type) return;
+    const base = originals?.get(element.id);
+    const next = base ? BoardUtil.rebaseElementEdit(base, element, current) : element;
     if (capService.shouldTranslateAsSubtree(current)) {
       ops.push(...capService.buildElementMoveOps(current, next, path));
       ops.push(...BoardUtil.diffNodePatchOnly({ ...current, x: next.x, y: next.y }, next, path));
@@ -182,10 +209,8 @@ export const getGroupUnavailableReason = (
   if (targets.length < 2) return "count";
   if (targets.some(isElementLocked)) return "locked";
   if (targets.some(element => NOT_GROUPABLE.has(element.type))) return "type";
-  const parents = targets.map(element =>
-    PathUtil.getPathByElement(board, element)?.slice(0, -1).join(".")
-  );
-  return parents.every(parent => parent !== undefined && parent === parents[0]) ? null : "parent";
+  const parent = BoardUtil.getParent(board, targets[0]);
+  return targets.every(element => BoardUtil.getParent(board, element) === parent) ? null : "parent";
 };
 
 /** 选区正好是一整个组时返回组 id */

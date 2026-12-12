@@ -1,7 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderSearch, RotateCcw } from "lucide-react";
-import { Button, Loading, ToastHost, toast } from "@tau/ui";
+import { Button, ToastHost, toast } from "@tau/ui";
+import { StartupScreen } from "@/app/StartupScreen";
+import { useAppI18n } from "@/app/i18n/react";
 import {
   openLibraryDirectory,
   readLibraryCatalog,
@@ -25,6 +27,7 @@ import { Banner, GateFrame, GateHeading, OptionRow, Options, RawError } from "./
 
 export function LibraryGate({ children }: { children: ReactNode }) {
   const { t } = useLibraryStorageI18n();
+  const { t: appT } = useAppI18n();
   const queryClient = useQueryClient();
   const ready = useSettingStore(state => state.inited);
   const active = useSettingStore(state => state.setting.database.active);
@@ -57,23 +60,28 @@ export function LibraryGate({ children }: { children: ReactNode }) {
         <LibraryMoveDialogs />
       </>
     );
+  if (!ready || query.isPending || (query.data && query.data.libraries.length > 0)) {
+    return (
+      <StartupScreen
+        title={appT("shell.dbConnecting")}
+        detail={active ? libraryDisplayName(active) : undefined}
+        indeterminate
+      />
+    );
+  }
   return (
     <GateFrame footer={<ToastHost />}>
-      {!ready || query.isPending ? (
-        <Loading minHeight={160} />
-      ) : query.isError ? (
+      {query.isError ? (
         <CatalogUnreadable
           reason={libraryFailure(query.error).message}
           onRetry={() => void query.refetch()}
           onOpened={created}
         />
-      ) : query.data && !query.data.libraries.length ? (
+      ) : (
         <>
           <GateHeading title={t("create.title")} lead={t("create.description")} />
-          <CreateLibraryForm defaultParent={query.data.defaultParent} onCreated={created} />
+          <CreateLibraryForm defaultParent={query.data?.defaultParent ?? ""} onCreated={created} />
         </>
-      ) : (
-        <Loading minHeight={160} />
       )}
     </GateFrame>
   );

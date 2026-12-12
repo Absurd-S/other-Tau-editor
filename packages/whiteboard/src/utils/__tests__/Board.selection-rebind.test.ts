@@ -45,6 +45,36 @@ describe("Board.apply - Selection Rebind", () => {
     expect(board.selection.selectedElements[0]).not.toBe(a);
   });
 
+  it("框选重放嵌套节点时按选中顺序取最新引用，内容更新后索引失效", () => {
+    const child = createRect("child");
+    const sibling = createRect("sibling");
+    const frame = createRect("frame", { type: "frame", children: [child, sibling] });
+    const board = new Board(
+      [frame],
+      { minX: 0, minY: 0, width: 1000, height: 800, zoom: 1 },
+      { selectedElements: [], selectArea: null }
+    );
+    const select = () =>
+      board.apply(
+        {
+          type: "set_selection",
+          properties: board.selection,
+          newProperties: { selectedElements: [sibling, child] },
+        },
+        false
+      );
+    select();
+    board.apply(
+      { type: "set_node", path: [0, 0], properties: { x: 0 }, newProperties: { x: 10 } },
+      false
+    );
+    select();
+    const [first, second] = board.selection.selectedElements;
+    expect(first).toBe(sibling);
+    expect(second).toBe(board.children[0].children?.[0]);
+    expect(second.x).toBe(10);
+  });
+
   it("仅 set_selection 时不应替换 children 引用", () => {
     const a = createRect("a");
     const b = createRect("b", { x: 200 });

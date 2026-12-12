@@ -134,10 +134,12 @@ export function Popover({
 
   // 打开落初始焦点：[data-autofocus] 优先（表单首输入框），否则卡片自身（Esc 可达）
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!open || !anchorEl) return;
     const card = cardRef.current;
     if (!card) return;
     const target = card.querySelector<HTMLElement>("[data-autofocus]") ?? card;
+    const doc = card.ownerDocument;
+    const before = doc.activeElement;
     const focus = () => {
       try {
         target.focus({ preventScroll: true });
@@ -146,12 +148,13 @@ export function Popover({
       }
     };
     focus();
-    // visibility 过渡起点仍是 hidden，同步聚焦可能落空，下一帧补一次
+    // 仅在同步聚焦未生效时补试，不能抢回用户已移走的焦点。
+    if (doc.activeElement !== before || before === target) return;
     const raf = requestAnimationFrame(() => {
-      if (card.ownerDocument.activeElement !== target) focus();
+      if (doc.activeElement === before) focus();
     });
     return () => cancelAnimationFrame(raf);
-  }, [open]);
+  }, [open, anchorEl]);
 
   const hasHeader = Children.toArray(children).some(
     c => isValidElement(c) && c.type === PopoverHeader

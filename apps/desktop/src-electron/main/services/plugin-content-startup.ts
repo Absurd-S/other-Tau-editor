@@ -18,6 +18,12 @@ export interface ContentPluginInspectionBatch {
   errors: Record<string, string>;
 }
 
+export interface ContentPluginStartupProgress {
+  current: number;
+  total: number;
+  id: string;
+}
+
 /** 主进程初始化时按已保存的启用列表取一次快照，所有窗口与后台线程共用。 */
 export class PluginContentStartup {
   private snapshot?: Promise<ContentStartupSnapshot>;
@@ -25,7 +31,8 @@ export class PluginContentStartup {
     private readonly read: (id: string) => Promise<DevelopmentPluginPackage | undefined>,
     private readonly inspect?: (
       artifacts: readonly DevelopmentPluginPackage[]
-    ) => Promise<ContentPluginInspectionBatch>
+    ) => Promise<ContentPluginInspectionBatch>,
+    private readonly onProgress?: (progress: ContentPluginStartupProgress) => void
   ) {}
   async uses(id: string): Promise<boolean> {
     return (await this.snapshot)?.artifacts.some(artifact => artifact.manifest.id === id) ?? false;
@@ -38,7 +45,10 @@ export class PluginContentStartup {
     const artifacts: DevelopmentPluginPackage[] = [];
     const errors: Record<string, string> = Object.create(null);
     const uniqueIds = [...new Set(ids)];
+    let processed = 0;
     const read = async (id: string) => {
+      processed += 1;
+      this.onProgress?.({ current: processed, total: uniqueIds.length, id });
       try {
         assertLocalId(id);
         const artifact = await this.read(id);

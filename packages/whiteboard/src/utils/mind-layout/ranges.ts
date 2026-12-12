@@ -126,12 +126,13 @@ export function boundaryInsets(
 ) {
   const before = siblings.map(() => 0);
   const after = siblings.map(() => 0);
+  if (!siblings.length || !parent.boundaries?.length) return { before, after };
   const resolve = createRangeResolver(
     parent.children.filter(child => !isSummary(child)),
     bothSides
   );
   const indexes = new Map(siblings.map((child, index) => [child.id, index]));
-  for (const boundary of parent.boundaries ?? []) {
+  for (const boundary of parent.boundaries) {
     const nodes = resolve(boundary);
     if (!nodes.length) continue;
     const first = indexes.get(nodes[0].id);

@@ -190,6 +190,19 @@ describe("W4 主进程白板会话与耐久投影", () => {
     expect(f.sessions.snapshot(b.leaseId, 2).pageId).toBe(f.p2);
     expect(() => f.sessions.snapshot(b.leaseId, 1)).toThrow("失效");
   });
+  it("视图跨文档打开失败时释放未接管的文档，保留原租约", async () => {
+    const f = await fixture();
+    const original = await f.sessions.open("A", f.created.contentIds[0], 1, "a");
+    const other = await f.sessions.create(
+      "A",
+      "other",
+      Y.encodeStateAsUpdate(f.model.doc),
+      "board"
+    );
+    await expect(f.sessions.open("A", other.contentIds[0], 1, "a")).rejects.toThrow("跨文档");
+    expect(f.sessions.isActive("A", "other")).toBe(false);
+    expect(f.sessions.snapshot(original.leaseId, 1).pageId).toBe(f.p1);
+  });
   it("增量先落日志，再更新所有页投影，重复批次不重复提交", async () => {
     const f = await fixture(),
       a = await f.sessions.open("A", f.created.contentIds[0], 1, "a"),
@@ -440,6 +453,34 @@ describe("W4 主进程白板会话与耐久投影", () => {
     expect(() => f.sessions.releaseLibrary("A")).toThrow("未保存进资料库");
     expect(f.journal.load(journalKey(a.identity))).not.toBeNull();
   });
+  it.each(["主库", "日志"])(
+    "活跃会话发现%s同长度检查点字节损坏时，拒绝提交且允许修复后重试",
+    async target => {
+      const f = await fixture();
+      const opened = await f.sessions.open("A", f.created.contentIds[0], 1, "editing");
+      const client = document(opened.state);
+      const update = delta(client, () =>
+        client.submit([{ type: "edit_title", edit: { offset: 0, remove: 0, text: "保留" } }], null)
+      );
+      const change =
+        target === "主库"
+          ? f.db.prepare("UPDATE whiteboard_documents SET state=?")
+          : f.journal.db.prepare("UPDATE documents SET state=?");
+      const damaged = Buffer.from(opened.state);
+      damaged[damaged.length - 1] ^= 1;
+      change.run(damaged);
+      const save = () => f.sessions.append(opened.leaseId, 1, "repair", update);
+      await expect(save()).rejects.toThrow("摘要损坏");
+      expect(f.events).toEqual([]);
+      expect(f.journal.receipt(journalKey(opened.identity), "repair", update)).toBeNull();
+      expect(f.db.prepare("SELECT revision FROM whiteboard_documents").pluck().get()).toBe(0);
+      change.run(Buffer.from(opened.state));
+      expect(await save()).toMatchObject({ revision: 1, projectedRevision: 1 });
+      expect(document(f.sessions.snapshot(opened.leaseId, 1).state).readSummary().title).toBe(
+        "保留"
+      );
+    }
+  );
   it("损坏日志备份原字节后按主库重建，白板照常打开", async () => {
     const f = await fixture(),
       a = await f.sessions.open("A", f.created.contentIds[0], 1, "a");

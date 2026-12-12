@@ -110,12 +110,17 @@ function branchVisual(
   const canvas = CANVAS_TONE[mode];
   const line = lineOf(mode, hue, level);
   const main = level === 2;
+  // 实心分支色同时用于二级实心底和折叠圆圈，确保浅色下稳定配白字而非因连线色较浅翻转成黑字
+  const solidText = light ? WHITE : inkOn("dark", hue);
+  const solidFill = light
+    ? fitTone(0.6, hue.c, hue.h, solidText, MIN_TEXT_CONTRAST, "darker")
+    : fitTone(0.74, hue.c, hue.h, solidText, MIN_TEXT_CONTRAST, "lighter");
   const base = {
     borderRadius: main ? 8 : 6,
     lineColor: line.color.hex,
     lineWidth: line.width,
-    accent: line.color.hex,
-    accentText: pickAccentText(line.color),
+    accent: solidFill.hex,
+    accentText: solidText.hex,
   };
 
   // 透明底：文字直接落在画布上
@@ -142,14 +147,14 @@ function branchVisual(
 
   if (style === "solid") {
     if (main) {
-      // 二级：分支色实心，白字（浅色）/ 深字（深色），调 L 直到对比度达标
-      if (light) {
-        const fill = fitTone(0.6, hue.c, hue.h, WHITE, MIN_TEXT_CONTRAST, "darker");
-        return { ...filled(fill), textColor: WHITE.hex, editorTheme: "dark" };
-      }
-      const ink = inkOn("dark", hue);
-      const fill = fitTone(0.74, hue.c, hue.h, ink, MIN_TEXT_CONTRAST, "lighter");
-      return { ...filled(fill), textColor: ink.hex, editorTheme: "light" };
+      return {
+        ...base,
+        background: solidFill.hex,
+        textColor: solidText.hex,
+        borderColor: "transparent",
+        borderWidth: 0,
+        editorTheme: light ? "dark" : "light",
+      };
     }
     // 三级及以下是浅底，和画布底色很接近（画布是 bg-surface，近白 / 近黑），
     // 加一圈分支色描边，节点边界才不会在任意画布底色下消失

@@ -1,12 +1,12 @@
 import { PageSchematic } from "@tau/whiteboard";
-import { useMemo, useSyncExternalStore, type ComponentProps } from "react";
+import { memo, useMemo, useSyncExternalStore, type ComponentProps } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { prepareBuiltinWhiteboardTypes, canvasFields } from "@tau/whiteboard/contracts";
 import type { BoardElement } from "@tau/whiteboard";
 import { desktopContentPlugins } from "../../../../shared/content-plugins";
 
 /** 列表预览直接使用启动定义目录，不创建画布或激活插件。 */
-export function DesktopPageSchematic(
+export const DesktopPageSchematic = memo(function DesktopPageSchematic(
   props: Omit<ComponentProps<typeof PageSchematic>, "definitions">
 ) {
   const revision = useSyncExternalStore(
@@ -50,4 +50,4 @@ export function DesktopPageSchematic(
       }}
     />
   );
-}
+});

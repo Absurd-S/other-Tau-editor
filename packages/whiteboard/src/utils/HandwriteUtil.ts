@@ -1,5 +1,5 @@
 import { getStroke, StrokeOptions } from "perfect-freehand";
-import { getDefaultThemeColorId } from "../constants/theme-colors";
+import { getDefaultThemeColorId, getThemeColorById } from "../constants/theme-colors";
 
 const HANDWRITE_STYLE_STORAGE_KEY = "whiteboard-handwrite-style-v1";
 
@@ -13,6 +13,11 @@ export interface HandwriteStyle {
   simulatePressure: boolean;
   startCap: boolean;
   endCap: boolean;
+}
+
+export function handwriteFill(style: HandwriteStyle, isDark: boolean) {
+  const color = getThemeColorById(style.themeColorId || getDefaultThemeColorId());
+  return isDark ? (color?.dark ?? "#f5f5f5") : (color?.light ?? "#1f1f1f");
 }
 
 export interface HandwriteInputPoint {

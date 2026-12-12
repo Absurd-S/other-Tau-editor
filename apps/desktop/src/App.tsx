@@ -1,13 +1,10 @@
 import useSettingStore from "@/stores/useSettingStore";
 import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
 import type { DatabaseReplicaNotice } from "../shared/database-reads";
-import { RemoteVideoFailure } from "../shared/remote-video-failure";
-import { remoteVideoFailureText } from "@/services/remote-video-failure.binding";
 import { connectDesktopI18n } from "./app/i18n/connect";
 import { PluginEnvironmentProvider } from "@tau/plugins/environment-host";
 import { desktopPluginEnvironment } from "@/app/plugins/environment";
 import { useState, useEffect, useMemo } from "react";
-import { toast } from "@tau/ui";
 import { RouterProvider } from "react-router-dom";
 import { DndProvider } from "react-dnd";
 import { HTML5Backend } from "react-dnd-html5-backend";
@@ -15,10 +12,10 @@ import {
   EditDatabaseDepsProvider,
   RemoteVideoDepsProvider,
   type UseEditDatabaseDeps,
-  type UseRemoteVideoDeps,
 } from "@tau/shared";
 
 import useSyncFont from "@/hooks/useSyncFont.ts";
+import { useDesktopRemoteVideoDeps } from "@/hooks/useDesktopRemoteVideoDeps";
 import { useSyncPageMargin } from "@/hooks/usePageMargin";
 import useSearchWarmUp from "@/hooks/useSearchWarmUp";
 import { useItemUpdateListener } from "@/hooks/useItemUpdateListener";
@@ -35,7 +32,6 @@ import { DocumentExitDialog } from "@/app/DocumentExitDialog";
 import { on, off } from "@/electron";
 import { platform } from "@/platform";
 import {
-  convertFileSrc,
   getDataTableDetail,
   updateDataTable,
   updateDataTableChanges,
@@ -45,10 +41,6 @@ import {
   setActiveDataTableView,
   reorderDataTableViews,
 } from "@/commands";
-import {
-  downloadRemoteVideoWithProgress,
-  getRemoteVideoCacheStatus,
-} from "@/commands/remote-video-cache";
 
 import { router } from "@/router.tsx";
 
@@ -108,41 +100,7 @@ const Application = () => {
     [scopedEditDatabaseDeps, databaseName, connectionId]
   );
 
-  const remoteVideoDeps: UseRemoteVideoDeps = useMemo(
-    () => ({
-      cacheVideo: async (options, onProgress) => {
-        const result = await downloadRemoteVideoWithProgress(
-          { url: options.url, fileName: options.fileName },
-          onProgress
-            ? progress => {
-                onProgress({ ...progress });
-              }
-            : undefined
-        );
-        const localUrl = await convertFileSrc(result.localPath);
-        return {
-          localUrl,
-          fileSize: result.fileSize,
-          cached: result.cached,
-        };
-      },
-      getCacheStatus: async url => {
-        const status = await getRemoteVideoCacheStatus(url);
-        if (!status) return null;
-        return {
-          cached: status.cached,
-          // hook 把 localPath 直接当播放地址用，须转换成 webview 可加载 URL
-          localPath: status.localPath ? await convertFileSrc(status.localPath) : undefined,
-          fileSize: status.fileSize,
-        };
-      },
-      showError: msg => toast.error(msg),
-      errorText: error =>
-        error instanceof RemoteVideoFailure ? remoteVideoFailureText(error) : undefined,
-      isRemoteUrl: url => url.startsWith("http://") || url.startsWith("https://"),
-    }),
-    []
-  );
+  const remoteVideoDeps = useDesktopRemoteVideoDeps();
 
   useEffect(() => {
     return platform.window.onFocusChange(setIsFocused);

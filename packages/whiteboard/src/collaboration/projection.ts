@@ -47,8 +47,16 @@ export const flatten = (nodes: readonly BoardElement[]): BoardElement[] => {
   return result;
 };
 
+// 正文增量只替换一个叶节点。连续键入直接读取这个节点，其余查询仍按当前树建索引。
+const editedLeaves = new WeakMap<BoardElement[], number>();
+export function indexBodyEdit(children: BoardElement[], at: number) {
+  editedLeaves.set(children, at);
+}
+
 const canvasIndexes = new WeakMap<BoardElement[], Map<string, BoardElement>>();
 export function canvasElement(children: BoardElement[], id: string) {
+  const at = editedLeaves.get(children);
+  if (at !== undefined && children[at]?.id === id) return children[at];
   let index = canvasIndexes.get(children);
   if (!index) {
     index = new Map(flatten(children).map(node => [node.id, node]));
@@ -130,12 +138,15 @@ export function project(binding: CanvasBinding, node: WhiteboardElementSnapshot)
     leafProjections.set(binding, leaves);
   }
   const inputs = [type, localEntity, measurement, binding.feedback.get(node.id)];
-  const cached = !node.children.length ? leaves.get(node) : undefined;
+  const handwrite = type && node.type === "handwrite";
+  const leaf =
+    !node.children.length ||
+    (handwrite && node.children.every(child => isStrokeSegment(binding, child)));
+  const cached = leaf ? leaves.get(node) : undefined;
   if (cached && inputs.every((input, index) => input === cached.inputs[index])) {
     binding.projections.set(node.id, cached.value);
     return cached.value;
   }
-  const handwrite = type && node.type === "handwrite";
   const container =
     type && contract?.domain === "whiteboard-element" ? contract.structure.container : "none";
   const visibleChildren = node.children.filter(child => !isStrokeSegment(binding, child));
@@ -185,9 +196,12 @@ export function project(binding: CanvasBinding, node: WhiteboardElementSnapshot)
   };
   const previous = binding.projections.get(node.id);
   if (handwrite && node.data.segmented === true) {
-    const inputs = JSON.stringify([next, node.children.map(segment => segment.data.points)]);
-    if (previous && strokeInputs.get(previous) === inputs) return previous;
-    strokeInputs.set(next, inputs);
+    const stroke = JSON.stringify([next, node.children.map(segment => segment.data.points)]);
+    if (previous && strokeInputs.get(previous) === stroke) {
+      if (leaf) leaves.set(node, { inputs, value: previous });
+      return previous;
+    }
+    strokeInputs.set(next, stroke);
     const points = node.children.flatMap(
       segment =>
         (segment.data.points ??
@@ -200,11 +214,11 @@ export function project(binding: CanvasBinding, node: WhiteboardElementSnapshot)
     );
     if (value) Object.assign(next, { points: value.points, outline: value.outline });
   } else if (previous && sameProjection(previous, next)) {
-    if (!node.children.length) leaves.set(node, { inputs, value: previous });
+    if (leaf) leaves.set(node, { inputs, value: previous });
     return previous;
   }
   binding.projections.set(node.id, next);
-  if (!node.children.length) leaves.set(node, { inputs, value: next });
+  if (leaf) leaves.set(node, { inputs, value: next });
   return next;
 }
 
@@ -255,6 +269,8 @@ export function refresh(binding: CanvasBinding): void {
   let children = [...(page?.children ?? []), ...(page?.recovery ?? [])]
     .filter(node => !isStrokeSegment(binding, node))
     .map(node => layout(project(binding, node)));
+  const pending = new Map<string, { entry: { key: string; id: null }; targets: string[] }>();
+  const references = new Set<string>();
   for (const node of flattenModel([...(page?.children ?? []), ...(page?.recovery ?? [])])) {
     if (
       !node.entity ||
@@ -266,20 +282,38 @@ export function refresh(binding: CanvasBinding): void {
     )
       continue;
     const key = JSON.stringify(node.entity);
+    references.add(node.id);
     if (binding.localEntities.get(node.id)?.key === key) continue;
-    binding.localEntities.set(node.id, { key, id: null });
+    // 同一实体可有多张引用卡，共享这次解析；离页或改绑后的旧回包不能刷新新卡。
+    const existing = pending.get(key);
+    if (existing) {
+      existing.targets.push(node.id);
+      binding.localEntities.set(node.id, existing.entry);
+      continue;
+    }
+    const entry = { key, id: null };
+    const targets = [node.id];
+    pending.set(key, { entry, targets });
+    binding.localEntities.set(node.id, entry);
     void binding.options
       .resolveEntity(node.entity)
       .then(id => {
-        if (binding.closed || binding.localEntities.get(node.id)?.key !== key) return;
-        binding.localEntities.set(node.id, { key, id });
-        refresh(binding);
+        if (binding.closed) return;
+        let changed = false;
+        for (const target of targets) {
+          if (binding.localEntities.get(target) !== entry) continue;
+          binding.localEntities.set(target, { key, id });
+          changed = true;
+        }
+        if (changed) refresh(binding);
       })
       .catch(error => {
         // 解析失败时节点停在未解析形态，界面上只看得到空白或占位
         console.warn("白板实体投影解析失败", { kind: node.entity?.kind }, error);
       });
   }
+  for (const id of binding.localEntities.keys())
+    if (!references.has(id)) binding.localEntities.delete(id);
   children = resolveArrowBindings(binding, children, snapshot);
   const retained = new Set(flatten(children).map(node => node.id));
   for (const id of binding.projections.keys())

@@ -287,8 +287,8 @@ async function setup({
         put: async value => {
           records.set(value.batchId, value);
         },
-        remove: async id => {
-          records.delete(id);
+        remove: async ids => {
+          for (const id of ids) records.delete(id);
         },
       }
     );

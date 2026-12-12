@@ -191,7 +191,7 @@ export async function readInsightWhiteboard(page: Page, id: number): Promise<str
   const bytes = await page.evaluate(async id => {
     const opened = await window.electron.invoke<WhiteboardDocumentOpen>(
       "whiteboard-document:open",
-      "data.db",
+      "default.db",
       id,
       "typing-read-verify"
     );
@@ -217,7 +217,7 @@ export async function measureInsightSaves(page: Page, id: number, expected: stri
   const opened = await page.evaluate(async id => {
     const value = await window.electron.invoke<WhiteboardDocumentOpen>(
       "whiteboard-document:open",
-      "data.db",
+      "default.db",
       id,
       "typing-save-pressure"
     );
@@ -272,7 +272,7 @@ export async function insightDocumentStats(page: Page, id: number) {
   const bytes = await page.evaluate(async id => {
     const opened = await window.electron.invoke<WhiteboardDocumentOpen>(
       "whiteboard-document:open",
-      "data.db",
+      "default.db",
       id,
       "typing-state-stats"
     );

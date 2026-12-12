@@ -1,7 +1,10 @@
 import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { prepareWhiteboardContract } from "@tau/db-schema/content-contracts";
+import {
+  prepareContentContract,
+  prepareWhiteboardContract,
+} from "@tau/db-schema/content-contracts";
 import { WhiteboardModel } from "../whiteboard-model";
 import { WHITEBOARD_LIMITS } from "../model-limits";
 import type { WhiteboardModelCommand } from "../whiteboard-types";
@@ -130,7 +133,24 @@ describe("白板容量验收（单进程测量，不代表界面帧率）", () =
         dataVersion: 1,
         structure: { text: "richtext" },
       });
-      await model.installContracts({ [contract.id]: contract.contract });
+      const paragraph = await prepareContentContract("acceptance", {
+        type: "paragraph",
+        kind: "block",
+        dataVersion: 1,
+      });
+      await model.installContracts({
+        [contract.id]: contract.contract,
+        [paragraph.id]: paragraph.contract,
+      });
+      // 空标签不物化正文根，临界值与越界提交都需要真实段落。
+      const richBody = () => [
+        {
+          type: "paragraph",
+          tauContract: paragraph.id,
+          collabId: crypto.randomUUID(),
+          children: [{ text: "内容" }],
+        },
+      ];
       model.submit([{ type: "create_page", id: "page", title: "根" }], null);
       const start = performance.now();
       for (let base = 0; base < 1024; base += 256)
@@ -140,6 +160,7 @@ describe("白板容量验收（单进程测量，不代表界面帧率）", () =
             id: "rich-" + (base + index),
             contractId: contract.id,
             data: {},
+            body: richBody(),
             geometry,
             parent: { kind: "page", id: "page" },
           })),
@@ -159,6 +180,7 @@ describe("白板容量验收（单进程测量，不代表界面帧率）", () =
               contractId: contract.id,
               geometry,
               data: {},
+              body: richBody(),
               parent: { kind: "page", id: "page" },
             },
           ],

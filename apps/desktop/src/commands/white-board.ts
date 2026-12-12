@@ -1,6 +1,12 @@
 import { invoke } from "@/electron";
 import { withModule } from "./module-init";
-import { Whiteboard, WhiteboardContent, WhiteboardPageHeader, ICreateWhiteboard } from "@/types";
+import {
+  type WhiteboardDirectoryEntry,
+  Whiteboard,
+  WhiteboardContent,
+  WhiteboardPageHeader,
+  ICreateWhiteboard,
+} from "@/types";
 import type {
   ContentEntityTarget,
   ContentEntityReference,
@@ -18,6 +24,9 @@ export const getWhiteboardById = async (id: number, view?: "preview"): Promise<W
 export const getWhiteboardByContentId = async (contentId: number): Promise<Whiteboard | null> => {
   return invoke("get-white-board-by-content-id", contentId);
 };
+
+export const getWhiteboardDirectory = (id?: number): Promise<WhiteboardDirectoryEntry[]> =>
+  invoke("get-white-board-directory", id);
 
 export const getAllWhiteboards = async (): Promise<Whiteboard[]> => {
   return await invoke("get-all-white-boards");
@@ -57,6 +66,9 @@ export const updateSubWhiteboard = async (
 ): Promise<WhiteboardContent> => {
   return invoke("update-sub-white-board", whiteboardContentId, name, whiteboardData);
 };
+
+export const rememberWhiteboardPage = (boardId: number, pageId: number): Promise<void> =>
+  invoke("remember-white-board-page", boardId, pageId);
 
 export const setActiveSubWhiteboard = async (
   whiteboardId: number,

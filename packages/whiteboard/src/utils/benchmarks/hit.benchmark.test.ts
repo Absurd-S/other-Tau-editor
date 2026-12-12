@@ -57,19 +57,6 @@ const collectByDfs = (
   return result;
 };
 
-const createBoardContext = (children: BoardElement[]) => {
-  const board = {
-    boardFlag: Board.boardFlag,
-    children,
-    getElementVersion: () => 0,
-    isHit: (element: BoardElement, x: number, y: number) => defaultPointHit(element, x, y),
-    isElementSelected: () => false,
-    getBounds: (element: BoardElement) => createDefaultBounds(element),
-  } as unknown as Board;
-
-  return { board };
-};
-
 const summarizeDurations = (values: number[]) => {
   const sorted = [...values].sort((a, b) => a - b);
   const avg = values.reduce((sum, value) => sum + value, 0) / values.length;
@@ -126,42 +113,49 @@ const runBenchmark = process.env.WHITEBOARD_HIT_BENCH === "1";
       y: ((index * 19) % rows) * 16 + 6,
     }));
 
-    const { board } = createBoardContext(elements);
+    const board = new Board(
+      elements,
+      { minX: 0, minY: 0, width: 1000, height: 700, zoom: 1 },
+      { selectedElements: [], selectArea: null }
+    );
+    try {
+      BoardUtil.getHitElements(board, points[0].x, points[0].y);
 
-    BoardUtil.getHitElements(board, points[0].x, points[0].y);
+      for (let i = 0; i < warmupRounds; i++) {
+        runDfs(elements, points);
+        runIndex(board, points);
+      }
 
-    for (let i = 0; i < warmupRounds; i++) {
-      runDfs(elements, points);
-      runIndex(board, points);
+      const dfsDurations: number[] = [];
+      const indexDurations: number[] = [];
+
+      for (let i = 0; i < rounds; i++) {
+        const dfs = runDfs(elements, points);
+        const index = runIndex(board, points);
+        expect(index.hitCount).toBe(dfs.hitCount);
+        dfsDurations.push(dfs.duration);
+        indexDurations.push(index.duration);
+      }
+
+      const dfsSummary = summarizeDurations(dfsDurations);
+      const indexSummary = summarizeDurations(indexDurations);
+      const speedup = dfsSummary.avg / Math.max(indexSummary.avg, 0.01);
+
+      console.info(
+        `[hit-benchmark] config elements=${elementCount}, queries=${queryCount}, rounds=${rounds}, warmupRounds=${warmupRounds}`
+      );
+      console.info(
+        `[hit-benchmark] dfs avg=${dfsSummary.avg.toFixed(2)}ms, p50=${dfsSummary.p50.toFixed(2)}ms, p95=${dfsSummary.p95.toFixed(2)}ms, min=${dfsSummary.min.toFixed(2)}ms, max=${dfsSummary.max.toFixed(2)}ms`
+      );
+      console.info(
+        `[hit-benchmark] index avg=${indexSummary.avg.toFixed(2)}ms, p50=${indexSummary.p50.toFixed(2)}ms, p95=${indexSummary.p95.toFixed(2)}ms, min=${indexSummary.min.toFixed(2)}ms, max=${indexSummary.max.toFixed(2)}ms`
+      );
+      console.info(`[hit-benchmark] avg speedup=${speedup.toFixed(2)}x`);
+
+      expect(dfsSummary.avg).toBeGreaterThan(0);
+      expect(indexSummary.avg).toBeGreaterThan(0);
+    } finally {
+      board.destroy();
     }
-
-    const dfsDurations: number[] = [];
-    const indexDurations: number[] = [];
-
-    for (let i = 0; i < rounds; i++) {
-      const dfs = runDfs(elements, points);
-      const index = runIndex(board, points);
-      expect(index.hitCount).toBe(dfs.hitCount);
-      dfsDurations.push(dfs.duration);
-      indexDurations.push(index.duration);
-    }
-
-    const dfsSummary = summarizeDurations(dfsDurations);
-    const indexSummary = summarizeDurations(indexDurations);
-    const speedup = dfsSummary.avg / Math.max(indexSummary.avg, 0.01);
-
-    console.info(
-      `[hit-benchmark] config elements=${elementCount}, queries=${queryCount}, rounds=${rounds}, warmupRounds=${warmupRounds}`
-    );
-    console.info(
-      `[hit-benchmark] dfs avg=${dfsSummary.avg.toFixed(2)}ms, p50=${dfsSummary.p50.toFixed(2)}ms, p95=${dfsSummary.p95.toFixed(2)}ms, min=${dfsSummary.min.toFixed(2)}ms, max=${dfsSummary.max.toFixed(2)}ms`
-    );
-    console.info(
-      `[hit-benchmark] index avg=${indexSummary.avg.toFixed(2)}ms, p50=${indexSummary.p50.toFixed(2)}ms, p95=${indexSummary.p95.toFixed(2)}ms, min=${indexSummary.min.toFixed(2)}ms, max=${indexSummary.max.toFixed(2)}ms`
-    );
-    console.info(`[hit-benchmark] avg speedup=${speedup.toFixed(2)}x`);
-
-    expect(dfsSummary.avg).toBeGreaterThan(0);
-    expect(indexSummary.avg).toBeGreaterThan(0);
   });
 });

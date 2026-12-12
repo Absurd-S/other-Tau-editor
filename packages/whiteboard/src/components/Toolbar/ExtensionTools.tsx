@@ -2,7 +2,7 @@ import { useWhiteboardI18n } from "../../i18n";
 import { memo, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Blocks } from "lucide-react";
 import { Popover } from "@tau/ui";
-import { ChromeButton, stopCanvasEvents } from "../../chrome";
+import { ChromeButton, panelEvents } from "../../chrome";
 import { useActiveTool, useBoard } from "../../hooks";
 
 /**
@@ -60,7 +60,7 @@ const ExtensionTools = memo(() => {
         }
       >
         {open && panelTool ? (
-          <div {...stopCanvasEvents} className="max-w-[calc(100vw-32px)] p-1.5">
+          <div {...panelEvents} className="max-w-[calc(100vw-32px)] p-1.5">
             <button
               type="button"
               aria-label={t("toolbar.back")}
@@ -75,7 +75,7 @@ const ExtensionTools = memo(() => {
             })}
           </div>
         ) : (
-          <div {...stopCanvasEvents} className="w-[236px] p-1.5">
+          <div {...panelEvents} className="w-[236px] p-1.5">
             <div className="text-tau-micro text-ink-3 px-2 pt-[3px] pb-[5px]">
               {t("toolbar.extensions")}
             </div>

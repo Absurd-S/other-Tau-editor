@@ -10,6 +10,7 @@ import {
   collectWhiteboardRelations,
   type DocumentProtocol,
   WHITEBOARD_LIMITS,
+  assertWhiteboardBudget,
 } from "@tau/collaboration";
 import { alternateWhiteboardDatabaseName } from "@/types/whiteboard-document";
 import type {
@@ -27,11 +28,22 @@ import {
   type WhiteboardRelationCounter,
 } from "@tau/database-replication/main/whiteboard-repository";
 import { IdleWhiteboardReclaims } from "./idle-reclaim";
-import { shouldReclaimWhiteboard } from "@tau/collaboration/whiteboard-checkpoint";
-import { repairWhiteboardDocument } from "./repair";
+import {
+  loadWhiteboardCheckpoint,
+  rememberValidatedCheckpoint,
+  validatedCheckpoint,
+  repairWhiteboardDocument,
+  type CheckedCheckpoint,
+} from "./repair";
 import { dirname, join } from "node:path";
 import { WhiteboardAppendWorker } from "./append-worker";
-import { prepareAppend, type PreparedAppend, type AppendInput } from "./prepare-append";
+import {
+  prepareAppend,
+  prepareValidatedAppend,
+  checkpointFacts,
+  type PreparedAppend,
+  type AppendInput,
+} from "./prepare-append";
 import type { PreparedProjection } from "@tau/database-replication/main/whiteboard-snapshot";
 import { tmpdir } from "node:os";
 
@@ -52,7 +64,7 @@ function prepareDocumentAppend(input: AppendInput, session: Session): Promise<Pr
 
 interface Session {
   value: JournalDocument;
-  model: WhiteboardModel;
+  needsReclaim: boolean;
   db: Database.Database;
   shared: boolean;
   appendWorker?: WhiteboardAppendWorker;
@@ -132,10 +144,14 @@ export class WhiteboardDocumentSessions {
     if (!db?.open) throw new Error("原数据库连接已关闭");
     return new WhiteboardDocumentRepository(db, name, this.counts);
   }
-  private connection(session: Session): WhiteboardDocumentRepository {
+  private sessionRepository(session: Session): WhiteboardDocumentRepository {
     const repo = this.repository(session.value.databaseName);
     if (repo.db !== session.db) throw new Error("数据库连接代次已变化，旧会话禁止写入");
-    const current = repo.read(session.value.documentId);
+    return repo;
+  }
+  private connection(session: Session): WhiteboardDocumentRepository {
+    const repo = this.sessionRepository(session);
+    const current = repo.read(session.value.documentId, session.value);
     if (
       !current ||
       current.sourceId !== session.value.sourceId ||
@@ -146,7 +162,7 @@ export class WhiteboardDocumentSessions {
     return repo;
   }
   private receipt(session: Session): WhiteboardDocumentReceipt {
-    const needsReclaim = shouldReclaimWhiteboard(session.model, session.value.state.length);
+    const { needsReclaim } = session;
     return {
       revision: session.value.revision,
       projectedRevision: session.value.projectedRevision,
@@ -154,17 +170,22 @@ export class WhiteboardDocumentSessions {
       ...(session.error ? { error: session.error } : {}),
     };
   }
-  private project(session: Session, prepared?: PreparedProjection, bodyOnly = false): void {
+  private project(
+    session: Session,
+    prepared?: PreparedProjection,
+    bodyOnly = false,
+    verified?: JournalDocument
+  ): void {
     try {
       const previous = session.value.projectedRevision;
-      const repo = this.connection(session);
+      const repo = this.sessionRepository(session);
       if (
         this.replicated(session.value.databaseName) &&
         !session.shared &&
         session.value.hash === session.value.projectedHash
       )
         repo.acknowledgeReplica(session.value);
-      else repo.project(session.value, session.model, prepared);
+      else repo.project(session.value, undefined, prepared, verified);
       this.journal.markProjected(session.value);
       session.value = {
         ...session.value,
@@ -233,26 +254,29 @@ export class WhiteboardDocumentSessions {
     );
     const current = this.connection(session).read(observed.documentId);
     if (
-      session.model.doc.isDestroyed ||
+      !this.journal.db.open ||
       session.value !== previous ||
       this.blocked(previous.databaseName, previous.documentId) ||
       current?.revision !== observed.revision ||
       current.hash !== observed.hash
     )
       throw new Error("复制白板在合入期间已变化，原日志保留");
+    const baseline = new Y.Doc({ gc: false });
     const candidate = new Y.Doc({ gc: false });
     let update: Uint8Array;
     try {
+      Y.applyUpdate(baseline, previous.state);
       Y.applyUpdate(candidate, prepared.projection.state);
       if (
-        candidate.share.has("meta") !== session.model.doc.share.has("meta") ||
+        candidate.share.has("meta") !== baseline.share.has("meta") ||
         (candidate.share.has("meta") &&
           canonicalJson(readDocumentIdentity(candidate)) !==
-            canonicalJson(readDocumentIdentity(session.model.doc)))
+            canonicalJson(readDocumentIdentity(baseline)))
       )
         throw new Error("白板共享基线已变化，原日志保留");
-      update = Y.encodeStateAsUpdate(candidate, Y.encodeStateVector(session.model.doc));
+      update = Y.encodeStateAsUpdate(candidate, Y.encodeStateVector(baseline));
     } finally {
+      baseline.destroy();
       candidate.destroy();
     }
     const next = this.journal.rebaseReplica(
@@ -262,7 +286,11 @@ export class WhiteboardDocumentSessions {
       prepared.projection.state,
       prepared.retained
     );
-    Y.applyUpdate(session.model.doc, update, "replica-persisted");
+    rememberValidatedCheckpoint(next.hash, {
+      ...prepared.facts,
+      emptyHolds: !prepared.retained.length,
+    });
+    session.needsReclaim = prepared.facts.needsReclaim;
     session.value = next;
     this.project(session, prepared.projection);
     this.notify(session, update);
@@ -366,20 +394,19 @@ export class WhiteboardDocumentSessions {
       !["board", "standalone"].includes(owner)
     )
       throw new Error("白板创建参数无效");
-    const repo = this.repository(databaseName),
-      doc = new Y.Doc({ gc: false }),
-      model = new WhiteboardModel(doc);
+    const repo = this.repository(databaseName);
+    // 新建文档尚未发布，可直接在隔离实例上完成契约和容量检查。
+    const model = await loadWhiteboardCheckpoint(state);
     try {
-      if ((await model.receive(new Uint8Array(state))).status !== "applied")
-        throw new Error("白板基线缺少依赖");
       if (this.repository(databaseName).db !== repo.db) throw new Error("创建期间切换了数据库连接");
-      const resources = await this.prepareResources(
-        repo.db,
-        documentId,
-        Y.encodeStateAsUpdate(doc)
-      );
+      const resources = await this.prepareResources(repo.db, documentId, state);
       if (this.repository(databaseName).db !== repo.db) throw new Error("创建期间切换了数据库连接");
       const created = repo.create(documentId, model, owner, resources);
+      const emptyHolds = !collectWhiteboardRelations(model, true).length;
+      const facts = checkpointFacts(model, state.byteLength);
+      // 重试创建可能读回已继续编辑的文档，只有本次接纳的原始内容才能交接校验结果。
+      if (created.creationHash === created.hash && created.state.length === state.byteLength)
+        rememberValidatedCheckpoint(created.hash, { ...facts, emptyHolds });
       return {
         documentId,
         boardId: created.boardId,
@@ -393,7 +420,7 @@ export class WhiteboardDocumentSessions {
       };
     } finally {
       model.dispose();
-      doc.destroy();
+      model.doc.destroy();
     }
   }
   async open(
@@ -411,38 +438,52 @@ export class WhiteboardDocumentSessions {
     )
       throw new Error("白板会话目标无效");
     const repo = this.repository(databaseName);
-    await this.heal(repo, contentId);
-    const mapping = repo.byPage(contentId);
-    if (!mapping) throw new Error("白板页面尚未接入文档会话");
-    const key = journalKey(mapping.document);
-    let session = this.sessions.get(key);
-    if (!session) {
-      let pending = this.opening.get(key);
-      if (!pending) {
-        pending = this.restore(repo, mapping.document);
-        this.opening.set(key, pending);
+    const checked = await this.heal(repo, contentId);
+    let session: Session | undefined;
+    let pageId: string;
+    try {
+      const mapping = repo.byPage(contentId);
+      if (!mapping) throw new Error("白板页面尚未接入文档会话");
+      pageId = mapping.pageId;
+      const key = journalKey(mapping.document);
+      session = this.sessions.get(key);
+      if (!session) {
+        let pending = this.opening.get(key);
+        if (!pending) {
+          pending = this.restore(repo, mapping.document, checked);
+          this.opening.set(key, pending);
+        }
+        try {
+          session = await pending;
+        } finally {
+          if (this.opening.get(key) === pending) this.opening.delete(key);
+        }
       }
-      try {
-        session = await pending;
-      } finally {
-        if (this.opening.get(key) === pending) this.opening.delete(key);
-      }
+    } finally {
+      checked?.model.doc.destroy();
     }
-    this.connection(session);
+    const key = journalKey(session.value);
     const existing = [...this.leases.values()].find(
       lease => lease.owner === owner && lease.viewId === viewId
     );
-    if (existing && existing.key !== key) throw new Error("视图身份不能跨文档复用");
+    try {
+      this.connection(session);
+      if (existing && existing.key !== key) throw new Error("视图身份不能跨文档复用");
+    } catch (error) {
+      // 让等待同一次恢复的其他视图先取得租约，再清理无人接管的文档及线程。
+      queueMicrotask(() => this.evict(key));
+      throw error;
+    }
     const lease = existing ?? {
       id: randomUUID(),
       owner,
       viewId,
       key,
-      pageId: mapping.pageId,
+      pageId,
       seals: new Set<string>(),
     };
     if (lease.seals.size) throw new Error("视图正在关闭或切库");
-    lease.pageId = mapping.pageId;
+    lease.pageId = pageId;
     this.leases.set(lease.id, lease);
     return {
       identity: {
@@ -454,13 +495,14 @@ export class WhiteboardDocumentSessions {
       },
       leaseId: lease.id,
       pageId: lease.pageId,
-      state: Y.encodeStateAsUpdate(session.model.doc),
+      state: new Uint8Array(session.value.state),
       ...this.receipt(session),
     };
   }
   private async restore(
     repo: WhiteboardDocumentRepository,
-    source: NonNullable<ReturnType<WhiteboardDocumentRepository["read"]>>
+    source: NonNullable<ReturnType<WhiteboardDocumentRepository["read"]>>,
+    checked?: CheckedCheckpoint
   ): Promise<Session> {
     if (this.blocked(source.databaseName, source.documentId))
       throw new Error("白板共享提交尚未完成，请重试");
@@ -504,38 +546,67 @@ export class WhiteboardDocumentSessions {
       projectedRevision: source.revision,
       projectedHash: source.hash,
     };
-    const doc = new Y.Doc({ gc: false }),
-      model = new WhiteboardModel(doc);
+    // 只复用已完整校验且与实际选中检查点逐字节同摘要的事实。日志可能领先主库。
+    assertWhiteboardBudget({ documentBytes: value.state.byteLength });
+    const known = validatedCheckpoint(value.hash);
+    const model =
+      checked?.hash === value.hash
+        ? checked.model
+        : known && (cached || known.emptyHolds)
+          ? undefined
+          : await loadWhiteboardCheckpoint(value.state);
     try {
-      if ((await model.receive(value.state)).status !== "applied")
-        throw new Error("白板日志缺少依赖，材料已保留");
       if (this.repository(source.databaseName).db !== repo.db)
         throw new Error("恢复期间数据库连接已变化");
-      if (!cached)
-        this.journal.seed(
-          value,
-          collectWhiteboardRelations(model, true).map(ref => ref.target)
-        );
-      const session: Session = { value, model, db: repo.db, shared: doc.share.has("meta") };
-      await this.mergeReplica(session);
-      this.project(session);
-      if (session.value.state.byteLength >= 128 * 1024 && !session.appendWorker)
-        session.appendWorker = new WhiteboardAppendWorker();
+      const retained =
+        model && !cached ? collectWhiteboardRelations(model, true).map(ref => ref.target) : [];
+      const facts = model
+        ? {
+            ...checkpointFacts(model, value.state.length),
+            emptyHolds: !cached && retained.length === 0,
+          }
+        : known;
+      if (!facts) throw new Error("白板检查点尚未校验");
+      if (!cached) this.journal.seed(value, retained);
+      rememberValidatedCheckpoint(value.hash, facts);
+      const session: Session = {
+        value,
+        db: repo.db,
+        shared: facts.shared,
+        needsReclaim: facts.needsReclaim,
+      };
+      try {
+        if (!(await this.mergeReplica(session))) this.project(session);
+      } catch (error) {
+        session.appendWorker?.dispose();
+        throw error;
+      }
       this.sessions.set(key, session);
       return session;
-    } catch (error) {
-      model.dispose();
-      doc.destroy();
-      throw error;
+    } finally {
+      if (model && model !== checked?.model) model.doc.destroy();
     }
   }
   /** 页读取（white-board-content:get-by-id）前调用，与打开会话同一份检查点修复 */
   async healPage(databaseName: string, contentId: number): Promise<void> {
     if (!Number.isSafeInteger(contentId) || contentId <= 0) return;
-    await this.heal(this.repository(databaseName), contentId);
+    const checked = await this.heal(this.repository(databaseName), contentId);
+    if (checked) {
+      try {
+        rememberValidatedCheckpoint(checked.hash, {
+          ...checkpointFacts(checked.model, checked.bytes),
+          emptyHolds: !collectWhiteboardRelations(checked.model, true).length,
+        });
+      } finally {
+        checked.model.doc.destroy();
+      }
+    }
   }
   /** 打开前修复主库检查点（摘要不符、字节读不出）；有内存会话时以会话为准，不修复 */
-  private async heal(repo: WhiteboardDocumentRepository, contentId: number): Promise<void> {
+  private async heal(
+    repo: WhiteboardDocumentRepository,
+    contentId: number
+  ): Promise<CheckedCheckpoint | undefined> {
     const row = repo.db
       .prepare("SELECT document_id FROM whiteboard_document_pages WHERE content_id=?")
       .get(contentId) as { document_id: string } | undefined;
@@ -545,9 +616,9 @@ export class WhiteboardDocumentSessions {
       session => session.value.documentId === row.document_id && session.db === repo.db
     );
     if (live || this.replicated(repo.databaseName)) return;
-    await repairWhiteboardDocument(repo.db, row.document_id, this.repairs);
+    return repairWhiteboardDocument(repo.db, row.document_id, this.repairs);
   }
-  private require(
+  private heldLease(
     leaseId: string,
     owner: number,
     write = false
@@ -558,8 +629,12 @@ export class WhiteboardDocumentSessions {
     if (write && this.blocked(session.value.databaseName, session.value.documentId))
       throw new Error("白板共享提交尚未完成，旧代次禁止写入");
     if (write && lease.seals.size) throw new Error("白板视图已完成关闭屏障");
-    this.connection(session);
     return { lease, session };
+  }
+  private require(leaseId: string, owner: number, write = false) {
+    const held = this.heldLease(leaseId, owner, write);
+    this.connection(held.session);
+    return held;
   }
   async append(
     leaseId: string,
@@ -568,7 +643,7 @@ export class WhiteboardDocumentSessions {
     input: Uint8Array,
     source?: "renderer"
   ): Promise<WhiteboardDocumentReceipt> {
-    const { lease, session } = this.require(leaseId, owner, true);
+    const { lease, session } = this.heldLease(leaseId, owner, true);
     if (
       typeof batchId !== "string" ||
       !batchId ||
@@ -580,12 +655,13 @@ export class WhiteboardDocumentSessions {
       throw new Error("白板批次无效或超限");
     const update = new Uint8Array(input);
     return this.run(lease.key, update.byteLength, async () => {
-      this.connection(session);
+      this.sessionRepository(session);
       await this.mergeReplica(session);
       if (this.blocked(session.value.databaseName, session.value.documentId))
         throw new Error("白板共享提交尚未完成");
       if (lease.seals.size) throw new Error("白板视图已经封存");
       if (this.journal.receipt(lease.key, batchId, update) !== null) {
+        this.connection(session);
         this.project(session);
         return this.receipt(session);
       }
@@ -595,6 +671,7 @@ export class WhiteboardDocumentSessions {
         {
           identity: { databaseName, documentId, sourceId, baselineId, epoch },
           state,
+          validatedHash: session.value.hash,
           revision: revision + 1,
           update,
         },
@@ -613,9 +690,7 @@ export class WhiteboardDocumentSessions {
         session,
         batchId,
         update,
-        prepared.projection.state,
-        prepared.retained,
-        prepared.projection,
+        prepared,
         source === "renderer" ? lease : undefined
       );
       return this.receipt(session);
@@ -625,31 +700,16 @@ export class WhiteboardDocumentSessions {
     session: Session,
     batchId: string,
     update: Uint8Array,
-    state: Uint8Array,
-    retained: PreparedAppend["retained"],
-    prepared?: PreparedProjection,
+    prepared: PreparedAppend,
     origin?: Lease
   ) {
-    const next = this.journal.append(session.value, batchId, update, state, retained);
-    let bodyOnly = false;
-    const classify = (transaction: Y.Transaction) => {
-      bodyOnly =
-        transaction.changed.size > 0 &&
-        [...transaction.changed.keys()].every(type => {
-          let root = type;
-          if (!(type instanceof Y.XmlText)) return false;
-          while (root.parent) root = root.parent;
-          return Y.findRootTypeKey(root).startsWith("node-tree:roots:");
-        });
-    };
-    session.model.doc.once("afterTransaction", classify);
-    try {
-      Y.applyUpdate(session.model.doc, update, "durable-main");
-    } finally {
-      session.model.doc.off("afterTransaction", classify);
-    }
+    const { projection, retained, facts, bodyOnly } = prepared;
+    const previous = session.value;
+    const next = this.journal.append(previous, batchId, update, projection.state, retained);
+    rememberValidatedCheckpoint(next.hash, { ...facts, emptyHolds: !retained.length });
+    session.needsReclaim = facts.needsReclaim;
     session.value = next;
-    this.project(session, prepared, bodyOnly);
+    this.project(session, projection, bodyOnly, previous);
     this.notify(session, update, origin);
   }
   async applyAgent(
@@ -687,6 +747,7 @@ export class WhiteboardDocumentSessions {
           try {
             Y.applyUpdate(doc, session.value.state);
             const vector = Y.encodeStateVector(doc);
+            let state: Uint8Array;
             try {
               await editAgentCandidate(candidate, request, batch.ids, contracts, {
                 reference: contentId =>
@@ -708,7 +769,13 @@ export class WhiteboardDocumentSessions {
                   return row?.content_id ?? null;
                 },
               });
-              await candidate.validate(session.model);
+              const previous = new WhiteboardModel(new Y.Doc({ gc: false }));
+              try {
+                Y.applyUpdate(previous.doc, session.value.state);
+                state = await candidate.validateAndEncode(previous);
+              } finally {
+                previous.doc.destroy();
+              }
             } catch (error) {
               if (request.domain !== "mindmap" || mindErrorDetails(error)) throw error;
               mindError(
@@ -724,18 +791,22 @@ export class WhiteboardDocumentSessions {
             }
             this.require(leaseId, owner, true);
             signal?.throwIfAborted();
-            const state = Y.encodeStateAsUpdate(doc);
             await this.prepareResources(session.db, session.value.documentId, state);
             this.require(leaseId, owner, true);
             signal?.throwIfAborted();
             if (state.byteLength > WHITEBOARD_LIMITS.documentBytes) throw new Error("白板文档超限");
+            const prepared = prepareValidatedAppend(
+              session.value,
+              session.value.revision + 1,
+              candidate,
+              state
+            );
             commitAttempted = true;
             this.commitCandidate(
               session,
               batch.batchId,
               Y.encodeStateAsUpdate(doc, vector),
-              state,
-              collectWhiteboardRelations(candidate, true).map(ref => ref.target)
+              prepared
             );
             revision = session.value.revision;
             alreadySaved = true;
@@ -829,7 +900,7 @@ export class WhiteboardDocumentSessions {
       },
       leaseId,
       pageId: lease.pageId,
-      state: Y.encodeStateAsUpdate(session.model.doc),
+      state: new Uint8Array(session.value.state),
       ...this.receipt(session),
     };
   }
@@ -841,9 +912,9 @@ export class WhiteboardDocumentSessions {
   ): Promise<void> {
     await this.flush(leaseId, owner);
     const { lease, session } = this.require(leaseId, owner);
-    const needsReclaim = shouldReclaimWhiteboard(session.model, session.value.state.length);
+    const { needsReclaim } = session;
     this.leases.delete(leaseId);
-    this.evict(lease.key);
+    const terminated = this.evict(lease.key);
     if (
       draftsDrained &&
       !lease.seals.size &&
@@ -854,8 +925,10 @@ export class WhiteboardDocumentSessions {
     ) {
       this.reclaims.schedule(session.db, session.value, session.shared ? confirmed : undefined);
     }
+    // 末个视图的释放回执应涵盖线程退出，避免下一轮重新打开时叠加旧堆。
+    if (terminated) await terminated;
   }
-  private evict(key: string): void {
+  private evict(key: string) {
     const session = this.sessions.get(key);
     if (
       session &&
@@ -863,10 +936,9 @@ export class WhiteboardDocumentSessions {
       !session.error &&
       ![...this.leases.values()].some(lease => lease.key === key)
     ) {
-      session.appendWorker?.dispose();
-      session.model.dispose();
-      session.model.doc.destroy();
+      const terminated = session.appendWorker?.dispose();
       this.sessions.delete(key);
+      return terminated;
     }
   }
   holders(
@@ -986,8 +1058,6 @@ export class WhiteboardDocumentSessions {
     const released = this.journal.releaseLibrary(databaseName);
     for (const [key, session] of owned) {
       session.appendWorker?.dispose();
-      session.model.dispose();
-      session.model.doc.destroy();
       this.sessions.delete(key);
     }
     return released;
@@ -1004,8 +1074,6 @@ export class WhiteboardDocumentSessions {
     this.reclaims.clear();
     for (const session of this.sessions.values()) {
       session.appendWorker?.dispose();
-      session.model.dispose();
-      session.model.doc.destroy();
     }
     this.sessions.clear();
     this.leases.clear();

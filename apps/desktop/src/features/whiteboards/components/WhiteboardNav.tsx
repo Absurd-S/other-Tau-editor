@@ -9,7 +9,7 @@ import { useMemo, useState } from "react";
 import { CircleDashed, Eraser, Hash } from "lucide-react";
 import { ConfirmDialog, ContextMenu, Menu, cn, toast } from "@tau/ui";
 import { parseScope, rankTags, scopeId, untaggedCount, type WhiteboardScope } from "../model";
-import { useWhiteboardMutations, useWhiteboards } from "../queries";
+import { useWhiteboardMutations, useWhiteboardDirectory } from "../queries";
 
 export function WhiteboardNavTags({
   selectedId,
@@ -19,7 +19,7 @@ export function WhiteboardNavTags({
   onSelect: (id: string) => void;
 }) {
   const { t } = useWhiteboardI18n();
-  const { items } = useWhiteboards();
+  const { items } = useWhiteboardDirectory();
   const mutations = useWhiteboardMutations();
   const [clearing, setClearing] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);

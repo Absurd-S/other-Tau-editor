@@ -22,6 +22,24 @@ async function setup(state?: Uint8Array) {
   return f;
 }
 
+it("协作删除后回放同批选区时只保留仍存在的元素", async () => {
+  const f = await setup();
+  f.stroke("first");
+  f.stroke("second");
+  const { board } = f;
+  const [removed, kept] = board.children;
+  board.apply([
+    { type: "remove_node", path: [0], node: removed },
+    {
+      type: "set_selection",
+      properties: board.selection,
+      newProperties: { selectedElements: [removed, kept] },
+    },
+  ]);
+  expect(board.selection.selectedElements.map(node => node.id)).toEqual([kept.id]);
+  expect(board.selection.selectedElements[0]).toBe(board.children[0]);
+});
+
 // 事故：删除手写只删除投影中的主体，隐藏分段变成恢复区的“缺少扩展”节点。
 it.each(["Delete", "Backspace", "cut", "menu"])(
   "%s 删除整笔并可完整撤销、重做和重开",

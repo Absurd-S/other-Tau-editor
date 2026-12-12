@@ -234,7 +234,7 @@ export function createBoardFindController(board: Board): BoardFindSource {
       match.end,
     ]);
   const paintDomHighlights = (
-    matches: readonly BoardFindMatch[],
+    matches: ReadonlyMap<string, BoardFindMatch[]>,
     activeMatch: BoardFindMatch,
     scroll: boolean
   ) => {
@@ -242,16 +242,18 @@ export function createBoardFindController(board: Board): BoardFindSource {
     if (!window.CSS?.highlights || typeof window.Highlight !== "function") return false;
     const container = BOARD_TO_CONTAINER.get(board);
     if (!container) return false;
-    const byElement = new Map<string, BoardFindMatch[]>();
-    for (const match of matches) {
-      const group = byElement.get(match.elementId) ?? [];
-      group.push(match);
-      byElement.set(match.elementId, group);
+    // 命中包含折叠和视口外内容，只有本次挂载的宿主才能产生文字范围。
+    const roots = new Map<string, Element>();
+    for (const root of container.querySelectorAll("[data-whiteboard-element-id]")) {
+      const id = root.getAttribute("data-whiteboard-element-id");
+      if (id !== null && !roots.has(id)) roots.set(id, root);
     }
     const allRanges: Range[] = [];
     let currentRange: Range | undefined;
-    for (const [elementId, group] of byElement) {
-      const ranges = collectElementDomRanges(container, elementId, group);
+    for (const [elementId, group] of matches) {
+      const root = roots.get(elementId);
+      if (!root) continue;
+      const ranges = collectElementDomRanges(root, elementId, group);
       for (const [match, range] of ranges) {
         allRanges.push(range);
         if (match === activeMatch) currentRange = range;
@@ -271,7 +273,13 @@ export function createBoardFindController(board: Board): BoardFindSource {
   return {
     search(query, options) {
       const matches = collectBoardSearchMatches(board, query, options);
-      const matchedIds = new Set(matches.map(item => item.elementId));
+      const byElement = new Map<string, BoardFindMatch[]>();
+      for (const match of matches) {
+        const group = byElement.get(match.elementId);
+        if (group) group.push(match);
+        else byElement.set(match.elementId, [match]);
+      }
+      const matchedIds = new Set(byElement.keys());
       return {
         count: matches.length,
         getMatchKey: index => (matches[index] ? matchKey(matches[index]) : undefined),
@@ -317,7 +325,7 @@ export function createBoardFindController(board: Board): BoardFindSource {
             if (cancelled) return;
             const shouldScroll = Boolean(settled && currentNavigation?.scrollPending);
             if (
-              paintDomHighlights(matches, match, shouldScroll) &&
+              paintDomHighlights(byElement, match, shouldScroll) &&
               shouldScroll &&
               currentNavigation
             )

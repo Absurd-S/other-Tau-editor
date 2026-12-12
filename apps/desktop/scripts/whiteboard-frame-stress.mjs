@@ -61,13 +61,11 @@ export async function stressFrame(page, url, cycles, rate = 1) {
         }),
         { node, point }
       );
-      await page.keyboard.down("Alt");
       await page.mouse.move(screen.start.x, screen.start.y);
       await page.mouse.down();
       await page.mouse.move(screen.end.x, screen.end.y, { steps: 8 });
       if (cancel) await page.keyboard.press("Escape");
       await page.mouse.up();
-      await page.keyboard.up("Alt");
       await settle();
       const started = await page.evaluate(() => window.frameStress.started);
       if (!started?.moving?.includes(id))

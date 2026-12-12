@@ -157,6 +157,7 @@ class Board {
       }
       if (sequences) this.presentationManager.publishSequences(sequences);
       this.submissionVersion++;
+      this.submissionTokens.clear();
       this.replaceChildrenSilently(children);
       if (
         body &&
@@ -213,27 +214,11 @@ class Board {
   replaceChildrenSilently(children: BoardElement[]) {
     const hadSelection = this.selection.selectedElements.length > 0;
     this.children = children;
-    // selection.selectedElements 持有的是元素快照，children 替换后需重新绑定，避免旧字段被写回
-    const selectedElements = this.selection?.selectedElements;
-    if (selectedElements?.length) {
-      const selectedIds = new Set(selectedElements.map(element => element?.id).filter(isValid));
-      if (selectedIds.size > 0) {
-        const resolved = new Map<string, BoardElement>();
-        const stack = [...this.children];
-        while (stack.length > 0 && resolved.size < selectedIds.size) {
-          const current = stack.pop() as BoardElement;
-          if (selectedIds.has(current.id)) resolved.set(current.id, current);
-          const childElements = current.children;
-          if (Array.isArray(childElements) && childElements.length > 0)
-            stack.push(...childElements);
-        }
-        this.selection = {
-          ...this.selection,
-          selectedElements: selectedElements
-            .map(element => resolved.get(element.id))
-            .filter(isValid),
-        };
-      }
+    if (hadSelection) {
+      this.selection = {
+        ...this.selection,
+        selectedElements: BoardUtil.resolveSelection(children, this.selection.selectedElements),
+      };
     }
     this.reconcileEnteredGroup(hadSelection && !this.selection.selectedElements.length);
     this.snapshot = {
@@ -246,7 +231,7 @@ class Board {
     };
   }
   private submissionVersion = 0;
-  private removedElementVersions = new Map<string, number>();
+  private submissionTokens = new Map<string, symbol>();
   setActive(active: boolean) {
     if (!active) {
       this.enteredGroupId = null;
@@ -264,7 +249,16 @@ class Board {
   }
   captureSubmission(element?: BoardElement) {
     const version = this.submissionVersion;
-    const elementVersion = element ? (this.removedElementVersions.get(element.id) ?? 0) : 0;
+    // 删除时撤销令牌，恢复同一 id 也不会复活旧提交，且无须永久记录已删除的 id。
+    let token: symbol | undefined;
+    if (element) {
+      token = this.submissionTokens.get(element.id);
+      if (!token) {
+        if (BoardUtil.getElementById(this, element.id)?.type !== element.type) return () => false;
+        token = Symbol();
+        this.submissionTokens.set(element.id, token);
+      }
+    }
     return () =>
       !this.isDestroyed &&
       !this.projectingDocument &&
@@ -275,7 +269,7 @@ class Board {
       !this.document?.isBlocked?.() &&
       version === this.submissionVersion &&
       (!element ||
-        ((this.removedElementVersions.get(element.id) ?? 0) === elementVersion &&
+        (this.submissionTokens.get(element.id) === token &&
           BoardUtil.getElementById(this, element.id)?.type === element.type));
   }
   public getFontSize() {
@@ -543,6 +537,7 @@ class Board {
     this.snap.dispose();
     this.interactions.destroy();
     this.framePresentation.destroy();
+    this.submissionTokens.clear();
     this.eventListeners.clear();
     this.plugins = [];
   }
@@ -1102,18 +1097,18 @@ class Board {
     const hasSelectionMutation = executedOps.some(op => op.type === "set_selection");
     const hasSketchMutation = executedOps.some(op => op.type === "set_sketch");
     const hasSelectedElementsToRebind = Boolean(
-      hasElementMutation && data.selection?.selectedElements?.length
+      (hasElementMutation || hasSelectionMutation) && data.selection?.selectedElements?.length
     );
     if (hasElementMutation && data.children.some(node => node.type === "arrow")) {
-      const arrows = new Map(
-        data.children.filter(node => node.type === "arrow").map(node => [node.id, node])
-      );
-      data.children = projectArrowTree(this, data.children, node => node.type === "arrow");
-      const projected = new Map(
-        data.children
-          .filter(node => arrows.has(node.id) && arrows.get(node.id) !== node)
-          .map(node => [node.id, node])
-      );
+      const before = data.children;
+      const order = BoardUtil.flatRootOrder(this.children, before);
+      data.children = projectArrowTree(this, before, node => node.type === "arrow", order);
+      if (order) BoardUtil.indexFlatProjection(data.children, order);
+      const projected = new Map<string, BoardElement>();
+      for (let i = 0; i < before.length; i++) {
+        if (before[i].type === "arrow" && before[i] !== data.children[i])
+          projected.set(before[i].id, data.children[i]);
+      }
       const inserted = new Set(metadata.insertedElements.map(node => node.id));
       const changed = new Map(
         metadata.changedElements.map(node => [node.id, projected.get(node.id) ?? node])
@@ -1125,31 +1120,13 @@ class Board {
       );
     }
 
-    // 重要：selection.selectedElements 存的是元素快照对象，children 变化（尤其是 undo/redo）后会变“陈旧”。
-    // 如果不把 selection 重新绑定到最新 children 上，后续属性面板/样式修改会把陈旧的 x/y 等字段写回去，
-    // 造成“结构正确但位置跳回去”的错觉。
-    if (hasSelectedElementsToRebind && data.selection?.selectedElements?.length) {
-      const selectedIds = data.selection.selectedElements.map(el => el?.id).filter(isValid);
-      if (selectedIds.length > 0) {
-        const idSet = new Set(selectedIds);
-        const resolved = new Map<string, BoardElement>();
-        const stack: BoardElement[] = [...data.children];
-
-        while (stack.length > 0 && resolved.size < idSet.size) {
-          const current = stack.pop() as BoardElement;
-          if (idSet.has(current.id)) {
-            resolved.set(current.id, current);
-          }
-          const childElements = current.children;
-          if (Array.isArray(childElements) && childElements.length > 0) {
-            for (let i = 0; i < childElements.length; i++) {
-              stack.push(childElements[i]);
-            }
-          }
-        }
-
-        data.selection.selectedElements = selectedIds.map(id => resolved.get(id)).filter(isValid);
-      }
+    // 协作文档在投影后单独回放选区，操作里的快照可能已过期或已删除。
+    if (hasSelectedElementsToRebind && data.selection) {
+      data.selection.selectedElements = BoardUtil.resolveSelection(
+        data.children,
+        data.selection.selectedElements,
+        !hasElementMutation
+      );
     }
     if (hasElementMutation) {
       this.elementVersion += 1;
@@ -1253,10 +1230,7 @@ class Board {
         while (removed.length) {
           const element = removed.pop();
           if (!element) break;
-          this.removedElementVersions.set(
-            element.id,
-            (this.removedElementVersions.get(element.id) ?? 0) + 1
-          );
+          this.submissionTokens.delete(element.id);
           if (element.children) removed.push(...element.children);
         }
         this.emit("element:remove", metadata.removedElements);
@@ -1516,7 +1490,16 @@ class Board {
     elements: BoardElement[],
     expandPixels = 100,
     vp = this.viewPort,
-    retention?: { previous: ReadonlySet<string>; current: Set<string> }
+    retention?: {
+      previous: ReadonlySet<string>;
+      current: Set<string>;
+      sameViewport?: {
+        roots: BoardElement[];
+        geometry: boolean;
+        richtext: boolean;
+        handwrite?: boolean;
+      };
+    }
   ): VisibleElementTree[] {
     // 剔除滞回：进入用紧盒（调用方缓冲），退出用宽盒（约半屏）。
     // 文档等重元素滑过剔除边界时若进出同盒，来回平移会反复卸载/重挂（首渲百 ms 级）；
@@ -1546,7 +1529,24 @@ class Board {
       inherited?: { x: number; y: number }
     ): VisibleElementTree[] => {
       const visited: VisibleElementTree[] = [];
-      for (const element of nodes) {
+      const previous = nodes === elements ? retention?.sameViewport : undefined;
+      for (let index = 0; index < nodes.length; index++) {
+        const element = nodes[index];
+        // 同一视口下，普通图形、手写和文本叶节点的边界只依赖自身，插件自定义边界与连线仍要重算。
+        if (
+          previous &&
+          previous.roots[index] === element &&
+          !element.children?.length &&
+          ((previous.geometry && element.type === "geometry") ||
+            (previous.richtext && element.type === "richtext") ||
+            (previous.handwrite && element.type === "handwrite"))
+        ) {
+          if (retention?.previous.has(element.id)) {
+            retention.current.add(element.id);
+            visited.push({ element, children: [] });
+          }
+          continue;
+        }
         const offset = this.framePresentation.offset(element) ?? inherited;
         const visibleChildren =
           element.children && element.children.length > 0 ? visit(element.children, offset) : [];

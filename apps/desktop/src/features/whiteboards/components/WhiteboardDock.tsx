@@ -58,7 +58,7 @@ import {
 import useSettingStore from "@/stores/useSettingStore";
 import { queryClient as appQueryClient } from "@/queryClient";
 import type { Pdf, PdfAnnotation } from "@/types";
-import { useWhiteboardDetail } from "../queries";
+import { useWhiteboardTabs } from "../queries";
 import { displayTitle } from "../format";
 import { useWhiteboardI18n } from "../i18n";
 import { BoardCanvas } from "./BoardCanvas";
@@ -332,7 +332,7 @@ const WHITEBOARD_DOCK_EXTENSIONS: readonly WhiteboardExtension[] = [
 export function WhiteboardDock({ open, onClose, back, entry, update }: AssistViewProps) {
   const { t } = useWhiteboardI18n();
   const params = entry.params as WhiteboardDockParams;
-  const { board, loading } = useWhiteboardDetail(params.whiteboardId);
+  const { board, loading } = useWhiteboardTabs(params.whiteboardId);
   const databaseName = useSettingStore(s => s.setting.database.active);
   const expanded = useShellStore(s => s.assistExpanded);
   const setExpanded = useShellStore(s => s.setAssistExpanded);
