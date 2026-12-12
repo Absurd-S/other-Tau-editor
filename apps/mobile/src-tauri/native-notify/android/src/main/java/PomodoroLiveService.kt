@@ -364,11 +364,12 @@ class PomodoroLiveService : Service() {
 
     if (tapIntent != null) builder.setContentIntent(tapIntent)
 
+    val secondaryText = snapshot.displayTitle.ifBlank { ui.kindLabel }
     val targetAt = snapshot.targetAt
     if (snapshot.usesChronometer(System.currentTimeMillis()) && targetAt != null) {
       builder
         .setContentTitle(subtitle)
-        .setContentText(if (snapshot.presetName.isNotBlank() && snapshot.presetName != subtitle) snapshot.presetName else ui.kindLabel)
+        .setContentText(secondaryText)
         .setWhen(targetAt)
         .setShowWhen(true)
         .setUsesChronometer(true)
@@ -377,7 +378,7 @@ class PomodoroLiveService : Service() {
       val clock = formatLiveClock(snapshot.clockMs(System.currentTimeMillis()))
       builder
         .setContentTitle("$clock · $subtitle")
-        .setContentText(snapshot.presetName.ifBlank { ui.kindLabel })
+        .setContentText(secondaryText)
         .setShowWhen(false)
     }
     return builder.build()
@@ -434,10 +435,11 @@ class PomodoroLiveService : Service() {
     views.setOnClickPendingIntent(R.id.pomo_btn_stop, stopIntent)
 
     val fallbackClock = formatLiveClock(snapshot.clockMs(System.currentTimeMillis()))
+    val secondaryText = snapshot.displayTitle.ifBlank { ui.kindLabel }
     val builder = NotificationCompat.Builder(this, ReminderStore.CHANNEL_POMODORO_LIVE)
       .setSmallIcon(R.drawable.ic_stat_tau)
       .setContentTitle("$fallbackClock · $subtitle")
-      .setContentText(snapshot.presetName.ifBlank { ui.kindLabel })
+      .setContentText(secondaryText)
       .setOngoing(true)
       .setOnlyAlertOnce(true)
       .setSilent(true)

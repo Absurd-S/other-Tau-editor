@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { NotebookPen } from "lucide-react";
-import type { CardsOverviewResponse, CardsQueryState } from "../../types";
+import type { CardListItem, CardsOverviewResponse, CardsQueryState } from "../../types";
 import CardItem from "./CardItem";
 
 type CardsPageProps = {
@@ -14,6 +14,7 @@ type CardsPageProps = {
   isLoadingCards: boolean;
   isPreviewOpen: boolean;
   onPreviewCard: (cardId: number) => void;
+  onLongPressCard?: (item: CardListItem) => void;
   setQueryState: Dispatch<SetStateAction<CardsQueryState>>;
   refreshCards: (overrides?: Partial<CardsQueryState>) => Promise<CardsOverviewResponse | null>;
   /** 列表所在的滚动容器（首页 screen-scroll） */
@@ -47,7 +48,7 @@ export function CardsPage(props: CardsPageProps) {
   const listRef = useRef<HTMLDivElement>(null);
   const pendingPageRef = useRef<number | null>(null);
   const previewOpenRef = useRef(props.isPreviewOpen);
-  const filterSignature = `${props.queryState.query}\0${props.queryState.tag ?? ""}\0${props.queryState.untagged ? "1" : "0"}`;
+  const filterSignature = `${props.queryState.query}\0${props.queryState.tag ?? ""}\0${props.queryState.untagged ? "1" : "0"}\0${props.queryState.sort ?? "created"}`;
   const queryKeyRef = useRef(filterSignature);
   const [scrollMargin, setScrollMargin] = useState(0);
   const [lanes, setLanes] = useState(1);
@@ -253,7 +254,12 @@ export function CardsPage(props: CardsPageProps) {
                     boxSizing: "border-box",
                   }}
                 >
-                  <CardItem item={item} onPreviewCard={props.onPreviewCard} />
+                  <CardItem
+                    item={item}
+                    sort={props.queryState.sort}
+                    onPreviewCard={props.onPreviewCard}
+                    onLongPressCard={props.onLongPressCard}
+                  />
                 </div>
               );
             })}

@@ -38,7 +38,11 @@ pub struct ActiveDatabaseResponse {
 pub struct CardListItem {
     pub id: i64,
     pub content_id: i64,
+    pub create_time: i64,
     pub update_time: i64,
+    pub is_top: bool,
+    pub count: i64,
+    pub link_count: i64,
     pub tags: Vec<String>,
     pub excerpt: String,
     pub content: serde_json::Value,
@@ -51,6 +55,7 @@ pub struct CardDetailResponse {
     pub content_id: i64,
     pub create_time: i64,
     pub update_time: i64,
+    pub is_top: bool,
     pub tags: Vec<String>,
     pub links: Vec<i64>,
     pub content: serde_json::Value,
@@ -63,6 +68,7 @@ pub struct ContentCardMeta {
     pub id: i64,
     pub create_time: i64,
     pub update_time: i64,
+    pub is_top: bool,
     pub tags: Vec<String>,
     pub links: Vec<i64>,
 }

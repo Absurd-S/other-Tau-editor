@@ -7,4 +7,6 @@
   public void refreshWidgets();
   public java.lang.String exportRecovery(java.lang.String, java.lang.String);
   public int installAppUpdate(java.lang.String);
+  public int shareExportFile(java.lang.String, java.lang.String, java.lang.String);
+  public java.lang.String saveImageToGallery(java.lang.String, java.lang.String);
 }

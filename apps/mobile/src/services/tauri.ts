@@ -11,6 +11,7 @@ import type {
   ArchiveTodoGroupPayload,
   BootstrapResponse,
   CardDetailResponse,
+  CardListSort,
   CreateTodoGroupPayload,
   CreateTodoItemPayload,
   CreateTodoItemRelativePayload,
@@ -53,6 +54,7 @@ import type {
   SyncProgress,
   SyncVersionResponse,
   UploadTestResponse,
+  PomodoroBindTarget,
   PomodoroDailySummary,
   PomodoroCycleSettings,
   PomodoroMode,
@@ -277,6 +279,7 @@ export function getCardsOverview(params: {
   query?: string;
   tag?: string;
   untagged?: boolean;
+  sort?: CardListSort;
 }) {
   return withCardTimeout(
     trackedInvoke<CardsOverviewResponse>("get_cards_overview", params),
@@ -372,6 +375,15 @@ export function updateCardTags(params: { id: number; tags: string[] }) {
       payload: params,
     }),
     "更新卡片标签"
+  );
+}
+
+export function updateCardTop(params: { id: number; isTop: boolean }) {
+  return withCardTimeout(
+    trackedInvoke<CardDetailResponse>("update_card_top", {
+      payload: params,
+    }),
+    "更新卡片置顶状态"
   );
 }
 
@@ -859,6 +871,7 @@ export interface PomodoroLiveSnapshot {
   sessionId: number;
   owner: string;
   presetName: string;
+  boundTitle?: string;
   status: "running" | "paused" | "waiting";
   mode: "countdown" | "countup";
   phase: "focus" | "break" | "long-break";
@@ -885,9 +898,31 @@ export function pomodoroGetLiveSnapshot() {
   });
 }
 
-export function pomodoroStartSession(presetId: number, expectedMs?: number) {
+export async function pomodoroStartSession(
+  presetId: number,
+  expectedMs?: number,
+  target?: PomodoroBindTarget | null,
+  context?: ContentWriteContext
+) {
+  const scope = context ?? (await captureContentWriteContext());
+  assertContentWriteContext(scope);
   return trackedInvoke<PomodoroSession>("pomodoro_start_session", {
-    payload: { presetId, expectedMs: expectedMs ?? null },
+    payload: {
+      presetId,
+      expectedMs: expectedMs ?? null,
+      target: target ?? null,
+      expectedGeneration: scope.generation,
+      expectedDatabaseName: scope.database,
+    },
+  });
+}
+
+export async function pomodoroUpdateBinding(target: PomodoroBindTarget | null) {
+  const scope = await captureContentWriteContext();
+  assertContentWriteContext(scope);
+  return trackedInvoke<PomodoroSession | null>("pomodoro_update_binding", {
+    payload: { target, expectedGeneration: scope.generation, expectedDatabaseName: scope.database },
+    timeZone: localTimeZone(),
   });
 }
 
@@ -949,6 +984,12 @@ export function pomodoroSummaryTotal() {
 export function pomodoroSummaryDaily(dayStarts: number[]) {
   return trackedInvoke<PomodoroDailySummary[]>("pomodoro_summary_daily", {
     payload: { dayStarts },
+  });
+}
+
+export function pomodoroSummaryByTarget(target: PomodoroBindTarget) {
+  return trackedInvoke<PomodoroSummary>("pomodoro_summary_by_target", {
+    payload: { target },
   });
 }
 
@@ -1042,6 +1083,32 @@ async function runDatabaseSync(
 
 export function resourceSyncRefresh() {
   return trackedInvoke<ResourceSyncStatusFile | null>("resource_sync_refresh");
+}
+
+export interface ExportShareFilePayload {
+  fileName: string;
+  mimeType: "text/markdown" | "text/plain" | "image/png";
+  title?: string;
+  text?: string;
+  base64Data?: string;
+}
+
+export interface ExportSaveImagePayload {
+  fileName: string;
+  base64Data: string;
+}
+
+export interface ExportSaveImageResult {
+  mode: "saved" | "shared";
+  location?: string;
+}
+
+export function exportShareFile(payload: ExportShareFilePayload) {
+  return trackedInvoke<void>("export_share_file", { payload });
+}
+
+export function exportSaveImage(payload: ExportSaveImagePayload) {
+  return trackedInvoke<ExportSaveImageResult>("export_save_image", { payload });
 }
 
 export function resourceSyncStart(options?: import("../types").ResourceSyncStartOptions) {
@@ -1969,4 +2036,231 @@ export function reminderUpcoming(from: number, to: number, limit: number) {
     payload: { from, to, limit },
     timeZone: localTimeZone(),
   });
+}
+
+// ==================== 公开分享（share.taunote.app） ====================
+
+export type PublicShareKind = "card" | "article" | "project-item";
+
+export interface PublicShareSpaceUsage {
+  quotaBytes: number;
+  usedBytes: number;
+  reservedBytes: number;
+  reclaimingBytes: number;
+  breakdown: { snapshots: number; images: number; customPlugins: number };
+  overQuota: boolean;
+}
+
+export interface PublicShareExistingView {
+  shareId: string;
+  url: string;
+  revision: number;
+  publishedAt: number;
+  publishedByDeviceName: string;
+  moderationState: "allowed" | "disabled" | string;
+  moderationReason?: string | null;
+  exclusiveBytes: number;
+}
+
+export interface PublicSharePairingRecord {
+  pairingId: string;
+  code: string;
+  expiresAt: number;
+}
+
+export interface PublicShareUnsupportedItem {
+  label: string;
+  kind: string;
+  reason: string;
+  size: number | null;
+}
+
+export interface PublicSharePluginUsage {
+  id: string;
+  name: string;
+  version: string;
+  source: "center" | "custom" | string;
+  nodeCount: number;
+  included: boolean;
+  size: number;
+}
+
+export interface PublicSharePreviewSummary {
+  title: string;
+  contentType: "card" | "article" | "doc" | string;
+  snapshotBytes: number;
+  snapshotTooLarge: boolean;
+  hostedImagesCount: number;
+  hostedBytes: number;
+  externalCount: number;
+  externalHosts: string[];
+  unsupported: PublicShareUnsupportedItem[];
+  plugins: PublicSharePluginUsage[];
+  missingTypes: string[];
+  contentSha256: string;
+  modified: boolean;
+}
+
+export interface PublicShareApiError {
+  status: number;
+  code: string;
+  message: string;
+  details?: unknown;
+  network: boolean;
+}
+
+export interface PublicShareEditorContextPayload {
+  builtinTypes?: string[];
+  plugins?: Array<{
+    id: string;
+    version: string;
+    mainHash: string;
+    stylesHash?: string;
+    nodeTypes: string[];
+  }>;
+  declarations?: Record<string, Array<{ path: string; kind: string; preview?: string }>>;
+}
+
+export interface PublicShareContentStatusResponse {
+  share: PublicShareExistingView | null;
+  modified: boolean;
+  stale: boolean;
+}
+
+export interface PublicShareStateResponse {
+  status: "unlinked" | "ready" | "needs-pairing" | "pairing" | "revoked" | "offline" | "error";
+  sourceId: string;
+  spaceId: string | null;
+  usage: PublicShareSpaceUsage | null;
+  existing: PublicShareExistingView | null;
+  pairing: PublicSharePairingRecord | null;
+  pendingOperationId: string | null;
+  preview: PublicSharePreviewSummary;
+  error?: PublicShareApiError | null;
+}
+
+export interface PublicShareReceipt {
+  operationId: string;
+  shareId: string;
+  url: string;
+  revision: number;
+  publishedAt: number;
+  usage: PublicShareSpaceUsage;
+}
+
+export type PublicSharePublishResponse =
+  | { status: "published"; receipt: PublicShareReceipt }
+  | { status: "needs-pairing"; error?: PublicShareApiError }
+  | { status: "quota"; error: PublicShareApiError }
+  | { status: "conflict"; error: PublicShareApiError }
+  | {
+      status: "plugins-unresolved";
+      unresolvedPlugins: Array<{ id: string; version: string; reason: string }>;
+      usage: PublicShareSpaceUsage;
+    }
+  | { status: "disabled"; reason?: string | null; error?: PublicShareApiError }
+  | { status: "banned"; error?: PublicShareApiError }
+  | { status: "revoked"; error?: PublicShareApiError }
+  | { status: "unknown"; operationId: string; error: PublicShareApiError }
+  | { status: "error"; error: PublicShareApiError };
+
+export interface PublicSharePollPairingResponse {
+  pairingId: string;
+  state: "pending" | "approved" | "rejected" | "expired";
+  spaceId?: string | null;
+}
+
+export interface PublicShareOperationStatusResponse {
+  operationId: string;
+  state: "pending" | "committed" | "failed" | "expired" | "cancelled";
+  receipt?: PublicShareReceipt | null;
+  error?: { code: string; message: string } | null;
+}
+
+type ShareEditorContextInput =
+  | PublicShareEditorContextPayload
+  | Promise<PublicShareEditorContextPayload>;
+
+async function invokePublicShare<T>(
+  command: string,
+  payload: {
+    editorContext?: ShareEditorContextInput;
+    [key: string]: unknown;
+  } = {}
+): Promise<T> {
+  const [scope, editorContext] = await Promise.all([
+    captureContentWriteContext(),
+    payload.editorContext,
+  ]);
+  assertContentWriteContext(scope);
+  const result = await trackedInvoke<T>(command, {
+    payload: { ...payload, editorContext, scope },
+  });
+  assertContentWriteContext(scope);
+  return result;
+}
+
+export function publicShareContentStatus(payload: {
+  kind: PublicShareKind;
+  id: number;
+  editorContext?: ShareEditorContextInput;
+}) {
+  return invokePublicShare<PublicShareContentStatusResponse>(
+    "public_share_content_status",
+    payload
+  );
+}
+
+export function publicShareGetState(payload: {
+  kind: PublicShareKind;
+  id: number;
+  refresh?: boolean;
+  editorContext?: ShareEditorContextInput;
+  uploadPlugins?: string[];
+}) {
+  return invokePublicShare<PublicShareStateResponse>("public_share_get_state", payload);
+}
+
+export function publicShareStartPairing(sourceId: string) {
+  return invokePublicShare<PublicSharePairingRecord>("public_share_start_pairing", { sourceId });
+}
+
+export function publicSharePollPairing(pairingId: string, sourceId: string) {
+  return invokePublicShare<PublicSharePollPairingResponse>("public_share_poll_pairing", {
+    pairingId,
+    sourceId,
+  });
+}
+
+export function publicShareCancelPairing(pairingId: string, sourceId: string) {
+  return invokePublicShare<void>("public_share_cancel_pairing", { pairingId, sourceId });
+}
+
+export function publicSharePublish(payload: {
+  kind: PublicShareKind;
+  id: number;
+  editorContext?: ShareEditorContextInput;
+  uploadPlugins?: string[];
+  forceCustom?: string[];
+}) {
+  return invokePublicShare<PublicSharePublishResponse>("public_share_publish", payload);
+}
+
+export function publicShareCheckOperation(operationId: string, sourceId: string) {
+  return invokePublicShare<PublicShareOperationStatusResponse>("public_share_check_operation", {
+    operationId,
+    sourceId,
+  });
+}
+
+export function publicShareCancel(payload: {
+  shareId: string;
+  observedRevision: number;
+  sourceId: string;
+}) {
+  return invokePublicShare<{
+    shareId: string;
+    authorState: string;
+    usage: PublicShareSpaceUsage;
+  }>("public_share_cancel", payload);
 }

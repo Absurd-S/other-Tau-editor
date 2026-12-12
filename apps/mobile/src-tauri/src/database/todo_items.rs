@@ -1068,6 +1068,11 @@ pub(crate) fn batch_update_items_in_tx(
                     params![snap.sort_index, snap.id],
                 )
                 .map_err(|e| e.to_string())?;
+            } else if snap.action == "complete" {
+                tx.execute(
+                    "UPDATE todo_item SET is_completed=?1, completed_at=?2, update_time=MAX(update_time+1,?3) WHERE id=?4",
+                    params![snap.is_completed, snap.completed_at, now_millis(), snap.id],
+                ).map_err(|error| error.to_string())?;
             } else {
                 let patch = match snap.action.as_str() {
                     "reschedule" => {
@@ -1098,9 +1103,32 @@ pub(crate) fn batch_update_items_in_tx(
     }
 
     let mut seen = std::collections::HashSet::new();
-    let selected: std::collections::HashSet<i64> = payload.ids.iter().copied().collect();
+    let completion_ids = if payload.action == "complete" {
+        if payload.ids.len() != 1 {
+            return Err("TODO_COMPLETE_INVALID: 只能完成一个目标及其子任务".into());
+        }
+        let current = get_item_by_id(tx, payload.ids[0])?.ok_or("TODO_NOT_FOUND: 待办不存在")?;
+        if current.is_archived
+            || current.is_completed
+            || Some(current.update_time) != payload.expected_update_time
+        {
+            return Err("TODO_UNDO_CONFLICT: 待办已变化，请刷新".into());
+        }
+        let mut statement = tx.prepare("WITH RECURSIVE descendants(id) AS (
+            SELECT id FROM todo_item WHERE id=?1 UNION SELECT t.id FROM todo_item t JOIN descendants d ON t.parent_id=d.id
+        ) SELECT id FROM todo_item WHERE id IN (SELECT id FROM descendants) AND is_completed=0 AND is_archived=0 ORDER BY id")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([current.id], |row| row.get::<_, i64>(0))
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    } else {
+        payload.ids.clone()
+    };
+    let selected: std::collections::HashSet<i64> = completion_ids.iter().copied().collect();
     let mut unique_ids = Vec::new();
-    for id in payload.ids.iter().copied().filter(|id| seen.insert(*id)) {
+    for id in completion_ids.iter().copied().filter(|id| seen.insert(*id)) {
         if payload.action == "moveGroup" {
             let mut stmt = tx.prepare("WITH RECURSIVE ancestors(id) AS (
               SELECT parent_id FROM todo_item WHERE id=?1 AND parent_id IS NOT NULL
@@ -1198,9 +1226,17 @@ pub(crate) fn batch_update_items_in_tx(
             parent_id: current.parent_id,
             sort_index: current.sort_index,
             reminders: super::super::reminders::stored_todo_reminders(tx, current.id)?,
+            is_completed: current.is_completed,
+            completed_at: current.completed_at,
         });
 
         match payload.action.as_str() {
+            "complete" => {
+                let now = now_millis().max(current.update_time + 1);
+                tx.execute("UPDATE todo_item SET is_completed=1, completed_at=?1, update_time=?1 WHERE id=?2", params![now, id])
+                    .map_err(|error| error.to_string())?;
+                updated_ids.push(id);
+            }
             "reschedule" => {
                 let mut next_due = payload.due_at;
                 if let (Some(target), true, Some(orig_ms)) =
@@ -1327,6 +1363,58 @@ pub(crate) fn batch_update_items_in_tx(
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+
+    #[test]
+    fn completion_undo_preserves_precompleted_children_and_rejects_later_changes() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::database::migrator::ensure_main_schema(&db).unwrap();
+        db.execute_batch("INSERT INTO todo_group(id,title,create_time,update_time) VALUES(1,'工作',1,1);
+            INSERT INTO todo_item(id,group_id,parent_id,title,is_completed,completed_at,create_time,update_time)
+            VALUES(1,1,NULL,'父任务',0,NULL,1,1),(2,1,1,'原已完成',1,2,1,1),(3,1,1,'未完成',0,NULL,1,1);").unwrap();
+        let zone = crate::database::calendar_time::CalendarTimeZone(chrono_tz::UTC);
+        let complete: TodoBatchUpdatePayload = serde_json::from_value(
+            serde_json::json!({"action":"complete","ids":[1],"expectedUpdateTime":1}),
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        let result = batch_update_items_in_tx(&tx, &complete, zone).unwrap();
+        assert_eq!(result.updated_ids, vec![1, 3]);
+        tx.commit().unwrap();
+        let undo: TodoBatchUpdatePayload = serde_json::from_value(
+            serde_json::json!({"action":"restoreSnapshot","snapshot":result.undo_snapshot}),
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        batch_update_items_in_tx(&tx, &undo, zone).unwrap();
+        tx.commit().unwrap();
+        assert!(!get_item_by_id(&db, 1).unwrap().unwrap().is_completed);
+        assert!(get_item_by_id(&db, 2).unwrap().unwrap().is_completed);
+        assert_eq!(
+            get_item_by_id(&db, 2).unwrap().unwrap().completed_at,
+            Some(2)
+        );
+        assert!(!get_item_by_id(&db, 3).unwrap().unwrap().is_completed);
+        let complete: TodoBatchUpdatePayload = serde_json::from_value(serde_json::json!({"action":"complete","ids":[1],"expectedUpdateTime":get_item_by_id(&db,1).unwrap().unwrap().update_time})).unwrap();
+        let tx = db.transaction().unwrap();
+        let result = batch_update_items_in_tx(&tx, &complete, zone).unwrap();
+        tx.commit().unwrap();
+        db.execute(
+            "UPDATE todo_item SET is_archived=1,update_time=update_time+1 WHERE id=3",
+            [],
+        )
+        .unwrap();
+        let undo: TodoBatchUpdatePayload = serde_json::from_value(
+            serde_json::json!({"action":"restoreSnapshot","snapshot":result.undo_snapshot}),
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(batch_update_items_in_tx(&tx, &undo, zone)
+            .err()
+            .unwrap()
+            .starts_with("TODO_UNDO_CONFLICT:"));
+        drop(tx);
+        assert!(get_item_by_id(&db, 1).unwrap().unwrap().is_completed);
+    }
 
     #[test]
     fn undo_move_restores_child_parent_order_and_reminders() {

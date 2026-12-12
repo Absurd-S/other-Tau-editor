@@ -1,9 +1,13 @@
 import { useProjectsI18n } from "../i18n";
 import { useMobilePluginActionItems } from "../../../app/plugins/action-menu";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Ellipsis, FilePlus2, FolderKanban, Trash2 } from "lucide-react";
+import { ChevronRight, Ellipsis, FilePlus2, FolderKanban, Share2, Trash2 } from "lucide-react";
 import { PageHeaderButton } from "../../../components/PageHeader";
 import { ContentDetailPage, type ContentDetailActions } from "../../cards/ContentDetailPage";
+import { ShareExportSheet } from "../../contentExport/ShareExportSheet";
+import { PublicShareLiveBadge } from "../../contentExport/PublicShareSection";
+import { usePublicShareContentStatus } from "../../contentExport/publicShare";
+import { useContentExportI18n } from "../../contentExport/i18n";
 import {
   blockSelectionMenuItem,
   outlineMenuItem,
@@ -44,12 +48,14 @@ type ProjectDocEditorParams = typeof projectDocEditorSchema.type;
 
 function ProjectDocEditorScreen() {
   const { t } = useProjectsI18n();
+  const { t: exportT } = useContentExportI18n();
   const { params } = usePage<ProjectDocEditorParams>();
   const navigator = useNavigator();
   const app = useAppContext();
   const invalidate = useInvalidateProjects();
   const { data: items } = useProjectItemsQuery();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [addChildOpen, setAddChildOpen] = useState(false);
   const [addChildTitle, setAddChildTitle] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -100,6 +106,14 @@ function ProjectDocEditorScreen() {
   // onResume 重拉正文（协作结束后本地内容更新）；绑定刷新由 useContentCollabEntry 内部处理
   const [refreshRev, setRefreshRev] = useState(0);
   usePageLifecycle({ onResume: () => setRefreshRev(value => value + 1) });
+  const publicShareTarget = useMemo(() => {
+    if (!item?.contentId || item.contentId <= 0) return null;
+    if ((refType === "card" || refType === "article") && refId > 0) {
+      return { kind: refType, id: refId } as const;
+    }
+    return { kind: "project-item", id: item.id } as const;
+  }, [item, refId, refType]);
+  const { data: publicShareStatus } = usePublicShareContentStatus(publicShareTarget, refreshRev);
   const collab = useContentCollabEntry(item?.contentId ?? undefined, {
     refreshKey: refreshRev,
     share: { title: item?.title ?? "", sourceType: "project-item", sourceId: params.itemId },
@@ -176,6 +190,15 @@ function ProjectDocEditorScreen() {
           icon: FolderKanban,
           className: "bg-tag-4-soft text-tag-4",
         }}
+        statusBadges={
+          publicShareStatus?.share ? (
+            <PublicShareLiveBadge
+              revision={publicShareStatus.share.revision}
+              modified={publicShareStatus.modified}
+              onClick={() => setExportOpen(true)}
+            />
+          ) : undefined
+        }
         sourceRef={
           item.refType
             ? {
@@ -245,6 +268,23 @@ function ProjectDocEditorScreen() {
             tone: "sky",
             onClick: () => setAddChildOpen(true),
           },
+          ...(item.contentId && item.contentId > 0
+            ? [
+                {
+                  label: exportT("menu.action"),
+                  icon: <Share2 size={18} />,
+                  tone: "sage" as const,
+                  trailing: publicShareStatus?.share ? (
+                    <span className="text-ok text-[12px] font-bold">
+                      {exportT("badge.liveShort", { rev: publicShareStatus.share.revision })}
+                    </span>
+                  ) : (
+                    <ChevronRight strokeWidth={2} />
+                  ),
+                  onClick: () => setExportOpen(true),
+                },
+              ]
+            : []),
           ...collab.menuItems,
           ...pluginActionItems,
           {
@@ -257,6 +297,21 @@ function ProjectDocEditorScreen() {
             },
           },
         ]}
+      />
+
+      <ShareExportSheet
+        open={exportOpen}
+        target={
+          item.contentId && item.contentId > 0
+            ? {
+                contentId: item.contentId,
+                title: item.title,
+                publicShare: publicShareTarget ?? undefined,
+                updatedAt: item.updateTime,
+              }
+            : null
+        }
+        onClose={() => setExportOpen(false)}
       />
 
       {collab.shareSheet}

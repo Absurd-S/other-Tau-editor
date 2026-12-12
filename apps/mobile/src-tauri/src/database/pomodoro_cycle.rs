@@ -157,6 +157,9 @@ mod tests {
             status: "running".to_string(),
             create_time: 0,
             update_time: 0,
+            bound_event_id: None,
+            bound_todo_id: None,
+            bound_title: None,
             cycle_id: None,
             cycle_round: None,
             cycle: Some(PomodoroCycleState {

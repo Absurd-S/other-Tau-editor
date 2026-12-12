@@ -35,6 +35,8 @@ pub struct PomodoroLiveSnapshot {
     pub session_id: i64,
     pub owner: String,
     pub preset_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_title: Option<String>,
     /// running | paused | waiting
     pub status: String,
     /// countdown | countup
@@ -162,6 +164,7 @@ pub(crate) fn build_live_snapshot(
         session_id: session.id,
         owner,
         preset_name: preset_name.to_string(),
+        bound_title: session.bound_title.clone(),
         status,
         mode: mode.to_string(),
         phase,
@@ -480,6 +483,9 @@ mod tests {
             status: "running".to_string(),
             create_time: start,
             update_time: start,
+            bound_event_id: None,
+            bound_todo_id: None,
+            bound_title: None,
             cycle_id: None,
             cycle_round: None,
             cycle: None,

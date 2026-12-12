@@ -5,11 +5,17 @@
 
 import { contextKindLabel, useContextI18n } from "./i18n";
 import { useState, type ReactNode } from "react";
-import { ChevronRight, Waypoints } from "lucide-react";
+import { ChevronDown, ChevronRight, ExternalLink, Waypoints } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { SnapSheet, type SnapSheetState } from "../../components/SnapSheet";
 import { useNavigator } from "../../router";
 import { ENTITY_KIND_META, LINEAGE_KIND_META, USAGE_KIND_META, contextCount } from "./model";
-import { canOpenContextEntity, openContextEntity, openContextNode } from "./open";
+import {
+  canOpenContextEntity,
+  canOpenContextNode,
+  openContextEntity,
+  openContextNode,
+} from "./open";
 import { EntityKindIcon } from "./EntityKindIcon";
 import type {
   ContextBacklink,
@@ -144,6 +150,10 @@ function ContextBacklinkRow({
   );
 }
 
+function isSafeHttpUrl(url: string | undefined): url is string {
+  return Boolean(url && /^https?:\/\//i.test(url));
+}
+
 function ContextNodeRow({
   item,
   onOpen,
@@ -153,19 +163,22 @@ function ContextNodeRow({
 }) {
   const context = useContextI18n();
   const { t } = context;
-  const usage = "nodeId" in item ? null : item;
+  const [expanded, setExpanded] = useState(false);
+  const lineage = "nodeId" in item ? item : null;
+  const usage = lineage ? null : (item as ContextUsage);
   const meta = usage ? USAGE_KIND_META[usage.kind] : kindMetaOf(item.kind);
   const Icon = meta.icon;
-  const missing = "nodeId" in item ? item.missing : false;
+  const missing = lineage ? lineage.missing : false;
   const title = item.title || (missing ? t("deleted") : t("untitled"));
-  return (
-    <button
-      type="button"
-      className="flex w-full items-center gap-3 py-3 text-left"
-      onClick={() => onOpen(item)}
-    >
+  const openable = canOpenContextNode(item);
+  const safeUrl = lineage && isSafeHttpUrl(lineage.url) ? lineage.url : null;
+  const previewText = lineage?.excerpt?.trim() || null;
+  const hasInlinePreview = !openable && !missing && Boolean(previewText || safeUrl);
+
+  const rowBody = (
+    <>
       <Icon size={15} className="text-ink-3 shrink-0" aria-hidden />
-      <span className="text-ink-2 w-[52px] shrink-0 text-[11.5px]">
+      <span className="text-ink-2 w-[52px] shrink-0 truncate text-[11.5px]">
         {contextKindLabel(item.kind, context)}
       </span>
       <span
@@ -175,8 +188,84 @@ function ContextNodeRow({
       >
         {usage?.completed ? <span className="text-ink-3 mr-1.5 line-through">{title}</span> : title}
       </span>
-      <ChevronRight size={14} className="text-ink-3 shrink-0" />
-    </button>
+    </>
+  );
+
+  if (openable) {
+    return (
+      <button
+        type="button"
+        className="flex w-full items-center gap-3 py-3 text-left"
+        onClick={() => onOpen(item)}
+      >
+        {rowBody}
+        <ChevronRight size={14} className="text-ink-3 shrink-0" aria-hidden />
+      </button>
+    );
+  }
+
+  if (hasInlinePreview) {
+    return (
+      <div className="py-1">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-label={`${title} · ${t("preview.toggle")}`}
+          className="flex w-full items-center gap-3 py-2 text-left"
+          onClick={() => setExpanded(prev => !prev)}
+        >
+          {rowBody}
+          <span className="text-ink-3 inline-flex shrink-0 items-center gap-0.5 text-[11px] font-semibold">
+            <span>{t(expanded ? "preview.collapse" : "preview.expand")}</span>
+            <ChevronDown
+              size={13}
+              className={`transition-transform duration-200 ${expanded ? "rotate-180" : ""}`}
+              aria-hidden
+            />
+          </span>
+        </button>
+        {expanded ? (
+          <div className="bg-page mb-2 rounded-xl px-3 py-2.5">
+            {lineage?.meta ? (
+              <p className="text-ink-3 mb-1.5 text-[11.5px]">{lineage.meta}</p>
+            ) : null}
+            {previewText ? (
+              <p className="text-ink-2 text-[12.5px] leading-[1.6] whitespace-pre-wrap">
+                {previewText}
+              </p>
+            ) : null}
+            {safeUrl ? (
+              <button
+                type="button"
+                onClick={() => void openUrl(safeUrl).catch(() => undefined)}
+                className="text-accent-text mt-2 inline-flex items-center gap-1 text-[12px] font-semibold active:opacity-70"
+              >
+                <ExternalLink size={12.5} aria-hidden />
+                <span>{t("preview.openLink")}</span>
+              </button>
+            ) : (
+              <p className="text-ink-3 mt-2 text-[11px]">{t("preview.desktopLocate")}</p>
+            )}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  const readonlyTag = missing
+    ? t("deleted")
+    : item.kind === "excerpt" ||
+        item.kind === "pdf-annotation" ||
+        item.kind === "web-clip" ||
+        item.kind === "chat-session"
+      ? t("readonly.source")
+      : t("readonly.desktop");
+
+  return (
+    <div className="flex w-full items-center gap-3 py-3 text-left">
+      {rowBody}
+      <span className="text-ink-3 shrink-0 text-[11px]">{readonlyTag}</span>
+    </div>
   );
 }
 
@@ -185,10 +274,12 @@ export function ContextSheet({ open, context, onClose }: ContextSheetProps) {
   const [state, setState] = useState<SnapSheetState>("normal");
   const navigator = useNavigator();
   const openEntity = (entity: ContextEntity) => {
+    if (!canOpenContextEntity(entity)) return;
     onClose();
     openContextEntity(navigator, entity);
   };
   const openNode = (item: ContextLineageItem | ContextUsage) => {
+    if (!canOpenContextNode(item)) return;
     onClose();
     openContextNode(navigator, item);
   };

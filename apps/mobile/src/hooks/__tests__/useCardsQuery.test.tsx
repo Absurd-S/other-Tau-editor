@@ -15,10 +15,23 @@ it("切换标签的首帧页码来自当前筛选缓存，首页最近卡片保�
     total: 100,
     query: "",
     searchMode: "none",
-    items: [{ id, contentId: id * 10, updateTime: 1, tags: [], excerpt: "", content: [] }],
+    items: [
+      {
+        id,
+        contentId: id * 10,
+        createTime: 1,
+        updateTime: 1,
+        isTop: false,
+        count: 0,
+        linkCount: 0,
+        tags: [],
+        excerpt: "",
+        content: [],
+      },
+    ],
   });
-  const allKey = ["cards", "one.db", { query: "", tag: "", untagged: false }];
-  const tagKey = ["cards", "one.db", { query: "", tag: "工作", untagged: false }];
+  const allKey = ["cards", "one.db", { query: "", tag: "", untagged: false, sort: "created" }];
+  const tagKey = ["cards", "one.db", { query: "", tag: "工作", untagged: false, sort: "created" }];
   client.setQueryData(allKey, { pages: [page(1, 1), page(2, 2)], pageParams: [1, 2] });
   client.setQueryData(tagKey, { pages: [page(1, 7)], pageParams: [1] });
   const frames: { tag?: string; page: number; libraryIds: number[]; homeIds: number[] }[] = [];

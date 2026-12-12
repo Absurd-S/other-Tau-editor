@@ -3,9 +3,13 @@ import { describeDiaryPeriod } from "../../diary/format";
 import { useMobileCardsI18n, cardsTranslator } from "../i18n";
 import { useMobilePluginActionItems } from "../../../app/plugins/action-menu";
 import { useEffect, useRef, useState } from "react";
-import { Layers, ChevronRight, Copy, Ellipsis, Link2, Trash2 } from "lucide-react";
+import { Layers, ChevronRight, Ellipsis, Link2, Pin, Share2, Trash2 } from "lucide-react";
 import { ContentDetailPage, type ContentDetailActions } from "../ContentDetailPage";
 import { blockSelectionMenuItem, outlineMenuItem } from "../blockSelection/blockSelectionMenuItem";
+import { ShareExportSheet } from "../../contentExport/ShareExportSheet";
+import { PublicShareLiveBadge } from "../../contentExport/PublicShareSection";
+import { usePublicShareContentStatus } from "../../contentExport/publicShare";
+import { useContentExportI18n } from "../../contentExport/i18n";
 import { PageHeaderButton } from "../../../components/PageHeader";
 import { ActionSheet } from "../../../components/ActionSheet";
 import { MobileConfirmDialog } from "../../../components/MobileConfirmDialog";
@@ -59,12 +63,14 @@ function CardEntryScreen(props: {
   locationRequestId?: string;
 }) {
   const { t } = useMobileCardsI18n();
+  const { t: exportT } = useContentExportI18n();
   const navigator = useNavigator();
   const app = useAppContext();
   const [card, setCard] = useState<CardDetailResponse | null>(null);
   const [resolving, setResolving] = useState(true);
   const [menuOpen, setMenuOpen] = useState(false);
   const [linksSheetOpen, setLinksSheetOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteLoading, setDeleteLoading] = useState(false);
   // 关联写回后 bump：脉络胶囊（含「连接」分区）走自己的查询，经 refreshKey 强制重拉同步
@@ -72,6 +78,10 @@ function CardEntryScreen(props: {
   const detailActionsRef = useRef<ContentDetailActions>(null);
   const pluginActionItems = useMobilePluginActionItems(
     card ? { kind: "card", id: String(card.id), createTime: card.createTime } : null
+  );
+  const { data: publicShareStatus } = usePublicShareContentStatus(
+    card ? { kind: "card", id: card.id } : null,
+    props.refreshKey
   );
 
   useEffect(() => {
@@ -129,6 +139,18 @@ function CardEntryScreen(props: {
     );
   }
 
+  const handleToggleTop = async () => {
+    const nextTop = !card.isTop;
+    try {
+      const saved = await tauri.updateCardTop({ id: card.id, isTop: nextTop });
+      setCard(prev => (prev ? { ...prev, isTop: saved.isTop } : prev));
+      void app.refreshCardsSafe({ page: 1 });
+      toast({ type: "success", text: t(saved.isTop ? "pin.success" : "unpin.success") });
+    } catch (error) {
+      app.presentError(error, t("pin.failed"));
+    }
+  };
+
   const handleLinksConfirm = async (next: number[]) => {
     setLinksSheetOpen(false);
     const current = card.links;
@@ -145,6 +167,25 @@ function CardEntryScreen(props: {
     }
   };
 
+  const statusBadges =
+    card.isTop || publicShareStatus?.share ? (
+      <>
+        {card.isTop ? (
+          <span className="bg-accent-soft text-accent-text inline-flex items-center gap-1 rounded-full px-2.5 py-[4px] text-[11.5px] font-bold">
+            <Pin size={11.5} strokeWidth={2.3} aria-hidden />
+            {t("pin.status")}
+          </span>
+        ) : null}
+        {publicShareStatus?.share ? (
+          <PublicShareLiveBadge
+            revision={publicShareStatus.share.revision}
+            modified={publicShareStatus.modified}
+            onClick={() => setExportOpen(true)}
+          />
+        ) : null}
+      </>
+    ) : undefined;
+
   return (
     <>
       <ContentDetailPage
@@ -153,6 +194,7 @@ function CardEntryScreen(props: {
         locationRequestId={props.locationRequestId}
         refreshKey={props.refreshKey + linksRev}
         actionsRef={detailActionsRef}
+        statusBadges={statusBadges}
         contextEntity={{ kind: "card", id: card.id }}
         aiContext={{ entityType: "card", entityId: card.id }}
         collaboration={collab.collaboration}
@@ -177,6 +219,13 @@ function CardEntryScreen(props: {
           blockSelectionMenuItem(() => detailActionsRef.current?.enterBlockSelection()),
           outlineMenuItem(() => detailActionsRef.current?.openOutline()),
           {
+            label: t(card.isTop ? "unpin.action" : "pin.action"),
+            icon: <Pin size={18} />,
+            tone: "butter",
+            trailing: card.isTop ? t("pin.status") : undefined,
+            onClick: () => void handleToggleTop(),
+          },
+          {
             label: t("links.action"),
             icon: <Link2 size={18} />,
             tone: "lilac",
@@ -184,15 +233,17 @@ function CardEntryScreen(props: {
             onClick: () => setLinksSheetOpen(true),
           },
           {
-            label: t("copy.action"),
-            icon: <Copy size={18} />,
+            label: exportT("menu.action"),
+            icon: <Share2 size={18} />,
             tone: "sage",
-            onClick: () => {
-              void window.navigator.clipboard
-                .writeText(richTextPlainText(card.content))
-                .then(() => toast({ type: "success", text: cardsTranslator.t("copy.success") }))
-                .catch(() => toast({ type: "warning", text: cardsTranslator.t("copy.failed") }));
-            },
+            trailing: publicShareStatus?.share ? (
+              <span className="text-ok text-[12px] font-bold">
+                {exportT("badge.liveShort", { rev: publicShareStatus.share.revision })}
+              </span>
+            ) : (
+              <ChevronRight strokeWidth={2} />
+            ),
+            onClick: () => setExportOpen(true),
           },
           {
             label: t("flashcards"),
@@ -224,6 +275,17 @@ function CardEntryScreen(props: {
         selected={card.links}
         onClose={() => setLinksSheetOpen(false)}
         onConfirm={next => void handleLinksConfirm(next)}
+      />
+
+      <ShareExportSheet
+        open={exportOpen}
+        target={{
+          contentId: card.contentId,
+          publicShare: { kind: "card", id: card.id },
+          content: card.content,
+          updatedAt: card.updateTime,
+        }}
+        onClose={() => setExportOpen(false)}
       />
 
       <MobileConfirmDialog

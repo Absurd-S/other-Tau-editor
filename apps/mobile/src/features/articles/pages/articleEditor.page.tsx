@@ -1,9 +1,13 @@
 import { useMobileArticlesI18n } from "../i18n";
 import { useMobilePluginActionItems } from "../../../app/plugins/action-menu";
 import { useEffect, useRef, useState } from "react";
-import { Layers, Ellipsis, Newspaper, Star, Trash2 } from "lucide-react";
+import { ChevronRight, Ellipsis, Layers, Newspaper, Share2, Star, Trash2 } from "lucide-react";
 import { PageHeaderButton } from "../../../components/PageHeader";
 import { ContentDetailPage, type ContentDetailActions } from "../../cards/ContentDetailPage";
+import { ShareExportSheet } from "../../contentExport/ShareExportSheet";
+import { PublicShareLiveBadge } from "../../contentExport/PublicShareSection";
+import { usePublicShareContentStatus } from "../../contentExport/publicShare";
+import { useContentExportI18n } from "../../contentExport/i18n";
 import {
   blockSelectionMenuItem,
   outlineMenuItem,
@@ -43,12 +47,14 @@ type ArticleEditorParams = typeof articleEditorSchema.type;
 
 function ArticleEditorScreen() {
   const { t } = useMobileArticlesI18n();
+  const { t: exportT } = useContentExportI18n();
   const { params } = usePage<ArticleEditorParams>();
   const navigator = useNavigator();
   const app = useAppContext();
   const invalidate = useInvalidateArticles();
   const { data: article, isError, error, refetch } = useArticleQuery(params.articleId);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const detailActionsRef = useRef<ContentDetailActions>(null);
   const pluginActionItems = useMobilePluginActionItems(
@@ -57,6 +63,10 @@ function ArticleEditorScreen() {
   // onResume 重拉正文（协作结束后本地内容更新）；绑定刷新由 useContentCollabEntry 内部处理
   const [refreshRev, setRefreshRev] = useState(0);
   usePageLifecycle({ onResume: () => setRefreshRev(value => value + 1) });
+  const { data: publicShareStatus } = usePublicShareContentStatus(
+    article ? { kind: "article", id: article.id } : null,
+    refreshRev
+  );
   const collab = useContentCollabEntry(article?.contentId ?? undefined, {
     refreshKey: refreshRev,
     share: {
@@ -118,6 +128,15 @@ function ArticleEditorScreen() {
           icon: Newspaper,
           className: "bg-tag-5-soft text-tag-5",
         }}
+        statusBadges={
+          publicShareStatus?.share ? (
+            <PublicShareLiveBadge
+              revision={publicShareStatus.share.revision}
+              modified={publicShareStatus.modified}
+              onClick={() => setExportOpen(true)}
+            />
+          ) : undefined
+        }
         tags={article.tags}
         refreshKey={refreshRev}
         actionsRef={detailActionsRef}
@@ -170,6 +189,19 @@ function ArticleEditorScreen() {
               }),
           },
           {
+            label: exportT("menu.action"),
+            icon: <Share2 size={18} />,
+            tone: "sage",
+            trailing: publicShareStatus?.share ? (
+              <span className="text-ok text-[12px] font-bold">
+                {exportT("badge.liveShort", { rev: publicShareStatus.share.revision })}
+              </span>
+            ) : (
+              <ChevronRight strokeWidth={2} />
+            ),
+            onClick: () => setExportOpen(true),
+          },
+          {
             label: t("flashcards"),
             icon: <Layers size={18} />,
             tone: "lilac",
@@ -194,6 +226,18 @@ function ArticleEditorScreen() {
             },
           },
         ]}
+      />
+
+      <ShareExportSheet
+        open={exportOpen}
+        target={{
+          contentId: article.contentId ?? 0,
+          title: article.title,
+          publicShare: { kind: "article", id: article.id },
+          content: article.content ?? undefined,
+          updatedAt: article.updateTime,
+        }}
+        onClose={() => setExportOpen(false)}
       />
 
       {collab.shareSheet}

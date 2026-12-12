@@ -6,6 +6,7 @@ mod audio_transcode;
 mod chunked_sync;
 mod collaboration;
 mod collaboration_assets;
+mod content_export;
 mod content_history;
 mod data_change_scope;
 mod database;
@@ -33,6 +34,7 @@ mod plugin_socket;
 mod plugin_transport;
 mod plugins;
 mod provider_settings;
+mod public_share;
 mod reading_font;
 mod recording;
 mod remote_resource_cache;
@@ -218,6 +220,7 @@ pub fn run() {
             database::database_generation,
             database::update_content,
             database::update_card_tags,
+            database::update_card_top,
             database::update_card_links,
             database::get_cards_by_ids,
             database::delete_card,
@@ -309,6 +312,7 @@ pub fn run() {
             database::pomodoro_get_active_session,
             database::pomodoro_get_live_snapshot,
             database::pomodoro_start_session,
+            database::pomodoro_update_binding,
             database::pomodoro_pause_session,
             database::pomodoro_resume_session,
             database::pomodoro_stop_session,
@@ -334,6 +338,7 @@ pub fn run() {
             database::pomodoro_summary_today,
             database::pomodoro_summary_total,
             database::pomodoro_summary_daily,
+            database::pomodoro_summary_by_target,
             database::flashcard_list_decks,
             database::flashcard_create_deck,
             database::flashcard_update_deck,
@@ -369,6 +374,8 @@ pub fn run() {
             resource_upload::read_resource_bytes,
             resource_upload::read_image_resource,
             resource_upload::read_resource_thumb,
+            content_export::export_share_file,
+            content_export::export_save_image,
             remote_resource_cache::remote_resource_to_local,
             recording::recording_start,
             recording::recording_pause,
@@ -428,6 +435,14 @@ pub fn run() {
             incoming_share::incoming_share_release,
             widget_bridge::quick_action_take,
             widget_bridge::widget_snapshot_update,
+            public_share::public_share_content_status,
+            public_share::public_share_get_state,
+            public_share::public_share_start_pairing,
+            public_share::public_share_poll_pairing,
+            public_share::public_share_cancel_pairing,
+            public_share::public_share_publish,
+            public_share::public_share_check_operation,
+            public_share::public_share_cancel,
             request_background
         ])
         .setup(|app| {

@@ -60,6 +60,19 @@ pub struct PomodoroPauseSpan {
     pub end: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PomodoroBindTarget {
+    Todo {
+        #[serde(rename = "todoId")]
+        todo_id: i64,
+    },
+    Event {
+        #[serde(rename = "eventId")]
+        event_id: i64,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PomodoroSession {
@@ -75,6 +88,12 @@ pub struct PomodoroSession {
     pub status: String, // running | paused（内存态）completed | stopped（落库态）
     pub create_time: i64,
     pub update_time: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_event_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_todo_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,8 +166,27 @@ pub struct ReorderPomodoroPresetsPayload {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartPomodoroSessionPayload {
+    pub expected_generation: String,
+    pub expected_database_name: String,
     pub preset_id: i64,
     pub expected_ms: Option<i64>,
+    #[serde(default)]
+    pub target: Option<PomodoroBindTarget>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePomodoroBindingPayload {
+    pub expected_generation: String,
+    pub expected_database_name: String,
+    #[serde(default)]
+    pub target: Option<PomodoroBindTarget>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PomodoroSummaryByTargetPayload {
+    pub target: PomodoroBindTarget,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -207,6 +245,7 @@ pub struct PomodoroRangePayload {
 
 pub(crate) struct ActivePomodoro {
     pub(crate) db_name: String,
+    pub(crate) generation: String,
     pub(crate) preset_name: String,
     pub(crate) session: PomodoroSession,
 }

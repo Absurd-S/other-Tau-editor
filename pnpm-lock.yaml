@@ -1111,6 +1111,9 @@ importers:
       '@tauri-apps/plugin-opener':
         specifier: ^2
         version: 2.5.3
+      '@zumer/snapdom':
+        specifier: ^2.0.1
+        version: 2.24.15
       ahooks:
         specifier: ^3.9.6
         version: 3.10.0(react-dom@19.2.0(react@19.2.0))(react@19.2.0)

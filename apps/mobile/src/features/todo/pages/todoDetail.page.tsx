@@ -24,6 +24,7 @@ function TodoDetailScreen() {
       todoId={params.todoId}
       groupId={params.groupId}
       onBack={() => navigator.goBack("ui")}
+      onOpenPomodoroFocus={() => navigator.push("pomodoroFocus")}
       onError={(error, fallback) => {
         app.presentError(error, fallback);
       }}

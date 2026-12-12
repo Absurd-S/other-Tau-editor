@@ -17,11 +17,13 @@ use crate::setting::{get_active_database_name, load_or_init_setting};
 const CONTEXT_LIMIT: usize = 50;
 const SNIPPETS_PER_SOURCE: usize = 3;
 const TITLE_CHARS: usize = 80;
+const EXCERPT_CHARS: usize = 400;
 /** IN 列表每批的正文数（locate 的 UNION 语句同一批参数绑定 5 次，需低于 SQLite 变量上限） */
 const LOCATE_BATCH: usize = 200;
 
 const CHAT_SCOPE_LABEL: &[(&str, &str)] = &[
     ("main-chat", "对话"),
+    ("content-chat", "内容对话"),
     ("pdf-chat", "PDF 对话"),
     ("video-note-chat", "视频笔记对话"),
     ("audio-note-chat", "音频笔记对话"),
@@ -81,6 +83,16 @@ fn clip_title(text: &str) -> String {
         format!("{clipped}…")
     } else {
         flat
+    }
+}
+
+fn clip_excerpt(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() > EXCERPT_CHARS {
+        let clipped: String = trimmed.chars().take(EXCERPT_CHARS).collect();
+        format!("{clipped}…")
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -191,12 +203,24 @@ pub struct ContextLineageItemData {
     pub title: String,
     pub meta: String,
     pub missing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deck_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diary_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsageData {
-    /// "todo" | "notebook"
+    /// "todo" | "calendar-event" | "notebook"
     pub kind: String,
     pub key: String,
     pub title: String,
@@ -898,9 +922,16 @@ fn lineage_edges_of(
     .unwrap_or_default()
 }
 
+#[derive(Default)]
 struct ResolvedNode {
     title: String,
     meta: String,
+    deck_id: Option<i64>,
+    chat_scope: Option<String>,
+    content_id: Option<i64>,
+    diary_date: Option<String>,
+    excerpt: Option<String>,
+    url: Option<String>,
 }
 
 /// 摘录按提供方名称、来源标题与位置展示（与桌面 entity/excerpt/display.ts 同口径），不读提供方私有定位
@@ -943,9 +974,16 @@ fn excerpt_node(conn: &Connection, id: i64) -> Option<ResolvedNode> {
     if is_deleted != 0 {
         meta.push_str(" · 原划线已删除");
     }
+    let safe_url = url
+        .map(|raw| raw.trim().to_string())
+        .filter(|trimmed| !host_of_url(trimmed).is_empty());
+    let excerpt = (!quote.trim().is_empty()).then(|| clip_excerpt(&quote));
     Some(ResolvedNode {
         title: clip_title(&quote),
         meta,
+        excerpt,
+        url: safe_url,
+        ..ResolvedNode::default()
     })
 }
 
@@ -1022,6 +1060,12 @@ fn pdf_annotation_node(conn: &Connection, id: i64) -> Option<ResolvedNode> {
             }
         )
     };
+    let excerpt_body = match (quote.is_empty(), note.is_empty()) {
+        (false, false) => Some(clip_excerpt(&format!("{quote}\n\n{note}"))),
+        (false, true) => Some(clip_excerpt(&quote)),
+        (true, false) => Some(clip_excerpt(&note)),
+        (true, true) => None,
+    };
     Some(ResolvedNode {
         title,
         meta: format!(
@@ -1029,35 +1073,40 @@ fn pdf_annotation_node(conn: &Connection, id: i64) -> Option<ResolvedNode> {
             file_name.unwrap_or_default(),
             if margin { " · 页边" } else { "" }
         ),
+        excerpt: excerpt_body,
+        ..ResolvedNode::default()
     })
 }
 
 /** 谱系端点的展示信息；已删除或不在脉络里展示（web-clip）返回 None */
 fn resolve_lineage_node(conn: &Connection, kind: &str, node_id: &str) -> Option<ResolvedNode> {
+    // chat-session 主键是字符串 UUID，不能先按 i64 解析
+    if kind == "chat-session" {
+        let row = conn
+            .query_row(
+                "SELECT title, scope FROM chat_session WHERE id = ?1",
+                params![node_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .ok()?;
+        let scope_label = CHAT_SCOPE_LABEL
+            .iter()
+            .find(|(key, _)| *key == row.1)
+            .map(|(_, label)| label.to_string())
+            .unwrap_or_else(|| "对话".to_string());
+        return Some(ResolvedNode {
+            title: if row.0.trim().is_empty() {
+                "未命名对话".to_string()
+            } else {
+                row.0
+            },
+            meta: scope_label,
+            chat_scope: Some(row.1),
+            ..ResolvedNode::default()
+        });
+    }
     let numeric: i64 = node_id.parse().ok()?;
     match kind {
-        "chat-session" => {
-            let row = conn
-                .query_row(
-                    "SELECT title, scope FROM chat_session WHERE id = ?1",
-                    params![node_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .ok()?;
-            let scope_label = CHAT_SCOPE_LABEL
-                .iter()
-                .find(|(key, _)| *key == row.1)
-                .map(|(_, label)| label.to_string())
-                .unwrap_or_else(|| "对话".to_string());
-            Some(ResolvedNode {
-                title: if row.0.trim().is_empty() {
-                    "未命名对话".to_string()
-                } else {
-                    row.0
-                },
-                meta: scope_label,
-            })
-        }
         "vl-note" => {
             let row = conn
                 .query_row(
@@ -1074,6 +1123,7 @@ fn resolve_lineage_node(conn: &Connection, kind: &str, node_id: &str) -> Option<
                     row.0
                 },
                 meta: format!("Notebook · {}", row.1),
+                ..ResolvedNode::default()
             })
         }
         "video-note-item" => {
@@ -1097,6 +1147,7 @@ fn resolve_lineage_node(conn: &Connection, kind: &str, node_id: &str) -> Option<
                     Some(video) => format!("视频笔记 · {video}"),
                     None => "视频笔记".to_string(),
                 },
+                ..ResolvedNode::default()
             })
         }
         "audio-note-item" => {
@@ -1120,15 +1171,22 @@ fn resolve_lineage_node(conn: &Connection, kind: &str, node_id: &str) -> Option<
                     Some(audio) => format!("音频笔记 · {audio}"),
                     None => "音频笔记".to_string(),
                 },
+                ..ResolvedNode::default()
             })
         }
         "flashcard" => {
             let row = conn
                 .query_row(
-                    "SELECT f.prompt, d.name FROM flashcards f
+                    "SELECT f.prompt, d.name, f.deck_id FROM flashcards f
                      JOIN flashcard_decks d ON d.id = f.deck_id WHERE f.id = ?1",
                     params![numeric],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
                 )
                 .ok()?;
             let mut prompt_text = String::new();
@@ -1144,6 +1202,8 @@ fn resolve_lineage_node(conn: &Connection, kind: &str, node_id: &str) -> Option<
             Some(ResolvedNode {
                 title,
                 meta: format!("闪卡 · {}", row.1),
+                deck_id: Some(row.2),
+                ..ResolvedNode::default()
             })
         }
         "vl-project" => {
@@ -1161,6 +1221,7 @@ fn resolve_lineage_node(conn: &Connection, kind: &str, node_id: &str) -> Option<
                     title
                 },
                 meta: "Notebook".to_string(),
+                ..ResolvedNode::default()
             })
         }
         "web-clip" => None,
@@ -1175,6 +1236,9 @@ fn resolve_lineage_node(conn: &Connection, kind: &str, node_id: &str) -> Option<
                     entity.meta
                 },
                 title: entity.title,
+                content_id: entity.content_id,
+                diary_date: entity.diary.map(|d| d.date),
+                ..ResolvedNode::default()
             })
         }
     }
@@ -1195,6 +1259,12 @@ fn to_lineage_item(edge: LineageEdgeRow, resolved: Option<ResolvedNode>) -> Cont
             .unwrap_or_default(),
         meta: fallback_meta,
         missing: resolved.is_none(),
+        deck_id: resolved.as_ref().and_then(|node| node.deck_id),
+        chat_scope: resolved.as_ref().and_then(|node| node.chat_scope.clone()),
+        content_id: resolved.as_ref().and_then(|node| node.content_id),
+        diary_date: resolved.as_ref().and_then(|node| node.diary_date.clone()),
+        excerpt: resolved.as_ref().and_then(|node| node.excerpt.clone()),
+        url: resolved.as_ref().and_then(|node| node.url.clone()),
     }
 }
 
@@ -1375,6 +1445,33 @@ fn usages_of(conn: &Connection, content_ids: &[i64]) -> Vec<ContextUsageData> {
                         title
                     },
                     completed: Some(is_completed != 0),
+                });
+            }
+        }
+
+        let sql = format!(
+            "SELECT DISTINCT e.id, e.title FROM calendar_event_note_link l
+             JOIN calendar_event e ON e.id = l.event_id
+             JOIN calendar c ON c.id = e.calendar_id
+             WHERE l.content_id IN ({marks}) AND c.archived = 0
+             ORDER BY e.start_date DESC, e.update_time DESC LIMIT {CONTEXT_LIMIT}"
+        );
+        if let Ok(rows) = conn.prepare(&sql).and_then(|mut stmt| {
+            stmt.query_map(params_from_iter(content_ids.iter().copied()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
+        }) {
+            for (id, title) in rows {
+                usages.push(ContextUsageData {
+                    kind: "calendar-event".to_string(),
+                    key: format!("calendar-event:{id}"),
+                    title: if title.trim().is_empty() {
+                        "未命名日程".to_string()
+                    } else {
+                        title
+                    },
+                    completed: None,
                 });
             }
         }
@@ -1833,6 +1930,75 @@ mod tests {
         assert_eq!(derived[0].kind, "flashcard");
         assert_eq!(derived[0].title, "闪卡提示");
         assert_eq!(derived[0].meta, "闪卡 · 默认卡组");
+        assert_eq!(derived[0].deck_id, Some(2));
+    }
+
+    #[test]
+    fn sources_resolve_uuid_chat_session_and_excerpt_preview() {
+        let conn = main_db();
+        insert_content(&conn, 10, 1, "[]");
+        insert_card(&conn, 1, 10);
+        conn.execute(
+            "INSERT INTO chat_session (id, scope, session_file, title, create_time, update_time)
+             VALUES ('sess-uuid-01', 'main-chat', 'sess-uuid-01.jsonl', '架构梳理对话', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO excerpt (id, source_type, source_key, source_title, external_id, quote, location, url, is_deleted, create_time, update_time)
+             VALUES (9, 'web', 'https://example.com/post', '深度阅读', 'ext-1', '这是原句摘录内容', '第 2 节', 'https://example.com/post', 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entity_lineage (src_kind, src_id, dst_kind, dst_id, relation, create_time)
+             VALUES ('chat-session', 'sess-uuid-01', 'card', '1', 'derived', 200),
+                    ('excerpt', '9', 'card', '1', 'derived', 100)",
+            [],
+        )
+        .unwrap();
+        let identities = vec![EntityRefLite {
+            kind: "card".to_string(),
+            id: 1,
+        }];
+        let sources = sources_of(&conn, &identities);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].kind, "chat-session");
+        assert!(!sources[0].missing);
+        assert_eq!(sources[0].node_id, "sess-uuid-01");
+        assert_eq!(sources[0].title, "架构梳理对话");
+        assert_eq!(sources[0].chat_scope.as_deref(), Some("main-chat"));
+
+        assert_eq!(sources[1].kind, "excerpt");
+        assert!(!sources[1].missing);
+        assert_eq!(sources[1].excerpt.as_deref(), Some("这是原句摘录内容"));
+        assert_eq!(sources[1].url.as_deref(), Some("https://example.com/post"));
+    }
+
+    #[test]
+    fn usages_include_active_calendar_events_only() {
+        let conn = main_db();
+        insert_content(&conn, 10, 1, "[]");
+        conn.execute(
+            "INSERT INTO calendar (id, create_time, update_time, title, color, archived) VALUES (1, 1, 1, '工作', '#000', 0), (2, 1, 1, '归档', '#000', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO calendar_event (id, create_time, update_time, calendar_id, title, start_date) VALUES (11, 1, 1, 1, '需求评审', 1000), (12, 1, 1, 2, '已归档日程', 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO calendar_event_note_link (event_id, content_id, create_time, update_time) VALUES (11, 10, 1, 1), (12, 10, 1, 1)",
+            [],
+        )
+        .unwrap();
+        let usages = usages_of(&conn, &[10]);
+        assert_eq!(usages.len(), 1);
+        assert_eq!(usages[0].kind, "calendar-event");
+        assert_eq!(usages[0].key, "calendar-event:11");
+        assert_eq!(usages[0].title, "需求评审");
     }
 
     #[test]

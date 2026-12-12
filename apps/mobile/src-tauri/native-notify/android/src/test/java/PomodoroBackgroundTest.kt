@@ -242,6 +242,30 @@ class PomodoroBackgroundTest {
     assertTrue(countup.usesChronometer(now + 900_000L))
   }
 
+  @Test
+  fun `绑定目标标题在实时通知副标题与序列化中优先展示且未绑定时回退预设名`() {
+    val ui = PomodoroLiveUi()
+    val bound = PomodoroLiveSnapshot.fromJson(JSONObject()
+      .put("sessionId", 21L)
+      .put("owner", "pomodoro:21")
+      .put("presetName", "经典番茄")
+      .put("boundTitle", "补齐移动端公开分享")
+      .put("status", "running")
+      .put("mode", "countdown")
+      .put("phase", "focus")
+      .put("remainMs", 600_000L))
+    assertEquals("补齐移动端公开分享", bound.boundTitle)
+    assertEquals("补齐移动端公开分享", PomodoroLiveSnapshot.fromJson(bound.toJson()).boundTitle)
+    assertEquals(bound.boundTitle, bound.displayTitle)
+    for (snapshot in listOf(bound, bound.copy(status = "paused"), bound.copy(round = 1, rounds = 4), bound.copy(phase = "break"))) {
+      assertFalse(ui.subtitle(snapshot).contains(bound.displayTitle))
+    }
+
+    val unbound = bound.copy(boundTitle = null)
+    assertEquals(unbound.presetName, unbound.displayTitle)
+    assertEquals(ui.subtitle(bound), ui.subtitle(unbound))
+  }
+
   private fun syncService(service: PomodoroLiveService) {
     val snapshot = JSONObject()
       .put("sessionId", 17L)

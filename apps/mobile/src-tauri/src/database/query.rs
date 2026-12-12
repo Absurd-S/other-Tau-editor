@@ -13,9 +13,72 @@ use super::search;
 pub struct RawCardRow {
     pub id: i64,
     pub content_id: i64,
+    pub create_time: i64,
     pub update_time: i64,
+    pub is_top: bool,
+    pub count: i64,
+    pub link_count: i64,
     pub tags_raw: Option<String>,
     pub content_raw: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardSortOrder {
+    Created,
+    Updated,
+    Words,
+    Links,
+}
+
+impl CardSortOrder {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("updated") => Self::Updated,
+            Some("words") => Self::Words,
+            Some("links") => Self::Links,
+            _ => Self::Created,
+        }
+    }
+
+    pub fn order_by_sql(self) -> &'static str {
+        match self {
+            Self::Created => "c.is_top DESC, c.create_time DESC, c.id DESC",
+            Self::Updated => "c.is_top DESC, c.update_time DESC, c.id DESC",
+            Self::Words => {
+                "c.is_top DESC, COALESCE(ct.count, 0) DESC, c.create_time DESC, c.id DESC"
+            }
+            Self::Links => "c.is_top DESC, link_count DESC, c.create_time DESC, c.id DESC",
+        }
+    }
+}
+
+pub(super) const CARD_LINK_COUNT_EXPR: &str = "(SELECT COUNT(DISTINCT CASE WHEN cl.content_id = c.content_id THEN cl.target_content_id ELSE cl.content_id END) FROM content_links cl WHERE cl.content_id = c.content_id OR cl.target_content_id = c.content_id)";
+
+pub(super) fn read_raw_card_row(
+    row: &rusqlite::Row<'_>,
+    err_prefix: &str,
+) -> Result<RawCardRow, String> {
+    Ok(RawCardRow {
+        id: row
+            .get(0)
+            .map_err(|e| format!("{err_prefix}: row id parse failed: {e}"))?,
+        content_id: row
+            .get(1)
+            .map_err(|e| format!("{err_prefix}: row content_id parse failed: {e}"))?,
+        create_time: row.get::<_, Option<i64>>(2).unwrap_or(None).unwrap_or(0),
+        update_time: row
+            .get(3)
+            .map_err(|e| format!("{err_prefix}: row update_time parse failed: {e}"))?,
+        is_top: row.get::<_, Option<i64>>(4).unwrap_or(None).unwrap_or(0) != 0,
+        count: row.get::<_, Option<i64>>(5).unwrap_or(None).unwrap_or(0),
+        link_count: row.get::<_, Option<i64>>(6).unwrap_or(None).unwrap_or(0),
+        tags_raw: row
+            .get(7)
+            .map_err(|e| format!("{err_prefix}: row tags parse failed: {e}"))?,
+        content_raw: row
+            .get(8)
+            .map_err(|e| format!("{err_prefix}: row content parse failed: {e}"))?,
+    })
 }
 
 fn parse_string_array(raw_json: Option<String>) -> Vec<String> {
@@ -165,6 +228,7 @@ fn query_cards_plain(
     limit: i64,
     offset: i64,
     tag_filter: &TagFilter,
+    sort: CardSortOrder,
 ) -> Result<(u64, Vec<RawCardRow>), String> {
     let count_clause = tag_filter.sql_clause("c.tags", 1);
     let count_sql = format!("SELECT COUNT(1) FROM cards c WHERE {count_clause}");
@@ -175,13 +239,23 @@ fn query_cards_plain(
     .map_err(|e| format!("DB_OPEN_FAILED: count query failed: {e}"))?;
 
     let list_clause = tag_filter.sql_clause("c.tags", 3);
+    let order_by = sort.order_by_sql();
     let list_sql = format!(
         "
-        SELECT c.id, c.content_id, c.update_time, c.tags, ct.content
+        SELECT
+          c.id,
+          c.content_id,
+          c.create_time,
+          c.update_time,
+          COALESCE(c.is_top, 0),
+          COALESCE(ct.count, 0),
+          {CARD_LINK_COUNT_EXPR} AS link_count,
+          c.tags,
+          ct.content
         FROM cards c
         LEFT JOIN content_snapshots ct ON c.content_id = ct.id
         WHERE {list_clause}
-        ORDER BY c.is_top DESC, c.create_time DESC
+        ORDER BY {order_by}
         LIMIT ?1 OFFSET ?2
         "
     );
@@ -199,23 +273,7 @@ fn query_cards_plain(
         .next()
         .map_err(|e| format!("DB_OPEN_FAILED: row read failed: {e}"))?
     {
-        items.push(RawCardRow {
-            id: row
-                .get(0)
-                .map_err(|e| format!("DB_OPEN_FAILED: row id parse failed: {e}"))?,
-            content_id: row
-                .get(1)
-                .map_err(|e| format!("DB_OPEN_FAILED: row content_id parse failed: {e}"))?,
-            update_time: row
-                .get(2)
-                .map_err(|e| format!("DB_OPEN_FAILED: row update_time parse failed: {e}"))?,
-            tags_raw: row
-                .get(3)
-                .map_err(|e| format!("DB_OPEN_FAILED: row tags parse failed: {e}"))?,
-            content_raw: row
-                .get(4)
-                .map_err(|e| format!("DB_OPEN_FAILED: row content parse failed: {e}"))?,
-        });
+        items.push(read_raw_card_row(row, "DB_OPEN_FAILED")?);
     }
 
     Ok((total, items))
@@ -226,7 +284,11 @@ fn to_card_items(rows: Vec<RawCardRow>) -> Vec<CardListItem> {
         .map(|row| CardListItem {
             id: row.id,
             content_id: row.content_id,
+            create_time: row.create_time,
             update_time: row.update_time,
+            is_top: row.is_top,
+            count: row.count,
+            link_count: row.link_count,
             tags: parse_tags(row.tags_raw),
             excerpt: extract_excerpt(row.content_raw.clone()),
             content: parse_content(row.content_raw),
@@ -241,7 +303,16 @@ pub fn query_cards_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<CardList
     }
     let placeholders = vec!["?"; ids.len()].join(", ");
     let sql = format!(
-        "SELECT c.id, c.content_id, c.update_time, c.tags, ct.content
+        "SELECT
+          c.id,
+          c.content_id,
+          c.create_time,
+          c.update_time,
+          COALESCE(c.is_top, 0),
+          COALESCE(ct.count, 0),
+          {CARD_LINK_COUNT_EXPR} AS link_count,
+          c.tags,
+          ct.content
         FROM cards c
         LEFT JOIN content_snapshots ct ON c.content_id = ct.id
         WHERE c.id IN ({placeholders})
@@ -260,23 +331,7 @@ pub fn query_cards_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<CardList
         .next()
         .map_err(|e| format!("DB_OPEN_FAILED: cards by ids row read failed: {e}"))?
     {
-        items.push(RawCardRow {
-            id: row
-                .get(0)
-                .map_err(|e| format!("DB_OPEN_FAILED: cards by ids id parse failed: {e}"))?,
-            content_id: row.get(1).map_err(|e| {
-                format!("DB_OPEN_FAILED: cards by ids content_id parse failed: {e}")
-            })?,
-            update_time: row.get(2).map_err(|e| {
-                format!("DB_OPEN_FAILED: cards by ids update_time parse failed: {e}")
-            })?,
-            tags_raw: row
-                .get(3)
-                .map_err(|e| format!("DB_OPEN_FAILED: cards by ids tags parse failed: {e}"))?,
-            content_raw: row
-                .get(4)
-                .map_err(|e| format!("DB_OPEN_FAILED: cards by ids content parse failed: {e}"))?,
-        });
+        items.push(read_raw_card_row(row, "DB_OPEN_FAILED")?);
     }
 
     Ok(to_card_items(items))
@@ -291,6 +346,7 @@ pub fn query_card_detail(conn: &Connection, card_id: i64) -> Result<CardDetailRe
               c.content_id,
               c.create_time,
               c.update_time,
+              COALESCE(c.is_top, 0),
               c.tags,
               ct.content,
               ct.count
@@ -325,19 +381,21 @@ pub fn query_card_detail(conn: &Connection, card_id: i64) -> Result<CardDetailRe
     let update_time: i64 = row
         .get(3)
         .map_err(|e| format!("DB_OPEN_FAILED: card detail update_time parse failed: {e}"))?;
+    let is_top: bool = row.get::<_, Option<i64>>(4).unwrap_or(None).unwrap_or(0) != 0;
     let tags_raw: Option<String> = row
-        .get(4)
+        .get(5)
         .map_err(|e| format!("DB_OPEN_FAILED: card detail tags parse failed: {e}"))?;
     let content_raw: Option<String> = row
-        .get(5)
+        .get(6)
         .map_err(|e| format!("DB_OPEN_FAILED: card detail content parse failed: {e}"))?;
-    let count: i64 = row.get(6).unwrap_or(0);
+    let count: i64 = row.get(7).unwrap_or(0);
 
     Ok(CardDetailResponse {
         id,
         content_id,
         create_time,
         update_time,
+        is_top,
         tags: parse_tags(tags_raw),
         links: linked_card_ids(conn, content_id),
         content: parse_content(content_raw),
@@ -361,6 +419,7 @@ pub fn query_content_detail(
               c.id,
               c.create_time,
               c.update_time,
+              COALESCE(c.is_top, 0),
               c.tags
             FROM content_snapshots ct
             LEFT JOIN cards c ON c.content_id = ct.id
@@ -402,13 +461,15 @@ pub fn query_content_detail(
     let card = if let Some(card_id) = card_id {
         let card_create_time: i64 = row.get(6).unwrap_or(0);
         let card_update_time: i64 = row.get(7).unwrap_or(0);
+        let card_is_top: bool = row.get::<_, Option<i64>>(8).unwrap_or(None).unwrap_or(0) != 0;
         let card_tags_raw: Option<String> = row
-            .get(8)
+            .get(9)
             .map_err(|e| format!("DB_OPEN_FAILED: content detail card tags parse failed: {e}"))?;
         Some(ContentCardMeta {
             id: card_id,
             create_time: card_create_time,
             update_time: card_update_time,
+            is_top: card_is_top,
             tags: parse_tags(card_tags_raw),
             links: linked_card_ids(conn, id),
         })
@@ -464,6 +525,7 @@ pub fn query_cards_overview(
     query: Option<&str>,
     tag: Option<&str>,
     untagged: Option<bool>,
+    sort: Option<&str>,
 ) -> Result<CardsOverviewResponse, String> {
     let page = if page == 0 { 1 } else { page };
     let page_size = page_size.clamp(1, 100);
@@ -472,12 +534,14 @@ pub fn query_cards_overview(
 
     let query = normalize_query(query);
     let tag_filter = TagFilter::from_options(tag, untagged);
+    let sort_order = CardSortOrder::parse(sort);
 
     let (search_mode, total, rows) = if query.is_empty() {
-        let (total, rows) = query_cards_plain(conn, limit, offset, &tag_filter)?;
+        let (total, rows) = query_cards_plain(conn, limit, offset, &tag_filter, sort_order)?;
         ("none".to_string(), total, rows)
     } else {
-        let result = search::query_cards_by_search(conn, &query, limit, offset, &tag_filter)?;
+        let result =
+            search::query_cards_by_search(conn, &query, limit, offset, &tag_filter, sort_order)?;
         (result.mode.to_string(), result.total, result.rows)
     };
 
@@ -500,8 +564,9 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "
-            CREATE TABLE contents (id INTEGER PRIMARY KEY, content TEXT, update_time INTEGER);
+            CREATE TABLE contents (id INTEGER PRIMARY KEY, content TEXT, update_time INTEGER, count INTEGER DEFAULT 0);
             CREATE VIEW content_snapshots AS SELECT * FROM contents;
+            CREATE TABLE content_links (content_id INTEGER, target_content_id INTEGER, create_time INTEGER DEFAULT 0);
             CREATE TABLE cards (
                 id INTEGER PRIMARY KEY,
                 content_id INTEGER,
@@ -511,17 +576,22 @@ mod tests {
                 is_top INTEGER DEFAULT 0
             );
             INSERT INTO contents VALUES
-              (1, '[{\"text\":\"架构设计\"}]', 10),
-              (2, '[{\"text\":\"同步协议\"}]', 20),
-              (3, '[{\"text\":\"工作台设置\"}]', 30),
-              (4, '[{\"text\":\"特殊标签卡片\"}]', 40),
-              (5, '[{\"text\":\"无标签笔记\"}]', 50);
-            INSERT INTO cards(id, content_id, create_time, update_time, tags) VALUES
-              (1, 1, 10, 10, '[\"工作\",\"工作/架构\"]'),
-              (2, 2, 20, 20, '[\"工作/架构/同步\",\"读书\"]'),
-              (3, 3, 30, 30, '[\"工作台\"]'),
-              (4, 4, 40, 40, '[\"100%_测试/子项\"]'),
-              (5, 5, 50, 50, '[]');
+              (1, '[{\"text\":\"架构设计\"}]', 100, 400),
+              (2, '[{\"text\":\"同步协议\"}]', 50, 900),
+              (3, '[{\"text\":\"工作台设置\"}]', 300, 200),
+              (4, '[{\"text\":\"特殊标签卡片\"}]', 40, 100),
+              (5, '[{\"text\":\"无标签笔记\"}]', 50, 50);
+            INSERT INTO cards(id, content_id, create_time, update_time, tags, is_top) VALUES
+              (1, 1, 10, 100, '[\"工作\",\"工作/架构\"]', 0),
+              (2, 2, 20, 50, '[\"工作/架构/同步\",\"读书\"]', 0),
+              (3, 3, 30, 300, '[\"工作台\"]', 0),
+              (4, 4, 40, 40, '[\"100%_测试/子项\"]', 0),
+              (5, 5, 50, 50, '[]', 0);
+            INSERT INTO content_links VALUES
+              (1, 2, 1),
+              (1, 3, 2),
+              (1, 4, 3),
+              (2, 3, 4);
             ",
         )
         .unwrap();
@@ -548,26 +618,53 @@ mod tests {
         assert_eq!(count_of("100%_测试"), Some(1));
 
         // 筛选父标签「工作」命中卡片 1 和 2，不能误命中前缀相同的「工作台」
-        let work = query_cards_overview(&conn, 1, 20, None, Some("工作"), None).unwrap();
+        let work = query_cards_overview(&conn, 1, 20, None, Some("工作"), None, None).unwrap();
         assert_eq!(work.total, 2);
         let work_ids: Vec<i64> = work.items.iter().map(|item| item.id).collect();
         assert_eq!(work_ids, vec![2, 1]);
 
         // 含 SQL LIKE 通配符的标签不误匹配其他标签
-        let special = query_cards_overview(&conn, 1, 20, None, Some("100%_测试"), None).unwrap();
+        let special =
+            query_cards_overview(&conn, 1, 20, None, Some("100%_测试"), None, None).unwrap();
         assert_eq!(special.total, 1);
         assert_eq!(special.items[0].id, 4);
 
         // 搜索与标签筛选叠加
         let combined =
-            query_cards_overview(&conn, 1, 20, Some("同步"), Some("工作"), None).unwrap();
+            query_cards_overview(&conn, 1, 20, Some("同步"), Some("工作"), None, None).unwrap();
         assert_eq!(combined.total, 1);
         assert_eq!(combined.items[0].id, 2);
 
         // 无标签筛选
-        let untagged = query_cards_overview(&conn, 1, 20, None, None, Some(true)).unwrap();
+        let untagged = query_cards_overview(&conn, 1, 20, None, None, Some(true), None).unwrap();
         assert_eq!(untagged.total, 1);
         assert_eq!(untagged.items[0].id, 5);
+    }
+
+    #[test]
+    fn card_sort_orders_always_keep_pinned_first() {
+        let conn = setup_cards_db();
+        conn.execute("UPDATE cards SET is_top = 1 WHERE id = 4", [])
+            .unwrap();
+
+        let ids_for = |sort: &str| -> Vec<i64> {
+            query_cards_overview(&conn, 1, 20, None, None, None, Some(sort))
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|item| item.id)
+                .collect()
+        };
+
+        assert_eq!(ids_for("created"), vec![4, 5, 3, 2, 1]);
+        assert_eq!(ids_for("updated"), vec![4, 3, 1, 5, 2]);
+        assert_eq!(ids_for("words"), vec![4, 2, 1, 3, 5]);
+        assert_eq!(ids_for("links"), vec![4, 1, 3, 2, 5]);
+
+        let list = query_cards_overview(&conn, 1, 20, None, None, None, Some("links")).unwrap();
+        assert!(list.items[0].is_top);
+        assert_eq!(list.items[1].id, 1);
+        assert_eq!(list.items[1].link_count, 3);
     }
 
     #[test]

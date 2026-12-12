@@ -349,7 +349,7 @@ AppShell 按资料库作用域装配插件，页面和设置复用 router 的身
 - **前台**：Android 通知插件直接观察宿主 Activity 的生命周期，熄屏时按后台处理，不依赖 Tauri 转发插件回调。应用在前台时原生不弹系统横幅，改发 `delivered`，由 `ReminderHost` 显示顶部横幅（应用图标 + 按钮同上 + 查看）；已在番茄页时不叠番茄横幅（页面自己展示完成态）。设置里可关掉横幅，改为前台也弹系统通知。
 - **即时通知**：插件另有 `post` 命令，立即发一条不排期的通知、不进排期表（当前用于[反馈回复](#日志与反馈)），应用在前台时照常弹系统横幅。点击同样进入原生动作队列，`ReminderHost` 取到 owner 为 `feedback` 的动作时打开对应对话。
 - **番茄**：会话在 Rust 内存里，应用进程被系统回收时会话丢失，已排期的通知仍会响。倒计时会话收尾时专注时长封顶为预设时长，结束时刻记为到点那一刻。循环预设（轮数 ≥ 2）的阶段同样在 Rust 内存里（`pomodoro_cycle.rs`，口径与 `packages/shared/pomodoro-cycle.ts` 一致）：每次命令调用先按真实时间结算已到点的阶段，到点的专注按到点时刻落库（带 `cycle_id / cycle_round`），自动接续的下一阶段从上一阶段到点那一刻起算；「等我确认」时停在到点处。排期给每个阶段到点各排一条通知（等确认时只排当前阶段）。iOS 在 WebView 挂起后由系统通知提醒，回到前台才结算。阶段提示音是本机设置（localStorage），前台时用共享的 Web Audio 合成音尽力播放，后台由通知声音提示。
-- **Android 番茄实时横幅**：`features/reminders/pomodoroLive.ts` 在启动、番茄写命令、切库与恢复前台时读取 Rust 的 `pomodoro_get_live_snapshot`，经 `sync_pomodoro_live` 推送给 `PomodoroLiveService`；无会话或通知权限关闭时收起。前台服务在通知栏与锁屏显示系统计时器，提供暂停、继续、结束、跳过休息和等待阶段的开始操作；点击本体进入专注页。Android 16 获授实时更新权限时请求 Promoted Live Updates，否则使用自定义通知。后台按钮与到点结算通过 `PomodoroLiveBridge` 的 JNI 直接调用 `pomodoro_live.rs`，沿用 Rust 活动会话与 SQLite，不依赖 WebView；原生按返回的活动快照刷新横幅、只重排番茄闹钟，并通知前端失效查询。前台服务另设到期兜底，与闹钟接收器原子取走排期，避免重复提醒。服务不在进程退出后自动恢复。
+- **Android 番茄实时横幅**：`features/reminders/pomodoroLive.ts` 在启动、番茄写命令、切库与恢复前台时读取 Rust 的 `pomodoro_get_live_snapshot`（含 `boundTitle`），经 `sync_pomodoro_live` 推送给 `PomodoroLiveService`；无会话或通知权限关闭时收起。前台服务在通知栏与锁屏显示系统计时器，副标题优先展示绑定的待办或日程标题、未绑定时回退预设名，提供暂停、继续、结束、跳过休息和等待阶段的开始操作；点击本体进入专注页。Android 16 获授实时更新权限时请求 Promoted Live Updates，否则使用自定义通知。后台按钮与到点结算通过 `PomodoroLiveBridge` 的 JNI 直接调用 `pomodoro_live.rs`，沿用 Rust 活动会话与 SQLite，不依赖 WebView；原生按返回的活动快照刷新横幅、只重排番茄闹钟，并通知前端失效查询。前台服务另设到期兜底，与闹钟接收器原子取走排期，避免重复提醒。服务不在进程退出后自动恢复。
 - **偏好**：`setting.json` 的 `reminders`（本机，`features/reminders/settings.ts`）——新建截止任务 / 日程 / 全天日程的默认提醒（todo 在任务刚成为有截止时间的截止任务且没有提醒时由 `useTodoStore` 套用，日程在新建表单初始化与切换全天时套用；AI 工具新建的任务不套用）、稍后间隔（5–60 分钟，随排期写给原生，原生按钮在应用未运行时也用它）、前台横幅开关。
 - **权限**：首次在 `ReminderSheet` 勾选提醒时先说明再请求系统权限；被拒后面板顶部提示去设置。设置 › 提醒与通知显示授权状态、Android 准点授权、已排期数量与上述偏好。
 
@@ -384,6 +384,14 @@ Android 的三个 Provider、静态快捷菜单与两个快捷磁贴随 APK 打�
 
 iOS 长按菜单与 URL scheme 随主应用启用。`native-widget/ios` 的静态 Swift 桥接由 Cargo 构建链接，App Group 快照成功写入后请求 WidgetKit 重载 Timeline；系统控制实际刷新时机。尚未配置 App Group 时只写主应用缓存。WidgetKit 扩展源码位于 `ios-widgets-extension/`，Target 随 iOS 构建自动接入，正式归档与导出的 IPA 均校验内嵌扩展及其 App Group。iOS 16 小号极速收集使用整卡语音入口，iOS 17 起提供语音、文字和待办三个入口。Timeline 安排次日过期状态，主应用与扩展都不依赖 AI 模块。接入与验证见 [小组件开发与验证](/docs/guides/dev-mobile-widgets.md)。
 
+## 内容导出、公开分享与系统分享
+
+卡片、文章与项目文档的 `⋯` 菜单收口「分享与导出」面板（`features/contentExport/ShareExportSheet.tsx`），上方为单篇公开网页快照（`PublicShareSection.tsx`，对接 `share.taunote.app`），下方为本地导出四项：复制 Markdown、分享 `.md` 文件、导出长图（overlay 页 `contentImageExport`，真实只读编辑器配合 `@zumer/snapdom` 渲染 2x PNG，自动内联已启用的本机阅读字体 WOFF2 字节）与复制纯文本；长图主题、留白与元素开关存本机 `localStorage`。
+
+- **单篇公开分享**（`src-tauri/src/public_share/`）：复用 `share.taunote.app` 协议（`/api/v1` + `Bearer <deviceId>:<secret>`），设备凭证与资料库空间缓存独立落盘于 `<app_data_dir>/.editor/public-share/`（`device.json` 以 `0600` 权限保存，与同步主库隔离，整库覆盖不丢凭据与授权）；身份对齐主库 `library_identity.source_id` 与 `entity_identities.entity_id`。快照构建器将应用目录内合规本地图片（魔数校验 PNG/JPEG/GIF/WebP/SVG，≤ 2 MB）改写为 `tau-share-resource://<sha256>`，外链原样保留，不可托管本地媒体与未勾选上传的自定义插件块替换为 `tau-share-omitted` 节点；准备发布前持久化 `operationId` 与恢复信息：断网后继续确认已上传完成的提交，未完成的上传释放预占后重新发布；恢复始终绑定原资料库来源与代际。已在其他设备开通空间的资料库通过 6 位配对码（`/api/v1/pairings`）轮询完成授权；已公开内容在详情页元信息行显示可点击的 `已公开 · vN` 徽章，完整版与无 AI 版行为一致。
+- **原生本地导出命令**（`src-tauri/src/content_export.rs`）：`export_share_file` 与 `export_save_image` 校验 MIME 白名单（`text/markdown` / `text/plain` / `image/png`）、PNG 文件头、20 MiB 上限与安全文件名，写入 `app_cache_dir()/share-export/<uuid>/`（超过 1 小时自动清理）后交给平台原生桥接。
+- **平台桥接**：Android 经 `MainActivity.shareExportFile`（`FileProvider` + `ACTION_SEND`）与 `MainActivity.saveImageToGallery`（API 29+ 写入 `MediaStore.Images` `Pictures/Tau`，更低版本打开系统图片分享面板供用户选择保存，均登记于 `proguard-jni.pro`）；iOS 经 `native-widget/ios/Sources/ShareBridge.swift` 的 `tau_ios_share_file` 弹出 `UIActivityViewController`（含 iPad popover 锚点，存图同样经系统分享面板提供「存储图像」而不静默申请相册写权限）。
+
 ## 应用内更新（Android）
 
 「我的 → 关于与更新」（设置模块 `about`，`features/settings/about/`）在 Android 上检查、下载并安装新版本；iOS 只展示应用信息，更新走 App Store / TestFlight。更新说明不在关于页展开，经「更新内容」行进入独立页 `releaseNotes`（`pages/releaseNotes.page.tsx`），有新版本时列出跨越的各版本，已是最新时只列本版。
@@ -392,7 +400,7 @@ iOS 长按菜单与 URL scheme 随主应用启用。`native-widget/ios` 的静�
 - **原生命令**（`src-tauri/src/app_update.rs`）：`app_update_check` 读清单并与 `package_info().version` 比较；`app_update_download` 经 `Channel` 回传进度，下载到 `app_cache_dir()/app-update/`，边下边算 SHA-256，大小或摘要不符即删除，同摘要的已下载文件直接复用，同时只允许一个下载；`app_update_install` 只接受版本号、自行拼出缓存路径，经 JNI 调 `MainActivity.installAppUpdate` → `AppUpdateInstaller` 用 FileProvider 交给系统安装器。下载地址只由固定发布源与校验过的文件名拼出，前端不传 URL 或路径。
 - **安装授权**：清单声明 `REQUEST_INSTALL_PACKAGES`；未获「安装未知应用」授权时打开系统授权页并返回 `permission-required`，用户返回后再点「安装」。覆盖安装要求证书不变，发布脚本以线上清单的 `certSha256` 对账，证书不同拒绝发布。
 - **前端状态**：`useAppUpdate`（zustand，模块级）保存检查结果、阶段、进度与 `checkedAt`，离开关于页下载继续。「我的」页的「关于与更新」行（`AboutUpdateItem`）、关于页与更新内容页挂载时调 `useAutoUpdateCheck`：没检查过或距上次成功检查超过 6 小时才发起，检查/下载中或已下载待安装时不打断。有新版本时「关于与更新」行尾显示红点与版本号。错误码 `APP_UPDATE_*` 映射为中文提示。
-- **JNI 方法保留**：Rust 经 JNI 按名字调用的 Kotlin 方法（`takeIncomingFile`、`takeIncomingShare`、`installAppUpdate`）在 Kotlin 侧没有调用方，release 构建的 R8 会删掉，调用时 `NoSuchMethodError` 闪退。这类方法一律登记在 `gen/android/app/proguard-jni.pro`（`git add -f` 入库，build.gradle 收集 app 下所有 `*.pro`）；`publish:mobile` 构建后用 dexdump 对照该文件，缺失即拒绝发布。Rust 侧 JNI 调用失败时清掉待处理的 Java 异常，只让该命令报错。
+- **JNI 方法保留**：Rust 经 JNI 按名字调用的 Kotlin 方法（`takeIncomingFile`、`takeIncomingShare`、`installAppUpdate`、`shareExportFile`、`saveImageToGallery` 等）在 Kotlin 侧没有调用方，release 构建的 R8 会删掉，调用时 `NoSuchMethodError` 闪退。这类方法一律登记在 `gen/android/app/proguard-jni.pro`（`git add -f` 入库，build.gradle 收集 app 下所有 `*.pro`）；`publish:mobile` 构建后用 dexdump 对照该文件，缺失即拒绝发布。Rust 侧 JNI 调用失败时清掉待处理的 Java 异常，只让该命令报错。
 - **边界**：不做后台静默检查与静默安装；以后进应用商店的渠道包须关闭应用内安装。
 
 ## 正文字体

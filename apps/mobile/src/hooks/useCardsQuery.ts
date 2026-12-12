@@ -7,7 +7,7 @@ import { useMemo, useState } from "react";
 import { useMemoizedFn } from "ahooks";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Descendant } from "slate";
-import type { CardsOverviewResponse, CardsQueryState } from "../types";
+import type { CardListSort, CardsOverviewResponse, CardsQueryState } from "../types";
 import * as tauri from "../services/tauri";
 
 const DEFAULT_PAGE_SIZE = 20;
@@ -42,16 +42,21 @@ export function useCardTagsQuery(database: string) {
   });
 }
 
-export function useCardsQuery(database: string, filter?: { tag?: string; untagged?: boolean }) {
+export function useCardsQuery(
+  database: string,
+  filter?: { tag?: string; untagged?: boolean; sort?: CardListSort }
+) {
   const queryClient = useQueryClient();
   const normalizedTag = filter?.untagged ? undefined : filter?.tag?.trim() || undefined;
   const untagged = Boolean(filter?.untagged);
+  const sort: CardListSort = filter?.sort ?? "created";
   const [requestState, setQueryState] = useState<CardsQueryState>({
     query: "",
     page: 1,
     pageSize: DEFAULT_PAGE_SIZE,
     tag: normalizedTag,
     untagged,
+    sort,
   });
 
   const queryKey = useMemo(
@@ -59,9 +64,9 @@ export function useCardsQuery(database: string, filter?: { tag?: string; untagge
       [
         "cards",
         database,
-        { query: requestState.query, tag: normalizedTag ?? "", untagged },
+        { query: requestState.query, tag: normalizedTag ?? "", untagged, sort },
       ] as const,
-    [database, requestState.query, normalizedTag, untagged]
+    [database, requestState.query, normalizedTag, untagged, sort]
   );
 
   const infiniteQuery = useInfiniteQuery({
@@ -74,6 +79,7 @@ export function useCardsQuery(database: string, filter?: { tag?: string; untagge
         query: requestState.query,
         tag: normalizedTag,
         untagged: untagged || undefined,
+        sort,
       }),
     initialPageParam: 1,
     getNextPageParam: (lastPage, allPages) => {
@@ -91,10 +97,11 @@ export function useCardsQuery(database: string, filter?: { tag?: string; untagge
       ...requestState,
       tag: normalizedTag,
       untagged,
+      sort,
       page: data?.pages.length ?? 1,
       pageSize: data?.pages.at(-1)?.pageSize ?? requestState.pageSize,
     }),
-    [requestState, normalizedTag, untagged, data]
+    [requestState, normalizedTag, untagged, sort, data]
   );
 
   const cards = useMemo(() => (data ? mergePages(data.pages) : null), [data]);

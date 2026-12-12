@@ -31,10 +31,16 @@ export interface ActiveDatabaseResponse {
   created: boolean;
 }
 
+export type CardListSort = "created" | "updated" | "words" | "links";
+
 export interface CardListItem {
   id: number;
   contentId: number;
+  createTime: number;
   updateTime: number;
+  isTop: boolean;
+  count: number;
+  linkCount: number;
   tags: string[];
   excerpt: string;
   content: Descendant[];
@@ -45,6 +51,7 @@ export interface CardDetailResponse {
   contentId: number;
   createTime: number;
   updateTime: number;
+  isTop: boolean;
   tags: string[];
   links: number[];
   content: Descendant[];
@@ -55,6 +62,7 @@ export interface ContentCardMeta {
   id: number;
   createTime: number;
   updateTime: number;
+  isTop: boolean;
   tags: string[];
   links: number[];
 }
@@ -139,6 +147,7 @@ export interface CardsQueryState {
   pageSize: number;
   tag?: string;
   untagged?: boolean;
+  sort?: CardListSort;
 }
 
 /* ── 文章 ── */
@@ -429,6 +438,10 @@ export interface PomodoroPauseSpan {
   end?: number;
 }
 
+export type PomodoroBindTarget =
+  | { kind: "todo"; todoId: number }
+  | { kind: "event"; eventId: number };
+
 export interface PomodoroSession {
   id: number;
   presetId: number;
@@ -442,6 +455,10 @@ export interface PomodoroSession {
   status: PomodoroStatus;
   createTime: number;
   updateTime: number;
+  /** 可选绑定的日程/待办与快照标题 */
+  boundEventId?: number | null;
+  boundTodoId?: number | null;
+  boundTitle?: string | null;
   /** 已落库记录所属的组与轮次 */
   cycleId?: number | null;
   cycleRound?: number | null;
@@ -624,7 +641,7 @@ export interface UpdateTodoItemPayload {
 
 export interface TodoBatchUndoSnapshotItem {
   id: number;
-  action: "reschedule" | "setPriority" | "addTags" | "moveGroup";
+  action: "reschedule" | "setPriority" | "addTags" | "moveGroup" | "complete";
   expectedFingerprint: string;
   dueAt: number | null;
   type: TodoItemType;
@@ -634,10 +651,19 @@ export interface TodoBatchUndoSnapshotItem {
   parentId: number | null;
   sortIndex: number;
   reminders: number[];
+  isCompleted?: boolean;
+  completedAt?: number | null;
 }
 
 export interface TodoBatchUpdatePayload {
-  action: "reschedule" | "setPriority" | "addTags" | "moveGroup" | "delete" | "restoreSnapshot";
+  action:
+    | "reschedule"
+    | "setPriority"
+    | "addTags"
+    | "moveGroup"
+    | "complete"
+    | "delete"
+    | "restoreSnapshot";
   ids?: number[];
   dueAt?: number | null;
   preserveTime?: boolean;
@@ -645,6 +671,7 @@ export interface TodoBatchUpdatePayload {
   tags?: string[];
   groupId?: number;
   snapshot?: TodoBatchUndoSnapshotItem[];
+  expectedUpdateTime?: number;
 }
 
 export interface TodoBatchUpdateResult {

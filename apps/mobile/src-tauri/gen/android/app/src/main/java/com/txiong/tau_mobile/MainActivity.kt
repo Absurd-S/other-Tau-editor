@@ -387,6 +387,78 @@ class MainActivity : TauriActivity() {
   // 由 Rust 经 JNI 调用；返回值含义见 AppUpdateInstaller
   fun installAppUpdate(path: String): Int = AppUpdateInstaller.install(this, path)
 
+  // 由 Rust 经 JNI 调用：通过 FileProvider 拉起系统分享面板分享缓存区导出文件
+  fun shareExportFile(path: String, mimeType: String, title: String): Int {
+    return try {
+      val source = File(path).canonicalFile
+      if (!source.isFile || !source.path.startsWith(cacheDir.canonicalPath + File.separator)) {
+        return -1
+      }
+      val uri = androidx.core.content.FileProvider.getUriForFile(
+        this,
+        "${packageName}.fileprovider",
+        source
+      )
+      val sendIntent = Intent(Intent.ACTION_SEND).apply {
+        type = mimeType
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, title)
+        clipData = android.content.ClipData.newRawUri(title, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      val chooser = Intent.createChooser(sendIntent, title).apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      startActivity(chooser)
+      0
+    } catch (_: Throwable) {
+      -1
+    }
+  }
+
+  // 由 Rust 经 JNI 调用：把缓存区 PNG 长图写入系统相册（Pictures/Tau）
+  fun saveImageToGallery(path: String, fileName: String): String {
+    val source = File(path).canonicalFile
+    require(source.isFile && source.path.startsWith(cacheDir.canonicalPath + File.separator)) {
+      "导出图片不在缓存目录"
+    }
+    require(fileName.endsWith(".png", ignoreCase = true) && !fileName.contains("/") && !fileName.contains("\\")) {
+      "图片文件名无效"
+    }
+    if (android.os.Build.VERSION.SDK_INT < 29) {
+      check(shareExportFile(path, "image/png", fileName) == 0) { "无法打开图片保存分享面板" }
+      return "shared"
+    }
+    val values = android.content.ContentValues().apply {
+      put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, fileName)
+      put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png")
+      put(
+        android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+        "${android.os.Environment.DIRECTORY_PICTURES}/Tau"
+      )
+      put(android.provider.MediaStore.Images.Media.IS_PENDING, 1)
+    }
+    val uri = contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+      ?: throw IllegalStateException("无法创建相册图片")
+    try {
+      contentResolver.openOutputStream(uri)?.use { output ->
+        source.inputStream().use { it.copyTo(output) }
+      } ?: throw IllegalStateException("无法写入相册图片")
+      contentResolver.update(
+        uri,
+        android.content.ContentValues().apply {
+          put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
+        },
+        null,
+        null
+      )
+      return "Pictures/Tau/$fileName"
+    } catch (failure: Throwable) {
+      contentResolver.delete(uri, null, null)
+      throw failure
+    }
+  }
+
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)

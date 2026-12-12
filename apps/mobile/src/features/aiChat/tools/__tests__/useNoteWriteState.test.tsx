@@ -50,6 +50,7 @@ beforeEach(() => {
     id: 7,
     contentId: 70,
     tags: ["A"],
+    isTop: false,
     content: [],
     count: 0,
     links: [],

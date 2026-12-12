@@ -146,6 +146,8 @@ type ContentDetailPageProps = {
   };
   /** 通用模式下的类型徽章（soft 底胶囊类名 + 可选图标），卡片分类用 */
   contentTypeBadge?: { icon?: LucideIcon; className: string };
+  /** 元信息行中的状态徽章（如卡片「已置顶」、单篇「已公开 · vN」） */
+  statusBadges?: ReactNode;
   /** 顶部全宽封面插槽（文章编辑页：真实 banner 沉浸展示，更换封面入口在列表 ⋯ 菜单） */
   coverSlot?: ReactNode;
   /** 编辑器下方插槽（如知识库的关联面板） */
@@ -746,6 +748,7 @@ export function ContentDetailPage(props: ContentDetailPageProps) {
             />
             <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
               {typeBadge}
+              {props.statusBadges}
               <div className="text-ink-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] font-medium tabular-nums">
                 <span>{formatContentDateTime(detail.updateTime, locale)}</span>
                 <MetaDot />
@@ -790,6 +793,7 @@ export function ContentDetailPage(props: ContentDetailPageProps) {
         {!props.titleEditable && !props.diaryDate ? (
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 pt-5">
             {typeBadge}
+            {props.statusBadges}
             <div className="text-ink-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] font-medium tabular-nums">
               <span>{formatContentDateTime(detail.updateTime, locale)}</span>
               <MetaDot />

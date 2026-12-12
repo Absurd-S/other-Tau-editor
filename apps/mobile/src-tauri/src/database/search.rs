@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::models::{PluginEntityKindFilter, UnifiedSearchResult};
 
 use super::common::{json_content_plain_text, parse_id_array, TagFilter};
-use super::query::RawCardRow;
+use super::query::{read_raw_card_row, CardSortOrder, RawCardRow, CARD_LINK_COUNT_EXPR};
 
 pub struct SearchResult {
     pub mode: &'static str,
@@ -133,6 +133,7 @@ fn query_cards_by_like(
     limit: i64,
     offset: i64,
     tag_filter: &TagFilter,
+    sort: CardSortOrder,
 ) -> Result<SearchResult, String> {
     let like_pattern = format!("%{}%", escape_like_text(query.trim()));
     let count_tag = tag_filter.sql_clause("c.tags", 2);
@@ -156,9 +157,19 @@ fn query_cards_by_like(
     .map_err(|e| format!("DB_OPEN_FAILED: LIKE count query failed: {e}"))?;
 
     let list_tag = tag_filter.sql_clause("c.tags", 4);
+    let order_by = sort.order_by_sql();
     let list_sql = format!(
         "
-        SELECT c.id, c.content_id, c.update_time, c.tags, ct.content
+        SELECT
+          c.id,
+          c.content_id,
+          c.create_time,
+          c.update_time,
+          COALESCE(c.is_top, 0),
+          COALESCE(ct.count, 0),
+          {CARD_LINK_COUNT_EXPR} AS link_count,
+          c.tags,
+          ct.content
         FROM cards c
         LEFT JOIN content_snapshots ct ON c.content_id = ct.id
         WHERE (
@@ -166,7 +177,7 @@ fn query_cards_by_like(
             OR c.tags LIKE ?1 ESCAPE '\\'
           )
           AND {list_tag}
-        ORDER BY c.is_top DESC, c.create_time DESC
+        ORDER BY {order_by}
         LIMIT ?2 OFFSET ?3
         "
     );
@@ -184,23 +195,7 @@ fn query_cards_by_like(
         .next()
         .map_err(|e| format!("DB_OPEN_FAILED: LIKE row read failed: {e}"))?
     {
-        items.push(RawCardRow {
-            id: row
-                .get(0)
-                .map_err(|e| format!("DB_OPEN_FAILED: LIKE row id parse failed: {e}"))?,
-            content_id: row
-                .get(1)
-                .map_err(|e| format!("DB_OPEN_FAILED: LIKE row content_id parse failed: {e}"))?,
-            update_time: row
-                .get(2)
-                .map_err(|e| format!("DB_OPEN_FAILED: LIKE row update_time parse failed: {e}"))?,
-            tags_raw: row
-                .get(3)
-                .map_err(|e| format!("DB_OPEN_FAILED: LIKE row tags parse failed: {e}"))?,
-            content_raw: row
-                .get(4)
-                .map_err(|e| format!("DB_OPEN_FAILED: LIKE row content parse failed: {e}"))?,
-        });
+        items.push(read_raw_card_row(row, "DB_OPEN_FAILED")?);
     }
 
     Ok(SearchResult {
@@ -216,6 +211,7 @@ fn query_cards_by_fts(
     limit: i64,
     offset: i64,
     tag_filter: &TagFilter,
+    sort: CardSortOrder,
 ) -> Result<SearchResult, String> {
     let count_tag = tag_filter.sql_clause("c.tags", 2);
     let count_sql = format!(
@@ -249,6 +245,7 @@ fn query_cards_by_fts(
     .map_err(|e| format!("FTS_QUERY_FAILED: FTS count query failed: {e}"))?;
 
     let list_tag = tag_filter.sql_clause("c.tags", 4);
+    let order_by = sort.order_by_sql();
     let list_sql = format!(
         "
         WITH hits AS (
@@ -267,12 +264,21 @@ fn query_cards_by_fts(
             SELECT CAST(substr(prefixed_id, instr(prefixed_id, ':') + 1) AS INTEGER) AS card_id, rank
             FROM best
         )
-        SELECT c.id, c.content_id, c.update_time, c.tags, ct.content
+        SELECT
+          c.id,
+          c.content_id,
+          c.create_time,
+          c.update_time,
+          COALESCE(c.is_top, 0),
+          COALESCE(ct.count, 0),
+          {CARD_LINK_COUNT_EXPR} AS link_count,
+          c.tags,
+          ct.content
         FROM ids i
         JOIN cards c ON c.id = i.card_id
         LEFT JOIN content_snapshots ct ON c.content_id = ct.id
         WHERE {list_tag}
-        ORDER BY c.is_top DESC, i.rank ASC, c.create_time DESC
+        ORDER BY {order_by}
         LIMIT ?2 OFFSET ?3
         "
     );
@@ -290,23 +296,7 @@ fn query_cards_by_fts(
         .next()
         .map_err(|e| format!("FTS_QUERY_FAILED: FTS row read failed: {e}"))?
     {
-        items.push(RawCardRow {
-            id: row
-                .get(0)
-                .map_err(|e| format!("FTS_QUERY_FAILED: FTS row id parse failed: {e}"))?,
-            content_id: row
-                .get(1)
-                .map_err(|e| format!("FTS_QUERY_FAILED: FTS row content_id parse failed: {e}"))?,
-            update_time: row
-                .get(2)
-                .map_err(|e| format!("FTS_QUERY_FAILED: FTS row update_time parse failed: {e}"))?,
-            tags_raw: row
-                .get(3)
-                .map_err(|e| format!("FTS_QUERY_FAILED: FTS row tags parse failed: {e}"))?,
-            content_raw: row
-                .get(4)
-                .map_err(|e| format!("FTS_QUERY_FAILED: FTS row content parse failed: {e}"))?,
-        });
+        items.push(read_raw_card_row(row, "FTS_QUERY_FAILED")?);
     }
 
     Ok(SearchResult {
@@ -322,9 +312,10 @@ pub(crate) fn query_cards_by_search(
     limit: i64,
     offset: i64,
     tag_filter: &TagFilter,
+    sort: CardSortOrder,
 ) -> Result<SearchResult, String> {
     if query.trim().is_empty() {
-        return query_cards_by_like(conn, query, limit, offset, tag_filter);
+        return query_cards_by_like(conn, query, limit, offset, tag_filter, sort);
     }
 
     let fts_ready = has_fts5_support(conn)
@@ -333,13 +324,15 @@ pub(crate) fn query_cards_by_search(
         && is_index_ready(conn);
     if fts_ready {
         if let Some(match_query) = build_match_query(query) {
-            if let Ok(result) = query_cards_by_fts(conn, &match_query, limit, offset, tag_filter) {
+            if let Ok(result) =
+                query_cards_by_fts(conn, &match_query, limit, offset, tag_filter, sort)
+            {
                 return Ok(result);
             }
         }
     }
 
-    query_cards_by_like(conn, query, limit, offset, tag_filter)
+    query_cards_by_like(conn, query, limit, offset, tag_filter, sort)
 }
 
 const SEARCH_TYPES: &[&str] = &[
@@ -915,6 +908,35 @@ pub fn query_unified_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_text_search_keeps_requested_sort_and_stable_page_boundaries() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("ATTACH DATABASE ':memory:' AS idx;
+            CREATE VIRTUAL TABLE idx.content_fts USING fts5(prefixed_id UNINDEXED,type UNINDEXED,content);
+            CREATE TABLE cards(id INTEGER,content_id INTEGER,create_time INTEGER,update_time INTEGER,is_top INTEGER,tags TEXT);
+            CREATE TABLE contents(id INTEGER,content TEXT,count INTEGER);
+            CREATE VIEW content_snapshots AS SELECT * FROM contents;
+            CREATE TABLE content_links(content_id INTEGER,target_content_id INTEGER);
+            INSERT INTO cards VALUES(1,1,1,1,1,'[]'),(2,2,2,5,0,'[]'),(3,3,3,4,0,'[]');
+            INSERT INTO contents VALUES(1,'[]',1),(2,'[]',5),(3,'[]',3);
+            INSERT INTO idx.content_fts VALUES('card:1','card','note'),('card:2','card','note'),('card:3','card','note');").unwrap();
+        let filter = TagFilter::from_options(None, None);
+        let ids = |sort| {
+            (0..3)
+                .map(|offset| {
+                    query_cards_by_fts(&conn, "note", 1, offset, &filter, sort)
+                        .unwrap()
+                        .rows[0]
+                        .id
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(CardSortOrder::Created), vec![1, 3, 2]);
+        assert_eq!(ids(CardSortOrder::Updated), vec![1, 2, 3]);
+        assert_eq!(ids(CardSortOrder::Words), vec![1, 2, 3]);
+        assert_eq!(ids(CardSortOrder::Links), vec![1, 3, 2]);
+    }
 
     #[test]
     fn unified_like_search_covers_all_content_types() {

@@ -51,6 +51,7 @@ import { useContentMention } from "../cards/editorExtensions/useContentMention";
 import { useMobileEditorToolbarController } from "../cards/editorToolbar/useMobileEditorToolbarController";
 import { ContentLinkPickerSheet } from "../cards/editorExtensions/ContentLinkPickerSheet";
 import { MobileNoteLinksCard } from "../../components/MobileNoteLinksCard";
+import { FocusBindCard } from "../pomodoro/components/FocusBindCard";
 import { useOptionalPageInstanceContext } from "../../router/pageLifecycle";
 import { useMobileEntityHostRevision } from "../../services/pluginEntities";
 import { useI18n } from "@tau/i18n/react";
@@ -70,6 +71,7 @@ type TodoDetailPageProps = {
   todoId: number;
   groupId?: number;
   onBack: () => void;
+  onOpenPomodoroFocus?: () => void;
   onError: (error: unknown, fallback: string) => void;
 };
 
@@ -113,7 +115,12 @@ function recurrenceTypeLabel(type: RecurrenceType): string {
   return todoTranslator.t("recurrence.custom");
 }
 
-export function TodoDetailPage({ todoId, onBack, onError }: TodoDetailPageProps) {
+export function TodoDetailPage({
+  todoId,
+  onBack,
+  onOpenPomodoroFocus,
+  onError,
+}: TodoDetailPageProps) {
   const { t: translate, locale } = useTodoI18n();
   const { t: reminderT } = useI18n(reminderMessages, mobileI18n);
   const contentKit = useMobileContentKit("edit");
@@ -859,6 +866,17 @@ export function TodoDetailPage({ todoId, onBack, onError }: TodoDetailPageProps)
               )}
             </section>
           )}
+
+          {!current.isArchived && onOpenPomodoroFocus ? (
+            <section className="px-4 pt-3">
+              <FocusBindCard
+                target={{ kind: "todo", todoId: current.id }}
+                title={current.title}
+                onOpenFocus={onOpenPomodoroFocus}
+                onError={onError}
+              />
+            </section>
+          ) : null}
 
           <div className="bg-line-1 mx-4 my-3.5 h-px" />
 

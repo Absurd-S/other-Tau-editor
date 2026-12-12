@@ -5,17 +5,40 @@ import { pomoText, pomoValue, usePomodoroI18n } from "./i18n";
 // 返回手势/收起 = 退场回主页，计时继续（会话在后端）。
 
 import { useEffect, useState, type ReactNode } from "react";
-import { Bell, Check, ChevronDown, Coffee, Pause, Play, SkipForward, Square } from "lucide-react";
+import {
+  Bell,
+  Check,
+  ChevronDown,
+  Coffee,
+  Link2,
+  Pause,
+  Play,
+  SkipForward,
+  Square,
+} from "lucide-react";
 import { ActionSheet } from "../../components/ActionSheet";
 import { MobileConfirmDialog } from "../../components/MobileConfirmDialog";
+import { getQueryClient } from "../../router";
 import { Z_INDEX } from "../../router/zIndex";
 import { toast } from "../../components/toast";
+import * as tauri from "../../services/tauri";
+import {
+  assertContentWriteContext,
+  captureContentWriteContext,
+  type ContentWriteContext,
+} from "../../services/content-write-context";
+import { useTodoItemById } from "../todo/queries";
+import { BindTargetSheet, type BindTargetSelection } from "./components/BindTargetSheet";
 import { usePomodoroPresets } from "./queries";
 import { usePomodoroController, needsStopConfirm } from "./usePomodoroController";
 import { useKeepScreenAwake } from "../../hooks/useKeepScreenAwake";
 import { formatClock, formatFocusDuration } from "./timer";
 import { CUE_SOUNDS, primeCueAudio, ringCue, setCueSettings, useCueSettings } from "./cue";
-import type { PomodoroCycleState } from "../../types";
+import type {
+  PomodoroBindTarget,
+  PomodoroCycleState,
+  TodoBatchUndoSnapshotItem,
+} from "../../types";
 
 const SIXTY_MIN_MS = 60 * 60 * 1000;
 
@@ -181,6 +204,31 @@ export function FocusImmersivePage({ onRequestClose, onError }: FocusImmersivePa
   const controller = usePomodoroController(presets, onError);
   const [confirmStop, setConfirmStop] = useState(false);
   const [cueOpen, setCueOpen] = useState(false);
+  const [bindSheetOpen, setBindSheetOpen] = useState(false);
+  const [markingTodoDone, setMarkingTodoDone] = useState(false);
+  const [todoUndo, setTodoUndo] = useState<{
+    context: ContentWriteContext;
+    snapshot: TodoBatchUndoSnapshotItem[];
+  } | null>(null);
+  const todoMarkedDone = todoUndo !== null;
+
+  const completedTodoId =
+    !controller.session && controller.justCompleted
+      ? (controller.lastCompleted?.boundTodoId ?? null)
+      : null;
+  const completedTodoQuery = useTodoItemById(completedTodoId ?? 0, completedTodoId != null);
+  const completableTodo =
+    completedTodoQuery.data &&
+    !completedTodoQuery.data.isArchived &&
+    (!completedTodoQuery.data.isCompleted || todoMarkedDone)
+      ? completedTodoQuery.data
+      : null;
+
+  useEffect(() => {
+    if (controller.session) {
+      setTodoUndo(null);
+    }
+  }, [controller.session]);
 
   // 计时运行中屏幕常亮（暂停/结束/退场卸载时自动释放）
   useKeepScreenAwake(controller.isRunning);
@@ -258,12 +306,58 @@ export function FocusImmersivePage({ onRequestClose, onError }: FocusImmersivePa
       "radial-gradient(130% 90% at 50% -10%, var(--topbar-fade-start) 0%, rgba(0, 0, 0, 0) 58%)",
   } as const;
 
+  const handleSelectTarget = (selection: BindTargetSelection | null) => {
+    void controller.updateBinding(selection?.target ?? null).then(updated => {
+      if (!updated) return;
+      if (selection) {
+        toast.success(pomoText("bind.updated", { title: selection.title }));
+      } else {
+        toast.info(pomoText("bind.cleared"));
+      }
+    });
+  };
+
+  const handleToggleTodoDone = async () => {
+    if (!completableTodo || markingTodoDone) return;
+    setMarkingTodoDone(true);
+    try {
+      const context = todoUndo?.context ?? (await captureContentWriteContext());
+      assertContentWriteContext(context);
+      const result = await tauri.todoBatchUpdateItems(
+        todoUndo
+          ? { action: "restoreSnapshot", snapshot: todoUndo.snapshot }
+          : {
+              action: "complete",
+              ids: [completableTodo.id],
+              expectedUpdateTime: completableTodo.updateTime,
+            },
+        { databaseName: context.database, generation: context.generation }
+      );
+      assertContentWriteContext(context);
+      setTodoUndo(todoUndo ? null : { context, snapshot: result.undoSnapshot });
+      await getQueryClient().invalidateQueries({ queryKey: ["todo"] });
+      toast.success(pomoText(todoUndo ? "bind.markTodoUndoDone" : "bind.markTodoDoneDone"));
+    } catch (error) {
+      if (/TODO_UNDO_CONFLICT|DATABASE_REPLACED/.test(String(error))) setTodoUndo(null);
+      await completedTodoQuery.refetch();
+      onError(error, pomoText("bind.markTodoDoneFailed"));
+    } finally {
+      setMarkingTodoDone(false);
+    }
+  };
+
+  const lastTarget: PomodoroBindTarget | null = controller.lastCompleted?.boundEventId
+    ? { kind: "event", eventId: controller.lastCompleted.boundEventId }
+    : controller.lastCompleted?.boundTodoId
+      ? { kind: "todo", todoId: controller.lastCompleted.boundTodoId }
+      : null;
+
   // 完成庆祝态（仅倒计时归零自动收尾时出现）：用落库会话快照展示，
   // 不依赖 preset——presets 重拉/预设被删期间也能正常渲染。
   if (!controller.session && controller.justCompleted) {
     return (
       <div
-        className="bg-page fixed inset-0 flex flex-col items-center justify-center gap-8 landscape:flex-row landscape:gap-[8vw]"
+        className="bg-page fixed inset-0 flex flex-col items-center justify-center gap-8 px-6 landscape:flex-row landscape:gap-[8vw]"
         style={backdropStyle}
       >
         <FocusRing progress={1} done className="w-[min(62vw,248px)] landscape:w-[min(46vh,240px)]">
@@ -278,22 +372,63 @@ export function FocusImmersivePage({ onRequestClose, onError }: FocusImmersivePa
               : `${pomoText("state.elapsed")} ${formatFocusDuration(controller.lastCompleted?.focusMs ?? 0)}`}
           </span>
         </FocusRing>
-        <div className="flex flex-col items-center gap-3">
+        <div className="flex w-full max-w-[320px] flex-col items-center gap-3">
           <p className="text-ink-1 text-[17px] font-extrabold">
             {controller.cycleResult ? pomoText("cycle.setDone") : pomoText("ui.focusComplete")}
           </p>
+          {controller.lastCompleted?.boundTitle ? (
+            <p className="text-ink-2 max-w-full truncate text-[13px] font-bold">
+              {controller.lastCompleted.boundTitle}
+            </p>
+          ) : null}
           {controller.cycleResult ? null : (
             <p className="text-ink-3 text-[12px] font-semibold">
               {pomoText("ui.takeA5MinuteBreakBeforeContinuing")}
             </p>
           )}
+          {completableTodo ? (
+            <button
+              type="button"
+              disabled={markingTodoDone}
+              onClick={() => void handleToggleTodoDone()}
+              className="bg-surface shadow-card mt-1 flex w-full items-center gap-3 rounded-[16px] px-3.5 py-3 text-left transition-transform active:scale-[0.98] disabled:opacity-60"
+            >
+              <span
+                className={`grid h-6 w-6 shrink-0 place-items-center rounded-full border transition-colors ${
+                  todoMarkedDone
+                    ? "border-ok bg-ok text-white"
+                    : "border-line-1 bg-page text-transparent"
+                }`}
+                aria-hidden
+              >
+                <Check size={14} strokeWidth={3} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className={`text-[11px] font-bold ${todoMarkedDone ? "text-ok" : "text-ink-3"}`}>
+                  {pomoText(todoMarkedDone ? "bind.markTodoDoneUndo" : "bind.markTodoDoneTitle")}
+                </p>
+                <p
+                  className={`mt-0.5 truncate text-[13px] font-bold ${
+                    todoMarkedDone ? "text-ink-3 line-through" : "text-ink-1"
+                  }`}
+                >
+                  {completableTodo.title}
+                </p>
+              </div>
+              {!todoMarkedDone ? (
+                <span className="bg-tag-1-soft text-tag-1 shrink-0 rounded-full px-3 py-1 text-[11.5px] font-extrabold">
+                  {pomoText("bind.markTodoDoneAction")}
+                </span>
+              ) : null}
+            </button>
+          ) : null}
           <div className="mt-2 flex items-center gap-3">
             {preset ? (
               <button
                 type="button"
                 onClick={() => {
                   controller.clearJustCompleted();
-                  void controller.start(preset);
+                  void controller.start(preset, lastTarget);
                 }}
                 className="shadow-lift text-ink-inverse rounded-[16px] px-6 py-3 text-[14px] font-extrabold"
                 style={{ background: "var(--tau-ok)" }}
@@ -306,7 +441,7 @@ export function FocusImmersivePage({ onRequestClose, onError }: FocusImmersivePa
             <button
               type="button"
               onClick={onRequestClose}
-              className="bg-page text-ink-2 rounded-[16px] px-6 py-3 text-[14px] font-extrabold"
+              className="bg-surface text-ink-2 shadow-card rounded-[16px] px-6 py-3 text-[14px] font-extrabold"
             >
               {pomoText("ui.takeABreak")}
             </button>
@@ -344,6 +479,12 @@ export function FocusImmersivePage({ onRequestClose, onError }: FocusImmersivePa
           {preset?.mode === "countdown"
             ? pomoText("duration.minuteSuffix", { minutes: pomoValue(preset.durationMin) })
             : pomoText("mode.countupSuffix")}
+          {controller.session.boundTitle?.trim() ? (
+            <span className="text-ink-2 hidden landscape:inline">
+              {" "}
+              · {controller.session.boundTitle.trim()}
+            </span>
+          ) : null}
         </span>
         <button
           type="button"
@@ -386,6 +527,24 @@ export function FocusImmersivePage({ onRequestClose, onError }: FocusImmersivePa
             </span>
           </div>
         ) : null}
+        <button
+          type="button"
+          onClick={() => setBindSheetOpen(true)}
+          className={`inline-flex max-w-full items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-bold transition-transform active:scale-95 ${
+            controller.session.boundTitle
+              ? "bg-surface text-ink-1 shadow-card"
+              : "border-line-1 text-ink-3 border border-dashed"
+          }`}
+        >
+          <Link2
+            size={13}
+            className={controller.session.boundTitle ? "text-accent shrink-0" : "shrink-0"}
+            aria-hidden
+          />
+          <span className="truncate">
+            {controller.session.boundTitle?.trim() || pomoText("bind.placeholder")}
+          </span>
+        </button>
       </div>
 
       <div className="flex flex-col items-center gap-4 pb-[calc(var(--mobile-safe-bottom)+28px)] landscape:hidden">
@@ -470,6 +629,14 @@ export function FocusImmersivePage({ onRequestClose, onError }: FocusImmersivePa
       </div>
 
       <CueSheet open={cueOpen} onClose={() => setCueOpen(false)} />
+
+      <BindTargetSheet
+        open={bindSheetOpen}
+        currentEventId={controller.session.boundEventId ?? null}
+        currentTodoId={controller.session.boundTodoId ?? null}
+        onSelect={handleSelectTarget}
+        onClose={() => setBindSheetOpen(false)}
+      />
 
       <MobileConfirmDialog
         open={confirmStop}

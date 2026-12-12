@@ -87,6 +87,7 @@ pub use pomodoro::*;
 pub use project::*;
 pub use reminders::*;
 pub use schema::ensure_database_file;
+pub(crate) use schema::{database_generation as connection_generation, ActiveConnection};
 pub(crate) use schema::{install_download, open_active_database};
 pub use sql_query::*;
 pub use todo::*;
@@ -465,6 +466,7 @@ pub fn get_cards_overview(
     query: Option<String>,
     tag: Option<String>,
     untagged: Option<bool>,
+    sort: Option<String>,
 ) -> Result<CardsOverviewResponse, String> {
     let conn = schema::open_active_database(&app)?;
     query::query_cards_overview(
@@ -474,6 +476,7 @@ pub fn get_cards_overview(
         query.as_deref(),
         tag.as_deref(),
         untagged,
+        sort.as_deref(),
     )
 }
 
@@ -742,6 +745,49 @@ pub fn update_card_tags(
     let setting = load_or_init_setting(&app)?;
     let db_name = get_active_database_name(&setting);
     reconcile::trigger_reconcile(&app, &db_name);
+
+    query::query_card_detail(&conn, payload.id)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCardTopPayload {
+    pub id: i64,
+    pub is_top: bool,
+}
+
+#[tauri::command]
+pub fn update_card_top(
+    app: AppHandle,
+    payload: UpdateCardTopPayload,
+) -> Result<CardDetailResponse, String> {
+    let mut conn = schema::open_active_database(&app)?;
+    let now = common::now_millis();
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("CARD_UPDATE_FAILED: Failed to begin transaction: {e}"))?;
+
+    let changed = tx
+        .execute(
+            "UPDATE cards SET is_top = ?1 WHERE id = ?2",
+            params![if payload.is_top { 1 } else { 0 }, payload.id],
+        )
+        .map_err(|e| format!("CARD_UPDATE_FAILED: Failed to update card top: {e}"))?;
+    if changed == 0 {
+        return Err("CARD_NOT_FOUND: card does not exist".to_string());
+    }
+
+    tx.execute(
+        "
+        INSERT INTO operation (operation_time, operation_id, operation_content_type, operation_action)
+        VALUES (?1, ?2, 'card', 'update')
+        ",
+        params![now, payload.id],
+    )
+    .map_err(|e| format!("CARD_UPDATE_FAILED: Failed to write card operation: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("CARD_UPDATE_FAILED: Failed to commit transaction: {e}"))?;
 
     query::query_card_detail(&conn, payload.id)
 }
