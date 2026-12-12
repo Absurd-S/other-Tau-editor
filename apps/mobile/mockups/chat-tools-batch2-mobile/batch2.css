@@ -1,0 +1,756 @@
+/* 第二批移动 AI 工具交互补充样式：复用 batch1.css 与既有移动端 token，仅补第二批新增组件 */
+
+/* 风险标补充：execute（外部网络执行） */
+.pill-risk.e {
+  background: var(--lilac-soft);
+  color: var(--lilac);
+}
+
+/* 抽屉头危险图标与抽屉内警告条（tools.css 默认只在 .ap 内定义 .warnline） */
+.sh-h .k.danger {
+  color: var(--danger);
+}
+.sh-b .warnline {
+  display: flex;
+  gap: 7px;
+  align-items: flex-start;
+  font-size: 13.5px;
+  color: var(--danger);
+  background: var(--danger-soft);
+  padding: 9px 11px;
+  border-radius: 11px;
+  margin-bottom: 12px;
+  line-height: 1.55;
+}
+.sh-b .warnline > [data-i],
+.ap .warnline > [data-i] {
+  flex: none;
+  margin-top: 2px;
+}
+.sh-b .warnline > span:last-child,
+.ap .warnline > span:last-child {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 保护 .kv .r 内的内联胶囊与色点不被 tools.css 的 .kv .r span:first/last-child 覆盖 */
+.kv .r .dir-inline {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.dir-dot,
+.kv .r .dir-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+  font-style: normal;
+}
+.dir-dot.c-sage {
+  background: var(--sage);
+}
+.dir-dot.c-sky {
+  background: var(--sky);
+}
+.dir-dot.c-lilac {
+  background: var(--lilac);
+}
+.dir-dot.c-butter {
+  background: var(--butter);
+}
+.dir-dot.c-brand {
+  background: var(--brand);
+}
+.dir-dot.c-danger {
+  background: var(--danger);
+}
+
+.mini-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.mini-badge.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.mini-badge.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.mini-badge.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.mini-badge.brand {
+  background: var(--brand-soft);
+  color: var(--brand-text);
+}
+.mini-badge.sky {
+  background: var(--sky-soft);
+  color: var(--sky);
+}
+.mini-badge.lilac {
+  background: var(--lilac-soft);
+  color: var(--lilac);
+}
+.mini-badge.mute {
+  background: var(--bg-page);
+  color: var(--ink-3);
+}
+
+/* ── 1. 正文 Diff 审批卡（apply_content_edit_operations） ── */
+.df-box {
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  background: var(--bg-surface);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.df-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line-1);
+}
+.df-head .df-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--ink-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.df-stats {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 650;
+}
+.df-stats .add {
+  color: var(--ok);
+}
+.df-stats .del {
+  color: var(--danger);
+}
+
+.df-hunk {
+  padding: 10px 12px;
+}
+.df-hunk + .df-hunk {
+  border-top: 1px solid var(--line-1);
+}
+.df-hunk-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.df-op {
+  flex: none;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 6px;
+  line-height: 1.45;
+}
+.df-op.rep {
+  background: var(--sky-soft);
+  color: var(--sky);
+}
+.df-op.ins {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.df-op.del {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.df-reason {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.df-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.df-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  word-break: break-word;
+}
+.df-line .sign {
+  flex: none;
+  font-family: var(--mono);
+  font-weight: 700;
+  font-size: 12px;
+  line-height: 1.65;
+  width: 10px;
+  text-align: center;
+}
+.df-line.del {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.df-line.del .txt {
+  text-decoration: line-through;
+  opacity: 0.9;
+}
+.df-line.add {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.df-line.add .txt {
+  color: var(--ink-1);
+}
+.df-line.ctx {
+  background: transparent;
+  color: var(--ink-3);
+  padding: 2px 8px;
+  font-size: 12.5px;
+}
+.df-more-hint {
+  font-size: 12px;
+  color: var(--ink-3);
+  padding: 7px 12px;
+  border-top: 1px solid var(--line-1);
+  background: var(--surface-hover);
+}
+.df-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 11px;
+  border-top: 1px solid var(--line-1);
+}
+.df-foot-meta {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+/* 抽屉顶部双视图标签（对齐真实 DetailTabs.tsx：无底色块，纯文字 + 底部主题色指示条） */
+.seg-tabs {
+  display: flex;
+  gap: 20px;
+  border-bottom: 1px solid var(--line-1);
+  margin: -2px 0 12px;
+  padding: 0 2px;
+}
+.seg-tab {
+  position: relative;
+  flex: none;
+  height: 36px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 13.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+.seg-tab.on {
+  color: var(--ink-1);
+  font-weight: 700;
+}
+.seg-tab.on::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2.5px;
+  border-radius: 99px;
+  background: var(--brand);
+}
+/* 固定 Diff 抽屉内容区高度，切换 Tab 时抽屉外框高度零抖动 */
+.diff-sheet-panel {
+  height: 320px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.diff-sheet-panel::-webkit-scrollbar {
+  display: none;
+}
+
+/* 全文对比块（Diff 抽屉内） */
+.full-diff-doc {
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  padding: 11px 12px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ink-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.full-diff-doc .h-line {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink-1);
+}
+.full-diff-doc mark.del {
+  background: var(--danger-soft);
+  color: var(--danger);
+  text-decoration: line-through;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.full-diff-doc mark.add {
+  background: var(--ok-soft);
+  color: var(--ink-1);
+  padding: 1px 4px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 35%, transparent);
+}
+
+/* 命中候选片段（find_content_ranges 抽屉） */
+.match-item {
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.match-item + .match-item {
+  margin-top: 8px;
+}
+.match-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.match-snippet {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+.match-snippet mark {
+  background: var(--brand-soft);
+  color: var(--brand-text);
+  font-weight: 650;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+/* ── 2. 待办与日程补全：周期时间轴 / 操作流水 / 正文待办 ── */
+.occ-list {
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  overflow: hidden;
+}
+.occ-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  font-size: 13.5px;
+}
+.occ-row + .occ-row {
+  border-top: 1px solid var(--line-1);
+}
+.occ-date {
+  width: 68px;
+  flex: none;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink-1);
+}
+.occ-desc {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.doc-task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+}
+.doc-task-item + .doc-task-item {
+  border-top: 1px solid var(--line-1);
+}
+.doc-chk {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  border: 1.6px solid var(--line-2);
+  margin-top: 2px;
+}
+.doc-chk.done {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: #fff;
+  display: grid;
+  place-items: center;
+}
+.doc-task-body {
+  flex: 1;
+  min-width: 0;
+}
+.doc-task-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-1);
+  line-height: 1.4;
+}
+.doc-task-src {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.op-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+}
+.op-row + .op-row {
+  border-top: 1px solid var(--line-1);
+}
+.op-body {
+  flex: 1;
+  min-width: 0;
+}
+.op-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+.op-meta {
+  font-size: 12px;
+  color: var(--ink-3);
+  margin-top: 2px;
+}
+.op-id {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+/* ── 3. http_fetch 外部请求审批卡与响应抽屉 ── */
+.http-box {
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  background: var(--bg-surface);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.http-url-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line-1);
+}
+.http-method {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 750;
+  padding: 2px 7px;
+  border-radius: 6px;
+  letter-spacing: 0.02em;
+  margin-top: 1px;
+}
+.http-method.get {
+  background: var(--sky-soft);
+  color: var(--sky);
+}
+.http-method.post {
+  background: var(--butter-soft);
+  color: var(--butter);
+}
+.http-method.del {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.http-url-txt {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+.http-host {
+  color: var(--ink-1);
+  font-weight: 700;
+}
+.http-path {
+  color: var(--ink-3);
+}
+.http-meta-rows {
+  padding: 0 12px;
+}
+.http-meta-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.http-meta-row + .http-meta-row {
+  border-top: 1px solid var(--line-1);
+}
+.http-meta-row .k {
+  width: 56px;
+  flex: none;
+  color: var(--ink-3);
+}
+.http-meta-row .v {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-1);
+  font-family: var(--mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+.http-body-wrap {
+  border-top: 1px solid var(--line-1);
+  padding: 8px 12px 10px;
+  background: var(--surface-hover);
+}
+.http-body-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--ink-3);
+  margin-bottom: 5px;
+}
+.http-body-toggle {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--brand-text);
+  cursor: pointer;
+}
+.http-pre {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--ink-1);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 76px;
+  overflow: hidden;
+}
+.http-pre.expanded {
+  max-height: 220px;
+  overflow-y: auto;
+}
+.http-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  margin-bottom: 10px;
+}
+.http-code {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 750;
+  padding: 2px 8px;
+  border-radius: 7px;
+}
+.http-code.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.http-code.err {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.http-copy-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: var(--bg-page);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+/* ── 4. read_image 视觉读图行与预览抽屉 ── */
+.tr-thumb {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  margin-right: 2px;
+}
+.img-preview-box {
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  background: var(--bg-page);
+  position: relative;
+  cursor: pointer;
+}
+.img-preview-box > svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.img-zoom-pill {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 99px;
+  background: rgba(24, 21, 18, 0.72);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+.img-zoom-pill svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+/* 手机帧内全屏看图浮层 */
+.img-lightbox {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  background: rgba(16, 14, 12, 0.92);
+  display: none;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 50px 16px 28px;
+  color: #fff;
+}
+.img-lightbox.open {
+  display: flex;
+}
+.img-lb-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+}
+.img-lb-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 99px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.img-lb-stage {
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+.img-lb-foot {
+  text-align: center;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+/* 非视觉模型友好提示卡 */
+.vision-fallback {
+  margin: 8px 0 4px;
+  padding: 11px 13px;
+  border-radius: 16px;
+  background: var(--bg-surface);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 42%, transparent);
+}
+.vision-fallback .vf-hd {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink-1);
+}
+.vision-fallback .vf-hd span[data-i] {
+  color: var(--warn);
+}
+.vision-fallback p {
+  margin: 5px 0 9px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+.vision-fallback .vf-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  background: var(--brand-soft);
+  color: var(--brand-text);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+/* 交互提示（可点击按钮反馈） */
+.interactive-btn {
+  cursor: pointer;
+  user-select: none;
+}
+.interactive-btn:active {
+  opacity: 0.78;
+}

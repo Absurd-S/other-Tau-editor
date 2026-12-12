@@ -1,0 +1,752 @@
+/* 四大场景专属样式：分享导出 / 长图预览 / 卡片置顶排序 / 番茄绑定 / 脉络直达 */
+
+/* ── 场景 1：分享与导出 / 长图预览 / 公开分享 ── */
+.export-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 9px;
+  margin-bottom: 14px;
+}
+.export-tile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 15px;
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  text-align: left;
+  transition:
+    background var(--tau-dur-fast),
+    border-color var(--tau-dur-fast);
+}
+.export-tile:active {
+  background: var(--tau-bg-hover);
+}
+.export-tile-text {
+  min-width: 0;
+  flex: 1;
+}
+.export-tile-title {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+.export-tile-sub {
+  display: block;
+  font-size: 11px;
+  color: var(--tau-ink-3);
+  margin-top: 1px;
+}
+
+.pub-status-card {
+  border-radius: 16px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  padding: 13px 14px;
+}
+.pub-status-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pub-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+.pub-pill.live {
+  background: var(--tau-ok-soft);
+  color: var(--tau-ok);
+}
+.pub-pill.draft {
+  background: var(--tau-bg-page);
+  color: var(--tau-ink-2);
+}
+.pub-pill.pair {
+  background: var(--tau-warn-soft);
+  color: var(--tau-warn);
+}
+
+.pub-url-box {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  background: var(--tau-bg-page);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--tau-font-mono);
+  font-size: 12px;
+  color: var(--tau-ink-1);
+}
+.pub-url-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pub-actions-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 7px;
+  margin-top: 11px;
+}
+.pub-mini-btn {
+  height: 36px;
+  border-radius: 11px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.pub-mini-btn:active {
+  background: var(--tau-bg-hover);
+}
+.pub-mini-btn.danger {
+  color: var(--tau-danger);
+  border-color: color-mix(in srgb, var(--tau-danger) 28%, var(--tau-line-1));
+}
+
+.quota-bar-wrap {
+  margin-top: 10px;
+}
+.quota-bar-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+  margin-bottom: 5px;
+}
+.quota-track {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--tau-bg-track);
+  overflow: hidden;
+}
+.quota-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--tau-accent);
+}
+
+.pair-code-box {
+  margin: 12px 0 8px;
+  display: flex;
+  justify-content: center;
+  gap: 7px;
+}
+.pair-digit {
+  width: 40px;
+  height: 48px;
+  border-radius: 12px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-page);
+  display: grid;
+  place-items: center;
+  font-family: var(--tau-font-mono);
+  font-size: 20px;
+  font-weight: 800;
+  color: var(--tau-ink-1);
+}
+
+/* 长图导出全屏预览页 */
+.img-export-stage {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding: 14px 16px 18px;
+  background: var(--tau-bg-page);
+}
+.img-export-stage::-webkit-scrollbar {
+  display: none;
+}
+
+.img-export-frame {
+  border-radius: 14px;
+  background: var(--exp-page);
+  box-shadow: var(--tau-shadow-card);
+  transition:
+    padding var(--tau-dur-fast),
+    background var(--tau-dur-fast);
+}
+.img-export-frame.pad-sm {
+  padding: 12px;
+}
+.img-export-frame.pad-md {
+  padding: 20px;
+}
+.img-export-frame.pad-lg {
+  padding: 28px;
+}
+
+.img-export-card {
+  background: var(--exp-surface);
+  border-radius: 12px;
+  padding: 18px 18px 15px;
+  color: var(--exp-ink-1);
+  border: 1px solid var(--exp-line);
+}
+.img-export-rule {
+  width: 24px;
+  height: 3px;
+  border-radius: 99px;
+  background: var(--exp-accent);
+  margin-bottom: 12px;
+}
+.img-export-title {
+  margin: 0 0 8px;
+  font-family: var(--tau-font-reading);
+  font-size: 16.5px;
+  font-weight: 800;
+  line-height: 1.38;
+  color: var(--exp-ink-1);
+}
+.img-export-body {
+  font-family: var(--tau-font-reading);
+  font-size: 13px;
+  line-height: 1.72;
+  color: var(--exp-ink-2);
+}
+.img-export-body p {
+  margin: 0 0 9px;
+}
+.img-export-quote {
+  border-left: 2.5px solid var(--exp-accent);
+  background: var(--exp-accent-soft);
+  padding: 7px 10px;
+  border-radius: 0 8px 8px 0;
+  font-size: 12px;
+  color: var(--exp-ink-1);
+  margin: 8px 0 10px;
+}
+.img-export-foot {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--exp-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--exp-ink-3);
+}
+
+.img-export-controls {
+  background: var(--tau-bg-surface);
+  border-top: 1px solid var(--tau-line-1);
+  padding: 12px 16px 24px;
+  flex-shrink: 0;
+}
+.ctrl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.ctrl-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tau-ink-2);
+}
+.theme-swatches {
+  display: flex;
+  gap: 8px;
+}
+.swatch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-page);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+}
+.swatch-btn.active {
+  border-color: var(--tau-accent);
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.swatch-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 99px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+}
+
+.toggle-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.mini-toggle {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-page);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+}
+.mini-toggle.active {
+  background: var(--tau-accent-soft);
+  border-color: transparent;
+  color: var(--tau-accent-text);
+}
+.export-footer-btns {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+/* ── 场景 2：卡片置顶与排序 ── */
+.sort-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  margin: 0 -6px 0 -2px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+  background: transparent;
+  transition:
+    background var(--tau-dur-fast),
+    color var(--tau-dur-fast);
+}
+.sort-trigger:hover,
+.sort-trigger:active {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+.sort-trigger.non-default {
+  color: var(--tau-accent-text);
+  font-weight: 700;
+}
+
+.pin-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7.5px;
+  border-radius: 999px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-size: 11px;
+  font-weight: 700;
+}
+.card-metric-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tau-ink-3);
+}
+.card-longpress-hint {
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  padding: 4px 0 8px;
+}
+
+/* ── 场景 3：番茄钟绑定待办 / 日程 ── */
+.todo-detail-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 8px 18px 10px;
+}
+.todo-circle {
+  width: 24px;
+  height: 24px;
+  margin-top: 2px;
+  border-radius: 99px;
+  border: 2px solid var(--tau-accent);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.todo-circle.done {
+  background: var(--tau-ok);
+  border-color: var(--tau-ok);
+  color: var(--tau-ink-inverse);
+}
+.todo-title-text {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.45;
+  color: var(--tau-ink-1);
+}
+.todo-title-text.done {
+  text-decoration: line-through;
+  color: var(--tau-ink-3);
+}
+.todo-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 18px 12px 53px;
+}
+.todo-prop-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  border: 1px solid var(--tau-line-1);
+}
+
+/* 详情页内「专注」条 */
+.focus-bind-card {
+  margin: 0 16px 12px;
+  padding: 12px 14px;
+  border-radius: 18px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-card);
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+.focus-bind-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  background: var(--tau-tag-5-soft);
+  color: var(--tau-tag-5);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.focus-bind-icon.live {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.focus-bind-main {
+  flex: 1;
+  min-width: 0;
+}
+.focus-bind-title {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+.focus-bind-sub {
+  display: block;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  margin-top: 1px;
+}
+
+.focus-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  font-size: 12.5px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  background: currentColor;
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* 番茄主页绑定条与预设行 */
+.pomo-hero-card {
+  border-radius: 20px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-card);
+  padding: 15px 16px;
+  margin: 8px 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.pomo-hero-num {
+  font-size: 27px;
+  font-weight: 800;
+  line-height: 1.05;
+  color: var(--tau-accent);
+}
+.pomo-bind-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: 16px;
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  margin-bottom: 12px;
+  text-align: left;
+}
+.pomo-bind-bar.bound {
+  border-color: color-mix(in srgb, var(--tau-accent) 42%, var(--tau-line-1));
+  background: color-mix(in srgb, var(--tau-accent-soft) 45%, var(--tau-bg-surface));
+}
+.pomo-bind-clear {
+  width: 24px;
+  height: 24px;
+  border-radius: 99px;
+  display: grid;
+  place-items: center;
+  color: var(--tau-ink-3);
+}
+.pomo-bind-clear:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+
+.pomo-preset-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--tau-line-2);
+}
+.pomo-preset-row:last-child {
+  border-bottom: 0;
+}
+.pomo-play-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 99px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+/* 沉浸专注页 */
+.focus-immersive {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--tau-bg-page);
+}
+.focus-center {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  padding: 0 24px 12px;
+}
+.focus-ring-wrap {
+  position: relative;
+  width: 218px;
+  height: 218px;
+}
+.focus-ring-inner {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.focus-clock {
+  font-size: 42px;
+  font-weight: 800;
+  line-height: 1;
+  color: var(--tau-ink-1);
+}
+.focus-sub {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tau-ink-3);
+  margin-top: 7px;
+}
+.focus-target-pill {
+  max-width: 280px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  box-shadow: var(--tau-shadow-card);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+.focus-target-pill span.trunc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.focus-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 28px;
+}
+.focus-pause-fab {
+  width: 60px;
+  height: 60px;
+  border-radius: 99px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  box-shadow: var(--tau-shadow-float);
+  display: grid;
+  place-items: center;
+}
+.focus-done-todo-card {
+  width: 100%;
+  border-radius: 16px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+}
+
+/* ── 场景 4：脉络跨实体直达与死链治理 ── */
+.ctx-section-head {
+  padding: 11px 0 8px;
+  border-bottom: 1px solid var(--tau-line-1);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--tau-ink-3);
+}
+.ctx-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 4px;
+  border-bottom: 1px solid var(--tau-line-2);
+  text-align: left;
+}
+.ctx-row:last-child {
+  border-bottom: 0;
+}
+.ctx-row.clickable:active {
+  background: var(--tau-bg-hover);
+  border-radius: 10px;
+}
+.ctx-kind {
+  width: 56px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ctx-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ctx-title.muted {
+  color: var(--tau-ink-3);
+}
+.ctx-readonly-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tau-ink-3);
+  background: var(--tau-bg-page);
+  padding: 2px 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.ctx-excerpt-drawer {
+  margin: -2px 0 10px 25px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--tau-bg-page);
+  border: 1px solid var(--tau-line-1);
+  font-size: 12.5px;
+  line-height: 1.62;
+  color: var(--tau-ink-2);
+}
+.ctx-excerpt-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+}
+.ctx-backlink-snippet {
+  margin: -4px 0 8px 25px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--tau-ink-3);
+}
+.ctx-backlink-snippet strong {
+  color: var(--tau-ink-1);
+}
+
+/* 闪卡预览小卡（脉络跳转目标） */
+.fc-preview-card {
+  background: var(--tau-bg-surface);
+  border-radius: 20px;
+  box-shadow: var(--tau-shadow-card);
+  padding: 16px;
+  margin-bottom: 12px;
+}
+.fc-field-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--tau-ink-3);
+  margin-bottom: 6px;
+}
+.fc-cloze {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-weight: 700;
+}

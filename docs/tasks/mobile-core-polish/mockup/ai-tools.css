@@ -1,0 +1,429 @@
+/*
+ * 真实移动端 AI 对话与工具卡片样式：
+ * 对齐 ChatMessages.tsx / ToolRow.tsx / ApprovalCard.tsx / ResultCard.tsx / parts.tsx / ChatComposer.tsx
+ */
+
+.chat-stream {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding: 10px 16px 16px;
+}
+.chat-stream::-webkit-scrollbar {
+  display: none;
+}
+
+.chat-user-bubble {
+  margin-left: auto;
+  max-width: 84%;
+  width: fit-content;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  border-radius: 18px 18px 6px 18px;
+  box-shadow: var(--tau-shadow-card);
+  padding: 10px 14px;
+  font-size: 14px;
+  line-height: 1.55;
+  margin-bottom: 14px;
+}
+
+.chat-assistant-text {
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--tau-ink-1);
+  margin: 8px 0 10px;
+}
+
+/* ToolTimeline 时间线行（淡墨无底色图标 + 动作「对象」+ 右侧计数 + 箭头） */
+.tl-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  width: calc(100% + 12px);
+  margin: 0 -6px;
+  padding: 0 6px;
+  border-radius: 12px;
+  text-align: left;
+  transition: background var(--tau-dur-fast);
+}
+.tl-row:active {
+  background: var(--tau-bg-surface-hover);
+}
+.tl-row-icon {
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  color: var(--tau-ink-3);
+  flex-shrink: 0;
+}
+.tl-row-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  color: var(--tau-ink-2);
+}
+.tl-row-title strong {
+  color: var(--tau-ink-1);
+  font-weight: 600;
+}
+.tl-row-meta {
+  font-size: 12.5px;
+  color: var(--tau-ink-3);
+  flex-shrink: 0;
+}
+.tl-row-chev {
+  color: var(--tau-ink-3);
+  flex-shrink: 0;
+}
+
+/* ApprovalCard（真实暖纸 surface + 1.5px warn 描边，内部同底色 tau-group 细描边） */
+.approval-card {
+  background: var(--tau-bg-surface);
+  border-radius: 20px;
+  padding: 14px;
+  margin: 8px 0 12px;
+  box-shadow:
+    inset 0 0 0 1.5px color-mix(in srgb, var(--tau-warn) 46%, transparent),
+    var(--tau-shadow-card);
+}
+.approval-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.approval-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+  line-height: 1.35;
+}
+.approval-sub {
+  font-size: 12px;
+  color: var(--tau-ink-3);
+  margin-top: 2px;
+}
+.approval-edit-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+/* FieldList（与容器同 surface 底色，仅 line-1 细描边与分割线） */
+.field-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  padding: 8px 13px;
+  font-size: 13px;
+}
+.field-k {
+  width: 42px;
+  flex-shrink: 0;
+  color: var(--tau-ink-3);
+  font-size: 12.5px;
+}
+.field-v {
+  flex: 1;
+  min-width: 0;
+  color: var(--tau-ink-1);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+/* 审批卡与详情内的富文本渲染预览区 */
+.md-preview-box {
+  padding: 11px 13px;
+  font-size: 13.5px;
+  line-height: 1.62;
+  color: var(--tau-ink-1);
+  position: relative;
+}
+.md-preview-box.clamped {
+  max-height: 112px;
+  overflow: hidden;
+}
+.md-preview-box.clamped::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 34px;
+  background: linear-gradient(180deg, transparent, var(--tau-bg-surface));
+  pointer-events: none;
+}
+.md-preview-box p {
+  margin: 0 0 6px;
+}
+.md-preview-box p:last-child {
+  margin-bottom: 0;
+}
+.md-preview-box h4 {
+  margin: 0 0 7px;
+  font-size: 14.5px;
+  font-weight: 800;
+  line-height: 1.4;
+  color: var(--tau-ink-1);
+}
+.md-preview-box ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+.md-preview-box li {
+  margin-bottom: 3px;
+}
+.md-preview-box strong {
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+
+.md-preview-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 13px;
+  border-top: 1px solid var(--tau-line-1);
+  font-size: 12px;
+  color: var(--tau-ink-3);
+}
+.md-preview-link {
+  color: var(--tau-accent-text);
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.approval-btns {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+.approval-btn-sec {
+  flex: 1;
+  height: 44px;
+  border-radius: 14px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+  background: var(--tau-bg-surface);
+}
+.approval-btn-sec:active {
+  background: var(--tau-bg-hover);
+}
+.approval-btn-pri {
+  flex: 1;
+  height: 44px;
+  border-radius: 14px;
+  font-size: 14px;
+  font-weight: 700;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+}
+.approval-btn-pri:active {
+  opacity: 0.85;
+}
+
+.approval-sub-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 6px;
+  padding: 2px 2px 0;
+}
+.approval-text-btn {
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  padding: 6px 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.approval-text-btn strong {
+  color: var(--tau-accent-text);
+  font-weight: 600;
+}
+
+/* 写入前「附带意见退回 AI」轻量反馈框 */
+.revise-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+}
+.revise-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.revise-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+}
+.revise-pill:active {
+  background: var(--tau-bg-hover);
+}
+
+/* ResultCard（精确对齐 ResultCard.tsx） */
+.result-card {
+  background: var(--tau-bg-surface);
+  border-radius: 18px;
+  padding: 12px 14px;
+  margin: 8px 0 12px;
+  box-shadow: var(--tau-shadow-card);
+}
+.result-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--tau-ink-3);
+}
+.result-view-btn {
+  margin-left: auto;
+  color: var(--tau-accent-text);
+  font-weight: 700;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.result-body {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  margin-top: 9px;
+  cursor: pointer;
+}
+.result-accent-bar {
+  width: 3.5px;
+  border-radius: 99px;
+  flex-shrink: 0;
+}
+.result-excerpt {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+  line-height: 1.5;
+}
+.result-excerpt.reverted {
+  color: var(--tau-ink-3);
+  text-decoration: line-through;
+  font-weight: 500;
+}
+
+.tau-chip-outline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+}
+
+.result-actions {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--tau-line-1);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.result-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+}
+.result-act-btn:active {
+  background: var(--tau-bg-hover);
+}
+.result-act-btn.danger {
+  color: var(--tau-danger);
+  margin-left: auto;
+}
+
+/* 底部真实 ChatComposer 栏 */
+.chat-composer {
+  padding: 8px 14px 22px;
+  background: var(--tau-bg-page);
+  flex-shrink: 0;
+}
+.chat-composer-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 8px 0 14px;
+  border-radius: 22px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-card);
+  color: var(--tau-ink-3);
+  font-size: 13.5px;
+}
+.chat-send-dot {
+  margin-left: auto;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  display: grid;
+  place-items: center;
+}
+
+/* RawData 折叠区 */
+.raw-toggle {
+  width: 100%;
+  height: 42px;
+  padding: 0 13px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--tau-ink-2);
+}
+.raw-pre {
+  margin: 0;
+  padding: 0 13px 12px;
+  font-family: var(--tau-font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--tau-ink-2);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}

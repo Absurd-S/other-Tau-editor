@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN" data-mode="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TXT AI 智能分章与 MOBI / AZW3 多格式扩展 · 交互设计稿</title>
+  <link rel="stylesheet" href="./mockup/base.css" />
+  <link rel="stylesheet" href="./txt-mobi-mockup/styles.css" />
+</head>
+<body>
+  <header class="doc-head">
+    <div class="doc-title">
+      <h1>TXT AI 智能分章与 MOBI / AZW3 扩展 · 交互设计稿</h1>
+      <p>默认规则零门槛 · AI 读样本自动识别 / 白话定制分章 · 实时目录与乱码预览 · 每书锁定 parse_options 保标注与 AI 索引对齐</p>
+    </div>
+    <div class="doc-controls">
+      <nav class="scenes" id="scenes" aria-label="交互场景">
+        <button data-scene="txt-import" class="on" type="button">1. TXT 导入与 AI 分章</button>
+        <button data-scene="mixed-import" type="button">2. 混合导入与 DRM 处理</button>
+        <button data-scene="library" type="button">3. 多格式统一书库</button>
+        <button data-scene="resplit" type="button">4. 阅读态与事后重分章</button>
+      </nav>
+      <div class="doc-btns">
+        <button class="mode-btn" id="btn-mode" type="button">深色</button>
+        <button class="mode-btn" id="btn-reset" type="button">重置</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="doc">
+    <div class="scene-banner" id="scene-banner"></div>
+    <div class="win" id="win">
+      <div id="app" class="app"></div>
+      <div id="layer">
+        <div id="dlg"></div>
+        <div id="toast"></div>
+      </div>
+    </div>
+
+    <section class="notes" aria-label="设计要点">
+      <article class="note">
+        <h3>AI 读样本 + 自然语言生成规则</h3>
+        <p>本地先抽取前 1,800 字与全书前中后 50 条疑似标题短行送给默认模型：可一键「AI 自动识别」，也可直接输入白话指令（如「按卷分、忽略开头目录」），返回结构化规则并立即对全文试跑预览。</p>
+      </article>
+      <article class="note">
+        <h3>每本书固化 <code>parse_options</code></h3>
+        <p>确认导入后，生效的编码、分章正则与字数上限写入该书的 <code>ebooks.parse_options</code>。后续打开阅读、重建 AI 索引与 MCP 读章均纯本地确定性执行，老书 CFI 与划线永不因默认规则演进而漂移。</p>
+      </article>
+      <article class="note">
+        <h3>零打扰与实时兜底校验</h3>
+        <p>导入 PDF / EPUB / MOBI / AZW3 保持零弹窗直入；仅当包含 TXT 时弹出分章预览（支持一键回车按默认规则导入）。自定义或 AI 生成的正则逐行匹配并跳过超长正文行，防 ReDoS 卡死。</p>
+      </article>
+      <article class="note">
+        <h3>MOBI / AZW3 与事后重分章保护</h3>
+        <p>MOBI / AZW3 直接复用 <code>foliate-js</code> 渲染与封面/元数据提取，遇 Kindle DRM 加密在导入预览即标红拦截。TXT 事后调整分章若已有标注，会明确提示通过原文前后文重定位并自动重建 AI 索引。</p>
+      </article>
+    </section>
+  </main>
+
+  <script src="./txt-mobi-mockup/data.js"></script>
+  <script src="./txt-mobi-mockup/app.js"></script>
+</body>
+</html>

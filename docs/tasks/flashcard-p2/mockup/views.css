@@ -1,0 +1,839 @@
+/* ── 真实 Tau 复习纸面（ReviewSession.tsx：顶边 2px 进度线 + 居中 720px 列 + 贴底 4 格评分条） ── */
+.rev-progress {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: transparent;
+  z-index: 4;
+}
+.rev-progress i {
+  display: block;
+  height: 100%;
+  background: var(--tau-accent);
+  transition: width 300ms;
+}
+.rev-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 42px;
+  padding: 14px 26px 0 20px;
+  flex: none;
+}
+.rev-queue-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 10px;
+  border-radius: 99px;
+  background: var(--tau-bg-hover);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.rev-stage {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  max-width: 720px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 24px 24px 16px;
+}
+.rev-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  color: var(--tau-ink-3);
+}
+.rev-question {
+  font-size: 20px;
+  line-height: 1.65;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+.rev-answer {
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--tau-line-2);
+  font-size: 15px;
+  line-height: 1.75;
+  color: var(--tau-ink-1);
+}
+.rev-dock {
+  flex: none;
+  max-width: 720px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 10px 24px 18px;
+}
+.rating-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+.rate-btn {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 9px 6px 8px;
+  border-radius: 12px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  transition: background 140ms;
+}
+.rate-btn:hover {
+  background: var(--tau-bg-hover);
+}
+.rate-btn.rec {
+  box-shadow: inset 0 0 0 1.5px var(--tau-info);
+}
+.rate-btn kbd {
+  position: absolute;
+  top: 6px;
+  right: 7px;
+  font:
+    10px/14px ui-monospace,
+    monospace;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-3);
+}
+.rate-btn b {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.rate-btn span {
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+}
+.key-hints {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: 9px;
+  font-size: 11px;
+  color: var(--tau-ink-3);
+  flex-wrap: wrap;
+}
+
+/* ── 真实非模态右侧抽屉（ReferenceDrawer） ── */
+.side-drawer {
+  width: 340px;
+  flex: none;
+  margin-left: 10px;
+  border-radius: 14px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-card);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.side-drawer-head {
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--tau-line-2);
+}
+.side-drawer-body {
+  padding: 14px 18px;
+  overflow-y: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ctx-para {
+  padding: 9px 11px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--tau-ink-2);
+}
+.ctx-para.hit {
+  background: var(--tau-accent-soft);
+  color: var(--tau-ink-1);
+}
+
+/* ── Scene 1: 真实阅读/PDF 纸面 + 原地轻浮层捕获 ── */
+.reader-col {
+  max-width: 720px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 28px 28px 40px;
+  position: relative;
+}
+.doc-p {
+  margin: 0 0 14px;
+  font-size: 14.5px;
+  line-height: 1.9;
+  color: var(--tau-ink-1);
+  position: relative;
+  padding: 5px 10px;
+  border-radius: 9px;
+}
+.doc-p.blk-hit {
+  background: var(--tau-bg-hover);
+}
+.doc-p .blk-id {
+  position: absolute;
+  left: -24px;
+  top: 9px;
+  font:
+    10px/1 ui-monospace,
+    monospace;
+  color: var(--tau-ink-3);
+  opacity: 0.7;
+}
+.sel-mark {
+  background: var(--tau-hl-orange);
+  border-bottom: 2px solid var(--tau-accent);
+  padding: 1px 2px;
+  border-radius: 3px;
+}
+.float-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  margin: 2px 0 10px;
+  border-radius: 11px;
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  box-shadow: var(--tau-shadow-float);
+}
+.float-pill .sep {
+  width: 1px;
+  height: 15px;
+  background: var(--tau-line-1);
+  margin: 0 4px;
+}
+.float-pill button {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 500;
+}
+.float-pill button:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+.float-pill button.accent {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-weight: 600;
+}
+.swatch {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  display: inline-block;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  margin: 0 2px;
+}
+
+.capture-popover {
+  width: 356px;
+  flex: none;
+  margin-left: 10px;
+  border-radius: 14px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-card);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+}
+.anchor-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  background: var(--tau-bg-hover);
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+}
+.anchor-chip strong {
+  color: var(--tau-ink-1);
+  font-weight: 600;
+}
+.field-lbl {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+  margin-bottom: 5px;
+  display: block;
+}
+.cloze-slot {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 7px;
+  margin: 0 2px;
+  border-radius: 6px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  border-bottom: 1.5px solid var(--tau-accent);
+  font-weight: 600;
+  font-size: 0.94em;
+}
+.cloze-slot.c2 {
+  background: var(--tau-info-soft);
+  color: var(--tau-info);
+  border-bottom-color: var(--tau-info);
+}
+.cloze-slot.c3 {
+  background: var(--tau-tag-3-soft);
+  color: var(--tau-tag-3);
+  border-bottom-color: var(--tau-tag-3);
+}
+
+/* ── Scene 3: TTS 与同源子卡 ── */
+.tts-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 99px;
+  background: var(--tau-bg-hover);
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+  font-weight: 500;
+}
+.tts-pill.on {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-weight: 600;
+}
+.tts-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 13px;
+}
+.tts-wave i {
+  width: 2.5px;
+  border-radius: 99px;
+  background: currentColor;
+  display: block;
+}
+.tts-wave.playing i {
+  animation: wavePulse 0.8s ease-in-out infinite alternate;
+}
+.tts-wave.playing i:nth-child(2) {
+  animation-delay: 0.16s;
+}
+.tts-wave.playing i:nth-child(3) {
+  animation-delay: 0.32s;
+}
+@keyframes wavePulse {
+  from {
+    height: 4px;
+    opacity: 0.45;
+  }
+  to {
+    height: 13px;
+    opacity: 1;
+  }
+}
+
+/* ── Scene 4: 真实 Dialog 形态的 AI 制卡可控化与去重 ── */
+.dialog-stage {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  background: var(--tau-overlay);
+  position: relative;
+}
+.tau-dialog {
+  width: 100%;
+  max-width: 960px;
+  max-height: 580px;
+  border-radius: 16px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-float);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.tau-dialog-head {
+  padding: 15px 22px 12px;
+  border-bottom: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.tau-dialog-controls {
+  padding: 10px 22px;
+  background: var(--tau-bg-surface);
+  border-bottom: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tau-dialog-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tau-dialog-foot {
+  padding: 12px 22px;
+  border-top: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cand-row {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cand-row.is-dup {
+  border-color: rgba(163, 140, 77, 0.5);
+}
+.cand-row.skipped {
+  opacity: 0.58;
+}
+.dup-diff {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: var(--tau-bg-hover);
+  border: 1px solid var(--tau-line-2);
+  font-size: 12px;
+}
+.dup-diff h5 {
+  margin: 0 0 4px;
+  font-size: 11px;
+  color: var(--tau-ink-3);
+  font-weight: 600;
+}
+
+/* ── Scene 5: 真实总览纸面 + 右侧停靠 RightChatPanel（三工具单一职责） ── */
+.tree-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px 60px;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+}
+.tree-row:hover {
+  background: var(--tau-bg-hover);
+}
+.mix-bar {
+  display: flex;
+  height: 6px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--tau-bg-track);
+  gap: 1px;
+}
+.mix-bar i {
+  display: block;
+  height: 100%;
+}
+.dock-chat {
+  width: 420px;
+  flex: none;
+  margin-left: 10px;
+  border-radius: 14px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-card);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.chat-head {
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.chat-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* 1:1 对齐 @tau/chat-ui FoldRow：无底无框，hover 淡墨，展开左缘 2px 引线 */
+.fold-row {
+  margin-left: -6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px 0 6px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  text-align: left;
+  transition:
+    background 140ms,
+    color 140ms;
+}
+.fold-row:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+.fold-row .ok {
+  color: var(--tau-ok);
+  font-weight: 700;
+}
+.fold-row .meta {
+  color: var(--tau-ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.fold-row .chev {
+  color: var(--tau-ink-3);
+  font-size: 11px;
+  transition: transform 160ms;
+}
+.fold-row.open .chev {
+  transform: rotate(90deg);
+}
+.fold-body {
+  margin: 2px 0 4px 5px;
+  padding-left: 14px;
+  border-left: 2px solid var(--tau-line-1);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+}
+
+/* 1:1 对齐 @tau/chat-ui ToolCard / ProductCard / TodoOperationRenderer */
+.tool-card {
+  border-radius: 12px;
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  overflow: hidden;
+}
+.tool-product {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+}
+.tool-icon-box {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-2);
+  display: grid;
+  place-items: center;
+  font-size: 15px;
+  flex: none;
+}
+.tool-op-head {
+  padding: 12px 14px 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tool-op-body {
+  padding: 6px 14px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tool-val-pill {
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--tau-bg-hover);
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  line-height: 1.55;
+}
+.tool-pill-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-2);
+  font-size: 11px;
+  font-weight: 500;
+}
+.doc-ref-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+  font-size: 12px;
+  font-weight: 500;
+  border-bottom: 1px solid var(--tau-line-1);
+}
+.doc-ref-pill:hover {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.chat-composer {
+  margin: 8px 14px 14px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  font-size: 12px;
+  color: var(--tau-ink-3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* ── Scene 6: 1:1 还原真实移动端（3D 堆叠纸卡 + 四色实底评分 + 真实 BottomSheet + 统计页） ── */
+.mobile-showcase {
+  display: grid;
+  grid-template-columns: repeat(3, 336px);
+  justify-content: center;
+  gap: 22px;
+  padding: 6px 0 12px;
+}
+@media (max-width: 1120px) {
+  .mobile-showcase {
+    grid-template-columns: repeat(auto-fit, 330px);
+  }
+}
+.phone {
+  width: 336px;
+  height: 676px;
+  border-radius: 40px;
+  overflow: hidden;
+  border: 6px solid var(--tau-ink-1);
+  background: var(--tau-bg-page);
+  box-shadow: var(--tau-shadow-float);
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+.phone-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 20px 2px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+.phone-notch {
+  width: 76px;
+  height: 18px;
+  border-radius: 99px;
+  background: var(--tau-ink-1);
+  opacity: 0.9;
+}
+.m-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px;
+}
+.m-round-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 99px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-card);
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  color: var(--tau-ink-1);
+  font-weight: 700;
+  flex: none;
+}
+.m-pill-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 99px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-card);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--tau-ink-2);
+}
+.m-pill-btn.on {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  box-shadow: none;
+}
+.m-prog {
+  height: 5px;
+  margin: 0 16px;
+  border-radius: 99px;
+  background: rgba(67, 57, 44, 0.08);
+  overflow: hidden;
+}
+.m-prog i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--tau-accent);
+}
+
+.m-deck-wrap {
+  flex: 1;
+  min-height: 0;
+  padding: 14px 18px 18px;
+  position: relative;
+  display: flex;
+}
+.m-ghost-2,
+.m-ghost-1 {
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  top: 14px;
+  bottom: 18px;
+  border-radius: 26px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-card);
+}
+.m-ghost-2 {
+  transform: translateY(13px) scale(0.955);
+  opacity: 0.45;
+}
+.m-ghost-1 {
+  transform: translateY(6.5px) scale(0.978);
+  opacity: 0.72;
+}
+.m-paper-card {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  border-radius: 26px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-card);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.m-card-stripe {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--tau-accent);
+  opacity: 0.9;
+  margin-bottom: 12px;
+  flex: none;
+}
+.m-ref-pill {
+  margin-top: auto;
+  padding: 9px 12px;
+  border-radius: 14px;
+  background: var(--tau-bg-hover);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+  font-weight: 600;
+}
+.m-rate-dock {
+  padding: 4px 18px 18px;
+  flex: none;
+}
+.m-cta {
+  width: 100%;
+  padding: 13px;
+  border-radius: 17px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  font-size: 14.5px;
+  font-weight: 800;
+  box-shadow: var(--tau-shadow-lift);
+}
+.m-rates-4 {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+.m-rate-pill {
+  padding: 9px 4px;
+  border-radius: 16px;
+  color: var(--tau-ink-inverse);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+}
+.m-rate-pill b {
+  font-size: 13px;
+  font-weight: 800;
+}
+.m-rate-pill small {
+  font-size: 9.5px;
+  font-weight: 700;
+  opacity: 0.88;
+}
+
+.m-card {
+  background: var(--tau-bg-surface);
+  border-radius: 22px;
+  padding: 14px 16px;
+  box-shadow: var(--tau-shadow-card);
+}
+.m-scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--tau-overlay);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.m-sheet {
+  background: var(--tau-bg-surface);
+  border-radius: 26px 26px 0 0;
+  padding: 10px 18px 20px;
+  box-shadow: var(--tau-shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.m-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--tau-bg-track);
+  margin: 0 auto 2px;
+}

@@ -1,0 +1,661 @@
+/* 第一批移动 AI 工具与 MCP 交互补充样式：复用 tools.css / caps.css / sync.css，仅补真实新增组件 */
+
+/* 长对话帧支持在手机框内平滑滚动，不裁断底部卡片 */
+.v-thread {
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding-bottom: 12px;
+}
+.v-thread::-webkit-scrollbar {
+  display: none;
+}
+
+/* 字段行多行换行时留出上下呼吸感，不紧贴分隔线 */
+.kv .r {
+  padding: 9px 0;
+  line-height: 1.5;
+  align-items: flex-start;
+}
+.kv .r span:first-child {
+  line-height: 1.6;
+}
+.kv .r .diff-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.kv .r .diff-stack s {
+  display: block;
+  margin-right: 0;
+  font-size: 13.5px;
+}
+
+/* ── 1. 富文本草稿确认卡（对齐真实 ApprovalCard.tsx noteDraft） ── */
+.nd {
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  background: var(--bg-surface);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.nd-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--line-1);
+}
+.nd-title {
+  width: 100%;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink-1);
+  line-height: 1.4;
+}
+.nd-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  box-shadow: inset 0 0 0 1px var(--line-1);
+}
+.nd-body {
+  position: relative;
+  padding: 10px 13px;
+  max-height: 98px;
+  overflow: hidden;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--ink-2);
+}
+.nd-body b {
+  display: block;
+  color: var(--ink-1);
+  font-weight: 650;
+  margin-bottom: 2px;
+}
+.nd-body::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 36px;
+  background: linear-gradient(transparent, var(--bg-surface));
+  pointer-events: none;
+}
+.nd-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px 11px;
+  border-top: 1px solid var(--line-1);
+}
+.nd-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--brand-text);
+  padding: 3px 6px;
+}
+
+/* 富文本草稿两排确认按钮（拒绝 + 提意见 / 全宽允许） */
+.ap .bts-note {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ap .bts-note .row2 {
+  display: flex;
+  gap: 8px;
+}
+.ap .bts-note .row2 > span {
+  flex: 1;
+  height: 44px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 15px;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  color: var(--ink-1);
+}
+.ap .bts-note .row2 > span.soft {
+  box-shadow: none;
+  background: var(--brand-soft);
+  color: var(--brand-text);
+}
+.ap .bts-note .go {
+  width: 100%;
+  height: 46px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  font-size: 15.5px;
+  font-weight: 600;
+  background: var(--brand);
+  color: var(--ink-inv);
+}
+
+/* 彩色圆点标签胶囊（对齐真实 tagToneVars；同时保护不被 tools.css 的 .kv .r span 规则覆盖） */
+.tag-pill,
+.kv .r .tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  flex: none;
+  white-space: nowrap;
+  padding: 2px 9px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 600;
+}
+.tag-pill i {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  flex: none;
+}
+.tag-pill.t1,
+.kv .r .tag-pill.t1 {
+  background: var(--sage-soft);
+  color: var(--sage);
+}
+.tag-pill.t1 i {
+  background: var(--sage);
+}
+.tag-pill.t2,
+.kv .r .tag-pill.t2 {
+  background: var(--sky-soft);
+  color: var(--sky);
+}
+.tag-pill.t2 i {
+  background: var(--sky);
+}
+.tag-pill.t3,
+.kv .r .tag-pill.t3 {
+  background: var(--lilac-soft);
+  color: var(--lilac);
+}
+.tag-pill.t3 i {
+  background: var(--lilac);
+}
+.tag-pill.t4,
+.kv .r .tag-pill.t4 {
+  background: var(--butter-soft);
+  color: var(--butter);
+}
+.tag-pill.t4 i {
+  background: var(--butter);
+}
+
+/* ── 2. 长文写入结果卡（对齐真实 ResultCard.tsx NoteWriteResultCard） ── */
+.rc.note {
+  box-shadow: inset 0 0 0 1px var(--line-1);
+}
+.rc .nbadge {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  margin-top: 2px;
+  background: var(--brand-soft);
+  color: var(--brand-text);
+}
+.rc .nbadge.sky {
+  background: var(--sky-soft);
+  color: var(--sky);
+}
+.rc .nbadge.sage {
+  background: var(--sage-soft);
+  color: var(--sage);
+}
+.rc .nbadge.lilac {
+  background: var(--lilac-soft);
+  color: var(--lilac);
+}
+.rc .nbadge.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.rc .nbadge.mute {
+  background: var(--bg-page);
+  color: var(--ink-3);
+}
+.rc .excerpt {
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ink-2);
+  margin-top: 3px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.rc-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-1);
+}
+.rc-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-2);
+  box-shadow: inset 0 0 0 1px var(--line-1);
+}
+.rc-act.del {
+  margin-left: auto;
+  box-shadow: none;
+  color: var(--danger);
+}
+
+/* ── 3. 实时番茄互动卡（pomodoro_control 运行态） ── */
+.rc.pomo-live {
+  box-shadow: inset 0 0 0 1px var(--line-1);
+}
+.pomo-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--brand);
+  flex: none;
+  animation: pomoPulse 1.6s ease-in-out infinite;
+}
+.pomo-dot.paused {
+  background: var(--warn);
+  animation: none;
+}
+@keyframes pomoPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+}
+.pomo-clock {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink-1);
+  font-variant-numeric: tabular-nums;
+}
+.rc-cta-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.rc-cta-btn {
+  flex: 1;
+  height: 38px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 13.5px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.rc-cta-btn.pri {
+  background: var(--brand);
+  color: var(--ink-inv);
+}
+.rc-cta-btn.out {
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  color: var(--ink-1);
+}
+
+/* ── 4. 直达入口卡（对齐真实 FlashcardPracticeCard → OpenTargetCard） ── */
+.rc.cta {
+  box-shadow: inset 0 0 0 1px var(--line-1);
+}
+.rc.cta .nbadge {
+  width: 28px;
+  height: 28px;
+  border-radius: 10px;
+}
+.rc.cta .meta-line {
+  font-size: 13px;
+  color: var(--ink-3);
+  margin-top: 2px;
+}
+.rc.cta .full-cta {
+  margin-top: 10px;
+  width: 100%;
+  height: 38px;
+  border-radius: 12px;
+  background: var(--brand);
+  color: var(--ink-inv);
+  font-size: 13.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+/* ── 5. 双向内容连接（add / remove_content_link） ── */
+.link-box {
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  border-radius: 14px;
+  overflow: hidden;
+  margin-top: 8px;
+}
+.ap .link-box {
+  margin-top: 0;
+  margin-bottom: 12px;
+}
+.link-end {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  font-size: 14.5px;
+}
+.link-end + .link-end {
+  border-top: 1px solid var(--line-1);
+}
+.link-end .tt {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.link-end .kind {
+  flex: none;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.link-mid {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  font-size: 12px;
+  color: var(--ink-3);
+  border-top: 1px solid var(--line-1);
+  border-bottom: 1px solid var(--line-1);
+  background: var(--surface-hover);
+}
+
+/* ── 6. 番茄详情抽屉双栏摘要 ── */
+.pomo-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.pomo-stat {
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  border-radius: 14px;
+  padding: 10px 12px;
+}
+.pomo-stat small {
+  display: block;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+.pomo-stat b {
+  display: block;
+  font-size: 18px;
+  font-weight: 700;
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
+.pomo-stat span {
+  display: block;
+  font-size: 12px;
+  color: var(--ink-3);
+  margin-top: 1px;
+}
+
+/* ── 7. 意见重写抽屉（对齐真实 ApprovalCard revise sheet） ── */
+.rev-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rev-chips span {
+  padding: 5px 11px;
+  border-radius: 99px;
+  font-size: 13px;
+  color: var(--ink-2);
+  box-shadow: inset 0 0 0 1px var(--line-1);
+}
+.rev-chips span.on {
+  background: var(--brand-soft);
+  color: var(--brand-text);
+  box-shadow: none;
+  font-weight: 600;
+}
+.rev-area {
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--line-1);
+  padding: 10px 12px;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--ink-1);
+  min-height: 82px;
+}
+
+/* ── 8. MCP JSON 导入（对齐 sync.css + caps.css） ── */
+.json-card {
+  background: var(--bg-surface);
+  margin: 0 16px;
+  border-radius: 16px;
+  padding: 12px 14px;
+}
+.json-ta {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--ink-1);
+}
+.imp-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 13px 14px;
+  position: relative;
+}
+.imp-item + .imp-item::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 0;
+  border-top: 1px solid var(--line-2);
+}
+.imp-item.skip {
+  opacity: 0.72;
+}
+.imp-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.imp-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.imp-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.imp-item.skip .imp-name {
+  color: var(--ink-2);
+}
+.imp-url {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.imp-meta {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.imp-err {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--danger);
+}
+.imp-chk {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1.8px solid var(--ink-3);
+  display: grid;
+  place-items: center;
+  margin-top: 1px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.imp-chk.on {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: var(--ink-inv);
+}
+.imp-skip-mark {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--bg-page);
+  color: var(--ink-3);
+  display: grid;
+  place-items: center;
+  margin-top: 1px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.imp-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 3px 7px;
+  border-radius: 99px;
+  white-space: nowrap;
+}
+.imp-badge.new {
+  background: var(--sage-soft);
+  color: var(--sage);
+}
+.imp-badge.over {
+  background: var(--butter-soft);
+  color: var(--butter);
+}
+.imp-badge.skip {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.nav .txt.brand {
+  cursor: pointer;
+}
+
+/* 概览总表卡片宽度扩展 */
+.cards.wide {
+  max-width: 1240px;
+}
+.spec-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.spec-table th,
+.spec-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line-1);
+  vertical-align: top;
+}
+.spec-table th {
+  font-size: 12px;
+  color: var(--ink-3);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.spec-table td.mono-col {
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--ink-1);
+}
+.spec-table tr:last-child td {
+  border-bottom: 0;
+}
+.pill-risk {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.pill-risk.r {
+  background: var(--bg-page);
+  color: var(--ink-3);
+}
+.pill-risk.w {
+  background: var(--butter-soft);
+  color: var(--butter);
+}
+.pill-risk.d {
+  background: var(--danger-soft);
+  color: var(--danger);
+}

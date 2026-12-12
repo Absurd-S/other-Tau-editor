@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper" data-mode="light" data-build="full">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tau 移动端核心体验补强 · 可交互高保真设计稿</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="../../../../packages/themes/src/tokens.css" />
+  <link rel="stylesheet" href="base.css" />
+  <link rel="stylesheet" href="components.css" />
+  <link rel="stylesheet" href="sheets.css" />
+  <link rel="stylesheet" href="ai-tools.css" />
+</head>
+<body>
+  <div class="workbench" id="workbench">
+    <header class="wb-header">
+      <div class="wb-top">
+        <div class="wb-brand">
+          <span class="wb-logo" aria-hidden="true">τ</span>
+          <div class="wb-brand-text">
+            <h1>Tau 移动端核心体验补强</h1>
+            <p class="wb-sub">标签筛选 · 即时分类搜索 · AI 写卡片/日记 · 项目文章引用修复</p>
+          </div>
+        </div>
+        <div class="wb-controls">
+          <div class="seg-group" role="tablist" aria-label="切换客户端版本">
+            <button type="button" class="seg-btn active" data-build="full" role="tab" aria-selected="true">
+              完整版（含 AI）
+            </button>
+            <button type="button" class="seg-btn" data-build="ios-no-ai" role="tab" aria-selected="false">
+              iOS 非满血版（无 AI）
+            </button>
+          </div>
+          <button type="button" class="wb-btn" id="themeToggle" aria-label="切换浅色或深色主题">
+            <span class="wb-theme-dot" aria-hidden="true"></span>
+            <span id="themeLabel">深色主题</span>
+          </button>
+          <button type="button" class="wb-btn" id="resetBtn" title="重置当前场景交互状态">
+            重置状态
+          </button>
+        </div>
+      </div>
+
+      <nav class="wb-nav-row" aria-label="功能场景">
+        <span class="wb-row-label">场景</span>
+        <div class="pill-strip" id="sceneNav"></div>
+      </nav>
+
+      <div class="wb-nav-row wb-substate-row" id="substateBar" aria-label="子状态">
+        <span class="wb-row-label">状态</span>
+        <div class="pill-strip" id="substateNav"></div>
+      </div>
+    </header>
+
+    <div class="wb-brief" id="sceneBrief"></div>
+
+    <main class="wb-stage">
+      <section class="phone-col" aria-label="移动端高保真预览">
+        <div class="phone-frame" id="phoneFrame">
+          <div class="phone-statusbar" aria-hidden="true">
+            <span class="sb-time">21:54</span>
+            <span class="sb-island"></span>
+            <span class="sb-icons">5G · 88%</span>
+          </div>
+          <div class="phone-screen" id="phoneScreen"></div>
+          <div class="phone-sheet-host" id="phoneSheetHost"></div>
+          <div class="phone-toast-host" id="phoneToastHost" role="status" aria-live="polite"></div>
+          <div class="phone-home-indicator" aria-hidden="true"></div>
+        </div>
+      </section>
+
+      <aside class="spec-col" id="specPanel" aria-label="交互说明与 iOS 差异核对"></aside>
+    </main>
+  </div>
+
+  <script src="icons.js"></script>
+  <script src="data.js"></script>
+  <script src="scene-tags.js"></script>
+  <script src="scene-search.js"></script>
+  <script src="scene-ai.js"></script>
+  <script src="scene-project.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

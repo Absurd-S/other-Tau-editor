@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper" data-mode="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Tau 闪卡 P2 差异化能力 · 交互设计稿</title>
+<link rel="stylesheet" href="mockup/base.css" />
+<link rel="stylesheet" href="mockup/views.css" />
+</head>
+<body>
+<header class="doc-head">
+  <div class="doc-title">
+    <h1>闪卡 P2 差异化能力 <span class="head-badge">交互设计稿</span></h1>
+    <p>划词制卡与块级回跳 · 分组 Cloze / 双向卡 / TTS · AI 制卡去重与薄弱点诊断联动</p>
+  </div>
+  <nav class="scenes" id="scenes" aria-label="设计稿场景切换">
+    <button type="button" data-scene="capture" class="on">1. 划词制卡</button>
+    <button type="button" data-scene="jumpback">2. 块级回跳</button>
+    <button type="button" data-scene="cloze">3. 分组 Cloze / 双向 / TTS</button>
+    <button type="button" data-scene="aigen">4. AI 可控与去重</button>
+    <button type="button" data-scene="aidiag">5. AI 薄弱点联动</button>
+    <button type="button" data-scene="mobile">6. 移动端对齐</button>
+  </nav>
+  <div class="head-actions">
+    <button type="button" class="mode-btn" id="resetBtn" title="重置示例状态">重置</button>
+    <button type="button" class="mode-btn" id="modeBtn">深色</button>
+  </div>
+</header>
+
+<main class="doc">
+  <div class="scene-banner" id="sceneBanner"></div>
+  <div id="stage"></div>
+
+  <section class="notes" aria-label="P2 核心差异化要点">
+    <div class="note">
+      <h3>① 编辑器 / PDF / 伴读三端划词直制</h3>
+      <p>复用 Tau 现有选区浮动条与伴读剪藏：选中文字一键生成挖空、问答或双向卡，自动写入块号 / PDF 标注 ID / 网页剪藏锚点，不离开原文即可 <code>⌘↵</code> 入库。</p>
+    </div>
+    <div class="note">
+      <h3>① 块级回跳与原处语境抽屉</h3>
+      <p>复习翻面自带结构化出处锚点：轻点先在右侧非模态抽屉查看命中块及前后语境，点击「跳回原处」经 <code>openEntity</code> / <code>openMaterial</code> 直达高亮块或 PDF 标注，并可一键返回保活复习队列。</p>
+    </div>
+    <div class="note">
+      <h3>② 分组 Cloze + 双向卡 + 同源自动搁置</h3>
+      <p>支持 <code>c1 / c2 / c3</code> 分组拆卡与正反双向联卡，共享 <code>siblingGroupId</code>；同日复习任一子卡时自动给其余同源卡写入 <code>buriedUntil</code>（复用 P1 搁置机制）防剧透。</p>
+    </div>
+    <div class="note">
+      <h3>② Tau 原生 TTS 语音朗读</h3>
+      <p>直接对接现有插件 TTS 服务（未配插件时优雅降级至系统 Web Speech），复习卡面支持快捷键 <b>R</b> 重播、语速切换，以及正面 / 翻面自动朗读策略。</p>
+    </div>
+    <div class="note">
+      <h3>③ AI 制卡可控化 + 已有卡组去重</h3>
+      <p>生成前可控粒度、题型倾向与考察风格；生成时比对目标卡组及子树已有闪卡，对撞题卡展开原卡（含 FSRS 稳定度）对照，支持「跳过」「合并补充（保进度）」「仍作新卡」。</p>
+    </div>
+    <div class="note">
+      <h3>③ 停靠式 AI 薄弱点诊断（三工具单一职责）</h3>
+      <p>复用右侧 <code>RightChatPanel</code>：<code>flashcard_query(diagnosis)</code> 只查数据，<code>flashcard_prepare_practice</code> 只建专练入口，<code>flashcard_manage</code> 唯一负责写卡与拆卡并走统一审批流。</p>
+    </div>
+  </section>
+</main>
+
+<div id="modalRoot"></div>
+<div id="toastRoot" class="toast-stack" aria-live="polite"></div>
+
+<script src="mockup/data.js"></script>
+<script src="mockup/scene-capture.js"></script>
+<script src="mockup/scene-cards.js"></script>
+<script src="mockup/scene-ai.js"></script>
+<script src="mockup/scene-mobile.js"></script>
+<script src="mockup/main.js"></script>
+</body>
+</html>

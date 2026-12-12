@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper" data-mode="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tau 同步设置与多端同步体验 · 高保真可交互设计稿</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="layout.css" />
+</head>
+<body>
+  <div class="workbench" id="workbench">
+    <header class="wb-header">
+      <div class="wb-top">
+        <div class="wb-brand">
+          <span class="wb-logo" aria-hidden="true">τ</span>
+          <div class="wb-brand-text">
+            <h1>Tau 同步设置与多端同步体验</h1>
+            <p class="wb-sub">覆盖同步（整库快照覆盖） × 增量同步（多端实时增量融合） · 高保真可交互原型</p>
+          </div>
+        </div>
+        <div class="wb-controls">
+          <div class="seg-group" role="tablist" aria-label="切换平台">
+            <button type="button" class="seg-btn active" data-platform="desktop" role="tab" aria-selected="true">
+              桌面端 Desktop
+            </button>
+            <button type="button" class="seg-btn" data-platform="mobile" role="tab" aria-selected="false">
+              移动端 Mobile
+            </button>
+          </div>
+          <button type="button" class="wb-btn" id="themeToggle" aria-label="切换浅色或深色主题">
+            <span class="wb-theme-dot" aria-hidden="true"></span>
+            <span id="themeLabel">深色主题</span>
+          </button>
+          <button type="button" class="wb-btn" id="resetSceneBtn" title="重置当前演示中的交互状态">
+            重置状态
+          </button>
+        </div>
+      </div>
+
+      <nav class="wb-nav-row" aria-label="场景导航">
+        <span class="wb-row-label">场景</span>
+        <div class="pill-strip" id="sceneNav"></div>
+      </nav>
+
+      <div class="wb-nav-row wb-substate-row" id="substateBar" aria-label="子状态切换">
+        <span class="wb-row-label">状态</span>
+        <div class="pill-strip" id="substateNav"></div>
+      </div>
+    </header>
+
+    <div class="wb-brief" id="sceneBrief"></div>
+
+    <main class="wb-stage" id="stageRoot" aria-live="polite"></main>
+  </div>
+
+  <!-- 桌面端轻量问号 Popover -->
+  <div class="help-popover hidden" id="helpPopover" role="dialog" aria-modal="false" aria-label="说明">
+    <div class="help-popover-head">
+      <h3 class="help-popover-title" id="helpPopoverTitle"></h3>
+      <button type="button" class="icon-close-btn" id="helpPopoverClose" aria-label="关闭说明">×</button>
+    </div>
+    <div class="help-popover-body" id="helpPopoverBody"></div>
+  </div>
+
+  <!-- 桌面端通用模态弹窗 -->
+  <div class="modal-backdrop hidden" id="desktopModalBackdrop" aria-hidden="true">
+    <div class="modal-dialog" id="desktopModalDialog" role="dialog" aria-modal="true" aria-labelledby="desktopModalTitle">
+      <div class="modal-head">
+        <div class="modal-head-text">
+          <h3 class="modal-title" id="desktopModalTitle"></h3>
+          <p class="modal-subtitle hidden" id="desktopModalSubtitle"></p>
+        </div>
+        <button type="button" class="icon-close-btn" id="desktopModalClose" aria-label="关闭弹窗">×</button>
+      </div>
+      <div class="modal-body" id="desktopModalBody"></div>
+      <div class="modal-foot" id="desktopModalFoot"></div>
+    </div>
+  </div>
+
+  <!-- 全局轻提示 Toast -->
+  <div class="toast-host" id="toastHost" role="status" aria-live="polite"></div>
+
+  <script src="help-content.js"></script>
+  <script src="data.js"></script>
+  <script src="desktop-setup.js"></script>
+  <script src="desktop-daily.js"></script>
+  <script src="mobile-scenes.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

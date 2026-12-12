@@ -1,0 +1,193 @@
+/*
+ * 对齐 packages/themes/src/tokens.css + apps/mobile/src/styles.css（paper 暖纸浅/深双模式）
+ * index.html 同时引入 ../../../../../packages/themes/src/tokens.css；
+ * 本文件保证独立打开 HTML 或任意目录静态服务时都具备完整主题变量与移动端尺度变量。
+ */
+
+:root {
+  --tau-radius-sm: 8px;
+  --tau-radius-md: 12px;
+  --tau-radius-lg: 16px;
+  --radius-card: 20px;
+  --radius-sheet: 30px;
+
+  --tau-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-bounce: cubic-bezier(0.34, 1.56, 0.5, 1);
+  --tau-dur-fast: 160ms;
+  --tau-dur-normal: 240ms;
+
+  --tau-font:
+    -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei",
+    sans-serif;
+  --tau-font-reading:
+    "LXGW WenKai Screen", "PingFang SC", "Hiragino Sans GB", -apple-system, sans-serif;
+  --tau-font-mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+
+  --tau-text-hero: 26px;
+  --tau-text-title-lg: 22px;
+  --tau-text-title: 17px;
+  --tau-text-body-lg: 16px;
+  --tau-text-body: 15px;
+  --tau-text-meta: 14px;
+  --tau-text-sm: 13px;
+  --tau-text-micro: 12px;
+  --tau-text-tiny: 11px;
+}
+
+/* 主题「暖纸」· 浅色（晨） */
+[data-theme="paper"][data-mode="light"] {
+  color-scheme: light;
+
+  --tau-bg-page: #f3eee2;
+  --tau-bg-surface: #fffdf9;
+  --tau-bg-surface-hover: #f6f3ef;
+  --tau-bg-track: #e0d6c3;
+
+  --tau-bg-hover: rgba(67, 57, 44, 0.05);
+  --tau-bg-press: rgba(67, 57, 44, 0.09);
+  --tau-bg-selected: rgba(217, 119, 87, 0.12);
+
+  --tau-ink-1: #43392c;
+  --tau-ink-2: #6a5c49;
+  --tau-ink-3: #a89a85;
+  --tau-ink-inverse: #fff8ef;
+
+  --tau-line-1: #e9e1d2;
+  --tau-line-2: rgba(233, 225, 210, 0.55);
+
+  --tau-accent: hsl(22 58% 42%);
+  --tau-accent-hover: hsl(22 58% 35%);
+  --tau-accent-soft: hsla(22, 58%, 42%, 0.12);
+  --tau-accent-text: #a05236;
+  --tau-focus-ring: 0 0 0 3px rgba(217, 119, 87, 0.28);
+
+  --tau-ok: #61795f;
+  --tau-ok-soft: #e5ede2;
+  --tau-warn: #a38c4d;
+  --tau-warn-soft: #f6efd6;
+  --tau-danger: #b0564d;
+  --tau-danger-soft: #f6e3e0;
+  --tau-info: #5c7d99;
+  --tau-info-soft: #e2ebf3;
+
+  --tau-tag-1: #61795f;
+  --tau-tag-1-soft: #e5ede2;
+  --tau-tag-2: #5c7d99;
+  --tau-tag-2-soft: #e2ebf3;
+  --tau-tag-3: #8a7aa6;
+  --tau-tag-3-soft: #ebe6f3;
+  --tau-tag-4: #a38c4d;
+  --tau-tag-4-soft: #f6efd6;
+  --tau-tag-5: #b06a5e;
+  --tau-tag-5-soft: #f6e3e0;
+
+  --tau-overlay: rgba(67, 57, 44, 0.36);
+  --tau-shadow-card: 0 1px 2px rgba(120, 100, 70, 0.05), 0 10px 24px -14px rgba(120, 100, 70, 0.18);
+  --tau-shadow-lift: 0 1px 2px rgba(120, 100, 70, 0.06), 0 6px 16px -10px rgba(120, 100, 70, 0.22);
+  --tau-shadow-float: 0 16px 40px -12px rgba(120, 100, 70, 0.4);
+
+  --tau-toast-bg: #3b3227;
+  --tau-toast-ink: #faf3e6;
+  --tau-phone-bezel: #302922;
+  --ring-track: #e6ddcc;
+}
+
+/* 主题「暖纸」· 深色（夜） */
+[data-theme="paper"][data-mode="dark"] {
+  color-scheme: dark;
+
+  --tau-bg-page: #221d16;
+  --tau-bg-surface: #2e2820;
+  --tau-bg-surface-hover: #39332b;
+  --tau-bg-track: #463d31;
+
+  --tau-bg-hover: rgba(236, 226, 208, 0.06);
+  --tau-bg-press: rgba(236, 226, 208, 0.11);
+  --tau-bg-selected: hsla(22, 62%, 65%, 0.2);
+
+  --tau-ink-1: #ece2d0;
+  --tau-ink-2: #a89a85;
+  --tau-ink-3: #857768;
+  --tau-ink-inverse: #241a10;
+
+  --tau-line-1: #3a3227;
+  --tau-line-2: rgba(58, 50, 39, 0.55);
+
+  --tau-accent: hsl(22 62% 65%);
+  --tau-accent-hover: hsl(22 62% 72%);
+  --tau-accent-soft: hsla(22, 62%, 65%, 0.16);
+  --tau-accent-text: hsl(22 66% 70%);
+  --tau-focus-ring: 0 0 0 3px hsla(22, 62%, 65%, 0.4);
+
+  --tau-ok: #8cab87;
+  --tau-ok-soft: #243023;
+  --tau-warn: #c4a458;
+  --tau-warn-soft: #302917;
+  --tau-danger: #d97e66;
+  --tau-danger-soft: #34201a;
+  --tau-info: #83aecf;
+  --tau-info-soft: #1e2a35;
+
+  --tau-tag-1: #8cab87;
+  --tau-tag-1-soft: #243023;
+  --tau-tag-2: #83aecf;
+  --tau-tag-2-soft: #1e2a35;
+  --tau-tag-3: #a596c8;
+  --tau-tag-3-soft: #292335;
+  --tau-tag-4: #c4a458;
+  --tau-tag-4-soft: #302917;
+  --tau-tag-5: #d0806a;
+  --tau-tag-5-soft: #30211b;
+
+  --tau-overlay: rgba(12, 9, 6, 0.58);
+  --tau-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28), 0 10px 24px -14px rgba(0, 0, 0, 0.52);
+  --tau-shadow-lift: 0 2px 6px rgba(0, 0, 0, 0.34), 0 8px 18px -10px rgba(0, 0, 0, 0.54);
+  --tau-shadow-float: 0 18px 42px -12px rgba(0, 0, 0, 0.68);
+
+  --tau-toast-bg: #ece2d0;
+  --tau-toast-ink: #241a10;
+  --tau-phone-bezel: #120f0c;
+  --ring-track: #3e3529;
+}
+
+/* 长图导出内置样式预览（局部作用域，不影响外框主题） */
+.export-theme-paper {
+  --exp-page: #f3eee2;
+  --exp-surface: #fffdf9;
+  --exp-ink-1: #43392c;
+  --exp-ink-2: #6a5c49;
+  --exp-ink-3: #a89a85;
+  --exp-line: #e9e1d2;
+  --exp-accent: hsl(22 58% 42%);
+  --exp-accent-soft: hsla(22, 58%, 42%, 0.12);
+}
+.export-theme-clean {
+  --exp-page: #f4f4f2;
+  --exp-surface: #ffffff;
+  --exp-ink-1: #232322;
+  --exp-ink-2: #575652;
+  --exp-ink-3: #95938d;
+  --exp-line: #e7e6e1;
+  --exp-accent: #3d5a73;
+  --exp-accent-soft: rgba(61, 90, 115, 0.1);
+}
+.export-theme-night {
+  --exp-page: #1e1913;
+  --exp-surface: #2a241c;
+  --exp-ink-1: #ece2d0;
+  --exp-ink-2: #a89a85;
+  --exp-ink-3: #7d7061;
+  --exp-line: #3c3328;
+  --exp-accent: hsl(22 62% 65%);
+  --exp-accent-soft: hsla(22, 62%, 65%, 0.16);
+}
+.export-theme-matcha {
+  --exp-page: #e9efe6;
+  --exp-surface: #fbfcf9;
+  --exp-ink-1: #2e3a2d;
+  --exp-ink-2: #586956;
+  --exp-ink-3: #8fa08c;
+  --exp-line: #dce5d8;
+  --exp-accent: #547252;
+  --exp-accent-soft: rgba(84, 114, 82, 0.12);
+}

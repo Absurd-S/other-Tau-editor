@@ -1,0 +1,304 @@
+/*
+ * 真实移动端 Sheet 家族样式：
+ * 1:1 对齐 BottomSheet.tsx / ActionSheet.tsx / StructureTreeSheet.tsx / ToolDetailSheet.tsx
+ */
+
+.m-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--tau-overlay);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.m-sheet-panel {
+  background: var(--tau-bg-surface);
+  border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+  box-shadow: var(--tau-shadow-float);
+  max-height: 86%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 顶部抓手（精确对齐 styles.css .sheet-grab：42×5px, --tau-line-1） */
+.sheet-grab {
+  width: 42px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--tau-line-1);
+  margin: 8px auto 12px;
+  flex-shrink: 0;
+}
+
+/* BottomSheet 居中标题（无右上角 ×） */
+.bs-title {
+  color: var(--tau-ink-1);
+  padding: 4px 20px 8px;
+  text-align: center;
+  font-size: 15.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.bs-body {
+  padding: 8px 20px 26px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  flex: 1;
+  min-height: 0;
+}
+.bs-body::-webkit-scrollbar {
+  display: none;
+}
+
+/* ActionSheet 头部：眉题 + 19px 粗标题 + 发丝线底边 */
+.as-header {
+  border-bottom: 1px solid var(--tau-line-2);
+  padding: 6px 24px 16px;
+  flex-shrink: 0;
+}
+.as-kind {
+  color: var(--tau-accent);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  margin-bottom: 5px;
+}
+.as-title {
+  color: var(--tau-ink-1);
+  font-size: 18px;
+  line-height: 1.32;
+  font-weight: 800;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.as-subtitle {
+  color: var(--tau-ink-3);
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+.as-list {
+  padding: 6px 10px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.as-list::-webkit-scrollbar {
+  display: none;
+}
+
+.as-divider {
+  border-top: 1px solid var(--tau-line-2);
+  margin: 6px 20px;
+}
+
+.as-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  border-radius: 14px;
+  padding: 12px 14px;
+  text-align: left;
+  transition: background var(--tau-dur-fast);
+}
+.as-item:active {
+  background: var(--tau-bg-hover);
+}
+
+.as-tone-chip {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.as-tone-sage {
+  background: var(--tau-tag-1-soft);
+  color: var(--tau-tag-1);
+}
+.as-tone-sky {
+  background: var(--tau-tag-2-soft);
+  color: var(--tau-tag-2);
+}
+.as-tone-apricot {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.as-tone-lilac {
+  background: var(--tau-tag-3-soft);
+  color: var(--tau-tag-3);
+}
+.as-tone-butter {
+  background: var(--tau-tag-4-soft);
+  color: var(--tau-tag-4);
+}
+.as-tone-rose {
+  background: var(--tau-tag-5-soft);
+  color: var(--tau-tag-5);
+}
+
+.as-item-label {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+.as-item-label.danger {
+  color: var(--tau-tag-5);
+}
+.as-item-desc {
+  display: block;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  margin-top: 2px;
+}
+
+.as-cancel-wrap {
+  padding: 6px 10px 18px;
+  flex-shrink: 0;
+}
+.as-cancel-btn {
+  width: 100%;
+  border-radius: 14px;
+  padding: 12px 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--tau-ink-2);
+}
+.as-cancel-btn:active {
+  background: var(--tau-bg-hover);
+}
+
+/* CheckBubble（选中单选项圆勾） */
+.check-bubble {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+/* StructureTreeSheet 行（无外框、圆角 13px、26px 图标） */
+.tree-hint {
+  color: var(--tau-ink-3);
+  font-size: 12px;
+  margin: -2px 0 10px;
+}
+.tree-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 13px;
+  padding: 8px 8px;
+  text-align: left;
+}
+.tree-row:active {
+  background: var(--tau-bg-hover);
+}
+.tree-row.current {
+  background: var(--tau-accent-soft);
+}
+.tree-chev {
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  color: var(--tau-ink-3);
+  flex-shrink: 0;
+}
+.tree-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.tree-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+}
+.tree-row.current .tree-label {
+  color: var(--tau-accent);
+  font-weight: 700;
+}
+
+/* Sheet 内真实胶囊搜索框（对齐 styles.css .search-field） */
+.sheet-search-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  background: var(--tau-bg-page);
+  color: var(--tau-ink-3);
+  margin-bottom: 12px;
+}
+.sheet-search-field input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  outline: none;
+  font-size: 14px;
+  color: var(--tau-ink-1);
+}
+.sheet-search-field input::placeholder {
+  color: var(--tau-ink-3);
+}
+
+/* ToolDetailSheet 顶栏（22px 图标 + 标题/副标题 + 34px 圆形关闭按钮） */
+.tds-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.tds-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+.tds-sub {
+  font-size: 12.5px;
+  color: var(--tau-ink-3);
+  margin-top: 1px;
+}
+.tds-close {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--tau-bg-surface-hover);
+  color: var(--tau-ink-2);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+/* surface 内部描边分组（严格对齐 tools/results.ts GROUP + DIVIDED，不套 bg-page 灰底！） */
+.tau-group {
+  background: var(--tau-bg-surface);
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--tau-line-1);
+  overflow: hidden;
+}
+.tau-group.divided > * + * {
+  border-top: 1px solid var(--tau-line-1);
+}

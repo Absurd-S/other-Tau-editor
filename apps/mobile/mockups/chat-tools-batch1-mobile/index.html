@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper" data-mode="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>移动端 AI 对话 · 第一批工具与 MCP 交互设计方案</title>
+<link rel="stylesheet" href="../../../../packages/themes/src/tokens.css" />
+<link rel="stylesheet" href="../editor-mobile/styles.css" />
+<link rel="stylesheet" href="../sync-mobile/sync.css" />
+<link rel="stylesheet" href="../ai-mobile/ai-base.css" />
+<link rel="stylesheet" href="../chat-polish-v2/v2.css" />
+<link rel="stylesheet" href="../chat-tools-mobile/tools.css" />
+<link rel="stylesheet" href="../ai-capabilities-mobile/caps.css" />
+<link rel="stylesheet" href="batch1.css" />
+<script src="../chat-tools-mobile/icons.js"></script>
+<script src="../ai-capabilities-mobile/icons.js"></script>
+<script src="icons.js"></script>
+</head>
+<body>
+<header class="page-head">
+  <div class="head-row">
+    <h1>
+      移动端 AI 对话 · 第一批工具与 MCP 交互设计
+      <small>复用 @tau/themes 与现有移动端页面壳层 · 手机帧 360×760 · 23 个宿主工具 + 远程 MCP JSON 导入 · 内容为示意</small>
+    </h1>
+    <div class="theme-pick">
+      <select id="theme-family" aria-label="主题族">
+        <option value="paper">暖纸</option>
+        <option value="ocean">海盐</option>
+        <option value="mint">薄荷</option>
+        <option value="wisteria">紫藤</option>
+        <option value="sakura">樱花</option>
+        <option value="ink">水墨</option>
+      </select>
+      <button id="theme-mode" class="tab">浅色</button>
+    </div>
+  </div>
+  <nav class="tabs">
+    <button class="tab" data-tab="overview">0 架构与总表</button>
+    <button class="tab" data-tab="pomodoro">1 番茄专注<span class="rec">互动卡</span></button>
+    <button class="tab" data-tab="notes">2 文章 / 卡片 / 日记</button>
+    <button class="tab" data-tab="projects">3 项目与双向连接</button>
+    <button class="tab" data-tab="context">4 上下文与跳转<span class="rec">待定</span></button>
+    <button class="tab" data-tab="mcp">5 MCP JSON 导入</button>
+  </nav>
+</header>
+
+<main id="scenes-root"></main>
+
+<script src="scenes/01-overview.js"></script>
+<script src="scenes/02-pomodoro.js"></script>
+<script src="scenes/03-notes.js"></script>
+<script src="scenes/04-projects-links.js"></script>
+<script src="scenes/05-context.js"></script>
+<script src="scenes/06-mcp-import.js"></script>
+<script src="mount.js"></script>
+<script src="../chat-polish-v2/v2.js"></script>
+<script src="../chat-tools-mobile/tools.js"></script>
+<script src="../ai-mobile/ai.js"></script>
+<script src="interactive.js"></script>
+</body>
+</html>

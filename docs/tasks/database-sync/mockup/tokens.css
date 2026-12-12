@@ -1,0 +1,157 @@
+/*
+ * Tau 暖纸主题双模式令牌（对齐 packages/themes/src/scale.css 与 tokens.css，避免过深嵌套底）
+ */
+
+:root {
+  /* 圆角三档 */
+  --tau-radius-sm: 8px;
+  --tau-radius-md: 12px;
+  --tau-radius-lg: 16px;
+
+  /* 动效 */
+  --tau-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --tau-dur-fast: 160ms;
+  --tau-dur-normal: 240ms;
+
+  /* 字体栈 */
+  --tau-font:
+    -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei",
+    sans-serif;
+  --tau-font-mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+
+  /* 字号档位 */
+  --tau-text-hero: 25px;
+  --tau-text-title-lg: 20px;
+  --tau-text-title: 14.5px;
+  --tau-text-body-lg: 13.5px;
+  --tau-text-body: 13px;
+  --tau-text-meta: 12.5px;
+  --tau-text-sm: 12px;
+  --tau-text-micro: 11.5px;
+  --tau-text-tiny: 11px;
+}
+
+/* 主题「暖纸」· 浅色（清透暖纸，无发暗米黄嵌套底） */
+[data-theme="paper"][data-mode="light"],
+:root {
+  color-scheme: light;
+
+  --tau-bg-canvas: #f5f2ea;
+  --tau-bg-page: #f7f4ec;
+  --tau-bg-surface: #fffdf9;
+  --tau-bg-surface-hover: #faf7f1;
+  --tau-bg-subtle: rgba(67, 57, 44, 0.028);
+  --tau-bg-track: #e6dfd1;
+
+  --tau-bg-hover: rgba(67, 57, 44, 0.045);
+  --tau-bg-press: rgba(67, 57, 44, 0.085);
+  --tau-bg-selected: rgba(217, 119, 87, 0.1);
+
+  --tau-ink-1: #43392c;
+  --tau-ink-2: #6a5c49;
+  --tau-ink-3: #9e8f7a;
+  --tau-ink-inverse: #fff8ef;
+
+  --tau-line-1: #ece5d8;
+  --tau-line-2: rgba(233, 225, 210, 0.65);
+
+  --tau-accent: hsl(22 58% 42%);
+  --tau-accent-hover: hsl(22 58% 35%);
+  --tau-accent-soft: hsla(22, 58%, 42%, 0.09);
+  --tau-accent-text: #a05236;
+  --tau-focus-ring: 0 0 0 3px rgba(217, 119, 87, 0.24);
+
+  --tau-ok: #5e785b;
+  --tau-ok-soft: rgba(94, 120, 91, 0.09);
+  --tau-warn: #9d8543;
+  --tau-warn-soft: rgba(163, 140, 77, 0.11);
+  --tau-danger: #b0564d;
+  --tau-danger-soft: rgba(176, 86, 77, 0.09);
+  --tau-info: #567895;
+  --tau-info-soft: rgba(92, 125, 153, 0.09);
+
+  --tau-tag-1: #5e785b;
+  --tau-tag-1-soft: #ebf1e8;
+  --tau-tag-2: #567895;
+  --tau-tag-2-soft: #eaf0f6;
+  --tau-tag-3: #8373a1;
+  --tau-tag-3-soft: #f0ecf6;
+  --tau-tag-4: #9d8543;
+  --tau-tag-4-soft: #f7f2e1;
+  --tau-tag-5: #b06a5e;
+  --tau-tag-5-soft: #f7eae7;
+
+  --tau-overlay: rgba(67, 57, 44, 0.32);
+  --tau-shadow-card: 0 1px 2px rgba(120, 100, 70, 0.04), 0 8px 20px -14px rgba(120, 100, 70, 0.16);
+  --tau-shadow-lift: 0 1px 2px rgba(120, 100, 70, 0.06), 0 6px 16px -10px rgba(120, 100, 70, 0.2);
+  --tau-shadow-float: 0 14px 36px -12px rgba(120, 100, 70, 0.34);
+  --tau-shadow-paper:
+    0 0 0 1px rgba(120, 100, 70, 0.06), 0 2px 4px -1px rgba(120, 100, 70, 0.1),
+    0 20px 42px -18px rgba(120, 100, 70, 0.34);
+
+  --tau-toast-bg: #3b3227;
+  --tau-toast-ink: #faf3e6;
+  --tau-phone-bezel: #302922;
+}
+
+/* 主题「暖纸」· 深色（烛光夜） */
+[data-theme="paper"][data-mode="dark"] {
+  color-scheme: dark;
+
+  --tau-bg-canvas: #1c1813;
+  --tau-bg-page: #221d16;
+  --tau-bg-surface: #2c261e;
+  --tau-bg-surface-hover: #352f27;
+  --tau-bg-subtle: rgba(236, 226, 208, 0.04);
+  --tau-bg-track: #443b30;
+
+  --tau-bg-hover: rgba(236, 226, 208, 0.055);
+  --tau-bg-press: rgba(236, 226, 208, 0.1);
+  --tau-bg-selected: hsla(22, 62%, 65%, 0.16);
+
+  --tau-ink-1: #ece2d0;
+  --tau-ink-2: #a89a85;
+  --tau-ink-3: #857768;
+  --tau-ink-inverse: #241a10;
+
+  --tau-line-1: #3b3328;
+  --tau-line-2: rgba(59, 51, 40, 0.7);
+
+  --tau-accent: hsl(22 62% 65%);
+  --tau-accent-hover: hsl(22 62% 72%);
+  --tau-accent-soft: hsla(22, 62%, 65%, 0.13);
+  --tau-accent-text: hsl(22 66% 70%);
+  --tau-focus-ring: 0 0 0 3px hsla(22, 62%, 65%, 0.36);
+
+  --tau-ok: #8cab87;
+  --tau-ok-soft: rgba(140, 171, 135, 0.12);
+  --tau-warn: #c4a458;
+  --tau-warn-soft: rgba(196, 164, 88, 0.13);
+  --tau-danger: #d97e66;
+  --tau-danger-soft: rgba(217, 126, 102, 0.13);
+  --tau-info: #83aecf;
+  --tau-info-soft: rgba(131, 174, 207, 0.12);
+
+  --tau-tag-1: #8cab87;
+  --tau-tag-1-soft: #243023;
+  --tau-tag-2: #83aecf;
+  --tau-tag-2-soft: #1e2a35;
+  --tau-tag-3: #a596c8;
+  --tau-tag-3-soft: #292335;
+  --tau-tag-4: #c4a458;
+  --tau-tag-4-soft: #302917;
+  --tau-tag-5: #d0806a;
+  --tau-tag-5-soft: #30211b;
+
+  --tau-overlay: rgba(10, 8, 5, 0.56);
+  --tau-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.22), 0 10px 22px -14px rgba(0, 0, 0, 0.46);
+  --tau-shadow-lift: 0 1px 2px rgba(0, 0, 0, 0.24), 0 6px 16px -10px rgba(0, 0, 0, 0.5);
+  --tau-shadow-float: 0 16px 40px -12px rgba(0, 0, 0, 0.62);
+  --tau-shadow-paper:
+    0 0 0 1px rgba(255, 255, 255, 0.06), 0 2px 4px -1px rgba(0, 0, 0, 0.4),
+    0 24px 48px -16px rgba(0, 0, 0, 0.7);
+
+  --tau-toast-bg: #f0e6d5;
+  --tau-toast-ink: #241a10;
+  --tau-phone-bezel: #120f0b;
+}

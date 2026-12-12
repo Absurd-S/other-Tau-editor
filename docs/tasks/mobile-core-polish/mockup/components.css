@@ -1,0 +1,580 @@
+/* 移动端暖纸页面组件：顶栏、标签条、卡片/文章/项目行、搜索高亮、阅读浮条、审批/结果卡与抽屉 */
+
+.m-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding: 0 16px 24px;
+}
+.m-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* 顶栏（Tab 根页大标题 + 二级页返回栏） */
+.m-tab-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px 6px;
+  flex-shrink: 0;
+}
+.m-tab-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--tau-ink-1);
+}
+.m-tab-sub {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+}
+.m-icon-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.m-icon-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 13px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  box-shadow: var(--tau-shadow-card);
+  display: grid;
+  place-items: center;
+}
+.m-icon-btn:active {
+  background: var(--tau-bg-press);
+}
+
+.m-page-header {
+  height: 48px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.m-page-header.paper-bg {
+  background: var(--tau-bg-surface);
+  border-bottom: 1px dashed var(--tau-line-1);
+}
+.m-header-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.m-back-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  color: var(--tau-ink-1);
+}
+.m-back-btn:active {
+  background: var(--tau-bg-press);
+}
+
+/* 横向标签筛选条（进内容纸，匹配日记页风格） */
+.m-tag-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 12px;
+}
+.m-tag-strip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px 0;
+}
+.m-tag-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.m-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  box-shadow: var(--tau-shadow-card);
+  font-size: 12.5px;
+  font-weight: 600;
+  transition:
+    background var(--tau-dur-fast),
+    color var(--tau-dur-fast);
+}
+.m-chip.active {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.m-chip .chip-count {
+  font-size: 11px;
+  color: var(--tau-ink-3);
+  font-weight: 600;
+}
+.m-chip.active .chip-count {
+  color: currentColor;
+  opacity: 0.78;
+}
+.m-chip-clear {
+  margin-left: 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+/* 标签柔彩派生（严格取自 @tau/themes 的 5 组 tag token，浅/深双主题自适应） */
+.m-tag-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  flex-shrink: 0;
+  background: var(--tag-c, var(--tau-accent));
+}
+.m-tag-dot.muted {
+  background: transparent;
+  border: 1.5px dashed var(--tau-ink-3);
+}
+.m-tag-hash {
+  color: var(--tag-c, var(--tau-accent));
+  font-weight: 700;
+  margin-right: 1px;
+}
+
+.tag-tone-1 {
+  --tag-c: var(--tau-tag-1);
+  --tag-soft: var(--tau-tag-1-soft);
+}
+.tag-tone-2 {
+  --tag-c: var(--tau-tag-2);
+  --tag-soft: var(--tau-tag-2-soft);
+}
+.tag-tone-3 {
+  --tag-c: var(--tau-tag-3);
+  --tag-soft: var(--tau-tag-3-soft);
+}
+.tag-tone-4 {
+  --tag-c: var(--tau-tag-4);
+  --tag-soft: var(--tau-tag-4-soft);
+}
+.tag-tone-5 {
+  --tag-c: var(--tau-tag-5);
+  --tag-soft: var(--tau-tag-5-soft);
+}
+
+.m-chip.has-tone {
+  color: var(--tau-ink-1);
+  background: color-mix(in srgb, var(--tag-soft) 44%, var(--tau-bg-surface));
+}
+.m-chip.has-tone.active {
+  background: var(--tag-soft);
+  color: var(--tag-c);
+  box-shadow: inset 0 0 0 1.25px color-mix(in srgb, var(--tag-c) 34%, transparent);
+}
+
+.m-tag-more-btn {
+  flex: none;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  box-shadow: var(--tau-shadow-card);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* 通用内容卡与列表容器 */
+.m-card {
+  background: var(--tau-bg-surface);
+  border-radius: 18px;
+  box-shadow: var(--tau-shadow-card);
+  padding: 13px 15px;
+  margin-bottom: 10px;
+}
+.m-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+.m-card-time {
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  margin-left: auto;
+}
+.m-card-body {
+  font-family: var(--tau-font-reading);
+  font-size: 14px;
+  line-height: 1.62;
+  color: var(--tau-ink-1);
+}
+.m-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+.m-inline-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tag-c, var(--tau-accent-text));
+  background: var(--tag-soft, var(--tau-accent-soft));
+  padding: 2.5px 8.5px;
+  border-radius: 999px;
+}
+
+/* 文章卡片（置顶特写 + 常规行） */
+.m-article-cover {
+  height: 112px;
+  border-radius: 14px;
+  margin-bottom: 10px;
+  padding: 10px;
+  display: flex;
+  align-items: flex-start;
+  position: relative;
+  overflow: hidden;
+}
+.m-pin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.m-article-row {
+  display: flex;
+  gap: 12px;
+  align-items: stretch;
+}
+.m-article-thumb {
+  width: 68px;
+  border-radius: 12px;
+  flex-shrink: 0;
+}
+.m-article-title {
+  margin: 0;
+  font-family: var(--tau-font-reading);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--tau-ink-1);
+}
+.m-article-excerpt {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--tau-ink-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.m-meta-line {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--tau-ink-3);
+}
+
+/* 搜索栏与命中高亮 */
+.m-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px 8px;
+  flex-shrink: 0;
+}
+.m-search-input-wrap {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 14px;
+  background: var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-card);
+}
+.m-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  font-size: 14px;
+  color: var(--tau-ink-1);
+  outline: none;
+}
+.m-search-input::placeholder {
+  color: var(--tau-ink-3);
+}
+.m-search-mark {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  border-radius: 4px;
+  padding: 0 2px;
+  font-weight: 700;
+}
+.m-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.tone-accent {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.tone-1 {
+  background: var(--tau-tag-1-soft);
+  color: var(--tau-tag-1);
+}
+.tone-2 {
+  background: var(--tau-tag-2-soft);
+  color: var(--tau-tag-2);
+}
+.tone-3 {
+  background: var(--tau-tag-3-soft);
+  color: var(--tau-tag-3);
+}
+.tone-4 {
+  background: var(--tau-tag-4-soft);
+  color: var(--tau-tag-4);
+}
+.tone-5 {
+  background: var(--tau-tag-5-soft);
+  color: var(--tau-tag-5);
+}
+
+/* 卡片/文章详读纸面、项目行、输入框、空态与 Toast */
+.m-paper-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--tau-bg-surface);
+}
+.m-reading-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding: 16px 22px 48px;
+  font-family: var(--tau-font);
+  font-size: var(--tau-text-body-lg, 16px);
+  line-height: 1.75;
+  color: var(--tau-ink-1);
+}
+.m-reading-body::-webkit-scrollbar {
+  display: none;
+}
+.m-reading-title {
+  margin: 0 0 8px;
+  font-size: 21px;
+  font-weight: 800;
+  line-height: 1.35;
+}
+.m-reading-meta {
+  font-size: 12.5px;
+  color: var(--tau-ink-3);
+  margin-bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.m-reading-p {
+  margin: 0 0 12px;
+}
+
+/* 项目列表行与面包屑 */
+.m-breadcrumb {
+  background: var(--tau-bg-surface);
+  border-radius: 15px;
+  box-shadow: var(--tau-shadow-card);
+  padding: 8px 10px 8px 13px;
+  margin: 10px 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--tau-ink-2);
+}
+.m-list-group {
+  background: var(--tau-bg-surface);
+  border-radius: var(--radius-card, 20px);
+  box-shadow: var(--tau-shadow-card);
+  overflow: hidden;
+}
+.m-list-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 12px 14px;
+  border-bottom: 1px dashed var(--tau-line-1);
+  width: 100%;
+  text-align: left;
+}
+.m-list-row:last-child {
+  border-bottom: 0;
+}
+.m-list-row:active {
+  background: var(--tau-bg-hover);
+}
+.m-row-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+}
+.m-row-main {
+  flex: 1;
+  min-width: 0;
+}
+.m-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+.m-row-sub {
+  font-size: 12px;
+  color: var(--tau-ink-3);
+  margin-top: 2px;
+}
+.m-ref-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+/* 表单控件（与纸面同底色、细描边，不用凹槽深底） */
+.md-preview-box code {
+  font-family: var(--tau-font-mono);
+  font-size: 12.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--tau-bg-hover);
+  color: var(--tau-accent-text);
+}
+
+.m-feedback-textarea {
+  width: 100%;
+  border: 1px solid var(--tau-line-1);
+  border-radius: 14px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  padding: 11px 13px;
+  font-size: 14px;
+  line-height: 1.58;
+  resize: none;
+  caret-color: var(--tau-accent);
+  transition:
+    border-color var(--tau-dur-fast),
+    box-shadow var(--tau-dur-fast);
+}
+.m-feedback-textarea::placeholder {
+  color: var(--tau-ink-3);
+}
+.m-feedback-textarea:focus {
+  border-color: var(--tau-accent);
+  box-shadow: var(--tau-focus-ring);
+  outline: none;
+}
+
+.m-input-line {
+  width: 100%;
+  height: 40px;
+  border: 1px solid var(--tau-line-1);
+  border-radius: 12px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  padding: 0 12px;
+  font-size: 14px;
+  caret-color: var(--tau-accent);
+}
+.m-input-line:focus {
+  border-color: var(--tau-accent);
+  box-shadow: var(--tau-focus-ring);
+  outline: none;
+}
+
+.m-empty {
+  background: var(--tau-bg-surface);
+  border-radius: var(--radius-card, 20px);
+  padding: 32px 18px;
+  text-align: center;
+  color: var(--tau-ink-3);
+  box-shadow: var(--tau-shadow-card);
+}
+.m-empty p {
+  margin: 8px 0 0;
+  font-size: 13px;
+}
+.m-empty-btn {
+  margin-top: 12px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.m-toast {
+  background: var(--tau-toast-bg);
+  color: var(--tau-toast-ink);
+  border-radius: 14px;
+  padding: 10px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  box-shadow: var(--tau-shadow-lift);
+  pointer-events: auto;
+}
+.m-toast-act {
+  color: var(--tau-accent);
+  font-weight: 800;
+  margin-left: 4px;
+}

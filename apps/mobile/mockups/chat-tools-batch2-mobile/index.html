@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper" data-mode="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>移动端 AI 对话 · 第二批工具交互设计方案</title>
+<link rel="stylesheet" href="../../../../packages/themes/src/tokens.css" />
+<link rel="stylesheet" href="../editor-mobile/styles.css" />
+<link rel="stylesheet" href="../sync-mobile/sync.css" />
+<link rel="stylesheet" href="../ai-mobile/ai-base.css" />
+<link rel="stylesheet" href="../chat-polish-v2/v2.css" />
+<link rel="stylesheet" href="../chat-tools-mobile/tools.css" />
+<link rel="stylesheet" href="../ai-capabilities-mobile/caps.css" />
+<link rel="stylesheet" href="../chat-tools-batch1-mobile/batch1.css" />
+<link rel="stylesheet" href="batch2.css" />
+<script src="../chat-tools-mobile/icons.js"></script>
+<script src="../ai-capabilities-mobile/icons.js"></script>
+<script src="../chat-tools-batch1-mobile/icons.js"></script>
+<script src="icons.js"></script>
+</head>
+<body>
+<header class="page-head">
+  <div class="head-row">
+    <h1>
+      移动端 AI 对话 · 第二批工具交互设计
+      <small>复用 @tau/themes 与第一批 4 槽位体系 · 手机帧 360×760 · 14 个新工具 + 4 个待办/日程工具升级 · 内容为示意</small>
+    </h1>
+    <div class="theme-pick">
+      <select id="theme-family" aria-label="主题族">
+        <option value="paper">暖纸</option>
+        <option value="ocean">海盐</option>
+        <option value="mint">薄荷</option>
+        <option value="wisteria">紫藤</option>
+        <option value="sakura">樱花</option>
+        <option value="ink">水墨</option>
+      </select>
+      <button id="theme-mode" class="tab">浅色</button>
+    </div>
+  </div>
+  <nav class="tabs">
+    <button class="tab" data-tab="overview">0 架构与总表</button>
+    <button class="tab" data-tab="content-edit">1 正文定位与 Diff 改写<span class="rec">核心互动</span></button>
+    <button class="tab" data-tab="tasks">2 待办与日程补全</button>
+    <button class="tab" data-tab="http-fetch">3 网络请求 http_fetch<span class="rec">安全审批</span></button>
+    <button class="tab" data-tab="read-image">4 视觉读图 read_image</button>
+  </nav>
+</header>
+
+<main id="scenes-root"></main>
+
+<script src="scenes/01-overview.js"></script>
+<script src="scenes/02-content-edit.js"></script>
+<script src="scenes/03-tasks.js"></script>
+<script src="scenes/04-http-fetch.js"></script>
+<script src="scenes/05-read-image.js"></script>
+<script src="mount.js"></script>
+<script src="../chat-polish-v2/v2.js"></script>
+<script src="../chat-tools-mobile/tools.js"></script>
+<script src="../ai-mobile/ai.js"></script>
+<script src="interactive.js"></script>
+</body>
+</html>

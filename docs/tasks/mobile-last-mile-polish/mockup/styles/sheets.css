@@ -1,0 +1,238 @@
+/*
+ * 移动端 Sheet 家族样式：
+ * 对齐 BottomSheet.tsx / ActionSheet.tsx / SnapSheet.tsx / ContextSheet.tsx
+ */
+
+.m-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--tau-overlay);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.m-sheet-panel {
+  background: var(--tau-bg-surface);
+  border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+  box-shadow: var(--tau-shadow-float);
+  max-height: 86%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.sheet-grab {
+  width: 42px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--tau-line-1);
+  margin: 8px auto 12px;
+  flex-shrink: 0;
+}
+
+.bs-title {
+  color: var(--tau-ink-1);
+  padding: 2px 20px 8px;
+  text-align: center;
+  font-size: 15.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.bs-body {
+  padding: 6px 18px 26px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  flex: 1;
+  min-height: 0;
+}
+.bs-body::-webkit-scrollbar {
+  display: none;
+}
+
+/* ActionSheet 头部 */
+.as-header {
+  border-bottom: 1px solid var(--tau-line-2);
+  padding: 4px 22px 14px;
+  flex-shrink: 0;
+}
+.as-kind {
+  color: var(--tau-accent);
+  font-size: 11px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+.as-title {
+  color: var(--tau-ink-1);
+  font-size: 17.5px;
+  line-height: 1.32;
+  font-weight: 800;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.as-subtitle {
+  color: var(--tau-ink-3);
+  font-size: 12px;
+  margin-top: 3px;
+}
+
+.as-list {
+  padding: 6px 10px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.as-list::-webkit-scrollbar {
+  display: none;
+}
+
+.as-divider {
+  border-top: 1px solid var(--tau-line-2);
+  margin: 6px 18px;
+}
+
+.as-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  border-radius: 14px;
+  padding: 11px 13px;
+  text-align: left;
+  transition: background var(--tau-dur-fast);
+}
+.as-item:active {
+  background: var(--tau-bg-hover);
+}
+
+.as-tone-chip {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.as-tone-sage {
+  background: var(--tau-tag-1-soft);
+  color: var(--tau-tag-1);
+}
+.as-tone-sky {
+  background: var(--tau-tag-2-soft);
+  color: var(--tau-tag-2);
+}
+.as-tone-apricot {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.as-tone-lilac {
+  background: var(--tau-tag-3-soft);
+  color: var(--tau-tag-3);
+}
+.as-tone-butter {
+  background: var(--tau-tag-4-soft);
+  color: var(--tau-tag-4);
+}
+.as-tone-rose {
+  background: var(--tau-tag-5-soft);
+  color: var(--tau-tag-5);
+}
+
+.as-item-main {
+  flex: 1;
+  min-width: 0;
+}
+.as-item-label {
+  display: block;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+.as-item-label.danger {
+  color: var(--tau-danger);
+}
+.as-item-desc {
+  display: block;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  margin-top: 2px;
+}
+.as-item-trailing {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-ink-3);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.as-cancel-wrap {
+  padding: 4px 10px 18px;
+  flex-shrink: 0;
+}
+.as-cancel-btn {
+  width: 100%;
+  border-radius: 14px;
+  padding: 11px 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--tau-ink-2);
+}
+.as-cancel-btn:active {
+  background: var(--tau-bg-hover);
+}
+
+.check-bubble {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+/* Sheet 内胶囊搜索框（纸面同底 + 细描边，不凹槽） */
+.sheet-search-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 39px;
+  padding: 0 13px;
+  border-radius: 12px;
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  color: var(--tau-ink-3);
+  margin-bottom: 12px;
+}
+.sheet-search-field input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  outline: none;
+  font-size: 13.5px;
+  color: var(--tau-ink-1);
+}
+.sheet-search-field input::placeholder {
+  color: var(--tau-ink-3);
+}
+
+/* Sheet 内分组边框卡（对齐 parts.tsx） */
+.sheet-group-box {
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  border-radius: 16px;
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.sheet-section-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tau-ink-3);
+  margin: 4px 2px 7px;
+}
