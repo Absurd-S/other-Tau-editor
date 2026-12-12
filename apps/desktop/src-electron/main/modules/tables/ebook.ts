@@ -27,6 +27,7 @@ import {
   serializeEbookParseOptions,
 } from "@tau/epub-engine/txt";
 import { normalizeTags } from "@/utils/tags";
+import { asynchronousDatabaseCommand } from "../database-command";
 import Operation from "./operation";
 import EntityLineageTable from "./entity-lineage";
 import EbookMetaTable from "./ebook-meta";
@@ -72,7 +73,7 @@ export default class EbookTable {
   static getListenEvents() {
     return {
       "ebook:create": this.createEbook.bind(this),
-      "ebook:import": this.importEbook.bind(this),
+      "ebook:import": asynchronousDatabaseCommand(this.importEbook.bind(this)),
       "ebook:get-by-id": this.getEbookById.bind(this),
       "ebook:list": this.getEbookList.bind(this),
       "ebook:library": this.getEbookLibrary.bind(this),

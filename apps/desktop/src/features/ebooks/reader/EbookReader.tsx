@@ -35,6 +35,7 @@ import {
   type FoliateViewElement,
 } from "@tau/epub-engine";
 import { FileX, StickyNote } from "lucide-react";
+import { shallow } from "zustand/shallow";
 import { Loading, cn, toast } from "@tau/ui";
 import { createScopedCard } from "@/commands/card";
 import { recordLineage } from "@/commands/lineage";
@@ -412,8 +413,8 @@ export function EbookReader({
   const refreshMarginPins = useCallback(() => {
     const view = viewRef.current;
     const stage = stageRef.current;
-    if (!view?.renderer || !stage) {
-      setMarginPins([]);
+    if (!view?.renderer || !stage || annotationsRef.current.length === 0) {
+      setMarginPins(previous => (previous.length ? [] : previous));
       return;
     }
     const stageRect = stage.getBoundingClientRect();
@@ -626,6 +627,7 @@ export function EbookReader({
     host.append(view);
     viewRef.current = view;
 
+    let lastLocation: EbookLocationSnapshot | undefined;
     const handleRelocate = (event: Event) => {
       const detail = (event as CustomEvent<EbookRelocateDetail>).detail;
       if (!detail) return;
@@ -639,9 +641,12 @@ export function EbookReader({
         linearChapterCount: detail.linearSectionCount,
         href: detail.tocItem?.href ?? null,
       };
+      // 版面变化时图钉需要重新定位，阅读进度可能仍是同一处。
+      scheduleMarginPins();
+      if (shallow(lastLocation, nextLoc)) return;
+      lastLocation = nextLoc;
       setLocation(nextLoc);
       onProgressChange(nextLoc);
-      scheduleMarginPins();
     };
 
     const handleDrawAnnotation = (event: Event) => {

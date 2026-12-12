@@ -558,20 +558,22 @@ export class Paginator extends HTMLElement {
   #root = this.attachShadow({ mode: "open" });
   #layoutWidth;
   #layoutHeight;
-  #resizeTimer;
+  #resizeFrame;
   #observer = new ResizeObserver(([entry]) => {
-    clearTimeout(this.#resizeTimer);
+    cancelAnimationFrame(this.#resizeFrame);
     if (this.#destroyed || !this.#view || !entry) return;
     const { width, height } = entry.contentRect;
     if (!width || !height || (width === this.#layoutWidth && height === this.#layoutHeight)) return;
-    // Window animations deliver intermediate sizes that would each repaginate the chapter.
-    this.#resizeTimer = setTimeout(() => {
-      if (this.#destroyed || !this.#view) return;
-      const started = performance.now();
-      this.render();
-      const durationMs = Math.round(performance.now() - started);
-      if (durationMs >= 200) console.warn("[ebooks] 窗口重排耗时", { durationMs });
-    }, 80);
+    // Wait for one frame without a new size before paginating the chapter.
+    this.#resizeFrame = requestAnimationFrame(() => {
+      this.#resizeFrame = requestAnimationFrame(() => {
+        if (this.#destroyed || !this.#view) return;
+        const started = performance.now();
+        this.render();
+        const durationMs = Math.round(performance.now() - started);
+        if (durationMs >= 200) console.warn("[ebooks] 窗口重排耗时", { durationMs });
+      });
+    });
   });
   #top;
   #background;
@@ -895,7 +897,7 @@ export class Paginator extends HTMLElement {
     this.#top.classList.toggle("vertical", vertical);
 
     const { width, height } = this.#container.getBoundingClientRect();
-    clearTimeout(this.#resizeTimer);
+    cancelAnimationFrame(this.#resizeFrame);
     this.#layoutWidth = width;
     this.#layoutHeight = height;
     const size = vertical ? height : width;
@@ -1539,7 +1541,7 @@ export class Paginator extends HTMLElement {
   destroy() {
     this.#destroyed = true;
     ++this.#navigation;
-    clearTimeout(this.#resizeTimer);
+    cancelAnimationFrame(this.#resizeFrame);
     this.#observer.disconnect();
     this.#view?.destroy();
     this.#view = null;

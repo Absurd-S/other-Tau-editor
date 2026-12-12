@@ -160,20 +160,28 @@ export function TxtSplitDialog({
   }, [open, sources, customPresets, activeDb, connectionId, cancelAi]);
 
   const activeSource = sources[Math.min(activeIndex, Math.max(0, sources.length - 1))] ?? null;
-  const currentOptions = useMemo(() => {
-    if (!activeSource) return DEFAULT_TXT_PARSE_OPTIONS;
-    return optionsById[activeSource.id] ?? DEFAULT_TXT_PARSE_OPTIONS;
-  }, [activeSource, optionsById]);
+  const activeOptions = activeSource ? optionsById[activeSource.id] : undefined;
+  const currentOptions = activeOptions ?? DEFAULT_TXT_PARSE_OPTIONS;
   const currentPresetId = activeSource ? (presetById[activeSource.id] ?? "smart") : "smart";
 
+  const activeBytes = open ? activeSource?.bytes : undefined;
   const decoded = useMemo(() => {
-    if (!activeSource) return { text: "", detectedEncoding: "UTF-8" };
-    return decodeTxtBytes(activeSource.bytes, currentOptions.encoding);
-  }, [activeSource, currentOptions.encoding]);
+    if (!activeBytes) return { text: "", detectedEncoding: "UTF-8" };
+    return decodeTxtBytes(activeBytes, currentOptions.encoding);
+  }, [activeBytes, currentOptions.encoding]);
 
-  const [splitResult, setSplitResult] = useState<TxtSplitResult | null>(null);
-  const [previewPending, setPreviewPending] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{
+    bytes: Uint8Array;
+    options: TxtParseOptions;
+    result?: TxtSplitResult;
+    error?: string;
+  } | null>(null);
+  const currentPreview =
+    preview && preview.bytes === activeBytes && preview.options === currentOptions ? preview : null;
+  const splitResult = currentPreview?.result;
+  const previewError = currentPreview?.error;
+  const previewPending = !currentPreview;
+  const lastPreviewBytes = useRef<Uint8Array | null>(null);
   useEffect(
     () => () => {
       confirmAbortRef.current?.abort();
@@ -181,38 +189,37 @@ export function TxtSplitDialog({
     [activeDb, connectionId]
   );
   useEffect(() => {
-    if (!open || !activeSource) {
-      setSplitResult(null);
-      setPreviewPending(false);
+    if (!activeBytes) {
+      setPreview(null);
+      lastPreviewBytes.current = null;
       confirmAbortRef.current?.abort();
       return;
     }
+    // 会话初始化后才有该文件的规范化选项，避免先按默认规则启动一次。
+    if (!activeOptions) return;
     const controller = new AbortController();
-    setPreviewPending(true);
-    setPreviewError(null);
-    const timer = setTimeout(() => {
-      void splitTxtInWorker(
-        decoded.text,
-        currentOptions,
-        decoded.detectedEncoding,
-        controller.signal
-      )
-        .then(result => {
-          if (!controller.signal.aborted) setSplitResult(result);
-        })
-        .catch(error => {
-          if (!controller.signal.aborted)
-            setPreviewError(error instanceof Error ? error.message : "TXT 预览失败");
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) setPreviewPending(false);
-        });
-    }, 150);
+    const delay = lastPreviewBytes.current === activeBytes ? 150 : 0;
+    const timer = setTimeout(async () => {
+      lastPreviewBytes.current = activeBytes;
+      const input = { bytes: activeBytes, options: activeOptions };
+      try {
+        const result = await splitTxtInWorker(
+          decoded.text,
+          activeOptions,
+          decoded.detectedEncoding,
+          controller.signal
+        );
+        if (!controller.signal.aborted) setPreview({ ...input, result });
+      } catch (error) {
+        if (!controller.signal.aborted)
+          setPreview({ ...input, error: error instanceof Error ? error.message : "TXT 预览失败" });
+      }
+    }, delay);
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [open, activeSource, decoded.text, decoded.detectedEncoding, currentOptions]);
+  }, [activeBytes, decoded.text, decoded.detectedEncoding, activeOptions]);
 
   const chapters = splitResult?.chapters ?? [];
   const safeChapterIndex = Math.min(selectedChapter, Math.max(0, chapters.length - 1));
@@ -343,7 +350,7 @@ export function TxtSplitDialog({
   };
 
   const handleConfirm = async (applyCurrentToAll = false) => {
-    if (!activeSource || submittingRef.current) return;
+    if (!activeSource || submittingRef.current || !splitResult || splitResult.regexError) return;
     const session = sessionRef.current;
     cancelAi();
     setAiLoading(false);
@@ -363,6 +370,10 @@ export function TxtSplitDialog({
             })
           : normalizeTxtParseOptions(optionsById[src.id] ?? DEFAULT_TXT_PARSE_OPTIONS);
         finalOptions[src.id] = opt;
+        if (src === activeSource) {
+          finalCounts[src.id] = splitResult.chapters.length;
+          continue;
+        }
         const { text, detectedEncoding } = decodeTxtBytes(src.bytes, opt.encoding);
         const split = await splitTxtInWorker(text, opt, detectedEncoding, controller.signal);
         if (split.regexError) throw new Error(`${src.fileName}: ${split.regexError}`);

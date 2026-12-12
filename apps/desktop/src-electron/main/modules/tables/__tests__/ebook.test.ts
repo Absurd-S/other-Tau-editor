@@ -4,6 +4,7 @@ import schema from "@tau/db-schema/schema/main.sql?raw";
 import { EHighlightColor } from "@/types";
 import PdfTable from "../pdf";
 import EbookTable from "../ebook";
+import { executeDatabaseCommand } from "../../database-command";
 import EbookMetaTable from "../ebook-meta";
 import CatalogSearchTable from "../catalog-search";
 import { registerEbookIndexJob, cancelEbookIndexJob } from "../../ebook-index-jobs";
@@ -134,7 +135,9 @@ describe("电子书主进程数据契约（状态机 / 去重 / update_time / �
   });
 
   it("SHA-256 去重导入同一本书时合并标签并保留已有书目信息", async () => {
-    const first = await EbookTable.importEbook(db, {
+    // 直接调用表方法会绕过 IPC 的事务边界，漏掉异步导入被同步事务拒绝的回归。
+    const importBook = EbookTable.getListenEvents()["ebook:import"];
+    const first = await executeDatabaseCommand(db, importBook, db, {
       format: "epub",
       isLocal: true,
       fileName: "book-a.epub",
@@ -144,7 +147,7 @@ describe("电子书主进程数据契约（状态机 / 去重 / update_time / �
       tags: ["标签A"],
       contentHash: "hash-dup-1",
     });
-    const second = await EbookTable.importEbook(db, {
+    const second = await executeDatabaseCommand(db, importBook, db, {
       format: "epub",
       isLocal: true,
       fileName: "book-b.epub",
