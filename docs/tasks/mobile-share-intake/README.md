@@ -1,6 +1,6 @@
 # 移动端 OS 系统分享入口（文字 / URL / 图片 / 文件快速收入）
 
-> 状态：接收与保存管线已实现，签名接入和真机验收待完成。iOS 系统可能拒绝从分享扩展打开主应用，失败时提示用户在一小时内打开 Tau 恢复暂存。
+> 状态：接收、保存与 iOS 签名构建已接通，真机验收待完成。iOS 系统可能拒绝从分享扩展打开主应用，失败时提示用户在一小时内打开 Tau 恢复暂存。
 
 ## 一句话目标
 
@@ -31,12 +31,8 @@
 
 - **交互定稿**：通过系统扩展上下文请求打开 Tau 主应用；系统允许时弹出统一「保存到 Tau」Sheet，拒绝时提示用户手动打开 Tau，主应用恢复 App Group 内的暂存清单。扩展不访问 `UIApplication`。
 - **免额外签名能力（已启用）**：`apps/mobile/src-tauri/Info.ios.plist`（及本地 `gen/apple/Tau_iOS/Info.plist`）已注册 `tau://` URL Scheme（支持 `tau://share?id=<batch-id>` 与 `tau://share?text=...&url=...&title=...`）并扩展 `CFBundleDocumentTypes`（Markdown、图片、PDF、纯文本）。
-- **系统分享面板扩展（`TauShareExtension` 源码已就绪，按签名边界安全留待 Xcode 启用）**：
-  - 现有 `ExportOptions.plist` 使用手动签名（`signingStyle: manual`，仅绑定 `com.txiong.tau-mobile -> "Tau App Store"`），因此未直接改动 `Tau_iOS.entitlements` 或 `Tau.xcodeproj`，避免破坏现有发版流水线。
-  - 扩展 Swift 源码、Info.plist 与 entitlements 已提交到 `apps/mobile/src-tauri/ios-share-extension/`。在 Apple Developer Portal 注册 App Group `group.com.txiong.tau-mobile` 与扩展签名 Profile `com.txiong.tau-mobile.share` 后，按以下 3 步即可在 Xcode 启用系统分享面板：
-    1. 为主目标 `Tau_iOS` 添加 App Groups capability：`group.com.txiong.tau-mobile`。
-    2. 新建 Share Extension target（Bundle ID `com.txiong.tau-mobile.share`），绑定 `apps/mobile/src-tauri/ios-share-extension/` 下的 `ShareViewController.swift`、`ShareIntakeSupport.swift`、`Info.plist`、`TauShareExtension.entitlements` 及三个 `.lproj/Localizable.strings` 资源。
-    3. 在 `apps/mobile/src-tauri/ios-export.plist` 的 `provisioningProfiles` 中补充 `com.txiong.tau-mobile.share` 对应 Profile。
+- **系统分享面板扩展**：Swift 源码、Info.plist、entitlements 和三语资源由构建脚本自动接入 `TauShareExtension` Target；与 WidgetKit 扩展统一配置 App Group、内嵌依赖和版本。正式构建继续使用手动分发签名，数据线安装临时切换三个目标的开发签名。
+  - App Group 与三个 App ID 已关联，分发描述文件已安装；现有 `build:ios:release` 已完成正式归档和 IPA 导出，主应用与两个扩展的签名、版本及 App Group 均通过校验。`pnpm --filter mobile prepare:ios` 可重建工程配置并报告签名缺项，完整操作见 [iOS 签名与打包](/docs/guides/ops-ios-signing.md)。`ios:install` 共用扩展接入与产物校验逻辑，真机安装仍须准备对应开发描述文件。
 
 ### 3. iOS 非满血版（`MOBILE_AI_ENABLED === false`）
 
@@ -99,6 +95,5 @@ IncomingShareHost.takeIncomingShare()
 
 ## 待完成验收
 
-- 配置扩展 target、App Group、三语资源及独立签名 Profile；保留主应用当前手动签名边界。
 - 真机确认 iOS 扩展打开请求被拒绝时的提示、主应用启动恢复及一小时清理；确认 Android 冷启动、热启动、多批次与恶意 URI 拒绝。
 - 用户验收暖纸面板及保存后的跳转。

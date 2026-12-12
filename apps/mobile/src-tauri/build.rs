@@ -16,10 +16,16 @@ fn main() {
     }
     if target_os == "ios" {
         println!("cargo:rerun-if-changed=native-widget/ios");
+        // SwiftPM 的清单在 macOS 上执行，不能继承 Xcode 的 iOS SDKROOT。
+        let sdk_root = std::env::var_os("SDKROOT");
+        std::env::remove_var("SDKROOT");
         swift_rs::SwiftLinker::new("10.15")
             .with_ios("13.0")
             .with_package("TauWidgetBridge", "native-widget/ios")
             .link();
+        if let Some(sdk_root) = sdk_root {
+            std::env::set_var("SDKROOT", sdk_root);
+        }
     }
     // cargo test 的产物不带清单时，Windows 会把 comctl32 解析到 5.82 旧版，
     // tao 静态导入的 TaskDialogIndirect（仅 v6 提供）导致测试进程以 0xC0000139 启动失败；

@@ -12,11 +12,13 @@
 
 ## iOS 扩展接入
 
-长按图标入口与深链不需要新增签名配置。WidgetKit 扩展需要独立完成以下步骤；普通构建不自动改动现有项目与签名配置。
+长按图标入口与深链不需要新增签名配置。WidgetKit 与分享扩展由 iOS 构建入口统一接入，签名资料按 [iOS 签名与打包](/docs/guides/ops-ios-signing.md) 准备。
 
-1. 为主应用配置 App Group `group.com.txiong.tau-mobile`，并更新其描述文件。
-2. 新建 Widget Extension Target，Bundle ID 使用 `com.txiong.tau-mobile.widgets`，部署目标设为 iOS 16 或更高；加入 `apps/mobile/src-tauri/ios-widgets-extension/` 下的 Swift、Info.plist 和 entitlements。
-3. 为扩展配置相同 App Group 和独立描述文件，再在导出配置中登记扩展 Profile。
+修改构建接入脚本后，执行 `node --test apps/mobile/scripts/ios-build.test.mjs` 检查工程重复配置、签名选择与产物校验契约。
+
+1. 在 Apple Developer 为主应用与两个扩展关联 App Group `group.com.txiong.tau-mobile`，生成并安装相应描述文件。
+2. 执行 `pnpm --filter mobile prepare:ios`，自动接入 `com.txiong.tau-mobile.widgets` Target、源码、iOS 16 部署目标和共享权限，并预检签名；无需手工建 Target。
+3. 执行 `pnpm --filter mobile build:ios:release` 构建正式包，或连接设备后执行 `pnpm ios:install`。两种入口均校验内嵌扩展的签名、版本及 App Group；重复执行不会重复创建 Target，重新 init 后会恢复配置。
 4. 执行 `xcrun -sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios16.0-simulator -application-extension -parse-as-library apps/mobile/src-tauri/ios-widgets-extension/*.swift`。
 5. 执行 `cargo check --manifest-path apps/mobile/src-tauri/Cargo.toml --target aarch64-apple-ios --lib`，确认主应用静态 Swift 刷新桥接可构建。
 6. 真机分别验证 iOS 16 的小号整卡语音入口、较新系统的三个收集入口、长按图标冷/热启动，以及主应用更新数据后扩展重载；WidgetKit 的刷新请求不等于立即重绘保证。

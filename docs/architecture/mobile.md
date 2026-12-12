@@ -370,7 +370,7 @@ Tau 注册为 Markdown 的打开方式，微信等应用「用其他应用打开
 
 `incoming_share_commit_attachment` 按附件合并并发提交并缓存成功地址，失败可重试。附件上传与识图持有批次租约，确认清理等待读取结束后才删除目录。iOS 主应用与扩展共用批次内 `.lease` 文件锁；启动、接收及扩展再次接收时清理超过一小时且无读取租约的目录，排队本身不豁免过期。预览与识图解码前检查像素和内存预算。
 
-iOS Share Extension 源码位于 `src-tauri/ios-share-extension/`，使用 App Group 暂存，需单独配置 target、App Group 与签名后启用；主应用签名配置不由收集功能自动变更。扩展仅通过 `NSExtensionContext.open` 请求打开 Tau，系统拒绝时保留批次并提示用户在一小时内打开 Tau，主应用在冷启动及回到前台时恢复清单。文档打开关闭原地编辑，由系统交付 `Documents/Inbox` 副本；接收端只从 Inbox 有界复制到私有暂存并清理该副本，不从字符串路径重建 security scope。扩展不通过 responder 链访问 `UIApplication`。
+iOS Share Extension 源码位于 `src-tauri/ios-share-extension/`，使用 App Group 暂存。iOS 构建入口通过 `scripts/ios-build-support.mjs` 将分享与 WidgetKit 扩展接入生成工程，统一主应用与扩展的版本、共享权限、内嵌依赖及签名预检；正式包使用手动分发签名，数据线安装临时使用自动开发签名。Apple 账号侧的 App Group、描述文件和私钥须预先准备。扩展仅通过 `NSExtensionContext.open` 请求打开 Tau，系统拒绝时保留批次并提示用户在一小时内打开 Tau，主应用在冷启动及回到前台时恢复清单。文档打开关闭原地编辑，由系统交付 `Documents/Inbox` 副本；接收端只从 Inbox 有界复制到私有暂存并清理该副本，不从字符串路径重建 security scope。扩展不通过 responder 链访问 `UIApplication`。
 
 满血版 AI 转交保留全部选中的合法图片；消息被本地会话接纳后才清理内存交接槽，未配置模型或首次发送失败时保留并可重试。
 
@@ -382,7 +382,7 @@ iOS Share Extension 源码位于 `src-tauri/ios-share-extension/`，使用 App G
 
 Android 的三个 Provider、静态快捷菜单与两个快捷磁贴随 APK 打包；`src-tauri/gen` 中的相关源文件和资源显式进入 Git，JNI 方法由 `proguard-jni.pro` 保留。快照写入 `filesDir` 后刷新 RemoteViews。日期/时区变化、启动广播与跨日闹钟重绘过期状态；闹钟不申请精确调度权限，省电限制可能延迟刷新，周期更新和读取时的日期校验作为补充。锁屏磁贴先解锁再启动动作。
 
-iOS 长按菜单与 URL scheme 随主应用启用。`native-widget/ios` 的静态 Swift 桥接由 Cargo 构建链接，App Group 快照成功写入后请求 WidgetKit 重载 Timeline；系统控制实际刷新时机。尚未配置 App Group 时只写主应用缓存。WidgetKit 扩展源码位于 `ios-widgets-extension/`，Target 和签名由独立接入步骤配置，功能构建不修改既有签名文件。iOS 16 小号极速收集使用整卡语音入口，iOS 17 起提供语音、文字和待办三个入口。Timeline 安排次日过期状态，主应用与扩展都不依赖 AI 模块。接入与验证见 [小组件开发与验证](/docs/guides/dev-mobile-widgets.md)。
+iOS 长按菜单与 URL scheme 随主应用启用。`native-widget/ios` 的静态 Swift 桥接由 Cargo 构建链接，App Group 快照成功写入后请求 WidgetKit 重载 Timeline；系统控制实际刷新时机。尚未配置 App Group 时只写主应用缓存。WidgetKit 扩展源码位于 `ios-widgets-extension/`，Target 随 iOS 构建自动接入，正式归档与导出的 IPA 均校验内嵌扩展及其 App Group。iOS 16 小号极速收集使用整卡语音入口，iOS 17 起提供语音、文字和待办三个入口。Timeline 安排次日过期状态，主应用与扩展都不依赖 AI 模块。接入与验证见 [小组件开发与验证](/docs/guides/dev-mobile-widgets.md)。
 
 ## 应用内更新（Android）
 
