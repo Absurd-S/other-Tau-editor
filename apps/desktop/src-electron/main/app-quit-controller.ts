@@ -33,6 +33,7 @@ let controllerDeps: QuitControllerDeps | undefined;
 const windowReadyResolvers = new Map<number, (error?: string) => void>();
 
 interface QuitControllerDeps {
+  closeDatabases: () => Promise<void>;
   getTrayManager: () => { destroyTray: () => void } | undefined;
 }
 
@@ -235,6 +236,7 @@ async function runControlledQuit(
     await mcpModule.disconnectAll();
     collaborationModule.shutdown();
     shutdownLocalContent();
+    await deps.closeDatabases();
   } catch (error) {
     log.error("受控退出流程出错:", error);
   } finally {

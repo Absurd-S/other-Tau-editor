@@ -20,14 +20,17 @@ it.skipIf(process.platform !== "darwin")(
       "electron-updater": "export default { get autoUpdater(){ return globalThis.updater; } };",
       [join(main, "utils/PathUtil")]: "export default { getAppDir(){ return globalThis.root; } };",
       [join(main, "modules/durable-document-lifecycle")]:
-        `export async function prepareDurableDocuments(){
+        `export async function preserveDurableDocuments(){}; export async function prepareDurableDocuments(){
       globalThis.order.push('save');
       if(globalThis.failSave) throw Error('正文未确认保存');
       return { commit(){ globalThis.order.push('saved'); }, rollback(){} };
     }`,
       [join(main, "modules/plugin-backend")]: `export const pluginBackends = {
       beginDrain(){ globalThis.order.push('drain'); }, async dispose(){}, forceDispose(){}
-    }; export async function setPluginBackendsPaused(){}`,
+    }; export function arePluginBackendsPaused(){return false}; export async function setPluginBackendsPaused(){}`,
+      [join(main, "modules/pi-session-host")]: "export default { async shutdown(){} };",
+      [join(main, "modules/topic-insights-candidate-client")]:
+        "export const insightCandidateScheduler = { async pause(){} };",
       [join(main, "modules/collaboration")]: "export default { shutdown(){} };",
       [join(main, "modules/mcp")]: "export default { async disconnectAll(){} };",
       [join(main, "modules/content-runtime/composition")]:
@@ -84,7 +87,7 @@ it.skipIf(process.platform !== "darwin")(
         const {showFeedbackWindow} = require('./windows/utility-windows');
         const updater = require('./modules/updater').default;
         app.whenReady().then(async () => {
-          setupQuitController({getTrayManager:()=>undefined});
+          setupQuitController({getTrayManager:()=>undefined,closeDatabases:async()=>{globalThis.order.push("databases-closed")}});
           await updater.init();
           const mainWindow=createWindow();
           const feedback=showFeedbackWindow(null);
@@ -164,6 +167,7 @@ it.skipIf(process.platform !== "darwin")(
         "save",
         "saved",
         "drain",
+        "databases-closed",
         // 受控退出先清掉「会话未结束」标记再销毁窗口：标记留到下次启动会被当成异常退出
         "session-ended",
         "closed",

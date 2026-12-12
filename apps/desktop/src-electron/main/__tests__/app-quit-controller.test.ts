@@ -190,8 +190,10 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
+const quitDeps = { getTrayManager: () => undefined, closeDatabases: async () => undefined };
+
 async function initUpdater() {
-  setup({ getTrayManager: () => undefined });
+  setup(quitDeps);
   await (await import("../modules/updater")).default.init();
 }
 
@@ -441,7 +443,7 @@ it.each([false, true])(
           failure = error;
         });
     });
-    setup({ getTrayManager: () => undefined });
+    setup(quitDeps);
     must(state.events.get("before-quit"), "before-quit")({ preventDefault: vi.fn() });
     await vi.waitFor(() => expect(state.exit).toHaveBeenCalledWith(0));
     expect(failure).toBeUndefined();
@@ -464,7 +466,7 @@ it("同步回执在广播回调内到达时也立即继续退出，不等待窗�
       "app:quitting-ready"
     )({ sender: win.webContents })
   );
-  setup({ getTrayManager: () => undefined });
+  setup(quitDeps);
   must(state.events.get("before-quit"), "before-quit")({ preventDefault: vi.fn() });
   await vi.waitFor(() => expect(state.exit).toHaveBeenCalledWith(0));
 });
@@ -476,7 +478,9 @@ it.each(["白板投影失败", "正文未确认保存"])(
     const win = window();
     state.windows = [win];
     state.durable.mockRejectedValueOnce(new Error(message));
-    setup({ getTrayManager: () => undefined });
+    const closing = Promise.withResolvers<void>();
+    const closeDatabases = vi.fn(() => closing.promise);
+    setup({ ...quitDeps, closeDatabases });
     must(state.events.get("before-quit"), "before-quit")({ preventDefault: vi.fn() });
     await vi.advanceTimersByTimeAsync(0);
     expect(state.exit).not.toHaveBeenCalled();
@@ -493,6 +497,7 @@ it.each(["白板投影失败", "正文未确认保存"])(
     await vi.advanceTimersByTimeAsync(0);
     expect(must(state.host, "state.host").beginDrain).not.toHaveBeenCalled();
     expect(state.shutdownLocalContent).not.toHaveBeenCalled();
+    expect(closeDatabases).not.toHaveBeenCalled();
     win.webContents.send.mockImplementation(() =>
       must(
         state.handlers.get("app:quitting-ready"),
@@ -500,6 +505,10 @@ it.each(["白板投影失败", "正文未确认保存"])(
       )({ sender: win.webContents })
     );
     must(state.events.get("before-quit"), "before-quit")({ preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(closeDatabases).toHaveBeenCalledOnce();
+    expect(state.exit).not.toHaveBeenCalled();
+    closing.resolve();
     await vi.advanceTimersByTimeAsync(0);
     expect(state.exit).toHaveBeenCalledWith(0);
     expect(state.durable).toHaveBeenCalledTimes(2);
@@ -519,7 +528,7 @@ it("用户仍然退出时保全日志，保存失败不再阻断收尾", async (
         "app:quitting-ready"
       )({ sender: win.webContents });
   });
-  setup({ getTrayManager: () => undefined });
+  setup(quitDeps);
   must(state.events.get("before-quit"), "before-quit")({ preventDefault: vi.fn() });
   await vi.advanceTimersByTimeAsync(0);
   const prompt = win.webContents.send.mock.calls.find(
@@ -547,7 +556,7 @@ it("保存屏障未完成时再次退出仍阻止 Electron 默认关窗", async 
         reject = fail;
       })
   );
-  setup({ getTrayManager: () => undefined });
+  setup(quitDeps);
   const first = vi.fn(),
     second = vi.fn();
   must(state.events.get("before-quit"), "before-quit")({ preventDefault: first });
@@ -569,7 +578,7 @@ it("窗口收尾没有回执时保留有限等待，后续收尾挂起仍在全�
   vi.spyOn(must(state.host, "state.host"), "dispose").mockImplementationOnce(
     () => new Promise(() => undefined)
   );
-  setup({ getTrayManager: () => undefined });
+  setup(quitDeps);
   must(state.events.get("before-quit"), "before-quit")({ preventDefault: vi.fn() });
   await vi.advanceTimersByTimeAsync(7999);
   expect(must(state.host, "state.host").beginDrain).not.toHaveBeenCalled();

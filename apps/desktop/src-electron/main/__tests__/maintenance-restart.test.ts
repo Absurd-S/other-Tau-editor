@@ -87,7 +87,10 @@ async function setup() {
     has: () => true,
     prepare: async () => ({ commit: committed, rollback: rolledBack }),
   });
-  controller.setupQuitController({ getTrayManager: () => undefined });
+  controller.setupQuitController({
+    getTrayManager: () => undefined,
+    closeDatabases: async () => undefined,
+  });
   return { ...controller, committed, rolledBack };
 }
 

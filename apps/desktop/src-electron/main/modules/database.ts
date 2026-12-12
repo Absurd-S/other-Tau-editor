@@ -1068,6 +1068,19 @@ class DatabaseModule implements Module {
     });
   }
 
+  async closeAll(): Promise<void> {
+    for (const [name, database] of this.databases) {
+      this.notifyDatabaseClosing(name);
+      closeImportTables(database);
+      await this.replicaHost.close(name);
+      if (database.open) database.close();
+      this.databases.delete(name);
+      this.indexEnsurePromises.delete(name);
+    }
+    await mainContentIndexDBManager.closeAll();
+    this.windowToDatabase.clear();
+  }
+
   openDatabase(name: string, mode: DatabaseConnectMode = "maintenance", allowOwnedSync = false) {
     name = this.registeredDatabaseName(name);
     const open = this.getDatabase(name);
@@ -1641,16 +1654,7 @@ class DatabaseModule implements Module {
 
     ipcMain.handle("close-all-database", async () =>
       withDurableDocuments({ reason: "database-change" }, async () => {
-        for (const [name, database] of this.databases) {
-          this.notifyDatabaseClosing(name);
-          closeImportTables(database);
-          await this.replicaHost.close(name);
-          if (database.open) database.close();
-          this.databases.delete(name);
-          this.indexEnsurePromises.delete(name);
-        }
-        await mainContentIndexDBManager.closeAll();
-        this.windowToDatabase.clear();
+        await this.closeAll();
       })
     );
 

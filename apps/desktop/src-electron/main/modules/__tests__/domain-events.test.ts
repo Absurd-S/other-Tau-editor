@@ -1,4 +1,7 @@
 import Database from "better-sqlite3";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const hoisted = vi.hoisted(() => ({
@@ -111,6 +114,38 @@ describe("业务数据变更事件", () => {
   afterEach(() => {
     vi.useRealTimers();
     db.close();
+  });
+
+  it("正常重装业务事件后仍能核对冷开映像，其他临时对象不能沿用回执", () => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-event-image-"));
+    const verificationHost = { getPath: () => directory, getVersion: () => "test" };
+    const open = () => {
+      const driver = new ReplicaDriver({ verificationHost }, join(directory, "events.db"));
+      for (const callback of hoisted.prepared) callback("events.db", driver.db, false);
+      return driver;
+    };
+    try {
+      const source = new Database(join(directory, "events.db"));
+      source.exec(MAIN_SCHEMA_SQL);
+      source.close();
+      const initial = open();
+      try {
+        expect(initial.verifiedImage?.("library", "day", "save")).toBe(true);
+      } finally {
+        initial.close();
+      }
+      const next = open();
+      try {
+        expect(next.verifiedImage?.("library", "day", "read")).toBe(true);
+        next.db.exec("CREATE TEMP VIEW cards AS SELECT * FROM main.cards WHERE 0");
+        expect(next.verifiedImage?.("library", "day", "read")).toBe(false);
+        expect(next.verifiedImage?.("library", "day", "save")).toBe(false);
+      } finally {
+        next.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("通知暂存不能遮蔽主库的持久编号序列", () => {

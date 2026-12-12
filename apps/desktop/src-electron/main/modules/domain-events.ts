@@ -11,6 +11,7 @@ import { BrowserWindow } from "electron";
 import log from "electron-log";
 import type Database from "better-sqlite3";
 import { replicaDatabasePhysicalConnection } from "./database-replication/managed";
+import { installEventSchema } from "./database-replication/verified-image";
 import DataChangeEventsTable from "./tables/data-change-events";
 import { Module } from "../types/module";
 import databaseModule from "./database";
@@ -389,13 +390,14 @@ class DomainEventsModule implements Module {
           });
         }
       );
-      db.exec(
-        `CREATE TEMP TABLE IF NOT EXISTS ${QUEUE_TABLE}(seq INTEGER PRIMARY KEY,payload TEXT NOT NULL)`
-      );
-      db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS tau_de_data_changes AFTER INSERT ON main.data_change_log
+      installEventSchema(
+        db,
+        `CREATE TEMP TABLE IF NOT EXISTS ${QUEUE_TABLE}(seq INTEGER PRIMARY KEY,payload TEXT NOT NULL);
+CREATE TEMP TRIGGER IF NOT EXISTS tau_de_data_changes AFTER INSERT ON main.data_change_log
    WHEN NEW.domain IN ('todo','todo-list','event','calendar')
-   BEGIN SELECT ${FUNCTION_NAME}(COALESCE((SELECT active FROM main.replica_install_context WHERE id='main'),0), 'schedule-domain', NEW.domain, 'updated'); END;`);
-      db.exec(TRIGGERS_SQL);
+   BEGIN SELECT ${FUNCTION_NAME}(COALESCE((SELECT active FROM main.replica_install_context WHERE id='main'),0), 'schedule-domain', NEW.domain, 'updated'); END;
+${TRIGGERS_SQL}`
+      );
       this.objectCursors.set(dbName, { db, after: DataChangeEventsTable.head(db) });
       this.installed.add(db);
     } catch (error) {

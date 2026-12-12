@@ -137,6 +137,7 @@ if (!gotTheLock) {
   // 受控退出：接管 before-quit，先完成收尾（自动同步、协作文档落盘）再真正退出
   setupQuitController({
     getTrayManager: () => trayManager,
+    closeDatabases: async () => (await import("./modules/database")).default.closeAll(),
   });
 
   // 监听第二个实例启动时传入的参数

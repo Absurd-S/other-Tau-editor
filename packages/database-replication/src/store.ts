@@ -2838,11 +2838,7 @@ export class ReplicaStore {
     const verified = db.transaction(() => {
       if (
         this.driver.stamp() !== stamp ||
-        db
-          .prepare(
-            "SELECT 1 FROM temp.sqlite_schema WHERE type IN ('table','view','trigger') LIMIT 1"
-          )
-          .get()
+        this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
       )
         return false;
       return this.driver.verifiedImage?.(scope, context, operation);
