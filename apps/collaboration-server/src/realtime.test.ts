@@ -209,6 +209,18 @@ describe("真实 WebSocket 协作", () => {
     const second = connect(guest.id, secondDoc);
     await until(() => second.provider.synced);
     expect(readNodeDocument(secondDoc).title).toBe("离线修改已保存");
+    const renamed = await server.app.inject({
+      method: "PATCH",
+      url: "/v1/devices/me",
+      headers: { authorization: `Bearer ${guest.id}:${guest.secret}` },
+      payload: { nickname: "书房电脑" },
+    });
+    expect(renamed.statusCode).toBe(200);
+    second.provider.setAwarenessField("activity", "editing");
+    await vi.waitFor(() => {
+      const state = first.provider.awareness?.getStates().get(secondDoc.clientID);
+      expect(state?.user).toMatchObject({ id: guest.id, name: "书房电脑" });
+    });
     offline.getText("title").insert(0, "同步：");
     await until(() => secondDoc.getText("title").toString().startsWith("同步："));
     const response = await server.app.inject({

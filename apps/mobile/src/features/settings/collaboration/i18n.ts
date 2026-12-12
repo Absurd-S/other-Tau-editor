@@ -8,7 +8,6 @@ const messages = defineI18n({
   fallbackLocale: "zh-CN",
   resources: { "zh-CN": zhCN, "zh-TW": zhTW, "en-US": enUS },
 });
-export const collaborationSettingsTranslator = mobileI18n.get(messages);
 export function useCollaborationSettingsI18n() {
   return useI18n(messages, mobileI18n);
 }

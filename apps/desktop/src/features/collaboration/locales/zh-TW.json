@@ -11,8 +11,5 @@
   "join.segment": "協作碼第 {{position}} 段",
   "join.pasteHint": "可以直接貼上整段協作碼，會自動分段。",
   "join.failed": "申請失敗",
-  "nickname.input": "協作暱稱",
-  "nickname.hint": "你在協作中顯示的名字，點擊修改",
-  "nickname.updated": "暱稱已更新，協作者會看到新名字",
-  "nickname.failed": "修改失敗"
+  "identity.hint": "在「設定 › 同步」中修改本機名稱"
 }

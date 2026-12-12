@@ -1,3 +1,4 @@
+import { normalizeDeviceName } from "@tau/shared/device-name";
 import { normalizeLanguagePreference } from "@tau/shared/language";
 import { normalizeLargeFileThresholdMB } from "@tau/shared/sync-large-files";
 import { useMemo, useRef, useState } from "react";
@@ -9,10 +10,16 @@ import type {
   SyncProgress,
 } from "../types";
 import * as tauri from "../services/tauri";
+import { mobileDeviceName } from "../services/device-name";
 import { setMobileSettingSnapshot } from "../services/mobileSettingsBridge";
 
 export function normalizeSetting(setting: SettingCompat): SettingCompat {
-  const raw = setting as Partial<SettingCompat>;
+  const raw: Partial<SettingCompat> = { ...setting };
+  if (raw.collaboration?.nickname !== undefined) {
+    raw.deviceName = mobileDeviceName(raw);
+    raw.collaboration = { ...raw.collaboration };
+    delete raw.collaboration.nickname;
+  }
   const database = (raw.database ?? {}) as Partial<SettingCompat["database"]>;
   const imageBed = (raw.imageBed ?? {}) as Partial<SettingCompat["imageBed"]>;
   const sync = (raw.sync ?? {}) as Partial<SettingCompat["sync"]>;
@@ -138,6 +145,24 @@ export function useSyncSettings() {
     }
   );
 
+  const saveDeviceName = useMemoizedFn(async (name: string) => {
+    const current = settingRef.current;
+    const deviceName = normalizeDeviceName(name);
+    if (!current || !deviceName) throw new Error("SETTING_INVALID");
+    const next = { ...current, deviceName };
+    settingRef.current = next;
+    try {
+      await enqueuePersistSetting(next);
+    } catch (error) {
+      if (settingRef.current === next) settingRef.current = current;
+      throw error;
+    }
+    if (settingRef.current === next) {
+      setSetting(next);
+      setMobileSettingSnapshot(next);
+    }
+  });
+
   const persistSetting = useMemoizedFn(async () => {
     const current = settingRef.current;
     if (!current) {
@@ -189,6 +214,7 @@ export function useSyncSettings() {
       syncProgress,
       setSetting,
       updateSetting,
+      saveDeviceName,
       loadSetting,
       persistSetting,
       runSyncAction,
@@ -201,6 +227,7 @@ export function useSyncSettings() {
       syncProgress,
       setSetting,
       updateSetting,
+      saveDeviceName,
       loadSetting,
       persistSetting,
       runSyncAction,

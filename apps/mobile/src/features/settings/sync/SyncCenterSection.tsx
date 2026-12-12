@@ -58,6 +58,8 @@ import { countResources, resourceBadge, resourceSummary } from "./resourceState"
 import { syncFailureText, type SyncFailure } from "./syncErrors";
 import { deriveSyncHero, readLastSyncTime, type SyncHeroState, type SyncTone } from "./syncState";
 import { PairLibrarySection } from "./PairLibrarySection";
+import { mobileDeviceName } from "../../../services/device-name";
+import { DeviceNameRow } from "./DeviceNameRow";
 import { AutomaticSyncSection } from "./AutomaticSyncSection";
 import { useAutomaticSync } from "./useAutomaticSync";
 import { LargeFileConfirmSheet, type MobileLargeFileDecision } from "./LargeFileConfirmSheet";
@@ -524,8 +526,10 @@ export function SyncCenterSection(props: SyncCenterProps) {
     });
   }, []);
 
+  const deviceName = mobileDeviceName(props.setting);
   const automaticSection = (
     <AutomaticSyncSection
+      deviceName={deviceName}
       key={automatic.scopeKey}
       status={automatic.status}
       schedule={automatic.schedule}
@@ -572,6 +576,7 @@ export function SyncCenterSection(props: SyncCenterProps) {
     }
     return (
       <div className="page-enter space-y-1">
+        <DeviceNameRow name={deviceName} />
         {automatic.status?.registration && automaticSection}
         <FirstRunView setting={props.setting} onOpenProvider={openProvider} />
         <GroupLabel>{syncTranslator.t("contents")}</GroupLabel>
@@ -603,6 +608,7 @@ export function SyncCenterSection(props: SyncCenterProps) {
 
   return (
     <div className="page-enter space-y-1">
+      <DeviceNameRow name={deviceName} />
       {!automatic.blocked && (
         <>
           <GroupLabel>{syncTranslator.t("mode.title")}</GroupLabel>

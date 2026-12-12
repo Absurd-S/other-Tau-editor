@@ -13,7 +13,7 @@ import { Cloud, CloudOff, CloudUpload, Download, RefreshCw, Square } from "lucid
 import { localDatabaseVersion } from "@tau/db-schema/sync-protocol";
 import { syncProviderSupportsRealtime } from "@tau/plugins/provider-host";
 import type { JsonValue } from "@tau/plugins";
-import { Button, ConfirmDialog, Panel, ProgressStatus, toast } from "@tau/ui";
+import { Button, ConfirmDialog, Panel, ProgressStatus, SettingRow, toast } from "@tau/ui";
 import { useDesktopPlugins } from "@/app/plugins/context";
 import { rendererSyncRegistry } from "@/app/plugins/sync-registry";
 import useSettingStore from "@/stores/useSettingStore";
@@ -21,6 +21,8 @@ import { download, getRemoteDatabaseVersion, upload } from "@/commands";
 import { isSyncConfigured } from "@/utils/sync";
 import { runUsageSync } from "@/services/usageSyncRunner";
 import { useSyncProviderSwitch } from "@/hooks/useSyncProviderSwitch";
+import useCollaborationStore from "@/stores/useCollaborationStore";
+import { DeviceNameEditor } from "../components/DeviceNameEditor";
 import { SettingsGroup } from "../components/SettingsGroup";
 import { SettingsTabs } from "../components/SettingsTabs";
 import { StatusChip } from "../components/StatusChip";
@@ -64,6 +66,7 @@ export function SyncSection() {
   const { locale } = useSyncI18n();
   const queryClient = useQueryClient();
   const setting = useSettingStore(s => s.setting);
+  const deviceName = useCollaborationStore(state => state.nickname);
   const { sync, database } = setting;
   const active = sync.active;
   const runtime = useDesktopPlugins();
@@ -641,6 +644,16 @@ export function SyncSection() {
 
       {tab === "overview" ? (
         <>
+          {deviceName && (
+            <SettingsGroup>
+              <SettingRow
+                title={syncTranslator.t("deviceName.label")}
+                description={syncTranslator.t("deviceName.hint")}
+              >
+                <DeviceNameEditor name={deviceName} />
+              </SettingRow>
+            </SettingsGroup>
+          )}
           {!isConfigured && !hasRegistration ? (
             <SettingsGroup bare>
               <Panel pad="none" className="flex items-start gap-3 rounded-[14px] px-4 py-4">
@@ -673,6 +686,7 @@ export function SyncSection() {
               {effectiveMode === "incremental" ? (
                 <>
                   <AutomaticSyncSection
+                    deviceName={deviceName}
                     key={controlOwner}
                     status={activeControl ? automatic.data : undefined}
                     schedule={schedule}

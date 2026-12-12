@@ -1,16 +1,41 @@
+import { normalizeDeviceName } from "@tau/shared/device-name";
 import type { DeviceIdentity } from "@tau/collaboration";
 import type { CollaborationLocalStore } from "./local-store";
 
 export class CollaborationClient {
   readonly identities = new Map<string, DeviceIdentity>();
+  private readonly nicknameUpdates = new Map<string, Promise<void>>();
   private pendingIdentities = new Map<string, Promise<DeviceIdentity>>();
   private readonly responseDates = new Map<string, number>();
   constructor(private store: CollaborationLocalStore) {}
   get nickname() {
-    return this.store.get("nickname", "Tau 用户");
+    const name = normalizeDeviceName(this.store.get("nickname", ""));
+    if (name) return name;
+    return process.platform === "darwin"
+      ? "Mac"
+      : process.platform === "win32"
+        ? "Windows PC"
+        : "Linux PC";
   }
   setNickname(nickname: string): void {
     this.store.set("nickname", nickname);
+  }
+  async publishNickname(url: string): Promise<void> {
+    if (!this.hasIdentity(url)) return;
+    const pending = this.nicknameUpdates.get(url);
+    if (pending) return pending;
+    const update = this.publishLatestNickname(url).finally(() => this.nicknameUpdates.delete(url));
+    this.nicknameUpdates.set(url, update);
+    return update;
+  }
+  private async publishLatestNickname(url: string) {
+    let identity = await this.identity(url);
+    while (identity.nickname !== this.nickname) {
+      const nickname = this.nickname;
+      await this.request(url, "/v1/devices/me", "PATCH", { nickname });
+      identity = { ...identity, nickname };
+      this.saveIdentity(url, identity);
+    }
   }
   hasIdentity(url: string): boolean {
     return (

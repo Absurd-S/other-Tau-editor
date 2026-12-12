@@ -875,7 +875,8 @@ export interface SettingCompat {
   editor?: {
     openMode?: "read" | "edit";
   };
-  /** 协作设置：展示昵称（服务器固定为默认协作服务器，协作常开） */
+  deviceName?: string;
+  /** 旧版昵称在读取设置时迁入本机名称。 */
   collaboration?: {
     nickname?: string;
     [key: string]: unknown;

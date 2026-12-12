@@ -1,4 +1,9 @@
 {
+  "deviceName.label": "Device name",
+  "deviceName.hint": "This name appears in the synced devices list and is visible to collaborators.",
+  "deviceName.edit": "Edit device name",
+  "deviceName.saved": "Device name updated",
+  "deviceName.failed": "Could not save device name",
   "feedback.synced": "Sync completed",
   "feedback.resourceFailures": "{{amount}} resources failed to sync. See the file details below.",
   "feedback.uploadedResourceFailures": "Database uploaded. {{amount}} resources failed to sync. See the file details below.",

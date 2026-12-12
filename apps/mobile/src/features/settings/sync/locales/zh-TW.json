@@ -1,4 +1,12 @@
 {
+  "deviceName.label": "本機名稱",
+  "deviceName.hint": "用來辨識已同步的裝置，協作成員也會看到這個名字。",
+  "deviceName.edit": "修改本機名稱",
+  "deviceName.saved": "本機名稱已更新",
+  "deviceName.failed": "無法儲存本機名稱",
+  "deviceName.placeholder": "1–40 個字元",
+  "deviceName.save": "儲存",
+  "deviceName.saving": "儲存中…",
   "error.sync": "同步失敗",
   "status.unchecked": "未檢查",
   "status.latest": "已是最新",

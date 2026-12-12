@@ -1,4 +1,9 @@
 {
+  "deviceName.label": "本机名称",
+  "deviceName.hint": "用于区分已同步设备，协作成员也会看到这个名字。",
+  "deviceName.edit": "修改本机名称",
+  "deviceName.saved": "本机名称已更新",
+  "deviceName.failed": "本机名称保存失败",
   "feedback.synced": "同步成功",
   "feedback.resourceFailures": "{{amount}} 个资源同步失败，请查看下方文件明细",
   "feedback.uploadedResourceFailures": "数据库已上传，{{amount}} 个资源同步失败，请查看下方文件明细",

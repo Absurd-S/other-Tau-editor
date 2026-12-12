@@ -28,6 +28,7 @@ interface RouteContext {
   config: ServerConfig;
   device: (request: FastifyRequest) => ReturnType<CollaborationStore["authenticate"]>;
   refresh: () => void;
+  renamed: (deviceId: string, nickname: string) => void;
   send: (id: string, event: CollaborationEvent) => void;
   disconnect: (id: string, memberId?: string) => void;
   members: (id: string) => Member[];
@@ -37,7 +38,7 @@ interface RouteContext {
 }
 export function registerContentRoutes(
   app: FastifyInstance,
-  { store, config, device, refresh, send, disconnect, mergeOnline, accepted }: RouteContext
+  { store, config, device, refresh, renamed, send, disconnect, mergeOnline, accepted }: RouteContext
 ) {
   app.post(
     "/v1/devices",
@@ -48,6 +49,7 @@ export function registerContentRoutes(
     const identity = device(request);
     const nickname = textField(objectBody(request), "nickname", 40);
     store.db.prepare("UPDATE devices SET nickname=? WHERE id=?").run(nickname, identity.id);
+    renamed(identity.id, nickname);
     refresh();
     return { id: identity.id, nickname };
   });

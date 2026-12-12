@@ -1,4 +1,9 @@
 import * as rest from "./rest";
+import { mobileDeviceName } from "../../../services/device-name";
+import {
+  getMobileSettingSnapshot,
+  subscribeMobileSettingSnapshot,
+} from "../../../services/mobileSettingsBridge";
 import { setCollaborationState } from "./store";
 import type { CollaborationManager } from "./manager";
 import { describeError } from "./utils";
@@ -54,10 +59,12 @@ export function hasPendingJoins(manager: CollaborationManager) {
   return manager.pendingJoins.size > 0;
 }
 
-/** 启动运行时（服务器固定为 DEFAULT_COLLABORATION_URL，与桌面端一致）；已启动时重复调用为幂等。
- *  昵称变更不触发重启——请用 updateNickname 同步，避免打断进行中的同步。 */
+/** 改名沿用当前连接，保留正在协作的会话。 */
 export function start(manager: CollaborationManager, options: { nickname: string }): Promise<void> {
-  manager.desired = { nickname: options.nickname.trim() || "Tau 用户" };
+  const nickname = options.nickname.trim() || mobileDeviceName();
+  if (!manager.stopped && !manager.starting && manager.nickname === nickname)
+    return Promise.resolve();
+  manager.desired = { nickname };
   manager.starting ??= manager.runStartLoop();
   return manager.starting;
 }
@@ -78,7 +85,15 @@ export function bindLifecycle(manager: CollaborationManager) {
     if (databaseReplacementState().active) return;
     for (const session of manager.sessions.values()) session.resourcesDirty = true;
   });
+  const unsubscribeName = subscribeMobileSettingSnapshot(() => {
+    const setting = getMobileSettingSnapshot();
+    if (setting && !manager.stopped) {
+      const nickname = mobileDeviceName(setting);
+      if (nickname !== manager.nickname) void manager.start({ nickname });
+    }
+  });
   manager.lifecycleCleanup = () => {
+    unsubscribeName();
     unsubscribe();
     window.removeEventListener("online", recover);
     document.removeEventListener("visibilitychange", recover);
@@ -105,6 +120,7 @@ export async function runStartLoop(manager: CollaborationManager): Promise<void>
         try {
           const identity = await rest.getIdentity(manager.serverUrl, manager.nickname);
           manager.deviceId = identity.id;
+          manager.publishedNickname = identity.nickname;
           await manager.refresh();
           if (manager.stopped) break; // 启动等待期被 stop：就此收手，不重建轮询
           manager.startPolling();
@@ -116,6 +132,10 @@ export async function runStartLoop(manager: CollaborationManager): Promise<void>
           manager.changed();
           throw failure;
         }
+      } else if (manager.nickname !== target.nickname) {
+        manager.nickname = target.nickname;
+        manager.changed();
+        await manager.refresh();
       }
     }
   } finally {
@@ -164,14 +184,13 @@ export async function whenReady(manager: CollaborationManager) {
   if (manager.starting) await manager.starting.catch(() => {});
 }
 
-export async function readStoredNickname(_manager: CollaborationManager): Promise<string> {
+export async function readStoredNickname(): Promise<string> {
+  const setting = getMobileSettingSnapshot();
+  if (setting) return mobileDeviceName(setting);
   try {
-    const setting = JSON.parse(await tauri.readSettingJson()) as {
-      collaboration?: { nickname?: string };
-    };
-    return setting.collaboration?.nickname || "Tau 用户";
+    return mobileDeviceName(JSON.parse(await tauri.readSettingJson()));
   } catch {
-    return "Tau 用户";
+    return mobileDeviceName();
   }
 }
 

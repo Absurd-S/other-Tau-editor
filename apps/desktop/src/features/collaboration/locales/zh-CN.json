@@ -11,8 +11,5 @@
   "join.segment": "协作码第 {{position}} 段",
   "join.pasteHint": "可以直接粘贴整段协作码，会自动分段。",
   "join.failed": "申请失败",
-  "nickname.input": "协作昵称",
-  "nickname.hint": "你在协作中显示的名字，点击修改",
-  "nickname.updated": "昵称已更新，协作者会看到新名字",
-  "nickname.failed": "修改失败"
+  "identity.hint": "在「设置 › 同步」中修改本机名称"
 }

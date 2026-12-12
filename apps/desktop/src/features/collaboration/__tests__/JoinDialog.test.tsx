@@ -2,7 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { JoinDialog } from "../components/JoinDialog";
-import { NicknameChip } from "../components/NicknameChip";
+import { DeviceNameEditor } from "@/features/settings/components/DeviceNameEditor";
 import { desktopLocaleSource } from "@/app/i18n/runtime";
 import { collaborationTranslator } from "../i18n";
 
@@ -146,7 +146,7 @@ it("昵称草稿与光标跨语言保留，Esc不保存，回车只提交修剪�
   try {
     await act(async () => {
       desktopLocaleSource.setLocale("zh-CN");
-      root.render(<NicknameChip deviceId="raw-device" nickname="原名" />);
+      root.render(<DeviceNameEditor name="原名" />);
     });
     const chip = host.querySelector("button");
     if (!chip) throw new Error("昵称入口未挂载");

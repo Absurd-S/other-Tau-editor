@@ -269,6 +269,13 @@ export async function refreshRooms(manager: CollaborationManager) {
   for (const url of urls) {
     if (!manager.client.hasIdentity(url)) continue;
     try {
+      if (url === manager.serverUrl) {
+        try {
+          await manager.client.publishNickname(url);
+        } catch (failure) {
+          errors.push(failure instanceof Error ? failure.message : "本机名称暂未更新到协作服务");
+        }
+      }
       const previous = manager.remoteDocuments.get(url);
       const rooms = await manager.listRooms(url);
       if (manager.stopped) return;

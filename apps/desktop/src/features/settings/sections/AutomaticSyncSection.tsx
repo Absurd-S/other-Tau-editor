@@ -53,6 +53,7 @@ function formatLastSynced(timestamp: number | undefined, locale: string): string
 }
 
 export function AutomaticSyncSection({
+  deviceName,
   status,
   schedule,
   scheduleBusy = false,
@@ -71,6 +72,7 @@ export function AutomaticSyncSection({
   onRetire,
   onCollection,
 }: {
+  deviceName?: string;
   status?: MainReplicaControlStatus;
   schedule?: ReplicaSyncConfiguration;
   scheduleBusy?: boolean;
@@ -819,7 +821,9 @@ export function AutomaticSyncSection({
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="text-tau-body text-ink-1 flex flex-wrap items-center gap-1.5 font-medium">
-                    <span className="truncate">{device.name}</span>
+                    <span className="truncate">
+                      {device.current && deviceName ? deviceName : device.name}
+                    </span>
                     <span className="font-tau-mono text-tau-micro text-ink-3">
                       {device.actor.slice(0, 8)}
                     </span>

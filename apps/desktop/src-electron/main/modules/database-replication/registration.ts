@@ -601,6 +601,7 @@ export async function restoreDesktopReplicaRegistration(input: {
   const retention = mainReplicaStorageTypes(inspected.policies).includes("content")
     ? await import("../content-runtime/replica-retention")
     : undefined;
+  const { default: collaboration } = await import("../collaboration");
   input.host.register(input.name, {
     schedule: {
       read: () => input.registrations.readSyncConfiguration(registration.generation),
@@ -624,6 +625,7 @@ export async function restoreDesktopReplicaRegistration(input: {
         }
       : {}),
     storeOptions: {
+      getDeviceName: () => collaboration.documentClient().nickname,
       initialization: inspected.initialized ? "resume" : "create",
       resolvePreviousProfiles: async (database, profile, checkpoint) =>
         checkpoint?.profileHistory

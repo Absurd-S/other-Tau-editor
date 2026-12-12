@@ -1,3 +1,4 @@
+import { mobileDeviceName } from "../../services/device-name";
 import { useEffect, useSyncExternalStore } from "react";
 import { useAppContext } from "../../app/AppContext";
 import { mobilePluginState } from "../../app/plugins/content";
@@ -34,7 +35,7 @@ export function CollaborationBackground() {
           retained = collaborationManager;
         }
         await collaborationManager.start({
-          nickname: setting.collaboration?.nickname || "Tau 用户",
+          nickname: mobileDeviceName(setting),
         });
         if (!disposed) await collaborationManager.refresh();
       })()

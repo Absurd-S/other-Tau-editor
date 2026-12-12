@@ -81,6 +81,14 @@ export async function refreshRooms(manager: CollaborationManager) {
         });
     }
     const failures: string[] = [];
+    if (manager.deviceId && manager.publishedNickname !== manager.nickname) {
+      try {
+        const identity = await rest.updateNickname(serverUrl, manager.nickname);
+        manager.publishedNickname = identity.nickname;
+      } catch (failure) {
+        failures.push(describeError(failure, "本机名称暂未更新到协作服务"));
+      }
+    }
     for (const record of closing) {
       try {
         await manager.leave(record.id);
@@ -178,12 +186,4 @@ export async function removeMember(
   deviceId: string
 ) {
   return manager.act(serverUrl => rest.removeMember(serverUrl, documentId, deviceId));
-}
-
-export async function updateNickname(manager: CollaborationManager, nickname: string) {
-  await manager.whenReady();
-  const identity = await rest.updateNickname(manager.serverUrl, nickname);
-  manager.nickname = identity.nickname;
-  manager.changed();
-  return identity;
 }

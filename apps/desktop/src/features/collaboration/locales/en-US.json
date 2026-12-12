@@ -11,8 +11,5 @@
   "join.segment": "Collaboration code, segment {{position}}",
   "join.pasteHint": "Paste the full code to fill all segments automatically.",
   "join.failed": "Request failed",
-  "nickname.input": "Collaboration nickname",
-  "nickname.hint": "Your name in collaboration. Click to edit",
-  "nickname.updated": "Nickname updated. Collaborators will see your new name",
-  "nickname.failed": "Could not update nickname"
+  "identity.hint": "Change your device name in Settings › Sync"
 }

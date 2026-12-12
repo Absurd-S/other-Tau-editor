@@ -138,8 +138,7 @@ fn default_setting_value() -> Value {
       },
       "collaboration": {
         "enable": true,
-        "serverUrl": "https://collab.taunote.app",
-        "nickname": "Tau 用户"
+        "serverUrl": "https://collab.taunote.app"
       },
       "module": {
         "card": { "enable": true, "name": "卡片" },

@@ -19,6 +19,8 @@ import type { ReplicaEndpoint } from "@tau/database-replication/transport";
 import { libraryObjectRoot, schemaHistoryObjectName } from "@tau/database-replication/transport";
 import type { ReplicaCheckpointSource } from "@tau/db-schema/replication";
 import { invoke } from "@tauri-apps/api/core";
+import { mobileDeviceName } from "../device-name";
+import { getMobileSettingSnapshot } from "../mobileSettingsBridge";
 import { trackLibraryRequest } from "../ipc-requests";
 import type { MobileCaptureScope, ReplicaInvoke } from "../replica-capture";
 import { replicaChangesDirectory } from "../replica-changeset-transfer";
@@ -746,7 +748,11 @@ export async function createMobileReplicaWorker(
       adoptRollup: input => request("adoptRollup", input),
       indexRollupPart: input => request("indexRollupPart", input),
       archivedEncodings: input => request("archivedEncodings", input),
-      preparePeerWatermark: input => request("preparePeerWatermark", input),
+      preparePeerWatermark: input =>
+        request("preparePeerWatermark", {
+          ...input,
+          deviceName: mobileDeviceName(getMobileSettingSnapshot()),
+        }),
       peerView: () => request("peerView", undefined),
       peerRecords: () => request("peerRecords", undefined),
       knownPeerRecords: hashes => request("knownPeerRecords", hashes),

@@ -6,23 +6,23 @@
  * 当前内容 = 页面参数 id（缺省或失效时落到第一份）：正文在纸内编辑，白板展示协作信息；
  * 侧栏子项与 openPage("collaboration", { id }) 都经栈机原位更新参数。
  *
- * 工具栏：标题 + 摘要（份数 · 待处理申请，点开 Popover 就地批复）+ 昵称就地改 +
+ * 工具栏：标题 + 摘要（份数 · 待处理申请，点开 Popover 就地批复）+ 本机名称 +
  * 输入协作码 + 共享本地内容。服务器地址不对用户开放，身份不导入导出。
  */
 
 import { useState } from "react";
 import { AlertTriangle, KeyRound, Share2, Users } from "lucide-react";
 import type { SharedWhiteboardInfo } from "@tau/collaboration";
-import { Button, Loading, Popover } from "@tau/ui";
+import { Button, Loading, Popover, Tooltip } from "@tau/ui";
 import { usePage, usePageParams } from "@/page/PageProvider";
 import useCollaborationStore from "@/stores/useCollaborationStore";
-import { JoinRequestItem } from "@/components/CollaborationUI";
+import { Avatar, JoinRequestItem } from "@/components/CollaborationUI";
 import { pendingRequests } from "@/components/CollaborationUI/model";
 import { resolveShared } from "../model";
 import { CollaborationRoom } from "../components/CollaborationRoom";
 import { WhiteboardRoom } from "../components/WhiteboardRoom";
 import { JoinDialog } from "../components/JoinDialog";
-import { NicknameChip } from "../components/NicknameChip";
+import { useCollaborationI18n } from "../i18n";
 import { ShareLocalDialog } from "../components/ShareLocalDialog";
 import { useRoomI18n } from "@/components/CollaborationUI/room.i18n";
 
@@ -30,6 +30,7 @@ const NO_WHITEBOARDS: SharedWhiteboardInfo[] = [];
 
 export function CollaborationView() {
   const { t, locale } = useRoomI18n();
+  const { t: collaborationText } = useCollaborationI18n();
   const { navigator } = usePage();
   const { id } = usePageParams<{ id?: string }>();
   const synced = useCollaborationStore(state => state.synced);
@@ -111,7 +112,12 @@ export function CollaborationView() {
             </div>
           )}
           <span className="flex-1" />
-          <NicknameChip deviceId={deviceId} nickname={nickname} />
+          <Tooltip content={collaborationText("identity.hint")}>
+            <span className="text-ink-2 text-tau-meta flex items-center gap-2">
+              <Avatar id={deviceId ?? "local"} name={nickname} size={22} className="ring-0" />
+              <span className="max-w-[10em] truncate">{nickname}</span>
+            </span>
+          </Tooltip>
 
           <Button variant="secondary" icon={KeyRound} onClick={() => setJoining(true)}>
             {t("center.join")}

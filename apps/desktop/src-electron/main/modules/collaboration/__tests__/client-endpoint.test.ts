@@ -54,6 +54,7 @@ describe("协作服务器身份隔离", () => {
 
   it("产品入口没有身份时只向该地址注册，并发请求共用一次注册", async () => {
     const value = fixture();
+    value.client.setNickname("书房电脑");
     const fetcher = vi.fn(async () => Response.json(value.target));
     vi.stubGlobal("fetch", fetcher);
     const results = await Promise.all(
@@ -66,7 +67,7 @@ describe("协作服务器身份隔离", () => {
       expect.objectContaining({
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ nickname: "Tau 用户" }),
+        body: JSON.stringify({ nickname: "书房电脑" }),
       }),
     ]);
     expect(value.values.get("identity:" + former)).toBe(JSON.stringify(value.source));
@@ -76,6 +77,31 @@ describe("协作服务器身份隔离", () => {
       value.target
     );
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("本机离线改名不注册协作身份，已有身份恢复连接后沿用原凭据发布新名称", async () => {
+    const { client, store, source } = fixture();
+    const fetcher = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("离线"))
+      .mockResolvedValueOnce(Response.json({}));
+    vi.stubGlobal("fetch", fetcher);
+    client.setNickname("书房电脑");
+    await client.publishNickname(DEFAULT_COLLABORATION_URL);
+    expect(fetcher).not.toHaveBeenCalled();
+    await expect(client.publishNickname(former)).rejects.toThrow("离线");
+    const reopened = new CollaborationClient(store);
+    expect(reopened.nickname).toBe("书房电脑");
+    expect(await reopened.identity(former)).toEqual(source);
+    await reopened.publishNickname(former);
+    expect(await reopened.identity(former)).toEqual({ ...source, nickname: "书房电脑" });
+    expect(fetcher).toHaveBeenLastCalledWith(
+      former + "/v1/devices/me",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ nickname: "书房电脑" }),
+      })
+    );
   });
 
   it("旧地址、产品入口与自托管请求各用自己的凭据，不应用旧别名", async () => {

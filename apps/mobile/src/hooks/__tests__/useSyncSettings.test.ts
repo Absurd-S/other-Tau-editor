@@ -28,3 +28,12 @@ it("标准化保留已有 TTS 账号、模型与选择", () => {
   expect(normalized.ttsProviders).toEqual([provider]);
   expect(normalized.ttsUsageSettings).toEqual({ default: selection });
 });
+
+it("旧协作昵称迁为本机名称，重新读取保留改名和其他协作设置", () => {
+  const legacy = { collaboration: { nickname: "随身手机", customMetadata: "保留" } };
+  const migrated = normalizeSetting(legacy as unknown as SettingCompat);
+  expect(migrated.deviceName).toBe("随身手机");
+  expect(migrated.collaboration).toEqual({ customMetadata: "保留" });
+  const saved = JSON.parse(JSON.stringify({ ...migrated, deviceName: "平板" }));
+  expect(normalizeSetting(saved).deviceName).toBe("平板");
+});

@@ -1,3 +1,4 @@
+import { normalizeDeviceName } from "@tau/shared/device-name";
 import { registerContentIpc } from "../content-runtime/ipc";
 import { ipcMain, type IpcMainInvokeEvent } from "electron";
 import { collaborationCommands } from "@/commands/contracts/collaboration";
@@ -45,16 +46,12 @@ export function registerCollaborationIpc(
   handle("ownerImageReply", (event, reply: OwnerImageReply) =>
     collaborationImageStorage.reply(event.sender.id, reply)
   );
-  // 服务器地址不对用户开放（固定默认服务，开发模式为启动命令指定的本地服务）；本机只改昵称
-  handle("setNickname", async (_event, value: unknown) => {
-    const nickname = typeof value === "string" ? value.trim() : "";
-    if (!nickname || nickname.length > 40) throw new Error("昵称长度应为 1 至 40 个字符");
-    const url = context.serverUrl();
+  handle("setNickname", (_event, value: unknown) => {
+    const nickname = normalizeDeviceName(value);
+    if (!nickname) throw new Error("本机名称长度应为 1 至 40 个字符");
     context.client.setNickname(nickname);
-    const identity = await context.client.identity(url);
-    await context.client.request(url, "/v1/devices/me", "PATCH", { nickname });
-    context.client.saveIdentity(url, { ...identity, nickname });
-    await context.refresh();
+    context.changed();
+    void context.refresh();
     return context.state();
   });
   handle(

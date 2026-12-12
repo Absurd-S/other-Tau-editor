@@ -33,7 +33,7 @@ export const removeCollaborationMember = async (sessionId: string, deviceId: str
   return collaborationCommands.removeMember.call(sessionId, deviceId);
 };
 
-/** 修改本机协作昵称（服务器地址不对用户开放） */
+/** 保存增量同步与协作共用的本机名称 */
 export const setCollaborationNickname = async (nickname: string) => {
   return collaborationCommands.setNickname.call(nickname);
 };

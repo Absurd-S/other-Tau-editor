@@ -40,6 +40,7 @@ function formatLastSynced(timestamp: number | undefined, locale: string): string
 }
 
 export function AutomaticSyncSection(props: {
+  readonly deviceName?: string;
   readonly status?: MainReplicaControlStatus;
   readonly schedule?: ReplicaSyncConfiguration;
   readonly scheduleBusy?: boolean;
@@ -766,7 +767,9 @@ export function AutomaticSyncSection(props: {
                 >
                   <div className="min-w-0 flex-1">
                     <div className="text-ink-1 text-tau-body flex flex-wrap items-center gap-1.5 font-medium">
-                      <span className="truncate">{device.name}</span>
+                      <span className="truncate">
+                        {device.current && props.deviceName ? props.deviceName : device.name}
+                      </span>
                       {device.current && (
                         <span className="bg-accent-soft text-accent-text text-tau-micro rounded-full px-2 py-0.5 font-semibold">
                           {syncTranslator.t("automatic.thisDevice")}

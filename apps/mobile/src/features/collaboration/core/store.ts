@@ -27,7 +27,7 @@ export type CollaborationStoreState = {
 
 export const useCollaborationStore = create<CollaborationStoreState>()(() => ({
   serverUrl: DEFAULT_COLLABORATION_URL,
-  nickname: "Tau 用户",
+  nickname: "",
   sessions: [],
   requests: [],
   notices: [],

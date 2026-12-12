@@ -271,7 +271,19 @@ it("正式自动传输发布设备水位，稳定重开0 PUT，退役来源的�
     driver.db.exec("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)");
   const configuration = { source: "peers-transport", epoch: "epoch", actor: "desktop" },
     options = { protocolEpoch: 1 };
-  const a = await ReplicaStore.open(left, configuration, {}, undefined, undefined, {}, options);
+  let name = "书房电脑";
+  const a = await ReplicaStore.open(
+    left,
+    configuration,
+    {},
+    undefined,
+    undefined,
+    {},
+    {
+      ...options,
+      getDeviceName: () => name,
+    }
+  );
   const b = await ReplicaStore.open(
     right,
     { ...configuration, actor: "phone" },
@@ -307,6 +319,14 @@ it("正式自动传输发布设备水位，稳定重开0 PUT，退役来源的�
     await syncA.start();
     await syncB.start();
     expect(puts).toEqual([]);
+    const peer = () => syncB.status.peers?.devices.find(device => device.actor === "desktop");
+    expect(peer()?.name).toBe("书房电脑");
+    const applied = peer()?.watermark?.applied;
+    name = "工作电脑";
+    await syncA.flush();
+    await syncB.flush();
+    expect(peer()?.name).toBe("工作电脑");
+    expect(peer()?.watermark?.applied).toEqual(applied);
     await syncB.stop();
     b.write(db => db.exec("INSERT INTO entries(title)VALUES('offline phone')"));
     const original = [

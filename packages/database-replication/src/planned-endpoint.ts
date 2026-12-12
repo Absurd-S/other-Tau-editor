@@ -577,7 +577,7 @@ export class PlannedReplicaEndpoint {
     const frozen = structuredClone(input);
     return this.mutate(store => store.adoptRollup(frozen));
   }
-  preparePeerWatermark(input: { schemaRevision: number; publishedSequence?: string; now: number }) {
+  preparePeerWatermark(input: Parameters<ReplicaStore["preparePeerWatermark"]>[0]) {
     return this.mutate(store => store.preparePeerWatermark(input));
   }
   peerView() {

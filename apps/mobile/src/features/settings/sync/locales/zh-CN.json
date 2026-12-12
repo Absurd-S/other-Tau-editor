@@ -1,4 +1,12 @@
 {
+  "deviceName.label": "本机名称",
+  "deviceName.hint": "用于区分已同步设备，协作成员也会看到这个名字。",
+  "deviceName.edit": "修改本机名称",
+  "deviceName.saved": "本机名称已更新",
+  "deviceName.failed": "本机名称保存失败",
+  "deviceName.placeholder": "1–40 个字符",
+  "deviceName.save": "保存",
+  "deviceName.saving": "保存中…",
   "error.sync": "同步失败",
   "status.unchecked": "未检查",
   "status.latest": "已是最新",

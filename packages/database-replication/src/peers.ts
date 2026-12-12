@@ -36,6 +36,7 @@ export interface ReplicaPeerReceipt {
 export interface ReplicaPeerEndpoint {
   peerPosition(): ReplicaPeerPosition | Promise<ReplicaPeerPosition>;
   preparePeerWatermark(input: {
+    deviceName?: string;
     schemaRevision: number;
     publishedSequence?: string;
     now: number;

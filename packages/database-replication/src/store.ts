@@ -249,7 +249,7 @@ export interface ReplicaStoreOptions {
     purpose: "publish" | "apply"
   ) => Uint8Array;
   readonly localRoots?: ReplicaRootContributor;
-  readonly deviceName?: string;
+  readonly getDeviceName?: () => string;
   readonly protocolEpoch?: number;
   readonly compatibleReadEpochs?: readonly number[];
   readonly diagnostics?: ReplicaDiagnostics;
@@ -323,7 +323,7 @@ export class ReplicaStore {
   get configuration(): ReplicaConfiguration {
     return this.#configuration;
   }
-  readonly #deviceName: string;
+  readonly #getDeviceName?: () => string;
   #peerHorizon:
     | {
         revision: bigint;
@@ -430,7 +430,7 @@ export class ReplicaStore {
       this.protocolEpoch,
       options.compatibleReadEpochs
     ).filter(epoch => epoch !== this.protocolEpoch);
-    this.#deviceName = options.deviceName ?? "Tau";
+    this.#getDeviceName = options.getDeviceName;
     this.#peers = new ReplicaPeers(driver.db, this.configuration);
     this.#referenceIndex = new ReplicaReferenceIndex(driver.db, profile);
     this.#unknownState = new ReplicaUnknownState(
@@ -2187,6 +2187,7 @@ export class ReplicaStore {
     };
   }
   preparePeerWatermark(input: {
+    deviceName?: string;
     schemaRevision: number;
     publishedSequence?: string;
     now: number;
@@ -2207,7 +2208,7 @@ export class ReplicaStore {
     return this.metadataMutation(() =>
       this.peerStore().watermark(
         {
-          name: this.#deviceName,
+          name: input.deviceName ?? this.#getDeviceName?.() ?? "Tau",
           protocolEpoch: this.protocolEpoch ?? 0,
           schemaRevision: input.schemaRevision,
           profile: this.profile.hash,

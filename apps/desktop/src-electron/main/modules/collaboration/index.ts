@@ -187,7 +187,7 @@ export class CollaborationManager {
     return getDevelopmentServerUrl() || DEFAULT_COLLABORATION_URL;
   }
   get nickname() {
-    return this.client?.nickname ?? this.store.get("nickname", "Tau 用户");
+    return this.client.nickname;
   }
   private state(): CollaborationState {
     return state(this);

@@ -239,6 +239,14 @@ export async function createServer(overrides: Partial<ServerConfig> = {}) {
     config,
     device,
     refresh,
+    renamed(deviceId, nickname) {
+      // 在线光标使用连接认证时的身份，改名后沿用连接。
+      for (const document of hocuspocus.documents.values()) {
+        for (const { context } of document.getConnections()) {
+          if (context.deviceId === deviceId) context.nickname = nickname;
+        }
+      }
+    },
     send,
     disconnect,
     members,

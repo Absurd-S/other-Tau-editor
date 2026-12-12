@@ -7,7 +7,9 @@ import { RouterProvider, definePage } from "../../../../router";
 import { mobileI18n, mobileLocaleSource } from "../../../../services/i18n";
 import { useCollaborationStore } from "../../../collaboration/core/store";
 import { CollaborationSection } from "../CollaborationSection";
-import { collaborationSettingsTranslator } from "../../collaboration/i18n";
+import { syncTranslator } from "../../sync/i18n";
+import { DeviceNameRow } from "../../sync/DeviceNameRow";
+import { mobileDeviceName } from "../../../../services/device-name";
 
 const mocks = vi.hoisted(() => {
   const setting: SettingCompat = {
@@ -17,11 +19,10 @@ const mocks = vi.hoisted(() => {
     collaboration: { nickname: "用户原始昵称", customMetadata: "raw-original" },
   };
   return {
-    updateNickname: vi.fn(),
+    saveDeviceName: vi.fn(),
     retain: vi.fn(),
     release: vi.fn(),
     start: vi.fn(),
-    updateSetting: vi.fn(),
     presentError: vi.fn(),
     setting,
   };
@@ -29,7 +30,7 @@ const mocks = vi.hoisted(() => {
 vi.mock("../../../collaboration/core/manager", () => ({ collaborationManager: mocks }));
 vi.mock("../../../../app/AppContext", () => ({
   useAppContext: () => ({
-    syncSettings: { safeSetting: mocks.setting, updateSetting: mocks.updateSetting },
+    syncSettings: { safeSetting: mocks.setting, saveDeviceName: mocks.saveDeviceName },
     presentError: mocks.presentError,
   }),
 }));
@@ -56,6 +57,9 @@ const render = async () => {
       <I18nRuntimeProvider runtime={mobileI18n}>
         <RouterProvider rootKey="collaboration-settings-locale-root">
           <CollaborationSection />
+          <div data-device-settings>
+            <DeviceNameRow name={mobileDeviceName(mocks.setting)} />
+          </div>
         </RouterProvider>
       </I18nRuntimeProvider>
     )
@@ -75,7 +79,7 @@ beforeEach(() => {
     collaboration: { nickname: "用户原始昵称", customMetadata: "raw-original" },
   };
   mocks.start.mockResolvedValue(undefined);
-  mocks.updateNickname.mockResolvedValue(undefined);
+  mocks.saveDeviceName.mockResolvedValue(undefined);
   useCollaborationStore.setState({
     status: "ready",
     deviceId: "device-original",
@@ -94,11 +98,13 @@ afterEach(async () => {
   mobileLocaleSource.setLocale("zh-CN");
 });
 
-it("昵称草稿和在途提交跨语言保留，只在服务器成功后写原始昵称且不重连", async () => {
+it("本机名称草稿和在途提交跨语言保留，保存时不重连协作", async () => {
   const pending = deferred();
-  mocks.updateNickname.mockReturnValue(pending.promise);
+  mocks.saveDeviceName.mockReturnValue(pending.promise);
   await render();
-  await act(async () => byText(collaborationSettingsTranslator.t("edit"))?.click());
+  await act(async () =>
+    host.querySelector<HTMLElement>('[data-device-settings] [role="button"]')?.click()
+  );
   const input = document.querySelector("input");
   if (!input) throw new Error("nickname input missing");
   await edit(input, "  未提交的新昵称  ");
@@ -110,57 +116,50 @@ it("昵称草稿和在途提交跨语言保留，只在服务器成功后写原�
     expect(input.value).toBe("  未提交的新昵称  ");
     expect(document.activeElement).toBe(input);
     expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
-    expect(mocks.updateNickname).not.toHaveBeenCalled();
-    expect(mocks.updateSetting).not.toHaveBeenCalled();
+    expect(mocks.saveDeviceName).not.toHaveBeenCalled();
     expect(mocks.start).toHaveBeenCalledExactlyOnceWith({ nickname: "用户原始昵称" });
     expect(mocks.retain).toHaveBeenCalledOnce();
     expect(mocks.release).not.toHaveBeenCalled();
   }
-  await act(async () => byText(collaborationSettingsTranslator.t("save"))?.click());
-  expect(mocks.updateNickname).toHaveBeenCalledExactlyOnceWith("未提交的新昵称");
+  await act(async () => byText(syncTranslator.t("deviceName.save"))?.click());
+  expect(mocks.saveDeviceName).toHaveBeenCalledExactlyOnceWith("未提交的新昵称");
   const original = mocks.setting;
   for (const locale of locales) {
     await act(async () => mobileLocaleSource.setLocale(locale));
     expect(document.querySelector("input")).toBe(input);
     expect(input.value).toBe("  未提交的新昵称  ");
-    expect(byText(collaborationSettingsTranslator.t("saving"))?.disabled).toBe(true);
-    expect(mocks.updateNickname).toHaveBeenCalledOnce();
-    expect(mocks.updateSetting).not.toHaveBeenCalled();
+    expect(byText(syncTranslator.t("deviceName.saving"))?.disabled).toBe(true);
+    expect(mocks.saveDeviceName).toHaveBeenCalledOnce();
     expect(mocks.setting).toBe(original);
     expect(mocks.start).toHaveBeenCalledOnce();
     expect(mocks.release).not.toHaveBeenCalled();
   }
   await act(async () => pending.resolve());
-  expect(mocks.updateSetting).toHaveBeenCalledOnce();
-  const [apply, options] = mocks.updateSetting.mock.calls[0];
-  expect(options).toEqual({ persist: true });
-  expect(apply(original)).toEqual({
-    ...original,
-    collaboration: { nickname: "未提交的新昵称", customMetadata: "raw-original" },
-  });
+  await vi.waitFor(() => expect(document.querySelector("input")).toBeNull());
 });
 
 it("默认昵称保持身份原文，失败保留原诊断与草稿而不写设置或重复请求", async () => {
   mocks.setting = { ...mocks.setting, collaboration: {} };
   const pending = deferred();
-  mocks.updateNickname.mockReturnValue(pending.promise);
+  mocks.saveDeviceName.mockReturnValue(pending.promise);
   await render();
-  expect(mocks.start).toHaveBeenCalledExactlyOnceWith({ nickname: "Tau 用户" });
-  await act(async () => byText(collaborationSettingsTranslator.t("edit"))?.click());
+  const originalName = mocks.start.mock.calls[0][0].nickname;
+  await act(async () =>
+    host.querySelector<HTMLElement>('[data-device-settings] [role="button"]')?.click()
+  );
   const input = document.querySelector("input");
   if (!input) throw new Error("nickname input missing");
-  expect(input.value).toBe("Tau 用户");
+  expect(input.value).toBe(originalName);
   await edit(input, "失败也要保留的原稿");
-  await act(async () => byText(collaborationSettingsTranslator.t("save"))?.click());
-  const cause = new Error("original server diagnostic");
+  await act(async () => byText(syncTranslator.t("deviceName.save"))?.click());
+  const cause = new Error("local write failed");
   await act(async () => pending.reject(cause));
   expect(mocks.presentError).toHaveBeenCalledWith(cause, expect.any(String));
   for (const locale of locales) {
     await act(async () => mobileLocaleSource.setLocale(locale));
     expect(document.querySelector("input")).toBe(input);
     expect(input.value).toBe("失败也要保留的原稿");
-    expect(mocks.updateNickname).toHaveBeenCalledExactlyOnceWith("失败也要保留的原稿");
-    expect(mocks.updateSetting).not.toHaveBeenCalled();
+    expect(mocks.saveDeviceName).toHaveBeenCalledExactlyOnceWith("失败也要保留的原稿");
     expect(mocks.presentError).toHaveBeenCalledOnce();
     expect(mocks.start).toHaveBeenCalledOnce();
   }

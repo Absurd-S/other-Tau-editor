@@ -1,28 +1,12 @@
-// 协作设置：身份卡置顶（设备即身份）+ 协作组。服务器固定为默认协作服务器，与桌面端一致。
-// 本文件位于静态 bundle，因此协作运行时（yjs）只在保存动作中动态引入。
-import {
-  collaborationSettingsTranslator,
-  useCollaborationSettingsI18n,
-} from "../collaboration/i18n";
-import { useState } from "react";
+import { useCollaborationSettingsI18n } from "../collaboration/i18n";
+import { mobileDeviceName } from "../../../services/device-name";
 import { useAppContext } from "../../../app/AppContext";
-import { BottomSheet } from "../../../components/BottomSheet";
 import { GroupLabel } from "../../../components/GroupLabel";
-import { toast } from "../../../components/toast";
 import { useNavigator } from "../../../router";
 import { Avatar } from "../../collaboration/components/CollaborationUI";
 import { useCollaborationRuntime } from "../../collaboration/hooks/useCollaborationRuntime";
 import { useCollaborationStore } from "../../collaboration/core/store";
-import {
-  FieldInput,
-  GroupCard,
-  GroupNote,
-  GroupRow,
-  IconUsers,
-  IconWifi,
-  ListItem,
-  StatusDot,
-} from "./ui";
+import { GroupCard, GroupNote, GroupRow, IconUsers, IconWifi, ListItem, StatusDot } from "./ui";
 
 function deviceLabel(deviceId: string) {
   if (deviceId.length <= 8) return deviceId;
@@ -34,17 +18,13 @@ export function CollaborationSection() {
   const app = useAppContext();
   const navigator = useNavigator();
   const setting = app.syncSettings.safeSetting;
-  const updateSetting = app.syncSettings.updateSetting;
   const deviceId = useCollaborationStore(state => state.deviceId);
   const status = useCollaborationStore(state => state.status);
   const sessions = useCollaborationStore(state => state.sessions);
   const requests = useCollaborationStore(state => state.requests);
   const error = useCollaborationStore(state => state.error);
 
-  const nickname = setting?.collaboration?.nickname || "Tau 用户";
-
-  const [nicknameDraft, setNicknameDraft] = useState<string>();
-  const [busy, setBusy] = useState(false);
+  const nickname = mobileDeviceName(setting);
   useCollaborationRuntime();
 
   const statusText =
@@ -56,30 +36,6 @@ export function CollaborationSection() {
           ? t("status.error")
           : t("status.offline");
   const statusTone = status === "ready" ? "ok" : status === "error" ? "warn" : "idle";
-
-  const saveNickname = async () => {
-    const value = (nicknameDraft ?? "").trim();
-    if (!value || busy) return;
-    setBusy(true);
-    try {
-      // 先同步服务器再落盘，避免本地与服务端昵称不一致
-      const { collaborationManager } = await import("../../collaboration/core/manager");
-      await collaborationManager.updateNickname(value);
-      updateSetting(
-        prev => ({
-          ...prev,
-          collaboration: { ...(prev.collaboration ?? {}), nickname: value },
-        }),
-        { persist: true }
-      );
-      toast.success(collaborationSettingsTranslator.t("nickname.saved"));
-      setNicknameDraft(undefined);
-    } catch (error) {
-      app.presentError(error, collaborationSettingsTranslator.t("nickname.failed"));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const pendingCount = requests.length;
 
@@ -93,13 +49,6 @@ export function CollaborationSection() {
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <span className="text-ink-1 truncate text-[18px] font-extrabold">{nickname}</span>
-              <button
-                type="button"
-                onClick={() => setNicknameDraft(nickname)}
-                className="text-accent shrink-0 text-[11.5px] font-bold"
-              >
-                {t("edit")}
-              </button>
             </div>
             <div className="text-ink-3 mt-1 text-[11.5px]">
               {t("device", { id: deviceId ? deviceLabel(deviceId) : t("device.unregistered") })}
@@ -142,30 +91,6 @@ export function CollaborationSection() {
       </GroupCard>
 
       <GroupNote className="pt-2">{t("server.hint")}</GroupNote>
-
-      <BottomSheet
-        open={nicknameDraft !== undefined}
-        title={t("nickname.title")}
-        onClose={() => setNicknameDraft(undefined)}
-      >
-        <FieldInput
-          label={t("nickname.label")}
-          value={nicknameDraft ?? ""}
-          onChange={setNicknameDraft}
-          placeholder={t("nickname.placeholder")}
-        />
-        <div className="mt-4">
-          <button
-            type="button"
-            disabled={busy || !(nicknameDraft ?? "").trim()}
-            onClick={() => void saveNickname()}
-            className="shadow-lift text-ink-inverse w-full rounded-full py-3 text-[15px] font-extrabold disabled:opacity-50 disabled:shadow-none"
-            style={{ background: "var(--tau-accent)" }}
-          >
-            {busy ? t("saving") : t("save")}
-          </button>
-        </div>
-      </BottomSheet>
     </div>
   );
 }

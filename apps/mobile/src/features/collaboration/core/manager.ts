@@ -45,7 +45,6 @@ import {
   decideJoinRequest,
   rotateInvitation,
   removeMember,
-  updateNickname,
 } from "./rooms";
 import {
   reconnect,
@@ -94,7 +93,8 @@ export class CollaborationManager {
   pendingJoins = new Map<string, number>();
   requests: JoinRequest[] = [];
   readonly serverUrl = DEFAULT_COLLABORATION_URL;
-  nickname = "Tau 用户";
+  nickname = "";
+  publishedNickname?: string;
   deviceId?: string;
   error?: string;
   refreshing?: Promise<void>;
@@ -162,7 +162,7 @@ export class CollaborationManager {
   }
 
   readStoredNickname(): Promise<string> {
-    return readStoredNickname(this);
+    return readStoredNickname();
   }
 
   openDocument(documentId: string): Promise<CollaborationSession> {
@@ -215,10 +215,6 @@ export class CollaborationManager {
 
   removeMember(documentId: string, deviceId: string) {
     return removeMember(this, documentId, deviceId);
-  }
-
-  updateNickname(nickname: string) {
-    return updateNickname(this, nickname);
   }
 
   leave(documentId: string): Promise<void> {

@@ -1,3 +1,4 @@
+import { mobileDeviceName } from "../../../services/device-name";
 // 协作运行时按需启动：进入协作相关页面（中心 / 加入 / 编辑 / 成员 / 发起）时挂载。
 //
 // 生命周期采用引用计数：所有协作页面卸载后运行时保留一段空闲窗口（覆盖「跳出去看
@@ -13,7 +14,7 @@ export function useCollaborationRuntime(enabled = true) {
   const safeSetting = useAppContext().syncSettings.safeSetting;
   const notices = useCollaborationStore(state => state.notices);
 
-  const nickname = safeSetting?.collaboration?.nickname || "Tau 用户";
+  const nickname = mobileDeviceName(safeSetting);
 
   useEffect(() => {
     if (!enabled) return;

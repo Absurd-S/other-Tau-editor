@@ -68,6 +68,7 @@
     },
     "./language": "./language.ts",
     "./sync-deletion": "./sync-deletion.ts",
+    "./device-name": "./device-name.ts",
     "./sync-progress": "./sync-progress.ts",
     "./sync-large-files": "./sync-large-files.ts",
     "./qr-code": "./qr-code.ts",
