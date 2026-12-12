@@ -21,6 +21,7 @@ import {
   CloudUpload,
   Database,
   Image as ImageIcon,
+  Plus,
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
@@ -156,7 +157,7 @@ function FirstRunView(props: { setting: SettingCompat; onOpenProvider: (id: stri
   const providers = useSyncProviders();
   const navigator = useNavigator();
   return (
-    <div className="space-y-1">
+    <>
       <section className="setting-group px-[18px] pt-6 pb-5 text-center">
         <span className="bg-accent-soft text-accent-text mx-auto mb-3 grid h-[76px] w-[76px] place-items-center rounded-full">
           <Cloud size={34} strokeWidth={1.9} aria-hidden="true" />
@@ -188,10 +189,16 @@ function FirstRunView(props: { setting: SettingCompat; onOpenProvider: (id: stri
           </GroupRow>
         ))}
         <GroupRow onClick={() => navigator.push("plugins", { tab: "store" })}>
-          {syncTranslator.t("first.add")}
+          <span className="bg-page text-ink-2 grid h-[34px] w-[34px] shrink-0 place-items-center rounded-xl">
+            <Plus size={17} aria-hidden="true" />
+          </span>
+          <span className="text-accent-text text-tau-body min-w-0 flex-1">
+            {syncTranslator.t("first.add")}
+          </span>
+          <ChevronRight size={16} className="text-ink-3 shrink-0" aria-hidden="true" />
         </GroupRow>
       </GroupCard>
-    </div>
+    </>
   );
 }
 
@@ -482,8 +489,9 @@ export function SyncCenterSection(props: SyncCenterProps) {
       return null;
     }
     return (
-      <div className="page-enter">
+      <div className="page-enter space-y-1">
         <FirstRunView setting={props.setting} onOpenProvider={openProvider} />
+        <GroupLabel>{syncTranslator.t("contents")}</GroupLabel>
         <GroupCard>{databaseRow}</GroupCard>
       </div>
     );
