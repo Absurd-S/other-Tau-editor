@@ -247,19 +247,14 @@ export class LocalRows {
     if (this.options.bootstrap) {
       const known = this.#snapshotReferences.get(key);
       if (known) return known;
-      const addresses = this.parseReferences(table, row, fields, key);
+      const addresses = this.parseReferences(row, fields, key);
       if (this.#snapshotReferences.size < 65536 && addresses.length <= 64)
         this.#snapshotReferences.set(key, addresses);
       return addresses;
     }
-    return this.parseReferences(table, row, fields, key);
+    return this.parseReferences(row, fields, key);
   }
-  private parseReferences(
-    table: ReplicationTable,
-    row: SqlRow,
-    fields: readonly ReplicationField[],
-    key: string
-  ) {
+  private parseReferences(row: SqlRow, fields: readonly ReplicationField[], key: string) {
     const cached = this.#fieldReferences.get(key);
     if (
       cached &&

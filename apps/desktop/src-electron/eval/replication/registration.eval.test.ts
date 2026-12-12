@@ -313,12 +313,11 @@ function fixture(persistent?: string) {
 
 it("冷开核验回执不能接受同长度的事务外业务改写", async () => {
   const { directory } = fixture();
-  const { app } = await import("electron");
-  const storage = vi.spyOn(app, "getPath").mockReturnValue(directory);
+  const verificationHost = { getPath: () => directory, getVersion: () => "test" };
   const file = join(directory, "cold.db");
   const configuration = { source: randomUUID(), actor: randomUUID(), epoch: randomUUID() };
   const open = async () => {
-    const driver = new ReplicaDriver({}, file);
+    const driver = new ReplicaDriver({ verificationHost }, file);
     const { policies } = auditMainReplicationCatalog(readReplicationCatalog(driver.db));
     return ReplicaStore.open(
       driver,
@@ -330,34 +329,27 @@ it("冷开核验回执不能接受同长度的事务外业务改写", async () =
       desktopMainReplicaStoreOptions(policies)
     );
   };
+  const db = new Database(file);
+  initializeReplicaMainSchema(db, "cold");
+  db.exec("INSERT INTO plugin_kv VALUES('cold','key','100',1)");
+  db.close();
+  const source = await open();
+  source.reconcile();
+  source.close();
+  const reopened = await open();
+  reopened.reconcile();
+  reopened.close();
+  const raw = new Database(file);
+  raw.exec("UPDATE plugin_kv SET value='101' WHERE plugin_id='cold'");
+  raw.close();
+  const changed = await open();
   try {
-    const db = new Database(file);
-    initializeReplicaMainSchema(db, "cold");
-    db.exec("INSERT INTO plugin_kv VALUES('cold','key','100',1)");
-    db.close();
-    const source = await open();
-    source.reconcile();
-    source.close();
-    const reopened = await open();
-    reopened.reconcile();
-    reopened.close();
-    const raw = new Database(file);
-    raw.exec("UPDATE plugin_kv SET value='101' WHERE plugin_id='cold'");
-    raw.close();
-    const changed = await open();
-    try {
-      expect(() => changed.reconcile()).toThrow(/未进入复制事务/);
-      expect(
-        changed.driver.db
-          .prepare("SELECT value FROM plugin_kv WHERE plugin_id='cold'")
-          .pluck()
-          .get()
-      ).toBe("101");
-    } finally {
-      changed.close();
-    }
+    expect(() => changed.reconcile()).toThrow(/未进入复制事务/);
+    expect(
+      changed.driver.db.prepare("SELECT value FROM plugin_kv WHERE plugin_id='cold'").pluck().get()
+    ).toBe("101");
   } finally {
-    storage.mockRestore();
+    changed.close();
   }
 });
 

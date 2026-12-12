@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { verifiedReplicaImage } from "./verified-image";
+import { verifiedReplicaImage, type VerificationHost } from "./verified-image";
 import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -9,6 +9,7 @@ export type { CapturedRow, NativeScalar } from "@tau/database-replication/driver
 
 export interface ReplicaDriverOptions {
   readonly nativeBinding?: string;
+  readonly verificationHost?: VerificationHost;
   readonly configure?: (database: Database.Database) => void;
 }
 
@@ -229,6 +230,11 @@ export class ReplicaDriver extends SharedReplicaDriver {
         throw new Error("接管连接要求已打开、空闲且没有替换原生绑定");
       database = input;
     }
+    const host =
+      options.verificationHost ??
+      (process.versions.electron
+        ? (require("electron") as typeof import("electron")).app
+        : undefined);
     super({
       database,
       command: (name, value) => nativeCommand(database, name, value),
@@ -245,8 +251,10 @@ export class ReplicaDriver extends SharedReplicaDriver {
           ],
           (_, value: unknown) => (typeof value === "bigint" ? String(value) : value)
         ),
-      verifiedImage: (scope, context, operation) =>
-        verifiedReplicaImage(database, scope, context, operation),
+      verifiedImage:
+        host &&
+        ((scope, context, operation) =>
+          verifiedReplicaImage(host, database, scope, context, operation)),
       readTables: body => readDatabaseTables(database, body),
     });
     options.configure?.(database);

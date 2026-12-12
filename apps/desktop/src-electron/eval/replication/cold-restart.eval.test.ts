@@ -13,7 +13,10 @@ import {
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import { AutomaticReplicaSync, libraryObjectRoot } from "@tau/database-replication/transport";
-import { readReplicaCheckpoint } from "@tau/database-replication/checkpoint-transfer";
+import {
+  readReplicaCheckpoint,
+  replicaCheckpointPrefix,
+} from "@tau/database-replication/checkpoint-transfer";
 import { binding, peer, policies } from "./fixture";
 
 it.runIf(process.env.TAU_COLD_RESTART_STRESS === "1")(
@@ -262,9 +265,11 @@ it.runIf(process.env.TAU_COLD_RESTART_STRESS === "1")(
       phase = "late-join";
       const beforeJoin = uploads.length;
       const remote = new LoopbackReplicaProvider(`http://127.0.0.1:${address.port}`, relay.token);
-      const root =
-        libraryObjectRoot(source.configuration.source, source.configuration.epoch) +
-        `data/1/${source.profile.hash}/`;
+      const root = replicaCheckpointPrefix(
+        libraryObjectRoot(source.configuration.source, source.configuration.epoch),
+        { schemaRevision: 1, profile: source.profile.hash },
+        source.protocolEpoch
+      );
       const target = await peer(
         await readReplicaCheckpoint(remote, root, source.profile),
         join(directory, "target.db"),
