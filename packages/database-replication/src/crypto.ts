@@ -2,8 +2,16 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { Buffer, encodeUtf8 } from "./bytes";
 
 export const randomUUID = () => globalThis.crypto.randomUUID();
-export function createHash(algorithm: "sha256") {
+const nativeHash = globalThis.process?.getBuiltinModule?.("node:crypto").createHash;
+
+interface ReplicaHash {
+  update(value: string | Uint8Array): this;
+  digest(encoding: "hex"): string;
+}
+
+export function createHash(algorithm: "sha256"): ReplicaHash {
   if (algorithm !== "sha256") throw new Error("复制摘要算法不受支持");
+  if (nativeHash) return nativeHash(algorithm);
   const hash = sha256.create();
   return {
     update(value: string | Uint8Array) {
