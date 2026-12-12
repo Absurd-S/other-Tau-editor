@@ -23,6 +23,7 @@ export interface StreamedCapturedRow extends CapturedRow {
 }
 export interface ReplicaDriverRuntime {
   readonly database: Database.Database;
+  readonly verifiedImage?: (scope: string, context: string, operation: "read" | "save") => boolean;
   command(name: string, input?: unknown): unknown;
   fork(input?: string | Uint8Array): ReplicaDriver;
   scratch?(): ReplicaDriver;
@@ -162,6 +163,9 @@ export class ReplicaDriver {
       if (!value || typeof value !== "object" || Reflect.get(value, "status") !== 0)
         throw new Error("本机捕获还原失败，原批次保留");
     });
+  }
+  get verifiedImage() {
+    return this.runtime.verifiedImage;
   }
   stamp(): string {
     return this.runtime.stamp();

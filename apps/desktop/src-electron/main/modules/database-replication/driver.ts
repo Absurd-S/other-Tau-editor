@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { verifiedReplicaImage } from "./verified-image";
 import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -244,6 +245,8 @@ export class ReplicaDriver extends SharedReplicaDriver {
           ],
           (_, value: unknown) => (typeof value === "bigint" ? String(value) : value)
         ),
+      verifiedImage: (scope, context, operation) =>
+        verifiedReplicaImage(database, scope, context, operation),
       readTables: body => readDatabaseTables(database, body),
     });
     options.configure?.(database);

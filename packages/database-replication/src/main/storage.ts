@@ -1,3 +1,4 @@
+import { localDate } from "./task-time";
 import { taskRecurrenceProjection } from "./task-recurrence-projection";
 import { tableReplicaProjection } from "./table-projection";
 import { whiteboardReplicaProjection } from "./whiteboard-projection";
@@ -53,6 +54,7 @@ export function mainReplicaStoreOptions(
   | "deferApply"
   | "readAdmission"
   | "metadataStorage"
+  | "verificationScope"
 > {
   const types = mainReplicaStorageTypes(policies),
     localScope = mainReplicaLocalScope(policies);
@@ -73,6 +75,7 @@ export function mainReplicaStoreOptions(
   });
   return {
     metadataStorage: 2,
+    verificationScope: () => ports.taskDay?.() ?? localDate(Date.now()),
     localRoots: mainReplicaRootContributor(types, ports.retention ?? {}),
     ...mainReplicaProtocolOptions(),
     localScope,

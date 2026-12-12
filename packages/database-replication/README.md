@@ -6,6 +6,8 @@
 
 `ReplicaDriver.writeChanges`、`writeDelta`和`writeDifference`使用SQLite流式changeset接口，同步交付有界字节块；`writeDifference`仍接收调用方提供的原观察映像。`visitChanges`允许短读并逐行交付`StreamedCapturedRow`，其中`textBytes`保留每个TEXT值的SQLite原字节，核验时不能仅依赖JavaScript解码后的文本。`applyChanges`要求外层事务，沿用安装作用域和原生冲突拒绝；调用方负责完整字节摘要、准确范围、分配水位及实际副作用核验。读、写和访问回调必须同步，回调失败会结束当前流，原捕获仍可重新导出；宿主负责字节暂存和资源释放。`changeset.readVerifiedChanges`每次读取核对完整长度与SHA-256；`applyVerifiedChanges`要求外层事务，用SQLite临时摘要多重集核对实际SQL效果，保留SQL类型、缺值、原始TEXT与BLOB，不依赖捕获顺序或indirect标记。临时摘要和字节暂存不进入主库、事件或检查点。Node与WASM使用同一格式，原有小载荷接口保持原契约。 `ReplicaDriver.scratch`提供所属临时规划库；Node以SQLite自持的临时磁盘库承载，WASM沿当前文件或内存后端创建并在关闭时释放，旧运行时未提供时沿`fork`。完整冷核验逐页比较所有当前逻辑值与非本机SQL事实，规范值摘要的多重集放在该临时库，不累积全库逻辑行／身份数组或大字符串排序。捕获转换回执只返回本轮确认、大小、事件计数和可选继续证明，不构造完整基线或全部历史事件；需要导出的消费者单独使用分页接口。文件观察不受旧内存映像的256MiB淘汰阈值约束，沿尾段证明继续接纳。
 
+桌面主库正常关闭时，只有事实与重放水位都已核验、投影已完成且无需重新发布核对，才在应用私有目录记录 SQLite 完整映像的 SHA-256。重开按来源、代次、设备、规则、应用版本和日程日期核对，要求同一读取水位、无临时表遮蔽、整份映像字节不变。命中后仍核对外键，按已验证的身份绑定重建事实镜像。未命中、未经确认的写入、无本机回执或不适合序列化的库均沿完整核验路径。此回执不随数据库同步，也不能代替发布确认或 GC 依据。
+
 私有`replica_rows`保存完整逻辑值、版本、来源和生命周期，使用带校验的类型化二进制压缩表示；只追加行可使用`immutable-physical@1`见证。原检查点身份作为稳定字典，SQL身份与逻辑引用相互核对。开发期JSON行和旧本机行存储迁移不属于正式格式，读取遇到未知表示保留原件并拒绝接纳。分页始终按展开后的逻辑字节预算。
 
 首次创建和加入直接使用[紧凑引用存储SQL](/packages/db-schema/schema/replica-reference-storage.sql)：`replica_rows`以稳定INTEGER地址保存载荷；`replica_identity`以可还原BLOB引用为主键并保留本机键唯一约束。`replica_reference_basis`固定共同出生和表名字典，新增表名可原样编码。引用校验、SQL标量类型、Unicode和生命期无损往返；缓存有界且不缓存SQL归属或存在性。最终基线事务共同提交身份、见证及完成回执，COMMIT失败保留原包和队列。旧用户尚未启用同步时，只允许重建空的私有表；业务准备、弱引用原字节留底和未适配插件本机只读继续沿原入口执行。

@@ -98,6 +98,7 @@ import {
 } from "./large-field";
 import { findLocalAdoption, stageLocalOriginals, type LocalAdoption } from "./local-adoption";
 import { LocalRows } from "./local-rows";
+import { encodeStoredKey } from "./stored-values";
 import { createReplicaConstraintScope } from "./constraint-validation";
 import {
   assertMaterializedScope,
@@ -224,6 +225,7 @@ export interface PreparedReplicaPlan {
 }
 export interface ReplicaStoreOptions {
   readonly metadataStorage?: 2;
+  readonly verificationScope?: () => string;
   readonly readAdmission?: (
     store: ReplicaStore,
     input: Parameters<import("./codec-admissions").ReplicaAdmissionRead>[0]
@@ -348,6 +350,9 @@ export class ReplicaStore {
   readonly #listeners = new Set<(change: ReplicaCommitted) => void>();
   #depth = 0;
   #reconciledStamp: string | undefined;
+  readonly #verificationScope: (() => string) | undefined;
+  readonly #openedScope: string | undefined;
+  #restoredStamp: string | undefined;
   #verifiedFactsStamp: string | undefined;
   #factMirror: ReplicaDriver | undefined;
   #eventWindow: ReplicaEventWindow | undefined;
@@ -400,6 +405,10 @@ export class ReplicaStore {
     this.#localRoots = options.localRoots;
     this.diagnostics = options.diagnostics ?? new ReplicaDiagnostics(configuration);
     this.#diagnosticRole = options.diagnosticRole ?? "source";
+    if (driver.verifiedImage && !options.diagnosticRole && options.verificationScope) {
+      this.#verificationScope = options.verificationScope;
+      this.#openedScope = options.verificationScope();
+    }
     bindReplicaDiagnostics(driver.db, this.diagnostics, this.#diagnosticRole);
     this.previousProfiles = options.previousProfiles ?? [];
     this.#schemaHistory = options.schemaHistory;
@@ -2791,9 +2800,86 @@ export class ReplicaStore {
     if (changed) this.notify("remote", appliedTables);
     return result;
   }
+  private verifiedImage(operation: "read" | "save"): string | undefined {
+    const db = this.driver.db;
+    const context = this.#openedScope;
+    if (
+      !context ||
+      !this.driver.verifiedImage ||
+      !db.open ||
+      db.inTransaction ||
+      context !== this.#verificationScope?.()
+    )
+      return;
+    const stamp = this.driver.stamp();
+    if (
+      operation === "save" &&
+      (stamp === this.#restoredStamp ||
+        stamp !== this.#verifiedFactsStamp ||
+        stamp !== this.#reconciledStamp ||
+        this.#projections.pending ||
+        this.#publicationReplayRequired)
+    )
+      return;
+    const scope = canonicalJson([
+      this.configuration.source,
+      this.configuration.epoch,
+      this.configuration.actor,
+      this.profile.hash,
+      this.protocolEpoch,
+    ]);
+    const verified = db.transaction(() => {
+      if (
+        this.driver.stamp() !== stamp ||
+        db
+          .prepare(
+            "SELECT 1 FROM temp.sqlite_schema WHERE type IN ('table','view','trigger') LIMIT 1"
+          )
+          .get()
+      )
+        return false;
+      return this.driver.verifiedImage?.(scope, context, operation);
+    })();
+    return verified && this.driver.stamp() === stamp ? stamp : undefined;
+  }
+  private restoreVerifiedMirror(stamp: string): void {
+    const db = this.driver.db;
+    const mirror = db.transaction(() => {
+      if (stamp !== this.driver.stamp()) throw new Error("复制快照读取期间发生变化，请重试");
+      if ((db.pragma("foreign_key_check") as unknown[]).length)
+        throw new Error("冷开复制快照未通过外键核验");
+      // 整份映像已经核对过物理主键单射与行数，直接按既有绑定排除本机原件。
+      const local = new LocalRows(db, this.profile, this.codecs, undefined, this.#localScope);
+      const bound = db.prepare(`SELECT 1 FROM replica_identity i JOIN replica_rows r USING(id)
+        WHERE i.table_name=? AND i.local_key=? AND COALESCE(r.materialized,r.baseline) IS NOT NULL`);
+      return createFactMirror(this.driver, this.profile, (table, values) => {
+        if (!local.tables.has(table.name)) return false;
+        const row = local.row(table, values);
+        return (
+          local.isLocal(table, row, undefined, true) ||
+          !bound.get(
+            table.name,
+            encodeStoredKey(table.primaryKey.map(column => sqlValue(row[column] ?? null)))
+          )
+        );
+      });
+    })();
+    if (stamp !== this.driver.stamp()) {
+      mirror.close();
+      throw new Error("复制快照读取期间发生变化，请重试");
+    }
+    this.#factMirror = mirror;
+    this.#restoredStamp = stamp;
+    this.#verifiedFactsStamp = stamp;
+    this.#reconciledStamp = stamp;
+    this.#projections.complete();
+    this.#publicationReplayRequired = false;
+  }
   reconcile(): void {
     if (this.#preparingApply) return;
     if (this.#reconciledStamp === this.driver.stamp()) return;
+    const verified = !this.#verifiedFactsStamp && this.verifiedImage("read");
+    if (verified) return this.restoreVerifiedMirror(verified);
     for (let attempt = 0; attempt < 3; attempt++) {
       const profile = this.state().profile_hash;
       if (this.commit(this.prepare()) !== "stale" && this.state().profile_hash === profile) return;
@@ -2837,6 +2923,13 @@ export class ReplicaStore {
       keepDatabase?: boolean;
     } = {}
   ): void {
+    if (!options.keepDatabase) {
+      try {
+        this.verifiedImage("save");
+      } catch (error) {
+        this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
+      }
+    }
     this.#listeners.clear();
     this.#factMirror?.close();
     if (!options.keepDatabase) this.driver.close();
