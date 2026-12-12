@@ -79,6 +79,8 @@ export class ReplicaResourceFiles {
   private readonly failures = new Map<string, string>();
   private readonly downloads = new ReplicaResourceDownloads();
   private readonly cacheUse: CacheUse;
+  private readBatches = 0;
+  private pendingReadTrim = false;
   constructor(
     private readonly store: ResourceStore,
     readonly directory: string,
@@ -427,6 +429,26 @@ export class ReplicaResourceFiles {
   configure(mode: ReplicaResourceDownloadMode): void {
     this.downloads.configure(mode);
   }
+  async readBatch<T>(read: () => Promise<T>, check: Check = () => undefined): Promise<T> {
+    this.readBatches++;
+    try {
+      return await read();
+    } finally {
+      this.readBatches--;
+      if (!this.readBatches && this.pendingReadTrim) await this.trimAfterRead(check);
+    }
+  }
+  private async trimAfterRead(check: Check): Promise<void> {
+    this.pendingReadTrim = true;
+    if (this.readBatches || this.downloads.active) return;
+    this.pendingReadTrim = false;
+    if ((await this.inventory(check)).usedBytes <= this.quotaBytes) return;
+    await this.trimCache(check).catch(error => {
+      this.checked(check);
+      if (this.store.diagnostics) this.store.diagnostics.changed("resource", "apply", {}, error);
+      else console.warn("[replica] 附件缓存回收等待重试", error);
+    });
+  }
   async resolve(
     reference: string,
     check: Check = () => undefined,
@@ -438,17 +460,7 @@ export class ReplicaResourceFiles {
       path = await this.downloads.foreground(() => this.resolveFile(reference, check, true));
       return path;
     } finally {
-      if (
-        path &&
-        !this.downloads.active &&
-        (await this.inventory(check)).usedBytes > this.quotaBytes
-      )
-        await this.trimCache(check).catch(error => {
-          this.checked(check);
-          if (this.store.diagnostics)
-            this.store.diagnostics.changed("resource", "apply", {}, error);
-          else console.warn("[replica] 附件缓存回收等待重试", error);
-        });
+      if (path) await this.trimAfterRead(check);
     }
   }
   private async resolveFile(

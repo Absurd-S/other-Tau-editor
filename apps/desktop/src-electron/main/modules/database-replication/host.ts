@@ -713,24 +713,26 @@ export class DesktopReplicaHost {
                   await import("../content-runtime/file-source-input");
                 const current = replicaDatabaseConnection(database);
                 const preparation = replicaFilePreparation(current, check);
-                await captureMediaSessionLogs(
-                  current,
-                  {
-                    ...preparation,
+                await resources.readBatch(async () => {
+                  await captureMediaSessionLogs(
+                    current,
+                    {
+                      ...preparation,
+                      source: registration.configuration.source,
+                    },
+                    sessionFiles
+                  );
+                  await receiveMediaSessionLogs(current, {
+                    check: preparation.check,
                     source: registration.configuration.source,
-                  },
-                  sessionFiles
-                );
-                await receiveMediaSessionLogs(current, {
-                  check: preparation.check,
-                  source: registration.configuration.source,
-                  cache: receivedSessions,
-                  read: reference => readSessionResource(resources, reference, preparation.check),
-                  install: async (path, before, after, currentCheck) => {
-                    const { default: sessions } = await import("../pi-session-host");
-                    return sessions.receiveSessionFile(path, before, after, currentCheck);
-                  },
-                });
+                    cache: receivedSessions,
+                    read: reference => readSessionResource(resources, reference, preparation.check),
+                    install: async (path, before, after, currentCheck) => {
+                      const { default: sessions } = await import("../pi-session-host");
+                      return sessions.receiveSessionFile(path, before, after, currentCheck);
+                    },
+                  });
+                }, preparation.check);
               }
               return progress;
             }),

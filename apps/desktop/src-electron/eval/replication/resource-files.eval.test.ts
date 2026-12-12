@@ -1387,6 +1387,50 @@ it.each(["node", "wasm"])(
   }
 );
 
+it("整批会话读取结束后才回收缓存，未上传原件只核验一次且原字节保留", async () => {
+  // 旧库超出配额时，逐片段回收曾让一次会话重建重复请求全部冷候选。
+  const path = directory("session-cache-batch"),
+    store = await peer(join(path, "main.db"), "cache"),
+    remote = memoryProvider(),
+    files = new ReplicaResourceFiles(store, join(path, "files"), remote.provider, undefined, 0);
+  const originals = [
+    Buffer.from("first"),
+    Buffer.from("second"),
+    Buffer.from("unpublished"),
+  ] as const;
+  const references: string[] = [];
+  for (const [index, bytes] of originals.entries()) {
+    const file = join(path, `original-${index}.bin`);
+    writeFileSync(file, bytes);
+    references.push(await files.importFile(file));
+  }
+  await files.readBatch(async () => {
+    await files.readBatch(async () => {
+      for (const [index, reference] of references.slice(0, 2).entries()) {
+        const file = await files.resolve(reference);
+        if (!file) throw new Error("会话原件丢失");
+        expect(readFileSync(file)).toEqual(originals[index]);
+        expect(remote.reads).toEqual([]);
+      }
+    });
+    expect(remote.reads).toEqual([]);
+  });
+  const unpublished = `${libraryObjectRoot(config.source, config.epoch)}resources/chunks/${hash(originals[2])}.bin`;
+  expect(remote.reads).toEqual([unpublished]);
+  remote.reads.length = 0;
+  await expect(
+    files.readBatch(async () => {
+      await files.resolve(references[0]!);
+      throw new Error("会话读取中断");
+    })
+  ).rejects.toThrow("会话读取中断");
+  expect(remote.reads).toEqual([unpublished]);
+  for (const [index, reference] of references.entries())
+    expect(
+      readFileSync(join(path, "files", "blobs", `${resourceReferenceId(reference)}.bin`))
+    ).toEqual(originals[index]);
+});
+
 it("容量回收只淘汰远端原字节已确认的冷副本，保留在用与未上传原件并能按需取回", async () => {
   const path = directory("resource-cache"),
     store = await peer(join(path, "main.db"), "cache"),
