@@ -3,7 +3,7 @@
   "schemaRevision": 56,
   "profile": {
     "version": 1,
-    "hash": "b5584d03c218946ab6cd695bcdae10f092171726633acdb0078545fc633cb0d2",
+    "hash": "402fc9b962cbc75294f6046719d02bba7fd6c6247b6820f748712ae923beb1c8",
     "tables": [
       {
         "name": "articles",
@@ -4828,6 +4828,7 @@
                 "diary-moment": "diary_segments",
                 "plugin-entity": "plugin_entities",
                 "excerpt": "excerpt",
+                "pdf": "pdfs",
                 "pdf-annotation": "pdf_annotations",
                 "ebook": "ebooks",
                 "ebook-annotation": "ebook_annotations",
@@ -4861,6 +4862,7 @@
                 "diary-moment": "diary_segments",
                 "plugin-entity": "plugin_entities",
                 "excerpt": "excerpt",
+                "pdf": "pdfs",
                 "pdf-annotation": "pdf_annotations",
                 "ebook": "ebooks",
                 "ebook-annotation": "ebook_annotations",

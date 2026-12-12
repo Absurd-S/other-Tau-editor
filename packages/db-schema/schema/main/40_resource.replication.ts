@@ -9,6 +9,7 @@ export const lineageTargetTables = {
   "diary-moment": "diary_segments",
   "plugin-entity": "plugin_entities",
   excerpt: "excerpt",
+  pdf: "pdfs",
   "pdf-annotation": "pdf_annotations",
   ebook: "ebooks",
   "ebook-annotation": "ebook_annotations",

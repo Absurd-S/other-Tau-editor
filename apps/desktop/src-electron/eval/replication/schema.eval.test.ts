@@ -31,6 +31,10 @@ import {
   audioSourceReplicationPolicy,
   videoSourceReplicationPolicy,
 } from "@tau/db-schema/schema/main/10_core.replication";
+import {
+  entityLineageReplicationPolicy,
+  lineageTargetTables,
+} from "@tau/db-schema/schema/main/40_resource.replication";
 import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -43,6 +47,59 @@ const fresh =
   "CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL DEFAULT 'VALUE',rating REAL DEFAULT 0.5,UNIQUE(label),CHECK(rating>=0))";
 const migrated =
   'CREATE TABLE "records"("rating" REAL DEFAULT (0.5), "label" TEXT DEFAULT \'VALUE\' NOT NULL, "id" INTEGER PRIMARY KEY AUTOINCREMENT, CHECK("rating">=0), UNIQUE("label"))';
+
+it("PDF 会话谱系在首次复制后仍指向对应 PDF 和会话", async () => {
+  const targets = new Set([
+    "pdfs",
+    ...Object.values(lineageTargetTables).filter(table => table !== null),
+  ]);
+  const policies: Record<string, TablePolicy> = {
+    entity_lineage: entityLineageReplicationPolicy,
+  };
+  const schema =
+    [...targets]
+      .map(table => {
+        const natural = table === "chat_session" || table === "plugin_entities";
+        if (natural) policies[table] = { identity: "natural" };
+        return `CREATE TABLE ${table}(id ${natural ? "TEXT PRIMARY KEY NOT NULL" : "INTEGER PRIMARY KEY AUTOINCREMENT"},label TEXT)`;
+      })
+      .join(";") +
+    ";CREATE TABLE entity_lineage(id INTEGER PRIMARY KEY AUTOINCREMENT,src_kind TEXT NOT NULL,src_id TEXT NOT NULL,src_anchor TEXT,dst_kind TEXT NOT NULL,dst_id TEXT NOT NULL,relation TEXT NOT NULL,create_time INTEGER NOT NULL)";
+  const driver = new ReplicaDriver(),
+    receiver = new ReplicaDriver();
+  let source: ReplicaStore | undefined, target: ReplicaStore | undefined;
+  try {
+    driver.db.exec(schema);
+    receiver.db.exec(schema);
+    // 旧 PDF 会话准备也会产生这种谱系，不能因类型漏声明阻断整库基线。
+    driver.db.exec(
+      "INSERT INTO pdfs VALUES(7,'unrelated PDF'),(42,'prepared PDF');INSERT INTO chat_session VALUES('conversation','chat session');INSERT INTO entity_lineage VALUES(1,'pdf','42',NULL,'chat-session','conversation','discussed_in',1)"
+    );
+    source = await ReplicaStore.open(
+      driver,
+      { source: "pdf-lineage", epoch: "e", actor: "source" },
+      policies
+    );
+    target = await ReplicaStore.open(
+      receiver,
+      { source: "pdf-lineage", epoch: "e", actor: "receiver" },
+      policies,
+      source.checkpoint()
+    );
+    expect(
+      receiver.db
+        .prepare(
+          "SELECT p.label AS pdf,c.label AS session FROM entity_lineage l JOIN pdfs p ON p.id=l.src_id JOIN chat_session c ON c.id=l.dst_id WHERE l.src_kind='pdf' AND l.dst_kind='chat-session'"
+        )
+        .get()
+    ).toEqual({ pdf: "prepared PDF", session: "chat session" });
+  } finally {
+    if (target) target.close();
+    else receiver.close();
+    if (source) source.close();
+    else driver.close();
+  }
+});
 
 it("旧媒体发件沿原规则升级新增集合、封面和状态组，保留原包并从新字段继续捕获", async () => {
   const driver = new ReplicaDriver();
