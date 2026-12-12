@@ -28,6 +28,7 @@ import {
   IconCloud,
   IconCode,
   IconFolder,
+  IconGlobe,
   IconHighlighter,
   IconImage,
   IconLanguages,
@@ -59,6 +60,8 @@ import type { SettingModule } from "./types";
 import { MOBILE_AI_ENABLED } from "../../../config/aiFeature";
 import { feedbackText } from "../feedback/i18n";
 import { useFeedbackUnread } from "../feedback/inboxStore";
+import { publicShareKeys, usePublicShareLibraryScope } from "../../contentExport/publicShare";
+import { usePublicShareManageI18n } from "../../publicShareManage/i18n";
 
 import { SettingsGroup, ListItem } from "./OverviewItems";
 
@@ -166,6 +169,7 @@ export function OverviewSection(props: OverviewSectionProps) {
           label={t("module.collaboration")}
           onClick={() => props.onOpenModule("collaboration")}
         />
+        <PublicShareOverviewItem onOpen={() => props.onOpenModule("public-share")} />
       </SettingsGroup>
 
       {MOBILE_AI_ENABLED && <AiOverviewGroup onOpenModule={props.onOpenModule} />}
@@ -242,6 +246,50 @@ export function OverviewSection(props: OverviewSectionProps) {
         <AboutUpdateItem onOpen={() => props.onOpenModule("about")} />
       </SettingsGroup>
     </div>
+  );
+}
+
+function PublicShareOverviewItem(props: { onOpen: () => void }) {
+  const { t } = useSettingsShellI18n();
+  const { t: psT } = usePublicShareManageI18n();
+  const scope = usePublicShareLibraryScope();
+  const query = useQuery({
+    queryKey: publicShareKeys.overview(scope.database, scope.version),
+    enabled: Boolean(scope.database && !scope.active),
+    staleTime: 0,
+    retry: false,
+    networkMode: "always",
+    refetchInterval: query => (query.state.data?.spaceId ? 30_000 : false),
+    queryFn: () => tauri.publicShareOverview({ refresh: false }),
+  });
+  const overview = !query.isError && query.data?.status === "ready" ? query.data : undefined;
+  const pendingCount =
+    overview?.pendingPairings.filter(item => item.expiresAt > Date.now()).length ?? 0;
+  const liveCount =
+    overview?.shares.filter(
+      item => item.authorState === "active" && item.moderation.state === "allowed"
+    ).length ?? 0;
+
+  return (
+    <ListItem
+      icon={<IconGlobe />}
+      label={t("module.public-share")}
+      value={
+        pendingCount > 0
+          ? undefined
+          : overview?.spaceId
+            ? psT("entry.publicCount", { count: liveCount })
+            : undefined
+      }
+      badge={
+        pendingCount > 0 ? (
+          <span className="bg-warn-soft text-warn rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums">
+            {psT("entry.pendingPairing", { count: pendingCount })}
+          </span>
+        ) : undefined
+      }
+      onClick={props.onOpen}
+    />
   );
 }
 

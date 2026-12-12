@@ -1,10 +1,10 @@
 // 卡片库页：无标签筛选且默认排序时与首页共享同一 query 缓存，按标签或排序切换时独立查询不干扰首页最近卡片。
 // 点卡片直接进详情页（contentDetail 的 cardId 入口），长按卡片可快速置顶或删除。
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMemoizedFn } from "ahooks";
 import { useQueryClient } from "@tanstack/react-query";
-import { ChevronRight, Pin, Share2, Trash2 } from "lucide-react";
+import { CheckSquare, ChevronRight, Pin, Share2, Trash2 } from "lucide-react";
 import { CardsLibraryPage } from "../CardsLibraryPage";
 import { useMobileCardsI18n } from "../i18n";
 import { loadCardSort, saveCardSort } from "../cardSortPreferences";
@@ -13,6 +13,9 @@ import { useContentExportI18n } from "../../contentExport/i18n";
 import { useAppContext } from "../../../app/AppContext";
 import { ActionSheet } from "../../../components/ActionSheet";
 import { MobileConfirmDialog } from "../../../components/MobileConfirmDialog";
+import { BatchActions } from "../../../components/batch/BatchActions";
+import { useMobileBatchI18n } from "../../../components/batch/i18n";
+import { useBatchSelection } from "../../../components/batch/useBatchSelection";
 import { toast } from "../../../components/toast";
 import { definePage, useNavigator } from "../../../router";
 import { useCardsQuery, useCardTagsQuery } from "../../../hooks/useCardsQuery";
@@ -23,6 +26,7 @@ import type { CardListItem, CardListSort, CardsQueryState } from "../../../types
 function CardsLibraryScreen() {
   const { t } = useMobileCardsI18n();
   const { t: exportT } = useContentExportI18n();
+  const { t: batchT } = useMobileBatchI18n();
   const navigator = useNavigator();
   const app = useAppContext();
   const queryClient = useQueryClient();
@@ -55,7 +59,27 @@ function CardsLibraryScreen() {
 
   const libraryCards = useCardsQuery(database, filterParams);
   const cardTags = useCardTagsQuery(database);
+  const visibleCards = useMemo(() => libraryCards.cards?.items ?? [], [libraryCards.cards?.items]);
+  const invalidateCardCaches = useMemoizedFn(async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["cards", database] }),
+      queryClient.invalidateQueries({ queryKey: ["card-tags", database] }),
+    ]);
+  });
 
+  const batch = useBatchSelection(
+    visibleCards,
+    libraryCards.cards?.total ?? 0,
+    {
+      kind: "card",
+      ...filterParams,
+    },
+    invalidateCardCaches
+  );
+  const allKnownTags = useMemo(
+    () => (cardTags.data?.items ?? []).map(item => item.tag),
+    [cardTags.data?.items]
+  );
   const onOpenCard = useMemoizedFn((cardId: number) => {
     navigator.push("contentDetail", { cardId });
   });
@@ -75,7 +99,7 @@ function CardsLibraryScreen() {
     try {
       return await libraryCards.refreshCards(overrides);
     } catch (error) {
-      app.presentError(error, "读取卡片列表失败");
+      app.presentError(error, t("load.failed"));
       return libraryCards.cards;
     }
   });
@@ -105,6 +129,14 @@ function CardsLibraryScreen() {
         totalCardsCount={app.cards.cards?.total}
         tagFilter={tagFilter}
         onTagFilterChange={setTagFilter}
+        selectionMode={batch.selecting}
+        batchBusy={batch.busy}
+        selectedCount={batch.selectedItems.length}
+        allSelected={batch.allSelected}
+        selectedIds={batch.selectedIds}
+        onToggleSelect={batch.toggle}
+        onExitSelection={batch.exit}
+        onToggleSelectAll={batch.toggleAll}
       />
 
       <ActionSheet
@@ -138,6 +170,18 @@ function CardsLibraryScreen() {
             },
           },
           {
+            key: "batch-select",
+            label: batchT("menu.select"),
+            desc: batchT("menu.selectDesc"),
+            icon: <CheckSquare size={18} />,
+            tone: "apricot",
+            onClick: () => {
+              if (menuCard) {
+                batch.enterWith(menuCard.id);
+              }
+            },
+          },
+          {
             key: "delete",
             label: t("delete.action"),
             icon: <Trash2 size={18} />,
@@ -150,6 +194,8 @@ function CardsLibraryScreen() {
           },
         ]}
       />
+
+      <BatchActions batch={batch} allKnownTags={allKnownTags} />
 
       <ShareExportSheet
         open={exportCard !== null}

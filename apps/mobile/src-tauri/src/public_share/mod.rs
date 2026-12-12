@@ -13,8 +13,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::database::{connection_generation, open_active_database, ActiveConnection};
 use crate::plugins::load_installed_plugin_for_share;
 use crate::public_share::api::{
-    OperationStatusResponse, PreparePublishRequest, PublicShareApi, ShareApiError, ShareReceipt,
-    ShareSource, ShareSummary, SnapshotDecl, SpaceUsage, UnresolvedPlugin,
+    OperationStatusResponse, PendingPairing, PreparePublishRequest, PublicShareApi, ShareApiError,
+    ShareReceipt, ShareSource, ShareSummary, SnapshotDecl, SpaceDevice, SpaceUsage,
+    UnresolvedPlugin,
 };
 use crate::public_share::snapshot::{
     build_share_snapshot, ensure_library_source_id, resolve_entity_for_share, BuiltShareSnapshot,
@@ -327,16 +328,47 @@ async fn refresh_space_shares(
     source_id: &str,
     space_id: &str,
 ) -> Result<SourceRecord, ShareApiError> {
+    let previous = store.load_source(source_id)?.unwrap_or_default();
+    if previous
+        .space_id
+        .as_deref()
+        .is_some_and(|id| id != space_id)
+    {
+        return Err(ShareApiError::local("PUBLIC_SHARE_SPACE_CHANGED"));
+    }
     let (shares, usage) = api.list_all_shares(creds, space_id).await?;
+    save_refreshed_shares(store, source_id, space_id, previous.revision, shares, usage)
+}
+
+fn save_refreshed_shares(
+    store: &PublicShareStore,
+    source_id: &str,
+    space_id: &str,
+    revision: u64,
+    shares: Vec<ShareSummary>,
+    usage: SpaceUsage,
+) -> Result<SourceRecord, ShareApiError> {
     let now = now_ms();
     store
-        .update_source(source_id, |record| {
+        .try_update_source(source_id, |record| {
+            // 取消分享、配对或另一轮刷新已更新缓存时，不回写旧响应。
+            check_revision(record, revision)?;
             record.space_id = Some(space_id.to_string());
             record.shares = shares;
             record.usage = Some(usage);
             record.updated_at = now;
+            Ok(())
         })
-        .map_err(ShareApiError::local)
+        .or_else(|error| {
+            if error == "PUBLIC_SHARE_SOURCE_CHANGED" {
+                if let Some(latest) = store.load_source(source_id)? {
+                    if latest.space_id.as_deref() == Some(space_id) && latest.pairing.is_none() {
+                        return Ok(latest);
+                    }
+                }
+            }
+            Err(ShareApiError::local(error))
+        })
 }
 
 #[tauri::command]
@@ -427,14 +459,7 @@ pub async fn public_share_get_state(
             ..Default::default()
         });
 
-    // 过期配对自动清理
-    if record
-        .pairing
-        .as_ref()
-        .is_some_and(|pairing| pairing.expires_at <= now_ms())
-    {
-        record = store.update_source(&source_id, |rec| rec.pairing = None)?;
-    }
+    record = expire_pairing(&store, record)?;
 
     let api = match PublicShareApi::new() {
         Ok(api) => api,
@@ -497,11 +522,7 @@ pub async fn public_share_get_state(
                             last_error = Some(err);
                         }
                         Err(err) if err.code == "NOT_FOUND" => {
-                            record = store.update_source(&source_id, |rec| {
-                                rec.space_id = None;
-                                rec.shares.clear();
-                                rec.usage = None;
-                            })?;
+                            record = clear_missing_space(&store, &record)?;
                             status = "unlinked".into();
                         }
                         Err(err) if err.network => {
@@ -600,6 +621,7 @@ pub async fn public_share_start_pairing(
         code: created.code,
         expires_at: created.expires_at,
     };
+    scoped_source_id(&app, &payload.scope, &source_id)?;
     store.update_source(&source_id, |rec| {
         rec.pairing = Some(record.clone());
     })?;
@@ -623,6 +645,7 @@ pub async fn public_share_poll_pairing(
         .pairing_status(&creds, &payload.pairing_id)
         .await
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
+    scoped_source_id(&app, &payload.scope, &source_id)?;
     match status.state.as_str() {
         "approved" => {
             if let Some(space_id) = status.space_id.clone() {
@@ -1094,7 +1117,11 @@ pub async fn public_share_cancel(
         .await
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
     let now = now_ms();
-    store.update_source(&source_id, |rec| {
+    scoped_source_id(&app, &payload.scope, &source_id)?;
+    store.try_update_source(&source_id, |rec| {
+        if rec.space_id.as_deref() != Some(space_id.as_str()) {
+            return Err("PUBLIC_SHARE_SPACE_CHANGED".into());
+        }
         for share in &mut rec.shares {
             if share.share_id == cancelled.share_id {
                 share.author_state = cancelled.author_state.clone();
@@ -1104,12 +1131,333 @@ pub async fn public_share_cancel(
         rec.last_published_options.remove(&cancelled.share_id);
         rec.usage = Some(cancelled.usage.clone());
         rec.updated_at = now;
+        Ok(())
     })?;
     Ok(json!({
         "shareId": cancelled.share_id,
         "authorState": cancelled.author_state,
         "usage": cancelled.usage
     }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicShareOverviewPayload {
+    pub scope: ShareScope,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicShareDecidePairingPayload {
+    pub scope: ShareScope,
+    pub source_id: String,
+    pub space_id: String,
+    pub pairing_id: String,
+    pub approve: bool,
+    #[serde(default)]
+    pub code: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicShareListDevicesPayload {
+    pub scope: ShareScope,
+    pub source_id: String,
+    pub space_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicShareRevokeDevicePayload {
+    pub scope: ShareScope,
+    pub source_id: String,
+    pub space_id: String,
+    pub device_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicShareManageItem {
+    #[serde(flatten)]
+    pub summary: ShareSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_id: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicShareOverviewResponse {
+    /// unlinked | ready | needs-pairing | pairing | revoked | offline | error
+    pub status: String,
+    pub source_id: String,
+    pub space_id: Option<String>,
+    pub usage: Option<SpaceUsage>,
+    pub shares: Vec<PublicShareManageItem>,
+    pub pending_pairings: Vec<PendingPairing>,
+    pub device_count: Option<usize>,
+    pub pairing: Option<PendingPairingRecord>,
+    pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ShareApiError>,
+}
+
+fn check_revision(record: &SourceRecord, expected: u64) -> Result<(), String> {
+    if record.revision != expected {
+        return Err("PUBLIC_SHARE_SOURCE_CHANGED".into());
+    }
+    Ok(())
+}
+
+fn clear_missing_space(
+    store: &PublicShareStore,
+    previous: &SourceRecord,
+) -> Result<SourceRecord, String> {
+    store.try_update_source(&previous.source_id, |record| {
+        check_revision(record, previous.revision)?;
+        record.space_id = None;
+        record.usage = None;
+        record.updated_at = 0;
+        record.shares.clear();
+        record.last_published_digests.clear();
+        record.last_published_options.clear();
+        Ok(())
+    })
+}
+
+fn expire_pairing(
+    store: &PublicShareStore,
+    previous: SourceRecord,
+) -> Result<SourceRecord, String> {
+    let now = now_ms();
+    let Some(expired) = previous.pairing.as_ref().filter(|p| p.expires_at <= now) else {
+        return Ok(previous);
+    };
+    store.update_source(&previous.source_id, |record| {
+        if record
+            .pairing
+            .as_ref()
+            .is_some_and(|p| p.pairing_id == expired.pairing_id && p.expires_at <= now)
+        {
+            record.pairing = None;
+        }
+    })
+}
+
+fn enrich_shares_with_local_ids(
+    conn: &rusqlite::Connection,
+    source_id: &str,
+    shares: Vec<ShareSummary>,
+) -> Result<Vec<PublicShareManageItem>, String> {
+    let references: Vec<_> = shares.iter().map(|share| &share.source).collect();
+    let input = serde_json::to_string(&references).map_err(|e| e.to_string())?;
+    let mut items: Vec<_> = shares
+        .into_iter()
+        .map(|summary| PublicShareManageItem {
+            summary,
+            local_id: None,
+        })
+        .collect();
+    if items.is_empty() {
+        return Ok(items);
+    }
+    let mut statement = conn.prepare(
+        "SELECT requested.key, identity.local_id
+         FROM json_each(?1) requested
+         JOIN entity_identities identity
+           ON identity.entity_kind = json_extract(requested.value, '$.kind')
+          AND identity.entity_id = json_extract(requested.value, '$.entityId')
+         WHERE json_extract(requested.value, '$.sourceId') = ?2
+           AND identity.retired_at IS NULL
+           AND CASE identity.entity_kind
+             WHEN 'card' THEN EXISTS (SELECT 1 FROM cards WHERE id = identity.local_id AND create_time = identity.created_at)
+             WHEN 'article' THEN EXISTS (SELECT 1 FROM articles WHERE id = identity.local_id AND create_time = identity.created_at AND coalesce(is_delete, 0) = 0)
+             WHEN 'project-item' THEN EXISTS (SELECT 1 FROM project_item WHERE id = identity.local_id AND create_time = identity.created_at)
+           END"
+    ).map_err(|e| format!("PUBLIC_SHARE_DB: {e}"))?;
+    let rows = statement
+        .query_map([input.as_str(), source_id], |row| {
+            Ok((row.get::<_, usize>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| format!("PUBLIC_SHARE_DB: {e}"))?;
+    for row in rows {
+        let (index, id) = row.map_err(|e| format!("PUBLIC_SHARE_DB: {e}"))?;
+        items[index].local_id = Some(id);
+    }
+    Ok(items)
+}
+
+async fn refresh_overview(
+    store: &PublicShareStore,
+    record: &mut SourceRecord,
+    refresh: bool,
+    pending: &mut Vec<PendingPairing>,
+    device_count: &mut Option<usize>,
+) -> Result<&'static str, ShareApiError> {
+    if record.pairing.is_some() {
+        return Ok("pairing");
+    }
+    if !refresh && record.space_id.is_none() {
+        return Ok("unlinked");
+    }
+    let api = PublicShareApi::new()?;
+    let creds = ensure_device(store, &api).await?;
+    let space_id = match record.space_id.clone() {
+        Some(id) => id,
+        None => {
+            let lookup = api.lookup_space(&creds, &record.source_id).await?;
+            match (lookup.space_id, lookup.granted) {
+                (Some(id), true) => id,
+                (Some(_), false) => return Ok("needs-pairing"),
+                (None, _) => return Ok("unlinked"),
+            }
+        }
+    };
+    if refresh || record.updated_at == 0 || now_ms() - record.updated_at > CACHE_STALE_MS {
+        *record = refresh_space_shares(store, &api, &creds, &record.source_id, &space_id).await?;
+    }
+    // 配对寿命短于内容缓存，徽标每次查询都要单独获取待审批请求。
+    *pending = api.list_pairings(&creds, &space_id).await?;
+    if refresh {
+        *device_count = Some(api.list_devices(&creds, &space_id).await?.len());
+    }
+    Ok("ready")
+}
+
+#[tauri::command]
+pub async fn public_share_overview(
+    app: AppHandle,
+    payload: PublicShareOverviewPayload,
+) -> Result<PublicShareOverviewResponse, ShareApiError> {
+    let source_id = {
+        let conn = open_scoped_database(&app, &payload.scope)?;
+        ensure_library_source_id(&conn)?
+    };
+    let store = PublicShareStore::for_app(&app)?;
+    let previous = store
+        .load_source(&source_id)?
+        .unwrap_or_else(|| SourceRecord {
+            source_id: source_id.clone(),
+            ..Default::default()
+        });
+    let mut record = expire_pairing(&store, previous)?;
+    let mut pending_pairings = Vec::new();
+    let mut device_count = None;
+    let result = refresh_overview(
+        &store,
+        &mut record,
+        payload.refresh,
+        &mut pending_pairings,
+        &mut device_count,
+    )
+    .await;
+    let conn = open_scoped_database(&app, &payload.scope)?;
+    // 等待配对和设备列表时，另一页面可能已经取消了分享。
+    if let Some(latest) = store.load_source(&source_id)? {
+        if latest.revision != record.revision {
+            if latest.space_id != record.space_id || latest.pairing.is_some() {
+                return Err(ShareApiError::local("PUBLIC_SHARE_SOURCE_CHANGED"));
+            }
+            if matches!(&result,Err(err) if err.code == "NOT_FOUND") {
+                return Err(ShareApiError::local("PUBLIC_SHARE_SOURCE_CHANGED"));
+            }
+            record = latest;
+        }
+    }
+    let (status, error) = match result {
+        Ok(status) => (status, None),
+        Err(err) if err.code == "GRANT_REVOKED" => ("revoked", Some(err)),
+        Err(err) if err.code == "NOT_FOUND" && record.space_id.is_some() => {
+            record = clear_missing_space(&store, &record)?;
+            ("unlinked", None)
+        }
+        Err(err) if err.network => ("offline", Some(err)),
+        Err(err) => ("error", Some(err)),
+    };
+    if status != "ready" {
+        pending_pairings.clear();
+    }
+    let shares = enrich_shares_with_local_ids(&conn, &source_id, record.shares)?;
+    Ok(PublicShareOverviewResponse {
+        status: status.into(),
+        source_id,
+        space_id: record.space_id,
+        usage: record.usage,
+        shares,
+        pending_pairings,
+        device_count,
+        pairing: record.pairing,
+        updated_at: record.updated_at,
+        error,
+    })
+}
+
+fn linked_space(
+    record: &SourceRecord,
+    source_id: &str,
+    expected: &str,
+) -> Result<String, ShareApiError> {
+    record
+        .space_id
+        .as_ref()
+        .filter(|id| record.source_id == source_id && !id.is_empty() && id.as_str() == expected)
+        .cloned()
+        .ok_or_else(|| ShareApiError::local("PUBLIC_SHARE_SPACE_CHANGED"))
+}
+
+fn management_context(
+    app: &AppHandle,
+    scope: &ShareScope,
+    source_id: &str,
+    expected: &str,
+) -> Result<(PublicShareApi, DeviceCredentials, String), ShareApiError> {
+    let source_id = scoped_source_id(app, scope, source_id)?;
+    let store = PublicShareStore::for_app(app)?;
+    let record = store.load_source(&source_id)?.unwrap_or_default();
+    let space_id = linked_space(&record, &source_id, expected)?;
+    let creds = store
+        .load_device()?
+        .ok_or_else(|| ShareApiError::local("PUBLIC_SHARE_NO_DEVICE"))?;
+    Ok((PublicShareApi::new()?, creds, space_id))
+}
+
+#[tauri::command]
+pub async fn public_share_decide_pairing(
+    app: AppHandle,
+    payload: PublicShareDecidePairingPayload,
+) -> Result<api::PairingStatusResponse, ShareApiError> {
+    let (api, creds, space_id) =
+        management_context(&app, &payload.scope, &payload.source_id, &payload.space_id)?;
+    api.decide_pairing(
+        &creds,
+        &space_id,
+        &payload.pairing_id,
+        payload.approve,
+        &payload.code,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn public_share_list_devices(
+    app: AppHandle,
+    payload: PublicShareListDevicesPayload,
+) -> Result<Vec<SpaceDevice>, ShareApiError> {
+    let (api, creds, space_id) =
+        management_context(&app, &payload.scope, &payload.source_id, &payload.space_id)?;
+    api.list_devices(&creds, &space_id).await
+}
+
+#[tauri::command]
+pub async fn public_share_revoke_device(
+    app: AppHandle,
+    payload: PublicShareRevokeDevicePayload,
+) -> Result<Vec<SpaceDevice>, ShareApiError> {
+    let (api, creds, space_id) =
+        management_context(&app, &payload.scope, &payload.source_id, &payload.space_id)?;
+    api.revoke_device(&creds, &space_id, &payload.device_id)
+        .await
 }
 
 #[cfg(test)]
@@ -1247,6 +1595,105 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn summary(kind: &str, source_id: &str, entity_id: &str) -> ShareSummary {
+        serde_json::from_value(json!({
+            "shareId":"share1","url":"https://share.taunote.app/share1","contentType":"card","title":"title",
+            "source":{"kind":kind,"sourceId":source_id,"entityId":entity_id},"revision":1,"authorState":"active",
+            "moderation":{"state":"allowed"},"reclaiming":false,"createdAt":1,"publishedAt":1,
+            "publishedByDevice":{"deviceId":"d","name":"device"},"exclusiveBytes":1,"sharedResourceCount":0
+        })).unwrap()
+    }
+
+    #[test]
+    fn local_links_require_matching_library_and_live_entity_incarnation() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE entity_identities(entity_kind TEXT, entity_id TEXT, local_id INTEGER, created_at INTEGER, retired_at INTEGER);
+            CREATE TABLE cards(id INTEGER, create_time INTEGER);
+            CREATE TABLE articles(id INTEGER, create_time INTEGER, is_delete INTEGER);
+            CREATE TABLE project_item(id INTEGER, create_time INTEGER);
+            INSERT INTO cards VALUES (7, 100);
+            INSERT INTO articles VALUES (8, 100, 1);
+            INSERT INTO project_item VALUES (9, 200);
+            INSERT INTO entity_identities VALUES ('card','c',7,100,NULL),('article','a',8,100,NULL),('project-item','p',9,100,NULL),('card','gone',10,100,NULL);").unwrap();
+        let items = enrich_shares_with_local_ids(
+            &conn,
+            "local",
+            vec![
+                summary("card", "local", "c"),
+                summary("card", "foreign", "c"),
+                summary("article", "local", "a"),
+                summary("project-item", "local", "p"),
+                summary("card", "local", "gone"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            items.iter().map(|item| item.local_id).collect::<Vec<_>>(),
+            vec![Some(7), None, None, None, None]
+        );
+    }
+
+    #[test]
+    fn management_requires_linked_source_and_late_refresh_preserves_cancellation() {
+        let root = std::env::temp_dir().join(format!("tau-share-refresh-{}", uuid::Uuid::new_v4()));
+        let store = PublicShareStore::new(root.clone());
+        let previous = store
+            .update_source("source1", |record| {
+                record.space_id = Some("space1".into());
+                record.shares.push(summary("card", "source1", "c"));
+            })
+            .unwrap();
+        assert!(linked_space(&previous, "source1", "space2").is_err());
+        assert!(linked_space(&previous, "source2", "space1").is_err());
+        store
+            .update_source("source1", |record| {
+                record.shares[0].author_state = "cancelled".into()
+            })
+            .unwrap();
+        assert!(clear_missing_space(&store, &previous).is_err());
+        let latest = save_refreshed_shares(
+            &store,
+            "source1",
+            "space1",
+            previous.revision,
+            previous.shares,
+            serde_json::from_value(usage()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(latest.shares[0].author_state, "cancelled");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoke_returns_remaining_devices_and_silent_unlinked_read_never_registers() {
+        let root = std::env::temp_dir().join(format!("tau-share-silent-{}", uuid::Uuid::new_v4()));
+        let store = PublicShareStore::new(root);
+        let status = refresh_overview(
+            &store,
+            &mut SourceRecord::default(),
+            false,
+            &mut Vec::new(),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, "unlinked");
+        assert!(store.load_device().unwrap().is_none());
+        let (api, server) = serve(vec![(
+            "DELETE /api/v1/spaces/space1/devices/other HTTP/1.1",
+            json!([{"deviceId":"self","name":"phone","grantedAt":1,"lastUsedAt":null,"current":true}]),
+        )]);
+        let creds = DeviceCredentials {
+            device_id: "self".into(),
+            secret: "secret".into(),
+            name: "phone".into(),
+            created_at: 1,
+        };
+        let remaining = api.revoke_device(&creds, "space1", "other").await.unwrap();
+        assert_eq!(remaining[0].device_id, "self");
+        server.join().unwrap();
+    }
+
     #[test]
     fn stale_pairing_cannot_clear_a_new_pairing_or_another_source() {
         let root = std::env::temp_dir().join(format!("tau-share-pairing-{}", uuid::Uuid::new_v4()));
@@ -1260,6 +1707,16 @@ mod tests {
                 })
             })
             .unwrap();
+        let stale = SourceRecord {
+            source_id: "source1".into(),
+            pairing: Some(PendingPairingRecord {
+                pairing_id: "old".into(),
+                code: "123456".into(),
+                expires_at: 1,
+            }),
+            ..Default::default()
+        };
+        expire_pairing(&store, stale).unwrap();
         assert!(clear_pairing(&store, "source1", "old").is_err());
         assert!(clear_pairing(&store, "source2", "new").is_err());
         assert_eq!(

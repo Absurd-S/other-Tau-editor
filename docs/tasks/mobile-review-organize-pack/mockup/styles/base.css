@@ -1,0 +1,599 @@
+/* 工作台壳层、手机/平板双形态真机框、底部 Dock / 左侧平板导航条 AppRail 与右侧说明栏 */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+}
+
+body {
+  font-family: var(--tau-font);
+  font-size: 13px;
+  line-height: 1.5;
+  background: var(--tau-bg-page);
+  color: var(--tau-ink-1);
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+  border: 0;
+  background: none;
+  padding: 0;
+}
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: none;
+  box-shadow: var(--tau-focus-ring);
+}
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.44;
+}
+.hidden {
+  display: none !important;
+}
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.workbench {
+  max-width: 1220px;
+  margin: 0 auto;
+  padding: 16px 20px 38px;
+}
+
+.wb-header {
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  border-radius: 14px;
+  box-shadow: var(--tau-shadow-card);
+  padding: 14px 18px 12px;
+}
+
+.wb-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.wb-brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+.wb-logo {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  display: grid;
+  place-items: center;
+  font-size: 17px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.wb-brand-text h1 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+.wb-sub {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--tau-ink-3);
+}
+
+.wb-controls {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.seg-group {
+  display: inline-flex;
+  background: var(--tau-bg-hover);
+  border: 1px solid var(--tau-line-1);
+  border-radius: 10px;
+  padding: 2px;
+  gap: 2px;
+}
+.seg-btn {
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+  transition:
+    background var(--tau-dur-fast),
+    color var(--tau-dur-fast);
+}
+.seg-btn.active {
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  box-shadow: var(--tau-shadow-card);
+}
+
+.wb-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+.wb-btn:hover {
+  background: var(--tau-bg-surface-hover);
+  color: var(--tau-ink-1);
+}
+.wb-theme-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 99px;
+  background: var(--tau-accent);
+}
+
+.wb-nav-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--tau-line-1);
+}
+.wb-row-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--tau-ink-3);
+  width: 34px;
+  flex-shrink: 0;
+}
+.pill-strip {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 1px;
+}
+.pill-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.wb-pill {
+  flex: none;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  transition:
+    background var(--tau-dur-fast),
+    color var(--tau-dur-fast);
+}
+.wb-pill:hover {
+  background: var(--tau-bg-surface-hover);
+  color: var(--tau-ink-1);
+}
+.wb-pill.active {
+  background: var(--tau-accent-soft);
+  border-color: transparent;
+  color: var(--tau-accent-text);
+}
+
+.wb-brief {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  color: var(--tau-ink-2);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.wb-brief strong {
+  color: var(--tau-ink-1);
+}
+
+/* 舞台排版：手机态左右分栏；平板态上下居中展开 */
+.wb-stage {
+  margin-top: 18px;
+  display: grid;
+  grid-template-columns: 406px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+html[data-device="tablet"] .wb-stage {
+  grid-template-columns: 1fr;
+  justify-items: center;
+  gap: 18px;
+}
+html[data-device="tablet"] .phone-col {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+html[data-device="tablet"] .spec-col {
+  width: 100%;
+  max-width: 936px;
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 14px;
+}
+@media (max-width: 960px) {
+  .wb-stage {
+    grid-template-columns: 1fr;
+    justify-items: center;
+  }
+  .spec-col {
+    width: 100%;
+    max-width: 560px;
+  }
+  html[data-device="tablet"] .spec-col {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 设备真机外框：手机 406×816 / 平板 936×684 */
+.phone-frame {
+  position: relative;
+  width: 406px;
+  height: 816px;
+  padding: 8px;
+  border-radius: 44px;
+  background: var(--tau-phone-bezel);
+  box-shadow: var(--tau-shadow-float);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition:
+    width 220ms var(--tau-ease-out),
+    height 220ms var(--tau-ease-out),
+    border-radius 220ms var(--tau-ease-out);
+}
+html[data-device="tablet"] .phone-frame {
+  width: min(936px, 100%);
+  height: 684px;
+  border-radius: 30px;
+}
+
+.phone-statusbar {
+  height: 36px;
+  padding: 8px 22px 0;
+  background: var(--tau-bg-page);
+  border-radius: 36px 36px 0 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+  flex-shrink: 0;
+  position: relative;
+  z-index: 2;
+}
+.phone-statusbar.surface-top {
+  background: var(--tau-bg-surface);
+}
+html[data-device="tablet"] .phone-statusbar {
+  height: 28px;
+  padding: 4px 20px 0;
+  border-radius: 22px 22px 0 0;
+  font-size: 11.5px;
+}
+.sb-island {
+  width: 88px;
+  height: 22px;
+  border-radius: 99px;
+  background: var(--tau-phone-bezel);
+}
+html[data-device="tablet"] .sb-island {
+  display: none;
+}
+.sb-icons {
+  font-size: 11px;
+  color: var(--tau-ink-2);
+  font-weight: 600;
+}
+
+.phone-screen {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: var(--tau-bg-page);
+  border-radius: 0 0 36px 36px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+html[data-device="tablet"] .phone-screen {
+  border-radius: 0 0 22px 22px;
+  flex-direction: row;
+}
+
+/* 平板主内容区（在左侧 AppRail 右侧铺开） */
+.t-main-area {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+/* 平板左侧常驻导航条（对齐 docs/tasks/tablet-layout.md：76~80 宽） */
+.t-rail {
+  width: 76px;
+  flex-shrink: 0;
+  background: var(--tau-bg-surface);
+  border-right: 1px solid var(--tau-line-1);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 12px 8px 14px;
+  gap: 5px;
+  z-index: 12;
+}
+.t-rail-fab {
+  width: 46px;
+  height: 46px;
+  border-radius: 15px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  display: grid;
+  place-items: center;
+  box-shadow: var(--tau-shadow-lift);
+  margin-bottom: 6px;
+  flex-shrink: 0;
+}
+.t-rail-btn {
+  width: 58px;
+  padding: 7px 4px;
+  border-radius: 13px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  color: var(--tau-ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  transition:
+    background var(--tau-dur-fast),
+    color var(--tau-dur-fast);
+  position: relative;
+}
+.t-rail-btn:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+.t-rail-btn.active {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.t-rail-dot {
+  position: absolute;
+  top: 6px;
+  right: 11px;
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  background: var(--tau-warn);
+}
+.t-rail-sep {
+  width: 30px;
+  height: 1px;
+  background: var(--tau-line-1);
+  margin: 4px 0;
+  flex-shrink: 0;
+}
+.t-rail-spacer {
+  flex: 1;
+}
+
+.phone-home-indicator {
+  position: absolute;
+  bottom: 13px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 118px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--tau-ink-3);
+  opacity: 0.36;
+  pointer-events: none;
+  z-index: 60;
+}
+html[data-device="tablet"] .phone-home-indicator {
+  width: 148px;
+  bottom: 11px;
+  opacity: 0.25;
+}
+
+.phone-sheet-host {
+  position: absolute;
+  inset: 8px;
+  border-radius: 36px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 40;
+}
+html[data-device="tablet"] .phone-sheet-host {
+  border-radius: 22px;
+}
+.phone-sheet-host.open {
+  pointer-events: auto;
+}
+
+.phone-toast-host {
+  position: absolute;
+  left: 22px;
+  right: 22px;
+  bottom: 86px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+  pointer-events: none;
+  z-index: 55;
+}
+html[data-device="tablet"] .phone-toast-host {
+  bottom: 30px;
+}
+
+.m-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  background: var(--tau-toast-bg);
+  color: var(--tau-toast-ink);
+  padding: 9px 14px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: var(--tau-shadow-float);
+  pointer-events: auto;
+}
+
+/* 底部 Dock（仅手机态） */
+.m-dock {
+  position: relative;
+  padding: 6px 12px 18px;
+  background: var(--tau-bg-page);
+  flex-shrink: 0;
+  z-index: 12;
+}
+.m-dock-inner {
+  height: 58px;
+  display: flex;
+  align-items: center;
+  background: var(--tau-bg-surface);
+  border-radius: 20px;
+  box-shadow: var(--tau-shadow-card);
+  padding: 0 6px;
+}
+.m-dock-tab {
+  flex: 1;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: var(--tau-ink-3);
+  font-size: 10px;
+  font-weight: 600;
+}
+.m-dock-tab.active {
+  color: var(--tau-accent);
+}
+.m-dock-center {
+  width: 66px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.m-dock-fab {
+  width: 48px;
+  height: 48px;
+  border-radius: 17px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  display: grid;
+  place-items: center;
+  box-shadow: var(--tau-shadow-lift);
+}
+
+/* 右侧交互说明栏 */
+.spec-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.spec-card {
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  border-radius: 14px;
+  padding: 15px 16px;
+  box-shadow: var(--tau-shadow-card);
+}
+.spec-card h3 {
+  margin: 0 0 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+.spec-list {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--tau-ink-2);
+  font-size: 12.5px;
+}
+.spec-list li {
+  margin-bottom: 6px;
+}
+.spec-list li:last-child {
+  margin-bottom: 0;
+}
+.spec-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+.spec-badge.full {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+.spec-badge.ios {
+  background: var(--tau-info-soft);
+  color: var(--tau-info);
+}
+.spec-try {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.spec-try-chip {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+  background: var(--tau-bg-hover);
+  border: 1px solid var(--tau-line-2);
+  border-radius: 999px;
+  padding: 3px 9px;
+}

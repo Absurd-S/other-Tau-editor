@@ -142,6 +142,8 @@ Notebook 阅读、跨资料检索、摘录与测验导入闪卡的契约见[桌�
 
 [移动端 OS 系统分享入口](./tasks/mobile-share-intake/README.md) 记录 Android（`ACTION_SEND` / `ACTION_SEND_MULTIPLE`）与 iOS（Share Extension + App Group）的文字、网页链接、图片、文件及 Markdown 快速收入方案与模块化交互设计稿。
 
+[移动端「漫步回顾 · 公开分享管理 · 批量整理」补强](./tasks/mobile-review-organize-pack/README.md) 记录零 Schema 变更复用的移动端漫步与首页轻回顾、公开分享管理页与配对审批、卡片库/文章库多选批量整理方案及高保真可交互设计稿。
+
 ## notes/ — 一次性产物
 
 调研快照、审查结果与验证记录按日期命名，写完冻结，超期评估清理。活文档和代码不得依赖 notes，长期有效的内容应归入对应权威位置。

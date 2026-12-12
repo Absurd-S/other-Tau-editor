@@ -15,9 +15,9 @@ import { AiBadge, ModelPickerSheet, ProviderTile } from "./AiUi";
 import { useAiSettings } from "./useAiSettings";
 
 // 预设目录含全部内置模型元数据，只在打开「添加服务商」时加载
-const AddProviderSheet = lazy(() =>
-  import("./AddProviderSheet").then(module => ({ default: module.AddProviderSheet }))
-);
+const AddProviderSheet =
+  __TAU_MOBILE_AI_ENABLED__ &&
+  lazy(() => import("./AddProviderSheet").then(module => ({ default: module.AddProviderSheet })));
 
 const FEATURE_ICONS: Record<LlmFeatureKey, { icon: typeof AudioLines; tone: string }> = {
   chat: { icon: MessagesSquare, tone: "bg-accent-soft text-accent-text" },
@@ -138,7 +138,7 @@ export function AiModelsSection() {
           onClose={() => setPicking(null)}
         />
       )}
-      {adding && (
+      {adding && AddProviderSheet && (
         <Suspense fallback={null}>
           <AddProviderSheet
             open={adding}

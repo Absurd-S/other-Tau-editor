@@ -9,6 +9,7 @@
   "action.actions": "文章操作",
   "action.search": "全域搜尋",
   "action.create": "新增文章",
+  "create.untitled": "無標題文章",
   "create.blank": "空白文章",
   "create.hint": "從空白頁開始，隨手開寫",
   "create.failed": "新增文章失敗",

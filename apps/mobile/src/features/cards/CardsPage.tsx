@@ -6,6 +6,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { NotebookPen } from "lucide-react";
 import type { CardListItem, CardsOverviewResponse, CardsQueryState } from "../../types";
 import CardItem from "./CardItem";
+import { useWindowClass } from "../../router/windowClass";
 
 type CardsPageProps = {
   cards: CardsOverviewResponse | null;
@@ -23,11 +24,12 @@ type CardsPageProps = {
   scrollContentRef?: RefObject<HTMLDivElement | null>;
   isTagFiltered?: boolean;
   onClearTagFilter?: () => void;
+  selectionMode?: boolean;
+  selectedIds?: ReadonlySet<number>;
+  onToggleSelect?: (cardId: number) => void;
 };
 
 const CARD_ESTIMATE_SIZE = 220;
-/** 列表宽度达到该值时排两列（平板竖屏、横屏） */
-const TWO_LANE_MIN_WIDTH = 640;
 const LANE_GAP = 12;
 const LOAD_SENTINEL_SIZE = 72;
 const LOAD_MORE_THRESHOLD = 3;
@@ -42,6 +44,7 @@ function laneBox(lane: number, lanes: number): { left: string; width: string } {
 export function CardsPage(props: CardsPageProps) {
   const { t, locale } = useMobileCardsI18n();
   const { t: filterT } = useContentTagFilterI18n();
+  const { refreshCards } = props;
   const items = props.cards?.items ?? [];
   const hasMore = props.queryState.page < props.totalPages;
   const listCount = items.length + (hasMore ? 1 : 0);
@@ -51,9 +54,7 @@ export function CardsPage(props: CardsPageProps) {
   const filterSignature = `${props.queryState.query}\0${props.queryState.tag ?? ""}\0${props.queryState.untagged ? "1" : "0"}\0${props.queryState.sort ?? "created"}`;
   const queryKeyRef = useRef(filterSignature);
   const [scrollMargin, setScrollMargin] = useState(0);
-  const [lanes, setLanes] = useState(1);
-  // 列表容器只在有卡片时渲染，出现后再挂尺寸观察
-  const hasItems = items.length > 0;
+  const lanes = useWindowClass() === "compact" ? 1 : 2;
 
   // scrollMargin = 列表顶部相对滚动容器内容顶部的距离（虚拟化坐标系原点）
   const measureScrollMargin = useCallback((): number | null => {
@@ -113,17 +114,6 @@ export function CardsPage(props: CardsPageProps) {
     applyScrollMargin();
   }, [applyScrollMargin, listCount, props.isLoadingCards]);
 
-  // 列数跟列表自身宽度走（容器宽度，不看设备）；列宽变化由各项自身的尺寸观察重新测量
-  useEffect(() => {
-    const element = listRef.current;
-    if (!element || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => {
-      setLanes(entry.contentRect.width >= TWO_LANE_MIN_WIDTH ? 2 : 1);
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [hasItems]);
-
   useEffect(() => {
     const wasPreviewOpen = previewOpenRef.current;
     previewOpenRef.current = props.isPreviewOpen;
@@ -172,22 +162,20 @@ export function CardsPage(props: CardsPageProps) {
     if (pendingPageRef.current === nextPage) return;
 
     pendingPageRef.current = nextPage;
-    void props
-      .refreshCards({
-        page: nextPage,
-      })
-      .finally(() => {
-        if (pendingPageRef.current === nextPage) {
-          pendingPageRef.current = null;
-        }
-      });
+    void refreshCards({
+      page: nextPage,
+    }).finally(() => {
+      if (pendingPageRef.current === nextPage) {
+        pendingPageRef.current = null;
+      }
+    });
   }, [
     hasMore,
     items.length,
     lastVisibleIndex,
     props.isLoadingCards,
     props.queryState.page,
-    props.refreshCards,
+    refreshCards,
   ]);
 
   return (
@@ -196,10 +184,10 @@ export function CardsPage(props: CardsPageProps) {
         <div className="space-y-3">
           {[1, 2, 3].map(i => (
             <div key={i} className="card p-4">
-              <div className="bg-page h-4 w-16 animate-pulse rounded-full" />
-              <div className="bg-page mt-3 h-4 w-full animate-pulse rounded" />
-              <div className="bg-page mt-2 h-4 w-2/3 animate-pulse rounded" />
-              <div className="bg-page mt-3 h-3 w-24 animate-pulse rounded-full" />
+              <div className="bg-hover h-4 w-16 animate-pulse rounded-full" />
+              <div className="bg-hover mt-3 h-4 w-full animate-pulse rounded" />
+              <div className="bg-hover mt-2 h-4 w-2/3 animate-pulse rounded" />
+              <div className="bg-hover mt-3 h-3 w-24 animate-pulse rounded-full" />
             </div>
           ))}
         </div>
@@ -259,6 +247,9 @@ export function CardsPage(props: CardsPageProps) {
                     sort={props.queryState.sort}
                     onPreviewCard={props.onPreviewCard}
                     onLongPressCard={props.onLongPressCard}
+                    selectionMode={props.selectionMode}
+                    selected={props.selectedIds?.has(item.id) ?? false}
+                    onToggleSelect={props.onToggleSelect}
                   />
                 </div>
               );

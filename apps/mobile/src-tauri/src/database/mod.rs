@@ -64,6 +64,7 @@ mod pomodoro;
 pub use plugin_kv::*;
 mod project;
 mod query;
+mod random_walk;
 mod reconcile;
 mod reminders;
 mod schema;
@@ -85,6 +86,7 @@ pub use home_stats::*;
 pub use index_db::reset_index_database;
 pub use pomodoro::*;
 pub use project::*;
+pub use random_walk::*;
 pub use reminders::*;
 pub use schema::ensure_database_file;
 pub(crate) use schema::{database_generation as connection_generation, ActiveConnection};
@@ -481,6 +483,20 @@ pub fn get_cards_overview(
 }
 
 #[tauri::command]
+pub async fn get_batch_items(
+    app: AppHandle,
+    payload: query::BatchItemsPayload,
+    context: common::DatabaseCommandContext,
+) -> Result<Vec<query::BatchItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = common::open_scoped_database(&app, Some(&context))?;
+        query::query_batch_items(&conn, &payload)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub fn get_card_tags(app: AppHandle) -> Result<TagListResponse, String> {
     let conn = schema::open_active_database(&app)?;
     query::query_card_tags(&conn)
@@ -531,8 +547,9 @@ pub fn get_card_detail(
 pub fn get_content_detail(
     app: AppHandle,
     content_id: i64,
+    context: Option<common::DatabaseCommandContext>,
 ) -> Result<ContentDetailResponse, String> {
-    let conn = schema::open_active_database(&app)?;
+    let conn = common::open_scoped_database(&app, context.as_ref())?;
     query::query_content_detail(&conn, content_id)
 }
 
@@ -765,8 +782,9 @@ pub struct UpdateCardTopPayload {
 pub fn update_card_top(
     app: AppHandle,
     payload: UpdateCardTopPayload,
+    context: Option<common::DatabaseCommandContext>,
 ) -> Result<CardDetailResponse, String> {
-    let mut conn = schema::open_active_database(&app)?;
+    let mut conn = common::open_scoped_database(&app, context.as_ref())?;
     let now = common::now_millis();
     let tx = conn
         .transaction()

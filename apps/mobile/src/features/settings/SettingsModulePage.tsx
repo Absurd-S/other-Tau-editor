@@ -9,6 +9,7 @@ import { useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import { AboutSection } from "./about/AboutSection";
 import { FeedbackSection } from "./feedback/FeedbackSection";
+import { PublicShareManagePage } from "../publicShareManage/PublicShareManagePage";
 import { NotificationsSection } from "../reminders/NotificationsSection";
 import { CollaborationSection } from "./components/CollaborationSection";
 import { CreateDatabaseSheet } from "./components/CreateDatabaseSheet";
@@ -43,6 +44,8 @@ function getTitle(module: SettingModuleKey): string {
       return settingsShellTranslator.t("module.sync-overwrite");
     case "collaboration":
       return settingsShellTranslator.t("module.collaboration");
+    case "public-share":
+      return settingsShellTranslator.t("module.public-share");
     case "sync-status-resource":
       return settingsShellTranslator.t("module.sync-status-resource");
     case "resource":
@@ -188,6 +191,9 @@ function ModuleSection(props: ModuleSectionProps) {
 export function SettingsModulePage(props: { module: SettingModuleKey }) {
   if (props.module === "feedback") {
     return <FeedbackSection />;
+  }
+  if (props.module === "public-share") {
+    return <PublicShareManagePage />;
   }
   return <SettingsModuleShell module={props.module} />;
 }

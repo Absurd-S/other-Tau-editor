@@ -47,5 +47,6 @@
   "feature.article": "Articles",
   "feature.project": "Projects",
   "feature.flashcard": "Flashcards",
-  "feature.pomodoro": "Pomodoro"
+  "feature.pomodoro": "Pomodoro",
+  "feature.walk": "Walk"
 }

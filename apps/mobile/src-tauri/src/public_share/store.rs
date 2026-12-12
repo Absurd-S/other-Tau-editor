@@ -61,6 +61,8 @@ pub struct PendingPublishOp {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceRecord {
+    #[serde(default)]
+    pub revision: u64,
     pub source_id: String,
     #[serde(default)]
     pub space_id: Option<String>,
@@ -146,6 +148,7 @@ impl PublicShareStore {
             });
         record.source_id = source_id.to_string();
         mutate(&mut record)?;
+        record.revision += 1;
         write_json_atomic(&path, &record, false)?;
         Ok(record)
     }

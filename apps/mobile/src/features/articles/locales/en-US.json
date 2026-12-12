@@ -9,6 +9,7 @@
   "action.actions": "Article actions",
   "action.search": "Search everywhere",
   "action.create": "New article",
+  "create.untitled": "Untitled article",
   "create.blank": "Blank article",
   "create.hint": "Start writing on a blank page",
   "create.failed": "Could not create article",

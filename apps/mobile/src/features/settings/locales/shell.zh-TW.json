@@ -14,6 +14,7 @@
   "module.databases": "資料庫",
   "module.sync-overwrite": "整庫覆寫",
   "module.collaboration": "即時協作",
+  "module.public-share": "公開分享",
   "module.sync-status-resource": "資源檔案",
   "module.resource": "圖片與附件",
   "module.voice": "語音合成",

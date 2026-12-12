@@ -113,6 +113,27 @@ pub struct PairingStatusResponse {
     pub space_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPairing {
+    pub pairing_id: String,
+    pub device_name: String,
+    pub code: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceDevice {
+    pub device_id: String,
+    pub name: String,
+    pub granted_at: i64,
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
+    pub current: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListSharesResponse {
@@ -253,6 +274,12 @@ pub struct ShareApiError {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     pub network: bool,
+}
+
+impl From<String> for ShareApiError {
+    fn from(message: String) -> Self {
+        Self::local(message)
+    }
 }
 
 impl ShareApiError {
@@ -559,6 +586,81 @@ impl PublicShareApi {
             ),
             Some(creds),
             Some(json!({ "observedRevision": observed_revision })),
+        )
+        .await
+    }
+
+    pub async fn list_pairings(
+        &self,
+        creds: &DeviceCredentials,
+        space_id: &str,
+    ) -> Result<Vec<PendingPairing>, ShareApiError> {
+        self.request_json(
+            reqwest::Method::GET,
+            &format!("/spaces/{}/pairings", encode_seg(space_id)),
+            Some(creds),
+            None,
+        )
+        .await
+    }
+
+    pub async fn decide_pairing(
+        &self,
+        creds: &DeviceCredentials,
+        space_id: &str,
+        pairing_id: &str,
+        approve: bool,
+        code: &str,
+    ) -> Result<PairingStatusResponse, ShareApiError> {
+        let action = if approve { "approve" } else { "reject" };
+        let body = if approve {
+            json!({ "code": code })
+        } else {
+            json!({})
+        };
+        self.request_json(
+            reqwest::Method::POST,
+            &format!(
+                "/spaces/{}/pairings/{}/{}",
+                encode_seg(space_id),
+                encode_seg(pairing_id),
+                action
+            ),
+            Some(creds),
+            Some(body),
+        )
+        .await
+    }
+
+    pub async fn list_devices(
+        &self,
+        creds: &DeviceCredentials,
+        space_id: &str,
+    ) -> Result<Vec<SpaceDevice>, ShareApiError> {
+        self.request_json(
+            reqwest::Method::GET,
+            &format!("/spaces/{}/devices", encode_seg(space_id)),
+            Some(creds),
+            None,
+        )
+        .await
+    }
+
+    pub async fn revoke_device(
+        &self,
+        creds: &DeviceCredentials,
+        space_id: &str,
+        device_id: &str,
+    ) -> Result<Vec<SpaceDevice>, ShareApiError> {
+        self.request_json(
+            reqwest::Method::DELETE,
+            &format!(
+                "/spaces/{}/devices/{}",
+                encode_seg(space_id),
+                encode_seg(device_id)
+            ),
+            Some(creds),
+            None,
         )
         .await
     }

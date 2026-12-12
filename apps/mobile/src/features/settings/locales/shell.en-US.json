@@ -14,6 +14,7 @@
   "module.databases": "Databases",
   "module.sync-overwrite": "Replace database",
   "module.collaboration": "Live collaboration",
+  "module.public-share": "Public shares",
   "module.sync-status-resource": "Resource files",
   "module.resource": "Images and attachments",
   "module.voice": "Text to speech",

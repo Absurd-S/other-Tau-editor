@@ -317,8 +317,33 @@ export function getCardDetail(id: number, context?: ContentWriteContext) {
   );
 }
 
-export function getContentDetail(contentId: number) {
-  return trackedInvoke<ContentDetailResponse>("get_content_detail", { contentId });
+export function getContentDetail(contentId: number, context?: ContentWriteContext) {
+  return trackedInvoke<ContentDetailResponse>("get_content_detail", {
+    contentId,
+    ...databaseContextArgs(context),
+  });
+}
+
+export interface BatchItem {
+  id: number;
+  contentId: number | null;
+  tags: string[];
+  isTop: boolean;
+  title?: string;
+}
+
+export interface BatchItemsFilter {
+  kind: "card" | "article";
+  tag?: string;
+  untagged?: boolean;
+  sort?: CardListSort;
+}
+
+export function getBatchItems(payload: BatchItemsFilter, context: ContentWriteContext) {
+  return trackedInvoke<BatchItem[]>("get_batch_items", {
+    payload,
+    ...databaseContextArgs(context),
+  });
 }
 
 async function prepareCreatedContent(
@@ -388,10 +413,14 @@ export function updateCardTags(
   );
 }
 
-export function updateCardTop(params: { id: number; isTop: boolean }) {
+export function updateCardTop(
+  params: { id: number; isTop: boolean },
+  context?: ContentWriteContext
+) {
   return withCardTimeout(
     trackedInvoke<CardDetailResponse>("update_card_top", {
       payload: params,
+      ...databaseContextArgs(context),
     }),
     "更新卡片置顶状态"
   );
@@ -2416,4 +2445,185 @@ export function publicShareCancel(payload: {
     authorState: string;
     usage: PublicShareSpaceUsage;
   }>("public_share_cancel", payload);
+}
+
+export interface PublicSharePendingPairing {
+  pairingId: string;
+  deviceName: string;
+  code: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface PublicShareSpaceDevice {
+  deviceId: string;
+  name: string;
+  grantedAt: number;
+  lastUsedAt?: number | null;
+  current: boolean;
+}
+
+export interface PublicShareManageItem {
+  shareId: string;
+  url: string;
+  contentType: "doc" | "article" | "card";
+  title: string;
+  source: {
+    kind: PublicShareKind;
+    sourceId: string;
+    entityId: string;
+  };
+  revision: number;
+  authorState: "active" | "cancelled";
+  moderation: {
+    state: "allowed" | "disabled";
+    reason?: string | null;
+    at?: number | null;
+  };
+  reclaiming: boolean;
+  createdAt: number;
+  publishedAt: number;
+  publishedByDevice: { deviceId: string; name: string };
+  exclusiveBytes: number;
+  sharedResourceCount: number;
+  localId?: number | null;
+}
+
+export interface PublicShareOverviewResponse {
+  status: "unlinked" | "ready" | "needs-pairing" | "pairing" | "revoked" | "offline" | "error";
+  sourceId: string;
+  spaceId: string | null;
+  usage: PublicShareSpaceUsage | null;
+  shares: PublicShareManageItem[];
+  pendingPairings: PublicSharePendingPairing[];
+  deviceCount: number | null;
+  pairing: PublicSharePairingRecord | null;
+  updatedAt: number;
+  error?: PublicShareApiError | null;
+}
+
+export function publicShareOverview(payload: { refresh?: boolean } = {}) {
+  return invokePublicShare<PublicShareOverviewResponse>("public_share_overview", payload);
+}
+
+export function publicShareDecidePairing(payload: {
+  sourceId: string;
+  spaceId: string;
+  pairingId: string;
+  approve: boolean;
+  code: string;
+}) {
+  return invokePublicShare<PublicSharePollPairingResponse>("public_share_decide_pairing", payload);
+}
+
+export function publicShareListDevices(payload: { sourceId: string; spaceId: string }) {
+  return invokePublicShare<PublicShareSpaceDevice[]>("public_share_list_devices", payload);
+}
+
+export function publicShareRevokeDevice(payload: {
+  sourceId: string;
+  spaceId: string;
+  deviceId: string;
+}) {
+  return invokePublicShare<PublicShareSpaceDevice[]>("public_share_revoke_device", payload);
+}
+
+export type WalkRefKind = "card" | "article" | "project-item" | "diary-moment" | "pdf-annotation";
+
+export type WalkBias = "stale" | "on-this-day" | "random";
+
+export interface WalkRef {
+  kind: WalkRefKind;
+  id: number;
+}
+
+export type WalkReason =
+  | { type: "random" }
+  | { type: "stale"; days: number }
+  | { type: "on-this-day"; years: number };
+
+export interface WalkItem {
+  ref: WalkRef;
+  title: string;
+  pageNumber?: number;
+  annotationType?: string;
+  createTime: number;
+  updateTime: number;
+  lastSeenTime: number | null;
+  reason: WalkReason;
+  contentId: number | null;
+  words: number;
+  isTop: boolean;
+  firstLine: string;
+  paragraphs: string[];
+  content?: import("slate").Descendant[] | null;
+  truncated?: boolean;
+  excerpt: string | null;
+  note: string | null;
+  source: string | null;
+  diaryDate: string | null;
+  diaryType: string | null;
+  tags: string[];
+}
+
+export interface WalkDailyDeck {
+  date: string;
+  items: WalkItem[];
+  cursor: number;
+}
+
+export interface WalkNeighbor {
+  ref: WalkRef;
+  title: string;
+  pageNumber?: number;
+  annotationType?: string;
+  relation: "link" | "tag";
+  sharedTag?: string;
+}
+
+async function invokeWalk<T>(database: string, command: string, payload: object): Promise<T> {
+  const context = await captureContentWriteContext(database);
+  const result = await trackedInvoke<T>(command, { payload, ...databaseContextArgs(context) });
+  assertContentWriteContext(context);
+  return result;
+}
+
+export function randomWalkDailyDeck(database: string, date: string) {
+  return invokeWalk<WalkDailyDeck>(database, "random_walk_daily_deck", { date });
+}
+
+export function randomWalkDailyAdvance(
+  database: string,
+  date: string,
+  cursor: number,
+  expected: WalkRef
+) {
+  return invokeWalk<void>(database, "random_walk_daily_advance", { date, cursor, expected });
+}
+
+export function randomWalkDailyReroll(database: string, date: string) {
+  return invokeWalk<WalkDailyDeck>(database, "random_walk_daily_reroll", { date });
+}
+
+export function randomWalkPick(
+  database: string,
+  payload: { bias: WalkBias; kinds: WalkRefKind[]; exclude: WalkRef[] }
+) {
+  return invokeWalk<WalkItem | null>(database, "random_walk_pick", payload);
+}
+
+export function randomWalkGet(database: string, ref: WalkRef, full = false) {
+  return invokeWalk<WalkItem | null>(database, "random_walk_get", { ...ref, full });
+}
+
+export function randomWalkNeighbors(database: string, ref: WalkRef, limit = 3) {
+  return invokeWalk<WalkNeighbor[]>(database, "random_walk_neighbors", { ...ref, limit });
+}
+
+export function randomWalkMarkSeen(database: string, ref: WalkRef, date: string) {
+  return invokeWalk<void>(database, "random_walk_mark_seen", { ...ref, date });
+}
+
+export function randomWalkMute(database: string, ref: WalkRef) {
+  return invokeWalk<void>(database, "random_walk_mute", ref);
 }

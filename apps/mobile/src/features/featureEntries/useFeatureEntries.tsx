@@ -4,7 +4,7 @@ import type { MobileMessageKey } from "../../services/i18n";
 // 「我的」功能宫格与平板左导航条的自选段都从这里取，两处顺序始终一致。
 
 import type { ReactNode } from "react";
-import { Article, Cards, FolderOpen, ListChecks, Timer } from "@phosphor-icons/react";
+import { Article, Cards, FolderOpen, Footprints, ListChecks, Timer } from "@phosphor-icons/react";
 import type { Icon } from "@phosphor-icons/react";
 import type { RouteEntry } from "../../router";
 import { useNavigator } from "../../router";
@@ -74,6 +74,14 @@ const BUILTINS: readonly BuiltinSpec[] = [
     icon: Timer,
     tone: "var(--tau-tag-5)",
     soft: "var(--tau-tag-5-soft)",
+  },
+  {
+    key: "walk",
+    page: "walk",
+    labelKey: "feature.walk",
+    icon: Footprints,
+    tone: "var(--tau-tag-1)",
+    soft: "var(--tau-tag-1-soft)",
   },
 ];
 

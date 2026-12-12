@@ -30,6 +30,7 @@ import { isItemCompletedToday, toggleTodoComplete } from "../todo/toggleComplete
 import { TodoCheck } from "../todo/TodoCheck";
 import { PriorityBadge } from "../todo/components/TodoPriorityBadge";
 import { dfs } from "../cards/editorContentUtils";
+import { HomeWalkCard } from "../walk/HomeWalkCard";
 
 /** 日记动态标题：取正文开头的纯文本（首页最近动态单行展示，仅前几条调用） */
 function diaryFeedTitle(content: Descendant[] | null | undefined, max = 96): string {
@@ -135,9 +136,11 @@ const AGENDA_STYLE: Record<AgendaKind, { icon: ReactNode; tone: string; soft: st
 };
 
 type HomeDashboardProps = {
+  database: string;
   cardsTotal: number;
   recentCards: CardListItem[];
   isLoadingCards: boolean;
+  onOpenWalk: (from?: string) => void;
   onOpenCards: () => void;
   onOpenTodo: () => void;
   onOpenTodoDetail: (todoId: number, groupId?: number) => void;
@@ -399,6 +402,8 @@ export function HomeDashboard(props: HomeDashboardProps) {
         </div>
       </section>
 
+      <HomeWalkCard database={props.database} onOpenWalk={props.onOpenWalk} />
+
       <section className="mt-6">
         <div className="mb-2.5 px-1">
           <h2 className="text-ink-1 text-[16.5px] font-extrabold">{t("section.recent")}</h2>
@@ -433,10 +438,10 @@ export function HomeDashboard(props: HomeDashboardProps) {
             <div className="space-y-3 py-3">
               {[1, 2].map(i => (
                 <div key={i} className="flex gap-3">
-                  <div className="bg-page h-9 w-9 animate-pulse rounded-[13px]" />
+                  <div className="bg-hover h-9 w-9 animate-pulse rounded-[13px]" />
                   <div className="flex-1 space-y-2 py-1">
-                    <div className="bg-page h-3.5 w-3/4 animate-pulse rounded" />
-                    <div className="bg-page h-3 w-16 animate-pulse rounded" />
+                    <div className="bg-hover h-3.5 w-3/4 animate-pulse rounded" />
+                    <div className="bg-hover h-3 w-16 animate-pulse rounded" />
                   </div>
                 </div>
               ))}

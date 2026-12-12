@@ -195,7 +195,7 @@ iOS 的音频引擎在专用串行后台队列上惰性创建，音频会话激�
 
 ## 本机 AI 服务
 
-AI 入口由编译期开关控制：iOS 默认关闭，Android 默认开启，`TAU_MOBILE_ENABLE_AI` 可显式覆盖，前端与原生使用同一配置。关闭时不注册 AI 与语音合成页面，插件宿主不注入 AI、MCP、聊天、ASR、TTS 和图片生成适配器，也不加载插件 Skill；插件兼容性与运行检查见 [跨端插件宿主](/docs/architecture/plugin-portability.md#中心数据边界)。语音输入保留系统识别，即使本机曾选用插件识别也按系统通道执行。非 AI 产物通过构建别名选择无对话状态的入口订阅和空宿主 AI 配置，不包含 `features/aiChat/` 或 `services/aiChat/` 模块；`ai-isolation.guard.test.mjs` 对真实入口产物检查这两个完整目录。
+AI 入口由编译期开关控制：iOS 默认关闭，Android 默认开启，`TAU_MOBILE_ENABLE_AI` 可显式覆盖，前端与原生使用同一配置。关闭时不注册 AI 与语音合成页面，插件宿主不注入 AI、MCP、聊天、ASR、TTS 和图片生成适配器，也不加载插件 Skill；插件兼容性与运行检查见 [跨端插件宿主](/docs/architecture/plugin-portability.md#中心数据边界)。语音输入保留系统识别，即使本机曾选用插件识别也按系统通道执行。非 AI 前端通过构建别名和编译期分支隔离对话、插件 AI 适配器、闪卡判分、语音整理与模型目录。`ai-isolation.guard.test.mjs` 检查真实入口产物，确保其中不包含这些实现、`@tau/ai`、模型运行时或 MCP SDK。
 
 `services/ai/` 提供不依赖页面挂载的 MobileAiService。明确消费者通过 `createMobileAiService` 创建实例，或调用惰性的 `getMobileAiService`（动态 import，不进首屏包）；服务本身不注册业务工具或功能入口，消费者是插件宿主、语音输入整理与 AI 对话。惰性单例固定 manual 权限（只读不问，写入与执行每次确认），带审批 / 提问回调（挂起到页面经 `interactions.*` 作答或运行结束），仅 `interactionMode: "host"` 的运行注入对话系统提示。公共契约、接口用法与默认行为见 [AI 公共核心](/packages/ai/README.md)。
 

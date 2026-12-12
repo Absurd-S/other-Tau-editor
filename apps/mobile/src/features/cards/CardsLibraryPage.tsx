@@ -10,6 +10,7 @@ import { useWindowClass } from "../../router/windowClass";
 import { ActionSheet, type ActionSheetTone } from "../../components/ActionSheet";
 import { HeaderQuickCreateButton } from "../../components/HeaderQuickCreateButton";
 import ContentTagFilterBar, { type TagFilterValue } from "../../components/ContentTagFilterBar";
+import { BatchSelectionHeader } from "../../components/batch/BatchSelectionHeader";
 import type { CardListItem, CardListSort, TagCountItem } from "../../types";
 import { CardsPage } from "./CardsPage";
 
@@ -32,6 +33,14 @@ type CardsLibraryPageProps = {
   totalCardsCount?: number;
   tagFilter?: TagFilterValue;
   onTagFilterChange?: (next: TagFilterValue) => void;
+  selectionMode?: boolean;
+  batchBusy?: boolean;
+  selectedCount?: number;
+  allSelected?: boolean;
+  selectedIds?: ReadonlySet<number>;
+  onToggleSelect?: (cardId: number) => void;
+  onExitSelection?: () => void;
+  onToggleSelectAll?: () => void;
 };
 
 const SORT_OPTIONS: ReadonlyArray<{
@@ -91,66 +100,78 @@ export function CardsLibraryPage(props: CardsLibraryPageProps) {
 
   return (
     <div className="bg-page relative flex h-full flex-col">
-      <header className="mx-auto flex w-full max-w-[1120px] items-center justify-between px-[18px] pt-[calc(20px+var(--mobile-safe-top))]">
-        <div className="min-w-0">
-          <h1 className="text-ink-1 text-2xl leading-[1.32] font-extrabold tracking-tight">
-            {t("title")}
-          </h1>
-          <div className="text-ink-2 mt-1.5 flex items-center gap-1.5 text-[12.5px]">
-            <span className="truncate">
-              {isInitialLoading
-                ? t("loading")
-                : t("count", {
-                    count: props.cards?.total ?? 0,
-                    amount: (props.cards?.total ?? 0).toLocaleString(locale),
-                  })}
-            </span>
-            {!isInitialLoading ? (
-              <>
-                <span className="text-ink-3 select-none" aria-hidden="true">
-                  ·
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setSortSheetOpen(true)}
-                  aria-label={t("sort.changeAria", { current: currentSortLabel })}
-                  className={`inline-flex shrink-0 items-center gap-0.5 rounded-md py-0.5 text-[12.5px] font-semibold transition-opacity active:opacity-65 ${
-                    props.sort === "created" ? "text-ink-2" : "text-accent-text"
-                  }`}
-                >
-                  <span>{currentSortLabel}</span>
-                  <ChevronDown size={13} strokeWidth={2.2} aria-hidden="true" />
-                </button>
-              </>
-            ) : null}
+      {props.selectionMode ? (
+        <BatchSelectionHeader
+          kind="card"
+          rootStyle
+          busy={props.batchBusy}
+          selectedCount={props.selectedCount ?? 0}
+          allSelected={Boolean(props.allSelected)}
+          onDone={() => props.onExitSelection?.()}
+          onToggleAll={() => props.onToggleSelectAll?.()}
+        />
+      ) : (
+        <header className="mx-auto flex w-full max-w-[1120px] items-center justify-between px-[18px] pt-[calc(20px+var(--mobile-safe-top))]">
+          <div className="min-w-0">
+            <h1 className="text-ink-1 text-2xl leading-[1.32] font-extrabold tracking-tight">
+              {t("title")}
+            </h1>
+            <div className="text-ink-2 mt-1.5 flex items-center gap-1.5 text-[12.5px]">
+              <span className="truncate">
+                {isInitialLoading
+                  ? t("loading")
+                  : t("count", {
+                      count: props.cards?.total ?? 0,
+                      amount: (props.cards?.total ?? 0).toLocaleString(locale),
+                    })}
+              </span>
+              {!isInitialLoading ? (
+                <>
+                  <span className="text-ink-3 select-none" aria-hidden="true">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSortSheetOpen(true)}
+                    aria-label={t("sort.changeAria", { current: currentSortLabel })}
+                    className={`inline-flex shrink-0 items-center gap-0.5 rounded-md py-0.5 text-[12.5px] font-semibold transition-opacity active:opacity-65 ${
+                      props.sort === "created" ? "text-ink-2" : "text-accent-text"
+                    }`}
+                  >
+                    <span>{currentSortLabel}</span>
+                    <ChevronDown size={13} strokeWidth={2.2} aria-hidden="true" />
+                  </button>
+                </>
+              ) : null}
+            </div>
           </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-2.5">
-          <button
-            type="button"
-            onClick={props.onOpenSearch}
-            aria-label={t("search")}
-            className="bg-surface text-ink-2 shadow-card grid h-[42px] w-[42px] place-items-center rounded-[15px] transition-transform duration-200 active:scale-88"
-          >
-            <Search size={20} strokeWidth={1.9} aria-hidden="true" />
-          </button>
-          {useGlobalHeaderCreate ? (
-            <HeaderQuickCreateButton />
-          ) : (
+          <div className="flex shrink-0 items-center gap-2.5">
             <button
               type="button"
-              onClick={props.onCreateCard}
-              aria-label={t("create")}
+              onClick={props.onOpenSearch}
+              aria-label={t("search")}
               className="bg-surface text-ink-2 shadow-card grid h-[42px] w-[42px] place-items-center rounded-[15px] transition-transform duration-200 active:scale-88"
             >
-              <Plus size={21} strokeWidth={2} aria-hidden="true" />
+              <Search size={20} strokeWidth={1.9} aria-hidden="true" />
             </button>
-          )}
-        </div>
-      </header>
+            {useGlobalHeaderCreate ? (
+              <HeaderQuickCreateButton />
+            ) : (
+              <button
+                type="button"
+                onClick={props.onCreateCard}
+                aria-label={t("create")}
+                className="bg-surface text-ink-2 shadow-card grid h-[42px] w-[42px] place-items-center rounded-[15px] transition-transform duration-200 active:scale-88"
+              >
+                <Plus size={21} strokeWidth={2} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </header>
+      )}
 
       {props.onTagFilterChange && props.tagFilter ? (
-        <div className="mx-auto mt-3 w-full max-w-[1120px] px-[18px]">
+        <div inert={props.batchBusy} className="mx-auto mt-3 w-full max-w-[1120px] px-[18px]">
           <ContentTagFilterBar
             tags={props.tags ?? []}
             untaggedCount={props.untaggedCount ?? 0}
@@ -163,7 +184,9 @@ export function CardsLibraryPage(props: CardsLibraryPageProps) {
 
       <div
         ref={scrollRef}
-        className="edge-fade-scroll dock-pad scrollbar-hide flex-1 overflow-y-auto overscroll-y-contain"
+        className={`edge-fade-scroll dock-pad scrollbar-hide flex-1 overflow-y-auto overscroll-y-contain ${
+          props.selectionMode ? "pb-[calc(92px+var(--mobile-safe-bottom))]" : ""
+        }`}
       >
         <div ref={contentRef} className="mx-auto mt-3 w-full max-w-[1120px] px-[18px]">
           <CardsPage
@@ -182,6 +205,9 @@ export function CardsLibraryPage(props: CardsLibraryPageProps) {
             onClearTagFilter={
               props.onTagFilterChange ? () => props.onTagFilterChange?.({ mode: "all" }) : undefined
             }
+            selectionMode={props.selectionMode}
+            selectedIds={props.selectedIds}
+            onToggleSelect={props.onToggleSelect}
           />
         </div>
       </div>

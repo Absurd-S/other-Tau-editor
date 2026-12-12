@@ -17,6 +17,7 @@ export const SETTINGS_MODULE_KEYS = [
   "databases",
   "sync-overwrite",
   "collaboration",
+  "public-share",
   "sync-status-resource",
   "resource",
   "voice",

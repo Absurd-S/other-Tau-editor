@@ -1,4 +1,5 @@
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::models::{
@@ -221,6 +222,79 @@ pub fn query_card_tags(conn: &Connection) -> Result<TagListResponse, String> {
         raw_tags.push(row.map_err(|e| format!("DB_OPEN_FAILED: card tags row read failed: {e}"))?);
     }
     Ok(collect_tag_counts(raw_tags))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum BatchKind {
+    Card,
+    Article,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchItemsPayload {
+    kind: BatchKind,
+    tag: Option<String>,
+    untagged: Option<bool>,
+    sort: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchItem {
+    id: i64,
+    content_id: Option<i64>,
+    tags: Vec<String>,
+    is_top: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+// 全选按列表筛选与排序取一次轻量快照，不分页传输正文。
+pub fn query_batch_items(
+    conn: &Connection,
+    payload: &BatchItemsPayload,
+) -> Result<Vec<BatchItem>, String> {
+    let filter = TagFilter::from_options(payload.tag.as_deref(), payload.untagged);
+    let clause = filter.sql_clause("c.tags", 1);
+    let sql = match payload.kind {
+        BatchKind::Card => {
+            let sort = CardSortOrder::parse(payload.sort.as_deref());
+            let links = if sort == CardSortOrder::Links {
+                CARD_LINK_COUNT_EXPR
+            } else {
+                "0"
+            };
+            let order = sort.order_by_sql();
+            format!(
+                "SELECT c.id, c.content_id, c.tags, COALESCE(c.is_top, 0), NULL, {links} AS link_count
+                 FROM cards c LEFT JOIN contents ct ON c.content_id = ct.id
+                 WHERE {clause} ORDER BY {order}"
+            )
+        }
+        BatchKind::Article => format!(
+            "SELECT c.id, c.content_id, c.tags, COALESCE(c.is_top, 0), c.title
+             FROM articles c WHERE c.is_delete = 0 AND {clause}
+             ORDER BY c.is_top DESC, c.create_time DESC, c.id DESC"
+        ),
+    };
+    let mut statement = conn
+        .prepare(&sql)
+        .map_err(|e| format!("BATCH_LIST_FAILED: {e}"))?;
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(filter.tag_param()), |row| {
+            Ok(BatchItem {
+                id: row.get(0)?,
+                content_id: row.get(1)?,
+                tags: parse_tags(row.get(2)?),
+                is_top: row.get(3)?,
+                title: row.get(4)?,
+            })
+        })
+        .map_err(|e| format!("BATCH_LIST_FAILED: {e}"))?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(|e| format!("BATCH_LIST_FAILED: {e}"))
 }
 
 fn query_cards_plain(
@@ -639,6 +713,35 @@ mod tests {
         let untagged = query_cards_overview(&conn, 1, 20, None, None, Some(true), None).unwrap();
         assert_eq!(untagged.total, 1);
         assert_eq!(untagged.items[0].id, 5);
+    }
+
+    #[test]
+    fn batch_selection_includes_unloaded_matches_in_list_order_and_skips_deleted_articles() {
+        let conn = setup_cards_db();
+        let mut filter = BatchItemsPayload {
+            kind: BatchKind::Card,
+            tag: Some("工作".into()),
+            untagged: None,
+            sort: Some("links".into()),
+        };
+        let ids = |payload: &BatchItemsPayload| {
+            query_batch_items(&conn, payload)
+                .unwrap()
+                .into_iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&filter), vec![1, 2]);
+        filter.sort = Some("words".into());
+        assert_eq!(ids(&filter), vec![2, 1]);
+        conn.execute_batch(
+            "CREATE TABLE articles AS SELECT *, 'title' AS title, id = 1 AS is_delete FROM cards;",
+        )
+        .unwrap();
+        filter.kind = BatchKind::Article;
+        assert_eq!(ids(&filter), vec![2]);
+        filter.untagged = Some(true);
+        assert_eq!(ids(&filter), vec![5]);
     }
 
     #[test]

@@ -22,6 +22,8 @@ export interface PublicShareTargetRef {
 
 export const publicShareKeys = {
   all: () => ["public-share", activeDatabase()] as const,
+  overview: (database: string, version: number) =>
+    ["public-share", database, version, "overview"] as const,
   status: (kind: PublicShareKind, id: number) =>
     [
       "public-share",
@@ -50,6 +52,9 @@ export function usePublicShareLibraryScope() {
 export function invalidatePublicShare(target?: PublicShareTargetRef | null) {
   const client = getQueryClient();
   if (target) {
+    void client.invalidateQueries({
+      queryKey: publicShareKeys.overview(activeDatabase(), databaseReplacementState().version),
+    });
     void client.invalidateQueries({ queryKey: publicShareKeys.status(target.kind, target.id) });
     void client.invalidateQueries({ queryKey: publicShareKeys.state(target.kind, target.id) });
     return;

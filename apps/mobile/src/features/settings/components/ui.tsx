@@ -8,6 +8,7 @@ import {
   Code as CodeIcon,
   Database,
   Folder,
+  Globe,
   Highlighter,
   Image as ImageIcon,
   Languages,
@@ -48,7 +49,7 @@ export function IconMoon() {
 
 export function IconCircleHelp() {
   return (
-    <IconTile className="bg-page text-ink-2">
+    <IconTile className="bg-hover text-ink-2">
       <CircleHelp size={17} strokeWidth={1.9} aria-hidden="true" />
     </IconTile>
   );
@@ -162,6 +163,14 @@ export function IconUsers() {
   return (
     <IconTile className="bg-accent-soft text-accent">
       <Users size={17} strokeWidth={1.9} aria-hidden="true" />
+    </IconTile>
+  );
+}
+
+export function IconGlobe() {
+  return (
+    <IconTile className="bg-tag-4-soft text-tag-4">
+      <Globe size={17} strokeWidth={1.9} aria-hidden="true" />
     </IconTile>
   );
 }
