@@ -2,13 +2,13 @@ import { parseSessionFile, type SessionEntry } from "@tau/ai/session";
 import {
   readSessionLog,
   sessionLogRecord,
+  sessionInlineBytes,
   type SessionLog,
   type SessionLogRecord,
 } from "@tau/collaboration/replication";
 import { canonicalJson, readObject } from "@tau/db-schema/replication";
 
 export interface SessionLogPreparation {
-  original(): Promise<string>;
   bytes(bytes: Uint8Array): Promise<string>;
   resource(reference: string): Promise<string>;
   read?(reference: string): Promise<Uint8Array>;
@@ -77,7 +77,23 @@ async function entryAssets(entry: SessionEntry, access: SessionLogPreparation) {
   return { assets, unverifiedAssets };
 }
 
-/** 原文件只在首次接管归档；后继输入保留旧记录，只增加新的原字节和内部引用。 */
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+async function storeLine(
+  text: string,
+  access: SessionLogPreparation
+): Promise<SessionLogRecord["line"]> {
+  const bytes = new TextEncoder().encode(text);
+  return bytes.length <= sessionInlineBytes ? text : { blob: await access.bytes(bytes) };
+}
+
+async function originalLine({ line }: SessionLogRecord, access: SessionLogPreparation) {
+  if (typeof line === "string") return line;
+  if (!access.read) throw new Error("会话接收原字节尚未就绪，原文件保留");
+  return decoder.decode(await access.read(line.blob));
+}
+
+/** 保留已接管的原行和分支，接收投影只参与核对。 */
 export async function prepareSessionLog(
   session: string,
   bytes: Uint8Array,
@@ -85,25 +101,19 @@ export async function prepareSessionLog(
   access: SessionLogPreparation
 ): Promise<string> {
   access.check();
-  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const text = decoder.decode(bytes);
   const document = parseSessionFile(text);
   if (document.header.id !== session || document.diagnostics.length)
     throw new Error("会话文件身份不一致或尾部未完成，原文件保留");
   const before = readSessionLog(JSON.parse(previous));
   if (Object.values(before).some(record => record.session !== session))
     throw new Error("会话材料拥有者不一致，原资料保留");
-  const signature = (record: Pick<SessionLogRecord, "nativeId" | "blob" | "parent" | "links">) =>
-    canonicalJson([record.nativeId, record.blob, record.parent, record.links]);
-  const oldEntries = new Map(
-    Object.values(before)
-      .filter(record => record.kind === "entry")
-      .map(record => [signature(record), record])
-  );
-  const entriesByNative = new Map<string, SessionLogRecord[]>();
-  for (const record of oldEntries.values()) {
-    const entries = entriesByNative.get(record.nativeId);
-    if (entries) entries.push(record);
-    else entriesByNative.set(record.nativeId, [record]);
+  const entriesByNative = new Map<string, [string, SessionLogRecord][]>();
+  for (const [id, record] of Object.entries(before)) {
+    if (record.kind !== "entry") continue;
+    const entries = entriesByNative.get(record.nativeId) ?? [];
+    entries.push([id, record]);
+    entriesByNative.set(record.nativeId, entries);
   }
   const log: Record<string, SessionLogRecord> = Object.assign(Object.create(null), before);
   const lines = text.split("\n").filter(line => line.trim());
@@ -120,38 +130,29 @@ export async function prepareSessionLog(
     assets: {},
     unverifiedAssets: [],
   } as const;
-  const hasOriginal = Object.values(before).some(record => record.kind === "original");
+  const headers = Object.values(before).filter(record => record.kind === "header");
   if (
-    !hasOriginal &&
+    !headers.length &&
     document.entries.some(
       entry => isSessionProjectionCursor(entry) || before[entry.id]?.kind === "entry"
     )
   )
     throw new Error("接收会话的原始材料尚未到齐，原文件保留");
-  if (!hasOriginal) append({ ...base, kind: "original", blob: await access.original() });
-  let knownHeader = false;
-  if (access.read) {
-    const header: Record<string, unknown> = { ...document.header };
+  const headerIdentity = (value: Record<string, unknown>) => {
+    const header = { ...value };
     delete header.cwd;
     delete header.parentSession;
-    for (const record of Object.values(before).filter(record => record.kind === "header")) {
-      const original = readObject(
-        JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await access.read(record.blob)))
-      );
-      delete original.cwd;
-      delete original.parentSession;
-      if (canonicalJson(header) === canonicalJson(original)) {
-        knownHeader = true;
-        break;
-      }
+    return canonicalJson(header);
+  };
+  let knownHeader = false;
+  for (const record of headers) {
+    const original = readObject(JSON.parse(await originalLine(record, access)));
+    if (headerIdentity(document.header) === headerIdentity(original)) {
+      knownHeader = true;
+      break;
     }
   }
-  if (!knownHeader)
-    append({
-      ...base,
-      kind: "header",
-      blob: await access.bytes(new TextEncoder().encode(lines[0])),
-    });
+  if (!knownHeader) append({ ...base, kind: "header", line: await storeLine(lines[0], access) });
   const keys = new Map<string, string | null>();
   for (const [index, entry] of document.entries.entries()) {
     access.check();
@@ -165,39 +166,48 @@ export async function prepareSessionLog(
     const links = entryLinks(entry, keys);
     const projected = before[entry.id];
     if (projected?.kind === "entry") {
-      if (!access.read) throw new Error("会话接收原字节尚未就绪，原文件保留");
-      const raw = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(await access.read(projected.blob))
-      );
+      const raw = JSON.parse(await originalLine(projected, access));
       if (!matchesSessionProjection(entry, projected, parent, links, raw))
         throw new Error("会话接收投影与原件矛盾，原文件保留");
       keys.set(entry.id, entry.id);
       continue;
     }
-    const raw = new TextEncoder().encode(lines[index + 1]);
-    let blob: string | undefined;
-    if (access.read)
-      for (const record of entriesByNative.get(entry.id) ?? []) {
-        if (record.parent !== parent || canonicalJson(record.links) !== canonicalJson(links))
-          continue;
-        const original = await access.read(record.blob).catch(() => undefined);
-        access.check();
-        if (
-          original?.length === raw.length &&
-          original.every((value, index) => value === raw[index])
-        ) {
-          blob = record.blob;
-          break;
-        }
+    const text = lines[index + 1];
+    const candidates = (entriesByNative.get(entry.id) ?? []).filter(
+      ([, record]) =>
+        record.parent === parent && canonicalJson(record.links) === canonicalJson(links)
+    );
+    let known: string | undefined;
+    for (const [id, record] of candidates) {
+      const original =
+        typeof record.line === "string"
+          ? record.line
+          : await originalLine(record, access).catch(() => undefined);
+      access.check();
+      if (original === text) {
+        known = id;
+        break;
       }
-    blob ??= await access.bytes(raw);
-    const old = oldEntries.get(signature({ nativeId: entry.id, blob, parent, links }));
-    const material = old
-      ? { assets: old.assets, unverifiedAssets: old.unverifiedAssets }
-      : await entryAssets(entry, access);
+    }
+    if (known) {
+      keys.set(entry.id, known);
+      continue;
+    }
+    const line = await storeLine(text, access);
+    const restored =
+      typeof line === "string"
+        ? undefined
+        : candidates.find(
+            ([, record]) => typeof record.line !== "string" && record.line.blob === line.blob
+          );
+    if (restored) {
+      keys.set(entry.id, restored[0]);
+      continue;
+    }
+    const material = await entryAssets(entry, access);
     keys.set(
       entry.id,
-      append({ session, kind: "entry", nativeId: entry.id, parent, links, blob, ...material })
+      append({ session, kind: "entry", nativeId: entry.id, parent, links, line, ...material })
     );
   }
   access.check();
@@ -286,43 +296,47 @@ export async function projectSessionLog(
   const log = readSessionLog(input);
   if (Object.values(log).some(record => record.session !== session))
     throw new Error("会话接收材料属于另一会话");
-  if (!Object.values(log).some(record => record.kind === "original")) return undefined;
+  const header = Object.keys(log)
+    .sort()
+    .find(id => log[id].kind === "header");
+  if (!header) return undefined;
   const children = new Map<string | null, number>();
   for (const record of Object.values(log))
     if (record.kind === "entry")
       children.set(record.parent, (children.get(record.parent) ?? 0) + 1);
   const branches = [...children.values()].reduce((sum, count) => sum + Math.max(0, count - 1), 0);
   if (branches) access.onBranches?.(branches);
-  const raw = new Map<string, Uint8Array>();
+  const raw = new Map<string, string>();
   const nativeEntries = new Map<string, string[]>();
-  const records = Object.entries(log).filter(([, record]) => record.kind !== "original");
-  // 原件相互独立，限定并发避免每条记录都等待一次公网往返。
-  for (let offset = 0; offset < records.length; offset += 4) {
+  const overflow: { id: string; blob: string }[] = [];
+  for (const [id, record] of Object.entries(log)) {
+    if (typeof record.line === "string") raw.set(id, record.line);
+    else overflow.push({ id, blob: record.line.blob });
+    if (record.kind === "entry") {
+      const entries = nativeEntries.get(record.nativeId) ?? [];
+      entries.push(id);
+      nativeEntries.set(record.nativeId, entries);
+    }
+  }
+  for (let offset = 0; offset < overflow.length; offset += 4) {
     access.check();
     const reads = await Promise.allSettled(
-      records.slice(offset, offset + 4).map(async ([id, record]) => {
-        access.check();
-        return { id, record, bytes: await access.read(record.blob) };
-      })
+      overflow
+        .slice(offset, offset + 4)
+        .map(async ({ id, blob }) => ({ id, bytes: await access.read(blob) }))
     );
     access.check();
     for (const result of reads) {
       if (result.status === "rejected") throw result.reason;
-      const { id, record, bytes } = result.value;
+      const { id, bytes } = result.value;
       if (!bytes) return undefined;
-      raw.set(id, bytes);
-      if (record.kind === "entry") {
-        const entries = nativeEntries.get(record.nativeId) ?? [];
-        entries.push(id);
-        nativeEntries.set(record.nativeId, entries);
-      }
+      raw.set(id, decoder.decode(bytes));
     }
   }
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const decoded = (id: string) => {
-    const bytes = raw.get(id);
-    if (!bytes) throw new Error("会话接收原件缺失");
-    return decoder.decode(bytes);
+    const line = raw.get(id);
+    if (!line) throw new Error("会话接收原件缺失");
+    return line;
   };
   const parsed = (id: string) => readObject(JSON.parse(decoded(id)));
   const known = new Map<string, string | null>();
@@ -365,10 +379,6 @@ export async function projectSessionLog(
       timestamp = entry.timestamp;
     }
   } else {
-    const header = Object.keys(log)
-      .sort()
-      .find(id => log[id].kind === "header");
-    if (!header) return undefined;
     const value = parsed(header);
     if (value.type !== "session" || value.id !== session)
       throw new Error("会话接收文件头与目录不一致");
@@ -381,7 +391,7 @@ export async function projectSessionLog(
     item => log[item.id].kind === "entry"
   );
   const final = pending.at(-1);
-  if (!final) return current;
+  if (!final) return current ?? new TextEncoder().encode(prefix);
   const appended: string[] = [];
   for (const { id } of pending) {
     access.check();

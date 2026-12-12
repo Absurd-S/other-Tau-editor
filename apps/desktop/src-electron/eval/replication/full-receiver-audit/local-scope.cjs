@@ -292,7 +292,7 @@ function decode(field, row, source) {
     }
   } else if (field.codec === "session-record@1") {
     const record = JSON.parse(values[0]);
-    resource(record.blob, source);
+    if (typeof record.line !== "string") resource(record.line.blob, source);
     for (const ref of Object.values(record.assets)) resource(ref, source);
     for (const ref of [...Object.values(record.links), record.parent])
       target("chat_session_records", ref, source, true);

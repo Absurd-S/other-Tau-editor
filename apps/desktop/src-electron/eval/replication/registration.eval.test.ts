@@ -344,7 +344,10 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
       data: {
         inputId: "external-input-id",
         modelText: "原始问题",
-        content: [{ type: "file", file: attachment, fileName: "original.bin" }],
+        content: [
+          { type: "file", file: attachment, fileName: "original.bin" },
+          { type: "image", image: attachment },
+        ],
       },
     });
     const omit =
@@ -432,20 +435,23 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
         .map(record => record.nativeId)
         .sort()
     ).toEqual(["display-1", "omit-1", "user-1"]);
-    expect(read(find(record => record.kind === "original")[1].blob)).toEqual(original);
+    expect(before).toHaveLength(
+      original
+        .toString()
+        .split("\n")
+        .filter(line => line.trim()).length
+    );
     for (const [nativeId, text] of [
       ["user-1", user],
       ["display-1", display],
       ["omit-1", omit],
     ])
-      expect(read(byId(nativeId)[1].blob)).toEqual(Buffer.from(text + "\r"));
-    expect(read(find(record => record.kind === "header")[1].blob)).toEqual(
-      Buffer.from(header + "\r")
-    );
+      expect(byId(nativeId)[1].line).toBe(text + "\r");
+    expect(find(record => record.kind === "header")[1].line).toBe(header + "\r");
     const displayRecord = byId("display-1")[1];
     expect(displayRecord.parent).toBe(byId("user-1")[0]);
     expect(byId("omit-1")[1].links.targetId).toBe(byId("user-1")[0]);
-    expect(displayRecord.unverifiedAssets).toEqual(["data.content.0.file"]);
+    expect(displayRecord.unverifiedAssets).toEqual(["data.content.0.file", "data.content.1.image"]);
     expect(read(displayRecord.assets["data.content.0.file"])).toEqual(attachmentBytes);
     expect(readFileSync(attachment)).toEqual(attachmentBytes);
     expect((await requestDesktopReplicaRegistration(input)).actor).toBe(registration.actor);
@@ -575,13 +581,6 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
       },
       { timeout: 8000 }
     );
-    expect(targetNotices).toContainEqual(
-      expect.objectContaining({
-        databaseName: "target.db",
-        connectionId: "receiver",
-        tables: expect.arrayContaining(["resource_local_files"]),
-      })
-    );
     const displayId = indexed.find(
       row => (JSON.parse(row.material) as SessionLogRecord).nativeId === "display-1"
     )?.id;
@@ -592,6 +591,14 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
     if (receivedDisplay?.type !== "custom") throw new Error("接收附件展示记录不可用");
     const reference = (receivedDisplay.data as { content: { file: string }[] }).content[0].file;
     expect(reference).toBe(displayRecord.assets["data.content.0.file"]);
+    expect(receivedDisplay.data).toMatchObject({
+      content: [{ file: reference }, { image: reference }],
+    });
+    expect(
+      target
+        .prepare("SELECT blob_id FROM resource_local_files WHERE blob_id=?")
+        .get(resourceReferenceId(reference))
+    ).toBeUndefined();
     await vi.waitFor(
       async () => {
         const path = await receiver.resolveResource("target.db", reference);
@@ -599,6 +606,13 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
         expect(readFileSync(path)).toEqual(attachmentBytes);
       },
       { timeout: 8000 }
+    );
+    expect(targetNotices).toContainEqual(
+      expect.objectContaining({
+        databaseName: "target.db",
+        connectionId: "receiver",
+        tables: expect.arrayContaining(["resource_local_files"]),
+      })
     );
     const received = readFileSync(targetFile);
     const oldActivity = target
@@ -699,9 +713,7 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
           };
           const record = Object.values(log).find(record => record.nativeId === lastId);
           if (!record) throw new Error("删除前最后输入未接收");
-          expect(await read(record.blob)).toEqual(
-            Buffer.from(finalBytes.toString().split("\n").filter(Boolean).at(-1)!)
-          );
+          expect(record.line).toBe(finalBytes.toString().split("\n").filter(Boolean).at(-1));
           const restored = await projectSessionLog("pdf-session", log, undefined, "", {
             read,
             check: () => undefined,
@@ -766,14 +778,7 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
       if (!lateMaterial) throw new Error("删除后的本机材料缺失");
       const lateLine = lateBytes.toString().split("\n").filter(Boolean).at(-1);
       if (!lateLine) throw new Error("删除后的最后一行原件缺失");
-      await vi.waitFor(
-        async () => {
-          const lateOriginal = await host.resolveResource("pdf-log.db", lateMaterial.blob);
-          if (!lateOriginal) throw new Error("删除后的本机原字节没有传到另一端");
-          expect(readFileSync(lateOriginal)).toEqual(Buffer.from(lateLine));
-        },
-        { timeout: 6000 }
-      );
+      expect(lateMaterial.line).toBe(lateLine);
       for (const old of retained) expect(materials().find(row => row.id === old.id)).toEqual(old);
       const beforeCold = materials();
       const eventsBeforeCold = new Set(
@@ -827,7 +832,7 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
 }, 20000);
 
 it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
-  "真实隔离旧库的PDF会话逐条归档且原库、原文件与原目录不变",
+  "真实隔离旧库的会话逐条保全，PDF 会话可继续追加且原库与原文件不变",
   async () => {
     const sample = process.env.TAU_PDF_SESSION_LIBRARY;
     if (!sample) throw new Error("缺少带会话文件的一致性隔离副本");
@@ -869,9 +874,10 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
       ).toEqual([]);
       const sourceId = ContentIdentityTable.establishBaseline(db).sourceId;
       const rows = db
-        .prepare("SELECT id,session_file FROM chat_session WHERE scope='pdf-chat' ORDER BY id")
-        .all() as { id: string; session_file: string }[];
-      expect(rows.length).toBeGreaterThan(0);
+        .prepare("SELECT id,scope,session_file FROM chat_session ORDER BY id")
+        .all() as { id: string; scope: string; session_file: string }[];
+      const pdfSessions = rows.filter(row => row.scope === "pdf-chat");
+      expect(pdfSessions.length).toBeGreaterThan(0);
       const local = join(directory, "sessions", "data"),
         originalFiles = new Map<string, Buffer>();
       mkdirSync(local, { recursive: true });
@@ -895,7 +901,8 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
         directory: join(directory, "resources"),
         check: () => undefined,
         localPath: (reference: string) => {
-          if (/^https?:\/\//i.test(reference)) return null;
+          if (/^https?:\/\//i.test(reference))
+            return join(sample, "resources", digest(Buffer.from(reference)));
           const path = reference.startsWith("file://") ? fileURLToPath(reference) : reference;
           const name = relative(join(dirname(witness.summary.source), "resources"), path);
           if (name.startsWith("..") || isAbsolute(name))
@@ -928,21 +935,23 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
           .all(row.id) as string[];
         for (const text of material) {
           const record = JSON.parse(text) as SessionLogRecord;
-          const path = await files.resolve(record.blob);
-          if (!path) throw new Error("会话原字节未就绪");
-          const expected =
-            record.kind === "original"
-              ? original
-              : Buffer.from(
-                  record.kind === "header" ? lines[0] : (entries.get(record.nativeId) ?? "")
-                );
+          const expected = Buffer.from(
+            record.kind === "header" ? lines[0] : (entries.get(record.nativeId) ?? "")
+          );
           expect(expected.byteLength).toBeGreaterThan(0);
-          expect(byteProof(readFileSync(path))).toEqual(byteProof(expected));
+          let raw: Buffer;
+          if (typeof record.line === "string") raw = Buffer.from(record.line);
+          else {
+            const path = await files.resolve(record.line.blob);
+            if (!path) throw new Error("会话溢出原行未就绪");
+            raw = readFileSync(path);
+          }
+          expect(byteProof(raw)).toEqual(byteProof(expected));
           records++;
           bytes += expected.length;
           unverified += record.unverifiedAssets.length;
         }
-        expect(material.length).toBe(entries.size + 2);
+        expect(material.length).toBe(entries.size + 1);
         expect(
           byteProof(
             readFileSync(resolveSessionFile(join(sample, "sessions", "data"), row.session_file))
@@ -1022,7 +1031,7 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
       });
       sourceHost.databases.set("data.db", live);
       await host.start("data.db");
-      const appended = rows.map(row => ({
+      const appended = pdfSessions.map(row => ({
         session: row.id,
         id: SessionManager.open(resolveSessionFile(local, row.session_file), local).appendMessage({
           role: "user",
@@ -1030,6 +1039,7 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
           timestamp: Date.now(),
         }),
       }));
+      await host.syncNow("data.db");
       await vi.waitFor(
         () => {
           const entries = db
@@ -1063,7 +1073,7 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
         for (const change of changes) expect(change.row.key.includes(old.id)).toBe(false);
       }
       let runtimeBytes = 0;
-      for (const row of rows) {
+      for (const row of pdfSessions) {
         const original = originalFiles.get(row.id);
         if (!original) throw new Error("实际PDF会话原件缺失");
         const current = readFileSync(resolveSessionFile(local, row.session_file));
@@ -1080,9 +1090,7 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
           )
           .pluck()
           .get(row.id, added?.id) as string;
-        const path = await files.resolve((JSON.parse(material) as SessionLogRecord).blob);
-        if (!path) throw new Error("实际SDK追加原字节未就绪");
-        expect(byteProof(readFileSync(path))).toEqual(byteProof(Buffer.from(raw)));
+        expect((JSON.parse(material) as SessionLogRecord).line).toEqual(raw);
         runtimeBytes += Buffer.byteLength(raw);
         expect(
           byteProof(

@@ -11,13 +11,15 @@ import {
 } from "@tau/db-schema/replication";
 import { immutableJsonValueReplicaCodec } from "./replica-json-value";
 
+export const sessionInlineBytes = 64 * 1024;
+
 export interface SessionLogRecord {
   readonly session: string;
-  readonly kind: "original" | "header" | "entry";
+  readonly kind: "header" | "entry";
   readonly nativeId: string;
   readonly parent: string | null;
   readonly links: Readonly<Record<string, string>>;
-  readonly blob: string;
+  readonly line: string | { readonly blob: string };
   readonly assets: Readonly<Record<string, string>>;
   readonly unverifiedAssets: readonly string[];
 }
@@ -31,17 +33,29 @@ export function readSessionLogRecord(input: unknown): SessionLogRecord {
   const record = readObject(input);
   if (
     Object.keys(record).sort().join(",") !==
-      "assets,blob,kind,links,nativeId,parent,session,unverifiedAssets" ||
+      "assets,kind,line,links,nativeId,parent,session,unverifiedAssets" ||
     typeof record.session !== "string" ||
     !identity.test(record.session) ||
     typeof record.nativeId !== "string" ||
     !identity.test(record.nativeId) ||
-    !["original", "header", "entry"].includes(String(record.kind)) ||
+    (record.kind !== "header" && record.kind !== "entry") ||
     !(record.parent === null || (typeof record.parent === "string" && hash.test(record.parent))) ||
     (record.kind !== "entry" && (record.nativeId !== record.session || record.parent !== null))
   )
     throw new Error("会话日志记录身份或结构无效");
-  resourceReferenceId(record.blob as string);
+  if (typeof record.line === "string") {
+    if (
+      !record.line.trim() ||
+      record.line.includes("\n") ||
+      new TextEncoder().encode(record.line).length > sessionInlineBytes
+    )
+      throw new Error("会话内联原行无效或超过预算");
+  } else {
+    const line = readObject(record.line);
+    if (Object.keys(line).length !== 1 || typeof line.blob !== "string")
+      throw new Error("会话溢出原行引用无效");
+    resourceReferenceId(line.blob);
+  }
   for (const target of Object.values(readObject(record.links)))
     if (typeof target !== "string" || !hash.test(target)) throw new Error("会话日志内部引用无效");
   for (const reference of Object.values(readObject(record.assets)))
@@ -69,6 +83,10 @@ function sqlRecord(values: readonly SqlValue[]) {
   if (values.length !== 1 || values[0]?.kind !== "text") throw new Error("会话日志要求JSON文本");
   return readSessionLogRecord(JSON.parse(values[0].value));
 }
+export function sessionRecordResources(record: SessionLogRecord) {
+  const assets = Object.values(record.assets);
+  return typeof record.line === "string" ? assets : [record.line.blob, ...assets];
+}
 const targets = (record: SessionLogRecord) => [
   ...Object.values(record.links),
   ...(record.parent ? [record.parent] : []),
@@ -82,7 +100,7 @@ export const sessionRecordReplicaCodec: ReplicaValueCodec = {
   references(value) {
     const record = sqlRecord(immutable.toSql(value));
     return [
-      ...[record.blob, ...Object.values(record.assets)].map(resourceValueReference),
+      ...sessionRecordResources(record).map(resourceValueReference),
       ...targets(record).map(id => ({
         required: true,
         target: {

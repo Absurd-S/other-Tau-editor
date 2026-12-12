@@ -56,7 +56,14 @@ for payload, in dbs[0].execute('SELECT payload FROM replica_events'):
             replayed[key] = json.loads(fields['material']['values'][0]['value'])
 assert replayed == records, 'immutable record event replay differs'
 manifests = {key: json.loads(raw) for key, raw in dbs[0].execute('SELECT id,manifest FROM resource_blobs')}
-held = {value.removeprefix('tau-resource:') for record in records.values() for value in [record['blob'], *record['assets'].values()]}
+held = set()
+for record in records.values():
+    line = record['line']
+    if isinstance(line, dict):
+        held.add(line['blob'].removeprefix('tau-resource:'))
+    else:
+        assert len(line.encode()) <= 64 * 1024
+    held.update(value.removeprefix('tau-resource:') for value in record['assets'].values())
 assert held == manifests.keys(), 'missing or unheld session originals'
 resources = {}
 resource_files, resource_bytes = 0, 0
@@ -85,7 +92,8 @@ for db in dbs:
 
 
 def original(record):
-    return json.loads(resources[record['blob'].removeprefix('tau-resource:')])
+    line = record['line']
+    return json.loads(line if isinstance(line, str) else resources[line['blob'].removeprefix('tau-resource:')])
 
 
 def user_inputs(entries):

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 const PAGE: &str =
     include_str!("../../../../../packages/db-schema/src/replication/pdf-sessions-page.sql");
-const MISSING_RECORD_RESOURCE: &str = "json_extract(r.material,'$.kind')<>'original' AND NOT EXISTS(SELECT 1 FROM resource_local_files f WHERE f.blob_id=substr(json_extract(r.material,'$.blob'),14))";
+const MISSING_RECORD_RESOURCE: &str = "json_extract(r.material,'$.line.blob') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM resource_local_files f WHERE f.blob_id=substr(json_extract(r.material,'$.line.blob'),14))";
 #[path = "session_observation.rs"]
 mod observation;
 #[path = "session_resources.rs"]
@@ -51,9 +51,6 @@ enum Action {
         lease_id: String,
         upload_id: String,
     },
-    Resources {
-        references: Vec<String>,
-    },
     Target {
         id: String,
     },
@@ -72,8 +69,6 @@ enum Action {
     Resource {
         reference: String,
         part: Option<usize>,
-        #[serde(default)]
-        inline: bool,
     },
     Page {
         after: Option<String>,
@@ -120,10 +115,20 @@ struct Record {
     native_id: String,
     parent: Option<String>,
     links: BTreeMap<String, String>,
-    blob: String,
+    line: SessionLine,
     assets: BTreeMap<String, String>,
     unverified_assets: Vec<String>,
 }
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum SessionLine {
+    Inline(String),
+    Overflow { blob: String },
+}
+
+const INLINE_BYTES: usize = 64 * 1024;
+const RECORD_PAGE_BYTES: usize = 1024 * 1024;
+
 struct Snapshot {
     row: String,
     path: PathBuf,
@@ -523,7 +528,7 @@ fn validate_record(db: &Connection, id: &str, item: &PreparedRecord) -> Result<R
         || record.session != id
         || !identity(id)
         || !identity(&record.native_id)
-        || !matches!(record.kind.as_str(), "original" | "header" | "entry")
+        || !matches!(record.kind.as_str(), "header" | "entry")
         || (record.kind != "entry" && (record.native_id != id || record.parent.is_some()))
         || record.parent.as_ref().is_some_and(|v| !digest(v))
         || record.links.values().any(|v| !digest(v))
@@ -536,7 +541,16 @@ fn validate_record(db: &Connection, id: &str, item: &PreparedRecord) -> Result<R
             return Err("PDF 对话附件见证无效".into());
         }
     }
-    for reference in std::iter::once(&record.blob).chain(record.assets.values()) {
+    let overflow = match &record.line {
+        SessionLine::Inline(text) => {
+            if text.len() > INLINE_BYTES || text.trim().is_empty() || text.contains('\n') {
+                return Err("会话内联原行无效或超过预算".into());
+            }
+            None
+        }
+        SessionLine::Overflow { blob } => Some(blob),
+    };
+    for reference in overflow.into_iter().chain(record.assets.values()) {
         if library_resources::read_manifest(db, reference)?.is_none() {
             return Err("PDF 对话原字节或附件清单尚未准备，原文件保留".into());
         }
@@ -600,12 +614,9 @@ pub(crate) fn prepare(
             crate::ai::lifecycle::release(lease_id)?;
             return Ok(Json::Null);
         }
-        Action::Resource {
-            reference,
-            part,
-            inline,
-        } => return resources::one(db, root, request, reference, *part, *inline),
-        Action::Resources { references } => return resources::batch(db, root, request, references),
+        Action::Resource { reference, part } => {
+            return resources::one(db, root, request, reference, *part)
+        }
         Action::Target { id } => {
             let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
                 .map_err(|e| e.to_string())?;
@@ -656,9 +667,28 @@ pub(crate) fn prepare(
             {
                 return Err("PDF 对话准备见证已过期，请重试；原文件保留".into());
             }
-            let records = tx.prepare("SELECT id,material FROM chat_session_records WHERE session_id=?1 AND (?2 IS NULL OR id>?2) ORDER BY id LIMIT 64").map_err(|e|e.to_string())?
-                .query_map(params![id,after], |r|Ok(json!({"id":r.get::<_,String>(0)?,"material":r.get::<_,String>(1)?}))).map_err(|e|e.to_string())?
-                .collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
+            let mut records = Vec::new();
+            let mut budget = RECORD_PAGE_BYTES - 2;
+            {
+                let mut query = tx.prepare("SELECT id,material FROM chat_session_records WHERE session_id=?1 AND (?2 IS NULL OR id>?2) ORDER BY id LIMIT 64").map_err(|e|e.to_string())?;
+                let rows = query
+                    .query_map(params![id, after], |r| {
+                        Ok(json!({"id":r.get::<_,String>(0)?,"material":r.get::<_,String>(1)?}))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let item = row.map_err(|e| e.to_string())?;
+                    let size = item.to_string().len() + 1;
+                    if size > budget {
+                        if records.is_empty() {
+                            return Err("会话记录超过读取预算，原文件保留".into());
+                        }
+                        break;
+                    }
+                    records.push(item);
+                    budget -= size;
+                }
+            }
             tx.commit().map_err(|e| e.to_string())?;
             return Ok(json!({"records":records}));
         }
@@ -764,6 +794,9 @@ pub(crate) fn prepare(
             )
         }
         Action::Archive { offset, length, .. } => {
+            if *length <= INLINE_BYTES as u64 {
+                return Err("会话普通原行必须内联".into());
+            }
             let directory = library_resources::directory(root, &request.source);
             let check = || assert_snapshot(db, root, request, id, &snapshot);
             let manifest =
@@ -784,7 +817,13 @@ pub(crate) fn prepare(
             Ok(json!(format!("tau-resource:{}", manifest.root_hash)))
         }
         Action::Commit { records, .. } => {
-            if records.len() > 64 {
+            if records.len() > 64
+                || records
+                    .iter()
+                    .map(|item| item.material.len())
+                    .sum::<usize>()
+                    > RECORD_PAGE_BYTES
+            {
                 return Err("PDF 对话记录提交超过分页预算".into());
             }
             let tx = crate::database::capture::transaction_with_behavior(

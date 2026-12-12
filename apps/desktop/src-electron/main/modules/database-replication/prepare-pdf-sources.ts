@@ -20,7 +20,11 @@ import {
   isSessionProjectionCursor,
 } from "@tau/database-replication/main/session-log";
 import { parseSessionFile, projectSessionMessages } from "@tau/ai/session";
-import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
+import {
+  readSessionLog,
+  sessionRecordResources,
+  type SessionLogRecord,
+} from "@tau/collaboration/replication";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
 import pendingBookmarks from "@tau/db-schema/src/replication/pdf-bookmarks-pending.sql?raw";
@@ -210,7 +214,6 @@ async function prepareMediaSessionLogs(
       const value = readSessionLog(
         JSON.parse(
           await prepareSessionLog(id, bytes, canonicalJson(before), {
-            original: () => prepareReplicaBytes(bytes, access),
             bytes: bytes => prepareReplicaBytes(bytes, access),
             resource: reference => prepareReplicaFileSource(reference, access),
             read: input.read,
@@ -222,7 +225,7 @@ async function prepareMediaSessionLogs(
         current();
         let count = 0;
         for (const [key, material] of Object.entries(value)) {
-          for (const reference of [material.blob, ...Object.values(material.assets)])
+          for (const reference of sessionRecordResources(material))
             if (
               !db
                 .prepare("SELECT 1 FROM resource_blobs WHERE id=?")

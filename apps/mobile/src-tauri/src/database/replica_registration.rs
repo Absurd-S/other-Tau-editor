@@ -857,7 +857,7 @@ mod tests {
         db.execute_batch("PRAGMA foreign_keys=ON;INSERT INTO library_identity VALUES(1,'pdf-source','base',NULL,1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1);INSERT INTO chat_session(id,scope,domain_ref,session_file,cwd,title,create_time,update_time)VALUES('pdf-session','pdf-chat','7','original.jsonl','/original',x'FF0080',9007199254740993,2)").unwrap();
         fs::create_dir_all(root.join("sessions/data")).unwrap();
         let path = root.join("sessions/data/original.jsonl");
-        let bytes = b"original PDF session\0";
+        let bytes = br#"{"type":"session","id":"pdf-session","version":3,"cwd":"","timestamp":"2026-12-03T00:00:00Z"}"#;
         fs::write(&path, bytes).unwrap();
         let call = |action: Value| {
             super::super::pdf_session_preparation::prepare(&db, &root, &serde_json::from_value(json!({
@@ -886,8 +886,8 @@ mod tests {
         assert_eq!(page["targets"]["pdf-session"], empty_target);
         let revision =
             call(json!({"action":"begin","id":"pdf-session"})).unwrap()["revision"].clone();
-        let reference = call(json!({"action":"archive","id":"pdf-session","revision":revision,"offset":0,"length":bytes.len()})).unwrap();
-        let material = json!({"session":"pdf-session","kind":"original","nativeId":"pdf-session","parent":null,"links":{},"blob":reference,"assets":{},"unverifiedAssets":[]}).to_string();
+        assert!(call(json!({"action":"archive","id":"pdf-session","revision":revision,"offset":0,"length":bytes.len()})).is_err());
+        let material = json!({"session":"pdf-session","kind":"header","nativeId":"pdf-session","parent":null,"links":{},"line":std::str::from_utf8(bytes).unwrap(),"assets":{},"unverifiedAssets":[]}).to_string();
         let item = json!({"id":crate::chunked_sync::hash(material.as_bytes()),"material":material});
         let commit =
             json!({"action":"commit","id":"pdf-session","revision":revision,"records":[item]});

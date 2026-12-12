@@ -53,7 +53,8 @@ import { noteValidationPolicies } from "../../main/modules/database-replication/
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { projectSessionLog } from "@tau/database-replication/main/session-log";
-import { readSessionLog } from "@tau/collaboration/replication";
+import { readPluginStorageReadiness } from "@tau/database-replication/main/plugin-storage-values";
+import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
 import {
   compileReplicationProfile,
   decodeReplicaEvent,
@@ -470,11 +471,11 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
             record.nativeId === original.id
         );
         if (!match) throw new Error("prepared original line missing");
-        expect(read(match.blob)).toEqual(Buffer.from(line + "\r"));
+        expect(
+          typeof match.line === "string" ? Buffer.from(match.line) : read(match.line.blob)
+        ).toEqual(Buffer.from(line + "\r"));
       }
-      const originalSession = Object.values(log).find(record => record.kind === "original");
-      if (!originalSession) throw new Error("session original missing");
-      expect(read(originalSession.blob)).toEqual(sessionBytes);
+      expect(Object.values(log)).toHaveLength(sessionLines.length);
       const display = entries.find(([, record]) => record.nativeId === "display")?.[1];
       if (!display) throw new Error("prepared display record missing");
       expect(read(display.assets["data.content.0.file"])).toEqual(bytes);
@@ -702,11 +703,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       );
       const liveLines = liveBytes.toString().split("\n").filter(Boolean);
       for (const record of Object.values(liveLog)) {
-        const expected =
-          record.kind === "original"
-            ? liveBytes
-            : Buffer.from(record.kind === "header" ? liveLines[0] : liveLines[1]);
-        expect(read(record.blob)).toEqual(expected);
+        expect(record.line).toBe(record.kind === "header" ? liveLines[0] : liveLines[1]);
       }
       const indexed = materials(),
         queue = current
@@ -792,96 +789,48 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       const small = entries.find(([, record]) => record.nativeId === "entry-0")?.[1];
       const large = entries.find(([, record]) => record.nativeId === "entry-7")?.[1];
       if (!small || !large) throw new Error("原件预算边界夹具缺失");
-      const compact = await pdfRequest<{ manifest: unknown; data: string }>({
+      expect(small.line).toBe(sessionLines[1] + "\r");
+      if (typeof large.line === "string") throw new Error("超大原行没有溢出");
+      const referenceId = large.line.blob;
+      const paged = await pdfRequest<{ chunks: unknown[] }>({
         action: "resource",
-        reference: small.blob,
-        inline: true,
+        reference: referenceId,
       });
-      expect(Buffer.from(compact.data, "base64")).toEqual(read(small.blob));
-      expect(compact.manifest).toEqual(
-        await pdfRequest({ action: "resource", reference: small.blob })
-      );
-      const paged = await pdfRequest<{ manifest: { chunks: unknown[] }; data?: unknown }>({
-        action: "resource",
-        reference: large.blob,
-        inline: true,
-      });
-      expect(read(large.blob).length).toBeGreaterThan(64 * 1024);
-      expect("data" in paged).toBe(false);
+      expect(read(referenceId).length).toBeGreaterThan(64 * 1024);
       const parts: Buffer[] = [];
-      for (let part = 0; part < paged.manifest.chunks.length; part++)
+      for (let part = 0; part < paged.chunks.length; part++)
         parts.push(
           Buffer.from(
-            await pdfRequest<string>({ action: "resource", reference: large.blob, part }),
+            await pdfRequest<string>({ action: "resource", reference: referenceId, part }),
             "base64"
           )
         );
-      expect(Buffer.concat(parts)).toEqual(read(large.blob));
-      const batched = await pdfRequest<{ reference: string; material: { data: string } }[]>({
-        action: "resources",
-        references: [small.blob, large.blob],
-      });
-      expect(new TextEncoder().encode(JSON.stringify(batched)).length).toBeLessThanOrEqual(
-        64 * 1024
-      );
-      expect(batched.map(item => item.reference)).toEqual([small.blob, large.blob]);
-      expect("data" in batched[1].material).toBe(false);
-      expect(Buffer.from(batched[0].material.data, "base64")).toEqual(read(small.blob));
-      await expect(
-        pdfRequest({ action: "resources", references: [small.blob, small.blob] })
-      ).rejects.toThrow("REPLICA_CAPACITY");
-      let corruptedInline = false;
+      expect(Buffer.concat(parts)).toEqual(read(referenceId));
+      let corrupted = false;
       const damaged = mobilePdfSessionSync(
         { database: "library", configuration },
         () => undefined,
         async <T>(command: string, args: { payload: unknown }) => {
-          const request = (args.payload as { request?: { action: string; inline?: boolean } })
-            .request;
+          const request = (args.payload as { request?: { action: string; part?: number } }).request;
           const value = await input.transport<T>(command, args);
-          if (!corruptedInline && request?.action === "resources" && Array.isArray(value)) {
-            const items: unknown[] = value;
-            for (const item of items) {
-              if (!item || typeof item !== "object" || !("material" in item)) continue;
-              const material = item.material;
-              if (
-                !material ||
-                typeof material !== "object" ||
-                !("data" in material) ||
-                typeof material.data !== "string"
-              )
-                continue;
-              const bytes = Buffer.from(material.data, "base64");
-              if (bytes.length) {
-                corruptedInline = true;
-                bytes[0] ^= 1;
-                material.data = bytes.toString("base64");
-                break;
-              }
-            }
-          }
           if (
-            !corruptedInline &&
+            !corrupted &&
             command === "replica_pdf_sessions" &&
             request?.action === "resource" &&
-            request.inline === true &&
-            value &&
-            typeof value === "object" &&
-            "data" in value &&
-            typeof value.data === "string"
+            request.part === 0 &&
+            typeof value === "string"
           ) {
-            const bytes = Buffer.from(value.data, "base64");
-            if (bytes.length) {
-              corruptedInline = true;
-              bytes[0] ^= 1;
-              return { ...value, data: bytes.toString("base64") };
-            }
+            const bytes = Buffer.from(value, "base64");
+            corrupted = true;
+            bytes[0] ^= 1;
+            return bytes.toString("base64") as T;
           }
           return value;
         }
       );
       const originalMaterials = materials();
-      await expect(damaged.capture()).rejects.toThrow("分片校验失败");
-      expect(corruptedInline).toBe(true);
+      await expect(damaged.receive()).rejects.toThrow("分片校验失败");
+      expect(corrupted).toBe(true);
       expect(materials()).toEqual(originalMaterials);
       const info = () =>
         port.request<{ revision: string; row: Record<string, unknown> }>({
@@ -900,6 +849,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
             {
               type: "message",
               id: "remote-question",
+              output: "大".repeat(24000),
               parentId: "live-entry",
               timestamp: "2026-12-03T00:00:02Z",
               message: { role: "user", content: "接收的新问题" },
@@ -919,10 +869,10 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       // 目标仅有旧文件前缀，原件事实已到达；复用同一原生端口检验文件接收。
       writeFileSync(livePath, liveBytes);
       const successor = receivedMaterials
-        .map(row => JSON.parse(row.material) as { nativeId: string; blob: string })
+        .map(row => JSON.parse(row.material) as SessionLogRecord)
         .find(record => record.nativeId === "remote-question");
-      if (!successor) throw new Error("远端后继原件缺失");
-      const delayedId = resourceReferenceId(successor.blob);
+      if (!successor || typeof successor.line === "string") throw new Error("远端后继溢出原件缺失");
+      const delayedId = resourceReferenceId(successor.line.blob);
       await port.request({
         action: "unmanaged",
         sql: `CREATE TEMP TABLE delayed_session_resource AS SELECT * FROM resource_local_files WHERE blob_id='${delayedId}';DELETE FROM resource_local_files WHERE blob_id='${delayedId}'`,
@@ -1223,10 +1173,10 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       ]);
       for (const old of beforeDelete)
         expect(materials().find(row => row.id === old.id)).toEqual(old);
-      const deletedOriginal = JSON.parse(added[0].material).blob;
+      const deletedOriginal = JSON.parse(added[0].material).line;
       const deletedLine = deletedBytes.toString().split("\n").filter(Boolean).at(-1);
       if (!deletedLine) throw new Error("删除前最后一行原件缺失");
-      expect(read(deletedOriginal)).toEqual(Buffer.from(deletedLine));
+      expect(deletedOriginal).toBe(deletedLine);
       expect(readFileSync(deletedFile)).toEqual(deletedBytes);
       const archived = current.prepare("SELECT * FROM chat_session_file_archives").all() as {
         id: string;
@@ -1503,7 +1453,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
 }, 120_000);
 
 it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
-  "真实隔离旧库通过移动普通登记保全PDF对话原行与全部原字节",
+  "真实隔离旧库通过移动普通登记保全所有会话原行与附件引用",
   async () => {
     const sample = process.env.TAU_PDF_SESSION_LIBRARY;
     if (!sample) throw new Error("缺少授权一致性副本");
@@ -1526,13 +1476,18 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
     const db = new Database(file);
     ensureMainSchema(db);
     ContentIdentityTable.establishBaseline(db);
+    const localReadOnlyPlugins = readPluginStorageReadiness(db).undeclared.map(
+      item => item.pluginId
+    );
     db.prepare(
       "INSERT INTO schema_meta(key,value,updated_at)VALUES('local_generation','generation',1) ON CONFLICT(key)DO UPDATE SET value=excluded.value"
     ).run();
-    const rows = db
-      .prepare("SELECT id,session_file FROM chat_session WHERE scope='pdf-chat' ORDER BY id")
-      .all() as { id: string; session_file: string }[];
-    if (!rows.length) throw new Error("授权副本没有PDF会话");
+    const rows = db.prepare("SELECT id,scope,session_file FROM chat_session ORDER BY id").all() as {
+      id: string;
+      scope: string;
+      session_file: string;
+    }[];
+    if (!rows.some(row => row.scope === "pdf-chat")) throw new Error("授权副本没有PDF会话");
     const columns = db.prepare("PRAGMA table_info(chat_session)").all() as { name: string }[];
     const sql = `SELECT ${columns
       .flatMap(({ name }) => {
@@ -1570,12 +1525,15 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
     const names: Record<string, string> = {
       replica_registration_observe: "registrationObserve",
       replica_registration_prepare: "registrationPrepare",
+      replica_file_sources: "fileSources",
+      replica_pdf_sources: "pdfSources",
       replica_pdf_sessions: "pdfSessions",
       library_resource: "libraryResource",
     };
     setActiveDatabase("library");
     try {
       const input = {
+        localReadOnlyPlugins,
         context: { database: "library", generation: "generation", version: 0 },
         check: () => undefined,
         enrollment: { initialization: "create" as const, providerId: "test.storage" },
@@ -1586,14 +1544,20 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
           if (command === "library_resource") {
             const request = payload as { reference: string };
             if (!request.reference.startsWith("tau-resource:")) {
+              const remote = /^https?:\/\//i.test(request.reference);
               const path = request.reference.startsWith("file://")
                 ? fileURLToPath(request.reference)
                 : request.reference;
-              if (!isAbsolute(path)) throw new Error("历史附件没有授权原件快照");
-              const name = relative(join(dirname(witness.summary.source), "resources"), path);
+              if (!remote && !isAbsolute(path)) throw new Error("历史附件没有授权原件快照");
+              const name = remote
+                ? hash(path)
+                : relative(join(dirname(witness.summary.source), "resources"), path);
               if (name.startsWith("..") || isAbsolute(name))
                 throw new Error("历史附件不能映射到授权副本");
-              payload = { ...request, reference: join(sample, "resources", name) };
+              const local = join(directory, "resources", name);
+              mkdirSync(dirname(local), { recursive: true });
+              copyFileSync(join(sample, "resources", name), local);
+              payload = { ...request, reference: local };
             }
           }
           return port.request<T>({
@@ -1656,19 +1620,20 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
             Object.fromEntries(materials.map(row => [row.id, JSON.parse(row.material)]))
           );
           for (const record of Object.values(log)) {
-            const expected =
-              record.kind === "original"
-                ? original
-                : Buffer.from(
-                    record.kind === "header" ? lines[0] : (entries.get(record.nativeId) ?? "")
-                  );
+            const expected = Buffer.from(
+              record.kind === "header" ? lines[0] : (entries.get(record.nativeId) ?? "")
+            );
             expect(expected.byteLength).toBeGreaterThan(0);
-            expect(proof(read(record.blob))).toEqual(proof(expected));
+            expect(
+              proof(
+                typeof record.line === "string" ? Buffer.from(record.line) : read(record.line.blob)
+              )
+            ).toEqual(proof(expected));
             records++;
             verifiedBytes += expected.length;
             unverifiedAttachments += record.unverifiedAssets.length;
           }
-          expect(materials.length).toBe(entries.size + 2);
+          expect(materials.length).toBe(entries.size + 1);
           expect(proof(readFileSync(sessionFile(row, join(sample, "sessions/data"))))).toEqual(
             proof(original)
           );

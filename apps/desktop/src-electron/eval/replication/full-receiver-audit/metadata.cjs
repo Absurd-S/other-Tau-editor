@@ -614,7 +614,10 @@ class Metadata {
       if (field.codecReferences) {
         assert.equal(field.codec, "session-record@1", "unsupported-witness-codec-references");
         const record = JSON.parse(values[0].value);
-        references = [record.blob, ...Object.values(record.assets)]
+        references = [
+          ...(typeof record.line === "string" ? [] : [record.line.blob]),
+          ...Object.values(record.assets),
+        ]
           .map(value => {
             assert(value.startsWith("tau-resource:"));
             const target = field.codecReferences.find(

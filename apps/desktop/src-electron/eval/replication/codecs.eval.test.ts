@@ -16,11 +16,14 @@ import {
   readResourceManifest,
 } from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { sessionLogRecord, immutableJsonValueReplicaCodec } from "@tau/collaboration/replication";
+import {
+  readSessionLog,
+  sessionLogRecord,
+  immutableJsonValueReplicaCodec,
+} from "@tau/collaboration/replication";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import { ReplicaStore } from "@tau/database-replication/store";
 import WorkspacePreferencesTable from "../../main/modules/tables/workspace-preferences";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
@@ -51,29 +54,7 @@ it("会话原件并行读取且乱序到达时仍按父子依赖重建，缺片�
     timestamp: "2026-12-12T00:00:00Z",
     cwd: "",
   };
-  const log: ReturnType<typeof sessionLogRecord> = {};
-  const add = (
-    kind: "header" | "entry" | "original",
-    nativeId: string,
-    parent: string | null,
-    text: string
-  ) => {
-    const record = sessionLogRecord({
-      session: "parallel",
-      kind,
-      nativeId,
-      parent,
-      links: {},
-      blob: archive(text),
-      assets: {},
-      unverifiedAssets: [],
-    });
-    Object.assign(log, record);
-    return Object.keys(record)[0];
-  };
   const lines = [JSON.stringify(header)];
-  add("header", "parallel", null, lines[0]);
-  let parent: string | null = null;
   const expected = Array.from({ length: 8 }, (_, index) => ({
     type: "message",
     message: { role: "user", content: `message-${index}` },
@@ -84,11 +65,36 @@ it("会话原件并行读取且乱序到达时仍按父子依赖重建，缺片�
       id: `native-${index}`,
       parentId: index ? `native-${index - 1}` : null,
       timestamp: "2026-12-12T00:00:00Z",
+      output: "界".repeat(20000),
     });
-    lines.push(line);
-    parent = add("entry", `native-${index}`, parent, line);
+    lines.push(line.padEnd(line.length + 65536 - encodeUtf8(line).length + (index % 2)));
   }
-  add("original", "parallel", null, lines.join("\n") + "\n");
+  const input = encodeUtf8(lines.join("\n") + "\n");
+  const access = {
+    check: () => undefined,
+    bytes: async (bytes: Uint8Array) => archive(decodeUtf8(bytes)),
+    resource: async () => {
+      throw new Error("纯文本不应登记附件");
+    },
+    read: async (ref: string) => {
+      const bytes = payloads.get(ref);
+      if (!bytes) throw new Error("缺少溢出行");
+      return bytes;
+    },
+  };
+  const prepared = await prepareSessionLog("parallel", input, "{}", access);
+  const log = readSessionLog(JSON.parse(prepared));
+  expect([...payloads.values()].map(decodeUtf8).sort()).toEqual(
+    lines.filter((_, index) => index > 0 && index % 2 === 0).sort()
+  );
+  expect(
+    await prepareSessionLog("parallel", input, prepared, {
+      ...access,
+      bytes: async () => {
+        throw new Error("未变溢出行不应重复归档");
+      },
+    })
+  ).toEqual(prepared);
   const waiting: Array<() => void> = [];
   let released = false;
   const receiving = projectSessionLog("parallel", log, undefined, "", {
@@ -112,24 +118,14 @@ it("会话原件并行读取且乱序到达时仍按父子依赖重建，缺片�
     null,
     ...messages.slice(0, -1).map(entry => entry.id),
   ]);
-  const missing = Object.values(log).find(record => record.kind === "entry")?.blob;
+  const [missing] = payloads.keys();
   expect(
     await projectSessionLog("parallel", log, undefined, "", {
       check: () => undefined,
       read: async reference => (reference === missing ? undefined : payloads.get(reference)),
     })
   ).toBeUndefined();
-  const unavailableHeader = Object.values(log).find(record => record.kind === "header")?.blob;
-  expect(
-    await projectSessionLog("parallel", log, undefined, "", {
-      check: () => undefined,
-      read: async reference => {
-        if (reference === unavailableHeader) return undefined;
-        if (reference === missing) throw new Error("后继原件暂时不可读");
-        return payloads.get(reference);
-      },
-    })
-  ).toBeUndefined();
+  expect(await prepareSessionLog("parallel", bytes, prepared, access)).toEqual(prepared);
 });
 
 const stores: ReplicaStore[] = [];
@@ -154,20 +150,13 @@ it.each(["native", "wasm"] as const)(
           : new ReplicaDriver({ nativeBinding: binding });
       driver.db.exec(MAIN_SQL);
       if (!checkpoint) {
-        const path = join(directory, "header.json");
-        writeFileSync(path, headerText);
-        const files = new ReplicaResourceFiles(
-          { driver, write: body => driver.db.transaction(() => body(driver.db))() },
-          join(directory, "baseline")
-        );
-        const blob = await files.importFile(path, () => undefined);
         const header = sessionLogRecord({
           session: "session",
           nativeId: "session",
           kind: "header",
           parent: null,
           links: {},
-          blob,
+          line: headerText,
           assets: {},
           unverifiedAssets: [],
         });
@@ -180,44 +169,24 @@ it.each(["native", "wasm"] as const)(
           driver.db
             .prepare("INSERT INTO chat_session_records VALUES(?,?,?)")
             .run(id, "session", canonicalJson(material));
-        const ancestorPath = join(directory, "ancestor.json");
-        writeFileSync(
-          ancestorPath,
-          JSON.stringify({
-            type: "message",
-            id: "ancestor",
-            parentId: null,
-            timestamp: "2026-12-05T00:00:00Z",
-            message: { role: "user", content: "共同历史" },
-          })
-        );
+        const ancestorLine = JSON.stringify({
+          type: "message",
+          id: "ancestor",
+          parentId: null,
+          timestamp: "2026-12-05T00:00:00Z",
+          message: { role: "user", content: "共同历史" },
+        });
         const ancestor = sessionLogRecord({
           session: "session",
           kind: "entry",
           nativeId: "ancestor",
           parent: null,
           links: {},
-          blob: await files.importFile(ancestorPath, () => undefined),
+          line: ancestorLine,
           assets: {},
           unverifiedAssets: [],
         });
         for (const [id, material] of Object.entries(ancestor))
-          driver.db
-            .prepare("INSERT INTO chat_session_records VALUES(?,?,?)")
-            .run(id, "session", canonicalJson(material));
-        const originalPath = join(directory, "original.jsonl");
-        writeFileSync(originalPath, headerText + "\n" + readFileSync(ancestorPath, "utf8") + "\n");
-        const original = sessionLogRecord({
-          session: "session",
-          kind: "original",
-          nativeId: "session",
-          parent: null,
-          links: {},
-          blob: await files.importFile(originalPath, () => undefined),
-          assets: {},
-          unverifiedAssets: [],
-        });
-        for (const [id, material] of Object.entries(original))
           driver.db
             .prepare("INSERT INTO chat_session_records VALUES(?,?,?)")
             .run(id, "session", canonicalJson(material));
@@ -257,37 +226,31 @@ it.each(["native", "wasm"] as const)(
       .get() as string;
     const baseline = new Set(left.logicalRows().map(row => `${row.ref.table}:${row.ref.key}`));
     const append = async (store: ReplicaStore, actor: string) => {
-      const path = join(directory, `${actor}.json`);
-      writeFileSync(
-        path,
-        JSON.stringify(
-          actor === "right"
-            ? {
-                type: "context_edit",
-                id: "same-short-id",
-                parentId: "ancestor",
-                targetId: "ancestor",
-                replacement: null,
-                timestamp: "2026-12-03T00:00:01Z",
-              }
-            : {
-                type: "message",
-                id: "same-short-id",
-                parentId: "ancestor",
-                timestamp: "2026-12-03T00:00:01Z",
-                message: { role: "user", content: actor },
-              }
-        )
+      const line = JSON.stringify(
+        actor === "right"
+          ? {
+              type: "context_edit",
+              id: "same-short-id",
+              parentId: "ancestor",
+              targetId: "ancestor",
+              replacement: null,
+              timestamp: "2026-12-03T00:00:01Z",
+            }
+          : {
+              type: "message",
+              id: "same-short-id",
+              parentId: "ancestor",
+              timestamp: "2026-12-03T00:00:01Z",
+              message: { role: "user", content: actor },
+            }
       );
-      const files = new ReplicaResourceFiles(store, join(directory, actor));
-      const blob = await files.importFile(path, () => undefined);
       const record = sessionLogRecord({
         session: "session",
         kind: "entry",
         nativeId: "same-short-id",
         parent: ancestor,
         links: actor === "right" ? { targetId: ancestor } : {},
-        blob,
+        line,
         assets: {},
         unverifiedAssets: [],
       });
@@ -448,17 +411,10 @@ it.each(["native", "wasm"] as const)(
           .all() as { id: string; material: string }[]
       ).map(row => [row.id, JSON.parse(row.material)])
     );
-    const fileStores = [
-      new ReplicaResourceFiles(left, join(directory, "baseline")),
-      new ReplicaResourceFiles(left, join(directory, "left")),
-      new ReplicaResourceFiles(right, join(directory, "right")),
-    ];
-    const read = async (reference: string) => {
-      for (const files of fileStores) {
-        const path = await files.resolve(reference);
-        if (path) return readFileSync(path);
-      }
-      throw new Error("接收原字节未就绪");
+    for (const store of [left, right, fresh])
+      expect(store.driver.db.prepare("SELECT id FROM resource_blobs").all()).toEqual([]);
+    const read = async (): Promise<never> => {
+      throw new Error("内联会话不能读取外部对象");
     };
     const check = () => undefined;
     const branches: number[] = [];
@@ -476,47 +432,18 @@ it.each(["native", "wasm"] as const)(
     expect(cold.getEntry(l)?.type).toBe("message");
     expect(cold.getEntry(r)).toMatchObject({ type: "context_edit", targetId: ancestor });
     expect(cold.getBranch().some(entry => entry.id === l || entry.id === r)).toBe(true);
-    const local = Buffer.concat([
-      Buffer.from(headerText + "\n"),
-      await read(log[ancestor].blob),
-      Buffer.from("\n"),
-      await read(log[l].blob),
-      Buffer.from("\n"),
-    ]);
-    const files = fileStores[0];
-    const archive = async (bytes: Uint8Array) => {
-      const path = join(directory, `capture-${randomUUID()}.json`);
-      writeFileSync(path, bytes);
-      return files.importFile(path, check);
-    };
+    const local = Buffer.from([headerText, log[ancestor].line, log[l].line, ""].join("\n"));
     const access = {
-      original: async (): Promise<string> => {
-        throw new Error("原件不可重复归档");
+      bytes: async (): Promise<never> => {
+        throw new Error("普通会话行不能写入资源");
       },
-      bytes: archive,
       resource: async (ref: string) => ref,
       read,
       check,
     };
     // 真实旧库冷重开曾逐行重写已具备原件的记录，产生数千笔无共享意图的本机捕获。
-    const captured = await prepareSessionLog("session", local, canonicalJson(log), {
-      ...access,
-      bytes: async () => {
-        throw new Error("未变原行不应重新写归档");
-      },
-    });
+    const captured = await prepareSessionLog("session", local, canonicalJson(log), access);
     expect(JSON.parse(captured)).toEqual(log);
-    expect(
-      JSON.parse(
-        await prepareSessionLog("session", local, captured, {
-          ...access,
-          read: async reference => {
-            if (reference === log[ancestor].blob) throw new Error("旧原行暂不可读");
-            return read(reference);
-          },
-        })
-      )
-    ).toEqual(log);
     const merged = await projectSessionLog("session", JSON.parse(captured), local, "", {
       read,
       check,
@@ -557,17 +484,14 @@ it.each(["native", "wasm"] as const)(
     await expect(
       prepareSessionLog("session", new TextEncoder().encode(corrupt), captured, access)
     ).rejects.toThrow("投影与原件矛盾");
-    expect(
-      await projectSessionLog("session", log, undefined, "", { read: async () => undefined, check })
-    ).toBeUndefined();
-    const withoutOriginal = Object.fromEntries(
-      Object.entries(log).filter(([, record]) => record.kind !== "original")
+    const withoutHeader = Object.fromEntries(
+      Object.entries(log).filter(([, record]) => record.kind !== "header")
     );
     expect(
-      await projectSessionLog("session", withoutOriginal, undefined, "", { read, check })
+      await projectSessionLog("session", withoutHeader, undefined, "", { read, check })
     ).toBeUndefined();
     await expect(
-      prepareSessionLog("session", merged, canonicalJson(withoutOriginal), access)
+      prepareSessionLog("session", merged, canonicalJson(withoutHeader), access)
     ).rejects.toThrow("原始材料尚未到齐");
     const successorText = JSON.stringify({
       type: "message",
@@ -582,7 +506,7 @@ it.each(["native", "wasm"] as const)(
       nativeId: "remote-next",
       parent: l,
       links: {},
-      blob: await archive(new TextEncoder().encode(successorText)),
+      line: successorText,
       assets: {},
       unverifiedAssets: [],
     });
@@ -614,7 +538,7 @@ it.each(["native", "wasm"] as const)(
         nativeId: "other-root",
         parent: null,
         links: {},
-        blob: await archive(new TextEncoder().encode(rootText)),
+        line: rootText,
         assets: {},
         unverifiedAssets: [],
       }),

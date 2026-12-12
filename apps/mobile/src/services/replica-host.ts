@@ -453,7 +453,13 @@ export class MobileReplicaHost {
         const sessions = worker.endpoint.profile.tables.some(
           table => table.name === "chat_session_records"
         )
-          ? mobilePdfSessionSync(this.registration.scope, check, this.transport, this.diagnostics)
+          ? mobilePdfSessionSync(
+              this.registration.scope,
+              check,
+              this.transport,
+              this.diagnostics,
+              resources && (reference => resources.resolve(reference))
+            )
           : undefined;
         const endpoint = worker.endpoint;
         const collection =
@@ -507,7 +513,7 @@ export class MobileReplicaHost {
                   durationMs,
                 });
               await sessions?.capture();
-              await sessions?.receive();
+              await sessions?.receive(progress.failed);
               return progress;
             }),
           this.registration.dataScope,

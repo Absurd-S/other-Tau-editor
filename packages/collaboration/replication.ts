@@ -4,6 +4,8 @@ export { readResourceAliases, type ResourceAlias } from "./src/replica-resource-
 export {
   readSessionLog,
   sessionLogRecord,
+  sessionInlineBytes,
+  sessionRecordResources,
   type SessionLog,
   type SessionLogRecord,
 } from "./src/replica-session-log";

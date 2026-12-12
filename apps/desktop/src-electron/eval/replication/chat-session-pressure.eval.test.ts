@@ -423,7 +423,13 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       async get(name) {
         if (control.offline) throw new Error("mobile chat provider 503");
         const bytes = await actual.get(name);
-        if (control.corrupt && bytes && name.includes("/resources/chunks/")) {
+        // 只破坏桌面溢出行的下载，避免误伤移动本机原件上传后的校验回读。
+        if (
+          control.corrupt &&
+          bytes &&
+          name.includes("/resources/chunks/") &&
+          Buffer.from(bytes).includes("桌面离线输入-0")
+        ) {
           control.corrupt = false;
           corruptedDownloads++;
           const bad = Buffer.from(bytes);
@@ -630,7 +636,13 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       runtime
     );
     cleanup.push(() => mobile.close());
-    let sessions = mobilePdfSessionSync(scope, () => undefined, transport);
+    let sessions = mobilePdfSessionSync(
+      scope,
+      () => undefined,
+      transport,
+      undefined,
+      reference => resources.resolve(reference)
+    );
     let resources = new MobileReplicaResources(
       scope,
       mobile.endpoint,
@@ -646,7 +658,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       async (_check, context) => {
         const progress = await resources.sync(undefined, context);
         await sessions.capture();
-        await sessions.receive();
+        await sessions.receive(progress.failed);
         return progress;
       }
     );
@@ -773,7 +785,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       expect(useChatStore.getState().chats.conversation.error).toBeNull();
       input.push({ actor: "mobile", round, text, ...(round % 3 === 0 ? { image } : {}) });
       const sdk = SessionManager.open(sessionFile(desktop)),
-        other = `桌面离线输入-${round}`;
+        other = `桌面离线输入-${round}` + (round === 0 ? "长输入🙂".repeat(16000) : "");
       sdk.appendMessage({ role: "user", content: other, timestamp: 100 + round });
       input.push({ actor: "desktop", round, text: other });
       if (round % 4 === 0) {
@@ -902,7 +914,13 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       () => undefined,
       transport
     );
-    sessions = mobilePdfSessionSync(scope, () => undefined, transport);
+    sessions = mobilePdfSessionSync(
+      scope,
+      () => undefined,
+      transport,
+      undefined,
+      reference => resources.resolve(reference)
+    );
     mobileSync = new AutomaticReplicaSync(
       mobile.endpoint,
       provider,
@@ -911,7 +929,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       async (_check, context) => {
         const progress = await resources.sync(undefined, context);
         await sessions.capture();
-        await sessions.receive();
+        await sessions.receive(progress.failed);
         return progress;
       }
     );

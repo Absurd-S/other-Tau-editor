@@ -313,7 +313,7 @@ mod tests {
         let id = "a".repeat(64);
         db.execute(
             "INSERT INTO chat_session_records VALUES('record','observed',?1)",
-            [json!({"kind":"entry","blob":format!("tau-resource:{id}")}).to_string()],
+            [json!({"kind":"entry","line":{"blob":format!("tau-resource:{id}")}}).to_string()],
         )
         .unwrap();
         let missing = observe(&db, &root.0, &request).unwrap();
@@ -382,7 +382,7 @@ mod tests {
             atomic::{AtomicBool, Ordering},
             Arc,
         };
-        for batch in [false, true] {
+        for part in [None, Some(0)] {
             let (original, root, mut request) = fixture();
             let file = root.0.join("scoped-read.db");
             let (_, bytes) = crate::database::replica_commit::snapshot(&original).unwrap();
@@ -414,17 +414,7 @@ mod tests {
             }))
             .unwrap();
             let reference = format!("tau-resource:{}", "a".repeat(64));
-            request.request = if batch {
-                super::super::Action::Resources {
-                    references: vec![reference],
-                }
-            } else {
-                super::super::Action::Resource {
-                    reference,
-                    part: None,
-                    inline: true,
-                }
-            };
+            request.request = super::super::Action::Resource { reference, part };
             let error = super::super::prepare(&db, &root.0, &request).unwrap_err();
             assert!(committed.load(Ordering::SeqCst));
             assert!(error.starts_with("REPLICA_READ_STALE:"), "{error}");
@@ -442,65 +432,23 @@ mod tests {
         }
     }
     #[test]
-    fn material_batch_keeps_every_small_manifest_within_the_reply_budget() {
-        use crate::chunked_sync::{hash, protocol, Chunk, Manifest};
+    fn inline_lines_and_unfetched_attachments_do_not_block_projection() {
         let (db, root, mut request) = fixture();
-        let directory = crate::library_resources::directory(&root.0, &request.source);
-        fs::create_dir_all(directory.join("chunks")).unwrap();
-        let mut references = Vec::new();
-        let mut originals = Vec::new();
-        for seed in 1..=16 {
-            let bytes = vec![seed; 8192];
-            let digest = hash(&bytes);
-            fs::write(
-                directory.join("chunks").join(format!("{digest}.part")),
-                &bytes,
-            )
-            .unwrap();
-            let mut manifest = Manifest {
-                format: protocol().format.clone(),
-                version: protocol().version,
-                name: "resource".into(),
-                size: bytes.len() as u64,
-                root_hash: String::new(),
-                chunks: vec![Chunk {
-                    size: bytes.len() as u64,
-                    sha256: digest,
-                }],
-            };
-            manifest.root_hash = hash(&manifest.root_payload());
-            db.execute(
-                "INSERT INTO resource_blobs VALUES(?1,?2)",
-                [
-                    &manifest.root_hash,
-                    &serde_json::to_string(&manifest).unwrap(),
-                ],
-            )
-            .unwrap();
-            references.push(format!("tau-resource:{}", manifest.root_hash));
-            originals.push(bytes);
-        }
-        request.request = super::super::Action::Resources {
-            references: references.clone(),
+        let line = json!({"type":"message","id":"entry"}).to_string();
+        let reference = format!("tau-resource:{}", "b".repeat(64));
+        db.execute(
+            "INSERT INTO chat_session_records VALUES('record','observed',?1)",
+            [
+                json!({"kind":"entry","line":line,"assets":{"data.content.0.file":reference}})
+                    .to_string(),
+            ],
+        )
+        .unwrap();
+        request.request = super::super::Action::Target {
+            id: "observed".into(),
         };
         let reply = super::super::prepare(&db, &root.0, &request).unwrap();
-        assert!(serde_json::to_vec(&reply).unwrap().len() <= 64 * 1024);
-        let rows = reply.as_array().unwrap();
-        assert_eq!(
-            rows.iter()
-                .map(|row| row["reference"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            references.iter().map(String::as_str).collect::<Vec<_>>()
-        );
-        let mut inlined = 0;
-        for (row, expected) in rows.iter().zip(originals) {
-            if let Some(data) = row["material"]["data"].as_str() {
-                assert_eq!(crate::plugin_files::decode_chunk(data).unwrap(), expected);
-                inlined += 1;
-            }
-        }
-        assert!(inlined > 0 && inlined < references.len());
-        assert!(db.is_autocommit());
+        assert_eq!(reply["resourcesReady"], true);
     }
     #[test]
     fn oversized_rows_collections_and_file_sets_fall_back_without_a_partial_witness() {
