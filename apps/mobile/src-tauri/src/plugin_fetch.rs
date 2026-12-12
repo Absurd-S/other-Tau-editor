@@ -136,6 +136,27 @@ pub struct FetchResponse {
 fn open(request: FetchRequest) -> Result<Arc<Transfer>, String> {
     open_with_timeout(request, Duration::from_secs(120))
 }
+fn client(redirect: &str) -> Result<&'static reqwest::Client, String> {
+    static FOLLOW: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    static NO_REDIRECT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let follow = !matches!(redirect, "error" | "manual");
+    let client = if follow { &FOLLOW } else { &NO_REDIRECT };
+    client
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("Tau-Mobile/", env!("CARGO_PKG_VERSION")))
+                .redirect(if follow {
+                    reqwest::redirect::Policy::limited(5)
+                } else {
+                    reqwest::redirect::Policy::none()
+                })
+                .connect_timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|_| "无法创建插件网络连接".into())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 fn open_with_timeout(
     request: FetchRequest,
     idle_timeout: Duration,
@@ -147,16 +168,7 @@ fn open_with_timeout(
     {
         return Err("插件网络请求仅支持 HTTP(S) 地址".into());
     }
-    let redirect = match request.redirect.as_str() {
-        "error" | "manual" => reqwest::redirect::Policy::none(),
-        _ => reqwest::redirect::Policy::limited(5),
-    };
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("Tau-Mobile/", env!("CARGO_PKG_VERSION")))
-        .redirect(redirect)
-        .connect_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| "无法创建插件网络连接")?;
+    let client = client(&request.redirect)?;
     let method =
         reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| "网络请求方法无效")?;
     let mut builder = client.request(method.clone(), url);
@@ -458,6 +470,54 @@ mod tests {
             headers.push(byte[0]);
         }
         headers
+    }
+    #[tokio::test]
+    async fn sequential_requests_reuse_a_connection_after_consuming_the_body() {
+        // 公网追赶会连续读取小对象；每次新建客户端会重复 DNS、TCP 和 TLS 握手。
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut socket: Option<std::net::TcpStream> = None;
+            let mut connections = 0;
+            for _ in 0..2 {
+                loop {
+                    if socket.is_none() {
+                        let (stream, _) = server.accept().unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        socket = Some(stream);
+                        connections += 1;
+                    }
+                    let stream = socket.as_mut().unwrap();
+                    let mut byte = [0];
+                    if stream.read(&mut byte).unwrap() == 0 {
+                        socket = None;
+                        continue;
+                    }
+                    let mut request = byte.to_vec();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        stream.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                    }
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+                        .unwrap();
+                    break;
+                }
+            }
+            connections
+        });
+        for _ in 0..2 {
+            let transfer = open(request(format!("http://{address}/object"), "GET", None)).unwrap();
+            assert_eq!(response(&transfer).await.unwrap().status, 200);
+            let mut body = Vec::new();
+            while let Some(chunk) = read(&transfer).await.unwrap() {
+                body.extend_from_slice(&chunk);
+            }
+            assert_eq!(body, b"x");
+        }
+        assert_eq!(worker.join().unwrap(), 1);
     }
     #[tokio::test]
     async fn sends_default_user_agent_and_preserves_plugin_override() {
