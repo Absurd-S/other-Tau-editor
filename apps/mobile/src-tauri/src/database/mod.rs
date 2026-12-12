@@ -730,12 +730,17 @@ pub(crate) fn create_quick_card_in(
 }
 
 #[tauri::command]
-pub fn database_generation(app: AppHandle, name: String) -> Result<String, String> {
-    let conn = schema::open_active_database(&app)?;
-    if conn.database_name() != name {
-        return Err("DATABASE_REPLACED: 资料库已切换".into());
-    }
-    schema::database_generation(&conn)
+pub async fn database_generation(app: AppHandle, name: String) -> Result<String, String> {
+    // 旧库后台准备可能持有连接锁，身份读取不能阻塞 UI 线程。
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = schema::open_active_database(&app)?;
+        if conn.database_name() != name {
+            return Err("DATABASE_REPLACED: 资料库已切换".into());
+        }
+        schema::database_generation(&conn)
+    })
+    .await
+    .map_err(|_| "DB_OPEN_FAILED: 资料库身份读取中断".to_owned())?
 }
 
 #[tauri::command]
