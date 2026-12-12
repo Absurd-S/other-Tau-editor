@@ -248,12 +248,8 @@ export function ArticleSwitcher({
             {tops.map(renderRow)}
             {months.map(month => (
               <div key={month.key}>
-                <div className="text-ink-3 px-3.5 pt-2 pb-1 text-[11px]">
-                  <ArticleMonthLabel
-                    year={month.year}
-                    month={month.month}
-                    yearClassName="ml-1 text-[10px] tabular-nums"
-                  />
+                <div className="text-ink-3 px-3.5 pt-2 pb-1 text-[11px] tabular-nums">
+                  <ArticleMonthLabel year={month.year} month={month.month} />
                 </div>
                 {month.items.map(renderRow)}
               </div>

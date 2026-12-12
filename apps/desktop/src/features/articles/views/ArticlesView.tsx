@@ -702,7 +702,7 @@ function MonthSection({
     <section className="mb-[26px]">
       {/* sticky 月头：纸色实底、底缘 13px 渐透——卡片向上滚过时在月头下缘淡出 */}
       <header className="sticky top-0 z-[2] flex items-center gap-3 bg-[linear-gradient(180deg,var(--tau-bg-surface)_calc(100%_-_13px),transparent)] pt-0.5 pb-[13px] pl-0.5">
-        <span className="text-[16px] font-semibold tracking-[-0.01em]">{label}</span>
+        <span className="text-[16px] font-semibold tracking-[-0.01em] tabular-nums">{label}</span>
         <span className="text-ink-3 text-[11.5px] tabular-nums">
           {t("summary.section", {
             articles: count.toLocaleString(locale),
