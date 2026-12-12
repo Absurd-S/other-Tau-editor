@@ -1102,7 +1102,7 @@ class Board {
     const hasSelectionMutation = executedOps.some(op => op.type === "set_selection");
     const hasSketchMutation = executedOps.some(op => op.type === "set_sketch");
     const hasSelectedElementsToRebind = Boolean(
-      hasElementMutation && data.selection?.selectedElements?.length
+      (hasElementMutation || hasSelectionMutation) && data.selection?.selectedElements?.length
     );
     if (hasElementMutation && data.children.some(node => node.type === "arrow")) {
       const arrows = new Map(
@@ -1125,11 +1125,12 @@ class Board {
       );
     }
 
-    // 重要：selection.selectedElements 存的是元素快照对象，children 变化（尤其是 undo/redo）后会变“陈旧”。
-    // 如果不把 selection 重新绑定到最新 children 上，后续属性面板/样式修改会把陈旧的 x/y 等字段写回去，
-    // 造成“结构正确但位置跳回去”的错觉。
+    // 重要：selection.selectedElements 存的是元素快照对象，children 变化（尤其是 undo/redo）
+    // 或单独执行 set_selection（例如协作文档拆分提交后回放本地选区操作）都可能带入陈旧快照。
+    // 统一重新绑定到最新 children 上，避免后续属性面板 diff 把陈旧字段（如旧 data 镜像）写回去。
     if (hasSelectedElementsToRebind && data.selection?.selectedElements?.length) {
-      const selectedIds = data.selection.selectedElements.map(el => el?.id).filter(isValid);
+      const selectedElements = data.selection.selectedElements.filter(isValid);
+      const selectedIds = selectedElements.map(el => el.id).filter(isValid);
       if (selectedIds.length > 0) {
         const idSet = new Set(selectedIds);
         const resolved = new Map<string, BoardElement>();
@@ -1148,7 +1149,9 @@ class Board {
           }
         }
 
-        data.selection.selectedElements = selectedIds.map(id => resolved.get(id)).filter(isValid);
+        data.selection.selectedElements = selectedElements
+          .map(el => resolved.get(el.id) ?? (hasElementMutation ? undefined : el))
+          .filter(isValid);
       }
     }
     if (hasElementMutation) {
