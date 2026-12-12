@@ -138,6 +138,15 @@ it.each([429, 503])("HTTP %d 采用有界指数退避，成功和立即同步均
   const f = await fixture(config({ pollIntervalMs: 60_000 }));
   f.fail(`REPLICA_HTTP_${code}`);
   await expect(f.sync.start()).rejects.toThrow(`REPLICA_HTTP_${code}`);
+  // 设置页每秒查询本机待办，曾把上一轮的失败覆盖成等待连接。
+  await f.sync.refreshPending(true);
+  expect(f.sync.status).toMatchObject({
+    phase: "error",
+    error: `REPLICA_HTTP_${code}`,
+    pendingLocal: true,
+  });
+  f.sync.localCommitted();
+  expect(f.sync.status.phase).toBe("error");
   for (const delay of [2_000, 5_000, 15_000, 30_000, 60_000, 60_000]) {
     expect(f.sync.status.retryAt).toBe(Date.now() + delay);
     const before = f.lists.length;

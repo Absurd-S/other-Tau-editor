@@ -309,6 +309,7 @@ export class ReplicaRollupMaintenance {
           !(await this.barrier(context, rollup))
         )
           return;
+        context.onProgress?.({ stage: due ? "publishing-rollup" : "verifying-rollup" });
         const snapshot = await this.snapshot(context.check);
         try {
           if (due)

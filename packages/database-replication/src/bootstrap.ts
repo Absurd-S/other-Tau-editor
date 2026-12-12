@@ -212,6 +212,8 @@ export async function prepareReplicaBootstrap(
           throw new Error("REPLICA_PROFILE_CHANGED: 首次登记结构不匹配，原材料保留");
         if (store.profile.tables.some(table => !configuration.tables.includes(table.name)))
           throw new Error("REPLICA_CAPTURE_MIGRATION_REQUIRED: 首次捕获范围未覆盖全部基线事实");
+        // 加入时一并交付可读投影，离线打开也不能依赖后续网络轮次。
+        if (checkpoint && store.projectionTables.length) store.reconcile();
         driver.db
           .prepare(
             "INSERT INTO replica_capture_state(id,configuration,schema_cookie) VALUES('main',?,?)"

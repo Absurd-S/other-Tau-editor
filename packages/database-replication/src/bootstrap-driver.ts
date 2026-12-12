@@ -136,6 +136,10 @@ export async function prepareDriverReplicaJoin(
               ? !isBootstrapProfileMaterial(row, configuration.profileHash)
               : !baseline.includes(row.table) &&
                 !facts.includes(row.table) &&
+                !(
+                  policies[row.table]?.scope === "projection" &&
+                  configuration.tables.includes(row.table)
+                ) &&
                 !(rollup && REPLICA_ROLLUP_INSTALL_METADATA.includes(row.table)))
           )
             throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围");

@@ -6,6 +6,8 @@ export interface ReplicaSyncProgress {
     | "scanning"
     | "building"
     | "uploading-checkpoint"
+    | "publishing-rollup"
+    | "verifying-rollup"
     | "uploading-changes"
     | "checking-remote"
     | "downloading-changes"
@@ -160,13 +162,20 @@ function remainingTime(seconds: number) {
 export function describeReplicaProgress(
   p: ReplicaSyncProgress,
   stage: string,
-  remainingLabel?: (time: string) => string
+  remainingLabel?: (time: string) => string,
+  partsLabel?: (amount: string) => string
 ) {
   const ratio = (value: number, total?: number) => (total ? value + " / " + total : String(value));
   const details = [stage];
   if (p.rowsTotal && !p.total) details.push(ratio(p.rowsCompleted ?? 0, p.rowsTotal));
-  if (p.completed !== undefined && (p.completed || p.total))
-    details.push(ratio(p.completed, p.total));
+  if (p.completed !== undefined && (p.completed || p.total)) {
+    const amount = ratio(p.completed, p.total);
+    const parts =
+      p.stage === "publishing-rollup" ||
+      p.stage === "uploading-checkpoint" ||
+      p.stage === "downloading";
+    details.push(parts && partsLabel ? partsLabel(amount) : amount);
+  }
   if (p.bytesCompleted !== undefined) {
     const unit = (p.bytesTotal ?? p.bytesCompleted) >= 1048576 ? 1048576 : 1024;
     const size = (value: number) => Number((value / unit).toFixed(2));

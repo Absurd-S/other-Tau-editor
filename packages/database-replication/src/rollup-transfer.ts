@@ -294,7 +294,7 @@ export async function publishReplicaRollup(
           bytes: bytes.byteLength,
         });
         bytesCompleted += bytes.byteLength;
-        onProgress?.({ stage: "uploading-checkpoint", completed: parts.length, bytesCompleted });
+        onProgress?.({ stage: "publishing-rollup", completed: parts.length, bytesCompleted });
         if (parts.length * 170 > MANIFEST_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
       }
     source.check();
@@ -313,13 +313,16 @@ export async function publishReplicaRollup(
       protocolEpoch: source.header.protocolEpoch,
     });
     onProgress?.({
-      stage: "uploading-checkpoint",
+      stage: "publishing-rollup",
       completed: parts.length,
       total: parts.length,
       bytesCompleted,
       bytesTotal: bytesCompleted,
     });
-    await beforeSeal?.(verified(provider, id, manifest));
+    if (beforeSeal) {
+      onProgress?.({ stage: "verifying-rollup" });
+      await beforeSeal(verified(provider, id, manifest));
+    }
     source.check();
     await put(provider, `${prefix}manifests/${id}.json`, bytes);
     return verified(provider, id, manifest);

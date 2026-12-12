@@ -57,6 +57,25 @@ import { canonicalJson, resourceReferenceId } from "@tau/db-schema/replication";
 import { localContentCommands } from "@/commands/contracts/collaboration";
 import { contentResourceFixture } from "./content-resource-fixture";
 import { registerContentIpc } from "../../main/modules/content-runtime/ipc";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { mobileContentReplicaProjection } from "../../../../mobile/src/services/replica-content-projection";
+import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
+import { createTestDocument } from "@tau/collaboration/src/testing/node-document";
+import {
+  mainReplicaCaptureTables,
+  mainReplicaStoreOptions,
+} from "@tau/database-replication/main/storage";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
+import { ensureMainSchema } from "../../main/modules/main-schema";
+import {
+  noteValidationPolicies,
+  validateNoteConnection,
+} from "../../main/modules/database-replication/content-validation";
+import { ContentDocumentTable } from "../../main/modules/tables/content-document";
 import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
 import { LibraryHistory } from "../../main/modules/content-runtime/library-history";
 import { compressHistoryPayload } from "../../main/modules/history-payload";
@@ -82,6 +101,108 @@ const { peer, create, documentId, localContent, hash } = contentResourceFixture(
   cleanup,
   true
 );
+it.each(["stable", "legacy", "unverified"])(
+  "配对提交时还原卡片正文，旧会话须有同一正文的完整历史证明（%s）",
+  async kind => {
+    // 曾只安装正文的协同状态，卡片列表为空且编辑器因 revision 为空拒绝打开。
+    const db = new Database(":memory:");
+    ensureMainSchema(db);
+    validateNoteConnection(db, false);
+    const policies = noteValidationPolicies(readReplicationCatalog(db), true, true);
+    const doc = await createTestDocument(
+      {
+        title: "",
+        bannerBg: "",
+        bannerPosition: "center",
+        content: [{ type: "paragraph", collabId: "p", children: [{ text: "配对前的正文" }] }],
+      },
+      {
+        documentId: kind === "stable" ? "card-body" : `local:${"a".repeat(64)}`,
+        baselineId: "initial",
+        epoch: 0,
+      }
+    );
+    db.exec(`INSERT INTO contents(id,create_time,update_time) VALUES(42,10,20);
+    INSERT INTO cards(create_time,update_time,content_id) VALUES(10,20,42);
+    INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision) VALUES(42,'card-body',4,'[]','')`);
+    const archived = Buffer.from(Y.encodeStateAsUpdate(doc));
+    const key = "base:" + hash(archived);
+    const version = JSON.stringify(["card-body", key]);
+    db.prepare(`INSERT INTO content_history_versions(id,document_id,version_key,checkpoint,metadata,state)
+    VALUES(?,'card-body',?,1,'{"kind":"baseline"}',?)`).run(version, key, archived);
+    new HistoryResourceSets(db).prepareVersion(version);
+    if (kind === "unverified") doc.getMap("meta").set("documentId", `local:${"b".repeat(64)}`);
+    db.prepare("INSERT INTO content_document_states VALUES(42,'','',?)").run(
+      Buffer.from(Y.encodeStateAsUpdate(doc))
+    );
+    const expected = readNodeDocument(doc).content;
+    const contracts = doc.getMap("node-tree:contracts").toJSON();
+    doc.destroy();
+    const source = String(db.prepare("SELECT source_id FROM library_identity").pluck().get());
+    const owner = await ReplicaStore.open(
+      new ReplicaDriver({}, db),
+      { source, actor: "owner", epoch: "initial" },
+      policies,
+      undefined,
+      undefined,
+      desktopReplicaCodecs
+    );
+    cleanup.push(() => owner.close());
+    const target = new Database(":memory:");
+    ensureMainSchema(target);
+    try {
+      const mobile = kind === "legacy" ? await WasmReplicaRuntime.create() : undefined;
+      const pairing = prepareDriverReplicaJoin(
+        new ReplicaDriver({}, target),
+        {
+          policies,
+          codecs: desktopReplicaCodecs,
+          configuration: {
+            sourceId: source,
+            actor: "guest",
+            epoch: "initial",
+            generation: "guest",
+            profileHash: owner.profile.hash,
+            tables: mainReplicaCaptureTables(policies),
+          },
+          storeOptions: mainReplicaStoreOptions(policies, {
+            content: mobile ? mobileContentReplicaProjection : contentReplicaProjection,
+          }),
+        },
+        {
+          check: () => undefined,
+          beforeCommit: async () => undefined,
+          checkpoint: async () => owner.checkpointSource(),
+          createDriver: async image =>
+            mobile ? mobile.open(image) : new ReplicaDriver({}, Buffer.from(image)),
+        }
+      );
+      if (kind === "unverified") {
+        await expect(pairing).rejects.toThrow("稳定身份不匹配");
+        expect(target.prepare("SELECT 1 FROM cards").get()).toBeUndefined();
+        expect(target.prepare("SELECT 1 FROM replica_state").get()).toBeUndefined();
+        return;
+      }
+      await pairing;
+      const id = Number(target.prepare("SELECT content_id FROM cards").pluck().get());
+      target.defaultSafeIntegers(false);
+      const result = ContentDocumentTable.read(target, id);
+      expect(result?.documentId).toBe("card-body");
+      expect(result?.content).toEqual(expected);
+      expect(result?.contracts).toEqual(contracts);
+      expect(result?.revision).toEqual(
+        target
+          .prepare("SELECT projection_revision FROM content_document_states WHERE content_id=?")
+          .pluck()
+          .get(id)
+      );
+      expect(result?.revision).not.toBe("");
+    } finally {
+      target.close();
+    }
+  }
+);
+
 type Peer = Awaited<ReturnType<typeof peer>>;
 function history(side: Peer, session: RuntimeSession) {
   const registered = vi.fn<typeof ipcMain.handle>();

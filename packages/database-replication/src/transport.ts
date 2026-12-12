@@ -386,22 +386,20 @@ export class AutomaticReplicaSync {
         (own.watermark.applied[this.endpoint.configuration.actor] ?? "0") !==
           position.localSequence;
     }
-    if (this.#running && !this.#task)
-      this.statusChanged({
-        ...this.#status,
-        phase: this.#pendingLocal
-          ? "waiting"
-          : this.#status.phase === "waiting"
-            ? "idle"
-            : this.#status.phase,
-      });
+    if (this.#running && !this.#task) this.publishPending();
+  }
+  private publishPending() {
+    // 本机队列变化不能清除上一轮错误，直到下一次同步真正开始。
+    const { phase } = this.#status;
+    if (phase === "error" || phase === "syncing") this.statusChanged(this.#status);
+    else if (this.#pendingLocal || phase === "waiting")
+      this.statusChanged({ ...this.#status, phase: this.#pendingLocal ? "waiting" : "idle" });
   }
   localCommitted(): void {
     this.#pendingLocal = true;
     this.#wake.local++;
     if (this.#task) this.#dirty = true;
-    else if (this.#running)
-      this.statusChanged({ ...this.#status, phase: "waiting", error: undefined });
+    else if (this.#running) this.publishPending();
     if (
       this.#running &&
       this.#configuration.autoSyncEnabled &&

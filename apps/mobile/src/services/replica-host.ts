@@ -301,18 +301,25 @@ export class MobileReplicaHost {
     if (this.configuration.autoSyncEnabled && this.wanted && !this.session)
       await this.openSession(true, false, false);
   }
+  private publishLocalPending(pendingLocal: boolean) {
+    if (this.state.phase === "error" || this.state.phase === "syncing") {
+      this.publish({ ...this.state, pendingLocal });
+      return;
+    }
+    this.publish({ phase: pendingLocal ? "waiting" : "idle", pendingLocal });
+  }
   async refreshLocalStatus(): Promise<void> {
     if (this.registration.pendingLocal) {
       const pendingLocal = await this.registration.pendingLocal(this.registration.scope);
       this.check();
       if (this.session) await this.session.sync.refreshPending(pendingLocal);
-      else this.publish({ phase: pendingLocal ? "waiting" : "idle", pendingLocal });
+      else this.publishLocalPending(pendingLocal);
     } else await this.session?.sync.refreshPending();
   }
   localCommitted(): void {
     this.check();
     if (this.session) this.session.sync.localCommitted();
-    else this.publish({ phase: "waiting", pendingLocal: true });
+    else this.publishLocalPending(true);
   }
   async syncNow(): Promise<void> {
     const wanted = this.wanted;

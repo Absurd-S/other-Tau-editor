@@ -67,6 +67,15 @@ export function contentReplicaProjection(
     db.prepare(`SELECT 1 FROM "${table.name}" WHERE content_id=? LIMIT 1`)
   );
   const history = historyReplicaProjection(db, profile);
+  // 旧桌面会话把本机哈希写入 Yjs 身份。只有同一正文已通过历史回放校验的完整状态才能作证。
+  const archivedState = profile.tables.some(
+    table =>
+      table.name === "content_history_resources" &&
+      table.fields.some(field => field.codec === "history-resources@1")
+  )
+    ? db.prepare(`SELECT 1 FROM content_history_versions v JOIN content_history_resources r ON r.version_id=v.id
+    WHERE v.document_id=? AND json_extract(r.data,'$.stateHash')=? LIMIT 1`)
+    : undefined;
   const diary = diaryContentProjection(db, profile);
   // 投影批次中的所有正文共用连接和 SQL，动态契约列表只保留有限种参数长度。
   const statements = new Map<string, Database.Statement>();
@@ -222,10 +231,13 @@ export function contentReplicaProjection(
         const doc = new Y.Doc({ gc: false });
         try {
           Y.applyUpdate(doc, row.state);
+          const { documentId } = readDocumentIdentity(doc);
           if (
             doc.store.pendingStructs ||
             doc.store.pendingDs ||
-            readDocumentIdentity(doc).documentId !== row.document_id
+            (documentId !== row.document_id &&
+              (!/^local:[a-f0-9]{64}$/.test(documentId) ||
+                !archivedState?.get(row.document_id, hash)))
           )
             throw new Error("复制正文的完整结构或稳定身份不匹配，原输入保留");
           const snapshot = readNodeDocument(doc);
