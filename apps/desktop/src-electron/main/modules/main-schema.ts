@@ -104,7 +104,10 @@ const independentRowIdTables = rowIdTables(MAIN_SCHEMA_SQL);
 
 /** 版本标记仅记录初始化结果，不作为开库门禁；结构与标记同事务提交。
  *  空库（没有任何表）是新建的工作区，在同一事务里标记等待首次启动选用途。 */
-export function ensureMainSchema(db: Database.Database): void {
+export function ensureMainSchema(
+  db: Database.Database,
+  options?: { onUpgradeStart?: () => void }
+): void {
   const tables = db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
     .all() as { name: string }[];
@@ -145,6 +148,7 @@ export function ensureMainSchema(db: Database.Database): void {
     return;
   }
   // 升级期间资料库不可用；每次启动都触发升级说明标记没有落住，靠 reasons 定位
+  options?.onUpgradeStart?.();
   const upgradeStartAt = Date.now();
   const reasons = [
     projectionMissing && "projection",

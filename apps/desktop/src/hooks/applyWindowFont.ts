@@ -1,5 +1,7 @@
-import type { WindowFont } from "../../shared/window-font";
+import { readWindowFont, type WindowFont } from "../../shared/window-font";
 import { resolveFontStack } from "@/utils/bundled-fonts";
+
+export const WINDOW_FONT_STORAGE_KEY = "tau-window-font";
 
 /**
  * tau 字号档位默认值——与 packages/themes/src/scale.css 的 :root 字面值层（--tau-text-*）
@@ -27,8 +29,26 @@ const BASE_FONT_SIZE = 13;
  */
 const SHELL_UI_DAMPING = 0.5;
 
-export function applyWindowFont(fontSetting: WindowFont) {
-  const { chineseFont, englishFont, fontSize, codeFont } = fontSetting;
+export function readCachedWindowFont(): WindowFont | null {
+  try {
+    const raw = localStorage.getItem(WINDOW_FONT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<WindowFont>;
+    if (!parsed || typeof parsed !== "object") return null;
+    return readWindowFont(parsed);
+  } catch {
+    return null;
+  }
+}
+
+export function hydrateCachedWindowFont() {
+  const cached = readCachedWindowFont();
+  applyWindowFont(cached ?? readWindowFont(undefined), { persist: false });
+}
+
+export function applyWindowFont(fontSetting: WindowFont, options: { persist?: boolean } = {}) {
+  const normalized = readWindowFont(fontSetting);
+  const { chineseFont, englishFont, fontSize, codeFont } = normalized;
   const font = resolveFontStack("text", englishFont, chineseFont);
   const monoFont = resolveFontStack("code", codeFont);
   const root = document.documentElement;
@@ -48,5 +68,12 @@ export function applyWindowFont(fontSetting: WindowFont) {
   root.style.setProperty("--tau-font-mono", monoFont);
   for (const [token, base] of Object.entries(TAU_TEXT_STEPS)) {
     root.style.setProperty(token, `${(base * scale).toFixed(2)}px`);
+  }
+  if (options.persist !== false) {
+    try {
+      localStorage.setItem(WINDOW_FONT_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      /* 存储受限时忽略 */
+    }
   }
 }

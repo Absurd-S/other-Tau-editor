@@ -28,6 +28,10 @@ import {
 } from "../services/plugin-package";
 import { getPluginPackageLoader } from "../services/plugin-package-loader";
 import { pluginWindowPackageKey } from "../../../shared/plugin-window-values";
+import {
+  STARTUP_PROGRESS_CHANNEL,
+  type StartupProgressEvent,
+} from "../../../shared/startup-progress";
 import { PluginContentStartup } from "../services/plugin-content-startup";
 import type {
   ContentPluginInspection,
@@ -150,6 +154,16 @@ export default {
       .filter(entry => preferences.enabled(entry.id, false))
       .map(entry => entry.id);
     const contentInspectionResults = new Map<string, ContentPluginInspection>();
+    const emitStartupProgress = (payload: StartupProgressEvent) => {
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (window.isDestroyed() || window.webContents.isDestroyed()) continue;
+        try {
+          window.webContents.send(STARTUP_PROGRESS_CHANNEL, payload);
+        } catch {
+          /* 窗口正在关闭时忽略进度推送 */
+        }
+      }
+    };
     const contentStartup = new PluginContentStartup(
       async id => {
         if (updateState.some(item => item.id === id && item.blocked))
@@ -186,8 +200,16 @@ export default {
             }
           } catch {
             const accepted: DevelopmentPluginPackage[] = [];
-            for (const artifact of artifacts) {
+            for (let index = 0; index < artifacts.length; index += 1) {
+              const artifact = artifacts[index];
               const id = artifact.manifest.id;
+              emitStartupProgress({
+                kind: "content-plugins",
+                phase: "scan",
+                current: index + 1,
+                total: artifacts.length,
+                name: artifact.manifest.name || id,
+              });
               try {
                 const result = await contentExecutor.execute<ContentPluginInspection>(
                   { operation: "inspect", id },
@@ -207,6 +229,16 @@ export default {
         for (const [id, result] of Object.entries(results))
           contentInspectionResults.set(id, result);
         return { results, errors } satisfies ContentPluginInspectionBatch;
+      },
+      progress => {
+        const name = initialEntries.get(progress.id)?.manifest?.name || progress.id;
+        emitStartupProgress({
+          kind: "content-plugins",
+          phase: "scan",
+          current: progress.current,
+          total: progress.total,
+          name,
+        });
       }
     );
     const snapshot = await measureStartup(

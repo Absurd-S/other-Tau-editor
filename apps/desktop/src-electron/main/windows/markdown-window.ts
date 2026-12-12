@@ -34,6 +34,7 @@ export function openMarkdownWindow(path?: string) {
   const bounds = initialBounds(PREFIX, { width: 1200, height: 800 }, windowsWithPrefix(PREFIX));
   const win = createWindow({
     route: `/markdown-window?${query}`,
+    role: "markdown",
     ...bounds,
     minWidth: 640,
     minHeight: 420,

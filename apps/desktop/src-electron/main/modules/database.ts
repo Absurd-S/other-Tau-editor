@@ -106,6 +106,10 @@ import mainContentIndexDBManager, {
 import { loadSqliteVecExtension } from "../utils/sqlite-vec-loader";
 import { executeReadOnlySql, type SqlQueryInput } from "./sql-query";
 import { assertDatabaseNotSyncing } from "@tau/db-schema/sync";
+import {
+  STARTUP_PROGRESS_CHANNEL,
+  type StartupProgressEvent,
+} from "../../../shared/startup-progress";
 import { ensureMainSchema } from "./main-schema";
 import { broadcastScheduleChange, isScheduleWrite } from "./schedule-changes";
 import { broadcastDatabaseChange } from "./database-notifications";
@@ -563,7 +567,23 @@ class DatabaseModule implements Module {
 
       const schemaStartAt = Date.now();
       step = "main-schema";
-      ensureMainSchema(database);
+      ensureMainSchema(database, {
+        onUpgradeStart: () => {
+          const payload: StartupProgressEvent = {
+            kind: "database",
+            databaseName: name,
+            phase: "upgrading",
+          };
+          for (const window of BrowserWindow.getAllWindows()) {
+            if (window.isDestroyed() || window.webContents.isDestroyed()) continue;
+            try {
+              window.webContents.send(STARTUP_PROGRESS_CHANNEL, payload);
+            } catch {
+              /* 窗口关闭中忽略 */
+            }
+          }
+        },
+      });
       log.info(
         `[database] openDatabase main schema done: db=${name}, elapsedMs=${Date.now() - schemaStartAt}`
       );
