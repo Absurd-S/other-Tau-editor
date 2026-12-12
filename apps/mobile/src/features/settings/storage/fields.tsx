@@ -15,10 +15,10 @@ export function ActionButton(props: {
       type="button"
       onClick={props.onClick}
       disabled={props.disabled}
-      className={`text-tau-body flex h-12 min-h-12 flex-1 shrink-0 items-center justify-center gap-2 rounded-[14px] font-semibold transition-transform active:scale-[0.98] disabled:opacity-50 ${
+      className={`text-tau-body flex h-12 min-h-12 w-full min-w-0 flex-1 shrink-0 items-center justify-center gap-2 rounded-[14px] px-4 font-semibold transition-transform active:scale-[0.98] disabled:opacity-50 ${
         props.emphasis
           ? "bg-accent text-ink-inverse shadow-lift"
-          : "bg-surface text-ink-1 shadow-card"
+          : "border-line-1 bg-surface text-ink-1 shadow-card border"
       }`}
     >
       {props.busy && <LoaderCircle size={17} className="animate-spin" aria-hidden="true" />}

@@ -119,6 +119,9 @@ export function AutomaticSyncSection(props: {
   const isManualOff = Boolean(registration?.enabled && schedule && !schedule.autoSyncEnabled);
   const isManualPending = Boolean(isManualOff && props.status?.runtime.pendingLocal);
   const lastSyncedText = formatLastSynced(props.status?.runtime.lastSyncedAt, locale);
+  const lastSyncedLine = lastSyncedText
+    ? syncTranslator.t("automatic.lastSynced", { time: lastSyncedText })
+    : "";
 
   const handleTogglePairing = async () => {
     if (pairingOpen) {
@@ -305,9 +308,7 @@ export function AutomaticSyncSection(props: {
       tone: "bg-ok-soft text-ok",
       icon: <CheckCircle2 size={30} strokeWidth={1.9} />,
       title: syncTranslator.t(`automatic.${phase}`),
-      desc: lastSyncedText
-        ? syncTranslator.t("automatic.lastSynced", { time: lastSyncedText })
-        : "",
+      desc: lastSyncedLine,
     };
   })();
 
@@ -334,10 +335,8 @@ export function AutomaticSyncSection(props: {
             {hero.title}
           </h2>
           {hero.desc && <p className="text-ink-2 text-tau-sm mt-1 leading-relaxed">{hero.desc}</p>}
-          {hero.desc && lastSyncedText && phase !== "error" && (
-            <p className="text-ink-3 text-tau-sm mt-0.5">
-              {syncTranslator.t("automatic.lastSynced", { time: lastSyncedText })}
-            </p>
+          {hero.desc && lastSyncedLine && hero.desc !== lastSyncedLine && phase !== "error" && (
+            <p className="text-ink-3 text-tau-sm mt-0.5">{lastSyncedLine}</p>
           )}
         </div>
 
@@ -550,12 +549,10 @@ export function AutomaticSyncSection(props: {
             )}
           </GroupCard>
 
-          <div className="flex items-center gap-1.5 px-1 pt-3 pb-1.5">
-            <span className="text-ink-3 text-tau-sm font-medium">
-              {syncTranslator.t("downloadMode.title")}
-            </span>
+          <GroupLabel className="flex items-center gap-1.5">
+            <span>{syncTranslator.t("downloadMode.title")}</span>
             <SyncHelpButton topic="downloadMode" onOpen={setHelpTopic} />
-          </div>
+          </GroupLabel>
           <GroupCard>
             <div role="radiogroup" aria-label={syncTranslator.t("downloadMode.title")}>
               <label className="flex w-full items-start gap-3 px-4 py-3 text-left has-[:disabled]:opacity-50 has-[:focus-visible]:shadow-[var(--tau-focus-ring)]">
@@ -633,12 +630,10 @@ export function AutomaticSyncSection(props: {
       {/* 手机端自动参与整理（仅在存在进行中整理计划时展示） */}
       {activeCollections.length > 0 && (
         <>
-          <div className="flex items-center gap-1.5 px-1 pt-3 pb-1.5">
-            <span className="text-ink-3 text-tau-sm font-medium">
-              {syncTranslator.t("automatic.collection.title")}
-            </span>
+          <GroupLabel className="flex items-center gap-1.5">
+            <span>{syncTranslator.t("automatic.collection.title")}</span>
             <SyncHelpButton topic="cloudGc" onOpen={setHelpTopic} />
-          </div>
+          </GroupLabel>
           <section className="setting-group space-y-2.5 px-[18px] py-3.5">
             <p className="text-ink-3 text-tau-sm">
               {syncTranslator.t("automatic.collection.mobile")}
@@ -677,12 +672,10 @@ export function AutomaticSyncSection(props: {
       {/* 已同步设备 */}
       {props.status?.runtime.peers?.devices.length ? (
         <>
-          <div className="flex items-center gap-1.5 px-1 pt-3 pb-1.5">
-            <span className="text-ink-3 text-tau-sm font-medium">
-              {syncTranslator.t("automatic.devices")}
-            </span>
+          <GroupLabel className="flex items-center gap-1.5">
+            <span>{syncTranslator.t("automatic.devices")}</span>
             <SyncHelpButton topic="removeDevice" onOpen={setHelpTopic} />
-          </div>
+          </GroupLabel>
           <GroupCard>
             {props.status.runtime.peers.devices.map(device => {
               const at = new Date(device.watermark?.updatedAt ?? NaN);
