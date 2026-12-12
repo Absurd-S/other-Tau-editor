@@ -18,12 +18,13 @@ import {
   type ReplicationProfile,
   type SqlValue,
 } from "@tau/db-schema/replication";
+import type { LocalRows } from "./local-rows";
 import { ReplicaRows } from "./rows";
 
 export interface ReplicaPublicationPolicy {
   /** 本机准备依赖；未声明时保守重放发布状态。 */
   readonly localInputs?: readonly string[];
-  assertBaselineReady?(): void;
+  assertBaselineReady?(snapshot?: LocalRows): void;
   scopes(
     event: ReplicaEvent,
     current: (ref: RowReference) => LogicalRow | undefined

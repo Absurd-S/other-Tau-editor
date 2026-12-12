@@ -31,6 +31,8 @@ type SqlRow = Readonly<Record<string, NativeScalar>>;
 type ScopeAddress = { table: ReplicationTable; key: readonly NativeScalar[] };
 type ScopeReference = ScopeAddress & { required: boolean; sql: boolean };
 export interface LocalRowsOptions extends ReplicaLocalScope {
+  /** 只在首次基线的只读业务快照内复用，不能跨越业务写入。 */
+  readonly bootstrap?: boolean;
   readonly adoptedDatabase?: Database.Database;
   readonly observed?: ReadonlySet<string>;
   readonly global?: (table: string, key: readonly NativeScalar[]) => boolean;
@@ -39,6 +41,8 @@ export interface LocalRowsOptions extends ReplicaLocalScope {
 /** 存储类型决定本机原材料边界，引用者不能暴露尚未发布的目标身份。 */
 export class LocalRows {
   readonly tables = new Set<string>();
+  readonly #snapshotReferences = new Map<string, ScopeReference[]>();
+  #cycle = 0;
   readonly #local = new Set<string>();
   readonly #localTables = new Set<string>();
   readonly #directTables = new Set<string>();
@@ -234,11 +238,28 @@ export class LocalRows {
     row: SqlRow,
     fields: readonly ReplicationField[]
   ) {
+    if (!fields.length) return [];
     const key = canonicalJson([
       table.name,
       table.primaryKey.map(column => sqlValue(row[column]!)),
       fields.map(field => field.id),
     ]);
+    if (this.options.bootstrap) {
+      const known = this.#snapshotReferences.get(key);
+      if (known) return known;
+      const addresses = this.parseReferences(table, row, fields, key);
+      if (this.#snapshotReferences.size < 65536 && addresses.length <= 64)
+        this.#snapshotReferences.set(key, addresses);
+      return addresses;
+    }
+    return this.parseReferences(table, row, fields, key);
+  }
+  private parseReferences(
+    table: ReplicationTable,
+    row: SqlRow,
+    fields: readonly ReplicationField[],
+    key: string
+  ) {
     const cached = this.#fieldReferences.get(key);
     if (
       cached &&
@@ -343,7 +364,7 @@ export class LocalRows {
       ) +
       [...local.keys()].reduce((size, key) => size + key.length * 2 + 256, 0);
     // 只缓存纯解析；身份及别名仍在每次调用时重新读取当前SQL。
-    if (cost <= 65536) {
+    if (!this.options.bootstrap && cost <= 65536) {
       const original = Object.fromEntries(
         Object.entries(row).map(([column, value]) => [
           column,
@@ -582,8 +603,25 @@ export class LocalRows {
       table.primaryKey.map(column => sqlValue(row[column]!))
     );
     if (this.#local.has(key)) return true;
-    if (this.#global.has(key) || visiting.has(key)) return false;
-    const path = new Set(visiting).add(key);
+    if (this.#global.has(key)) return false;
+    if (visiting.has(key)) {
+      this.#cycle++;
+      return false;
+    }
+    const cycle = this.#cycle;
+    const result = this.resolveLocal(table, row, key, new Set(visiting).add(key), global);
+    // 由递归环截断的否定结论依赖入口路径，不能成为其他拥有者的依据。
+    if (!result && this.options.bootstrap && cycle === this.#cycle && this.#global.size < 65536)
+      this.#global.add(key);
+    return result;
+  }
+  private resolveLocal(
+    table: ReplicationTable,
+    row: SqlRow,
+    key: string,
+    path: Set<string>,
+    global: boolean
+  ): boolean {
     const values = Object.fromEntries(
       Object.entries(row).map(([column, value]) => [column, sqlValue(value)])
     );
@@ -752,6 +790,7 @@ export function preserveLocalRows(
         throw new Error("REPLICA_LOCAL_SCOPE: 本机原材料须在首次基线前确认");
       const scope = new LocalRows(db, input.profile, input.codecs, undefined, {
         ...input.localScope,
+        bootstrap: true,
       });
       const originals = new RecoveryRowStore(db, input.source, scope.tables, "local");
       const preserved: Record<string, number> = {};

@@ -7,7 +7,6 @@ import {
   sqlValue,
   type LogicalRow,
   type ReplicaCodecs,
-  type ReplicaLocalScope,
   type ReplicationProfile,
   type ReplicationTable,
   type RowReference,
@@ -17,7 +16,7 @@ import { bootstrapPage } from "./capture";
 import { quoteIdentifier } from "./catalog";
 import { randomUUID } from "./crypto";
 import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
-import { LocalRows } from "./local-rows";
+import type { LocalRows } from "./local-rows";
 import { bindValue, localKey, persistBindings, type IdentityBinding } from "./physical";
 import { ReplicaIdentities } from "./reference-storage";
 import { encodeReplicaSqlFields, replicaSqlReader } from "./sql-fields";
@@ -31,7 +30,7 @@ export function seedBootstrapSource(
   profile: ReplicationProfile,
   checkpoint: string,
   codecs: ReplicaCodecs,
-  scope: ReplicaLocalScope | undefined,
+  local: LocalRows,
   append: (rows: readonly LogicalRow[]) => void
 ): void {
   const db = driver.db;
@@ -41,7 +40,6 @@ export function seedBootstrapSource(
   );
   try {
     const identities = new ReplicaIdentities(db),
-      local = new LocalRows(db, profile, codecs, undefined, scope),
       choose = db.prepare(`INSERT INTO temp.${selection} VALUES(?,?)`),
       selected = db.prepare(`SELECT 1 FROM temp.${selection} WHERE table_name=? AND local_key=?`),
       queries = new Map<string, Database.Statement>(),

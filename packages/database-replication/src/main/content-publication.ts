@@ -201,9 +201,10 @@ export function createContentPublicationPolicy(
     };
     return {
       localInputs: contentObservationTables,
-      assertBaselineReady() {
+      assertBaselineReady(snapshot) {
         const contents = profile?.tables.find(table => table.name === "contents");
-        const local = profile && new LocalRows(database, profile, codecs, undefined, localScope);
+        const local =
+          snapshot ?? (profile && new LocalRows(database, profile, codecs, undefined, localScope));
         for (const row of database
           .prepare("SELECT id FROM contents ORDER BY id")
           .iterate() as Iterable<{ id: number | bigint }>) {

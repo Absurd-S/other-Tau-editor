@@ -153,11 +153,12 @@ export class CodecRowAdmissions {
     this.checks.clear();
     this.dependents.clear();
   }
-  prepare(changes?: readonly ReplicaRowAddress[]): () => void {
+  prepare(changes?: readonly ReplicaRowAddress[], snapshot?: LocalRows): () => void {
     if (!this.validators.size) return () => undefined;
     // 校验只读同一事务快照；下一次 prepare 重新读取，不能沿用旧祖先。
     const memo = CodecAdmissionMemo.for(this.profile);
-    const local = new LocalRows(this.db, this.profile, this.codecs, undefined, this.localScope);
+    const local =
+      snapshot ?? new LocalRows(this.db, this.profile, this.codecs, undefined, this.localScope);
     const cache = new Map<string, { row: ReturnType<CodecRowAdmissions["read"]>; bytes: number }>();
     let cachedBytes = 0;
     const load = (address: ReplicaRowAddress) => {

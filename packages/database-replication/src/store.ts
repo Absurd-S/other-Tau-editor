@@ -725,7 +725,11 @@ export class ReplicaStore {
         throw new Error("资料库初始化尚未完成，请继续接收原检查点");
       driver.db.transaction(() => {
         initializeReferenceStorage();
-        store.#publicationPolicy?.assertBaselineReady?.();
+        const local = new LocalRows(driver.db, profile, codecs, undefined, {
+          ...options.localScope,
+          bootstrap: true,
+        });
+        store.#publicationPolicy?.assertBaselineReady?.(local);
         store.#chunkedBlobs.validate();
         const id = initialCheckpointId;
         const checkpoint: ReplicaCheckpoint = {
@@ -738,8 +742,8 @@ export class ReplicaStore {
         };
         store.#baselineIdentity = { profile: profile.hash, id };
         // 后续范围／准入读取须在同一事务内识别已分批写入的压缩行。
-        store.insertState(checkpoint, checkpoint.rows);
-        seedBootstrapSource(driver, profile, id, codecs, options.localScope, rows =>
+        store.insertState(checkpoint, checkpoint.rows, local);
+        seedBootstrapSource(driver, profile, id, codecs, local, rows =>
           store.rowStorage.seed(rows)
         );
       })();
@@ -927,9 +931,13 @@ export class ReplicaStore {
     if (!state) throw new Error("复制状态丢失");
     return state;
   }
-  private insertState(checkpoint: ReplicaCheckpoint, rows: readonly LogicalRow[]): void {
+  private insertState(
+    checkpoint: ReplicaCheckpoint,
+    rows: readonly LogicalRow[],
+    local?: LocalRows
+  ): void {
     validateImplicitReferences(this.driver.db, this.profile);
-    this.#admissions.prepare();
+    this.#admissions.prepare(undefined, local);
     this.#baselineIdentity ??= { profile: checkpoint.profile, id: checkpoint.id };
     this.rowStorage.seed(checkpoint.rows);
     if (rows !== checkpoint.rows) this.rowStorage.replace(rows);

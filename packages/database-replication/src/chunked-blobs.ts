@@ -266,9 +266,9 @@ export function combineChunkedPublicationPolicy(
       automatic.localInputs && provided.localInputs
         ? [...new Set([...automatic.localInputs, ...provided.localInputs])]
         : undefined,
-    assertBaselineReady() {
-      automatic.assertBaselineReady?.();
-      provided.assertBaselineReady?.();
+    assertBaselineReady(snapshot) {
+      automatic.assertBaselineReady?.(snapshot);
+      provided.assertBaselineReady?.(snapshot);
     },
     scopes: (event, current) =>
       [
