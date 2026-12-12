@@ -176,6 +176,11 @@ export const yjsUpdateReplicaCodec: ReplicaValueCodec = {
   },
 };
 
+function documentSql(doc: Y.Doc) {
+  readNodeDocument(doc);
+  return [sqlValue(Y.encodeStateAsUpdate(doc))];
+}
+
 /** 复制增量不能把另一个基线伪装成当前正文，即使可见 JSON 相同。 */
 export const nodeDocumentReplicaCodec: ReplicaValueCodec = {
   diagnosticKind: "yjs",
@@ -188,8 +193,7 @@ export const nodeDocumentReplicaCodec: ReplicaValueCodec = {
   toSql(value) {
     const doc = document(value);
     try {
-      readNodeDocument(doc);
-      return [sqlValue(Y.encodeStateAsUpdate(doc))];
+      return documentSql(doc);
     } finally {
       doc.destroy();
     }
@@ -213,23 +217,36 @@ export const nodeDocumentReplicaCodec: ReplicaValueCodec = {
   },
 };
 
+function documentEntityReferences(doc: Y.Doc) {
+  return collectNodeDocumentEntityReferences(doc).map(reference => ({
+    // 历史或库外别名允许不可用，源库已知别名的事件水位仍由捕获器保留。
+    required: false,
+    target: {
+      table: "entity_identities",
+      birth: "keyed",
+      key: canonicalJson([
+        ["entity_id", { kind: "values", values: [sqlValue(reference.entityId)] }],
+        ["entity_kind", { kind: "values", values: [sqlValue(reference.kind)] }],
+      ]),
+    },
+  }));
+}
+
+function documentReferences(doc: Y.Doc) {
+  return [
+    ...documentEntityReferences(doc),
+    ...collectNodeDocumentResources(doc).flatMap(reference =>
+      reference.startsWith(RESOURCE_REFERENCE_PREFIX) ? [resourceValueReference(reference)] : []
+    ),
+  ];
+}
+
 export const nodeDocumentReferenceReplicaCodec: ReplicaValueCodec = {
   ...nodeDocumentReplicaCodec,
   references(value) {
     const doc = document(value);
     try {
-      return collectNodeDocumentEntityReferences(doc).map(reference => ({
-        // 历史或库外别名允许不可用，源库已知别名的事件水位仍由捕获器保留。
-        required: false,
-        target: {
-          table: "entity_identities",
-          birth: "keyed",
-          key: canonicalJson([
-            ["entity_id", { kind: "values", values: [sqlValue(reference.entityId)] }],
-            ["entity_kind", { kind: "values", values: [sqlValue(reference.kind)] }],
-          ]),
-        },
-      }));
+      return documentEntityReferences(doc);
     } finally {
       doc.destroy();
     }
@@ -241,12 +258,15 @@ export const nodeDocumentResourceReplicaCodec: ReplicaValueCodec = {
   references(value) {
     const doc = document(value);
     try {
-      return [
-        ...(nodeDocumentReferenceReplicaCodec.references?.(value) ?? []),
-        ...collectNodeDocumentResources(doc).flatMap(reference =>
-          reference.startsWith(RESOURCE_REFERENCE_PREFIX) ? [resourceValueReference(reference)] : []
-        ),
-      ];
+      return documentReferences(doc);
+    } finally {
+      doc.destroy();
+    }
+  },
+  toSqlWithReferences(value) {
+    const doc = document(value);
+    try {
+      return { values: documentSql(doc), references: documentReferences(doc) };
     } finally {
       doc.destroy();
     }

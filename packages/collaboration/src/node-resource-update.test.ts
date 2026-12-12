@@ -82,11 +82,14 @@ it("资源改写保留原节点和基线、普通属性及删除节点，失败�
     expect(tree.properties("deleted").get("url")).toBe(
       values.get("~/.editor/resources/deleted.png")
     );
-    const refs = nodeDocumentResourceReplicaCodec.references?.({
-      kind: "values",
-      values: [sqlValue(Y.encodeStateAsUpdate(doc))],
-    });
+    const state = { kind: "values" as const, values: [sqlValue(Y.encodeStateAsUpdate(doc))] };
+    const refs = nodeDocumentResourceReplicaCodec.references?.(state);
     expect(refs?.filter(ref => ref.target.table === "resource_blobs")).toHaveLength(3);
+    // 安装与单独提取必须保留相同的删除节点资源，供后续撤销与回收核验。
+    expect(nodeDocumentResourceReplicaCodec.toSqlWithReferences?.(state)).toEqual({
+      values: nodeDocumentResourceReplicaCodec.toSql(state),
+      references: refs,
+    });
     await expect(validateNodeDocument(doc)).rejects.toThrow("共享资源");
     await validateNodeDocument(doc, undefined, undefined, { allowLocalResources: true });
     expect(

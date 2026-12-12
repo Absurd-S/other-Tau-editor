@@ -369,7 +369,15 @@ export function withCodecValueReferences(
   const codec = field.codec && codecs[field.codec];
   if (!codec || !codec.references || value.kind !== "values")
     throw new Error("存储类型缺少完整状态引用读取器");
-  const references = orderedValueReferences(codec.references(value));
+  return { ...value, references: checkedCodecReferences(field, codec.references(value)) };
+}
+
+export function checkedCodecReferences(
+  field: ReplicationField,
+  input: readonly ValueReference[]
+): ValueReference[] {
+  if (!field.codecReferences) throw new Error("存储类型缺少引用声明");
+  const references = orderedValueReferences(input);
   for (const reference of references) {
     readReference(reference.target);
     if (
@@ -381,5 +389,5 @@ export function withCodecValueReferences(
     )
       throw new Error("存储类型引用与声明不一致");
   }
-  return { ...value, references };
+  return references;
 }

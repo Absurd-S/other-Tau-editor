@@ -73,6 +73,11 @@ export interface ReplicaValueCodec {
     }
   ): FieldValue;
   toSql(value: FieldValue): readonly SqlValue[];
+  /** 从同一完整状态一次解码出 SQL 列与引用，结果须与分开读取一致。 */
+  toSqlWithReferences?(value: FieldValue): {
+    readonly values: readonly SqlValue[];
+    readonly references: readonly ValueReference[];
+  };
   merge(left: FieldValue, right: FieldValue): FieldValue;
   normalizeSql?(values: readonly SqlValue[], row?: ReplicaSqlRow): readonly SqlValue[];
   /** 在引用编码前转换存储表示，复用共同引用处理。 */

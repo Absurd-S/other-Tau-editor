@@ -18,6 +18,7 @@ import {
   decodeCodecSqlReferences,
   encodeJsonReferences,
   normalizeJsonSql,
+  checkedCodecReferences,
   withCodecValueReferences,
 } from "@tau/db-schema/replication";
 import type {
@@ -390,13 +391,18 @@ export class PhysicalRows {
         if (!value) throw new Error("复制列值数量不匹配");
         return value;
       }
+      const codec = field.codec ? this.codecs[field.codec] : undefined;
+      if (field.codec && !codec) throw new Error("复制合并类型未装配");
+      const decoded = field.codecReferences ? codec?.toSqlWithReferences?.(value) : undefined;
       if (field.codecReferences) {
-        const checked = withCodecValueReferences(field, value, this.codecs);
-        if (canonicalJson(valueReferences(checked)) !== canonicalJson(valueReferences(value)))
+        const checked = decoded
+          ? checkedCodecReferences(field, decoded.references)
+          : valueReferences(withCodecValueReferences(field, value, this.codecs));
+        if (canonicalJson(checked) !== canonicalJson(valueReferences(value)))
           throw new Error("存储类型载荷与引用清单不一致");
         if (
           !row.deleted &&
-          valueReferences(checked).some(
+          checked.some(
             reference =>
               reference.required &&
               (!this.knownRow(reference.target) || this.knownRow(reference.target)?.deleted)
@@ -404,8 +410,6 @@ export class PhysicalRows {
         )
           throw new Error("存储类型引用目标不可用");
       }
-      const codec = field.codec ? this.codecs[field.codec] : undefined;
-      if (field.codec && !codec) throw new Error("复制合并类型未装配");
       const resolveJsonReference = (ref: RowReference, required: boolean): SqlValue => {
         const target = this.knownRow(ref);
         if ((!target || (!row.deleted && target.deleted)) && required)
@@ -414,7 +418,7 @@ export class PhysicalRows {
         if (!column) throw new Error("JSON 引用目标主键缺失");
         return this.column(ref, column, visiting);
       };
-      let sql = codec ? codec.toSql(value) : value.values;
+      let sql = decoded?.values ?? (codec ? codec.toSql(value) : value.values);
       if (codec?.sqlReferences)
         sql = decodeCodecSqlReferences(field, codec, sql, resolveJsonReference);
       if (field.jsonReferences)
