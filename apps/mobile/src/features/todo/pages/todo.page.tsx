@@ -4,6 +4,8 @@ import {
   createPageSchema,
   definePage,
   paramBoolean,
+  paramNumber,
+  paramOptional,
   useNavigator,
   usePage,
   usePageInstanceContext,
@@ -11,6 +13,7 @@ import {
 
 const todoSchema = createPageSchema({
   openCreate: paramBoolean(false),
+  requestId: paramOptional(paramNumber()),
 });
 type TodoParams = typeof todoSchema.type;
 
@@ -24,6 +27,7 @@ function TodoScreen() {
     <TodoPage
       isVisible={ctx.phase === "active"}
       autoOpenCreate={params.openCreate}
+      createRequestId={params.requestId}
       onBack={() => navigator.goBack("ui")}
       onOpenDetail={(todoId, groupId) => navigator.push("todoDetail", { todoId, groupId })}
       onError={(error, fallback) => {

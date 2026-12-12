@@ -191,6 +191,7 @@ type MobileEditorBottomToolbarProps = {
   showDoneButton?: boolean;
   /** 挂载后（编辑器就绪时）直接打开语音面板并开始录音，用于「说一段」入口 */
   autoStartVoice?: boolean;
+  autoStartVoiceRequestId?: number;
   /** 光标在正文勾选项内时显示「提醒」按钮，点击打开该勾选项的多条提醒面板 */
   docTaskReminderAccess?: DocumentReminderAccess;
   onOpenDocTaskReminder?: (element: CheckListItemElement) => void;
@@ -631,6 +632,7 @@ export function MobileEditorBottomToolbar(props: MobileEditorBottomToolbarProps)
     visibleButtons,
     showDoneButton,
     autoStartVoice = false,
+    autoStartVoiceRequestId = 0,
     docTaskReminderAccess,
     onOpenDocTaskReminder,
   } = props;
@@ -724,16 +726,22 @@ export function MobileEditorBottomToolbar(props: MobileEditorBottomToolbarProps)
     controller.closePanel({ showKeyboard: true, restoreSelection: true });
   };
 
-  const autoStartedRef = useRef(false);
+  const autoStartedRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!autoStartVoice || autoStartedRef.current || readonly) return;
+    if (autoStartedRef.current === autoStartVoiceRequestId || readonly) return;
     const editor = controller.getEditor();
     if (!editor) return;
-    autoStartedRef.current = true;
+    if (!autoStartVoice) {
+      if (autoStartedRef.current === null) return;
+      returnToKeyboard();
+      autoStartedRef.current = autoStartVoiceRequestId;
+      return;
+    }
+    autoStartedRef.current = autoStartVoiceRequestId;
     // 光标放到文末再打开面板，说的话接在已有内容之后
     Transforms.select(editor, SlateEditor.end(editor, []));
     controller.openPanel("voice", resolvePanelHeight(keyboardViewport));
-    voice.begin();
+    if (!voice.active) voice.begin();
   });
 
   const exitVoiceEditing = () => {

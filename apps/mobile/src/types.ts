@@ -904,6 +904,47 @@ export interface CommittedShareAttachment {
   isLocal: boolean;
 }
 
+export type QuickActionKind = "voice" | "capture" | "todo" | "flashcard" | "agenda";
+
+export interface QuickActionPayload {
+  action: QuickActionKind;
+  targetId?: string | null;
+}
+
+export interface WidgetAgendaItem {
+  id: string;
+  kind: "calendar" | "todo";
+  time: string;
+  title: string;
+  done: boolean;
+}
+
+export interface WidgetSnapshot {
+  version: number;
+  date: string;
+  updatedAt: number;
+  themeMode: "light" | "dark";
+  summaryMeta: string;
+  flashcards: {
+    dueCount: number;
+    reviewedToday: number;
+    dailyGoal: number;
+    topDeckId?: number | null;
+    topDeckName: string;
+  };
+  todos: {
+    todayRemaining: number;
+    overdueCount: number;
+    totalCompleted: number;
+    totalCount: number;
+  };
+  agenda: WidgetAgendaItem[];
+  diary: {
+    writtenToday: boolean;
+    streak: number;
+  };
+}
+
 export interface LargeFileCandidate {
   name: string;
   direction: "upload" | "download";

@@ -374,6 +374,16 @@ iOS Share Extension 源码位于 `src-tauri/ios-share-extension/`，使用 App G
 
 满血版 AI 转交保留全部选中的合法图片；消息被本地会话接纳后才清理内存交接槽，未配置模型或首次发送失败时保留并可重试。
 
+## 桌面小组件与系统快捷入口
+
+系统入口统一使用 `tau://action/*`：`voice` / `capture` 打开极速收集，`todo/new` 打开新建待办，`flashcard` 按当前到期牌组进入复习（无到期卡回闪卡主页），`agenda` 回首页；`agenda?target=cal:N|todo:N` 打开对应详情。`QuickActionHost` 位于资料库 ready 后的稳定宿主，保留尚未导航的动作直到可处理；复用页面通过请求序号重新触发动作，闪卡入口重新读取当前排期。
+
+`WidgetSnapshotSyncHost` 复用首页查询，只在必要域均成功、周期任务依赖就绪且数据属于当前日期和资料库时生成快照。跨日及回前台刷新过期查询，切后台尝试冲刷当前完整快照。发布队列合并等待中的更新，成功回执后才去重；Rust 校验资料库名称与代次，在后台线程串行原子写入小于 4 KiB 的 `widget-snapshot.json`，小组件不打开 SQLite。
+
+Android 的三个 Provider、静态快捷菜单与两个快捷磁贴随 APK 打包；`src-tauri/gen` 中的相关源文件和资源显式进入 Git，JNI 方法由 `proguard-jni.pro` 保留。快照写入 `filesDir` 后刷新 RemoteViews。日期/时区变化、启动广播与跨日闹钟重绘过期状态；闹钟不申请精确调度权限，省电限制可能延迟刷新，周期更新和读取时的日期校验作为补充。锁屏磁贴先解锁再启动动作。
+
+iOS 长按菜单与 URL scheme 随主应用启用。`native-widget/ios` 的静态 Swift 桥接由 Cargo 构建链接，App Group 快照成功写入后请求 WidgetKit 重载 Timeline；系统控制实际刷新时机。尚未配置 App Group 时只写主应用缓存。WidgetKit 扩展源码位于 `ios-widgets-extension/`，Target 和签名由独立接入步骤配置，功能构建不修改既有签名文件。iOS 16 小号极速收集使用整卡语音入口，iOS 17 起提供语音、文字和待办三个入口。Timeline 安排次日过期状态，主应用与扩展都不依赖 AI 模块。接入与验证见 [小组件开发与验证](/docs/guides/dev-mobile-widgets.md)。
+
 ## 应用内更新（Android）
 
 「我的 → 关于与更新」（设置模块 `about`，`features/settings/about/`）在 Android 上检查、下载并安装新版本；iOS 只展示应用信息，更新走 App Store / TestFlight。更新说明不在关于页展开，经「更新内容」行进入独立页 `releaseNotes`（`pages/releaseNotes.page.tsx`），有新版本时列出跨越的各版本，已是最新时只列本版。

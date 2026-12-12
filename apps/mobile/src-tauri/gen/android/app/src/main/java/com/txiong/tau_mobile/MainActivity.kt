@@ -71,6 +71,7 @@ class MainActivity : TauriActivity() {
   companion object {
     private val shareExecutor = Executors.newSingleThreadExecutor()
     private val claimedShareDirs = ConcurrentHashMap.newKeySet<String>()
+    private val pendingQuickActions = ArrayDeque<String>()
     private var shareReceiver = WeakReference<MainActivity>(null)
   }
 
@@ -138,6 +139,9 @@ class MainActivity : TauriActivity() {
       return
     }
     val uri = intent.data ?: return
+    if (uri.scheme.equals("tau", ignoreCase = true)) {
+      return
+    }
     try {
       val dir = File(cacheDir, "incoming").apply { mkdirs() }
       dir.listFiles()?.forEach { it.delete() }
@@ -346,12 +350,47 @@ class MainActivity : TauriActivity() {
     return File(manifest, "manifest.json").absolutePath
   }
 
+  private fun receiveQuickAction(intent: Intent?) {
+    if (intent?.action != Intent.ACTION_VIEW) return
+    val uri = intent.data ?: return
+    if (!uri.scheme.equals("tau", ignoreCase = true) || !uri.host.equals("action", ignoreCase = true)) {
+      return
+    }
+    val raw = uri.toString()
+    synchronized(pendingQuickActions) {
+      if (pendingQuickActions.lastOrNull() != raw) {
+        while (pendingQuickActions.size >= 8) pendingQuickActions.removeFirst()
+        pendingQuickActions.addLast(raw)
+      }
+    }
+    intent.data = null
+    notifyQuickAction()
+  }
+
+  private fun notifyQuickAction() {
+    val webView = resolveWebView() ?: return
+    webView.post {
+      webView.evaluateJavascript("window.dispatchEvent(new Event('tau:quick-action'))", null)
+    }
+  }
+
+  fun takeQuickAction(): String? {
+    return synchronized(pendingQuickActions) {
+      if (pendingQuickActions.isEmpty()) null else pendingQuickActions.removeFirst()
+    }
+  }
+
+  fun refreshWidgets() {
+    TauWidgetUpdater.refreshAll(applicationContext)
+  }
+
   // 由 Rust 经 JNI 调用；返回值含义见 AppUpdateInstaller
   fun installAppUpdate(path: String): Int = AppUpdateInstaller.install(this, path)
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
+    receiveQuickAction(intent)
     receiveIncomingFile(intent)
     receiveIncomingShare(intent)
   }
@@ -381,6 +420,7 @@ class MainActivity : TauriActivity() {
     }
     rootView.post { ViewCompat.requestApplyInsets(rootView) }
     // 配置变更重建时 intent 不变，只在首次创建时接收，避免同一文件重复弹出导入页
+    receiveQuickAction(intent)
     if (savedInstanceState == null) {
       receiveIncomingFile(intent)
       receiveIncomingShare(intent)

@@ -14,6 +14,13 @@ fn main() {
     if ai_enabled {
         println!("cargo:rustc-cfg=tau_mobile_ai");
     }
+    if target_os == "ios" {
+        println!("cargo:rerun-if-changed=native-widget/ios");
+        swift_rs::SwiftLinker::new("10.15")
+            .with_ios("13.0")
+            .with_package("TauWidgetBridge", "native-widget/ios")
+            .link();
+    }
     // cargo test 的产物不带清单时，Windows 会把 comctl32 解析到 5.82 旧版，
     // tao 静态导入的 TaskDialogIndirect（仅 v6 提供）导致测试进程以 0xC0000139 启动失败；
     // 为测试目标嵌入 v6 依赖声明，应用产物的清单仍由 tauri-build 负责

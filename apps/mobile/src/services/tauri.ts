@@ -38,6 +38,8 @@ import type {
   CommittedShareAttachment,
   IncomingMarkdownFile,
   IncomingShareTakeResult,
+  QuickActionPayload,
+  WidgetSnapshot,
   ArticleListResponse,
   Project,
   ProjectItem,
@@ -1338,6 +1340,23 @@ export function acknowledgeIncomingShare(batchId: string, claimId: string) {
 /** 消费者卸载时退回领取；内容和已提交附件缓存仍可重投。 */
 export function releaseIncomingShare(claimId: string) {
   return trackedInvoke<void>("incoming_share_release", { claimId });
+}
+
+/* ── 桌面小组件与系统快捷入口 ── */
+
+/** 取出一条待处理的系统快捷入口动作（小组件 / 锁屏微件 / 长按图标 / 快捷磁贴） */
+export function takeQuickAction() {
+  return trackedInvoke<QuickActionPayload | null>("quick_action_take");
+}
+
+/** 将最新只读小组件快照同步到共享目录并刷新系统小组件 */
+export function updateWidgetSnapshot(snapshot: WidgetSnapshot, context: ContentWriteContext) {
+  assertContentWriteContext(context);
+  return trackedInvoke<void>("widget_snapshot_update", {
+    snapshot,
+    database: context.database,
+    generation: context.generation,
+  });
 }
 
 /* ── 首页汇总统计 ── */

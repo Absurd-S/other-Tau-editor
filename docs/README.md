@@ -36,6 +36,7 @@ Notebook 阅读、跨资料检索、摘录与测验导入闪卡的契约见[桌�
 | ---------- | -------------------------------------------------------------- |
 | 开发接入   | [桌面页面与 UI](./guides/dev-desktop-ui.md)                    |
 | 开发接入   | [移动页面与浮层](./guides/dev-mobile-pages.md)                 |
+| 开发接入   | [移动端小组件与快捷入口](./guides/dev-mobile-widgets.md)       |
 | 开发接入   | [代码风格判据](./guides/dev-code-style.md)                     |
 | 开发接入   | [数据库变更](./guides/db-change-manual.md)                     |
 | 开发接入   | [Schema 生成与建库](./guides/db-schema-workflow.md)            |

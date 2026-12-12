@@ -30,6 +30,7 @@ dependencies = [
  "sha1",
  "sha2",
  "sqlite-vec",
+ "swift-rs",
  "symphonia",
  "tauri",
  "tauri-build",

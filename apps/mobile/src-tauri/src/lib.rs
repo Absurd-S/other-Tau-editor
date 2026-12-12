@@ -40,6 +40,7 @@ mod resource_upload;
 mod setting;
 mod sync;
 mod tts_settings;
+mod widget_bridge;
 
 use rusqlite::ffi::sqlite3_auto_extension;
 use sqlite_vec::sqlite3_vec_init;
@@ -425,6 +426,8 @@ pub fn run() {
             incoming_share::incoming_share_read_image_data_url,
             incoming_share::incoming_share_acknowledge,
             incoming_share::incoming_share_release,
+            widget_bridge::quick_action_take,
+            widget_bridge::widget_snapshot_update,
             request_background
         ])
         .setup(|app| {
@@ -432,11 +435,13 @@ pub fn run() {
             {
                 use tauri::Manager;
                 app.manage(incoming_share::StagedShareBatches::default());
+                app.manage(widget_bridge::PendingQuickActions::default());
             }
             #[cfg(target_os = "ios")]
             {
                 use tauri::Manager;
                 app.manage(incoming_share::PendingIncomingShare::default());
+                widget_bridge::install_ios_shortcut_handler(app.handle());
                 if let Some(main_webview) = app.get_webview_window("main") {
                     let _ = main_webview
                         .with_webview(|webview| ios_input_accessory::hide(webview.inner()));
@@ -456,8 +461,20 @@ pub fn run() {
                 use tauri::Emitter;
                 let _ = _app.emit("app-foreground", ());
             }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if matches!(
+                _event,
+                tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::Suspended,
+                    ..
+                }
+            ) {
+                use tauri::Emitter;
+                let _ = _app.emit("app-background", ());
+            }
             #[cfg(target_os = "ios")]
             if let tauri::RunEvent::Opened { urls } = _event {
+                widget_bridge::receive_ios_opened(_app, &urls);
                 incoming_share::receive_ios_opened(_app, &urls);
             }
         });

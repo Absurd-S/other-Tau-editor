@@ -8,6 +8,7 @@ import {
   createPageSchema,
   definePage,
   paramBoolean,
+  paramNumber,
   paramOptional,
   useBackHandler,
   useNavigator,
@@ -17,6 +18,7 @@ import {
 const quickCaptureSchema = createPageSchema({
   // 从「说一段」进入：打开即是语音面板
   voice: paramOptional(paramBoolean()),
+  requestId: paramOptional(paramNumber()),
 });
 
 function QuickCaptureScreen() {
@@ -44,6 +46,7 @@ function QuickCaptureScreen() {
       editorRef={controller.editorRef}
       readonly={controller.readonly}
       startWithVoice={params.voice === true}
+      voiceRequestId={params.requestId}
       onContentChange={controller.onContentChange}
       onClear={controller.onClear}
       onRequestClose={() => {

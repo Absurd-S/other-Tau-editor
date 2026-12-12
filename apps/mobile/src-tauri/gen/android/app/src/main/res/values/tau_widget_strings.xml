@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tau_shortcut_voice_short">语音速记</string>
+    <string name="tau_shortcut_voice_long">打开即开麦，说完自动保存卡片</string>
+    <string name="tau_shortcut_todo_short">新建待办</string>
+    <string name="tau_shortcut_todo_long">快速添加一条待办事项</string>
+    <string name="tau_shortcut_flashcard_short">复习闪卡</string>
+    <string name="tau_shortcut_flashcard_long">直达待复习闪卡队列</string>
+    <string name="tau_shortcut_agenda_short">今日议程</string>
+    <string name="tau_shortcut_agenda_long">查看今日日程、待办与进展</string>
+
+    <string name="tau_widget_today_label">Tau · 今日速览</string>
+    <string name="tau_widget_today_desc">展示今日议程与待复习闪卡数，配一键语音速记与新待办</string>
+    <string name="tau_widget_capture_label">Tau · 极速收集</string>
+    <string name="tau_widget_capture_desc">主屏一键语音速记、写卡片与新建待办</string>
+    <string name="tau_widget_flashcard_label">Tau · 闪卡复习</string>
+    <string name="tau_widget_flashcard_desc">实时展示待复习闪卡数与今日进度环，轻点直达复习</string>
+
+    <string name="tau_tile_voice_label">Tau 语音速记</string>
+    <string name="tau_tile_todo_label">Tau 新待办</string>
+</resources>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tau_widget_surface">#F5FFFDF9</color>
+    <color name="tau_widget_ring">#1443392C</color>
+    <color name="tau_widget_ink_1">#FF43392C</color>
+    <color name="tau_widget_ink_2">#FF6A5C49</color>
+    <color name="tau_widget_ink_3">#FF9C8E7A</color>
+    <color name="tau_widget_ink_inverse">#FFFFF8EF</color>
+    <color name="tau_widget_accent">#FFA9542D</color>
+    <color name="tau_widget_hover">#0F43392C</color>
+    <color name="tau_widget_line_2">#1743392C</color>
+    <color name="tau_widget_track">#FFE4DBC9</color>
+    <color name="tau_widget_ok">#FF557053</color>
+    <color name="tau_widget_ok_soft">#FFE5EDE2</color>
+    <color name="tau_widget_tag2">#FF50718D</color>
+    <color name="tau_widget_tag4">#FF9A823F</color>
+    <color name="tau_widget_tag4_soft">#FFF6EFD6</color>
+</resources>

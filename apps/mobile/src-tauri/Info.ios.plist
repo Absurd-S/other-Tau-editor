@@ -13,6 +13,50 @@
 	</array>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>使用系统语音识别将你说的话实时转换为文字并填入输入框。</string>
+	<!-- 主屏长按 Tau 图标快捷入口（免额外证书，随主 App 直接生效） -->
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.txiong.tau-mobile.action.voice</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>语音速记</string>
+			<key>UIApplicationShortcutItemSubtitle</key>
+			<string>打开即开麦，说完自动落卡片</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>mic.fill</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.txiong.tau-mobile.action.todo</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>新建待办</string>
+			<key>UIApplicationShortcutItemSubtitle</key>
+			<string>快速记录一条待办事项</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>checkmark.square</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.txiong.tau-mobile.action.flashcard</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>复习闪卡</string>
+			<key>UIApplicationShortcutItemSubtitle</key>
+			<string>直达待复习闪卡队列</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>rectangle.on.rectangle.angled</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.txiong.tau-mobile.action.agenda</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>今日议程</string>
+			<key>UIApplicationShortcutItemSubtitle</key>
+			<string>查看今日日程与进展</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>calendar</string>
+		</dict>
+	</array>
 	<!-- 声明 tau:// URL Scheme，接收 iOS Share Extension 与外部快捷指令分享 -->
 	<key>CFBundleURLTypes</key>
 	<array>

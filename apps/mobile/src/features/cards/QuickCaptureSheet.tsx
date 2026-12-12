@@ -30,6 +30,7 @@ type QuickCaptureSheetProps = {
   onClear?: () => Promise<boolean>;
   /** 打开即进入语音面板并开始录音 */
   startWithVoice?: boolean;
+  voiceRequestId?: number;
 };
 
 export function QuickCaptureSheet(props: QuickCaptureSheetProps) {
@@ -205,6 +206,7 @@ export function QuickCaptureSheet(props: QuickCaptureSheetProps) {
         <MobileEditorBottomToolbar
           controller={toolbarController}
           autoStartVoice={props.startWithVoice && Boolean(contentKit)}
+          autoStartVoiceRequestId={props.voiceRequestId}
         />
       </>
     </SnapSheet>
