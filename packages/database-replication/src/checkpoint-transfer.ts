@@ -9,6 +9,7 @@ import {
 } from "@tau/db-schema/replication";
 import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 import { createHash } from "./crypto";
+import { decodeStoredPayload, encodeStoredPayload } from "./stored-payload";
 import { deflateReplicaFields, replicaFieldChunkBytes, replicaFieldRoots } from "./large-field";
 import {
   publishReplicaCheckpointRow,
@@ -107,7 +108,7 @@ const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MAX_PART_BYTES = 16 * 1024 * 1024;
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const encode = (value: unknown) => encodeUtf8(canonicalJson(value));
-type Part = { hash: string; rows: number; bytes: number };
+type Part = { hash: string; rows: number; bytes: number; rawBytes: number };
 
 export interface ReplicaCheckpointPublicationReceipt {
   readonly version: 1;
@@ -237,7 +238,7 @@ export async function readReplicaCheckpointPartNames(
 function readManifest(bytes: Uint8Array) {
   if (bytes.length > MAX_MANIFEST_BYTES) throw new Error("检查点清单超出接纳预算");
   const value = readObject(JSON.parse(decodeUtf8(bytes)));
-  if (value.format !== "checkpoint-pages-v1") throw new Error("检查点格式不兼容，请升级软件");
+  if (value.format !== "checkpoint-pages-zlib-v1") throw new Error("检查点格式不兼容，请升级软件");
   if (
     typeof value.rowCount !== "number" ||
     !Number.isSafeInteger(value.rowCount) ||
@@ -257,10 +258,13 @@ function readManifest(bytes: Uint8Array) {
       typeof part.bytes !== "number" ||
       !Number.isSafeInteger(part.bytes) ||
       part.bytes < 1 ||
-      part.bytes > MAX_PART_BYTES
+      typeof part.rawBytes !== "number" ||
+      !Number.isSafeInteger(part.rawBytes) ||
+      part.bytes > part.rawBytes ||
+      part.rawBytes > MAX_PART_BYTES
     )
       throw new Error("检查点分页描述无效");
-    return { hash: part.hash, rows: part.rows, bytes: part.bytes };
+    return { hash: part.hash, rows: part.rows, bytes: part.bytes, rawBytes: part.rawBytes };
   });
   if (
     new Set(parts.map(part => part.hash)).size !== parts.length ||
@@ -327,9 +331,11 @@ export async function publishReplicaCheckpoint(
   report();
   const flush = async () => {
     if (!partRows) return;
-    const bytes = Buffer.concat([Buffer.from("["), ...fragments, Buffer.from("]")], length),
+    const raw = Buffer.concat([Buffer.from("["), ...fragments, Buffer.from("]")], length),
+      compressed = encodeStoredPayload(raw, length),
+      bytes = compressed.length < length ? compressed : raw,
       digest = hash(bytes);
-    const part = { hash: digest, rows: partRows, bytes: bytes.length };
+    const part = { hash: digest, rows: partRows, bytes: bytes.length, rawBytes: length };
     if (
       existing &&
       (!existing.parts[parts.length] ||
@@ -381,7 +387,7 @@ export async function publishReplicaCheckpoint(
   if (count !== source.rowCount) throw new Error("检查点发布分页不完整");
   await flush();
   const manifest = encode({
-    format: "checkpoint-pages-v1",
+    format: "checkpoint-pages-zlib-v1",
     ...(fieldRoots.size ? { fieldRoots: [...fieldRoots].sort() } : {}),
     header: source.header,
     rowCount: source.rowCount,
@@ -435,7 +441,13 @@ export async function readReplicaCheckpoint(
         const bytes = await provider.get(`${prefix}checkpoint-parts/${part.hash}.bin`);
         if (!bytes || bytes.length !== part.bytes || hash(bytes) !== part.hash)
           throw new Error("检查点分页校验失败，已接纳数据保持可恢复");
-        const input: unknown = JSON.parse(decodeUtf8(bytes));
+        const raw =
+          part.bytes === part.rawBytes
+            ? { bytes, logicalByteLength: bytes.length }
+            : decodeStoredPayload(bytes, () => undefined, part.rawBytes);
+        if (!raw || raw.bytes.length !== part.rawBytes || raw.logicalByteLength !== part.rawBytes)
+          throw new Error("检查点分页展开长度不符，已接纳数据保持可恢复");
+        const input: unknown = JSON.parse(decodeUtf8(raw.bytes));
         if (!Array.isArray(input) || input.length !== part.rows)
           throw new Error("检查点分页行数不匹配");
         report(part);
