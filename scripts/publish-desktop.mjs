@@ -3,11 +3,8 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertReleaseNote, injectReleaseNotes, releaseNotesUpTo } from "./release-notes.mjs";
-import {
-  DESKTOP_PREFIX,
-  assertReleaseArtifacts,
-  obsoleteReleaseKeys,
-} from "./release-artifacts.mjs";
+import { DESKTOP_PREFIX, assertReleaseArtifacts } from "./release-artifacts.mjs";
+import { cleanReleaseHistory } from "./release-retention.mjs";
 import { runPnpm } from "./run-pnpm.mjs";
 import { publishReleaseSymbols } from "./desktop-publish-symbols.mjs";
 import {
@@ -380,18 +377,7 @@ async function main() {
 
   createVersionTag(version);
 
-  try {
-    const keys = await client.listKeys(`${DESKTOP_PREFIX}/Tau-v`);
-    const obsolete = obsoleteReleaseKeys(version, published, keys);
-    if (obsolete.length) {
-      await client.deleteKeys(obsolete);
-      console.log(`▶ 已清理 ${obsolete.length} 个历史产物：\n  ${obsolete.join("\n  ")}`);
-    } else {
-      console.log("▶ 无需清理历史产物");
-    }
-  } catch (error) {
-    console.warn(`⚠ 发布已成功，历史产物清理未完成：${error?.message ?? error}`);
-  }
+  await cleanReleaseHistory(client, DESKTOP_PREFIX, version, published);
 
   console.log(`✔ 发布完成`);
   console.log(`  版本: ${version}`);

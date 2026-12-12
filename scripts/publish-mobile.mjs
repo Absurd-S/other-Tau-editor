@@ -16,6 +16,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import AdmZip from "adm-zip";
 import { assertReleaseNote, compareVersions, releaseNotesUpTo } from "./release-notes.mjs";
+import { cleanReleaseHistory } from "./release-retention.mjs";
 import { prependEnvPath, runPnpm } from "./run-pnpm.mjs";
 import { R2_ENV_KEYS, R2_PUBLIC_BASE_URL, createR2Client, requiredEnv } from "./r2-client.mjs";
 import {
@@ -55,6 +56,7 @@ function printHelp() {
 发布前核对安装包的应用 ID、版本与签名证书，证书与线上版本不同即拒绝（已安装用户无法覆盖升级）；
 并用 dexdump 确认 proguard-jni.pro 登记的 JNI 方法都还在，缺失即拒绝（被 R8 删掉会启动闪退）。
 上传全部成功后自动创建 mobile-vX.Y.Z 版本 tag（已存在则跳过，不自动推送）。iOS 不经此脚本分发。
+发布成功后自动清理 R2 上同架构的旧 APK，保留当前版和最近一个旧版。
 
 选项:
   --version x.y.z  指定发布版本并回写四处版本号
@@ -279,6 +281,7 @@ async function main() {
   await client.putText(manifestKey, JSON.stringify(manifest), "no-cache");
 
   createVersionTag(version);
+  await cleanReleaseHistory(client, ANDROID_PREFIX, version, new Set([manifest.file]));
   console.log(`✔ 发布完成`);
   console.log(`  下载地址: ${R2_PUBLIC_BASE_URL}/${ANDROID_PREFIX}/${fileName}`);
   console.log(`  版本信息: ${R2_PUBLIC_BASE_URL}/${manifestKey}`);

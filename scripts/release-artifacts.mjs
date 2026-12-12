@@ -1,7 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, join } from "node:path";
-import { compareVersions } from "./release-notes.mjs";
 
 const { parse } = createRequire(new URL("../apps/desktop/package.json", import.meta.url))("yaml");
 export const DESKTOP_PREFIX = "desktop";
@@ -46,32 +45,4 @@ export function assertReleaseArtifacts(releaseDir, version, artifacts, latestFil
     }
   }
   return published;
-}
-
-/** 只清理本次更新清单发布的同款文件，避免误删另一平台仍在使用的安装包。 */
-export function obsoleteReleaseKeys(version, published, keys) {
-  const prefix = `${DESKTOP_PREFIX}/Tau-v`;
-  const history = [];
-  const previous = new Map();
-  for (const key of keys) {
-    if (!key.startsWith(prefix)) continue;
-    const match = /^(\d+\.\d+\.\d+)-([\w.-]+)$/.exec(key.slice(prefix.length));
-    if (!match) continue;
-    const [, older, suffix] = match;
-    if (!published.has(`Tau-v${version}-${suffix}`) || compareVersions(older, version) >= 0)
-      continue;
-
-    // 孤立的 blockmap 不能占用上一版安装包的保留名额。
-    const installer = suffix.replace(/\.blockmap$/, "");
-    history.push({ key, older, installer });
-    if (suffix !== installer) continue;
-    const last = previous.get(installer);
-    if (!last || compareVersions(older, last) > 0) previous.set(installer, older);
-  }
-  return history
-    .filter(({ older, installer }) => {
-      const last = previous.get(installer);
-      return last && compareVersions(older, last) < 0;
-    })
-    .map(({ key }) => key);
 }

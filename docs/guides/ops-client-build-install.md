@@ -123,7 +123,8 @@ curl -L --retry 3 -o ggml-base.bin \
    - 把 APK 和 latest.json 写到 `apps/mobile/release/`；
    - 与线上 latest.json 对账；
    - 先上传 APK，再上传 latest.json；
-   - 打 `mobile-v<版本>` 标签（不推送）。
+   - 打 `mobile-v<版本>` 标签（不推送）；
+   - 自动清理 R2 的 `mobile/android/` 下同架构的旧 APK，保留本次发布版本和实际存在的最近一个旧版。凭据需有列举和删除对象的权限。清理失败会告警，已发布的版本仍有效，下次发布时会再次清理。
 5. 构建或上传失败时版本号不回滚，修复后加 `--skip-build` 重试。线上已是同版本时需要 `--force`；不允许降级。签名证书与线上不同时拒绝发布，`--force` 也不放行。
 6. 发布后打开 `https://dl.taunote.app/mobile/android/latest.json` 核对版本与 sha256；在装有旧版本的手机上从「我的 → 关于与更新」完成一次检查、下载、安装，确认数据保留。官网下载区随清单自动更新，无需重新部署。
 

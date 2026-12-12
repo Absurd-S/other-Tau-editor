@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertReleaseArtifacts, obsoleteReleaseKeys } from "./release-artifacts.mjs";
+import { assertReleaseArtifacts, DESKTOP_PREFIX } from "./release-artifacts.mjs";
+import { obsoleteReleaseKeys } from "./release-retention.mjs";
 
 function withRelease(run) {
   const dir = mkdtempSync(join(tmpdir(), "tau-release-artifacts-"));
@@ -83,7 +84,7 @@ test("只发 EXE 时清理到前两版为止，不动差分文件、其他平台
     "desktop-symbols/Tau-v0.74.0-win32.exe",
     "desktop/latest.yml",
   ];
-  assert.deepEqual(obsoleteReleaseKeys("0.77.2", published, keys).sort(), [
+  assert.deepEqual(obsoleteReleaseKeys(DESKTOP_PREFIX, "0.77.2", published, keys).sort(), [
     "desktop/Tau-v0.76.9-win32.exe",
     "desktop/Tau-v0.77.0-win32.exe",
   ]);
@@ -104,7 +105,7 @@ test("跳号发布按架构和包类型各保留上一版，孤立差分文件�
       "desktop/Tau-v0.57.1-win32.exe",
       "desktop/Tau-v0.57.0-win32.exe",
     ];
-    assert.deepEqual(obsoleteReleaseKeys(feed.version, published, keys).sort(), [
+    assert.deepEqual(obsoleteReleaseKeys(DESKTOP_PREFIX, feed.version, published, keys).sort(), [
       "desktop/Tau-v0.57.1-darwin-x64.zip",
       "desktop/Tau-v0.58.9-darwin-arm64.zip",
       "desktop/Tau-v0.58.9-darwin-arm64.zip.blockmap",

@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { obsoleteReleaseKeys } from "./release-retention.mjs";
 import {
+  ANDROID_PREFIX,
+  androidApkName,
   assertPublishable,
   assertVersionsAligned,
   buildAndroidManifest,
@@ -92,6 +95,26 @@ test("清单字段与安装包命名一致", () => {
   });
   assert.equal(manifest.file, "Tau-v0.2.5-android-arm64.apk");
   assert.equal(manifest.releaseDate, "2026-10-24T00:00:00.000Z");
+});
+
+test("Android 跳号发布只清理同架构旧 APK，保留最近旧版和更高版本", () => {
+  const version = "0.12.3";
+  const published = new Set([androidApkName(version)]);
+  const keys = [
+    "mobile/android/Tau-v0.12.3-android-arm64.apk",
+    "mobile/android/Tau-v0.12.4-android-arm64.apk",
+    "mobile/android/Tau-v0.11.9-android-arm64.apk",
+    "mobile/android/Tau-v0.11.10-android-arm64.apk",
+    "mobile/android/Tau-v0.9.0-android-arm64.apk",
+    "mobile/android/Tau-v0.9.0-android-x64.apk",
+    "mobile/android/Tau-v0.9.0-android-arm64.apk.sha256",
+    "mobile/android/latest.json",
+    "desktop/Tau-v0.9.0-android-arm64.apk",
+  ];
+  assert.deepEqual(obsoleteReleaseKeys(ANDROID_PREFIX, version, published, keys).sort(), [
+    "mobile/android/Tau-v0.11.9-android-arm64.apk",
+    "mobile/android/Tau-v0.9.0-android-arm64.apk",
+  ]);
 });
 
 test("与线上清单对账：同版本、降级与换证书", () => {
