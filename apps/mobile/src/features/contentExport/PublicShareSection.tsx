@@ -425,24 +425,14 @@ function PublicShareContent({ open, target }: PublicShareSectionProps) {
       state.status !== "pairing" &&
       state.status !== "revoked" ? (
         <div className="mt-3">
-          <div className="text-ink-3 mb-1 flex items-center justify-between text-[11px] font-medium tabular-nums">
-            <span>
+          <div className="text-ink-2 mb-1.5 flex items-center justify-between gap-2 text-[11.5px] font-semibold tabular-nums">
+            <span className="whitespace-nowrap">
               {t("public.quotaLabel", {
                 used: formatShareBytes(usedBytes),
                 quota: formatShareBytes(quotaBytes),
               })}
             </span>
-            <span>
-              {state.preview.hostedImagesCount > 0
-                ? t("public.previewMetaWithImages", {
-                    size: formatShareBytes(state.preview.snapshotBytes),
-                    count: state.preview.hostedImagesCount,
-                    imagesSize: formatShareBytes(state.preview.hostedBytes),
-                  })
-                : t("public.previewMeta", {
-                    size: formatShareBytes(state.preview.snapshotBytes),
-                  })}
-            </span>
+            <span className="text-ink-3 whitespace-nowrap">{Math.round(quotaRatio * 100)}%</span>
           </div>
           <div className="bg-surface h-1.5 w-full overflow-hidden rounded-full">
             <div
@@ -450,6 +440,17 @@ function PublicShareContent({ open, target }: PublicShareSectionProps) {
               style={{ width: `${Math.max(usedBytes > 0 ? 4 : 0, Math.round(quotaRatio * 100))}%` }}
             />
           </div>
+          <p className="text-ink-3 mt-1.5 text-[11px] font-medium tabular-nums">
+            {state.preview.hostedImagesCount > 0
+              ? t("public.previewMetaWithImages", {
+                  size: formatShareBytes(state.preview.snapshotBytes),
+                  count: state.preview.hostedImagesCount,
+                  imagesSize: formatShareBytes(state.preview.hostedBytes),
+                })
+              : t("public.previewMeta", {
+                  size: formatShareBytes(state.preview.snapshotBytes),
+                })}
+          </p>
         </div>
       ) : null}
 
@@ -497,7 +498,7 @@ function PublicShareContent({ open, target }: PublicShareSectionProps) {
             type="button"
             disabled={busyAction !== null}
             onClick={() => void handleStartPairing()}
-            className="bg-accent text-on-accent flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13.5px] font-bold transition-transform active:scale-[0.98] disabled:opacity-60"
+            className="bg-accent text-ink-inverse flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13.5px] font-bold transition-transform active:scale-[0.98] disabled:opacity-60"
           >
             {busyAction === "pairing" ? (
               <Loader2 size={15} className="animate-spin" />
@@ -650,7 +651,7 @@ function PublicShareContent({ open, target }: PublicShareSectionProps) {
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() => void handleCancelShare()}
-                  className="bg-danger flex-1 rounded-full py-1.5 text-[12px] font-bold text-white disabled:opacity-60"
+                  className="bg-danger text-ink-inverse flex-1 rounded-full py-1.5 text-[12px] font-bold disabled:opacity-60"
                 >
                   {t("public.cancelConfirmBtn")}
                 </button>
@@ -669,7 +670,7 @@ function PublicShareContent({ open, target }: PublicShareSectionProps) {
               <button
                 type="button"
                 onClick={() => void handleCopyText(existing.url, t("public.linkCopied"), true)}
-                className="bg-accent text-on-accent flex flex-1 items-center justify-center gap-1.5 rounded-full py-2.5 text-[13px] font-bold transition-transform active:scale-[0.98]"
+                className="bg-accent text-ink-inverse flex flex-1 items-center justify-center gap-1.5 rounded-full py-2.5 text-[13px] font-bold transition-transform active:scale-[0.98]"
               >
                 {copiedLink ? <Check size={14} strokeWidth={2.4} /> : <Copy size={14} />}
                 <span>{t("public.copyLink")}</span>
@@ -712,7 +713,7 @@ function PublicShareContent({ open, target }: PublicShareSectionProps) {
             type="button"
             disabled={busyAction !== null || state.preview.snapshotTooLarge}
             onClick={() => void handlePublish()}
-            className="bg-accent text-on-accent flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13.5px] font-bold transition-transform active:scale-[0.98] disabled:opacity-50"
+            className="bg-accent text-ink-inverse flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13.5px] font-bold transition-transform active:scale-[0.98] disabled:opacity-50"
           >
             {busyAction === "publish" ? (
               <Loader2 size={15} className="animate-spin" />
