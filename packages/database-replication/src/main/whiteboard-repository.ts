@@ -253,6 +253,21 @@ export class WhiteboardDocumentRepository {
           "UPDATE whiteboard_documents SET revision=? WHERE document_id=? AND revision=? AND revision_hash=?"
         )
         .run(value.revision, value.documentId, current.revision, current.hash);
+      // 纯接收也会推进日志修订，页面缓存要随文档一起确认，保留来源时间。
+      const pages = this.db
+        .prepare("SELECT count(*) FROM whiteboard_document_pages WHERE document_id=?")
+        .pluck()
+        .get(value.documentId);
+      const updated = this.db
+        .prepare(
+          `UPDATE white_board_contents AS c SET data=json_set(c.data,'$.revision',?)
+           FROM whiteboard_document_pages AS p
+           WHERE p.document_id=? AND c.id=p.content_id AND c.create_time=p.content_created_at
+           AND json_extract(c.data,'$.documentId')=p.document_id AND json_extract(c.data,'$.pageId')=p.page_id
+           AND json_extract(c.data,'$.epoch')=?`
+        )
+        .run(value.revision, value.documentId, value.epoch);
+      if (updated.changes !== pages) throw new Error("白板页面身份已变化，取消复制确认");
     })();
   }
 
@@ -268,8 +283,9 @@ export class WhiteboardDocumentRepository {
     const hash = stateHash(Y.encodeStateAsUpdate(model.doc));
     const missing = this.db
       .prepare(`SELECT 1 FROM white_board_contents c WHERE c.page_key IN(
-      SELECT json_array(?,value) FROM json_each(?)) AND (c.data IS NULL OR c.name IS NULL OR NOT EXISTS(SELECT 1 FROM whiteboard_document_pages p WHERE p.content_id=c.id)) LIMIT 1`)
-      .get(documentId, JSON.stringify([...model.pages.keys()]));
+      SELECT json_array(?,value) FROM json_each(?)) AND (c.data IS NULL OR c.name IS NULL OR json_extract(c.data,'$.revision') IS NOT ?
+      OR NOT EXISTS(SELECT 1 FROM whiteboard_document_pages p WHERE p.content_id=c.id)) LIMIT 1`)
+      .get(documentId, JSON.stringify([...model.pages.keys()]), row.revision);
     const missingDirectory =
       row.board_id !== null &&
       this.db.prepare("SELECT 1 FROM white_boards WHERE id=? AND title IS NULL").get(row.board_id);

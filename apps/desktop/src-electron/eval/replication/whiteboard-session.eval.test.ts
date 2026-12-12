@@ -137,6 +137,20 @@ it("远端状态进入原租约和 Y.Doc，纯接收不制造编辑事件或改�
   const times = f.target.db
     .prepare("SELECT document_id,update_time FROM whiteboard_documents")
     .all();
+  const readPages = () =>
+    f.target.db
+      .prepare(
+        `SELECT p.page_id,json_extract(c.data,'$.revision') AS revision,c.update_time
+         FROM whiteboard_document_pages p JOIN white_board_contents c ON c.id=p.content_id
+         WHERE p.document_id=? ORDER BY p.page_id`
+      )
+      .all(f.opened.identity.documentId) as {
+      page_id: string;
+      revision: number;
+      update_time: number;
+    }[];
+  const received = readPages();
+  expect(received.length).toBeGreaterThan(0);
   expect(text(f.view, f.content.id)).toBe("真实白板");
   expect(await f.host.sessions.refreshReplica("library.db")).toEqual([
     { documentId: "document", status: "merged" },
@@ -151,6 +165,8 @@ it("远端状态进入原租约和 Y.Doc，纯接收不制造编辑事件或改�
   const saved = f.host.journal.load(journalKey(f.opened.identity));
   if (!saved) throw new Error("日志缺失");
   expect(saved.projectedRevision).toBe(saved.revision);
+  // 纯接收推进本机日志修订后，每一页都必须能用同一水位打开。
+  expect(readPages()).toEqual(received.map(page => ({ ...page, revision: saved.revision })));
   expect(saved.projectedHash).toBe(saved.hash);
   const receipt = f.host.sessions.snapshot(f.opened.leaseId, 7);
   expect(receipt.leaseId).toBe(f.opened.leaseId);
