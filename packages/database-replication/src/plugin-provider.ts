@@ -138,15 +138,18 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
     if (!stored) throw new Error("同步提供方未能确认对象已保存", { cause: writeError });
     if (bytesHash(stored) !== expected) throw new Error("不可变同步对象内容冲突");
   }
+  async listAll(prefix: string) {
+    return (await this.files(prefix)).sort();
+  }
   async list(prefix: string, after?: string): Promise<{ names: string[]; next?: string }> {
     this.name(prefix, true);
     if (after !== undefined) {
       this.name(after);
       if (!after.startsWith(prefix)) throw new Error("同步对象游标越出列举范围");
     }
-    const remaining = (await this.files(prefix))
-      .filter(name => after === undefined || name > after)
-      .sort();
+    const remaining = (await this.listAll(prefix)).filter(
+      name => after === undefined || name > after
+    );
     const names = remaining.slice(0, 256);
     return remaining.length > names.length ? { names, next: names.at(-1) } : { names };
   }

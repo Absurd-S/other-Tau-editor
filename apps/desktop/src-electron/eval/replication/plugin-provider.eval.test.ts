@@ -312,7 +312,7 @@ it("对象预算同时限制发布与读取，零字节仍是有效对象", asyn
   await expect(provider.get(`${root}data/large.bin`)).rejects.toThrow("预算");
 });
 
-async function s3Server() {
+async function s3Server(pageSize = 2) {
   const directory = mkdtempSync(join(tmpdir(), "tau-replica-plugin-"));
   directories.push(directory);
   const compiled = join(directory, "s3.cjs");
@@ -341,6 +341,7 @@ async function s3Server() {
     dropNextRead: false,
     objects: new Map<string, Uint8Array>(),
     puts: [] as string[],
+    lists: [] as string[],
   };
   const server = createServer((req, res) => {
     void (async () => {
@@ -362,7 +363,8 @@ async function s3Server() {
         const names = [...state.objects.keys()]
           .filter(name => name.startsWith(prefix) && (!after || name > after))
           .sort();
-        const selected = names.slice(0, 2),
+        state.lists.push(prefix);
+        const selected = names.slice(0, pageSize),
           more = names.length > selected.length;
         res.writeHead(200, { "Content-Type": "application/xml" });
         res.end(
@@ -489,6 +491,54 @@ it("官方 S3 插件经真实宿主会话和 HTTP 完成双端增量、离线恢
     expect(store.driver.db.pragma("foreign_key_check")).toEqual([]);
     expect(store.driver.db.pragma("integrity_check", { simple: true })).toBe("ok");
   }
+});
+
+it("无变更游标时冷重开只列举一次事件目录，已发布帧不重传且首轮能补齐对端新增", async () => {
+  const { state, create } = await s3Server(1000);
+  const directory = mkdtempSync(join(tmpdir(), "tau-polling-restart-"));
+  directories.push(directory);
+  const file = join(directory, "reader.db");
+  const source = await peer();
+  stores.push(source);
+  const reader = await peer(source.checkpoint(), file, "reader");
+  stores.push(reader);
+  const sender = new AutomaticReplicaSync(source, (await plugin(create())).provider);
+  const warm = new AutomaticReplicaSync(reader, (await plugin(create(), 20)).provider);
+  syncs.push(sender, warm);
+  // 超过适配器的 256 项分页边界，仍应只取一次插件已聚合的目录。
+  for (let i = 0; i < 257; i++)
+    source.write(db => db.prepare("INSERT INTO folders(title) VALUES(?)").run("history-" + i));
+  await sender.start();
+  await warm.start();
+  expect(visible(reader)).toEqual(visible(source));
+  await warm.stop();
+  reader.close();
+
+  const reopen = async () => {
+    const store = await peer(undefined, file, "reader");
+    stores.push(store);
+    const session = new ReplicaProviderSession(async () => (await plugin(create(), 20)).provider);
+    const sync = new AutomaticReplicaSync(store, session);
+    syncs.push(sync);
+    state.lists.length = 0;
+    state.puts.length = 0;
+    try {
+      await sync.start();
+      expect(state.lists.filter(prefix => prefix.includes("/events/"))).toEqual([
+        "sync/" + sync.eventsRoot,
+      ]);
+      expect(visible(store)).toEqual(visible(source));
+    } finally {
+      await sync.stop();
+      await session.close();
+      store.close();
+    }
+  };
+  await reopen();
+  expect(state.puts).toEqual([]);
+  source.write(db => db.exec("INSERT INTO folders(title) VALUES('during-restart')"));
+  await sender.flush();
+  await reopen();
 });
 
 it("订阅建立失败且旧提供方未释放时不重复创建，关闭重试释放原插件会话", async () => {

@@ -166,6 +166,9 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
   putImmutable(name: string, bytes: Uint8Array): Promise<void> {
     return this.request(provider => provider.putImmutable(name, bytes));
   }
+  listAll(prefix: string) {
+    return this.request(async provider => provider.listAll?.(prefix));
+  }
   list(prefix: string, after?: string) {
     return this.request(provider => provider.list(prefix, after));
   }

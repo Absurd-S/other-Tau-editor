@@ -82,6 +82,8 @@ export interface ReplicaObjectProvider {
   getListed?(name: string): Promise<Uint8Array | undefined>;
   get(name: string): Promise<Uint8Array | undefined>;
   putImmutable(name: string, bytes: Uint8Array): Promise<void>;
+  /** 已在存储端完成分页的提供方可一次交付完整目录。 */
+  listAll?(prefix: string): Promise<readonly string[] | undefined>;
   list(
     prefix: string,
     after?: string
@@ -659,7 +661,12 @@ export class AutomaticReplicaSync {
       await this.foreground();
     }
   }
-  private async names(prefix: string): Promise<string[]> {
+  private async names(prefix: string): Promise<readonly string[]> {
+    const names = (await this.provider.listAll?.(prefix)) ?? (await this.pagedNames(prefix));
+    if (new Set(names).size !== names.length) throw new Error("同步对象分页重复");
+    return names;
+  }
+  private async pagedNames(prefix: string) {
     const names: string[] = [];
     const cursors = new Set<string>();
     let after: string | undefined;
@@ -671,7 +678,6 @@ export class AutomaticReplicaSync {
       names.push(...page.names);
       after = page.next;
     } while (after);
-    if (new Set(names).size !== names.length) throw new Error("同步对象分页重复");
     return names;
   }
   async syncNow(): Promise<void> {
@@ -1060,6 +1066,12 @@ export class AutomaticReplicaSync {
     }
     const eventsRoot = this.eventsRoot;
     const indexedEvents = index && new Set(index.names.filter(name => name.startsWith(eventsRoot)));
+    // 轮询只复用本轮的完整目录。列举之后的并发写入由下一轮重新发现。
+    const listedEvents = new Map<string, Set<string>>();
+    if (!indexedEvents && !this.provider.changes)
+      for (const root of this.#readEventRoots)
+        listedEvents.set(root, new Set(await this.names(root)));
+    const knownRemoteEvents = indexedEvents ?? listedEvents.get(eventsRoot);
     const outgoingReady = true;
     let scannedFrames = 0;
     let scanFrameCursor = this.#frameCursor;
@@ -1107,11 +1119,11 @@ export class AutomaticReplicaSync {
               }
               await this.fieldClosure(frame, "publish");
               if (
-                !(indexedEvents
-                  ? indexedEvents.has(name)
+                !(knownRemoteEvents
+                  ? knownRemoteEvents.has(name)
                   : await replicaObjectExists(this.provider, name)) &&
                 (replicaFieldRoots(frame).length > 0 ||
-                  !(await this.publishedInPreviousTrack(frame)))
+                  !(await this.publishedInPreviousTrack(frame, listedEvents)))
               ) {
                 await this.provider.putImmutable(name, frame);
                 this.diagnoseWake();
@@ -1138,11 +1150,14 @@ export class AutomaticReplicaSync {
     } while (page.hasMore && this.#running && peerRound?.canPublish !== false);
     this.progress({ stage: "checking-remote" });
     let fieldsReady = outgoingReady && rollupReady;
-    for (const root of this.#readEventRoots)
-      if (root !== eventsRoot && !(await this.receiveNames(root, await this.names(root))))
+    for (const root of this.#readEventRoots) {
+      if (root === eventsRoot) continue;
+      const listed = listedEvents.get(root);
+      if (!(await this.receiveNames(root, listed ? [...listed] : await this.names(root))))
         fieldsReady = false;
-    if (indexedEvents) {
-      if (!(await this.receiveNames(eventsRoot, [...indexedEvents]))) fieldsReady = false;
+    }
+    if (knownRemoteEvents) {
+      if (!(await this.receiveNames(eventsRoot, [...knownRemoteEvents]))) fieldsReady = false;
     } else if (this.provider.changes) {
       let more = true;
       let scanCursor = this.#providerCursor;
@@ -1437,13 +1452,16 @@ export class AutomaticReplicaSync {
       union ??
       (rollup?.manifest.protocolEpoch !== protocolEpoch ? rollup?.manifest.covered : undefined);
   }
-  private async publishedInPreviousTrack(frame: Uint8Array): Promise<boolean> {
-    for (const root of this.#readEventRoots)
-      if (
-        root !== this.eventsRoot &&
-        (await replicaObjectExists(this.provider, `${root}${bytesHash(frame)}.bin`))
-      )
-        return true;
+  private async publishedInPreviousTrack(
+    frame: Uint8Array,
+    listedEvents: ReadonlyMap<string, ReadonlySet<string>>
+  ): Promise<boolean> {
+    for (const root of this.#readEventRoots) {
+      if (root === this.eventsRoot) continue;
+      const name = `${root}${bytesHash(frame)}.bin`;
+      const listed = listedEvents.get(root);
+      if (listed ? listed.has(name) : await replicaObjectExists(this.provider, name)) return true;
+    }
     return false;
   }
   private diagnoseWake(): void {
