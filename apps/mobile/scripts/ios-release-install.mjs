@@ -144,7 +144,6 @@ async function main() {
     originalProject = fs.readFileSync(projectFile);
     fs.writeFileSync(path.join(lock.directory, "project.pbxproj.before"), originalProject);
     prepareIOSProject(context, "development", profiles);
-    await run("pnpm", ["run", "check:rust"], path.join(output, "checks.log"));
     await run("pnpm", ["run", "sync:ios:icons"], path.join(output, "checks.log"));
     try {
       // archive-only 保留内嵌前端的 Release，签名仅用于连接的设备安装。

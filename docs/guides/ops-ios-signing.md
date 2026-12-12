@@ -52,7 +52,7 @@ export pnpm_config_verify_deps_before_run=warn
 pnpm --filter mobile build:ios:release
 ```
 
-入口先准备工程并预检三个目标的签名，失败时不会进入耗时编译；随后运行 `check:rust`（Rust 格式检查、clippy 与单元测试，rustc 级 warning 即失败）、数据库 schema 校验、图标同步与前端构建，明确选择 aarch64 真机目标、release 构建与 app-store-connect 导出。iOS 构建在未显式设置 `TAU_MOBILE_ENABLE_AI=1` 时默认关闭生成式 AI 入口（`__TAU_MOBILE_AI_ENABLED__ = false`），移除 AI 页面注册与界面入口；Android 与常规开发默认开启。主应用和扩展版本均读取移动项目配置，上传新构建前递增 `bundle.iOS.bundleVersion`。归档与最终 IPA 均须通过主应用、分享扩展、小组件的签名、版本和 App Group 校验，结果保存到 `gen/apple/build/ios-verification.json`。输出路径以本次 CLI 完成信息为准，不拿模拟器 .app 或旧目录里的 IPA 代替本次结果。
+入口先准备工程并预检三个目标的签名，失败时不会进入耗时编译；随后运行数据库 schema 校验、图标同步与前端构建（不再自动运行 `check:rust`，需要做 Rust 格式检查、clippy 与单元测试时单独执行 `pnpm --filter mobile check:rust`），明确选择 aarch64 真机目标、release 构建与 app-store-connect 导出。iOS 构建在未显式设置 `TAU_MOBILE_ENABLE_AI=1` 时默认关闭生成式 AI 入口（`__TAU_MOBILE_AI_ENABLED__ = false`），移除 AI 页面注册与界面入口；Android 与常规开发默认开启。主应用和扩展版本均读取移动项目配置，上传新构建前递增 `bundle.iOS.bundleVersion`。归档与最终 IPA 均须通过主应用、分享扩展、小组件的签名、版本和 App Group 校验，结果保存到 `gen/apple/build/ios-verification.json`。输出路径以本次 CLI 完成信息为准，不拿模拟器 .app 或旧目录里的 IPA 代替本次结果。
 
 正式构建入口和 `predev:ios` 会运行 `sync:ios:icons`，按生成工程 `AppIcon.appiconset/Contents.json` 从已提交的 `src-tauri/icons/ios` 同步全部图标，缺图即失败。同步使用 Xcode 自带 Swift / ImageIO，按现有白色背景合成为不含透明通道的 PNG，不新增图像处理依赖；品牌背景变化时同步调整该合成步骤。品牌源图 `src-tauri/app-icon.png` 须为满铺正方形（不带圆角、阴影或透明边，圆角由系统裁切），否则主屏图标会多出一圈白边。修改源图后先运行 `pnpm --filter mobile icon:regen` 并提交图标资源：生成工程存在时 `tauri icon` 只写入 `gen/apple`，该命令末尾由 `collect-ios-icons.mjs` 回收到 `src-tauri/icons/ios`，单独调用 `tauri icon` 会让新图在下次同步时被旧图覆盖；重新初始化工程后也须同步，避免使用 Tauri 模板图标。直接调用 Tauri CLI 或 Xcode 构建时，先手动运行 `pnpm --filter mobile prepare:ios` 与 `pnpm --filter mobile sync:ios:icons`。
 

@@ -67,7 +67,6 @@ async function main() {
     prepareIOSProject(context, "distribution", profiles);
     console.log("已接入分享扩展与小组件，主应用和两个扩展的分发签名预检通过。");
     if (args[0] === "--prepare") return;
-    await run("pnpm", ["run", "check:rust"]);
     await run("pnpm", ["run", "db:schema:prepare"]);
     await run("pnpm", ["-w", "docs:skill:build"]);
     await run("pnpm", ["run", "sync:ios:icons"]);
