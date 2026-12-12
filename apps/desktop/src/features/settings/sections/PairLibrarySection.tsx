@@ -1,5 +1,5 @@
 import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
-import { on, off } from "@/electron";
+import { on } from "@/electron";
 import { ReplicaProgress } from "./ReplicaProgress";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -34,7 +34,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
   const [name, setName] = useState("");
   const [parent, setParent] = useState("");
   const [pairing, setPairing] = useState("");
-  const [progress, setProgress] = useState<ReplicaSyncProgress>();
+  const [progress, setProgress] = useState<ReplicaSyncProgress | "opening">();
   const [busy, setBusy] = useState(false);
   const [decodingQr, setDecodingQr] = useState(false);
   const [error, setError] = useState("");
@@ -126,6 +126,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
   const run = async () => {
     if (busy || !loaded || !ready) return;
     setBusy(true);
+    setProgress({ stage: "preparing" });
     setError("");
     const current = live.current;
     try {
@@ -139,14 +140,17 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
           pairing,
         }));
       if (!current.active) return;
-      const receive = (value: { id: string; progress: ReplicaSyncProgress }) => {
-        if (current.active && value.id === request.request.id) setProgress(value.progress);
-      };
-      on("database:pair-progress", receive);
-      const published = await continueReplicaLibraryPairing(request.request.id).finally(() =>
-        off("database:pair-progress", receive)
+      const unsubscribe = on(
+        "database:pair-progress",
+        (_event, value: { id: string; progress: ReplicaSyncProgress }) => {
+          if (current.active && value.id === request.request.id) setProgress(value.progress);
+        }
+      );
+      const published = await continueReplicaLibraryPairing(request.request.id).finally(
+        unsubscribe
       );
       if (!current.active || !published.location) return;
+      setProgress("opening");
       const catalog = await readLibraryCatalog();
       if (!current.active) return;
       queries.setQueryData(LIBRARY_CATALOG_QUERY, catalog);
@@ -238,7 +242,13 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
               </>
             )}
 
-            <ReplicaProgress progress={progress} />
+            {progress === "opening" ? (
+              <p role="status" className="text-tau-sm text-ink-2">
+                {t("pair.opening")}
+              </p>
+            ) : (
+              <ReplicaProgress progress={progress} />
+            )}
             {error && (
               <p role="alert" className="text-danger text-tau-meta">
                 {error}

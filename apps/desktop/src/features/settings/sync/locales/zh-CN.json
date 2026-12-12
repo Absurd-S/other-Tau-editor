@@ -142,6 +142,7 @@
   "pair.code": "配对信息",
   "pair.location": "选择位置",
   "pair.add": "添加并拉取",
+  "pair.opening": "正在打开资料库…",
   "pair.continue": "继续保留的配对",
   "pair.nameInvalid": "名称只能包含字母、数字、下划线、短横线和单个句点。",
   "pair.retain": "保留并重新填写",

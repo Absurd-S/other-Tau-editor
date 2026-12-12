@@ -1,4 +1,4 @@
-import { on, off } from "@/electron";
+import { on } from "@/electron";
 import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 /** 统一云端同步：数据库、对话记录与资源文件合为一次同步流程，大文件按阈值温和拦截。 */
 
@@ -124,16 +124,17 @@ export function SyncSection() {
   });
   useEffect(() => {
     if (!activeControl) return;
-    const receive = (event: { databaseName: string; progress?: ReplicaSyncProgress }) => {
-      if (event.databaseName !== controlScope.databaseName) return;
-      queryClient.setQueryData<typeof automatic.data>(controlKey, current =>
-        current
-          ? { ...current, runtime: { ...current.runtime, progress: event.progress } }
-          : current
-      );
-    };
-    on("database:replica-progress", receive);
-    return () => off("database:replica-progress", receive);
+    return on(
+      "database:replica-progress",
+      (_event, value: { databaseName: string; progress?: ReplicaSyncProgress }) => {
+        if (value.databaseName !== controlScope.databaseName) return;
+        queryClient.setQueryData<typeof automatic.data>(controlKey, current =>
+          current
+            ? { ...current, runtime: { ...current.runtime, progress: value.progress } }
+            : current
+        );
+      }
+    );
   }, [activeControl, controlScope.databaseName, controlKey, queryClient]);
   const scheduleKey = [
     "settings",

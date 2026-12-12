@@ -1,4 +1,6 @@
 import { desktopLocaleSource } from "@/app/i18n/runtime";
+import { EventEmitter } from "node:events";
+import * as electron from "@/electron";
 import { syncTranslator } from "../sync/i18n";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -316,6 +318,46 @@ beforeEach(() => {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
+});
+
+it("配对只显示当前请求的下载进度，失败后清除进度并停止接收", async ({ onTestFinished }) => {
+  const ipc = new EventEmitter();
+  const subscription = vi.spyOn(electron, "on").mockImplementation((channel, listener) => {
+    ipc.on(channel, listener);
+    return () => ipc.off(channel, listener);
+  });
+  onTestFinished(() => subscription.mockRestore());
+  const request = { id: "retry-id", name: "paired.db", providerId: "test.sync", pairing: "code" };
+  libraries.pairingRead.mockResolvedValue({ phase: "requested", request });
+  const transfer = Promise.withResolvers<never>();
+  libraries.pairingContinue.mockReturnValue(transfer.promise);
+  render();
+  await switchToIncremental();
+  await vi.waitFor(() => expect(button(syncTranslator.t("pair.continue")).disabled).toBe(false));
+  await act(async () => button(syncTranslator.t("pair.continue")).click());
+
+  // Electron 的第一个参数是事件，第二个才是主进程发来的进度。
+  const report = (id: string, bytesCompleted: number) =>
+    act(() => {
+      ipc.emit(
+        "database:pair-progress",
+        {},
+        {
+          id,
+          progress: { stage: "downloading", bytesCompleted, bytesTotal: 4096 },
+        }
+      );
+    });
+  report(request.id, 1024);
+  const percent = () =>
+    container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow");
+  expect(percent()).toBe("25");
+  report("other-id", 3072);
+  expect(percent()).toBe("25");
+  await act(async () => transfer.reject(new Error("download interrupted")));
+  expect(container.querySelector('[role="progressbar"]')).toBeNull();
+  report(request.id, 4096);
+  expect(container.querySelector('[role="progressbar"]')).toBeNull();
 });
 
 it("配对目标连接成功前不确认完成，接纳沿普通资料库状态保留原请求", async () => {
