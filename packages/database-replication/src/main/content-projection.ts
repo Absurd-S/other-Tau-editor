@@ -68,9 +68,18 @@ export function contentReplicaProjection(
   );
   const history = historyReplicaProjection(db, profile);
   const diary = diaryContentProjection(db, profile);
+  // 投影批次中的所有正文共用连接和 SQL，动态契约列表只保留有限种参数长度。
+  const statements = new Map<string, Database.Statement>();
+  const prepare = (sql: string) => {
+    const known = statements.get(sql);
+    if (known) return known;
+    const statement = db.prepare(sql).safeIntegers(false);
+    if (statements.size < 64) statements.set(sql, statement);
+    return statement;
+  };
   const projectionDatabase = new Proxy(db, {
     get(target, key) {
-      if (key === "prepare") return (sql: string) => target.prepare(sql).safeIntegers(false);
+      if (key === "prepare") return prepare;
       const value: unknown = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
