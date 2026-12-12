@@ -225,7 +225,13 @@ const DOC_GROUPS: DocGroup[] = [
       {
         slug: "data",
         title: "数据与同步",
-        summary: "数据存在哪里，怎样在设备之间同步、备份和迁移。",
+        summary: "数据存在哪里，怎样管理本地资料库、覆盖同步、备份和迁移。",
+      },
+      {
+        slug: "incremental-sync",
+        title: "增量与实时同步",
+        summary:
+          "多设备按改动自动合并同步：沿用原有同步插件无痛切换，或自部署实时同步服务体验秒级推送。",
       },
       { slug: "shortcuts", title: "快捷键", summary: "常用操作的快捷键速查。" },
       {
