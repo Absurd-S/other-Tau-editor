@@ -108,7 +108,7 @@ import { encodeStoredKey } from "./stored-values";
 import { createReplicaConstraintScope } from "./constraint-validation";
 import {
   assertMaterializedScope,
-  assertStoredReplicaFacts,
+  auditStoredReplicaFacts,
   normalizedMaterializedValues,
 } from "./materialized-audit";
 import {
@@ -2313,17 +2313,65 @@ export class ReplicaStore {
     }
   }
   private verifyStoredFacts(): void {
+    const audit = this.auditFacts();
+    while (!audit.next().done) {
+      // 已进入同步业务事务，必须在同一调用栈完成核验。
+    }
+  }
+  /** 仅在交付连接前使用，核验期间不发布部分结果，也不跳过后续回放。 */
+  async prepareOpening(
+    yieldToHost: () => Promise<void>,
+    progress?: ReplicaStoreOptions["onBootstrapProgress"]
+  ): Promise<void> {
+    if (this.driver.db.inTransaction) throw new Error("复制开库核验需要空闲连接");
+    if (this.#verifiedFactsStamp) return;
+    const verified = this.verifiedImage("read");
+    if (verified) return this.restoreVerifiedMirror(verified);
+    const stamp = this.driver.stamp();
+    const started = Date.now();
+    const total = this.rowStorage.currentCount();
+    let count = 0,
+      slice = started;
+    // 不跨事件循环持有 SQLite 迭代器，避免阻塞连接上的代次核对。
+    for (const rows of this.auditFacts(this.rowStorage.currentPages(64))) {
+      count += rows;
+      progress?.({ stage: "scanning", completed: count, total });
+      if (count > rows && Date.now() - slice < 12) continue;
+      await yieldToHost();
+      slice = Date.now();
+      if (this.driver.stamp() !== stamp) throw new Error("复制开库核验期间资料库发生变化，请重试");
+    }
+    progress?.({ stage: "applying" });
+    await yieldToHost();
+    if (this.driver.stamp() !== stamp) {
+      this.#factMirror?.close();
+      this.#factMirror = undefined;
+      throw new Error("复制开库核验期间资料库发生变化，请重试");
+    }
+    this.#verifiedFactsStamp = stamp;
+    this.diagnostics.emit("lifecycle", "prepared", {
+      role: this.#diagnosticRole,
+      count,
+      durationMs: Date.now() - started,
+    });
+    const token = this.prepare();
+    await yieldToHost();
+    if (this.commit(token) === "stale") throw new Error("复制开库回放期间资料库发生变化，请重试");
+    await yieldToHost();
+  }
+  private *auditFacts(pages?: Generator<LogicalRow[]>): Generator<number> {
     if (this.#verifiedFactsStamp === this.driver.stamp() && this.#factMirror) return;
     this.#publicationReplayRequired = true;
     this.#eventWindow?.clear();
     this.#factMirror?.close();
     this.#factMirror = undefined;
-    const local = assertStoredReplicaFacts(
+    const local = yield* auditStoredReplicaFacts(
       this.driver,
       this.profile,
       this.rowStorage,
       this.codecs,
-      this.#localScope
+      this.#localScope,
+      pages
     );
     this.#factMirror = createFactMirror(this.driver, this.profile, (table, values) =>
       local.isKnownLocal(table, values)

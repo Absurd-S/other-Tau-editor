@@ -121,6 +121,8 @@
   "assist.retry": "重試",
   "assist.webLabel": "網頁",
   "shell.dbConnecting": "正在開啟資料庫",
+  "shell.dbChecking": "正在核對資料庫記錄",
+  "shell.dbApplying": "正在合併同步變更",
   "shell.dbUpgrading": "正在升級資料結構",
   "shell.dbFailed": "資料庫連線失敗，資料區塊將無法使用。",
   "shell.retry": "重試",

@@ -121,6 +121,8 @@
   "assist.retry": "Retry",
   "assist.webLabel": "Web page",
   "shell.dbConnecting": "Opening library",
+  "shell.dbChecking": "Checking library records",
+  "shell.dbApplying": "Applying synced changes",
   "shell.dbUpgrading": "Upgrading data structure",
   "shell.dbFailed": "Database connection failed. Data blocks will be unavailable.",
   "shell.retry": "Retry",

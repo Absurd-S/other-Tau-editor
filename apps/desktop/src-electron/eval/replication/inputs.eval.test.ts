@@ -117,6 +117,54 @@ async function equalFull(
   oracle.close();
 }
 
+it("切回缺片库时分批核验，期间连接被改写不能交付，重新打开后可补齐原件", async () => {
+  const { target, last } = await missing();
+  const image = target.driver.db.serialize();
+  const reopen = async () => {
+    const store = await peer(undefined, ":memory:", "receiver", {
+      driver: new ReplicaDriver({}, Buffer.from(image)),
+      storeOptions: { initialization: "resume" },
+    });
+    stores.push(store);
+    return store;
+  };
+  const changed = await reopen();
+  const db = changed.driver.db;
+  await expect(
+    changed.prepareOpening(async () => {
+      expect(db.inTransaction).toBe(false);
+      db.prepare("UPDATE notes SET title='external'").run();
+    })
+  ).rejects.toThrow("核验期间资料库发生变化");
+  expect(db.prepare("SELECT title FROM notes").pluck().get()).toBe("external");
+  expect(changed.outcomes()).toEqual(target.outcomes());
+
+  const resumed = await reopen();
+  await resumed.prepareOpening(() => setImmediate());
+  expect(resumed.outcomes()).toEqual(target.outcomes());
+  resumed.driver.db.exec("CREATE TEMP TABLE local_receipts(id INTEGER PRIMARY KEY)");
+  resumed.write(db => db.exec("INSERT INTO local_receipts VALUES(1)"));
+  expect(resumed.replayDiagnostics.events).toBe(0);
+  await receive(resumed, [last]);
+  expect(resumed.driver.db.prepare("SELECT done FROM notes").pluck().get()).toBe(1n);
+});
+
+it("缺片期间写入本机回执不重复回放旧事件，缺片到达后仍按原组接纳", async () => {
+  const f = await missing();
+  const before = f.target.outcomes();
+  expect(before.some(row => row.status === "waiting")).toBe(true);
+  // Windows 配对后连续补写正文历史回执，只有本机表变化。
+  f.target.driver.db.exec("CREATE TEMP TABLE local_receipts(id INTEGER PRIMARY KEY)");
+  f.target.write(db => db.exec("INSERT INTO local_receipts VALUES(1)"));
+  f.target.reconcile();
+  expect(f.target.replayDiagnostics.events).toBe(0);
+  expect(f.target.outcomes()).toEqual(before);
+  expect(f.target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("original");
+  await receive(f.target, [f.last]);
+  await equalFull(f.target, f.checkpoint, [...f.observed, f.last]);
+  expect(f.target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("prepared");
+});
+
 it("旧发布组仍缺片时，独立完整新组只追加新增事务且与全量结果逐轮一致", async () => {
   const stress = process.env.TAU_WAITING_APPEND_STRESS === "1";
   const directory = stress

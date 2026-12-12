@@ -21,7 +21,6 @@ function waitingRemainsBlocked(
   retainWaiting: ((event: string) => boolean) | undefined
 ): boolean {
   if (
-    !pending.length ||
     !retainWaiting ||
     db.prepare("SELECT 1 FROM replica_applications WHERE status='conflict' LIMIT 1").get() ||
     db.prepare("SELECT 1 FROM replica_publication_disputes LIMIT 1").get()
@@ -37,6 +36,8 @@ function waitingRemainsBlocked(
   );
   for (const row of waiting) {
     const outcome = JSON.parse(row.detail) as EventOutcome;
+    // 只补写本机回执时没有新事件，仍可沿用已证明缺片的发布组等待结果。
+    if (!pending.length && outcome.reason !== "publication-dependency") return false;
     if (!retainWaiting(outcome.event)) return false;
     const dependencies = outcome.dependencies;
     // 本机准备条件可能已在宿主改变，不能仅用网络事件证明它仍然阻塞。

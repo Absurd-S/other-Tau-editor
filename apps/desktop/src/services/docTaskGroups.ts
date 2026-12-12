@@ -15,7 +15,11 @@ import type { DocTaskGroup } from "@/entity/doc-tasks";
 import { logThrottled } from "@/utils/throttled-log";
 import { on } from "@/electron";
 import type { DatabaseReplicaNotice } from "../../shared/database-reads";
-import { bindDatabaseCommands, getDatabaseConnection } from "./command-context";
+import {
+  bindDatabaseCommands,
+  getDatabaseConnection,
+  getWindowDatabaseConnection,
+} from "./command-context";
 import useGlobalStateStore from "@/stores/useGlobalStateStore";
 
 const EMPTY_GROUPS: Array<TodoGroup & DocTaskGroup> = [];
@@ -41,12 +45,21 @@ const notify = () => listeners.forEach(listener => listener());
 
 function refresh() {
   const database = activeDatabase();
+  const connection = getWindowDatabaseConnection();
+  // 活动库设置先于主进程连接切换；窗口仍绑定旧库时等 ready 通知。
+  if (!connection || connection.databaseName.replace(/\.db$/, "") !== database.replace(/\.db$/, ""))
+    return;
   const cache = cacheFor(database);
   const revision = ++cache.revision;
-  const commands = bindDatabaseCommands({ listTodoGroups }, { databaseName: database });
+  const commands = bindDatabaseCommands({ listTodoGroups }, connection);
   cache.loading = Promise.all([commands.listTodoGroups(), getDocTaskGroups(database)])
     .then(([next, metadata]) => {
-      if (activeDatabase() !== database || cache.revision !== revision) return;
+      if (
+        activeDatabase() !== database ||
+        cache.revision !== revision ||
+        getWindowDatabaseConnection()?.connectionId !== connection.connectionId
+      )
+        return;
       const aliases = new Map(metadata.map(group => [group.id, group]));
       cache.groups = next
         .filter(g => !g.isSystem && !g.isArchived)

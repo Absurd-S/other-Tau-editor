@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+type ConnectionState = { databaseStatus: Record<string, string> };
 const state = vi.hoisted(() => ({
   database: "a",
   replica: undefined as ((event: unknown, notice: unknown) => void) | undefined,
+  readyListener: undefined as
+    | ((next: ConnectionState, previous: ConnectionState) => void)
+    | undefined,
   settingListener: undefined as ((next: any, previous: any) => void) | undefined,
   list: vi.fn(async () => [] as any[]),
   metadata: vi.fn(async () => [] as any[]),
@@ -28,7 +32,24 @@ vi.mock("@/stores/useSettingStore", () => ({
     },
   },
 }));
-vi.mock("@/stores/useGlobalStateStore", () => ({ default: { subscribe: () => {} } }));
+vi.mock("@/stores/useGlobalStateStore", () => ({
+  default: {
+    subscribe: (listener: typeof state.readyListener) => {
+      state.readyListener = listener;
+    },
+  },
+}));
+let connections: typeof import("../command-context");
+const ready = (database: string) => {
+  connections.rememberDatabaseConnection({
+    databaseName: database,
+    connectionId: "connection-" + database,
+  });
+  state.readyListener?.(
+    { databaseStatus: { [database]: "ready" } },
+    { databaseStatus: { [database]: "connecting" } }
+  );
+};
 const switchDatabase = (database: string) => {
   const previous = state.database;
   state.database = database;
@@ -37,9 +58,12 @@ const switchDatabase = (database: string) => {
     { setting: { database: { active: previous } } }
   );
 };
-beforeEach(() => {
+beforeEach(async () => {
   vi.resetModules();
   vi.clearAllMocks();
+  state.readyListener = undefined;
+  connections = await import("../command-context");
+  ready("a");
   state.database = "a";
   state.replica = undefined;
   state.settingListener = undefined;
@@ -62,6 +86,7 @@ describe("编辑器项目缓存的库隔离", () => {
     await vi.waitFor(() => expect(service.list()[0]?.title).toBe("a"));
     const pending = service.create("旧库新项目");
     switchDatabase("b");
+    ready("b");
     finish?.({ id: 3, title: "旧库新项目", createTime: 1 });
     await expect(pending).rejects.toThrow("项目数据已变化");
     await vi.waitFor(() => expect(service.list()[0]?.title).toBe("b"));
@@ -79,7 +104,11 @@ describe("编辑器项目缓存的库隔离", () => {
     const service = (await import("../docTaskGroups")).desktopDocTaskGroups;
     service.list();
     switchDatabase("b");
+    expect(service.list()).toEqual([]);
+    expect(requests).toHaveLength(1);
+    ready("b");
     switchDatabase("a");
+    ready("a");
     requests[2]([{ id: 1, title: "新 A", createTime: 1 }]);
     await vi.waitFor(() => expect(service.list()[0]?.title).toBe("新 A"));
     requests[0]([{ id: 1, title: "旧 A", createTime: 1 }]);

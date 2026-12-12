@@ -117,7 +117,7 @@ vi.mock("@/utils/sync", () => ({ isSyncConfigured: () => true }));
 vi.mock("@/app/plugins/context", () => ({
   useDesktopPlugins: () => ({
     listSettings: () => mocks.sections,
-    local: { owns: () => true, enabled: () => mocks.pluginEnabled },
+    local: { owns: () => true, enabled: () => mocks.pluginEnabled, busy: () => false },
     host: { listPlugins: () => [{ id: "test.sync", state: mocks.pluginState }] },
   }),
 }));
@@ -171,6 +171,7 @@ const switchToIncremental = async () => {
   await act(async () => controlElement('input[type="radio"][value="incremental"]').click());
 };
 const switchToOverwrite = async () => {
+  await vi.waitFor(() => controlElement('input[type="radio"][value="overwrite"]'));
   await act(async () => controlElement('input[type="radio"][value="overwrite"]').click());
 };
 
@@ -407,7 +408,10 @@ it("配对目标连接成功前不确认完成，接纳沿普通资料库状态�
   expect(libraries.pairingFinish).not.toHaveBeenCalled();
   expect(libraries.connect).toHaveBeenCalledWith("paired.db");
   if (!connected) throw new Error("ordinary target connection was not requested");
-  await act(async () => connected?.());
+  await act(async () => {
+    rememberDatabaseConnection({ databaseName: request.name, connectionId: "paired-connection" });
+    connected?.();
+  });
   await vi.waitFor(() => expect(libraries.pairingFinish).toHaveBeenCalledWith(request.id));
   await act(async () => vi.advanceTimersByTimeAsync(1000));
   await switchToIncremental();
@@ -419,6 +423,31 @@ afterEach(() => {
   queryClient.clear();
   document.body.innerHTML = "";
   vi.useRealTimers();
+});
+
+it("切库期间登记未返回或读取失败时不能误选覆盖同步，重试后按本库登记展示", async () => {
+  let rejectRead!: (error: Error) => void;
+  libraries.controlRead.mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectRead = reject;
+      })
+  );
+  const mode = (name: string) =>
+    container.querySelector<HTMLInputElement>(`input[type="radio"][value="${name}"]`);
+  render();
+  expect(mode("overwrite")).toBeNull();
+  await act(async () => rejectRead(new Error("connection changed")));
+  await vi.waitFor(() => expect(button(syncTranslator.t("action.retry"))?.disabled).toBe(false));
+  expect(mode("overwrite")).toBeNull();
+  expect(getRemoteDatabaseVersion).not.toHaveBeenCalled();
+  libraries.controlRead.mockResolvedValue({
+    registration: { providerId: "test.sync", enabled: true, phase: "active", intentId: "paired" },
+    runtime: { phase: "idle" },
+  });
+  await act(async () => button(syncTranslator.t("action.retry")).click());
+  await vi.waitFor(() => expect(mode("incremental")?.checked).toBe(true));
+  expect(getRemoteDatabaseVersion).not.toHaveBeenCalled();
 });
 
 it("已启用插件仍在激活时等待，就绪后自动检查远程版本", async () => {

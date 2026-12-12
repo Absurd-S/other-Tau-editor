@@ -66,6 +66,7 @@ import { LibraryUnavailable } from "@/features/library-storage/LibraryUnavailabl
 import { libraryDisplayName } from "@/features/library-storage/move-state";
 import { StartupScreen } from "./StartupScreen";
 import { off, on } from "@/electron";
+import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 import { STARTUP_PROGRESS_CHANNEL, type StartupProgressEvent } from "../../shared/startup-progress";
 
 /** 启动态叶子：只订阅语言刷新启动文案，不连带壳层主树重渲染。 */
@@ -74,6 +75,7 @@ function BootState({
   bootError,
   databaseName,
   upgrading,
+  progress,
   onRetry,
   onEnterAnyway,
   enterAnywayDisabled,
@@ -82,6 +84,7 @@ function BootState({
   bootError: string;
   databaseName: string;
   upgrading: boolean;
+  progress?: ReplicaSyncProgress;
   onRetry: () => void;
   onEnterAnyway: () => void;
   enterAnywayDisabled: boolean;
@@ -94,6 +97,19 @@ function BootState({
       : t("shell.dbUpgrading")
     : displayName || undefined;
   if (boot === "connecting") {
+    if (progress?.stage === "scanning" || progress?.stage === "applying")
+      return (
+        <StartupScreen
+          title={t(progress.stage === "scanning" ? "shell.dbChecking" : "shell.dbApplying")}
+          detail={displayName}
+          progress={
+            progress.stage === "scanning" && progress.total
+              ? { current: progress.completed ?? 0, total: progress.total }
+              : undefined
+          }
+          indeterminate
+        />
+      );
     return <StartupScreen title={t("shell.dbConnecting")} detail={detail} indeterminate />;
   }
   const upgradeMatch = parseUpgradeRequiredError(bootError);
@@ -189,12 +205,14 @@ function ShellBody() {
   const [boot, setBoot] = useState<"connecting" | "failed" | "ready">("connecting");
   const [bootError, setBootError] = useState("");
   const [upgrading, setUpgrading] = useState(false);
+  const [progress, setProgress] = useState<ReplicaSyncProgress>();
   const startedAt = useRef(performance.now());
 
   const connect = useCallback(() => {
     setBoot("connecting");
     setBootError("");
     setUpgrading(false);
+    setProgress(undefined);
     ensureDatabaseReady(setBootError).then(ok => {
       recordPerfStage(ok ? "startup:database-ready" : "startup:database-failed", startedAt.current);
       setBoot(ok ? "ready" : "failed");
@@ -210,7 +228,16 @@ function ShellBody() {
       }
     };
     on(STARTUP_PROGRESS_CHANNEL, handleProgress);
-    return () => off(STARTUP_PROGRESS_CHANNEL, handleProgress);
+    const stop = on(
+      "database:replica-progress",
+      (_event, payload: { databaseName: string; progress?: ReplicaSyncProgress }) => {
+        if (payload.databaseName === databaseName) setProgress(payload.progress);
+      }
+    );
+    return () => {
+      stop?.();
+      off(STARTUP_PROGRESS_CHANNEL, handleProgress);
+    };
   }, [boot, databaseName]);
 
   useEffect(() => {
@@ -245,6 +272,7 @@ function ShellBody() {
         bootError={bootError}
         databaseName={databaseName}
         upgrading={upgrading}
+        progress={progress}
         onRetry={connect}
         onEnterAnyway={() => setBoot("ready")}
         enterAnywayDisabled={/KNOWLEDGE_MIGRATION|DB_MODEL_INCOMPATIBLE|DB_SCHEMA_/.test(bootError)}

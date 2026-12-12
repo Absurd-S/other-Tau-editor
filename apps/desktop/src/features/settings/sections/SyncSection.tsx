@@ -100,9 +100,9 @@ export function SyncSection() {
     (runtime?.local?.owns(selectedId)
       ? runtime.local.enabled(selectedId)
       : pluginState === "active");
-  const isConfigured = isSyncConfigured(active, sync) && pluginEnabled;
+  const isConfigured = isSyncConfigured(active, sync);
   // 启用意图先于异步激活完成，检查与同步必须等待当前窗口的插件就绪。
-  const isReady = isConfigured && pluginState === "active";
+  const isReady = isConfigured && pluginEnabled && pluginState === "active";
   const connection = useSyncExternalStore(
     subscribeDatabaseConnections,
     getWindowDatabaseConnection
@@ -574,7 +574,9 @@ export function SyncSection() {
     <StatusChip tone="warn">{syncTranslator.t("status.unconfigured")}</StatusChip>
   ) : !isReady ? (
     <StatusChip tone="warn">
-      {pluginState === "failed" || pluginState === "restart-required"
+      {pluginState === "failed" ||
+      pluginState === "restart-required" ||
+      (runtime && !runtime.local?.busy() && !pluginEnabled)
         ? syncTranslator.t("status.pluginUnavailable")
         : syncTranslator.t("status.preparing")}
     </StatusChip>
@@ -654,7 +656,21 @@ export function SyncSection() {
               </SettingRow>
             </SettingsGroup>
           )}
-          {!isConfigured && !hasRegistration ? (
+          {!activeControl || !automatic.data ? (
+            <SettingsGroup>
+              <SettingRow
+                title={syncTranslator.t(
+                  activeControl && automatic.isError ? "status.error" : "automatic.reading"
+                )}
+              >
+                {activeControl && automatic.isError && (
+                  <Button disabled={automatic.isFetching} onClick={() => void automatic.refetch()}>
+                    {syncTranslator.t("action.retry")}
+                  </Button>
+                )}
+              </SettingRow>
+            </SettingsGroup>
+          ) : !isConfigured && !hasRegistration ? (
             <SettingsGroup bare>
               <Panel pad="none" className="flex items-start gap-3 rounded-[14px] px-4 py-4">
                 <span className="bg-warn-soft text-warn grid size-9 shrink-0 place-items-center rounded-[10px]">
@@ -1011,7 +1027,7 @@ export function SyncSection() {
                 isAnySyncing ||
                 resourceSync.refreshing ||
                 !activeControl ||
-                automatic.isLoading ||
+                !automatic.isSuccess ||
                 controlPending.has(controlOwner)
               }
               probing={switcher.probing}

@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import type { DatabaseConnection } from "@/types/database-connection";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import type { ReplicaJoinOrigin } from "@tau/database-replication/checkpoint-transfer";
@@ -774,6 +775,13 @@ export class DesktopReplicaHost {
           this.configurations.get(key(name)) ?? defaultReplicaSyncConfiguration
         ));
       };
+      if (registration.storeOptions?.initialization === "resume") {
+        await store.prepareOpening(async () => {
+          await setImmediate();
+          check();
+        }, storeOptions.onBootstrapProgress);
+        check();
+      }
       const sync = createSync();
       const session: Session = {
         store,

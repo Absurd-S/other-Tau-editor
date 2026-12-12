@@ -62,13 +62,14 @@ export function normalizedMaterializedValues(
 }
 
 /** 逐行原值核对，加上物理主键单射与全范围计数，证明全部事实恰好一一对应。 */
-export function assertStoredReplicaFacts(
+export function* auditStoredReplicaFacts(
   driver: ReplicaDriver,
   profile: ReplicationProfile,
   rows: ReplicaRows,
   codecs: ReplicaCodecs,
-  localScope?: ReplicaLocalScope
-): LocalRows {
+  localScope?: ReplicaLocalScope,
+  pages = rows.scanCurrentPages(64)
+): Generator<number, LocalRows> {
   assertMaterializedScope(driver, profile, true);
   const proof = driver.scratch();
   const mismatch = (table: string) =>
@@ -82,65 +83,66 @@ export function assertStoredReplicaFacts(
     const counts = new Map<string, bigint>(),
       reads = new Map<string, Database.Statement>();
     const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
-    proof.db.transaction(() => {
-      for (const page of rows.scanCurrentPages(64)) {
-        const physical = new PhysicalRows(profile, page, [], driver.db, codecs, {
-          existingOnly: true,
-          row: ref => rows.current(ref),
-          binding: ref => rows.byReference(ref),
+    // 只有私有临时库保持事务。开库分批让出线程时，来源连接由调用方复核。
+    proof.db.exec("BEGIN");
+    for (const page of pages) {
+      const physical = new PhysicalRows(profile, page, [], driver.db, codecs, {
+        existingOnly: true,
+        row: ref => rows.current(ref),
+        binding: ref => rows.byReference(ref),
+      });
+      for (const row of page) {
+        if (row.deleted) continue;
+        const table = tables.get(row.ref.table);
+        if (!table) throw new Error("复制核验事实表缺失");
+        let read = reads.get(table.name);
+        if (!read) {
+          read = driver.db.prepare(
+            `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+          );
+          reads.set(table.name, read);
+        }
+        const actual = read.get(...physical.binding(row.ref).local.map(bindValue)) as
+          | Record<string, NativeScalar>
+          | undefined;
+        if (!actual || local.isLocal(table, actual, undefined, true)) throw mismatch(table.name);
+        const expected = physical.values(row).map(sqlValue),
+          actualValues = table.columns.map(column => sqlValue(actual[column.name] ?? null));
+        const identical = expected.every((value, index) => {
+          const other = actualValues[index];
+          return (
+            other?.kind === value.kind &&
+            (value.kind === "null" || (other.kind !== "null" && value.value === other.value))
+          );
         });
-        for (const row of page) {
-          if (row.deleted) continue;
-          const table = tables.get(row.ref.table);
-          if (!table) throw new Error("复制核验事实表缺失");
-          let read = reads.get(table.name);
-          if (!read) {
-            read = driver.db.prepare(
-              `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-            );
-            reads.set(table.name, read);
-          }
-          const actual = read.get(...physical.binding(row.ref).local.map(bindValue)) as
-            | Record<string, NativeScalar>
-            | undefined;
-          if (!actual || local.isLocal(table, actual, undefined, true)) throw mismatch(table.name);
-          const expected = physical.values(row).map(sqlValue),
-            actualValues = table.columns.map(column => sqlValue(actual[column.name] ?? null));
-          const identical = expected.every((value, index) => {
-            const other = actualValues[index];
-            return (
-              other?.kind === value.kind &&
-              (value.kind === "null" || (other.kind !== "null" && value.value === other.value))
-            );
-          });
-          if (
-            !identical &&
-            normalizedMaterializedValues(table, codecs, expected) !==
-              normalizedMaterializedValues(table, codecs, actualValues)
-          )
-            throw mismatch(table.name);
-          const key = table.primaryKey.map(column => sqlValue(actual[column] ?? null));
-          if (insert.run(table.name, encodeStoredKey(key)).changes !== 1)
-            throw mismatch(table.name);
-          counts.set(table.name, (counts.get(table.name) ?? 0n) + 1n);
-        }
+        if (
+          !identical &&
+          normalizedMaterializedValues(table, codecs, expected) !==
+            normalizedMaterializedValues(table, codecs, actualValues)
+        )
+          throw mismatch(table.name);
+        const key = table.primaryKey.map(column => sqlValue(actual[column] ?? null));
+        if (insert.run(table.name, encodeStoredKey(key)).changes !== 1) throw mismatch(table.name);
+        counts.set(table.name, (counts.get(table.name) ?? 0n) + 1n);
       }
-      for (const table of profile.tables) {
-        let actual = driver.db
-          .prepare(`SELECT count(*) FROM ${quoteIdentifier(table.name)}`)
-          .pluck()
-          .get() as bigint;
-        // 已证明事实主键单射；总数相等时无需再次遍历不可变流水。
-        if (actual !== (counts.get(table.name) ?? 0n) && local.tables.has(table.name)) {
-          actual = 0n;
-          for (const row of driver.db
-            .prepare(`SELECT * FROM ${quoteIdentifier(table.name)}`)
-            .iterate() as Iterable<Record<string, NativeScalar>>)
-            if (!local.isLocal(table, row)) actual++;
-        }
-        if (actual !== (counts.get(table.name) ?? 0n)) throw mismatch(table.name);
+      yield page.length;
+    }
+    for (const table of profile.tables) {
+      let actual = driver.db
+        .prepare(`SELECT count(*) FROM ${quoteIdentifier(table.name)}`)
+        .pluck()
+        .get() as bigint;
+      // 已证明事实主键单射；总数相等时无需再次遍历不可变流水。
+      if (actual !== (counts.get(table.name) ?? 0n) && local.tables.has(table.name)) {
+        actual = 0n;
+        for (const row of driver.db
+          .prepare(`SELECT * FROM ${quoteIdentifier(table.name)}`)
+          .iterate() as Iterable<Record<string, NativeScalar>>)
+          if (!local.isLocal(table, row)) actual++;
       }
-    })();
+      if (actual !== (counts.get(table.name) ?? 0n)) throw mismatch(table.name);
+    }
+    proof.db.exec("COMMIT");
     return local;
   } finally {
     proof.close();
