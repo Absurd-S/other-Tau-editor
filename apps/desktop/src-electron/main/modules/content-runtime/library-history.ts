@@ -52,6 +52,33 @@ export function captureLibraryHistory(
       db.exec(backup);
       upgradeHistoryBackup(db);
       db.exec(retirementsBackup);
+      const confirmPublication = () => {
+        if (publication)
+          db.prepare(
+            `INSERT INTO content_document_history_receipts(content_id,state_hash)VALUES(?,?) ON CONFLICT(content_id) DO UPDATE SET state_hash=excluded.state_hash WHERE state_hash<>excluded.state_hash`
+          ).run(publication.contentId, publication.stateHash);
+      };
+      // 独立的初始快照没有后继版本，不进入历史归档。两库写锁内同时排除旧历史与备份。
+      if (
+        publication &&
+        id &&
+        !replacing &&
+        preview === undefined &&
+        db
+          .prepare(`SELECT 1 FROM temp.history_documents d WHERE d.document_id=?
+          AND NOT EXISTS(SELECT 1 FROM main.document_history_entries WHERE document_id=d.document_id)
+          AND NOT EXISTS(SELECT 1 FROM main.content_history_versions WHERE document_id=d.document_id)
+          AND NOT EXISTS(SELECT 1 FROM history_cache.library_history_backup WHERE cache_id=d.cache_id)
+          AND NOT EXISTS(SELECT 1 FROM history_cache.library_history_retirement_backup WHERE cache_id=d.cache_id)
+          AND NOT EXISTS(SELECT 1 FROM history_cache.document_history_entries WHERE document_id=d.cache_id
+            AND json_extract(metadata,'$.kind') IS NOT 'baseline')
+          AND NOT EXISTS(SELECT 1 FROM history_cache.document_history_entries WHERE document_id=d.cache_id LIMIT 1 OFFSET 1)`)
+          .get(id)
+      ) {
+        confirmPublication();
+        db.exec("DROP TABLE temp.history_documents");
+        return;
+      }
       db.exec(recoverRetirements);
       db.exec(recover);
       const selectedDocuments = () =>
@@ -80,10 +107,7 @@ export function captureLibraryHistory(
         );
       if (!id || preview !== undefined || publication)
         db.prepare(fixVersions.replaceAll("?1", "@seq")).run({ seq: preview ?? null });
-      if (publication)
-        db.prepare(
-          `INSERT INTO content_document_history_receipts(content_id,state_hash)VALUES(?,?) ON CONFLICT(content_id) DO UPDATE SET state_hash=excluded.state_hash WHERE state_hash<>excluded.state_hash`
-        ).run(publication.contentId, publication.stateHash);
+      confirmPublication();
       for (const { document_id } of selectedDocuments()) retainDocumentHistory(db, document_id);
       if (replacing) {
         db.exec(preserve);
