@@ -157,7 +157,7 @@ export function registerLibraryStorageCommands(): void {
   });
   libraryStorageCommands.beginPairing.register(async (event, input) => {
     assertWindow(event);
-    return (await import("./replica-pairing")).beginDesktopReplicaPairing(input);
+    return (await import("./replica-pairing")).beginDesktopReplicaPairing(event, input);
   });
   libraryStorageCommands.continuePairing.register(async (event, id) => {
     assertWindow(event);

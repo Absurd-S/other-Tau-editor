@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderSearch, RotateCcw } from "lucide-react";
 import { Button, ToastHost, toast } from "@tau/ui";
@@ -25,10 +25,13 @@ import { isDialogCancel, libraryFailure } from "./errors";
 import { lastMoveOf, libraryDisplayName, moveOutcome, retainedFilesOf } from "./move-state";
 import { Banner, GateFrame, GateHeading, OptionRow, Options, RawError } from "./parts";
 
+const StartupPairing = lazy(() => import("./StartupPairing"));
+
 export function LibraryGate({ children }: { children: ReactNode }) {
   const { t } = useLibraryStorageI18n();
   const { t: appT } = useAppI18n();
   const queryClient = useQueryClient();
+  const [pairing, setPairing] = useState<{ parent: string; name: string }>();
   const ready = useSettingStore(state => state.inited);
   const active = useSettingStore(state => state.setting.database.active);
   const query = useQuery({
@@ -79,8 +82,19 @@ export function LibraryGate({ children }: { children: ReactNode }) {
         />
       ) : (
         <>
-          <GateHeading title={t("create.title")} lead={t("create.description")} />
-          <CreateLibraryForm defaultParent={query.data?.defaultParent ?? ""} onCreated={created} />
+          <div hidden={Boolean(pairing)}>
+            <GateHeading title={t("create.title")} lead={t("create.description")} />
+            <CreateLibraryForm
+              defaultParent={query.data?.defaultParent ?? ""}
+              onCreated={created}
+              onPair={setPairing}
+            />
+          </div>
+          {pairing && (
+            <Suspense fallback={<p role="status">{t("pair.loading")}</p>}>
+              <StartupPairing {...pairing} onBack={() => setPairing(undefined)} />
+            </Suspense>
+          )}
         </>
       )}
     </GateFrame>

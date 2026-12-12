@@ -145,7 +145,6 @@
   "pair.retained": "上次配对尚未结束，继续使用原请求和已保存的资料。",
   "pair.name": "本机资料库名称",
   "pair.code": "配对信息",
-  "pair.location": "选择位置",
   "pair.add": "添加并拉取",
   "pair.opening": "正在打开资料库…",
   "pair.continue": "继续保留的配对",

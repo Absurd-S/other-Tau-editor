@@ -145,7 +145,6 @@
   "pair.retained": "上次配對尚未結束，繼續使用原請求和已儲存的資料。",
   "pair.name": "本機資料庫名稱",
   "pair.code": "配對資訊",
-  "pair.location": "選擇位置",
   "pair.add": "加入並拉取",
   "pair.opening": "正在開啟資料庫…",
   "pair.continue": "繼續保留的配對",

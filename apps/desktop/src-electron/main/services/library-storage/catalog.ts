@@ -11,7 +11,7 @@ import type { LibraryRegistry } from "./registry";
 import type { LibraryCreation } from "./creation";
 import type { LibraryDatabaseFiles } from "./database-files";
 import { isMissingFile, LibraryStorageError } from "./error";
-import { libraryNameKey } from "./files";
+import { canonicalDirectory, libraryNameKey } from "./files";
 import type { ModelStorageKind } from "@/commands/contracts/model-storage";
 import { recoverLibraryDownload } from "./sync-download";
 
@@ -39,6 +39,24 @@ export class LibraryCatalog {
       libraries: snapshot.libraries.filter(item => !item.detached),
       defaultParent: path.join(this.deps.appDirectory(), "libraries"),
     };
+  }
+
+  async pairingParent(active: string | undefined, name: string, firstParent?: string) {
+    const { libraries, defaultParent } = await this.read();
+    if (!active && libraries.length)
+      throw new LibraryStorageError("stale-location", "请先打开已有数据库再配对");
+    const current = active ? this.deps.registry.location(active) : undefined;
+    if (libraries.some(item => libraryNameKey(item.name) === libraryNameKey(name)))
+      throw new LibraryStorageError("conflict", "这台电脑上已有同名数据库，请换一个名称");
+    // 旧版单文件库与应用配置共用目录，不能在其中直接创建独立库。
+    const parent = current
+      ? current.layout === "directory"
+        ? path.dirname(current.root)
+        : defaultParent
+      : (firstParent ?? defaultParent);
+    const directory = await canonicalDirectory(parent);
+    await this.deps.registry.validateTarget(path.join(directory, name.replace(/\.db$/i, "")));
+    return directory;
   }
 
   async create(request: CreateLibraryRequest): Promise<CreatedLibrary> {

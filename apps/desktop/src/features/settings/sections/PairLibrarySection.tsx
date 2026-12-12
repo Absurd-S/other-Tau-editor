@@ -18,31 +18,42 @@ import {
   retainReplicaLibraryPairing,
 } from "@/commands/library-storage";
 import { connectDatabaseByName } from "@/commands/database";
-import { selectFile } from "@/commands/file";
 import { activateLibrary, LIBRARY_CATALOG_QUERY } from "@/features/library-storage/catalog";
-import { isDialogCancel } from "@/features/library-storage/errors";
+import { selectSyncProvider } from "@/services/storage-providers";
 import { SettingsGroup } from "../components/SettingsGroup";
 import { useSyncI18n } from "../sync/i18n";
 
-export function PairLibrarySection({ providerId, ready }: { providerId: string; ready: boolean }) {
+export function PairLibrarySection({
+  providerId,
+  ready,
+  startup,
+}: {
+  providerId: string;
+  ready: boolean;
+  startup?: { parent: string; name: string; onBusyChange(busy: boolean): void };
+}) {
   const { t } = useSyncI18n();
   const queries = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [operation, setOperation] = useState<ReplicaLibraryPairingOperation>();
   const [loaded, setLoaded] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const [name, setName] = useState("");
-  const [parent, setParent] = useState("");
+  const [name, setName] = useState(startup?.name ?? "");
   const [pairing, setPairing] = useState("");
   const [progress, setProgress] = useState<ReplicaSyncProgress | "opening">();
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusyState] = useState(false);
+  const setBusy = (value: boolean) => {
+    setBusyState(value);
+    startup?.onBusyChange(value);
+  };
   const [decodingQr, setDecodingQr] = useState(false);
   const [error, setError] = useState("");
   const live = useRef({ active: true });
   const pending =
     operation && operation.phase !== "complete" && !operation.retained ? operation : undefined;
   const pendingId = pending?.request.id;
-  const isOpen = expanded || Boolean(pending) || Boolean(operation?.retained);
+  const wrongProvider = startup && pending && pending.request.providerId !== providerId;
+  const isOpen = Boolean(startup) || expanded || Boolean(pending) || Boolean(operation?.retained);
 
   const retain = async (retained: boolean) => {
     if (!operation || busy) return;
@@ -62,13 +73,9 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
   const read = useMemoizedFn(async () => {
     const owner = live.current;
     try {
-      const [value, catalog] = await Promise.all([
-        readReplicaLibraryPairing(),
-        loaded ? Promise.resolve(undefined) : readLibraryCatalog(),
-      ]);
+      const value = await readReplicaLibraryPairing();
       if (owner.active && live.current === owner) {
         setOperation(value);
-        if (catalog) setParent(old => old || catalog.defaultParent);
         setLoaded(true);
       }
     } catch (failure) {
@@ -76,16 +83,6 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
         setError(failure instanceof Error ? failure.message : String(failure));
     }
   });
-
-  const choose = async () => {
-    try {
-      const result = await selectFile({ properties: ["openDirectory", "createDirectory"] });
-      if (live.current.active && result?.[0]) setParent(result[0]);
-    } catch (failure) {
-      if (live.current.active && !isDialogCancel(failure))
-        setError(failure instanceof Error ? failure.message : String(failure));
-    }
-  };
 
   const importQrImage = async (file: File | undefined) => {
     if (!file) return;
@@ -124,7 +121,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
   }, [pendingId, read]);
 
   const run = async () => {
-    if (busy || !loaded || !ready) return;
+    if (busy || !loaded || !ready || wrongProvider) return;
     setBusy(true);
     setProgress({ stage: "preparing" });
     setError("");
@@ -135,7 +132,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
         (await beginReplicaLibraryPairing({
           id: crypto.randomUUID(),
           name: name.trim(),
-          parent,
+          ...(startup ? { parent: startup.parent } : {}),
           providerId,
           pairing,
         }));
@@ -153,6 +150,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
       setProgress("opening");
       const catalog = await readLibraryCatalog();
       if (!current.active) return;
+      if (startup) selectSyncProvider(providerId);
       queries.setQueryData(LIBRARY_CATALOG_QUERY, catalog);
       activateLibrary(published.location, catalog);
       await connectDatabaseByName(published.location.name);
@@ -178,7 +176,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
               {t(pending ? "pair.retained" : "pair.description")}
             </p>
           </div>
-          {!pending && !operation?.retained && (
+          {!startup && !pending && !operation?.retained && (
             <Button size="sm" variant="secondary" onClick={() => setExpanded(value => !value)}>
               {isOpen ? t("pair.collapse") : t("pair.expand")}
             </Button>
@@ -231,14 +229,6 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
                     onChange={event => setPairing(event.target.value)}
                   />
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="font-tau-mono text-tau-sm text-ink-2 min-w-0 flex-1 break-all">
-                    {parent}
-                  </span>
-                  <Button size="sm" disabled={busy || !loaded} onClick={() => void choose()}>
-                    {t("pair.location")}
-                  </Button>
-                </div>
               </>
             )}
 
@@ -249,6 +239,7 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
             ) : (
               <ReplicaProgress progress={progress} />
             )}
+            {wrongProvider && <p role="alert">{t("automatic.providerFixed")}</p>}
             {error && (
               <p role="alert" className="text-danger text-tau-meta">
                 {error}
@@ -274,7 +265,8 @@ export function PairLibrarySection({ providerId, ready }: { providerId: string; 
                   !ready ||
                   !loaded ||
                   busy ||
-                  (!pending && (!name.trim() || !pairing.trim() || !parent))
+                  wrongProvider ||
+                  (!pending && (!name.trim() || !pairing.trim()))
                 }
                 onClick={() => void run()}
               >

@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
-import { CircleAlert, FolderOpen, FolderSearch, RotateCcw } from "lucide-react";
+import { CircleAlert, FolderOpen, FolderSearch, QrCode, RotateCcw } from "lucide-react";
 import { Button, Input } from "@tau/ui";
 import { selectFile } from "@/commands/file";
 import { createLibrary, openLibraryDirectory } from "@/commands/library-storage";
@@ -19,6 +19,7 @@ export function CreateLibraryForm({
   replaces,
   footnote,
   inDialog = false,
+  onPair,
   onCancel,
   onCreated,
 }: {
@@ -29,6 +30,7 @@ export function CreateLibraryForm({
   replaces?: CreateLibraryRequest["replaces"];
   footnote?: ReactNode;
   inDialog?: boolean;
+  onPair?: (location: { parent: string; name: string }) => void;
   onCancel?: () => void;
   onCreated(location: LibraryLocation): void | Promise<void>;
 }) {
@@ -176,6 +178,16 @@ export function CreateLibraryForm({
       )}
       <div className="mt-5 flex flex-wrap items-center gap-2">
         {!inDialog && openButton}
+        {onPair && (
+          <Button
+            variant="ghost"
+            icon={QrCode}
+            disabled={busy}
+            onClick={() => onPair({ parent, name })}
+          >
+            {t("action.pair")}
+          </Button>
+        )}
         <span className="flex-1" />
         {inDialog && openButton}
         {inDialog && (

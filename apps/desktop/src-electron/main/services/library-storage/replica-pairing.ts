@@ -14,8 +14,9 @@ import {
   desktopReplicaPairings,
   desktopReplicaRegistrations,
 } from "../../modules/database-replication/registration-storage";
-import { libraryRegistry } from "./host";
-import { normalizeLibraryName, canonicalDirectory } from "./files";
+import { PAIRING_WORKSPACE_PREFIX } from "../../../../shared/sync-renderer";
+import { getLibraryCatalog, libraryRegistry } from "./host";
+import { normalizeLibraryName } from "./files";
 import { libraryNameForRequest } from "./request";
 import database from "../../modules/database";
 import settings from "../../modules/user-setting";
@@ -23,17 +24,50 @@ import { pluginSyncSessions, syncRendererWorkspace } from "../plugin-sync";
 import { installDesktopReplicaLibrary } from "./replica-installation";
 import { publishDesktopReplicaLibrary } from "./replica-publication";
 
-export async function beginDesktopReplicaPairing(input: ReplicaLibraryPairingRequest) {
-  if (typeof input.parent !== "string")
-    throw new Error("REPLICA_PAIRING_TARGET_INVALID: 请选择新资料库的位置");
-  return desktopReplicaPairings.begin({
-    ...input,
-    name: normalizeLibraryName(input.name),
-    parent: await canonicalDirectory(input.parent),
-  });
+type PairingEvent = { readonly sender: unknown; readonly senderFrame?: unknown };
+
+function pairingOwner(event: PairingEvent) {
+  const sender = event.sender as WebContents;
+  const window = BrowserWindow.fromWebContents(sender);
+  const workspace = syncRendererWorkspace(sender.id);
+  if (!window || !workspace || event.senderFrame !== sender.mainFrame)
+    throw new Error("REPLICA_PROVIDER_UNAVAILABLE: 同步服务尚未就绪");
+  const name = database.windowToDatabase.has(window.id) ? libraryNameForRequest(event) : undefined;
+  const connection = name ? database.commandConnection(name) : undefined;
+  // 同步桥只接受主窗口登记，首次配对还没有可绑定的数据库连接。
+  if (
+    name
+      ? database.formatDatabaseName(workspace) !== database.formatDatabaseName(name)
+      : !workspace.startsWith(PAIRING_WORKSPACE_PREFIX)
+  )
+    throw new Error("DATABASE_REPLACED: 配对所属资料库已断开");
+  const check = () => {
+    if (
+      window.isDestroyed() ||
+      event.senderFrame !== sender.mainFrame ||
+      syncRendererWorkspace(sender.id) !== workspace ||
+      (name
+        ? libraryNameForRequest(event) !== name ||
+          database.commandConnection(name).connectionId !== connection?.connectionId
+        : database.windowToDatabase.has(window.id))
+    )
+      throw new Error("DATABASE_REPLACED: 配对所属窗口或原资料库已变化");
+  };
+  return { name, sender, check };
 }
 
-type PairingEvent = { readonly sender: unknown; readonly senderFrame?: unknown };
+export async function beginDesktopReplicaPairing(
+  event: PairingEvent,
+  input: ReplicaLibraryPairingRequest
+) {
+  const owner = pairingOwner(event);
+  const name = normalizeLibraryName(input.name);
+  const catalog = await getLibraryCatalog();
+  const parent = await catalog.pairingParent(owner.name, name, input.parent);
+  owner.check();
+  return desktopReplicaPairings.begin({ ...input, name, parent });
+}
+
 export async function describeDesktopReplicaLibrary(event: PairingEvent) {
   const name = libraryNameForRequest(event),
     location = libraryRegistry.location(name),
@@ -68,22 +102,13 @@ export async function describeDesktopReplicaLibrary(event: PairingEvent) {
   });
 }
 export async function continueDesktopReplicaPairing(event: PairingEvent, id: string) {
-  const name = libraryNameForRequest(event);
-  const connection = database.commandConnection(name);
-  const sender = event.sender as WebContents;
-  const window = BrowserWindow.fromWebContents(sender);
-  const workspace = syncRendererWorkspace(sender.id);
-  const check = () => {
-    if (
-      !window ||
-      window.isDestroyed() ||
-      event.senderFrame !== sender.mainFrame ||
-      libraryNameForRequest(event) !== name ||
-      database.commandConnection(name).connectionId !== connection.connectionId ||
-      syncRendererWorkspace(sender.id) !== workspace
-    )
-      throw new Error("DATABASE_REPLACED: 配对所属窗口或原资料库已变化");
-  };
+  const { name, sender, check } = pairingOwner(event);
+  if (!name) {
+    const { libraries } = await (await getLibraryCatalog()).read();
+    if (libraries.some(item => item.id !== id))
+      throw new Error("DATABASE_REPLACED: 请先打开已有数据库再配对");
+    check();
+  }
   const options = (request: ReplicaLibraryPairingRequest) => ({
     profileDirectory: app.getPath("userData"),
     id: request.id,
@@ -176,9 +201,21 @@ export async function finishDesktopReplicaPairing(event: PairingEvent, id: strin
   if (!operation || operation.request.id !== id)
     throw new Error("REPLICA_PAIRING_CONFLICT: 原配对请求已变化");
   const name = libraryNameForRequest(event);
-  if (libraryRegistry.location(name).id !== id || !database.getDatabase(name)?.open)
-    throw new Error("REPLICA_PAIRING_PENDING: 原配对目标尚未在此窗口打开");
-  return operation.phase === "complete"
-    ? operation
-    : desktopReplicaPairings.advance(operation, "complete");
+  const check = () => {
+    if (
+      libraryNameForRequest(event) !== name ||
+      libraryRegistry.location(name).id !== id ||
+      !database.getDatabase(name)?.open
+    )
+      throw new Error("REPLICA_PAIRING_PENDING: 原配对目标尚未在此窗口打开");
+  };
+  check();
+  if (operation.phase === "complete") return operation;
+  // 切库会卸载发起配对的页面，不能仅依赖渲染端异步保存的设置快照。
+  await settings.updateSetting(current => {
+    check();
+    return { ...current, database: { ...current.database, active: name } };
+  });
+  check();
+  return desktopReplicaPairings.advance(operation, "complete");
 }

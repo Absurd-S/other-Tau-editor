@@ -148,7 +148,6 @@
   "pair.retained": "A previous pairing is unfinished. Continue with its original request and saved data.",
   "pair.name": "Local library name",
   "pair.code": "Pairing information",
-  "pair.location": "Choose location",
   "pair.add": "Add and pull",
   "pair.opening": "Opening library…",
   "pair.continue": "Resume retained pairing",

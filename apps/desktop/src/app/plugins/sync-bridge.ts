@@ -16,14 +16,14 @@ export function releaseSyncRenderer(): Promise<void> {
   );
 }
 
-export function connectSyncRenderer() {
+export function connectSyncRenderer(registry = rendererSyncRegistry) {
   if (!isElectron) return () => undefined;
   const receive = async (_event: unknown, message: SyncRendererMessage) => {
     let reply: SyncRendererReply;
     try {
       reply = {
         requestId: message.requestId,
-        result: await rendererSyncRegistry.execute(message),
+        result: await registry.execute(message),
       };
     } catch (error) {
       reply = {
@@ -36,7 +36,7 @@ export function connectSyncRenderer() {
     await deliverPluginReply("sync", message.requestId, reply);
   };
   const unsubscribe = on("plugin-sync:request", receive);
-  const stopEvents = rendererSyncRegistry.onEvent(event => {
+  const stopEvents = registry.onEvent(event => {
     void withModule("plugin-local", () =>
       window.electron.invoke("plugin-local:sync-event", event)
     ).catch(() => undefined);

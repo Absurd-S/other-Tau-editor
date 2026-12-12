@@ -84,7 +84,7 @@ function describeChanges(form: ProviderForm, baseline: Values, values: Values) {
   return changes;
 }
 
-function useStoredConfig(target: "sync" | "upload", pluginId: string) {
+export function useStoredConfig(target: "sync" | "upload", pluginId: string) {
   return useSettingStore(state => {
     const plugin = (target === "sync" ? state.setting.sync : state.setting.imageBed).plugin;
     return plugin && Object.hasOwn(plugin.configurations, pluginId)

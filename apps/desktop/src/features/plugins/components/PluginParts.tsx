@@ -21,6 +21,7 @@ import {
   readSkipInstallNotice,
   saveSkipInstallNotice,
   type InstallState,
+  type InstallTarget,
   type PluginSourceKind,
 } from "../model";
 import { pluginReleaseQuery, useInstallRelease } from "../queries";
@@ -59,7 +60,9 @@ export function InstallButton({
   state,
   name,
   onCancel,
+  onInstall,
 }: {
+  onInstall?: (target: InstallTarget) => void;
   state: InstallState;
   name: string;
   onCancel?: () => void;
@@ -115,7 +118,7 @@ export function InstallButton({
       </button>
     );
   const update = state.kind === "update";
-  const start = () => install(state);
+  const start = () => (onInstall ?? install)(state);
   const request = async () => {
     setChecking(true);
     // 读不到发布记录时无法确认是否含后台，按普通提示处理，安装本身会在主进程再校验。

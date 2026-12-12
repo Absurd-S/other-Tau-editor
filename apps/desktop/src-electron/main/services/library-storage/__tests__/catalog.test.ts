@@ -46,6 +46,21 @@ afterEach(async () => {
 });
 
 describe("首次启动与旧库识别的真实文件边界", () => {
+  it("首次配对不创建空库，已有库时只能沿用当前库的上级目录", async () => {
+    const service = catalog();
+    const parent = path.join(root, "自选目录");
+    await expect(service.pairingParent(undefined, "远端.db", parent)).resolves.toBe(parent);
+    expect((await service.read()).libraries).toEqual([]);
+    const { location } = await service.create({ id: randomUUID(), name: "本地", parent });
+    await expect(service.pairingParent(location.name, "远端.db", app)).resolves.toBe(parent);
+    await expect(service.pairingParent(undefined, "远端.db", parent)).rejects.toMatchObject({
+      code: "stale-location",
+    });
+    await expect(service.pairingParent(location.name, "本地.db")).rejects.toMatchObject({
+      code: "conflict",
+    });
+  });
+
   it("原盘不可访问时重新定位同一身份的独立库，保留业务字节且旧位置代次失效", async () => {
     const service = catalog();
     const created = await service.create({
@@ -106,6 +121,9 @@ describe("首次启动与旧库识别的真实文件边界", () => {
       layout: "legacy",
       sourceId: expected.sourceId,
     });
+    await expect(catalog().pairingParent("笔记.db", "远端.db")).resolves.toBe(
+      snapshot.defaultParent
+    );
     await verifyLibraryTree(app, before, true);
   });
   it("已配置但丢失的旧库保留原位置，恢复文件后仍能识别同一条登记", async () => {
