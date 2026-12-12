@@ -169,7 +169,7 @@ const ExportImageModal = (props: ExportImageModalProps) => {
         footer={
           <>
             {missingExportElements(board, previewElements).length > 0 && (
-              <label className="text-tau-caption text-ink-2 flex items-center gap-2">
+              <label className="text-tau-sm text-ink-2 flex items-center gap-2">
                 <input
                   type="checkbox"
                   checked={allowPlaceholders}

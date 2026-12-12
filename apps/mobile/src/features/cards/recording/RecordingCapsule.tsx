@@ -171,7 +171,7 @@ function PanelButton(props: {
           props.main
             ? "bg-surface text-danger size-[76px] shadow-[inset_0_0_0_3px_var(--tau-danger)]"
             : "size-14",
-          props.accent ? "bg-danger text-white" : !props.main && "bg-surface text-ink-1"
+          props.accent ? "bg-danger text-ink-inverse" : !props.main && "bg-surface text-ink-1"
         )}
       >
         {props.children}
@@ -251,7 +251,7 @@ export function RecordingCapsule(props: { aboveToolbar: boolean; portalRoot: HTM
         onClick={() => void toggleRecordingPause()}
         className={cn(
           "flex size-[38px] shrink-0 items-center justify-center rounded-full disabled:opacity-40",
-          paused ? "bg-danger text-white" : "bg-ink-inverse/15"
+          paused ? "bg-danger text-ink-inverse" : "bg-ink-inverse/15"
         )}
       >
         {paused ? <Mic size={18} /> : <Pause size={18} />}
@@ -260,7 +260,7 @@ export function RecordingCapsule(props: { aboveToolbar: boolean; portalRoot: HTM
         type="button"
         disabled={saving || starting}
         onClick={() => void finishEditorRecording()}
-        className="bg-danger flex h-[38px] shrink-0 items-center gap-1 rounded-full px-3.5 text-[14px] font-semibold text-white disabled:opacity-40"
+        className="bg-danger text-ink-inverse flex h-[38px] shrink-0 items-center gap-1 rounded-full px-3.5 text-[14px] font-semibold disabled:opacity-40"
       >
         <Check size={16} />
         {t("action.finish")}

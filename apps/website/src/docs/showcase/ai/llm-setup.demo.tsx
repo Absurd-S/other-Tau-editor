@@ -348,7 +348,7 @@ export default function LlmSetupDemo() {
                       </span>
                     </span>
                   </span>
-                  <div className="bg-line my-1 h-px" />
+                  <div className="bg-line-1 my-1 h-px" />
                   {CATALOG.map(item => (
                     <button
                       key={item.id}

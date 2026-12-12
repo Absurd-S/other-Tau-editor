@@ -70,7 +70,7 @@ function MarginPins({ pdf, page, width }: { pdf: Pdf; page: number; width: numbe
           <span
             key={record.id}
             className={cn(
-              "absolute right-1 size-2 rounded-full ring-2 ring-[var(--tau-surface)]",
+              "ring-surface absolute right-1 size-2 rounded-full ring-2",
               COLOR_SPECS[annotationColor(record)].swatch
             )}
             style={{ top: Math.max(4, rect.y * scale) }}

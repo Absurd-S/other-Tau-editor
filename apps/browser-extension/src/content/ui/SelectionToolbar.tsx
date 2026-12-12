@@ -238,7 +238,7 @@ export function SelectionToolbar() {
                   }
                 }}
                 placeholder={t("flashcard.answerPlaceholder")}
-                className="border-line-1 bg-surface text-ink-1 placeholder:text-ink-4 focus:border-accent h-7 w-full rounded-[6px] border px-2 text-[12px] outline-none"
+                className="border-line-1 bg-surface text-ink-1 placeholder:text-ink-3 focus:border-accent h-7 w-full rounded-[6px] border px-2 text-[12px] outline-none"
               />
             )}
 

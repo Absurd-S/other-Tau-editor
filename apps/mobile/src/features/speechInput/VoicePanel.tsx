@@ -273,7 +273,7 @@ export function VoicePanel(props: VoicePanelProps) {
           className={cn(
             "shadow-float absolute left-1/2 flex -translate-x-1/2 items-center justify-center rounded-full transition-all duration-150 ease-tau-out",
             cancelArmed
-              ? "bg-danger -top-[88px] h-[70px] w-[70px] text-white"
+              ? "bg-danger text-ink-inverse -top-[88px] h-[70px] w-[70px]"
               : "bg-surface text-ink-2 -top-[78px] h-14 w-14"
           )}
         >

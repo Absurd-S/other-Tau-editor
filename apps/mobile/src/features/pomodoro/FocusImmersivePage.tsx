@@ -396,7 +396,7 @@ export function FocusImmersivePage({ onRequestClose, onError }: FocusImmersivePa
               <span
                 className={`grid h-6 w-6 shrink-0 place-items-center rounded-full border transition-colors ${
                   todoMarkedDone
-                    ? "border-ok bg-ok text-white"
+                    ? "border-ok bg-ok text-ink-inverse"
                     : "border-line-1 bg-page text-transparent"
                 }`}
                 aria-hidden

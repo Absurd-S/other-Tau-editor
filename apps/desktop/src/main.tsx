@@ -110,7 +110,7 @@ function renderStartup(label: string) {
 function StartupSplash({ label, error = false }: { label: string; error?: boolean }) {
   return (
     <div
-      className={`bg-page text-tau-caption grid h-screen place-items-center p-6 ${error ? "text-danger" : "text-ink-2"}`}
+      className={`bg-page text-tau-sm grid h-screen place-items-center p-6 ${error ? "text-danger" : "text-ink-2"}`}
     >
       {label}
     </div>

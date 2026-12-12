@@ -163,7 +163,7 @@ function readHostPaperPalette(isDark: boolean): EbookPaletteColors {
   const style = getComputedStyle(document.documentElement);
   const pick = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
   return {
-    background: pick("--tau-surface", isDark ? "#1c1917" : "#f8f5ef"),
+    background: pick("--tau-bg-surface", isDark ? "#1c1917" : "#f8f5ef"),
     foreground: pick("--tau-ink-1", isDark ? "#e5dfd5" : "#2b2723"),
     muted: pick("--tau-ink-3", isDark ? "#9a9186" : "#766e64"),
     accent: pick("--tau-accent", isDark ? "#d97757" : "#b55233"),

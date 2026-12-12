@@ -49,7 +49,7 @@ function EditingBadge() {
   return (
     <span
       data-document-badge
-      className="bg-accent text-surface absolute top-2 right-2 rounded-[6px] px-1.5 text-[11px] leading-5"
+      className="bg-accent text-ink-inverse absolute top-2 right-2 rounded-[6px] px-1.5 text-[11px] leading-5"
     >
       {t("editing")}
     </span>

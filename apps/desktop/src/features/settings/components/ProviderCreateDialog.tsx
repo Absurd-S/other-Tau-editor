@@ -152,7 +152,7 @@ export function ProviderCreateDialog({
                 </span>
               </span>
             </button>
-            <div className="bg-line h-px" role="separator" />
+            <div className="bg-line-1 h-px" role="separator" />
             {loading ? (
               <div className="text-tau-meta text-ink-3 px-2.5 py-3">{llmText("ui.loading3")}</div>
             ) : filtered.length === 0 ? (

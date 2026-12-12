@@ -416,7 +416,7 @@ export function PluginFlashcardAiCreation({
           setGenOptions(prev => ({ ...prev, extraInstruction: event.target.value }))
         }
         placeholder={flashcardTranslator.t("generation.extraInstructionPlaceholder")}
-        className="border-line-1 bg-surface text-ink-1 placeholder:text-ink-4 w-full rounded-[10px] border px-3 py-2 text-[12px] outline-none"
+        className="border-line-1 bg-surface text-ink-1 placeholder:text-ink-3 w-full rounded-[10px] border px-3 py-2 text-[12px] outline-none"
       />
     </div>
   );

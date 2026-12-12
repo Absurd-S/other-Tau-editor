@@ -79,7 +79,7 @@ function SwipeRow(props: {
         type="button"
         aria-label={t("history.delete")}
         onClick={props.onDelete}
-        className="bg-danger absolute inset-y-0 right-0 grid w-[72px] place-items-center text-white"
+        className="bg-danger text-ink-inverse absolute inset-y-0 right-0 grid w-[72px] place-items-center"
       >
         <Trash2 size={18} aria-hidden="true" />
       </button>

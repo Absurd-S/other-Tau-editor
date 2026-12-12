@@ -60,7 +60,7 @@ export function VoiceCaptureCard(props: VoiceCaptureCardProps) {
             "shadow-float flex items-center justify-center rounded-full transition-all duration-150 ease-tau-out",
             fromTop ? "mt-4" : "mb-4",
             cancelArmed
-              ? "bg-danger h-[64px] w-[64px] text-white"
+              ? "bg-danger text-ink-inverse h-[64px] w-[64px]"
               : "bg-surface text-ink-2 h-12 w-12"
           )}
         >

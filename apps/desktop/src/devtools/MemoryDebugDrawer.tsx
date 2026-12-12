@@ -158,7 +158,7 @@ export function MemoryDebugDrawer({
           {view === "overview" && snapshot.data && <Overview snapshot={snapshot.data} now={now} />}
           {view === "overview" && snapshot.data && snapshot.data.data.portrait.length > 0 && (
             <section className="mb-3 flex flex-col gap-1">
-              <h3 className="text-ink-2 text-tau-caption px-2.5 font-medium">用户总述</h3>
+              <h3 className="text-ink-2 text-tau-micro px-2.5 font-medium">用户总述</h3>
               {snapshot.data.data.portrait.map((line, index) => (
                 <p
                   key={index}
@@ -168,7 +168,7 @@ export function MemoryDebugDrawer({
                   )}
                 >
                   {line.text}
-                  <span className="text-ink-3 text-tau-caption ml-2">
+                  <span className="text-ink-3 text-tau-micro ml-2">
                     依据 {line.modelIds.join("、")}
                     {line.stale ? " · 依据已变化" : ""}
                   </span>
@@ -182,7 +182,7 @@ export function MemoryDebugDrawer({
             view === "overview") && (
             <div className="flex flex-col gap-1">
               {view === "overview" && (
-                <h3 className="text-ink-2 text-tau-caption px-2.5 font-medium">最新沉淀</h3>
+                <h3 className="text-ink-2 text-tau-micro px-2.5 font-medium">最新沉淀</h3>
               )}
               {list.map(item => {
                 const layer = "layer" in item ? item.layer : "episode";
@@ -210,7 +210,7 @@ export function MemoryDebugDrawer({
                         </span>
                       </div>
                       <p className="text-ink-2 text-tau-meta mt-0.5">{item.text}</p>
-                      <div className="text-ink-3 text-tau-caption mt-1 flex items-center gap-3">
+                      <div className="text-ink-3 text-tau-micro mt-1 flex items-center gap-3">
                         <span>{kindLabel[item.kind]}</span>
                         <span>观测于 {formatTime(item.observedAt)}</span>
                         <span>
@@ -219,7 +219,7 @@ export function MemoryDebugDrawer({
                             : `${item.evidenceCount} 条依据 · ${item.sourceKinds.join("、")}`}
                         </span>
                       </div>
-                      <p className="text-ink-3 text-tau-caption mt-0.5">
+                      <p className="text-ink-3 text-tau-micro mt-0.5">
                         沉淀于 {formatTime(item.updatedAt)}
                         {item.expiresAt !== null && item.expiresAt <= now
                           ? " · 已过期，等待后台整理"
@@ -237,7 +237,7 @@ export function MemoryDebugDrawer({
                 );
               })}
               {snapshot.data && view !== "overview" && list.length === snapshot.data.data.limit && (
-                <p className="text-ink-3 text-tau-caption px-2.5 py-2">
+                <p className="text-ink-3 text-tau-micro px-2.5 py-2">
                   显示最近更新的 {snapshot.data.data.limit} 项
                 </p>
               )}
@@ -272,7 +272,7 @@ function Overview({ snapshot, now }: { snapshot: MemoryDebugSnapshot; now: numbe
   return (
     <div className="text-tau-meta space-y-4 pb-4">
       <section>
-        <h3 className="text-ink-2 text-tau-caption mb-1.5 font-medium">当前处理</h3>
+        <h3 className="text-ink-2 text-tau-micro mb-1.5 font-medium">当前处理</h3>
         <div className="text-ink-1 flex items-center gap-2">
           <Activity className="text-accent size-4" aria-hidden />
           <span>{statusOf(snapshot)}</span>
@@ -300,7 +300,7 @@ function Overview({ snapshot, now }: { snapshot: MemoryDebugSnapshot; now: numbe
         )}
       </section>
       <section>
-        <h3 className="text-ink-2 text-tau-caption mb-1.5 font-medium">本地向量索引</h3>
+        <h3 className="text-ink-2 text-tau-micro mb-1.5 font-medium">本地向量索引</h3>
         <p className="text-ink-2">
           {vectors.configured
             ? `${vectors.model} · ${vectors.ready ? "模型就绪" : "模型未就绪"}`
@@ -323,11 +323,11 @@ function Overview({ snapshot, now }: { snapshot: MemoryDebugSnapshot; now: numbe
         )}
       </section>
       {!!data.counts.excluded && (
-        <p className="text-ink-3 text-tau-caption">
+        <p className="text-ink-3 text-tau-micro">
           另有 {data.counts.excluded} 条记录不参与个人记忆召回。
         </p>
       )}
-      <p className="text-ink-3 text-tau-caption">
+      <p className="text-ink-3 text-tau-micro">
         最近推送 {formatTime(snapshot.capturedAt)} · 只读查看，展开条目核对出处
       </p>
     </div>
@@ -378,10 +378,7 @@ function Detail({
           {episode.evidence.map((evidence, index) => (
             <p
               key={`${evidence.kind}:${evidence.id}:${evidence.anchor}:${index}`}
-              className={cn(
-                "text-tau-caption mt-1",
-                evidence.available ? "text-ink-3" : "text-warn"
-              )}
+              className={cn("text-tau-micro mt-1", evidence.available ? "text-ink-3" : "text-warn")}
             >
               {evidence.available ? "证据" : "原文暂不可核对"} ·{" "}
               {evidence.title ?? `${evidence.kind} ${evidence.id}`} · {evidence.quote}
@@ -400,7 +397,7 @@ function Events({ events }: { events: MemoryDebugSnapshot["events"] }) {
       {events.map((event, index) => (
         <div
           key={`${event.at}:${event.area}:${index}`}
-          className="text-tau-caption flex items-start gap-2 px-2 py-1.5"
+          className="text-tau-micro flex items-start gap-2 px-2 py-1.5"
         >
           {event.level === "error" ? (
             <CircleAlert className="text-danger mt-0.5 size-3.5 shrink-0" aria-hidden />

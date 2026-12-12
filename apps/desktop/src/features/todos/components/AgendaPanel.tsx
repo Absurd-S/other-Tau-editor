@@ -987,7 +987,7 @@ function AgendaRow({
             className={cn(
               "inline-flex size-[17px] items-center justify-center rounded-[5px] border transition-colors",
               batchChecked
-                ? "border-accent bg-accent text-white"
+                ? "border-accent bg-accent text-ink-inverse"
                 : "border-ink-3/70 bg-surface hover:border-accent"
             )}
           >

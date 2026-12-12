@@ -110,7 +110,7 @@ export function WhiteboardCollaborationBar({
 
   return (
     <div
-      className="text-tau-caption text-ink-2 flex min-h-8 items-center gap-2 px-3 py-1"
+      className="text-tau-sm text-ink-2 flex min-h-8 items-center gap-2 px-3 py-1"
       role={status.tone === "error" ? "alert" : "status"}
     >
       <StatusDot tone={status.tone} />
