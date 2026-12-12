@@ -1248,7 +1248,7 @@ it.runIf(!!process.env.TAU_REAL_SYNC_SOURCE)(
   }
 );
 
-it("移动资源调度按规范排除身份跳过字节，恢复后重新进入真实SQL候选", async () => {
+it("移动资源清单超过原生查询预算时，排除项恢复后仍能按本地分片找回", async () => {
   const path = directory("mobile-resource-exclusion"),
     db = new Database(join(path, "main.db"));
   cleanup.push(() => {
@@ -1277,6 +1277,10 @@ it("移动资源调度按规范排除身份跳过字节，恢复后重新进入�
   db.prepare(
     "INSERT INTO resource_sync_blacklist(file_name,resource_id,create_time,update_time)VALUES('original.bin',?,1,1)"
   ).run(id);
+  // 旧库的缓存哈希曾撑破原生只读 SQL 的 64 KiB 上限，导致整轮调度失败。
+  db.prepare("DELETE FROM resource_local_files WHERE blob_id=?").run(id);
+  const chunks = Array.from({ length: 1024 }, (_, index) => hash(Buffer.from(String(index))));
+  chunks.push(hash(readFileSync(file)));
   const unavailable = async () => {
     throw new Error("native transport unavailable");
   };
@@ -1292,13 +1296,17 @@ it("移动资源调度按规范排除身份跳过字节，恢复后重新进入�
         tables: ["resource_blobs", "resource_local_files", "resource_sync_blacklist"],
       },
     },
-    { rows: async sql => db.prepare(sql).all() as Record<string, unknown>[] },
+    {
+      async rows(sql) {
+        if (Buffer.byteLength(sql) > 64 * 1024) throw new Error("REPLICA_QUERY_INVALID");
+        return db.prepare(sql).all() as Record<string, unknown>[];
+      },
+    },
     { get: async () => undefined, putImmutable: unavailable, list: async () => ({ names: [] }) },
     () => undefined,
     async <T>(_command: string, args: { payload: unknown }): Promise<T> => {
       const payload = args.payload as { action: string };
-      if (payload.action === "cacheInventory")
-        return { usedBytes: 8, blobs: [id], chunks: [] } as T;
+      if (payload.action === "cacheInventory") return { usedBytes: 8, blobs: [], chunks } as T;
       return unavailable();
     }
   );

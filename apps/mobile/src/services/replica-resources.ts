@@ -3,7 +3,7 @@ import {
   REPLICA_RESOURCE_PAGE_LIMIT,
   replicaResourcePageBudget,
   replicaResourcePageSql,
-  replicaResourceUploadSql,
+  type ReplicaResourceInventory,
   replicaResourcePrefetchSql,
   readReplicaResourceInventory,
   ReplicaResourceDownloads,
@@ -421,6 +421,44 @@ export class MobileReplicaResources {
       this.check
     );
   }
+  private async uploadCandidates(fact: string, inventory: ReplicaResourceInventory) {
+    // 原生查询有独立的 SQL 长度预算，缓存和已完成集合只能在分页结果上做交集。
+    const blobs = new Set(inventory.blobs);
+    const chunks = new Set(inventory.chunks);
+    const candidates = new Set<string>();
+    let after: bigint | undefined;
+    for (;;) {
+      const rows = await this.endpoint.rows(`WITH page AS MATERIALIZED (
+          SELECT rowid AS position, id, length(CAST(manifest AS BLOB)) AS bytes
+          FROM resource_blobs WHERE ${after === undefined ? "" : `rowid > ${after} AND `}${fact}
+          ORDER BY rowid LIMIT 512
+        ), bounded AS (
+          SELECT position, SUM(bytes) OVER (ORDER BY position) AS bytes FROM page
+        )
+        SELECT b.rowid AS position, b.id, f.blob_id AS local,
+          CASE WHEN f.blob_id IS NULL THEN json_extract(b.manifest,'$.chunks') END AS chunks
+        FROM bounded JOIN resource_blobs b ON b.rowid=bounded.position
+        LEFT JOIN resource_local_files f ON f.blob_id=b.id
+        WHERE bounded.bytes<=${4 * 1024 * 1024} OR position=(SELECT min(position) FROM page)
+        ORDER BY position`);
+      if (!rows.length) return candidates;
+      for (const row of rows) {
+        if (typeof row.position !== "bigint" && !Number.isSafeInteger(row.position))
+          throw new Error("RESOURCE_INVALID: 资源分页位置无效");
+        const position = BigInt(row.position as number | bigint);
+        if (after !== undefined && position <= after)
+          throw new Error("RESOURCE_INVALID: 资源分页没有前进");
+        after = position;
+        const id = resourceReferenceId(`tau-resource:${row.id}`);
+        if (this.completed.has(id)) continue;
+        if (row.local === id || blobs.has(id)) candidates.add(id);
+        else if (chunks.size && typeof row.chunks === "string") {
+          const parts = JSON.parse(row.chunks) as ChunkManifest["chunks"];
+          if (parts.some(part => chunks.has(part.sha256))) candidates.add(id);
+        }
+      }
+    }
+  }
   async sync(
     limit = REPLICA_RESOURCE_PAGE_LIMIT,
     context?: ReplicaResourceSyncContext
@@ -455,9 +493,17 @@ export class MobileReplicaResources {
     }
     for (const id of this.recheckUploads) this.completed.delete(id);
     this.recheckUploads.clear();
-    const rows = await this.endpoint.rows(
-      replicaResourcePageSql(limit, fact, replicaResourceUploadSql(inventory, this.completed))
-    );
+    const candidates = await this.uploadCandidates(fact, inventory);
+    const page = [...candidates].slice(0, limit);
+    const rows = page.length
+      ? await this.endpoint.rows(
+          replicaResourcePageSql(
+            limit,
+            fact,
+            `resource_blobs.id IN(SELECT value FROM json_each('${JSON.stringify(page)}'))`
+          )
+        )
+      : [];
     const withinBudget = replicaResourcePageBudget();
     let examined = 0;
     for (const row of rows) {
@@ -477,27 +523,11 @@ export class MobileReplicaResources {
         this.failures.set(id, error instanceof Error ? error.message : String(error));
       }
     }
-    const outstanding = `${fact} AND (${replicaResourceUploadSql(inventory, this.completed)})`;
-    const count = (
-      await this.endpoint.rows(`SELECT count(*) AS total FROM resource_blobs WHERE ${outstanding}`)
-    )[0]?.total;
-    const pending = Number(count);
-    if (
-      (typeof count !== "number" && typeof count !== "bigint") ||
-      !Number.isSafeInteger(pending) ||
-      pending < 0
-    )
-      throw new Error("RESOURCE_INVALID: 资源数量回执无效");
-    const failed: { id: string; error: string }[] = [];
-    for (const [id, error] of this.failures)
-      if (
-        (
-          await this.endpoint.rows(
-            `SELECT 1 FROM resource_blobs WHERE id='${id}' AND ${outstanding}`
-          )
-        ).length
-      )
-        failed.push({ id, error });
+    const outstanding = examined ? await this.uploadCandidates(fact, inventory) : candidates;
+    const pending = outstanding.size;
+    const failed = [...this.failures]
+      .filter(([id]) => outstanding.has(id))
+      .map(([id, error]) => ({ id, error }));
     if (examined && !pending && !failed.length) await this.trimCache();
     const allowed = () =>
       this.canIdlePrefetch() &&
