@@ -172,6 +172,117 @@ const namespace = { source: "library", epoch: "capture-conversion" },
   actor = "native-source";
 const logical = (store: ReplicaStore) => canonicalJson(store.logicalRows());
 
+it.each([false, true])(
+  "本机捕获转换不提前确认待应用的远端事实，并拒绝未捕获写入（越界写入：%s）",
+  async untracked => {
+    const driver = new ReplicaDriver(),
+      remoteDriver = new ReplicaDriver();
+    const sql = "CREATE TABLE capture_fact(id TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL)";
+    driver.db.exec(sql + ";INSERT INTO capture_fact VALUES('seed','initial')");
+    remoteDriver.db.exec(sql);
+    const policies = { capture_fact: {} };
+    const source = await ReplicaStore.open(driver, { ...namespace, actor }, policies);
+    const remote = await ReplicaStore.open(
+      remoteDriver,
+      { ...namespace, actor: "remote" },
+      policies,
+      source.checkpoint()
+    );
+    let planner: CapturedSourcePlanner | undefined;
+    try {
+      // 真机在接收完成、应用前暂停；恢复后的本机写入先进入捕获队列。
+      remote.write(() => remoteDriver.db.exec("INSERT INTO capture_fact VALUES('remote','peer')"));
+      await source.receive(remote.frames()[0]!);
+      const configuration = {
+        sourceId: namespace.source,
+        generation: "generation",
+        epoch: namespace.epoch,
+        actor,
+        profileHash: source.profile.hash,
+        tables: ["capture_fact"],
+      };
+      driver.db
+        .prepare(
+          "INSERT INTO replica_capture_state VALUES('main',?,(SELECT schema_version FROM pragma_schema_version))"
+        )
+        .run(JSON.stringify(configuration));
+      const capture = (sql: string) => {
+        driver.start(["capture_fact"]);
+        driver.db.exec(sql);
+        const bytes = driver.take();
+        driver.stop();
+        return bytes;
+      };
+      const bytes = capture("INSERT INTO capture_fact VALUES('local','phone')"),
+        inverse = capture("DELETE FROM capture_fact WHERE id='local'"),
+        digest = createHash("sha256").update(bytes).digest("hex");
+      driver.db.transaction(() => driver.applyCaptured(bytes))();
+      if (untracked) driver.db.exec("UPDATE capture_fact SET value='untracked' WHERE id='seed'");
+      driver.db
+        .prepare("INSERT INTO replica_capture_batches VALUES(1,'local',?,?,1,?)")
+        .run(JSON.stringify(configuration), bytes.length, digest);
+      driver.db.prepare("INSERT INTO replica_capture_parts VALUES(1,0,?,?)").run(bytes, digest);
+      let confirmed = false;
+      planner = new CapturedSourcePlanner(
+        {
+          observe: async () => ({ stamp: String(confirmed), pending: !confirmed }),
+          snapshot: async () => ({ stamp: String(confirmed), image: driver.db.serialize() }),
+          tail: async () => ({ status: "snapshot-required" }),
+          inverse: async () => inverse,
+          commit: async input => {
+            driver.db.transaction(() => {
+              driver.applyCaptured(input.bytes);
+              driver.db.exec(
+                "DELETE FROM replica_capture_parts;DELETE FROM replica_capture_batches"
+              );
+            })();
+            confirmed = true;
+            return String(confirmed);
+          },
+          check() {},
+        },
+        {
+          configuration,
+          policies,
+          createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
+        }
+      );
+      if (untracked) {
+        await expect(planner.convert()).rejects.toThrow("未进入复制事务的写入");
+        expect(confirmed).toBe(false);
+        return;
+      }
+      expect(await planner.convert()).toMatchObject({ status: "committed", converted: 1 });
+      expect(driver.db.prepare("SELECT id FROM capture_fact ORDER BY id").pluck().all()).toEqual([
+        "local",
+        "seed",
+      ]);
+      expect(
+        driver.db
+          .prepare("SELECT status FROM replica_applications WHERE event_id='remote#1'")
+          .pluck()
+          .get()
+      ).not.toBe("applied");
+      source.invalidatePlanning();
+      source.reconcile();
+      expect(driver.db.prepare("SELECT id,value FROM capture_fact ORDER BY id").all()).toEqual([
+        { id: "local", value: "phone" },
+        { id: "remote", value: "peer" },
+        { id: "seed", value: "initial" },
+      ]);
+      await remote.receive(
+        source.frames().find(frame => !Buffer.from(frame).equals(Buffer.from(remote.frames()[0]!)))!
+      );
+      remote.reconcile();
+      expect(logical(remote)).toBe(logical(source));
+    } finally {
+      await planner?.close();
+      source.close();
+      remote.close();
+    }
+  }
+);
+
 it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
   "真实原生积压按原事务观察转事件，CAS、确认故障与退出不吞批次且多端增量和完整重放一致",
   async () => {
@@ -909,7 +1020,8 @@ it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
       }>) {
         peer.writeFieldObject(object.kind, object.hash, object.bytes);
       }
-      expect(await peer.receive(legacy, 2)).toBe("known");
+      expect(await peer.receive(legacy, 2)).toBe("incompatible");
+      expect(await peer.receive(legacy, 1)).toBe("known");
       expect(await peer.receive(frame, 1)).toBe("known");
       peer.reconcile();
       const received = target.db.prepare("SELECT body FROM large_fact").pluck().get() as Buffer;

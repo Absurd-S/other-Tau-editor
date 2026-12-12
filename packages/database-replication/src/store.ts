@@ -1437,11 +1437,25 @@ export class ReplicaStore {
     body: (database: Database.Database) => T,
     admit?: (event: ReplicaEvent | undefined) => undefined
   ): T {
+    return this.writeTransaction(body, admit, false);
+  }
+  /** 原生捕获只提交元数据，远端事实必须留给包含物理变更的接收提交。 */
+  applyCaptured(bytes: Uint8Array): void {
+    this.writeTransaction(() => this.driver.applyCaptured(bytes), undefined, true);
+  }
+  private writeTransaction<T>(
+    body: (database: Database.Database) => T,
+    admit: ((event: ReplicaEvent | undefined) => undefined) | undefined,
+    captured: boolean
+  ): T {
     if (this.#depth) {
-      if (admit) throw new Error("REPLICA_TRANSACTION_ACTIVE: 核准写入不能嵌套");
+      if (admit || captured) throw new Error("REPLICA_TRANSACTION_ACTIVE: 核准写入不能嵌套");
       return this.driver.db.transaction(() => body(this.driver.db))();
     }
-    this.reconcile();
+    if (captured) {
+      this.driver.db.transaction(() => this.verifyStoredFacts())();
+      this.#verifiedFactsStamp = this.driver.stamp();
+    } else this.reconcile();
     let event: ReplicaEvent | undefined;
     let verifiedStamp: string | undefined;
     let writtenStamp: string | undefined;
@@ -1465,11 +1479,13 @@ export class ReplicaStore {
         throw new Error("复制事务要求启用外键");
       const state = this.state();
       const checkpoint = this.#history.checkpoint(state.checkpoint);
-      const canSettle = !this.driver.db
-        .prepare(
-          "SELECT 1 FROM replica_applications WHERE status IN ('waiting','conflict') LIMIT 1"
-        )
-        .get();
+      const canSettle =
+        !captured &&
+        !this.driver.db
+          .prepare(
+            "SELECT 1 FROM replica_applications WHERE status IN ('waiting','conflict') LIMIT 1"
+          )
+          .get();
       const knownSequence = this.driver.db
         .prepare("SELECT COALESCE(MAX(sequence),0) FROM replica_events WHERE actor=?")
         .pluck()
@@ -1631,7 +1647,7 @@ export class ReplicaStore {
         ...(event?.mutations.map(mutation => mutation.row.table) ?? []),
         ...projected,
       ]);
-    this.reconcile();
+    if (!captured) this.reconcile();
     return result;
   }
   frames(): Uint8Array[] {
@@ -2241,6 +2257,23 @@ export class ReplicaStore {
       return this.prepareOnce(false, error.adoption);
     }
   }
+  private verifyStoredFacts(): void {
+    if (this.#verifiedFactsStamp === this.driver.stamp() && this.#factMirror) return;
+    this.#publicationReplayRequired = true;
+    this.#eventWindow?.clear();
+    this.#factMirror?.close();
+    this.#factMirror = undefined;
+    const local = assertStoredReplicaFacts(
+      this.driver,
+      this.profile,
+      this.rowStorage,
+      this.codecs,
+      this.#localScope
+    );
+    this.#factMirror = createFactMirror(this.driver, this.profile, (table, values) =>
+      local.isKnownLocal(table, values)
+    );
+  }
   private prepareOnce(
     allowWindow: boolean,
     adoption?: LocalAdoption,
@@ -2251,22 +2284,7 @@ export class ReplicaStore {
       throw new Error("复制规划不能在业务事务内执行");
     const before = this.driver.stamp();
     const data = this.driver.db.transaction(() => {
-      if (this.#verifiedFactsStamp !== before || !this.#factMirror) {
-        this.#publicationReplayRequired = true;
-        this.#eventWindow?.clear();
-        this.#factMirror?.close();
-        this.#factMirror = undefined;
-        const local = assertStoredReplicaFacts(
-          this.driver,
-          this.profile,
-          this.rowStorage,
-          this.codecs,
-          this.#localScope
-        );
-        this.#factMirror = createFactMirror(this.driver, this.profile, (table, values) =>
-          local.isKnownLocal(table, values)
-        );
-      }
+      this.verifyStoredFacts();
       const state = this.state();
       const hasPublications = Boolean(
         this.driver.db.prepare("SELECT 1 FROM replica_publications LIMIT 1").get()

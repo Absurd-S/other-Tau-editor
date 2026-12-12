@@ -525,8 +525,7 @@ export class CapturedSourcePlanner {
         if (batch.length > (this.options.maxBytes ?? maxCaptureBytes))
           throw new Error("单份原生捕获超过本轮转换预算，原批次保留");
         const bytes = readBytes(driver, batch);
-        if (!replayLocalCapture(store, bytes, this.options.policies))
-          store.write(() => driver.applyCaptured(bytes));
+        if (!replayLocalCapture(store, bytes, this.options.policies)) store.applyCaptured(bytes);
         raw.push(bytes);
         receipts.push({
           id: batch.id,
