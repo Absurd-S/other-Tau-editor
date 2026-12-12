@@ -181,7 +181,16 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
               </p>
             )}
 
-            <div className="flex gap-2">
+            <div className="space-y-2">
+              <ActionButton
+                emphasis
+                label={syncTranslator.t(pending ? "pair.continue" : "pair.add")}
+                busy={busy}
+                disabled={
+                  busy || !loaded || !plugins || (!pending && (!name.trim() || !pairing.trim()))
+                }
+                onClick={() => void run()}
+              />
               {(pending || operation?.retained) && (
                 <ActionButton
                   emphasis={false}
@@ -197,15 +206,6 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
                   onClick={() => void read()}
                 />
               )}
-              <ActionButton
-                emphasis
-                label={syncTranslator.t(pending ? "pair.continue" : "pair.add")}
-                busy={busy}
-                disabled={
-                  busy || !loaded || !plugins || (!pending && (!name.trim() || !pairing.trim()))
-                }
-                onClick={() => void run()}
-              />
             </div>
           </div>
         )}

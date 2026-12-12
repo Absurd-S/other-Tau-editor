@@ -21,7 +21,9 @@ export function ActionButton(props: {
           : "border-line-1 bg-surface text-ink-1 shadow-card border"
       }`}
     >
-      {props.busy && <LoaderCircle size={17} className="animate-spin" aria-hidden="true" />}
+      {props.busy && (
+        <LoaderCircle size={17} className="shrink-0 animate-spin" aria-hidden="true" />
+      )}
       {props.label}
     </button>
   );
