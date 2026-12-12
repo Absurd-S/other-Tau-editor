@@ -14,13 +14,16 @@ impl Fixture {
     }
     fn request(&self) -> ReplicaLibraryRequest {
         ReplicaLibraryRequest {
-            id: "stable-candidate".into(),
+            // 租约按库名和代次释放进程内暂存，不能清掉并行用例的上传。
+            id: self.0.file_name().unwrap().to_str().unwrap().to_owned(),
             name: "paired.db".into(),
             intent: "a".repeat(64),
         }
     }
     fn database(&self) -> PathBuf {
-        self.0.join("replica-candidates/stable-candidate/data.db")
+        candidate_path(&self.0, &self.request())
+            .unwrap()
+            .join("data.db")
     }
 }
 impl Drop for Fixture {
@@ -238,6 +241,22 @@ fn native_replica_library_ports() {
         println!("TAU_NATIVE_CANDIDATE_REPLY:{reply}");
         std::io::stdout().flush().unwrap();
     }
+}
+
+#[test]
+fn retry_after_interrupted_claim_keeps_the_first_owner_and_existing_files() {
+    // Android 拒绝硬链接时，旧请求只留下暂存文件，续接不能覆盖已确认的归属。
+    let fixture = Fixture::new();
+    let request = fixture.request();
+    let path = candidate_path(&fixture.0, &request).unwrap();
+    fs::create_dir_all(&path).unwrap();
+    let pending = path.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&pending, b"interrupted").unwrap();
+
+    let prepared = candidate(&fixture.0, &request).unwrap();
+    claim_file_in(&prepared, "candidate.json", b"other owner", &fixture.0).unwrap();
+    verify_candidate(&prepared, &request).unwrap();
+    assert_eq!(fs::read(pending).unwrap(), b"interrupted");
 }
 
 #[test]

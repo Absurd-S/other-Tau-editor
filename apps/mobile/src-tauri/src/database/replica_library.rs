@@ -78,16 +78,34 @@ pub(super) fn claim_file_in(
         options.mode(0o600);
     }
     let mut file = options.open(&temporary).map_err(|e| e.to_string())?;
-    file.write_all(bytes).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    // 原意图与文件归属只认领一次；并发请求不能覆盖已确认记录。
-    match fs::hard_link(&temporary, directory.join(name)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.to_string()),
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        let target = directory.join(name);
+        // Android 沙盒拒绝硬链接。排他重命名保证并发认领不能覆盖原标记。
+        #[cfg(target_os = "android")]
+        {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            renameat_with(CWD, &temporary, CWD, &target, RenameFlags::NOREPLACE)?;
+        }
+        #[cfg(not(target_os = "android"))]
+        fs::hard_link(&temporary, target)?;
+        Ok::<_, std::io::Error>(())
+    })();
+    match result {
+        Ok(()) => {
+            #[cfg(not(target_os = "android"))]
+            fs::remove_file(&temporary).map_err(|e| e.to_string())?;
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(format!("REPLICA_CANDIDATE_IO: 无法写入配对标记：{error}"));
+            }
+        }
     }
-    sync_directory(directory)?;
-    fs::remove_file(temporary).map_err(|e| e.to_string())
+    sync_directory(directory)
 }
 
 fn claim_ownership(directory: &Path, name: &str, id: &str) -> Result<(), String> {
