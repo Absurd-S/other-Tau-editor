@@ -1187,9 +1187,11 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
       registrations: secrets.registrations,
       check: () => undefined,
     };
+    db.exec("CREATE TABLE unclassified_input(value TEXT)");
     await expect(requestDesktopReplicaRegistration(input)).rejects.toBeInstanceOf(
       MainReplicationNotReady
     );
+    db.exec("DROP TABLE unclassified_input");
     expect(raw()).toEqual(before);
     expect(db.prepare("SELECT * FROM pdfs").get()).toEqual(originalPdf);
     expect(db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get()).toEqual(
@@ -1669,6 +1671,7 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
   });
   try {
     left.register("complete-source.db", registration("left", false));
+    source.exec("CREATE TABLE unclassified_input(value TEXT)");
     const untouched = source.serialize();
     await expect(
       left.open("complete-source.db", source, {
@@ -1688,12 +1691,7 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     ).rejects.toBeInstanceOf(MainReplicationNotReady);
     expect(await secrets.registrations.readGeneration("complete-source")).toBeUndefined();
     expect(source.serialize().equals(untouched)).toBe(true);
-    // 合成测试库没有历史坏材料；显式注入原声明只用于核验组合，不开放产品门禁。
-    const policies = (catalog: readonly TableDefinition[]) => {
-      const audit = auditMainReplicationCatalog(catalog);
-      expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
-      return audit.policies;
-    };
+    source.exec("DROP TABLE unclassified_input");
     // 普通连接最初使用number，首次准备接管后会使用bigint，不能误报结构变化。
     source.defaultSafeIntegers(false);
     sourceHost.databases.set("complete-source.db", source);
@@ -1716,7 +1714,6 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
         generation,
         enrollment,
         registrations: secrets.registrations,
-        policies,
         check: () => undefined,
       });
     const restore = (
@@ -1731,7 +1728,6 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
         generation,
         host,
         registrations: secrets.registrations,
-        policies,
         resourceDirectory: join(dirname(database.name), "resources"),
         provider: async () => provider,
         assertCurrentSchema: () => assertCurrentMainSchema(database),
@@ -1743,7 +1739,6 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
         generation: "complete-source",
         registrations: secrets.registrations,
         enrollment: { initialization: "create", providerId: request.providerId },
-        policies,
         check: () => {
           if (++schemaChecks === 2)
             source.exec("CREATE TABLE unexpected_schema_change(value TEXT)");
@@ -2085,8 +2080,8 @@ it("空桌面目标沿普通配对登记原子取得来源身份，原基线与�
       pairing: replicaPairing(active),
     };
     const untouched = target.serialize();
-    await expect(enroll(target, "pair-right", enrollment)).rejects.toBeInstanceOf(
-      MainReplicationNotReady
+    await expect(enroll(target, "pair-right", enrollment)).rejects.toThrow(
+      "REPLICA_PROFILE_CHANGED"
     );
     expect(target.serialize().equals(untouched)).toBe(true);
     expect(await secrets.registrations.readGeneration("pair-right")).toBeUndefined();
@@ -2418,7 +2413,7 @@ it("普通主库门禁、旧队列缺登记和active基线缺失均在恢复前�
     const before = database.serialize();
     await expect(
       inspectMainReplicaRegistration(database, library.generation, secrets.registrations)
-    ).rejects.toMatchObject({ name: "MainReplicationNotReady" });
+    ).rejects.toThrow("REPLICA_PROFILE_PATH_INVALID");
     expect(database.serialize().equals(before)).toBe(true);
     const selected = (catalog: readonly TableDefinition[]) =>
       Object.fromEntries(
@@ -3001,7 +2996,7 @@ it.runIf(process.env.TAU_REPLICA_REGISTRATION_STRESS === "1")(
 );
 
 it.runIf(!!process.env.TAU_MOBILE_REGISTRATION_LIBRARY)(
-  "真实全库的原生登记观察与桌面结构一致，完整门禁拒绝且原字节保留",
+  "真实全库的原生登记观察与桌面结构一致，错误登记指纹被拒绝且原字节保留",
   async () => {
     const directory = resolve(
       "../../output/replica-business/mobile-registration-library",
@@ -3045,8 +3040,7 @@ it.runIf(!!process.env.TAU_MOBILE_REGISTRATION_LIBRARY)(
       expect(catalog.length).toBeGreaterThan(0);
       expect(catalog).toEqual(readReplicationCatalog(db));
       const audit = auditMainReplicationCatalog(catalog);
-      expect(audit.issues.some(issue => issue.code === "pending")).toBe(true);
-      // 全库门禁先于profile编译；待接管表尚无可发布profile，登记值仅用于拒绝路径。
+      expect(audit.issues).toEqual([]);
       const value = canonicalJson({
         format: "tau-replica-registration",
         version: 1,
@@ -3072,7 +3066,7 @@ it.runIf(!!process.env.TAU_MOBILE_REGISTRATION_LIBRARY)(
       });
       await expect(
         inspectMainReplicaRegistrationObservation({ ...raw, catalog }, registrations)
-      ).rejects.toBeInstanceOf(MainReplicationNotReady);
+      ).rejects.toThrow("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
       await expect(
         inspectMainReplicaRegistrationObservation(
           { ...raw, catalog, schemaRevision: SCHEMA_REVISION + 1 },
@@ -3087,7 +3081,7 @@ it.runIf(!!process.env.TAU_MOBILE_REGISTRATION_LIBRARY)(
         tables: catalog.length,
         classified: audit.classified,
         pending: audit.issues.filter(issue => issue.code === "pending").length,
-        fullGateRetained: true,
+        mismatchedProfileRejected: true,
         nativeCatalogEqualsDesktop: true,
       };
     } finally {
@@ -3170,8 +3164,7 @@ it.runIf(process.env.TAU_REPLICA_CANDIDATE_STRESS === "1")(
         const catalog = resolveReplicationCatalog(observation.catalog);
         tables = catalog.length;
         const audit = auditMainReplicationCatalog(catalog);
-        expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
-        expect(audit.issues.some(issue => issue.code === "pending")).toBe(true);
+        expect(audit.issues).toEqual([]);
         const db = new Database(file, { readonly: true, fileMustExist: true });
         try {
           const facts = catalog.filter(
