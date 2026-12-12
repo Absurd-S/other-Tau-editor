@@ -2,6 +2,7 @@ import { BoardElement, Operation, Selection, SetNodePatch } from "../types";
 import type Board from "../Board";
 import { boardFlag } from "../constants/boardIdentity";
 import BoardOperations from "./BoardOperations";
+import { patchSketch } from "./sketch/patch";
 import SpatialHitIndex, { getHitTestChildren } from "./SpatialHitIndex";
 import { TreePath as SlatePath } from "./TreePath";
 
@@ -411,12 +412,30 @@ export class BoardUtil {
     return operations;
   }
 
-  /**
-   * 获取元素属性变化
-   * @param oldElement 旧元素
-   * @param newElement 新元素
-   * @returns 变化的属性
-   */
+  /** 属性组件可能连续用同一份渲染快照提交，只把本次编辑的字段带到最新节点。 */
+  static rebaseElementEdit(
+    base: BoardElement,
+    next: BoardElement,
+    current: BoardElement
+  ): BoardElement {
+    if (base === current) return next;
+    const result = { ...current };
+    const changes = this.getElementChanges(base, next);
+    for (const key of Object.keys(changes)) {
+      if (key === "sketch") {
+        const patch = Object.fromEntries(
+          (["mode", "level", "seed"] as const)
+            .filter(field => base.sketch?.[field] !== next.sketch?.[field])
+            .map(field => [field, next.sketch?.[field]])
+        );
+        result.sketch = patchSketch(current.sketch, patch);
+        if (!result.sketch) delete result.sketch;
+      } else if (Object.hasOwn(next, key)) result[key] = next[key];
+      else delete result[key];
+    }
+    return result;
+  }
+
   private static getElementChanges(
     oldElement: BoardElement,
     newElement: BoardElement
@@ -806,19 +825,49 @@ export class BoardUtil {
     return parent;
   }
 
-  static getElementById(board: Board, id: string): BoardElement | null {
-    let index = this.elementIndexCache.get(board.children);
+  static resolveSelection(
+    children: BoardElement[],
+    selected: BoardElement[],
+    reuseIndex = false
+  ): BoardElement[] {
+    // 框选时复用同一棵树的索引，内容持续变化时找到目标就停止，避免每帧建全量索引。
+    let resolved = reuseIndex ? this.elementIndex(children) : this.elementIndexCache.get(children);
+    if (!resolved) {
+      resolved = new Map();
+      const ids = new Set(selected.map(element => element?.id));
+      const stack = [...children];
+      while (stack.length && resolved.size < ids.size) {
+        const node = stack.pop();
+        if (!node) continue;
+        if (ids.has(node.id)) resolved.set(node.id, node);
+        if (node.children) for (const child of node.children) stack.push(child);
+      }
+    }
+    const result: BoardElement[] = [];
+    for (const element of selected) {
+      const current = resolved.get(element?.id);
+      if (current) result.push(current);
+    }
+    return result;
+  }
+
+  static getElementById(board: Pick<Board, "children">, id: string): BoardElement | null {
+    return this.elementIndex(board.children).get(id) ?? null;
+  }
+
+  private static elementIndex(children: BoardElement[]) {
+    let index = this.elementIndexCache.get(children);
     if (!index) {
       index = new Map();
-      const queue = [...board.children];
+      const queue = [...children];
       for (let at = 0; at < queue.length; at++) {
         const node = queue[at];
         if (!index.has(node.id)) index.set(node.id, node);
-        if (node.children) queue.push(...node.children);
+        if (node.children) for (const child of node.children) queue.push(child);
       }
-      this.elementIndexCache.set(board.children, index);
+      this.elementIndexCache.set(children, index);
     }
-    return index.get(id) ?? null;
+    return index;
   }
 }
 

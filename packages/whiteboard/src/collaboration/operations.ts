@@ -546,6 +546,8 @@ export function patch(
       if (!value || typeof value !== "object" || Array.isArray(value))
         throw new Error("数据补丁无效");
       for (const name of new Set([...Object.keys(node.data ?? {}), ...Object.keys(value)])) {
+        // 已投影到顶层的字段由对应属性写入，data 镜像可能仍是上一次投影。
+        if (codec?.dataProperties?.includes(name)) continue;
         const entry = (value as Record<string, unknown>)[name];
         if (equal(entry, node.data?.[name])) continue;
         if (entry === undefined) unset.add(name);

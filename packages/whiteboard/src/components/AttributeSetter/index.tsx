@@ -1,11 +1,10 @@
-import { useMemoizedFn } from "ahooks";
 import { useRef, useSyncExternalStore } from "react";
 import { useBoard, useSelection, usePresentationState } from "../../hooks";
-import { BoardElement, Operation, type Selection } from "../../types";
+import { BoardElement, type Selection } from "../../types";
 import { SelectionContext } from "../../context";
 import {
   BoardUtil,
-  PathUtil,
+  commitAttributeChange,
   commitElementChanges,
   dropSelectedDescendants,
   getArrangeTargets,
@@ -22,35 +21,6 @@ const AttributeSetterContent = ({ suspended = false }: { suspended?: boolean }) 
   const inspectors = board.extensions?.inspectors ?? {};
 
   const { isPresentationMode } = usePresentationState();
-
-  const onElementChange = useMemoizedFn((newElement: BoardElement) => {
-    if (!selection || suspended) return;
-    const path = PathUtil.getPathByElement(board, newElement);
-    if (!path) return;
-
-    // 注意：newElement 可能带有 children（例如 Frame/Column/mind-node），不能直接 set_node(newElement)。
-    // 这里只允许 patch 当前节点自身属性，结构变化必须用 move/insert/remove 表达。
-    const currentElement = PathUtil.getElementByPath(board, path);
-    if (!currentElement) return;
-
-    const ops: Operation[] = [
-      ...BoardUtil.diffNodePatchOnly(currentElement, newElement, path),
-      {
-        type: "set_selection",
-        properties: selection,
-        newProperties: {
-          ...selection,
-          selectedElements: [newElement],
-        },
-      },
-    ];
-    board.apply(ops);
-  });
-
-  const onMultiElementsChange = useMemoizedFn((newElements: BoardElement[]) => {
-    if (!selection || suspended) return;
-    commitElementChanges(board, newElements);
-  });
 
   if (isPresentationMode) return null;
 
@@ -80,7 +50,9 @@ const AttributeSetterContent = ({ suspended = false }: { suspended?: boolean }) 
         <MultiSelectComponent
           elements={alignElements}
           sketchTargets={validElements}
-          onChange={onMultiElementsChange}
+          onChange={(elements: BoardElement[]) => {
+            if (!suspended) commitElementChanges(board, elements, alignElements);
+          }}
         />
         <MoreMenuButton elements={validElements} />
       </FloatingAttrBar>
@@ -91,6 +63,14 @@ const AttributeSetterContent = ({ suspended = false }: { suspended?: boolean }) 
   if (validElements.length === 1) {
     const element = validElements[0];
 
+    // 导图子节点的属性条也能编辑根节点，回调需保留对应渲染时的基准。
+    const children = board.children;
+    const onElementChange = (next: BoardElement) => {
+      if (suspended) return;
+      const base =
+        element.id === next.id ? element : BoardUtil.getElementById({ children }, next.id);
+      if (base) commitAttributeChange(board, base, next);
+    };
     const Component = inspectors[element.type];
     const tiltMax = board.extensions?.getElementDefinition(element.type)?.interaction?.tilt?.max;
 

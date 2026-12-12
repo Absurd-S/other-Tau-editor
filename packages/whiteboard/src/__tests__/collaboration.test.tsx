@@ -142,6 +142,30 @@ function move(board: Board, x: number) {
 }
 
 describe("W3 画布与编辑器统一写入", () => {
+  it("旧 data 镜像不能覆盖或删除顶层映射字段，未映射字段仍可编辑", async () => {
+    const f = await fixture();
+    const { board } = view(f.model, f.page, f.types);
+    const original = board.children[0].data;
+    board.apply({
+      type: "set_node",
+      path: [0],
+      properties: { color: "red" },
+      newProperties: { color: "blue" },
+    });
+    const writeData = (data: Record<string, unknown>) =>
+      board.apply({
+        type: "set_node",
+        path: [0],
+        properties: { data: board.children[0].data },
+        newProperties: { data },
+      });
+    writeData({ ...original, note: "first" });
+    expect(board.children[0].data).toEqual({ ...original, color: "blue", note: "first" });
+    writeData({ source: original.source, note: "second" });
+    expect(board.children[0].data).toEqual({ ...original, color: "blue", note: "second" });
+    expect(board.children[0].color).toBe("blue");
+  });
+
   it("在线预览的状态向量只在对应文档增量到达后被覆盖", async () => {
     const f = await fixture();
     const left = view(f.model, f.page, f.types);

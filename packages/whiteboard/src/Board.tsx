@@ -213,27 +213,11 @@ class Board {
   replaceChildrenSilently(children: BoardElement[]) {
     const hadSelection = this.selection.selectedElements.length > 0;
     this.children = children;
-    // selection.selectedElements 持有的是元素快照，children 替换后需重新绑定，避免旧字段被写回
-    const selectedElements = this.selection?.selectedElements;
-    if (selectedElements?.length) {
-      const selectedIds = new Set(selectedElements.map(element => element?.id).filter(isValid));
-      if (selectedIds.size > 0) {
-        const resolved = new Map<string, BoardElement>();
-        const stack = [...this.children];
-        while (stack.length > 0 && resolved.size < selectedIds.size) {
-          const current = stack.pop() as BoardElement;
-          if (selectedIds.has(current.id)) resolved.set(current.id, current);
-          const childElements = current.children;
-          if (Array.isArray(childElements) && childElements.length > 0)
-            stack.push(...childElements);
-        }
-        this.selection = {
-          ...this.selection,
-          selectedElements: selectedElements
-            .map(element => resolved.get(element.id))
-            .filter(isValid),
-        };
-      }
+    if (hadSelection) {
+      this.selection = {
+        ...this.selection,
+        selectedElements: BoardUtil.resolveSelection(children, this.selection.selectedElements),
+      };
     }
     this.reconcileEnteredGroup(hadSelection && !this.selection.selectedElements.length);
     this.snapshot = {
@@ -1125,34 +1109,13 @@ class Board {
       );
     }
 
-    // 重要：selection.selectedElements 存的是元素快照对象，children 变化（尤其是 undo/redo）
-    // 或单独执行 set_selection（例如协作文档拆分提交后回放本地选区操作）都可能带入陈旧快照。
-    // 统一重新绑定到最新 children 上，避免后续属性面板 diff 把陈旧字段（如旧 data 镜像）写回去。
-    if (hasSelectedElementsToRebind && data.selection?.selectedElements?.length) {
-      const selectedElements = data.selection.selectedElements.filter(isValid);
-      const selectedIds = selectedElements.map(el => el.id).filter(isValid);
-      if (selectedIds.length > 0) {
-        const idSet = new Set(selectedIds);
-        const resolved = new Map<string, BoardElement>();
-        const stack: BoardElement[] = [...data.children];
-
-        while (stack.length > 0 && resolved.size < idSet.size) {
-          const current = stack.pop() as BoardElement;
-          if (idSet.has(current.id)) {
-            resolved.set(current.id, current);
-          }
-          const childElements = current.children;
-          if (Array.isArray(childElements) && childElements.length > 0) {
-            for (let i = 0; i < childElements.length; i++) {
-              stack.push(childElements[i]);
-            }
-          }
-        }
-
-        data.selection.selectedElements = selectedElements
-          .map(el => resolved.get(el.id) ?? (hasElementMutation ? undefined : el))
-          .filter(isValid);
-      }
+    // 协作文档在投影后单独回放选区，操作里的快照可能已过期或已删除。
+    if (hasSelectedElementsToRebind && data.selection) {
+      data.selection.selectedElements = BoardUtil.resolveSelection(
+        data.children,
+        data.selection.selectedElements,
+        !hasElementMutation
+      );
     }
     if (hasElementMutation) {
       this.elementVersion += 1;

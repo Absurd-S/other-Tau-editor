@@ -32,6 +32,24 @@ function setup(elements: BoardElement[]) {
   return board;
 }
 
+it("多选对齐使用旧快照时保留期间改动的样式，撤销只恢复位置", () => {
+  const base = { id: "box", type: "geometry", x: 0, y: 0, width: 80, height: 60, stroke: "red" };
+  const board = setup([base]);
+  board.apply(
+    {
+      type: "set_node",
+      path: [0],
+      properties: { stroke: "red" },
+      newProperties: { stroke: "blue" },
+    },
+    false
+  );
+  commitElementChanges(board, [{ ...base, x: 40 }], [base]);
+  expect(board.children[0]).toMatchObject({ x: 40, stroke: "blue" });
+  board.undo();
+  expect(board.children[0]).toMatchObject({ x: 0, stroke: "blue" });
+});
+
 it.each([false, true])(
   "粘贴非正交线型清空内部拐点，撤销恢复原线型与路径，文档=%s",
   async documentMode => {
