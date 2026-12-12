@@ -171,6 +171,13 @@ export class ReplicaRows {
   *baselinePages(size = 500, table?: string): Generator<LogicalRow[]> {
     yield* this.pages("baseline", size, table);
   }
+  /** 分配阶段无需展开自然键载荷，安装阶段仍逐行核验全量基线。 */
+  *allocationPages(tables: ReadonlySet<string>): Generator<LogicalRow[]> {
+    for (const records of this.records.pages("baseline", 500)) {
+      const selected = records.filter(record => tables.has(record.table_name));
+      if (selected.length) yield selected.map(record => this.decode(record, "baseline"));
+    }
+  }
   *currentPages(size = 500, table?: string): Generator<LogicalRow[]> {
     yield* this.pages("COALESCE(materialized,baseline)", size, table);
   }

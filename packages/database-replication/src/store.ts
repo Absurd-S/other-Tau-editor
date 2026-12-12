@@ -844,10 +844,10 @@ export class ReplicaStore {
     this.driver.db
       .transaction(() => {
         this.driver.db.pragma("defer_foreign_keys=ON");
-        for (const page of this.rowStorage.baselinePages()) {
+        for (const page of this.rowStorage.allocationPages(allocated)) {
           const physical = new PhysicalRows(
             this.profile,
-            page.filter(row => allocated.has(row.ref.table)),
+            page,
             [],
             this.driver.db,
             this.codecs,
