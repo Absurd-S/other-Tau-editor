@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertReleaseArtifacts } from "./release-artifacts.mjs";
+import { assertReleaseArtifacts, obsoleteReleaseKeys } from "./release-artifacts.mjs";
 
 function withRelease(run) {
   const dir = mkdtempSync(join(tmpdir(), "tau-release-artifacts-"));
@@ -15,12 +15,12 @@ function withRelease(run) {
     }))
   );
   const feed = { version: "0.59.0", files, path: files[0].url, sha512: files[0].sha512 };
-  const validate = () => {
+  const validate = (extraArtifacts = []) => {
     writeFileSync(join(dir, "latest-mac.yml"), JSON.stringify(feed));
-    assertReleaseArtifacts(
+    return assertReleaseArtifacts(
       dir,
       "0.59.0",
-      files.map(file => file.url),
+      [...files.map(file => file.url), ...extraArtifacts],
       ["latest-mac.yml"]
     );
   };
@@ -63,5 +63,51 @@ test("清单版本及默认更新文件必须与产物一致", () => {
   withRelease(({ feed, validate }) => {
     feed.path = "Tau-v0.59.0-darwin.zip";
     assert.throws(validate, /默认更新文件/);
+  });
+});
+
+test("只发 EXE 时清理到前两版为止，不动差分文件、其他平台或更高版本", () => {
+  const published = new Set(["Tau-v0.77.2-win32.exe"]);
+  const keys = [
+    "desktop/Tau-v0.77.0-win32.exe",
+    "desktop/Tau-v0.77.0-win32.exe.blockmap",
+    "desktop/Tau-v0.77.2-win32.exe",
+    "desktop/Tau-v0.76.9-win32.exe",
+    "desktop/Tau-v0.78.0-win32.exe",
+    "desktop/Tau-v0.77.1-win32.exe",
+    "desktop/Tau-v0.76.0-darwin-arm64.zip",
+    "desktop/Tau-v0.75.0-darwin-arm64.zip",
+    "desktop/Tau-v0.74.0-win32.exe.bak",
+    "desktop/Tau-v0.74.0-beta-win32.exe",
+    "desktop/archive/Tau-v0.74.0-win32.exe",
+    "desktop-symbols/Tau-v0.74.0-win32.exe",
+    "desktop/latest.yml",
+  ];
+  assert.deepEqual(obsoleteReleaseKeys("0.77.2", published, keys).sort(), [
+    "desktop/Tau-v0.76.9-win32.exe",
+    "desktop/Tau-v0.77.0-win32.exe",
+  ]);
+});
+
+test("跳号发布按架构和包类型各保留上一版，孤立差分文件不挤掉可用安装包", () => {
+  withRelease(({ feed, validate }) => {
+    const published = validate(["Tau-v0.59.0-darwin-arm64.zip.blockmap", "Tau-v0.59.0-win32.exe"]);
+    const keys = [
+      "desktop/Tau-v0.58.10-darwin-arm64.zip",
+      "desktop/Tau-v0.58.10-darwin-arm64.zip.blockmap",
+      "desktop/Tau-v0.58.11-darwin-arm64.zip.blockmap",
+      "desktop/Tau-v0.58.9-darwin-arm64.zip",
+      "desktop/Tau-v0.58.9-darwin-arm64.zip.blockmap",
+      "desktop/Tau-v0.58.9-darwin-x64.zip",
+      "desktop/Tau-v0.57.1-darwin-x64.zip",
+      "desktop/Tau-v0.57.1-darwin-arm64.dmg",
+      "desktop/Tau-v0.57.1-win32.exe",
+      "desktop/Tau-v0.57.0-win32.exe",
+    ];
+    assert.deepEqual(obsoleteReleaseKeys(feed.version, published, keys).sort(), [
+      "desktop/Tau-v0.57.1-darwin-x64.zip",
+      "desktop/Tau-v0.58.9-darwin-arm64.zip",
+      "desktop/Tau-v0.58.9-darwin-arm64.zip.blockmap",
+    ]);
   });
 });

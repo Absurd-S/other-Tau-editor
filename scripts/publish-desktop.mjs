@@ -3,7 +3,11 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertReleaseNote, injectReleaseNotes, releaseNotesUpTo } from "./release-notes.mjs";
-import { assertReleaseArtifacts } from "./release-artifacts.mjs";
+import {
+  DESKTOP_PREFIX,
+  assertReleaseArtifacts,
+  obsoleteReleaseKeys,
+} from "./release-artifacts.mjs";
 import { runPnpm } from "./run-pnpm.mjs";
 import { publishReleaseSymbols } from "./desktop-publish-symbols.mjs";
 import {
@@ -14,7 +18,6 @@ import {
   requiredEnv,
 } from "./r2-client.mjs";
 
-const DESKTOP_PREFIX = "desktop";
 const UPLOAD_TARGET = {
   label: `Cloudflare R2 ${R2_BUCKET}`,
   baseUrl: R2_PUBLIC_BASE_URL,
@@ -42,6 +45,7 @@ function printHelp() {
 共用 ${R2_BUCKET} 桶：源码映射放在 desktop-symbols/<buildId>/，安装包和更新清单放在 ${DESKTOP_PREFIX}/。
 --skip-build 按安装包绑定保留原 buildId；缺少绑定或哈希不符时拒绝发布，需要重新构建。
 上传全部成功后自动创建 vX.Y.Z 版本 tag（已存在则跳过，不自动推送）。
+清单全部上传成功后，R2 按本次发布的平台、架构和包类型保留当前版与上一版，清理更早的同类产物。
 
 选项:
   --version x.y.z  指定发布版本并回写两处 package.json
@@ -117,8 +121,8 @@ function collectArtifacts(version) {
     }
   }
 
-  assertReleaseArtifacts(releaseDir, version, versionedArtifacts, latestFiles);
-  return { versionedArtifacts, latestFiles };
+  const published = assertReleaseArtifacts(releaseDir, version, versionedArtifacts, latestFiles);
+  return { versionedArtifacts, latestFiles, published };
 }
 
 function writeReleaseNotesToLatestFiles(version, latestFiles) {
@@ -284,7 +288,7 @@ async function main() {
     throw new Error(`产物目录不存在: ${releaseDir}`);
   }
 
-  const { versionedArtifacts, latestFiles } = collectArtifacts(version);
+  const { versionedArtifacts, latestFiles, published } = collectArtifacts(version);
   writeReleaseNotesToLatestFiles(version, latestFiles);
 
   const totalSize = [...versionedArtifacts, ...latestFiles].reduce((sum, name) => {
@@ -375,6 +379,19 @@ async function main() {
   }
 
   createVersionTag(version);
+
+  try {
+    const keys = await client.listKeys(`${DESKTOP_PREFIX}/Tau-v`);
+    const obsolete = obsoleteReleaseKeys(version, published, keys);
+    if (obsolete.length) {
+      await client.deleteKeys(obsolete);
+      console.log(`▶ 已清理 ${obsolete.length} 个历史产物：\n  ${obsolete.join("\n  ")}`);
+    } else {
+      console.log("▶ 无需清理历史产物");
+    }
+  } catch (error) {
+    console.warn(`⚠ 发布已成功，历史产物清理未完成：${error?.message ?? error}`);
+  }
 
   console.log(`✔ 发布完成`);
   console.log(`  版本: ${version}`);

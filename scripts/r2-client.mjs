@@ -1,7 +1,13 @@
 import { createReadStream, createWriteStream } from "node:fs";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import {
+  DeleteObjectsCommand,
+  GetObjectCommand,
+  paginateListObjectsV2,
+  PutObjectCommand,
+  S3Client,
+} from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 
 export const R2_BUCKET = "tau-release";
@@ -46,6 +52,30 @@ export function createR2Client({ bucket = R2_BUCKET } = {}) {
     CacheControl: cacheControl,
   });
   return {
+    async listKeys(prefix) {
+      const keys = [];
+      const pages = paginateListObjectsV2({ client }, { Bucket: bucket, Prefix: prefix });
+      for await (const page of pages) {
+        for (const object of page.Contents ?? []) {
+          if (object.Key) keys.push(object.Key);
+        }
+      }
+      return keys;
+    },
+    async deleteKeys(keys) {
+      for (let index = 0; index < keys.length; index += 1000) {
+        const objects = keys.slice(index, index + 1000).map(Key => ({ Key }));
+        const result = await client.send(
+          new DeleteObjectsCommand({ Bucket: bucket, Delete: { Objects: objects } })
+        );
+        if (result.Errors?.length) {
+          const first = result.Errors[0];
+          throw new Error(
+            `${result.Errors.length} 个对象删除失败，首个为 ${first.Key}（${first.Code}）`
+          );
+        }
+      }
+    },
     async getText(key) {
       try {
         const result = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
