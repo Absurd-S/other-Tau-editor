@@ -1,6 +1,8 @@
 import { useSettingsStore } from "@/app/settingsStore";
+import { getAudioNoteById } from "@/commands/audio-notes";
 import { locateEntity } from "@/commands/entity";
 import { getProjectItemByRef } from "@/commands/project";
+import { getVideoNoteById } from "@/commands/video-notes";
 import { normalizeEntityRefKind } from "@/entity/ref";
 import { bindDatabaseCommands } from "@/services/command-context";
 import { openEntity, openMediaNoteItem } from "@/services/open-content";
@@ -15,11 +17,24 @@ export async function openMediaNoteTarget(
   chatId?: string
 ): Promise<void> {
   assertCurrentDatabase(databaseName);
-  const commands = bindDatabaseCommands({ getProjectItemByRef }, { databaseName });
+  const commands = bindDatabaseCommands(
+    { getProjectItemByRef, getAudioNoteById, getVideoNoteById },
+    { databaseName }
+  );
   const items = await commands.getProjectItemByRef(`${media}-note`, recordId);
   assertCurrentDatabase(databaseName);
   const item = items.find(item => item.projects.length > 0);
-  if (!item) throw new Error(aiNotifyText("error.targetUnavailable"));
+  if (!item) {
+    const note =
+      media === "audio"
+        ? await commands.getAudioNoteById(recordId)
+        : await commands.getVideoNoteById(recordId);
+    assertCurrentDatabase(databaseName);
+    if (!note) throw new Error(aiNotifyText("error.targetUnavailable"));
+    useSettingsStore.getState().closeSettings();
+    openPage(`${media}-note-detail`, { id: recordId, ...(chatId ? { chatId } : {}) });
+    return;
+  }
   useSettingsStore.getState().closeSettings();
   openPage("project-detail", {
     id: item.projects[0],
