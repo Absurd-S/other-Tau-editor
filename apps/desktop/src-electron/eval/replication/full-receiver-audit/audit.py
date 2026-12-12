@@ -1,6 +1,7 @@
 import hashlib, itertools, json, sqlite3, sys, time
 from pathlib import Path
-from physical import inspect
+from identities import identity_rows
+from physical import inspect, key as local_key
 from metadata_compare import compare_metadata
 root = Path(sys.argv[1]).resolve()
 summary = json.loads((root / 'summary.json').read_text())
@@ -54,6 +55,15 @@ assert manifests == {key: json.loads(material) for key, material in right.execut
 excluded = {key for key, in left.execute('SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL')}
 expected = {key: Path(file.decode()) for key, file in left.execute('SELECT blob_id,file_path FROM resource_local_files') if key not in excluded}
 actual = {key: Path(file.decode()) for key, file in right.execute('SELECT blob_id,file_path FROM resource_local_files')}
+if 'receiverDailyActorWrite' in summary:
+    # 双向用例的接收端也导入一本书，来源按需下载，不能用接收端自身缓存证明字节正确。
+    original = root / 'receiver-new-book.txt'
+    assert original.read_bytes() == '第一章\nreceiver 原件\n'.encode() * 24000
+    [(reference,)] = right.execute("SELECT file_path FROM ebooks WHERE title='protocol one receiver book'")
+    assert reference.startswith(b'tau-resource:')
+    resource = reference.removeprefix(b'tau-resource:')
+    assert resource not in expected and resource not in excluded
+    expected[resource] = original
 assert actual.keys() == expected.keys()
 files = 0
 total = 0
@@ -79,22 +89,36 @@ receiver_event_ids = set()
 if 'receiverDailyActorWrite' in summary:
     date = summary['receiverDailyActorWrite']['date']
     actor = right.execute("SELECT actor_id FROM replica_state WHERE id='main'").fetchone()[0].decode()
-    targets = right.execute("SELECT operation_id FROM operation WHERE operation_content_type='replica-acceptance-activity'").fetchall()
-    assert targets and len(targets) == right.execute('SELECT count(*) FROM operation').fetchone()[0], 'receiver-got-foreign-operation-details'
-    expected_count = len(set(targets))
+    operations = right.execute('SELECT operation_content_type,operation_id FROM operation').fetchall()
+    assert sorted(ident for kind, ident in operations if kind == b'replica-acceptance-activity') == [1, 3, 4, 4]
+    business = {'resource_blobs', 'content_documents', 'contents', 'content_document_states', 'cards', 'ebooks', 'flashcard_decks', 'flashcards', 'plugin_records'}
+    created = {}
+    identities = {(table, key, birth): local for table, key, birth, local in identity_rows(right) if table in business}
+    expected_count = len(set(operations))
     assert right.execute('SELECT count FROM operation_daily_actor_counts WHERE date=? AND actor_id=?', (date, actor)).fetchone() == (expected_count,)
     for ident, payload in right.execute('SELECT id,payload FROM replica_events WHERE actor=?', (actor,)):
         event = json.loads(payload)
         receiver_event_ids.add(ident.decode())
         assert event['actor'] == actor and event['mutations'], 'receiver-event-owner-differs'
         for mutation in event['mutations']:
-            assert mutation['row']['table'] == 'operation_daily_actor_counts', 'receiver-republished-original-facts'
+            row = mutation['row']
+            table = row['table']
+            if table != 'operation_daily_actor_counts':
+                assert table in business and table not in created and mutation['kind'] == 'create', 'receiver-republished-original-facts'
+                local = identities[table, row['key'], row['birth']]
+                assert right.execute('SELECT r.baseline IS NULL FROM replica_identity i JOIN replica_rows r USING(id) WHERE i.table_name=? AND i.local_key=?', (table, local)).fetchall() == [(1,)], 'receiver-republished-baseline'
+                created[table] = local_key(local)
+                continue
             assert mutation['row']['birth'] == 'keyed', 'receiver-activity-identity-is-not-natural'
             entries = json.loads(mutation['row']['key'])
             assert len(entries) == len(dict(entries)), 'receiver-activity-key-has-duplicate-columns'
             assert dict(entries) == {name: {'kind': 'values', 'values': [{'kind': 'text', 'value': value}]} for name, value in [('date', date), ('actor_id', actor)]}, 'receiver-wrote-another-actor-bucket'
-        receiver_activity_events += 1
-    assert receiver_activity_events > 0 and data_puts == receiver_activity_events, 'receiver-data-publishes-differ-from-owned-activity-events'
+        if any(m['row']['table'] == 'operation_daily_actor_counts' for m in event['mutations']):
+            receiver_activity_events += 1
+    assert set(created) == business and created['resource_blobs'] == (('text', resource),)
+    details = sorted((kind, ident) for kind, ident in operations if kind != b'replica-acceptance-activity')
+    assert details == [(kind, created[table][0][1]) for kind, table in [(b'card', 'cards'), (b'content', 'contents'), (b'ebook', 'ebooks')]], 'receiver-got-foreign-operation-details'
+    assert receiver_activity_events > 0 and data_puts == len(receiver_event_ids), 'receiver-data-publishes-differ-from-owned-events'
     assert receiver_outbox <= receiver_event_ids, 'receiver-queued-foreign-events'
 else:
     assert not data_puts and not receiver_outbox
