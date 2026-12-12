@@ -158,8 +158,10 @@ it("可选删除只处理明确命名的本库对象，旧插件仍可读写且�
   expect(legacy.provider.deleteObjects).toBeUndefined();
   expect(await legacy.provider.get(kept)).toEqual(new Uint8Array([9]));
   class DeletableStorage extends ObjectStorage {
+    denied: unknown;
     invalidReply = false;
     async deleteObjects(requested: readonly string[]) {
+      if (this.denied) throw this.denied;
       for (const name of requested) this.objects.delete(name);
       return { deleted: this.invalidReply ? [`${root}data/not-requested.bin`] : [...requested] };
     }
@@ -177,6 +179,16 @@ it("可选删除只处理明确命名的本库对象，旧插件仍可读写且�
   expect(await provider.deleteObjects([obsolete])).toEqual({ deleted: [obsolete] });
   expect(await provider.get(obsolete)).toBeUndefined();
   expect(await provider.get(kept)).toEqual(new Uint8Array([1, 0, 255]));
+  for (const denied of [
+    { $metadata: { httpStatusCode: 403 } },
+    { code: "AccessDenied" },
+    new Error("Forbidden"),
+  ]) {
+    storage.denied = denied;
+    await expect(provider.deleteObjects([kept])).rejects.toThrow("REPLICA_DELETE_FORBIDDEN");
+    expect(await provider.get(kept)).toEqual(new Uint8Array([1, 0, 255]));
+  }
+  storage.denied = undefined;
   storage.invalidReply = true;
   await expect(provider.deleteObjects([kept])).rejects.toThrow("回执越出");
 });

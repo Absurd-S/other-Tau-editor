@@ -7,7 +7,7 @@ import {
 import { readReplicationCatalog } from "./catalog";
 import { readReplicaCheckpointPartNames } from "./checkpoint-transfer";
 import { createHash } from "./crypto";
-import { readReplicaDeletedObjects } from "./object-deletion";
+import { deleteReplicaObjects, replicaDeletionUnavailable } from "./object-deletion";
 import { importReplicaRollup } from "./rollup-import";
 import { replicaRollupBarrier, type ReplicaRollupWitness } from "./rollup-installation";
 import { receiveReplicaRollup } from "./rollup-receive";
@@ -40,6 +40,7 @@ export interface ReplicaRollupSnapshot {
 /** 完整恢复核验先于事件裁剪；快照与提供方均只由所属宿主提供。 */
 export class ReplicaRollupMaintenance {
   private verified: string | undefined;
+  private deletionUnavailable = false;
   private pruned: string | undefined;
   private inspected = -Infinity;
   private generation: number | undefined;
@@ -138,7 +139,15 @@ export class ReplicaRollupMaintenance {
     if (!names.length) return true;
     if (!this.provider.deleteObjects || !(await this.barrier(context, rollup))) return false;
     context.check();
-    readReplicaDeletedObjects(await this.provider.deleteObjects(names), names);
+    try {
+      await deleteReplicaObjects(this.provider.deleteObjects.bind(this.provider), names);
+    } catch (error) {
+      context.check();
+      if (!replicaDeletionUnavailable(error)) throw error;
+      this.deletionUnavailable = true;
+      if (error.message === "REPLICA_DELETE_FORBIDDEN") context.onDeletePermission?.(true);
+      return false;
+    }
     for (const name of names) {
       context.check();
       if ((await this.provider.get(name)) !== undefined)
@@ -255,6 +264,7 @@ export class ReplicaRollupMaintenance {
       this.generation = context.generation;
       this.verified = undefined;
       this.pruned = undefined;
+      this.deletionUnavailable = false;
       this.inspected = -Infinity;
     }
     if (
@@ -285,7 +295,8 @@ export class ReplicaRollupMaintenance {
         if (
           !due &&
           rollup &&
-          (!this.provider.deleteObjects ||
+          (this.deletionUnavailable ||
+            !this.provider.deleteObjects ||
             !(await this.barrier(context, rollup)) ||
             !(await this.hasPrunable(context, rollup)))
         )
@@ -324,6 +335,7 @@ export class ReplicaRollupMaintenance {
       }
       if (
         rollup &&
+        !this.deletionUnavailable &&
         this.provider.deleteObjects &&
         this.verified === rollup.id &&
         this.pruned !== rollup.id &&

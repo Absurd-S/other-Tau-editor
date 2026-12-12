@@ -1,3 +1,4 @@
+import { syncDeletionError } from "@tau/shared/sync-deletion";
 export interface ReplicaDeletedObjects {
   readonly deleted: readonly string[];
 }
@@ -26,4 +27,24 @@ export function readReplicaDeletedObjects(
   if (deleted.some(name => !allowed.has(name)))
     throw new Error("REPLICA_DELETE_INVALID: 删除回执越出请求范围");
   return { deleted };
+}
+
+export function replicaDeletionUnavailable(error: unknown): error is Error {
+  return (
+    error instanceof Error &&
+    (error.message === "REPLICA_DELETE_UNSUPPORTED" || error.message === "REPLICA_DELETE_FORBIDDEN")
+  );
+}
+
+export async function deleteReplicaObjects(
+  remove: (names: readonly string[]) => Promise<unknown>,
+  names: readonly string[]
+): Promise<ReplicaDeletedObjects> {
+  let receipt: unknown;
+  try {
+    receipt = await remove(names);
+  } catch (error) {
+    throw syncDeletionError(error);
+  }
+  return readReplicaDeletedObjects(receipt, names);
 }

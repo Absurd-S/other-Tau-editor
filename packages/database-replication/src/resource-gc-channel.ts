@@ -2,7 +2,7 @@ import { canonicalJson, replicaVectorCovers } from "@tau/db-schema/replication";
 import { encodeUtf8 } from "./bytes";
 import { randomUUID } from "./crypto";
 import { bytesHash, libraryObjectRoot } from "./objects";
-import { readReplicaDeletedObjects } from "./object-deletion";
+import { deleteReplicaObjects, replicaDeletionUnavailable } from "./object-deletion";
 import {
   loadReplicaResourceLifecycle,
   publishReplicaResourceGcMark,
@@ -383,6 +383,11 @@ export class ReplicaResourceGcChannel {
       );
     return round;
   }
+  // 旧客户端会拒绝未知的 abort 字段，提示独立保存，不参与授权和释放。
+  private denialName(probe: string) {
+    const { source, epoch } = this.ports.scope;
+    return `${libraryObjectRoot(source, epoch)}resources/gc/delete-forbidden/${probe}.bin`;
+  }
   private async mark(
     context: ReplicaMaintenanceContext,
     verified: VerifiedReplicaResourceGcMark,
@@ -434,6 +439,12 @@ export class ReplicaResourceGcChannel {
     if (this.aborted(initial) || this.aborted(direct)) {
       this.report(probe, "aborted");
       if (phase !== "released") await this.release(context, bytes);
+      if (phase === "held" && value.issuer !== this.ports.actor && context.onDeletePermission) {
+        const notice = await this.provider.get(this.denialName(probe.id));
+        context.check();
+        if (notice && bytesHash(notice) === bytesHash(encodeUtf8(probe.id)))
+          context.onDeletePermission(true);
+      }
       return;
     }
     if (!actors.includes(this.ports.actor)) {
@@ -466,6 +477,7 @@ export class ReplicaResourceGcChannel {
         if (await this.provider.get(object.name)) return;
         context.check();
       }
+      if (phase === "held") context.onDeletePermission?.(false);
       this.report(probe, "done");
       if (phase !== "released") await this.release(context, bytes);
       return;
@@ -612,15 +624,26 @@ export class ReplicaResourceGcChannel {
     if (!final.valid || final.inspection.phase !== "held" || !final.inspection.ready) return;
     const names = mark.objects.map(object => object.name);
     try {
-      readReplicaDeletedObjects(await this.provider.deleteObjects(names), names);
+      await deleteReplicaObjects(this.provider.deleteObjects.bind(this.provider), names);
     } catch (error) {
-      if (!(error instanceof Error) || error.message !== "REPLICA_DELETE_UNSUPPORTED") throw error;
-      await this.abort(probe.id, "changed", context.check);
-      await this.release(context, bytes);
-      this.report(probe, "aborted");
+      context.check();
+      if (!replicaDeletionUnavailable(error)) throw error;
+      const forbidden = error.message === "REPLICA_DELETE_FORBIDDEN";
+      try {
+        if (forbidden) {
+          context.onDeletePermission?.(true);
+          await this.provider.putImmutable(this.denialName(probe.id), encodeUtf8(probe.id));
+        }
+      } finally {
+        context.check();
+        await this.abort(probe.id, "changed", context.check);
+        await this.release(context, bytes);
+        this.report(probe, "aborted");
+      }
       return;
     }
     context.check();
+    context.onDeletePermission?.(false);
     for (const name of names) {
       if (await this.provider.get(name)) return;
       context.check();

@@ -168,11 +168,8 @@ export const send = (channel: string, ...args: unknown[]): void => {
 export const on = <Args extends unknown[]>(
   channel: string,
   listener: (...args: Args) => void
-): void => {
-  if (!bridge) {
-    return;
-  }
-  bridge.on(channel, listener as (...args: unknown[]) => void);
+): (() => void) | undefined => {
+  return bridge?.on(channel, listener as (...args: unknown[]) => void);
 };
 
 export const off = <Args extends unknown[]>(

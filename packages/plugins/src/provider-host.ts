@@ -1,3 +1,4 @@
+import { syncDeletionError } from "@tau/shared/sync-deletion";
 import type { PluginContext, Disposable } from "./index";
 import { copyJson } from "./host";
 import type { SyncProvider, SyncProviderDefinition, SyncWatchHandle, SyncWatchState } from "./sync";
@@ -239,7 +240,11 @@ export class RendererSyncRegistry {
         )
           throw new Error("同步删除对象清单无效");
         if (!provider.deleteObjects) throw new Error("REPLICA_DELETE_UNSUPPORTED");
-        return provider.deleteObjects([...name]);
+        try {
+          return await provider.deleteObjects([...name]);
+        } catch (error) {
+          throw syncDeletionError(error);
+        }
       }
       if (request.method === "listFiles" && (name === undefined || typeof name === "string"))
         return provider.listFiles(name);

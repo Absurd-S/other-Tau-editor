@@ -231,6 +231,7 @@
   "automatic.collection.cancel": "中止整理",
   "automatic.collection.waiting": "等待各设备确认（{{count}} 个分片 · {{size}}）",
   "automatic.collection.dry-run": "本批可整理 {{count}} 个分片 · {{size}}",
+  "automatic.collection.deleteForbidden": "云端账号缺少删除权限，本次整理已中止。日常同步不受影响。请检查云端存储的删除权限后再试。",
   "automatic.collection.quarantine": "正在确认并整理（{{count}} 个分片 · {{size}}）",
   "automatic.collection.done": "本批整理完成（{{count}} 个分片 · {{size}}）",
   "automatic.collection.aborted": "本批整理已中止（{{count}} 个分片 · {{size}}）",

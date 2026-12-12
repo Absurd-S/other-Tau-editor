@@ -233,6 +233,7 @@
   "automatic.collection.cancel": "中止整理",
   "automatic.collection.waiting": "等待各裝置確認（{{count}} 個分片 · {{size}}）",
   "automatic.collection.dry-run": "本批可整理 {{count}} 個分片 · {{size}}",
+  "automatic.collection.deleteForbidden": "雲端帳號缺少刪除權限，本次整理已中止。日常同步不受影響。請檢查雲端儲存的刪除權限後再試。",
   "automatic.collection.quarantine": "正在確認並整理（{{count}} 個分片 · {{size}}）",
   "automatic.collection.done": "本批整理完成（{{count}} 個分片 · {{size}}）",
   "automatic.collection.aborted": "本批整理已中止（{{count}} 個分片 · {{size}}）",

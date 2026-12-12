@@ -166,6 +166,7 @@ export class HttpReplicaProvider implements ReplicaObjectProvider {
         body: JSON.stringify({ names }),
       },
       async response => {
+        if (response.status === 403) throw new Error("REPLICA_DELETE_FORBIDDEN");
         if (response.status === 404 || response.status === 405)
           throw new Error("REPLICA_DELETE_UNSUPPORTED");
         if (!response.ok) throw new Error(`REPLICA_HTTP_${response.status}: 同步删除未确认`);

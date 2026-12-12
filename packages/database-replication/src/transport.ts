@@ -147,6 +147,7 @@ export interface ReplicaDataScope {
 }
 export interface ReplicaMaintenanceContext {
   readonly noRemoteCollection?: boolean;
+  onDeletePermission?(forbidden: boolean): void;
   readonly onProgress?: ReplicaProgressListener;
   readonly rollupUnion?: Readonly<Record<string, string>>;
   readonly generation: number;
@@ -173,6 +174,7 @@ function readDataScope(input: unknown): ReplicaDataScope {
   return { schemaRevision: Number(value.schemaRevision), profile: value.profile };
 }
 export type ReplicationStatus = {
+  readonly deleteForbidden?: boolean;
   readonly progress?: ReplicaSyncProgress;
   readonly pendingLocal?: boolean;
   readonly retryAt?: number;
@@ -228,6 +230,7 @@ export class AutomaticReplicaSync {
   #rollupArchive: ReplicaRollupWitness | undefined;
   #rollupPending: ReplicaRollupWitness | undefined;
   #providerGeneration = 0;
+  #deleteForbidden = false;
   #waitingForPreparation = false;
   #backlog: ReplicaBacklog | undefined;
   #receipt?: ReplicaTransferReceipt;
@@ -441,6 +444,10 @@ export class AutomaticReplicaSync {
     };
     return {
       generation,
+      onDeletePermission: forbidden => {
+        check();
+        this.#deleteForbidden = forbidden;
+      },
       onProgress: this.progress,
       dataRoot: this.dataRoot,
       eventRoots: [this.eventsRoot],
@@ -510,6 +517,7 @@ export class AutomaticReplicaSync {
     status = {
       ...status,
       progress: status.phase === "syncing" ? status.progress : undefined,
+      deleteForbidden: this.#deleteForbidden || undefined,
       pendingLocal: this.#pendingLocal,
       retryAt: this.#retryAt,
       watchState: this.#watchState,
@@ -758,6 +766,7 @@ export class AutomaticReplicaSync {
     this.#restoreReceipt = false;
     this.#providerGeneration++;
     if (providerChanged) {
+      this.#deleteForbidden = false;
       this.#schemaHistoryUploaded = false;
       this.#schemas.clear();
     }

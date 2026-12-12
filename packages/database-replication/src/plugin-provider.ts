@@ -4,7 +4,7 @@ import type { ReplicaIndex, ReplicaTransferReceipt } from "./transfer-receipt";
 import { isReplicaBytes } from "./bytes";
 import { bytesHash, ReplicaProviderCursorExpired } from "./transport";
 import type { ReplicaObjectProvider } from "./transport";
-import { replicaDeletionNames, readReplicaDeletedObjects } from "./object-deletion";
+import { replicaDeletionNames, deleteReplicaObjects } from "./object-deletion";
 
 type Call = (
   method:
@@ -170,7 +170,7 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
     const names = replicaDeletionNames(input);
     names.forEach(name => this.name(name));
     if (!names.length) return { deleted: [] };
-    return readReplicaDeletedObjects(await this.request("deleteObjects", [names]), names);
+    return deleteReplicaObjects(batch => this.request("deleteObjects", [batch]), names);
   }
   private async changeBatch(cursor?: string) {
     const raw = await this.request("listChanges", [cursor]);

@@ -4,7 +4,7 @@ declare global {
   interface ElectronAPI {
     invoke: <T = unknown>(channel: string, ...args: unknown[]) => Promise<T>;
     send: (channel: string, ...args: unknown[]) => void;
-    on: (channel: string, listener: (...args: unknown[]) => void) => void;
+    on: (channel: string, listener: (...args: unknown[]) => void) => (() => void) | undefined;
     off: (channel: string, listener: (...args: unknown[]) => void) => void;
     /** 渲染进程 console 劫持后的日志上报（fire-and-forget），由主进程写入 session 日志文件 */
     sendLog: (level: string, message: string) => void;

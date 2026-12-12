@@ -234,6 +234,7 @@
   "automatic.collection.cancel": "Stop cleanup",
   "automatic.collection.waiting": "Waiting for devices ({{count}} chunks · {{size}})",
   "automatic.collection.dry-run": "This batch can reclaim {{count}} chunks · {{size}}",
+  "automatic.collection.deleteForbidden": "Cleanup stopped because the cloud account lacks delete permission. Sync continues as usual. Check delete permissions in your cloud storage before trying again.",
   "automatic.collection.quarantine": "Confirming and cleaning up ({{count}} chunks · {{size}})",
   "automatic.collection.done": "Batch cleanup complete ({{count}} chunks · {{size}})",
   "automatic.collection.aborted": "Batch cleanup stopped ({{count}} chunks · {{size}})",

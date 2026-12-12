@@ -691,7 +691,11 @@ export function AutomaticSyncSection(props: {
         </>
       )}
 
-      {/* 手机端自动参与整理（仅在存在进行中整理计划时展示） */}
+      {props.status?.runtime.deleteForbidden && (
+        <p role="status" className="text-ink-1 text-tau-sm px-4 py-2">
+          {syncTranslator.t("automatic.collection.deleteForbidden")}
+        </p>
+      )}
       {activeCollections.length > 0 && (
         <>
           <GroupLabel className="flex items-center gap-1.5">

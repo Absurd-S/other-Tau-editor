@@ -264,7 +264,8 @@ it("提供方真正重绑到空存储后从保留原件重建滚动材料，原�
       options
     );
   const pools = [new Map<string, Uint8Array>(), new Map<string, Uint8Array>()];
-  let generation = 0;
+  let generation = 0,
+    denied = 0;
   const provider = new ReplicaProviderSession(async () => {
     const current = generation,
       pool = pools[current];
@@ -283,6 +284,10 @@ it("提供方真正重绑到空存储后从保留原件重建滚动材料，原�
         return { names: [...pool.keys()].filter(name => name.startsWith(prefix)).sort() };
       },
       async deleteObjects(names: readonly string[]) {
+        if (current === 0) {
+          denied++;
+          throw new Error("REPLICA_DELETE_FORBIDDEN");
+        }
         for (const name of names) pool.delete(name);
         return { deleted: names };
       },
@@ -318,6 +323,9 @@ it("提供方真正重绑到空存储后从保留原件重建滚动材料，原�
     store.write(db => db.exec("INSERT INTO entries(title)VALUES('未确认原件')"));
     await sync.start();
     await sync.flush();
+    await sync.flush();
+    expect(sync.status).toMatchObject({ phase: "idle", deleteForbidden: true });
+    expect(denied).toBe(1);
     await sync.stop();
     const before = originals();
     if (!store.rollupReceipt()) throw new Error("原提供方缺少滚动接纳");

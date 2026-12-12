@@ -25,6 +25,10 @@ else if (process.argv.includes("--tau-window-role=pomodoro-audio")) {
     },
     on: (channel: string, listener: (...args: unknown[]) => void) => {
       ipcRenderer.on(channel, listener);
+      // 跨 contextBridge 再次传参会生成新代理，退订必须使用订阅时的引用。
+      return () => {
+        ipcRenderer.off(channel, listener);
+      };
     },
     off: (channel: string, listener: (...args: unknown[]) => void) => {
       ipcRenderer.off(channel, listener);

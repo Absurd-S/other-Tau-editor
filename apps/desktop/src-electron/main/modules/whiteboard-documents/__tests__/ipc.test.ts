@@ -63,6 +63,7 @@ vi.mock("../../database", () => ({
     windowToDatabase: state.windowToDatabase,
     getDatabase: (name: string) => state.databases.get(name),
     replicaIncludes: () => false,
+    notifyExternalWrite: vi.fn(),
     onDatabaseConnected: vi.fn(() => vi.fn()),
     formatDatabaseName: (name: string) => name.replace(/\.db$/, ""),
   },
@@ -179,6 +180,29 @@ it("共享候选按标题检索整块白板，已共享的不再列出", async (
   });
   expect(call("share-candidates", 1, "A", "路线")).toEqual([]);
 });
+it("配对切库后退出时每个白板服务只排空自己目录的资料库", async () => {
+  // 配对前的连接仍在数据库注册表里，向新库的会话请求排空它会误报原连接已关闭。
+  const { WhiteboardDocumentsModule } = await import("../index");
+  const { prepareDurableDocuments } = await import("../../durable-document-lifecycle");
+  const directory = join(state.dir, "joined");
+  mkdirSync(directory);
+  const db = new Database(join(directory, "joined.db"));
+  db.exec(schema);
+  state.databases.set("joined", db);
+  const joined = new WhiteboardDocumentsModule();
+  try {
+    await joined.init(directory, false);
+    const [view] = await opened();
+    const pending = prepareDurableDocuments({ reason: "quit" });
+    await vi.waitFor(() => expect(requests()).toHaveLength(2));
+    for (const request of requests()) await call("drained", request.owner, request.data.requestId);
+    (await pending).commit();
+    expect(() => call("snapshot", 1, view.leaseId)).toThrow("视图不属于");
+  } finally {
+    joined.shutdown();
+  }
+});
+
 it("切库屏障阻止新打开，全部持有者确认后才释放旧租约", async () => {
   const [a, b] = await opened();
   const { prepareDurableDocuments } = await import("../../durable-document-lifecycle");

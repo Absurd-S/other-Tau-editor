@@ -1,5 +1,6 @@
 import { canonicalJson, replicaVectorCovers } from "@tau/db-schema/replication";
 import { randomUUID } from "./crypto";
+import { replicaDeletionUnavailable } from "./object-deletion";
 import { bytesHash } from "./objects";
 import {
   encodeReplicaFactGcMark,
@@ -593,15 +594,32 @@ export class ReplicaFactGcChannel {
           context.check();
         } catch (error) {
           context.check();
-          const changed = await this.ports.participate({ action: "inspect", plan: plan.bytes });
-          context.check();
-          if (
-            changed.valid &&
-            (!changed.inspection.ready ||
-              !replicaVectorCovers(mark.horizon, changed.inspection.position.applied))
-          )
-            await this.abort(probe.id, "changed", context.check);
-          throw error;
+          if (replicaDeletionUnavailable(error)) {
+            // 丢失提交回执时仍须续传原事件，不能对已提交的计划发布 stopped。
+            committed = await this.ports.committed({ plan: plan.bytes, issuer: value.issuer });
+            context.check();
+            if (!committed) {
+              await this.abort(probe.id, "changed", context.check);
+              await this.publish(
+                { ...header, kind: "stopped", subject: id, issuer: value.issuer },
+                context.check
+              );
+              await this.release(context, plan.bytes, true);
+              this.report(probe, "aborted");
+              if (error.message === "REPLICA_DELETE_FORBIDDEN") context.onDeletePermission?.(true);
+              return;
+            }
+          } else {
+            const changed = await this.ports.participate({ action: "inspect", plan: plan.bytes });
+            context.check();
+            if (
+              changed.valid &&
+              (!changed.inspection.ready ||
+                !replicaVectorCovers(mark.horizon, changed.inspection.position.applied))
+            )
+              await this.abort(probe.id, "changed", context.check);
+            throw error;
+          }
         }
       }
       result = await this.swept(context, authorization, committed, round.id, id, value.issuer);

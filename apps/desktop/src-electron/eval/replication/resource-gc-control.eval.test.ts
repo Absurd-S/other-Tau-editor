@@ -433,6 +433,34 @@ for (const platform of ["node", "wasm"] as const)
         expect(channels[0]!.status.find(item => item.id === automaticProbe)?.phase).toBe("done");
         expect(stores.every(store => !store.resourceCollectionHeld())).toBe(true);
         expect(await actual.get(names[3]!)).toBeUndefined();
+
+        // 提供方有删除接口，但账号只能读写。两端都必须解除隔离，后续同步不能再次尝试删除。
+        const remove = provider.deleteObjects;
+        let attempts = 0;
+        provider.deleteObjects = async () => {
+          attempts++;
+          throw Object.assign(new Error("AccessDenied"), { status: 403 });
+        };
+        try {
+          const denied = await automatic[0]!.maintain(context =>
+            channels[0]!.begin(context, "execute", [names[5]!])
+          );
+          for (let round = 0; round < 12 && !attempts; round++) {
+            for (const sync of automatic) await sync.flush();
+          }
+          for (const sync of automatic) await sync.flush();
+          for (const [index, sync] of automatic.entries()) {
+            expect(channels[index]!.status.find(plan => plan.id === denied.id)?.phase).toBe(
+              "aborted"
+            );
+            expect(stores[index]!.resourceCollectionHeld()).toBe(false);
+            expect(sync.status).toMatchObject({ phase: "idle", deleteForbidden: true });
+          }
+          expect(attempts).toBe(1);
+          expect(await actual.get(names[5]!)).toEqual(originals[5]);
+        } finally {
+          provider.deleteObjects = remove;
+        }
       } finally {
         for (const sync of automatic) await sync.stop();
       }

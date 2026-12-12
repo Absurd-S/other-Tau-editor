@@ -928,7 +928,8 @@ export class WhiteboardDocumentsModule {
           ? [scope.databaseName]
           : [...databaseModule.databases.keys()];
         for (const name of names) {
-          if (databaseModule.getDatabase(name)?.open) {
+          const database = databaseModule.getDatabase(name);
+          if (database?.open && this.owns(database)) {
             await this.sessions.flushDatabase(name);
             scope.signal?.throwIfAborted();
           }

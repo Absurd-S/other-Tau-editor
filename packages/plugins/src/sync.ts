@@ -38,6 +38,7 @@ export interface SyncProvider {
   fileExists(objectName: string): Promise<boolean>;
   listFiles(prefix?: string): Promise<RemoteFileInfo[]>;
   createFileIfAbsent(objectName: string, content: Uint8Array): Promise<boolean>;
+  /** 一批至多 256 个明确路径。缺失视作成功，权限不足抛出 REPLICA_DELETE_FORBIDDEN。 */
   deleteObjects?(names: readonly string[]): Promise<{ deleted: readonly string[] }>;
   /** 无游标时返回当前索引位置；宿主先取得该位置，再列举基线以关闭发现空窗。 */
   listChanges?(cursor?: string): Promise<SyncChangeBatch>;

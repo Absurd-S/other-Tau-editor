@@ -860,6 +860,11 @@ export function AutomaticSyncSection({
             )
           }
         >
+          {status?.runtime.deleteForbidden && (
+            <p role="status" className="text-tau-sm text-ink-1 px-3 py-2.5">
+              {t("automatic.collection.deleteForbidden")}
+            </p>
+          )}
           {!hasVisiblePlans && !maintenanceExpanded ? (
             <p className="text-tau-meta text-ink-2 px-3 py-2.5">{t("maintenance.idleSummary")}</p>
           ) : (
