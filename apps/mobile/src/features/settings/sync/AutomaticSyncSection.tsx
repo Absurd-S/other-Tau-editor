@@ -518,7 +518,7 @@ export function AutomaticSyncSection(props: {
                         aria-pressed={active}
                         disabled={Boolean(props.scheduleBusy) || props.busy}
                         onClick={() => void props.onConfigure?.({ pollIntervalMs: option.value })}
-                        className={`text-tau-sm h-8 rounded-full px-2 transition-colors ${
+                        className={`text-tau-sm h-8 rounded-full px-2 whitespace-nowrap transition-colors ${
                           active
                             ? "bg-accent-soft text-accent-text font-semibold"
                             : "bg-page text-ink-2"

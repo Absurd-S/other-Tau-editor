@@ -293,7 +293,7 @@
   "schedule.frequency": "Sync interval",
   "schedule.frequencyDegradedHint": "Used while realtime push is temporarily unavailable",
   "schedule.min1": "1 min",
-  "schedule.min5": "5 min (Rec.)",
+  "schedule.min5": "5 min",
   "schedule.min10": "10 min",
   "schedule.foreground": "Sync when opening or returning to app",
   "downloadMode.title": "Attachment downloads",

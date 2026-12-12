@@ -286,7 +286,7 @@
   "schedule.frequency": "同步頻率",
   "schedule.frequencyDegradedHint": "即時連線恢復前，暫按此頻率定時檢查",
   "schedule.min1": "1 分鐘",
-  "schedule.min5": "5 分鐘（推薦）",
+  "schedule.min5": "5 分鐘",
   "schedule.min10": "10 分鐘",
   "schedule.foreground": "開啟或回到前景時立即同步",
   "downloadMode.title": "附件下載方式",
