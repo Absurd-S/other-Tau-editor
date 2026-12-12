@@ -7,7 +7,9 @@ import { useState } from "react";
 import {
   Calendar,
   CircleAlert,
+  FileDiff,
   FolderGit2,
+  Globe,
   Link2,
   Maximize2,
   MessageSquareText,
@@ -29,8 +31,13 @@ import { toast } from "../../../components/toast";
 import { requestToolApprovalRevision } from "../interactions";
 import { FALLBACK_REFERENCE_KIND, referenceKindOf } from "../referenceKinds";
 import { useApprovalPreview, type PreviewField } from "./approvalPreview";
+import {
+  ContentDiffFullSheet,
+  ContentDiffPreviewBox,
+  HttpRequestPreviewBox,
+} from "./Batch2ApprovalViews";
 import { useChatToolHost } from "./context";
-import { parseObject } from "./format";
+import { parseObject, str } from "./format";
 import { FieldList } from "./parts";
 import { presentTool } from "./presenters";
 import { GROUP } from "./results";
@@ -51,7 +58,11 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
   const host = getToolInteractionHost();
   const toolName = pending?.toolName ?? execution.toolName;
   const input = parseObject(pending?.input ?? execution.input) ?? {};
-  const preview = useApprovalPreview(toolName, input);
+  const preview = useApprovalPreview(
+    toolName,
+    input,
+    str(execution.metadata?.interactionExecutionId)
+  );
   const presentation = presentTool(execution, context);
 
   if (!pending || !ready) {
@@ -67,10 +78,15 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
     );
   }
 
-  const danger = !!presentation.write?.danger;
+  const danger =
+    preview?.dangerOverride !== undefined ? preview.dangerOverride : !!presentation.write?.danger;
   const allowDisabled = submitting || preview === null || preview.blocked === true;
   const noteDraft = preview?.noteDraft;
   const linkPair = preview?.linkPair;
+  const contentDiff = preview?.contentDiff;
+  const httpRequest = preview?.httpRequest;
+  const canRevise = Boolean(noteDraft || contentDiff);
+  const allowSession = preview?.allowSession !== false;
 
   const renderTagPill = (tag: string, variant?: "old" | "added") => {
     const tone = tagToneVars(tag);
@@ -123,20 +139,33 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
         </div>
       );
     }
+    const wrapDot = (content: React.ReactNode) =>
+      field.dotColor ? (
+        <span className="inline-flex items-center gap-1.5">
+          <span
+            aria-hidden
+            className="size-2.5 shrink-0 rounded-full"
+            style={{ backgroundColor: field.dotColor }}
+          />
+          <span className="min-w-0 break-words">{content}</span>
+        </span>
+      ) : (
+        content
+      );
     if (field.before) {
       const stack = field.before.length + field.value.length > 26;
       if (stack) {
         return (
           <div className="space-y-0.5">
             <div className="text-tau-sm text-ink-3 line-through">{field.before}</div>
-            <div>{field.value}</div>
+            <div>{wrapDot(field.value)}</div>
           </div>
         );
       }
       return (
         <>
           <span className="text-ink-3 mr-1.5 line-through">{field.before}</span>
-          {field.value}
+          {wrapDot(field.value)}
         </>
       );
     }
@@ -144,12 +173,18 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
       return <span className="text-ink-3 line-through">{field.value}</span>;
     }
     if (field.tone === "accent") {
-      return <span className="text-accent-text font-semibold">{field.value}</span>;
+      return wrapDot(<span className="text-accent-text font-semibold">{field.value}</span>);
     }
-    return field.value;
+    return wrapDot(field.value);
   };
   const decide = async (choice: ToolApprovalChoice) => {
-    if (!host || submitting || (choice !== "deny" && allowDisabled)) return;
+    if (
+      !host ||
+      submitting ||
+      (choice !== "deny" && allowDisabled) ||
+      (choice === "allow-session" && !allowSession)
+    )
+      return;
     setSubmitting(true);
     try {
       await host.decideApproval(execution, pending, choice);
@@ -165,7 +200,7 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
     if (!trimmed || submitting) return;
     setSubmitting(true);
     try {
-      const sent = await requestToolApprovalRevision(execution.toolCallId, trimmed);
+      const sent = await requestToolApprovalRevision(execution, pending.requestId, trimmed);
       if (sent) {
         setReviseOpen(false);
         setReviseText("");
@@ -194,12 +229,18 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
     });
   };
 
-  const Icon = danger ? Trash2 : ShieldAlert;
-  const title =
-    presentation.write?.confirm(input) ?? t("approval.allowTitle", { label: presentation.label });
-  const subtitle = danger
-    ? t("approval.dangerHint")
-    : t("approval.confirmHint", { risk: host?.riskLabel(pending.risk) ?? t("approval.execute") });
+  const Icon = contentDiff ? FileDiff : danger ? Trash2 : httpRequest ? Globe : ShieldAlert;
+  const title = contentDiff?.baseHashDrifted
+    ? t("confirm.editContentConflict")
+    : (presentation.write?.confirm(input) ??
+      t("approval.allowTitle", { label: presentation.label }));
+  const subtitle =
+    preview?.subtitle ??
+    (danger && !contentDiff
+      ? t("approval.dangerHint")
+      : t("approval.confirmHint", {
+          risk: host?.riskLabel(pending.risk) ?? t("approval.execute"),
+        }));
 
   return (
     <>
@@ -223,6 +264,10 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
 
         {preview === null ? (
           <div className="text-tau-meta text-ink-3 mb-3 px-1">{t("approval.loading")}</div>
+        ) : contentDiff ? (
+          <ContentDiffPreviewBox data={contentDiff} onOpenFull={() => setFullPreviewOpen(true)} />
+        ) : httpRequest ? (
+          <HttpRequestPreviewBox data={httpRequest} />
         ) : noteDraft ? (
           <div className={cn(GROUP, "bg-surface mb-3 overflow-hidden")}>
             {(noteDraft.title || noteDraft.path || noteDraft.date || noteDraft.tags.length > 0) && (
@@ -348,7 +393,7 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
           </div>
         )}
 
-        {noteDraft ? (
+        {canRevise ? (
           <div className="space-y-2">
             <div className="flex gap-2">
               <button
@@ -373,9 +418,12 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
               type="button"
               disabled={allowDisabled}
               onClick={() => void decide("allow")}
-              className="bg-accent text-tau-body text-ink-inverse h-[46px] w-full rounded-[14px] font-semibold active:opacity-80 disabled:opacity-50"
+              className={cn(
+                "text-tau-body text-ink-inverse h-[46px] w-full rounded-[14px] font-semibold active:opacity-80 disabled:opacity-50",
+                danger ? "bg-danger" : "bg-accent"
+              )}
             >
-              {t("approval.allow")}
+              {preview?.primaryLabel ?? t("approval.allow")}
             </button>
           </div>
         ) : (
@@ -397,136 +445,166 @@ export function ApprovalCard(props: { execution: ToolCallExecutionState; linked?
                 danger ? "bg-danger" : "bg-accent"
               )}
             >
-              {danger ? t("action.delete") : t("approval.allow")}
+              {preview?.primaryLabel ?? (danger ? t("action.delete") : t("approval.allow"))}
             </button>
           </div>
         )}
 
-        <button
-          type="button"
-          disabled={allowDisabled}
-          onClick={() => void decide("allow-session")}
-          className="text-tau-sm text-ink-2 mt-1 flex h-9 w-full items-center justify-center disabled:opacity-50"
-        >
-          {t("approval.session")}
-          <span className={cn("ml-1 font-semibold", danger ? "text-danger" : "text-accent-text")}>
-            {presentation.label}
-          </span>
-        </button>
+        {allowSession ? (
+          <button
+            type="button"
+            disabled={allowDisabled}
+            onClick={() => void decide("allow-session")}
+            className="text-tau-sm text-ink-2 mt-1 flex min-h-9 w-full items-center justify-center disabled:opacity-50"
+          >
+            {preview?.sessionLabel ? (
+              <span className="break-all">
+                {t("http.allowDomain", {
+                  method: preview.sessionLabel.split(" ")[0] ?? "",
+                  host: preview.sessionLabel.split(" ").slice(1).join(" "),
+                })}
+              </span>
+            ) : (
+              <>
+                {t("approval.session")}
+                <span
+                  className={cn("ml-1 font-semibold", danger ? "text-danger" : "text-accent-text")}
+                >
+                  {presentation.label}
+                </span>
+              </>
+            )}
+          </button>
+        ) : null}
       </div>
 
-      {noteDraft ? (
-        <>
-          <BottomSheet
-            open={fullPreviewOpen}
-            title={t("approval.fullPreviewTitle")}
-            onClose={() => setFullPreviewOpen(false)}
-          >
-            {(noteDraft.path || noteDraft.title || noteDraft.date || noteDraft.tags.length > 0) && (
-              <div className="mb-3 space-y-1.5">
-                {noteDraft.path ? (
-                  <div className="text-ink-3 text-tau-sm flex items-center gap-1.5">
-                    <FolderGit2 size={13} aria-hidden className="shrink-0" />
-                    <span className="truncate">{noteDraft.path}</span>
-                  </div>
-                ) : null}
-                {noteDraft.title ? (
-                  <div className="text-ink-1 text-tau-body font-semibold break-words">
-                    {noteDraft.title}
-                  </div>
-                ) : null}
-                {(noteDraft.date || noteDraft.tags.length > 0) && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {noteDraft.date ? (
-                      <span className="text-ink-2 text-tau-sm inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium shadow-[inset_0_0_0_1px_var(--tau-line-1)]">
-                        <Calendar size={12} aria-hidden />
-                        {noteDraft.date}
-                      </span>
-                    ) : null}
-                    {noteDraft.tags.map(tag => renderTagPill(tag))}
-                  </div>
-                )}
-              </div>
-            )}
-            <div
-              data-allow-touchmove="true"
-              className={cn(GROUP, "bg-surface text-ink-1 max-h-[55vh] overflow-y-auto px-4 py-3")}
-            >
-              <MarkdownRenderer content={noteDraft.markdown} isDark={toolHost.isDark} />
-            </div>
-            <div className="mt-3.5 flex gap-2">
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => {
-                  setFullPreviewOpen(false);
-                  setReviseOpen(true);
-                }}
-                className="bg-accent-soft text-accent-text text-tau-body h-[46px] flex-1 rounded-[14px] font-semibold active:opacity-80 disabled:opacity-50"
-              >
-                {t("approval.revise")}
-              </button>
-              <button
-                type="button"
-                disabled={allowDisabled}
-                onClick={() => {
-                  setFullPreviewOpen(false);
-                  void decide("allow");
-                }}
-                className="bg-accent text-tau-body text-ink-inverse h-[46px] flex-1 rounded-[14px] font-semibold active:opacity-80 disabled:opacity-50"
-              >
-                {t("approval.allow")}
-              </button>
-            </div>
-          </BottomSheet>
+      {contentDiff ? (
+        <ContentDiffFullSheet
+          open={fullPreviewOpen}
+          data={contentDiff}
+          allowDisabled={allowDisabled}
+          onClose={() => setFullPreviewOpen(false)}
+          onRevise={() => {
+            setFullPreviewOpen(false);
+            setReviseOpen(true);
+          }}
+          onApply={() => {
+            setFullPreviewOpen(false);
+            void decide("allow");
+          }}
+        />
+      ) : null}
 
-          <BottomSheet
-            open={reviseOpen}
-            title={t("approval.reviseTitle")}
-            onClose={() => setReviseOpen(false)}
+      {canRevise ? (
+        <BottomSheet
+          open={reviseOpen}
+          title={t("approval.reviseTitle")}
+          onClose={() => setReviseOpen(false)}
+        >
+          <p className="text-ink-2 text-tau-sm mb-3 leading-relaxed">{t("approval.reviseHint")}</p>
+          <div className="mb-3 flex flex-wrap gap-1.5">
+            {quickReviseChips.map(chip => (
+              <button
+                key={chip}
+                type="button"
+                onClick={() => appendQuickChip(chip)}
+                className="bg-surface text-ink-2 text-tau-sm rounded-full px-3 py-1.5 font-medium shadow-[inset_0_0_0_1px_var(--tau-line-1)] transition-transform active:scale-95"
+              >
+                {chip}
+              </button>
+            ))}
+          </div>
+          <textarea
+            value={reviseText}
+            onChange={event => setReviseText(event.target.value)}
+            rows={4}
+            placeholder={t("approval.revisePlaceholder")}
+            className="bg-surface border-line-1 focus:border-accent text-ink-1 placeholder:text-ink-3 text-tau-body mb-3.5 w-full resize-none rounded-[14px] border px-3.5 py-2.5 leading-relaxed outline-none"
+          />
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => setReviseOpen(false)}
+              className="text-tau-body text-ink-1 h-[46px] flex-1 rounded-[14px] font-semibold shadow-[inset_0_0_0_1px_var(--tau-line-2)] active:opacity-70 disabled:opacity-50"
+            >
+              {t("approval.reviseCancel")}
+            </button>
+            <button
+              type="button"
+              disabled={submitting || !reviseText.trim()}
+              onClick={() => void submitRevision()}
+              className="bg-accent text-tau-body text-ink-inverse h-[46px] flex-1 rounded-[14px] font-semibold active:opacity-80 disabled:opacity-50"
+            >
+              {t("approval.reviseSend")}
+            </button>
+          </div>
+        </BottomSheet>
+      ) : null}
+
+      {noteDraft ? (
+        <BottomSheet
+          open={fullPreviewOpen}
+          title={t("approval.fullPreviewTitle")}
+          onClose={() => setFullPreviewOpen(false)}
+        >
+          {(noteDraft.path || noteDraft.title || noteDraft.date || noteDraft.tags.length > 0) && (
+            <div className="mb-3 space-y-1.5">
+              {noteDraft.path ? (
+                <div className="text-ink-3 text-tau-sm flex items-center gap-1.5">
+                  <FolderGit2 size={13} aria-hidden className="shrink-0" />
+                  <span className="truncate">{noteDraft.path}</span>
+                </div>
+              ) : null}
+              {noteDraft.title ? (
+                <div className="text-ink-1 text-tau-body font-semibold break-words">
+                  {noteDraft.title}
+                </div>
+              ) : null}
+              {(noteDraft.date || noteDraft.tags.length > 0) && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {noteDraft.date ? (
+                    <span className="text-ink-2 text-tau-sm inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium shadow-[inset_0_0_0_1px_var(--tau-line-1)]">
+                      <Calendar size={12} aria-hidden />
+                      {noteDraft.date}
+                    </span>
+                  ) : null}
+                  {noteDraft.tags.map(tag => renderTagPill(tag))}
+                </div>
+              )}
+            </div>
+          )}
+          <div
+            data-allow-touchmove="true"
+            className={cn(GROUP, "bg-surface text-ink-1 max-h-[55vh] overflow-y-auto px-4 py-3")}
           >
-            <p className="text-ink-2 text-tau-sm mb-3 leading-relaxed">
-              {t("approval.reviseHint")}
-            </p>
-            <div className="mb-3 flex flex-wrap gap-1.5">
-              {quickReviseChips.map(chip => (
-                <button
-                  key={chip}
-                  type="button"
-                  onClick={() => appendQuickChip(chip)}
-                  className="bg-surface text-ink-2 text-tau-sm rounded-full px-3 py-1.5 font-medium shadow-[inset_0_0_0_1px_var(--tau-line-1)] transition-transform active:scale-95"
-                >
-                  {chip}
-                </button>
-              ))}
-            </div>
-            <textarea
-              value={reviseText}
-              onChange={event => setReviseText(event.target.value)}
-              rows={4}
-              placeholder={t("approval.revisePlaceholder")}
-              className="bg-surface border-line-1 focus:border-accent text-ink-1 placeholder:text-ink-3 text-tau-body mb-3.5 w-full resize-none rounded-[14px] border px-3.5 py-2.5 leading-relaxed outline-none"
-            />
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => setReviseOpen(false)}
-                className="text-tau-body text-ink-1 h-[46px] flex-1 rounded-[14px] font-semibold shadow-[inset_0_0_0_1px_var(--tau-line-2)] active:opacity-70 disabled:opacity-50"
-              >
-                {t("approval.reviseCancel")}
-              </button>
-              <button
-                type="button"
-                disabled={submitting || !reviseText.trim()}
-                onClick={() => void submitRevision()}
-                className="bg-accent text-tau-body text-ink-inverse h-[46px] flex-1 rounded-[14px] font-semibold active:opacity-80 disabled:opacity-50"
-              >
-                {t("approval.reviseSend")}
-              </button>
-            </div>
-          </BottomSheet>
-        </>
+            <MarkdownRenderer content={noteDraft.markdown} isDark={toolHost.isDark} />
+          </div>
+          <div className="mt-3.5 flex gap-2">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => {
+                setFullPreviewOpen(false);
+                setReviseOpen(true);
+              }}
+              className="bg-accent-soft text-accent-text text-tau-body h-[46px] flex-1 rounded-[14px] font-semibold active:opacity-80 disabled:opacity-50"
+            >
+              {t("approval.revise")}
+            </button>
+            <button
+              type="button"
+              disabled={allowDisabled}
+              onClick={() => {
+                setFullPreviewOpen(false);
+                void decide("allow");
+              }}
+              className="bg-accent text-tau-body text-ink-inverse h-[46px] flex-1 rounded-[14px] font-semibold active:opacity-80 disabled:opacity-50"
+            >
+              {t("approval.allow")}
+            </button>
+          </div>
+        </BottomSheet>
       ) : null}
     </>
   );

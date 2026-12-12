@@ -13,6 +13,7 @@ import {
   searchKnowledgeTool,
   sqlQueryTool,
 } from "./readTools";
+import { releaseTaskOperationCache } from "./taskOperationLog";
 import { TASK_TOOLS } from "./taskTools";
 import { FLASHCARD_TOOLS } from "./flashcardTools";
 import { NOTE_TOOLS } from "./noteTools";
@@ -21,6 +22,9 @@ import { CONTENT_LINK_TOOLS } from "./contentLinkTools";
 import { PROJECT_TOOLS } from "./projectTools";
 import { POMODORO_TOOLS } from "./pomodoroTools";
 import { CONTEXT_TOOLS } from "./contextTools";
+import { CONTENT_EDIT_TOOLS } from "./contentEditTools";
+import { clearContentEditCachesForDatabase } from "./contentEditEngine";
+import { clearReadImagePreviewCache, NETWORK_AND_VISION_TOOLS } from "./networkTools";
 import { createMobileImageTools, latestUserImages } from "./imageTools";
 import { HOST_TOOL_SOURCE, hostToolId, type HostTool } from "./tool";
 
@@ -34,6 +38,7 @@ export function hostToolsFor(
     getCurrentDateTool,
     searchKnowledgeTool,
     getContentMarkdownTool,
+    ...CONTENT_EDIT_TOOLS,
     sqlQueryTool(() => databaseName),
     ...NOTE_TOOLS,
     ...ARTICLE_TOOLS,
@@ -43,6 +48,7 @@ export function hostToolsFor(
     ...TASK_TOOLS,
     ...FLASHCARD_TOOLS,
     ...CONTEXT_TOOLS,
+    ...NETWORK_AND_VISION_TOOLS,
     ...createMobileImageTools(databaseName, imageDependencies),
   ];
 }
@@ -72,6 +78,7 @@ export function registerHostCapabilities(service: MobileAiService, databaseName:
           description: tool.description,
           inputSchema: tool.inputSchema,
           risk: tool.risk,
+          ...(tool.approvalPolicy ? { approvalPolicy: tool.approvalPolicy } : {}),
           sourceId: HOST_TOOL_SOURCE,
           executionIdentity: EXECUTION_IDENTITY,
         },
@@ -103,6 +110,9 @@ export function registerHostCapabilities(service: MobileAiService, databaseName:
   return {
     toolIds,
     dispose: () => {
+      clearContentEditCachesForDatabase(databaseName);
+      releaseTaskOperationCache(databaseName);
+      clearReadImagePreviewCache();
       for (const release of releases.splice(0).reverse()) release();
     },
   };

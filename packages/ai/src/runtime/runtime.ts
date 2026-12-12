@@ -42,6 +42,7 @@ import {
 import {
   assertImageSupport,
   prepareInlineImages,
+  prepareToolResultContent,
   prepareUserContent,
   userModelText,
 } from "./input";
@@ -67,6 +68,32 @@ import type {
   AiRetryRunRequest,
 } from "./types";
 import type { AiToolApprovalChoice, AiToolApprovalRequest } from "../tools/index";
+
+/** 仅裁剪写入会话的副本，Agent 仍用原始参数执行工具并将图片送入本轮模型。 */
+function sessionMessage(message: AgentMessage): AgentMessage {
+  if (message.role === "assistant") {
+    return {
+      ...message,
+      content: message.content.map(block => {
+        if (block.type !== "toolCall" || block.name !== "read_image") return block;
+        const path = block.arguments.path;
+        if (typeof path !== "string" || !/^data:/i.test(path.trimStart())) return block;
+        return { ...block, arguments: { ...block.arguments, path: "data:image" } };
+      }),
+    };
+  }
+  if (message.role === "toolResult" && message.content.some(block => block.type === "image")) {
+    const summary = isRecord(message.details) ? message.details.displayContent : undefined;
+    return {
+      ...message,
+      content:
+        typeof summary === "string"
+          ? [{ type: "text", text: summary }]
+          : message.content.filter(block => block.type === "text"),
+    };
+  }
+  return message;
+}
 
 const keyOf = (ref: AiSessionRef) => JSON.stringify([ref.databaseName, ref.sessionId]);
 const errorOf = (error: unknown, storage = false) =>
@@ -139,7 +166,7 @@ interface Run {
   executionError?: AiError;
   executions: Map<string, ToolCallExecutionState>;
   toolErrors: Map<string, AiError>;
-  activeToolIds: Set<string>;
+  activeToolTurns: Map<string, string>;
   limitReached: boolean;
   inputCommitted: boolean;
   retryEntryId?: string;
@@ -240,7 +267,7 @@ export class AiRuntime {
       retryEntryId,
       executions: new Map(),
       toolErrors: new Map(),
-      activeToolIds: new Set(),
+      activeToolTurns: new Map(),
       pendingApprovals: new Map(),
       pendingQuestions: new Map(),
       snapshot: {
@@ -677,6 +704,7 @@ export class AiRuntime {
       record.inputCommitted = true;
       const context = buildSessionContext(record.stored.document);
       let turns = 0;
+      const activeModel = record.model.model;
       const sdkTools: AgentTool[] = tools.specs.map(spec => ({
         name: spec.name,
         label: spec.name,
@@ -685,6 +713,8 @@ export class AiRuntime {
         execute: async (toolCallId, args, signal) => {
           record.controller.signal.throwIfAborted();
           const executionId = crypto.randomUUID();
+          const execution = record.executions.get(toolCallId);
+          if (execution) execution.metadata = { interactionExecutionId: executionId };
           let output;
           try {
             output = await tools.execute(
@@ -697,6 +727,11 @@ export class AiRuntime {
                 executionId,
                 operationId: `${request.runId}:${toolCallId}`,
                 signal: signal ?? record.controller.signal,
+                model: {
+                  id: activeModel.id,
+                  name: activeModel.name,
+                  input: [...(activeModel.input ?? ["text"])],
+                },
               },
               {
                 interactionMode: request.interactionMode,
@@ -713,9 +748,11 @@ export class AiRuntime {
               record.agent?.abort();
             }
             throw error;
+          } finally {
+            if (execution) delete execution.metadata;
           }
           return {
-            content: [{ type: "text" as const, text: output.modelContent ?? output.content }],
+            content: prepareToolResultContent(output, activeModel),
             details: { ...output.metadata, displayContent: output.content },
           };
         },
@@ -803,10 +840,13 @@ export class AiRuntime {
         execution.duration = Date.now() - execution.timestamp;
         const result = event.result;
         const content = result.content as Array<{ type: string; text?: string }>;
-        execution.output = content
-          .filter(block => block.type === "text")
-          .map(block => block.text ?? "")
-          .join("\n\n");
+        execution.output =
+          isRecord(result.details) && typeof result.details.displayContent === "string"
+            ? result.details.displayContent
+            : content
+                .filter(block => block.type === "text")
+                .map(block => block.text ?? "")
+                .join("\n\n");
         if (result.details && typeof result.details === "object")
           execution.metadata = result.details as Record<string, unknown>;
       }
@@ -824,11 +864,18 @@ export class AiRuntime {
         }, 50);
     } else if (event.type === "message_end") {
       if (event.message.role === "user") return;
-      if (event.message.role === "assistant")
+      const id =
+        event.message.role === "assistant"
+          ? (record.partial?.id ?? crypto.randomUUID())
+          : undefined;
+      if (event.message.role === "assistant" && id)
         for (const block of event.message.content)
-          if (block.type === "toolCall") record.activeToolIds.add(block.id);
-      const id = event.message.role === "assistant" ? record.partial?.id : undefined;
-      let message: AgentMessage = event.message;
+          if (block.type === "toolCall") {
+            record.activeToolTurns.set(block.id, `pi:jsonl:${id}`);
+            record.executions.delete(block.id);
+            record.toolErrors.delete(block.id);
+          }
+      let message = sessionMessage(event.message);
       if (message.role === "toolResult") {
         const failure = record.toolErrors.get(message.toolCallId);
         const details =
@@ -954,12 +1001,11 @@ export class AiRuntime {
           if ("assistant_blocks" in message)
             for (const block of message.assistant_blocks ?? [])
               if (block.type === "tool_call") {
-                const execution = record.executions.get(block.toolCall.id);
+                // 模型可能跨轮复用 toolCallId，旧消息不能承接新一轮的审批。
+                const active = record.activeToolTurns.get(block.toolCall.id) === block.turnId;
+                const execution = active ? record.executions.get(block.toolCall.id) : undefined;
                 if (execution) block.execution = structuredClone(execution);
-                else if (
-                  record.activeToolIds.has(block.toolCall.id) ||
-                  block.turnId === `pi:jsonl:${record.partial?.id}`
-                )
+                else if (active || block.turnId === `pi:jsonl:${record.partial?.id}`)
                   block.execution = {
                     toolCallId: block.toolCall.id,
                     toolName: block.toolCall.function.name,
@@ -1112,7 +1158,7 @@ export class AiRuntime {
     record.stored = undefined;
     record.executions.clear();
     record.toolErrors.clear();
-    record.activeToolIds.clear();
+    record.activeToolTurns.clear();
     const idle = [...this.records].filter(
       ([id, value]) => value.snapshot.status === "settled" && !this.listeners.get(id)?.size
     );

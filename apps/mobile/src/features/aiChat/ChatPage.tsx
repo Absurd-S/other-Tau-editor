@@ -175,6 +175,7 @@ export function ChatPage(props: {
                 }
                 onAction={actions.onAction}
                 onMenu={actions.onMenu}
+                onOpenModelPicker={() => setPicking(true)}
               />
               {(error || loadError) && (
                 <div

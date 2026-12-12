@@ -92,7 +92,7 @@ fn add_link(
     Ok(result)
 }
 
-fn add_link_in_tx(
+pub(super) fn add_link_in_tx(
     tx: &rusqlite::Transaction<'_>,
     table: &str,
     col: &str,
@@ -189,6 +189,20 @@ fn remove_link(
     let tx = conn
         .transaction()
         .map_err(|e| db_err("NOTE_LINK_REMOVE_FAILED", "begin tx", e))?;
+    let changed = remove_link_in_tx(&tx, table, col, op_domain, link_id)?;
+    tx.commit()
+        .map_err(|e| db_err("NOTE_LINK_REMOVE_FAILED", "commit remove link", e))?;
+    trigger_reconcile(app);
+    Ok(changed)
+}
+
+pub(super) fn remove_link_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    col: &str,
+    op_domain: &str,
+    link_id: i64,
+) -> Result<i64, String> {
     let existing: Option<(i64, i64)> = tx
         .query_row(
             &format!("SELECT {col}, content_id FROM {table} WHERE id = ?1"),
@@ -207,12 +221,9 @@ fn remove_link(
         )
         .map_err(|e| db_err("NOTE_LINK_REMOVE_FAILED", "delete link", e))? as i64;
     if changed > 0 && content_id > 0 {
-        release_content_reference(&tx, content_id)?;
+        release_content_reference(tx, content_id)?;
     }
-    write_operation(&tx, op_domain, "update", owner_id, now_millis())?;
-    tx.commit()
-        .map_err(|e| db_err("NOTE_LINK_REMOVE_FAILED", "commit remove link", e))?;
-    trigger_reconcile(app);
+    write_operation(tx, op_domain, "update", owner_id, now_millis())?;
     Ok(changed)
 }
 
@@ -305,28 +316,18 @@ fn lookup_content_source(
     .flatten()
 }
 
-fn toggle_node_in_tree(value: &mut Value, task_id: &str, checked: bool, now: i64) -> bool {
-    if value.get("type").and_then(Value::as_str) == Some("check-list-item")
-        && value.get("taskId").and_then(Value::as_str) == Some(task_id)
-    {
-        value["checked"] = json!(checked);
-        value["taskCompletedAt"] = if checked { json!(now) } else { Value::Null };
-        return true;
+fn find_task_mut<'a>(value: &'a mut Value, task_id: &str) -> Option<&'a mut Value> {
+    if value["type"] == "check-list-item" && value["taskId"] == task_id {
+        return Some(value);
     }
-    if let Some(arr) = value.as_array_mut() {
-        for item in arr {
-            if toggle_node_in_tree(item, task_id, checked, now) {
-                return true;
-            }
-        }
-    } else if let Some(children) = value.get_mut("children").and_then(Value::as_array_mut) {
-        for item in children {
-            if toggle_node_in_tree(item, task_id, checked, now) {
-                return true;
-            }
-        }
-    }
-    false
+    let children = if value.is_array() {
+        value.as_array_mut()
+    } else {
+        value.get_mut("children")?.as_array_mut()
+    }?;
+    children
+        .iter_mut()
+        .find_map(|child| find_task_mut(child, task_id))
 }
 
 #[tauri::command]
@@ -419,21 +420,54 @@ pub fn doc_tasks_toggle(
     let tx = conn
         .transaction()
         .map_err(|e| db_err("DOC_TASK_TOGGLE_FAILED", "begin tx", e))?;
-    let detail = super::query::query_content_detail(&tx, content_id)?;
-    super::collaboration::assert_content_local(&tx, content_id)?;
-    let mut nodes = detail.content.clone();
+    toggle_document_task(&tx, content_id, &task_id, checked, None)?;
+    tx.commit()
+        .map_err(|e| db_err("DOC_TASK_TOGGLE_FAILED", "commit toggle", e))?;
+    trigger_reconcile(&app);
+    Ok(checked)
+}
+
+pub(super) fn toggle_document_task(
+    tx: &rusqlite::Transaction<'_>,
+    content_id: i64,
+    task_id: &str,
+    checked: bool,
+    restore: Option<&Value>,
+) -> Result<Value, String> {
+    let mut detail = super::query::query_content_detail(tx, content_id)?;
+    super::collaboration::assert_content_local(tx, content_id)?;
     let now = now_millis();
-    if !toggle_node_in_tree(&mut nodes, &task_id, checked, now) {
-        return Err("DOC_TASK_NOT_FOUND: 原文中未找到该待办".to_string());
+    let node = find_task_mut(&mut detail.content, task_id)
+        .ok_or("DOC_TASK_NOT_FOUND: 原文中未找到该待办")?;
+    let fields = node.as_object_mut().ok_or("正文待办格式错误")?;
+    let mut previous = json!({});
+    for key in ["checked", "taskCompletedAt"] {
+        if let Some(value) = fields.get(key) {
+            previous[key] = value.clone();
+        }
+        if let Some(before) = restore {
+            if let Some(value) = before.get(key) {
+                fields.insert(key.into(), value.clone());
+            } else {
+                fields.remove(key);
+            }
+        }
+    }
+    if restore.is_none() && previous["checked"].as_bool() != Some(checked) {
+        fields.insert("checked".into(), json!(checked));
+        fields.insert(
+            "taskCompletedAt".into(),
+            if checked { json!(now) } else { Value::Null },
+        );
     }
     let contracts_val = detail
         .contracts
         .as_ref()
         .and_then(|c| serde_json::to_value(c).ok());
     super::write_content_snapshot(
-        &tx,
+        tx,
         content_id,
-        &nodes,
+        &detail.content,
         detail.count,
         now,
         "DOC_TASK_TOGGLE",
@@ -442,11 +476,8 @@ pub fn doc_tasks_toggle(
         detail.document_id.as_deref(),
         detail.library_source_id.as_deref(),
     )?;
-    write_operation(&tx, "todo", "update", 0, now)?;
-    tx.commit()
-        .map_err(|e| db_err("DOC_TASK_TOGGLE_FAILED", "commit toggle", e))?;
-    trigger_reconcile(&app);
-    Ok(checked)
+    write_operation(tx, "todo", "update", 0, now)?;
+    Ok(previous)
 }
 
 fn find_task<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {

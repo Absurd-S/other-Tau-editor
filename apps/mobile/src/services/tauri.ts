@@ -64,6 +64,7 @@ import type {
   TodoGroup,
   TodoGroupStats,
   TodoItem,
+  TodoPriority,
   TodoRecurrence,
   TodoRecurrenceCompletion,
   TodoBatchUpdatePayload,
@@ -588,6 +589,13 @@ export function todoListGroups() {
   return trackedInvoke<TodoGroup[]>("todo_list_groups");
 }
 
+export function todoAssistantGroups(context: ContentWriteContext, includeArchived = true) {
+  return trackedInvoke<TodoGroup[]>("todo_list_groups", {
+    includeArchived,
+    ...databaseContextArgs(context),
+  });
+}
+
 export function todoGetSystemGroups() {
   return trackedInvoke<TodoGroup[]>("todo_get_system_groups");
 }
@@ -602,6 +610,209 @@ export function todoUpdateGroup(payload: UpdateTodoGroupPayload) {
 
 export function todoArchiveGroup(payload: ArchiveTodoGroupPayload) {
   return trackedInvoke<number>("todo_archive_group", { payload });
+}
+
+export interface GroupDeletePreview {
+  title: string;
+  count: number;
+  revision: string;
+}
+
+export function todoAssistantGroupPreview(
+  id: number,
+  context: ContentWriteContext,
+  calendar: boolean
+) {
+  return trackedInvoke<GroupDeletePreview>("todo_assistant_group_preview", {
+    id,
+    calendar,
+    ...databaseContextArgs(context),
+  });
+}
+
+export function todoDeleteGroup(
+  id: number,
+  expectedRevision: string,
+  context: ContentWriteContext
+) {
+  return trackedInvoke<number>("todo_delete_group", {
+    payload: { id },
+    expectedRevision,
+    ...databaseContextArgs(context),
+  });
+}
+
+export interface NativeTaskUndo {
+  entityId: number;
+  expectedRevision: string;
+  before: {
+    type:
+      | "delete_created_todo"
+      | "restore_todo"
+      | "restore_completion"
+      | "restore_doc_task"
+      | "delete_created_event"
+      | "restore_event"
+      | "restore_todo_group"
+      | "delete_created_group"
+      | "delete_created_calendar"
+      | "restore_calendar"
+      | "detach_note";
+    reminders?: number[];
+  };
+}
+
+type DirectoryChange = {
+  id?: number;
+  expectedRevision?: number;
+  title?: string;
+  color?: string;
+  archived?: boolean;
+  visible?: boolean;
+};
+type AssistantChanges = {
+  createTodo: {
+    payload: CreateTodoItemPayload & { descriptionCount: number };
+    recurrence?: CreateTodoRecurrencePayload;
+    reminders?: number[];
+  };
+  updateTodo: { payload: UpdateTodoItemPayload; expectedRevision: number; reminders?: number[] };
+  complete: { id: number; expectedRevision: number; completed: boolean };
+  toggleDoc: { id: number; taskId: string; checked: boolean };
+  deleteTodo: { id: number; expectedRevision: number; cascade: boolean };
+  createEvent: { payload: CreateCalendarEventInput; reminders?: number[] };
+  updateEvent: {
+    payload: UpdateCalendarEventInput & { expectedUpdateTime: number };
+    reminders?: number[];
+  };
+  deleteEvent: { id: number; expectedRevision: number };
+  saveGroup: DirectoryChange;
+  saveCalendar: DirectoryChange;
+  deleteCalendar: { id: number; expectedRevision: string };
+  attachNote: { payload: Parameters<typeof todoNoteLinkAdd>[0] };
+  detachNote: { id: number; ownerId: number; contentId: number };
+  undo: { undo: NativeTaskUndo; checkOnly: boolean };
+};
+type AssistantValues = {
+  createTodo: { item: TodoItem; reminders: number[] };
+  updateTodo: { item: TodoItem; reminders: number[] };
+  complete: TodoItem;
+  toggleDoc: boolean;
+  createEvent: { event: CalendarEvent; reminders: number[] };
+  updateEvent: { event: CalendarEvent; reminders: number[] };
+  saveGroup: TodoGroup;
+  saveCalendar: Calendar;
+  attachNote: MobileNoteLink;
+};
+
+export function todoAssistantChange<K extends keyof AssistantChanges>(
+  action: K,
+  fields: AssistantChanges[K],
+  context: ContentWriteContext
+) {
+  return trackedInvoke<
+    K extends keyof AssistantValues ? { value: AssistantValues[K]; undo: NativeTaskUndo } : null
+  >("todo_assistant_change", {
+    change: { action, ...fields },
+    timeZone: localTimeZone(),
+    ...databaseContextArgs(context),
+  });
+}
+
+export function todoConvertEventToTodo(
+  payload: {
+    eventId: number;
+    groupId: number;
+    priority?: TodoPriority;
+  },
+  context: ContentWriteContext
+) {
+  return trackedInvoke<{ item: TodoItem; event: CalendarEvent }>("todo_convert_event_to_todo", {
+    payload,
+    timeZone: localTimeZone(),
+    ...databaseContextArgs(context),
+  });
+}
+
+export function todoUnlinkSchedule(eventId: number, context: ContentWriteContext) {
+  return trackedInvoke<CalendarEvent>("todo_unlink_schedule", {
+    payload: { eventId },
+    timeZone: localTimeZone(),
+    ...databaseContextArgs(context),
+  });
+}
+
+export function todoGetAssistantStates(ids: number[], context?: ContentWriteContext) {
+  return trackedInvoke<
+    Record<
+      string,
+      {
+        segments: Array<{
+          seriesId: string;
+          effectiveDate: string;
+          rule: Record<string, unknown> | null;
+        }>;
+        occurrenceState: Record<
+          string,
+          { completedAt?: number | null; skipped?: boolean; scheduledAt?: string | null }
+        >;
+      }
+    >
+  >("todo_get_assistant_states", {
+    ids,
+    timeZone: localTimeZone(),
+    ...databaseContextArgs(context),
+  });
+}
+
+export function todoSetAssistantRecurrence(
+  payload: {
+    todoId: number;
+    expectedRevision: number;
+    effectiveDate: string;
+    rule: CreateTodoRecurrencePayload | null;
+  },
+  context: ContentWriteContext
+) {
+  return trackedInvoke<{ revision: number }>("todo_set_assistant_recurrence", {
+    payload,
+    timeZone: localTimeZone(),
+    ...databaseContextArgs(context),
+  });
+}
+
+export interface OccurrenceBefore {
+  seriesId: string;
+  occurrenceDate: string;
+  beforeState: Record<string, unknown> | null;
+}
+
+export function todoUpdateOccurrenceOverride(
+  payload: {
+    todoId: number;
+    expectedRevision: number;
+    occurrenceDate: string;
+    action: "skip" | "restore" | "reschedule" | "patch" | "undo";
+    scheduledAt?: string | null;
+    completed?: boolean;
+    skipped?: boolean;
+    seriesId?: string;
+    beforeState?: Record<string, unknown> | null;
+  },
+  context: ContentWriteContext
+) {
+  return trackedInvoke<{
+    todoId: number;
+    seriesId: string;
+    occurrenceDate: string;
+    revision: number;
+    before: OccurrenceBefore;
+    state: { completedAt?: number | null; skipped?: boolean; scheduledAt?: string | null } | null;
+  }>("todo_update_occurrence_override", {
+    payload,
+    timeZone: localTimeZone(),
+    ...databaseContextArgs(context),
+  });
 }
 
 export function todoReorderGroups(payload: ReorderTodoGroupsPayload) {
@@ -624,16 +835,23 @@ export function todoListItemsByType(payload: ListTodoItemsByTypePayload) {
   return trackedInvoke<TodoItem[]>("todo_list_items_by_type", { payload }).then(withAssistantItems);
 }
 
-export async function todoGetItemById(id: number): Promise<TodoItem | null> {
+export async function todoGetItemById(
+  id: number,
+  context?: ContentWriteContext
+): Promise<TodoItem | null> {
   const item = await trackedInvoke<TodoItem | null>("todo_get_item_by_id", {
     payload: { id },
+    ...databaseContextArgs(context),
   });
   if (!item) return null;
-  const [enriched] = await withAssistantItems([item]);
+  const [enriched] = await withAssistantItems([item], context);
   return enriched ?? item;
 }
 
-async function withAssistantItems(items: TodoItem[]): Promise<TodoItem[]> {
+async function withAssistantItems(
+  items: TodoItem[],
+  context?: ContentWriteContext
+): Promise<TodoItem[]> {
   const ids = items.filter(item => item.recurrence).map(item => item.id);
   const states: Record<string, Pick<TodoRecurrence, "segments" | "occurrenceState">> = {};
   for (let offset = 0; offset < ids.length; offset += 500)
@@ -641,6 +859,8 @@ async function withAssistantItems(items: TodoItem[]): Promise<TodoItem[]> {
       states,
       await trackedInvoke<typeof states>("todo_get_assistant_states", {
         ids: ids.slice(offset, offset + 500),
+        timeZone: localTimeZone(),
+        ...databaseContextArgs(context),
       })
     );
   return items.map(item =>
@@ -831,7 +1051,7 @@ async function withAssistantRecurrence(
   if (!value) return null;
   const states = await trackedInvoke<
     Record<string, Pick<TodoRecurrence, "segments" | "occurrenceState">>
-  >("todo_get_assistant_states", { ids: [value.todoItemId] });
+  >("todo_get_assistant_states", { ids: [value.todoItemId], timeZone: localTimeZone() });
   return { ...value, ...states[String(value.todoItemId)] };
 }
 
@@ -1359,6 +1579,11 @@ export function resourceUploadTest(provider: string) {
 // 读取 .editor 内资源文件，返回 base64 字符串（Android asset protocol 缺陷 tauri#12364 的替代通道）
 export function readResourceBytes(path: string) {
   return trackedInvoke<string>("read_resource_bytes", { path });
+}
+
+/** 按当前数据库租约读取 .editor 内图片资源为 base64（供 AI 视觉读图与图片编辑复用） */
+export function readImageResource(database: string, path: string, maxBytes?: number) {
+  return trackedInvoke<string>("read_image_resource", { database, path, maxBytes });
 }
 
 // 读取资源缩略图（后端按需生成并缓存 <stem>_thumb.webp，最长边 640px），列表等小图场景使用
@@ -2626,4 +2851,30 @@ export function randomWalkMarkSeen(database: string, ref: WalkRef, date: string)
 
 export function randomWalkMute(database: string, ref: WalkRef) {
   return invokeWalk<void>(database, "random_walk_mute", ref);
+}
+
+export interface AiHttpFetchRequest {
+  url: string;
+  method?: string;
+  headers?: Array<[string, string]>;
+  body?: string;
+  timeoutMs?: number;
+  maxBytes?: number;
+  responseMode?: "text" | "base64";
+}
+
+export interface AiHttpFetchResponse {
+  status: number;
+  statusText: string;
+  headers: Array<[string, string]>;
+  body: string;
+  bodyBase64?: string;
+  byteLength: number;
+  truncated: boolean;
+  elapsedMs: number;
+  finalUrl: string;
+}
+
+export function aiHttpFetch(request: AiHttpFetchRequest) {
+  return trackedInvoke<AiHttpFetchResponse>("ai_http_fetch", { request });
 }

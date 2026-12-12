@@ -14,10 +14,14 @@ import {
   Compass,
   Database,
   ExternalLink,
+  FileDiff,
   FilePlus2,
+  FileSearch,
   FileText,
   FolderGit2,
   FolderPlus,
+  Globe,
+  History,
   Image,
   Info,
   Layers,
@@ -27,6 +31,9 @@ import {
   NotebookPen,
   Pin,
   Plug,
+  Repeat,
+  RotateCcw,
+  ScanEye,
   Search,
   Sparkles,
   SquarePen,
@@ -625,6 +632,194 @@ const SPECS: Record<string, ToolSpec> = {
     meta: output => {
       const ver = str(output.appVersion);
       return ver ? `v${ver}` : str(output.platform) || undefined;
+    },
+  },
+  resolve_entity_content_id: {
+    icon: FileSearch,
+    labelKey: "tool.resolve_entity_content_id",
+    subject: (_input, output) => str(output?.title)?.trim() || undefined,
+    meta: output => {
+      const cid = num(output.contentId);
+      return cid !== undefined ? `ID ${cid}` : undefined;
+    },
+  },
+  find_content_ranges: {
+    icon: Search,
+    labelKey: "tool.find_content_ranges",
+    subject: input => str(input.queryText)?.trim()?.slice(0, 24),
+    meta: (output, _input, context) =>
+      countOr(output.count, "count.matches", "count.none", context),
+  },
+  apply_content_edit_operations: {
+    icon: FileDiff,
+    labelKey: "tool.apply_content_edit_operations",
+    subject: (_input, output) => str((output?.entity as Data | undefined)?.title)?.trim(),
+    meta: (output, _input, context) =>
+      countOr(output.hunkCount ?? list(output.hunks).length, "count.hunks", "count.none", context),
+    write: {
+      confirm: (_input, context) => context.t("confirm.editContent"),
+      doneKey: "done.editContent",
+    },
+  },
+  query_task_directories: {
+    icon: FolderPlus,
+    labelKey: "tool.query_task_directories",
+    meta: (output, _input, context) =>
+      countOr(output.total, "count.directories", "count.none", context),
+  },
+  manage_task_directory: {
+    icon: FolderPlus,
+    labelKey: "tool.manage_task_directory",
+    subject: (input, output) =>
+      titleOf(input) || str((output?.directory as Data | undefined)?.title)?.trim(),
+    write: {
+      confirm: (input, context) => {
+        const isCal = str(input.kind) === "calendar";
+        const action = str(input.action);
+        if (action === "create")
+          return context.t(isCal ? "confirm.dirCreateCal" : "confirm.dirCreateList");
+        if (action === "update")
+          return context.t(isCal ? "confirm.dirUpdateCal" : "confirm.dirUpdateList");
+        if (action === "archive") {
+          const archiving = input.archived !== false;
+          if (isCal)
+            return context.t(archiving ? "confirm.dirArchiveCal" : "confirm.dirRestoreCal");
+          return context.t(archiving ? "confirm.dirArchiveList" : "confirm.dirRestoreList");
+        }
+        return context.t(isCal ? "confirm.dirDeleteCal" : "confirm.dirDeleteList");
+      },
+      doneKey: "done.dirUpdateList",
+      danger: input => str(input.action) === "delete",
+    },
+  },
+  manage_task_relation: {
+    icon: Link2,
+    labelKey: "tool.manage_task_relation",
+    write: {
+      confirm: (input, context) => {
+        const action = str(input.action);
+        if (action === "attach_note") return context.t("confirm.attachNote");
+        if (action === "detach_note") return context.t("confirm.detachNote");
+        if (action === "convert_event_to_todo") return context.t("confirm.convertEventToTodo");
+        return context.t("confirm.unlinkSchedule");
+      },
+      doneKey: "done.attachNote",
+    },
+  },
+  get_task_object: {
+    icon: ListTodo,
+    labelKey: "tool.get_task_object",
+    subject: (_input, output) => str((output?.object as Data | undefined)?.title)?.trim(),
+  },
+  query_todo_occurrence_states: {
+    icon: Repeat,
+    labelKey: "tool.query_todo_occurrence_states",
+    subject: (_input, output) => str(output?.title)?.trim(),
+    meta: (output, _input, context) =>
+      countOr(output.total, "count.records", "count.none", context),
+  },
+  set_todo_recurrence: {
+    icon: Repeat,
+    labelKey: "tool.set_todo_recurrence",
+    subject: (_input, output) => str(output?.title)?.trim(),
+    write: {
+      confirm: (input, context) =>
+        context.t(input.rule === null ? "confirm.stopRecurrence" : "confirm.setRecurrence"),
+      doneKey: "done.setRecurrence",
+    },
+  },
+  update_todo_occurrence: {
+    icon: Repeat,
+    labelKey: "tool.update_todo_occurrence",
+    subject: (_input, output) => str(output?.title)?.trim(),
+    write: {
+      confirm: (input, context) => {
+        const action = str(input.action);
+        if (action === "skip") return context.t("confirm.occurrenceSkip");
+        if (action === "restore") return context.t("confirm.occurrenceRestore");
+        if (action === "reschedule") return context.t("confirm.occurrenceReschedule");
+        return context.t("confirm.occurrencePatch");
+      },
+      doneKey: "done.occurrenceUpdated",
+    },
+  },
+  query_task_operations: {
+    icon: History,
+    labelKey: "tool.query_task_operations",
+    meta: (output, _input, context) =>
+      countOr(output.total, "count.records", "count.none", context),
+  },
+  undo_task_operation: {
+    icon: RotateCcw,
+    labelKey: "tool.undo_task_operation",
+    subject: (_input, output) => str(output?.title)?.trim(),
+    write: {
+      confirm: (_input, context) => context.t("confirm.undoTaskOp"),
+      doneKey: "done.undoTaskOp",
+    },
+  },
+  http_fetch: {
+    icon: Globe,
+    labelKey: "tool.http_fetch",
+    subject: (input, output) => {
+      const method = (str(output?.method) || str(input.method) || "GET").toUpperCase();
+      const host = str(output?.host);
+      const path = str(output?.path);
+      if (host) return `${method} ${host}${path && path !== "/" ? path.slice(0, 22) : ""}`;
+      const rawUrl = str(input.url);
+      if (!rawUrl) return undefined;
+      try {
+        const parsed = new URL(rawUrl);
+        return `${method} ${parsed.host}${parsed.pathname !== "/" ? parsed.pathname.slice(0, 22) : ""}`;
+      } catch {
+        return rawUrl.slice(0, 32);
+      }
+    },
+    meta: output => {
+      const status = num(output.status);
+      if (status === undefined) return undefined;
+      const bytes = num(output.byteLength);
+      const size =
+        bytes === undefined
+          ? ""
+          : bytes >= 1024
+            ? ` · ${(bytes / 1024).toFixed(bytes >= 10 * 1024 ? 0 : 1)} KB`
+            : ` · ${bytes} B`;
+      return `${status}${size}`;
+    },
+    write: {
+      confirm: (input, context) => {
+        const method = (str(input.method) || "GET").toUpperCase();
+        return context.t(
+          method === "GET" || method === "HEAD" ? "confirm.httpFetchGet" : "confirm.httpFetchWrite"
+        );
+      },
+      doneKey: "tool.http_fetch",
+    },
+  },
+  read_image: {
+    icon: ScanEye,
+    labelKey: "tool.read_image",
+    subject: input => {
+      const raw = str(input.path)?.trim();
+      if (!raw || raw.startsWith("data:")) return undefined;
+      try {
+        const parsed = new URL(raw);
+        const seg = parsed.pathname.split("/").filter(Boolean).pop();
+        return seg ? seg.slice(0, 24) : parsed.host;
+      } catch {
+        return undefined;
+      }
+    },
+    meta: output => {
+      const mime = str(output.mimeType)
+        ?.replace(/^image\//, "")
+        .toUpperCase();
+      const bytes = num(output.byteLength);
+      if (!mime && bytes === undefined) return undefined;
+      const size =
+        bytes === undefined ? "" : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
+      return [mime, size].filter(Boolean).join(" · ");
     },
   },
 };

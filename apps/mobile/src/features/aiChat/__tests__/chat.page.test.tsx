@@ -2,6 +2,7 @@
 // 流式回答、写入审批走宿主作答、工具时间线与回答操作、未配置引导与对话记录。
 
 import { act } from "react";
+import { setActiveDatabase } from "../../../services/database-runtime";
 import { mobileLocaleSource } from "../../../services/i18n";
 import { workspaceT } from "../workspace.binding";
 import { conversationT } from "../conversation.binding";
@@ -182,6 +183,7 @@ const assistantTool = (toolCallId: string, toolName: string, input: object) => (
         toolCallId,
         toolName,
         status: "awaiting-approval",
+        metadata: { interactionExecutionId: "e1" },
         input: JSON.stringify(input),
         timestamp: Date.now(),
       },
@@ -214,6 +216,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => mobileLocaleSource.setLocale("zh-CN"));
   act(() => root.unmount());
+  setActiveDatabase("");
   host.remove();
 });
 
@@ -361,13 +364,36 @@ it("从输入框选择手动 Skill，发送携带选择并清空待发送标签"
   expect(pressable("移除 Skill：周报整理")).toBeUndefined();
 });
 
-it("写入工具等待审批：确认条可见，点「允许」经宿主作答", async () => {
+it("两个会话复用同一工具调用编号时，只能批准当前执行", async () => {
+  setActiveDatabase("data.db");
   setting = makeSetting(true);
   service.sessions.get.mockResolvedValue(session("s2", [], "建待办"));
   service.sessions.patch.mockResolvedValue(session("s2"));
   service.runs.start.mockResolvedValue({ runId: "x" });
   useChatStore.setState({
     chats: {
+      other: {
+        sessionId: "other",
+        databaseName: "data.db",
+        title: "另一个会话",
+        revision: "r1",
+        messages: [],
+        runId: "other-run",
+        status: "waiting-approval",
+        approvals: [
+          {
+            requestId: "other-request",
+            executionId: "other-execution",
+            toolCallId: "call-1",
+            toolName: "create_todo",
+            input: { title: "其他任务" },
+            revision: 1,
+          },
+        ],
+        questions: [],
+        error: null,
+        model: null,
+      },
       s2: {
         sessionId: "s2",
         databaseName: "data.db",
@@ -415,6 +441,7 @@ it("写入工具等待审批：确认条可见，点「允许」经宿主作答"
   await waitFor(() => text().includes("新建这条待办？"));
   expect(text()).toContain("修改你的数据");
   expect(text()).toContain("交周报");
+  expect(text()).not.toContain("其他任务");
   expect(pressable("本次对话不再询问")).toBeTruthy();
   await click(pressable("允许"));
   await waitFor(() => service.interactions.resolveApproval.mock.calls.length === 1);

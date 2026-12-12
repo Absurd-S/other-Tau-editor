@@ -37,7 +37,9 @@ function DetailContent(props: { execution: ToolCallExecutionState; close(): void
   const input = parseObject(execution.input) ?? {};
   const output = parseObject(execution.output);
   const failure = failureOf(execution, output, t);
-  const body = !failure && output && hasDetailBody(execution.toolName, output);
+  const allowErrorBody = execution.toolName === "http_fetch" || execution.toolName === "read_image";
+  const body =
+    !!output && hasDetailBody(execution.toolName, output) && (!failure || allowErrorBody);
   const noteKey = SOURCE_NOTE_KEYS[execution.toolName];
   const subtitle = [
     presentation.subject && `「${presentation.subject}」`,

@@ -1,6 +1,6 @@
-import type { UserMessage, ImageContent } from "@earendil-works/pi-ai";
+import type { UserMessage, ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { MessageContent } from "@tau/shared/chat-core";
-import { AiError } from "../contracts";
+import { AiError, type AiToolResult } from "../contracts";
 
 export function prepareUserContent(content: MessageContent[]): UserMessage["content"] {
   const blocks: Exclude<UserMessage["content"], string> = [];
@@ -62,3 +62,41 @@ export const userModelText = (content: UserMessage["content"]): string =>
         .filter(block => block.type === "text")
         .map(block => block.text)
         .join("");
+
+export function prepareToolResultContent(
+  output: AiToolResult,
+  model: { input: readonly string[] }
+): (TextContent | ImageContent)[] {
+  const raw = output.modelContent;
+  if (raw === undefined || typeof raw === "string") {
+    return [{ type: "text", text: raw ?? output.content }];
+  }
+  const blocks: (TextContent | ImageContent)[] = [];
+  for (const item of raw) {
+    if (item.type === "text") {
+      blocks.push({ type: "text", text: item.text });
+      continue;
+    }
+    if (item.type === "image") {
+      if ("image" in item && typeof item.image === "string") {
+        const match = /^data:(image\/[\w.+-]+);base64,([A-Za-z0-9+/=\r\n]+)$/.exec(item.image);
+        if (!match) {
+          throw new AiError(
+            "AI_ATTACHMENT_UNAVAILABLE",
+            "工具返回的图片必须是有效的 base64 data URL"
+          );
+        }
+        blocks.push({ type: "image", mimeType: match[1], data: match[2].replace(/[\r\n]/g, "") });
+        continue;
+      }
+      if ("data" in item && "mimeType" in item) {
+        blocks.push(...prepareInlineImages([{ data: item.data, mimeType: item.mimeType }]));
+        continue;
+      }
+      throw new AiError("AI_ATTACHMENT_UNAVAILABLE", "工具返回的图片块格式无效");
+    }
+  }
+  if (!blocks.length) blocks.push({ type: "text", text: output.content });
+  assertImageSupport(model, [{ content: blocks }]);
+  return blocks;
+}

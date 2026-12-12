@@ -65,7 +65,7 @@ function ViewerSlide(props: { url: string; alt: string }) {
 }
 
 /** 全屏看图：固定黑底（照片在深底上最清楚），左右滑切换，返回手势或 × 关闭 */
-function ImageViewer(props: { payload: ImagePayload; index: number; onClose(): void }) {
+export function ImageViewer(props: { payload: ImagePayload; index: number; onClose(): void }) {
   const { t, locale } = useToolsI18n();
   const { images } = props.payload;
   const [current, setCurrent] = useState(props.index);

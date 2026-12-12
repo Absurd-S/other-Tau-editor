@@ -5,6 +5,7 @@ import { useToolsI18n } from "../tools.i18n";
 
 import { useState, type ReactNode } from "react";
 import {
+  Bell,
   Calendar,
   CalendarClock,
   ChevronRight,
@@ -16,6 +17,7 @@ import {
   Layers,
   NotebookPen,
   Play,
+  Repeat,
   Sparkles,
   StickyNote,
   Tag,
@@ -32,6 +34,7 @@ import { normalizeTagName, tagToneVars } from "../../../components/tagTone";
 import { toast } from "../../../components/toast";
 import { registerCustomReviewSession } from "../../flashcard/customStudyStore";
 import { getNavigator } from "../../../router";
+import { taskNoteTarget, taskRecurrence, taskReminder } from "./taskPresentation";
 import { useChatToolHost } from "./context";
 import { formatDue, formatEventRange, num, parseObject, str } from "./format";
 import { Chip, TodoMark } from "./parts";
@@ -44,6 +47,7 @@ import {
   OpenTargetCard,
   PomodoroResultCard,
 } from "./ActionResultCards";
+import { Batch2TaskResultCard, ContentEditResultCard } from "./Batch2ResultCards";
 
 type Data = Record<string, unknown>;
 
@@ -121,11 +125,21 @@ function Card(props: {
   );
 }
 
-function TodoCard(props: { toolName: string; item: Data; before?: Data; done: string }) {
+function TodoCard(props: {
+  toolName: string;
+  item: Data;
+  before?: Data;
+  done: string;
+  occurrence?: string;
+}) {
   const context = useToolsI18n();
   const { t } = context;
-  const { item, before } = props;
+  const host = useChatToolHost();
+  const { item, before, occurrence } = props;
+  const isDoc = item.source === "document" || str(item.taskRef)?.startsWith("doc:");
   const id = Number(str(item.taskRef));
+  const source = isDoc ? taskNoteTarget(item, host) : undefined;
+  const sourceTitle = source?.title;
   const gone = props.toolName === "delete_todo";
   const completed = item.completed === true;
   const reopened = props.toolName === "set_todo_completed" && !completed;
@@ -136,9 +150,13 @@ function TodoCard(props: { toolName: string; item: Data; before?: Data; done: st
       done={reopened ? t("result.reopened") : props.done}
       danger={gone}
       onView={
-        !gone && Number.isSafeInteger(id)
-          ? () => getNavigator().push("todoDetail", { todoId: id })
-          : undefined
+        gone
+          ? undefined
+          : isDoc
+            ? source?.open
+            : Number.isSafeInteger(id)
+              ? () => getNavigator().push("todoDetail", { todoId: id })
+              : undefined
       }
       mark={<TodoMark completed={completed} gone={gone} />}
       title={title}
@@ -148,12 +166,26 @@ function TodoCard(props: { toolName: string; item: Data; before?: Data; done: st
       chips={
         gone ? null : (
           <>
+            {occurrence ? <Chip icon={<Repeat aria-hidden />}>{occurrence}</Chip> : null}
+            {isDoc && sourceTitle ? (
+              <Chip icon={<FileText aria-hidden />}>{sourceTitle}</Chip>
+            ) : null}
             <Changed
               icon={<CalendarClock aria-hidden />}
               before={before ? formatDue(before.dueAt, context) : undefined}
               after={formatDue(item.dueAt, context)}
             />
             {str(item.group) && <Chip icon={<Hash aria-hidden />}>{str(item.group)}</Chip>}
+            <Changed
+              icon={<Repeat aria-hidden />}
+              before={before ? taskRecurrence(before, context) : undefined}
+              after={taskRecurrence(item, context)}
+            />
+            <Changed
+              icon={<Bell aria-hidden />}
+              before={before ? taskReminder(before, context) : undefined}
+              after={taskReminder(item, context)}
+            />
           </>
         )
       }
@@ -202,6 +234,11 @@ function EventCard(props: { toolName: string; event: Data; before?: Data; done: 
               after={range}
             />
             {str(event.calendar) && <Chip>{str(event.calendar)}</Chip>}
+            <Changed
+              icon={<Bell aria-hidden />}
+              before={before ? taskReminder(before, context) : undefined}
+              after={taskReminder(event, context)}
+            />
           </>
         )
       }
@@ -803,11 +840,37 @@ export function ResultCard(props: {
       />
     );
   }
+  if (output && execution.toolName === "apply_content_edit_operations" && output.dryRun !== true) {
+    return (
+      <ContentEditResultCard
+        output={output}
+        metadata={execution.metadata as Record<string, unknown> | undefined}
+      />
+    );
+  }
   const before = execution.metadata?.before as Data | undefined;
+  if (
+    output &&
+    (execution.toolName === "manage_task_directory" ||
+      execution.toolName === "manage_task_relation" ||
+      execution.toolName === "set_todo_recurrence" ||
+      execution.toolName === "update_todo_occurrence" ||
+      execution.toolName === "undo_task_operation")
+  ) {
+    return <Batch2TaskResultCard toolName={execution.toolName} output={output} before={before} />;
+  }
   const item = output?.item as Data | undefined;
   const event = output?.event as Data | undefined;
   if (item)
-    return <TodoCard toolName={execution.toolName} item={item} before={before} done={done} />;
+    return (
+      <TodoCard
+        toolName={execution.toolName}
+        item={item}
+        before={before}
+        done={done}
+        occurrence={str(output?.occurrence)}
+      />
+    );
   if (event)
     return <EventCard toolName={execution.toolName} event={event} before={before} done={done} />;
   if (output) {

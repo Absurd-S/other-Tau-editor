@@ -10,6 +10,7 @@ import {
   Compass,
   FileCode2,
   FolderGit2,
+  Globe,
   Image as ImageIcon,
   Layers,
   ListChecks,
@@ -56,9 +57,11 @@ export function SourceIcon(props: { source: ToolSource; large?: boolean }) {
               ? Layers
               : props.source.id === "host:context"
                 ? Compass
-                : props.source.id === "host:images"
-                  ? ImageIcon
-                  : BookOpen;
+                : props.source.id === "host:network"
+                  ? Globe
+                  : props.source.id === "host:images"
+                    ? ImageIcon
+                    : BookOpen;
   return (
     <Tile tone="accent" large={props.large}>
       <Icon size={size} aria-hidden="true" />

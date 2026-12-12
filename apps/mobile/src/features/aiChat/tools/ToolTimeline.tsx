@@ -8,6 +8,8 @@ import type { ToolCallExecutionState } from "@tau/shared/chat-renderers";
 import { toolCallRendererRegistry } from "@tau/chat-ui/renderers";
 import { ToolCallBlock } from "@tau/chat-ui/conversation";
 import { ApprovalCard } from "./ApprovalCard";
+import { VisionFallbackCard } from "./Batch2ResultCards";
+import { parseObject, str } from "./format";
 import { ImageResult } from "./ImageResult";
 import { isWriteTool } from "./presenters";
 import { QuestionCard } from "./QuestionCard";
@@ -48,6 +50,15 @@ function classify(
     return running || parseImagePayload(execution)
       ? { kind: "row+", node: <ImageResult execution={execution} /> }
       : { kind: "row" };
+  }
+  if (execution.toolName === "read_image" && execution.status === "success") {
+    const out = parseObject(execution.output);
+    if (out && out.success === false && out.errorCode === "MODEL_NO_VISION") {
+      return {
+        kind: "row+",
+        node: <VisionFallbackCard modelName={str(out.modelName) || str(out.modelId) || "—"} />,
+      };
+    }
   }
   const custom = toolCallRendererRegistry.resolve(execution.toolName, rendererKeyOf(execution));
   if (custom)

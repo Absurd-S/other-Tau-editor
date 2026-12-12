@@ -61,6 +61,7 @@ const SETTINGS_SECTION_TITLES: Record<SettingModuleKey, string> = {
   databases: "资料库管理",
   "sync-overwrite": "同步覆写保护",
   collaboration: "协作设置",
+  "public-share": "公开分享",
   "sync-status-resource": "同步状态与资源",
   resource: "资源与图床",
   voice: "语音朗读",

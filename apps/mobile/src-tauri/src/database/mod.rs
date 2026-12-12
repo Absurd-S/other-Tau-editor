@@ -19,7 +19,9 @@ use crate::setting::{
 };
 
 mod article;
+mod assistant_mutations;
 mod assistant_tasks;
+pub use assistant_mutations::*;
 mod calendar;
 mod calendar_holidays;
 mod calendar_time;
@@ -674,8 +676,6 @@ pub(crate) fn update_content_snapshot(
     database_name: &str,
 ) -> Result<(), String> {
     schema::database_generation(conn)?;
-    // 绑定协作的内容只允许经协作投影管线写入，避免与云端投影互相覆盖
-    collaboration::assert_content_local(conn, payload.content_id)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -692,6 +692,8 @@ pub(crate) fn update_content_snapshot(
     {
         return Err("DATABASE_REPLACED: 正文写入上下文已失效".into());
     }
+    // 协作绑定与正文修订在同一个事务快照内校验。
+    collaboration::assert_content_local(&tx, payload.content_id)?;
     write_content_snapshot(
         &tx,
         payload.content_id,

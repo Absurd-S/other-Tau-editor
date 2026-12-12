@@ -12,7 +12,6 @@ import type { AiModelRef } from "@tau/ai/contracts";
 import type { AiApproval, AiQuestion, MobileAiService } from "../ai";
 import { useChatStore, type ChatState, type ContentChatTarget } from "./chatStore";
 import { getQueryClient } from "../../router/query/PageQueryProvider";
-import { registerHostCapabilities } from "./hostTools";
 import { toolSourceOf } from "./tool";
 import { INTERNAL_SKILL_SOURCE_ID } from "./skills";
 import { isToolEnabled, libraryPreferences } from "./capabilityPreferences";
@@ -46,17 +45,21 @@ const customMcpSync = new Map<string, () => void>();
 function capabilitiesFor(databaseName: string, options: { connectCustomMcp?: boolean } = {}) {
   let entry = capabilities.get(databaseName);
   if (!entry) {
-    entry = loadService().then(service => ({
-      service,
-      ...registerHostCapabilities(service, databaseName),
-    }));
-    entry.catch(() => capabilities.delete(databaseName));
+    entry = Promise.all([loadService(), import("./hostTools")]).then(
+      ([service, { registerHostCapabilities }]) => ({
+        service,
+        ...registerHostCapabilities(service, databaseName),
+      })
+    );
+    entry.catch(() => {
+      if (capabilities.get(databaseName) === entry) capabilities.delete(databaseName);
+    });
     capabilities.set(databaseName, entry);
   }
   if (options.connectCustomMcp !== false)
     void entry.then(
       ({ service }) => {
-        if (capabilities.has(databaseName) && !customMcpSync.has(databaseName))
+        if (capabilities.get(databaseName) === entry && !customMcpSync.has(databaseName))
           customMcpSync.set(databaseName, syncCustomMcpServers(service, databaseName));
       },
       () => undefined
@@ -429,6 +432,7 @@ export async function requestApprovalRevision(
     create_diary_moment: "日记草稿",
     create_article: "文章草稿",
     create_project_document: "项目文档草稿",
+    apply_content_edit_operations: "正文修改方案",
   };
   const targetLabel = DRAFT_LABELS[approval.toolName] ?? "内容草稿";
   const toolHint = DRAFT_LABELS[approval.toolName]

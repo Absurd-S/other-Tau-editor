@@ -144,7 +144,7 @@ mod creation_tests {
     }
 }
 
-fn get_item_by_id(conn: &Connection, id: i64) -> Result<Option<TodoItem>, String> {
+pub(crate) fn get_item_by_id(conn: &Connection, id: i64) -> Result<Option<TodoItem>, String> {
     conn.query_row(
         &format!("{TODO_ITEM_SELECT} WHERE ti.id = ?1 LIMIT 1"),
         params![id],
@@ -217,6 +217,18 @@ pub(crate) fn create_item_with_payload(
         .as_deref()
         .map(serialize_todo_tags)
         .unwrap_or_else(|| "[]".to_string());
+    if let Some(parent) = payload.parent_id {
+        let valid: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM todo_item WHERE id=?1 AND group_id=?2)",
+                params![parent, payload.group_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !valid {
+            return Err("TODO_PARENT_CHANGED: 父待办不存在或不属于目标清单".into());
+        }
+    }
     let sort_index = query_max_sort_index(tx, payload.group_id, payload.parent_id)? + 1024;
     let now = now_millis();
     let description_content_id = if let Some(content) = &payload.description_content {
@@ -445,8 +457,9 @@ pub(super) fn delete_recurrence_by_item_in_tx(
 pub fn todo_get_item_by_id(
     app: AppHandle,
     payload: TodoIdPayload,
+    context: Option<super::super::common::DatabaseCommandContext>,
 ) -> Result<Option<TodoItem>, String> {
-    let conn = schema::open_active_database(&app)?;
+    let conn = super::super::common::open_scoped_database(&app, context.as_ref())?;
     get_item_by_id(&conn, payload.id)
 }
 
@@ -842,26 +855,31 @@ pub fn todo_delete_item(app: AppHandle, payload: TodoIdPayload) -> Result<i64, S
     let tx = conn
         .transaction()
         .map_err(|e| format_db_error("TODO_DELETE_FAILED", "begin transaction", e))?;
+    let changed = delete_single_in(&tx, payload.id)?;
+    tx.commit()
+        .map_err(|e| format_db_error("TODO_DELETE_FAILED", "commit transaction", e))?;
+    trigger_reconcile(&app);
+    Ok(changed as i64)
+}
+
+pub(crate) fn delete_single_in(tx: &Transaction<'_>, id: i64) -> Result<i64, String> {
     let description_content_id = tx
         .query_row(
             "SELECT description_content_id FROM todo_item WHERE id = ?1 LIMIT 1",
-            params![payload.id],
+            params![id],
             |row| row.get::<_, Option<i64>>(0),
         )
         .optional()
         .map_err(|e| format_db_error("TODO_DELETE_FAILED", "query todo item", e))?
         .ok_or_else(|| "TODO_NOT_FOUND: todo item does not exist".to_string())?;
-    cleanup_todo_dependencies_in_tx(&tx, payload.id)?;
+    cleanup_todo_dependencies_in_tx(tx, id)?;
     let changed = tx
-        .execute("DELETE FROM todo_item WHERE id = ?1", params![payload.id])
+        .execute("DELETE FROM todo_item WHERE id = ?1", params![id])
         .map_err(|e| format_db_error("TODO_DELETE_FAILED", "delete todo item", e))?;
     if let Some(content_id) = description_content_id {
-        release_content_reference(&tx, content_id)?;
+        release_content_reference(tx, content_id)?;
     }
-    super::super::common::write_operation(&tx, "todo", "update", 0, now_millis())?;
-    tx.commit()
-        .map_err(|e| format_db_error("TODO_DELETE_FAILED", "commit transaction", e))?;
-    trigger_reconcile(&app);
+    super::super::common::write_operation(tx, "todo", "update", 0, now_millis())?;
     Ok(changed as i64)
 }
 
@@ -871,8 +889,16 @@ pub fn todo_delete_item_cascade(app: AppHandle, payload: TodoIdPayload) -> Resul
     let tx = conn
         .transaction()
         .map_err(|e| format_db_error("TODO_DELETE_FAILED", "begin transaction", e))?;
+    let changed = delete_tree_in(&tx, payload.id)?;
+    tx.commit()
+        .map_err(|e| format_db_error("TODO_DELETE_FAILED", "commit transaction", e))?;
+    trigger_reconcile(&app);
+    Ok(changed)
+}
+
+pub(crate) fn delete_tree_in(tx: &Transaction<'_>, id: i64) -> Result<i64, String> {
     let mut todo_ids = Vec::new();
-    let mut content_ids = std::collections::HashSet::new();
+    let mut content_ids = Vec::new();
     {
         let mut stmt = tx
             .prepare(
@@ -887,7 +913,7 @@ pub fn todo_delete_item_cascade(app: AppHandle, payload: TodoIdPayload) -> Resul
             )
             .map_err(|e| format_db_error("TODO_DELETE_FAILED", "prepare descendant query", e))?;
         let rows = stmt
-            .query_map(params![payload.id], |row| {
+            .query_map(params![id], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
             })
             .map_err(|e| format_db_error("TODO_DELETE_FAILED", "query descendants", e))?;
@@ -897,7 +923,7 @@ pub fn todo_delete_item_cascade(app: AppHandle, payload: TodoIdPayload) -> Resul
                 row.map_err(|e| format_db_error("TODO_DELETE_FAILED", "parse descendant row", e))?;
             todo_ids.push(todo_id);
             if let Some(cid) = content_id {
-                content_ids.insert(cid);
+                content_ids.push(cid);
             }
         }
     }
@@ -906,7 +932,7 @@ pub fn todo_delete_item_cascade(app: AppHandle, payload: TodoIdPayload) -> Resul
     }
 
     for todo_id in todo_ids.iter().copied() {
-        cleanup_todo_dependencies_in_tx(&tx, todo_id)?;
+        cleanup_todo_dependencies_in_tx(tx, todo_id)?;
     }
 
     tx.execute(
@@ -918,7 +944,7 @@ pub fn todo_delete_item_cascade(app: AppHandle, payload: TodoIdPayload) -> Resul
         )
         DELETE FROM todo_item WHERE id IN (SELECT id FROM descendants)
         ",
-        params![payload.id],
+        params![id],
     )
     .map_err(|e| format_db_error("TODO_DELETE_FAILED", "delete descendants", e))?;
     let changed = tx
@@ -926,14 +952,181 @@ pub fn todo_delete_item_cascade(app: AppHandle, payload: TodoIdPayload) -> Resul
         .map_err(|e| format_db_error("TODO_DELETE_FAILED", "query changed rows", e))?;
 
     for content_id in content_ids {
-        release_content_reference(&tx, content_id)?;
+        release_content_reference(tx, content_id)?;
     }
 
-    super::super::common::write_operation(&tx, "todo", "update", 0, now_millis())?;
-    tx.commit()
-        .map_err(|e| format_db_error("TODO_DELETE_FAILED", "commit transaction", e))?;
-    trigger_reconcile(&app);
+    super::super::common::write_operation(tx, "todo", "update", 0, now_millis())?;
     Ok(changed)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertEventToTodoPayload {
+    pub event_id: i64,
+    pub group_id: i64,
+    #[serde(default)]
+    pub priority: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertEventToTodoResult {
+    pub item: TodoItem,
+    pub event: crate::database::calendar_types::CalendarEventDto,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnlinkSchedulePayload {
+    pub event_id: i64,
+}
+
+pub(crate) fn convert_event_to_todo_in_tx(
+    tx: &Transaction<'_>,
+    payload: &ConvertEventToTodoPayload,
+    time_zone: crate::database::calendar_time::CalendarTimeZone,
+) -> Result<ConvertEventToTodoResult, String> {
+    let event =
+        crate::database::calendar::get_event_by_id_with_conn(tx, payload.event_id, time_zone)
+            .map_err(|_| "EVENT_NOT_FOUND: 日程不存在或已删除".to_string())?;
+    let document_linked: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM doc_task_calendar_link WHERE calendar_event_id=?1)",
+            [payload.event_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if document_linked {
+        return Err("EVENT_CONVERSION_BLOCKED: 已绑定正文待办的日程不可转换".into());
+    }
+    if event.todo_item_id.is_some() {
+        return Err("ALREADY_TODO: 该日程已关联待办".to_string());
+    }
+    if event.is_in_system_event {
+        return Err("EVENT_CONVERSION_BLOCKED: 系统日程不能直接转为待办".to_string());
+    }
+    if event.recurrence.is_some() || event.recurring_master_id.is_some() {
+        return Err("EVENT_CONVERSION_BLOCKED: 重复日程暂不支持直接转为待办".to_string());
+    }
+    let group_state = tx
+        .query_row(
+            "SELECT is_system, is_archived FROM todo_group WHERE id = ?1 LIMIT 1",
+            params![payload.group_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(|e| format_db_error("TODO_CONVERT_FAILED", "query group", e))?
+        .ok_or_else(|| "TODO_GROUP_NOT_FOUND: 目标待办清单不存在".to_string())?;
+    if group_state.0 == 1 || group_state.1 == 1 {
+        return Err("TODO_GROUP_INVALID: 目标待办清单不可写入".to_string());
+    }
+
+    let create_payload = CreateTodoItemPayload {
+        group_id: payload.group_id,
+        parent_id: None,
+        title: event.title.clone(),
+        item_type: Some("normal".to_string()),
+        description_content: None,
+        contracts: None,
+        description_count: 0,
+        start_at: None,
+        due_at: None,
+        remind_before: None,
+        priority: payload.priority.clone(),
+        tags: None,
+    };
+    let created = create_item_with_payload(tx, &create_payload, time_zone)?;
+    let now = now_millis();
+    if event.detail_content_id > 0 {
+        tx.execute(
+            "UPDATE todo_item SET description_content_id = ?1, update_time = ?2 WHERE id = ?3",
+            params![event.detail_content_id, now, created.id],
+        )
+        .map_err(|e| format_db_error("TODO_CONVERT_FAILED", "transfer description", e))?;
+    }
+    tx.execute(
+        "UPDATE calendar_event SET todo_item_id = ?1, detail_content_id = 0, start_date = ?2, end_date = ?3, start_time = ?4, end_time = ?5, start_utc_ms = NULL, end_utc_ms = NULL, start_time_zone = NULL, end_time_zone = NULL, update_time = ?6 WHERE id = ?7",
+        params![
+            created.id,
+            event.start_date,
+            event.end_date,
+            event.start_time,
+            event.end_time,
+            now,
+            payload.event_id,
+        ],
+    )
+    .map_err(|e| format_db_error("TODO_CONVERT_FAILED", "link calendar event", e))?;
+    super::super::common::write_operation(tx, "todo", "update", 0, now)?;
+    super::super::common::write_operation(tx, "calendar_event", "update", payload.event_id, now)?;
+    let updated_item = get_item_by_id(tx, created.id)?
+        .ok_or_else(|| "TODO_NOT_FOUND: 创建的待办不存在".to_string())?;
+    let updated_event =
+        crate::database::calendar::get_event_by_id_with_conn(tx, payload.event_id, time_zone)?;
+    Ok(ConvertEventToTodoResult {
+        item: updated_item,
+        event: updated_event,
+    })
+}
+
+pub(crate) fn unlink_schedule_in_tx(
+    tx: &Transaction<'_>,
+    event_id: i64,
+    time_zone: crate::database::calendar_time::CalendarTimeZone,
+) -> Result<crate::database::calendar_types::CalendarEventDto, String> {
+    let now = now_millis();
+    let changed = tx
+        .execute(
+            "UPDATE calendar_event SET todo_item_id = NULL, update_time = ?1 WHERE id = ?2 AND todo_item_id IS NOT NULL",
+            params![now, event_id],
+        )
+        .map_err(|e| format_db_error("TODO_UNLINK_FAILED", "unlink schedule", e))?;
+    if changed == 0 {
+        return Err("NOT_LINKED: 该日程未关联待办".to_string());
+    }
+    tx.execute(
+        "DELETE FROM todo_schedule_occurrence WHERE calendar_event_id = ?1",
+        params![event_id],
+    )
+    .map_err(|e| format_db_error("TODO_UNLINK_FAILED", "clear schedule occurrence", e))?;
+    super::super::common::write_operation(tx, "calendar_event", "update", event_id, now)?;
+    crate::database::calendar::get_event_by_id_with_conn(tx, event_id, time_zone)
+}
+
+#[tauri::command]
+pub fn todo_convert_event_to_todo(
+    app: AppHandle,
+    context: super::super::common::DatabaseCommandContext,
+    payload: ConvertEventToTodoPayload,
+    time_zone: crate::database::calendar_time::CalendarTimeZone,
+) -> Result<ConvertEventToTodoResult, String> {
+    let mut conn = super::super::common::open_scoped_database(&app, Some(&context))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format_db_error("TODO_CONVERT_FAILED", "begin transaction", e))?;
+    let result = convert_event_to_todo_in_tx(&tx, &payload, time_zone)?;
+    tx.commit()
+        .map_err(|e| format_db_error("TODO_CONVERT_FAILED", "commit transaction", e))?;
+    trigger_reconcile(&app);
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn todo_unlink_schedule(
+    app: AppHandle,
+    context: super::super::common::DatabaseCommandContext,
+    payload: UnlinkSchedulePayload,
+    time_zone: crate::database::calendar_time::CalendarTimeZone,
+) -> Result<crate::database::calendar_types::CalendarEventDto, String> {
+    let mut conn = super::super::common::open_scoped_database(&app, Some(&context))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format_db_error("TODO_UNLINK_FAILED", "begin transaction", e))?;
+    let event = unlink_schedule_in_tx(&tx, payload.event_id, time_zone)?;
+    tx.commit()
+        .map_err(|e| format_db_error("TODO_UNLINK_FAILED", "commit transaction", e))?;
+    trigger_reconcile(&app);
+    Ok(event)
 }
 
 #[tauri::command]

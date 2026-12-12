@@ -1,4 +1,5 @@
 mod ai;
+mod ai_fetch;
 mod ai_settings;
 mod app_feedback;
 mod app_update;
@@ -116,6 +117,14 @@ pub fn run() {
             ai::ai_http_response,
             ai::ai_http_read,
             ai::ai_http_cancel,
+            ai_fetch::ai_http_fetch,
+            database::todo_delete_group,
+            database::todo_convert_event_to_todo,
+            database::todo_unlink_schedule,
+            database::todo_update_occurrence_override,
+            database::todo_set_assistant_recurrence,
+            database::todo_assistant_change,
+            database::todo_assistant_group_preview,
             logger::app_log,
             app_feedback::app_feedback_image_write,
             app_feedback::app_feedback_image_discard,

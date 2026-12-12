@@ -298,3 +298,71 @@ it("原问题含图时改用文本模型重试会在发送前拒绝，保留原�
     store.read().document.entries.filter(entry => entry.message?.role === "user")
   ).toHaveLength(1);
 });
+
+it("工具收到完整图片并送入本轮模型，v3 历史只保留摘要和预览引用", async () => {
+  const store = memoryStore();
+  const tools = new AiToolRegistry();
+  let seenModelInput: readonly string[] | undefined;
+  tools.register(
+    {
+      id: "host:read_image",
+      name: "read_image",
+      description: "读取图片",
+      inputSchema: {
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+        additionalProperties: false,
+      },
+      risk: "read",
+      sourceId: "host",
+      executionIdentity: "host:read_image",
+    },
+    async (input, ctx) => {
+      expect(input).toEqual({ path: dataUrl });
+      seenModelInput = ctx.model?.input;
+      return {
+        content: JSON.stringify({ success: true, mimeType: "image/png" }),
+        metadata: { imagePreview: { previewId: "cached-image" } },
+        modelContent: [
+          { type: "text", text: "已读取图片" },
+          { type: "image", image: dataUrl },
+        ],
+      };
+    }
+  );
+  const api = network([
+    { tool: "read_image", args: { path: dataUrl }, callId: "call-img" },
+    { text: "图片是一像素透明图。" },
+  ]);
+  const runtime = new AiRuntime({
+    store: store.store,
+    tools,
+    resolveModel: async () => ({
+      ...resolved(api.fetch),
+      model: { ...model, input: ["text", "image"] },
+    }),
+  });
+  const result = await (
+    await runtime.start(
+      request(store.read().revision, {
+        message: [{ type: "text", text: "读一下这张图" }],
+        toolIds: ["host:read_image"],
+      })
+    )
+  ).result;
+  expect(result.outcome).toBe("completed");
+  expect(seenModelInput).toEqual(["text", "image"]);
+  expect(api.requests).toHaveLength(2);
+  const second = JSON.stringify(api.requests[1]);
+  expect(second).toContain("image_url");
+  expect(second).toContain(dataUrl);
+  const jsonl = serializeSessionFile(store.read().document);
+  expect(jsonl).not.toContain(png);
+  const reread = parseSessionFile(jsonl);
+  const tool = reread.entries.find(entry => entry.message?.role === "toolResult")?.message;
+  expect(tool).toMatchObject({
+    content: [{ type: "text", text: JSON.stringify({ success: true, mimeType: "image/png" }) }],
+    details: { imagePreview: { previewId: "cached-image" } },
+  });
+});

@@ -12,8 +12,8 @@ pub(super) mod calendar_recurrence;
 pub(super) mod calendar_types;
 
 pub use calendar_calendars::*;
-pub(crate) use calendar_events::normalize_location;
 pub use calendar_events::*;
+pub(crate) use calendar_events::{get_event_by_id_with_conn, normalize_location};
 pub(crate) use calendar_recurrence::expand_recurring_events_in_tx_with_holidays;
 pub use calendar_recurrence::*;
 

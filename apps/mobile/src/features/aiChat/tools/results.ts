@@ -50,13 +50,22 @@ const SIMPLE_RESULT_TOOLS = new Set([
   "delete_project_document",
   "link_to_project",
   "move_project_document",
+  "manage_task_directory",
+  "manage_task_relation",
+  "set_todo_recurrence",
+  "update_todo_occurrence",
+  "undo_task_operation",
 ]);
 
 /** 这次调用能画成独立结果 / 动作卡 */
 export function hasResultCard(execution: ToolCallExecutionState) {
   if (execution.status !== "success") return false;
+  if (execution.toolName === "http_fetch") return false;
   const output = parseObject(execution.output);
   if (!output || output.success === false) return false;
+  if (execution.toolName === "apply_content_edit_operations") {
+    return output.dryRun !== true;
+  }
   if (execution.toolName === "open_app_target") {
     const target = output.target as Record<string, unknown> | undefined;
     return !!target && typeof target.routeKey === "string";
@@ -100,9 +109,19 @@ const DETAIL_TOOLS = new Set([
   "create_calendar_event",
   "update_calendar_event",
   "delete_calendar_event",
+  "resolve_entity_content_id",
+  "find_content_ranges",
+  "apply_content_edit_operations",
+  "query_task_directories",
+  "get_task_object",
+  "query_todo_occurrence_states",
+  "query_task_operations",
+  "http_fetch",
+  "read_image",
 ]);
 
 /** 详情面板有专门展示（其余工具只有原始数据，且默认展开） */
 export function hasDetailBody(toolName: string, output: Record<string, unknown> | null) {
+  if ((toolName === "http_fetch" || toolName === "read_image") && !!output) return true;
   return DETAIL_TOOLS.has(toolName) && !!output && output.success !== false;
 }

@@ -45,6 +45,8 @@ function hostGroup(source: ToolSource) {
       return "flashcards";
     case "host:context":
       return "context";
+    case "host:network":
+      return "network";
     case "host:images":
       return "images";
     default:

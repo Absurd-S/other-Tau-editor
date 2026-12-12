@@ -5,10 +5,29 @@ import type { ToolMessageKey } from "../tools.messages";
 
 import { useQuery } from "@tanstack/react-query";
 import * as tauri from "../../../services/tauri";
+import {
+  assertContentWriteContext,
+  captureContentWriteContext,
+} from "../../../services/content-write-context";
 import { activeDatabase } from "../../../services/database-runtime";
 import { resolveContentOwner } from "../../../services/aiChat/readTools";
 import { readAllDiaryEntries, readAllProjects } from "../../../services/aiChat/noteQueries";
 import { eventView, todoView } from "../../../services/aiChat/taskTools";
+import {
+  describeRecurrenceRule,
+  dateOnlyReminder,
+  formatReminderOffsets,
+  taskOperationSummary,
+  type RecurrenceRuleInput,
+} from "../../../services/aiChat/taskLabels";
+import {
+  getGroupDeletePreview,
+  resolveTaskNoteLink,
+} from "../../../services/aiChat/taskCompletionTools";
+import { checkTaskUndoConflict, getTaskOperation } from "../../../services/aiChat/taskOperationLog";
+import { getContentApprovalPlan } from "../../../services/aiChat/contentEditTools";
+import { inspectHttpTarget, maskHttpHeaderValue } from "../../../services/aiChat/networkTools";
+import type { ContentDiffPreviewData, HttpRequestPreviewData } from "./Batch2ApprovalViews";
 import { computeRemainMs, formatClock } from "../../pomodoro/timer";
 import type { ProjectItem } from "../../../types";
 import { clampText, richTextPlainText } from "../../../utils/richTextText";
@@ -28,6 +47,8 @@ export interface PreviewField {
   tagPill?: string;
   /** 标签集合 Diff（用于 update_*_tags / manage_diary_segment set_tags） */
   tagDiff?: { before?: string[]; after: string[] };
+  /** 目录/日历彩色圆点 */
+  dotColor?: string;
 }
 
 export interface LinkPairPreview {
@@ -51,9 +72,29 @@ export interface ApprovalPreview {
   };
   /** 双向连接预览（两份内容端点） */
   linkPair?: LinkPairPreview;
+  /** 正文 Diff 审批预览（apply_content_edit_operations） */
+  contentDiff?: ContentDiffPreviewData;
+  /** HTTP 外部请求审批预览（http_fetch） */
+  httpRequest?: HttpRequestPreviewData;
+  /** 是否允许显示「本次对话不再询问」 */
+  allowSession?: boolean;
+  /** 覆盖「本次对话不再询问」展示对象（如 GET api.github.com） */
+  sessionLabel?: string;
+  /** 覆盖副标题文案 */
+  subtitle?: string;
+  /** 覆盖主确认按钮文案 */
+  primaryLabel?: string;
+  /** 覆盖危险态（如 baseHash 漂移） */
+  dangerOverride?: boolean;
 }
 
-const TODO_TOOLS = new Set(["update_todo", "set_todo_completed", "delete_todo"]);
+const TODO_TOOLS = new Set([
+  "update_todo",
+  "set_todo_completed",
+  "delete_todo",
+  "set_todo_recurrence",
+  "update_todo_occurrence",
+]);
 const EVENT_TOOLS = new Set(["update_calendar_event", "delete_calendar_event"]);
 const CARD_META_TOOLS = new Set(["delete_card", "set_card_pinned", "update_card_tags"]);
 const ARTICLE_META_TOOLS = new Set([
@@ -73,13 +114,15 @@ const PROJECT_TOOLS = new Set([
 ]);
 const LINK_TOOLS = new Set(["add_content_link", "remove_content_link"]);
 
-async function loadTodo(taskRef: number) {
-  const [groups, item] = await Promise.all([
-    tauri.todoListGroups(),
-    tauri.todoGetItemById(taskRef),
-  ]);
+async function loadTodo(taskRef: number, databaseName: string) {
+  const scope = await captureContentWriteContext(databaseName);
+  const item = await tauri.todoGetItemById(taskRef, scope);
   if (!item) return null;
+  const groups = item.isArchived
+    ? await tauri.todoAssistantGroups(scope)
+    : await tauri.todoListGroups();
   const siblings = await tauri.todoListItems({ groupId: item.groupId });
+  assertContentWriteContext(scope);
   return {
     view: todoView(item, new Map(groups.map(group => [group.id, group.title]))),
     children: siblings.filter(value => value.parentId === item.id).length,
@@ -150,14 +193,31 @@ function formatPath(
   return parentTitle ? `${root} / ${parentTitle}` : `${root} / #${parentId}`;
 }
 
-export function useApprovalPreview(toolName: string, input: Data): ApprovalPreview | null {
+export function useApprovalPreview(
+  toolName: string,
+  input: Data,
+  executionId?: string
+): ApprovalPreview | null {
   const context = useToolsI18n();
   const { t, locale } = context;
   const databaseName = activeDatabase();
   const field = (id: ToolMessageKey, value: string | null | undefined, before?: string | null) =>
     buildField(id, t(id), value, before);
 
-  const taskRef = Number(str(input.taskRef));
+  const unavailable = (warning = t("approval.previewUnavailable")): ApprovalPreview => ({
+    fields: [],
+    blocked: true,
+    warning,
+    allowSession: false,
+  });
+  const approvalKey = ["ai-chat", "approval", databaseName, executionId];
+  const editingGroup =
+    toolName === "manage_task_directory" &&
+    input.kind === "todo-list" &&
+    (input.action === "update" || input.action === "archive");
+  const rawTaskRef = str(input.taskRef) ?? "";
+  const docTaskMatch = /^doc:(\d+):(.+)$/.exec(rawTaskRef);
+  const taskRef = docTaskMatch ? NaN : Number(rawTaskRef);
   const eventId = Number(str(input.eventId));
   const cardId = num(input.cardId);
   const articleId = num(input.articleId);
@@ -173,32 +233,106 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
   const bindEventId = targetObj?.kind === "event" ? num(targetObj.eventId) : undefined;
 
   const todo = useQuery({
-    queryKey: ["ai-chat", "approval", "todo", taskRef],
-    queryFn: () => loadTodo(taskRef),
+    queryKey: [...approvalKey, "todo", taskRef],
+    queryFn: () => loadTodo(taskRef, databaseName),
     enabled: TODO_TOOLS.has(toolName) && Number.isSafeInteger(taskRef),
     staleTime: 5_000,
   });
+  const docTask = useQuery({
+    queryKey: [...approvalKey, "doc-task", rawTaskRef],
+    queryFn: async () => {
+      if (!docTaskMatch) return null;
+      const contentId = Number(docTaskMatch[1]);
+      const taskId = docTaskMatch[2];
+      const all = await tauri.docTasksList();
+      return all.find(d => d.contentId === contentId && d.taskId === taskId) ?? null;
+    },
+    enabled: toolName === "set_todo_completed" && Boolean(docTaskMatch),
+    staleTime: 5_000,
+  });
   const event = useQuery({
-    queryKey: ["ai-chat", "approval", "event", eventId],
+    queryKey: [...approvalKey, "event", eventId],
     queryFn: async () => eventView(await tauri.calendarEventGetById(eventId)),
     enabled: EVENT_TOOLS.has(toolName) && Number.isSafeInteger(eventId),
     staleTime: 5_000,
   });
   const groups = useQuery({
-    queryKey: ["ai-chat", "approval", "todo-groups"],
-    queryFn: tauri.todoListGroups,
-    enabled: toolName === "create_todo",
+    queryKey: [...approvalKey, "todo-groups", editingGroup],
+    queryFn: async () =>
+      editingGroup
+        ? tauri.todoAssistantGroups(await captureContentWriteContext(databaseName))
+        : tauri.todoListGroups(),
+    enabled:
+      toolName === "create_todo" ||
+      editingGroup ||
+      (toolName === "manage_task_relation" && input.action === "convert_event_to_todo"),
     staleTime: 30_000,
   });
   const calendars = useQuery({
-    queryKey: ["ai-chat", "approval", "calendars"],
+    queryKey: [...approvalKey, "calendars"],
     queryFn: tauri.calendarGetAll,
-    enabled: toolName === "create_calendar_event",
+    enabled:
+      toolName === "create_calendar_event" ||
+      (toolName === "manage_task_directory" &&
+        input.kind === "calendar" &&
+        (input.action === "update" || input.action === "archive")),
     staleTime: 30_000,
   });
 
+  const relationTodoId = num(input.todoId);
+  const relationContentId = num(input.contentId);
+  const relationEventId = num(input.eventId);
+  const relationState = useQuery({
+    queryKey: [
+      ...approvalKey,
+      "task-relation",
+      str(input.action),
+      relationTodoId,
+      relationContentId,
+      relationEventId,
+      num(input.linkId),
+    ],
+    queryFn: async () => {
+      const scope = await captureContentWriteContext(databaseName);
+      if (input.action === "detach_note") {
+        const linkId = num(input.linkId);
+        const link = linkId
+          ? await resolveTaskNoteLink(scope, linkId, relationTodoId ?? undefined)
+          : undefined;
+        return { todoItem: link?.todo, owner: link?.note, calEvent: null };
+      }
+      const [todoItem, owner, calEvent] = await Promise.all([
+        relationTodoId ? tauri.todoGetItemById(relationTodoId, scope) : null,
+        relationContentId && input.action === "attach_note"
+          ? resolveContentOwner(databaseName, relationContentId)
+          : undefined,
+        relationEventId ? tauri.calendarEventGetById(relationEventId) : null,
+      ]);
+      assertContentWriteContext(scope);
+      return { todoItem, owner, calEvent };
+    },
+    enabled: toolName === "manage_task_relation",
+    staleTime: 5_000,
+  });
+
+  const undoOpId = str(input.operationId);
+  const undoOpState = useQuery({
+    queryKey: [...approvalKey, "undo-op", undoOpId],
+    queryFn: async () => {
+      if (!undoOpId) return null;
+      const scope = await captureContentWriteContext(databaseName);
+      const record = getTaskOperation(scope, undoOpId);
+      if (!record) return null;
+      const conflict = await checkTaskUndoConflict(record, scope);
+      assertContentWriteContext(scope);
+      return { record, conflict };
+    },
+    enabled: toolName === "undo_task_operation" && !!undoOpId,
+    staleTime: 0,
+  });
+
   const pomodoroState = useQuery({
-    queryKey: ["ai-chat", "approval", databaseName, "pomodoro", bindTodoId, bindEventId],
+    queryKey: [...approvalKey, "pomodoro", bindTodoId, bindEventId],
     queryFn: async () => {
       const [presets, active, boundTodo, boundEvent] = await Promise.all([
         tauri.pomodoroListPresets(),
@@ -219,14 +353,14 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
   });
 
   const cardDetail = useQuery({
-    queryKey: ["ai-chat", "approval", "card", cardId],
+    queryKey: [...approvalKey, "card", cardId],
     queryFn: () => tauri.getCardDetail(cardId!).catch(() => null),
     enabled: CARD_META_TOOLS.has(toolName) && !!cardId,
     staleTime: 5_000,
   });
 
   const articleDetail = useQuery({
-    queryKey: ["ai-chat", "approval", "article", articleId],
+    queryKey: [...approvalKey, "article", articleId],
     queryFn: () => tauri.articleGet(articleId!).catch(() => null),
     enabled: ARTICLE_META_TOOLS.has(toolName) && !!articleId,
     staleTime: 5_000,
@@ -234,9 +368,7 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
 
   const diaryState = useQuery({
     queryKey: [
-      "ai-chat",
-      "approval",
-      databaseName,
+      ...approvalKey,
       "diary",
       str(input.action),
       num(input.segmentId),
@@ -269,7 +401,7 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
   });
 
   const linkOwners = useQuery({
-    queryKey: ["ai-chat", "approval", "content-link", fromContentId, toContentId],
+    queryKey: [...approvalKey, "content-link", fromContentId, toContentId],
     queryFn: async () => {
       const db = activeDatabase();
       const [from, to] = await Promise.all([
@@ -286,9 +418,7 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
   const sourceId = num(input.sourceId);
   const projectContext = useQuery({
     queryKey: [
-      "ai-chat",
-      "approval",
-      databaseName,
+      ...approvalKey,
       "project",
       toolName,
       projectId,
@@ -333,6 +463,19 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
     (toolName === "pomodoro_control" && pomodoroState.isError)
   ) {
     return { fields: genericFields(input), warning: t("preview.impactUnknown"), blocked: true };
+  }
+
+  if (TODO_TOOLS.has(toolName) && !(toolName === "set_todo_completed" && docTaskMatch)) {
+    if (todo.isPending && todo.fetchStatus !== "idle") return null;
+    if (!todo.data || todo.isError) return unavailable();
+    if (input.revision !== undefined && input.revision !== todo.data.view.revision)
+      return unavailable(t("approval.taskChanged"));
+  }
+  if (EVENT_TOOLS.has(toolName)) {
+    if (event.isPending && event.fetchStatus !== "idle") return null;
+    if (!event.data || event.isError) return unavailable();
+    if (input.revision !== undefined && input.revision !== event.data.revision)
+      return unavailable(t("approval.taskChanged"));
   }
 
   switch (toolName) {
@@ -853,7 +996,14 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
       const usable = groups.data?.filter(group => !group.isArchived && !group.isSystem);
       const group = str(input.groupId)
         ? groups.data?.find(item => item.id === groupId)
-        : usable?.[0];
+        : (usable?.[0] ?? groups.data?.[0]);
+      const remOffsets = Array.isArray(input.reminderOffsets)
+        ? input.reminderOffsets.filter((v): v is number => typeof v === "number")
+        : [];
+      const recInput =
+        input.recurrence && typeof input.recurrence === "object"
+          ? (input.recurrence as Partial<RecurrenceRuleInput>)
+          : undefined;
       return {
         fields: [
           ...field("field.title", str(input.title)),
@@ -861,6 +1011,19 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
           ...field("field.priority", formatPriorityLabel(input.priority, t)),
           ...field("field.tags", formatTagsLabel(input.tags)),
           ...field("field.group", group?.title),
+          ...(recInput?.type
+            ? field("task.recurrence", describeRecurrenceRule(recInput, context))
+            : []),
+          ...(remOffsets.length
+            ? field(
+                "task.reminder",
+                formatReminderOffsets(
+                  remOffsets,
+                  context,
+                  dateOnlyReminder(input.dueAt, !!recInput)
+                )
+              )
+            : []),
         ],
       };
     }
@@ -868,10 +1031,20 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
     case "update_todo":
     case "set_todo_completed":
     case "delete_todo": {
-      if (!todo.data)
-        return todo.isPending && todo.fetchStatus !== "idle"
-          ? null
-          : { fields: genericFields(input) };
+      if (toolName === "set_todo_completed" && docTaskMatch) {
+        if (docTask.isPending && docTask.fetchStatus !== "idle") return null;
+        const foundDoc = docTask.data;
+        if (!foundDoc || docTask.isError) return unavailable();
+        const nextStatus = input.completed === false ? t("task.occActive") : t("task.occCompleted");
+        return {
+          fields: [
+            ...field("field.title", foundDoc?.title || `#${docTaskMatch[2]}`),
+            ...field("field.sourceNote", foundDoc?.sourceTitle),
+            ...field("field.status", nextStatus),
+          ],
+        };
+      }
+      if (!todo.data) return unavailable();
       const { view, children } = todo.data;
       if (toolName === "update_todo") {
         const nextDue = patch.dueAt === null ? t("field.noDue") : formatDue(patch.dueAt, context);
@@ -895,28 +1068,45 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
                   formatTagsLabel(view.tags)
                 )
               : []),
+            ...(Array.isArray(patch.reminderOffsets)
+              ? field(
+                  "task.reminder",
+                  formatReminderOffsets(
+                    patch.reminderOffsets.filter((v): v is number => typeof v === "number"),
+                    context,
+                    dateOnlyReminder(
+                      patch.dueAt === undefined ? view.dueAt : patch.dueAt,
+                      view.recurring
+                    )
+                  ) || "—"
+                )
+              : []),
             ...field("field.group", view.group),
           ],
         };
       }
+      const occurrence = str(input.occurrence)?.trim();
       return {
+        ...(occurrence ? { subtitle: t("task.singleOccurrenceHint") } : {}),
         fields: [
           ...field("field.title", view.title),
+          ...(occurrence ? field("task.occurrenceDate", occurrence) : []),
           ...field("field.due", formatDue(view.dueAt, context)),
         ],
-        warning: children
-          ? toolName === "delete_todo"
-            ? t("preview.deleteChildren", {
-                count: children,
-                number: formatCount(children, locale),
-              })
-            : input.completed !== false
-              ? t("preview.completeChildren", {
+        warning:
+          children && !occurrence
+            ? toolName === "delete_todo"
+              ? t("preview.deleteChildren", {
                   count: children,
                   number: formatCount(children, locale),
                 })
-              : undefined
-          : undefined,
+              : input.completed !== false
+                ? t("preview.completeChildren", {
+                    count: children,
+                    number: formatCount(children, locale),
+                  })
+                : undefined
+            : undefined,
       };
     }
 
@@ -938,16 +1128,23 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
           ),
           ...field("field.calendar", calendar?.title),
           ...field("field.location", str(input.location)),
+          ...(Array.isArray(input.reminderOffsets)
+            ? field(
+                "task.reminder",
+                formatReminderOffsets(
+                  input.reminderOffsets.filter((v): v is number => typeof v === "number"),
+                  context,
+                  input.allDay === true
+                ) || undefined
+              )
+            : []),
         ],
       };
     }
 
     case "update_calendar_event":
     case "delete_calendar_event": {
-      if (!event.data)
-        return event.isPending && event.fetchStatus !== "idle"
-          ? null
-          : { fields: genericFields(input) };
+      if (!event.data) return unavailable();
       const current = event.data;
       const currentRange = formatEventRange(current.start, current.end, current.allDay, context);
       if (toolName === "delete_calendar_event")
@@ -976,7 +1173,260 @@ export function useApprovalPreview(toolName: string, input: Data): ApprovalPrevi
           ...(typeof patch.location === "string"
             ? field("field.location", patch.location.trim() || "—", current.location ?? undefined)
             : field("field.location", current.location)),
+          ...(Array.isArray(patch.reminderOffsets)
+            ? field(
+                "task.reminder",
+                formatReminderOffsets(
+                  patch.reminderOffsets.filter((v): v is number => typeof v === "number"),
+                  context,
+                  moved ? patch.allDay === true : current.allDay
+                ) || "—"
+              )
+            : []),
         ],
+      };
+    }
+
+    case "apply_content_edit_operations": {
+      const plan = executionId ? getContentApprovalPlan(executionId, databaseName) : undefined;
+      if (!plan) return unavailable();
+      const title = plan.entity?.title || `#${plan.contentId}`;
+      const largeEdit = plan.changeRatio > 0.5;
+      const warning = plan.baseHashDrifted
+        ? t("diff.driftWarning")
+        : largeEdit
+          ? t("diff.largeEditWarning")
+          : undefined;
+      return {
+        fields: [],
+        contentDiff: {
+          contentId: plan.contentId,
+          title,
+          entityType: plan.entity?.type,
+          hunks: plan.hunks,
+          fullSegments: plan.fullSegments,
+          addedChars: plan.addedChars,
+          removedChars: plan.removedChars,
+          baseHashDrifted: plan.baseHashDrifted,
+          changeRatio: plan.changeRatio,
+        },
+        warning,
+        dangerOverride: plan.baseHashDrifted,
+        allowSession: !plan.baseHashDrifted && !largeEdit,
+        primaryLabel: t("diff.applyAll", { count: String(plan.hunks.length) }),
+      };
+    }
+
+    case "read_image":
+    case "http_fetch": {
+      const image = toolName === "read_image";
+      const rawUrl = str(image ? input.path : input.url) ?? "";
+      const method = image ? "GET" : (str(input.method) || "GET").toUpperCase();
+      const isWriteMethod = method !== "GET" && method !== "HEAD";
+      const inspected = inspectHttpTarget(rawUrl);
+      if (!inspected.ok) return unavailable();
+      const { host, path } = inspected;
+      const protocol = inspected.url.protocol.replace(/:$/, "").toUpperCase();
+      const timeoutSec = image ? 30 : Math.round((num(input.timeout) ?? 30_000) / 1000);
+      const rawHeaders =
+        !image &&
+        input.headers &&
+        typeof input.headers === "object" &&
+        !Array.isArray(input.headers)
+          ? (input.headers as Data)
+          : {};
+      const headers = Object.entries(rawHeaders)
+        .filter(([, v]) => v !== undefined && v !== null)
+        .map(([name, v]) => ({ name, value: maskHttpHeaderValue(name, String(v)) }));
+      const body = !isWriteMethod ? undefined : str(input.body);
+      const bodyBytes = body ? new TextEncoder().encode(body).length : 0;
+      return {
+        fields: [],
+        httpRequest: {
+          method,
+          host,
+          path,
+          protocol,
+          timeoutSec,
+          headers,
+          body,
+          bodyBytes,
+          isWriteMethod,
+        },
+        subtitle: t(isWriteMethod ? "http.subtitleWrite" : "http.subtitleGet"),
+        warning: isWriteMethod ? t("http.writeWarning") : undefined,
+        primaryLabel: t(isWriteMethod ? "http.allowSend" : "http.allowRequest"),
+        allowSession: !isWriteMethod,
+        sessionLabel: !isWriteMethod ? `${method} ${inspected.url.origin}` : undefined,
+      };
+    }
+
+    case "manage_task_directory": {
+      const kind = str(input.kind);
+      const action = str(input.action);
+      const id = Number(str(input.id));
+      const isCal = kind === "calendar";
+      const deleting = action === "delete";
+      const creating = action === "create";
+      const updating = action === "update";
+      const deletion =
+        deleting && executionId ? getGroupDeletePreview(executionId, databaseName) : undefined;
+      if (deleting && !deletion) return unavailable();
+      const query = isCal ? calendars : groups;
+      if (!creating && !deletion && query.isPending && query.fetchStatus !== "idle") return null;
+      const existing = isCal
+        ? calendars.data?.find(c => c.id === id)
+        : groups.data?.find(g => g.id === id);
+      if (!creating && !deletion && (query.isError || !existing)) return unavailable();
+      const existingTitle = deletion?.title ?? existing?.title;
+      const nextTitle = creating || updating ? str(input.title)?.trim() || undefined : undefined;
+      const warning = deletion
+        ? t(isCal ? "task.deleteCalWarning" : "task.deleteListWarning", {
+            count: deletion.count,
+            number: formatCount(deletion.count, locale),
+          })
+        : undefined;
+      const dirColor =
+        ((creating || updating) && str(input.color)?.trim()) || existing?.color || undefined;
+      const titleFields = field(
+        "field.title",
+        nextTitle ?? existingTitle ?? str(input.id),
+        updating ? existingTitle : undefined
+      ).map(f => (dirColor ? { ...f, dotColor: dirColor } : f));
+      return {
+        fields: [
+          ...field("field.mode", t(isCal ? "task.dirCalendar" : "task.dirList")),
+          ...titleFields,
+          ...(isCal && (updating || creating) && typeof input.visible === "boolean"
+            ? field("field.action", t(input.visible ? "calendar.visible" : "calendar.hidden"))
+            : []),
+          ...field(
+            "field.status",
+            action === "archive"
+              ? t(input.archived === false ? "preview.active" : "preview.archived")
+              : undefined
+          ),
+        ],
+        warning,
+        dangerOverride: deleting,
+        allowSession: !deleting,
+      };
+    }
+
+    case "manage_task_relation": {
+      if (relationState.isPending && relationState.fetchStatus !== "idle") return null;
+      const action = str(input.action);
+      const rel = relationState.data;
+      if (relationState.isError || !rel) return unavailable();
+      if (relationTodoId && !rel.todoItem) return unavailable(t("approval.taskChanged"));
+      if (relationEventId && !rel.calEvent) return unavailable(t("approval.taskChanged"));
+      if (action === "attach_note" || action === "detach_note") {
+        if (!rel.todoItem || (action === "detach_note" && !rel.owner))
+          return unavailable(t("approval.taskChanged"));
+        const todoTitle = rel.todoItem.title || t("detail.untitledTodo");
+        const noteTitle =
+          action === "detach_note"
+            ? rel.owner?.title || `#${num(input.linkId) ?? ""}`
+            : str(input.noteTitle)?.trim() || rel.owner?.title || `#${num(input.contentId) ?? ""}`;
+        return {
+          fields: [],
+          linkPair: {
+            from: { type: "todo", title: todoTitle },
+            to: { type: rel?.owner?.type ?? "card", title: noteTitle },
+            removing: action === "detach_note",
+          },
+        };
+      }
+      if (action === "convert_event_to_todo") {
+        if (groups.isPending && groups.fetchStatus !== "idle") return null;
+        const targetGroup = groups.data?.find(g => g.id === num(input.groupId));
+        if (!targetGroup || groups.isError) return unavailable();
+        const targetColor = targetGroup?.color || undefined;
+        const groupFields = field(
+          "field.group",
+          targetGroup?.title || `#${num(input.groupId) ?? ""}`
+        ).map(f => (targetColor ? { ...f, dotColor: targetColor } : f));
+        return {
+          fields: [
+            ...field("field.source", rel?.calEvent?.title || `#${num(input.eventId) ?? ""}`),
+            ...groupFields,
+            ...field("field.priority", formatPriorityLabel(input.priority, t)),
+          ],
+        };
+      }
+      return {
+        fields: [
+          ...field("field.title", rel?.calEvent?.title || `#${num(input.eventId) ?? ""}`),
+          ...field("field.calendar", rel?.calEvent?.calendarTitle),
+        ],
+      };
+    }
+
+    case "set_todo_recurrence": {
+      const item = todo.data?.view;
+      const beforeRule = describeRecurrenceRule(item?.recurrence, context);
+      const stopping = input.rule === null;
+      const nextRule = stopping
+        ? t("rule.none")
+        : describeRecurrenceRule(input.rule as Partial<RecurrenceRuleInput>, context);
+      return {
+        fields: [
+          ...field("field.title", item?.title ?? str(input.taskRef)),
+          { id: "ruleBefore", label: t("task.ruleBefore"), value: beforeRule, tone: "strike" },
+          { id: "ruleAfter", label: t("task.ruleAfter"), value: nextRule, tone: "accent" },
+          ...field("task.effectiveDate", str(input.effectiveDate)),
+        ],
+        warning: stopping ? t("task.stopRuleWarning") : undefined,
+      };
+    }
+
+    case "update_todo_occurrence": {
+      const item = todo.data?.view;
+      const action = str(input.action);
+      const actionLabel =
+        action === "skip"
+          ? t("task.occSkipped")
+          : action === "reschedule"
+            ? t("task.occRescheduled")
+            : action === "restore"
+              ? t("task.occActive")
+              : input.skipped === true
+                ? t("task.occSkipped")
+                : input.completed === true
+                  ? t("task.occCompleted")
+                  : input.skipped === false || input.completed === false
+                    ? t("task.occActive")
+                    : input.scheduledAt === null
+                      ? t("task.clearReschedule")
+                      : t("task.occRescheduled");
+      return {
+        subtitle: t("task.singleOccurrenceHint"),
+        fields: [
+          ...field("field.title", item?.title ?? str(input.taskRef)),
+          ...field("task.occurrenceDate", str(input.occurrenceDate)),
+          ...field("field.action", actionLabel),
+          ...(input.scheduledAt !== undefined
+            ? field("task.rescheduleTo", str(input.scheduledAt) ?? t("task.clearReschedule")).map(
+                f => ({ ...f, tone: "accent" as const })
+              )
+            : []),
+        ],
+      };
+    }
+
+    case "undo_task_operation": {
+      if (undoOpState.isPending && undoOpState.fetchStatus !== "idle") return null;
+      const data = undoOpState.data;
+      if (!data || undoOpState.isError) return unavailable();
+      const rec = data.record;
+      return {
+        fields: [
+          ...field("task.opOriginal", taskOperationSummary(rec, context)),
+          ...field("task.opReceipt", str(input.operationId)),
+        ],
+        warning: data.conflict.conflict ? t("approval.taskChanged") : undefined,
+        blocked: data.conflict.conflict,
+        allowSession: false,
       };
     }
 

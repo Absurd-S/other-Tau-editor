@@ -16,6 +16,7 @@ import { getNavigator } from "../../../router";
 import { canResolveChatReference } from "../references";
 import { FALLBACK_REFERENCE_KIND, referenceKindOf } from "../referenceKinds";
 import { useChatToolHost } from "./context";
+import { taskNoteTarget } from "./taskPresentation";
 import {
   dayLabel,
   startOfDay,
@@ -30,6 +31,17 @@ import {
 } from "./format";
 import { FieldList, SectionLabel, TodoMark } from "./parts";
 import { ImageGrid } from "./ImageResult";
+import {
+  ContentEditDetailBody,
+  FindContentRangesBody,
+  HttpFetchDetailBody,
+  ReadImageDetailBody,
+  ResolveEntityContentBody,
+  TaskDirectoriesBody,
+  TaskObjectDetailBody,
+  TaskOperationsBody,
+  TodoOccurrenceStatesBody,
+} from "./Batch2DetailBodies";
 import { DIVIDED, GROUP, parseImagePayload } from "./results";
 
 type Data = Record<string, unknown>;
@@ -247,6 +259,7 @@ function SqlBody(props: { input: Data; output: Data }) {
 function TodoListBody(props: { output: Data; close(): void }) {
   const context = useToolsI18n();
   const { t, locale } = context;
+  const host = useChatToolHost();
   const items = list(props.output.items);
   if (!items.length) return <Empty>{t("detail.noTodos")}</Empty>;
   const total = num(props.output.total) ?? items.length;
@@ -254,28 +267,43 @@ function TodoListBody(props: { output: Data; close(): void }) {
     <div>
       <div className={cn(GROUP, DIVIDED, "overflow-hidden")}>
         {items.map((item, index) => {
+          const isDoc = item.source === "document" || str(item.taskRef)?.startsWith("doc:");
           const id = Number(str(item.taskRef));
+          const source = isDoc ? taskNoteTarget(item, host, props.close) : undefined;
+          const sourceTitle = source?.title;
           const due = formatDue(item.dueAt, context);
           const completed = item.completed === true;
+
           return (
             <button
               key={index}
               type="button"
-              className={cn(ROW, "active:bg-surface-hover min-h-12")}
+              className={cn(ROW, "active:bg-surface-hover min-h-12 py-1.5")}
               onClick={() => {
+                if (isDoc) {
+                  void source?.open?.();
+                  return;
+                }
                 if (!Number.isSafeInteger(id)) return;
                 props.close();
                 getNavigator().push("todoDetail", { todoId: id });
               }}
             >
               <TodoMark completed={completed} />
-              <span
-                className={cn(
-                  "text-tau-body min-w-0 flex-1 truncate",
-                  completed ? "text-ink-3 line-through" : "text-ink-1"
-                )}
-              >
-                {str(item.title) || t("detail.untitledTodo")}
+              <span className="min-w-0 flex-1">
+                <span
+                  className={cn(
+                    "text-tau-body block truncate",
+                    completed ? "text-ink-3 line-through" : "text-ink-1"
+                  )}
+                >
+                  {str(item.title) || t("detail.untitledTodo")}
+                </span>
+                {isDoc && sourceTitle ? (
+                  <span className="text-tau-micro text-ink-3 mt-0.5 block truncate">
+                    {t("task.docTasksTitle")} · {sourceTitle}
+                  </span>
+                ) : null}
               </span>
               <span
                 className={cn(
@@ -285,6 +313,9 @@ function TodoListBody(props: { output: Data; close(): void }) {
               >
                 {due ?? str(item.group) ?? ""}
               </span>
+              {source?.open ? (
+                <ChevronRight size={14} aria-hidden className="text-ink-3 shrink-0" />
+              ) : null}
             </button>
           );
         })}
@@ -691,7 +722,7 @@ function PomodoroQueryBody(props: { output: Data }) {
               ),
             },
             ...(str(active.boundTitle)
-              ? [{ id: "bind", label: t("field.bind"), value: str(active.boundTitle)! }]
+              ? [{ id: "bind", label: t("field.bind"), value: str(active.boundTitle) }]
               : []),
           ]}
         />
@@ -777,9 +808,9 @@ function ContextBody(props: { output: Data; close(): void }) {
   const canOpenEntity = entityId !== undefined && canResolveChatReference(entityType);
 
   const fields = [
-    ...(str(page?.label) ? [{ id: "page", label: t("field.page"), value: str(page?.label)! }] : []),
+    ...(str(page?.label) ? [{ id: "page", label: t("field.page"), value: str(page?.label) }] : []),
     ...(str(previous?.label)
-      ? [{ id: "prev", label: t("field.previousPage"), value: str(previous?.label)! }]
+      ? [{ id: "prev", label: t("field.previousPage"), value: str(previous?.label) }]
       : []),
     ...(entityTitle
       ? [
@@ -805,7 +836,7 @@ function ContextBody(props: { output: Data; close(): void }) {
         ]
       : []),
     ...(str(pomodoro?.presetName)
-      ? [{ id: "pomo", label: t("field.pomodoro"), value: str(pomodoro?.presetName)! }]
+      ? [{ id: "pomo", label: t("field.pomodoro"), value: str(pomodoro?.presetName) }]
       : []),
     ...(db ? [{ id: "db", label: t("field.database"), value: db }] : []),
   ];
@@ -874,6 +905,30 @@ export function DetailBody(props: {
       const payload = parseImagePayload(execution);
       return payload ? <ImageGrid payload={payload} /> : null;
     }
+    case "resolve_entity_content_id":
+      return <ResolveEntityContentBody output={output} close={close} />;
+    case "find_content_ranges":
+      return <FindContentRangesBody output={output} close={close} />;
+    case "apply_content_edit_operations":
+      return (
+        <ContentEditDetailBody
+          output={output}
+          metadata={execution.metadata as Record<string, unknown> | undefined}
+          close={close}
+        />
+      );
+    case "query_task_directories":
+      return <TaskDirectoriesBody output={output} />;
+    case "get_task_object":
+      return <TaskObjectDetailBody output={output} close={close} />;
+    case "query_todo_occurrence_states":
+      return <TodoOccurrenceStatesBody output={output} />;
+    case "query_task_operations":
+      return <TaskOperationsBody output={output} />;
+    case "http_fetch":
+      return <HttpFetchDetailBody output={output} />;
+    case "read_image":
+      return <ReadImageDetailBody execution={execution} output={output} />;
     default:
       return <WriteBody output={output} />;
   }

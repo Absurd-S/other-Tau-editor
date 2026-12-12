@@ -1,4 +1,5 @@
 import type { AiToolExecutionContext, AiToolResult, AiToolRisk } from "@tau/ai/contracts";
+import type { AiToolApprovalPolicy } from "@tau/ai/tools";
 
 /** 宿主工具：工具名与桌面同名，模型看到的就是 name；id 带来源前缀以区分插件工具 */
 export interface HostTool {
@@ -6,6 +7,7 @@ export interface HostTool {
   risk: AiToolRisk;
   description: string;
   inputSchema: Record<string, unknown>;
+  approvalPolicy?: AiToolApprovalPolicy;
   execute(input: Record<string, unknown>, context: AiToolExecutionContext): Promise<AiToolResult>;
 }
 
@@ -17,8 +19,16 @@ export const HOST_TOOL_GROUPS = [
   {
     id: "host:knowledge",
     name: "笔记与搜索",
-    description: "检索、阅读笔记，按只读 SQL 查询数据库",
-    tools: ["get_current_date", "search_knowledge", "get_content_markdown", "sql_query"],
+    description: "检索、阅读、定位并按 Diff 审批改写正文，按只读 SQL 查询数据库",
+    tools: [
+      "get_current_date",
+      "search_knowledge",
+      "get_content_markdown",
+      "resolve_entity_content_id",
+      "find_content_ranges",
+      "apply_content_edit_operations",
+      "sql_query",
+    ],
   },
   {
     id: "host:notes",
@@ -64,10 +74,14 @@ export const HOST_TOOL_GROUPS = [
   {
     id: "host:tasks",
     name: "待办与日程",
-    description: "查询、创建、修改独立待办与日程。正文里的待办暂不支持",
+    description: "管理独立待办、周期任务、正文待办、日历清单、笔记关联与操作撤销",
     tools: [
       "query_todos",
       "query_calendar_events",
+      "query_task_directories",
+      "get_task_object",
+      "query_todo_occurrence_states",
+      "query_task_operations",
       "create_todo",
       "update_todo",
       "set_todo_completed",
@@ -75,6 +89,11 @@ export const HOST_TOOL_GROUPS = [
       "create_calendar_event",
       "update_calendar_event",
       "delete_calendar_event",
+      "manage_task_directory",
+      "manage_task_relation",
+      "set_todo_recurrence",
+      "update_todo_occurrence",
+      "undo_task_operation",
     ],
   },
   {
@@ -88,6 +107,12 @@ export const HOST_TOOL_GROUPS = [
     name: "页面与上下文",
     description: "感知当前页面与应用信息，并在对话内生成可点击的页面打开入口",
     tools: ["get_current_context", "open_app_target", "get_app_info"],
+  },
+  {
+    id: "host:network",
+    name: "网络与视觉",
+    description: "受控发起外部 HTTP(S) 请求，以及让视觉模型读取图片",
+    tools: ["http_fetch", "read_image"],
   },
   {
     id: "host:images",

@@ -1,8 +1,10 @@
 // 只读宿主工具：工具名、入参与桌面同名同义；移动端能力不同处在描述里写明。
 
-import type { Descendant } from "slate";
+import { TAU_MARKDOWN_HELP } from "@tau/markdown";
+import { richTextPlainText } from "../../utils/richTextText";
+import { captureContentWriteContext, assertContentWriteContext } from "../content-write-context";
 import * as tauri from "../tauri";
-import { mobileMarkdown } from "../editorMarkdown";
+import { loadContentSnapshot } from "./contentEditEngine";
 import { failure, integer, objectSchema, ok, text, type HostTool } from "./tool";
 
 const SEARCH_TYPES = [
@@ -90,8 +92,6 @@ export const searchKnowledgeTool: HostTool = {
   },
 };
 
-import { richTextPlainText } from "../../utils/richTextText";
-
 export interface ContentOwnerSummary {
   type: string;
   id: number;
@@ -112,7 +112,7 @@ LIMIT 1`;
 export async function resolveContentOwner(
   databaseName: string,
   contentId: number,
-  markdown?: string
+  content?: readonly unknown[]
 ): Promise<ContentOwnerSummary | undefined> {
   try {
     const { rows } = await tauri.aiSqlQuery(databaseName, {
@@ -123,16 +123,18 @@ export async function resolveContentOwner(
     if (!row || typeof row.type !== "string" || typeof row.id !== "number") return undefined;
     let title = typeof row.title === "string" ? row.title.trim() : "";
     if (!title) {
-      let plain = markdown;
-      if (plain === undefined) {
+      let nodes = content;
+      if (!nodes) {
         try {
-          const detail = await tauri.getContentDetail(contentId);
-          plain = richTextPlainText(detail.content);
+          const context = await captureContentWriteContext(databaseName);
+          const detail = await tauri.getContentDetail(contentId, context);
+          assertContentWriteContext(context);
+          nodes = detail.content;
         } catch {
-          plain = "";
+          nodes = [];
         }
       }
-      const firstLine = plain
+      const firstLine = (nodes.map(node => richTextPlainText([node])).find(Boolean) ?? "")
         .split("\n")
         .map(line => line.replace(/^[#>\-*\s]+/, "").trim())
         .find(Boolean);
@@ -148,7 +150,8 @@ export const getContentMarkdownTool: HostTool = {
   name: "get_content_markdown",
   risk: "read",
   description:
-    "根据 contentId 获取 Markdown 全文（可选 range 截断）。注意：仅支持 contents.contentId，不支持 cardId/articleId/projectItemId。",
+    "根据 contentId 获取可逆的 Tau Markdown 正文，并返回供后续定位与编辑使用的 snapshotId 与 documentHash（可选 range 截断）。注意：仅支持 contents.contentId，若只有 cardId/articleId 等请先调 resolve_entity_content_id。" +
+    TAU_MARKDOWN_HELP,
   inputSchema: objectSchema(
     {
       contentId: {
@@ -168,22 +171,32 @@ export const getContentMarkdownTool: HostTool = {
   execute: async (input, context) => {
     const contentId = integer(input, "contentId");
     if (!contentId) return failure("CONTENT_NOT_FOUND", "contentId 无效");
-    let detail;
+    let snapshot;
     try {
-      detail = await tauri.getContentDetail(contentId);
-    } catch {
-      return failure("CONTENT_NOT_FOUND", "内容不存在或已删除", { contentId });
+      snapshot = await loadContentSnapshot(context.session.databaseName, contentId);
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      const match = /^([A-Z_]+):\s*([\s\S]+)$/.exec(raw);
+      return failure(match?.[1] ?? "CONTENT_READ_FAILED", match?.[2] ?? raw, { contentId });
     }
-    const markdown = mobileMarkdown.getMarkdown(detail.content as Descendant[]);
+    const markdown = snapshot.markdown;
     const range = Array.isArray(input.range) ? (input.range as number[]) : null;
     const start = range ? Math.max(0, Math.floor(range[0] ?? 0)) : 0;
     const end = range
       ? Math.min(markdown.length, Math.floor(range[1] ?? markdown.length))
       : markdown.length;
-    const entity = await resolveContentOwner(context.session.databaseName, contentId, markdown);
+    const entity = await resolveContentOwner(
+      context.session.databaseName,
+      contentId,
+      snapshot.content
+    );
+    assertContentWriteContext(snapshot.writeContext);
     return ok({
       success: true,
       contentId,
+      snapshotId: snapshot.id,
+      documentHash: snapshot.hash,
+      format: snapshot.format,
       ...(entity ? { entity } : {}),
       length: markdown.length,
       range: [start, end],

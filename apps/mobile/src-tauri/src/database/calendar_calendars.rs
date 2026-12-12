@@ -385,7 +385,7 @@ pub fn calendar_delete(app: AppHandle, payload: CalendarByIdPayload) -> Result<i
     Ok(payload.id)
 }
 
-fn delete_calendar_in_tx(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<(), String> {
+pub(crate) fn delete_calendar_in_tx(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<(), String> {
     let current = query_calendar_by_id(tx, id)?
         .ok_or_else(|| "CALENDAR_NOT_FOUND: 日历不存在".to_string())?;
     if current.is_in_system_group {
