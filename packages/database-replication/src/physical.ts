@@ -77,6 +77,11 @@ function physicalRead(
   return statement;
 }
 
+// 代理编号无法还原已删除行的业务键，即使同键重建也必须保留独立的历史地址。
+export function needsRetiredAddress(table: ReplicationTable): boolean {
+  return table.identity === "allocated" || (table.identity === "keyed" && integerAddress(table));
+}
+
 function integerAddress(table: ReplicationTable): boolean {
   return (
     table.columns.find(column => column.name === table.primaryKey[0])?.type.toUpperCase() ===

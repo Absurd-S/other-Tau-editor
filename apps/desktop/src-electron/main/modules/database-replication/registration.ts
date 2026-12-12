@@ -1,3 +1,4 @@
+import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { settleOperationDailyCounts } from "@tau/database-replication/main/operation-counts";
 import { replaceReplicaActor } from "@tau/database-replication/actor-replacement";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
@@ -153,6 +154,7 @@ export async function requestDesktopReplicaRegistration(input: {
   readonly database: Database.Database;
   readonly generation: string;
   readonly enrollment: MainReplicaEnrollment;
+  readonly onProgress?: ReplicaProgressListener;
   readonly registrations: ReplicaRegistrations;
   readonly check: () => void;
   readonly policies?: (
@@ -330,7 +332,12 @@ export async function requestDesktopReplicaRegistration(input: {
         if (!name) throw new Error("正文准备所属资料库未连接，原材料保留");
         const { getLocalContentRuntime } = await import("../content-runtime/composition");
         const runtime = getLocalContentRuntime(name);
-        let after = 0;
+        const total = Number(
+          database.prepare("SELECT count(*) FROM contents WHERE id>0").pluck().get()
+        );
+        let after = 0,
+          completed = 0;
+        input.onProgress?.({ stage: "preparing-content", completed, total });
         while (true) {
           const page = await runtime.prepareContentPage(
             { db: input.database, name },
@@ -354,6 +361,12 @@ export async function requestDesktopReplicaRegistration(input: {
             throw new Error(
               `REPLICA_BASELINE_NOT_READY: 正文 ${unresolved.contentId} 尚未完成准备，原材料保留${unresolved.status === "failed" ? `：${unresolved.error}` : ""}`
             );
+          completed += page.results.length;
+          input.onProgress?.({
+            stage: "preparing-content",
+            completed,
+            total: !page.hasMore ? completed : completed < total ? total : undefined,
+          });
           if (!page.hasMore) break;
           after = page.after;
           await setImmediate();
@@ -362,6 +375,7 @@ export async function requestDesktopReplicaRegistration(input: {
     });
   if (input.enrollment.initialization === "create" && !observation.hasReplicaMaterial)
     settleOperationDailyCounts(input.database, { prune: true });
+  input.onProgress?.({ stage: "registering" });
   const registration = await requestMainReplicaRegistrationObservation(
     observeMainReplicaRegistration(database, input.generation),
     input.registrations,

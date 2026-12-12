@@ -428,7 +428,10 @@ export class MobileReplicaHost {
           this.transport,
           controller.signal,
           provider,
-          this.diagnostics
+          this.diagnostics,
+          progress => {
+            if (!controller.signal.aborted) this.publish({ phase: "syncing", progress });
+          }
         );
         check();
         await this.registration.ready?.();

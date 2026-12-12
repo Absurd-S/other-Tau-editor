@@ -1,3 +1,4 @@
+import { throttleReplicaProgress } from "@tau/database-replication/progress";
 import { subscribeMobileReplicaProgress } from "../../../services/replica-background";
 import { readMobileReplicaDiagnostics } from "../../../services/replica-diagnostics";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -149,6 +150,14 @@ export function useAutomaticSync(database: string | null) {
         check();
         assertContentWriteContext(context);
         const next = await setMobileReplicaControl({
+          onProgress: throttleReplicaProgress(progress => {
+            check();
+            setSnapshot(previous =>
+              previous?.key === key
+                ? { key, status: { ...previous.status, runtime: { phase: "syncing", progress } } }
+                : previous
+            );
+          }),
           context,
           check,
           request: {

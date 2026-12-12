@@ -15,7 +15,11 @@ import {
   inspectReplicaHistoryGc,
   transitionReplicaHistoryGc,
 } from "@tau/database-replication/main/history-gc-participant";
-import type { ReplicaCollectionTarget } from "@tau/database-replication/main/registration";
+import {
+  mainReplicaMaterial,
+  type ReplicaCollectionTarget,
+} from "@tau/database-replication/main/registration";
+import { throttleReplicaProgress } from "@tau/database-replication/progress";
 import {
   completeReplicaMetadataStorage,
   packReplicaMetadata,
@@ -150,6 +154,7 @@ export class DesktopReplicaHost {
   private readonly configurations = new Map<string, ReplicaSyncConfiguration>();
   private readonly registrationOwners = new Map<string, object>();
   private readonly sessions = new Map<string, Session>();
+  private readonly preparation = new Map<string, ReplicationStatus>();
   private readonly openings = new Map<string, Opening>();
   constructor(
     private readonly notify: (notice: DatabaseReplicaNotice) => void,
@@ -183,6 +188,7 @@ export class DesktopReplicaHost {
     if (this.sessions.has(key(name)) || this.openings.has(key(name)))
       throw new Error("资料库复制仍在运行，先关闭原实例");
     this.registrations.delete(key(name));
+    this.preparation.delete(key(name));
     this.registrationOwners.delete(key(name));
   }
   includes(name: string, table: string): boolean {
@@ -192,6 +198,14 @@ export class DesktopReplicaHost {
   }
   joining(name: string): boolean {
     return this.registrations.get(key(name))?.join === true;
+  }
+  reportPreparation(name: string, progress: ReplicationStatus["progress"]) {
+    if (progress) this.preparation.set(key(name), { phase: "syncing", progress });
+    else {
+      if (this.preparation.get(key(name))?.phase !== "syncing") return;
+      this.preparation.delete(key(name));
+    }
+    this.notifyProgress?.(name, progress);
   }
   status(name: string): ReplicationStatus & { readonly validationTables?: readonly string[] } {
     const session = this.sessions.get(key(name));
@@ -222,7 +236,7 @@ export class DesktopReplicaHost {
             : {}),
           validationTables: session.validationTables,
         }
-      : { phase: "stopped" as const };
+      : (this.preparation.get(key(name)) ?? { phase: "stopped" as const });
   }
 
   async retireDevice(
@@ -392,7 +406,8 @@ export class DesktopReplicaHost {
   async open(
     name: string,
     database: Database.Database,
-    connection: DatabaseConnection
+    connection: DatabaseConnection,
+    options?: { allowLocalAfterRollback: boolean }
   ): Promise<Database.Database> {
     const registration = this.registrations.get(key(name));
     if (!registration) return replicaDatabaseConnection(database);
@@ -421,6 +436,7 @@ export class DesktopReplicaHost {
     let retentionResources: ReplicaResourceFiles | undefined;
     let initializing = false;
     let initialized = false;
+    let rolledBack = false;
     try {
       packReplicaMetadata(database);
       const policies =
@@ -428,6 +444,9 @@ export class DesktopReplicaHost {
         requireMainReplicationPolicies(readReplicationCatalog(database));
       const storeOptions = {
         diagnostics,
+        onBootstrapProgress: throttleReplicaProgress(progress =>
+          this.reportPreparation(name, progress)
+        ),
         ...registration.storeOptions,
         ...(mainReplicaStorageTypes(policies).length
           ? (await import("./main-storage")).desktopMainReplicaStoreOptions(policies, {
@@ -550,6 +569,8 @@ export class DesktopReplicaHost {
         );
       }
       check();
+      if (this.preparation.get(key(name))?.phase === "syncing")
+        this.reportPreparation(name, { stage: "registering" });
       await registration.ready?.();
       await pages?.clear().catch(() => undefined);
       check();
@@ -800,11 +821,31 @@ export class DesktopReplicaHost {
       } finally {
         if (store) store.close({ keepDatabase: true });
       }
+      // 仅首次创建且事务已完整回滚时可继续本机写入。已提交但未确认的基线必须沿原登记恢复。
+      if (
+        initializing &&
+        !store &&
+        !registration.join &&
+        !opening.closed &&
+        registration.storeOptions?.initialization === "create" &&
+        database.open &&
+        !database.inTransaction &&
+        !mainReplicaMaterial(database)
+      ) {
+        database.defaultSafeIntegers(false);
+        rolledBack = true;
+        this.preparation.set(key(name), {
+          phase: "error",
+          error: error instanceof Error ? error.message : String(error),
+        });
+        if (options?.allowLocalAfterRollback) return replicaDatabaseConnection(database);
+      }
       throw error;
     } finally {
-      capture.finish(initializing && !initialized);
+      capture.finish(initializing && !initialized && !rolledBack);
       this.openings.delete(key(name));
       finish();
+      this.reportPreparation(name, undefined);
     }
   }
 

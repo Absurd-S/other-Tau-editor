@@ -230,6 +230,7 @@ export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
 export interface ReplicaStoreOptions {
+  readonly onBootstrapProgress?: import("./progress").ReplicaProgressListener;
   readonly metadataStorage?: 2;
   readonly verificationScope?: () => string;
   readonly readAdmission?: (
@@ -758,8 +759,14 @@ export class ReplicaStore {
         store.#baselineIdentity = { profile: profile.hash, id };
         // 后续范围／准入读取须在同一事务内识别已分批写入的压缩行。
         store.insertState(checkpoint, checkpoint.rows, local);
-        seedBootstrapSource(driver, profile, id, codecs, local, rows =>
-          store.rowStorage.seed(rows)
+        seedBootstrapSource(
+          driver,
+          profile,
+          id,
+          codecs,
+          local,
+          rows => store.rowStorage.seed(rows),
+          options.onBootstrapProgress
         );
       })();
     }

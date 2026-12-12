@@ -145,7 +145,8 @@ export function AutomaticSyncSection({
         ? "off"
         : !registration.enabled
           ? "paused"
-          : status?.runtime.phase === "error"
+          : status?.runtime.phase === "error" ||
+              (registration.phase === "requested" && failure !== undefined && !busy)
             ? "error"
             : registration.phase === "requested"
               ? "preparing"
@@ -281,16 +282,20 @@ export function AutomaticSyncSection({
         title={t("automatic.startTitle")}
         action={
           <StatusChip tone={pending.length > 0 ? "warn" : undefined}>
-            {loading
-              ? t("automatic.reading")
-              : pending.length > 0
-                ? t("automatic.pluginsPendingCount", { amount: pending.length })
-                : t("automatic.off")}
+            {busy
+              ? t("automatic.preparing")
+              : loading
+                ? t("automatic.reading")
+                : pending.length > 0
+                  ? t("automatic.pluginsPendingCount", { amount: pending.length })
+                  : t("automatic.off")}
           </StatusChip>
         }
       >
         <div className="space-y-4 px-1 py-1">
-          {busy && <ReplicaProgress progress={{ stage: "preparing" }} />}
+          {(busy || status?.runtime.progress) && (
+            <ReplicaProgress progress={status?.runtime.progress ?? { stage: "preparing" }} />
+          )}
           <dl className="grid grid-cols-2 gap-3">
             <div className="min-w-0">
               <dt className="text-tau-sm text-ink-3">{t("automatic.statService")}</dt>
@@ -431,6 +436,10 @@ export function AutomaticSyncSection({
     };
   })();
 
+  const confirmed =
+    registration.phase === "active" &&
+    phase === "current" &&
+    status?.runtime.lastSyncedAt !== undefined;
   const triggerStatText = !schedule
     ? t("automatic.reading")
     : !schedule.autoSyncEnabled
@@ -485,12 +494,18 @@ export function AutomaticSyncSection({
               <dd
                 className={cn(
                   "text-tau-body mt-0.5 font-semibold",
-                  status?.runtime.pendingLocal ? "text-accent-text" : "text-ok"
+                  status?.runtime.pendingLocal
+                    ? "text-accent-text"
+                    : confirmed
+                      ? "text-ok"
+                      : "text-ink-3"
                 )}
               >
                 {status?.runtime.pendingLocal
                   ? t("automatic.pendingYes")
-                  : t("automatic.pendingNone")}
+                  : confirmed
+                    ? t("automatic.pendingNone")
+                    : "—"}
               </dd>
             </div>
             <div className="min-w-0">
@@ -510,7 +525,7 @@ export function AutomaticSyncSection({
           </dl>
 
           <div className="mt-4 flex flex-wrap items-center gap-2">
-            {registration.enabled && onSyncNow && (
+            {registration.enabled && registration.phase === "active" && onSyncNow && (
               <Button
                 variant="primary"
                 size="sm"

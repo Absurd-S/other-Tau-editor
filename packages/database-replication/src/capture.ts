@@ -21,7 +21,7 @@ import type {
   SqlValue,
 } from "@tau/db-schema/replication";
 import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
-import { bindValue, localKey, type IdentityBinding } from "./physical";
+import { bindValue, localKey, needsRetiredAddress, type IdentityBinding } from "./physical";
 import { quoteIdentifier } from "./catalog";
 import { scopeCapturedRows } from "./local-rows";
 import { retainedRowKey } from "./retained-identity";
@@ -236,7 +236,7 @@ function captureRows(
     const input = inputs.get(local);
     const table = replicationTable(profile, tableName);
     if (!input && historical) {
-      if (table.identity === "allocated")
+      if (needsRetiredAddress(table))
         return add({
           ref: {
             table: tableName,

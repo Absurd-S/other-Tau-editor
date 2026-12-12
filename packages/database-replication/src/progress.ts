@@ -1,6 +1,10 @@
 export interface ReplicaSyncProgress {
   readonly stage:
     | "preparing"
+    | "backing-up"
+    | "preparing-content"
+    | "scanning"
+    | "building"
     | "uploading-checkpoint"
     | "uploading-changes"
     | "checking-remote"

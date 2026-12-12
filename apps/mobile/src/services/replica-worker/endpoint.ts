@@ -656,7 +656,8 @@ export async function createMobileReplicaWorker(
     source: scope.configuration.sourceId,
     epoch: scope.configuration.epoch,
     actor: scope.configuration.actor,
-  })
+  }),
+  onProgress?: ReplicaProgressListener
 ) {
   const client = await createWorkerClient(
     "open",
@@ -666,7 +667,8 @@ export async function createMobileReplicaWorker(
     transport,
     signal,
     checkpointProvider,
-    diagnostics
+    diagnostics,
+    onProgress
   );
   const { request, close, active, listeners } = client;
   try {

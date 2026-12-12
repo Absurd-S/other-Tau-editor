@@ -17,9 +17,16 @@ import { quoteIdentifier } from "./catalog";
 import { randomUUID } from "./crypto";
 import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
 import type { LocalRows } from "./local-rows";
-import { bindValue, localKey, persistBindings, type IdentityBinding } from "./physical";
+import {
+  bindValue,
+  localKey,
+  needsRetiredAddress,
+  persistBindings,
+  type IdentityBinding,
+} from "./physical";
 import { ReplicaIdentities } from "./reference-storage";
 import { encodeReplicaSqlFields, replicaSqlReader } from "./sql-fields";
+import type { ReplicaProgressListener } from "./progress";
 import { encodeStoredKey } from "./stored-values";
 
 const selection = "_tau_bootstrap_selection";
@@ -31,7 +38,8 @@ export function seedBootstrapSource(
   checkpoint: string,
   codecs: ReplicaCodecs,
   local: LocalRows,
-  append: (rows: readonly LogicalRow[]) => void
+  append: (rows: readonly LogicalRow[]) => void,
+  progress?: ReplicaProgressListener
 ): void {
   const db = driver.db;
   if (!db.inTransaction) throw new Error("首次复制基线需要外层事务");
@@ -89,6 +97,7 @@ export function seedBootstrapSource(
         .get(...key.map(bindValue)) as NativeScalar[] | undefined;
       return row && sql.decode(row);
     };
+    progress?.({ stage: "scanning" });
     let selectedRows = 0;
     for (const table of profile.tables) {
       const sql = reader(table);
@@ -98,6 +107,7 @@ export function seedBootstrapSource(
           address = key(table, values);
         choose.run(table.name, encodeStoredKey(address));
         selectedRows++;
+        if (selectedRows % 1024 === 0) progress?.({ stage: "scanning", completed: selectedRows });
         if (
           table.identity === "allocated" &&
           (!table.slotKey ||
@@ -120,7 +130,7 @@ export function seedBootstrapSource(
         present = includes(name, address);
       if (!present && required) throw new Error("数据行尚未加入复制基线");
       let ref: RowReference;
-      if (!present && table.identity === "allocated") {
+      if (!present && needsRetiredAddress(table)) {
         ref = {
           table: name,
           key: `retired:${canonicalJson(["seed", "seed", "seed", address])}`,
@@ -180,7 +190,7 @@ export function seedBootstrapSource(
         }
       }
       const result = { ref, local: address };
-      if (!present && table.identity === "allocated") persistBindings(db, [result], profile);
+      if (!present && needsRetiredAddress(table)) persistBindings(db, [result], profile);
       else identities.persist([result]);
       return result;
     };
@@ -227,6 +237,7 @@ export function seedBootstrapSource(
       },
     };
     let written = 0;
+    progress?.({ stage: "building", completed: 0, total: selectedRows });
     for (const table of profile.tables) {
       const sql = reader(table);
       let page: CapturedRow[] = [],
@@ -237,6 +248,7 @@ export function seedBootstrapSource(
         persistBindings(db, normalized.bindings, profile);
         append(normalized.rows);
         written += normalized.rows.length;
+        progress?.({ stage: "building", completed: written, total: selectedRows });
         page = [];
         bytes = 0;
       };

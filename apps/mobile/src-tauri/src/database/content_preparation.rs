@@ -17,6 +17,8 @@ pub struct ContentPreparationPage {
     pub content_ids: Vec<i64>,
     pub after: i64,
     pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,7 +147,21 @@ pub(super) fn read_page(
         .map_err(|e| e.to_string())?;
     let has_more = ids.len() > payload.limit;
     ids.truncate(payload.limit);
+    let total = if !payload.pending_only && payload.after == 0 {
+        Some(
+            conn.query_row(
+                "SELECT count(*) FROM contents c WHERE c.id>0
+             AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=c.id)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     Ok(ContentPreparationPage {
+        total,
         after: ids.last().copied().unwrap_or(payload.after),
         content_ids: ids,
         has_more,
@@ -287,7 +303,11 @@ mod tests {
         request.limit = 64;
         assert_eq!(read_page(&db, &request).unwrap().content_ids, [7, 27]);
         request.pending_only = false;
-        assert_eq!(read_page(&db, &request).unwrap().content_ids, [7, 27, 42]);
+        let all = read_page(&db, &request).unwrap();
+        assert_eq!(all.content_ids, [7, 27, 42]);
+        request.limit = 1;
+        let first = read_page(&db, &request).unwrap();
+        assert_eq!(first.total, Some(all.content_ids.len() as i64));
     }
 
     #[test]

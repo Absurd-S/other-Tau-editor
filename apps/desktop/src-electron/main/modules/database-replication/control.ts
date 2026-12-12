@@ -1,3 +1,4 @@
+import { throttleReplicaProgress } from "@tau/database-replication/progress";
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -127,6 +128,12 @@ export async function setDesktopReplicaControl(
     if (release)
       assertDatabaseSyncLockOwned(replicaDatabasePhysicalConnection(input.database).name);
   };
+  let preparing = false;
+  const progress = throttleReplicaProgress(value => {
+    check();
+    preparing = true;
+    input.host.reportPreparation(input.name, value);
+  });
   try {
     let saved = await registration({ ...input, check });
     if (saved?.intentId !== request.intentId) throw conflict();
@@ -157,6 +164,7 @@ export async function setDesktopReplicaControl(
     }
     if (request.enabled) {
       if (!saved && request.providerId) {
+        progress({ stage: "backing-up" });
         await backupBeforeEnrollment(replicaDatabasePhysicalConnection(input.database));
         check();
       }
@@ -171,13 +179,20 @@ export async function setDesktopReplicaControl(
         throw new Error("REPLICA_PROVIDER_CHANGED: 请使用原同步服务继续，原登记与队列保留");
       await confirmDesktopReplicaActor(input);
       saved = await registration({ ...input, check });
-      if (saved)
+      const initialized =
+        saved &&
         assertMainReplicaRegistration(replicaDatabasePhysicalConnection(input.database), saved);
-      saved ??= await requestDesktopReplicaRegistration({
-        ...input,
-        enrollment: { initialization: "create", providerId: request.providerId },
-        check,
-      });
+      if (!saved || (!initialized && saved.initialization === "create")) {
+        progress({ stage: "preparing" });
+        const requested = await requestDesktopReplicaRegistration({
+          ...input,
+          enrollment: { initialization: "create", providerId: request.providerId },
+          check,
+          onProgress: progress,
+        });
+        if (saved && requested.intentId !== saved.intentId) throw conflict();
+        saved = requested;
+      }
       saved = await input.registrations.update(saved, { enabled: true });
       check();
       if (!input.host.attached(input.name, input.database)) {
@@ -211,6 +226,7 @@ export async function setDesktopReplicaControl(
     }
   } finally {
     release?.();
+    if (preparing) input.host.reportPreparation(input.name, undefined);
   }
   return readDesktopReplicaControl(input);
 }

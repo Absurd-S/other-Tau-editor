@@ -1133,10 +1133,15 @@ class DatabaseModule implements Module {
           const key = this.formatDatabaseName(name);
           const connectionId = this.connectionIds.get(key) ?? randomUUID();
           this.connectionIds.set(key, connectionId);
-          const managed = await this.replicaHost.open(name, database, {
-            databaseName: name,
-            connectionId,
-          });
+          const managed = await this.replicaHost.open(
+            name,
+            database,
+            {
+              databaseName: name,
+              connectionId,
+            },
+            { allowLocalAfterRollback: true }
+          );
           const mergedChats = ChatSessionTable.mergeLegacyReadingScopes(managed);
           if (mergedChats > 0)
             log.info(`[database] 归并历史阅读对话至主对话: db=${name}, count=${mergedChats}`);

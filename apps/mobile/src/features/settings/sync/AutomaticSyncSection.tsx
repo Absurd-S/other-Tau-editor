@@ -101,7 +101,8 @@ export function AutomaticSyncSection(props: {
         ? "off"
         : !registration.enabled
           ? "paused"
-          : props.status?.runtime.phase === "error"
+          : props.status?.runtime.phase === "error" ||
+              (registration.phase === "requested" && failure !== undefined && !props.busy)
             ? "error"
             : registration.phase === "requested"
               ? "preparing"
@@ -241,11 +242,13 @@ export function AutomaticSyncSection(props: {
         <section className="setting-group space-y-3 px-[18px] py-4">
           <div className="flex items-center justify-between gap-2">
             <p role="status" className="text-ink-1 text-tau-body font-medium">
-              {syncTranslator.t(`automatic.${phase}`)}
+              {syncTranslator.t(`automatic.${props.busy ? "preparing" : phase}`)}
             </p>
           </div>
           <p className="text-ink-2 text-tau-sm">{syncTranslator.t("automatic.enableHint")}</p>
-          {props.busy && <ReplicaProgress progress={{ stage: "preparing" }} />}
+          {props.busy && (
+            <ReplicaProgress progress={props.status?.runtime.progress ?? { stage: "preparing" }} />
+          )}
           {failure !== undefined && (
             <p role="alert" className="text-danger text-tau-sm">
               {String(failure).includes("REPLICA_BACKUP_FAILED")
@@ -418,7 +421,16 @@ export function AutomaticSyncSection(props: {
         </div>
 
         <div className="space-y-2 pt-1 text-left">
-          {registration.enabled && props.onSyncNow && (
+          {registration.enabled && registration.phase === "requested" && phase === "error" && (
+            <ActionButton
+              emphasis
+              busy={props.busy}
+              disabled={props.busy || props.loading || !props.ready}
+              label={syncTranslator.t("action.retry")}
+              onClick={() => props.onSet(true)}
+            />
+          )}
+          {registration.enabled && registration.phase === "active" && props.onSyncNow && (
             <ActionButton
               emphasis
               busy={Boolean(props.syncingNow)}

@@ -737,6 +737,58 @@ it("首次启用接管原连接及既有语句和事务，普通增量接收不�
   }
 });
 
+it.each(["首次启用", "冷启动"])(
+  "%s创建基线整笔回滚后原连接仍能编辑，重试纳入故障期间的本机写入",
+  async mode => {
+    const db = database();
+    const progress: { completed?: number; total?: number }[] = [];
+    const host = new DesktopReplicaHost(
+      () => undefined,
+      (_name, value) => {
+        if (value?.stage === "building") progress.push(value);
+      }
+    );
+    hosts.push(host);
+    const connection = { databaseName: "data.db", connectionId: "retry" };
+    const ordinary = await host.open("data.db", db, connection);
+    const insert = ordinary.prepare("INSERT INTO home_panel_layout VALUES(?,0,0,1)");
+    insert.run("before");
+    host.register("data.db", {
+      configuration: { source: "test", epoch: "epoch", actor: "actor" },
+      schemaRevision: 1,
+      join: false,
+      policies,
+      storeOptions: { initialization: "create" },
+      provider: async () => {
+        throw new Error("unexpected network");
+      },
+    });
+    db.exec(
+      "CREATE TEMP TRIGGER fail_seed BEFORE INSERT ON main.replica_state BEGIN SELECT RAISE(ABORT,'seed failed'); END"
+    );
+    if (mode === "冷启动")
+      expect(await host.open("data.db", db, connection, { allowLocalAfterRollback: true })).toBe(
+        ordinary
+      );
+    else await expect(host.open("data.db", ordinary, connection)).rejects.toThrow("seed failed");
+    expect(host.status("data.db").phase).toBe("error");
+    insert.run("after");
+    db.exec("DROP TRIGGER fail_seed");
+    expect(await host.open("data.db", ordinary, connection)).toBe(ordinary);
+    const prepared = Number(db.prepare("SELECT count(*) FROM home_panel_layout").pluck().get());
+    expect(progress.at(-1)).toMatchObject({ completed: prepared, total: prepared });
+    expect(host.status("data.db").progress).toBeUndefined();
+    expect(
+      db
+        .prepare("SELECT count(*) FROM replica_identity WHERE table_name='home_panel_layout'")
+        .pluck()
+        .get()
+    ).toBe(BigInt(prepared));
+    insert.run("captured");
+    expect(db.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(1n);
+  }
+);
+
 it("首次启用确认失败保持原连接可读，禁止漏捕获写入，沿原基线重试后恢复旧语句", async () => {
   const db = database(),
     host = new DesktopReplicaHost(() => undefined);

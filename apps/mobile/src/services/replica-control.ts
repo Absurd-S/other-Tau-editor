@@ -103,7 +103,10 @@ export async function readMobileReplicaControl(
 
 export async function setMobileReplicaControl(
   input: ControlInput &
-    Pick<Parameters<typeof requestMobileReplicaRegistration>[0], "transport" | "policies"> & {
+    Pick<
+      Parameters<typeof requestMobileReplicaRegistration>[0],
+      "transport" | "policies" | "onProgress"
+    > & {
       readonly request: MainReplicaControlRequest;
     }
 ): Promise<MainReplicaControlStatus> {

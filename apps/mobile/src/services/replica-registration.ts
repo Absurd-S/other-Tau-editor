@@ -214,6 +214,7 @@ export async function describeMobileReplicaLibrary(input: ObservationInput) {
 export async function requestMobileReplicaRegistration(
   input: ObservationInput & {
     readonly enrollment: MainReplicaEnrollment;
+    readonly onProgress?: ReplicaProgressListener;
     readonly registrations?: ReplicaRegistrations;
     readonly policies?: (
       catalog: readonly TableDefinition[]
@@ -224,10 +225,12 @@ export async function requestMobileReplicaRegistration(
     input.check();
     assertContentWriteContext(input.context);
   };
+  if (input.enrollment.initialization === "create") input.onProgress?.({ stage: "backing-up" });
   const observed = await observeMobileReplicaRegistration({
     ...input,
     backupBeforeCreate: input.enrollment.initialization === "create",
   });
+  input.onProgress?.({ stage: "preparing" });
   const policies = (input.policies ?? requireMainReplicationPolicies)(observed.catalog);
   const requestPdf = async <T>(
     command:
@@ -621,7 +624,9 @@ export async function requestMobileReplicaRegistration(
   ) {
     const tauri = await import("./tauri");
     const { prepareLocalContent } = await import("./content-preparation");
-    let after = 0;
+    let after = 0,
+      completed = 0,
+      total: number | undefined;
     while (true) {
       check();
       const page = await tauri.readContentPreparationPage(
@@ -634,6 +639,10 @@ export async function requestMobileReplicaRegistration(
         input.transport
       );
       check();
+      if (!after) {
+        total = page.total;
+        input.onProgress?.({ stage: "preparing-content", completed, total });
+      }
       for (const id of page.contentIds) {
         const result = await prepareLocalContent(id, input.context, check, undefined, true);
         check();
@@ -644,10 +653,17 @@ export async function requestMobileReplicaRegistration(
         )
           throw new Error(`REPLICA_BASELINE_NOT_READY: 正文 ${id} 尚未完成准备，原材料保留`);
       }
+      completed += page.contentIds.length;
+      input.onProgress?.({
+        stage: "preparing-content",
+        completed,
+        total: !page.hasMore ? completed : total && completed < total ? total : undefined,
+      });
       if (!page.hasMore) break;
       after = page.after;
     }
   }
+  input.onProgress?.({ stage: "registering" });
   const registration = await requestMainReplicaRegistrationObservation(
     await observeMobileReplicaRegistration(input),
     input.registrations ?? mobileReplicaRegistrations,

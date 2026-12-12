@@ -1526,6 +1526,48 @@ it("同一业务行的本机字段不进入基线或增量，接收修改保留�
   ).not.toContain("来源设备私有值");
 });
 
+it("首次归档前已删除的实体与同业务键新建的实体保持不同地址，加入端也不串联", async () => {
+  // 插件删除快照引用旧编号，同一集播客随后以相同业务键重新创建。
+  const make = (checkpoint?: ReplicaCheckpoint) =>
+    peer(checkpoint, ":memory:", undefined, {
+      initialize(db) {
+        db.exec(`CREATE TABLE episodes(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, key TEXT NOT NULL, UNIQUE(kind,key));
+        CREATE TABLE removals(id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL);`);
+        if (!checkpoint)
+          db.exec(`INSERT INTO episodes VALUES(260,'episode','same');
+        INSERT INTO removals VALUES(1,259)`);
+      },
+      policies: {
+        ...policies,
+        episodes: { identity: "keyed", identityKey: ["kind", "key"] },
+        removals: {
+          references: [
+            {
+              columns: ["episode_id"],
+              targetTable: "episodes",
+              targetColumns: ["id"],
+              required: false,
+            },
+          ],
+        },
+      },
+    });
+  const left = await make();
+  owned.push(left);
+  const right = await make(left.checkpoint());
+  owned.push(right);
+  left.write(db => db.exec("INSERT INTO removals VALUES(2,299)"));
+  await exchange(left, right);
+  for (const store of [left, right]) {
+    const db = store.driver.db;
+    expect(db.prepare("SELECT count(DISTINCT episode_id) FROM removals").pluck().get()).toBe(2n);
+    expect(db.prepare("SELECT key FROM episodes").pluck().all()).toEqual(["same"]);
+    expect(
+      db.prepare("SELECT * FROM removals r JOIN episodes e ON e.id=r.episode_id").all()
+    ).toEqual([]);
+  }
+});
+
 it("历史引用的目标缺失时保持未解析地址，不串到另一设备同号对象，也不被之后自动编号复用", async () => {
   const make = async (checkpoint?: ReplicaCheckpoint) => {
     const store = await peer(checkpoint, ":memory:", undefined, {

@@ -404,18 +404,20 @@ export async function readContentPreparationPage(
   transport: ReplicaInvoke = trackedInvoke
 ) {
   assertContentWriteContext(context);
-  const page = await transport<{ contentIds: number[]; after: number; hasMore: boolean }>(
-    "read_content_preparation_page",
-    {
-      payload: {
-        expectedDatabaseName: context.database,
-        expectedGeneration: context.generation,
-        after: options.after ?? 0,
-        limit: options.limit ?? 8,
-        pendingOnly: options.pendingOnly ?? true,
-      },
-    }
-  );
+  const page = await transport<{
+    contentIds: number[];
+    after: number;
+    hasMore: boolean;
+    total?: number;
+  }>("read_content_preparation_page", {
+    payload: {
+      expectedDatabaseName: context.database,
+      expectedGeneration: context.generation,
+      after: options.after ?? 0,
+      limit: options.limit ?? 8,
+      pendingOnly: options.pendingOnly ?? true,
+    },
+  });
   assertContentWriteContext(context);
   return page;
 }

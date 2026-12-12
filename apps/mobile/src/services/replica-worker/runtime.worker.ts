@@ -129,6 +129,9 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       maxBytes: options.maxBytes,
       codecs: mobileReplicaCodecs,
       storeOptions: {
+        onBootstrapProgress: throttleReplicaProgress(progress =>
+          post({ type: "progress", progress })
+        ),
         diagnostics,
         eventWindow: options.eventWindow,
         schemaHistory,
@@ -175,7 +178,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
             changes: {
               create: changes.create,
               commit: async input => {
-                if (input.join) post({ type: "progress", progress: { stage: "installing" } });
+                post({ type: "progress", progress: { stage: "installing" } });
                 if (input.join && (capturedOptions.storeOptions.protocolEpoch ?? 1) >= 1)
                   await verifyJoin();
                 return commitMobileBootstrapChanges(scope, input, transport);
