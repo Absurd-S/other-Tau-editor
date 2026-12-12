@@ -173,9 +173,9 @@ export function CreateLibraryForm({
           {generalFailure.from === "create" ? t("create.failed") : t("open.wrong")}
           <RawError>{generalFailure.message}</RawError>
         </Banner>
-      ) : (
-        <p className="text-tau-meta text-ink-3 mt-3">{footnote ?? t("location.hint")}</p>
-      )}
+      ) : footnote ? (
+        <p className="text-tau-meta text-ink-3 mt-3">{footnote}</p>
+      ) : null}
       <div className="mt-5 flex flex-wrap items-center gap-2">
         {!inDialog && openButton}
         {onPair && (

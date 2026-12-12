@@ -1,3 +1,4 @@
+import { confirmModelDownload } from "../services/model-download-location";
 import { libraryRequestHandler } from "../services/library-storage/request";
 import { modelStorage } from "../services/model-storage";
 import { ipcMain } from "electron";
@@ -313,6 +314,7 @@ class EmbeddingModelManagerModule implements Module {
         source: EmbeddingDownloadSource
       ): Promise<EmbeddingDownloadResult> => {
         try {
+          await confirmModelDownload(event.sender, "embedding");
           return await this.service.downloadModel(modelName, source, progress => {
             event.sender.send("embedding-model-download-progress", progress);
           });

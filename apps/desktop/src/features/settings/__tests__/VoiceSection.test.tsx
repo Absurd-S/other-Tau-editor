@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import useSettingStore from "@/stores/useSettingStore";
 import { VoiceSection } from "../sections/VoiceSection";
-import { useSettingsStore } from "@/app/settingsStore";
+import { asrAssetFocus, settingsRowId, useSettingsStore } from "@/app/settingsStore";
 
 vi.mock("@/commands", () => ({
   getModels: vi.fn(async () => ({
@@ -78,10 +78,17 @@ afterEach(() => {
 
 it("语音转录：「使用」切换当前模型", async () => {
   await render();
-  expect(container.querySelector('[aria-label="打开模型目录"]')).not.toBeNull();
+  const canDelete = (name: string) => {
+    const row = document.getElementById(settingsRowId(asrAssetFocus(name)));
+    if (!row) throw new Error("缺少模型操作行");
+    return !row.querySelector("button:disabled");
+  };
+  expect(canDelete("large-v3")).toBe(false);
 
   await act(async () => button("使用").click());
   expect(useSettingStore.getState().setting.transcription.currentModel).toBe("medium");
+  expect(canDelete("large-v3")).toBe(true);
+  expect(canDelete("medium")).toBe(false);
 });
 
 it("语音合成：只展示服务选择，凭据与账号管理归插件页", async () => {

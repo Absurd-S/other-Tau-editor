@@ -1,3 +1,4 @@
+import { confirmModelDownload } from "../services/model-download-location";
 import { libraryRequestHandler } from "../services/library-storage/request";
 /**
  * 模型下载服务模块
@@ -630,6 +631,7 @@ class ModelDownloaderModule implements Module {
       "model-downloader-download",
       async (event, modelName: string, source: DownloadSource) => {
         try {
+          await confirmModelDownload(event.sender, "transcription");
           console.log(`[ModelDownloader] Starting download: ${modelName} from ${source}`);
           const result = await this.service.downloadModel(modelName, source, progress => {
             // 进度只推给渲染进程：逐次写日志会在一次下载里刷出几百行
@@ -707,6 +709,7 @@ class ModelDownloaderModule implements Module {
 
     registerLibraryHandler("program-downloader-download", async (event, programName: string) => {
       try {
+        await confirmModelDownload(event.sender, "transcription");
         console.log(`[ModelDownloader] Starting program download: ${programName}`);
         const result = await this.service.downloadProgram(programName, progress => {
           // 发送进度到渲染进程

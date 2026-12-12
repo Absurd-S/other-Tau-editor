@@ -1,6 +1,5 @@
 import { MAIN_CONTENT_SOURCE_TABLES, onReplicaTablesChanged } from "./replica-derived-events";
 import { BrowserWindow, ipcMain } from "electron";
-import { libraryRegistry } from "../services/library-storage/host";
 import log from "electron-log";
 import type Database from "better-sqlite3";
 import { Module } from "../types/module";
@@ -224,7 +223,6 @@ class EmbeddingIndexOrchestrator implements Module {
       resolvedConfig.provider !== "local" ||
       !localInference.isEmbeddingModelReady({
         modelName: resolvedConfig.model,
-        modelDir: libraryRegistry.modelDirectory(dbName, "embedding"),
       })
     ) {
       return;
@@ -298,7 +296,6 @@ class EmbeddingIndexOrchestrator implements Module {
         ? resolvedConfig.provider === "local"
           ? localInference.isEmbeddingModelReady({
               modelName: resolvedConfig.model,
-              modelDir: libraryRegistry.modelDirectory(mainDbName, "embedding"),
             })
           : pluginEmbeddingsRelay.isReady(resolvedConfig.pluginId ?? "")
         : false,
@@ -327,7 +324,6 @@ class EmbeddingIndexOrchestrator implements Module {
       resolvedConfig.provider === "local" &&
       !localInference.isEmbeddingModelReady({
         modelName: resolvedConfig.model,
-        modelDir: libraryRegistry.modelDirectory(mainDbName, "embedding"),
       })
     ) {
       return { started: false, error: "本地向量模型尚未下载" };
@@ -526,7 +522,6 @@ class EmbeddingIndexOrchestrator implements Module {
       resolvedConfig.provider === "local" &&
       !localInference.isEmbeddingModelReady({
         modelName: resolvedConfig.model,
-        modelDir: libraryRegistry.modelDirectory(mainDbName, "embedding"),
       })
     ) {
       log.warn(

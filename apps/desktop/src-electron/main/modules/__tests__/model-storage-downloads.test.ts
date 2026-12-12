@@ -80,6 +80,7 @@ beforeEach(async () => {
   );
   await fs.writeFile(path.join(transport.directory, "下载测试.db"), "isolated fixture");
   await libraryRegistry.registerLegacy(["下载测试.db"]);
+  await libraryRegistry.initializeModels("下载测试.db");
   selected = path.join(transport.directory, "选择的下载目录");
   await fs.mkdir(selected);
   failFile = false;
@@ -175,16 +176,20 @@ it("已有旧 Whisper 安装离线即用，选择模型新位置后复制运行�
   const old = path.join(transport.directory, "bin", "faster-whisper.exe");
   await fs.mkdir(path.dirname(old));
   await fs.writeFile(old, "offline original");
+  await storage.importPending();
   failFile = true;
   expect((await call("program-downloader-download", "faster-whisper-cpu")).success).toBe(true);
-  expect(await call<string>("program-downloader-get-executable-path", "faster-whisper-cpu")).toBe(
-    old
-  );
+  expect(
+    await fs.readFile(
+      await call<string>("program-downloader-get-executable-path", "faster-whisper-cpu"),
+      "utf8"
+    )
+  ).toBe("offline original");
   await select("transcription");
   const copied = await call<string>("program-downloader-get-executable-path", "faster-whisper-cpu");
   expect(copied.startsWith(selected + path.sep)).toBe(true);
   expect(await fs.readFile(copied, "utf8")).toBe("offline original");
-  expect((await call("program-downloader-delete", "faster-whisper-cpu")).success).toBe(false);
+  expect((await call("program-downloader-delete", "faster-whisper-cpu")).success).toBe(true);
   expect(await fs.readFile(old, "utf8")).toBe("offline original");
 });
 
@@ -199,8 +204,14 @@ it.skipIf(process.platform !== "win32")(
     );
     await fs.mkdir(path.dirname(old), { recursive: true });
     await fs.writeFile(old, "qwen offline executable");
+    await storage.importPending();
     expect(await run(() => qwenRuntimeReady("cpu"))).toBe(true);
-    expect(run(() => qwenExecutable("cpu"))).toBe(old);
+    expect(
+      await fs.readFile(
+        run(() => qwenExecutable("cpu")),
+        "utf8"
+      )
+    ).toBe("qwen offline executable");
     await select("transcription");
     const copied = run(() => qwenExecutable("cpu"));
     expect(copied.startsWith(selected + path.sep)).toBe(true);
@@ -318,7 +329,7 @@ it.each([
   ["transcription", "faster-whisper-base", "model.bin", "model-downloader-delete"],
   ["embedding", "bge-m3", "bge-m3-Q8_0.gguf", "embedding-model-delete"],
 ] as const)(
-  "%s 删除权重保留空闲库及移出清单库仍引用的默认和自选目录",
+  "%s 删除应用于本机各库，原库未归并的文件仍保留",
   async (kind, name, filename, channel) => {
     await fs.writeFile(path.join(transport.directory, "共享库.db"), "isolated library fixture");
     await libraryRegistry.registerLegacy(["共享库.db"]);
@@ -327,21 +338,14 @@ it.each([
     const weights = path.join(original, name, filename);
     await fs.mkdir(path.dirname(weights), { recursive: true });
     await fs.writeFile(weights, body);
-    expect((await call(channel, name)).success).toBe(false);
-    expect(await fs.readFile(weights)).toEqual(body);
-
-    await libraryRegistry.setModelDirectory(other.name, other.locationId, kind, null, selected);
-    const own = libraryRegistry.location("下载测试.db");
-    await libraryRegistry.setModelDirectory(own.name, own.locationId, kind, null, selected);
-    const shared = path.join(selected, name, filename);
-    await fs.mkdir(path.dirname(shared), { recursive: true });
-    await fs.writeFile(shared, body);
-    await libraryRegistry.detach(other.name, other.locationId);
-    expect((await call(channel, name)).success).toBe(false);
-    expect(await fs.readFile(shared)).toEqual(body);
-    await libraryRegistry.setModelDirectory(own.name, own.locationId, kind, selected, null);
+    const previous = path.join(libraryRegistry.defaultModelDirectory(other, kind), name, filename);
+    await fs.mkdir(path.dirname(previous), { recursive: true });
+    await fs.writeFile(previous, "旧库原件");
+    expect(libraryExecution.run(other.name, other.locationId, () => storage.directory(kind))).toBe(
+      original
+    );
     expect((await call(channel, name)).success).toBe(true);
     expect(await fs.stat(weights).catch(() => null)).toBeNull();
-    expect(await fs.readFile(shared)).toEqual(body);
+    expect(await fs.readFile(previous, "utf8")).toBe("旧库原件");
   }
 );

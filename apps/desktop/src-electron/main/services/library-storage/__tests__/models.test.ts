@@ -6,7 +6,8 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LibraryRegistry } from "../registry";
 import { LibraryExecutionContext } from "../context";
-import { LibraryModelStorage } from "../../library-model-storage";
+import { RuntimeAssets } from "../../runtime-assets";
+import { SharedModelStorage } from "../../shared-model-storage";
 import { ModelStorage } from "../../model-storage";
 import type { LibraryLocation } from "@/commands/contracts/library-storage";
 
@@ -14,7 +15,7 @@ vi.mock("electron", () => ({ app: { getPath: () => "unused" } }));
 let root: string;
 let registry: LibraryRegistry;
 let execution: LibraryExecutionContext;
-let models: LibraryModelStorage;
+let models: SharedModelStorage;
 let a: LibraryLocation;
 let b: LibraryLocation;
 
@@ -26,18 +27,18 @@ function gate() {
   return { promise, resolve };
 }
 beforeEach(async () => {
-  root = await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-models-"));
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-models-")));
   registry = new LibraryRegistry({
     profileDirectory: () => path.join(root, "profile"),
     appDirectory: () => path.join(root, "legacy"),
   });
   execution = new LibraryExecutionContext(registry);
-  models = new LibraryModelStorage({
+  models = new SharedModelStorage({
     registry,
-    execution,
-    create: (location, persistence) =>
+    catalog: () => [{ name: "weights", files: ["model.bin"] }],
+    create: persistence =>
       new ModelStorage(
-        () => path.join(root, "profile", location.id),
+        () => path.join(root, "profile"),
         () => [{ name: "weights", files: ["model.bin"] }],
         persistence
       ),
@@ -54,9 +55,10 @@ beforeEach(async () => {
   };
   a = await create("A");
   b = await create("B");
+  await registry.initializeModels(a.name);
 });
 afterEach(async () => {
-  expect(path.dirname(path.resolve(root))).toBe(path.resolve(os.tmpdir()));
+  expect(path.dirname(path.resolve(root))).toBe(await fs.realpath(os.tmpdir()));
   expect(path.basename(root)).toMatch(/^tau-library-models-/);
   await fs.rm(root, { recursive: true, force: true });
 });
@@ -95,10 +97,10 @@ describe("模型文件的库目录与物理路径租约", () => {
     expect(await fs.stat(path.join(root, "runtime-packages")).catch(() => null)).toBeNull();
   });
 
-  it("跨库模型目录允许精确共用，拒绝嵌套且不会在拒绝的目录写安装文件", async () => {
+  it("两类模型目录允许精确共用，拒绝嵌套且不会在拒绝的目录写安装文件", async () => {
     const external = path.join(root, "external");
     await fs.mkdir(path.join(external, "nested"), { recursive: true });
-    await registry.setModelDirectory(b.name, b.locationId, "transcription", null, external);
+    await registry.changeModelDirectory("embedding", models.directory("embedding"), external);
     await expect(
       runA(() =>
         models.change({
@@ -109,9 +111,13 @@ describe("模型文件的库目录与物理路径租约", () => {
           mode: "use",
         })
       )
-    ).rejects.toMatchObject({ code: "conflict" });
+    ).rejects.toMatchObject({ code: "invalid-path" });
     expect(await fs.readdir(path.join(external, "nested"))).toEqual([]);
-    await registry.setModelDirectory(a.name, a.locationId, "transcription", null, external);
+    await registry.changeModelDirectory(
+      "transcription",
+      models.directory("transcription"),
+      external
+    );
     expect(runA(() => models.directory("transcription"))).toBe(external);
   });
 
@@ -156,7 +162,7 @@ describe("模型文件的库目录与物理路径租约", () => {
     expect(await fs.readFile(path.join(target, "weights/model.bin"), "utf8")).toBe("model weights");
   });
 
-  it("默认路径分别随库，A的下载等待期间切B不会改变A的实际写入位置", async () => {
+  it("下载期间切库，另一库仍从同一目录读取模型", async () => {
     const entered = gate(),
       release = gate();
     const task = runA(() =>
@@ -170,18 +176,18 @@ describe("模型文件的库目录与物理路径租约", () => {
       })
     );
     await entered.promise;
-    expect(runB(() => models.directory("transcription"))).toBe(path.join(b.root, "models"));
+    const shared = runB(() => models.directory("transcription"));
+    expect(shared).toBe(path.join(root, "models", "transcription"));
     release.resolve();
-    expect(await task).toBe(path.join(a.root, "models"));
-    expect(await fs.readFile(path.join(a.root, "models", "model.bin"), "utf8")).toBe("A模型");
+    expect(await task).toBe(shared);
+    expect(await fs.readFile(path.join(shared, "model.bin"), "utf8")).toBe("A模型");
     expect(await fs.stat(path.join(b.root, "models")).catch(() => null)).toBeNull();
   });
   it("两库自选同一个外部目录时，一库使用模型会阻止另一库移动或删除", async () => {
     const shared = path.join(root, "shared"),
       target = path.join(root, "target");
     await Promise.all([fs.mkdir(shared), fs.mkdir(target)]);
-    await registry.setModelDirectory(a.name, a.locationId, "transcription", null, shared);
-    await registry.setModelDirectory(b.name, b.locationId, "transcription", null, shared);
+    await registry.changeModelDirectory("transcription", models.directory("transcription"), shared);
     const entered = gate(),
       release = gate();
     const task = runA(() =>
@@ -216,35 +222,72 @@ describe("模型文件的库目录与物理路径租约", () => {
         mode: "use",
       })
     );
-    expect(runA(() => models.directory("transcription"))).toBe(shared);
+    expect(runA(() => models.directory("transcription"))).toBe(target);
     expect(runB(() => models.directory("transcription"))).toBe(target);
   });
-  it("迁走一库自选的共享模型不会清理另一库仍引用的源文件", async () => {
-    const shared = path.join(root, "shared"),
-      target = path.join(root, "target");
-    await fs.mkdir(path.join(shared, "weights"), { recursive: true });
-    await fs.mkdir(target);
-    await fs.writeFile(path.join(shared, "weights", "model.bin"), "共享模型字节");
-    await registry.setModelDirectory(a.name, a.locationId, "transcription", null, shared);
-    await registry.setModelDirectory(b.name, b.locationId, "transcription", null, shared);
-    const moved = await runA(() =>
-      models.change({
-        id: "move-one",
-        kind: "transcription",
-        directory: shared,
-        target,
-        mode: "move",
-      })
-    );
-    expect(await fs.readFile(path.join(shared, "weights", "model.bin"), "utf8")).toBe(
-      "共享模型字节"
-    );
-    expect(await fs.readFile(path.join(target, "weights", "model.bin"), "utf8")).toBe(
-      "共享模型字节"
-    );
-    expect(moved.retainedDirectories).toContain(path.join(shared, "weights"));
-    expect(runB(() => models.directory("transcription"))).toBe(shared);
+  it("升级合并相同模型，只清理已核验的权重，迁库与重开都保留公共位置", async () => {
+    for (const item of [a, b]) {
+      const source = path.join(item.root, "models");
+      await fs.mkdir(path.join(source, "weights"), { recursive: true });
+      await fs.writeFile(path.join(source, "weights/model.bin"), "same weights");
+      await fs.writeFile(path.join(source, "unknown.txt"), "keep");
+    }
+    await models.importPending();
+    const shared = models.directory("transcription");
+    expect(await fs.readFile(path.join(shared, "weights/model.bin"), "utf8")).toBe("same weights");
+    for (const item of [a, b]) {
+      expect(await fs.readdir(path.join(item.root, "models"))).toEqual(["unknown.txt"]);
+    }
+    const target = path.join(root, "new-parent", "A");
+    await fs.cp(a.root, target, { recursive: true });
+    await registry.commitMove(a.name, a.locationId, target, "move");
+    const reopened = new LibraryRegistry({
+      profileDirectory: () => path.join(root, "profile"),
+      appDirectory: () => path.join(root, "legacy"),
+    });
+    expect((await reopened.initializeModels(b.name)).transcription).toBe(shared);
   });
+
+  it("归并已安装程序后各库使用公共运行包，原目录只清理已核验的安装", async () => {
+    const staged = path.join(root, "download");
+    await fs.mkdir(staged);
+    await fs.writeFile(path.join(staged, "faster-whisper.exe"), "program");
+    const source = registry.defaultModelDirectory(a, "transcription");
+    const old = await new RuntimeAssets(registry).installPrepared(
+      a,
+      source,
+      "faster-whisper-cpu",
+      staged
+    );
+    await models.initialize(a.name);
+    await models.snapshot("transcription");
+    const program = runB(() => models.runtimeFile("faster-whisper-cpu", "faster-whisper.exe"));
+    expect(program).toBe(
+      path.join(root, "models/runtime-packages/faster-whisper-cpu/faster-whisper.exe")
+    );
+    expect(await fs.readFile(program, "utf8")).toBe("program");
+    await expect(fs.stat(old)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("同名内容不同的模型保留原件，明确选用公共版本后才结束归并", async () => {
+    for (const item of [a, b]) {
+      await fs.mkdir(path.join(item.root, "models/weights"), { recursive: true });
+      await fs.writeFile(path.join(item.root, "models/weights/model.bin"), item.name);
+    }
+    await models.importPending();
+    const source = path.join(b.root, "models");
+    expect((await models.snapshot("transcription")).importIssue).toMatchObject({
+      source,
+      conflict: true,
+    });
+    await models.importPending({ kind: "transcription", source });
+    expect((await models.snapshot("transcription")).importIssue).toBeUndefined();
+    expect(await fs.readFile(path.join(source, "weights/model.bin"), "utf8")).toBe(b.name);
+    expect(
+      await fs.readFile(path.join(models.directory("transcription"), "weights/model.bin"), "utf8")
+    ).toBe(a.name);
+  });
+
   it.each([false, true])(
     "另一类模型仍引用共享目录时也保留原文件，库移出清单=%s",
     async detached => {
@@ -253,8 +296,12 @@ describe("模型文件的库目录与物理路径租约", () => {
       await fs.mkdir(path.join(shared, "weights"), { recursive: true });
       await fs.mkdir(target);
       await fs.writeFile(path.join(shared, "weights", "model.bin"), "同一路径被两种模型引用");
-      await registry.setModelDirectory(a.name, a.locationId, "transcription", null, shared);
-      await registry.setModelDirectory(b.name, b.locationId, "embedding", null, shared);
+      await registry.changeModelDirectory(
+        "transcription",
+        models.directory("transcription"),
+        shared
+      );
+      await registry.changeModelDirectory("embedding", models.directory("embedding"), shared);
       if (detached) await registry.detach(b.name, b.locationId);
       await runA(() =>
         models.change({
@@ -273,42 +320,21 @@ describe("模型文件的库目录与物理路径租约", () => {
       );
     }
   );
-  it("恢复随库默认不删除自选文件，迁库后默认地址自动跟随新根", async () => {
-    const external = path.join(root, "external");
-    await fs.mkdir(external);
-    await fs.writeFile(path.join(external, "user-model.bin"), "保留自选模型");
-    await registry.setModelDirectory(a.name, a.locationId, "embedding", null, external);
-    await runA(() => models.reset("embedding", "use", "reset"));
-    expect(registry.location(a.name).modelDirectories.embedding).toBeUndefined();
-    expect(await fs.readFile(path.join(external, "user-model.bin"), "utf8")).toBe("保留自选模型");
-    const target = path.join(root, "moved-library");
-    await fs.cp(a.root, target, { recursive: true });
-    const moved = await registry.commitMove(a.name, a.locationId, target, "root-move");
-    expect(execution.run(a.name, moved.locationId, () => models.directory("embedding"))).toBe(
-      path.join(target, "embedding-models")
-    );
-  });
-  it("旧共享布局恢复默认时仍使用旧默认模型目录，不指向尚未提取的空目录", async () => {
-    const legacy = path.join(root, "legacy"),
-      external = path.join(root, "legacy-custom");
-    await fs.mkdir(legacy);
-    await fs.mkdir(external);
-    await fs.writeFile(path.join(legacy, "旧库.db"), "fixture-main");
-    await registry.registerLegacy(["旧库.db"]);
-    const location = registry.location("旧库.db");
-    await registry.setModelDirectory(
-      location.name,
-      location.locationId,
-      "transcription",
-      null,
-      external
-    );
-    const result = await execution.run(location.name, location.locationId, () =>
-      models.reset("transcription", "use", "legacy-reset")
-    );
-    const expected = path.join(root, "profile", "models");
-    expect(result.directory).toBe(expected);
-    expect(registry.modelDirectory(location.name, "transcription")).toBe(expected);
-    expect(await fs.stat(path.join(legacy, "models")).catch(() => null)).toBeNull();
+  it("公共模型盘离线时不在原挂载点新建目录，也不回退到另一库", async () => {
+    const target = path.join(root, "disk", "external");
+    await fs.mkdir(target, { recursive: true });
+    await models.change({
+      id: "change",
+      kind: "embedding",
+      directory: models.directory("embedding"),
+      target,
+      mode: "use",
+    });
+    await fs.rename(path.dirname(target), path.join(root, "offline"));
+    await expect(
+      runB(() => models.use("embedding", async dir => fs.mkdir(dir, { recursive: true })))
+    ).rejects.toMatchObject({ code: "unavailable" });
+    expect((await models.snapshot("embedding")).available).toBe(false);
+    expect(await fs.stat(target).catch(() => null)).toBeNull();
   });
 });

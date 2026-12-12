@@ -293,36 +293,6 @@ export class LibraryMigration {
         console.info("[LibraryStorage] 开始提取本库状态", { operationId: job.id });
         this.activity("state");
         await adaptLegacyLibraryCandidate(job.source, job.staging, this.deps.legacyInventory);
-        console.info("[LibraryStorage] 开始复制模型与运行包", { operationId: job.id });
-        job.models = await this.copyLegacyDefaultModels(job.source, job.staging, verified);
-        const runtimes = new RuntimeAssets(this.deps.registry);
-        let loggedRuntimePercent = -10;
-        this.activity("runtimes");
-        const prepared = await runtimes.prepare(
-          job.source,
-          this.deps.registry.modelDirectoryForLocation(job.source, "transcription"),
-          path.join(job.staging, "models"),
-          "use",
-          (phase, copiedBytes, totalBytes) => {
-            if (phase === "copying") this.activity("runtimes", copiedBytes, totalBytes);
-            const percent = totalBytes ? Math.floor((copiedBytes * 100) / totalBytes) : 100;
-            if (
-              phase === "verifying" ||
-              percent >= loggedRuntimePercent + 10 ||
-              (percent === 100 && loggedRuntimePercent !== 100)
-            ) {
-              loggedRuntimePercent = percent;
-              console.info("[LibraryStorage] 运行包复制进度", {
-                operationId: request.id,
-                phase,
-                copiedBytes,
-                totalBytes,
-                percent,
-              });
-            }
-          }
-        );
-        job.runtimes = prepared.sources;
       }
       console.info("[LibraryStorage] 开始适配本机路径", { operationId: job.id });
       this.activity("paths");
@@ -504,57 +474,6 @@ export class LibraryMigration {
         JSON.stringify(expected.files.map(file => [file.relative, file.identity]))
     )
       throw new LibraryStorageError("source-changed", "资源归属清单在迁移期间改变，请重试");
-  }
-
-  private async copyLegacyDefaultModels(
-    location: LibraryLocation,
-    candidate: string,
-    verified: VerifiedFiles
-  ): Promise<NonNullable<LibraryMigrationJob["models"]>> {
-    const planned: Array<{
-      source: string;
-      relative: NonNullable<LibraryMigrationJob["models"]>[number]["relative"];
-      original?: LibraryTree;
-    }> = [];
-    this.activity("models");
-    for (const kind of ["transcription", "embedding"] as const) {
-      if (location.modelDirectories[kind]) continue;
-      const source = this.deps.registry.modelDirectory(location.name, kind, location.locationId);
-      const relative = kind === "embedding" ? "embedding-models" : "models";
-      const exists = await fs.lstat(source).catch(error => {
-        if (isMissingFile(error)) return null;
-        throw error;
-      });
-      planned.push({
-        source,
-        relative,
-        original: exists ? await collectLibraryTree(source) : undefined,
-      });
-    }
-    const total = planned.reduce((sum, model) => sum + treeBytes(model.original), 0);
-    let copiedBefore = 0;
-    const models: NonNullable<LibraryMigrationJob["models"]> = [];
-    for (const { source, relative, original } of planned) {
-      if (!original) {
-        models.push({ source, relative });
-        continue;
-      }
-      const target = path.join(candidate, relative);
-      await fs.mkdir(target, { mode: 0o700 });
-      const base = copiedBefore;
-      const verifying = this.meter("verify", treeBytes(original));
-      this.activity("models", base, total);
-      const copied = await copyLibraryTree(
-        source,
-        target,
-        original,
-        bytes => this.activity("models", base + bytes, total),
-        { verifying, verified }
-      );
-      copiedBefore += treeBytes(original);
-      models.push({ source, relative, original: copied });
-    }
-    return models;
   }
 
   private async requireEmptyTarget(target: string): Promise<void> {

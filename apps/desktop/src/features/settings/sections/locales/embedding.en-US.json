@@ -57,7 +57,7 @@
   "ui.enable": "Enable",
   "ui.verifying": "Verifying…",
   "ui.deleteLocalModel": "Delete local model",
-  "ui.deletingModelFilesKeepsTheExistingIndex": "Deleting model files keeps the existing index. Download the model again to continue using it.",
+  "ui.deletingModelFilesKeepsTheExistingIndex": "This removes the model for all databases on this computer. Existing indexes are preserved and can be used after downloading it again.",
   "ui.delete": "Delete",
   "ui.deleted": "Deleted",
   "ui.couldNotDelete": "Could not delete",

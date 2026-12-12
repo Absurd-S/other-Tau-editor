@@ -97,6 +97,7 @@ beforeEach(async () => {
   };
   a = await create("工作");
   b = await create("私人");
+  await libraryRegistry.initializeModels(a.name);
   wire.windows.set(1, a.name);
   wire.windows.set(2, b.name);
   wire.handlers.clear();
@@ -116,19 +117,17 @@ afterEach(async () => {
   await fs.rm(wire.root, { recursive: true, force: true });
 });
 
-it.skipIf(!supported)("各窗口只检测和卸载自己资料库的说话人模型", async () => {
+it.skipIf(!supported)("各窗口共享说话人模型，移除后所有窗口同步失效", async () => {
   // 状态查询曾漏接资料库上下文，模型尚未运行就抛出 LibraryStorageError。
   const status = (id: number) =>
     handler("speaker-diarization:status")({ sender: senderFor(id) }) as Promise<DiarizationStatus>;
   const first = await seed(a);
   expect((await status(1)).installed).toBe(true);
-  expect((await status(2)).installed).toBe(false);
-  const second = await seed(b);
+  expect((await status(2)).installed).toBe(true);
   await handler("speaker-diarization:remove")({ sender: senderFor(1) });
   expect((await status(1)).installed).toBe(false);
   expect(await fs.stat(first).catch(() => null)).toBeNull();
-  expect((await status(2)).installed).toBe(true);
-  expect(await fs.readFile(second, "utf8")).toBe("offline runtime fixture");
+  expect((await status(2)).installed).toBe(false);
 });
 
 it.skipIf(!supported)("识别使用同一运行包内的程序和模型，结束前保留模型目录占用", async () => {
@@ -190,13 +189,11 @@ it.skipIf(!supported)("识别使用同一运行包内的程序和模型，结束
   expect(await fs.stat(program).catch(() => null)).toBeNull();
 });
 
-it.skipIf(!supported)("不同资料库并发下载各自的运行包，下载失败后释放目录占用", async () => {
+it.skipIf(!supported)("不同资料库共用同一次运行包下载，失败后释放目录占用", async () => {
   const paused = Promise.withResolvers<void>();
   const destinations = new Set<string>();
   wire.download.mockImplementation(async (_url: string, archive: string) => {
-    const owner = [a, b].find(location => archive.startsWith(location.root + path.sep));
-    if (!owner) throw new Error("Download path is outside the requesting libraries");
-    destinations.add(owner.root);
+    destinations.add(path.dirname(path.dirname(archive)));
     await paused.promise;
     throw new Error("offline download");
   });
@@ -206,7 +203,9 @@ it.skipIf(!supported)("不同资料库并发下载各自的运行包，下载失
     )
   );
   try {
-    await vi.waitFor(() => expect(destinations).toEqual(new Set([a.root, b.root])));
+    await vi.waitFor(() =>
+      expect(destinations).toEqual(new Set([modelStorage.runtimeDirectory()]))
+    );
     expect(() => modelStorage.assertIdle()).toThrow();
   } finally {
     paused.resolve();

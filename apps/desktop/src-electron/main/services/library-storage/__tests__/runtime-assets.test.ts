@@ -45,7 +45,7 @@ beforeEach(async () => {
     JSON.stringify({ format: "tau-library", version: 1, id: randomUUID(), name: "新库.db" })
   );
   fresh = await registry.registerDirectory(directory);
-  modelRoot = registry.modelDirectory(fresh.name, "transcription");
+  modelRoot = registry.defaultModelDirectory(fresh, "transcription");
   runtimes = new RuntimeAssets(registry);
 });
 afterEach(async () => {
@@ -125,7 +125,7 @@ describe("下载运行包的离线归属、发布与保全", () => {
   it("旧库直接读共用安装，新库不会误用同一 bin 或把零字节程序视为可用", async () => {
     const filename = path.join(bin, cpu.legacyName);
     await write(filename, "old offline executable");
-    const oldRoot = registry.modelDirectory(legacy.name, "transcription");
+    const oldRoot = registry.defaultModelDirectory(legacy, "transcription");
     expect(runtimes.executable(legacy, oldRoot, cpu.id, cpu.executable)).toBe(filename);
     const own = runtimes.executable(fresh, modelRoot, cpu.id, cpu.executable);
     expect(own).toBe(path.join(modelRoot, "runtime-packages", cpu.id, cpu.executable));
@@ -145,7 +145,7 @@ describe("下载运行包的离线归属、发布与保全", () => {
       await write(path.join(bin, qwenId, "lib.dll"), "dependent qwen bytes");
       await write(path.join(bin, "ffmpeg.exe"), "shared tool");
       await write(path.join(bin, "unrelated.data"), "unowned");
-      const source = registry.modelDirectory(legacy.name, "transcription");
+      const source = registry.defaultModelDirectory(legacy, "transcription");
       const prepared = await runtimes.prepare(legacy, source, modelRoot, mode);
       await prepared.verify();
       await runtimes.verifySources(legacy, source, prepared.sources);
@@ -173,7 +173,7 @@ describe("下载运行包的离线归属、发布与保全", () => {
   );
 
   it("旧运行包根junction复制为普通目录，链接被重新指向时来源校验失败", async () => {
-    const source = registry.modelDirectory(legacy.name, "transcription");
+    const source = registry.defaultModelDirectory(legacy, "transcription");
     const actual = path.join(root, "moved-runtime"),
       replacement = path.join(root, "replacement-runtime"),
       linked = path.join(bin, gpu.legacyName);
@@ -213,7 +213,7 @@ describe("下载运行包的离线归属、发布与保全", () => {
   });
 
   it("失败后源安装改变时旧候选保留，来源回执拒绝沿用旧字节", async () => {
-    const source = registry.modelDirectory(legacy.name, "transcription");
+    const source = registry.defaultModelDirectory(legacy, "transcription");
     await write(path.join(bin, cpu.legacyName), "version one");
     const first = await runtimes.prepare(legacy, source, modelRoot, "use");
     await write(path.join(bin, cpu.legacyName), "version two");
@@ -261,7 +261,7 @@ describe("下载运行包的离线归属、发布与保全", () => {
           throw Object.assign(new Error("full"), { code: "ENOSPC" });
         return original(...args);
       });
-    const source = registry.modelDirectory(legacy.name, "transcription");
+    const source = registry.defaultModelDirectory(legacy, "transcription");
     await expect(runtimes.prepare(legacy, source, modelRoot, "use")).rejects.toMatchObject({
       code: "ENOSPC",
     });
@@ -297,33 +297,17 @@ describe("下载运行包的离线归属、发布与保全", () => {
     ).rejects.toMatchObject({ code: "invalid-path" });
   });
 
-  it("共享或被用户修改的安装不会被删除，独占且原样的安装可以移除", async () => {
+  it("已被用户修改的安装不会被删除，原样的公共安装可以移除", async () => {
     const external = path.join(root, "shared");
     await installed(cpu.id, cpu.executable, "shared installed", external);
-    await registry.setModelDirectory(fresh.name, fresh.locationId, "transcription", null, external);
-    await registry.setModelDirectory(
-      legacy.name,
-      legacy.locationId,
-      "transcription",
-      null,
-      external
-    );
-    await expect(runtimes.remove(fresh, external, cpu.id)).rejects.toMatchObject({ code: "busy" });
-    await registry.setModelDirectory(
-      legacy.name,
-      legacy.locationId,
-      "transcription",
-      external,
-      null
-    );
     const filename = path.join(external, "runtime-packages", cpu.id, cpu.executable);
     await fs.writeFile(filename, "changed by user");
-    await expect(runtimes.remove(fresh, external, cpu.id)).rejects.toMatchObject({
+    await expect(runtimes.remove(undefined, external, cpu.id)).rejects.toMatchObject({
       code: "conflict",
     });
     expect(await fs.readFile(filename, "utf8")).toBe("changed by user");
     await fs.writeFile(filename, "shared installed");
-    expect(await runtimes.remove(fresh, external, cpu.id)).toBe(true);
+    expect(await runtimes.remove(undefined, external, cpu.id)).toBe(true);
     expect(await fs.stat(filename).catch(() => null)).toBeNull();
   });
 });

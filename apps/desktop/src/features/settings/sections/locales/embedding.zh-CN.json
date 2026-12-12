@@ -57,7 +57,7 @@
   "ui.enable": "启用",
   "ui.verifying": "正在验证…",
   "ui.deleteLocalModel": "删除本地模型",
-  "ui.deletingModelFilesKeepsTheExistingIndex": "删除模型文件不会清除已建立的索引；重新下载后可继续使用",
+  "ui.deletingModelFilesKeepsTheExistingIndex": "本机所有数据库将无法使用此模型。已有向量索引会保留，重新下载后可以继续使用。",
   "ui.delete": "删除",
   "ui.deleted": "删除成功",
   "ui.couldNotDelete": "删除失败",

@@ -135,10 +135,6 @@ vi.mock("../../services/plugin-embeddings", () => ({
   pluginEmbeddingsRelay: mockContext.pluginEmbeddingsRelayMock,
 }));
 
-vi.mock("../../services/library-storage/host", () => ({
-  libraryRegistry: { modelDirectory: (name: string, kind: string) => `/models/${name}/${kind}` },
-}));
-
 import embeddingIndexOrchestrator, {
   IDLE_INDEX_DELAY_MS,
   isMainContentWriteEvent,

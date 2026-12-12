@@ -10,6 +10,12 @@ import type {
 } from "@/commands/contracts/library-storage";
 import type { ModelStorageKind } from "@/commands/contracts/model-storage";
 import { isMissingFile, LibraryStorageError } from "./error";
+import {
+  overlaps,
+  readSharedModels,
+  sharedModelPaths,
+  validateSharedDirectory,
+} from "./shared-model-paths";
 import { assertLibraryVolume } from "./platform-directories";
 import {
   canonicalDirectory,
@@ -99,7 +105,13 @@ function parseRegistry(raw: string): LibraryRegistrySnapshot {
       )
         throw new Error("数据库目录重叠");
     }
-    return { version: 1, revision: value.revision, libraries };
+    const sharedModels = readSharedModels(value.sharedModels);
+    return {
+      version: 1,
+      revision: value.revision,
+      libraries,
+      ...(sharedModels ? { sharedModels } : {}),
+    };
   } catch (error) {
     if (error instanceof LibraryStorageError && error.code === "invalid-registry") throw error;
     throw new LibraryStorageError("invalid-registry", "数据库位置登记损坏，请恢复或重新定位");
@@ -198,10 +210,7 @@ export class LibraryRegistry {
     };
   }
 
-  modelDirectory(name: string, kind: ModelStorageKind, locationId?: string): string {
-    return this.modelDirectoryForLocation(this.location(name, locationId), kind);
-  }
-
+  /** 升级归并和恢复旧迁移日志时，按原布局查找源文件。 */
   defaultModelDirectory(location: LibraryLocation, kind: ModelStorageKind): string {
     return path.join(
       location.layout === "legacy" ? this.directories.profileDirectory() : location.root,
@@ -348,6 +357,14 @@ export class LibraryRegistry {
     libraries: LibraryLocation[],
     exceptId?: string
   ): Promise<void> {
+    const shared = this.snapshot().sharedModels;
+    if (
+      shared &&
+      [shared.root, shared.embedding, shared.transcription].some(directory =>
+        overlaps(root, directory)
+      )
+    )
+      throw new LibraryStorageError("conflict", "数据库目录不能与公共模型目录重叠");
     const profile = await canonicalDirectory(this.directories.profileDirectory());
     const app = await canonicalDirectory(this.directories.appDirectory());
     if (containsPath(profile, root) || containsPath(root, profile))
@@ -442,6 +459,10 @@ export class LibraryRegistry {
         ...(operationId === undefined ? {} : { operationId }),
       };
       snapshot.libraries.push(location);
+      if (snapshot.sharedModels && !operationId) {
+        for (const kind of ["transcription", "embedding"] as const)
+          snapshot.sharedModels.pending[kind].push(location.id);
+      }
       return location;
     });
   }
@@ -516,78 +537,52 @@ export class LibraryRegistry {
     });
   }
 
-  setModelDirectory(
-    name: string,
-    locationId: string,
-    kind: ModelStorageKind,
-    expectedOverride: string | null,
-    target: string | null
-  ): Promise<LibraryLocation> {
+  initializeModels(name: string) {
     return this.transact(async snapshot => {
-      if (!["embedding", "transcription"].includes(kind))
-        throw new LibraryStorageError("invalid-path", "模型类型无效");
-      const location = snapshot.libraries.find(
-        item => libraryNameKey(item.name) === libraryNameKey(name)
-      );
-      if (!location) throw new LibraryStorageError("not-registered", "数据库尚未登记");
-      if (location.locationId !== locationId)
-        throw new LibraryStorageError("stale-location", "数据库位置已更改，请重新打开后重试");
-      if ((location.modelDirectories[kind] ?? null) !== expectedOverride)
-        throw new LibraryStorageError("source-changed", "模型位置设置已更改，请刷新后重试");
-      const directory = await this.validateModelTarget(name, locationId, kind, target, snapshot);
-      if (target === null) delete location.modelDirectories[kind];
-      else location.modelDirectories[kind] = directory;
-      return location;
+      const active = this.location(name);
+      if (!snapshot.sharedModels) {
+        const app = await canonicalDirectory(this.directories.appDirectory());
+        snapshot.sharedModels = sharedModelPaths(snapshot.libraries, active, app);
+        if (active.layout === "legacy")
+          await fs.mkdir(path.join(app, "libraries"), { recursive: true, mode: 0o700 });
+      }
+      return snapshot.sharedModels;
     });
   }
 
-  async validateModelTarget(
-    name: string,
-    locationId: string,
-    kind: ModelStorageKind,
-    target: string | null,
-    snapshot = this.snapshot()
-  ): Promise<string> {
-    if (!["embedding", "transcription"].includes(kind))
-      throw new LibraryStorageError("invalid-path", "模型类型无效");
-    const location = snapshot.libraries.find(
-      item => libraryNameKey(item.name) === libraryNameKey(name)
-    );
-    if (!location || location.detached)
-      throw new LibraryStorageError("not-registered", "数据库尚未登记");
-    if (location.locationId !== locationId)
-      throw new LibraryStorageError("stale-location", "数据库位置已更改，请重新打开后重试");
-    const selected = target ?? this.defaultModelDirectory(location, kind);
-    if (!isAbsoluteDirectory(selected))
-      throw new LibraryStorageError("invalid-path", "请选择绝对模型目录路径");
-    const info = await fs.lstat(selected).catch(error => {
-      if (target === null && isMissingFile(error)) return null;
-      throw error;
+  sharedModels() {
+    const state = this.snapshot().sharedModels;
+    if (!state) throw new LibraryStorageError("unavailable", "公共模型目录尚未初始化");
+    return state;
+  }
+
+  async validateModelTarget(kind: ModelStorageKind, target: string) {
+    return validateSharedDirectory(this.snapshot().libraries, this.sharedModels(), kind, target);
+  }
+
+  acceptModelSystemDrive() {
+    return this.transact(async snapshot => {
+      if (snapshot.sharedModels) snapshot.sharedModels.systemDriveAccepted = true;
     });
-    if (info && (!info.isDirectory() || info.isSymbolicLink()))
-      throw new LibraryStorageError("invalid-path", "请选择普通模型目录");
-    const directory = await canonicalDirectory(selected);
-    for (const library of snapshot.libraries) {
-      const root = await canonicalDirectory(library.root);
-      if (
-        containsPath(directory, root) ||
-        (library.id !== location.id && library.layout !== "legacy" && containsPath(root, directory))
-      )
-        throw new LibraryStorageError("conflict", "模型目录不能包含数据库或位于其他数据库内");
-      for (const otherKind of ["embedding", "transcription"] as const) {
-        if (library.id === location.id && otherKind === kind) continue;
-        const configured = this.modelDirectoryForLocation(library, otherKind);
-        const other = await canonicalDirectory(configured).catch(() => path.resolve(configured));
-        if (
-          path.relative(directory, other) !== "" &&
-          (containsPath(directory, other) || containsPath(other, directory))
-        )
-          throw new LibraryStorageError(
-            library.id === location.id ? "invalid-path" : "conflict",
-            "模型目录不能与其他模型目录互相包含"
-          );
-      }
-    }
-    return directory;
+  }
+
+  changeModelDirectory(kind: ModelStorageKind, previous: string, target: string) {
+    return this.transact(async snapshot => {
+      const state = snapshot.sharedModels;
+      if (!state || state[kind] !== previous)
+        throw new LibraryStorageError("source-changed", "模型目录已经更改，请刷新后重试");
+      state[kind] = await validateSharedDirectory(snapshot.libraries, state, kind, target);
+    });
+  }
+
+  finishModelImport(kind: ModelStorageKind, location: LibraryLocation, target: string) {
+    return this.transact(async snapshot => {
+      const state = snapshot.sharedModels;
+      const item = snapshot.libraries.find(entry => entry.id === location.id);
+      if (!state || state[kind] !== target || item?.locationId !== location.locationId)
+        throw new LibraryStorageError("source-changed", "原模型目录已变化，保留原件");
+      state.pending[kind] = state.pending[kind].filter(id => id !== location.id);
+      delete item.modelDirectories[kind];
+    });
   }
 }

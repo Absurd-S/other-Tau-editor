@@ -1,3 +1,4 @@
+import { confirmModelDownload } from "../services/model-download-location";
 import { ipcMain } from "electron";
 import { libraryRequestHandler } from "../services/library-storage/request";
 import {
@@ -14,12 +15,13 @@ const registerLibraryHandler: typeof ipcMain.handle = (channel, handler) =>
 export default {
   init() {
     registerLibraryHandler("speaker-diarization:status", () => diarizationStatus());
-    registerLibraryHandler("speaker-diarization:install", event =>
-      installDiarization((received, total) => {
+    registerLibraryHandler("speaker-diarization:install", async event => {
+      await confirmModelDownload(event.sender, "transcription");
+      return installDiarization((received, total) => {
         if (!event.sender.isDestroyed())
           event.sender.send("speaker-diarization:progress", { received, total });
-      })
-    );
+      });
+    });
     registerLibraryHandler("speaker-diarization:remove", () => removeDiarization());
     registerLibraryHandler(
       "speaker-diarization:run",

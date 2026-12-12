@@ -1,5 +1,4 @@
 import { command } from "@tau/rpc";
-import type { LibraryFileScope } from "./library-storage";
 
 export type ModelStorageKind = "transcription" | "embedding";
 export type ModelStorageErrorCode =
@@ -12,8 +11,6 @@ export type ModelStorageErrorCode =
   | "io";
 
 export interface ModelStorageProgress {
-  databaseName?: string;
-  locationId?: string;
   id: string;
   kind: ModelStorageKind;
   phase: "checking" | "copying" | "verifying" | "switching" | "cleaning";
@@ -22,7 +19,7 @@ export interface ModelStorageProgress {
 }
 
 export interface ModelStorageSnapshot {
-  followsLibrary?: boolean;
+  importIssue?: { source: string; message: string; conflict: boolean };
   kind: ModelStorageKind;
   directory: string;
   available: boolean;
@@ -72,27 +69,21 @@ export interface ModelStorageApplied {
 }
 
 export const modelStorageCommands = {
-  read: command<[ModelStorageKind, LibraryFileScope?], ModelStorageResult<ModelStorageSnapshot>>(
-    "model-storage:read"
+  read: command<[ModelStorageKind], ModelStorageResult<ModelStorageSnapshot>>("model-storage:read"),
+  inspect: command<[ModelStorageKind, string], ModelStorageResult<ModelStorageInspection>>(
+    "model-storage:inspect"
   ),
-  inspect: command<
-    [ModelStorageKind, string, LibraryFileScope?],
-    ModelStorageResult<ModelStorageInspection>
-  >("model-storage:inspect"),
-  change: command<[ModelStorageChange, LibraryFileScope?], ModelStorageResult<ModelStorageApplied>>(
+  change: command<[ModelStorageChange], ModelStorageResult<ModelStorageApplied>>(
     "model-storage:change"
   ),
-  open: command<[ModelStorageKind, LibraryFileScope?], ModelStorageResult<null>>(
-    "model-storage:open"
-  ),
-  openRetained: command<[ModelStorageKind, LibraryFileScope?], ModelStorageResult<null>>(
+  open: command<[ModelStorageKind], ModelStorageResult<null>>("model-storage:open"),
+  openRetained: command<[ModelStorageKind], ModelStorageResult<null>>(
     "model-storage:open-retained"
   ),
-  dismissRetained: command<[ModelStorageKind, LibraryFileScope?], ModelStorageResult<null>>(
+  dismissRetained: command<[ModelStorageKind], ModelStorageResult<null>>(
     "model-storage:dismiss-retained"
   ),
-  reset: command<
-    [ModelStorageKind, "use" | "move", string, LibraryFileScope?],
-    ModelStorageResult<ModelStorageApplied>
-  >("model-storage:reset"),
+  importPending: command<[{ kind: ModelStorageKind; source: string }?], ModelStorageResult<null>>(
+    "model-storage:import-pending"
+  ),
 };

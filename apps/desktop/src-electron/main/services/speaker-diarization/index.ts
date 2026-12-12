@@ -54,7 +54,9 @@ export interface DiarizationStatus {
 export async function diarizationStatus(): Promise<DiarizationStatus> {
   const b = bundle();
   if (!b) return { supported: false, installed: false, bytes: 0 };
-  const info = await fs.lstat(modelStorage.runtimeFile(runtimeId(b), EXECUTABLE)).catch(() => null);
+  const info = await modelStorage
+    .use("transcription", () => fs.lstat(modelStorage.runtimeFile(runtimeId(b), EXECUTABLE)))
+    .catch(() => null);
   return { supported: true, installed: !!info?.isFile(), bytes: b.bytes };
 }
 

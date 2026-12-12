@@ -29,7 +29,9 @@ const move = (mode: "move" | "use" = "move") =>
   });
 
 beforeEach(async () => {
-  root = await fs.mkdtemp(path.join(os.tmpdir(), "tau-model-storage-中文 空格-"));
+  root = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), "tau-model-storage-中文 空格-"))
+  );
   source = path.join(root, "models");
   target = path.join(root, "新模型 目录");
   await fs.mkdir(target);
@@ -106,6 +108,12 @@ describe("本机模型目录与迁移完整性", () => {
   });
 
   it("原目录已经不可读时仍可选用可用的新目录，不强迫用户恢复旧磁盘", async () => {
+    const stat = fs.stat.bind(fs);
+    vi.spyOn(fs, "stat").mockImplementation(async (...args: Parameters<typeof fs.stat>) => {
+      if (String(args[0]).startsWith(source))
+        throw Object.assign(new Error("原磁盘暂不可读"), { code: "EACCES" });
+      return stat(...args);
+    });
     const lstat = fs.lstat.bind(fs);
     vi.spyOn(fs, "lstat").mockImplementation(async (...args: Parameters<typeof fs.lstat>) => {
       if (String(args[0]).startsWith(source))

@@ -23,8 +23,8 @@ class LocalInferenceService {
   }
 
   isEmbeddingModelReady(options: EmbedTextsOptions): boolean {
-    if (modelStorage.isChanging("embedding")) return false;
     try {
+      if (modelStorage.isChanging("embedding")) return false;
       return (
         !!getEmbeddingModelEntry(options.modelName) && fs.existsSync(this.resolveModelPath(options))
       );

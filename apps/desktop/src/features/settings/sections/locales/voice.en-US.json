@@ -36,7 +36,7 @@
   "ui.noModelsAvailable": "No models available",
   "ui.deleteTranscriptionProgram": "Delete transcription program",
   "ui.deleteTranscriptionModel": "Delete transcription model",
-  "ui.downloadItAgainToUseItAfter": "Download it again to use it after deletion.",
+  "ui.downloadItAgainToUseItAfter": "All databases on this computer will need this download again before use.",
   "ui.switchedToSystemRecognition": "Switched to system recognition",
   "ui.recognitionServiceChanged": "Recognition service changed",
   "ui.checking": "Checking",

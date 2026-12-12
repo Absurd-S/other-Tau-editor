@@ -1117,6 +1117,10 @@ class DatabaseModule implements Module {
     const task = Promise.resolve()
       .then(async () => {
         await recoverLibraryDownload(libraryRegistry, name, allowOwnedSync);
+        const { modelStorage } = await import("../services/model-storage");
+        await modelStorage
+          .initialize(name)
+          .catch(error => log.warn("公共模型目录初始化失败，仍可打开数据库", error));
         await (await import("./domain-events")).default.init();
         const database = await this.openRawDatabase(
           name,

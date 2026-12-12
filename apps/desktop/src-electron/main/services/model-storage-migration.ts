@@ -212,7 +212,10 @@ export async function stageModelMigration(
   try {
     await reclaimStaging(source, target, kind);
     const space = await fs.statfs(target);
-    const required = models.reduce(
+    const missing = [];
+    for (const model of models)
+      if (!(await optionalStat(path.join(target, model.name)))) missing.push(model);
+    const required = missing.reduce(
       (sum, model) => sum + model.files.reduce((n, file) => n + file.size, 0),
       0
     );

@@ -29,7 +29,7 @@
   "ui.downloadATranscriptionProgramFirstTheGPU": "請先下載轉錄程序，有 NVIDIA 顯卡推薦 GPU 版本以獲得更快的轉錄速度",
   "ui.downloaded": "已下載",
   "ui.downloading": "下載中…",
-  "ui.downloadItAgainToUseItAfter": "刪除後需要重新下載才能使用。",
+  "ui.downloadItAgainToUseItAfter": "刪除後本機所有資料庫都需要重新下載才能使用。",
   "ui.downloadSource": "下載源",
   "ui.editConfiguration": "修改配置",
   "ui.huggingfaceInternational": "HuggingFace（國際）",

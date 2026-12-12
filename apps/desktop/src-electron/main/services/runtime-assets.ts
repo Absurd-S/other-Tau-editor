@@ -196,18 +196,23 @@ export function validRuntimeSources(value: unknown): value is RuntimeSourceRecei
 export class RuntimeAssets {
   constructor(private readonly registry: LibraryRegistry) {}
   directory(modelDirectory: string): string {
-    return path.join(modelDirectory, "runtime-packages");
+    const shared = this.registry.snapshot().sharedModels;
+    const root =
+      shared && modelDirectory === path.join(shared.root, "transcription")
+        ? shared.root
+        : modelDirectory;
+    return path.join(root, "runtime-packages");
   }
   packageDirectory(modelDirectory: string, id: string): string {
     if (!idValid(id)) throw new ModelStorageError("invalid-path", "运行包标识无效");
     return path.join(this.directory(modelDirectory), id);
   }
   private legacyFile(
-    location: LibraryLocation,
+    location: LibraryLocation | undefined,
     id: string,
     executable: string
   ): string | undefined {
-    const bin = this.registry.legacyRuntimeDirectory(location);
+    const bin = location && this.registry.legacyRuntimeDirectory(location);
     if (!bin) return undefined;
     const whisper = Object.values(whisperRuntimeAssets).find(value => value.id === id);
     return whisper
@@ -217,7 +222,7 @@ export class RuntimeAssets {
         : undefined;
   }
   executable(
-    location: LibraryLocation,
+    location: LibraryLocation | undefined,
     modelDirectory: string,
     id: string,
     executable: string
@@ -234,7 +239,7 @@ export class RuntimeAssets {
         return false;
       }
     };
-    if (valid(own)) return own;
+    if (!location || valid(own)) return own;
     const managed = path.join(
       this.packageDirectory(this.registry.defaultModelDirectory(location, "transcription"), id),
       executable
@@ -243,7 +248,7 @@ export class RuntimeAssets {
     const old = this.legacyFile(location, id, executable);
     return old && valid(old) ? old : own;
   }
-  assertNotSharedLegacy(location: LibraryLocation, id: string): void {
+  assertNotSharedLegacy(location: LibraryLocation | undefined, id: string): void {
     const executable = runtimeExecutable(id);
     if (!executable) return;
     const old = this.legacyFile(location, id, executable);
@@ -254,14 +259,16 @@ export class RuntimeAssets {
       );
   }
   private async assets(
-    location: LibraryLocation,
+    location: LibraryLocation | undefined,
     modelDirectory: string
   ): Promise<{ assets: Asset[]; retained: string[] }> {
     const assets = new Map<string, Asset>(),
       retained: string[] = [];
     for (const root of new Set([
       this.directory(modelDirectory),
-      this.directory(this.registry.defaultModelDirectory(location, "transcription")),
+      ...(location
+        ? [this.directory(this.registry.defaultModelDirectory(location, "transcription"))]
+        : []),
     ])) {
       const info = await optionalStat(root).catch(error => {
         if (
@@ -288,7 +295,7 @@ export class RuntimeAssets {
         else if (name !== "installed.json") retained.push(filename);
       }
     }
-    const bin = this.registry.legacyRuntimeDirectory(location);
+    const bin = location && this.registry.legacyRuntimeDirectory(location);
     if (bin && (await optionalStat(bin))) {
       for (const entry of Object.values(whisperRuntimeAssets)) {
         if (assets.has(entry.id)) continue;
@@ -317,13 +324,13 @@ export class RuntimeAssets {
     }
     return { assets: [...assets.values()], retained };
   }
-  async bytes(location: LibraryLocation, modelDirectory: string): Promise<number> {
+  async bytes(location: LibraryLocation | undefined, modelDirectory: string): Promise<number> {
     let bytes = 0;
     for (const asset of (await this.assets(location, modelDirectory)).assets)
       for (const file of (await payload(asset, false)).files) bytes += file.size;
     return bytes;
   }
-  async inspect(location: LibraryLocation, modelDirectory: string, target: string) {
+  async inspect(location: LibraryLocation | undefined, modelDirectory: string, target: string) {
     let totalBytes = 0,
       copyBytes = 0;
     const conflicts: string[] = [];
@@ -363,7 +370,7 @@ export class RuntimeAssets {
   }
 
   async verifySources(
-    location: LibraryLocation,
+    location: LibraryLocation | undefined,
     source: string,
     expected: RuntimeSourceReceipt[]
   ): Promise<void> {
@@ -375,7 +382,7 @@ export class RuntimeAssets {
   }
 
   async installPrepared(
-    location: LibraryLocation,
+    location: LibraryLocation | undefined,
     modelDirectory: string,
     id: string,
     directory: string
@@ -410,11 +417,16 @@ export class RuntimeAssets {
     if (space.bavail * space.bsize < snapshot.files.reduce((sum, file) => sum + file.size, 0))
       throw new ModelStorageError("no-space", "磁盘不足以发布完整运行包");
     await this.install(asset, snapshot, target, () => undefined);
-    this.registry.location(location.name, location.locationId);
+    if (location) this.registry.location(location.name, location.locationId);
     return target;
   }
 
-  async remove(location: LibraryLocation, modelDirectory: string, id: string): Promise<boolean> {
+  async remove(
+    location: LibraryLocation | undefined,
+    modelDirectory: string,
+    id: string,
+    imported?: { receipt: RuntimeSourceReceipt; destination: string }
+  ): Promise<boolean> {
     const executable = runtimeExecutable(id);
     if (!executable) throw new ModelStorageError("invalid-path", "运行包类型无效");
     this.assertNotSharedLegacy(location, id);
@@ -426,17 +438,18 @@ export class RuntimeAssets {
     if (!info) return false;
     if (!info.isDirectory() || info.isSymbolicLink())
       throw new ModelStorageError("invalid-path", "运行包目录不是普通目录");
-    for (const other of this.registry.snapshot().libraries) {
-      if (other.id === location.id) continue;
-      for (const root of [
-        this.registry.modelDirectoryForLocation(other, "transcription"),
-        this.registry.defaultModelDirectory(other, "transcription"),
-      ]) {
-        const directory = this.packageDirectory(root, id);
-        if (containsPath(directory, target) || containsPath(target, directory))
-          throw new ModelStorageError("busy", "其他数据库仍引用此运行包，未删除共享安装");
+    if (location)
+      for (const other of this.registry.snapshot().libraries) {
+        if (other.id === location.id) continue;
+        for (const root of [
+          this.registry.modelDirectoryForLocation(other, "transcription"),
+          this.registry.defaultModelDirectory(other, "transcription"),
+        ]) {
+          const directory = this.packageDirectory(root, id);
+          if (containsPath(directory, target) || containsPath(target, directory))
+            throw new ModelStorageError("busy", "其他数据库仍引用此运行包，未删除共享安装");
+        }
       }
-    }
     const asset: Asset = { id, source: target, legacy: false },
       snapshot = await payload(asset);
     if (snapshot.links.length)
@@ -516,8 +529,21 @@ export class RuntimeAssets {
         id,
         files: differences.cacheFiles,
       });
+    if (imported) {
+      const copy = await payload({
+        id,
+        source: this.packageDirectory(imported.destination, id),
+        legacy: false,
+      });
+      if (
+        imported.receipt.source !== target ||
+        imported.receipt.signature !== sourceSignature(snapshot) ||
+        contentKey(copy, false) !== contentKey(snapshot, false)
+      )
+        throw new ModelStorageError("source-changed", "运行包内容有变化，保留原安装");
+    }
     await unchanged(asset, snapshot);
-    this.registry.location(location.name, location.locationId);
+    if (location) this.registry.location(location.name, location.locationId);
     for (const file of snapshot.files) {
       if (
         stamp(await fs.lstat(file.source)) !== file.identity ||
@@ -538,7 +564,7 @@ export class RuntimeAssets {
   }
 
   async prepare(
-    location: LibraryLocation,
+    location: LibraryLocation | undefined,
     source: string,
     target: string,
     mode: "move" | "use",

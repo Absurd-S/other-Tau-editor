@@ -228,93 +228,48 @@ describe("本机库位置登记的持久提交与隔离", () => {
     expect(await fs.readFile(path.join(real, "工作.db"), "utf8")).toBe("数据库原始字节");
   });
 
-  it("默认模型跟随各库目录，显式自选同名默认路径仍保留自选规则", async () => {
-    const first = path.join(root, "first");
-    const second = path.join(root, "second");
-    await Promise.all([fixture(first), fixture(second, "私人.db")]);
-    const a = await registry.registerDirectory(first);
-    const b = await registry.registerDirectory(second);
-    expect(registry.modelDirectory(a.name, "transcription")).toBe(path.join(first, "models"));
-    expect(registry.modelDirectory(b.name, "transcription")).toBe(path.join(second, "models"));
-    await fs.mkdir(path.join(first, "models"));
-    await registry.setModelDirectory(
-      a.name,
-      a.locationId,
-      "transcription",
-      null,
-      path.join(first, "models")
-    );
-    expect(openRegistry().location(a.name).modelDirectories.transcription).toBe(
-      path.join(first, "models")
-    );
-    expect(openRegistry().location(b.name).modelDirectories).toEqual({});
-  });
-
-  it("迁库时库内自选模型路径随迁，外部自选位置不变，恢复默认不删除文件", async () => {
-    const source = path.join(root, "source");
-    const target = path.join(root, "target");
-    const external = path.join(root, "共用模型");
-    const internal = path.join(source, "自选语音");
-    await fixture(source);
-    await Promise.all([fs.mkdir(external), fs.mkdir(internal)]);
-    await fs.writeFile(path.join(external, "weights.bin"), "不能删除的共用模型");
-    const before = await registry.registerDirectory(source);
-    await registry.setModelDirectory(
-      before.name,
-      before.locationId,
-      "transcription",
-      null,
-      internal
-    );
-    await registry.setModelDirectory(before.name, before.locationId, "embedding", null, external);
-    await fs.cp(source, target, { recursive: true });
-    const moved = await registry.commitMove(before.name, before.locationId, target, "models-move");
-    expect(registry.modelDirectory(moved.name, "transcription")).toBe(
-      path.join(target, "自选语音")
-    );
-    expect(registry.modelDirectory(moved.name, "embedding")).toBe(external);
-    await registry.setModelDirectory(moved.name, moved.locationId, "embedding", external, null);
-    expect(openRegistry().modelDirectory(moved.name, "embedding")).toBe(
-      path.join(target, "embedding-models")
-    );
-    expect(await fs.readFile(path.join(external, "weights.bin"), "utf8")).toBe(
-      "不能删除的共用模型"
-    );
-  });
-
-  it("同库不同模型类型的并发设置合并，同类过期设置不能覆盖新选择", async () => {
-    const directory = path.join(root, "library");
-    const speech = path.join(root, "speech");
-    const vectors = path.join(root, "vectors");
-    await Promise.all([fixture(directory), fs.mkdir(speech), fs.mkdir(vectors)]);
-    const entry = await registry.registerDirectory(directory);
-    await Promise.all([
-      registry.setModelDirectory(entry.name, entry.locationId, "transcription", null, speech),
-      registry.setModelDirectory(entry.name, entry.locationId, "embedding", null, vectors),
-    ]);
-    expect(openRegistry().modelDirectory(entry.name, "transcription")).toBe(speech);
-    expect(openRegistry().modelDirectory(entry.name, "embedding")).toBe(vectors);
-    await expect(
-      registry.setModelDirectory(entry.name, entry.locationId, "transcription", null, vectors)
-    ).rejects.toMatchObject({ code: "source-changed" });
-    expect(registry.modelDirectory(entry.name, "transcription")).toBe(speech);
-  });
-
-  it("恢复默认会导致另一类模型落进其子目录时拒绝变更并保留原设置", async () => {
-    const directory = path.join(root, "library");
-    const external = path.join(root, "speech-external");
-    const nested = path.join(directory, "models", "vectors");
-    await fixture(directory);
+  it("本机只有一个库外自选目录时沿用原位置，另一个类型默认使用活动库的上级目录", async () => {
+    const external = path.join(root, "external");
     await fs.mkdir(external);
-    await fs.mkdir(nested, { recursive: true });
-    const entry = await registry.registerDirectory(directory);
-    await registry.setModelDirectory(entry.name, entry.locationId, "transcription", null, external);
-    await registry.setModelDirectory(entry.name, entry.locationId, "embedding", null, nested);
+    await fs.mkdir(app);
+    await fs.writeFile(path.join(app, "旧库.db"), "original");
+    await registry.registerLegacy([{ name: "旧库.db", modelDirectories: { embedding: external } }]);
+    const directory = path.join(root, "notes", "work");
+    await fixture(directory);
+    const current = await registry.registerDirectory(directory);
+    const shared = await registry.initializeModels(current.name);
+    expect(shared.embedding).toBe(external);
+    expect(shared.transcription).toBe(path.join(root, "notes", "models", "transcription"));
+    await expect(registry.validateTarget(path.join(external, "other"))).rejects.toMatchObject({
+      code: "conflict",
+    });
     await expect(
-      registry.setModelDirectory(entry.name, entry.locationId, "transcription", external, null)
+      registry.validateModelTarget("embedding", path.join(directory, "model"))
+    ).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  it("两类模型位置并发更改都能保留，同类过期请求不能覆盖已提交的选择", async () => {
+    const directory = path.join(root, "notes");
+    await fixture(directory);
+    const current = await registry.registerDirectory(directory);
+    const previous = await registry.initializeModels(current.name);
+    const speech = path.join(root, "speech"),
+      vectors = path.join(root, "vectors");
+    await Promise.all([fs.mkdir(speech), fs.mkdir(vectors)]);
+    await Promise.all([
+      registry.changeModelDirectory("transcription", previous.transcription, speech),
+      registry.changeModelDirectory("embedding", previous.embedding, vectors),
+    ]);
+    await expect(
+      registry.changeModelDirectory("transcription", previous.transcription, vectors)
+    ).rejects.toMatchObject({ code: "source-changed" });
+    expect(openRegistry().sharedModels()).toMatchObject({
+      transcription: speech,
+      embedding: vectors,
+    });
+    await expect(
+      registry.validateModelTarget("transcription", path.join(vectors, "nested"))
     ).rejects.toMatchObject({ code: "invalid-path" });
-    expect(openRegistry().modelDirectory(entry.name, "transcription")).toBe(external);
-    expect(openRegistry().modelDirectory(entry.name, "embedding")).toBe(nested);
   });
 });
 

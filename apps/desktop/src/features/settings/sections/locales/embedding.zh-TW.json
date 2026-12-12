@@ -70,7 +70,7 @@
   "ui.deleted": "刪除成功",
   "ui.deleteLocalModel": "刪除本地模型",
   "ui.deleteLocalModel2": "刪除本地模型…",
-  "ui.deletingModelFilesKeepsTheExistingIndex": "刪除模型文件不會清除已建立的索引；重新下載後可繼續使用",
+  "ui.deletingModelFilesKeepsTheExistingIndex": "本機所有資料庫將無法使用此模型。既有的向量索引會保留，重新下載後可以繼續使用。",
   "ui.device": "· 設備",
   "ui.device2": "設備：",
   "ui.deviceUsedForWarmupAndHealthChecks": "預熱與健康檢查的推理設備",

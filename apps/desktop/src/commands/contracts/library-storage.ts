@@ -28,7 +28,16 @@ export interface LibraryLocation {
   detached?: boolean;
 }
 
+export interface SharedModelPaths {
+  systemDriveAccepted?: boolean;
+  root: string;
+  transcription: string;
+  embedding: string;
+  pending: Record<"transcription" | "embedding", string[]>;
+}
+
 export interface LibraryRegistrySnapshot {
+  sharedModels?: SharedModelPaths;
   version: 1;
   revision: number;
   libraries: LibraryLocation[];

@@ -36,7 +36,7 @@
   "ui.noModelsAvailable": "暂无可用模型",
   "ui.deleteTranscriptionProgram": "删除转录程序",
   "ui.deleteTranscriptionModel": "删除转录模型",
-  "ui.downloadItAgainToUseItAfter": "删除后需要重新下载才能使用。",
+  "ui.downloadItAgainToUseItAfter": "删除后本机所有数据库都需要重新下载才能使用。",
   "ui.switchedToSystemRecognition": "已改用系统识别",
   "ui.recognitionServiceChanged": "已切换识别服务",
   "ui.checking": "检测中",

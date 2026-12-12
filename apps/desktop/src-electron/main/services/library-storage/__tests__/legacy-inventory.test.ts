@@ -32,7 +32,6 @@ import { LibraryResourceReferences, scanSqliteResourceReferences } from "../reso
 import { extractLegacyLibraryState } from "../legacy-state";
 import { compressHistoryPayload } from "../../../modules/history-payload";
 import { sourceDraftKey } from "../../../modules/collaboration/content-local-state";
-import { RuntimeAssets } from "../../runtime-assets";
 import { ImportHistory } from "../../import-history";
 import { CollaborationLocalStore } from "../../../modules/collaboration/local-store";
 
@@ -873,8 +872,8 @@ describe("旧共享资源的按库引用闭包与保全", () => {
     }
   });
 
-  it("旧默认模型复制到本库，自选外部模型保持原地址且其他库的默认模型仍在", async () => {
-    const oldModels = registry.modelDirectory(a.name, "transcription");
+  it("迁出旧库不再复制公共模型与运行包，原安装和自选位置保留", async () => {
+    const oldModels = registry.defaultModelDirectory(a, "transcription");
     await fs.mkdir(path.join(oldModels, "runtime-packages", "whisper"), { recursive: true });
     await fs.writeFile(
       path.join(oldModels, "runtime-packages", "whisper", "main.exe"),
@@ -884,7 +883,8 @@ describe("旧共享资源的按库引用闭包与保全", () => {
     const external = path.join(root, "shared-custom-embedding");
     await fs.mkdir(external);
     await fs.writeFile(path.join(external, "weights.bin"), "external-weights");
-    await registry.setModelDirectory(a.name, a.locationId, "embedding", null, external);
+    const state = await registry.initializeModels(a.name);
+    await registry.changeModelDirectory("embedding", state.embedding, external);
     const target = path.join(root, "installed");
     await new LibraryMigration({
       registry,
@@ -893,18 +893,12 @@ describe("旧共享资源的按库引用闭包与保全", () => {
       exclusive: async () => async () => undefined,
       adaptCandidate: async () => undefined,
     }).move({ id: randomUUID(), name: a.name, locationId: a.locationId, target });
-    expect(await fs.readFile(path.join(target, "models", "ggml-model.bin"), "utf8")).toBe(
-      "original-weights"
-    );
+    await expect(fs.stat(path.join(target, "models"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(
-      await fs.readFile(
-        path.join(target, "models", "runtime-packages", "whisper", "main.exe"),
-        "utf8"
-      )
+      await fs.readFile(path.join(oldModels, "runtime-packages/whisper/main.exe"), "utf8")
     ).toBe("downloaded-runtime");
-    expect(registry.modelDirectory(a.name, "transcription")).toBe(path.join(target, "models"));
-    expect(registry.modelDirectory(a.name, "embedding")).toBe(external);
-    expect(registry.modelDirectory(b.name, "transcription")).toBe(oldModels);
+    expect(registry.sharedModels().embedding).toBe(external);
+    expect(registry.defaultModelDirectory(b, "transcription")).toBe(oldModels);
     expect(await fs.readFile(path.join(oldModels, "ggml-model.bin"), "utf8")).toBe(
       "original-weights"
     );
@@ -912,8 +906,8 @@ describe("旧共享资源的按库引用闭包与保全", () => {
     expect(registry.sessionDatabasePath(a.name)).toBe(path.join(source, a.name));
   });
 
-  it("发布候选后原模型继续更新，重试保全旧候选并复制新模型", async () => {
-    const oldModels = registry.modelDirectory(a.name, "transcription");
+  it("迁库失败后更新公共模型，重试不把新旧权重带入候选", async () => {
+    const oldModels = registry.defaultModelDirectory(a, "transcription");
     await fs.mkdir(oldModels, { recursive: true });
     await fs.writeFile(path.join(oldModels, "weights.bin"), "v1");
     const input = {
@@ -936,98 +930,12 @@ describe("旧共享资源的按库引用闭包与保全", () => {
     await expect(migrate().move(input)).rejects.toThrow("registry unavailable");
     fail.mockRestore();
     await fs.writeFile(path.join(oldModels, "weights.bin"), "v2-newer-model");
-    const moved = await migrate().move(input);
-    expect(await fs.readFile(path.join(input.target, "models", "weights.bin"), "utf8")).toBe(
-      "v2-newer-model"
-    );
-    expect(moved.retainedCandidates.length).toBeGreaterThan(0);
-    expect(
-      await fs.readFile(path.join(moved.retainedCandidates[0], "models", "weights.bin"), "utf8")
-    ).toBe("v1");
+    await migrate().move(input);
+    await expect(fs.stat(path.join(input.target, "models"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
     expect(await fs.readFile(path.join(oldModels, "weights.bin"), "utf8")).toBe("v2-newer-model");
   });
-
-  it.each([false, true])(
-    "迁库复制旧共用运行包，离线自选模型盘=%s，失败后程序更新可重新复制",
-    async offlineOverride => {
-      const bin = path.join(root, "profile", "bin");
-      await fs.mkdir(path.join(bin, "Faster-Whisper-XXL"), { recursive: true });
-      await fs.writeFile(path.join(bin, "faster-whisper.exe"), "cpu-before");
-      await fs.writeFile(
-        path.join(bin, "Faster-Whisper-XXL/faster-whisper-xxl.exe"),
-        "gpu-program"
-      );
-      await fs.writeFile(path.join(bin, "Faster-Whisper-XXL/dependency.dll"), "gpu-dependency");
-      await fs.writeFile(path.join(bin, "ffmpeg.exe"), "shared-program");
-      const external = path.join(root, "offline-custom-models");
-      if (offlineOverride) {
-        await fs.mkdir(external);
-        await registry.setModelDirectory(a.name, a.locationId, "transcription", null, external);
-        await fs.rename(external, external + "-disconnected");
-      }
-      const request = {
-        id: randomUUID(),
-        name: a.name,
-        locationId: a.locationId,
-        target: path.join(root, "runtime-moved"),
-      };
-      const migrate = () =>
-        new LibraryMigration({
-          registry,
-          database: libraryDatabaseFiles,
-          transactionsDirectory: () => path.join(root, "transactions"),
-          exclusive: async () => async () => undefined,
-          adaptCandidate: async () => undefined,
-        });
-      const fault = vi
-        .spyOn(registry, "commitMove")
-        .mockRejectedValueOnce(new Error("registry unavailable"));
-      await expect(migrate().move(request)).rejects.toThrow("registry unavailable");
-      fault.mockRestore();
-      await fs.writeFile(path.join(bin, "faster-whisper.exe"), "cpu-updated");
-      const moved = await migrate().move(request);
-      const assets = new RuntimeAssets(registry);
-      const configured = registry.modelDirectory(a.name, "transcription");
-      expect(configured).toBe(offlineOverride ? external : path.join(request.target, "models"));
-      expect(
-        await fs.readFile(
-          assets.executable(moved.location, configured, "faster-whisper-cpu", "faster-whisper.exe"),
-          "utf8"
-        )
-      ).toBe("cpu-updated");
-      expect(
-        await fs.readFile(
-          assets.executable(
-            moved.location,
-            configured,
-            "faster-whisper-xxl",
-            "Faster-Whisper-XXL/faster-whisper-xxl.exe"
-          ),
-          "utf8"
-        )
-      ).toBe("gpu-program");
-      expect(
-        await fs.readFile(
-          path.join(
-            request.target,
-            "models/runtime-packages/faster-whisper-xxl/Faster-Whisper-XXL/dependency.dll"
-          ),
-          "utf8"
-        )
-      ).toBe("gpu-dependency");
-      expect(
-        await fs.readFile(
-          path.join(
-            moved.retainedCandidates[0],
-            "models/runtime-packages/faster-whisper-cpu/faster-whisper.exe"
-          ),
-          "utf8"
-        )
-      ).toBe("cpu-before");
-      expect(await fs.readFile(path.join(bin, "ffmpeg.exe"), "utf8")).toBe("shared-program");
-      expect(await fs.stat(external).catch(() => null)).toBeNull();
-    }
-  );
 
   it("归档压缩历史仍按可恢复版本收集资源，损坏摘要会失败", async () => {
     const doc = await image("~/.editor/resources/archived.png");

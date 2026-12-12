@@ -177,11 +177,7 @@ export function MoveLibraryDialog({
         </Block>
         <Block heading={t("move.withHeading")}>
           <Facts
-            items={[
-              { text: t("move.withData") },
-              { text: t("move.withModels") },
-              { muted: true, text: t("move.withCustom") },
-            ]}
+            items={[{ text: t("move.withData") }, { muted: true, text: t("move.withCustom") }]}
           />
         </Block>
         {location.layout === "legacy" && (

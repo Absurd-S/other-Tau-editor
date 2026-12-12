@@ -15,7 +15,6 @@ import {
   toast,
 } from "@tau/ui";
 import useSettingStore from "@/stores/useSettingStore";
-import { useSettingsStore } from "@/app/settingsStore";
 import {
   detachLibrary,
   openLibraryDirectory,
@@ -101,7 +100,6 @@ export function LocalDatabasePanel() {
       toast.error(t("detach.failed", { reason: libraryFailure(error).message }));
     }
   };
-  const openModelSettings = () => useSettingsStore.getState().setSection("voice");
 
   const banner =
     outcome === "notSwitched" ? (
@@ -177,16 +175,6 @@ export function LocalDatabasePanel() {
               </div>
               <dl className="text-tau-sm text-ink-2 col-start-2 mt-1 grid gap-0.5 @[560px]:col-span-2">
                 <Fact label={t("database.contains")}>{t("database.containsValue")}</Fact>
-                <Fact label={t("database.models")}>
-                  {t("database.modelsValue")} ·{" "}
-                  <button
-                    type="button"
-                    className="text-accent-text whitespace-nowrap hover:underline"
-                    onClick={openModelSettings}
-                  >
-                    {t("database.modelsLink")}
-                  </button>
-                </Fact>
                 <Fact label={t("database.outside")}>{t("database.outsideValue")}</Fact>
               </dl>
               {retained.length > 0 && (

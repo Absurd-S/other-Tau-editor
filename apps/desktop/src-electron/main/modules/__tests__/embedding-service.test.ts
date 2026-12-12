@@ -51,7 +51,8 @@ describe("embeddingService 本地分支", () => {
         model: "bge-m3",
         dimensions: 2,
       },
-      ["一", "二"]
+      ["一", "二"],
+      { databaseName: "work.db" }
     );
 
     expect(result).toEqual([

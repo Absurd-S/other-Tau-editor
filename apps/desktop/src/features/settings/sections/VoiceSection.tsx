@@ -577,6 +577,7 @@ function SpeakerSettings({
   enabled: boolean;
   onEnabledChange: (enabled: boolean) => void;
 }) {
+  const [removing, setRemoving] = useState(false);
   const [status, setStatus] = useState<DiarizationStatus | null>(null);
   const [progress, setProgress] = useState<{ percent: number; message: string | null } | null>(
     null
@@ -625,15 +626,7 @@ function SpeakerSettings({
         progress={progress ?? undefined}
       >
         {status.installed ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() =>
-              void removeDiarization()
-                .then(refresh)
-                .catch(() => toast.error(voiceText("speakers.removeFailed")))
-            }
-          >
+          <Button size="sm" variant="secondary" onClick={() => setRemoving(true)}>
             {voiceText("speakers.remove")}
           </Button>
         ) : (
@@ -647,6 +640,23 @@ function SpeakerSettings({
           </Button>
         )}
       </DownloadRow>
+      <ConfirmDialog
+        open={removing}
+        onOpenChange={setRemoving}
+        title={voiceText("ui.deleteTranscriptionModel")}
+        context={voiceText("speakers.model")}
+        description={voiceText("ui.downloadItAgainToUseItAfter")}
+        danger
+        confirmText={voiceText("ui.delete")}
+        onConfirm={async () => {
+          try {
+            await removeDiarization();
+            refresh();
+          } catch {
+            toast.error(voiceText("speakers.removeFailed"));
+          }
+        }}
+      />
     </SettingsGroup>
   );
 }

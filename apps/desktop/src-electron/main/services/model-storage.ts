@@ -22,14 +22,15 @@ import {
   stageModelMigration,
   validateModelDirectories,
 } from "./model-storage-migration";
-import { LibraryModelStorage } from "./library-model-storage";
-import { libraryExecution, libraryRegistry } from "./library-storage/host";
+import { SharedModelStorage } from "./shared-model-storage";
+import { libraryRegistry } from "./library-storage/host";
 
 type Directories = Partial<Record<ModelStorageKind, string>>;
 type Retained = Partial<Record<ModelStorageKind, string[]>>;
 export interface StorageHooks {
   beforeChange?(kind: ModelStorageKind): Promise<void>;
   progress?(progress: ModelStorageProgress): void;
+  imported?(): void;
 }
 export interface ModelStoragePersistence {
   directory(kind: ModelStorageKind): string;
@@ -449,12 +450,12 @@ export class ModelStorage {
   }
 }
 
-export const modelStorage = new LibraryModelStorage({
+export const modelStorage = new SharedModelStorage({
   registry: libraryRegistry,
-  execution: libraryExecution,
-  create: (location, persistence) =>
+  catalog: storedModels,
+  create: persistence =>
     new ModelStorage(
-      () => path.join(app.getPath("userData"), "library-model-settings", location.id),
+      () => path.join(app.getPath("userData"), "shared-model-settings"),
       storedModels,
       persistence
     ),

@@ -1,7 +1,6 @@
 import { onReplicaTablesChanged } from "../replica-derived-events";
 import { mkdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { libraryRegistry } from "../../services/library-storage/host";
 import { app, BrowserWindow, ipcMain } from "electron";
 import log from "electron-log";
 import type Database from "better-sqlite3";
@@ -414,7 +413,6 @@ class AssistantMemoryModule {
         ready: config =>
           localInference.isEmbeddingModelReady({
             modelName: config.model,
-            modelDir: libraryRegistry.modelDirectory(name, "embedding"),
           }),
         embed: (config, texts, interactive, signal) =>
           embeddingService.embedTexts(config, texts, { interactive, signal, databaseName: name }),

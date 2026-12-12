@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { registerModelStorageCommands } from "../model-storage-host";
+import { libraryRegistry } from "../library-storage/host";
 import { modelStorage } from "../model-storage";
 
 const transport = vi.hoisted(() => ({
@@ -12,6 +13,7 @@ const transport = vi.hoisted(() => ({
   send: vi.fn(),
   frame: {},
 }));
+vi.mock("../../utils/PathUtil", () => ({ default: { getAppDir: () => transport.directory } }));
 vi.mock("electron", () => ({
   app: { getPath: () => transport.directory },
   shell: { openPath: vi.fn(async () => "") },
@@ -24,13 +26,15 @@ vi.mock("electron", () => ({
 }));
 vi.mock("@/commands/contracts/model-storage", () => ({
   modelStorageCommands: Object.fromEntries(
-    ["read", "inspect", "open", "openRetained", "dismissRetained", "change"].map(name => [
-      name,
-      {
-        register: (handler: (event: unknown, ...args: unknown[]) => unknown) =>
-          transport.handlers.set(name, handler),
-      },
-    ])
+    ["read", "inspect", "open", "openRetained", "dismissRetained", "change", "importPending"].map(
+      name => [
+        name,
+        {
+          register: (handler: (event: unknown, ...args: unknown[]) => unknown) =>
+            transport.handlers.set(name, handler),
+        },
+      ]
+    )
   ),
 }));
 let source: string;
@@ -55,7 +59,10 @@ const input = () => ({
 beforeEach(async () => {
   vi.clearAllMocks();
   transport.directory = await fs.mkdtemp(path.join(os.tmpdir(), "tau-model-storage-host-"));
-  source = path.join(transport.directory, "models");
+  transport.directory = await fs.realpath(transport.directory);
+  await fs.writeFile(path.join(transport.directory, "test.db"), "library");
+  await libraryRegistry.registerLegacy(["test.db"]);
+  source = (await libraryRegistry.initializeModels("test.db")).transcription;
   target = path.join(transport.directory, "target");
   await fs.mkdir(path.join(source, "faster-whisper-base"), { recursive: true });
   await fs.writeFile(path.join(source, "faster-whisper-base/model.bin"), "原模型");
@@ -88,6 +95,7 @@ it("模型正在使用时返回可序列化的忙碌结果，释放后可以重�
         release = resolve;
       })
   );
+  await vi.waitFor(() => expect(typeof release).toBe("function"));
   expect(await call("change", input())).toMatchObject({ success: false, code: "busy" });
   release();
   await running;
