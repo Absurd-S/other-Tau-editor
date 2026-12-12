@@ -1,12 +1,20 @@
 # 更新记录
 
-## 0.77.0
+## 0.78.0
 
-- 实体与记录开放持久资料声明：`storage`标明版本、引用与资源位置，`migrate`接管旧值；宿主只按通用规则保全与事务迁移，不解释插件业务字段。
+最低支持 Tau 桌面端 0.77.0、Android 和 iOS 0.12.0。配套的 `@tau/ui` 0.10.0 新增 `Slider`。插件清单只声明实际支持的平台。
+
+- `@tau/plugins/sync` 的 `SyncProvider` 新增可选的 `listChanges`、`watch` 和 `deleteObjects`。提供方可按游标分页列出变化、监听同步唤醒信号，并按明确路径批量删除对象。已有的五个文件方法保持兼容。
+- 业务事件的 `origin.kind` 新增 `"sync"`。界面和本机索引应响应远端变化，自动化、通知和外部请求应跳过同步回放，避免重复执行。对来源做穷举判断的插件需要处理新分支。
+- 实体描述成功时可返回跨设备稳定的 `identity`，闪卡草稿可通过 `promptContracts` 和 `detailContracts` 携带题面与详解的正文契约。
+
+- 实体与记录可用 `storage` 声明版本、引用与资源位置，用 `migrate` 转换旧值。迁移失败时保留原值供重试。
 
 - `PluginStorage` 与宿主适配器增加可选 `compareAndDelete`，以原子条件删除安全消费旧值；旧宿主不暴露此方法，作者必须检查能力并保留未消费原件。
 
 - 新增可随插件打包的 `@tau/plugins/storage-observer`，观察指定键的初始快照和后续变化；支持前后台、停用取消与失败重试，复用已有存储接口，不要求宿主理解插件业务。
+
+## 0.77.0
 
 - 编辑器块声明 `drag` 支持可选的 `preview(element, editor)` 纯数据摘要函数，并新增导出 `EditorDragPreviewData`、`EditorDragPreviewIcon`、`EditorDragPreviewVariant`、`EditorElementDrag` 与 `EditorElementDragSpec`；外壳、尺寸上限与深浅主题由宿主统一渲染为实体跟随卡，未声明时自动按节点文本、渲染内容或块面板名称兜底。该能力需要 Tau 桌面端 0.76.0 或更新版本，旧版本会忽略 `preview` 字段。用法见随包的 `docs/editor.md`。
 

@@ -7,8 +7,18 @@ import {
   type EditorDragPreviewData,
   type PluginContext,
   type PluginPageProps,
+  type PluginStorageDefinition,
 } from "@tau/plugins";
-import { AnchoredPanel, Button, ConfirmDialog, Popover, SettingRow, TimeField } from "@tau/ui";
+import type { SyncProvider, SyncWatchCallbacks, SyncChangeBatch } from "@tau/plugins/sync";
+import {
+  AnchoredPanel,
+  Button,
+  ConfirmDialog,
+  Popover,
+  SettingRow,
+  Slider,
+  TimeField,
+} from "@tau/ui";
 import { Sparkline } from "@tau/ui/charts";
 import type { PublishSettings } from "@tau/plugins/publish-data";
 import {
@@ -41,6 +51,7 @@ export function floatingUiContract(
   const avoid = () => anchor?.getBoundingClientRect() ?? null;
   return (
     <>
+      <Slider defaultValue={50} marks={[{ value: 50 }]} onValueCommit={value => value.toFixed()} />
       <Sparkline data={[1, 2, 3]} />
       <AnchoredPanel anchor={anchor} avoid={avoid} followAnchor>
         选项
@@ -130,6 +141,7 @@ export function objectEventContract(context: import("@tau/plugins").PluginContex
   const handle = context.events.on(
     ["todo-list.created", "todo-list.updated", "todo-list.deleted"],
     event => {
+      if (event.origin.kind === "sync") return;
       const id: string = event.id;
       void context.data.todoLists.get(id);
     }
@@ -192,3 +204,19 @@ export function editorDragPreviewContract() {
     render: ({ attributes, children }) => <div {...attributes}>{children}</div>,
   });
 }
+
+export async function syncContract(provider: SyncProvider, callbacks: SyncWatchCallbacks) {
+  const watcher = await provider.watch?.(callbacks);
+  try {
+    const batch: SyncChangeBatch | undefined = await provider.listChanges?.();
+    const result = await provider.deleteObjects?.(["expired"]);
+    return { cursor: batch?.cursor, deleted: result?.deleted };
+  } finally {
+    await watcher?.close();
+  }
+}
+
+export const storedRecord: PluginStorageDefinition = {
+  version: 2,
+  migrate: input => ({ value: { original: input.raw } }),
+};
