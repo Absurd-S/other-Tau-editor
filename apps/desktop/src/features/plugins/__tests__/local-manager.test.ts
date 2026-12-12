@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { definePlugin } from "@tau/plugins";
-import { createMemoryStorage, PluginHost } from "@tau/plugins/host";
+import {
+  createMemoryStorage,
+  PluginHost,
+  type PluginStorageValuesAdapter,
+} from "@tau/plugins/host";
 import type { DesktopPluginPackage as DevelopmentPluginPackage } from "../../../../shared/plugin-package";
 import { LocalPluginManager, localPluginStateKey } from "@/app/plugins/local-manager";
 import type { LocalPluginScan } from "@/types/plugin-local";
@@ -41,9 +45,10 @@ function artifact(id = "test.local", version = "1.0.0"): DevelopmentPluginPackag
 function setup(
   scan: () => Promise<LocalPluginScan>,
   workspaceId = "A",
-  remove = vi.fn<(id: string) => Promise<void>>(async () => undefined)
+  remove = vi.fn<(id: string) => Promise<void>>(async () => undefined),
+  storageValues?: PluginStorageValuesAdapter
 ) {
-  const host = new PluginHost({ workspaceId, storage: createMemoryStorage() });
+  const host = new PluginHost({ workspaceId, storage: createMemoryStorage(), storageValues });
   hosts.push(host);
   host.registerTrusted(
     definePlugin({
@@ -303,6 +308,41 @@ it("热更新激活失败恢复旧实例，旧代命令不重复登记", async (
   expect(await host.executeCommand("test.local:run")).toBe("1.0.0");
   expect(host.listCommands()).toHaveLength(1);
   expect(manager.error("test.local")).toContain("已恢复旧版本");
+});
+it("热更新部分迁移后失败不恢复旧代码，用户重试只处理未提交的页", async () => {
+  let entries = snapshot(artifact());
+  const pending = ["first", "second"];
+  let blocked = true;
+  const { manager, host } = setup(async () => entries, "A", undefined, {
+    pending: async () =>
+      pending.slice(0, 1).map(id => ({ id, raw: "{}", revision: id, version: 0 })),
+    async commit(_context, _scope, _declaration, updates) {
+      const row = updates[0].original;
+      if (row.id === "second" && blocked) {
+        blocked = false;
+        throw new Error("resource unavailable");
+      }
+      if (row.id !== pending[0]) throw new Error("repeated migration");
+      pending.shift();
+    },
+  });
+  await manager.refresh();
+  await manager.enable("test.local");
+  const next = artifact("test.local", "1.1.0");
+  next.code = next.code.replace(
+    "activate(ctx){",
+    "activate(ctx){ctx.records.registerCollection({name:'clips',storage:{version:1,migrate(){return {value:{}}}}});"
+  );
+  entries = snapshot(next);
+  await manager.refresh();
+  await manager.refresh();
+  expect(host.getState("test.local")).toBe("failed");
+  expect(host.getFailure("test.local")).toBe("migration-failed");
+  expect(host.listCommands()).toEqual([]);
+  expect(pending).toEqual(["second"]);
+  await manager.enable("test.local");
+  expect(pending).toEqual([]);
+  expect(await host.executeCommand("test.local:run")).toBe("1.1.0");
 });
 it("旧实例清理失败隔离身份，不加载更新或绕过重启要求", async () => {
   const previous = artifact();

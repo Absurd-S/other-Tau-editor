@@ -1,3 +1,4 @@
+import type { PluginRestartReasons } from "@tau/plugins/host";
 import { mobileLocaleSource } from "../../services/i18n";
 import { PluginAppActionHost } from "../../features/plugins/PluginAppActionHost";
 import { listen } from "@tauri-apps/api/event";
@@ -47,7 +48,7 @@ const PENDING_ENVIRONMENT: PluginEnvironment = {
   input: { coarsePointer: true, finePointer: false },
 };
 let cleanup: Promise<unknown> = Promise.resolve();
-const restartRequired = new Set<string>();
+const restartRequired: PluginRestartReasons = new Map();
 
 function MobilePluginAppHost({ app }: { app: MobileAppAdapter }) {
   const request = useSyncExternalStore(app.subscribe, app.getSnapshot);

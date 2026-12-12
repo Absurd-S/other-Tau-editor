@@ -35,6 +35,10 @@ export function usePluginControl(runtime: DesktopPluginRuntime, plugin: Installe
   return {
     busy: managing,
     error: failure ? (failure.cause instanceof Error ? failure.cause.message : t(failure.key)) : "",
+    retry:
+      state === "failed" && plugin.enabled && plugin.info.failure
+        ? () => run(() => manager.enable(id), "common.actionFailed")
+        : undefined,
     canToggle:
       !plugin.packageKind &&
       !managing &&

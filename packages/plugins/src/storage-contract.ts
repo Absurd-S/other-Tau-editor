@@ -6,6 +6,7 @@ import {
   type PluginStorageScope,
   type PluginStorageUpdate,
 } from "@tau/db-schema/plugin-storage";
+import type { ActivationMigrations } from "./lifecycle";
 import type { PluginContext } from "./contract";
 import { copyJson } from "./values";
 export type {
@@ -27,7 +28,9 @@ export interface PluginStorageValuesAdapter {
     context: PluginContext,
     scope: PluginStorageScope,
     declaration: PluginStorageDeclaration,
-    updates: readonly PluginStorageUpdate[]
+    updates: readonly PluginStorageUpdate[],
+    /** 已准备的行数，处理大文件分片时可报告相同计数。整页提交成功以返回值为准。 */
+    onPrepared?: (count: number) => void
   ): Promise<void>;
 }
 
@@ -46,7 +49,8 @@ export async function preparePluginStorageValues(
   context: PluginContext,
   scope: PluginStorageScope,
   definition: PluginStorageDefinition,
-  adapter: PluginStorageValuesAdapter | undefined
+  adapter: PluginStorageValuesAdapter | undefined,
+  migrations?: ActivationMigrations
 ): Promise<void> {
   if (!adapter) throw new Error("当前宿主不支持插件存储声明与迁移");
   const declaration = readPluginStorageDeclaration(definition),
@@ -93,7 +97,11 @@ export async function preparePluginStorageValues(
         migrated: { value, ...(result.key === undefined ? {} : { key: result.key }) },
       });
     }
-    await adapter.commit(context, scope, declaration, updates);
+    if (migrations)
+      await migrations.commit(updates.length, progress =>
+        adapter.commit(context, scope, declaration, updates, progress)
+      );
+    else await adapter.commit(context, scope, declaration, updates);
     context.signal.throwIfAborted();
   }
 }

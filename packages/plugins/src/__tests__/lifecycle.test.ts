@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { definePlugin, type PluginContext, type PluginInstance } from "../index";
-import { createMemoryStorage, PluginHost } from "../host";
+import {
+  createMemoryStorage,
+  PluginHost,
+  type PluginStorageValuesAdapter,
+  type PluginRestartReasons,
+} from "../host";
 
 const id = "example.lifecycle";
 function deferred() {
@@ -12,11 +17,16 @@ function deferred() {
   });
   return { promise, resolve, reject };
 }
-function setup(create: () => PluginInstance, restartRequired = new Set<string>()) {
+function setup(
+  create: () => PluginInstance,
+  restartRequired: PluginRestartReasons = new Map(),
+  storageValues?: PluginStorageValuesAdapter
+) {
   const host = new PluginHost({
     workspaceId: "A",
     storage: createMemoryStorage(),
     restartRequired,
+    storageValues,
   });
   const plugin = definePlugin({ id, name: "生命周期样本", version: "1.0.0", create });
   host.registerTrusted(plugin);
@@ -27,6 +37,129 @@ beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
 describe("生命周期期限与异常恢复", () => {
+  // 播客首次导入历史音频时，单页提交超过了普通激活的期限。
+  it("宿主持续准备资源时等待整页提交，提交前不开放命令", async () => {
+    const gate = deferred();
+    let prepared: ((count: number) => void) | undefined;
+    let saved = false;
+    const { host } = setup(
+      () => ({
+        activate(ctx) {
+          ctx.commands.register({ id: "run", title: "执行", run: () => 1 });
+          ctx.records.registerCollection({
+            name: "clips",
+            storage: { version: 1, migrate: () => ({ value: {} }) },
+          });
+        },
+      }),
+      new Map(),
+      {
+        pending: async () =>
+          saved ? [] : ["a", "b"].map(id => ({ id, raw: "{}", revision: id, version: 0 })),
+        async commit(_ctx, _scope, _declaration, _updates, progress) {
+          prepared = progress;
+          await gate.promise;
+          saved = true;
+        },
+      }
+    );
+    const enabling = host.enable(id);
+    await vi.advanceTimersByTimeAsync(90_000);
+    prepared?.(0);
+    await vi.advanceTimersByTimeAsync(90_000);
+    prepared?.(1);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(host.listPlugins()[0]).toMatchObject({
+      state: "activating",
+      migration: { prepared: 1, total: 2, committed: 0 },
+    });
+    expect(host.listCommands()).toEqual([]);
+    gate.resolve();
+    await enabling;
+    expect(await host.executeCommand(id + ":run")).toBe(1);
+    expect(host.listPlugins()[0]?.migration).toBeUndefined();
+    await host.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("并发迁移只暂停一次计时，最后一页提交后继续消耗激活剩余时间", async () => {
+    const gates = new Map([
+      ["a", deferred()],
+      ["b", deferred()],
+    ]);
+    const { host } = setup(
+      () => ({
+        async activate(ctx) {
+          await new Promise(resolve => setTimeout(resolve, 6_000));
+          for (const name of gates.keys())
+            ctx.records.registerCollection({
+              name,
+              storage: { version: 1, migrate: () => ({ value: {} }) },
+            });
+          await new Promise(() => undefined);
+        },
+      }),
+      new Map(),
+      {
+        pending: async (_ctx, scope) =>
+          gates.has(scope.name) ? [{ id: "1", raw: "{}", revision: "r", version: 0 }] : [],
+        async commit(_ctx, scope) {
+          await gates.get(scope.name)?.promise;
+          gates.delete(scope.name);
+        },
+      }
+    );
+    const failure = expect(host.enable(id)).rejects.toThrow("激活超时");
+    await vi.advanceTimersByTimeAsync(26_000);
+    gates.get("a")?.resolve();
+    await vi.advanceTimersByTimeAsync(20_000);
+    gates.get("b")?.resolve();
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(host.getState(id)).toBe("activating");
+    await vi.advanceTimersByTimeAsync(1);
+    await failure;
+    expect(host.listPlugins()[0]?.failure).toBe("activation-timeout");
+    await host.dispose();
+  });
+
+  it.each(["停用", "停滞"])(
+    "迁移%s后有界结束，未确认的迟到提交不能继续迁移或恢复实例",
+    async mode => {
+      const gate = deferred();
+      const { host, plugin } = setup(
+        () => ({
+          activate(ctx) {
+            ctx.records.registerCollection({
+              name: "clips",
+              storage: { version: 1, migrate: () => ({ value: {} }) },
+            });
+          },
+        }),
+        new Map(),
+        {
+          pending: async () => [{ id: "1", raw: "{}", revision: "r", version: 0 }],
+          commit: () => gate.promise,
+        }
+      );
+      const failure = expect(host.enable(id)).rejects.toThrow("迁移");
+      await vi.advanceTimersByTimeAsync(20_000);
+      const disabling = mode === "停用" ? host.disable(id) : undefined;
+      await vi.advanceTimersByTimeAsync(mode === "停用" ? 5_000 : 120_000);
+      await failure;
+      await disabling;
+      gate.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await host.unregister(id);
+      host.registerTrusted(plugin);
+      expect(host.listPlugins()[0]).toMatchObject({
+        state: "restart-required",
+        failure: "migration-unconfirmed",
+      });
+      await host.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  );
+
   it("激活挂起到期退出，清除贡献；迟到激活不能复活，重新登记仍要求重启", async () => {
     const gate = deferred();
     const cleaned = vi.fn();

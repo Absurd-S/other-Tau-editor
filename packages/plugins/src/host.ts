@@ -172,6 +172,8 @@ import { bindPluginServices, type PluginServices } from "./services";
 export { bindPluginServices } from "./services";
 import {
   ACTIVATION_TIMEOUT_MS,
+  ActivationMigrations,
+  type MigrationProgress,
   CLEANUP_TIMEOUT_MS,
   LifecycleTimeoutError,
   waitForLifecycle,
@@ -1390,7 +1392,13 @@ export type PluginContributionKind =
   | "notebook-output"
   | "importer";
 
+type MigrationFailure = "migration-failed" | "activation-after-migration";
+type RestartReason = "cleanup-unconfirmed" | "migration-unconfirmed" | "activation-timeout";
+export type PluginRestartReasons = Map<string, RestartReason>;
+
 export interface PluginInfo {
+  migration?: MigrationProgress;
+  failure?: RestartReason | MigrationFailure;
   backend?: import("./package").PluginBackendManifest;
   id: string;
   name: string;
@@ -1404,6 +1412,8 @@ export interface PluginInfo {
 }
 
 interface Activation {
+  migrations: ActivationMigrations;
+  migrationFailed?: boolean;
   messages?: I18nDefinition;
   i18n?: I18nRuntime;
   context?: PluginContext;
@@ -1462,6 +1472,7 @@ interface Entry {
   bindWindows?: WindowBinding;
   state: PluginState;
   activation?: Activation;
+  migrationFailure?: MigrationFailure;
   pending: Promise<void>;
   removing?: boolean;
   error?: string;
@@ -1589,7 +1600,7 @@ export class PluginHost {
   private disposal?: Promise<void>;
   private revision = 0;
   private readonly listeners = new Set<() => void>();
-  private readonly restartRequired: Set<string>;
+  private readonly restartRequired: PluginRestartReasons;
   private readonly unsubscribeEnvironment: (() => void) | undefined;
   private readonly environmentSource: PluginEnvironmentSource | undefined;
 
@@ -1699,7 +1710,7 @@ export class PluginHost {
       ) => Promise<Response>;
       services?: PluginServices;
       /** 同一运行环境重建宿主时共享，避免旧副作用未结束就重启插件。 */
-      restartRequired?: Set<string>;
+      restartRequired?: PluginRestartReasons;
     }
   ) {
     if (!options.workspaceId.trim()) throw new Error("插件宿主需要明确的工作区身份");
@@ -1715,7 +1726,7 @@ export class PluginHost {
         ? { environment: snapshotPluginEnvironment(options.environment) }
         : {}),
     });
-    this.restartRequired = options.restartRequired ?? new Set();
+    this.restartRequired = options.restartRequired ?? new Map();
     let locale = this.environmentSource?.getSnapshot().locale;
     this.unsubscribeEnvironment = this.environmentSource?.subscribe(() => {
       const next = this.environmentSource?.getSnapshot().locale;
@@ -1799,8 +1810,17 @@ export class PluginHost {
     return Object.fromEntries([...entry.activation.contributions].filter(([, count]) => count > 0));
   }
 
+  getFailure(id: string): PluginInfo["failure"] {
+    return this.restartRequired.get(id) ?? this.entry(id).migrationFailure;
+  }
+
   listPlugins(): PluginInfo[] {
-    return [...this.entries.values()].map(({ metadata, state, error }) => ({
+    return [...this.entries.values()].map(({ metadata, state, error, activation }) => ({
+      migration:
+        state === "activating" && activation?.migrations.pending
+          ? activation.migrations.progress
+          : undefined,
+      failure: this.getFailure(metadata.id),
       id: metadata.id,
       name: metadata.name,
       version: metadata.version,
@@ -1819,13 +1839,19 @@ export class PluginHost {
     return this.enqueue(entry, async () => {
       this.assertOpen();
       if (entry.removing) throw new Error("插件正在注销");
-      if (this.restartRequired.has(id)) throw new Error("插件清理未能确认完成，请重启应用后再启用");
+      const reason = this.restartRequired.get(id);
+      if (reason === "activation-timeout") throw new Error("插件激活超时，需要重启应用");
+      if (reason === "migration-unconfirmed")
+        throw new Error("插件数据迁移结果未确认，需要重启应用");
+      if (reason) throw new Error("插件清理未能确认完成，请重启应用后再启用");
       if (entry.state === "active") return;
       entry.error = undefined;
+      entry.migrationFailure = undefined;
       entry.state = "activating";
       this.changed();
       try {
         const activation: Activation = {
+          migrations: new ActivationMigrations(),
           controller: new AbortController(),
           resources: [],
           contributions: new Map(),
@@ -1896,7 +1922,9 @@ export class PluginHost {
           },
           Date.now() + ACTIVATION_TIMEOUT_MS,
           "激活",
-          activation.controller.signal
+          activation.controller.signal,
+          activation.migrations,
+          () => this.changed()
         );
         this.assertActive(entry, activation);
         for (const validate of activation.beforeActivated.splice(0)) validate();
@@ -1904,7 +1932,13 @@ export class PluginHost {
         for (const commit of activation.onActivated.splice(0)) commit();
         this.changed();
       } catch (error) {
-        if (error instanceof LifecycleTimeoutError) this.restartRequired.add(id);
+        const activation = entry.activation;
+        if (activation?.migrations.pending) this.restartRequired.set(id, "migration-unconfirmed");
+        else if (error instanceof LifecycleTimeoutError)
+          this.restartRequired.set(id, "activation-timeout");
+        if (activation?.migrationFailed) entry.migrationFailure = "migration-failed";
+        else if (activation?.migrations.progress)
+          entry.migrationFailure = "activation-after-migration";
         const errors = await this.cleanup(entry);
         entry.state = this.restartRequired.has(id) ? "restart-required" : "failed";
         entry.error = error instanceof Error ? error.message : "插件激活失败";
@@ -1924,7 +1958,10 @@ export class PluginHost {
       const errors = await this.cleanup(entry);
       entry.state = this.restartRequired.has(id) ? "restart-required" : "disabled";
       if (errors.length) entry.error = "插件部分清理失败，需要重启应用";
-      else if (entry.state === "disabled") entry.error = undefined;
+      else if (entry.state === "disabled") {
+        entry.error = undefined;
+        entry.migrationFailure = undefined;
+      }
       this.changed();
       if (errors.length) throw new AggregateError(errors, "插件已停用，但部分清理失败");
     });
@@ -2070,10 +2107,13 @@ export class PluginHost {
         context,
         scope,
         definition,
-        this.options.storageValues
+        this.options.storageValues,
+        entry.state === "activating" ? activation.migrations : undefined
       );
       migrations.set(JSON.stringify(scope), task);
-      void task.catch(() => undefined);
+      void task.catch(() => {
+        activation.migrationFailed = true;
+      });
     };
     const entityKindDefinitions = new Map<string, PluginOwnEntityKind>();
     const recordCollections = new Map<
@@ -5253,7 +5293,7 @@ export class PluginHost {
     }
     activation.i18n?.dispose();
     entry.activation = undefined;
-    if (errors.length) this.restartRequired.add(entry.metadata.id);
+    if (errors.length) this.restartRequired.set(entry.metadata.id, "cleanup-unconfirmed");
     return errors;
   }
 

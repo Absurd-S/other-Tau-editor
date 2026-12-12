@@ -1,3 +1,4 @@
+import type { CommandContext } from "@tau/rpc";
 import type Database from "better-sqlite3";
 import { basename } from "node:path";
 import {
@@ -67,11 +68,23 @@ export default class PluginStorageTable {
     input: Scope & {
       declaration: PluginStorageDeclaration;
       updates: readonly PluginStorageUpdate[];
-    }
+      progressId?: string;
+    },
+    context?: CommandContext
   ) {
     this.check(db, input);
     const updates: PluginStorageUpdate[] = [];
-    for (const update of input.updates)
+    let reportedAt = Date.now();
+    const report = (interval: number) => {
+      if (!input.progressId || !context || Date.now() - reportedAt < interval) return;
+      reportedAt = Date.now();
+      try {
+        context.broadcastAll("plugin-storage:prepared", input.progressId, updates.length);
+      } catch {
+        console.warn("插件存储迁移进度通知失败");
+      }
+    };
+    for (const update of input.updates) {
       updates.push({
         original: update.original,
         migrated: {
@@ -80,10 +93,16 @@ export default class PluginStorageTable {
             db,
             update.migrated.value,
             input.declaration,
-            () => this.check(db, input)
+            () => {
+              this.check(db, input);
+              // 单个大文件可能跨越多次分片读写，期间不增加已准备的记录数。
+              report(10_000);
+            }
           ),
         },
       });
+      report(updates.length === input.updates.length ? 0 : 200);
+    }
     this.check(db, input);
     return commitPluginStorageValues(
       db,

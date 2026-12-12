@@ -1,5 +1,5 @@
 import { categoryLabel, installedPluginError } from "../display";
-import { STATE_LABELS, STATIC_PACKAGE_LABELS } from "../display";
+import { installedPluginState, STATIC_PACKAGE_LABELS } from "../display";
 import {
   pluginTranslator,
   pluginNumber,
@@ -668,10 +668,7 @@ export function InstalledRow({
   const [uninstalling, setUninstalling] = useState(false);
   const { info } = plugin;
   const displayName = resolvePluginMetadata(info, locale).name;
-  const error =
-    plugin.info.state === "restart-required"
-      ? installedPluginError(plugin)
-      : control.error || installedPluginError(plugin) || plugin.update?.error;
+  const error = installedPluginError(plugin, control.error);
   return (
     <>
       <div
@@ -698,7 +695,7 @@ export function InstalledRow({
             <p className="text-tau-meta text-ink-2 truncate">
               {plugin.packageKind
                 ? STATIC_PACKAGE_LABELS[plugin.packageKind].state
-                : STATE_LABELS[info.state]}
+                : installedPluginState(info)}
             </p>
           )}
         </div>
@@ -707,6 +704,11 @@ export function InstalledRow({
           onClick={event => event.stopPropagation()}
         >
           {plugin.update?.pendingVersion && <StagedChip version={plugin.update.pendingVersion} />}
+          {control.retry && (
+            <Button variant="ghost" size="sm" disabled={control.busy} onClick={control.retry}>
+              {t("common.retry")}
+            </Button>
+          )}
           {plugin.packageKind ? (
             <span className="text-tau-meta text-ink-2">
               {STATIC_PACKAGE_LABELS[plugin.packageKind].kind}

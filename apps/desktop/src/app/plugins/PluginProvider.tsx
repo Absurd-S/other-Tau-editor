@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
-import { createBrowserStorage } from "@tau/plugins/host";
+import { createBrowserStorage, type PluginRestartReasons } from "@tau/plugins/host";
 import { desktopPluginEnvironment } from "./environment";
 import { usePage } from "@/page/PageProvider";
 import useSettingStore from "@/stores/useSettingStore";
@@ -54,7 +54,7 @@ import { bindPackageWindows } from "./package-loader";
 import { connectPluginWindowEnvironment } from "./windows";
 import { beginAgentExtensions } from "@/services/agent-extensions";
 
-const restartRequired = new Set<string>();
+const restartRequired: PluginRestartReasons = new Map();
 
 const markMediaReady = () => {
   rendererVideoRegistry.markReady();

@@ -67,7 +67,6 @@ export interface InstalledPlugin {
   enabled: boolean;
   /** 宿主或管理器报告的错误；需要用户处理的插件置顶展示。 */
   error?: string;
-  errorCode?: "cleanup-unconfirmed";
 }
 
 function pluginSource(runtime: DesktopPluginRuntime, id: string): PluginSourceKind {
@@ -91,10 +90,7 @@ export function installedPlugins(runtime: DesktopPluginRuntime): InstalledPlugin
     const source = pluginSource(runtime, info.id);
     const local = runtime.local?.owns(info.id) ? runtime.local : undefined;
     const origin = local?.source(info.id);
-    const error =
-      info.state === "restart-required"
-        ? "插件清理未能确认完成，请重启应用后再启用。已保存的数据保留。"
-        : (local?.error(info.id) ?? info.error);
+    const error = info.migration ? undefined : (local?.error(info.id) ?? info.error);
     return {
       packageKind: runtime.local?.isTemplate(info.id)
         ? "template"
@@ -111,13 +107,14 @@ export function installedPlugins(runtime: DesktopPluginRuntime): InstalledPlugin
           ? local.enabled(info.id)
           : Boolean(info.state === "active" || runtime.local?.enabled(info.id)),
       error,
-      errorCode: info.state === "restart-required" ? "cleanup-unconfirmed" : undefined,
     };
   });
 }
 
 export const needsAttention = (plugin: InstalledPlugin) =>
-  Boolean(plugin.error) || plugin.info.state === "failed" || Boolean(plugin.update?.blocked);
+  Boolean(plugin.error || plugin.info.failure) ||
+  plugin.info.state === "failed" ||
+  Boolean(plugin.update?.blocked);
 
 /** 插件中心卡片与详情页安装按钮的状态，同一按钮位按此切换。 */
 export type InstallState =

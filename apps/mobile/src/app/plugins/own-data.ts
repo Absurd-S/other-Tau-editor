@@ -145,10 +145,10 @@ export function createMobileOwnData(
       await ready(context);
       return raw(context, "plugin_own_read", { method: "storage.pending", scope, version });
     },
-    async commit(context, scope, declaration, updates) {
+    async commit(context, scope, declaration, updates, onPrepared) {
       await ready(context);
       const prepared = [];
-      for (const update of updates)
+      for (const update of updates) {
         prepared.push({
           ...update,
           migrated: {
@@ -156,6 +156,8 @@ export function createMobileOwnData(
             value: await prepareValue(context, update.migrated.value, declaration),
           },
         });
+        onPrepared?.(prepared.length);
+      }
       await raw(context, "plugin_own_write", {
         method: "storage.commit",
         scope,

@@ -2,7 +2,7 @@ import { versionNote, installedPluginError } from "../display";
 import {
   CONTRIBUTION_HINTS,
   CONTRIBUTION_LABELS,
-  STATE_LABELS,
+  installedPluginState,
   STATIC_PACKAGE_LABELS,
 } from "../display";
 import { pluginTranslator, usePluginI18n } from "@/features/plugins/i18n";
@@ -293,7 +293,7 @@ function Header({
               <span>
                 {plugin.packageKind
                   ? STATIC_PACKAGE_LABELS[plugin.packageKind].state
-                  : STATE_LABELS[plugin.info.state]}
+                  : installedPluginState(plugin.info)}
               </span>
             )}
           </div>
@@ -334,10 +334,7 @@ function InstalledActions({
   const [uninstalling, setUninstalling] = useState(false);
   const { navigator } = usePage();
   const state = entry ? installState(entry, plugin, plugin.update) : undefined;
-  const error =
-    plugin.info.state === "restart-required"
-      ? installedPluginError(plugin)
-      : control.error || installedPluginError(plugin) || plugin.update?.error;
+  const error = installedPluginError(plugin, control.error);
   return (
     <div className="flex flex-none flex-col items-end gap-1.5">
       <div className="flex items-center gap-2">
@@ -345,6 +342,11 @@ function InstalledActions({
           <StagedChip version={plugin.update.pendingVersion} />
         ) : (
           state?.kind === "update" && <InstallButton name={displayName} state={state} />
+        )}
+        {control.retry && (
+          <Button variant="ghost" size="sm" disabled={control.busy} onClick={control.retry}>
+            {t("common.retry")}
+          </Button>
         )}
         {plugin.packageKind ? (
           <span className="text-tau-meta text-ink-2">

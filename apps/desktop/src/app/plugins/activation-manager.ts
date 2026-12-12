@@ -62,8 +62,10 @@ export class PluginActivationManager {
             if (value !== null && value !== "true" && value !== "false")
               throw new Error("插件启用状态损坏，请手动启用或停用以重新保存");
             this.desired.set(id, value === "true");
-            if (value === "true") await this.host.enable(id);
-            else if (this.host.getState(id) !== "disabled") await this.host.disable(id);
+            if (value === "true") {
+              // 重新扫描不能代替用户重试失败的迁移。
+              if (!this.host.getFailure(id)) await this.host.enable(id);
+            } else if (this.host.getState(id) !== "disabled") await this.host.disable(id);
           })
         )
     );

@@ -274,9 +274,16 @@ export class LocalPluginManager {
       await this.host.unregister(id);
       this.assertOpen();
       registerPluginPackage(this.host, next.manifest, next.load, this.getModules);
-      if (active) await this.host.enable(id);
-      this.assertOpen();
       this.records.set(id, next);
+      if (active) {
+        try {
+          await this.host.enable(id);
+        } catch (error) {
+          // 已经接纳的迁移页不能交给旧版代码继续写入。
+          if (!this.host.getFailure(id)) throw error;
+        }
+      }
+      this.assertOpen();
     } catch (error) {
       this.assertOpen();
       let recoveryError: unknown;

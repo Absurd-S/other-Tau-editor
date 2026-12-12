@@ -60,6 +60,7 @@ import {
   type EntitiesAdapter,
   type RecordsAdapter,
   type PluginStorageValuesAdapter,
+  type PluginRestartReasons,
   type LinksAdapter,
   type TransactionAdapter,
   type EventsAdapter,
@@ -252,7 +253,7 @@ export class DesktopPluginRuntime {
       listRetainedData?: () => Promise<RetainedPluginData[]>;
       /** 卸载并清除数据时删除插件在当前库的私有存储 */
       purgeStorage?: (pluginId: string) => Promise<void>;
-      restartRequired?: Set<string>;
+      restartRequired?: PluginRestartReasons;
     }
   ) {
     this.agentServices = connectAgentServiceRenderer({

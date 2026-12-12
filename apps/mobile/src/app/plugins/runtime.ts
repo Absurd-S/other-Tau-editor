@@ -7,7 +7,12 @@ import type { PluginWebSocket } from "@tau/plugins";
 import { RendererSyncRegistry, RendererUploadRegistry } from "@tau/plugins/provider-host";
 import { copyJson } from "@tau/plugins/host";
 import { getMobileSettingSnapshot } from "../../services/mobileSettingsBridge";
-import { PluginHost, normalizePageParams, type StorageAdapter } from "@tau/plugins/host";
+import {
+  PluginHost,
+  normalizePageParams,
+  type StorageAdapter,
+  type PluginRestartReasons,
+} from "@tau/plugins/host";
 import { ContentPluginRegistry } from "@tau/plugins/content";
 import { evaluatePortablePluginPackage, getPluginNodeTypes } from "@tau/plugins/rendering";
 import type { PluginEnvironmentSource } from "@tau/plugins/environment-host";
@@ -111,7 +116,7 @@ export class MobilePluginRuntime {
     readonly workspaceId: string,
     readonly navigator: Pick<Navigator, "push">,
     readonly appVersion: string,
-    restartRequired?: Set<string>
+    restartRequired?: PluginRestartReasons
   ) {
     this.host = new PluginHost({
       materialActionFeedback: {

@@ -114,7 +114,7 @@ export const SOURCE_LABELS: Record<PluginSourceKind, string> = {
     return t("source.zip");
   },
 };
-export const STATE_LABELS: Record<PluginInfo["state"], string> = {
+const STATE_LABELS: Record<PluginInfo["state"], string> = {
   get disabled() {
     return t("state.disabled");
   },
@@ -159,8 +159,34 @@ export function categoryLabel(id: string): string {
     ? t(key as PluginMessageKey)
     : id;
 }
-export function installedPluginError(plugin: InstalledPlugin): string | undefined {
-  return plugin.errorCode === "cleanup-unconfirmed" ? t("error.cleanupUnconfirmed") : plugin.error;
+export function installedPluginState(info: PluginInfo): string {
+  if (!info.migration) return STATE_LABELS[info.state];
+  const { prepared, total, committed } = info.migration;
+  return t("state.migrating", {
+    prepared: prepared - committed,
+    total: total - committed,
+    committed,
+  });
+}
+
+export function installedPluginError(
+  plugin: InstalledPlugin,
+  controlError: string
+): string | undefined {
+  if (plugin.info.migration) return;
+
+  switch (plugin.info.failure) {
+    case "activation-timeout":
+      return t("error.activationTimeout");
+    case "migration-unconfirmed":
+      return t("error.migrationUnconfirmed");
+    case "cleanup-unconfirmed":
+      return t("error.cleanupUnconfirmed");
+    case "migration-failed":
+      return t("error.migrationFailed", { reason: plugin.info.error ?? t("common.actionFailed") });
+    default:
+      return controlError || plugin.error || plugin.update?.error;
+  }
 }
 export function versionNote(note: VersionNote, locale: string): string {
   if (note.kind === "requires-app") return t("version.requiresApp", { version: note.version });
