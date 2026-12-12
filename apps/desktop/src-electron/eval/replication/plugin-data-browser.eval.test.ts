@@ -13,7 +13,6 @@ import declarations from "@tau/db-schema/schema/main/60_plugin.replication";
 import {
   auditMainReplicationCatalog,
   requireMainReplicationPolicies,
-  MainReplicationNotReady,
 } from "@tau/db-schema/main-replication";
 import {
   compileReplicationProfile,
@@ -125,7 +124,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
     db.exec("INSERT INTO plugin_ref_grants VALUES('capture-business','card','1',1,1)");
     const catalog = readReplicationCatalog(db),
       audit = auditMainReplicationCatalog(catalog);
-    expect(() => requireMainReplicationPolicies(catalog)).toThrow(MainReplicationNotReady);
+    expect(requireMainReplicationPolicies(catalog)).toEqual(audit.policies);
     const policies: Record<string, TablePolicy> = fullProfile
       ? audit.policies
       : Object.fromEntries(catalog.map(table => [table.name, { scope: "local" }]));

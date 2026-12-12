@@ -11,7 +11,6 @@ import {
 import { ReplicaStore } from "@tau/database-replication/store";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import {
-  assertMainReplicationRelease,
   auditMainReplicationCatalog,
   MainReplicationNotReady,
   requireMainReplicationPolicies,
@@ -544,21 +543,6 @@ it("普通新表通过持有引用声明参与计数，移动与回滚遵循实�
   }
 });
 
-it("单表声明之外的全局总验收仍独立阻止普通启用", () => {
-  let failure: unknown;
-  try {
-    assertMainReplicationRelease();
-  } catch (error) {
-    failure = error;
-  }
-  expect(failure).toBeInstanceOf(MainReplicationNotReady);
-  if (!(failure instanceof MainReplicationNotReady)) throw new Error("release gate missing");
-  expect(failure.issues.every(issue => issue.code === "release-gate" && issue.table === "*")).toBe(
-    true
-  );
-  expect(failure.issues.length).toBeGreaterThan(0);
-});
-
 it("新增但未分类的主库表明确阻止启用，不把部分资料声明当作全部覆盖", () => {
   const database = new Database(":memory:");
   try {
@@ -568,6 +552,7 @@ it("新增但未分类的主库表明确阻止启用，不把部分资料声明�
     expect(catalog.length).toBeGreaterThan(0);
     expect(baseline.classified).toBeGreaterThan(0);
     expect(baseline.total).toBe(catalog.length);
+    expect(requireMainReplicationPolicies(catalog)).toEqual(baseline.policies);
     database.exec(
       "CREATE TABLE unreviewed_probe(id INTEGER PRIMARY KEY AUTOINCREMENT,payload TEXT)"
     );

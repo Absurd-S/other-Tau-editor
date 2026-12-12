@@ -40,7 +40,7 @@ import {
 } from "../../main/modules/task-assistant/recurrence";
 import {
   requireMainReplicationPolicies,
-  MainReplicationNotReady,
+  auditMainReplicationCatalog,
 } from "@tau/db-schema/main-replication";
 
 const stores: ReplicaStore[] = [];
@@ -152,7 +152,7 @@ function id(db: Database.Database, table: string, title: string) {
   return row;
 }
 
-it("待办与日历声明连同正文目标可编译，但未完成的全库契约仍明确拒绝正式启用", async () => {
+it("待办与日历声明连同正文目标可编译，完整目录通过正式准入", async () => {
   const db = new Database(":memory:");
   ensureMainSchema(db);
   try {
@@ -186,7 +186,9 @@ it("待办与日历声明连同正文目标可编译，但未完成的全库契�
       )
     ).toBe(true);
     expect(task?.fields.some(field => field.reference?.table === "contents")).toBe(true);
-    expect(() => requireMainReplicationPolicies(catalog)).toThrow(MainReplicationNotReady);
+    expect(requireMainReplicationPolicies(catalog)).toEqual(
+      auditMainReplicationCatalog(catalog).policies
+    );
   } finally {
     db.close();
   }

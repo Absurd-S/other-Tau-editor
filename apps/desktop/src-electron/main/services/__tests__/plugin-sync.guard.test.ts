@@ -1,3 +1,10 @@
+import Database from "better-sqlite3";
+import mainSchema from "@tau/db-schema/schema/main.sql?raw";
+import {
+  requireMainReplicationPolicies,
+  MainReplicationNotReady,
+} from "@tau/db-schema/main-replication";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
 // @vitest-environment node
 import { expect, it } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
@@ -79,7 +86,22 @@ it("同步宿主只按能力处理提供方，不嵌入插件身份分支", () =
     return found ? [file] : [];
   });
   expect(violations).toEqual([]);
-  expect(readFileSync(join(root, "packages/db-schema/src/main-replication.ts"), "utf8")).toMatch(
-    /mainReplicationReleaseReady\s*=\s*false/
-  );
+});
+
+it("Beta 允许完整主库启用，未分类的插件表仍阻止登记", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(mainSchema);
+    const catalog = readReplicationCatalog(db);
+    expect(catalog.length).toBeGreaterThan(0);
+    expect(Object.keys(requireMainReplicationPolicies(catalog)).sort()).toEqual(
+      catalog.map(table => table.name).sort()
+    );
+    db.exec("CREATE TABLE unknown_plugin_data(id INTEGER PRIMARY KEY)");
+    expect(() => requireMainReplicationPolicies(readReplicationCatalog(db))).toThrow(
+      MainReplicationNotReady
+    );
+  } finally {
+    db.close();
+  }
 });

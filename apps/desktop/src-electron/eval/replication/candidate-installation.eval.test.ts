@@ -330,7 +330,7 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
           registrations,
           check: () => undefined,
         };
-        await expect(prepareDesktopReplicaLibrary(base)).rejects.toThrow("尚未满足增量同步条件");
+        await expect(prepareDesktopReplicaLibrary(base)).rejects.toThrow("REPLICA_PROFILE_CHANGED");
         expect(records.size).toBe(0);
         const input = { ...base, policies: () => policies };
         const prepared = await prepareDesktopReplicaLibrary(input);
@@ -376,6 +376,7 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
             })
           : undefined;
         const checkpointProvider = {
+          list: provider.list.bind(provider),
           async get(name: string) {
             gets++;
             if (!busyRefused) {
@@ -621,9 +622,17 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
       }
       expect(objectRequests.length).toBeGreaterThan(0);
       expect(
-        objectRequests.filter(
-          request => request.method !== "GET" || !request.path.startsWith("/objects/")
-        )
+        objectRequests.filter(request => {
+          if (request.method !== "GET") return true;
+          const url = new URL(request.path, "http://localhost");
+          if (url.pathname.startsWith("/objects/")) return false;
+          return (
+            url.pathname !== "/objects" ||
+            !/^tau-replica-v1\/[a-f0-9]{64}\/(schema|data\/epoch-1\/rollups\/manifests)\/$/.test(
+              url.searchParams.get("prefix") ?? ""
+            )
+          );
+        })
       ).toEqual([]);
       for (const directory of temporaryPlans) expect(existsSync(directory)).toBe(false);
       writeFileSync(

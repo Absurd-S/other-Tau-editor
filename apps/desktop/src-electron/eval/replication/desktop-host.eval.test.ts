@@ -597,6 +597,7 @@ it("普通主库未通过范围门禁时不创建提供方，不登记复制状�
   hosts.push(host);
   const connection = { databaseName: "data.db", connectionId: "original" };
   const ordinary = await host.open("data.db", db, connection);
+  db.exec("CREATE TABLE unclassified_probe(id INTEGER PRIMARY KEY)");
   const originalStatement = ordinary.prepare("INSERT INTO home_panel_layout VALUES(?,0,0,1)");
   host.register("data.db", {
     configuration: { source: "host", epoch: "epoch", actor: "a" },

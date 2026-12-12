@@ -146,7 +146,7 @@ async function pairingFixture() {
 describe("配对候选与普通建库隔离", () => {
   it("完整准入仍拒绝未接管资料，候选保留而普通资料库目录不被登记", async () => {
     const { input, records } = await pairingFixture();
-    await expect(prepareDesktopReplicaLibrary(input)).rejects.toThrow("尚未满足增量同步条件");
+    await expect(prepareDesktopReplicaLibrary(input)).rejects.toThrow("REPLICA_PROFILE_CHANGED");
     expect(records.size).toBe(0);
     expect(registry.snapshot().libraries).toEqual([]);
     const candidate = path.join(profile, "replica-candidates", input.id, "data.db");

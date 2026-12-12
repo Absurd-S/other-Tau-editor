@@ -54,7 +54,7 @@ export class MainReplicationNotReady extends Error {
 }
 
 // 资料组销项不代替真实全库、旧队列迁移及普通多端入口的统一验收。
-const mainReplicationReleaseReady = false;
+const mainReplicationReleaseReady = true;
 export function assertMainReplicationRelease(): void {
   if (!mainReplicationReleaseReady)
     throw new MainReplicationNotReady([

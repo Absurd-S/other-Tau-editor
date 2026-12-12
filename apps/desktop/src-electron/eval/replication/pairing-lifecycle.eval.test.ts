@@ -151,7 +151,7 @@ it.runIf(process.env.TAU_PAIRING_LIFECYCLE === "1")(
         };
         await expect(
           installDesktopReplicaLibrary({ ...base, checkpointProvider: provider })
-        ).rejects.toThrow("尚未满足增量同步条件");
+        ).rejects.toThrow("REPLICA_PROFILE_CHANGED");
         expect(await registrations.readGeneration(request.id)).toBeUndefined();
         const registry = new LibraryRegistry({
           profileDirectory: () => profile,
