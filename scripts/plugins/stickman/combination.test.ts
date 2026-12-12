@@ -47,8 +47,10 @@ const modules = {
   "@tau/plugins/whiteboard": SDK,
   "@tau/ui": UI,
 };
+const desktop = manifest.targets.desktop;
+if (!desktop) throw new Error("火柴人发行包缺少桌面目标");
 const host = {
-  appVersion: "0.59.5",
+  appVersion: desktop.minAppVersion,
   profiles: ["web-v1"],
   environment: { platform: "desktop" as const, input: { coarsePointer: false, finePointer: true } },
 };
@@ -155,9 +157,9 @@ const snapshot = (f: Awaited<ReturnType<typeof fixture>>) => f.model.read().page
 
 it("真实候选包声明匹配，旧宿主拒绝且静态契约不声明虚假文本或资源", async () => {
   expect(definition.id).toBe("taunote.stickman");
-  expect(definition.version).toBe("0.1.11");
+  expect(definition.version).toBe(manifest.version);
   expect(() =>
-    evaluatePortablePluginPackage({ manifest, code }, modules, { ...host, appVersion: "0.59.4" })
+    evaluatePortablePluginPackage({ manifest, code }, modules, { ...host, appVersion: "0.76.0" })
   ).toThrow("客户端版本低于");
   const registry = new ContentPluginRegistry();
   registry.install([definition]);

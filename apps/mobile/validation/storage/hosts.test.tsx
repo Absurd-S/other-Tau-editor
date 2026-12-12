@@ -18,13 +18,16 @@ import {
 } from "@tau/plugins";
 import { MobilePluginRuntime } from "../../src/app/plugins/runtime";
 
-// 用两端当前版本装配，避免插件最低版本上调后夹具版本过期
-const desktopVersion = JSON.parse(
-  await readFile(path.resolve(import.meta.dirname, "../../../desktop/package.json"), "utf8")
-).version;
-const mobileVersion = JSON.parse(
-  await readFile(path.resolve(import.meta.dirname, "../../package.json"), "utf8")
-).version;
+// 默认核验当前客户端，插件先于客户端发行时可显式指定待发宿主版本。
+const desktopVersion =
+  process.env.TAU_STORAGE_DESKTOP_VERSION ??
+  JSON.parse(
+    await readFile(path.resolve(import.meta.dirname, "../../../desktop/package.json"), "utf8")
+  ).version;
+const mobileVersion =
+  process.env.TAU_STORAGE_MOBILE_VERSION ??
+  JSON.parse(await readFile(path.resolve(import.meta.dirname, "../../package.json"), "utf8"))
+    .version;
 
 afterEach(() => {
   vi.unstubAllGlobals();
