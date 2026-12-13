@@ -390,6 +390,9 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
         content: [
           { type: "file", file: attachment, fileName: "original.bin" },
           { type: "image", image: attachment },
+          // 旧展示记录可能只剩临时预览或相对文件名，不能让它们阻断整库启用。
+          { type: "image", image: "blob:expired-preview", path: attachment },
+          { type: "file", file: "old-report.pdf", fileName: "old-report.pdf" },
         ],
       },
     });
@@ -494,7 +497,30 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
     const displayRecord = byId("display-1")[1];
     expect(displayRecord.parent).toBe(byId("user-1")[0]);
     expect(byId("omit-1")[1].links.targetId).toBe(byId("user-1")[0]);
-    expect(displayRecord.unverifiedAssets).toEqual(["data.content.0.file", "data.content.1.image"]);
+    expect(displayRecord.unverifiedAssets).toEqual([
+      "data.content.0.file",
+      "data.content.1.image",
+      "data.content.2.image",
+      "data.content.2.path",
+      "data.content.3.file",
+    ]);
+    const preview = displayRecord.assets["data.content.2.image"];
+    const missingFile = displayRecord.assets["data.content.3.file"];
+    for (const [asset, source] of [
+      [preview, "blob:expired-preview"],
+      [missingFile, "old-report.pdf"],
+    ]) {
+      const id = resourceReferenceId(asset);
+      const manifest = db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id);
+      expect(JSON.parse(manifest as string)).toMatchObject({
+        format: "tau-resource-unavailable",
+        reason: "legacy-source-unresolved",
+        referenceHash: createHash("sha256").update(source).digest("hex"),
+      });
+      expect(
+        db.prepare("SELECT 1 FROM resource_local_files WHERE blob_id=?").get(id)
+      ).toBeUndefined();
+    }
     expect(read(displayRecord.assets["data.content.0.file"])).toEqual(attachmentBytes);
     expect(readFileSync(attachment)).toEqual(attachmentBytes);
     expect((await requestDesktopReplicaRegistration(input)).actor).toBe(registration.actor);
@@ -635,7 +661,12 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
     const reference = (receivedDisplay.data as { content: { file: string }[] }).content[0].file;
     expect(reference).toBe(displayRecord.assets["data.content.0.file"]);
     expect(receivedDisplay.data).toMatchObject({
-      content: [{ file: reference }, { image: reference }],
+      content: [
+        { file: reference },
+        { image: reference },
+        { image: preview, path: reference },
+        { file: missingFile },
+      ],
     });
     expect(
       target

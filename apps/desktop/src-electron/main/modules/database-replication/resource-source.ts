@@ -38,6 +38,7 @@ export async function prepareReplicaFileSource(
     readonly download: (url: string) => Promise<Response>;
     readonly check: () => void;
     readonly unavailable?: (reference: string) => string;
+    readonly unresolved?: (reference: string, check: () => void) => string;
   }
 ): Promise<string> {
   input.check();
@@ -63,6 +64,7 @@ export async function prepareReplicaFileSource(
     }
   }
   if (!/^https?:\/\//i.test(reference)) {
+    if (input.unresolved) return input.unresolved(reference, input.check);
     if (
       input.unavailable &&
       (isLocalAssetReference(reference) || reference.startsWith(ASSET_PREFIX))

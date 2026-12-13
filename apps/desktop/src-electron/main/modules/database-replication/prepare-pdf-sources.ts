@@ -10,6 +10,7 @@ import {
   readSqlValue,
 } from "@tau/db-schema/replication";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
+import { rememberUnavailableResource } from "@tau/database-replication/main/unavailable-resources";
 import { prepareReplicaFileSource, prepareReplicaBytes } from "./resource-source";
 import { open, readFile } from "node:fs/promises";
 import { constants, lstatSync, readFileSync, type BigIntStats } from "node:fs";
@@ -61,6 +62,9 @@ export async function prepareLegacyMediaSessionLogs(
   return prepareMediaSessionLogs(db, {
     ...input,
     check: preparationCheck(db, input.source, input.check),
+    // 旧会话的原始行单独保全，无法解析的展示附件只记录缺件身份。
+    unresolved: (reference, check) =>
+      rememberUnavailableResource(db, reference, check, "legacy-source-unresolved"),
   });
 }
 
