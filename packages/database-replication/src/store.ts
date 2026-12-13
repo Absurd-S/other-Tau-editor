@@ -2380,12 +2380,15 @@ export class ReplicaStore {
   ): Promise<void> {
     if (this.driver.db.inTransaction) throw new Error("复制开库核验需要空闲连接");
     if (this.#verifiedFactsStamp) return;
+    const verified = this.verifiedImage("read");
+    if (verified) {
+      this.restoreVerifiedMirror(verified);
+      return;
+    }
     if (this.#backgroundPlan) {
       await this.installBackgroundPlan(yieldToHost, progress);
       return;
     }
-    const verified = this.verifiedImage("read");
-    if (verified) return this.restoreVerifiedMirror(verified);
     await this.auditOpening(yieldToHost, progress);
     const token = this.prepare();
     await yieldToHost();
@@ -2475,9 +2478,7 @@ export class ReplicaStore {
     const stamp = this.driver.stamp();
     const scope = this.#verificationScope?.();
     const zone = new Date().getTimezoneOffset();
-    const verified =
-      (this.#verifiedFactsStamp === stamp && !!this.#factMirror) ||
-      (!this.#verifiedFactsStamp && this.verifiedImage("read") === stamp);
+    const verified = this.#verifiedFactsStamp === stamp && !!this.#factMirror;
     const { result, mirror } = await this.#backgroundPlan(this, verified, progress);
     let adopted = false;
     try {

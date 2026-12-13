@@ -30,31 +30,35 @@ export function verifiedReplicaImage(
   db: Database.Database,
   scope: string,
   context: string,
-  operation: "read" | "save"
+  operation: "read" | "save",
+  readPages: (buffer: Buffer, firstPage: number) => void
 ): boolean {
   if (db.memory || !db.name) return false;
+  if (!db.inTransaction)
+    return db.transaction((): boolean =>
+      verifiedReplicaImage(app, db, scope, context, operation, readPages)
+    )();
   try {
     const schema = temporarySchema(db);
     if (schema !== (eventSchemas.get(db) ?? "[]")) return false;
     const folder = join(app.getPath("userData"), "replica-verification");
     const file = join(folder, createHash("sha256").update(scope).digest("hex"));
-    const pages = Number(db.pragma("page_count", { simple: true }));
-    const size = pages * Number(db.pragma("page_size", { simple: true }));
-    if (size > 256 * 1024 * 1024 || size < 1024 * 1024) return false;
     const previous = operation === "read" ? readFileSync(file, "utf8") : undefined;
-    const digest = createHash("sha256")
-      .update(
-        JSON.stringify([
-          1,
-          app.getVersion(),
-          scope,
-          context,
-          new Date().getTimezoneOffset(),
-          schema,
-        ])
-      )
-      .update(db.serialize())
-      .digest("hex");
+    const pages = Number(db.pragma("main.page_count", { simple: true }));
+    const pageSize = Number(db.pragma("main.page_size", { simple: true }));
+    const chunkSize = 1024 * 1024;
+    if (pages * pageSize < chunkSize) return false;
+    const hash = createHash("sha256").update(
+      JSON.stringify([1, app.getVersion(), scope, context, new Date().getTimezoneOffset(), schema])
+    );
+    const buffer = Buffer.allocUnsafe(chunkSize);
+    const batch = chunkSize / pageSize;
+    for (let first = 1; first <= pages; first += batch) {
+      const chunk = buffer.subarray(0, Math.min(batch, pages - first + 1) * pageSize);
+      readPages(chunk, first);
+      hash.update(chunk);
+    }
+    const digest = hash.digest("hex");
     if (operation === "read") return previous === digest;
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const temp = join(folder, randomUUID());

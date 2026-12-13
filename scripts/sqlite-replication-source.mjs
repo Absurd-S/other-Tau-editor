@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const sources = join(root, "apps/desktop/native/sqlite-replication");
 export const readSqliteReplicationSources = () =>
-  ["native-port-napi.cpp", "native-port.hpp.inc"].map(name =>
+  ["native-port-napi.cpp", "native-port.hpp.inc", "image-pages.c"].map(name =>
     Buffer.from(readFileSync(join(sources, name), "utf8").replace(/\r\n/g, "\n"))
   );
 
@@ -24,6 +24,13 @@ export function stageSqliteReplicationSource(directory) {
     verifySqliteReplicationSource(directory);
     return;
   }
+  writeFileSync(join(directory, "deps/image-pages.c"), inputs[2]);
+  change(
+    directory,
+    "deps/sqlite3.gyp",
+    "'sources': ['<(SHARED_INTERMEDIATE_DIR)/sqlite3/sqlite3.c']",
+    "'sources': ['image-pages.c']"
+  );
   writeFileSync(join(directory, "src/tau-session.cpp"), inputs[0]);
   change(
     directory,
@@ -108,6 +115,8 @@ export function verifySqliteReplicationSource(directory) {
   if (
     !inputs.every(input => input.length > 0) ||
     !installed.equals(inputs[0]) ||
+    readFileSync(join(directory, "deps/image-pages.c"), "utf8").replace(/\r\n/g, "\n") !==
+      inputs[2].toString() ||
     !header.includes(inputs[1].toString().trim()) ||
     !entry.includes("#include <uv.h>")
   )

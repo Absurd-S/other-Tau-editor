@@ -17,6 +17,7 @@ const inputs = readSqliteReplicationSources();
 const fingerprint = createHash("sha256")
   .update(inputs[0])
   .update(inputs[1])
+  .update(inputs[2])
   .update(readFileSync(join(directory, "binding.gyp")))
   .update(readFileSync(join(directory, "deps/sqlite3.gyp")))
   .digest("hex");

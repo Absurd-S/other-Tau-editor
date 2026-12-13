@@ -24,11 +24,11 @@ function nativeHandle(database: Database.Database): object {
   return handle;
 }
 
-function nativeCommand(database: Database.Database, name: string, input?: unknown): unknown {
+function nativeCommand(database: Database.Database, name: string, ...args: unknown[]): unknown {
   const handle = nativeHandle(database);
   const command: unknown = Reflect.get(handle, "tauSync");
   if (typeof command !== "function") throw new Error("同步原生端口未启用");
-  return Reflect.apply(command, handle, [name, input]);
+  return Reflect.apply(command, handle, [name, ...args]);
 }
 
 const connectionNames = new WeakMap<object, string>();
@@ -254,7 +254,9 @@ export class ReplicaDriver extends SharedReplicaDriver {
       verifiedImage:
         host &&
         ((scope, context, operation) =>
-          verifiedReplicaImage(host, database, scope, context, operation)),
+          verifiedReplicaImage(host, database, scope, context, operation, (buffer, firstPage) =>
+            nativeCommand(database, "imagePages", buffer, firstPage)
+          )),
       readTables: body => readDatabaseTables(database, body),
     });
     options.configure?.(database);

@@ -126,7 +126,11 @@ describe("业务数据变更事件", () => {
     };
     try {
       const source = new Database(join(directory, "events.db"));
+      source.pragma("journal_mode=WAL");
       source.exec(MAIN_SCHEMA_SQL);
+      source.exec(
+        "CREATE TABLE tail(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO tail VALUES(1,'a')"
+      );
       source.close();
       const initial = open();
       try {
@@ -136,6 +140,12 @@ describe("业务数据变更事件", () => {
       }
       const next = open();
       try {
+        expect(next.verifiedImage?.("library", "day", "read")).toBe(true);
+        next.db.pragma("wal_autocheckpoint=0");
+        next.db.exec("UPDATE tail SET value='b'");
+        expect(next.verifiedImage?.("library", "day", "read")).toBe(false);
+        expect(next.verifiedImage?.("library", "day", "save")).toBe(true);
+        next.db.pragma("wal_checkpoint(TRUNCATE)");
         expect(next.verifiedImage?.("library", "day", "read")).toBe(true);
         next.db.exec("CREATE TEMP VIEW cards AS SELECT * FROM main.cards WHERE 0");
         expect(next.verifiedImage?.("library", "day", "read")).toBe(false);

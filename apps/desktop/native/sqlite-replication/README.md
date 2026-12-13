@@ -1,6 +1,8 @@
 # SQLite 复制端口
 
-`native-port-napi.cpp` 与 `native-port.hpp.inc` 为桌面正式 SQLite 补丁的源码。端口附着在已有 `better-sqlite3` 连接，提供 Session 捕获、变化检查、应用核验、只读依赖采集与快照令牌；合并规则归共用 TypeScript 内核。
+`native-port-napi.cpp`、`native-port.hpp.inc` 与 `image-pages.c` 为桌面正式 SQLite 补丁的源码。端口附着在已有 `better-sqlite3` 连接，提供 Session 捕获、变化检查、应用核验、只读依赖采集与快照令牌；合并规则归共用 TypeScript 内核。
+
+`imagePages` 只从主库已建立的读事务按页读取映像，调用方提供起始页号和整页缓冲区。原生端口使用随依赖编译的 SQLite Pager，升级 SQLite 时须对照 `sqlite3_serialize` 核对页读取语义。
 
 内部事实捕获与设备事务增量使用两个独立 Session。设备边界可在事实捕获之前开启、在其结束之后取得净变化；保存点回滚不留下失败行，关闭其中一个不会提前关闭另一个。它用于同一设备规划缓存与原生 CAS 的变化提交，不是提供方可以调用的远端 SQL 接口。
 

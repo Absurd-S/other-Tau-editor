@@ -1,3 +1,5 @@
+extern "C" int tau_image_pages(sqlite3*, unsigned, unsigned char*, size_t);
+
 namespace TauSync {
 
 struct Conflict { int type; std::string table; };
@@ -176,6 +178,13 @@ NODE_METHOD(Database::JS_tauSync) {
 	REQUIRE_DATABASE_NOT_BUSY(db->GetState());
 	REQUIRE_DATABASE_NO_ITERATORS_UNLESS_UNSAFE(db->GetState());
 	std::string action = command.Utf8Value();
+	if (action == "imagePages") {
+		if (!info[1].IsBuffer() || !info[2].IsNumber()) return ThrowTypeError(env, "Expected image buffer and first page");
+		auto output = info[1].As<Napi::Buffer<unsigned char>>();
+		int status = tau_image_pages(db->db_handle, info[2].As<Napi::Number>().Uint32Value(), output.Data(), output.Length());
+		if (status != SQLITE_OK) return TauSync::Fail(env, db, status);
+		return env.Undefined();
+	}
 	if (action == "watchCommit") {
 		if (!info[1].IsFunction()) return ThrowTypeError(env, "Commit observer must be a function");
 		if (db->tau_commit_wake) return ThrowTypeError(env, "A commit observer is already installed");

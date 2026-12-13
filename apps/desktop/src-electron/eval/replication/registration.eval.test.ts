@@ -312,12 +312,12 @@ function fixture(persistent?: string) {
   };
 }
 
-it("冷开核验回执不能接受同长度的事务外业务改写", async () => {
+it("冷开命中回执无需后台副本，同长度的事务外业务改写必须重新核验", async () => {
   const { directory } = fixture();
   const verificationHost = { getPath: () => directory, getVersion: () => "test" };
   const file = join(directory, "cold.db");
   const configuration = { source: randomUUID(), actor: randomUUID(), epoch: randomUUID() };
-  const open = async () => {
+  const open = async (withoutScratchSpace = false) => {
     const driver = new ReplicaDriver({ verificationHost }, file);
     const { policies } = auditMainReplicationCatalog(readReplicationCatalog(driver.db));
     return ReplicaStore.open(
@@ -327,7 +327,14 @@ it("冷开核验回执不能接受同长度的事务外业务改写", async () =
       undefined,
       undefined,
       desktopReplicaCodecs,
-      desktopMainReplicaStoreOptions(policies)
+      {
+        ...desktopMainReplicaStoreOptions(policies),
+        backgroundPlan: withoutScratchSpace
+          ? async () => {
+              throw new Error("无法创建临时副本");
+            }
+          : undefined,
+      }
     );
   };
   const db = new Database(file);
@@ -337,9 +344,15 @@ it("冷开核验回执不能接受同长度的事务外业务改写", async () =
   const source = await open();
   source.reconcile();
   source.close();
-  const reopened = await open();
-  reopened.reconcile();
-  reopened.close();
+  const reopened = await open(true);
+  try {
+    await reopened.prepareOpening(() => Promise.resolve());
+    expect(
+      reopened.driver.db.prepare("SELECT value FROM plugin_kv WHERE plugin_id='cold'").pluck().get()
+    ).toBe("100");
+  } finally {
+    reopened.close();
+  }
   const raw = new Database(file);
   raw.exec("UPDATE plugin_kv SET value='101' WHERE plugin_id='cold'");
   raw.close();
