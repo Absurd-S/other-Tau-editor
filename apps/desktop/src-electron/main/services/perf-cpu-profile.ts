@@ -71,6 +71,7 @@ export function prepareCpuProfile(raw: CpuProfile, appRoot: string) {
   const weights = new Map<number, { selfMs: number; totalMs: number }>();
   const samples: number[] = [],
     timeDeltas: number[] = [];
+  let firstSampleDelayMs: number | undefined;
   let elapsedUs = 0,
     keptUs = 0;
   const count = raw.samples?.length ?? 0;
@@ -95,6 +96,7 @@ export function prepareCpuProfile(raw: CpuProfile, appRoot: string) {
     )
       continue;
     const duration = Math.min(delta, remaining);
+    firstSampleDelayMs ??= elapsedUs / 1000;
     samples.push(id);
     timeDeltas.push(duration);
     keptUs += duration;
@@ -138,6 +140,7 @@ export function prepareCpuProfile(raw: CpuProfile, appRoot: string) {
   return {
     profile: omitted ? undefined : profile,
     summary,
+    firstSampleDelayMs,
     actualDurationMs: Math.max(0, (raw.endTime - raw.startTime) / 1000),
     profileOmitted: omitted,
   };

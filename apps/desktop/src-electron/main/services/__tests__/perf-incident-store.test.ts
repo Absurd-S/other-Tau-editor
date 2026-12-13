@@ -112,7 +112,7 @@ it("同一片段的密集更新合并写盘，最终状态不会被较早状态�
   expect((await store.readRecent("previous")).incidents[0].status).toBe("complete");
 });
 
-it("跨会话反馈优先保留无响应、异常和长阻塞，不被近期启动采样挤掉", async () => {
+it("当前最新现场与历史无响应、异常一起导出，重复启动不挤掉全部历史证据", async () => {
   // 事故反馈曾只带回三次重启的短卡顿，较早的严重现场仅剩目录。
   const store = new PerfIncidentStore(directory);
   const first = incident();
@@ -157,13 +157,13 @@ it("跨会话反馈优先保留无响应、异常和长阻塞，不被近期启�
 
   const result = await store.readRecent("current");
   expect(result.incidents.map(row => row.id)).toEqual(
-    expect.arrayContaining([unresponsive.id, exception.id, blocked.id])
+    expect.arrayContaining([unresponsive.id, exception.id, `${first.id}-startup-3`])
   );
   expect(result.index).toContainEqual(
-    expect.objectContaining({ id: blocked.id, maxUiBlockedMs: 9000, included: true })
+    expect.objectContaining({ id: blocked.id, maxUiBlockedMs: 9000, included: false })
   );
   expect(result.index).toContainEqual(
-    expect.objectContaining({ id: `${first.id}-startup-3`, maxUiBlockedMs: 600, included: false })
+    expect.objectContaining({ id: `${first.id}-startup-3`, maxUiBlockedMs: 600, included: true })
   );
 });
 
@@ -193,4 +193,33 @@ it("严重现场超出反馈字节预算时仍报告省略，并继续选择可�
   const result = await store.readRecent("current", budget);
   expect(result.incidents.map(row => row.id)).toEqual([severe.id]);
   expect(result.omitted).toBe(1);
+  expect(result.index).toContainEqual(
+    expect.objectContaining({
+      id: oversized.id,
+      included: false,
+      omissionReason: "selection-budget",
+    })
+  );
+});
+
+it("重启后保留最后的短卡顿，有新异常时合并内存现场并给当前严重故障留位", async () => {
+  const store = new PerfIncidentStore(directory);
+  const first = incident();
+  const severe = { ...first, reasons: [{ reason: "exception", pid: 1, count: 1 }] };
+  for (let i = 0; i < 3; i++)
+    await store.save({ ...severe, id: `history-${i}`, startedAt: first.startedAt + i });
+  const latest = { ...first, id: "latest", startedAt: first.startedAt + 3 };
+  await store.save(latest);
+  expect((await store.readRecent("restart")).incidents.map(row => row.id)).toContain("latest");
+
+  const active = { ...severe, sessionId: "restart", id: "active", startedAt: first.startedAt + 4 };
+  await store.save(active);
+  const newest = { ...latest, sessionId: "restart", startedAt: first.startedAt + 5 };
+  const report = await store.readRecent("restart", undefined, [
+    { ...active, status: "complete" },
+    newest,
+  ]);
+  expect(report.incidents.map(row => row.id)).toEqual(["latest", "active", "history-2"]);
+  expect(report.incidents[1].status).toBe("complete");
+  expect(report.index.filter(row => row.id === "active")).toHaveLength(1);
 });

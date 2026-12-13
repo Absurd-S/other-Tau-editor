@@ -46,6 +46,7 @@ const profile = (): CpuProfile => ({
 
 it("按真实样本权重计算 self/total，清除机器路径、参数和外部函数身份", () => {
   const result = prepareCpuProfile(profile(), "/private/app");
+  expect(result.firstSampleDelayMs).toBe(10);
   expect(result.summary.top.find(row => row.frame.functionName === "convert")).toMatchObject({
     selfMs: 40,
     totalMs: 60,

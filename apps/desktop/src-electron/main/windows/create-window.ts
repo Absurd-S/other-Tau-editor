@@ -18,6 +18,14 @@ import { recordPerf, registerPerfWindow } from "../modules/perf-record";
  * - none：无边框无标题栏（小窗 / 沉浸 / 隐藏窗口）
  */
 export type WindowChrome = "custom" | "native" | "none";
+// 只允许固定窗口名进入性能日志，路由参数可能包含文件路径和业务标识。
+const utilityRoles = new Map([
+  ["/feedback", "feedback"],
+  ["/quick-card", "quick-card"],
+  ["/quick-todo", "quick-todo"],
+  ["/pomodoro/mini", "pomodoro-mini"],
+  ["/pomodoro/immersive", "pomodoro-immersive"],
+]);
 const contentRuntimeWindows = new Set<BrowserWindow>();
 export const isContentRuntimeWindow = (window: BrowserWindow) => contentRuntimeWindows.has(window);
 // 主进程主动结束的渲染进程（如内容执行超时后回收）不按崩溃记录
@@ -97,7 +105,7 @@ export function createWindow({
   // 日志里的窗口身份：隐藏与辅助窗口没有可辨识的标题
   const logSource = `${document ?? role ?? "window"}:${route || "/"}`;
   const contents = win.webContents;
-  const perfRole = document ?? role ?? "window";
+  const perfRole = utilityRoles.get(route) ?? document ?? role ?? "window";
   win.once("closed", registerPerfWindow(contents.id, perfRole));
   contents.on("render-process-gone", (_event, details) => {
     if (!expectedRendererExit.has(contents))
@@ -106,10 +114,19 @@ export function createWindow({
   contents.on("preload-error", (_event, preloadPath, error) => {
     log.error("[window] preload 加载失败", { window: logSource, preloadPath }, error);
   });
-  win.on("unresponsive", () => {
-    log.warn("[window] 窗口无响应", { window: logSource });
+  const recordWindow = (label: string) => {
+    if (win.isDestroyed() || contents.isDestroyed()) return;
     recordPerf(
-      { t: Date.now(), kind: "unresponsive" },
+      {
+        t: Date.now(),
+        kind: label === "unresponsive" ? "unresponsive" : "context",
+        label: `window.${label}`,
+        context: {
+          role: perfRole,
+          visible: win.isVisible() && !win.isMinimized(),
+          focused: win.isFocused(),
+        },
+      },
       {
         pid: contents.getOSProcessId(),
         type: "renderer",
@@ -118,8 +135,19 @@ export function createWindow({
         role: perfRole,
       }
     );
+  };
+  win.on("show", () => recordWindow("show"));
+  win.on("hide", () => recordWindow("hide"));
+  win.on("focus", () => recordWindow("focus"));
+  win.on("blur", () => recordWindow("blur"));
+  win.on("unresponsive", () => {
+    log.warn("[window] 窗口无响应", { window: logSource });
+    recordWindow("unresponsive");
   });
-  win.on("responsive", () => log.info("[window] 窗口恢复响应", { window: logSource }));
+  win.on("responsive", () => {
+    log.info("[window] 窗口恢复响应", { window: logSource });
+    recordWindow("responsive");
+  });
 
   forwardWindowEvents(win);
   if (role === "main" || document === "auxiliary") registerPomodoroAudioHost(win.webContents);

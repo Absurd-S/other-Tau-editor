@@ -50,6 +50,8 @@ function report(payload: Record<string, unknown>): void {
     "totalMB",
     "count",
     "scriptMs",
+    "longestScriptMs",
+    "sourceCharPosition",
     "renderMs",
     "styleLayoutMs",
     "paintMs",
@@ -138,26 +140,28 @@ interface LoafEntry extends PerformanceEntry {
   renderingDuration?: number;
   scripts?: Array<{
     duration?: number;
-    invoker?: string;
-    invokerType?: string;
+    sourceCharPosition?: number;
     sourceURL?: string;
     functionName?: string;
     sourceFunctionName?: string;
   }>;
 }
 
-const loafScriptLabel = (script: {
-  invoker?: string;
-  invokerType?: string;
-  sourceURL?: string;
-  functionName?: string;
-  sourceFunctionName?: string;
-}): string => {
-  const file = script.sourceURL?.split("/").pop()?.split("?")[0] ?? "";
-  const who =
-    script.sourceFunctionName || script.functionName || script.invoker || script.invokerType || "";
-  return `${who}@${file}`.slice(0, 80);
-};
+function frameSource(script: NonNullable<LoafEntry["scripts"]>[number]) {
+  if (!script.sourceURL) return;
+  // 仅记录当前渲染产物的脚本身份，避免外部 URL、用户文件或事件参数进入日志。
+  const assets = new URL("assets/", window.location.href).href;
+  if (!script.sourceURL.startsWith(assets)) return;
+  const file = script.sourceURL.slice(assets.length).split(/[?#]/)[0];
+  if (!/^[\w.-]+\.[cm]?js$/.test(file)) return;
+  const name = script.sourceFunctionName || script.functionName;
+  const label = name && /^[\w.$]+$/.test(name) ? `${name}@${file}` : file;
+  return {
+    label: perfToken(label) ?? perfToken(file),
+    sourceCharPosition:
+      (script.sourceCharPosition ?? -1) >= 0 ? script.sourceCharPosition : undefined,
+  };
+}
 
 function watchLongAnimationFrames(): void {
   if (typeof PerformanceObserver === "undefined") return;
@@ -178,7 +182,8 @@ function watchLongAnimationFrames(): void {
           t: performance.timeOrigin + entry.startTime,
           durationMs: Math.round(entry.duration),
           scriptMs: scriptMs === undefined ? undefined : Math.round(scriptMs),
-          label: longest ? loafScriptLabel(longest) : undefined,
+          longestScriptMs: longest?.duration,
+          ...(longest && frameSource(longest)),
           renderMs: entry.renderStart
             ? Math.round(entry.startTime + entry.duration - entry.renderStart)
             : null,

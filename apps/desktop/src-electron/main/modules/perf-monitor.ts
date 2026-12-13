@@ -21,17 +21,12 @@ import { captureCpu } from "../services/perf-cpu-capture";
 import { VideoPlaybackDiagnostics } from "../services/video-playback-diagnostics";
 import { mergeVideoSnapshots, completeVideoProbes } from "../services/video-playback-store";
 import { perfBuildId } from "../../../shared/perf-build";
-import {
-  incidentKey,
-  incidentIndex,
-  selectPerfIncidents,
-} from "../services/perf-incident-selection";
+import { incidentReport } from "../services/perf-incident-selection";
 import { PerfGpuSampler } from "../services/perf-gpu";
 import { PerfGraphicsRecorder, graphicsEnvironment } from "../services/perf-graphics";
 import {
   PERF_BATCH_SIZE,
   PERF_EVENT_CHANNEL,
-  parsePerfContext,
   parsePerfInput,
   perfToken,
   type PerfSource,
@@ -121,9 +116,9 @@ function receive(contents: WebContents, payload: unknown) {
       dropped++;
       continue;
     }
-    if (event.kind === "context")
-      setPerfWindowContext(contents.id, parsePerfContext(event.context));
-    recordPerf({ ...event, context: { ...event.context, role: source.role } }, source);
+    const context = { ...event.context, role: source.role };
+    if (event.kind === "context") setPerfWindowContext(contents.id, context);
+    recordPerf({ ...event, context }, source);
   }
   if (dropped) recordPerf({ t: Date.now(), kind: "collector", values: { dropped } }, source);
   if (rates.size > 32) rates.delete(rates.keys().next().value as number);
@@ -231,18 +226,14 @@ export async function buildSnapshot() {
   await captureVideoFeedback();
   flushIpcRate();
   const current = perfDiagnostics.snapshot();
-  const saved = await store.readRecent(perfDiagnostics.sessionId).catch(error => {
-    store.failures++;
-    log.warn("[perf-monitor] 诊断片段读取失败", error);
-    return { incidents: [], omitted: 1, unreadable: 1, index: [] };
-  });
-  const incidents = new Map(saved.incidents.map(incident => [incidentKey(incident), incident]));
-  for (const incident of current.incidents) incidents.set(incidentKey(incident), incident);
-  const selected = selectPerfIncidents([...incidents.values()], perfDiagnostics.sessionId);
-  const selectedKeys = new Set(selected.map(incidentKey));
-  const index = new Map(saved.index.map(row => [incidentKey(row), row]));
-  for (const incident of current.incidents)
-    index.set(incidentKey(incident), { ...incidentIndex(incident), included: false });
+  const saved = await store
+    .readRecent(perfDiagnostics.sessionId, undefined, current.incidents)
+    .catch(error => {
+      store.failures++;
+      log.warn("[perf-monitor] 诊断片段读取失败", error);
+      return incidentReport(current.incidents, perfDiagnostics.sessionId, 1);
+    });
+  const selected = saved.incidents;
   return {
     schemaVersion: 2,
     meta: {
@@ -274,15 +265,11 @@ export async function buildSnapshot() {
     summary: current.summary,
     timeline: current.events,
     incidents: selected,
-    incidentIndex: [...index.values()].map(row => ({
-      ...row,
-      included: selectedKeys.has(incidentKey(row)),
-      omissionReason: selectedKeys.has(incidentKey(row)) ? undefined : "selection-budget",
-    })),
+    incidentIndex: saved.index,
     collector: {
       ...current.collector,
       storageFailures: store.failures,
-      omittedIncidents: (saved.unreadable ?? 0) + index.size - selected.length,
+      omittedIncidents: saved.omitted,
     },
   };
 }

@@ -1,3 +1,4 @@
+export const HIGH_CPU_CORE_PERCENT = 80;
 export const CPU_INTERVAL_US = 10_000;
 export const CPU_DURATION_MS = 5000;
 export const CPU_PROFILE_BYTES = 1024 * 1024;
@@ -22,7 +23,14 @@ export interface CpuSummary {
   omittedSamples: number;
   top: Array<{ frame: CpuFrame; selfMs: number; totalMs: number }>;
 }
-export interface PerfCpuCapture {
+export interface ProfilerTiming {
+  profilerStartAt?: number;
+  profilerStartMs?: number;
+  profilerStopMs?: number;
+  firstSampleDelayMs?: number;
+}
+
+export interface PerfCpuCapture extends ProfilerTiming {
   buildId: string;
   pid: number;
   type: string;

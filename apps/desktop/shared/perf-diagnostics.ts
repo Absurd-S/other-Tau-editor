@@ -74,6 +74,7 @@ export interface PerfSource {
 }
 
 export interface PerfEvent extends PerfInput {
+  profilerStartOverlap?: true;
   id: number;
   receivedAt: number;
   source: PerfSource;
@@ -228,6 +229,8 @@ const metricKeys = new Set([
   "selectedBlocks",
   "writtenBlocks",
   "scriptMs",
+  "longestScriptMs",
+  "sourceCharPosition",
   "renderMs",
   "styleLayoutMs",
   "paintMs",

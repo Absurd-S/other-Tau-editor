@@ -19,7 +19,7 @@
 
 - 对照 `editor.input` 的排队、事件处理和呈现等待：排队长时找输入前的长任务；事件处理长时对照 `editor.snapshot`、`editor.word-count`、`editor.preview`、`editor.notify` 及 CPU 栈；呈现等待长时同时检查 React 后续工作与长帧的脚本、布局、绘制阶段。
 - 阶段汇总保留调用数量、平均/最大同步耗时；用最慢调用的时间与上下文关联输入。并发后台工作只在时间上相关，不能仅凭相邻事件判断因果。
-- 连续慢输入会触发现有异常片段及 CPU/渲染轨迹采样。检查采样状态和覆盖时间；若输入已经结束，后续空闲 CPU 栈不能否定刚才的卡顿。
+- 连续慢输入会触发异常留档及渲染轨迹采集。先对照 `window.show/hide/focus/blur` 和窗口角色排除窗口切换的影响。长帧的 `scriptMs` 是脚本总耗时，`longestScriptMs` 对应最长脚本。用 `label` 和 `sourceCharPosition` 在同一构建的脚本中定位耗时调用。
 
 显卡问题先看 graphics.environment、featureStatus 与 counters 的能力状态。自动采集仅查询基础显卡信息；渲染后端、驱动等缺失字段不能解释成硬件加速关闭，也不要在启动链路补做完整显卡查询。Windows 的 gpuPercent 是按进程最繁忙物理引擎聚合的系统计数；resource 中 cpuMachinePercent/cpuCorePercent 始终是 CPU。计数失败或平台不支持不能解释成显卡空闲。异常片段 graphics 记录短时布局、绘制、栅格化与合成阶段聚合；它不覆盖触发前的 GPU 工作，也不提供原生推理调用栈。
 
@@ -89,7 +89,7 @@ Remove-Item Env:TAU_PROJECT_TREE_STRESS
 
 ## CPU 调用栈与源码位置
 
-1. 检查异常片段的 cpu.status、cpuHistory 与 incidentIndex。skipped/failed/interrupted 时先读 reason，不把缺失样本当作空闲。complete 时对照 actualDurationMs、summary.sampledMs、omittedSamples 与 profileOmitted，确认样本覆盖范围。
+1. 检查异常片段的 cpu.status、cpuHistory 与 incidentIndex。普通异常或短卡顿出现 `passive-only` 时，先查时间线和普通日志。若长帧标有 `profilerStartOverlap`，对照 `profilerStartMs` 和 `firstSampleDelayMs` 判断采样启动的影响。命令耗时可能包含等待业务让出线程的时间，不能直接从长帧中扣除。skipped/failed/interrupted 时先读 reason，不把缺失样本当作空闲。complete 时对照 actualDurationMs、summary.sampledMs、omittedSamples 与 profileOmitted，确认样本覆盖范围。
 2. 使用 cpu.buildId 查找构建机器保存的 `apps/desktop/output/diagnostics-symbols/<buildId>/`。同版本重新构建的 map 也不能替代原归档；当前本机 `latest.json` 只用于检查当前产物。
 3. 在 `apps/desktop/` 运行离线映射；`--log` 可附普通日志以映射异常/React 栈，`--profiles` 可导出还原后的 V8 profile。输入支持 JSON 与 gzip。
 

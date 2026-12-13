@@ -1,7 +1,14 @@
-import { CPU_DURATION_MS, CPU_INTERVAL_US, type PerfCpuCapture } from "../../../shared/perf-cpu";
+import {
+  CPU_DURATION_MS,
+  CPU_INTERVAL_US,
+  HIGH_CPU_CORE_PERCENT,
+  type PerfCpuCapture,
+  type ProfilerTiming,
+} from "../../../shared/perf-cpu";
 import type { PerfIncident, PerfSource } from "../../../shared/perf-diagnostics";
 
-type Result = Pick<PerfCpuCapture, "profile" | "summary" | "actualDurationMs" | "profileOmitted">;
+type Result = ProfilerTiming &
+  Pick<PerfCpuCapture, "profile" | "summary" | "actualDurationMs" | "profileOmitted">;
 export class PerfCpuScheduler {
   private active?: AbortController;
   private nextAllowed = 0;
@@ -26,28 +33,44 @@ export class PerfCpuScheduler {
       return;
     const now = (this.options.now ?? Date.now)();
     this.attempts = this.attempts.filter(at => now - at < 30 * 60_000);
+    // 普通异常和单次卡顿只留档。Profiler 启动本身可能阻塞渲染线程。
     const candidates = incident.reasons.map(reason => ({
-      reason,
-      source: [...incident.events].reverse().find(event => event.source.pid === reason.pid)?.source,
+      reason: reason.reason,
+      pid: reason.pid,
+      source: incident.events.findLast(event => event.source.pid === reason.pid)?.source,
     }));
     const supported = candidates.filter(
-      row =>
-        row.source?.type === "main" ||
-        (row.source?.type === "renderer" && row.reason.reason !== "heap-growth")
+      row => row.source?.type === "main" || row.source?.type === "renderer"
     );
-    const selected =
-      supported.find(
-        row => row.reason.reason === "ui-blocked" || row.reason.reason === "window-unresponsive"
-      ) ??
-      supported.find(row => row.reason.reason === "sustained-cpu") ??
-      supported[0] ??
-      candidates[0];
+    // 采样可能因忙碌、冷却而推迟。保留原触发原因，但不为已恢复的进程补录。
+    const target =
+      supported.find(row => {
+        if (row.reason !== "window-unresponsive") return false;
+        const state = incident.events.findLast(
+          event =>
+            event.source.pid === row.pid &&
+            (event.kind === "unresponsive" ||
+              (event.kind === "context" && event.label === "window.responsive"))
+        );
+        return state?.kind === "unresponsive";
+      }) ??
+      supported.find(row => row.reason === "react-loop") ??
+      supported.find(row => {
+        if (row.reason !== "sustained-cpu") return false;
+        const sample = incident.events.findLast(
+          event =>
+            event.source.pid === row.pid &&
+            event.kind === "resource" &&
+            event.values?.cpuCorePercent !== undefined
+        );
+        return (sample?.values?.cpuCorePercent ?? 0) >= HIGH_CPU_CORE_PERCENT;
+      });
+    const selected = target ?? supported[0] ?? candidates[0];
     const source = selected?.source;
-    const reason = selected?.reason;
     const processKey = `${source?.pid}:${source?.creationTime ?? 0}`;
     const value: PerfCpuCapture = {
       buildId: this.options.buildId,
-      pid: source?.pid ?? reason?.pid ?? 0,
+      pid: source?.pid ?? selected?.pid ?? 0,
       type: source?.type ?? "unknown",
       webContentsId: source?.webContentsId,
       status: "skipped",
@@ -58,9 +81,10 @@ export class PerfCpuScheduler {
     const skip =
       !source || !["main", "renderer"].includes(source.type)
         ? "unsupported-process"
-        : // 渲染线程启动 V8 采样会同步遍历代码，且事后 CPU 栈无法归因已经分配的堆。
-          source.type === "renderer" && reason?.reason === "heap-growth"
-          ? "heap-only"
+        : !target
+          ? selected.reason === "heap-growth"
+            ? "heap-only"
+            : "passive-only"
           : this.active
             ? "busy"
             : this.attempts.length >= 6

@@ -1,7 +1,7 @@
 import type { VideoDiagnosticsSnapshot } from "../../../shared/video-playback-diagnostics";
-import type { PerfCpuCapture } from "../../../shared/perf-cpu";
+import { HIGH_CPU_CORE_PERCENT, type PerfCpuCapture } from "../../../shared/perf-cpu";
 import {
-  comparePerfIncidents,
+  selectPerfIncidents,
   incidentSeverity,
   perfEventSeverity,
 } from "./perf-incident-selection";
@@ -135,6 +135,7 @@ export class PerfDiagnostics {
   private started: number;
   private pending?: { incident: PerfIncident; bytes: number; severity: number; notifiedAt: number };
   private recent: PerfIncident[] = [];
+  private profilerStarts: Array<{ pid: number; start: number; end: number }> = [];
   private cooldown = new Map<string, number>();
   private cpu = new Map<number, { since: number; last: number }>();
   private gpu = new Map<number, { since: number; last: number }>();
@@ -301,7 +302,7 @@ export class PerfDiagnostics {
         if (this.gpu.size > 64) this.gpu.delete(this.gpu.keys().next().value as number);
         if (event.receivedAt - since >= 15_000) return "sustained-gpu";
       } else if (event.values?.gpuPercent !== undefined) this.gpu.delete(pid);
-      if ((event.values?.cpuCorePercent ?? 0) >= 80) {
+      if ((event.values?.cpuCorePercent ?? 0) >= HIGH_CPU_CORE_PERCENT) {
         const previous = this.cpu.get(pid);
         const since =
           previous && event.receivedAt - previous.last <= 10_000
@@ -429,13 +430,26 @@ export class PerfDiagnostics {
     incident.dropped--;
   }
 
+  // 长帧按批上报，可能早于或晚于采样结果到达。输出时按真实时间区间关联。
+  private markFrame = (event: PerfEvent): PerfEvent => {
+    if (event.kind !== "frame" || !event.ms) return event;
+    const end = event.t + event.ms;
+    return this.profilerStarts.some(
+      row => row.pid === event.source.pid && event.t < row.end && end > row.start
+    )
+      ? { ...event, profilerStartOverlap: true }
+      : event;
+  };
+
   private notifyIncident(incident: PerfIncident) {
     if (this.pending?.incident === incident) {
       this.pending.severity = incidentSeverity(incident);
       this.pending.notifiedAt = this.now();
     }
     try {
-      this.options.onIncident?.(structuredClone(incident));
+      this.options.onIncident?.(
+        structuredClone({ ...incident, events: incident.events.map(this.markFrame) })
+      );
     } catch {
       this.callbackFailures++;
     }
@@ -462,11 +476,11 @@ export class PerfDiagnostics {
     incident.status = interrupted ? "interrupted" : "complete";
     incident.summary = summarizePerf(incident.events);
     this.pending = undefined;
-    this.recent.push(incident);
-    this.recent = this.recent
-      .sort(comparePerfIncidents)
-      .slice(0, 3)
-      .sort((a, b) => a.startedAt - b.startedAt);
+    this.recent = selectPerfIncidents(
+      [...this.recent, incident],
+      this.sessionId,
+      Infinity
+    ).reverse();
     for (const row of incident.reasons)
       this.cooldown.set(
         `${row.pid}:${row.reason}${row.mediaSessionId ? ":" + row.mediaSessionId : ""}`,
@@ -497,6 +511,11 @@ export class PerfDiagnostics {
       (incident.cpu.pid !== value.pid || incident.cpu.reason !== value.reason)
     )
       incident.cpuHistory = [...(incident.cpuHistory ?? []), incident.cpu].slice(-4);
+    if (value.type === "renderer" && value.profilerStartAt !== undefined && value.profilerStartMs) {
+      const start = value.profilerStartAt;
+      this.profilerStarts.push({ pid: value.pid, start, end: start + value.profilerStartMs });
+      this.profilerStarts = this.profilerStarts.slice(-12);
+    }
     incident.cpu = value;
     this.notifyIncident(incident);
   }
@@ -513,7 +532,7 @@ export class PerfDiagnostics {
 
   snapshot() {
     this.tick();
-    const events = this.rows.map(row => row.event);
+    const events = this.rows.map(row => this.markFrame(row.event));
     const summary = summarizePerf(events);
     summary.unfinished = [...this.operations.values()].map(({ event, stages }) => ({
       operationId: event.operationId ?? "",
@@ -526,15 +545,14 @@ export class PerfDiagnostics {
     return {
       events,
       summary,
-      incidents: this.pending
-        ? [
-            ...this.recent,
-            {
-              ...this.pending.incident,
-              summary: summarizePerf(this.pending.incident.events),
-            },
-          ]
-        : this.recent,
+      incidents: (this.pending ? [...this.recent, this.pending.incident] : this.recent).map(
+        incident => ({
+          ...incident,
+          events: incident.events.map(this.markFrame),
+          summary:
+            incident === this.pending?.incident ? summarizePerf(incident.events) : incident.summary,
+        })
+      ),
       collector: {
         bytes: this.bytes,
         dropped: this.dropped,

@@ -24,11 +24,21 @@ async function run() {
     session.connectToMainThread();
     await session.post("Profiler.enable");
     await session.post("Profiler.setSamplingInterval", { interval: CPU_INTERVAL_US });
+    const profilerStartAt = Date.now();
+    const start = performance.now();
     await session.post("Profiler.start");
+    const profilerStartMs = performance.now() - start;
     parentPort?.postMessage({ type: "started" });
     await new Promise(resolve => setTimeout(resolve, CPU_DURATION_MS));
+    const stop = performance.now();
     const { profile } = await session.post("Profiler.stop");
-    return prepareCpuProfile(profile, input.appRoot);
+    const profilerStopMs = performance.now() - stop;
+    return {
+      ...prepareCpuProfile(profile, input.appRoot),
+      profilerStartAt,
+      profilerStartMs,
+      profilerStopMs,
+    };
   } finally {
     clearTimeout(deadline);
     parentPort?.removeListener("message", cancel);

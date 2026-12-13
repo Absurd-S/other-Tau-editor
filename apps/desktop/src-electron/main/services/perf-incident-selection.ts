@@ -33,8 +33,17 @@ export function incidentSeverity(incident: Pick<PerfIncident, "events" | "reason
   return (maxUiBlockedMs(incident) ?? 0) >= 5000 ? 1 : 0;
 }
 
-export const comparePerfIncidents = (a: PerfIncident, b: PerfIncident) =>
-  incidentSeverity(b) - incidentSeverity(a) || b.startedAt - a.startedAt;
+const hasEvidence = (row: PerfIncident) =>
+  Boolean(
+    (row.cpu?.status === "complete" && row.cpu.profile) ||
+    (row.graphics?.status === "complete" && row.graphics.stages?.length) ||
+    row.media?.sessions.some(session => session.captureReason)
+  );
+
+const comparePerfIncidents = (a: PerfIncident, b: PerfIncident) =>
+  incidentSeverity(b) - incidentSeverity(a) ||
+  Number(hasEvidence(b)) - Number(hasEvidence(a)) ||
+  b.startedAt - a.startedAt;
 
 export function incidentIndex(incident: PerfIncident) {
   return {
@@ -49,6 +58,11 @@ export function incidentIndex(incident: PerfIncident) {
     cpuReason: incident.cpu?.reason,
     hasCpuProfile: !!incident.cpu?.profile,
     sampledMs: incident.cpu?.summary?.sampledMs,
+    profilerStartMs: incident.cpu?.profilerStartMs,
+    profilerStopMs: incident.cpu?.profilerStopMs,
+    firstSampleDelayMs: incident.cpu?.firstSampleDelayMs,
+    errors: incident.summary.errors,
+    events: incident.summary.events,
     graphicsStatus: incident.graphics?.status,
     graphicsReason: incident.graphics?.reason,
     media: incident.media?.sessions
@@ -62,7 +76,7 @@ export function incidentIndex(incident: PerfIncident) {
   };
 }
 
-/** 严重现场先于近期短卡顿，其余名额兼顾最新现场与有效采样。 */
+/** 同一现场以较后传入的内存版本为准，当前会话没有异常时优先带回重启前的最后一次。 */
 export function selectPerfIncidents(
   incidents: readonly PerfIncident[],
   sessionId: string,
@@ -71,30 +85,39 @@ export function selectPerfIncidents(
   const recent = [...new Map(incidents.map(row => [incidentKey(row), row])).values()].sort(
     (a, b) => b.startedAt - a.startedAt
   );
-  const profiled =
-    recent.find(
-      row => row.sessionId === sessionId && row.cpu?.status === "complete" && row.cpu.profile
-    ) ?? recent.find(row => row.cpu?.status === "complete" && row.cpu.profile);
-  const graphics =
-    recent.find(
-      row =>
-        row.sessionId === sessionId &&
-        row.graphics?.status === "complete" &&
-        row.graphics.stages?.length
-    ) ?? recent.find(row => row.graphics?.status === "complete" && row.graphics.stages?.length);
-  const media = recent.find(row => row.media?.sessions.some(session => session.captureReason));
-  const severe = recent.filter(row => incidentSeverity(row) > 0).sort(comparePerfIncidents);
-  const ordered = [...new Set([...severe, recent[0], media, profiled, graphics, ...recent])].filter(
-    (row): row is PerfIncident => !!row
-  );
+  const ranked = [...recent].sort(comparePerfIncidents);
+  const latest = recent.find(row => row.sessionId === sessionId) ?? recent[0];
+  const current = ranked.find(row => row.sessionId === sessionId);
+  const historical = ranked.find(row => row.sessionId !== sessionId);
   const selected: PerfIncident[] = [];
   let bytes = 0;
-  for (const row of ordered) {
-    const size = Buffer.byteLength(JSON.stringify(row));
-    if (selected.length < 3 && bytes + size <= maxBytes) {
-      selected.push(row);
-      bytes += size;
-    }
+  for (const row of new Set([latest, current, historical, ...ranked])) {
+    if (!row) continue;
+    const size = Number.isFinite(maxBytes) ? Buffer.byteLength(JSON.stringify(row)) : 0;
+    if (bytes + size > maxBytes) continue;
+    selected.push(row);
+    bytes += size;
+    if (selected.length === 3) break;
   }
   return selected.sort((a, b) => b.startedAt - a.startedAt);
+}
+
+export function incidentReport(
+  candidates: readonly PerfIncident[],
+  sessionId: string,
+  unreadable: number,
+  maxBytes?: number
+) {
+  const unique = new Map(candidates.map(row => [incidentKey(row), row]));
+  const incidents = selectPerfIncidents([...unique.values()], sessionId, maxBytes);
+  const selected = new Set(incidents.map(incidentKey));
+  const index = [...unique].map(([key, row]) => {
+    const included = selected.has(key);
+    return {
+      ...incidentIndex(row),
+      included,
+      omissionReason: included ? undefined : "selection-budget",
+    };
+  });
+  return { incidents, index, unreadable, omitted: unreadable + index.length - incidents.length };
 }

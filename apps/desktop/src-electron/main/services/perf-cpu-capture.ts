@@ -2,13 +2,18 @@ import { app, webContents } from "electron";
 import { url as inspectorUrl } from "node:inspector";
 import { Worker } from "node:worker_threads";
 import path from "node:path";
-import { CPU_DURATION_MS, CPU_INTERVAL_US, type CpuProfile } from "../../../shared/perf-cpu";
+import {
+  CPU_DURATION_MS,
+  CPU_INTERVAL_US,
+  type CpuProfile,
+  type ProfilerTiming,
+} from "../../../shared/perf-cpu";
 import type { PerfSource } from "../../../shared/perf-diagnostics";
 import type { prepareCpuProfile } from "./perf-cpu-profile";
 import { startupCpuProfile } from "../startup-cpu-profile";
 import { acquireRendererDebugger } from "./renderer-debugger";
 
-type Result = ReturnType<typeof prepareCpuProfile>;
+type Result = ProfilerTiming & ReturnType<typeof prepareCpuProfile>;
 type Reply = { type: "started" } | { type: "failed" } | { type: "complete"; result: Result };
 
 export function runCpuWorker(signal: AbortSignal, profile?: CpuProfile): Promise<Result> {
@@ -52,6 +57,7 @@ async function rendererProfile(source: PerfSource, signal: AbortSignal): Promise
   const debuggerApi = acquireRendererDebugger(contents, "profiler");
   let cleanup: (() => void) | undefined;
   let raw: CpuProfile;
+  const timing: ProfilerTiming = {};
   const assertOwner = () => {
     signal.throwIfAborted();
     if (!debuggerApi.alive()) throw new Error("target-detached");
@@ -80,13 +86,18 @@ async function rendererProfile(source: PerfSource, signal: AbortSignal): Promise
           interval: CPU_INTERVAL_US,
         });
         assertOwner();
+        timing.profilerStartAt = Date.now();
+        const start = performance.now();
         await debuggerApi.send("Profiler.start");
+        timing.profilerStartMs = performance.now() - start;
         assertOwner();
         await new Promise<void>(done => {
           timer = setTimeout(done, CPU_DURATION_MS);
         });
         assertOwner();
+        const stop = performance.now();
         const result = await debuggerApi.send("Profiler.stop");
+        timing.profilerStopMs = performance.now() - stop;
         if (
           !result ||
           typeof result !== "object" ||
@@ -105,7 +116,7 @@ async function rendererProfile(source: PerfSource, signal: AbortSignal): Promise
     if (debuggerApi.alive()) await debuggerApi.send("Profiler.disable").catch(() => undefined);
     debuggerApi.release();
   }
-  return runCpuWorker(signal, raw);
+  return { ...(await runCpuWorker(signal, raw)), ...timing };
 }
 
 export async function captureCpu(source: PerfSource, signal: AbortSignal): Promise<Result> {

@@ -35,6 +35,13 @@ try {
     external: ["electron"],
   });
   await build({
+    entryPoints: [path.join(root, "src-electron/main/services/perf-cpu-scheduler.ts")],
+    outfile: path.join(temporary, "scheduler.cjs"),
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+  });
+  await build({
     entryPoints: [path.join(root, "src-electron/main/services/perf-graphics.ts")],
     outfile: path.join(temporary, "graphics.cjs"),
     bundle: true,
@@ -66,6 +73,7 @@ try {
     const inspector = require('node:inspector');
     const { app, BrowserWindow } = require('electron');
     const { captureCpu } = require('./capture.cjs');
+    const { PerfCpuScheduler } = require('./scheduler.cjs');
     const { PerfGraphicsRecorder, graphicsEnvironment } = require('./graphics.cjs');
     app.setPath('userData', path.join(__dirname, 'profile'));
     app.on('window-all-closed', () => undefined);
@@ -95,9 +103,33 @@ try {
       await assert.rejects(captureCpu(source, new AbortController().signal), /debugger-busy/);
       assert(win.webContents.debugger.isAttached(), '不得释放其他调试会话');
       win.webContents.debugger.detach();
-      const pending = captureCpu(source, new AbortController().signal);
+      let result;
+      let complete;
+      const pending = new Promise(resolve => { complete = resolve; });
+      const scheduler = new PerfCpuScheduler({
+        buildId: 'native', capture: captureCpu,
+        update: (_, value) => {
+          result = value;
+          if (value.status !== 'recording' && value.status !== 'skipped') complete(value);
+        }
+      });
+      const incident = { id: 'renderer', status: 'recording', events: [{source}],
+        reasons: [{ reason: 'exception', pid: source.pid, count: 1 }] };
+      scheduler.consider(incident);
+      assert.equal(result.status, 'skipped');
+      assert(!win.webContents.debugger.isAttached(), '普通异常不应启动采样');
+      incident.events.push({ source, kind: 'resource', values: { cpuCorePercent: 95 } });
+      incident.reasons.push({ reason: 'sustained-cpu', pid: source.pid, count: 1 });
+      scheduler.consider(incident);
+      assert.equal(result.status, 'recording');
       const work = win.webContents.executeJavaScript('new Promise(resolve => setTimeout(() => resolve(cpuFixtureHotLoop(6000)), 100))');
       const renderer = await pending;
+      scheduler.close();
+      assert.equal(renderer.status, 'complete');
+      for (const result of [main, renderer]) {
+        for (const key of ['profilerStartAt', 'profilerStartMs', 'profilerStopMs', 'firstSampleDelayMs'])
+          assert(Number.isFinite(result[key]) && result[key] >= 0, key);
+      }
       await work;
       assert(renderer.summary.top.some(row => row.frame.functionName === 'cpuFixtureHotLoop'), '渲染进程热点缺失');
       assert(!win.webContents.debugger.isAttached(), '采样后未释放调试会话');
@@ -123,6 +155,8 @@ try {
       assert(Array.isArray(graphics.stages), '缺少渲染阶段聚合');
       assert(!JSON.stringify(graphics).includes(__dirname), '渲染轨迹泄漏机器路径');
       console.log(JSON.stringify({ mainMs: main.actualDurationMs, rendererMs: renderer.actualDurationMs,
+        profilerStartMs: renderer.profilerStartMs, profilerStopMs: renderer.profilerStopMs,
+        firstSampleDelayMs: renderer.firstSampleDelayMs,
         mainSamples: main.summary.samples, rendererSamples: renderer.summary.samples }));
       console.log('[perf-cpu] 真实主/渲染采样、阻塞期间停止、调试占用、取消、GPU 环境与渲染轨迹通过');
       win.destroy(); app.exit(0);

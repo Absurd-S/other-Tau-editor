@@ -63,18 +63,42 @@ describe("性能采集", () => {
             duration: 200,
             renderStart: 200,
             styleAndLayoutStart: 220,
-            scripts: [{ duration: 50, sourceFunctionName: "draw", sourceURL: "map.js" }],
+            scripts: [
+              { duration: 12 },
+              {
+                duration: 50,
+                sourceFunctionName: "draw",
+                sourceURL: new URL("assets/map.js?private", location.href).href,
+                sourceCharPosition: 321,
+              },
+            ],
+          },
+          {
+            startTime: 525,
+            duration: 100,
+            scripts: [
+              { duration: 85, sourceFunctionName: "private", sourceURL: "file:///private/doc.js" },
+            ],
           },
         ],
       } as unknown as PerformanceObserverEntryList,
       {} as PerformanceObserver
     );
     flushPerfEvents();
-    expect(events().at(-1)).toMatchObject({
+    expect(events().at(-2)).toMatchObject({
       t: performance.timeOrigin + 123,
       kind: "frame",
-      values: { renderMs: 123, styleLayoutMs: 103 },
+      label: "draw@map.js",
+      values: {
+        renderMs: 123,
+        styleLayoutMs: 103,
+        scriptMs: 62,
+        longestScriptMs: 50,
+        sourceCharPosition: 321,
+      },
     });
+    expect(events().at(-1)?.values?.scriptMs).toBe(85);
+    expect(JSON.stringify(events())).not.toContain("private");
     delete (performance as unknown as { memory?: unknown }).memory;
   });
 });

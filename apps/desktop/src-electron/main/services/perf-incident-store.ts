@@ -3,7 +3,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { gzip as gzipCallback, gunzip as gunzipCallback } from "node:zlib";
 import type { PerfIncident } from "../../../shared/perf-diagnostics";
-import { incidentKey, incidentIndex, selectPerfIncidents } from "./perf-incident-selection";
+import { incidentReport } from "./perf-incident-selection";
 
 const gzip = promisify(gzipCallback),
   gunzip = promisify(gunzipCallback);
@@ -117,19 +117,19 @@ export class PerfIncidentStore {
     return rows.sort((a, b) => b.time - a.time || b.file.localeCompare(a.file));
   }
 
-  async readRecent(sessionId: string, maxBytes = 4 * 1024 * 1024) {
+  async readRecent(sessionId: string, maxBytes?: number, current: readonly PerfIncident[] = []) {
     await this.tail;
-    let incidents: PerfIncident[] = [];
-    const index: Array<ReturnType<typeof incidentIndex>> = [];
+    const incidents: PerfIncident[] = [];
+    const fileLimit = 4 * 1024 * 1024;
     let unreadable = 0;
     const rows = await this.files();
-    for (const row of rows) {
-      if (row.bytes > maxBytes) {
+    for (const row of rows.slice(0, this.options.maxFiles ?? 10)) {
+      if (row.bytes > fileLimit) {
         unreadable++;
         continue;
       }
       try {
-        const data = await gunzip(await fs.readFile(row.file), { maxOutputLength: maxBytes });
+        const data = await gunzip(await fs.readFile(row.file), { maxOutputLength: fileLimit });
         const value: PerfIncident = JSON.parse(data.toString("utf8"));
         if (
           !value ||
@@ -145,19 +145,12 @@ export class PerfIncidentStore {
           value.cpu.status = "interrupted";
         if (value.graphics?.status === "recording" && value.sessionId !== sessionId)
           value.graphics.status = "interrupted";
-        index.push(incidentIndex(value));
-        incidents = selectPerfIncidents([...incidents, value], sessionId, maxBytes);
+        incidents.push(value);
       } catch {
         unreadable++;
       }
     }
-    const selected = new Set(incidents.map(incidentKey));
-    return {
-      incidents,
-      omitted: unreadable + index.length - incidents.length,
-      unreadable,
-      index: index.map(row => ({ ...row, included: selected.has(incidentKey(row)) })),
-    };
+    return incidentReport([...incidents, ...current], sessionId, unreadable, maxBytes);
   }
 
   flush() {
