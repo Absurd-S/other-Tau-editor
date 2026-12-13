@@ -144,9 +144,19 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
     output: ReplicaCheckpointPublicationReceipt | undefined;
   };
   confirmCheckpointPublication: { input: ReplicaCheckpointPublicationReceipt; output: void };
-  checkpointOpen: {
+  readRollupPage: { input: { slot: string; limit: number }; output: Uint8Array | undefined };
+  writeRollupPage: { input: { slot: string; bytes: Uint8Array }; output: void };
+  clearRollupPages: { input: undefined; output: void };
+  checkpointDescribe: {
     input: "current" | "publication";
-    output: { stream: number; header: ReplicaCheckpoint; rowCount: number };
+    output: { header: ReplicaCheckpoint; rowCount: number };
+  };
+  checkpointOpen: {
+    input: {
+      kind: WorkerReplicaCalls["checkpointDescribe"]["input"];
+      expected: WorkerReplicaCalls["checkpointDescribe"]["output"];
+    };
+    output: number;
   };
   checkpointNext: { input: number; output: IteratorResult<readonly LogicalRow[], undefined> };
   checkpointClose: { input: number; output: void };

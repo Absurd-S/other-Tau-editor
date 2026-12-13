@@ -21,7 +21,7 @@ import {
 import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
 import type { ReplicaStoreOptions } from "@tau/database-replication/store";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import type { LogicalRow } from "@tau/db-schema/replication";
+import { canonicalJson, type LogicalRow } from "@tau/db-schema/replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import type { ReplicaInvoke } from "../replica-capture";
 import { createMobileCapturePlanner } from "../replica-capture";
@@ -47,6 +47,7 @@ import type {
 import { upgradeMobileReplica } from "./upgrade";
 
 let diagnostics: ReplicaDiagnostics | undefined;
+let openRollupPages: (() => ReturnType<typeof openMobileJoinPages>) | undefined;
 let endpoint: Awaited<ReturnType<typeof createMobileReplicaEndpoint>> | undefined;
 let queue: Promise<unknown> = Promise.resolve();
 let nativeId = 0,
@@ -287,6 +288,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
         pins: () => boundary<MobileReplicaResourcePins>(id => ({ type: "retentionPins", id })),
       }
     );
+    openRollupPages = () => openMobileJoinPages(scope, "rollup");
     endpoint.endpoint.onCommitted(change => post({ type: "committed", change }));
     return {
       configuration: endpoint.endpoint.configuration,
@@ -403,21 +405,48 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return endpoint.diagnostics;
     case "rows":
       return value.rows(request.input);
+    case "readRollupPage":
+    case "writeRollupPage": {
+      if (!openRollupPages || !/^[0-9a-f]{64}$/.test(request.input.slot))
+        throw new Error("REPLICA_REQUEST_INVALID: 缓存页位置无效");
+      const pages = await openRollupPages();
+      if (request.method === "readRollupPage")
+        return pages.read(request.input.slot, request.input.limit);
+      return pages.write(request.input.slot, request.input.bytes);
+    }
+    case "clearRollupPages":
+      if (openRollupPages) await (await openRollupPages()).clear();
+      return;
+    case "checkpointDescribe":
     case "checkpointOpen": {
+      const kind = request.method === "checkpointDescribe" ? request.input : request.input.kind;
+      const source = await (kind === "publication"
+        ? value.publicationCheckpointSource()
+        : value.checkpointSource());
+      const { header, rowCount } = source;
+      if (request.method === "checkpointDescribe") return { header, rowCount };
+      const { expected } = request.input;
+      if (
+        rowCount !== expected.rowCount ||
+        canonicalJson(header) !== canonicalJson(expected.header)
+      )
+        throw new Error("REPLICA_PLAN_STALE: 检查点已变化，请重新同步");
       if (streams.size >= 4) throw new Error("REPLICA_CAPACITY: 检查点读取超过预算");
-      const source = await (request.input === "publication"
-          ? value.publicationCheckpointSource()
-          : value.checkpointSource()),
-        stream = ++streamId;
+      const stream = ++streamId;
       streams.set(stream, source.pages[Symbol.asyncIterator]());
-      return { stream, header: source.header, rowCount: source.rowCount };
+      return stream;
     }
     case "checkpointNext": {
       const iterator = streams.get(request.input);
       if (!iterator) throw new Error("REPLICA_CHECKPOINT_CLOSED: 检查点读取已经结束");
-      const result = await iterator.next();
-      if (result.done) streams.delete(request.input);
-      return result;
+      try {
+        const result = await iterator.next();
+        if (result.done) streams.delete(request.input);
+        return result;
+      } catch (error) {
+        streams.delete(request.input);
+        throw error;
+      }
     }
     case "checkpointClose": {
       const iterator = streams.get(request.input);

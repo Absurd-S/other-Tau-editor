@@ -854,7 +854,10 @@ export class DesktopReplicaHost {
               await historyGc?.run(context);
             }),
           this.configurations.get(key(name)) ?? defaultReplicaSyncConfiguration,
-          process.type === "browser" ? encodeDesktopCheckpointPart : undefined
+          process.type === "browser" ? encodeDesktopCheckpointPart : undefined,
+          database.name && database.name !== ":memory:"
+            ? desktopReplicaJoinPages(database.name + ".replica-rollup-pages")
+            : undefined
         ));
       };
       if (background || registration.storeOptions?.initialization === "resume") {

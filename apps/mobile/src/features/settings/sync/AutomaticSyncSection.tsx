@@ -610,7 +610,9 @@ export function AutomaticSyncSection(props: {
               lastSyncedLine={lastSyncedLine}
             />
             <p className="border-line-2 text-ink-3 text-tau-micro mt-3 border-t pt-2.5">
-              {syncTranslator.t("automatic.backgroundHint")}
+              {runtime?.retryError
+                ? syncTranslator.t("automatic.retryingAfterError", { reason: runtime.retryError })
+                : syncTranslator.t("automatic.backgroundHint")}
             </p>
           </>
         )}

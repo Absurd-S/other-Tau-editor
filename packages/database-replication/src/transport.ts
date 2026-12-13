@@ -55,11 +55,13 @@ import type { PublicationFlushResult } from "./publication-queue";
 import type { ReplicaResourceGcProgress } from "./resource-gc-channel";
 import type { ReplicaRollupEndpoint, ReplicaRollupWitness } from "./rollup-installation";
 import {
+  cachedReplicaJoinRead,
+  type ReplicaJoinPageCache,
   readListedReplicaRollup,
   scanReadableRollupNames,
   scanReplicaRollups,
 } from "./rollup-join";
-import { receiveReplicaRollup } from "./rollup-receive";
+import { receiveReplicaRollupPages } from "./rollup-receive";
 import { replicaRollupObjectRoot } from "./rollup-transfer";
 import {
   defaultReplicaSyncConfiguration,
@@ -190,6 +192,7 @@ export type ReplicationStatus = {
   readonly progress?: ReplicaSyncProgress;
   readonly pendingLocal?: boolean;
   readonly retryAt?: number;
+  readonly retryError?: string;
   readonly watchState?: ReplicaWatchState;
   readonly lastSyncedAt?: number;
   readonly lastCheckedAt?: number;
@@ -241,6 +244,10 @@ export class AutomaticReplicaSync {
   #rollupUnion: Readonly<Record<string, string>> | undefined;
   #rollupNames: string | undefined;
   #rollupScan?: AsyncGenerator<void, void>;
+  #rollupCache = new Map<string, Uint8Array>();
+  #rollupCacheBytes = 0;
+  #receivingCursor?: string;
+  #receivingCoverage?: Readonly<Record<string, string>>;
   #rollupArchive: ReplicaRollupWitness | undefined;
   #rollupPending: ReplicaRollupWitness | undefined;
   #providerGeneration = 0;
@@ -297,7 +304,8 @@ export class AutomaticReplicaSync {
     private readonly maintenance?: (context: ReplicaMaintenanceContext) => Promise<void>,
     private readonly control?: (context: ReplicaMaintenanceContext) => Promise<void>,
     configuration: ReplicaSyncConfiguration = defaultReplicaSyncConfiguration,
-    private readonly encodeCheckpointPart?: CheckpointPartEncoder
+    private readonly encodeCheckpointPart?: CheckpointPartEncoder,
+    private readonly resumePages?: ReplicaJoinPageCache & { clear(): Promise<void> }
   ) {
     this.#configuration = readReplicaSyncConfiguration(configuration);
     if (
@@ -583,6 +591,7 @@ export class AutomaticReplicaSync {
       deleteForbidden: this.#deleteForbidden || undefined,
       pendingLocal: this.#pendingLocal,
       retryAt: this.#retryAt,
+      retryError: status.phase === "syncing" ? this.#failureError : undefined,
       watchState: this.#watchState,
       quietCheck: (status.phase === "syncing" && this.#quietCheck) || undefined,
       lastCheckedAt: this.#lastCheckedAt,
@@ -810,6 +819,7 @@ export class AutomaticReplicaSync {
         } while (this.#running && this.#dirty);
         this.#failures = 0;
         this.#retryAt = undefined;
+        this.#failureError = undefined;
         this.#pendingLocal = Boolean(this.#backlog?.waiting);
         this.#lastCheckedAt = Date.now();
         if (this.#running) this.statusChanged(this.#status);
@@ -933,6 +943,10 @@ export class AutomaticReplicaSync {
     this.#published.clear();
     this.#checkpointUploaded = false;
     this.#rollupScan = undefined;
+    this.#receivingCoverage = undefined;
+    this.#receivingCursor = undefined;
+    this.#rollupCache.clear();
+    this.#rollupCacheBytes = 0;
     this.#rollupNames = undefined;
     this.#rollupUnion = undefined;
     this.#rollupArchive = undefined;
@@ -1237,6 +1251,7 @@ export class AutomaticReplicaSync {
     if (peerRound?.canPublish !== false && (maintenance || index?.baseline || this.#rollupScan)) {
       try {
         await this.receiveRollups();
+        if (this.#rollupScan && this.#receivingCoverage) this.#dirty = true;
       } catch (error) {
         if (!(error instanceof ReplicaFieldWaiting)) throw error;
         rollupReady = false;
@@ -1336,9 +1351,9 @@ export class AutomaticReplicaSync {
       for (const root of this.#readEventRoots)
         listedEvents.set(root, new Set(await this.names(root)));
     const knownRemoteEvents = indexedEvents ?? listedEvents.get(eventsRoot);
-    const outgoingReady = true;
+    const outgoingReady = !this.#receivingCoverage;
     let scannedFrames = 0;
-    let scanFrameCursor = this.#frameCursor;
+    let scanFrameCursor = this.#receivingCursor ?? this.#frameCursor;
     let page: ReplicaFramePage;
     do {
       page = this.endpoint.framesPage
@@ -1382,6 +1397,17 @@ export class AutomaticReplicaSync {
                 this.rememberPublished(name);
                 return;
               }
+              // 未建完索引前只暂缓覆盖范围内的原包，不记为已发布，完成后按精确摘要重查。
+              if (this.#receivingCoverage) {
+                const input = readObject(JSON.parse(decodeUtf8(frame)));
+                const event = input.kind === "publication" ? readObject(input.event) : input;
+                if (
+                  typeof event.actor === "string" &&
+                  typeof event.sequence === "string" &&
+                  BigInt(event.sequence) <= BigInt(this.#receivingCoverage[event.actor] ?? "0")
+                )
+                  return;
+              }
               await this.fieldClosure(frame, "publish");
               if (
                 !(knownRemoteEvents
@@ -1416,7 +1442,10 @@ export class AutomaticReplicaSync {
       }
       scannedFrames += frames.length;
       scanFrameCursor = page.cursor;
-      if (outgoingReady && peerRound?.canPublish !== false) this.#frameCursor = page.cursor;
+      if (peerRound?.canPublish !== false) {
+        if (outgoingReady) this.#frameCursor = page.cursor;
+        else this.#receivingCursor = page.cursor;
+      }
     } while (page.hasMore && this.#running && peerRound?.canPublish !== false);
     this.progress({ stage: "checking-remote" });
     let fieldsReady = outgoingReady && rollupReady;
@@ -1667,8 +1696,13 @@ export class AutomaticReplicaSync {
       for (let operations = 0; operations < 16; operations++) {
         if ((await this.#rollupScan.next()).done) {
           this.#rollupScan = undefined;
+          this.#receivingCoverage = undefined;
+          this.#receivingCursor = undefined;
+          this.#rollupCache.clear();
+          this.#rollupCacheBytes = 0;
           break;
         }
+        if (this.#receivingCoverage) break;
       }
     } catch (error) {
       this.#rollupScan = undefined;
@@ -1715,6 +1749,28 @@ export class AutomaticReplicaSync {
     let union: Readonly<Record<string, string>> | undefined;
     let witnesses: readonly string[] = [];
     const provider = this.payloadProvider("rollup", true);
+    const slots = new Map<string, string>();
+    const cache = this.resumePages;
+    provider.get = cachedReplicaJoinRead(provider.get, {
+      read: async hash => {
+        const slot = slots.get(hash);
+        return (
+          this.#rollupCache.get(hash) ??
+          (slot && cache ? cache.read(slot, 4 * 1024 * 1024) : undefined)
+        );
+      },
+      write: async (hash, bytes) => {
+        if (
+          !this.#rollupCache.has(hash) &&
+          this.#rollupCacheBytes + bytes.length <= 24 * 1024 * 1024
+        ) {
+          this.#rollupCache.set(hash, bytes);
+          this.#rollupCacheBytes += bytes.length;
+        }
+        const slot = slots.get(hash);
+        if (slot && cache && bytes.length <= 4 * 1024 * 1024) await cache.write(slot, bytes);
+      },
+    });
     const rollup = yield* scanReplicaRollups(provider, names, {
       ...scope,
       profile: endpoint.profile.hash,
@@ -1729,7 +1785,33 @@ export class AutomaticReplicaSync {
     const check = () => {
       if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
     };
+    const progress = this.progress;
+    const revision = this.schemaRevision;
+    const receive = async function* (material: NonNullable<typeof rollup>) {
+      // 固定槽限制中断后遗留的磁盘用量，命中仍须按本轮云端清单核对摘要。
+      if (cache && !union) {
+        for (const part of material.manifest.parts) {
+          if (slots.size >= 32) break;
+          if (part.kind === "frames" && part.bytes <= 4 * 1024 * 1024 && !slots.has(part.hash))
+            slots.set(part.hash, slots.size.toString(16).padStart(64, "0"));
+        }
+      }
+      const scan = receiveReplicaRollupPages(
+        endpoint,
+        material,
+        revision,
+        check,
+        union ? undefined : { provider, progress }
+      );
+      let pages = 0;
+      for (;;) {
+        const step = await scan.next();
+        if (step.done) return step.value;
+        if (step.value === "events" || ++pages % 4 === 0) yield;
+      }
+    };
     // 两侧的原事件可能已分别裁剪，只能从各水位的滚动原包补齐并集。
+    this.#receivingCoverage = union ?? rollup?.manifest.covered;
     for (const name of witnesses) {
       yield;
       const material = await readListedReplicaRollup(
@@ -1738,7 +1820,7 @@ export class AutomaticReplicaSync {
         name,
         endpoint.compatibleReadEpochs
       );
-      const restored = await receiveReplicaRollup(endpoint, material, this.schemaRevision, check);
+      const restored = yield* receive(material);
       this.#rollupArchive = restored.witness;
     }
     // 已接纳的同一份快照无需重新下载。裁剪前的独立恢复核验仍由维护任务执行。
@@ -1749,7 +1831,8 @@ export class AutomaticReplicaSync {
           rollup.manifest.protocolEpoch === protocolEpoch &&
           rollup.manifest.current.profile === endpoint.profile.hash
         ? { witness: receipt, adopted: true }
-        : await receiveReplicaRollup(endpoint, rollup, this.schemaRevision, check);
+        : yield* receive(rollup);
+    if (received?.adopted && cache && slots.size) await cache.clear().catch(() => undefined);
     if (!witnesses.length) this.#rollupArchive = received?.witness;
     this.#rollupPending =
       received &&

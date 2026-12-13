@@ -560,7 +560,9 @@ export class MobileReplicaHost {
               await collection?.run(context);
               await historyCollection?.run(context);
             }),
-          this.configuration
+          this.configuration,
+          undefined,
+          worker.rollupPages
         );
         if (this.retryState) sync.restoreRetryState(this.retryState);
         this.initialized = true;

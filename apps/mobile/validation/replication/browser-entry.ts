@@ -44,6 +44,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
   let mobile: Awaited<ReturnType<typeof createMobileReplicaWorker>> | undefined;
   let host: MobileReplicaHost | undefined;
   let readBarrier: { reached(): void; wait: Promise<void> } | undefined;
+  let failNextQuery = false;
   let startupBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let bootstrapBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let bootstrapStreamBarrier:
@@ -130,6 +131,10 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       return native({ action: "diagnosticQuery", payload: args.payload });
     if (command === "replica_endpoint") {
       const payload = args.payload as { request: { command: string } };
+      if (payload.request.command === "query" && failNextQuery) {
+        failNextQuery = false;
+        throw new Error("checkpoint page read failed");
+      }
       const fault = payload.request.command === "commit" ? injection : undefined;
       if (fault) injection = undefined;
       if (fault === "late")
@@ -683,6 +688,26 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     heartbeat = setInterval(() => {
       heartbeatTicks++;
     }, 5);
+    // 后台暂停保留 Worker，反复恢复时滚动接收可能只核对发布头。
+    for (let round = 0; round < 6; round++) {
+      const probe = await mobile.endpoint.publicationCheckpointSource?.();
+      if (!probe?.header) throw new Error("missing rollup baseline");
+      if (round % 2) await probe.pages[Symbol.asyncIterator]().return?.();
+      const interrupted = await mobile.endpoint.checkpointSource();
+      for await (const page of interrupted.pages) {
+        assert(page.length > 0, "empty checkpoint page");
+        break;
+      }
+      const reader = (await mobile.endpoint.checkpointSource()).pages[Symbol.asyncIterator]();
+      assert(!(await reader.next()).done, "missing first checkpoint page");
+      failNextQuery = true;
+      await reader.next().then(
+        () => {
+          throw new Error("checkpoint read failure was swallowed");
+        },
+        error => assert(String(error).includes("checkpoint page read failed"), String(error))
+      );
+    }
     const source = await mobile.endpoint.checkpointSource();
     let checkpointPages = 0,
       checkpointRows = 0;
@@ -788,10 +813,18 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       if (fault === 3) await native({ action: "unmanaged", sql: "DROP TRIGGER fail_receive" });
       if (round === 7 || round === 23) {
         staleCommits += (await mobile.diagnostics()).receive.staleCommits;
+        const slot = "0".repeat(64);
+        await mobile.rollupPages.write(slot, frame);
         await mobile.close();
         await native({ action: "reopen" });
         crashes++;
         mobile = await openMobile();
+        const saved = await mobile.rollupPages.read(slot, frame.byteLength);
+        assert(
+          saved?.length === frame.length && saved.every((byte, i) => byte === frame[i]),
+          "verified page lost across worker restart"
+        );
+        await mobile.rollupPages.clear();
       }
       await mobile.endpoint.receive(frame);
       await mobile.endpoint.receive(frame);

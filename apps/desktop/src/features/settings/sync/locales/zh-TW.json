@@ -169,6 +169,7 @@
   "automatic.preparing": "正在準備增量同步",
   "automatic.attachmentsPending": "附件待上傳",
   "automatic.attachmentsFailed": "附件同步失敗",
+  "automatic.retryingAfterError": "正在重試。上次同步未完成，原因是{{reason}}",
   "automatic.waiting": "等待同步連線",
   "automatic.enable": "啟用增量同步",
   "automatic.pause": "暫停同步",

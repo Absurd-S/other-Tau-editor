@@ -180,7 +180,14 @@ it.each([429, 503])("HTTP %d 采用有界指数退避，成功和立即同步均
   await expect(f.sync.syncNow()).rejects.toThrow(`REPLICA_HTTP_${code}`);
   expect(f.sync.status.retryAt).toBe(Date.now() + 2_000);
   f.fail();
+  const retryErrors: (string | undefined)[] = [];
+  const unsubscribe = f.sync.onStatus(status => {
+    if (status.phase === "syncing") retryErrors.push(status.retryError);
+  });
   await f.sync.syncNow();
+  unsubscribe();
+  expect(retryErrors).toContain(`REPLICA_HTTP_${code}`);
+  expect(f.sync.status.retryError).toBeUndefined();
   expect(f.sync.status.retryAt).toBeUndefined();
   f.fail(`REPLICA_HTTP_${code}`);
   await expect(f.sync.flush()).rejects.toThrow(`REPLICA_HTTP_${code}`);

@@ -690,21 +690,22 @@ export async function createMobileReplicaWorker(
   try {
     const opened = await request("open", { scope: client.scope, options: client.options });
     const checkpointSource = async (
-      kind: WorkerReplicaCalls["checkpointOpen"]["input"]
+      kind: WorkerReplicaCalls["checkpointDescribe"]["input"]
     ): Promise<ReplicaCheckpointSource> => {
-      const source = await request("checkpointOpen", kind);
+      // 滚动接收只核对头，未开始迭代的生成器不会运行 finally。
+      const expected = await request("checkpointDescribe", kind);
       return {
-        header: source.header,
-        rowCount: source.rowCount,
+        ...expected,
         pages: (async function* () {
+          const stream = await request("checkpointOpen", { kind, expected });
           try {
             for (;;) {
-              const next = await request("checkpointNext", source.stream);
+              const next = await request("checkpointNext", stream);
               if (next.done) return;
               yield next.value;
             }
           } finally {
-            if (!client.closed) await request("checkpointClose", source.stream);
+            if (!client.closed) await request("checkpointClose", stream);
           }
         })(),
       };
@@ -796,6 +797,11 @@ export async function createMobileReplicaWorker(
       endpoint,
       get closed() {
         return client.closed;
+      },
+      rollupPages: {
+        read: (slot: string, limit: number) => request("readRollupPage", { slot, limit }),
+        write: (slot: string, bytes: Uint8Array) => request("writeRollupPage", { slot, bytes }),
+        clear: () => request("clearRollupPages", undefined),
       },
       diagnostics: () => request("diagnostics", undefined),
       close,

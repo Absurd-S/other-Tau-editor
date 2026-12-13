@@ -600,9 +600,9 @@ fn load_indexable_rows(
     Ok(rows)
 }
 
-fn reconcile_content_indexes(
+fn apply_indexable_rows(
     scope: &IndexScope,
-    main_conn: &Connection,
+    indexable_rows: Vec<IndexableRow>,
     index_conn: &Connection,
 ) -> Result<ReconcileStats, String> {
     let mut stats = ReconcileStats {
@@ -665,8 +665,6 @@ fn reconcile_content_indexes(
             ",
         )
         .map_err(|e| format!("DB_OPEN_FAILED: Failed to prepare index insert: {e}"))?;
-
-    let indexable_rows = load_indexable_rows(main_conn, scope)?;
 
     for indexable in indexable_rows {
         stats.scanned += 1;
@@ -733,7 +731,7 @@ fn run_reconcile(app: &AppHandle, db_name: &str, mut scope: IndexScope) -> Resul
         "[mobile-reconcile] run progress: db={}, stage=ensure-index",
         db_name
     ));
-    let index_conn = index_db::open_index_database(app, db_name)?;
+    let mut index_conn = index_db::open_index_database(app, db_name)?;
     if index_db::get_meta(&index_conn, index_db::REBUILD_STATE_KEY)?.as_deref() != Some("ready") {
         scope = IndexScope::all();
     }
@@ -755,11 +753,13 @@ fn run_reconcile(app: &AppHandle, db_name: &str, mut scope: IndexScope) -> Resul
         index_db::set_rebuild_state(&index_conn, "building")?;
     }
     let reconcile_result = (|| {
-        let tx = index_conn
-            .unchecked_transaction()
-            .map_err(|e| e.to_string())?;
-        let stats = reconcile_content_indexes(&scope, &snapshot, &tx)?;
+        let rows = load_indexable_rows(&snapshot, &scope)?;
         drop(snapshot);
+        // 只在正文准备好后锁定索引库，避免扫描期间其他提交令读快照无法升级。
+        let tx = index_conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let stats = apply_indexable_rows(&scope, rows, &tx)?;
         let current = read_main()?;
         if generation(&current)? != expected {
             return Err("DATABASE_REPLACED".to_string());
@@ -860,6 +860,15 @@ pub(super) fn enqueue(app: &AppHandle, db_name: &str, changes: IndexScope) {
             }
         }
     });
+}
+
+#[cfg(test)]
+fn reconcile_content_indexes(
+    scope: &IndexScope,
+    main_conn: &Connection,
+    index_conn: &Connection,
+) -> Result<ReconcileStats, String> {
+    apply_indexable_rows(scope, load_indexable_rows(main_conn, scope)?, index_conn)
 }
 
 #[cfg(test)]

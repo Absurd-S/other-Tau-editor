@@ -10,6 +10,16 @@ export function desktopReplicaJoinPages(
   const marker = path.join(pageDirectory, ".tau-replica-join-pages-v1");
   const owned = async () =>
     (await fs.lstat(pageDirectory)).isDirectory() && (await fs.lstat(marker)).isFile();
+  let initializing: Promise<boolean> | undefined;
+  const initialize = async () => {
+    try {
+      await fs.mkdir(pageDirectory, { mode: 0o700 });
+      await fs.writeFile(marker, "", { flag: "wx", mode: 0o600 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    return owned();
+  };
   return {
     async read(hash, limit) {
       if (!(await owned())) return;
@@ -26,13 +36,11 @@ export function desktopReplicaJoinPages(
       }
     },
     async write(hash, bytes) {
-      try {
-        await fs.mkdir(pageDirectory, { mode: 0o700 });
-        await fs.writeFile(marker, "", { flag: "wx", mode: 0o600 });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-      if (!(await owned())) return;
+      // 并发预取必须等所有权标记落盘，避免首批分片丢失。
+      initializing ??= initialize().finally(() => {
+        initializing = undefined;
+      });
+      if (!(await initializing)) return;
       const temporary = path.join(pageDirectory, randomUUID() + ".part");
       try {
         await fs.writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });

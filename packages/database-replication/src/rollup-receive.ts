@@ -1,11 +1,22 @@
-import { canonicalJson, readReplicaCheckpointIdentity } from "@tau/db-schema/replication";
-import { Buffer, encodeUtf8 } from "./bytes";
+import {
+  canonicalJson,
+  readObject,
+  readReplicaCheckpointIdentity,
+} from "@tau/db-schema/replication";
+import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 import type { ReplicaFieldObjects } from "./large-field-transport";
-import { bytesHash } from "./objects";
+import { receiveReplicaFieldClosure } from "./large-field-transport";
+import { bytesHash, libraryObjectRoot } from "./objects";
+import { downloadProgress, type ReplicaProgressListener } from "./progress";
 import type { ReplicaRollupEndpoint, ReplicaRollupWitness } from "./rollup-installation";
-import { readReplicaRollupPage, type VerifiedReplicaRollup } from "./rollup-transfer";
+import {
+  encodeReplicaRollupPage,
+  type ReplicaRollupPart,
+  readReplicaRollupPage,
+  type VerifiedReplicaRollup,
+} from "./rollup-transfer";
 import { decodeStoredKey } from "./stored-values";
-import type { ReplicaEndpoint } from "./transport";
+import type { ReplicaEndpoint, ReplicaObjectProvider } from "./transport";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 
 function schema(bytes: Uint8Array): ReplicaSchemaAnnouncement | undefined {
@@ -32,13 +43,84 @@ function schema(bytes: Uint8Array): ReplicaSchemaAnnouncement | undefined {
   };
 }
 
-/** 既有设备只补齐原包；当前SQL、原基线、本机执行身份和未确认队列继续原地保留。 */
+// 只向前扫描一次。缺整页时保留已匹配的后续页，不用本地顺序推断事件身份。
+function localFrameReader(
+  endpoint: ReplicaEndpoint,
+  parts: readonly ReplicaRollupPart[],
+  check?: () => void
+) {
+  const hashes = new Set(parts.map(part => part.hash));
+  let ahead: { hash: string; bytes: Uint8Array } | undefined;
+  let cursor: string | undefined,
+    exhausted = false,
+    mismatch = false;
+  let frames: readonly Uint8Array[] = [],
+    offset = 0;
+  const seen = new Set<string>();
+  return async (part: ReplicaRollupPart) => {
+    if (ahead) {
+      if (ahead.hash !== part.hash) return;
+      const { bytes } = ahead;
+      ahead = undefined;
+      return bytes;
+    }
+    if (!endpoint.framesPage || mismatch) return;
+    const page: Uint8Array[] = [];
+    let size = 0;
+    mismatch = true;
+    while (page.length < part.items) {
+      if (offset === frames.length) {
+        if (exhausted) return;
+        check?.();
+        const next = await endpoint.framesPage(cursor);
+        if (next.restarted || !next.frames.length || next.cursor === cursor) return;
+        cursor = next.cursor;
+        exhausted = !next.hasMore;
+        frames = next.frames;
+        offset = 0;
+      }
+      const frame = frames[offset++],
+        hash = bytesHash(frame);
+      if (seen.has(hash)) continue;
+      if (seen.size >= 65536) return;
+      seen.add(hash);
+      size += frame.byteLength;
+      if (size > Math.max(part.rawBytes, 4 * 1024 * 1024)) return;
+      page.push(frame);
+    }
+    const { bytes } = encodeReplicaRollupPage(page);
+    const hash = bytesHash(bytes);
+    if (!hashes.has(hash)) return;
+    mismatch = false;
+    if (hash === part.hash) return bytes;
+    ahead = { hash, bytes };
+  };
+}
+
 export async function receiveReplicaRollup(
   endpoint: ReplicaEndpoint & ReplicaRollupEndpoint,
   rollup: VerifiedReplicaRollup,
   schemaRevision: number,
   check?: () => void
-): Promise<{ witness: ReplicaRollupWitness; adopted: boolean }> {
+) {
+  const scan = receiveReplicaRollupPages(endpoint, rollup, schemaRevision, check);
+  for (;;) {
+    const step = await scan.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** 既有设备只补齐原包；当前SQL、原基线、本机执行身份和未确认队列继续原地保留。 */
+export async function* receiveReplicaRollupPages(
+  endpoint: ReplicaEndpoint & ReplicaRollupEndpoint,
+  rollup: VerifiedReplicaRollup,
+  schemaRevision: number,
+  check?: () => void,
+  incremental?: {
+    provider: ReplicaObjectProvider;
+    progress: ReplicaProgressListener;
+  }
+): AsyncGenerator<void | "events", { witness: ReplicaRollupWitness; adopted: boolean }> {
   const { manifest } = rollup;
   const witness = { id: rollup.id, manifest: canonicalJson(manifest) };
   const historical = endpoint.compatibleReadEpochs?.includes(manifest.protocolEpoch);
@@ -63,32 +145,74 @@ export async function receiveReplicaRollup(
     endpoint.readFieldObject && endpoint.writeFieldObject
       ? (endpoint as ReplicaEndpoint & ReplicaFieldObjects)
       : undefined;
-  if (rollup.fields) {
+  const fast = incremental && !historical && manifest.current.profile === endpoint.profile.hash;
+  const parts = manifest.parts.filter(part => part.kind === "frames");
+  const total = parts.length;
+  let completed = 0;
+  const report = downloadProgress(parts, progress =>
+    incremental?.progress({ ...progress, stage: "verifying-rollup" })
+  );
+  if (incremental) yield "events";
+  report();
+  if (fast) {
+    for (const hash of manifest.fieldRoots ?? []) {
+      check?.();
+      if (!objects) throw new Error("REPLICA_FIELD_SCOPE_INVALID");
+      await receiveReplicaFieldClosure(
+        incremental.provider,
+        libraryObjectRoot(manifest.source, manifest.epoch),
+        objects,
+        hash,
+        manifest.protocolEpoch
+      );
+      yield;
+    }
+  } else if (rollup.fields) {
     if (!objects) throw new Error("REPLICA_FIELD_SCOPE_INVALID");
     for (const kind of ["current", "origins"] as const)
-      for await (const page of rollup.pages(kind))
+      for await (const page of rollup.pages(kind)) {
         for (const item of page) {
           check?.();
           await rollup.fields(item, kind, objects);
         }
+        yield;
+      }
   }
-  for await (const page of rollup.pages("metadata")) {
-    check?.();
-    for (const bytes of page) {
-      await rollup.fields?.(bytes, "metadata", objects);
-      const announcement = schema(bytes);
-      if (announcement) await endpoint.acceptSchema(announcement);
+  const acceptSchema = endpoint.acceptSchema.bind(endpoint);
+  async function* readSchemas() {
+    for await (const { part, bytes } of rollup.parts("metadata", incremental && { check })) {
+      check?.();
+      for (const item of readReplicaRollupPage(bytes, part)) {
+        await rollup.fields?.(item, "metadata", objects);
+        const announcement = schema(item);
+        if (announcement) await acceptSchema(announcement);
+      }
+      yield;
     }
   }
-  for await (const { part, bytes } of rollup.parts("frames")) {
+  let schemasRead = !fast;
+  if (schemasRead) yield* readSchemas();
+  const options = incremental && {
+    check,
+    local: fast ? localFrameReader(endpoint, parts, check) : undefined,
+  };
+  for await (const { part, bytes } of rollup.parts("frames", options)) {
     const page = readReplicaRollupPage(bytes, part);
     const known = new Set(await endpoint.knownEncodings(page.map(bytesHash)));
     check?.();
     for (const frame of page) {
       check?.();
       await rollup.fields?.(frame, "frames", objects);
+      if (known.has(bytesHash(frame))) continue;
+      if (!schemasRead) {
+        const input = readObject(JSON.parse(decodeUtf8(frame)));
+        const body = input.kind === "publication" ? readObject(input.event) : input;
+        if (body.profile !== endpoint.profile.hash) {
+          yield* readSchemas();
+          schemasRead = true;
+        }
+      }
       if (
-        !known.has(bytesHash(frame)) &&
         (await endpoint.receive(
           frame,
           (await rollup.frameProtocolEpoch?.(frame)) ?? manifest.protocolEpoch
@@ -97,8 +221,12 @@ export async function receiveReplicaRollup(
         throw new Error("REPLICA_ROLLUP_INVALID: 原包未被接纳，原材料保留");
     }
     await endpoint.indexRollupPart({ witness, part, bytes });
+    completed++;
+    report(part);
+    if (completed < total) yield;
   }
   check?.();
+  incremental?.progress({ stage: "applying" });
   await endpoint.reconcile();
   if (!historical && manifest.current.profile === endpoint.profile.hash) {
     try {

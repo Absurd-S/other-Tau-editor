@@ -596,6 +596,11 @@ export function AutomaticSyncSection({
           {status?.runtime.progress && (
             <div className="border-line-2 mt-4 border-t pt-4">
               <ReplicaProgress progress={status.runtime.progress} />
+              {status.runtime.retryError && (
+                <p className="text-tau-meta text-ink-2 mt-2 [overflow-wrap:anywhere]">
+                  {t("automatic.retryingAfterError", { reason: status.runtime.retryError })}
+                </p>
+              )}
             </div>
           )}
 

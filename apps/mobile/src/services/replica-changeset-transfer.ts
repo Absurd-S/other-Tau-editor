@@ -120,7 +120,10 @@ export async function createMobileDeltaSpool(
   }
 }
 
-export async function openMobileJoinPages(scope: MobileCaptureScope) {
+export async function openMobileJoinPages(
+  scope: MobileCaptureScope,
+  purpose: "join" | "rollup" = "join"
+) {
   const root = await navigator.storage.getDirectory();
   const generation = createHash("sha256")
     .update(
@@ -132,7 +135,7 @@ export async function openMobileJoinPages(scope: MobileCaptureScope) {
       ])
     )
     .digest("hex");
-  const name = `tau-replica-join-pages-${generation}`;
+  const name = `tau-replica-${purpose}-pages-${generation}`;
   const directory = await root.getDirectoryHandle(name, { create: true });
   return {
     async read(hash: string, limit: number) {

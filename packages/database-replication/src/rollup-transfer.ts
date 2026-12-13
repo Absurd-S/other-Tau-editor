@@ -74,7 +74,13 @@ export interface VerifiedReplicaRollup {
   frameProtocolEpoch?(frame: Uint8Array): Promise<number>;
   readonly id: string;
   readonly manifest: ReplicaRollupManifest;
-  parts(kind: ReplicaRollupSection): AsyncIterable<{
+  parts(
+    kind: ReplicaRollupSection,
+    options?: {
+      local?: (part: ReplicaRollupPart) => Promise<Uint8Array | undefined>;
+      check?: () => void;
+    }
+  ): AsyncIterable<{
     readonly part: ReplicaRollupPart;
     readonly bytes: Uint8Array;
   }>;
@@ -235,6 +241,19 @@ function fieldPayload(item: Uint8Array, kind: ReplicaRollupSection) {
   }
   return undefined;
 }
+export function encodeReplicaRollupPage(page: readonly Uint8Array[]) {
+  const encoded = encoding.createEncoder();
+  encoding.writeVarUint(encoded, page.length);
+  for (const item of page) {
+    if (!isReplicaBytes(item) || !item.byteLength) return invalid();
+    encoding.writeVarUint8Array(encoded, item);
+  }
+  const raw = encoding.toUint8Array(encoded);
+  if (raw.byteLength > PAGE_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
+  const bytes = encodeStoredPayload(raw, raw.byteLength);
+  if (bytes.byteLength > WIRE_PAGE_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
+  return { raw, bytes };
+}
 /** 状态页与原始输入分别封口；来源变化时不发布可见清单，重复发布复用原字节。 */
 export async function publishReplicaRollup(
   provider: ReplicaObjectProvider,
@@ -274,16 +293,7 @@ export async function publishReplicaRollup(
             }
           }
         }
-        const encoded = encoding.createEncoder();
-        encoding.writeVarUint(encoded, page.length);
-        for (const item of page) {
-          if (!isReplicaBytes(item) || !item.byteLength) return invalid();
-          encoding.writeVarUint8Array(encoded, item);
-        }
-        const raw = encoding.toUint8Array(encoded);
-        if (raw.byteLength > PAGE_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
-        const bytes = encodeStoredPayload(raw, raw.byteLength);
-        if (bytes.byteLength > WIRE_PAGE_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
+        const { raw, bytes } = encodeReplicaRollupPage(page);
         const hash = bytesHash(bytes);
         await put(provider, `${prefix}parts/${hash}.bin`, bytes);
         parts.push({
@@ -362,18 +372,47 @@ function verified(
   onProgress?: ReplicaProgressListener
 ): VerifiedReplicaRollup {
   let report: ReturnType<typeof downloadProgress> | undefined;
-  const parts: VerifiedReplicaRollup["parts"] = async function* (kind) {
+  const parts: VerifiedReplicaRollup["parts"] = async function* (kind, options) {
     if (onProgress && !report) {
       report = downloadProgress(manifest.parts, onProgress);
       report();
     }
     if (!kinds.includes(kind)) return invalid();
-    for (const part of manifest.parts.filter(part => part.kind === kind)) {
-      const bytes = await provider.get(`${root(manifest)}parts/${part.hash}.bin`);
-      if (!bytes || bytes.byteLength !== part.bytes || bytesHash(bytes) !== part.hash)
-        return invalid();
-      report?.(part);
-      yield { part, bytes };
+    const selected = manifest.parts.filter(part => part.kind === kind);
+    for (let offset = 0; offset < selected.length;) {
+      const batch: ReplicaRollupPart[] = [];
+      let size = 0;
+      while (offset < selected.length && batch.length < (options ? 4 : 1)) {
+        const part = selected[offset];
+        if (size && size + part.bytes > 8 * 1024 * 1024) break;
+        batch.push(part);
+        size += part.bytes;
+        offset++;
+      }
+      const candidates = new Map<string, Uint8Array>();
+      if (options?.local)
+        for (const part of batch) {
+          options.check?.();
+          const bytes = await options.local(part);
+          if (bytes) candidates.set(part.hash, bytes);
+        }
+      options?.check?.();
+      const results = await Promise.allSettled(
+        batch.map(async part => {
+          const bytes =
+            candidates.get(part.hash) ??
+            (await provider.get(`${root(manifest)}parts/${part.hash}.bin`));
+          if (!bytes || bytes.byteLength !== part.bytes || bytesHash(bytes) !== part.hash)
+            return invalid();
+          return { part, bytes };
+        })
+      );
+      for (const result of results) {
+        options?.check?.();
+        if (result.status === "rejected") throw result.reason;
+        report?.(result.value.part);
+        yield result.value;
+      }
     }
   };
   const libraryRoot = libraryObjectRoot(manifest.source, manifest.epoch);

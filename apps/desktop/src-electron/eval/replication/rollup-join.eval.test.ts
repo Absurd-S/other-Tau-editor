@@ -24,10 +24,12 @@ import {
 } from "@tau/db-schema/replication";
 import replicaMetadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { desktopReplicaJoinPages } from "../../main/modules/database-replication/join-pages";
 import { openDesktopReplicaRollupSnapshot } from "../../main/modules/database-replication/rollup-snapshot";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
@@ -232,6 +234,132 @@ for (const platform of ["node", "wasm"] as const)
       b.close();
     }
   });
+
+it.each(["会话内重试", "重启后续传"])(
+  "%s 先收普通增量，拒绝损坏的缓存页且不重发归档事件",
+  async mode => {
+    const left = new ReplicaDriver(),
+      right = new ReplicaDriver();
+    for (const driver of [left, right])
+      driver.db.exec("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)");
+    const config = { source: "paged-rollup", epoch: "epoch", actor: "left" },
+      policies = { entries: {} },
+      options = { protocolEpoch: 1, compatibleReadEpochs: [] };
+    const a = await ReplicaStore.open(left, config, policies, undefined, undefined, {}, options);
+    const b = await ReplicaStore.open(
+      right,
+      { ...config, actor: "right" },
+      policies,
+      a.checkpoint(),
+      undefined,
+      {},
+      options
+    );
+    const provider = objects(),
+      sender = new AutomaticReplicaSync(a, provider, 1, 600000);
+    const reads: string[] = [];
+    const directory = mkdtempSync(resolve(tmpdir(), "tau-rollup-retry-"));
+    const cache = resolve(directory, "pages");
+    const reopen = mode === "重启后续传";
+    const open = () =>
+      new AutomaticReplicaSync(
+        b,
+        {
+          ...provider,
+          async get(name) {
+            reads.push(name);
+            return provider.get(name);
+          },
+        },
+        1,
+        600000,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        reopen ? desktopReplicaJoinPages(cache) : undefined
+      );
+    let receiver = open();
+    try {
+      for (let index = 0; index < (reopen ? 4 : 9); index++)
+        a.write(db => db.prepare("INSERT INTO entries(title)VALUES(?)").run(String(index)));
+      await sender.start();
+      await sender.stop();
+      const source = await prepareReplicaRollupSource(a, 1);
+      const rollup = await publishReplicaRollup(provider, {
+        ...source,
+        async *pages(kind) {
+          for await (const page of source.pages(kind)) {
+            if (kind === "frames") for (const frame of page) yield [frame];
+            else yield page;
+          }
+        },
+      });
+      const pageName = (hash: string) =>
+        `${replicaRollupObjectRoot(rollup.manifest)}parts/${hash}.bin`;
+      const pages = rollup.manifest.parts.filter(part => part.kind === "frames");
+      const [first, , third] = a.frames();
+      await b.receive(first, 1);
+      if (!reopen) await b.receive(third, 1);
+      b.reconcile();
+      for (const name of provider.values.keys())
+        if (name.includes("/events/")) provider.values.delete(name);
+      a.write(db => db.exec("INSERT INTO entries(title)VALUES('tail')"));
+      const tail = a.frames().at(-1);
+      if (!tail) throw new Error("缺少滚动后的增量");
+      const name = sender.eventsRoot + bytesHash(tail) + ".bin";
+      await provider.putImmutable(name, tail);
+      provider.puts.length = 0;
+      const last = reopen ? pages[1] : pages.at(-1);
+      if (!last) throw new Error("缺少滚动原包");
+      const lastName = pageName(last.hash);
+      const lastBytes = provider.values.get(lastName);
+      if (!lastBytes) throw new Error("缺少末页");
+      provider.values.set(lastName, lastBytes.slice(1));
+      await expect(receiver.start()).rejects.toThrow("REPLICA_ROLLUP_INVALID");
+      expect(b.rollupReceipt()).toBeUndefined();
+      expect(b.knownEncodings([bytesHash(tail)])).toContain(bytesHash(tail));
+      const beforeRetry = reads.length;
+      provider.values.set(lastName, lastBytes);
+      if (reopen) {
+        await receiver.stop();
+        const damaged = readdirSync(cache).find(
+          file => bytesHash(readFileSync(resolve(cache, file))) === pages[3].hash
+        );
+        if (!damaged) throw new Error("未缓存预取的原包页");
+        writeFileSync(resolve(cache, damaged), lastBytes);
+        receiver = open();
+        await receiver.start();
+        expect(reads.slice(beforeRetry)).not.toContain(pageName(pages[2].hash));
+        expect(reads.slice(beforeRetry)).toContain(pageName(pages[3].hash));
+        expect(readdirSync(directory)).toEqual([]);
+      } else {
+        await receiver.flush();
+        expect(reads).not.toContain(pageName(pages[2].hash));
+        expect(reads.slice(beforeRetry)).not.toContain(pageName(pages[1].hash));
+      }
+      expect(b.rollupReceipt()?.id).toBe(rollup.id);
+      expect(right.db.prepare("SELECT title FROM entries WHERE title='tail'").get()).toEqual({
+        title: "tail",
+      });
+      expect(reads).not.toContain(pageName(pages[0].hash));
+      for (const part of rollup.manifest.parts.filter(part => part.kind !== "frames"))
+        expect(reads).not.toContain(pageName(part.hash));
+      expect(reads).toContain(name);
+      expect(reads.indexOf(lastName)).toBeGreaterThan(reads.indexOf(name));
+      expect(provider.puts.filter(key => key.includes("/events/"))).toEqual([]);
+    } finally {
+      await receiver.stop();
+      await sender.stop();
+      rmSync(directory, { recursive: true, force: true });
+      a.close();
+      b.close();
+    }
+  }
+);
 
 it("普通加入不把并发滚动状态任选其一；完整合并水位出现后选择新材料，旧代次不读取新轨道", async () => {
   const left = new ReplicaDriver(),
