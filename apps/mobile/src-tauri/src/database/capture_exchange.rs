@@ -315,6 +315,8 @@ pub struct CommitRequest {
 pub struct CaptureObservation {
     pub stamp: String,
     pub pending: bool,
+    #[serde(rename = "pendingBatches")]
+    pub pending_batches: usize,
     #[serde(rename = "pendingLocal")]
     pub pending_local: bool,
 }
@@ -325,13 +327,12 @@ pub(crate) fn observe(
 ) -> Result<CaptureObservation, String> {
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
     verify_configuration(&tx, configuration)?;
-    let pending = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM replica_capture_batches)",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
+    let pending_batches: usize = tx
+        .query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+            row.get(0)
+        })
         .map_err(|e| e.to_string())?;
+    let pending = pending_batches > 0;
     let pending_local = if tx
         .table_exists(None, "replica_peer_records")
         .map_err(|e| e.to_string())?
@@ -348,6 +349,7 @@ pub(crate) fn observe(
     let observation = CaptureObservation {
         stamp: replica_commit::token(&tx)?,
         pending,
+        pending_batches,
         pending_local,
     };
     tx.commit().map_err(|e| e.to_string())?;

@@ -47,8 +47,8 @@ export class WasmReplicaRuntime {
     try {
       return this.openDatabase(undefined, path);
     } catch (error) {
-      this.releaseFile(path);
-      throw error;
+      const failure = this.pages?.has(path) ? this.releaseFile(path) : undefined;
+      throw failure ?? error;
     }
   }
   openHandle(path: string) {
@@ -141,10 +141,12 @@ export class WasmReplicaRuntime {
   get planningFiles(): number {
     return this.files.size;
   }
-  releaseFile(name: string): void {
+  releaseFile(name: string): Error | undefined {
+    const failure = this.pages?.failure(name);
     if (this.pages?.has(name)) this.pages.unlink(name);
     else this.storage?.unlink(name);
     this.files.delete(name);
+    return failure;
   }
   async closePlanningFiles(): Promise<void> {
     if (this.files.size) throw new Error("REPLICA_PLANNING_BUSY: 规划连接尚未关闭");
@@ -266,6 +268,7 @@ export class WasmReplicaRuntime {
                 return this.openPagedDatabase(child);
               },
               valid: () => this.pages?.valid(name) ?? false,
+              failure: () => this.pages?.failure(name),
             },
           }
         : {}),
@@ -302,8 +305,7 @@ class WasmDatabase {
         this.handle.exec("PRAGMA cache_size=-8192;PRAGMA journal_size_limit=0");
       } catch (error) {
         this.handle.close();
-        runtime.releaseFile(name);
-        throw error;
+        throw runtime.releaseFile(name) ?? error;
       }
     }
     if (image) {

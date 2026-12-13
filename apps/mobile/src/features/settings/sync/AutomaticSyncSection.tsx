@@ -400,12 +400,18 @@ export function AutomaticSyncSection(props: {
     (Boolean(props.syncingNow) && phase !== "paused" && phase !== "error");
   const canPause = registration.enabled && !props.busy && !props.loading;
   const canResume = !registration.enabled && !props.busy && !props.loading && props.ready;
-  const errorText =
+  const failureMessage =
     failure instanceof Error
       ? failure.message
       : failure
         ? String(failure)
         : syncTranslator.t("automatic.errorFallbackDesc");
+
+  const errorText = failureMessage.includes("REPLICA_CAPTURE_PENDING")
+    ? syncTranslator.t("automatic.capturePending")
+    : /SQLITE_IOERR|REPLICA_PAGES_IO/.test(failureMessage)
+      ? syncTranslator.t("automatic.pageIO")
+      : failureMessage;
 
   const hero = (() => {
     if (phase === "error")

@@ -251,6 +251,7 @@ pub(super) struct CaptureDiagnostic {
     hash: Option<String>,
     complete: bool,
     error: &'static str,
+    sqlite_code: Option<i32>,
 }
 impl CaptureDiagnostic {
     pub(super) fn new(configuration: CaptureConfiguration) -> Self {
@@ -264,6 +265,7 @@ impl CaptureDiagnostic {
             hash: None,
             complete: false,
             error: "REPLICA_TRANSACTION_ABORTED",
+            sqlite_code: None,
         }
     }
     pub(super) fn start_capture(&mut self) {
@@ -280,7 +282,9 @@ impl CaptureDiagnostic {
         self.finished = Some(Instant::now());
         self.complete = result.is_ok();
         if let Err(rusqlite::Error::SqliteFailure(code, _)) = result {
+            self.sqlite_code = Some(code.extended_code);
             self.error = match code.extended_code & 255 {
+                rusqlite::ffi::SQLITE_IOERR => "SQLITE_IOERR",
                 rusqlite::ffi::SQLITE_BUSY => "SQLITE_BUSY",
                 rusqlite::ffi::SQLITE_LOCKED => "SQLITE_LOCKED",
                 rusqlite::ffi::SQLITE_FULL => "SQLITE_FULL",
@@ -312,6 +316,9 @@ impl Drop for CaptureDiagnostic {
                 },
                 &[],
             );
+            if let Some(code) = self.sqlite_code {
+                value["sqliteCode"] = json!(code);
+            }
             let end = self.finished.unwrap_or_else(Instant::now);
             let ms = |start: Instant, stop: Instant| {
                 json!(stop.duration_since(start).as_secs_f64() * 1000.0)

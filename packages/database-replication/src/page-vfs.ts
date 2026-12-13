@@ -26,6 +26,8 @@ class Arena {
   private readonly cache = new Map<number, Uint8Array>();
   private readonly dirty = new Map<Slot, Uint8Array>();
   files = 0;
+  // VFS 回调只能向 SQLite 返回整数，保留首个读页故障供规划器区分过期和真实 I/O 错误。
+  failure?: Error;
   constructor(
     readonly source: ReplicaPageSource,
     readonly file: ReplicaPageFile
@@ -75,7 +77,16 @@ class Arena {
     const limit = Math.min(pages - first, width);
     let count = index - first + 1;
     while (count < limit && !this.cache.has(first + count)) count++;
-    const block = this.source.read(first + 1, count);
+    let block: Uint8Array;
+    try {
+      block = this.source.read(first + 1, count);
+    } catch (error) {
+      this.failure ??=
+        error instanceof Error && /^REPLICA_PAGES_(STALE|INVALID|IO(:[0-9]+)?)$/.test(error.message)
+          ? error
+          : new Error("REPLICA_PAGES_IO");
+      throw error;
+    }
     if (block.length !== count * pageSize) throw new Error("REPLICA_PAGES_INVALID");
     if (!first) {
       const view = new DataView(block.buffer, block.byteOffset, block.byteLength);
@@ -338,6 +349,7 @@ export function installPageVfs(sqlite: Sqlite3Static) {
       files.set(child, new PageFile(parent.arena, parent.size, parent));
     },
     has: (path: string) => files.has(path),
+    failure: (path: string) => files.get(path)?.arena.failure,
     valid: (path: string) => files.get(path)?.arena.source.valid() ?? false,
     open: (path: string) => new sqlite.oo1.DB(path, "w", name),
     unlink(path: string) {

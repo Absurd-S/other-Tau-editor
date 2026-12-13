@@ -5,6 +5,7 @@ import {
   convertCapturedSource,
   type CapturedSourceAccess,
 } from "@tau/database-replication/captured-source";
+import { drainCapturedChanges } from "@tau/database-replication/capture-registration";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { standaloneImage } from "@tau/database-replication/physical";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -171,6 +172,139 @@ CREATE TABLE capture_projection(id INTEGER PRIMARY KEY,value TEXT NOT NULL);`;
 const namespace = { source: "library", epoch: "capture-conversion" },
   actor = "native-source";
 const logical = (store: ReplicaStore) => canonicalJson(store.logicalRows());
+
+// iPhone 配对后的历史回执与真实编辑共用耐久队列，过期页不得使编辑丢失或重复发布。
+it("旧捕获队列遇到过期快照可继续，真实读页失败保留队首，恢复后只发布真实编辑", async () => {
+  const driver = new ReplicaDriver();
+  const db = driver.db;
+  const receipt = "content_document_history_receipts";
+  const sql =
+    "CREATE TABLE content_document_history_receipts(content_id INTEGER PRIMARY KEY,state_hash TEXT NOT NULL); CREATE TABLE notes(id TEXT PRIMARY KEY NOT NULL,body TEXT NOT NULL)";
+  db.exec(sql);
+  const policies = { notes: {}, [receipt]: { scope: "local" as const } };
+  const source = await ReplicaStore.open(driver, { ...namespace, actor }, policies);
+  const other = new ReplicaDriver();
+  other.db.exec(sql);
+  const remote = await ReplicaStore.open(
+    other,
+    { ...namespace, actor: "desktop" },
+    policies,
+    source.checkpoint()
+  );
+  const configuration = {
+    sourceId: namespace.source,
+    generation: "generation",
+    epoch: namespace.epoch,
+    actor,
+    profileHash: source.profile.hash,
+    tables: [receipt, "notes"],
+  };
+  const raw = JSON.stringify(configuration);
+  db.prepare(
+    "INSERT INTO replica_capture_state VALUES('main',?,(SELECT schema_version FROM pragma_schema_version))"
+  ).run(raw);
+  const size = process.env.TAU_RECEIPT_BACKLOG === "1" ? 1331 : 3;
+  for (let id = 1; id <= size; id++) {
+    driver.start(configuration.tables);
+    db.prepare("INSERT INTO content_document_history_receipts VALUES(?,?)").run(id, "b".repeat(64));
+    if (id === 2) db.exec("INSERT INTO notes VALUES('one','saved on phone')");
+    const bytes = driver.take();
+    driver.stop();
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    db.prepare("INSERT INTO replica_capture_batches VALUES(?,?,?,?,1,?)").run(
+      id,
+      randomUUID(),
+      raw,
+      bytes.length,
+      digest
+    );
+    db.prepare("INSERT INTO replica_capture_parts VALUES(?,0,?,?)").run(id, bytes, digest);
+  }
+  const runtime = await WasmReplicaRuntime.create();
+  const remaining = () =>
+    Number(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get());
+  let fault = "REPLICA_PAGES_IO:266";
+  const planner = new CapturedSourcePlanner(
+    {
+      localInverse: true,
+      observe: async () => ({ stamp: String(remaining()), pending: remaining() > 0 }),
+      snapshot: async () => {
+        throw new Error("page snapshot required");
+      },
+      openSnapshot: async () => {
+        const image = db.serialize();
+        const pageSize = Number(db.pragma("page_size", { simple: true }));
+        const overlay = new Uint8Array(8 * 1024 * 1024);
+        const opened = runtime.openPages(
+          {
+            pageSize,
+            pages: image.length / pageSize,
+            read(first, count) {
+              if (fault) {
+                const reason = fault;
+                fault = "";
+                throw new Error(reason);
+              }
+              return image.subarray((first - 1) * pageSize, (first - 1 + count) * pageSize);
+            },
+            valid: () => true,
+            close: () => undefined,
+          },
+          {
+            read(bytes, { at }) {
+              bytes.set(overlay.subarray(at, at + bytes.length));
+              return bytes.length;
+            },
+            write(bytes, { at }) {
+              overlay.set(bytes, at);
+              return bytes.length;
+            },
+            close: () => undefined,
+          }
+        );
+        return { stamp: String(remaining()), driver: opened };
+      },
+      tail: async () => ({ status: "snapshot-required" }),
+      inverse: async () => {
+        throw new Error("local inverse required");
+      },
+      commit: async input =>
+        db.transaction(() => {
+          if (input.bytes.length) driver.applyCaptured(input.bytes);
+          for (const row of input.receipts) {
+            db.prepare("DELETE FROM replica_capture_parts WHERE batch_id=?").run(row.id);
+            db.prepare(
+              "DELETE FROM replica_capture_batches WHERE id=? AND transaction_id=? AND payload_hash=?"
+            ).run(row.id, row.transactionId, row.payloadHash);
+          }
+          return String(remaining());
+        })(),
+      check: () => undefined,
+    },
+    { configuration, policies, createDriver: image => runtime.open(image) }
+  );
+  try {
+    await expect(planner.convert()).rejects.toThrow("REPLICA_PAGES_IO:266");
+    expect(remaining()).toBe(size);
+    fault = "REPLICA_PAGES_STALE";
+    await drainCapturedChanges(planner, () => undefined);
+    expect(remaining()).toBe(0);
+    expect(db.prepare("SELECT body FROM notes").pluck().get()).toBe("saved on phone");
+    source.invalidatePlanning();
+    source.reconcile();
+    for (const frame of source.frames()) await remote.receive(frame);
+    remote.reconcile();
+    expect(other.db.prepare("SELECT id,body FROM notes").all()).toEqual([
+      { id: "one", body: "saved on phone" },
+    ]);
+    expect(other.db.prepare("SELECT * FROM content_document_history_receipts").all()).toEqual([]);
+  } finally {
+    await planner.close();
+    await runtime.closePlanningFiles();
+    remote.close();
+    source.close();
+  }
+}, 60000);
 
 it.each([false, true])(
   "本机捕获转换不提前确认待应用的远端事实，并拒绝未捕获写入（越界写入：%s）",

@@ -353,6 +353,7 @@
   "help.cloudGc.title": "Is cloud cleanup safe?",
   "help.cloudGc.body": "It inspects first without deleting. Active notes and attachments are protected, deletion waits for every active device to confirm, and you can stop anytime.",
   "progress.backing-up": "Backing up this library",
+  "progress.preparing-local": "Preparing local changes",
   "progress.preparing-content": "Preparing documents",
   "progress.scanning": "Scanning records",
   "progress.building": "Building the initial sync baseline",

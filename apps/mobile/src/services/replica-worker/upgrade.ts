@@ -1,3 +1,4 @@
+import { drainCapturedChanges } from "@tau/database-replication/capture-registration";
 import { openPlanningStorage } from "./storage";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import type { ReplicaChangesetSpool } from "@tau/database-replication/changeset";
@@ -128,10 +129,7 @@ export async function upgradeMobileReplica(
     );
     try {
       await step("confirm-original-capture", async () => {
-        for (;;) {
-          const result = await capture.planner.convert();
-          if (result.status === "idle" || (result.status === "committed" && !result.pending)) break;
-        }
+        await drainCapturedChanges(capture.planner, () => undefined);
       });
     } finally {
       await capture.planner.close();

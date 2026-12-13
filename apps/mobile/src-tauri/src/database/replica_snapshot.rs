@@ -985,7 +985,10 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(pages::read("main", id, root, 1).is_err());
+        assert_eq!(
+            pages::read("main", id, root, 1).unwrap_err(),
+            "REPLICA_PAGES_STALE"
+        );
         release(&ReleaseRequest {
             scope: scope.clone(),
             id: Some(id.to_owned()),
@@ -1003,7 +1006,15 @@ mod tests {
         if let Ok(original) = pages::read("main", id, root, 1) {
             assert!(original.windows(5).any(|part| part == b"newer"));
         }
+        let request_header = |first| {
+            tauri::http::Request::builder()
+                .header("x-tau-pages", json!([id, first, 1]).to_string())
+                .body(Vec::new())
+                .unwrap()
+        };
+        assert_eq!(pages::respond("main", request_header(0)).status(), 400);
         pages::expire(id);
+        assert_eq!(pages::respond("main", request_header(root)).status(), 409);
         assert!(pages::read("main", id, root, 1).is_err());
         assert_eq!(pages::active_count(), 0);
         let next = pages::open(&active, &request, "main").unwrap();

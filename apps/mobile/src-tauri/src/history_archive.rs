@@ -50,6 +50,14 @@ pub(crate) fn capture(
     .map(|_| ())
 }
 
+pub(crate) fn save_receipt(
+    tx: &Connection,
+    payload: &crate::history_preparation::HistoryPreparationPayload,
+) -> rusqlite::Result<()> {
+    tx.execute("INSERT INTO content_document_history_receipts(content_id,state_hash)VALUES(?1,?2) ON CONFLICT(content_id)DO UPDATE SET state_hash=excluded.state_hash WHERE state_hash<>excluded.state_hash",params![payload.content_id,payload.expected_state_hash])?;
+    Ok(())
+}
+
 pub(crate) fn capture_prepared(
     db: &mut Connection,
     cache_path: &Path,
@@ -188,7 +196,7 @@ fn capture_inner(
             }
             if let Some(payload) = publication {
                 trace.step = "history-receipt";
-                tx.execute("INSERT INTO content_document_history_receipts(content_id,state_hash)VALUES(?1,?2) ON CONFLICT(content_id)DO UPDATE SET state_hash=excluded.state_hash WHERE state_hash<>excluded.state_hash",params![payload.content_id,payload.expected_state_hash])?;
+                save_receipt(&tx, payload)?;
             }
             tx.execute_batch("DROP TABLE temp.history_documents")?;
             Ok(())

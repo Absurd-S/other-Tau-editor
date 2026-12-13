@@ -1,3 +1,4 @@
+import { drainCapturedChanges } from "@tau/database-replication/capture-registration";
 import type { MobileCaptureStorage } from "./replica-worker/storage";
 import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
 import {
@@ -90,19 +91,7 @@ export async function createMobileReplicaEndpoint(
         await capture.planner.advance(input);
       },
       async prepare(advance, previous) {
-        let stalled = 0;
-        for (;;) {
-          active();
-          const result = await capture.planner.convert(previous);
-          active();
-          if (result.status === "committed" && result.continuation) advance(result.continuation);
-          if (result.status === "idle" || (result.status === "committed" && !result.pending))
-            return;
-          stalled = result.status === "committed" && result.converted > 0 ? 0 : stalled + 1;
-          // 水位连续变化时给前台写入留出时间，避免紧接着反复冻结大库。
-          if (stalled >= 3) throw new Error("REPLICA_CAPTURE_PENDING: 本机队列仍在整理，稍后继续");
-          if (stalled) await new Promise<void>(resolve => setTimeout(resolve, 100 * stalled));
-        }
+        await drainCapturedChanges(capture.planner, active, advance, previous);
       },
       async request(input) {
         active();

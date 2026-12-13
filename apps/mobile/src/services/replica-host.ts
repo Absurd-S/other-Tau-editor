@@ -366,7 +366,43 @@ export class MobileReplicaHost {
       this.registration.rejoin
     )
       return this.recover();
-    return this.openSession(true);
+    return this.openSession(true).catch(error => {
+      // 冷启动尚无 AutomaticReplicaSync 调度器，给本机写入竞争一次独立的恢复机会。
+      if (
+        !this.session &&
+        this.wanted &&
+        !this.closed &&
+        this.configuration.autoSyncEnabled &&
+        !this.recoveryTimer &&
+        String(error).includes("REPLICA_CAPTURE_PENDING")
+      ) {
+        const generation = this.generation;
+        this.recoveryTimer = setTimeout(
+          () => {
+            this.recoveryTimer = undefined;
+            if (
+              !this.wanted ||
+              this.closed ||
+              generation !== this.generation ||
+              this.session ||
+              !this.configuration.autoSyncEnabled
+            )
+              return;
+            void this.openSession(true).catch(failure =>
+              this.diagnostics.changed("lifecycle", "resume", {}, failure)
+            );
+          },
+          replicaSyncRetryMilliseconds(0, this.configuration.pollIntervalMs)
+        );
+        this.publish({
+          phase: "syncing",
+          pendingLocal: true,
+          progress: { stage: "preparing-local" },
+        });
+        return;
+      }
+      throw error;
+    });
   }
   private openSession(allowRecovery: boolean, manual = false, foreground = true): Promise<void> {
     if (this.closed) return Promise.reject(new Error("REPLICA_CLOSED: 移动同步宿主已关闭"));

@@ -89,7 +89,7 @@ pub(crate) fn attached_guard(
     let state: Option<Vec<u8>> = db.query_row("SELECT s.state FROM content_documents d JOIN contents c ON c.id=d.content_id JOIN content_document_states s USING(content_id) CROSS JOIN library_identity l WHERE d.content_id=?1 AND c.create_time=?2 AND d.document_id=?3 AND d.revision=?4 AND s.projection_revision=d.revision AND s.state_hash=?5 AND l.id=1 AND l.source_id=?6 AND NOT EXISTS(SELECT 1 FROM content_document_intents i WHERE i.content_id=d.content_id) AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=d.content_id)",params![payload.content_id,payload.expected_created_at,payload.expected_document_id,payload.expected_revision,payload.expected_state_hash,payload.expected_source_id],|row|row.get(0)).optional().map_err(|e| trace.sql(e))?;
     let Some(state) = state else { return Ok(false) };
     trace.step = "history-state-hash";
-    let state=crate::database::local_compaction::document(state)?;
+    let state = crate::database::local_compaction::document(state)?;
     if format!("{:x}", Sha256::digest(&state)) != payload.expected_state_hash {
         return Err("CONTENT_STATE_CONFLICT: 历史准备正文摘要不一致，原材料保留".into());
     }
@@ -301,6 +301,34 @@ pub struct HistoryPreparationPage {
     pub issues: Vec<i64>,
 }
 
+// 队首不动时只暂让一段时间，离线、暂停或任务取消不能永久阻塞历史准备。
+fn yield_to_capture(db: &Connection, database: &str, generation: &str) -> Result<bool, String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static HEAD: Mutex<Option<(String, String, String, Instant)>> = Mutex::new(None);
+    let head: Option<String> = db
+        .query_row(
+            "SELECT transaction_id FROM replica_capture_batches ORDER BY id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let planning = crate::database::replica_snapshot::pages::planning(database, generation);
+    let Some(head) = head else {
+        return Ok(planning);
+    };
+    let mut current = HEAD.lock().map_err(|_| "REPLICA_CAPTURE_BUSY")?;
+    if let Some((name, owner, previous, started)) = current.as_ref() {
+        if name == database && owner == generation && previous == &head {
+            return Ok(planning || started.elapsed() < Duration::from_secs(30));
+        }
+    }
+    *current = Some((database.into(), generation.into(), head, Instant::now()));
+    crate::logger::info("[history-preparation] step=yield reason=capture-pending");
+    Ok(true)
+}
+
 pub(crate) fn prepare_page(
     db: &mut Connection,
     cache_path: &Path,
@@ -309,7 +337,19 @@ pub(crate) fn prepare_page(
     after: i64,
     limit: usize,
 ) -> Result<HistoryPreparationPage, String> {
-    if after < 0 || limit == 0 || limit > 8 {
+    prepare_receipts(db, cache_path, database, generation, after, limit, false)
+}
+
+fn prepare_receipts(
+    db: &mut Connection,
+    cache_path: &Path,
+    database: &str,
+    generation: &str,
+    after: i64,
+    limit: usize,
+    candidate: bool,
+) -> Result<HistoryPreparationPage, String> {
+    if after < 0 || limit == 0 || limit > 64 {
         return Err("CONTENT_HISTORY_INVALID: 历史准备分页超过预算".into());
     }
     let actual: String = db
@@ -335,8 +375,18 @@ pub(crate) fn prepare_page(
             issues: Vec::new(),
         });
     }
+    if !candidate && yield_to_capture(db, database, generation)? {
+        return Ok(HistoryPreparationPage {
+            phase: "deferred",
+            after,
+            has_more: true,
+            prepared: 0,
+            pending: 0,
+            issues: Vec::new(),
+        });
+    }
     db.execute(
-        "ATTACH DATABASE ? AS history_pending",
+        "ATTACH DATABASE ? AS history_cache",
         [cache_path.to_string_lossy().as_ref()],
     )
     .map_err(|e| e.to_string())?;
@@ -347,7 +397,7 @@ pub(crate) fn prepare_page(
           AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=c.id)
           AND (h.state_hash IS NOT s.state_hash
             OR EXISTS(SELECT 1 FROM content_history_versions v WHERE v.document_id=d.document_id AND json_extract(v.metadata,'$.kind')='edit' AND json_extract(v.metadata,'$.sealed') IS NOT 1)
-            OR EXISTS(SELECT 1 FROM history_pending.local_content_history e WHERE e.document_id=json_array(l.source_id,d.document_id) AND json_extract(e.metadata,'$.kind')!='baseline' AND NOT EXISTS(SELECT 1 FROM content_history_versions v WHERE v.document_id=d.document_id AND json_extract(v.metadata,'$.operationId')=e.operation_id))
+            OR EXISTS(SELECT 1 FROM history_cache.local_content_history e WHERE e.document_id=json_array(l.source_id,d.document_id) AND json_extract(e.metadata,'$.kind')!='baseline' AND NOT EXISTS(SELECT 1 FROM content_history_versions v WHERE v.document_id=d.document_id AND json_extract(v.metadata,'$.operationId')=e.operation_id))
             OR EXISTS(SELECT 1 FROM document_history_entries e WHERE e.document_id=d.document_id AND json_extract(e.metadata,'$.kind')!='baseline' AND NOT EXISTS(SELECT 1 FROM content_history_versions v WHERE v.document_id=d.document_id AND json_extract(v.metadata,'$.operationId')=e.operation_id)))
           ORDER BY c.id LIMIT ?2").map_err(|e|e.to_string())?;
         query
@@ -367,22 +417,35 @@ pub(crate) fn prepare_page(
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
             .map_err(|e| e.to_string())
     })();
+    let result = selected.and_then(|mut selected| {
+        let more = selected.len() > limit;
+        selected.truncate(limit);
+        let prepared = batch_receipts(db, &selected)?;
+        let page = HistoryPreparationPage {
+            phase: "idle",
+            after: selected.last().map(|row| row.content_id).unwrap_or(after),
+            has_more: more,
+            prepared: prepared.len(),
+            pending: 0,
+            issues: Vec::new(),
+        };
+        selected.retain(|row| !prepared.contains(&row.content_id));
+        Ok((page, selected))
+    });
     let detach = db
-        .execute_batch("DETACH DATABASE history_pending")
+        .execute_batch("DETACH DATABASE history_cache")
         .map_err(|e| e.to_string());
-    let mut selected = selected?;
+    let (mut page, selected) = result?;
     detach?;
-    let more = selected.len() > limit;
-    selected.truncate(limit);
-    let mut page = HistoryPreparationPage {
-        phase: "idle",
-        after: selected.last().map(|row| row.content_id).unwrap_or(after),
-        has_more: more,
-        prepared: 0,
-        pending: 0,
-        issues: Vec::new(),
-    };
-    for payload in selected {
+    if candidate {
+        return Ok(page);
+    }
+    for (index, payload) in selected.into_iter().enumerate() {
+        if index >= 2 || yield_to_capture(db, database, generation)? {
+            page.after = payload.content_id - 1;
+            page.has_more = true;
+            break;
+        }
         match prepare(db, cache_path, &payload) {
             Ok(result) if result.prepared => page.prepared += 1,
             Ok(_) => page.pending += 1,
@@ -394,6 +457,93 @@ pub(crate) fn prepare_page(
         page.phase = "prepared";
     }
     Ok(page)
+}
+
+// 仅合并没有本地归档输入的回执。会话、备份、未封存历史等仍走完整归档事务。
+fn batch_receipts(db: &Connection, rows: &[HistoryPreparationPayload]) -> Result<Vec<i64>, String> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tx = crate::database::capture::transaction(db).map_err(|e| e.to_string())?;
+    if !crate::database::capture::replica_writes_allowed(
+        &tx,
+        crate::history_archive::CAPTURE_TABLES,
+    )? {
+        return Err("CONTENT_HISTORY_MIGRATION_REQUIRED: 历史准备期间捕获范围变化".into());
+    }
+    let mut ready = Vec::new();
+    let mut budget = 4 * 1024 * 1024;
+    let mut trace = HistoryTrace::new();
+    let mut sql = String::from("SELECT length(s.state) FROM content_document_states s
+        WHERE s.content_id=?1 AND s.state_hash=?2
+        AND NOT EXISTS(SELECT 1 FROM content_document_history_receipts WHERE content_id=?1 AND state_hash=?2)
+        AND NOT EXISTS(SELECT 1 FROM document_history_entries WHERE document_id=?3)
+        AND NOT EXISTS(SELECT 1 FROM history_cache.local_content_history WHERE document_id=json_array(?4,?3))
+        AND NOT EXISTS(SELECT 1 FROM history_cache.sessions WHERE json_extract(metadata,'$.source.librarySourceId')=?4 AND json_extract(metadata,'$.source.contentDocumentId')=?3)
+        AND NOT EXISTS(SELECT 1 FROM content_history_versions v LEFT JOIN content_history_resources r ON r.version_id=v.id WHERE v.document_id=?3
+           AND (r.version_id IS NULL OR (json_extract(v.metadata,'$.kind')='edit' AND json_extract(v.metadata,'$.sealed') IS NOT 1)))");
+    for table in [
+        "library_history_backup",
+        "library_history_retirement_backup",
+    ] {
+        if tx
+            .table_exists(Some("history_cache"), table)
+            .map_err(|e| e.to_string())?
+        {
+            sql.push_str(&format!(" AND NOT EXISTS(SELECT 1 FROM history_cache.{table} WHERE cache_id=json_array(?4,?3))"));
+        }
+    }
+    {
+        let mut query = tx.prepare(&sql).map_err(|e| e.to_string())?;
+        for row in rows {
+            let size: Option<usize> = query
+                .query_row(
+                    params![
+                        row.content_id,
+                        row.expected_state_hash,
+                        row.expected_document_id,
+                        row.expected_source_id
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(size) = size else { continue };
+            if size > budget {
+                continue;
+            }
+            budget -= size;
+            match attached_guard(&tx, row, &mut trace) {
+                Ok(true) => ready.push(row),
+                Ok(false) => (),
+                Err(error) if error.starts_with("CONTENT_STATE_CONFLICT:") => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    for row in &ready {
+        crate::history_retention::retain_document(&tx, &row.expected_document_id)
+            .map_err(|e| e.to_string())?;
+        crate::history_archive::save_receipt(&tx, row).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(ready.into_iter().map(|row| row.content_id).collect())
+}
+
+pub(crate) fn prepare_candidate(
+    db: &mut Connection,
+    cache_path: &Path,
+    database: &str,
+    generation: &str,
+) -> Result<(), String> {
+    let mut after = 0;
+    loop {
+        let page = prepare_receipts(db, cache_path, database, generation, after, 64, true)?;
+        if !page.has_more {
+            return Ok(());
+        }
+        after = page.after;
+    }
 }
 
 pub(crate) fn start(app: AppHandle) {
@@ -423,7 +573,7 @@ pub(crate) fn start(app: AppHandle) {
                         &database,
                         &generation,
                         if key == observed { after } else { 0 },
-                        2,
+                        64,
                     )?;
                     Ok((key, page))
                 },
@@ -438,7 +588,9 @@ pub(crate) fn start(app: AppHandle) {
                     scope = key;
                     after = if page.has_more { page.after } else { 0 };
                     progressed |= page.prepared > 0;
-                    if !page.has_more {
+                    if page.phase == "deferred" {
+                        delay = 1;
+                    } else if !page.has_more {
                         delay = if progressed {
                             1
                         } else if page.phase == "idle" {

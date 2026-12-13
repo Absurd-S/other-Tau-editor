@@ -130,6 +130,7 @@ pub(super) fn read_page(
            AND json_extract(r.configuration,'$.generation')=(SELECT value FROM schema_meta WHERE key='local_generation'))
          UNION SELECT d.content_id FROM content_documents d JOIN content_document_states s USING(content_id) LEFT JOIN content_document_history_receipts h USING(content_id)
          WHERE d.content_id>?1 AND s.projection_revision=d.revision AND h.state_hash IS NOT s.state_hash
+         AND NOT EXISTS(SELECT 1 FROM replica_capture_state WHERE id='main')
          AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=d.content_id)
          UNION SELECT d.content_id FROM content_documents d JOIN content_history_versions v ON v.document_id=d.document_id LEFT JOIN content_history_resources r ON r.version_id=v.id
          WHERE d.content_id>?1 AND r.version_id IS NULL AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=d.content_id))

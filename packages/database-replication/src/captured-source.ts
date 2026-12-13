@@ -115,10 +115,12 @@ const metadata = REPLICA_METADATA.filter(
 function replayLocalCapture(
   store: ReplicaStore,
   bytes: Uint8Array,
-  policies: Readonly<Record<string, TablePolicy>>
+  policies: Readonly<Record<string, TablePolicy>>,
+  touched: Set<string>
 ): boolean {
   const driver = store.driver,
     changes = driver.inspect(bytes);
+  for (const row of changes) touched.add(row.table);
   if (!changes.length || changes.some(change => policies[change.table]?.scope !== "local"))
     return false;
   const previousStamp = driver.stamp(),
@@ -372,12 +374,13 @@ async function openObservation(
       delta: true,
     };
   } catch (error) {
+    const failure = driver.pages?.failure?.();
     if (driver.db.open) {
       driver.stopDelta();
       if (store) store.close();
       else driver.close();
     }
-    throw error;
+    throw failure ?? error;
   }
 }
 interface CapturedObservation {
@@ -521,6 +524,7 @@ export class CapturedSourcePlanner {
   private async run(previous?: string): Promise<CapturedSourceResult> {
     const started = Date.now();
     let committing = false;
+    let confirmed: CapturedSourceResult | undefined;
     let release: (() => Promise<void>) | undefined;
     try {
       this.check();
@@ -572,6 +576,7 @@ export class CapturedSourcePlanner {
       if (!observed.delta) driver.startDelta(metadata);
       observed.delta = true;
       const receipts: CapturedSourceReceipt[] = [];
+      const touched = new Set<string>();
       const raw: Uint8Array[] = [];
       let total = 0;
       let slice = Date.now();
@@ -591,7 +596,7 @@ export class CapturedSourcePlanner {
           slice = Date.now();
         }
         const bytes = readBytes(driver, batch);
-        if (!replayLocalCapture(store, bytes, this.options.policies)) {
+        if (!replayLocalCapture(store, bytes, this.options.policies, touched)) {
           await store.preparePageFacts();
           this.check();
           store.applyCaptured(bytes);
@@ -653,12 +658,16 @@ export class CapturedSourcePlanner {
           });
       this.check();
       if (committed === null) {
-        this.#trace.emit("capture", "stale", { count: receipts.length });
+        this.#trace.emit("capture", "stale", {
+          count: receipts.length,
+          tables: [...touched].slice(0, 16),
+        });
         this.discard();
         return { status: "stale", converted: 0 };
       }
       const committedAt = Date.now();
       this.#trace.emit("capture", "converted", {
+        tables: [...touched].slice(0, 16),
         count: receipts.length,
         bytes: length,
         role: "source",
@@ -668,6 +677,15 @@ export class CapturedSourcePlanner {
         commitMs: committedAt - commitAt,
         durationMs: committedAt - started,
       });
+      // 提交确认后旧 WAL 页仍可能过期。丢弃观察后重读耐久队首，不重放已确认的批次。
+      confirmed = {
+        status: "committed",
+        converted: receipts.length,
+        pending: true,
+        metadataBytes: length,
+        eventCount,
+      };
+      committing = false;
       observed.batches.splice(0, receipts.length);
       if (!observed.batches.length && observed.nextPage) {
         observed.batches = readBatchPage(
@@ -723,11 +741,24 @@ export class CapturedSourcePlanner {
         eventCount,
         continuation,
       };
-    } catch (error) {
+    } catch (cause) {
+      const error = committing ? cause : (this.#observation?.driver.pages?.failure?.() ?? cause);
+      const code = error instanceof Error ? error.message : error;
+      if (!committing && code === "REPLICA_PAGES_STALE") {
+        this.discard();
+        this.#trace.emit("capture", "stale", { role: "candidate" });
+        return confirmed ?? { status: "stale", converted: 0 };
+      }
       this.#trace.changed(
         "capture",
         committing ? "unconfirmed" : "rollback",
-        { role: committing ? "source" : "candidate" },
+        {
+          role: committing ? "source" : "candidate",
+          sqliteCode:
+            typeof code === "string" && code.startsWith("REPLICA_PAGES_IO:")
+              ? Number(code.split(":")[1])
+              : undefined,
+        },
         error
       );
       this.discard();

@@ -308,8 +308,29 @@ fn publish_with(
                 return Err("REPLICA_PUBLICATION_CONFLICT: 已有同名本机资料，不能覆盖".into());
             }
         }
-        let db = replica_library::open_prepared(root, &payload.candidate)?;
+        let mut db = replica_library::open_prepared(root, &payload.candidate)?;
         validate(&db, payload)?;
+        if payload
+            .configuration
+            .tables
+            .iter()
+            .any(|t| t == "content_document_history_receipts")
+        {
+            let _lock = crate::collaboration::CACHE_WRITE_LOCK
+                .lock()
+                .map_err(|_| "缓存保存锁不可用")?;
+            let directory = root.join("collaboration");
+            fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+            let cache = crate::collaboration::open_session_store(&directory)?;
+            let path = Path::new(cache.path().ok_or("历史缓存路径缺失")?);
+            crate::history_preparation::prepare_candidate(
+                &mut db,
+                path,
+                &payload.candidate.name,
+                &payload.candidate.id,
+            )?;
+            validate(&db, payload)?;
+        }
         drop(db);
         sync_tree(&replica_library::candidate_path(root, &payload.candidate)?)?;
         replica_library::directory(&records(root))?;

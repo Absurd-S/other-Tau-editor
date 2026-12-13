@@ -120,6 +120,7 @@ async function createWorkerClient(
       reject(error: Error): void;
     }
   >();
+  let converted = 0;
   const native = new Set<Promise<unknown>>();
   let storageTask: string | undefined;
   const snapshotScopes = new Map<string, MobileCaptureScope>();
@@ -226,6 +227,9 @@ async function createWorkerClient(
       return;
     }
     if (data.type === "diagnostic") {
+      if (data.event.phase === "capture" && data.event.action === "converted")
+        converted += data.event.count ?? 0;
+      if (data.event.phase === "capture" && data.event.action === "drained") converted = 0;
       diagnostics.forward(data.event);
       return;
     }
@@ -626,6 +630,20 @@ async function createWorkerClient(
           transport<unknown>(data.command, { payload }),
           data.command
         );
+        if (data.command === "replica_capture_observe" && value && typeof value === "object") {
+          const remaining = Reflect.get(value, "pendingBatches");
+          if (Number.isSafeInteger(remaining) && remaining > 0) {
+            diagnostics.changed("capture", "summary", { pending: remaining, role: "source" });
+            const task = pending.values().next().value;
+            const report =
+              task?.method === "open" || task?.method === "upgrade" ? onProgress : task?.progress;
+            report?.({
+              stage: "preparing-local",
+              completed: converted,
+              total: converted + remaining,
+            });
+          } else converted = 0;
+        }
         if (trackSnapshot || trackCommit) {
           const bytes =
             trackSnapshot && value && typeof value === "object"

@@ -48,9 +48,27 @@ struct Reader {
     snapshot: Option<WalPosition>,
 }
 
+fn page_error(code: i32) -> String {
+    match code {
+        ffi::SQLITE_ERROR_SNAPSHOT | ffi::SQLITE_BUSY_SNAPSHOT => STALE.into(),
+        _ => {
+            crate::logger::warn(format!("[replica:pages] step=read sqliteCode={code}"));
+            format!("REPLICA_PAGES_IO:{code}")
+        }
+    }
+}
+
+fn read_error(error: rusqlite::Error) -> String {
+    page_error(
+        error
+            .sqlite_error()
+            .map_or(ffi::SQLITE_ERROR, |e| e.extended_code),
+    )
+}
+
 pub(super) fn version(db: &Connection) -> Result<i64, String> {
     db.pragma_query_value(None, "data_version", |row| row.get(0))
-        .map_err(|_| STALE.into())
+        .map_err(read_error)
 }
 
 impl Reader {
@@ -62,17 +80,21 @@ impl Reader {
         {
             return Err(INVALID.into());
         }
-        let tx = self.connection.unchecked_transaction().map_err(|_| STALE)?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(read_error)?;
         // 只保留 WAL 位置。检查点覆盖历史版本时停止，绝不拼接另一版本的页。
         if let Some(snapshot) = &mut self.snapshot {
-            if unsafe { ffi::sqlite3_snapshot_open(tx.handle(), c"main".as_ptr(), &mut snapshot.0) }
-                != ffi::SQLITE_OK
-            {
-                return Err(STALE.into());
+            let status = unsafe {
+                ffi::sqlite3_snapshot_open(tx.handle(), c"main".as_ptr(), &mut snapshot.0)
+            };
+            if status != ffi::SQLITE_OK {
+                return Err(page_error(status));
             }
         } else {
             tx.query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))
-                .map_err(|_| STALE)?;
+                .map_err(read_error)?;
             if version(&tx)? != self.version {
                 return Err(STALE.into());
             }
@@ -91,7 +113,7 @@ pub(super) fn block(
 ) -> Result<Vec<u8>, String> {
     let mut query = tx
         .prepare_cached("SELECT data FROM sqlite_dbpage('main') WHERE pgno=?1")
-        .map_err(|_| INVALID)?;
+        .map_err(read_error)?;
     let mut result = Vec::with_capacity(count as usize * page_size);
     for index in 0..count {
         query
@@ -99,7 +121,7 @@ pub(super) fn block(
                 result.extend_from_slice(row.get_ref(0)?.as_blob()?);
                 Ok(())
             })
-            .map_err(|_| STALE)?;
+            .map_err(read_error)?;
         if result.len() != (index + 1) as usize * page_size {
             return Err(INVALID.into());
         }
@@ -244,9 +266,11 @@ pub(super) fn initial(input: &super::ReadRequest) -> Result<Option<Vec<u8>>, Str
         || input.offset != 0
         || input.length % reader.page_size != 0
         || input.length > 256 * 1024
-        || reader.last.elapsed() >= TTL
     {
         return Err(INVALID.into());
+    }
+    if reader.last.elapsed() >= TTL {
+        return Err(STALE.into());
     }
     reader
         .read(1, (input.length / reader.page_size) as u32)
@@ -277,6 +301,17 @@ pub(super) fn release(request: &ReleaseRequest) -> Result<(), String> {
         readers.retain(|_, r| !owns(&r.scope, &request.scope));
     }
     Ok(())
+}
+
+// 页观察能跨轮复用，只有近期确实取过页的规划才需要后台让行。
+pub(crate) fn planning(database: &str, generation: &str) -> bool {
+    READERS.try_lock().map_or(true, |readers| {
+        readers.values().any(|reader| {
+            reader.scope.database == database
+                && reader.scope.configuration.generation == generation
+                && reader.last.elapsed() < Duration::from_secs(2)
+        })
+    })
 }
 
 pub(crate) fn receiving(database: &str) -> bool {
@@ -334,6 +369,13 @@ pub(crate) fn respond(
     })();
     match result {
         Ok(bytes) => response.status(200).body(bytes).unwrap(),
-        Err(error) => response.status(409).body(error.into_bytes()).unwrap(),
+        Err(error) => {
+            let status = match error.as_str() {
+                STALE => 409,
+                INVALID => 400,
+                _ => 500,
+            };
+            response.status(status).body(error.into_bytes()).unwrap()
+        }
     }
 }

@@ -350,6 +350,7 @@
   "help.cloudGc.title": "云端空间整理安全吗？",
   "help.cloudGc.body": "先试算不删除；正在用的笔记与附件受保护；只有所有参与同步的设备确认后才会清理，离线设备会等待绝不盲删，随时可中止。",
   "progress.backing-up": "正在备份本地资料库",
+  "progress.preparing-local": "正在整理本机更改",
   "progress.preparing-content": "正在准备正文",
   "progress.scanning": "正在扫描记录",
   "progress.building": "正在建立同步基线",

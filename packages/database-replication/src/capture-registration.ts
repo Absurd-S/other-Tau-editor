@@ -1,5 +1,9 @@
 import { canonicalJson, REPLICA_METADATA, type TablePolicy } from "@tau/db-schema/replication";
-import type { CapturedSourceConfiguration, CapturedSourcePlanner } from "./captured-source";
+import type {
+  CapturedSourceConfiguration,
+  CapturedSourcePlanner,
+  CapturedSourceCommit,
+} from "./captured-source";
 
 export interface CaptureRegistration {
   readonly configuration: CapturedSourceConfiguration;
@@ -71,6 +75,33 @@ export function readCaptureRegistration(
   return structuredClone(registration);
 }
 
+/** 只有原生确认才算进展，暂停或持续竞争时原队首留给下一次调度。 */
+export async function drainCapturedChanges(
+  planner: Pick<CapturedSourcePlanner, "convert">,
+  check: () => void,
+  advance?: (input: CapturedSourceCommit) => boolean,
+  previous?: string
+) {
+  let stalled = 0;
+  for (;;) {
+    check();
+    const result = await planner.convert(previous);
+    check();
+    if (result.status === "idle") return;
+    if (result.status === "committed") {
+      if (result.continuation) advance?.(result.continuation);
+      if (!result.pending) return;
+      if (result.converted > 0) {
+        stalled = 0;
+        continue;
+      }
+    }
+    if (++stalled >= 3)
+      throw new Error("REPLICA_CAPTURE_PENDING: 本机持续写入，未确认的更改已保留");
+    await new Promise<void>(resolve => setTimeout(resolve, 100 * stalled));
+  }
+}
+
 /** 原配置逐批确认旧输入后才切换，重开沿原耐久队列和事件身份继续。 */
 export async function prepareCaptureRegistration(
   target: CapturedSourceConfiguration,
@@ -86,12 +117,7 @@ export async function prepareCaptureRegistration(
     if (registration.pending) {
       const planner = await access.createPlanner(registration.configuration);
       try {
-        for (;;) {
-          access.check();
-          const result = await planner.convert();
-          access.check();
-          if (result.status === "idle" || (result.status === "committed" && !result.pending)) break;
-        }
+        await drainCapturedChanges(planner, () => access.check());
       } finally {
         await planner.close();
       }

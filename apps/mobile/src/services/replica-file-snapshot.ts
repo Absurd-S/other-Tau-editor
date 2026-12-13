@@ -212,8 +212,17 @@ export async function openMobileReplicaFileSnapshot(
       xhr.responseType = "arraybuffer";
       xhr.timeout = 15000;
       xhr.setRequestHeader("x-tau-pages", JSON.stringify([id, first, count]));
-      xhr.send();
+      try {
+        xhr.send();
+      } catch (cause) {
+        throw new Error("REPLICA_PAGES_IO", { cause });
+      }
       if (xhr.status === 409) stale = true;
+      if (xhr.status === 400) throw new Error("REPLICA_PAGES_INVALID");
+      if (xhr.status === 500 && xhr.response instanceof ArrayBuffer) {
+        const reason = new TextDecoder().decode(xhr.response);
+        if (/^REPLICA_PAGES_IO:[0-9]{1,10}$/.test(reason)) throw new Error(reason);
+      }
       if (xhr.status === 200 && !count && !xhr.response) return new Uint8Array();
       if (
         xhr.status !== 200 ||

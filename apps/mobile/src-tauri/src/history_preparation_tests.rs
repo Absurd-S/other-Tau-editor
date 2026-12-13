@@ -595,12 +595,7 @@ fn history_diagnostics_distinguish_wait_failure_and_recovery_without_private_dat
     assert!(!summary.to_string().contains("private"));
 }
 
-#[test]
-fn configured_replica_archive_receipt_cache_seal_and_capture_roll_back_and_retry_as_one_unit() {
-    let mut f = Fixture::new();
-    f.append("captured-edit", b"original captured history delta");
-    f.set_state(b"body including captured history");
-    f.receipt();
+fn enable_capture(f: &mut Fixture) {
     let mut tables = crate::history_archive::CAPTURE_TABLES
         .iter()
         .map(|name| name.to_string())
@@ -616,6 +611,109 @@ fn configured_replica_archive_receipt_cache_seal_and_capture_roll_back_and_retry
     };
     crate::database::capture::configure(&mut f.db, &configuration).unwrap();
     f.db.execute("INSERT INTO replica_state VALUES('main','library','epoch',?1,'native',0,0,0,x'CAFE',x'BEEF')",[configuration.profile_hash]).unwrap();
+}
+
+fn add_saved_documents(f: &Fixture, first: i64, last: i64) {
+    let tx = f.db.unchecked_transaction().unwrap();
+    for id in first..=last {
+        tx.execute("INSERT INTO contents(id,create_time,update_time,content,count,ref_count)VALUES(?1,1,1,'[]',0,1)",[id]).unwrap();
+        tx.execute("INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(?1,?2,4,'[]','revision')",params![id,format!("doc-{id}")]).unwrap();
+        tx.execute("INSERT INTO content_document_states SELECT ?1,projection_revision,state_hash,state FROM content_document_states WHERE content_id=7",[id]).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+#[test]
+fn paired_history_batches_only_verified_heads_and_yields_to_unconfirmed_input() {
+    let mut f = Fixture::new();
+    add_saved_documents(&f, 8, 10);
+    f.db.execute(
+        "UPDATE content_document_states SET state_hash=?1 WHERE content_id=10",
+        ["0".repeat(64)],
+    )
+    .unwrap();
+    f.append("unconfirmed", b"keep draft");
+    enable_capture(&mut f);
+    let path = f.directory.join("cache.db");
+    f.db.execute_batch("CREATE TEMP TRIGGER fail_second BEFORE INSERT ON main.content_document_history_receipts WHEN new.content_id=9 BEGIN SELECT RAISE(ABORT,'interrupted batch'); END").unwrap();
+    assert!(prepare_candidate(&mut f.db, &path, "library", "generation").is_err());
+    assert!(!f
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM content_document_history_receipts)",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+    f.db.execute_batch("DROP TRIGGER fail_second").unwrap();
+    prepare_candidate(&mut f.db, &path, "library", "generation").unwrap();
+    let receipts = || {
+        f.db.prepare("SELECT content_id FROM content_document_history_receipts ORDER BY content_id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(receipts(), [8, 9]);
+    let original: String =
+        f.db.query_row(
+            "SELECT payload_hash FROM replica_capture_batches",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    add_saved_documents(&f, 11, 12);
+    let page = prepare_page(&mut f.db, &path, "library", "generation", 0, 64).unwrap();
+    assert_eq!(page.phase, "deferred");
+    assert!(!f
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM content_document_history_receipts WHERE content_id>=11)",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+    assert!(f
+        .db
+        .query_row(
+            "SELECT count(*)=1 AND min(payload_hash)=?1 FROM replica_capture_batches",
+            [original],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+}
+
+#[test]
+#[ignore = "opt-in mobile pairing receipt benchmark"]
+fn paired_receipt_benchmark() {
+    let mut f = Fixture::new();
+    add_saved_documents(&f, 8, 4300);
+    enable_capture(&mut f);
+    let start = std::time::Instant::now();
+    prepare_candidate(
+        &mut f.db,
+        &f.directory.join("cache.db"),
+        "library",
+        "generation",
+    )
+    .unwrap();
+    let (ready,batches):(usize,usize)=f.db.query_row("SELECT count(*),(SELECT count(*) FROM replica_capture_batches) FROM content_document_history_receipts",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    eprintln!(
+        "ready={ready} batches={batches} elapsed={:?}",
+        start.elapsed()
+    );
+    assert_eq!(ready, 4293);
+    assert!(batches < ready);
+}
+
+#[test]
+fn configured_replica_archive_receipt_cache_seal_and_capture_roll_back_and_retry_as_one_unit() {
+    let mut f = Fixture::new();
+    f.append("captured-edit", b"original captured history delta");
+    f.set_state(b"body including captured history");
+    f.receipt();
+    enable_capture(&mut f);
     f.db.execute_batch("CREATE TEMP TRIGGER fail_archive_capture BEFORE INSERT ON main.replica_capture_parts BEGIN SELECT RAISE(ABORT,'archive capture fault');END").unwrap();
     assert!(
         prepare(&mut f.db, &f.directory.join("cache.db"), &f.request)

@@ -450,15 +450,28 @@ export class PlannedReplicaEndpoint {
                 this.#trace.changed("commit", "apply", { role: "source" }, error);
               }
           return result;
-        } catch (error) {
-          this.#trace.changed(
-            "commit",
-            attempted ? (acknowledged ? "apply" : "unconfirmed") : "rollback",
-            { role: attempted ? "source" : "candidate" },
-            error
-          );
+        } catch (cause) {
+          const error = attempted ? cause : (driver?.pages?.failure?.() ?? cause);
+          const stale =
+            !attempted &&
+            (error instanceof Error ? error.message : error) === "REPLICA_PAGES_STALE";
+          if (stale) this.#trace.emit("commit", "stale", { role: "candidate" });
+          else
+            this.#trace.changed(
+              "commit",
+              attempted ? (acknowledged ? "apply" : "unconfirmed") : "rollback",
+              {
+                role: attempted ? "source" : "candidate",
+                sqliteCode:
+                  error instanceof Error && error.message.startsWith("REPLICA_PAGES_IO:")
+                    ? Number(error.message.split(":")[1])
+                    : undefined,
+              },
+              error
+            );
           if (this.#cache) this.discardCache();
           else if (driver?.db.open) driver.close();
+          if (stale) continue;
           throw error;
         } finally {
           try {

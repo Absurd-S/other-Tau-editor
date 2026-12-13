@@ -34,7 +34,7 @@ export interface ReplicaDriverRuntime {
   command(name: string, input?: unknown): unknown;
   fork(input?: string | Uint8Array): ReplicaDriver;
   scratch?(): ReplicaDriver;
-  readonly pages?: { fork(): ReplicaDriver; valid(): boolean };
+  readonly pages?: { fork(): ReplicaDriver; valid(): boolean; failure?(): Error | undefined };
   stamp(): string;
   readTables<T>(body: () => T): { value: T; tables: readonly string[] };
 }

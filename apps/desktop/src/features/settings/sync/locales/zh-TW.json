@@ -350,6 +350,7 @@
   "help.cloudGc.title": "雲端空間整理安全嗎？",
   "help.cloudGc.body": "先試算不刪除；正在用的筆記與附件受保護；只有所有參與同步的裝置確認後才會清理，離線裝置會等待絕不盲刪，隨時可中止。",
   "progress.backing-up": "正在備份本機資料庫",
+  "progress.preparing-local": "正在整理本機變更",
   "progress.preparing-content": "正在準備內文",
   "progress.scanning": "正在掃描記錄",
   "progress.building": "正在建立同步基準",

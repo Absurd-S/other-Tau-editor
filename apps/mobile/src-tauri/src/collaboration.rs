@@ -584,7 +584,9 @@ pub fn collab_recovery(
     update_recovery(&mut session_store(&app)?, &document_id, &action)
 }
 
-fn open_session_store(directory: &std::path::Path) -> Result<rusqlite::Connection, String> {
+pub(crate) fn open_session_store(
+    directory: &std::path::Path,
+) -> Result<rusqlite::Connection, String> {
     let path = directory.join("collaboration.db");
     let mut conn =
         rusqlite::Connection::open(&path).map_err(|e| format!("COLLAB_CACHE_FAILED: {e}"))?;

@@ -5,6 +5,7 @@ export interface ReplicaSyncProgress {
     | "preparing"
     | "backing-up"
     | "preparing-content"
+    | "preparing-local"
     | "scanning"
     | "building"
     | "uploading-checkpoint"
