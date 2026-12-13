@@ -431,8 +431,10 @@ export class PhysicalRows {
           decodeJsonReferences(value, field.jsonReferences ?? [], resolveJsonReference)
         );
       if (codec?.projectSql) sql = codec.projectSql(sql);
-      // 等价 JSON 保留原 SQL 文本，升级不因键序变化改写已存在的事实。
-      if (field.jsonReferences && existing) {
+      // 等价集合保留原 SQL 顺序，避免仅因排序触发联动写入，改掉同批后续行的旧值。
+      const normalizeSet =
+        field.codec === "set@1" && !codec?.sqlReferences ? codec?.normalizeSql : undefined;
+      if ((field.jsonReferences || normalizeSet) && existing) {
         const original = physicalRead(
           this.localDatabase,
           `SELECT ${field.columns.map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`,
@@ -440,10 +442,12 @@ export class PhysicalRows {
         ).get(...existing.local.map(bindValue)) as NativeScalar[] | undefined;
         if (original) {
           const before = original.map(sqlValue);
-          if (
-            canonicalJson(before.map(normalizeJsonSql)) === canonicalJson(sql.map(normalizeJsonSql))
-          )
-            sql = before;
+          const equivalent =
+            normalizeSet && !field.jsonReferences
+              ? canonicalJson(normalizeSet(before)) === canonicalJson(sql)
+              : canonicalJson(before.map(normalizeJsonSql)) ===
+                canonicalJson(sql.map(normalizeJsonSql));
+          if (equivalent) sql = before;
         }
       }
       const result = sql[index];

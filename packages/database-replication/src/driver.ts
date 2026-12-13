@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { isReplicaBytes, Buffer } from "./bytes";
 import { canonicalJson, sqlValue } from "@tau/db-schema/replication";
+import { diagnoseReplicaDatabase } from "./diagnostics";
 import { withReplicaInstallScope } from "./install-scope";
 
 export type NativeScalar = null | bigint | number | string | Uint8Array;
@@ -150,7 +151,19 @@ export class ReplicaDriver {
       if (!value || typeof value !== "object" || !Object.hasOwn(value, "status"))
         throw new Error("同步回放回执无效");
       const status: unknown = Reflect.get(value, "status");
-      if (status !== 0) throw new Error(`同步原生回放失败: ${String(status)}`);
+      if (status !== 0) {
+        const conflicts: unknown = Reflect.get(value, "conflicts");
+        const first: unknown = Array.isArray(conflicts) ? conflicts[0] : undefined;
+        const conflict = first && typeof first === "object" ? first : undefined;
+        diagnoseReplicaDatabase(this.db, "commit", "rollback", {
+          sqliteCode: typeof status === "number" ? status : undefined,
+          conflicts: Array.isArray(conflicts) ? conflicts.length : undefined,
+          table: conflict && Reflect.get(conflict, "table"),
+          conflictType: conflict && Reflect.get(conflict, "type"),
+        });
+        if (typeof status !== "number") throw new Error("同步回放回执无效");
+        throw new Error(`同步原生回放失败: ${status}`);
+      }
     });
   }
   /** 本机原始捕获已包含来源触发器结果；仅在隔离规划观察中还原。 */

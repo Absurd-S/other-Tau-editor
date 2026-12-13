@@ -8,6 +8,7 @@ import {
   TodoItemType,
 } from "@/types";
 import TodoItemTable from "./todo-item";
+import { singleQueryCommand } from "../database-command";
 import type { SqliteRow } from "../../types/table";
 
 // 系统组配置
@@ -58,15 +59,15 @@ export default class TodoGroupTable {
 
   static getListenEvents() {
     return {
-      "todo:list-groups": this.listGroups.bind(this),
-      "todo:list-archived-groups": this.listArchivedGroups.bind(this),
+      "todo:list-groups": singleQueryCommand(this.listGroups.bind(this)),
+      "todo:list-archived-groups": singleQueryCommand(this.listArchivedGroups.bind(this)),
       "todo:create-group": this.createGroup.bind(this),
       "todo:update-group": this.updateGroup.bind(this),
       "todo:archive-group": this.archiveGroup.bind(this),
       "todo:delete-group": this.deleteGroup.bind(this),
       "todo:reorder-groups": this.reorderGroups.bind(this),
       "todo:get-group-stats": this.getGroupStats.bind(this),
-      "todo:get-system-groups": this.getSystemGroups.bind(this),
+      "todo:get-system-groups": singleQueryCommand(this.getSystemGroups.bind(this)),
       "todo:get-system-group-stats": this.getSystemGroupStats.bind(this),
     } as const;
   }

@@ -30,7 +30,7 @@ import TodoRecurrenceTable from "./todo-recurrence";
 import TodoRecurrenceCompletionTable from "./todo-recurrence-completion";
 import { captureOccurrenceUndo, undoFingerprint, restoreOccurrenceUndo } from "./todo-batch-undo";
 import holidayService from "../holiday-service";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 import { localDate } from "../task-assistant/common";
 import TodoNoteLinkTable from "./todo-note-link";
 import ItemReminderTable from "./item-reminder";
@@ -47,8 +47,8 @@ import { localEventInstant } from "@tau/shared/calendar-utils";
 export default class TodoItemTable {
   static getListenEvents() {
     return {
-      "todo:list-items": this.listItems.bind(this),
-      "todo:list-items-by-type": this.listItemsByType.bind(this),
+      "todo:list-items": singleQueryCommand(this.listItems.bind(this)),
+      "todo:list-items-by-type": singleQueryCommand(this.listItemsByType.bind(this)),
       "todo:create-item": (db: Database.Database, payload: CreateTodoItem) =>
         this.createItem(db, payload),
       "todo:create-item-relative": this.createItemRelative.bind(this),

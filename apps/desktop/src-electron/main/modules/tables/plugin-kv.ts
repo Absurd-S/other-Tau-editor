@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { basename } from "node:path";
 import type { PluginWorkspaceDataSummary } from "@/types/plugin-retained-data";
+import { singleQueryCommand } from "../database-command";
 import type { SqliteRow } from "../../types/table";
 import { releaseContentDeferred } from "./content-release";
 
@@ -41,7 +42,7 @@ function maxTimestamp(a: number | null, b: number | null): number | null {
 export default class PluginKvTable {
   static getListenEvents() {
     return {
-      "plugin-kv:get": this.get.bind(this),
+      "plugin-kv:get": singleQueryCommand(this.get.bind(this)),
       "plugin-kv:set": this.set.bind(this),
       "plugin-kv:delete": this.remove.bind(this),
       "plugin-kv:compare-and-delete": this.compareAndDelete.bind(this),

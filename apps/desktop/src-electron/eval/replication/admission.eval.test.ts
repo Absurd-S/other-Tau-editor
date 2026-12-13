@@ -102,7 +102,16 @@ it("纯准入复用仍复核二进制与缺失依赖，回滚和替换校验器�
       })()
     ).toThrow("rollback");
     expect(() => admissions.prepare()()).not.toThrow();
+    // 重开已核验映像后，候选还没有读取索引，也必须发现原先缺失的依赖出现。
+    const reopened = make();
+    reopened.restoreVerifiedImage();
+    reopened.prepare([])();
+    const candidate = make();
+    candidate.restore(reopened.snapshot());
     db.exec("INSERT INTO originals VALUES('blocked',X'00')");
+    expect(() => candidate.prepare([{ table: "originals", key: [sqlValue("blocked")] }])).toThrow(
+      "原件或缺失依赖已经改变"
+    );
     expect(() => admissions.prepare([{ table: "originals", key: [sqlValue("blocked")] }])).toThrow(
       "原件或缺失依赖已经改变"
     );
@@ -119,6 +128,48 @@ it("纯准入复用仍复核二进制与缺失依赖，回滚和替换校验器�
       }).prepare()
     ).toThrow("新校验规则");
     expect(db.prepare("SELECT bytes FROM originals").pluck().get()).toEqual(Buffer.from([0, 1]));
+  } finally {
+    driver.close();
+  }
+});
+
+it("已核验映像按主键类型补建依赖时，后续另一类型的同号目标仍须校验", async () => {
+  const driver = new ReplicaDriver({ nativeBinding: binding });
+  const db = driver.db;
+  try {
+    db.exec(`
+      CREATE TABLE notes(id TEXT PRIMARY KEY NOT NULL);
+      CREATE TABLE tasks(id TEXT PRIMARY KEY NOT NULL);
+      CREATE TABLE links(kind TEXT NOT NULL,id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(kind,id));
+      INSERT INTO notes VALUES('one');
+      INSERT INTO tasks VALUES('one');
+      INSERT INTO links VALUES('note','one','{}'),('task','one','{}');
+    `);
+    const profile = await compileReplicationProfile(
+      readReplicationCatalog(db),
+      { links: { codecs: { data: "json-value@1" } } },
+      async bytes => createHash("sha256").update(bytes).digest("hex")
+    );
+    const admissions = new CodecRowAdmissions(db, profile, {
+      "json-value@1": {
+        ...standardReplicaCodecs["json-value@1"],
+        rowValidation: {
+          reads: ["notes", "tasks"],
+          cacheable: true,
+          readVariants: { column: "kind", targets: { note: "notes", task: "tasks" } },
+          validate(row, read) {
+            const table = row.kind.kind === "text" && row.kind.value === "note" ? "notes" : "tasks";
+            if (!read(table, [row.id])) throw new Error("引用目标缺失");
+          },
+        },
+      },
+    });
+    admissions.restoreVerifiedImage();
+    admissions.prepare([{ table: "notes", key: [sqlValue("one")] }])();
+    db.exec("DELETE FROM tasks");
+    expect(() => admissions.prepare([{ table: "tasks", key: [sqlValue("one")] }])).toThrow(
+      "引用目标缺失"
+    );
   } finally {
     driver.close();
   }

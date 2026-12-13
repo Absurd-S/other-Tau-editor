@@ -2588,8 +2588,11 @@ export class ReplicaStore {
     if (this.driver.db.inTransaction && !forceFull && !this.applyingMaintenance)
       throw new Error("复制规划不能在业务事务内执行");
     const before = this.driver.stamp();
+    let verifiedAt = started,
+      inputsAt = started;
     const data = this.driver.db.transaction(() => {
       this.verifyStoredFacts();
+      verifiedAt = Date.now();
       const state = this.state();
       const hasPublications = Boolean(
         this.driver.db.prepare("SELECT 1 FROM replica_publications LIMIT 1").get()
@@ -2638,6 +2641,7 @@ export class ReplicaStore {
         bytes => this.replayEvent(bytes),
         beforeFull
       );
+      inputsAt = Date.now();
       const publications =
         inputs.incremental || inputs.window
           ? this.publicationsFor(inputs.decoded)
@@ -2647,7 +2651,7 @@ export class ReplicaStore {
         state.profile_hash !== this.profile.hash
           ? this.rowStorage.modifiedRows()
           : inputs.window?.previousRows,
-        this.#admissions.readOwners
+        this.#admissions
       );
       const current = new Map(relevant.current.map(row => [referenceKey(row.ref), row]));
       const deferredEvents = new Map<string, readonly string[]>();
@@ -2738,6 +2742,16 @@ export class ReplicaStore {
       this.#admissions.reusable &&
       !this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
     ) {
+      if (inputsReady - started >= 100)
+        this.diagnostics.changed("plan", "summary", {
+          mode: "append",
+          role: this.#diagnosticRole,
+          count: 0,
+          verifyMs: verifiedAt - started,
+          readMs: inputsAt - verifiedAt,
+          durationMs: inputsReady - started,
+          outcome: "unchanged",
+        });
       const token: PreparedReplicaPlan = Object.freeze({ prepared: true });
       this.#prepared.set(token, {
         stamp: before,
@@ -2795,11 +2809,17 @@ export class ReplicaStore {
             ? relevant.current
             : relevant.baseline,
       };
+      let validateMs = 0;
       const plan = reconcileReplicaEvents(
         this.profile,
         checkpoint,
         decoded,
-        rows => planner.validate(rows),
+        rows => {
+          const start = Date.now();
+          const issue = planner.validate(rows);
+          validateMs += Date.now() - start;
+          return issue;
+        },
         quarantined,
         planner.codecs,
         knownApplied,
@@ -2895,9 +2915,12 @@ export class ReplicaStore {
         adoption: cacheAdoption,
       });
       this.#verifiedFactsStamp = before;
-      if (plan.outcomes.length)
+      if (plan.outcomes.length || merged - started >= 100)
         this.diagnostics.changed("plan", "prepared", {
           ...plan.decisions,
+          verifyMs: verifiedAt - started,
+          readMs: inputsAt - verifiedAt,
+          validateMs,
           inputMs: inputsReady - started,
           mergeMs: merged - inputsReady,
           durationMs: Date.now() - started,
@@ -3207,6 +3230,7 @@ export class ReplicaStore {
       throw new Error("复制快照读取期间发生变化，请重试");
     }
     this.#factMirror = mirror;
+    this.#admissions.restoreVerifiedImage();
     this.#restoredStamp = stamp;
     this.#verifiedFactsStamp = stamp;
     this.#reconciledStamp = stamp;

@@ -15,6 +15,7 @@ import {
   executeDatabaseCommand,
   executeDatabaseCommandWithReads,
   asynchronousDatabaseCommand,
+  singleQueryCommand,
 } from "../../main/modules/database-command";
 import {
   databaseQueryOptions,
@@ -265,6 +266,18 @@ it("查询的旧响应仍在途中时收到提交，结束后继续补读而不�
     expect(observer.getCurrentResult().data).toEqual([{ title: "原记录" }, { title: "新记录" }])
   );
   expect(observer.getCurrentResult().isPending).toBe(false);
+});
+
+it("单条查询保留表依赖，读取时不启动受管写事务", async () => {
+  const { db, scope } = source();
+  db.exec("CREATE TABLE notes(title TEXT); INSERT INTO notes VALUES('已提交')");
+  const read = singleQueryCommand((connection: Database.Database) => {
+    expect(connection.inTransaction).toBe(false);
+    return connection.prepare("SELECT title FROM notes").pluck().get();
+  });
+  const { value, receipt } = await executeDatabaseCommandWithReads(db, scope, read, db);
+  expect(value).toBe("已提交");
+  expect(receipt.tables).toContain("main.notes");
 });
 
 it("异步业务命令不跨 await 开原生读取作用域，未知依赖只刷新所属连接", async () => {

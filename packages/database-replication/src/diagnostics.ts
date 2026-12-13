@@ -99,6 +99,7 @@ const steps = [
   "history-resources",
 ] as const;
 
+const watchStates = ["connected", "reconnecting", "disconnected", "unsupported"] as const;
 const triggers = [
   "manual",
   "foreground",
@@ -113,6 +114,7 @@ const triggers = [
 ] as const;
 const payloadKinds = ["events", "attachments", "fields", "checkpoint", "rollup", "check"] as const;
 export interface ReplicaDiagnosticDetail {
+  readonly watchState?: (typeof watchStates)[number];
   readonly trigger?: (typeof triggers)[number];
   readonly payloadKind?: (typeof payloadKinds)[number];
   readonly uploadBytes?: number;
@@ -122,6 +124,7 @@ export interface ReplicaDiagnosticDetail {
   readonly rowHash?: string;
   readonly documentHash?: string;
   readonly sqliteCode?: number;
+  readonly conflictType?: number;
   readonly scopeHash?: string;
   readonly commitHash?: string;
   readonly reason?: string;
@@ -152,6 +155,10 @@ export interface ReplicaDiagnosticDetail {
   readonly applied?: number;
   readonly durationMs?: number;
   readonly inputMs?: number;
+  readonly verifyMs?: number;
+  readonly readMs?: number;
+  readonly validateMs?: number;
+  readonly queueMs?: number;
   readonly mergeMs?: number;
   readonly packageHash?: string;
   readonly dependencyHash?: string;
@@ -531,9 +538,14 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "failed",
     "waiting",
     "conflicts",
+    "conflictType",
     "applied",
     "durationMs",
     "inputMs",
+    "verifyMs",
+    "readMs",
+    "validateMs",
+    "queueMs",
     "mergeMs",
   ] as const) {
     const value = input[key];
@@ -552,6 +564,8 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     input.sqliteCode <= 0x7fffffff
   )
     result.sqliteCode = input.sqliteCode;
+  if (input.watchState && watchStates.includes(input.watchState))
+    result.watchState = input.watchState;
   if (input.trigger && triggers.includes(input.trigger)) result.trigger = input.trigger;
   if (input.payloadKind && payloadKinds.includes(input.payloadKind))
     result.payloadKind = input.payloadKind;
@@ -670,6 +684,10 @@ export class ReplicaDiagnostics {
       ...detail(input),
       durationMs: undefined,
       inputMs: undefined,
+      verifyMs: undefined,
+      readMs: undefined,
+      validateMs: undefined,
+      queueMs: undefined,
       mergeMs: undefined,
     };
     const key = JSON.stringify([

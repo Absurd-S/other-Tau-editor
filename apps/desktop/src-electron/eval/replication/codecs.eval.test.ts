@@ -1189,6 +1189,22 @@ it("旧NULL标签按空集合接纳，清空只移除已观察项并保留另一
   expect(codec.normalizeSql?.([sqlValue(null)])).toEqual(codec.toSql(empty));
 });
 
+it("只接收标题改动时保留原有标签顺序，避免误触发关联记录的标签联动", async () => {
+  const left = await replica();
+  const right = await replica(left.checkpoint());
+  left.write(db =>
+    db.prepare("INSERT INTO data(title,body,tags) VALUES('old','',?)").run('["z","a"]')
+  );
+  await exchange(left, right);
+  right.write(db => db.prepare("UPDATE data SET title='new' WHERE id=1").run());
+  await exchange(right, left);
+  expect(left.driver.db.prepare("SELECT title,tags FROM data").get()).toEqual({
+    title: "new",
+    tags: '["z","a"]',
+  });
+  expect(visible(left)).toEqual(visible(right));
+});
+
 it("集合并发添加与观察删除合并，不依赖 JSON 数组顺序", async () => {
   const left = await replica(),
     right = await replica(left.checkpoint());

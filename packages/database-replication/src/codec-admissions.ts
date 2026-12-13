@@ -57,6 +57,7 @@ export class CodecRowAdmissions {
   private readonly checks = new Map<string, { address: ReplicaRowAddress; reads: Set<string> }>();
   private readonly dependents = new Map<string, Set<string>>();
   private initialized = false;
+  private readonly unindexed = new Set<string>();
   private readonly validators: Map<string, NonNullable<ReplicaCodecs[string]["rowValidation"]>[]>;
   private readonly readStatements = new Map<string, Database.Statement>();
   constructor(
@@ -92,6 +93,26 @@ export class CodecRowAdmissions {
         new Set(rules.flatMap(rule => rule.reads)),
       ])
     );
+  }
+  ownerKeys(owner: string, targets?: ReadonlySet<string>) {
+    const table = this.profile.tables.find(table => table.name === owner);
+    if (!table) throw new Error("存储类型校验表缺失");
+    const rules = this.validators.get(owner);
+    const variants = rules?.length === 1 && rules[0]?.readVariants;
+    if (!targets || !variants) return;
+    if (table.identity !== "natural" || table.primaryKey[0] !== variants.column) return;
+    const kinds = Object.entries(variants.targets)
+      .filter(([, target]) => targets.has(target))
+      .map(([kind]) => kind);
+    if (!kinds.length) return;
+    const columns = table.primaryKey.map(q);
+    return this.db
+      .prepare(
+        `SELECT ${columns.join(",")} FROM ${q(owner)} WHERE ${columns[0]} IN (${kinds.map(() => "?").join(",")})`
+      )
+      .safeIntegers(true)
+      .raw()
+      .all(...kinds) as NativeScalar[][];
   }
   private read(address: ReplicaRowAddress) {
     const table = this.profile.tables.find(table => table.name === address.table);
@@ -151,21 +172,30 @@ export class CodecRowAdmissions {
   get reusable() {
     return [...this.validators.values()].every(rules => rules.every(rule => rule.cacheable));
   }
+  // 已核验的整库映像不携带内存依赖。首次改动被读取的表时，先补齐对应读取方的索引。
+  restoreVerifiedImage(): void {
+    this.invalidate();
+    if (!this.reusable) return;
+    for (const [owner, reads] of this.readOwners) if (reads.size) this.unindexed.add(owner);
+    this.initialized = true;
+  }
   snapshot() {
     return this.initialized && this.reusable
-      ? { checks: this.checks, dependents: this.dependents }
+      ? { checks: this.checks, dependents: this.dependents, unindexed: this.unindexed }
       : undefined;
   }
   // 候选保存点可以回滚，不能让它修改原连接的已提交依赖。
   restore(snapshot: ReturnType<CodecRowAdmissions["snapshot"]>): void {
     this.invalidate();
     if (!snapshot) return;
+    for (const owner of snapshot.unindexed) this.unindexed.add(owner);
     for (const [key, check] of snapshot.checks) this.checks.set(key, check);
     for (const [key, owners] of snapshot.dependents) this.dependents.set(key, new Set(owners));
     this.initialized = true;
   }
   invalidate(): void {
     this.initialized = false;
+    this.unindexed.clear();
     this.checks.clear();
     this.dependents.clear();
   }
@@ -201,23 +231,32 @@ export class CodecRowAdmissions {
     };
     const affected = new Map<string, ReplicaRowAddress>(),
       full = !this.initialized || changes === undefined;
-    if (full)
-      for (const name of this.validators.keys()) {
-        const table = this.profile.tables.find(table => table.name === name);
-        if (!table) throw new Error("存储类型校验表缺失");
-        for (const row of this.db
+    const scan = full
+      ? [...this.validators.keys()]
+      : [...this.unindexed].filter(owner =>
+          changes.some(change => this.readOwners.get(owner)?.has(change.table))
+        );
+    const indexed: string[] = [];
+    const targets = full ? undefined : new Set(changes.map(change => change.table));
+    for (const name of scan) {
+      const table = this.profile.tables.find(table => table.name === name);
+      if (!table) throw new Error("存储类型校验表缺失");
+      const subset = this.ownerKeys(name, targets);
+      if (!subset) indexed.push(name);
+      const keys =
+        subset ??
+        (this.db
           .prepare(`SELECT ${table.primaryKey.map(q).join(",")} FROM ${q(name)}`)
           .safeIntegers(true)
-          .iterate() as Iterable<Record<string, NativeScalar>>) {
-          const address = {
-            table: name,
-            key: table.primaryKey.map(column => sqlValue(row[column] ?? null)),
-          };
-          affected.set(addressKey(address), address);
-        }
+          .raw()
+          .iterate() as Iterable<NativeScalar[]>);
+      for (const row of keys) {
+        const address = { table: name, key: row.map(value => sqlValue(value)) };
+        affected.set(addressKey(address), address);
       }
-    else
-      for (const address of changes ?? []) {
+    }
+    if (!full)
+      for (const address of changes) {
         const key = addressKey(address);
         if (this.validators.has(address.table)) affected.set(key, address);
         for (const dependent of this.dependents.get(key) ?? []) {
@@ -272,6 +311,7 @@ export class CodecRowAdmissions {
       staged.set(key, { address, reads });
     }
     return () => {
+      for (const owner of indexed) this.unindexed.delete(owner);
       if (full) {
         this.checks.clear();
         this.dependents.clear();

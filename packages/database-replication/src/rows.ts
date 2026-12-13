@@ -10,10 +10,12 @@ import {
   compareText,
   readLogicalRows,
   referenceKey,
+  sqlValue,
   valueReferences,
 } from "@tau/db-schema/replication";
 import type Database from "better-sqlite3";
 import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
+import type { CodecRowAdmissions } from "./codec-admissions";
 import type { IdentityBinding } from "./physical";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { ReplicaRowRecords } from "./row-records";
@@ -285,35 +287,49 @@ export class ReplicaRows {
   relevant(
     events: readonly ReplicaEvent[],
     previousRows: Iterable<LogicalRow> = [],
-    validationReads: ReadonlyMap<string, ReadonlySet<string>> = new Map()
+    admissions?: CodecRowAdmissions
   ): {
     baseline: LogicalRow[];
     current: LogicalRow[];
     bindings: IdentityBinding[];
   } {
-    let validationBacklinks: Map<string, LogicalRow[]> | undefined;
+    const validationReads = admissions?.readOwners ?? new Map<string, ReadonlySet<string>>();
+    const validationBacklinks = new Map<string, LogicalRow[]>();
+    const scanned = new Set<string>();
     const validationOwners = (ref: RowReference) => {
-      if (![...validationReads.values()].some(reads => reads.has(ref.table))) return [];
-      if (!validationBacklinks) {
-        validationBacklinks = new Map();
-        const owners = this.profile.tables.filter(table => validationReads.has(table.name));
-        for (const table of owners)
-          for (const row of this.inTable(table.name)) {
-            if (row.deleted) continue;
-            const targets = new Set<string>();
-            for (const field of Object.values(row.fields))
-              for (const reference of valueReferences(field.value))
-                if (
-                  reference.required &&
-                  validationReads.get(table.name)?.has(reference.target.table)
-                )
-                  targets.add(referenceKey(reference.target));
-            for (const key of targets) {
-              const list = validationBacklinks.get(key) ?? [];
-              list.push(row);
-              validationBacklinks.set(key, list);
-            }
+      // 多态读取按目标分区，其他读取方只在首次命中时展开一次。
+      for (const [owner, reads] of validationReads) {
+        if (scanned.has(owner) || !reads.has(ref.table)) continue;
+        const partition = canonicalJson([owner, ref.table]);
+        if (scanned.has(partition)) continue;
+        const keys = admissions?.ownerKeys(owner, new Set([ref.table]));
+        scanned.add(keys ? partition : owner);
+        const rows = keys
+          ? keys.flatMap(key => {
+              const binding = this.binding(
+                owner,
+                key.map(value => sqlValue(value))
+              );
+              const row = binding && this.current(binding.ref);
+              return row ? [row] : [];
+            })
+          : this.inTable(owner);
+        for (const row of rows) {
+          if (row.deleted) continue;
+          const targets = new Set<string>();
+          for (const field of Object.values(row.fields))
+            for (const reference of valueReferences(field.value))
+              if (
+                reference.required &&
+                (keys ? ref.table === reference.target.table : reads.has(reference.target.table))
+              )
+                targets.add(referenceKey(reference.target));
+          for (const key of targets) {
+            const list = validationBacklinks.get(key) ?? [];
+            list.push(row);
+            validationBacklinks.set(key, list);
           }
+        }
       }
       return validationBacklinks.get(referenceKey(ref)) ?? [];
     };

@@ -216,6 +216,20 @@ it("连续写入合并且后续提交不会推迟首笔发布，关闭总闸不�
   expect([...disabled.objects.keys()].some(key => key.includes("/events/"))).toBe(true);
 });
 
+it("本机提交早于订阅能力确认时，确认支持推送后无需等到轮询或重连成功", async () => {
+  const f = await setup();
+  f.state("unsupported");
+  f.target.write(db => db.exec("INSERT INTO folders(title)VALUES('early')"));
+  const frame = f.target.frames().at(-1)!;
+  const name = `${f.sync.eventsRoot}${bytesHash(frame)}.bin`;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(f.objects.has(name)).toBe(false);
+  f.state("reconnecting");
+  await vi.advanceTimersByTimeAsync(1000);
+  const saved = f.objects.get(name);
+  expect(saved && Buffer.from(saved)).toEqual(Buffer.from(frame));
+});
+
 it("持续断线仅降级轮询，同一提供方不重绑，停止后旧回调不能唤醒", async () => {
   const f = await setup();
   f.state("connected");

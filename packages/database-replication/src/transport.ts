@@ -263,6 +263,8 @@ export class AutomaticReplicaSync {
   #retryAt: number | undefined;
   #failureError: string | undefined;
   #pendingLocal = false;
+  #localQueuedAt?: number;
+  #pushQueuedAt?: number;
   #localTimer: ReturnType<typeof setTimeout> | undefined;
   #pushAvailable = false;
   #watchGeneration = 0;
@@ -376,6 +378,7 @@ export class AutomaticReplicaSync {
     this.#configuration = readReplicaSyncConfiguration(value);
     this.#pollOverride = undefined;
     if (!value.autoSyncEnabled) {
+      this.#localQueuedAt = this.#pushQueuedAt = undefined;
       clearTimeout(this.#localTimer);
       this.#localTimer = undefined;
     }
@@ -418,11 +421,20 @@ export class AutomaticReplicaSync {
   }
   localCommitted(): void {
     this.#pendingLocal = true;
+    if (this.#running && this.#configuration.autoSyncEnabled && this.#localQueuedAt === undefined) {
+      this.#localQueuedAt = Date.now();
+      this.diagnostics.emit("capture", "start", { trigger: "local", watchState: this.#watchState });
+    }
     if (this.#task) {
       this.#dirty = true;
       if (this.#trigger !== "manual") this.#trigger = "local";
     } else if (this.#running) this.publishPending();
+    this.armLocalCommit();
+  }
+  private armLocalCommit(): void {
     if (
+      this.#localQueuedAt !== undefined &&
+      !this.#task &&
       this.#running &&
       this.#configuration.autoSyncEnabled &&
       this.#pushAvailable &&
@@ -639,6 +651,7 @@ export class AutomaticReplicaSync {
         this.libraryRoot,
         () => {
           if (generation !== this.#watchGeneration) return;
+          this.#pushQueuedAt ??= Date.now();
           this.#remoteWake++;
           this.schedule("push");
         },
@@ -652,7 +665,12 @@ export class AutomaticReplicaSync {
           this.#pushAvailable = state !== "unsupported";
           const previous = this.#watchState;
           this.#watchState = state;
-          if (state !== previous) this.statusChanged(this.#status);
+          if (state !== previous) {
+            this.diagnostics.emit("lifecycle", "state", { watchState: state });
+            this.statusChanged(this.#status);
+          }
+          // 提交可能早于异步订阅返回，确认支持推送后补醒这批本机变更。
+          if (previous === "unsupported" && state !== "connected") this.armLocalCommit();
           if (previous === "connected" && state !== "connected") this.armTimer();
           if (state === "connected" && previous !== "connected") {
             this.#retryAt = undefined;
@@ -791,6 +809,9 @@ export class AutomaticReplicaSync {
         this.#dirty = false;
         const started = Date.now();
         const trigger = this.#trigger;
+        const local = this.#localQueuedAt,
+          push = this.#pushQueuedAt;
+        this.#localQueuedAt = this.#pushQueuedAt = undefined;
         this.#trigger = "follow-up";
         this.#transfers.clear();
         this.#quietCheck =
@@ -803,6 +824,16 @@ export class AutomaticReplicaSync {
         try {
           const round = `${this.#session}-${++this.#round}`;
           this.diagnostics.setRound(round);
+          for (const [cause, queuedAt] of [
+            ["local", local],
+            ["push", push],
+          ] as const)
+            if (queuedAt !== undefined)
+              this.diagnostics.emit("transport", "start", {
+                trigger: cause,
+                watchState: this.#watchState,
+                queueMs: Math.max(0, started - queuedAt),
+              });
           await this.endpoint.setDiagnosticRound?.(round);
           await this.once();
           if (this.#running && this.#transfers.size) this.#lastSyncedAt = Date.now();
@@ -824,6 +855,7 @@ export class AutomaticReplicaSync {
           if (!this.#transfers.size && trigger !== "flush")
             this.diagnostics.emit("transport", "summary", {
               trigger,
+              watchState: this.#watchState,
               payloadKind: "check",
               uploadBytes: 0,
               downloadBytes: 0,
@@ -833,6 +865,7 @@ export class AutomaticReplicaSync {
           for (const [payloadKind, stats] of this.#transfers)
             this.diagnostics.emit("transport", "summary", {
               trigger,
+              watchState: this.#watchState,
               payloadKind,
               ...stats,
               durationMs,
@@ -1825,6 +1858,7 @@ export class AutomaticReplicaSync {
   }
   async stop(): Promise<void> {
     this.#running = false;
+    this.#localQueuedAt = this.#pushQueuedAt = undefined;
     this.#publication?.abort();
     this.#trigger = "follow-up";
     this.#quietCheck = false;
