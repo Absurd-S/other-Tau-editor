@@ -59,6 +59,38 @@ it("本机事件来源升级保留历史，失败可回滚并安全重试", () =
   }
 });
 
+it("首次开库仅升级空的旧复制表，未确认材料阻止改写且原件可重读", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(`CREATE TABLE replica_rows(row_key TEXT PRIMARY KEY NOT NULL,baseline BLOB);
+      CREATE TABLE replica_identity(table_name TEXT, global_key TEXT, birth TEXT, local_key TEXT, PRIMARY KEY(table_name,global_key,birth));
+      CREATE TABLE replica_inbox(encoding_id TEXT PRIMARY KEY,payload BLOB,event_id TEXT,status TEXT,detail TEXT);
+      INSERT INTO replica_inbox VALUES('held',x'00FF80',NULL,'received',NULL);
+      CREATE TABLE preserved(id INTEGER PRIMARY KEY,payload BLOB);
+      INSERT INTO preserved VALUES(9,x'FF80');`);
+    const schema = () => db.prepare("SELECT sql FROM sqlite_schema ORDER BY name").all();
+    const original = schema();
+    expect(() => ensureMainSchema(db)).toThrow("REPLICA_STORAGE_DAMAGED");
+    expect(schema()).toEqual(original);
+    expect(db.prepare("SELECT hex(payload) FROM replica_inbox").pluck().get()).toBe("00FF80");
+    db.exec(`DELETE FROM replica_inbox;
+      CREATE TABLE schema_meta(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      INSERT INTO schema_meta VALUES('replica:profile-path','preserved',1)`);
+    expect(() => ensureMainSchema(db)).toThrow("REPLICA_STORAGE_DAMAGED");
+    expect(
+      db.prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'").pluck().get()
+    ).toBe("preserved");
+    db.exec("DELETE FROM schema_meta WHERE key='replica:profile-path'");
+    ensureMainSchema(db);
+    ensureMainSchema(db);
+    assertCurrentMainSchema(db);
+    expect(db.prepare("SELECT id FROM replica_rows").all()).toEqual([]);
+    expect(db.prepare("SELECT hex(payload) FROM preserved WHERE id=9").pluck().get()).toBe("FF80");
+  } finally {
+    db.close();
+  }
+});
+
 it("业务主键升级保留已紧凑复制元数据的主键、原字节和身份映射", () => {
   const db = new Database(":memory:");
   const schema = `CREATE TABLE facts(id TEXT PRIMARY KEY NOT NULL,value TEXT);

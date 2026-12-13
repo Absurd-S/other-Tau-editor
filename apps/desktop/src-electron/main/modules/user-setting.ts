@@ -6,6 +6,7 @@ import isEqual from "lodash/isEqual";
 import fs from "node:fs/promises";
 import fsExtra from "fs-extra/esm";
 import { join } from "node:path";
+import { systemCipher } from "../services/local-secrets";
 import { assertProviderSettingsShape } from "../services/provider-settings";
 import {
   DEFAULT_EMBEDDING_LOCAL_SETTING,
@@ -14,6 +15,69 @@ import {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- 设置快照是异构 JSON：各消费方按键取各自的 typed 形状（speech/embedding/plugin…），unknown 化会级联到全部读取点
 type UserSetting = Record<string, any>;
+
+function sealSettingValue(value: string): string {
+  const cipher = systemCipher();
+  const encrypted = cipher.encrypt(value);
+  if (cipher.decrypt(encrypted) !== value) throw new Error("系统安全存储写入核验失败");
+  return "v1:" + encrypted.toString("base64");
+}
+
+function accountMap(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+// 插件自行定义账号结构，整个配置映射一起加密，避免遗漏嵌套凭据。
+function serializeSetting(setting: UserSetting): string {
+  const plugin = setting.sync?.plugin;
+  if (!plugin) return JSON.stringify(setting, null, 2);
+  const { configurations, encryptedConfigurations, ...rest } = plugin;
+  if (
+    encryptedConfigurations !== undefined ||
+    (configurations !== undefined && !accountMap(configurations))
+  )
+    throw new Error("SETTING_INVALID: 同步账号结构无效");
+  if (!configurations || !Object.keys(configurations).length)
+    return JSON.stringify(setting, null, 2);
+  const sealed = sealSettingValue(JSON.stringify(configurations));
+  return JSON.stringify(
+    {
+      ...setting,
+      sync: { ...setting.sync, plugin: { ...rest, encryptedConfigurations: sealed } },
+    },
+    null,
+    2
+  );
+}
+
+function restoreSyncAccounts(setting: UserSetting): boolean {
+  const plugin = setting.sync?.plugin;
+  if (!plugin) return false;
+  const encrypted = plugin.encryptedConfigurations;
+  if (encrypted === undefined) {
+    if (plugin.configurations === undefined) return false;
+    if (!accountMap(plugin.configurations)) throw new Error("SETTING_INVALID: 同步账号结构无效");
+    return Object.keys(plugin.configurations).length > 0;
+  }
+  const cipher = systemCipher();
+  try {
+    if (
+      typeof encrypted !== "string" ||
+      !encrypted.startsWith("v1:") ||
+      plugin.configurations !== undefined
+    )
+      throw new Error();
+    const bytes = Buffer.from(encrypted.slice(3), "base64");
+    if (!bytes.length || bytes.toString("base64") !== encrypted.slice(3)) throw new Error();
+    const accounts: unknown = JSON.parse(cipher.decrypt(bytes));
+    if (!accountMap(accounts)) throw new Error();
+    plugin.configurations = accounts;
+    delete plugin.encryptedConfigurations;
+  } catch {
+    throw new Error("系统安全存储无法读取同步账号，原设置已保留");
+  }
+  return false;
+}
 
 /** 已退役、没有消费者的模型槽：播客生成交给播客插件后删除 */
 const RETIRED_USAGE_SLOTS = ["podcastGeneration"];
@@ -269,11 +333,7 @@ class UserSettingModule {
     }
     if (!this.settingLoadPromise) {
       this.settingLoadPromise = this.loadSetting()
-        .then(async setting => {
-          assertProviderSettingsShape(setting);
-          if (upgradeFlashcardModelSetting(setting)) {
-            await this.saveSetting(JSON.stringify(setting, null, 2));
-          }
+        .then(setting => {
           this.userSetting = setting;
           this.settingLoaded = true;
           return setting;
@@ -339,6 +399,15 @@ class UserSettingModule {
       // 语音账号由专用命令写入，旧窗口的整份设置不得覆盖它。
       if (current.speechInput === undefined) delete snapshot.speechInput;
       else snapshot.speechInput = current.speechInput;
+      // 同步账号由专用命令更新，缓存启动的旧窗口只能切换选择。
+      const plugin = current.sync?.plugin;
+      if (plugin?.configurations && Object.keys(plugin.configurations).length) {
+        snapshot.sync ??= current.sync;
+        snapshot.sync = {
+          ...snapshot.sync,
+          plugin: { ...(snapshot.sync.plugin ?? plugin), configurations: plugin.configurations },
+        };
+      }
       return snapshot;
     }, clientId);
   }
@@ -356,7 +425,7 @@ class UserSettingModule {
         upgradeFlashcardModelSetting(next);
         assertProviderSettingsShape(next);
         if (isEqual(previous, next)) return;
-        await this.writeSettingFile(JSON.stringify(next, null, 2));
+        await this.writeSettingFile(serializeSetting(next));
         this.userSetting = next;
         try {
           this.backendServer?.sendNotification("user-setting-changed", { setting: next, clientId });
@@ -373,41 +442,31 @@ class UserSettingModule {
     const appDir = PathUtil.getAppDir();
     const settingPath = join(appDir, "setting.json");
     if (!(await fsExtra.pathExists(settingPath))) {
-      await this.saveSetting(JSON.stringify(NEW_USER_SETTING));
+      await this.saveSetting(serializeSetting(NEW_USER_SETTING));
     }
-    const setting = await fs.readFile(settingPath, "utf-8");
+    const raw = await fs.readFile(settingPath, "utf-8");
+    let parsed: unknown;
+    let salvaged = false;
     try {
-      const parsedSetting = JSON.parse(setting);
-      console.info("[UserSettingModule] 读取用户设置");
-      if (upgradeEmbeddingSetting(parsedSetting)) {
-        await this.saveSetting(JSON.stringify(parsedSetting, null, 2)).catch(error => {
-          console.error("[UserSettingModule] 写入升级后的嵌入设置失败", error);
-        });
-      }
-      return parsedSetting;
-    } catch (e) {
-      console.error("[UserSettingModule] 设置文件解析失败，尝试抢救", e);
-      // 直接返回 {} 会让下一次保存把默认值写回去，等于静默清空用户全部设置：
-      // 先留一份原始损坏文件，再尝试取出开头的完整 JSON 文档（并发写残留的典型形态）
-      const backupPath = join(appDir, `setting.json.corrupt-${Date.now()}.bak`);
-      await fs.writeFile(backupPath, setting, "utf-8").catch(error => {
-        console.error("[UserSettingModule] 备份损坏设置失败", error);
-      });
-      const salvaged = salvageLeadingJsonObject(setting);
-      if (salvaged) {
-        // 抢救出的对象升级后随本路径的 saveSetting 一并落盘
-        upgradeEmbeddingSetting(salvaged);
-        assertProviderSettingsShape(salvaged);
-        console.info("[UserSettingModule] 已从损坏文件抢救设置", {
-          backupPath,
-          keys: Object.keys(salvaged).length,
-        });
-        await this.saveSetting(JSON.stringify(salvaged, null, 2)).catch(() => undefined);
-        return salvaged;
-      }
-      console.error("[UserSettingModule] 无法抢救设置文件，已保留备份", { backupPath });
-      return {};
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = salvageLeadingJsonObject(raw);
+      if (!parsed) throw new Error("设置文件损坏，无法抢救，原文件已保留");
+      salvaged = true;
     }
+    assertProviderSettingsShape(parsed);
+    const legacyAccounts = restoreSyncAccounts(parsed);
+    const embedding = upgradeEmbeddingSetting(parsed);
+    const flashcard = upgradeFlashcardModelSetting(parsed);
+    if (salvaged) {
+      // 残留的旧尾部也可能包含凭据。
+      const backupPath = join(appDir, `setting.json.corrupt-${Date.now()}.bak`);
+      await fs.writeFile(backupPath, sealSettingValue(raw), { encoding: "utf-8", mode: 0o600 });
+    }
+    if (salvaged || legacyAccounts || embedding || flashcard) {
+      await this.saveSetting(serializeSetting(parsed));
+    }
+    return parsed as UserSetting;
   }
 
   /**

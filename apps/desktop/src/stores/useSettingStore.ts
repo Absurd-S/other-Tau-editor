@@ -314,6 +314,20 @@ const isSettingNotificationPayload = (payload: unknown): payload is SettingNotif
 
 const SETTING_CACHE_KEY = "user-setting-cache";
 
+// 提供方的凭据结构由插件定义，启动缓存只需保留当前选择。
+function stripCachedAccounts(setting: Partial<ISetting>) {
+  const sync = setting.sync?.plugin;
+  const speech = setting.speechInput?.plugin;
+  let changed = false;
+  for (const plugin of [sync, speech]) {
+    if (plugin && Object.keys(plugin.configurations ?? {}).length) {
+      plugin.configurations = {};
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 const normalizeTransientSettingState = (setting: ISetting) => {
   // 第三方账号已全部随插件迁出（微信读书、发布、语音、在线视频等），旧 integration 整块丢弃不再保存
   delete (setting as { integration?: unknown }).integration;
@@ -352,9 +366,14 @@ const loadCachedSetting = (): Partial<ISetting> | null => {
     if (!cached) {
       return null;
     }
-    return JSON.parse(cached) as Partial<ISetting>;
-  } catch (error) {
-    console.error("Failed to parse cached setting", error);
+    const setting = JSON.parse(cached) as Partial<ISetting>;
+    if (stripCachedAccounts(setting)) {
+      window.localStorage.removeItem(SETTING_CACHE_KEY);
+      window.localStorage.setItem(SETTING_CACHE_KEY, JSON.stringify(setting));
+    }
+    return setting;
+  } catch {
+    console.error("Failed to read cached setting");
     return null;
   }
 };
@@ -366,7 +385,7 @@ const persistSettingCache = (setting: ISetting) => {
 
   try {
     const persistedSetting = buildPersistedSettingSnapshot(setting);
-    if (persistedSetting.speechInput) persistedSetting.speechInput.plugin.configurations = {};
+    stripCachedAccounts(persistedSetting);
     window.localStorage.setItem(SETTING_CACHE_KEY, JSON.stringify(persistedSetting));
   } catch (error) {
     console.error("Failed to persist cached setting", error);

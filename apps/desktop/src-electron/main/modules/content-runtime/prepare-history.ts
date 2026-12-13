@@ -4,6 +4,7 @@ import type { ContentPreparationResult } from "./prepare";
 import { readDocumentIdentity, validateNodeDocument } from "@tau/collaboration";
 import { contentDemotionKey } from "./local-content-demotion";
 import type { RuntimeSession } from "../collaboration/types";
+import { localContentHistoryId } from "../collaboration/session-identity";
 import type Database from "better-sqlite3";
 import type { ContentDocumentState } from "../tables/content-document-state";
 import { ContentDocumentStateTable } from "../tables/content-document-state";
@@ -59,6 +60,12 @@ export async function prepareInstalledHistory(
   if (!head?.documentId || !head.librarySourceId || !head.revision || source.shared()) return;
   const { documentId, revision } = head;
   const id = runtime.sessionId(db, contentId, head.createdAt);
+  // 会话清理后仍可能有迟到的本机历史，须在归档前与当前检查点对齐。
+  const history = localContentHistoryId({
+    librarySourceId: head.librarySourceId,
+    contentDocumentId: documentId,
+  });
+  if (!history) return;
   const hasLocalInput = () =>
     runtime.sessions.has(id) ||
     runtime.findContent(name.replace(/\.db$/, ""), contentId) ||
@@ -66,11 +73,12 @@ export async function prepareInstalledHistory(
     runtime.store.db
       .prepare(`SELECT 1 FROM sessions WHERE id=@id
       UNION ALL SELECT 1 FROM updates WHERE document_id=@id
+      UNION ALL SELECT 1 FROM document_history_entries WHERE document_id=@history
       UNION ALL SELECT 1 FROM settings WHERE key=@demotion
       UNION ALL SELECT 1 FROM cache_recovery_batches WHERE status='pending'
       UNION ALL SELECT 1 FROM cache_recovery_adoptions WHERE cache_id=@id
       LIMIT 1`)
-      .get({ id, demotion: contentDemotionKey(id) });
+      .get({ id, history, demotion: contentDemotionKey(id) });
   if (hasLocalInput() || source.pendingIntents().length) return;
   const checkpoint = source.checkpoint();
   if (!checkpoint || checkpoint.projectionRevision !== revision) return;

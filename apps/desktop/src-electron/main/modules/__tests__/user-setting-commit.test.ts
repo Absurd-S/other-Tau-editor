@@ -2,10 +2,21 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import type BackendWebSocketServer from "../../utils/BackendWebSocketServer";
 const mocks = vi.hoisted(() => ({
+  available: vi.fn(() => true),
+  decrypt: vi.fn((value: Buffer) => Buffer.from(value).reverse().toString()),
   read: vi.fn(),
   write: vi.fn(),
   rename: vi.fn(),
   broadcast: vi.fn(),
+}));
+vi.mock("electron", () => ({
+  app: {},
+  safeStorage: {
+    isEncryptionAvailable: mocks.available,
+    getSelectedStorageBackend: () => "test",
+    encryptString: (value: string) => Buffer.from(value).reverse(),
+    decryptString: mocks.decrypt,
+  },
 }));
 vi.mock("node:fs/promises", () => ({
   default: {
@@ -263,4 +274,59 @@ it("闪卡配置升级保存失败时不发布半迁移状态，允许重新读�
     llmUsageSettings: { flashcardGeneration: { providerId: "old", modelId: "judge" } },
   });
   expect(mocks.read).toHaveBeenCalledTimes(2);
+});
+
+const oldSync = { plugin: { id: "a", configurations: { a: { nested: ["old-marker"] } } } };
+
+it("同步账号升级加密后可重开，旧窗口改选服务不覆盖专用命令更新的账号", async () => {
+  mocks.read.mockResolvedValue(JSON.stringify({ ...initial, sync: oldSync }));
+  const settings = await setup();
+  expect((await settings.getSettingSnapshot()).sync).toEqual(oldSync);
+  expect(mocks.rename).toHaveBeenCalledOnce();
+  await settings.updateProviderPlugin("sync", "a", { nested: ["new-marker"] });
+  await settings.handleSetUserSetting({
+    ...initial,
+    sync: { plugin: { id: "b", configurations: {} } },
+  });
+  expect(mocks.write.mock.calls.every(([, data]) => !data.includes("-marker"))).toBe(true);
+  mocks.read.mockResolvedValue(mocks.write.mock.calls.at(-1)?.[1]);
+  vi.resetModules();
+  const reloaded = await setup();
+  expect((await reloaded.getSettingSnapshot()).sync.plugin).toEqual({
+    id: "b",
+    configurations: { a: { nested: ["new-marker"] } },
+  });
+  mocks.available.mockReturnValueOnce(false);
+  vi.resetModules();
+  const writes = mocks.write.mock.calls.length;
+  await expect(setup()).rejects.toThrow("安全存储");
+  expect(mocks.write).toHaveBeenCalledTimes(writes);
+});
+
+it("系统密钥不可用或回读不一致时保留旧文件，恢复后可重试", async () => {
+  mocks.read.mockResolvedValue(JSON.stringify({ ...initial, sync: oldSync }));
+  mocks.available.mockReturnValueOnce(false);
+  await expect(setup()).rejects.toThrow("安全存储");
+  mocks.decrypt.mockReturnValueOnce("wrong");
+  await expect(setup()).rejects.toThrow("核验");
+  expect(mocks.write).not.toHaveBeenCalled();
+  expect(mocks.rename).not.toHaveBeenCalled();
+  const settings = await setup();
+  mocks.available.mockReturnValueOnce(false);
+  await expect(settings.updateProviderPlugin("sync", "a", {})).rejects.toThrow("安全存储");
+  expect((await settings.getSettingSnapshot()).sync).toEqual(oldSync);
+  expect(mocks.rename).toHaveBeenCalledOnce();
+  expect(mocks.broadcast).not.toHaveBeenCalled();
+});
+
+it("密文损坏时不走 JSON 抢救或重写默认配置", async () => {
+  mocks.read.mockResolvedValue(
+    JSON.stringify({
+      ...initial,
+      sync: { plugin: { id: "a", encryptedConfigurations: "v1:!" } },
+    })
+  );
+  await expect(setup()).rejects.toThrow("安全存储");
+  expect(mocks.write).not.toHaveBeenCalled();
+  expect(mocks.rename).not.toHaveBeenCalled();
 });

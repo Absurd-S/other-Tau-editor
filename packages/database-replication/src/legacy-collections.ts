@@ -97,7 +97,9 @@ export function prepareLegacyCollections(
           const removed = items.length - kept.length;
           let preserved = 0;
           const component = canonicalJson([table.name, key.map(sqlValue)]);
-          if (removed || !items.length) {
+          // 业务可写入合法空集合，只有清理失联项或修复越界游标时才需保全原行。
+          const removeRow = !kept.length && (removed > 0 || cursor > 0);
+          if (removed || removeRow) {
             const writes = preserveLegacyMutation(
               driver,
               {
@@ -109,7 +111,7 @@ export function prepareLegacyCollections(
               },
               () => {
                 input.check();
-                if (!kept.length) db.prepare(`DELETE FROM ${quoted} WHERE ${where}`).run(...key);
+                if (removeRow) db.prepare(`DELETE FROM ${quoted} WHERE ${where}`).run(...key);
                 else
                   db.prepare(
                     `UPDATE ${quoted} SET ${quoteIdentifier(collection.column)}=?${collection.cursor ? `,${quoteIdentifier(collection.cursor)}=?` : ""} WHERE ${where}`
@@ -125,7 +127,7 @@ export function prepareLegacyCollections(
             preserved = writes.reduce((sum, row) => sum + row.preserved, 0);
           }
           input.check();
-          return { preserved, removedEntries: removed, removedRows: kept.length ? 0 : 1 };
+          return { preserved, removedEntries: removed, removedRows: removeRow ? 1 : 0 };
         })
         .immediate();
       if (result) {

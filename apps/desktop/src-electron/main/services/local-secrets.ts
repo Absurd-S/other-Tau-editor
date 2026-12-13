@@ -83,17 +83,16 @@ export class LocalSecrets {
 }
 
 export const localSecretsPath = () => path.join(app.getPath("userData"), "plugin-secrets.sqlite");
-export const localSecrets = new LocalSecrets(
-  () => new Database(localSecretsPath()),
-  () => {
-    if (
-      !safeStorage.isEncryptionAvailable() ||
-      (process.platform === "linux" && safeStorage.getSelectedStorageBackend() === "basic_text")
-    )
-      throw new Error("系统安全存储不可用");
-    return {
-      encrypt: value => safeStorage.encryptString(value),
-      decrypt: value => safeStorage.decryptString(value),
-    };
-  }
-);
+export function systemCipher(): Cipher {
+  if (
+    !safeStorage.isEncryptionAvailable() ||
+    (process.platform === "linux" && safeStorage.getSelectedStorageBackend() === "basic_text")
+  )
+    throw new Error("系统安全存储不可用");
+  return {
+    encrypt: value => safeStorage.encryptString(value),
+    decrypt: value => safeStorage.decryptString(value),
+  };
+}
+
+export const localSecrets = new LocalSecrets(() => new Database(localSecretsPath()), systemCipher);

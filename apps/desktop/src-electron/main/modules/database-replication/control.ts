@@ -3,6 +3,7 @@ import { runActivationWorker } from "./activation-worker";
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import Database from "better-sqlite3";
 import { acquireDatabaseSyncLock, assertDatabaseSyncLockOwned } from "@tau/db-schema/sync";
 import {
@@ -207,9 +208,12 @@ export async function setDesktopReplicaControl(
         saved = requested;
       }
       saved = await input.registrations.update(saved, { enabled: true });
+      // 登记、恢复核验、连接接管会分别编译规则，避免连续占用同一轮主线程。
+      if (input.signal) await setImmediate();
       check();
       if (!input.host.attached(input.name, input.database)) {
         await restoreDesktopReplicaRegistration(input);
+        if (input.signal) await setImmediate();
         check();
         const connection = await input.host.open(
           input.name,

@@ -8,22 +8,33 @@ export function readReplicationCatalog(db: Database.Database): TableDefinition[]
       "SELECT name,sql FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
     )
     .all() as { name: string; sql: string }[];
+  // 一次读取索引与触发器，避免按表反复扫描整个 sqlite_schema。
+  const objects = db
+    .prepare<[], { type: "index" | "trigger"; owner: string; name: string; sql: string }>(
+      "SELECT type,tbl_name AS owner,name,sql FROM sqlite_schema WHERE type IN ('index','trigger') AND sql IS NOT NULL ORDER BY tbl_name,name"
+    )
+    .all();
+  const byTable = new Map<string, Pick<ReplicationCatalogTable, "indexes" | "triggers">>();
+  for (const { type, owner, name, sql } of objects) {
+    let group = byTable.get(owner);
+    if (!group) {
+      group = { indexes: [], triggers: [] };
+      byTable.set(owner, group);
+    }
+    (type === "index" ? group.indexes : group.triggers).push({ name, sql });
+  }
+  const columns = db.prepare(
+    'SELECT name,type,"notnull",pk,dflt_value FROM pragma_table_info(?) ORDER BY cid'
+  );
+  const indexOrigins = db.prepare("SELECT origin FROM pragma_index_list(?)");
+  const foreign = db.prepare('SELECT id,seq,"table","from","to" FROM pragma_foreign_key_list(?)');
   return resolveReplicationCatalog(
     tables.map(table => ({
       ...table,
-      columns: db.prepare(`PRAGMA table_info(${quoteIdentifier(table.name)})`).all(),
-      indexOrigins: db.prepare(`PRAGMA index_list(${quoteIdentifier(table.name)})`).all(),
-      foreign: db.prepare(`PRAGMA foreign_key_list(${quoteIdentifier(table.name)})`).all(),
-      indexes: db
-        .prepare(
-          "SELECT name,sql FROM sqlite_schema WHERE type='index' AND tbl_name=? AND sql IS NOT NULL ORDER BY name"
-        )
-        .all(table.name),
-      triggers: db
-        .prepare(
-          "SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND tbl_name=? ORDER BY name"
-        )
-        .all(table.name),
+      columns: columns.all(table.name),
+      indexOrigins: indexOrigins.all(table.name),
+      foreign: foreign.all(table.name),
+      ...(byTable.get(table.name) ?? { indexes: [], triggers: [] }),
     })) as ReplicationCatalogTable[]
   );
 }

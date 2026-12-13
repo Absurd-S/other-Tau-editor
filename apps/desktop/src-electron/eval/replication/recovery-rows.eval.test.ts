@@ -605,6 +605,8 @@ it("旧弱引用按当前目标建立稳定出生，失联集合留底后移除�
     JSON.stringify([lost]),
     JSON.stringify([live])
   );
+  // 空资料库首页也会保存当天牌堆，误删后每台新设备都会重新创建。
+  db.exec("INSERT INTO old_lists VALUES('zero','[ ]',0)");
   const reference = {
     columns: ["target_id"],
     targetTable: "items",
@@ -689,7 +691,12 @@ it("旧弱引用按当前目标建立稳定出生，失联集合留底后移除�
   expect(db.prepare("SELECT day FROM old_lists ORDER BY day").pluck().all()).toEqual([
     "mixed",
     "valid",
+    "zero",
   ]);
+  expect(db.prepare("SELECT items,cursor FROM old_lists WHERE day='zero'").get()).toEqual({
+    items: "[ ]",
+    cursor: 0n,
+  });
   const archive = new RecoveryRowStore(db, "old-source", new Set());
   const packets = (db.prepare("SELECT id FROM recovery_records").pluck().all() as string[]).map(
     id => archive.read(id)

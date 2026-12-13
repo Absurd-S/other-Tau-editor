@@ -198,6 +198,11 @@ export async function requestDesktopReplicaRegistration(input: {
     if (schemaVersion.get() !== cookie)
       throw new Error("REPLICA_PROFILE_CHANGED: 登记期间资料库结构已变化，原材料保留");
   };
+  // 结构准备和规则编译都是同步工作，事务结束后先让窗口处理进度与取消。
+  if (input.activation) {
+    await setImmediate();
+    check();
+  }
   const observation = observeMainReplicaRegistration(database, input.generation);
   const sourceId = observation.sourceId;
   const policies = (input.policies ?? requireMainReplicationPolicies)(observation.catalog);
@@ -401,6 +406,10 @@ export async function requestDesktopReplicaRegistration(input: {
     });
   if (input.enrollment.initialization === "create" && !observation.hasReplicaMaterial)
     settleOperationDailyCounts(input.database, { prune: true });
+  if (input.activation) {
+    await setImmediate();
+    check();
+  }
   input.onProgress?.({ stage: "registering" });
   const registration = await requestMainReplicaRegistrationObservation(
     observeMainReplicaRegistration(database, input.generation),

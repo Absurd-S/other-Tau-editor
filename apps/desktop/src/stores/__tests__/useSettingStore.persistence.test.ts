@@ -1,10 +1,47 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import useSettingStore, {
   buildPersistedSettingSnapshot,
   mergeSettingWithDefaults,
 } from "../useSettingStore";
 
 describe("useSettingStore persistence snapshot", () => {
+  it("重启时清掉旧同步账号缓存，之后只缓存选择且不破坏运行时配置", async () => {
+    const cached = structuredClone(useSettingStore.getState().setting);
+    const key = "user-setting-cache";
+    const before = window.localStorage.getItem(key);
+    const marker = crypto.randomUUID();
+    cached.sync.plugin = {
+      id: "example.storage",
+      configurations: {
+        "example.storage": { credentials: { value: marker } },
+        "example.other": { privateKey: marker },
+      },
+    };
+    try {
+      window.localStorage.setItem(key, JSON.stringify(cached));
+      vi.resetModules();
+      const { default: reopened } = await import("../useSettingStore");
+      expect(reopened.getState().setting.sync.plugin).toEqual({
+        id: "example.storage",
+        configurations: {},
+      });
+      expect(window.localStorage.getItem(key) ?? "").not.toContain(marker);
+      reopened.setState({ setting: cached, inited: true });
+      const persisted = JSON.parse(window.localStorage.getItem(key) ?? "{}");
+      expect(persisted.sync.plugin).toEqual({ id: "example.storage", configurations: {} });
+      expect(JSON.stringify(persisted)).not.toContain(marker);
+      expect(
+        buildPersistedSettingSnapshot(reopened.getState().setting).sync.plugin?.configurations
+      ).toEqual({
+        "example.storage": { credentials: { value: marker } },
+        "example.other": { privateKey: marker },
+      });
+    } finally {
+      if (before === null) window.localStorage.removeItem(key);
+      else window.localStorage.setItem(key, before);
+    }
+  });
+
   it.each([
     { backdrop: undefined, enabled: true, motion: true },
     { backdrop: { motion: false }, enabled: true, motion: false },

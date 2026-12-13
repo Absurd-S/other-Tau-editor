@@ -1,7 +1,4 @@
 import { BrowserWindow, type WebContents } from "electron";
-import fs from "node:fs/promises";
-import fsExtra from "fs-extra/esm";
-import { join } from "node:path";
 import { settingCommands } from "@tau/contracts";
 import { backgroundPreferenceCommands } from "@/commands/contracts/background-preferences";
 import { hardwareAccelerationCommands } from "@/commands/contracts/hardware-acceleration";
@@ -13,8 +10,7 @@ import {
   hardwareAccelerationSnapshot,
   updateHardwareAcceleration,
 } from "../services/hardware-acceleration";
-import PathUtil from "../utils/PathUtil";
-import { NEW_USER_SETTING } from "../../../shared/new-user-setting";
+import userSetting from "./user-setting";
 import { registerModelStorageCommands } from "../services/model-storage-host";
 import { registerLibraryStorageCommands } from "../services/library-storage/host";
 import { quickTodoShortcutCommands } from "@/commands/contracts/quick-todo-shortcut";
@@ -66,21 +62,19 @@ class SettingModule implements Module {
   }
 
   async readSetting() {
-    const appDir = PathUtil.getAppDir();
-    const settingPath = join(appDir, "setting.json");
-    if (!(await fsExtra.pathExists(settingPath))) {
-      await this.writeSetting(JSON.stringify(NEW_USER_SETTING));
-    }
-    return await fs.readFile(settingPath, "utf-8");
+    return JSON.stringify(await userSetting.getSettingSnapshot());
   }
 
-  writeSetting(setting: string) {
-    const appDir = PathUtil.getAppDir();
-    const settingPath = join(appDir, "setting.json");
-    const tempPath = join(appDir, "setting.json.tmp");
-    return fs
-      .writeFile(tempPath, setting, "utf-8")
-      .then(() => fsExtra.move(tempPath, settingPath, { overwrite: true }));
+  async writeSetting(setting: string) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(setting);
+    } catch {
+      throw new Error("SETTING_INVALID: 设置文件格式无效");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+      throw new Error("SETTING_INVALID: 设置必须是对象");
+    await userSetting.handleSetUserSetting(parsed as Record<string, unknown>);
   }
 }
 

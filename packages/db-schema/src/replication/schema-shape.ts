@@ -5,7 +5,11 @@ interface Token {
   text: string;
   kind: "word" | "quoted" | "literal" | "symbol";
 }
-const lower = (value: string) => value.replace(/[A-Z]/g, character => character.toLowerCase());
+// SQLite 只折叠 ASCII 大写字母，非 ASCII 标识符保留原字节。
+const lower = (value: string) =>
+  /[\u0080-\uffff]/.test(value)
+    ? value.replace(/[A-Z]/g, character => character.toLowerCase())
+    : value.toLowerCase();
 
 function tokens(sql: string): Token[] {
   const result: Token[] = [];
@@ -131,6 +135,8 @@ export function canonicalReplicationTable<T extends TableDefinition>(
     ...table.indexes.map(index => index.name),
     ...table.triggers.map(trigger => trigger.name),
   ];
+  const identifiers = new Set(known.map(lower));
+  const normalize = (sql: string) => normalized(tokens(sql), identifiers);
   return {
     ...table,
     sql: canonicalTableSql(table.sql, table.columns, known),
@@ -139,15 +145,15 @@ export function canonicalReplicationTable<T extends TableDefinition>(
       .map(column => ({
         ...column,
         type: canonicalSql(column.type),
-        defaultValue: canonicalSql(column.defaultValue ?? "NULL", known),
+        defaultValue: normalize(column.defaultValue ?? "NULL"),
       })),
     foreignKeys: [...table.foreignKeys].sort((a, b) =>
       compareText(canonicalJson(a), canonicalJson(b))
     ),
-    indexes: table.indexes.map(index => ({ ...index, sql: canonicalSql(index.sql, known) })),
+    indexes: table.indexes.map(index => ({ ...index, sql: normalize(index.sql) })),
     triggers: table.triggers.map(trigger => ({
       ...trigger,
-      sql: canonicalSql(trigger.sql, known),
+      sql: normalize(trigger.sql),
     })),
   };
 }

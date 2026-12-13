@@ -7,6 +7,7 @@ import {
   replicaReferenceStorageCompleted,
 } from "./reference-storage";
 import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
+import { replicaMaterialExists } from "./replica-material";
 import { ReplicaRowRecords } from "./row-records";
 import {
   readReplicaRowWitness,
@@ -40,18 +41,16 @@ export function initializeReplicaMetadata(db: Database.Database): void {
     const cookie = db.pragma("schema_version", { simple: true });
     const rows = db.prepare("SELECT name FROM pragma_table_info('replica_rows')").pluck().all();
     if (rows.length && !rows.includes("id")) {
-      for (const table of [
-        "replica_state",
-        "replica_rows",
-        "replica_identity",
-        "replica_capture_batches",
-        "replica_capture_parts",
-      ])
-        if (
-          db.prepare("SELECT 1 FROM sqlite_schema WHERE name=?").get(table) &&
-          db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()
+      const legacyKey = db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('replica_rows') WHERE name='row_key' AND upper(type)='TEXT' AND pk=1"
         )
-          throw new Error("REPLICA_STORAGE_DAMAGED: 不支持开发期同步材料，原资料保留");
+        .get();
+      const savedProfile =
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_meta'").get() &&
+        db.prepare("SELECT 1 FROM schema_meta WHERE key GLOB 'replica:*' LIMIT 1").get();
+      if (!legacyKey || savedProfile || replicaMaterialExists(db))
+        throw new Error("REPLICA_STORAGE_DAMAGED: 不支持开发期同步材料，原资料与队列保留");
       db.exec("DROP TABLE replica_identity;DROP TABLE replica_rows");
     }
     db.exec(metadataSql);

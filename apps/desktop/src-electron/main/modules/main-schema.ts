@@ -264,6 +264,8 @@ function prepareMainSchema(
     db.transaction(() => {
       if (replicaGeneration !== undefined) assertEmptyReplicaSchema(db);
       const foreignKeys = new Set(foreignKeyErrors().map(foreignKeyFingerprint));
+      // 旧复制表以文本为主键，仅空表可在通用整数编号升级前转换。
+      prepareReplicaMetadata(db);
       migrateRowIds(db, independentRowIdTables);
       for (const table of ["project", "database_item", "vibe_learning_project"]) {
         const columns = db.pragma(`table_info(${table})`) as { name: string }[];
@@ -272,7 +274,6 @@ function prepareMainSchema(
       }
       upgradeContentHistory(db);
       upgradeWhiteboardPageKeys(db);
-      prepareReplicaMetadata(db);
       upgradeReplicationKeys(db, MAIN_SCHEMA_SQL);
       upgradeEntityIdentities(db, MAIN_SCHEMA_SQL);
       upgradeCreateReceipts(db, MAIN_SCHEMA_SQL);
