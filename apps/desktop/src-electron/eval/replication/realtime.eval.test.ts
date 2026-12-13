@@ -121,6 +121,45 @@ it("推送在低频周期前即时拉取，重复唤醒和重连补偿保留全�
   expect(f.counts().connections).toBe(1);
 });
 
+it("实时连接空闲时延后兜底，空检查不展示传输或刷新数据同步时间，推送仍即时可见", async () => {
+  const f = await setup();
+  f.state("connected");
+  await vi.waitFor(() => expect(f.sync.status.lastCheckedAt).toBeDefined());
+  const before = f.sync.status;
+  const visible: string[] = [];
+  f.sync.onStatus(status => {
+    if (status.progress || (status.phase === "syncing" && !status.quietCheck))
+      visible.push(status.progress?.stage ?? status.phase);
+  });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.sync.status.lastCheckedAt).toBe(before.lastCheckedAt);
+  await vi.advanceTimersByTimeAsync(14 * 60_000);
+  expect(f.sync.status.lastCheckedAt).toBeGreaterThan(before.lastCheckedAt!);
+  expect(f.sync.status.lastSyncedAt).toBe(before.lastSyncedAt);
+  expect(visible).toEqual([]);
+  expect(f.sync.diagnostics.snapshot().recent).toContainEqual(
+    expect.objectContaining({
+      trigger: "poll",
+      payloadKind: "check",
+      uploadBytes: 0,
+      downloadBytes: 0,
+    })
+  );
+  f.source.write(db => db.exec("INSERT INTO folders(title)VALUES('push')"));
+  f.remote();
+  f.changed();
+  await vi.waitFor(() => expect(f.visible()).toEqual(["push"]));
+  expect(visible).toContain("downloading-changes");
+  expect(f.sync.status.lastSyncedAt).toBeGreaterThan(before.lastCheckedAt!);
+  expect(f.sync.diagnostics.snapshot().recent).toContainEqual(
+    expect.objectContaining({
+      trigger: "push",
+      payloadKind: "events",
+      downloadBytes: f.source.frames()[0]!.byteLength,
+    })
+  );
+});
+
 it("连续写入合并且后续提交不会推迟首笔发布，关闭总闸不建立监听且手动同步仍可完整发布", async () => {
   const f = await setup();
   f.state("connected");

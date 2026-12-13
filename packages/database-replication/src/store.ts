@@ -2100,10 +2100,22 @@ export class ReplicaStore {
       throw new Error("REPLICA_ROLLUP_INVALID: 本机接纳原基线不符，原材料保留");
     return { id: saved.manifest_hash, manifest, bytes: saved.manifest };
   }
-  rollupReceipt(): ReplicaRollupWitness | undefined {
+  rollupReceipt(options?: { requireFrameIndex: boolean }): ReplicaRollupWitness | undefined {
     const saved = this.storedRollupReceipt();
-    if (saved && saved.manifest.protocolEpoch === this.protocolEpoch)
-      return { id: saved.id, manifest: decodeUtf8(saved.bytes) };
+    if (!saved || saved.manifest.protocolEpoch !== this.protocolEpoch) return;
+    // 加入时导入的回执证明原包已应用，但本机可能尚未建立防止重复上传的索引。
+    if (options?.requireFrameIndex) {
+      const expected = saved.manifest.parts.reduce(
+        (sum, part) => (part.kind === "frames" ? sum + part.items : sum),
+        0
+      );
+      const indexed = this.driver.db
+        .prepare("SELECT COUNT(*) FROM replica_rollup_frames WHERE manifest_hash=?")
+        .pluck()
+        .get(Buffer.from(saved.id, "hex"));
+      if (Number(indexed) !== expected) return;
+    }
+    return { id: saved.id, manifest: decodeUtf8(saved.bytes) };
   }
   indexRollupPart(input: {
     witness: ReplicaRollupWitness;

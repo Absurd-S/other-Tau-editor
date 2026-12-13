@@ -744,7 +744,7 @@ export async function createMobileReplicaWorker(
       schemaMaterial: () => request("schemaMaterial", undefined),
       acceptSchema: input => request("acceptSchema", input),
       peerPosition: () => request("peerPosition", undefined),
-      rollupReceipt: () => request("rollupReceipt", undefined),
+      rollupReceipt: options => request("rollupReceipt", options),
       adoptRollup: input => request("adoptRollup", input),
       indexRollupPart: input => request("indexRollupPart", input),
       archivedEncodings: input => request("archivedEncodings", input),

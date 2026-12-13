@@ -8,15 +8,19 @@ export function createPluginBackend(context: PluginContext): PluginBackendClient
   interface Connection {
     promise: Promise<string>;
     invalidated: boolean;
+    access?: Promise<boolean>;
     subscriptions: Map<string, { enabled: boolean; pending: Promise<void> }>;
   }
   let connection: Connection | undefined;
   const listeners = new Map<string, Set<(value: JsonValue) => void>>();
-  const invalidate = (current: Connection) => {
+  const invalidate = (current: Connection, closedByHost = false) => {
     if (current.invalidated) return;
     current.invalidated = true;
     if (connection === current) connection = undefined;
-    void current.promise.then(token => backendRequest("disconnect", token)).catch(() => undefined);
+    if (!closedByHost)
+      void current.promise
+        .then(token => backendRequest("disconnect", token))
+        .catch(() => undefined);
   };
   const assertCurrent = (current: Connection) => {
     context.signal.throwIfAborted();
@@ -54,10 +58,23 @@ export function createPluginBackend(context: PluginContext): PluginBackendClient
       return result;
     } catch (error) {
       if (error instanceof Error && error.message.includes(BACKEND_SESSION_INVALID))
-        invalidate(current);
+        invalidate(current, true);
       throw error;
     }
   };
+  // 权限绑定连接对应的包摘要。授权变化时 available 会新建连接，旧调用永不重放。
+  const hasAccess = (current: Connection) =>
+    (current.access ??= send<BackendStatus>(current, "state").then(
+      status => {
+        if (status?.state !== "blocked") return true;
+        console.info("[plugin-backend] 等待本机授权", { pluginId: context.pluginId });
+        return false;
+      },
+      error => {
+        current.access = undefined;
+        throw error;
+      }
+    ));
   const synchronizeSubscription = (current: Connection, event: string): Promise<void> => {
     let state = current.subscriptions.get(event);
     if (!state) {
@@ -73,6 +90,8 @@ export function createPluginBackend(context: PluginContext): PluginBackendClient
         assertCurrent(current);
         const enabled = !!listeners.get(event)?.size;
         if (subscription.enabled !== enabled) {
+          if (enabled && !(await hasAccess(current))) return;
+          if (enabled && !listeners.get(event)?.size) return;
           await send<void>(current, "subscribe", event, enabled);
           subscription.enabled = enabled;
         }
@@ -89,13 +108,17 @@ export function createPluginBackend(context: PluginContext): PluginBackendClient
   const restoreSubscriptions = (current: Connection) =>
     Promise.all([...listeners.keys()].map(event => synchronizeSubscription(current, event)));
   const reportSubscriptionFailure = (error: unknown) =>
-    console.error("插件后台订阅失败", error instanceof Error ? error.message : "未知错误");
+    console.error(
+      "插件后台订阅失败",
+      context.pluginId,
+      error instanceof Error ? error.message : "未知错误"
+    );
   const invalidated = (_event: unknown, message: { token: string }) => {
     const current = connection;
     if (!current) return;
     void current.promise
       .then(token => {
-        if (token === message.token) invalidate(current);
+        if (token === message.token) invalidate(current, true);
       })
       .catch(() => undefined);
   };
@@ -151,6 +174,7 @@ export function createPluginBackend(context: PluginContext): PluginBackendClient
       signal.throwIfAborted();
       const current = connect();
       const token = await current.promise;
+      if (!(await hasAccess(current))) throw new Error("后台尚未获得本机执行授权");
       await restoreSubscriptions(current);
       signal.throwIfAborted();
       const requestId = crypto.randomUUID();
@@ -188,7 +212,10 @@ export function createPluginBackend(context: PluginContext): PluginBackendClient
       };
     },
     async getState() {
-      return send<BackendStatus>(connect(), "state");
+      const current = connect();
+      const status = await send<BackendStatus>(current, "state");
+      current.access = Promise.resolve(status.state !== "blocked");
+      return status;
     },
   };
 }

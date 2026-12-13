@@ -368,7 +368,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
     case "peerPosition":
       return value.peerPosition();
     case "rollupReceipt":
-      return value.rollupReceipt();
+      return value.rollupReceipt(request.input);
     case "adoptRollup":
       return value.adoptRollup(request.input);
     case "indexRollupPart":

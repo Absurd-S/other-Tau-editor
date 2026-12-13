@@ -201,7 +201,8 @@ export class MobileReplicaResources {
     requested = false,
     refresh = () => this.refreshObjects(),
     upload?: ReplicaResourceUpload,
-    check = this.check
+    check = this.check,
+    onTransfer?: ReplicaResourceSyncContext["onTransfer"]
   ): Promise<boolean> {
     if (!requested && (await this.readSyncState(id)).evicted) return true;
     await refresh();
@@ -262,6 +263,7 @@ export class MobileReplicaResources {
           if (!published.available && !requested) return false;
           uploaded = published.uploaded;
           if (published.uploaded) {
+            onTransfer?.("upload", bytes.length);
             this.diagnostics.emit("resource", "upload", {
               bytes: bytes.length,
               eventHash: part.sha256,
@@ -291,6 +293,7 @@ export class MobileReplicaResources {
         check();
         const installed = await this.request<unknown>("installChunk", id, index, bytes);
         if (installed !== true) throw new Error("RESOURCE_INVALID: 原生分片未确认安装");
+        onTransfer?.("download", bytes.length);
         this.diagnostics.emit("resource", "download", {
           bytes: bytes.length,
           eventHash: part.sha256,
@@ -532,7 +535,11 @@ export class MobileReplicaResources {
         const manifest = readResourceMaterial(JSON.parse(row.manifest), bytesHash);
         if (manifest.rootHash !== id || isUnavailableResource(manifest))
           throw new Error("RESOURCE_INVALID");
-        if (await upload(id, part => this.transfer(id, manifest, false, refresh, part)))
+        if (
+          await upload(id, part =>
+            this.transfer(id, manifest, false, refresh, part, this.check, context?.onTransfer)
+          )
+        )
           this.completed.add(id);
         this.failures.delete(id);
       } catch (error) {
@@ -583,7 +590,7 @@ export class MobileReplicaResources {
           if (usedBytes + manifest.size * 2 > Math.floor(this.quotaBytes * 0.85)) break;
           examined++;
           const downloaded = await this.downloads.download(id, () =>
-            this.transfer(id, manifest, false, refresh, undefined, check)
+            this.transfer(id, manifest, false, refresh, undefined, check, context?.onTransfer)
           );
           usedBytes = readReplicaResourceInventory(await this.request("cacheInventory")).usedBytes;
           if (!downloaded) break;

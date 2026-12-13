@@ -363,7 +363,14 @@ export class ReplicaRollupMaintenance {
           } else {
             rollup = await buildVerifiedReplicaRollup(
               snapshot.store,
-              this.provider,
+              {
+                list: this.provider.list.bind(this.provider),
+                get: this.provider.get.bind(this.provider),
+                putImmutable: async (name, bytes) => {
+                  await this.provider.putImmutable(name, bytes);
+                  context.onRollupUpload?.(bytes.byteLength);
+                },
+              },
               this.schemaRevision,
               this.policies,
               this.options,

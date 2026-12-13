@@ -558,8 +558,8 @@ export class PlannedReplicaEndpoint {
   prepareReferenceTarget(target: string) {
     return this.mutate(store => store.prepareReferenceTarget(target));
   }
-  rollupReceipt() {
-    return this.mutate(store => store.rollupReceipt());
+  rollupReceipt(options?: { requireFrameIndex: boolean }) {
+    return this.mutate(store => store.rollupReceipt(options));
   }
   indexRollupPart(input: {
     witness: ReplicaRollupWitness;

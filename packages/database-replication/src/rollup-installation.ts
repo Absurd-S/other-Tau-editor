@@ -25,7 +25,9 @@ export interface ReplicaRollupWitness {
   readonly manifest: string;
 }
 export interface ReplicaRollupEndpoint {
-  rollupReceipt(): ReplicaRollupWitness | undefined | Promise<ReplicaRollupWitness | undefined>;
+  rollupReceipt(options?: {
+    requireFrameIndex: boolean;
+  }): ReplicaRollupWitness | undefined | Promise<ReplicaRollupWitness | undefined>;
   adoptRollup(input: {
     witness: ReplicaRollupWitness;
     schemaRevision: number;

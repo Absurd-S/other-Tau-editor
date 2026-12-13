@@ -137,8 +137,8 @@ export function AutomaticSyncSection(props: {
   const runtime = props.status?.runtime;
   const failure = props.error ?? runtime?.error;
   const confirmed =
-    runtime?.phase === "idle" &&
-    Boolean(runtime.lastSyncedAt) &&
+    (runtime?.phase === "idle" || runtime?.quietCheck) &&
+    Boolean(runtime.lastCheckedAt ?? runtime.lastSyncedAt) &&
     !runtime.pendingLocal &&
     !Object.values(runtime.backlog ?? {}).some(Boolean) &&
     !runtime.resources?.pending &&
@@ -158,10 +158,16 @@ export function AutomaticSyncSection(props: {
   );
   const isManualOff = Boolean(registration?.enabled && schedule && !schedule.autoSyncEnabled);
   const isManualPending = Boolean(isManualOff && props.status?.runtime.pendingLocal);
-  const lastSyncedText = formatLastSynced(props.status?.runtime.lastSyncedAt, locale);
-  const lastSyncedLine = lastSyncedText
-    ? syncTranslator.t("automatic.lastSynced", { time: lastSyncedText })
-    : "";
+  const lastCheckedText = formatLastSynced(runtime?.lastCheckedAt, locale);
+  const lastSyncedText = formatLastSynced(runtime?.lastSyncedAt, locale);
+  const lastSyncedLine = [
+    lastCheckedText
+      ? syncTranslator.t("automatic.lastChecked", { time: lastCheckedText })
+      : undefined,
+    lastSyncedText ? syncTranslator.t("automatic.lastSynced", { time: lastSyncedText }) : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   const openPairingSheet = async () => {
     setPairingOpen(true);
@@ -388,7 +394,7 @@ export function AutomaticSyncSection(props: {
       ? "error"
       : registration.phase === "requested"
         ? "preparing"
-        : runtime?.phase === "syncing"
+        : runtime?.phase === "syncing" && !runtime.quietCheck
           ? "syncing"
           : confirmed
             ? "current"

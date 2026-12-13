@@ -135,6 +135,7 @@ describe("渲染端后台连接", () => {
     await vi.waitFor(() =>
       expect(mocks.request).toHaveBeenCalledWith("subscribe", "session-2", "changed", true)
     );
+    expect(mocks.request).not.toHaveBeenCalledWith("disconnect", "session-1");
     emit("plugin-backend:event", {
       token: "session-1",
       event: "changed",
@@ -148,6 +149,26 @@ describe("渲染端后台连接", () => {
     await vi.waitFor(() => expect(listener).toHaveBeenCalledExactlyOnceWith("新事件"));
     await subscription.dispose();
     expect(mocks.request).toHaveBeenCalledWith("subscribe", "session-2", "changed", false);
+  });
+  it("授权被阻止时重复核对任务不启动后台，授权后恢复订阅且不重放请求", async () => {
+    let granted = false;
+    const calls: string[] = [];
+    mocks.request.mockImplementation(async method => {
+      if (method === "connect") return granted ? "new" : "old";
+      if (method === "state") return { state: granted ? "stopped" : "blocked" };
+      if (method === "call" || method === "subscribe") calls.push(method);
+    });
+    const { client } = fixture();
+    const listener = vi.fn();
+    client.subscribe("job", listener);
+    await expect(client.call("status", null)).rejects.toThrow();
+    await expect(client.call("status", null)).rejects.toThrow();
+    expect(calls).toEqual([]);
+    granted = true;
+    emit("plugin-backend:available", { pluginId: "test.backend" });
+    await vi.waitFor(() => expect(calls).toEqual(["subscribe"]));
+    emit("plugin-backend:event", { token: "new", event: "job", value: "done" });
+    await vi.waitFor(() => expect(listener).toHaveBeenCalledExactlyOnceWith("done"));
   });
   it("授权变化早于旧 connect 返回时释放迟到连接，不覆盖新连接", async () => {
     let finish!: (token: string) => void,

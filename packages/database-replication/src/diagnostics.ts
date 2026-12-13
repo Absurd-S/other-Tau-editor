@@ -99,7 +99,24 @@ const steps = [
   "history-resources",
 ] as const;
 
+const triggers = [
+  "manual",
+  "foreground",
+  "poll",
+  "push",
+  "connected",
+  "local",
+  "retry",
+  "configuration",
+  "follow-up",
+  "flush",
+] as const;
+const payloadKinds = ["events", "attachments", "fields", "checkpoint", "rollup", "check"] as const;
 export interface ReplicaDiagnosticDetail {
+  readonly trigger?: (typeof triggers)[number];
+  readonly payloadKind?: (typeof payloadKinds)[number];
+  readonly uploadBytes?: number;
+  readonly downloadBytes?: number;
   readonly table?: string;
   readonly tables?: readonly string[];
   readonly rowHash?: string;
@@ -498,6 +515,8 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
   if (!input || typeof input !== "object") return {};
   const result: Record<string, number | string | readonly string[]> = {};
   for (const key of [
+    "uploadBytes",
+    "downloadBytes",
     "atomic",
     "yjs",
     "chat",
@@ -533,6 +552,9 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     input.sqliteCode <= 0x7fffffff
   )
     result.sqliteCode = input.sqliteCode;
+  if (input.trigger && triggers.includes(input.trigger)) result.trigger = input.trigger;
+  if (input.payloadKind && payloadKinds.includes(input.payloadKind))
+    result.payloadKind = input.payloadKind;
   if (input.step && steps.includes(input.step)) result.step = input.step;
   for (const key of [
     "eventHash",

@@ -201,6 +201,16 @@ it("桌面自动滚动先验证完整恢复，慢移动端确认后才裁剪；�
       await cold.stop();
     }
     expect(snapshots.length).toBe(beforeCold);
+    expect(cold.diagnostics.snapshot().recent.some(event => event.payloadKind === "rollup")).toBe(
+      false
+    );
+    // 旧副本可能只有已应用回执。重建缺失索引前，不能将已归档事件重新上传。
+    left.db.exec("DELETE FROM replica_rollup_frames");
+    await syncA.start();
+    await syncA.stop();
+    expect(a.archivedEncodings({ id: a.rollupReceipt()!.id, hashes: [bytesHash(raw)] })).toContain(
+      bytesHash(raw)
+    );
     expect(puts).toEqual([]);
     const variantName = `${syncA.eventsRoot}${bytesHash(variant)}.bin`;
     expect(objects.get(variantName)).toEqual(variant);
@@ -333,6 +343,15 @@ it("提供方真正重绑到空存储后从保留原件重建滚动材料，原�
     await sync.flush();
     await sync.flush();
     expect(sync.status).toMatchObject({ phase: "idle", deleteForbidden: true });
+    const uploaded = sync.diagnostics
+      .snapshot()
+      .recent.filter(event => event.payloadKind === "rollup")
+      .reduce((sum, event) => sum + (event.uploadBytes ?? 0), 0);
+    const remoteBytes = [...pools[0]!.entries()]
+      .filter(([name]) => name.includes("/rollups/"))
+      .reduce((sum, [, bytes]) => sum + bytes.byteLength, 0);
+    expect(remoteBytes).toBeGreaterThan(0);
+    expect(uploaded).toBe(remoteBytes);
     expect(denied).toBe(1);
     await sync.stop();
     const before = originals();

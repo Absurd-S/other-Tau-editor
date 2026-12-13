@@ -153,6 +153,7 @@ export interface ReplicaMaintenanceContext {
   readonly noRemoteCollection?: boolean;
   onDeletePermission?(forbidden: boolean): void;
   readonly onProgress?: ReplicaProgressListener;
+  onRollupUpload?(bytes: number): void;
   readonly rollupUnion?: Readonly<Record<string, string>>;
   readonly generation: number;
   readonly dataRoot: string;
@@ -161,7 +162,10 @@ export interface ReplicaMaintenanceContext {
   peers(): Promise<ReplicaPeerView>;
   publishAdmitted?(request: unknown): Promise<string>;
 }
+type Trigger = NonNullable<ReplicaDiagnosticDetail["trigger"]>;
+type PayloadKind = Exclude<ReplicaDiagnosticDetail["payloadKind"], "check" | undefined>;
 export interface ReplicaResourceSyncContext {
+  readonly onTransfer?: (direction: "upload" | "download", bytes: number) => void;
   readonly continuation?: boolean;
   readonly onProgress?: ReplicaProgressListener;
   readonly configuration: ReplicaSyncConfiguration;
@@ -186,6 +190,8 @@ export type ReplicationStatus = {
   readonly retryAt?: number;
   readonly watchState?: ReplicaWatchState;
   readonly lastSyncedAt?: number;
+  readonly lastCheckedAt?: number;
+  readonly quietCheck?: boolean;
   readonly historyCollection?: {
     readonly canPlan: boolean;
     readonly canExecute: boolean;
@@ -221,7 +227,6 @@ export class AutomaticReplicaSync {
   readonly #schemas = new Set<string>();
   #round = 0;
   #activePhase: ReplicaDiagnosticPhase = "lifecycle";
-  #wake = { poll: 0, push: 0, local: 0 };
   #known = 0;
   readonly #session = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   #status: ReplicationStatus = { phase: "stopped" };
@@ -259,6 +264,13 @@ export class AutomaticReplicaSync {
   #watchGeneration = 0;
   #watchState: ReplicaWatchState = "unsupported";
   #lastSyncedAt: number | undefined;
+  #lastCheckedAt: number | undefined;
+  #trigger: Trigger = "follow-up";
+  #quietCheck = false;
+  readonly #transfers = new Map<
+    PayloadKind,
+    { uploadBytes: number; downloadBytes: number; count: number }
+  >();
   #lastForeground = Number.NEGATIVE_INFINITY;
   #stopWatch: (() => void) | undefined;
   #stopLocal: (() => void) | undefined;
@@ -374,7 +386,7 @@ export class AutomaticReplicaSync {
       });
     this.armTimer();
     if (previousMode !== value.resourceDownloadMode && value.autoSyncEnabled && this.#running)
-      this.schedule();
+      this.schedule("configuration");
   }
   async refreshPending(pendingLocal?: boolean): Promise<void> {
     if (pendingLocal !== undefined) this.#pendingLocal = pendingLocal;
@@ -401,9 +413,10 @@ export class AutomaticReplicaSync {
   }
   localCommitted(): void {
     this.#pendingLocal = true;
-    this.#wake.local++;
-    if (this.#task) this.#dirty = true;
-    else if (this.#running) this.publishPending();
+    if (this.#task) {
+      this.#dirty = true;
+      if (this.#trigger !== "manual") this.#trigger = "local";
+    } else if (this.#running) this.publishPending();
     if (
       this.#running &&
       this.#configuration.autoSyncEnabled &&
@@ -412,7 +425,7 @@ export class AutomaticReplicaSync {
     ) {
       this.#localTimer = setTimeout(() => {
         this.#localTimer = undefined;
-        this.schedule();
+        this.schedule("local");
       }, 150);
       this.#localTimer.unref?.();
     }
@@ -427,14 +440,29 @@ export class AutomaticReplicaSync {
     )
       return;
     this.#lastForeground = Date.now();
-    await this.perform();
+    await this.perform("foreground");
   }
   get status(): ReplicationStatus {
     return this.#status;
   }
+  private revealTransfer(progress: ReplicaSyncProgress): void {
+    if (!this.#quietCheck || !this.#running) return;
+    this.#quietCheck = false;
+    this.statusChanged({ ...this.#status, progress });
+  }
   private readonly progress = throttleReplicaProgress(progress => {
-    if (this.#running && this.#status.phase === "syncing")
-      this.statusChanged({ ...this.#status, progress });
+    if (!this.#running || this.#status.phase !== "syncing") return;
+    if (this.#quietCheck) {
+      if (
+        progress.stage !== "downloading-changes" &&
+        progress.stage !== "publishing-rollup" &&
+        progress.stage !== "verifying-rollup" &&
+        !(progress.stage === "syncing-resources" && progress.total)
+      )
+        return;
+      this.#quietCheck = false;
+    }
+    this.statusChanged({ ...this.#status, progress });
   });
   private maintenanceContext(): ReplicaMaintenanceContext {
     const generation = this.#providerGeneration;
@@ -455,6 +483,7 @@ export class AutomaticReplicaSync {
       onProgress: this.progress,
       dataRoot: this.dataRoot,
       eventRoots: [this.eventsRoot],
+      onRollupUpload: bytes => this.transferred("rollup", "upload", bytes),
       rollupUnion: this.#rollupUnion,
       check,
       peers: async () => {
@@ -494,6 +523,7 @@ export class AutomaticReplicaSync {
           check();
           await this.provider.putImmutable(name, frame);
           check();
+          this.transferred("events", "upload", frame.byteLength);
           this.diagnostics.emit("transport", "upload", {
             bytes: frame.byteLength,
             eventHash: bytesHash(frame),
@@ -521,11 +551,13 @@ export class AutomaticReplicaSync {
     status = {
       ...status,
       checkpointPublished: this.#checkpointUploaded,
-      progress: status.phase === "syncing" ? status.progress : undefined,
+      progress: status.phase === "syncing" && !this.#quietCheck ? status.progress : undefined,
       deleteForbidden: this.#deleteForbidden || undefined,
       pendingLocal: this.#pendingLocal,
       retryAt: this.#retryAt,
       watchState: this.#watchState,
+      quietCheck: (status.phase === "syncing" && this.#quietCheck) || undefined,
+      lastCheckedAt: this.#lastCheckedAt,
       ...(this.#lastSyncedAt !== undefined ? { lastSyncedAt: this.#lastSyncedAt } : {}),
     };
     if (this.#peerView) status = { ...status, peers: this.#peerView };
@@ -574,12 +606,20 @@ export class AutomaticReplicaSync {
   private armTimer(): void {
     this.clearTimer();
     if (!this.#running || !this.#configuration.autoSyncEnabled || this.#task) return;
+    const idlePush =
+      this.#watchState === "connected" &&
+      this.#status.phase === "idle" &&
+      !this.#pendingLocal &&
+      this.#pollOverride === undefined;
     const delay =
-      this.#retryAt === undefined ? this.pollMilliseconds : Math.max(0, this.#retryAt - Date.now());
+      this.#retryAt !== undefined
+        ? Math.max(0, this.#retryAt - Date.now())
+        : idlePush
+          ? 15 * 60_000
+          : this.pollMilliseconds;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
-      this.#wake.poll++;
-      this.schedule();
+      this.schedule(this.#retryAt === undefined ? "poll" : "retry");
     }, delay);
     this.#timer.unref?.();
   }
@@ -594,8 +634,7 @@ export class AutomaticReplicaSync {
         this.libraryRoot,
         () => {
           if (generation !== this.#watchGeneration) return;
-          this.#wake.push++;
-          this.schedule();
+          this.schedule("push");
         },
         state => {
           if (
@@ -608,22 +647,22 @@ export class AutomaticReplicaSync {
           const previous = this.#watchState;
           this.#watchState = state;
           if (state !== previous) this.statusChanged(this.#status);
+          if (previous === "connected" && state !== "connected") this.armTimer();
           if (state === "connected" && previous !== "connected") {
             this.#retryAt = undefined;
-            this.#wake.push++;
-            this.schedule();
+            this.schedule("connected");
           }
         }
       );
   }
-  private schedule(): void {
+  private schedule(trigger: Trigger): void {
     if (
       !this.#running ||
       !this.#configuration.autoSyncEnabled ||
       (this.#retryAt !== undefined && Date.now() < this.#retryAt)
     )
       return;
-    void this.perform().catch(() => undefined);
+    void this.perform(trigger).catch(() => undefined);
   }
   async start(options: { foreground?: boolean } = {}): Promise<void> {
     if (this.#running) {
@@ -632,7 +671,7 @@ export class AutomaticReplicaSync {
         if (this.#failureError) throw new Error(this.#failureError);
         return;
       }
-      return this.perform();
+      return this.perform("foreground");
     }
     // 重连可复用本机规划，远端确认只能从绑定目标的耐久游标恢复。
     if (this.#lifecycleGeneration) {
@@ -695,18 +734,25 @@ export class AutomaticReplicaSync {
     if (!this.#running) await this.start({ foreground: false });
     this.#failures = 0;
     this.#retryAt = undefined;
-    await this.perform();
+    await this.perform("manual");
   }
   async flush(): Promise<void> {
     if (!this.#running) return;
-    await this.syncNow();
+    this.#failures = 0;
+    this.#retryAt = undefined;
+    await this.perform("flush");
   }
-  private async perform(): Promise<void> {
+  private async perform(trigger: Trigger): Promise<void> {
     if (!this.#running) return;
     this.clearTimer();
     clearTimeout(this.#localTimer);
     this.#localTimer = undefined;
     this.#dirty = true;
+    if (this.#trigger !== "manual") this.#trigger = trigger;
+    if (trigger === "manual" && this.#quietCheck) {
+      this.#quietCheck = false;
+      this.statusChanged(this.#status);
+    }
     if (!this.#task)
       this.#task = (async () => {
         do {
@@ -724,7 +770,7 @@ export class AutomaticReplicaSync {
         this.#failures = 0;
         this.#retryAt = undefined;
         this.#pendingLocal = Boolean(this.#backlog?.waiting);
-        this.#lastSyncedAt = Date.now();
+        this.#lastCheckedAt = Date.now();
         if (this.#running) this.statusChanged(this.#status);
       })().finally(() => {
         this.#task = undefined;
@@ -737,12 +783,23 @@ export class AutomaticReplicaSync {
     try {
       while (this.#running && this.#dirty) {
         this.#dirty = false;
+        const started = Date.now();
+        const trigger = this.#trigger;
+        this.#trigger = "follow-up";
+        this.#transfers.clear();
+        this.#quietCheck =
+          trigger !== "manual" &&
+          trigger !== "retry" &&
+          !this.#pendingLocal &&
+          this.#lastCheckedAt !== undefined &&
+          (this.#status.phase === "idle" || !!this.#status.quietCheck);
         this.statusChanged({ phase: "syncing", progress: { stage: "preparing" } });
         try {
           const round = `${this.#session}-${++this.#round}`;
           this.diagnostics.setRound(round);
           await this.endpoint.setDiagnosticRound?.(round);
           await this.once();
+          if (this.#running && this.#transfers.size) this.#lastSyncedAt = Date.now();
         } catch (error) {
           if (error instanceof ReplicaProviderSessionChanged) {
             this.diagnostics.emit("transport", "session-reset");
@@ -755,6 +812,25 @@ export class AutomaticReplicaSync {
           }
           this.diagnostics.changed(this.#activePhase, "unconfirmed", {}, error);
           throw error;
+        } finally {
+          this.#quietCheck = false;
+          const durationMs = Date.now() - started;
+          if (!this.#transfers.size && trigger !== "flush")
+            this.diagnostics.emit("transport", "summary", {
+              trigger,
+              payloadKind: "check",
+              uploadBytes: 0,
+              downloadBytes: 0,
+              count: 0,
+              durationMs,
+            });
+          for (const [payloadKind, stats] of this.#transfers)
+            this.diagnostics.emit("transport", "summary", {
+              trigger,
+              payloadKind,
+              ...stats,
+              durationMs,
+            });
         }
       }
       if (this.#running)
@@ -778,6 +854,13 @@ export class AutomaticReplicaSync {
         });
     }
   }
+  private transferred(kind: PayloadKind, direction: "upload" | "download", bytes: number) {
+    const stats = this.#transfers.get(kind) ?? { uploadBytes: 0, downloadBytes: 0, count: 0 };
+    stats.count++;
+    if (direction === "upload") stats.uploadBytes += bytes;
+    else stats.downloadBytes += bytes;
+    this.#transfers.set(kind, stats);
+  }
   private resetTransfers(providerChanged = false): void {
     this.#receipt = undefined;
     this.#restoreReceipt = false;
@@ -797,18 +880,43 @@ export class AutomaticReplicaSync {
     this.#rollupArchive = undefined;
     this.#rollupPending = undefined;
   }
+  // 只统计新增对象和接收所需的载荷，排除列目录、存在性探测和上传后回读。
+  private payloadProvider(
+    kind: "fields" | "checkpoint" | "rollup",
+    receive = false
+  ): ReplicaObjectProvider {
+    return {
+      list: this.provider.list.bind(this.provider),
+      get: async name => {
+        const bytes = await this.provider.get(name);
+        if (receive && bytes && (kind !== "rollup" || !name.endsWith(".json"))) {
+          this.revealTransfer({ stage: "downloading-changes" });
+          this.transferred(kind, "download", bytes.byteLength);
+        }
+        return bytes;
+      },
+      putImmutable: async (name, bytes) => {
+        this.revealTransfer({
+          stage: kind === "checkpoint" ? "uploading-checkpoint" : "uploading-changes",
+        });
+        await this.provider.putImmutable(name, bytes);
+        this.transferred(kind, "upload", bytes.byteLength);
+      },
+    };
+  }
   private async fieldClosure(
     frame: Uint8Array,
     direction: "publish" | "receive",
     sourceProtocolEpoch = this.endpoint.protocolEpoch ?? 1
   ) {
     if (!replicaFieldRoots(frame).length) return;
+    const provider = this.payloadProvider("fields", direction === "receive");
     const roots = await replicaTransferFieldRoots(frame, async hash => {
       const local = await this.endpoint.readFieldObject?.("roots", hash);
       return (
         local ??
         (direction === "receive"
-          ? this.provider.get(
+          ? provider.get(
               replicaFieldObjectName(this.libraryRoot, "roots", hash, sourceProtocolEpoch)
             )
           : undefined)
@@ -820,7 +928,7 @@ export class AutomaticReplicaSync {
       const endpoint = this.endpoint as ReplicaEndpoint & ReplicaFieldObjects;
       if (direction === "publish")
         await publishReplicaFieldClosure(
-          this.provider,
+          provider,
           this.libraryRoot,
           endpoint,
           root,
@@ -828,7 +936,7 @@ export class AutomaticReplicaSync {
         );
       else
         await receiveReplicaFieldClosure(
-          this.provider,
+          provider,
           this.libraryRoot,
           endpoint,
           root,
@@ -1118,7 +1226,7 @@ export class AutomaticReplicaSync {
           });
         if (!reused) {
           const published = await publishReplicaCheckpoint(
-            this.provider,
+            this.payloadProvider("checkpoint"),
             prefix,
             checkpoint,
             this.libraryRoot,
@@ -1196,8 +1304,13 @@ export class AutomaticReplicaSync {
                 (replicaFieldRoots(frame).length > 0 ||
                   !(await this.publishedInPreviousTrack(frame, listedEvents)))
               ) {
+                this.revealTransfer({
+                  stage: "uploading-changes",
+                  completed: scannedFrames + offset,
+                  total: scannedFrames + frames.length,
+                });
                 await this.observe("upload", () => this.provider.putImmutable(name, frame), hash);
-                this.diagnoseWake();
+                this.transferred("events", "upload", frame.byteLength);
                 this.diagnostics.emit("transport", "upload", {
                   bytes: frame.byteLength,
                   eventHash: hash,
@@ -1352,6 +1465,10 @@ export class AutomaticReplicaSync {
             return readConfiguration();
           },
           onProgress: this.progress,
+          onTransfer: (direction, bytes) => {
+            this.revealTransfer({ stage: "syncing-resources" });
+            this.transferred("attachments", direction, bytes);
+          },
           continuation: Number.isFinite(previousPending),
           canIdlePrefetch: () =>
             this.#running &&
@@ -1486,7 +1603,8 @@ export class AutomaticReplicaSync {
       endpoint.checkpointSource());
     let union: Readonly<Record<string, string>> | undefined;
     let witnesses: readonly string[] = [];
-    const rollup = yield* scanReplicaRollups(this.provider, names, {
+    const provider = this.payloadProvider("rollup", true);
+    const rollup = yield* scanReplicaRollups(provider, names, {
       ...scope,
       profile: endpoint.profile.hash,
       schemaRevision: this.schemaRevision,
@@ -1504,7 +1622,7 @@ export class AutomaticReplicaSync {
     for (const name of witnesses) {
       yield;
       const material = await readListedReplicaRollup(
-        this.provider,
+        provider,
         scope,
         name,
         endpoint.compatibleReadEpochs
@@ -1512,9 +1630,15 @@ export class AutomaticReplicaSync {
       const restored = await receiveReplicaRollup(endpoint, material, this.schemaRevision, check);
       this.#rollupArchive = restored.witness;
     }
-    const received = rollup
-      ? await receiveReplicaRollup(endpoint, rollup, this.schemaRevision, check)
-      : undefined;
+    // 已接纳的同一份快照无需重新下载。裁剪前的独立恢复核验仍由维护任务执行。
+    const receipt = rollup && (await endpoint.rollupReceipt({ requireFrameIndex: true }));
+    const received = !rollup
+      ? undefined
+      : receipt?.id === rollup.id &&
+          rollup.manifest.protocolEpoch === protocolEpoch &&
+          rollup.manifest.current.profile === endpoint.profile.hash
+        ? { witness: receipt, adopted: true }
+        : await receiveReplicaRollup(endpoint, rollup, this.schemaRevision, check);
     if (!witnesses.length) this.#rollupArchive = received?.witness;
     this.#rollupPending =
       received &&
@@ -1539,16 +1663,6 @@ export class AutomaticReplicaSync {
       if (listed ? listed.has(name) : await replicaObjectExists(this.provider, name)) return true;
     }
     return false;
-  }
-  private diagnoseWake(): void {
-    const count = this.#wake.push + this.#wake.poll + this.#wake.local;
-    if (!count) return;
-    this.diagnostics.emit(
-      "transport",
-      this.#wake.push ? "push" : this.#wake.poll ? "poll" : "state",
-      { count }
-    );
-    this.#wake = { poll: 0, push: 0, local: 0 };
   }
   private async receiveNames(eventsRoot: string, names: readonly string[]): Promise<boolean> {
     let complete = true;
@@ -1604,6 +1718,7 @@ export class AutomaticReplicaSync {
             );
             throw new Error("REPLICA_OBJECT_HASH_MISMATCH: 同步对象校验失败");
           }
+          this.transferred("events", "download", frame.byteLength);
           return frame;
         })
       );
@@ -1641,7 +1756,6 @@ export class AutomaticReplicaSync {
           record.hash
         );
         this.#activePhase = "transport";
-        this.diagnoseWake();
         this.diagnostics.emit("transport", "download", {
           bytes: result.value.byteLength,
           eventHash: record.hash,
@@ -1663,6 +1777,8 @@ export class AutomaticReplicaSync {
   }
   async stop(): Promise<void> {
     this.#running = false;
+    this.#trigger = "follow-up";
+    this.#quietCheck = false;
     this.#dirty = false;
     this.#lastForeground = Number.NEGATIVE_INFINITY;
     this.clearTimer();

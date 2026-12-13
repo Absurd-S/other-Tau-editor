@@ -519,11 +519,12 @@ export class ReplicaResourceFiles {
     check: Check,
     requested: boolean,
     refresh: () => Promise<void>,
-    upload?: ReplicaResourceUpload
+    upload?: ReplicaResourceUpload,
+    onTransfer?: ReplicaResourceSyncContext["onTransfer"]
   ): Promise<boolean> {
-    if (upload) return this.useTransfer(reference, check, requested, refresh, upload);
+    if (upload) return this.useTransfer(reference, check, requested, refresh, upload, onTransfer);
     const id = resourceReferenceId(reference);
-    const run = () => this.useTransfer(reference, check, requested, refresh);
+    const run = () => this.useTransfer(reference, check, requested, refresh, undefined, onTransfer);
     try {
       return await this.downloads.download(id, run);
     } catch (error) {
@@ -536,12 +537,13 @@ export class ReplicaResourceFiles {
     check: Check,
     requested: boolean,
     refresh: () => Promise<void>,
-    upload?: ReplicaResourceUpload
+    upload?: ReplicaResourceUpload,
+    onTransfer?: ReplicaResourceSyncContext["onTransfer"]
   ): Promise<boolean> {
     await this.cacheUse.eviction;
     this.cacheUse.active++;
     try {
-      return await this.transferFile(reference, check, requested, refresh, upload);
+      return await this.transferFile(reference, check, requested, refresh, upload, onTransfer);
     } finally {
       this.cacheUse.active--;
     }
@@ -551,7 +553,8 @@ export class ReplicaResourceFiles {
     check: Check,
     requested: boolean,
     refresh: () => Promise<void>,
-    upload?: ReplicaResourceUpload
+    upload?: ReplicaResourceUpload,
+    onTransfer?: ReplicaResourceSyncContext["onTransfer"]
   ): Promise<boolean> {
     const id = resourceReferenceId(reference);
     if (
@@ -610,6 +613,7 @@ export class ReplicaResourceFiles {
           if (!published.available && !requested) return false;
           uploaded = published.uploaded;
           if (published.uploaded) {
+            onTransfer?.("upload", bytes.length);
             this.store.diagnostics?.emit("resource", "upload", {
               bytes: bytes.length,
               eventHash: part.sha256,
@@ -635,6 +639,7 @@ export class ReplicaResourceFiles {
             ? { name: source.name, available: true }
             : await objects.publish(part, bytes, check);
         await this.atomic(this.chunkPath(part.sha256), bytes, check);
+        onTransfer?.("download", bytes.length);
         this.store.diagnostics?.emit("resource", "download", {
           bytes: bytes.length,
           eventHash: part.sha256,
@@ -820,7 +825,14 @@ export class ReplicaResourceFiles {
       try {
         if (
           await upload(id, part =>
-            this.transferScoped(RESOURCE_REFERENCE_PREFIX + id, check, false, refresh, part)
+            this.transferScoped(
+              RESOURCE_REFERENCE_PREFIX + id,
+              check,
+              false,
+              refresh,
+              part,
+              context?.onTransfer
+            )
           )
         )
           this.completed.add(id);
@@ -893,7 +905,9 @@ export class ReplicaResourceFiles {
             RESOURCE_REFERENCE_PREFIX + id,
             prefetchCheck,
             false,
-            refresh
+            refresh,
+            undefined,
+            context?.onTransfer
           );
           usedBytes = (await this.inventory(check)).usedBytes;
           if (!downloaded) break;

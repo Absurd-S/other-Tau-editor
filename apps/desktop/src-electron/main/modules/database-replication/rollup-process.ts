@@ -90,6 +90,7 @@ async function execute(
           throw new Error("REPLICA_ROLLUP_INVALID");
         if (message.kind === "put") {
           await provider.putImmutable(message.name, message.bytes);
+          if (active) context.onRollupUpload?.(message.bytes.byteLength);
           send({ kind: "reply", id: message.id });
         } else {
           send({ kind: "reply", id: message.id, bytes: await provider.get(message.name) });

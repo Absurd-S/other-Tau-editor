@@ -160,7 +160,7 @@ export function AutomaticSyncSection({
             ? "error"
             : registration.phase === "requested"
               ? "preparing"
-              : status?.runtime.phase === "idle"
+              : status?.runtime.phase === "idle" || status?.runtime.quietCheck
                 ? "current"
                 : status?.runtime.phase === "syncing"
                   ? "syncing"
@@ -178,6 +178,7 @@ export function AutomaticSyncSection({
   );
   const isManualOff = Boolean(registration?.enabled && schedule && !schedule.autoSyncEnabled);
   const isManualPending = Boolean(isManualOff && status?.runtime.pendingLocal);
+  const lastCheckedText = formatLastSynced(status?.runtime.lastCheckedAt, locale);
   const lastSyncedText = formatLastSynced(status?.runtime.lastSyncedAt, locale);
 
   const handleTogglePairing = async () => {
@@ -437,7 +438,7 @@ export function AutomaticSyncSection({
   const confirmed =
     registration.phase === "active" &&
     phase === "current" &&
-    status?.runtime.lastSyncedAt !== undefined;
+    (status?.runtime.lastCheckedAt ?? status?.runtime.lastSyncedAt) !== undefined;
   const triggerStatText = !schedule
     ? t("automatic.reading")
     : !schedule.autoSyncEnabled
@@ -492,6 +493,7 @@ export function AutomaticSyncSection({
   const statusMetaLine = [
     providerTitle,
     statusDisplay.desc,
+    lastCheckedText ? t("automatic.lastChecked", { time: lastCheckedText }) : undefined,
     lastSyncedText ? t("automatic.lastSynced", { time: lastSyncedText }) : undefined,
   ]
     .filter(Boolean)
