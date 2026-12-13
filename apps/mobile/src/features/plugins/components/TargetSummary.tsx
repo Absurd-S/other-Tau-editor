@@ -21,10 +21,7 @@ export function TargetSummary({
     ? [platform, ...PORTABLE_PLATFORMS.filter(item => item !== platform)]
     : [...PORTABLE_PLATFORMS];
   return (
-    <section
-      aria-label={t("target.label")}
-      className="bg-page divide-line-1 divide-y rounded-[12px] px-3.5"
-    >
+    <section aria-label={t("target.label")} className="setting-group divide-line-2 divide-y px-4">
       {ordered.map(item => {
         const target = targets[item];
         const isCurrent = item === platform;
@@ -35,11 +32,11 @@ export function TargetSummary({
           comparePluginVersions(appVersion, target.minAppVersion) < 0
         );
         return (
-          <div key={item} className="flex items-center justify-between gap-3 py-2.5 text-[13px]">
+          <div key={item} className="flex items-center justify-between gap-3 py-3 text-[13.5px]">
             <div className="flex items-center gap-2">
               <span className="text-ink-1 font-medium">{PLATFORM_LABELS[item]}</span>
               {isCurrent && (
-                <span className="bg-surface text-ink-3 rounded px-1.5 py-0.5 text-[11px]">
+                <span className="bg-hover text-ink-3 rounded-full px-1.5 py-0.5 text-[11px] font-medium">
                   {t("target.currentDevice")}
                 </span>
               )}

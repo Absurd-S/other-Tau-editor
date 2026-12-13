@@ -16,39 +16,38 @@ export function DetailTabs<Key extends string>({
 }) {
   usePluginI18n();
   return (
-    <div
-      role="tablist"
-      aria-label={t("detail.title")}
-      className="bg-page border-line-1 sticky top-0 z-10 flex shrink-0 gap-6 overflow-x-auto border-b px-5"
-    >
-      {items.map(item => {
-        const active = item.key === value;
-        return (
-          <button
-            key={item.key}
-            type="button"
-            role="tab"
-            id={`${idPrefix}-tab-${item.key}`}
-            aria-selected={active}
-            aria-controls={`${idPrefix}-panel-${item.key}`}
-            tabIndex={active ? 0 : -1}
-            onClick={() => onChange(item.key)}
-            className={cn(
-              "relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap py-2.5 text-[14px] transition-colors",
-              active ? "text-ink-1 font-bold" : "text-ink-3 font-medium"
-            )}
-          >
-            <span>{item.label}</span>
-            {item.dot && <span aria-hidden className="bg-accent size-1.5 rounded-full" />}
-            {active && (
-              <span
-                aria-hidden
-                className="bg-accent absolute inset-x-0 bottom-0 h-[2.5px] rounded-full"
-              />
-            )}
-          </button>
-        );
-      })}
+    <div className="bg-page sticky top-0 z-10 py-3">
+      <div
+        role="tablist"
+        aria-label={t("detail.title")}
+        className="setting-group grid gap-1 p-1"
+        style={{ gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))` }}
+      >
+        {items.map(item => {
+          const active = item.key === value;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              id={`${idPrefix}-tab-${item.key}`}
+              aria-selected={active}
+              aria-controls={`${idPrefix}-panel-${item.key}`}
+              tabIndex={active ? 0 : -1}
+              onClick={() => onChange(item.key)}
+              className={cn(
+                "inline-flex h-8 min-w-0 items-center justify-center gap-1 rounded-[11px] px-2 text-[13px] whitespace-nowrap transition-colors",
+                active ? "bg-accent-soft text-accent-text font-semibold" : "text-ink-2 font-medium"
+              )}
+            >
+              <span className="truncate">{item.label}</span>
+              {item.dot && (
+                <span aria-hidden className="bg-accent size-1.5 shrink-0 rounded-full" />
+              )}
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

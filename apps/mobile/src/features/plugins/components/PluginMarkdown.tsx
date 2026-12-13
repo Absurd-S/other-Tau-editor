@@ -13,7 +13,7 @@ export function PluginMarkdown({ source }: { source: string }) {
         kit={getMobilePluginDocumentKit()}
         initValue={value}
         readonly
-        className="mobile-card-editor-content text-[14px]"
+        className="mobile-card-editor-content mobile-plugin-markdown"
       />
     </div>
   );

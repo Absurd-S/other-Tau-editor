@@ -268,5 +268,14 @@
   "target.supported": "支援 · Tau {{version}}+",
   "target.notDeclared": "未宣告支援",
   "target.needVersion": "需要 Tau {{version}}+",
-  "action.failed": "外掛操作失敗：{{error}}"
+  "action.failed": "外掛操作失敗：{{error}}",
+  "detail.status": "狀態",
+  "detail.notInstalled": "未安裝",
+  "detail.enablePlugin": "啟用外掛",
+  "detail.enableDescActive": "已生效，可在應用程式中直接使用",
+  "detail.enableDescDisabled": "已停用，本機資料與設定已保留",
+  "detail.techInfo": "技術資訊（ID 與校驗）",
+  "detail.expand": "展開",
+  "detail.collapse": "收起",
+  "detail.externalConfigHint": "此外掛由系統設定頁統一管理連線與憑證"
 }

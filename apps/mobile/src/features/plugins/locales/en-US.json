@@ -271,5 +271,14 @@
   "target.supported": "Supported · Tau {{version}}+",
   "target.notDeclared": "Not declared",
   "target.needVersion": "Requires Tau {{version}}+",
-  "action.failed": "Plugin action failed: {{error}}"
+  "action.failed": "Plugin action failed: {{error}}",
+  "detail.status": "Status",
+  "detail.notInstalled": "Not installed",
+  "detail.enablePlugin": "Enable plugin",
+  "detail.enableDescActive": "Active and ready to use",
+  "detail.enableDescDisabled": "Disabled; local data and settings are kept",
+  "detail.techInfo": "Technical info (ID & checksum)",
+  "detail.expand": "Show",
+  "detail.collapse": "Hide",
+  "detail.externalConfigHint": "Connection and credentials are managed in system settings."
 }

@@ -1,6 +1,6 @@
 import { pluginTranslator, usePluginI18n, pluginActionReason } from "../i18n";
 import { useState } from "react";
-import { CircleX, Eraser, Trash2, Undo2 } from "lucide-react";
+import { CircleX, Eraser, ExternalLink, Trash2, Undo2 } from "lucide-react";
 import { ActionSheet, type ActionSheetItem } from "../../../components/ActionSheet";
 import { MobileConfirmDialog } from "../../../components/MobileConfirmDialog";
 import { toast } from "../../../components/toast";
@@ -53,11 +53,13 @@ export function PluginManageSheet({
   open,
   item,
   onClose,
+  onOpenPortal,
   onAction,
 }: {
   open: boolean;
   item: ManagedPluginItem;
   onClose: () => void;
+  onOpenPortal?: () => void;
   onAction: (kind: PluginManagerAction, purgeData?: boolean) => void;
 }) {
   usePluginI18n();
@@ -95,6 +97,17 @@ export function PluginManageSheet({
   };
   const groups: ActionSheetItem[][] = [
     [
+      ...(onOpenPortal
+        ? [
+            {
+              key: "portal",
+              label: t("detail.openPortal"),
+              icon: <ExternalLink size={16} aria-hidden="true" />,
+              tone: "sky" as const,
+              onClick: onOpenPortal,
+            },
+          ]
+        : []),
       ...(item.pending
         ? [entry("cancelPending", t("manage.cancelPending"), <CircleX />, t("manage.keepRunning"))]
         : []),

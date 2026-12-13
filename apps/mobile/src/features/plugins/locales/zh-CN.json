@@ -268,5 +268,14 @@
   "target.supported": "支持 · Tau {{version}}+",
   "target.notDeclared": "未声明支持",
   "target.needVersion": "需要 Tau {{version}}+",
-  "action.failed": "插件操作失败：{{error}}"
+  "action.failed": "插件操作失败：{{error}}",
+  "detail.status": "状态",
+  "detail.notInstalled": "未安装",
+  "detail.enablePlugin": "启用插件",
+  "detail.enableDescActive": "已生效，可在应用中直接使用",
+  "detail.enableDescDisabled": "已停用，本地数据与配置已保留",
+  "detail.techInfo": "技术信息（ID 与校验）",
+  "detail.expand": "展开",
+  "detail.collapse": "收起",
+  "detail.externalConfigHint": "此插件由系统设置页统一管理连接与凭据"
 }

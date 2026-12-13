@@ -8,13 +8,14 @@ export type StoreTaskPhase = "queued" | "downloading" | "checking" | "applying" 
 
 const SIZE = {
   sm: "h-[30px] min-w-[62px] rounded-full px-3.5 text-[13px]",
-  lg: "h-11 flex-1 rounded-[14px] px-4 text-[15px]",
+  lg: "h-[38px] w-full flex-1 rounded-[11px] px-4 text-[14px]",
 };
 const TONE = {
   get: "bg-accent-soft text-accent-text",
-  update: "bg-accent text-ink-inverse",
+  getLg: "bg-accent text-ink-inverse shadow-lift",
+  update: "bg-accent text-ink-inverse shadow-lift",
   pending: "bg-warn-soft text-warn",
-  muted: "bg-page text-ink-3 font-medium",
+  muted: "bg-hover text-ink-3 font-medium",
   plain: "text-ink-3 font-medium",
   danger: "bg-danger-soft text-danger",
 };
@@ -124,7 +125,7 @@ export function StoreActionButton({
           disabled={!primary.allowed}
           title={storeActionReason(primary)}
           onClick={onPress}
-          className={cn(base, update ? TONE.update : TONE.get)}
+          className={cn(base, update ? TONE.update : large ? TONE.getLg : TONE.get)}
         >
           {large
             ? t(update ? "install.updateVersion" : "install.installVersion", {
