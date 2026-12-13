@@ -1,0 +1,3 @@
+# 移动规划只通过专用只读连接的 SQLite pager 读取 WAL 中的原页。
+[env]
+LIBSQLITE3_FLAGS = "SQLITE_ENABLE_DBPAGE_VTAB SQLITE_ENABLE_SNAPSHOT"

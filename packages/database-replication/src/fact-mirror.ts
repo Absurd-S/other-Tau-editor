@@ -1,7 +1,61 @@
+import type Database from "better-sqlite3";
 import { isReplicaBytes, Buffer } from "./bytes";
 import type { ReplicationProfile, ReplicationTable } from "@tau/db-schema/replication";
 import type { ReplicaDriver, NativeScalar, CapturedRow } from "./driver";
 import { quoteIdentifier } from "./catalog";
+import type { ReplicaRowAddress } from "./codec-admissions";
+import { bindValue } from "./physical";
+
+/** 仅修改私有分叉的目录，隐藏非事实表和触发器，避免 DROP TABLE 遍历并释放整棵树。 */
+export function forkFactMirror(
+  source: ReplicaDriver,
+  profile: ReplicationProfile,
+  excluded: Iterable<ReplicaRowAddress>
+): ReplicaDriver {
+  if (!source.pages) throw new Error("REPLICA_PAGES_REQUIRED");
+  const mirror = source.pages.fork();
+  const db = mirror.db;
+  try {
+    const names = profile.tables.map(table => table.name);
+    const allowed = names.map(() => "?").join(",");
+    db.pragma("foreign_keys=OFF");
+    db.pragma("secure_delete=OFF");
+    db.pragma("writable_schema=ON");
+    db.prepare(`DELETE FROM sqlite_schema WHERE type NOT IN ('table','index')
+      OR (tbl_name<>'sqlite_sequence' AND tbl_name NOT IN (${allowed}))`).run(...names);
+    db.pragma("writable_schema=RESET");
+    if (
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE type IN ('trigger','view') OR name='replica_state'"
+        )
+        .get()
+    )
+      throw new Error("REPLICA_FACT_SCOPE_INVALID");
+    db.transaction(() => {
+      const removals = new Map<string, Database.Statement>();
+      for (const address of excluded) {
+        const table = profile.tables.find(item => item.name === address.table);
+        if (!table) throw new Error("本机范围地址缺少声明");
+        let remove = removals.get(table.name);
+        if (!remove) {
+          remove = db.prepare(
+            `DELETE FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => quoteIdentifier(column) + " IS ?").join(" AND ")}`
+          );
+          removals.set(table.name, remove);
+        }
+        if (Number(remove.run(...address.key.map(bindValue)).changes) !== 1)
+          throw new Error("本机私有行地址已失效");
+      }
+      syncFactSequences(source, mirror, profile);
+    })();
+    db.pragma("foreign_keys=ON");
+    return mirror;
+  } catch (error) {
+    mirror.close();
+    throw error;
+  }
+}
 
 /** 只缓存事实表；复制元数据和历史版本不进入每轮规划的 SQLite 快照。 */
 export function createFactMirror(

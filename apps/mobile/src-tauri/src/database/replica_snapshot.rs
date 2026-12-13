@@ -11,6 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
+#[path = "replica_pages.rs"]
+pub(crate) mod pages;
+#[path = "replica_receipt.rs"]
+pub(crate) mod receipt;
+
 const PART_BYTES: usize = 512 * 1024;
 const FAILURE: &str = "REPLICA_SNAPSHOT_FAILED: 规划快照不可用，原资料与队列保留";
 
@@ -154,7 +159,7 @@ static SNAPSHOTS: OnceLock<Mutex<Snapshots>> = OnceLock::new();
 pub(crate) static SNAPSHOT_TEST_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(crate) fn active_count() -> Result<usize, String> {
-    Ok(snapshots()?.files.len())
+    Ok(snapshots()?.files.len() + pages::active_count())
 }
 fn snapshots() -> Result<std::sync::MutexGuard<'static, Snapshots>, String> {
     SNAPSHOTS
@@ -222,6 +227,9 @@ pub(crate) fn read(db: &Connection, input: &ReadRequest) -> Result<Value, String
 }
 
 fn read_owned(input: &ReadRequest) -> Result<Value, String> {
+    if let Some(bytes) = pages::initial(input)? {
+        return Ok(json!({"offset":0,"bytes":STANDARD.encode(bytes)}));
+    }
     let file = {
         let state = snapshots()?;
         let owned = state.files.get(&input.id).ok_or(FAILURE)?;
@@ -239,6 +247,7 @@ fn read_owned(input: &ReadRequest) -> Result<Value, String> {
 }
 
 pub(crate) fn release(input: &ReleaseRequest) -> Result<(), String> {
+    pages::release(input)?;
     let mut state = snapshots()?;
     if let Some(id) = &input.id {
         if state
@@ -497,14 +506,11 @@ pub async fn replica_snapshot_open(
             payload.purpose,
             SnapshotPurpose::Capture | SnapshotPurpose::Receive
         ) {
-            let reader = Connection::open_with_flags(
-                db.path().ok_or(FAILURE)?,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE,
-            )
-            .map_err(|_| FAILURE)?;
-            let (tx, stamp) = pin_reader(&db, &reader, &payload.scope)?;
-            drop(db);
-            open_pinned(&tx, &payload, &directory, None, stamp)?
+            let mut opened = pages::open(db, &payload, window.label())?;
+            if matches!(payload.purpose, SnapshotPurpose::Receive) {
+                opened["receipt"] = json!(true);
+            }
+            return Ok(opened);
         } else {
             let result = open_material(&db, &payload, &directory, cache)?;
             drop(db);
@@ -807,6 +813,173 @@ mod tests {
         };
         (db, scope)
     }
+    #[test]
+    fn receipt_binds_wal_scope_and_rejects_concurrent_and_untracked_changes() {
+        let _registry = SNAPSHOT_TEST_LOCK.lock().unwrap();
+        crate::init_sqlite_extensions();
+        let root = std::env::temp_dir().join(format!("tau-receipt-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("db");
+        let folder = root.join("receipt");
+        let (source, scope) = scope_fixture();
+        source
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let db =
+            crate::database::main_connection::MainConnection::new(Connection::open(&path).unwrap());
+        db.execute_batch("PRAGMA journal_mode=WAL;UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version);UPDATE facts SET value='first'").unwrap();
+        let open = || {
+            pages::open(
+                &db,
+                &OpenRequest {
+                    scope: scope.clone(),
+                    purpose: SnapshotPurpose::Receive,
+                },
+                "main",
+            )
+            .unwrap()
+        };
+        let opened = open();
+        let request = |lease: &Value, context: &str, save: bool| receipt::Request {
+            scope: scope.clone(),
+            id: lease["id"].as_str().unwrap().into(),
+            expected: lease["stamp"].as_str().unwrap().into(),
+            context: context.into(),
+            save: save.then(|| "[]".to_owned()),
+        };
+        let run = |input| receipt::run(input, "main", &folder, || Ok(&db)).unwrap();
+        assert!(
+            receipt::run(request(&opened, "today", true), "other", &folder, || Ok(
+                &db
+            ))
+            .is_err()
+        );
+        assert_eq!(run(request(&opened, "today", true))["status"], "saved");
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        assert_eq!(run(request(&opened, "today", false))["status"], "hit");
+        assert_eq!(run(request(&opened, "tomorrow", false))["status"], "miss");
+        let mutating = std::cell::Cell::new(false);
+        let changed = receipt::run(request(&opened, "today", true), "main", &folder, || {
+            if mutating.replace(true) {
+                db.execute_batch("UPDATE facts SET value='other'").unwrap();
+            }
+            Ok(&db)
+        });
+        assert!(changed.is_err());
+        let next = open();
+        assert_eq!(run(request(&next, "today", false))["status"], "miss");
+        assert_eq!(run(request(&next, "today", true))["status"], "saved");
+        let file = fs::read_dir(&folder)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut invalid: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        invalid["material"] = json!("[1]");
+        fs::write(&file, invalid.to_string()).unwrap();
+        assert_eq!(run(request(&next, "today", false))["status"], "miss");
+        fs::write(file, b"{").unwrap();
+        assert_eq!(run(request(&next, "today", false))["status"], "miss");
+        #[cfg(unix)]
+        {
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            let old = root.join("old");
+            fs::rename(&path, &old).unwrap();
+            fs::copy(&old, &path).unwrap();
+            assert!(
+                receipt::run(request(&next, "today", true), "main", &folder, || Ok(&db)).is_err()
+            );
+        }
+        release(&ReleaseRequest { scope, id: None }).unwrap();
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn page_lease_reads_wal_without_pinning_checkpoint_or_exposing_writes() {
+        let _registry = SNAPSHOT_TEST_LOCK.lock().unwrap();
+        crate::init_sqlite_extensions();
+        let directory = std::env::temp_dir().join(format!("tau-pages-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("source.db");
+        let (fixture, scope) = scope_fixture();
+        fixture
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let active =
+            crate::database::main_connection::MainConnection::new(Connection::open(&path).unwrap());
+        assert!(active.prepare("SELECT data FROM sqlite_dbpage").is_err());
+        active.execute_batch("PRAGMA journal_mode=WAL;UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version);UPDATE facts SET value='in wal'").unwrap();
+        let request = OpenRequest {
+            scope: scope.clone(),
+            purpose: SnapshotPurpose::Receive,
+        };
+        let opened = pages::open(&active, &request, "main").unwrap();
+        let id = opened["id"].as_str().unwrap();
+        let root: u32 = active
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name='facts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        active
+            .execute_batch("UPDATE facts SET value='newer'")
+            .unwrap();
+        let bytes = pages::read("main", id, root, 1).unwrap();
+        assert!(bytes.windows(6).any(|part| part == b"in wal"));
+        assert!(pages::read("other", id, root, 1).is_err());
+        assert!(pages::read("main", id, 0, 1).is_err());
+        assert!(pages::read("main", id, 1, u32::MAX).is_err());
+        assert_eq!(
+            active
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(pages::read("main", id, root, 1).is_err());
+        release(&ReleaseRequest {
+            scope: scope.clone(),
+            id: Some(id.to_owned()),
+        })
+        .unwrap();
+        let current = pages::open(&active, &request, "main").unwrap();
+        let id = current["id"].as_str().unwrap();
+        assert!(pages::read("main", id, root, 1)
+            .unwrap()
+            .windows(5)
+            .any(|part| part == b"newer"));
+        active
+            .execute_batch("UPDATE facts SET value='again'")
+            .unwrap();
+        if let Ok(original) = pages::read("main", id, root, 1) {
+            assert!(original.windows(5).any(|part| part == b"newer"));
+        }
+        pages::expire(id);
+        assert!(pages::read("main", id, root, 1).is_err());
+        assert_eq!(pages::active_count(), 0);
+        let next = pages::open(&active, &request, "main").unwrap();
+        let next_id = next["id"].as_str().unwrap();
+        release(&ReleaseRequest {
+            scope: scope.clone(),
+            id: Some(id.to_owned()),
+        })
+        .unwrap();
+        let request = tauri::http::Request::builder()
+            .header("x-tau-pages", json!([next_id, root, 1]).to_string())
+            .body(Vec::new())
+            .unwrap();
+        let response = pages::respond("main", request);
+        assert_eq!(response.status(), 200);
+        assert!(response.body().windows(5).any(|part| part == b"again"));
+        release(&ReleaseRequest { scope, id: None }).unwrap();
+        assert!(pages::read("main", next_id, root, 1).is_err());
+        drop(active);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn pinned_reader_keeps_original_version_and_rejects_install_after_local_write() {
         let _registry = SNAPSHOT_TEST_LOCK.lock().unwrap();

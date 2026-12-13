@@ -1242,6 +1242,8 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         let failed = false;
         try {
           await host.resume();
+          // 连续恢复受前台冷却限制，主动发起这一轮才能确定触达故障提供方。
+          await host.syncNow();
         } catch (error) {
           failed =
             error instanceof Error && error.message.includes("host provider connection offline");
@@ -1259,6 +1261,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         let failed = false;
         try {
           await host.resume();
+          await host.syncNow();
         } catch (error) {
           failed = error instanceof Error && error.message.includes("host provider offline");
         }
@@ -1268,7 +1271,10 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         );
         offline = false;
         await waitForHost();
-      } else await Promise.all([host.resume(), host.resume()]);
+      } else {
+        await Promise.all([host.resume(), host.resume()]);
+        await host.syncNow();
+      }
       await automaticPeer.flush();
     }
     forgetRegistration = true;
@@ -1677,7 +1683,7 @@ export async function runReplicationUpgrade(input: {
         kind: "transaction",
         sql: "UPDATE home_panel_layout SET sort=sort+4;UPDATE pdf_annotations SET annotation_key='mobile-upgraded' WHERE id=9",
       });
-    await host?.resume();
+    await host?.syncNow();
     await host?.close();
     host = undefined;
     await native({ action: "reopen" });

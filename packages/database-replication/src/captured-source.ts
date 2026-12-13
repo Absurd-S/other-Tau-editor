@@ -12,7 +12,7 @@ import { readReplicationCatalog } from "./catalog";
 import { readReplicaDelta, type ReplicaChangesetSource, type ReplicaDeltaSpool } from "./changeset";
 import { createHash } from "./crypto";
 import { ReplicaDiagnostics } from "./diagnostics";
-import type { ReplicaDriver } from "./driver";
+import type { CapturedRow, ReplicaDriver } from "./driver";
 import { initializeReplicaMetadata } from "./metadata-maintenance";
 import { standaloneImage } from "./physical";
 import type { PlannedReplicaCommit } from "./planned-endpoint";
@@ -221,6 +221,19 @@ function readBytes(driver: ReplicaDriver, batch: Batch): Buffer {
     throw new Error("原生捕获批次不完整，原件保留");
   return result;
 }
+// UPDATE 的主键只出现在旧值中，逆向验收时也必须留在旧值一侧。
+function reversedChange(row: CapturedRow): CapturedRow {
+  const update = row.operation === "update";
+  return {
+    ...row,
+    operation: update ? "update" : row.operation === "insert" ? "delete" : "insert",
+    oldValues: row.newValues.map((value, i) =>
+      update && row.primaryKey[i] ? row.oldValues[i] : value
+    ),
+    newValues: row.oldValues.map((value, i) => (update && row.primaryKey[i] ? undefined : value)),
+  };
+}
+
 async function openObservation(
   access: CapturedSourceAccess,
   options: CapturedSourceOptions
@@ -303,7 +316,15 @@ async function openObservation(
           throw new Error("逆向捕获超出已配置物理表");
         driver.db.transaction(() => {
           driver.db.pragma("defer_foreign_keys=ON");
-          driver.applyCaptured(inverse, access.localInverse);
+          const apply = () => driver.applyCaptured(inverse, access.localInverse);
+          if (
+            driver.pages &&
+            access.localInverse &&
+            options.storeOptions?.pageSession &&
+            batch.length <= 16 * 1024 * 1024
+          )
+            driver.runVerified(rows.map(reversedChange), configuration.tables, apply);
+          else apply();
         })();
       }
       page =
@@ -444,7 +465,12 @@ export class CapturedSourcePlanner {
       this.check();
       const observed = this.#observation;
       if (!observed) return false;
-      if (observed.stamp !== frozen.expected || observed.batches.length || observed.delta) {
+      if (
+        observed.stamp !== frozen.expected ||
+        observed.batches.length ||
+        observed.delta ||
+        (observed.driver.pages && !observed.driver.pages.valid())
+      ) {
         this.discard();
         return false;
       }
@@ -487,6 +513,8 @@ export class CapturedSourcePlanner {
       this.check();
       if (typeof current.stamp !== "string" || typeof current.pending !== "boolean")
         throw new Error("原生捕获水位无效");
+      if (this.#observation?.driver.pages && !this.#observation.driver.pages.valid())
+        this.discard();
       if (this.#observation) {
         if (current.stamp !== this.#observation.stamp) {
           if (!current.pending || !(await this.extend())) this.discard();
@@ -511,9 +539,15 @@ export class CapturedSourcePlanner {
           },
           this.options
         );
-        // 冻结和导入文件期间业务仍可写入，只接续原生能证明连续的新增批次。
+        // 观察期间业务仍可写入，只接续原生能证明连续的新增批次。
         if (this.access.openSnapshot && this.#observation) await this.extend();
-        if (previous && this.#observation) await this.connectPreviousObservation(previous);
+        const verified = this.#observation?.store.verifiedPageToken;
+        const origin = verified ?? previous;
+        if (origin && this.#observation) {
+          await this.connectPreviousObservation(origin);
+          if (this.access.localInverse && this.#observation.continuation?.expected === origin)
+            this.#observation.store.restorePageFacts(origin);
+        }
       }
       this.check();
       const observed = this.#observation;
@@ -541,7 +575,11 @@ export class CapturedSourcePlanner {
           slice = Date.now();
         }
         const bytes = readBytes(driver, batch);
-        if (!replayLocalCapture(store, bytes, this.options.policies)) store.applyCaptured(bytes);
+        if (!replayLocalCapture(store, bytes, this.options.policies)) {
+          await store.preparePageFacts();
+          this.check();
+          store.applyCaptured(bytes);
+        }
         raw.push(bytes);
         receipts.push({
           id: batch.id,
@@ -572,6 +610,10 @@ export class CapturedSourcePlanner {
       const eventCount = Number(
         driver.db.prepare("SELECT count(*) FROM replica_events").pluck().get()
       );
+      if (driver.pages && !driver.pages.valid()) {
+        this.discard();
+        return { status: "stale", converted: 0 };
+      }
       committing = true;
       const continuationMaterial =
         bytes && !observed.nextPage && receipts.length === batches.length && proof
@@ -626,7 +668,10 @@ export class CapturedSourcePlanner {
           eventHash: receipts[0]?.payloadHash,
           role: "source",
         });
-      if (!pending) observed.sequences = undefined;
+      if (!pending) {
+        observed.sequences = undefined;
+        store.confirmPageFacts(committed);
+      }
       observed.continuation = undefined;
       const continuation =
         bytes && !pending && proof
@@ -670,7 +715,7 @@ export class CapturedSourcePlanner {
   }
   private async connectPreviousObservation(previous: string): Promise<void> {
     const observed = this.#observation;
-    if (!observed || observed.nextPage) return;
+    if (!observed) return;
     const tail = await this.access.tail({ expected: previous, after: "0" });
     this.check();
     if (tail.status === "snapshot-required" || tail.stamp !== observed.stamp) return;
@@ -684,10 +729,18 @@ export class CapturedSourcePlanner {
       Object.values(tail.sequences).some(value => typeof value !== "string")
     )
       throw new Error("原生捕获尾段回执无效");
-    if (tail.batches.length !== observed.batches.length) return;
+    let batches = observed.batches;
+    if (observed.nextPage) {
+      const last = batches.at(-1);
+      if (!last) return;
+      const next = readBatchPage(observed.driver, this.options.configuration, false, last.id);
+      if (next.at(-1)?.id !== observed.nextPage.last) return;
+      batches = [...batches, ...next, ...observed.nextPage.tail];
+    }
+    if (tail.batches.length !== batches.length) return;
     let bytes = 0;
     for (const [index, item] of tail.batches.entries()) {
-      const batch = observed.batches[index];
+      const batch = batches[index];
       if (
         !batch ||
         item.receipt.id !== batch.id ||

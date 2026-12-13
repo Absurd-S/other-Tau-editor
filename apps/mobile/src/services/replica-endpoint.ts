@@ -126,7 +126,7 @@ export async function createMobileReplicaEndpoint(
     },
     options.policies,
     options.codecs,
-    options.storeOptions
+    capture.storeOptions
   );
   try {
     await endpoint.initialize();

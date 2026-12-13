@@ -18,6 +18,12 @@ pub fn ensure_database_file(app: &AppHandle, db_name: &str) -> Result<(), String
     Ok(())
 }
 
+impl Drop for CachedConnection {
+    fn drop(&mut self) {
+        super::replica_snapshot::pages::release_database(&self.db_name);
+    }
+}
+
 pub(super) fn ensure_main_file(root: &std::path::Path, name: &str) -> Result<Connection, String> {
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let initial = crate::setting::resolve_database_path_at(root, name)?;

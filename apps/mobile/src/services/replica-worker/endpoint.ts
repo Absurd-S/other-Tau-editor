@@ -18,7 +18,7 @@ import type { ReplicaCommitted } from "@tau/database-replication/store";
 import type { ReplicaEndpoint } from "@tau/database-replication/transport";
 import { libraryObjectRoot, schemaHistoryObjectName } from "@tau/database-replication/transport";
 import type { ReplicaCheckpointSource } from "@tau/db-schema/replication";
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { mobileDeviceName } from "../device-name";
 import { getMobileSettingSnapshot } from "../mobileSettingsBridge";
 import { trackLibraryRequest } from "../ipc-requests";
@@ -35,6 +35,7 @@ import type {
 const snapshotCommands = new Set([
   "replica_snapshot_open",
   "replica_snapshot_read",
+  "replica_snapshot_receipt",
   "replica_snapshot_check",
   "replica_snapshot_release",
 ]);
@@ -480,22 +481,32 @@ async function createWorkerClient(
             if (typeof id !== "string" || !snapshotScopes.has(id))
               throw new Error("REPLICA_REQUEST_INVALID: 快照不属于当前线程");
             snapshotScope = snapshotScopes.get(id);
+            if (data.command === "replica_snapshot_receipt" && mode !== "open")
+              throw new Error("REPLICA_REQUEST_INVALID: 仅普通规划可使用核验回执");
             snapshotPayload =
-              data.command === "replica_snapshot_read"
+              data.command === "replica_snapshot_receipt"
                 ? {
                     scope: snapshotScope,
                     id,
-                    offset: Reflect.get(incoming, "offset"),
-                    length: Reflect.get(incoming, "length"),
+                    expected: Reflect.get(incoming, "expected"),
+                    context: Reflect.get(incoming, "context"),
+                    save: Reflect.get(incoming, "save"),
                   }
-                : data.command === "replica_snapshot_check"
+                : data.command === "replica_snapshot_read"
                   ? {
                       scope: snapshotScope,
                       id,
-                      stamp: Reflect.get(incoming, "stamp"),
-                      mainStamp: Reflect.get(incoming, "mainStamp"),
+                      offset: Reflect.get(incoming, "offset"),
+                      length: Reflect.get(incoming, "length"),
                     }
-                  : { scope: snapshotScope, id };
+                  : data.command === "replica_snapshot_check"
+                    ? {
+                        scope: snapshotScope,
+                        id,
+                        stamp: Reflect.get(incoming, "stamp"),
+                        mainStamp: Reflect.get(incoming, "mainStamp"),
+                      }
+                    : { scope: snapshotScope, id };
           }
         }
         const payload =
@@ -549,12 +560,14 @@ async function createWorkerClient(
           snapshotScope &&
           value &&
           typeof value === "object" &&
-          Reflect.get(value, "status") === "snapshot"
+          ["snapshot", "pages"].includes(Reflect.get(value, "status"))
         ) {
           const id = Reflect.get(value, "id");
           if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id))
             throw new Error("REPLICA_REPLY_INVALID: 快照身份无效");
           snapshotScopes.set(id, structuredClone(snapshotScope));
+          if (Reflect.get(value, "status") === "pages" && !Reflect.has(value, "url"))
+            Reflect.set(value, "url", convertFileSrc("io", "taupages"));
         } else if (data.command === "replica_snapshot_release")
           snapshotScopes.delete(String(Reflect.get(incoming, "id")));
         active();
@@ -626,6 +639,7 @@ async function createWorkerClient(
           const root = await navigator.storage.getDirectory();
           for (const directory of [
             replicaPlanningDirectory(frozen),
+            replicaPlanningDirectory(frozen) + "-pages",
             replicaChangesDirectory(frozen),
           ]) {
             await removeReplicaWorkerDirectory(root, directory);

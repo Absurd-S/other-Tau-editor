@@ -12,6 +12,74 @@ import { trackLibraryRequest } from "./ipc-requests";
 export const replicaPlanningDirectory = (scope: MobileCaptureScope) =>
   `tau-replica-plan-${replicaDiagnosticId(JSON.stringify([scope.database, scope.configuration.generation]))}`;
 
+type ReceiptPort = (
+  expected: string,
+  context: string,
+  save?: string
+) => Promise<{ status: "saved" | "hit" | "miss"; material?: string }>;
+const receiptPorts = new WeakMap<ReplicaDriver, ReceiptPort>();
+
+// 同一会话只保留最新的已确认提交，摘要工作不占用规划队列。
+export function createPageReceipts() {
+  let saved: string | undefined;
+  let pending: { token: string; run: () => Promise<void> } | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let writing = false;
+  const arm = () => {
+    clearTimeout(timer);
+    if (pending?.token === saved) pending = undefined;
+    if (!pending || writing) return;
+    timer = setTimeout(
+      async () => {
+        const task = pending;
+        if (!task) return;
+        pending = undefined;
+        writing = true;
+        try {
+          await task.run();
+        } catch {
+          // 拒绝过期水位或缓存写入失败不改变已经提交的业务结果。
+        } finally {
+          writing = false;
+          arm();
+        }
+      },
+      saved ? 10000 : 1500
+    );
+  };
+  return {
+    async read(driver: ReplicaDriver, token: string, context: string) {
+      const port = receiptPorts.get(driver);
+      if (!port) return;
+      const reply = await port(token, context).catch(() => undefined);
+      if (reply?.status === "hit" && typeof reply.material === "string") {
+        return reply.material;
+      }
+    },
+    accepted(token: string) {
+      saved = token;
+    },
+    schedule(
+      driver: ReplicaDriver,
+      token: string,
+      context: string,
+      encode: () => string | undefined
+    ) {
+      const port = receiptPorts.get(driver);
+      if (!port || token === saved) return;
+      const refresh = pending?.token !== token;
+      pending = {
+        token,
+        async run() {
+          const material = encode();
+          if (material && (await port(token, context, material)).status === "saved") saved = token;
+        },
+      };
+      if (refresh) arm();
+    },
+  };
+}
+
 export async function openMobileReplicaFileSnapshot(
   scope: MobileCaptureScope,
   purpose: "capture" | "receive",
@@ -19,15 +87,151 @@ export async function openMobileReplicaFileSnapshot(
   check: () => void,
   transport: ReplicaInvoke
 ): Promise<{ stamp: string; driver: ReplicaDriver }> {
-  const result = await observeMobileReplicaFileSnapshot(scope, purpose, runtime, check, transport);
-  if (result.status !== "snapshot") throw new Error("REPLICA_SNAPSHOT_INVALID: 原生捕获快照未打开");
-  return result;
+  check();
+  const frozen = structuredClone(scope);
+  const lease = await trackLibraryRequest(
+    transport<{
+      status: string;
+      id: string;
+      url: string;
+      pageSize: number;
+      pages: number;
+      receipt?: boolean;
+      stamp: string;
+    }>("replica_snapshot_open", { payload: { scope: frozen, purpose } }),
+    "replica_snapshot_open"
+  );
+  if (lease?.status !== "pages" || !/^[a-f0-9-]{36}$/.test(lease.id))
+    throw new Error("REPLICA_PAGES_INVALID");
+  const { id, url, pageSize, pages, stamp } = lease;
+  let closed = false;
+  type OverlayFile = Parameters<WasmReplicaRuntime["openPages"]>[1] & {
+    truncate(size: number): void;
+  };
+  let file: OverlayFile | undefined;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    void trackLibraryRequest(
+      transport("replica_snapshot_release", { payload: { scope: frozen, id } }),
+      "replica_snapshot_release"
+    ).catch(error => console.warn("复制页租约释放失败", error));
+  };
+  try {
+    check();
+    if (
+      typeof stamp !== "string" ||
+      !stamp ||
+      stamp.length > 1024 ||
+      !Number.isInteger(pageSize) ||
+      pageSize < 512 ||
+      pageSize > 65536 ||
+      pageSize & (pageSize - 1) ||
+      !Number.isInteger(pages) ||
+      pages < 1 ||
+      pages > 0xfffffffe ||
+      typeof url !== "string" ||
+      !url
+    )
+      throw new Error("REPLICA_PAGES_INVALID");
+    const length = Math.min(256 * 1024, pages * pageSize);
+    const part = await trackLibraryRequest(
+      transport<{ offset: number; bytes: string }>("replica_snapshot_read", {
+        payload: { scope: frozen, id, offset: 0, length },
+      }),
+      "replica_snapshot_read"
+    );
+    check();
+    if (
+      part?.offset !== 0 ||
+      typeof part.bytes !== "string" ||
+      part.bytes.length !== Math.ceil(length / 3) * 4
+    )
+      throw new Error("REPLICA_PAGES_INVALID");
+    const initial = Buffer.from(part.bytes, "base64");
+    if (initial.length !== length) throw new Error("REPLICA_PAGES_INVALID");
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle(replicaPlanningDirectory(frozen) + "-pages", {
+      create: true,
+    });
+    const entry = await dir.getFileHandle(purpose, { create: true });
+    file = await (
+      entry as FileSystemFileHandle & { createSyncAccessHandle(): Promise<OverlayFile> }
+    ).createSyncAccessHandle();
+    file.truncate(0);
+    check();
+    let stale = false;
+    const read = (first: number, count: number) => {
+      if (stale || closed) throw new Error("REPLICA_PAGES_STALE");
+      if (count && (first + count - 1) * pageSize <= length)
+        return new Uint8Array(
+          initial.subarray((first - 1) * pageSize, (first + count - 1) * pageSize)
+        );
+      const xhr = new XMLHttpRequest();
+      xhr.open("GET", url, false);
+      xhr.responseType = "arraybuffer";
+      xhr.timeout = 15000;
+      xhr.setRequestHeader("x-tau-pages", JSON.stringify([id, first, count]));
+      xhr.send();
+      if (xhr.status === 409) stale = true;
+      if (xhr.status === 200 && !count && !xhr.response) return new Uint8Array();
+      if (
+        xhr.status !== 200 ||
+        !(xhr.response instanceof ArrayBuffer) ||
+        xhr.response.byteLength !== pageSize * count
+      )
+        throw new Error(stale ? "REPLICA_PAGES_STALE" : "REPLICA_PAGES_IO");
+      return new Uint8Array(xhr.response);
+    };
+    const driver = runtime.openPages(
+      {
+        pageSize,
+        pages,
+        read,
+        close,
+        valid() {
+          if (stale || closed) return false;
+          try {
+            read(1, 0);
+            return true;
+          } catch (error) {
+            if (stale) return false;
+            throw error;
+          }
+        },
+      },
+      file
+    );
+    if (purpose === "receive" && lease.receipt) {
+      receiptPorts.set(driver, async (expected, context, save) => {
+        check();
+        if (closed) throw new Error("REPLICA_PAGES_STALE");
+        const command = "replica_snapshot_receipt";
+        return trackLibraryRequest(
+          transport<Awaited<ReturnType<ReceiptPort>>>(command, {
+            payload: { scope: frozen, id, expected, context, save },
+          }),
+          command
+        );
+      });
+    }
+    return { stamp, driver };
+  } catch (error) {
+    if (!closed) {
+      try {
+        file?.close();
+      } finally {
+        close();
+      }
+    }
+    throw error;
+  }
 }
 
 /** 原生只交付所属作用域的不可变字节；WASM副本通过原CAS水位提交。 */
 export async function observeMobileReplicaFileSnapshot(
   scope: MobileCaptureScope,
-  purpose: "bootstrap" | "capture" | "receive" | "upgrade" | "retention",
+  purpose: "bootstrap" | "upgrade" | "retention",
   runtime: WasmReplicaRuntime,
   check: () => void,
   transport: ReplicaInvoke

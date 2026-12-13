@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import { spawn, spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
@@ -179,7 +180,9 @@ export function nativeResourcePort(
     });
   });
   let tail: Promise<unknown> = Promise.resolve();
-  return {
+  let pages: ReturnType<typeof createServer> | undefined;
+  const port = {
+    pid: child.pid,
     get running() {
       return !closed;
     },
@@ -216,13 +219,54 @@ export function nativeResourcePort(
           })
       );
       tail = task.catch(() => undefined);
-      return task;
+      return task.then(async value => {
+        if (
+          !value ||
+          typeof value !== "object" ||
+          Reflect.get(value, "status") !== "pages" ||
+          Reflect.has(value, "url")
+        )
+          return value;
+        if (!pages) {
+          pages = createServer(async (request, response) => {
+            response.setHeader("Access-Control-Allow-Origin", "*");
+            response.setHeader("Access-Control-Allow-Headers", "x-tau-pages");
+            response.setHeader("Access-Control-Max-Age", "600");
+            response.setHeader("Cache-Control", "no-store");
+            if (request.method === "OPTIONS") return response.end();
+            try {
+              const range = JSON.parse(String(request.headers["x-tau-pages"]));
+              const data = await port.request<string>({ action: "pagesRead", range });
+              response.end(Buffer.from(data, "base64"));
+            } catch {
+              response.writeHead(409).end();
+            }
+          });
+          const server = pages;
+          await new Promise<void>((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(0, "127.0.0.1", resolve);
+          });
+        }
+        const address = pages.address();
+        if (!address || typeof address === "string") throw new Error("page bridge unavailable");
+        return Object.assign(value, { url: "http://127.0.0.1:" + address.port + "/pages" });
+      });
+    },
+    async crash() {
+      await tail;
+      if (!options?.executable || !child.kill("SIGKILL"))
+        throw new Error("fixture did not terminate");
+      await exited;
+      pages?.close();
     },
     async close() {
       await tail;
+      pages?.close();
       if (!closed) child.stdin.end(JSON.stringify({ action: "stop" }) + "\n");
       const code = await exited;
       if (code !== 0) throw failure ?? new Error(`native resource peer exited ${code}`);
     },
   };
+  return port;
 }

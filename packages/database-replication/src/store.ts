@@ -27,6 +27,7 @@ import {
   readLogicalRows,
   readObject,
   readReference,
+  readSqlValue,
   readReplicaCheckpointIdentity,
   readReplicaPublicationFrame,
   readReplicaPublicationGroup,
@@ -72,7 +73,11 @@ import {
   chunkedBlobPublicationPolicy,
   combineChunkedPublicationPolicy,
 } from "./chunked-blobs";
-import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
+import {
+  CodecRowAdmissions,
+  codecAdmissionChanges,
+  type ReplicaRowAddress,
+} from "./codec-admissions";
 import { ReplicaConstraintPlanner } from "./constraint-planner";
 import { createHash, randomUUID } from "./crypto";
 import {
@@ -84,7 +89,12 @@ import {
 } from "./diagnostics";
 import { ReplicaApplyError, ReplicaDriver, type CapturedRow, type NativeScalar } from "./driver";
 import { ReplicaEventWindow, type EventWindowLimits } from "./event-window";
-import { createFactMirror, syncFactProjections, syncFactSequences } from "./fact-mirror";
+import {
+  createFactMirror,
+  forkFactMirror,
+  syncFactProjections,
+  syncFactSequences,
+} from "./fact-mirror";
 import type { ReplicaFieldOriginal, ReplicaFieldOriginalRequest } from "./field-original";
 import {
   readTransferReceipt,
@@ -104,6 +114,7 @@ import {
 } from "./large-field";
 import { findLocalAdoption, stageLocalOriginals, type LocalAdoption } from "./local-adoption";
 import { LocalRows } from "./local-rows";
+import { checkPageForeignKeys } from "./page-foreign-keys";
 import { encodeStoredKey } from "./stored-values";
 import { createConstraintChangeCheck, createReplicaConstraintScope } from "./constraint-validation";
 import {
@@ -229,7 +240,35 @@ export interface ReplicaCommitted {
 export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
+// 只在同一工作线程、同一活动库代次的一对捕获与接收端点间共享。
+interface PageSession {
+  check(): void;
+  yieldToHost(): Promise<void>;
+  scope(): string;
+  receipts?: {
+    read(driver: ReplicaDriver, token: string, context: string): Promise<string | undefined>;
+    accepted(token: string): void;
+    schedule(
+      driver: ReplicaDriver,
+      token: string,
+      context: string,
+      encode: () => string | undefined
+    ): void;
+  };
+}
+interface PageVerification {
+  token: string;
+  scope: string;
+  revision: bigint;
+  excluded: ReadonlyMap<string, ReplicaRowAddress>;
+  localTables: ReadonlySet<string>;
+  replayRequired: boolean;
+  admissions: boolean;
+}
+const pageVerifications = new WeakMap<PageSession, PageVerification>();
+
 export interface ReplicaStoreOptions {
+  readonly pageSession?: PageSession;
   readonly onBootstrapProgress?: import("./progress").ReplicaProgressListener;
   readonly metadataStorage?: 2;
   readonly verificationScope?: () => string;
@@ -425,6 +464,11 @@ export class ReplicaStore {
   #projectionScope: string | undefined;
   #verifiedFactsStamp: string | undefined;
   #factMirror: ReplicaDriver | undefined;
+  readonly #pageSession?: PageSession;
+  readonly #pageScope?: string;
+  #cleanMetadataStamp?: string;
+  #excluded?: ReadonlyMap<string, ReplicaRowAddress>;
+  #pageLocalTables?: ReadonlySet<string>;
   // 桌面规划线程接续已提交的事实。仅同步回退时补齐主线程镜像，超出预算则重新核验。
   readonly #mirrorTails = new WeakMap<
     ReplicaDriver,
@@ -473,6 +517,10 @@ export class ReplicaStore {
     historicalCodecs: ReplicaCodecs
   ) {
     this.#configuration = structuredClone(configuration);
+    if (driver.pages && options.pageSession) {
+      this.#pageSession = options.pageSession;
+      this.#pageScope = options.pageSession.scope();
+    }
     this.#backgroundPlan = options.backgroundPlan;
     this.#incrementalPlanner = options.incrementalPlanner;
     this.#onReconcileNeeded = options.onReconcileNeeded;
@@ -1133,6 +1181,10 @@ export class ReplicaStore {
         this.driver.db.prepare("UPDATE replica_state SET checkpoint=? WHERE id='main'").run(bytes);
       })()
     );
+  }
+  publicationCheckpointHeader() {
+    const bytes = this.state().checkpoint;
+    return decodeReplicaCheckpoint(bytes, this.#history.frameProfile(bytes));
   }
   publicationCheckpointSource(): ReplicaCheckpointSource {
     const bytes = this.state().checkpoint;
@@ -2378,9 +2430,16 @@ export class ReplicaStore {
     return this.#peers;
   }
   private metadataMutation<T>(body: () => T): T {
-    const owned = this.#verifiedFactsStamp === this.driver.stamp();
+    const before = this.driver.stamp();
     const result = body();
-    if (owned) this.#verifiedFactsStamp = this.driver.stamp();
+    if (before === this.#verifiedFactsStamp) {
+      this.#verifiedFactsStamp = this.driver.stamp();
+      if (
+        this.#pageSession &&
+        (before === this.#reconciledStamp || before === this.#cleanMetadataStamp)
+      )
+        this.#cleanMetadataStamp = this.#verifiedFactsStamp;
+    }
     return result;
   }
   retirement(): string | undefined {
@@ -2700,6 +2759,193 @@ export class ReplicaStore {
       this.#eventWindow?.clear();
       return this.prepareOnce(false, error.adoption);
     }
+  }
+  private pageVerification() {
+    const session = this.#pageSession;
+    if (!session || session.scope() !== this.#pageScope) return;
+    const proof = pageVerifications.get(session);
+    return proof?.scope === canonicalJson([this.configuration, this.profile.hash, this.#pageScope])
+      ? proof
+      : undefined;
+  }
+  get verifiedPageToken() {
+    return this.pageVerification()?.token;
+  }
+  private receiptContext() {
+    return canonicalJson([
+      this.#pageScope,
+      this.configuration,
+      this.profile.hash,
+      this.protocolEpoch,
+      this.compatibleReadEpochs,
+    ]);
+  }
+  /** 只恢复原生完整映像已核对的事实。收件、等待条件与投影仍走正常协调。 */
+  async restorePageReceipt(token: string): Promise<void> {
+    const session = this.#pageSession;
+    if (
+      !session?.receipts ||
+      this.#verifiedFactsStamp ||
+      this.#factMirror ||
+      this.driver.db.inTransaction ||
+      session.scope() !== this.#pageScope
+    )
+      return;
+    const stamp = this.driver.stamp();
+    const material = await session.receipts.read(this.driver, token, this.receiptContext());
+    session.check();
+    if (
+      !material ||
+      material.length > 512 * 1024 ||
+      session.scope() !== this.#pageScope ||
+      stamp !== this.driver.stamp() ||
+      !this.driver.pages?.valid()
+    )
+      return;
+    const state = this.state();
+    if (state.profile_hash !== this.profile.hash) return;
+    try {
+      const data = readObject(JSON.parse(material));
+      if (
+        data.revision !== String(state.revision) ||
+        !Array.isArray(data.excluded) ||
+        typeof data.admissions !== "boolean"
+      )
+        return;
+      const local = new LocalRows(
+        this.driver.db,
+        this.profile,
+        this.codecs,
+        undefined,
+        this.#localScope
+      );
+      const excluded = new Map<string, ReplicaRowAddress>();
+      for (const id of data.excluded) {
+        if (typeof id !== "string" || excluded.has(id)) return;
+        const [name, values] = JSON.parse(id);
+        if (!local.tables.has(name) || !Array.isArray(values)) return;
+        const table = replicationTable(this.profile, name);
+        const key = values.map(readSqlValue);
+        if (
+          key.length !== table.primaryKey.length ||
+          localKey(name, key) !== id ||
+          this.rowStorage.binding(name, key)
+        )
+          return;
+        const row = local.read(table, key.map(bindValue));
+        if (!row || !local.isLocal(table, row)) return;
+        excluded.set(id, { table: name, key });
+      }
+      this.#factMirror = forkFactMirror(this.driver, this.profile, excluded.values());
+      this.#excluded = excluded;
+      this.#pageLocalTables = local.tables;
+      this.#verifiedFactsStamp = stamp;
+      this.#publicationReplayRequired = false;
+      if (data.admissions) this.#admissions.restoreVerifiedImage();
+      session.receipts.accepted(token);
+    } catch {
+      // 缓存损坏或不再适用时，仍须从原库完成物化对账。
+      return;
+    }
+  }
+  /** 仅可用于刚打开的原生观察，或按连续尾段全部逆放得到的准确前值。 */
+  restorePageFacts(token: string): void {
+    const proof = this.pageVerification();
+    if (!proof || proof.token !== token || this.#factMirror || this.#verifiedFactsStamp) return;
+    const state = this.state();
+    if (
+      state.profile_hash !== this.profile.hash ||
+      state.revision !== proof.revision ||
+      this.driver.db.inTransaction
+    )
+      return;
+    this.#factMirror = forkFactMirror(this.driver, this.profile, proof.excluded.values());
+    this.#excluded = proof.excluded;
+    this.#pageLocalTables = proof.localTables;
+    this.#verifiedFactsStamp = this.driver.stamp();
+    this.#publicationReplayRequired = proof.replayRequired;
+    if (proof.admissions) this.#admissions.restoreVerifiedImage();
+  }
+  /** 只记录未修改的来源或已获原生成功回执的完整水位，绝不为部分捕获签发证明。 */
+  confirmPageFacts(token: string): void {
+    const session = this.#pageSession;
+    if (
+      !session ||
+      !token ||
+      !this.#excluded ||
+      !this.#pageLocalTables ||
+      !this.#factMirror ||
+      this.#closed ||
+      this.#depth ||
+      this.driver.db.inTransaction ||
+      this.#verifiedFactsStamp !== this.driver.stamp() ||
+      this.#pageScope !== session.scope() ||
+      this.#factMirror.db.inTransaction ||
+      this.#factMirror.db.pragma("foreign_keys", { simple: true }) !== 1n
+    )
+      return;
+    const state = this.state();
+    if (
+      state.profile_hash !== this.profile.hash ||
+      state.source_id !== this.configuration.source ||
+      state.actor_id !== this.configuration.actor ||
+      state.epoch !== this.configuration.epoch
+    )
+      return;
+    const proof: PageVerification = {
+      token,
+      scope: canonicalJson([this.configuration, this.profile.hash, this.#pageScope]),
+      revision: state.revision,
+      excluded: this.#excluded,
+      localTables: this.#pageLocalTables,
+      replayRequired: this.#publicationReplayRequired,
+      admissions: !!this.#admissions.snapshot(),
+    };
+    pageVerifications.set(session, proof);
+    if (
+      session.receipts &&
+      !proof.replayRequired &&
+      !this.#projections.pending &&
+      (this.#verifiedFactsStamp === this.#reconciledStamp ||
+        this.#verifiedFactsStamp === this.#cleanMetadataStamp)
+    ) {
+      session.receipts.schedule(this.driver, token, this.receiptContext(), () => {
+        const excluded: string[] = [];
+        let length = 0;
+        for (const id of proof.excluded.keys()) {
+          length += id.length + 3;
+          if (length > 512 * 1024) return;
+          excluded.push(id);
+        }
+        const material = JSON.stringify({
+          revision: String(proof.revision),
+          admissions: proof.admissions,
+          excluded,
+        });
+        return encodeUtf8(material).length <= 512 * 1024 ? material : undefined;
+      });
+    }
+  }
+  async preparePageFacts(): Promise<void> {
+    const session = this.#pageSession;
+    if (!session || (this.#factMirror && this.#verifiedFactsStamp === this.driver.stamp())) return;
+    if (this.driver.db.inTransaction) throw new Error("分页核验需要空闲连接");
+    const stamp = this.driver.stamp();
+    let slice = Date.now();
+    // 迭代器和临时证明只占用串行规划器的私有连接，原库每次取页即结束读事务。
+    let count = 0;
+    for (const rows of this.auditFacts(this.rowStorage.scanCurrentPages(2))) {
+      count += rows;
+      if (count > rows && Date.now() - slice < 12) continue;
+      await session.yieldToHost();
+      session.check();
+      slice = Date.now();
+    }
+    session.check();
+    if (this.driver.stamp() !== stamp || !this.driver.pages?.valid())
+      throw new Error("REPLICA_PAGES_STALE");
+    this.#verifiedFactsStamp = stamp;
+    this.diagnostics.emit("lifecycle", "prepared", { role: this.#diagnosticRole, count });
   }
   private verifyStoredFacts(): void {
     const audit = this.auditFacts();
@@ -3031,9 +3277,26 @@ export class ReplicaStore {
       this.#localScope,
       pages
     );
-    this.#factMirror = createFactMirror(this.driver, this.profile, (table, values) =>
-      local.isKnownLocal(table, values)
-    );
+    if (this.driver.pages) {
+      const excluded = new Map<string, ReplicaRowAddress>();
+      for (const { table, key } of local.knownAddresses()) {
+        const values = key.map(sqlValue);
+        excluded.set(localKey(table.name, values), { table: table.name, key: values });
+      }
+      const fork = forkFactMirror(this.driver, this.profile, excluded.values());
+      try {
+        yield* checkPageForeignKeys(fork.db, this.profile);
+        this.#factMirror = fork;
+        this.#excluded = excluded;
+        this.#pageLocalTables = local.tables;
+      } finally {
+        if (this.#factMirror !== fork) fork.close();
+      }
+    } else {
+      this.#factMirror = createFactMirror(this.driver, this.profile, (table, values) =>
+        local.isKnownLocal(table, values)
+      );
+    }
   }
   private prepareOnce(
     allowWindow: boolean,
@@ -3255,7 +3518,8 @@ export class ReplicaStore {
       this.#localScope,
       adoption?.bindings,
       this.#readAdmission,
-      incremental && !adoption && !this.#publicationReplayRequired ? this.#admissions : undefined
+      incremental && !adoption && !this.#publicationReplayRequired ? this.#admissions : undefined,
+      !!mirror.pages && !adoption
     );
     let capturing = false,
       saved = false;
@@ -3952,6 +4216,47 @@ export class ReplicaStore {
     }
     this.#projections.invalidate(preserveFacts ? changedTables : undefined);
   }
+  // 私有地址随核验结果一起交接。已签发的地址集合不能被后续未提交候选改写。
+  private updatePageExclusions(bytes: Uint8Array, promoted: readonly IdentityBinding[]) {
+    const original = this.#excluded;
+    if (!original || !this.#pageLocalTables?.size || (!bytes.length && !promoted.length))
+      return false;
+    let next: Map<string, ReplicaRowAddress> | undefined;
+    const edit = () => (next ??= new Map(original));
+    for (const binding of promoted) {
+      const id = localKey(binding.ref.table, binding.local);
+      if (original.has(id) && this.rowStorage.binding(binding.ref.table, binding.local))
+        edit().delete(id);
+    }
+    let refresh = false;
+    if (bytes.length) {
+      const changes = this.driver.inspect(bytes);
+      const local = new LocalRows(
+        this.driver.db,
+        this.profile,
+        this.codecs,
+        undefined,
+        this.#localScope
+      );
+      for (const address of codecAdmissionChanges(this.profile, changes)) {
+        if (!local.tables.has(address.table)) continue;
+        const id = localKey(address.table, address.key);
+        if (original.has(id)) refresh = true;
+        const table = replicationTable(this.profile, address.table);
+        const binding = this.rowStorage.binding(table.name, address.key);
+        const row = !binding && local.read(table, address.key.map(bindValue));
+        if (!row) {
+          if (original.has(id)) edit().delete(id);
+          continue;
+        }
+        if (!local.isLocal(table, row)) throw new Error("分页观察缺少事实身份");
+        edit().set(id, address);
+        refresh = true;
+      }
+    }
+    if (next) this.#excluded = next;
+    return refresh;
+  }
   private updateFactMirror(
     bytes: Uint8Array,
     projections: readonly CapturedRow[] = [],
@@ -3982,12 +4287,16 @@ export class ReplicaStore {
         else this.#incrementalPlanner.advance(mirror, bytes, projections);
         return;
       }
+      const refreshPrivate = this.updatePageExclusions(bytes, [
+        ...retained,
+        ...(adoption?.bindings ?? []),
+      ]);
       mirror.db.transaction(() => {
         if (adoption) {
           mirror.db.pragma("defer_foreign_keys=ON");
           stageLocalOriginals(mirror, this.profile, adoption.rows);
         }
-        if (retained.length) {
+        if (retained.length || refreshPrivate) {
           const addresses = new Map(
             retained.map(binding => [
               localKey(binding.ref.table, binding.local),

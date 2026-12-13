@@ -381,6 +381,44 @@ fn scoped_writes_recheck_live_source_and_structure_after_cached_ddl_rollback() {
         .contains("DATABASE_REPLACED"));
 }
 
+// 大库评测走生产的二进制读页处理器，避免每页经标准输入输出做 JSON 和 Base64 转换。
+fn page_benchmark_bridge() -> String {
+    use http_body_util::Full;
+    use hyper::{server::conn::http1, service::service_fn, Request};
+    use hyper_util::rt::TokioIo;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}/io", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            while let Ok((socket, _)) = listener.accept().await {
+                let _ = socket.set_nodelay(true);
+                tokio::spawn(async move {
+                    let service =
+                        service_fn(|request: Request<hyper::body::Incoming>| async move {
+                            let reply = super::super::replica_snapshot::pages::respond(
+                                "main",
+                                request.map(|_| Vec::new()),
+                            );
+                            Ok::<_, std::convert::Infallible>(
+                                reply.map(|bytes| Full::new(bytes::Bytes::from(bytes))),
+                            )
+                        });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+    });
+    url
+}
+
 #[test]
 #[ignore = "requires isolated persistent database and serialized native capture requests"]
 fn native_capture_ports() {
@@ -390,6 +428,8 @@ fn native_capture_ports() {
     let path = std::path::PathBuf::from(std::env::var("TAU_NATIVE_CAPTURE_DB").unwrap());
     let mut db = super::super::main_connection::MainConnection::open(&path).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let page_url =
+        (std::env::var("TAU_FACT_PAGE_BENCH").as_deref() == Ok("1")).then(page_benchmark_bridge);
     let mut join_commit_failure = false;
     for line in std::io::stdin().lock().lines() {
         let input: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -839,6 +879,23 @@ fn native_capture_ports() {
                 }
                 result
             }
+            "pagesRead" => {
+                let (id, first, count): (String, u32, u32) =
+                    serde_json::from_value(input["range"].clone()).map_err(|e| e.to_string())?;
+                let bytes = super::super::replica_snapshot::pages::read("main", &id, first, count)?;
+                Ok(json!(STANDARD.encode(bytes)))
+            }
+            "snapshotReceipt" => {
+                let request =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                let directory = path
+                    .parent()
+                    .ok_or("fixture root missing")?
+                    .join("replica-verification");
+                super::super::replica_snapshot::receipt::run(request, "main", &directory, || {
+                    Ok(&db)
+                })
+            }
             "snapshotInventory" => Ok(json!(super::super::replica_snapshot::active_count()?)),
             "snapshotOpen" => {
                 if input["payload"]["scope"]["database"] != "library" {
@@ -846,6 +903,18 @@ fn native_capture_ports() {
                 }
                 let request =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                if matches!(
+                    input["payload"]["purpose"].as_str(),
+                    Some("capture" | "receive")
+                ) {
+                    let mut opened =
+                        super::super::replica_snapshot::pages::open(&db, &request, "main")?;
+                    if let Some(url) = &page_url {
+                        opened["url"] = json!(url);
+                        opened["receipt"] = json!(input["payload"]["purpose"] == "receive");
+                    }
+                    return Ok(opened);
+                }
                 let value = if input["payload"]["purpose"] == "retention" {
                     let _cache = crate::collaboration::CACHE_WRITE_LOCK
                         .lock()

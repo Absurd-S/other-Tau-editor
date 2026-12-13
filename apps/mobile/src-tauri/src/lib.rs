@@ -58,6 +58,10 @@ static SQLITE_VEC_INIT: Once = Once::new();
 
 fn init_sqlite_extensions() {
     SQLITE_VEC_INIT.call_once(|| unsafe {
+        assert_eq!(
+            sqlite3_auto_extension(Some(database::replica_snapshot::pages::restrict_dbpage)),
+            rusqlite::ffi::SQLITE_OK
+        );
         sqlite3_auto_extension(Some(std::mem::transmute(sqlite3_vec_init as *const ())));
     });
 }
@@ -92,6 +96,12 @@ pub fn run() {
     init_sqlite_extensions();
 
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("taupages", |context, request, responder| {
+            let owner = context.webview_label().to_owned();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(database::replica_snapshot::pages::respond(&owner, request));
+            });
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_native_speech::init())
         .plugin(tauri_plugin_native_record::init())
@@ -99,6 +109,7 @@ pub fn run() {
         .plugin(tauri_plugin_local_notify::init())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
+                database::replica_snapshot::pages::release_window(window.label());
                 let _ = database::replica_library_bootstrap::release_window(window.label());
             }
         })
@@ -270,6 +281,7 @@ pub fn run() {
             database::replica_exchange::replica_endpoint,
             database::replica_snapshot::replica_snapshot_open,
             database::replica_snapshot::replica_snapshot_read,
+            database::replica_snapshot::receipt::replica_snapshot_receipt,
             database::replica_snapshot::replica_snapshot_check,
             database::replica_resource_gc::replica_resource_gc,
             database::replica_snapshot::replica_snapshot_release,

@@ -24,6 +24,7 @@ import {
 } from "./codec-admissions";
 import { LocalRows } from "./local-rows";
 import { ConstraintValidation } from "./constraint-validation";
+import { pageForeignKeysValid } from "./page-foreign-keys";
 import {
   bindValue,
   PhysicalRows,
@@ -58,7 +59,8 @@ export class ReplicaConstraintPlanner {
     localScope?: ReplicaLocalScope,
     localAdoptions: readonly IdentityBinding[] = [],
     readAdmission?: ReplicaAdmissionRead,
-    verified?: CodecRowAdmissions
+    verified?: CodecRowAdmissions,
+    private readonly verifiedPageMirror = false
   ) {
     this.#validation = new ConstraintValidation(driver, profile);
     const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
@@ -241,16 +243,23 @@ export class ReplicaConstraintPlanner {
             )
             .run(...values.map(value => (isReplicaBytes(value) ? Buffer.from(value) : value)));
         }
+        const unchanged =
+          this.verifiedPageMirror &&
+          (!this.#initialized || current) &&
+          addresses.length === dirty.size &&
+          pageForeignKeysValid(database, this.profile, addresses);
         const foreignKeys = (
-          tables
-            ? [...tables].flatMap(
-                table =>
-                  database.pragma(`foreign_key_check(${quoteIdentifier(table)})`) as Record<
-                    string,
-                    unknown
-                  >[]
-              )
-            : database.pragma("foreign_key_check")
+          unchanged
+            ? []
+            : tables
+              ? [...tables].flatMap(
+                  table =>
+                    database.pragma(`foreign_key_check(${quoteIdentifier(table)})`) as Record<
+                      string,
+                      unknown
+                    >[]
+                )
+              : database.pragma("foreign_key_check")
         ) as Record<string, unknown>[];
         if (foreignKeys.length) {
           diagnosticReason = "SQLITE_CONSTRAINT_FOREIGNKEY";

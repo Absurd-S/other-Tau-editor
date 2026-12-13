@@ -128,17 +128,30 @@ export function* auditStoredReplicaFacts(
       yield page.length;
     }
     for (const table of profile.tables) {
-      let actual = driver.db
-        .prepare(`SELECT count(*) FROM ${quoteIdentifier(table.name)}`)
-        .pluck()
-        .get() as bigint;
+      let actual = 0n;
+      if (driver.pages) {
+        // SQLite 的 count(*) 快路径会在一次 step 中同步读取整棵树。
+        const rows = driver.db.prepare(`SELECT 1 FROM ${quoteIdentifier(table.name)}`).iterate();
+        for (const value of rows) {
+          if (!value) throw mismatch(table.name);
+          if (++actual % 32n === 0n) yield 0;
+        }
+      } else {
+        actual = driver.db
+          .prepare(`SELECT count(*) FROM ${quoteIdentifier(table.name)}`)
+          .pluck()
+          .get() as bigint;
+      }
       // 已证明事实主键单射；总数相等时无需再次遍历不可变流水。
       if (actual !== (counts.get(table.name) ?? 0n) && local.tables.has(table.name)) {
         actual = 0n;
+        let visited = 0;
         for (const row of driver.db
           .prepare(`SELECT * FROM ${quoteIdentifier(table.name)}`)
-          .iterate() as Iterable<Record<string, NativeScalar>>)
+          .iterate() as Iterable<Record<string, NativeScalar>>) {
           if (!local.isLocal(table, row)) actual++;
+          if (driver.pages && ++visited % 8 === 0) yield 0;
+        }
       }
       if (actual !== (counts.get(table.name) ?? 0n)) throw mismatch(table.name);
     }

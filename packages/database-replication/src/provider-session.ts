@@ -18,6 +18,7 @@ interface Watch {
 export class ReplicaProviderSession implements ReplicaObjectProvider {
   private provider: Provider | undefined;
   private opening: Promise<Provider> | undefined;
+  private watchAttempt: Promise<Provider> | undefined;
   private closing: Promise<void> | undefined;
   private closed = false;
   private permanent = false;
@@ -142,6 +143,10 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
   private request<T>(body: (provider: Provider) => Promise<T>): Promise<T> {
     const task = (async () => {
       this.check();
+      // 订阅可能在本机规划期间就已连接失败。首个传输请求必须观察同一次尝试。
+      const attempt = this.watchAttempt;
+      this.watchAttempt = undefined;
+      if (attempt) await attempt;
       const provider = await this.open();
       this.check();
       const result = await body(provider);
@@ -203,16 +208,25 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
     this.watches.add(watch);
     try {
       if (this.provider) this.bind(watch, this.provider);
-      else
-        void this.open().catch(() => {
-          if (!this.closed && this.watches.has(watch)) state?.("disconnected");
-        });
+      else {
+        const attempt = this.watchAttempt ?? this.open();
+        if (!this.pending.size) this.watchAttempt = attempt;
+        void attempt.then(
+          () => {
+            if (this.watchAttempt === attempt) this.watchAttempt = undefined;
+          },
+          () => {
+            if (!this.closed && this.watches.has(watch)) state?.("disconnected");
+          }
+        );
+      }
     } catch (error) {
       this.watches.delete(watch);
       throw error;
     }
     return () => {
       this.watches.delete(watch);
+      if (!this.watches.size) this.watchAttempt = undefined;
       const stop = watch.stop;
       watch.stop = undefined;
       try {
@@ -230,6 +244,7 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
       this.controller.abort();
       const failures = this.unbind();
       this.watches.clear();
+      this.watchAttempt = undefined;
       await Promise.allSettled([...this.pending, this.opening]);
       const provider = this.provider;
       this.provider = undefined;

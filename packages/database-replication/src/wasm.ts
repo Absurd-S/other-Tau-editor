@@ -15,6 +15,7 @@ import {
   type ReplicaChangesetRead,
 } from "./driver";
 import { standaloneImage } from "./physical";
+import { installPageVfs, type ReplicaPageFile, type ReplicaPageSource } from "./page-vfs";
 
 type RawText = {
   sqlite3_column_text(statement: number, column: number): number;
@@ -24,6 +25,26 @@ type RawText = {
 /** WASM只持有隔离规划映像；用户库由宿主的耐久原生事务负责。 */
 export class WasmReplicaRuntime {
   private readonly files = new Set<string>();
+  private pages?: ReturnType<typeof installPageVfs>;
+  openPages(source: ReplicaPageSource, file: ReplicaPageFile): ReplicaDriver {
+    const path = this.fileName();
+    this.pages ??= installPageVfs(this.sqlite);
+    this.pages.mount(path, source, file);
+    return this.openPagedDatabase(path);
+  }
+  private openPagedDatabase(path: string) {
+    try {
+      return this.openDatabase(undefined, path);
+    } catch (error) {
+      this.releaseFile(path);
+      throw error;
+    }
+  }
+  openHandle(path: string) {
+    if (this.pages?.has(path)) return this.pages.open(path);
+    if (!this.planningPool) throw new Error("REPLICA_PLANNING_REQUIRED");
+    return new this.planningPool.OpfsSAHPoolDb(path);
+  }
   private constructor(
     readonly sqlite: Sqlite3Static,
     readonly planningPool?: SAHPoolUtil
@@ -75,11 +96,14 @@ export class WasmReplicaRuntime {
     return this.files.size;
   }
   releaseFile(name: string): void {
-    this.planningPool?.unlink(name);
+    if (this.pages?.has(name)) this.pages.unlink(name);
+    else this.planningPool?.unlink(name);
     this.files.delete(name);
   }
   async closePlanningFiles(): Promise<void> {
     if (this.files.size) throw new Error("REPLICA_PLANNING_BUSY: 规划连接尚未关闭");
+    this.pages?.close();
+    this.pages = undefined;
     await this.planningPool?.removeVfs();
   }
   async openFile(
@@ -153,6 +177,19 @@ export class WasmReplicaRuntime {
         return this.open(isReplicaBytes(value) ? value : undefined);
       },
       scratch: () => this.open(),
+      ...(name && this.pages?.has(name)
+        ? {
+            pages: {
+              fork: () => {
+                const child = this.fileName();
+                if (!this.pages) throw new Error("REPLICA_PAGES_CLOSED");
+                this.pages.fork(name, child);
+                return this.openPagedDatabase(child);
+              },
+              valid: () => this.pages?.valid(name) ?? false,
+            },
+          }
+        : {}),
       stamp: () => database.stamp(),
       readTables: () => {
         throw new Error("WASM规划不提供宿主查询依赖采集");
@@ -180,10 +217,7 @@ class WasmDatabase {
   ) {
     this.name = name ?? ":memory:";
     this.memory = !name;
-    this.handle =
-      name && runtime.planningPool
-        ? new runtime.planningPool.OpfsSAHPoolDb(name)
-        : new runtime.sqlite.oo1.DB(":memory:", "c");
+    this.handle = name ? runtime.openHandle(name) : new runtime.sqlite.oo1.DB(":memory:", "c");
     if (name) {
       try {
         this.handle.exec("PRAGMA cache_size=-8192;PRAGMA journal_size_limit=0");

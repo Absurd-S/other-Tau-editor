@@ -11,7 +11,7 @@ import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { invoke } from "@tauri-apps/api/core";
 import { trackLibraryRequest } from "./ipc-requests";
 import { createMobileDeltaSpool, transferMobileReplicaChanges } from "./replica-changeset-transfer";
-import { openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
+import { createPageReceipts, openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
 
 export interface MobileCaptureScope {
   readonly database: string;
@@ -36,9 +36,37 @@ export async function createMobileCapturePlanner(
   };
   const runtime = planningRuntime ?? (await WasmReplicaRuntime.create({ wasmUrl }));
   check();
+  // 每次让出都排到新的消息任务，避免连续嵌套定时器的最小延迟。
+  const yieldToHost = () =>
+    new Promise<void>(resolve => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        channel.port2.close();
+        resolve();
+      };
+      channel.port2.postMessage(null);
+    });
+  const storeOptions = {
+    ...options.storeOptions,
+    pageSession: runtime.planningPool
+      ? {
+          check,
+          yieldToHost,
+          receipts: createPageReceipts(),
+          scope: () =>
+            JSON.stringify([
+              frozen.database,
+              frozen.configuration.generation,
+              options.storeOptions?.verificationScope?.(),
+              new Date().getTimezoneOffset(),
+            ]),
+        }
+      : undefined,
+  };
   const access: CapturedSourceAccess = {
     localInverse: true,
-    yieldToHost: () => new Promise<void>(resolve => setTimeout(resolve, 0)),
+    yieldToHost,
     ...(runtime.planningPool && (options.storeOptions?.protocolEpoch ?? 1) >= 1
       ? {
           stream: {
@@ -107,8 +135,10 @@ export async function createMobileCapturePlanner(
   };
   return {
     runtime,
+    storeOptions,
     planner: new CapturedSourcePlanner(access, {
       ...options,
+      storeOptions,
       configuration: frozen.configuration,
       createDriver: image => runtime.open(image),
     }),

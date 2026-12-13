@@ -34,6 +34,7 @@ export interface ReplicaDriverRuntime {
   command(name: string, input?: unknown): unknown;
   fork(input?: string | Uint8Array): ReplicaDriver;
   scratch?(): ReplicaDriver;
+  readonly pages?: { fork(): ReplicaDriver; valid(): boolean };
   stamp(): string;
   readTables<T>(body: () => T): { value: T; tables: readonly string[] };
 }
@@ -50,6 +51,9 @@ export class ReplicaDriver {
   }
   fork(input?: string | Uint8Array): ReplicaDriver {
     return this.runtime.fork(input);
+  }
+  get pages() {
+    return this.runtime.pages;
   }
   scratch(): ReplicaDriver {
     return this.runtime.scratch?.() ?? this.fork();

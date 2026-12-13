@@ -143,7 +143,7 @@ export class PlannedReplicaEndpoint {
   async initialize(checkpoint?: ReplicaCheckpoint): Promise<void> {
     await this.mutate(async store => {
       this.profile = store.profile;
-      this.#checkpoint = store.publicationCheckpointSource().header;
+      this.#checkpoint = store.publicationCheckpointHeader();
       this.#history = new ReplicaProfileHistory(
         store.driver,
         store.profile,
@@ -179,7 +179,10 @@ export class PlannedReplicaEndpoint {
     return this.mutate(store => store.flushPublications(limit));
   }
   refreshProjections(): Promise<void> {
-    return this.mutate(store => store.refreshProjections());
+    return this.mutate(async store => {
+      await store.preparePageFacts();
+      store.refreshProjections();
+    });
   }
   admitMaintenancePublication(input: unknown): Promise<ReplicaAdmittedPublication> {
     const frozen = structuredClone(input);
@@ -193,7 +196,7 @@ export class PlannedReplicaEndpoint {
   private advanceCaptured = (input: CapturedSourceCommit): boolean => {
     const cache = this.#cache;
     if (!cache) return false;
-    if (cache.token !== input.expected) {
+    if (cache.token !== input.expected || (cache.driver.pages && !cache.driver.pages.valid())) {
       this.discardCache();
       return false;
     }
@@ -258,7 +261,12 @@ export class PlannedReplicaEndpoint {
           typeof Reflect.get(current, "token") !== "string"
         )
           throw new Error("手机原生水位无效");
-        if (this.#cache && this.#cache.token !== Reflect.get(current, "token")) this.discardCache();
+        if (
+          this.#cache &&
+          (this.#cache.token !== Reflect.get(current, "token") ||
+            (this.#cache.driver.pages && !this.#cache.driver.pages.valid()))
+        )
+          this.discardCache();
         let driver: ReplicaDriver | undefined = this.#cache?.driver;
         let stopNotices: (() => void) | undefined;
         let effects: PlannedReplicaEffects | undefined;
@@ -320,6 +328,8 @@ export class PlannedReplicaEndpoint {
               { ...this.storeOptions, diagnostics: this.#trace, diagnosticRole: "candidate" }
             );
             this.#cache = { driver, store, token };
+            store.restorePageFacts(token);
+            if (this.#snapshots === 1) await store.restorePageReceipt(token);
           } else {
             driver = this.#cache.driver;
             originalSequences = allocatorSequences(driver, this.access.allocators);
@@ -343,8 +353,13 @@ export class PlannedReplicaEndpoint {
           const length = delta?.length ?? staged.changes!.byteLength;
           const sequences = allocatorSequences(driver, this.access.allocators);
           if (!length && canonicalJson(sequences) === canonicalJson(originalSequences)) {
+            store.confirmPageFacts(token);
             effects?.publish();
             return result;
+          }
+          if (driver.pages && !driver.pages.valid()) {
+            this.discardCache();
+            continue;
           }
           attempted = true;
           const verification =
@@ -389,6 +404,7 @@ export class PlannedReplicaEndpoint {
             durationMs: Date.now() - started,
           });
           this.#cache.token = committedToken;
+          store.confirmPageFacts(committedToken);
           this.#deltaBytes += length;
           if (delta)
             await this.access.committed?.({
@@ -516,7 +532,14 @@ export class PlannedReplicaEndpoint {
     return () => this.#listeners.delete(listener);
   }
   write<T>(body: (database: Database.Database) => T, crashBeforeCommit = false): Promise<T> {
-    return this.mutate(store => store.write(body), undefined, crashBeforeCommit);
+    return this.mutate(
+      async store => {
+        await store.preparePageFacts();
+        return store.write(body);
+      },
+      undefined,
+      crashBeforeCommit
+    );
   }
 
   receive(
@@ -574,7 +597,10 @@ export class PlannedReplicaEndpoint {
   }
   adoptRollup(input: { witness: ReplicaRollupWitness; schemaRevision: number }) {
     const frozen = structuredClone(input);
-    return this.mutate(store => store.adoptRollup(frozen));
+    return this.mutate(async store => {
+      await store.preparePageFacts();
+      store.adoptRollup(frozen);
+    });
   }
   preparePeerWatermark(input: Parameters<ReplicaStore["preparePeerWatermark"]>[0]) {
     return this.mutate(store => store.preparePeerWatermark(input));
@@ -598,7 +624,10 @@ export class PlannedReplicaEndpoint {
     return this.mutate(store => store.retirePeer(actor));
   }
   reconcile(): Promise<void> {
-    return this.mutate(store => store.reconcile());
+    return this.mutate(async store => {
+      await store.preparePageFacts();
+      store.reconcile();
+    });
   }
   retentionRoots(target: string) {
     return this.mutate(async store => {
@@ -688,7 +717,7 @@ export class PlannedReplicaEndpoint {
       source: store.configuration.source,
       epoch: store.configuration.epoch,
       profile: store.profile.hash,
-      checkpoint: store.publicationCheckpointSource().header.id,
+      checkpoint: store.publicationCheckpointHeader().id,
       protocolEpoch: store.protocolEpoch ?? 0,
       schemaRevision,
     }));

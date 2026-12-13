@@ -334,6 +334,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       configFile: false,
       root: site,
       logLevel: "error",
+      resolve: { alias: { "@": resolve("../mobile/src") } },
       plugins: [
         {
           name: "native-replica-validation",
@@ -528,6 +529,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         capture: actions("snapshotOpen", "capture"),
         receive: actions("snapshotOpen", "receive"),
         reads: actions("snapshotRead"),
+        pageRequests: actions("pagesRead"),
         releases: actions("snapshotRelease"),
         activeAfterClose: await port.request<number>({ action: "snapshotInventory" }),
       };
@@ -535,6 +537,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       expect(fileSnapshots.bootstrap).toBeGreaterThan(0);
       expect(fileSnapshots.receive).toBeGreaterThan(0);
       expect(fileSnapshots.reads).toBeGreaterThan(fileSnapshots.capture + fileSnapshots.receive);
+      expect(fileSnapshots.pageRequests).toBeGreaterThan(0);
       expect(fileSnapshots.activeAfterClose).toBe(0);
       const bootstrapStream = {
         opened: actions("bootstrapStream", "open"),

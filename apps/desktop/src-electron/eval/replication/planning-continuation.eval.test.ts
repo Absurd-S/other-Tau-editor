@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { jsonValueReplicaCodec } from "@tau/collaboration/replication";
+import { jsonValueReplicaCodec, standardReplicaCodecs } from "@tau/collaboration/replication";
 import {
   CapturedSourcePlanner,
   type CapturedSourceAccess,
@@ -44,10 +44,105 @@ afterEach(async () => {
   for (const close of owned.splice(0).reverse()) await close();
 });
 
+it("分页重规划不能让远端删除留下未改写的孤儿行", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  const f = await fixture(
+    64,
+    driver => {
+      driver.db.exec(
+        "ALTER TABLE facts ADD COLUMN parent_id INTEGER REFERENCES facts(id);INSERT INTO facts VALUES(1,'parent',0,NULL)"
+      );
+    },
+    { createDriver: image => pageCandidate(runtime, image) }
+  );
+  const remote = await f.peer("remote");
+  await f.endpoint.reconcile();
+  f.write("INSERT INTO facts VALUES(2,'child',1,1)");
+  await f.endpoint.reconcile();
+  remote.write(db => db.exec("UPDATE facts SET score=4 WHERE id=1"));
+  remote.write(db => db.exec("DELETE FROM facts WHERE id=1"));
+  for (const frame of remote.frames()) await f.endpoint.receive(frame);
+  await f.endpoint.reconcile();
+  expect(f.native.db.pragma("foreign_key_check")).toEqual([]);
+  expect(f.native.db.prepare("SELECT title FROM facts ORDER BY id").pluck().all()).toEqual([
+    "parent",
+    "child",
+  ]);
+  await f.replay();
+});
+
+function pageCandidate(runtime: WasmReplicaRuntime, image: Uint8Array, full = false) {
+  const size = new DataView(image.buffer, image.byteOffset).getUint16(16);
+  const slots = new Map<number, Uint8Array>();
+  return runtime.openPages(
+    {
+      pageSize: size,
+      pages: image.length / size,
+      valid: () => true,
+      close: () => undefined,
+      read(first, count) {
+        return new Uint8Array(image.subarray((first - 1) * size, (first - 1 + count) * size));
+      },
+    },
+    {
+      read(bytes, { at }) {
+        const slot = slots.get(at);
+        if (!slot) throw new Error("missing private page");
+        bytes.set(slot);
+        return slot.length;
+      },
+      write(bytes, { at }) {
+        if (full) return 0;
+        slots.set(at, bytes.slice());
+        return bytes.length;
+      },
+      close() {
+        slots.clear();
+      },
+    }
+  );
+}
+
+it("分页候选在写入溢出和回滚后仍能独立分叉，原页始终不变", async () => {
+  const original = new ReplicaDriver();
+  original.db.exec(schema + "INSERT INTO facts VALUES(1,'initial',1)");
+  const image = original.db.serialize();
+  const before = digest(image);
+  const runtime = await WasmReplicaRuntime.create();
+  const candidate = pageCandidate(runtime, image);
+  candidate.db.exec(
+    "PRAGMA cache_size=8; UPDATE facts SET title='accepted';BEGIN;UPDATE facts SET title=zeroblob(2400000);ROLLBACK"
+  );
+  if (!candidate.pages) throw new Error("page fork unavailable");
+  const child = candidate.pages.fork();
+  child.db.exec("UPDATE facts SET title='child'");
+  candidate.db.exec("UPDATE facts SET score=2");
+  const read = (db: SharedReplicaDriver) => db.db.prepare("SELECT title,score FROM facts").get();
+  expect(read(candidate)).toEqual({ title: "accepted", score: 2n });
+  expect(read(child)).toEqual({ title: "child", score: 1n });
+  expect(child.db.pragma("integrity_check", { simple: true })).toBe("ok");
+  expect(digest(image)).toBe(before);
+  candidate.close();
+  expect(read(child)).toEqual({ title: "child", score: 1n });
+  child.close();
+  const limited = pageCandidate(runtime, image, true);
+  expect(() =>
+    limited.db.exec("PRAGMA cache_size=8;UPDATE facts SET title=zeroblob(2400000)")
+  ).toThrow(/full|SQLITE_FULL/i);
+  limited.close();
+  const reopened = pageCandidate(runtime, image);
+  expect(read(reopened)).toEqual({ title: "initial", score: 1n });
+  reopened.close();
+  await runtime.closePlanningFiles();
+  original.close();
+});
+
 async function fixture(
   maxBatches = 64,
   initialize?: (driver: ReplicaDriver) => void,
   rules: {
+    yieldToHost?: () => Promise<void>;
     policies?: Record<string, TablePolicy>;
     codecs?: ReplicaCodecs;
     createDriver?: (image: Uint8Array) => SharedReplicaDriver;
@@ -130,6 +225,7 @@ async function fixture(
     });
   };
   const access: CapturedSourceAccess = {
+    localInverse: rules.createDriver ? true : undefined,
     check() {
       if (!native.db.open) throw new Error("native closed");
     },
@@ -191,7 +287,15 @@ async function fixture(
       return native.stamp();
     },
   };
+  const pageSession = rules.createDriver
+    ? {
+        scope: () => scope.generation,
+        check: access.check,
+        yieldToHost: rules.yieldToHost ?? (() => Promise.resolve()),
+      }
+    : undefined;
   const planner = new CapturedSourcePlanner(access, {
+    storeOptions: { pageSession },
     configuration: scope,
     policies,
     codecs,
@@ -213,7 +317,8 @@ async function fixture(
           if (!native.db.open) throw new Error("native closed");
         },
         allocators: tables,
-        createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
+        createDriver: image =>
+          rules.createDriver?.(image) ?? new ReplicaDriver({}, Buffer.from(image)),
         async prepare(advance, previous) {
           for (let page = 0; page < 8; page++) {
             const result = await planner.convert(previous);
@@ -281,7 +386,7 @@ async function fixture(
       configuration,
       policies,
       codecs,
-      storeOptions
+      { pageSession, ...storeOptions }
     );
     owned.push(() => endpoint.close());
     await endpoint.initialize();
@@ -519,77 +624,83 @@ it.each(["fact", "metadata"])(
 );
 
 // 本机资源路径曾令已确认尾段失效全部事实证明，真实大库因此每几份附件重复核验六十万行。
-it("已确认的本机资料及纯投影列尾段不重读无关事实，真正事实变化和未知写入仍重新核验", async () => {
-  let normalized = 0,
-    unrelatedNormalized = 0;
-  const original = jsonValueReplicaCodec();
-  const f = await fixture(
-    64,
-    driver =>
-      driver.db.exec(
-        "CREATE TABLE local_cache(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO local_cache VALUES(1,'before');ALTER TABLE facts ADD COLUMN cached_path TEXT"
-      ),
-    {
-      policies: {
-        facts: { codecs: { title: "tracked@1" }, columnScopes: { cached_path: "projection" } },
-        local_cache: { scope: "local" },
-      },
-      codecs: {
-        "tracked@1": {
-          ...original,
-          normalizeSql(values, row) {
-            normalized++;
-            if (values[0]?.kind === "text" && values[0].value === '"unrelated"')
-              unrelatedNormalized++;
-            return original.normalizeSql?.(values, row) ?? values;
+it.each(["Node", "COW"])(
+  "%s 已确认的本机资料及纯投影列尾段不重读无关事实，真正事实变化和未知写入仍重新核验",
+  async engine => {
+    const wasm = engine === "COW" ? await WasmReplicaRuntime.create() : undefined;
+    if (wasm) owned.push(() => wasm.closePlanningFiles());
+    let normalized = 0,
+      unrelatedNormalized = 0;
+    const original = jsonValueReplicaCodec();
+    const f = await fixture(
+      64,
+      driver =>
+        driver.db.exec(
+          "CREATE TABLE local_cache(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO local_cache VALUES(1,'before');ALTER TABLE facts ADD COLUMN cached_path TEXT"
+        ),
+      {
+        ...(wasm ? { createDriver: (image: Uint8Array) => pageCandidate(wasm, image) } : {}),
+        policies: {
+          facts: { codecs: { title: "tracked@1" }, columnScopes: { cached_path: "projection" } },
+          local_cache: { scope: "local" },
+        },
+        codecs: {
+          "tracked@1": {
+            ...original,
+            normalizeSql(values, row) {
+              normalized++;
+              if (values[0]?.kind === "text" && values[0].value === '"unrelated"')
+                unrelatedNormalized++;
+              return original.normalizeSql?.(values, row) ?? values;
+            },
           },
         },
-      },
-    }
-  );
-  f.write("INSERT INTO facts(id,title,score) VALUES(1,'\"kept\"',0),(2,'\"unrelated\"',0)");
-  await f.endpoint.reconcile();
-  const before = normalized;
-  expect(before).toBeGreaterThan(0);
-  f.write("UPDATE local_cache SET value='after' WHERE id=1");
-  await f.endpoint.reconcile();
-  expect(normalized).toBe(before);
-  expect(f.native.db.prepare("SELECT value FROM local_cache").pluck().get()).toBe("after");
-  expect(f.native.db.prepare("SELECT title FROM facts").pluck().get()).toBe('"kept"');
-  const unrelatedBefore = unrelatedNormalized,
-    frames = f.native.db.prepare("SELECT payload FROM replica_events ORDER BY id").pluck().all();
-  f.write("UPDATE facts SET cached_path='local-file' WHERE id=1");
-  await f.endpoint.reconcile();
-  expect(unrelatedNormalized).toBe(unrelatedBefore);
-  expect(f.native.db.prepare("SELECT cached_path FROM facts WHERE id=1").pluck().get()).toBe(
-    "local-file"
-  );
-  expect(
-    f.native.db.prepare("SELECT payload FROM replica_events ORDER BY id").pluck().all()
-  ).toEqual(frames);
-  const remote = await f.peer("projection-then-remote");
-  for (const frame of frames) await remote.receive(frame as Buffer);
-  remote.reconcile();
-  remote.write(db => db.exec("UPDATE facts SET score=4 WHERE title='\"kept\"'"));
-  const unrelatedBeforeReceive = unrelatedNormalized;
-  for (const frame of remote.frames()) await f.endpoint.receive(frame);
-  await f.endpoint.reconcile();
-  expect(unrelatedNormalized).toBe(unrelatedBeforeReceive);
-  expect(f.native.db.prepare("SELECT score,cached_path FROM facts WHERE id=1").get()).toEqual({
-    score: 4n,
-    cached_path: "local-file",
-  });
-  const unrelatedBeforeCapture = unrelatedNormalized;
-  f.write("UPDATE facts SET title='\"changed\"' WHERE id=1");
-  await f.endpoint.reconcile();
-  expect(unrelatedNormalized).toBe(unrelatedBeforeCapture);
-  expect(normalized).toBeGreaterThan(before);
-  expect(f.native.db.prepare("SELECT title FROM facts").pluck().get()).toBe('"changed"');
-  await f.replay();
-  f.native.db.exec("UPDATE facts SET title='invalid-json' WHERE id=1");
-  await expect(f.endpoint.reconcile()).rejects.toThrow(SyntaxError);
-  expect(f.native.db.prepare("SELECT title FROM facts").pluck().get()).toBe("invalid-json");
-});
+      }
+    );
+    f.write("INSERT INTO facts(id,title,score) VALUES(1,'\"kept\"',0),(2,'\"unrelated\"',0)");
+    await f.endpoint.reconcile();
+    const before = normalized;
+    expect(before).toBeGreaterThan(0);
+    f.write("UPDATE local_cache SET value='after' WHERE id=1");
+    await f.endpoint.reconcile();
+    expect(normalized).toBe(before);
+    expect(f.native.db.prepare("SELECT value FROM local_cache").pluck().get()).toBe("after");
+    expect(f.native.db.prepare("SELECT title FROM facts").pluck().get()).toBe('"kept"');
+    const unrelatedBefore = unrelatedNormalized,
+      frames = f.native.db.prepare("SELECT payload FROM replica_events ORDER BY id").pluck().all();
+    f.write("UPDATE facts SET cached_path='local-file' WHERE id=1");
+    await f.endpoint.reconcile();
+    expect(unrelatedNormalized).toBe(unrelatedBefore);
+    expect(f.native.db.prepare("SELECT cached_path FROM facts WHERE id=1").pluck().get()).toBe(
+      "local-file"
+    );
+    expect(
+      f.native.db.prepare("SELECT payload FROM replica_events ORDER BY id").pluck().all()
+    ).toEqual(frames);
+    const remote = await f.peer("projection-then-remote");
+    for (const frame of frames) await remote.receive(frame as Buffer);
+    remote.reconcile();
+    remote.write(db => db.exec("UPDATE facts SET score=4 WHERE title='\"kept\"'"));
+    const unrelatedBeforeReceive = unrelatedNormalized;
+    for (const frame of remote.frames()) await f.endpoint.receive(frame);
+    await f.endpoint.reconcile();
+    expect(unrelatedNormalized).toBe(unrelatedBeforeReceive);
+    expect(f.native.db.prepare("SELECT score,cached_path FROM facts WHERE id=1").get()).toEqual({
+      score: 4n,
+      cached_path: "local-file",
+    });
+    const unrelatedBeforeCapture = unrelatedNormalized;
+    f.write("UPDATE facts SET title='\"changed\"' WHERE id=1");
+    await f.endpoint.reconcile();
+    expect(unrelatedNormalized).toBe(unrelatedBeforeCapture);
+    expect(normalized).toBeGreaterThan(before);
+    expect(f.native.db.prepare("SELECT title FROM facts").pluck().get()).toBe('"changed"');
+    await f.replay();
+    f.native.db.exec("UPDATE facts SET title='invalid-json' WHERE id=1");
+    await expect(f.endpoint.reconcile()).rejects.toThrow(SyntaxError);
+    expect(f.native.db.prepare("SELECT title FROM facts").pluck().get()).toBe("invalid-json");
+  }
+);
 
 // 真实大库重放相同分配水位曾误改观察戳，下一笔捕获因此重复核验旧事实。
 it("重复确认分配水位保持观察不变，较小水位不回退且已删编号不复用", async () => {
@@ -820,6 +931,108 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
   ]);
 });
 
+it("分页接续后新增和删除的私有行仍与可发送事实隔离", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  const f = await fixture(
+    1,
+    driver => {
+      driver.db.exec("INSERT INTO facts VALUES(1,'old-private',1),(2,'public',0)");
+    },
+    {
+      createDriver: image => pageCandidate(runtime, image),
+      policies: { facts: { codecs: { score: "private@1" } } },
+      codecs: {
+        "private@1": {
+          ...standardReplicaCodecs["max-integer@1"],
+          localSql: values => values[0]?.kind === "integer" && values[0].value === "1",
+        },
+      },
+    }
+  );
+  await f.endpoint.reconcile();
+  f.write("DELETE FROM facts WHERE id=1");
+  f.write("INSERT INTO facts VALUES(3,'new-private',1)");
+  await f.endpoint.reconcile();
+  // 只替换原生回执存取边界；每个新会话必须从已核验的原生映像恢复私有地址。
+  let saved: { token: string; context: string; material: string } | undefined;
+  const session = (cold: boolean): NonNullable<ReplicaStoreOptions["pageSession"]> => ({
+    scope: () => "private",
+    check: () => {
+      if (!f.native.db.open) throw Error("closed");
+    },
+    yieldToHost: async () => {
+      if (cold) throw Error("unexpected full audit");
+    },
+    receipts: {
+      async read(_driver, token, context) {
+        return saved?.token === token && saved.context === context ? saved.material : undefined;
+      },
+      accepted(token) {
+        expect(token).toBe(f.native.stamp());
+      },
+      schedule(_driver, token, context, encode) {
+        const material = encode();
+        if (material) saved = { token, context, material };
+      },
+    },
+  });
+  const prior = await f.openEndpoint({ pageSession: session(false) });
+  await prior.reconcile();
+  await prior.close();
+  const reopened = await f.openEndpoint({ pageSession: session(true) });
+  await reopened.reconcile();
+  expect(f.native.db.prepare("SELECT id FROM replica_events").all()).toEqual([]);
+  f.write("UPDATE facts SET title='changed' WHERE id=2");
+  await reopened.reconcile();
+  const peer = await f.peer("private-peer");
+  for (const frame of f.native.db.prepare("SELECT payload FROM replica_events").pluck().all())
+    await peer.receive(frame as Buffer);
+  peer.reconcile();
+  expect(peer.driver.db.prepare("SELECT title FROM facts").pluck().all()).toEqual(["changed"]);
+  expect(f.native.db.prepare("SELECT title FROM facts ORDER BY id").pluck().all()).toEqual([
+    "changed",
+    "new-private",
+  ]);
+});
+
+it("分页核验中断不发布半份证明，跨批确认后遇到原生链外写入仍拒绝覆盖", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  let cancel = true;
+  const f = await fixture(
+    1,
+    driver => {
+      driver.db.exec("INSERT INTO facts VALUES(1,'one',0),(2,'two',0),(3,'three',0)");
+    },
+    {
+      createDriver: image => pageCandidate(runtime, image),
+      yieldToHost: async () => {
+        if (cancel) throw new Error("cancel-audit");
+      },
+    }
+  );
+  await expect(f.endpoint.reconcile()).rejects.toThrow("cancel-audit");
+  await expect(f.endpoint.reconcile()).rejects.toThrow("cancel-audit");
+  cancel = false;
+  await f.endpoint.reconcile();
+  cancel = true;
+  f.write("UPDATE facts SET score=7 WHERE id=1");
+  f.write("UPDATE facts SET score=9 WHERE id=2");
+  await f.endpoint.reconcile();
+  await f.replay();
+  cancel = false;
+  f.native.db.exec("UPDATE facts SET title='unmanaged' WHERE id=3");
+  f.write("UPDATE facts SET score=11 WHERE id=1");
+  const pending = f.native.db.prepare("SELECT transaction_id FROM replica_capture_batches").all();
+  expect(pending).not.toEqual([]);
+  await expect(f.endpoint.reconcile()).rejects.toThrow("未进入复制事务");
+  expect(f.native.db.prepare("SELECT transaction_id FROM replica_capture_batches").all()).toEqual(
+    pending
+  );
+  expect(f.native.db.prepare("SELECT title FROM facts WHERE id=3").pluck().get()).toBe("unmanaged");
+});
+
 it("冻结后追加的本机写入沿原生证明接续，原捕获和接收副本都不必重建", async () => {
   const f = await fixture();
   const snapshots = f.endpoint.diagnostics.snapshots;
@@ -982,21 +1195,30 @@ it("来源积压只转换一页时拒绝套入远端提交证明，原批次能�
   await f.replay();
 });
 
-it("规划后迟到的本地写入使旧提交失效，重试保留两个字段且不错误推进来源观察", async () => {
-  const f = await fixture();
-  f.write("INSERT INTO facts VALUES(1,'first',0)");
-  await f.planner.convert();
-  f.raceNextInstall("UPDATE facts SET score=7 WHERE id=1");
-  await f.endpoint.write(db => db.exec("UPDATE facts SET title='remote' WHERE id=1"));
-  expect(f.endpoint.diagnostics.staleCommits).toBe(1);
-  f.write("UPDATE facts SET score=8 WHERE id=1");
-  await f.planner.convert();
-  expect(f.native.db.prepare("SELECT title,score FROM facts").get()).toEqual({
-    title: "remote",
-    score: 8n,
-  });
-  await f.replay();
-});
+it.each(["Node", "COW"])(
+  "%s 规划后迟到的本地写入使旧提交失效，重试保留两个字段且不错误推进来源观察",
+  async engine => {
+    const wasm = engine === "COW" ? await WasmReplicaRuntime.create() : undefined;
+    if (wasm) owned.push(() => wasm.closePlanningFiles());
+    const f = await fixture(
+      64,
+      undefined,
+      wasm ? { createDriver: image => pageCandidate(wasm, image) } : {}
+    );
+    f.write("INSERT INTO facts VALUES(1,'first',0)");
+    await f.planner.convert();
+    f.raceNextInstall("UPDATE facts SET score=7 WHERE id=1");
+    await f.endpoint.write(db => db.exec("UPDATE facts SET title='remote' WHERE id=1"));
+    expect(f.endpoint.diagnostics.staleCommits).toBe(1);
+    f.write("UPDATE facts SET score=8 WHERE id=1");
+    await f.planner.convert();
+    expect(f.native.db.prepare("SELECT title,score FROM facts").get()).toEqual({
+      title: "remote",
+      score: 8n,
+    });
+    await f.replay();
+  }
+);
 
 it("隔离观察出现额外触发器副作用时丢弃缓存，已成功的主库提交仍返回成功并能继续转换", async () => {
   const f = await fixture();
