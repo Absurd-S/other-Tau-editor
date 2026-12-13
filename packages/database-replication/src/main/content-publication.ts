@@ -9,7 +9,7 @@ import { isReplicaBytes, Buffer } from "../bytes";
 import { NODE_DOCUMENT_MAX_BYTES } from "@tau/collaboration";
 import { collectNodeDocumentResources, isSafeResource } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
-import { replicaDiagnosticId } from "../diagnostics";
+import { replicaDiagnosticId, type ReplicaDiagnosticDetail } from "../diagnostics";
 import { LocalRows } from "../local-rows";
 import { mainReplicaCodecs } from "./codecs";
 import { ReplicaIdentities } from "../reference-storage";
@@ -133,7 +133,9 @@ export function createContentPublicationPolicy(
     const readiness = (
       contentId: number,
       baseline = false
-    ): "document" | "history" | "resource" | undefined => {
+    ):
+      | { reason: "document" | "history" | "resource"; step?: ReplicaDiagnosticDetail["step"] }
+      | undefined => {
       const content = database
         .prepare(
           "SELECT d.revision,d.format_version,EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=c.id) AS shared,EXISTS(SELECT 1 FROM content_document_intents i WHERE i.content_id=c.id) AS pending FROM contents c LEFT JOIN content_documents d ON d.content_id=c.id WHERE c.id=?"
@@ -147,30 +149,35 @@ export function createContentPublicationPolicy(
           }
         | undefined;
       if (!content) return;
-      if (content.shared) return baseline ? undefined : "document";
+      if (content.shared) return baseline ? undefined : { reason: "document" };
       if (
         !content.revision ||
         ![4, 5].includes(Number(content.format_version)) ||
         Boolean(content.pending)
       )
-        return "document";
+        return { reason: "document" };
       if (
         histories &&
-        (database
+        database
           .prepare(
             `SELECT 1 FROM content_documents d WHERE d.content_id=? AND ${pendingContentHistorySql}`
           )
-          .get(contentId) ||
-          database
-            .prepare(`SELECT 1 FROM content_history_versions v JOIN content_documents d USING(document_id)
+          .get(contentId)
+      )
+        return { reason: "history", step: "history-entry-pending" };
+      if (
+        histories &&
+        database
+          .prepare(`SELECT 1 FROM content_history_versions v JOIN content_documents d USING(document_id)
           WHERE d.content_id=? AND json_extract(v.metadata,'$.kind')='edit'
           AND json_extract(v.metadata,'$.sealed') IS NOT 1 LIMIT 1`)
-            .get(contentId))
+          .get(contentId)
       )
-        return "history";
+        return { reason: "history", step: "history-unsealed" };
       const checkpoint = read(database, contentId);
-      if (!checkpoint || checkpoint.projectionRevision !== content.revision) return "document";
-      if (!resourceReady(checkpoint.state)) return "resource";
+      if (!checkpoint || checkpoint.projectionRevision !== content.revision)
+        return { reason: "document" };
+      if (!resourceReady(checkpoint.state)) return { reason: "resource" };
       if (
         historyResources &&
         database
@@ -179,7 +186,7 @@ export function createContentPublicationPolicy(
           )
           .get(contentId)
       )
-        return "resource";
+        return { reason: "resource", step: "history-resources" };
       return !histories ||
         (!baseline &&
           profile &&
@@ -197,7 +204,7 @@ export function createContentPublicationPolicy(
           ${historyResources ? "OR EXISTS(SELECT 1 FROM content_history_versions v JOIN content_history_resources r ON r.version_id=v.id WHERE v.document_id=d.document_id AND json_extract(r.data,'$.stateHash')=?)" : ""})`)
           .get(contentId, checkpoint.hash, ...(historyResources ? [checkpoint.hash] : []))
         ? undefined
-        : "history";
+        : { reason: "history", step: "history-receipt" };
     };
     return {
       localInputs: contentObservationTables,
@@ -224,10 +231,27 @@ export function createContentPublicationPolicy(
       },
       diagnosticScope(scope) {
         const contentId = localContentId(scope);
+        const detail = { table: "contents", rowHash: replicaDiagnosticId(scope) };
+        if (contentId === undefined) return { ...detail, reason: "document" };
+        const blocked = readiness(contentId);
+        const document = database
+          .prepare("SELECT document_id FROM content_documents WHERE content_id=?")
+          .get(contentId) as { document_id: string } | undefined;
+        let step = blocked?.step;
+        if (step === "history-receipt") {
+          step = database
+            .prepare("SELECT 1 FROM content_document_history_receipts WHERE content_id=?")
+            .get(contentId)
+            ? "history-receipt-stale"
+            : "history-receipt-missing";
+        }
         return {
-          table: "contents",
-          rowHash: replicaDiagnosticId(scope),
-          reason: contentId === undefined ? "document" : readiness(contentId),
+          ...detail,
+          reason: blocked?.reason,
+          step,
+          documentHash: document?.document_id
+            ? replicaDiagnosticId(document.document_id)
+            : undefined,
         };
       },
       receivable(scope) {

@@ -38,6 +38,7 @@ import { HistoryResourceSets } from "../../main/modules/content-runtime/history-
 import { LibraryHistory } from "../../main/modules/content-runtime/library-history";
 import { prepareReplicaContentInput } from "../../main/modules/content-runtime/resource-input";
 import { executeDatabaseCommand } from "../../main/modules/database-command";
+import { replicaDiagnosticId } from "@tau/database-replication/diagnostics";
 import { contentPublicationPolicy } from "../../main/modules/database-replication/content-publication";
 import {
   LoopbackReplicaProvider,
@@ -1178,6 +1179,11 @@ it("已确认检查点之后迟到的主库与缓存历史仍归档，失败保�
   );
   expect(facts(left)).toEqual(original);
   expect(ready()).toBe(false);
+  expect(left.store.driver.db.transaction(() => policy.diagnosticScope?.(scope))()).toMatchObject({
+    reason: "history",
+    step: "history-entry-pending",
+    documentHash: replicaDiagnosticId(owner.document),
+  });
   left.db.exec("DROP TRIGGER reject_late_archive");
   const prepared = await left.runtime.prepareContentPage(
     { db: left.db, name: left.name },

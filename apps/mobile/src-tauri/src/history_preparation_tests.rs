@@ -536,6 +536,66 @@ fn real_yjs_history_preparation_pressure_without_webview() {
 }
 
 #[test]
+fn history_diagnostics_distinguish_wait_failure_and_recovery_without_private_data() {
+    let mut f = Fixture::new();
+    let actor = uuid::Uuid::new_v4().to_string();
+    f.db.execute(
+        "INSERT INTO replica_state VALUES('main','library','epoch',?1,?2,0,0,0,x'CAFE',x'BEEF')",
+        params!["a".repeat(64), actor],
+    )
+    .unwrap();
+    let mut tables = crate::history_archive::CAPTURE_TABLES.to_vec();
+    tables.sort();
+    let config = crate::database::capture::CaptureConfiguration {
+        source_id: "library".into(),
+        generation: "generation".into(),
+        epoch: "epoch".into(),
+        actor,
+        profile_hash: "a".repeat(64),
+        tables: tables.into_iter().map(String::from).collect(),
+    };
+    f.db.execute("INSERT INTO replica_capture_state(id,configuration,schema_cookie)SELECT 'main',?1,schema_version FROM pragma_schema_version",[serde_json::to_string(&config).unwrap()]).unwrap();
+    f.append("private-operation", b"private delta");
+    f.cache.execute("INSERT INTO document_drafts VALUES('private-view','library',?1,'baseline',0,x'01','digest',1,0)",[f.cache_id()]).unwrap();
+    assert!(!f.run().prepared);
+    assert!(!f.run().prepared);
+    f.cache.execute("DELETE FROM document_drafts", []).unwrap();
+    assert!(!f.run().prepared);
+    f.receipt();
+    f.db.execute_batch("CREATE TEMP TRIGGER fail_history BEFORE INSERT ON main.content_document_history_receipts BEGIN SELECT RAISE(ABORT,'private fault');END").unwrap();
+    assert!(prepare(&mut f.db, &f.directory.join("cache.db"), &f.request).is_err());
+    f.db.execute_batch("DROP TRIGGER fail_history").unwrap();
+    assert!(f.run().prepared);
+    let summary =
+        crate::database::replica_exchange::diagnostic_query(&f.db, "generation", "SELECT 1 AS ok")
+            .unwrap();
+    let events: Vec<_> = summary["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["reason"] == "history")
+        .collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["step"] == "history-drafts")
+            .count(),
+        1
+    );
+    assert!(events
+        .iter()
+        .any(|e| e["step"] == "history-prefix" && e["outcome"] == "waiting"));
+    assert!(events.iter().any(|e| e["step"] == "history-receipt"
+        && e["outcome"] == "error"
+        && e["sqliteCode"] == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER));
+    assert_eq!(events.last().unwrap()["outcome"], "applied");
+    assert!(events
+        .iter()
+        .all(|e| e["documentHash"] == &format!("{:x}", Sha256::digest(b"document"))[..16]));
+    assert!(!summary.to_string().contains("private"));
+}
+
+#[test]
 fn configured_replica_archive_receipt_cache_seal_and_capture_roll_back_and_retry_as_one_unit() {
     let mut f = Fixture::new();
     f.append("captured-edit", b"original captured history delta");

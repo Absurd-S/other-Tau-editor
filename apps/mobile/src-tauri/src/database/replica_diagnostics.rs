@@ -84,7 +84,7 @@ fn emit(phase: &'static str, mut value: Value) {
     }
     let _ = std::panic::catch_unwind(|| crate::logger::info(format!("[replica:{phase}] {value}")));
 }
-pub(super) fn recent(db: &Connection) -> Vec<Value> {
+fn identity(db: &Connection) -> Option<(String, String)> {
     let identity = db.query_row(
         "SELECT source_id,epoch,actor_id FROM replica_state WHERE id='main'",
         [],
@@ -108,7 +108,7 @@ pub(super) fn recent(db: &Connection) -> Vec<Value> {
                 .ok()
                 .and_then(|raw| serde_json::from_str::<CaptureConfiguration>(&raw).ok())
             else {
-                return Vec::new();
+                return None;
             };
             (
                 configuration.source_id,
@@ -118,7 +118,77 @@ pub(super) fn recent(db: &Connection) -> Vec<Value> {
         }
     };
     let library = hash(&serde_json::to_vec(&(source, epoch)).unwrap_or_default());
-    let actor = hash(actor.as_bytes());
+    Some((library, hash(actor.as_bytes())))
+}
+
+pub(crate) fn record_history(
+    db: &Connection,
+    payload: &crate::history_preparation::HistoryPreparationPayload,
+    step: &'static str,
+    outcome: &'static str,
+    code: Option<&'static str>,
+    sqlite: Option<i32>,
+    elapsed: std::time::Duration,
+) {
+    // 同一正文只记录阻塞变化、低频样本和首次恢复，避免挤掉同步传输事件。
+    static BLOCKED: OnceLock<Mutex<VecDeque<(String, String, std::time::Instant)>>> =
+        OnceLock::new();
+    let key = hash(
+        &serde_json::to_vec(&(
+            db.path(),
+            &payload.expected_generation,
+            &payload.expected_source_id,
+            &payload.expected_document_id,
+        ))
+        .unwrap_or_default(),
+    );
+    let now = std::time::Instant::now();
+    let Ok(mut blocked) = BLOCKED.get_or_init(Default::default).lock() else {
+        return;
+    };
+    let previous = blocked.iter().position(|(id, _, _)| id == &key);
+    if outcome == "applied" {
+        let Some(i) = previous else { return };
+        blocked.remove(i);
+    } else {
+        let signature = format!("{step}:{outcome}:{code:?}:{sqlite:?}");
+        if let Some(i) = previous {
+            if blocked[i].1 == signature && blocked[i].2.elapsed().as_secs() < 60 {
+                return;
+            }
+            blocked.remove(i);
+        }
+        if blocked.len() >= 128 {
+            blocked.pop_front();
+        }
+        blocked.push_back((key, signature, now));
+    }
+    drop(blocked);
+    let mut event = json!({
+        "version":1, "phase":"capture", "action":"prepared", "role":"source",
+        "syncRound":"native", "table":"contents", "reason":"history",
+        "documentHash":hash(payload.expected_document_id.as_bytes()),
+        "step":step, "outcome":outcome,"durationMs":elapsed.as_millis() as u64,
+    });
+    if let Some(code) = code {
+        event["errorCode"] = json!(code);
+    }
+    if let Some(number) = sqlite {
+        event["sqliteCode"] = json!(number);
+    }
+    if let Some((library, actor)) = identity(db) {
+        event["library"] = json!(library);
+        event["actor"] = json!(actor);
+        emit("capture", event);
+    } else {
+        crate::logger::info(format!("[history-preparation] {event}"));
+    }
+}
+
+pub(super) fn recent(db: &Connection) -> Vec<Value> {
+    let Some((library, actor)) = identity(db) else {
+        return Vec::new();
+    };
     RECENT
         .get_or_init(|| Mutex::new(VecDeque::new()))
         .lock()

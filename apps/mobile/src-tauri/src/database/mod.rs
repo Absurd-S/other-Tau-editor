@@ -117,6 +117,7 @@ mod reminders;
 #[allow(dead_code)]
 pub(crate) mod replica_commit;
 mod replica_diagnostics;
+pub(crate) use replica_diagnostics::record_history;
 pub(crate) mod replica_exchange;
 #[allow(dead_code)]
 mod replica_native;

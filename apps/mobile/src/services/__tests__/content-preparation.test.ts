@@ -630,6 +630,7 @@ it("同轮重复工作只保存一次，错误缓存身份不隐藏同正文的�
       contentId: 7,
       cacheId: wrong.cacheId,
       status: "failed",
+      trace: { step: "identity", documentHash: expect.stringMatching(/^[a-f0-9]{16}$/) },
       error: expect.stringContaining("CONTENT_SOURCE_CONFLICT"),
     },
   ]);
@@ -643,7 +644,13 @@ it("失败的正文跨页退避，期间收到新编辑可立即重新准备", a
   io.cachePage.mockResolvedValue({ entries: [entry], after: entry.cacheId, hasMore: false });
   io.history.mockRejectedValueOnce(new Error("CONTENT_SOURCE_CONFLICT: old cache"));
   const worker = new LocalContentPreparation();
-  expect(await worker.flush(context)).toMatchObject([{ contentId: 7, status: "failed" }]);
+  expect(await worker.flush(context)).toMatchObject([
+    {
+      contentId: 7,
+      status: "failed",
+      trace: { step: "history", documentHash: expect.stringMatching(/^[a-f0-9]{16}$/) },
+    },
+  ]);
   expect(await worker.flush(context)).toEqual([]);
   worker.changed(7);
   expect(await worker.flush(context)).toMatchObject([{ contentId: 7, status: "prepared" }]);

@@ -1,7 +1,7 @@
 import { mediaSourceLocation } from "@tau/collaboration/replication";
 import type { TodoReminderAnchor } from "@tau/shared/reminders";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
-import type { ContentCacheReceipt } from "./content-history-preparation";
+import type { ContentCacheReceipt, PreparationTrace } from "./content-history-preparation";
 import type { PomodoroNoteRequest, PomodoroNotePage } from "@tau/db-schema/pomodoro";
 import {
   normalizeContentStateRead,
@@ -432,18 +432,24 @@ export async function readContentPreparationPage(
 
 export async function prepareContentHistory(
   context: ContentWriteContext,
-  detail: ContentDetailResponse
+  detail: ContentDetailResponse,
+  trace?: PreparationTrace
 ) {
   assertContentWriteContext(context);
   const { prepareContentHistoryWithAccess } = await import("./content-history-preparation");
-  return prepareContentHistoryWithAccess(detail, context, {
-    readState: () => readContentState(detail, context),
-    readCache: id => collabReadCache(id, { preserveCorrupt: true }),
-    prepare: payload => trackedInvoke("prepare_content_history", { payload }),
-    readResources: payload => trackedInvoke("read_content_history_resources", { payload }),
-    commitResources: payload => trackedInvoke("commit_content_history_resources", { payload }),
-    check: () => assertContentWriteContext(context),
-  });
+  return prepareContentHistoryWithAccess(
+    detail,
+    context,
+    {
+      readState: () => readContentState(detail, context),
+      readCache: id => collabReadCache(id, { preserveCorrupt: true }),
+      prepare: payload => trackedInvoke("prepare_content_history", { payload }),
+      readResources: payload => trackedInvoke("read_content_history_resources", { payload }),
+      commitResources: payload => trackedInvoke("commit_content_history_resources", { payload }),
+      check: () => assertContentWriteContext(context),
+    },
+    trace
+  );
 }
 
 export async function prepareLibraryResource(

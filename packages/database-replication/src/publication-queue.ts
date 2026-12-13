@@ -30,7 +30,9 @@ export interface ReplicaPublicationPolicy {
     current: (ref: RowReference) => LogicalRow | undefined
   ): readonly string[];
   ready(scope: string): boolean;
-  diagnosticScope?(scope: string): Pick<ReplicaDiagnosticDetail, "table" | "rowHash" | "reason">;
+  diagnosticScope?(
+    scope: string
+  ): Pick<ReplicaDiagnosticDetail, "table" | "rowHash" | "documentHash" | "reason" | "step">;
   receivable?(scope: string): boolean;
 }
 

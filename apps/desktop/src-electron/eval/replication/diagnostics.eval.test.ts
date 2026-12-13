@@ -6,6 +6,7 @@ import { canonicalJson } from "@tau/db-schema/replication";
 import {
   ReplicaDiagnostics,
   readReplicaDiagnosticState,
+  readReplicaDiagnosticEvent,
   replicaDiagnosticError,
   type ReplicaDiagnosticEvent,
 } from "@tau/database-replication/diagnostics";
@@ -16,6 +17,25 @@ import {
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import { peer, namespace, exchange } from "./fixture";
+
+it("手机历史失败进入诊断摘要后能关联发布阻塞，不保留数据库原始错误", () => {
+  const event = {
+    version: 1,
+    library: "1234567890abcdef",
+    actor: "abcdabcdabcdabcd",
+    syncRound: "native",
+    time: 123,
+    phase: "capture",
+    action: "prepared",
+    outcome: "error",
+    reason: "history",
+    step: "history-receipt",
+    documentHash: "1111222233334444",
+    sqliteCode: 1811,
+    errorCode: "CONTENT_HISTORY_INVALID",
+  };
+  expect(readReplicaDiagnosticEvent({ ...event, message: "private fault" })).toEqual(event);
+});
 
 const stores: ReplicaStore[] = [];
 afterEach(() => stores.splice(0).forEach(store => store.close()));
@@ -44,6 +64,8 @@ it("诊断只允许公开计数和摘要，未知错误与工作线程伪造字�
       dependencyHash: secret,
       step: secret as "fetch",
       cursorHash: secret,
+      documentHash: secret,
+      sqliteCode: secret as unknown as number,
       revision: secret,
       rowHash: 7 as unknown as string,
       tables: [secret, "notes", "notes"],

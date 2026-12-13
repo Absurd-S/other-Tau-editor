@@ -1,3 +1,4 @@
+use crate::history_preparation::HistoryTrace;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
@@ -37,13 +38,23 @@ pub(crate) fn capture(
     {
         return Err("REPLICA_BRANCH_REQUIRED: 增量资料库不能被整库替换，原数据和队列已保留".into());
     }
-    capture_inner(db, cache_path, document, replacing, preview, None).map(|_| ())
+    capture_inner(
+        db,
+        cache_path,
+        document,
+        replacing,
+        preview,
+        None,
+        &mut HistoryTrace::new(),
+    )
+    .map(|_| ())
 }
 
 pub(crate) fn capture_prepared(
     db: &mut Connection,
     cache_path: &Path,
     payload: &crate::history_preparation::HistoryPreparationPayload,
+    trace: &mut HistoryTrace,
 ) -> Result<bool, String> {
     capture_inner(
         db,
@@ -52,6 +63,7 @@ pub(crate) fn capture_prepared(
         false,
         None,
         Some(payload),
+        trace,
     )
 }
 
@@ -62,9 +74,11 @@ fn capture_inner(
     replacing: bool,
     preview: Option<i64>,
     publication: Option<&crate::history_preparation::HistoryPreparationPayload>,
+    trace: &mut HistoryTrace,
 ) -> Result<bool, String> {
     {
-        let cache = Connection::open(cache_path).map_err(|e| e.to_string())?;
+        trace.step = "history-cache-open";
+        let cache = Connection::open(cache_path).map_err(|e| trace.sql(e))?;
         let columns = cache
             .prepare("PRAGMA table_info(library_history_backup)")
             .and_then(|mut stmt| {
@@ -73,11 +87,11 @@ fn capture_inner(
                 })?
                 .collect::<Result<Vec<_>, _>>()
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| trace.sql(e))?;
         if !columns.is_empty() {
-            let tx = cache.unchecked_transaction().map_err(|e| e.to_string())?;
+            let tx = cache.unchecked_transaction().map_err(|e| trace.sql(e))?;
             if !columns.iter().any(|(name, _)| name == "retired") {
-                tx.execute_batch("ALTER TABLE library_history_backup ADD COLUMN retired INTEGER NOT NULL DEFAULT 0").map_err(|e|e.to_string())?;
+                tx.execute_batch("ALTER TABLE library_history_backup ADD COLUMN retired INTEGER NOT NULL DEFAULT 0").map_err(|e| trace.sql(e))?;
             }
             if columns
                 .iter()
@@ -89,52 +103,60 @@ fn capture_inner(
                         [],
                         |row| row.get(0),
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| trace.sql(e))?;
                 let pattern = regex::Regex::new(r"(?i)state\s+BLOB\s+NOT\s+NULL")
                     .map_err(|e| e.to_string())?;
                 if !pattern.is_match(&sql) {
                     return Err("历史备份布局无法读取，原文件保留".into());
                 }
-                let objects=tx.prepare("SELECT sql FROM sqlite_schema WHERE tbl_name='library_history_backup' AND type IN('index','trigger') AND sql IS NOT NULL ORDER BY rowid").and_then(|mut stmt|stmt.query_map([],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()).map_err(|e|e.to_string())?;
+                let objects=tx.prepare("SELECT sql FROM sqlite_schema WHERE tbl_name='library_history_backup' AND type IN('index','trigger') AND sql IS NOT NULL ORDER BY rowid").and_then(|mut stmt|stmt.query_map([],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()).map_err(|e| trace.sql(e))?;
                 tx.execute_batch(&pattern.replace(&sql, "state BLOB").replacen(
                     "library_history_backup",
                     "_tau_history_backup",
                     1,
                 ))
-                .map_err(|e| e.to_string())?;
-                tx.execute_batch("INSERT INTO _tau_history_backup SELECT * FROM library_history_backup;DROP TABLE library_history_backup;ALTER TABLE _tau_history_backup RENAME TO library_history_backup").map_err(|e|e.to_string())?;
+                .map_err(|e| trace.sql(e))?;
+                tx.execute_batch("INSERT INTO _tau_history_backup SELECT * FROM library_history_backup;DROP TABLE library_history_backup;ALTER TABLE _tau_history_backup RENAME TO library_history_backup").map_err(|e| trace.sql(e))?;
                 for object in objects {
-                    tx.execute_batch(&object).map_err(|e| e.to_string())?;
+                    tx.execute_batch(&object).map_err(|e| trace.sql(e))?;
                 }
             }
-            tx.commit().map_err(|e| e.to_string())?;
+            trace.step = "history-commit";
+            tx.commit().map_err(|e| trace.sql(e))?;
         }
     }
+    trace.step = "history-attach";
     db.execute(
         "ATTACH DATABASE ? AS history_cache",
         [cache_path.to_string_lossy().as_ref()],
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| trace.sql(e))?;
     let result = (|| -> Result<bool, String> {
+        trace.step = "history-begin";
         let tx =
             crate::database::capture::transaction_with_behavior(db, TransactionBehavior::Immediate)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| trace.sql(e))?;
         if !crate::database::capture::replica_writes_allowed(&tx, CAPTURE_TABLES)? {
             return Err("CONTENT_HISTORY_MIGRATION_REQUIRED: 历史捕获尚未接管旧复制日志".into());
         }
         if let Some(payload) = publication {
-            if !crate::history_preparation::attached_guard(&tx, payload)? {
+            if !crate::history_preparation::attached_guard(&tx, payload, trace)? {
                 return Ok(false);
             }
         }
         let capture = (|| -> rusqlite::Result<()> {
+            trace.step = "history-recover";
             tx.execute_batch(archive_sql!("documents"))?;
             tx.execute(archive_sql!("select-documents"), [document])?;
             crate::history_payload::prepare_backup(&tx)?;
             tx.execute_batch(archive_sql!("retirements-backup"))?;
             tx.execute_batch(archive_sql!("recover-retirements"))?;
             tx.execute_batch(archive_sql!("recover"))?;
-            for input in [archive_sql!("closed-input"), archive_sql!("mobile-input")] {
+            for (stage, input) in [
+                ("history-closed-input", archive_sql!("closed-input")),
+                ("history-mobile-input", archive_sql!("mobile-input")),
+            ] {
+                trace.step = stage;
                 tx.execute_batch(input)?;
                 tx.execute_batch(archive_sql!("resolve-versions"))?;
                 tx.execute_batch(archive_sql!("capture"))?;
@@ -144,9 +166,11 @@ fn capture_inner(
                 tx.execute_batch("DROP VIEW temp.history_payload; DROP VIEW temp.history_input; DROP VIEW temp.history_raw")?;
             }
             if document.is_none() || preview.is_some() || publication.is_some() {
+                trace.step = "history-seal";
                 tx.execute(archive_sql!("fix-versions"), [preview])?;
             }
             for document in selected_documents(&tx)? {
+                trace.step = "history-retain";
                 crate::history_retention::retain_document(&tx, &document)?;
             }
             if replacing {
@@ -154,6 +178,7 @@ fn capture_inner(
                 tx.execute_batch(archive_sql!("preserve-retirements"))?;
             }
             if document.is_none() || preview.is_some() || publication.is_some() {
+                trace.step = "history-seal";
                 tx.execute("UPDATE history_cache.local_content_history AS e SET metadata=json_set(metadata,'$.sealed',json('true'))
             WHERE document_id IN (SELECT cache_id FROM temp.history_documents) AND sequence=(
             SELECT MAX(sequence) FROM history_cache.local_content_history WHERE document_id=e.document_id)
@@ -162,20 +187,24 @@ fn capture_inner(
               WHERE d.cache_id=e.document_id AND v.sequence=?2 AND json_extract(v.metadata,'$.operationId')=e.operation_id))",params![document.is_none()||publication.is_some(),preview])?;
             }
             if let Some(payload) = publication {
+                trace.step = "history-receipt";
                 tx.execute("INSERT INTO content_document_history_receipts(content_id,state_hash)VALUES(?1,?2) ON CONFLICT(content_id)DO UPDATE SET state_hash=excluded.state_hash WHERE state_hash<>excluded.state_hash",params![payload.content_id,payload.expected_state_hash])?;
             }
             tx.execute_batch("DROP TABLE temp.history_documents")?;
             Ok(())
         })();
-        capture.map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
+        capture.map_err(|e| trace.sql(e))?;
+        trace.step = "history-commit";
+        tx.commit().map_err(|e| trace.sql(e))?;
         Ok(true)
     })();
-    let detach = db
-        .execute_batch("DETACH DATABASE history_cache")
-        .map_err(|e| e.to_string());
+    let detach = db.execute_batch("DETACH DATABASE history_cache");
     match (result, detach) {
-        (Err(error), _) | (_, Err(error)) => Err(error),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => {
+            trace.step = "history-detach";
+            Err(trace.sql(error))
+        }
         (Ok(prepared), Ok(())) => Ok(prepared),
     }
 }

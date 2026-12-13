@@ -33,22 +33,62 @@ pub struct HistoryPreparationResult {
     pub prepared: bool,
 }
 
+pub(crate) struct HistoryTrace {
+    pub step: &'static str,
+    pub sqlite: Option<i32>,
+}
+
+impl HistoryTrace {
+    pub fn new() -> Self {
+        Self {
+            step: "history-input",
+            sqlite: None,
+        }
+    }
+
+    pub fn sql(&mut self, error: rusqlite::Error) -> String {
+        self.sqlite = error.sqlite_error().map(|code| code.extended_code);
+        error.to_string()
+    }
+}
+
+fn diagnostic_code(message: &str) -> &'static str {
+    match message.split(':').next().unwrap_or_default() {
+        "CONTENT_HISTORY_CAPACITY" => "CONTENT_HISTORY_CAPACITY",
+        "CONTENT_HISTORY_INVALID" => "CONTENT_HISTORY_INVALID",
+        "CONTENT_HISTORY_MIGRATION_REQUIRED" => "CONTENT_HISTORY_MIGRATION_REQUIRED",
+        "CONTENT_SOURCE_CONFLICT" => "CONTENT_SOURCE_CONFLICT",
+        "CONTENT_STATE_CONFLICT" => "CONTENT_STATE_CONFLICT",
+        "COLLAB_CACHE_CORRUPT" => "COLLAB_CACHE_CORRUPT",
+        "HISTORY_PAYLOAD_INVALID" => "HISTORY_PAYLOAD_INVALID",
+        "HISTORY_DEPENDENCY_MISSING" => "HISTORY_DEPENDENCY_MISSING",
+        "REPLICA_CAPTURE_CONFLICT" => "REPLICA_CAPTURE_CONFLICT",
+        "REPLICA_CAPTURE_MIGRATION_REQUIRED" => "REPLICA_CAPTURE_MIGRATION_REQUIRED",
+        "DATABASE_REPLACED" => "DATABASE_REPLACED",
+        _ => "REPLICA_FAILURE",
+    }
+}
+
 pub(crate) fn attached_guard(
     db: &Connection,
     payload: &HistoryPreparationPayload,
+    trace: &mut HistoryTrace,
 ) -> Result<bool, String> {
+    trace.step = "history-generation";
     let generation: String = db
         .query_row(
             "SELECT value FROM schema_meta WHERE key='local_generation'",
             [],
             |row| row.get(0),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| trace.sql(e))?;
     if generation != payload.expected_generation {
         return Err("DATABASE_REPLACED: 历史准备上下文已失效".into());
     }
-    let state: Option<Vec<u8>> = db.query_row("SELECT s.state FROM content_documents d JOIN contents c ON c.id=d.content_id JOIN content_document_states s USING(content_id) CROSS JOIN library_identity l WHERE d.content_id=?1 AND c.create_time=?2 AND d.document_id=?3 AND d.revision=?4 AND s.projection_revision=d.revision AND s.state_hash=?5 AND l.id=1 AND l.source_id=?6 AND NOT EXISTS(SELECT 1 FROM content_document_intents i WHERE i.content_id=d.content_id) AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=d.content_id)",params![payload.content_id,payload.expected_created_at,payload.expected_document_id,payload.expected_revision,payload.expected_state_hash,payload.expected_source_id],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
+    trace.step = "history-head";
+    let state: Option<Vec<u8>> = db.query_row("SELECT s.state FROM content_documents d JOIN contents c ON c.id=d.content_id JOIN content_document_states s USING(content_id) CROSS JOIN library_identity l WHERE d.content_id=?1 AND c.create_time=?2 AND d.document_id=?3 AND d.revision=?4 AND s.projection_revision=d.revision AND s.state_hash=?5 AND l.id=1 AND l.source_id=?6 AND NOT EXISTS(SELECT 1 FROM content_document_intents i WHERE i.content_id=d.content_id) AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=d.content_id)",params![payload.content_id,payload.expected_created_at,payload.expected_document_id,payload.expected_revision,payload.expected_state_hash,payload.expected_source_id],|row|row.get(0)).optional().map_err(|e| trace.sql(e))?;
     let Some(state) = state else { return Ok(false) };
+    trace.step = "history-state-hash";
     if format!("{:x}", Sha256::digest(&state)) != payload.expected_state_hash {
         return Err("CONTENT_STATE_CONFLICT: 历史准备正文摘要不一致，原材料保留".into());
     }
@@ -57,6 +97,7 @@ pub(crate) fn attached_guard(
         "local:{}:{}:{}",
         payload.expected_source_id, payload.expected_document_id, payload.expected_generation
     );
+    trace.step = "history-sessions";
     let sessions: Vec<(String,String,String,Vec<u8>)> = db.prepare("SELECT id,metadata,state_hash,state FROM history_cache.sessions WHERE json_extract(metadata,'$.mode')='local' AND json_extract(metadata,'$.source.librarySourceId')=?1 AND json_extract(metadata,'$.source.contentDocumentId')=?2
         AND NOT coalesce((
           id<>?3 AND json_extract(metadata,'$.id')=id
@@ -64,37 +105,51 @@ pub(crate) fn attached_guard(
           AND json_extract(metadata,'$.source.databaseName') NOT IN ('',?4)
           AND coalesce(json_extract(metadata,'$.source.generation'),'')<>?5
           AND id='local:'||?1||':'||?2||coalesce(':'||nullif(json_extract(metadata,'$.source.generation'),''),'')
-        ),0) LIMIT 17").and_then(|mut query|query.query_map(params![payload.expected_source_id,payload.expected_document_id,current,payload.expected_database_name,payload.expected_generation],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()).map_err(|e|e.to_string())?;
+        ),0) LIMIT 17").and_then(|mut query|query.query_map(params![payload.expected_source_id,payload.expected_document_id,current,payload.expected_database_name,payload.expected_generation],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()).map_err(|e| trace.sql(e))?;
     if sessions.len() > 16 {
         return Err("CONTENT_HISTORY_CAPACITY: 同正文缓存分支超过准备预算，原文件保留".into());
     }
     for (id, raw, hash, bytes) in sessions {
+        trace.step = "history-cache-metadata";
         let metadata: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        if metadata["source"]["databaseName"] != payload.expected_database_name
-            || metadata["source"]["contentId"].as_i64() != Some(payload.content_id)
-            || metadata["source"]["contentCreatedAt"].as_i64() != Some(payload.expected_created_at)
-        {
+        let source = &metadata["source"];
+        let mismatch = if source["databaseName"] != payload.expected_database_name {
+            Some("history-cache-library")
+        } else if source["contentId"].as_i64() != Some(payload.content_id) {
+            Some("history-cache-address")
+        } else if source["contentCreatedAt"].as_i64() != Some(payload.expected_created_at) {
+            Some("history-cache-created")
+        } else {
+            None
+        };
+        if let Some(step) = mismatch {
+            trace.step = step;
             return Err("CONTENT_SOURCE_CONFLICT: 历史缓存属于其他正文来源".into());
         }
+        trace.step = "history-cache-generation";
         if metadata["source"]
             .get("generation")
             .is_some_and(|value| value != &payload.expected_generation)
         {
             return Ok(false);
         }
+        trace.step = "history-cache-hash";
         if format!("{:x}", Sha256::digest(&bytes)) != hash {
             return Err("COLLAB_CACHE_CORRUPT: 历史准备缓存摘要错误，原文件保留".into());
         }
-        let (updates,invalid,last):(i64,i64,i64)=db.query_row("SELECT count(*),coalesce(sum(CASE WHEN hash IS NULL THEN 1 ELSE 0 END),0),coalesce(max(id),0) FROM history_cache.updates WHERE document_id=?1",[&id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(|e|e.to_string())?;
+        trace.step = "history-update-hash";
+        let (updates,invalid,last):(i64,i64,i64)=db.query_row("SELECT count(*),coalesce(sum(CASE WHEN hash IS NULL THEN 1 ELSE 0 END),0),coalesce(max(id),0) FROM history_cache.updates WHERE document_id=?1",[&id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(|e| trace.sql(e))?;
         if invalid != 0 {
             return Err("COLLAB_CACHE_CORRUPT: 历史准备增量缺少摘要".into());
         }
-        let drafts:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM history_cache.input_drafts WHERE document_id=?1 AND applied=0 UNION ALL SELECT 1 FROM history_cache.document_drafts WHERE document_id=?1 AND applied=0)",[&id],|row|row.get(0)).map_err(|e|e.to_string())?;
+        trace.step = "history-drafts";
+        let drafts:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM history_cache.input_drafts WHERE document_id=?1 AND applied=0 UNION ALL SELECT 1 FROM history_cache.document_drafts WHERE document_id=?1 AND applied=0)",[&id],|row|row.get(0)).map_err(|e| trace.sql(e))?;
         if drafts {
             return Ok(false);
         }
+        trace.step = "history-prefix";
         let revision = format!("{}:{:x}:{}", hash, Sha256::digest(raw.as_bytes()), last);
-        let receipt:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM content_document_cache_receipts WHERE content_id=?1 AND cache_id=?2 AND cache_revision=?3 AND state_hash=?4)",params![payload.content_id,id,revision,payload.expected_state_hash],|row|row.get(0)).map_err(|e|e.to_string())?;
+        let receipt:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM content_document_cache_receipts WHERE content_id=?1 AND cache_id=?2 AND cache_revision=?3 AND state_hash=?4)",params![payload.content_id,id,revision,payload.expected_state_hash],|row|row.get(0)).map_err(|e| trace.sql(e))?;
         let confirmed_key = format!("history-cache-prefix:{}", id);
         let confirmed: Option<String> = db
             .query_row(
@@ -103,7 +158,7 @@ pub(crate) fn attached_guard(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| trace.sql(e))?;
         if !receipt
             && !payload
                 .cache_prefix
@@ -119,16 +174,17 @@ pub(crate) fn attached_guard(
         {
             return Ok(false);
         }
+        trace.step = "history-updates";
         let mut query = db
             .prepare(
                 "SELECT state,hash FROM history_cache.updates WHERE document_id=?1 ORDER BY id",
             )
-            .map_err(|e| e.to_string())?;
-        let mut rows = query.query([&id]).map_err(|e| e.to_string())?;
+            .map_err(|e| trace.sql(e))?;
+        let mut rows = query.query([&id]).map_err(|e| trace.sql(e))?;
         let mut total = bytes.len();
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let delta: Vec<u8> = row.get(0).map_err(|e| e.to_string())?;
-            let hash: String = row.get(1).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| trace.sql(e))? {
+            let delta: Vec<u8> = row.get(0).map_err(|e| trace.sql(e))?;
+            let hash: String = row.get(1).map_err(|e| trace.sql(e))?;
             total += delta.len();
             if total > 64 * 1024 * 1024 {
                 return Err("CONTENT_HISTORY_CAPACITY: 缓存前缀超过历史准备预算".into());
@@ -137,7 +193,8 @@ pub(crate) fn attached_guard(
                 return Err("COLLAB_CACHE_CORRUPT: 历史准备增量摘要错误".into());
             }
         }
-        db.execute("INSERT INTO history_cache.settings(key,value)VALUES(?1,?2) ON CONFLICT(key)DO UPDATE SET value=excluded.value WHERE value<>excluded.value",params![confirmed_key,json!([revision,payload.expected_state_hash]).to_string()]).map_err(|e|e.to_string())?;
+        trace.step = "history-confirm";
+        db.execute("INSERT INTO history_cache.settings(key,value)VALUES(?1,?2) ON CONFLICT(key)DO UPDATE SET value=excluded.value WHERE value<>excluded.value",params![confirmed_key,json!([revision,payload.expected_state_hash]).to_string()]).map_err(|e| trace.sql(e))?;
     }
     Ok(true)
 }
@@ -146,6 +203,37 @@ pub(crate) fn prepare(
     db: &mut Connection,
     cache_path: &Path,
     payload: &HistoryPreparationPayload,
+) -> Result<HistoryPreparationResult, String> {
+    let started = std::time::Instant::now();
+    let mut trace = HistoryTrace::new();
+    let result = prepare_inner(db, cache_path, payload, &mut trace);
+    let (outcome, code) = match &result {
+        Ok(value) if value.prepared => ("applied", None),
+        Ok(value) if value.phase == "migration-required" => {
+            ("waiting", Some("CONTENT_HISTORY_MIGRATION_REQUIRED"))
+        }
+        Ok(_) => ("waiting", None),
+        Err(error) => ("error", Some(diagnostic_code(error))),
+    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::database::record_history(
+            db,
+            payload,
+            trace.step,
+            outcome,
+            code,
+            trace.sqlite,
+            started.elapsed(),
+        );
+    }));
+    result
+}
+
+fn prepare_inner(
+    db: &mut Connection,
+    cache_path: &Path,
+    payload: &HistoryPreparationPayload,
+    trace: &mut HistoryTrace,
 ) -> Result<HistoryPreparationResult, String> {
     if !db.is_autocommit() {
         return Err("历史准备不能持有业务事务".into());
@@ -173,16 +261,18 @@ pub(crate) fn prepare(
     {
         return Err("CONTENT_HISTORY_INVALID: 历史准备来源或预算无效".into());
     }
+    trace.step = "history-generation";
     let generation: String = db
         .query_row(
             "SELECT value FROM schema_meta WHERE key='local_generation'",
             [],
             |row| row.get(0),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| trace.sql(e))?;
     if generation != payload.expected_generation {
         return Err("DATABASE_REPLACED: 历史准备上下文已失效".into());
     }
+    trace.step = "history-capture";
     if !crate::database::capture::replica_writes_allowed(
         db,
         crate::history_archive::CAPTURE_TABLES,
@@ -192,7 +282,7 @@ pub(crate) fn prepare(
             prepared: false,
         });
     }
-    let prepared = crate::history_archive::capture_prepared(db, cache_path, payload)?;
+    let prepared = crate::history_archive::capture_prepared(db, cache_path, payload, trace)?;
     Ok(HistoryPreparationResult {
         phase: if prepared { "prepared" } else { "pending" },
         prepared,
@@ -309,7 +399,7 @@ pub(crate) fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut after = 0i64;
         let mut scope = String::new();
-        let mut reported = false;
+        let mut reported = None;
         let mut delay = 1u64;
         let mut progressed = false;
         loop {
@@ -355,21 +445,27 @@ pub(crate) fn start(app: AppHandle) {
                         };
                         progressed = false;
                     }
-                    if !page.issues.is_empty() {
-                        if !reported {
-                            eprintln!("[history-preparation] 部分原历史保留等待处理");
+                    if page.phase == "migration-required" {
+                        if reported != Some("CONTENT_HISTORY_MIGRATION_REQUIRED") {
+                            crate::logger::warn("[history-preparation] step=scan errorCode=CONTENT_HISTORY_MIGRATION_REQUIRED");
                         }
-                        reported = true;
+                        reported = Some("CONTENT_HISTORY_MIGRATION_REQUIRED");
                     } else {
-                        reported = false;
+                        reported = None;
                     }
                 }
-                _ => {
+                failure => {
                     delay = (delay * 2).min(60);
-                    if !reported {
-                        eprintln!("[history-preparation] 准备中断，原材料与缺口保留");
+                    let code = match failure {
+                        Ok(Err(message)) => diagnostic_code(&message),
+                        _ => "WORKER_INTERRUPTED",
+                    };
+                    if reported != Some(code) {
+                        crate::logger::warn(format!(
+                            "[history-preparation] step=scan errorCode={code}"
+                        ));
                     }
-                    reported = true;
+                    reported = Some(code);
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(if after == 0 {

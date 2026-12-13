@@ -1,4 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
+import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
 import { subscribeContentUpdateAll } from "../features/cards/contentSyncBus";
 import { captureContentWriteContext } from "../services/content-write-context";
 import { startMobileReplicaBackground } from "../services/replica-background";
@@ -54,17 +55,20 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
           console.warn("[local-content] 后台准备保留待处理项", {
             failures: failed.map(result => ({
               contentId: result.contentId,
-              code:
-                /^(?:CONTENT|COLLAB|REPLICA|HISTORY|DATABASE|SQLITE)_[A-Z_]+(?=:|$)/.exec(
-                  result.error
-                )?.[0] ?? "PREPARATION_FAILED",
+              step: result.trace.step,
+              documentHash: result.trace.documentHash,
+              retryMs: result.retryMs,
+              code: replicaDiagnosticError(new Error(result.error)),
             })),
           });
       })()
         .catch(error => {
           if (!disposed && document.visibilityState !== "hidden")
             console.warn("[local-content] 后台准备暂未完成，原输入已保留", {
-              errorName: error instanceof Error ? error.name : "Error",
+              step: "scan",
+              code: replicaDiagnosticError(
+                error instanceof Error ? error : new Error(String(error))
+              ),
             });
         })
         .finally(() => {

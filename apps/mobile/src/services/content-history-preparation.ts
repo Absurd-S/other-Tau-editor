@@ -48,6 +48,21 @@ interface HistoryPreparationContext {
   readonly generation: string;
 }
 
+export interface PreparationTrace {
+  step:
+    | "read"
+    | "identity"
+    | "editor"
+    | "cache"
+    | "checkpoint"
+    | "history"
+    | "history-prefix"
+    | "history-archive"
+    | "history-resources"
+    | "confirm-cache";
+  documentHash?: string;
+}
+
 export interface ContentHistoryPreparationResult {
   phase: "prepared" | "pending" | "migration-required";
   prepared: boolean;
@@ -68,7 +83,8 @@ export async function prepareContentHistoryWithAccess(
     readResources(scope: HistoryResourceScope): Promise<HistoryResourceCandidate>;
     commitResources(payload: ScopedHistoryResourceCommit): Promise<unknown>;
     check(): void;
-  }
+  },
+  trace?: PreparationTrace
 ): Promise<ContentHistoryPreparationResult> {
   access.check();
   if (!detail.documentId || !detail.librarySourceId || !detail.revision || !detail.stateHash)
@@ -83,8 +99,10 @@ export async function prepareContentHistoryWithAccess(
   };
   const expectedRevision = detail.revision,
     expectedStateHash = detail.stateHash;
+  if (trace) trace.step = "history-prefix";
   const cachePrefix = await prepareHistoryCachePrefix(detail, context, access);
   access.check();
+  if (trace) trace.step = "history-archive";
   const result = await access.prepare({
     ...scope,
     expectedRevision,
@@ -93,6 +111,7 @@ export async function prepareContentHistoryWithAccess(
   });
   access.check();
   if (!result.prepared) return result;
+  if (trace) trace.step = "history-resources";
   const ready = await prepareHistoryResources({
     read: () => access.readResources(scope),
     commit: value => access.commitResources({ scope, ...value }).then(() => undefined),

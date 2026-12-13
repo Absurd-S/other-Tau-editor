@@ -64,12 +64,47 @@ const steps = [
   "upload",
   "before-write",
   "after-write",
+  "history-input",
+  "history-generation",
+  "history-capture",
+  "history-cache-open",
+  "history-attach",
+  "history-begin",
+  "history-head",
+  "history-state-hash",
+  "history-sessions",
+  "history-cache-metadata",
+  "history-cache-library",
+  "history-cache-address",
+  "history-cache-created",
+  "history-cache-generation",
+  "history-cache-hash",
+  "history-update-hash",
+  "history-drafts",
+  "history-prefix",
+  "history-updates",
+  "history-confirm",
+  "history-recover",
+  "history-closed-input",
+  "history-mobile-input",
+  "history-seal",
+  "history-retain",
+  "history-receipt",
+  "history-commit",
+  "history-detach",
+  "history-entry-pending",
+  "history-unsealed",
+  "history-receipt-missing",
+  "history-receipt-stale",
+  "history-resources",
 ] as const;
 
 export interface ReplicaDiagnosticDetail {
   readonly table?: string;
   readonly tables?: readonly string[];
   readonly rowHash?: string;
+  readonly documentHash?: string;
+  readonly sqliteCode?: number;
   readonly scopeHash?: string;
   readonly commitHash?: string;
   readonly reason?: string;
@@ -253,6 +288,17 @@ const errorCodes = new Set([
   "REPLICA_INSTALL_CAPACITY",
   "REPLICA_QUERY_CAPACITY",
   "REPLICA_QUERY_INVALID",
+  "CONTENT_HISTORY_CONFLICT",
+  "CONTENT_BASELINE_CHANGED",
+  "CONTENT_SESSION_CHANGED",
+  "CONTENT_HISTORY_CAPACITY",
+  "CONTENT_HISTORY_INVALID",
+  "CONTENT_HISTORY_MIGRATION_REQUIRED",
+  "CONTENT_SOURCE_CONFLICT",
+  "CONTENT_STATE_CONFLICT",
+  "COLLAB_CACHE_CORRUPT",
+  "HISTORY_PAYLOAD_INVALID",
+  "HISTORY_DEPENDENCY_MISSING",
   "DATABASE_REPLACED",
   "DATABASE_CONNECTION_CHANGED",
   "SQLITE_BUSY",
@@ -480,11 +526,19 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     )
       result[key] = Math.round(value * 100) / 100;
   }
+  if (
+    typeof input.sqliteCode === "number" &&
+    Number.isSafeInteger(input.sqliteCode) &&
+    input.sqliteCode > 0 &&
+    input.sqliteCode <= 0x7fffffff
+  )
+    result.sqliteCode = input.sqliteCode;
   if (input.step && steps.includes(input.step)) result.step = input.step;
   for (const key of [
     "eventHash",
     "cursorHash",
     "rowHash",
+    "documentHash",
     "scopeHash",
     "commitHash",
     "packageHash",
@@ -605,6 +659,7 @@ export class ReplicaDiagnostics {
       stable.table,
       stable.scopeHash,
       stable.rowHash,
+      stable.documentHash,
       stable.eventHash,
     ]);
     const value = JSON.stringify([
