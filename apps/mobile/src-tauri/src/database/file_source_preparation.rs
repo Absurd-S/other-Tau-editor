@@ -19,6 +19,7 @@ struct Commit {
     source: String,
     fingerprint: String,
     metadata: String,
+    cover_path: Option<String>,
 }
 
 pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String> {
@@ -96,6 +97,11 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
                     && (reference.starts_with("https://") || reference.starts_with("http://")))
             {
                 return Err("媒体来源尚未托管，原行保留".into());
+            }
+        }
+        if let Some(cover) = &commit.cover_path {
+            if table != "video_notes" || !crate::library_resources::has_material(&tx, cover)? {
+                return Err("视频封面清单未准备，原行保留".into());
             }
         }
         archive.capture(
@@ -296,7 +302,12 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         } else if table == "transcriptions" {
             tx.execute("UPDATE transcriptions SET source_path=?1,ref_count=COALESCE(ref_count,1) WHERE id=?2", rusqlite::params![location.ok_or("转录来源地址缺失")?,id]).map_err(|e|e.to_string())?;
         } else {
-            tx.execute(&format!("UPDATE {table} SET meta_info=?1,speakers=CASE WHEN speakers IS NULL OR speakers='' THEN '{{}}' ELSE speakers END WHERE id=?2"), rusqlite::params![commit.metadata,id]).map_err(|e|e.to_string())?;
+            let speakers = "CASE WHEN speakers IS NULL OR speakers='' THEN '{}' ELSE speakers END";
+            if let Some(reference) = &commit.cover_path {
+                tx.execute(&format!("UPDATE video_notes SET meta_info=?1,speakers={speakers},cover_path=?3 WHERE id=?2"), rusqlite::params![commit.metadata, id, reference])
+            } else {
+                tx.execute(&format!("UPDATE {table} SET meta_info=?1,speakers={speakers} WHERE id=?2"), rusqlite::params![commit.metadata, id])
+            }.map_err(|e| e.to_string())?;
         }
         Json::Null
     } else {
@@ -348,9 +359,14 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         } else {
             "id,CAST(meta_info AS BLOB),speakers"
         };
+        let cover = if table == "video_notes" {
+            "cover_path"
+        } else {
+            "NULL"
+        };
         let mut statement = tx
             .prepare(&format!(
-                "SELECT {selection} FROM {table} WHERE (?1 IS NULL OR id>?1) {present} ORDER BY id LIMIT 16"
+                "SELECT {selection},{cover} FROM {table} WHERE (?1 IS NULL OR id>?1) {present} ORDER BY id LIMIT 16"
             ))
             .map_err(|e| e.to_string())?;
         let rows = statement
@@ -359,15 +375,20 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
                     r.get::<_, i64>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
                     r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })
             .map_err(|e| e.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?;
         let mut page = Vec::new();
-        for (id, bytes, speakers) in rows {
+        for (id, bytes, speakers, cover) in rows {
             let metadata = String::from_utf8(bytes).map_err(|_| "媒体来源文本损坏，原行保留")?;
-            page.push(json!({"id":id.to_string(),"metadata":metadata,"speakers":speakers,"fingerprint":archive.fingerprint(table,&[Value::Integer(id)])?}));
+            let mut row = json!({"id":id.to_string(),"metadata":metadata,"speakers":speakers,"fingerprint":archive.fingerprint(table,&[Value::Integer(id)])?});
+            if let Some(path) = cover {
+                row["coverPath"] = json!(path);
+            }
+            page.push(row);
         }
         json!({"source":source,"rows":page})
     };

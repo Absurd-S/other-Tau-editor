@@ -25,21 +25,28 @@ export async function prepareLegacyEbookAnnotations(
   check: () => void
 ) {
   const archive = new RecoveryRowStore(db, source, new Set(["ebook_annotations"]));
+  const select = db
+    .prepare<[bigint], { id: bigint; notes: string }>(
+      "SELECT id,notes FROM ebook_annotations WHERE id>? ORDER BY id LIMIT 16"
+    )
+    .safeIntegers(true);
+  const readPage = db.transaction((after: bigint) =>
+    select.all(after).map(row => {
+      const key = { table: "ebook_annotations", key: [row.id] };
+      return { ...row, key, fingerprint: archive.fingerprint(key) };
+    })
+  );
   let after = 0n;
   while (true) {
     check();
-    const page = db
-      .prepare("SELECT id,notes FROM ebook_annotations WHERE id>? ORDER BY id LIMIT 16")
-      .safeIntegers(true)
-      .all(after) as { id: bigint; notes: string }[];
+    const page = readPage(after);
     if (!page.length) return;
     for (const row of page) {
-      const key = { table: "ebook_annotations", key: [row.id] };
-      const before = archive.fingerprint(key);
-      const current = () => {
+      const current = db.transaction(() => {
         check();
-        if (archive.fingerprint(key) !== before) throw new Error("电子书批注已变化，原输入保留");
-      };
+        if (archive.fingerprint(row.key) !== row.fingerprint)
+          throw new Error("电子书批注已变化，原输入保留");
+      });
       const prepared = await preparePdfAnnotationMaterial(
         { notes: JSON.parse(row.notes) },
         inlineDocumentPreparation(db, current)
@@ -48,7 +55,7 @@ export async function prepareLegacyEbookAnnotations(
       if (notes !== row.notes)
         db.transaction(() => {
           current();
-          archive.capture(key, "legacy-ebook-annotation", `ebook_annotations:${row.id}`);
+          archive.capture(row.key, "legacy-ebook-annotation", `ebook_annotations:${row.id}`);
           db.prepare("UPDATE ebook_annotations SET notes=? WHERE id=?").run(notes, row.id);
         })();
       after = row.id;

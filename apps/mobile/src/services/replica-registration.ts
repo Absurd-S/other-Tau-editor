@@ -286,25 +286,31 @@ export async function requestMobileReplicaRegistration(
       while (true) {
         const page: {
           source: string;
-          rows: { id: string; metadata: string; speakers: string | null; fingerprint: string }[];
+          rows: {
+            id: string;
+            metadata: string;
+            speakers: string | null;
+            fingerprint: string;
+            coverPath?: string;
+          }[];
         } = await requestPdf("replica_file_sources", { table, column, after });
         if (page.source !== observed.sourceId) throw new Error("媒体来源已变化，原行保留");
         if (!page.rows.length) break;
+        const archive = (reference: string) =>
+          archiveMobileReplicaResource(
+            {
+              database: input.context.database,
+              generation: input.context.generation,
+              sourceId: page.source,
+            },
+            reference,
+            check,
+            input.transport,
+            true
+          );
         for (const row of page.rows) {
           const meta = JSON.parse(row.metadata);
           if (table === "vibe_learning_resources") {
-            const archive = (reference: string) =>
-              archiveMobileReplicaResource(
-                {
-                  database: input.context.database,
-                  generation: input.context.generation,
-                  sourceId: page.source,
-                },
-                reference,
-                check,
-                input.transport,
-                true
-              );
             const prepared = await prepareLearningResourceSource(meta, archive);
             if (!prepared.markdownResource && prepared.markdownPath)
               prepared.markdownResource = await archive(
@@ -350,18 +356,7 @@ export async function requestMobileReplicaRegistration(
                 nodes: readonly unknown[],
                 contracts?: import("@tau/db-schema/content-contracts").ContentContractDictionary
               ) => catalog.createDocument(nodes as import("slate").Descendant[], contracts),
-              resource: (reference: string) =>
-                archiveMobileReplicaResource(
-                  {
-                    database: input.context.database,
-                    generation: input.context.generation,
-                    sourceId: page.source,
-                  },
-                  reference,
-                  check,
-                  input.transport,
-                  true
-                ),
+              resource: archive,
             };
             let metadata: string;
             if (table === "ebook_annotations") {
@@ -415,17 +410,7 @@ export async function requestMobileReplicaRegistration(
                   !reference.startsWith("tau-collab")
                 )
                   return reference;
-                return archiveMobileReplicaResource(
-                  {
-                    database: input.context.database,
-                    generation: input.context.generation,
-                    sourceId: page.source,
-                  },
-                  reference,
-                  check,
-                  input.transport ?? invoke,
-                  true
-                );
+                return archive(reference);
               }
             );
             check();
@@ -453,17 +438,7 @@ export async function requestMobileReplicaRegistration(
                 ["url", "value"].includes(location.field) &&
                 /^https?:\/\//i.test(location.reference)
               )
-                ? await archiveMobileReplicaResource(
-                    {
-                      database: input.context.database,
-                      generation: input.context.generation,
-                      sourceId: page.source,
-                    },
-                    location.reference,
-                    check,
-                    input.transport,
-                    true
-                  )
+                ? await archive(location.reference)
                 : location?.reference;
           } catch (error) {
             check();
@@ -471,7 +446,12 @@ export async function requestMobileReplicaRegistration(
             after = row.id;
             continue;
           }
+          const coverPath =
+            row.coverPath && !isResourceAppearanceLiteral(row.coverPath)
+              ? await archive(row.coverPath)
+              : row.coverPath;
           if (
+            coverPath !== row.coverPath ||
             (location && reference !== location.reference) ||
             row.speakers === "" ||
             row.speakers === null
@@ -483,6 +463,7 @@ export async function requestMobileReplicaRegistration(
                 id: row.id,
                 source: page.source,
                 fingerprint: row.fingerprint,
+                coverPath: coverPath !== row.coverPath ? coverPath : undefined,
                 metadata: location
                   ? JSON.stringify({ ...meta, [location.field]: reference })
                   : row.metadata,

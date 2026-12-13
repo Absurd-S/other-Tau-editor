@@ -180,11 +180,18 @@ export async function prepareLegacyFileSources(
                 ? "id,json_object('type','local','filePath',CASE WHEN resource_id IS NULL THEN '~/.editor/resources/'||file_name ELSE 'tau-resource:'||resource_id END) meta_info,'{}' speakers"
                 : table === "transcriptions"
                   ? "id,json_object('type',CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'remote' ELSE 'local' END,CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'url' ELSE 'filePath' END,source_path) meta_info,CASE WHEN ref_count IS NULL THEN '' ELSE '{}' END speakers"
-                  : "id,meta_info,speakers";
+                  : table === "video_notes"
+                    ? "id,meta_info,speakers,cover_path"
+                    : "id,meta_info,speakers";
       const rows = db
         .prepare(`SELECT ${selection} FROM ${table} WHERE (? IS NULL OR id>?) ORDER BY id LIMIT 16`)
         .safeIntegers(true)
-        .all(after, after) as { id: bigint; meta_info: string; speakers: string | null }[];
+        .all(after, after) as {
+        id: bigint;
+        meta_info: string;
+        speakers: string | null;
+        cover_path?: string;
+      }[];
       return rows.map(row => ({
         ...row,
         fingerprint: archive.fingerprint({ table, key: [row.id] }),
@@ -199,17 +206,16 @@ export async function prepareLegacyFileSources(
         if (db.transaction(() => archive.fingerprint(ref))() !== before)
           throw new Error("媒体准备期间原行已变化，请重试");
       };
+      const needsAppearanceImport = (value: string) =>
+        !isResourceAppearanceLiteral(value) ||
+        !!replicaFilePreparation(db, current).localPath(value);
       const meta: unknown = JSON.parse(row.meta_info);
       const location = mediaSourceLocation(meta);
       let reference: string | undefined;
       try {
         reference =
           location?.reference &&
-          !(
-            table === "articles" &&
-            isResourceAppearanceLiteral(location.reference) &&
-            !replicaFilePreparation(db, current).localPath(location.reference)
-          ) &&
+          (table !== "articles" || needsAppearanceImport(location.reference)) &&
           !(["url", "value"].includes(location.field) && /^https?:\/\//i.test(location.reference))
             ? await prepareReplicaFileForDatabase(
                 db,
@@ -229,7 +235,11 @@ export async function prepareLegacyFileSources(
           ? JSON.stringify({ ...(meta as object), [location.field]: reference })
           : row.meta_info;
       const speakers = row.speakers === "" || row.speakers === null ? "{}" : row.speakers;
-      if (metadata !== row.meta_info || speakers !== row.speakers)
+      const cover =
+        row.cover_path && needsAppearanceImport(row.cover_path)
+          ? await prepareReplicaFileForDatabase(db, row.cover_path, current)
+          : row.cover_path;
+      if (metadata !== row.meta_info || speakers !== row.speakers || cover !== row.cover_path)
         db.transaction(() => {
           current();
           archive.capture(ref, "legacy-media-source", `${table}:${row.id}`);
@@ -242,6 +252,10 @@ export async function prepareLegacyFileSources(
             db.prepare(`UPDATE diary_entries SET ${column}=? WHERE id=?`).run(metadata, row.id);
           else if (table === "articles")
             db.prepare("UPDATE articles SET banner_bg=? WHERE id=?").run(reference, row.id);
+          else if (table === "video_notes")
+            db.prepare(
+              "UPDATE video_notes SET meta_info=?, speakers=?, cover_path=? WHERE id=?"
+            ).run(metadata, speakers, cover, row.id);
           else if (table === "web_link")
             db.prepare("UPDATE web_link SET url=? WHERE id=?").run(reference, row.id);
           else if (table === "transcriptions")

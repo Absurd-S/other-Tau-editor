@@ -91,6 +91,9 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
     "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1)"
   );
   db.prepare("UPDATE pdfs SET file_path=? WHERE id=7").run(pdfPath);
+  db.prepare(
+    "INSERT INTO video_notes(id,create_time,update_time,meta_info,speakers,cover_path)VALUES(7,1,2,?,'{}',?)"
+  ).run(JSON.stringify({ type: "remote", url: "https://example.org/video.mp4" }), capture);
   const descriptionRows = JSON.stringify([
     { type: "paragraph", children: [{ text: "旧项目说明", bold: true }] },
     { type: "image", url: capture, children: [{ text: "" }] },
@@ -280,6 +283,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           audit = auditMainReplicationCatalog(catalog);
         for (const name of [
           "pdfs",
+          "video_notes",
           "pdf_annotations",
           "pdf_bookmarks",
           "chat_session",
@@ -324,6 +328,9 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       interrupted.prepare("SELECT rows FROM data_tables WHERE id=7").pluck().get() as string
     );
     expect(migratedRows[0].image[0].url).toMatch(/^tau-resource:/);
+    expect(interrupted.prepare("SELECT cover_path FROM video_notes WHERE id=7").pluck().get()).toBe(
+      migratedRows[0].image[0].url
+    );
     expect(
       interrupted
         .prepare("SELECT count(*) FROM recovery_records WHERE table_name='data_tables'")

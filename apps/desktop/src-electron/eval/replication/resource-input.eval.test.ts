@@ -1801,11 +1801,17 @@ it("旧音视频来源升级保全原行且业务提交失败可原处重试", a
   const file = join(directory, "original.wav");
   const bytes = Buffer.from([0, 255, 128, 6]);
   writeFileSync(file, bytes);
+  const poster = join(directory, "poster.jpg");
+  const posterBytes = Buffer.from([255, 216, 255, 217]);
+  writeFileSync(poster, posterBytes);
+  const videoCover = db.prepare("SELECT cover_path FROM video_notes WHERE id=?").pluck();
   for (const table of ["audio_note_sources", "video_notes"] as const) {
     const metadata = JSON.stringify({ type: "local", filePath: file });
     db.prepare(
       `INSERT INTO ${table}(id,create_time,update_time,meta_info,speakers)VALUES(7,9007199254740993,2,?,'')`
     ).run(metadata);
+    if (table === "video_notes")
+      db.prepare("UPDATE video_notes SET cover_path=? WHERE id=7").run(poster);
     db.exec(
       `CREATE TEMP TRIGGER fail_media BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT,'media commit failure');END`
     );
@@ -1813,6 +1819,7 @@ it("旧音视频来源升级保全原行且业务提交失败可原处重试", a
       "media commit failure"
     );
     expect(db.prepare(`SELECT meta_info FROM ${table}`).pluck().get()).toBe(metadata);
+    if (table === "video_notes") expect(videoCover.get(7)).toBe(poster);
     db.exec("DROP TRIGGER fail_media");
     await prepareLegacyFileSources(db, table, source, () => undefined);
     const row = db
@@ -1824,10 +1831,30 @@ it("旧音视频来源升级保全原行且业务提交失败可原处重试", a
     expect(readFileSync(resolved)).toEqual(bytes);
     expect(row.speakers).toBe("{}");
     expect(row.create_time).toBe(9007199254740993n);
+    if (table === "video_notes") {
+      const archivedCover = await files.resolve(videoCover.get(7) as string);
+      if (!archivedCover) throw new Error("视频封面未保全");
+      expect(readFileSync(archivedCover)).toEqual(posterBytes);
+    }
     const recovered = db.prepare("SELECT count(*) FROM recovery_records").pluck().get();
     await prepareLegacyFileSources(db, table, source, () => undefined);
     expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(recovered);
   }
+  // 旧视频即使来源已就绪，遗留的本地封面也会阻止首次登记。
+  const insertVideo = db.prepare(
+    "INSERT INTO video_notes(id,create_time,update_time,meta_info,speakers,cover_path)VALUES(?,1,2,?,'{}',?)"
+  );
+  const remote = "https://example.org/video.mp4";
+  insertVideo.run(8, JSON.stringify({ type: "remote", url: remote }), poster);
+  insertVideo.run(
+    9,
+    JSON.stringify({ type: "remote", url: remote }),
+    "https://example.org/cover.jpg"
+  );
+  await prepareLegacyFileSources(db, "video_notes", source, () => undefined);
+  expect(videoCover.get(8)).toBe(videoCover.get(7));
+  expect(videoCover.get(9)).toBe("https://example.org/cover.jpg");
+  expect(readFileSync(poster)).toEqual(posterBytes);
   db.prepare(
     "INSERT INTO articles(id,title,create_time,update_time,tags,banner_bg)VALUES(7,'旧封面',9007199254740993,2,'[]',?)"
   ).run(file);

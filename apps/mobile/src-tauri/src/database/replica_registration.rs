@@ -761,6 +761,28 @@ mod tests {
             )
         };
         let scope = json!({"database":"data.db","generation":"original-generation"});
+        db.execute(
+            "UPDATE video_notes SET cover_path=?1 WHERE id=7",
+            [path.to_str().unwrap()],
+        )
+        .unwrap();
+        let page = call(json!({"scope":scope,"table":"video_notes"})).unwrap();
+        let row = &page["rows"][0];
+        assert_eq!(row["coverPath"], path.to_str().unwrap());
+        let mut commit = json!({"scope":scope,"table":"video_notes","commit":{"id":row["id"],"source":page["source"],"fingerprint":row["fingerprint"],"metadata":row["metadata"],"coverPath":format!("tau-resource:{}", "0".repeat(64))}});
+        assert!(call(commit.clone())
+            .unwrap_err()
+            .contains("视频封面清单未准备"));
+        commit["commit"]["coverPath"] = json!(reference);
+        call(commit.clone()).unwrap();
+        assert_eq!(
+            db.query_row("SELECT cover_path FROM video_notes WHERE id=7", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            reference
+        );
+        assert!(call(commit).unwrap_err().contains("原行或来源已变化"));
         let page = call(json!({"scope":scope,"table":"articles"})).unwrap();
         let row = &page["rows"][0];
         let commit = json!({"scope":scope,"table":"articles","commit":{"id":row["id"],"source":page["source"],"fingerprint":row["fingerprint"],"metadata":json!({"type":"local","filePath":reference}).to_string()}});

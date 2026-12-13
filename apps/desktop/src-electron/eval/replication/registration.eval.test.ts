@@ -225,6 +225,7 @@ import PluginEntityTable from "../../main/modules/tables/plugin-entity";
 import TodoGroupTable from "../../main/modules/tables/todo-group";
 import TodoItemTable from "../../main/modules/tables/todo-item";
 import { prepareWhiteboardResources } from "../../main/modules/whiteboard-documents/resources";
+import { prepareLegacyEbookAnnotations } from "../../main/modules/content-runtime/annotation-input";
 import { contentExecutor } from "../../main/services/content-execution";
 import { LocalSecrets } from "../../main/services/local-secrets";
 import { getContentPluginArtifacts } from "../../main/services/plugin-content-artifacts";
@@ -1223,6 +1224,13 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
       ])
     );
     const originalAnnotation = db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get();
+    // 0.77.1 中仅有划线也会在首次登记时触发事务外指纹读取。
+    db.exec(`
+      INSERT INTO ebooks(id,create_time,update_time,is_local,file_name,remote_url)
+        VALUES(9,1,2,0,'book.epub','https://example.org/book.epub');
+      INSERT INTO ebook_annotations(id,create_time,update_time,book_id,cfi,notes)
+        VALUES(10,1,2,9,'start','[]'),(11,1,2,9,'end',(SELECT notes FROM pdf_annotations WHERE id=8));
+    `);
     const raw = () =>
         db
           .prepare(
@@ -1253,6 +1261,8 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
         "pdfs",
         "pdf_bookmarks",
         "pdf_annotations",
+        "ebooks",
+        "ebook_annotations",
         "resource_blobs",
         "plugin_entities",
         "recovery_records",
@@ -1343,19 +1353,30 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
         },
       ]),
     });
-    const archived = new RecoveryRowStore(db, "pdf-source", new Set(["pdf_annotations"]));
-    const original = archived.read(
-      db
-        .prepare("SELECT id FROM recovery_records WHERE table_name='pdf_annotations'")
-        .pluck()
-        .get() as string
-    );
-    expect(
-      original.values[original.header.columns.findIndex(column => column.name === "notes")]
-    ).toEqual({
-      type: "text",
-      bytes: new Uint8Array(Buffer.from((originalAnnotation as { notes: string }).notes)),
-    });
+    const ebookNotes = db.prepare("SELECT notes FROM ebook_annotations WHERE id=?").pluck();
+    expect(ebookNotes.get(10)).toBe("[]");
+    expect(JSON.parse(ebookNotes.get(11) as string)).toMatchObject([
+      {
+        id: "legacy-note",
+        note: [{ tauContract: paragraph.id, children: [{ text: "原始内联笔记" }] }],
+      },
+    ]);
+    const annotationTables = new Set(["pdf_annotations", "ebook_annotations"]);
+    const archived = new RecoveryRowStore(db, "pdf-source", annotationTables);
+    for (const table of annotationTables) {
+      const original = archived.read(
+        db
+          .prepare("SELECT id FROM recovery_records WHERE table_name=?")
+          .pluck()
+          .get(table) as string
+      );
+      expect(
+        original.values[original.header.columns.findIndex(column => column.name === "notes")]
+      ).toEqual({
+        type: "text",
+        bytes: new Uint8Array(Buffer.from((originalAnnotation as { notes: string }).notes)),
+      });
+    }
     const retainedCount = db.prepare("SELECT count(*) FROM recovery_records").pluck().get();
     expect((await requestDesktopReplicaRegistration({ ...input, policies })).actor).toBe(
       registered.actor
@@ -1378,6 +1399,23 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
     expect(await secrets.registrations.readGeneration(input.generation)).toEqual(registered);
   } finally {
     content.mockRestore();
+    db.close();
+  }
+});
+
+it("电子书批注准备期间原行被编辑时，拒绝用旧结果覆盖新笔记", async () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(MAIN_SQL);
+    db.exec(
+      "INSERT INTO ebook_annotations(id,create_time,update_time,book_id,cfi,notes) VALUES(1,1,2,9,'start','[ ]')"
+    );
+    const edited = JSON.stringify([{ id: "new", note: [{ text: "刚写的笔记" }] }]);
+    const preparation = prepareLegacyEbookAnnotations(db, "ebook-source", () => undefined);
+    db.prepare("UPDATE ebook_annotations SET notes=? WHERE id=1").run(edited);
+    await expect(preparation).rejects.toThrow("电子书批注已变化");
+    expect(db.prepare("SELECT notes FROM ebook_annotations WHERE id=1").pluck().get()).toBe(edited);
+  } finally {
     db.close();
   }
 });
