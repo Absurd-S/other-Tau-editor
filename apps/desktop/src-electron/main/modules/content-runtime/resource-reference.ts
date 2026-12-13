@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { isSafeResource, isLocalAssetReference, ASSET_PREFIX } from "@tau/collaboration";
+import { isSafeResource } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
 import databaseModule from "../database";
 import { isLegacyResourcePreparation, preserveUnavailableResource } from "./legacy-resources";
@@ -36,12 +36,14 @@ export async function prepareLibraryResourceReference(
   }
   const path = resolvePath(reference);
   if (!path) {
-    if (
-      isLegacyResourcePreparation(database.db) &&
-      (isLocalAssetReference(reference) || reference.startsWith(ASSET_PREFIX))
-    )
-      return preserveUnavailableResource(database.db, reference, assertCurrent);
     if (isSafeResource(reference, field) && !reference.startsWith("tau-collab")) return reference;
+    if (isLegacyResourcePreparation(database.db))
+      return preserveUnavailableResource(
+        database.db,
+        reference,
+        assertCurrent,
+        "legacy-source-unresolved"
+      );
     throw new Error("本机资源来源不可用，原引用保留");
   }
   if (database.db.inTransaction) throw new Error("资源读取不能持有业务写锁");

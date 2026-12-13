@@ -10,6 +10,7 @@ import {
   isUnavailableResource,
   readResourceMaterial,
   resourceReferenceId,
+  type UnavailableResource,
 } from "@tau/db-schema/replication";
 import { createHash } from "node:crypto";
 import { rememberUnavailableResource } from "@tau/database-replication/main/unavailable-resources";
@@ -25,18 +26,15 @@ export const isLegacyResourcePreparation = (db: Database.Database) =>
 export function preserveUnavailableResource(
   db: Database.Database,
   reference: string,
-  check: () => void
+  check: () => void,
+  reason: UnavailableResource["reason"] = isLocalAssetReference(reference) ||
+  reference.startsWith(ASSET_PREFIX)
+    ? "legacy-source-unresolved"
+    : "legacy-original-missing"
 ) {
   if (!isLegacyResourcePreparation(db))
     throw new Error("RESOURCE_ORIGINAL_UNAVAILABLE: 历史资源原件暂不可用，原引用已保留");
-  return rememberUnavailableResource(
-    db,
-    reference,
-    check,
-    isLocalAssetReference(reference) || reference.startsWith(ASSET_PREFIX)
-      ? "legacy-source-unresolved"
-      : "legacy-original-missing"
-  );
+  return rememberUnavailableResource(db, reference, check, reason);
 }
 
 /** 正文投影写入前同事务保全原行；后台准备的异步权限不会传给其他本机编辑。 */

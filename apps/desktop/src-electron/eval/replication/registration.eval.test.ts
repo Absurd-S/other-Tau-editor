@@ -1716,6 +1716,7 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
   const coldText = "首次启用前未打开正文";
   const coldResource = join(dirname(sourceFile), "resources", "cold-source.bin");
   const coldBytes = Buffer.from("ordinary enrollment original resource bytes");
+  const unresolvedResource = "blob:expired-preview";
   const missingResource = join(dirname(coldResource), "legacy-missing.png");
   mkdirSync(dirname(coldResource), { recursive: true });
   writeFileSync(coldResource, coldBytes);
@@ -1741,6 +1742,12 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     {
       type: "image" as const,
       tauContract: image.id,
+      url: unresolvedResource,
+      children: [{ type: "formatted" as const, text: "" }],
+    },
+    {
+      type: "image" as const,
+      tauContract: image.id,
       url: missingResource,
       children: [{ type: "formatted" as const, text: "" }],
     },
@@ -1756,7 +1763,7 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     contracts: { [paragraph.id]: paragraph.contract, [image.id]: image.contract },
     tags: [],
     isTop: false,
-    count: 4,
+    count: content.length,
   });
   expect(source.prepare("SELECT 1 FROM content_document_states").get()).toBeUndefined();
   const originalBodyBytes = source
@@ -1897,6 +1904,13 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       referenceHash: bytesHash(new TextEncoder().encode(missingResource)),
       reason: "legacy-original-missing",
     });
+    const unresolved = source
+      .prepare(
+        "SELECT id FROM resource_blobs WHERE json_extract(manifest,'$.reason')='legacy-source-unresolved' AND json_extract(manifest,'$.referenceHash')=?"
+      )
+      .pluck()
+      .get(bytesHash(new TextEncoder().encode(unresolvedResource)));
+    expect(unresolved).toEqual(expect.any(String));
     const preservedBody = (
       source
         .prepare(
@@ -1946,6 +1960,7 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
         .all()
         .join("\n");
       expect(bodies).toContain(coldText);
+      expect(bodies).toContain(`tau-resource:${unresolved}`);
       expect(bodies).toContain(`tau-resource:${missing.id}`);
       expect(
         connection.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(missing.id)
