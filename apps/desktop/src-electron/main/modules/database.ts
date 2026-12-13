@@ -396,6 +396,9 @@ class DatabaseModule implements Module {
     );
   }
 
+  isReplicaSyncing(name: string): boolean {
+    return this.replicaHost.status(name).phase === "syncing";
+  }
   replicaIncludes(name: string, table: string): boolean {
     return this.replicaHost.includes(name, table);
   }

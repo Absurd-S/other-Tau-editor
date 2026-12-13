@@ -798,35 +798,37 @@ export async function runTopic(
   ].map((mark, index) => ({ ...mark, id: `t${index + 1}` }));
   signal?.throwIfAborted();
   ctx.assertCurrent();
-  const row = KnowledgeAiInsightsTable.save(
-    ctx.mainDb,
-    {
-      scope: "topic",
-      parentId: null,
-      projectId: null,
-      label: topic.label,
-      members: plan.snapshot,
-      overview: { overview: parsed.overview, shift: parsed.shift },
-      result: {
-        ...emptyResult(),
-        lead: parsed.lead,
-        marks,
-        asks: parsed.asks.map((text, index) => ({ id: `q${index + 1}`, text, status: "open" })),
-        growth: growth.map(item => item.count),
-        candidates: candidates.length,
+  return ctx.mainDb.transaction(() => {
+    const row = KnowledgeAiInsightsTable.save(
+      ctx.mainDb,
+      {
+        scope: "topic",
+        parentId: null,
+        projectId: null,
+        label: topic.label,
+        members: plan.snapshot,
+        overview: { overview: parsed.overview, shift: parsed.shift },
+        result: {
+          ...emptyResult(),
+          lead: parsed.lead,
+          marks,
+          asks: parsed.asks.map((text, index) => ({ id: `q${index + 1}`, text, status: "open" })),
+          growth: growth.map(item => item.count),
+          candidates: candidates.length,
+        },
+        increments: 0,
+        model: modelName(slot),
       },
-      increments: 0,
-      model: modelName(slot),
-    },
-    plan.row?.id ?? null,
-    deps.now()
-  );
-  KnowledgeAiInsightsTable.setParent(
-    ctx.mainDb,
-    subtopicRows.flatMap(item => (item.row ? [item.row.id] : [])),
-    row.id
-  );
-  return row;
+      plan.row?.id ?? null,
+      deps.now()
+    );
+    KnowledgeAiInsightsTable.setParent(
+      ctx.mainDb,
+      subtopicRows.flatMap(item => (item.row ? [item.row.id] : [])),
+      row.id
+    );
+    return row;
+  })();
 }
 
 // ───────────────────────── 全局 ─────────────────────────
@@ -1064,7 +1066,10 @@ export async function analyzeKnowledge(
 ): Promise<AnalyzeOutcome> {
   await prepareInsightThreshold(deps, ctx, options.signal);
   const plan = planInsights(ctx);
-  for (const id of plan.orphans) KnowledgeAiInsightsTable.delete(ctx.mainDb, id);
+  if (plan.orphans.length && !options.stale?.())
+    ctx.mainDb.transaction(() => {
+      for (const id of plan.orphans) KnowledgeAiInsightsTable.delete(ctx.mainDb, id);
+    })();
   const staleTopics = plan.topics.filter(
     topic =>
       topic.subtopics.some(sub => sub.tier === "full" || sub.tier === "incremental") ||

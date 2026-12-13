@@ -369,7 +369,14 @@ class KnowledgeInsightsModule implements Module {
     this.timer.unref?.();
   }
 
+  private deferBackground(dbName: string) {
+    if (!databaseModule.isReplicaSyncing(dbName)) return false;
+    this.scheduleBackground(PROJECT_WRITE_DELAY_MS);
+    return true;
+  }
+
   private async runBackground(dbName: string, slot: LlmRef) {
+    if (this.deferBackground(dbName)) return;
     const payload = await this.runTopics(dbName, slot, false);
     if (!payload || databaseModule.getCurrentDatabaseName() !== dbName) return;
     const generation = this.generation;
@@ -379,7 +386,7 @@ class KnowledgeInsightsModule implements Module {
     if (!mainDb?.open || !indexDb || !map) return;
     const ctx = this.context(dbName, mainDb, indexDb, map);
     for (const due of projectsDue(ctx, this.deps.now())) {
-      if (generation !== this.generation) return;
+      if (generation !== this.generation || this.deferBackground(dbName)) return;
       try {
         await this.withAbort(signal => reviewProject(this.deps, ctx, due.projectId, slot, signal));
         log.info(`[KnowledgeInsights] ${due.kind} 回顾 project=${due.projectId}`);
@@ -414,14 +421,17 @@ class KnowledgeInsightsModule implements Module {
     const indexDb = databaseModule.getIndexDatabase(dbName);
     if (!map || !mainDb?.open || !indexDb || generation !== this.generation) return null;
     const ctx = this.context(dbName, mainDb, indexDb, map);
-    if (!force && metaCoverage(ctx) < COVERAGE_GATE) return null;
+    if (!force && (this.deferBackground(dbName) || metaCoverage(ctx) < COVERAGE_GATE)) return null;
     const startedAt = Date.now();
     const outcome = await this.withAbort(signal =>
       analyzeKnowledge(this.deps, ctx, slot, {
         force,
         onPhase,
         signal,
-        stale: () => generation !== this.generation || !(mainDb as Database.Database).open,
+        stale: () =>
+          generation !== this.generation ||
+          !(mainDb as Database.Database).open ||
+          (!force && this.deferBackground(dbName)),
       })
     );
     log.info(

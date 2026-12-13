@@ -2,6 +2,23 @@ import type Database from "better-sqlite3";
 import { readDatabaseTables } from "./database-replication/driver";
 import type { DatabaseReadResponse } from "../../../shared/database-reads";
 import type { DatabaseConnection } from "@/types/database-connection";
+import { replicaDatabasePhysicalConnection } from "./database-replication/managed";
+
+const snapshotHandlers = new WeakSet<object>();
+
+/** 多条只读查询共享已提交快照，不触发复制写入前的合并。 */
+export function snapshotQueryCommand<A extends unknown[], R>(handler: (...args: A) => R) {
+  snapshotHandlers.add(handler);
+  return handler;
+}
+
+const singleQueryHandlers = new WeakSet<object>();
+
+/** 单条 SELECT 自带一致快照，保留读取跟踪，避免进入复制写事务。 */
+export function singleQueryCommand<A extends unknown[], R>(handler: (...args: A) => R) {
+  singleQueryHandlers.add(handler);
+  return handler;
+}
 
 const asynchronousHandlers = new WeakSet<object>();
 
@@ -18,7 +35,12 @@ export function executeDatabaseCommand<A extends unknown[], R>(
   handler: (...args: A) => R,
   ...args: A
 ): R {
-  if (asynchronousHandlers.has(handler)) return handler(...args);
+  if (asynchronousHandlers.has(handler) || singleQueryHandlers.has(handler))
+    return handler(...args);
+  if (snapshotHandlers.has(handler)) {
+    const connection = replicaDatabasePhysicalConnection(database);
+    return connection.transaction(() => handler(...args)).deferred();
+  }
   return database.transaction(() => handler(...args))();
 }
 

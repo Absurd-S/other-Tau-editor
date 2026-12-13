@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
 import { TodoNoteLink, AttachExistingNotePayload } from "@/types";
+import { singleQueryCommand } from "../database-command";
 import ContentTable from "./content";
 import { Descendant } from "slate";
 import { prepareTaskNodes } from "../content-task-patches";
@@ -8,9 +9,9 @@ import type { SqliteRow } from "../../types/table";
 export default class TodoNoteLinkTable {
   static getListenEvents() {
     return {
-      "todoNote:list": this.list.bind(this),
-      "todoNote:listByTodoIds": this.listByTodoIds.bind(this),
-      "todoNote:getById": this.getById.bind(this),
+      "todoNote:list": singleQueryCommand(this.list.bind(this)),
+      "todoNote:listByTodoIds": singleQueryCommand(this.listByTodoIds.bind(this)),
+      "todoNote:getById": singleQueryCommand(this.getById.bind(this)),
       "todoNote:attachExisting": this.attachExisting.bind(this),
       "todoNote:createAndAttach": this.createAndAttach.bind(this),
       "todoNote:detach": this.detach.bind(this),

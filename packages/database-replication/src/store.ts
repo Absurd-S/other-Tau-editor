@@ -265,6 +265,7 @@ export interface ReplicaStoreOptions {
     checkpoint?: ReplicaCheckpointSource
   ) => Promise<readonly ReplicationProfile[]>;
   readonly initialization?: "create" | "resume";
+  readonly onReconcileNeeded?: () => void;
   readonly backgroundPlan?: (
     source: ReplicaStore,
     verified: boolean,
@@ -326,6 +327,7 @@ const defaultLimits: ReplicaDecodeLimits = {
   maxDependencies: 100000,
 };
 export class ReplicaStore {
+  readonly #onReconcileNeeded: ReplicaStoreOptions["onReconcileNeeded"];
   readonly #backgroundPlan: ReplicaStoreOptions["backgroundPlan"];
   readonly #maintenanceAdmission: ReplicaStoreOptions["admitMaintenancePublication"];
   readonly #prepareApply: ReplicaStoreOptions["prepareApply"];
@@ -426,6 +428,7 @@ export class ReplicaStore {
   ) {
     this.#configuration = structuredClone(configuration);
     this.#backgroundPlan = options.backgroundPlan;
+    this.#onReconcileNeeded = options.onReconcileNeeded;
     this.#maintenanceAdmission = options.admitMaintenancePublication;
     this.#prepareApply = options.prepareApply;
     this.#deferApply = options.deferApply;
@@ -1534,10 +1537,21 @@ export class ReplicaStore {
       if (admit || captured) throw new Error("REPLICA_TRANSACTION_ACTIVE: 核准写入不能嵌套");
       return this.driver.db.transaction(() => body(this.driver.db))();
     }
+    // 已核验的物化行可继续捕获本机修改，尚未安装的收件由后台按逻辑时钟重放。
+    const beforeWrite = this.driver.stamp();
+    const background =
+      this.#backgroundPlan &&
+      this.#onReconcileNeeded &&
+      !captured &&
+      !admit &&
+      !this.#preparingApply &&
+      !this.applyingMaintenance &&
+      this.#factMirror &&
+      this.#verifiedFactsStamp === beforeWrite;
     if (captured) {
       this.driver.db.transaction(() => this.verifyStoredFacts())();
       this.#verifiedFactsStamp = this.driver.stamp();
-    } else this.reconcileForWrite("before-write");
+    } else if (!background) this.reconcileForWrite("before-write");
     let event: ReplicaEvent | undefined;
     let verifiedStamp: string | undefined;
     let writtenStamp: string | undefined;
@@ -1563,6 +1577,7 @@ export class ReplicaStore {
       const checkpoint = this.#history.checkpoint(state.checkpoint);
       const canSettle =
         !captured &&
+        (!background || this.#reconciledStamp === beforeWrite) &&
         !this.driver.db
           .prepare(
             "SELECT 1 FROM replica_applications WHERE status IN ('waiting','conflict') LIMIT 1"
@@ -1729,7 +1744,9 @@ export class ReplicaStore {
         ...(event?.mutations.map(mutation => mutation.row.table) ?? []),
         ...projected,
       ]);
-    if (!captured) this.reconcileForWrite("after-write");
+    if (background) {
+      if (!verifiedStamp && writtenStamp !== beforeWrite) this.#onReconcileNeeded?.();
+    } else if (!captured) this.reconcileForWrite("after-write");
     return result;
   }
   frames(): Uint8Array[] {

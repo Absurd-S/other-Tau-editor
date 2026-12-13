@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, snapshotQueryCommand } from "../database-command";
 import { basename } from "node:path";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
 import type { Descendant } from "slate";
@@ -159,8 +159,8 @@ function parseList(value: string | null, field: string): unknown[] {
 export default class PluginDataTable {
   static getListenEvents() {
     return {
-      "plugin-data:query": this.query.bind(this),
-      "plugin-data:get": this.get.bind(this),
+      "plugin-data:query": snapshotQueryCommand(this.query.bind(this)),
+      "plugin-data:get": snapshotQueryCommand(this.get.bind(this)),
       "plugin-data:content": asynchronousDatabaseCommand(this.content.bind(this)),
       "plugin-data:resolve-content": asynchronousDatabaseCommand(this.resolveContent.bind(this)),
       "plugin-data:shared-content": this.sharedContent.bind(this),

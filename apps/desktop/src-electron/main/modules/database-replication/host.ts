@@ -448,6 +448,30 @@ export class DesktopReplicaHost {
       const policies =
         registration.policies?.(readReplicationCatalog(database)) ??
         requireMainReplicationPolicies(readReplicationCatalog(database));
+      let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+      let reconciling = false;
+      const scheduleReconcile = () => {
+        clearTimeout(reconcileTimer);
+        reconcileTimer = setTimeout(() => {
+          const session = this.sessions.get(key(name));
+          if (!session || session.store !== store || session.closing) return;
+          // 下载由传输轮次统一安装，离线和暂停期间也要处理本机写入解除的等待。
+          if (reconciling || session.sync.status.phase === "syncing") return scheduleReconcile();
+          reconciling = true;
+          void session.store
+            .reconcileRemote()
+            .catch(error =>
+              session.store.diagnostics.changed("plan", "stale", { role: "source" }, error)
+            )
+            .finally(() => {
+              reconciling = false;
+            });
+        }, 1000);
+        reconcileTimer.unref?.();
+      };
+      opening.planning.signal.addEventListener("abort", () => clearTimeout(reconcileTimer), {
+        once: true,
+      });
       const storeOptions = {
         diagnostics,
         onBootstrapProgress: throttleReplicaProgress(progress =>
@@ -460,7 +484,10 @@ export class DesktopReplicaHost {
         database.name &&
         registration.validateConnection &&
         registration.storeOptions?.initialization
-          ? { backgroundPlan: desktopBackgroundPlan(policies, check, opening.planning.signal) }
+          ? {
+              backgroundPlan: desktopBackgroundPlan(policies, check, opening.planning.signal),
+              onReconcileNeeded: scheduleReconcile,
+            }
           : {}),
         ...(mainReplicaStorageTypes(policies).length
           ? (await import("./main-storage")).desktopMainReplicaStoreOptions(policies, {

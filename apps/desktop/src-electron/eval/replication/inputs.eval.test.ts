@@ -175,10 +175,10 @@ it("后台核验拒绝过时副本，等待的发布组补齐后由原连接原�
       snapshot.close();
     }
   };
-  const reopen = async () => {
+  const reopen = async (onReconcileNeeded?: () => void) => {
     const store = await peer(undefined, ":memory:", "receiver", {
       driver: new ReplicaDriver({}, f.target.driver.db.serialize()),
-      storeOptions: { initialization: "resume", backgroundPlan },
+      storeOptions: { initialization: "resume", backgroundPlan, onReconcileNeeded },
     });
     stores.push(store);
     return store;
@@ -198,6 +198,22 @@ it("后台核验拒绝过时副本，等待的发布组补齐后由原连接原�
   await target.reconcileRemote();
   await equalFull(target, f.checkpoint, [...f.observed, f.last]);
   expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("prepared");
+
+  // Windows 下载期间，本机写入不能抢先同步安装收件，也不能把未合并的收件标成已完成。
+  let pending: (() => Promise<void>) | undefined;
+  const concurrent = await reopen(() => {
+    pending = () => concurrent.reconcileRemote();
+  });
+  await concurrent.prepareOpening(() => setImmediate());
+  await concurrent.receive(f.last);
+  concurrent.write(db => db.exec("INSERT INTO folders(title) VALUES('local')"));
+  expect(concurrent.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("original");
+  await pending?.();
+  expect(concurrent.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("prepared");
+  expect(
+    concurrent.driver.db.prepare("SELECT title FROM folders WHERE title='local'").pluck().get()
+  ).toBe("local");
+  await equalFull(concurrent, f.checkpoint, concurrent.frames());
 });
 
 it("缺片期间写入本机回执不重复回放旧事件，缺片到达后仍按原组接纳", async () => {
