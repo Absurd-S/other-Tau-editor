@@ -105,7 +105,7 @@ import {
 import { findLocalAdoption, stageLocalOriginals, type LocalAdoption } from "./local-adoption";
 import { LocalRows } from "./local-rows";
 import { encodeStoredKey } from "./stored-values";
-import { createReplicaConstraintScope } from "./constraint-validation";
+import { createConstraintChangeCheck, createReplicaConstraintScope } from "./constraint-validation";
 import {
   assertMaterializedScope,
   auditStoredReplicaFacts,
@@ -386,6 +386,7 @@ export class ReplicaStore {
   readonly #admissions: CodecRowAdmissions;
   readonly #readAdmission: import("./codec-admissions").ReplicaAdmissionRead | undefined;
   readonly #localScope: ReplicaLocalScope;
+  readonly #constraintChanged: (row: CapturedRow) => boolean;
   readonly #constraintScope: ReturnType<typeof createReplicaConstraintScope>;
   readonly #temporaryFactShadows: Database.Statement;
   readonly #projections: ReplicaProjections;
@@ -495,6 +496,7 @@ export class ReplicaStore {
     );
     this.#materializedProfile = this.stateOrNull()?.profile_hash ?? profile.hash;
     this.#localScope = options.localScope ?? {};
+    this.#constraintChanged = createConstraintChangeCheck(profile);
     this.#constraintScope = createReplicaConstraintScope(profile);
     this.#temporaryFactShadows = driver.db.prepare(
       `SELECT 1 FROM temp.sqlite_schema WHERE type IN ('table','view') AND name COLLATE NOCASE IN (${profile.tables.map(() => "?").join(",")}) LIMIT 1`
@@ -1661,7 +1663,8 @@ export class ReplicaStore {
           const scope = this.#temporaryFactShadows.get(...captureTables)
             ? undefined
             : this.#constraintScope(codecAdmissionChanges(this.profile, changes));
-          validateImplicitReferences(this.driver.db, this.profile, scope?.tables, scope?.rows);
+          if (!scope || changes.some(this.#constraintChanged))
+            validateImplicitReferences(this.driver.db, this.profile, scope?.tables, scope?.rows);
         }
         this.#chunkedBlobs.validate(changes, true);
         timing.validateMs = lap();

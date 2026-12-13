@@ -50,10 +50,18 @@ export function syncFactSequences(
     name: string;
     seq: bigint;
   }[];
+  const wanted = sequences.filter(sequence => facts.has(sequence.name));
+  const current = mirror.db
+    .prepare("SELECT name,seq FROM sqlite_sequence")
+    .all() as typeof sequences;
+  if (
+    current.length === wanted.length &&
+    current.every((row, i) => row.name === wanted[i]?.name && row.seq === wanted[i]?.seq)
+  )
+    return;
   mirror.db.exec("DELETE FROM sqlite_sequence");
   const insert = mirror.db.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)");
-  for (const sequence of sequences)
-    if (facts.has(sequence.name)) insert.run(sequence.name, sequence.seq);
+  for (const sequence of wanted) insert.run(sequence.name, sequence.seq);
 }
 
 export function syncFactProjections(

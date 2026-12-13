@@ -108,6 +108,13 @@ function applyEvent(
   decisions?: MergeDecisions
 ): Map<string, LogicalRow> {
   const next = new Map(state);
+  // 同一实体可有多个已删除的出生版本，索引只保存键，存活状态以本次事务为准。
+  let births: Map<string, Set<string>> | undefined;
+  const index = (ref: RowReference, key: string) => {
+    if (!births) return;
+    const entity = entityKey(ref);
+    births.get(entity)?.add(key);
+  };
   const stamp: Stamp = { clock: event.clock, actor: event.actor, sequence: event.sequence };
   for (const mutation of event.mutations) {
     const key = referenceKey(mutation.row);
@@ -138,21 +145,22 @@ function applyEvent(
         throw new MergeConflict("unobserved-delete");
     }
     if (!keyed && mutation.kind !== "update") {
-      const other = [...next.values()].find(
-        row =>
-          entityKey(row.ref) === entityKey(mutation.row) &&
-          row.ref.birth !== mutation.row.birth &&
-          !row.deleted
-      );
-      if (other) throw new MergeConflict("identity-collision");
-      if (
-        mutation.kind === "create" &&
-        [...next.values()].some(
-          row =>
-            entityKey(row.ref) === entityKey(mutation.row) && row.ref.birth !== mutation.row.birth
-        )
-      )
-        throw new MergeConflict("restore-required");
+      if (!births) {
+        births = new Map();
+        for (const candidate of event.mutations) {
+          if (candidate.kind === "create" || candidate.kind === "restore")
+            births.set(entityKey(candidate.row), new Set());
+        }
+        for (const [id, row] of next) index(row.ref, id);
+      }
+      let previousBirth = false;
+      for (const id of births.get(entityKey(mutation.row)) ?? []) {
+        const other = next.get(id);
+        if (!other || other.ref.birth === mutation.row.birth) continue;
+        if (!other.deleted) throw new MergeConflict("identity-collision");
+        previousBirth = true;
+      }
+      if (mutation.kind === "create" && previousBirth) throw new MergeConflict("restore-required");
     }
     if (
       current?.deleted &&
@@ -244,6 +252,7 @@ function applyEvent(
       }
       if (natural !== row.ref.key) throw new MergeConflict("key-mutated");
     }
+    if (!current) index(row.ref, key);
     next.set(key, row);
   }
   const affected = new Set(

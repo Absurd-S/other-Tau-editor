@@ -1,8 +1,54 @@
 import type { ReplicationProfile } from "@tau/db-schema/replication";
-import type { ReplicaDriver } from "./driver";
+import type { ReplicaDriver, CapturedRow } from "./driver";
 import { randomUUID } from "./crypto";
 import type { ReplicaRowAddress } from "./codec-admissions";
 import type { SqlValue } from "@tau/db-schema/replication";
+
+/** 仅在已核验的原库上复用未改变的约束；插入、删除和未知列仍走完整检查。 */
+export function createConstraintChangeCheck(profile: ReplicationProfile) {
+  const inputs = new Map(profile.tables.map(table => [table.name, new Set(table.primaryKey)]));
+  for (const table of profile.tables) {
+    const columns = inputs.get(table.name)!;
+    if (table.hierarchy) {
+      columns.add(table.hierarchy.parent);
+      for (const partition of table.hierarchy.partition ?? []) columns.add(partition);
+    }
+    if (table.slotKey) columns.add(table.slotKey);
+    for (const key of table.unique ?? []) for (const column of key) columns.add(column);
+    for (const field of table.fields) {
+      const ref = field.reference;
+      if (ref || field.jsonReferences) for (const column of field.columns) columns.add(column);
+      if (ref) {
+        if (ref.discriminator) columns.add(ref.discriminator);
+        for (const target of ref.variants ? Object.values(ref.variants) : [ref.table]) {
+          if (target) for (const column of ref.columns) inputs.get(target)?.add(column);
+        }
+      }
+      for (const json of field.jsonReferences ?? []) {
+        if (json.relation) {
+          const relation = inputs.get(json.relation.table);
+          relation?.add(json.relation.owner);
+          relation?.add(json.relation.target);
+        }
+      }
+    }
+  }
+  const masks = new Map(
+    profile.tables.map(table => [
+      table.name,
+      table.columns.map(column => inputs.get(table.name)?.has(column.name)),
+    ])
+  );
+  return (change: CapturedRow) => {
+    const mask = masks.get(change.table);
+    return (
+      change.operation !== "update" ||
+      !mask ||
+      mask.length !== change.newValues.length ||
+      change.newValues.some((value, index) => value !== undefined && mask[index] !== false)
+    );
+  };
+}
 
 export function createReplicaConstraintScope(profile: ReplicationProfile) {
   const dependents = new Map<string, Set<string>>();

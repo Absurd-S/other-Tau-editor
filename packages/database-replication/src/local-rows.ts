@@ -150,6 +150,17 @@ export class LocalRows {
       yield { table, key: key.map(bindValue) };
     }
   }
+  readonly #beforeByTable = new Map<string, SqlRow[]>();
+  private beforeRows(table: string) {
+    if (!this.before) return [];
+    const known = this.#beforeByTable.get(table);
+    if (known) return known;
+    const rows: SqlRow[] = [];
+    const prefix = `[${JSON.stringify(table)},`;
+    for (const [key, row] of this.before) if (row && key.startsWith(prefix)) rows.push(row);
+    this.#beforeByTable.set(table, rows);
+    return rows;
+  }
   private matching(
     table: ReplicationTable,
     columns: readonly string[],
@@ -184,8 +195,7 @@ export class LocalRows {
           table.primaryKey.map(column => row[column]!)
         )
       );
-    for (const [key, row] of this.before ?? [])
-      if (key.startsWith(`[${JSON.stringify(table.name)},`)) add(row);
+    for (const row of this.beforeRows(table.name)) add(row);
     return [...result.values()];
   }
   private adopted(table: ReplicationTable, row: SqlRow): boolean {
@@ -507,8 +517,7 @@ export class LocalRows {
         if (adopted?.has(id) && !this.options.observed?.has(id)) continue;
         add(physical && !this.before?.has(id) ? raw : this.read(table, key));
       }
-      for (const [key, row] of this.before ?? [])
-        if (key.startsWith(`[${JSON.stringify(table.name)},`)) add(row);
+      for (const row of this.beforeRows(table.name)) add(row);
     }
     return owners;
   }
