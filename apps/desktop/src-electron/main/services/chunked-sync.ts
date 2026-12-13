@@ -13,7 +13,8 @@ export async function uploadChunkedPath(
   store: ObjectStorage,
   object: string,
   filePath: string,
-  check?: () => void
+  check?: () => void,
+  name = path.basename(filePath)
 ) {
   const file = await open(filePath, "r");
   try {
@@ -21,7 +22,7 @@ export async function uploadChunkedPath(
     return await uploadChunkedFile(
       store,
       object,
-      path.basename(filePath),
+      name,
       {
         size: before.size,
         read: async (offset, length) => {

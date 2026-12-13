@@ -698,7 +698,19 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
     let mut execute = |request: &ResourceRequest| -> Result<Value, String> {
         match request.action {
             ResourceAction::Resolve => {
-                if !files::assemble(&root, &manifest, &check)? {
+                let mut ready = files::assemble(&root, &manifest, &check)?;
+                if !ready && token.is_none() {
+                    let flat = app_root
+                        .join("resources")
+                        .join(format!("tau-blob-{}.bin", manifest.root_hash));
+                    if std::fs::symlink_metadata(&flat)
+                        .is_ok_and(|info| info.is_file() && info.len() == manifest.size)
+                    {
+                        ready =
+                            files::import(&root, &flat, &check)?.root_hash == manifest.root_hash;
+                    }
+                }
+                if !ready {
                     check()?;
                     with_active(app, &request.scope, &source, token, |db| {
                         db.execute(

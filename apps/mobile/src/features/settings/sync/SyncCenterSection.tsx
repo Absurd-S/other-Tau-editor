@@ -21,7 +21,7 @@ import { formatRelativeTime } from "../storage/format";
 import { storageDisplayContext } from "../storage/i18n";
 import { formatSyncFileSize } from "./format";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ProgressStatus, Switch } from "@tau/ui";
+import { Button, ProgressStatus, Switch } from "@tau/ui";
 import {
   ChevronRight,
   CircleCheck,
@@ -369,6 +369,7 @@ export function SyncCenterSection(props: SyncCenterProps) {
   const [localSkipDownloads, setLocalSkipDownloads] = useState<LocalSkipDownloadItem[]>([]);
   const [restoringName, setRestoringName] = useState<string | null>(null);
   const [helpTopic, setHelpTopic] = useState<MobileSyncHelpTopic | null>(null);
+  const [exitIntent, setExitIntent] = useState<string>();
   const [selectedMode, setSelectedMode] = useState<"incremental" | "overwrite">("overwrite");
   useEffect(() => setSelectedMode("overwrite"), [props.activeDatabase]);
   const modeName = useId();
@@ -752,6 +753,11 @@ export function SyncCenterSection(props: SyncCenterProps) {
       <>
         <ActivationPanel
           mobile
+          onOverwrite={
+            automatic.status?.registration
+              ? () => setExitIntent(automatic.status?.registration?.intentId)
+              : undefined
+          }
           activation={activation}
           library={props.activeDatabase ?? ""}
           provider={provider?.name}
@@ -771,6 +777,37 @@ export function SyncCenterSection(props: SyncCenterProps) {
         </BottomSheet>
       </>
     );
+  const registration = automatic.status?.registration;
+  const exitSheet = (
+    <BottomSheet
+      open={Boolean(exitIntent && exitIntent === registration?.intentId)}
+      title={activationStrings.t("overwriteTitle")}
+      onClose={() => setExitIntent(undefined)}
+    >
+      <p className="text-ink-2 text-tau-body leading-relaxed">
+        {activationStrings.t("overwriteImpact")}
+      </p>
+      <div className="mt-6 flex flex-col gap-2">
+        <Button
+          variant="primary"
+          className="min-h-11"
+          disabled={syncing || automatic.busy}
+          onClick={() => {
+            if (!exitIntent || exitIntent !== registration?.intentId) return;
+            setExitIntent(undefined);
+            void automatic.exitToOverwrite().then(result => {
+              if (result && !result.registration) setSelectedMode("overwrite");
+            });
+          }}
+        >
+          {activationStrings.t("overwriteConfirm")}
+        </Button>
+        <Button className="min-h-11" onClick={() => setExitIntent(undefined)}>
+          {activationStrings.t("overwriteCancel")}
+        </Button>
+      </div>
+    </BottomSheet>
+  );
   if (!provider || !configured) {
     // 首次进入且插件会话仍在启动时，不抢先展示「服务未安装」引导页
     if (!provider && !runtime && pluginPhase === "starting" && props.setting.sync.plugin?.id) {
@@ -778,7 +815,15 @@ export function SyncCenterSection(props: SyncCenterProps) {
     }
     return (
       <div className="page-enter space-y-1 pt-1">
-        {automatic.status?.registration && <div className="mb-3">{automaticSection}</div>}
+        {registration && (
+          <div className="mb-3">
+            {automaticSection}
+            <Button disabled={automatic.busy} onClick={() => setExitIntent(registration.intentId)}>
+              {syncTranslator.t("mode.overwrite")}
+            </Button>
+            {exitSheet}
+          </div>
+        )}
         <FirstRunView setting={props.setting} onOpenProvider={openProvider} />
         <GroupLabel className="text-[12.5px] font-medium">
           {syncTranslator.t("contents")}
@@ -811,7 +856,8 @@ export function SyncCenterSection(props: SyncCenterProps) {
 
   return (
     <div className="page-enter space-y-1 pt-1">
-      {!automatic.blocked && (
+      {exitSheet}
+      {(!automatic.blocked || registration) && (
         <div
           role="radiogroup"
           aria-label={syncTranslator.t("mode.title")}
@@ -849,7 +895,10 @@ export function SyncCenterSection(props: SyncCenterProps) {
               name={modeName}
               value="overwrite"
               checked={effectiveMode === "overwrite"}
-              onChange={() => setSelectedMode("overwrite")}
+              disabled={automatic.busy || syncing}
+              onChange={() =>
+                registration ? setExitIntent(registration.intentId) : setSelectedMode("overwrite")
+              }
               className="sr-only"
             />
             <span>{syncTranslator.t("mode.overwrite")}</span>

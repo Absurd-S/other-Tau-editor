@@ -263,7 +263,7 @@
   "mode.incremental.desc": "Real-time incremental merge · Automatic offline merging",
   "mode.overwrite.title": "Overwrite sync",
   "mode.overwrite.desc": "Manual full-library upload/pull · Best for single-device writing",
-  "mode.lockedHint": "Incremental sync is enabled for this library and cannot be mixed with overwrite sync",
+  "mode.exitHint": "Back up this library and switch to overwrite sync",
   "mode.overwriteHint": "Want automatic multi-device editing without overwriting?",
   "mode.switchIncremental": "View incremental sync",
   "automatic.startTitle": "Enable incremental sync on this device",

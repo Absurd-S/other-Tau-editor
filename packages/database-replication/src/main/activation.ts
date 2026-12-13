@@ -17,10 +17,11 @@ interface ActivationHost {
 
 /** 启用和停止共用一个结果。仅在准备已退出后暂停已落盘的登记，避免迟到启用覆盖暂停。 */
 export class ReplicaActivations {
+  private readonly exiting = new Set<string>();
   private readonly jobs = new Map<string, Activation>();
 
   active(library: string) {
-    return this.jobs.has(library);
+    return this.jobs.has(library) || this.exiting.has(library);
   }
 
   async control(
@@ -32,6 +33,26 @@ export class ReplicaActivations {
     const id = request.activationId;
     const current = this.jobs.get(library);
     host.check();
+    if (this.exiting.has(library)) throw new Error("REPLICA_ACTIVATION_BUSY");
+    if (request.exitToOverwrite !== undefined) {
+      if (
+        current ||
+        request.exitToOverwrite !== true ||
+        request.enabled !== false ||
+        !request.intentId ||
+        id !== undefined ||
+        request.collection ||
+        request.retireActor ||
+        request.localReadOnlyPlugins
+      )
+        throw new Error("REPLICA_REGISTRATION_CONFLICT");
+      this.exiting.add(library);
+      try {
+        return await host.set(request);
+      } finally {
+        this.exiting.delete(library);
+      }
+    }
     if (id === undefined && !current) return host.set(request);
     if (
       typeof id !== "string" ||

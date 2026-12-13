@@ -1,6 +1,7 @@
 import { activationDiagnostics, traceActivation } from "./activation-diagnostics";
 import { throttleReplicaProgress } from "@tau/database-replication/progress";
 import { runActivationWorker } from "./activation-worker";
+import exitSql from "@tau/db-schema/src/replication/exit.sql?raw";
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -10,13 +11,14 @@ import { acquireDatabaseSyncLock, assertDatabaseSyncLockOwned } from "@tau/db-sc
 import {
   assertMainReplicaRegistration,
   mainReplicaSource,
+  mainReplicaMaterial,
   isReplicaCollectionRequest,
   type MainReplicaControlRequest,
   type MainReplicaControlStatus,
 } from "@tau/database-replication/main/registration";
 import type { ReplicaRegistrations } from "@tau/database-replication/registration";
 import type { DatabaseConnection } from "@/types/database-connection";
-import { replicaDatabasePhysicalConnection } from "./managed";
+import { releaseReplicaDatabase, replicaDatabasePhysicalConnection } from "./managed";
 import {
   readPluginStorageReadiness,
   confirmPluginStorageReadOnly,
@@ -28,7 +30,11 @@ import {
 } from "./registration";
 import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
 
-async function backupBeforeEnrollment(database: Database.Database, signal?: AbortSignal) {
+async function backupLibrary(
+  database: Database.Database,
+  signal?: AbortSignal,
+  filename = "before-incremental-sync.db"
+) {
   const directory = join(dirname(database.name), "backup");
   const temporary = join(directory, randomUUID() + ".tmp");
   try {
@@ -47,7 +53,7 @@ async function backupBeforeEnrollment(database: Database.Database, signal?: Abor
       }
     }
     activationDiagnostics()?.at("backup-install");
-    await rename(temporary, join(directory, "before-incremental-sync.db"));
+    await rename(temporary, join(directory, filename));
   } catch (cause) {
     activationDiagnostics()?.backupFailed(cause);
     throw new Error("REPLICA_BACKUP_FAILED");
@@ -74,6 +80,15 @@ const conflict = () =>
 
 async function registration(input: ControlInput) {
   input.check();
+  const db = replicaDatabasePhysicalConnection(input.database);
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_meta'").get()) {
+    const receipt = db
+      .prepare("SELECT value FROM schema_meta WHERE key='replica:exit'")
+      .pluck()
+      .get();
+    if (typeof receipt === "string")
+      await input.registrations.completeExit(input.generation, receipt);
+  }
   const saved = await input.registrations.readGeneration(input.generation);
   input.check();
   if (
@@ -147,9 +162,10 @@ async function changeControl(input: ControlChange): Promise<MainReplicaControlSt
   )
     throw conflict();
   // 暂停不等待启用持有的文件租约，先保存意图并取消迟到打开。
-  const release = request.enabled
-    ? acquireDatabaseSyncLock(replicaDatabasePhysicalConnection(input.database).name)
-    : undefined;
+  const release =
+    request.enabled || request.exitToOverwrite
+      ? acquireDatabaseSyncLock(replicaDatabasePhysicalConnection(input.database).name)
+      : undefined;
   let preparingInput = !request.intentId;
   const check = () => {
     input.check();
@@ -168,6 +184,52 @@ async function changeControl(input: ControlChange): Promise<MainReplicaControlSt
     trace?.phase("registration-read");
     let saved = await registration({ ...input, check });
     if (saved?.intentId !== request.intentId) throw conflict();
+    if (request.exitToOverwrite) {
+      if (!saved || request.enabled || !request.intentId) throw conflict();
+      input.assertCurrentSchema();
+      const db = replicaDatabasePhysicalConnection(input.database);
+      const paused = await input.registrations.update(saved, { enabled: false });
+      check();
+      await input.host.pause(input.name);
+      check();
+      const stamp = () =>
+        db
+          .prepare("SELECT total_changes() || ':' || data_version FROM pragma_data_version")
+          .pluck()
+          .get();
+      const before = stamp();
+      await backupLibrary(db, undefined, "before-overwrite-" + randomUUID() + ".db");
+      check();
+      if ((await registration(input))?.intentId !== paused.intentId) throw conflict();
+      db.transaction(() => {
+        check();
+        if (before !== stamp()) throw conflict();
+        const state = db.prepare("SELECT source_id,actor_id,epoch FROM replica_state").get() as
+          | { source_id: string; actor_id: string; epoch: string }
+          | undefined;
+        if (
+          state
+            ? state.actor_id !== paused.actor ||
+              state.source_id !== paused.sourceId ||
+              state.epoch !== paused.epoch
+            : paused.phase === "active"
+        )
+          throw conflict();
+        db.exec(exitSql);
+        if (mainReplicaMaterial(db)) throw conflict();
+        db.prepare(
+          "INSERT OR REPLACE INTO schema_meta(key,value,updated_at) VALUES('replica:exit',?,0)"
+        ).run(paused.intentId);
+      }).immediate();
+      releaseReplicaDatabase(input.database);
+      try {
+        await input.host.close(input.name, true);
+      } finally {
+        input.host.unregister(input.name);
+        await input.registrations.completeExit(input.generation, paused.intentId);
+      }
+      return await readDesktopReplicaControl(input);
+    }
     if (request.retireActor !== undefined || request.collection !== undefined) {
       if (
         !request.enabled ||
@@ -197,10 +259,7 @@ async function changeControl(input: ControlChange): Promise<MainReplicaControlSt
       if (!saved && request.providerId) {
         trace?.phase("backup");
         progress({ stage: "backing-up" });
-        await backupBeforeEnrollment(
-          replicaDatabasePhysicalConnection(input.database),
-          input.signal
-        );
+        await backupLibrary(replicaDatabasePhysicalConnection(input.database), input.signal);
         check();
       }
       trace?.phase("plugin-readiness");

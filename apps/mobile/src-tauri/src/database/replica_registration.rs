@@ -118,6 +118,8 @@ pub struct RegistrationObservation {
     generation: String,
     schema_revision: i64,
     has_replica_material: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_intent: Option<String>,
     catalog: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<Value>,
@@ -134,7 +136,7 @@ fn quoted(name: &str) -> String {
 
 pub(crate) fn assert_legacy_sync(root: &std::path::Path, name: &str) -> Result<(), String> {
     let refused = "REPLICA_BRANCH_RECOVERY_REQUIRED: 增量同步资料库不能整库覆盖，原资料与队列保留";
-    if super::replica_library_publication::reservation(root, name)?.is_some() {
+    if super::replica_library_publication::assert_legacy_install(root, name).is_err() {
         return Err(refused.into());
     }
     let path = crate::setting::resolve_database_path_at(root, name)?;
@@ -329,6 +331,14 @@ pub(crate) fn observe(
         generation: generation.into(),
         schema_revision,
         has_replica_material,
+        exit_intent: tx
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key='replica:exit'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?,
         catalog: catalog(&tx).map_err(|e| e.to_string())?,
         state,
         capture,
@@ -448,7 +458,6 @@ pub async fn replica_registration_prepare(
 }
 
 fn backup_before_create(db: &Connection, root: &std::path::Path, name: &str) -> Result<(), String> {
-    use std::fs;
     let registered: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key='replica_registration_generation')",
@@ -462,6 +471,10 @@ fn backup_before_create(db: &Connection, root: &std::path::Path, name: &str) -> 
     if registered && directory.join("before-incremental-sync.db").is_file() {
         return Ok(());
     }
+    save_backup(db, &directory, "before-incremental-sync.db")
+}
+fn save_backup(db: &Connection, directory: &std::path::Path, filename: &str) -> Result<(), String> {
+    use std::fs;
     let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4()));
     let save = || -> Result<(), String> {
         fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
@@ -474,8 +487,7 @@ fn backup_before_create(db: &Connection, root: &std::path::Path, name: &str) -> 
             return Err(check);
         }
         snapshot.close().map_err(|(_, e)| e.to_string())?;
-        fs::rename(&temporary, directory.join("before-incremental-sync.db"))
-            .map_err(|e| e.to_string())
+        fs::rename(&temporary, directory.join(filename)).map_err(|e| e.to_string())
     };
     let result = save();
     if result.is_err() {
@@ -509,6 +521,83 @@ pub async fn replica_registration_observe(
     })
     .await
     .map_err(|_| "REPLICA_REGISTRATION_FAILED: 登记观察中断，原材料保留".to_string())?
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExitRequest {
+    database: String,
+    generation: String,
+    source_id: String,
+    epoch: String,
+    actor: String,
+    intent_id: String,
+}
+
+pub(super) fn exit_to_overwrite(
+    db: &Connection,
+    root: &std::path::Path,
+    request: &ExitRequest,
+) -> Result<(), String> {
+    let before = super::replica_commit::token(db)?;
+    super::replica_library::verify_generation(db, &request.generation)?;
+    let matches:bool=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM library_identity WHERE id=1 AND source_id=?1)
+      AND (EXISTS(SELECT 1 FROM replica_state WHERE source_id=?1 AND epoch=?2 AND actor_id=?3)
+      OR (NOT EXISTS(SELECT 1 FROM replica_state) AND EXISTS(SELECT 1 FROM schema_meta WHERE key='replica_registration_generation' AND value=?4)))",
+      rusqlite::params![request.source_id,request.epoch,request.actor,request.generation],
+      |row|row.get(0)
+    ).map_err(|e|e.to_string())?;
+    if !matches || request.intent_id.is_empty() {
+        return Err("REPLICA_REGISTRATION_CONFLICT".into());
+    }
+    let backup = root
+        .join("backup")
+        .join(crate::chunked_sync::hash(request.database.as_bytes()));
+    save_backup(
+        db,
+        &backup,
+        &format!("before-overwrite-{}.db", uuid::Uuid::new_v4()),
+    )?;
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    if before != super::replica_commit::token(&tx)? {
+        return Err("REPLICA_REGISTRATION_CONFLICT".into());
+    }
+    tx.execute_batch(include_str!(
+        "../../../../../packages/db-schema/src/replication/exit.sql"
+    ))
+    .map_err(|e| e.to_string())?;
+    if has_replica_material(&tx)? {
+        return Err("REPLICA_REGISTRATION_CONFLICT".into());
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_meta(key,value,updated_at) VALUES('replica:exit',?1,0)",
+        [&request.intent_id],
+    )
+    .map_err(|e| e.to_string())?;
+    super::replica_library_publication::mark_overwrite(root, &request.database, &tx)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn replica_exit(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: ExitRequest,
+) -> Result<(), String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = crate::setting::resolve_app_dir(&app)?;
+        let _ownership = super::replica_library_lock::acquire(&root, &payload.database)?;
+        let db = super::open_active_database(&app)?;
+        if db.database_name() != payload.database {
+            return Err("DATABASE_REPLACED".into());
+        }
+        exit_to_overwrite(&db, &root, &payload)
+    })
+    .await
+    .map_err(|_| "REPLICA_EXIT_FAILED".to_string())?
 }
 
 #[cfg(test)]
@@ -563,6 +652,89 @@ mod tests {
         )
         .unwrap();
         (root, db)
+    }
+
+    #[test]
+    fn exit_preserves_edits_and_unconfirmed_backup_and_rolls_back_on_failure() {
+        let (root, db) = registration_fixture();
+        db.execute_batch("PRAGMA foreign_keys=ON; INSERT INTO library_identity VALUES(1,'source','base',NULL,1);
+          INSERT INTO schema_meta VALUES('replica_registration_generation','original-generation',0);
+          INSERT INTO replica_events VALUES('pending','actor',1,1,x'CAFE',0);
+          INSERT INTO replica_outbox VALUES('pending');
+          CREATE TEMP TRIGGER reject_exit BEFORE DELETE ON replica_events BEGIN SELECT RAISE(ABORT,'reject'); END;").unwrap();
+        // 仅收到附件清单时，离线退出仍须保留可供后续补传的身份。
+        let original = root.join("original.bin");
+        fs::write(&original, b"remote attachment").unwrap();
+        let manifest =
+            crate::replica_resource_files::import(&root.join("remote"), &original, &|| Ok(()))
+                .unwrap();
+        let raw = serde_json::to_string(&manifest).unwrap();
+        db.execute(
+            "INSERT INTO resource_blobs(id,manifest) VALUES(?1,?2)",
+            rusqlite::params![manifest.root_hash, raw],
+        )
+        .unwrap();
+        let request = ExitRequest {
+            database: "data.db".into(),
+            generation: "original-generation".into(),
+            source_id: "source".into(),
+            epoch: "epoch".into(),
+            actor: "actor".into(),
+            intent_id: "intent".into(),
+        };
+        assert!(exit_to_overwrite(&db, &root, &request).is_err());
+        assert!(assert_legacy_sync(&root, "data.db").is_err());
+        assert_eq!(
+            db.query_row("SELECT event_id FROM replica_outbox", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            "pending"
+        );
+        db.execute_batch("DROP TRIGGER reject_exit").unwrap();
+        exit_to_overwrite(&db, &root, &request).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT manifest FROM resource_blobs WHERE id=?1",
+                [manifest.root_hash],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            raw
+        );
+        assert_legacy_sync(&root, "data.db").unwrap();
+        assert_eq!(
+            db.query_row("SELECT panel_id FROM home_panel_layout", [], |row| row
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+            "original"
+        );
+        let directory = root
+            .join("backup")
+            .join(crate::chunked_sync::hash(b"data.db"));
+        let snapshot = Connection::open(
+            fs::read_dir(directory)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path(),
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot
+                .query_row(
+                    "SELECT hex(payload) FROM replica_events WHERE id='pending'",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            "CAFE"
+        );
+        drop(snapshot);
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

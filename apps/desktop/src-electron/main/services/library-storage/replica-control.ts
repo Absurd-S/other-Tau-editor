@@ -35,7 +35,7 @@ export function replicaControlForWindow(
     syncNow: () => database.syncReplicaNow(name, check),
     diagnostics: () => database.readReplicaDiagnostics(name, check),
     set: async (request: MainReplicaControlRequest) => {
-      if (!window || !request?.activationId || !request.enabled)
+      if (!window || (!request?.exitToOverwrite && (!request?.activationId || !request.enabled)))
         return database.setReplicaControl(name, request, check);
       const release = guardActivationExit(window);
       const peers: BrowserWindow[] = [];

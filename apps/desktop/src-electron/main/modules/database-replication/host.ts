@@ -1233,7 +1233,7 @@ export class DesktopReplicaHost {
     });
   }
 
-  async close(name: string): Promise<void> {
+  async close(name: string, keepDatabase = false): Promise<void> {
     const opening = this.openings.get(key(name));
     if (opening) {
       opening.planning.abort();
@@ -1256,7 +1256,7 @@ export class DesktopReplicaHost {
       try {
         session.stopStatus();
         session.release();
-        session.store.close();
+        session.store.close({ keepDatabase });
         session.store.diagnostics.emit("lifecycle", "stop", { state: "closed" });
       } finally {
         this.sessions.delete(key(name));

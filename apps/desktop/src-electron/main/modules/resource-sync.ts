@@ -1,3 +1,4 @@
+import overwriteResources from "@tau/db-schema/src/replication/overwrite-resources.sql?raw";
 import { ipcMain } from "electron";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -156,7 +157,7 @@ interface ProviderAdapter {
     required: ReadonlySet<string>,
     context: ListRemoteContext
   ): Promise<IRemoteFileInfo[]>;
-  uploadPath(objectName: string, localPath: string, check: () => void): Promise<void>;
+  uploadPath(objectName: string, localPath: string, check: () => void, name: string): Promise<void>;
   downloadPath(objectName: string, localPath: string, check: () => void): Promise<void>;
 }
 
@@ -265,8 +266,8 @@ class PluginResourceAdapter implements ProviderAdapter {
     if (firstError !== null) throw firstError;
     return files;
   }
-  async uploadPath(name: string, localPath: string, check: () => void) {
-    await uploadChunkedPath(this.store, name, localPath, check);
+  async uploadPath(objectName: string, localPath: string, check: () => void, name: string) {
+    await uploadChunkedPath(this.store, objectName, localPath, check, name);
   }
   async downloadPath(name: string, localPath: string, check: () => void) {
     await downloadChunkedPath(this.store, name, localPath, check, path.basename(localPath));
@@ -1176,12 +1177,20 @@ class ResourceSyncModule {
     return message;
   }
 
+  private managedIds(location: LibraryLocation) {
+    const db = databaseModule.getDatabase(location.name);
+    const ids = new Set((db?.prepare(overwriteResources).pluck().all() ?? []) as string[]);
+    for (const id of ids) if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("RESOURCE_INVALID");
+    return ids;
+  }
+
   private async referencedNames(): Promise<{ names: Set<string>; issues: ResourceSyncIssue[] }> {
     const location = this.owner();
     const references = await collectLibraryResourceReferences(location);
     const context = resourceContextForLocation(location);
     const directory = path.join(location.root, RESOURCE_PREFIX);
     const names = new Set<string>();
+    for (const id of this.managedIds(location)) names.add("tau-blob-" + id + ".bin");
     const issues: ResourceSyncIssue[] = [];
     for (const value of references.values) {
       try {
@@ -1221,8 +1230,21 @@ class ResourceSyncModule {
     const entries = await fs.readdir(baseDir, { withFileTypes: true });
     const files: Array<{ name: string; path: string; size: number }> = [];
 
+    const ids = this.managedIds(location);
+    for (const id of ids) {
+      const name = "tau-blob-" + id + ".bin";
+      const file = path.join(baseDir, "blobs", id + ".bin");
+      const stat = await fs.lstat(file).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (stat?.isFile()) files.push({ name, path: file, size: stat.size });
+    }
+    const managed = new Set(files.map(file => file.name));
     for (const entry of entries) {
-      if (entry.isFile() && (!selected || selected.has(entry.name))) {
+      if (/^tau-blob-[a-f0-9]{64}\.bin$/.test(entry.name)) {
+        if (managed.has(entry.name) || !ids.has(entry.name.slice(9, -4))) continue;
+      } else if (selected && !selected.has(entry.name)) continue;
+      if (entry.isFile()) {
         const fullPath = path.join(baseDir, entry.name);
         try {
           if (await isAppleDoubleFile(fullPath)) continue;
@@ -1263,7 +1285,7 @@ class ResourceSyncModule {
         if (this.cancelRequested) throw new DOMException("资源同步已取消", "AbortError");
       };
       if (task.direction === "upload")
-        await this.adapter.uploadPath(task.remotePath, task.localPath, check);
+        await this.adapter.uploadPath(task.remotePath, task.localPath, check, task.name);
       else await this.adapter.downloadPath(task.remotePath, task.localPath, check);
       this.statuses[task.name] = {
         ...(this.statuses[task.name] || this.initStatus(undefined, task.direction, task.size)),

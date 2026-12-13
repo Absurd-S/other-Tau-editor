@@ -656,6 +656,16 @@ export async function restoreDesktopReplicaRegistration(input: {
   readonly policies?: DesktopReplicaRegistration["policies"];
 }): Promise<boolean> {
   const database = replicaDatabasePhysicalConnection(input.database);
+  if (
+    database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_meta'").get()
+  ) {
+    const receipt = database
+      .prepare("SELECT value FROM schema_meta WHERE key='replica:exit'")
+      .pluck()
+      .get();
+    if (typeof receipt === "string")
+      await input.registrations.completeExit(input.generation, receipt);
+  }
   packReplicaMetadata(database);
   await confirmDesktopReplicaActor(input);
   await upgradeDesktopReplicaRegistration(input);

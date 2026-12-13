@@ -93,6 +93,7 @@ export function SyncSection() {
   const [syncDirection, setSyncDirection] = useState<"upload" | "download" | null>(null);
   const [isChecking, setIsChecking] = useState(false);
   const [downloadedDatabase, setDownloadedDatabase] = useState<string | null>(null);
+  const [exitIntent, setExitIntent] = useState<string>();
   const [downloadConfirmOpen, setDownloadConfirmOpen] = useState(false);
   const [forceSyncConfirmOpen, setForceSyncConfirmOpen] = useState(false);
   const [largePrompt, setLargePrompt] = useState<PendingLargePrompt | null>(null);
@@ -278,7 +279,7 @@ export function SyncSection() {
     };
   }, [activation.locked, activation.requestExit]);
   const changeAutomatic = async (
-    enabled: boolean,
+    action: boolean | "overwrite",
     localReadOnlyPlugins?: readonly string[],
     retireActor?: string,
     collection?: MainReplicaControlRequest["collection"],
@@ -291,7 +292,8 @@ export function SyncSection() {
       scope: controlScope,
       key: controlKey,
       request: {
-        enabled,
+        enabled: action === true,
+        ...(action === "overwrite" ? { exitToOverwrite: true } : {}),
         ...(activationId ? { activationId } : {}),
         providerId: selectedId,
         intentId: automatic.data?.registration?.intentId,
@@ -618,6 +620,7 @@ export function SyncSection() {
     syncProviderSupportsRealtime(rendererSyncRegistry, selectedId, storedConfig as JsonValue)
   );
   const hasRegistration = Boolean(automatic.data?.registration);
+  const requestOverwrite = registration ? () => setExitIntent(registration.intentId) : undefined;
   const effectiveMode: DesktopSyncMode = hasRegistration ? "incremental" : selectedMode;
 
   const resourceError =
@@ -770,6 +773,7 @@ export function SyncSection() {
           {isActivatingInline ? (
             <ActivationPanel
               inline
+              onOverwrite={requestOverwrite}
               retryDisabled={!canEnable || controlPending.has(controlOwner)}
               activation={activation}
               library={controlScope.databaseName ?? database.active ?? ""}
@@ -821,10 +825,14 @@ export function SyncSection() {
             <>
               <SyncModeSelector
                 mode={effectiveMode}
-                lockedToIncremental={hasRegistration}
+                registered={hasRegistration}
                 providerLabel={isConfigured ? providerTitle : undefined}
                 realtimeCapable={isConfigured && realtimeCapable}
-                onChange={setSelectedMode}
+                onChange={mode =>
+                  mode === "overwrite" && registration
+                    ? setExitIntent(registration.intentId)
+                    : setSelectedMode(mode)
+                }
               />
 
               {effectiveMode === "incremental" ? (
@@ -881,6 +889,7 @@ export function SyncSection() {
                       activeControl ? () => readReplicaDiagnostics(controlScope) : undefined
                     }
                     onDescribePairing={activeControl ? () => describeReplicaLibrary() : undefined}
+                    onOverwrite={requestOverwrite}
                     onSet={setAutomatic}
                     onRetire={actor => setAutomatic(true, undefined, actor)}
                     onCollection={request => setAutomatic(true, undefined, undefined, request)}
@@ -1210,6 +1219,27 @@ export function SyncSection() {
         onConfirm={decision => void handleLargeDecision(decision)}
       />
 
+      <ConfirmDialog
+        open={Boolean(exitIntent && exitIntent === registration?.intentId)}
+        onOpenChange={open => {
+          if (!open) setExitIntent(undefined);
+        }}
+        context={database.active}
+        title={activationStrings.t("overwriteTitle")}
+        description={activationStrings.t("overwriteImpact")}
+        confirmText={activationStrings.t("overwriteConfirm")}
+        confirmDisabled={isAnySyncing || controlPending.has(controlOwner)}
+        onConfirm={() => {
+          if (!exitIntent || exitIntent !== registration?.intentId) return;
+          setExitIntent(undefined);
+          void changeAutomatic("overwrite")
+            .then(result => {
+              if (result && !result.registration && isCurrentScope(controlScope))
+                setSelectedMode("overwrite");
+            })
+            .catch(() => undefined);
+        }}
+      />
       <ConfirmDialog
         open={downloadConfirmOpen}
         onOpenChange={setDownloadConfirmOpen}

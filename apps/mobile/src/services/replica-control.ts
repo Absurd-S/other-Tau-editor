@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+import { trackLibraryRequest } from "./ipc-requests";
 import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
 import { DocumentNodeError } from "@tau/plugins/content";
 import { ReplicaActivations } from "@tau/database-replication/main/activation";
@@ -265,11 +267,30 @@ async function changeControl(
       check();
     } else {
       if (!saved) throw conflict();
-      await registrations.update(saved, { enabled: false });
+      const paused = await registrations.update(saved, { enabled: false });
       changed = true;
       check();
       await stopMobileReplicaBackground(input.context);
       check();
+      if (request.exitToOverwrite) {
+        const current = await requireCurrentReplicaRegistration(registrations, paused);
+        if (current.enabled || current.intentId !== paused.intentId) throw conflict();
+        check();
+        await trackLibraryRequest(
+          (input.transport ?? invoke)<void>("replica_exit", {
+            payload: {
+              database: input.context.database,
+              generation: paused.generation,
+              sourceId: paused.sourceId,
+              actor: paused.actor,
+              epoch: paused.epoch,
+              intentId: paused.intentId,
+            },
+          }),
+          "replica_exit"
+        );
+        await registrations.completeExit(paused.generation, paused.intentId);
+      }
     }
   } finally {
     // 普通后台是唯一宿主入口；暂停后原生捕获继续保留本机写入。

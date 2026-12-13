@@ -369,12 +369,58 @@ fn persist_resource_status_meta(
     Ok(())
 }
 
+fn managed_resources(app: &AppHandle) -> Result<HashMap<String, PathBuf>, String> {
+    let db = crate::database::open_active_database(app)?;
+    let mut query = db
+        .prepare(include_str!(
+            "../../../../../packages/db-schema/src/replication/overwrite-resources.sql"
+        ))
+        .map_err(|e| e.to_string())?;
+    let mut files = HashMap::new();
+    let ids = query
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let ids = ids
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    if ids.is_empty() {
+        return Ok(files);
+    }
+    let source = db
+        .query_row(
+            "SELECT source_id FROM library_identity WHERE id=1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let directory = crate::library_resources::directory(&resolve_app_dir(app)?, &source);
+    for id in ids {
+        crate::replica_resource_files::id(&format!("tau-resource:{id}"))?;
+        files.insert(
+            format!("tau-blob-{id}.bin"),
+            directory.join("blobs").join(format!("{id}.bin")),
+        );
+    }
+    Ok(files)
+}
+
 fn scan_local_resource_files(
+    app: &AppHandle,
     resources_dir: &Path,
 ) -> Result<Vec<(String, PathBuf, u64)>, AppError> {
     fs::create_dir_all(resources_dir)
         .map_err(|e| AppError::new("RESOURCE_SYNC_FAILED", format!("创建资源目录失败: {e}")))?;
     let mut files = Vec::new();
+    let managed = managed_resources(app).map_err(|e| AppError::new("RESOURCE_SYNC_FAILED", e))?;
+    let mut added = HashSet::new();
+    for (name, path) in &managed {
+        if let Ok(info) = fs::symlink_metadata(path) {
+            if info.is_file() {
+                files.push((name.clone(), path.clone(), info.len()));
+                added.insert(name);
+            }
+        }
+    }
     let entries = fs::read_dir(resources_dir)
         .map_err(|e| AppError::new("RESOURCE_SYNC_FAILED", format!("扫描资源目录失败: {e}")))?;
     for entry in entries {
@@ -389,7 +435,12 @@ fn scan_local_resource_files(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.trim().is_empty() {
+        if name.trim().is_empty()
+            || (name.starts_with("tau-blob-")
+                && name.ends_with(".bin")
+                && name.len() == 77
+                && (!managed.contains_key(&name) || added.contains(&name)))
+        {
             continue;
         }
         // 缩略图是本地派生缓存（由原图随时可重建），不参与云同步
@@ -502,7 +553,7 @@ async fn build_resource_sync_plan(
     AppError,
 > {
     let resources_dir = resource_local_dir(app)?;
-    let local_files = scan_local_resource_files(&resources_dir)?;
+    let local_files = scan_local_resource_files(app, &resources_dir)?;
     let known_local: HashMap<String, (String, u64)> = local_files
         .iter()
         .map(|(name, _, size)| {
@@ -995,7 +1046,7 @@ pub(crate) fn scan_local_large_resources(
 ) -> Result<LocalLargeScanResult, AppError> {
     let threshold_mb = resolve_threshold_mb(app, threshold_override);
     let resources_dir = resource_local_dir(app)?;
-    let local_files = scan_local_resource_files(&resources_dir)?;
+    let local_files = scan_local_resource_files(app, &resources_dir)?;
     let status_meta = load_resource_status_meta(app, provider)?;
     let blacklist = load_upload_blacklist_set(app);
     let local_names: HashSet<_> = local_files

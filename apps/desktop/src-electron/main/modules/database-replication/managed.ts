@@ -42,6 +42,12 @@ export function replicaDatabaseProfile(
   return connections.get(database)?.store?.profile ?? Reflect.get(database, profileKey);
 }
 
+export function releaseReplicaDatabase(database: Database.Database) {
+  const connection = connectionFor(database);
+  connection.store = undefined;
+  connection.failure = undefined;
+}
+
 export function managedReplicaDatabase(store: ReplicaStore): Database.Database {
   const connection = connectionFor(store.driver.db);
   if (connection.store && connection.store !== store)

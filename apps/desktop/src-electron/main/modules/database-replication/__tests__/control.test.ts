@@ -8,7 +8,7 @@ import { gunzipSync } from "node:zlib";
 import { collectAppLog } from "../../../services/app-feedback";
 import { HistoryResourceSets } from "../../content-runtime/history-resources";
 import { activationDiagnostics, traceActivation } from "../activation-diagnostics";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -21,7 +21,11 @@ import {
   type ReplicaRegistrationPort,
 } from "@tau/database-replication/registration";
 import { ReplicaActivations } from "@tau/database-replication/main/activation";
-import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
+import {
+  mainReplicaMaterial,
+  type MainReplicaControlRequest,
+} from "@tau/database-replication/main/registration";
+import { ReplicaResourceFiles } from "../resource-files";
 import { DesktopReplicaHost } from "../host";
 import { readDesktopReplicaControl, setDesktopReplicaControl } from "../control";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
@@ -367,6 +371,58 @@ it("普通启用尊重安全备份及整库文件租约，拒绝时原数据与�
       .pluck()
       .all()
   ).toEqual(["after-refusal", "untouched"]);
+});
+
+it("离线退出备份未发送事件，原连接保留修改，重新启用不沿用旧登记", async () => {
+  const f = await fixture("overwrite");
+  const input = { ...f.input, policies };
+  const enable = () =>
+    setDesktopReplicaControl({ ...input, request: { enabled: true, providerId: "control.bytes" } });
+  const first = await enable();
+  await vi.waitFor(() => expect(input.host.status(input.name).phase).toBe("error"));
+  const write = input.database.prepare("INSERT INTO home_panel_layout VALUES(?,0,0,1)");
+  write.run("pending");
+  // 模拟另一端只传来清单，本机没有任何分片且同步服务离线。
+  const original = join(f.directory, "attachment");
+  writeFileSync(original, "remote only");
+  const files = new ReplicaResourceFiles(
+    {
+      driver: { db: input.database },
+      write: body => input.database.transaction(() => body(input.database))(),
+    },
+    join(f.directory, "remote")
+  );
+  const reference = await files.importFile(original);
+  const manifest = f.raw
+    .prepare("SELECT manifest FROM resource_blobs WHERE 'tau-resource:'||id=?")
+    .pluck();
+  const expected = manifest.get(reference);
+  expect(typeof expected).toBe("string");
+  const events = f.raw.prepare("SELECT id FROM replica_events ORDER BY id").all();
+  expect(events.length).toBeGreaterThan(0);
+  const result = await setDesktopReplicaControl({
+    ...input,
+    request: { enabled: false, exitToOverwrite: true, intentId: first.registration?.intentId },
+  });
+  expect(result.registration).toBeUndefined();
+  expect(mainReplicaMaterial(f.raw)).toBe(false);
+  expect(manifest.get(reference)).toEqual(expected);
+  write.run("local");
+  expect(
+    f.raw.prepare("SELECT panel_id FROM home_panel_layout ORDER BY panel_id").pluck().all()
+  ).toEqual(["local", "pending", "untouched"]);
+  const directory = join(f.directory, "backup");
+  const file = readdirSync(directory).find(name => name.startsWith("before-overwrite-"));
+  if (!file) throw new Error("missing backup");
+  const backup = new Database(join(directory, file), { readonly: true });
+  try {
+    expect(backup.prepare("SELECT id FROM replica_events ORDER BY id").all()).toEqual(events);
+  } finally {
+    backup.close();
+  }
+  const second = await enable();
+  expect(second.registration?.enabled).toBe(true);
+  expect(second.registration?.intentId).not.toBe(first.registration?.intentId);
 });
 
 it("普通启用在离线时交付原连接，暂停继续捕获，恢复沿原身份自动传输且拒绝旧页面意图", async () => {

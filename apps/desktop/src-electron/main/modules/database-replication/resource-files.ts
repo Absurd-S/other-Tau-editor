@@ -16,7 +16,7 @@ import {
 } from "@tau/database-replication/resource-sync-page";
 import Database from "better-sqlite3";
 import { lstatSync } from "node:fs";
-import { open, mkdir, lstat, readFile, rename, rm, readdir } from "node:fs/promises";
+import { copyFile, open, mkdir, lstat, readFile, rename, rm, readdir } from "node:fs/promises";
 import { join, isAbsolute } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -317,8 +317,11 @@ export class ReplicaResourceFiles {
     );
     if (result.changes) this.localChanged?.();
   }
-  private async verifyFile(manifest: ChunkManifest, check: Check): Promise<boolean> {
-    const path = this.filePath(manifest.rootHash);
+  private async verifyFile(
+    manifest: ChunkManifest,
+    check: Check,
+    path = this.filePath(manifest.rootHash)
+  ): Promise<boolean> {
     try {
       const info = await lstat(path);
       if (!info.isFile() || info.isSymbolicLink() || info.size !== manifest.size) return false;
@@ -485,7 +488,23 @@ export class ReplicaResourceFiles {
     try {
       if (foreground) await this.cacheUse.eviction;
       await this.directories(check);
-      if (!(await this.verifyFile(manifest, check))) {
+      let verified = await this.verifyFile(manifest, check);
+      if (!this.store.configuration && !verified) {
+        const flat = join(this.directory, "tau-blob-" + id + ".bin");
+        if (await this.verifyFile(manifest, check, flat)) {
+          const temporary = this.filePath(id) + "." + randomUUID() + ".tmp";
+          try {
+            await copyFile(flat, temporary);
+            if (!(await this.verifyFile(manifest, check, temporary)))
+              throw new Error("RESOURCE_INVALID");
+            await rename(temporary, this.filePath(id));
+            verified = true;
+          } finally {
+            await rm(temporary, { force: true });
+          }
+        }
+      }
+      if (!verified) {
         this.forget(id, check);
         if (!foreground || !this.provider || !(await this.transfer(reference, check, true))) return;
       }

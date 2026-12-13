@@ -185,6 +185,9 @@ pub(super) fn assert_candidate_unpublished(
 
 pub(crate) fn validate_existing(root: &Path, name: &str, db: &Connection) -> Result<(), String> {
     if let Some(publication) = reservation(root, name)? {
+        if overwrite_location(db, &publication)? {
+            return Ok(());
+        }
         replica_library::verify_generation(db, &publication.request.id)?;
         let source: String = db
             .query_row(
@@ -200,8 +203,37 @@ pub(crate) fn validate_existing(root: &Path, name: &str, db: &Connection) -> Res
     Ok(())
 }
 
+// 配对发布记录仍负责定位目录。退出后允许覆盖下载换代，不再用原候选身份校验新库。
+fn overwrite_location(db: &Connection, publication: &Publication) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key='overwrite_publication' AND value=?1)",
+        [&publication.request.id],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+pub(super) fn mark_overwrite(root: &Path, name: &str, db: &Connection) -> Result<(), String> {
+    if let Some(publication) = reservation(root, name)? {
+        db.execute("INSERT OR REPLACE INTO schema_meta(key,value,updated_at) VALUES('overwrite_publication',?1,0)",[publication.request.id]).map_err(|e|e.to_string())?;
+    }
+    Ok(())
+}
 pub(crate) fn assert_legacy_install(root: &Path, name: &str) -> Result<(), String> {
-    if reservation(root, name)?.is_some() {
+    if let Some(publication) = reservation(root, name)? {
+        if let Ok(path) = resolve(root, name) {
+            let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| e.to_string())?;
+            let registered=db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key='replica_registration_generation')",
+                [], |row| row.get::<_,bool>(0)
+            ).map_err(|e|e.to_string())?;
+            if !registered
+                && overwrite_location(&db, &publication)?
+                && !replica_registration::has_replica_material(&db)?
+            {
+                return Ok(());
+            }
+        }
         return Err(
             "REPLICA_OVERWRITE_BLOCKED: 增量发布资料库不能用整库下载覆盖，原库和队列保留".into(),
         );

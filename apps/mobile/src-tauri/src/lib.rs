@@ -263,6 +263,7 @@ pub fn run() {
             database::read_content_preparation_page,
             database::replica_registration::replica_registration_observe,
             database::replica_registration::replica_registration_prepare,
+            database::replica_registration::replica_exit,
             database::replica_registration::replica_pdf_annotations,
             database::replica_registration::replica_pdf_sources,
             database::replica_registration::replica_file_sources,

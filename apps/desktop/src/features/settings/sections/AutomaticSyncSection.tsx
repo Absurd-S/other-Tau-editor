@@ -77,6 +77,7 @@ export function AutomaticSyncSection({
   onDescribePairing,
   onRetire,
   onCollection,
+  onOverwrite,
 }: {
   deviceName?: string;
   status?: MainReplicaControlStatus;
@@ -95,6 +96,7 @@ export function AutomaticSyncSection({
   onDiagnostics?: () => Promise<ReplicaDiagnosticSummary>;
   onDescribePairing?: () => Promise<string>;
   onRetire?: (actor: string) => void;
+  onOverwrite?: () => void;
   onCollection?: (request: ReplicaCollectionRequest) => void;
 }) {
   const { t, locale } = useSyncI18n();
@@ -286,6 +288,11 @@ export function AutomaticSyncSection({
         {t("automatic.diagnostics")}
       </Button>
       <SyncHelpPopover topic="diagnostics" />
+      {onOverwrite && (
+        <Button size="sm" disabled={loading || busy} onClick={onOverwrite}>
+          {t("mode.overwrite.title")}
+        </Button>
+      )}
     </>
   );
   /* ── 未启用增量同步：单卡引导开启（含旧插件本机只读确认） ── */

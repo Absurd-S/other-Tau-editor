@@ -8,13 +8,13 @@ export type DesktopSyncMode = "incremental" | "overwrite";
 
 export function SyncModeSelector({
   mode,
-  lockedToIncremental,
+  registered,
   providerLabel,
   realtimeCapable,
   onChange,
 }: {
   mode: DesktopSyncMode;
-  lockedToIncremental: boolean;
+  registered: boolean;
   providerLabel?: string;
   realtimeCapable?: boolean;
   onChange(mode: DesktopSyncMode): void;
@@ -83,14 +83,12 @@ export function SyncModeSelector({
         </label>
 
         <label
-          title={lockedToIncremental ? t("mode.lockedHint") : undefined}
+          title={registered ? t("mode.exitHint") : undefined}
           className={cn(
             "bg-surface flex items-center justify-between gap-3 rounded-[14px] border px-3.5 py-3 text-left transition-colors has-[:focus-visible]:shadow-[var(--tau-focus-ring)]",
-            lockedToIncremental
-              ? "border-line-2 cursor-not-allowed opacity-55"
-              : owSelected
-                ? "border-accent cursor-pointer shadow-[0_0_0_1px_var(--tau-accent)]"
-                : "border-line-1 hover:border-ink-3 cursor-pointer"
+            owSelected
+              ? "border-accent cursor-pointer shadow-[0_0_0_1px_var(--tau-accent)]"
+              : "border-line-1 hover:border-ink-3 cursor-pointer"
           )}
         >
           <input
@@ -98,7 +96,6 @@ export function SyncModeSelector({
             name={name}
             value="overwrite"
             checked={owSelected}
-            disabled={lockedToIncremental}
             onChange={() => onChange("overwrite")}
             className="sr-only"
           />
@@ -111,7 +108,7 @@ export function SyncModeSelector({
                 {t("mode.overwrite.title")}
               </div>
               <div className="text-tau-sm text-ink-2 mt-0.5 truncate">
-                {lockedToIncremental ? t("mode.lockedHint") : t("mode.overwrite.desc")}
+                {registered ? t("mode.exitHint") : t("mode.overwrite.desc")}
               </div>
             </div>
           </div>

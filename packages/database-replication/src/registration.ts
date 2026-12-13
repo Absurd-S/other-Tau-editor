@@ -224,6 +224,8 @@ export function readReplicaRegistration(
   return data;
 }
 
+const exitedRegistration = (scope: ReplicaRegistrationScope) =>
+  canonicalJson(["tau-replica-exit", 1, scope.generation, scope.sourceId]);
 /** 本机安全存储先保存准确意图，基线就绪后才确认；重试不重新分配actor。 */
 export class ReplicaRegistrations {
   constructor(private readonly port: ReplicaRegistrationPort) {}
@@ -257,21 +259,29 @@ export class ReplicaRegistrations {
   }
   private async assertScope(scope: ReplicaRegistrationScope): Promise<void> {
     const indexed = await this.indexed(scope.generation);
-    if (indexed && indexed.sourceId !== scope.sourceId) throw migration();
+    if (
+      indexed &&
+      indexed.sourceId !== scope.sourceId &&
+      (await this.port.read(replicaRegistrationKey(indexed))) !== exitedRegistration(indexed)
+    )
+      throw migration();
   }
   private async remember(scope: ReplicaRegistrationScope): Promise<void> {
     const key = replicaGenerationKey(scope.generation);
     for (let attempt = 0; attempt < 3; attempt++) {
       const raw = await this.port.read(key);
       if (raw !== undefined) {
-        if (readGenerationScope(raw, scope.generation).sourceId !== scope.sourceId)
+        const existing = readGenerationScope(raw, scope.generation);
+        if (existing.sourceId === scope.sourceId) return;
+        if (
+          (await this.port.read(replicaRegistrationKey(existing))) !== exitedRegistration(existing)
+        )
           throw migration();
-        return;
       }
       if (
         await this.port.compare(
           key,
-          undefined,
+          raw,
           canonicalJson({ sourceId: scope.sourceId, generation: scope.generation })
         )
       )
@@ -279,18 +289,47 @@ export class ReplicaRegistrations {
     }
     throw new Error("REPLICA_REGISTRATION_CONFLICT: 本机代次登记同时变化，原材料保留");
   }
+  /** 仅核销已提交退出事务的暂停意图。旧回执不能注销重新启用的登记。 */
+  async completeExit(generation: string, intentId: string) {
+    const scope = await this.indexed(generation);
+    if (!scope) return;
+    const key = replicaRegistrationKey(scope);
+    const raw = await this.port.read(key);
+    if (raw === undefined || raw === exitedRegistration(scope)) return;
+    const saved = readReplicaRegistration(raw, scope);
+    if (saved.intentId !== intentId) return;
+    if (saved.enabled) throw new Error("REPLICA_REGISTRATION_CONFLICT");
+    // 缺失原件仍属于旧云端代次，重新启用后的登记不能覆盖这份来源。
+    const originKey = canonicalJson(["resource-origin", generation, intentId]);
+    const origin = canonicalJson({
+      sourceId: saved.sourceId,
+      epoch: saved.epoch,
+      providerId: saved.providerId,
+    });
+    if (
+      !(await this.port.compare(originKey, undefined, origin)) &&
+      (await this.port.read(originKey)) !== origin
+    )
+      throw new Error("REPLICA_REGISTRATION_CONFLICT");
+    if (!(await this.port.compare(key, raw, exitedRegistration(scope)))) {
+      if ((await this.port.read(key)) !== exitedRegistration(scope))
+        throw new Error("REPLICA_REGISTRATION_CONFLICT");
+    }
+  }
   async readGeneration(generation: string): Promise<ReplicaRegistration | undefined> {
     const scope = await this.indexed(generation);
     if (!scope) return;
     const raw = await this.port.read(replicaRegistrationKey(scope));
     if (raw === undefined)
       throw new Error("REPLICA_REGISTRATION_INCOMPLETE: 本机登记尚未完成，请沿原配对重试");
-    return readReplicaRegistration(raw, scope);
+    return raw === exitedRegistration(scope) ? undefined : readReplicaRegistration(raw, scope);
   }
   async read(scope: ReplicaRegistrationScope): Promise<ReplicaRegistration | undefined> {
     await this.assertScope(scope);
     const value = await this.port.read(replicaRegistrationKey(scope));
-    return value === undefined ? undefined : readReplicaRegistration(value, scope);
+    return value === undefined || value === exitedRegistration(scope)
+      ? undefined
+      : readReplicaRegistration(value, scope);
   }
   async request(
     library: ReplicaRegistrationLibrary,
@@ -313,7 +352,7 @@ export class ReplicaRegistrations {
       for (let attempt = 0; attempt < 3; attempt++) {
         await this.assertScope(library);
         const raw = await this.port.read(key);
-        if (raw !== undefined) {
+        if (raw !== undefined && raw !== exitedRegistration(library)) {
           const existing = readReplicaRegistration(raw, library);
           if (
             existing.profileHash !== library.profileHash ||
@@ -354,7 +393,7 @@ export class ReplicaRegistrations {
           library
         );
         await this.remember(next);
-        if (await this.port.compare(key, undefined, canonicalJson(next))) {
+        if (await this.port.compare(key, raw, canonicalJson(next))) {
           new ReplicaDiagnostics({
             source: next.sourceId,
             epoch: next.epoch,

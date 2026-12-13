@@ -1,4 +1,9 @@
 {
+  "overwriteAction": "切换到覆盖同步",
+  "overwriteTitle": "切换到覆盖同步？",
+  "overwriteImpact": "将备份本机数据库，保留本机修改和云端增量数据。切换不会自动上传或下载。其他设备尚未传来的修改不会合并，仅存于增量云端的附件无法通过覆盖同步直接下载。",
+  "overwriteConfirm": "备份并切换",
+  "overwriteCancel": "取消",
   "title": "正在启用增量同步",
   "backup": "备份本地资料库",
   "prepare": "准备正文与记录",

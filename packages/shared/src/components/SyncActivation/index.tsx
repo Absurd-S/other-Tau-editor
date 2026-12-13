@@ -71,6 +71,7 @@ export function ActivationPanel({
   mobile,
   inline,
   retryDisabled,
+  onOverwrite,
 }: {
   activation: SyncActivation;
   library: string;
@@ -81,6 +82,7 @@ export function ActivationPanel({
   mobile?: boolean;
   inline?: boolean;
   retryDisabled?: boolean;
+  onOverwrite?: () => void;
 }) {
   const { t } = useActivationI18n();
   const ref = useRef<HTMLElement>(null);
@@ -103,6 +105,18 @@ export function ActivationPanel({
           : CirclePause;
 
   const isHorizontal = !mobile && inline;
+  const overwriteAction = (phase === "failed" || phase === "stopped") && onOverwrite && (
+    <Button
+      size={isHorizontal ? "sm" : undefined}
+      variant="secondary"
+      onClick={() => {
+        activation.dismiss();
+        onOverwrite();
+      }}
+    >
+      {t("overwriteAction")}
+    </Button>
+  );
 
   return (
     <section
@@ -157,6 +171,7 @@ export function ActivationPanel({
                 <Button size="sm" variant="secondary" onClick={activation.dismiss}>
                   {t("settings")}
                 </Button>
+                {overwriteAction}
                 {phase === "success" ? (
                   <Button size="sm" variant="primary" onClick={onBack}>
                     {t("back")}
@@ -330,6 +345,7 @@ export function ActivationPanel({
               <Button variant="secondary" onClick={activation.dismiss}>
                 {t("settings")}
               </Button>
+              {overwriteAction}
               {phase === "success" ? (
                 <Button variant="primary" onClick={onBack}>
                   {t(mobile ? "return" : "back")}

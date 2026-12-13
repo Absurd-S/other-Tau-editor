@@ -429,6 +429,34 @@ fn missing_or_damaged_published_material_never_recreates_an_empty_library() {
 }
 
 #[test]
+fn explicit_exit_keeps_published_location_and_allows_overwrite_only_after_backup() {
+    let fixture = Fixture::new();
+    publish(&fixture.0, &fixture.1).unwrap();
+    let path = resolve(&fixture.0, "paired.db").unwrap();
+    let db = Connection::open(&path).unwrap();
+    let request = serde_json::from_value(serde_json::json!({
+        "database":"paired.db","generation":fixture.1.candidate.id,
+        "actor":"mobile","epoch":"epoch","sourceId":"source","intentId":"exit"
+    }))
+    .unwrap();
+    fs::write(fixture.0.join("backup"), b"blocked").unwrap();
+    assert!(replica_registration::exit_to_overwrite(&db, &fixture.0, &request).is_err());
+    assert!(assert_legacy_install(&fixture.0, "paired.db").is_err());
+    fs::remove_file(fixture.0.join("backup")).unwrap();
+    replica_registration::exit_to_overwrite(&db, &fixture.0, &request).unwrap();
+    replica_registration::assert_legacy_sync(&fixture.0, "paired.db").unwrap();
+    assert_eq!(resolve(&fixture.0, "paired.db").unwrap(), path);
+    assert_eq!(
+        db.query_row("SELECT panel_id FROM home_panel_layout", [], |row| row
+            .get::<_, String>(
+            0
+        ))
+        .unwrap(),
+        "local-input"
+    );
+}
+
+#[test]
 fn old_full_database_installs_are_rejected_before_journal_or_backup_creation() {
     let fixture = Fixture::new();
     publish_for_validation(&fixture.0, &fixture.1, |_| Err("stop".into()))

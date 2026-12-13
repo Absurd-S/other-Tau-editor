@@ -1,4 +1,9 @@
 {
+  "overwriteAction": "切換到覆蓋同步",
+  "overwriteTitle": "切換到覆蓋同步？",
+  "overwriteImpact": "將備份本機資料庫，保留本機修改和雲端增量資料。切換不會自動上傳或下載。其他裝置尚未傳來的修改不會合併，僅存於增量雲端的附件無法透過覆蓋同步直接下載。",
+  "overwriteConfirm": "備份並切換",
+  "overwriteCancel": "取消",
   "title": "正在啟用增量同步",
   "backup": "備份本機資料庫",
   "prepare": "準備內文與記錄",

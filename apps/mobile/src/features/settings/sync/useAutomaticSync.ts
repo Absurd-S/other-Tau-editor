@@ -128,7 +128,7 @@ export function useAutomaticSync(database: string | null) {
     failure?.key === key ? failure.error : readFailure?.key === key ? readFailure.error : undefined;
   const set = useMemoizedFn(
     async (
-      enabled: boolean,
+      action: boolean | "overwrite",
       providerId?: string,
       localReadOnlyPlugins?: readonly string[],
       retireActor?: string,
@@ -162,7 +162,8 @@ export function useAutomaticSync(database: string | null) {
           context,
           check,
           request: {
-            enabled,
+            enabled: action === true,
+            ...(action === "overwrite" ? { exitToOverwrite: true } : {}),
             ...(activationId ? { activationId } : {}),
             providerId,
             intentId: status.registration?.intentId,
@@ -272,6 +273,7 @@ export function useAutomaticSync(database: string | null) {
     syncNow,
     set: (enabled: boolean, providerId?: string, localReadOnlyPlugins?: readonly string[]) =>
       void set(enabled, providerId, localReadOnlyPlugins),
+    exitToOverwrite: () => set("overwrite"),
     activate: (id: string, providerId?: string, plugins?: readonly string[]) =>
       set(true, providerId, status?.registration ? undefined : plugins, undefined, undefined, id),
     stopActivation: async (id: string) => {

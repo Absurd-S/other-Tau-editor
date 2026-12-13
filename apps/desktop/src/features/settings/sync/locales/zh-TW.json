@@ -260,7 +260,7 @@
   "mode.incremental.desc": "多端即時增量融合 · 離線編輯自動合併",
   "mode.overwrite.title": "覆蓋同步",
   "mode.overwrite.desc": "整庫快照手動上傳/拉取 · 適合單端寫作",
-  "mode.lockedHint": "目前資料庫已啟用增量同步，不可混用覆蓋同步",
+  "mode.exitHint": "備份本機資料後切換到覆蓋同步",
   "mode.overwriteHint": "需要電腦、手機同時編輯並自動合併？",
   "mode.switchIncremental": "了解增量同步",
   "automatic.startTitle": "在本機開啟增量同步",

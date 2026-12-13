@@ -1,4 +1,9 @@
 {
+  "overwriteAction": "Switch to overwrite sync",
+  "overwriteTitle": "Switch to overwrite sync?",
+  "overwriteImpact": "Your local database will be backed up. Local edits and incremental cloud data will be kept. Switching starts no uploads or downloads. Edits still on other devices won’t be merged. Overwrite sync can’t download attachments stored only in incremental cloud storage.",
+  "overwriteConfirm": "Back up and switch",
+  "overwriteCancel": "Cancel",
   "title": "Enabling incremental sync",
   "backup": "Back up this library",
   "prepare": "Prepare documents and records",

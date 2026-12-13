@@ -260,7 +260,7 @@
   "mode.incremental.desc": "多端实时增量融合 · 离线编辑自动合并",
   "mode.overwrite.title": "覆盖同步",
   "mode.overwrite.desc": "整库快照手动上传/拉取 · 适合单端写作",
-  "mode.lockedHint": "当前资料库已启用增量同步，不可混用覆盖同步",
+  "mode.exitHint": "备份本机资料后切换到覆盖同步",
   "mode.overwriteHint": "需要电脑、手机同时编辑且自动合并？",
   "mode.switchIncremental": "了解增量同步",
   "automatic.startTitle": "在本机开启增量同步",

@@ -285,6 +285,11 @@ fn install_download_locked(
         "INSERT INTO schema_meta(key,value,updated_at) VALUES('local_generation',?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
         rusqlite::params![uuid::Uuid::new_v4().to_string(),chrono::Utc::now().timestamp_millis()],
     ).map_err(|e| e.to_string())?;
+    super::replica_library_publication::mark_overwrite(
+        &crate::setting::resolve_app_dir(app)?,
+        name,
+        &candidate,
+    )?;
     drop(candidate);
     let mut workspace = None;
     if destination.exists() {

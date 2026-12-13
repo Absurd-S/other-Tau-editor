@@ -60,6 +60,7 @@ import { prepareMobilePdfSessions } from "./replica-session-preparation";
 import { bootstrapMobileReplicaWorker } from "./replica-worker/endpoint";
 
 export type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservation, "catalog"> & {
+  readonly exitIntent?: string;
   readonly catalog: readonly ReplicationCatalogTable[];
   readonly capture?: CapturedSourceConfiguration;
 };
@@ -1034,6 +1035,8 @@ export async function restoreMobileReplicaRegistration(input: {
   };
   const observe = () => observeMobileReplicaRegistration(input);
   const observation = await observe();
+  if (observation.exitIntent && !observation.hasReplicaMaterial)
+    await input.registrations.completeExit(observation.generation, observation.exitIntent);
   await confirmMobileReplicaActor({
     database: input.context.database,
     observation,

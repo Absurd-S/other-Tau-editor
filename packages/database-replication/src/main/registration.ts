@@ -60,6 +60,7 @@ export interface MainReplicaControlStatus {
   readonly runtime: ReplicationStatus;
 }
 export interface MainReplicaControlRequest {
+  readonly exitToOverwrite?: true;
   /** 同一次首次启用和请求停止共用，普通暂停或恢复不携带。 */
   readonly activationId?: string;
   readonly collection?: ReplicaCollectionRequest;
