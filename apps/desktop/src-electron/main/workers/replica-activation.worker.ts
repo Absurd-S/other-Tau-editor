@@ -42,9 +42,12 @@ async function run() {
       )
         throw new Error("REPLICA_PROFILE_CHANGED");
       const driver = new ReplicaDriver({}, db);
+      const version = db.pragma("data_version", { simple: true });
       try {
         const current = () => {
           check();
+          if (db.pragma("data_version", { simple: true }) !== version)
+            throw new Error("REPLICA_PLAN_STALE: 整理期间资料库已变化，本机修改已保留，请重新启用");
           if (Number(db.pragma("schema_version", { simple: true })) !== job.schemaVersion)
             throw new Error("REPLICA_PROFILE_CHANGED");
         };
@@ -72,14 +75,8 @@ async function run() {
       {
         ...desktopMainReplicaStoreOptions(job.policies),
         initialization: job.kind === "plan" ? "resume" : "create",
-        ...(job.kind === "plan"
-          ? {
-              diagnostics: new ReplicaDiagnostics(job.configuration, diagnostic =>
-                send({ diagnostic })
-              ),
-              diagnosticRole: "candidate" as const,
-            }
-          : {}),
+        diagnostics: new ReplicaDiagnostics(job.configuration, diagnostic => send({ diagnostic })),
+        diagnosticRole: "candidate",
         resolvePreviousProfiles: async (_, profile) => {
           check();
           if (profile.hash !== job.profileHash) throw new Error("REPLICA_PROFILE_CHANGED");
@@ -92,18 +89,16 @@ async function run() {
       }
     );
     try {
-      if (job.kind === "plan") {
-        const result = await store.planSnapshot(
-          job.verified,
-          check,
-          async mirror => {
-            await mirror.db.backup(job.mirrorFile);
-          },
-          report
-        );
-        check();
-        send({ result });
-      }
+      const result = await store.planSnapshot(
+        job.kind === "plan" && job.verified,
+        check,
+        async mirror => {
+          await mirror.db.backup(job.mirrorFile);
+        },
+        report
+      );
+      check();
+      send({ result });
     } finally {
       store.close({ keepDatabase: true });
     }

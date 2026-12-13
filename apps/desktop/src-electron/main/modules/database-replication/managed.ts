@@ -10,6 +10,7 @@ interface Connection {
   readonly proxy: Database.Database;
   store?: ReplicaStore;
   opening?: object;
+  preparing?: object;
   failure?: Error;
 }
 const connections = new WeakMap<Database.Database, Connection>();
@@ -56,24 +57,32 @@ export function managedReplicaDatabase(store: ReplicaStore): Database.Database {
   return connection.proxy;
 }
 
-/** 初始化期间只暂停写入；失败后原连接与材料保留，继续原登记才能恢复捕获。 */
-export function prepareReplicaDatabaseConnection(database: Database.Database) {
+/** 隔离候选允许普通写入，安装时才封住原连接。 */
+export function prepareReplicaDatabaseConnection(database: Database.Database, isolated = false) {
   const connection = connectionFor(database);
   if (connection.database.inTransaction)
     throw new Error("REPLICA_TRANSACTION_ACTIVE: 请等待原事务完成后启用同步");
-  if (connection.opening || connection.store)
+  if (connection.preparing || connection.opening || connection.store)
     throw new Error("REPLICA_CONNECTION_CONFLICT: 原连接仍由复制会话占用");
   const opening = {};
-  connection.opening = opening;
+  connection.preparing = opening;
+  if (!isolated) connection.opening = opening;
   return {
     database: connection.database,
+    installing() {
+      if (connection.preparing !== opening || connection.database.inTransaction)
+        throw new Error("REPLICA_CONNECTION_CONFLICT");
+      connection.opening = opening;
+    },
     complete(store: ReplicaStore) {
       if (connection.opening !== opening) throw new Error("REPLICA_CONNECTION_CONFLICT");
       managedReplicaDatabase(store);
       connection.failure = undefined;
+      connection.opening = undefined;
     },
     finish(failedInitialization: boolean) {
-      if (connection.opening !== opening) return;
+      if (connection.preparing !== opening) return;
+      connection.preparing = undefined;
       if (failedInitialization)
         connection.failure = new Error(
           "REPLICA_CONNECTION_RECOVERY_REQUIRED: 同步启用尚未完成，原连接与材料保留，请继续原登记"

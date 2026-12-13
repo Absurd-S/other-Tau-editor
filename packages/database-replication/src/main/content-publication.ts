@@ -1,4 +1,4 @@
-import { readDocumentState } from "@tau/collaboration";
+import { readDocumentState, readDocumentIdentity } from "@tau/collaboration";
 import type { ReplicaLocalScope, ReplicaCodecs } from "@tau/db-schema/replication";
 import type Database from "better-sqlite3";
 import { readSqlValue, sqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
@@ -14,6 +14,35 @@ import { replicaDiagnosticId, type ReplicaDiagnosticDetail } from "../diagnostic
 import { LocalRows } from "../local-rows";
 import { mainReplicaCodecs } from "./codecs";
 import { ReplicaIdentities } from "../reference-storage";
+
+export function contentIdentityCheck(db: Database.Database, profile?: ReplicationProfile) {
+  // 旧桌面会话把本机哈希写入 Yjs 身份。只有同一正文已通过历史回放校验的完整状态才能作证。
+  const archivedState = profile?.tables.some(
+    table =>
+      table.name === "content_history_resources" &&
+      table.fields.some(field => field.codec === "history-resources@1")
+  )
+    ? db.prepare(`SELECT json_extract(r.data,'$.stateHash')=? AS matched FROM content_history_versions v JOIN content_history_resources r ON r.version_id=v.id
+    WHERE v.document_id=? ORDER BY matched DESC LIMIT 1`)
+    : undefined;
+  return (doc: Y.Doc, expected: string, hash: string) => {
+    if (doc.store.pendingStructs) return "REPLICA_CONTENT_PENDING_STRUCTS";
+    if (doc.store.pendingDs) return "REPLICA_CONTENT_PENDING_DELETE";
+    let documentId: string;
+    try {
+      documentId = readDocumentIdentity(doc).documentId;
+    } catch {
+      return "REPLICA_CONTENT_IDENTITY_MISMATCH";
+    }
+    if (documentId === expected) return;
+    if (!/^local:[a-f0-9]{64}$/.test(documentId)) return "REPLICA_CONTENT_IDENTITY_MISMATCH";
+    const proof = archivedState?.get(hash, expected) as
+      | { matched: number | bigint | null }
+      | undefined;
+    if (!proof) return "REPLICA_CONTENT_LEGACY_PROOF_MISSING";
+    if (!proof.matched) return "REPLICA_CONTENT_HISTORY_HASH_MISMATCH";
+  };
+}
 
 export const contentObservationTables = [
   "collaboration_bindings",
@@ -85,14 +114,27 @@ export function createContentPublicationPolicy(
     );
     // 只复用相同正文解析出的资源编号。附件可在正文不变时到达或被移除，每轮仍在当前事务核对。
     const resourceIds = new Map<string, readonly string[]>();
-    const resourceReady = (state: Uint8Array) => {
+    const identityIssue = contentIdentityCheck(database, profile);
+    const resourceReady = (
+      state: Uint8Array,
+      expected: string,
+      contentId: number,
+      baseline: boolean
+    ) => {
       if (!resources) return true;
       const digest = createHash("sha256").update(state).digest("hex");
-      let ids = resourceIds.get(digest);
+      const key = digest + ":" + expected;
+      let ids = resourceIds.get(key);
       if (!ids) {
         const doc = new Y.Doc({ gc: false });
         try {
           Y.applyUpdate(doc, state);
+          const issue = identityIssue(doc, expected, digest);
+          if (issue) {
+            if (baseline)
+              throw new Error(`${issue}: 正文 ${contentId} 完整结构或稳定身份不匹配，原输入保留`);
+            return false;
+          }
           const banner = doc.getMap("meta").get("bannerBg");
           const found: string[] = [];
           for (const reference of collectNodeDocumentResources(doc)) {
@@ -112,12 +154,13 @@ export function createContentPublicationPolicy(
               return false;
           }
           ids = found;
-          if (ids.length <= 128) {
+          // 旧身份依赖可变的历史证明，不能仅按正文缓存准入结果。
+          if (ids.length <= 128 && readDocumentIdentity(doc).documentId === expected) {
             if (resourceIds.size >= 128) {
               const oldest = resourceIds.keys().next().value;
               if (oldest) resourceIds.delete(oldest);
             }
-            resourceIds.set(digest, ids);
+            resourceIds.set(key, ids);
           }
         } finally {
           doc.destroy();
@@ -159,10 +202,11 @@ export function createContentPublicationPolicy(
       | undefined => {
       const content = database
         .prepare(
-          "SELECT d.revision,d.format_version,EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=c.id) AS shared,EXISTS(SELECT 1 FROM content_document_intents i WHERE i.content_id=c.id) AS pending FROM contents c LEFT JOIN content_documents d ON d.content_id=c.id WHERE c.id=?"
+          "SELECT d.document_id,d.revision,d.format_version,EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=c.id) AS shared,EXISTS(SELECT 1 FROM content_document_intents i WHERE i.content_id=c.id) AS pending FROM contents c LEFT JOIN content_documents d ON d.content_id=c.id WHERE c.id=?"
         )
         .get(contentId) as
         | {
+            document_id: string;
             revision: string | null;
             format_version: number | bigint | null;
             shared: number | bigint;
@@ -198,7 +242,8 @@ export function createContentPublicationPolicy(
       const checkpoint = read(database, contentId);
       if (!checkpoint || checkpoint.projectionRevision !== content.revision)
         return { reason: "document" };
-      if (!resourceReady(checkpoint.state)) return { reason: "resource" };
+      if (!resourceReady(checkpoint.state, content.document_id, contentId, baseline))
+        return { reason: "resource" };
       if (
         historyResources &&
         database

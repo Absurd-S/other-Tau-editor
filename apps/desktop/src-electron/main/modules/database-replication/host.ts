@@ -1,6 +1,7 @@
+import { isAbsolute } from "node:path";
 import { backgroundCompaction } from "./compaction";
 import { encodeDesktopCheckpointPart } from "./checkpoint-worker";
-import { runActivationWorker } from "./activation-worker";
+import { prepareDesktopBaseline } from "./isolated-baseline";
 import { setImmediate } from "node:timers/promises";
 import type { DatabaseConnection } from "@/types/database-connection";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
@@ -123,6 +124,7 @@ export interface DesktopReplicaRegistration {
   readonly retentionContent?: ReplicaRootContributor;
   readonly prepareRetention?: () => Promise<void>;
   readonly ready?: () => Promise<void>;
+  readonly repairContent?: (database: Database.Database, check: () => void) => Promise<void>;
   readonly enabled?: () => Promise<boolean>;
   readonly rejoin?: (store: ReplicaStore, check: () => void) => Promise<void>;
 }
@@ -147,10 +149,13 @@ interface Session {
   recovering?: Promise<void>;
   needsRecovery?: boolean;
   recoveryError?: string;
+  activationError?: Error;
+  confirming?: Promise<void>;
   recoveryFailures?: number;
   recoveryTimer?: ReturnType<typeof setTimeout>;
 }
 interface Opening {
+  paused?: boolean;
   readonly provider: ReplicaProviderSession;
   readonly finished: Promise<void>;
   readonly planning: AbortController;
@@ -240,8 +245,11 @@ export class DesktopReplicaHost {
                 },
               }
             : {}),
-          ...(session.recoveryError
-            ? { phase: "error" as const, error: session.recoveryError }
+          ...(session.activationError || session.recoveryError
+            ? {
+                phase: "error" as const,
+                error: session.activationError?.message ?? session.recoveryError,
+              }
             : {}),
           validationTables: session.validationTables,
         }
@@ -426,7 +434,16 @@ export class DesktopReplicaHost {
       log.info(`[replica:${event.phase}]`, JSON.stringify(event))
     );
     diagnostics.emit("lifecycle", "open");
-    const capture = prepareReplicaDatabaseConnection(database);
+    const background = Boolean(
+      process.type === "browser" &&
+      !registration.join &&
+      !registration.codecs &&
+      database.name &&
+      !database.memory &&
+      registration.storeOptions?.initialization === "create"
+    );
+    const capture = prepareReplicaDatabaseConnection(database, background);
+    let preparedBaseline: ReplicaStoreOptions["preparedBaseline"];
     database = capture.database;
     const provider = new ReplicaProviderSession(signal => registration.provider(signal));
     let finish!: () => void;
@@ -438,6 +455,7 @@ export class DesktopReplicaHost {
       }),
     };
     const check = () => {
+      if (!initialized) options?.activation?.throwIfAborted();
       if (opening.planning.signal.aborted)
         throw new DOMException("资料库复制打开已取消", "AbortError");
     };
@@ -459,7 +477,8 @@ export class DesktopReplicaHost {
         reconcileTimer = setTimeout(() => {
           reconcileTimer = undefined;
           const session = this.sessions.get(key(name));
-          if (!session || session.store !== store || session.closing) return;
+          if (!session || session.store !== store || session.closing || session.activationError)
+            return;
           // 下载由传输轮次统一安装，离线和暂停期间也要处理本机写入解除的等待。
           if (reconciling || session.sync.status.phase === "syncing") return scheduleReconcile();
           reconciling = true;
@@ -516,7 +535,10 @@ export class DesktopReplicaHost {
       );
       check();
       const hasResources = profile.tables.some(table => table.name === "resource_blobs");
-      if (hasResources && !registration.resourceDirectory)
+      if (
+        hasResources &&
+        (!registration.resourceDirectory || !isAbsolute(registration.resourceDirectory))
+      )
         throw new Error("资料库资源宿主目录尚未配置");
       const joining =
         registration.join && !database.prepare("SELECT 1 FROM replica_state LIMIT 1").get();
@@ -569,29 +591,26 @@ export class DesktopReplicaHost {
       check();
       initializing = true;
       const codecs = { ...desktopReplicaCodecs, ...registration.codecs };
-      const background =
-        options?.activation &&
-        process.type === "browser" &&
-        !checkpoint &&
-        !registration.codecs &&
-        database.name &&
-        database.name !== ":memory:" &&
-        storeOptions.initialization === "create";
+      const initialConfiguration = await this.readSyncConfiguration(name);
       if (background) {
         const previousProfiles =
           (await storeOptions.resolvePreviousProfiles?.(database, profile, undefined)) ?? [];
         check();
-        await runActivationWorker(
+        preparedBaseline = await prepareDesktopBaseline(
+          driver,
           {
             kind: "baseline",
-            file: database.name,
             configuration: registration.configuration,
             policies,
             profileHash: profile.hash,
             previousProfiles,
           },
-          options?.activation,
-          storeOptions.onBootstrapProgress
+          check,
+          capture.installing,
+          options?.activation
+            ? AbortSignal.any([options.activation, opening.planning.signal])
+            : opening.planning.signal,
+          storeOptions
         );
         check();
       }
@@ -614,7 +633,7 @@ export class DesktopReplicaHost {
               checkpoint,
               undefined,
               codecs,
-              background ? { ...initialOptions, initialization: "resume" } : initialOptions
+              preparedBaseline ? { ...initialOptions, preparedBaseline } : initialOptions
             );
       if (storeOptions.metadataStorage === 2 && !replicaMetadataStorageReady(database)) {
         const previousProfiles = store.previousProfiles;
@@ -644,12 +663,7 @@ export class DesktopReplicaHost {
           }
         );
       }
-      check();
-      if (this.preparation.get(key(name))?.phase === "syncing")
-        this.reportPreparation(name, { stage: "registering" });
-      await registration.ready?.();
-      await pages?.clear().catch(() => undefined);
-      check();
+
       const resources =
         hasResources && registration.resourceDirectory
           ? new ReplicaResourceFiles(
@@ -679,7 +693,6 @@ export class DesktopReplicaHost {
       const activeStore = store;
       let collection: ReplicaResourceGcChannel | undefined;
       let historyCollection: ReplicaFactGcChannel | undefined;
-      const initialConfiguration = await this.readSyncConfiguration(name);
       if (!this.configurations.has(key(name)))
         this.configurations.set(key(name), initialConfiguration);
       const createSync = () => {
@@ -861,15 +874,23 @@ export class DesktopReplicaHost {
             : undefined
         ));
       };
-      if (background || registration.storeOptions?.initialization === "resume") {
-        await store.prepareOpening(async () => {
-          await setImmediate();
-          check();
-        }, storeOptions.onBootstrapProgress);
-        check();
+      let activationError: Error | undefined;
+      if (registration.storeOptions?.initialization === "resume") {
+        try {
+          await store.prepareOpening(async () => {
+            await setImmediate();
+            check();
+          }, storeOptions.onBootstrapProgress);
+        } catch (error) {
+          if (joining || !registration.validateConnection) throw error;
+          // 已登记库不能裸写。重新核验本机事实后，先在原事务捕获编辑，暂缓接收及发布。
+          store.prepareLocalCapture();
+          activationError = error instanceof Error ? error : new Error(String(error));
+        }
       }
       const sync = createSync();
       const session: Session = {
+        activationError,
         planning: opening.planning,
         drainPlanner: incrementalPlanner?.drain,
         store,
@@ -897,6 +918,21 @@ export class DesktopReplicaHost {
       });
       bindReplicaDiagnostics(replicaDatabaseConnection(database), store.diagnostics);
       this.sessions.set(key(name), session);
+      initialized = true;
+      if (!session.activationError) {
+        try {
+          check();
+          if (this.preparation.get(key(name))?.phase === "syncing")
+            this.reportPreparation(name, { stage: "registering" });
+          await registration.ready?.();
+          await pages?.clear().catch(() => undefined);
+          check();
+        } catch (error) {
+          session.activationError = error instanceof Error ? error : new Error(String(error));
+        }
+      }
+      if (session.activationError)
+        diagnostics.changed("lifecycle", "open", {}, session.activationError);
       if (
         process.type === "browser" &&
         registration.validateConnection &&
@@ -908,6 +944,7 @@ export class DesktopReplicaHost {
           store,
           () =>
             !session.closing &&
+            !session.activationError &&
             !session.recovering &&
             !session.needsRecovery &&
             !reconciling &&
@@ -926,13 +963,19 @@ export class DesktopReplicaHost {
           origin: "remote",
         });
       this.bindRecovery(name, session);
+      if (opening.paused) throw new DOMException("同步已暂停", "AbortError");
+      if (session.activationError) {
+        if (options?.allowLocalAfterRollback) return replicaDatabaseConnection(database);
+        throw session.activationError;
+      }
       void store.warmIncrementalPlanner().catch(error => {
         if (!opening.planning.signal.aborted)
           diagnostics.changed("plan", "stale", { role: "candidate" }, error);
       });
-      initialized = true;
       return replicaDatabaseConnection(database);
     } catch (error) {
+      if (initialized) throw error;
+      if (!store) preparedBaseline?.mirror.close();
       diagnostics.changed("lifecycle", "open", {}, error);
       try {
         await provider.close();
@@ -941,10 +984,8 @@ export class DesktopReplicaHost {
       }
       // 仅首次创建且事务已完整回滚时可继续本机写入。已提交但未确认的基线必须沿原登记恢复。
       if (
-        initializing &&
         !store &&
         !registration.join &&
-        !opening.planning.signal.aborted &&
         registration.storeOptions?.initialization === "create" &&
         database.open &&
         !database.inTransaction &&
@@ -998,6 +1039,10 @@ export class DesktopReplicaHost {
   async syncNow(name: string): Promise<void> {
     const session = this.sessions.get(key(name));
     if (!session || session.closing) throw new Error("REPLICA_CLOSED");
+    if (this.openings.has(key(name))) throw new Error("REPLICA_CONNECTION_OPENING");
+    await this.retryActivation(name);
+    if (session.closing || this.sessions.get(key(name)) !== session)
+      throw new Error("DATABASE_REPLACED");
     const wanted = session.wanted;
     clearTimeout(session.recoveryTimer);
     session.recoveryTimer = undefined;
@@ -1034,6 +1079,41 @@ export class DesktopReplicaHost {
         .map(([, session]) => session.sync.foreground())
     );
   }
+  async retryActivation(name: string): Promise<void> {
+    const session = this.sessions.get(key(name));
+    if (!session?.activationError) return;
+    if (session.confirming) return session.confirming;
+    const registration = this.registrations.get(key(name));
+    const generation = session.generation;
+    const check = () => {
+      if (
+        !registration ||
+        generation !== session.generation ||
+        session.closing ||
+        this.sessions.get(key(name)) !== session
+      )
+        throw new Error("REPLICA_PLAN_CANCELLED");
+    };
+    const failure = session.activationError;
+    session.confirming = (async () => {
+      check();
+      if (/^REPLICA_CONTENT_(LEGACY_PROOF_MISSING|HISTORY_HASH_MISMATCH):/.test(failure.message))
+        await registration?.repairContent?.(
+          replicaDatabaseConnection(session.store.driver.db),
+          check
+        );
+      check();
+      await session.store.resumeLocalCapture();
+      check();
+      await registration?.ready?.();
+      check();
+      session.activationError = undefined;
+    })().finally(() => {
+      session.confirming = undefined;
+    });
+    return session.confirming;
+  }
+
   async start(
     name: string,
     options: { foreground?: boolean; explicit?: boolean } = {}
@@ -1041,6 +1121,12 @@ export class DesktopReplicaHost {
     const session = this.sessions.get(key(name));
     if (session?.closing) throw new DOMException("资料库复制正在关闭", "AbortError");
     if (!session) return;
+    if (this.openings.has(key(name))) throw new Error("REPLICA_CONNECTION_OPENING");
+    if (session.activationError) {
+      if (!options.explicit && !(await this.registrations.get(key(name))?.enabled?.())) return;
+      await this.retryActivation(name);
+      if (session.closing || this.sessions.get(key(name)) !== session) return;
+    }
     session.wanted = true;
     const generation = ++session.generation;
     const wanted = () => session.wanted && session.generation === generation && !session.closing;
@@ -1183,7 +1269,14 @@ export class DesktopReplicaHost {
 
   async pause(name: string): Promise<void> {
     const opening = this.openings.get(key(name));
-    if (opening) {
+    if (
+      opening &&
+      (this.sessions.has(key(name)) ||
+        this.registrations.get(key(name))?.storeOptions?.initialization === "resume")
+    ) {
+      opening.paused = true;
+      await opening.finished;
+    } else if (opening) {
       opening.planning.abort();
       const results = await Promise.allSettled([opening.provider.close(), opening.finished]);
       const failed = results.find(result => result.status === "rejected");
@@ -1201,6 +1294,7 @@ export class DesktopReplicaHost {
       session.sync.stop(),
       session.provider.pause(),
       prior.catch(() => undefined),
+      session.confirming?.catch(() => undefined),
     ]).then(() => undefined);
     session.lifecycle = task;
     await task;
@@ -1247,6 +1341,7 @@ export class DesktopReplicaHost {
       clearTimeout(session.recoveryTimer);
       session.planning.abort();
       const results = await Promise.allSettled([
+        session.confirming?.catch(() => undefined),
         session.sync.stop(),
         session.provider.close(),
         session.maintenance?.close(),

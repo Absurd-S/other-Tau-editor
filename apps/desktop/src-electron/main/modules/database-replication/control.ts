@@ -312,6 +312,8 @@ async function changeControl(input: ControlChange): Promise<MainReplicaControlSt
           throw new Error("REPLICA_CONNECTION_CONFLICT: 普通连接入口不能在启用时更换");
       }
       check();
+      await input.host.retryActivation(input.name);
+      check();
       trace?.phase("start-request");
       void input.host.start(input.name, { explicit: true }).then(
         () => trace?.write("runtime-started"),

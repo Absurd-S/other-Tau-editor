@@ -25,6 +25,7 @@ export type ActivationJob =
   | ((
       | {
           kind: "baseline";
+          mirrorFile: string;
         }
       | { kind: "plan"; verified: boolean; mirrorFile: string }
     ) & {

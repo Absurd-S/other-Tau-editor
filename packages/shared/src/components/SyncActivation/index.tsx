@@ -311,7 +311,9 @@ export function ActivationPanel({
                 ? "retained"
                 : phase === "stopping"
                   ? "wait"
-                  : "failedHint"
+                  : !mobile && job.error?.includes("REPLICA_CONTENT_")
+                    ? "contentFailedHint"
+                    : "failedHint"
           )}
         </p>
       )}

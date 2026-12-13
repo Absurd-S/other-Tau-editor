@@ -18,8 +18,13 @@ import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import METADATA_SQL from "@tau/db-schema/schema/main/54_replication.sql?raw";
 import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
 import Database from "better-sqlite3";
+import { tmpdir } from "node:os";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { installDesktopBaseline } from "../../main/modules/database-replication/isolated-baseline";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import * as Y from "yjs";
@@ -737,6 +742,116 @@ it("首次启用接管原连接及既有语句和事务，普通增量接收不�
   }
 });
 
+it("隔离基线拒绝过期副本，安装回滚后仍可编辑，接管后的修改重开可续传", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "replica-activation-"));
+  const file = join(directory, "main.db");
+  const db = new Database(file);
+  const configuration = { source: "library", actor: "first", epoch: "original" };
+  const driver = new ReplicaDriver({}, db);
+  db.exec(MAIN_SQL);
+  const policy = policies(readReplicationCatalog(db));
+  const insert = db.prepare("INSERT INTO home_panel_layout VALUES(?,0,0,1)");
+  const build = async () => {
+    const stamp = driver.stamp();
+    const snapshot = join(directory, randomUUID() + ".db");
+    await db.backup(snapshot);
+    const candidate = await ReplicaStore.open(
+      new ReplicaDriver({}, new Database(snapshot)),
+      configuration,
+      policy
+    );
+    const mirrorFile = snapshot + ".facts";
+    try {
+      const result = await candidate.planSnapshot(
+        false,
+        () => undefined,
+        async mirror => {
+          await mirror.db.backup(mirrorFile);
+        }
+      );
+      return {
+        result,
+        zone: new Date().getTimezoneOffset(),
+        mirror: new ReplicaDriver({}, new Database(mirrorFile)),
+        install(commit: () => void) {
+          installDesktopBaseline(driver, snapshot, stamp, () => undefined, commit);
+        },
+      };
+    } finally {
+      candidate.close();
+    }
+  };
+  const install = async (preparedBaseline: Awaited<ReturnType<typeof build>>) => {
+    try {
+      return await ReplicaStore.open(
+        driver,
+        configuration,
+        policy,
+        undefined,
+        undefined,
+        {},
+        {
+          initialization: "create",
+          preparedBaseline,
+        }
+      );
+    } catch (error) {
+      preparedBaseline.mirror.close();
+      throw error;
+    }
+  };
+  try {
+    insert.run("first");
+    const stale = await build();
+    insert.run("concurrent");
+    await expect(install(stale)).rejects.toThrow("REPLICA_PLAN_STALE");
+    const failed = await build();
+    await expect(
+      install({
+        ...failed,
+        install: commit =>
+          failed.install(() => {
+            commit();
+            throw new Error("interrupted");
+          }),
+      })
+    ).rejects.toThrow("interrupted");
+    expect(db.prepare("SELECT 1 FROM replica_state").get()).toBeUndefined();
+    insert.run("after-rollback");
+    const store = await install(await build());
+    store.write(() => insert.run("captured"));
+    store.close();
+    const reopened = await ReplicaStore.open(
+      new ReplicaDriver({}, new Database(file)),
+      configuration,
+      policy,
+      undefined,
+      undefined,
+      {},
+      { initialization: "resume" }
+    );
+    try {
+      await reopened.prepareOpening(async () => undefined);
+      expect(
+        reopened.driver.db
+          .prepare("SELECT panel_id FROM home_panel_layout ORDER BY panel_id")
+          .pluck()
+          .all()
+      ).toEqual(["after-rollback", "captured", "concurrent", "first"]);
+      expect(
+        reopened.driver.db
+          .prepare("SELECT actor,sequence FROM replica_events JOIN replica_outbox ON event_id=id")
+          .all()
+      ).toEqual([{ actor: "first", sequence: 1n }]);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    if (db.open) db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 it.each(["首次启用", "冷启动"])(
   "%s创建基线整笔回滚后原连接仍能编辑，重试纳入故障期间的本机写入",
   async mode => {
@@ -789,7 +904,7 @@ it.each(["首次启用", "冷启动"])(
   }
 );
 
-it("首次启用确认失败保持原连接可读，禁止漏捕获写入，沿原基线重试后恢复旧语句", async () => {
+it("首次启用确认丢失时原连接持续捕获，重试沿原基线且不重复编辑", async () => {
   const db = database(),
     host = new DesktopReplicaHost(() => undefined);
   hosts.push(host);
@@ -829,7 +944,7 @@ it("首次启用确认失败保持原连接可读，禁止漏捕获写入，沿�
     check: () => undefined,
     policies,
   };
-  const requested = await requestDesktopReplicaRegistration(request);
+  await requestDesktopReplicaRegistration(request);
   const restoration = {
     ...request,
     name: "data.db",
@@ -844,26 +959,22 @@ it("首次启用确认失败保持原连接可读，禁止漏捕获写入，沿�
   const opening = host.open("data.db", ordinary, connection);
   const rejected = expect(opening).rejects.toThrow("registration confirmation interrupted");
   await ready;
-  const baseline = db.prepare("SELECT * FROM replica_state").all();
-  expect(() => insert.run("during-opening")).toThrow("REPLICA_CONNECTION_OPENING");
-  expect(ordinary.prepare("SELECT panel_id FROM home_panel_layout").pluck().all()).toEqual([
-    "before",
-  ]);
+  const checkpoint = db.prepare("SELECT checkpoint FROM replica_state").pluck();
+  const baseline = checkpoint.get();
+  insert.run("during-opening");
   release();
   await rejected;
-  expect(ordinary.open).toBe(true);
-  expect(() => insert.run("after-failure")).toThrow("REPLICA_CONNECTION_RECOVERY_REQUIRED");
-  expect(db.prepare("SELECT * FROM replica_state").all()).toEqual(baseline);
-  const resumed = await requestDesktopReplicaRegistration(request);
-  expect({ ...resumed, phase: requested.phase }).toEqual(requested);
-  await restoreDesktopReplicaRegistration(restoration);
-  expect(await host.open("data.db", ordinary, connection)).toBe(ordinary);
-  expect(db.prepare("SELECT * FROM replica_state").all()).toEqual(baseline);
+  expect(host.status("data.db").phase).toBe("error");
+  insert.run("after-failure");
+  await host.pause("data.db");
+  insert.run("while-paused");
+  await host.retryActivation("data.db");
+  expect(checkpoint.get()).toEqual(baseline);
   insert.run("after-retry");
   expect(
     ordinary.prepare("SELECT panel_id FROM home_panel_layout ORDER BY panel_id").pluck().all()
-  ).toEqual(["after-retry", "before"]);
-  expect(ordinary.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(1);
+  ).toEqual(["after-failure", "after-retry", "before", "during-opening", "while-paused"]);
+  expect(ordinary.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(4);
 });
 
 it("原事务尚在执行时拒绝首次启用，不改变原事务的提交或已缓存写入", async () => {

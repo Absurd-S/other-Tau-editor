@@ -23,6 +23,7 @@
   "stopped": "Setup stopped",
   "retained": "Your local data is safe. You can edit now and resume setup later.",
   "failed": "Setup incomplete",
+  "contentFailedHint": "Some documents failed the sync check. You can keep editing and saving locally, then retry sync later.",
   "failedHint": "Your local data is safe. Check the error and try again.",
   "success": "Incremental sync is on",
   "ready": "You can edit now or pair another device. Attachments will sync in the background.",

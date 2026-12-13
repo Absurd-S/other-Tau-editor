@@ -32,7 +32,7 @@ export function captureLibraryHistory(
   id?: string,
   replacing = false,
   preview?: number,
-  publication?: { contentId: number; stateHash: string }
+  publication?: { contentId: number; stateHash: string; legacyBaseline?: Uint8Array }
 ) {
   prepareHistoryBackup(store.db);
   let receiptOnly = false;
@@ -62,6 +62,7 @@ export function captureLibraryHistory(
       // 独立的初始快照没有后继版本，不进入历史归档。两库写锁内同时排除旧历史与备份。
       if (
         publication &&
+        !publication.legacyBaseline &&
         id &&
         !replacing &&
         preview === undefined &&
@@ -93,6 +94,15 @@ export function captureLibraryHistory(
         db.exec(input);
         db.exec(resolveVersions);
         db.exec(capture);
+        // 旧会话的独立起点也是身份证明。只接纳原历史中与当前检查点逐字节相同的快照。
+        if (publication?.legacyBaseline && id)
+          db.prepare(`INSERT INTO content_history_versions(id,document_id,version_key,checkpoint,metadata,state)
+            SELECT json_array(n.document_id,n.version_key),n.document_id,n.version_key,1,n.metadata,p.state
+            FROM temp.history_input n JOIN temp.history_payload p USING(document_id,sequence)
+            WHERE n.document_id=? AND n.checkpoint=n.sequence AND json_extract(n.metadata,'$.kind')='baseline'
+              AND n.version_key='observed-base:'||json_array(n.native_id,?,n.metadata) AND p.state=?
+              AND NOT EXISTS(SELECT 1 FROM content_history_versions v WHERE v.document_id=n.document_id)
+            LIMIT 1`).run(id, publication.stateHash, publication.legacyBaseline);
         for (const { document_id } of selectedDocuments())
           hydrateHistoryDependencies(db, document_id);
         db.exec(

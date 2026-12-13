@@ -33,10 +33,15 @@ export function prepareContentHistory(
       !Buffer.from(Y.encodeStateAsUpdate(current)).equals(Buffer.from(before))
     )
       return false;
+    const identity = readDocumentIdentity(current);
     activationDiagnostics()?.at("history-archive");
     captureLibraryHistory(db, runtime.store, documentId, false, undefined, {
       contentId,
       stateHash: checkpoint.hash,
+      legacyBaseline:
+        identity.documentId !== documentId && /^local:[a-f0-9]{64}$/.test(identity.documentId)
+          ? checkpoint.state
+          : undefined,
     });
     activationDiagnostics()?.at("history-inventory");
     return databaseModule.replicaIncludes(

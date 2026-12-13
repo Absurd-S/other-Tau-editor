@@ -305,6 +305,14 @@ export interface ReplicaStoreOptions {
     checkpoint?: ReplicaCheckpointSource
   ) => Promise<readonly ReplicationProfile[]>;
   readonly initialization?: "create" | "resume";
+  /** 首次创建的隔离计划必须与复制元数据在同一主库事务安装。 */
+  readonly preparedBaseline?: {
+    readonly result: ReplicaBackgroundPlan;
+    readonly mirror: ReplicaDriver;
+    readonly scope?: string;
+    readonly zone: number;
+    install(commit: () => void): void;
+  };
   readonly onReconcileNeeded?: () => void;
   readonly incrementalPlanner?: ReplicaIncrementalPlanner;
   readonly backgroundPlan?: (
@@ -458,6 +466,7 @@ export class ReplicaStore {
   #closed = false;
   #batchPending?: Promise<unknown>;
   #reconciledStamp: string | undefined;
+  #captureOnly = false;
   #failedReplay?: { stamp: string; error: ReplicaApplyError };
   readonly #verificationScope: (() => string) | undefined;
   readonly #openedScope: string | undefined;
@@ -822,6 +831,30 @@ export class ReplicaStore {
       }
       if (!sameBytes(existing.materialized, ROW_STORAGE_FORMAT))
         throw new Error("REPLICA_STORAGE_DAMAGED: 不支持开发期同步行格式，原资料保留");
+      return store;
+    }
+    if (options.preparedBaseline) {
+      const { result, mirror, install, scope, zone } = options.preparedBaseline;
+      if (
+        checkpoint ||
+        options.initialization !== "create" ||
+        result.events ||
+        result.prepared.rowsChanged ||
+        result.prepared.outcomesChanged
+      )
+        throw new Error("REPLICA_PLAN_INVALID: 首次基线不能包含待回放的变更");
+      install(() => {
+        if (!driver.db.inTransaction) throw new Error("REPLICA_PLAN_INVALID");
+        const state = store.state();
+        if (
+          state.source_id !== configuration.source ||
+          state.actor_id !== configuration.actor ||
+          state.epoch !== configuration.epoch ||
+          state.profile_hash !== profile.hash
+        )
+          throw new Error("REPLICA_PROFILE_CHANGED");
+        store.adoptBackgroundPlan(result, mirror, driver.stamp(), scope, zone);
+      });
       return store;
     }
     if (checkpoint && "pages" in checkpoint) {
@@ -1639,6 +1672,25 @@ export class ReplicaStore {
   ): T {
     return this.writeTransaction(body, admit, false);
   }
+  /** 开库回放受阻时只接纳经核验的本机事实。事件、绑定及发件原件仍与业务写入同事务提交。 */
+  prepareLocalCapture(): void {
+    this.driver.db.transaction(() => {
+      this.verifyStoredFacts();
+      this.#verifiedFactsStamp = this.driver.stamp();
+    })();
+    this.#reconciledStamp = undefined;
+    this.#projections.invalidate();
+    this.#captureOnly = true;
+  }
+
+  async resumeLocalCapture(): Promise<void> {
+    if (!this.#captureOnly) return;
+    await this.reconcileRemote({ retryFailed: true });
+    if (this.#reconciledStamp !== this.driver.stamp() || this.#projections.pending)
+      throw new Error("REPLICA_PLAN_STALE");
+    this.#captureOnly = false;
+  }
+
   /** 原生捕获只提交元数据，远端事实必须留给包含物理变更的接收提交。 */
   applyCaptured(bytes: Uint8Array): void {
     this.writeTransaction(() => this.driver.applyCaptured(bytes), undefined, true);
@@ -1796,7 +1848,7 @@ export class ReplicaStore {
 
   /** 回调必须可重复执行且只有事务内 SQL 副作用。试写完整回滚，等待线程期间不持有写锁。 */
   async writeBatch<T>(body: (db: Database.Database, preview?: boolean) => T): Promise<T> {
-    if (this.#depth || this.driver.db.inTransaction) return this.write(body);
+    if (this.#captureOnly || this.#depth || this.driver.db.inTransaction) return this.write(body);
     // 同库批量操作串行生成候选，普通事务可以在等待期间继续提交。
     while (this.#batchPending) await this.#batchPending.catch(() => undefined);
     if (this.#closed) throw new Error("REPLICA_PLAN_CANCELLED");
@@ -1928,6 +1980,7 @@ export class ReplicaStore {
     // 已核验的物化行可继续捕获本机修改，尚未安装的收件由后台按逻辑时钟重放。
     const beforeWrite = this.driver.stamp();
     const background =
+      !this.#captureOnly &&
       this.#backgroundPlan &&
       this.#onReconcileNeeded &&
       !captured &&
@@ -1936,7 +1989,7 @@ export class ReplicaStore {
       !this.applyingMaintenance &&
       this.#factMirror &&
       this.#verifiedFactsStamp === beforeWrite;
-    if (captured) {
+    if (captured || this.#captureOnly) {
       this.driver.db.transaction(() => this.verifyStoredFacts())();
       this.#verifiedFactsStamp = this.driver.stamp();
     } else if (!background) this.reconcileForWrite("before-write");
@@ -1964,6 +2017,7 @@ export class ReplicaStore {
         throw new Error("复制事务要求启用外键");
       const state = this.state();
       const canSettle =
+        !this.#captureOnly &&
         !captured &&
         (!background || this.#reconciledStamp === beforeWrite) &&
         !this.driver.db
@@ -2020,13 +2074,15 @@ export class ReplicaStore {
         }
         timing.persistMs = lap();
         // 本机原件接管还会新增未发生SQL改写的事实，需要完整刷新派生读取。
-        projected = this.#projections.apply(retainedBindings.length ? undefined : changes, bytes);
+        if (!this.#captureOnly)
+          projected = this.#projections.apply(retainedBindings.length ? undefined : changes, bytes);
         timing.projectionMs = lap();
         confirmAdmission = this.#admissions.prepare(
           codecAdmissionChanges(this.profile, this.driver.inspect(this.driver.take()))
         );
         timing.admissionMs = lap();
-        this.#publicationQueue?.flush(undefined, captured ? event?.id : undefined);
+        if (!this.#captureOnly)
+          this.#publicationQueue?.flush(undefined, captured ? event?.id : undefined);
         if (admit) {
           const readOnly = Boolean(this.driver.db.pragma("query_only", { simple: true }));
           try {
@@ -2070,7 +2126,7 @@ export class ReplicaStore {
       throw error;
     }
     const commitMs = lap();
-    this.#projections.complete();
+    if (!this.#captureOnly) this.#projections.complete();
     confirmAdmission?.();
     if (verifiedStamp) this.#reconciledStamp = verifiedStamp;
     if (writtenStamp) this.#verifiedFactsStamp = writtenStamp;
@@ -2122,7 +2178,7 @@ export class ReplicaStore {
       ]);
     if (background) {
       if (!verifiedStamp && writtenStamp !== beforeWrite) this.#onReconcileNeeded?.();
-    } else if (!captured) this.reconcileForWrite("after-write");
+    } else if (!captured && !this.#captureOnly) this.reconcileForWrite("after-write");
     return result;
   }
   frames(): Uint8Array[] {
@@ -3124,51 +3180,54 @@ export class ReplicaStore {
     const zone = new Date().getTimezoneOffset();
     const verified = this.#verifiedFactsStamp === stamp && !!this.#factMirror;
     const { result, mirror } = await this.#backgroundPlan(this, verified, progress);
-    let adopted = false;
     try {
       await yieldToHost();
-      if (
-        !this.driver.db.open ||
-        this.driver.stamp() !== stamp ||
-        this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name)) ||
-        result.profile !== this.profile.hash ||
-        canonicalJson(result.configuration) !== canonicalJson(this.configuration) ||
-        result.prepared.revision !== this.state().revision
-      )
-        throw new Error("REPLICA_PLAN_STALE: 规划期间资料库发生变化，保留输入并重试");
-      this.#factMirror?.close();
-      this.#factMirror = mirror;
-      adopted = true;
-      this.#verifiedFactsStamp = stamp;
-      this.#admissions.restore(result.admissions);
-      this.#replay = { ...this.#replay, mode: "full", events: result.events };
-      const token = Object.freeze({ prepared: true } as const);
-      this.#prepared.set(token, {
-        ...result.prepared,
-        stamp,
-        changeset: Buffer.from(result.prepared.changeset),
-      });
-      const current =
-        result.projectionsCurrent &&
-        scope &&
-        this.#verificationScope?.() === scope &&
-        new Date().getTimezoneOffset() === zone;
-      if (current) this.#projections.complete();
-      try {
-        if (this.commit(token) === "stale")
-          throw new Error("REPLICA_PLAN_STALE: 提交前资料库已变化");
-        if (
-          scope &&
-          this.#verificationScope?.() === scope &&
-          new Date().getTimezoneOffset() === zone
-        )
-          this.#projectionScope = scope + ":" + zone;
-      } catch (error) {
-        if (current) this.#projections.invalidate();
-        throw error;
-      }
+      this.adoptBackgroundPlan(result, mirror, stamp, scope, zone);
     } finally {
-      if (!adopted) mirror.close();
+      if (this.#factMirror !== mirror) mirror.close();
+    }
+  }
+
+  private adoptBackgroundPlan(
+    result: ReplicaBackgroundPlan,
+    mirror: ReplicaDriver,
+    stamp: string,
+    scope: string | undefined,
+    zone: number
+  ) {
+    if (
+      !this.driver.db.open ||
+      this.driver.stamp() !== stamp ||
+      this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name)) ||
+      result.profile !== this.profile.hash ||
+      canonicalJson(result.configuration) !== canonicalJson(this.configuration) ||
+      result.prepared.revision !== this.state().revision
+    )
+      throw new Error("REPLICA_PLAN_STALE: 规划期间资料库发生变化，保留输入并重试");
+    this.#factMirror?.close();
+    this.#factMirror = mirror;
+    this.#verifiedFactsStamp = stamp;
+    this.#admissions.restore(result.admissions);
+    this.#replay = { ...this.#replay, mode: "full", events: result.events };
+    const token = Object.freeze({ prepared: true } as const);
+    this.#prepared.set(token, {
+      ...result.prepared,
+      stamp,
+      changeset: Buffer.from(result.prepared.changeset),
+    });
+    const current =
+      result.projectionsCurrent &&
+      scope &&
+      this.#verificationScope?.() === scope &&
+      new Date().getTimezoneOffset() === zone;
+    if (current) this.#projections.complete();
+    try {
+      if (this.commit(token) === "stale") throw new Error("REPLICA_PLAN_STALE: 提交前资料库已变化");
+      if (scope && this.#verificationScope?.() === scope && new Date().getTimezoneOffset() === zone)
+        this.#projectionScope = scope + ":" + zone;
+    } catch (error) {
+      if (current) this.#projections.invalidate();
+      throw error;
     }
   }
 

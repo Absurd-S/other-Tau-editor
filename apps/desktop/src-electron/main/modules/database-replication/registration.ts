@@ -347,22 +347,17 @@ async function register(input: RegistrationInput): Promise<ReplicaRegistration> 
         database.name !== ":memory:"
       ) {
         check();
-        const capture = prepareReplicaDatabaseConnection(database);
-        try {
-          await runActivationWorker(
-            {
-              kind: "prepare",
-              file: database.name,
-              source: sourceId,
-              schemaVersion: Number(cookie),
-              policies,
-            },
-            input.activation
-          );
-          check();
-        } finally {
-          capture.finish(false);
-        }
+        await runActivationWorker(
+          {
+            kind: "prepare",
+            file: database.name,
+            source: sourceId,
+            schemaVersion: Number(cookie),
+            policies,
+          },
+          input.activation
+        );
+        check();
       } else if (preparation) {
         const driver = new ReplicaDriver({}, database);
         try {
@@ -397,52 +392,7 @@ async function register(input: RegistrationInput): Promise<ReplicaRegistration> 
           ([, connection]) => replicaDatabasePhysicalConnection(connection) === database
         )?.[0];
         if (!name) throw new Error("正文准备所属资料库未连接，原材料保留");
-        trace?.phase("content");
-        const { getLocalContentRuntime } = await import("../content-runtime/composition");
-        const runtime = getLocalContentRuntime(name);
-        const total = Number(
-          database.prepare("SELECT count(*) FROM contents WHERE id>0").pluck().get()
-        );
-        let after = 0,
-          completed = 0;
-        trace?.progress(completed, total);
-        input.onProgress?.({ stage: "preparing-content", completed, total });
-        while (true) {
-          const page = await runtime.prepareContentPage(
-            { db: input.database, name },
-            {
-              after,
-              limit: 16,
-              check,
-              prepareResources: Boolean(
-                policies.resource_blobs && (policies.resource_blobs.scope ?? "fact") === "fact"
-              ),
-            }
-          );
-          check();
-          const unresolved = page.results.find(
-            result =>
-              result.status === "failed" ||
-              result.status === "pending" ||
-              (result.status === "prepared" && result.pending)
-          );
-          if (unresolved) {
-            trace?.pageBlocked(unresolved.contentId);
-            throw new Error(
-              `REPLICA_BASELINE_NOT_READY: 正文 ${unresolved.contentId} 尚未完成准备，原材料保留${unresolved.status === "failed" ? `：${unresolved.error}` : ""}`
-            );
-          }
-          completed += page.results.length;
-          trace?.progress(completed, total);
-          input.onProgress?.({
-            stage: "preparing-content",
-            completed,
-            total: !page.hasMore ? completed : completed < total ? total : undefined,
-          });
-          if (!page.hasMore) break;
-          after = page.after;
-          await setImmediate();
-        }
+        await prepareRegistrationContent(name, input.database, policies, check, input.onProgress);
       }
     });
   trace?.phase("operation-counts");
@@ -465,6 +415,60 @@ async function register(input: RegistrationInput): Promise<ReplicaRegistration> 
   assertMainReplicaRegistration(database, registration);
   trace?.registered(registration.sourceId, registration.epoch);
   return registration;
+}
+
+async function prepareRegistrationContent(
+  name: string,
+  database: Database.Database,
+  policies: ReturnType<NonNullable<DesktopReplicaRegistration["policies"]>>,
+  check: () => void,
+  onProgress?: RegistrationInput["onProgress"]
+) {
+  const trace = activationDiagnostics();
+  trace?.phase("content");
+  const { getLocalContentRuntime } = await import("../content-runtime/composition");
+  const runtime = getLocalContentRuntime(name);
+  const total = Number(database.prepare("SELECT count(*) FROM contents WHERE id>0").pluck().get());
+  let after = 0,
+    completed = 0;
+  trace?.progress(completed, total);
+  onProgress?.({ stage: "preparing-content", completed, total });
+  while (true) {
+    const page = await runtime.prepareContentPage(
+      { db: database, name },
+      {
+        after,
+        limit: 16,
+        check,
+        prepareResources: Boolean(
+          policies.resource_blobs && (policies.resource_blobs.scope ?? "fact") === "fact"
+        ),
+      }
+    );
+    check();
+    const unresolved = page.results.find(
+      result =>
+        result.status === "failed" ||
+        result.status === "pending" ||
+        (result.status === "prepared" && result.pending)
+    );
+    if (unresolved) {
+      trace?.pageBlocked(unresolved.contentId);
+      throw new Error(
+        `REPLICA_BASELINE_NOT_READY: 正文 ${unresolved.contentId} 尚未完成准备，原材料保留${unresolved.status === "failed" ? `：${unresolved.error}` : ""}`
+      );
+    }
+    completed += page.results.length;
+    trace?.progress(completed, total);
+    onProgress?.({
+      stage: "preparing-content",
+      completed,
+      total: !page.hasMore ? completed : completed < total ? total : undefined,
+    });
+    if (!page.hasMore) break;
+    after = page.after;
+    await setImmediate();
+  }
 }
 
 async function upgradeDesktopReplicaRegistration(
@@ -676,6 +680,13 @@ export async function restoreDesktopReplicaRegistration(input: {
     input.policies
   );
   if (!inspected) return false;
+  // 没有基线的创建意图可在设置里重新准备，普通开库不重试上次失败的启用。
+  if (
+    input.migrateSchema &&
+    !inspected.initialized &&
+    inspected.registration.initialization === "create"
+  )
+    return false;
   input.assertCurrentSchema();
   rememberMainReplicaProfile(database, inspected.profile);
   let registration = inspected.registration;
@@ -733,6 +744,8 @@ export async function restoreDesktopReplicaRegistration(input: {
     validateConnection: database => {
       assertMainReplicaRegistration(database, registration, inspected.profile.hash);
     },
+    repairContent: (db, check) =>
+      prepareRegistrationContent(input.name, db, inspected.policies, check),
     async ready() {
       if (!assertMainReplicaRegistration(database, registration, inspected.profile.hash))
         throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 登记基线未就绪，禁止发布");

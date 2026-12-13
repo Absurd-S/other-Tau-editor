@@ -43,7 +43,7 @@ import Database from "better-sqlite3";
 import type { IpcMainInvokeEvent, ipcMain } from "electron";
 import * as Y from "yjs";
 import { dirname, join, resolve } from "node:path";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
 import {
   NodeTree,
@@ -77,7 +77,13 @@ import {
 } from "../../main/modules/database-replication/content-validation";
 import { ContentDocumentTable } from "../../main/modules/tables/content-document";
 import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
-import { LibraryHistory } from "../../main/modules/content-runtime/library-history";
+import { tmpdir } from "node:os";
+import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
+import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
+import {
+  captureLibraryHistory,
+  LibraryHistory,
+} from "../../main/modules/content-runtime/library-history";
 import { compressHistoryPayload } from "../../main/modules/history-payload";
 import { retainLibraryHistory } from "../../main/modules/content-runtime/history-retention";
 import { localContentHistoryId } from "../../main/modules/collaboration/session-identity";
@@ -100,6 +106,167 @@ const { peer, create, documentId, localContent, hash } = contentResourceFixture(
   host,
   cleanup,
   true
+);
+it.each(["stable", "legacy", "unverified", "recovery"])(
+  "首次启用在基线提交前拒绝只有回执的旧身份并保留本机写入（%s）",
+  async kind => {
+    // 旧版允许只有本机回执的正文提交基线，随后在开库投影失败。
+    const db = new Database(":memory:");
+    ensureMainSchema(db);
+    validateNoteConnection(db, false);
+    const policies = noteValidationPolicies(readReplicationCatalog(db), true, true);
+    const doc = await createTestDocument(
+      {
+        title: "",
+        bannerBg: "",
+        bannerPosition: "center",
+        content: [{ type: "paragraph", collabId: "p", children: [{ text: "配对前的正文" }] }],
+      },
+      {
+        documentId: kind === "stable" ? "card-body" : `local:${"a".repeat(64)}`,
+        baselineId: "initial",
+        epoch: 0,
+      }
+    );
+    db.exec(`INSERT INTO contents(id,create_time,update_time) VALUES(42,10,20);
+    INSERT INTO articles(title,create_time,update_time,content_id) VALUES('',10,20,42); DELETE FROM content_document_intents;
+    INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision) VALUES(42,'card-body',4,'[]','rev')`);
+    const archived = Buffer.from(Y.encodeStateAsUpdate(doc));
+    doc.destroy();
+    const digest = hash(archived);
+    db.prepare("INSERT INTO content_document_states VALUES(42,'rev',?,?)").run(digest, archived);
+    db.prepare("INSERT INTO content_document_history_receipts VALUES(42,?)").run(digest);
+    const source = String(db.prepare("SELECT source_id FROM library_identity").pluck().get());
+    const configuration = { source, actor: "owner", epoch: "initial" };
+    const repair = (connection: Database.Database) => {
+      const directory = mkdtempSync(join(tmpdir(), "replica-history-"));
+      const cache = new CollaborationLocalStore(directory);
+      try {
+        cache.history.importVersion(JSON.stringify([source, "card-body"]), {
+          entry: {
+            sequence: 0,
+            operationId: "baseline:0",
+            time: 1,
+            actorId: "",
+            actorName: "",
+            kind: "baseline",
+          },
+          revision: digest,
+          checkpoint: 0,
+          storage: [archived.toString("base64")],
+        });
+        captureLibraryHistory(connection, cache, "card-body", false, undefined, {
+          contentId: 42,
+          stateHash: digest,
+          legacyBaseline: archived,
+        });
+        new HistoryResourceSets(connection).prepare("card-body");
+      } finally {
+        cache.db.close();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    };
+    if (kind === "legacy") repair(db);
+    if (kind === "recovery") {
+      const old = await ReplicaStore.open(
+        new ReplicaDriver({}, db),
+        configuration,
+        policies,
+        undefined,
+        undefined,
+        desktopReplicaCodecs
+      );
+      old.close({ keepDatabase: true });
+      const desktop = new DesktopReplicaHost(() => undefined);
+      cleanup.push(() => desktop.close("library"));
+      desktop.register("library", {
+        configuration,
+        policies: () => policies,
+        join: false,
+        schemaRevision: 1,
+        resourceDirectory: join(tmpdir(), randomUUID()),
+        validateConnection: () => undefined,
+        storeOptions: { initialization: "resume" },
+        repairContent: async connection => repair(connection),
+        provider: async () => {
+          throw new Error("offline");
+        },
+      });
+      const ordinary = await desktop.open(
+        "library",
+        db,
+        { databaseName: "library", connectionId: "local" },
+        { allowLocalAfterRollback: true }
+      );
+      expect(desktop.status("library").error).toContain("REPLICA_CONTENT_LEGACY_PROOF_MISSING");
+      ordinary.prepare("UPDATE articles SET update_time=99 WHERE content_id=42").run();
+      const event = ordinary.prepare("SELECT event_id FROM replica_outbox").pluck().get();
+      expect(typeof event).toBe("string");
+      await desktop.retryActivation("library");
+      expect(desktop.status("library").phase).toBe("stopped");
+      expect(
+        ordinary.prepare("SELECT update_time FROM articles WHERE content_id=42").pluck().get()
+      ).toBe(99);
+      expect(
+        ordinary.prepare("SELECT event_id FROM replica_outbox WHERE event_id=?").pluck().get(event)
+      ).toBe(event);
+      return;
+    }
+    const opening = ReplicaStore.open(
+      new ReplicaDriver({}, db),
+      { source, actor: "owner", epoch: "initial" },
+      policies,
+      undefined,
+      undefined,
+      desktopReplicaCodecs,
+      {
+        ...mainReplicaStoreOptions(policies, { content: contentReplicaProjection }),
+        initialization: "create",
+      }
+    );
+    if (kind === "unverified") {
+      await expect(opening).rejects.toThrow("REPLICA_CONTENT_LEGACY_PROOF_MISSING");
+      expect(db.prepare("SELECT 1 FROM replica_state").get()).toBeUndefined();
+      db.prepare("UPDATE articles SET title='edited' WHERE content_id=42").run();
+      expect(db.prepare("SELECT title FROM articles WHERE content_id=42").pluck().get()).toBe(
+        "edited"
+      );
+      db.close();
+      return;
+    }
+    const owner = await opening;
+    cleanup.push(() => owner.close());
+    await owner.prepareOpening(async () => undefined);
+    if (kind === "legacy") {
+      const edited = new Y.Doc({ gc: false });
+      Y.applyUpdate(edited, archived);
+      edited.getMap("meta").set("title", "本机改动");
+      const next = Buffer.from(Y.encodeStateAsUpdate(edited));
+      edited.destroy();
+      owner.write(connection => {
+        connection
+          .prepare("UPDATE content_document_states SET state=?,state_hash=? WHERE content_id=42")
+          .run(next, hash(next));
+      });
+      expect(
+        db
+          .prepare("SELECT state_hash FROM content_document_states WHERE content_id=42")
+          .pluck()
+          .get()
+      ).toBe(hash(next));
+      expect(
+        db
+          .prepare(
+            "SELECT actor,sequence FROM replica_events JOIN replica_outbox ON id=event_id JOIN replica_publication_pending USING(event_id)"
+          )
+          .all()
+      ).toEqual([{ actor: "owner", sequence: 1n }]);
+      expect(owner.frames()).toEqual([]);
+    }
+    expect(owner.profile.hash).toBe(
+      db.prepare("SELECT profile_hash FROM replica_state").pluck().get()
+    );
+  }
 );
 it.each(["stable", "legacy", "unverified"])(
   "配对提交时还原卡片正文，旧会话须有同一正文的完整历史证明（%s）",

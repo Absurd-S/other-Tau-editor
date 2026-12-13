@@ -6,7 +6,7 @@ import type { ReplicaRollupSnapshot } from "@tau/database-replication/rollup-mai
 import type { TablePolicy } from "@tau/db-schema/replication";
 
 /** 按页备份，期间的任何并发提交都会使本次副本失效。 */
-export async function backupDesktopRollup(source: ReplicaStore, check: () => void) {
+export async function backupDesktopRollup(source: Pick<ReplicaStore, "driver">, check: () => void) {
   check();
   const directory = await mkdtemp(join(tmpdir(), "tau-replica-rollup-"));
   const close = () => rm(directory, { recursive: true, force: true });

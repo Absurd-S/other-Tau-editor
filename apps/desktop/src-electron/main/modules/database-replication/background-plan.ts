@@ -7,7 +7,7 @@ import { backupDesktopRollup } from "./rollup-snapshot";
 import { runActivationWorker } from "./activation-worker";
 
 // 只接管工作线程生成的私有事实镜像，避免把整份资料库从线程消息复制回主进程。
-class PlanningMirror extends ReplicaDriver {
+export class PlanningMirror extends ReplicaDriver {
   constructor(
     file: string,
     private readonly release: () => Promise<void>

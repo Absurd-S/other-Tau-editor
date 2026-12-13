@@ -4,7 +4,7 @@ import type Database from "better-sqlite3";
 import { createHash } from "../crypto";
 import type { Buffer } from "../bytes";
 import * as Y from "yjs";
-import { readDocumentIdentity, readNodeDocument, type ContentNode } from "@tau/collaboration";
+import { readNodeDocument, type ContentNode } from "@tau/collaboration";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import { canonicalJson, sqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
 import { createContentDocumentTable } from "./content-document";
@@ -18,7 +18,7 @@ import {
 import { withReplicaInstallScope } from "../install-scope";
 import { historyReplicaProjection } from "./history-projection";
 import { diaryContentProjection } from "./diary-content-projection";
-import { contentObservationTables } from "./content-publication";
+import { contentObservationTables, contentIdentityCheck } from "./content-publication";
 
 const documents = createContentDocumentTable({
   assertResources() {
@@ -79,15 +79,7 @@ export function contentReplicaProjection(
     db.prepare(`SELECT 1 FROM "${table.name}" WHERE content_id=? LIMIT 1`)
   );
   const history = historyReplicaProjection(db, profile);
-  // 旧桌面会话把本机哈希写入 Yjs 身份。只有同一正文已通过历史回放校验的完整状态才能作证。
-  const archivedState = profile.tables.some(
-    table =>
-      table.name === "content_history_resources" &&
-      table.fields.some(field => field.codec === "history-resources@1")
-  )
-    ? db.prepare(`SELECT 1 FROM content_history_versions v JOIN content_history_resources r ON r.version_id=v.id
-    WHERE v.document_id=? AND json_extract(r.data,'$.stateHash')=? LIMIT 1`)
-    : undefined;
+  const identityIssue = contentIdentityCheck(db, profile);
   const diary = diaryContentProjection(db, profile);
   // 投影批次中的所有正文共用连接和 SQL，动态契约列表只保留有限种参数长度。
   const statements = new Map<string, Database.Statement>();
@@ -265,15 +257,18 @@ export function contentReplicaProjection(
         const doc = new Y.Doc({ gc: false });
         try {
           Y.applyUpdate(doc, rawState);
-          const { documentId } = readDocumentIdentity(doc);
+          const issue = identityIssue(doc, row.document_id, hash);
+          // 本机编辑先提交正文，历史随后归档。未获证明时保留既有本机投影，发布端仍须等待证明。
           if (
-            doc.store.pendingStructs ||
-            doc.store.pendingDs ||
-            (documentId !== row.document_id &&
-              (!/^local:[a-f0-9]{64}$/.test(documentId) ||
-                !archivedState?.get(row.document_id, hash)))
+            source === "capture" &&
+            row.state_hash === hash &&
+            row.projection_revision === row.revision &&
+            (issue === "REPLICA_CONTENT_LEGACY_PROOF_MISSING" ||
+              issue === "REPLICA_CONTENT_HISTORY_HASH_MISMATCH")
           )
-            throw new Error("复制正文的完整结构或稳定身份不匹配，原输入保留");
+            continue;
+          if (issue)
+            throw new Error(`${issue}: 正文 ${contentId} 完整结构或稳定身份不匹配，原输入保留`);
           const snapshot = readNodeDocument(doc);
           const contracts = doc.getMap("node-tree:contracts").toJSON() as ContentContractDictionary;
           if (!pending)
