@@ -5,10 +5,12 @@ import { DndProvider } from "react-dnd";
 import { HTML5Backend } from "react-dnd-html5-backend";
 import { Editor, createEditorKit, type EditorRef } from "@tau/editor";
 import { I18nRuntimeProvider } from "@tau/i18n/react";
-import { expect, it, vi } from "vitest";
+import { createEditor, Transforms } from "slate";
+import { beforeEach, expect, it, vi } from "vitest";
 import { desktopI18n, desktopLocaleSource } from "@/app/i18n/runtime";
 import type { Whiteboard, WhiteboardContent } from "@/types";
 import whiteboardExtension from "..";
+import blockPanelItems from "../block-panel-items";
 import SelectWhiteboardContentModal from "../components/SelectWhiteboardContentModal";
 import type { BoardCanvas } from "@/features/whiteboards/components/BoardCanvas";
 
@@ -24,9 +26,6 @@ vi.mock("@/features/whiteboards/components/BoardCanvas", () => ({
     io.renders(props);
     return <div data-embedded-canvas />;
   },
-}));
-vi.mock("@/features/shared/whiteboard/DesktopPageSchematic", () => ({
-  DesktopPageSchematic: () => null,
 }));
 vi.mock("@/components/LocalImage", () => ({ default: () => null }));
 
@@ -55,6 +54,18 @@ const board: Whiteboard = {
   createTime: 1,
   updateTime: 2,
 };
+
+beforeEach(() => {
+  const scroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTo");
+  Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+    configurable: true,
+    value: () => undefined,
+  });
+  return () => {
+    if (scroll) Object.defineProperty(HTMLElement.prototype, "scrollTo", scroll);
+    else Reflect.deleteProperty(HTMLElement.prototype, "scrollTo");
+  };
+});
 
 it("嵌入白板换语保留同一编辑器与画布载体，不重新读取或写回视口", async () => {
   const locale = desktopLocaleSource.getSnapshot();
@@ -162,13 +173,24 @@ it("进入和退出全屏保留同一画布实例，退出后返回原嵌入位�
   }
 });
 
+it("从块菜单引用带缩略图的白板时可选中白板并插入当前页", async () => {
+  // 无封面且首页有内容时，选择器会在独立弹窗中查询缩略图所需的元素定义。
+  const preview = { ...page, data: { ...page.data, children: [{ id: "box", type: "rect" }] } };
+  io.list.mockResolvedValueOnce([{ ...board, whiteboardContentList: [preview] }]);
+  const editor = createEditor();
+  editor.children = [{ type: "paragraph", children: [{ type: "formatted", text: "" }] }];
+  Transforms.select(editor, { path: [0, 0], offset: 0 });
+  const reference = blockPanelItems.find(item => item.id === "host.whiteboard.reference");
+  await act(async () => reference?.onClick?.(editor));
+  const candidate = document.querySelector<HTMLButtonElement>('[role="option"]');
+  if (!candidate) throw new Error("白板选择器未显示候选项");
+  await act(async () => candidate.click());
+  expect(editor.children[0]).toMatchObject({ type: "whiteboard", whiteboardContentId: page.id });
+  expect(candidate.isConnected).toBe(false);
+});
+
 it("引用白板筛选和进行中确认跨语不重取、不重置，原页面数据只提交一次", async () => {
   const locale = desktopLocaleSource.getSnapshot();
-  const scroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTo");
-  Object.defineProperty(HTMLElement.prototype, "scrollTo", {
-    configurable: true,
-    value: () => undefined,
-  });
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -227,7 +249,5 @@ it("引用白板筛选和进行中确认跨语不重取、不重置，原页面�
     await act(async () => root.unmount());
     container.remove();
     desktopLocaleSource.setLocale(locale);
-    if (scroll) Object.defineProperty(HTMLElement.prototype, "scrollTo", scroll);
-    else Reflect.deleteProperty(HTMLElement.prototype, "scrollTo");
   }
 });
