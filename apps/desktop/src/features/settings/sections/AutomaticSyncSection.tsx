@@ -424,7 +424,7 @@ export function AutomaticSyncSection({
     if (isRealtimeConnected)
       return {
         title: t("automatic.realtimeConnected"),
-        desc: t("automatic.realtimeConnectedDesc"),
+        desc: undefined,
       };
     if (isRealtimeDegraded)
       return {
@@ -490,41 +490,42 @@ export function AutomaticSyncSection({
     };
   })();
 
-  const statusMetaLine = [
-    providerTitle,
-    statusDisplay.desc,
-    lastCheckedText ? t("automatic.lastChecked", { time: lastCheckedText }) : undefined,
-    lastSyncedText ? t("automatic.lastSynced", { time: lastSyncedText }) : undefined,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const timeMeta = lastSyncedText
+    ? t("automatic.lastSynced", { time: lastSyncedText })
+    : lastCheckedText
+      ? t("automatic.lastChecked", { time: lastCheckedText })
+      : undefined;
+
+  const statusMetaLine = [providerTitle, statusDisplay.desc, timeMeta].filter(Boolean).join(" · ");
 
   return (
     <>
       {/* 1. 运行状态（紧凑头行 + 右侧精简动作条，常态不堆叠诊断按钮） */}
       <SettingsGroup bare>
-        <Panel pad="none" className="rounded-[14px] px-4 py-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-3">
+        <Panel pad="none" className="rounded-[16px] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3.5">
+            <div className="flex min-w-0 items-center gap-3.5">
               <span
                 className={cn(
-                  "grid size-9 shrink-0 place-items-center rounded-[10px]",
+                  "grid size-10 shrink-0 place-items-center rounded-[11px]",
                   heroIcon.tone
                 )}
               >
                 {heroIcon.node}
               </span>
               <div className="min-w-0">
-                <p role="status" className="text-tau-body-lg text-ink-1 font-semibold">
+                <p role="status" className="text-tau-body-lg text-ink-1 leading-snug font-semibold">
                   {statusDisplay.title}
                 </p>
                 {statusMetaLine && (
-                  <p className="text-tau-meta text-ink-2 mt-0.5 tabular-nums">{statusMetaLine}</p>
+                  <p className="text-tau-sm text-ink-2 mt-0.5 truncate tabular-nums">
+                    {statusMetaLine}
+                  </p>
                 )}
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
               {phase === "error" && registration.enabled && (
                 <Button
                   variant="primary"
@@ -585,10 +586,14 @@ export function AutomaticSyncSection({
             </div>
           </div>
 
-          <ReplicaProgress progress={status?.runtime.progress} />
+          {status?.runtime.progress && (
+            <div className="border-line-2 mt-4 border-t pt-4">
+              <ReplicaProgress progress={status.runtime.progress} />
+            </div>
+          )}
 
           {failure !== undefined && (
-            <div className="bg-danger-soft text-ink-1 mt-3 space-y-2 rounded-[10px] px-3 py-2.5">
+            <div className="bg-danger-soft text-ink-1 mt-4 space-y-2.5 rounded-[12px] px-3.5 py-3">
               <p role="alert" className="text-tau-meta leading-relaxed">
                 {String(failure).includes("REPLICA_BACKUP_FAILED")
                   ? t("automatic.backupFailed")
@@ -626,12 +631,12 @@ export function AutomaticSyncSection({
             </div>
           )}
 
-          <dl className="border-line-2 mt-3.5 grid grid-cols-3 gap-4 border-t pt-3">
+          <dl className="border-line-2 mt-4 grid grid-cols-3 gap-4 border-t pt-4">
             <div className="min-w-0">
               <dt className="text-tau-sm text-ink-3">{t("automatic.statPending")}</dt>
               <dd
                 className={cn(
-                  "text-tau-body mt-0.5 font-semibold",
+                  "text-tau-body mt-1 font-semibold",
                   status?.runtime.pendingLocal
                     ? "text-accent-text"
                     : confirmed
@@ -648,7 +653,7 @@ export function AutomaticSyncSection({
             </div>
             <div className="min-w-0">
               <dt className="text-tau-sm text-ink-3">{t("automatic.statDevices")}</dt>
-              <dd className="text-tau-body text-ink-1 mt-0.5 font-semibold tabular-nums">
+              <dd className="text-tau-body text-ink-1 mt-1 font-semibold tabular-nums">
                 {activeDevicesCount > 0
                   ? t("automatic.devicesCount", { amount: activeDevicesCount })
                   : "—"}
@@ -656,7 +661,7 @@ export function AutomaticSyncSection({
             </div>
             <div className="min-w-0">
               <dt className="text-tau-sm text-ink-3">{t("automatic.statTrigger")}</dt>
-              <dd className="text-tau-body text-ink-1 mt-0.5 truncate font-semibold">
+              <dd className="text-tau-body text-ink-1 mt-1 truncate font-semibold">
                 {triggerStatText}
               </dd>
             </div>
