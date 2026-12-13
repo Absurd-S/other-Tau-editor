@@ -207,7 +207,8 @@ export class ReplicaProjections {
     };
     if (before !== undefined) {
       apply();
-      if (this.facts(before) !== this.facts(this.driver.take()))
+      const after = this.driver.take();
+      if (!after.equals(before) && this.facts(before) !== this.facts(after))
         throw new Error("复制派生更新意外修改事实，原事务已拒绝");
     } else {
       this.driver.start(this.profile.tables.map(table => table.name));

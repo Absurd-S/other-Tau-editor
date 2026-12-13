@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { dirname, resolve } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
@@ -133,3 +134,27 @@ export const visible = (store: ReplicaStore) =>
         Object.entries(row.fields).map(([id, field]) => [id, field.value])
       ),
     }));
+
+export async function buildIncrementalReader() {
+  const root = join(__dirname, "../../../output");
+  mkdirSync(root, { recursive: true });
+  const directory = mkdtempSync(join(root, "incremental-reader-"));
+  try {
+    const entry = join(directory, "reader.cjs");
+    const { build } = await import("esbuild");
+    await build({
+      entryPoints: [join(__dirname, "../../main/workers/replica-incremental.worker.ts")],
+      outfile: entry,
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      external: ["better-sqlite3", "electron"],
+      loader: { ".sql": "text" },
+      logOverride: { "empty-import-meta": "silent" },
+    });
+    return { directory, entry };
+  } catch (error) {
+    rmSync(directory, { recursive: true, force: true });
+    throw error;
+  }
+}

@@ -81,30 +81,49 @@ export function createContentPublicationPolicy(
     const historyResources = profile?.tables.some(
       table => table.name === "content_history_resources"
     );
+    // 只复用相同正文解析出的资源编号。附件可在正文不变时到达或被移除，每轮仍在当前事务核对。
+    const resourceIds = new Map<string, readonly string[]>();
     const resourceReady = (state: Uint8Array) => {
       if (!resources) return true;
-      const doc = new Y.Doc({ gc: false });
-      try {
-        Y.applyUpdate(doc, state);
-        const banner = doc.getMap("meta").get("bannerBg");
-        return collectNodeDocumentResources(doc).every(reference =>
-          reference.startsWith(RESOURCE_REFERENCE_PREFIX)
-            ? Boolean(
-                database
-                  .prepare("SELECT 1 FROM resource_blobs WHERE id=?")
-                  .get(resourceReferenceId(reference))
-              )
-            : !reference.startsWith("tau-collab") &&
-              (isSafeResource(reference) ||
-                (reference === banner &&
-                  /^(?:#|[a-z-]+$|(?:rgb|hsl)a?\(|(?:repeating-)?(?:linear|radial|conic)-gradient\(|var\(|url\()/i.test(
-                    reference
-                  ) &&
-                  isSafeResource(reference, "bannerBg")))
-        );
-      } finally {
-        doc.destroy();
+      const digest = createHash("sha256").update(state).digest("hex");
+      let ids = resourceIds.get(digest);
+      if (!ids) {
+        const doc = new Y.Doc({ gc: false });
+        try {
+          Y.applyUpdate(doc, state);
+          const banner = doc.getMap("meta").get("bannerBg");
+          const found: string[] = [];
+          for (const reference of collectNodeDocumentResources(doc)) {
+            if (reference.startsWith(RESOURCE_REFERENCE_PREFIX)) {
+              found.push(resourceReferenceId(reference));
+              continue;
+            }
+            if (reference.startsWith("tau-collab")) return false;
+            if (isSafeResource(reference)) continue;
+            if (
+              reference !== banner ||
+              !/^(?:#|[a-z-]+$|(?:rgb|hsl)a?\(|(?:repeating-)?(?:linear|radial|conic)-gradient\(|var\(|url\()/i.test(
+                reference
+              ) ||
+              !isSafeResource(reference, "bannerBg")
+            )
+              return false;
+          }
+          ids = found;
+          if (ids.length <= 128) {
+            if (resourceIds.size >= 128) {
+              const oldest = resourceIds.keys().next().value;
+              if (oldest) resourceIds.delete(oldest);
+            }
+            resourceIds.set(digest, ids);
+          }
+        } finally {
+          doc.destroy();
+        }
       }
+      if (!ids.length) return true;
+      const exists = database.prepare("SELECT 1 FROM resource_blobs WHERE id=?");
+      return ids.every(id => Boolean(exists.get(id)));
     };
     const localContentId = (scope: string) => {
       const ref: unknown = JSON.parse(scope);

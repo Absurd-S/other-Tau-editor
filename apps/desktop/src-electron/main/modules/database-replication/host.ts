@@ -453,8 +453,9 @@ export class DesktopReplicaHost {
       let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
       let reconciling = false;
       const scheduleReconcile = () => {
-        clearTimeout(reconcileTimer);
+        if (reconcileTimer || opening.planning.signal.aborted) return;
         reconcileTimer = setTimeout(() => {
+          reconcileTimer = undefined;
           const session = this.sessions.get(key(name));
           if (!session || session.store !== store || session.closing) return;
           // 下载由传输轮次统一安装，离线和暂停期间也要处理本机写入解除的等待。

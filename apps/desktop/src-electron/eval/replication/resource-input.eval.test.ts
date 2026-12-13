@@ -1127,6 +1127,17 @@ it("已确认检查点之后迟到的主库与缓存历史仍归档，失败保�
   const policy = contentPublicationPolicy(left.db, left.store.profile);
   const ready = () => left.store.driver.db.transaction(() => policy.ready(scope))();
   expect(ready()).toBe(true);
+  // 正文摘要不变时，原件缺失仍须阻止发布，回滚后可继续发布。
+  const raw = left.store.driver.db;
+  expect(() =>
+    raw.transaction(() => {
+      raw.pragma("defer_foreign_keys=ON");
+      raw.exec("DELETE FROM resource_blobs");
+      expect(ready()).toBe(false);
+      throw new Error("rollback missing resource");
+    })()
+  ).toThrow("rollback missing resource");
+  expect(ready()).toBe(true);
   const stage = (
     history: ReturnType<typeof sqliteDocumentHistory>,
     documentId: string,

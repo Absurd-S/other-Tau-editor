@@ -409,6 +409,11 @@ export class ReplicaStore {
   #projectionScope: string | undefined;
   #verifiedFactsStamp: string | undefined;
   #factMirror: ReplicaDriver | undefined;
+  // 桌面规划线程接续已提交的事实。仅同步回退时补齐主线程镜像，超出预算则重新核验。
+  readonly #mirrorTails = new WeakMap<
+    ReplicaDriver,
+    { bytes: number; deltas: Uint8Array[] } | null
+  >();
   #eventWindow: ReplicaEventWindow | undefined;
   #publicationReplayRequired = true;
   readonly #publicationQueue: ReplicaPublicationQueue | undefined;
@@ -1582,6 +1587,8 @@ export class ReplicaStore {
     };
     const timing = {
       setupMs: 0,
+      admissionMs: 0,
+      publicationMs: 0,
       businessMs: 0,
       captureMs: 0,
       validateMs: 0,
@@ -1724,6 +1731,11 @@ export class ReplicaStore {
             const observed = new Map(
               captured.observedRows.map(row => [referenceKey(row.ref), row])
             );
+            // 更新仍以旧行追溯原引用；新增行直接复用同一事务刚保存的事实。
+            for (const row of rows) {
+              const key = referenceKey(row.ref);
+              if (!observed.has(key)) observed.set(key, row);
+            }
             this.#publicationQueue?.capture(
               event,
               ref => observed.get(referenceKey(ref)) ?? this.rowStorage.current(ref)
@@ -1738,9 +1750,11 @@ export class ReplicaStore {
         timing.persistMs = lap();
         // 本机原件接管还会新增未发生SQL改写的事实，需要完整刷新派生读取。
         projected = this.#projections.apply(retainedBindings.length ? undefined : changes, bytes);
+        timing.projectionMs = lap();
         confirmAdmission = this.#admissions.prepare(
           codecAdmissionChanges(this.profile, this.driver.inspect(this.driver.take()))
         );
+        timing.admissionMs = lap();
         this.#publicationQueue?.flush();
         if (admit) {
           const readOnly = Boolean(this.driver.db.pragma("query_only", { simple: true }));
@@ -1764,7 +1778,7 @@ export class ReplicaStore {
         writtenStamp = this.driver.stamp();
         committedChanges = this.driver.take();
         if (canSettle) verifiedStamp = writtenStamp;
-        timing.projectionMs = lap();
+        timing.publicationMs = lap();
         return value;
       } finally {
         this.driver.stop();
@@ -2653,15 +2667,15 @@ export class ReplicaStore {
       const stamp = this.driver.stamp();
       if (!this.#factMirror) this.restoreVerifiedMirror(stamp);
       else {
-        // 仅预留编号的事务也可能推进序列而没有行变化。
-        if (!changes.length) {
-          const mirror = this.#factMirror;
-          mirror.db.transaction(() => syncFactSequences(this.driver, mirror, this.profile))();
-        }
-        for (const change of changes) {
-          this.updateFactMirror(change.bytes, change.projections);
-          if (!this.#factMirror) throw new Error("REPLICA_PLAN_STALE");
-        }
+        const mirror = this.#factMirror;
+        mirror.db.transaction(() => {
+          for (const change of changes) {
+            if (change.bytes.length) mirror.apply(change.bytes);
+            syncFactProjections(mirror, this.profile, change.projections);
+          }
+          // 序列属于当前快照，整批接续后只需读取一次。
+          syncFactSequences(this.driver, mirror, this.profile);
+        })();
         if (changes.length && this.#admissions.reusable) {
           const facts = changes.flatMap(change =>
             change.bytes.length ? [...this.driver.inspect(change.bytes)] : []
@@ -2767,7 +2781,23 @@ export class ReplicaStore {
     await this.installBackgroundPlan(async () => {});
   }
   private *auditFacts(pages?: Generator<LogicalRow[]>): Generator<number> {
-    if (this.#verifiedFactsStamp === this.driver.stamp() && this.#factMirror) return;
+    const mirror = this.#factMirror;
+    if (this.#verifiedFactsStamp === this.driver.stamp() && mirror) {
+      const tail = this.#mirrorTails.get(mirror);
+      if (tail === undefined) return;
+      if (tail) {
+        try {
+          mirror.db.transaction(() => {
+            for (const delta of tail.deltas) mirror.apply(delta);
+            syncFactSequences(this.driver, mirror, this.profile);
+          })();
+          this.#mirrorTails.delete(mirror);
+          return;
+        } catch (error) {
+          this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
+        }
+      }
+    }
     this.#publicationReplayRequired = true;
     this.#eventWindow?.clear();
     this.#factMirror?.close();
@@ -3709,6 +3739,27 @@ export class ReplicaStore {
     const mirror = this.#factMirror;
     if (!mirror) return;
     try {
+      if (this.#incrementalPlanner && this.#backgroundPlan) {
+        const previous = this.#mirrorTails.get(mirror);
+        const tail = previous ?? { bytes: 0, deltas: [] };
+        const rebuild = retained.length || adoption;
+        if (
+          previous === null ||
+          rebuild ||
+          projections.length ||
+          tail.bytes + bytes.length > 8 * 1024 * 1024 ||
+          tail.deltas.length >= 128
+        ) {
+          this.#mirrorTails.set(mirror, null);
+        } else {
+          if (bytes.length) tail.deltas.push(bytes);
+          tail.bytes += bytes.length;
+          this.#mirrorTails.set(mirror, tail);
+        }
+        if (rebuild) this.#incrementalPlanner.reset();
+        else this.#incrementalPlanner.advance(mirror, bytes, projections);
+        return;
+      }
       mirror.db.transaction(() => {
         if (adoption) {
           mirror.db.pragma("defer_foreign_keys=ON");

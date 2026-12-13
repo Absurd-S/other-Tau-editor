@@ -417,8 +417,8 @@ export class ReplicaRows {
   }
   save(rows: readonly LogicalRow[]): void {
     for (const row of rows) {
-      const canonical = canonicalJson(row),
-        known = this.records.pair(row.ref);
+      const known = this.records.pair(row.ref);
+      const canonical = known && canonicalJson(row);
       if (known && canonicalJson(this.decodeRaw(known)) === canonical) continue;
       const baseline =
         known?.baseline != null &&

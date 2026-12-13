@@ -10,10 +10,16 @@ import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
 
+import { buildIncrementalReader } from "./fixture";
+import { desktopIncrementalPlanner } from "../../main/modules/database-replication/incremental-plan";
+
 const source = process.env.TAU_REPLICA_WRITE_SOURCE;
 it.skipIf(!source)(
   "在已启用增量复制的主库副本测量本地写入，回滚和重开后数据一致",
   async () => {
+    const reader = await buildIncrementalReader();
+    const controller = new AbortController();
+    let planner: ReturnType<typeof desktopIncrementalPlanner> | undefined;
     const dir = mkdtempSync(join(tmpdir(), "tau-write-"));
     const file = join(dir, "copy.db");
     try {
@@ -32,6 +38,7 @@ it.skipIf(!source)(
         )
         .get() as { source: string; epoch: string; actor: string };
       const policies = requireMainReplicationPolicies(readReplicationCatalog(db));
+      planner = desktopIncrementalPlanner(policies, controller.signal, reader.entry);
       const store = await ReplicaStore.open(
         driver,
         identity,
@@ -42,6 +49,7 @@ it.skipIf(!source)(
         {
           ...desktopMainReplicaStoreOptions(policies),
           initialization: "resume",
+          incrementalPlanner: planner,
           backgroundPlan: async () => {
             throw new Error("unexpected full replay");
           },
@@ -51,6 +59,7 @@ it.skipIf(!source)(
       let id: number | bigint;
       try {
         store.reconcile();
+        await store.warmIncrementalPlanner();
         const count = () =>
           db.prepare("SELECT count(*) FROM replica_outbox").pluck().get() as bigint;
         const before = count();
@@ -91,14 +100,40 @@ it.skipIf(!source)(
         measure("batch1000", 1, () => {
           for (let i = 0; i < 1000; i++) add.run(group, "import" + i);
         });
+        await store.warmIncrementalPlanner();
         expect(count()).toBe(before + 103n);
+        // 只对副本中已有的记录执行普通字段修改，避免假造正文和白板协议载荷。
+        for (const [table, field] of [
+          ["articles", "is_top"],
+          ["cards", "is_top"],
+          ["project", "pinned"],
+          ["diary_entries", "update_time"],
+          ["white_boards", "update_time"],
+        ] as const) {
+          const key = db.prepare(`SELECT id FROM ${table} ORDER BY id LIMIT 1`).pluck().get() as
+            | bigint
+            | undefined;
+          if (key === undefined) continue;
+          const update = db.prepare(
+            `UPDATE ${table} SET ${field}=${field === "update_time" ? "update_time+1" : "1-COALESCE(" + field + ",0)"} WHERE id=?`
+          );
+          const initial = count();
+          measure(table, 20, () => update.run(key));
+          expect(count()).toBe(initial + 20n);
+        }
+        const put = db.prepare(
+          "INSERT INTO plugin_kv(plugin_id,key,value,update_time) VALUES('replication-probe','edit',?,?) ON CONFLICT(plugin_id,key) DO UPDATE SET value=excluded.value,update_time=excluded.update_time"
+        );
+        measure("plugin_kv", 20, i => put.run(JSON.stringify(i), i + 1));
+        await store.warmIncrementalPlanner();
+        const committed = count();
         expect(() =>
           store.write(() => {
             add.run(group, "rollback");
             throw new Error("abort probe");
           })
         ).toThrow("abort probe");
-        expect(count()).toBe(before + 103n);
+        expect(count()).toBe(committed);
         expect(db.pragma("foreign_key_check")).toEqual([]);
       } finally {
         store.close();
@@ -113,6 +148,9 @@ it.skipIf(!source)(
         reopened.close();
       }
     } finally {
+      controller.abort();
+      await planner?.drain();
+      rmSync(reader.directory, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   },

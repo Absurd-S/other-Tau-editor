@@ -156,6 +156,8 @@ export interface ReplicaDiagnosticDetail {
   readonly applied?: number;
   readonly durationMs?: number;
   readonly businessMs?: number;
+  readonly admissionMs?: number;
+  readonly publicationMs?: number;
   readonly captureMs?: number;
   readonly normalizeMs?: number;
   readonly encodeMs?: number;
@@ -556,6 +558,8 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "applied",
     "durationMs",
     "businessMs",
+    "admissionMs",
+    "publicationMs",
     "captureMs",
     "normalizeMs",
     "encodeMs",
@@ -708,6 +712,8 @@ export class ReplicaDiagnostics {
       ...detail(input),
       durationMs: undefined,
       businessMs: undefined,
+      admissionMs: undefined,
+      publicationMs: undefined,
       captureMs: undefined,
       normalizeMs: undefined,
       encodeMs: undefined,

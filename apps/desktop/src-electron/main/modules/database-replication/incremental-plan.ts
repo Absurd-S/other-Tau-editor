@@ -37,6 +37,7 @@ export function desktopIncrementalPlanner(
   let current: { worker: Worker; mirror: ReplicaDriver; actor: string } | undefined;
   let changes: PlanningRequest["changes"] = [];
   let pendingBytes = 0;
+  let queuedAt = 0;
   let busy: Promise<ReplicaIncrementalPlan | undefined> | undefined;
   const reset = () => {
     const previous = current;
@@ -83,6 +84,15 @@ export function desktopIncrementalPlanner(
       changes,
       round: source.diagnostics.context().syncRound,
     };
+    if (changes.length) {
+      source.diagnostics.emit("plan", "summary", {
+        role: "candidate",
+        step: "reconcile",
+        pending: changes.length,
+        bytes: pendingBytes,
+        queueMs: performance.now() - queuedAt,
+      });
+    }
     changes = [];
     pendingBytes = 0;
     return new Promise<ReplicaIncrementalPlan | undefined>((resolve, reject) => {
@@ -122,6 +132,7 @@ export function desktopIncrementalPlanner(
     },
     advance(mirror, bytes, projections) {
       if (current?.mirror !== mirror || (!bytes.length && !projections.length)) return;
+      if (!changes.length) queuedAt = performance.now();
       pendingBytes += bytes.byteLength;
       for (const row of projections)
         for (const values of [row.oldValues, row.newValues])

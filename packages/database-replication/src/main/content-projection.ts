@@ -145,7 +145,7 @@ export function contentReplicaProjection(
     ...entities.tables,
     ...(diary?.tables ?? []),
   ];
-  const sources = (changes: readonly CapturedRow[] | undefined) => {
+  const sources = (changes: readonly CapturedRow[] | undefined, capture: boolean) => {
     if (changes === undefined)
       return (db.prepare("SELECT id FROM contents ORDER BY id").pluck().all() as bigint[]).map(
         Number
@@ -155,6 +155,27 @@ export function contentReplicaProjection(
       const indices = watched.get(change.table);
       if (!indices) continue;
       const table = profile.tables.find(table => table.name === change.table)!;
+      // 普通属性修改不会转移原正文。正文、本机投影列和拥有关系变化仍要重算。
+      if (
+        capture &&
+        change.operation === "update" &&
+        indices.every(item => item.field?.reference) &&
+        change.newValues.every((value, i) => {
+          if (value === undefined) return true;
+          const column = table.columns[i]?.name;
+          return (
+            column &&
+            column !== "title" &&
+            column !== "create_time" &&
+            !table.columnScopes[column] &&
+            !indices.some(
+              ({ field }) =>
+                field?.columns.includes(column) || field?.reference?.discriminator === column
+            )
+          );
+        })
+      )
+        continue;
       const current = db
         .prepare(
           `SELECT * FROM "${table.name}" WHERE ${table.primaryKey.map(column => `"${column}" IS ?`).join(" AND ")}`
@@ -202,7 +223,7 @@ export function contentReplicaProjection(
     tables,
     apply(changes, source) {
       let changed = false;
-      const affected = new Set(sources(changes));
+      const affected = new Set(sources(changes, source === "capture"));
       const diaryTargets = diary?.targets(changes);
       for (const id of diaryTargets?.contents ?? []) affected.add(id);
       const retentionChanged = changes?.some(change => codecRetentions.tables.has(change.table));

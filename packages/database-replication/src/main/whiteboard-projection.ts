@@ -1,5 +1,5 @@
 import { isReplicaBytes } from "../bytes";
-import { entityRetentionProjection } from "./retained-references";
+import { entityRetentionProjection, isBoardMetadata } from "./retained-references";
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
 import { WhiteboardModel } from "@tau/collaboration";
@@ -69,6 +69,7 @@ export function whiteboardReplicaProjection(
           if (row.table === table?.name)
             for (const value of [row.oldValues[documentIndex], row.newValues[documentIndex]])
               if (typeof value === "string") ids.add(value);
+          if (source === "capture" && isBoardMetadata(row, profile)) continue;
           const owner = owners.get(row.table);
           if (owner) {
             const values: unknown[] = [row.oldValues[owner.index], row.newValues[owner.index]];

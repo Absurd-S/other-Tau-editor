@@ -203,8 +203,7 @@ export class CodecRowAdmissions {
     if (!this.validators.size) return () => undefined;
     // 校验只读同一事务快照；下一次 prepare 重新读取，不能沿用旧祖先。
     const memo = CodecAdmissionMemo.for(this.profile);
-    const local =
-      snapshot ?? new LocalRows(this.db, this.profile, this.codecs, undefined, this.localScope);
+    let local = snapshot;
     const cache = new Map<string, { row: ReturnType<CodecRowAdmissions["read"]>; bytes: number }>();
     let cachedBytes = 0;
     const load = (address: ReplicaRowAddress) => {
@@ -271,6 +270,7 @@ export class CodecRowAdmissions {
     for (const [key, address] of affected) {
       const original = load(address);
       const table = this.profile.tables.find(table => table.name === address.table)!;
+      local ??= new LocalRows(this.db, this.profile, this.codecs, undefined, this.localScope);
       if (!original.exists || (original.native && local.isLocal(table, original.native))) {
         staged.set(key, undefined);
         continue;

@@ -98,6 +98,20 @@ export function codecRetentionReader(
   };
 }
 
+/** 白板目录的普通属性不改变页面、文档绑定和协同投影。 */
+export function isBoardMetadata(change: CapturedRow, profile: ReplicationProfile) {
+  if (change.table !== "white_boards" || change.operation !== "update") return false;
+  const table = profile.tables.find(item => item.name === change.table);
+  return (
+    table &&
+    change.newValues.every(
+      (value, index) =>
+        value === undefined ||
+        ["update_time", "description", "tags"].includes(table.columns[index]?.name ?? "")
+    )
+  );
+}
+
 export function entityRetentionProjection(
   database: Database.Database,
   profile: ReplicationProfile,
@@ -120,8 +134,30 @@ export function entityRetentionProjection(
     "whiteboard_entity_relations",
     "white_boards",
   ]);
-  for (const target of targets)
-    for (const { table } of retainedReferenceSources(profile, target)) inputs.add(table.name);
+  // 独立持有者只通过声明的外键与判别列参与计数，主体、关系和投影表仍按整表观察。
+  const direct = new Set(inputs);
+  const ownerColumns = new Map<string, Set<number>>();
+  for (const target of targets) {
+    for (const { table, field, reference } of retainedReferenceSources(profile, target)) {
+      inputs.add(table.name);
+      if (direct.has(table.name)) continue;
+      const columns = ownerColumns.get(table.name) ?? new Set<number>();
+      for (const name of [
+        ...field.columns,
+        ...(reference.discriminator ? [reference.discriminator] : []),
+      ])
+        columns.add(table.columns.findIndex(column => column.name === name));
+      ownerColumns.set(table.name, columns);
+    }
+  }
+  const affectsCounts = (change: CapturedRow) => {
+    if (!inputs.has(change.table)) return false;
+    if (change.operation !== "update") return true;
+    if (change.table === "white_boards" && isBoardMetadata(change, profile)) return false;
+    const columns = ownerColumns.get(change.table);
+    if (!columns || columns.has(-1)) return true;
+    return change.newValues.some((value, i) => value !== undefined && columns.has(i));
+  };
   const names = [...inputs];
   // 临时命名空间变更可能改绑未改写的SQL读取，不能沿用主库捕获范围。
   const tempSchema = database.pragma("temp.schema_version", { simple: true });
@@ -178,7 +214,7 @@ export function entityRetentionProjection(
       if (
         source === "capture" &&
         changes !== undefined &&
-        !changes.some(change => inputs.has(change.table)) &&
+        !changes.some(affectsCounts) &&
         database.pragma("temp.schema_version", { simple: true }) === tempSchema &&
         !shadow.get(...names)
       )
