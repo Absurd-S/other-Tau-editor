@@ -16,6 +16,23 @@ import {
   isContentEntityReference,
 } from "@tau/db-schema/content-identities";
 
+export class DocumentNodeError extends Error {
+  constructor(
+    message: string,
+    readonly nodePath: readonly number[],
+    readonly reason:
+      | "invalid-node"
+      | "invalid-type"
+      | "invalid-children"
+      | "missing-contract"
+      | "invalid-source"
+      | "depth-limit"
+      | "node-limit"
+  ) {
+    super(message);
+  }
+}
+
 export interface RegisteredElementContract<E extends ElementContractDefinition = ElementSpec> {
   readonly id: string;
   readonly contract: ContentContract;
@@ -51,7 +68,12 @@ function snapshotDocument(content: unknown): unknown[] {
       stack.pop();
       continue;
     }
-    if (++count > 250_000) throw new Error("正文节点数量超过限制");
+    if (++count > 250_000)
+      throw new DocumentNodeError(
+        "正文节点数量超过限制",
+        stack.map(item => (item === frame ? item.index : item.index - 1)),
+        "node-limit"
+      );
     const value = frame.nodes[frame.index++];
     if (
       value &&
@@ -61,7 +83,12 @@ function snapshotDocument(content: unknown): unknown[] {
       Array.isArray(value.children) &&
       value.children.length
     ) {
-      if (frame.depth >= 64) throw new Error("正文层级超过限制");
+      if (frame.depth >= 64)
+        throw new DocumentNodeError(
+          "正文层级超过限制",
+          [...stack.map(item => item.index - 1), 0],
+          "depth-limit"
+        );
       stack.push({ nodes: value.children, index: 0, depth: frame.depth + 1 });
     }
   }
@@ -257,19 +284,35 @@ export class ElementContractCatalog<E extends ElementContractDefinition = Elemen
     const snapshot = snapshotDocument(content);
     const source = await validateContentContracts(supplied);
     const contracts: Record<string, ContentContractDictionary[string]> = {};
-    const visit = (input: Record<string, unknown>, depth = 0): Record<string, unknown> => {
-      if (depth > 64) throw new Error("正文层级超过限制");
+    const path: number[] = [];
+    const visit = (
+      input: Record<string, unknown>,
+      index: number,
+      depth = 0
+    ): Record<string, unknown> => {
+      path.length = depth;
+      path.push(index);
+      if (!input || typeof input !== "object" || Array.isArray(input))
+        throw new DocumentNodeError("正文节点无效", path, "invalid-node");
       if (typeof input.text === "string" && !Array.isArray(input.children))
         return structuredClone(input);
       if (!Array.isArray(input.children) || typeof input.type !== "string")
-        throw new Error("正文节点无效");
+        throw new DocumentNodeError(
+          "正文节点无效",
+          path,
+          typeof input.type !== "string" ? "invalid-type" : "invalid-children"
+        );
       const id =
         typeof input[NODE_CONTRACT_PROPERTY] === "string"
           ? (input[NODE_CONTRACT_PROPERTY] as string)
           : this.current(input.type)?.id;
       const contract = id ? (source[id] ?? this.dictionary[id]) : undefined;
       if (!id || !contract || contract.domain !== "editor-node" || contract.type !== input.type)
-        throw new Error("新建正文缺少节点声明，须提供有效来源契约");
+        throw new DocumentNodeError(
+          "新建正文缺少节点声明，须提供有效来源契约",
+          path,
+          "missing-contract"
+        );
       contracts[id] = contract;
       const node: Record<string, unknown> = {
         ...copyNodeProperties(input),
@@ -278,15 +321,16 @@ export class ElementContractCatalog<E extends ElementContractDefinition = Elemen
       };
       for (const field of contract.textFields) {
         if (node[field] === undefined) node[field] = "";
-        if (typeof node[field] !== "string") throw new Error("源码字段必须是字符串");
+        if (typeof node[field] !== "string")
+          throw new DocumentNodeError("源码字段必须是字符串", path, "invalid-source");
       }
-      node.children = input.children.map(child =>
-        visit(child as Record<string, unknown>, depth + 1)
+      node.children = input.children.map((child, childIndex) =>
+        visit(child as Record<string, unknown>, childIndex, depth + 1)
       );
       return node;
     };
-    const value = snapshot.map(node =>
-      visit(node as unknown as Record<string, unknown>)
+    const value = snapshot.map((node, index) =>
+      visit(node as Record<string, unknown>, index)
     ) as unknown as Descendant[];
     return { content: value, contracts: await validateContentContracts(contracts) };
   }

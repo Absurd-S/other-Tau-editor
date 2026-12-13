@@ -1,3 +1,5 @@
+import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
+import { DocumentNodeError } from "@tau/plugins/content";
 import { ReplicaActivations } from "@tau/database-replication/main/activation";
 import {
   inspectMainReplicaRegistrationObservation,
@@ -26,6 +28,7 @@ import {
   syncMobileReplicaBackgroundNow,
 } from "./replica-background";
 import {
+  type ActivationTrace,
   observeMobileReplicaRegistration,
   prepareMobileReplicaRegistration,
   requestMobileReplicaRegistration,
@@ -114,16 +117,46 @@ type ControlChange = ControlInput &
 export async function setMobileReplicaControl(
   input: ControlChange
 ): Promise<MainReplicaControlStatus> {
-  return activations.control(input.context.database, input.context.generation, input.request, {
-    check: input.check,
-    status: () => mobileReplicaBackgroundStatus(input.context),
-    read: () => readMobileReplicaControl(input),
-    set: (request, signal) => changeControl({ ...input, request }, signal),
-  });
+  const trace: ActivationTrace = { stage: "control" };
+  try {
+    return await activations.control(
+      input.context.database,
+      input.context.generation,
+      input.request,
+      {
+        check: input.check,
+        status: () => mobileReplicaBackgroundStatus(input.context),
+        read: () => readMobileReplicaControl(input),
+        set: async (request, signal) => {
+          const result = await changeControl({ ...input, request }, trace, signal);
+          trace.stage = "initial-sync";
+          return result;
+        },
+      }
+    );
+  } catch (error) {
+    if (input.request.enabled && input.request.activationId) {
+      const location = trace.location;
+      console.error("[sync-activation] failed", {
+        stage: trace.stage,
+        table: location?.table,
+        rowId: location?.rowId,
+        field: location?.field,
+        noteIndex: location?.noteIndex,
+        step: location?.content?.step,
+        code: replicaDiagnosticError(typeof error === "string" ? new Error(error) : error),
+        ...(error instanceof DocumentNodeError
+          ? { nodePath: error.nodePath, reason: error.reason }
+          : {}),
+      });
+    }
+    throw error;
+  }
 }
 
 async function changeControl(
   input: ControlChange,
+  trace: ActivationTrace,
   signal?: AbortSignal
 ): Promise<MainReplicaControlStatus> {
   const { request } = input;
@@ -212,6 +245,7 @@ async function changeControl(
         let preparing = true;
         saved = await requestMobileReplicaRegistration({
           ...input,
+          trace,
           onProgress: progress => {
             if (progress.stage === "registering") preparing = false;
             input.onProgress?.(progress);

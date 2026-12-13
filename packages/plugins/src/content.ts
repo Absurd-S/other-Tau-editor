@@ -8,6 +8,7 @@ import type { WhiteboardElementDefinition, WhiteboardExtension } from "@tau/whit
 import { WhiteboardContractCatalog, hostWhiteboardExtensions } from "@tau/whiteboard/contracts";
 import type { DevelopmentPluginPackage } from "./package";
 import { ElementContractCatalog } from "./editor-contracts";
+export { DocumentNodeError } from "./editor-contracts";
 import type { EditorExtension, ElementContractDefinition } from "@tau/editor/contracts";
 import { createMarkdownProcessor, type MarkdownProcessor } from "@tau/markdown";
 import type {

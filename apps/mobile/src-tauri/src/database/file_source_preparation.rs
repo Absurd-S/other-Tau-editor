@@ -113,7 +113,7 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         if table == "ebook_annotations" {
             let notes = meta["notes"].as_array().ok_or("电子书批注笔记不是列表")?;
             let mut ids = std::collections::HashSet::new();
-            for note in notes {
+            for (index, note) in notes.iter().enumerate() {
                 let note_id = note["id"]
                     .as_str()
                     .filter(|id| !id.is_empty())
@@ -121,7 +121,14 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
                 if !ids.insert(note_id) {
                     return Err("电子书笔记身份重复".into());
                 }
-                super::content_contracts::validate_inline(&note["note"], &note["contracts"])?;
+                if let Err(error) =
+                    super::content_contracts::validate_inline(&note["note"], &note["contracts"])
+                {
+                    crate::logger::error(format!(
+                        "[content-contract] table={table} rowId={id} field=notes[{index}].note"
+                    ));
+                    return Err(error);
+                }
                 crate::library_resources::check_content_references(
                     &tx,
                     &note["note"],

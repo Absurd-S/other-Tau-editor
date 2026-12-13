@@ -236,9 +236,10 @@ fn relations(content: &Value, contracts: &Value) -> Result<Vec<Relation>, String
         contracts: &Value,
         ids: &mut HashSet<String>,
         result: &mut Vec<Relation>,
-        depth: usize,
+        path: &mut Vec<usize>,
         count: &mut usize,
     ) -> Result<(), String> {
+        let depth = path.len() - 1;
         *count += 1;
         if depth > 64 || *count > 150_000 {
             return Err(fail("正文结构超过容量"));
@@ -319,19 +320,38 @@ fn relations(content: &Value, contracts: &Value) -> Result<Vec<Relation>, String
                 }
             }
         }
-        for child in node["children"]
+        for (index, child) in node["children"]
             .as_array()
             .ok_or_else(|| fail("节点缺少子树"))?
+            .iter()
+            .enumerate()
         {
-            visit(child, contracts, ids, result, depth + 1, count)?;
+            path.push(index);
+            visit(child, contracts, ids, result, path, count)?;
+            path.pop();
         }
         Ok(())
     }
     let mut result = Vec::new();
     let mut ids = HashSet::new();
     let mut count = 0;
-    for node in content.as_array().ok_or_else(|| fail("正文必须为数组"))? {
-        visit(node, contracts, &mut ids, &mut result, 0, &mut count)?;
+    let mut path = vec![0];
+    let nodes = content.as_array().ok_or_else(|| fail("正文必须为数组"))?;
+    for (index, node) in nodes.iter().enumerate() {
+        path[0] = index;
+        if let Err(error) = visit(
+            node,
+            contracts,
+            &mut ids,
+            &mut result,
+            &mut path,
+            &mut count,
+        ) {
+            crate::logger::error(format!(
+                "[content-contract] nodePath={path:?} reason={error}"
+            ));
+            return Err(error);
+        }
     }
     Ok(result)
 }

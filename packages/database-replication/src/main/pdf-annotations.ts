@@ -4,6 +4,10 @@ import type { ContentContractDictionary } from "@tau/db-schema/content-contracts
 import { readObject, sqlValue } from "@tau/db-schema/replication";
 import { validateContentContractsSync } from "./content-contracts";
 
+interface AnnotationPreparation extends InlineDocumentPreparation {
+  onNote?(index: number | undefined): void;
+}
+
 function normalizeMaterial(codec: string, value: unknown) {
   const normalize = standardReplicaCodecs[codec].normalizeSql;
   if (!normalize) throw new Error("PDF 存储类型缺少准入校验");
@@ -13,12 +17,13 @@ function normalizeMaterial(codec: string, value: unknown) {
 /** 旧资料和实际写入口共用节点契约及资源准备，转换失败不改变原行。 */
 export async function preparePdfAnnotationMaterial(
   input: { notes: unknown; areaData?: unknown },
-  access: InlineDocumentPreparation
+  access: AnnotationPreparation
 ) {
   const value = structuredClone(input);
   if (!Array.isArray(value.notes)) throw new Error("PDF 批注笔记不是列表");
   const notes: Record<string, unknown>[] = [];
-  for (const entry of value.notes) {
+  for (const [index, entry] of value.notes.entries()) {
+    access.onNote?.(index);
     access.check();
     const note = readObject(entry);
     if (!Array.isArray(note.note)) throw new Error("PDF 批注笔记缺少正文");
@@ -28,6 +33,7 @@ export async function preparePdfAnnotationMaterial(
     );
     notes.push({ ...note, note: prepared.content, contracts: prepared.contracts });
   }
+  access.onNote?.(undefined);
   normalizeMaterial("inline-notes@1", notes);
   let areaData: Record<string, unknown> | undefined;
   if (value.areaData != null) {
@@ -59,7 +65,7 @@ export type PreparedLegacyPdfAnnotation =
 export async function prepareLegacyPdfAnnotation(
   row: LegacyPdfAnnotation,
   source: string,
-  access: InlineDocumentPreparation
+  access: AnnotationPreparation
 ): Promise<PreparedLegacyPdfAnnotation> {
   access.check();
   if (row.orphan) return { reason: "orphan-pdf-annotation" };

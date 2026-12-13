@@ -47,6 +47,7 @@ import {
 import type { ReplicationProfile, TableDefinition, TablePolicy } from "@tau/db-schema/replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { invoke } from "@tauri-apps/api/core";
+import type { PreparationTrace } from "./content-history-preparation";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
 import { notifyReplicaIntent } from "./database-runtime";
 import { trackLibraryRequest } from "./ipc-requests";
@@ -211,8 +212,23 @@ export async function describeMobileReplicaLibrary(input: ObservationInput) {
     ...(history ? { schemaHistory: history.hash } : {}),
   });
 }
+
+interface ActivationLocation {
+  table: string;
+  field?: string;
+  rowId?: string;
+  noteIndex?: number;
+  content?: PreparationTrace;
+}
+
+export interface ActivationTrace {
+  stage: string;
+  location?: ActivationLocation;
+}
+
 export async function requestMobileReplicaRegistration(
   input: ObservationInput & {
+    readonly trace?: ActivationTrace;
     readonly enrollment: MainReplicaEnrollment;
     readonly onProgress?: ReplicaProgressListener;
     readonly registrations?: ReplicaRegistrations;
@@ -225,11 +241,16 @@ export async function requestMobileReplicaRegistration(
     input.check();
     assertContentWriteContext(input.context);
   };
-  if (input.enrollment.initialization === "create") input.onProgress?.({ stage: "backing-up" });
+  const trace: ActivationTrace = input.trace ?? { stage: "preparing" };
+  if (input.enrollment.initialization === "create") {
+    trace.stage = "backing-up";
+    input.onProgress?.({ stage: "backing-up" });
+  }
   const observed = await observeMobileReplicaRegistration({
     ...input,
     backupBeforeCreate: input.enrollment.initialization === "create",
   });
+  trace.stage = "preparing";
   input.onProgress?.({ stage: "preparing" });
   const policies = (input.policies ?? requireMainReplicationPolicies)(observed.catalog);
   const requestPdf = async <T>(
@@ -282,8 +303,18 @@ export async function requestMobileReplicaRegistration(
           : [{ table, column: undefined }]
     )) {
       if (!policies[table] || (policies[table].scope ?? "fact") !== "fact") continue;
+      const field =
+        column === "answerRich" || column === "explanationRich"
+          ? `data.${column}`
+          : (column ??
+            (["project", "database_item", "vibe_learning_project"].includes(table)
+              ? "desc"
+              : table === "ebook_annotations"
+                ? "notes"
+                : undefined));
       let after: string | null = null;
       while (true) {
+        trace.location = { table, field };
         const page: {
           source: string;
           rows: {
@@ -309,6 +340,12 @@ export async function requestMobileReplicaRegistration(
             true
           );
         for (const row of page.rows) {
+          const locationTrace: ActivationLocation = {
+            table,
+            field,
+            rowId: row.id,
+          };
+          trace.location = locationTrace;
           const meta = JSON.parse(row.metadata);
           if (table === "vibe_learning_resources") {
             const prepared = await prepareLearningResourceSource(meta, archive);
@@ -352,6 +389,9 @@ export async function requestMobileReplicaRegistration(
             check();
             const access = {
               check,
+              onNote: (index: number | undefined) => {
+                locationTrace.noteIndex = index;
+              },
               content: (
                 nodes: readonly unknown[],
                 contracts?: import("@tau/db-schema/content-contracts").ContentContractDictionary
@@ -484,6 +524,7 @@ export async function requestMobileReplicaRegistration(
     ) {
       let after: string | null = null;
       while (true) {
+        trace.location = { table };
         const page: {
           source: string;
           rows: {
@@ -497,6 +538,7 @@ export async function requestMobileReplicaRegistration(
           throw new Error("PDF 原件来源已变化，原行和文件保留");
         if (!page.rows.length) break;
         for (const row of page.rows) {
+          trace.location = { table, rowId: row.id };
           if (!row.originalUnavailable && !row.reference.startsWith("tau-resource:")) {
             const reference = await archiveMobileReplicaResource(
               {
@@ -527,6 +569,7 @@ export async function requestMobileReplicaRegistration(
   ) {
     let after: string | null = null;
     while (true) {
+      trace.location = { table: "pdf_annotations" };
       const page: { source: string; rows: LegacyPdfAnnotation[] } = await requestPdf(
         "replica_pdf_annotations",
         { after }
@@ -540,7 +583,16 @@ export async function requestMobileReplicaRegistration(
       );
       check();
       for (const row of page.rows) {
+        const location: ActivationLocation = {
+          table: "pdf_annotations",
+          rowId: row.id,
+        };
+        trace.location = location;
         const prepared = await prepareLegacyPdfAnnotation(row, page.source, {
+          onNote: index => {
+            location.noteIndex = index;
+            location.field = index === undefined ? undefined : "notes";
+          },
           check,
           content: (nodes, contracts) =>
             catalog.createDocument(nodes as import("slate").Descendant[], contracts),
@@ -574,6 +626,8 @@ export async function requestMobileReplicaRegistration(
     (policies.chat_session_records.scope ?? "fact") === "fact"
   ) {
     const sourceId = observed.sourceId;
+    trace.location = undefined;
+    trace.stage = "preparing-sessions";
     await prepareMobilePdfSessions({
       check,
       request: request => requestPdf("replica_pdf_sessions", { source: sourceId, request }),
@@ -591,6 +645,8 @@ export async function requestMobileReplicaRegistration(
         ),
     });
   }
+  trace.location = undefined;
+  trace.stage = "preparing-registration";
   if (input.enrollment.initialization === "create")
     await prepareMobileReplicaRegistration({
       ...input,
@@ -610,6 +666,8 @@ export async function requestMobileReplicaRegistration(
       total: number | undefined;
     while (true) {
       check();
+      trace.stage = "preparing-content";
+      trace.location = { table: "contents" };
       const page = await tauri.readContentPreparationPage(
         input.context,
         {
@@ -625,7 +683,16 @@ export async function requestMobileReplicaRegistration(
         input.onProgress?.({ stage: "preparing-content", completed, total });
       }
       for (const id of page.contentIds) {
-        const result = await prepareLocalContent(id, input.context, check, undefined, true);
+        const content: PreparationTrace = { step: "read" };
+        trace.location = { table: "contents", field: "content", rowId: String(id), content };
+        const result = await prepareLocalContent(
+          id,
+          input.context,
+          check,
+          undefined,
+          true,
+          content
+        );
         check();
         if (
           result.status === "failed" ||
@@ -644,6 +711,8 @@ export async function requestMobileReplicaRegistration(
       after = page.after;
     }
   }
+  trace.location = undefined;
+  trace.stage = "registering";
   input.onProgress?.({ stage: "registering" });
   const registration = await requestMainReplicaRegistrationObservation(
     await observeMobileReplicaRegistration(input),
