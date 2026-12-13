@@ -222,23 +222,37 @@ const owners = new WeakSet<object>();
 const readyOwners = new Map<number, string>();
 const readyListeners = new Set<() => void>();
 
-export function waitForSyncRenderer(ready: () => boolean, signal: AbortSignal): Promise<void> {
+/** 切库会重建插件宿主。窗口归属和插件登记可以按任意顺序到达。 */
+export async function waitForSyncRenderer<T>(
+  select: () => T | undefined,
+  signal: AbortSignal,
+  onConnected: (check: () => void) => () => void
+): Promise<T> {
   signal.throwIfAborted();
-  if (ready()) return Promise.resolve();
-  return new Promise(resolve => {
-    const finish = () => {
-      clearTimeout(timer);
-      readyListeners.delete(check);
-      signal.removeEventListener("abort", finish);
-      resolve();
-    };
-    const check = () => {
-      if (ready()) finish();
-    };
-    const timer = setTimeout(finish, 2000);
-    signal.addEventListener("abort", finish, { once: true });
-    readyListeners.add(check);
-  });
+  const current = select();
+  if (current !== undefined) return current;
+  const pending = Promise.withResolvers<T>();
+  const check = () => {
+    const owner = select();
+    if (owner !== undefined) pending.resolve(owner);
+  };
+  const abort = () => pending.reject(signal.reason);
+  const unsubscribe = onConnected(check);
+  readyListeners.add(check);
+  signal.addEventListener("abort", abort, { once: true });
+  // 仅为启动失败兜底，正常唤醒由当前资料库的就绪事件驱动。
+  const timer = setTimeout(
+    () => pending.reject(new Error("同步插件初始化超时，请检查此资料库的插件状态")),
+    120_000
+  );
+  try {
+    return await pending.promise;
+  } finally {
+    clearTimeout(timer);
+    unsubscribe();
+    readyListeners.delete(check);
+    signal.removeEventListener("abort", abort);
+  }
 }
 
 export function syncRendererWorkspace(owner: number): string | undefined {

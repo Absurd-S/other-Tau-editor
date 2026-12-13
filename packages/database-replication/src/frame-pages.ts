@@ -56,9 +56,77 @@ export function validReplicaFrameCursor(value: string): boolean {
   }
 }
 
+type FrameQuery = (sql: string) => Promise<readonly Record<string, unknown>[]>;
+
+// 原生查询按 BLOB 的两倍计费。单条超大事件和清单各取一段，合计仍给 16 MiB 上限留出余量。
+const partBytes = 3 * 1024 * 1024;
+const manifestDecoder = new TextDecoder("utf-8", { fatal: true });
+
+async function readStream(
+  query: FrameQuery,
+  table: "replica_events" | "replica_inbox",
+  candidates: string,
+  size: number
+) {
+  const key = table === "replica_events" ? "id" : "encoding_id";
+  // 窗口内只排序位置和长度，探测下一条时不把它的正文带过原生桥。
+  const read = (offset: number) =>
+    query(`WITH candidates AS MATERIALIZED (
+    ${candidates} LIMIT ${size + 1}
+  ), bounded AS (
+    SELECT *,COUNT(*) OVER() AS available,
+      ROW_NUMBER() OVER(ORDER BY pos,member) AS ordinal,
+      SUM(bytes) OVER(ORDER BY pos,member) AS total FROM candidates
+  )
+  SELECT CAST(b.pos AS TEXT) AS position,b.member,b.available,b.bytes,
+    t.${key} AS identity,p.id AS publication,
+    substr(t.payload,${offset + 1},${partBytes}) AS payload,
+    substr(CAST(p.manifest AS BLOB),${offset + 1},${partBytes}) AS manifest
+  FROM bounded b JOIN ${table} t ON t.rowid=b.record
+  LEFT JOIN replica_publications p ON p.rowid=b.publication
+  WHERE b.ordinal=1 OR (b.ordinal<=${size} AND b.total<=${partBytes})
+  ORDER BY b.ordinal`);
+  const rows = await read(0);
+  const frames: Uint8Array[] = [];
+  for (const row of rows) {
+    const payload: Uint8Array[] = [],
+      manifest: Uint8Array[] = [];
+    let readBytes = 0;
+    const bytes = Number(row.bytes);
+    if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > 32 * 1024 * 1024)
+      throw new Error("REPLICA_CAPACITY: 复制分页载荷长度无效");
+    for (let offset = 0; readBytes < bytes; offset += partBytes) {
+      // 原包和发布清单不可变。分段读取时若位置已改指其他身份，整页不推进。
+      const part = offset ? (await read(offset))[0] : row;
+      if (
+        !part ||
+        part.position !== row.position ||
+        part.identity !== row.identity ||
+        part.publication !== row.publication ||
+        part.bytes !== row.bytes ||
+        !isReplicaBytes(part.payload) ||
+        (part.manifest !== null && !isReplicaBytes(part.manifest))
+      )
+        throw new Error("复制发件原件变化或损坏，请稍后补传");
+      const partLength = part.payload.length + (part.manifest?.length ?? 0);
+      if (!partLength || readBytes + partLength > bytes) throw new Error("复制发件分段长度无效");
+      readBytes += partLength;
+      payload.push(part.payload);
+      if (part.manifest) manifest.push(part.manifest);
+    }
+    const event = payload.length === 1 && payload[0] ? payload[0] : Buffer.concat(payload);
+    const group =
+      manifest.length === 1 ? manifest[0] : manifest.length ? Buffer.concat(manifest) : undefined;
+    if (!event.length || (row.publication !== null && !group?.length))
+      throw new Error("复制发件原件缺失");
+    frames.push(group ? wrapReplicaPublicationFrame(event, manifestDecoder.decode(group)) : event);
+  }
+  return { frames, last: rows.at(-1), hasMore: Number(rows[0]?.available ?? 0) > rows.length };
+}
+
 /** 元数据不做删除压缩时，SQLite rowid 是本机耐久插入顺序，不是跨端事件身份。 */
 export async function readReplicaFramePage(
-  query: (sql: string) => Promise<readonly Record<string, unknown>[]>,
+  query: FrameQuery,
   after?: string,
   attempt = 0,
   size = 128
@@ -77,51 +145,47 @@ export async function readReplicaFramePage(
     ["events", "replica_events", ""],
     ["inbox", "replica_inbox", "AND t.status IN('known','received') AND t.event_id IS NOT NULL"],
   ] as const) {
-    const rows = await query(
-      `SELECT CAST(t.rowid AS TEXT) AS position,t.payload,p.manifest FROM ${table} t
-       LEFT JOIN replica_publication_members m ON m.event_id=t.${stream === "events" ? "id" : "event_id"}
+    const eventId = stream === "events" ? "id" : "event_id";
+    const page = await readStream(
+      query,
+      table,
+      `SELECT t.rowid AS pos,NULL AS member,t.rowid AS record,p.rowid AS publication,
+        length(t.payload)+coalesce(length(CAST(p.manifest AS BLOB)),0) AS bytes
+       FROM ${table} t
+       LEFT JOIN replica_publication_members m ON m.event_id=t.${eventId}
        LEFT JOIN replica_publications p ON p.id=m.publication_id
        WHERE t.rowid>${cursor[stream]} ${filter}
-       AND NOT EXISTS(SELECT 1 FROM replica_publication_pending q WHERE q.event_id=t.${stream === "events" ? "id" : "event_id"})
-       ORDER BY t.rowid LIMIT ${size + 1}`
+       AND NOT EXISTS(SELECT 1 FROM replica_publication_pending q WHERE q.event_id=t.${eventId})
+       ORDER BY t.rowid`,
+      size
     );
-    for (const row of rows.slice(0, size)) {
-      if (
-        typeof row.position !== "string" ||
-        !(isReplicaBytes(row.payload) || Buffer.isBuffer(row.payload))
-      )
-        throw new Error("复制分页载荷损坏");
-      cursor[stream] = row.position;
-      if (row.manifest !== null && row.manifest !== undefined && typeof row.manifest !== "string")
-        throw new Error("复制发布清单损坏");
-      frames.push(
-        typeof row.manifest === "string"
-          ? wrapReplicaPublicationFrame(row.payload, row.manifest)
-          : row.payload
-      );
+    if (page.last) {
+      if (typeof page.last.position !== "string") throw new Error("复制分页位置损坏");
+      cursor[stream] = page.last.position;
     }
-    hasMore ||= rows.length > size;
+    frames.push(...page.frames);
+    hasMore ||= page.hasMore;
   }
-  const publications = await query(
-    `SELECT CAST(p.rowid AS TEXT) AS position,e.payload,p.manifest,m.event_id AS member
+  const publications = await readStream(
+    query,
+    "replica_events",
+    `SELECT p.rowid AS pos,m.event_id AS member,e.rowid AS record,p.rowid AS publication,
+       length(e.payload)+length(CAST(p.manifest AS BLOB)) AS bytes
      FROM replica_publications p JOIN replica_publication_members m ON m.publication_id=p.id
      JOIN replica_events e ON e.id=m.event_id
-     WHERE p.rowid>${cursor.publications} OR (p.rowid=${cursor.publications} AND m.event_id>'${cursor.member.replaceAll("'", "''")}')
-     ORDER BY p.rowid,m.event_id LIMIT ${size + 1}`
+     WHERE p.rowid>=${cursor.publications} AND (p.rowid>${cursor.publications} OR m.event_id>'${cursor.member.replaceAll("'", "''")}')
+     ORDER BY p.rowid,m.event_id`,
+    size
   );
-  for (const row of publications.slice(0, size)) {
-    if (
-      typeof row.position !== "string" ||
-      typeof row.member !== "string" ||
-      typeof row.manifest !== "string" ||
-      !(isReplicaBytes(row.payload) || Buffer.isBuffer(row.payload))
-    )
-      throw new Error("复制发布分页载荷损坏");
-    frames.push(wrapReplicaPublicationFrame(row.payload, row.manifest));
-    cursor.publications = row.position;
-    cursor.member = row.member;
+  if (publications.last) {
+    const { position, member } = publications.last;
+    if (typeof position !== "string" || typeof member !== "string")
+      throw new Error("复制发布分页位置损坏");
+    cursor.publications = position;
+    cursor.member = member;
   }
-  hasMore ||= publications.length > size;
+  frames.push(...publications.frames);
+  hasMore ||= publications.hasMore;
   if (String((await query("PRAGMA schema_version"))[0]?.schema_version) !== schema) {
     if (attempt >= 2) throw new Error("复制发件期间结构持续变化，请稍后补传");
     return {

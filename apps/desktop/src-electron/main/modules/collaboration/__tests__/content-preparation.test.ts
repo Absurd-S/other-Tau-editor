@@ -240,6 +240,41 @@ async function publicationReplica(raw: Database.Database) {
 }
 
 describe("正文后台准备", () => {
+  it("新库补历史回执时不创建编辑会话，未保存的本机编辑仍按原会话归档", async () => {
+    const f = await setup();
+    const file = join(dirname(f.db.name), "paired.db");
+    await f.db.backup(file);
+    const paired = new Database(file);
+    host.databases.set("paired", paired);
+    cleanup.push(() => {
+      paired.close();
+    });
+    paired.exec("DELETE FROM content_document_history_receipts");
+    const before = must(ContentDocumentStateTable.read(paired, 7), "已接收的检查点");
+    const options = { pendingOnly: true, includeUnprepared: true };
+    const page = await f.sessionRuntime.prepareContentPage({ db: paired, name: "paired" }, options);
+    expect(page.results).toMatchObject([{ contentId: 7, status: "prepared", pending: false }]);
+    expect(
+      paired
+        .prepare("SELECT state_hash FROM content_document_history_receipts WHERE content_id=7")
+        .pluck()
+        .get()
+    ).toBe(before.hash);
+    expect(ContentDocumentStateTable.read(paired, 7)).toEqual(before);
+    const id = f.sessionRuntime.sessionId(paired, 7, 1);
+    expect(f.localStore.db.prepare("SELECT 1 FROM sessions WHERE id=?").get(id)).toBeUndefined();
+    expect(
+      (await f.sessionRuntime.prepareContentPage({ db: paired, name: "paired" }, options)).results
+    ).toEqual([]);
+
+    const session = must(f.localSessions.get(f.localId), "活动会话");
+    const tree = new NodeTree(session.doc);
+    cleanup.push(() => tree.dispose());
+    tree.insertText("paragraph", 0, "未保存", {});
+    f.db.exec("DELETE FROM content_document_history_receipts");
+    await f.sessionRuntime.prepareContentPage(binding(f), options);
+    expect(body(f, 7)).toBe("未保存正文");
+  });
   it("后台准备在活动源码视图存在时保留旧归档输入，视图退出后才恢复", async () => {
     const contract = await prepareContentContract("example", {
       type: "example.source",

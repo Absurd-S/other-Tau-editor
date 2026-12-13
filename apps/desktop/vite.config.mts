@@ -158,6 +158,7 @@ export default defineConfig(({ mode, command }) => {
             "pi-conversation-turn-worker":
               "src-electron/main/workers/pi-conversation-turn.worker.ts",
             "replica-activation-worker": "src-electron/main/workers/replica-activation.worker.ts",
+            "replica-rollup-worker": "src-electron/main/workers/replica-rollup.worker.ts",
             "local-inference-worker": "src-electron/main/workers/local-inference.worker.ts",
             "perf-cpu-worker": "src-electron/main/workers/perf-cpu.worker.ts",
             "content-import-worker": "src-electron/main/workers/content-import.worker.ts",

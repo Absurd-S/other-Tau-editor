@@ -3,8 +3,17 @@ import { expect, it, vi } from "vitest";
 import type { SyncProvider, SyncWatchCallbacks } from "@tau/plugins/sync";
 import { PluginHost, createMemoryStorage } from "@tau/plugins/host";
 import { RendererSyncRegistry } from "../../../../src/app/plugins/sync-registry";
-vi.mock("electron", () => ({ app: { getVersion: () => "0.59.0" } }));
-import { PluginSyncSessions } from "../plugin-sync";
+vi.mock("electron", () => ({
+  app: { getVersion: () => "0.59.0" },
+  webContents: { fromId: () => ({ isDestroyed: () => false, once: vi.fn(), on: vi.fn() }) },
+}));
+import {
+  PluginSyncSessions,
+  markSyncRendererReady,
+  releaseSyncRenderer,
+  syncRendererWorkspace,
+  waitForSyncRenderer,
+} from "../plugin-sync";
 import { libraryObjectRoot } from "@tau/database-replication/transport";
 const provider = (): SyncProvider => ({
   uploadFile: async () => true,
@@ -227,5 +236,48 @@ it("复制在渲染桥就绪前不创建悬空任务，就绪后沿原提供方�
     expect(sessions.busy).toBe(false);
   } finally {
     await host.dispose();
+  }
+});
+
+it("配对切库等待同库插件和连接先后就绪，暂停后拒绝迟到的窗口", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const listeners = new Set<() => void>();
+  let connected = false;
+  const wait = () =>
+    waitForSyncRenderer(
+      () => (connected && syncRendererWorkspace(10) === "paired.db" ? 10 : undefined),
+      controller.signal,
+      notify => {
+        listeners.add(notify);
+        return () => listeners.delete(notify);
+      }
+    );
+  try {
+    // 配对后完整插件初始化常常超过原来的两秒。
+    const pending = wait();
+    markSyncRendererReady(10, "old.db");
+    await vi.advanceTimersByTimeAsync(5000);
+    markSyncRendererReady(10, "paired.db");
+    connected = true;
+    for (const listener of listeners) listener();
+    await expect(pending).resolves.toBe(10);
+    expect(listeners.size).toBe(0);
+
+    releaseSyncRenderer(10);
+    const next = wait();
+    markSyncRendererReady(10, "old.db");
+    markSyncRendererReady(10, "paired.db");
+    await expect(next).resolves.toBe(10);
+
+    releaseSyncRenderer(10);
+    const cancelled = wait();
+    controller.abort();
+    markSyncRendererReady(10, "paired.db");
+    await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+    expect(listeners.size).toBe(0);
+  } finally {
+    releaseSyncRenderer(10);
+    vi.useRealTimers();
   }
 });

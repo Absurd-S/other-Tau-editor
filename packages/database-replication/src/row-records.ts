@@ -113,29 +113,6 @@ export class ReplicaRowRecords {
       ).run(...[bytes, bytes, address]).changes === 1
     );
   }
-  restoreBaselineOrder(scratch: Database.Database): void {
-    scratch.exec(
-      "CREATE TABLE baseline_order(row_key TEXT PRIMARY KEY NOT NULL,address INTEGER NOT NULL)WITHOUT ROWID"
-    );
-    try {
-      const insert = scratch.prepare("INSERT INTO baseline_order VALUES(?,?)");
-      for (const row of this.scan("baseline") as Iterable<Record>) {
-        if (typeof row.id !== "bigint") throw new Error("复制基线地址损坏");
-        insert.run(row.row_key, row.id);
-      }
-      this.db.exec("UPDATE replica_rows SET baseline_order=NULL");
-      const update = this.statement("UPDATE replica_rows SET baseline_order=? WHERE id=?");
-      let ordinal = 0n;
-      for (const address of scratch
-        .prepare("SELECT address FROM baseline_order ORDER BY row_key")
-        .safeIntegers()
-        .pluck()
-        .iterate())
-        update.run(ordinal++, address);
-    } finally {
-      scratch.exec("DROP TABLE baseline_order");
-    }
-  }
   write(
     ref: RowReference,
     kind: "baseline" | "materialized",
@@ -183,7 +160,7 @@ export class ReplicaRowRecords {
       yield this.normalize(row);
   }
   *pages(
-    projection: ReplicaRowProjection,
+    projection: ReplicaRowProjection | "rollupBaseline" | "rollupCreated",
     size: number,
     table?: string,
     key?: string,
@@ -191,21 +168,29 @@ export class ReplicaRowRecords {
   ): Generator<StoredReplicaRow[]> {
     if (!this.identities.initialized) return;
     if (!Number.isSafeInteger(size) || size < 1 || size > 1000) throw new Error("复制分页大小无效");
-    const p = this.projection(projection),
-      from = fromInteger;
-    const order = projection === "baseline" ? "r.baseline_order" : "i.row_key";
+    const byBaseline = projection === "baseline" || projection === "rollupBaseline";
+    const p = this.projection(
+      projection === "rollupBaseline" || projection === "rollupCreated"
+        ? "COALESCE(materialized,baseline)"
+        : projection
+    );
+    const order = byBaseline ? "r.baseline_order" : "i.row_key";
     const address = "r.id";
     let cursor: string | bigint | Uint8Array | undefined;
     for (;;) {
       // 引用顺序内的续页已越过范围下界，保留双下界会使SQLite反复扫描前缀。
-      const scope = this.scope(table, key, cursor !== undefined && projection !== "baseline");
+      const scope = this.scope(table, key, cursor !== undefined && !byBaseline);
       const values = [...scope.values, ...(cursor === undefined ? [] : [cursor])];
-      const ordered = projection === "baseline" ? " AND r.baseline_order IS NOT NULL" : "";
+      const ordered = byBaseline
+        ? " AND r.baseline_order IS NOT NULL"
+        : projection === "rollupCreated"
+          ? " AND r.baseline IS NULL"
+          : "";
       const sql = `WITH candidates AS MATERIALIZED (
-        SELECT ${address} AS address,${order} AS cursor,${storedPayloadSizeSql(p)} AS bytes FROM ${from}
+        SELECT ${address} AS address,${order} AS cursor,${storedPayloadSizeSql(p)} AS bytes FROM ${fromInteger}
         WHERE ${p} IS NOT NULL${ordered}${scope.sql}${cursor === undefined ? "" : ` AND ${order}>?`} ORDER BY ${order} LIMIT ${size}
       ),bounded AS (SELECT address,SUM(bytes+1)OVER(ORDER BY cursor)AS bytes FROM candidates)
-      SELECT ${integerColumns + (pair ? ",r.baseline,r.materialized" : "")},${p} AS payload,${order} AS cursor FROM ${from}
+      SELECT ${integerColumns + (pair ? ",r.baseline,r.materialized" : "")},${p} AS payload,${order} AS cursor FROM ${fromInteger}
       WHERE ${address} IN(SELECT address FROM bounded WHERE bytes<=${4 * 1024 * 1024 - 1} OR address=(SELECT address FROM candidates ORDER BY cursor LIMIT 1)) ORDER BY ${order}`;
       const page = this.statement(sql).all(...values) as Record[];
       if (!page.length) return;

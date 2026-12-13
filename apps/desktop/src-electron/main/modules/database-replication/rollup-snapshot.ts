@@ -5,25 +5,41 @@ import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replicatio
 import type { ReplicaRollupSnapshot } from "@tau/database-replication/rollup-maintenance";
 import type { TablePolicy } from "@tau/db-schema/replication";
 
-/** 文件备份保留原连接；快照准备失败只清理本次所属的临时目录。 */
+/** 按页备份，期间的任何并发提交都会使本次副本失效。 */
+export async function backupDesktopRollup(source: ReplicaStore, check: () => void) {
+  check();
+  const directory = await mkdtemp(join(tmpdir(), "tau-replica-rollup-"));
+  const close = () => rm(directory, { recursive: true, force: true });
+  try {
+    check();
+    const stamp = source.driver.stamp(),
+      file = join(directory, "snapshot.db");
+    await source.driver.db.backup(file, {
+      progress() {
+        check();
+        return 64;
+      },
+    });
+    check();
+    if (source.driver.stamp() !== stamp)
+      throw new Error("REPLICA_ROLLUP_SOURCE_CHANGED: 原库已变化，保留输入并延后整理");
+    return { file, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
 export async function openDesktopReplicaRollupSnapshot(
   source: ReplicaStore,
   policies: Readonly<Record<string, TablePolicy>>,
   options: ReplicaStoreOptions,
   check: () => void
 ): Promise<ReplicaRollupSnapshot> {
-  check();
-  const directory = await mkdtemp(join(tmpdir(), "tau-replica-rollup-"));
+  const { file, close } = await backupDesktopRollup(source, check);
   let driver: ReturnType<typeof source.driver.fork> | undefined;
   let candidate: ReplicaStore | undefined;
   try {
-    check();
-    const stamp = source.driver.stamp(),
-      file = join(directory, "snapshot.db");
-    await source.driver.db.backup(file);
-    check();
-    if (source.driver.stamp() !== stamp)
-      throw new Error("REPLICA_ROLLUP_SOURCE_CHANGED: 原库已变化，保留输入并延后整理");
     driver = source.driver.fork(file);
     candidate = await ReplicaStore.open(
       driver,
@@ -51,7 +67,7 @@ export async function openDesktopReplicaRollupSnapshot(
         try {
           store.close();
         } finally {
-          await rm(directory, { recursive: true, force: true });
+          await close();
         }
       },
     };
@@ -60,7 +76,7 @@ export async function openDesktopReplicaRollupSnapshot(
       if (candidate) candidate.close();
       else if (driver?.db.open) driver.close();
     } finally {
-      await rm(directory, { recursive: true, force: true });
+      await close();
     }
     throw error;
   }

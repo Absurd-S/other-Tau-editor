@@ -23,13 +23,18 @@ it("桌面自动滚动先验证完整恢复，慢移动端确认后才裁剪；�
   const left = new ReplicaDriver(),
     runtime = await WasmReplicaRuntime.create(),
     right = runtime.open();
-  const sql = "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)";
+  // 正式库的持久触发器依赖视图，缺失时恢复副本连 INSERT 都无法准备。
+  const sql = `CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);
+    CREATE VIEW entry_titles AS SELECT title FROM entries;
+    CREATE TRIGGER distinct_title BEFORE INSERT ON entries
+    WHEN EXISTS(SELECT 1 FROM entry_titles WHERE title=NEW.title)
+    BEGIN SELECT RAISE(ABORT,'duplicate title'); END`;
   left.db.exec(sql);
   right.db.exec(sql);
   left.db.exec("INSERT INTO entries(title)VALUES('原基线')");
   const configuration = { source: "automatic-rollup", epoch: "epoch", actor: "desktop" },
-    policies = { entries: {} },
-    options = { protocolEpoch: 1, compatibleReadEpochs: [] };
+    policies = { entries: { triggerRoles: { distinct_title: "guard" as const } } },
+    options = { protocolEpoch: 1, compatibleReadEpochs: [], metadataStorage: 2 as const };
   const a = await ReplicaStore.open(
       left,
       configuration,
@@ -250,7 +255,10 @@ it("桌面自动滚动先验证完整恢复，慢移动端确认后才裁剪；�
 it("提供方真正重绑到空存储后从保留原件重建滚动材料，原队列和原检查点不变", async () => {
   const driver = new ReplicaDriver();
   driver.db.exec(
-    "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);INSERT INTO entries(title)VALUES('原基线')"
+    // 跨页建立的基线保留各页接纳顺序，不能在滚动恢复时按引用全局重排。
+    `CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);
+     WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<256)
+     INSERT INTO entries(title) SELECT '原基线'||i FROM ids`
   );
   const policies = { entries: {} },
     options = { protocolEpoch: 1, compatibleReadEpochs: [] },
@@ -343,8 +351,8 @@ it("提供方真正重绑到空存储后从保留原件重建滚动材料，原�
       )
     ).toEqual(Buffer.from(receipt.manifest));
     expect(originals()).toEqual(before);
-    expect(driver.db.prepare("SELECT title FROM entries ORDER BY title").all()).toEqual([
-      { title: "原基线" },
+    expect(driver.db.prepare("SELECT title FROM entries ORDER BY id").all()).toEqual([
+      ...Array.from({ length: 256 }, (_, i) => ({ title: `原基线${i + 1}` })),
       { title: "未确认原件" },
     ]);
   } finally {
@@ -507,5 +515,94 @@ it("文件滚动快照遇并发提交时保全原连接和新输入，释放所�
   } finally {
     intercepted.mockRestore();
     store.close();
+  }
+});
+
+it("后台整理退出后从失败时刻退避，普通事件照常发送，之后能重建并接纳快照", async () => {
+  const driver = new ReplicaDriver();
+  driver.db.exec("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)");
+  const policies = { entries: {} },
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] };
+  const source = await ReplicaStore.open(
+    driver,
+    { source: "rollup-retry", epoch: "epoch", actor: "desktop" },
+    policies,
+    undefined,
+    undefined,
+    {},
+    options
+  );
+  const files = new Map<string, Uint8Array>();
+  const provider = {
+    async get(name: string) {
+      return files.get(name)?.slice();
+    },
+    async putImmutable(name: string, bytes: Uint8Array) {
+      files.set(name, bytes.slice());
+    },
+    async list(prefix: string) {
+      return { names: [...files.keys()].filter(name => name.startsWith(prefix)).sort() };
+    },
+  };
+  let failed = false,
+    released = false;
+  const maintenance = new ReplicaRollupMaintenance(
+    source,
+    provider,
+    1,
+    policies,
+    options,
+    async check => {
+      if (!failed)
+        return {
+          async execute(): Promise<string> {
+            // 现场完整回放比检查间隔更长，开始时间不能作为下次重试的起点。
+            vi.advanceTimersByTime(120_000);
+            failed = true;
+            throw new Error("REPLICA_ROLLUP_PROCESS_EXIT");
+          },
+          async close() {
+            released = true;
+          },
+        };
+      return openDesktopReplicaRollupSnapshot(source, policies, options, check);
+    },
+    { events: 1, bytes: 1024, intervalMs: 60_000 }
+  );
+  const sync = new AutomaticReplicaSync(
+    source,
+    provider,
+    1,
+    600000,
+    undefined,
+    undefined,
+    undefined,
+    context => maintenance.run(context)
+  );
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    source.write(db => db.exec("INSERT INTO entries(title) VALUES('first')"));
+    await sync.start();
+    expect(released).toBe(true);
+    expect(source.rollupReceipt()).toBeUndefined();
+    vi.advanceTimersByTime(61_000);
+    source.write(db => db.exec("INSERT INTO entries(title) VALUES('second')"));
+    await sync.flush();
+    expect(source.rollupReceipt()).toBeUndefined();
+    const frames = source.frames();
+    expect(frames.length).toBeGreaterThan(0);
+    for (const frame of frames)
+      expect(files.get(sync.eventsRoot + bytesHash(frame) + ".bin")).toEqual(Buffer.from(frame));
+    vi.advanceTimersByTime(3_600_000);
+    await sync.flush();
+    const receipt = source.rollupReceipt();
+    if (!receipt) throw new Error("退避后未生成可恢复快照");
+    expect(
+      [...files.keys()].some(name => name.endsWith("/manifests/" + receipt.id + ".json"))
+    ).toBe(true);
+  } finally {
+    vi.useRealTimers();
+    await sync.stop();
+    source.close();
   }
 });

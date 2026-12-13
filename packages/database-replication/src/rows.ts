@@ -181,6 +181,11 @@ export class ReplicaRows {
   *currentPages(size = 500, table?: string): Generator<LogicalRow[]> {
     yield* this.pages("COALESCE(materialized,baseline)", size, table);
   }
+  *rollupPages(): Generator<LogicalRow[]> {
+    // 原行沿用首次接纳顺序，新增行附在末尾，恢复差异后仍能逐页核验原检查点。
+    for (const kind of ["rollupBaseline", "rollupCreated"] as const)
+      for (const page of this.records.pages(kind, 500)) yield page.map(row => this.decode(row));
+  }
   /** 全范围只读核验不依赖引用排序，连续读取避免每页重新查询逻辑索引。 */
   *scanCurrentPages(size = 500): Generator<LogicalRow[]> {
     if (!Number.isSafeInteger(size) || size < 1 || size > 1000) throw new Error("复制分页大小无效");

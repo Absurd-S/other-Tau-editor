@@ -53,6 +53,19 @@ export interface ReplicaDiagnosticContext {
   readonly syncRound: string;
 }
 
+const steps = [
+  "list",
+  "fetch",
+  "fields",
+  "receive",
+  "reconcile",
+  "publication",
+  "checkpoint",
+  "upload",
+  "before-write",
+  "after-write",
+] as const;
+
 export interface ReplicaDiagnosticDetail {
   readonly table?: string;
   readonly tables?: readonly string[];
@@ -86,6 +99,11 @@ export interface ReplicaDiagnosticDetail {
   readonly conflicts?: number;
   readonly applied?: number;
   readonly durationMs?: number;
+  readonly inputMs?: number;
+  readonly mergeMs?: number;
+  readonly packageHash?: string;
+  readonly dependencyHash?: string;
+  readonly step?: (typeof steps)[number];
   readonly eventHash?: string;
   readonly cursorHash?: string;
   readonly revision?: string;
@@ -450,6 +468,8 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "conflicts",
     "applied",
     "durationMs",
+    "inputMs",
+    "mergeMs",
   ] as const) {
     const value = input[key];
     if (
@@ -460,7 +480,16 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     )
       result[key] = Math.round(value * 100) / 100;
   }
-  for (const key of ["eventHash", "cursorHash", "rowHash", "scopeHash", "commitHash"] as const) {
+  if (input.step && steps.includes(input.step)) result.step = input.step;
+  for (const key of [
+    "eventHash",
+    "cursorHash",
+    "rowHash",
+    "scopeHash",
+    "commitHash",
+    "packageHash",
+    "dependencyHash",
+  ] as const) {
     const value = input[key];
     if (typeof value === "string" && /^[a-f0-9]{16,64}$/.test(value))
       result[key] = value.slice(0, 16);
@@ -508,7 +537,7 @@ export class ReplicaDiagnostics {
   }
   #round = "local";
   #events: ReplicaDiagnosticEvent[] = [];
-  #states = new Map<string, string>();
+  #states = new Map<string, { value: string; time: number }>();
   #suppressed = 0;
   constructor(
     configuration: { source: string; epoch: string; actor: string },
@@ -561,11 +590,18 @@ export class ReplicaDiagnostics {
     input: ReplicaDiagnosticDetail = {},
     error?: unknown
   ): void {
-    const stable = { ...detail(input), durationMs: undefined };
+    const stable = {
+      ...detail(input),
+      durationMs: undefined,
+      inputMs: undefined,
+      mergeMs: undefined,
+    };
     const key = JSON.stringify([
       phase,
       action,
       stable.role,
+      stable.step,
+      stable.packageHash,
       stable.table,
       stable.scopeHash,
       stable.rowHash,
@@ -575,11 +611,18 @@ export class ReplicaDiagnostics {
       stable,
       error === undefined ? null : replicaDiagnosticError(error),
     ]);
-    if (this.#states.get(key) === value) {
+    const previous = this.#states.get(key);
+    const now = this.now();
+    // 连续慢回放可能长时间没有状态变化，保留低频耗时样本。
+    const sample =
+      phase === "plan" &&
+      (action === "prepared" || action === "summary") &&
+      (input.durationMs ?? 0) >= 500;
+    if (previous?.value === value && !(sample && now - previous.time >= 15000)) {
       this.#suppressed++;
       return;
     }
-    this.#states.set(key, value);
+    this.#states.set(key, { value, time: now });
     if (this.#states.size > 256) {
       const oldest = this.#states.keys().next().value;
       if (oldest !== undefined) this.#states.delete(oldest);

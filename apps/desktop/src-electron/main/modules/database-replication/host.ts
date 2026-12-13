@@ -95,7 +95,7 @@ import {
   replicaDatabasePhysicalConnection,
 } from "./managed";
 import { ReplicaResourceFiles } from "./resource-files";
-import { openDesktopReplicaRollupSnapshot } from "./rollup-snapshot";
+import { reserveDesktopRollup } from "./rollup-process";
 
 export interface DesktopReplicaRegistration {
   readonly schedule?: ReplicaSyncConfigurationPort;
@@ -642,7 +642,14 @@ export class DesktopReplicaHost {
           registration.schemaRevision,
           policies,
           storeOptions,
-          check => openDesktopReplicaRollupSnapshot(activeStore, policies, storeOptions, check)
+          check =>
+            reserveDesktopRollup(
+              activeStore,
+              provider,
+              policies,
+              registration.schemaRevision,
+              check
+            )
         );
         const current = () => {
           const session = this.sessions.get(key(name));

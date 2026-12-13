@@ -1,3 +1,4 @@
+import { replicaDiagnosticId } from "@tau/database-replication/diagnostics";
 import type { ReplicaStore, ReplicaStoreOptions } from "@tau/database-replication/store";
 import {
   canonicalJson,
@@ -163,6 +164,33 @@ it("缺片期间写入本机回执不重复回放旧事件，缺片到达后仍�
   await receive(f.target, [f.last]);
   await equalFull(f.target, f.checkpoint, [...f.observed, f.last]);
   expect(f.target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("prepared");
+});
+
+it("缺片时完成操作只记等待，补齐后事务回滚不报成功，重试提交才记生效", async () => {
+  const { target, last } = await missing();
+  const db = target.driver.db;
+  const done = () => db.prepare("SELECT done FROM notes").pluck().get();
+  const events = () =>
+    target
+      .diagnosticSummary()
+      .recent.filter(event => event.eventHash === replicaDiagnosticId("source#4"));
+  const applied = () => events().some(event => event.phase === "commit" && event.applied === 1);
+  expect(done()).toBe(0n);
+  expect(
+    events().some(event => event.phase === "plan" && event.waiting && event.dependencyHash)
+  ).toBe(true);
+  expect(applied()).toBe(false);
+  await target.receive(last);
+  db.exec(
+    "CREATE TEMP TRIGGER reject_apply BEFORE UPDATE ON replica_applications BEGIN SELECT RAISE(ABORT,'reject receipt'); END"
+  );
+  expect(() => target.reconcile()).toThrow("reject receipt");
+  expect(done()).toBe(0n);
+  expect(applied()).toBe(false);
+  db.exec("DROP TRIGGER reject_apply");
+  target.reconcile();
+  expect(done()).toBe(1n);
+  expect(applied()).toBe(true);
 });
 
 it("旧发布组仍缺片时，独立完整新组只追加新增事务且与全量结果逐轮一致", async () => {

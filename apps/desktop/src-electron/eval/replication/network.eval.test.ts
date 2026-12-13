@@ -6,6 +6,7 @@ import {
 } from "@tau/database-replication/checkpoint-transfer";
 import { referencedPublicationScopes } from "@tau/database-replication/publication-queue";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { readReplicaFramePage } from "@tau/database-replication/frame-pages";
 import {
   AutomaticReplicaSync,
   bytesHash,
@@ -1162,6 +1163,55 @@ it("变更游标包含分页后新增的字典序更早对象，服务重启与�
   const resumed = await provider.changes("scope/", cursor);
   expect(resumed.names).toEqual(["scope/earlier-after-restart"]);
   await expect(provider.changes("other/", resumed.cursor)).rejects.toThrow("读取失败");
+});
+
+it("移动端按原生查询预算读取发件，跨页和单条超限都保留原包且游标可续读", async () => {
+  // 已接收的大事件也要从手机转发，按行取下一条探测数据就可能超出原生预算。
+  const db = new Database(":memory:", { nativeBinding: binding });
+  try {
+    db.exec(metadata);
+    const put = db.prepare(
+      "INSERT INTO replica_events(id,actor,sequence,lamport,payload) VALUES(?,'source',?,?,?)"
+    );
+    const expected: string[] = [];
+    for (const size of [16, 8 * 1024 * 1024 + 1, 23]) {
+      const sequence = expected.length + 1;
+      const bytes = Buffer.alloc(size, sequence);
+      bytes[bytes.length - 1] = 255;
+      put.run(`source#${sequence}`, sequence, sequence, bytes);
+      expected.push(bytesHash(bytes));
+    }
+    const query = async (sql: string) => {
+      const rows = db.prepare(sql).all() as Record<string, unknown>[];
+      const total = rows
+        .flatMap(row => Object.values(row))
+        .reduce<number>(
+          (size, value) =>
+            size +
+            (value instanceof Uint8Array
+              ? 2 * value.byteLength
+              : typeof value === "string"
+                ? Buffer.byteLength(value)
+                : 32),
+          0
+        );
+      if (total > 16 * 1024 * 1024) throw new Error("REPLICA_QUERY_CAPACITY");
+      return rows;
+    };
+    const received: string[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await readReplicaFramePage(query, cursor);
+      received.push(...page.frames.map(bytesHash));
+      if (!page.hasMore) break;
+      expect(page.cursor).not.toBe(cursor);
+      expect(received.length).toBeLessThanOrEqual(expected.length);
+      cursor = page.cursor;
+    }
+    expect(received).toEqual(expected);
+  } finally {
+    db.close();
+  }
 });
 
 it("发件分页可补传乱序收件与歧义原件，VACUUM 后重新扫描仍保留所有事件", async () => {

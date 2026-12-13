@@ -107,6 +107,35 @@ it("保存失败不发布新配置，相同配置可以重试，失败不阻塞�
   expect(mocks.write).toHaveBeenCalledTimes(2);
   expect((await settings.getSettingSnapshot()).ttsProviders[0].config).toEqual({ key: "new-a" });
 });
+it("配对切库时文件被短暂占用，重试成功后才发布新库，后续设置仍按顺序保存", async () => {
+  const settings = await setup();
+  const blocked = Promise.withResolvers<void>();
+  vi.useFakeTimers();
+  try {
+    mocks.rename.mockImplementationOnce(async () => {
+      blocked.resolve();
+      throw Object.assign(new Error("file in use"), { code: "EPERM" });
+    });
+    const switching = settings.updateSetting(current => ({
+      ...current,
+      database: { active: "paired.db" },
+    }));
+    const later = settings.updateSetting(current => ({ ...current, marker: "after" }));
+    await blocked.promise;
+    expect((await settings.getSettingSnapshot()).database).toBeUndefined();
+    expect(mocks.broadcast).not.toHaveBeenCalled();
+    await vi.runAllTimersAsync();
+    await Promise.all([switching, later]);
+    expect(JSON.parse(mocks.write.mock.calls.at(-1)?.[1])).toMatchObject({
+      database: { active: "paired.db" },
+      marker: "after",
+    });
+    expect((await settings.getSettingSnapshot()).database.active).toBe("paired.db");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("两个账号并发保存按最新已提交设置合并，不覆盖另一账号", async () => {
   const settings = await setup();
   await Promise.all([

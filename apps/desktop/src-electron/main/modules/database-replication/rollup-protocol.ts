@@ -1,0 +1,27 @@
+import type { ReplicaStore } from "@tau/database-replication/store";
+import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
+import type { TablePolicy } from "@tau/db-schema/replication";
+
+export interface RollupJob {
+  file: string;
+  existing?: string;
+  configuration: ReplicaStore["configuration"];
+  schemaRevision: number;
+  protocolEpoch: number;
+  policies: Readonly<Record<string, TablePolicy>>;
+  previousProfiles: ReplicaStore["previousProfiles"];
+  limits: ReplicaStore["limits"];
+  history?: Uint8Array;
+  profileHash: string;
+}
+
+export type RollupCommand =
+  | { kind: "start"; job: RollupJob }
+  | { kind: "reply"; id: number; bytes?: Uint8Array };
+
+export type RollupMessage =
+  | { kind: "get"; id: number; name: string }
+  | { kind: "put"; id: number; name: string; bytes: Uint8Array }
+  | { kind: "progress"; progress: ReplicaSyncProgress }
+  | { kind: "done"; digest: string }
+  | { kind: "failed"; code: string };

@@ -288,6 +288,66 @@ it("进行中的完整同步不被关闭开关截断，轮内新增输入连续�
   expect(f.lists).toHaveLength(reads);
 });
 
+it("配对后同批一个请求悬挂时能定位原包，下载恢复后可关联到实际提交", async () => {
+  const f = await fixture(config({ autoSyncEnabled: false }));
+  const target = await peer(f.store.checkpoint());
+  f.store.write(db =>
+    db.exec("INSERT INTO notes(title,body) VALUES('private-title','private-body')")
+  );
+  f.store.write(db => db.exec("UPDATE notes SET done=1,completed_at=42"));
+  await f.sync.syncNow();
+  const [blocked] = f.puts.filter(name => name.startsWith(f.sync.eventsRoot));
+  if (!blocked) throw new Error("无远端事件");
+  const hash = blocked.slice(f.sync.eventsRoot.length, f.sync.eventsRoot.length + 16);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const sync = new AutomaticReplicaSync(
+    target,
+    {
+      ...f.provider,
+      async get(name) {
+        if (name === blocked) await gate;
+        return f.provider.get(name);
+      },
+    },
+    1,
+    60000,
+    undefined,
+    undefined,
+    target.diagnostics
+  );
+  owned.push({ sync, store: target });
+  const task = sync.syncNow();
+  try {
+    await vi.advanceTimersByTimeAsync(10000);
+    const pending = target.diagnosticSummary().recent;
+    expect(
+      pending.some(
+        event => event.step === "fetch" && event.packageHash === hash && event.outcome === "waiting"
+      )
+    ).toBe(true);
+    expect(target.outcomes()).toEqual([]);
+  } finally {
+    release();
+    await task;
+  }
+  const summary = target.diagnosticSummary();
+  const receipt = summary.recent.find(
+    event => event.action === "transaction" && event.packageHash === hash
+  );
+  expect(receipt?.tables).toContain("notes");
+  expect(
+    summary.recent.some(
+      event =>
+        event.phase === "commit" && event.applied === 1 && event.eventHash === receipt?.eventHash
+    )
+  ).toBe(true);
+  expect(target.driver.db.prepare("SELECT done FROM notes").pluck().get()).toBe(1n);
+  expect(JSON.stringify(summary)).not.toContain("private-");
+});
+
 it("宿主释放并恢复传输会话后延续失败退避，前台唤醒不能绕过余下冷却", async () => {
   const f = await fixture(config());
   f.fail("REPLICA_HTTP_429");

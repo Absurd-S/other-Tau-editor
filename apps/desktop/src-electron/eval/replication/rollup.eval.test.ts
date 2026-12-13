@@ -18,7 +18,8 @@ const policies = {
   fail_parent: { scope: "local" as const },
   fail_child: { scope: "local" as const },
 };
-const releaseOptions = { protocolEpoch: 1, compatibleReadEpochs: [] };
+// 正式主库会启用元数据压页，滚动恢复不能在安装事务中执行 VACUUM。
+const releaseOptions = { protocolEpoch: 1, compatibleReadEpochs: [], metadataStorage: 2 as const };
 
 async function rollupTransferFixture() {
   const { canonicalJson, sqlValue } = await import("@tau/db-schema/replication");

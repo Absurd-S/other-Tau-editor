@@ -26,6 +26,7 @@ import {
   replicaDiagnosticId,
   ReplicaDiagnostics,
   type ReplicaDiagnosticPhase,
+  type ReplicaDiagnosticDetail,
 } from "./diagnostics";
 import type { ReplicaFactGcProgress } from "./fact-gc-channel";
 import type { ReplicaFramePage } from "./frame-pages";
@@ -662,7 +663,10 @@ export class AutomaticReplicaSync {
     }
   }
   private async names(prefix: string): Promise<readonly string[]> {
-    const names = (await this.provider.listAll?.(prefix)) ?? (await this.pagedNames(prefix));
+    const names = await this.observe(
+      "list",
+      async () => (await this.provider.listAll?.(prefix)) ?? this.pagedNames(prefix)
+    );
     if (new Set(names).size !== names.length) throw new Error("同步对象分页重复");
     return names;
   }
@@ -941,8 +945,57 @@ export class AutomaticReplicaSync {
     }
     return index;
   }
+  private async observe<T>(
+    step: NonNullable<ReplicaDiagnosticDetail["step"]>,
+    operation: () => T | Promise<T>,
+    packageHash?: string
+  ): Promise<T> {
+    const started = Date.now();
+    const lifecycle = this.#lifecycleGeneration;
+    const phase = this.#activePhase;
+    const active = () => this.#running && lifecycle === this.#lifecycleGeneration;
+    // 同批请求需全部返回后才开始接收，未返回的请求也必须能定位。
+    const timer = setTimeout(() => {
+      if (active())
+        this.diagnostics.emit(phase, "summary", {
+          step,
+          packageHash,
+          durationMs: Date.now() - started,
+          outcome: "waiting",
+        });
+    }, 5000);
+    try {
+      const result = await operation();
+      const durationMs = Date.now() - started;
+      if (active() && durationMs >= 500)
+        this.diagnostics.emit(phase, "summary", {
+          step,
+          packageHash,
+          durationMs,
+          state: "complete",
+        });
+      return result;
+    } catch (error) {
+      if (active())
+        this.diagnostics.changed(
+          phase,
+          "summary",
+          {
+            step,
+            packageHash,
+            durationMs: Date.now() - started,
+            outcome: "error",
+          },
+          error
+        );
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   private async once(): Promise<void> {
-    const index = await this.remoteIndex();
+    this.#activePhase = "transport";
+    const index = await this.observe("list", () => this.remoteIndex());
     const maintenance =
       !index ||
       Boolean(this.#receipt?.maintenance) ||
@@ -981,7 +1034,9 @@ export class AutomaticReplicaSync {
       await this.endpoint.refreshProjections?.();
       this.#projectionDay = day;
     }
-    const preparation = await this.endpoint.flushPublications?.();
+    const preparation = await this.observe("publication", () =>
+      this.endpoint.flushPublications?.()
+    );
     this.#waitingForPreparation = Boolean(preparation?.pending);
     if (preparation)
       this.diagnostics.changed("capture", "publication", {
@@ -992,7 +1047,10 @@ export class AutomaticReplicaSync {
     this.progress({ stage: "checking-remote" });
     if (!index || index.baseline) await this.checkSchema();
     const checkpoint = !this.#checkpointUploaded
-      ? await (this.endpoint.publicationCheckpointSource?.() ?? this.endpoint.checkpointSource())
+      ? await this.observe(
+          "checkpoint",
+          () => this.endpoint.publicationCheckpointSource?.() ?? this.endpoint.checkpointSource()
+        )
       : undefined;
     if (
       checkpoint &&
@@ -1033,15 +1091,17 @@ export class AutomaticReplicaSync {
       } else {
         const reused =
           receipt &&
-          (await reuseReplicaCheckpointPublication(
-            this.provider,
-            prefix,
-            checkpoint,
-            receipt,
-            () => {
-              if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
-            },
-            this.libraryRoot
+          (await this.observe("checkpoint", () =>
+            reuseReplicaCheckpointPublication(
+              this.provider,
+              prefix,
+              checkpoint,
+              receipt,
+              () => {
+                if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
+              },
+              this.libraryRoot
+            )
           ));
         if (reused && receipt)
           this.diagnostics.emit("transport", "skip", {
@@ -1092,8 +1152,9 @@ export class AutomaticReplicaSync {
       const frames = [
         ...new Map(
           page.frames.map(frame => {
-            const name = `${eventsRoot}${bytesHash(frame)}.bin`;
-            return [name, { name, frame }] as const;
+            const hash = bytesHash(frame);
+            const name = `${eventsRoot}${hash}.bin`;
+            return [name, { name, frame, hash }] as const;
           })
         ).values(),
       ];
@@ -1102,7 +1163,7 @@ export class AutomaticReplicaSync {
         for (let offset = 0; offset < frames.length; offset += 512)
           for (const hash of await this.endpoint.archivedEncodings({
             id: this.#rollupArchive.id,
-            hashes: frames.slice(offset, offset + 512).map(item => bytesHash(item.frame)),
+            hashes: frames.slice(offset, offset + 512).map(item => item.hash),
           }))
             archived.add(hash);
       if (frames.length && peerRound?.canPublish !== false)
@@ -1113,9 +1174,9 @@ export class AutomaticReplicaSync {
         });
       for (let offset = 0; offset < frames.length && peerRound?.canPublish !== false; offset += 4) {
         const results = await Promise.allSettled(
-          frames.slice(offset, offset + 4).map(async ({ name, frame }) => {
+          frames.slice(offset, offset + 4).map(async ({ name, frame, hash }) => {
             if (!this.#published.has(name)) {
-              if (archived.has(bytesHash(frame))) {
+              if (archived.has(hash)) {
                 this.rememberPublished(name);
                 return;
               }
@@ -1127,11 +1188,11 @@ export class AutomaticReplicaSync {
                 (replicaFieldRoots(frame).length > 0 ||
                   !(await this.publishedInPreviousTrack(frame, listedEvents)))
               ) {
-                await this.provider.putImmutable(name, frame);
+                await this.observe("upload", () => this.provider.putImmutable(name, frame), hash);
                 this.diagnoseWake();
                 this.diagnostics.emit("transport", "upload", {
                   bytes: frame.byteLength,
-                  eventHash: bytesHash(frame),
+                  eventHash: hash,
                 });
               }
               this.rememberPublished(name);
@@ -1165,10 +1226,11 @@ export class AutomaticReplicaSync {
       let scanCursor = this.#providerCursor;
       let persistCursor = true;
       const cursors = new Set<string>(this.#providerCursor ? [this.#providerCursor] : []);
+      const listChanges = this.provider.changes.bind(this.provider);
       while (more && this.#running) {
         let changes: ReplicaObjectChanges;
         try {
-          changes = await this.provider.changes(eventsRoot, scanCursor);
+          changes = await this.observe("list", () => listChanges(eventsRoot, scanCursor));
         } catch (error) {
           if (!(error instanceof ReplicaProviderCursorExpired) || !scanCursor) throw error;
           this.diagnostics.emit("transport", "cursor-reset");
@@ -1177,7 +1239,7 @@ export class AutomaticReplicaSync {
           persistCursor = true;
           this.#dirty = true;
           cursors.clear();
-          changes = await this.provider.changes(eventsRoot);
+          changes = await this.observe("list", () => listChanges(eventsRoot));
         }
         if (changes.hasMore && (!changes.names.length || cursors.has(changes.cursor)))
           throw new Error("同步变更游标没有前进");
@@ -1200,7 +1262,7 @@ export class AutomaticReplicaSync {
     this.#waitingForPreparation ||= !fieldsReady;
     this.#activePhase = "plan";
     this.progress({ stage: "applying" });
-    await this.endpoint.reconcile();
+    await this.observe("reconcile", () => this.endpoint.reconcile());
     this.#backlog = await this.endpoint.backlog();
     // 发布组未封口、成员尚未到齐或已有下一轮时，暂不发布中间水位，也不授予回收资格。
     const deferWatermark =
@@ -1505,9 +1567,19 @@ export class AutomaticReplicaSync {
       this.progress({ stage: "downloading-changes", completed: 0, total: missing.length });
     for (let offset = 0; offset < missing.length; offset += 4) {
       const batch = missing.slice(offset, offset + 4);
+      this.diagnostics.emit("transport", "start", {
+        step: "fetch",
+        count: batch.length,
+        pending: missing.length - offset,
+        packageHash: batch[0]?.hash,
+      });
       const results = await Promise.allSettled(
         batch.map(async ({ name, hash }) => {
-          const frame = await (this.provider.getListed?.(name) ?? this.provider.get(name));
+          const frame = await this.observe(
+            "fetch",
+            () => this.provider.getListed?.(name) ?? this.provider.get(name),
+            hash
+          );
           if (!frame) throw new Error("已列出的同步对象不可读取");
           if (eventsRoot === this.eventsRoot && frame.byteLength > 16 * 1024 * 1024)
             throw new Error("REPLICA_CAPACITY");
@@ -1531,11 +1603,18 @@ export class AutomaticReplicaSync {
         });
       for (const [index, result] of results.entries()) {
         if (result.status === "rejected") throw result.reason;
+        const record = batch[index];
+        if (!record) throw new Error("同步接收分页丢失对象身份");
         try {
-          await this.fieldClosure(
-            result.value,
-            "receive",
-            Number(/\/epoch-(\d+)\//.exec(eventsRoot)?.[1] ?? 1)
+          await this.observe(
+            "fields",
+            () =>
+              this.fieldClosure(
+                result.value,
+                "receive",
+                Number(/\/epoch-(\d+)\//.exec(eventsRoot)?.[1] ?? 1)
+              ),
+            record.hash
           );
         } catch (error) {
           if (!(error instanceof ReplicaFieldWaiting)) throw error;
@@ -1544,12 +1623,16 @@ export class AutomaticReplicaSync {
         }
         this.#activePhase = "commit";
         const match = /\/data\/epoch-([1-9][0-9]*)\/events\/$/.exec(eventsRoot);
-        const outcome = await this.endpoint.receive(result.value, match ? Number(match[1]) : 1);
+        const outcome = await this.observe(
+          "receive",
+          () => this.endpoint.receive(result.value, match ? Number(match[1]) : 1),
+          record.hash
+        );
         this.#activePhase = "transport";
         this.diagnoseWake();
         this.diagnostics.emit("transport", "download", {
           bytes: result.value.byteLength,
-          eventHash: bytesHash(result.value),
+          eventHash: record.hash,
         });
         if (outcome !== "known")
           this.diagnostics.changed(
@@ -1560,9 +1643,7 @@ export class AutomaticReplicaSync {
               outcome === "invalid" ? "REPLICA_INPUT_INVALID" : "REPLICA_INPUT_INCOMPATIBLE"
             )
           );
-        const name = batch[index]?.name;
-        if (!name) throw new Error("同步接收分页丢失对象身份");
-        this.rememberPublished(name);
+        this.rememberPublished(record.name);
       }
     }
     if (missing.length && complete && this.#receipt) this.#dirty = true;

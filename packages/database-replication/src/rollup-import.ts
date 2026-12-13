@@ -63,7 +63,6 @@ function restoreOrigins(
       if (!records.restoreBaseline(ref, row === null ? null : encodeStoredRow(row, encodeUtf8(id))))
         invalid();
     }
-  records.restoreBaselineOrder(seen);
 }
 function restoreMetadata(driver: ReplicaDriver, pages: Pages) {
   const tables = new Map(
@@ -364,6 +363,8 @@ export async function importReplicaRollup(input: {
     const resolve = options.resolvePreviousProfiles;
     const openOptions: ReplicaStoreOptions = {
       ...options,
+      // 两次开库均处于恢复保存点内，压页由外层宿主在事务结束后处理。
+      metadataStorage: undefined,
       protocolEpoch: manifest.protocolEpoch,
       compatibleReadEpochs: previousEpochs,
       beforeCheckpointInstall: undefined,

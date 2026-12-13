@@ -1,0 +1,102 @@
+import Database from "better-sqlite3";
+import { constants, setPriority } from "node:os";
+import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
+import { buildVerifiedReplicaRollup } from "@tau/database-replication/rollup-maintenance";
+import { readReplicaRollup } from "@tau/database-replication/rollup-transfer";
+import { ReplicaStore } from "@tau/database-replication/store";
+import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
+import { desktopReplicaCodecs } from "../modules/database-replication/codecs";
+import { ReplicaDriver } from "../modules/database-replication/driver";
+import { desktopMainReplicaStoreOptions } from "../modules/database-replication/main-storage";
+import type {
+  RollupCommand,
+  RollupJob,
+  RollupMessage,
+} from "../modules/database-replication/rollup-protocol";
+
+const port = process.parentPort;
+if (!port) throw new Error("REPLICA_ROLLUP_PROCESS_REQUIRED");
+const send = (message: RollupMessage) => port.postMessage(message);
+const pending = new Map<number, (bytes?: Uint8Array) => void>();
+let sequence = 0;
+function request(name: string, bytes?: Uint8Array) {
+  return new Promise<Uint8Array | undefined>(resolve => {
+    const id = ++sequence;
+    pending.set(id, resolve);
+    send(bytes ? { kind: "put", id, name, bytes } : { kind: "get", id, name });
+  });
+}
+
+// 存储凭据和删除权限留在主进程，子进程只处理当前快照的不可变对象。
+const provider: ReplicaObjectProvider = {
+  get: name => request(name),
+  async putImmutable(name, bytes) {
+    await request(name, bytes);
+  },
+  async list() {
+    throw new Error("REPLICA_ROLLUP_INVALID");
+  },
+};
+
+async function run(job: RollupJob) {
+  try {
+    setPriority(0, constants.priority.PRIORITY_LOW);
+  } catch {
+    // 宿主系统可能不允许调整调度优先级。
+  }
+  const options = desktopMainReplicaStoreOptions(job.policies);
+  const driver = new ReplicaDriver({}, new Database(job.file, { fileMustExist: true }));
+  let store: ReplicaStore | undefined;
+  try {
+    store = await ReplicaStore.open(
+      driver,
+      job.configuration,
+      job.policies,
+      undefined,
+      job.limits,
+      desktopReplicaCodecs,
+      {
+        ...options,
+        initialization: "resume",
+        diagnosticRole: "candidate",
+        previousProfiles: job.previousProfiles,
+        schemaHistory: async () => job.history,
+      }
+    );
+    if (store.profile.hash !== job.profileHash || store.protocolEpoch !== job.protocolEpoch)
+      throw new Error("REPLICA_PROFILE_CHANGED");
+    const existing = job.existing
+      ? await readReplicaRollup(provider, {
+          ...job.configuration,
+          protocolEpoch: store.protocolEpoch,
+          id: job.existing,
+        })
+      : undefined;
+    const result = await buildVerifiedReplicaRollup(
+      store,
+      provider,
+      job.schemaRevision,
+      job.policies,
+      options,
+      existing,
+      progress => send({ kind: "progress", progress })
+    );
+    return result.id;
+  } finally {
+    if (store) store.close();
+    else if (driver.db.open) driver.close();
+  }
+}
+
+port.on("message", ({ data }: { data: RollupCommand }) => {
+  if (data.kind === "reply") {
+    const resolve = pending.get(data.id);
+    pending.delete(data.id);
+    resolve?.(data.bytes);
+    return;
+  }
+  void run(data.job).then(
+    digest => send({ kind: "done", digest }),
+    error => send({ kind: "failed", code: replicaDiagnosticError(error) })
+  );
+});

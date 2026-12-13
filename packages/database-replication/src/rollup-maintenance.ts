@@ -37,12 +37,85 @@ export interface ReplicaRollupSnapshot {
   close(): void | Promise<void>;
 }
 
+export interface ReplicaRollupProcess {
+  execute(existing: string | undefined, context: ReplicaMaintenanceContext): Promise<string>;
+  close(): Promise<void>;
+}
+
+/** 封口前必须在空库完整回放并核对原检查点，独立进程和本地执行使用同一路径。 */
+export async function buildVerifiedReplicaRollup(
+  snapshot: ReplicaStore,
+  provider: ReplicaObjectProvider,
+  schemaRevision: number,
+  policies: Readonly<Record<string, TablePolicy>>,
+  options: ReplicaStoreOptions,
+  existing?: VerifiedReplicaRollup,
+  progress?: ReplicaMaintenanceContext["onProgress"]
+): Promise<VerifiedReplicaRollup> {
+  async function verify(rollup: VerifiedReplicaRollup) {
+    const driver = snapshot.driver.scratch();
+    let imported: ReplicaStore | undefined;
+    try {
+      const catalog = readReplicationCatalog(snapshot.driver.db);
+      for (const table of catalog) driver.db.exec(table.sql);
+      // 正文投影和业务触发器读取的视图不在复制表清单内。
+      const views = snapshot.driver.db
+        .prepare(
+          "SELECT sql FROM sqlite_schema WHERE type='view' AND sql IS NOT NULL ORDER BY name"
+        )
+        .pluck()
+        .all() as string[];
+      for (const sql of views) driver.db.exec(sql);
+      for (const table of catalog) {
+        for (const index of table.indexes) driver.db.exec(index.sql);
+        for (const trigger of table.triggers) driver.db.exec(trigger.sql);
+      }
+      imported = await importReplicaRollup({
+        driver,
+        configuration: snapshot.configuration,
+        policies,
+        codecs: snapshot.codecs,
+        schemaRevision,
+        rollup,
+        options: {
+          ...options,
+          initialization: "create",
+          diagnosticRole: "candidate",
+          previousProfiles: undefined,
+          resolvePreviousProfiles: undefined,
+        },
+      });
+      if (
+        (await baselineDigest(imported.publicationCheckpointSource())) !==
+        (await baselineDigest(snapshot.publicationCheckpointSource()))
+      )
+        throw new Error("REPLICA_ROLLUP_INVALID: 滚动原基线与所属资料库不符，保留原件");
+    } finally {
+      if (imported) imported.close();
+      else driver.close();
+    }
+  }
+
+  if (existing) {
+    await verify(existing);
+    return existing;
+  }
+  return publishReplicaRollup(
+    provider,
+    await prepareReplicaRollupSource(snapshot, schemaRevision),
+    verify,
+    progress
+  );
+}
+
 /** 完整恢复核验先于事件裁剪；快照与提供方均只由所属宿主提供。 */
 export class ReplicaRollupMaintenance {
   private verified: string | undefined;
   private deletionUnavailable = false;
   private pruned: string | undefined;
   private inspected = -Infinity;
+  private retryAfter = -Infinity;
+  private failures = 0;
   private generation: number | undefined;
   constructor(
     private readonly source: ReplicaStore,
@@ -50,7 +123,9 @@ export class ReplicaRollupMaintenance {
     private readonly schemaRevision: number,
     private readonly policies: Readonly<Record<string, TablePolicy>>,
     private readonly options: ReplicaStoreOptions,
-    private readonly snapshot: (check: () => void) => Promise<ReplicaRollupSnapshot>,
+    private readonly snapshot: (
+      check: () => void
+    ) => Promise<ReplicaRollupSnapshot | ReplicaRollupProcess | undefined>,
     private readonly limits = { events: 5000, bytes: 32 * 1024 * 1024, intervalMs: 60000 }
   ) {}
 
@@ -73,42 +148,6 @@ export class ReplicaRollupMaintenance {
       bytes += Number(row.bytes);
     }
     return count >= this.limits.events || bytes >= this.limits.bytes;
-  }
-
-  private async verify(snapshot: ReplicaStore, rollup: VerifiedReplicaRollup): Promise<void> {
-    const driver = snapshot.driver.scratch();
-    let imported: ReplicaStore | undefined;
-    try {
-      const catalog = readReplicationCatalog(snapshot.driver.db);
-      for (const table of catalog) driver.db.exec(table.sql);
-      for (const table of catalog) {
-        for (const index of table.indexes) driver.db.exec(index.sql);
-        for (const trigger of table.triggers) driver.db.exec(trigger.sql);
-      }
-      imported = await importReplicaRollup({
-        driver,
-        configuration: snapshot.configuration,
-        policies: this.policies,
-        codecs: snapshot.codecs,
-        schemaRevision: this.schemaRevision,
-        rollup,
-        options: {
-          ...this.options,
-          initialization: "create",
-          diagnosticRole: "candidate",
-          previousProfiles: undefined,
-          resolvePreviousProfiles: undefined,
-        },
-      });
-      if (
-        (await baselineDigest(imported.publicationCheckpointSource())) !==
-        (await baselineDigest(snapshot.publicationCheckpointSource()))
-      )
-        throw new Error("REPLICA_ROLLUP_INVALID: 滚动原基线与所属资料库不符，保留原件");
-    } finally {
-      if (imported) imported.close();
-      else driver.close();
-    }
   }
 
   private async barrier(
@@ -266,6 +305,8 @@ export class ReplicaRollupMaintenance {
       this.pruned = undefined;
       this.deletionUnavailable = false;
       this.inspected = -Infinity;
+      this.retryAfter = -Infinity;
+      this.failures = 0;
     }
     if (
       this.source.protocolEpoch === undefined ||
@@ -274,7 +315,7 @@ export class ReplicaRollupMaintenance {
     )
       return;
     const now = Date.now();
-    if (now - this.inspected < this.limits.intervalMs) return;
+    if (now < this.retryAfter || now - this.inspected < this.limits.intervalMs) return;
     this.inspected = now;
     try {
       context.check();
@@ -309,30 +350,41 @@ export class ReplicaRollupMaintenance {
           !(await this.barrier(context, rollup))
         )
           return;
-        context.onProgress?.({ stage: due ? "publishing-rollup" : "verifying-rollup" });
         const snapshot = await this.snapshot(context.check);
+        if (!snapshot) return;
         try {
-          if (due)
-            rollup = await publishReplicaRollup(
+          context.check();
+          context.onProgress?.({ stage: due ? "publishing-rollup" : "verifying-rollup" });
+          if ("execute" in snapshot) {
+            const id = await snapshot.execute(due ? undefined : rollup?.id, context);
+            context.check();
+            if (!due && id !== rollup?.id) throw new Error("REPLICA_ROLLUP_INVALID");
+            if (due) rollup = await readReplicaRollup(this.provider, { ...scope, id });
+          } else {
+            rollup = await buildVerifiedReplicaRollup(
+              snapshot.store,
               this.provider,
-              await prepareReplicaRollupSource(snapshot.store, this.schemaRevision),
-              candidate => this.verify(snapshot.store, candidate),
+              this.schemaRevision,
+              this.policies,
+              this.options,
+              due ? undefined : rollup,
               context.onProgress
             );
-          if (!rollup) return;
-          context.check();
-          if (!due) await this.verify(snapshot.store, rollup);
-          context.check();
-          await receiveReplicaRollup(this.source, rollup, this.schemaRevision, context.check);
-          this.verified = rollup.id;
-          if (due)
-            this.source.diagnostics.emit("transport", "rollup", {
-              count: rollup.manifest.currentRowCount,
-              eventHash: rollup.id,
-            });
+          }
         } finally {
           await snapshot.close();
         }
+        if (!rollup) return;
+        context.check();
+        await receiveReplicaRollup(this.source, rollup, this.schemaRevision, context.check);
+        this.verified = rollup.id;
+        if (due)
+          this.source.diagnostics.emit("transport", "rollup", {
+            count: rollup.manifest.currentRowCount,
+            eventHash: rollup.id,
+          });
+        this.failures = 0;
+        this.retryAfter = -Infinity;
       }
       if (
         rollup &&
@@ -345,6 +397,10 @@ export class ReplicaRollupMaintenance {
         this.pruned = rollup.id;
     } catch (error) {
       if (error instanceof ReplicaProviderSessionChanged) throw error;
+      // 完整校验可能比例行检查间隔更长，从失败时刻开始退避，避免积压的唤醒立即重跑。
+      this.failures = Math.min(this.failures + 1, 4);
+      this.retryAfter =
+        Date.now() + Math.min(3600000, this.limits.intervalMs * 10 * 2 ** (this.failures - 1));
       this.source.diagnostics.changed("transport", "unconfirmed", {}, error);
     }
   }

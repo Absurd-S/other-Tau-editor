@@ -6,7 +6,7 @@ import * as Y from "yjs";
 import { readDocumentIdentity, readNodeDocument, type ContentNode } from "@tau/collaboration";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import { canonicalJson, sqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
-import type { createContentDocumentTable } from "./content-document";
+import { createContentDocumentTable } from "./content-document";
 import type { CapturedRow } from "../driver";
 import type { ReplicaProjector, ReplicaProjectionScope } from "../projections";
 import {
@@ -19,12 +19,23 @@ import { historyReplicaProjection } from "./history-projection";
 import { diaryContentProjection } from "./diary-content-projection";
 import { contentObservationTables } from "./content-publication";
 
+const documents = createContentDocumentTable({
+  assertResources() {
+    throw new Error("REPLICA_PROJECTION_ONLY: 复制投影不执行来源资源准备");
+  },
+  applyRelations() {
+    throw new Error("REPLICA_PROJECTION_ONLY: 复制投影不执行来源引用增减");
+  },
+  recordClosed() {
+    throw new Error("REPLICA_PROJECTION_ONLY: 复制投影不创建来源历史");
+  },
+});
+
 /** 只有完整协同结构是正文事实；格式、摘要和可读正文在原提交中派生。 */
 export function contentReplicaProjection(
   db: Database.Database,
   profile: ReplicationProfile,
   access: {
-    documents: ReturnType<typeof createContentDocumentTable>;
     count(content: ContentNode[]): number;
   },
   scope?: ReplicaProjectionScope
@@ -277,7 +288,7 @@ export function contentReplicaProjection(
               });
             }
           if (row.state_hash === hash && row.projection_revision === row.revision) continue;
-          const saved = access.documents.commit(
+          const saved = documents.commit(
             projectionDatabase,
             contentId,
             { documentId: row.document_id, content: snapshot.content as ContentNode[], contracts },

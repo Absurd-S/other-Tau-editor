@@ -429,7 +429,20 @@ class UserSettingModule {
     const tempPath = join(appDir, `setting.json.${process.pid}.${++this.saveSequence}.tmp`);
     try {
       await fs.writeFile(tempPath, setting, "utf-8");
-      await fs.rename(tempPath, settingPath);
+      // Windows 上短时占用目标文件会拒绝替换；重试同一临时文件，始终保留已提交的设置。
+      const delays = [50, 100, 200, 400, 800];
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await fs.rename(tempPath, settingPath);
+          break;
+        } catch (error) {
+          const delay = delays[attempt];
+          const code = (error as NodeJS.ErrnoException).code;
+          if (delay === undefined || !code || !["EPERM", "EACCES", "EBUSY"].includes(code))
+            throw error;
+          await new Promise(resolve => setTimeout(resolve, delay));
+        }
+      }
     } catch (error) {
       await fs.rm(tempPath, { force: true }).catch(() => undefined);
       console.error("[UserSettingModule] 保存用户设置失败", error);

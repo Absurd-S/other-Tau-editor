@@ -1,7 +1,7 @@
 import type { ContentDatabase, ContentSessionRuntime } from ".";
 import { scheduleIdleClose } from "./removal";
 import { recoverContentDrafts } from "./recovery";
-import { prepareContentHistory } from "./prepare-history";
+import { prepareContentHistory, prepareInstalledHistory } from "./prepare-history";
 import databaseModule from "../database";
 import { ClosedCacheRecoveryDiscovery } from "./cache-recovery-discovery";
 import { pendingContentHistorySql } from "@tau/database-replication/main/content-publication";
@@ -198,10 +198,17 @@ export async function prepareContentPage(
     | ContentPreparationResult
     | { status: "failed"; contentId: number; error: string }
   )[] = [];
+  const background = options.pendingOnly && options.includeUnprepared && !options.prepareResources;
   for (const { id } of rows.slice(0, limit)) {
+    if (background && results.length) await setImmediate();
     check();
     try {
-      results.push(await prepareContent(runtime, binding, id, check, options.prepareResources));
+      const installed = background
+        ? await prepareInstalledHistory(runtime, binding, id, check)
+        : undefined;
+      results.push(
+        installed ?? (await prepareContent(runtime, binding, id, check, options.prepareResources))
+      );
     } catch (error) {
       check();
       results.push({

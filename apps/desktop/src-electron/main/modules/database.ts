@@ -249,20 +249,24 @@ class DatabaseModule implements Module {
       { default: settings },
     ] = await Promise.all([import("../services/plugin-sync"), import("./user-setting")]);
     const owns = (window: BrowserWindow) => {
-      if (window.isDestroyed()) return false;
+      if (window.isDestroyed() || window.webContents.isDestroyed()) return false;
       const workspace = syncRendererWorkspace(window.webContents.id);
+      const owner =
+        this.connectingOwners.get(window.webContents.id)?.name ??
+        this.windowToDatabase.get(window.id);
       return (
         workspace !== undefined &&
+        owner !== undefined &&
         this.formatDatabaseName(workspace) === this.formatDatabaseName(name) &&
-        (this.connectingOwners.get(window.webContents.id)?.name ??
-          this.windowToDatabase.get(window.id)) === name
+        this.formatDatabaseName(owner) === this.formatDatabaseName(name)
       );
     };
-    // 开库早于渲染端插件登记，等待同库窗口就绪，随后仍按当前归属选取。
-    await waitForSyncRenderer(() => BrowserWindow.getAllWindows().some(owns), signal);
+    const window = await waitForSyncRenderer(
+      () => BrowserWindow.getAllWindows().find(owns),
+      signal,
+      check => this.onDatabaseConnected(check)
+    );
     signal.throwIfAborted();
-    const window = BrowserWindow.getAllWindows().find(owns);
-    if (!window) throw new Error("复制提供方等待所属资料库窗口就绪");
     const setting = (await settings.getSettingSnapshot()) as {
       sync?: {
         plugin?: { configurations?: Record<string, import("@tau/plugins/sync").JsonValue> };

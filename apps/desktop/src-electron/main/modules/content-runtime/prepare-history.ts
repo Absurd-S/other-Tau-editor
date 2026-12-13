@@ -1,5 +1,8 @@
 import * as Y from "yjs";
-import type { ContentSessionRuntime } from ".";
+import type { ContentSessionRuntime, ContentDatabase } from ".";
+import type { ContentPreparationResult } from "./prepare";
+import { readDocumentIdentity, validateNodeDocument } from "@tau/collaboration";
+import { contentDemotionKey } from "./local-content-demotion";
 import type { RuntimeSession } from "../collaboration/types";
 import type Database from "better-sqlite3";
 import type { ContentDocumentState } from "../tables/content-document-state";
@@ -42,4 +45,68 @@ export function prepareContentHistory(
     current.destroy();
     cached.doc.destroy();
   }
+}
+
+/** 新设备只缺本机历史回执时，验证已安装的检查点，不为每篇正文创建编辑缓存。 */
+export async function prepareInstalledHistory(
+  runtime: ContentSessionRuntime,
+  { db, name }: ContentDatabase,
+  contentId: number,
+  check: () => void
+): Promise<ContentPreparationResult | undefined> {
+  const source = runtime.storage.source(db, name, contentId);
+  const head = source.head();
+  if (!head?.documentId || !head.librarySourceId || !head.revision || source.shared()) return;
+  const { documentId, revision } = head;
+  const id = runtime.sessionId(db, contentId, head.createdAt);
+  const hasLocalInput = () =>
+    runtime.sessions.has(id) ||
+    runtime.findContent(name.replace(/\.db$/, ""), contentId) ||
+    runtime.contentState.hasPendingDrafts(id) ||
+    runtime.store.db
+      .prepare(`SELECT 1 FROM sessions WHERE id=@id
+      UNION ALL SELECT 1 FROM updates WHERE document_id=@id
+      UNION ALL SELECT 1 FROM settings WHERE key=@demotion
+      UNION ALL SELECT 1 FROM cache_recovery_batches WHERE status='pending'
+      UNION ALL SELECT 1 FROM cache_recovery_adoptions WHERE cache_id=@id
+      LIMIT 1`)
+      .get({ id, demotion: contentDemotionKey(id) });
+  if (hasLocalInput() || source.pendingIntents().length) return;
+  const checkpoint = source.checkpoint();
+  if (!checkpoint || checkpoint.projectionRevision !== revision) return;
+  const doc = ContentDocumentStateTable.restore(checkpoint);
+  try {
+    if (readDocumentIdentity(doc).documentId !== documentId) return;
+    await validateNodeDocument(doc, undefined, undefined, { allowLocalResources: true });
+  } finally {
+    doc.destroy();
+  }
+  check();
+  const current = source.head();
+  if (
+    current?.librarySourceId !== head.librarySourceId ||
+    current.documentId !== documentId ||
+    current.createdAt !== head.createdAt ||
+    current.revision !== revision ||
+    source.shared() ||
+    hasLocalInput() ||
+    source.pendingIntents().length ||
+    source.checkpoint()?.hash !== checkpoint.hash
+  )
+    return;
+  captureLibraryHistory(db, runtime.store, documentId, false, undefined, {
+    contentId,
+    stateHash: checkpoint.hash,
+  });
+  const pending =
+    databaseModule.replicaIncludes(name, "content_history_resources") &&
+    !new HistoryResourceSets(db).prepare(documentId);
+  return {
+    status: "prepared",
+    contentId,
+    documentId,
+    revision,
+    stateHash: checkpoint.hash,
+    pending,
+  };
 }

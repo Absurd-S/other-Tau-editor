@@ -1090,6 +1090,9 @@ export class ReplicaStore {
       throw new Error("REPLICA_QUERY_INVALID");
     yield* this.rowStorage.currentPages(500, table);
   }
+  *rollupRowPages(): Generator<LogicalRow[]> {
+    yield* this.rowStorage.rollupPages();
+  }
   logicalRow(ref: LogicalRow["ref"]): LogicalRow | undefined {
     return this.rowStorage.current(ref);
   }
@@ -1509,7 +1512,7 @@ export class ReplicaStore {
     if (captured) {
       this.driver.db.transaction(() => this.verifyStoredFacts())();
       this.#verifiedFactsStamp = this.driver.stamp();
-    } else this.reconcile();
+    } else this.reconcileForWrite("before-write");
     let event: ReplicaEvent | undefined;
     let verifiedStamp: string | undefined;
     let writtenStamp: string | undefined;
@@ -1701,7 +1704,7 @@ export class ReplicaStore {
         ...(event?.mutations.map(mutation => mutation.row.table) ?? []),
         ...projected,
       ]);
-    if (!captured) this.reconcile();
+    if (!captured) this.reconcileForWrite("after-write");
     return result;
   }
   frames(): Uint8Array[] {
@@ -1874,6 +1877,8 @@ export class ReplicaStore {
     sourceProtocolEpoch?: number
   ): Promise<"known" | "incompatible" | "invalid"> {
     if (bytes.length > this.limits.maxBytes) throw new Error("复制输入超过接纳预算");
+    const receivedAt = Date.now();
+    let received = false;
     const payload = Buffer.from(bytes),
       encoding = await digest(payload);
     let event: ReplicaEvent | undefined,
@@ -1975,6 +1980,7 @@ export class ReplicaStore {
           this.driver.db
             .prepare("UPDATE replica_inbox SET status='received' WHERE encoding_id=?")
             .run(encoding);
+        received = changed;
         if (changed && !previous && originalEvent)
           this.#unknownState?.retain(originalEvent, eventPayload);
         const ownSequence =
@@ -1994,6 +2000,15 @@ export class ReplicaStore {
       })
       .immediate();
     if (verifiedStamp) this.#verifiedFactsStamp = verifiedStamp;
+    if (received && event)
+      this.diagnostics.emit("transport", "transaction", {
+        role: this.#diagnosticRole,
+        packageHash: encoding,
+        eventHash: replicaDiagnosticId(event.id),
+        tables: [...new Set(event.mutations.map(mutation => mutation.row.table))],
+        count: event.mutations.length,
+        durationMs: Date.now() - receivedAt,
+      });
     return status;
   }
   schemaMaterial(): Promise<Uint8Array> {
@@ -2485,6 +2500,7 @@ export class ReplicaStore {
         throw new EventWindowFallback("本机准备范围阻止尾段接纳");
       return { state, ...inputs, relevant, publications, hasPublications, deferredEvents };
     })();
+    const inputsReady = Date.now();
     if (this.driver.stamp() !== before) {
       this.#factMirror?.close();
       this.#factMirror = undefined;
@@ -2584,6 +2600,7 @@ export class ReplicaStore {
         if (window) throw new EventWindowFallback("尾段存在冲突或依赖等待");
       }
       const result = planner.result(plan.rows);
+      const merged = Date.now();
       if (!adoption) {
         const incoming = new Set(
           decoded.flatMap(event =>
@@ -2666,6 +2683,8 @@ export class ReplicaStore {
       if (plan.outcomes.length)
         this.diagnostics.changed("plan", "prepared", {
           ...plan.decisions,
+          inputMs: inputsReady - started,
+          mergeMs: merged - inputsReady,
           durationMs: Date.now() - started,
           role: this.#diagnosticRole,
           count: plan.rows.length,
@@ -2696,6 +2715,10 @@ export class ReplicaStore {
               rowHash: replicaDiagnosticId(referenceKey(ref)),
               eventHash: replicaDiagnosticId(outcome.event),
               reason: replicaDiagnosticReason(outcome.reason),
+              pending: outcome.dependencies?.length,
+              dependencyHash: outcome.dependencies?.[0]
+                ? replicaDiagnosticId(outcome.dependencies[0])
+                : undefined,
               waiting: outcome.status === "waiting" ? 1 : 0,
               conflicts: outcome.status === "conflict" ? 1 : 0,
             }
@@ -2750,6 +2773,8 @@ export class ReplicaStore {
     let projected: readonly string[] = [];
     let cascaded: readonly string[] = [];
     let appliedTables: string[] = [];
+    const transitions: EventOutcome[] = [];
+    const counts = { applied: 0, waiting: 0, conflict: 0 };
     let confirmAdmission: (() => void) | undefined;
     let verifiedStamp: string | undefined;
     const materializedProfile = this.#materializedProfile;
@@ -2809,15 +2834,18 @@ export class ReplicaStore {
             this.rowStorage.save(page.filter(row => !prepared.scope.has(referenceKey(row.ref))));
         this.rowStorage.replace(prepared.plan.rows, prepared.scope);
         const apply = this.driver.db.prepare(
-          "INSERT INTO replica_applications(event_id,status,detail) VALUES(?,?,?) ON CONFLICT(event_id) DO UPDATE SET status=excluded.status,detail=excluded.detail"
+          "INSERT INTO replica_applications(event_id,status,detail) VALUES(?,?,?) ON CONFLICT(event_id) DO UPDATE SET status=excluded.status,detail=excluded.detail WHERE replica_applications.status IS NOT excluded.status OR replica_applications.detail IS NOT excluded.detail"
+        );
+        const acknowledge = this.driver.db.prepare(
+          "UPDATE replica_inbox SET status='known' WHERE event_id=? AND status='received'"
         );
         for (const outcome of prepared.plan.outcomes) {
-          apply.run(outcome.event, outcome.status, canonicalJson(outcome));
-          this.driver.db
-            .prepare(
-              "UPDATE replica_inbox SET status='known' WHERE event_id=? AND status='received'"
-            )
-            .run(outcome.event);
+          const receipt = apply.run(outcome.event, outcome.status, canonicalJson(outcome));
+          if (receipt.changes) {
+            counts[outcome.status]++;
+            if (transitions.length < 8) transitions.push(outcome);
+          }
+          acknowledge.run(outcome.event);
         }
         this.#unknownState?.materialized(prepared.plan.outcomes);
         if (upgrading) {
@@ -2875,11 +2903,24 @@ export class ReplicaStore {
       this.#reconciledStamp = verifiedStamp;
       this.#verifiedFactsStamp = verifiedStamp;
     }
+    // 只在事务成功后报告变化的回执，避免把接收和等待误报成业务落库。
+    if (changed)
+      for (const transition of transitions)
+        this.diagnostics.emit("commit", "state", {
+          role: this.#diagnosticRole,
+          eventHash: replicaDiagnosticId(transition.event),
+          applied: transition.status === "applied" ? 1 : 0,
+          waiting: transition.status === "waiting" ? 1 : 0,
+          conflicts: transition.status === "conflict" ? 1 : 0,
+        });
     if (result !== "unchanged")
       this.diagnostics.emit("commit", result === "stale" ? "stale" : "installed", {
         role: this.#diagnosticRole,
         outcome: result,
         tables: appliedTables,
+        applied: counts.applied,
+        waiting: counts.waiting,
+        conflicts: counts.conflict,
         bytes: prepared.changeset.length,
         count: prepared.plan.rows.length,
       });
@@ -2956,6 +2997,19 @@ export class ReplicaStore {
     this.#reconciledStamp = stamp;
     this.#projections.complete();
     this.#publicationReplayRequired = false;
+  }
+  private reconcileForWrite(step: "before-write" | "after-write"): void {
+    const started = Date.now();
+    this.reconcile();
+    const durationMs = Date.now() - started;
+    if (durationMs >= 500)
+      this.diagnostics.changed("plan", "summary", {
+        role: this.#diagnosticRole,
+        step,
+        durationMs,
+        mode: this.#replay.mode,
+        count: this.#replay.events,
+      });
   }
   reconcile(): void {
     if (this.#preparingApply) return;

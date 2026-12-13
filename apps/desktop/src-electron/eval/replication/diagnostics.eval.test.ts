@@ -40,6 +40,9 @@ it("诊断只允许公开计数和摘要，未知错误与工作线程伪造字�
     {
       count: 1,
       eventHash: secret,
+      packageHash: secret,
+      dependencyHash: secret,
+      step: secret as "fetch",
       cursorHash: secret,
       revision: secret,
       rowHash: 7 as unknown as string,
@@ -101,6 +104,23 @@ it("诊断只允许公开计数和摘要，未知错误与工作线程伪造字�
   });
   throwing.emit("commit", "installed", { count: 1 });
   expect(canonicalJson(store.logicalRows())).toBe(before);
+});
+
+it("重复慢回放定期留下耗时样本，稳定快速轮询仍去重", () => {
+  let now = 0;
+  const events: ReplicaDiagnosticEvent[] = [];
+  const trace = new ReplicaDiagnostics(
+    { ...namespace, actor: "slow" },
+    event => events.push(event),
+    () => now
+  );
+  for (now of [0, 1000, 20000, 40000])
+    trace.changed("plan", "prepared", {
+      waiting: 1,
+      durationMs: now === 40000 ? 1 : 5000,
+      inputMs: now / 100,
+    });
+  expect(events.map(event => event.time)).toEqual([0, 20000]);
 });
 
 it("只读摘要保持当前水位、未确认原包和冲突原件，失败事务不记作已提交", async () => {

@@ -173,7 +173,7 @@ export async function prepareReplicaRollupSource(
     return fields ? deflateReplicaFields(bytes, fields.put) : bytes;
   };
   const currentPages = function* () {
-    for (const page of store.logicalRowPages()) for (const row of page) yield wireRow(row);
+    for (const page of store.rollupRowPages()) for (const row of page) yield wireRow(row);
   };
   const origins = function* () {
     const pages: Iterable<readonly LogicalRow[]> =

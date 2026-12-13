@@ -232,7 +232,7 @@ export class ReplicaDriver extends SharedReplicaDriver {
     }
     const host =
       options.verificationHost ??
-      (process.versions.electron
+      (process.versions.electron && process.type === "browser"
         ? (require("electron") as typeof import("electron")).app
         : undefined);
     super({

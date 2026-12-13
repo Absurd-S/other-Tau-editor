@@ -15,7 +15,6 @@ import {
   readLogicalRows,
   readSqlValue,
   referenceKey,
-  wrapReplicaPublicationFrame,
 } from "@tau/db-schema/replication";
 import type Database from "better-sqlite3";
 import { allocatorSequences, applyAllocatorSequences } from "./allocator-sequences";
@@ -726,24 +725,15 @@ export class PlannedReplicaEndpoint {
     });
   }
   async frames(): Promise<Uint8Array[]> {
-    const events = await this.query(
-      "SELECT e.payload,p.manifest FROM replica_events e LEFT JOIN replica_publication_members m ON m.event_id=e.id LEFT JOIN replica_publications p ON p.id=m.publication_id WHERE NOT EXISTS(SELECT 1 FROM replica_publication_pending q WHERE q.event_id=e.id) ORDER BY e.actor,e.sequence"
-    );
-    const variants = await this.query(
-      "SELECT i.payload,p.manifest FROM replica_inbox i LEFT JOIN replica_publication_members m ON m.event_id=i.event_id LEFT JOIN replica_publications p ON p.id=m.publication_id WHERE i.status IN ('known','received') AND i.event_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM replica_publication_pending q WHERE q.event_id=i.event_id) ORDER BY i.encoding_id"
-    );
-    const frames = [...events, ...variants].map(row => {
-      const bytes = row.payload;
-      if (!isReplicaBytes(bytes)) throw new Error("手机事件载荷损坏");
-      if (row.manifest !== null && typeof row.manifest !== "string")
-        throw new Error("手机发布清单损坏");
-      return typeof row.manifest === "string"
-        ? wrapReplicaPublicationFrame(bytes, row.manifest)
-        : bytes;
-    });
-    return [
-      ...new Map(frames.map(frame => [Buffer.from(frame).toString("base64"), frame])).values(),
-    ];
+    const frames = new Map<string, Uint8Array>();
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await this.framesPage(cursor);
+      if (page.restarted) frames.clear();
+      for (const frame of page.frames) frames.set(bytesHash(frame), frame);
+      if (!page.hasMore) return [...frames.values()];
+      cursor = page.cursor;
+    }
   }
   framesPage(after?: string): Promise<ReplicaFramePage> {
     return readReplicaFramePage(this.query.bind(this), after);
