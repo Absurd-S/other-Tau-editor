@@ -809,6 +809,12 @@ export class PlannedReplicaEndpoint {
   async backlog(): Promise<ReplicaBacklog> {
     return readReplicaBacklog((await this.query(replicaBacklogSql))[0]);
   }
+  prepareLocal(): Promise<void> {
+    return this.exclusive(async () => {
+      await this.access.prepare?.(this.advanceCaptured, this.#cache?.token);
+      this.access.check();
+    });
+  }
   private query(sql: string): Promise<Record<string, unknown>[]> {
     return this.exclusive(async () => {
       await this.access.prepare?.(this.advanceCaptured, this.#cache?.token);

@@ -316,7 +316,8 @@ export class ReplicaRows {
     const validationReads = admissions?.readOwners ?? new Map<string, ReadonlySet<string>>();
     const validationBacklinks = new Map<string, LogicalRow[]>();
     const scanned = new Set<string>();
-    const validationOwners = (ref: RowReference) => {
+    const lookups = new Map<string, number>();
+    const validationOwners = (ref: RowReference, binding: IdentityBinding | undefined) => {
       // 多态读取按目标分区，其他读取方只在首次命中时展开一次。
       for (const [owner, reads] of validationReads) {
         if (scanned.has(owner) || !reads.has(ref.table)) continue;
@@ -324,28 +325,47 @@ export class ReplicaRows {
         if (scanned.has(partition)) continue;
         // 反向遍历只收必需引用。纯弱引用的读取方仍由提交时的行校验检查。
         const table = this.profile.tables.find(table => table.name === owner);
-        if (
-          table &&
-          !table.fields.some(
-            field =>
-              field.reference?.table === ref.table ||
-              Object.values(field.reference?.variants ?? {}).includes(ref.table) ||
-              field.jsonReferences?.some(
-                reference =>
-                  reference.required !== false &&
-                  (reference.targetTable === ref.table ||
-                    Object.values(reference.variants ?? {}).includes(ref.table))
-              ) ||
-              field.codecReferences?.some(
-                reference => reference.required && reference.targetTable === ref.table
-              )
-          )
-        ) {
+        const fields = table?.fields.filter(
+          field =>
+            field.reference?.table === ref.table ||
+            Object.values(field.reference?.variants ?? {}).includes(ref.table) ||
+            field.jsonReferences?.some(
+              reference =>
+                reference.required !== false &&
+                (reference.targetTable === ref.table ||
+                  Object.values(reference.variants ?? {}).includes(ref.table))
+            ) ||
+            field.codecReferences?.some(
+              reference => reference.required && reference.targetTable === ref.table
+            )
+        );
+        if (fields?.length === 0) {
           scanned.add(partition);
           continue;
         }
-        const keys = admissions?.ownerKeys(owner, new Set([ref.table]));
-        scanned.add(keys ? partition : owner);
+        // 单列主键引用可由本机绑定精确定位；多路径、无绑定及批量重放保留分区扫描。
+        const field = fields?.length === 1 ? fields[0] : undefined;
+        const value = binding?.local.length === 1 ? binding.local[0] : undefined;
+        const column = field?.columns.length === 1 ? field.columns[0] : undefined;
+        const match =
+          value &&
+          column &&
+          field?.reference?.variants &&
+          !field.codecReferences &&
+          !field.jsonReferences &&
+          field.reference.columns.length === 1 &&
+          (lookups.get(partition) ?? 0) < 32 &&
+          this.profile.tables.some(
+            target =>
+              target.name === ref.table &&
+              target.primaryKey.length === 1 &&
+              target.primaryKey[0] === field.reference?.columns[0]
+          )
+            ? { column, value }
+            : undefined;
+        const keys = admissions?.ownerKeys(owner, new Set([ref.table]), match);
+        if (!match || !keys) scanned.add(keys ? partition : owner);
+        else lookups.set(partition, (lookups.get(partition) ?? 0) + 1);
         const rows = keys
           ? keys.flatMap(key => {
               const binding = this.binding(
@@ -399,8 +419,8 @@ export class ReplicaRows {
       const ref = queue[index];
       if (!ref || seen.has(referenceKey(ref))) continue;
       seen.add(referenceKey(ref));
-      for (const owner of validationOwners(ref)) queue.push(owner.ref);
       const local = this.byReference(ref);
+      for (const owner of validationOwners(ref, local)) queue.push(owner.ref);
       if (local) bindings.set(referenceKey(ref), local);
       for (const value of this.records.scan(
         "COALESCE(materialized,baseline)",

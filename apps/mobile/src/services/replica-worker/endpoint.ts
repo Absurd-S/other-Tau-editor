@@ -901,6 +901,7 @@ export async function createMobileReplicaWorker(
       retirePeer: actor => request("retirePeer", actor),
       knownEncodings: encodings => request("knownEncodings", encodings),
       backlog: () => request("backlog", undefined),
+      prepareLocal: () => request("prepareLocal", undefined),
       flushPublications: () => request("flushPublications", undefined),
       refreshProjections: () => request("refreshProjections", undefined),
       rows: sql => request("rows", sql),

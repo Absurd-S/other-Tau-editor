@@ -302,6 +302,9 @@ export class ReplicaConstraintPlanner {
       return issue;
     }
   }
+  admissionSnapshot() {
+    return this.#admissions.snapshot();
+  }
   result(rows: readonly LogicalRow[]): {
     driver: ReplicaDriver;
     bindings: readonly IdentityBinding[];

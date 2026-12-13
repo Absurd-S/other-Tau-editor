@@ -285,6 +285,39 @@ it("实时连接空闲时延后兜底，空检查不展示传输或刷新数据�
   );
 });
 
+it("目录请求未返回时先整理本机捕获，发布仍等待远端检查", async () => {
+  const f = await setup();
+  const listing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.provider.index = async () => {
+    listing.resolve();
+    await release.promise;
+    return undefined;
+  };
+  let pending = true;
+  Object.assign(f.target, {
+    async prepareLocal() {
+      if (!pending) return;
+      pending = false;
+      f.target.write(db => db.exec("INSERT INTO folders(title)VALUES('queued')"));
+    },
+  });
+  const sync = f.sync.syncNow();
+  try {
+    await listing.promise;
+    f.sync.localCommitted();
+    await vi.waitFor(() => expect(f.visible()).toEqual(["queued"]));
+    expect(f.objects.size).toBe(0);
+  } finally {
+    release.resolve();
+  }
+  await sync;
+  const frame = f.target.frames().at(-1);
+  if (!frame) throw new Error("本机提交未进入发件队列");
+  const saved = f.objects.get(`${f.sync.eventsRoot}${bytesHash(frame)}.bin`);
+  expect(saved && Buffer.from(saved)).toEqual(Buffer.from(frame));
+});
+
 it("连续写入合并且后续提交不会推迟首笔发布，关闭总闸不建立监听且手动同步仍可完整发布", async () => {
   const f = await setup();
   f.state("connected");

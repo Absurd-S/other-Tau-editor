@@ -140,6 +140,7 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
   framesPage: { input: string | undefined; output: ReplicaFramePage };
   knownEncodings: { input: readonly string[]; output: readonly string[] };
   backlog: { input: undefined; output: ReplicaBacklog };
+  prepareLocal: { input: undefined; output: void };
   flushPublications: { input: undefined; output: PublicationFlushResult };
   refreshProjections: { input: undefined; output: void };
   transferReceipt: { input: undefined; output: ReplicaTransferReceipt | undefined };

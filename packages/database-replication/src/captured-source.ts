@@ -564,6 +564,7 @@ export class CapturedSourcePlanner {
         const origin = verified ?? previous;
         if (origin && this.#observation) {
           await this.connectPreviousObservation(origin);
+          if (!this.#observation) return { status: "stale", converted: 0 };
           if (this.access.localInverse && this.#observation.continuation?.expected === origin)
             this.#observation.store.restorePageFacts(origin);
         }
@@ -772,7 +773,19 @@ export class CapturedSourcePlanner {
     if (!observed) return;
     const tail = await this.access.tail({ expected: previous, after: "0" });
     this.check();
-    if (tail.status === "snapshot-required" || tail.stamp !== observed.stamp) return;
+    if (tail.status === "snapshot-required") {
+      this.#trace.emit("capture", "summary", {
+        step: "capture-queue",
+        reason: "receipt-unavailable",
+      });
+      return;
+    }
+    if (tail.stamp !== observed.stamp) {
+      // 取证期间又有提交，旧观察已经无法通过原生 CAS，不为它做完整核验。
+      this.#trace.emit("capture", "stale", { step: "capture-queue", reason: "receipt-stale" });
+      this.discard();
+      return;
+    }
     if (
       tail.status !== "ready" ||
       !Array.isArray(tail.batches) ||

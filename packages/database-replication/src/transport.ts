@@ -130,6 +130,7 @@ export interface ReplicaEndpoint
   confirmCheckpointPublication?(receipt: ReplicaCheckpointPublicationReceipt): void | Promise<void>;
   frames(): readonly Uint8Array[] | Promise<readonly Uint8Array[]>;
   framesPage?(after?: string): Promise<ReplicaFramePage>;
+  prepareLocal?(): Promise<void>;
   flushPublications?(): PublicationFlushResult | Promise<PublicationFlushResult>;
   retryRejectedInputs?(): number | Promise<number>;
   knownEncodings(hashes: readonly string[]): readonly string[] | Promise<readonly string[]>;
@@ -277,6 +278,8 @@ export class AutomaticReplicaSync {
   #replayError?: Error;
   #pendingLocal = false;
   #localQueuedAt?: number;
+  #listing = false;
+  #captureDuringList?: Promise<void>;
   #pushQueuedAt?: number;
   #localTimer: ReturnType<typeof setTimeout> | undefined;
   #pushAvailable = false;
@@ -448,6 +451,7 @@ export class AutomaticReplicaSync {
     if (this.#running && this.#configuration.autoSyncEnabled && this.#localQueuedAt === undefined) {
       this.#localQueuedAt = Date.now();
       this.diagnostics.emit("capture", "start", { trigger: "local", watchState: this.#watchState });
+      if (this.#listing) this.prepareDuringList();
     }
     if (this.#task) {
       this.#dirty = true;
@@ -870,7 +874,7 @@ export class AutomaticReplicaSync {
                 queueMs: Math.max(0, started - queuedAt),
               });
           await this.endpoint.setDiagnosticRound?.(round);
-          await this.once();
+          await this.once(local !== undefined);
           if (this.#running && this.#transfers.size) this.#lastSyncedAt = Date.now();
         } catch (error) {
           if (error instanceof ReplicaProviderSessionChanged) {
@@ -1187,10 +1191,27 @@ export class AutomaticReplicaSync {
       clearTimeout(timer);
     }
   }
-  private async once(): Promise<void> {
+  // 原生捕获只在本机排队转换。远端身份、回收许可和发布条件仍由本轮顺序核对。
+  private prepareDuringList(): void {
+    if (!this.endpoint.prepareLocal || this.#captureDuringList) return;
+    this.#captureDuringList = this.observe("capture-queue", () => this.endpoint.prepareLocal?.())
+      .catch(error => this.diagnostics.changed("capture", "unconfirmed", {}, error))
+      .finally(() => {
+        this.#captureDuringList = undefined;
+      });
+  }
+  private async once(local: boolean): Promise<void> {
     const wakeAtList = this.#remoteWake;
     this.#activePhase = "transport";
-    const index = await this.observe("list", () => this.remoteIndex());
+    this.#listing = true;
+    let index: ReplicaIndex | undefined;
+    try {
+      if (local) this.prepareDuringList();
+      index = await this.observe("list", () => this.remoteIndex());
+    } finally {
+      this.#listing = false;
+      await this.#captureDuringList;
+    }
     const maintenance =
       !index ||
       Boolean(this.#receipt?.maintenance) ||
@@ -1208,7 +1229,9 @@ export class AutomaticReplicaSync {
     this.#activePhase = "capture";
     if (this.control && this.#running && this.#peers && (this.endpoint.protocolEpoch ?? 1) >= 1) {
       try {
-        await this.control({ ...this.maintenanceContext(), noRemoteCollection: !maintenance });
+        await this.observe("collection-control", () =>
+          this.control?.({ ...this.maintenanceContext(), noRemoteCollection: !maintenance })
+        );
       } catch (error) {
         if (
           error instanceof ReplicaProviderSessionChanged ||
@@ -1252,12 +1275,14 @@ export class AutomaticReplicaSync {
       );
     const recovered = await this.endpoint.retryRejectedInputs?.();
     if (recovered && this.#replayError) this.#retryAt = undefined;
-    const peerRound = await this.#peers?.before(index && !index.baseline ? index.names : undefined);
+    const peerRound = await this.observe("peer-before", () =>
+      this.#peers?.before(index && !index.baseline ? index.names : undefined)
+    );
     this.#waitingForPreparation ||= peerRound?.canPublish === false;
     let rollupReady = true;
     if (peerRound?.canPublish !== false && (maintenance || index?.baseline || this.#rollupScan)) {
       try {
-        await this.receiveRollups();
+        await this.observe("rollup-read", () => this.receiveRollups(local));
         if (this.#rollupScan && this.#receivingCoverage) this.#dirty = true;
       } catch (error) {
         if (!(error instanceof ReplicaFieldWaiting)) throw error;
@@ -1362,9 +1387,10 @@ export class AutomaticReplicaSync {
     let scannedFrames = 0;
     let scanFrameCursor = this.#receivingCursor ?? this.#frameCursor;
     let page: ReplicaFramePage;
+    const framesPage = this.endpoint.framesPage?.bind(this.endpoint);
     do {
-      page = this.endpoint.framesPage
-        ? await this.endpoint.framesPage(scanFrameCursor)
+      page = framesPage
+        ? await this.observe("frame-page", () => framesPage(scanFrameCursor))
         : { frames: await this.endpoint.frames(), cursor: "fallback", hasMore: false };
       if (index && !index.baseline && page.restarted) {
         this.resetTransfers(true);
@@ -1683,7 +1709,7 @@ export class AutomaticReplicaSync {
       this.#schemas.add(name);
     }
   }
-  private async receiveRollups(): Promise<void> {
+  private async receiveRollups(local: boolean): Promise<void> {
     const endpoint = this.endpoint;
     if (
       endpoint.protocolEpoch === undefined ||
@@ -1710,6 +1736,10 @@ export class AutomaticReplicaSync {
           break;
         }
         if (this.#receivingCoverage) break;
+        if (local || this.#localQueuedAt !== undefined) {
+          this.#dirty = true;
+          break;
+        }
       }
     } catch (error) {
       this.#rollupScan = undefined;

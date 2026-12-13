@@ -182,7 +182,10 @@ it("实际事务自动留下等待事件，新普通引用表沿声明归组，�
 
 it("本机捕获的独立完成状态直接封组，保留已有历史且与冷端完整重放一致", async () => {
   const source = await queued();
-  const target = await queued(source.checkpoint(), ":memory:", "receiver");
+  const directory = mkdtempSync(join(tmpdir(), "tau-publication-singleton-"));
+  directories.push(directory);
+  const path = join(directory, "receiver.db");
+  const target = await queued(source.checkpoint(), path, "receiver");
   ready(source, noteScope(source, 7));
   target.write(db => db.exec("INSERT INTO folders(title) VALUES('earlier')"));
   for (const bytes of target.frames()) await source.receive(bytes);
@@ -200,12 +203,53 @@ it("本机捕获的独立完成状态直接封组，保留已有历史且与冷�
   expect(source.replayDiagnostics).toMatchObject({ mode: "append", events: 0 });
   for (const bytes of source.frames()) await target.receive(bytes);
   target.reconcile();
-  expect(target.replayDiagnostics.mode).toBe("full");
+  expect(target.replayDiagnostics).toMatchObject({ mode: "append", events: 1 });
   expect(
     target.driver.db.prepare("SELECT done,completed_at FROM notes WHERE title='original'").get()
   ).toEqual({ done: 1n, completed_at: 123n });
   expect(canonicalJson(source.logicalRows())).toBe(canonicalJson(target.logicalRows()));
   expect(source.outcomes()).toEqual(target.outcomes());
+  target.close();
+  const cold = await queued(undefined, path, "receiver");
+  cold.reconcile();
+  expect(cold.replayDiagnostics.mode).toBe("full");
+  expect(canonicalJson(source.logicalRows())).toBe(canonicalJson(cold.logicalRows()));
+  expect(source.outcomes()).toEqual(cold.outcomes());
+});
+
+it("正文和历史之间插入独立计数后，下一次收件保持增量并与完整重放一致", async () => {
+  let sealed = false;
+  const options = {
+    initialize(db: ReplicaStore["driver"]["db"]) {
+      db.exec("CREATE TABLE counts(day TEXT PRIMARY KEY NOT NULL,total INTEGER NOT NULL)");
+    },
+    policies: { ...policies, counts: { identity: "natural" as const } },
+  };
+  const source = await peer(undefined, ":memory:", "writer", {
+    ...options,
+    storeOptions: {
+      publicationPolicy: () => ({
+        scopes: event =>
+          event.mutations.some(mutation => mutation.row.table === "notes") ? ["document"] : [],
+        ready: () => sealed,
+      }),
+    },
+  });
+  const target = await peer(source.checkpoint(), ":memory:", "reader", options);
+  owned.push(source, target);
+  source.write(db => db.exec("INSERT INTO notes(title,body)VALUES('title','initial')"));
+  source.write(db => db.exec("INSERT INTO counts VALUES('today',1)"));
+  sealed = true;
+  source.write(db => db.exec("UPDATE notes SET body='final'"));
+  expect(source.publications().map(group => group.events)).toContainEqual(["writer#1", "writer#3"]);
+  for (const frame of source.frames()) await target.receive(frame);
+  target.reconcile();
+  target.write(db => db.exec("INSERT INTO folders(title) VALUES('remote')"));
+  for (const frame of target.frames()) await source.receive(frame);
+  source.reconcile();
+  expect(source.replayDiagnostics).toMatchObject({ mode: "append", events: 1 });
+  source.assertOriginalReplay();
+  expect(canonicalJson(source.logicalRows())).toBe(canonicalJson(target.logicalRows()));
 });
 
 it("一笔跨正文修改先归并所有未发布依赖，全部范围就绪后才封存", async () => {

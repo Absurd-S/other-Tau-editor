@@ -57,6 +57,7 @@ export class CodecRowAdmissions {
   private readonly checks = new Map<string, { address: ReplicaRowAddress; reads: Set<string> }>();
   private readonly dependents = new Map<string, Set<string>>();
   private initialized = false;
+  private shared?: { current: ReturnType<CodecRowAdmissions["snapshot"]> };
   private readonly unindexed = new Set<string>();
   private readonly validators: Map<string, NonNullable<ReplicaCodecs[string]["rowValidation"]>[]>;
   private readonly readStatements = new Map<string, Database.Statement>();
@@ -94,7 +95,11 @@ export class CodecRowAdmissions {
       ])
     );
   }
-  ownerKeys(owner: string, targets?: ReadonlySet<string>) {
+  ownerKeys(
+    owner: string,
+    targets?: ReadonlySet<string>,
+    match?: { column: string; value: SqlValue }
+  ) {
     const table = this.profile.tables.find(table => table.name === owner);
     if (!table) throw new Error("存储类型校验表缺失");
     const rules = this.validators.get(owner);
@@ -108,11 +113,11 @@ export class CodecRowAdmissions {
     const columns = table.primaryKey.map(q);
     return this.db
       .prepare(
-        `SELECT ${columns.join(",")} FROM ${q(owner)} WHERE ${columns[0]} IN (${kinds.map(() => "?").join(",")})`
+        `SELECT ${columns.join(",")} FROM ${q(owner)} WHERE ${columns[0]} IN (${kinds.map(() => "?").join(",")})${match ? ` AND ${q(match.column)} IS ?` : ""}`
       )
       .safeIntegers(true)
       .raw()
-      .all(...kinds) as NativeScalar[][];
+      .all(...kinds, ...(match ? [bound(match.value)] : [])) as NativeScalar[][];
   }
   private read(address: ReplicaRowAddress) {
     const table = this.profile.tables.find(table => table.name === address.table);
@@ -184,8 +189,17 @@ export class CodecRowAdmissions {
       ? { checks: this.checks, dependents: this.dependents, unindexed: this.unindexed }
       : undefined;
   }
+  // 同一资料库的另一观察只在接手续用时复制索引。当前观察修改索引前撤销借用。
+  share() {
+    return (this.shared ??= { current: this.snapshot() });
+  }
+  private revoke() {
+    if (this.shared) this.shared.current = undefined;
+    this.shared = undefined;
+  }
   // 候选保存点可以回滚，不能让它修改原连接的已提交依赖。
   restore(snapshot: ReturnType<CodecRowAdmissions["snapshot"]>): void {
+    if (snapshot?.checks === this.checks) return;
     this.invalidate();
     if (!snapshot) return;
     for (const owner of snapshot.unindexed) this.unindexed.add(owner);
@@ -194,6 +208,7 @@ export class CodecRowAdmissions {
     this.initialized = true;
   }
   invalidate(): void {
+    this.revoke();
     this.initialized = false;
     this.unindexed.clear();
     this.checks.clear();
@@ -311,6 +326,7 @@ export class CodecRowAdmissions {
       staged.set(key, { address, reads });
     }
     return () => {
+      this.revoke();
       for (const owner of indexed) this.unindexed.delete(owner);
       if (full) {
         this.checks.clear();

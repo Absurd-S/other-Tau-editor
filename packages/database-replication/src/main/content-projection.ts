@@ -18,7 +18,7 @@ import {
 import { withReplicaInstallScope } from "../install-scope";
 import { historyReplicaProjection } from "./history-projection";
 import { diaryContentProjection } from "./diary-content-projection";
-import { contentObservationTables, contentIdentityCheck } from "./content-publication";
+import { contentProjectionInputs, contentIdentityCheck } from "./content-publication";
 
 const documents = createContentDocumentTable({
   assertResources() {
@@ -212,7 +212,7 @@ export function contentReplicaProjection(
     return [...ids];
   };
   return {
-    localInputs: contentObservationTables,
+    localInputs: contentProjectionInputs,
     tables,
     apply(changes, source) {
       let changed = false;

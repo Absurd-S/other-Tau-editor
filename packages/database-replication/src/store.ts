@@ -205,6 +205,7 @@ const commitVerifications = new WeakMap<
     scope: string;
     digest: string;
     replayRequired: boolean;
+    retained: boolean;
   }
 >();
 function commitMaterialDigest(input: ReplicaCommitMaterial): string {
@@ -265,6 +266,7 @@ interface PageVerification {
   localTables: ReadonlySet<string>;
   replayRequired: boolean;
   admissions: boolean;
+  index: ReturnType<CodecRowAdmissions["share"]>;
 }
 const pageVerifications = new WeakMap<PageSession, PageVerification>();
 
@@ -341,6 +343,7 @@ class LocalAdoptionRequired extends Error {
 }
 class PublicationConflict extends Error {}
 interface PreparedData {
+  readonly unchangedAdmissions?: ReturnType<CodecRowAdmissions["snapshot"]>;
   readonly stamp: string;
   readonly revision: bigint;
   readonly plan: MergePlan;
@@ -465,8 +468,10 @@ export class ReplicaStore {
   #depth = 0;
   #closed = false;
   #batchPending?: Promise<unknown>;
+  #remotePlan?: { stamp: string; done: Promise<void> };
   #reconciledStamp: string | undefined;
   #captureOnly = false;
+  #capturedRetained = false;
   #failedReplay?: { stamp: string; error: ReplicaApplyError };
   readonly #verificationScope: (() => string) | undefined;
   readonly #openedScope: string | undefined;
@@ -541,12 +546,12 @@ export class ReplicaStore {
     this.#localRoots = options.localRoots;
     this.diagnostics = options.diagnostics ?? new ReplicaDiagnostics(configuration);
     this.#diagnosticRole = options.diagnosticRole ?? "source";
+    this.#verificationScope = options.verificationScope;
     if (
       (driver.verifiedImage || options.backgroundPlan) &&
       !options.diagnosticRole &&
       options.verificationScope
     ) {
-      this.#verificationScope = options.verificationScope;
       this.#openedScope = options.verificationScope();
     }
     bindReplicaDiagnostics(driver.db, this.diagnostics, this.#diagnosticRole);
@@ -2082,7 +2087,7 @@ export class ReplicaStore {
         );
         timing.admissionMs = lap();
         if (!this.#captureOnly)
-          this.#publicationQueue?.flush(undefined, captured ? event?.id : undefined);
+          this.#publicationQueue?.flush(undefined, event?.id ?? installed?.eventId);
         if (admit) {
           const readOnly = Boolean(this.driver.db.pragma("query_only", { simple: true }));
           try {
@@ -2127,6 +2132,7 @@ export class ReplicaStore {
     }
     const commitMs = lap();
     if (!this.#captureOnly) this.#projections.complete();
+    if (captured && retainedBindings.length) this.#capturedRetained = true;
     confirmAdmission?.();
     if (verifiedStamp) this.#reconciledStamp = verifiedStamp;
     if (writtenStamp) this.#verifiedFactsStamp = writtenStamp;
@@ -2263,6 +2269,96 @@ export class ReplicaStore {
     if (verifiedStamp) this.#verifiedFactsStamp = verifiedStamp;
     this.#eventWindow?.clear();
   }
+  private isFreshPublication(members: readonly string[], freshEvent?: string): boolean {
+    if (!freshEvent || !members.includes(freshEvent)) return false;
+    const db = this.driver.db;
+    if (
+      db
+        .prepare(
+          `SELECT 1 WHERE EXISTS(SELECT 1 FROM replica_inbox WHERE status='received')
+         OR EXISTS(SELECT 1 FROM replica_applications WHERE status IN ('waiting','conflict'))
+         OR EXISTS(SELECT 1 FROM replica_publication_disputes)
+         OR EXISTS(SELECT 1 FROM replica_events WHERE equivocated=1)`
+        )
+        .get()
+    )
+      return false;
+    if (members.length === 1) return true;
+    // 按最后一个成员排序，只有组内穿插的事务会因封组改变相对次序。
+    const limit = Math.max(members.length, this.#eventWindow?.maxTransactions ?? 0);
+    const tail = db
+      .prepare(
+        `SELECT e.id,e.actor,e.lamport,a.status FROM replica_events e
+       LEFT JOIN replica_applications a ON a.event_id=e.id
+       ORDER BY e.lamport DESC,e.actor DESC,e.sequence DESC LIMIT ?`
+      )
+      .all(limit + 1) as {
+      id: string;
+      actor: string;
+      lamport: bigint;
+      status: string | null;
+    }[];
+    if (tail[0]?.id !== freshEvent) return false;
+    const selected = new Set(members);
+    let remaining = selected.size;
+    for (const [index, row] of tail.entries()) {
+      if (index === limit || row.actor !== this.configuration.actor || row.status !== "applied")
+        return false;
+      if (!selected.has(row.id)) continue;
+      remaining--;
+      if (remaining) continue;
+      const prefix = tail[index + 1];
+      if (prefix && prefix.lamport >= row.lamport) return false;
+      if (index + 1 === members.length) return true;
+      return this.independentPublicationGaps(tail.slice(0, index + 1), selected);
+    }
+    return false;
+  }
+  private independentPublicationGaps(
+    tail: readonly { id: string }[],
+    selected: ReadonlySet<string>
+  ) {
+    const db = this.driver.db;
+    const read = db.prepare("SELECT payload FROM replica_events WHERE id=?").pluck();
+    const singleton = db.prepare(`SELECT 1 FROM replica_publication_members m
+      WHERE m.event_id=? AND NOT EXISTS(SELECT 1 FROM replica_publication_members s
+      WHERE s.publication_id=m.publication_id AND s.event_id<>m.event_id)`);
+    const groupTables = new Set<string>(),
+      gaps = new Set<string>();
+    let budget = this.#eventWindow?.maxBytes ?? 0;
+    for (const { id } of tail) {
+      const grouped = selected.has(id);
+      if (!grouped && !singleton.get(id)) return false;
+      const bytes = readPacket(db, read.get(id) as Buffer);
+      budget -= bytes.length;
+      if (budget < 0) return false;
+      const event = this.replayEvent(bytes);
+      if (!grouped && event.dependencies.some(key => selected.has(key))) return false;
+      for (const mutation of event.mutations)
+        (grouped ? groupTables : gaps).add(mutation.row.table);
+    }
+    // 独立自然键表没有分配器或跨表校验副作用。任何未覆盖的关系仍完整重放。
+    for (const name of gaps) {
+      const table = replicationTable(this.profile, name);
+      if (
+        groupTables.has(name) ||
+        table.identity !== "natural" ||
+        table.chunkedBlob ||
+        table.triggers.length ||
+        table.foreignKeys.length ||
+        table.fields.some(
+          field => field.codec || field.reference || field.jsonReferences || field.codecReferences
+        ) ||
+        this.#constraintScope([{ table: name, key: [] }]).tables.size !== 1 ||
+        this.profile.tables.some(owner =>
+          owner.fields.some(field => replicaFieldReferencesTarget(field, name))
+        ) ||
+        [...this.#admissions.readOwners.values()].some(reads => reads.has(name))
+      )
+        return false;
+    }
+    return true;
+  }
   private recordPublication(group: ReplicaPublicationGroup, freshEvent?: string): void {
     group = readReplicaPublicationGroup(group, this.limits.maxDependencies);
     const manifest = canonicalJson(group);
@@ -2292,18 +2388,10 @@ export class ReplicaStore {
     const applied = this.driver.db.prepare(
       "SELECT 1 FROM replica_applications WHERE event_id=? AND status='applied'"
     );
-    // 同事务新建的单成员组没有改变原子边界，也不能清除既有的重放要求。
-    const freshSingleton =
-      group.events.length === 1 &&
-      group.events[0] === freshEvent &&
-      !this.driver.db
-        .prepare(
-          `SELECT 1 WHERE EXISTS(SELECT 1 FROM replica_inbox WHERE status='received')
-           OR EXISTS(SELECT 1 FROM replica_applications WHERE status IN ('waiting','conflict'))
-           OR EXISTS(SELECT 1 FROM replica_publication_disputes)`
-        )
-        .get();
-    if (!freshSingleton && group.events.some(member => applied.get(member))) {
+    if (
+      !this.isFreshPublication(group.events, freshEvent) &&
+      group.events.some(member => applied.get(member))
+    ) {
       this.#publicationReplayRequired = true;
       this.#eventWindow?.clear();
     }
@@ -2970,7 +3058,8 @@ export class ReplicaStore {
     this.#pageLocalTables = proof.localTables;
     this.#verifiedFactsStamp = this.driver.stamp();
     this.#publicationReplayRequired = proof.replayRequired;
-    if (proof.admissions) this.#admissions.restoreVerifiedImage();
+    if (proof.index.current) this.#admissions.restore(proof.index.current);
+    else if (proof.admissions) this.#admissions.restoreVerifiedImage();
   }
   /** 只记录未修改的来源或已获原生成功回执的完整水位，绝不为部分捕获签发证明。 */
   confirmPageFacts(token: string): void {
@@ -3006,6 +3095,7 @@ export class ReplicaStore {
       localTables: this.#pageLocalTables,
       replayRequired: this.#publicationReplayRequired,
       admissions: !!this.#admissions.snapshot(),
+      index: this.#admissions.share(),
     };
     pageVerifications.set(session, proof);
     if (
@@ -3352,7 +3442,31 @@ export class ReplicaStore {
     // 后台重试等待工作线程时，普通业务请求仍须保留原失败保护。
     if (!options?.retryFailed) this.checkFailedReplay();
     if (!this.#backgroundPlan || this.#preparingApply) return this.reconcile();
+    // 本机准备与传输可能同时唤醒规划。相同快照共用结果，新收件等旧副本退出再接续。
+    while (this.#remotePlan) {
+      const active = this.#remotePlan;
+      if (active.stamp === this.driver.stamp()) return active.done;
+      try {
+        await active.done;
+      } catch (error) {
+        if (
+          this.#closed ||
+          !(error instanceof Error && error.message.startsWith("REPLICA_PLAN_STALE"))
+        )
+          throw error;
+      }
+      if (this.#closed) throw new Error("REPLICA_PLAN_CANCELLED");
+      if (!options?.retryFailed) this.checkFailedReplay();
+    }
     if (this.#reconciledStamp === this.driver.stamp()) return;
+    const stamp = this.driver.stamp();
+    const done = this.runRemotePlan().finally(() => {
+      this.#remotePlan = undefined;
+    });
+    this.#remotePlan = { stamp, done };
+    return done;
+  }
+  private async runRemotePlan(): Promise<void> {
     if (this.#verifiedFactsStamp === this.driver.stamp()) {
       if (this.#incrementalPlanner && this.#factMirror) {
         if (await this.planIncremental(this.#incrementalPlanner, this.#factMirror)) return;
@@ -3388,6 +3502,8 @@ export class ReplicaStore {
       }
     }
     this.#publicationReplayRequired = true;
+    // 未经观察的写入也可能只删除了派生行，事实核验不能证明投影仍完整。
+    this.#projectionScope = undefined;
     this.#eventWindow?.clear();
     this.#factMirror?.close();
     this.#factMirror = undefined;
@@ -3754,16 +3870,36 @@ export class ReplicaStore {
       const outcome = this.driver.db
         .prepare("SELECT detail FROM replica_applications WHERE event_id=?")
         .pluck();
+      const rowsChanged = canonicalJson(current) !== canonicalJson(plan.rows);
+      const outcomesChanged = plan.outcomes.some(
+        value => outcome.get(value.event) !== canonicalJson(value)
+      );
+      let unchangedAdmissions: PreparedData["unchangedAdmissions"];
+      if (!rowsChanged && !outcomesChanged && !adoption && !this.#admissions.snapshot()) {
+        unchangedAdmissions = planner.admissionSnapshot();
+        // 等价的逻辑行也可能有不同的物理编码，按原连接重新校验差异及其读取方。
+        if (unchangedAdmissions && changeset.length) {
+          const verified = new CodecRowAdmissions(
+            this.driver.db,
+            this.profile,
+            this.codecs,
+            this.#localScope,
+            this.#readAdmission
+          );
+          verified.restore(unchangedAdmissions);
+          verified.prepare(codecAdmissionChanges(this.profile, mirror.inspect(changeset)))();
+          unchangedAdmissions = verified.snapshot();
+        }
+      }
       this.#prepared.set(token, {
+        unchangedAdmissions,
         stamp: before,
         revision: state.revision,
         plan,
         bindings: result.bindings,
         changeset,
-        rowsChanged: canonicalJson(current) !== canonicalJson(plan.rows),
-        outcomesChanged: plan.outcomes.some(
-          value => outcome.get(value.event) !== canonicalJson(value)
-        ),
+        rowsChanged,
+        outcomesChanged,
         scope: new Set([...current, ...plan.rows].map(row => referenceKey(row.ref))),
         window: nextWindow,
         windowed: Boolean(window),
@@ -3888,6 +4024,9 @@ export class ReplicaStore {
     let changed = false;
     let projected: readonly string[] = [];
     let cascaded: readonly string[] = [];
+    const projectionScope = this.#projections.fullRefreshPending && this.#verificationScope?.();
+    const projectionContext =
+      projectionScope && projectionScope + ":" + new Date().getTimezoneOffset();
     let appliedTables: string[] = [];
     const transitions: EventOutcome[] = [];
     const counts = { applied: 0, waiting: 0, conflict: 0 };
@@ -3923,7 +4062,7 @@ export class ReplicaStore {
         );
       if (!prepared.rowsChanged && !prepared.outcomesChanged && !upgrading) {
         if (this.#projections.pending) {
-          projected = this.#projections.apply(undefined);
+          projected = this.#projections.apply([]);
           timings.projectionMs = elapsed();
           appliedTables = [...projected];
           if (projected.length) {
@@ -4022,6 +4161,10 @@ export class ReplicaStore {
     }
     if (result === "stale") this.#eventWindow?.clear();
     else {
+      if (prepared.unchangedAdmissions && !confirmAdmission && !prepared.rowsChanged)
+        this.#admissions.restore(prepared.unchangedAdmissions);
+      // 刚完成的整库投影可抵扣同一日期和时区的首次刷新。
+      if (projectionContext) this.#projectionScope = projectionContext;
       this.#projections.complete();
       this.#eventWindow = prepared.window;
       this.#publicationReplayRequired = false;
@@ -4237,7 +4380,9 @@ export class ReplicaStore {
       scope: canonicalJson([this.configuration, this.profile.hash]),
       digest: commitMaterialDigest(input),
       replayRequired: this.#publicationReplayRequired,
+      retained: this.#capturedRetained,
     });
+    this.#capturedRetained = false;
     return verification;
   }
   /** 同一原生前值上的精确回放可沿用另一规划观察已完成的事实核验。 */
@@ -4270,7 +4415,8 @@ export class ReplicaStore {
       return false;
     const driver = this.driver;
     const previousStamp = driver.stamp();
-    const changes = [...(input.batches ?? []), input.bytes].flatMap(bytes => driver.inspect(bytes));
+    const captured = (input.batches ?? []).flatMap(bytes => driver.inspect(bytes));
+    const changes = [...captured, ...driver.inspect(input.bytes)];
     let facts: Uint8Array = new Uint8Array();
     let confirmAdmission: (() => void) | undefined;
     driver.startDelta(this.profile.tables.map(table => table.name));
@@ -4302,7 +4448,12 @@ export class ReplicaStore {
     this.#reconciledStamp = undefined;
     this.#publicationReplayRequired ||= proof.replayRequired;
     this.#eventWindow?.clear();
-    this.#projections.invalidate();
+    if (input.batches?.length && !proof.retained)
+      this.#projections.queueCaptured(
+        captured,
+        input.batches.reduce((size, bytes) => size + bytes.length, 0)
+      );
+    else this.#projections.invalidate();
     this.updateFactMirror(facts);
     return true;
   }

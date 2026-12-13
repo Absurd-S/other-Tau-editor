@@ -226,7 +226,8 @@ it("后台核验拒绝过时副本，等待的发布组补齐后由原连接原�
   await target.prepareOpening(() => setImmediate());
   expect(target.outcomes()).toEqual(f.target.outcomes());
   await target.receive(f.last);
-  await target.reconcileRemote();
+  // 本机等待解除和传输收件可同时到达，不能让同一水位的两个安装互相作废。
+  await Promise.all([target.reconcileRemote(), target.reconcileRemote({ retryFailed: true })]);
   await equalFull(target, f.checkpoint, [...f.observed, f.last]);
   expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("prepared");
 
@@ -245,6 +246,26 @@ it("后台核验拒绝过时副本，等待的发布组补齐后由原连接原�
     concurrent.driver.db.prepare("SELECT title FROM folders WHERE title='local'").pluck().get()
   ).toBe("local");
   await equalFull(concurrent, f.checkpoint, concurrent.frames());
+});
+
+it("缺片组仍在已应用前缀之后时，补齐只重算等待尾段且与完整回放一致", async () => {
+  const f = await missing();
+  const target = await peer(f.checkpoint, ":memory:", "tail");
+  stores.push(target);
+  const first = f.observed.filter(
+    frame => readReplicaPublicationFrame(frame, f.source.profile, limits)?.event.id === "source#1"
+  );
+  await receive(target, first);
+  expect(target.outcomes()).toContainEqual(
+    expect.objectContaining({ event: "source#1", status: "waiting" })
+  );
+  await receive(target, [f.last]);
+  expect(target.replayDiagnostics.mode).toBe("append");
+  expect(target.driver.db.prepare("SELECT title,body FROM notes").get()).toEqual({
+    title: "prepared",
+    body: "prepared",
+  });
+  await equalFull(target, f.checkpoint, [...first, f.last]);
 });
 
 it("缺片期间写入本机回执不重复回放旧事件，缺片到达后仍按原组接纳", async () => {

@@ -450,15 +450,23 @@ it.each(["Node", "WASM"] as const)(
         },
       },
     };
-    const rules = { ...policies, notes: { ...policies.notes, codecs: { body: "json-value@1" } } };
+    const rules = {
+      ...policies,
+      notes: { ...policies.notes, codecs: { body: "json-value@1" } },
+      titles: { scope: "projection" as const },
+    };
+    const createTitles = (db: Database.Database) =>
+      db.exec("CREATE TABLE titles(id INTEGER PRIMARY KEY, title TEXT NOT NULL)");
     const source = await peer(undefined, ":memory:", "handoff", {
       driver: driver(),
       policies: rules,
       codecs,
       initialize(db) {
+        createTitles(db);
         db.exec(
           "INSERT INTO notes(id,title,body)VALUES(1,'untouched','\"unchanged-sentinel\"'),(2,'before','\"edited\"')"
         );
+        db.exec("INSERT INTO titles SELECT id,title FROM notes");
       },
     });
     owned.push(source);
@@ -475,7 +483,26 @@ it.each(["Node", "WASM"] as const)(
       driver: driver(image),
       policies: rules,
       codecs,
-      storeOptions: { initialization: "resume" },
+      storeOptions: {
+        initialization: "resume",
+        projector: db => ({
+          tables: ["titles"],
+          localInputs: [],
+          apply(changes) {
+            const ids = changes
+              ? changes.filter(row => row.table === "notes").map(row => row.oldValues[0])
+              : db.prepare("SELECT id FROM notes").pluck().all();
+            const project = db.prepare(
+              "UPDATE titles SET title=(SELECT title FROM notes WHERE id=titles.id) WHERE id=? AND title IS NOT (SELECT title FROM notes WHERE id=titles.id)"
+            );
+            for (const id of ids) {
+              if (id === 1n) sentinelReads++;
+              project.run(id);
+            }
+            return ["titles"];
+          },
+        }),
+      },
     });
     owned.push(captured);
     captured.write(() => undefined);
@@ -511,7 +538,11 @@ it.each(["Node", "WASM"] as const)(
       false
     );
     expect(observer.driver.db.serialize()).toEqual(original);
-    const foreign = await peer(undefined, ":memory:", "other-actor", { codecs, policies: rules });
+    const foreign = await peer(undefined, ":memory:", "other-actor", {
+      codecs,
+      policies: rules,
+      initialize: createTitles,
+    });
     owned.push(foreign);
     expect(foreign.installVerifiedCommit(input, verification, tables)).toBe(false);
     sentinelReads = 0;
@@ -545,6 +576,9 @@ it.each(["Node", "WASM"] as const)(
     expect(captured.installVerifiedCommit(capturedInput, capturedVerification, tables)).toBe(true);
     expect(sentinelValidations).toBe(0);
     captured.reconcile();
+    expect(
+      captured.driver.db.prepare("SELECT title FROM titles ORDER BY id").pluck().all()
+    ).toEqual(["untouched", "after"]);
     expect(sentinelReads).toBe(0);
     expect(captured.logicalRows()).toEqual(source.logicalRows());
     expect(captured.frames()).toEqual(source.frames());

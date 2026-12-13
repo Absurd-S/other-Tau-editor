@@ -44,14 +44,22 @@ export function contentIdentityCheck(db: Database.Database, profile?: Replicatio
   };
 }
 
-export const contentObservationTables = [
+export const contentReceptionInputs = [
   "collaboration_bindings",
   "content_document_intents",
+] as const;
+
+export const contentProjectionInputs = [
+  ...contentReceptionInputs,
+  "task_assistant_content_pin",
+] as const;
+
+export const contentObservationTables = [
+  ...contentProjectionInputs,
   "content_document_cache_receipts",
   "content_document_history_receipts",
   "document_history_entries",
   "document_history_payloads",
-  "task_assistant_content_pin",
 ] as const;
 
 export const pendingContentHistorySql = `EXISTS(
@@ -273,7 +281,8 @@ export function createContentPublicationPolicy(
         : { reason: "history", step: "history-receipt" };
     };
     return {
-      localInputs: contentObservationTables,
+      // 发件资格每次封组都重新核对，只有共享绑定和编辑意图改变收件准入。
+      localInputs: contentReceptionInputs,
       assertBaselineReady(snapshot) {
         const contents = profile?.tables.find(table => table.name === "contents");
         const local =

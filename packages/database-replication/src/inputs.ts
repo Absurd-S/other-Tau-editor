@@ -109,17 +109,44 @@ export function readReplicaInputs(
       .prepare("SELECT 1 FROM replica_applications WHERE status IN('waiting','conflict') LIMIT 1")
       .get();
   let incremental = complete && uncontested;
+  // 缺片等待尚未产生物化结果。补齐时若整段仍晚于已应用前缀，可连同等待者按原组重算。
+  const retryTail =
+    incremental &&
+    !settled &&
+    decoded.length > 0 &&
+    retainWaiting &&
+    !db.prepare("SELECT 1 FROM replica_applications WHERE status='conflict' LIMIT 1").get() &&
+    !db.prepare("SELECT 1 FROM replica_publication_disputes LIMIT 1").get() &&
+    db
+      .prepare(`SELECT 1 FROM replica_inbox i JOIN replica_publication_members m ON m.event_id=i.event_id
+      JOIN replica_publication_members sibling ON sibling.publication_id=m.publication_id
+      JOIN replica_applications a ON a.event_id=sibling.event_id
+      WHERE i.status='received' AND a.status='waiting' LIMIT 1`)
+      .get();
+  if (retryTail) {
+    const waiting = db
+      .prepare(`SELECT e.payload,a.detail FROM replica_events e
+      JOIN replica_applications a ON a.event_id=e.id WHERE a.status='waiting'`)
+      .all() as { payload: Buffer; detail: string }[];
+    for (const row of waiting) {
+      const outcome = JSON.parse(row.detail) as EventOutcome;
+      if (outcome.reason !== "publication-dependency" || !retainWaiting(outcome.event))
+        return allEvents();
+      decoded.push(decode(readPacket(db, row.payload)));
+    }
+  }
   if (incremental && decoded.length) {
+    const prefix = retryTail ? " AND a.status='applied'" : "";
     const clock =
       (db
         .prepare(
-          "SELECT lamport FROM replica_events AS e WHERE EXISTS(SELECT 1 FROM replica_applications AS a WHERE a.event_id=e.id) ORDER BY lamport DESC LIMIT 1"
+          `SELECT lamport FROM replica_events AS e WHERE EXISTS(SELECT 1 FROM replica_applications AS a WHERE a.event_id=e.id${prefix}) ORDER BY lamport DESC LIMIT 1`
         )
         .pluck()
         .get() as bigint | undefined) ?? 0n;
     const sequence = db
       .prepare(
-        "SELECT sequence FROM replica_events AS e WHERE actor=? AND EXISTS(SELECT 1 FROM replica_applications AS a WHERE a.event_id=e.id) ORDER BY sequence DESC LIMIT 1"
+        `SELECT sequence FROM replica_events AS e WHERE actor=? AND EXISTS(SELECT 1 FROM replica_applications AS a WHERE a.event_id=e.id${prefix}) ORDER BY sequence DESC LIMIT 1`
       )
       .pluck();
     const high = new Map<string, bigint>();
@@ -130,7 +157,8 @@ export function readReplicaInputs(
         incremental = false;
     }
   }
-  if (incremental && !settled) incremental = waitingRemainsBlocked(db, decoded, retainWaiting);
+  if (incremental && !settled && !retryTail)
+    incremental = waitingRemainsBlocked(db, decoded, retainWaiting);
   const window = !incremental && settled ? selectWindow?.(decoded) : undefined;
   if (!incremental && !window) return allEvents();
   if (window) decoded = [...window.events];

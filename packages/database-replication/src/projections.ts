@@ -38,6 +38,8 @@ export class ReplicaProjections {
   readonly tables: readonly string[];
   readonly #projector: ReplicaProjector | undefined;
   #pending: boolean;
+  #captured: CapturedRow[] = [];
+  #capturedBytes = 0;
   #local: LocalRows | undefined;
   changeset: Buffer | undefined;
   constructor(
@@ -83,10 +85,15 @@ export class ReplicaProjections {
     this.tables = Object.freeze([...tables]);
   }
   get pending() {
+    return this.#pending || this.#captured.length > 0;
+  }
+  get fullRefreshPending() {
     return this.#pending;
   }
   complete() {
     this.#pending = false;
+    this.#captured = [];
+    this.#capturedBytes = 0;
   }
   observesLocalTables(changedTables: readonly string[]): boolean {
     const inputs = this.#projector?.localInputs;
@@ -97,7 +104,18 @@ export class ReplicaProjections {
   }
   invalidate(changedTables?: readonly string[]) {
     if (changedTables && !this.observesLocalTables(changedTables)) return;
+    this.complete();
     this.#pending = Boolean(this.#projector);
+  }
+  queueCaptured(changes: readonly CapturedRow[], bytes: number) {
+    if (!this.#projector || this.#pending) return;
+    if (
+      this.#capturedBytes + bytes > 16 * 1024 * 1024 ||
+      this.observesLocalTables(changes.map(change => change.table))
+    )
+      return this.invalidate();
+    this.#capturedBytes += bytes;
+    for (const change of changes) this.#captured.push(change);
   }
   private facts(bytes: Uint8Array): string {
     return this.factVersions(this.driver.inspect(bytes));
@@ -184,7 +202,14 @@ export class ReplicaProjections {
   apply(changedFacts: readonly CapturedRow[] | undefined, before?: Uint8Array): readonly string[] {
     this.changeset = undefined;
     this.#local = undefined;
-    if (!this.#projector || (!this.#pending && changedFacts?.length === 0)) return [];
+    if (!this.#projector || (!this.pending && changedFacts?.length === 0)) return [];
+    // 直到原事务成功才清空，失败重试必须再次覆盖已接续的本机修改。
+    const inputs =
+      this.#pending || !changedFacts
+        ? undefined
+        : this.#captured.length
+          ? [...this.#captured, ...changedFacts]
+          : changedFacts;
     if (!this.driver.db.inTransaction) throw new Error("复制派生更新必须在原事务内执行");
     let tables: readonly string[] = [];
     let missingReceipt = false;
@@ -193,7 +218,7 @@ export class ReplicaProjections {
     const changes = replicaDataChanges(this.driver.db);
     const apply = () => {
       const result = this.#projector?.apply(
-        this.#pending ? undefined : changedFacts,
+        inputs,
         before === undefined ? "materialization" : "capture"
       );
       if (!Array.isArray(result) || result.some(table => !this.tables.includes(table)))
