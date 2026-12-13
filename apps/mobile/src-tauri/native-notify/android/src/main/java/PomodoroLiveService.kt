@@ -34,6 +34,7 @@ class PomodoroLiveService : Service() {
   companion object {
     const val LIVE_TAP_KEY = "pomodoro:live"
     private const val NOTIFICATION_ID = 0x706F6D
+    internal const val ACTION_ALARM = "app.tauri.local_notify.POMO_ALARM"
     private const val ACTION_SYNC = "app.tauri.local_notify.POMO_SYNC"
     private const val ACTION_PAUSE = "app.tauri.local_notify.POMO_PAUSE"
     private const val ACTION_RESUME = "app.tauri.local_notify.POMO_RESUME"
@@ -136,6 +137,27 @@ class PomodoroLiveService : Service() {
     val action = intent?.action ?: return START_NOT_STICKY
     NotifyDiagnostics.record(this, "pomodoro-live-command action=$action start_id=$startId")
     when (action) {
+      ACTION_ALARM -> {
+        if (current == null) {
+          // 进程被回收后只有排期还在，先满足前台启动要求，不用空会话重排后续闹钟。
+          val ui = ReminderStore.loadPomodoroLiveUi(this)
+          ReminderStore.ensurePomodoroLiveChannel(this, ui.channelName, ui.channelDescription)
+          val notification = NotificationCompat.Builder(this, ReminderStore.CHANNEL_POMODORO_LIVE)
+            .setSmallIcon(R.drawable.ic_stat_tau)
+            .setContentTitle(ui.kindLabel)
+            .setSilent(true)
+            .build()
+          promote(notification)
+          try {
+            deliverAlarm(this, intent)
+          } finally {
+            stopSelfResult(startId)
+          }
+        } else if (deliverAlarm(this, intent)) {
+          freezeExpiredCountdown()
+          dispatchNative("settle_due")
+        }
+      }
       ACTION_SYNC -> {
         val raw = intent.getStringExtra(EXTRA_SNAPSHOT)
         val snapshot = raw?.let {
@@ -223,14 +245,18 @@ class PomodoroLiveService : Service() {
     val ui = ReminderStore.loadPomodoroLiveUi(this)
     ReminderStore.ensurePomodoroLiveChannel(this, ui.channelName, ui.channelDescription)
     val notification = buildNotification(snapshot, ui)
+    promote(notification)
+    NotifyDiagnostics.record(this,
+      "pomodoro-live-rendered session=${snapshot.sessionId} status=${snapshot.status} phase=${snapshot.phase} target_at=${snapshot.targetAt} remain_ms=${snapshot.remainMs}")
+    scheduleExpiryGuard(snapshot)
+  }
+
+  private fun promote(notification: Notification) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
       startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
     } else {
       startForeground(NOTIFICATION_ID, notification)
     }
-    NotifyDiagnostics.record(this,
-      "pomodoro-live-rendered session=${snapshot.sessionId} status=${snapshot.status} phase=${snapshot.phase} target_at=${snapshot.targetAt} remain_ms=${snapshot.remainMs}")
-    scheduleExpiryGuard(snapshot)
   }
 
   private fun acquireSettleWakeLock(): PowerManager.WakeLock =

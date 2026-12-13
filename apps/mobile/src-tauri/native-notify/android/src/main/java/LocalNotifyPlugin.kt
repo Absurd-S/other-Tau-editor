@@ -2,6 +2,8 @@ package app.tauri.local_notify
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -143,6 +145,18 @@ class LocalNotifyPlugin(private val activity: Activity) : Plugin(activity), Defa
     val result = JSObject()
     result.put("notifications", notificationState())
     result.put("exactAlarm", if (ReminderStore.canExact(activity)) "granted" else "denied")
+    result.put("batteryExempt", activity.getSystemService(PowerManager::class.java)
+      .isIgnoringBatteryOptimizations(activity.packageName))
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      result.put("backgroundRestricted", activity.getSystemService(ActivityManager::class.java).isBackgroundRestricted)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val channel = activity.getSystemService(NotificationManager::class.java)
+        .getNotificationChannel(ReminderStore.CHANNEL_POMODORO)
+      if (channel != null) result.put("pomodoroAudible",
+        channel.importance >= NotificationManager.IMPORTANCE_DEFAULT && channel.sound != null)
+    }
+    result.put("pomodoroDelayed", ReminderStore.lastPomodoroDelayed(activity))
     result.put("pending", ReminderStore.entries(activity).size)
     result.put("diagnostics", NotifyDiagnostics.take(activity))
     return result
@@ -167,20 +181,31 @@ class LocalNotifyPlugin(private val activity: Activity) : Plugin(activity), Defa
     invoke.resolve(stateObject())
   }
 
-  /** target = "notifications" 打开本应用通知设置；"exactAlarm" 打开「闹钟和提醒」授权页 */
   @Command
   fun openSettings(invoke: Invoke) {
     val target = invoke.getArgs().getString("target", "notifications")
-    val intent = if (target == "exactAlarm" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${activity.packageName}"))
-    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-        .putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
-    } else {
-      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${activity.packageName}"))
+    val uri = Uri.parse("package:${activity.packageName}")
+    val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri)
+    val intent = when {
+      target == "background" -> details
+      target == "battery" -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+      target == "pomodoroSound" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
+        Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+          .putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+          .putExtra(Settings.EXTRA_CHANNEL_ID, ReminderStore.CHANNEL_POMODORO)
+      target == "exactAlarm" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+        Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, uri)
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+      else -> details
     }
     try {
-      activity.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      try {
+        activity.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      } catch (error: Exception) {
+        if (intent === details) throw error
+        activity.startActivity(details.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      }
       invoke.resolve()
     } catch (error: Exception) {
       invoke.reject(error.message ?: "无法打开系统设置")

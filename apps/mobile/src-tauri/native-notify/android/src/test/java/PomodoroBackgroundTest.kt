@@ -86,6 +86,85 @@ class PomodoroBackgroundTest {
     assertEquals(entry.at, alarm.triggerTime)
     ReminderStore.disarm(context, entry.key)
     assertNull(manager.nextAlarmClock)
+    assertTrue(shadowOf(manager).scheduledAlarms.isEmpty())
+  }
+
+  @Test
+  fun `服务冷启动只提醒到期阶段且备用广播不会重复投递`() {
+    // OPPO 后台广播曾延迟到回到应用，主闹钟应能直接启动服务，进程回收后仍保留后续排期。
+    val now = System.currentTimeMillis()
+    val due = reminder(now)
+    val future = reminder(now + 600_000L)
+    ReminderStore.save(context, mapOf(due.key to due, future.key to future))
+    ReminderStore.arm(context, due)
+    val alarms = shadowOf(context.getSystemService(AlarmManager::class.java)).scheduledAlarms
+    val direct = alarms.single { it.alarmClockInfo != null }.operation
+    val backup = alarms.single { shadowOf(it.operation).isBroadcast }.operation
+    assertTrue(shadowOf(direct).isForegroundService)
+    val controller = Robolectric.buildService(PomodoroLiveService::class.java).create()
+    try {
+      controller.get().onStartCommand(shadowOf(direct).savedIntent, 0, 1)
+      val manager = context.getSystemService(NotificationManager::class.java)
+      val id = ReminderStore.notificationId(due.key)
+      assertTrue(manager.activeNotifications.any { it.id == id })
+      manager.cancel(id)
+      ReminderAlarmReceiver().onReceive(context, shadowOf(backup).savedIntent)
+      assertFalse(manager.activeNotifications.any { it.id == id })
+      assertEquals(setOf(future.key), ReminderStore.entries(context).keys)
+    } finally {
+      controller.destroy()
+    }
+  }
+
+  @Test
+  fun `运行中服务直接到点时无需等待页面或备用广播即可发出提醒`() {
+    // 模拟主线程恢复时已过截止时间，先投递服务命令，暂不运行队列中的兜底。
+    val due = reminder(System.currentTimeMillis())
+    val controller = Robolectric.buildService(PomodoroLiveService::class.java).create()
+    try {
+      val service = controller.get()
+      syncService(service, due.at)
+      awaitWorker(service)
+      ReminderStore.save(context, mapOf(due.key to due))
+      ReminderStore.arm(context, due)
+      val manager = context.getSystemService(AlarmManager::class.java)
+      val direct = shadowOf(manager).scheduledAlarms.single { it.alarmClockInfo != null }.operation
+      service.onStartCommand(shadowOf(direct).savedIntent, 0, 2)
+      awaitWorker(service)
+      val notifications = context.getSystemService(NotificationManager::class.java).activeNotifications
+      assertTrue(notifications.any { it.id == ReminderStore.notificationId(due.key) })
+      assertTrue(shadowOf(manager).scheduledAlarms.isEmpty())
+      assertTrue(ReminderStore.entries(context).isEmpty())
+    } finally {
+      controller.destroy()
+    }
+  }
+
+  @Test
+  fun `暂停撤销后迟到的服务命令不能干扰重新计时的阶段`() {
+    val now = System.currentTimeMillis()
+    val old = reminder(now)
+    val next = reminder(now + 600_000L)
+    ReminderStore.save(context, mapOf(old.key to old))
+    ReminderStore.arm(context, old)
+    val alarms = shadowOf(context.getSystemService(AlarmManager::class.java)).scheduledAlarms
+    val stale = shadowOf(alarms.single { it.alarmClockInfo != null }.operation).savedIntent
+    ReminderStore.replacePomodoroAlarms(context, emptyList(), PomodoroLiveUi())
+    ReminderStore.save(context, mapOf(next.key to next))
+    ReminderStore.arm(context, next)
+    val controller = Robolectric.buildService(PomodoroLiveService::class.java).create()
+    try {
+      val service = controller.get()
+      syncService(service)
+      awaitWorker(service)
+      service.onStartCommand(stale, 0, 2)
+      val manager = context.getSystemService(NotificationManager::class.java)
+      assertFalse(manager.activeNotifications.any { it.id == ReminderStore.notificationId(old.key) })
+      assertEquals(next.at, context.getSystemService(AlarmManager::class.java).nextAlarmClock.triggerTime)
+      assertEquals(setOf(next.key), ReminderStore.entries(context).keys)
+    } finally {
+      controller.destroy()
+    }
   }
 
   @Test
@@ -159,7 +238,7 @@ class PomodoroBackgroundTest {
     ReminderStore.save(context, mapOf(entry.key to entry))
     ReminderStore.arm(context, entry)
     val manager = context.getSystemService(AlarmManager::class.java)
-    val pending = shadowOf(manager).scheduledAlarms.single().operation
+    val pending = shadowOf(manager).scheduledAlarms.single { shadowOf(it.operation).isBroadcast }.operation
     ReminderStore.takeDuePomodoroEntries(context, entry.at)
     val intent = shadowOf(pending).savedIntent
     assertEquals(entry.at, intent.getLongExtra(ReminderStore.EXTRA_AT, -1L))
@@ -266,7 +345,7 @@ class PomodoroBackgroundTest {
     assertEquals(ui.subtitle(bound), ui.subtitle(unbound))
   }
 
-  private fun syncService(service: PomodoroLiveService) {
+  private fun syncService(service: PomodoroLiveService, targetAt: Long = System.currentTimeMillis() + 600_000L) {
     val snapshot = JSONObject()
       .put("sessionId", 17L)
       .put("owner", "pomodoro:17")
@@ -274,7 +353,7 @@ class PomodoroBackgroundTest {
       .put("mode", "countdown")
       .put("phase", "focus")
       .put("remainMs", 600_000L)
-      .put("targetAt", System.currentTimeMillis() + 600_000L)
+      .put("targetAt", targetAt)
     service.onStartCommand(Intent(context, PomodoroLiveService::class.java)
       .setAction("app.tauri.local_notify.POMO_SYNC")
       .putExtra("snapshot", snapshot.toString()), 0, 1)

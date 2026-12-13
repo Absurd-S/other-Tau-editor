@@ -133,10 +133,46 @@ export function NotificationsSection() {
             )}
           </GroupRow>
         )}
+        {isAndroid() && state && (
+          <>
+            <ValueRow
+              label={t("background.title")}
+              value={
+                state.backgroundRestricted == null
+                  ? t("notifications.settings")
+                  : t(state.backgroundRestricted ? "background.restricted" : "background.normal")
+              }
+              onClick={() => void openSettings("background").catch(() => undefined)}
+            />
+            <ValueRow
+              label={t("battery.title")}
+              value={
+                state.batteryExempt == null
+                  ? t("notifications.settings")
+                  : t(state.batteryExempt ? "battery.exempt" : "battery.optimized")
+              }
+              onClick={() => void openSettings("battery").catch(() => undefined)}
+            />
+            {granted && state.pomodoroAudible === false && (
+              <ValueRow
+                label={t("pomodoro.soundOff")}
+                value={t("notifications.settings")}
+                onClick={() => void openSettings("pomodoroSound").catch(() => undefined)}
+              />
+            )}
+          </>
+        )}
       </GroupCard>
       <GroupNote>
         {pending != null ? t("pending", { count: pending }) : ""}
-        {isAndroid() ? t("batteryHint") : ""}
+        {isAndroid() && (
+          <>
+            {state?.pomodoroDelayed && (
+              <span className="text-danger block">{t("pomodoro.delayed")}</span>
+            )}
+            <span className="block">{t("batteryHint")}</span>
+          </>
+        )}
       </GroupNote>
 
       <div className="text-ink-3 px-[15px] pt-4 pb-1.5 text-[12px]">{t("defaults.title")}</div>

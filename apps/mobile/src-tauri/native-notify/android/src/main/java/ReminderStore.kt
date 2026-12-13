@@ -20,6 +20,7 @@ import org.json.JSONObject
  */
 object ReminderStore {
   private const val PREFS = "tau_local_notify"
+  private const val KEY_POMODORO_DELAYED = "pomodoro_delayed"
   private const val KEY_ENTRIES = "entries"
   private const val KEY_ACTIONS = "actions"
   private const val KEY_SHOWN = "shown"
@@ -80,7 +81,12 @@ object ReminderStore {
   @Synchronized
   fun takeEntry(context: Context, key: String): ReminderEntry? {
     val map = entries(context)
-    val entry = map.remove(key) ?: return null
+    val entry = map[key] ?: return null
+    if (entry.kind == "pomodoro") {
+      if (entry.at > System.currentTimeMillis()) return null
+      disarm(context, key)
+    }
+    map.remove(key)
     save(context, map)
     return entry
   }
@@ -213,6 +219,13 @@ object ReminderStore {
   private fun alarmIntent(context: Context, key: String): Intent =
     Intent(context, ReminderAlarmReceiver::class.java).putExtra(EXTRA_KEY, key)
 
+  private fun serviceAlarm(context: Context, key: String, intent: Intent, flags: Int): PendingIntent? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+    val command = Intent(intent).setClass(context, PomodoroLiveService::class.java)
+      .setAction(PomodoroLiveService.ACTION_ALARM)
+    return PendingIntent.getForegroundService(context, notificationId(key), command, flags)
+  }
+
   fun canExact(context: Context): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
     return context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
@@ -232,16 +245,15 @@ object ReminderStore {
       .putExtra(EXTRA_AT, entry.at)
       .putExtra(EXTRA_ARMED_ELAPSED, startedAt)
       .putExtra(EXTRA_ARMED_UPTIME, SystemClock.uptimeMillis())
-    val pending = PendingIntent.getBroadcast(
-      context, notificationId(entry.key), intent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    val pending = PendingIntent.getBroadcast(context, notificationId(entry.key), intent, flags)
+    val service = if (exact && entry.kind == "pomodoro") serviceAlarm(context, entry.key, intent, flags) else null
     if (entry.kind == "pomodoro") NotifyDiagnostics.record(context,
-      "alarm-arm key=${entry.key} at=${entry.at} in_ms=${entry.at - System.currentTimeMillis()} exact=$exact mode=$mode ${NotifyDiagnostics.runtimeState(context)}")
+      "alarm-arm key=${entry.key} at=${entry.at} in_ms=${entry.at - System.currentTimeMillis()} exact=$exact mode=$mode direct_service=${service != null} ${NotifyDiagnostics.runtimeState(context)}")
     try {
       when {
         exact && entry.kind == "pomodoro" -> manager.setAlarmClock(
-          AlarmManager.AlarmClockInfo(entry.at, launchIntent(context, entry, ACTION_TAP)), pending,
+          AlarmManager.AlarmClockInfo(entry.at, launchIntent(context, entry, ACTION_TAP)), service ?: pending,
         )
         exact -> manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, entry.at, pending)
         else -> manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, entry.at, pending)
@@ -251,6 +263,14 @@ object ReminderStore {
         "alarm-arm-failed key=${entry.key} at=${entry.at} mode=$mode error=${error.javaClass.simpleName}", "warn")
       throw error
     }
+    // 厂商可能拦截后台服务启动，保留可在空闲时投递的广播；先到的路径撤销另一条。
+    if (service != null) {
+      try {
+        manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, entry.at + 5_000L, pending)
+      } catch (error: Exception) {
+        NotifyDiagnostics.record(context, "alarm-backup-failed error=${error.javaClass.simpleName}", "warn")
+      }
+    }
     if (entry.kind == "pomodoro") NotifyDiagnostics.record(context,
       "alarm-armed key=${entry.key} at=${entry.at} mode=$mode registration_ms=${SystemClock.elapsedRealtime() - startedAt} next_alarm_at=${manager.nextAlarmClock?.triggerTime}")
   }
@@ -258,11 +278,13 @@ object ReminderStore {
   fun disarm(context: Context, key: String) {
     if (key.startsWith("pomodoro:")) NotifyDiagnostics.record(context, "alarm-cancel key=$key")
     // 撤销时保留已在投递中的 Intent 元数据，以便识别迟到的广播。
-    val pending = PendingIntent.getBroadcast(
-      context, notificationId(key), alarmIntent(context, key),
-      PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
-    ) ?: return
-    context.getSystemService(AlarmManager::class.java).cancel(pending)
+    val flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+    val manager = context.getSystemService(AlarmManager::class.java)
+    val intent = alarmIntent(context, key)
+    PendingIntent.getBroadcast(context, notificationId(key), intent, flags)?.let { manager.cancel(it) }
+    if (key.startsWith("pomodoro:")) {
+      serviceAlarm(context, key, intent, flags)?.let { manager.cancel(it) }
+    }
   }
 
   @Synchronized
@@ -323,9 +345,14 @@ object ReminderStore {
     }
   }
 
+  fun lastPomodoroDelayed(context: Context) = prefs(context).getBoolean(KEY_POMODORO_DELAYED, false)
+
   fun show(context: Context, entry: ReminderEntry) {
     ensureChannels(context)
     remember(context, entry)
+    if (entry.kind == "pomodoro") {
+      prefs(context).edit().putBoolean(KEY_POMODORO_DELAYED, System.currentTimeMillis() - entry.at >= 60_000L).apply()
+    }
     val (channel, label, category) = when (entry.kind) {
       "event" -> Triple(CHANNEL_EVENT, "日程", NotificationCompat.CATEGORY_EVENT)
       "pomodoro" -> Triple(CHANNEL_POMODORO, "番茄专注", NotificationCompat.CATEGORY_ALARM)

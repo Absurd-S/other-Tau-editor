@@ -354,9 +354,9 @@ AppShell 按资料库作用域装配插件，页面和设置复用 router 的身
 - **前台**：Android 通知插件直接观察宿主 Activity 的生命周期，熄屏时按后台处理，不依赖 Tauri 转发插件回调。应用在前台时原生不弹系统横幅，改发 `delivered`，由 `ReminderHost` 显示顶部横幅（应用图标 + 按钮同上 + 查看）；已在番茄页时不叠番茄横幅（页面自己展示完成态）。设置里可关掉横幅，改为前台也弹系统通知。
 - **即时通知**：插件另有 `post` 命令，立即发一条不排期的通知、不进排期表（当前用于[反馈回复](#日志与反馈)），应用在前台时照常弹系统横幅。点击同样进入原生动作队列，`ReminderHost` 取到 owner 为 `feedback` 的动作时打开对应对话。
 - **番茄**：会话在 Rust 内存里，应用进程被系统回收时会话丢失，已排期的通知仍会响。倒计时会话收尾时专注时长封顶为预设时长，结束时刻记为到点那一刻。循环预设（轮数 ≥ 2）的阶段同样在 Rust 内存里（`pomodoro_cycle.rs`，口径与 `packages/shared/pomodoro-cycle.ts` 一致）：每次命令调用先按真实时间结算已到点的阶段，到点的专注按到点时刻落库（带 `cycle_id / cycle_round`），自动接续的下一阶段从上一阶段到点那一刻起算；「等我确认」时停在到点处。排期给每个阶段到点各排一条通知（等确认时只排当前阶段）。iOS 在 WebView 挂起后由系统通知提醒，回到前台才结算。阶段提示音是本机设置（localStorage），前台时用共享的 Web Audio 合成音尽力播放，后台由通知声音提示。
-- **Android 番茄实时横幅**：`features/reminders/pomodoroLive.ts` 在启动、番茄写命令、切库与恢复前台时读取 Rust 的 `pomodoro_get_live_snapshot`（含 `boundTitle`），经 `sync_pomodoro_live` 推送给 `PomodoroLiveService`；无会话或通知权限关闭时收起。前台服务在通知栏与锁屏显示系统计时器，副标题优先展示绑定的待办或日程标题、未绑定时回退预设名，提供暂停、继续、结束、跳过休息和等待阶段的开始操作；点击本体进入专注页。Android 16 获授实时更新权限时请求 Promoted Live Updates，否则使用自定义通知。后台按钮与到点结算通过 `PomodoroLiveBridge` 的 JNI 直接调用 `pomodoro_live.rs`，沿用 Rust 活动会话与 SQLite，不依赖 WebView；原生按返回的活动快照刷新横幅、只重排番茄闹钟，并通知前端失效查询。前台服务另设到期兜底，与闹钟接收器原子取走排期，避免重复提醒。服务不在进程退出后自动恢复。
+- **Android 番茄实时横幅**：`features/reminders/pomodoroLive.ts` 在启动、番茄写命令、切库与恢复前台时读取 Rust 的 `pomodoro_get_live_snapshot`（含 `boundTitle`），经 `sync_pomodoro_live` 推送给 `PomodoroLiveService`；无会话或通知权限关闭时收起。前台服务在通知栏与锁屏显示系统计时器，副标题优先展示绑定的待办或日程标题、未绑定时回退预设名，提供暂停、继续、结束、跳过休息和等待阶段的开始操作；点击本体进入专注页。Android 16 获授实时更新权限时请求 Promoted Live Updates，否则使用自定义通知。后台按钮与到点结算通过 `PomodoroLiveBridge` 的 JNI 直接调用 `pomodoro_live.rs`，沿用 Rust 活动会话与 SQLite，不依赖 WebView；原生按返回的活动快照刷新横幅、只重排番茄闹钟，并通知前端失效查询。Android 8 及以上有准点授权时，番茄闹钟直接启动前台服务，另排可在空闲时投递的备用广播；其他情况走广播。服务、广播和进程内到期回调原子取走排期，避免重复提醒。进程被回收后，闹钟冷启动服务仅投递已排期提醒，不恢复会话或清空后续阶段。
 - **偏好**：`setting.json` 的 `reminders`（本机，`features/reminders/settings.ts`）——新建截止任务 / 日程 / 全天日程的默认提醒（todo 在任务刚成为有截止时间的截止任务且没有提醒时由 `useTodoStore` 套用，日程在新建表单初始化与切换全天时套用；AI 工具新建的任务不套用）、稍后间隔（5–60 分钟，随排期写给原生，原生按钮在应用未运行时也用它）、前台横幅开关。
-- **权限**：首次在 `ReminderSheet` 勾选提醒时先说明再请求系统权限；被拒后面板顶部提示去设置。设置 › 提醒与通知显示授权状态、Android 准点授权、已排期数量与上述偏好。
+- **权限**：首次在 `ReminderSheet` 勾选提醒时先说明再请求系统权限；被拒后面板顶部提示去设置。设置 › 提醒与通知显示授权状态、Android 准点授权、已排期数量与上述偏好。Android 另显示系统可查询的后台限制和电池优化状态，番茄通知渠道静音或上次系统提醒明显延迟时提供设置引导。
 
 ## 外部打开 Markdown（导入预览）
 

@@ -8,10 +8,22 @@ import type { PomodoroLiveSnapshot } from "../../services/tauri";
 
 export type PermissionValue = "granted" | "denied" | "prompt";
 
+export type NotifySettingsTarget =
+  | "notifications"
+  | "exactAlarm"
+  | "background"
+  | "battery"
+  | "pomodoroSound";
+
 export interface NotifyState {
   notifications: PermissionValue;
   /** Android「闹钟和提醒」授权；未授权时提醒可能延后几分钟。iOS 恒为 granted */
   exactAlarm: PermissionValue;
+  /** 仅 Android 上可查询的系统状态，厂商额外的后台策略可能不可见。 */
+  backgroundRestricted?: boolean;
+  batteryExempt?: boolean;
+  pomodoroAudible?: boolean;
+  pomodoroDelayed?: boolean;
   /** 已排进系统的提醒数 */
   pending: number;
 }
@@ -117,7 +129,7 @@ export const notifyPermissionState = () =>
   invoke<NotifyState & NativeDiagnostics>(command("permission_state")).then(reportDiagnostics);
 export const notifyRequestPermission = () =>
   invoke<NotifyState & NativeDiagnostics>(command("request_permission")).then(reportDiagnostics);
-export const notifyOpenSettings = (target: "notifications" | "exactAlarm" = "notifications") =>
+export const notifyOpenSettings = (target: NotifySettingsTarget = "notifications") =>
   invoke<void>(command("open_settings"), { target });
 export const notifySchedule = (
   items: NotifyEntry[],

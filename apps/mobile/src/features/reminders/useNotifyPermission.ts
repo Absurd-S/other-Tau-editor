@@ -6,6 +6,7 @@ import {
   notifyPermissionState,
   notifyRequestPermission,
   type NotifyState,
+  type NotifySettingsTarget,
 } from "./native";
 import { resyncReminders } from "./scheduler";
 
@@ -49,18 +50,15 @@ export function useNotifyPermission(active = true) {
     }
   }, []);
 
-  const openSettings = useCallback(
-    async (target: "notifications" | "exactAlarm" = "notifications") => {
-      try {
-        await notifyOpenSettings(target);
-        setIssue(null);
-      } catch (cause) {
-        setIssue({ kind: "settings", cause });
-        throw cause;
-      }
-    },
-    []
-  );
+  const openSettings = useCallback(async (target: NotifySettingsTarget = "notifications") => {
+    try {
+      await notifyOpenSettings(target);
+      setIssue(null);
+    } catch (cause) {
+      setIssue({ kind: "settings", cause });
+      throw cause;
+    }
+  }, []);
 
   return { state, issue, refresh, request, openSettings };
 }
