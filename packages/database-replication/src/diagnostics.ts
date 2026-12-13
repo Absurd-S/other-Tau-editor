@@ -155,6 +155,12 @@ export interface ReplicaDiagnosticDetail {
   readonly conflicts?: number;
   readonly applied?: number;
   readonly durationMs?: number;
+  readonly businessMs?: number;
+  readonly captureMs?: number;
+  readonly normalizeMs?: number;
+  readonly encodeMs?: number;
+  readonly commitMs?: number;
+  readonly setupMs?: number;
   readonly inputMs?: number;
   readonly applyMs?: number;
   readonly persistMs?: number;
@@ -549,6 +555,12 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "conflictType",
     "applied",
     "durationMs",
+    "businessMs",
+    "captureMs",
+    "normalizeMs",
+    "encodeMs",
+    "commitMs",
+    "setupMs",
     "inputMs",
     "applyMs",
     "persistMs",
@@ -695,6 +707,12 @@ export class ReplicaDiagnostics {
     const stable = {
       ...detail(input),
       durationMs: undefined,
+      businessMs: undefined,
+      captureMs: undefined,
+      normalizeMs: undefined,
+      encodeMs: undefined,
+      commitMs: undefined,
+      setupMs: undefined,
       inputMs: undefined,
       applyMs: undefined,
       persistMs: undefined,

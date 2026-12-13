@@ -21,10 +21,7 @@ function locations() {
 }
 
 export function createWriteDiagnostics() {
-  const buckets = new Map<
-    string,
-    { since: number; count: number; total: number; max: number; slow: boolean }
-  >();
+  const buckets = new Map<string, { since: number; samples: number[]; slow: boolean }>();
   return (store: ReplicaStore, started: number) => {
     try {
       const now = performance.now(),
@@ -32,29 +29,33 @@ export function createWriteDiagnostics() {
       const task = replicaWriteTask.getStore() ?? "managed";
       const bucket = buckets.get(task) ?? {
         since: started,
-        count: 0,
-        total: 0,
-        max: 0,
+        samples: [],
         slow: false,
       };
-      bucket.count++;
-      bucket.total += elapsed;
-      bucket.max = Math.max(bucket.max, elapsed);
+      bucket.samples.push(elapsed);
       buckets.set(task, bucket);
-      if (now - bucket.since < 15000 && (elapsed < 100 || bucket.slow)) return;
-      const report = bucket.total >= 100 || bucket.count >= 32;
-      buckets.set(task, { since: now, count: 0, total: 0, max: 0, slow: elapsed >= 100 });
-      if (report)
+      const slow = elapsed >= 100;
+      if (now - bucket.since < 15000 && bucket.samples.length < 1024 && !(slow && !bucket.slow))
+        return;
+      const samples = bucket.samples.sort((a, b) => a - b);
+      const percentile = (p: number) =>
+        Math.round(samples[Math.ceil(samples.length * p) - 1]! * 100) / 100;
+      const total = samples.reduce((sum, sample) => sum + sample, 0);
+      buckets.set(task, { since: now, samples: [], slow });
+      if (total >= 16 || samples.length >= 32)
         log.info(
           "[replica:write]",
           JSON.stringify({
             ...store.diagnostics.context(),
             task,
-            count: bucket.count,
-            durationMs: Math.round(bucket.total),
-            maxMs: Math.round(bucket.max),
+            count: samples.length,
+            durationMs: Math.round(total),
+            p50Ms: percentile(0.5),
+            p95Ms: percentile(0.95),
+            p99Ms: percentile(0.99),
+            maxMs: percentile(1),
             windowMs: Math.round(now - bucket.since),
-            ...(elapsed >= 100 ? { locations: locations() } : {}),
+            ...(slow ? { mainBlockedMs: Math.round(elapsed), locations: locations() } : {}),
           })
         );
     } catch {

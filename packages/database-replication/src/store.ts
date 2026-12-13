@@ -1570,6 +1570,24 @@ export class ReplicaStore {
       if (admit || captured) throw new Error("REPLICA_TRANSACTION_ACTIVE: 核准写入不能嵌套");
       return this.driver.db.transaction(() => body(this.driver.db))();
     }
+    const started = performance.now();
+    let last = started;
+    const lap = () => {
+      const now = performance.now();
+      const elapsed = now - last;
+      last = now;
+      return elapsed;
+    };
+    const timing = {
+      setupMs: 0,
+      businessMs: 0,
+      captureMs: 0,
+      validateMs: 0,
+      normalizeMs: 0,
+      encodeMs: 0,
+      persistMs: 0,
+      projectionMs: 0,
+    };
     // 已核验的物化行可继续捕获本机修改，尚未安装的收件由后台按逻辑时钟重放。
     const beforeWrite = this.driver.stamp();
     const background =
@@ -1629,13 +1647,16 @@ export class ReplicaStore {
       this.driver.mode = 0;
       this.driver.start(captureTables);
       try {
+        timing.setupMs = lap();
         const value = body(this.driver.db);
+        timing.businessMs = lap();
         if (value && typeof value === "object" && typeof Reflect.get(value, "then") === "function")
           throw new Error("复制写事务不能等待异步工作");
         if (this.driver.db.pragma("schema_version", { simple: true }) !== schema)
           throw new Error("复制事务不能执行结构迁移");
         const bytes = this.driver.take();
         const changes = this.driver.inspect(bytes);
+        timing.captureMs = lap();
         if (changes.length && !this.#projections.preservesFacts(changes)) {
           const scope = this.#temporaryFactShadows.get(...captureTables)
             ? undefined
@@ -1643,6 +1664,7 @@ export class ReplicaStore {
           validateImplicitReferences(this.driver.db, this.profile, scope?.tables, scope?.rows);
         }
         this.#chunkedBlobs.validate(changes, true);
+        timing.validateMs = lap();
         if (changes.length) {
           const captured = normalizeCapture(
             this.driver,
@@ -1665,6 +1687,7 @@ export class ReplicaStore {
             this.rowStorage,
             this.#localScope
           );
+          timing.normalizeMs = lap();
           if (captured.event.mutations.length) {
             retainedBindings = captured.retainedBindings;
             const logical = encodeReplicaEvent(captured.event);
@@ -1675,6 +1698,7 @@ export class ReplicaStore {
               this.profile,
               payload === logical ? this.limits : { ...this.limits, maxBytes: logical.length }
             );
+            timing.encodeMs = lap();
             const rows = appendLocalReplicaEvent(
               this.profile,
               captured.observedRows,
@@ -1708,6 +1732,7 @@ export class ReplicaStore {
               .run(sequence, clock, increment(state.revision), ROW_STORAGE_FORMAT);
           }
         }
+        timing.persistMs = lap();
         // 本机原件接管还会新增未发生SQL改写的事实，需要完整刷新派生读取。
         projected = this.#projections.apply(retainedBindings.length ? undefined : changes, bytes);
         confirmAdmission = this.#admissions.prepare(
@@ -1736,6 +1761,7 @@ export class ReplicaStore {
         writtenStamp = this.driver.stamp();
         committedChanges = this.driver.take();
         if (canSettle) verifiedStamp = writtenStamp;
+        timing.projectionMs = lap();
         return value;
       } finally {
         this.driver.stop();
@@ -1743,9 +1769,19 @@ export class ReplicaStore {
         this.#depth--;
       }
     });
-    const result = this.diagnostics.run("capture", "transaction", () => transaction.immediate(), {
-      role: this.#diagnosticRole,
-    });
+    let result: T;
+    try {
+      result = transaction.immediate();
+    } catch (error) {
+      this.diagnostics.changed(
+        "capture",
+        "rollback",
+        { role: this.#diagnosticRole, durationMs: performance.now() - started },
+        error
+      );
+      throw error;
+    }
+    const commitMs = lap();
     this.#projections.complete();
     confirmAdmission?.();
     if (verifiedStamp) this.#reconciledStamp = verifiedStamp;
@@ -1765,12 +1801,22 @@ export class ReplicaStore {
         this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
       }
     }
-    if (event)
+    const mirrorMs = lap();
+    const durationMs = last - started;
+    if (event || durationMs >= 16)
       this.diagnostics.emit("capture", "transaction", {
         role: this.#diagnosticRole,
-        tables: [...new Set(event.mutations.map(mutation => mutation.row.table))],
-        count: event.mutations.length,
-        eventHash: replicaDiagnosticId(event.id),
+        ...timing,
+        commitMs,
+        mirrorMs,
+        durationMs,
+        ...(event
+          ? {
+              tables: [...new Set(event.mutations.map(mutation => mutation.row.table))],
+              count: event.mutations.length,
+              eventHash: replicaDiagnosticId(event.id),
+            }
+          : {}),
       });
     if (event || projected.length)
       this.notify("local", [
