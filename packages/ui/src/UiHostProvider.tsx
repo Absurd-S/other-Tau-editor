@@ -17,6 +17,11 @@ export interface UiDismissHandle {
 export type UiRegisterDismiss = (dismiss: () => void) => () => void;
 const HostDismissContext = createContext<UiRegisterDismiss | undefined>(undefined);
 
+/** 读取最近的关闭边界注册器（Dialog / Drawer / UiHostProvider），不在边界内时返回 undefined。 */
+export function useUiDismissRegister(): UiRegisterDismiss | undefined {
+  return useContext(HostDismissContext);
+}
+
 /** 宿主负责返回仲裁，UI 不依赖任何页面框架。 */
 export function UiHostProvider({
   registerDismiss,

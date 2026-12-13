@@ -33,6 +33,7 @@ import {
 } from "./compactLayout";
 import { calculateFloatingPosition } from "./floatingPosition";
 import { preserveToolbarSelection } from "./preserveToolbarSelection";
+import OverlayBackDismiss from "../OverlayBackDismiss";
 
 import { menuGlassClass } from "../EditorContextMenu/menuClasses";
 
@@ -319,6 +320,10 @@ const SelectionToolbar = memo((props: IHoveringToolbarProps) => {
     };
   }, [editor, readOnly, isHoveringBarShow]);
 
+  const dismissHoveringBar = useCallback(() => {
+    setIsHoveringBarShow(false);
+  }, []);
+
   const contextValue = useMemo(
     () => ({
       isHoveringBarShow,
@@ -330,6 +335,7 @@ const SelectionToolbar = memo((props: IHoveringToolbarProps) => {
 
   return (
     <Portal>
+      <OverlayBackDismiss open={isHoveringBarShow && !readOnly} onDismiss={dismissHoveringBar} />
       <HoveringBarContext.Provider value={contextValue}>
         <div
           ref={measureRef}

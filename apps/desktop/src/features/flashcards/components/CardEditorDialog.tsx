@@ -16,7 +16,16 @@ import type {
   FlashcardType,
   FlashcardReferenceInput,
 } from "@/types";
-import { Button, Dialog, DialogBody, IconButton, Loading, Menu, toast } from "@tau/ui";
+import {
+  Button,
+  ConfirmDialog,
+  Dialog,
+  DialogBody,
+  IconButton,
+  Loading,
+  Menu,
+  toast,
+} from "@tau/ui";
 import { expandFlashcardDraft } from "@tau/shared/flashcard-variants";
 import { extractPlainText, isEmptyContent, textToDescendants } from "@/utils/flashcard";
 import { CreditCard, MoreHorizontal, Pause, Play, RotateCcw, Trash2 } from "lucide-react";
@@ -30,6 +39,7 @@ import {
   changeFormType,
   emptyForm,
   formFromCard,
+  formSnapshot,
   validate,
   type FormState,
 } from "../editorModel";
@@ -65,6 +75,8 @@ export function CardEditorDialog({
   useFlashcardsI18n();
   const { isDark } = useTheme();
   const [form, setForm] = useState<FormState | null>(null);
+  const [baseline, setBaseline] = useState<string | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [hydratedCard, setHydratedCard] = useState<Flashcard | null>(null);
   // 富文本编辑器的 initValue 只在挂载时生效：换卡 / 连续新建时递增 key 重建
   const [revision, setRevision] = useState(0);
@@ -74,10 +86,14 @@ export function CardEditorDialog({
   const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setConfirmDiscard(false);
+      return;
+    }
     const deckId = defaultDeckId ?? decks[0]?.id;
     const getCardFn = typeof mutations.getCard === "function" ? mutations.getCard : undefined;
     setLoadFailed(false);
+    setConfirmDiscard(false);
 
     // 未水合的参考正文不能挂载编辑器，否则空值规范化会变成可保存的空正文。
     if (
@@ -87,6 +103,7 @@ export function CardEditorDialog({
     ) {
       let cancelled = false;
       setForm(null);
+      setBaseline(null);
       setHydratedCard(null);
       setLoadingCard(true);
       void (getCardFn ? getCardFn(card.id) : Promise.reject(new Error("Missing card loader")))
@@ -97,8 +114,10 @@ export function CardEditorDialog({
             onClose();
             return;
           }
+          const initial = formFromCard(full);
           setHydratedCard(full);
-          setForm(formFromCard(full));
+          setForm(initial);
+          setBaseline(formSnapshot(initial));
           setRevision(r => r + 1);
         })
         .catch(() => {
@@ -115,19 +134,19 @@ export function CardEditorDialog({
       };
     }
 
+    const initial = card
+      ? formFromCard(card)
+      : deckId != null
+        ? {
+            ...emptyForm(deckId, "qa"),
+            ...(initialPrompt?.length ? { prompt: initialPrompt } : {}),
+            references: (initialReferences ?? []).map(createFormReference),
+          }
+        : null;
     setLoadingCard(false);
     setHydratedCard(card);
-    setForm(
-      card
-        ? formFromCard(card)
-        : deckId != null
-          ? {
-              ...emptyForm(deckId, "qa"),
-              ...(initialPrompt?.length ? { prompt: initialPrompt } : {}),
-              references: (initialReferences ?? []).map(createFormReference),
-            }
-          : null
-    );
+    setForm(initial);
+    setBaseline(initial ? formSnapshot(initial) : null);
     setRevision(r => r + 1);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在打开 / 换卡时初始化
   }, [open, card?.id, loadAttempt]);
@@ -247,10 +266,13 @@ export function CardEditorDialog({
         created.forEach(item => onCreated?.(item));
         if (continueNext) {
           toast.success(flashcardsTranslator.t("ui.savedReadyForTheNextCard"));
-          setForm({
+          const nextForm: FormState = {
             ...emptyForm(form.deckId, form.type),
             references: (initialReferences ?? []).map(createFormReference),
-          });
+          };
+          setForm(nextForm);
+          setBaseline(formSnapshot(nextForm));
+          setConfirmDiscard(false);
           setRevision(r => r + 1);
         } else {
           toast.success(createdToast);
@@ -266,170 +288,194 @@ export function CardEditorDialog({
 
   const activeCard = hydratedCard ?? card;
   const deck = form ? decks.find(d => d.id === form.deckId) : undefined;
+  const isDirty = form !== null && baseline !== null && formSnapshot(form) !== baseline;
+  const requestClose = () => {
+    if (saving) return;
+    if (isDirty) {
+      setConfirmDiscard(true);
+      return;
+    }
+    onClose();
+  };
 
   return (
-    <Dialog
-      open={open && (form !== null || loadingCard || loadFailed)}
-      onOpenChange={next => !next && onClose()}
-      title={
-        card
-          ? flashcardsTranslator.t("ui.editFlashcard")
-          : flashcardsTranslator.t("ui.newFlashcard")
-      }
-      icon={<CreditCard />}
-      subtitle={
-        card
-          ? flashcardsTranslator.t("editor.subtitle", { deck: deck?.name ?? "" })
-          : flashcardsTranslator.t("editor.shortcuts", { mod: MOD })
-      }
-      width={880}
-      locked={saving}
-      onKeyDown={e => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
-          e.preventDefault();
-          void save(e.shiftKey && !card);
+    <>
+      <Dialog
+        open={open && (form !== null || loadingCard || loadFailed)}
+        onOpenChange={next => !next && requestClose()}
+        closeOnMaskClick={false}
+        title={
+          card
+            ? flashcardsTranslator.t("ui.editFlashcard")
+            : flashcardsTranslator.t("ui.newFlashcard")
         }
-      }}
-      footer={
-        <>
-          {card && (
-            <Menu
-              trigger={
-                <IconButton
-                  aria-label={flashcardsTranslator.t("ui.moreActions")}
-                  title={flashcardsTranslator.t("ui.moreActions")}
-                  className="mr-auto"
-                >
-                  <MoreHorizontal size={16} strokeWidth={1.75} />
-                </IconButton>
-              }
-            >
-              <Menu.Item
-                icon={
-                  card.status === "suspended" ? (
-                    <Play className="size-[15px]" strokeWidth={1.75} />
-                  ) : (
-                    <Pause className="size-[15px]" strokeWidth={1.75} />
-                  )
+        icon={<CreditCard />}
+        subtitle={
+          card
+            ? flashcardsTranslator.t("editor.subtitle", { deck: deck?.name ?? "" })
+            : flashcardsTranslator.t("editor.shortcuts", { mod: MOD })
+        }
+        width={880}
+        locked={saving}
+        onKeyDown={e => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            void save(e.shiftKey && !card);
+          }
+        }}
+        footer={
+          <>
+            {card && (
+              <Menu
+                trigger={
+                  <IconButton
+                    aria-label={flashcardsTranslator.t("ui.moreActions")}
+                    title={flashcardsTranslator.t("ui.moreActions")}
+                    className="mr-auto"
+                  >
+                    <MoreHorizontal size={16} strokeWidth={1.75} />
+                  </IconButton>
                 }
-                onSelect={async () => {
-                  setSaving(true);
-                  try {
-                    await mutations.setSuspended(card, card.status !== "suspended");
-                    toast.success(
-                      card.status === "suspended"
-                        ? flashcardsTranslator.t("ui.reviewResumed")
-                        : flashcardsTranslator.t("ui.suspendedAndRemovedFromReview")
-                    );
-                    onClose();
-                  } catch {
-                    toast.error(flashcardsTranslator.t("ui.couldNotUpdateReviewStatus"));
-                  } finally {
-                    setSaving(false);
-                  }
-                }}
               >
-                {card.status === "suspended"
-                  ? flashcardsTranslator.t("ui.resumeReview")
-                  : flashcardsTranslator.t("ui.suspendReview")}
-              </Menu.Item>
-              <Menu.Item
-                icon={<RotateCcw className="size-[15px]" strokeWidth={1.75} />}
-                onSelect={async () => {
-                  setSaving(true);
-                  try {
-                    const res = await mutations.resetCardProgress(card.id);
-                    toast.success(flashcardsTranslator.t("ui.progressReset"), {
-                      action: {
-                        label: flashcardsTranslator.t("ui.undo"),
-                        onClick: () => {
-                          void mutations.restoreCardProgress(res.previous).catch(() => {
-                            toast.error(flashcardsTranslator.t("ui.couldNotUndo"));
-                          });
+                <Menu.Item
+                  icon={
+                    card.status === "suspended" ? (
+                      <Play className="size-[15px]" strokeWidth={1.75} />
+                    ) : (
+                      <Pause className="size-[15px]" strokeWidth={1.75} />
+                    )
+                  }
+                  onSelect={async () => {
+                    setSaving(true);
+                    try {
+                      await mutations.setSuspended(card, card.status !== "suspended");
+                      toast.success(
+                        card.status === "suspended"
+                          ? flashcardsTranslator.t("ui.reviewResumed")
+                          : flashcardsTranslator.t("ui.suspendedAndRemovedFromReview")
+                      );
+                      onClose();
+                    } catch {
+                      toast.error(flashcardsTranslator.t("ui.couldNotUpdateReviewStatus"));
+                    } finally {
+                      setSaving(false);
+                    }
+                  }}
+                >
+                  {card.status === "suspended"
+                    ? flashcardsTranslator.t("ui.resumeReview")
+                    : flashcardsTranslator.t("ui.suspendReview")}
+                </Menu.Item>
+                <Menu.Item
+                  icon={<RotateCcw className="size-[15px]" strokeWidth={1.75} />}
+                  onSelect={async () => {
+                    setSaving(true);
+                    try {
+                      const res = await mutations.resetCardProgress(card.id);
+                      toast.success(flashcardsTranslator.t("ui.progressReset"), {
+                        action: {
+                          label: flashcardsTranslator.t("ui.undo"),
+                          onClick: () => {
+                            void mutations.restoreCardProgress(res.previous).catch(() => {
+                              toast.error(flashcardsTranslator.t("ui.couldNotUndo"));
+                            });
+                          },
                         },
-                      },
-                    });
+                      });
+                      onClose();
+                    } catch {
+                      toast.error(flashcardsTranslator.t("ui.couldNotResetProgress"));
+                    } finally {
+                      setSaving(false);
+                    }
+                  }}
+                >
+                  {flashcardsTranslator.t("ui.resetProgress")}
+                </Menu.Item>
+                <Menu.Separator />
+                <Menu.Item
+                  danger
+                  icon={<Trash2 className="size-[15px]" strokeWidth={1.75} />}
+                  onSelect={() => {
                     onClose();
-                  } catch {
-                    toast.error(flashcardsTranslator.t("ui.couldNotResetProgress"));
-                  } finally {
-                    setSaving(false);
-                  }
-                }}
-              >
-                {flashcardsTranslator.t("ui.resetProgress")}
-              </Menu.Item>
-              <Menu.Separator />
-              <Menu.Item
-                danger
-                icon={<Trash2 className="size-[15px]" strokeWidth={1.75} />}
-                onSelect={() => {
-                  onClose();
-                  onDelete(card);
-                }}
-              >
-                {flashcardsTranslator.t("ui.deleteFlashcard")}
-              </Menu.Item>
-            </Menu>
-          )}
-          <Button variant="secondary" onClick={onClose} disabled={saving}>
-            {flashcardsTranslator.t("ui.cancel")}
-          </Button>
-          {!card && (
-            <Button variant="soft" onClick={() => void save(true)} disabled={saving}>
-              {flashcardsTranslator.t("ui.saveAndCreateAnother")}
+                    onDelete(card);
+                  }}
+                >
+                  {flashcardsTranslator.t("ui.deleteFlashcard")}
+                </Menu.Item>
+              </Menu>
+            )}
+            <Button variant="secondary" onClick={requestClose} disabled={saving}>
+              {flashcardsTranslator.t("ui.cancel")}
             </Button>
-          )}
-          <Button
-            variant="primary"
-            onClick={() => void save(false)}
-            disabled={loadFailed || loadingCard || !form}
-            loading={saving}
-            loadingText={flashcardsTranslator.t("ui.saving")}
-          >
-            {flashcardsTranslator.t("ui.save")}
-          </Button>
-        </>
-      }
-    >
-      <DialogBody>
-        {loadingCard && !form ? (
-          <div className="flex min-h-[320px] items-center justify-center">
-            <Loading />
-          </div>
-        ) : loadFailed ? (
-          <div
-            role="alert"
-            className="flex min-h-[320px] flex-col items-center justify-center gap-3"
-          >
-            <p>{flashcardsTranslator.t("ui.couldNotLoadFlashcards")}</p>
-            <Button variant="secondary" onClick={() => setLoadAttempt(n => n + 1)}>
-              {flashcardsTranslator.t("ui.retry")}
+            {!card && (
+              <Button variant="soft" onClick={() => void save(true)} disabled={saving}>
+                {flashcardsTranslator.t("ui.saveAndCreateAnother")}
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              onClick={() => void save(false)}
+              disabled={loadFailed || loadingCard || !form}
+              loading={saving}
+              loadingText={flashcardsTranslator.t("ui.saving")}
+            >
+              {flashcardsTranslator.t("ui.save")}
             </Button>
-          </div>
-        ) : form ? (
-          <div className="grid grid-cols-[minmax(0,1fr)_236px] gap-[26px]">
-            <CardEditorContent
-              form={form}
-              revision={revision}
-              isDark={isDark}
-              isEditing={card !== null}
-              patch={patch}
-              patchData={patchData}
-              changeType={changeType}
-            />
+          </>
+        }
+      >
+        <DialogBody>
+          {loadingCard && !form ? (
+            <div className="flex min-h-[320px] items-center justify-center">
+              <Loading />
+            </div>
+          ) : loadFailed ? (
+            <div
+              role="alert"
+              className="flex min-h-[320px] flex-col items-center justify-center gap-3"
+            >
+              <p>{flashcardsTranslator.t("ui.couldNotLoadFlashcards")}</p>
+              <Button variant="secondary" onClick={() => setLoadAttempt(n => n + 1)}>
+                {flashcardsTranslator.t("ui.retry")}
+              </Button>
+            </div>
+          ) : form ? (
+            <div className="grid grid-cols-[minmax(0,1fr)_236px] gap-[26px]">
+              <CardEditorContent
+                form={form}
+                revision={revision}
+                isDark={isDark}
+                isEditing={card !== null}
+                patch={patch}
+                patchData={patchData}
+                changeType={changeType}
+              />
 
-            <CardEditorProperties
-              key={revision}
-              form={form}
-              card={activeCard}
-              decks={decks}
-              now={now}
-              patch={patch}
-            />
-          </div>
-        ) : null}
-      </DialogBody>
-    </Dialog>
+              <CardEditorProperties
+                key={revision}
+                form={form}
+                card={activeCard}
+                decks={decks}
+                now={now}
+                patch={patch}
+              />
+            </div>
+          ) : null}
+        </DialogBody>
+      </Dialog>
+      <ConfirmDialog
+        open={confirmDiscard}
+        onOpenChange={next => !next && setConfirmDiscard(false)}
+        title={flashcardsTranslator.t("editor.discardTitle")}
+        description={flashcardsTranslator.t("editor.discardDescription")}
+        confirmText={flashcardsTranslator.t("editor.discard")}
+        danger
+        onConfirm={() => {
+          setConfirmDiscard(false);
+          onClose();
+        }}
+      />
+    </>
   );
 }

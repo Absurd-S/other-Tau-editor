@@ -43,6 +43,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type Ref,
 } from "react";
@@ -51,7 +52,7 @@ import { PortalScope, usePortalContainer } from "../UiProvider";
 import clsx from "clsx";
 import { cn } from "../cn";
 import { CircleAlert, Info, X } from "lucide-react";
-import { UiDismissBoundary } from "../UiHostProvider";
+import { UiDismissBoundary, type UiDismissHandle } from "../UiHostProvider";
 import { useEdgeFade } from "../hooks/useEdgeFade";
 import { FADE_SCROLL_CLASS } from "../hooks/fadeScrollClass";
 import { lockBodyScroll } from "../hooks/lockBodyScroll";
@@ -79,6 +80,8 @@ export interface DialogProps {
   impactDanger?: boolean;
   /** critical：无 ×，遮罩/Esc 抖动拒绝——「必须作答」档 */
   critical?: boolean;
+  /** 点击遮罩空白处是否关闭（默认 true；重表单弹窗可置 false 防误触） */
+  closeOnMaskClick?: boolean;
   /** 关闭路径全封锁（异步进行中，半途关闭即坏文件） */
   locked?: boolean;
   size?: "sm" | "md" | "lg";
@@ -131,6 +134,7 @@ export function Dialog({
   impact,
   impactDanger,
   critical = false,
+  closeOnMaskClick = true,
   locked = false,
   size = "md",
   width,
@@ -144,6 +148,8 @@ export function Dialog({
   const { t } = useUiI18n();
   const portalContainer = usePortalContainer();
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const dismissBoundaryRef = useRef<UiDismissHandle | null>(null);
+  const maskDownRef = useRef<boolean | null>(null);
   const lastActiveRef = useRef<HTMLElement | null>(null);
   const wasMounted = useRef(false);
   const afterCloseRef = useRef(onAfterClose);
@@ -213,11 +219,27 @@ export function Dialog({
     onOpenChange(false);
   };
 
-  const onMaskClick = (e: ReactMouseEvent<HTMLDivElement>) => {
-    if (e.target !== e.currentTarget) return; // 点的是卡片不是遮罩
+  const dismissSelf = () => {
     if (locked) return;
     if (critical) shakeCard(cardRef.current);
     else requestClose();
+  };
+
+  const onMaskPressCapture = (
+    e: ReactPointerEvent<HTMLDivElement> | ReactMouseEvent<HTMLDivElement>
+  ) => {
+    maskDownRef.current = e.target === e.currentTarget;
+  };
+
+  const onMaskClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    const pressedOnMask = maskDownRef.current;
+    maskDownRef.current = null;
+    // 划词或拖选从弹窗/悬浮工具条滑出到遮罩松手时，按下起点不在遮罩上，不应误关。
+    if (pressedOnMask === false) return;
+    if (e.target !== e.currentTarget) return; // 点的是卡片不是遮罩
+    if (locked) return;
+    if (critical) shakeCard(cardRef.current);
+    else if (closeOnMaskClick) requestClose();
   };
 
   const onCardKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -226,9 +248,8 @@ export function Dialog({
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation(); // 焦点链 LIFO：不冒泡成页面后退
-      if (locked) return;
-      if (critical) shakeCard(cardRef.current);
-      else requestClose();
+      if (dismissBoundaryRef.current) dismissBoundaryRef.current.dismiss();
+      else dismissSelf();
     } else if (e.key === "Tab") {
       trapTabKey(e, cardRef.current);
     }
@@ -239,14 +260,10 @@ export function Dialog({
   const hasChildren = children !== null && children !== undefined && children !== false;
 
   return createPortal(
-    <UiDismissBoundary
-      open={visible}
-      dismiss={() => {
-        if (critical) shakeCard(cardRef.current);
-        else requestClose();
-      }}
-    >
+    <UiDismissBoundary ref={dismissBoundaryRef} open={visible} dismiss={dismissSelf}>
       <div
+        onPointerDownCapture={onMaskPressCapture}
+        onMouseDownCapture={onMaskPressCapture}
         onClick={onMaskClick}
         aria-hidden={!contentReady || undefined}
         inert={!contentReady || undefined}

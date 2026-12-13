@@ -1,5 +1,6 @@
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { Dialog } from "@tau/ui";
 import { expect, it } from "vitest";
 import { PageProvider, usePage } from "../../page/PageProvider";
 import { definePage } from "../../page/definePage";
@@ -55,6 +56,63 @@ it("Esc 在编辑上下文先按 LIFO 关闭编辑器浮层，不弹页面", asy
       first: false,
       second: false,
       pages: 1,
+    });
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+it("弹窗内按 Esc 时先按 LIFO 收起编辑器浮层，再关闭弹窗", async () => {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  function DialogProbe() {
+    const [dialogOpen, setDialogOpen] = useState(true);
+    const [toolbarOpen, setToolbarOpen] = useState(true);
+    const [submenuOpen, setSubmenuOpen] = useState(true);
+    return (
+      <>
+        <output>{JSON.stringify({ dialogOpen, toolbarOpen, submenuOpen })}</output>
+        <Dialog open={dialogOpen} onOpenChange={setDialogOpen} title="编辑">
+          <input aria-label="题干" />
+          <DesktopEditorOverlayDismiss open={toolbarOpen} onDismiss={() => setToolbarOpen(false)} />
+          <DesktopEditorOverlayDismiss open={submenuOpen} onDismiss={() => setSubmenuOpen(false)} />
+        </Dialog>
+      </>
+    );
+  }
+  try {
+    await act(async () =>
+      root.render(
+        <PageProvider initialKey="editor-overlay-test">
+          <DialogProbe />
+        </PageProvider>
+      )
+    );
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="题干"]');
+    if (!input) throw new Error("弹窗输入框未挂载");
+    const pressEscape = () =>
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
+      );
+    await act(async () => pressEscape());
+    expect(JSON.parse(host.querySelector("output")!.textContent!)).toEqual({
+      dialogOpen: true,
+      toolbarOpen: true,
+      submenuOpen: false,
+    });
+    await act(async () => pressEscape());
+    expect(JSON.parse(host.querySelector("output")!.textContent!)).toEqual({
+      dialogOpen: true,
+      toolbarOpen: false,
+      submenuOpen: false,
+    });
+    await act(async () => pressEscape());
+    expect(JSON.parse(host.querySelector("output")!.textContent!)).toEqual({
+      dialogOpen: false,
+      toolbarOpen: false,
+      submenuOpen: false,
     });
   } finally {
     await act(async () => root.unmount());

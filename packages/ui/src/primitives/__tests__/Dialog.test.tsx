@@ -11,6 +11,7 @@ import { Dialog } from "../Dialog";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { createPortal } from "react-dom";
 import { usePortalContainer } from "../../UiProvider";
+import { UiDismissBoundary } from "../../UiHostProvider";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -164,6 +165,110 @@ describe("Dialog", () => {
     h.setOpen(true);
     click(card.querySelector('button[aria-label="关闭"]')!);
     expect(changes).toEqual([false, false, false]);
+    h.cleanup();
+  });
+
+  it("弹窗内按下拖出遮罩松手不误关；closeOnMaskClick=false 仅禁用遮罩关闭", async () => {
+    // 回归：题干划词拖出弹窗边界松手时，浏览器在遮罩派发 click，不能误关弹窗。
+    const changes: boolean[] = [];
+    const h = await renderControlled(({ open, change }) => (
+      <Dialog
+        open={open}
+        onOpenChange={v => {
+          changes.push(v);
+          change(v);
+        }}
+        title="编辑"
+      >
+        <p data-testid="body">正文</p>
+      </Dialog>
+    ));
+    const body = document.querySelector('[data-testid="body"]')!;
+    act(() => {
+      body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      maskOf().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(changes).toEqual([]);
+    expect(h.isOpen()).toBe(true);
+
+    act(() => {
+      maskOf().dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      maskOf().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(changes).toEqual([false]);
+    h.cleanup();
+
+    const guardedChanges: boolean[] = [];
+    const guarded = await renderControlled(({ open, change }) => (
+      <Dialog
+        open={open}
+        onOpenChange={v => {
+          guardedChanges.push(v);
+          change(v);
+        }}
+        closeOnMaskClick={false}
+        title="表单"
+      >
+        正文
+      </Dialog>
+    ));
+    click(maskOf());
+    expect(guardedChanges).toEqual([]);
+    expect(guarded.isOpen()).toBe(true);
+    keyDown(guarded.card()!, "Escape");
+    expect(guardedChanges).toEqual([false]);
+    guarded.cleanup();
+  });
+
+  it("弹窗内登记的子关闭边界在按 Esc 时先于弹窗消费", async () => {
+    const outerChanges: boolean[] = [];
+    const events: string[] = [];
+    function ChildOverlay() {
+      const [toolbarOpen, setToolbarOpen] = useState(true);
+      const [submenuOpen, setSubmenuOpen] = useState(true);
+      return (
+        <>
+          <UiDismissBoundary
+            open={toolbarOpen}
+            dismiss={() => {
+              events.push("toolbar");
+              setToolbarOpen(false);
+            }}
+          >
+            {null}
+          </UiDismissBoundary>
+          <UiDismissBoundary
+            open={submenuOpen}
+            dismiss={() => {
+              events.push("submenu");
+              setSubmenuOpen(false);
+            }}
+          >
+            {null}
+          </UiDismissBoundary>
+        </>
+      );
+    }
+    const h = await renderControlled(({ open, change }) => (
+      <Dialog
+        open={open}
+        onOpenChange={v => {
+          outerChanges.push(v);
+          change(v);
+        }}
+        title="编辑"
+      >
+        <ChildOverlay />
+      </Dialog>
+    ));
+    keyDown(h.card()!, "Escape");
+    expect(events).toEqual(["submenu"]);
+    expect(outerChanges).toEqual([]);
+    keyDown(h.card()!, "Escape");
+    expect(events).toEqual(["submenu", "toolbar"]);
+    expect(outerChanges).toEqual([]);
+    keyDown(h.card()!, "Escape");
+    expect(outerChanges).toEqual([false]);
     h.cleanup();
   });
 

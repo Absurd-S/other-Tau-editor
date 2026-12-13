@@ -92,6 +92,13 @@ export function changeFormType(form: FormState, type: FlashcardType): FormState 
   };
 }
 
+export function formSnapshot(form: FormState): string {
+  return JSON.stringify({
+    ...form,
+    references: form.references.map(({ formId: _formId, ...reference }) => reference),
+  });
+}
+
 export function validate(form: FormState): FlashcardsError | null {
   if (isEmptyContent(form.prompt))
     return new FlashcardsError("题干不能为空", "ui.thePromptCannotBeEmpty");

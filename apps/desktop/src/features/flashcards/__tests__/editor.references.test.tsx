@@ -181,4 +181,67 @@ describe("跨域制卡来源", () => {
       container.remove();
     }
   });
+
+  it("点击遮罩不关闭，有未保存修改时关闭需二次确认", async () => {
+    const onClose = vi.fn();
+    const mutations = { createCards: vi.fn() } as unknown as FlashcardMutations;
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const clickButton = (text: string) => {
+      const target = Array.from(document.querySelectorAll("button")).find(
+        item => item.textContent === text
+      );
+      if (!target) throw new Error(`未找到按钮：${text}`);
+      target.click();
+    };
+    try {
+      await act(async () =>
+        root.render(
+          <CardEditorDialog
+            open
+            card={null}
+            decks={[]}
+            defaultDeckId={1}
+            now={0}
+            mutations={mutations}
+            onClose={onClose}
+            onDelete={() => undefined}
+          />
+        )
+      );
+      // 遮罩点击不关闭
+      const mask = document.querySelector<HTMLElement>(".fixed.inset-0");
+      if (!mask) throw new Error("遮罩未挂载");
+      await act(async () => {
+        mask.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+      expect(onClose).not.toHaveBeenCalled();
+
+      // 未修改时取消直接关闭
+      await act(async () => {
+        clickButton(flashcardsTranslator.t("ui.cancel"));
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      onClose.mockClear();
+
+      // 修改后按取消弹二次确认，点确认才关闭
+      await act(async () => {
+        clickButton("填写题干");
+      });
+      await act(async () => {
+        clickButton(flashcardsTranslator.t("ui.cancel"));
+      });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain(flashcardsTranslator.t("editor.discardTitle"));
+
+      await act(async () => {
+        clickButton(flashcardsTranslator.t("editor.discard"));
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
 });
