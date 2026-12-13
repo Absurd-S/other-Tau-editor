@@ -3,7 +3,7 @@ import { DEFAULT_WINDOW_FONT, type WindowFont } from "../../shared/window-font";
 import { NEW_USER_SETTING } from "../../shared/new-user-setting";
 import { create } from "zustand";
 import { produce } from "immer";
-import { merge } from "lodash";
+import { isEqual, merge } from "lodash";
 import {
   type ImageBorderRadiusPreset,
   type ImageShadowPreset,
@@ -316,14 +316,14 @@ const SETTING_CACHE_KEY = "user-setting-cache";
 
 // 提供方的凭据结构由插件定义，启动缓存只需保留当前选择。
 function stripCachedAccounts(setting: Partial<ISetting>) {
-  const sync = setting.sync?.plugin;
-  const speech = setting.speechInput?.plugin;
   let changed = false;
-  for (const plugin of [sync, speech]) {
-    if (plugin && Object.keys(plugin.configurations ?? {}).length) {
-      plugin.configurations = {};
-      changed = true;
-    }
+  for (const provider of [setting.sync, setting.speechInput]) {
+    if (!provider?.plugin) continue;
+    const { id } = provider.plugin;
+    const selection = { id: typeof id === "string" ? id : "", configurations: {} };
+    if (isEqual(provider.plugin, selection)) continue;
+    provider.plugin = selection;
+    changed = true;
   }
   return changed;
 }

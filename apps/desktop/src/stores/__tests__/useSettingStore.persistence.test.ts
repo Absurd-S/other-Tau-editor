@@ -1,10 +1,30 @@
 import { describe, expect, it, vi } from "vitest";
+import { isSyncConfigured } from "@/utils/sync/isSyncConfigured";
 import useSettingStore, {
   buildPersistedSettingSnapshot,
   mergeSettingWithDefaults,
 } from "../useSettingStore";
 
 describe("useSettingStore persistence snapshot", () => {
+  // 降级后旧版曾把磁盘密文写进启动缓存，再升级时自动同步在首屏渲染中抛错。
+  it("重启时保留同步插件选择，清除误入缓存的密文并等待主进程恢复账号", async () => {
+    const key = "user-setting-cache";
+    const before = window.localStorage.getItem(key);
+    const plugin = { id: "example.storage", encryptedConfigurations: "v1:example" };
+    try {
+      window.localStorage.setItem(key, JSON.stringify({ sync: { active: "plugin", plugin } }));
+      vi.resetModules();
+      const { default: reopened } = await import("../useSettingStore");
+      const { sync } = reopened.getState().setting;
+      expect(isSyncConfigured(sync.active, sync)).toBe(false);
+      expect(sync.plugin).toEqual({ id: plugin.id, configurations: {} });
+      expect(JSON.parse(window.localStorage.getItem(key) ?? "{}").sync.plugin).toEqual(sync.plugin);
+    } finally {
+      if (before === null) window.localStorage.removeItem(key);
+      else window.localStorage.setItem(key, before);
+    }
+  });
+
   it("重启时清掉旧同步账号缓存，之后只缓存选择且不破坏运行时配置", async () => {
     const cached = structuredClone(useSettingStore.getState().setting);
     const key = "user-setting-cache";

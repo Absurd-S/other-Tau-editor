@@ -8,6 +8,7 @@ export const isSyncConfigured = (active: ESync, sync: SyncConfig) => {
     case ESync.Plugin:
       return (
         !!sync.plugin?.id &&
+        sync.plugin.configurations != null &&
         Object.hasOwn(sync.plugin.configurations, sync.plugin.id) &&
         sync.plugin.configurations[sync.plugin.id] != null
       );
