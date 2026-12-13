@@ -5,8 +5,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EProjectItemType, type Project, type ProjectItem } from "@/types";
 import { defaultProjectItemEventBus } from "@/utils/event-bus";
 import { getProjectTree } from "@/commands";
+import { getProjectById } from "@/commands/project";
+import { useProjectDetail } from "@/features/projects/queries";
+import { rememberDatabaseConnection } from "@/services/command-context";
+import useSettingStore from "@/stores/useSettingStore";
 
 vi.mock("@/commands", () => ({ getProjectTree: vi.fn() }));
+vi.mock("@/commands/project", async importOriginal => ({
+  ...(await importOriginal<typeof import("@/commands/project")>()),
+  getProjectById: vi.fn(),
+}));
 
 import { useProjectTreeData } from "../useProjectTreeData";
 
@@ -43,21 +51,30 @@ type TreeDataHook = ReturnType<typeof useProjectTreeData>;
 
 const setup = () => {
   let latest: TreeDataHook | undefined;
+  let detail: ReturnType<typeof useProjectDetail>;
   let queryClient: QueryClient | undefined;
   const Harness = ({ project }: { project: Project | null }) => {
     latest = useProjectTreeData(project);
     return null;
   };
+  const DetailHarness = ({ id }: { id: number }) => {
+    detail = useProjectDetail(id);
+    return <Harness project={detail.project} />;
+  };
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
-  const render = (project: Project | null) => {
+  const render = (project: Project | number | null) => {
     act(() => {
       if (!queryClient)
         queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       root.render(
         <QueryClientProvider client={queryClient}>
-          <Harness project={project} />
+          {typeof project === "number" ? (
+            <DetailHarness id={project} />
+          ) : (
+            <Harness project={project} />
+          )}
         </QueryClientProvider>
       );
     });
@@ -67,15 +84,20 @@ const setup = () => {
     container.remove();
     queryClient?.clear();
   };
-  return { render, read: () => latest as TreeDataHook, teardown };
+  return { render, read: () => latest as TreeDataHook, readDetail: () => detail, teardown };
 };
 
+const initialSetting = useSettingStore.getState().setting;
 beforeEach(() => {
+  const database = { ...initialSetting.database, active: "projects.db" };
+  useSettingStore.setState({ setting: { ...initialSetting, database } });
+  rememberDatabaseConnection({ databaseName: database.active, connectionId: "projects-1" });
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   vi.mocked(getProjectTree).mockImplementation(async () => [makeItem(1, [11]), makeItem(11)]);
 });
 
 afterEach(() => {
+  useSettingStore.setState({ setting: initialSetting });
   defaultProjectItemEventBus.clear();
   vi.clearAllMocks();
   vi.clearAllTimers();
@@ -83,6 +105,23 @@ afterEach(() => {
 });
 
 describe("useProjectTreeData（react-query 收编）", () => {
+  it("项目内新建根文档后，已打开的目录直接显示新条目", async () => {
+    // 详情按资料库和连接隔离后，新建曾写入无人订阅的旧缓存，重进项目才看到文档。
+    vi.mocked(getProjectById).mockResolvedValue(project);
+    const { render, read, readDetail, teardown } = setup();
+    try {
+      render(project.id);
+      const roots = () => read().treeData.nodes.map(node => node.item.id);
+      await waitForCondition(() => roots().includes(1));
+      vi.mocked(getProjectTree).mockResolvedValue([makeItem(1, [11]), makeItem(11), makeItem(12)]);
+      act(() => readDetail().applyProject({ ...project, children: [1, 12] }));
+      await waitForCondition(() => roots().includes(12));
+      expect(roots()).toEqual([1, 12]);
+    } finally {
+      teardown();
+    }
+  });
+
   it("首次目录读取未完成时，标签候选等待相同请求而不返回空列表", async () => {
     let finish: (items: ProjectItem[]) => void = () => undefined;
     vi.mocked(getProjectTree).mockImplementationOnce(

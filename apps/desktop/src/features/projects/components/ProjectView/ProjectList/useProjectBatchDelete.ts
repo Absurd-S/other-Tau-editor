@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { usePage } from "@/page/PageProvider";
 import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
 import { getProjectItemRemovalImpact, removeProjectItemsBatch } from "@/commands/project";
@@ -32,6 +31,7 @@ const deleteCommands = {
 export function useProjectBatchDelete({
   databaseName,
   project,
+  applyProject,
   activeItemId,
   analysis,
   selection,
@@ -39,6 +39,7 @@ export function useProjectBatchDelete({
 }: {
   databaseName: string;
   project: Project | null;
+  applyProject: (project: Project) => void;
   activeItemId?: number;
   analysis: ProjectTreeBatchAnalysis;
   selection: BatchSelectionController<string>;
@@ -46,7 +47,6 @@ export function useProjectBatchDelete({
 }) {
   const { commands } = useDatabaseCommands(deleteCommands, databaseName);
   const { navigator } = usePage();
-  const queryClient = useQueryClient();
   const { t } = useProjectsI18n();
   const { t: tList } = useListI18n();
   const [open, setOpen] = useState(false);
@@ -198,7 +198,7 @@ export function useProjectBatchDelete({
             failedCount: result.failed.length,
           });
           stage = "refresh-tree";
-          queryClient.setQueryData(["projects", "detail", project.id], result.project);
+          applyProject(result.project);
           await reloadTree();
           needsFallback = activeItemId != null && !result.remainingItemIds.includes(activeItemId);
           fallbackItemId = needsFallback

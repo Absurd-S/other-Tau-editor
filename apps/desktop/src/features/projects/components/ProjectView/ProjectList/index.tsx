@@ -1,6 +1,5 @@
 import { useProjectsI18n } from "@/features/projects/i18n";
 import { useContext, useEffect, useState, useMemo, useRef } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { Network, House, ListChecks, ListTree, Plus, Trash2 } from "lucide-react";
 import { ChevronDown } from "lucide-react";
 import { WHITEBOARD_DOCUMENT_VERSION } from "@tau/whiteboard";
@@ -99,8 +98,7 @@ const Project = () => {
   });
   const { containerWidth } = useProjectContext();
   const sidebarMaxWidth = containerWidth !== undefined ? Math.max(200, containerWidth - 300) : 900;
-  const queryClient = useQueryClient();
-  const { project } = useProjectDetail(Number(id));
+  const { project, applyProject, refresh } = useProjectDetail(Number(id));
   const { projects: allProjects } = useProjectsList();
   const { whiteboards } = useProjectRefWhiteboards();
   const createPdf = useCreatePdfRecord();
@@ -135,15 +133,6 @@ const Project = () => {
 
   const handleSwitchProject = useMemoizedFn((proj: IProject) => {
     navigator.push("project-detail", { id: proj.id });
-  });
-
-  // 写缓存而非失效：调用点均已拿到最新 project，同步落缓存并经 children 指纹联动树重拉
-  const applyProject = useMemoizedFn((next: IProject) => {
-    queryClient.setQueryData(["projects", "detail", Number(id)], next);
-  });
-
-  const refresh = useMemoizedFn(() => {
-    void queryClient.invalidateQueries({ queryKey: ["projects", "detail", Number(id)] });
   });
 
   const {
@@ -204,6 +193,7 @@ const Project = () => {
   const batchDeletion = useProjectBatchDelete({
     databaseName,
     project,
+    applyProject,
     activeItemId: itemId,
     analysis: batchAnalysis,
     selection: batchSelection,

@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { EProjectItemType, type ProjectItem } from "@/types";
 import { getProjectItemsByIds } from "@/commands";
+import { rememberDatabaseConnection } from "@/services/command-context";
 import { defaultContentEventBus, defaultProjectItemEventBus } from "@/utils/event-bus";
 import { useProjectTreeRowItems } from "../useProjectTreeRowItems";
 import { projectTreeItem } from "../projectTreeItem";
@@ -43,13 +44,14 @@ function Probe({ ids, database }: { ids: number[]; database: string }) {
   return null;
 }
 async function render(ids: number[], database = "a") {
-  await act(async () =>
+  await act(async () => {
+    rememberDatabaseConnection({ databaseName: database, connectionId: `connection-${database}` });
     root.render(
       <QueryClientProvider client={client}>
         <Probe ids={ids} database={database} />
       </QueryClientProvider>
-    )
-  );
+    );
+  });
 }
 async function advance() {
   await act(async () => vi.advanceTimersByTimeAsync(20));

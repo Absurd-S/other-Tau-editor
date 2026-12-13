@@ -1,6 +1,7 @@
 import useSettingStore from "@/stores/useSettingStore";
-import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
-import { useActiveDatabaseQuery } from "@/hooks/useDatabaseQuery";
+import { useDatabaseCommands, useDatabaseConnectionId } from "@/hooks/useDatabaseCommands";
+import { useActiveDatabaseQuery, useDatabaseQuery } from "@/hooks/useDatabaseQuery";
+import { databaseQueryKey } from "@/services/command-context";
 /**
  * 项目页数据源：学习驾驶舱 + 网格 / 列表排布。
  * - 列表：getProjectList 全量轻表（项目数量级小，无分页窗口），合并条目计数与打开记录；
@@ -8,7 +9,7 @@ import { useActiveDatabaseQuery } from "@/hooks/useDatabaseQuery";
  * - 摘要与相对时间是渲染派生，不落库。
  */
 
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Descendant } from "slate";
 import {
@@ -151,14 +152,36 @@ export function useProjectsSnapshot(): {
 export function useProjectDetail(id: number): {
   project: Project | null;
   loading: boolean;
+  applyProject(project: Project): void;
+  refresh(): void;
 } {
-  const query = useActiveDatabaseQuery(databaseReads, {
-    queryKey: ["projects", "detail", id],
-    queryFn: commands => commands.getProjectById(id),
-    enabled: Number.isFinite(id),
-    staleTime: 60_000,
-  });
-  return { project: query.data ?? null, loading: query.isPending };
+  const queryClient = useQueryClient();
+  const databaseName = useSettingStore(state => state.setting.database.active);
+  const connectionId = useDatabaseConnectionId(databaseName);
+  const queryKey = useMemo(
+    () => databaseQueryKey(["projects", "detail", id, databaseName], connectionId),
+    [id, databaseName, connectionId]
+  );
+  const query = useDatabaseQuery(
+    databaseReads,
+    { databaseName, connectionId },
+    {
+      queryKey,
+      queryFn: commands => commands.getProjectById(id),
+      enabled: Number.isFinite(id),
+      staleTime: 60_000,
+    }
+  );
+  const applyProject = useCallback(
+    (next: Project) => {
+      queryClient.setQueryData(queryKey, next);
+    },
+    [queryClient, queryKey]
+  );
+  const refresh = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey });
+  }, [queryClient, queryKey]);
+  return { project: query.data ?? null, loading: query.isPending, applyProject, refresh };
 }
 
 /* 详情侧关联数据源：文档树「关联白板」弹窗的全量轻表。
