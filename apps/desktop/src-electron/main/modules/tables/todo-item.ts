@@ -30,7 +30,11 @@ import TodoRecurrenceTable from "./todo-recurrence";
 import TodoRecurrenceCompletionTable from "./todo-recurrence-completion";
 import { captureOccurrenceUndo, undoFingerprint, restoreOccurrenceUndo } from "./todo-batch-undo";
 import holidayService from "../holiday-service";
-import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
+import {
+  asynchronousDatabaseCommand,
+  singleQueryCommand,
+  snapshotQueryCommand,
+} from "../database-command";
 import { localDate } from "../task-assistant/common";
 import TodoNoteLinkTable from "./todo-note-link";
 import ItemReminderTable from "./item-reminder";
@@ -55,7 +59,9 @@ export default class TodoItemTable {
       "todo:create-with-schedule": this.createWithSchedule.bind(this),
       "todo:create-with-recurrence": this.createWithRecurrence.bind(this),
       "todo:undo-create-with-schedule": this.undoCreateWithSchedule.bind(this),
-      "todo:get-event-conversion-block": this.getEventConversionBlock.bind(this),
+      "todo:get-event-conversion-block": snapshotQueryCommand(
+        this.getEventConversionBlock.bind(this)
+      ),
       "todo:convert-event": this.convertEventToTodo.bind(this),
       "todo:undo-convert-event": this.undoConvertEventToTodo.bind(this),
       "todo:unlink-schedule": this.unlinkSchedule.bind(this),

@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { IPublishHistory, PublishContentType } from "@/types/publish";
@@ -30,8 +31,8 @@ const historyPath = (value: string): { filePath: string; target?: string } => {
 export default class PublishHistoryTable {
   static getListenEvents() {
     return {
-      "get-publish-history": this.getAll.bind(this),
-      "get-publish-history-by-path": this.getByPath.bind(this),
+      "get-publish-history": singleQueryCommand(this.getAll.bind(this)),
+      "get-publish-history-by-path": singleQueryCommand(this.getByPath.bind(this)),
       "upsert-publish-history": this.upsert.bind(this),
       "delete-publish-history": this.delete.bind(this),
       "delete-publish-history-by-paths": this.deleteByPaths.bind(this),

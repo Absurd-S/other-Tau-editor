@@ -1,4 +1,4 @@
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 import { prepareReplicaFileInput } from "../content-runtime/file-source-input";
 import Database from "better-sqlite3";
 import { CreateWebLinkPayload, UpdateWebLinkPayload, WebLink, WebLinkSourceType } from "@/types";
@@ -44,8 +44,8 @@ export default class WebLinkTable {
           })();
         }
       ),
-      "web-link:get": this.getById.bind(this),
-      "web-link:list-by-ids": this.listByIds.bind(this),
+      "web-link:get": singleQueryCommand(this.getById.bind(this)),
+      "web-link:list-by-ids": singleQueryCommand(this.listByIds.bind(this)),
       "web-link:delete": this.remove.bind(this),
     };
   }

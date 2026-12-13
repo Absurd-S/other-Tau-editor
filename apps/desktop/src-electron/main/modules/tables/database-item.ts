@@ -8,7 +8,7 @@ import DataTableQueryTable from "./data-table-query";
 import { getNextModuleEntityId } from "./module-entity-id";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
 import { basename } from "node:path";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 
 /**
  * 「数据库」模块的列表实体表。
@@ -69,8 +69,8 @@ export default class DatabaseItemTable {
         async (db: Database.Database, id: number, ctx?: CommandContext) =>
           this.removeAndNotify(db, id, ctx)
       ),
-      "database-item:get": this.getById.bind(this),
-      "database-item:list": this.list.bind(this),
+      "database-item:get": singleQueryCommand(this.getById.bind(this)),
+      "database-item:list": singleQueryCommand(this.list.bind(this)),
       "database-item:record-open": this.recordOpen.bind(this),
     };
   }

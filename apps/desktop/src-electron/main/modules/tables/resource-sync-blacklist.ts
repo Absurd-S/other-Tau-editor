@@ -1,4 +1,4 @@
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 import { prepareReplicaExclusion } from "../content-runtime/file-source-input";
 import { assertFileName } from "@tau/db-schema/sync-protocol";
 import Database from "better-sqlite3";
@@ -27,7 +27,7 @@ const parse = (row: ResourceSyncBlacklistRow): ResourceSyncBlacklistItem => ({
 export default class ResourceSyncBlacklistTable {
   static getListenEvents() {
     return {
-      "resource-sync-blacklist:list": this.list.bind(this),
+      "resource-sync-blacklist:list": singleQueryCommand(this.list.bind(this)),
       "resource-sync-blacklist:add": asynchronousDatabaseCommand(
         async (db: Database.Database, names: string[] = []) => {
           const keys = new Map<string, string | null>();

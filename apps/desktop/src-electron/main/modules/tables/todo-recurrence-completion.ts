@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import { adoptRecurrenceHistory } from "../task-assistant/recurrence";
 import Database from "better-sqlite3";
 import TodoRecurrenceTable from "./todo-recurrence";
@@ -117,10 +118,11 @@ export default class TodoRecurrenceCompletionTable {
   }
   static getListenEvents() {
     return {
-      "todo:get-recurrence-completions": this.getCompletions.bind(this),
-      "todo:get-recurrence-completions-by-recurrence-ids":
-        this.getCompletionsByRecurrenceIds.bind(this),
-      "todo:get-recurrence-completion": this.getCompletion.bind(this),
+      "todo:get-recurrence-completions": singleQueryCommand(this.getCompletions.bind(this)),
+      "todo:get-recurrence-completions-by-recurrence-ids": singleQueryCommand(
+        this.getCompletionsByRecurrenceIds.bind(this)
+      ),
+      "todo:get-recurrence-completion": singleQueryCommand(this.getCompletion.bind(this)),
       "todo:complete-recurrence": this.completeRecurrence.bind(this),
       "todo:uncomplete-recurrence": this.uncompleteRecurrence.bind(this),
       "todo:skip-recurrence": this.skipRecurrence.bind(this),

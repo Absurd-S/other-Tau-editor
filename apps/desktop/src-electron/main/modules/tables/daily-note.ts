@@ -6,7 +6,7 @@ import ContentTable from "./content";
 import { replaceColdContent } from "./content-replacement";
 import { getContentLength } from "@/utils/helper.ts";
 import type { SqliteRow } from "../../types/table";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 import { prepareReplicaContentInput } from "../content-runtime/resource-input";
 
 export default class DailyNoteTable {
@@ -21,9 +21,9 @@ export default class DailyNoteTable {
           this.updateDailyNote(db, await prepareReplicaContentInput(db, input), ctx)
       ),
       "delete-daily-note": this.deleteDailyNote.bind(this),
-      "get-daily-note-by-id": this.getDailyNoteById.bind(this),
-      "get-daily-note-by-date": this.getDailyNoteByDate.bind(this),
-      "get-all-daily-notes": this.getAllDailyNotes.bind(this),
+      "get-daily-note-by-id": singleQueryCommand(this.getDailyNoteById.bind(this)),
+      "get-daily-note-by-date": singleQueryCommand(this.getDailyNoteByDate.bind(this)),
+      "get-all-daily-notes": singleQueryCommand(this.getAllDailyNotes.bind(this)),
     };
   }
 

@@ -1,4 +1,4 @@
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 import { prepareReplicaFileInput } from "../content-runtime/file-source-input";
 import Database from "better-sqlite3";
 import Operation from "./operation";
@@ -59,11 +59,11 @@ export default class TranscriptionTable {
           return db.transaction(() => this.createTranscription(db, { ...data, sourcePath }))();
         }
       ),
-      "transcription:get-by-id": this.getTranscriptionById.bind(this),
-      "transcription:get-by-source": this.getTranscriptionBySource.bind(this),
+      "transcription:get-by-id": singleQueryCommand(this.getTranscriptionById.bind(this)),
+      "transcription:get-by-source": singleQueryCommand(this.getTranscriptionBySource.bind(this)),
       "transcription:update": this.updateTranscription.bind(this),
       "transcription:delete": this.deleteTranscription.bind(this),
-      "transcription:get-all": this.getAllTranscriptions.bind(this),
+      "transcription:get-all": singleQueryCommand(this.getAllTranscriptions.bind(this)),
       "transcription:increment-ref-count": this.incrementRefCount.bind(this),
     };
   }

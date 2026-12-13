@@ -33,6 +33,8 @@ export interface ReplicaPublicationPolicy {
   diagnosticScope?(
     scope: string
   ): Pick<ReplicaDiagnosticDetail, "table" | "rowHash" | "documentHash" | "reason" | "step">;
+  /** 仅对当前读取事务有效。未提供整体证明时逐个范围核验。 */
+  allReceivable?(): boolean;
   receivable?(scope: string): boolean;
 }
 

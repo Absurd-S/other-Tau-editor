@@ -1,6 +1,10 @@
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
 import Database from "better-sqlite3";
-import { asynchronousDatabaseCommand } from "../database-command";
+import {
+  asynchronousDatabaseCommand,
+  singleQueryCommand,
+  snapshotQueryCommand,
+} from "../database-command";
 import { getMarkdownText, mapContentSnapshots } from "../../services/content-conversion";
 import { reportStoredJsonFailure } from "../../utils/stored-json";
 import { ICreateCard, IUpdateCard, ICard } from "@/types";
@@ -33,8 +37,8 @@ const CARD_PREVIEW_TEXT_TARGET = 200;
 export default class CardTable {
   static getListenEvents() {
     return {
-      "cards:get-scoped": this.getScopedCards.bind(this),
-      "cards:get-scoped-card": this.getScopedCard.bind(this),
+      "cards:get-scoped": singleQueryCommand(this.getScopedCards.bind(this)),
+      "cards:get-scoped-card": singleQueryCommand(this.getScopedCard.bind(this)),
       "cards:create-scoped": asynchronousDatabaseCommand(
         async (db: Database.Database, input: CardDatabaseScope & { card: ICreateCard }) => {
           this.assertDatabase(db, input);
@@ -46,7 +50,7 @@ export default class CardTable {
       ),
       "cards:patch-scoped": this.patchScopedCard.bind(this),
       "cards:remove-scoped": this.removeScopedCard.bind(this),
-      "cards:tag-counts-scoped": this.getScopedTagCounts.bind(this),
+      "cards:tag-counts-scoped": singleQueryCommand(this.getScopedTagCounts.bind(this)),
       "cards:rename-tag-scoped": this.renameScopedTag.bind(this),
       "cards:remove-tag-scoped": this.removeScopedTag.bind(this),
       "create-card": asynchronousDatabaseCommand(
@@ -58,17 +62,17 @@ export default class CardTable {
       "create-card-from-project-item": this.createCardFromProjectItem.bind(this),
       "update-card": this.updateCard.bind(this),
       "delete-card": (db: Database.Database, cardId: number) => this.deleteCard(db, cardId),
-      "get-tags-by-card-id": this.getTagsByCardId.bind(this),
-      "get-cards-group-by-tag": this.getCardsGroupByTag.bind(this),
-      "get-all-global-tags": this.getAllGlobalTags.bind(this),
-      "get-all-cards": this.getAllCards.bind(this),
-      "get-card-by-id": this.getCardById.bind(this),
-      "is-content-is-card": this.isContentIsCard.bind(this),
-      "get-card-by-content-id": this.getCardByContentId.bind(this),
+      "get-tags-by-card-id": singleQueryCommand(this.getTagsByCardId.bind(this)),
+      "get-cards-group-by-tag": singleQueryCommand(this.getCardsGroupByTag.bind(this)),
+      "get-all-global-tags": singleQueryCommand(this.getAllGlobalTags.bind(this)),
+      "get-all-cards": singleQueryCommand(this.getAllCards.bind(this)),
+      "get-card-by-id": singleQueryCommand(this.getCardById.bind(this)),
+      "is-content-is-card": singleQueryCommand(this.isContentIsCard.bind(this)),
+      "get-card-by-content-id": snapshotQueryCommand(this.getCardByContentId.bind(this)),
       "build-card-from-content": (db: Database.Database, contentId: number) =>
         this.buildCardFromContent(db, contentId),
-      "get-cards-by-dates": this.getCardsByDates.bind(this),
-      "get-cards-by-date-range": this.getCardsByDateRange.bind(this),
+      "get-cards-by-dates": singleQueryCommand(this.getCardsByDates.bind(this)),
+      "get-cards-by-date-range": singleQueryCommand(this.getCardsByDateRange.bind(this)),
       "get-cards-content-by-ids": asynchronousDatabaseCommand(this.getCardsContentByIds.bind(this)),
     };
   }

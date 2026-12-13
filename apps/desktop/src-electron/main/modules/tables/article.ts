@@ -1,6 +1,10 @@
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
 import Database from "better-sqlite3";
-import { asynchronousDatabaseCommand } from "../database-command";
+import {
+  asynchronousDatabaseCommand,
+  singleQueryCommand,
+  snapshotQueryCommand,
+} from "../database-command";
 import { reportStoredJsonFailure } from "../../utils/stored-json";
 import { assertContentIsLocal, findCollaborationBinding } from "../collaboration-guard";
 import {
@@ -78,12 +82,12 @@ export default class ArticleTable {
       ),
       "delete-article": (db: Database.Database, articleId: number) =>
         this.deleteArticleById(db, articleId),
-      "get-all-articles": this.getAllArticles.bind(this),
-      "get-article-page": this.getArticlePage.bind(this),
-      "get-article-tag-counts": this.getArticleTagCounts.bind(this),
+      "get-all-articles": singleQueryCommand(this.getAllArticles.bind(this)),
+      "get-article-page": snapshotQueryCommand(this.getArticlePage.bind(this)),
+      "get-article-tag-counts": singleQueryCommand(this.getArticleTagCounts.bind(this)),
       "articles:rename-tag-scoped": this.renameScopedTag.bind(this),
       "articles:remove-tag-scoped": this.removeScopedTag.bind(this),
-      "get-article-by-id": this.getArticleById.bind(this),
+      "get-article-by-id": singleQueryCommand(this.getArticleById.bind(this)),
       "update-article-is-top": this.updateArticleIsTop.bind(this),
       "update-article-banner-bg": asynchronousDatabaseCommand(
         async (
@@ -100,13 +104,13 @@ export default class ArticleTable {
           )
       ),
       "update-article-banner-position": this.updateArticleBannerPosition.bind(this),
-      "get-articles-by-dates": this.getArticlesByDates.bind(this),
-      "get-articles-by-date-range": this.getArticlesByDateRange.bind(this),
+      "get-articles-by-dates": singleQueryCommand(this.getArticlesByDates.bind(this)),
+      "get-articles-by-date-range": singleQueryCommand(this.getArticlesByDateRange.bind(this)),
       "get-articles-content-by-ids": asynchronousDatabaseCommand(
         this.getArticlesContentByIds.bind(this)
       ),
-      "is-content-is-article": this.isContentIsArticle.bind(this),
-      "get-article-by-content-id": this.getArticleByContentId.bind(this),
+      "is-content-is-article": singleQueryCommand(this.isContentIsArticle.bind(this)),
+      "get-article-by-content-id": snapshotQueryCommand(this.getArticleByContentId.bind(this)),
       "build-article-from-content": (db: Database.Database, contentId: number, title?: unknown) =>
         this.buildArticleFromContent(db, contentId, typeof title === "string" ? title : ""),
     };

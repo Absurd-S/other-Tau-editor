@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import { CreateWebNotePayload, UpdateWebNotePayload, WebNote } from "@/types";
 import ContentTable from "./content";
@@ -18,8 +19,8 @@ export default class WebNoteTable {
     return {
       "web-note:create": this.create.bind(this),
       "web-note:update": this.update.bind(this),
-      "web-note:get": this.getById.bind(this),
-      "web-note:list-by-project-item": this.listByProjectItemId.bind(this),
+      "web-note:get": singleQueryCommand(this.getById.bind(this)),
+      "web-note:list-by-project-item": singleQueryCommand(this.listByProjectItemId.bind(this)),
       "web-note:delete": this.remove.bind(this),
     };
   }

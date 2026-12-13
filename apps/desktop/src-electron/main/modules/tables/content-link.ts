@@ -4,6 +4,7 @@
  * 单事务里，无向边单行写入即天然原子双边。
  */
 
+import { snapshotQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import { basename } from "node:path";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
@@ -52,7 +53,7 @@ export default class ContentLinkTable {
       "content-links:remove": this.removeLink.bind(this),
       "content-links:add-by-content-id": this.addLinkByContentId.bind(this),
       "content-links:remove-by-content-id": this.removeLinkByContentId.bind(this),
-      "content-links:list-by-content-ids": this.listByContentIds.bind(this),
+      "content-links:list-by-content-ids": snapshotQueryCommand(this.listByContentIds.bind(this)),
     } as const;
   }
 

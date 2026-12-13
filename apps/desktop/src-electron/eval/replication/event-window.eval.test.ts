@@ -1,11 +1,12 @@
 import { afterEach, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { canonicalJson, decodeReplicaEvent, encodeReplicaEvent } from "@tau/db-schema/replication";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
 import { peer, binding, namespace, schema, policies } from "./fixture";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { desktopIncrementalPlanner } from "../../main/modules/database-replication/incremental-plan";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import type { EventWindowLimits } from "@tau/database-replication/event-window";
@@ -54,6 +55,82 @@ async function seed() {
   stores.push(store);
   return store.checkpoint();
 }
+
+it("只读规划线程复用镜像，过时结果不能覆盖本机事务，迟到输入与完整回放收敛", async () => {
+  const root = join(__dirname, "../../../output");
+  mkdirSync(root, { recursive: true });
+  const directory = mkdtempSync(join(root, "incremental-reader-"));
+  directories.push(directory);
+  const entry = join(directory, "reader.cjs");
+  const { build } = await import("esbuild");
+  await build({
+    entryPoints: [join(__dirname, "../../main/workers/replica-incremental.worker.ts")],
+    outfile: entry,
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    external: ["better-sqlite3", "electron"],
+    loader: { ".sql": "text" },
+    logOverride: { "empty-import-meta": "silent" },
+  });
+  const checkpoint = await seed();
+  const controller = new AbortController();
+  const source = await make(checkpoint, "source");
+  const late = await make(checkpoint, "late");
+  const oracle = await make(checkpoint, "oracle", false);
+  const planner = desktopIncrementalPlanner(policies, controller.signal, entry);
+  const target = await peer(checkpoint, join(directory, "target.db"), "receiver", {
+    initialize(db) {
+      db.pragma("journal_mode=WAL");
+    },
+    storeOptions: {
+      incrementalPlanner: planner,
+      backgroundPlan: async () => {
+        throw new Error("不应复制全库");
+      },
+      onReconcileNeeded: () => undefined,
+    },
+  });
+  stores.push(target);
+  try {
+    target.reconcile();
+    await target.warmIncrementalPlanner();
+    for (const title of ["one", "two"]) {
+      source.write(db => db.prepare("UPDATE notes SET title=?").run(title));
+      for (const frame of source.frames()) await target.receive(frame);
+      await target.reconcileRemote();
+      expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe(title);
+    }
+    late.write(db => db.exec("UPDATE notes SET body='late'"));
+    for (const frame of late.frames()) await target.receive(frame);
+    await target.reconcileRemote();
+    expect(target.replayDiagnostics.mode).toBe("window");
+    await apply(oracle, [...late.frames(), ...source.frames()]);
+    equal(target, oracle);
+
+    source.write(db => db.exec("UPDATE notes SET title='pending'"));
+    for (const frame of source.frames()) await target.receive(frame);
+    const pending = target.reconcileRemote();
+    target.write(db => db.exec("INSERT INTO folders(title) VALUES('local')"));
+    await expect(pending).rejects.toThrow("REPLICA_PLAN_STALE");
+    expect(target.driver.db.prepare("SELECT title FROM folders").pluck().get()).toBe("local");
+    expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("two");
+    target.reconcile();
+    await apply(oracle, target.frames());
+    equal(target, oracle);
+    source.write(db => db.exec("UPDATE notes SET title='cancelled'"));
+    for (const frame of source.frames()) await target.receive(frame);
+    const cancelled = target.reconcileRemote();
+    controller.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+    expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("pending");
+    target.reconcile();
+    expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("cancelled");
+  } finally {
+    controller.abort();
+    await planner.drain();
+  }
+});
 
 it("近期迟到的发布组以完整单元撤回，交错的独立事务与全量重算一致", async () => {
   const checkpoint = await seed(),

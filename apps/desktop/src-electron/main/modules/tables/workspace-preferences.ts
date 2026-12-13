@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import type { WorkspacePreferences } from "@/types/workspace-preferences";
 import { reportStoredJsonFailure } from "../../utils/stored-json";
@@ -10,7 +11,7 @@ const MAX_DISABLED = 200;
 export default class WorkspacePreferencesTable {
   static getListenEvents() {
     return {
-      "workspace-preferences:get": this.get.bind(this),
+      "workspace-preferences:get": singleQueryCommand(this.get.bind(this)),
       "workspace-preferences:save": this.save.bind(this),
     };
   }

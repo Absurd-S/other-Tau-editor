@@ -254,6 +254,13 @@ export function createContentPublicationPolicy(
             : undefined,
         };
       },
+      allReceivable() {
+        return !database
+          .prepare(
+            "SELECT 1 FROM content_document_intents UNION ALL SELECT 1 FROM collaboration_bindings LIMIT 1"
+          )
+          .get();
+      },
       receivable(scope) {
         const id = localContentId(scope);
         if (id === undefined) return true;

@@ -266,6 +266,7 @@ export interface ReplicaStoreOptions {
   ) => Promise<readonly ReplicationProfile[]>;
   readonly initialization?: "create" | "resume";
   readonly onReconcileNeeded?: () => void;
+  readonly incrementalPlanner?: ReplicaIncrementalPlanner;
   readonly backgroundPlan?: (
     source: ReplicaStore,
     verified: boolean,
@@ -313,6 +314,27 @@ export interface ReplicaBackgroundPlan {
   readonly admissions: ReturnType<CodecRowAdmissions["snapshot"]>;
   readonly events: number;
 }
+type WindowSnapshot = ReturnType<ReplicaEventWindow["snapshot"]>;
+export interface ReplicaPlanningInput {
+  readonly revision: bigint;
+  readonly replayRequired: boolean;
+  readonly window?: WindowSnapshot;
+  readonly warm?: boolean;
+}
+export interface ReplicaIncrementalPlan {
+  readonly prepared: ReplicaBackgroundPlan["prepared"];
+  readonly window?: WindowSnapshot;
+  readonly events: number;
+}
+export interface ReplicaIncrementalPlanner {
+  plan(
+    source: ReplicaStore,
+    mirror: ReplicaDriver,
+    input: ReplicaPlanningInput
+  ): Promise<ReplicaIncrementalPlan | undefined>;
+  advance(mirror: ReplicaDriver, bytes: Uint8Array, projections: readonly CapturedRow[]): void;
+  reset(): void;
+}
 class BackgroundReplayRequired extends Error {}
 const digest = async (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const sameBytes = (left: Uint8Array, right: Uint8Array) =>
@@ -328,6 +350,7 @@ const defaultLimits: ReplicaDecodeLimits = {
 };
 export class ReplicaStore {
   readonly #onReconcileNeeded: ReplicaStoreOptions["onReconcileNeeded"];
+  readonly #incrementalPlanner?: ReplicaIncrementalPlanner;
   readonly #backgroundPlan: ReplicaStoreOptions["backgroundPlan"];
   readonly #maintenanceAdmission: ReplicaStoreOptions["admitMaintenancePublication"];
   readonly #prepareApply: ReplicaStoreOptions["prepareApply"];
@@ -429,6 +452,7 @@ export class ReplicaStore {
   ) {
     this.#configuration = structuredClone(configuration);
     this.#backgroundPlan = options.backgroundPlan;
+    this.#incrementalPlanner = options.incrementalPlanner;
     this.#onReconcileNeeded = options.onReconcileNeeded;
     this.#maintenanceAdmission = options.admitMaintenancePublication;
     this.#prepareApply = options.prepareApply;
@@ -603,8 +627,14 @@ export class ReplicaStore {
         !driver.db.prepare("SELECT 1 FROM replica_state WHERE id='main'").get())
     )
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原复制基线缺失，禁止隐式新建");
-    initializeReplicaMetadata(driver.db);
-    if (options.metadataStorage === 2) packReplicaMetadata(driver.db);
+    const reader =
+      driver.db.readonly &&
+      options.diagnosticRole === "candidate" &&
+      options.initialization === "resume";
+    if (!reader) {
+      initializeReplicaMetadata(driver.db);
+      if (options.metadataStorage === 2) packReplicaMetadata(driver.db);
+    }
     if (
       driver.db
         .prepare("SELECT active FROM replica_install_context WHERE id='main'")
@@ -701,6 +731,7 @@ export class ReplicaStore {
       )
         throw new Error("复制身份或结构不匹配，必须先完成显式迁移或分支初始化");
       if (existing.profile_hash !== profile.hash) {
+        if (reader) throw new Error("REPLICA_PROFILE_CHANGED");
         if (!sameBytes(existing.materialized, ROW_STORAGE_FORMAT))
           throw new Error(
             "REPLICA_PROFILE_MIGRATION_REQUIRED: 先沿原profile完成旧行存储接管，原材料保留"
@@ -1492,17 +1523,18 @@ export class ReplicaStore {
     const local = new LocalRows(driver.db, this.profile, this.codecs, undefined, {
       ...this.#localScope,
     });
+    const touched = new Set([...rows, ...physical.bindings].map(item => item.ref.table));
     for (const table of this.profile.tables) {
+      if (!touched.has(table.name)) continue;
       const normalizedValues = (input: readonly ReturnType<typeof sqlValue>[]) =>
         normalizedMaterializedValues(table, this.codecs, input);
+      const select = driver.db.prepare(
+        `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+      );
       const actual = physical.bindings
         .filter(binding => binding.ref.table === table.name)
         .flatMap(binding => {
-          const row = driver.db
-            .prepare(
-              `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-            )
-            .get(...binding.local.map(bindValue));
+          const row = select.get(...binding.local.map(bindValue));
           return row ? [row] : [];
         }) as Record<string, null | bigint | number | string | Buffer>[];
       const current = actual
@@ -2366,7 +2398,7 @@ export class ReplicaStore {
     }
   }
   prepare(beforeFull?: () => void): PreparedReplicaPlan {
-    this.ensureReferenceIndex();
+    if (!this.driver.db.readonly) this.ensureReferenceIndex();
     const prepare = () => {
       try {
         return this.prepareOnce(true, undefined, false, beforeFull);
@@ -2492,6 +2524,7 @@ export class ReplicaStore {
       this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
     )
       throw new Error("REPLICA_PLAN_INVALID: 规划需要无临时遮蔽的空闲连接");
+    this.#incrementalPlanner?.reset();
     this.ensureReferenceIndex();
     const stamp = this.driver.stamp();
     const scope = this.#verificationScope?.();
@@ -2550,12 +2583,129 @@ export class ReplicaStore {
     if (this.#failedReplay?.stamp === this.driver.stamp()) throw this.#failedReplay.error;
   }
 
+  /** 只读连接固定同一批输入，所有试写只落在独立事实镜像的保存点。 */
+  planReadOnly(
+    input: ReplicaPlanningInput,
+    changes: readonly { bytes: Uint8Array; projections: readonly CapturedRow[] }[]
+  ): ReplicaIncrementalPlan | undefined {
+    const db = this.driver.db;
+    if (!db.readonly || this.#diagnosticRole !== "candidate")
+      throw new Error("REPLICA_PLAN_INVALID");
+    return db.transaction(() => {
+      const state = this.state();
+      if (
+        state.revision !== input.revision ||
+        state.profile_hash !== this.profile.hash ||
+        state.actor_id !== this.configuration.actor ||
+        state.source_id !== this.configuration.source ||
+        state.epoch !== this.configuration.epoch
+      )
+        throw new Error("REPLICA_PLAN_STALE");
+      const stamp = this.driver.stamp();
+      if (!this.#factMirror) this.restoreVerifiedMirror(stamp);
+      else {
+        // 仅预留编号的事务也可能推进序列而没有行变化。
+        if (!changes.length) {
+          const mirror = this.#factMirror;
+          mirror.db.transaction(() => syncFactSequences(this.driver, mirror, this.profile))();
+        }
+        for (const change of changes) {
+          this.updateFactMirror(change.bytes, change.projections);
+          if (!this.#factMirror) throw new Error("REPLICA_PLAN_STALE");
+        }
+        if (changes.length && this.#admissions.reusable) {
+          const facts = changes.flatMap(change =>
+            change.bytes.length ? [...this.driver.inspect(change.bytes)] : []
+          );
+          this.#admissions.prepare(codecAdmissionChanges(this.profile, facts))();
+        }
+        this.#verifiedFactsStamp = stamp;
+      }
+      if (input.warm) return;
+      this.#publicationReplayRequired = input.replayRequired;
+      this.#eventWindow = input.window && ReplicaEventWindow.restore(input.window);
+      try {
+        const token = this.prepare(() => {
+          throw new BackgroundReplayRequired();
+        });
+        const plan = this.#prepared.get(token);
+        this.#prepared.delete(token);
+        if (!plan || !this.#factMirror) throw new Error("REPLICA_PLAN_INVALID");
+        const { stamp: observed, window, ...prepared } = plan;
+        if (observed !== stamp) throw new Error("REPLICA_PLAN_STALE");
+        return { prepared, window: window?.snapshot(), events: this.#replay.events };
+      } catch (error) {
+        if (!(error instanceof BackgroundReplayRequired)) throw error;
+      }
+    })();
+  }
+
+  async warmIncrementalPlanner(): Promise<void> {
+    const planner = this.#incrementalPlanner,
+      mirror = this.#factMirror;
+    if (!planner || !mirror || this.#verifiedFactsStamp !== this.driver.stamp()) return;
+    const started = Date.now();
+    await planner.plan(this, mirror, {
+      revision: this.state().revision,
+      replayRequired: false,
+      warm: true,
+    });
+    this.diagnostics.emit("plan", "summary", {
+      step: "worker-open",
+      role: "candidate",
+      durationMs: Date.now() - started,
+    });
+  }
+
+  private async planIncremental(planner: ReplicaIncrementalPlanner, mirror: ReplicaDriver) {
+    this.ensureReferenceIndex();
+    const stamp = this.driver.stamp();
+    if (
+      this.driver.db.inTransaction ||
+      this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
+    )
+      throw new Error("REPLICA_PLAN_INVALID");
+    const result = await planner.plan(this, mirror, {
+      revision: this.state().revision,
+      replayRequired: this.#publicationReplayRequired,
+      window: this.#eventWindow?.snapshot(),
+    });
+    if (
+      !this.driver.db.open ||
+      this.driver.stamp() !== stamp ||
+      this.#factMirror !== mirror ||
+      this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
+    ) {
+      planner.reset();
+      throw new Error("REPLICA_PLAN_STALE: 规划期间资料库发生变化，保留输入并重试");
+    }
+    if (!result) return false;
+    const token = Object.freeze({ prepared: true } as const);
+    this.#prepared.set(token, {
+      ...result.prepared,
+      stamp,
+      changeset: Buffer.from(result.prepared.changeset),
+      window: result.window && ReplicaEventWindow.restore(result.window),
+    });
+    this.#replay = {
+      ...this.#replay,
+      mode: result.prepared.windowed ? "window" : "append",
+      events: result.events,
+    };
+    if (this.commit(token) === "stale") throw new Error("REPLICA_PLAN_STALE");
+    return true;
+  }
+
   async reconcileRemote(options?: { retryFailed?: boolean }): Promise<void> {
     // 后台重试等待工作线程时，普通业务请求仍须保留原失败保护。
     if (!options?.retryFailed) this.checkFailedReplay();
     if (!this.#backgroundPlan || this.#preparingApply) return this.reconcile();
     if (this.#reconciledStamp === this.driver.stamp()) return;
     if (this.#verifiedFactsStamp === this.driver.stamp()) {
+      if (this.#incrementalPlanner && this.#factMirror) {
+        if (await this.planIncremental(this.#incrementalPlanner, this.#factMirror)) return;
+        return this.installBackgroundPlan(async () => undefined);
+      }
       try {
         const plan = this.prepare(() => {
           throw new BackgroundReplayRequired();
@@ -2592,7 +2742,12 @@ export class ReplicaStore {
     beforeFull?: () => void
   ): PreparedReplicaPlan {
     const started = Date.now();
-    if (this.driver.db.inTransaction && !forceFull && !this.applyingMaintenance)
+    if (
+      this.driver.db.inTransaction &&
+      !this.driver.db.readonly &&
+      !forceFull &&
+      !this.applyingMaintenance
+    )
       throw new Error("复制规划不能在业务事务内执行");
     const before = this.driver.stamp();
     let verifiedAt = started,
@@ -2610,6 +2765,12 @@ export class ReplicaStore {
       const stored = this.driver.db
         .prepare("SELECT payload FROM replica_events WHERE id=?")
         .pluck();
+      const checkScopes =
+        this.#publicationPolicy &&
+        (this.#publicationPolicy.allReceivable?.() !== true ||
+          this.driver.db
+            .prepare("SELECT 1 FROM replica_publication_links WHERE kind='scope' LIMIT 1")
+            .get());
       const inputs = readReplicaInputs(
         this.driver.db,
         this.profile,
@@ -2631,7 +2792,7 @@ export class ReplicaStore {
           (hasPublications && this.#publicationReplayRequired),
         this.#verifiedFactsStamp === before
           ? id => {
-              if (!this.#publicationPolicy) return true;
+              if (!checkScopes || !this.#publicationPolicy) return true;
               const payload = stored.get(id) as Buffer | undefined;
               if (!payload) return false;
               const event = this.replayEvent(payload);
@@ -2665,7 +2826,7 @@ export class ReplicaStore {
       const applied = this.driver.db.prepare(
         "SELECT 1 FROM replica_applications WHERE event_id=? AND status='applied'"
       );
-      if (this.#publicationPolicy)
+      if (checkScopes && this.#publicationPolicy)
         for (const event of inputs.decoded) {
           // 本机新意图只延后尚未接纳的输入，不能撤回其已经观察过的远端前提。
           if (event.actor === this.configuration.actor || applied.get(event.id)) continue;
@@ -2991,6 +3152,22 @@ export class ReplicaStore {
     }
   }
   commit(token: PreparedReplicaPlan): "applied" | "stale" | "unchanged" {
+    const started = Date.now();
+    let stageStart = started;
+    const elapsed = () => {
+      const end = Date.now(),
+        duration = end - stageStart;
+      stageStart = end;
+      return duration;
+    };
+    const timings: {
+      applyMs?: number;
+      verifyMs?: number;
+      persistMs?: number;
+      projectionMs?: number;
+      validateMs?: number;
+      mirrorMs?: number;
+    } = {};
     const prepared = this.#prepared.get(token);
     this.#prepared.delete(token);
     if (!prepared) throw new Error("复制计划无效或已经使用");
@@ -3053,6 +3230,7 @@ export class ReplicaStore {
       if (!prepared.rowsChanged && !prepared.outcomesChanged && !upgrading) {
         if (this.#projections.pending) {
           projected = this.#projections.apply(undefined);
+          timings.projectionMs = elapsed();
           appliedTables = [...projected];
           if (projected.length) {
             this.driver.db
@@ -3072,7 +3250,9 @@ export class ReplicaStore {
           prepared.changeset,
           this.profile.tables.map(table => table.name)
         );
+        timings.applyMs = elapsed();
         this.assertMaterialized(this.driver, prepared.plan.rows, prepared.bindings);
+        timings.verifyMs = elapsed();
         persistBindings(this.driver.db, prepared.bindings, this.profile);
         if (upgrading)
           for (const page of this.rowStorage.currentPages(64))
@@ -3106,13 +3286,16 @@ export class ReplicaStore {
           );
         this.#referenceIndex?.update(prepared.plan.rows, prepared.scope);
         const factChanges = this.driver.inspect(prepared.changeset);
+        timings.persistMs = elapsed();
         projected = this.#projections.apply(factChanges);
+        timings.projectionMs = elapsed();
         appliedTables = [
           ...new Set([...factChanges.map(row => row.table), ...projected, ...cascaded]),
         ];
         confirmAdmission = this.#admissions.prepare(
           codecAdmissionChanges(this.profile, factChanges)
         );
+        timings.validateMs = elapsed();
         this.driver.db
           .prepare("UPDATE replica_state SET revision=? WHERE id='main'")
           .run(increment(state.revision));
@@ -3137,9 +3320,11 @@ export class ReplicaStore {
     }
     if (result !== "stale") this.#failedReplay = undefined;
     if (changed) {
+      stageStart = Date.now();
       confirmAdmission?.();
       this.updateFactMirror(prepared.changeset, [], prepared.adoption);
       if (this.#projections.changeset) this.updateFactMirror(this.#projections.changeset);
+      timings.mirrorMs = elapsed();
     }
     if (result === "stale") this.#eventWindow?.clear();
     else {
@@ -3166,6 +3351,8 @@ export class ReplicaStore {
       this.diagnostics.emit("commit", result === "stale" ? "stale" : "installed", {
         role: this.#diagnosticRole,
         outcome: result,
+        durationMs: Date.now() - started,
+        ...timings,
         tables: appliedTables,
         applied: counts.applied,
         waiting: counts.waiting,
@@ -3328,6 +3515,7 @@ export class ReplicaStore {
       }
     }
     this.#listeners.clear();
+    this.#incrementalPlanner?.reset();
     this.#factMirror?.close();
     if (!options.keepDatabase) this.driver.close();
   }
@@ -3525,6 +3713,8 @@ export class ReplicaStore {
         syncFactProjections(mirror, this.profile, projections);
         syncFactSequences(this.driver, mirror, this.profile);
       })();
+      if (retained.length || adoption) this.#incrementalPlanner?.reset();
+      else this.#incrementalPlanner?.advance(mirror, bytes, projections);
     } catch (error) {
       mirror.close();
       this.#factMirror = undefined;

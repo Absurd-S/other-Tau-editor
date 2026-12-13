@@ -54,6 +54,8 @@ async function queued(
     storeOptions: {
       publicationPolicy: db => ({
         localInputs: declared ? ["preparation_ready"] : undefined,
+        // 即使宿主没有额外接收限制，未封存的本机修改仍要保护。
+        allReceivable: () => true,
         scopes: (event, current) => referencedPublicationScopes(event, current, "notes"),
         diagnosticScope: () => ({ table: "notes", reason: "document" }),
         ready: scope =>

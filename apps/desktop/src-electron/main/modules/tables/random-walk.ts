@@ -6,6 +6,7 @@
  * 读取时过滤失效实体即可。
  */
 
+import { snapshotQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import { reportStoredJsonFailure } from "../../utils/stored-json";
 import dayjs from "dayjs";
@@ -134,9 +135,9 @@ interface CandidateRow {
 export default class RandomWalkTable {
   static getListenEvents() {
     return {
-      "random-walk:pick": this.pick.bind(this),
-      "random-walk:get": this.get.bind(this),
-      "random-walk:same-tag": this.sameTag.bind(this),
+      "random-walk:pick": snapshotQueryCommand(this.pick.bind(this)),
+      "random-walk:get": snapshotQueryCommand(this.get.bind(this)),
+      "random-walk:same-tag": snapshotQueryCommand(this.sameTag.bind(this)),
       "random-walk:mark-seen": this.markSeen.bind(this),
       "random-walk:mute": this.mute.bind(this),
       "random-walk:daily-deck": this.dailyDeck.bind(this),

@@ -251,6 +251,7 @@ export function chunkedBlobPublicationPolicy(
         reason: "resource",
       };
     },
+    allReceivable: () => true,
     receivable: () => true,
   };
 }
@@ -279,6 +280,8 @@ export function combineChunkedPublicationPolicy(
     diagnosticScope: scope =>
       (scope.startsWith(CHUNKED_SCOPE_PREFIX) ? automatic : provided).diagnosticScope?.(scope) ??
       {},
+    allReceivable: () =>
+      automatic.allReceivable?.() === true && provided.allReceivable?.() === true,
     receivable: scope =>
       scope.startsWith(CHUNKED_SCOPE_PREFIX)
         ? automatic.receivable?.(scope) !== false

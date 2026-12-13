@@ -3,6 +3,7 @@
  * 只读、无自有表；问题材料选择、待办关联笔记等「关联已有」场景共用。
  */
 
+import { snapshotQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import dayjs from "dayjs";
 import { normalizeDiaryDay } from "@/utils/diary-day";
@@ -121,9 +122,9 @@ const CHAT_SCOPE_LABEL: Record<string, string> = {
 export default class EntitySearchTable {
   static getListenEvents() {
     return {
-      "entity:search": this.search.bind(this),
-      "entity:locate": this.locate.bind(this),
-      "entity:resolve-batch": this.resolveBatch.bind(this),
+      "entity:search": snapshotQueryCommand(this.search.bind(this)),
+      "entity:locate": snapshotQueryCommand(this.locate.bind(this)),
+      "entity:resolve-batch": snapshotQueryCommand(this.resolveBatch.bind(this)),
     } as const;
   }
 

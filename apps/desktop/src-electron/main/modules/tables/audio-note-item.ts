@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import type { AudioNoteItem } from "@/types";
 import { basename } from "node:path";
@@ -25,8 +26,10 @@ export default class AudioNoteItemTable {
     return {
       "audio-note-item:create": this.create.bind(this),
       "audio-note-item:update": this.update.bind(this),
-      "audio-note-item:get": this.getById.bind(this),
-      "audio-note-item:list-by-audio-note-id": this.listByAudioNoteId.bind(this),
+      "audio-note-item:get": singleQueryCommand(this.getById.bind(this)),
+      "audio-note-item:list-by-audio-note-id": singleQueryCommand(
+        this.listByAudioNoteId.bind(this)
+      ),
       "audio-note-item:delete": this.remove.bind(this),
     };
   }

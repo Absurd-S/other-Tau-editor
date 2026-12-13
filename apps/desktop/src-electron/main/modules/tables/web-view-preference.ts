@@ -1,3 +1,4 @@
+import { snapshotQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import { SetWebViewPreferencePayload, WebViewPreference } from "@/types";
 
@@ -11,7 +12,7 @@ export default class WebViewPreferenceTable {
 
   static getListenEvents() {
     return {
-      "web-view-preference:get": this.getByProjectItemId.bind(this),
+      "web-view-preference:get": snapshotQueryCommand(this.getByProjectItemId.bind(this)),
       "web-view-preference:set": this.setPreference.bind(this),
     };
   }

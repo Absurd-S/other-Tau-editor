@@ -77,13 +77,26 @@ export class ReplicaEventWindow {
     this.#beforeClock = 0n;
     this.#initialized = false;
   }
+  snapshot() {
+    return {
+      maxBytes: this.maxBytes,
+      maxTransactions: this.maxTransactions,
+      entries: this.#entries,
+      bytes: this.#bytes,
+      beforeClock: this.#beforeClock,
+      initialized: this.#initialized,
+    };
+  }
+  static restore(snapshot: ReturnType<ReplicaEventWindow["snapshot"]>) {
+    const window = new ReplicaEventWindow(snapshot);
+    window.#entries = [...snapshot.entries];
+    window.#bytes = snapshot.bytes;
+    window.#beforeClock = snapshot.beforeClock;
+    window.#initialized = snapshot.initialized;
+    return window;
+  }
   fork(): ReplicaEventWindow {
-    const next = new ReplicaEventWindow(this);
-    next.#entries = [...this.#entries];
-    next.#bytes = this.#bytes;
-    next.#beforeClock = this.#beforeClock;
-    next.#initialized = this.#initialized;
-    return next;
+    return ReplicaEventWindow.restore(this.snapshot());
   }
   empty(beforeClock?: bigint): ReplicaEventWindow {
     const next = new ReplicaEventWindow(this);

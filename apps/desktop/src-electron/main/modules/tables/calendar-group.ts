@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { singleQueryCommand } from "../database-command";
 
 export interface CalendarGroupRow {
   id: number;
@@ -50,8 +51,8 @@ export default class CalendarGroupTable {
       "calendar-group:create": this.createGroup.bind(this),
       "calendar-group:update": this.updateGroup.bind(this),
       "calendar-group:delete": this.deleteGroup.bind(this),
-      "calendar-group:get-all": this.getAllGroups.bind(this),
-      "calendar-group:get-by-id": this.getGroupById.bind(this),
+      "calendar-group:get-all": singleQueryCommand(this.getAllGroups.bind(this)),
+      "calendar-group:get-by-id": singleQueryCommand(this.getGroupById.bind(this)),
     };
   }
   static parseGroup(row: CalendarGroupRow): CalendarGroup {

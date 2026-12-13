@@ -1,3 +1,4 @@
+import { singleQueryCommand, snapshotQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import type {
   PauseSpan,
@@ -172,15 +173,15 @@ export function splitCrossDaySession(
 class PomodoroSessionTable {
   static getListenEvents() {
     return {
-      "pomodoro:list-sessions": this.listSessions.bind(this),
-      "pomodoro:list-notes": this.listNotes.bind(this),
-      "pomodoro:summary-today": this.summaryToday.bind(this),
-      "pomodoro:summary-total": this.summaryTotal.bind(this),
+      "pomodoro:list-sessions": singleQueryCommand(this.listSessions.bind(this)),
+      "pomodoro:list-notes": snapshotQueryCommand(this.listNotes.bind(this)),
+      "pomodoro:summary-today": singleQueryCommand(this.summaryToday.bind(this)),
+      "pomodoro:summary-total": singleQueryCommand(this.summaryTotal.bind(this)),
       "pomodoro:delete-session": this.deleteSession.bind(this),
       "pomodoro:delete-sessions": this.deleteSessions.bind(this),
       "pomodoro:update-session": this.updateSession.bind(this),
-      "pomodoro:summary-by-todo": this.summaryByTodo.bind(this),
-      "pomodoro:get-event-bindings": this.getEventBindings.bind(this),
+      "pomodoro:summary-by-todo": singleQueryCommand(this.summaryByTodo.bind(this)),
+      "pomodoro:get-event-bindings": singleQueryCommand(this.getEventBindings.bind(this)),
     } as const;
   }
 

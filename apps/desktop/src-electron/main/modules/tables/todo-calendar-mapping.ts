@@ -1,3 +1,4 @@
+import { singleQueryCommand, snapshotQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import { TodoCalendarEventSource, TodoCalendarMapping, TodoCalendarSyncType } from "@/types";
 import type { SqliteRow } from "../../types/table";
@@ -5,11 +6,13 @@ import type { SqliteRow } from "../../types/table";
 export default class TodoCalendarMappingTable {
   static getListenEvents() {
     return {
-      "todo:get-calendar-mappings-by-todo": this.getMappingsByTodoId.bind(this),
-      "todo:get-calendar-mappings-by-todo-ids": this.getMappingsByTodoIds.bind(this),
-      "todo:get-calendar-mapping-by-id": this.getMappingById.bind(this),
-      "todo:get-calendar-mapping-by-event": this.getMappingByEventId.bind(this),
-      "todo:get-calendar-event-sources": this.getEventSources.bind(this),
+      "todo:get-calendar-mappings-by-todo": singleQueryCommand(this.getMappingsByTodoId.bind(this)),
+      "todo:get-calendar-mappings-by-todo-ids": singleQueryCommand(
+        this.getMappingsByTodoIds.bind(this)
+      ),
+      "todo:get-calendar-mapping-by-id": singleQueryCommand(this.getMappingById.bind(this)),
+      "todo:get-calendar-mapping-by-event": singleQueryCommand(this.getMappingByEventId.bind(this)),
+      "todo:get-calendar-event-sources": snapshotQueryCommand(this.getEventSources.bind(this)),
       "todo:create-calendar-mapping": this.createMapping.bind(this),
       "todo:delete-calendar-mapping": this.deleteMapping.bind(this),
       "todo:delete-calendar-mappings-by-todo": this.deleteMappingsByTodoId.bind(this),

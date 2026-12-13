@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 
 export interface PomodoroCalendarMappingRow {
@@ -24,8 +25,12 @@ const parse = (row: PomodoroCalendarMappingRow): PomodoroCalendarMapping => ({
 export default class PomodoroCalendarMappingTable {
   static getListenEvents() {
     return {
-      "pomodoro-calendar:get-events-by-session": this.getEventsBySessionId.bind(this),
-      "pomodoro-calendar:get-session-by-event": this.getSessionByEventId.bind(this),
+      "pomodoro-calendar:get-events-by-session": singleQueryCommand(
+        this.getEventsBySessionId.bind(this)
+      ),
+      "pomodoro-calendar:get-session-by-event": singleQueryCommand(
+        this.getSessionByEventId.bind(this)
+      ),
       "pomodoro-calendar:delete-by-session": this.deleteBySessionId.bind(this),
       "pomodoro-calendar:delete-by-event": this.deleteByEventId.bind(this),
     } as const;

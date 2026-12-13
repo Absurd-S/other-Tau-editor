@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 
 import type { PomodoroCycleSettings, PomodoroMode, PomodoroPreset } from "@/types";
@@ -63,13 +64,13 @@ const DEFAULT_CYCLE: PomodoroCycleSettings = {
 class PomodoroPresetTable {
   static getListenEvents() {
     return {
-      "pomodoro:list-presets": this.list.bind(this),
+      "pomodoro:list-presets": singleQueryCommand(this.list.bind(this)),
       "pomodoro:create-preset": this.create.bind(this),
       "pomodoro:update-preset": this.update.bind(this),
       "pomodoro:archive-preset": this.archive.bind(this),
       "pomodoro:reorder-presets": this.reorder.bind(this),
       "pomodoro:delete-preset": this.remove.bind(this),
-      "pomodoro:get-preset": this.getById.bind(this),
+      "pomodoro:get-preset": singleQueryCommand(this.getById.bind(this)),
     } as const;
   }
 

@@ -1,5 +1,9 @@
 import Database from "better-sqlite3";
-import { asynchronousDatabaseCommand } from "../database-command";
+import {
+  asynchronousDatabaseCommand,
+  singleQueryCommand,
+  snapshotQueryCommand,
+} from "../database-command";
 import { prepareReplicaContentInput } from "../content-runtime/resource-input";
 import {
   CalendarEvent,
@@ -84,7 +88,7 @@ export default class CalendarEventTable {
       "calendar-event:create": (db: Database.Database, input: CreateCalendarEvent) =>
         this.createEvent(db, input),
       "calendar-event:create-for-todo": this.createEventForTodo.bind(this),
-      "calendar-event:get-todo-schedules": this.getTodoSchedules.bind(this),
+      "calendar-event:get-todo-schedules": snapshotQueryCommand(this.getTodoSchedules.bind(this)),
       "calendar-event:update": asynchronousDatabaseCommand(
         async (db: Database.Database, input: UpdateCalendarEvent) =>
           this.updateEvent(db, await this.prepareDetailInput(db, input, "detailContentPatch"))
@@ -101,10 +105,14 @@ export default class CalendarEventTable {
         db: Database.Database,
         input: DeleteRecurringCalendarEventPayload
       ) => this.deleteRecurringEvent(db, input),
-      "calendar-event:get-by-id": this.getEventById.bind(this),
-      "calendar-event:get-by-calendar-id": this.getEventsByCalendarId.bind(this),
-      "calendar-event:count-by-calendar-ids": this.countCalendarEvents.bind(this),
-      "calendar-event:recent-locations": this.getRecentLocations.bind(this),
+      "calendar-event:get-by-id": snapshotQueryCommand(this.getEventById.bind(this)),
+      "calendar-event:get-by-calendar-id": singleQueryCommand(
+        this.getEventsByCalendarId.bind(this)
+      ),
+      "calendar-event:count-by-calendar-ids": singleQueryCommand(
+        this.countCalendarEvents.bind(this)
+      ),
+      "calendar-event:recent-locations": singleQueryCommand(this.getRecentLocations.bind(this)),
       "calendar-event:get-by-date-range": asynchronousDatabaseCommand(
         this.getEventsByDateRange.bind(this)
       ),

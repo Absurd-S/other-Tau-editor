@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import ContentTable from "./content";
 import Database from "better-sqlite3";
 import { CreateWebClipPayload, UpdateWebClipPayload, WebClip } from "@/types";
@@ -18,9 +19,9 @@ export default class WebClipTable {
     return {
       "web-clip:create": this.create.bind(this),
       "web-clip:update": this.update.bind(this),
-      "web-clip:get": this.getById.bind(this),
-      "web-clip:get-by-content-id": this.getByContentId.bind(this),
-      "web-clip:list-by-ids": this.listByIds.bind(this),
+      "web-clip:get": singleQueryCommand(this.getById.bind(this)),
+      "web-clip:get-by-content-id": singleQueryCommand(this.getByContentId.bind(this)),
+      "web-clip:list-by-ids": singleQueryCommand(this.listByIds.bind(this)),
       "web-clip:delete": this.remove.bind(this),
     };
   }

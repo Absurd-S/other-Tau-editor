@@ -1,4 +1,4 @@
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 import {
   prepareReplicaLearningResource,
   prepareLearningMarkdownPath,
@@ -79,10 +79,10 @@ export default class VibeLearningResourceTable {
         }
       ),
       "vl-delete-resource": this.deleteResource.bind(this),
-      "vl-get-resource": this.getResourceById.bind(this),
-      "vl-get-resources-by-project": this.getResourcesByProjectId.bind(this),
-      "vl-get-all-resources": this.getAllResources.bind(this),
-      "vl-get-resources-by-ids": this.getResourcesByIds.bind(this),
+      "vl-get-resource": singleQueryCommand(this.getResourceById.bind(this)),
+      "vl-get-resources-by-project": singleQueryCommand(this.getResourcesByProjectId.bind(this)),
+      "vl-get-all-resources": singleQueryCommand(this.getAllResources.bind(this)),
+      "vl-get-resources-by-ids": singleQueryCommand(this.getResourcesByIds.bind(this)),
       "vl-reorder-resources": this.reorderResources.bind(this),
     };
   }

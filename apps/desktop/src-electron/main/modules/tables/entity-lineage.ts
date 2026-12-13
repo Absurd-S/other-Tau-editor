@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import { reportStoredJsonFailure } from "../../utils/stored-json";
 import {
@@ -71,8 +72,8 @@ export default class EntityLineageTable {
   static getListenEvents() {
     return {
       "lineage:record": this.record.bind(this),
-      "lineage:find-dst": this.findDst.bind(this),
-      "lineage:find-src": this.findSrc.bind(this),
+      "lineage:find-dst": singleQueryCommand(this.findDst.bind(this)),
+      "lineage:find-src": singleQueryCommand(this.findSrc.bind(this)),
     };
   }
 

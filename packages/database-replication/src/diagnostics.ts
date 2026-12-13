@@ -62,6 +62,7 @@ const steps = [
   "publication",
   "checkpoint",
   "upload",
+  "worker-open",
   "before-write",
   "after-write",
   "history-input",
@@ -155,6 +156,10 @@ export interface ReplicaDiagnosticDetail {
   readonly applied?: number;
   readonly durationMs?: number;
   readonly inputMs?: number;
+  readonly applyMs?: number;
+  readonly persistMs?: number;
+  readonly projectionMs?: number;
+  readonly mirrorMs?: number;
   readonly verifyMs?: number;
   readonly readMs?: number;
   readonly validateMs?: number;
@@ -264,6 +269,9 @@ const errorCodes = new Set([
   "REPLICA_CHANGESET_DAMAGED",
   "REPLICA_CHANGESET_CAPACITY",
   "REPLICA_CHANGESET_CLOSED",
+  "REPLICA_PLAN_STALE",
+  "REPLICA_PLAN_CANCELLED",
+  "REPLICA_PLAN_INVALID",
   "REPLICA_PLANNING_SCOPE",
   "REPLICA_PLANNING_REQUIRED",
   "REPLICA_PLANNING_BUSY",
@@ -542,6 +550,10 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "applied",
     "durationMs",
     "inputMs",
+    "applyMs",
+    "persistMs",
+    "projectionMs",
+    "mirrorMs",
     "verifyMs",
     "readMs",
     "validateMs",
@@ -684,6 +696,10 @@ export class ReplicaDiagnostics {
       ...detail(input),
       durationMs: undefined,
       inputMs: undefined,
+      applyMs: undefined,
+      persistMs: undefined,
+      projectionMs: undefined,
+      mirrorMs: undefined,
       verifyMs: undefined,
       readMs: undefined,
       validateMs: undefined,

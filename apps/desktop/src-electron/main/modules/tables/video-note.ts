@@ -6,7 +6,7 @@ import { VideoNote } from "@/types";
 import { isVideoNoteInsights } from "@/types/video-note";
 import type { VideoCaptions } from "@tau/plugins";
 import Operation from "./operation";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 import { prepareReplicaMediaInput } from "../content-runtime/file-source-input";
 import VideoNoteItemTable from "./video-note-item";
 import ChatSessionTable from "./chat-session";
@@ -63,8 +63,8 @@ export default class VideoNoteTable {
           return result;
         }
       ),
-      "get-video-note-by-id": this.getVideoNoteById.bind(this),
-      "get-all-video-notes": this.getAllVideoNotes.bind(this),
+      "get-video-note-by-id": singleQueryCommand(this.getVideoNoteById.bind(this)),
+      "get-all-video-notes": singleQueryCommand(this.getAllVideoNotes.bind(this)),
       "update-video-note-description": this.updateDescription.bind(this),
       "update-video-note-transcript": this.updateTranscript.bind(this),
       "import-video-note-captions": this.importCaptions.bind(this),

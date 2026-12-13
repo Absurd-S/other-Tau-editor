@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { singleQueryCommand, snapshotQueryCommand } from "../database-command";
 import dayjs from "dayjs";
 import { StatisticData } from "@/types";
 
@@ -23,12 +24,16 @@ export default class StatisticTable {
 
   static getListenEvents() {
     return {
-      "get-statistic-by-date": this.getStatisticByDate.bind(this),
-      "get-statistic-by-type": this.getStatisticByType.bind(this),
-      "get-statistic-by-date-and-type": this.getStatisticByDateAndType.bind(this),
-      "get-statistic-by-date-range": this.getStatisticByDateRange.bind(this),
-      "get-statistic-by-date-range-and-type": this.getStatisticByDateRangeAndType.bind(this),
-      "get-all-statistic": this.getAllStatistic.bind(this),
+      "get-statistic-by-date": singleQueryCommand(this.getStatisticByDate.bind(this)),
+      "get-statistic-by-type": singleQueryCommand(this.getStatisticByType.bind(this)),
+      "get-statistic-by-date-and-type": singleQueryCommand(
+        this.getStatisticByDateAndType.bind(this)
+      ),
+      "get-statistic-by-date-range": singleQueryCommand(this.getStatisticByDateRange.bind(this)),
+      "get-statistic-by-date-range-and-type": singleQueryCommand(
+        this.getStatisticByDateRangeAndType.bind(this)
+      ),
+      "get-all-statistic": snapshotQueryCommand(this.getAllStatistic.bind(this)),
     };
   }
 

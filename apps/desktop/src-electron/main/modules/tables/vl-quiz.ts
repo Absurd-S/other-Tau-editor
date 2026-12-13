@@ -1,5 +1,9 @@
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
-import { asynchronousDatabaseCommand } from "../database-command";
+import {
+  asynchronousDatabaseCommand,
+  singleQueryCommand,
+  snapshotQueryCommand,
+} from "../database-command";
 import { prepareReplicaQuestionInput } from "../content-runtime/question-input";
 import Database from "better-sqlite3";
 import log from "electron-log";
@@ -155,14 +159,14 @@ const DEFAULT_EMOJI = "📝";
 class VLQuizTable {
   static getListenEvents() {
     return {
-      "vl-quiz:list-sets": this.listQuizSets.bind(this),
-      "vl-quiz:best-scores": this.getBestScores.bind(this),
-      "vl-quiz:get-set": this.getQuizSet.bind(this),
+      "vl-quiz:list-sets": snapshotQueryCommand(this.listQuizSets.bind(this)),
+      "vl-quiz:best-scores": singleQueryCommand(this.getBestScores.bind(this)),
+      "vl-quiz:get-set": snapshotQueryCommand(this.getQuizSet.bind(this)),
       "vl-quiz:create-set": this.createQuizSet.bind(this),
       "vl-quiz:update-set": this.updateQuizSet.bind(this),
       "vl-quiz:delete-set": this.deleteQuizSet.bind(this),
-      "vl-quiz:list-items": this.listQuizItems.bind(this),
-      "vl-quiz:get-item": this.getQuizItem.bind(this),
+      "vl-quiz:list-items": singleQueryCommand(this.listQuizItems.bind(this)),
+      "vl-quiz:get-item": singleQueryCommand(this.getQuizItem.bind(this)),
       "vl-quiz:create-item": asynchronousDatabaseCommand(
         async (db: Database.Database, input: CreateVLQuizItemInput) => {
           const prepared = await prepareReplicaQuestionInput(db, "vl_quiz_item", input);
@@ -184,8 +188,8 @@ class VLQuizTable {
         }
       ),
       "vl-quiz:delete-item": this.deleteQuizItem.bind(this),
-      "vl-quiz:list-records": this.listQuizRecords.bind(this),
-      "vl-quiz:get-record": this.getQuizRecord.bind(this),
+      "vl-quiz:list-records": singleQueryCommand(this.listQuizRecords.bind(this)),
+      "vl-quiz:get-record": singleQueryCommand(this.getQuizRecord.bind(this)),
       "vl-quiz:create-record": this.createQuizRecord.bind(this),
       "vl-quiz:delete-record": this.deleteQuizRecord.bind(this),
     };

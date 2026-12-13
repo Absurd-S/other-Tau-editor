@@ -1,11 +1,12 @@
+import { singleQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import { IPublishSelection, PublishContentType } from "@/types/publish";
 
 export default class PublishSelectionTable {
   static getListenEvents() {
     return {
-      "get-publish-selections": this.getAll.bind(this),
-      "get-publish-selections-by-type": this.getByType.bind(this),
+      "get-publish-selections": singleQueryCommand(this.getAll.bind(this)),
+      "get-publish-selections-by-type": singleQueryCommand(this.getByType.bind(this)),
       "upsert-publish-selection": this.upsert.bind(this),
       "delete-publish-selection": this.delete.bind(this),
       "clear-publish-selections": this.clearAll.bind(this),

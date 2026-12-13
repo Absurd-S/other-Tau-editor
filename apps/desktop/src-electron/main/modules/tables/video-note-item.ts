@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import { CreateVideoNoteItemPayload, UpdateVideoNoteItemPayload, VideoNoteItem } from "@/types";
 import { basename } from "node:path";
@@ -24,9 +25,11 @@ export default class VideoNoteItemTable {
     return {
       "video-note-item:create": this.create.bind(this),
       "video-note-item:update": this.update.bind(this),
-      "video-note-item:get": this.getById.bind(this),
-      "video-note-item:get-by-video-note-id": this.getByVideoNoteId.bind(this),
-      "video-note-item:list-by-video-note-id": this.listByVideoNoteId.bind(this),
+      "video-note-item:get": singleQueryCommand(this.getById.bind(this)),
+      "video-note-item:get-by-video-note-id": singleQueryCommand(this.getByVideoNoteId.bind(this)),
+      "video-note-item:list-by-video-note-id": singleQueryCommand(
+        this.listByVideoNoteId.bind(this)
+      ),
       "video-note-item:delete": this.remove.bind(this),
     };
   }

@@ -14,7 +14,7 @@ import {
 } from "../content-runtime/file-source-input";
 import { prepareReplicaAppearanceInput } from "../content-runtime/resource-input";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, snapshotQueryCommand } from "../database-command";
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import sharp from "sharp";
@@ -402,8 +402,8 @@ function buildEntry(
 export default class MediaNoteLibraryTable {
   static getListenEvents() {
     return {
-      "media-note:list": this.list.bind(this),
-      "media-note:get": this.getOne.bind(this),
+      "media-note:list": snapshotQueryCommand(this.list.bind(this)),
+      "media-note:get": snapshotQueryCommand(this.getOne.bind(this)),
       "media-note:save-transcript-if-empty": this.saveTranscriptIfEmpty.bind(this),
       "media-note:patch-meta": asynchronousDatabaseCommand(
         async (

@@ -1,3 +1,4 @@
+import { snapshotQueryCommand } from "../database-command";
 import type Database from "better-sqlite3";
 import { clampText } from "@tau/shared/rich-text-text";
 import { contentBlockLines } from "@/entity/text-digest";
@@ -27,7 +28,7 @@ const ENTITY_KINDS: Partial<Record<CatalogSearchType, EntityKind>> = {
 
 export default class CatalogSearchTable {
   static getListenEvents() {
-    return { "catalog:search": this.search.bind(this) };
+    return { "catalog:search": snapshotQueryCommand(this.search.bind(this)) };
   }
 
   static search(db: Database.Database, params: SearchParams): CatalogSearchResult[] {

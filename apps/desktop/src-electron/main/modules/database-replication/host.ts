@@ -96,6 +96,7 @@ import {
   replicaDatabasePhysicalConnection,
 } from "./managed";
 import { ReplicaResourceFiles } from "./resource-files";
+import { desktopIncrementalPlanner } from "./incremental-plan";
 import { desktopBackgroundPlan } from "./background-plan";
 import { reserveDesktopRollup } from "./rollup-process";
 
@@ -125,6 +126,7 @@ export interface DesktopReplicaRegistration {
   readonly rejoin?: (store: ReplicaStore, check: () => void) => Promise<void>;
 }
 interface Session {
+  readonly drainPlanner?: () => Promise<void>;
   readonly planning: AbortController;
   store: ReplicaStore;
   sync: AutomaticReplicaSync;
@@ -472,19 +474,24 @@ export class DesktopReplicaHost {
       opening.planning.signal.addEventListener("abort", () => clearTimeout(reconcileTimer), {
         once: true,
       });
+      const incrementalPlanner =
+        process.type === "browser" &&
+        !registration.codecs &&
+        !database.memory &&
+        database.name &&
+        registration.validateConnection &&
+        registration.storeOptions?.initialization
+          ? desktopIncrementalPlanner(policies, opening.planning.signal)
+          : undefined;
       const storeOptions = {
         diagnostics,
         onBootstrapProgress: throttleReplicaProgress(progress =>
           this.reportPreparation(name, progress)
         ),
         ...registration.storeOptions,
-        ...(process.type === "browser" &&
-        !registration.codecs &&
-        !database.memory &&
-        database.name &&
-        registration.validateConnection &&
-        registration.storeOptions?.initialization
+        ...(incrementalPlanner
           ? {
+              incrementalPlanner,
               backgroundPlan: desktopBackgroundPlan(policies, check, opening.planning.signal),
               onReconcileNeeded: scheduleReconcile,
             }
@@ -859,6 +866,7 @@ export class DesktopReplicaHost {
       const sync = createSync();
       const session: Session = {
         planning: opening.planning,
+        drainPlanner: incrementalPlanner?.drain,
         store,
         sync,
         provider,
@@ -895,6 +903,10 @@ export class DesktopReplicaHost {
           origin: "remote",
         });
       this.bindRecovery(name, session);
+      void store.warmIncrementalPlanner().catch(error => {
+        if (!opening.planning.signal.aborted)
+          diagnostics.changed("plan", "stale", { role: "candidate" }, error);
+      });
       initialized = true;
       return replicaDatabaseConnection(database);
     } catch (error) {
@@ -1210,7 +1222,11 @@ export class DesktopReplicaHost {
     return (session.closing ??= (async () => {
       clearTimeout(session.recoveryTimer);
       session.planning.abort();
-      const results = await Promise.allSettled([session.sync.stop(), session.provider.close()]);
+      const results = await Promise.allSettled([
+        session.sync.stop(),
+        session.provider.close(),
+        session.drainPlanner?.(),
+      ]);
       await session.lifecycle.catch(() => undefined);
       try {
         session.stopStatus();

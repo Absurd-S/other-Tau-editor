@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { singleQueryCommand } from "../database-command";
 import ChatSessionTable from "./chat-session";
 
 export interface ChatGroupRow {
@@ -47,8 +48,8 @@ export default class ChatGroupTable {
       "chat-group:create": this.createGroup.bind(this),
       "chat-group:update": this.updateGroup.bind(this),
       "chat-group:delete": this.deleteGroup.bind(this),
-      "chat-group:get-all": this.getAllGroups.bind(this),
-      "chat-group:get-by-id": this.getGroupById.bind(this),
+      "chat-group:get-all": singleQueryCommand(this.getAllGroups.bind(this)),
+      "chat-group:get-by-id": singleQueryCommand(this.getGroupById.bind(this)),
     };
   }
   static parseGroup(row: ChatGroupRow): ChatGroup {

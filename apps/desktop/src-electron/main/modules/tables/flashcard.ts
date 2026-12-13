@@ -1,5 +1,9 @@
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
-import { asynchronousDatabaseCommand } from "../database-command";
+import {
+  asynchronousDatabaseCommand,
+  singleQueryCommand,
+  snapshotQueryCommand,
+} from "../database-command";
 import { prepareReplicaQuestionInput } from "../content-runtime/question-input";
 import { readContractDictionaries } from "@tau/database-replication/main/content-contract-store";
 import { basename } from "node:path";
@@ -137,14 +141,14 @@ class FlashcardTable {
 
   static getListenEvents() {
     return {
-      "flashcard:list-decks": this.listDecks.bind(this),
-      "flashcard:get-deck": this.getDeck.bind(this),
+      "flashcard:list-decks": snapshotQueryCommand(this.listDecks.bind(this)),
+      "flashcard:get-deck": snapshotQueryCommand(this.getDeck.bind(this)),
       "flashcard:create-deck": this.createDeck.bind(this),
       "flashcard:update-deck": this.updateDeck.bind(this),
       "flashcard:delete-deck": this.deleteDeck.bind(this),
-      "flashcard:list-cards": this.listFlashcards.bind(this),
-      "flashcard:get-cards-by-ids": this.getFlashcardsByIds.bind(this),
-      "flashcard:get-card": this.getFlashcard.bind(this),
+      "flashcard:list-cards": snapshotQueryCommand(this.listFlashcards.bind(this)),
+      "flashcard:get-cards-by-ids": snapshotQueryCommand(this.getFlashcardsByIds.bind(this)),
+      "flashcard:get-card": snapshotQueryCommand(this.getFlashcard.bind(this)),
       "flashcard:create-card": asynchronousDatabaseCommand(
         async (
           db: Database.Database,
@@ -190,24 +194,24 @@ class FlashcardTable {
         }
       ),
       "flashcard:delete-card": this.deleteFlashcard.bind(this),
-      "flashcard:get-review-queue": this.getReviewQueue.bind(this),
+      "flashcard:get-review-queue": snapshotQueryCommand(this.getReviewQueue.bind(this)),
       "flashcard:submit-review": this.submitReview.bind(this),
       "flashcard:undo-review": this.undoReview.bind(this),
-      "flashcard:review-stats": this.getReviewStats.bind(this),
-      "flashcard:daily-stats": this.getDailyReviewStats.bind(this),
-      "flashcard:get-schedule": this.getScheduleConfig.bind(this),
+      "flashcard:review-stats": snapshotQueryCommand(this.getReviewStats.bind(this)),
+      "flashcard:daily-stats": singleQueryCommand(this.getDailyReviewStats.bind(this)),
+      "flashcard:get-schedule": singleQueryCommand(this.getScheduleConfig.bind(this)),
       "flashcard:save-schedule": this.saveScheduleConfig.bind(this),
-      "flashcard:today-usage": this.getTodayUsage.bind(this),
+      "flashcard:today-usage": snapshotQueryCommand(this.getTodayUsage.bind(this)),
       "flashcard:reset-card-progress": this.resetCardProgress.bind(this),
       "flashcard:restore-card-progress": this.restoreCardProgress.bind(this),
       "flashcard:bury-card": this.buryCard.bind(this),
       "flashcard:unbury-cards": this.unburyCards.bind(this),
       "flashcard:reschedule-cards": this.rescheduleCards.bind(this),
       "flashcard:restore-rescheduled": this.restoreRescheduledCards.bind(this),
-      "flashcard:retention-stats": this.getRetentionStats.bind(this),
-      "flashcard:get-source-context": this.getSourceBlockContext.bind(this),
-      "flashcard:get-diagnosis": this.getDiagnosis.bind(this),
-      "flashcard:list-siblings": this.listSiblings.bind(this),
+      "flashcard:retention-stats": singleQueryCommand(this.getRetentionStats.bind(this)),
+      "flashcard:get-source-context": snapshotQueryCommand(this.getSourceBlockContext.bind(this)),
+      "flashcard:get-diagnosis": snapshotQueryCommand(this.getDiagnosis.bind(this)),
+      "flashcard:list-siblings": snapshotQueryCommand(this.listSiblings.bind(this)),
       "flashcard:compute-semantic-dedup": this.computeSemanticDedup.bind(this),
     };
   }

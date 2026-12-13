@@ -9,7 +9,7 @@ import { Whiteboard, WhiteboardContent, type WhiteboardDirectoryEntry } from "@/
 import Operation from "./operation";
 import Project from "./project";
 import WhiteboardContentTable from "./white-board-content";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, snapshotQueryCommand } from "../database-command";
 import type { SqliteRow } from "../../types/table";
 
 /** 列表投影剔除的元素字段：媒体地址可能内嵌 dataURL，而缩略示意图只画几何与样式 */
@@ -60,13 +60,15 @@ export default class WhiteboardTable {
       "delete-white-board": asynchronousDatabaseCommand(async (db: Database.Database, id: number) =>
         (await import("../whiteboard-documents")).default.deleteBoard(db, id)
       ),
-      "get-white-board-by-id": this.getWhiteboard.bind(this),
-      "get-white-board-directory": this.getDirectory.bind(this),
-      "get-all-white-boards": this.getAllWhiteboards.bind(this),
+      "get-white-board-by-id": snapshotQueryCommand(this.getWhiteboard.bind(this)),
+      "get-white-board-directory": snapshotQueryCommand(this.getDirectory.bind(this)),
+      "get-all-white-boards": snapshotQueryCommand(this.getAllWhiteboards.bind(this)),
       "update-white-board": this.updateWhiteboard.bind(this),
       "update-white-board-meta": this.updateWhiteboardMeta.bind(this),
-      "get-whiteboard-by-ids": this.getWhiteboardByIds.bind(this),
-      "get-white-board-by-content-id": this.getWhiteboardByContentId.bind(this),
+      "get-whiteboard-by-ids": snapshotQueryCommand(this.getWhiteboardByIds.bind(this)),
+      "get-white-board-by-content-id": snapshotQueryCommand(
+        this.getWhiteboardByContentId.bind(this)
+      ),
       "add-sub-white-board": this.addSubWhiteboard.bind(this),
       "delete-sub-white-board": this.deleteSubWhiteboard.bind(this),
       "update-sub-white-board": this.updateSubWhiteboard.bind(this),

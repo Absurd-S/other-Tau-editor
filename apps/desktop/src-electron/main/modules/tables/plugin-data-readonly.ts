@@ -1,3 +1,4 @@
+import { snapshotQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import { reportStoredJsonFailure } from "../../utils/stored-json";
 import { basename } from "node:path";
@@ -223,9 +224,9 @@ function resourceSource(
 export default class PluginReadonlyDataTable {
   static getListenEvents() {
     return {
-      "plugin-data:readonly-query": this.query.bind(this),
-      "plugin-data:readonly-get": this.get.bind(this),
-      "plugin-data:notebook-resources": this.notebookResources.bind(this),
+      "plugin-data:readonly-query": snapshotQueryCommand(this.query.bind(this)),
+      "plugin-data:readonly-get": snapshotQueryCommand(this.get.bind(this)),
+      "plugin-data:notebook-resources": snapshotQueryCommand(this.notebookResources.bind(this)),
     };
   }
 

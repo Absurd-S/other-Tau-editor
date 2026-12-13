@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { snapshotQueryCommand } from "../database-command";
 import { CalendarDirectory, Calendar, CreateCalendar, UpdateCalendar } from "@/types/calendar";
 import { ProjectColorName } from "@/constants/project-colors";
 import { Descendant } from "slate";
@@ -33,9 +34,9 @@ export default class CalendarTable {
       "calendar:create": this.createCalendar.bind(this),
       "calendar:update": this.updateCalendar.bind(this),
       "calendar:delete": this.deleteCalendar.bind(this),
-      "calendar:get-by-id": this.getCalendarById.bind(this),
-      "calendar:get-all": this.getAllCalendars.bind(this),
-      "calendar:get-visible": this.getVisibleCalendars.bind(this),
+      "calendar:get-by-id": snapshotQueryCommand(this.getCalendarById.bind(this)),
+      "calendar:get-all": snapshotQueryCommand(this.getAllCalendars.bind(this)),
+      "calendar:get-visible": snapshotQueryCommand(this.getVisibleCalendars.bind(this)),
       "calendar:merge": this.mergeCalendars.bind(this),
     };
   }

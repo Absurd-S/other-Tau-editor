@@ -2,7 +2,11 @@ import { prepareReplicaDescription } from "../content-runtime/inline-input";
 import WebNoteTable from "./web-note";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
 import Database from "better-sqlite3";
-import { asynchronousDatabaseCommand } from "../database-command";
+import {
+  asynchronousDatabaseCommand,
+  singleQueryCommand,
+  snapshotQueryCommand,
+} from "../database-command";
 import { getNextModuleEntityId } from "./module-entity-id";
 import {
   Project,
@@ -127,18 +131,18 @@ export default class ProjectTable {
           this.updateProject(db, await prepareReplicaDescription(db, "project", input))
       ),
       "delete-project": this.deleteProject.bind(this),
-      "get-project": this.getProject.bind(this),
-      "get-all-projects": this.getAllProjects.bind(this),
+      "get-project": singleQueryCommand(this.getProject.bind(this)),
+      "get-all-projects": singleQueryCommand(this.getAllProjects.bind(this)),
       "update-project-item": asynchronousDatabaseCommand(
         async (db: Database.Database, item: UpdateProjectItem, ctx: CommandContext) =>
           this.updateProjectItem(db, item, ctx)
       ),
       "delete-project-item": (db: Database.Database, id: number) => this.deleteProjectItem(db, id),
-      "get-project-item": this.getProjectItem.bind(this),
+      "get-project-item": snapshotQueryCommand(this.getProjectItem.bind(this)),
       "project-item:reference": this.reference.bind(this),
       "project-item:children": this.getChildren.bind(this),
-      "get-project-items-by-ids": this.getProjectItemsByIds.bind(this),
-      "project:tree": this.getProjectTree.bind(this),
+      "get-project-items-by-ids": singleQueryCommand(this.getProjectItemsByIds.bind(this)),
+      "project:tree": singleQueryCommand(this.getProjectTree.bind(this)),
       "project:remove-impact": this.previewItemRemoval.bind(this),
       "project:remove-batch": asynchronousDatabaseCommand(
         async (
@@ -154,17 +158,27 @@ export default class ProjectTable {
         async (db: Database.Database, patch: ProjectItemMetadataPatch, ctx: CommandContext) =>
           this.updateProjectItemMetadata(db, patch, ctx)
       ),
-      "get-project-item-by-ref": this.getProjectItemByRef.bind(this),
-      "get-project-item-count-in-project": this.getProjectItemCountInProject.bind(this),
-      "get-project-item-counts": this.getProjectItemCounts.bind(this),
+      "get-project-item-by-ref": singleQueryCommand(this.getProjectItemByRef.bind(this)),
+      "get-project-item-count-in-project": singleQueryCommand(
+        this.getProjectItemCountInProject.bind(this)
+      ),
+      "get-project-item-counts": singleQueryCommand(this.getProjectItemCounts.bind(this)),
       "project:record-open": this.recordOpen.bind(this),
-      "project:open-states": this.getOpenStates.bind(this),
-      "get-all-project-items-not-in-project": this.getAllProjectItemsNotInProject.bind(this),
-      "is-project-item-not-in-any-project": this.isProjectItemNotInAnyProject.bind(this),
-      "get-project-items-not-in-any-project": this.getProjectItemsNotInAnyProject.bind(this),
+      "project:open-states": singleQueryCommand(this.getOpenStates.bind(this)),
+      "get-all-project-items-not-in-project": singleQueryCommand(
+        this.getAllProjectItemsNotInProject.bind(this)
+      ),
+      "is-project-item-not-in-any-project": singleQueryCommand(
+        this.isProjectItemNotInAnyProject.bind(this)
+      ),
+      "get-project-items-not-in-any-project": singleQueryCommand(
+        this.getProjectItemsNotInAnyProject.bind(this)
+      ),
       "delete-project-items-not-in-any-project": this.deleteProjectItemsNotInAnyProject.bind(this),
-      "get-all-project-items": this.getAllProjectItems.bind(this),
-      "get-project-items-by-content-id": this.getProjectItemsByContentId.bind(this),
+      "get-all-project-items": singleQueryCommand(this.getAllProjectItems.bind(this)),
+      "get-project-items-by-content-id": singleQueryCommand(
+        this.getProjectItemsByContentId.bind(this)
+      ),
       "add-root-project-item": this.addRootProjectItem.bind(this),
       "project:add-online-media": this.addOnlineMedia.bind(this),
       "add-child-project-item": (
@@ -196,8 +210,10 @@ export default class ProjectTable {
       ) => this.removeChildProjectItem(db, projectId, parentId, itemId, notDelete === true),
       "project:mutate-document": this.mutateDocument.bind(this),
       "move-project-tree-item": this.moveProjectTreeItem.bind(this),
-      "get-project-items-by-dates": this.getProjectItemsByDates.bind(this),
-      "get-project-items-by-date-range": this.getProjectItemsByDateRange.bind(this),
+      "get-project-items-by-dates": singleQueryCommand(this.getProjectItemsByDates.bind(this)),
+      "get-project-items-by-date-range": singleQueryCommand(
+        this.getProjectItemsByDateRange.bind(this)
+      ),
       "get-project-items-content-by-ids": asynchronousDatabaseCommand(
         this.getProjectItemsContentByIds.bind(this)
       ),

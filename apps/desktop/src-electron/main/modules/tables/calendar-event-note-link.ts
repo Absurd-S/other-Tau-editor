@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { singleQueryCommand } from "../database-command";
 import type { AttachCalendarEventNotePayload, CalendarEventNoteLink } from "@/types/calendar";
 import ContentTable from "./content";
 import CalendarTable from "./calendar";
@@ -7,7 +8,7 @@ import type { SqliteRow } from "../../types/table";
 export default class CalendarEventNoteLinkTable {
   static getListenEvents() {
     return {
-      "calendarNote:list": this.list.bind(this),
+      "calendarNote:list": singleQueryCommand(this.list.bind(this)),
       "calendarNote:attachExisting": this.attachExisting.bind(this),
       "calendarNote:detach": this.detach.bind(this),
     } as const;

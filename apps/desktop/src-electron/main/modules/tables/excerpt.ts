@@ -1,3 +1,4 @@
+import { singleQueryCommand, snapshotQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import {
   WEB_EXCERPT_SOURCE,
@@ -96,13 +97,13 @@ const rowChanged = (row: ExcerptRow, title: string, input: ExcerptInput) =>
 export default class ExcerptTable {
   static getListenEvents() {
     return {
-      "excerpt:get-by-ids": this.getByIds.bind(this),
-      "excerpt:find-by-external": this.findByExternal.bind(this),
+      "excerpt:get-by-ids": singleQueryCommand(this.getByIds.bind(this)),
+      "excerpt:find-by-external": snapshotQueryCommand(this.findByExternal.bind(this)),
       "excerpt:register-provider": this.registerProvider.bind(this),
       "excerpt:replace": this.replaceFromProvider.bind(this),
       "excerpt:patch": this.patchFromProvider.bind(this),
-      "excerpt:sources": this.listSourcesOfProvider.bind(this),
-      "excerpt:items": this.listItemsOfProvider.bind(this),
+      "excerpt:sources": singleQueryCommand(this.listSourcesOfProvider.bind(this)),
+      "excerpt:items": singleQueryCommand(this.listItemsOfProvider.bind(this)),
     };
   }
 

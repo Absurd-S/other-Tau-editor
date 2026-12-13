@@ -3,7 +3,11 @@ import type { ContentContractDictionary } from "@tau/db-schema/content-contracts
 import { basename } from "node:path";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
 import Database from "better-sqlite3";
-import { asynchronousDatabaseCommand } from "../database-command";
+import {
+  asynchronousDatabaseCommand,
+  singleQueryCommand,
+  snapshotQueryCommand,
+} from "../database-command";
 import type { Descendant } from "slate";
 import Operation from "./operation";
 import ContentTable from "./content";
@@ -226,18 +230,20 @@ export default class DiaryTable {
         )
       ),
       "delete-diary-entry": write(this.deleteDiaryEntry),
-      "get-diary-entry-by-id": this.getDiaryEntryById.bind(this),
-      "get-diary-entry-by-date": this.getDiaryEntryByDate.bind(this),
-      "get-diary-entries-by-type": this.getDiaryEntriesByType.bind(this),
-      "get-diary-entries-by-date-range": this.getDiaryEntriesByDateRange.bind(this),
-      "get-all-diary-entries": this.getAllDiaryEntries.bind(this),
-      "get-diary-heatmap-data": this.getDiaryHeatmapData.bind(this),
-      "get-diaries-by-dates": this.getDiariesByDates.bind(this),
+      "get-diary-entry-by-id": snapshotQueryCommand(this.getDiaryEntryById.bind(this)),
+      "get-diary-entry-by-date": snapshotQueryCommand(this.getDiaryEntryByDate.bind(this)),
+      "get-diary-entries-by-type": snapshotQueryCommand(this.getDiaryEntriesByType.bind(this)),
+      "get-diary-entries-by-date-range": snapshotQueryCommand(
+        this.getDiaryEntriesByDateRange.bind(this)
+      ),
+      "get-all-diary-entries": snapshotQueryCommand(this.getAllDiaryEntries.bind(this)),
+      "get-diary-heatmap-data": singleQueryCommand(this.getDiaryHeatmapData.bind(this)),
+      "get-diaries-by-dates": snapshotQueryCommand(this.getDiariesByDates.bind(this)),
       "get-diaries-with-content": asynchronousDatabaseCommand(
         this.getDiariesWithContent.bind(this)
       ),
       // Segment-level CRUD
-      "get-diary-segments": this.getDiarySegments.bind(this),
+      "get-diary-segments": snapshotQueryCommand(this.getDiarySegments.bind(this)),
       "create-diary-segment": preparedWrite(this.createDiarySegment, prepareReplicaContentInput),
       "update-diary-segment": preparedWrite(this.updateDiarySegment, (db, input) =>
         input.content === undefined ? Promise.resolve(input) : prepareReplicaContentInput(db, input)
@@ -246,9 +252,9 @@ export default class DiaryTable {
       // 碎碎念一步发布：确保当天 entry + 建段 + 段级标签（D-044）
       "create-diary-moment": preparedWrite(this.createDiaryMoment, prepareReplicaContentInput),
       // 朋友圈流 + 标签设置
-      "get-all-diary-segments-flat": this.getAllDiarySegmentsFlat.bind(this),
-      "get-diary-moment": this.getDiaryMoment.bind(this),
-      "get-all-diary-tag-settings": this.getAllDiaryTagSettings.bind(this),
+      "get-all-diary-segments-flat": snapshotQueryCommand(this.getAllDiarySegmentsFlat.bind(this)),
+      "get-diary-moment": snapshotQueryCommand(this.getDiaryMoment.bind(this)),
+      "get-all-diary-tag-settings": singleQueryCommand(this.getAllDiaryTagSettings.bind(this)),
       "upsert-diary-tag-setting": write(this.upsertDiaryTagSetting),
       "delete-diary-tag-setting": write(this.deleteDiaryTagSetting),
     };

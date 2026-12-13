@@ -9,7 +9,7 @@ import type { PluginMaterialRef } from "@tau/plugins";
 import { canonicalContractJson } from "@tau/db-schema/content-contracts";
 import type { ICreateCard } from "@/types";
 import EntityLineageTable from "./entity-lineage";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, snapshotQueryCommand } from "../database-command";
 import { prepareReplicaContentInput } from "../content-runtime/resource-input";
 
 const TITLE_CHARS = 80;
@@ -103,8 +103,8 @@ interface WebClipRow {
 export default class MaterialTable {
   static getListenEvents() {
     return {
-      "material:resolve": this.resolve.bind(this),
-      "material:resolve-ref": this.resolvePluginRef.bind(this),
+      "material:resolve": snapshotQueryCommand(this.resolve.bind(this)),
+      "material:resolve-ref": snapshotQueryCommand(this.resolvePluginRef.bind(this)),
       "material:create-card": asynchronousDatabaseCommand(this.createPluginCard.bind(this)),
     };
   }

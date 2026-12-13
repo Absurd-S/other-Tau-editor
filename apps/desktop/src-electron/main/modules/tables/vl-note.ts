@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import ContentTable from "./content";
 
@@ -49,8 +50,8 @@ export default class VLNoteTable {
     return {
       "vl-note:create": this.create.bind(this),
       "vl-note:update": this.update.bind(this),
-      "vl-note:get": this.getById.bind(this),
-      "vl-note:list-by-project": this.listByProjectId.bind(this),
+      "vl-note:get": singleQueryCommand(this.getById.bind(this)),
+      "vl-note:list-by-project": singleQueryCommand(this.listByProjectId.bind(this)),
       "vl-note:delete": this.remove.bind(this),
     };
   }

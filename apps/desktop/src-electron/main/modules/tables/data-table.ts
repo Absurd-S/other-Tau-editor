@@ -20,7 +20,7 @@ import { storedFieldModels as dataFieldModels } from "@tau/database/model";
 import DataTableQueryTable from "./data-table-query";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
 import { basename } from "node:path";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, snapshotQueryCommand } from "../database-command";
 import {
   collectRowReferenceChanges,
   assertRelationTargets,
@@ -97,8 +97,8 @@ export default class DataTableTable {
           return this.applyChanges(db, { ...input, rows: { ...input.rows, upsert } }, ctx);
         }
       ),
-      "data-table:get-by-id": this.getById.bind(this),
-      "data-table:get-detail": this.getDetail.bind(this),
+      "data-table:get-by-id": snapshotQueryCommand(this.getById.bind(this)),
+      "data-table:get-detail": snapshotQueryCommand(this.getDetail.bind(this)),
       "data-table:set-active-view": this.setActiveView.bind(this),
       "data-table:delete": this.remove.bind(this),
       "data-table:increment-ref-count": this.incrementRefCount.bind(this),

@@ -1,4 +1,8 @@
-import { asynchronousDatabaseCommand } from "../database-command";
+import {
+  asynchronousDatabaseCommand,
+  singleQueryCommand,
+  snapshotQueryCommand,
+} from "../database-command";
 import { prepareReplicaFileInput } from "../content-runtime/file-source-input";
 import { prepareReplicaAnnotationInput } from "../content-runtime/annotation-input";
 import databaseModule from "../database";
@@ -122,9 +126,9 @@ export default class EbookTable {
           return this.importEbook(db, { ...input, filePath });
         }
       ),
-      "ebook:get-by-id": this.getEbookById.bind(this),
-      "ebook:list": this.getEbookList.bind(this),
-      "ebook:library": this.getEbookLibrary.bind(this),
+      "ebook:get-by-id": singleQueryCommand(this.getEbookById.bind(this)),
+      "ebook:list": singleQueryCommand(this.getEbookList.bind(this)),
+      "ebook:library": singleQueryCommand(this.getEbookLibrary.bind(this)),
       "ebook:update-file": asynchronousDatabaseCommand(
         async (db: Database.Database, patch: Parameters<typeof EbookTable.updateEbookFile>[1]) => {
           const before = this.getEbookById(db, patch.id);
@@ -149,7 +153,7 @@ export default class EbookTable {
       "ebook:record-open": this.recordOpen.bind(this),
       "ebook:record-progress": this.recordProgress.bind(this),
       "ebook:save-cover": this.saveCover.bind(this),
-      "ebook:list-related": this.listRelated.bind(this),
+      "ebook:list-related": snapshotQueryCommand(this.listRelated.bind(this)),
       "ebook:add-annotation": asynchronousDatabaseCommand(
         async (db: Database.Database, input: CreateEbookAnnotation) => {
           const prepared = await prepareReplicaAnnotationInput(
@@ -184,10 +188,10 @@ export default class EbookTable {
           return db.transaction(() => this.updateAnnotation(db, prepared))();
         }
       ),
-      "ebook:get-annotations": this.getAnnotations.bind(this),
+      "ebook:get-annotations": singleQueryCommand(this.getAnnotations.bind(this)),
       "ebook:delete-annotation": this.removeAnnotation.bind(this),
       "ebook:add-bookmark": this.addBookmark.bind(this),
-      "ebook:get-bookmarks": this.getBookmarks.bind(this),
+      "ebook:get-bookmarks": singleQueryCommand(this.getBookmarks.bind(this)),
       "ebook:delete-bookmark": this.removeBookmark.bind(this),
       "ebook:patch-meta": (
         db: Database.Database,

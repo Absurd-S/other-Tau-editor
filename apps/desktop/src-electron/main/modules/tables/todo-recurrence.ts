@@ -1,3 +1,4 @@
+import { snapshotQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import { taskOccurrencesInRange } from "@tau/shared/task-assistant";
 import {
@@ -35,9 +36,11 @@ export default class TodoRecurrenceTable {
   }
   static getListenEvents() {
     return {
-      "todo:get-recurrence": this.getRecurrence.bind(this),
-      "todo:get-recurrence-by-item": this.getRecurrenceByItemId.bind(this),
-      "todo:get-recurrences-by-item-ids": this.getRecurrencesByItemIds.bind(this),
+      "todo:get-recurrence": snapshotQueryCommand(this.getRecurrence.bind(this)),
+      "todo:get-recurrence-by-item": snapshotQueryCommand(this.getRecurrenceByItemId.bind(this)),
+      "todo:get-recurrences-by-item-ids": snapshotQueryCommand(
+        this.getRecurrencesByItemIds.bind(this)
+      ),
       "todo:create-recurrence": this.createRecurrence.bind(this),
       "todo:update-recurrence": this.updateRecurrence.bind(this),
       "todo:delete-recurrence": this.deleteRecurrence.bind(this),

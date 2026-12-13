@@ -27,7 +27,11 @@ import type { SqliteRow } from "../../types/table";
 import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
 import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { asynchronousDatabaseCommand } from "../database-command";
+import {
+  asynchronousDatabaseCommand,
+  singleQueryCommand,
+  snapshotQueryCommand,
+} from "../database-command";
 import { prepareReplicaFileInput } from "../content-runtime/file-source-input";
 import {
   canonicalJson,
@@ -74,8 +78,8 @@ export default class PdfTable {
           return this.importPdf(db, { ...pdf, filePath });
         }
       ),
-      "get-pdf-by-id": this.getPdfById.bind(this),
-      "get-pdf-list": this.getPdfList.bind(this),
+      "get-pdf-by-id": singleQueryCommand(this.getPdfById.bind(this)),
+      "get-pdf-list": singleQueryCommand(this.getPdfList.bind(this)),
       "update-pdf": asynchronousDatabaseCommand(async (db: Database.Database, input: Pdf) => {
         const pdf = structuredClone(input);
         const witness = () => {
@@ -100,11 +104,11 @@ export default class PdfTable {
         return db.transaction(() => this.updatePdf(db, { ...pdf, filePath }))();
       }),
       "delete-pdf": asynchronousDatabaseCommand(this.removePdf.bind(this)),
-      "pdf:library": this.getPdfLibrary.bind(this),
+      "pdf:library": singleQueryCommand(this.getPdfLibrary.bind(this)),
       "pdf:record-open": this.recordOpen.bind(this),
       "pdf:record-page": this.recordPage.bind(this),
       "pdf:save-thumbnail": this.saveThumbnail.bind(this),
-      "pdf:list-related": this.listRelated.bind(this),
+      "pdf:list-related": snapshotQueryCommand(this.listRelated.bind(this)),
       "add-pdf-annotation": asynchronousDatabaseCommand(
         async (db: Database.Database, input: CreatePdfAnnotation) => {
           const prepared = await prepareReplicaAnnotationInput(db, input);
@@ -133,11 +137,11 @@ export default class PdfTable {
           return db.transaction(() => this.updatePdfAnnotation(db, prepared))();
         }
       ),
-      "get-pdf-annotations": this.getPdfAnnotations.bind(this),
+      "get-pdf-annotations": singleQueryCommand(this.getPdfAnnotations.bind(this)),
       "delete-pdf-annotation": this.removePdfAnnotation.bind(this),
       "add-pdf-bookmark": this.addPdfBookmark.bind(this),
       "update-pdf-bookmark": this.updatePdfBookmark.bind(this),
-      "get-pdf-bookmarks": this.getPdfBookmarks.bind(this),
+      "get-pdf-bookmarks": singleQueryCommand(this.getPdfBookmarks.bind(this)),
       "delete-pdf-bookmark": this.removePdfBookmark.bind(this),
       ...PdfMetaTable.getListenEvents(),
       "pdf:patch-meta": (db: Database.Database, request: { id: number; patch: PdfMetaPatch }) => {

@@ -1,3 +1,4 @@
+import { snapshotQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import type {
   DataTableView,
@@ -74,7 +75,7 @@ export default class DataTableViewTable {
       "data-table-view:update": this.update.bind(this),
       "data-table-view:delete": this.remove.bind(this),
       "data-table-view:reorder": this.reorder.bind(this),
-      "data-table-view:list-by-table": this.listByTableId.bind(this),
+      "data-table-view:list-by-table": snapshotQueryCommand(this.listByTableId.bind(this)),
     } as const;
   }
 

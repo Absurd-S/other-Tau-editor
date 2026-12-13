@@ -6,7 +6,7 @@ import type { VideoCaptions } from "@tau/plugins";
 import type { AudioNote, TranscriptSegment } from "@/types";
 import { isVideoNoteInsights } from "@/types/video-note";
 import Operation from "./operation";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 import { prepareReplicaMediaInput } from "../content-runtime/file-source-input";
 import { canonicalContractJson } from "@tau/db-schema/content-contracts";
 import AudioNoteItemTable from "./audio-note-item";
@@ -52,7 +52,7 @@ export default class AudioNoteTable {
           return db.transaction(() => this.create(db, prepared))();
         }
       ),
-      "get-audio-note-by-id": this.getById.bind(this),
+      "get-audio-note-by-id": singleQueryCommand(this.getById.bind(this)),
       "update-audio-note-meta": asynchronousDatabaseCommand(
         async (db: Database.Database, payload: { id: number; metaInfo: AudioNote["metaInfo"] }) => {
           const metaInfo = await prepareReplicaMediaInput(

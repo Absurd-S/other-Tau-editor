@@ -1,3 +1,4 @@
+import { singleQueryCommand } from "../database-command";
 import Database from "better-sqlite3";
 import type { HomeLayoutEntry } from "@/types/home-layout";
 
@@ -7,7 +8,7 @@ const MAX_ENTRIES = 500;
 export default class HomeLayoutTable {
   static getListenEvents() {
     return {
-      "home-layout:get": this.get.bind(this),
+      "home-layout:get": singleQueryCommand(this.get.bind(this)),
       "home-layout:save": this.save.bind(this),
     };
   }

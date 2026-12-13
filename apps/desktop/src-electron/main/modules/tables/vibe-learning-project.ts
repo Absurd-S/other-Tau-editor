@@ -1,5 +1,5 @@
 import { replicaDatabaseProfile } from "../database-replication/managed";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 import { prepareReplicaDescription } from "../content-runtime/inline-input";
 import Database from "better-sqlite3";
 import { basename, dirname, join } from "node:path";
@@ -40,8 +40,8 @@ export default class VibeLearningProjectTable {
           this.update(db, await prepareReplicaDescription(db, "vibe_learning_project", input))
       ),
       "vibe-learning-project:delete": asynchronousDatabaseCommand(this.remove.bind(this)),
-      "vibe-learning-project:get": this.getById.bind(this),
-      "vibe-learning-project:list": this.list.bind(this),
+      "vibe-learning-project:get": singleQueryCommand(this.getById.bind(this)),
+      "vibe-learning-project:list": singleQueryCommand(this.list.bind(this)),
       "vibe-learning-project:record-open": this.recordOpen.bind(this),
       "vibe-learning-project:source": this.sourceOf.bind(this),
     };

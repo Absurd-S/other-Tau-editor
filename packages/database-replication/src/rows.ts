@@ -302,6 +302,28 @@ export class ReplicaRows {
         if (scanned.has(owner) || !reads.has(ref.table)) continue;
         const partition = canonicalJson([owner, ref.table]);
         if (scanned.has(partition)) continue;
+        // 反向遍历只收必需引用。纯弱引用的读取方仍由提交时的行校验检查。
+        const table = this.profile.tables.find(table => table.name === owner);
+        if (
+          table &&
+          !table.fields.some(
+            field =>
+              field.reference?.table === ref.table ||
+              Object.values(field.reference?.variants ?? {}).includes(ref.table) ||
+              field.jsonReferences?.some(
+                reference =>
+                  reference.required !== false &&
+                  (reference.targetTable === ref.table ||
+                    Object.values(reference.variants ?? {}).includes(ref.table))
+              ) ||
+              field.codecReferences?.some(
+                reference => reference.required && reference.targetTable === ref.table
+              )
+          )
+        ) {
+          scanned.add(partition);
+          continue;
+        }
         const keys = admissions?.ownerKeys(owner, new Set([ref.table]));
         scanned.add(keys ? partition : owner);
         const rows = keys

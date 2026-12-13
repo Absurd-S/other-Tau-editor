@@ -20,7 +20,7 @@ import type {
 import { canonicalJson, sqlValue } from "@tau/db-schema/replication";
 import { prepareReplicaMediaSessionRemoval } from "../content-runtime/file-source-input";
 import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication";
-import { asynchronousDatabaseCommand } from "../database-command";
+import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 import type { NativeScalar } from "../database-replication/driver";
 
 type DeletedSession = Pick<ChatSessionRow, "id" | "scope" | "sessionFile">;
@@ -77,8 +77,8 @@ export default class ChatSessionTable {
       "chat-session:create": this.create.bind(this),
       "chat-session:update": this.update.bind(this),
       "chat-session:delete": asynchronousDatabaseCommand(this.remove.bind(this)),
-      "chat-session:get": this.getById.bind(this),
-      "chat-session:list": this.list.bind(this),
+      "chat-session:get": singleQueryCommand(this.getById.bind(this)),
+      "chat-session:list": singleQueryCommand(this.list.bind(this)),
       "chat-session:pin": this.pin.bind(this),
       "chat-session:unpin": this.unpin.bind(this),
     };

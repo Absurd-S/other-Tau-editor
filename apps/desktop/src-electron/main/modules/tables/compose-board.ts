@@ -6,6 +6,7 @@
  * 正文已不存在的孤儿素材板在连库时对账清理。
  */
 
+import { singleQueryCommand } from "../database-command";
 import type Database from "better-sqlite3";
 import { isContentEntityReference } from "@tau/db-schema/content-identities";
 import { reportStoredJsonFailure } from "../../utils/stored-json";
@@ -65,7 +66,7 @@ const contentIdOf = (raw: unknown) => {
 export default class ComposeBoardTable {
   static getListenEvents() {
     return {
-      "compose-board:get": this.get.bind(this),
+      "compose-board:get": singleQueryCommand(this.get.bind(this)),
       "compose-board:ensure": this.ensure.bind(this),
       "compose-board:set-intent": this.setIntent.bind(this),
       "compose-board:dismiss": this.dismiss.bind(this),
