@@ -106,7 +106,7 @@
 
 `publication-queue` 的 `isReplicaFieldPublished` 供类型宿主在已核验的同一事务快照中查询字段发布依据。它核对当前字段的全部事件贡献，区分已接收／封存、仍待发布和仅有初始基线的状态；不把缺少pending行当作本机已经发布的证明。宿主继续负责资源、意图和历史准备，通用提供方不判断业务拥有者。
 
-WASM可选私有文件规划使用`WasmReplicaRuntime.create({wasmUrl, planningDirectory})`与`openFile(chunks, {bytes, sha256})`。分片最多512KiB，完整校验后才返回同一`ReplicaDriver`；文件仅作隔离规划，原生库仍负责耐久提交。关闭所有driver后调用`closePlanningFiles()`释放所属私有目录；活动连接不能提前删除。普通移动捕获和接收使用 `openPages(source, file)`，宿主提供同一版本的只读页和私有改动文件。页分叉只共享已提交的私有页，宿主须在复用前检查原版本仍可读取。端口不开放主机路径。
+文件规划通过 `WasmReplicaRuntime.create({ wasmUrl, planningDirectory })` 安装 OPFS SAH 池，或通过 `install(sqlite)` 注入独占的 `ReplicaPlanningFiles`。两种入口互斥。驱动使用同步连接、文件释放和异步导入端口。首次加入可选用 `beginJoin` 在隔离规划开始前冻结输入，输出仍须是可反复核验的已封口 SQLite 变化流。缺少同构表时保留原来的增量捕获。`openFile(chunks, { bytes, sha256 })` 以最多 512 KiB 的分片校验完整长度、SHA-256 和 UTF-8 SQLite 头。宿主支持 `importSnapshot` 且提供所属快照 ID 时，先读取文件头，再由宿主复制并复核整个文件。fork 和 scratch 沿用同一存储。关闭所有 driver 后调用 `closePlanningFiles()`，活动连接不能提前删除。主库提交继续由原生宿主控制。普通移动捕获和接收使用 `openPages(source, file)`，宿主提供同一版本的只读页和私有改动文件。页分叉只共享已提交的私有页，宿主须在复用前检查原版本仍可读取。端口不开放主机路径。
 
 `CapturedSourceAccess.openSnapshot`与`PlannedReplicaAccess.openSnapshot`可直接返回带原水位的隔离`ReplicaDriver`，供文件规划使用；不提供时沿用原有内存映像工厂。共用引擎负责作用域检查失败时关闭隔离连接，宿主负责快照字节完整性与原生资源释放。捕获规划的内部调用同样转交此端口，不能因包装层丢失文件能力。
 

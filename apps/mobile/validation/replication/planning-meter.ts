@@ -1,3 +1,4 @@
+import type { FileRequest } from "../../src/services/replica-worker/native-vfs";
 import { ReplicaRows as MeterRows } from "@tau/database-replication/rows";
 import { WasmReplicaRuntime as MeterRuntime } from "@tau/database-replication/wasm";
 
@@ -175,12 +176,36 @@ export function installPlanningMeter(prefetch: boolean, auditRows?: number) {
       return count;
     });
   }
+  // tauplan 临时文件流量与 taupages 主库读取分账。
+  const commands = new WeakMap<XMLHttpRequest, FileRequest>();
+  const sizes = new Map<string, number>();
+  const setHeader = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    if (name.toLowerCase() === "x-tau-plan") commands.set(this, JSON.parse(value)[1]);
+    setHeader.call(this, name, value);
+  };
   const send = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send = function (...args) {
     const start = performance.now();
     const result = Reflect.apply(send, this, args);
     usage.bridgeMs += performance.now() - start;
     usage.calls++;
+    const command = commands.get(this);
+    if (command) {
+      if (this.status !== 200) return result;
+      if (command.op === "write") {
+        const bytes = (args[0] as Uint8Array).byteLength;
+        usage.writes += bytes;
+        sizes.set(command.id, Math.max(sizes.get(command.id) ?? 0, command.offset + bytes));
+      } else if (command.op === "truncate" || command.op === "import") {
+        sizes.set(command.id, command.size);
+      } else if (command.op === "dispose") sizes.delete(command.id);
+      usage.peak = Math.max(
+        usage.peak,
+        [...sizes.values()].reduce((a, b) => a + b, 0)
+      );
+      return result;
+    }
     if (this.status === 200) usage.original += this.response?.byteLength || 0;
     if (this.status === 409) usage.staleReads++;
     return result;

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { mountStorage, restrictWorker } from "./native-storage-validation";
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { execFileSync } from "node:child_process";
@@ -297,6 +298,7 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
       }
     }
     const native = nativeResourcePort(root, join(root, "native.log"), {
+      executable: process.env.TAU_NATIVE_RESOURCE_EXECUTABLE,
       test: "database::capture::tests::native_capture_ports",
       environment: { TAU_NATIVE_CAPTURE_DB: file },
       marker: "TAU_NATIVE_CAPTURE_REPLY:",
@@ -444,6 +446,7 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
           {
             name: "full-library-upgrade-native",
             configureServer(current) {
+              mountStorage(current, () => native);
               current.middlewares.use((request, response, next) => {
                 if (request.url !== "/replica-native") {
                   next();
@@ -482,6 +485,8 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
           },
         ],
         server: {
+          hmr: false,
+          watch: null,
           host: "127.0.0.1",
           port: 0,
           ...(relay ? { proxy: { "/objects": relay.url, "/changes": relay.url } } : {}),
@@ -495,6 +500,7 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
         channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
       });
       const page = browser.pages()[0] ?? (await browser.newPage());
+      await restrictWorker(page, site);
       const errors: string[] = [];
       page.on("pageerror", error => errors.push(error.message));
       page.on("console", message => {
@@ -678,6 +684,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_COMPLETED_RUN)(
     }
     const file = join(root, "main.db"),
       native = nativeResourcePort(root, join(root, "completed-verification-native.log"), {
+        executable: process.env.TAU_NATIVE_RESOURCE_EXECUTABLE,
         test: "database::capture::tests::native_capture_ports",
         environment: { TAU_NATIVE_CAPTURE_DB: file },
         marker: "TAU_NATIVE_CAPTURE_REPLY:",

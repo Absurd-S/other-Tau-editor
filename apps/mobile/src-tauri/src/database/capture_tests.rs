@@ -440,6 +440,24 @@ fn native_capture_ports() {
             .as_str()
             .ok_or("action missing")?
         {
+            "storageServer" => Ok(json!(super::super::replica_storage::validation::serve()?)),
+            "storage" => super::super::replica_storage::session(
+                &path.with_extension("storage"),
+                "main",
+                serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?,
+            ),
+            "storageIo" => {
+                let bytes = STANDARD
+                    .decode(input["bytes"].as_str().unwrap_or(""))
+                    .map_err(|e| e.to_string())?;
+                let result = super::super::replica_storage::execute(
+                    "main",
+                    input["token"].as_str().unwrap_or(""),
+                    serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?,
+                    &bytes,
+                )?;
+                Ok(json!(STANDARD.encode(result)))
+            }
             "failJoinCommit" => {
                 join_commit_failure = true;
                 Ok(json!(true))

@@ -25,18 +25,11 @@ import { canonicalJson, type LogicalRow } from "@tau/db-schema/replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import type { ReplicaInvoke } from "../replica-capture";
 import { createMobileCapturePlanner } from "../replica-capture";
-import {
-  commitMobileBootstrapChanges,
-  createMobileChangesetSpools,
-  openMobileJoinPages,
-} from "../replica-changeset-transfer";
+import { commitMobileBootstrapChanges } from "../replica-changeset-transfer";
 import { mobileReplicaCodecs } from "../replica-codecs";
 import { mobileContentReplicaProjection } from "../replica-content-projection";
 import { createMobileReplicaEndpoint } from "../replica-endpoint";
-import {
-  observeMobileReplicaFileSnapshot,
-  replicaPlanningDirectory,
-} from "../replica-file-snapshot";
+import { observeMobileReplicaFileSnapshot } from "../replica-file-snapshot";
 import type {
   MobileReplicaLiveRoots,
   MobileReplicaResourcePins,
@@ -44,10 +37,11 @@ import type {
   WorkerReplicaCall,
   WorkerReplicaReply,
 } from "./protocol";
+import { openPlanningStorage, type MobilePlanningStorage } from "./storage";
 import { upgradeMobileReplica } from "./upgrade";
 
 let diagnostics: ReplicaDiagnostics | undefined;
-let openRollupPages: (() => ReturnType<typeof openMobileJoinPages>) | undefined;
+let openRollupPages: MobilePlanningStorage["pages"] | undefined;
 let endpoint: Awaited<ReturnType<typeof createMobileReplicaEndpoint>> | undefined;
 let queue: Promise<unknown> = Promise.resolve();
 let nativeId = 0,
@@ -76,7 +70,9 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
   if (request.method === "upgrade") {
     if (endpoint || typeof document !== "undefined")
       throw new Error("REPLICA_WORKER_REQUIRED: 升级要求独立规划线程");
-    return upgradeMobileReplica(request.input, transport);
+    return upgradeMobileReplica(request.input, transport, event =>
+      post({ type: "diagnostic", event })
+    );
   }
   if (request.method === "open" || request.method === "bootstrap") {
     if (endpoint) throw new Error("REPLICA_OPEN: 工作线程已经持有资料库");
@@ -150,16 +146,12 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
           : {}),
       },
     };
-    const planningRuntime = await WasmReplicaRuntime.create({
-      wasmUrl,
-      planningDirectory: replicaPlanningDirectory(scope),
-    });
+    const storage = await openPlanningStorage(scope, transport, diagnostics);
+    const planningRuntime = storage.runtime;
     if (options.bootstrap === "create" || options.bootstrap === "join") {
-      const changes = await createMobileChangesetSpools(scope);
+      const changes = await storage.spools();
       const cache =
-        options.bootstrap === "join"
-          ? await openMobileJoinPages(scope).catch(() => undefined)
-          : undefined;
+        options.bootstrap === "join" ? await storage.pages().catch(() => undefined) : undefined;
       const fetchJoinObject = (name: string) =>
         boundary<Uint8Array | undefined>(id => ({ type: "checkpoint", id, name }));
       const verifyJoin = () => boundary<void>(id => ({ type: "joinSchema", id }));
@@ -177,6 +169,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
                 transport
               ),
             changes: {
+              beginJoin: planningRuntime.storage?.beginJoin,
               create: changes.create,
               commit: async input => {
                 post({ type: "progress", progress: { stage: "installing" } });
@@ -272,7 +265,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
           capturedOptions,
           () => undefined,
           transport,
-          planningRuntime
+          storage
         );
         return capture.planner;
       },
@@ -282,13 +275,13 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       capturedOptions,
       () => undefined,
       transport,
-      planningRuntime,
+      storage,
       {
         live: () => boundary<MobileReplicaLiveRoots>(id => ({ type: "retentionLive", id })),
         pins: () => boundary<MobileReplicaResourcePins>(id => ({ type: "retentionPins", id })),
       }
     );
-    openRollupPages = () => openMobileJoinPages(scope, "rollup");
+    openRollupPages = () => storage.pages("rollup");
     endpoint.endpoint.onCommitted(change => post({ type: "committed", change }));
     return {
       configuration: endpoint.endpoint.configuration,

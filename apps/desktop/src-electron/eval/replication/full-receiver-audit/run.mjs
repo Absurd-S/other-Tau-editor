@@ -14,6 +14,7 @@ const physicalPrepared = process.argv[2] === "--physical-prepared";
 const physicalOnly = process.argv[2] === "--physical" || physicalPrepared;
 const negativeControls = process.argv[2] === "--negative-controls";
 const localScopeControls = process.argv[2] === "--local-scope-controls";
+const constructedReceiver = process.argv[2] === "--constructed-receiver";
 const historyConstructed = process.argv[2] === "--history-constructed";
 const historyScoped = process.argv[2] === "--history-scoped" || historyConstructed;
 const historyOnly = process.argv[2] === "--history" || historyScoped;
@@ -23,7 +24,8 @@ const nativeMode = ["--native-history", "--native-resources", "--typed-plugin"].
 const typedPlugin = process.argv[2] === "--typed-plugin";
 const legacyMetadata = process.argv[2] === "--legacy-metadata";
 const metadataOnly = process.argv[2] === "--metadata";
-const fullBusiness = process.argv[2] === "--full-business";
+const constructedBusiness = process.argv[2] === "--constructed-business";
+const fullBusiness = process.argv[2] === "--full-business" || constructedBusiness;
 const phoneCapacity = process.argv[2] === "--phone-capacity";
 const pluginSdk = process.argv[2] === "--plugin-sdk";
 const chatSession = process.argv[2] === "--chat-session";
@@ -35,12 +37,22 @@ const partial =
   legacyMetadata ||
   metadataOnly;
 const args = process.argv
-  .slice(partial || nativeMode || fullBusiness || phoneCapacity || pluginSdk || chatSession ? 3 : 2)
+  .slice(
+    partial ||
+      nativeMode ||
+      fullBusiness ||
+      phoneCapacity ||
+      pluginSdk ||
+      chatSession ||
+      constructedReceiver
+      ? 3
+      : 2
+  )
   .map(file => resolve(file));
 assert.equal(
   args.length,
   physicalPrepared || historyScoped ? 4 : partial ? 3 : 1,
-  "Expected receiver root; --physical/--history/--negative-controls/--local-scope-controls/--legacy-metadata/--metadata source target output; --physical-prepared source target output preparation-manifest; --history-scoped/--history-constructed source target output physical-proof; --native-history/--native-resources/--typed-plugin/--full-business/--phone-capacity/--plugin-sdk/--chat-session output"
+  "Expected receiver root or --constructed-receiver root; --physical/--history/--negative-controls/--local-scope-controls/--legacy-metadata/--metadata source target output; --physical-prepared source target output preparation-manifest; --history-scoped/--history-constructed source target output physical-proof; --native-history/--native-resources/--typed-plugin/--full-business/--constructed-business/--phone-capacity/--plugin-sdk/--chat-session output"
 );
 const output = join(
   physicalOnly || legacyMetadata || metadataOnly ? dirname(args[2]) : partial ? args[2] : args[0],
@@ -134,7 +146,13 @@ writeFileSync(declarations, JSON.stringify(materials, null, 2) + "\n");
 const command = chatSession
   ? [join(directory, "chat-session.py"), args[0], declarations]
   : fullBusiness
-    ? [join(directory, "full-business.cjs"), args[0], declarations, support]
+    ? [
+        join(directory, "full-business.cjs"),
+        args[0],
+        declarations,
+        support,
+        ...(constructedBusiness ? ["--constructed-library"] : []),
+      ]
     : phoneCapacity
       ? [join(directory, "phone-capacity.py"), args[0], declarations, support]
       : pluginSdk
@@ -172,7 +190,13 @@ const command = chatSession
                         declarations,
                         ...(localScopeControls ? ["--local-scope"] : []),
                       ]
-                    : [join(directory, "audit.py"), args[0], declarations, support];
+                    : [
+                        join(directory, "audit.py"),
+                        args[0],
+                        declarations,
+                        support,
+                        ...(constructedReceiver ? ["--constructed-library"] : []),
+                      ];
 const result = spawnSync(
   historyOnly || nativeMode || fullBusiness || metadataOnly ? process.execPath : "python3",
   command,

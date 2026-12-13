@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { mkdirSync, writeFileSync, createReadStream, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync, createReadStream, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { join, resolve, relative, isAbsolute } from "node:path";
@@ -25,6 +25,7 @@ import {
   startLocalReplicaRelay,
   LoopbackReplicaProvider,
 } from "../../main/modules/database-replication/local-relay";
+import { mountStorage, restrictWorker } from "./native-storage-validation";
 import { nativeResourcePort } from "./native-resource-port";
 import type { MobileJoinFixture } from "../../../../mobile/validation/replication/join-fixture";
 import type {
@@ -41,7 +42,7 @@ import {
   readMainReplicaProfilePath,
 } from "@tau/database-replication/main/profile-material";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
-import { ReplicaRows } from "@tau/database-replication/rows";
+import { nativeRowReader } from "./table-reference-fixture";
 import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
 import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import { replicaMetadataStorageReady } from "@tau/database-replication/metadata-maintenance";
@@ -173,6 +174,10 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
         {
           name: "join-native-validation",
           configureServer(current) {
+            mountStorage(current, () => {
+              if (!active) throw new Error("inactive validation peer");
+              return active.port;
+            });
             current.middlewares.use((request, response, next) => {
               const match =
                 /^\/replica-native\/(dirty|pending|different|race|forged|scope-forged|faults)$/.exec(
@@ -241,6 +246,7 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
       ],
       server: {
         hmr: false,
+        watch: null,
         host: "127.0.0.1",
         port: 0,
         fs: { allow: [resolve("../..")] },
@@ -259,6 +265,7 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
         channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
       });
       const page = await browser.newPage();
+      await restrictWorker(page, site);
       const errors: string[] = [];
       page.on("pageerror", error => errors.push(error.message));
       await page.goto(`http://127.0.0.1:${address.port}/validation/replication/join.html`);
@@ -491,6 +498,10 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
         {
           name: "candidate-native-validation",
           configureServer(current) {
+            mountStorage(current, () => {
+              if (!active) throw new Error("inactive validation peer");
+              return active.port;
+            });
             current.middlewares.use((request, response, next) => {
               if (/^\/(objects|changes)(\/|\?|$)/.test(request.url ?? ""))
                 objectRequests.push({ method: request.method ?? "", path: request.url ?? "" });
@@ -583,6 +594,7 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
       ],
       server: {
         hmr: false,
+        watch: null,
         host: "127.0.0.1",
         port: 0,
         fs: { allow: [resolve("../..")] },
@@ -603,6 +615,7 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
         channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
       });
       const page = await browser.newPage();
+      await restrictWorker(page, site);
       const errors: string[] = [];
       page.on("pageerror", error => errors.push(error.message));
       for (const name of names) {
@@ -972,6 +985,7 @@ it.runIf(
     const candidate = join(receiver, "replica-candidates", "candidate-clean", "data.db");
     const openCandidate = () =>
       nativeResourcePort(receiver, join(directory, "candidate-native.log"), {
+        executable: process.env.TAU_NATIVE_RESOURCE_EXECUTABLE,
         test: "database::replica_library::tests::native_replica_library_ports",
         environment: {},
         marker: "TAU_NATIVE_CANDIDATE_REPLY:",
@@ -987,7 +1001,8 @@ it.runIf(
         new LoopbackReplicaProvider(relay.url, relay.token),
         mainPublishedEventRoots({ source: state.source_id, epoch: state.epoch }, first)
       );
-      const site = join(directory, "site");
+      // 保留中断现场的旧构建，重开只装载本轮 Worker。
+      const site = join(directory, resume ? `site-${randomUUID()}` : "site");
       await build({
         configFile: false,
         root: resolve("../mobile"),
@@ -1012,6 +1027,10 @@ it.runIf(
           {
             name: "full-library-join-native",
             configureServer(current) {
+              mountStorage(current, () => {
+                if (!port) throw new Error("full join native port is closed");
+                return port;
+              });
               current.middlewares.use((request, response, next) => {
                 if (!["/candidate-native/clean", "/replica-native"].includes(request.url ?? "")) {
                   next();
@@ -1043,6 +1062,7 @@ it.runIf(
                         stage === "candidate"
                           ? openCandidate()
                           : nativeResourcePort(receiver, join(directory, "receiver-native.log"), {
+                              executable: process.env.TAU_NATIVE_RESOURCE_EXECUTABLE,
                               test: "database::capture::tests::native_capture_ports",
                               environment: { TAU_NATIVE_CAPTURE_DB: target },
                               marker: "TAU_NATIVE_CAPTURE_REPLY:",
@@ -1104,6 +1124,11 @@ it.runIf(
         channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
       });
       const page = await browser.newPage();
+      await restrictWorker(page, site);
+      page.on("console", message => {
+        if (message.text().startsWith("[replica:"))
+          appendFileSync(join(directory, "worker-diagnostics.log"), message.text() + "\n");
+      });
       const errors: string[] = [];
       page.on("pageerror", error => errors.push(error.message));
       const fixture: MobileCandidateFixture = {
@@ -1119,6 +1144,7 @@ it.runIf(
           ...(history ? { schemaHistory: history.hash } : {}),
         }),
         policies: audit.policies,
+        incompatiblePolicies: { ...audit.policies, home_panel_layout: { scope: "local" } },
         relayUrl: origin,
         relayToken: relay.token,
       };
@@ -1156,6 +1182,7 @@ it.runIf(
       await stop();
       stage = "receive";
       port = nativeResourcePort(receiver, join(directory, "receiver-native.log"), {
+        executable: process.env.TAU_NATIVE_RESOURCE_EXECUTABLE,
         test: "database::capture::tests::native_capture_ports",
         environment: { TAU_NATIVE_CAPTURE_DB: target },
         marker: "TAU_NATIVE_CAPTURE_REPLY:",
@@ -1163,7 +1190,14 @@ it.runIf(
       await page.goto(`${origin}/validation/replication/index.html`);
       await page.waitForFunction(() => typeof window.runReplicationUpgrade === "function");
       expect(report.validationTimedOut).not.toBe(true);
+      const resourceIds = source
+        .prepare(
+          "SELECT blob_id FROM resource_local_files WHERE blob_id NOT IN (SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL) ORDER BY blob_id"
+        )
+        .pluck()
+        .all() as string[];
       const received = await page.evaluate(input => window.runReplicationUpgrade(input), {
+        resourceIds,
         registration: installed.registration,
         policies: audit.policies,
         relayToken: relay.token,
@@ -1181,19 +1215,30 @@ it.runIf(
       stage = "verify";
       const db = new Database(target, { readonly: true, fileMustExist: true });
       try {
-        const digest = (connection: Database.Database) => {
+        const previous = await Promise.all(
+          path.steps.slice(0, -1).map(step => recoverMainReplicaProfile(source, step.profile))
+        );
+        const digest = async (connection: Database.Database) => {
           const hash = createHash("sha256");
           let count = 0;
-          for (const page of new ReplicaRows(connection, profile).currentPages())
+          for (const page of nativeRowReader(
+            connection,
+            profile,
+            audit.policies,
+            previous
+          ).currentPages()) {
             for (const row of page) {
               hash.update(canonicalJson(row) + "\n");
               count++;
             }
+            // 大库对账不要阻塞评测进程接收心跳和采样。
+            await new Promise<void>(resolve => setImmediate(resolve));
+          }
           expect(count).toBeGreaterThan(600000);
           return { rows: count, sha256: hash.digest("hex") };
         };
-        const expected = digest(source);
-        expect(digest(db)).toEqual(expected);
+        const expected = await digest(source);
+        expect(await digest(db)).toEqual(expected);
         report.logicalState = expected;
         expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
         expect(db.pragma("foreign_key_check")).toEqual([]);

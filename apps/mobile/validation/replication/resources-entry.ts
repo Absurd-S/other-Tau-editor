@@ -4,6 +4,7 @@ import {
   restoreMobileReplicaRegistration,
 } from "../../src/services/replica-registration";
 import { setActiveDatabase, databaseReplacementState } from "../../src/services/database-runtime";
+import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
 import { ReplicaRegistrations } from "@tau/database-replication/registration";
 import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
 import type { MobileCaptureScope, ReplicaInvoke } from "../../src/services/replica-capture";
@@ -46,8 +47,12 @@ function registrationStore() {
     },
   }));
 }
+// 完整主库可以正常登记。负例在声明缺表时仍须拒绝，不能写入意图或主库。
+const incompleteProfile: typeof requireMainReplicationPolicies = catalog =>
+  requireMainReplicationPolicies(catalog.filter(table => table.name !== "library_identity"));
 async function expectFullGate(run: () => Promise<unknown>) {
   const before = await native<{ stamp: string }>({ action: "snapshot" });
+  const registration = await registrationStore().readGeneration(generation);
   let refused = false;
   try {
     await run();
@@ -56,6 +61,11 @@ async function expectFullGate(run: () => Promise<unknown>) {
     refused = true;
   }
   if (!refused) throw new Error("ordinary full-library gate did not reject enrollment");
+  if (
+    JSON.stringify(await registrationStore().readGeneration(generation)) !==
+    JSON.stringify(registration)
+  )
+    throw new Error("incompatible catalog changed registration");
   if ((await native<{ stamp: string }>({ action: "snapshot" })).stamp !== before.stamp)
     throw new Error("ordinary full-library gate changed the original database");
 }
@@ -76,7 +86,9 @@ const transport: ReplicaInvoke = async <T>(
 ): Promise<T> => {
   nativeCalls++;
   const snapshots: Record<string, string> = {
+    replica_storage: "storage",
     replica_snapshot_open: "snapshotOpen",
+    replica_snapshot_receipt: "snapshotReceipt",
     replica_snapshot_read: "snapshotRead",
     replica_snapshot_release: "snapshotRelease",
     replica_snapshot_check: "snapshotCheck",
@@ -166,7 +178,7 @@ const transport: ReplicaInvoke = async <T>(
   );
 };
 
-Object.assign(window, {
+const bridge = {
   __TAURI_INTERNALS__: {
     async invoke(command: string, args: Record<string, unknown>) {
       if (command === "database_generation") {
@@ -230,7 +242,10 @@ Object.assign(window, {
       return transport(command, args as { payload: unknown });
     },
   },
-});
+};
+const internals = Reflect.get(window, "__TAURI_INTERNALS__");
+if (internals) Object.assign(internals, bridge.__TAURI_INTERNALS__);
+else Object.assign(window, bridge);
 
 const resourceBrowser = {
   async editContent(contentId: number, text: string, reference: string) {
@@ -354,7 +369,7 @@ const resourceBrowser = {
   async enroll(input: { scope: MobileCaptureScope; options: WorkerReplicaOptions }) {
     setActiveDatabase(input.scope.database);
     generation = input.scope.configuration.generation;
-    const request = (policies?: () => typeof input.options.policies) =>
+    const request = (policies?: typeof requireMainReplicationPolicies) =>
       requestMobileReplicaRegistration({
         context: {
           database: input.scope.database,
@@ -369,8 +384,8 @@ const resourceBrowser = {
         transport,
         policies,
       });
-    await expectFullGate(() => request());
-    const saved = await request(() => input.options.policies);
+    await expectFullGate(() => request(incompleteProfile));
+    const saved = await request();
     ordinaryRegistrationEnrolled = true;
     return saved;
   },
@@ -450,7 +465,7 @@ const resourceBrowser = {
     if (input.ordinaryRegistration) {
       setActiveDatabase(input.scope.database);
       generation = input.scope.configuration.generation;
-      const restore = (policies?: () => typeof input.options.policies) =>
+      const restore = (policies?: typeof requireMainReplicationPolicies) =>
         restoreMobileReplicaRegistration({
           context: {
             database: input.scope.database,
@@ -463,8 +478,8 @@ const resourceBrowser = {
           transport,
           policies,
         });
-      await expectFullGate(() => restore());
-      host = await restore(() => input.options.policies);
+      await expectFullGate(() => restore(incompleteProfile));
+      host = await restore();
       if (!host) throw new Error("ordinary mobile registration absent");
       ordinaryRegistrationRestored = true;
     } else host = new MobileReplicaHost(registration, check, transport);

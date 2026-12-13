@@ -37,6 +37,12 @@ import {
 } from "@tau/db-schema/replication";
 import { bytesHash } from "@tau/database-replication/transport";
 import { startLocalReplicaRelay } from "../../main/modules/database-replication/local-relay";
+import {
+  baselineWorker,
+  mountStorage,
+  restrictWorker,
+  workerRestriction,
+} from "./native-storage-validation";
 import { nativeResourcePort } from "./native-resource-port";
 import type { BrowserReplicaFixture } from "../../../../mobile/validation/replication/browser-entry";
 
@@ -96,10 +102,35 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
           }
         : undefined;
     source.close();
+    const native = process.env.TAU_FILE_NATIVE
+      ? nativeResourcePort(directory, join(directory, "native.log"), {
+          test: "database::capture::tests::native_capture_ports",
+          environment: { TAU_NATIVE_CAPTURE_DB: join(directory, "isolated.db") },
+          marker: "TAU_NATIVE_CAPTURE_REPLY:",
+        })
+      : undefined;
+    const scope = {
+      database: "library",
+      configuration: {
+        generation: "generation",
+        sourceId: "fixture",
+        actor: "files",
+        epoch: "fixture",
+        profileHash: "0".repeat(64),
+        tables: [],
+      },
+    };
+    const task = randomUUID();
+    const storagePort = await native?.request<number>({ action: "storageServer" });
+    const session = await native?.request<{ token: string }>({
+      action: "storage",
+      payload: { command: "open", scope, task, protocol: 1 },
+    });
     const site = join(directory, "site");
     await build({
       configFile: false,
       root: resolve("../mobile"),
+      ...baselineWorker(),
       logLevel: "error",
       build: {
         outDir: site,
@@ -155,6 +186,8 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
         bytes,
         sha256,
         tables,
+        lease: session ? { ...session, url: `http://127.0.0.1:${storagePort}/io` } : undefined,
+        auto: process.env.TAU_FILE_NATIVE === "auto",
         coldReplay: process.env.TAU_WASM_FILE_COLD_REPLAY === "1",
         ...(process.env.TAU_WASM_FILE_METADATA_BENCH
           ? {
@@ -197,8 +230,9 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
             sha256,
             ...result,
             sourceUnchanged: true,
+            backend: process.env.TAU_FILE_NATIVE || "opfs",
             scope:
-              "actual Chrome dedicated worker private SQLite files; native snapshot/bootstrap integration still pending",
+              "Chrome Worker file contract including rejected import, valid import and integrity scan",
           },
           null,
           2
@@ -206,6 +240,8 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
       );
       console.info("[wasm-file-planning]", directory);
     } finally {
+      await native?.request({ action: "storage", payload: { command: "close", scope, task } });
+      await native?.close();
       await browser?.close();
       await server.close();
     }
@@ -270,10 +306,13 @@ it.runIf(process.env.TAU_JOIN_CACHE_BROWSER === "1")(
 );
 
 it.runIf(process.env.TAU_WASM_BROWSER === "1")(
-  "实际Chromium运行WASM规划器并确认Rust原生捕获，三端HTTP和完整重放保留并发输入",
+  process.env.TAU_STORAGE_ACTIVATION === "1"
+    ? "独立新库启用后真实主库已登记且快照与变化流已释放"
+    : "实际Chromium运行WASM规划器并确认Rust原生捕获，三端HTTP和完整重放保留并发输入",
   async () => {
     const directory = resolve("../../output/replica-business/wasm-browser", randomUUID());
     mkdirSync(directory, { recursive: true });
+    const activation = process.env.TAU_STORAGE_ACTIVATION === "1";
     const productionBuild = process.env.TAU_WASM_BROWSER_PRODUCTION === "1";
     const site = productionBuild ? join(directory, "site") : resolve("../mobile");
     if (productionBuild)
@@ -284,7 +323,10 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         build: {
           outDir: site,
           rolldownOptions: {
-            input: resolve("../mobile/validation/replication/index.html"),
+            input: resolve(
+              "../mobile/validation/replication",
+              activation ? "business.html" : "index.html"
+            ),
             output: { strictExecutionOrder: true },
           },
         },
@@ -338,7 +380,12 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       plugins: [
         {
           name: "native-replica-validation",
+          transform(code, id) {
+            if (!productionBuild && id.includes("/replica-worker/runtime.worker.ts"))
+              return workerRestriction() + "\n" + code;
+          },
           configureServer(current) {
+            mountStorage(current, () => port);
             current.middlewares.use((request, response, next) => {
               if (request.url !== "/replica-native") {
                 next();
@@ -353,7 +400,13 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
                     payload?: { command?: string };
                   };
                   let result: unknown;
-                  if (input.action === "reopen") {
+                  if (
+                    !port.running &&
+                    input.action === "storage" &&
+                    input.payload?.command === "close"
+                  )
+                    result = null;
+                  else if (input.action === "reopen") {
                     await port.close().catch(error => {
                       if (!(error instanceof Error) || !error.message.includes("exited 95"))
                         throw error;
@@ -384,6 +437,8 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         },
       ],
       server: {
+        watch: null,
+        hmr: false,
         host: "127.0.0.1",
         port: 0,
         fs: { allow: [resolve("../..")] },
@@ -423,6 +478,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         channel: process.env.TAU_BROWSER_CHANNEL ?? "msedge",
       });
       const page = await browser.newPage();
+      await restrictWorker(page, productionBuild ? site : undefined);
       const errors: string[] = [];
       page.on("pageerror", error => errors.push(error.message));
       page.on("console", message =>
@@ -432,6 +488,45 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         if (frame === page.mainFrame())
           appendFileSync(join(directory, "browser.log"), `navigation ${frame.url()}\n`);
       });
+      if (activation) {
+        await page.goto(`http://127.0.0.1:${address.port}/validation/replication/business.html`);
+        const scope = { database: "library", configuration };
+        const samples = join(directory, "activation.jsonl");
+        console.info("activation-samples", samples);
+        for (let i = 0; i < 5; i++) {
+          await port.close();
+          const sampleFile = join(directory, `activation-${i}.db`);
+          await db.backup(sampleFile);
+          port = nativeResourcePort(directory, join(directory, "native.log"), {
+            test: "database::capture::tests::native_capture_ports",
+            environment: { TAU_NATIVE_CAPTURE_DB: sampleFile },
+            marker: "TAU_NATIVE_CAPTURE_REPLY:",
+          });
+          const observe = () =>
+            port.request<{ status: string }>({ action: "bootstrapObserve", scope });
+          expect((await observe()).status).toBe("snapshot");
+          const timing = await page.evaluate(input => window.mobileBusiness.activate(input), {
+            scope,
+            options: { policies },
+          });
+          expect((await observe()).status).toBe("ready");
+          expect(await port.request({ action: "snapshotInventory" })).toBe(0);
+          expect(await port.request({ action: "bootstrapStreamInventory" })).toBe(0);
+          const replica = new Database(sampleFile, { readonly: true, fileMustExist: true });
+          try {
+            expect(replica.pragma("integrity_check", { simple: true })).toBe("ok");
+            expect(replica.pragma("foreign_key_check")).toEqual([]);
+            expect(
+              replica.prepare("SELECT * FROM browser_facts ORDER BY id").safeIntegers().all()
+            ).toEqual(db.prepare("SELECT * FROM browser_facts ORDER BY id").all());
+          } finally {
+            replica.close();
+          }
+          appendFileSync(samples, JSON.stringify({ i, ...timing }) + "\n");
+        }
+        expect(errors).toEqual([]);
+        return;
+      }
       await page.goto(`http://127.0.0.1:${address.port}/validation/replication/index.html`);
       await page.waitForFunction(
         () => typeof window.runReplicationBrowser === "function",

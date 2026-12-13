@@ -44,7 +44,12 @@ fn native_replica_library_ports() {
             break;
         }
         let result: Result<serde_json::Value, String> = (|| {
-            let owner = "candidate-native";
+            let owner = "main";
+            if input["action"] == "storageServer" {
+                return Ok(serde_json::json!(
+                    super::super::replica_storage::validation::serve()?
+                ));
+            }
             if input["action"] == "publishedPath" {
                 let name = input["database"].as_str().ok_or("database missing")?;
                 return serde_json::to_value(crate::setting::resolve_database_path_at(
@@ -348,7 +353,7 @@ fn candidate_lease_preserves_cas_connection_and_stale_close_cannot_release_succe
             .unwrap(),
         token
     );
-    bootstrap::release_window(&owner).unwrap();
+    bootstrap::release_window(&owner, std::time::Instant::now()).unwrap();
     assert!(bootstrap::with_lease(&fixture.0, &owner, &next, |_, _| Ok(())).is_err());
 }
 
@@ -369,7 +374,7 @@ fn candidate_lease_refuses_replaced_file_even_when_copied_generation_matches() {
             .unwrap_err()
             .contains("DATABASE_REPLACED")
     );
-    bootstrap::release_window(&owner).unwrap();
+    bootstrap::release_window(&owner, std::time::Instant::now()).unwrap();
     assert_eq!(fs::read(fixture.database()).unwrap(), before);
 }
 
@@ -413,7 +418,7 @@ fn closing_candidate_lease_releases_late_snapshot_and_partial_changes_without_wr
         serde_json::json!({"command":"write","id":input["id"],"offset":0,"bytes":"AA=="}),
     )
     .unwrap();
-    bootstrap::release_window(&owner).unwrap();
+    bootstrap::release_window(&owner, std::time::Instant::now()).unwrap();
     let release: super::super::replica_snapshot::ReleaseRequest =
         serde_json::from_value(serde_json::json!({"scope":scope,"id":snapshot["id"]})).unwrap();
     super::super::replica_snapshot::release(&release).unwrap();

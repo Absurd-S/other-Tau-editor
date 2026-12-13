@@ -124,6 +124,7 @@ pub(crate) mod replica_exchange;
 mod replica_native;
 pub(crate) mod replica_resource_gc;
 pub(crate) mod replica_snapshot;
+pub(crate) mod replica_storage;
 mod schema;
 mod search;
 mod sql_query;

@@ -102,7 +102,9 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     if (command === "replica_bootstrap_observe" || command === "replica_bootstrap_commit")
       legacyBootstrapCalls++;
     const snapshots: Record<string, string> = {
+      replica_storage: "storage",
       replica_snapshot_open: "snapshotOpen",
+      replica_snapshot_receipt: "snapshotReceipt",
       replica_snapshot_read: "snapshotRead",
       replica_snapshot_release: "snapshotRelease",
     };
@@ -793,7 +795,12 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       if (fault === 4) injection = "late";
       if (fault === 5) injection = "stale";
       if (fault === 6) injection = "lost";
-      if (round === 7 || round === 23) injection = "crash";
+      const crashSlot = round === 7 || round === 23 ? "0".repeat(64) : undefined;
+      if (crashSlot) {
+        // 原生进程退出后文件端口也不可用了，先封口再验证跨进程恢复。
+        await mobile.rollupPages.write(crashSlot, frame);
+        injection = "crash";
+      }
       const shouldFail = fault === 3 || fault === 4 || fault === 6 || injection === "crash";
       const before = notices;
       let failed = false;
@@ -811,15 +818,13 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       }
       assert(failed === shouldFail, "receive fault did not reach native installation");
       if (fault === 3) await native({ action: "unmanaged", sql: "DROP TRIGGER fail_receive" });
-      if (round === 7 || round === 23) {
+      if (crashSlot) {
         staleCommits += (await mobile.diagnostics()).receive.staleCommits;
-        const slot = "0".repeat(64);
-        await mobile.rollupPages.write(slot, frame);
         await mobile.close();
         await native({ action: "reopen" });
         crashes++;
         mobile = await openMobile();
-        const saved = await mobile.rollupPages.read(slot, frame.byteLength);
+        const saved = await mobile.rollupPages.read(crashSlot, frame.byteLength);
         assert(
           saved?.length === frame.length && saved.every((byte, i) => byte === frame[i]),
           "verified page lost across worker restart"
@@ -1546,6 +1551,7 @@ export async function runReplicationUpgrade(input: {
   relayToken: string;
   upgradeOnly?: true;
   drainResources?: true;
+  resourceIds?: readonly string[];
   resumeCurrent?: true;
   expectedProfileHash?: string;
   receiveOnly?: true;
@@ -1571,7 +1577,9 @@ export async function runReplicationUpgrade(input: {
     if (command === "replica_changeset_transfer")
       return native({ action: "bootstrapStream", payload: value });
     const snapshots: Record<string, string> = {
+      replica_storage: "storage",
       replica_snapshot_open: "snapshotOpen",
+      replica_snapshot_receipt: "snapshotReceipt",
       replica_snapshot_read: "snapshotRead",
       replica_snapshot_release: "snapshotRelease",
     };
@@ -1687,7 +1695,7 @@ export async function runReplicationUpgrade(input: {
         "full-library resources contain failed material"
       );
       assert(remainingRounds-- > 0, "full-library resource paging did not finish");
-      await current.resume();
+      await current.syncNow();
     }
     assert(
       current.status.resources?.pending === 0 && current.status.resources.failed.length === 0,
@@ -1701,6 +1709,11 @@ export async function runReplicationUpgrade(input: {
     );
     const opened = await restore();
     if (input.drainResources) await drainResources(opened);
+    // 按需下载时空闲队列不代表原件已经安装。
+    for (const id of input.resourceIds ?? []) {
+      const file = await opened.resolveResource("tau-resource:" + id);
+      assert(typeof file === "string", "requested original not installed");
+    }
     if (input.coldSource) {
       assert(puts.length === 0, "cold source republished existing material");
       return {

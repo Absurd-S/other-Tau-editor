@@ -42,6 +42,7 @@ import { ReplicaResourceFiles } from "../../main/modules/database-replication/re
 import CalendarEventTable from "../../main/modules/tables/calendar-event";
 import DataTableTable from "../../main/modules/tables/data-table";
 import TodoItemTable from "../../main/modules/tables/todo-item";
+import { mountStorage, restrictWorker } from "./native-storage-validation";
 import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
@@ -403,8 +404,13 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
     expect(receipt.independentDataIntegrityPassed).toBe(true);
     const previous = JSON.parse(readFileSync(join(input, "summary.json"), "utf8")) as {
       relayInput: string;
+      resumedPublishedCandidate?: boolean;
     };
-    const originals = [receipt.source, receipt.target, previous.relayInput].map(isolated);
+    // 已配对的两端依赖加入时发布的设备水位。重开要延续同一份中继。
+    const pairedRelay = previous.resumedPublishedCandidate
+      ? join(input, "relay.db")
+      : previous.relayInput;
+    const originals = [receipt.source, receipt.target, pairedRelay].map(isolated);
     const originalHashes = await Promise.all(originals.map(sha256));
     expect(originalHashes.slice(0, 2)).toEqual([receipt.sourceSha256, receipt.targetSha256]);
     const directory = resolve("../../output/replica-business/mobile-full-business", randomUUID());
@@ -509,6 +515,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
     };
     const openNative = () =>
       nativeResourcePort(directory, join(directory, "native.log"), {
+        executable: process.env.TAU_NATIVE_RESOURCE_EXECUTABLE,
         test: "database::capture::tests::native_capture_ports",
         environment: { TAU_NATIVE_CAPTURE_DB: file },
         marker: "TAU_NATIVE_CAPTURE_REPLY:",
@@ -528,6 +535,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
       expect(peerBinding.configuration.sourceId).toBe(configuration.sourceId);
       expect(peerBinding.configuration.epoch).toBe(configuration.epoch);
       expect(peerBinding.configuration.actor).not.toBe(configuration.actor);
+      let pairedName = "Tau";
       const openDesktop = (connection = new ReplicaDriver({}, peerFile)) =>
         ReplicaStore.open(
           connection,
@@ -542,6 +550,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
           desktopReplicaCodecs,
           {
             ...mainReplicaStoreOptions(policies, { content: contentReplicaProjection }),
+            getDeviceName: () => pairedName,
             initialization: "resume",
             resolvePreviousProfiles: async (database, profile) =>
               (
@@ -564,6 +573,9 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
           }
         );
       desktop = await openDesktop(driver);
+      // 沿用已登记设备名，换执行端不应引入设备改名和额外水位发布。
+      const paired = desktop.peerView().devices.find(device => device.current)?.watermark;
+      if (paired) pairedName = paired.name;
       expect(desktop.profile.hash).toBe(configuration.profileHash);
       let store = desktop;
       const managed = managedReplicaDatabase(store),
@@ -586,6 +598,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
           {
             name: "full-business-native-and-byte-transport",
             configurePreviewServer(current) {
+              mountStorage(current, () => port);
               current.middlewares.use((request, response, next) => {
                 if (
                   request.url !== "/replica-native" &&
@@ -644,6 +657,8 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
         ],
         preview: { host: "127.0.0.1", port: 0 },
       });
+      // 长时间同步核验会推迟事件循环处理空闲连接，与本机中继使用相同的连接策略。
+      if ("keepAliveTimeout" in server.httpServer) server.httpServer.keepAliveTimeout = 0;
       const address = server.httpServer?.address();
       if (!address || typeof address === "string") throw new Error("full business server absent");
       const url = `http://127.0.0.1:${address.port}`;
@@ -667,6 +682,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
       });
       const page = await browser.newPage(),
         errors: string[] = [];
+      await restrictWorker(page, site);
       const navigation = await page.context().newCDPSession(page);
       await navigation.send("Page.enable");
       navigation.on("Page.frameScheduledNavigation", event => {
@@ -826,6 +842,10 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
             if (!(error instanceof Error) || !error.message.includes("exited 95")) throw error;
           });
           port = openNative();
+          if (process.env.TAU_STORAGE_FAULT) {
+            await page.evaluate(() => window.mobileBusiness.close());
+            await openMobile();
+          }
           faults++;
         }
         await flush();
@@ -930,7 +950,11 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
           expect(
             connection
               .prepare(
-                "SELECT count(*) FROM original.replica_rows o LEFT JOIN main.replica_rows n USING(row_key) WHERE n.row_key IS NULL OR n.baseline IS NOT o.baseline OR n.materialized IS NOT o.materialized"
+                `SELECT count(*) FROM original.replica_rows o
+                 LEFT JOIN original.replica_identity oi ON oi.id=o.id
+                 LEFT JOIN main.replica_identity ni ON ni.row_key=oi.row_key
+                 LEFT JOIN main.replica_rows n ON n.id=ni.id
+                 WHERE n.id IS NULL OR n.baseline IS NOT o.baseline OR n.materialized IS NOT o.materialized`
               )
               .pluck()
               .get()

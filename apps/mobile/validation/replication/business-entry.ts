@@ -190,7 +190,9 @@ const transport: ReplicaInvoke = async <T>(
 ): Promise<T> => {
   const value = args.payload as Record<string, unknown>;
   const snapshots: Record<string, string> = {
+    replica_storage: "storage",
     replica_snapshot_open: "snapshotOpen",
+    replica_snapshot_receipt: "snapshotReceipt",
     replica_snapshot_read: "snapshotRead",
     replica_snapshot_release: "snapshotRelease",
   };
@@ -248,6 +250,18 @@ const transport: ReplicaInvoke = async <T>(
   );
 };
 const mobileBusiness = {
+  async activate(input: Pick<BusinessBrowserFixture, "scope" | "options">) {
+    const started = performance.now();
+    const worker = await createMobileReplicaWorker(
+      input.scope,
+      { ...input.options, bootstrap: "create" },
+      () => undefined,
+      transport
+    );
+    const activated = performance.now();
+    await worker.close();
+    return { activateMs: activated - started, closeMs: performance.now() - activated };
+  },
   async open(fixture: BusinessBrowserFixture) {
     historyScope =
       mainReplicaStorageTypes(fixture.options.policies).includes("content") &&

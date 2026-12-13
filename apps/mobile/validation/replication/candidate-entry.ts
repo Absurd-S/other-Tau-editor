@@ -13,6 +13,10 @@ import {
 import type { ReplicaInvoke } from "../../src/services/replica-capture";
 import type { MobileCandidateFixture, MobileCandidateResult } from "./candidate-fixture";
 
+function incompatible(fixture: MobileCandidateFixture) {
+  const policies = fixture.incompatiblePolicies;
+  return policies ? { policies: () => policies } : {};
+}
 const assert = (value: unknown, message: string) => {
   if (!value) throw new Error(message);
 };
@@ -69,11 +73,15 @@ window.publishMobileCandidateBrowser = async fixture => {
   };
   let fullGateRetained = false;
   try {
-    await publishMobileReplicaLibrary(base);
+    await publishMobileReplicaLibrary({ ...base, ...incompatible(fixture) });
     throw new Error("full publication gate unexpectedly opened");
   } catch (error) {
-    if (!(error instanceof Error && error.message.startsWith("REPLICA_PROFILE_PATH_INVALID:")))
+    if (!(error instanceof Error) || !error.message.startsWith("REPLICA_PROFILE_PATH_INVALID:"))
       throw error;
+    assert(
+      !commands.includes("replica_library_publish"),
+      "incompatible profile reached publication"
+    );
     fullGateRetained = true;
   }
   let database: string | undefined, failed: string | undefined;
@@ -192,11 +200,12 @@ window.runMobileCandidateBrowser = async (
   let fullGateRetained = false;
   if (!fixture.resume) {
     try {
-      await prepareMobileReplicaLibrary(base);
+      await prepareMobileReplicaLibrary({ ...base, ...incompatible(fixture) });
       throw new Error("full gate unexpectedly opened");
     } catch (error) {
-      if (!(error instanceof Error && error.message.startsWith("REPLICA_PROFILE_CHANGED:")))
+      if (!(error instanceof Error) || !error.message.startsWith("REPLICA_PROFILE_CHANGED:"))
         throw error;
+      assert(!(await registrations.readGeneration(id)), "incompatible profile registered");
       fullGateRetained = true;
     }
   }

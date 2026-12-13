@@ -20,7 +20,13 @@ import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { mobileReplicaCodecs } from "../../src/services/replica-codecs";
 import { mobileContentReplicaProjection } from "../../src/services/replica-content-projection";
 
+import { installNativeVfs } from "../../src/services/replica-worker/native-vfs";
+import { nativeFileCall, type StorageLease } from "../../src/services/replica-worker/native-files";
+import { openPlanningStorage } from "../../src/services/replica-worker/storage";
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 export interface FilePlanningFixture {
+  lease?: StorageLease;
+  auto?: boolean;
   bytes: number;
   sha256: string;
   tables: string[];
@@ -39,10 +45,57 @@ self.onmessage = ({ data }: MessageEvent<FilePlanningFixture>) => {
   );
 };
 async function run(data: FilePlanningFixture) {
-  const runtime = await WasmReplicaRuntime.create({
-    wasmUrl,
-    planningDirectory: `tau-replica-plan-${crypto.randomUUID().replaceAll("-", "")}`,
+  const traffic = { count: 0, bytes: 0, writeBytes: 0, readBytes: 0 };
+  if (data.lease) {
+    // 专用测量 Worker 统计每次真实传输的二进制负载，包含最后一次日志采样后的操作。
+    const send = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (body) {
+      Reflect.apply(send, this, [body]);
+      if (this.responseType !== "arraybuffer") return;
+      traffic.count++;
+      if (body instanceof ArrayBuffer || ArrayBuffer.isView(body))
+        traffic.writeBytes += body.byteLength;
+      if (this.response instanceof ArrayBuffer) traffic.readBytes += this.response.byteLength;
+      traffic.bytes = traffic.writeBytes + traffic.readBytes;
+    };
+    FileSystemDirectoryHandle.prototype.getFileHandle = async () => {
+      throw new DOMException("blocked", "SecurityError");
+    };
+    if (self.crossOriginIsolated || typeof SharedArrayBuffer !== "undefined")
+      throw new Error("expected a non-isolated worker");
+  }
+  const diagnostics = new ReplicaDiagnostics({
+    source: "fixture",
+    actor: "files",
+    epoch: "fixture",
   });
+  const lease = data.lease;
+  const runtime =
+    lease && !data.auto
+      ? await WasmReplicaRuntime.create({
+          wasmUrl,
+          install: sqlite => installNativeVfs(sqlite, nativeFileCall(lease, diagnostics)),
+        })
+      : (
+          await openPlanningStorage(
+            {
+              database: "library",
+              configuration: {
+                sourceId: "fixture",
+                generation: "generation",
+                actor: "files",
+                epoch: "fixture",
+                profileHash: "0".repeat(64),
+                tables: [],
+              },
+            },
+            async <T>() => {
+              if (!lease) throw new Error("Unexpected fallback");
+              return lease as T;
+            },
+            diagnostics
+          )
+        ).runtime;
   const chunks = async function* () {
     const response = await fetch("/replica-planning-image", { cache: "no-store" });
     if (!response.ok || !response.body) throw new Error("planning input unavailable");
@@ -106,6 +159,33 @@ async function run(data: FilePlanningFixture) {
       fork.start(["file_probe"]);
       fork.db.transaction(() => fork.db.exec("INSERT INTO file_probe VALUES(1,'独立规划')"))();
       const delta = fork.take();
+      fork.db.exec("BEGIN; DELETE FROM file_probe; ROLLBACK");
+      fork.startDelta(["file_probe"]);
+      fork.db.exec("INSERT INTO file_probe VALUES(2,'流式验证')");
+      const parts: Uint8Array[] = [];
+      fork.writeDelta(bytes => parts.push(bytes.slice()));
+      let seen = 0;
+      fork.visitChanges(
+        limit => {
+          const part = parts.shift();
+          if (!part) return new Uint8Array();
+          if (part.length > limit) parts.unshift(part.subarray(limit));
+          return part.subarray(0, limit);
+        },
+        row => {
+          if (row.newValues[1] === "流式验证") seen++;
+        }
+      );
+      if (seen !== 1) throw new Error("stream failed");
+      if (data.tables.includes("todo_item") && data.tables.includes("plugin_records")) {
+        const sum = driver.db
+          .prepare(
+            "SELECT count(*) FROM todo_item t JOIN content_document_states c ON t.description_content_id=c.content_id JOIN todo_group g ON g.id=t.group_id WHERE g.is_archived=0"
+          )
+          .pluck()
+          .get();
+        if (!Number(sum)) throw new Error("relation check failed");
+      }
       const receiver = driver.fork();
       try {
         receiver.db.exec("CREATE TABLE file_probe(id INTEGER PRIMARY KEY,value TEXT)");
@@ -242,6 +322,7 @@ async function run(data: FilePlanningFixture) {
     self.postMessage({
       result: {
         counts,
+        traffic,
         integrity,
         foreignKeys,
         corruptRejected,

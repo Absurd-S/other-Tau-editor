@@ -1,3 +1,4 @@
+import type { MobileCaptureStorage } from "./replica-worker/storage";
 import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
 import { Buffer } from "@tau/database-replication/bytes";
 import {
@@ -25,16 +26,18 @@ export async function createMobileCapturePlanner(
   options: Omit<CapturedSourceOptions, "configuration" | "createDriver">,
   check: () => void,
   transport: ReplicaInvoke = invoke,
-  planningRuntime?: WasmReplicaRuntime
+  storage?: MobileCaptureStorage
 ) {
   const frozen = structuredClone(scope);
+  const spools = storage?.spools;
+  const overlay = storage?.overlay;
   const request = async <T>(command: string, payload: unknown): Promise<T> => {
     check();
     const result = await trackLibraryRequest(transport<T>(command, { payload }), command);
     check();
     return result;
   };
-  const runtime = planningRuntime ?? (await WasmReplicaRuntime.create({ wasmUrl }));
+  const runtime = storage?.runtime ?? (await WasmReplicaRuntime.create({ wasmUrl }));
   check();
   // 每次让出都排到新的消息任务，避免连续嵌套定时器的最小延迟。
   const yieldToHost = () =>
@@ -49,7 +52,7 @@ export async function createMobileCapturePlanner(
     });
   const storeOptions = {
     ...options.storeOptions,
-    pageSession: runtime.planningPool
+    pageSession: overlay
       ? {
           check,
           yieldToHost,
@@ -67,10 +70,10 @@ export async function createMobileCapturePlanner(
   const access: CapturedSourceAccess = {
     localInverse: true,
     yieldToHost,
-    ...(runtime.planningPool && (options.storeOptions?.protocolEpoch ?? 1) >= 1
+    ...(spools && (options.storeOptions?.protocolEpoch ?? 1) >= 1
       ? {
           stream: {
-            create: () => createMobileDeltaSpool(frozen),
+            create: () => createMobileDeltaSpool(spools),
             commit: ({
               expected,
               changes,
@@ -86,10 +89,10 @@ export async function createMobileCapturePlanner(
         }
       : {}),
     observe: () => request("replica_capture_observe", frozen),
-    ...(runtime.planningPool
+    ...(overlay
       ? {
           openSnapshot: () =>
-            openMobileReplicaFileSnapshot(frozen, "capture", runtime, check, transport),
+            openMobileReplicaFileSnapshot(frozen, "capture", runtime, check, transport, overlay),
         }
       : {}),
     async snapshot() {

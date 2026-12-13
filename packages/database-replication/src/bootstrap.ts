@@ -46,6 +46,12 @@ export type ReplicaBootstrapJoinSource =
       readonly schemaRevision: number;
       readonly profileHistory?: ReplicaCheckpointSource["profileHistory"];
     };
+/** 只读初始见证与规划副本之间的 SQLite 差量。释放前可重复核验封口流。 */
+export interface ReplicaJoinDelta {
+  finish(): ReplicaChangesetSource;
+  close(): void;
+}
+
 export interface ReplicaBootstrapAccess {
   observe(): Promise<ReplicaBootstrapObservation>;
   createDriver(image: Uint8Array): Promise<ReplicaDriver>;
@@ -56,6 +62,7 @@ export interface ReplicaBootstrapAccess {
   checkpoint?(profile: ReplicationProfile): Promise<ReplicaBootstrapJoinSource>;
   commit(input: ReplicaBootstrapCommit & { bytes: Uint8Array }): Promise<string | null>;
   readonly changes?: {
+    beginJoin?(driver: ReplicaDriver, tables: readonly string[]): ReplicaJoinDelta | undefined;
     create(): ReplicaChangesetSpool | Promise<ReplicaChangesetSpool>;
     commit(
       input: ReplicaBootstrapCommit & { changes: ReplicaChangesetSource }
@@ -104,6 +111,7 @@ export async function prepareReplicaBootstrap(
   const policies = structuredClone(options.policies);
   for (let attempt = 0; attempt < 3; attempt++) {
     let spool: ReplicaChangesetSpool | undefined;
+    let joinDelta: ReplicaJoinDelta | undefined;
     try {
       access.check();
       const observation = access.openSnapshot
@@ -146,14 +154,16 @@ export async function prepareReplicaBootstrap(
           )
         )
           throw new Error("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留");
-        driver.startDelta([
+        const tables = [
           ...new Set([
             ...configuration.tables,
             ...preparedTables,
             ...REPLICA_METADATA,
             ...(hasSchemaMeta ? ["schema_meta"] : []),
           ]),
-        ]);
+        ];
+        if (access.checkpoint) joinDelta = access.changes?.beginJoin?.(driver, tables);
+        if (!joinDelta) driver.startDelta(tables);
         if (access.preparation && !access.checkpoint) {
           await access.preparation.run(driver.db, access.check, driver, options.codecs);
           access.check();
@@ -248,10 +258,13 @@ export async function prepareReplicaBootstrap(
             throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线修改越出核验范围");
         };
         if (access.changes) {
-          const output = await access.changes.create();
-          spool = output;
-          driver.writeDelta(bytes => output.write(bytes));
-          changes = output.seal();
+          if (joinDelta) changes = joinDelta.finish();
+          else {
+            const output = await access.changes.create();
+            spool = output;
+            driver.writeDelta(bytes => output.write(bytes));
+            changes = output.seal();
+          }
           const current = driver;
           readVerifiedChanges(changes, read => current.visitChanges(read, validate));
         } else {
@@ -263,7 +276,7 @@ export async function prepareReplicaBootstrap(
       } finally {
         if (driver?.db.open) {
           try {
-            driver.stopDelta();
+            if (!joinDelta) driver.stopDelta();
           } finally {
             if (store) store.close();
             else driver.close();
@@ -289,6 +302,7 @@ export async function prepareReplicaBootstrap(
         return;
       }
     } finally {
+      joinDelta?.close();
       spool?.close();
     }
   }

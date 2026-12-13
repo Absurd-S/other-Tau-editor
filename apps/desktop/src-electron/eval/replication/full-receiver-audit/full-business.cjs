@@ -40,6 +40,8 @@ assert(
   "original-library-hash-changed"
 );
 const dbs = files.map(file => new Database(file, { readonly: true, fileMustExist: true }));
+const constructed = process.argv[5] === "--constructed-library";
+assert(!process.argv[5] || constructed, "unknown business audit scope");
 const report = {
   passed: false,
   originalLogicalRows: [],
@@ -109,6 +111,12 @@ try {
       "SELECT count(*) FROM original.replica_rows WHERE COALESCE(materialized,baseline)IS NOT NULL"
     );
     assert(oldRows > 600000, "real-full-library-required");
+    if (constructed) {
+      assert(
+        count("SELECT count(*) FROM original.plugin_kv WHERE plugin_id='fixture.reading'") > 600000
+      );
+      assert(count("SELECT count(*) FROM original.content_history_versions") > 0);
+    }
     const preserved = compareMetadata(originalMetadata, metadata[side], {
       subset: true,
       preserveBindings: true,
@@ -400,7 +408,20 @@ execFileSync(
 );
 execFileSync(
   process.execPath,
-  [path.join(__dirname, "history.cjs"), ...files, root, process.argv[4], inputFile],
+  [
+    path.join(__dirname, "history.cjs"),
+    ...files,
+    root,
+    process.argv[4],
+    ...(constructed
+      ? [
+          "--scope-proof",
+          path.join(root, "independent-physical-sql-audit.json"),
+          "--constructed-library",
+        ]
+      : []),
+    inputFile,
+  ],
   { stdio: "inherit" }
 );
 assert(isDeepStrictEqual(allFiles.map(sha), before), "audit-modified-input-library");

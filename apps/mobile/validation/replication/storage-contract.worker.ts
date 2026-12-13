@@ -1,0 +1,178 @@
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
+import { cachedReplicaJoinRead } from "@tau/database-replication/rollup-join";
+import { bytesHash } from "@tau/database-replication/transport";
+import type { StorageLease } from "../../src/services/replica-worker/native-files";
+import { openPlanningStorage, storageFailure } from "../../src/services/replica-worker/storage";
+import type { MobileCaptureScope } from "../../src/services/replica-capture";
+
+interface Input {
+  scope: MobileCaptureScope;
+  lease: StorageLease;
+  fault: string;
+  resume: boolean;
+}
+const fail = (name: string) => async () => {
+  throw new DOMException("isolated fault", name);
+};
+async function run({ scope, lease, fault, resume }: Input) {
+  const names: Record<string, string> = {
+    security: "SecurityError",
+    quota: "QuotaExceededError",
+    permission: "NotAllowedError",
+    lock: "NoModificationAllowedError",
+    cancel: "AbortError",
+    io: "UnknownError",
+  };
+  if (fault === "cleanup") {
+    FileSystemDirectoryHandle.prototype.getFileHandle = fail("QuotaExceededError");
+    const remove = FileSystemDirectoryHandle.prototype.removeEntry;
+    FileSystemDirectoryHandle.prototype.removeEntry = async function (name, options) {
+      await remove.call(this, name, options);
+      throw new DOMException("cleanup denied", "SecurityError");
+    };
+  }
+  const failure = names[fault];
+  if (failure) FileSystemDirectoryHandle.prototype.getFileHandle = fail(failure);
+  if (fault === "missing") Object.defineProperty(navigator, "storage", { value: undefined });
+  if (fault === "handle")
+    Object.defineProperty(FileSystemFileHandle.prototype, "createSyncAccessHandle", {
+      value: fail("NotSupportedError"),
+    });
+  let opens = 0;
+  const events: string[] = [];
+  const diagnostics = new ReplicaDiagnostics(
+    { source: "fixture", epoch: "epoch", actor: "worker" },
+    event => {
+      if (event.reason) events.push(event.reason);
+    }
+  );
+  let storage;
+  try {
+    storage = await openPlanningStorage(
+      scope,
+      async <T>() => {
+        opens++;
+        return lease as T;
+      },
+      diagnostics
+    );
+  } catch (error) {
+    return { error: storageFailure(error), opens, events };
+  }
+  const { runtime } = storage;
+  try {
+    if (fault === "runtime") {
+      FileSystemDirectoryHandle.prototype.getFileHandle = fail("SecurityError");
+      const spools = await storage.spools();
+      try {
+        await spools.create();
+        throw new Error("runtime fault lost");
+      } catch (error) {
+        if (storageFailure(error) !== "security") throw error;
+      } finally {
+        await spools.close();
+      }
+      return { error: "security", opens, events };
+    }
+    const db = runtime.open();
+    try {
+      db.db.exec("CREATE TABLE typed(id INTEGER PRIMARY KEY,wide INTEGER,b BLOB,t TEXT,n TEXT)");
+      db.startDelta(["typed"]);
+      db.db.exec(
+        "INSERT INTO typed VALUES(1,9007199254740993,x'00ff','',NULL);BEGIN;DELETE FROM typed;ROLLBACK"
+      );
+      const files = await storage.spools();
+      try {
+        const spool = await files.create();
+        db.writeDelta(bytes => spool.write(bytes));
+        const source = spool.seal();
+        let pos = 0,
+          seen = 0,
+          refused = false;
+        try {
+          spool.write(Uint8Array.of(1));
+        } catch {
+          refused = true;
+        }
+        if (!refused) throw new Error("append after seal");
+        const read = (n: number) => {
+          const bytes = source.read(pos, Math.min(n, 7));
+          pos += bytes.length;
+          return bytes;
+        };
+        db.visitChanges(read, row => {
+          const [, wide, b, t, n] = row.newValues;
+          if (
+            wide !== 9007199254740993n ||
+            !(b instanceof Uint8Array) ||
+            b.length !== 2 ||
+            b[0] !== 0 ||
+            b[1] !== 255 ||
+            t !== "" ||
+            n !== null
+          )
+            throw new Error("incorrect SQLite scalar");
+          seen++;
+        });
+        if (seen !== 1 || pos !== source.byteLength) throw new Error("incorrect stream length");
+        const fork = db.fork();
+        try {
+          fork.db.exec(
+            "CREATE TABLE typed(id INTEGER PRIMARY KEY,wide INTEGER,b BLOB,t TEXT,n TEXT)"
+          );
+          pos = 0;
+          fork.db.transaction(() => fork.applyChanges(read))();
+          if (fork.db.prepare("SELECT wide FROM typed").pluck().get() !== 9007199254740993n)
+            throw new Error("fork mismatch");
+        } finally {
+          fork.close();
+        }
+        spool.close();
+      } finally {
+        await files.close();
+      }
+    } finally {
+      db.close();
+    }
+    const pages = [Uint8Array.of(0, 128, 255), Uint8Array.of(1, 0, 2), Uint8Array.of(3, 0, 4)];
+    const hashes = pages.map(bytesHash),
+      keys = hashes.map(hash => "fixture/checkpoint-parts/" + hash + ".bin");
+    const downloads: number[] = [];
+    const cache = await storage.pages();
+    const read = cachedReplicaJoinRead(async key => {
+      const index = keys.indexOf(key);
+      downloads.push(index);
+      return pages[index];
+    }, cache);
+    for (let i = 0; i < (resume ? 3 : 2); i++) {
+      const key = keys[i];
+      if (!key) throw new Error("missing cache key");
+      const value = await read(key);
+      if (!value || bytesHash(value) !== hashes[i]) throw new Error("incorrect page");
+    }
+    if (!resume) {
+      // 相同十六进制键可同时表示加入页摘要和内容不同的滚动槽，清理不能串用。
+      const slot = hashes[0],
+        value = pages[1];
+      if (!slot || !value) throw new Error("missing slot input");
+      const rolling = await storage.pages("rollup");
+      await rolling.write(slot, value);
+      const saved = await rolling.read(slot, 4 * 1024 * 1024);
+      if (!saved || bytesHash(saved) !== bytesHash(value)) throw new Error("rollup slot lost");
+      await rolling.clear();
+      if (await rolling.read(slot, 4 * 1024 * 1024).catch(() => undefined))
+        throw new Error("rollup slot survived clear");
+      await read("fixture/checkpoint-parts/" + slot + ".bin");
+    }
+    if (resume) await cache.clear();
+    return { opens, events, downloads, hash: hashes[0] };
+  } finally {
+    await runtime.closePlanningFiles();
+  }
+}
+self.onmessage = ({ data }: MessageEvent<Input>) => {
+  void run(data).then(
+    value => self.postMessage(value),
+    error => self.postMessage({ failure: String(error) })
+  );
+};

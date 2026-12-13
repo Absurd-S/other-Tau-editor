@@ -75,11 +75,13 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
         const payload = args.payload as Record<string, unknown>;
         if (command === "replica_endpoint") return native<T>({ action: "endpoint", payload });
         const actions: Record<string, string> = {
+          replica_storage: "storage",
           replica_registration_observe: "registrationObserve",
           replica_registration_prepare: "registrationPrepare",
           replica_bootstrap_observe: "bootstrapObserve",
           replica_bootstrap_commit: "bootstrapCommit",
           replica_snapshot_open: "snapshotOpen",
+          replica_snapshot_receipt: "snapshotReceipt",
           replica_snapshot_check: "snapshotCheck",
           replica_snapshot_read: "snapshotRead",
           replica_snapshot_release: "snapshotRelease",
@@ -114,7 +116,9 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
             payload.expected = (await native<{ stamp: string }>({ action: "snapshot" })).stamp;
         }
         const result = await native<T>(
-          (action.startsWith("snapshot") && action !== "snapshot") || action === "bootstrapStream"
+          (action.startsWith("snapshot") && action !== "snapshot") ||
+            action === "bootstrapStream" ||
+            action === "storage"
             ? {
                 action,
                 payload,
@@ -164,6 +168,10 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
         await enrollment();
       } catch (error) {
         defaultRejected = error instanceof Error && error.name === "MainReplicationNotReady";
+        assert(
+          !(await registrations.readGeneration(configuration.generation)),
+          "rejected enrollment changed intent"
+        );
       }
       assert(defaultRejected, "ordinary enrollment bypassed the complete gate");
       if (name === "pending" || name === "different") {

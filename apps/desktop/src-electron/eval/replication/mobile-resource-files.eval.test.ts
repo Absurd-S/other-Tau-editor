@@ -21,6 +21,10 @@ import { CHUNK_BYTES, type ChunkManifest } from "@tau/db-schema/sync-protocol";
 import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  appendFileSync,
+  createReadStream,
+  statfsSync,
+  unlinkSync,
   copyFileSync,
   mkdirSync,
   readdirSync,
@@ -581,6 +585,92 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_FILES_PRESSURE === "1")(
           direction: index % 2 === 0 ? "mobile-to-desktop" : "desktop-to-mobile",
         });
       }
+      if (process.env.TAU_STORAGE_ATTACHMENTS === "1") {
+        // 40 版数据导出共享历史区段。每版新增一整块，网络只拉一次相同内容。
+        const fileHash = async (path: string) => {
+          const sha = createHash("sha256");
+          for await (const bytes of createReadStream(path)) sha.update(bytes);
+          return sha.digest("hex");
+        };
+        const count = (256 * 1024 * 1024) / CHUNK_BYTES;
+        const downloaded = new Set<string>();
+        const input = join(directory, "export.csv");
+        const chunk = Buffer.alloc(CHUNK_BYTES);
+        for (let row = 0; row < chunk.length / 64; row++) {
+          const line =
+            String(row).padStart(10, "0") +
+            ",reading-list," +
+            String(row % 1000).padStart(4, "0") +
+            ",reviewed," +
+            String(row * 13).padStart(12, "0");
+          chunk.write(line.padEnd(63, " ") + "\n", row * 64);
+        }
+        for (let index = 0; index < 40; index++) {
+          const space = statfsSync(directory);
+          if (space.bavail * space.bsize < 12 * 1024 ** 3)
+            throw new Error("insufficient isolated benchmark space");
+          writeFileSync(input, "");
+          for (let part = 0; part < count; part++) {
+            const segment = part === count - 1 ? count + index : part;
+            for (let at = 0; at < chunk.length; at += 64)
+              chunk.write(String(segment).padStart(4, "0"), at);
+            appendFileSync(input, chunk);
+          }
+          const expected = await fileHash(input);
+          const reference = await files.importFile(input);
+          const manifest = JSON.parse(
+            String(
+              desktopDb
+                .prepare("SELECT manifest FROM resource_blobs WHERE id=?")
+                .pluck()
+                .get(reference.slice(13))
+            )
+          ) as ChunkManifest;
+          expect(manifest.size).toBe(256 * 1024 * 1024);
+          db.prepare("INSERT INTO resource_blobs VALUES(?,?)").run(
+            manifest.rootHash,
+            canonicalJson(manifest)
+          );
+          await files.transfer(reference);
+          for (const [part, descriptor] of manifest.chunks.entries()) {
+            if (downloaded.has(descriptor.sha256)) continue;
+            const bytes = await provider.get(
+              libraryObjectRoot("library", "epoch") +
+                "resources/chunks/" +
+                descriptor.sha256 +
+                ".bin"
+            );
+            if (!bytes) throw new Error("missing attachment chunk");
+            await native.request({
+              action: "install",
+              reference,
+              index: part,
+              bytes: Buffer.from(bytes).toString("base64"),
+            });
+            downloaded.add(descriptor.sha256);
+          }
+          const ready = await native.request<string>({ action: "resolve", reference });
+          if (!ready) throw new Error("attachment not assembled");
+          expect(await fileHash(ready)).toBe(expected);
+          appendFileSync(
+            join(directory, "attachments.jsonl"),
+            JSON.stringify({
+              index,
+              bytes: manifest.size,
+              sha256: expected,
+              chunksDownloaded: downloaded.size,
+            }) + "\n"
+          );
+          records.push({
+            reference,
+            manifest,
+            hash: expected,
+            size: manifest.size,
+            direction: "desktop-to-mobile",
+          });
+        }
+        unlinkSync(input);
+      }
       for (const original of originals)
         expect(hash(readFileSync(original.file))).toBe(original.hash);
       expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
@@ -618,7 +708,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_FILES_PRESSURE === "1")(
       await relay.close();
     }
   },
-  300000
+  process.env.TAU_STORAGE_ATTACHMENTS === "1" ? 7200000 : 300000
 );
 
 it.runIf(process.env.TAU_MOBILE_RESOURCE_CACHE === "1")(

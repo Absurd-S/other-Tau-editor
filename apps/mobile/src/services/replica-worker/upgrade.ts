@@ -1,4 +1,4 @@
-import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
+import { openPlanningStorage } from "./storage";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import type { ReplicaChangesetSpool } from "@tau/database-replication/changeset";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
@@ -18,7 +18,6 @@ import {
 import { retainNativeUpgradeUnknownRows } from "@tau/database-replication/row-witness";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { bytesHash } from "@tau/database-replication/transport";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
 import {
   compileReplicationProfile,
@@ -28,30 +27,30 @@ import {
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import REPLICA_VERSION from "@tau/db-schema/schema/replication-version.json";
 import { createMobileCapturePlanner, type ReplicaInvoke } from "../replica-capture";
-import {
-  createMobileChangesetSpools,
-  transferMobileReplicaChanges,
-} from "../replica-changeset-transfer";
+import { transferMobileReplicaChanges } from "../replica-changeset-transfer";
 import { mobileReplicaCodecs } from "../replica-codecs";
 import { mobileContentReplicaProjection } from "../replica-content-projection";
 import {
   observeMobileReplicaFileSnapshot,
   openMobileReplicaFileSnapshot,
-  replicaPlanningDirectory,
 } from "../replica-file-snapshot";
 import type { WorkerReplicaCalls } from "./protocol";
 
 /** 旧队列仍按旧布局确认；新布局只在原生与复制元数据一起提交。 */
 export async function upgradeMobileReplica(
   input: WorkerReplicaCalls["upgrade"]["input"],
-  transport: ReplicaInvoke
+  transport: ReplicaInvoke,
+  report?: (event: import("@tau/database-replication/diagnostics").ReplicaDiagnosticEvent) => void
 ) {
   const { scope, anchor } = input;
-  const diagnostics = new ReplicaDiagnostics({
-    source: anchor.sourceId,
-    epoch: anchor.epoch,
-    actor: anchor.actor,
-  });
+  const diagnostics = new ReplicaDiagnostics(
+    {
+      source: anchor.sourceId,
+      epoch: anchor.epoch,
+      actor: anchor.actor,
+    },
+    report
+  );
   const step = async <T>(reason: string, work: () => T | Promise<T>): Promise<T> => {
     const started = performance.now();
     diagnostics.emit("lifecycle", "upgrade", { reason, state: "requested", role: "candidate" });
@@ -74,15 +73,20 @@ export async function upgradeMobileReplica(
       throw error;
     }
   };
-  const runtime = await WasmReplicaRuntime.create({
-    wasmUrl,
-    planningDirectory: replicaPlanningDirectory(scope),
-  });
-  const spools = await createMobileChangesetSpools(scope);
+  const storage = await openPlanningStorage(scope, transport, diagnostics);
+  const runtime = storage.runtime;
+  const spools = await storage.spools();
   let spool: ReplicaChangesetSpool | undefined;
   try {
     const initial = await step("read-original-profile", () =>
-      openMobileReplicaFileSnapshot(scope, "capture", runtime, () => undefined, transport)
+      openMobileReplicaFileSnapshot(
+        scope,
+        "capture",
+        runtime,
+        () => undefined,
+        transport,
+        storage.overlay
+      )
     );
     const original = initial.driver;
     let previous, history;
@@ -120,7 +124,7 @@ export async function upgradeMobileReplica(
       },
       () => undefined,
       transport,
-      runtime
+      storage
     );
     try {
       await step("confirm-original-capture", async () => {

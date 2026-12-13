@@ -102,6 +102,12 @@ pub fn run() {
                 responder.respond(database::replica_snapshot::pages::respond(&owner, request));
             });
         })
+        .register_asynchronous_uri_scheme_protocol("tauplan", |context, request, responder| {
+            let owner = context.webview_label().to_owned();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(database::replica_storage::respond(&owner, request));
+            });
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_native_speech::init())
         .plugin(tauri_plugin_native_record::init())
@@ -110,7 +116,12 @@ pub fn run() {
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 database::replica_snapshot::pages::release_window(window.label());
-                let _ = database::replica_library_bootstrap::release_window(window.label());
+                let owner = window.label().to_owned();
+                let destroyed = std::time::Instant::now();
+                tauri::async_runtime::spawn_blocking(move || {
+                    database::replica_storage::release_window(&owner, destroyed);
+                    let _ = database::replica_library_bootstrap::release_window(&owner, destroyed);
+                });
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -279,6 +290,7 @@ pub fn run() {
             database::capture_exchange::replica_capture_inverse,
             database::capture_exchange::replica_capture_commit,
             database::replica_exchange::replica_endpoint,
+            database::replica_storage::replica_storage,
             database::replica_snapshot::replica_snapshot_open,
             database::replica_snapshot::replica_snapshot_read,
             database::replica_snapshot::receipt::replica_snapshot_receipt,
@@ -554,6 +566,13 @@ pub fn run() {
             database::register_pomodoro_live_app(app.handle().clone());
             {
                 use tauri::Manager;
+                if let Ok(cache) = app.path().app_cache_dir() {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if database::replica_storage::recover(&cache).is_err() {
+                            logger::warn("[replica:plan] reason=storage-cleanup errorCode=REPLICA_STORAGE_IO");
+                        }
+                    });
+                }
                 app.manage(incoming_share::StagedShareBatches::default());
                 app.manage(widget_bridge::PendingQuickActions::default());
             }

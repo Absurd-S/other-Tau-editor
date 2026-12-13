@@ -14,6 +14,8 @@ import {
   type NativeScalar,
   type ReplicaChangesetRead,
 } from "./driver";
+import type { ReplicaJoinDelta } from "./bootstrap";
+import type { ReplicaDiagnostics } from "./diagnostics";
 import { standaloneImage } from "./physical";
 import { installPageVfs, type ReplicaPageFile, type ReplicaPageSource } from "./page-vfs";
 
@@ -21,6 +23,15 @@ type RawText = {
   sqlite3_column_text(statement: number, column: number): number;
   sqlite3_value_text(value: number): number;
 };
+
+export interface ReplicaPlanningFiles {
+  beginJoin?(driver: ReplicaDriver, tables: readonly string[]): ReplicaJoinDelta | undefined;
+  open(name: string): InstanceType<Sqlite3Static["oo1"]["DB"]>;
+  importDb(name: string, next: () => Promise<Uint8Array | undefined>): Promise<void>;
+  importSnapshot?(name: string, expected: { id: string; bytes: number; sha256: string }): void;
+  unlink(name: string): void;
+  close(): Promise<void>;
+}
 
 /** WASM只持有隔离规划映像；用户库由宿主的耐久原生事务负责。 */
 export class WasmReplicaRuntime {
@@ -42,15 +53,22 @@ export class WasmReplicaRuntime {
   }
   openHandle(path: string) {
     if (this.pages?.has(path)) return this.pages.open(path);
-    if (!this.planningPool) throw new Error("REPLICA_PLANNING_REQUIRED");
-    return new this.planningPool.OpfsSAHPoolDb(path);
+    if (!this.storage) throw new Error("REPLICA_PLANNING_REQUIRED");
+    return this.storage.open(path);
   }
   private constructor(
     readonly sqlite: Sqlite3Static,
-    readonly planningPool?: SAHPoolUtil
+    readonly planningPool?: SAHPoolUtil,
+    readonly storage?: ReplicaPlanningFiles,
+    private readonly diagnostics?: ReplicaDiagnostics
   ) {}
   static async create(
-    options: { wasmUrl?: string; planningDirectory?: string } = {}
+    options: {
+      wasmUrl?: string;
+      planningDirectory?: string;
+      diagnostics?: ReplicaDiagnostics;
+      install?: (sqlite: Sqlite3Static) => ReplicaPlanningFiles;
+    } = {}
   ): Promise<WasmReplicaRuntime> {
     const initialize = sqlite3InitModule as (options?: {
       locateFile(path: string): string;
@@ -74,6 +92,15 @@ export class WasmReplicaRuntime {
       !sqlite.capi.sqlite3_deserialize
     )
       throw new Error("SQLite WASM缺少复制所需能力");
+    if (options.install) {
+      if (options.planningDirectory) throw new Error("REPLICA_PLANNING_SCOPE");
+      return new WasmReplicaRuntime(
+        sqlite,
+        undefined,
+        options.install(sqlite),
+        options.diagnostics
+      );
+    }
     let pool: SAHPoolUtil | undefined;
     if (options.planningDirectory !== undefined) {
       if (!/^tau-replica-plan-[a-f0-9]{16,64}$/.test(options.planningDirectory))
@@ -87,7 +114,26 @@ export class WasmReplicaRuntime {
       });
       await pool.reserveMinimumCapacity(12);
     }
-    return new WasmReplicaRuntime(sqlite, pool);
+    const opfs = pool;
+    return new WasmReplicaRuntime(
+      sqlite,
+      pool,
+      opfs
+        ? {
+            open: name => new opfs.OpfsSAHPoolDb(name),
+            async importDb(name, next) {
+              await opfs.importDb(name, next);
+            },
+            unlink: name => {
+              opfs.unlink(name);
+            },
+            async close() {
+              await opfs.removeVfs();
+            },
+          }
+        : undefined,
+      options.diagnostics
+    );
   }
   private fileName(): string {
     return `/replica-${crypto.randomUUID()}.db`;
@@ -97,21 +143,22 @@ export class WasmReplicaRuntime {
   }
   releaseFile(name: string): void {
     if (this.pages?.has(name)) this.pages.unlink(name);
-    else this.planningPool?.unlink(name);
+    else this.storage?.unlink(name);
     this.files.delete(name);
   }
   async closePlanningFiles(): Promise<void> {
     if (this.files.size) throw new Error("REPLICA_PLANNING_BUSY: 规划连接尚未关闭");
     this.pages?.close();
     this.pages = undefined;
-    await this.planningPool?.removeVfs();
+    await this.storage?.close();
   }
   async openFile(
     chunks: AsyncIterable<Uint8Array>,
-    expected: { readonly bytes: number; readonly sha256: string }
+    expected: { readonly id?: string; readonly bytes: number; readonly sha256: string }
   ): Promise<ReplicaDriver> {
-    const pool = this.planningPool;
+    const pool = this.storage;
     if (!pool) throw new Error("REPLICA_PLANNING_REQUIRED: 需要私有文件规划能力");
+    const started = performance.now();
     const expectedBytes = expected.bytes;
     if (
       !Number.isSafeInteger(expectedBytes) ||
@@ -124,15 +171,41 @@ export class WasmReplicaRuntime {
       iterator = chunks[Symbol.asyncIterator]();
     const header = new Uint8Array(100);
     const digest = createHash("sha256");
+    const openImported = () => {
+      const driver = this.openDatabase(undefined, name);
+      this.diagnostics?.emit("plan", "prepared", {
+        reason: "storage-import",
+        bytes: expectedBytes,
+        durationMs: performance.now() - started,
+      });
+      return driver;
+    };
     let received = 0,
       ended = false;
     try {
+      if (pool.importSnapshot && expected.id) {
+        const first = await iterator.next();
+        if (
+          first.done ||
+          first.value.length < 100 ||
+          decodeUtf8(first.value.subarray(0, 16)) !== "SQLite format 3\0" ||
+          new DataView(first.value.buffer, first.value.byteOffset).getUint32(56, false) !== 1
+        )
+          throw new Error("REPLICA_SNAPSHOT_INVALID: 快照头不完整");
+        pool.importSnapshot(name, {
+          id: expected.id,
+          bytes: expectedBytes,
+          sha256: expected.sha256,
+        });
+        return openImported();
+      }
       await pool.importDb(name, async () => {
         const next = await iterator.next();
         if (next.done) {
           ended = true;
           if (
             received !== expectedBytes ||
+            decodeUtf8(header.subarray(0, 16)) !== "SQLite format 3\0" ||
             digest.digest("hex") !== expected.sha256 ||
             new DataView(header.buffer).getUint32(56, false) !== 1
           )
@@ -153,7 +226,7 @@ export class WasmReplicaRuntime {
         digest.update(bytes);
         return bytes;
       });
-      return this.openDatabase(undefined, name);
+      return openImported();
     } catch (error) {
       pool.unlink(name);
       throw error;
@@ -162,7 +235,7 @@ export class WasmReplicaRuntime {
     }
   }
   open(image?: Uint8Array): ReplicaDriver {
-    return this.openDatabase(image, this.planningPool && !image ? this.fileName() : undefined);
+    return this.openDatabase(image, this.storage && !image ? this.fileName() : undefined);
   }
   private openDatabase(image?: Uint8Array, name?: string): ReplicaDriver {
     const database = new WasmDatabase(this, image, name);
@@ -174,7 +247,13 @@ export class WasmReplicaRuntime {
       fork: value => {
         if (typeof value === "string" && value !== ":memory:")
           throw new Error("WASM规划不能打开主机文件");
-        return this.open(isReplicaBytes(value) ? value : undefined);
+        const start = performance.now();
+        const driver = this.open(isReplicaBytes(value) ? value : undefined);
+        this.diagnostics?.changed("plan", "prepared", {
+          reason: "storage-fork",
+          durationMs: performance.now() - start,
+        });
+        return driver;
       },
       scratch: () => this.open(),
       ...(name && this.pages?.has(name)

@@ -3,7 +3,12 @@ from pathlib import Path
 from identities import identity_rows
 from physical import inspect, key as local_key
 from metadata_compare import compare_metadata
+if not __debug__:
+    raise RuntimeError('receiver audit requires assertions')
+constructed = sys.argv[4:] == ['--constructed-library']
 root = Path(sys.argv[1]).resolve()
+if constructed:
+    assert root.parent == (Path.cwd() / 'output/replica-business/mobile-full-join').resolve()
 summary = json.loads((root / 'summary.json').read_text())
 assert summary['passed'] and summary['sourceUnchanged']
 source = Path(summary['source'])
@@ -41,6 +46,8 @@ for name, sql in [('events', 'SELECT id,actor,sequence,lamport,payload,equivocat
     if name != 'sessionRecords':
         assert count > 0, name
     counts[name] = count
+if constructed:
+    fixture_rows = left.execute("SELECT count(*) FROM plugin_kv WHERE plugin_id='fixture.reading'").fetchone()[0]
 physical = inspect(source, target, sys.argv[2], source_preparation=summary.get('preparationManifest'))
 assert not physical['missingPhysicalRows'] and (not physical['scalarOrRequiredReferenceFailures']), physical['scalarOrRequiredReferenceFailures']
 assert not physical['differences'] and (not physical['codecAndWeakReferenceSemanticAuditPending']), physical['differences']
@@ -131,10 +138,36 @@ result = {'passed': True, 'readOnlyIndependentAudit': True, 'currentGlobalRowsAn
 result['receiverOwnedActivityEventsVerified'] = receiver_activity_events
 import subprocess
 subprocess.run(['node', str(Path(__file__).with_name('fields.cjs')), str(source), str(target), str(root / 'independent-field-audit.json'), *(['--require-fields'] if summary.get('largeFieldExpected') else [])], check=True, cwd=Path.cwd())
-subprocess.run(['node', str(Path(__file__).with_name('history.cjs')), str(source), str(target), str(root), sys.argv[3], *(['--scope-proof', str(root / 'independent-physical-sql-audit.json')] if summary.get('preparationManifest') else [])], check=True, cwd=Path.cwd())
+history_scope = ['--scope-proof', str(root / 'independent-physical-sql-audit.json')]
+if constructed:
+    # 合成库的大头是插件阅读记录，正文和版本按独立物理清单逐一核对。
+    assert fixture_rows > 600000 and fixture_rows == physical['tables']['plugin_kv']['boundRows']
+    assert physical['tables']['content_history_versions']['boundRows'] > 0
+    history_scope.append('--constructed-library')
+    result['constructedPluginRows'] = fixture_rows
+else:
+    assert not sys.argv[4:], 'unknown-receiver-scope'
+    if not summary.get('preparationManifest'):
+        history_scope = []
+subprocess.run(['node', str(Path(__file__).with_name('history.cjs')), str(source), str(target), str(root), sys.argv[3], *history_scope], check=True, cwd=Path.cwd())
 fields = json.loads((root / 'independent-field-audit.json').read_text())
 history = json.loads((root / 'independent-full-history-audit.json').read_text())
 assert fields['passed'] and history['passed'] and history['inputFilesUnchanged']
 result.update(fullBusinessHistoryReplayPending=False, fieldObjectsVerified=True, fullBusinessHistoryReplayed=True, seconds=time.monotonic() - started)
-(root / 'independent-receiver-audit.json').write_text(json.dumps(result, indent=2) + '\n')
+proof = root / 'independent-receiver-audit.json'
+proof.write_text(json.dumps(result, indent=2) + '\n')
+if constructed:
+    assert summary['relayInputUnchanged'] and summary['resources']['rawBytesEqual']
+    assert summary['received']['puts'] == [] and summary['received']['coldPuts'] == []
+    assert summary['logicalState']['rows'] == counts['globalLogicalRows']
+    assert summary['resources']['files'] == files and summary['resources']['bytes'] == total
+    assert before == [sha(source), sha(target)]
+    receipt = {
+        'source': str(source), 'target': str(target),
+        'sourceSha256': before[0], 'targetSha256': before[1],
+        'independentDataIntegrityPassed': result['passed'],
+        'originalRunnerPassed': summary['passed'],
+        'proof': str(proof), 'proofSha256': sha(proof)
+    }
+    (root / 'independent-completed-transfer-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
 print(json.dumps(result))

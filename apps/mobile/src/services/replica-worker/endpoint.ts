@@ -113,12 +113,15 @@ async function createWorkerClient(
   const pending = new Map<
     number,
     {
+      method: keyof WorkerReplicaCalls;
+      started: number;
       progress?: ReplicaProgressListener;
       resolve(value: unknown): void;
       reject(error: Error): void;
     }
   >();
   const native = new Set<Promise<unknown>>();
+  let storageTask: string | undefined;
   const snapshotScopes = new Map<string, MobileCaptureScope>();
   const uploadScopes = new Map<string, MobileCaptureScope>();
   let closing: Promise<void> | undefined;
@@ -126,6 +129,33 @@ async function createWorkerClient(
   const active = () => {
     if (closed) throw failure ?? new Error("REPLICA_CLOSED: 规划工作线程已关闭");
     check();
+  };
+  // Worker 同步执行 SQL 或文件访问时，主线程仍能报告当前请求及等待时间。
+  const observe = (
+    task: { method: keyof WorkerReplicaCalls; started: number },
+    waiting: boolean
+  ) => {
+    const { method, started } = task;
+    if (
+      method !== "open" &&
+      method !== "upgrade" &&
+      method !== "bootstrap" &&
+      method !== "receive" &&
+      method !== "reconcile"
+    )
+      return;
+    const durationMs = performance.now() - started;
+    if (waiting && durationMs < 15000) return;
+    diagnostics.changed("plan", "summary", {
+      reason: waiting ? "storage-wait" : "storage-task",
+      storageStage: method,
+      durationMs,
+    });
+  };
+  let watch: ReturnType<typeof setInterval> | undefined;
+  const stopWatch = () => {
+    clearInterval(watch);
+    watch = undefined;
   };
   const terminate = (error: Error) => {
     if (closed) return;
@@ -135,6 +165,13 @@ async function createWorkerClient(
     worker.terminate();
     for (const task of pending.values()) task.reject(error);
     pending.clear();
+    stopWatch();
+    queueMicrotask(() => {
+      if (!closing)
+        void close().catch(error =>
+          diagnostics.changed("plan", "stop", { reason: "storage-cleanup" }, error)
+        );
+    });
     listeners.clear();
   };
   const abort = () => terminate(new Error("REPLICA_CLOSED: 规划工作线程已取消"));
@@ -156,15 +193,22 @@ async function createWorkerClient(
     const id = ++sequence;
     return new Promise((resolve, reject) => {
       pending.set(id, {
+        method,
+        started: performance.now(),
         progress,
         resolve: value => resolve(value as WorkerReplicaCalls[K]["output"]),
         reject,
       });
       try {
+        watch ??= setInterval(() => {
+          const oldest = pending.values().next().value;
+          if (oldest) observe(oldest, true);
+        }, 15000);
         // method/input 在泛型边界成对约束，判别联合在这里恢复。
         worker.postMessage({ type: "call", id, method, input } as WorkerReplicaCall);
       } catch (error) {
         pending.delete(id);
+        if (!pending.size) stopWatch();
         reject(error);
       }
     });
@@ -192,6 +236,8 @@ async function createWorkerClient(
         return;
       }
       pending.delete(data.id);
+      if (!pending.size) stopWatch();
+      observe(task, false);
       try {
         active();
         if (data.ok) task.resolve(data.value);
@@ -383,6 +429,31 @@ async function createWorkerClient(
           reply({ type: "nativeReply", id: data.id, ok: true, value });
           return;
         }
+        if (data.command === "replica_storage") {
+          if (storageTask) throw new Error("REPLICA_STORAGE_BUSY");
+          storageTask = crypto.randomUUID();
+          const opened = await trackLibraryRequest(
+            transport<{ token: string }>("replica_storage", {
+              payload: {
+                scope: frozen,
+                task: storageTask,
+                command: "open",
+                protocol: frozenOptions.protocolEpoch ?? 1,
+              },
+            }),
+            "replica_storage"
+          );
+          active();
+          const url = convertFileSrc("io", "tauplan");
+          if (!url) throw new Error("REPLICA_STORAGE_UNAVAILABLE");
+          reply({
+            type: "nativeReply",
+            id: data.id,
+            ok: true,
+            value: { token: opened.token, url },
+          });
+          return;
+        }
         if (!nativeCommands.has(data.command))
           throw new Error("REPLICA_REQUEST_INVALID: 工作线程原生命令无效");
         if (
@@ -546,10 +617,26 @@ async function createWorkerClient(
                             ? frozen
                             : captureScope,
                       });
+        const started = performance.now();
+        const trackSnapshot = data.command === "replica_snapshot_open";
+        const trackCommit =
+          data.command === "replica_changeset_transfer" &&
+          Reflect.get(incoming, "command") === "commit";
         const value = await trackLibraryRequest(
           transport<unknown>(data.command, { payload }),
           data.command
         );
+        if (trackSnapshot || trackCommit) {
+          const bytes =
+            trackSnapshot && value && typeof value === "object"
+              ? Reflect.get(value, "bytes")
+              : undefined;
+          diagnostics.emit(trackSnapshot ? "plan" : "commit", "summary", {
+            reason: trackSnapshot ? "storage-snapshot" : "storage-commit",
+            durationMs: performance.now() - started,
+            bytes: typeof bytes === "number" ? bytes : undefined,
+          });
+        }
         if (data.command === "replica_changeset_transfer") {
           if (Reflect.get(incoming, "command") === "open" && uploadScope) {
             const id = value && typeof value === "object" ? Reflect.get(value, "id") : undefined;
@@ -615,8 +702,18 @@ async function createWorkerClient(
         )
       );
       // open成功但回执丢失时没有ID，排空后按原拥有者回收，后继线程仍等待本次关闭。
-      const released = await Promise.allSettled(
-        [...owners.values()].flatMap(owner => [
+      const released = await Promise.allSettled([
+        ...(storageTask
+          ? [
+              trackLibraryRequest(
+                transport("replica_storage", {
+                  payload: { scope: frozen, command: "close", task: storageTask },
+                }),
+                "replica_storage"
+              ),
+            ]
+          : []),
+        ...[...owners.values()].flatMap(owner => [
           trackLibraryRequest(
             transport("replica_snapshot_release", { payload: { scope: owner } }),
             "replica_snapshot_release"
@@ -633,11 +730,15 @@ async function createWorkerClient(
                 ),
               ]
             : []),
-        ])
-      );
+        ]),
+      ]);
       for (const result of released) if (result.status === "rejected") throw result.reason;
       snapshotScopes.clear();
       uploadScopes.clear();
+      if (storageTask) {
+        diagnostics.emit("plan", "stop", { reason: "storage-cleanup", state: "closed" });
+        return;
+      }
       if (typeof navigator !== "undefined" && navigator.storage?.getDirectory) {
         try {
           const root = await navigator.storage.getDirectory();

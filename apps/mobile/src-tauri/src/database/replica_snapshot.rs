@@ -208,7 +208,7 @@ pub struct CheckRequest {
     pub(crate) main_stamp: String,
 }
 
-fn validate_generation(db: &Connection, scope: &CaptureScope) -> Result<(), String> {
+pub(super) fn validate_generation(db: &Connection, scope: &CaptureScope) -> Result<(), String> {
     let generation: String = db
         .query_row(
             "SELECT value FROM schema_meta WHERE key='local_generation'",
@@ -244,6 +244,43 @@ fn read_owned(input: &ReadRequest) -> Result<Value, String> {
     }
     let bytes = snapshot.read(input.offset, input.length)?;
     Ok(json!({"offset":input.offset,"bytes":STANDARD.encode(bytes)}))
+}
+
+pub(super) fn copy_for_planning(
+    scope: &CaptureScope,
+    id: &str,
+    bytes: u64,
+    hash: &str,
+    target: &mut File,
+) -> Result<(), String> {
+    let snapshot = {
+        let state = snapshots()?;
+        let owned = state.files.get(id).ok_or(FAILURE)?;
+        let original = &owned.scope.configuration;
+        let current = &scope.configuration;
+        // 捕获登记扩展前可仍持有旧表清单，来源和代次必须一致。
+        if owned.scope.database != scope.database
+            || original.generation != current.generation
+            || original.source_id != current.source_id
+            || original.epoch != current.epoch
+            || original.actor != current.actor
+            || (!matches!(owned.purpose, SnapshotPurpose::Capture) && original != current)
+        {
+            return Err("REPLICA_SNAPSHOT_INVALID".into());
+        }
+        Arc::clone(&owned.snapshot)
+    };
+    let mut snapshot = snapshot.lock().map_err(|_| FAILURE)?;
+    if snapshot.sha256 != hash || snapshot.bytes != bytes || hash.len() != 64 {
+        return Err("REPLICA_SNAPSHOT_INVALID".into());
+    }
+    let source = snapshot.file.as_mut().ok_or(FAILURE)?;
+    source.rewind().map_err(|_| FAILURE)?;
+    if std::io::copy(&mut source.take(bytes), target).map_err(super::replica_storage::io)? != bytes
+    {
+        return Err("REPLICA_SNAPSHOT_INVALID".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn release(input: &ReleaseRequest) -> Result<(), String> {
@@ -446,28 +483,37 @@ pub(crate) fn source_witness(
     scope: &CaptureScope,
     directory: &Path,
 ) -> Result<(String, String), String> {
-    let opened = open(
-        db,
-        &OpenRequest {
+    let witness = (|| {
+        let opened = open(
+            db,
+            &OpenRequest {
+                scope: scope.clone(),
+                purpose: SnapshotPurpose::Capture,
+            },
+            directory,
+        )?;
+        let id = opened["id"].as_str().ok_or(FAILURE)?.to_owned();
+        let result = seal(opened).and_then(|value| {
+            Ok((
+                value["stamp"].as_str().ok_or(FAILURE)?.to_owned(),
+                value["sha256"].as_str().ok_or(FAILURE)?.to_owned(),
+            ))
+        });
+        let released = release(&ReleaseRequest {
             scope: scope.clone(),
-            purpose: SnapshotPurpose::Capture,
-        },
-        directory,
-    )?;
-    let id = opened["id"].as_str().ok_or(FAILURE)?.to_owned();
-    let result = seal(opened).and_then(|value| {
-        Ok((
-            value["stamp"].as_str().ok_or(FAILURE)?.to_owned(),
-            value["sha256"].as_str().ok_or(FAILURE)?.to_owned(),
-        ))
-    });
-    let released = release(&ReleaseRequest {
-        scope: scope.clone(),
-        id: Some(id),
-    });
-    let witness = result?;
-    released?;
-    Ok(witness)
+            id: Some(id),
+        });
+        let witness = result?;
+        released?;
+        Ok(witness)
+    })();
+    // 与快照创建共用锁，只回收空见证目录，不能触碰待恢复的升级材料。
+    if let Ok(mut state) = snapshots() {
+        if fs::remove_dir(directory).is_ok() {
+            state.roots.remove(directory);
+        }
+    }
+    witness
 }
 
 #[tauri::command]

@@ -1124,7 +1124,7 @@ it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
             return port.request({ action: "observe", scope });
           throw Error("unexpected IPC " + command);
         },
-        runtime
+        { runtime }
       );
       const input = Buffer.alloc(17 * 1024 * 1024, 183);
       input[5] = 1;

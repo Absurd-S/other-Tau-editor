@@ -6,7 +6,14 @@ vi.mock("../../main/modules/video-note-index-queue");
 import Database from "better-sqlite3";
 import * as Y from "yjs";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  readdirSync,
+  statSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
@@ -41,6 +48,7 @@ import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
+import { mountStorage, restrictWorker } from "./native-storage-validation";
 import { nativeResourcePort } from "./native-resource-port";
 import type {} from "../../../../mobile/validation/replication/business-entry";
 
@@ -177,6 +185,7 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
     db.exec("DELETE FROM replica_state");
     const openNative = () =>
       nativeResourcePort(directory, join(directory, "native.log"), {
+        executable: process.env.TAU_NATIVE_RESOURCE_EXECUTABLE,
         test: "database::capture::tests::native_capture_ports",
         environment: { TAU_NATIVE_CAPTURE_DB: file },
         marker: "TAU_NATIVE_CAPTURE_REPLY:",
@@ -206,6 +215,7 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
         {
           name: "native-content-verification",
           configureServer(current) {
+            mountStorage(current, () => port);
             current.middlewares.use((request, response, next) => {
               if (request.url !== "/replica-native") {
                 next();
@@ -215,7 +225,9 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
                 try {
                   let raw = "";
                   for await (const chunk of request) raw += String(chunk);
-                  const result = await port.request(JSON.parse(raw));
+                  const input = JSON.parse(raw);
+                  const result = await port.request<Record<string, unknown>>(input);
+
                   response.setHeader("content-type", "application/json");
                   response.end(JSON.stringify({ result }));
                 } catch (error) {
@@ -327,7 +339,12 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
       });
       const page = await browser.newPage(),
         errors: string[] = [];
+      await restrictWorker(page, site);
       page.on("pageerror", error => errors.push(error.message));
+      page.on("console", msg => {
+        if (msg.text().includes("[replica:plan]"))
+          appendFileSync(join(directory, "worker.log"), msg.text() + "\n");
+      });
       await page.goto(`http://127.0.0.1:${address.port}/validation/replication/business.html`);
       await page.waitForFunction(() => Boolean(window.mobileBusiness), {}, { timeout: 30000 });
       progress("worker-open");
@@ -376,6 +393,58 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
       expect(text(projection(db, first.content_id)?.content ?? [])).toContain("纯远端分块接收 ");
       expect(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
       markers[documents[0]].push("纯远端分块接收 ");
+      if (process.env.TAU_STORAGE_SOAK === "1") {
+        const started = performance.now();
+        const metrics = await page.context().newCDPSession(page);
+        await metrics.send("Performance.enable");
+        let iteration = 0;
+        do {
+          const documentId = documents[iteration % 2];
+          if (!documentId) throw new Error("missing soak input");
+          const item = opened(peer.driver.db, documentId);
+          const marker = "持续编辑-" + iteration + " ";
+          try {
+            const node = item.tree.snapshot().find(value => value.type === "paragraph");
+            if (!node) throw new Error("paragraph missing");
+            item.tree.insertText(String(node.collabId), 0, marker, "steady-edit");
+            commitDesktopEdit(item);
+          } finally {
+            item.tree.dispose();
+            item.doc.destroy();
+          }
+          await flush();
+          expect(text(projection(db, state(db, documentId).content_id)?.content ?? [])).toContain(
+            marker
+          );
+          const count = () => db.prepare("SELECT count(*) FROM replica_events").pluck().get();
+          const events = count();
+          await new Promise(resolve => setTimeout(resolve, 60000));
+          await flush();
+          expect(count()).toBe(events);
+          const work = join(directory, "main.storage", "work");
+          const files = process.env.TAU_STORAGE_FAULT
+            ? readdirSync(work, { recursive: true })
+                .map(name => statSync(join(work, String(name))))
+                .filter(stat => stat.isFile())
+            : [];
+          const heap = (await metrics.send("Performance.getMetrics")).metrics.find(
+            metric => metric.name === "JSHeapUsedSize"
+          )?.value;
+          appendFileSync(
+            join(directory, "soak.jsonl"),
+            JSON.stringify({
+              iteration,
+              ms: performance.now() - started,
+              heap,
+              files: files.length,
+              disk: files.reduce((total, file) => total + file.size, 0),
+              events,
+            }) + "\n"
+          );
+          progress("soak", { iteration });
+          iteration++;
+        } while (performance.now() - started < 7200000);
+      }
       for (let round = 0; round < 12; round++) {
         const documentId = documents[round % 2],
           native = opened(db, documentId),
@@ -549,6 +618,16 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
           );
           await expect(port.close()).rejects.toThrow("exited 95");
           port = openNative();
+          if (process.env.TAU_STORAGE_FAULT) {
+            await page.evaluate(() => window.mobileBusiness.close());
+            await page.reload();
+            await page.waitForFunction(() => Boolean(window.mobileBusiness));
+            await page.evaluate(input => window.mobileBusiness.open(input), {
+              scope: { database: "library", configuration },
+              options: { policies, maxBatches: 31 },
+              relayToken: relay.token,
+            });
+          }
           faults++;
           reopens++;
         }
@@ -685,5 +764,5 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
       if (db.open) db.close();
     }
   },
-  900000
+  process.env.TAU_STORAGE_SOAK === "1" ? 8400000 : 900000
 );

@@ -4,6 +4,7 @@ import type { ReplicaRegistration } from "@tau/database-replication/registration
 export interface MobileCandidateFixture {
   readonly name: "clean" | "commit" | "before" | "after" | "legacy" | "cancel" | "pause";
   readonly pairing: string;
+  readonly incompatiblePolicies?: Readonly<Record<string, TablePolicy>>;
   readonly policies: Readonly<Record<string, TablePolicy>>;
   readonly relayUrl: string;
   readonly relayToken: string;

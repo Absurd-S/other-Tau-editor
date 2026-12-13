@@ -1,6 +1,11 @@
 // @vitest-environment node
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import sharp from "sharp";
+import { QrCodeSvg, decodeQrFromImageData } from "@tau/shared/qr-code";
+import { readReplicaPairing } from "@tau/database-replication/registration";
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -15,7 +20,7 @@ import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import { AutomaticReplicaSync, libraryObjectRoot } from "@tau/database-replication/transport";
 import { replicaMetadataPolicies, type TablePolicy } from "@tau/db-schema/replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
@@ -26,6 +31,7 @@ import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
+import { mountStorage, restrictWorker } from "./native-storage-validation";
 import { nativeResourcePort } from "./native-resource-port";
 import type { MobileCandidateFixture } from "../../../../mobile/validation/replication/candidate-fixture";
 
@@ -102,6 +108,7 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_PUBLICATION === "1")(
         {
           name: "mobile-publication-native-contract",
           configureServer(current) {
+            mountStorage(current, open);
             current.middlewares.use((request, response, next) => {
               if (/^\/(objects|changes)(\/|\?|$)/.test(request.url ?? ""))
                 requests.push({ method: request.method ?? "", path: request.url ?? "" });
@@ -153,6 +160,8 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_PUBLICATION === "1")(
         },
       ],
       server: {
+        hmr: false,
+        watch: null,
         host: "127.0.0.1",
         port: 0,
         fs: { allow: [resolve("../..")] },
@@ -172,7 +181,26 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_PUBLICATION === "1")(
         headless: true,
         channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
       });
+      const pairing = JSON.stringify({
+        format: "tau-replica-pairing",
+        version: 1,
+        sourceId: identity.sourceId,
+        epoch: "candidate-pairing",
+        profileHash: source.profile.hash,
+        schemaRevision: SCHEMA_REVISION,
+      });
+      const svg = renderToStaticMarkup(
+        createElement(QrCodeSvg, { value: pairing, size: 512, label: "Pairing" })
+      );
+      const { data, info } = await sharp(Buffer.from(svg))
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      const decoded = decodeQrFromImageData(new Uint8ClampedArray(data), info.width, info.height);
+      if (!decoded) throw new Error("candidate pairing QR could not be decoded");
+      expect(readReplicaPairing(decoded)).toEqual(readReplicaPairing(pairing));
       for (const stage of ["reserved", "moved", "ready", "registered"]) {
+        const viaQr = stage === "reserved" || stage === "ready";
         root = join(directory, stage);
         mkdirSync(root);
         // 空目录会选中首个发布的资料库；验证保留已有活动库需要先提供原登记。
@@ -184,18 +212,12 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_PUBLICATION === "1")(
         );
         const context = await browser.newContext();
         const page = await context.newPage();
+        await restrictWorker(page, site);
         const errors: string[] = [];
         page.on("pageerror", error => errors.push(error.message));
         const fixture: MobileCandidateFixture = {
           name: "clean",
-          pairing: JSON.stringify({
-            format: "tau-replica-pairing",
-            version: 1,
-            sourceId: identity.sourceId,
-            epoch: "candidate-pairing",
-            profileHash: source.profile.hash,
-            schemaRevision: SCHEMA_REVISION,
-          }),
+          pairing: viaQr ? decoded : pairing,
           policies: { ...policies, ...replicaMetadataPolicies },
           relayUrl: origin,
           relayToken: relay.token,
@@ -314,6 +336,7 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_PUBLICATION === "1")(
         expect(errors).toEqual([]);
         reports.push({
           stage,
+          input: viaQr ? "qr" : "text",
           before,
           beforeRetry,
           inputHash,
@@ -324,18 +347,24 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_PUBLICATION === "1")(
         });
         await context.close();
       }
+      const library = libraryObjectRoot(identity.sourceId, "candidate-pairing");
+      expect(sync.libraryRoot).toBe(library);
       const discovery = new Set(
         ["schema/", "data/epoch-1/rollups/manifests/"].map(
-          suffix => "/objects?prefix=" + encodeURIComponent(sync.libraryRoot + suffix)
+          suffix => "/objects?prefix=" + encodeURIComponent(library + suffix)
         )
       );
+      const listed = new Set<string>();
+      for (const request of requests) {
+        expect(request.method).toBe("GET");
+        if (request.path.startsWith("/objects/")) {
+          expect(decodeURIComponent(request.path).startsWith("/objects/" + library)).toBe(true);
+        } else {
+          listed.add(request.path);
+        }
+      }
+      expect(listed).toEqual(discovery);
       expect(requests.some(request => request.path.startsWith("/objects/"))).toBe(true);
-      expect(
-        requests.filter(
-          ({ method, path }) =>
-            method !== "GET" || (!path.startsWith("/objects/") && !discovery.has(path))
-        )
-      ).toEqual([]);
       writeFileSync(
         join(directory, "summary.json"),
         JSON.stringify({ directory, reports, requests, fullObjectiveComplete: false }, null, 2)

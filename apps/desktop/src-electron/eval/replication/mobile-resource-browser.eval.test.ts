@@ -39,6 +39,7 @@ import {
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
+import { mountStorage, restrictWorker } from "./native-storage-validation";
 import type {} from "../../../../mobile/validation/replication/resources-entry";
 import { verifyWorkerResourceGc } from "./resource-gc-worker";
 import { seedWorkerHistoryGc, verifyWorkerHistoryGc } from "./history-gc-worker";
@@ -192,6 +193,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         {
           name: "native-resource-bridge",
           configureServer(current) {
+            mountStorage(current, () => port);
             current.middlewares.use((request, response, next) => {
               if (request.url !== "/replica-native") {
                 next();
@@ -219,6 +221,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       ],
       server: {
         hmr: false,
+        watch: null,
         host: "127.0.0.1",
         port: 0,
         proxy: { "/objects": relay.url, "/changes": relay.url },
@@ -256,6 +259,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         channel: process.env.TAU_BROWSER_CHANNEL ?? "msedge",
       });
       browserPage = await browser.newPage();
+      await restrictWorker(browserPage, site);
       browserPage.on("pageerror", error => errors.push(error.message));
       await browserPage.goto(
         `http://127.0.0.1:${address.port}/validation/replication/resources.html`

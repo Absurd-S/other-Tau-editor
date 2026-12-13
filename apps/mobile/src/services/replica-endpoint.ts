@@ -1,9 +1,9 @@
+import type { MobileCaptureStorage } from "./replica-worker/storage";
 import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
 import {
   PlannedReplicaEndpoint,
   type PlannedReplicaAccess,
 } from "@tau/database-replication/planned-endpoint";
-import type { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { invoke } from "@tauri-apps/api/core";
 import { trackLibraryRequest } from "./ipc-requests";
 import {
@@ -24,29 +24,25 @@ export async function createMobileReplicaEndpoint(
   options: Omit<CapturedSourceOptions, "configuration" | "createDriver">,
   check: () => void,
   transport: ReplicaInvoke = invoke,
-  planningRuntime?: WasmReplicaRuntime,
+  storage?: MobileCaptureStorage,
   retention?: MobileReplicaRetentionPorts
 ) {
   const frozen = structuredClone(scope);
+  const spools = storage?.spools;
+  const overlay = storage?.overlay;
   let closed = false;
   const active = () => {
     if (closed) throw new Error("REPLICA_CLOSED: 复制端点已关闭");
     check();
   };
-  const capture = await createMobileCapturePlanner(
-    frozen,
-    options,
-    active,
-    transport,
-    planningRuntime
-  );
+  const capture = await createMobileCapturePlanner(frozen, options, active, transport, storage);
   const endpoint = new PlannedReplicaEndpoint(
     {
       check: active,
-      ...(capture.runtime.planningPool
+      ...(spools
         ? {
             stream: {
-              create: () => createMobileDeltaSpool(frozen),
+              create: () => createMobileDeltaSpool(spools),
               commit: ({
                 expected,
                 changes,
@@ -73,7 +69,7 @@ export async function createMobileReplicaEndpoint(
               ),
           }
         : {}),
-      ...(capture.runtime.planningPool
+      ...(overlay
         ? {
             async openSnapshot() {
               const opened = await openMobileReplicaFileSnapshot(
@@ -81,7 +77,8 @@ export async function createMobileReplicaEndpoint(
                 "receive",
                 capture.runtime,
                 active,
-                transport
+                transport,
+                overlay
               );
               return { token: opened.stamp, driver: opened.driver };
             },

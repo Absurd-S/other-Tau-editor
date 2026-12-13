@@ -760,6 +760,10 @@ export async function installMobileReplicaLibrary(
       args: { payload: unknown }
     ): Promise<T> => {
       const cleanup =
+        (command === "replica_storage" &&
+          !!args.payload &&
+          typeof args.payload === "object" &&
+          Reflect.get(args.payload, "command") === "close") ||
         command === "replica_snapshot_release" ||
         (command === "replica_changeset_transfer" &&
           args.payload &&
@@ -787,6 +791,7 @@ export async function installMobileReplicaLibrary(
         };
       } else if (
         [
+          "replica_storage",
           "replica_snapshot_open",
           "replica_snapshot_read",
           "replica_snapshot_release",

@@ -55,7 +55,15 @@ export function nativeLogicalRows(
   store: ReplicaStore,
   policies: Record<string, TablePolicy>
 ) {
-  const profile = store.profile;
+  return nativeRowReader(db, store.profile, policies).all("current");
+}
+
+export function nativeRowReader(
+  db: Database.Database,
+  profile: ReplicaStore["profile"],
+  policies: Record<string, TablePolicy>,
+  previous: readonly ReplicaStore["profile"][] = []
+) {
   const connection = new Proxy(db, {
     get(target, key) {
       if (key === "prepare") return (sql: string) => target.prepare(sql).safeIntegers(true);
@@ -63,30 +71,37 @@ export function nativeLogicalRows(
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  const codecs = Object.fromEntries(
-    Object.entries(desktopReplicaCodecs).map(([name, codec]) => [
-      name,
-      codec.forProfile?.(profile, desktopReplicaCodecs) ?? codec,
-    ])
-  );
   const rows = new ReplicaRows(connection, profile);
-  const physical = new ReplicaPhysicalRows(connection, profile, codecs, policies, rows);
+  // 不可变行的见证可能来自升级前的声明，必须用对应版本的字段规则重建并验证。
+  const physical = new Map<string, ReplicaPhysicalRows>();
+  const reader = (hash: string) => {
+    const cached = physical.get(hash);
+    if (cached) return cached;
+    const version = hash === profile.hash ? profile : previous.find(item => item.hash === hash);
+    if (!version) throw new Error("Native audit encountered a different profile");
+    const codecs = Object.fromEntries(
+      Object.entries(desktopReplicaCodecs).map(([name, codec]) => [
+        name,
+        codec.forProfile?.(version, desktopReplicaCodecs) ?? codec,
+      ])
+    );
+    const result = new ReplicaPhysicalRows(connection, version, codecs, policies, rows);
+    physical.set(hash, result);
+    return result;
+  };
   bindReplicaRowWitnesses(
     connection,
     new ReplicaRowWitnesses(
       connection,
       [],
-      () => ({ hash: profile.hash, rows: physical }),
-      hash => {
-        if (hash !== profile.hash) throw new Error("Native audit encountered a different profile");
-        return physical;
-      },
+      () => ({ hash: profile.hash, rows: reader(profile.hash) }),
+      reader,
       () => {
         throw new Error("Native audit must not retain or rewrite facts");
       }
     )
   );
-  return rows.all("current");
+  return rows;
 }
 export function policies(
   db: Database.Database,

@@ -17,6 +17,11 @@ import { buildFactBaseline, factRules, identity } from "./mobile-fact-baseline";
 import { encodeReplicaEvent, sqlValue } from "@tau/db-schema/replication";
 import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import { nativeResourcePort, prepareNativeResourceExecutable } from "./native-resource-port";
+import {
+  mountStorage,
+  installStorageProtocol,
+  workerRestriction,
+} from "./native-storage-validation";
 import type { createMobileReplicaWorker } from "../../../../mobile/src/services/replica-worker/endpoint";
 import type { PlanningUsage } from "../../../../mobile/validation/replication/planning-meter";
 import type { ReplicaInvoke } from "../../../../mobile/src/services/replica-capture";
@@ -142,11 +147,12 @@ async function runBenchmark(factMiB?: number) {
         transform(code, id) {
           if (id.includes("/replica-worker/runtime.worker.ts"))
             return (
-              `import {installPlanningMeter} from "/validation/replication/planning-meter.ts";installPlanningMeter(${prefetch}, ${auditRows});\n` +
+              `${workerRestriction()}\nimport {installPlanningMeter} from "/validation/replication/planning-meter.ts";installPlanningMeter(${prefetch}, ${auditRows});\n` +
               code
             );
         },
         configureServer(vite) {
+          mountStorage(vite, () => port);
           vite.middlewares.use("/probe.html", (_, res) => {
             res.setHeader("content-type", "text/html");
             res.end(
@@ -196,6 +202,8 @@ async function runBenchmark(factMiB?: number) {
         .run(JSON.stringify(configuration));
     await server.listen();
     const page = await context.newPage();
+    await installStorageProtocol(page);
+    let nativeLeases = 0;
     page.on("console", message => {
       if (message.text().startsWith("[bench]"))
         appendFileSync(join(dir, "failure.log"), message.text() + "\n");
@@ -219,6 +227,7 @@ async function runBenchmark(factMiB?: number) {
       "pageProbeNative",
       async (command: string, { payload }: { payload: Record<string, unknown> }) => {
         const actions: Record<string, string> = {
+          replica_storage: "storage",
           replica_snapshot_open: "snapshotOpen",
           replica_snapshot_receipt: "snapshotReceipt",
           replica_snapshot_read: "snapshotRead",
@@ -257,6 +266,7 @@ async function runBenchmark(factMiB?: number) {
                 ? { action, ...payload }
                 : { action, payload }
         );
+        if (action === "storage" && payload.command === "open") nativeLeases++;
         if (action === "snapshotOpen") expect(value).toMatchObject({ status: "pages" });
         if (action === "snapshotReceipt") {
           const { status, bytes } = value as { status: string; bytes: number };
@@ -386,7 +396,7 @@ async function runBenchmark(factMiB?: number) {
         const ms = performance.now() - started;
         const heartbeat = await page.evaluate(() => Reflect.get(window, "probeGap")(false));
         const worker = page.workers().find(w => w.url().includes("runtime.worker"));
-        if (!worker) throw new Error("worker absent");
+        if (!worker) throw failure ?? new Error("worker absent");
         const usage: PlanningUsage = await worker.evaluate(
           () => Reflect.get(globalThis, "readUsage")() as PlanningUsage
         );
@@ -568,6 +578,7 @@ async function runBenchmark(factMiB?: number) {
         return window.pageProbe.mobile.close();
       });
       expect(await port.request({ action: "snapshotInventory" })).toBe(0);
+      if (process.env.TAU_STORAGE_FAULT) expect(nativeLeases).toBeGreaterThan(0);
     }
   } finally {
     await browser.close();

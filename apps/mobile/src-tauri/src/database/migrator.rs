@@ -911,10 +911,12 @@ fn prepare_main_schema(
         }
         tx.execute_batch("DROP VIEW IF EXISTS document_task_invalid_parts")
             .map_err(|e| e.to_string())?;
-        tx.execute_batch(if replica_generation.is_some() {
-            REPLICA_SCHEMA_SQL
-        } else {
+        // 已配对库的事实来自原始基线和捕获，预演及提交都不能补种已删除的默认值。
+        let seed_defaults = replica_generation.is_none() && !upgrading;
+        tx.execute_batch(if seed_defaults {
             MAIN_SCHEMA_SQL
+        } else {
+            REPLICA_SCHEMA_SQL
         })
         .map_err(|e| format!("DB_SCHEMA_MIGRATION_FAILED: Failed to apply main schema: {e}"))?;
         tx.execute_batch(include_str!(
@@ -938,7 +940,7 @@ fn prepare_main_schema(
         if !row_ids::foreign_key_errors(&tx)?.is_subset(&foreign_keys) {
             return Err("主库编号升级引入了外键不一致".into());
         }
-        if replica_generation.is_none() {
+        if seed_defaults {
             tx.execute(
                 "INSERT INTO diary_tag_settings(name,color,sort,create_time,update_time)
          VALUES(?1,'#52c41a',0,?2,?2),('月记','#fa8c16',1,?2,?2)

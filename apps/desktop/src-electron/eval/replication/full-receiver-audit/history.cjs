@@ -11,21 +11,18 @@ const { Y, readNodeDocument, collectNodeDocumentResources } = require(
 );
 const directory = path.resolve(process.argv[4]);
 const scoped = process.argv[6] === "--scope-proof";
-const expectedInputs =
-  process.argv[6] && !scoped
-    ? new Map(
-        JSON.parse(fs.readFileSync(path.resolve(process.argv[6]), "utf8")).map(row => [
-          row.document,
-          row,
-        ])
-      )
-    : new Map();
+const inputFile = scoped ? process.argv[9] : process.argv[6];
+const expectedInputs = inputFile
+  ? new Map(
+      JSON.parse(fs.readFileSync(path.resolve(inputFile), "utf8")).map(row => [row.document, row])
+    )
+  : new Map();
 const explicitInputsOnly = process.argv[7] === "--explicit-input-only";
 const constructedLibrary = process.argv[8] === "--constructed-library";
 assert(!process.argv[8] || constructedLibrary, "unknown-history-audit-mode");
 assert(!constructedLibrary || scoped, "constructed-history-needs-physical-proof");
 assert(!process.argv[7] || explicitInputsOnly || scoped, "unknown-history-audit-scope");
-if (process.argv[6] && !scoped) assert(expectedInputs.size, "expected-document-input-scan-empty");
+if (inputFile) assert(expectedInputs.size, "expected-document-input-scan-empty");
 const text = node =>
   typeof node.text === "string" ? node.text : (node.children ?? []).map(text).join("");
 const sha = bytes => crypto.createHash("sha256").update(bytes).digest("hex");

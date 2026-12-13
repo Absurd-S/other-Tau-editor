@@ -11,7 +11,8 @@ import { replicaPlanningDirectory } from "./replica-file-snapshot";
 
 export const replicaChangesDirectory = (scope: MobileCaptureScope) =>
   `${replicaPlanningDirectory(scope)}-changes`;
-interface SyncFile {
+export interface SyncFile {
+  seal?(size: number, hash: string): void;
   read(bytes: Uint8Array, options: { at: number }): number;
   write(bytes: Uint8Array, options: { at: number }): number;
   getSize(): number;
@@ -20,23 +21,35 @@ interface SyncFile {
 }
 
 /** SQLite回调保持同步，只在打开与回收私有OPFS文件时跨异步边界。 */
-export async function createMobileChangesetSpools(scope: MobileCaptureScope, isolated = false) {
+export async function createMobileChangesetSpools(scope: MobileCaptureScope) {
   if (typeof document !== "undefined")
     throw new Error("REPLICA_WORKER_REQUIRED: 变化流要求专用工作线程");
   const root = await navigator.storage.getDirectory();
   const name = replicaChangesDirectory(scope);
   const base = await root.getDirectoryHandle(name, { create: true });
-  const owner = isolated ? randomUUID() : undefined;
-  const directory = owner ? await base.getDirectoryHandle(owner, { create: true }) : base;
+  const owner = randomUUID();
+  const directory = await base.getDirectoryHandle(owner, { create: true });
+  return changesetGroup(
+    async () => {
+      const entry = await directory.getFileHandle(`changes-${randomUUID()}.bin`, { create: true });
+      const handle = await (
+        entry as FileSystemFileHandle & { createSyncAccessHandle(): Promise<SyncFile> }
+      ).createSyncAccessHandle();
+      return handle;
+    },
+    async () => {
+      await base.removeEntry(owner, { recursive: true });
+    }
+  );
+}
+
+export function changesetGroup(open: () => Promise<SyncFile>, cleanup: () => Promise<void>) {
   const handles = new Set<SyncFile>();
   let closed = false;
   return {
     async create(): Promise<ReplicaChangesetSpool> {
       if (closed) throw new Error("REPLICA_CHANGESET_CLOSED: 变化流作用域已结束");
-      const entry = await directory.getFileHandle(`changes-${randomUUID()}.bin`, { create: true });
-      const handle = await (
-        entry as FileSystemFileHandle & { createSyncAccessHandle(): Promise<SyncFile> }
-      ).createSyncAccessHandle();
+      const handle = await open();
       if (closed) {
         handle.close();
         throw new Error("REPLICA_CHANGESET_CLOSED: 变化流作用域已结束");
@@ -54,6 +67,8 @@ export async function createMobileChangesetSpools(scope: MobileCaptureScope, iso
           active();
           if (sealed) throw new Error("REPLICA_CHANGESET_INVALID: 已封口变化流不能追加");
           if (
+            !bytes.length ||
+            bytes.length > 512 * 1024 ||
             !Number.isSafeInteger(length + bytes.length) ||
             handle.write(bytes, { at: length }) !== bytes.length
           )
@@ -67,9 +82,11 @@ export async function createMobileChangesetSpools(scope: MobileCaptureScope, iso
           handle.flush();
           if (handle.getSize() !== length)
             throw new Error("REPLICA_CHANGESET_DAMAGED: 变化流长度不符");
+          const sha256 = hash.digest("hex");
+          handle.seal?.(length, sha256);
           sealed = {
             byteLength: length,
-            sha256: hash.digest("hex"),
+            sha256,
             read(offset, capacity) {
               active();
               if (
@@ -102,16 +119,15 @@ export async function createMobileChangesetSpools(scope: MobileCaptureScope, iso
       closed = true;
       for (const handle of handles) handle.close();
       handles.clear();
-      if (owner) await base.removeEntry(owner, { recursive: true });
-      else await root.removeEntry(name, { recursive: true });
+      await cleanup();
     },
   };
 }
 
 export async function createMobileDeltaSpool(
-  scope: MobileCaptureScope
+  open: () => ReturnType<typeof createMobileChangesetSpools>
 ): Promise<ReplicaDeltaSpool> {
-  const group = await createMobileChangesetSpools(scope, true);
+  const group = await open();
   try {
     return { spool: await group.create(), release: group.close };
   } catch (error) {

@@ -693,6 +693,8 @@ mod tests {
         let sql = include_str!("../../../../../packages/db-schema/schema/main.sql");
         db.execute_batch(sql).unwrap();
         if old {
+            db.execute("DELETE FROM excerpt_provider WHERE source_type='web'", [])
+                .unwrap();
             db.execute_batch("DROP INDEX idx_pdf_annotation_key;ALTER TABLE pdf_annotations DROP COLUMN annotation_key").unwrap();
         }
         db.execute_batch("PRAGMA foreign_keys=ON;INSERT INTO library_identity VALUES(1,'source','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1),('main_schema_version','45',1);INSERT INTO home_panel_layout VALUES('original',9007199254740993,0,1)").unwrap();
@@ -810,6 +812,15 @@ mod tests {
             Connection::open_with_flags(&files[0], rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .unwrap();
         assert!(has_new_column(&copy));
+        // 旧库可以没有默认标签或摘录来源，补种会被判为绕过捕获的写入。
+        for sql in [
+            "SELECT count(*) FROM diary_tag_settings",
+            "SELECT count(*) FROM excerpt_provider",
+        ] {
+            let count =
+                |conn: &Connection| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+            assert_eq!(count(&copy), count(&db));
+        }
         assert_eq!(
             prepared["bytes"].as_u64().unwrap(),
             std::fs::metadata(&files[0]).unwrap().len()
@@ -1014,6 +1025,7 @@ mod tests {
                 assert!(has_new_column(&db));
                 capture::verify_configuration(&db, &input.next).unwrap();
                 assert!(!manifest.exists() && !binary.exists());
+                assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
                 assert_eq!(db.query_row("SELECT hex(checkpoint)||':'||hex(payload) FROM replica_state CROSS JOIN replica_events",[],|row|row.get::<_,String>(0)).unwrap(),format!("{preserved_checkpoint}:00FFCAFEBABE"));
                 assert_eq!(
                     db.query_row("SELECT event_id FROM replica_outbox", [], |row| row

@@ -37,6 +37,7 @@ pub struct CandidateBootstrapRequest {
 }
 
 struct Lease {
+    opened: std::time::Instant,
     id: String,
     root: PathBuf,
     scope: CandidateBootstrapScope,
@@ -50,6 +51,7 @@ impl Drop for Lease {
             database: self.scope.candidate.name.clone(),
             configuration: self.scope.configuration.clone(),
         };
+        super::replica_storage::release_candidate(&scope);
         let _ = super::replica_changeset_transfer::release(&scope, None);
         if let Ok(request) = serde_json::from_value(
             serde_json::json!({"scope":{"database":scope.database,"configuration":scope.configuration}}),
@@ -91,6 +93,11 @@ pub(crate) fn planning(
             serde_json::json!({"database":database,"configuration":configuration}),
         );
         match payload.command.as_str() {
+            "replica_storage" => {
+                let request =
+                    serde_json::from_value(input).map_err(|_| "REPLICA_REQUEST_INVALID")?;
+                super::replica_storage::session(&directory.join("storage"), owner, request)
+            }
             "replica_snapshot_open" => {
                 if input["purpose"] != "bootstrap" {
                     return Err("REPLICA_REQUEST_INVALID: 候选只能打开首次规划快照".into());
@@ -203,6 +210,7 @@ pub(crate) fn acquire(
     current.insert(
         owner.into(),
         Lease {
+            opened: std::time::Instant::now(),
             id: id.clone(),
             root: root.into(),
             scope,
@@ -273,11 +281,11 @@ pub(crate) fn release(root: &Path, owner: &str, id: &str) -> Result<(), String> 
     Ok(())
 }
 
-pub(crate) fn release_window(owner: &str) -> Result<(), String> {
+pub(crate) fn release_window(owner: &str, destroyed: std::time::Instant) -> Result<(), String> {
     leases()
         .lock()
         .map_err(|_| "REPLICA_CANDIDATE_BUSY: 候选租约不可用")?
-        .remove(owner);
+        .retain(|label, lease| label != owner || lease.opened > destroyed);
     Ok(())
 }
 

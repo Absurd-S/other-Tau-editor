@@ -53,6 +53,25 @@ export interface ReplicaDiagnosticContext {
   readonly syncRound: string;
 }
 
+const storageStages = [
+  "directory",
+  "subdirectory",
+  "file",
+  "handle",
+  "write",
+  "read",
+  "truncate",
+  "flush",
+  "close",
+  "remove",
+  "vfs",
+  "native",
+  "open",
+  "bootstrap",
+  "receive",
+  "reconcile",
+  "upgrade",
+] as const;
 const steps = [
   "list",
   "fetch",
@@ -170,6 +189,15 @@ export interface ReplicaDiagnosticDetail {
   readonly encodeMs?: number;
   readonly commitMs?: number;
   readonly setupMs?: number;
+  readonly storageStage?: (typeof storageStages)[number];
+  readonly peakBytes?: number;
+  readonly filesCreated?: number;
+  readonly filesClosed?: number;
+  readonly fileReads?: number;
+  readonly fileWrites?: number;
+  readonly fileSeals?: number;
+  readonly fileFlushes?: number;
+  readonly peakHandles?: number;
   readonly inputMs?: number;
   readonly applyMs?: number;
   readonly persistMs?: number;
@@ -275,6 +303,14 @@ const errorCodes = new Set([
   "REPLICA_CLOSED",
   "REPLICA_WORKER_FAILED",
   "REPLICA_OBJECT_HASH_MISMATCH",
+  "REPLICA_STORAGE_CLOSED",
+  "REPLICA_STORAGE_UNAVAILABLE",
+  "REPLICA_STORAGE_FULL",
+  "REPLICA_STORAGE_BUSY",
+  "REPLICA_STORAGE_INVALID",
+  "REPLICA_STORAGE_DAMAGED",
+  "REPLICA_STORAGE_IO",
+  "REPLICA_STORAGE_TIMEOUT",
   "REPLICA_SNAPSHOT_FAILED",
   "REPLICA_SNAPSHOT_INVALID",
   "REPLICA_SNAPSHOT_NOT_READY",
@@ -376,6 +412,34 @@ export function replicaDiagnosticError(error: unknown): string {
   return "REPLICA_FAILURE";
 }
 const reasons = new Set([
+  "storage-snapshot",
+  "storage-fork",
+  "storage-join-delta",
+  "storage-import",
+  "storage-wait",
+  "storage-task",
+  "storage-database-damaged",
+  "storage-seal",
+  "storage-timeout",
+  "storage-commit",
+  "storage-unavailable",
+  "storage-invalid",
+  "storage-closed",
+  "storage-opfs",
+  "storage-native",
+  "storage-security",
+  "storage-unsupported",
+  "storage-missing",
+  "storage-denied",
+  "storage-cancelled",
+  "storage-quota",
+  "storage-locked",
+  "storage-full",
+  "storage-damaged",
+  "storage-generation",
+  "storage-io",
+  "native-io",
+  "storage-cleanup",
   "memory-proof",
   "receipt-hit",
   "receipt-miss",
@@ -585,6 +649,14 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "encodeMs",
     "commitMs",
     "setupMs",
+    "peakBytes",
+    "filesCreated",
+    "filesClosed",
+    "fileReads",
+    "fileWrites",
+    "fileSeals",
+    "fileFlushes",
+    "peakHandles",
     "inputMs",
     "applyMs",
     "persistMs",
@@ -614,6 +686,8 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     result.sqliteCode = input.sqliteCode;
   if (input.watchState && watchStates.includes(input.watchState))
     result.watchState = input.watchState;
+  if (input.storageStage && storageStages.includes(input.storageStage))
+    result.storageStage = input.storageStage;
   if (input.trigger && triggers.includes(input.trigger)) result.trigger = input.trigger;
   if (input.payloadKind && payloadKinds.includes(input.payloadKind))
     result.payloadKind = input.payloadKind;

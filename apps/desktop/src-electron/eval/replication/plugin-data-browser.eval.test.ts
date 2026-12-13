@@ -42,6 +42,7 @@ import {
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import { nativeResourcePort } from "./native-resource-port";
+import { mountStorage, restrictWorker } from "./native-storage-validation";
 import { nativeLogicalRows } from "./table-reference-fixture";
 import { pluginTypedInputs } from "./plugin-typed-input";
 import type {} from "../../../../mobile/validation/replication/business-entry";
@@ -148,6 +149,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
     const scope = { database: "library", configuration };
     const openNative = () =>
       nativeResourcePort(directory, join(directory, "native.log"), {
+        executable: process.env.TAU_NATIVE_RESOURCE_EXECUTABLE,
         test: "database::capture::tests::native_capture_ports",
         environment: { TAU_NATIVE_CAPTURE_DB: file },
         marker: "TAU_NATIVE_CAPTURE_REPLY:",
@@ -177,6 +179,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
         {
           name: "native-plugin-data-verification",
           configureServer(current) {
+            mountStorage(current, () => port);
             current.middlewares.use((request, response, next) => {
               if (request.url !== "/replica-native") {
                 next();
@@ -204,6 +207,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
       ],
       server: {
         hmr: false,
+        watch: null,
         host: "127.0.0.1",
         port: 0,
         proxy: { "/objects": relay.url, "/changes": relay.url },
@@ -317,15 +321,18 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
       });
       const page = await browser.newPage(),
         errors: string[] = [];
+      await restrictWorker(page, site);
       page.on("pageerror", error => errors.push(error.message));
       await page.goto(`http://127.0.0.1:${address.port}/validation/replication/business.html`);
       await page.waitForFunction(() => Boolean(window.mobileBusiness), {}, { timeout: 30000 });
-      await page.evaluate(input => window.mobileBusiness.open(input), {
-        scope,
-        options: { policies, maxBatches: 31 },
-        relayToken: relay.token,
-        synchronizeResources: typedProfile,
-      });
+      const openMobile = () =>
+        page.evaluate(input => window.mobileBusiness.open(input), {
+          scope,
+          options: { policies, maxBatches: 31 },
+          relayToken: relay.token,
+          synchronizeResources: typedProfile,
+        });
+      await openMobile();
       const flush = async () => {
         await page.evaluate(() => window.mobileBusiness.flush());
         await sync?.flush();
@@ -468,6 +475,13 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
           );
           await expect(port.close()).rejects.toThrow("exited 95");
           port = openNative();
+          if (process.env.TAU_STORAGE_FAULT) {
+            // 原生进程退出时文件租约随之失效，恢复必须使用全新 Worker。
+            await page.evaluate(() => window.mobileBusiness.close());
+            await page.reload();
+            await page.waitForFunction(() => Boolean(window.mobileBusiness));
+            await openMobile();
+          }
           faults++;
           reopens++;
         }

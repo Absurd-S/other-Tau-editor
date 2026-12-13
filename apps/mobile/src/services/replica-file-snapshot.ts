@@ -126,12 +126,17 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
   };
 }
 
+export type OpenReplicaOverlay = (
+  purpose: "capture" | "receive"
+) => Promise<Parameters<WasmReplicaRuntime["openPages"]>[1]>;
+
 export async function openMobileReplicaFileSnapshot(
   scope: MobileCaptureScope,
   purpose: "capture" | "receive",
   runtime: WasmReplicaRuntime,
   check: () => void,
-  transport: ReplicaInvoke
+  transport: ReplicaInvoke,
+  overlay: OpenReplicaOverlay
 ): Promise<{ stamp: string; driver: ReplicaDriver }> {
   check();
   const frozen = structuredClone(scope);
@@ -151,10 +156,7 @@ export async function openMobileReplicaFileSnapshot(
     throw new Error("REPLICA_PAGES_INVALID");
   const { id, url, pageSize, pages, stamp } = lease;
   let closed = false;
-  type OverlayFile = Parameters<WasmReplicaRuntime["openPages"]>[1] & {
-    truncate(size: number): void;
-  };
-  let file: OverlayFile | undefined;
+  let file: Awaited<ReturnType<OpenReplicaOverlay>> | undefined;
   const close = () => {
     if (closed) return;
     closed = true;
@@ -196,15 +198,7 @@ export async function openMobileReplicaFileSnapshot(
       throw new Error("REPLICA_PAGES_INVALID");
     const initial = Buffer.from(part.bytes, "base64");
     if (initial.length !== length) throw new Error("REPLICA_PAGES_INVALID");
-    const root = await navigator.storage.getDirectory();
-    const dir = await root.getDirectoryHandle(replicaPlanningDirectory(frozen) + "-pages", {
-      create: true,
-    });
-    const entry = await dir.getFileHandle(purpose, { create: true });
-    file = await (
-      entry as FileSystemFileHandle & { createSyncAccessHandle(): Promise<OverlayFile> }
-    ).createSyncAccessHandle();
-    file.truncate(0);
+    file = await overlay(purpose);
     check();
     let stale = false;
     const read = (first: number, count: number) => {
@@ -356,7 +350,10 @@ export async function observeMobileReplicaFileSnapshot(
       throw new Error("REPLICA_SNAPSHOT_INVALID: 原主库见证无效");
     const chunks = async function* () {
       for (let offset = 0; offset < result.bytes;) {
-        const length = Math.min(512 * 1024, result.bytes - offset);
+        const length = Math.min(
+          runtime.storage?.importSnapshot ? 100 : 512 * 1024,
+          result.bytes - offset
+        );
         const part = await request<{ offset: number; bytes: string }>("replica_snapshot_read", {
           scope: frozen,
           id: result.id,

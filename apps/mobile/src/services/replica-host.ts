@@ -708,6 +708,8 @@ export class MobileReplicaHost {
     clearTimeout(this.recoveryTimer);
     this.recoveryTimer = undefined;
     this.wanted = false;
+    // 完整暂停会退役提供方，新会话必须有一次连接机会。
+    this.lastForeground = Number.NEGATIVE_INFINITY;
     this.generation++;
     this.controller?.abort();
     const session = this.session;

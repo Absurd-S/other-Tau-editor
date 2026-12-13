@@ -633,7 +633,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       endpointOptions,
       () => undefined,
       transport,
-      runtime
+      { runtime }
     );
     cleanup.push(() => mobile.close());
     let sessions = mobilePdfSessionSync(
@@ -900,13 +900,9 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
     });
     service = new MobileAiService();
     mobileHost.service = service;
-    mobile = await createMobileReplicaEndpoint(
-      scope,
-      endpointOptions,
-      () => undefined,
-      transport,
-      runtime
-    );
+    mobile = await createMobileReplicaEndpoint(scope, endpointOptions, () => undefined, transport, {
+      runtime,
+    });
     resources = new MobileReplicaResources(
       scope,
       mobile.endpoint,
