@@ -806,7 +806,9 @@ pub fn update_content(
     let database_name = conn.database_name().to_string();
     let content_changed = update_content_snapshot(&mut conn, &payload, &database_name)?;
     if content_changed {
-        reconcile::trigger_reconcile(&app, &database_name);
+        let mut index = reconcile::IndexScope::default();
+        index.observe("contents", Some(payload.content_id));
+        reconcile::enqueue(&app, &database_name, index);
     }
     Ok(ContentUpdateResponse {
         detail: query::query_content_detail(&conn, payload.content_id)?,

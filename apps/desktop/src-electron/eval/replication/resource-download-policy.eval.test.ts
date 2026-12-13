@@ -591,6 +591,35 @@ it("配置缺字段、未知字段与非法下载模式均拒绝，本机存储�
 });
 
 it.each(["desktop", "mobile"] as const)(
+  "%s 新增量到达时在附件分片之间让出，恢复后不重传已确认的分片",
+  async backend => {
+    const f = await fixture(backend, 1, 100, CHUNK_BYTES * 8);
+    const tail = Buffer.from("remaining");
+    await f.importLocal("interruptible", Buffer.concat([Buffer.alloc(CHUNK_BYTES, 42), tail]));
+    const uploads: number[] = [];
+    let urgent = false;
+    const sync = () =>
+      f.sync({
+        configuration: defaultReplicaSyncConfiguration,
+        canIdlePrefetch: () => false,
+        shouldYield: () => urgent,
+        onTransfer(direction, bytes) {
+          if (direction === "upload") {
+            uploads.push(bytes);
+            urgent = true;
+          }
+        },
+      });
+    expect(await sync()).toMatchObject({ pending: 1, failed: [] });
+    expect(uploads).toEqual([CHUNK_BYTES]);
+    urgent = false;
+    expect(await sync()).toMatchObject({ pending: 0, failed: [] });
+    expect(uploads).toEqual([CHUNK_BYTES, tail.length]);
+  },
+  60000
+);
+
+it.each(["desktop", "mobile"] as const)(
   "%s 附件进度跨页累计，重试已确认的分片不重复计数，排空后新任务单独计算",
   async backend => {
     // 每轮只能传完一个附件时，页内计数曾反复显示 0 / 32。

@@ -657,6 +657,19 @@ it("失败的正文跨页退避，期间收到新编辑可立即重新准备", a
   expect(required(io.caches.get(entry.cacheId)).metadata.pending).toBe(false);
 });
 
+it("未确认的历史不会每轮空转，新编辑能唤醒原正文", async () => {
+  const { doc, head } = await fixture();
+  const entry = cacheEntry(cache(doc, head));
+  io.page.mockResolvedValue({ contentIds: [7], after: 7, hasMore: false });
+  io.cachePage.mockResolvedValue({ entries: [entry], after: entry.cacheId, hasMore: false });
+  io.history.mockResolvedValueOnce({ phase: "pending", prepared: false });
+  const worker = new LocalContentPreparation();
+  expect(await worker.flush(context)).toMatchObject([{ contentId: 7, pending: true }]);
+  expect(await worker.flush(context)).toEqual([]);
+  worker.changed(7);
+  expect(await worker.flush(context)).toMatchObject([{ contentId: 7, pending: false }]);
+});
+
 it("单篇损坏不阻断后续项，停止批次不消费尚未提交的意图", async () => {
   const first = await fixture(7, true);
   const second = await fixture(8, true);

@@ -167,6 +167,7 @@ type PayloadKind = Exclude<ReplicaDiagnosticDetail["payloadKind"], "check" | und
 export interface ReplicaResourceSyncContext {
   readonly onTransfer?: (direction: "upload" | "download", bytes: number) => void;
   readonly continuation?: boolean;
+  readonly shouldYield?: () => boolean;
   readonly onProgress?: ReplicaProgressListener;
   readonly configuration: ReplicaSyncConfiguration;
   canIdlePrefetch(): boolean;
@@ -251,6 +252,7 @@ export class AutomaticReplicaSync {
   #providerCursor: string | undefined;
   #published = new Set<string>();
   #dirty = false;
+  #remoteWake = 0;
   #task: Promise<void> | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #configuration: ReplicaSyncConfiguration;
@@ -634,6 +636,7 @@ export class AutomaticReplicaSync {
         this.libraryRoot,
         () => {
           if (generation !== this.#watchGeneration) return;
+          this.#remoteWake++;
           this.schedule("push");
         },
         state => {
@@ -1109,6 +1112,7 @@ export class AutomaticReplicaSync {
     }
   }
   private async once(): Promise<void> {
+    const wakeAtList = this.#remoteWake;
     this.#activePhase = "transport";
     const index = await this.observe("list", () => this.remoteIndex());
     const maintenance =
@@ -1204,6 +1208,24 @@ export class AutomaticReplicaSync {
         )
           throw new Error("REPLICA_ROLLUP_INVALID: 远端原基线锚点不符，原材料保留");
       } else {
+        // 重开时只提前接收已核对来源的事件，发件、游标和水位仍须等待完整校验。
+        let wake = wakeAtList;
+        let checked = false;
+        const receiveAhead = async () => {
+          if (!index?.baseline || !this.#running || (checked && wake === this.#remoteWake)) return;
+          const refresh = wake !== this.#remoteWake;
+          wake = this.#remoteWake;
+          checked = true;
+          if (refresh) await this.checkSchema();
+          const names = refresh
+            ? await this.names(this.eventsRoot)
+            : index.names.filter(name => name.startsWith(this.eventsRoot));
+          const { received } = await this.receiveNames(this.eventsRoot, names);
+          if (received) {
+            await this.applyReceived();
+            this.#activePhase = "transport";
+          }
+        };
         const reused =
           receipt &&
           (await this.observe("checkpoint", () =>
@@ -1216,9 +1238,11 @@ export class AutomaticReplicaSync {
                 if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
               },
               this.libraryRoot,
-              root => (index?.baseline ? Promise.resolve(index.names) : this.names(root))
+              root => (index?.baseline ? Promise.resolve(index.names) : this.names(root)),
+              receiveAhead
             )
           ));
+        if (reused) await receiveAhead();
         if (reused && receipt)
           this.diagnostics.emit("transport", "skip", {
             count: checkpoint.rowCount,
@@ -1337,11 +1361,12 @@ export class AutomaticReplicaSync {
     for (const root of this.#readEventRoots) {
       if (root === eventsRoot) continue;
       const listed = listedEvents.get(root);
-      if (!(await this.receiveNames(root, listed ? [...listed] : await this.names(root))))
+      if (!(await this.receiveNames(root, listed ? [...listed] : await this.names(root))).complete)
         fieldsReady = false;
     }
     if (knownRemoteEvents) {
-      if (!(await this.receiveNames(eventsRoot, [...knownRemoteEvents]))) fieldsReady = false;
+      if (!(await this.receiveNames(eventsRoot, [...knownRemoteEvents])).complete)
+        fieldsReady = false;
     } else if (this.provider.changes) {
       let more = true;
       let scanCursor = this.#providerCursor;
@@ -1364,7 +1389,7 @@ export class AutomaticReplicaSync {
         }
         if (changes.hasMore && (!changes.names.length || cursors.has(changes.cursor)))
           throw new Error("同步变更游标没有前进");
-        if (!(await this.receiveNames(eventsRoot, changes.names))) {
+        if (!(await this.receiveNames(eventsRoot, changes.names)).complete) {
           fieldsReady = false;
           persistCursor = false;
         }
@@ -1378,14 +1403,10 @@ export class AutomaticReplicaSync {
         cursors.add(changes.cursor);
         more = changes.hasMore;
       }
-    } else if (!(await this.receiveNames(eventsRoot, await this.names(eventsRoot))))
+    } else if (!(await this.receiveNames(eventsRoot, await this.names(eventsRoot))).complete)
       fieldsReady = false;
     this.#waitingForPreparation ||= !fieldsReady;
-    this.#activePhase = "plan";
-    this.progress({ stage: "applying" });
-    await this.observe("reconcile", () =>
-      this.endpoint.reconcileRemote ? this.endpoint.reconcileRemote() : this.endpoint.reconcile()
-    );
+    await this.applyReceived();
     this.#backlog = await this.endpoint.backlog();
     // 发布组未封口、成员尚未到齐或已有下一轮时，暂不发布中间水位，也不授予回收资格。
     const deferWatermark =
@@ -1397,7 +1418,25 @@ export class AutomaticReplicaSync {
             peerRound?.canPublish ? peerRound.publishedSequence : undefined,
             Boolean(index)
           );
-    await this.drainResources();
+    const receipt =
+      index &&
+      fieldsReady &&
+      !this.#rollupScan &&
+      this.#checkpointUploaded &&
+      this.#frameCursor &&
+      peerRound?.canPublish !== false &&
+      peerRound?.complete !== false
+        ? {
+            binding: index.binding,
+            cursor: index.cursor,
+            frameCursor: this.#frameCursor,
+            maintenance,
+          }
+        : undefined;
+    // 基线目录可能已过时；先用原游标追平并发改动，再开始附件和维护。
+    if (receipt && index?.baseline) this.#dirty = true;
+    const runResources = !this.#dirty;
+    if (runResources) await this.drainResources();
     this.#backlog = await this.endpoint.backlog();
     if (this.#backlog.incompatible && !this.#backlog.invalid && recovered) {
       this.#dirty = true;
@@ -1407,24 +1446,9 @@ export class AutomaticReplicaSync {
       throw new Error("同步输入已保留但不能应用，请检查损坏数据或升级到兼容软件");
     if (preparation?.failed.length)
       throw new Error(`部分数据等待准备，原修改已保留: ${preparation.failed[0]?.error}`);
-    if (this.#resources?.failed.length)
+    if (runResources && this.#resources?.failed.length)
       throw new Error(`部分附件等待重试: ${this.#resources.failed[0]?.error}`);
-    if (
-      index &&
-      fieldsReady &&
-      !this.#rollupScan &&
-      this.#checkpointUploaded &&
-      this.#frameCursor &&
-      peerRound?.canPublish !== false &&
-      peerRound?.complete !== false &&
-      this.#running
-    ) {
-      const receipt = {
-        binding: index.binding,
-        cursor: index.cursor,
-        frameCursor: this.#frameCursor,
-        maintenance,
-      };
+    if (receipt && index && this.#running) {
       if (
         !this.#dirty &&
         !index.baseline &&
@@ -1434,8 +1458,6 @@ export class AutomaticReplicaSync {
         this.#savedReceipt = receipt;
       }
       this.#receipt = receipt;
-      // 基线前取得的游标必须再追一轮，关闭并发列举的发现空窗。
-      if (index.baseline) this.#dirty = true;
     }
     if (
       this.#running &&
@@ -1443,10 +1465,18 @@ export class AutomaticReplicaSync {
       this.endpoint.protocolEpoch !== undefined &&
       this.endpoint.protocolEpoch >= 1 &&
       !deferWatermark &&
+      !this.#dirty &&
       !this.#rollupScan &&
       fieldsReady
     )
       await this.maintenance?.(this.maintenanceContext());
+  }
+  private async applyReceived(): Promise<void> {
+    this.#activePhase = "plan";
+    this.progress({ stage: "applying" });
+    await this.observe("reconcile", () =>
+      this.endpoint.reconcileRemote ? this.endpoint.reconcileRemote() : this.endpoint.reconcile()
+    );
   }
   private async drainResources(): Promise<void> {
     if (!this.#running || !this.syncResources) return;
@@ -1470,6 +1500,7 @@ export class AutomaticReplicaSync {
             this.transferred("attachments", direction, bytes);
           },
           continuation: Number.isFinite(previousPending),
+          shouldYield: () => this.#dirty || !this.#running,
           canIdlePrefetch: () =>
             this.#running &&
             !this.#dirty &&
@@ -1664,8 +1695,9 @@ export class AutomaticReplicaSync {
     }
     return false;
   }
-  private async receiveNames(eventsRoot: string, names: readonly string[]): Promise<boolean> {
-    let complete = true;
+  private async receiveNames(eventsRoot: string, names: readonly string[]) {
+    let complete = true,
+      received = false;
     const records = names.map(name => {
       if (!name.startsWith(eventsRoot)) throw new Error("同步对象越出资料库范围");
       const suffix = name.slice(eventsRoot.length);
@@ -1755,6 +1787,7 @@ export class AutomaticReplicaSync {
           () => this.endpoint.receive(result.value, match ? Number(match[1]) : 1),
           record.hash
         );
+        received = true;
         this.#activePhase = "transport";
         this.diagnostics.emit("transport", "download", {
           bytes: result.value.byteLength,
@@ -1773,7 +1806,7 @@ export class AutomaticReplicaSync {
       }
     }
     if (missing.length && complete && this.#receipt) this.#dirty = true;
-    return complete;
+    return { complete, received };
   }
   async stop(): Promise<void> {
     this.#running = false;

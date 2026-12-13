@@ -154,7 +154,8 @@ export async function reuseReplicaCheckpointPublication(
   input: ReplicaCheckpointPublicationReceipt,
   check: () => void = () => undefined,
   fieldLibraryRoot?: string,
-  listParts?: (prefix: string) => Promise<readonly string[]>
+  listParts?: (prefix: string) => Promise<readonly string[]>,
+  onAnchor?: () => Promise<void>
 ): Promise<boolean> {
   if (source.header.rows.length || !Number.isSafeInteger(source.rowCount) || source.rowCount < 0)
     throw new Error("检查点发布头无效");
@@ -176,6 +177,9 @@ export async function reuseReplicaCheckpointPublication(
     manifest.rowCount !== source.rowCount
   )
     throw new Error("不可变检查点发布回执与原清单冲突，原材料保留");
+  // 只有本机回执与远端清单完全相符，才允许已有库提前接收独立增量。
+  await onAnchor?.();
+  check();
   const partRoot = `${prefix}checkpoint-parts/`;
   const listing = manifest.parts.length
     ? await (listParts ? listParts(partRoot) : provider.listAll?.(partRoot))
@@ -199,6 +203,7 @@ export async function reuseReplicaCheckpointPublication(
   if (manifest.fieldRoots.length && !fieldLibraryRoot)
     throw new Error("REPLICA_FIELD_SCOPE_INVALID");
   for (let offset = 0; offset < manifest.fieldRoots.length; offset += 4) {
+    await onAnchor?.();
     check();
     const results = await Promise.allSettled(
       manifest.fieldRoots

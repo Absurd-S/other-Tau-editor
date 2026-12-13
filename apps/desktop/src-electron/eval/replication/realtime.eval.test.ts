@@ -384,6 +384,7 @@ it("重开复用本机传输回执，漏收与游标失效能补齐，换空间�
     puts = 0,
     listed = 0,
     corrupt = false;
+  let verifyIncoming: (() => void) | undefined;
   const connect = (store: typeof source, space: string) => {
     const provider = new PluginReplicaProvider(
       root,
@@ -410,6 +411,7 @@ it("重开复用本机传输回执，漏收与游标失效能补齐，换空间�
         }
         if (method === "fileExists") return objects.has(path);
         if (method === "downloadFile") {
+          if (store === target && path.endsWith("/checkpoint.json")) verifyIncoming?.();
           if (corrupt && path.includes("/events/")) return new Uint8Array([0]);
           return objects.get(path);
         }
@@ -457,7 +459,14 @@ it("重开复用本机传输回执，漏收与游标失效能补齐，换空间�
   source.write(db => db.exec("INSERT INTO folders(title) VALUES ('third')"));
   await sender.flush();
   floor = changes.length;
+  // 重开重核快照时，已验证的独立事件不再等待旧快照全部回读才进入本机。
+  let visibleDuringVerification = false;
+  verifyIncoming = () => {
+    if (titles().includes("third")) visibleDuringVerification = true;
+  };
   await recovered.flush();
+  verifyIncoming = undefined;
+  expect(visibleDuringVerification).toBe(true);
   expect(titles()).toEqual(["first", "second", "third"]);
   await recovered.stop();
   objects.clear();

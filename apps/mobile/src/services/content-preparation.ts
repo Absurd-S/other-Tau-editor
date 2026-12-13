@@ -195,10 +195,16 @@ export class LocalContentPreparation {
   private discoveryAfter = "";
   private context = "";
   private stopped = false;
+  private busy = false;
+  private idleDelay = 1000;
   private readonly failures = new Map<number, { retryAt: number; delay: number }>();
 
   changed(contentId: number) {
     this.failures.delete(contentId);
+    this.idleDelay = 1000;
+  }
+  get nextDelay() {
+    return this.busy ? 1000 : this.idleDelay;
   }
   private task?: Promise<ContentPreparationResult[]>;
 
@@ -256,7 +262,10 @@ export class LocalContentPreparation {
         try {
           const result = await prepareLocalContent(id, context, check, entry, false, trace);
           results.push(result);
-          this.failures.delete(id);
+          if (result.status === "pending" || (result.status === "prepared" && result.pending)) {
+            const delay = Math.min(30_000, (last?.delay ?? 1000) * 2);
+            this.failures.set(id, { delay, retryAt: Date.now() + delay });
+          } else this.failures.delete(id);
           return result;
         } catch (error) {
           check();
@@ -284,6 +293,12 @@ export class LocalContentPreparation {
       this.after = page.hasMore ? page.after : 0;
       this.cacheAfter = cachePage.hasMore ? cachePage.after : "";
       this.recoveryAfter = recoveryPage.hasMore ? recoveryPage.after : "";
+      this.busy = Boolean(
+        this.after || this.cacheAfter || this.recoveryAfter || this.discoveryAfter
+      );
+      if (results.some(result => result.status === "prepared" && !result.pending))
+        this.idleDelay = 1000;
+      else if (!this.busy) this.idleDelay = Math.min(15_000, this.idleDelay * 2);
       return results;
     })().finally(() => {
       this.task = undefined;

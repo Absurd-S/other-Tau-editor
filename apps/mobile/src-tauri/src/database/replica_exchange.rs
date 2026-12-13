@@ -142,6 +142,8 @@ pub struct ReplicaRequest {
 pub struct ReplicaReply {
     pub value: Value,
     pub tables: Vec<String>,
+    #[serde(skip)]
+    index: super::reconcile::IndexScope,
 }
 
 pub(crate) fn validate_state(db: &Connection, scope: &CaptureScope) -> Result<(), String> {
@@ -170,6 +172,7 @@ pub(super) fn commit_stream(
     expected: &str,
     changes: &mut replica_native::ChangesetSource<'_>,
     sequences: &BTreeMap<String, String>,
+    index: &mut super::reconcile::IndexScope,
 ) -> Result<Option<String>, String> {
     let allowed = &scope.configuration.tables;
     let mut fields = super::replica_field_objects::Install::default();
@@ -177,6 +180,7 @@ pub(super) fn commit_stream(
         if !allowed.iter().any(|n| n == row.table()) && !METADATA.contains(&row.table()) {
             return Err("REPLICA_INSTALL_INVALID: 安装超出已核验物理范围".into());
         }
+        index.observe(row.table(), row.integer_key(0));
         fields.inspect(&row)
     })?;
     let counters = replica_commit::allocator_counters(sequences, allowed)?;
@@ -264,9 +268,11 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
         }
         let allowed = &input.scope.configuration.tables;
         let mut tables = Vec::new();
+        let mut index = super::reconcile::IndexScope::default();
         let mut fields = super::replica_field_objects::Install::default();
         for row in replica_native::inspect(&bytes)? {
             fields.inspect(&row)?;
+            index.observe(row.table(), row.integer_key(0));
             if !allowed.iter().any(|name| name == row.table()) && !METADATA.contains(&row.table()) {
                 return Err("REPLICA_INSTALL_INVALID: 安装超出已核验物理范围".into());
             }
@@ -310,6 +316,7 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
         return Ok(ReplicaReply {
             value: json!({"applied":committed.is_some(),"token":committed}),
             tables,
+            index,
         });
     }
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -335,6 +342,7 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
     Ok(ReplicaReply {
         value,
         tables: vec![],
+        index: Default::default(),
     })
 }
 
@@ -353,15 +361,13 @@ pub async fn replica_endpoint(
         let reply = execute(&db, &payload)?;
         drop(db);
         if !reply.tables.is_empty() {
-            if super::reconcile::run_reconcile(&app, &payload.scope.database).is_err() {
-                super::replica_diagnostics::record(&payload.scope.configuration,"apply","invalidate",0,None,Some("REPLICA_PROJECTION_PENDING"),&reply.tables);
-            }
             if app.emit(
                 "database:replica-committed",
                 json!({"database":payload.scope.database,"generation":payload.scope.configuration.generation,"tables":reply.tables,"diagnosticContext":super::replica_diagnostics::context(&payload.scope.configuration,reply.value["token"].as_str())}),
             ).is_err() {
                 super::replica_diagnostics::record(&payload.scope.configuration,"apply","invalidate",0,None,Some("REPLICA_NOTICE_PENDING"),&reply.tables);
             }
+            super::reconcile::enqueue(&app, &payload.scope.database, reply.index);
         }
         Ok(reply.value)
     })

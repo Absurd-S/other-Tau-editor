@@ -438,8 +438,10 @@ pub(crate) fn start(app: AppHandle) {
                     after = if page.has_more { page.after } else { 0 };
                     progressed |= page.prepared > 0;
                     if !page.has_more {
-                        delay = if progressed || page.phase == "idle" {
+                        delay = if progressed {
                             1
+                        } else if page.phase == "idle" {
+                            (delay * 2).min(15)
                         } else {
                             (delay * 2).min(60)
                         };
@@ -468,11 +470,13 @@ pub(crate) fn start(app: AppHandle) {
                     reported = Some(code);
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(if after == 0 {
-                delay
-            } else {
-                1
-            }))
+            tokio::time::sleep(std::time::Duration::from_secs(
+                if after == 0 || reported.is_some() {
+                    delay
+                } else {
+                    1
+                },
+            ))
             .await;
         }
     });

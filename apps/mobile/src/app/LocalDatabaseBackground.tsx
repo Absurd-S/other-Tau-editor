@@ -36,20 +36,26 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
     if (!database || replacement.active) return;
     let disposed = false;
     let worker: import("../services/content-preparation").LocalContentPreparation | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let wake = false;
+    let failureDelay = 0;
     let task: Promise<void> | undefined;
     const check = () => {
       if (disposed || document.visibilityState === "hidden")
         throw new Error("CONTENT_SESSION_CHANGED: 正文后台准备已暂停");
     };
     const run = () => {
-      if (disposed || document.visibilityState === "hidden") return;
-      task ??= (async () => {
+      if (disposed || document.visibilityState === "hidden" || task) return;
+      clearTimeout(timer);
+      wake = false;
+      task = (async () => {
         const context = await captureContentWriteContext(database);
         check();
         const { LocalContentPreparation } = await import("../services/content-preparation");
         check();
         worker ??= new LocalContentPreparation();
         const results = await worker.flush(context, check);
+        failureDelay = 0;
         const failed = results.filter(result => result.status === "failed");
         if (failed.length)
           console.warn("[local-content] 后台准备保留待处理项", {
@@ -63,6 +69,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
           });
       })()
         .catch(error => {
+          failureDelay = Math.min(60_000, (failureDelay || 1000) * 2);
           if (!disposed && document.visibilityState !== "hidden")
             console.warn("[local-content] 后台准备暂未完成，原输入已保留", {
               step: "scan",
@@ -73,18 +80,25 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         })
         .finally(() => {
           task = undefined;
+          if (!disposed && document.visibilityState !== "hidden")
+            timer = setTimeout(run, wake ? 250 : failureDelay || worker?.nextDelay || 1000);
         });
     };
     const unsubscribe = subscribeContentUpdateAll(({ contentId, sourceId }) => {
-      if (sourceId !== "local-content-preparation") worker?.changed(contentId);
+      if (sourceId === "local-content-preparation") return;
+      worker?.changed(contentId);
+      if (!wake && !task) {
+        clearTimeout(timer);
+        timer = setTimeout(run, 250);
+      }
+      wake = true;
     });
-    const timer = setInterval(run, 1000);
     document.addEventListener("visibilitychange", run);
     run();
     return () => {
       disposed = true;
       unsubscribe();
-      clearInterval(timer);
+      clearTimeout(timer);
       document.removeEventListener("visibilitychange", run);
       worker?.stop();
     };

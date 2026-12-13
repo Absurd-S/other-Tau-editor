@@ -520,9 +520,19 @@ export class ReplicaResourceFiles {
     requested: boolean,
     refresh: () => Promise<void>,
     upload?: ReplicaResourceUpload,
-    onTransfer?: ReplicaResourceSyncContext["onTransfer"]
+    onTransfer?: ReplicaResourceSyncContext["onTransfer"],
+    shouldYield?: ReplicaResourceSyncContext["shouldYield"]
   ): Promise<boolean> {
-    if (upload) return this.useTransfer(reference, check, requested, refresh, upload, onTransfer);
+    if (upload)
+      return this.useTransfer(
+        reference,
+        check,
+        requested,
+        refresh,
+        upload,
+        onTransfer,
+        shouldYield
+      );
     const id = resourceReferenceId(reference);
     const run = () => this.useTransfer(reference, check, requested, refresh, undefined, onTransfer);
     try {
@@ -538,12 +548,21 @@ export class ReplicaResourceFiles {
     requested: boolean,
     refresh: () => Promise<void>,
     upload?: ReplicaResourceUpload,
-    onTransfer?: ReplicaResourceSyncContext["onTransfer"]
+    onTransfer?: ReplicaResourceSyncContext["onTransfer"],
+    shouldYield?: ReplicaResourceSyncContext["shouldYield"]
   ): Promise<boolean> {
     await this.cacheUse.eviction;
     this.cacheUse.active++;
     try {
-      return await this.transferFile(reference, check, requested, refresh, upload, onTransfer);
+      return await this.transferFile(
+        reference,
+        check,
+        requested,
+        refresh,
+        upload,
+        onTransfer,
+        shouldYield
+      );
     } finally {
       this.cacheUse.active--;
     }
@@ -554,7 +573,8 @@ export class ReplicaResourceFiles {
     requested: boolean,
     refresh: () => Promise<void>,
     upload?: ReplicaResourceUpload,
-    onTransfer?: ReplicaResourceSyncContext["onTransfer"]
+    onTransfer?: ReplicaResourceSyncContext["onTransfer"],
+    shouldYield?: ReplicaResourceSyncContext["shouldYield"]
   ): Promise<boolean> {
     const id = resourceReferenceId(reference);
     if (
@@ -597,6 +617,7 @@ export class ReplicaResourceFiles {
     let offset = 0;
     for (const part of manifest.chunks) {
       this.checked(check);
+      if (upload && shouldYield?.()) return false;
       let bytes = await this.chunk(part.sha256, part.size, check);
       if (!bytes && ready) {
         const local = await readLocalFileSlice(ready, offset, part.size);
@@ -820,7 +841,7 @@ export class ReplicaResourceFiles {
     let examined = 0;
     const upload = this.uploadProgress.page(candidates, context?.onProgress);
     for (const { id } of rows) {
-      if (!withinBudget(examined)) break;
+      if (context?.shouldYield?.() || !withinBudget(examined)) break;
       examined++;
       try {
         if (
@@ -831,7 +852,8 @@ export class ReplicaResourceFiles {
               false,
               refresh,
               part,
-              context?.onTransfer
+              context?.onTransfer,
+              context?.shouldYield
             )
           )
         )

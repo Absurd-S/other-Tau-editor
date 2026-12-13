@@ -657,22 +657,29 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         sessionTargets = 0,
         sessionPages = 0,
         sessionInstalls = 0;
-      const liveSync = mobilePdfSessionSync(
-        { database: "library", configuration },
-        () => undefined,
-        async <T>(command: string, args: { payload: unknown }) => {
-          const request = (args.payload as { request?: { action: string; id?: string } }).request;
-          if (command === "replica_pdf_sessions" && request?.action === "page") sessionPages++;
-          if (command === "replica_pdf_sessions" && request?.action === "install")
-            sessionInstalls++;
-          if (command === "replica_pdf_sessions" && request?.action === "records")
-            receivedRecordPages++;
-          if (request?.action === "records" && request.id === "live-pdf") liveRecordPages++;
-          if (command === "replica_pdf_sessions" && request?.action === "begin") sessionBegins++;
-          if (command === "replica_pdf_sessions" && request?.action === "target") sessionTargets++;
-          return input.transport<T>(command, args);
-        }
-      );
+      const observations = {};
+      const openSessions = () =>
+        mobilePdfSessionSync(
+          { database: "library", configuration },
+          () => undefined,
+          async <T>(command: string, args: { payload: unknown }) => {
+            const request = (args.payload as { request?: { action: string; id?: string } }).request;
+            if (command === "replica_pdf_sessions" && request?.action === "page") sessionPages++;
+            if (command === "replica_pdf_sessions" && request?.action === "install")
+              sessionInstalls++;
+            if (command === "replica_pdf_sessions" && request?.action === "records")
+              receivedRecordPages++;
+            if (request?.action === "records" && request.id === "live-pdf") liveRecordPages++;
+            if (command === "replica_pdf_sessions" && request?.action === "begin") sessionBegins++;
+            if (command === "replica_pdf_sessions" && request?.action === "target")
+              sessionTargets++;
+            return input.transport<T>(command, args);
+          },
+          undefined,
+          undefined,
+          observations
+        );
+      const liveSync = openSessions();
       const captureLive = liveSync.capture;
       await port.request({
         action: "unmanaged",
@@ -991,6 +998,10 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       const stablePages = sessionPages;
       expect(await captureLive()).toBe(0);
       expect(await liveSync.receive()).toBe(0);
+      // 回到前台重新建立网络会话时，已确认且输入未变的聊天记录不应重新翻页。
+      const resumedSessions = openSessions();
+      await resumedSessions.capture();
+      await resumedSessions.receive();
       expect(sessionPages).toBe(stablePages);
 
       const noChangeBefore = statSync(livePath);

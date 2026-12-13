@@ -167,6 +167,14 @@ pub(crate) fn execute(
     request: Request,
     directory: &Path,
 ) -> Result<Value, String> {
+    execute_scoped(db, request, directory, &mut Default::default())
+}
+fn execute_scoped(
+    db: &rusqlite::Connection,
+    request: Request,
+    directory: &Path,
+    index: &mut super::reconcile::IndexScope,
+) -> Result<Value, String> {
     let scope = request.scope();
     if let Request::Release { scope, id } = &request {
         release(scope, id.as_deref())?;
@@ -346,6 +354,7 @@ pub(crate) fn execute(
                     expected,
                     &mut changes,
                     sequences,
+                    index,
                 ),
                 Target::Bootstrap {
                     join,
@@ -425,9 +434,12 @@ pub async fn replica_changeset_transfer(
         let directory=app.path().app_cache_dir().map_err(|_|FAILURE)?.join("replica-changes");
         let db=super::schema::open_active_replica_database(&app)?;
         if db.database_name()!=scope.database { return Err("DATABASE_REPLACED: 变化流资料库已切换".into()); }
-        let result=execute(&db,payload,&directory)?;
+        let mut index = super::reconcile::IndexScope::default();
+        let result=execute_scoped(&db,payload,&directory,&mut index)?;
+        drop(db);
         if commit && result.is_string() {
             let _=app.emit("database:replica-committed",json!({"database":scope.database,"generation":scope.configuration.generation,"tables":scope.configuration.tables}));
+            super::reconcile::enqueue(&app,&scope.database,index);
         }
         Ok(result)
     }).await.map_err(|_|FAILURE.to_owned())?

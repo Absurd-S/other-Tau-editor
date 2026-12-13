@@ -23,7 +23,7 @@ import {
 } from "@tau/database-replication/transport";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { MobileReplicaResources } from "./replica-resources";
-import { mobilePdfSessionSync } from "./replica-session-preparation";
+import { mobilePdfSessionSync, type SessionObservations } from "./replica-session-preparation";
 import { createMobileReplicaWorker } from "./replica-worker/endpoint";
 import type { WorkerReplicaOptions } from "./replica-worker/protocol";
 
@@ -75,6 +75,7 @@ export class MobileReplicaHost {
   private needsRecovery = false;
   private recoveryFailures = 0;
   private recoveryTimer?: ReturnType<typeof setTimeout>;
+  private sessionObservations: SessionObservations = {};
   private releaseTimer?: ReturnType<typeof setTimeout>;
   private configuration: ReplicaSyncConfiguration = defaultReplicaSyncConfiguration;
   private lastForeground = Number.NEGATIVE_INFINITY;
@@ -201,6 +202,7 @@ export class MobileReplicaHost {
     return task;
   }
   private updateScope(scope: MobileCaptureScope): void {
+    this.sessionObservations = {};
     this.registration = {
       ...this.registration,
       scope: structuredClone(scope),
@@ -474,6 +476,7 @@ export class MobileReplicaHost {
                 (this.registration.canIdlePrefetch?.() ?? true)
             )
           : undefined;
+        let yieldSessions: (() => boolean) | undefined;
         const sessions = worker.endpoint.profile.tables.some(
           table => table.name === "chat_session_records"
         )
@@ -482,7 +485,9 @@ export class MobileReplicaHost {
               check,
               this.transport,
               this.diagnostics,
-              resources && (reference => resources.resolve(reference))
+              resources && (reference => resources.resolve(reference)),
+              this.sessionObservations,
+              () => yieldSessions?.() ?? false
             )
           : undefined;
         const endpoint = worker.endpoint;
@@ -536,9 +541,14 @@ export class MobileReplicaHost {
                   failed: progress.failed.length,
                   durationMs,
                 });
-              if (!context.continuation) {
-                await sessions?.capture();
-                await sessions?.receive(progress.failed);
+              if (sessions && !context.continuation && !context.shouldYield?.()) {
+                yieldSessions = context.shouldYield;
+                try {
+                  await sessions.capture();
+                  if (!context.shouldYield?.()) await sessions.receive(progress.failed);
+                } finally {
+                  yieldSessions = undefined;
+                }
               }
               return progress;
             }),

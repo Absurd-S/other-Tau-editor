@@ -202,7 +202,8 @@ export class MobileReplicaResources {
     refresh = () => this.refreshObjects(),
     upload?: ReplicaResourceUpload,
     check = this.check,
-    onTransfer?: ReplicaResourceSyncContext["onTransfer"]
+    onTransfer?: ReplicaResourceSyncContext["onTransfer"],
+    shouldYield?: ReplicaResourceSyncContext["shouldYield"]
   ): Promise<boolean> {
     if (!requested && (await this.readSyncState(id)).evicted) return true;
     await refresh();
@@ -239,6 +240,7 @@ export class MobileReplicaResources {
       throw new Error("RESOURCE_INVALID: 原生资源就绪回执无效");
     for (let index = 0; index < manifest.chunks.length; index++) {
       check();
+      if (upload && shouldYield?.()) return false;
       const part = manifest.chunks[index];
       if (!part) throw new Error("RESOURCE_INVALID: 分片位置缺失");
       if (typeof ready === "string" && this.published.has(this.objects.name(part.sha256))) {
@@ -527,7 +529,7 @@ export class MobileReplicaResources {
     let examined = 0;
     const upload = this.uploadProgress.page(candidates, context?.onProgress);
     for (const row of rows) {
-      if (!withinBudget(examined)) break;
+      if (context?.shouldYield?.() || !withinBudget(examined)) break;
       const id = resourceReferenceId(`tau-resource:${row.id}`);
       examined++;
       try {
@@ -537,7 +539,16 @@ export class MobileReplicaResources {
           throw new Error("RESOURCE_INVALID");
         if (
           await upload(id, part =>
-            this.transfer(id, manifest, false, refresh, part, this.check, context?.onTransfer)
+            this.transfer(
+              id,
+              manifest,
+              false,
+              refresh,
+              part,
+              this.check,
+              context?.onTransfer,
+              context?.shouldYield
+            )
           )
         )
           this.completed.add(id);

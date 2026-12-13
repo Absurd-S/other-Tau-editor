@@ -144,7 +144,7 @@ pub fn resolve_embedding_fingerprint_from_setting(setting: &Value) -> String {
     resolve_embedding_snapshot_from_setting(setting).fingerprint
 }
 
-fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+pub(super) fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>, String> {
     let value = conn
         .query_row(
             "SELECT value FROM index_meta WHERE key = ?1",

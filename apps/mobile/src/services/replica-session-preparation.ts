@@ -40,13 +40,18 @@ interface SessionPage {
   targets?: Record<string, SessionTarget>;
 }
 
+export type SessionObservations = Partial<Record<"capture" | "apply", string>>;
+
 export function mobilePdfSessionSync(
   scope: MobileCaptureScope,
   check: () => void,
   transport: ReplicaInvoke = invoke,
   diagnostics?: ReplicaDiagnostics,
-  resolve?: Access["resolve"]
+  resolve?: Access["resolve"],
+  observations: SessionObservations = {},
+  shouldYield?: () => boolean
 ) {
+  const interrupted = Symbol("session preparation yielded");
   const captured = new Map<string, string>();
   const received = new Map<string, string>();
   const frozen = structuredClone(scope);
@@ -58,6 +63,7 @@ export function mobilePdfSessionSync(
   });
   const call = async <T>(request: object): Promise<T> => {
     check();
+    if (shouldYield?.()) throw interrupted;
     const result = await trackLibraryRequest(
       transport<T>("replica_pdf_sessions", { payload: payload(request) }),
       "replica_pdf_sessions"
@@ -69,10 +75,9 @@ export function mobilePdfSessionSync(
     phase: "capture" | "apply",
     operation: (...args: Args) => Promise<{ count: number; retry: boolean }>
   ) => {
-    let completed: string | undefined;
     return async (...args: Args) => {
-      const previous = completed;
-      completed = undefined;
+      const previous = observations[phase];
+      delete observations[phase];
       const started = Date.now();
       const detail = { tables: ["chat_session_records"], chat: 1 };
       if (previous === undefined) diagnostics?.changed(phase, "start", detail);
@@ -85,7 +90,7 @@ export function mobilePdfSessionSync(
       try {
         const before = await observe();
         if (before !== null && previous === before) {
-          completed = before;
+          observations[phase] = before;
           return 0;
         }
         if (previous !== undefined)
@@ -94,7 +99,8 @@ export function mobilePdfSessionSync(
             scopeHash: before === null ? undefined : replicaDiagnosticId(before),
           });
         const result = await operation(...args);
-        if (!result.retry && before !== null && (await observe()) === before) completed = before;
+        if (!result.retry && before !== null && (await observe()) === before)
+          observations[phase] = before;
         diagnostics?.emit(phase, "prepared", {
           ...detail,
           count: result.count,
@@ -103,6 +109,7 @@ export function mobilePdfSessionSync(
         });
         return result.count;
       } catch (error) {
+        if (error === interrupted) return 0;
         diagnostics?.emit(
           phase,
           "rollback",
