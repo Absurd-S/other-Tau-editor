@@ -144,6 +144,7 @@ async function fixture(
   rules: {
     yieldToHost?: () => Promise<void>;
     policies?: Record<string, TablePolicy>;
+    publicationPolicy?: ReplicaStoreOptions["publicationPolicy"];
     codecs?: ReplicaCodecs;
     createDriver?: (image: Uint8Array) => SharedReplicaDriver;
   } = {}
@@ -295,7 +296,7 @@ async function fixture(
       }
     : undefined;
   const planner = new CapturedSourcePlanner(access, {
-    storeOptions: { pageSession },
+    storeOptions: { pageSession, publicationPolicy: rules.publicationPolicy },
     configuration: scope,
     policies,
     codecs,
@@ -386,7 +387,7 @@ async function fixture(
       configuration,
       policies,
       codecs,
-      { pageSession, ...storeOptions }
+      { pageSession, publicationPolicy: rules.publicationPolicy, ...storeOptions }
     );
     owned.push(() => endpoint.close());
     await endpoint.initialize();
@@ -1031,6 +1032,27 @@ it("分页核验中断不发布半份证明，跨批确认后遇到原生链外�
     pending
   );
   expect(f.native.db.prepare("SELECT title FROM facts WHERE id=3").pluck().get()).toBe("unmanaged");
+});
+
+it("启动时先排空本机队列，冷重放成功后下一笔独立修改不再重读旧组", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  const f = await fixture(64, undefined, {
+    createDriver: image => pageCandidate(runtime, image),
+    publicationPolicy: () => ({ scopes: () => [], ready: () => true }),
+  });
+  f.write("INSERT INTO facts VALUES(1,'offline',0)");
+  await f.planner.convert();
+  await f.endpoint.reconcile();
+  expect(f.endpoint.replayDiagnostics?.mode).toBe("full");
+  f.write("UPDATE facts SET score=1 WHERE id=1");
+  await f.endpoint.reconcile();
+  expect(f.endpoint.replayDiagnostics).toMatchObject({ mode: "append", events: 0 });
+  const cold = await f.peer("cold");
+  for (const frame of await f.endpoint.frames()) await cold.receive(frame);
+  cold.reconcile();
+  expect(cold.driver.db.prepare("SELECT score FROM facts").pluck().get()).toBe(1n);
+  await f.replay();
 });
 
 it("冻结后追加的本机写入沿原生证明接续，原捕获和接收副本都不必重建", async () => {

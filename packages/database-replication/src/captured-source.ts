@@ -239,6 +239,7 @@ async function openObservation(
   options: CapturedSourceOptions
 ): Promise<CapturedObservation | undefined> {
   access.check();
+  const started = Date.now();
   let driver: ReplicaDriver;
   let stamp: string;
   if (access.openSnapshot) {
@@ -253,6 +254,7 @@ async function openObservation(
     driver = options.createDriver(standaloneImage(Buffer.from(snapshot.image)));
     stamp = snapshot.stamp;
   }
+  const openedAt = Date.now();
   let store: ReplicaStore | undefined;
   try {
     access.check();
@@ -292,6 +294,7 @@ async function openObservation(
       profile.tables.some(table => !configuration.tables.includes(table.name))
     )
       throw new Error("原生捕获没有覆盖准确复制profile，原件保留");
+    const verifiedAt = Date.now();
     let page = readBatchPage(driver, configuration, true);
     const snapshotLast = page[0]!.id;
     let slice = Date.now();
@@ -332,6 +335,7 @@ async function openObservation(
           ? readBatchPage(driver, configuration, true, page.at(-1)!.id)
           : [];
     }
+    const invertedAt = Date.now();
     driver.startDelta(metadata);
     store = await ReplicaStore.open(
       driver,
@@ -344,6 +348,17 @@ async function openObservation(
       { ...options.storeOptions, projector: undefined }
     );
     access.check();
+    const readyAt = Date.now();
+    if (readyAt - started >= 500)
+      options.storeOptions?.diagnostics?.emit("capture", "summary", {
+        step: "worker-open",
+        role: "candidate",
+        readMs: openedAt - started,
+        verifyMs: verifiedAt - openedAt,
+        applyMs: invertedAt - verifiedAt,
+        setupMs: readyAt - invertedAt,
+        durationMs: readyAt - started,
+      });
     const last = batches.at(-1);
     if (!last) throw new Error("原生捕获批次缺失");
     return {
@@ -552,6 +567,7 @@ export class CapturedSourcePlanner {
       this.check();
       const observed = this.#observation;
       if (!observed || !observed.batches.length) return { status: "idle", converted: 0 };
+      const preparedAt = Date.now();
       const { driver, store, batches } = observed;
       if (!observed.delta) driver.startDelta(metadata);
       observed.delta = true;
@@ -588,6 +604,7 @@ export class CapturedSourcePlanner {
         });
         total += bytes.length;
       }
+      const capturedAt = Date.now();
       const proof = observed.continuation;
       if (!observed.nextPage && receipts.length === batches.length && observed.sequences) {
         const sequences = observed.sequences;
@@ -620,6 +637,7 @@ export class CapturedSourcePlanner {
           ? { expected: proof.expected, bytes, batches: raw, sequences: proof.sequences }
           : undefined;
       const verification = continuationMaterial && store.verifyCommitMaterial(continuationMaterial);
+      const commitAt = Date.now();
       const committed = delta.changes
         ? await this.access.stream!.commit({
             expected: observed.stamp,
@@ -639,11 +657,16 @@ export class CapturedSourcePlanner {
         this.discard();
         return { status: "stale", converted: 0 };
       }
+      const committedAt = Date.now();
       this.#trace.emit("capture", "converted", {
         count: receipts.length,
         bytes: length,
         role: "source",
-        durationMs: Date.now() - started,
+        setupMs: preparedAt - started,
+        captureMs: capturedAt - preparedAt,
+        encodeMs: commitAt - capturedAt,
+        commitMs: committedAt - commitAt,
+        durationMs: committedAt - started,
       });
       observed.batches.splice(0, receipts.length);
       if (!observed.batches.length && observed.nextPage) {
@@ -813,6 +836,8 @@ export class CapturedSourcePlanner {
       queue.reduce((sum, batch) => sum + (batch.bytes?.length ?? 0), total) > 64 * 1024 * 1024
     )
       return false;
+    if (!observed.batches.length && this.access.localInverse)
+      observed.store.restorePageFacts(observed.stamp);
     observed.sequences = { ...tail.sequences };
     observed.continuation = !observed.batches.length
       ? { expected: observed.stamp, sequences: observed.sequences }

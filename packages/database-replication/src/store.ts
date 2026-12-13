@@ -659,7 +659,7 @@ export class ReplicaStore {
       new ReplicaPublicationQueue(
         driver.db,
         publicationPolicy,
-        group => this.recordPublication(group),
+        (group, freshEvent) => this.recordPublication(group, freshEvent),
         this.diagnostics
       );
     this.#eventWindow =
@@ -2019,7 +2019,7 @@ export class ReplicaStore {
           codecAdmissionChanges(this.profile, this.driver.inspect(this.driver.take()))
         );
         timing.admissionMs = lap();
-        this.#publicationQueue?.flush();
+        this.#publicationQueue?.flush(undefined, captured ? event?.id : undefined);
         if (admit) {
           const readOnly = Boolean(this.driver.db.pragma("query_only", { simple: true }));
           try {
@@ -2199,7 +2199,7 @@ export class ReplicaStore {
     if (verifiedStamp) this.#verifiedFactsStamp = verifiedStamp;
     this.#eventWindow?.clear();
   }
-  private recordPublication(group: ReplicaPublicationGroup): void {
+  private recordPublication(group: ReplicaPublicationGroup, freshEvent?: string): void {
     group = readReplicaPublicationGroup(group, this.limits.maxDependencies);
     const manifest = canonicalJson(group);
     if (Buffer.byteLength(manifest) > this.limits.maxBytes)
@@ -2228,7 +2228,18 @@ export class ReplicaStore {
     const applied = this.driver.db.prepare(
       "SELECT 1 FROM replica_applications WHERE event_id=? AND status='applied'"
     );
-    if (group.events.some(member => applied.get(member))) {
+    // 同事务新建的单成员组没有改变原子边界，也不能清除既有的重放要求。
+    const freshSingleton =
+      group.events.length === 1 &&
+      group.events[0] === freshEvent &&
+      !this.driver.db
+        .prepare(
+          `SELECT 1 WHERE EXISTS(SELECT 1 FROM replica_inbox WHERE status='received')
+           OR EXISTS(SELECT 1 FROM replica_applications WHERE status IN ('waiting','conflict'))
+           OR EXISTS(SELECT 1 FROM replica_publication_disputes)`
+        )
+        .get();
+    if (!freshSingleton && group.events.some(member => applied.get(member))) {
       this.#publicationReplayRequired = true;
       this.#eventWindow?.clear();
     }
@@ -2848,10 +2859,10 @@ export class ReplicaStore {
       return;
     }
   }
-  /** 仅可用于刚打开的原生观察，或按连续尾段全部逆放得到的准确前值。 */
+  /** 仅可用于原生观察或已核对连续尾段的准确前值。 */
   restorePageFacts(token: string): void {
     const proof = this.pageVerification();
-    if (!proof || proof.token !== token || this.#factMirror || this.#verifiedFactsStamp) return;
+    if (!proof || proof.token !== token) return;
     const state = this.state();
     if (
       state.profile_hash !== this.profile.hash ||
@@ -2859,6 +2870,12 @@ export class ReplicaStore {
       this.driver.db.inTransaction
     )
       return;
+    if (this.#factMirror || this.#verifiedFactsStamp) {
+      // 接收端可能已经在相同水位完成冷重放，捕获副本只接续该裁决，不重建事实。
+      if (this.#factMirror && this.#verifiedFactsStamp === this.driver.stamp())
+        this.#publicationReplayRequired = proof.replayRequired;
+      return;
+    }
     this.#factMirror = forkFactMirror(this.driver, this.profile, proof.excluded.values());
     this.#excluded = proof.excluded;
     this.#pageLocalTables = proof.localTables;

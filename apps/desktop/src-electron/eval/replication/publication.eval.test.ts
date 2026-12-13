@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { peer, policies, visible } from "./fixture";
 
 const owned: ReplicaStore[] = [];
@@ -177,6 +178,34 @@ it("实际事务自动留下等待事件，新普通引用表沿声明归组，�
   expect(
     source.driver.db.prepare("SELECT event_id FROM replica_publication_pending").all()
   ).toEqual([]);
+});
+
+it("本机捕获的独立完成状态直接封组，保留已有历史且与冷端完整重放一致", async () => {
+  const source = await queued();
+  const target = await queued(source.checkpoint(), ":memory:", "receiver");
+  ready(source, noteScope(source, 7));
+  target.write(db => db.exec("INSERT INTO folders(title) VALUES('earlier')"));
+  for (const bytes of target.frames()) await source.receive(bytes);
+  source.reconcile();
+  const native = new ReplicaDriver({}, source.driver.db.serialize());
+  try {
+    native.start(["notes"]);
+    native.db.exec("UPDATE notes SET done=1,completed_at=123 WHERE id=7");
+    source.applyCaptured(native.take());
+  } finally {
+    native.stop();
+    native.close();
+  }
+  source.reconcile();
+  expect(source.replayDiagnostics).toMatchObject({ mode: "append", events: 0 });
+  for (const bytes of source.frames()) await target.receive(bytes);
+  target.reconcile();
+  expect(target.replayDiagnostics.mode).toBe("full");
+  expect(
+    target.driver.db.prepare("SELECT done,completed_at FROM notes WHERE title='original'").get()
+  ).toEqual({ done: 1n, completed_at: 123n });
+  expect(canonicalJson(source.logicalRows())).toBe(canonicalJson(target.logicalRows()));
+  expect(source.outcomes()).toEqual(target.outcomes());
 });
 
 it("一笔跨正文修改先归并所有未发布依赖，全部范围就绪后才封存", async () => {

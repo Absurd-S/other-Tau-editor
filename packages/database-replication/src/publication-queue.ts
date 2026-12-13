@@ -136,7 +136,7 @@ export class ReplicaPublicationQueue {
   constructor(
     private readonly db: Database.Database,
     private readonly policy: ReplicaPublicationPolicy,
-    private readonly seal: (group: ReplicaPublicationGroup) => void,
+    private readonly seal: (group: ReplicaPublicationGroup, freshEvent?: string) => void,
     private readonly diagnostics?: ReplicaDiagnostics
   ) {}
 
@@ -194,7 +194,7 @@ export class ReplicaPublicationQueue {
     return { members: [...members].sort(), scopes: [...scopes].sort() };
   }
 
-  flush(limit = 16): PublicationFlushResult {
+  flush(limit = 16, freshEvent?: string): PublicationFlushResult {
     if (!this.db.inTransaction) throw new Error("复制发布封存必须在原事务中执行");
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 64)
       throw new Error("复制封存批次超过预算");
@@ -236,7 +236,7 @@ export class ReplicaPublicationQueue {
           events: component.members,
         };
         this.db.transaction(() => {
-          this.seal(group);
+          this.seal(group, freshEvent);
           const remove = this.db.prepare(
             "DELETE FROM replica_publication_pending WHERE event_id=?"
           );

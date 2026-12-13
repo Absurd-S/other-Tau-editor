@@ -397,8 +397,15 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.knownEncodings(request.input);
     case "backlog":
       return value.backlog();
-    case "flushPublications":
+    case "flushPublications": {
+      // 原生只读事务已核验库身份并排空捕获，空队列无需为封组重建规划副本。
+      const [queue] = await value.rows(
+        "SELECT EXISTS(SELECT 1 FROM replica_publication_pending) AS pending"
+      );
+      if (queue?.pending === 0n || queue?.pending === 0)
+        return { sealed: [], waiting: [], failed: [], hasMore: false, pending: false };
       return value.flushPublications();
+    }
     case "refreshProjections":
       return value.refreshProjections();
     case "diagnostics":

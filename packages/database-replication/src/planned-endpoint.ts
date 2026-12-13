@@ -277,6 +277,7 @@ export class PlannedReplicaEndpoint {
         try {
           let originalSequences: Record<string, string>;
           if (!this.#cache) {
+            const openingAt = Date.now();
             let token: string;
             if (this.access.openSnapshot) {
               const opened = await this.access.openSnapshot();
@@ -294,6 +295,7 @@ export class PlannedReplicaEndpoint {
             this.access.check();
             if (typeof token !== "string" || !token || token.length > 1024)
               throw new Error("REPLICA_SNAPSHOT_INVALID: 原观察水位无效");
+            const openedAt = Date.now();
             this.#snapshots++;
             originalSequences = allocatorSequences(driver, this.access.allocators);
             const tables = (
@@ -330,6 +332,16 @@ export class PlannedReplicaEndpoint {
             this.#cache = { driver, store, token };
             store.restorePageFacts(token);
             if (this.#snapshots === 1) await store.restorePageReceipt(token);
+            const readyAt = Date.now();
+            if (readyAt - started >= 500)
+              this.#trace.emit("plan", "summary", {
+                role: "candidate",
+                step: "worker-open",
+                setupMs: openingAt - started,
+                readMs: openedAt - openingAt,
+                verifyMs: readyAt - openedAt,
+                durationMs: readyAt - started,
+              });
           } else {
             driver = this.#cache.driver;
             originalSequences = allocatorSequences(driver, this.access.allocators);
