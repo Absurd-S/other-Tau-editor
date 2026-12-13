@@ -15,6 +15,7 @@ import { usePortalContainer } from "@tau/ui";
 import { IConfigItem } from "../../types";
 import { HoveringBarContext } from "./context";
 import { calculateFloatingPosition } from "./floatingPosition";
+import { preserveToolbarSelection } from "./preserveToolbarSelection";
 
 type CompactGroupMenuProps = {
   id: string;
@@ -103,13 +104,15 @@ function CompactGroupMenu(props: CompactGroupMenuProps) {
     return null;
   }
 
+  // 收起分组时保留扩展实例，避免连同刚打开的弹窗一起卸载。
   const panel =
-    open && typeof document !== "undefined"
+    typeof document !== "undefined"
       ? createPortal(
           <div
             ref={panelRef}
             className="fixed z-[10020] flex animate-[ed-menu-fade-in_120ms_ease-out] items-center gap-[2px] rounded-[12px] border border-solid border-[var(--ed-border)] bg-[var(--ed-bg-surface)] p-[4px] shadow-[var(--ed-shadow-float)]"
-            style={{ left: position.left, top: position.top }}
+            style={{ left: position.left, top: position.top, display: open ? undefined : "none" }}
+            onMouseDown={preserveToolbarSelection}
             onPointerDown={event => {
               event.stopPropagation();
             }}
@@ -122,7 +125,7 @@ function CompactGroupMenu(props: CompactGroupMenuProps) {
               return (
                 <div
                   key={`${id}-${itemId}`}
-                  onClickCapture={() => {
+                  onClick={() => {
                     setOpen(false);
                   }}
                 >

@@ -32,6 +32,7 @@ import {
   COMPACT_TEXT_STYLE_GROUP_ID,
 } from "./compactLayout";
 import { calculateFloatingPosition } from "./floatingPosition";
+import { preserveToolbarSelection } from "./preserveToolbarSelection";
 
 import { menuGlassClass } from "../EditorContextMenu/menuClasses";
 
@@ -299,12 +300,6 @@ const SelectionToolbar = memo((props: IHoveringToolbarProps) => {
   }, [isHoveringBarShow, readOnly, updateToolbarPosition]);
 
   useEffect(() => {
-    if (!isHoveringBarShow) {
-      setIsCompact(false);
-    }
-  }, [isHoveringBarShow]);
-
-  useEffect(() => {
     if (readOnly) return;
     const fn = (e: MouseEvent) => {
       const el = ref.current;
@@ -354,6 +349,7 @@ const SelectionToolbar = memo((props: IHoveringToolbarProps) => {
             left: position.left,
             top: position.top,
           }}
+          onMouseDown={preserveToolbarSelection}
           onPointerDown={e => {
             e.stopPropagation();
           }}

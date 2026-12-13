@@ -144,16 +144,23 @@ describe("HoveringToolbar lifecycle", () => {
     expect(shownOwners()).toEqual([]);
   });
 
-  it("焦点进入工具栏子面板后仍保留当前编辑器的格式操作", async () => {
+  it("按下工具栏按钮时保留正文选区，子面板输入框仍能获取焦点", async () => {
     await render(0);
     await select(0);
     const trigger = [
       ...document.querySelectorAll<HTMLButtonElement>('button[data-toolbar-owner="0"]'),
     ].find(button => !button.closest('[aria-hidden="true"]'));
     if (!trigger) throw new Error("工具栏入口未挂载");
+    // 浏览器默认会在 mousedown 时清空正文选区，导致工具栏在 click 前消失。
+    const press = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    trigger.dispatchEvent(press);
+    expect(press.defaultPrevented).toBe(true);
     await act(async () => trigger.click());
     const field = document.querySelector<HTMLInputElement>('[data-toolbar-panel="0"]');
     if (!field) throw new Error("子面板未打开");
+    const fieldPress = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    field.dispatchEvent(fieldPress);
+    expect(fieldPress.defaultPrevented).toBe(false);
     await act(async () => {
       field.focus();
       window.getSelection()?.removeAllRanges();
