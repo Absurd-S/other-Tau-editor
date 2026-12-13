@@ -135,8 +135,7 @@ export interface ReplicaEndpoint
     sourceProtocolEpoch?: number
   ): Promise<"known" | "incompatible" | "invalid">;
   reconcile(): void | Promise<void>;
-  reconcileRemote?(): Promise<void>;
-  retryFailedReplay?(): void;
+  reconcileRemote?(options?: { retryFailed?: boolean }): Promise<void>;
   refreshProjections?(): void | Promise<void>;
   resourceCollectionHeld?(): boolean | Promise<boolean>;
   admitMaintenancePublication?(
@@ -263,6 +262,7 @@ export class AutomaticReplicaSync {
   #failures = 0;
   #retryAt: number | undefined;
   #failureError: string | undefined;
+  #replayError?: Error;
   #pendingLocal = false;
   #localQueuedAt?: number;
   #pushQueuedAt?: number;
@@ -353,19 +353,29 @@ export class AutomaticReplicaSync {
           )
         : undefined;
   }
-  retryState(): { readonly failures: number; readonly retryAt?: number } {
-    return { failures: this.#failures, retryAt: this.#retryAt };
+  retryState(): {
+    readonly failures: number;
+    readonly retryAt?: number;
+    readonly replayError?: string;
+  } {
+    return {
+      failures: this.#failures,
+      retryAt: this.#retryAt,
+      replayError: this.#replayError?.message,
+    };
   }
   restoreRetryState(value: ReturnType<AutomaticReplicaSync["retryState"]>): void {
     if (
       this.#running ||
       !Number.isSafeInteger(value.failures) ||
       value.failures < 0 ||
-      (value.retryAt !== undefined && !Number.isSafeInteger(value.retryAt))
+      (value.retryAt !== undefined && !Number.isSafeInteger(value.retryAt)) ||
+      (value.replayError !== undefined && typeof value.replayError !== "string")
     )
       throw new Error("REPLICA_SCHEDULE_INVALID");
     this.#failures = value.failures;
     this.#retryAt = value.retryAt;
+    this.#replayError = value.replayError === undefined ? undefined : new Error(value.replayError);
   }
   get configuration(): ReplicaSyncConfiguration {
     return this.#configuration;
@@ -438,7 +448,7 @@ export class AutomaticReplicaSync {
       !this.#task &&
       this.#running &&
       this.#configuration.autoSyncEnabled &&
-      this.#pushAvailable &&
+      (this.#pushAvailable || this.#replayError) &&
       !this.#localTimer
     ) {
       this.#localTimer = setTimeout(() => {
@@ -674,17 +684,20 @@ export class AutomaticReplicaSync {
           if (previous === "unsupported" && state !== "connected") this.armLocalCommit();
           if (previous === "connected" && state !== "connected") this.armTimer();
           if (state === "connected" && previous !== "connected") {
-            this.#retryAt = undefined;
+            if (!this.#replayError) this.#retryAt = undefined;
             this.schedule("connected");
           }
         }
       );
   }
   private schedule(trigger: Trigger): void {
+    // 回放失败仍允许接收缺片，网络失败则继续遵守传输退避。
+    const checkInputs =
+      this.#replayError && (trigger === "push" || trigger === "connected" || trigger === "local");
     if (
       !this.#running ||
       !this.#configuration.autoSyncEnabled ||
-      (this.#retryAt !== undefined && Date.now() < this.#retryAt)
+      (!checkInputs && this.#retryAt !== undefined && Date.now() < this.#retryAt)
     )
       return;
     void this.perform(trigger).catch(() => undefined);
@@ -756,7 +769,6 @@ export class AutomaticReplicaSync {
     return names;
   }
   async syncNow(): Promise<void> {
-    this.endpoint.retryFailedReplay?.();
     if (!this.#running) await this.start({ foreground: false });
     this.#failures = 0;
     this.#retryAt = undefined;
@@ -786,8 +798,11 @@ export class AutomaticReplicaSync {
           await this.pump();
           if (!this.#running || lifecycle !== this.#lifecycleGeneration) return;
           if (this.#status.phase === "error") {
-            const delay = replicaSyncRetryMilliseconds(this.#failures++, this.pollMilliseconds);
-            this.#retryAt = Date.now() + delay;
+            // 空推送不延长原期限，否则持续唤醒会让同一批输入永远得不到重试。
+            if (!this.#replayError || this.#retryAt === undefined) {
+              const delay = replicaSyncRetryMilliseconds(this.#failures++, this.pollMilliseconds);
+              this.#retryAt = Date.now() + delay;
+            }
             this.#failureError = this.#status.error;
             this.statusChanged(this.#status);
             throw new Error(this.#status.error);
@@ -813,6 +828,7 @@ export class AutomaticReplicaSync {
         const trigger = this.#trigger;
         const local = this.#localQueuedAt,
           push = this.#pushQueuedAt;
+        if (local !== undefined && this.#replayError) this.#retryAt = undefined;
         this.#localQueuedAt = this.#pushQueuedAt = undefined;
         this.#trigger = "follow-up";
         this.#transfers.clear();
@@ -849,6 +865,7 @@ export class AutomaticReplicaSync {
               continue;
             }
           }
+          if (error !== this.#replayError) this.#replayError = undefined;
           this.diagnostics.changed(this.#activePhase, "unconfirmed", {}, error);
           throw error;
         } finally {
@@ -1185,12 +1202,6 @@ export class AutomaticReplicaSync {
       this.#backlog = await this.endpoint.backlog();
       return;
     }
-    const now = new Date();
-    const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}:${now.getTimezoneOffset()}`;
-    if (this.#projectionDay !== day) {
-      await this.endpoint.refreshProjections?.();
-      this.#projectionDay = day;
-    }
     const preparation = await this.observe("publication", () =>
       this.endpoint.flushPublications?.()
     );
@@ -1219,6 +1230,7 @@ export class AutomaticReplicaSync {
         "REPLICA_DATA_SCOPE_MIGRATION_REQUIRED: 检查点与原数据命名空间不符，原队列保留"
       );
     const recovered = await this.endpoint.retryRejectedInputs?.();
+    if (recovered && this.#replayError) this.#retryAt = undefined;
     const peerRound = await this.#peers?.before(index && !index.baseline ? index.names : undefined);
     this.#waitingForPreparation ||= peerRound?.canPublish === false;
     let rollupReady = true;
@@ -1457,6 +1469,13 @@ export class AutomaticReplicaSync {
       fieldsReady = false;
     this.#waitingForPreparation ||= !fieldsReady;
     await this.applyReceived();
+    // 刷新投影也会协调事实，须先让新到的依赖参与回放。
+    const now = new Date();
+    const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}:${now.getTimezoneOffset()}`;
+    if (this.#projectionDay !== day) {
+      await this.endpoint.refreshProjections?.();
+      this.#projectionDay = day;
+    }
     this.#backlog = await this.endpoint.backlog();
     // 发布组未封口、成员尚未到齐或已有下一轮时，暂不发布中间水位，也不授予回收资格。
     const deferWatermark =
@@ -1523,10 +1542,21 @@ export class AutomaticReplicaSync {
   }
   private async applyReceived(): Promise<void> {
     this.#activePhase = "plan";
+    if (this.#replayError && this.#retryAt !== undefined && Date.now() < this.#retryAt)
+      throw this.#replayError;
+    this.#retryAt = undefined;
+    this.#replayError = undefined;
     this.progress({ stage: "applying" });
-    await this.observe("reconcile", () =>
-      this.endpoint.reconcileRemote ? this.endpoint.reconcileRemote() : this.endpoint.reconcile()
-    );
+    try {
+      await this.observe("reconcile", () =>
+        this.endpoint.reconcileRemote
+          ? this.endpoint.reconcileRemote({ retryFailed: true })
+          : this.endpoint.reconcile()
+      );
+    } catch (error) {
+      if (error instanceof Error) this.#replayError = error;
+      throw error;
+    }
   }
   private async drainResources(): Promise<void> {
     if (!this.#running || !this.syncResources) return;
@@ -1838,6 +1868,7 @@ export class AutomaticReplicaSync {
           record.hash
         );
         received = true;
+        if (outcome === "known" && this.#replayError) this.#retryAt = undefined;
         this.#activePhase = "transport";
         this.diagnostics.emit("transport", "download", {
           bytes: result.value.byteLength,

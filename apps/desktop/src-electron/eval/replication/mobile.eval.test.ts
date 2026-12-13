@@ -639,6 +639,54 @@ it("Rust 原生端耐久保存未就绪发件，规划器重建后自动封存�
   });
 });
 
+it("手机规划副本因安装失败被丢弃后，原生收件在退避到期时自动恢复", async () => {
+  const pc = await peer();
+  stores.push(pc);
+  const directory = mkdtempSync(join(tmpdir(), "tau-phone-retry-"));
+  const connection = await native(directory);
+  let blocked = false;
+  const phone = await NativeReplicaEndpoint.open(
+    connection,
+    { nativeBinding: binding },
+    { ...namespace, actor: randomUUID() },
+    policies,
+    pc.checkpoint(),
+    {},
+    {
+      prepareApply() {
+        if (blocked) throw new Error("installation unavailable");
+      },
+    }
+  );
+  endpoints.push(phone);
+  const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+  relays.push(relay);
+  const sync = new AutomaticReplicaSync(
+    phone,
+    new LoopbackReplicaProvider(relay.url, relay.token),
+    1
+  );
+  syncs.push(sync);
+  await sync.start({ foreground: false });
+  pc.write(db => db.exec("INSERT INTO folders(title) VALUES('pending')"));
+  for (const frame of pc.frames()) await phone.receive(frame);
+  blocked = true;
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    await expect(sync.syncNow()).rejects.toThrow("installation unavailable");
+    expect(await phone.rows("SELECT title FROM folders")).toEqual([]);
+    const retryAt = sync.status.retryAt;
+    if (!retryAt) throw new Error("未安排自动恢复");
+    blocked = false;
+    await vi.advanceTimersByTimeAsync(retryAt - Date.now());
+    await vi.waitFor(() => expect(sync.status.phase).toBe("idle"), { timeout: 8000 });
+    expect(await phone.rows("SELECT title FROM folders")).toEqual([{ title: "pending" }]);
+  } finally {
+    await sync.stop();
+    vi.useRealTimers();
+  }
+});
+
 it("真实电脑与 Rust 手机进程互相同步，同号对象独立且原生连接保持存活", async () => {
   const pc = await peer();
   stores.push(pc);

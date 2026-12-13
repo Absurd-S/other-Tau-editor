@@ -2546,16 +2546,13 @@ export class ReplicaStore {
     }
   }
 
-  retryFailedReplay(): void {
-    this.#failedReplay = undefined;
-  }
-
   private checkFailedReplay(): void {
     if (this.#failedReplay?.stamp === this.driver.stamp()) throw this.#failedReplay.error;
   }
 
-  async reconcileRemote(): Promise<void> {
-    this.checkFailedReplay();
+  async reconcileRemote(options?: { retryFailed?: boolean }): Promise<void> {
+    // 后台重试等待工作线程时，普通业务请求仍须保留原失败保护。
+    if (!options?.retryFailed) this.checkFailedReplay();
     if (!this.#backgroundPlan || this.#preparingApply) return this.reconcile();
     if (this.#reconciledStamp === this.driver.stamp()) return;
     if (this.#verifiedFactsStamp === this.driver.stamp()) {

@@ -102,6 +102,68 @@ async function setup(autoSyncEnabled = true) {
   };
 }
 
+async function interruptedReplay() {
+  const f = await setup();
+  await f.sync.syncNow();
+  let blocked = true;
+  let attempts = 0;
+  const db = f.target.driver.db;
+  db.function("installation_blocked", () => {
+    attempts++;
+    return Number(blocked);
+  });
+  db.exec(`CREATE TEMP TRIGGER reject_folder BEFORE INSERT ON folders
+    WHEN installation_blocked() BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+  f.source.write(connection => connection.exec("INSERT INTO folders(title) VALUES('first')"));
+  f.remote();
+  await expect(f.sync.syncNow()).rejects.toThrow("同步原生回放失败");
+  expect(f.visible()).toEqual([]);
+  expect(attempts).toBeGreaterThan(0);
+  const retryAt = f.sync.status.retryAt;
+  if (!retryAt) throw new Error("回放中止后没有安排重试");
+  return {
+    ...f,
+    retryAt,
+    attempts: () => attempts,
+    recover: () => {
+      blocked = false;
+    },
+  };
+}
+
+it("重建会话后重连和空推送不重算也不推迟期限，原输入到期自动提交", async () => {
+  const f = await interruptedReplay();
+  const attempts = f.attempts();
+  const state = f.sync.retryState();
+  await f.sync.stop();
+  const resumed = new AutomaticReplicaSync(f.target, f.session, 1);
+  cleanup.push(() => resumed.stop());
+  resumed.restoreRetryState(state);
+  await resumed.start({ foreground: false });
+  await vi.waitFor(() => expect(f.counts().watches).toBe(2));
+  f.recover();
+  f.state("connected");
+  await vi.advanceTimersByTimeAsync(100);
+  f.changed();
+  await vi.advanceTimersByTimeAsync(f.retryAt - Date.now() - 1);
+  expect(f.attempts()).toBe(attempts);
+  expect(resumed.status.retryAt).toBe(f.retryAt);
+  await vi.advanceTimersByTimeAsync(1);
+  await vi.waitFor(() => expect(f.visible()).toEqual(["first"]));
+  expect(resumed.retryState().failures).toBe(0);
+});
+
+it("回放退避期间新收件可唤醒原输入，无需等待定时重试", async () => {
+  const f = await interruptedReplay();
+  f.recover();
+  f.source.write(db => db.exec("INSERT INTO folders(title) VALUES('second')"));
+  f.remote();
+  f.changed();
+  await vi.waitFor(() => expect(f.visible()).toEqual(["first", "second"]));
+  expect(Date.now()).toBeLessThan(f.retryAt);
+  expect(f.sync.status.retryAt).toBeUndefined();
+});
+
 it("推送在低频周期前即时拉取，重复唤醒和重连补偿保留全部原事件", async () => {
   const f = await setup();
   f.state("connected");

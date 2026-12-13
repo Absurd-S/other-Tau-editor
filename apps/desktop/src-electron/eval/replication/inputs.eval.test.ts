@@ -137,8 +137,7 @@ it("回放中止后自动同步和业务请求不重复安装，手动重试和�
   );
   expect(attempts).toBe(afterFailure);
   expect(db.prepare("SELECT title FROM notes").pluck().get()).toBe("original");
-  target.retryFailedReplay();
-  await expect(target.reconcileRemote()).rejects.toThrow("同步原生回放失败");
+  await expect(target.reconcileRemote({ retryFailed: true })).rejects.toThrow("同步原生回放失败");
   expect(attempts).toBeGreaterThan(afterFailure);
   db.exec("DROP TRIGGER reject_note");
   source.write(connection => connection.exec("INSERT INTO folders(title) VALUES('new')"));
