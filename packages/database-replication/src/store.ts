@@ -265,6 +265,14 @@ export interface ReplicaStoreOptions {
     checkpoint?: ReplicaCheckpointSource
   ) => Promise<readonly ReplicationProfile[]>;
   readonly initialization?: "create" | "resume";
+  readonly backgroundPlan?: (
+    source: ReplicaStore,
+    verified: boolean,
+    progress?: ReplicaStoreOptions["onBootstrapProgress"]
+  ) => Promise<{
+    result: ReplicaBackgroundPlan;
+    mirror: ReplicaDriver;
+  }>;
   readonly beforeCheckpointInstall?: () => Promise<void>;
   readonly localScope?: ReplicaLocalScope;
   readonly projector?: ReplicaProjectorFactory;
@@ -295,6 +303,16 @@ interface PreparedData {
   readonly windowed: boolean;
   readonly adoption?: LocalAdoption;
 }
+/** 仅在受信任的宿主规划线程与所属连接之间传递，不能用作外部导入格式。 */
+export interface ReplicaBackgroundPlan {
+  readonly profile: string;
+  readonly configuration: ReplicaConfiguration;
+  readonly prepared: Omit<PreparedData, "stamp" | "window">;
+  readonly projectionsCurrent: boolean;
+  readonly admissions: ReturnType<CodecRowAdmissions["snapshot"]>;
+  readonly events: number;
+}
+class BackgroundReplayRequired extends Error {}
 const digest = async (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const sameBytes = (left: Uint8Array, right: Uint8Array) =>
   Buffer.from(left).equals(Buffer.from(right));
@@ -308,6 +326,7 @@ const defaultLimits: ReplicaDecodeLimits = {
   maxDependencies: 100000,
 };
 export class ReplicaStore {
+  readonly #backgroundPlan: ReplicaStoreOptions["backgroundPlan"];
   readonly #maintenanceAdmission: ReplicaStoreOptions["admitMaintenancePublication"];
   readonly #prepareApply: ReplicaStoreOptions["prepareApply"];
   readonly #deferApply: ReplicaStoreOptions["deferApply"];
@@ -360,6 +379,7 @@ export class ReplicaStore {
   readonly #verificationScope: (() => string) | undefined;
   readonly #openedScope: string | undefined;
   #restoredStamp: string | undefined;
+  #projectionScope: string | undefined;
   #verifiedFactsStamp: string | undefined;
   #factMirror: ReplicaDriver | undefined;
   #eventWindow: ReplicaEventWindow | undefined;
@@ -405,6 +425,7 @@ export class ReplicaStore {
     historicalCodecs: ReplicaCodecs
   ) {
     this.#configuration = structuredClone(configuration);
+    this.#backgroundPlan = options.backgroundPlan;
     this.#maintenanceAdmission = options.admitMaintenancePublication;
     this.#prepareApply = options.prepareApply;
     this.#deferApply = options.deferApply;
@@ -412,7 +433,11 @@ export class ReplicaStore {
     this.#localRoots = options.localRoots;
     this.diagnostics = options.diagnostics ?? new ReplicaDiagnostics(configuration);
     this.#diagnosticRole = options.diagnosticRole ?? "source";
-    if (driver.verifiedImage && !options.diagnosticRole && options.verificationScope) {
+    if (
+      (driver.verifiedImage || options.backgroundPlan) &&
+      !options.diagnosticRole &&
+      options.verificationScope
+    ) {
       this.#verificationScope = options.verificationScope;
       this.#openedScope = options.verificationScope();
     }
@@ -2300,7 +2325,7 @@ export class ReplicaStore {
     }
     return recovered;
   }
-  prepare(): PreparedReplicaPlan {
+  private ensureReferenceIndex() {
     if (this.#referenceIndex && this.state().profile_hash === this.profile.hash) {
       const owned = this.#verifiedFactsStamp === this.driver.stamp();
       this.#referenceIndex.ensure(
@@ -2309,14 +2334,17 @@ export class ReplicaStore {
       );
       if (owned) this.#verifiedFactsStamp = this.driver.stamp();
     }
+  }
+  prepare(beforeFull?: () => void): PreparedReplicaPlan {
+    this.ensureReferenceIndex();
     const prepare = () => {
       try {
-        return this.prepareOnce(true);
+        return this.prepareOnce(true, undefined, false, beforeFull);
       } catch (error) {
         if (!(error instanceof EventWindowFallback)) throw error;
         this.#eventWindow?.clear();
         this.#replay.fallbacks++;
-        return this.prepareOnce(false);
+        return this.prepareOnce(false, undefined, false, beforeFull);
       }
     };
     try {
@@ -2340,8 +2368,22 @@ export class ReplicaStore {
   ): Promise<void> {
     if (this.driver.db.inTransaction) throw new Error("复制开库核验需要空闲连接");
     if (this.#verifiedFactsStamp) return;
+    if (this.#backgroundPlan) {
+      await this.installBackgroundPlan(yieldToHost, progress);
+      return;
+    }
     const verified = this.verifiedImage("read");
     if (verified) return this.restoreVerifiedMirror(verified);
+    await this.auditOpening(yieldToHost, progress);
+    const token = this.prepare();
+    await yieldToHost();
+    if (this.commit(token) === "stale") throw new Error("复制开库回放期间资料库发生变化，请重试");
+    await yieldToHost();
+  }
+  private async auditOpening(
+    yieldToHost: () => Promise<void>,
+    progress?: ReplicaStoreOptions["onBootstrapProgress"]
+  ) {
     const stamp = this.driver.stamp();
     const started = Date.now();
     const total = this.rowStorage.currentCount();
@@ -2369,10 +2411,124 @@ export class ReplicaStore {
       count,
       durationMs: Date.now() - started,
     });
+  }
+
+  /** 在宿主冻结的隔离副本上规划。事实镜像保留规划前状态，最终安装仍校验真实副作用。 */
+  async planSnapshot(
+    verified: boolean,
+    check: () => void,
+    saveMirror: (mirror: ReplicaDriver) => Promise<void>,
+    progress?: ReplicaStoreOptions["onBootstrapProgress"]
+  ): Promise<ReplicaBackgroundPlan> {
+    if (verified) {
+      this.restoreVerifiedMirror(this.driver.stamp());
+      this.#publicationReplayRequired = true;
+    } else await this.auditOpening(async () => check(), progress);
+    check();
+    const confirm = this.#admissions.prepare();
+    confirm();
     const token = this.prepare();
-    await yieldToHost();
-    if (this.commit(token) === "stale") throw new Error("复制开库回放期间资料库发生变化，请重试");
-    await yieldToHost();
+    const plan = this.#prepared.get(token);
+    this.#prepared.delete(token);
+    if (!plan || !this.#factMirror || plan.windowed) throw new Error("REPLICA_PLAN_INVALID");
+    // 在隔离连接先验证派生数据。只有零写入的结果可直接确认，实际修复仍走原事务。
+    const projectionsCurrent =
+      !plan.rowsChanged &&
+      !plan.outcomesChanged &&
+      this.driver.db.transaction(() => this.#projections.apply(undefined).length === 0)();
+    const { stamp: _stamp, window: _window, ...prepared } = plan;
+    check();
+    await saveMirror(this.#factMirror);
+    return {
+      profile: this.profile.hash,
+      configuration: this.configuration,
+      prepared,
+      projectionsCurrent,
+      admissions: this.#admissions.snapshot(),
+      events: this.#replay.events,
+    };
+  }
+
+  private async installBackgroundPlan(
+    yieldToHost: () => Promise<void>,
+    progress?: ReplicaStoreOptions["onBootstrapProgress"]
+  ) {
+    if (
+      !this.#backgroundPlan ||
+      this.driver.db.inTransaction ||
+      this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
+    )
+      throw new Error("REPLICA_PLAN_INVALID: 规划需要无临时遮蔽的空闲连接");
+    this.ensureReferenceIndex();
+    const stamp = this.driver.stamp();
+    const scope = this.#verificationScope?.();
+    const zone = new Date().getTimezoneOffset();
+    const verified =
+      (this.#verifiedFactsStamp === stamp && !!this.#factMirror) ||
+      (!this.#verifiedFactsStamp && this.verifiedImage("read") === stamp);
+    const { result, mirror } = await this.#backgroundPlan(this, verified, progress);
+    let adopted = false;
+    try {
+      await yieldToHost();
+      if (
+        !this.driver.db.open ||
+        this.driver.stamp() !== stamp ||
+        this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name)) ||
+        result.profile !== this.profile.hash ||
+        canonicalJson(result.configuration) !== canonicalJson(this.configuration) ||
+        result.prepared.revision !== this.state().revision
+      )
+        throw new Error("REPLICA_PLAN_STALE: 规划期间资料库发生变化，保留输入并重试");
+      this.#factMirror?.close();
+      this.#factMirror = mirror;
+      adopted = true;
+      this.#verifiedFactsStamp = stamp;
+      this.#admissions.restore(result.admissions);
+      this.#replay = { ...this.#replay, mode: "full", events: result.events };
+      const token = Object.freeze({ prepared: true } as const);
+      this.#prepared.set(token, {
+        ...result.prepared,
+        stamp,
+        changeset: Buffer.from(result.prepared.changeset),
+      });
+      const current =
+        result.projectionsCurrent &&
+        scope &&
+        this.#verificationScope?.() === scope &&
+        new Date().getTimezoneOffset() === zone;
+      if (current) this.#projections.complete();
+      try {
+        if (this.commit(token) === "stale")
+          throw new Error("REPLICA_PLAN_STALE: 提交前资料库已变化");
+        if (
+          scope &&
+          this.#verificationScope?.() === scope &&
+          new Date().getTimezoneOffset() === zone
+        )
+          this.#projectionScope = scope + ":" + zone;
+      } catch (error) {
+        if (current) this.#projections.invalidate();
+        throw error;
+      }
+    } finally {
+      if (!adopted) mirror.close();
+    }
+  }
+
+  async reconcileRemote(): Promise<void> {
+    if (!this.#backgroundPlan || this.#preparingApply) return this.reconcile();
+    if (this.#reconciledStamp === this.driver.stamp()) return;
+    if (this.#verifiedFactsStamp === this.driver.stamp()) {
+      try {
+        const plan = this.prepare(() => {
+          throw new BackgroundReplayRequired();
+        });
+        if (this.commit(plan) !== "stale") return;
+      } catch (error) {
+        if (!(error instanceof BackgroundReplayRequired)) throw error;
+      }
+    }
+    await this.installBackgroundPlan(async () => {});
   }
   private *auditFacts(pages?: Generator<LogicalRow[]>): Generator<number> {
     if (this.#verifiedFactsStamp === this.driver.stamp() && this.#factMirror) return;
@@ -2395,7 +2551,8 @@ export class ReplicaStore {
   private prepareOnce(
     allowWindow: boolean,
     adoption?: LocalAdoption,
-    forceFull = false
+    forceFull = false,
+    beforeFull?: () => void
   ): PreparedReplicaPlan {
     const started = Date.now();
     if (this.driver.db.inTransaction && !forceFull && !this.applyingMaintenance)
@@ -2448,7 +2605,8 @@ export class ReplicaStore {
                 );
             }
           : undefined,
-        bytes => this.replayEvent(bytes)
+        bytes => this.replayEvent(bytes),
+        beforeFull
       );
       const publications =
         inputs.incremental || inputs.window
@@ -2539,6 +2697,32 @@ export class ReplicaStore {
       this.#factMirror = undefined;
       throw new Error("复制事实缓存存在未结束事务");
     }
+    // 已核验且没有可接纳的新输入时，沿用等待证明，仍由 commit 检查水位和投影。
+    if (
+      incremental &&
+      !decoded.length &&
+      !window &&
+      !adoption &&
+      !current.length &&
+      !this.#publicationReplayRequired &&
+      this.#admissions.reusable &&
+      !this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
+    ) {
+      const token: PreparedReplicaPlan = Object.freeze({ prepared: true });
+      this.#prepared.set(token, {
+        stamp: before,
+        revision: state.revision,
+        plan: { rows: [], outcomes: [] },
+        bindings: [],
+        changeset: Buffer.alloc(0),
+        rowsChanged: false,
+        outcomesChanged: false,
+        scope: new Set(),
+        window: nextWindow,
+        windowed: false,
+      });
+      return token;
+    }
     const incompleteManifests = new Set(
       (
         this.driver.db
@@ -2558,7 +2742,8 @@ export class ReplicaStore {
       this.driver.db,
       this.#localScope,
       adoption?.bindings,
-      this.#readAdmission
+      this.#readAdmission,
+      incremental && !adoption && !this.#publicationReplayRequired ? this.#admissions : undefined
     );
     let capturing = false,
       saved = false;
@@ -3031,6 +3216,16 @@ export class ReplicaStore {
   }
   refreshProjections(): void {
     this.reconcile();
+    if (
+      this.#projectionScope &&
+      this.#projectionScope ===
+        this.#verificationScope?.() + ":" + new Date().getTimezoneOffset() &&
+      !this.#projections.pending
+    ) {
+      this.#projectionScope = undefined;
+      return;
+    }
+    this.#projectionScope = undefined;
     if (!this.projectionTables.length) return;
     let projected: readonly string[] = [];
     let stamp: string | undefined;

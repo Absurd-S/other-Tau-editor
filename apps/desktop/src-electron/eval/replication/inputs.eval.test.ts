@@ -150,6 +150,56 @@ it("切回缺片库时分批核验，期间连接被改写不能交付，重新�
   expect(resumed.driver.db.prepare("SELECT done FROM notes").pluck().get()).toBe(1n);
 });
 
+it("后台核验拒绝过时副本，等待的发布组补齐后由原连接原子安装", async () => {
+  const f = await missing();
+  const backgroundPlan: NonNullable<ReplicaStoreOptions["backgroundPlan"]> = async (
+    source,
+    verified
+  ) => {
+    const snapshot = await peer(undefined, ":memory:", "receiver", {
+      driver: new ReplicaDriver({}, source.driver.db.serialize()),
+      storeOptions: { initialization: "resume" },
+    });
+    try {
+      let image: Buffer | undefined;
+      const result = await snapshot.planSnapshot(
+        verified,
+        () => {},
+        async mirror => {
+          image = mirror.db.serialize();
+        }
+      );
+      if (!image) throw new Error("副本没有生成事实镜像");
+      return { result: structuredClone(result), mirror: new ReplicaDriver({}, image) };
+    } finally {
+      snapshot.close();
+    }
+  };
+  const reopen = async () => {
+    const store = await peer(undefined, ":memory:", "receiver", {
+      driver: new ReplicaDriver({}, f.target.driver.db.serialize()),
+      storeOptions: { initialization: "resume", backgroundPlan },
+    });
+    stores.push(store);
+    return store;
+  };
+  const stale = await reopen();
+  await expect(
+    stale.prepareOpening(async () => {
+      stale.driver.db.exec("UPDATE notes SET title='newer'");
+    })
+  ).rejects.toThrow("REPLICA_PLAN_STALE");
+  expect(stale.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("newer");
+
+  const target = await reopen();
+  await target.prepareOpening(() => setImmediate());
+  expect(target.outcomes()).toEqual(f.target.outcomes());
+  await target.receive(f.last);
+  await target.reconcileRemote();
+  await equalFull(target, f.checkpoint, [...f.observed, f.last]);
+  expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("prepared");
+});
+
 it("缺片期间写入本机回执不重复回放旧事件，缺片到达后仍按原组接纳", async () => {
   const f = await missing();
   const before = f.target.outcomes();

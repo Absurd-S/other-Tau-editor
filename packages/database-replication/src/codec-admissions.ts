@@ -148,6 +148,22 @@ export class CodecRowAdmissions {
       },
     };
   }
+  get reusable() {
+    return [...this.validators.values()].every(rules => rules.every(rule => rule.cacheable));
+  }
+  snapshot() {
+    return this.initialized && this.reusable
+      ? { checks: this.checks, dependents: this.dependents }
+      : undefined;
+  }
+  // 候选保存点可以回滚，不能让它修改原连接的已提交依赖。
+  restore(snapshot: ReturnType<CodecRowAdmissions["snapshot"]>): void {
+    this.invalidate();
+    if (!snapshot) return;
+    for (const [key, check] of snapshot.checks) this.checks.set(key, check);
+    for (const [key, owners] of snapshot.dependents) this.dependents.set(key, new Set(owners));
+    this.initialized = true;
+  }
   invalidate(): void {
     this.initialized = false;
     this.checks.clear();

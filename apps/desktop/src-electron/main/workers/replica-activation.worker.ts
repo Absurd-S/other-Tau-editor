@@ -5,6 +5,7 @@ import {
   mainReplicaSource,
   mainReplicaMaterial,
 } from "@tau/database-replication/main/registration";
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { throttleReplicaProgress } from "@tau/database-replication/progress";
 import { desktopReplicaCodecs } from "../modules/database-replication/codecs";
@@ -18,7 +19,10 @@ import type {
 const { job, cancel } = workerData as { job: ActivationJob; cancel: Int32Array };
 const send = (message: ActivationMessage) => parentPort?.postMessage(message);
 const check = () => {
-  if (Atomics.load(cancel, 0)) throw new Error("REPLICA_ACTIVATION_CANCELLED");
+  if (Atomics.load(cancel, 0))
+    throw new Error(
+      job.kind === "plan" ? "REPLICA_PLAN_CANCELLED" : "REPLICA_ACTIVATION_CANCELLED"
+    );
 };
 async function run() {
   check();
@@ -66,7 +70,15 @@ async function run() {
       desktopReplicaCodecs,
       {
         ...desktopMainReplicaStoreOptions(job.policies),
-        initialization: "create",
+        initialization: job.kind === "plan" ? "resume" : "create",
+        ...(job.kind === "plan"
+          ? {
+              diagnostics: new ReplicaDiagnostics(job.configuration, diagnostic =>
+                send({ diagnostic })
+              ),
+              diagnosticRole: "candidate" as const,
+            }
+          : {}),
         resolvePreviousProfiles: async (_, profile) => {
           check();
           if (profile.hash !== job.profileHash) throw new Error("REPLICA_PROFILE_CHANGED");
@@ -78,7 +90,22 @@ async function run() {
         },
       }
     );
-    store.close({ keepDatabase: true });
+    try {
+      if (job.kind === "plan") {
+        const result = await store.planSnapshot(
+          job.verified,
+          check,
+          async mirror => {
+            await mirror.db.backup(job.mirrorFile);
+          },
+          report
+        );
+        check();
+        send({ result });
+      }
+    } finally {
+      store.close({ keepDatabase: true });
+    }
   } finally {
     db.close();
   }

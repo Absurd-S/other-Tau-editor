@@ -7,6 +7,7 @@ import { ClosedCacheRecoveryDiscovery } from "./cache-recovery-discovery";
 import { pendingContentHistorySql } from "@tau/database-replication/main/content-publication";
 import { prepareReplicaSessionResources } from "./resource-preparation";
 import { HistoryResourceSets } from "./history-resources";
+import { replicaWriteTask } from "../database-replication/write-diagnostics";
 import { setImmediate } from "node:timers/promises";
 
 export type ContentPreparationResult =
@@ -251,40 +252,42 @@ export class PendingContentPreparation {
       this.runtime.databaseForEvent({ db, name });
       active();
     };
-    const task = (async () => {
-      await recovery.index(check);
-      check();
-      const page = await this.runtime.prepareContentPage(
-        { db, name },
-        {
-          pendingOnly: true,
-          includeUnprepared: includeUnprepared(name),
-          after: this.cursors.get(db),
-          limit: 8,
-          check,
-        }
-      );
-      check();
-      const prepared = new Set(page.results.map(result => result.contentId));
-      for (const contentId of recovery.page(db)) {
+    const task = replicaWriteTask
+      .run("content-preparation", async () => {
+        await recovery.index(check);
         check();
-        if (prepared.has(contentId)) continue;
-        try {
-          page.results.push(await this.runtime.prepareContent({ db, name }, contentId, check));
-        } catch (error) {
+        const page = await this.runtime.prepareContentPage(
+          { db, name },
+          {
+            pendingOnly: true,
+            includeUnprepared: includeUnprepared(name),
+            after: this.cursors.get(db),
+            limit: 8,
+            check,
+          }
+        );
+        check();
+        const prepared = new Set(page.results.map(result => result.contentId));
+        for (const contentId of recovery.page(db)) {
           check();
-          page.results.push({
-            status: "failed",
-            contentId,
-            error: error instanceof Error ? error.message : String(error),
-          });
+          if (prepared.has(contentId)) continue;
+          try {
+            page.results.push(await this.runtime.prepareContent({ db, name }, contentId, check));
+          } catch (error) {
+            check();
+            page.results.push({
+              status: "failed",
+              contentId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
-      }
-      this.cursors.set(db, page.hasMore ? page.after : 0);
-      return page;
-    })().finally(() => {
-      this.task = undefined;
-    });
+        this.cursors.set(db, page.hasMore ? page.after : 0);
+        return page;
+      })
+      .finally(() => {
+        this.task = undefined;
+      });
     this.task = task;
     return task;
   }

@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import type { ReplicaStore } from "@tau/database-replication/store";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
+import { createWriteDiagnostics } from "./write-diagnostics";
 
 const profileKey = Symbol("replica-profile");
 interface Connection {
@@ -67,6 +68,7 @@ export function prepareReplicaDatabaseConnection(database: Database.Database) {
 export function replicaDatabaseConnection(database: Database.Database): Database.Database {
   const existing = connections.get(database);
   if (existing) return existing.proxy;
+  const record = createWriteDiagnostics();
   let depth = 0;
   let safeIntegers = false;
   const publicValue = (value: unknown): unknown => {
@@ -84,10 +86,13 @@ export function replicaDatabaseConnection(database: Database.Database): Database
     if (connection.failure) throw connection.failure;
     if (depth || !connection.store) return body();
     depth++;
+    const started = performance.now();
+    const store = connection.store;
     try {
-      return connection.store.write(() => body());
+      return store.write(() => body());
     } finally {
       depth--;
+      record(store, started);
     }
   };
   const statements = new WeakMap<Database.Statement, Database.Statement>();

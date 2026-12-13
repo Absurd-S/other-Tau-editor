@@ -67,7 +67,8 @@ export function readReplicaInputs(
   selectWindow?: (pending: readonly ReplicaEvent[]) => EventWindowSelection | undefined,
   forceFull = false,
   retainWaiting?: (event: string) => boolean,
-  decode: (bytes: Uint8Array) => ReplicaEvent = bytes => decodeReplicaEvent(bytes, profile, limits)
+  decode: (bytes: Uint8Array) => ReplicaEvent = bytes => decodeReplicaEvent(bytes, profile, limits),
+  beforeFull?: () => void
 ) {
   const pending = db
     .prepare(
@@ -109,6 +110,7 @@ export function readReplicaInputs(
   }
   if (incremental && !settled) incremental = waitingRemainsBlocked(db, decoded, retainWaiting);
   const window = !incremental && settled && !forceFull ? selectWindow?.(decoded) : undefined;
+  if (!incremental && !window) beforeFull?.();
   const events =
     incremental || window
       ? pending

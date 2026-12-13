@@ -95,6 +95,7 @@ import {
   replicaDatabasePhysicalConnection,
 } from "./managed";
 import { ReplicaResourceFiles } from "./resource-files";
+import { desktopBackgroundPlan } from "./background-plan";
 import { reserveDesktopRollup } from "./rollup-process";
 
 export interface DesktopReplicaRegistration {
@@ -123,6 +124,7 @@ export interface DesktopReplicaRegistration {
   readonly rejoin?: (store: ReplicaStore, check: () => void) => Promise<void>;
 }
 interface Session {
+  readonly planning: AbortController;
   store: ReplicaStore;
   sync: AutomaticReplicaSync;
   provider: ReplicaProviderSession;
@@ -146,7 +148,7 @@ interface Session {
 interface Opening {
   readonly provider: ReplicaProviderSession;
   readonly finished: Promise<void>;
-  closed: boolean;
+  readonly planning: AbortController;
 }
 const key = (name: string) => name.replace(/\.db$/, "");
 
@@ -425,13 +427,14 @@ export class DesktopReplicaHost {
     let finish!: () => void;
     const opening: Opening = {
       provider,
-      closed: false,
+      planning: new AbortController(),
       finished: new Promise<void>(resolve => {
         finish = resolve;
       }),
     };
     const check = () => {
-      if (opening.closed) throw new DOMException("资料库复制打开已取消", "AbortError");
+      if (opening.planning.signal.aborted)
+        throw new DOMException("资料库复制打开已取消", "AbortError");
     };
     this.openings.set(key(name), opening);
     let store: ReplicaStore | undefined;
@@ -450,6 +453,14 @@ export class DesktopReplicaHost {
           this.reportPreparation(name, progress)
         ),
         ...registration.storeOptions,
+        ...(process.type === "browser" &&
+        !registration.codecs &&
+        !database.memory &&
+        database.name &&
+        registration.validateConnection &&
+        registration.storeOptions?.initialization
+          ? { backgroundPlan: desktopBackgroundPlan(policies, check, opening.planning.signal) }
+          : {}),
         ...(mainReplicaStorageTypes(policies).length
           ? (await import("./main-storage")).desktopMainReplicaStoreOptions(policies, {
               resources: () => retentionResources?.retentionPins() ?? { complete: false, ids: [] },
@@ -818,6 +829,7 @@ export class DesktopReplicaHost {
       }
       const sync = createSync();
       const session: Session = {
+        planning: opening.planning,
         store,
         sync,
         provider,
@@ -868,7 +880,7 @@ export class DesktopReplicaHost {
         initializing &&
         !store &&
         !registration.join &&
-        !opening.closed &&
+        !opening.planning.signal.aborted &&
         registration.storeOptions?.initialization === "create" &&
         database.open &&
         !database.inTransaction &&
@@ -1107,7 +1119,7 @@ export class DesktopReplicaHost {
   async pause(name: string): Promise<void> {
     const opening = this.openings.get(key(name));
     if (opening) {
-      opening.closed = true;
+      opening.planning.abort();
       const results = await Promise.allSettled([opening.provider.close(), opening.finished]);
       const failed = results.find(result => result.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;
@@ -1159,7 +1171,7 @@ export class DesktopReplicaHost {
   async close(name: string): Promise<void> {
     const opening = this.openings.get(key(name));
     if (opening) {
-      opening.closed = true;
+      opening.planning.abort();
       const results = await Promise.allSettled([opening.provider.close(), opening.finished]);
       const failed = results.find(result => result.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;
@@ -1168,6 +1180,7 @@ export class DesktopReplicaHost {
     if (!session) return;
     return (session.closing ??= (async () => {
       clearTimeout(session.recoveryTimer);
+      session.planning.abort();
       const results = await Promise.allSettled([session.sync.stop(), session.provider.close()]);
       await session.lifecycle.catch(() => undefined);
       try {

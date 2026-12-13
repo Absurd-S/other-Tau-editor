@@ -4,6 +4,7 @@ import nextSql from "@tau/db-schema/src/history-archive/cold-next.sql?raw";
 import updateSql from "@tau/db-schema/src/history-archive/compress.sql?raw";
 import { compressHistoryPayload } from "../history-payload";
 import { warnThrottled } from "../../utils/throttled-log";
+import { replicaWriteTask } from "../database-replication/write-diagnostics";
 import { retainLibraryHistory } from "./history-retention";
 
 export interface HistoryCompressionResult {
@@ -187,7 +188,7 @@ function drain(): void {
     const [db, after] = next;
     pending.delete(db);
     try {
-      const retention = retainLibraryHistory(db);
+      const retention = replicaWriteTask.run("history-retention", () => retainLibraryHistory(db));
       if (retention.deferred || retention.processed) {
         if (retention.processed) pending.set(db, after);
         scheduled = false;
@@ -201,7 +202,8 @@ function drain(): void {
       return;
     }
     active = db;
-    void compressLibraryHistory(db, { after })
+    void replicaWriteTask
+      .run("history-compression", () => compressLibraryHistory(db, { after }))
       .then(result => {
         if (!result.deferred && result.scanned === 64 && db.open) pending.set(db, result.cursor);
         else if (!result.deferred && rescan.has(db) && db.open) {

@@ -1,7 +1,11 @@
 import { Worker } from "node:worker_threads";
 import { join } from "node:path";
 import type { TablePolicy } from "@tau/db-schema/replication";
-import type { ReplicaConfiguration, ReplicaStore } from "@tau/database-replication/store";
+import type {
+  ReplicaBackgroundPlan,
+  ReplicaConfiguration,
+  ReplicaStore,
+} from "@tau/database-replication/store";
 import type {
   ReplicaProgressListener,
   ReplicaSyncProgress,
@@ -16,28 +20,35 @@ export type ActivationJob =
       schemaVersion: number;
       policies: Readonly<Record<string, TablePolicy>>;
     }
-  | {
-      kind: "baseline";
+  | ((
+      | {
+          kind: "baseline";
+        }
+      | { kind: "plan"; verified: boolean; mirrorFile: string }
+    ) & {
       file: string;
       configuration: ReplicaConfiguration;
       profileHash: string;
       policies: Readonly<Record<string, TablePolicy>>;
       previousProfiles: ReplicaStore["previousProfiles"];
-    };
+    });
 export type ActivationMessage =
   | { progress: ReplicaSyncProgress }
+  | { result: ReplicaBackgroundPlan }
+  | { diagnostic: import("@tau/database-replication/diagnostics").ReplicaDiagnosticEvent }
   | { done: true }
   | { error: string };
 
-/** 只在独立连接的原子事务内建立基线，等待线程关闭连接后再由原窗口接管。 */
+/** 原窗口只接收已关闭独立连接的工作线程结果。 */
 export function runActivationWorker(
   job: ActivationJob,
   signal?: AbortSignal,
-  progress?: ReplicaProgressListener
+  progress?: ReplicaProgressListener,
+  diagnostics?: ReplicaStore["diagnostics"]
 ) {
   signal?.throwIfAborted();
   const cancel = new Int32Array(new SharedArrayBuffer(4));
-  return new Promise<void>((resolve, reject) => {
+  return new Promise<ReplicaBackgroundPlan | undefined>((resolve, reject) => {
     const worker = new Worker(join(__dirname, "replica-activation-worker.js"), {
       workerData: { job, cancel },
     });
@@ -45,10 +56,13 @@ export function runActivationWorker(
       Atomics.store(cancel, 0, 1);
     };
     signal?.addEventListener("abort", stop, { once: true });
+    let result: ReplicaBackgroundPlan | undefined;
     let done = false,
       failure: Error | undefined;
     worker.on("message", (message: ActivationMessage) => {
       if ("progress" in message) progress?.(message.progress);
+      else if ("result" in message) result = message.result;
+      else if ("diagnostic" in message) diagnostics?.forward(message.diagnostic);
       else if ("error" in message) failure = new Error(message.error);
       else done = true;
     });
@@ -59,7 +73,7 @@ export function runActivationWorker(
       signal?.removeEventListener("abort", stop);
       if (failure || code !== 0 || !done)
         reject(failure ?? new Error("REPLICA_ACTIVATION_WORKER_CLOSED"));
-      else resolve();
+      else resolve(result);
     });
   });
 }

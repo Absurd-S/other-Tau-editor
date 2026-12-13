@@ -35,6 +35,7 @@ export function captureLibraryHistory(
   publication?: { contentId: number; stateHash: string }
 ) {
   prepareHistoryBackup(store.db);
+  let receiptOnly = false;
   db.prepare("ATTACH DATABASE ? AS history_cache").run(store.db.name);
   try {
     db.transaction(() => {
@@ -77,6 +78,7 @@ export function captureLibraryHistory(
       ) {
         confirmPublication();
         db.exec("DROP TABLE temp.history_documents");
+        receiptOnly = true;
         return;
       }
       db.exec(recoverRetirements);
@@ -117,7 +119,8 @@ export function captureLibraryHistory(
     }).immediate();
   } finally {
     db.prepare("DETACH DATABASE history_cache").run();
-    requestHistoryCompression(db);
+    // 新设备逐篇补本机回执时没有新增历史，不重复唤醒整库清理。
+    if (!receiptOnly) requestHistoryCompression(db);
   }
 }
 

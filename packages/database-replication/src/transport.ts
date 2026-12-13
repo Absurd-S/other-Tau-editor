@@ -134,6 +134,7 @@ export interface ReplicaEndpoint
     sourceProtocolEpoch?: number
   ): Promise<"known" | "incompatible" | "invalid">;
   reconcile(): void | Promise<void>;
+  reconcileRemote?(): Promise<void>;
   refreshProjections?(): void | Promise<void>;
   resourceCollectionHeld?(): boolean | Promise<boolean>;
   admitMaintenancePublication?(
@@ -1269,7 +1270,9 @@ export class AutomaticReplicaSync {
     this.#waitingForPreparation ||= !fieldsReady;
     this.#activePhase = "plan";
     this.progress({ stage: "applying" });
-    await this.observe("reconcile", () => this.endpoint.reconcile());
+    await this.observe("reconcile", () =>
+      this.endpoint.reconcileRemote ? this.endpoint.reconcileRemote() : this.endpoint.reconcile()
+    );
     this.#backlog = await this.endpoint.backlog();
     // 发布组未封口、成员尚未到齐或已有下一轮时，暂不发布中间水位，也不授予回收资格。
     const deferWatermark =

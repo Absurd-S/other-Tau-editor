@@ -57,7 +57,8 @@ export class ReplicaConstraintPlanner {
     private readonly localDatabase = driver.db,
     localScope?: ReplicaLocalScope,
     localAdoptions: readonly IdentityBinding[] = [],
-    readAdmission?: ReplicaAdmissionRead
+    readAdmission?: ReplicaAdmissionRead,
+    verified?: CodecRowAdmissions
   ) {
     this.#validation = new ConstraintValidation(driver, profile);
     const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
@@ -81,6 +82,12 @@ export class ReplicaConstraintPlanner {
       },
       readAdmission
     );
+    const snapshot = verified?.snapshot();
+    if (snapshot) {
+      this.#admissions.restore(snapshot);
+      const confirm = this.#validation.prepare();
+      confirm();
+    }
     this.#bindings = [...bindings, ...localAdoptions];
     this.#bindingIndex = new Map(
       this.#bindings.map(binding => [referenceKey(binding.ref), binding])
@@ -137,7 +144,7 @@ export class ReplicaConstraintPlanner {
         )
       );
       const current = this.#validation.current();
-      if (!current)
+      if (!current || !this.#initialized)
         for (const binding of this.#bindings) {
           const key = referenceKey(binding.ref);
           if (this.#original.has(key) || this.#accepted.has(key) || next.has(key)) dirty.add(key);
