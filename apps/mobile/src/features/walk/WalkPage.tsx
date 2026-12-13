@@ -580,7 +580,7 @@ function WalkPaperSheet({
       }`}
       style={{ transform }}
     >
-      <div className="scrollbar-hide medium:px-14 medium:pt-5 flex-1 overflow-y-auto px-6 pt-1.5 pb-[calc(64px+var(--mobile-safe-bottom))]">
+      <div className="scrollbar-hide medium:px-14 medium:pt-5 flex-1 touch-pan-y overflow-y-auto px-6 pt-1.5 pb-[calc(64px+var(--mobile-safe-bottom))]">
         <div className="mx-auto w-full max-w-[620px]">
           <div className="text-ink-3 mb-1.5 flex flex-wrap items-center gap-1.5 text-[12px]">
             <span className="text-accent-text inline-flex items-center gap-1 font-bold">
