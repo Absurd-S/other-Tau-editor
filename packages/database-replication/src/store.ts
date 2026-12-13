@@ -326,7 +326,21 @@ export interface ReplicaIncrementalPlan {
   readonly window?: WindowSnapshot;
   readonly events: number;
 }
+export interface ReplicaBatchPlan {
+  readonly revision: bigint;
+  readonly delta: Uint8Array;
+  readonly eventId: string;
+  readonly count: number;
+  readonly tables: readonly string[];
+}
 export interface ReplicaIncrementalPlanner {
+  batch?(
+    source: ReplicaStore,
+    mirror: ReplicaDriver,
+    revision: bigint,
+    bytes: Uint8Array
+  ): Promise<ReplicaBatchPlan | undefined>;
+
   plan(
     source: ReplicaStore,
     mirror: ReplicaDriver,
@@ -401,6 +415,8 @@ export class ReplicaStore {
   readonly #prepared = new WeakMap<PreparedReplicaPlan, PreparedData>();
   readonly #listeners = new Set<(change: ReplicaCommitted) => void>();
   #depth = 0;
+  #closed = false;
+  #batchPending?: Promise<unknown>;
   #reconciledStamp: string | undefined;
   #failedReplay?: { stamp: string; error: ReplicaApplyError };
   readonly #verificationScope: (() => string) | undefined;
@@ -1568,10 +1584,263 @@ export class ReplicaStore {
   applyCaptured(bytes: Uint8Array): void {
     this.writeTransaction(() => this.driver.applyCaptured(bytes), undefined, true);
   }
+  private generateLocalEvent(
+    changes: readonly CapturedRow[],
+    state: LocalState,
+    timing: { normalizeMs: number; encodeMs: number },
+    lap: () => number
+  ) {
+    const checkpoint = this.#history.checkpoint(state.checkpoint);
+    const knownSequence = this.driver.db
+      .prepare("SELECT COALESCE(MAX(sequence),0) FROM replica_events WHERE actor=?")
+      .pluck()
+      .get(state.actor_id) as bigint;
+    const sequence = increment(
+        knownSequence > state.next_sequence ? knownSequence : state.next_sequence
+      ),
+      clock = increment(state.lamport);
+
+    const captured = normalizeCapture(
+      this.driver,
+      this.profile,
+      changes,
+      [],
+      [],
+      {
+        protocol: 1,
+        source: state.source_id,
+        epoch: state.epoch,
+        profile: state.profile_hash,
+        actor: state.actor_id,
+        sequence: String(sequence),
+        clock: String(clock),
+        id: replicaEventId(state.actor_id, String(sequence)),
+      },
+      checkpoint.id,
+      this.codecs,
+      this.rowStorage,
+      this.#localScope
+    );
+    timing.normalizeMs = lap();
+    if (captured.event.mutations.length) {
+      const logical = encodeReplicaEvent(captured.event);
+      const payload = deflateReplicaFields(logical, replicaFieldStorage(this.driver.db).put);
+      if (payload.length > this.limits.maxBytes) throw new Error("复制包超出接纳预算");
+      const event = decodeReplicaEvent(
+        logical,
+        this.profile,
+        payload === logical ? this.limits : { ...this.limits, maxBytes: logical.length }
+      );
+      timing.encodeMs = lap();
+      const rows = appendLocalReplicaEvent(this.profile, captured.observedRows, event, this.codecs);
+
+      this.driver.db
+        .prepare("INSERT INTO replica_events(id,actor,sequence,lamport,payload) VALUES(?,?,?,?,?)")
+        .run(event.id, event.actor, sequence, clock, payload);
+      this.driver.db.prepare("INSERT INTO replica_outbox VALUES(?)").run(event.id);
+      this.driver.db
+        .prepare("INSERT INTO replica_applications VALUES(?,'applied',?)")
+        .run(event.id, canonicalJson({ event: event.id, status: "applied" }));
+      persistBindings(this.driver.db, captured.bindings, this.profile);
+      this.rowStorage.save(rows);
+      this.#referenceIndex?.update(rows);
+      const observed = new Map(captured.observedRows.map(row => [referenceKey(row.ref), row]));
+      // 更新仍以旧行追溯原引用；新增行直接复用同一事务刚保存的事实。
+      for (const row of rows) {
+        const key = referenceKey(row.ref);
+        if (!observed.has(key)) observed.set(key, row);
+      }
+      this.#publicationQueue?.capture(
+        event,
+        ref => observed.get(referenceKey(ref)) ?? this.rowStorage.current(ref)
+      );
+      this.driver.db
+        .prepare(
+          "UPDATE replica_state SET next_sequence=?,lamport=?,revision=?,materialized=? WHERE id='main'"
+        )
+        .run(sequence, clock, increment(state.revision), ROW_STORAGE_FORMAT);
+      return { event, before: captured.observedRows, retainedBindings: captured.retainedBindings };
+    }
+  }
+  /** 仅供规划线程中的隔离副本调用，返回复制元数据，不接管业务投影或触发器。 */
+  planBatch(
+    driver: ReplicaDriver,
+    revision: bigint,
+    bytes: Uint8Array,
+    options: ReplicaStoreOptions,
+    codecs: ReplicaCodecs
+  ): ReplicaBatchPlan | undefined {
+    if (
+      this.#diagnosticRole !== "candidate" ||
+      !this.driver.db.readonly ||
+      !driver.db.inTransaction ||
+      driver.db.readonly ||
+      !driver.db.memory
+    )
+      throw new Error("REPLICA_PLAN_INVALID");
+    if (
+      this.driver.db.pragma("schema_version", { simple: true }) !==
+      driver.db.pragma("schema_version", { simple: true })
+    )
+      throw new Error("REPLICA_PROFILE_CHANGED");
+    const candidate = new ReplicaStore(
+      driver,
+      this.profile,
+      this.configuration,
+      this.limits,
+      this.codecs,
+      options,
+      this.#rootPolicies,
+      codecs
+    );
+    const state = candidate.state();
+    if (
+      state.actor_id !== this.configuration.actor ||
+      state.epoch !== this.configuration.epoch ||
+      state.source_id !== this.configuration.source ||
+      state.profile_hash !== this.profile.hash ||
+      !sameBytes(state.materialized, ROW_STORAGE_FORMAT)
+    )
+      throw new Error("REPLICA_PROFILE_CHANGED");
+    if (state.revision !== revision) return;
+    return driver.db.transaction(() => {
+      driver.db.pragma("defer_foreign_keys=ON");
+      driver.applyCaptured(bytes);
+      driver.startDelta(
+        REPLICA_METADATA.filter(
+          name => name !== "replica_install_context" && !name.startsWith("replica_capture_")
+        )
+      );
+      try {
+        const generated = candidate.generateLocalEvent(
+          driver.inspect(bytes),
+          state,
+          { normalizeMs: 0, encodeMs: 0 },
+          () => 0
+        );
+        if (!generated || generated.retainedBindings.length) return;
+        const delta = driver.takeDelta();
+        if (!delta.length || delta.length > this.limits.maxBytes) return;
+        const event = generated.event;
+        return {
+          revision,
+          delta,
+          eventId: event.id,
+          count: event.mutations.length,
+          tables: [...new Set(event.mutations.map(row => row.row.table))],
+        };
+      } finally {
+        driver.stopDelta();
+      }
+    })();
+  }
+
+  /** 回调必须可重复执行且只有事务内 SQL 副作用。试写完整回滚，等待线程期间不持有写锁。 */
+  async writeBatch<T>(body: (db: Database.Database, preview?: boolean) => T): Promise<T> {
+    if (this.#depth || this.driver.db.inTransaction) return this.write(body);
+    // 同库批量操作串行生成候选，普通事务可以在等待期间继续提交。
+    while (this.#batchPending) await this.#batchPending.catch(() => undefined);
+    if (this.#closed) throw new Error("REPLICA_PLAN_CANCELLED");
+    const pending = this.prepareBatchWrite(body);
+    this.#batchPending = pending;
+    try {
+      return await pending;
+    } finally {
+      this.#batchPending = undefined;
+    }
+  }
+  private async prepareBatchWrite<T>(
+    body: (db: Database.Database, preview?: boolean) => T
+  ): Promise<T> {
+    const planner = this.#incrementalPlanner,
+      mirror = this.#factMirror,
+      db = this.driver.db;
+    const before = this.driver.stamp();
+    if (
+      !planner?.batch ||
+      !mirror ||
+      !this.#backgroundPlan ||
+      !this.#onReconcileNeeded ||
+      this.#preparingApply ||
+      this.applyingMaintenance ||
+      before !== this.#verifiedFactsStamp
+    )
+      return this.write(body);
+    const tables = this.profile.tables.map(table => table.name);
+    if (this.#temporaryFactShadows.get(...tables)) return this.write(body);
+    const rollback = new Error("rollback preview");
+    let input: Buffer | undefined;
+    let stamp: string | undefined;
+    const started = performance.now();
+    const revision = this.state().revision;
+    try {
+      db.transaction(() => {
+        if (this.driver.stamp() !== before) throw new Error("REPLICA_PLAN_STALE");
+        const mode = this.driver.mode;
+        this.driver.start(tables);
+        this.driver.mode = 0;
+        this.#depth++;
+        try {
+          const value = body(db, true);
+          if (
+            value &&
+            typeof value === "object" &&
+            typeof Reflect.get(value, "then") === "function"
+          )
+            throw new Error("复制写事务不能等待异步工作");
+          input = this.driver.take();
+        } finally {
+          this.#depth--;
+          this.driver.mode = mode;
+          this.driver.stop();
+          stamp = this.driver.stamp();
+        }
+        throw rollback;
+      }).immediate();
+    } catch (error) {
+      if (!db.inTransaction && stamp && stamp === this.driver.stamp()) {
+        this.#verifiedFactsStamp = stamp;
+        if (this.#reconciledStamp === before) this.#reconciledStamp = stamp;
+      }
+      if (error !== rollback) throw error;
+    }
+    if (
+      !input?.length ||
+      input.length > this.limits.maxBytes ||
+      !stamp ||
+      stamp !== this.#verifiedFactsStamp
+    )
+      return this.write(body);
+    const previewMs = performance.now() - started;
+    const plan = await planner.batch(this, mirror, revision, input);
+    if (!db.open || this.#closed) throw new Error("REPLICA_PLAN_CANCELLED");
+    const current =
+      plan &&
+      this.#factMirror === mirror &&
+      this.driver.stamp() === stamp &&
+      !this.#temporaryFactShadows.get(...tables);
+    this.diagnostics.emit("capture", "prepared", {
+      role: "candidate",
+      durationMs: performance.now() - started,
+      inputMs: previewMs,
+      bytes: input.length,
+      count: plan?.count,
+      ...(current ? {} : { outcome: "stale" as const }),
+    });
+    if (this.driver.stamp() !== this.#verifiedFactsStamp)
+      throw new Error("REPLICA_PLAN_STALE: 主库已在当前连接外变化，请重试");
+    return this.writeTransaction(
+      body,
+      undefined,
+      false,
+      current && plan ? { ...plan, input, stamp } : undefined
+    );
+  }
   private writeTransaction<T>(
     body: (database: Database.Database) => T,
     admit: ((event: ReplicaEvent | undefined) => undefined) | undefined,
-    captured: boolean
+    captured: boolean,
+    candidate?: ReplicaBatchPlan & { input: Buffer; stamp: string }
   ): T {
     if (this.#depth) {
       if (admit || captured) throw new Error("REPLICA_TRANSACTION_ACTIVE: 核准写入不能嵌套");
@@ -1613,6 +1882,7 @@ export class ReplicaStore {
       this.#verifiedFactsStamp = this.driver.stamp();
     } else if (!background) this.reconcileForWrite("before-write");
     let event: ReplicaEvent | undefined;
+    let installed: ReplicaBatchPlan | undefined;
     let verifiedStamp: string | undefined;
     let writtenStamp: string | undefined;
     let committedChanges: Buffer | undefined;
@@ -1634,7 +1904,6 @@ export class ReplicaStore {
       if (this.driver.db.pragma("foreign_keys", { simple: true }) !== 1n)
         throw new Error("复制事务要求启用外键");
       const state = this.state();
-      const checkpoint = this.#history.checkpoint(state.checkpoint);
       const canSettle =
         !captured &&
         (!background || this.#reconciledStamp === beforeWrite) &&
@@ -1643,14 +1912,6 @@ export class ReplicaStore {
             "SELECT 1 FROM replica_applications WHERE status IN ('waiting','conflict') LIMIT 1"
           )
           .get();
-      const knownSequence = this.driver.db
-        .prepare("SELECT COALESCE(MAX(sequence),0) FROM replica_events WHERE actor=?")
-        .pluck()
-        .get(state.actor_id) as bigint;
-      const sequence = increment(
-          knownSequence > state.next_sequence ? knownSequence : state.next_sequence
-        ),
-        clock = increment(state.lamport);
       this.#depth++;
       const previousMode = this.driver.mode;
       this.driver.mode = 0;
@@ -1676,75 +1937,26 @@ export class ReplicaStore {
         this.#chunkedBlobs.validate(changes, true);
         timing.validateMs = lap();
         if (changes.length) {
-          const captured = normalizeCapture(
-            this.driver,
-            this.profile,
-            changes,
-            [],
-            [],
-            {
-              protocol: 1,
-              source: state.source_id,
-              epoch: state.epoch,
-              profile: state.profile_hash,
-              actor: state.actor_id,
-              sequence: String(sequence),
-              clock: String(clock),
-              id: replicaEventId(state.actor_id, String(sequence)),
-            },
-            checkpoint.id,
-            this.codecs,
-            this.rowStorage,
-            this.#localScope
-          );
-          timing.normalizeMs = lap();
-          if (captured.event.mutations.length) {
-            retainedBindings = captured.retainedBindings;
-            const logical = encodeReplicaEvent(captured.event);
-            const payload = deflateReplicaFields(logical, replicaFieldStorage(this.driver.db).put);
-            if (payload.length > this.limits.maxBytes) throw new Error("复制包超出接纳预算");
-            event = decodeReplicaEvent(
-              logical,
-              this.profile,
-              payload === logical ? this.limits : { ...this.limits, maxBytes: logical.length }
-            );
-            timing.encodeMs = lap();
-            const rows = appendLocalReplicaEvent(
-              this.profile,
-              captured.observedRows,
-              event,
-              this.codecs
-            );
-            windowEntry = { event, before: captured.observedRows, settled: canSettle };
-            this.driver.db
-              .prepare(
-                "INSERT INTO replica_events(id,actor,sequence,lamport,payload) VALUES(?,?,?,?,?)"
-              )
-              .run(event.id, event.actor, sequence, clock, payload);
-            this.driver.db.prepare("INSERT INTO replica_outbox VALUES(?)").run(event.id);
-            this.driver.db
-              .prepare("INSERT INTO replica_applications VALUES(?,'applied',?)")
-              .run(event.id, canonicalJson({ event: event.id, status: "applied" }));
-            persistBindings(this.driver.db, captured.bindings, this.profile);
-            this.rowStorage.save(rows);
-            this.#referenceIndex?.update(rows);
-            const observed = new Map(
-              captured.observedRows.map(row => [referenceKey(row.ref), row])
-            );
-            // 更新仍以旧行追溯原引用；新增行直接复用同一事务刚保存的事实。
-            for (const row of rows) {
-              const key = referenceKey(row.ref);
-              if (!observed.has(key)) observed.set(key, row);
+          if (
+            candidate &&
+            candidate.stamp === beforeWrite &&
+            bytes.equals(candidate.input) &&
+            state.revision === candidate.revision
+          ) {
+            this.driver.apply(candidate.delta);
+            if (
+              !this.driver.take().equals(bytes) ||
+              this.state().revision !== increment(state.revision)
+            )
+              throw new Error("REPLICA_PLAN_INVALID: 安装本机事件期间事实或水位变化");
+            installed = candidate;
+          } else {
+            const generated = this.generateLocalEvent(changes, state, timing, lap);
+            if (generated) {
+              event = generated.event;
+              retainedBindings = generated.retainedBindings;
+              windowEntry = { event, before: generated.before, settled: canSettle };
             }
-            this.#publicationQueue?.capture(
-              event,
-              ref => observed.get(referenceKey(ref)) ?? this.rowStorage.current(ref)
-            );
-            this.driver.db
-              .prepare(
-                "UPDATE replica_state SET next_sequence=?,lamport=?,revision=?,materialized=? WHERE id='main'"
-              )
-              .run(sequence, clock, increment(state.revision), ROW_STORAGE_FORMAT);
           }
         }
         timing.persistMs = lap();
@@ -1771,7 +1983,7 @@ export class ReplicaStore {
             if (!readOnly) this.driver.db.pragma("query_only=OFF");
           }
         }
-        if (projected.length && !event)
+        if (projected.length && !event && !installed)
           this.driver.db
             .prepare("UPDATE replica_state SET revision=? WHERE id='main'")
             .run(increment(state.revision));
@@ -1804,6 +2016,7 @@ export class ReplicaStore {
     if (verifiedStamp) this.#reconciledStamp = verifiedStamp;
     if (writtenStamp) this.#verifiedFactsStamp = writtenStamp;
     if (committedChanges) this.updateFactMirror(committedChanges, [], undefined, retainedBindings);
+    if (installed) this.#eventWindow?.clear();
     if (windowEntry && this.#eventWindow) {
       try {
         if (!windowEntry.settled) this.#eventWindow.clear();
@@ -1820,23 +2033,31 @@ export class ReplicaStore {
     }
     const mirrorMs = lap();
     const durationMs = last - started;
-    if (event || durationMs >= 16)
+    if (event || installed || durationMs >= 16)
       this.diagnostics.emit("capture", "transaction", {
         role: this.#diagnosticRole,
         ...timing,
         commitMs,
         mirrorMs,
         durationMs,
-        ...(event
+        ...(installed
           ? {
-              tables: [...new Set(event.mutations.map(mutation => mutation.row.table))],
-              count: event.mutations.length,
-              eventHash: replicaDiagnosticId(event.id),
+              outcome: "applied",
+              tables: installed.tables,
+              count: installed.count,
+              eventHash: replicaDiagnosticId(installed.eventId),
             }
-          : {}),
+          : event
+            ? {
+                tables: [...new Set(event.mutations.map(mutation => mutation.row.table))],
+                count: event.mutations.length,
+                eventHash: replicaDiagnosticId(event.id),
+              }
+            : {}),
       });
-    if (event || projected.length)
+    if (event || installed || projected.length)
       this.notify("local", [
+        ...(installed?.tables ?? []),
         ...(event?.mutations.map(mutation => mutation.row.table) ?? []),
         ...projected,
       ]);
@@ -3593,6 +3814,7 @@ export class ReplicaStore {
         this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
       }
     }
+    this.#closed = true;
     this.#listeners.clear();
     this.#incrementalPlanner?.reset();
     this.#factMirror?.close();

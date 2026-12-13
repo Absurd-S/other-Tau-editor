@@ -1,4 +1,4 @@
-import { singleQueryCommand } from "../database-command";
+import { singleQueryCommand, batchDatabaseCommand } from "../database-command";
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { IPublishHistory, PublishContentType } from "@/types/publish";
@@ -37,7 +37,10 @@ export default class PublishHistoryTable {
       "delete-publish-history": this.delete.bind(this),
       "delete-publish-history-by-paths": this.deleteByPaths.bind(this),
       "clear-publish-history": this.clearAll.bind(this),
-      "batch-upsert-publish-history": this.batchUpsert.bind(this),
+      "batch-upsert-publish-history": batchDatabaseCommand(
+        (items: Parameters<typeof PublishHistoryTable.batchUpsert>[1]) => items.length,
+        this.batchUpsert.bind(this)
+      ),
     };
   }
   static parseRow(row: Record<string, unknown>): IPublishHistory {
@@ -121,9 +124,9 @@ export default class PublishHistoryTable {
       sourceType?: PublishContentType;
       sourceId?: number;
       destination?: string;
-    }>
+    }>,
+    now = Date.now()
   ): void {
-    const now = Date.now();
     const stmt = db.prepare(`
       INSERT INTO publish_history (file_path, content_hash, source_type, source_id, publish_time)
       VALUES (?, ?, ?, ?, ?)

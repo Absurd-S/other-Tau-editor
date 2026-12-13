@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const sources = join(root, "apps/desktop/native/sqlite-replication");
 export const readSqliteReplicationSources = () =>
-  ["native-port-napi.cpp", "native-port.hpp.inc", "image-pages.c"].map(name =>
+  ["native-port-napi.cpp", "native-port.hpp.inc", "image-pages.c", "tau-snapshot.cpp"].map(name =>
     Buffer.from(readFileSync(join(sources, name), "utf8").replace(/\r\n/g, "\n"))
   );
 
@@ -32,6 +32,13 @@ export function stageSqliteReplicationSource(directory) {
     "'sources': ['image-pages.c']"
   );
   writeFileSync(join(directory, "src/tau-session.cpp"), inputs[0]);
+  writeFileSync(join(directory, "src/tau-snapshot.cpp"), inputs[3]);
+  change(
+    directory,
+    "src/objects/database.cpp",
+    "if (databaseFd.IsNumber()) {",
+    "if (TauSnapshot::pending && in_memory && !readonly && !buffer.IsBuffer()) {\n\t\topen_status = TauSnapshot::Connect(&db_handle, mask);\n\t} else if (databaseFd.IsNumber()) {"
+  );
   change(
     directory,
     "src/better_sqlite3.cpp",
@@ -85,7 +92,7 @@ export function stageSqliteReplicationSource(directory) {
     directory,
     "src/better_sqlite3.cpp",
     '#include "objects/database.cpp"',
-    '#include "objects/database.cpp"\n#include "tau-session.cpp"'
+    '#include "tau-snapshot.cpp"\n#include "objects/database.cpp"\n#include "tau-session.cpp"'
   );
   change(directory, "binding.gyp", "'force_build%': 0", "'force_build%': 1");
   change(
@@ -115,6 +122,12 @@ export function verifySqliteReplicationSource(directory) {
   if (
     !inputs.every(input => input.length > 0) ||
     !installed.equals(inputs[0]) ||
+    !entry.includes('#include "tau-snapshot.cpp"') ||
+    !readFileSync(join(directory, "src/objects/database.cpp"), "utf8").includes(
+      "TauSnapshot::Connect("
+    ) ||
+    readFileSync(join(directory, "src/tau-snapshot.cpp"), "utf8").replace(/\r\n/g, "\n") !==
+      inputs[3].toString() ||
     readFileSync(join(directory, "deps/image-pages.c"), "utf8").replace(/\r\n/g, "\n") !==
       inputs[2].toString() ||
     !header.includes(inputs[1].toString().trim()) ||

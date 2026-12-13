@@ -77,7 +77,7 @@ index 7259dfef74d0cec4d4d4bf225ab5acd78436cca7..37c51d92f90dd4ddb18feb6b8cd62ea4
        'direct_dependent_settings': {
          'include_dirs': ['<(SHARED_INTERMEDIATE_DIR)/sqlite3/'],
 diff --git a/src/better_sqlite3.cpp b/src/better_sqlite3.cpp
-index 41e1a9bb3d724f7d14e899c1a320faf1faec7ee2..fbce454e3a26c3b725165bc9de7c6847bfbdfac6 100644
+index 41e1a9bb3d724f7d14e899c1a320faf1faec7ee2..5e6947b12e06a64f9052ad3760906a2e5fdd5f4d 100644
 --- a/src/better_sqlite3.cpp
 +++ b/src/better_sqlite3.cpp
 @@ -12,6 +12,7 @@
@@ -88,16 +88,18 @@ index 41e1a9bb3d724f7d14e899c1a320faf1faec7ee2..fbce454e3a26c3b725165bc9de7c6847
  
  struct Addon;
  class Database;
-@@ -44,6 +45,7 @@ class Backup;
+@@ -43,7 +44,9 @@ class Backup;
+ 
  #include "objects/backup.cpp"
  #include "objects/statement.cpp"
++#include "tau-snapshot.cpp"
  #include "objects/database.cpp"
 +#include "tau-session.cpp"
  #include "objects/statement-iterator.cpp"
  
  Napi::Object InitAll(Napi::Env env, Napi::Object exports) {
 diff --git a/src/objects/database.cpp b/src/objects/database.cpp
-index 71225d445f0abc0c0e681a0bfd3a067c35edfd44..a2b096af3f794f413bcd3e6154f325d80fce20b9 100644
+index 71225d445f0abc0c0e681a0bfd3a067c35edfd44..89564db96f8fa252ae6dad6a6f4340afe093eed4 100644
 --- a/src/objects/database.cpp
 +++ b/src/objects/database.cpp
 @@ -36,6 +36,7 @@ Database::~Database() {
@@ -116,7 +118,18 @@ index 71225d445f0abc0c0e681a0bfd3a067c35edfd44..a2b096af3f794f413bcd3e6154f325d8
  		PrototypeMethod<Database, &Database::JS_exec>("exec", addon),
  		PrototypeMethod<Database, &Database::JS_backup>("backup", addon),
  		PrototypeMethod<Database, &Database::JS_serialize>("serialize", addon),
-@@ -207,6 +209,7 @@ NODE_METHOD(Database::JS_new) {
+@@ -160,7 +162,9 @@ NODE_METHOD(Database::JS_new) {
+ 
+ 	int open_status;
+ 	const char* open_error = NULL;
+-	if (databaseFd.IsNumber()) {
++	if (TauSnapshot::pending && in_memory && !readonly && !buffer.IsBuffer()) {
++		open_status = TauSnapshot::Connect(&db_handle, mask);
++	} else if (databaseFd.IsNumber()) {
+ 		if (!IsInt32(databaseFd) || databaseFd.As<Napi::Number>().Int32Value() < 0 || !IsInt32(journalFd) || journalFd.As<Napi::Number>().Int32Value() < 0) {
+ 			return ThrowTypeError(env, "Expected file descriptors to be non-negative 32-bit integers");
+ 		}
+@@ -207,6 +211,7 @@ NODE_METHOD(Database::JS_new) {
  	has_logger = logger.IsFunction();
  	if (has_logger) this->logger.Reset(logger, 1);
  	addon->dbs.insert(this);
@@ -206,10 +219,10 @@ index d3f39d8641baae120816d14e55d285a3c30f75e0..aa56ac2f8a266c2cd5fa83476a2b313f
  	this->extras = new Extras(env, addon->RowFactory.Value(), addon->ArrayFactory.Value(), addon->NextId());
 diff --git a/src/tau-session.cpp b/src/tau-session.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..87b6775960a9e8d590c2dc8d137712bf3d907b2f
+index 0000000000000000000000000000000000000000..33060ff359acb326bbbbb4201ca8a4c755241ab2
 --- /dev/null
 +++ b/src/tau-session.cpp
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,406 @@
 +extern "C" int tau_image_pages(sqlite3*, unsigned, unsigned char*, size_t);
 +
 +namespace TauSync {
@@ -390,6 +403,15 @@ index 0000000000000000000000000000000000000000..87b6775960a9e8d590c2dc8d137712bf
 +	REQUIRE_DATABASE_NOT_BUSY(db->GetState());
 +	REQUIRE_DATABASE_NO_ITERATORS_UNLESS_UNSAFE(db->GetState());
 +	std::string action = command.Utf8Value();
++	if (action == "snapshot") {
++		const char* path = sqlite3_db_filename(db->db_handle, "main");
++		if (!path || !*path || !info[1].IsFunction() || TauSnapshot::pending) return ThrowTypeError(env, "Expected snapshot factory");
++		const std::string filename(path);
++		TauSnapshot::pending = filename.c_str();
++		auto result = info[1].As<Napi::Function>().Call({});
++		TauSnapshot::pending = nullptr;
++		return result;
++	}
 +	if (action == "imagePages") {
 +		if (!info[1].IsBuffer() || !info[2].IsNumber()) return ThrowTypeError(env, "Expected image buffer and first page");
 +		auto output = info[1].As<Napi::Buffer<unsigned char>>();
@@ -619,3 +641,114 @@ index e409f2c884dbb85ee107c11e9d8c254ebbb97ea2..8c137e59dd9173aa03ff2bbedc3fb76e
  	MUTATE_CHECK();                                                            \
  	const bool bound = stmt->bound;                                            \
  	if (!bound) {                                                              \
+diff --git a/src/tau-snapshot.cpp b/src/tau-snapshot.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9458bcaedabd627976f97d52c6af60badef01644
+--- /dev/null
++++ b/src/tau-snapshot.cpp
+@@ -0,0 +1,105 @@
++extern "C" int tau_image_pages(sqlite3*, unsigned, unsigned char*, size_t);
++
++// Read pages through a pinned SQLite reader, never through the database file
++// directly. The private pager can stage changes but cannot write or commit.
++namespace TauSnapshot {
++struct File {
++	sqlite3_file base;
++	sqlite3* reader;
++	int page;
++	sqlite3_int64 size;
++	unsigned char* scratch;
++};
++static thread_local const char* pending = nullptr;
++
++static int Close(sqlite3_file* file) {
++	auto* f = reinterpret_cast<File*>(file);
++	sqlite3_free(f->scratch);
++	return sqlite3_close(f->reader);
++}
++
++static int Read(sqlite3_file* file, void* buffer, int length, sqlite3_int64 offset) {
++	auto* f = reinterpret_cast<File*>(file);
++	if (offset < 0 || length <= 0) return SQLITE_IOERR_READ;
++	auto* output = static_cast<unsigned char*>(buffer);
++	while (length > 0 && offset < f->size) {
++		const unsigned page = static_cast<unsigned>(offset / f->page) + 1;
++		const int start = offset % f->page;
++		const int n = std::min(length, f->page - start);
++		auto* dest = n == f->page ? output : f->scratch;
++		int rc = tau_image_pages(f->reader, page, dest, f->page);
++		if (rc != SQLITE_OK) return SQLITE_IOERR_READ;
++		// The reader already resolves WAL frames. No journal belongs to the branch.
++		if (page == 1) dest[18] = dest[19] = 1;
++		if (dest != output) memcpy(output, dest + start, n);
++		length -= n;
++		output += n;
++		offset += n;
++	}
++	if (length == 0) return SQLITE_OK;
++	memset(output, 0, length);
++	return SQLITE_IOERR_SHORT_READ;
++}
++
++static const sqlite3_io_methods methods = {
++	1, Close, Read,
++	[](sqlite3_file*, const void*, int, sqlite3_int64){ return SQLITE_READONLY; },
++	[](sqlite3_file*, sqlite3_int64){ return SQLITE_READONLY; },
++	[](sqlite3_file*, int){ return SQLITE_OK; },
++	[](sqlite3_file* f, sqlite3_int64* n){ *n = reinterpret_cast<File*>(f)->size; return SQLITE_OK; },
++	[](sqlite3_file*, int){ return SQLITE_OK; },
++	[](sqlite3_file*, int){ return SQLITE_OK; },
++	[](sqlite3_file*, int* held){ *held = 0; return SQLITE_OK; },
++	[](sqlite3_file*, int, void*){ return SQLITE_NOTFOUND; },
++	[](sqlite3_file*){ return 4096; },
++	[](sqlite3_file*){ return 0; },
++	nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
++};
++
++static int Open(sqlite3_vfs*, const char*, sqlite3_file* file, int flags, int* out) {
++	file->pMethods = nullptr;
++	if (!pending || !(flags & SQLITE_OPEN_MAIN_DB)) return SQLITE_CANTOPEN;
++	const char* path = pending;
++	pending = nullptr;
++	auto* f = reinterpret_cast<File*>(file);
++	f->scratch = nullptr;
++	int rc = sqlite3_open_v2(path, &f->reader, SQLITE_OPEN_READONLY | SQLITE_OPEN_PRIVATECACHE, nullptr);
++	if (rc == SQLITE_OK) rc = sqlite3_exec(f->reader, "BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1", nullptr, nullptr, nullptr);
++	auto read = [&](const char* sql) -> sqlite3_int64 {
++		if (rc != SQLITE_OK) return 0;
++		sqlite3_stmt* st = nullptr;
++		rc = sqlite3_prepare_v2(f->reader, sql, -1, &st, nullptr);
++		sqlite3_int64 value = 0;
++		if (rc == SQLITE_OK) {
++			if (sqlite3_step(st) != SQLITE_ROW) rc = SQLITE_IOERR_READ;
++			else value = sqlite3_column_int64(st, 0);
++		}
++		sqlite3_finalize(st);
++		return value;
++	};
++	f->page = static_cast<int>(read("PRAGMA main.page_size"));
++	f->size = read("PRAGMA main.page_count") * f->page;
++	if (rc == SQLITE_OK && (f->page < 512 || f->page > 65536 || f->size <= 0)) rc = SQLITE_NOTADB;
++	if (rc == SQLITE_OK && !(f->scratch = static_cast<unsigned char*>(sqlite3_malloc(f->page)))) rc = SQLITE_NOMEM;
++	if (rc != SQLITE_OK) { Close(file); return rc; }
++	file->pMethods = &methods;
++	if (out) *out = flags;
++	return SQLITE_OK;
++}
++
++static int Connect(sqlite3** result, int flags) {
++	static sqlite3_vfs vfs;
++	static std::once_flag once;
++	std::call_once(once, [](){
++		vfs = *sqlite3_vfs_find(nullptr);
++		vfs.pNext = nullptr;
++		vfs.zName = "tau-private-pager";
++		vfs.szOsFile = sizeof(File);
++		vfs.xOpen = Open;
++		vfs.xAccess = [](sqlite3_vfs*,const char*,int,int* exists){ *exists = 0; return SQLITE_OK; };
++		vfs.xDelete = [](sqlite3_vfs*,const char*,int){ return SQLITE_READONLY; };
++		sqlite3_vfs_register(&vfs, 0);
++	});
++	return sqlite3_open_v2("tau-private-pager", result, flags, vfs.zName);
++}
++}

@@ -1,4 +1,4 @@
-import { singleQueryCommand } from "../database-command";
+import { singleQueryCommand, batchDatabaseCommand } from "../database-command";
 import Database from "better-sqlite3";
 import { IPublishSelection, PublishContentType } from "@/types/publish";
 
@@ -10,7 +10,10 @@ export default class PublishSelectionTable {
       "upsert-publish-selection": this.upsert.bind(this),
       "delete-publish-selection": this.delete.bind(this),
       "clear-publish-selections": this.clearAll.bind(this),
-      "batch-upsert-publish-selections": this.batchUpsert.bind(this),
+      "batch-upsert-publish-selections": batchDatabaseCommand(
+        (items: Parameters<typeof PublishSelectionTable.batchUpsert>[1]) => items.length,
+        this.batchUpsert.bind(this)
+      ),
     };
   }
   static parseRow(row: Record<string, unknown>): IPublishSelection {
@@ -81,9 +84,9 @@ export default class PublishSelectionTable {
       contentId: number;
       parentPath?: string;
       selected?: boolean;
-    }>
+    }>,
+    now = Date.now()
   ): void {
-    const now = Date.now();
     const stmt = db.prepare(`
       INSERT INTO publish_selections (content_type, content_id, parent_path, selected, update_time)
       VALUES (?, ?, ?, ?, ?)

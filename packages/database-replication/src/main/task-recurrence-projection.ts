@@ -271,6 +271,15 @@ export function taskRecurrenceProjection(
         [owner.todo_item_id, owner.todo_created_at, id]
       );
   };
+  // 普通批量写入只探测周期历史与旧投影，避免为每个无周期任务重建规则。
+  const recurringOwner = db.prepare(`SELECT id AS todo_item_id,create_time AS todo_created_at
+    FROM todo_item t WHERE id=? AND (
+      EXISTS(SELECT 1 FROM todo_recurrence_history h WHERE h.todo_item_id=t.id AND h.todo_created_at=t.create_time)
+      OR EXISTS(SELECT 1 FROM todo_recurrence_projection_state p WHERE p.todo_item_id=t.id AND p.todo_created_at=t.create_time)
+    )`);
+  const removedOwner = db.prepare(
+    "SELECT todo_item_id,todo_created_at FROM todo_recurrence_projection_state WHERE todo_item_id=?"
+  );
   const ownersOf = (changes: readonly CapturedRow[] | undefined): Owner[] => {
     if (!changes)
       return db
@@ -293,16 +302,9 @@ export function taskRecurrenceProjection(
       let owner: Owner | undefined;
       if (change.table === "todo_item") {
         const id = field("id");
-        owner = db
-          .prepare(
-            "SELECT id AS todo_item_id,create_time AS todo_created_at FROM todo_item WHERE id=?"
-          )
-          .get(id) as Owner | undefined;
-        owner ??= db
-          .prepare(
-            "SELECT todo_item_id,todo_created_at FROM todo_recurrence_projection_state WHERE todo_item_id=?"
-          )
-          .get(id) as Owner | undefined;
+        owner = (change.operation === "delete" ? removedOwner : recurringOwner).get(id) as
+          | Owner
+          | undefined;
       } else {
         const id = field("todo_item_id"),
           birth = field("todo_created_at");

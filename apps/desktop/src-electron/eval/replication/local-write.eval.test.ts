@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -9,9 +9,13 @@ import { ReplicaStore } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
-
 import { buildIncrementalReader } from "./fixture";
 import { desktopIncrementalPlanner } from "../../main/modules/database-replication/incremental-plan";
+import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
+import { executeDatabaseCommand } from "../../main/modules/database-command";
+import TodoItemTable from "../../main/modules/tables/todo-item";
+vi.mock("electron");
+vi.mock("../../main/modules/video-note-index-queue");
 
 const source = process.env.TAU_REPLICA_WRITE_SOURCE;
 it.skipIf(!source)(
@@ -94,14 +98,117 @@ it.skipIf(!source)(
           );
         };
         measure("edit", 100, i => edit.run("probe" + i, id));
-        measure("batch100", 1, () => {
-          for (let i = 0; i < 100; i++) add.run(group, "batch" + i);
+        const measureBatch = async <T>(
+          kind: string,
+          background: boolean,
+          n: number,
+          body: () => T | Promise<T>
+        ) => {
+          const start = performance.now();
+          let last = start,
+            gap = 0;
+          const timer = setInterval(() => {
+            const now = performance.now();
+            gap = Math.max(gap, now - last);
+            last = now;
+          }, 1);
+          try {
+            return await body();
+          } finally {
+            clearInterval(timer);
+            const end = performance.now();
+            console.log(
+              kind,
+              JSON.stringify({
+                background,
+                n,
+                total: end - start,
+                mainGap: Math.max(gap, end - last),
+              })
+            );
+          }
+        };
+        const assertBackgroundEvent = (size: number) => {
+          expect(
+            store.diagnostics
+              .snapshot()
+              .recent.filter(e => e.phase === "capture" && e.action === "transaction")
+              .at(-1)
+          ).toMatchObject({ count: size, outcome: "applied" });
+        };
+        for (const n of [100, 1000]) {
+          for (let pass = 0; pass < 3; pass++) {
+            for (const background of pass % 2 ? [false, true] : [true, false]) {
+              const prefix = "probe-" + n + "-" + pass + "-" + Number(background) + "-";
+              const insert = () => {
+                for (let i = 0; i < n; i++) add.run(group, prefix + i);
+              };
+              await measureBatch("BATCH", background, n, () =>
+                background ? store.writeBatch(insert) : store.write(insert)
+              );
+              if (background) assertBackgroundEvent(n);
+              expect(
+                db
+                  .prepare("select count(*) from todo_item where title glob ? and create_time=1")
+                  .pluck()
+                  .get(prefix + "*")
+              ).toBe(BigInt(n));
+            }
+          }
+          await store.warmIncrementalPlanner();
+        }
+        expect(count()).toBe(before + 113n);
+        const managed = managedReplicaDatabase(store);
+        const ids = db
+          .prepare(
+            "SELECT id FROM todo_item WHERE create_time=1 AND title GLOB 'probe-1000-2-1-*' ORDER BY id"
+          )
+          .safeIntegers(false)
+          .pluck()
+          .all() as number[];
+        expect(ids).toHaveLength(1000);
+        const handler = TodoItemTable.getListenEvents()["todo:batch-update"];
+        for (let pass = 0; pass < 3; pass++) {
+          for (const background of pass % 2 ? [true, false] : [false, true]) {
+            const initial = count();
+            const input = { action: "setPriority", ids, priority: "high" } as const;
+            const edited = await measureBatch("PRIORITY", background, ids.length, () =>
+              background
+                ? executeDatabaseCommand(managed, handler, managed, input)
+                : TodoItemTable.batchUpdate(managed, input)
+            );
+            expect(edited.updatedIds).toEqual(ids);
+            expect(count()).toBe(initial + 1n);
+            if (background) assertBackgroundEvent(ids.length);
+            await executeDatabaseCommand(managed, handler, managed, {
+              action: "restoreSnapshot",
+              snapshot: edited.undoSnapshot,
+            });
+            assertBackgroundEvent(ids.length);
+            expect(count()).toBe(initial + 2n);
+            expect(
+              db
+                .prepare(
+                  "SELECT count(*) FROM todo_item WHERE create_time=1 AND title GLOB 'probe-1000-2-1-*' AND priority='none'"
+                )
+                .pluck()
+                .get()
+            ).toBe(1000n);
+          }
+        }
+        const removing = ids.slice(0, 100);
+        const deleted = await executeDatabaseCommand(managed, handler, managed, {
+          action: "delete",
+          ids: removing,
         });
-        measure("batch1000", 1, () => {
-          for (let i = 0; i < 1000; i++) add.run(group, "import" + i);
-        });
-        await store.warmIncrementalPlanner();
-        expect(count()).toBe(before + 103n);
+        expect(deleted.updatedIds).toEqual(removing);
+        assertBackgroundEvent(removing.length);
+        expect(
+          db
+            .prepare("SELECT count(*) FROM todo_item WHERE id IN (SELECT value FROM json_each(?))")
+            .pluck()
+            .get(JSON.stringify(removing))
+        ).toBe(0n);
         // 只对副本中已有的记录执行普通字段修改，避免假造正文和白板协议载荷。
         for (const [table, field] of [
           ["articles", "is_top"],

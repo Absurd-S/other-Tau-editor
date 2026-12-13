@@ -5,6 +5,7 @@ import { createWriteDiagnostics } from "./write-diagnostics";
 
 const profileKey = Symbol("replica-profile");
 interface Connection {
+  batch<T>(body: (preview?: boolean) => T): Promise<T>;
   readonly database: Database.Database;
   readonly proxy: Database.Database;
   store?: ReplicaStore;
@@ -12,6 +13,18 @@ interface Connection {
   failure?: Error;
 }
 const connections = new WeakMap<Database.Database, Connection>();
+/** 只供可重复执行、没有事务外副作用的批量 SQL 命令使用。 */
+export async function replicaDatabaseBatch<T>(
+  database: Database.Database,
+  size: number,
+  body: (preview?: boolean) => T
+): Promise<T> {
+  const connection = connections.get(database);
+  if (size < 64 || !connection?.store || connection.proxy !== database || database.inTransaction)
+    return database.transaction(body)();
+  return connection.batch(body);
+}
+
 /** 登记观察与安装读取原连接，不经业务写入口打开观察事务。 */
 export function replicaDatabasePhysicalConnection(database: Database.Database): Database.Database {
   return connections.get(database)?.database ?? database;
@@ -95,6 +108,8 @@ export function replicaDatabaseConnection(database: Database.Database): Database
       record(store, started);
     }
   };
+  // 只在一次批量 SQL 调用期间复用未改变取值模式的语句。
+  let batchStatements: Map<string, Database.Statement> | undefined;
   const statements = new WeakMap<Database.Statement, Database.Statement>();
   const wrapStatement = (statement: Database.Statement): Database.Statement => {
     const cached = statements.get(statement);
@@ -105,6 +120,8 @@ export function replicaDatabaseConnection(database: Database.Database): Database
         const value: unknown = Reflect.get(target, key, target);
         if (typeof value !== "function") return value;
         return (...args: unknown[]) => {
+          if (batchStatements && !["run", "get", "all"].includes(String(key)))
+            batchStatements.delete(target.source);
           if (["run", "get", "all", "iterate"].includes(String(key)) && !target.readonly) {
             if (key === "iterate")
               return write(() =>
@@ -124,11 +141,19 @@ export function replicaDatabaseConnection(database: Database.Database): Database
     get(target, key) {
       if (key === profileKey) return connection.store?.profile;
       if (key === "prepare")
-        return (sql: string) =>
-          wrapStatement(target.prepare.call(proxy, sql).safeIntegers(safeIntegers));
+        return (sql: string) => {
+          const cached = batchStatements?.get(sql);
+          if (cached && !cached.busy) return cached;
+          const prepared = wrapStatement(
+            target.prepare.call(proxy, sql).safeIntegers(safeIntegers)
+          );
+          if (batchStatements && batchStatements.size < 128) batchStatements.set(sql, prepared);
+          return prepared;
+        };
       if (key === "defaultSafeIntegers")
         return (value = true) => {
           if (typeof value !== "boolean") throw new TypeError("safeIntegers 必须是布尔值");
+          batchStatements?.clear();
           safeIntegers = value;
           return proxy;
         };
@@ -170,7 +195,27 @@ export function replicaDatabaseConnection(database: Database.Database): Database
         : value;
     },
   });
-  const connection: Connection = { database, proxy };
+  const connection: Connection = {
+    database,
+    proxy,
+    async batch(body) {
+      const store = connection.store;
+      if (!store || depth || connection.opening || connection.failure)
+        return proxy.transaction(body)();
+      return store.writeBatch((_, preview) => {
+        if (connection.store !== store || connection.opening || connection.failure)
+          throw new Error("REPLICA_PLAN_CANCELLED");
+        depth++;
+        batchStatements = new Map();
+        try {
+          return body(preview);
+        } finally {
+          batchStatements = undefined;
+          depth--;
+        }
+      });
+    },
+  };
   connections.set(database, connection);
   connections.set(proxy, connection);
   return proxy;

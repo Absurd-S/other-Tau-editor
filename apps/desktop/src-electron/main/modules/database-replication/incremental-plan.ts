@@ -4,6 +4,7 @@ import type { TablePolicy } from "@tau/db-schema/replication";
 import type { CapturedRow, ReplicaDriver } from "@tau/database-replication/driver";
 import type { ReplicaDiagnosticEvent } from "@tau/database-replication/diagnostics";
 import type {
+  ReplicaBatchPlan,
   ReplicaIncrementalPlan,
   ReplicaIncrementalPlanner,
   ReplicaPlanningInput,
@@ -18,13 +19,13 @@ export interface PlanningReader {
   previousProfiles: ReplicaStore["previousProfiles"];
 }
 export interface PlanningRequest {
-  input: ReplicaPlanningInput;
+  input: ReplicaPlanningInput | { batch: Uint8Array; revision: bigint };
   changes: { bytes: Uint8Array; projections: readonly CapturedRow[] }[];
   round: string;
 }
 export type PlanningReply =
   | { diagnostic: ReplicaDiagnosticEvent }
-  | { result: ReplicaIncrementalPlan | undefined }
+  | { result: ReplicaIncrementalPlan | ReplicaBatchPlan | undefined }
   | { error: string };
 
 // 每个受管连接独享读线程。只缓存已提交的变化，镜像更换或积压过大时从新快照重建。
@@ -38,7 +39,7 @@ export function desktopIncrementalPlanner(
   let changes: PlanningRequest["changes"] = [];
   let pendingBytes = 0;
   let queuedAt = 0;
-  let busy: Promise<ReplicaIncrementalPlan | undefined> | undefined;
+  let busy: Promise<ReplicaIncrementalPlan | ReplicaBatchPlan | undefined> | undefined;
   const reset = () => {
     const previous = current;
     current = undefined;
@@ -57,7 +58,7 @@ export function desktopIncrementalPlanner(
   const request = async (
     source: ReplicaStore,
     mirror: ReplicaDriver,
-    input: ReplicaPlanningInput
+    input: PlanningRequest["input"]
   ) => {
     signal.throwIfAborted();
     if (current?.mirror !== mirror || current.actor !== source.configuration.actor) reset();
@@ -81,10 +82,10 @@ export function desktopIncrementalPlanner(
     const { worker } = current;
     const message: PlanningRequest = {
       input,
-      changes,
+      changes: "batch" in input ? [] : changes,
       round: source.diagnostics.context().syncRound,
     };
-    if (changes.length) {
+    if (!("batch" in input) && changes.length) {
       source.diagnostics.emit("plan", "summary", {
         role: "candidate",
         step: "reconcile",
@@ -93,9 +94,11 @@ export function desktopIncrementalPlanner(
         queueMs: performance.now() - queuedAt,
       });
     }
-    changes = [];
-    pendingBytes = 0;
-    return new Promise<ReplicaIncrementalPlan | undefined>((resolve, reject) => {
+    if (!("batch" in input)) {
+      changes = [];
+      pendingBytes = 0;
+    }
+    return new Promise<ReplicaIncrementalPlan | ReplicaBatchPlan | undefined>((resolve, reject) => {
       const cleanup = () => {
         worker.off("message", receive);
         worker.off("error", fail);
@@ -124,6 +127,21 @@ export function desktopIncrementalPlanner(
       }
     });
   };
+  const dispatch = async (
+    source: ReplicaStore,
+    mirror: ReplicaDriver,
+    input: PlanningRequest["input"]
+  ) => {
+    // 预热期间可能已有新提交。上次失败已交还调用方，本轮按最新水位重新取快照。
+    while (busy) await busy.catch(() => undefined);
+    const pending = request(source, mirror, input);
+    busy = pending;
+    try {
+      return await pending;
+    } finally {
+      busy = undefined;
+    }
+  };
   return {
     reset,
     async drain() {
@@ -148,15 +166,14 @@ export function desktopIncrementalPlanner(
       changes.push({ bytes, projections });
     },
     async plan(source, mirror, input) {
-      // 预热期间可能已有新提交。上次失败已交还调用方，本轮按最新水位重新取快照。
-      while (busy) await busy.catch(() => undefined);
-      const pending = request(source, mirror, input);
-      busy = pending;
-      try {
-        return await pending;
-      } finally {
-        busy = undefined;
-      }
+      const result = await dispatch(source, mirror, input);
+      if (result && !("prepared" in result)) throw new Error("REPLICA_PLAN_INVALID");
+      return result;
+    },
+    async batch(source, mirror, revision, batch) {
+      const result = await dispatch(source, mirror, { revision, batch });
+      if (result && !("delta" in result)) throw new Error("REPLICA_PLAN_INVALID");
+      return result;
     },
   };
 }

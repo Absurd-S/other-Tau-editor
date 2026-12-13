@@ -31,6 +31,11 @@ function nativeCommand(database: Database.Database, name: string, ...args: unkno
   return Reflect.apply(command, handle, [name, ...args]);
 }
 
+/** 私有写页只存在于规划线程的回滚事务中，底层快照只读。 */
+export function openPlanningSnapshot(source: Database.Database): Database.Database {
+  return nativeCommand(source, "snapshot", () => new Database(":memory:")) as Database.Database;
+}
+
 const connectionNames = new WeakMap<object, string>();
 export function bindDatabaseConnectionName(database: Database.Database, name: string): void {
   connectionNames.set(nativeHandle(database), name);

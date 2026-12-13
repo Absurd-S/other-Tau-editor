@@ -1,5 +1,6 @@
 import {
   asynchronousDatabaseCommand,
+  batchDatabaseCommand,
   singleQueryCommand,
   snapshotQueryCommand,
 } from "../database-command";
@@ -201,14 +202,13 @@ export default class EbookTable {
         notifyEbookChanged(db, { id: request.id });
         return this.getEbookById(db, request.id);
       },
-      "ebook:batch-update": (
-        db: Database.Database,
-        request: Parameters<typeof EbookMetaTable.batchUpdate>[1]
-      ) => {
-        const result = EbookMetaTable.batchUpdate(db, request);
-        if (result.updatedIds.length > 0) notifyEbookChanged(db);
-        return result;
-      },
+      "ebook:batch-update": batchDatabaseCommand(
+        (request: Parameters<typeof EbookMetaTable.batchUpdate>[1]) => request.ids.length,
+        EbookMetaTable.batchUpdate.bind(EbookMetaTable),
+        (db, result) => {
+          if (result.updatedIds.length) notifyEbookChanged(db);
+        }
+      ),
       "ebook:rename-tag": (db: Database.Database, request: { from: string; to: string }) => {
         const result = EbookMetaTable.renameTag(db, request);
         const dbName = basename(db.name || "");

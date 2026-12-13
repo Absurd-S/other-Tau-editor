@@ -2,7 +2,10 @@ import type Database from "better-sqlite3";
 import { readDatabaseTables } from "./database-replication/driver";
 import type { DatabaseReadResponse } from "../../../shared/database-reads";
 import type { DatabaseConnection } from "@/types/database-connection";
-import { replicaDatabasePhysicalConnection } from "./database-replication/managed";
+import {
+  replicaDatabasePhysicalConnection,
+  replicaDatabaseBatch,
+} from "./database-replication/managed";
 
 const snapshotHandlers = new WeakSet<object>();
 
@@ -28,6 +31,22 @@ export function asynchronousDatabaseCommand<A extends unknown[], R>(
 ): (...args: A) => Promise<R> {
   asynchronousHandlers.add(handler);
   return handler;
+}
+
+/** 仅注册可在回滚事务中试写的命令。外部通知必须在最终提交后执行。 */
+export function batchDatabaseCommand<A, R>(
+  size: (input: A) => number,
+  write: (db: Database.Database, input: A, now: number, preview?: boolean) => R,
+  committed?: (db: Database.Database, result: R) => void
+) {
+  return asynchronousDatabaseCommand(async (db: Database.Database, input: A) => {
+    const now = Date.now();
+    const result = await replicaDatabaseBatch(db, size(input), preview =>
+      write(db, input, now, preview)
+    );
+    committed?.(db, result);
+    return result;
+  });
 }
 
 export function executeDatabaseCommand<A extends unknown[], R>(

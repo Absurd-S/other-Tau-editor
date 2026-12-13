@@ -178,6 +178,15 @@ NODE_METHOD(Database::JS_tauSync) {
 	REQUIRE_DATABASE_NOT_BUSY(db->GetState());
 	REQUIRE_DATABASE_NO_ITERATORS_UNLESS_UNSAFE(db->GetState());
 	std::string action = command.Utf8Value();
+	if (action == "snapshot") {
+		const char* path = sqlite3_db_filename(db->db_handle, "main");
+		if (!path || !*path || !info[1].IsFunction() || TauSnapshot::pending) return ThrowTypeError(env, "Expected snapshot factory");
+		const std::string filename(path);
+		TauSnapshot::pending = filename.c_str();
+		auto result = info[1].As<Napi::Function>().Call({});
+		TauSnapshot::pending = nullptr;
+		return result;
+	}
 	if (action == "imagePages") {
 		if (!info[1].IsBuffer() || !info[2].IsNumber()) return ThrowTypeError(env, "Expected image buffer and first page");
 		auto output = info[1].As<Napi::Buffer<unsigned char>>();

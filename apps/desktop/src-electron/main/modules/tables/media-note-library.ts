@@ -14,7 +14,11 @@ import {
 } from "../content-runtime/file-source-input";
 import { prepareReplicaAppearanceInput } from "../content-runtime/resource-input";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
-import { asynchronousDatabaseCommand, snapshotQueryCommand } from "../database-command";
+import {
+  batchDatabaseCommand,
+  asynchronousDatabaseCommand,
+  snapshotQueryCommand,
+} from "../database-command";
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import sharp from "sharp";
@@ -420,7 +424,10 @@ export default class MediaNoteLibraryTable {
           });
         }
       ),
-      "media-note:batch-update": this.batchUpdate.bind(this),
+      "media-note:batch-update": batchDatabaseCommand(
+        (request: MediaNoteBatchUpdate) => request.refs.length,
+        this.batchUpdate.bind(this)
+      ),
       "media-note:record-open": this.recordOpen.bind(this),
       "media-note:record-progress": this.recordProgress.bind(this),
       "media-note:rename-tag": this.renameTag.bind(this),
@@ -713,7 +720,8 @@ export default class MediaNoteLibraryTable {
   /** 单事务批量改标签 / 状态（跨视频与音频，不动 update_time） */
   static batchUpdate(
     db: Database.Database,
-    request: MediaNoteBatchUpdate
+    request: MediaNoteBatchUpdate,
+    now = Date.now()
   ): { updatedKeys: string[]; skippedKeys: string[] } {
     const add = normalizeTags(request.addTags ?? [], HIERARCHICAL);
     const remove = new Set(normalizeTags(request.removeTags ?? [], HIERARCHICAL));
@@ -724,7 +732,6 @@ export default class MediaNoteLibraryTable {
 
     const updatedKeys: string[] = [];
     const skippedKeys: string[] = [];
-    const now = Date.now();
 
     db.transaction(() => {
       for (const ref of request.refs) {

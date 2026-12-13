@@ -3,6 +3,7 @@
  * 这些都不是文件身份变化，一律不动 update_time（阅读器与索引以 updateTime 作为文件重载键与 sourceVersion）。
  */
 
+import { batchDatabaseCommand } from "../database-command";
 import type Database from "better-sqlite3";
 import type { PdfMetaPatch, PdfReadingStatus } from "@/types";
 import { normalizeTags, removeTagFromList, renameTagInList, sameTags } from "@/utils/tags";
@@ -69,7 +70,10 @@ export function statusAfterPage(
 export default class PdfMetaTable {
   static getListenEvents() {
     return {
-      "pdf:batch-update": this.batchUpdate.bind(this),
+      "pdf:batch-update": batchDatabaseCommand(
+        (request: PdfBatchUpdate) => request.ids.length,
+        this.batchUpdate.bind(this)
+      ),
       "pdf:rename-tag": this.renameTag.bind(this),
       "pdf:delete-tag": this.deleteTag.bind(this),
       "pdf:find-by-hash": this.findByHash.bind(this),

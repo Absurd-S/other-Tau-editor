@@ -32,6 +32,7 @@ import { captureOccurrenceUndo, undoFingerprint, restoreOccurrenceUndo } from ".
 import holidayService from "../holiday-service";
 import {
   asynchronousDatabaseCommand,
+  batchDatabaseCommand,
   singleQueryCommand,
   snapshotQueryCommand,
 } from "../database-command";
@@ -81,7 +82,11 @@ export default class TodoItemTable {
             await holidayService.areHolidays([new Date(Date.now() - 366 * 86_400_000), new Date()]);
         }
       ),
-      "todo:batch-update": this.batchUpdate.bind(this),
+      "todo:batch-update": batchDatabaseCommand(
+        (input: TodoBatchUpdatePayload) =>
+          input.action === "restoreSnapshot" ? input.snapshot.length : input.ids.length,
+        this.batchUpdate.bind(this)
+      ),
       "todo:archive-item": this.archiveItem.bind(this),
       "todo:delete-item": this.deleteItem.bind(this),
       "todo:delete-item-cascade": this.deleteItemCascade.bind(this),
@@ -565,7 +570,13 @@ export default class TodoItemTable {
   }
 
   static updateItem(db: Database.Database, payload: UpdateTodoItem): TodoItem {
-    const now = Date.now();
+    return this.updateItemAt(db, payload, Date.now());
+  }
+  private static updateItemAt(
+    db: Database.Database,
+    payload: UpdateTodoItem,
+    now: number
+  ): TodoItem {
     const cur = db.prepare(`SELECT * FROM todo_item WHERE id = ?`).get(payload.id) as
       | {
           title: string;
@@ -694,7 +705,13 @@ export default class TodoItemTable {
     db: Database.Database,
     params: { id: number; isCompleted: boolean }
   ): number {
-    const now = Date.now();
+    return this.toggleCompleteAt(db, params, Date.now());
+  }
+  private static toggleCompleteAt(
+    db: Database.Database,
+    params: { id: number; isCompleted: boolean },
+    now: number
+  ): number {
     const isCompleted = params.isCompleted ? 1 : 0;
     db.exec(
       `WITH RECURSIVE descendants(id) AS (
@@ -720,7 +737,14 @@ export default class TodoItemTable {
    * 旧实现两参分支不校验碰撞（反复插入同一对之间会撞值乱序），单参分支碰撞时把目标兜底扔到末尾。
    */
   static moveAndReorder(db: Database.Database, payload: MoveAndReorderPayload): TodoItem {
-    const now = Date.now();
+    return this.moveAndReorderAt(db, payload, Date.now());
+  }
+
+  private static moveAndReorderAt(
+    db: Database.Database,
+    payload: MoveAndReorderPayload,
+    now: number
+  ): TodoItem {
     const STEP = 1024;
 
     const siblings = this.listSiblings(db, payload.toGroupId, payload.toParentId ?? null)
@@ -879,7 +903,7 @@ export default class TodoItemTable {
    * 按 id 集合删除任务及其全部关联：日历映射 / 周期规则 + 打卡 / 笔记链接（按 detach 口径减引用）/ 描述内容。
    * 这些表无外键级联，需显式清理；调用方负责算好集合（含子孙）。返回删除的任务数。
    */
-  static deleteItemsWithRelations(db: Database.Database, ids: number[]): number {
+  static deleteItemsWithRelations(db: Database.Database, ids: number[], now = Date.now()): number {
     let changes = 0;
     for (const id of ids) {
       const row = db
@@ -888,7 +912,7 @@ export default class TodoItemTable {
       if (!row) continue;
 
       TodoCalendarSyncTable.removeTodoItem(db, { todoItemId: id });
-      this.releaseSchedules(db, id);
+      this.releaseSchedules(db, id, now);
       db.prepare(
         `DELETE FROM todo_recurrence_completion
          WHERE recurrence_id IN (SELECT id FROM todo_recurrence WHERE todo_item_id = ?)`
@@ -913,7 +937,9 @@ export default class TodoItemTable {
   /** 批量更新待办（单事务：完成 / 逾期顺延 / 改优先级 / 追加标签 / 移动项目 / 删除 / 快照恢复） */
   static batchUpdate(
     db: Database.Database,
-    payload: TodoBatchUpdatePayload
+    payload: TodoBatchUpdatePayload,
+    now = Date.now(),
+    preview = false
   ): TodoBatchUpdateResult {
     return db.transaction(() => {
       const updatedIds: number[] = [];
@@ -928,7 +954,7 @@ export default class TodoItemTable {
             throw new Error("TODO_UNDO_CONFLICT: 待办或打卡记录已变化，无法撤销");
           }
         }
-        const now = Date.now();
+
         for (const snap of payload.snapshot) {
           const cur = db.prepare(`SELECT id, group_id FROM todo_item WHERE id = ?`).get(snap.id) as
             | { id: number; group_id: number }
@@ -951,19 +977,23 @@ export default class TodoItemTable {
                 .get(snap.parentId, snap.groupId)
             )
               throw new Error("TODO_PARENT_CHANGED: 原父任务已变化，无法撤销移动");
-            this.moveAndReorder(db, {
-              id: snap.id,
-              toGroupId: snap.groupId,
-              toParentId: snap.parentId,
-            });
+            this.moveAndReorderAt(
+              db,
+              {
+                id: snap.id,
+                toGroupId: snap.groupId,
+                toParentId: snap.parentId,
+              },
+              now
+            );
             db.prepare("UPDATE todo_item SET sort_index=? WHERE id=?").run(snap.sortIndex, snap.id);
           } else if (snap.action === "reschedule") {
-            this.updateItem(db, { id: snap.id, type: snap.type, dueAt: snap.dueAt });
+            this.updateItemAt(db, { id: snap.id, type: snap.type, dueAt: snap.dueAt }, now);
             ItemReminderTable.setTodoReminders(db, snap.id, snap.reminders);
           } else if (snap.action === "setPriority") {
-            this.updateItem(db, { id: snap.id, priority: snap.priority });
+            this.updateItemAt(db, { id: snap.id, priority: snap.priority }, now);
           } else if (snap.action === "addTags") {
-            this.updateItem(db, { id: snap.id, tags: snap.tags });
+            this.updateItemAt(db, { id: snap.id, tags: snap.tags }, now);
           }
           updatedIds.push(snap.id);
         }
@@ -988,12 +1018,12 @@ export default class TodoItemTable {
       }
 
       if (payload.action === "delete") {
-        const deleted = this.deleteItemsWithRelations(db, uniqueIds);
+        const deleted = this.deleteItemsWithRelations(db, uniqueIds, now);
         return { updatedIds: deleted > 0 ? uniqueIds : [], undoSnapshot };
       }
 
       if (payload.action === "complete") {
-        const today = new Date();
+        const today = new Date(now);
         today.setHours(0, 0, 0, 0);
         const todayStart = today.getTime();
         const snapshots = new Map<number, TodoBatchUndoSnapshotItem>();
@@ -1063,7 +1093,7 @@ export default class TodoItemTable {
                 tags: this.parseTags(cur.tags),
                 parentId: cur.parent_id,
                 sortIndex: cur.sort_index,
-                reminders: ItemReminderTable.getTodoReminders(db, cur.id),
+                reminders: preview ? [] : ItemReminderTable.getTodoReminders(db, cur.id),
               };
               snapshots.set(cur.id, snap);
               undoSnapshot.push(snap);
@@ -1131,11 +1161,12 @@ export default class TodoItemTable {
               snap.completedAt = node.completed_at;
             }
           }
-          this.toggleCompleteCascade(db, { id, isCompleted: true });
+          this.toggleCompleteAt(db, { id, isCompleted: true }, now);
           updatedIds.push(id);
         }
 
-        for (const snap of undoSnapshot) snap.expectedFingerprint = undoFingerprint(db, snap);
+        if (!preview)
+          for (const snap of undoSnapshot) snap.expectedFingerprint = undoFingerprint(db, snap);
         return { updatedIds, undoSnapshot };
       }
 
@@ -1171,7 +1202,7 @@ export default class TodoItemTable {
           tags: curTags,
           parentId: cur.parent_id,
           sortIndex: cur.sort_index,
-          reminders: ItemReminderTable.getTodoReminders(db, cur.id),
+          reminders: preview ? [] : ItemReminderTable.getTodoReminders(db, cur.id),
         });
 
         if (payload.action === "reschedule") {
@@ -1189,28 +1220,33 @@ export default class TodoItemTable {
               nextDueAt = shifted.getTime();
             }
           }
-          this.updateItem(db, {
-            id,
-            dueAt: nextDueAt,
-            type: nextDueAt != null ? "deadline" : "normal",
-          });
+          this.updateItemAt(
+            db,
+            {
+              id,
+              dueAt: nextDueAt,
+              type: nextDueAt != null ? "deadline" : "normal",
+            },
+            now
+          );
           updatedIds.push(id);
         } else if (payload.action === "setPriority") {
-          this.updateItem(db, { id, priority: payload.priority });
+          this.updateItemAt(db, { id, priority: payload.priority }, now);
           updatedIds.push(id);
         } else if (payload.action === "addTags") {
           const merged = this.normalizeTags([...curTags, ...payload.tags]);
-          this.updateItem(db, { id, tags: merged });
+          this.updateItemAt(db, { id, tags: merged }, now);
           updatedIds.push(id);
         } else if (payload.action === "moveGroup") {
           if (cur.group_id !== payload.groupId) {
-            this.moveAndReorder(db, { id, toGroupId: payload.groupId, toParentId: null });
+            this.moveAndReorderAt(db, { id, toGroupId: payload.groupId, toParentId: null }, now);
           }
           updatedIds.push(id);
         }
       }
 
-      for (const snap of undoSnapshot) snap.expectedFingerprint = undoFingerprint(db, snap);
+      if (!preview)
+        for (const snap of undoSnapshot) snap.expectedFingerprint = undoFingerprint(db, snap);
       return { updatedIds, undoSnapshot };
     })();
   }

@@ -56,6 +56,99 @@ async function seed() {
   return store.checkpoint();
 }
 
+it("批量事件和业务同事务落库，试写不发布，竞争写入和关闭不会安装旧候选", async () => {
+  const { directory, entry } = await buildIncrementalReader();
+  directories.push(directory);
+  const controller = new AbortController();
+  const planner = desktopIncrementalPlanner(policies, controller.signal, entry);
+  const checkpoint = await seed(),
+    remote = await make(checkpoint, "other");
+  const dbPath = join(directory, "batch.db");
+  const store = await peer(checkpoint, dbPath, "local", {
+    initialize(db) {
+      db.pragma("journal_mode=WAL");
+    },
+    storeOptions: {
+      incrementalPlanner: planner,
+      backgroundPlan: async () => {
+        throw new Error("unexpected full replay");
+      },
+      onReconcileNeeded: () => undefined,
+    },
+  });
+  stores.push(store);
+  const db = store.driver.db;
+  const events: string[][] = [];
+  store.onCommitted(change => events.push([...change.tables]));
+  const count = () => db.prepare("SELECT count(*) FROM replica_outbox").pluck().get();
+  try {
+    store.reconcile();
+    await store.warmIncrementalPlanner();
+    store.reconcile();
+    const populate = () => db.exec("INSERT INTO folders(title) VALUES('a'),('b')");
+    const first = store.writeBatch(populate);
+    expect(db.inTransaction).toBe(false);
+    expect(db.prepare("SELECT count(*) FROM folders").pluck().get()).toBe(0n);
+    expect(count()).toBe(0n);
+    expect(events).toEqual([]);
+    await first;
+    expect(events).toEqual([["folders"]]);
+    expect(count()).toBe(1n);
+    expect(
+      store.diagnostics
+        .snapshot()
+        .recent.some(
+          e =>
+            e.phase === "capture" &&
+            e.action === "prepared" &&
+            e.role === "candidate" &&
+            e.count === 2
+        )
+    ).toBe(true);
+    await apply(remote, store.frames());
+    equal(store, remote);
+
+    const second = store.writeBatch(() => db.exec("UPDATE folders SET title=title||'-done'"));
+    store.write(() => db.exec("UPDATE folders SET title='latest' WHERE title='a'"));
+    await second;
+    expect(db.prepare("SELECT title FROM folders ORDER BY id").pluck().all()).toEqual([
+      "latest-done",
+      "b-done",
+    ]);
+    expect(count()).toBe(3n);
+    await apply(remote, store.frames());
+    equal(store, remote);
+
+    db.exec(
+      "CREATE TEMP TRIGGER reject_batch BEFORE INSERT ON replica_outbox BEGIN SELECT RAISE(ABORT,'reject batch'); END"
+    );
+    await expect(
+      store.writeBatch(() => db.exec("INSERT INTO folders(title)VALUES('rollback')"))
+    ).rejects.toThrow();
+    expect(count()).toBe(3n);
+    expect(db.prepare("SELECT 1 FROM folders WHERE title='rollback'").get()).toBeUndefined();
+    db.exec("DROP TRIGGER reject_batch");
+    store.reconcile();
+    await Promise.all([
+      store.writeBatch(() => db.exec("UPDATE folders SET title='first' WHERE title='latest-done'")),
+      store.writeBatch(() => db.exec("UPDATE folders SET title='second' WHERE title='first'")),
+    ]);
+    expect(db.prepare("SELECT title FROM folders ORDER BY id LIMIT 1").pluck().get()).toBe(
+      "second"
+    );
+    expect(count()).toBe(5n);
+    const cancelled = store.writeBatch(() => db.exec("DELETE FROM folders"));
+    controller.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+    expect(count()).toBe(5n);
+    await apply(remote, store.frames());
+    equal(store, remote);
+  } finally {
+    controller.abort();
+    await planner.drain();
+  }
+}, 60000);
+
 it("只读规划线程复用镜像，过时结果不能覆盖本机事务，迟到输入与完整回放收敛", async () => {
   const { directory, entry } = await buildIncrementalReader();
   directories.push(directory);
