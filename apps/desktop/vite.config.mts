@@ -160,6 +160,7 @@ export default defineConfig(({ mode, command }) => {
             "replica-join-worker": "src-electron/main/workers/replica-join.worker.ts",
             "replica-checkpoint-worker": "src-electron/main/workers/replica-checkpoint.worker.ts",
             "replica-incremental-worker": "src-electron/main/workers/replica-incremental.worker.ts",
+            "replica-compaction-worker": "src-electron/main/workers/replica-compaction.worker.ts",
             "replica-activation-worker": "src-electron/main/workers/replica-activation.worker.ts",
             "replica-rollup-worker": "src-electron/main/workers/replica-rollup.worker.ts",
             "local-inference-worker": "src-electron/main/workers/local-inference.worker.ts",

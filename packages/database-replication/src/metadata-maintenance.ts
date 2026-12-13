@@ -167,20 +167,30 @@ const catalog = (db: Database.Database) =>
   canonicalJson(
     db.prepare("SELECT type,name,tbl_name,sql FROM main.sqlite_schema ORDER BY type,name").all()
   );
-type PackIntent = { catalog: string; cookie: number; configuration: string | null };
+type PackIntent = {
+  background?: boolean;
+  catalog: string;
+  cookie: number;
+  configuration: string | null;
+};
 const capture = (db: Database.Database) =>
   db
     .prepare("SELECT configuration,schema_cookie FROM replica_capture_state WHERE id='main'")
     .get() as { configuration: string; schema_cookie: number | bigint } | undefined;
 
 /** VACUUM后只在完整结构见证不变时重接捕获cookie；中断留下的意图在冷开库恢复。 */
-export function packReplicaMetadata(db: Database.Database, start = false): boolean {
+export function packReplicaMetadata(
+  db: Database.Database,
+  start = false,
+  background = false
+): boolean {
   if (db.inTransaction) throw new Error("复制元数据整理需要事务外边界");
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='schema_meta'").get()) return false;
   const pendingIntent = db.prepare("SELECT value FROM schema_meta WHERE key=?").pluck();
   if (!start && pendingIntent.get(intentKey) === undefined) return false;
   // OPFS 规划文件已由独占 VFS 句柄持有；主库在独立 SQLite 连接上跨 VACUUM 保持写租约。
-  if (db.memory || Reflect.get(db, "betterSqlite3") === false) return packUnderLease(db, start);
+  if (db.memory || Reflect.get(db, "betterSqlite3") === false)
+    return packUnderLease(db, start, background);
   const filename = db
     .prepare("SELECT file FROM pragma_database_list WHERE name='main'")
     .pluck()
@@ -205,13 +215,13 @@ export function packReplicaMetadata(db: Database.Database, start = false): boole
         throw new Error("REPLICA_UPGRADE_STALE: 另一连接正在整理原库");
       throw error;
     }
-    return packUnderLease(db, start);
+    return packUnderLease(db, start, background);
   } finally {
     lease.close();
   }
 }
 
-function packUnderLease(db: Database.Database, start: boolean): boolean {
+function packUnderLease(db: Database.Database, start: boolean, background: boolean): boolean {
   const pending = db.prepare("SELECT value FROM schema_meta WHERE key=?").pluck().get(intentKey);
   let intent: PackIntent;
   if (pending === undefined) {
@@ -243,7 +253,12 @@ function packUnderLease(db: Database.Database, start: boolean): boolean {
       cookie = Number(db.pragma("schema_version", { simple: true }));
     if (current && Number(current.schema_cookie) !== cookie)
       throw new Error("复制捕获结构已变化，未整理原库");
-    intent = { catalog: catalog(db), cookie, configuration: current?.configuration ?? null };
+    intent = {
+      ...(background ? { background } : {}),
+      catalog: catalog(db),
+      cookie,
+      configuration: current?.configuration ?? null,
+    };
     db.prepare("INSERT INTO schema_meta(key,value,updated_at) VALUES(?,?,?)").run(
       intentKey,
       canonicalJson(intent),
@@ -271,8 +286,15 @@ function packUnderLease(db: Database.Database, start: boolean): boolean {
     return cookie;
   };
   const before = check();
-  if (before === intent.cookie) db.exec("VACUUM main");
-  if (db.pragma("journal_mode", { simple: true }) === "wal") {
+  if (before === intent.cookie && intent.background && !start) {
+    db.prepare("DELETE FROM schema_meta WHERE key=?").run(intentKey);
+    return false;
+  }
+  if (before === intent.cookie) {
+    if (intent.background) db.pragma("main.auto_vacuum=INCREMENTAL");
+    db.exec("VACUUM main");
+  }
+  if (!intent.background && db.pragma("journal_mode", { simple: true }) === "wal") {
     const checkpoint = db.pragma("wal_checkpoint(TRUNCATE)") as { busy: number | bigint }[];
     if (!checkpoint.length || Number(checkpoint[0]?.busy) !== 0)
       throw new Error("REPLICA_UPGRADE_STALE: 旧读取事务结束后可继续压页，原材料保留");

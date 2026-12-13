@@ -1,3 +1,4 @@
+import { readDocumentState } from "./document-storage";
 import { referenceListReplicaCodec } from "./replica-reference-list";
 import { insightSnapshotReplicaCodec } from "./replica-insights";
 import { keyedTextReplicaCodec } from "./replica-keyed-text";
@@ -253,8 +254,22 @@ export const nodeDocumentReferenceReplicaCodec: ReplicaValueCodec = {
   },
 };
 
+function documentValues(values: readonly SqlValue[]) {
+  const first = values[0];
+  if (values.length !== 1 || first?.kind !== "blob") return values;
+  const bytes = nativeValue(first) as Uint8Array;
+  const raw = readDocumentState(bytes);
+  return raw === bytes ? values : [sqlValue(raw)];
+}
+
 export const nodeDocumentResourceReplicaCodec: ReplicaValueCodec = {
   ...nodeDocumentReferenceReplicaCodec,
+  fromSql(values, previous, context) {
+    return nodeDocumentReplicaCodec.fromSql(documentValues(values), previous, context);
+  },
+  normalizeSql(values) {
+    return nodeDocumentReplicaCodec.normalizeSql!(documentValues(values));
+  },
   references(value) {
     const doc = document(value);
     try {

@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn new_libraries_enable_incremental_reclaim_without_rebuilding_existing_files() {
+    let mode = |db: &Connection| {
+        db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let db = Connection::open_in_memory().unwrap();
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(mode(&db), 2);
+    let paired = Connection::open_in_memory().unwrap();
+    initialize_replica_schema(&paired, "fresh").unwrap();
+    assert_eq!(mode(&paired), 2);
+    let old = Connection::open_in_memory().unwrap();
+    old.execute_batch("PRAGMA auto_vacuum=NONE").unwrap();
+    old.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    ensure_main_schema(&old).unwrap();
+    assert_eq!(mode(&old), 0);
+}
+
+#[test]
 fn local_event_origin_upgrade_preserves_history_and_rolls_back_atomically() {
     let db = Connection::open_in_memory().unwrap();
     ensure_main_schema(&db).unwrap();

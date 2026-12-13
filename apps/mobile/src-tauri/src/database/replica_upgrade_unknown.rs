@@ -30,6 +30,7 @@ fn read_event_raw(
             |r| r.get(0),
         )
         .map_err(|_| INVALID)?;
+    let raw = super::local_compaction::packet(db, raw)?;
     let event: Value = serde_json::from_slice(&raw).map_err(|_| INVALID)?;
     if event["id"] != id
         || event["source"] != scope.source_id
@@ -129,11 +130,34 @@ fn confirm_codec_sources(
         }
     }
     if !covers {
-        for source in unique {
-            let reaches:bool=db.query_row("WITH RECURSIVE ancestor(id) AS (VALUES(?1) UNION SELECT dep.value FROM ancestor JOIN replica_events e ON e.id=ancestor.id AND e.equivocated=0 JOIN json_each(CAST(e.payload AS TEXT),'$.dependencies') dep WHERE dep.type='text') SELECT EXISTS(SELECT 1 FROM ancestor WHERE id=?2)",params![source,input],|row|row.get(0)).map_err(|_|INVALID)?;
-            if reaches {
+        let mut queue: Vec<_> = unique.into_iter().map(str::to_owned).collect();
+        let mut seen = BTreeSet::new();
+        while let Some(id) = queue.pop() {
+            if id == input {
                 return Ok(());
             }
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let raw: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT payload FROM replica_events WHERE id=?1 AND equivocated=0",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| INVALID)?;
+            let Some(raw) = raw else { continue };
+            let event: Value = serde_json::from_slice(&super::local_compaction::packet(db, raw)?)
+                .map_err(|_| INVALID)?;
+            queue.extend(
+                event["dependencies"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
         }
         return Err(INVALID.into());
     }

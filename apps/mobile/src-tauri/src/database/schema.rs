@@ -49,7 +49,6 @@ pub(super) fn ensure_main_file(root: &std::path::Path, name: &str) -> Result<Con
     migrator::ensure_main_schema(&conn)?;
     migrator::finish_main_schema_data_migrations(&conn)?;
     super::operation_counts::maintain(&conn, chrono::Utc::now().timestamp_millis(), true)?;
-    super::replica_metadata_pack::compact_if_eligible(&conn)?;
     Ok(conn)
 }
 
@@ -88,6 +87,7 @@ pub(crate) fn open_active_replica_database(app: &AppHandle) -> Result<ActiveConn
 }
 
 fn open_active_connection(app: &AppHandle, replica: bool) -> Result<ActiveConnection, String> {
+    super::local_compaction::yield_to_foreground();
     let setting = load_or_init_setting(app)?;
     let db_name = get_active_database_name(&setting);
     if db_name.is_empty() {
@@ -147,6 +147,14 @@ struct CachedConnection {
 /// 每次查询重开连接会连带重跑迁移检查（ensure_database_file），是 IPC 延迟的大头；
 /// 按 active 库名缓存单连接，守卫持有期间序列化并发访问（SQLite 单写者本就串行）。
 static ACTIVE_CONNECTION_CACHE: OnceLock<Mutex<Option<CachedConnection>>> = OnceLock::new();
+
+pub(super) fn try_idle(name: &str) -> Option<ActiveConnection> {
+    let guard = ACTIVE_CONNECTION_CACHE.get()?.try_lock().ok()?;
+    if guard.as_ref()?.db_name != name {
+        return None;
+    }
+    Some(ActiveConnection { _guard: guard })
+}
 
 pub struct ActiveConnection {
     _guard: MutexGuard<'static, Option<CachedConnection>>,

@@ -10,6 +10,6 @@ CREATE TABLE replica_identity (
   table_name TEXT NOT NULL,
   local_key BLOB,
   UNIQUE(table_name,local_key)
-) WITHOUT ROWID;
+);
 CREATE UNIQUE INDEX idx_replica_rows_baseline_order
   ON replica_rows(baseline_order) WHERE baseline_order IS NOT NULL;

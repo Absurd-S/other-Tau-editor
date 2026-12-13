@@ -32,6 +32,7 @@ export const REPLICA_METADATA = [
   "replica_resource_gc_fences",
   "replica_resource_gc_releases",
   "replica_field_objects",
+  "replica_payload_chunks",
 ] as const;
 
 export const replicaMetadataPolicies: Readonly<Record<string, TablePolicy>> = Object.fromEntries(

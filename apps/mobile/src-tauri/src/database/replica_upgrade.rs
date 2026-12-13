@@ -608,8 +608,6 @@ fn commit_changes(
         },
     )?;
     upgrade_timing(timing, "committed", previous);
-    super::replica_metadata_pack::pack(db, true)?;
-    upgrade_timing(timing, "metadata-packed", previous);
     replica_commit::token(db)
 }
 

@@ -1,3 +1,4 @@
+import { readPacket, packetLengthSql } from "./packet-storage";
 import type {
   EventOutcome,
   LogicalRow,
@@ -825,8 +826,6 @@ export class ReplicaStore {
     }
     if (checkpoint && "pages" in checkpoint) {
       await store.importCheckpoint(checkpoint, options.beforeCheckpointInstall);
-      // 分页接纳先保存完整载荷，转为物理见证后在交付空目标前压页。
-      if (options.metadataStorage === 2) packReplicaMetadata(driver.db, true);
       return store;
     }
     if (checkpoint) {
@@ -1289,7 +1288,10 @@ export class ReplicaStore {
         )
         .pluck()
         .get(event.id);
-    if (!isReplicaBytes(original) || bytesHash(original) !== bytesHash(eventBytes))
+    if (
+      !isReplicaBytes(original) ||
+      bytesHash(readPacket(this.driver.db, original)) !== bytesHash(eventBytes)
+    )
       throw new Error("REPLICA_ADMISSION_INVALID: 核准事实不属于本机保留的发件原件");
     return { frame: Uint8Array.from(frame), profile: structuredClone(profile) };
   }
@@ -1399,7 +1401,9 @@ export class ReplicaStore {
       } else {
         if (typeof input.origin.id !== "string" || !input.origin.id) invalid();
         const header = this.driver.db
-          .prepare("SELECT length(payload) AS bytes,equivocated FROM replica_events WHERE id=?")
+          .prepare(
+            `SELECT ${packetLengthSql("payload")} AS bytes,equivocated FROM replica_events WHERE id=?`
+          )
           .get(input.origin.id) as
           | {
               bytes: number | bigint;
@@ -1415,11 +1419,13 @@ export class ReplicaStore {
           Number(header.equivocated) !== 0
         )
           invalid();
-        const bytes = this.driver.db
+        const storedBytes = this.driver.db
           .prepare("SELECT payload FROM replica_events WHERE id=?")
           .pluck()
           .get(input.origin.id);
-        if (!isReplicaBytes(bytes) || bytes.length !== size) return invalid();
+        if (!isReplicaBytes(storedBytes)) return invalid();
+        const bytes = readPacket(this.driver.db, storedBytes);
+        if (bytes.length !== size) return invalid();
         const profile = this.#history.frameProfile(bytes),
           event = this.readStoredEvent(bytes, profile);
         if (
@@ -1477,8 +1483,9 @@ export class ReplicaStore {
       payload: Uint8Array;
       status: string;
     }>) {
-      const profile = this.#history.frameProfile(packet.payload);
-      const event = this.readStoredEvent(packet.payload, profile);
+      const originalBytes = readPacket(this.driver.db, packet.payload);
+      const profile = this.#history.frameProfile(originalBytes);
+      const event = this.readStoredEvent(originalBytes, profile);
       if (
         event.id !== packet.id ||
         event.source !== this.configuration.source ||
@@ -2138,9 +2145,10 @@ export class ReplicaStore {
     return [
       ...new Map(
         [...events, ...variants].map(row => {
+          const originalBytes = readPacket(this.driver.db, row.payload);
           const bytes = row.manifest
-            ? wrapReplicaPublicationFrame(row.payload, row.manifest)
-            : new Uint8Array(row.payload);
+            ? wrapReplicaPublicationFrame(originalBytes, row.manifest)
+            : new Uint8Array(originalBytes);
           return [Buffer.from(bytes).toString("base64"), bytes] as const;
         })
       ).values(),
@@ -2385,7 +2393,10 @@ export class ReplicaStore {
         const state = this.state();
         let changed = false;
         if (previous) {
-          if (!sameBytes(previous.payload, eventPayload) && !previous.equivocated) {
+          if (
+            !sameBytes(readPacket(this.driver.db, previous.payload), eventPayload) &&
+            !previous.equivocated
+          ) {
             this.driver.db
               .prepare("UPDATE replica_events SET equivocated=1 WHERE id=?")
               .run(event.id);
@@ -3411,7 +3422,7 @@ export class ReplicaStore {
               if (!checkScopes || !this.#publicationPolicy) return true;
               const payload = stored.get(id) as Buffer | undefined;
               if (!payload) return false;
-              const event = this.replayEvent(payload);
+              const event = this.replayEvent(readPacket(this.driver.db, payload));
               if (event.actor === this.configuration.actor) return true;
               return this.#publicationPolicy
                 .scopes(event, ref => this.rowStorage.current(ref))

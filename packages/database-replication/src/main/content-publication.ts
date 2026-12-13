@@ -1,3 +1,4 @@
+import { readDocumentState } from "@tau/collaboration";
 import type { ReplicaLocalScope, ReplicaCodecs } from "@tau/db-schema/replication";
 import type Database from "better-sqlite3";
 import { readSqlValue, sqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
@@ -54,6 +55,7 @@ function readCheckpoint(
     | { projection_revision: string; state_hash: string; state: Uint8Array }
     | undefined;
   if (!row) return;
+  if (isReplicaBytes(row.state)) row.state = readDocumentState(row.state);
   if (
     !(isReplicaBytes(row.state) || Buffer.isBuffer(row.state)) ||
     !row.state.byteLength ||

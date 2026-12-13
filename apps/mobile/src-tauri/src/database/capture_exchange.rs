@@ -16,6 +16,7 @@ pub(crate) const METADATA: &[&str] = &[
     "replica_identity",
     "replica_events",
     "replica_field_objects",
+    "replica_payload_chunks",
     "replica_inbox",
     "replica_outbox",
     "replica_applications",

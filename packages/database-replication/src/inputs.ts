@@ -1,3 +1,4 @@
+import { readPacket } from "./packet-storage";
 import { Buffer } from "./bytes";
 import type Database from "better-sqlite3";
 import { decodeReplicaEvent, valueReferences } from "@tau/db-schema/replication";
@@ -78,7 +79,7 @@ export function readReplicaInputs(
     for (const row of db
       .prepare("SELECT payload,equivocated FROM replica_events")
       .iterate() as Iterable<StoredEvent>) {
-      const event = decode(row.payload);
+      const event = decode(readPacket(db, row.payload));
       decoded.push(event);
       if (row.equivocated) quarantined.push(event.id);
     }
@@ -96,7 +97,7 @@ export function readReplicaInputs(
       "SELECT payload,equivocated FROM replica_events WHERE id IN(SELECT event_id FROM replica_inbox WHERE status='received' AND event_id IS NOT NULL)"
     )
     .all() as StoredEvent[];
-  let decoded = pending.map(row => decode(row.payload));
+  let decoded = pending.map(row => decode(readPacket(db, row.payload)));
   const count = db.prepare("SELECT count(*) FROM replica_events").pluck().get() as bigint;
   const evaluated = db.prepare("SELECT count(*) FROM replica_applications").pluck().get() as bigint;
   const complete = count === evaluated + BigInt(pending.length),

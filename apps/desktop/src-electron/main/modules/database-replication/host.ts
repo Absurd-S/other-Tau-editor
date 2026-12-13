@@ -1,3 +1,4 @@
+import { backgroundCompaction } from "./compaction";
 import { encodeDesktopCheckpointPart } from "./checkpoint-worker";
 import { runActivationWorker } from "./activation-worker";
 import { setImmediate } from "node:timers/promises";
@@ -126,6 +127,7 @@ export interface DesktopReplicaRegistration {
   readonly rejoin?: (store: ReplicaStore, check: () => void) => Promise<void>;
 }
 interface Session {
+  maintenance?: ReturnType<typeof backgroundCompaction>;
   readonly drainPlanner?: () => Promise<void>;
   readonly planning: AbortController;
   store: ReplicaStore;
@@ -627,7 +629,6 @@ export class DesktopReplicaHost {
           })
           .immediate();
         store.close({ keepDatabase: true });
-        packReplicaMetadata(database, true);
         store = await ReplicaStore.open(
           driver,
           registration.configuration,
@@ -896,6 +897,24 @@ export class DesktopReplicaHost {
       });
       bindReplicaDiagnostics(replicaDatabaseConnection(database), store.diagnostics);
       this.sessions.set(key(name), session);
+      if (
+        process.type === "browser" &&
+        registration.validateConnection &&
+        storeOptions.metadataStorage === 2 &&
+        !database.memory &&
+        database.name
+      ) {
+        session.maintenance = backgroundCompaction(
+          store,
+          () =>
+            !session.closing &&
+            !session.recovering &&
+            !session.needsRecovery &&
+            !reconciling &&
+            !database.inTransaction &&
+            ["idle", "waiting", "stopped"].includes(session.sync.status.phase)
+        );
+      }
       if (checkpoint)
         this.notify({
           ...connection,
@@ -1069,6 +1088,7 @@ export class DesktopReplicaHost {
   private bindRecovery(name: string, session: Session): void {
     session.stopStatus();
     session.stopStatus = session.sync.onStatus(status => {
+      if (status.phase === "syncing") session.maintenance?.interrupt();
       this.notifyProgress?.(name, status.progress);
       if (status.phase !== "error" || !status.error?.includes("REPLICA_DEVICE_RETIRED")) return;
       if (!this.registrations.get(key(name))?.rejoin) return;
@@ -1229,6 +1249,7 @@ export class DesktopReplicaHost {
       const results = await Promise.allSettled([
         session.sync.stop(),
         session.provider.close(),
+        session.maintenance?.close(),
         session.drainPlanner?.(),
       ]);
       await session.lifecycle.catch(() => undefined);

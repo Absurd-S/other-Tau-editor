@@ -2189,6 +2189,15 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 复合主键 `(kind,hash)`，使用 `WITHOUT ROWID`。存储 epoch 3 事件、检查点和未知行引用的本机不可变原件。
 
+### `replica_payload_chunks`
+
+| 字段    | SQLite 定义                                           |
+| ------- | ----------------------------------------------------- |
+| `hash`  | BLOB PRIMARY KEY NOT NULL，原始分片的 32 字节 SHA-256 |
+| `bytes` | BLOB NOT NULL，2 至 65537 字节，首字节标识原文或 zlib |
+
+本机事件与收件共享的不可变分片，使用 `WITHOUT ROWID`。发布与快照按原字节读取。
+
 ### `content_document_intents`
 
 | 字段         | SQLite 定义                                                                   |

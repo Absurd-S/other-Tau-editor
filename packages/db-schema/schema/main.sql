@@ -2149,7 +2149,7 @@ CREATE TABLE IF NOT EXISTS replica_identity (
   table_name TEXT NOT NULL,
   local_key BLOB,
   UNIQUE(table_name,local_key)
-) WITHOUT ROWID;
+);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_replica_rows_baseline_order
   ON replica_rows(baseline_order) WHERE baseline_order IS NOT NULL;
 CREATE TABLE IF NOT EXISTS replica_reference_basis (
@@ -2311,6 +2311,12 @@ CREATE TABLE IF NOT EXISTS replica_field_objects (
   hash BLOB NOT NULL CHECK(typeof(hash)='blob' AND length(hash)=32),
   bytes BLOB NOT NULL CHECK(typeof(bytes)='blob' AND length(bytes) BETWEEN 1 AND 1048576),
   PRIMARY KEY(kind,hash)
+) WITHOUT ROWID;
+
+-- 本机事件与收件原包共享的不可变分片，摘要针对解压后的原字节。
+CREATE TABLE IF NOT EXISTS replica_payload_chunks (
+  hash BLOB PRIMARY KEY NOT NULL CHECK(typeof(hash)='blob' AND length(hash)=32),
+  bytes BLOB NOT NULL CHECK(typeof(bytes)='blob' AND length(bytes) BETWEEN 2 AND 65537)
 ) WITHOUT ROWID;
 
 -- 原生标量写入与协同检查点之间的耐久屏障；处理完成前不发布旧状态。

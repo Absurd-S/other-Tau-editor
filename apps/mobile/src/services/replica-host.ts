@@ -1,3 +1,4 @@
+import { mobileCompaction } from "./replica-compaction";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { ReplicaFactGcChannel } from "@tau/database-replication/fact-gc-channel";
 import { replicaHistoryGcPorts } from "@tau/database-replication/main/history-gc-endpoint";
@@ -48,6 +49,7 @@ export interface MobileReplicaRegistration {
   ) => Promise<MobileCaptureScope>;
 }
 interface Session {
+  maintenance?: ReturnType<typeof mobileCompaction>;
   readonly worker: Awaited<ReturnType<typeof createMobileReplicaWorker>>;
   readonly sync: AutomaticReplicaSync;
   readonly provider: ReplicaProviderSession;
@@ -568,6 +570,7 @@ export class MobileReplicaHost {
         this.initialized = true;
         const planning = worker;
         const unsubscribe = sync.onStatus(status => {
+          if (status.phase === "syncing") this.session?.maintenance?.interrupt();
           if (!controller.signal.aborted && this.wanted && generation === this.generation) {
             if (
               this.state.phase === "syncing" &&
@@ -599,6 +602,24 @@ export class MobileReplicaHost {
           historyCollection,
         };
         await sync.start({ foreground: foreground && this.takeForeground() });
+        if (
+          this.session?.sync === sync &&
+          !controller.signal.aborted &&
+          this.registration.pendingLocal
+        ) {
+          this.session.maintenance = mobileCompaction(
+            this.registration.scope,
+            this.transport,
+            () =>
+              this.session?.sync === sync &&
+              this.wanted &&
+              !controller.signal.aborted &&
+              !this.needsRecovery &&
+              ["idle", "waiting"].includes(sync.status.phase) &&
+              (this.registration.canIdlePrefetch?.() ?? true),
+            error => this.diagnostics.changed("plan", "stale", { step: "local-compaction" }, error)
+          );
+        }
         this.needsRecovery = false;
       } catch (error) {
         this.diagnostics.changed("lifecycle", "open", {}, error);
@@ -635,6 +656,7 @@ export class MobileReplicaHost {
       session.unsubscribe();
       const results = await Promise.allSettled([
         session.sync.stop(),
+        session.maintenance?.close(),
         session.worker.close(),
         session.provider.close?.(),
       ]);
@@ -671,6 +693,7 @@ export class MobileReplicaHost {
       if (!this.wanted && this.session === session)
         void this.pause().catch(error => this.diagnostics.changed("lifecycle", "stop", {}, error));
     }, 60_000);
+    session.maintenance?.interrupt();
     return (session.suspended ??= (async () => {
       const stopped = await Promise.allSettled([session.sync.stop(), session.provider.pause()]);
       for (const result of stopped) if (result.status === "rejected") throw result.reason;

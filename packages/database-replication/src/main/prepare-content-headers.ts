@@ -1,3 +1,4 @@
+import { readDocumentState } from "@tau/collaboration";
 import { isReplicaBytes } from "../bytes";
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
@@ -105,6 +106,7 @@ export function prepareLegacyContentHeaders(
               }
             | undefined;
           if (!state) return "content-snapshot-unresolved";
+          if (isReplicaBytes(state.state)) state.state = readDocumentState(state.state);
           if (
             !isReplicaBytes(state.state) ||
             state.state.byteLength > NODE_DOCUMENT_MAX_BYTES ||

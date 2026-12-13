@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import * as Y from "yjs";
 import { ContentDocumentIntents } from "./content-document-intents";
 import {
+  readDocumentState,
   NODE_DOCUMENT_MAX_BYTES,
   NODE_DOCUMENT_VERSION,
   readDocumentIdentity,
@@ -54,9 +55,10 @@ export class ContentDocumentStateTable {
         throw new Error("CONTENT_STATE_CONFLICT: 正文原检查点缺失，原数据已保留");
       return;
     }
-    if (row.state.byteLength > NODE_DOCUMENT_MAX_BYTES || digest(row.state) !== row.state_hash)
+    const state = readDocumentState(row.state);
+    if (state.byteLength > NODE_DOCUMENT_MAX_BYTES || digest(state) !== row.state_hash)
       throw new Error("正文检查点摘要或容量不一致，原数据已保留");
-    return { projectionRevision: row.projection_revision, hash: row.state_hash, state: row.state };
+    return { projectionRevision: row.projection_revision, hash: row.state_hash, state };
   }
 
   static restore(checkpoint: ContentDocumentState): Y.Doc {

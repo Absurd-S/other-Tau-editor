@@ -45,6 +45,7 @@ pub(crate) mod recovery_rows;
 pub(crate) mod replica_bootstrap;
 pub(crate) mod replica_changeset_transfer;
 mod replica_field_capture;
+pub(crate) mod local_compaction;
 mod replica_field_objects;
 mod replica_json;
 pub(crate) mod replica_library;

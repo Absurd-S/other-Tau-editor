@@ -1,3 +1,4 @@
+import { readPacket } from "../packet-storage";
 import {
   canonicalJson,
   encodeReplicaEvent,
@@ -128,9 +129,10 @@ function frameFor(store: ReplicaStore, event: ReplicaEvent) {
     .pluck()
     .get(event.id);
   if (!isReplicaBytes(raw)) return invalid();
-  if (group === undefined) return raw;
+  const originalBytes = readPacket(store.driver.db, raw);
+  if (group === undefined) return originalBytes;
   if (typeof group !== "string") return invalid();
-  const frame = wrapReplicaPublicationFrame(raw, group),
+  const frame = wrapReplicaPublicationFrame(originalBytes, group),
     publication = store.readStoredFrame(frame).group;
   if (!publication || publication.events.length !== 1 || publication.events[0] !== event.id)
     return invalid();
@@ -148,7 +150,7 @@ export function committedReplicaHistoryGc(store: ReplicaStore, plan: Uint8Array,
     .get(eventId) as { payload: Uint8Array; equivocated: number | bigint } | undefined;
   if (!existing) return;
   if (Number(existing.equivocated)) return invalid();
-  const event = store.readStoredEvent(existing.payload);
+  const event = store.readStoredEvent(readPacket(store.driver.db, existing.payload));
   try {
     validateEvent(store, { mark, issuer }, event);
   } catch (error) {
@@ -436,7 +438,7 @@ export function executeReplicaHistoryGc(
     .get(eventId) as { payload: Uint8Array; equivocated: number | bigint } | undefined;
   if (existing) {
     if (Number(existing.equivocated)) return invalid();
-    const event = store.readStoredEvent(existing.payload);
+    const event = store.readStoredEvent(readPacket(store.driver.db, existing.payload));
     validateEvent(store, permission, event);
     const frame = frameFor(store, event);
     return { event: event.id, frame, publication: historyGcPublication(authorization, frame) };
@@ -490,7 +492,7 @@ export function admitReplicaHistoryGcPublication(
     if (
       !original ||
       Number(original.equivocated) ||
-      bytesHash(original.payload) !== bytesHash(eventBytes) ||
+      bytesHash(readPacket(store.driver.db, original.payload)) !== bytesHash(eventBytes) ||
       bytesHash(frameFor(store, event)) !== bytesHash(input.frame)
     )
       return invalid();

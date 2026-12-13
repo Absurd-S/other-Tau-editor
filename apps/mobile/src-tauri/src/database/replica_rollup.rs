@@ -312,7 +312,7 @@ fn verify_for_epoch(
         let sequence: i64 = row.get(1).map_err(|_| invalid())?;
         let lamport: i64 = row.get(2).map_err(|_| invalid())?;
         let id: String = row.get(3).map_err(|_| invalid())?;
-        let payload: Vec<u8> = row.get(4).map_err(|_| invalid())?;
+        let payload = super::local_compaction::packet(db, row.get(4).map_err(|_| invalid())?)?;
         let equivocated: i64 = row.get(5).map_err(|_| invalid())?;
         let settled: Option<bool> = row.get(6).map_err(|_| invalid())?;
         let event: Value = serde_json::from_slice(&payload).map_err(|_| invalid())?;

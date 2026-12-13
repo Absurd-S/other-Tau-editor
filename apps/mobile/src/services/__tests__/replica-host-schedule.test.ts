@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
+import { scheduleCompaction } from "@tau/database-replication/compaction-scheduler";
 import { MobileReplicaHost } from "../replica-host";
 import { peer } from "../../../../desktop/src-electron/eval/replication/fixture";
 import { bytesHash } from "@tau/database-replication/transport";
@@ -148,4 +149,49 @@ it("关闭自动同步的冷宿主只读耐久状态，不创建网络会话；�
   } finally {
     await host.close();
   }
+});
+
+it("后台整理等待持续空闲，同步抢占时取消在途批次，切库后不再唤醒", async () => {
+  vi.useFakeTimers();
+  let available = false;
+  let finish: (() => void) | undefined;
+  let calls = 0;
+  const task = scheduleCompaction({
+    available: () => available,
+    quietSeconds: () => 100,
+    async batch(idle) {
+      calls++;
+      if (!idle) return "idle";
+      await new Promise<void>(resolve => {
+        finish = resolve;
+      });
+      return "defer";
+    },
+    cancel: () => {
+      finish?.();
+      finish = undefined;
+    },
+    error: error => {
+      throw error;
+    },
+  });
+  await vi.advanceTimersByTimeAsync(12000);
+  expect(calls).toBe(0);
+  available = true;
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(calls).toBe(1);
+  expect(finish).toBeUndefined();
+  task.interrupt();
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(finish).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(typeof finish).toBe("function");
+  available = false;
+  task.interrupt();
+  expect(finish).toBeUndefined();
+  await task.close();
+  const before = calls;
+  available = true;
+  await vi.advanceTimersByTimeAsync(120000);
+  expect(calls).toBe(before);
 });

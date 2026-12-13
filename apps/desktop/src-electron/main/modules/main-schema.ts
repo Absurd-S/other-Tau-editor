@@ -214,6 +214,8 @@ function prepareMainSchema(
     "document_task_projection_state",
     "document_task_projection_errors",
   ].some(name => !tables.some(table => table.name === name));
+  if (!tables.length && !db.prepare("SELECT 1 FROM main.sqlite_schema LIMIT 1").get())
+    db.pragma("main.auto_vacuum = INCREMENTAL");
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
   const lineageMissing = !tables.some(table => table.name === "entity_lineage");

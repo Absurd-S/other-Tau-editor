@@ -27,6 +27,29 @@ import {
 import { getNextModuleEntityId, getNextTaskEntityId } from "../tables/module-entity-id";
 import OperationTable from "../tables/operation";
 
+it("新建与配对空库直接允许增量回收，既有库开库不强制重建", () => {
+  for (const create of [
+    ensureMainSchema,
+    (db: Database.Database) => initializeReplicaMainSchema(db, "fresh"),
+  ]) {
+    const db = new Database(":memory:");
+    try {
+      create(db);
+      expect(db.pragma("auto_vacuum", { simple: true })).toBe(2);
+    } finally {
+      db.close();
+    }
+  }
+  const old = new Database(":memory:");
+  try {
+    old.exec("PRAGMA auto_vacuum=NONE;" + currentSchema);
+    ensureMainSchema(old);
+    expect(old.pragma("auto_vacuum", { simple: true })).toBe(0);
+  } finally {
+    old.close();
+  }
+});
+
 it("本机事件来源升级保留历史，失败可回滚并安全重试", () => {
   const db = new Database(":memory:");
   try {

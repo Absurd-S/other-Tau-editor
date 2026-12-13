@@ -192,6 +192,7 @@ pub(super) fn read(
         super::content_intents::initial(conn, content_id)?;
     }
     row.map(|(projection_revision, hash, bytes)| {
+        let bytes=super::local_compaction::document(bytes)?;
         if bytes.len() > MAX_STATE_BYTES || format!("{:x}", Sha256::digest(&bytes)) != hash {
             return Err(fail("正文检查点摘要或容量不一致"));
         }

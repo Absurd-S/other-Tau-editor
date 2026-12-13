@@ -633,7 +633,6 @@ async function upgradeDesktopReplicaRegistration(
     } finally {
       upgraded.close({ keepDatabase: true });
     }
-    packReplicaMetadata(database, true);
     completed = true;
   } finally {
     capture.finish(!completed);

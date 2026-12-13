@@ -430,6 +430,14 @@ fn prepare_main_schema(
     before_schema: impl FnOnce(&Connection) -> Result<(), String>,
     after_schema: impl FnOnce(&Connection) -> Result<(), String>,
 ) -> Result<(), String> {
+    if !conn
+        .prepare("SELECT 1 FROM main.sqlite_schema LIMIT 1")
+        .and_then(|mut stmt| stmt.exists([]))
+        .map_err(|e| e.to_string())?
+    {
+        conn.execute_batch("PRAGMA main.auto_vacuum=INCREMENTAL")
+            .map_err(|e| e.to_string())?;
+    }
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;

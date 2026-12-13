@@ -1,3 +1,4 @@
+import { readDocumentState } from "@tau/collaboration";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import type Database from "better-sqlite3";
 import { createHash } from "../crypto";
@@ -255,14 +256,15 @@ export function contentReplicaProjection(
             }
           | undefined;
         if (!row) continue;
-        const hash = createHash("sha256").update(row.state).digest("hex");
+        const rawState = readDocumentState(row.state);
+        const hash = createHash("sha256").update(rawState).digest("hex");
         const pending = Boolean(pendingIntent.get(contentId));
         const titlePending = !pending && titleOwners.some(owner => Boolean(owner.get(contentId)));
         if (row.state_hash === hash && row.projection_revision === row.revision && !titlePending)
           continue;
         const doc = new Y.Doc({ gc: false });
         try {
-          Y.applyUpdate(doc, row.state);
+          Y.applyUpdate(doc, rawState);
           const { documentId } = readDocumentIdentity(doc);
           if (
             doc.store.pendingStructs ||

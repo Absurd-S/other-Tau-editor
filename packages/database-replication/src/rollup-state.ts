@@ -1,3 +1,4 @@
+import { readPacket } from "./packet-storage";
 import {
   canonicalJson,
   encodeReplicaCheckpoint,
@@ -116,7 +117,13 @@ function* metadata(db: Database.Database): Generator<Uint8Array> {
         const values = columns.map(column => {
           const value = row[column.name];
           if (value === undefined) throw new Error("REPLICA_ROLLUP_INVALID");
-          return sqlValue(value);
+          return sqlValue(
+            column.name === "payload" &&
+              (table === "replica_events" || table === "replica_inbox") &&
+              isReplicaBytes(value)
+              ? readPacket(db, value)
+              : value
+          );
         });
         yield encodeStoredKey([sqlValue(table), sqlValue(encodeStoredKey(values))]);
       }

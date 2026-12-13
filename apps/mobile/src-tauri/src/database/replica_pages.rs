@@ -279,6 +279,16 @@ pub(super) fn release(request: &ReleaseRequest) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn receiving(database: &str) -> bool {
+    READERS.try_lock().map_or(true, |readers| {
+        readers.values().any(|reader| {
+            reader.scope.database == database
+                && reader.receive_stamp.is_some()
+                && reader.last.elapsed() < TTL
+        })
+    })
+}
+
 pub(crate) fn release_database(database: &str) {
     if let Ok(mut readers) = READERS.lock() {
         readers.retain(|_, r| r.scope.database != database);

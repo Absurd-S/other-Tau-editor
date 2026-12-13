@@ -12,6 +12,8 @@ struct Intent {
     catalog: String,
     cookie: i64,
     configuration: Option<String>,
+    #[serde(default)]
+    background: bool,
 }
 
 fn exists(db: &Connection, name: &str) -> Result<bool, String> {
@@ -136,6 +138,14 @@ fn pack_with(
     start: bool,
     before_receipt: impl FnOnce(&Connection) -> Result<(), String>,
 ) -> Result<bool, String> {
+    pack_background(db, start, None, before_receipt)
+}
+fn pack_background(
+    db: &Connection,
+    start: bool,
+    activity: Option<u64>,
+    before_receipt: impl FnOnce(&Connection) -> Result<(), String>,
+) -> Result<bool, String> {
     if !db.is_autocommit() {
         return Err("REPLICA_UPGRADE_INVALID: 压页需要事务外边界".into());
     }
@@ -202,6 +212,7 @@ fn pack_with(
             catalog: catalog(db)?,
             cookie,
             configuration: captured.map(|value| value.0),
+            background: activity.is_some(),
         };
         let raw =
             replica_json::canonical_bytes(&serde_json::to_value(&intent).map_err(|_| INVALID)?)?;
@@ -217,10 +228,23 @@ fn pack_with(
         intent
     };
     if check(db, &intent)? == intent.cookie {
-        db.execute_batch("VACUUM main")
-            .map_err(|error| error.to_string())?;
+        if !start && intent.background {
+            db.execute("DELETE FROM schema_meta WHERE key=?1", [KEY])
+                .map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        if activity.is_some_and(|epoch| super::local_compaction::activity() != epoch) {
+            return Err("REPLICA_COMPACTION_INTERRUPTED".into());
+        }
+        if intent.background {
+            db.execute_batch("PRAGMA main.auto_vacuum=INCREMENTAL")
+                .map_err(|e| e.to_string())?;
+        }
+        db.execute_batch("VACUUM main").map_err(|e| e.to_string())?;
     }
-    checkpoint(db)?;
+    if !intent.background {
+        checkpoint(db)?;
+    }
     before_receipt(db)?;
     let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
@@ -237,30 +261,99 @@ fn pack_with(
     Ok(true)
 }
 
+fn number(db: &Connection, name: &str) -> Result<i64, String> {
+    db.pragma_query_value(None, name, |row| row.get(0))
+        .map_err(|e| e.to_string())
+}
+// 新编辑使内容水位变化，但不能让已经开始的空间回收丢失进度。
+pub(super) fn resume_reclaim(db: &Connection, unchanged: bool) -> Result<bool, String> {
+    Ok((unchanged || number(db, "auto_vacuum")? == 2) && needs_reclaim(db)?)
+}
+fn needs_reclaim(db: &Connection) -> Result<bool, String> {
+    Ok(number(db, "auto_vacuum")? != 2
+        || number(db, "freelist_count")?.saturating_mul(number(db, "page_size")?) >= 1024 * 1024)
+}
+
+#[cfg(unix)]
+fn has_space(db: &Connection) -> Result<bool, String> {
+    let Some(file) = db.path().filter(|p| !p.is_empty()) else {
+        return Ok(false);
+    };
+    let space = rustix::fs::statvfs(file).map_err(|e| e.to_string())?;
+    let bytes = number(db, "page_count")?.saturating_mul(number(db, "page_size")?) as u64;
+    Ok(space.f_bavail.saturating_mul(space.f_frsize)
+        >= bytes.saturating_mul(2).saturating_add(64 * 1024 * 1024))
+}
+#[cfg(not(unix))]
+fn has_space(_: &Connection) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(test)]
 pub(super) fn compact_if_eligible(db: &Connection) -> Result<bool, String> {
     if pack(db, false)? {
         return Ok(true);
     }
-    if !exists(db, "replica_state")? {
+    if !exists(db, "replica_state")? || !super::replica_reference_storage::completed(db)? {
         return Ok(false);
     }
-    let ready: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND materialized=CAST('replica-rows-v3' AS BLOB))", [], |row| row.get(0)).map_err(|error| error.to_string())?;
-    if !ready || !super::replica_reference_storage::completed(db)? {
-        return Ok(false);
+    Ok(compact_idle(db, super::local_compaction::activity())? == "done")
+}
+
+pub(super) fn compact_idle(db: &Connection, epoch: u64) -> Result<&'static str, String> {
+    let interrupted = || super::local_compaction::activity() != epoch;
+    if interrupted() {
+        return Ok("defer");
     }
-    let pages: i64 = db
-        .pragma_query_value(None, "page_count", |row| row.get(0))
-        .map_err(|error| error.to_string())?;
-    let free: i64 = db
-        .pragma_query_value(None, "freelist_count", |row| row.get(0))
-        .map_err(|error| error.to_string())?;
-    let size: i64 = db
-        .pragma_query_value(None, "page_size", |row| row.get(0))
-        .map_err(|error| error.to_string())?;
-    if free.saturating_mul(size) < 8 * 1024 * 1024 || free.saturating_mul(4) < pages {
-        return Ok(false);
+    match number(db, "auto_vacuum")? {
+        0 => {
+            if !has_space(db)?
+                || interrupted()
+                || !pack_background(db, true, Some(epoch), |_| Ok(()))?
+            {
+                return Ok("defer");
+            }
+        }
+        1 => db
+            .execute_batch("PRAGMA main.auto_vacuum=INCREMENTAL")
+            .map_err(|e| e.to_string())?,
+        2 => {}
+        _ => return Err(INVALID.into()),
     }
-    pack(db, true)
+    if number(db, "auto_vacuum")? != 2 || interrupted() {
+        return Ok("defer");
+    }
+    if needs_reclaim(db)? {
+        let limit = (524288 / number(db, "page_size")?).clamp(1, 128);
+        let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if interrupted() || !super::local_compaction::safe(&tx)? {
+            return Ok("defer");
+        }
+        {
+            let mut statement = tx
+                .prepare(&format!("PRAGMA main.incremental_vacuum({limit})"))
+                .map_err(|e| e.to_string())?;
+            let mut rows = statement.query([]).map_err(|e| e.to_string())?;
+            while rows.next().map_err(|e| e.to_string())?.is_some() {
+                if interrupted() {
+                    return Ok("defer");
+                }
+            }
+        }
+        if interrupted() {
+            return Ok("defer");
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        if needs_reclaim(db)? {
+            return Ok("reclaim");
+        }
+    }
+    if interrupted() {
+        return Ok("defer");
+    }
+    checkpoint(db)?;
+    Ok("done")
 }
 
 #[cfg(test)]
@@ -276,6 +369,47 @@ mod tests {
         let db = Connection::open(directory.join("main.db")).unwrap();
         db.execute_batch("CREATE TABLE schema_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at INTEGER NOT NULL);CREATE TABLE replica_capture_state(id TEXT PRIMARY KEY,configuration TEXT NOT NULL,schema_cookie INTEGER NOT NULL);CREATE TABLE facts(id INTEGER PRIMARY KEY AUTOINCREMENT,value BLOB);CREATE TABLE keyed(value TEXT UNIQUE);INSERT INTO keyed(rowid,value)VALUES(7,'first'),(19,'last');INSERT INTO facts VALUES(42,X'00FF');WITH RECURSIVE n(i)AS(SELECT 43 UNION ALL SELECT i+1 FROM n WHERE i<106)INSERT INTO facts SELECT i,zeroblob(1024) FROM n;DELETE FROM facts WHERE id>42;INSERT INTO replica_capture_state VALUES('main','opaque-configuration',(SELECT schema_version FROM pragma_schema_version));").unwrap();
         (directory, db)
+    }
+
+    #[test]
+    fn incremental_reclaim_resumes_without_changing_capture_or_losing_intervening_writes() {
+        let (directory, db) = fixture();
+        db.execute_batch("CREATE TABLE replica_install_context(id TEXT PRIMARY KEY,active INTEGER);
+        INSERT INTO replica_install_context VALUES('main',0);
+        CREATE TABLE replica_capture_batches(id INTEGER PRIMARY KEY);
+        CREATE TABLE replica_capture_parts(id INTEGER PRIMARY KEY);
+        CREATE TABLE content_document_intents(id INTEGER PRIMARY KEY);
+        UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)").unwrap();
+        let epoch = super::super::local_compaction::activity();
+        assert_eq!(compact_idle(&db, epoch).unwrap(), "done");
+        assert_eq!(number(&db, "auto_vacuum").unwrap(), 2);
+        let original = cookie(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO facts VALUES(200,zeroblob(5242880));DELETE FROM facts WHERE id=200",
+        )
+        .unwrap();
+        let before = number(&db, "freelist_count").unwrap();
+        assert_eq!(compact_idle(&db, epoch).unwrap(), "reclaim");
+        let remaining = number(&db, "freelist_count").unwrap();
+        assert!(remaining > 0 && remaining < before);
+        drop(db);
+        let db = Connection::open(directory.join("main.db")).unwrap();
+        db.execute_batch("INSERT INTO facts VALUES(201,X'010203')")
+            .unwrap();
+        assert!(resume_reclaim(&db, false).unwrap());
+        while compact_idle(&db, epoch).unwrap() == "reclaim" {
+            assert!(number(&db, "freelist_count").unwrap() < remaining);
+        }
+        assert_eq!(cookie(&db).unwrap(), original);
+        assert_eq!(capture(&db).unwrap().unwrap().1, original);
+        assert_eq!(
+            db.query_row("SELECT hex(value) FROM facts WHERE id=201", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "010203"
+        );
+        drop(db);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     unsafe extern "C" fn deny_commit(
@@ -398,6 +532,21 @@ mod tests {
             drop(db);
             std::fs::remove_dir_all(directory).unwrap();
         }
+    }
+
+    #[test]
+    fn interrupted_background_intent_does_not_run_vacuum_on_open() {
+        let (root, db) = fixture();
+        let before = cookie(&db).unwrap();
+        let stale = super::super::local_compaction::activity().wrapping_sub(1);
+        assert!(pack_background(&db, true, Some(stale), |_| Ok(())).is_err());
+        drop(db);
+        let db = Connection::open(root.join("main.db")).unwrap();
+        assert!(!pack(&db, false).unwrap());
+        assert_eq!(cookie(&db).unwrap(), before);
+        assert!(pack(&db, true).unwrap());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

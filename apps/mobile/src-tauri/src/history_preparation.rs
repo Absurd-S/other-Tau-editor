@@ -89,6 +89,7 @@ pub(crate) fn attached_guard(
     let state: Option<Vec<u8>> = db.query_row("SELECT s.state FROM content_documents d JOIN contents c ON c.id=d.content_id JOIN content_document_states s USING(content_id) CROSS JOIN library_identity l WHERE d.content_id=?1 AND c.create_time=?2 AND d.document_id=?3 AND d.revision=?4 AND s.projection_revision=d.revision AND s.state_hash=?5 AND l.id=1 AND l.source_id=?6 AND NOT EXISTS(SELECT 1 FROM content_document_intents i WHERE i.content_id=d.content_id) AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=d.content_id)",params![payload.content_id,payload.expected_created_at,payload.expected_document_id,payload.expected_revision,payload.expected_state_hash,payload.expected_source_id],|row|row.get(0)).optional().map_err(|e| trace.sql(e))?;
     let Some(state) = state else { return Ok(false) };
     trace.step = "history-state-hash";
+    let state=crate::database::local_compaction::document(state)?;
     if format!("{:x}", Sha256::digest(&state)) != payload.expected_state_hash {
         return Err("CONTENT_STATE_CONFLICT: 历史准备正文摘要不一致，原材料保留".into());
     }

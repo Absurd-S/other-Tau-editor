@@ -1,3 +1,4 @@
+import { readDocumentState } from "@tau/collaboration";
 import { isReplicaBytes } from "../bytes";
 import { replicaResourceFactSql } from "../resource-facts";
 import type Database from "better-sqlite3";
@@ -79,7 +80,8 @@ export function mainReplicaRootContributor(
         const states = db
           .prepare("SELECT state,state_hash FROM content_document_states")
           .iterate() as Iterable<{ state: Uint8Array; state_hash: string }>;
-        for (const { state, state_hash } of states) {
+        for (const { state: stored, state_hash } of states) {
+          const state = readDocumentState(stored);
           if (!isReplicaBytes(state) || bytesHash(state) !== state_hash)
             throw new Error("REPLICA_ROOTS_INVALID");
           const doc = new Y.Doc({ gc: false });

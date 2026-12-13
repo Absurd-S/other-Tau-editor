@@ -203,6 +203,10 @@ pub(super) struct Install {
 }
 impl Install {
     pub(super) fn inspect(&mut self, row: &RowChange) -> Result<(), String> {
+        // 本机分片只能在捕获窗口外生成，不接纳规划端对原件的修改。
+        if row.table() == "replica_payload_chunks" {
+            return Err(INVALID.into());
+        }
         if row.table() == "replica_field_objects" {
             let bytes = row.new_blob(2).ok_or(INVALID)?;
             if row.operation() != "insert"

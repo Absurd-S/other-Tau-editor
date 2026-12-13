@@ -1,3 +1,4 @@
+import { packetLengthSql, queryPacket } from "./packet-storage";
 import { isReplicaBytes, Buffer } from "./bytes";
 import { wrapReplicaPublicationFrame } from "@tau/db-schema/replication";
 
@@ -78,7 +79,7 @@ async function readStream(
       ROW_NUMBER() OVER(ORDER BY pos,member) AS ordinal,
       SUM(bytes) OVER(ORDER BY pos,member) AS total FROM candidates
   )
-  SELECT CAST(b.pos AS TEXT) AS position,b.member,b.available,b.bytes,
+  SELECT CAST(b.pos AS TEXT) AS position,b.member,b.available,b.bytes,b.stored,
     t.${key} AS identity,p.id AS publication,
     substr(t.payload,${offset + 1},${partBytes}) AS payload,
     substr(CAST(p.manifest AS BLOB),${offset + 1},${partBytes}) AS manifest
@@ -92,7 +93,7 @@ async function readStream(
     const payload: Uint8Array[] = [],
       manifest: Uint8Array[] = [];
     let readBytes = 0;
-    const bytes = Number(row.bytes);
+    const bytes = Number(row.stored);
     if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > 32 * 1024 * 1024)
       throw new Error("REPLICA_CAPACITY: 复制分页载荷长度无效");
     for (let offset = 0; readBytes < bytes; offset += partBytes) {
@@ -104,6 +105,7 @@ async function readStream(
         part.identity !== row.identity ||
         part.publication !== row.publication ||
         part.bytes !== row.bytes ||
+        part.stored !== row.stored ||
         !isReplicaBytes(part.payload) ||
         (part.manifest !== null && !isReplicaBytes(part.manifest))
       )
@@ -114,10 +116,17 @@ async function readStream(
       payload.push(part.payload);
       if (part.manifest) manifest.push(part.manifest);
     }
-    const event = payload.length === 1 && payload[0] ? payload[0] : Buffer.concat(payload);
+    const event = await queryPacket(
+      query,
+      payload.length === 1 && payload[0] ? payload[0] : Buffer.concat(payload)
+    );
     const group =
       manifest.length === 1 ? manifest[0] : manifest.length ? Buffer.concat(manifest) : undefined;
-    if (!event.length || (row.publication !== null && !group?.length))
+    if (
+      event.length + (group?.length ?? 0) !== Number(row.bytes) ||
+      !event.length ||
+      (row.publication !== null && !group?.length)
+    )
       throw new Error("复制发件原件缺失");
     frames.push(group ? wrapReplicaPublicationFrame(event, manifestDecoder.decode(group)) : event);
   }
@@ -150,7 +159,7 @@ export async function readReplicaFramePage(
       query,
       table,
       `SELECT t.rowid AS pos,NULL AS member,t.rowid AS record,p.rowid AS publication,
-        length(t.payload)+coalesce(length(CAST(p.manifest AS BLOB)),0) AS bytes
+        length(t.payload)+coalesce(length(CAST(p.manifest AS BLOB)),0) AS stored,${packetLengthSql("t.payload")}+coalesce(length(CAST(p.manifest AS BLOB)),0) AS bytes
        FROM ${table} t
        LEFT JOIN replica_publication_members m ON m.event_id=t.${eventId}
        LEFT JOIN replica_publications p ON p.id=m.publication_id
@@ -170,7 +179,7 @@ export async function readReplicaFramePage(
     query,
     "replica_events",
     `SELECT p.rowid AS pos,m.event_id AS member,e.rowid AS record,p.rowid AS publication,
-       length(e.payload)+length(CAST(p.manifest AS BLOB)) AS bytes
+       length(e.payload)+length(CAST(p.manifest AS BLOB)) AS stored,${packetLengthSql("e.payload")}+length(CAST(p.manifest AS BLOB)) AS bytes
      FROM replica_publications p JOIN replica_publication_members m ON m.publication_id=p.id
      JOIN replica_events e ON e.id=m.event_id
      WHERE p.rowid>=${cursor.publications} AND (p.rowid>${cursor.publications} OR m.event_id>'${cursor.member.replaceAll("'", "''")}')

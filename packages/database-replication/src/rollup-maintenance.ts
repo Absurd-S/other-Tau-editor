@@ -1,3 +1,4 @@
+import { packetLengthSql } from "./packet-storage";
 import {
   canonicalJson,
   replicaVectorCovers,
@@ -137,7 +138,7 @@ export class ReplicaRollupMaintenance {
     let count = 0,
       bytes = 0;
     const query = this.source.driver.db.prepare(
-      "SELECT count(*) AS count,COALESCE(sum(length(payload)),0) AS bytes FROM replica_events WHERE actor=? AND sequence>?"
+      `SELECT count(*) AS count,COALESCE(sum(${packetLengthSql("payload")}),0) AS bytes FROM replica_events WHERE actor=? AND sequence>?`
     );
     for (const actor of Object.keys(this.source.peerPosition().applied)) {
       const row = query.get(actor, BigInt(manifest?.covered[actor] ?? "0")) as {

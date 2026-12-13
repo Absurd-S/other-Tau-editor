@@ -286,6 +286,7 @@ pub fn run() {
             database::replica_resource_gc::replica_resource_gc,
             database::replica_snapshot::replica_snapshot_release,
             database::replica_exchange::replica_diagnostic_query,
+            database::local_compaction::replica_compact_batch,
             history_preparation::prepare_content_history,
             history_resources::read_content_history_resources,
             history_resources::commit_content_history_resources,

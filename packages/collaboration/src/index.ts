@@ -18,6 +18,7 @@ export { NodeTreeHistory, type NodeTreeHistoryOptions } from "./node-tree-histor
 export * from "./model-limits";
 export * from "./whiteboard-contract";
 export * from "./node-document";
+export { readDocumentState, storeDocumentState } from "./document-storage";
 export { contentProjectionsEqual } from "./content-projection";
 export * from "./content-initial-state";
 export * from "./document-protocol";

@@ -171,7 +171,6 @@ export async function prepareDriverReplicaJoin(
       })
       .immediate();
     if (!committed) return null;
-    packReplicaMetadata(driver.db, true);
     return driver.stamp();
   };
   await prepareReplicaBootstrap(

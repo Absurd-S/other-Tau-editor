@@ -64,6 +64,7 @@ const steps = [
   "upload",
   "worker-open",
   "fact-receipt",
+  "local-compaction",
   "fact-audit",
   "refresh",
   "replay",

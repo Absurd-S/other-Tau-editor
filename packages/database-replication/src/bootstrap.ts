@@ -16,7 +16,6 @@ import { standaloneImage } from "./physical";
 import { allocatorSequences } from "./allocator-sequences";
 import { readReplicationCatalog } from "./catalog";
 import { createHash } from "./crypto";
-import { packReplicaMetadata } from "./metadata-maintenance";
 import { importReplicaRollup } from "./rollup-import";
 import type { VerifiedReplicaRollup } from "./rollup-transfer";
 import { REPLICA_ROLLUP_INSTALL_METADATA, type ReplicaRollupWitness } from "./rollup-installation";
@@ -265,7 +264,6 @@ export async function prepareReplicaBootstrap(
         if (driver?.db.open) {
           try {
             driver.stopDelta();
-            if (changes) packReplicaMetadata(driver.db, true);
           } finally {
             if (store) store.close();
             else driver.close();

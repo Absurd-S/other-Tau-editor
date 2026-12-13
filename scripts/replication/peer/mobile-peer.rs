@@ -2,6 +2,13 @@
 pub(crate) mod capture;
 #[path = "../../../apps/mobile/src-tauri/src/database/replica_diagnostics.rs"]
 mod replica_diagnostics;
+mod history_preparation {
+    pub struct HistoryPreparationPayload {
+        pub expected_generation: String,
+        pub expected_source_id: String,
+        pub expected_document_id: String,
+    }
+}
 mod logger {
     pub fn info(message: impl AsRef<str>) {
         eprintln!("{}", message.as_ref());

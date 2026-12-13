@@ -14,6 +14,7 @@ import { encodeStoredRow } from "@tau/database-replication/row-encoding";
 import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
 import { ReplicaRows } from "@tau/database-replication/rows";
 import { replicaReferenceStorageCompleted } from "@tau/database-replication/reference-storage";
+import { compactLocalReplica } from "@tau/database-replication/local-compaction";
 import { initializeReplicaMetadata } from "@tau/database-replication/metadata-maintenance";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
@@ -1859,4 +1860,136 @@ it("epoch 1 的大字段原件先校验再记入水位，重开重放使用同�
   expect(
     digest(drivers[1]!.db.prepare("SELECT payload FROM replica_events").pluck().get() as Uint8Array)
   ).toBe(digest(raw));
+});
+
+it("本机分片与原文设备互传、重复收件后仍逐字节转发，缺片不推进发件", async () => {
+  const options = { storeOptions: { metadataStorage: 2 as const } };
+  const source = await peer(undefined, ":memory:", randomUUID(), options);
+  owned.push(source);
+  const receiver = await peer(source.checkpoint());
+  owned.push(receiver);
+  const body = "原件".repeat(8192);
+  source.write(db => db.prepare("INSERT INTO notes(title,body)VALUES('local',?)").run(body));
+  const original = source.frames()[0]!;
+  const db = source.driver.db;
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS schema_meta(key TEXT PRIMARY KEY,value TEXT,updated_at INTEGER); CREATE TABLE content_document_intents(id INTEGER)"
+  );
+  expect(compactLocalReplica(db)).toBe("more");
+  await exchange(source, receiver);
+  expect(receiver.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe(body);
+  receiver.write(db => db.prepare("UPDATE notes SET body=?").run(body + "!"));
+  await exchange(receiver, source);
+  await exchange(receiver, source);
+  expect(source.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe(body + "!");
+  expect(source.frames().some(frame => Buffer.from(original).equals(frame))).toBe(true);
+  expect(
+    source.driver.db.prepare("DELETE FROM replica_payload_chunks").run().changes
+  ).toBeGreaterThan(0);
+  await expect(source.framesPage()).rejects.toThrow();
+});
+
+it("后台准备期间前台写入让本批失效，重开后仍保留两次编辑", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tau-background-"));
+  directories.push(directory);
+  const path = join(directory, "library.db");
+  const source = await peer(undefined, path, randomUUID(), {
+    storeOptions: { metadataStorage: 2 },
+  });
+  owned.push(source);
+  source.driver.db.exec(
+    "CREATE TABLE IF NOT EXISTS schema_meta(key TEXT PRIMARY KEY,value TEXT,updated_at INTEGER);CREATE TABLE content_document_intents(id INTEGER)"
+  );
+  source.write(db =>
+    db.prepare("INSERT INTO notes(title,body)VALUES('edit',?)").run("x".repeat(32000))
+  );
+  const old = source.frames()[0]!;
+  let changed = false;
+  let worker = new Database(path, {
+    timeout: 0,
+    verbose: sql => {
+      if (
+        changed ||
+        typeof sql !== "string" ||
+        !sql.includes("FROM replica_payload_chunks WHERE hash=")
+      )
+        return;
+      changed = true;
+      source.write(db => db.exec("UPDATE notes SET body='updated'"));
+    },
+  });
+  try {
+    const result = compactLocalReplica(worker);
+    expect(result).toBe("defer");
+    expect(changed).toBe(true);
+    expect(worker.prepare("SELECT 1 FROM replica_payload_chunks").get()).toBeUndefined();
+    worker.close();
+    worker = new Database(path);
+    expect(compactLocalReplica(worker)).toBe("more");
+    expect(source.frames().some(frame => Buffer.from(old).equals(frame))).toBe(true);
+    expect(source.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("updated");
+  } finally {
+    worker.close();
+  }
+});
+
+it("旧库等待足够空间再切换，后续分批回收保留并发编辑和跨设备发件", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tau-reclaim-"));
+  directories.push(directory);
+  const path = join(directory, "library.db");
+  const source = await peer(undefined, path, randomUUID(), {
+    storeOptions: { metadataStorage: 2 as const },
+  });
+  owned.push(source);
+  const receiver = await peer(source.checkpoint());
+  owned.push(receiver);
+  const db = source.driver.db;
+  db.exec(`CREATE TABLE IF NOT EXISTS schema_meta(key TEXT PRIMARY KEY,value TEXT,updated_at INTEGER);
+ CREATE TABLE content_document_intents(id INTEGER PRIMARY KEY);
+ CREATE TABLE content_document_states(content_id INTEGER PRIMARY KEY,state BLOB,state_hash TEXT)`);
+  source.write(tx => tx.exec("INSERT INTO notes(title,body)VALUES('before','first')"));
+  let worker = new Database(path, { timeout: 0 });
+  try {
+    let progress = compactLocalReplica(worker);
+    for (let i = 0; i < 10 && progress === "more"; i++) {
+      progress = compactLocalReplica(worker);
+    }
+    expect(progress).toBe("idle");
+    expect(
+      compactLocalReplica(
+        worker,
+        true,
+        () => false,
+        () => false
+      )
+    ).toBe("defer");
+    expect(worker.pragma("auto_vacuum", { simple: true })).toBe(0);
+    expect(compactLocalReplica(worker, true)).toBe("done");
+    const cookie = worker.pragma("schema_version", { simple: true });
+    expect(worker.pragma("auto_vacuum", { simple: true })).toBe(2);
+    db.exec(
+      "INSERT INTO schema_meta VALUES('space',hex(zeroblob(2097152)),0);DELETE FROM schema_meta WHERE key='space'"
+    );
+    const free = () => Number(worker.pragma("freelist_count", { simple: true }));
+    const before = free();
+    expect(compactLocalReplica(worker, false)).toBe("idle");
+    expect(free()).toBe(before);
+    expect(compactLocalReplica(worker, true)).toBe("reclaim");
+    expect(free()).toBeLessThan(before);
+    expect(free()).toBeGreaterThan(0);
+    worker.close();
+    source.write(tx => tx.exec("UPDATE notes SET body='after'"));
+    worker = new Database(path, { timeout: 0 });
+    for (let i = 0; i < 100; i++) {
+      const result = compactLocalReplica(worker, true);
+      if (result === "done") break;
+      expect(["more", "idle", "reclaim"]).toContain(result);
+    }
+    expect(worker.pragma("schema_version", { simple: true })).toBe(cookie);
+    expect(free() * Number(worker.pragma("page_size", { simple: true }))).toBeLessThan(1024 * 1024);
+    await exchange(source, receiver);
+    expect(receiver.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("after");
+  } finally {
+    worker.close();
+  }
 });
