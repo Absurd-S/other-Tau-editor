@@ -16,7 +16,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(any(target_os = "ios", test))]
+use std::time::SystemTime;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use regex::Regex;
@@ -725,6 +727,7 @@ fn prune_and_insert_batch(
     store.insert(batch_id, Arc::new(staged));
 }
 
+#[cfg(any(target_os = "ios", test))]
 fn prune_share_directories(root: &Path, protected: &HashSet<PathBuf>, now: SystemTime) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -777,6 +780,7 @@ fn ios_app_group_dir() -> Option<PathBuf> {
     }
 }
 
+#[cfg(any(target_os = "ios", test))]
 fn copy_incoming_to_batch(source: &Path, batch_dir: &Path) -> Result<(PathBuf, u64), String> {
     fs::create_dir_all(batch_dir).map_err(|e| e.to_string())?;
     let file_name = source

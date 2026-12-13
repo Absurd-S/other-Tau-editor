@@ -81,10 +81,9 @@ fn request_background(app: tauri::AppHandle) {
     }
 
     #[cfg(target_os = "ios")]
-    {
-        return;
-    }
+    let _ = app;
 
+    #[cfg(not(target_os = "ios"))]
     app.exit(0);
 }
 

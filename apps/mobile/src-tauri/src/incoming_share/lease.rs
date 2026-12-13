@@ -1,4 +1,6 @@
-use std::fs::{File, OpenOptions, TryLockError};
+#[cfg(any(target_os = "ios", test))]
+use std::fs::TryLockError;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
@@ -24,6 +26,7 @@ impl DirectoryLease {
         Ok(Self { _file: file })
     }
 
+    #[cfg(any(target_os = "ios", test))]
     pub(super) fn try_acquire(dir: &Path) -> io::Result<Option<Self>> {
         let file = Self::open(dir)?;
         match file.try_lock() {
