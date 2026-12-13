@@ -21,6 +21,7 @@ import {
   replicaCheckpointPrefix,
   reuseReplicaCheckpointPublication,
   type ReplicaCheckpointPublicationReceipt,
+  type CheckpointPartEncoder,
 } from "./checkpoint-transfer";
 import {
   replicaDiagnosticId,
@@ -235,6 +236,7 @@ export class AutomaticReplicaSync {
   #lifecycleGeneration = 0;
   #projectionDay: string | undefined;
   #checkpointUploaded = false;
+  #publication?: AbortController;
   #schemaHistoryUploaded = false;
   #rollupUnion: Readonly<Record<string, string>> | undefined;
   #rollupNames: string | undefined;
@@ -291,7 +293,8 @@ export class AutomaticReplicaSync {
     readonly diagnostics: ReplicaDiagnostics = new ReplicaDiagnostics(endpoint.configuration),
     private readonly maintenance?: (context: ReplicaMaintenanceContext) => Promise<void>,
     private readonly control?: (context: ReplicaMaintenanceContext) => Promise<void>,
-    configuration: ReplicaSyncConfiguration = defaultReplicaSyncConfiguration
+    configuration: ReplicaSyncConfiguration = defaultReplicaSyncConfiguration,
+    private readonly encodeCheckpointPart?: CheckpointPartEncoder
   ) {
     this.#configuration = readReplicaSyncConfiguration(configuration);
     if (
@@ -1249,14 +1252,26 @@ export class AutomaticReplicaSync {
             eventHash: receipt.manifestHash,
           });
         if (!reused) {
-          const published = await publishReplicaCheckpoint(
-            this.payloadProvider("checkpoint"),
-            prefix,
-            checkpoint,
-            this.libraryRoot,
-            this.progress
-          );
-          await this.endpoint.confirmCheckpointPublication?.(published);
+          if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
+          const publication = (this.#publication = new AbortController());
+          try {
+            const published = await publishReplicaCheckpoint(
+              this.payloadProvider("checkpoint"),
+              prefix,
+              checkpoint,
+              this.libraryRoot,
+              this.progress,
+              this.encodeCheckpointPart && {
+                encode: this.encodeCheckpointPart,
+                signal: publication.signal,
+              }
+            );
+            if (publication.signal.aborted)
+              throw new DOMException("资料库同步已停止", "AbortError");
+            await this.endpoint.confirmCheckpointPublication?.(published);
+          } finally {
+            this.#publication = undefined;
+          }
         }
       }
       this.diagnostics.emit("transport", "checkpoint", {
@@ -1810,6 +1825,7 @@ export class AutomaticReplicaSync {
   }
   async stop(): Promise<void> {
     this.#running = false;
+    this.#publication?.abort();
     this.#trigger = "follow-up";
     this.#quietCheck = false;
     this.#dirty = false;

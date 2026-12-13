@@ -89,7 +89,10 @@ type DesktopReplicaLibraryInput = {
   readonly id: string;
   readonly name: string;
   readonly enrollment: Extract<MainReplicaEnrollment, { initialization: "join" }>;
-  readonly registrations: ReplicaRegistrations;
+  readonly registrations: Pick<
+    ReplicaRegistrations,
+    "read" | "readGeneration" | "request" | "update"
+  >;
   readonly check: () => void;
   readonly policies?: (
     catalog: readonly TableDefinition[]
@@ -115,26 +118,41 @@ export async function withPreparedDesktopReplicaLibrary<T>(
   apply: CandidateOperation<T>
 ): Promise<T> {
   mainReplicaLibraryRequest(input.id, normalizeLibraryName(input.name), input.enrollment);
-  return withDesktopReplicaCandidate(input.profileDirectory, input.id, async owned => {
-    const check = () => {
-      input.check();
-      owned();
-      for (const filename of [
-        path.join(input.profileDirectory, "replica-candidates", input.id, "publication.json"),
-        path.join(input.profileDirectory, "replica-publications", input.id + ".json"),
-      ]) {
-        try {
-          lstatSync(filename);
-        } catch (error) {
-          if (isMissingFile(error)) continue;
-          throw error;
-        }
-        throw new Error("REPLICA_CANDIDATE_PUBLISHED: 原候选已进入发布，请恢复固定目标");
+  return withDesktopReplicaCandidate(input.profileDirectory, input.id, owned =>
+    withOwnedReplicaCandidate(
+      {
+        ...input,
+        check: () => {
+          input.check();
+          owned();
+        },
+      },
+      apply
+    )
+  );
+}
+
+export function withOwnedReplicaCandidate<T>(
+  input: DesktopReplicaLibraryInput,
+  apply: CandidateOperation<T>
+): Promise<T> {
+  const check = () => {
+    input.check();
+    for (const filename of [
+      path.join(input.profileDirectory, "replica-candidates", input.id, "publication.json"),
+      path.join(input.profileDirectory, "replica-publications", input.id + ".json"),
+    ]) {
+      try {
+        lstatSync(filename);
+      } catch (error) {
+        if (isMissingFile(error)) continue;
+        throw error;
       }
-    };
-    check();
-    return prepareCandidate({ ...input, check }, apply);
-  });
+      throw new Error("REPLICA_CANDIDATE_PUBLISHED: 原候选已进入发布，请恢复固定目标");
+    }
+  };
+  check();
+  return prepareCandidate({ ...input, check }, apply);
 }
 
 async function prepareCandidate<T>(

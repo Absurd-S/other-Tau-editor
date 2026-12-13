@@ -1,3 +1,4 @@
+import { replicaSyncState } from "@tau/database-replication/progress";
 import { replicaFeedbackMessage } from "@tau/database-replication/feedback";
 import type { ReplicaDiagnosticSummary } from "@tau/database-replication/diagnostics";
 import { getNavigator } from "../../../router";
@@ -79,7 +80,7 @@ export function AutomaticSyncSection(props: {
   readonly onRegisterMore?: (open: (() => void) | null) => void;
   readonly onSet: (enabled: boolean, localReadOnlyPlugins?: readonly string[]) => void;
   readonly onRead: () => void;
-  readonly onSyncNow?: () => Promise<unknown> | void;
+  readonly onSyncNow?: () => Promise<MainReplicaControlStatus | undefined> | void;
   readonly onConfigure?: (patch: Partial<ReplicaSyncConfiguration>) => Promise<unknown> | void;
   readonly onDiagnostics?: () => Promise<ReplicaDiagnosticSummary>;
   readonly onDescribePairing?: () => Promise<string>;
@@ -136,13 +137,7 @@ export function AutomaticSyncSection(props: {
   const localOnly = consent === pendingKey;
   const runtime = props.status?.runtime;
   const failure = props.error ?? runtime?.error;
-  const confirmed =
-    (runtime?.phase === "idle" || runtime?.quietCheck) &&
-    Boolean(runtime.lastCheckedAt ?? runtime.lastSyncedAt) &&
-    !runtime.pendingLocal &&
-    !Object.values(runtime.backlog ?? {}).some(Boolean) &&
-    !runtime.resources?.pending &&
-    !runtime.resources?.failed.length;
+  const { syncing, confirmed, attachments } = replicaSyncState(runtime);
   const canDiagnose = Boolean(props.onDiagnostics) && !copying && !props.loading && !props.busy;
 
   const schedule = props.schedule;
@@ -394,7 +389,7 @@ export function AutomaticSyncSection(props: {
       ? "error"
       : registration.phase === "requested"
         ? "preparing"
-        : runtime?.phase === "syncing" && !runtime.quietCheck
+        : syncing
           ? "syncing"
           : confirmed
             ? "current"
@@ -447,6 +442,17 @@ export function AutomaticSyncSection(props: {
         ),
         badge: syncTranslator.t("mode.incremental"),
         badgeTone: "bg-accent-soft text-accent-text",
+        desc: "",
+      };
+    if (attachments)
+      return {
+        tone: "bg-info-soft text-info",
+        icon: <CloudUpload size={17} strokeWidth={2.1} aria-hidden="true" />,
+        title: syncTranslator.t(
+          attachments === "failed" ? "automatic.attachmentsFailed" : "automatic.attachmentsPending"
+        ),
+        badge: syncTranslator.t("mode.incremental"),
+        badgeTone: "bg-info-soft text-info",
         desc: "",
       };
     if (isManualPending)
@@ -524,7 +530,10 @@ export function AutomaticSyncSection(props: {
 
   const runSyncNow = () => {
     void Promise.resolve(props.onSyncNow?.())
-      .then(() => toast.success(syncTranslator.t("automatic.syncNowDone")))
+      .then(status => {
+        if (status && replicaSyncState(status.runtime).confirmed)
+          toast.success(syncTranslator.t("automatic.syncNowDone"));
+      })
       .catch(() => toast.error(syncTranslator.t("automatic.syncNowFailed")));
   };
 

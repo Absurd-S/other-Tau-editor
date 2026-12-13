@@ -1,3 +1,4 @@
+import { encodeDesktopCheckpointPart } from "./checkpoint-worker";
 import { runActivationWorker } from "./activation-worker";
 import { setImmediate } from "node:timers/promises";
 import type { DatabaseConnection } from "@/types/database-connection";
@@ -817,7 +818,8 @@ export class DesktopReplicaHost {
               await gc?.run(context);
               await historyGc?.run(context);
             }),
-          this.configurations.get(key(name)) ?? defaultReplicaSyncConfiguration
+          this.configurations.get(key(name)) ?? defaultReplicaSyncConfiguration,
+          process.type === "browser" ? encodeDesktopCheckpointPart : undefined
         ));
       };
       if (background || registration.storeOptions?.initialization === "resume") {

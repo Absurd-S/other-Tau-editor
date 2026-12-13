@@ -275,7 +275,7 @@ it.runIf(process.env.TAU_PAIRING_LIFECYCLE === "1")(
           expect(checkpointReads).toBe(reads);
           const after = readFileSync(target);
           await completeReplicaLibraryPairing(ports);
-          expect(readFileSync(target)).toEqual(after);
+          expect(readFileSync(target).equals(after)).toBe(true);
           const db = new Database(target, { readonly: true, fileMustExist: true });
           try {
             await db.backup(join(root, "after-adoption.db"));

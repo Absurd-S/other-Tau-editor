@@ -1,5 +1,6 @@
 // @vitest-environment node
 import {
+  encodeCheckpointPart,
   publishReplicaCheckpoint,
   readReplicaCheckpoint,
   reuseReplicaCheckpointPublication,
@@ -91,7 +92,36 @@ it.runIf(process.env.TAU_CHECKPOINT_BYTES === "1")(
       })(),
     });
     const firstWrites = [...writes];
-    await publishReplicaCheckpoint(provider, prefix, source.checkpointSource());
+    const cancel = new AbortController();
+    // 后台任务刚返回时停止，也不能把未完成的基线发布到新位置。
+    await expect(
+      publishReplicaCheckpoint(
+        provider,
+        "cancelled/",
+        source.checkpointSource(),
+        undefined,
+        undefined,
+        {
+          signal: cancel.signal,
+          async encode(input) {
+            const result = encodeCheckpointPart(input);
+            cancel.abort();
+            return result;
+          },
+        }
+      )
+    ).rejects.toMatchObject({ name: "AbortError" });
+    await publishReplicaCheckpoint(
+      provider,
+      prefix,
+      source.checkpointSource(),
+      undefined,
+      undefined,
+      {
+        signal: new AbortController().signal,
+        encode: async input => encodeCheckpointPart(input),
+      }
+    );
     expect(writes).toEqual(firstWrites);
     const joined = await peer(await readReplicaCheckpoint(provider, prefix, source.profile));
     stores.push(joined);

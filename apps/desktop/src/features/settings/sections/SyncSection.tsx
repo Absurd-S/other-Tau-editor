@@ -9,7 +9,7 @@ import { useAppI18n } from "@/app/i18n/react";
 import { useSettingsStore } from "@/app/settingsStore";
 import { closeWindow } from "@/commands/window";
 import { Dialog, DialogBody } from "@tau/ui";
-import { describeActivationProgress } from "@tau/database-replication/progress";
+import { describeActivationProgress, replicaSyncState } from "@tau/database-replication/progress";
 import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 /** 统一云端同步：数据库、对话记录与资源文件合为一次同步流程，大文件按阈值温和拦截。 */
 
@@ -136,7 +136,14 @@ export function SyncSection() {
         if (value.databaseName !== controlScope.databaseName) return;
         queryClient.setQueryData<typeof automatic.data>(controlKey, current =>
           current
-            ? { ...current, runtime: { ...current.runtime, progress: value.progress } }
+            ? {
+                ...current,
+                runtime: {
+                  ...current.runtime,
+                  ...(value.progress && { phase: "syncing" as const, quietCheck: false }),
+                  progress: value.progress,
+                },
+              }
             : current
         );
       }
@@ -185,7 +192,8 @@ export function SyncSection() {
     onSuccess: async (status, input) => {
       await queryClient.cancelQueries({ queryKey: input.key, exact: true });
       queryClient.setQueryData(input.key, status);
-      if (isCurrentScope(input.scope)) toast.success(syncTranslator.t("automatic.syncNowDone"));
+      if (isCurrentScope(input.scope) && replicaSyncState(status.runtime).confirmed)
+        toast.success(syncTranslator.t("automatic.syncNowDone"));
     },
     onError: (error, input) => {
       if (!isCurrentScope(input.scope)) return;

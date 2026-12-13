@@ -501,7 +501,7 @@ export async function resolveLibraryResource(
     path = (await resolveMobileReplicaResource(context, reference)) ?? null;
     assertContentWriteContext(context);
   }
-  if (!path) throw new Error("RESOURCE_PENDING: 附件尚未完整接收");
+  if (!path) throw new Error("RESOURCE_PENDING: 附件尚未就绪，请确认来源设备已上传原件后重试");
   return path;
 }
 

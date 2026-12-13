@@ -449,8 +449,9 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
         writeFileSync(join(profileDirectory, "after-first.db"), readFileSync(file));
         if (["legacy", "occupied", "concurrent", "replaced"].includes(scenario)) {
           if (scenario === "legacy" || scenario === "occupied") expect(gets).toBe(0);
-          if (scenario !== "concurrent") expect(readFileSync(file)).toEqual(before);
-          if (scenario === "replaced") expect(readFileSync(file + ".retained")).toEqual(before);
+          if (scenario !== "concurrent") expect(readFileSync(file).equals(before)).toBe(true);
+          if (scenario === "replaced")
+            expect(readFileSync(file + ".retained").equals(before)).toBe(true);
           if (scenario === "concurrent") {
             const retained = new Database(file);
             expect(retained.prepare("SELECT * FROM home_panel_layout").all()).toEqual([
@@ -545,8 +546,11 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
           JSON.parse(
             (db.prepare("SELECT checkpoint FROM replica_state").pluck().get() as Buffer).toString()
           );
-        const { publicationReceipt: _localReceipt, ...original } = header(sourceDb);
-        expect(header(target)).toEqual(original);
+        // 已完整下载的原基线须绑定同一份发布回执，否则重开会再次压缩并发布。
+        const manifest = await provider.get(sync.dataRoot + "checkpoint.json");
+        if (!manifest) throw new Error("缺少已发布检查点清单");
+        expect(header(target).publicationReceipt.manifestHash).toBe(bytesHash(manifest));
+        expect(header(target)).toEqual(header(sourceDb));
         target.close();
         writeFileSync(join(profileDirectory, "after-install.db"), readFileSync(file));
         let resumeGets = 0;
@@ -606,7 +610,7 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
               },
             },
           });
-          expect(readFileSync(file)).toEqual(pending);
+          expect(readFileSync(file).equals(pending)).toBe(true);
           writeFileSync(join(profileDirectory, "pending-after-resume.db"), readFileSync(file));
         }
         results.push({

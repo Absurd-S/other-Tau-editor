@@ -1,3 +1,5 @@
+import type { ReplicationStatus } from "./transport";
+
 export interface ReplicaSyncProgress {
   readonly stage:
     | "preparing"
@@ -26,6 +28,30 @@ export interface ReplicaSyncProgress {
   readonly rowsTotal?: number;
 }
 export type ReplicaProgressListener = (progress: ReplicaSyncProgress) => void;
+
+// 进度事件可能先于完整状态快照到达，上一轮检查时间不能确认本轮已完成。
+export function replicaSyncState(runtime?: ReplicationStatus) {
+  const transferring = runtime?.progress?.stage === "syncing-resources";
+  const attachments = transferring
+    ? "syncing"
+    : runtime?.resources?.failed.length
+      ? "failed"
+      : runtime?.resources?.pending
+        ? "pending"
+        : undefined;
+  const syncing = Boolean(
+    runtime?.progress || (runtime?.phase === "syncing" && !runtime.quietCheck)
+  );
+  const confirmed = Boolean(
+    !syncing &&
+    !attachments &&
+    (runtime?.phase === "idle" || (runtime?.phase === "syncing" && runtime.quietCheck)) &&
+    (runtime.lastCheckedAt ?? runtime.lastSyncedAt) !== undefined &&
+    !runtime.pendingLocal &&
+    !Object.values(runtime.backlog ?? {}).some(Boolean)
+  );
+  return { syncing, confirmed, attachments };
+}
 
 export function throttleReplicaProgress(send: ReplicaProgressListener): ReplicaProgressListener {
   let last: ReplicaSyncProgress | undefined;
@@ -77,6 +103,7 @@ export class ReplicaResourceUploadProgress {
       else this.partial.delete(id);
     }
     let total = this.finished.size + pending.size;
+    let lastUpload = 0;
     const report = () => {
       if (!total) return;
       send?.({
@@ -101,7 +128,8 @@ export class ReplicaResourceUploadProgress {
           const now = performance.now();
           if (uploaded) {
             this.uploaded += bytes;
-            this.elapsed += now - started;
+            this.elapsed += now - Math.max(started, lastUpload);
+            lastUpload = now;
           }
           started = now;
           confirmed += bytes;

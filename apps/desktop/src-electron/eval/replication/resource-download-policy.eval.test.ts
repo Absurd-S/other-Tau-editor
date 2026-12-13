@@ -1,5 +1,6 @@
 // @vitest-environment node
 import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
+import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import {
   defaultReplicaSyncConfiguration,
@@ -272,6 +273,83 @@ async function fixture(
     },
   };
 }
+
+it("远端原件晚于清单时仅前台补读，损坏与切库立即终止，原件一直缺失仍可退出", async () => {
+  const bytes = Buffer.from("original");
+  const part = { sha256: hash(bytes), size: bytes.length };
+  let remote: Uint8Array | undefined;
+  let reads = 0;
+  const objects = new ReplicaResourceObjects(
+    { source: "library", epoch: "epoch" },
+    {
+      async list() {
+        return { names: [] };
+      },
+      async get() {
+        reads++;
+        return remote;
+      },
+      async putImmutable() {
+        throw new Error("只读");
+      },
+    },
+    () => false
+  );
+  const check = () => undefined;
+  await objects.refresh(check);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await expect(objects.fileReader(false, check)(part)).resolves.toBeUndefined();
+    const arriving = objects.fileReader(true, check)(part);
+    await vi.advanceTimersByTimeAsync(0);
+    remote = bytes;
+    await vi.runAllTimersAsync();
+    expect((await arriving)?.bytes).toEqual(bytes);
+    remote = Uint8Array.from(bytes, value => value ^ 1);
+    await expect(objects.fileReader(true, check)(part)).rejects.toThrow(
+      "REPLICA_RESOURCES_INVALID"
+    );
+    remote = undefined;
+    let closed = false;
+    const stale = objects.fileReader(true, () => {
+      if (closed) throw new Error("DATABASE_REPLACED");
+    })(part);
+    await vi.advanceTimersByTimeAsync(0);
+    const before = reads;
+    closed = true;
+    const rejected = expect(stale).rejects.toThrow("DATABASE_REPLACED");
+    await vi.runAllTimersAsync();
+    await rejected;
+    expect(reads).toBe(before);
+    const missing = objects.fileReader(true, check)(part);
+    await vi.runAllTimersAsync();
+    await expect(missing).resolves.toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("同一批附件有一件中断时保留其余回执，重试只补未发布原件", async () => {
+  const f = await fixture("desktop", 1);
+  const files = ["one", "two", "three"].map(text => Buffer.from(text));
+  for (const bytes of files) await f.importLocal(hash(bytes), bytes);
+  const interrupted = hash(required(files[1]));
+  f.onGet(name => {
+    if (name.includes(interrupted)) throw new Error("offline");
+  });
+  expect(await f.sync()).toMatchObject({ pending: 1, failed: [{ error: "offline" }] });
+  f.onGet();
+  const before = f.transfers.length;
+  expect(await f.sync()).toMatchObject({ pending: 0, failed: [] });
+  expect(
+    f.transfers
+      .slice(before)
+      .filter(item => item.kind === "put")
+      .map(item => item.name)
+  ).toEqual([expect.stringContaining(interrupted)]);
+  for (const bytes of files)
+    expect([...f.objects.values()].some(value => hash(value) === hash(bytes))).toBe(true);
+});
 
 it.runIf(Boolean(process.env.TAU_RESOURCE_POLICY_REAL_INPUTS)).each(["desktop", "mobile"] as const)(
   "%s 真实多类型原件超过三倍配额时保持按需、闲时硬止损和黑名单隔离",

@@ -310,12 +310,39 @@ function readManifest(bytes: Uint8Array) {
   };
 }
 
+export interface CheckpointPartInput {
+  readonly fragments: readonly Uint8Array[];
+  readonly length: number;
+}
+
+export interface EncodedCheckpointPart {
+  readonly bytes: Uint8Array;
+  readonly digest: string;
+}
+
+export type CheckpointPartEncoder = (
+  input: CheckpointPartInput,
+  signal: AbortSignal
+) => Promise<EncodedCheckpointPart>;
+
+// 同一原基线在不同主机上续传时必须产生逐字节相同的不可变分片。
+export function encodeCheckpointPart({
+  fragments,
+  length,
+}: CheckpointPartInput): EncodedCheckpointPart {
+  const raw = Buffer.concat([Buffer.from("["), ...fragments, Buffer.from("]")], length);
+  const compressed = encodeStoredPayload(raw, length);
+  const bytes = compressed.length < length ? compressed : raw;
+  return { bytes, digest: hash(bytes) };
+}
+
 export async function publishReplicaCheckpoint(
   provider: ReplicaObjectProvider,
   prefix: string,
   source: ReplicaCheckpointSource,
   fieldLibraryRoot?: string,
-  onProgress?: ReplicaProgressListener
+  onProgress?: ReplicaProgressListener,
+  background?: { encode: CheckpointPartEncoder; signal: AbortSignal }
 ): Promise<ReplicaCheckpointPublicationReceipt> {
   if (source.header.rows.length || !Number.isSafeInteger(source.rowCount) || source.rowCount < 0)
     throw new Error("检查点发布头无效");
@@ -353,10 +380,13 @@ export async function publishReplicaCheckpoint(
   report();
   const flush = async () => {
     if (!partRows) return;
-    const raw = Buffer.concat([Buffer.from("["), ...fragments, Buffer.from("]")], length),
-      compressed = encodeStoredPayload(raw, length),
-      bytes = compressed.length < length ? compressed : raw,
-      digest = hash(bytes);
+    background?.signal.throwIfAborted();
+    const input = { fragments, length };
+    const { bytes, digest } =
+      background && length >= 256 * 1024
+        ? await background.encode(input, background.signal)
+        : encodeCheckpointPart(input);
+    background?.signal.throwIfAborted();
     const part = { hash: digest, rows: partRows, bytes: bytes.length, rawBytes: length };
     if (
       existing &&
@@ -365,7 +395,11 @@ export async function publishReplicaCheckpoint(
     )
       throw new Error("不可变检查点分页与原基线冲突，原材料保留");
     const name = `${prefix}checkpoint-parts/${digest}.bin`;
-    if (!(await replicaObjectExists(provider, name))) await provider.putImmutable(name, bytes);
+    if (!(await replicaObjectExists(provider, name))) {
+      background?.signal.throwIfAborted();
+      await provider.putImmutable(name, bytes);
+    }
+    background?.signal.throwIfAborted();
     parts.push(part);
     bytesCompleted += part.bytes;
     rowsCompleted += part.rows;
@@ -375,6 +409,7 @@ export async function publishReplicaCheckpoint(
     partRows = 0;
   };
   for await (const rows of source.pages) {
+    background?.signal.throwIfAborted();
     if (!rows.length || rows.length > 1000) throw new Error("检查点发布分页无效");
     count += rows.length;
     if (count > source.rowCount) throw new Error("检查点发布行数超出声明");
@@ -408,6 +443,7 @@ export async function publishReplicaCheckpoint(
   }
   if (count !== source.rowCount) throw new Error("检查点发布分页不完整");
   await flush();
+  background?.signal.throwIfAborted();
   const manifest = encode({
     format: "checkpoint-pages-zlib-v1",
     ...(fieldRoots.size ? { fieldRoots: [...fieldRoots].sort() } : {}),
@@ -423,6 +459,7 @@ export async function publishReplicaCheckpoint(
       (confirmed && !Buffer.from(confirmed).equals(Buffer.from(manifest)))
     )
       throw new Error("不可变检查点清单内容冲突，原材料保留");
+    background?.signal.throwIfAborted();
     if (!confirmed) await provider.putImmutable(`${prefix}checkpoint.json`, manifest);
   } else await provider.putImmutable(`${prefix}checkpoint.json`, manifest);
   const confirmed = await provider.get(`${prefix}checkpoint.json`);

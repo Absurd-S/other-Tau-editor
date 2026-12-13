@@ -237,7 +237,7 @@ export function registerLibraryStorageCommands(): void {
     check();
     const path = await database.resolveReplicaResource(original.databaseName, reference, check);
     check();
-    if (!path) throw new Error("附件仍在同步，请稍后重试");
+    if (!path) throw new Error("RESOURCE_PENDING: 附件尚未就绪，请确认来源设备已上传原件后重试");
     return path;
   });
   libraryStorageCommands.remoteCached.register(async (event, url, scope) => {

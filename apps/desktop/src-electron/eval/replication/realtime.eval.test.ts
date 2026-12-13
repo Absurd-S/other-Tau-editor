@@ -11,6 +11,7 @@ import {
 import { PluginReplicaProvider } from "@tau/database-replication/plugin-provider";
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
 import { defaultReplicaSyncConfiguration } from "@tau/database-replication/schedule";
+import { replicaSyncState } from "@tau/database-replication/progress";
 import { peer } from "./fixture";
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -119,6 +120,35 @@ it("推送在低频周期前即时拉取，重复唤醒和重连补偿保留全�
   await vi.waitFor(() => expect(f.visible()).toEqual(["missed-a", "missed-b", "push"]));
   expect(f.target.frames().map(bytesHash).sort()).toEqual(f.source.frames().map(bytesHash).sort());
   expect(f.counts().connections).toBe(1);
+});
+
+it("新进度先于状态轮询到达时不沿用上轮完成状态，待上传、失败或积压清除后才确认", () => {
+  const idle = { phase: "idle", lastCheckedAt: 10 } as const;
+  const quiet = { ...idle, phase: "syncing", quietCheck: true } as const;
+  const progress = { stage: "syncing-resources", completed: 25, total: 92 } as const;
+  for (const state of [idle, quiet]) {
+    expect(replicaSyncState({ ...state, progress })).toMatchObject({
+      syncing: true,
+      confirmed: false,
+    });
+    expect(
+      replicaSyncState({ ...state, resources: { examined: 1, pending: 1, failed: [] } }).confirmed
+    ).toBe(false);
+    expect(
+      replicaSyncState({
+        ...state,
+        resources: { examined: 1, pending: 0, failed: [{ id: "file", error: "offline" }] },
+      }).confirmed
+    ).toBe(false);
+    expect(replicaSyncState({ ...state, pendingLocal: true }).confirmed).toBe(false);
+    expect(
+      replicaSyncState({
+        ...state,
+        backlog: { waiting: false, invalid: false, conflict: true, incompatible: false },
+      }).confirmed
+    ).toBe(false);
+    expect(replicaSyncState(state).confirmed).toBe(true);
+  }
 });
 
 it("实时连接空闲时延后兜底，空检查不展示传输或刷新数据同步时间，推送仍即时可见", async () => {

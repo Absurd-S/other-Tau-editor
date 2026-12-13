@@ -544,7 +544,7 @@ export class ReplicaRegistrations {
 
 /** 启停意图可更新，已登记的资料身份和提供方不能被异步恢复换掉。 */
 export async function requireCurrentReplicaRegistration(
-  registrations: ReplicaRegistrations,
+  registrations: Pick<ReplicaRegistrations, "read">,
   expected: ReplicaRegistration
 ): Promise<ReplicaRegistration> {
   const saved = await registrations.read(expected);

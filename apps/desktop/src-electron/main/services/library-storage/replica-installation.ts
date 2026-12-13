@@ -5,6 +5,7 @@ import {
   recoverMainReplicaProfilePath,
 } from "@tau/database-replication/main/profile-material";
 import {
+  mainReplicaLibraryRequest,
   assertMainReplicaRegistration,
   inspectMainReplicaRegistration,
 } from "@tau/database-replication/main/registration";
@@ -26,23 +27,40 @@ import { createReplicaChangesetFile } from "../../modules/database-replication/c
 import { desktopReplicaCodecs } from "../../modules/database-replication/codecs";
 import { ReplicaDriver } from "../../modules/database-replication/driver";
 import { desktopReplicaJoinPages } from "../../modules/database-replication/join-pages";
-import {
-  prepareDesktopReplicaLibrary,
-  withPreparedDesktopReplicaLibrary,
-} from "./replica-creation";
+import { type prepareDesktopReplicaLibrary, withOwnedReplicaCandidate } from "./replica-creation";
+import { normalizeLibraryName } from "./files";
+import { withDesktopReplicaCandidate } from "./replica-library-scope";
+import { runReplicaJoinWorker } from "./replica-join-worker";
 
-export async function installDesktopReplicaLibrary(
-  input: Parameters<typeof prepareDesktopReplicaLibrary>[0] & {
-    readonly onProgress?: ReplicaProgressListener;
-    readonly checkpointProvider: ReplicaJoinObjectProvider;
-    readonly signal?: AbortSignal;
-  }
-) {
+export type DesktopReplicaJoin = Parameters<typeof prepareDesktopReplicaLibrary>[0] & {
+  readonly onProgress?: ReplicaProgressListener;
+  readonly checkpointProvider: ReplicaJoinObjectProvider;
+  readonly signal?: AbortSignal;
+};
+
+export async function installDesktopReplicaLibrary(input: DesktopReplicaJoin) {
+  mainReplicaLibraryRequest(input.id, normalizeLibraryName(input.name), input.enrollment);
+  input.check();
+  input.signal?.throwIfAborted();
+  return withDesktopReplicaCandidate(input.profileDirectory, input.id, owned =>
+    process.type === "browser" && !input.policies
+      ? runReplicaJoinWorker(input, owned)
+      : installOwnedDesktopReplicaLibrary({
+          ...input,
+          check: () => {
+            input.check();
+            owned();
+          },
+        })
+  );
+}
+
+export async function installOwnedDesktopReplicaLibrary(input: DesktopReplicaJoin) {
   const check = () => {
     input.check();
     input.signal?.throwIfAborted();
   };
-  return withPreparedDesktopReplicaLibrary({ ...input, check }, async (prepared, db, owned) => {
+  return withOwnedReplicaCandidate({ ...input, check }, async (prepared, db, owned) => {
     let registration = prepared.registration;
     const validate = () => {
       owned();

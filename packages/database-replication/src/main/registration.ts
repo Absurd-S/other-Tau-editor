@@ -142,7 +142,7 @@ export function mainReplicaLibraryRequest(
 
 export async function requestMainReplicaRegistrationObservation(
   observation: MainReplicaRegistrationObservation,
-  registrations: ReplicaRegistrations,
+  registrations: Pick<ReplicaRegistrations, "request">,
   input: MainReplicaEnrollment,
   selectPolicies: (
     catalog: readonly TableDefinition[]
@@ -302,7 +302,7 @@ export function observeMainReplicaRegistration(
 
 export async function inspectMainReplicaRegistrationObservation(
   observation: MainReplicaRegistrationObservation,
-  registrations: ReplicaRegistrations,
+  registrations: Pick<ReplicaRegistrations, "read" | "readGeneration">,
   selectPolicies: (
     catalog: readonly TableDefinition[]
   ) => Readonly<Record<string, TablePolicy>> = requireMainReplicationPolicies,
@@ -363,7 +363,7 @@ export async function inspectMainReplicaRegistrationObservation(
 export async function inspectMainReplicaRegistration(
   database: Database.Database,
   generation: string,
-  registrations: ReplicaRegistrations,
+  registrations: Pick<ReplicaRegistrations, "read" | "readGeneration">,
   selectPolicies: (
     catalog: readonly TableDefinition[]
   ) => Readonly<Record<string, TablePolicy>> = requireMainReplicationPolicies

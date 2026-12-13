@@ -122,6 +122,20 @@ export class ReplicaResourceObjects {
     check();
     return this.current().digest === lifecycle.digest;
   }
+  // 远端元数据可能先于原件可见。一次前台打开共用一份退避预算，校验和传输错误直接上抛。
+  fileReader(requested: boolean, check: () => void) {
+    const delays = requested ? [250, 750, 1500, 2000] : [];
+    return async (part: Part) => {
+      let source = await this.read(part, check);
+      while (!source && delays.length) {
+        const delay = delays.shift();
+        await new Promise<void>(resolve => setTimeout(resolve, delay));
+        check();
+        source = await this.read(part, check);
+      }
+      return source;
+    };
+  }
   async read(
     part: Part,
     check: () => void

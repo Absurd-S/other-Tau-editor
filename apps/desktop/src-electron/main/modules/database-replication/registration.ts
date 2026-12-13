@@ -157,7 +157,7 @@ export async function requestDesktopReplicaRegistration(input: {
   readonly enrollment: MainReplicaEnrollment;
   readonly activation?: AbortSignal;
   readonly onProgress?: ReplicaProgressListener;
-  readonly registrations: ReplicaRegistrations;
+  readonly registrations: Pick<ReplicaRegistrations, "request">;
   readonly check: () => void;
   readonly policies?: (
     catalog: readonly TableDefinition[]

@@ -191,6 +191,8 @@
   "automatic.current": "Up to date",
   "automatic.syncing": "Syncing",
   "automatic.preparing": "Preparing incremental sync",
+  "automatic.attachmentsPending": "Attachments pending upload",
+  "automatic.attachmentsFailed": "Attachment sync failed",
   "automatic.waiting": "Waiting to sync",
   "automatic.enable": "Enable incremental sync",
   "automatic.pause": "Pause sync",

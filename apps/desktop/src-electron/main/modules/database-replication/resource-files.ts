@@ -614,6 +614,7 @@ export class ReplicaResourceFiles {
     }
     await this.directories(check);
     const ready = await this.resolve(reference, check, false);
+    const read = objects.fileReader(requested, () => this.checked(check));
     let offset = 0;
     for (const part of manifest.chunks) {
       this.checked(check);
@@ -651,7 +652,7 @@ export class ReplicaResourceFiles {
           offset += part.size;
           continue;
         }
-        const source = await objects.read(part, check);
+        const source = await read(part);
         this.checked(check);
         if (!source) return false;
         bytes = source.bytes;
@@ -827,9 +828,14 @@ export class ReplicaResourceFiles {
     for (const id of this.recheckUploads) this.completed.delete(id);
     this.recheckUploads.clear();
     const uploads = replicaResourceUploadSql(inventory, this.completed);
-    const rows = this.db.prepare(replicaResourcePageSql(limit, fact, uploads)).all() as {
-      id: string;
-    }[];
+    const rows = this.db
+      .prepare(
+        `SELECT id, CASE WHEN json_extract(manifest,'$.size') <= 262144
+        AND json_array_length(manifest,'$.chunks') = 1
+        THEN json_extract(manifest,'$.chunks[0].sha256') END AS smallChunk
+       FROM (${replicaResourcePageSql(limit, fact, uploads)})`
+      )
+      .all() as { id: string; smallChunk: string | null }[];
     const candidates = new Map<string, number>();
     if (rows.length && context?.onProgress) {
       const sizes = this.db.prepare<[], { id: string; size: number | bigint }>(
@@ -840,9 +846,7 @@ export class ReplicaResourceFiles {
     const withinBudget = replicaResourcePageBudget();
     let examined = 0;
     const upload = this.uploadProgress.page(candidates, context?.onProgress);
-    for (const { id } of rows) {
-      if (context?.shouldYield?.() || !withinBudget(examined)) break;
-      examined++;
+    const uploadFile = async (id: string) => {
       try {
         if (
           await upload(id, part =>
@@ -864,6 +868,21 @@ export class ReplicaResourceFiles {
         this.store.diagnostics?.changed("resource", "upload", { eventHash: id }, error);
         this.failures.set(id, error instanceof Error ? error.message : String(error));
       }
+    };
+    // 小原件共用事件传输的四路上限。大文件和同一物理分片仍串行，整批收尾后再让出。
+    while (examined < rows.length && !context?.shouldYield?.() && withinBudget(examined)) {
+      const batch: string[] = [];
+      const chunks = new Set<string>();
+      for (const { id, smallChunk } of rows.slice(examined, examined + 4)) {
+        if (batch.length && (!smallChunk || chunks.has(smallChunk))) break;
+        batch.push(id);
+        if (!smallChunk) break;
+        chunks.add(smallChunk);
+      }
+      examined += batch.length;
+      const results = await Promise.allSettled(batch.map(uploadFile));
+      const stopped = results.find(result => result.status === "rejected");
+      if (stopped?.status === "rejected") throw stopped.reason;
     }
     const pending = Number(
       this.db

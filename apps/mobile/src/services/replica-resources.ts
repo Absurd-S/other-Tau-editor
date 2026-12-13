@@ -235,6 +235,7 @@ export class MobileReplicaResources {
         throw new Error("RESOURCE_INVALID: 原生资源同步回执无效");
       input = value;
     }
+    const read = this.objects.fileReader(requested, check);
     const ready = input ? input.path : await this.request<unknown>("resolve", id);
     if (ready !== null && typeof ready !== "string")
       throw new Error("RESOURCE_INVALID: 原生资源就绪回执无效");
@@ -281,7 +282,7 @@ export class MobileReplicaResources {
           else upload.confirmed(part.size);
           continue;
         }
-        const source = await this.objects.read(part, check);
+        const source = await read(part);
         check();
         if (!source) {
           this.diagnostics.changed("resource", "download", { eventHash: part.sha256, pending: 1 });
@@ -343,7 +344,9 @@ export class MobileReplicaResources {
     )[0]?.manifest;
     if (typeof raw !== "string") return;
     const manifest = readResourceMaterial(JSON.parse(raw), bytesHash);
-    if (manifest.rootHash !== id || isUnavailableResource(manifest)) return;
+    if (manifest.rootHash !== id) throw new Error("RESOURCE_INVALID: 资源清单与引用不符");
+    if (isUnavailableResource(manifest))
+      throw new Error("RESOURCE_ORIGINAL_UNAVAILABLE: 历史资源原件暂不可用，旧引用已保留");
     const download = () => this.transfer(id, manifest, true);
     try {
       if (!(await this.downloads.download(id, download))) return;

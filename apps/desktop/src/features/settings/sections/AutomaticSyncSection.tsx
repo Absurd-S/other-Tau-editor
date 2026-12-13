@@ -1,3 +1,4 @@
+import { replicaSyncState } from "@tau/database-replication/progress";
 import { replicaFeedbackMessage } from "@tau/database-replication/feedback";
 import type { ReplicaDiagnosticSummary } from "@tau/database-replication/diagnostics";
 import { openFeedbackWindow } from "@/commands/feedback";
@@ -147,6 +148,7 @@ export function AutomaticSyncSection({
   );
   const collectionDisabled = busy || loading || !ready || !registration?.enabled;
 
+  const sync = replicaSyncState(status?.runtime);
   const phase = loading
     ? "reading"
     : !status && failure
@@ -160,10 +162,10 @@ export function AutomaticSyncSection({
             ? "error"
             : registration.phase === "requested"
               ? "preparing"
-              : status?.runtime.phase === "idle" || status?.runtime.quietCheck
-                ? "current"
-                : status?.runtime.phase === "syncing"
-                  ? "syncing"
+              : sync.syncing
+                ? "syncing"
+                : sync.confirmed
+                  ? "current"
                   : "waiting";
 
   const intervalMin = schedule ? Math.round(schedule.pollIntervalMs / 60_000) : 0;
@@ -435,10 +437,15 @@ export function AutomaticSyncSection({
     return { title: t("automatic.current"), desc: undefined };
   })();
 
-  const confirmed =
-    registration.phase === "active" &&
-    phase === "current" &&
-    (status?.runtime.lastCheckedAt ?? status?.runtime.lastSyncedAt) !== undefined;
+  const confirmed = phase === "current" && !syncingNow;
+  const attachmentStatus =
+    sync.attachments === "syncing"
+      ? t("progress.syncing-resources")
+      : sync.attachments === "failed"
+        ? t("automatic.attachmentsFailed")
+        : sync.attachments === "pending"
+          ? t("automatic.attachmentsPending")
+          : undefined;
   const triggerStatText = !schedule
     ? t("automatic.reading")
     : !schedule.autoSyncEnabled
@@ -637,7 +644,7 @@ export function AutomaticSyncSection({
               <dd
                 className={cn(
                   "text-tau-body mt-1 font-semibold",
-                  status?.runtime.pendingLocal
+                  status?.runtime.pendingLocal || attachmentStatus
                     ? "text-accent-text"
                     : confirmed
                       ? "text-ok"
@@ -646,9 +653,7 @@ export function AutomaticSyncSection({
               >
                 {status?.runtime.pendingLocal
                   ? t("automatic.pendingYes")
-                  : confirmed
-                    ? t("automatic.pendingNone")
-                    : "—"}
+                  : (attachmentStatus ?? (confirmed ? t("automatic.pendingNone") : "—"))}
               </dd>
             </div>
             <div className="min-w-0">
