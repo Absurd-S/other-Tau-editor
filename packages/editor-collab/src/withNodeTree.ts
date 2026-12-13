@@ -328,15 +328,12 @@ export function withNodeTree<T extends Editor>(
   editor.normalizeNode = (entry, options) => {
     if (!editablePath(entry[1])) return;
     const [node, path] = entry;
-    if (
-      (projecting || configuration.readonly) &&
-      Element.isElement(node) &&
-      deferSharedNormalization(node, path)
-    )
-      return;
-    // 只读规范化只整理 Slate 投影，不能写回节点树或新增撤销记录。
+    const projectionOnly =
+      projecting || configuration.readonly || configuration.canWrite?.() === false;
+    if (projectionOnly && Element.isElement(node) && deferSharedNormalization(node, path)) return;
+    // 白板恢复时可能暂不可写，行内落点只补到 Slate 投影。
     const wasProjecting = projecting;
-    if (configuration.readonly) projecting = true;
+    projecting = projectionOnly;
     try {
       normalizeNode(entry, options);
     } finally {

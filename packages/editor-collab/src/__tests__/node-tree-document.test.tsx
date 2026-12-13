@@ -330,9 +330,13 @@ describe("稳定节点文档与真实编辑器", () => {
     }
   });
 
-  it.each([false, true])(
-    "只读预览在 normalizeOnConnect=%s 时补齐行内落点，不写正文或撤销历史",
-    async normalizeOnConnect => {
+  it.each([
+    { readonly: true, normalizeOnConnect: false },
+    { readonly: true, normalizeOnConnect: true },
+    { readonly: false, normalizeOnConnect: false },
+  ])(
+    "不可写时补齐行内落点，不写正文或撤销历史 (readonly=$readonly, normalizeOnConnect=$normalizeOnConnect)",
+    async ({ readonly, normalizeOnConnect }) => {
       const tree = new NodeTree(new Y.Doc());
       const paragraphId = tree.insertNode(
         {
@@ -358,7 +362,13 @@ describe("稳定节点文档与真实编辑器", () => {
           }),
         ],
       });
-      const source = createNodeTreeDocument(tree, { readonly: true, normalizeOnConnect });
+      // 返回白板时，编辑器可能先于画布恢复写权限。
+      let writable = false;
+      const source = createNodeTreeDocument(tree, {
+        readonly,
+        normalizeOnConnect,
+        canWrite: readonly ? undefined : () => writable,
+      });
       const before = Y.encodeStateAsUpdate(tree.doc);
       const container = document.createElement("div");
       document.body.appendChild(container);
@@ -393,6 +403,13 @@ describe("稳定节点文档与真实编辑器", () => {
         ).toThrow("只读");
         expect(preview.undoManager.undoStack).toHaveLength(0);
         expect(Y.encodeStateAsUpdate(tree.doc)).toEqual(updated);
+        if (!readonly) {
+          writable = true;
+          await act(async () =>
+            Transforms.insertText(preview, "前文", { at: { path: [0, 0], offset: 0 } })
+          );
+          expect(Node.string(tree.read()[0] as Node)).toBe("前文引用卡片后续正文");
+        }
       } finally {
         await act(async () => root.unmount());
         editor?.disposeNodeTree();
