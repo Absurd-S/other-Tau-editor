@@ -67,6 +67,8 @@ const SETTINGS_SECTION_TITLES: Record<SettingModuleKey, string> = {
   voice: "语音朗读",
   feedback: "反馈与诊断",
   "speech-input": "语音输入",
+  "ai-voice": "AI 与语音",
+  "appearance-reading": "外观与阅读",
   "ai-models": "AI 模型",
   "image-generation": "图片生成",
   notifications: "提醒与通知",

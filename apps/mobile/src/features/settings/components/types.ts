@@ -23,6 +23,8 @@ export const SETTINGS_MODULE_KEYS = [
   "voice",
   "feedback",
   "speech-input",
+  "ai-voice",
+  "appearance-reading",
   "ai-models",
   "image-generation",
   "notifications",

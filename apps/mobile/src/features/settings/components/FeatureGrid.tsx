@@ -173,7 +173,7 @@ export function FeatureGrid({ items }: { items: readonly FeatureEntry[] }) {
       <div
         data-no-edge-back={editing || undefined}
         data-no-tab-swipe={editing || undefined}
-        className="rounded-card bg-surface shadow-card medium:grid-cols-8 grid grid-cols-4 gap-2.5 px-2.5 py-4"
+        className="bg-surface shadow-card medium:grid-cols-8 grid grid-cols-4 gap-x-2 gap-y-2 rounded-[16px] px-2.5 py-3"
       >
         {shown.map((item, slot) => {
           const dragged = drag !== null && slot === drag.to;
@@ -262,7 +262,7 @@ function FeatureButton(props: {
       onPointerCancel={props.onPointerCancel}
       onContextMenu={event => event.preventDefault()}
       className={cn(
-        "relative flex min-w-0 flex-col items-center gap-[7px] py-2 select-none",
+        "relative flex min-w-0 flex-col items-center gap-1.5 py-1.5 select-none",
         props.dragged ? "z-10 scale-110" : "transition-transform duration-200 active:scale-90",
         props.editing && "touch-none"
       )}

@@ -1,75 +1,43 @@
-import { themeDisplayName } from "../appearance/i18n";
-import { readingFontDisplayName } from "../readingFont/i18n";
-import { useSettingsShellI18n, type SettingsShellKey } from "../shell.i18n";
-import { databaseDisplayName } from "../../../services/database-name";
-import { useMobileI18n } from "../../../services/i18n-react";
-import { APP_LANGUAGES, normalizeLanguagePreference } from "@tau/shared/language";
-// 我的页根视图（v2 模板）：行内直显关键值，数据域入口收敛为两个独立页面——
-// 数据库同步（同步中心：状态 + 服务 + 数据库切换）/ 资源与存储（资源同步 + 存储目标）。
-// 外观（主题 / 图片渲染 / 代码块 / 背景高亮 / 正文字体 overlay 路由页）/ 编辑器（打开文档时）/ 关于与更新（版本、新版本提示）。
-
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { ArrowUp, X } from "lucide-react";
+import { getTheme } from "@tau/themes";
+import { useThemeStore } from "@tau/themes/react";
+import { useAppContext } from "../../../app/AppContext";
+import { MOBILE_AI_ENABLED } from "../../../config/aiFeature";
+import { databaseDisplayName } from "../../../services/database-name";
+import * as tauri from "../../../services/tauri";
+import { publicShareKeys, usePublicShareLibraryScope } from "../../contentExport/publicShare";
+import { usePublicShareManageI18n } from "../../publicShareManage/i18n";
+import { useAppUpdate, useAutoUpdateCheck } from "../about/appUpdate";
+import { useAppVersion } from "../about/useAppVersion";
+import { themeDisplayName } from "../appearance/i18n";
+import { feedbackText } from "../feedback/i18n";
+import { useFeedbackUnread } from "../feedback/inboxStore";
+import { useSettingsShellI18n } from "../shell.i18n";
+import { useSpeechInputProviders } from "../speech/providers";
+import { LOCAL_UPLOAD_ID, useUploadProviders } from "../upload/providers";
+import { ListItem, SettingsGroup } from "./OverviewItems";
+import type { SettingModule } from "./types";
 import {
-  type ImageBorderRadiusPreset,
-  type ImageShadowPreset,
-} from "@tau/editor/extensions/media/types";
-import {
-  IMAGE_BORDER_RADIUS_OPTIONS,
-  IMAGE_SHADOW_OPTIONS,
-  normalizeImageShadowPreset,
-} from "@tau/editor/extensions/media/appearance";
-import { resolveCodeBlockDisplayDefaults } from "@tau/editor/extensions/code-block/types";
-import {
-  IconAudioLines,
   IconBell,
-  IconBookOpen,
   IconCircleHelp,
   IconCloud,
-  IconCode,
   IconFolder,
   IconGlobe,
-  IconHighlighter,
-  IconImage,
-  IconLanguages,
   IconMessageSquare,
   IconMic,
   IconMoon,
-  IconType,
   IconUsers,
 } from "./ui";
-import { useAppVersion } from "../about/useAppVersion";
-import { useAppUpdate, useAutoUpdateCheck } from "../about/appUpdate";
-import { LOCAL_UPLOAD_ID, useUploadProviders } from "../upload/providers";
-import { useSpeechInputProviders } from "../speech/providers";
-import { getTheme } from "@tau/themes";
-import { useThemeStore } from "@tau/themes/react";
-import { useNavigator } from "../../../router";
-import * as tauri from "../../../services/tauri";
-import { useAppContext } from "../../../app/AppContext";
-import { ActionSheet } from "../../../components/ActionSheet";
-import {
-  normalizeEditorOpenMode,
-  withEditorOpenMode,
-  type EditorOpenMode,
-} from "../../../hooks/useEditorOpenMode";
-import { normalizeReadingFontId } from "../readingFont/fonts";
-import { normalizeHighlightStyle } from "./highlightStyle";
-import { useInstalledReadingFonts } from "../readingFont/queries";
-import type { SettingModule } from "./types";
-import { MOBILE_AI_ENABLED } from "../../../config/aiFeature";
-import { feedbackText } from "../feedback/i18n";
-import { useFeedbackUnread } from "../feedback/inboxStore";
-import { publicShareKeys, usePublicShareLibraryScope } from "../../contentExport/publicShare";
-import { usePublicShareManageI18n } from "../../publicShareManage/i18n";
+import { AiVoiceOverviewItem } from "@/features/settings/components/overview.ai";
 
-import { SettingsGroup, ListItem } from "./OverviewItems";
-
-import AiOverviewGroup from "@/features/settings/components/overview.ai";
+export { EditorOpenModeItem, ReadingFontItem } from "./AppearanceReadingSection";
 
 export const APPEARANCE_LABELS = { light: "浅色", dark: "深色", system: "跟随系统" } as const;
 
-const EDITOR_OPEN_MODES: EditorOpenMode[] = ["read", "edit"];
+// 仅在本次应用会话内记住已暂缓的新版本号，检测到更高版本时自动重新提醒
+let dismissedUpdateVersion: string | null = null;
 
 function formatBytes(bytes: number, locale: string): string {
   const number = (value: number, digits: number) =>
@@ -84,18 +52,53 @@ function formatBytes(bytes: number, locale: string): string {
 type OverviewSectionProps = {
   activeResource: string;
   activeDatabase?: string;
-  imageAppearance?: {
-    borderRadius?: ImageBorderRadiusPreset;
-    shadow?: ImageShadowPreset | boolean;
-  };
   onOpenModule: (module: Exclude<SettingModule, null>) => void;
 };
 
-function findPresetValue(
-  options: Array<{ value: string; label: string }>,
-  value: string | undefined
-): string {
-  return options.find(option => option.value === value)?.value ?? options[0].value;
+/** 顶部动态更新横幅：仅在有可用更新且本会话未暂缓时渲染，日常零占位 */
+export function UpdateBanner(props: { onOpen: () => void }) {
+  const { t } = useSettingsShellI18n();
+  const latestVersion = useAppUpdate(state =>
+    state.check?.available ? state.check.latest.version : null
+  );
+  const [dismissed, setDismissed] = useState<string | null>(() => dismissedUpdateVersion);
+
+  if (!latestVersion || dismissed === latestVersion) return null;
+
+  const dismiss = () => {
+    dismissedUpdateVersion = latestVersion;
+    setDismissed(latestVersion);
+  };
+
+  return (
+    <div className="setting-group mt-3 flex items-center gap-1 pr-2">
+      <button
+        type="button"
+        onClick={props.onOpen}
+        className="active:bg-hover flex min-w-0 flex-1 items-center gap-3 py-3 pr-1 pl-3.5 text-left transition-colors"
+      >
+        <span className="bg-danger-soft text-danger grid h-8 w-8 shrink-0 place-items-center rounded-[10px]">
+          <ArrowUp size={16} strokeWidth={2.3} aria-hidden="true" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="text-ink-1 block truncate text-[14px] font-semibold">
+            {t("update.bannerTitle", { version: latestVersion })}
+          </span>
+          <span className="text-ink-3 block truncate text-[12px]">
+            {t("update.bannerSubtitle")}
+          </span>
+        </span>
+      </button>
+      <button
+        type="button"
+        onClick={dismiss}
+        aria-label={t("update.dismiss")}
+        className="text-ink-3 active:bg-hover grid h-7 w-7 shrink-0 place-items-center rounded-full transition-colors"
+      >
+        <X size={15} strokeWidth={2} aria-hidden="true" />
+      </button>
+    </div>
+  );
 }
 
 export function OverviewSection(props: OverviewSectionProps) {
@@ -103,7 +106,6 @@ export function OverviewSection(props: OverviewSectionProps) {
   const themeKey = useThemeStore(state => state.theme);
   const themeName = themeDisplayName(themeKey, getTheme(themeKey)?.name ?? "");
   const appearance = useThemeStore(state => state.appearance);
-  const navigator = useNavigator();
   const providers = useUploadProviders();
   const { syncSettings } = useAppContext();
   const feedbackUnread = useFeedbackUnread();
@@ -120,31 +122,16 @@ export function OverviewSection(props: OverviewSectionProps) {
       ? t("localPhone")
       : (providers.find(item => item.id === syncSettings.safeSetting?.imageBed.plugin?.id)?.name ??
         props.activeResource);
-  const ttsUsage = syncSettings.safeSetting?.ttsUsageSettings?.default;
-  const ttsAccountName = syncSettings.safeSetting?.ttsProviders?.find(
-    account => account.id === ttsUsage?.providerId
-  )?.name;
   const speechProviders = useSpeechInputProviders();
   const speech = syncSettings.safeSetting?.speechInput;
   const speechInputName =
     speech?.active === "plugin"
       ? (speechProviders.find(item => item.id === speech.plugin.id)?.name ?? t("pluginDisabled"))
       : t("notSelected");
-  // 桌面端旧设置 shadow 为布尔（true 视作中阴影），展示前归一为 preset
-  const radius = findPresetValue(IMAGE_BORDER_RADIUS_OPTIONS, props.imageAppearance?.borderRadius);
-  const shadow = findPresetValue(
-    IMAGE_SHADOW_OPTIONS,
-    normalizeImageShadowPreset(props.imageAppearance?.shadow)
-  );
-  const imageAppearanceValue = `${t(`image.radius.${radius}` as SettingsShellKey)} · ${t(`image.shadow.${shadow}` as SettingsShellKey)}`;
-  const codeBlockDisplay = resolveCodeBlockDisplayDefaults(
-    syncSettings.safeSetting?.appearance?.codeBlock
-  );
-  const codeBlockAppearanceValue = `${t(`codeBlock.fontSize.${codeBlockDisplay.fontSize}`)} · ${t(codeBlockDisplay.wrap ? "codeBlock.wrap.on" : "codeBlock.wrap.off")} · ${t(codeBlockDisplay.lineNumbers ? "codeBlock.lineNumbers.on" : "codeBlock.lineNumbers.off")}`;
 
   return (
-    <div className="space-y-4">
-      <SettingsGroup title={t("group.data")}>
+    <div className="space-y-[18px]">
+      <SettingsGroup title={t("group.dataAndCollab")}>
         <ListItem
           icon={<IconCloud />}
           label={t("module.database")}
@@ -161,9 +148,6 @@ export function OverviewSection(props: OverviewSectionProps) {
           value={uploadTargetName}
           onClick={() => props.onOpenModule("resource")}
         />
-      </SettingsGroup>
-
-      <SettingsGroup title={t("group.collaboration")}>
         <ListItem
           icon={<IconUsers />}
           label={t("module.collaboration")}
@@ -172,26 +156,23 @@ export function OverviewSection(props: OverviewSectionProps) {
         <PublicShareOverviewItem onOpen={() => props.onOpenModule("public-share")} />
       </SettingsGroup>
 
-      {MOBILE_AI_ENABLED && <AiOverviewGroup onOpenModule={props.onOpenModule} />}
-
-      <SettingsGroup title={t("group.voice")}>
-        {MOBILE_AI_ENABLED && (
+      <SettingsGroup title={t("group.preferences")}>
+        {MOBILE_AI_ENABLED ? (
+          <AiVoiceOverviewItem onOpen={() => props.onOpenModule("ai-voice")} />
+        ) : (
           <ListItem
-            icon={<IconAudioLines />}
-            label={t("module.voice")}
-            value={ttsAccountName ?? t("notConfigured")}
-            onClick={() => props.onOpenModule("voice")}
+            icon={<IconMic />}
+            label={t("module.speech-input")}
+            value={speechInputName}
+            onClick={() => props.onOpenModule("speech-input")}
           />
         )}
         <ListItem
-          icon={<IconMic />}
-          label={t("module.speech-input")}
-          value={speechInputName}
-          onClick={() => props.onOpenModule("speech-input")}
+          icon={<IconMoon />}
+          label={t("module.appearance-reading")}
+          value={`${themeName} · ${t(`appearance.${appearance}`)}`}
+          onClick={() => props.onOpenModule("appearance-reading")}
         />
-      </SettingsGroup>
-
-      <SettingsGroup title={t("group.reminders")}>
         <ListItem
           icon={<IconBell />}
           label={t("module.notifications")}
@@ -199,35 +180,7 @@ export function OverviewSection(props: OverviewSectionProps) {
         />
       </SettingsGroup>
 
-      <SettingsGroup title={t("group.appearance")}>
-        <LanguageItem />
-        <ListItem
-          icon={<IconMoon />}
-          label={t("theme")}
-          value={`${themeName} · ${t(`appearance.${appearance}`)}`}
-          onClick={() => navigator.push("settings-theme")}
-        />
-        <ListItem
-          icon={<IconImage />}
-          label={t("imageAppearance")}
-          value={imageAppearanceValue}
-          onClick={() => navigator.push("settings-image-appearance")}
-        />
-        <ListItem
-          icon={<IconCode />}
-          label={t("codeBlockAppearance")}
-          value={codeBlockAppearanceValue}
-          onClick={() => navigator.push("settings-code-block-appearance")}
-        />
-        <HighlightStyleItem />
-        <ReadingFontItem />
-      </SettingsGroup>
-
-      <SettingsGroup title={t("group.editor")}>
-        <EditorOpenModeItem />
-      </SettingsGroup>
-
-      <SettingsGroup title={t("group.about")}>
+      <SettingsGroup title={t("group.support")}>
         <ListItem
           icon={<IconMessageSquare />}
           label={t("module.feedback")}
@@ -293,79 +246,6 @@ function PublicShareOverviewItem(props: { onOpen: () => void }) {
   );
 }
 
-/** 「背景高亮」：行尾显示当前笔触，未设置为平涂 */
-function HighlightStyleItem() {
-  const { t } = useSettingsShellI18n();
-  const app = useAppContext();
-  const navigator = useNavigator();
-  const style = normalizeHighlightStyle(app.syncSettings.safeSetting?.appearance?.highlight?.style);
-  return (
-    <ListItem
-      icon={<IconHighlighter />}
-      label={t("highlight")}
-      value={t(`highlight.${style}`)}
-      onClick={() => navigator.push("settings-highlight-style")}
-    />
-  );
-}
-
-/** 「正文字体」：行尾显示所选字体；所选字体未下载（被清理）时提示需重新下载 */
-export function ReadingFontItem() {
-  const { t } = useSettingsShellI18n();
-  const app = useAppContext();
-  const navigator = useNavigator();
-  const id = normalizeReadingFontId(app.syncSettings.safeSetting?.appearance?.readingFont);
-  const installed = useInstalledReadingFonts().data;
-  const missing =
-    id !== "system" && installed !== undefined && !installed.some(font => font.id === id);
-  return (
-    <ListItem
-      icon={<IconType />}
-      label={t("font")}
-      value={
-        missing
-          ? t("font.downloadAgain")
-          : id === "system"
-            ? t("font.system")
-            : readingFontDisplayName(id)
-      }
-      onClick={() => navigator.push("settings-reading-font")}
-    />
-  );
-}
-
-/** 「打开文档时」：已有文档默认阅读态或直接编辑，点选即时写入 editor.openMode 并落盘 */
-export function EditorOpenModeItem() {
-  const { t } = useSettingsShellI18n();
-  const app = useAppContext();
-  const [open, setOpen] = useState(false);
-  const value = normalizeEditorOpenMode(app.syncSettings.safeSetting?.editor?.openMode);
-  return (
-    <>
-      <ListItem
-        icon={<IconBookOpen />}
-        label={t("openMode")}
-        value={t(`openMode.${value}`)}
-        onClick={() => setOpen(true)}
-      />
-      <ActionSheet
-        open={open}
-        title={t("openMode")}
-        items={EDITOR_OPEN_MODES.map(mode => ({
-          key: mode,
-          label: t(`openMode.option.${mode}`),
-          selected: mode === value,
-          onClick: () =>
-            app.syncSettings.updateSetting(prev => withEditorOpenMode(prev, mode), {
-              persist: true,
-            }),
-        }))}
-        onClose={() => setOpen(false)}
-      />
-    </>
-  );
-}
-
 /** 「关于与更新」：进入「我的」即按需检查更新（仅 Android），有新版本时行尾换成提示 */
 export function AboutUpdateItem(props: { onOpen: () => void }) {
   const { t } = useSettingsShellI18n();
@@ -396,56 +276,5 @@ function UpdateBadge({ version }: { version: string }) {
       <span className="bg-danger h-1.5 w-1.5 rounded-full" aria-hidden="true" />
       {t("update.badge", { version })}
     </span>
-  );
-}
-
-function LanguageItem() {
-  const { syncSettings } = useAppContext();
-  const { t, locale } = useMobileI18n();
-  const [open, setOpen] = useState(false);
-  const value = normalizeLanguagePreference(syncSettings.safeSetting?.language);
-  const resolvedLabel = APP_LANGUAGES.find(item => item.locale === locale)?.label ?? locale;
-  const displayValue =
-    value === "system"
-      ? t("language.systemValue", { language: resolvedLabel })
-      : (APP_LANGUAGES.find(item => item.locale === value)?.label ?? resolvedLabel);
-  const options = [
-    {
-      value: "system",
-      label: t("system"),
-      desc: t("language.systemDesc", { language: resolvedLabel }),
-    },
-    ...APP_LANGUAGES.map(item => ({
-      value: item.locale,
-      label: item.label,
-      desc: item.locale === locale ? undefined : t(`language.name.${item.locale}`),
-    })),
-  ];
-  return (
-    <>
-      <ListItem
-        icon={<IconLanguages />}
-        label={t("language")}
-        value={displayValue}
-        onClick={() => setOpen(true)}
-      />
-      <ActionSheet
-        open={open}
-        title={t("language")}
-        subtitle={t("language.subtitle")}
-        items={options.map(option => ({
-          key: option.value,
-          label: option.label,
-          desc: option.desc,
-          selected: option.value === value,
-          onClick: () =>
-            syncSettings.updateSetting(
-              previous => ({ ...previous, language: normalizeLanguagePreference(option.value) }),
-              { persist: true }
-            ),
-        }))}
-        onClose={() => setOpen(false)}
-      />
-    </>
   );
 }

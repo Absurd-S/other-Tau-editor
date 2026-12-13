@@ -7,7 +7,7 @@ import { useRef } from "react";
 import { Search } from "lucide-react";
 import { HeaderQuickCreateButton } from "../../components/HeaderQuickCreateButton";
 import { useEdgeFade } from "../../hooks/useScrollState";
-import { OverviewSection } from "./components/OverviewSection";
+import { OverviewSection, UpdateBanner } from "./components/OverviewSection";
 import type { SettingModuleKey, SettingsPageProps } from "./components/types";
 import { FeatureGrid } from "./components/FeatureGrid";
 import type { FeatureEntry } from "../featureEntries/useFeatureEntries";
@@ -46,15 +46,15 @@ export function SettingsPage(props: SettingsScreenProps) {
 
       <div ref={scrollRef} className="edge-fade-scroll dock-pad flex-1 overflow-y-auto px-4">
         <div className="mx-auto w-full max-w-[1088px]">
-          <div className="mt-4">
+          <UpdateBanner onOpen={() => props.onOpenModule("about")} />
+          <div className="mt-3">
             <FeatureGrid items={props.features} />
           </div>
           {props.pluginEntries}
-          <div className="mt-4">
+          <div className="mt-[18px]">
             <OverviewSection
               activeResource={props.safeSetting?.imageBed.active ?? "local"}
               activeDatabase={props.databases?.activeDatabase}
-              imageAppearance={props.safeSetting?.appearance?.image}
               onOpenModule={props.onOpenModule}
             />
           </div>

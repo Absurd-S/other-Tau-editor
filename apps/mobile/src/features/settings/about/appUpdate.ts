@@ -153,3 +153,21 @@ export function useAutoUpdateCheck() {
     if (shouldAutoCheck(state, Date.now())) void state.checkForUpdate();
   }, []);
 }
+
+/** 壳层挂载的后台更新检查：启动与回到前台时按 6 小时节流静默检查，驱动底栏「我的」红点 */
+export function AppUpdateCheckHost() {
+  useEffect(() => {
+    if (!supportsInAppUpdate()) return;
+    const check = () => {
+      const state = useAppUpdate.getState();
+      if (shouldAutoCheck(state, Date.now())) void state.checkForUpdate();
+    };
+    check();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
+  return null;
+}

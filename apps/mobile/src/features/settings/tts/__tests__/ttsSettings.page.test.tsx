@@ -1,6 +1,7 @@
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OverviewSection } from "../../components/OverviewSection";
+import { AiVoiceSection } from "../../components/AiOverviewGroup";
 import type { MobilePluginRuntime } from "../../../../app/plugins/runtime";
 import { getNavigator } from "../../../../router";
 import type { SettingCompat } from "../../../../types";
@@ -91,7 +92,7 @@ function installNative(state: SettingState) {
 }
 
 describe("语音设置入口与账号添加", () => {
-  it("我的页显示当前账号并进入 voice 模块", async () => {
+  it("我的页进入 AI 与语音后显示当前账号并进入 voice 模块", async () => {
     const state: SettingState = {
       current: makeSetting([makeAccount({ name: "工作账号" })], {
         providerId: "account-a",
@@ -104,8 +105,13 @@ describe("语音设置入口与账号添加", () => {
     mounted = mountTtsHarness(
       state,
       runtime,
-      <OverviewSection activeResource="local" onOpenModule={onOpenModule} />
+      <>
+        <OverviewSection activeResource="local" onOpenModule={onOpenModule} />
+        <AiVoiceSection onOpenModule={onOpenModule} />
+      </>
     );
+    await click(findButton("AI 与语音"));
+    expect(onOpenModule).toHaveBeenCalledWith("ai-voice");
     const row = findButton("语音合成");
     expect(row?.textContent).toContain("工作账号");
     await click(row);

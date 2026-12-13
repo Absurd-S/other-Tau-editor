@@ -12,6 +12,7 @@ import { useRouterContext, switchTabScreen, isTabRoot, type Navigator } from "..
 import { QuickCreateMenu } from "./QuickCreateMenu";
 import { useQuickCreate, type QuickCreateKey } from "./useQuickCreate";
 import { NAV_TABS, useActiveTab } from "./navTabs";
+import { useAppUpdate } from "../features/settings/about/appUpdate";
 import { useFeedbackUnread } from "../features/settings/feedback/inboxStore";
 import { setScreenInsetLeft } from "../router/screenInset";
 import { useFeatureEntries, type FeatureEntry } from "../features/featureEntries/useFeatureEntries";
@@ -64,6 +65,9 @@ export function AppRail() {
   const tabActive = useActiveTab();
   const activeTab = inAiScreen || activePin ? null : tabActive;
   const feedbackUnread = useFeedbackUnread();
+  const hasAppUpdate = useAppUpdate(state => Boolean(state.check?.available));
+  const settingsHasDot = hasAppUpdate || feedbackUnread > 0;
+  const settingsDotTone = hasAppUpdate ? "danger" : "accent";
   const topEntryId = entries[entries.length - 1]?.id;
   const navRef = useRef<HTMLElement | null>(null);
 
@@ -211,7 +215,8 @@ export function AppRail() {
               key={tab.key}
               label={tab.label}
               active={activeTab === tab.key}
-              dot={tab.key === "settings" && feedbackUnread > 0}
+              dot={tab.key === "settings" && settingsHasDot}
+              dotTone={tab.key === "settings" ? settingsDotTone : undefined}
               icon={active => (
                 <Icon size={21} strokeWidth={active ? 2.3 : 1.9} aria-hidden="true" />
               )}
@@ -237,7 +242,8 @@ export function AppRail() {
               key={tab.key}
               label={tab.label}
               active={activeTab === tab.key}
-              dot={tab.key === "settings" && feedbackUnread > 0}
+              dot={tab.key === "settings" && settingsHasDot}
+              dotTone={tab.key === "settings" ? settingsDotTone : undefined}
               icon={active => (
                 <Icon size={21} strokeWidth={active ? 2.3 : 1.9} aria-hidden="true" />
               )}

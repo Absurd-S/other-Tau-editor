@@ -26,10 +26,10 @@ import {
 } from "lucide-react";
 import { CheckBubble } from "../../../components/CheckBubble";
 
-// 图标统一为「彩色圆角块」形态（34px 方块 + soft 底色）
+// 图标统一为「彩色圆角块」形态（32px 方块 + soft 底色）
 function IconTile({ className, children }: { className: string; children: ReactNode }) {
   return (
-    <span className={`grid h-[34px] w-[34px] shrink-0 place-items-center rounded-xl ${className}`}>
+    <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-[10px] ${className}`}>
       {children}
     </span>
   );

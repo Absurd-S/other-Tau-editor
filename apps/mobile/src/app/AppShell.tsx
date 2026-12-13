@@ -67,6 +67,7 @@ import { QuickActionHost } from "../features/quickActions/QuickActionHost";
 import { WidgetSnapshotSyncHost } from "../features/quickActions/WidgetSnapshotSyncHost";
 import { setActiveDatabase } from "../services/database-runtime";
 import { ReminderHost } from "../features/reminders/ReminderHost";
+import { AppUpdateCheckHost } from "../features/settings/about/appUpdate";
 import { FeedbackInboxHost } from "../features/settings/feedback/FeedbackInboxHost";
 import { SyncLaunchProbeHost } from "../features/settings/sync/SyncLaunchProbeHost";
 import { UpgradePromptSheet } from "../features/upgradePrompt/UpgradePromptSheet";
@@ -611,6 +612,7 @@ function AppShellInner() {
                       <WidgetSnapshotSyncHost />
                       <ReminderHost />
                       <FeedbackInboxHost />
+                      <AppUpdateCheckHost />
                       <SyncLaunchProbeHost />
                       {import.meta.env.DEV && <RouterDevTools />}
                     </main>

@@ -11,7 +11,9 @@ import { AboutSection } from "./about/AboutSection";
 import { FeedbackSection } from "./feedback/FeedbackSection";
 import { PublicShareManagePage } from "../publicShareManage/PublicShareManagePage";
 import { NotificationsSection } from "../reminders/NotificationsSection";
+import { AppearanceReadingSection } from "./components/AppearanceReadingSection";
 import { CollaborationSection } from "./components/CollaborationSection";
+import { AiVoiceSection } from "@/features/settings/components/overview.ai";
 import { CreateDatabaseSheet } from "./components/CreateDatabaseSheet";
 import { OverwriteSection } from "./sync/OverwriteSection";
 import { ResourceFilesSection } from "./sync/ResourceFilesSection";
@@ -55,6 +57,10 @@ function getTitle(module: SettingModuleKey): string {
       return settingsShellTranslator.t("module.voice");
     case "speech-input":
       return settingsShellTranslator.t("module.speech-input");
+    case "ai-voice":
+      return settingsShellTranslator.t("module.ai-voice");
+    case "appearance-reading":
+      return settingsShellTranslator.t("module.appearance-reading");
     case "ai-models":
       return settingsShellTranslator.t("module.ai-models");
     case "image-generation":
@@ -162,6 +168,10 @@ function ModuleSection(props: ModuleSectionProps) {
       return MOBILE_AI_ENABLED ? <TtsSettingsSection /> : null;
     case "speech-input":
       return <SpeechInputSection />;
+    case "ai-voice":
+      return MOBILE_AI_ENABLED ? <AiVoiceSection onOpenModule={props.onOpenModule} /> : null;
+    case "appearance-reading":
+      return <AppearanceReadingSection imageAppearance={props.safeSetting?.appearance?.image} />;
     case "ai-models":
       return MOBILE_AI_ENABLED ? <AiModelsSection /> : null;
     case "image-generation":

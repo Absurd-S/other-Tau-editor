@@ -14,6 +14,7 @@ import { warmupDiaryTabCache } from "../features/diary/store/useDiaryStore";
 import { QuickCreateMenu } from "./QuickCreateMenu";
 import { useQuickCreate, type QuickCreateKey } from "./useQuickCreate";
 import { NAV_TABS, useActiveTab, type NavTab } from "./navTabs";
+import { useAppUpdate } from "../features/settings/about/appUpdate";
 import { useFeedbackUnread } from "../features/settings/feedback/inboxStore";
 import { useActiveChatActivity } from "./useActiveChatActivity";
 
@@ -31,6 +32,12 @@ function AppDock() {
   const visible = isTabRoot(topKey) && !isKeyboardVisible;
   const activeTab = useActiveTab();
   const feedbackUnread = useFeedbackUnread();
+  const hasAppUpdate = useAppUpdate(state => Boolean(state.check?.available));
+  const settingsDotTone: "danger" | "accent" | null = hasAppUpdate
+    ? "danger"
+    : feedbackUnread > 0
+      ? "accent"
+      : null;
 
   // 邻居 tab 数据预热：延迟一拍避开当前 tab 首屏渲染，滑切拖出预览层时数据已在缓存。
   // 预热什么由各域自查（日记域外：卡片 tab 与首页共享全局查询、我的 tab 无首屏请求）
@@ -45,22 +52,27 @@ function AppDock() {
   if (!visible) return null;
 
   return MOBILE_AI_ENABLED ? (
-    <DockNavigation activeTab={activeTab} feedbackUnread={feedbackUnread}>
+    <DockNavigation activeTab={activeTab} settingsDotTone={settingsDotTone}>
       <DockAiButton />
     </DockNavigation>
   ) : (
-    <DockCreateNavigation activeTab={activeTab} feedbackUnread={feedbackUnread} />
+    <DockCreateNavigation activeTab={activeTab} settingsDotTone={settingsDotTone} />
   );
 }
 
 type DockNavigationProps = {
   activeTab: string;
-  feedbackUnread: number;
+  settingsDotTone: "danger" | "accent" | null;
   children: ReactNode;
   onSwitchTab?(): void;
 };
 
-function DockNavigation({ activeTab, feedbackUnread, children, onSwitchTab }: DockNavigationProps) {
+function DockNavigation({
+  activeTab,
+  settingsDotTone,
+  children,
+  onSwitchTab,
+}: DockNavigationProps) {
   const { t } = useMobileI18n();
   const { navigator } = useRouterContext();
   const switchTab = (key: string) => {
@@ -88,7 +100,7 @@ function DockNavigation({ activeTab, feedbackUnread, children, onSwitchTab }: Do
             key={tab.key}
             tab={tab}
             active={activeTab === tab.key}
-            dot={tab.key === "settings" && feedbackUnread > 0}
+            dotTone={tab.key === "settings" ? settingsDotTone : null}
             onClick={() => switchTab(tab.key)}
           />
         ))}
@@ -100,7 +112,7 @@ function DockNavigation({ activeTab, feedbackUnread, children, onSwitchTab }: Do
             key={tab.key}
             tab={tab}
             active={activeTab === tab.key}
-            dot={tab.key === "settings" && feedbackUnread > 0}
+            dotTone={tab.key === "settings" ? settingsDotTone : null}
             onClick={() => switchTab(tab.key)}
           />
         ))}
@@ -151,7 +163,7 @@ function DockAiButton() {
 }
 
 /** iOS 非满血版底栏中央 ＋：保持原轻点新建菜单与长按语音速记 */
-function DockCreateNavigation(props: Pick<DockNavigationProps, "activeTab" | "feedbackUnread">) {
+function DockCreateNavigation(props: Pick<DockNavigationProps, "activeTab" | "settingsDotTone">) {
   const { t } = useMobileI18n();
   const { state, navigator } = useRouterContext();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -246,13 +258,13 @@ function DockCreateNavigation(props: Pick<DockNavigationProps, "activeTab" | "fe
 function DockTab({
   tab,
   active,
-  dot,
+  dotTone,
   onClick,
 }: {
   tab: NavTab;
   active: boolean;
-  /** 右上角红点（「我的」有未读的反馈回复时） */
-  dot: boolean;
+  /** 右上角提示点（「我的」有新版本或未读反馈回复时） */
+  dotTone: "danger" | "accent" | null;
   onClick: () => void;
 }) {
   const Icon = tab.icon;
@@ -273,10 +285,12 @@ function DockTab({
           aria-hidden="true"
           style={{ strokeWidth: active ? 2.3 : 1.9, transition: "stroke-width 0.2s ease" }}
         />
-        {dot && (
+        {dotTone && (
           <span
             aria-hidden="true"
-            className="bg-accent absolute top-[-1px] right-[-5px] size-[7px] rounded-full"
+            className={`absolute top-[-1px] right-[-5px] size-[7px] rounded-full ${
+              dotTone === "danger" ? "bg-danger" : "bg-accent"
+            }`}
           />
         )}
       </span>
