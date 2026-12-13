@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static RECENT: OnceLock<Mutex<VecDeque<Value>>> = OnceLock::new();
 fn hash(value: &[u8]) -> String {
@@ -23,6 +23,20 @@ pub(super) fn record(
     error: Option<&'static str>,
     tables: &[String],
 ) {
+    emit(
+        phase,
+        event_detail(configuration, phase, action, bytes, event, error, tables),
+    );
+}
+fn event_detail(
+    configuration: &CaptureConfiguration,
+    phase: &'static str,
+    action: &'static str,
+    bytes: usize,
+    event: Option<&str>,
+    error: Option<&'static str>,
+    tables: &[String],
+) -> Value {
     let mut value = context(configuration, if phase == "commit" { event } else { None });
     value["version"] = json!(1);
     value["phase"] = json!(phase);
@@ -48,7 +62,7 @@ pub(super) fn record(
     if let Some(error) = error {
         value["errorCode"] = json!(error);
     }
-    emit(phase, value);
+    value
 }
 
 pub(super) fn upgrade_phase(
@@ -203,6 +217,10 @@ pub(super) fn recent(db: &Connection) -> Vec<Value> {
 }
 
 pub(super) struct CaptureDiagnostic {
+    started: Instant,
+    capture: Option<Instant>,
+    commit: Option<Instant>,
+    finished: Option<Instant>,
     configuration: CaptureConfiguration,
     bytes: usize,
     hash: Option<String>,
@@ -213,17 +231,28 @@ impl CaptureDiagnostic {
     pub(super) fn new(configuration: CaptureConfiguration) -> Self {
         Self {
             configuration,
+            started: Instant::now(),
+            capture: None,
+            commit: None,
+            finished: None,
             bytes: 0,
             hash: None,
             complete: false,
             error: "REPLICA_TRANSACTION_ABORTED",
         }
     }
+    pub(super) fn start_capture(&mut self) {
+        self.capture = Some(Instant::now());
+    }
+    pub(super) fn start_commit(&mut self) {
+        self.commit = Some(Instant::now());
+    }
     pub(super) fn captured(&mut self, bytes: usize, hash: String) {
         self.bytes = bytes;
         self.hash = Some(hash);
     }
     pub(super) fn finish(&mut self, result: &rusqlite::Result<()>) {
+        self.finished = Some(Instant::now());
         self.complete = result.is_ok();
         if let Err(rusqlite::Error::SqliteFailure(code, _)) = result {
             self.error = match code.extended_code & 255 {
@@ -241,7 +270,7 @@ impl CaptureDiagnostic {
 impl Drop for CaptureDiagnostic {
     fn drop(&mut self) {
         if !self.complete || self.bytes > 0 {
-            record(
+            let mut value = event_detail(
                 &self.configuration,
                 "capture",
                 if self.complete {
@@ -258,6 +287,18 @@ impl Drop for CaptureDiagnostic {
                 },
                 &[],
             );
+            let end = self.finished.unwrap_or_else(Instant::now);
+            let ms = |start: Instant, stop: Instant| {
+                json!(stop.duration_since(start).as_secs_f64() * 1000.0)
+            };
+            value["durationMs"] = ms(self.started, end);
+            if let Some(start) = self.capture {
+                value["captureMs"] = ms(start, self.commit.unwrap_or(end));
+            }
+            if let Some(start) = self.commit {
+                value["commitMs"] = ms(start, end);
+            }
+            emit("capture", value);
         }
     }
 }

@@ -432,13 +432,20 @@ impl Parts<'_> {
         if self.buffer.is_empty() {
             return Ok(());
         }
+        self.digest.update(&self.buffer);
+        // 第一片也是整批的前缀，单片事务无需重复扫描载荷。
+        let part_hash = if self.count == 0 {
+            self.digest.clone().finalize()
+        } else {
+            Sha256::digest(&self.buffer)
+        };
         self.db.execute(
             "INSERT INTO replica_capture_parts(batch_id,part,bytes,sha256)VALUES(?1,?2,?3,?4)",
             params![
                 self.batch,
                 self.count as i64,
                 self.buffer,
-                format!("{:x}", Sha256::digest(&self.buffer))
+                format!("{part_hash:x}")
             ],
         )?;
         self.count += 1;
@@ -454,7 +461,6 @@ impl Write for Parts<'_> {
                 "REPLICA_CAPTURE_CAPACITY: 单事务增量超过64MiB，原事务回滚",
             ));
         }
-        self.digest.update(bytes);
         self.total += length;
         while !bytes.is_empty() {
             let take = (PART_BYTES - self.buffer.len()).min(bytes.len());
@@ -482,6 +488,9 @@ impl CapturedTransaction<'_> {
             capture,
             mut diagnostic,
         } = self;
+        if let Some(diagnostic) = diagnostic.as_mut() {
+            diagnostic.start_capture();
+        }
         let last_insert = transaction.last_insert_rowid();
         let rollback = capture.as_ref().map(|capture| capture.observation.clone());
         let mut wake_generation = None;
@@ -513,7 +522,7 @@ impl CapturedTransaction<'_> {
                     let mut sink = Parts {
                         db: &transaction,
                         batch,
-                        buffer: Vec::with_capacity(PART_BYTES),
+                        buffer: Vec::new(),
                         count: 0,
                         total: 0,
                         digest: Sha256::new(),
@@ -565,6 +574,9 @@ impl CapturedTransaction<'_> {
         };
         // 捕获元数据插入不能改变原业务在提交后读取的实体编号回执。
         unsafe { rusqlite::ffi::sqlite3_set_last_insert_rowid(transaction.handle(), last_insert) };
+        if let Some(diagnostic) = diagnostic.as_mut() {
+            diagnostic.start_commit();
+        }
         let committed = transaction.commit();
         if let Some(diagnostic) = diagnostic.as_mut() {
             diagnostic.finish(&committed);
