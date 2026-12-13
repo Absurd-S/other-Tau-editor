@@ -6,18 +6,20 @@ import {
   Activity,
   ArrowUp,
   Check,
+  ChevronDown,
+  ChevronUp,
   Image as ImageIcon,
+  ImagePlus,
   LoaderCircle,
-  MessageCircleQuestion,
   Paperclip,
-  Plus,
   ScrollText,
   type LucideIcon,
 } from "lucide-react";
 import { cn } from "@tau/ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MobileConfirmDialog } from "../../../components/MobileConfirmDialog";
 import { PageHeader } from "../../../components/PageHeader";
+import { useEdgeFade } from "../../../hooks/useScrollState";
 import { useNavigator } from "../../../router";
 import { usePageGuard } from "../../../router/pageLifecycle";
 import { formatDateTimeCompact } from "../../../utils/formatTime";
@@ -42,11 +44,14 @@ import {
   isNativeRuntime,
   loadFeedbackInbox,
   useFeedbackInboxStore,
+  type InboxItem,
 } from "./inboxStore";
 import { KindLabel, StatusTag } from "./InboxParts";
 import { eventsAfter, openRequests } from "./inboxLogic";
 import { ScreenshotTile } from "./ScreenshotTile";
 import { useReplyDraft } from "./useReplyDraft";
+
+const ORIGIN_COLLAPSE_PX = 210;
 
 const ATTACHMENT: Record<AppFeedbackAttachmentKind, [LucideIcon, FeedbackMessageKey]> = {
   image: [ImageIcon, "attachment.image"],
@@ -70,18 +75,94 @@ function AttachmentChip({
   return (
     <span
       className={cn(
-        "bg-surface text-ink-1 inline-flex h-[22px] items-center gap-1 rounded-full px-2 text-[11.5px]",
+        "bg-surface text-ink-1 inline-flex h-[24px] items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium",
         className
       )}
     >
       <Icon size={12} strokeWidth={1.9} aria-hidden="true" />
       {label ?? feedbackTranslator.t(messageKey)}
       {size !== undefined && (
-        <span className="font-tau-mono text-tau-micro text-ink-3">
+        <span className="font-tau-mono text-tau-tiny text-ink-3">
           {formatFeedbackSize(size, locale)}
         </span>
       )}
     </span>
+  );
+}
+
+function OriginMessageCard({ item }: { item: InboxItem }) {
+  const bodyRef = useRef<HTMLParagraphElement>(null);
+  const [overflowing, setOverflowing] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    setExpanded(false);
+  }, [item.id]);
+
+  // 超过约八行时默认柔化折叠，避免粘贴大片日志把后续回复顶出首屏
+  useLayoutEffect(() => {
+    const node = bodyRef.current;
+    if (!node) return;
+    const measure = () => setOverflowing(node.scrollHeight > ORIGIN_COLLAPSE_PX + 12);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [item.message]);
+
+  const collapsed = overflowing && !expanded;
+
+  return (
+    <article className="bg-surface shadow-card shrink-0 rounded-[20px] px-4 py-3.5">
+      <div className="text-ink-3 mb-2 flex items-center gap-2 text-[12px]">
+        <span className="text-ink-2 font-medium">
+          <KindLabel kind={item.kind} />
+        </span>
+        <span aria-hidden="true">·</span>
+        <span>{formatDateTimeCompact(Date.parse(item.createdAt))}</span>
+        {item.imageCount > 0 && (
+          <span className="ml-auto flex items-center gap-1">
+            <ImageIcon size={12} strokeWidth={1.9} aria-hidden="true" />
+            {feedbackText("thread.images", { count: item.imageCount })}
+          </span>
+        )}
+      </div>
+      <div className="relative">
+        <p
+          ref={bodyRef}
+          className={cn(
+            "text-ink-1 text-[15px] leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere]",
+            collapsed && "max-h-[210px] overflow-hidden"
+          )}
+        >
+          {item.message}
+        </p>
+        {collapsed && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-14"
+            style={{
+              background: "linear-gradient(to bottom, transparent 0%, var(--tau-bg-surface) 78%)",
+            }}
+          />
+        )}
+      </div>
+      {overflowing && (
+        <button
+          type="button"
+          onClick={() => setExpanded(prev => !prev)}
+          className="text-accent-text mt-2 inline-flex items-center gap-1 text-[13px] font-semibold transition-opacity active:opacity-70"
+        >
+          {feedbackTranslator.t(collapsed ? "thread.expand" : "thread.collapse")}
+          {collapsed ? (
+            <ChevronDown size={14} strokeWidth={2.2} aria-hidden="true" />
+          ) : (
+            <ChevronUp size={14} strokeWidth={2.2} aria-hidden="true" />
+          )}
+        </button>
+      )}
+    </article>
   );
 }
 
@@ -90,38 +171,61 @@ function ReplyBubble({ reply, time }: { reply: AppFeedbackReply; time: string })
   return (
     <div
       className={cn(
-        "flex max-w-[86%] flex-col gap-0.5",
+        "flex max-w-[86%] flex-col gap-1",
         !staff ? "items-end self-end" : "items-start"
       )}
     >
-      <div className="text-ink-3 flex gap-2 text-[11.5px]">
-        <span>{feedbackTranslator.t(staff ? "thread.staff" : "thread.you")}</span>
+      <div
+        className={cn(
+          "text-ink-3 flex items-center gap-1.5 text-[11.5px]",
+          staff ? "pl-1" : "pr-1"
+        )}
+      >
+        {staff ? (
+          <>
+            <span className="text-accent-text inline-flex items-center gap-1 font-medium">
+              <span className="bg-accent size-1.5 rounded-full" aria-hidden="true" />
+              {feedbackTranslator.t("thread.staff")}
+            </span>
+            <span aria-hidden="true">·</span>
+          </>
+        ) : (
+          <span className="sr-only">{feedbackTranslator.t("thread.you")}</span>
+        )}
         <span>{time}</span>
       </div>
       <div
         className={cn(
-          "text-ink-1 rounded-[12px] px-3 py-2 text-[13.5px] whitespace-pre-wrap break-words",
-          staff ? "bg-accent-soft rounded-tl-[4px]" : "bg-surface shadow-card rounded-tr-[4px]"
+          "text-ink-1 shadow-card rounded-[18px] px-3.5 py-2.5 text-[15px] leading-[1.58]",
+          staff
+            ? "rounded-tl-[6px] bg-[color-mix(in_srgb,var(--tau-accent)_4.5%,var(--tau-bg-surface))] ring-1 ring-inset ring-[color-mix(in_srgb,var(--tau-accent)_14%,transparent)] dark:bg-[color-mix(in_srgb,var(--tau-accent)_9%,var(--tau-bg-surface))] dark:ring-[color-mix(in_srgb,var(--tau-accent)_20%,transparent)]"
+            : "bg-surface rounded-tr-[6px]"
         )}
       >
-        {reply.body}
+        {reply.body && <p className="[overflow-wrap:anywhere] whitespace-pre-wrap">{reply.body}</p>}
         {reply.requests.length > 0 && (
-          <p className="border-line-1 text-ink-2 mt-2 flex flex-wrap items-center gap-1.5 border-t border-dashed pt-1.5 text-[12px]">
-            <Paperclip size={12} strokeWidth={1.9} aria-hidden="true" />
-            {feedbackTranslator.t("thread.requested")}
+          <div className="text-ink-3 mt-2.5 flex flex-wrap items-center gap-1.5 text-[12px]">
+            <span className="inline-flex items-center gap-1">
+              <Paperclip size={12} strokeWidth={1.9} aria-hidden="true" />
+              {feedbackTranslator.t("thread.requested")}
+            </span>
             {reply.requests.map(kind => (
-              <AttachmentChip key={kind} kind={kind} />
+              <AttachmentChip
+                key={kind}
+                kind={kind}
+                className="shadow-[0_0_0_1px_var(--tau-line-2)]"
+              />
             ))}
-          </p>
+          </div>
         )}
         {reply.attachments.length > 0 && (
-          <div className="mt-1.5 flex flex-wrap gap-1.5">
+          <div className={cn("flex flex-wrap gap-1.5", reply.body && "mt-2")}>
             {reply.attachments.map(attachment => (
               <AttachmentChip
                 key={attachment.id}
                 kind={attachment.kind}
                 size={attachment.size}
-                className="border-line-1 bg-page h-[26px] border"
+                className="bg-hover text-ink-2 h-[26px] font-normal"
               />
             ))}
           </div>
@@ -133,11 +237,7 @@ function ReplyBubble({ reply, time }: { reply: AppFeedbackReply; time: string })
 
 function EventLine({ messageKey }: { messageKey: FeedbackMessageKey }) {
   return (
-    <div className="text-ink-3 flex items-center gap-2 text-[11.5px]">
-      <span className="bg-line-1 h-px flex-1" />
-      {feedbackTranslator.t(messageKey)}
-      <span className="bg-line-1 h-px flex-1" />
-    </div>
+    <p className="text-ink-3 py-1.5 text-center text-[12px]">{feedbackTranslator.t(messageKey)}</p>
   );
 }
 
@@ -155,6 +255,7 @@ export function FeedbackThreadPage({ feedbackId }: { feedbackId: string }) {
   const [leave, setLeave] = useState<{ resolve(value: boolean): void }>();
   const fileInput = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  useEdgeFade(scrollRef);
   const composeRef = useRef<HTMLTextAreaElement>(null);
   // 守卫与异步回调读取最新状态，不重建注册
   const state = useRef({ sending, dirty: draft.dirty });
@@ -191,7 +292,7 @@ export function FeedbackThreadPage({ feedbackId }: { feedbackId: string }) {
     const node = composeRef.current;
     if (!node) return;
     node.style.height = "auto";
-    node.style.height = `${Math.min(node.scrollHeight, 90)}px`;
+    node.style.height = `${Math.min(node.scrollHeight, 92)}px`;
   }, [draft.body]);
 
   const send = async () => {
@@ -216,6 +317,10 @@ export function FeedbackThreadPage({ feedbackId }: { feedbackId: string }) {
   };
 
   const full = draft.images.length >= APP_FEEDBACK_LIMITS.images;
+  const imageChipLabel =
+    draft.images.length > 0
+      ? `${feedbackTranslator.t("attachment.image")} ${draft.images.length}/${APP_FEEDBACK_LIMITS.images}`
+      : feedbackTranslator.t("attachment.image");
   return (
     <div className="mobile-kb-screen bg-page fixed inset-0 z-50 flex flex-col">
       <PageHeader
@@ -223,29 +328,15 @@ export function FeedbackThreadPage({ feedbackId }: { feedbackId: string }) {
         onBack={() => void navigator.goBack("ui")}
         actions={item ? <StatusTag status={item.status} /> : undefined}
       />
-      {/* 底部安全区由常显的回复框承载，滚动区末尾只留呼吸 */}
+      {/* 底部安全区由常显的回复卡承载，滚动区末尾只留呼吸 */}
       <div
         ref={scrollRef}
         data-page-footer
-        className="mobile-page-scroll flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3.5 py-3"
+        className="edge-fade-scroll mobile-page-scroll flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-3.5 pt-2.5"
       >
         {item ? (
           <>
-            <article className="bg-surface shadow-card rounded-[14px] px-3.5 py-3">
-              <p className="text-ink-1 text-[14px] break-words whitespace-pre-wrap">
-                {item.message}
-              </p>
-              <div className="text-ink-3 mt-2 flex items-center gap-2.5 text-[11.5px]">
-                <KindLabel kind={item.kind} />
-                <span>{formatDateTimeCompact(Date.parse(item.createdAt))}</span>
-                {item.imageCount > 0 && (
-                  <span className="flex items-center gap-1">
-                    <ImageIcon size={12} strokeWidth={1.9} aria-hidden="true" />
-                    {feedbackText("thread.images", { count: item.imageCount })}
-                  </span>
-                )}
-              </div>
-            </article>
+            <OriginMessageCard item={item} />
             {item.replies.map((reply, index) => (
               <div key={reply.id} className="contents">
                 <ReplyBubble
@@ -266,91 +357,100 @@ export function FeedbackThreadPage({ feedbackId }: { feedbackId: string }) {
           </p>
         ) : null}
       </div>
-      {item?.status === "waiting_user" && (
-        <div className="border-warn bg-warn-soft mx-3.5 mb-2 flex items-start gap-2 rounded-[12px] border px-3 py-2">
-          <MessageCircleQuestion
-            size={15}
-            strokeWidth={1.9}
-            className="text-warn mt-0.5 shrink-0"
-          />
-          <span className="text-ink-1 text-[12.5px]">{feedbackTranslator.t("thread.ask")}</span>
-        </div>
-      )}
-      {issue && (
-        <p role="alert" className="text-danger px-4 pb-1 text-[12.5px]">
-          {feedbackIssueText(issue)}
-        </p>
-      )}
-      <div className="border-line-1 flex flex-wrap items-center gap-2 border-t px-3.5 pt-2.5">
-        {draft.images.map(image => (
-          <ScreenshotTile key={image.id} image={image} onRemove={draft.removeImage} compact />
-        ))}
-        <button
-          type="button"
-          aria-pressed={draft.includeLogs}
-          onClick={() => draft.setIncludeLogs(!draft.includeLogs)}
-          className={cn(
-            "flex h-[30px] items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors",
-            draft.includeLogs
-              ? "bg-accent-soft text-accent-text"
-              : "bg-surface shadow-card text-ink-1"
-          )}
-        >
-          <ScrollText size={13} strokeWidth={1.9} aria-hidden="true" />
-          {feedbackTranslator.t("reply.includeLogs")}
-          {draft.includeLogs && <Check size={13} strokeWidth={2.2} aria-hidden="true" />}
-        </button>
-        {draft.imageError && (
-          <p className="text-warn basis-full text-[12px]">{feedbackIssueText(draft.imageError)}</p>
-        )}
-      </div>
       <div
-        className="bg-surface flex items-end gap-2 px-2.5 pt-1.5"
-        style={{
-          paddingBottom: "calc(var(--mobile-screen-safe-bottom) + 10px)",
-        }}
+        data-kb-optout="true"
+        className="bg-page shrink-0 px-3 pt-1"
+        style={{ paddingBottom: "calc(var(--mobile-screen-safe-bottom) + 10px)" }}
       >
-        <button
-          type="button"
-          aria-label={feedbackTranslator.t("reply.addImage")}
-          disabled={full || draft.processing > 0}
-          onClick={() => fileInput.current?.click()}
-          className="bg-hover text-ink-2 grid size-[38px] shrink-0 place-items-center rounded-full disabled:opacity-40"
-        >
-          <Plus size={18} strokeWidth={2.2} aria-hidden="true" />
-        </button>
-        <textarea
-          ref={composeRef}
-          aria-label={feedbackTranslator.t("reply.label")}
-          rows={1}
-          maxLength={APP_FEEDBACK_LIMITS.reply}
-          placeholder={feedbackTranslator.t(
-            item?.status === "done" ? "reply.placeholderDone" : "reply.placeholder"
+        {item?.status === "waiting_user" && (
+          <div className="bg-warn-soft mb-2 flex items-center gap-2 rounded-[14px] px-3 py-2 text-[12.5px]">
+            <span className="bg-warn size-1.5 shrink-0 rounded-full" aria-hidden="true" />
+            <span className="text-ink-1">{feedbackTranslator.t("thread.ask")}</span>
+          </div>
+        )}
+        {issue && (
+          <p role="alert" className="text-danger mb-2 px-1 text-[12.5px]">
+            {feedbackIssueText(issue)}
+          </p>
+        )}
+        <div className="bg-surface shadow-card rounded-[24px] px-3.5 pt-3 pb-2.5">
+          {draft.images.length > 0 && (
+            <div className="scrollbar-hide mb-2.5 flex items-center gap-2 overflow-x-auto pb-0.5">
+              {draft.images.map(image => (
+                <ScreenshotTile key={image.id} image={image} onRemove={draft.removeImage} compact />
+              ))}
+            </div>
           )}
-          value={draft.body}
-          onChange={event => draft.setBody(event.target.value)}
-          onKeyDown={event => {
-            // 连同回车一起交给输入法与换行；桌面类键盘用 ⌘/Ctrl+回车发送
-            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-              event.preventDefault();
-              void send();
-            }
-          }}
-          className="input-base bg-page max-h-[90px] min-h-[38px] flex-1 resize-none rounded-[19px] px-3.5 py-2 leading-relaxed"
-        />
-        <button
-          type="button"
-          aria-label={feedbackTranslator.t("reply.send")}
-          disabled={!draft.ready || sending}
-          onClick={() => void send()}
-          className="bg-accent text-ink-inverse grid size-[38px] shrink-0 place-items-center rounded-full transition-transform active:scale-95 disabled:opacity-50"
-        >
-          {sending ? (
-            <LoaderCircle size={18} className="animate-spin" aria-hidden="true" />
-          ) : (
-            <ArrowUp size={18} strokeWidth={2.4} aria-hidden="true" />
+          <textarea
+            ref={composeRef}
+            aria-label={feedbackTranslator.t("reply.label")}
+            rows={1}
+            maxLength={APP_FEEDBACK_LIMITS.reply}
+            placeholder={feedbackTranslator.t(
+              item?.status === "done" ? "reply.placeholderDone" : "reply.placeholder"
+            )}
+            value={draft.body}
+            onChange={event => draft.setBody(event.target.value)}
+            onKeyDown={event => {
+              // 连同回车一起交给输入法与换行；桌面类键盘用 ⌘/Ctrl+回车发送
+              if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                event.preventDefault();
+                void send();
+              }
+            }}
+            className="text-ink-1 placeholder:text-ink-3 block max-h-[92px] min-h-[24px] w-full resize-none bg-transparent text-[16px] leading-[1.45] outline-none"
+          />
+          {draft.imageError && (
+            <p className="text-warn mt-1.5 text-[12px]">{feedbackIssueText(draft.imageError)}</p>
           )}
-        </button>
+          <div className="mt-2.5 flex items-center gap-1.5">
+            <button
+              type="button"
+              aria-label={feedbackTranslator.t("reply.addImage")}
+              disabled={full || draft.processing > 0}
+              onClick={() => fileInput.current?.click()}
+              className={cn(
+                "flex h-[32px] items-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-medium transition-transform active:scale-95 disabled:opacity-40",
+                draft.images.length > 0 ? "bg-accent-soft text-accent-text" : "bg-hover text-ink-2"
+              )}
+            >
+              <ImagePlus size={14} strokeWidth={2} aria-hidden="true" />
+              <span>{imageChipLabel}</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={draft.includeLogs}
+              onClick={() => draft.setIncludeLogs(!draft.includeLogs)}
+              className={cn(
+                "flex h-[32px] items-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-medium transition-transform active:scale-95",
+                draft.includeLogs ? "bg-accent-soft text-accent-text" : "bg-hover text-ink-2"
+              )}
+            >
+              <ScrollText size={14} strokeWidth={2} aria-hidden="true" />
+              <span>{feedbackTranslator.t("reply.includeLogs")}</span>
+              {draft.includeLogs && <Check size={13} strokeWidth={2.4} aria-hidden="true" />}
+            </button>
+            <span className="flex-1" />
+            <button
+              type="button"
+              aria-label={feedbackTranslator.t("reply.send")}
+              disabled={!draft.ready || sending}
+              onClick={() => void send()}
+              className={cn(
+                "grid size-[34px] shrink-0 place-items-center rounded-full transition-transform active:scale-90",
+                draft.ready || sending
+                  ? "bg-accent text-ink-inverse disabled:opacity-75"
+                  : "bg-hover text-ink-3"
+              )}
+            >
+              {sending ? (
+                <LoaderCircle size={17} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <ArrowUp size={18} strokeWidth={2.4} aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        </div>
       </div>
       <input
         ref={fileInput}

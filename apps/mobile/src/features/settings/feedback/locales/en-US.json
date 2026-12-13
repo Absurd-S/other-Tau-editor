@@ -80,6 +80,8 @@
   "thread.images": "{{amount}} screenshots",
   "thread.requested": "Please attach:",
   "thread.ask": "Add the information the developer asked for",
+  "thread.expand": "Show full message",
+  "thread.collapse": "Show less",
   "reply.label": "Reply",
   "reply.placeholder": "Add details…",
   "reply.placeholderDone": "Still not working? Reply here",

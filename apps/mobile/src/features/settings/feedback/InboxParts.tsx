@@ -9,7 +9,7 @@ import { feedbackTranslator } from "./i18n";
 import type { InboxItem } from "./inboxStore";
 
 const STATUS_STYLE: Record<AppFeedbackPublicStatus, string> = {
-  received: "bg-page text-ink-3",
+  received: "bg-hover text-ink-2",
   doing: "bg-info-soft text-info",
   waiting_user: "bg-warn-soft text-warn",
   done: "bg-ok-soft text-ok",
@@ -19,10 +19,11 @@ export function StatusTag({ status }: { status: AppFeedbackPublicStatus }) {
   return (
     <span
       className={cn(
-        "shrink-0 rounded-full px-2 py-0.5 text-[11.5px] font-semibold",
+        "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-semibold",
         STATUS_STYLE[status]
       )}
     >
+      <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
       {feedbackTranslator.t(`status.${status}`)}
     </span>
   );

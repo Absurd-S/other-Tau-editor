@@ -79,6 +79,8 @@
   "thread.images": "{{amount}} 张截图",
   "thread.requested": "希望你附带：",
   "thread.ask": "请按开发者的回复补充信息",
+  "thread.expand": "展开完整内容",
+  "thread.collapse": "收起",
   "reply.label": "回复内容",
   "reply.placeholder": "补充信息…",
   "reply.placeholderDone": "还有问题？直接在这里回复",

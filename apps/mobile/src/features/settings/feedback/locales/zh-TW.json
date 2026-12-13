@@ -79,6 +79,8 @@
   "thread.images": "{{amount}} 張截圖",
   "thread.requested": "希望你附上：",
   "thread.ask": "請按開發者的回覆補充資訊",
+  "thread.expand": "展開完整內容",
+  "thread.collapse": "收起",
   "reply.label": "回覆內容",
   "reply.placeholder": "補充資訊…",
   "reply.placeholderDone": "還有問題？直接在這裡回覆",
