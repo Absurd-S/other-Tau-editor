@@ -73,6 +73,9 @@ export function AutomaticSyncSection(props: {
     device => device.actor === retiring && !device.current && device.state !== "retired"
   );
   const registration = props.status?.registration;
+  const canAddDevice = Boolean(
+    registration?.enabled && registration.phase === "active" && props.onDescribePairing
+  );
   const collections = [
     {
       target: "resources" as const,
@@ -459,7 +462,7 @@ export function AutomaticSyncSection(props: {
               )}
               onClick={() => props.onSet(!registration.enabled)}
             />
-            {registration.enabled && registration.phase === "active" && props.onDescribePairing && (
+            {canAddDevice && (
               <ActionButton
                 emphasis={false}
                 busy={pairingLoading}
@@ -472,7 +475,7 @@ export function AutomaticSyncSection(props: {
           {feedbackActions}
         </div>
 
-        {pairingOpen && (
+        {canAddDevice && pairingOpen && (
           <div className="border-line-2 mt-2 space-y-2.5 border-t pt-3 text-left">
             {pairingError ? (
               <p role="alert" className="text-danger text-tau-sm">

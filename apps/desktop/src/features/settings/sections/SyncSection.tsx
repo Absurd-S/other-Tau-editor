@@ -834,11 +834,13 @@ export function SyncSection() {
                     onRetire={actor => setAutomatic(true, undefined, actor)}
                     onCollection={request => setAutomatic(true, undefined, undefined, request)}
                   />
-                  <PairLibrarySection
-                    key={database.active}
-                    providerId={selectedId ?? ""}
-                    ready={isReady}
-                  />
+                  {!automatic.data.registration?.enabled && (
+                    <PairLibrarySection
+                      key={database.active}
+                      providerId={selectedId ?? ""}
+                      ready={isReady}
+                    />
+                  )}
                 </>
               ) : (
                 legacyAllowed && (

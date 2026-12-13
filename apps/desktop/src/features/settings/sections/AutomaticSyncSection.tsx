@@ -104,6 +104,9 @@ export function AutomaticSyncSection({
   const [maintenanceExpanded, setMaintenanceExpanded] = useState(false);
 
   const registration = status?.registration;
+  const canAddDevice = Boolean(
+    registration?.enabled && registration.phase === "active" && onDescribePairing
+  );
   const pending = !registration ? (status?.pluginStorage?.undeclared ?? []) : [];
   const pendingKey = JSON.stringify(pending.map(item => [item.pluginId, item.total]));
   const [consent, setConsent] = useState<string>();
@@ -540,7 +543,7 @@ export function AutomaticSyncSection({
                 {t("automatic.syncNow")}
               </Button>
             )}
-            {registration.enabled && registration.phase === "active" && onDescribePairing && (
+            {canAddDevice && (
               <Button
                 variant="secondary"
                 size="sm"
@@ -586,7 +589,7 @@ export function AutomaticSyncSection({
             )}
           </div>
 
-          {pairingOpen && (
+          {canAddDevice && pairingOpen && (
             <div className="border-line-2 mt-4 border-t pt-3.5">
               <div className="mb-2.5 flex items-start justify-between gap-3">
                 <div className="min-w-0">

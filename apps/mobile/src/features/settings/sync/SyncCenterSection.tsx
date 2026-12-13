@@ -736,7 +736,9 @@ export function SyncCenterSection(props: SyncCenterProps) {
               {syncTranslator.t("automatic.providerFixed")}
             </p>
           )}
-          <PairLibrarySection key={props.activeDatabase} providerId={provider.id} />
+          {automatic.status && !automatic.status.registration?.enabled && (
+            <PairLibrarySection key={props.activeDatabase} providerId={provider.id} />
+          )}
         </>
       ) : (
         <>
