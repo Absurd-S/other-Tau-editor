@@ -177,6 +177,11 @@ export class LocalContentPreparation {
   private discoveryAfter = "";
   private context = "";
   private stopped = false;
+  private readonly failures = new Map<number, { retryAt: number; delay: number }>();
+
+  changed(contentId: number) {
+    this.failures.delete(contentId);
+  }
   private task?: Promise<ContentPreparationResult[]>;
 
   stop() {
@@ -195,6 +200,8 @@ export class LocalContentPreparation {
       const key = JSON.stringify(context);
       if (this.context !== key) {
         this.context = key;
+        this.failures.clear();
+        this.discoveryAfter = "";
         this.after = 0;
         this.cacheAfter = "";
         this.recoveryAfter = "";
@@ -223,37 +230,35 @@ export class LocalContentPreparation {
       });
       check();
       const results: ContentPreparationResult[] = [];
-      for (const id of page.contentIds) {
+      const prepare = async (id: number, entry?: tauri.LocalCachePreparationEntry) => {
         check();
+        const last = this.failures.get(id);
+        if (last && Date.now() < last.retryAt) return;
         try {
-          results.push(await prepareLocalContent(id, context, check));
+          const result = await prepareLocalContent(id, context, check, entry);
+          results.push(result);
+          this.failures.delete(id);
+          return result;
         } catch (error) {
           check();
+          const delay = Math.min(60_000, (last?.delay ?? 2500) * 2);
+          this.failures.set(id, { delay, retryAt: Date.now() + delay });
           results.push({
             contentId: id,
+            ...(entry ? { cacheId: entry.cacheId } : {}),
             status: "failed",
             error: error instanceof Error ? error.message : String(error),
           });
         }
-      }
+      };
+      for (const id of page.contentIds) await prepare(id);
       const prepared = new Set(
         results.filter(result => result.status !== "failed").map(result => result.cacheId)
       );
       for (const entry of [...cachePage.entries, ...recoveryPage.entries]) {
         check();
         if (prepared.has(entry.cacheId)) continue;
-        try {
-          results.push(await prepareLocalContent(entry.contentId, context, check, entry));
-          prepared.add(entry.cacheId);
-        } catch (error) {
-          check();
-          results.push({
-            contentId: entry.contentId,
-            cacheId: entry.cacheId,
-            status: "failed",
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
+        if (await prepare(entry.contentId, entry)) prepared.add(entry.cacheId);
       }
       this.after = page.hasMore ? page.after : 0;
       this.cacheAfter = cachePage.hasMore ? cachePage.after : "";

@@ -23,7 +23,11 @@ afterEach(async () => {
   }
   vi.useRealTimers();
 });
-async function fixture(configuration: ReplicaSyncConfiguration, poll?: number) {
+async function fixture(
+  configuration: ReplicaSyncConfiguration,
+  poll?: number,
+  resources?: ConstructorParameters<typeof AutomaticReplicaSync>[4]
+) {
   const store = await peer(),
     objects = new Map<string, Uint8Array>(),
     lists: string[] = [],
@@ -48,7 +52,7 @@ async function fixture(configuration: ReplicaSyncConfiguration, poll?: number) {
     provider,
     1,
     poll,
-    undefined,
+    resources,
     undefined,
     undefined,
     undefined,
@@ -71,6 +75,24 @@ async function fixture(configuration: ReplicaSyncConfiguration, poll?: number) {
 const config = (overrides: Partial<ReplicaSyncConfiguration> = {}): ReplicaSyncConfiguration => ({
   ...defaultReplicaSyncConfiguration,
   ...overrides,
+});
+
+it("附件分页之间不反复检查云端，新写入在下一页之前发布", async () => {
+  let pending = 4;
+  const boundaries: number[] = [];
+  const uploaded: boolean[] = [];
+  const f = await fixture(config(), undefined, async () => {
+    boundaries.push(f.lists.length);
+    uploaded.push(f.puts.some(name => name.includes("/events/")));
+    if (--pending === 2)
+      f.store.write(db => db.prepare("INSERT INTO folders(title)VALUES(?)").run("during upload"));
+    return { examined: 1, pending, failed: [] };
+  });
+  await f.sync.start();
+  expect(boundaries[0]).toBeGreaterThan(0);
+  expect(boundaries[1]).toBe(boundaries[0]);
+  expect(uploaded).toEqual([false, false, true, true]);
+  expect(f.sync.status.resources?.pending).toBe(0);
 });
 
 it("关闭自动同步时持续耐久捕获，经过多日也不联网，立即同步完整发送后清除待同步状态", async () => {

@@ -56,9 +56,10 @@ interface Session {
   readonly collection?: ReplicaResourceGcChannel;
   readonly historyCollection?: ReplicaFactGcChannel;
   closing?: Promise<void>;
+  suspended?: Promise<void>;
 }
 
-/** 暂停释放隔离规划与网络会话，恢复只从原生耐久队列继续。 */
+/** 短暂隐藏只断开网络，显式暂停和切库同时释放隔离规划。 */
 export class MobileReplicaHost {
   readonly diagnostics: ReplicaDiagnostics;
   private queue: Promise<unknown> = Promise.resolve();
@@ -74,6 +75,7 @@ export class MobileReplicaHost {
   private needsRecovery = false;
   private recoveryFailures = 0;
   private recoveryTimer?: ReturnType<typeof setTimeout>;
+  private releaseTimer?: ReturnType<typeof setTimeout>;
   private configuration: ReplicaSyncConfiguration = defaultReplicaSyncConfiguration;
   private lastForeground = Number.NEGATIVE_INFINITY;
   private configurationRevision = 0;
@@ -171,7 +173,7 @@ export class MobileReplicaHost {
   async resolveResource(reference: string) {
     this.check();
     const session = this.session;
-    if (!session?.resources) return;
+    if (!session?.resources || session.suspended) return;
     const path = await session.resources.resolve(reference);
     this.check();
     if (this.session !== session || session.closing) throw new Error("DATABASE_REPLACED");
@@ -364,6 +366,7 @@ export class MobileReplicaHost {
   }
   private openSession(allowRecovery: boolean, manual = false, foreground = true): Promise<void> {
     if (this.closed) return Promise.reject(new Error("REPLICA_CLOSED: 移动同步宿主已关闭"));
+    clearTimeout(this.releaseTimer);
     this.wanted = true;
     const generation = this.generation;
     return this.exclusive(async () => {
@@ -406,19 +409,30 @@ export class MobileReplicaHost {
         this.session = undefined;
       }
       if (this.session) {
-        if (foreground && this.takeForeground()) await this.session.sync.foreground();
+        const session = this.session;
+        if (session.suspended) {
+          const suspended = session.suspended;
+          await suspended;
+          if (!this.wanted || generation !== this.generation) return;
+          await session.provider.resume();
+          if (!this.wanted || generation !== this.generation || suspended !== session.suspended)
+            return;
+          session.suspended = undefined;
+          session.resources?.resetPublication();
+          session.resources?.configure(this.configuration.resourceDownloadMode);
+          session.sync.configure(this.configuration);
+          this.diagnostics.emit("lifecycle", "resume");
+          await session.sync.start({
+            foreground: foreground && this.configuration.syncOnForeground,
+          });
+        } else if (foreground && this.takeForeground()) await session.sync.foreground();
         return;
       }
       this.diagnostics.emit("lifecycle", "resume");
       const controller = new AbortController();
       this.controller = controller;
       const check = () => {
-        if (
-          controller.signal.aborted ||
-          !this.wanted ||
-          this.closed ||
-          generation !== this.generation
-        )
+        if (controller.signal.aborted || this.closed || generation !== this.generation)
           throw new Error("REPLICA_CLOSED: 移动同步会话已暂停");
         this.check();
       };
@@ -522,8 +536,10 @@ export class MobileReplicaHost {
                   failed: progress.failed.length,
                   durationMs,
                 });
-              await sessions?.capture();
-              await sessions?.receive(progress.failed);
+              if (!context.continuation) {
+                await sessions?.capture();
+                await sessions?.receive(progress.failed);
+              }
               return progress;
             }),
           this.registration.dataScope,
@@ -617,7 +633,25 @@ export class MobileReplicaHost {
       if (this.session === session) this.session = undefined;
     }
   }
+  suspend(): Promise<void> {
+    const session = this.session;
+    if (!session || session.closing || this.needsRecovery || this.recovering) return this.pause();
+    this.wanted = false;
+    clearTimeout(this.releaseTimer);
+    this.releaseTimer = setTimeout(() => {
+      if (!this.wanted && this.session === session)
+        void this.pause().catch(error => this.diagnostics.changed("lifecycle", "stop", {}, error));
+    }, 60_000);
+    return (session.suspended ??= (async () => {
+      const stopped = await Promise.allSettled([session.sync.stop(), session.provider.pause()]);
+      for (const result of stopped) if (result.status === "rejected") throw result.reason;
+      if (this.session !== session || session.closing) return;
+      this.publish({ phase: "stopped" });
+      this.diagnostics.emit("lifecycle", "pause", { state: "paused" });
+    })());
+  }
   pause(): Promise<void> {
+    clearTimeout(this.releaseTimer);
     clearTimeout(this.recoveryTimer);
     this.recoveryTimer = undefined;
     this.wanted = false;
@@ -648,11 +682,11 @@ export class MobileReplicaHost {
 }
 
 export function bindMobileReplicaLifecycle(
-  host: Pick<MobileReplicaHost, "pause" | "resume" | "close" | "diagnostics">
+  host: Pick<MobileReplicaHost, "suspend" | "resume" | "close" | "diagnostics">
 ): () => Promise<void> {
   const resume = () => {
     if (document.visibilityState === "hidden")
-      void host.pause().catch(error => host.diagnostics.changed("lifecycle", "stop", {}, error));
+      void host.suspend().catch(error => host.diagnostics.changed("lifecycle", "stop", {}, error));
     else
       void host.resume().catch(error => host.diagnostics.changed("lifecycle", "start", {}, error));
   };

@@ -153,7 +153,8 @@ export async function reuseReplicaCheckpointPublication(
   source: Pick<ReplicaCheckpointSource, "header" | "rowCount">,
   input: ReplicaCheckpointPublicationReceipt,
   check: () => void = () => undefined,
-  fieldLibraryRoot?: string
+  fieldLibraryRoot?: string,
+  listParts?: (prefix: string) => Promise<readonly string[]>
 ): Promise<boolean> {
   if (source.header.rows.length || !Number.isSafeInteger(source.rowCount) || source.rowCount < 0)
     throw new Error("检查点发布头无效");
@@ -175,31 +176,47 @@ export async function reuseReplicaCheckpointPublication(
     manifest.rowCount !== source.rowCount
   )
     throw new Error("不可变检查点发布回执与原清单冲突，原材料保留");
-  for (let offset = 0; offset < manifest.parts.length; offset += 4) {
-    check();
-    const present = await Promise.all(
-      manifest.parts
-        .slice(offset, offset + 4)
-        .map(part => replicaObjectExists(provider, `${prefix}checkpoint-parts/${part.hash}.bin`))
-    );
-    check();
-    if (present.some(value => !value)) return false;
+  const partRoot = `${prefix}checkpoint-parts/`;
+  const listing = manifest.parts.length
+    ? await (listParts ? listParts(partRoot) : provider.listAll?.(partRoot))
+    : [];
+  check();
+  if (listing) {
+    const names = new Set(listing.filter(name => name.startsWith(partRoot)));
+    if (manifest.parts.some(part => !names.has(`${partRoot}${part.hash}.bin`))) return false;
+  } else {
+    for (let offset = 0; offset < manifest.parts.length; offset += 4) {
+      check();
+      const present = await Promise.all(
+        manifest.parts
+          .slice(offset, offset + 4)
+          .map(part => replicaObjectExists(provider, `${partRoot}${part.hash}.bin`))
+      );
+      check();
+      if (present.some(value => !value)) return false;
+    }
   }
   if (manifest.fieldRoots.length && !fieldLibraryRoot)
     throw new Error("REPLICA_FIELD_SCOPE_INVALID");
-  for (const root of manifest.fieldRoots) {
+  for (let offset = 0; offset < manifest.fieldRoots.length; offset += 4) {
     check();
-    try {
-      await verifyReplicaFieldClosure(
-        provider,
-        fieldLibraryRoot!,
-        root,
-        checkpointProtocolEpoch(prefix)
-      );
-    } catch (error) {
-      if (error instanceof ReplicaFieldWaiting) return false;
-      throw error;
-    }
+    const results = await Promise.allSettled(
+      manifest.fieldRoots
+        .slice(offset, offset + 4)
+        .map(root =>
+          verifyReplicaFieldClosure(
+            provider,
+            fieldLibraryRoot!,
+            root,
+            checkpointProtocolEpoch(prefix)
+          )
+        )
+    );
+    check();
+    for (const result of results)
+      if (result.status === "rejected" && !(result.reason instanceof ReplicaFieldWaiting))
+        throw result.reason;
+    if (results.some(result => result.status === "rejected")) return false;
   }
   const confirmed = await provider.get(`${prefix}checkpoint.json`);
   check();

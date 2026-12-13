@@ -193,7 +193,17 @@ it.each(["Node", "WASM"] as const)(
     const part = [...objects.keys()].find(name => name.includes("/checkpoint-parts/"));
     if (!originalManifest || !part) throw new Error("published baseline fixture is empty");
     const originalPart = objects.get(part);
+    // 完整目录可用时不逐片请求，仍须发现其中任一分片缺失。
+    const listed = {
+      ...provider,
+      listAll: async (root: string) => [...objects.keys()].filter(name => name.startsWith(root)),
+      list: async () => {
+        throw new Error("individual lookups unavailable");
+      },
+    };
+    expect(await reuseReplicaCheckpointPublication(listed, prefix, refusing, receipt)).toBe(true);
     objects.delete(part);
+    expect(await reuseReplicaCheckpointPublication(listed, prefix, refusing, receipt)).toBe(false);
     expect(await reuseReplicaCheckpointPublication(provider, prefix, refusing, receipt)).toBe(
       false
     );

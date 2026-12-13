@@ -768,7 +768,7 @@ export class DesktopReplicaHost {
           resources &&
             (async (check, context) => {
               const progress = await resources.sync(check, undefined, context);
-              if (captureSessions) {
+              if (captureSessions && !context.continuation) {
                 const { captureMediaSessionLogs, receiveMediaSessionLogs, readSessionResource } =
                   await import("./prepare-pdf-sources");
                 const { replicaFilePreparation } =

@@ -52,7 +52,19 @@ pub(crate) fn attached_guard(
     if format!("{:x}", Sha256::digest(&state)) != payload.expected_state_hash {
         return Err("CONTENT_STATE_CONFLICT: 历史准备正文摘要不一致，原材料保留".into());
     }
-    let sessions: Vec<(String,String,String,Vec<u8>)> = db.prepare("SELECT id,metadata,state_hash,state FROM history_cache.sessions WHERE json_extract(metadata,'$.mode')='local' AND json_extract(metadata,'$.source.librarySourceId')=?1 AND json_extract(metadata,'$.source.contentDocumentId')=?2 LIMIT 17").and_then(|mut query|query.query_map(params![payload.expected_source_id,payload.expected_document_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()).map_err(|e|e.to_string())?;
+    // 同源副本共用缓存文件，仅排除键和来源都能证明属于另一库的会话。
+    let current = format!(
+        "local:{}:{}:{}",
+        payload.expected_source_id, payload.expected_document_id, payload.expected_generation
+    );
+    let sessions: Vec<(String,String,String,Vec<u8>)> = db.prepare("SELECT id,metadata,state_hash,state FROM history_cache.sessions WHERE json_extract(metadata,'$.mode')='local' AND json_extract(metadata,'$.source.librarySourceId')=?1 AND json_extract(metadata,'$.source.contentDocumentId')=?2
+        AND NOT coalesce((
+          id<>?3 AND json_extract(metadata,'$.id')=id
+          AND json_type(metadata,'$.source.databaseName')='text'
+          AND json_extract(metadata,'$.source.databaseName') NOT IN ('',?4)
+          AND coalesce(json_extract(metadata,'$.source.generation'),'')<>?5
+          AND id='local:'||?1||':'||?2||coalesce(':'||nullif(json_extract(metadata,'$.source.generation'),''),'')
+        ),0) LIMIT 17").and_then(|mut query|query.query_map(params![payload.expected_source_id,payload.expected_document_id,current,payload.expected_database_name,payload.expected_generation],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()).map_err(|e|e.to_string())?;
     if sessions.len() > 16 {
         return Err("CONTENT_HISTORY_CAPACITY: 同正文缓存分支超过准备预算，原文件保留".into());
     }
@@ -298,6 +310,8 @@ pub(crate) fn start(app: AppHandle) {
         let mut after = 0i64;
         let mut scope = String::new();
         let mut reported = false;
+        let mut delay = 1u64;
+        let mut progressed = false;
         loop {
             let handle = app.clone();
             let observed = scope.clone();
@@ -326,8 +340,21 @@ pub(crate) fn start(app: AppHandle) {
             .await;
             match result {
                 Ok(Ok((key, page))) => {
+                    if scope != key {
+                        delay = 1;
+                        progressed = false;
+                    }
                     scope = key;
                     after = if page.has_more { page.after } else { 0 };
+                    progressed |= page.prepared > 0;
+                    if !page.has_more {
+                        delay = if progressed || page.phase == "idle" {
+                            1
+                        } else {
+                            (delay * 2).min(60)
+                        };
+                        progressed = false;
+                    }
                     if !page.issues.is_empty() {
                         if !reported {
                             eprintln!("[history-preparation] 部分原历史保留等待处理");
@@ -338,13 +365,19 @@ pub(crate) fn start(app: AppHandle) {
                     }
                 }
                 _ => {
+                    delay = (delay * 2).min(60);
                     if !reported {
                         eprintln!("[history-preparation] 准备中断，原材料与缺口保留");
                     }
                     reported = true;
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(if after == 0 {
+                delay
+            } else {
+                1
+            }))
+            .await;
         }
     });
 }

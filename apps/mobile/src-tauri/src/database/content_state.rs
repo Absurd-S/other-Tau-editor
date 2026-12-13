@@ -88,7 +88,7 @@ pub(super) struct PreparedContentState {
     hash: String,
     content_unchanged: bool,
     projection_unchanged: bool,
-    already_committed: bool,
+    pub(super) already_committed: bool,
     format_version: i64,
     title: String,
     history: Option<super::content_intent_history::PreparedIntentHistory>,
@@ -523,7 +523,7 @@ mod tests {
         db: &mut Connection,
         value: &super::super::UpdateContentPayload,
     ) -> Result<(), String> {
-        super::super::update_content_snapshot(db, value, "library")
+        super::super::update_content_snapshot(db, value, "library").map(|_| ())
     }
 
     fn with_receipt(
@@ -569,7 +569,7 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM operation", [], |row| row.get(0))
             .unwrap();
         with_receipt(&db, &mut request, 2);
-        write(&mut db, &request).unwrap();
+        assert!(!super::super::update_content_snapshot(&mut db, &request, "library").unwrap());
         assert!(!super::super::content_preparation::receipt_matches(&db, &proof).unwrap());
         let mut proof = confirmation(&db);
         assert!(super::super::content_preparation::receipt_matches(&db, &proof).unwrap());

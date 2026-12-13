@@ -129,7 +129,7 @@ it("隐藏释放真实同步订阅，回到前台重连后在周期前补齐后�
       await provider.resume();
       await sync.start({ foreground: false });
     },
-    async pause() {
+    async suspend() {
       await Promise.all([sync.stop(), provider.pause()]);
     },
     async close() {

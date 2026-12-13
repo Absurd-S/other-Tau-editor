@@ -273,6 +273,35 @@ fn native_pages_follow_durable_history_gaps_without_webview_and_leave_idle_reads
 }
 
 #[test]
+fn paired_copy_archives_its_edit_without_acknowledging_other_database_cache() {
+    let mut f = Fixture::new();
+    f.append("paired-edit", b"paired delta");
+    f.receipt();
+    // 同一份资料库重新配对后，旧库的正文地址和未提交草稿仍留在共用缓存中。
+    let old = "local:library:document:old-generation";
+    f.cache.execute("INSERT INTO sessions SELECT ?1,json_set(metadata,'$.id',?1,'$.source.databaseName','old.db','$.source.generation','old-generation','$.source.contentId',6684),state,state_hash FROM sessions WHERE id=?2",params![old,f.cache_id()]).unwrap();
+    f.cache.execute("INSERT INTO document_drafts VALUES('old-view','library',?1,'baseline',0,x'01','digest',1,0)",[old]).unwrap();
+    assert!(f.run().prepared);
+    assert_eq!(f.count(), 2);
+    assert!(f
+        .cache
+        .query_row(
+            "SELECT applied=0 FROM document_drafts WHERE document_id=?1",
+            [old],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+    assert!(!f
+        .cache
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key='history-cache-prefix:'||?1)",
+            [old],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+}
+
+#[test]
 fn explicit_prefix_is_compare_and_swap_and_old_generation_cache_blocks_confirmation() {
     let mut f = Fixture::new();
     f.append("one", b"first accepted delta");

@@ -161,6 +161,7 @@ export interface ReplicaMaintenanceContext {
   publishAdmitted?(request: unknown): Promise<string>;
 }
 export interface ReplicaResourceSyncContext {
+  readonly continuation?: boolean;
   readonly onProgress?: ReplicaProgressListener;
   readonly configuration: ReplicaSyncConfiguration;
   canIdlePrefetch(): boolean;
@@ -632,6 +633,11 @@ export class AutomaticReplicaSync {
       }
       return this.perform();
     }
+    // 重连可复用本机规划，远端确认只能从绑定目标的耐久游标恢复。
+    if (this.#lifecycleGeneration) {
+      this.resetTransfers(true);
+      this.#restoreReceipt = true;
+    }
     this.#running = true;
     this.#lifecycleGeneration++;
     this.diagnostics.emit("lifecycle", "start");
@@ -1100,7 +1106,8 @@ export class AutomaticReplicaSync {
               () => {
                 if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
               },
-              this.libraryRoot
+              this.libraryRoot,
+              root => (index?.baseline ? Promise.resolve(index.names) : this.names(root))
             )
           ));
         if (reused && receipt)
@@ -1274,45 +1281,7 @@ export class AutomaticReplicaSync {
             peerRound?.canPublish ? peerRound.publishedSequence : undefined,
             Boolean(index)
           );
-    if (this.#running && this.syncResources) {
-      this.progress({ stage: "syncing-resources" });
-      this.#activePhase = "resource";
-      const previousPending = this.#resources?.pending ?? Number.POSITIVE_INFINITY;
-      const pendingLocal = (await this.endpoint.localPending?.()) ?? false;
-      const readConfiguration = () => this.configuration;
-      this.#resources = await this.syncResources(
-        () => {
-          if (!this.#running) throw new DOMException("资料库资源同步已停止", "AbortError");
-        },
-        {
-          get configuration() {
-            return readConfiguration();
-          },
-          onProgress: this.progress,
-          canIdlePrefetch: () =>
-            this.#running &&
-            !this.#dirty &&
-            !pendingLocal &&
-            !this.#waitingForPreparation &&
-            !this.#backlog?.waiting &&
-            !this.#backlog?.invalid &&
-            !this.#backlog?.incompatible,
-        }
-      );
-      if (
-        this.#resources.examined > 0 &&
-        this.#resources.pending > 0 &&
-        this.#resources.pending < previousPending &&
-        !this.#resources.failed.length
-      )
-        this.#dirty = true;
-    }
-    if (this.#resources)
-      this.diagnostics.changed("resource", "apply", {
-        count: this.#resources.examined,
-        pending: this.#resources.pending,
-        failed: this.#resources.failed.length,
-      });
+    await this.drainResources();
     this.#backlog = await this.endpoint.backlog();
     if (this.#backlog.incompatible && !this.#backlog.invalid && recovered) {
       this.#dirty = true;
@@ -1362,6 +1331,46 @@ export class AutomaticReplicaSync {
       fieldsReady
     )
       await this.maintenance?.(this.maintenanceContext());
+  }
+  private async drainResources(): Promise<void> {
+    if (!this.#running || !this.syncResources) return;
+    this.progress({ stage: "syncing-resources" });
+    this.#activePhase = "resource";
+    let previousPending = Number.POSITIVE_INFINITY;
+    const pendingLocal = (await this.endpoint.localPending?.()) ?? false;
+    const readConfiguration = () => this.configuration;
+    while (this.#running) {
+      this.#resources = await this.syncResources(
+        () => {
+          if (!this.#running) throw new DOMException("资料库资源同步已停止", "AbortError");
+        },
+        {
+          get configuration() {
+            return readConfiguration();
+          },
+          onProgress: this.progress,
+          continuation: Number.isFinite(previousPending),
+          canIdlePrefetch: () =>
+            this.#running &&
+            !this.#dirty &&
+            !pendingLocal &&
+            !this.#waitingForPreparation &&
+            !this.#backlog?.waiting &&
+            !this.#backlog?.invalid &&
+            !this.#backlog?.incompatible,
+        }
+      );
+      const { examined, pending, failed } = this.#resources;
+      this.diagnostics.changed("resource", "apply", {
+        count: examined,
+        pending,
+        failed: failed.length,
+      });
+      // 分页是附件的让出点。仅在有新改动、失败或本页无法推进时交还调度。
+      if (this.#dirty || !examined || !pending || pending >= previousPending || failed.length)
+        return;
+      previousPending = pending;
+    }
   }
   private async acceptCompatibleSchemas(descriptors: readonly string[]): Promise<void> {
     const epoch = this.endpoint.protocolEpoch,

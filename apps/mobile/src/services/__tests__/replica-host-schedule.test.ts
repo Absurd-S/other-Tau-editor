@@ -1,9 +1,83 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
 import { MobileReplicaHost } from "../replica-host";
+import { peer } from "../../../../desktop/src-electron/eval/replication/fixture";
+import { bytesHash } from "@tau/database-replication/transport";
+
+const planning = vi.hoisted(() => ({ open: vi.fn() }));
+vi.mock("../replica-worker/endpoint", () => ({ createMobileReplicaWorker: planning.open }));
 import { defaultReplicaSyncConfiguration } from "@tau/database-replication/schedule";
 
 afterEach(() => vi.useRealTimers());
+
+it("短暂隐藏断开网络并复用同库规划，重连补发离线输入，显式暂停释放规划", async () => {
+  const store = await peer();
+  const objects = new Map<string, Uint8Array>();
+  let closed = false;
+  let online = false;
+  planning.open
+    .mockImplementationOnce(async () => ({
+      endpoint: store,
+      get closed() {
+        return closed;
+      },
+      async close() {
+        closed = true;
+      },
+    }))
+    .mockRejectedValue(new Error("unexpected cold open"));
+  const host = new MobileReplicaHost(
+    {
+      scope: {
+        database: "library",
+        configuration: {
+          sourceId: store.configuration.source,
+          epoch: store.configuration.epoch,
+          actor: store.configuration.actor,
+          generation: "current",
+          profileHash: store.profile.hash,
+          tables: ["folders"],
+        },
+      },
+      schemaRevision: 1,
+      options: { policies: { folders: {} } },
+      async provider() {
+        online = true;
+        return {
+          get: async name => objects.get(name),
+          putImmutable: async (name, bytes) => {
+            objects.set(name, bytes.slice());
+          },
+          list: async prefix => ({
+            names: [...objects.keys()].filter(name => name.startsWith(prefix)),
+          }),
+          close: async () => {
+            online = false;
+          },
+        };
+      },
+    },
+    () => undefined
+  );
+  try {
+    await host.resume();
+    expect(online).toBe(true);
+    await host.suspend();
+    expect(online).toBe(false);
+    expect(closed).toBe(false);
+    store.write(db => db.exec("INSERT INTO folders(title)VALUES('offline')"));
+    const suffix = "/events/" + bytesHash(store.frames().at(-1)!) + ".bin";
+    expect([...objects.keys()].some(name => name.endsWith(suffix))).toBe(false);
+    await host.resume();
+    expect([...objects.keys()].some(name => name.endsWith(suffix))).toBe(true);
+    await host.pause();
+    expect(closed).toBe(true);
+    expect(online).toBe(false);
+  } finally {
+    await host.close();
+    store.close();
+  }
+});
 it("关闭自动同步的冷宿主只读耐久状态，不创建网络会话；暂停和前台恢复不丢本机配置", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   let config = { ...defaultReplicaSyncConfiguration, autoSyncEnabled: false },

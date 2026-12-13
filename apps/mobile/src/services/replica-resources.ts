@@ -187,12 +187,13 @@ export class MobileReplicaResources {
     return value as { held: boolean; evicted: boolean };
   }
   private async refreshObjects() {
-    if (await this.objects.refresh(this.check)) {
-      this.published.clear();
-      this.completed.clear();
-      this.uploadProgress.reset();
-      this.failures.clear();
-    }
+    if (await this.objects.refresh(this.check)) this.resetPublication();
+  }
+  resetPublication() {
+    this.published.clear();
+    this.completed.clear();
+    this.uploadProgress.reset();
+    this.failures.clear();
   }
   private async transfer(
     id: string,

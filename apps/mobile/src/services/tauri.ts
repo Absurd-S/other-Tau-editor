@@ -141,6 +141,14 @@ function trackedInvoke<T>(
     () =>
       invoke<T>(cmd, args)
         .then(result => {
+          if (
+            cmd === "update_content" &&
+            result &&
+            typeof result === "object" &&
+            "contentChanged" in result &&
+            result.contentChanged === false
+          )
+            return result;
           invalidateCalendarAfterMutation(cmd);
           notifyReminderSourceChanged(cmd);
           return result;

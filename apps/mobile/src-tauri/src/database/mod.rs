@@ -788,20 +788,29 @@ pub async fn database_generation(app: AppHandle, name: String) -> Result<String,
     .map_err(|_| "DB_OPEN_FAILED: 资料库身份读取中断".to_owned())?
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentUpdateResponse {
+    #[serde(flatten)]
+    detail: ContentDetailResponse,
+    content_changed: bool,
+}
+
 #[tauri::command]
 pub fn update_content(
     app: AppHandle,
     payload: UpdateContentPayload,
-) -> Result<ContentDetailResponse, String> {
+) -> Result<ContentUpdateResponse, String> {
     let mut conn = schema::open_active_database(&app)?;
     let database_name = conn.database_name().to_string();
-    update_content_snapshot(&mut conn, &payload, &database_name)?;
-
-    let setting = load_or_init_setting(&app)?;
-    let db_name = get_active_database_name(&setting);
-    reconcile::trigger_reconcile(&app, &db_name);
-
-    query::query_content_detail(&conn, payload.content_id)
+    let content_changed = update_content_snapshot(&mut conn, &payload, &database_name)?;
+    if content_changed {
+        reconcile::trigger_reconcile(&app, &database_name);
+    }
+    Ok(ContentUpdateResponse {
+        detail: query::query_content_detail(&conn, payload.content_id)?,
+        content_changed,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -964,7 +973,7 @@ pub(crate) fn update_content_snapshot(
     conn: &mut rusqlite::Connection,
     payload: &UpdateContentPayload,
     database_name: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     schema::database_generation(conn)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1002,6 +1011,9 @@ pub(crate) fn update_content_snapshot(
             )
         })
         .transpose()?;
+    let changed = state
+        .as_ref()
+        .is_none_or(|prepared| !prepared.already_committed);
     let metadata_only = state
         .as_ref()
         .map(|state| {
@@ -1037,7 +1049,7 @@ pub(crate) fn update_content_snapshot(
     tx.commit()
         .map_err(|e| format!("CONTENT_UPDATE_FAILED: Failed to commit transaction: {e}"))?;
 
-    Ok(())
+    Ok(changed)
 }
 
 fn normalize_card_tags(tags: Vec<String>) -> Result<String, String> {

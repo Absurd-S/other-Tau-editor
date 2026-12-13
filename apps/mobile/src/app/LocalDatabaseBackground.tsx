@@ -1,4 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
+import { subscribeContentUpdateAll } from "../features/cards/contentSyncBus";
 import { captureContentWriteContext } from "../services/content-write-context";
 import { startMobileReplicaBackground } from "../services/replica-background";
 import { useMobilePlugins } from "./plugins/context";
@@ -51,7 +52,13 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         const failed = results.filter(result => result.status === "failed");
         if (failed.length)
           console.warn("[local-content] 后台准备保留待处理项", {
-            contentIds: failed.map(result => result.contentId),
+            failures: failed.map(result => ({
+              contentId: result.contentId,
+              code:
+                /^(?:CONTENT|COLLAB|REPLICA|HISTORY|DATABASE|SQLITE)_[A-Z_]+(?=:|$)/.exec(
+                  result.error
+                )?.[0] ?? "PREPARATION_FAILED",
+            })),
           });
       })()
         .catch(error => {
@@ -64,11 +71,15 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
           task = undefined;
         });
     };
+    const unsubscribe = subscribeContentUpdateAll(({ contentId, sourceId }) => {
+      if (sourceId !== "local-content-preparation") worker?.changed(contentId);
+    });
     const timer = setInterval(run, 1000);
     document.addEventListener("visibilitychange", run);
     run();
     return () => {
       disposed = true;
+      unsubscribe();
       clearInterval(timer);
       document.removeEventListener("visibilitychange", run);
       worker?.stop();
