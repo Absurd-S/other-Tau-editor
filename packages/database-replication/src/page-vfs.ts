@@ -66,17 +66,18 @@ class Arena {
       this.cache.set(index, hit);
       return hit;
     }
-    // 逻辑行、身份和业务表交错顺读，各自沿缓存边界续读，避免重复跨端取页。
+    // 相邻表交错取页时，从缺页所在块的首个未缓存页起读，避免反向访问逐页跨端。
     const sequential = index === 0 || this.cache.has(index - 1);
-    const limit = Math.min(
-      pages - index,
-      Math.max(1, Math.floor((sequential ? 262144 : 65536) / pageSize))
-    );
-    let count = 1;
-    while (count < limit && !this.cache.has(index + count)) count++;
-    const block = this.source.read(index + 1, count);
+    const width = Math.max(1, Math.floor((sequential ? 262144 : 65536) / pageSize));
+    let first = index;
+    const base = index - (index % width);
+    while (first > base && !this.cache.has(first - 1)) first--;
+    const limit = Math.min(pages - first, width);
+    let count = index - first + 1;
+    while (count < limit && !this.cache.has(first + count)) count++;
+    const block = this.source.read(first + 1, count);
     if (block.length !== count * pageSize) throw new Error("REPLICA_PAGES_INVALID");
-    if (!index) {
+    if (!first) {
       const view = new DataView(block.buffer, block.byteOffset, block.byteLength);
       const size = view.getUint16(16);
       if (
@@ -94,7 +95,7 @@ class Arena {
       block[18] = block[19] = 1;
     }
     for (let i = 0; i < count; i++)
-      this.cache.set(index + i, new Uint8Array(block.subarray(i * pageSize, (i + 1) * pageSize)));
+      this.cache.set(first + i, new Uint8Array(block.subarray(i * pageSize, (i + 1) * pageSize)));
     for (const key of this.cache.keys()) {
       if (this.cache.size * pageSize <= 8 * 1024 * 1024) break;
       this.cache.delete(key);

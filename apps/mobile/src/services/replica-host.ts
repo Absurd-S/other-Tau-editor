@@ -566,8 +566,14 @@ export class MobileReplicaHost {
         );
         if (this.retryState) sync.restoreRetryState(this.retryState);
         this.initialized = true;
+        const planning = worker;
         const unsubscribe = sync.onStatus(status => {
           if (!controller.signal.aborted && this.wanted && generation === this.generation) {
+            if (
+              this.state.phase === "syncing" &&
+              (status.phase === "idle" || status.phase === "waiting")
+            )
+              this.flushPageReceipt(planning, "idle");
             this.publish(status);
             if (
               allowRecovery &&
@@ -645,6 +651,17 @@ export class MobileReplicaHost {
       if (this.session === session) this.session = undefined;
     }
   }
+  private flushPageReceipt(worker: Session["worker"], reason: "idle" | "suspend") {
+    void worker.flushPageReceipt(reason).catch(error => {
+      if (!worker.closed)
+        this.diagnostics.changed(
+          "plan",
+          "summary",
+          { step: "fact-receipt", reason: "receipt-error" },
+          error
+        );
+    });
+  }
   suspend(): Promise<void> {
     const session = this.session;
     if (!session || session.closing || this.needsRecovery || this.recovering) return this.pause();
@@ -658,6 +675,7 @@ export class MobileReplicaHost {
       const stopped = await Promise.allSettled([session.sync.stop(), session.provider.pause()]);
       for (const result of stopped) if (result.status === "rejected") throw result.reason;
       if (this.session !== session || session.closing) return;
+      this.flushPageReceipt(session.worker, "suspend");
       this.publish({ phase: "stopped" });
       this.diagnostics.emit("lifecycle", "pause", { state: "paused" });
     })());

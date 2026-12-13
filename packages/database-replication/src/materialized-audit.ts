@@ -9,6 +9,7 @@ import {
   type SqlValue,
 } from "@tau/db-schema/replication";
 import type Database from "better-sqlite3";
+import { isReplicaBytes } from "./bytes";
 import { quoteIdentifier } from "./catalog";
 import { ChunkedBlobVerifier } from "./chunked-blobs";
 import type { NativeScalar, ReplicaDriver } from "./driver";
@@ -61,6 +62,15 @@ export function normalizedMaterializedValues(
   return canonicalJson(table.columns.map(column => values.get(column.name)));
 }
 
+function sameScalar(expected: NativeScalar, actual: NativeScalar) {
+  if (expected === actual) return typeof expected !== "number" || Number.isFinite(expected);
+  if (!isReplicaBytes(expected) || !isReplicaBytes(actual) || expected.length !== actual.length)
+    return false;
+  for (let index = 0; index < expected.length; index++)
+    if (expected[index] !== actual[index]) return false;
+  return true;
+}
+
 /** 逐行原值核对，加上物理主键单射与全范围计数，证明全部事实恰好一一对应。 */
 export function* auditStoredReplicaFacts(
   driver: ReplicaDriver,
@@ -79,19 +89,25 @@ export function* auditStoredReplicaFacts(
       "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-24576;CREATE TABLE expected(table_name TEXT NOT NULL,local_key BLOB NOT NULL,PRIMARY KEY(table_name,local_key)) WITHOUT ROWID"
     );
     const tables = new Map(profile.tables.map(table => [table.name, table]));
-    const insert = proof.db.prepare("INSERT INTO expected VALUES(?,?) ON CONFLICT DO NOTHING");
+    const inserts = new Map<number, Database.Statement>();
     const counts = new Map<string, bigint>(),
       reads = new Map<string, Database.Statement>();
     const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
     // 只有私有临时库保持事务。开库分批让出线程时，来源连接由调用方复核。
     proof.db.exec("BEGIN");
     const bindings: IdentityBinding[] = [];
-    for (const page of pages ?? rows.scanCurrentPages(driver.pages ? 32 : 64, bindings)) {
+    for (const page of pages ??
+      rows.scanCurrentPages(
+        driver.pages ? 32 : 64,
+        bindings,
+        driver.pages ? 512 * 1024 : undefined
+      )) {
       const physical = new PhysicalRows(profile, page, bindings, driver.db, codecs, {
         existingOnly: true,
         row: ref => rows.current(ref),
         binding: ref => rows.byReference(ref),
       });
+      const keys = new Map<string, NativeScalar[]>();
       for (const row of page) {
         if (row.deleted) continue;
         const table = tables.get(row.ref.table);
@@ -107,24 +123,44 @@ export function* auditStoredReplicaFacts(
           | Record<string, NativeScalar>
           | undefined;
         if (!actual || local.isLocal(table, actual, undefined, true)) throw mismatch(table.name);
-        const expected = physical.values(row).map(sqlValue),
-          actualValues = table.columns.map(column => sqlValue(actual[column.name] ?? null));
-        const identical = expected.every((value, index) => {
-          const other = actualValues[index];
-          return (
-            other?.kind === value.kind &&
-            (value.kind === "null" || (other.kind !== "null" && value.value === other.value))
-          );
+        // 相等的原值已经由物理映射核对类型，只有差异才需要 codec 规范化和二进制转码。
+        const expected = physical.values(row);
+        const identical = table.columns.every((column, index) => {
+          const value = expected[index];
+          return value !== undefined && sameScalar(value, actual[column.name] ?? null);
         });
         if (
           !identical &&
-          normalizedMaterializedValues(table, codecs, expected) !==
-            normalizedMaterializedValues(table, codecs, actualValues)
+          normalizedMaterializedValues(table, codecs, expected.map(sqlValue)) !==
+            normalizedMaterializedValues(
+              table,
+              codecs,
+              table.columns.map(column => sqlValue(actual[column.name] ?? null))
+            )
         )
           throw mismatch(table.name);
         const key = table.primaryKey.map(column => sqlValue(actual[column] ?? null));
-        if (insert.run(table.name, encodeStoredKey(key)).changes !== 1) throw mismatch(table.name);
+        const addresses = keys.get(table.name) ?? [];
+        addresses.push(table.name, encodeStoredKey(key));
+        keys.set(table.name, addresses);
         counts.set(table.name, (counts.get(table.name) ?? 0n) + 1n);
+      }
+      // 唯一性由同一临时表跨页保证，批量插入减少 WASM 往返。
+      for (const [name, addresses] of keys) {
+        for (let offset = 0; offset < addresses.length; offset += 64) {
+          const params = addresses.slice(offset, offset + 64);
+          const count = params.length / 2;
+          let insert = inserts.get(count);
+          if (!insert) {
+            insert = proof.db.prepare(
+              "INSERT INTO expected VALUES" +
+                Array(count).fill("(?,?)").join(",") +
+                " ON CONFLICT DO NOTHING"
+            );
+            inserts.set(count, insert);
+          }
+          if (insert.run(...params).changes !== count) throw mismatch(name);
+        }
       }
       yield page.length;
     }

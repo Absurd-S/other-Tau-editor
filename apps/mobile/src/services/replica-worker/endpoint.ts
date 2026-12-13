@@ -809,6 +809,8 @@ export async function createMobileReplicaWorker(
         write: (slot: string, bytes: Uint8Array) => request("writeRollupPage", { slot, bytes }),
         clear: () => request("clearRollupPages", undefined),
       },
+      flushPageReceipt: (reason: WorkerReplicaCalls["flushPageReceipt"]["input"]) =>
+        request("flushPageReceipt", reason),
       diagnostics: () => request("diagnostics", undefined),
       close,
     };

@@ -467,6 +467,10 @@ async function runBenchmark(factMiB?: number) {
           payload: { scope: { database: "library", configuration }, request: { command: "stamp" } },
         });
         await measure("seal" + suffix, async () => {
+          await page.evaluate(
+            changed => window.pageProbe.mobile.flushPageReceipt(changed ? "suspend" : "idle"),
+            Boolean(suffix)
+          );
           if (sealed === token) return;
           await new Promise<void>((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error("未收到当前水位的核验回执")), 60000);

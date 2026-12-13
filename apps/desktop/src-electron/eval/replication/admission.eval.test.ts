@@ -400,44 +400,52 @@ it.each(["当前连接", "独立连接"])("已核验的库仍保留并阻止覆�
   expect(store.frames()).toHaveLength(0);
 });
 
-it.each(["字段改变", "物理缺行", "多出原行", "身份别名抵消行数"])(
-  "冷核验逐条保全并拒绝%s，不能只凭相同行数放行",
-  async damage => {
-    const store = await create();
-    store.write(db => db.exec("INSERT INTO opaque(id,wide)VALUES(1,7),(2,7)"));
-    store.reconcile();
-    const events = store.frames();
-    if (damage === "字段改变") store.driver.db.exec("UPDATE opaque SET wide=8 WHERE id=2");
-    else if (damage === "物理缺行") store.driver.db.exec("DELETE FROM opaque WHERE id=2");
-    else if (damage === "多出原行") store.driver.db.exec("INSERT INTO opaque(id,wide)VALUES(3,7)");
-    else {
-      const bindings = readBindings(store.driver.db).filter(
-        binding => binding.ref.table === "opaque"
+it.each([
+  "字段改变",
+  "等长二进制变化",
+  "二进制变为文本",
+  "物理缺行",
+  "多出原行",
+  "身份别名抵消行数",
+])("冷核验逐条保全并拒绝%s，不能只凭相同行数放行", async damage => {
+  const store = await create();
+  store.write(db => db.exec("INSERT INTO opaque(id,wide,bits)VALUES(1,7,x'4142'),(2,7,x'4142')"));
+  store.reconcile();
+  const events = store.frames();
+  if (damage === "字段改变") store.driver.db.exec("UPDATE opaque SET wide=8 WHERE id=2");
+  else if (damage === "等长二进制变化")
+    store.driver.db.exec("UPDATE opaque SET bits=x'4143' WHERE id=2");
+  else if (damage === "二进制变为文本")
+    store.driver.db.exec("UPDATE opaque SET bits='AB' WHERE id=2");
+  else if (damage === "物理缺行") store.driver.db.exec("DELETE FROM opaque WHERE id=2");
+  else if (damage === "多出原行") store.driver.db.exec("INSERT INTO opaque(id,wide)VALUES(3,7)");
+  else {
+    const bindings = readBindings(store.driver.db).filter(
+      binding => binding.ref.table === "opaque"
+    );
+    const first = bindings.find(
+      binding => canonicalJson(binding.local) === canonicalJson([sqlValue(1n)])
+    );
+    const second = bindings.find(
+      binding => canonicalJson(binding.local) === canonicalJson([sqlValue(2n)])
+    );
+    if (!first || !second) throw new Error("missing opaque identities");
+    // 整数与REAL有不同规范字节，但SQLite将同值数字视作同一物理主键。
+    const { ReplicaIdentities } = await import("@tau/database-replication/reference-storage");
+    const { encodeStoredKey } = await import("@tau/database-replication/stored-values");
+    store.driver.db
+      .prepare("UPDATE replica_identity SET local_key=? WHERE row_key=?")
+      .run(
+        encodeStoredKey([{ kind: "real", value: 1 }]),
+        new ReplicaIdentities(store.driver.db).key(second.ref)
       );
-      const first = bindings.find(
-        binding => canonicalJson(binding.local) === canonicalJson([sqlValue(1n)])
-      );
-      const second = bindings.find(
-        binding => canonicalJson(binding.local) === canonicalJson([sqlValue(2n)])
-      );
-      if (!first || !second) throw new Error("missing opaque identities");
-      // 整数与REAL有不同规范字节，但SQLite将同值数字视作同一物理主键。
-      const { ReplicaIdentities } = await import("@tau/database-replication/reference-storage");
-      const { encodeStoredKey } = await import("@tau/database-replication/stored-values");
-      store.driver.db
-        .prepare("UPDATE replica_identity SET local_key=? WHERE row_key=?")
-        .run(
-          encodeStoredKey([{ kind: "real", value: 1 }]),
-          new ReplicaIdentities(store.driver.db).key(second.ref)
-        );
-      store.driver.db.exec("DELETE FROM opaque WHERE id=2;INSERT INTO opaque(id,wide)VALUES(3,7)");
-    }
-    const original = store.driver.db.prepare("SELECT * FROM opaque ORDER BY id").all();
-    expect(() => store.reconcile()).toThrow("未进入复制事务");
-    expect(store.driver.db.prepare("SELECT * FROM opaque ORDER BY id").all()).toEqual(original);
-    expect(store.frames()).toEqual(events);
+    store.driver.db.exec("DELETE FROM opaque WHERE id=2;INSERT INTO opaque(id,wide)VALUES(3,7)");
   }
-);
+  const original = store.driver.db.prepare("SELECT * FROM opaque ORDER BY id").all();
+  expect(() => store.reconcile()).toThrow("未进入复制事务");
+  expect(store.driver.db.prepare("SELECT * FROM opaque ORDER BY id").all()).toEqual(original);
+  expect(store.frames()).toEqual(events);
+});
 
 it("相同事件身份的不同载荷整体隔离且依赖状态不受先到版本影响", async () => {
   const source = await create(),

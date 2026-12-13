@@ -18,6 +18,7 @@ it("短暂隐藏断开网络并复用同库规划，重连补发离线输入，�
   planning.open
     .mockImplementationOnce(async () => ({
       endpoint: store,
+      flushPageReceipt: () => Promise.resolve(),
       get closed() {
         return closed;
       },

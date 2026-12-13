@@ -322,6 +322,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return historyCollection().accept(request.input);
     case "historyGcRestore":
       return historyCollection().restore(request.input);
+    case "flushPageReceipt":
+      return endpoint.flushPageReceipt?.(request.input === "suspend");
     case "diagnosticRound":
       diagnostics?.setRound(request.input);
       return;

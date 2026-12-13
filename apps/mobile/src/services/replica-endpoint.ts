@@ -138,6 +138,7 @@ export async function createMobileReplicaEndpoint(
   }
   return {
     endpoint,
+    flushPageReceipt: capture.storeOptions.pageSession?.receipts.flush,
     get diagnostics() {
       return { receive: endpoint.diagnostics, capture: capture.planner.diagnostics };
     },

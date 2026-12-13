@@ -190,8 +190,20 @@ export class ReplicaRows {
       for (const page of this.records.pages(kind, 500)) yield page.map(row => this.decode(row));
   }
   /** 全范围只读核验不依赖引用排序，连续读取避免每页重新查询逻辑索引。 */
-  *scanCurrentPages(size = 500, bindings?: IdentityBinding[]): Generator<LogicalRow[]> {
-    if (!Number.isSafeInteger(size) || size < 1 || size > 1000) throw new Error("复制分页大小无效");
+  *scanCurrentPages(
+    size = 500,
+    bindings?: IdentityBinding[],
+    byteLimit = 4 * 1024 * 1024
+  ): Generator<LogicalRow[]> {
+    if (
+      !Number.isSafeInteger(size) ||
+      size < 1 ||
+      size > 1000 ||
+      !Number.isSafeInteger(byteLimit) ||
+      byteLimit < 1 ||
+      byteLimit > 4 * 1024 * 1024
+    )
+      throw new Error("复制分页大小无效");
     const projection = "COALESCE(materialized,baseline)",
       records = this.records.scan(projection, undefined, undefined, false, !!bindings) as Iterable<
         StoredReplicaRow & { bytes: bigint; local_key?: Uint8Array | null }
@@ -201,7 +213,7 @@ export class ReplicaRows {
     for (const record of records) {
       const length = Number(record.bytes);
       if (!Number.isSafeInteger(length) || length < 1) throw new Error("复制行长度无效");
-      if (page.length && (page.length === size || bytes + length + 1 > 4 * 1024 * 1024 - 1)) {
+      if (page.length && (page.length === size || bytes + length + 1 > byteLimit - 1)) {
         yield page;
         if (bindings) bindings.length = 0;
         page = [];

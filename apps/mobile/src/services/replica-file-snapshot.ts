@@ -36,31 +36,54 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
   let pending: { token: string; run: () => Promise<void> } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let writing = false;
+  let lastStarted: number | undefined;
+  let requested = false;
   const arm = () => {
     clearTimeout(timer);
     if (pending?.token === saved) pending = undefined;
-    if (!pending || writing) return;
+    if (!pending) {
+      queuedAt = undefined;
+      requested = false;
+      return;
+    }
+    if (writing) return;
+    if (requested) {
+      void saveLatest();
+      return;
+    }
     timer = setTimeout(
-      async () => {
-        const task = pending;
-        if (!task) return;
-        pending = undefined;
-        queuedAt = undefined;
-        writing = true;
-        const started = Date.now();
-        try {
-          await task.run();
-        } catch {
-          report("receipt-error", started);
-        } finally {
-          writing = false;
-          arm();
-        }
-      },
+      saveLatest,
       Math.min(saved ? 10000 : 1500, Math.max(0, 30000 - (Date.now() - (queuedAt ?? Date.now()))))
     );
   };
+  async function saveLatest() {
+    const task = pending;
+    if (!task || writing) return;
+    pending = undefined;
+    queuedAt = undefined;
+    requested = false;
+    writing = true;
+    lastStarted = Date.now();
+    try {
+      await task.run();
+    } catch {
+      report("receipt-error", lastStarted);
+    } finally {
+      writing = false;
+      arm();
+    }
+  }
   return {
+    flush(suspending: boolean) {
+      // 连续推送不逐轮扫描主库，进入后台时优先提交最后一份已确认水位。
+      if (
+        !pending ||
+        (!suspending && lastStarted !== undefined && Date.now() - lastStarted < 10000)
+      )
+        return;
+      requested = true;
+      arm();
+    },
     async read(driver: ReplicaDriver, token: string, context: string) {
       const port = receiptPorts.get(driver);
       if (!port) return;

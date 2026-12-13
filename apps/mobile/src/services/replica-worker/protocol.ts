@@ -79,6 +79,7 @@ type HistoryGcCalls = {
 };
 export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
   diagnosticRound: { input: string; output: void };
+  flushPageReceipt: { input: "idle" | "suspend"; output: void };
   upgrade: {
     input: {
       scope: MobileCaptureScope;

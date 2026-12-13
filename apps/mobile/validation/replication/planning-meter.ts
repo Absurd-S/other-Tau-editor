@@ -124,7 +124,7 @@ export function installPlanningMeter(prefetch: boolean, auditRows?: number) {
       bridge = usage.bridgeMs,
       bytes = usage.original;
     let rows = 0;
-    for (const page of scan.call(this, auditRows ?? args[0], args[1])) {
+    for (const page of scan.call(this, auditRows ?? args[0], args[1], args[2])) {
       rows += page.length;
       yield page;
     }
