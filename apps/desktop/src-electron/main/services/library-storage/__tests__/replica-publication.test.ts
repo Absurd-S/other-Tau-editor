@@ -40,9 +40,9 @@ function registry(profile: string) {
 async function writeLocal(
   filename: string,
   input: Pick<
-    Parameters<typeof installDesktopReplicaLibrary>[0],
-    "id" | "name" | "registrations" | "policies"
-  >,
+    Parameters<typeof restoreDesktopReplicaRegistration>[0],
+    "name" | "registrations" | "policies"
+  > & { readonly id: string },
   operations: readonly string[]
 ) {
   const host = new DesktopReplicaHost(() => undefined),
