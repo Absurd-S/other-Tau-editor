@@ -34,7 +34,7 @@ vi.mock("@tau/ui", () => ({ toast }));
 vi.mock("@/commands/module-init", () => ({
   withModule: (_name: string, run: () => unknown) => run(),
 }));
-vi.mock("@/electron", () => ({ invoke: state.invoke }));
+vi.mock("@/electron", () => ({ invoke: state.invoke, on: vi.fn() }));
 vi.mock("@/commands", () => ({
   connectDatabaseByName: state.connect,
   reconnectDatabaseFast: state.reconnect,
@@ -65,7 +65,6 @@ vi.mock("@/services/sessionUploadCache", () => ({
     state.uploadCache.set(JSON.stringify(target), structuredClone(cache));
   },
 }));
-vi.mock("@/stores/useGlobalStateStore", () => ({ default: { setState: vi.fn() } }));
 vi.mock("@/commands/piSession", () => ({
   piSessionSyncFiles: state.sessions,
   piSessionInstallDownload: state.install,

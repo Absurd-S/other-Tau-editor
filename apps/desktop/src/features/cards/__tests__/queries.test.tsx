@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ICard } from "@/types/card";
 import useSettingStore from "@/stores/useSettingStore";
-import useGlobalStateStore from "@/stores/useGlobalStateStore";
+import { connectTestDatabase } from "@/test-fixtures/database-reads";
 import { defaultCardEventBus } from "@/utils/event-bus/card-event-bus";
 import { defaultContentEventBus } from "@/utils/event-bus/content-event-bus";
 import { getScopedCard, getScopedCards, patchScopedCard } from "@/commands/card";
@@ -26,6 +26,19 @@ vi.mock("@/commands/card", () => ({
   patchScopedCard: vi.fn(),
   createScopedCard: vi.fn(),
   deleteScopedCard: vi.fn(),
+}));
+vi.mock("@/commands/contracts/card", () => ({
+  cardCommands: {
+    getScoped: {
+      channel: "cards:get-scoped",
+      call: ({ databaseName }: { databaseName: string }) => getScopedCards(databaseName),
+    },
+    getScopedDetail: {
+      channel: "cards:get-scoped-card",
+      call: ({ databaseName, id }: { databaseName: string; id: number }) =>
+        getScopedCard(databaseName, id),
+    },
+  },
 }));
 vi.mock("@tau/ui", async () => {
   const actual = await vi.importActual<typeof import("@tau/ui")>("@tau/ui");
@@ -89,7 +102,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   detailId = null;
   switchDatabase("a");
-  useGlobalStateStore.setState({ databaseStatus: { a: "ready", b: "ready" } });
+  connectTestDatabase("a");
   vi.mocked(getScopedCards).mockResolvedValue([card(1)]);
 });
 afterEach(async () => {
@@ -191,15 +204,12 @@ describe("卡片查询与写入", () => {
     await mount();
     await waitFor(() => expect(feed.cards).toHaveLength(1));
     await act(async () => {
-      useGlobalStateStore.setState({ databaseStatus: { a: "ready", b: "connecting" } });
       switchDatabase("b");
     });
     expect(feed.cards).toEqual([]);
     expect(getScopedCards).not.toHaveBeenCalledWith("b");
     vi.mocked(getScopedCards).mockResolvedValue([card(2)]);
-    await act(async () =>
-      useGlobalStateStore.setState({ databaseStatus: { a: "ready", b: "ready" } })
-    );
+    await act(async () => connectTestDatabase("b"));
     await waitFor(() => expect(feed.cards[0]?.id).toBe(2));
     expect(client.getQueryData<ICard[]>(cardsKey("a"))?.[0].id).toBe(1);
   });

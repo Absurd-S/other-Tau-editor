@@ -1,15 +1,7 @@
-import useGlobalStateStore from "@/stores/useGlobalStateStore";
 import useSettingStore from "@/stores/useSettingStore";
+import { useWindowReadConnection } from "./useDatabaseCommands";
 
-const useDatabaseConnected = () => {
-  const databaseName = useSettingStore(
-    (state) => state.setting.database.active,
-  );
-  const databaseStatus = useGlobalStateStore((state) => state.databaseStatus);
-  const status = databaseStatus[databaseName];
-  const isConnected = status === "ready" || status === "reconnecting";
-
-  return isConnected;
-};
-
-export default useDatabaseConnected;
+export default function useDatabaseConnected() {
+  const active = useSettingStore(state => state.setting.database.active);
+  return Boolean(useWindowReadConnection(active));
+}

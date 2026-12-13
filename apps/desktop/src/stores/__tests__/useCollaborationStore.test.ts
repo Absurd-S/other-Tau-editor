@@ -44,18 +44,18 @@ afterEach(() => {
 });
 
 function ready(databaseName: string, connectionId: string) {
+  const opening = context.suspendWindowReads();
   settings.setState(state => ({
     setting: { ...state.setting, database: { ...state.setting.database, active: databaseName } },
   }));
   context.rememberDatabaseConnection({ databaseName, connectionId });
-  globalState.setState(state => ({
-    databaseStatus: { ...state.databaseStatus, [databaseName]: "ready" },
-  }));
+  opening.resume(databaseName);
 }
 
 it("资料库连接就绪后才拉取协作状态，同一连接的界面变化不重复拉取", async () => {
   // 首次启动时曾在开库之前按秒轮询，持续记录「资料库窗口尚未连接」。
   expect(mock.load).not.toHaveBeenCalled();
+  context.suspendWindowReads();
   context.rememberDatabaseConnection({ databaseName: "A.db", connectionId: "A-1" });
   expect(mock.load).not.toHaveBeenCalled();
   ready("A.db", "A-1");
@@ -91,6 +91,7 @@ it("切回曾经打开的资料库时等待窗口重新绑定，不使用缓存�
   ready("A.db", "A-1");
   await vi.waitFor(() => expect(store.getState().synced).toBe(true));
   mock.load.mockClear();
+  context.suspendWindowReads();
   settings.setState(state => ({
     setting: { ...state.setting, database: { ...state.setting.database, active: "B.db" } },
   }));

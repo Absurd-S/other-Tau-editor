@@ -1,6 +1,6 @@
 import { SyncOperationError } from "@/features/settings/sync/errors";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useWindowQuery } from "./useDatabaseQuery";
 import { normalizeLargeFileThresholdMB } from "@tau/shared/sync-large-files";
 import {
   addLocalSkipDownloads,
@@ -18,7 +18,8 @@ import {
 import type { IResourceSyncProgress, LocalSkipDownloadItem, ResourceSyncOptions } from "@/types";
 import useSettingStore, { ESync } from "@/stores/useSettingStore";
 import { useBackendWebsocketStore } from "@/stores/useBackendWebsocketStore";
-import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+import { readForWindow } from "@/services/database-query";
+import { useWindowReadConnection, useDatabaseCommands } from "@/hooks/useDatabaseCommands";
 
 const resourceCommands = {
   addLocalSkipDownloads,
@@ -52,7 +53,9 @@ export default function useResourceSync() {
   const client = useBackendWebsocketStore(state => state.client);
   const sync = useSettingStore(state => state.setting.sync);
   const databaseName = useSettingStore(state => state.setting.database.active);
-  const { commands, connectionId } = useDatabaseCommands(resourceCommands, databaseName);
+  const { commands } = useDatabaseCommands(resourceCommands, databaseName);
+  const connection = useWindowReadConnection(databaseName);
+  const connectionId = connection?.connectionId;
   const id = sync.active === ESync.Plugin ? sync.plugin?.id : undefined;
   const config = id ? sync.plugin?.configurations[id] : undefined;
   const thresholdMB = normalizeLargeFileThresholdMB(sync.largeFileThresholdMB);
@@ -92,16 +95,16 @@ export default function useResourceSync() {
   latest.current = identity;
 
   const refreshSkipDownloads = useCallback(async () => {
-    if (typeof commands.listLocalSkipDownloads !== "function") return;
+    if (!connection || typeof commands.listLocalSkipDownloads !== "function") return;
     try {
-      const list = await commands.listLocalSkipDownloads();
+      const list = await readForWindow(connection, () => commands.listLocalSkipDownloads());
       if (latest.current === identity && Array.isArray(list)) {
         setSkipDownloadsState({ identity, items: list });
       }
     } catch (error) {
       console.warn("[resource-sync] 读取本机跳过名单失败", error);
     }
-  }, [commands, identity]);
+  }, [commands, identity, connection]);
 
   useEffect(() => {
     lock.current = false;
@@ -110,7 +113,7 @@ export default function useResourceSync() {
     void refreshSkipDownloads();
   }, [identity, refreshSkipDownloads]);
 
-  const { data, refetch, error } = useQuery({
+  const { data, refetch, error } = useWindowQuery(connection, {
     queryKey: ["settings", "resource-sync", databaseName, connectionId, queryId],
     gcTime: 0,
     enabled: !!options,
@@ -129,7 +132,7 @@ export default function useResourceSync() {
 
   // 其他窗口启动或结束时唤醒此页；传输中按固定频率合并读取进度和文件状态。
   useEffect(() => {
-    if (!client || !options) return;
+    if (!client || !options || !connection) return;
     const onProgress = (payload: unknown) => {
       if (
         payload &&
@@ -142,7 +145,7 @@ export default function useResourceSync() {
     };
     client.registerNotificationHandler("resource-sync:progress-update", onProgress);
     return () => client.unregisterNotificationHandler("resource-sync:progress-update", onProgress);
-  }, [client, options, refetch, databaseName]);
+  }, [client, options, refetch, databaseName, connection]);
 
   const run = async (next: Action, fileName?: string, approvedLargeFiles?: string[]) => {
     const requestOptions = withThreshold(approvedLargeFiles);

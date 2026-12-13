@@ -154,6 +154,31 @@ it("迟到的旧连接响应不能覆盖当前窗口的命令上下文", async (
   expect(currentCommandScope()).toEqual({ databaseName: "b", connectionId: "current" });
 });
 
+it("旧库的后台重连只更新该库，不能打断当前窗口开库或重新开放旧库读取", async () => {
+  const next = Promise.withResolvers<unknown>();
+  window.electron = {
+    on: vi.fn(),
+    invoke: async (channel: string) =>
+      channel === "module-init:init-module"
+        ? { success: true }
+        : channel === "reconnect-database-fast"
+          ? { databaseName: "a", connectionId: "replacement" }
+          : next.promise,
+  } as unknown as ElectronAPI;
+  const { connectDatabaseByName, reconnectDatabaseFast } = await import("@/commands/database");
+  const context = await import("../command-context");
+  context.rememberDatabaseConnection({ databaseName: "a", connectionId: "before" });
+  const opening = context.suspendWindowReads();
+  const pending = connectDatabaseByName("b");
+  await reconnectDatabaseFast("a", "sync_upload_reconnect");
+  expect(context.getWindowReadConnection()).toBeUndefined();
+  next.resolve({ databaseName: "b", connectionId: "next" });
+  await pending;
+  expect(opening.resume("b")).toBe(true);
+  expect(context.getWindowReadConnection()?.connectionId).toBe("next");
+  expect(context.getDatabaseConnection("a")?.connectionId).toBe("replacement");
+});
+
 it("下载重连广播先于旧连接响应时，不把连接身份改回去", async () => {
   let finish!: (value: unknown) => void;
   let broadcast!: (

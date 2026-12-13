@@ -14,17 +14,74 @@ const connectionListeners = new Set<() => void>();
 const capturedScopes = new WeakMap<CommandScope, CommandScope>();
 let connected: DatabaseConnection | undefined;
 const databaseKey = (name: string) => name.replace(/\.db$/, "");
+
+// 已打开库的连接供显式绑定的命令使用。窗口读取只在本次切库完成后开放。
+let opening: symbol | undefined;
+let readable: DatabaseConnection | undefined;
+const readListeners = new Set<() => void>();
+
+function publishWindowRead(connection?: DatabaseConnection) {
+  if (readable === connection) return;
+  readable = connection;
+  for (const listener of readListeners) listener();
+}
+
+export function subscribeWindowReads(listener: () => void): () => void {
+  readListeners.add(listener);
+  return () => readListeners.delete(listener);
+}
+
+export function getWindowReadConnection(databaseName?: string): DatabaseConnection | undefined {
+  if (
+    !readable?.connectionId ||
+    (databaseName !== undefined && databaseKey(readable.databaseName) !== databaseKey(databaseName))
+  )
+    return;
+  return readable;
+}
+
+export function suspendWindowReads() {
+  const request = Symbol();
+  opening = request;
+  publishWindowRead();
+  return {
+    current: () => opening === request,
+    resume(databaseName: string) {
+      if (
+        opening !== request ||
+        !connected?.connectionId ||
+        databaseKey(connected.databaseName) !== databaseKey(databaseName)
+      )
+        return false;
+      opening = undefined;
+      // 即使回到同一条物理连接，也不能把上次访问留下的异步结果当作本次读取。
+      publishWindowRead({ ...connected });
+      return true;
+    },
+  };
+}
+
+function registerConnection(connection: DatabaseConnection, select: boolean) {
+  const key = databaseKey(connection.databaseName);
+  const previous = connections.get(key);
+  const stored = previous?.connectionId === connection.connectionId ? previous : connection;
+  const changed = stored !== previous;
+  if (changed) connections.set(key, stored);
+  const switchWindow = select || (connected && databaseKey(connected.databaseName) === key);
+  const switched = switchWindow && connected !== stored;
+  if (switched) {
+    connected = stored;
+    if (!opening) publishWindowRead({ ...stored });
+  }
+  if (changed || switched) for (const listener of connectionListeners) listener();
+}
+
 export function rememberDatabaseConnection(connection: DatabaseConnection): void {
-  connected = connection;
-  updateDatabaseConnection(connection);
+  registerConnection(connection, true);
 }
 
 export function updateDatabaseConnection(connection: DatabaseConnection): void {
-  const key = databaseKey(connection.databaseName);
-  if (connected && databaseKey(connected.databaseName) === key) connected = connection;
-  if (connections.get(key)?.connectionId === connection.connectionId) return;
-  connections.set(key, connection);
-  for (const listener of connectionListeners) listener();
+  registerConnection(connection, false);
 }
 
 export function getDatabaseConnection(databaseName: string): DatabaseConnection | undefined {

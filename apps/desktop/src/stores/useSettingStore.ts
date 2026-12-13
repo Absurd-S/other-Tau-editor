@@ -39,6 +39,8 @@ import {
   DEFAULT_TOOL_PERMISSION_MODE,
   type ToolPermissionMode,
 } from "@/services/tool-permission/mode";
+import { suspendWindowReads } from "@/services/command-context";
+import { isMainWindow } from "@/utils/window-role";
 import { useBackendWebsocketStore } from "./useBackendWebsocketStore";
 
 /** 图片生成配置的完整性清洗：损坏结构兜底、剔除无效项、修正失效的当前提供商指向 */
@@ -706,6 +708,9 @@ if (typeof window !== "undefined") {
     if (state.setting === prevSetting) {
       return;
     }
+    // 在业务订阅和 React 重建壳层前停止旧库读取。独立编辑窗口固定使用自己的库。
+    if (state.setting.database.active !== prevSetting.database.active && isMainWindow())
+      suspendWindowReads();
     prevSetting = state.setting;
     const nextPersistedSetting = buildPersistedSettingSnapshot(state.setting);
     const nextPersistedSettingJson = JSON.stringify(nextPersistedSetting);

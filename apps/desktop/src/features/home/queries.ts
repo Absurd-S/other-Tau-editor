@@ -5,7 +5,9 @@
  *          日程 = calendar 命令（getEventsForDay），两者互不相干。
  */
 
-import { useQuery } from "@tanstack/react-query";
+import { useWindowQuery } from "@/hooks/useDatabaseQuery";
+import { useWindowReadConnection } from "@/hooks/useDatabaseCommands";
+import useSettingStore from "@/stores/useSettingStore";
 import { listFlashcardDecks } from "@/commands/flashcard";
 import { getEventsForDay } from "@/commands/calendar";
 import { getCardsByDateRange } from "@/commands/card";
@@ -330,7 +332,9 @@ export function useHomeSnapshot(): {
   loading: boolean;
   refresh(): void;
 } {
-  const query = useQuery({
+  const database = useSettingStore(state => state.setting.database.active);
+  const connection = useWindowReadConnection(database);
+  const query = useWindowQuery(connection, {
     queryKey: ["home", "snapshot"],
     queryFn: () => withSnapshotTimeout(fetchHomeSnapshot(), "今日页快照"),
     staleTime: 60_000,

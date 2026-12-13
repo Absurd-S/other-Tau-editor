@@ -15,10 +15,6 @@ vi.mock("@/stores/useSettingStore", async () => {
     })),
   };
 });
-vi.mock("@/stores/useGlobalStateStore", async () => {
-  const { create } = await import("zustand");
-  return { default: create(() => ({ databaseStatus: {} })) };
-});
 vi.mock("@/commands/library-storage", () => ({
   readLibraryCatalog: async () => ({ libraries: [{ name: "data.db" }, { name: "other.db" }] }),
   readLibraryMoves: async () => ({ operations: [] }),
@@ -77,9 +73,13 @@ vi.mock("@/pages", () => ({}));
 
 import AppShell from "../AppShell";
 import { useShellStore } from "../shellStore";
+import {
+  getWindowReadConnection,
+  rememberDatabaseConnection,
+  suspendWindowReads,
+} from "@/services/command-context";
 import { connectDatabaseByName } from "@/commands/database";
 import useSettingStore from "@/stores/useSettingStore";
-import useGlobalStateStore from "@/stores/useGlobalStateStore";
 import { recordPerfStage } from "@/utils/perf-observer";
 
 let client: QueryClient;
@@ -105,8 +105,10 @@ beforeEach(() => {
       },
     },
   }));
-  useGlobalStateStore.setState({ databaseStatus: {} });
-  vi.mocked(connectDatabaseByName).mockResolvedValue(undefined);
+  suspendWindowReads();
+  vi.mocked(connectDatabaseByName).mockImplementation(async databaseName => {
+    rememberDatabaseConnection({ databaseName, connectionId: databaseName });
+  });
   container = document.createElement("div");
   root = createRoot(container);
 });
@@ -123,7 +125,7 @@ it("缓存库名不变时等待设置就绪，再自动连接并进入页面", a
       </QueryClientProvider>
     )
   );
-  expect(useGlobalStateStore.getState().databaseStatus["data.db"]).toBeUndefined();
+  expect(getWindowReadConnection()).toBeUndefined();
   expect(container.querySelector('[role="progressbar"]')).toBeNull();
   expect(connectDatabaseByName).not.toHaveBeenCalled();
   expect(recordPerfStage).not.toHaveBeenCalled();
@@ -133,7 +135,7 @@ it("缓存库名不变时等待设置就绪，再自动连接并进入页面", a
   });
   expect(connectDatabaseByName).toHaveBeenCalledExactlyOnceWith("data.db");
   expect(container.textContent).toContain("页面已就绪");
-  expect(useGlobalStateStore.getState().databaseStatus["data.db"]).toBe("ready");
+  expect(getWindowReadConnection("data.db")?.connectionId).toBe("data.db");
   expect(recordPerfStage).toHaveBeenCalledWith("startup:database-ready", expect.any(Number));
 });
 
@@ -148,7 +150,7 @@ it("设置已就绪时直接连接，真实连接失败仍显示错误并可重�
     )
   );
   expect(container.textContent).toContain("开库失败");
-  expect(useGlobalStateStore.getState().databaseStatus["data.db"]).toBe("error");
+  expect(getWindowReadConnection()).toBeUndefined();
   expect(recordPerfStage).toHaveBeenCalledWith("startup:database-failed", expect.any(Number));
   expect(recordPerfStage).not.toHaveBeenCalledWith("startup:database-ready", expect.any(Number));
   await act(async () => {
@@ -199,7 +201,10 @@ it("切换库时释放旧网页与返回目标，再连接新库", async ({ onTe
   report("other.db", 42);
   report("data.db", 88);
   expect(container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("42");
-  await act(async () => opening.resolve());
+  await act(async () => {
+    rememberDatabaseConnection({ databaseName: "other.db", connectionId: "other" });
+    opening.resolve();
+  });
   expect(container.textContent).toContain("页面已就绪");
-  expect(useGlobalStateStore.getState().databaseStatus["other.db"]).toBe("ready");
+  expect(getWindowReadConnection("other.db")?.connectionId).toBe("other");
 });

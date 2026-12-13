@@ -5,7 +5,7 @@ import { beforeEach, afterEach, it, expect, vi } from "vitest";
 import useResourceSync from "../useResourceSync";
 import useSettingStore, { ESync } from "@/stores/useSettingStore";
 import { listLocalSkipDownloads, addLocalSkipDownloads } from "@/commands";
-import { invokingCommandScope } from "@/services/command-context";
+import { invokingCommandScope, rememberDatabaseConnection } from "@/services/command-context";
 
 const wire = vi.hoisted(() => ({
   read: vi.fn(),
@@ -53,6 +53,7 @@ const gate = () => {
 };
 beforeEach(async () => {
   vi.clearAllMocks();
+  rememberDatabaseConnection({ databaseName: "A.db", connectionId: "A-1" });
   useSettingStore.setState({
     setting: {
       ...original,
@@ -129,6 +130,7 @@ it("A的迟到回执不会清除B的进行中状态，切库后B可独立启动�
         setting: { ...state.setting, database: { ...state.setting.database, active: "B.db" } },
       }))
     );
+    act(() => rememberDatabaseConnection({ databaseName: "B.db", connectionId: "B-1" }));
     await vi.waitFor(() => expect(hook.progress.currentFile).toBe("B.db"));
     await act(async () => {
       b = hook.run("sync");
@@ -193,6 +195,7 @@ it("切库后排除名单的迟到读取与写入回执均不污染当前库", a
         setting: { ...state.setting, database: { ...state.setting.database, active: "B.db" } },
       }))
     );
+    act(() => rememberDatabaseConnection({ databaseName: "B.db", connectionId: "B-1" }));
     await vi.waitFor(() =>
       expect(hook.localSkipDownloads.map(item => item.fileName)).toEqual(["b-only.pdf"])
     );

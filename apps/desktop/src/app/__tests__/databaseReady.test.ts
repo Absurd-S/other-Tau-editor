@@ -10,18 +10,19 @@ vi.mock("@/stores/useSettingStore", async () => {
     })),
   };
 });
-vi.mock("@/stores/useGlobalStateStore", async () => {
-  const { create } = await import("zustand");
-  return { default: create(() => ({ databaseStatus: {} })) };
-});
 
 import { connectDatabaseByName } from "@/commands/database";
+import { getWindowReadConnection, rememberDatabaseConnection } from "@/services/command-context";
 import { queryClient } from "@/queryClient";
 import useSettingStore from "@/stores/useSettingStore";
 import { ensureDatabaseReady } from "../databaseReady";
 
 beforeEach(() => {
-  vi.mocked(connectDatabaseByName).mockReset().mockResolvedValue(undefined);
+  vi.mocked(connectDatabaseByName)
+    .mockReset()
+    .mockImplementation(async databaseName => {
+      rememberDatabaseConnection({ databaseName, connectionId: "new-connection" });
+    });
   useSettingStore.setState(state => ({
     setting: {
       ...state.setting,
@@ -70,6 +71,22 @@ it("切库前的在途查询迟到不会覆盖新库缓存", async () => {
   await oldRequest;
   expect(await newRequest).toEqual(["新库数据"]);
   expect(queryClient.getQueryData(key)).toEqual(["新库数据"]);
+});
+
+it("同名库旧开库请求迟到，不能清理新缓存或重新放开失败的读取", async () => {
+  const pending = Promise.withResolvers<void>();
+  vi.mocked(connectDatabaseByName).mockReturnValueOnce(pending.promise);
+  const old = ensureDatabaseReady();
+  vi.mocked(connectDatabaseByName).mockRejectedValueOnce(new Error("cannot open"));
+  expect(await ensureDatabaseReady()).toBe(false);
+  queryClient.setQueryData(["current"], 1);
+  rememberDatabaseConnection({ databaseName: "new.db", connectionId: "old" });
+  pending.resolve();
+  expect(await old).toBe(false);
+  expect(getWindowReadConnection()).toBeUndefined();
+  expect(queryClient.getQueryData(["current"])).toBe(1);
+  expect(await ensureDatabaseReady()).toBe(true);
+  expect(getWindowReadConnection()?.connectionId).toBe("new-connection");
 });
 
 it("已经过期的连接结果不能清除当前库缓存", async () => {

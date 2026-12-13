@@ -11,12 +11,9 @@ import { withModule } from "@/commands/module-init";
 import { on } from "@/electron";
 import {
   bindDatabaseCommands,
-  getDatabaseConnection,
-  getWindowDatabaseConnection,
-  subscribeDatabaseConnections,
+  getWindowReadConnection,
+  subscribeWindowReads,
 } from "@/services/command-context";
-import useGlobalStateStore from "./useGlobalStateStore";
-import useSettingStore from "./useSettingStore";
 import type { DatabaseConnection } from "@/types/database-connection";
 import { DEFAULT_COLLABORATION_URL, type CollaborationState } from "@tau/collaboration";
 
@@ -56,15 +53,7 @@ function connect() {
     }
   );
   const load = () => {
-    const { inited, setting } = useSettingStore.getState();
-    const active = setting.database.active;
-    const known =
-      inited && useGlobalStateStore.getState().databaseStatus[active] === "ready"
-        ? getDatabaseConnection(active)
-        : undefined;
-    const next =
-      known?.connectionId === getWindowDatabaseConnection()?.connectionId ? known : undefined;
-    if (connection?.connectionId === next?.connectionId) return;
+    const next = getWindowReadConnection();
     connection = next;
     const requestRevision = ++revision;
     useCollaborationStore.setState({
@@ -91,9 +80,7 @@ function connect() {
         });
       });
   };
-  useSettingStore.subscribe(load);
-  useGlobalStateStore.subscribe(load);
-  subscribeDatabaseConnections(load);
+  subscribeWindowReads(load);
   load();
 }
 

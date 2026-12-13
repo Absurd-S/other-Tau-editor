@@ -9,7 +9,7 @@ export default defineConfig({
   ...base,
   test: {
     ...base.test,
-    include: ["src-electron/eval/**/*.eval.test.ts"],
+    include: ["src-electron/eval/**/*.eval.test.{ts,tsx}"],
     // 覆盖 base 的 exclude（其中排除了 src-electron/eval/**），仅保留默认排除项
     exclude: configDefaults.exclude,
   },

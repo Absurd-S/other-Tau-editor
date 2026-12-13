@@ -2,9 +2,10 @@
  * 知识地图数据：离线地图 + 节点展示信息，由主进程 knowledge-map:get 返回。
  */
 
-import { useQuery, type QueryClient } from "@tanstack/react-query";
+import { type QueryClient } from "@tanstack/react-query";
 import { getKnowledgeMap, type KnowledgeMapPayload } from "@/commands/knowledge-map";
-import useGlobalStateStore from "@/stores/useGlobalStateStore";
+import { useWindowReadConnection } from "@/hooks/useDatabaseCommands";
+import { useWindowQuery } from "@/hooks/useDatabaseQuery";
 import useSettingStore from "@/stores/useSettingStore";
 import { recordPerfStage } from "@/utils/perf-observer";
 
@@ -34,8 +35,8 @@ const KNOWLEDGE_MAP_POLL_MS = 3000;
 
 export function useKnowledgeMap(enabled: boolean) {
   const databaseName = useSettingStore(state => state.setting.database.active);
-  const ready = useGlobalStateStore(state => state.databaseStatus[databaseName] === "ready");
-  return useQuery<KnowledgeMapPayload | null>({
+  const connection = useWindowReadConnection(databaseName);
+  return useWindowQuery<KnowledgeMapPayload | null>(connection, {
     queryKey: knowledgeMapKey(databaseName),
     queryFn: async () => {
       if (typeof window === "undefined" || !window.electron) return null;
@@ -48,7 +49,7 @@ export function useKnowledgeMap(enabled: boolean) {
         return null;
       }
     },
-    enabled: enabled && Boolean(databaseName) && ready,
+    enabled,
     // 每次进入地图页重新对账（新写的内容落位），不做窗口聚焦刷新：地图变动不该在用户看着时跳
     staleTime: 0,
     refetchOnWindowFocus: false,

@@ -5,7 +5,12 @@ import {
 import type { QueryClient, QueryFunctionContext, UseQueryOptions } from "@tanstack/react-query";
 import type { DatabaseConnection } from "@/types/database-connection";
 import type { DatabaseReadReceipt, DatabaseReplicaNotice } from "../../shared/database-reads";
-import { bindDatabaseCommands, getDatabaseConnection } from "./command-context";
+import { CancelledError } from "@tanstack/react-query";
+import {
+  bindDatabaseCommands,
+  getDatabaseConnection,
+  getWindowReadConnection,
+} from "./command-context";
 
 interface ReadState {
   readonly connection: DatabaseConnection;
@@ -97,6 +102,27 @@ export function refreshDatabaseQueries(
 export type DatabaseQueryOptions<C extends object, T> = Omit<UseQueryOptions<T>, "queryFn"> & {
   queryFn(commands: C, context: QueryFunctionContext): T | Promise<T>;
 };
+
+/** 只包裹当前窗口的读取。已捕获的写命令和后台任务继续使用原连接。 */
+export async function readForWindow<T>(
+  connection: DatabaseConnection | undefined,
+  read: (connection: DatabaseConnection) => Promise<T> | T
+): Promise<T> {
+  if (!connection || connection !== getWindowReadConnection())
+    throw new CancelledError({ revert: true });
+  const verify = () => {
+    if (connection !== getWindowReadConnection()) throw new CancelledError({ revert: true });
+  };
+  let value: T;
+  try {
+    value = await read(connection);
+  } catch (error) {
+    verify();
+    throw error;
+  }
+  verify();
+  return value;
+}
 
 export function databaseQueryFunction<C extends object, T, Context extends QueryFunctionContext>(
   client: QueryClient,

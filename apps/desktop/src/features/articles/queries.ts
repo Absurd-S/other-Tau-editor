@@ -9,13 +9,12 @@
  */
 
 import {
-  keepPreviousData,
+  skipToken,
   useInfiniteQuery,
   useQueryClient,
   type QueryFunctionContext,
 } from "@tanstack/react-query";
 import {
-  getArticlePage,
   getArticleTagCounts,
   createArticle,
   deleteArticle,
@@ -31,9 +30,9 @@ import { clampText, richTextPlainText } from "@tau/shared/rich-text-text";
 import type { ArticlePageItem, ArticlePageSort, IArticle } from "@/types";
 import type { ArticleMonthSection } from "./types";
 import { articleCommands } from "@/commands/contracts/article";
-import { useDatabaseConnectionId } from "@/hooks/useDatabaseCommands";
+import { useDatabaseConnectionId, useWindowReadConnection } from "@/hooks/useDatabaseCommands";
 import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
-import { databaseQueryFunction } from "@/services/database-query";
+import { databaseQueryFunction, readForWindow } from "@/services/database-query";
 
 /** 每页条数：网格卡高、列表行矮，列表一页要多取才填得满首屏 */
 export const ARTICLE_PAGE_SIZE = { grid: 12, list: 30 } as const;
@@ -95,7 +94,8 @@ export function useArticleFeed({
   refresh(): void;
 } {
   const databaseName = useSettingStore(state => state.setting.database.active);
-  const connectionId = useDatabaseConnectionId(databaseName);
+  const connection = useWindowReadConnection(databaseName);
+  const connectionId = connection?.connectionId;
   const client = useQueryClient();
   const queryKey = [
     "articles",
@@ -111,19 +111,13 @@ export function useArticleFeed({
     commands: typeof articleCommands,
     { pageParam }: QueryFunctionContext<typeof queryKey, number>
   ) => commands.listPage.call(pageParam, pageSize, tag || undefined, keyword || undefined, sort);
+  const loadPage =
+    connection &&
+    databaseQueryFunction(client, connection, articleCommands, { queryKey }, readPage);
   const query = useInfiniteQuery({
     queryKey,
-    queryFn: connectionId
-      ? databaseQueryFunction(
-          client,
-          { databaseName, connectionId },
-          articleCommands,
-          { queryKey },
-          readPage
-        )
-      : ({ pageParam }) =>
-          getArticlePage(pageParam, pageSize, tag || undefined, keyword || undefined, sort),
-    enabled: Boolean(databaseName),
+    queryFn: loadPage ? context => readForWindow(connection, () => loadPage(context)) : skipToken,
+    enabled: Boolean(connection),
     initialPageParam: 0,
     getNextPageParam: (lastPage, allPages) => {
       const loaded = allPages.reduce((sum, page) => sum + page.items.length, 0);
@@ -132,7 +126,12 @@ export function useArticleFeed({
     staleTime: 60_000,
     refetchOnWindowFocus: true,
     // 换标签 / 搜索词时先留着旧列表，新结果到了再替换：页面不闪回 Loading、搜索框不失焦
-    placeholderData: keepPreviousData,
+    placeholderData: connection
+      ? (previous, query) =>
+          query?.queryKey[3] === connectionId && query?.queryKey[2] === databaseName
+            ? previous
+            : undefined
+      : undefined,
   });
   const pages = query.data?.pages ?? [];
   return {

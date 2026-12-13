@@ -17,14 +17,17 @@ on("database:sync-reconnected", (_event, connection: DatabaseConnection) => {
 });
 
 function finishConnection(
-  request: number,
+  request: number | undefined,
   previous: DatabaseConnection | undefined,
   response: DatabaseConnection
 ) {
-  if (request !== connecting) return;
+  if (request !== undefined && request !== connecting) return;
   const latest = getDatabaseConnection(response.databaseName);
   // 重连广播可能先于旧 IPC 响应到达，不能把已发布的新身份改回去。
-  rememberDatabaseConnection(latest && latest !== previous ? latest : response);
+  const next = latest && latest !== previous ? latest : response;
+  // 后台重连只更新原库的连接，不接管正在切换的窗口。
+  if (request === undefined) updateDatabaseConnection(next);
+  else rememberDatabaseConnection(next);
 }
 
 type ConnectDatabaseOptions = {
@@ -52,7 +55,7 @@ export const connectDatabaseByName = async (
   options?: boolean | ConnectDatabaseOptions
 ) => {
   const { force, mode, source } = normalizeOptions(options);
-  const request = ++connecting;
+  const request = source ? undefined : ++connecting;
   const previous = getDatabaseConnection(databaseName);
   const connection = await withModule("local-content", () =>
     withModule("whiteboard-documents", () =>
@@ -66,7 +69,7 @@ export const reconnectDatabaseFast = async (
   databaseName: string,
   source?: DatabaseConnectSource
 ) => {
-  const request = ++connecting;
+  const request = source ? undefined : ++connecting;
   const previous = getDatabaseConnection(databaseName);
   const connection = await invoke<DatabaseConnection>(
     "reconnect-database-fast",

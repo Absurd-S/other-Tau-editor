@@ -24,6 +24,7 @@ import {
 import {
   invokingCommandScope,
   rememberDatabaseConnection,
+  suspendWindowReads,
 } from "../../../src/services/command-context";
 import { invoke } from "../../../src/electron";
 import type { DatabaseConnection } from "../../../src/types/database-connection";
@@ -38,7 +39,6 @@ import { useCalendarCatalog, useTodoSchedules } from "../../../src/features/sche
 
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
-vi.mock("@/hooks/useDatabaseConnected", () => ({ default: () => true }));
 vi.mock("@/stores/useSettingStore", async () => {
   const { create } = await import("zustand");
   return { default: create(() => ({ setting: { database: { active: "a.db" } } })) };
@@ -376,6 +376,8 @@ it("真实增量接收自动通知依赖查询，原输入、焦点、选区和�
   await exchange(left, right);
   const { scope } = source("a.db", right.driver.db),
     cache = client();
+  const opening = suspendWindowReads();
+  rememberDatabaseConnection(scope);
   const statement = right.driver.db.prepare("SELECT title FROM notes ORDER BY title");
   handlers.set("read-notes", () => statement.all());
   cleanup.push(
@@ -412,6 +414,10 @@ it("真实增量接收自动通知依赖查询，原输入、焦点、选区和�
       </QueryClientProvider>
     )
   );
+  expect(ipc.invoke.mock.calls.some(([channel]) => channel === "read-notes")).toBe(false);
+  act(() => {
+    opening.resume(scope.databaseName);
+  });
   await act(async () => vi.waitFor(() => expect(rootElement.textContent).toContain("原待办")));
   const input = rootElement.querySelector("input");
   if (!input) throw new Error("draft input missing");

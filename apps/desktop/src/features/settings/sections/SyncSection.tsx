@@ -6,9 +6,9 @@ import { formatDatabaseSyncStatus, type DatabaseSyncStatus } from "@tau/shared/s
 import type { LargeFileCandidate } from "@tau/shared/sync-large-files";
 import { syncCount, syncDisplayContext, syncTranslator, useSyncI18n } from "../sync/i18n";
 import { formatSyncFileSize } from "../sync/format";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMemoizedFn } from "ahooks";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Cloud, CloudOff, CloudUpload, Download, RefreshCw, Square } from "lucide-react";
 import { localDatabaseVersion } from "@tau/db-schema/sync-protocol";
 import { syncProviderSupportsRealtime } from "@tau/plugins/provider-host";
@@ -45,10 +45,9 @@ import {
   syncReplicaNow,
   writeReplicaSchedule,
 } from "@/commands/library-storage";
-import {
-  getWindowDatabaseConnection,
-  subscribeDatabaseConnections,
-} from "@/services/command-context";
+import { getWindowReadConnection } from "@/services/command-context";
+import { useWindowQuery } from "@/hooks/useDatabaseQuery";
+import { useWindowReadConnection } from "@/hooks/useDatabaseCommands";
 import { selectSyncProvider } from "@/services/storage-providers";
 import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
 import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
@@ -103,27 +102,18 @@ export function SyncSection() {
   const isConfigured = isSyncConfigured(active, sync);
   // 启用意图先于异步激活完成，检查与同步必须等待当前窗口的插件就绪。
   const isReady = isConfigured && pluginEnabled && pluginState === "active";
-  const connection = useSyncExternalStore(
-    subscribeDatabaseConnections,
-    getWindowDatabaseConnection
-  );
-  const controlScope: LibraryFileScope = {
-    databaseName: connection?.databaseName ?? database.active,
-    connectionId: connection?.connectionId ?? "",
-  };
-  const activeControl =
-    !!connection &&
-    connection.databaseName.replace(/\.db$/, "") === database.active.replace(/\.db$/, "");
+  const connection = useWindowReadConnection(database.active);
+  const controlScope: LibraryFileScope = connection ?? { databaseName: database.active };
+  const activeControl = Boolean(connection);
   const controlKey = useMemo(
     () => ["settings", "sync", "automatic", controlScope.databaseName, controlScope.connectionId],
     [controlScope.databaseName, controlScope.connectionId]
   );
-  const automatic = useQuery({
+  const automatic = useWindowQuery(connection, {
     queryKey: controlKey,
-    queryFn: () => readReplicaControl(controlScope),
+    queryFn: scope => readReplicaControl(scope),
     retry: false,
     refetchInterval: 1000,
-    enabled: activeControl,
   });
   useEffect(() => {
     if (!activeControl) return;
@@ -146,21 +136,13 @@ export function SyncSection() {
     controlScope.databaseName,
     controlScope.connectionId,
   ];
-  const scheduleQuery = useQuery({
+  const scheduleQuery = useWindowQuery(connection, {
     queryKey: scheduleKey,
-    queryFn: () => readReplicaSchedule(controlScope),
+    queryFn: scope => readReplicaSchedule(scope),
     retry: false,
-    enabled: activeControl,
   });
   const schedule = scheduleQuery.isSuccess ? scheduleQuery.data : undefined;
-  const isCurrentScope = (scope: LibraryFileScope) => {
-    const current = getWindowDatabaseConnection();
-    return Boolean(
-      current &&
-      current.databaseName === scope.databaseName &&
-      current.connectionId === scope.connectionId
-    );
-  };
+  const isCurrentScope = (scope: LibraryFileScope) => getWindowReadConnection() === scope;
   const configureSchedule = useMutation({
     mutationFn: (input: {
       config: ReplicaSyncConfiguration;
@@ -228,7 +210,7 @@ export function SyncSection() {
     retireActor?: string,
     collection?: MainReplicaControlRequest["collection"]
   ) => {
-    if (inFlight.current.has(controlOwner)) return;
+    if (!isCurrentScope(controlScope) || inFlight.current.has(controlOwner)) return;
     inFlight.current.add(controlOwner);
     setControlPending(new Set(inFlight.current));
     control.mutate({
@@ -261,7 +243,7 @@ export function SyncSection() {
     sync.plugin?.id ?? "",
     JSON.stringify(storedConfig ?? null),
   ];
-  const remoteQuery = useQuery({
+  const remoteQuery = useWindowQuery(connection, {
     queryKey: remoteKey,
     queryFn: getRemoteDatabaseVersion,
     enabled: isReady && legacyAllowed,

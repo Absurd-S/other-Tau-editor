@@ -7,7 +7,6 @@ vi.mock("@/stores/useSettingStore", async () => {
   const { create } = await import("zustand");
   return { default: create(() => ({ setting: { database: { active: "a.db" } } })) };
 });
-vi.mock("@/hooks/useDatabaseConnected", () => ({ default: () => true }));
 
 const invoke = vi.fn();
 const listeners = new Map<string, (...args: unknown[]) => void>();
@@ -181,9 +180,13 @@ it("下载覆盖同名资料库后，已挂载的日程、闪卡和测验自动�
 it("其他窗口的覆盖广播更新对应库，不切换本窗口活动连接；重复通知不重复加载", async () => {
   await mount();
   await waitForRevision("before");
-  connections.rememberDatabaseConnection({ databaseName: "b.db", connectionId: "other-window" });
+  const before = accepted;
+  act(() =>
+    connections.rememberDatabaseConnection({ databaseName: "b.db", connectionId: "other-window" })
+  );
   await replace("after", true);
-  await waitForRevision("after");
+  expect(accepted).toBe(before);
+  expect(connections.getDatabaseConnection("a")?.connectionId).toBe("after");
   expect(connections.currentCommandScope()).toEqual({
     databaseName: "b.db",
     connectionId: "other-window",
@@ -193,6 +196,29 @@ it("其他窗口的覆盖广播更新对应库，不切换本窗口活动连接�
   await act(async () => listeners.get("database:sync-reconnected")?.(null, previous));
   expect(connections.getDatabaseConnection("a.db")).toBe(previous);
   expect(accepted).toBe(calls);
+  if (!previous) throw new Error("缺少已更新的 A 库连接");
+  act(() => connections.rememberDatabaseConnection(previous));
+  await waitForRevision("after");
+  expect(rejected).toBe(0);
+});
+
+it("切回曾打开的库也要等待本次连接就绪，旧请求不能恢复读取", async () => {
+  const first = connections.suspendWindowReads();
+  await mount();
+  expect(accepted).toBe(0);
+  const current = connections.suspendWindowReads();
+  act(() =>
+    connections.rememberDatabaseConnection({ databaseName: "a.db", connectionId: revision })
+  );
+  expect(first.resume("a")).toBe(false);
+  await act(async () => {
+    await client.invalidateQueries();
+  });
+  expect(accepted).toBe(0);
+  act(() => {
+    expect(current.resume("a")).toBe(true);
+  });
+  await waitForRevision("before");
   expect(rejected).toBe(0);
 });
 

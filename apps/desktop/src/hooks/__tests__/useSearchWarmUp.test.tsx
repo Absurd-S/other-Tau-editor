@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import useSearchWarmUp from "../useSearchWarmUp";
 import { embeddingModelHealth, isEmbeddingModelDownloaded } from "@/commands/embedding-model";
-import useGlobalStateStore from "@/stores/useGlobalStateStore";
+import { suspendWindowReads, rememberDatabaseConnection } from "@/services/command-context";
 import useSettingStore from "@/stores/useSettingStore";
 import { searchContent } from "@/utils/search";
 
@@ -44,8 +44,10 @@ const HookHarness = () => {
 
 describe("useSearchWarmUp", () => {
   const initialSetting = structuredClone(useSettingStore.getState().setting);
-  const initialDatabaseStatus = {
-    ...useGlobalStateStore.getState().databaseStatus,
+  let opening: ReturnType<typeof suspendWindowReads>;
+  const ready = () => {
+    rememberDatabaseConnection({ databaseName: "data.db", connectionId: "current" });
+    opening.resume("data.db");
   };
 
   let container: HTMLDivElement;
@@ -70,10 +72,7 @@ describe("useSearchWarmUp", () => {
         },
       },
     }));
-    useGlobalStateStore.setState(state => ({
-      ...state,
-      databaseStatus: {},
-    }));
+    opening = suspendWindowReads();
   });
 
   afterEach(() => {
@@ -87,20 +86,10 @@ describe("useSearchWarmUp", () => {
       ...state,
       setting: structuredClone(initialSetting),
     }));
-    useGlobalStateStore.setState(state => ({
-      ...state,
-      databaseStatus: { ...initialDatabaseStatus },
-    }));
   });
 
   it("数据库未 ready 时不会提前触发预热搜索", async () => {
-    useGlobalStateStore.setState(state => ({
-      ...state,
-      databaseStatus: {
-        ...state.databaseStatus,
-        "data.db": "connecting",
-      },
-    }));
+    opening = suspendWindowReads();
 
     await act(async () => {
       root.render(<HookHarness />);
@@ -113,13 +102,7 @@ describe("useSearchWarmUp", () => {
   });
 
   it("数据库 ready 后先预热模型，再执行一次真实搜索", async () => {
-    useGlobalStateStore.setState(state => ({
-      ...state,
-      databaseStatus: {
-        ...state.databaseStatus,
-        "data.db": "connecting",
-      },
-    }));
+    opening = suspendWindowReads();
 
     await act(async () => {
       root.render(<HookHarness />);
@@ -129,13 +112,7 @@ describe("useSearchWarmUp", () => {
     expect(searchContent).not.toHaveBeenCalled();
 
     await act(async () => {
-      useGlobalStateStore.setState(state => ({
-        ...state,
-        databaseStatus: {
-          ...state.databaseStatus,
-          "data.db": "ready",
-        },
-      }));
+      ready();
       await flushPromises();
     });
 
@@ -163,13 +140,7 @@ describe("useSearchWarmUp", () => {
       .mockRejectedValueOnce(new Error("No database name found"))
       .mockResolvedValueOnce([]);
 
-    useGlobalStateStore.setState(state => ({
-      ...state,
-      databaseStatus: {
-        ...state.databaseStatus,
-        "data.db": "ready",
-      },
-    }));
+    ready();
 
     await act(async () => {
       root.render(<HookHarness />);
@@ -181,23 +152,11 @@ describe("useSearchWarmUp", () => {
     expect(searchContent).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      useGlobalStateStore.setState(state => ({
-        ...state,
-        databaseStatus: {
-          ...state.databaseStatus,
-          "data.db": "reconnecting",
-        },
-      }));
+      opening = suspendWindowReads();
     });
 
     await act(async () => {
-      useGlobalStateStore.setState(state => ({
-        ...state,
-        databaseStatus: {
-          ...state.databaseStatus,
-          "data.db": "ready",
-        },
-      }));
+      ready();
       await flushPromises();
     });
 

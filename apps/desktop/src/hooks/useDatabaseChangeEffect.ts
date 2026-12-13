@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import useGlobalStateStore from "@/stores/useGlobalStateStore";
+import { useWindowReadConnection } from "./useDatabaseCommands";
 import useSettingStore from "@/stores/useSettingStore";
 
 /**
@@ -30,12 +30,10 @@ import useSettingStore from "@/stores/useSettingStore";
  */
 export const useDatabaseChangeEffect = (
   callback: () => void | Promise<void>,
-  deps: React.DependencyList = [],
+  deps: React.DependencyList = []
 ) => {
-  const database = useSettingStore((state) => state.setting.database.active);
-  const databaseStatus = useGlobalStateStore(
-    (state) => state.databaseStatus[database],
-  );
+  const database = useSettingStore(state => state.setting.database.active);
+  const connection = useWindowReadConnection(database);
   const callbackRef = useRef(callback);
 
   // 保持回调函数的最新引用
@@ -44,12 +42,12 @@ export const useDatabaseChangeEffect = (
   }, [callback]);
 
   useEffect(() => {
-    if (database && databaseStatus === "ready") {
+    if (connection) {
       const execute = async () => {
         await callbackRef.current();
       };
       execute();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [databaseStatus, database, ...deps]);
+  }, [connection, ...deps]);
 };

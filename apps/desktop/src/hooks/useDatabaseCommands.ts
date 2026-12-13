@@ -3,7 +3,13 @@ import {
   bindDatabaseCommands,
   getDatabaseConnection,
   subscribeDatabaseConnections,
+  getWindowReadConnection,
+  subscribeWindowReads,
 } from "@/services/command-context";
+
+export function useWindowReadConnection(databaseName: string) {
+  return useSyncExternalStore(subscribeWindowReads, () => getWindowReadConnection(databaseName));
+}
 
 /** 页面跟随连接代次重建命令；已经交给异步操作的旧命令仍固定原连接。 */
 export function useDatabaseCommands<T extends object>(commands: T, databaseName: string) {

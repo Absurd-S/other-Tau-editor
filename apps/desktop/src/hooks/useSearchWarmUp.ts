@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { embeddingModelHealth, isEmbeddingModelDownloaded } from "@/commands/embedding-model";
 import useEmbeddingConfig from "@/hooks/useEmbeddingConfig";
-import useGlobalStateStore from "@/stores/useGlobalStateStore";
+import { useWindowReadConnection } from "./useDatabaseCommands";
 import useSettingStore from "@/stores/useSettingStore";
 import { searchContent } from "@/utils/search";
 import { beginPerfOperation, runWithPerfTrace } from "@/utils/perf-trace";
@@ -16,14 +16,12 @@ const isMainWindow = () =>
 const useSearchWarmUp = () => {
   const modelInfo = useEmbeddingConfig();
   const activeDatabase = useSettingStore(state => state.setting.database.active);
-  const databaseStatus = useGlobalStateStore(state =>
-    activeDatabase ? state.databaseStatus[activeDatabase] : undefined
-  );
+  const connection = useWindowReadConnection(activeDatabase);
   const warmedKeysRef = useRef<Set<string>>(new Set());
   const warmingKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (!activeDatabase || databaseStatus !== "ready" || !isMainWindow()) {
+    if (!activeDatabase || !connection || !isMainWindow()) {
       return;
     }
 
@@ -106,7 +104,7 @@ const useSearchWarmUp = () => {
     return () => {
       cancelled = true;
     };
-  }, [activeDatabase, databaseStatus, modelInfo]);
+  }, [activeDatabase, connection, modelInfo]);
 };
 
 export default useSearchWarmUp;

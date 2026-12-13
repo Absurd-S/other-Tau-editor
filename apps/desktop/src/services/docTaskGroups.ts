@@ -8,7 +8,6 @@ import type { DocTaskGroupsService } from "@/editor-extensions/doc-tasks/service
 import { emitTodoMutation, TODO_MUTATION_ACTIONS } from "@/mcp/todo/mutation";
 import { subscribeTodoMutationEvent } from "@/mcp/todo/events";
 import { TONE_OPTIONS, groupDotClass } from "@/utils/groupTone";
-import useSettingStore from "@/stores/useSettingStore";
 import type { TodoGroup } from "@/types";
 import { getDocTaskGroups } from "@/commands/doc-tasks";
 import type { DocTaskGroup } from "@/entity/doc-tasks";
@@ -17,10 +16,9 @@ import { on } from "@/electron";
 import type { DatabaseReplicaNotice } from "../../shared/database-reads";
 import {
   bindDatabaseCommands,
-  getDatabaseConnection,
-  getWindowDatabaseConnection,
+  getWindowReadConnection,
+  subscribeWindowReads,
 } from "./command-context";
-import useGlobalStateStore from "@/stores/useGlobalStateStore";
 
 const EMPTY_GROUPS: Array<TodoGroup & DocTaskGroup> = [];
 interface GroupCache {
@@ -29,37 +27,19 @@ interface GroupCache {
   revision: number;
   loading: Promise<void> | null;
 }
-const caches = new Map<string, GroupCache>();
 const listeners = new Set<() => void>();
-const activeDatabase = () => useSettingStore.getState().setting.database.active;
-function cacheFor(database: string): GroupCache {
-  let cache = caches.get(database);
-  if (!cache) {
-    cache = { groups: EMPTY_GROUPS, loaded: false, revision: 0, loading: null };
-    caches.set(database, cache);
-  }
-  return cache;
-}
-
+const cache: GroupCache = { groups: EMPTY_GROUPS, loaded: false, revision: 0, loading: null };
 const notify = () => listeners.forEach(listener => listener());
 
 function refresh() {
-  const database = activeDatabase();
-  const connection = getWindowDatabaseConnection();
-  // 活动库设置先于主进程连接切换；窗口仍绑定旧库时等 ready 通知。
-  if (!connection || connection.databaseName.replace(/\.db$/, "") !== database.replace(/\.db$/, ""))
-    return;
-  const cache = cacheFor(database);
+  const connection = getWindowReadConnection();
+  if (!connection) return;
+  const database = connection.databaseName;
   const revision = ++cache.revision;
   const commands = bindDatabaseCommands({ listTodoGroups }, connection);
   cache.loading = Promise.all([commands.listTodoGroups(), getDocTaskGroups(database)])
     .then(([next, metadata]) => {
-      if (
-        activeDatabase() !== database ||
-        cache.revision !== revision ||
-        getWindowDatabaseConnection()?.connectionId !== connection.connectionId
-      )
-        return;
+      if (cache.revision !== revision) return;
       const aliases = new Map(metadata.map(group => [group.id, group]));
       cache.groups = next
         .filter(g => !g.isSystem && !g.isArchived)
@@ -73,6 +53,7 @@ function refresh() {
       notify();
     })
     .catch(error => {
+      if (cache.revision !== revision) return;
       // 失败时缓存不会标记 loaded，list() 每次渲染都会重试；不留痕时只看到项目列表是空的。
       // 按库节流，省略的条数随汇总写出
       logThrottled(
@@ -94,11 +75,8 @@ function ensureSubscribed() {
   if (subscribed) return;
   subscribed = true;
   on("database:replica-committed", (_event, notice: DatabaseReplicaNotice) => {
-    const database = activeDatabase(),
-      connection = getDatabaseConnection(database);
     if (
-      notice.databaseName.replace(/\.db$/, "") === database.replace(/\.db$/, "") &&
-      connection?.connectionId === notice.connectionId &&
+      getWindowReadConnection(notice.databaseName)?.connectionId === notice.connectionId &&
       notice.tables.some(table =>
         ["todo_group", "doc_task_group_names", "entity_identities"].includes(table)
       )
@@ -108,28 +86,19 @@ function ensureSubscribed() {
   subscribeTodoMutationEvent(event => {
     if (event.entityType === "group") void refresh();
   });
-  useSettingStore.subscribe((state, previous) => {
-    if (state.setting.database.active !== previous.setting.database.active) {
-      cacheFor(previous.setting.database.active).revision++;
-      const cache = cacheFor(activeDatabase());
-      cache.groups = EMPTY_GROUPS;
-      cache.loaded = false;
-      cache.loading = null;
-      notify();
-      void refresh();
-    }
-  });
-  useGlobalStateStore.subscribe((state, previous) => {
-    const database = activeDatabase();
-    if (state.databaseStatus[database] === "ready" && previous.databaseStatus[database] !== "ready")
-      void refresh();
+  subscribeWindowReads(() => {
+    cache.revision++;
+    cache.groups = EMPTY_GROUPS;
+    cache.loaded = false;
+    cache.loading = null;
+    void refresh();
+    notify();
   });
 }
 
 export const desktopDocTaskGroups: DocTaskGroupsService = {
   list() {
     ensureSubscribed();
-    const cache = cacheFor(activeDatabase());
     if (!cache.loaded && !cache.loading) void refresh();
     return cache.groups;
   },
@@ -139,16 +108,17 @@ export const desktopDocTaskGroups: DocTaskGroupsService = {
     return () => listeners.delete(listener);
   },
   async create(title) {
-    const database = activeDatabase();
-    const cache = cacheFor(database);
+    ensureSubscribed();
+    const connection = getWindowReadConnection();
+    if (!connection) throw new Error("资料库尚未就绪");
     const revision = cache.revision;
-    const commands = bindDatabaseCommands({ createTodoGroup }, { databaseName: database });
+    const commands = bindDatabaseCommands({ createTodoGroup }, connection);
     const group = await commands.createTodoGroup({ title, color: TONE_OPTIONS[4].color });
-    if (activeDatabase() !== database || cache.revision !== revision)
-      throw new Error("项目数据已变化，请重新补全");
-    const metadata = (await getDocTaskGroups(database)).find(item => item.id === group.id);
-    if (activeDatabase() !== database || cache.revision !== revision)
-      throw new Error("项目数据已变化，请重新补全");
+    if (cache.revision !== revision) throw new Error("项目数据已变化，请重新补全");
+    const metadata = (await getDocTaskGroups(connection.databaseName)).find(
+      item => item.id === group.id
+    );
+    if (cache.revision !== revision) throw new Error("项目数据已变化，请重新补全");
     const prepared = { ...group, createdAt: group.createTime, reference: metadata?.reference };
     emitTodoMutation({
       source: "doc-tasks",
@@ -166,7 +136,7 @@ export const desktopDocTaskGroups: DocTaskGroupsService = {
     };
   },
   dotClass(groupId) {
-    const group = cacheFor(activeDatabase()).groups.find(g => g.id === groupId);
+    const group = cache.groups.find(g => g.id === groupId);
     return group ? groupDotClass(group.color) : "";
   },
 };

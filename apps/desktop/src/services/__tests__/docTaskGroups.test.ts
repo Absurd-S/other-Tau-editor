@@ -1,12 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-type ConnectionState = { databaseStatus: Record<string, string> };
 const state = vi.hoisted(() => ({
   database: "a",
   replica: undefined as ((event: unknown, notice: unknown) => void) | undefined,
-  readyListener: undefined as
-    | ((next: ConnectionState, previous: ConnectionState) => void)
-    | undefined,
-  settingListener: undefined as ((next: any, previous: any) => void) | undefined,
   list: vi.fn(async () => [] as any[]),
   metadata: vi.fn(async () => [] as any[]),
   create: vi.fn(async () => ({ id: 1, title: "新项目", createTime: 1 })),
@@ -24,49 +19,26 @@ vi.mock("@/mcp/todo/mutation", () => ({
   TODO_MUTATION_ACTIONS: { CREATE_GROUP: "create-group" },
 }));
 vi.mock("@/mcp/todo/events", () => ({ subscribeTodoMutationEvent: () => () => {} }));
-vi.mock("@/stores/useSettingStore", () => ({
-  default: {
-    getState: () => ({ setting: { database: { active: state.database } } }),
-    subscribe: (listener: typeof state.settingListener) => {
-      state.settingListener = listener;
-    },
-  },
-}));
-vi.mock("@/stores/useGlobalStateStore", () => ({
-  default: {
-    subscribe: (listener: typeof state.readyListener) => {
-      state.readyListener = listener;
-    },
-  },
-}));
 let connections: typeof import("../command-context");
+let opening: ReturnType<typeof connections.suspendWindowReads>;
 const ready = (database: string) => {
   connections.rememberDatabaseConnection({
     databaseName: database,
     connectionId: "connection-" + database,
   });
-  state.readyListener?.(
-    { databaseStatus: { [database]: "ready" } },
-    { databaseStatus: { [database]: "connecting" } }
-  );
+  opening.resume(database);
 };
 const switchDatabase = (database: string) => {
-  const previous = state.database;
   state.database = database;
-  state.settingListener?.(
-    { setting: { database: { active: database } } },
-    { setting: { database: { active: previous } } }
-  );
+  opening = connections.suspendWindowReads();
 };
 beforeEach(async () => {
   vi.resetModules();
   vi.clearAllMocks();
-  state.readyListener = undefined;
   connections = await import("../command-context");
+  switchDatabase("a");
   ready("a");
-  state.database = "a";
   state.replica = undefined;
-  state.settingListener = undefined;
   state.metadata.mockResolvedValue([]);
 });
 describe("编辑器项目缓存的库隔离", () => {

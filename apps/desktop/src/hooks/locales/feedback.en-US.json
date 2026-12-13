@@ -14,7 +14,6 @@
   "collab.localSaveFailed": "Local save failed",
   "collab.articleLoadFailed": "Failed to load the shared article",
   "content.loadFailed": "Failed to load content",
-  "db.initializing": "Initializing database…",
   "chatQueue.file": "[File: {{name}}]",
   "chatQueue.image": "[Image]"
 }

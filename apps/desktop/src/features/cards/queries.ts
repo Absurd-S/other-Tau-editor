@@ -31,7 +31,8 @@ import { databaseQueryKey } from "@/services/command-context";
 import { type ICard } from "@/types";
 import type { CardMetadataPatch, ICreateCard } from "@/types/card";
 import useSettingStore from "@/stores/useSettingStore";
-import useGlobalStateStore from "@/stores/useGlobalStateStore";
+import useDatabaseConnected from "@/hooks/useDatabaseConnected";
+import { getWindowReadConnection } from "@/services/command-context";
 import { resolveEmbeddingModelInfoFromSetting } from "@/utils/embedding-model-info";
 import { defaultCardEventBus } from "@/utils/event-bus/card-event-bus";
 import { defaultContentEventBus } from "@/utils/event-bus/content-event-bus";
@@ -39,8 +40,8 @@ import { startOfWeek } from "@/utils/time";
 import { toast } from "@tau/ui";
 import { cardDetailKey, cardsKey, mergeCardIntoCache } from "./cache";
 import { cardCommands } from "@/commands/contracts/card";
-import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
-import { useDatabaseConnectionId } from "@/hooks/useDatabaseCommands";
+import { useDatabaseQuery, useWindowQuery } from "@/hooks/useDatabaseQuery";
+import { useWindowReadConnection, useDatabaseConnectionId } from "@/hooks/useDatabaseCommands";
 import type {
   CardFilter,
   CardSearchHit,
@@ -99,7 +100,7 @@ export function useCardsFeed(): {
   refresh(): void;
 } {
   const databaseName = useSettingStore(state => state.setting.database.active);
-  const ready = useGlobalStateStore(state => state.databaseStatus[databaseName] === "ready");
+  const ready = useDatabaseConnected();
   const queryClient = useQueryClient();
   const connectionId = useDatabaseConnectionId(databaseName);
   const query = useDatabaseQuery(
@@ -184,13 +185,14 @@ export function useCardSearch(query: string): {
   searching: boolean;
 } {
   const databaseName = useSettingStore(state => state.setting.database.active);
-  const ready = useGlobalStateStore(state => state.databaseStatus[databaseName] === "ready");
+  const connection = useWindowReadConnection(databaseName);
+  const ready = Boolean(connection);
   const { commands, connectionId } = useDatabaseCommands(CARD_SEARCH_COMMANDS, databaseName);
   const trimmed = query.trim();
   const debounced = useDebouncedValue(trimmed, CARD_SEARCH_DEBOUNCE_MS);
   const settled = Boolean(trimmed && debounced === trimmed);
 
-  const search = useQuery({
+  const search = useWindowQuery(connection, {
     queryKey: databaseQueryKey(["cards-search", databaseName, debounced], connectionId),
     queryFn: async (): Promise<CardSearchHit[]> => {
       const modelInfo = resolveEmbeddingModelInfoFromSetting(useSettingStore.getState().setting);
@@ -207,7 +209,7 @@ export function useCardSearch(query: string): {
           snippet: item.section?.text || item.snippet,
         }));
     },
-    enabled: Boolean(databaseName) && ready && settled,
+    enabled: settled,
     staleTime: 15_000,
     refetchOnWindowFocus: true,
     retry: false,
@@ -242,7 +244,7 @@ export function useCardsMutations() {
   const assertActive = () => {
     if (
       useSettingStore.getState().setting.database.active !== databaseName ||
-      useGlobalStateStore.getState().databaseStatus[databaseName] !== "ready"
+      !getWindowReadConnection(databaseName)
     ) {
       throw new Error("数据库已切换或尚未就绪");
     }

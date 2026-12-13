@@ -7,7 +7,7 @@ import { currentCommandScope } from "@/services/command-context";
 import { defaultProjectItemEventBus } from "@/utils/event-bus";
 import type { ProjectItemEditor } from "@/utils/event-bus/project-item-event-bus";
 import { getProjectItemById, updateProjectItemMetadata as updateProjectItem } from "@/commands";
-import useGlobalStateStore from "@/stores/useGlobalStateStore";
+import { connectTestDatabase } from "@/test-fixtures/database-reads";
 import useSettingStore from "@/stores/useSettingStore";
 import useEdit from "../useEdit";
 
@@ -23,7 +23,6 @@ let root: Root;
 let host: HTMLDivElement;
 let stored: ProjectItem;
 const initialSetting = useSettingStore.getState().setting;
-const initialStatus = useGlobalStateStore.getState().databaseStatus;
 function Probe({ itemId = 1, publisher }: { itemId?: number; publisher?: ProjectItemEditor }) {
   api = useEdit(itemId, undefined, publisher);
   return null;
@@ -49,7 +48,7 @@ beforeEach(async () => {
   useSettingStore.setState({
     setting: { ...initialSetting, database: { ...initialSetting.database, active: "metadata" } },
   });
-  useGlobalStateStore.setState({ databaseStatus: { metadata: "ready" } });
+  connectTestDatabase("metadata");
   vi.mocked(getProjectItemById).mockImplementation(async () => ({ ...stored }));
   vi.mocked(updateProjectItem).mockImplementation(async input => {
     stored = {
@@ -72,7 +71,6 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   useSettingStore.setState({ setting: initialSetting });
-  useGlobalStateStore.setState({ databaseStatus: initialStatus });
   vi.clearAllMocks();
 });
 
@@ -283,7 +281,7 @@ it("切换资料库后旧队列仍绑定旧库，旧回执不进入新库的通�
   await act(async () => api.onTitleChange("旧库最后一稿"));
   vi.mocked(getProjectItemById).mockResolvedValueOnce({ ...stored, title: "新库标题" });
   await act(async () => {
-    useGlobalStateStore.setState({ databaseStatus: { metadata: "ready", other: "ready" } });
+    connectTestDatabase("other");
     const current = useSettingStore.getState().setting;
     useSettingStore.setState({
       setting: { ...current, database: { ...current.database, active: "other" } },

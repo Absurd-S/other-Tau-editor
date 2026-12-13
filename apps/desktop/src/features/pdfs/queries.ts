@@ -6,7 +6,7 @@ import { pdfText, pdfValue } from "./i18n";
  */
 
 import { useMemo } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { on } from "@/electron";
 import { queryClient } from "@/queryClient";
 import { useSettingsStore } from "@/app/settingsStore";
@@ -35,7 +35,8 @@ import {
   updatePdf,
 } from "@/commands";
 import { hasRemoteUploadTarget, uploadRemoteResource } from "@/services/resource-upload";
-import useGlobalStateStore from "@/stores/useGlobalStateStore";
+import { useWindowReadConnection } from "@/hooks/useDatabaseCommands";
+import { useWindowQuery } from "@/hooks/useDatabaseQuery";
 import useSettingStore from "@/stores/useSettingStore";
 import { remoteResourceToLocal } from "@/utils/resouce";
 import type { Pdf, PdfLibraryItem, PdfMetaPatch } from "@/types";
@@ -105,8 +106,12 @@ const invalidatePdfLibraryAndIndex = (
 /** 当前工作区数据库名与是否已连接；PDF 域的查询都按库分 key、连上才发 */
 export function useDatabaseReady() {
   const database = useSettingStore(s => s.setting.database.active);
-  const ready = useGlobalStateStore(s => s.databaseStatus[database] === "ready");
-  return { database, ready: hasBridge && Boolean(database) && ready };
+  const connection = useWindowReadConnection(database);
+  return {
+    database,
+    connection: hasBridge ? connection : undefined,
+    ready: hasBridge && !!connection,
+  };
 }
 
 // 其他窗口或页面（阅读页、批量整理）写了 PDF 行：按库失效列表与详情，不动字节缓存 file
@@ -135,19 +140,18 @@ async function fetchLibrary(): Promise<LibraryRow[]> {
 }
 
 export function usePdfLibrary() {
-  const { database, ready } = useDatabaseReady();
-  const library = useQuery({
+  const { database, connection } = useDatabaseReady();
+  const library = useWindowQuery(connection, {
     queryKey: libraryKey(database),
     queryFn: fetchLibrary,
-    enabled: ready,
     staleTime: 30_000,
     refetchOnWindowFocus: true,
   });
   const ids = useMemo(() => (library.data ?? []).map(row => row.item.id), [library.data]);
-  const index = useQuery({
+  const index = useWindowQuery(connection, {
     queryKey: indexKey(database, ids),
     queryFn: () => getPdfIndexStatuses({ pdfIds: ids, mainDbName: database }),
-    enabled: ready && ids.length > 0,
+    enabled: ids.length > 0,
     staleTime: 30_000,
     // 有文件在建索引（其它页面发起的也算）就轮询，直到全部落定
     refetchInterval: query =>
@@ -168,17 +172,17 @@ export function usePdfLibrary() {
  * 默认只观察列表缓存、不主动拉取（侧栏常驻）；阅读页按需打开标签浮层时传 enabled=true 兜底拉取。
  */
 export function usePdfTagTree(enabled = false): { tree: PdfTagNode[]; hasFiles: boolean } {
-  const { database, ready } = useDatabaseReady();
-  const library = useQuery({
+  const { database, connection } = useDatabaseReady();
+  const library = useWindowQuery(connection, {
     queryKey: libraryKey(database),
     queryFn: fetchLibrary,
-    enabled: ready && enabled,
+    enabled,
     staleTime: 30_000,
   });
-  const ebookLibrary = useQuery({
+  const ebookLibrary = useWindowQuery(connection, {
     queryKey: ebookLibraryKey(database),
     queryFn: fetchEbookLibrary,
-    enabled: ready && enabled,
+    enabled,
     staleTime: 30_000,
   });
   const drafts = usePdfPrefs(s => s.draftTags[database]);
@@ -230,11 +234,11 @@ export function usePdfTagMutations() {
 }
 
 export function usePdfDetail(id: number) {
-  const { database, ready } = useDatabaseReady();
-  const query = useQuery({
+  const { database, connection } = useDatabaseReady();
+  const query = useWindowQuery(connection, {
     queryKey: detailKey(database, id),
     queryFn: () => getPdfById(id),
-    enabled: ready && id > 0,
+    enabled: id > 0,
     // 阅读器以 updateTime 作为重载键，不在阅读时自动刷新
     staleTime: Infinity,
   });

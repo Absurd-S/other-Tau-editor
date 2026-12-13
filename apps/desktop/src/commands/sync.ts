@@ -2,7 +2,11 @@ import { desktopI18n } from "@/app/i18n/runtime";
 import { syncCommandTranslator, SyncCommandError, syncCommandErrorText } from "./sync.i18n";
 import type { DatabaseSyncProgress, DatabaseSyncStatus } from "@tau/shared/sync-progress";
 import { queryClient } from "@/queryClient";
-import { isCurrentDatabaseQuery } from "@/services/command-context";
+import {
+  getWindowReadConnection,
+  suspendWindowReads,
+  isCurrentDatabaseQuery,
+} from "@/services/command-context";
 import {
   uploadChunkedPath,
   downloadChunkedPath,
@@ -36,7 +40,6 @@ import {
 } from "@/commands";
 
 import useSettingStore from "@/stores/useSettingStore.ts";
-import useGlobalStateStore, { DatabaseConnectionStatus } from "@/stores/useGlobalStateStore";
 import { SyncProviderFactory } from "@/utils/sync";
 import {
   piSessionSyncFiles,
@@ -69,52 +72,22 @@ const describeSyncError = (error: unknown) =>
     ? { name: error.name, message: error.message, stack: error.stack }
     : { value: String(error) };
 
-const setDatabaseConnectionStatus = (databaseName: string, status: DatabaseConnectionStatus) => {
-  useGlobalStateStore.setState(state => ({
-    databaseStatus: {
-      ...state.databaseStatus,
-      [databaseName]: status,
-    },
-  }));
-};
-
 const reconnectAfterSync = async (
   databaseName: string,
   source: DatabaseConnectSource,
-  options?: { mode?: "fast" | "maintenance" }
+  reads: ReturnType<typeof suspendWindowReads> | undefined
 ) => {
-  if (options?.mode === "maintenance") {
+  if (source === "sync_upload_reconnect") {
     try {
-      await connectDatabaseByName(databaseName, {
-        force: true,
-        mode: "maintenance",
-        source,
-      });
-      setDatabaseConnectionStatus(databaseName, "ready");
+      await reconnectDatabaseFast(databaseName, source);
+      reads?.resume(databaseName);
+      return;
     } catch (error) {
-      setDatabaseConnectionStatus(databaseName, "error");
-      throw error;
-    }
-    return;
-  }
-
-  try {
-    await reconnectDatabaseFast(databaseName, source);
-    setDatabaseConnectionStatus(databaseName, "ready");
-  } catch (error) {
-    console.error("快速重连失败，回退到维护重连:", error);
-    try {
-      await connectDatabaseByName(databaseName, {
-        force: true,
-        mode: "maintenance",
-        source,
-      });
-      setDatabaseConnectionStatus(databaseName, "ready");
-    } catch (fallbackError) {
-      setDatabaseConnectionStatus(databaseName, "error");
-      throw fallbackError;
+      console.error("快速重连失败，回退到维护重连:", error);
     }
   }
+  await connectDatabaseByName(databaseName, { force: true, mode: "maintenance", source });
+  reads?.resume(databaseName);
 };
 
 export const getDatabasePath = async (databaseName: string): Promise<string> => {
@@ -234,9 +207,9 @@ const uploadWithProvider = async (syncProvider: ISyncProvider, options?: UploadO
     toast.error(locked.error ?? syncCommandTranslator.t("lockFailed"));
     return false;
   }
+  const reads = getWindowReadConnection(databaseName) ? suspendWindowReads() : undefined;
   try {
     console.info("[database-sync] upload started", { databaseName, databasePath });
-    setDatabaseConnectionStatus(databaseName, "reconnecting");
     // 关库会把编辑器缓存写回并合并 WAL，上传的才是完整的库文件
     await closeDatabase(databaseName);
 
@@ -341,7 +314,7 @@ const uploadWithProvider = async (syncProvider: ISyncProvider, options?: UploadO
     return false;
   } finally {
     try {
-      await reconnectAfterSync(databaseName, "sync_upload_reconnect");
+      await reconnectAfterSync(databaseName, "sync_upload_reconnect", reads);
     } finally {
       await piSessionUnlockLibrary(databaseName);
     }
@@ -392,6 +365,7 @@ const downloadWithProvider = async (syncProvider: ISyncProvider, options?: SyncC
     toast.error(locked.error ?? syncCommandTranslator.t("lockFailed"));
     return false;
   }
+  const reads = getWindowReadConnection(databaseName) ? suspendWindowReads() : undefined;
   let needsReconnect = false;
   let reconnectAttempted = false;
   try {
@@ -400,7 +374,6 @@ const downloadWithProvider = async (syncProvider: ISyncProvider, options?: SyncC
       databasePath,
       remoteVersion: remote.version,
     });
-    setDatabaseConnectionStatus(databaseName, "reconnecting");
     await closeDatabase(databaseName, true);
     needsReconnect = true;
 
@@ -542,7 +515,7 @@ const downloadWithProvider = async (syncProvider: ISyncProvider, options?: SyncC
     setLocalVersion(databaseName, remote.version);
     emitProgress(options, 95, { kind: "open-database" });
     reconnectAttempted = true;
-    await reconnectAfterSync(databaseName, "sync_download_reconnect", { mode: "maintenance" });
+    await reconnectAfterSync(databaseName, "sync_download_reconnect", reads);
     needsReconnect = false;
     void queryClient.invalidateQueries({
       predicate: query => isCurrentDatabaseQuery(query.queryKey),
@@ -564,8 +537,9 @@ const downloadWithProvider = async (syncProvider: ISyncProvider, options?: SyncC
     return false;
   } finally {
     try {
+      if (!needsReconnect && !reconnectAttempted) reads?.resume(databaseName);
       if (needsReconnect && !reconnectAttempted)
-        await reconnectAfterSync(databaseName, "sync_download_reconnect", { mode: "maintenance" });
+        await reconnectAfterSync(databaseName, "sync_download_reconnect", reads);
     } catch (error) {
       console.error("[database-sync] 下载失败后无法重连原资料库", {
         databaseName,

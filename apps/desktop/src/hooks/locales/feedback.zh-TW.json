@@ -14,7 +14,6 @@
   "collab.localSaveFailed": "本機儲存失敗",
   "collab.articleLoadFailed": "協作文章載入失敗",
   "content.loadFailed": "內容載入失敗",
-  "db.initializing": "正在初始化資料庫…",
   "chatQueue.file": "[檔案：{{name}}]",
   "chatQueue.image": "[圖片]"
 }

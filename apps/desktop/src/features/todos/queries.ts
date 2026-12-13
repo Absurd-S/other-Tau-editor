@@ -12,12 +12,15 @@ import { useEffect, useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
 import { useDatabaseConnectionId } from "@/hooks/useDatabaseCommands";
-import { databaseQueryOptions } from "@/services/database-query";
-import { getDatabaseConnection } from "@/services/command-context";
+import { databaseQueryOptions, readForWindow } from "@/services/database-query";
 import useSettingStore from "@/stores/useSettingStore";
 import { queryClient as globalQueryClient } from "@/queryClient";
 import type { Descendant } from "slate";
-import { bindDatabaseCommands, currentCommandScope } from "@/services/command-context";
+import {
+  bindDatabaseCommands,
+  currentCommandScope,
+  getWindowReadConnection,
+} from "@/services/command-context";
 import {
   archiveTodoGroup,
   attachExistingNote,
@@ -166,19 +169,15 @@ async function fetchTodoSnapshot(commands = snapshotCommands): Promise<TodoSnaps
 
 /** 非 React 场景（首页汇总）取快照：与待办页共享缓存，新鲜则不重复拉取 */
 export function ensureTodoSnapshot(): Promise<TodoSnapshot> {
-  const connection = getDatabaseConnection(useSettingStore.getState().setting.database.active);
-  const options = {
-    queryKey: SNAPSHOT_KEY,
-    queryFn: () => fetchTodoSnapshot(),
-    staleTime: STALE_MS,
-  };
-  return globalQueryClient.fetchQuery(
-    connection
-      ? databaseQueryOptions(globalQueryClient, connection, snapshotCommands, {
-          ...options,
-          queryFn: commands => fetchTodoSnapshot(commands),
-        })
-      : options
+  const connection = getWindowReadConnection(useSettingStore.getState().setting.database.active);
+  return readForWindow(connection, active =>
+    globalQueryClient.fetchQuery(
+      databaseQueryOptions(globalQueryClient, active, snapshotCommands, {
+        queryKey: SNAPSHOT_KEY,
+        staleTime: STALE_MS,
+        queryFn: commands => fetchTodoSnapshot(commands),
+      })
+    )
   );
 }
 

@@ -1,3 +1,4 @@
+import { connectTestDatabase, withReadReceipt } from "@/test-fixtures/database-reads";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -9,7 +10,6 @@ vi.mock("@/stores/useSettingStore", async () => {
   const { create } = await import("zustand");
   return { default: create(() => ({ setting: { database: { active: "a" } } })) };
 });
-vi.mock("@/hooks/useDatabaseConnected", () => ({ default: () => true }));
 
 const invoke = vi.fn();
 const listeners = new Map<string, (...args: unknown[]) => void>();
@@ -48,15 +48,17 @@ const event = (title: string): CalendarEvent => ({
   createTime: 0,
   updateTime: 0,
 });
-const switchDatabase = (active: string) =>
+const switchDatabase = (active: string) => {
+  connectTestDatabase(active);
   settings.setState(state => ({
     setting: { ...state.setting, database: { ...state.setting.database, active } },
   }));
+};
 
 beforeAll(async () => {
   window.electron = {
     platform: "darwin",
-    invoke,
+    invoke: withReadReceipt(invoke),
     on: (channel: string, handler: (...args: unknown[]) => void) => listeners.set(channel, handler),
   } as unknown as ElectronAPI;
   api = await import("../queries");
@@ -123,15 +125,16 @@ describe("日程数据隔离", () => {
     );
     await mount(<CatalogProbe />);
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("calendar:get-all", { toolDatabaseName: "a" })
+      expect(invoke).toHaveBeenCalledWith(
+        "calendar:get-all",
+        expect.objectContaining({ toolDatabaseName: "a", toolDatabaseConnection: "a-connection" })
+      )
     );
     await act(async () => switchDatabase("b"));
     await waitFor(() => expect(host.textContent).toBe("b"));
     await act(async () => finish([calendar("a-late")]));
     expect(host.textContent).toBe("b");
-    expect(client.getQueryData(api.scheduleKeys.catalog("a"))).toMatchObject({
-      calendars: [{ title: "a-late" }],
-    });
+    expect(client.getQueryData(api.scheduleKeys.catalog("a", "a-connection"))).toBeUndefined();
     expect(invoke.mock.calls.some(call => call[0] === "calendar-event:get-by-date-range")).toBe(
       false
     );
@@ -158,7 +161,7 @@ describe("日程数据隔离", () => {
       new Date(2026, 7, 31).getTime(),
       new Date(2026, 9, 4, 23, 59, 59, 999).getTime(),
       [1],
-      { toolDatabaseName: "a" }
+      expect.objectContaining({ toolDatabaseName: "a", toolDatabaseConnection: "a-connection" })
     );
     await act(async () => ui.getState().setCurrentDate(new Date(2026, 9, 10).getTime()));
     await waitFor(() => expect(host.textContent).toBe("十月"));
@@ -171,7 +174,9 @@ describe("日程数据隔离", () => {
       channel === "calendar:get-all" ? [calendar("a", false)] : []
     );
     await mount(<EventsProbe />);
-    await waitFor(() => expect(client.getQueryData(api.scheduleKeys.catalog("a"))).toBeDefined());
+    await waitFor(() =>
+      expect(client.getQueryData(api.scheduleKeys.catalog("a", "a-connection"))).toBeDefined()
+    );
     expect(host.textContent).toBe("");
     expect(invoke.mock.calls.some(call => call[0] === "calendar-event:get-by-date-range")).toBe(
       false
@@ -180,11 +185,11 @@ describe("日程数据隔离", () => {
 
   it("在途显隐写入只回写原库；切库后的旧操作拒绝再写", async () => {
     await mount(<MutationProbe />);
-    client.setQueryData(api.scheduleKeys.catalog("a"), {
+    client.setQueryData(api.scheduleKeys.catalog("a", "a-connection"), {
       calendars: [calendar("a")],
       calendarGroups: [],
     });
-    client.setQueryData(api.scheduleKeys.catalog("b"), {
+    client.setQueryData(api.scheduleKeys.catalog("b", "b-connection"), {
       calendars: [calendar("b")],
       calendarGroups: [],
     });
@@ -200,17 +205,17 @@ describe("日程数据隔离", () => {
     expect(invoke).toHaveBeenCalledWith(
       "calendar:update",
       expect.objectContaining({ id: 1, visible: false }),
-      { toolDatabaseName: "a" }
+      expect.objectContaining({ toolDatabaseName: "a", toolDatabaseConnection: "a-connection" })
     );
     await act(async () => switchDatabase("b"));
     await act(async () => {
       finish(calendar("a-updated", false));
       await saving;
     });
-    expect(client.getQueryData(api.scheduleKeys.catalog("a"))).toMatchObject({
+    expect(client.getQueryData(api.scheduleKeys.catalog("a", "a-connection"))).toMatchObject({
       calendars: [{ visible: false }],
     });
-    expect(client.getQueryData(api.scheduleKeys.catalog("b"))).toMatchObject({
+    expect(client.getQueryData(api.scheduleKeys.catalog("b", "b-connection"))).toMatchObject({
       calendars: [{ title: "b", visible: true }],
     });
     const calls = invoke.mock.calls.length;
@@ -220,21 +225,23 @@ describe("日程数据隔离", () => {
 
   it("写入失败保留显隐与原缓存，不发布成功失效", async () => {
     await mount(<MutationProbe />);
-    client.setQueryData(api.scheduleKeys.catalog("a"), {
+    client.setQueryData(api.scheduleKeys.catalog("a", "a-connection"), {
       calendars: [calendar("a")],
       calendarGroups: [],
     });
     invoke.mockRejectedValueOnce(new Error("写入失败"));
     await expect(mutations.toggleCalendarVisibility(1)).rejects.toThrow("写入失败");
-    expect(client.getQueryData(api.scheduleKeys.catalog("a"))).toMatchObject({
+    expect(client.getQueryData(api.scheduleKeys.catalog("a", "a-connection"))).toMatchObject({
       calendars: [{ visible: true }],
     });
-    expect(client.getQueryState(api.scheduleKeys.catalog("a"))?.isInvalidated).toBe(false);
+    expect(client.getQueryState(api.scheduleKeys.catalog("a", "a-connection"))?.isInvalidated).toBe(
+      false
+    );
   });
 
   it("全天待办安排绑定原库并刷新安排概况，切库后旧闭包拒绝创建", async () => {
     await mount(<MutationProbe />);
-    const summaryKey = [...api.scheduleKeys.todoSchedules("a"), [3]];
+    const summaryKey = [...api.scheduleKeys.todoSchedules("a", "a-connection"), [3]];
     client.setQueryData(summaryKey, {});
     const input = {
       todoItemId: 3,
@@ -246,6 +253,7 @@ describe("日程数据隔离", () => {
     expect(await mutations.scheduleTodo(input)).toEqual(created);
     expect(invoke).toHaveBeenCalledWith("calendar-event:create-for-todo", input, {
       toolDatabaseName: "a",
+      toolDatabaseConnection: "a-connection",
     });
     expect(client.getQueryState(summaryKey)?.isInvalidated).toBe(true);
 
@@ -257,11 +265,11 @@ describe("日程数据隔离", () => {
   });
 
   it("跨窗口通知只失效对应库的日程查询", () => {
-    sharedClient.setQueryData(api.scheduleKeys.catalog("a"), {
+    sharedClient.setQueryData(api.scheduleKeys.catalog("a", "a-connection"), {
       calendars: [calendar("a")],
       calendarGroups: [],
     });
-    sharedClient.setQueryData(api.scheduleKeys.catalog("b"), {
+    sharedClient.setQueryData(api.scheduleKeys.catalog("b", "b-connection"), {
       calendars: [calendar("b")],
       calendarGroups: [],
     });
@@ -269,8 +277,12 @@ describe("日程数据隔离", () => {
     const listener = listeners.get("schedule:changed");
     if (!listener) throw new Error("日程通知未注册");
     listener(null, { databaseName: "a.db" });
-    expect(sharedClient.getQueryState(api.scheduleKeys.catalog("a"))?.isInvalidated).toBe(true);
-    expect(sharedClient.getQueryState(api.scheduleKeys.catalog("b"))?.isInvalidated).toBe(false);
+    expect(
+      sharedClient.getQueryState(api.scheduleKeys.catalog("a", "a-connection"))?.isInvalidated
+    ).toBe(true);
+    expect(
+      sharedClient.getQueryState(api.scheduleKeys.catalog("b", "b-connection"))?.isInvalidated
+    ).toBe(false);
     expect(sharedClient.getQueryState(api.scheduleKeys.content("a", 1))?.isInvalidated).toBe(false);
   });
 
@@ -316,7 +328,7 @@ describe("日程数据隔离", () => {
     expect(invoke).toHaveBeenCalledWith(
       "todo:undo-convert-event",
       { token: "undo" },
-      { toolDatabaseName: "a" }
+      expect.objectContaining({ toolDatabaseName: "a", toolDatabaseConnection: "a-connection" })
     );
   });
 

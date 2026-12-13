@@ -1,3 +1,4 @@
+import { connectTestDatabase, withReadReceipt } from "@/test-fixtures/database-reads";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -8,7 +9,6 @@ vi.mock("@/stores/useSettingStore", async () => {
   const { create } = await import("zustand");
   return { default: create(() => ({ setting: { database: { active: "a" } } })) };
 });
-vi.mock("@/hooks/useDatabaseConnected", () => ({ default: () => true }));
 
 const invoke = vi.fn();
 const listeners = new Map<string, (...args: unknown[]) => void>();
@@ -51,15 +51,17 @@ const card = (tag: string): Flashcard => ({
   createTime: 0,
   updateTime: 0,
 });
-const switchDatabase = (active: string) =>
+const switchDatabase = (active: string) => {
+  connectTestDatabase(active);
   settings.setState(state => ({
     setting: { ...state.setting, database: { ...state.setting.database, active } },
   }));
+};
 
 beforeAll(async () => {
   window.electron = {
     platform: "darwin",
-    invoke,
+    invoke: withReadReceipt(invoke),
     on: (channel: string, handler: (...args: unknown[]) => void) => listeners.set(channel, handler),
   } as unknown as ElectronAPI;
   api = await import("../queries");
@@ -122,7 +124,7 @@ describe("闪卡数据库隔离", () => {
       id: 2,
       data: { srs: { learning: null, lapses: 0, buriedUntil: 999 } },
     };
-    client.setQueryData(api.flashcardKeys.snapshot("a"), {
+    client.setQueryData(api.flashcardKeys.snapshot("a", "a-connection"), {
       decks: [],
       cards: [card("old"), { ...card("old"), id: 2 }],
     });
@@ -140,7 +142,7 @@ describe("闪卡数据库隔离", () => {
       card: main,
       siblings: [sibling],
     });
-    expect(client.getQueryData(api.flashcardKeys.snapshot("a"))).toMatchObject({
+    expect(client.getQueryData(api.flashcardKeys.snapshot("a", "a-connection"))).toMatchObject({
       cards: [main, sibling],
     });
     expect(invoke.mock.calls.map(call => call[0])).toEqual(["flashcard:undo-review"]);
@@ -163,7 +165,7 @@ describe("闪卡数据库隔离", () => {
     expect(invoke).toHaveBeenCalledWith(
       "flashcard:list-cards",
       { summaryOnly: true, includeReferenceContent: false },
-      { toolDatabaseName: "a" }
+      expect.objectContaining({ toolDatabaseName: "a", toolDatabaseConnection: "a-connection" })
     );
   });
 
@@ -171,7 +173,10 @@ describe("闪卡数据库隔离", () => {
     await mount(<DecksProbe />);
     await waitFor(() => expect(host.textContent).toBe("a"));
     expect(invoke.mock.calls.some(call => call[0] === "flashcard:list-cards")).toBe(false);
-    expect(invoke).toHaveBeenCalledWith("flashcard:list-decks", { toolDatabaseName: "a" });
+    expect(invoke).toHaveBeenCalledWith(
+      "flashcard:list-decks",
+      expect.objectContaining({ toolDatabaseName: "a", toolDatabaseConnection: "a-connection" })
+    );
     let finish!: (rows: FlashcardDeck[]) => void;
     invoke.mockImplementationOnce(
       () =>
@@ -182,17 +187,26 @@ describe("闪卡数据库隔离", () => {
     await act(async () => switchDatabase("b"));
     expect(host.textContent).toBe("");
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("flashcard:list-decks", { toolDatabaseName: "b" })
+      expect(invoke).toHaveBeenCalledWith(
+        "flashcard:list-decks",
+        expect.objectContaining({ toolDatabaseName: "b", toolDatabaseConnection: "b-connection" })
+      )
     );
     await act(async () => finish([deck("b")]));
     await waitFor(() => expect(host.textContent).toBe("b"));
-    expect(client.getQueryData(api.flashcardKeys.decks("a"))).toEqual([deck("a")]);
+    expect(client.getQueryData(api.flashcardKeys.decks("a", "a-connection"))).toEqual([deck("a")]);
   });
 
   it("在途写入只回写原库缓存，旧闭包切库后不能再次写入", async () => {
     await mount(<MutationProbe />);
-    client.setQueryData(api.flashcardKeys.snapshot("a"), { decks: [], cards: [card("a")] });
-    client.setQueryData(api.flashcardKeys.snapshot("b"), { decks: [], cards: [card("b")] });
+    client.setQueryData(api.flashcardKeys.snapshot("a", "a-connection"), {
+      decks: [],
+      cards: [card("a")],
+    });
+    client.setQueryData(api.flashcardKeys.snapshot("b", "b-connection"), {
+      decks: [],
+      cards: [card("b")],
+    });
     const previous = mutations;
     let finish!: (value: Flashcard) => void;
     invoke.mockImplementationOnce(
@@ -206,7 +220,7 @@ describe("闪卡数据库隔离", () => {
       expect(invoke).toHaveBeenCalledWith(
         "flashcard:update-card",
         { id: 1, tags: ["a-updated"] },
-        { toolDatabaseName: "a" }
+        expect.objectContaining({ toolDatabaseName: "a", toolDatabaseConnection: "a-connection" })
       )
     );
     await act(async () => switchDatabase("b"));
@@ -214,10 +228,10 @@ describe("闪卡数据库隔离", () => {
       finish(card("a-updated"));
       await update;
     });
-    expect(client.getQueryData(api.flashcardKeys.snapshot("a"))).toMatchObject({
+    expect(client.getQueryData(api.flashcardKeys.snapshot("a", "a-connection"))).toMatchObject({
       cards: [{ tags: ["a-updated"] }],
     });
-    expect(client.getQueryData(api.flashcardKeys.snapshot("b"))).toMatchObject({
+    expect(client.getQueryData(api.flashcardKeys.snapshot("b", "b-connection"))).toMatchObject({
       cards: [{ tags: ["b"] }],
     });
     const calls = invoke.mock.calls.length;
@@ -229,10 +243,13 @@ describe("闪卡数据库隔离", () => {
 
   it("已删除对象的更新失败，不发布成功缓存", async () => {
     await mount(<MutationProbe />);
-    client.setQueryData(api.flashcardKeys.snapshot("a"), { decks: [], cards: [card("a")] });
+    client.setQueryData(api.flashcardKeys.snapshot("a", "a-connection"), {
+      decks: [],
+      cards: [card("a")],
+    });
     invoke.mockResolvedValueOnce(null);
     await expect(mutations.updateCard({ id: 1 })).rejects.toThrow("闪卡已不存在");
-    expect(client.getQueryData(api.flashcardKeys.snapshot("a"))).toMatchObject({
+    expect(client.getQueryData(api.flashcardKeys.snapshot("a", "a-connection"))).toMatchObject({
       cards: [{ tags: ["a"] }],
     });
     invoke.mockResolvedValueOnce(null);
@@ -241,12 +258,16 @@ describe("闪卡数据库隔离", () => {
 
   it("原库通知只失效原库查询，不污染当前库", () => {
     switchDatabase("b");
-    sharedClient.setQueryData(api.flashcardKeys.decks("a"), [deck("a")]);
-    sharedClient.setQueryData(api.flashcardKeys.decks("b"), [deck("b")]);
+    sharedClient.setQueryData(api.flashcardKeys.decks("a", "a-connection"), [deck("a")]);
+    sharedClient.setQueryData(api.flashcardKeys.decks("b", "b-connection"), [deck("b")]);
     const handler = listeners.get("flashcards:changed");
     if (!handler) throw new Error("通知未注册");
     handler(null, { databaseName: "a.db" });
-    expect(sharedClient.getQueryState(api.flashcardKeys.decks("a"))?.isInvalidated).toBe(true);
-    expect(sharedClient.getQueryState(api.flashcardKeys.decks("b"))?.isInvalidated).toBe(false);
+    expect(
+      sharedClient.getQueryState(api.flashcardKeys.decks("a", "a-connection"))?.isInvalidated
+    ).toBe(true);
+    expect(
+      sharedClient.getQueryState(api.flashcardKeys.decks("b", "b-connection"))?.isInvalidated
+    ).toBe(false);
   });
 });
