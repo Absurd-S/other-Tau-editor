@@ -4,6 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import type { Descendant } from "slate";
+import type { ParagraphElement } from "@tau/editor/api";
 import type {
   CompanionFlashcardCreateParams,
   CompanionFlashcardCreateResult,
@@ -70,7 +71,7 @@ function buildClozeNodes(contextText: string, selectedText: string): Descendant[
       ? `${ctx.slice(0, ctx.indexOf(sel))}{{c1::${sel}}}${ctx.slice(ctx.indexOf(sel) + sel.length)}`
       : `{{c1::${sel}}}`;
   const segments = parseClozeTextSegments(raw);
-  const children: Array<Record<string, unknown>> = [];
+  const children: ParagraphElement["children"] = [];
   for (const seg of segments) {
     if (seg.kind === "text") {
       if (seg.text) children.push({ type: "formatted", text: seg.text });
@@ -88,7 +89,7 @@ function buildClozeNodes(contextText: string, selectedText: string): Descendant[
     }
   }
   if (children.length === 0) children.push({ type: "formatted", text: sel });
-  return [{ type: "paragraph", children }] as Descendant[];
+  return [{ type: "paragraph", children }];
 }
 
 export function listCompanionFlashcardDecks(): CompanionFlashcardDecksResult {

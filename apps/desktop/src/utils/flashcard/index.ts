@@ -1,5 +1,6 @@
 import { FlashcardType, FlashcardData } from "@/types";
 import type { Descendant } from "slate";
+import type { ParagraphElement } from "@tau/editor/api";
 import { isContentEmpty } from "@tau/db-schema/content-metrics";
 import { parseClozeTextSegments } from "@tau/shared/flashcard-cloze";
 import { desktopContentMetrics } from "../../../shared/content-metrics";
@@ -116,7 +117,7 @@ export const parseTextWithBlanks = (text: string): Descendant[] => {
   const paragraphs: Descendant[] = [];
 
   lines.forEach(line => {
-    const children: Array<Record<string, unknown>> = [];
+    const children: ParagraphElement["children"] = [];
     const segments = parseClozeTextSegments(line);
 
     for (const seg of segments) {
@@ -143,7 +144,7 @@ export const parseTextWithBlanks = (text: string): Descendant[] => {
     paragraphs.push({
       type: "paragraph",
       children,
-    } as Descendant);
+    });
   });
 
   return paragraphs.length > 0
