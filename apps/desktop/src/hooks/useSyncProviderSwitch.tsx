@@ -1,7 +1,7 @@
 /** 切换同步服务：先读目标云端版本，云端已有数据时确认后再切换。 */
 
 import { syncTranslator, useSyncI18n } from "../features/settings/sync/i18n";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { ConfirmDialog, toast } from "@tau/ui";
 import { localDatabaseVersion } from "@tau/db-schema/sync-protocol";
 import useSettingStore from "@/stores/useSettingStore";
@@ -14,6 +14,7 @@ import {
 interface PendingSwitch {
   pluginId: string;
   name: string;
+  canCommit: () => boolean;
   remoteVersion: number;
   localVersion: number;
 }
@@ -25,26 +26,36 @@ export function useSyncProviderSwitch() {
   const [probing, setProbing] = useState("");
   const [pending, setPending] = useState<PendingSwitch | null>(null);
 
-  const commit = (pluginId: string, name: string) => {
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const commit = (pluginId: string, name: string, canCommit: () => boolean) => {
+    if (!mounted.current || !canCommit()) return;
     selectSyncProvider(pluginId);
     toast.success(syncTranslator.t("feedback.switched", { name: name }));
   };
 
-  const request = async (pluginId: string, name: string) => {
+  const request = async (pluginId: string, name: string, canCommit = () => true) => {
     const config = readStoredProviderConfig("sync", pluginId);
-    if (!config || probing) return;
+    if (!config || probing || pending || !canCommit()) return;
     setProbing(pluginId);
     try {
       const remote = await probeRemoteDatabaseVersion(pluginId, config);
+      if (!mounted.current || !canCommit()) return;
       if (remote.version === 0) {
-        commit(pluginId, name);
+        commit(pluginId, name, canCommit);
         return;
       }
       const { database } = useSettingStore.getState().setting;
       const localVersion = localDatabaseVersion(
         database.databases.find(item => item.name === database.active)
       );
-      setPending({ pluginId, name, remoteVersion: remote.version, localVersion });
+      setPending({ pluginId, name, canCommit, remoteVersion: remote.version, localVersion });
     } catch (error) {
       toast.error(
         syncTranslator.t("error.connectReason", { name: name, reason: errorText(error) })
@@ -72,11 +83,11 @@ export function useSyncProviderSwitch() {
       impact={syncTranslator.t("switch.retained")}
       confirmText={syncTranslator.t("action.switch")}
       onConfirm={() => {
-        if (pending) commit(pending.pluginId, pending.name);
+        if (pending) commit(pending.pluginId, pending.name, pending.canCommit);
         setPending(null);
       }}
     />
   );
 
-  return { request, probing, dialog };
+  return { request, probing, busy: !!probing || !!pending, dialog };
 }

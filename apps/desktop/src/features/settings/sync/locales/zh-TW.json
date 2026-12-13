@@ -266,7 +266,6 @@
   "automatic.statPlugins": "舊外掛檢查",
   "automatic.pluginsReady": "全部相容",
   "automatic.pluginsPendingCount": "{{amount}} 個待處理",
-  "automatic.statusTitle": "執行狀態",
   "automatic.syncNow": "立即同步",
   "automatic.syncingNow": "正在同步…",
   "automatic.syncNowDone": "已完成增量同步",

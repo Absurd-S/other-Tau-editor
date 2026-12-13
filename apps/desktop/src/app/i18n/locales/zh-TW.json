@@ -54,7 +54,7 @@
   "settings.shortcuts.label": "快捷鍵",
   "settings.shortcuts.description": "瀏覽電腦版全部快捷鍵，支援依操作搜尋或直接按鍵反查",
   "settings.sync.label": "同步",
-  "settings.sync.description": "將資料庫與本機資源檔案同步至遠端，全部手動觸發",
+  "settings.sync.description": "在多台裝置間同步資料庫與資源檔案，支援增量同步與覆蓋同步",
   "settings.imageBed.label": "資源儲存",
   "settings.imageBed.description": "選擇筆記中插入的圖片與附件上傳的位置",
   "settings.cache.label": "剪藏與快取",

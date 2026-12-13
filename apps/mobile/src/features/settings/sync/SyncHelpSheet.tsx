@@ -1,3 +1,4 @@
+import { Info } from "lucide-react";
 import { BottomSheet } from "../../../components/BottomSheet";
 import { syncTranslator, useSyncI18n } from "./i18n";
 
@@ -29,9 +30,9 @@ export function SyncHelpButton({
         event.stopPropagation();
         onOpen(topic);
       }}
-      className="border-line-1 bg-page text-ink-2 inline-flex size-[18px] shrink-0 items-center justify-center rounded-full border text-[11px] leading-none font-semibold"
+      className="text-ink-3 active:bg-hover -mx-1.5 -my-2 inline-flex size-10 shrink-0 items-center justify-center rounded-full transition-colors"
     >
-      ?
+      <Info size={14} strokeWidth={2} aria-hidden="true" />
     </button>
   );
 }

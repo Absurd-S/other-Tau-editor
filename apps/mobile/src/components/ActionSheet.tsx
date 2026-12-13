@@ -33,6 +33,7 @@ export type ActionSheetItem = {
   trailing?: React.ReactNode;
   /** 单选面板的当前项：尾部显示 CheckBubble（与 trailing 互斥，selected 优先） */
   selected?: boolean;
+  disabled?: boolean;
   onClick: () => void;
 };
 
@@ -136,7 +137,8 @@ export function ActionSheet({
       <button
         key={item.key ?? item.label}
         type="button"
-        className="active:bg-hover flex w-full items-center gap-3.5 rounded-[14px] px-3.5 py-[13px] text-left transition-colors"
+        disabled={item.disabled}
+        className="active:bg-hover flex w-full items-center gap-3.5 rounded-[14px] px-3.5 py-[13px] text-left transition-colors disabled:opacity-50"
         onClick={() => {
           item.onClick();
           requestClose();

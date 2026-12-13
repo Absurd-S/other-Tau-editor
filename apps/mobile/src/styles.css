@@ -1059,13 +1059,28 @@ code {
   }
 }
 
+@keyframes sync-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.sync-progress-indeterminate {
+  width: 42%;
+  animation: sync-indeterminate 1.4s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dictation-wave i,
   .voice-mic.is-live::before,
   .voice-mic.is-live::after,
   .voice-caret,
   .dictation-polishing,
-  .feature-wiggle {
+  .feature-wiggle,
+  .sync-progress-indeterminate {
     animation: none;
   }
   .dictation-polishing {

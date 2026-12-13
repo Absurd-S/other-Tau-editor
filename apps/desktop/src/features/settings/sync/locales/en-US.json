@@ -269,7 +269,6 @@
   "automatic.statPlugins": "Legacy plugins",
   "automatic.pluginsReady": "All compatible",
   "automatic.pluginsPendingCount": "{{amount}} need attention",
-  "automatic.statusTitle": "Status",
   "automatic.syncNow": "Sync now",
   "automatic.syncingNow": "Syncing…",
   "automatic.syncNowDone": "Incremental sync complete",

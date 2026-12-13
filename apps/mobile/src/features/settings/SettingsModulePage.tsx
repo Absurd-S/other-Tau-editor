@@ -5,8 +5,8 @@ import { settingsShellTranslator, useSettingsShellI18n } from "./shell.i18n";
 // 数据域两个主页：「同步」是同步中心（数据库 + 资源文件，服务页见 syncProvider 页），
 // 「图片与附件」管新插入图片的上传位置（服务页见 uploadProvider 页）。
 
-import { useRef, useState } from "react";
-import { Plus } from "lucide-react";
+import { useCallback, useRef, useState } from "react";
+import { MoreHorizontal, Plus } from "lucide-react";
 import { AboutSection } from "./about/AboutSection";
 import { FeedbackSection } from "./feedback/FeedbackSection";
 import { PublicShareManagePage } from "../publicShareManage/PublicShareManagePage";
@@ -26,7 +26,8 @@ import type { SettingModuleKey, SettingsPageProps } from "./components/types";
 import { CheckBubble } from "../../components/CheckBubble";
 import { GroupLabel } from "../../components/GroupLabel";
 import { GroupCard, GroupNote, GroupRow, IconDatabase } from "./components/ui";
-import { PageHeader } from "../../components/PageHeader";
+import { PageHeader, PageHeaderButton } from "../../components/PageHeader";
+import { syncTranslator } from "./sync/i18n";
 import { useEdgeFade } from "../../hooks/useScrollState";
 import { useAppContext } from "../../app/AppContext";
 import { useNavigator } from "../../router";
@@ -70,6 +71,7 @@ function getTitle(module: SettingModuleKey): string {
 type ModuleSectionProps = SettingsPageProps & {
   module: SettingModuleKey;
   onOpenModule: (module: SettingModuleKey) => void;
+  onRegisterSyncMore?: (open: (() => void) | null) => void;
 };
 
 /** 数据库列表：切换与新建数据库（从同步中心进入） */
@@ -133,6 +135,7 @@ function ModuleSection(props: ModuleSectionProps) {
           onResourceSyncStart={props.onResourceSyncStart}
           onUpdateSetting={props.updateSetting}
           onOpenModule={props.onOpenModule}
+          onRegisterMore={props.onRegisterSyncMore}
         />
       );
     case "databases":
@@ -204,6 +207,10 @@ function SettingsModuleShell(props: { module: SettingModuleKey }) {
   const app = useAppContext();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [createDatabaseOpen, setCreateDatabaseOpen] = useState(false);
+  const [syncMoreAction, setSyncMoreAction] = useState<(() => void) | null>(null);
+  const registerSyncMore = useCallback((open: (() => void) | null) => {
+    setSyncMoreAction(() => open);
+  }, []);
   useEdgeFade(scrollRef, { bottom: false });
 
   const openModule = (module: SettingModuleKey) => {
@@ -221,6 +228,12 @@ function SettingsModuleShell(props: { module: SettingModuleKey }) {
         <Plus size={14} strokeWidth={2.4} aria-hidden="true" />
         <span>{t("database.newAction")}</span>
       </button>
+    ) : props.module === "database" && syncMoreAction ? (
+      <PageHeaderButton
+        icon={<MoreHorizontal size={22} strokeWidth={2.2} aria-hidden="true" />}
+        aria-label={syncTranslator.t("automatic.moreActions")}
+        onClick={syncMoreAction}
+      />
     ) : undefined;
 
   return (
@@ -238,6 +251,7 @@ function SettingsModuleShell(props: { module: SettingModuleKey }) {
         <ModuleSection
           module={props.module}
           onOpenModule={openModule}
+          onRegisterSyncMore={props.module === "database" ? registerSyncMore : undefined}
           safeSetting={app.syncSettings.safeSetting}
           databases={app.bootstrap.databases}
           versions={app.bootstrap.versions}

@@ -51,14 +51,14 @@ const deferred = () => {
   });
   return { promise, resolve, reject };
 };
-const render = async () => {
+const render = async (deviceName = mobileDeviceName(mocks.setting)) => {
   await act(async () =>
     root.render(
       <I18nRuntimeProvider runtime={mobileI18n}>
         <RouterProvider rootKey="collaboration-settings-locale-root">
           <CollaborationSection />
           <div data-device-settings>
-            <DeviceNameRow name={mobileDeviceName(mocks.setting)} />
+            <DeviceNameRow name={deviceName} />
           </div>
         </RouterProvider>
       </I18nRuntimeProvider>
@@ -151,6 +151,8 @@ it("默认昵称保持身份原文，失败保留原诊断与草稿而不写设�
   if (!input) throw new Error("nickname input missing");
   expect(input.value).toBe(originalName);
   await edit(input, "失败也要保留的原稿");
+  await render("外部更新");
+  expect(input.value).toBe("失败也要保留的原稿");
   await act(async () => byText(syncTranslator.t("deviceName.save"))?.click());
   const cause = new Error("local write failed");
   await act(async () => pending.reject(cause));

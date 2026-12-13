@@ -54,7 +54,7 @@
   "settings.shortcuts.label": "快捷键",
   "settings.shortcuts.description": "浏览电脑版全部快捷键，支持按操作搜索或直接按键反查",
   "settings.sync.label": "同步",
-  "settings.sync.description": "把数据库和本地资源文件同步到远端，全部手动触发",
+  "settings.sync.description": "在多台设备间同步数据库与资源文件，支持增量同步与覆盖同步",
   "settings.imageBed.label": "资源存储",
   "settings.imageBed.description": "笔记里插入的图片和附件上传到哪里",
   "settings.cache.label": "剪藏与缓存",

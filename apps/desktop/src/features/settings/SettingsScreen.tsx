@@ -175,7 +175,7 @@ export function SettingsScreen() {
           scrollRef={setScrollEl}
           className="mr-1.5 min-h-0 overscroll-y-contain [scrollbar-gutter:stable]"
         >
-          <div className="mx-auto w-full max-w-[880px] px-10 pt-6 pb-16">
+          <div className="mx-auto w-full max-w-[920px] px-10 pt-6 pb-16">
             <header className="mb-7">
               <h1 className="text-tau-title-lg text-ink-1 font-semibold">{activeDef.label}</h1>
               {!locked && <p className="text-tau-meta text-ink-2 mt-1">{activeDef.description}</p>}

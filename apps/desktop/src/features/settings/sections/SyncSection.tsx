@@ -5,6 +5,7 @@ import {
   useActivationI18n,
   useSyncActivation,
 } from "@tau/shared/sync-activation";
+import { useAppI18n } from "@/app/i18n/react";
 import { useSettingsStore } from "@/app/settingsStore";
 import { closeWindow } from "@/commands/window";
 import { Dialog, DialogBody } from "@tau/ui";
@@ -73,6 +74,8 @@ interface PendingLargePrompt {
 
 export function SyncSection() {
   const { locale } = useSyncI18n();
+  const { t } = useAppI18n();
+  const settingsOpen = useSettingsStore(state => state.open);
   const queryClient = useQueryClient();
   const setting = useSettingStore(s => s.setting);
   const deviceName = useCollaborationStore(state => state.nickname);
@@ -215,15 +218,31 @@ export function SyncSection() {
     },
   });
   const activationStrings = useActivationI18n();
+  const registration = automatic.data?.registration;
+  const canEnable =
+    isReady &&
+    activeControl &&
+    automatic.isSuccess &&
+    !isDbSyncing &&
+    !resourceSync.isSyncing &&
+    !switcher.busy &&
+    (!registration || registration.providerId === selectedId);
+  const pendingPlugins = JSON.stringify(
+    (automatic.data?.pluginStorage?.undeclared ?? []).map(item => [item.pluginId, item.total])
+  );
+  const [acceptedPlugins, setAcceptedPlugins] = useState<string>();
   const activation = useSyncActivation(controlOwner, {
-    enable: (id, plugins) =>
-      changeAutomatic(
+    enable: async (id, plugins) => {
+      if (!canEnable) return;
+      setAcceptedPlugins(pendingPlugins);
+      return changeAutomatic(
         true,
         automatic.data?.registration ? undefined : plugins,
         undefined,
         undefined,
         id
-      ),
+      );
+    },
     stop: id => setReplicaControl({ enabled: false, activationId: id }, controlScope),
   });
   useLayoutEffect(() => {
@@ -291,6 +310,7 @@ export function SyncSection() {
     } else void changeAutomatic(enabled, plugins, retireActor, collection).catch(() => undefined);
   };
   const currentControl =
+    control.variables?.request.providerId === selectedId &&
     control.variables?.scope.databaseName === controlScope.databaseName &&
     control.variables?.scope.connectionId === controlScope.connectionId;
   const legacyAllowed =
@@ -678,62 +698,85 @@ export function SyncSection() {
       ? (100 * resourceSync.progress.processedFiles) / resourceSync.progress.totalFiles
       : 0;
 
-  if (activation.attempt) {
+  const { attempt, dismiss } = activation;
+  const activationJustSucceeded =
+    attempt?.phase === "success" &&
+    settingsOpen &&
+    registration?.enabled &&
+    registration.providerId === selectedId &&
+    registration.intentId === control.data?.registration?.intentId;
+  const staleAttempt =
+    attempt &&
+    !activation.locked &&
+    (attempt.phase === "success"
+      ? !activationJustSucceeded
+      : control.variables?.request.providerId !== selectedId ||
+        (!registration && acceptedPlugins !== pendingPlugins));
+  useLayoutEffect(() => {
+    if (staleAttempt) dismiss();
+  }, [staleAttempt, dismiss]);
+  const isActivatingInline = attempt && attempt.phase !== "success" && !staleAttempt;
+
+  // 探测和确认可能跨过切库、登记写入或另一轮启用。
+  const canSwitchProvider = () => {
+    const current = queryClient.getQueryState<typeof automatic.data>(controlKey);
     return (
-      <>
-        <ActivationPanel
-          activation={activation}
-          library={controlScope.databaseName ?? database.active ?? ""}
-          provider={providerTitle}
-          {...describeActivationProgress(
-            automatic.data?.runtime.progress,
-            stage => syncTranslator.t(`progress.${stage}`),
-            amount => syncTranslator.t("progress.parts", { amount })
-          )}
-          onBack={() => {
-            activation.dismiss();
-            useSettingsStore.getState().closeSettings();
-          }}
-        />
-        <Dialog
-          open={Boolean(activation.attempt.confirming)}
-          title={activationStrings.t("confirm")}
-          onOpenChange={open => {
-            if (!open) activation.stay();
-          }}
-        >
-          <DialogBody>
-            <ActivationConfirmation activation={activation} />
-          </DialogBody>
-        </Dialog>
-      </>
+      isCurrentScope(controlScope) &&
+      !inFlight.current.has(controlOwner) &&
+      current?.status === "success" &&
+      !current.data?.registration &&
+      useSettingStore.getState().setting.sync.plugin?.id === selectedId
     );
-  }
+  };
+
   return (
     <>
-      <SettingsTabs
-        label={syncTranslator.t("tabs.label")}
-        value={tab}
-        onChange={setTab}
-        items={[
-          { key: "overview", label: syncTranslator.t("tabs.cloud") },
-          { key: "database", label: syncTranslator.t("tabs.local") },
-        ]}
-      />
+      <div inert={activation.locked} className={activation.locked ? "opacity-55" : undefined}>
+        <SettingsTabs
+          label={syncTranslator.t("tabs.label")}
+          value={tab}
+          onChange={next => {
+            if (!activation.locked) setTab(next);
+          }}
+          items={[
+            { key: "overview", label: syncTranslator.t("tabs.cloud") },
+            { key: "database", label: syncTranslator.t("tabs.local") },
+          ]}
+        />
+      </div>
 
       {tab === "overview" ? (
         <>
-          {deviceName && (
-            <SettingsGroup>
-              <SettingRow
-                title={syncTranslator.t("deviceName.label")}
-                description={syncTranslator.t("deviceName.hint")}
-              >
-                <DeviceNameEditor name={deviceName} />
-              </SettingRow>
-            </SettingsGroup>
+          {activationJustSucceeded && (
+            <div className="bg-ok-soft text-ink-1 text-tau-meta mb-5 flex flex-wrap items-center justify-between gap-2 rounded-[12px] px-4 py-2.5">
+              <div role="status" className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="text-ok font-semibold">{activationStrings.t("success")}</span>
+                <span className="text-ink-2">{activationStrings.t("ready")}</span>
+              </div>
+              <Button size="sm" variant="ghost" onClick={activation.dismiss}>
+                {t("shell.close")}
+              </Button>
+            </div>
           )}
-          {!activeControl || !automatic.data ? (
+
+          {isActivatingInline ? (
+            <ActivationPanel
+              inline
+              retryDisabled={!canEnable || controlPending.has(controlOwner)}
+              activation={activation}
+              library={controlScope.databaseName ?? database.active ?? ""}
+              provider={providerTitle}
+              {...describeActivationProgress(
+                automatic.data?.runtime.progress,
+                stage => syncTranslator.t(`progress.${stage}`),
+                amount => syncTranslator.t("progress.parts", { amount })
+              )}
+              onBack={() => {
+                activation.dismiss();
+                useSettingsStore.getState().closeSettings();
+              }}
+            />
+          ) : !activeControl || !automatic.data ? (
             <SettingsGroup>
               <SettingRow
                 title={syncTranslator.t(
@@ -780,7 +823,7 @@ export function SyncSection() {
                 <>
                   <AutomaticSyncSection
                     deviceName={deviceName}
-                    key={controlOwner}
+                    key={JSON.stringify([controlOwner, selectedId])}
                     status={activeControl ? automatic.data : undefined}
                     schedule={schedule}
                     scheduleBusy={
@@ -792,7 +835,7 @@ export function SyncSection() {
                     providerTitle={isConfigured ? providerTitle : undefined}
                     loading={!activeControl || automatic.isLoading}
                     busy={controlPending.has(controlOwner)}
-                    ready={isReady && !isAnySyncing && !resourceSync.isSyncing}
+                    ready={canEnable}
                     error={
                       (currentControl && control.error) ||
                       automatic.error ||
@@ -1093,37 +1136,62 @@ export function SyncSection() {
             </>
           )}
 
-          <SettingsGroup
-            title={syncTranslator.t("service.title")}
-            description={syncTranslator.t("service.description")}
-          >
-            <ProviderChoiceList
-              sections={pluginSections}
-              configurations={sync.plugin?.configurations}
-              current={sync.plugin?.id ?? ""}
-              from="sync"
-              disabled={
-                isAnySyncing ||
-                resourceSync.refreshing ||
-                !activeControl ||
-                !automatic.isSuccess ||
-                controlPending.has(controlOwner)
-              }
-              probing={switcher.probing}
-              addLabel={syncTranslator.t("service.add")}
-              onSelect={(pluginId, title) => {
-                const registered = automatic.data?.registration;
-                if (!registered) void switcher.request(pluginId, title);
-                else if (registered.providerId === pluginId) selectSyncProvider(pluginId);
-                else toast.error(syncTranslator.t("automatic.providerFixed"));
-              }}
-            />
-          </SettingsGroup>
+          <div inert={activation.locked} className={activation.locked ? "opacity-55" : undefined}>
+            <SettingsGroup
+              title={syncTranslator.t("service.title")}
+              description={syncTranslator.t("service.description")}
+            >
+              <ProviderChoiceList
+                sections={pluginSections}
+                configurations={sync.plugin?.configurations}
+                current={sync.plugin?.id ?? ""}
+                from="sync"
+                disabled={
+                  isAnySyncing ||
+                  resourceSync.refreshing ||
+                  !activeControl ||
+                  !automatic.isSuccess ||
+                  controlPending.has(controlOwner) ||
+                  activation.locked ||
+                  switcher.busy
+                }
+                probing={switcher.probing}
+                addLabel={syncTranslator.t("service.add")}
+                onSelect={(pluginId, title) => {
+                  if (!registration) void switcher.request(pluginId, title, canSwitchProvider);
+                  else if (registration.providerId === pluginId) selectSyncProvider(pluginId);
+                  else toast.error(syncTranslator.t("automatic.providerFixed"));
+                }}
+              />
+            </SettingsGroup>
+            {deviceName && !(effectiveMode === "incremental" && hasRegistration) && (
+              <SettingsGroup>
+                <SettingRow
+                  title={syncTranslator.t("deviceName.label")}
+                  description={syncTranslator.t("deviceName.hint")}
+                >
+                  <DeviceNameEditor name={deviceName} />
+                </SettingRow>
+              </SettingsGroup>
+            )}
+          </div>
           {switcher.dialog}
         </>
       ) : (
         <LocalDatabasePanel />
       )}
+
+      <Dialog
+        open={Boolean(activation.attempt?.confirming)}
+        title={activationStrings.t("confirm")}
+        onOpenChange={open => {
+          if (!open) activation.stay();
+        }}
+      >
+        <DialogBody>
+          <ActivationConfirmation activation={activation} />
+        </DialogBody>
+      </Dialog>
 
       <LargeFileConfirmDialog
         open={largePrompt !== null}

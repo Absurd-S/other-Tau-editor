@@ -1,4 +1,5 @@
 import { useSettingsStore } from "@/app/settingsStore";
+import { appTranslator } from "@/app/i18n/messages";
 import { desktopLocaleSource } from "@/app/i18n/runtime";
 import { EventEmitter } from "node:events";
 import * as electron from "@/electron";
@@ -541,6 +542,41 @@ it("同步服务列表只显示摘要，未配置不可选，切换前先探测�
   expect(mocks.probe).toHaveBeenCalledWith("other.sync", { bucket: "dav", secret: "y" });
 });
 
+it("服务探测期间不能启用，旧库的探测结果不能切换新库服务", async () => {
+  mocks.sections = [providerSection("test.sync", "S3"), providerSection("other.sync", "WebDAV")];
+  useSettingStore.setState(({ setting }) => ({
+    setting: {
+      ...setting,
+      sync: {
+        ...setting.sync,
+        plugin: {
+          id: "test.sync",
+          configurations: {
+            "test.sync": { bucket: "notes", secret: "x" },
+            "other.sync": { bucket: "dav", secret: "y" },
+          },
+        },
+      },
+    },
+  }));
+  let finish!: (result: { version: number }) => void;
+  mocks.probe.mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        finish = resolve;
+      })
+  );
+  render();
+  await switchToIncremental();
+  await act(async () => controlElement('input[value="other.sync"]').click());
+  expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(true);
+  await act(async () => {
+    rememberDatabaseConnection({ databaseName: "data.db", connectionId: "replacement" });
+    finish({ version: 0 });
+  });
+  expect(useSettingStore.getState().setting.sync.plugin?.id).toBe("test.sync");
+});
+
 it("目标云端已有数据时确认后才切换", async () => {
   mocks.sections = [providerSection("test.sync", "S3"), providerSection("other.sync", "WebDAV")];
   mocks.probe.mockResolvedValue({ version: 5 });
@@ -998,6 +1034,13 @@ it("启用期间返回不会直接关设置，继续不会重发，确认退出�
   await switchToIncremental();
   await vi.waitFor(() => expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(false));
   await act(async () => button(syncTranslator.t("automatic.enable")).click());
+  const verifyLibraryLocked = () => {
+    const local = controlElement('[data-tab="database"]');
+    act(() => local.click());
+    expect(local.getAttribute("aria-selected")).toBe("false");
+    expect(useSettingsStore.getState().beforeLeave).toBeTypeOf("function");
+  };
+  verifyLibraryLocked();
   const back = () => act(async () => useSettingsStore.getState().closeSettings());
   const choose = async (label: string) => {
     const choice = Array.from(document.querySelectorAll("button")).find(
@@ -1017,6 +1060,7 @@ it("启用期间返回不会直接关设置，继续不会重发，确认退出�
     activationId: libraries.controlSet.mock.calls[0][0].activationId,
   });
   expect(useSettingsStore.getState().open).toBe(true);
+  verifyLibraryLocked();
   await act(async () => finish({ runtime: { phase: "stopped" } }));
   await vi.waitFor(() => expect(useSettingsStore.getState().open).toBe(false));
 });
@@ -1071,6 +1115,89 @@ it("旧插件资料须明确选择本机只读，选择不能带到另一个资�
     },
     { databaseName: "other.db", connectionId: "other-connection" }
   );
+});
+
+it("启用失败后服务不可用时不能重试，更换服务时清除旧错误并重新检查就绪状态", async () => {
+  libraries.controlSet.mockRejectedValueOnce(new Error("offline"));
+  render();
+  await switchToIncremental();
+  await act(async () => button(syncTranslator.t("automatic.enable")).click());
+  await vi.waitFor(() => expect(container.querySelector('[role="alert"]')).not.toBeNull());
+  mocks.pluginState = "failed";
+  render();
+  const retry = button(desktopI18n.get(activationMessages).t("retry"));
+  expect(retry.disabled).toBe(true);
+  act(() =>
+    useSettingStore.setState(({ setting }) => ({
+      setting: {
+        ...setting,
+        sync: {
+          ...setting.sync,
+          plugin: { id: "other.sync", configurations: { "other.sync": {} } },
+        },
+      },
+    }))
+  );
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(true);
+});
+
+it("启用成功后留在运行态，关闭再打开设置不会带回完成提示", async () => {
+  const active: MainReplicaControlStatus = {
+    registration: {
+      providerId: "test.sync",
+      enabled: true,
+      phase: "active",
+      intentId: "activated",
+    },
+    runtime: { phase: "idle", lastSyncedAt: 1 },
+  };
+  libraries.controlSet.mockImplementationOnce(async () => {
+    libraries.controlRead.mockResolvedValue(active);
+    return active;
+  });
+  useSettingsStore.getState().openSettings("sync");
+  render();
+  await switchToIncremental();
+  await act(async () => button(syncTranslator.t("automatic.enable")).click());
+  const closeNotice = () => button(appTranslator.t("shell.close"));
+  await vi.waitFor(() => expect(closeNotice()?.disabled).toBe(false));
+  expect(button(syncTranslator.t("automatic.pause")).disabled).toBe(false);
+  expect(useSettingsStore.getState().beforeLeave).toBeUndefined();
+  act(() => useSettingsStore.getState().closeSettings());
+  act(() => useSettingsStore.getState().openSettings("sync"));
+  expect(closeNotice()).toBeUndefined();
+  expect(button(syncTranslator.t("automatic.pause")).disabled).toBe(false);
+  act(() => useSettingsStore.getState().closeSettings());
+});
+
+it("手动模式下已登记设备重试失败的同步时执行一轮同步并保留原登记", async () => {
+  const registration = {
+    providerId: "test.sync",
+    enabled: true,
+    phase: "active" as const,
+    intentId: "manual",
+  };
+  libraries.controlRead.mockResolvedValue({
+    registration,
+    runtime: { phase: "error", error: "offline" },
+  });
+  libraries.scheduleRead.mockResolvedValue({
+    autoSyncEnabled: false,
+    pollIntervalMs: 300_000,
+    syncOnForeground: true,
+    resourceDownloadMode: "on-demand",
+  });
+  libraries.syncNow.mockResolvedValue({
+    registration,
+    runtime: { phase: "idle", lastSyncedAt: 1 },
+  });
+  render();
+  await vi.waitFor(() => expect(button(syncTranslator.t("action.retry")).disabled).toBe(false));
+  await act(async () => button(syncTranslator.t("action.retry")).click());
+  await vi.waitFor(() => expect(container.querySelector('[role="alert"]')).toBeNull());
+  expect(libraries.syncNow).toHaveBeenCalledOnce();
+  expect(libraries.controlSet).not.toHaveBeenCalled();
 });
 
 it("自动同步在插件不可用时仍可暂停，暂停期间隐藏整库操作并等待回执", async () => {

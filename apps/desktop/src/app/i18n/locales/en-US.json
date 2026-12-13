@@ -54,7 +54,7 @@
   "settings.shortcuts.label": "Keyboard shortcuts",
   "settings.shortcuts.description": "Browse desktop keyboard shortcuts, search by action, or press keys to look them up.",
   "settings.sync.label": "Sync",
-  "settings.sync.description": "Manually sync your database and local resources to remote storage.",
+  "settings.sync.description": "Sync your database and local resources across devices with incremental or overwrite sync.",
   "settings.imageBed.label": "Resource storage",
   "settings.imageBed.description": "Choose where images and attachments added to notes are uploaded.",
   "settings.cache.label": "Clipping and cache",

@@ -350,6 +350,20 @@ describe("同步中心", () => {
       enabled: false,
     });
     expect(paused?.intentId).not.toBe(saved.intentId);
+    const resume = syncTranslator.t("automatic.resume");
+    await vi.waitFor(() => {
+      expect(findButton(resume, activePage())?.hasAttribute("disabled")).toBe(true);
+    });
+    const more = syncTranslator.t("automatic.moreActions");
+    await click(
+      activePage()?.querySelector<HTMLButtonElement>(`button[aria-label="${more}"]`) ?? null
+    );
+    await vi.waitFor(() => {
+      const action = [...document.querySelectorAll("button")].find(
+        item => !host?.contains(item) && item.textContent?.includes(resume)
+      );
+      expect(action?.disabled).toBe(true);
+    });
     expect(app.handleSyncUpload).not.toHaveBeenCalled();
     expect(app.handleSyncDownload).not.toHaveBeenCalled();
     expect(app.handleCheckVersions).not.toHaveBeenCalled();

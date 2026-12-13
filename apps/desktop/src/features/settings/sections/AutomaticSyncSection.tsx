@@ -11,13 +11,17 @@ import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedul
 import { QrCodeSvg } from "@tau/shared/qr-code";
 import { useState } from "react";
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CloudOff,
   Copy,
   Laptop,
+  MessageSquare,
   Pause,
   Play,
   QrCode,
+  Radio as RadioIcon,
   RefreshCw,
 } from "lucide-react";
 import {
@@ -33,6 +37,7 @@ import {
   cn,
   toast,
 } from "@tau/ui";
+import { DeviceNameEditor } from "../components/DeviceNameEditor";
 import { SettingsGroup } from "../components/SettingsGroup";
 import { StatusChip } from "../components/StatusChip";
 import { SyncHelpPopover } from "../components/SyncHelpPopover";
@@ -400,45 +405,33 @@ export function AutomaticSyncSection({
 
   /* ── 已启用增量同步：状态（融合添加其他设备）+ 自动同步 + 附件下载方式 + 设备 + 云端维护 ── */
   const statusDisplay = (() => {
-    if (phase === "error")
-      return { tone: "danger" as const, title: t("automatic.error"), desc: undefined };
-    if (phase === "paused")
-      return { tone: "warn" as const, title: t("automatic.paused"), desc: undefined };
-    if (phase === "preparing")
-      return { tone: "accent" as const, title: t("automatic.preparing"), desc: undefined };
+    if (phase === "error") return { title: t("automatic.error"), desc: undefined };
+    if (phase === "paused") return { title: t("automatic.paused"), desc: undefined };
+    if (phase === "preparing") return { title: t("automatic.preparing"), desc: undefined };
     if (phase === "syncing" || syncingNow)
-      return { tone: "accent" as const, title: t("automatic.syncing"), desc: undefined };
+      return { title: t("automatic.syncing"), desc: undefined };
     if (isManualPending)
       return {
-        tone: "accent" as const,
         title: t("automatic.manualPending"),
         desc: t("automatic.manualPendingDesc"),
       };
     if (isManualOff)
       return {
-        tone: undefined,
         title: t("automatic.manualClosed"),
         desc: t("automatic.manualClosedDesc"),
       };
     if (isRealtimeConnected)
       return {
-        tone: "ok" as const,
         title: t("automatic.realtimeConnected"),
         desc: t("automatic.realtimeConnectedDesc"),
       };
     if (isRealtimeDegraded)
       return {
-        tone: "warn" as const,
         title: t("automatic.realtimeDegraded"),
         desc: t("automatic.realtimeDegradedDesc", { minutes: intervalMin }),
       };
-    if (phase === "waiting")
-      return { tone: "warn" as const, title: t("automatic.waiting"), desc: undefined };
-    return {
-      tone: "ok" as const,
-      title: t("automatic.current"),
-      desc: lastSyncedText ? t("automatic.lastSynced", { time: lastSyncedText }) : undefined,
-    };
+    if (phase === "waiting") return { title: t("automatic.waiting"), desc: undefined };
+    return { title: t("automatic.current"), desc: undefined };
   })();
 
   const confirmed =
@@ -455,45 +448,183 @@ export function AutomaticSyncSection({
           ? t("automatic.triggerDegraded", { minutes: intervalMin })
           : t("automatic.triggerInterval", { minutes: intervalMin });
 
+  const devices = status?.runtime.peers?.devices ?? [];
+  const currentDevice = devices.find(device => device.current);
+  const orderedDevices = [
+    ...(currentDevice || deviceName ? [currentDevice] : []),
+    ...devices.filter(device => !device.current),
+  ];
+
+  const heroIcon = (() => {
+    if (phase === "error")
+      return {
+        tone: "bg-danger-soft text-danger",
+        node: <CloudOff size={18} strokeWidth={2} aria-hidden="true" />,
+      };
+    if (phase === "paused")
+      return {
+        tone: "bg-warn-soft text-warn",
+        node: <Pause size={17} strokeWidth={2.1} aria-hidden="true" />,
+      };
+    if (phase === "preparing" || phase === "syncing" || syncingNow)
+      return {
+        tone: "bg-accent-soft text-accent-text",
+        node: (
+          <RefreshCw
+            size={17}
+            strokeWidth={2.1}
+            className="animate-spin [animation-duration:1.6s]"
+            aria-hidden="true"
+          />
+        ),
+      };
+    if (isRealtimeDegraded)
+      return {
+        tone: "bg-warn-soft text-warn",
+        node: <RadioIcon size={18} strokeWidth={2} aria-hidden="true" />,
+      };
+    return {
+      tone: "bg-ok-soft text-ok",
+      node: <CheckCircle2 size={18} strokeWidth={2} aria-hidden="true" />,
+    };
+  })();
+
+  const statusMetaLine = [
+    providerTitle,
+    statusDisplay.desc,
+    lastSyncedText ? t("automatic.lastSynced", { time: lastSyncedText }) : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
   return (
     <>
-      {/* 1. 运行状态（与「添加其他设备」融为一体） */}
-      <SettingsGroup
-        bare
-        title={t("automatic.statusTitle")}
-        action={<StatusChip tone={statusDisplay.tone}>{statusDisplay.title}</StatusChip>}
-      >
+      {/* 1. 运行状态（紧凑头行 + 右侧精简动作条，常态不堆叠诊断按钮） */}
+      <SettingsGroup bare>
         <Panel pad="none" className="rounded-[14px] px-4 py-4">
-          <div className="min-w-0">
-            <p role="status" className="text-tau-body-lg text-ink-1 font-semibold">
-              {statusDisplay.title}
-            </p>
-            <ReplicaProgress progress={status?.runtime.progress} />
-            {(statusDisplay.desc || lastSyncedText) && (
-              <p className="text-tau-meta text-ink-2 mt-0.5">
-                {[
-                  statusDisplay.desc,
-                  statusDisplay.desc && lastSyncedText
-                    ? t("automatic.lastSynced", { time: lastSyncedText })
-                    : undefined,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </p>
-            )}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <span
+                className={cn(
+                  "grid size-9 shrink-0 place-items-center rounded-[10px]",
+                  heroIcon.tone
+                )}
+              >
+                {heroIcon.node}
+              </span>
+              <div className="min-w-0">
+                <p role="status" className="text-tau-body-lg text-ink-1 font-semibold">
+                  {statusDisplay.title}
+                </p>
+                {statusMetaLine && (
+                  <p className="text-tau-meta text-ink-2 mt-0.5 tabular-nums">{statusMetaLine}</p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {phase === "error" && registration.enabled && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={syncingNow}
+                  disabled={
+                    busy ||
+                    loading ||
+                    !ready ||
+                    syncingNow ||
+                    (registration.phase === "active" && !onSyncNow)
+                  }
+                  onClick={() =>
+                    registration.phase === "active" ? void onSyncNow?.() : onSet(true)
+                  }
+                >
+                  {t("action.retry")}
+                </Button>
+              )}
+              {phase !== "error" &&
+                registration.enabled &&
+                registration.phase === "active" &&
+                onSyncNow && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={RefreshCw}
+                    loading={syncingNow}
+                    loadingText={t("automatic.syncingNow")}
+                    disabled={busy || loading || !ready || syncingNow}
+                    onClick={() => void onSyncNow()}
+                  >
+                    {t("automatic.syncNow")}
+                  </Button>
+                )}
+              {canAddDevice && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={QrCode}
+                  loading={pairingLoading}
+                  disabled={busy || loading}
+                  onClick={() => void handleTogglePairing()}
+                >
+                  {pairingOpen ? t("automatic.hidePairing") : t("automatic.addOtherDevice")}
+                </Button>
+              )}
+              <Button
+                variant={registration.enabled ? "ghost" : "primary"}
+                size="sm"
+                icon={registration.enabled ? Pause : Play}
+                loading={busy}
+                disabled={busy || loading || !status || (!registration.enabled && !ready)}
+                onClick={() => onSet(!registration.enabled)}
+              >
+                {t(registration.enabled ? "automatic.pause" : "automatic.resume")}
+              </Button>
+            </div>
           </div>
 
+          <ReplicaProgress progress={status?.runtime.progress} />
+
           {failure !== undefined && (
-            <p role="alert" className="text-danger text-tau-meta mt-2.5">
-              {String(failure).includes("REPLICA_BACKUP_FAILED")
-                ? t("automatic.backupFailed")
-                : failure instanceof Error
-                  ? failure.message
-                  : String(failure)}
-            </p>
+            <div className="bg-danger-soft text-ink-1 mt-3 space-y-2 rounded-[10px] px-3 py-2.5">
+              <p role="alert" className="text-tau-meta leading-relaxed">
+                {String(failure).includes("REPLICA_BACKUP_FAILED")
+                  ? t("automatic.backupFailed")
+                  : failure instanceof Error
+                    ? failure.message
+                    : String(failure)}
+              </p>
+              {phase === "error" && (
+                <p className="text-tau-sm text-ink-2 leading-relaxed">
+                  {t("help.errorRecovery.body")}
+                </p>
+              )}
+              {onDiagnostics && (
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={MessageSquare}
+                    disabled={copying || loading || busy}
+                    onClick={() => void reportIssue()}
+                  >
+                    {t("automatic.feedback")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={Copy}
+                    disabled={copying || loading || busy}
+                    onClick={() => void handleCopyDiagnostics()}
+                  >
+                    {t("automatic.diagnostics")}
+                  </Button>
+                </div>
+              )}
+            </div>
           )}
 
-          <dl className="border-line-2 mt-3.5 grid grid-cols-3 gap-3 border-t pt-3">
+          <dl className="border-line-2 mt-3.5 grid grid-cols-3 gap-4 border-t pt-3">
             <div className="min-w-0">
               <dt className="text-tau-sm text-ink-3">{t("automatic.statPending")}</dt>
               <dd
@@ -528,66 +659,6 @@ export function AutomaticSyncSection({
               </dd>
             </div>
           </dl>
-
-          <div className="mt-4 flex flex-wrap items-center gap-2">
-            {registration.enabled && registration.phase === "active" && onSyncNow && (
-              <Button
-                variant="primary"
-                size="sm"
-                icon={RefreshCw}
-                loading={syncingNow}
-                loadingText={t("automatic.syncingNow")}
-                disabled={busy || loading || !ready || syncingNow}
-                onClick={() => void onSyncNow()}
-              >
-                {t("automatic.syncNow")}
-              </Button>
-            )}
-            {canAddDevice && (
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={QrCode}
-                loading={pairingLoading}
-                disabled={busy || loading}
-                onClick={() => void handleTogglePairing()}
-              >
-                {pairingOpen ? t("automatic.hidePairing") : t("automatic.addOtherDevice")}
-              </Button>
-            )}
-            <Button
-              variant={registration.enabled ? "secondary" : "primary"}
-              size="sm"
-              icon={registration.enabled ? Pause : Play}
-              loading={busy}
-              disabled={busy || loading || !status || (!registration.enabled && !ready)}
-              onClick={() => onSet(!registration.enabled)}
-            >
-              {t(registration.enabled ? "automatic.pause" : "automatic.resume")}
-            </Button>
-            {phase === "error" && (
-              <p className="text-tau-sm text-ink-2 w-full">{t("help.errorRecovery.body")}</p>
-            )}
-            {phase === "error" && registration.enabled && (
-              <Button size="sm" disabled={busy || loading || !ready} onClick={() => onSet(true)}>
-                {t("action.retry")}
-              </Button>
-            )}
-            {onDiagnostics && (
-              <span className="ml-auto inline-flex flex-wrap items-center gap-1.5">
-                {feedbackActions}
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  loading={diagLoading}
-                  disabled={loading || busy}
-                  onClick={() => void handleToggleDiagPreview()}
-                >
-                  {diagPreview !== null ? t("automatic.hideDiag") : t("automatic.previewDiag")}
-                </Button>
-              </span>
-            )}
-          </div>
 
           {canAddDevice && pairingOpen && (
             <div className="border-line-2 mt-4 border-t pt-3.5">
@@ -654,12 +725,6 @@ export function AutomaticSyncSection({
                 </div>
               )}
             </div>
-          )}
-
-          {diagPreview !== null && (
-            <pre className="border-line-1 bg-subtle text-ink-1 font-tau-mono text-tau-micro mt-3.5 max-h-[220px] overflow-auto rounded-[10px] border p-3 leading-relaxed">
-              {diagPreview}
-            </pre>
           )}
         </Panel>
       </SettingsGroup>
@@ -798,26 +863,21 @@ export function AutomaticSyncSection({
         </SettingsGroup>
       )}
 
-      {/* 4. 已同步设备 */}
-      {status?.runtime.peers?.devices.length ? (
+      {/* 4. 已同步设备（「本机名称」行内就地编辑，不再悬浮在页面最顶部） */}
+      {orderedDevices.length > 0 && (
         <SettingsGroup title={t("automatic.devices")}>
-          {status.runtime.peers.devices.map(device => {
-            const at = new Date(device.watermark?.updatedAt ?? NaN);
-            const stateTone =
-              device.state === "active"
-                ? ("ok" as const)
-                : device.state === "unconfirmed"
-                  ? ("warn" as const)
-                  : undefined;
+          {orderedDevices.map(device => {
+            const local = !device || device.current;
+            const at = new Date(device?.watermark?.updatedAt ?? NaN);
             return (
               <div
-                key={device.actor}
+                key={local ? "local" : `peer:${device.actor}`}
                 className={`flex min-h-14 items-center gap-3 px-3 py-2.5 ${ROW_DIVIDER}`}
               >
                 <span
                   className={cn(
                     "grid size-8 shrink-0 place-items-center rounded-[10px]",
-                    device.current ? "bg-accent-soft text-accent-text" : "bg-hover text-ink-2"
+                    local ? "bg-accent-soft text-accent-text" : "bg-hover text-ink-2"
                   )}
                 >
                   <Laptop size={15} strokeWidth={1.8} />
@@ -825,25 +885,39 @@ export function AutomaticSyncSection({
                 <div className="min-w-0 flex-1">
                   <div className="text-tau-body text-ink-1 flex flex-wrap items-center gap-1.5 font-medium">
                     <span className="truncate">
-                      {device.current && deviceName ? deviceName : device.name}
+                      {local && deviceName ? t("deviceName.label") : device?.name}
                     </span>
-                    <span className="font-tau-mono text-tau-micro text-ink-3">
-                      {device.actor.slice(0, 8)}
-                    </span>
-                    {device.current && (
-                      <StatusChip tone="accent">{t("automatic.thisDevice")}</StatusChip>
+                    {local && <StatusChip tone="accent">{t("automatic.thisDevice")}</StatusChip>}
+                    {device && (
+                      <>
+                        <span className="font-tau-mono text-tau-micro text-ink-3">
+                          {device.actor.slice(0, 8)}
+                        </span>
+                        <StatusChip
+                          tone={
+                            device.state === "active"
+                              ? "ok"
+                              : device.state === "unconfirmed"
+                                ? "warn"
+                                : undefined
+                          }
+                        >
+                          {t(`automatic.device.${device.state}`)}
+                        </StatusChip>
+                      </>
                     )}
-                    <StatusChip tone={stateTone}>
-                      {t(`automatic.device.${device.state}`)}
-                    </StatusChip>
                   </div>
-                  <div className="text-tau-sm text-ink-3 mt-0.5">
-                    {Number.isFinite(at.getTime())
-                      ? at.toLocaleString(locale)
-                      : t("automatic.device.noTime")}
+                  <div className="text-tau-sm text-ink-3 mt-0.5 tabular-nums">
+                    {!device
+                      ? t("deviceName.hint")
+                      : Number.isFinite(at.getTime())
+                        ? at.toLocaleString(locale)
+                        : t("automatic.device.noTime")}
                   </div>
                 </div>
-                {onRetire && !device.current && device.state !== "retired" && (
+                {local && deviceName ? (
+                  <DeviceNameEditor name={deviceName} />
+                ) : !local && onRetire && device.state !== "retired" ? (
                   <Button
                     size="sm"
                     variant="ghost"
@@ -853,23 +927,25 @@ export function AutomaticSyncSection({
                   >
                     {t("automatic.removeDevice")}
                   </Button>
-                )}
+                ) : null}
               </div>
             );
           })}
         </SettingsGroup>
-      ) : null}
+      )}
 
-      {/* 5. 云端空间维护（常态克制折叠，有活动计划时自动展开） */}
-      {hasCollections && onCollection && (
+      {/* 5. 云端空间维护与诊断（常态克制折叠，诊断工具安静收纳于此） */}
+      {((hasCollections && onCollection) || onDiagnostics) && (
         <SettingsGroup
           title={
             <span className="inline-flex items-center gap-1.5">
               <span>{t("maintenance.title")}</span>
-              <SyncHelpPopover topic="cloudGc" />
+              {hasCollections && <SyncHelpPopover topic="cloudGc" />}
             </span>
           }
           action={
+            hasCollections &&
+            onCollection &&
             !hasVisiblePlans && (
               <Button
                 size="sm"
@@ -887,83 +963,106 @@ export function AutomaticSyncSection({
               {t("automatic.collection.deleteForbidden")}
             </p>
           )}
-          {!hasVisiblePlans && !maintenanceExpanded ? (
-            <p className="text-tau-meta text-ink-2 px-3 py-2.5">{t("maintenance.idleSummary")}</p>
-          ) : (
-            collections.map(
-              ({ target, prefix, value: collection }) =>
-                collection && (
-                  <div key={target} className={`space-y-2.5 px-3 py-3 ${ROW_DIVIDER}`}>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="text-tau-body text-ink-1 font-medium">
-                          {t(`${prefix}.title`)}
+          {hasCollections &&
+            onCollection &&
+            (!hasVisiblePlans && !maintenanceExpanded ? (
+              <p className="text-tau-meta text-ink-2 px-3 py-2.5">{t("maintenance.idleSummary")}</p>
+            ) : (
+              collections.map(
+                ({ target, prefix, value: collection }) =>
+                  collection && (
+                    <div key={target} className={`space-y-2.5 px-3 py-3 ${ROW_DIVIDER}`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-tau-body text-ink-1 font-medium">
+                            {t(`${prefix}.title`)}
+                          </div>
+                          <p className="text-tau-sm text-ink-3 mt-0.5">
+                            {t(`${prefix}.description`)}
+                          </p>
                         </div>
-                        <p className="text-tau-sm text-ink-3 mt-0.5">
-                          {t(`${prefix}.description`)}
-                        </p>
+                        {collection.canPlan && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={collectionDisabled || collecting}
+                            onClick={() => onCollection({ action: "dry-run", target })}
+                          >
+                            {t(`${prefix}.inspect`)}
+                          </Button>
+                        )}
                       </div>
-                      {collection.canPlan && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={collectionDisabled || collecting}
-                          onClick={() => onCollection({ action: "dry-run", target })}
-                        >
-                          {t(`${prefix}.inspect`)}
-                        </Button>
+                      {collection.plans.length > 0 && (
+                        <ul className="space-y-2">
+                          {[...collection.plans].reverse().map(plan => (
+                            <li
+                              key={plan.id}
+                              className="border-line-2 flex flex-wrap items-center justify-between gap-2 rounded-[10px] border px-3 py-2"
+                            >
+                              <p role="status" className="text-tau-meta text-ink-1">
+                                {t(`${prefix}.${plan.phase}`, {
+                                  count: "objects" in plan ? plan.objects : plan.entries,
+                                  size:
+                                    "declaredBytes" in plan
+                                      ? formatSyncFileSize(plan.declaredBytes, locale)
+                                      : "",
+                                })}
+                              </p>
+                              <div className="flex items-center gap-2">
+                                {plan.phase === "dry-run" && collection.canExecute && (
+                                  <Button
+                                    size="sm"
+                                    variant="primary"
+                                    disabled={collectionDisabled || collecting}
+                                    onClick={() =>
+                                      onCollection({ action: "execute", id: plan.id, target })
+                                    }
+                                  >
+                                    {t(`${prefix}.execute`)}
+                                  </Button>
+                                )}
+                                {(plan.phase === "waiting" || plan.phase === "quarantine") && (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className="text-danger hover:bg-danger-soft"
+                                    disabled={collectionDisabled}
+                                    onClick={() =>
+                                      onCollection({ action: "cancel", id: plan.id, target })
+                                    }
+                                  >
+                                    {t("automatic.collection.cancel")}
+                                  </Button>
+                                )}
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
                       )}
                     </div>
-                    {collection.plans.length > 0 && (
-                      <ul className="space-y-2">
-                        {[...collection.plans].reverse().map(plan => (
-                          <li
-                            key={plan.id}
-                            className="border-line-2 flex flex-wrap items-center justify-between gap-2 rounded-[10px] border px-3 py-2"
-                          >
-                            <p role="status" className="text-tau-meta text-ink-1">
-                              {t(`${prefix}.${plan.phase}`, {
-                                count: "objects" in plan ? plan.objects : plan.entries,
-                                size:
-                                  "declaredBytes" in plan
-                                    ? formatSyncFileSize(plan.declaredBytes, locale)
-                                    : "",
-                              })}
-                            </p>
-                            <div className="flex items-center gap-2">
-                              {plan.phase === "dry-run" && collection.canExecute && (
-                                <Button
-                                  size="sm"
-                                  variant="primary"
-                                  disabled={collectionDisabled || collecting}
-                                  onClick={() =>
-                                    onCollection({ action: "execute", id: plan.id, target })
-                                  }
-                                >
-                                  {t(`${prefix}.execute`)}
-                                </Button>
-                              )}
-                              {(plan.phase === "waiting" || plan.phase === "quarantine") && (
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  className="text-danger hover:bg-danger-soft"
-                                  disabled={collectionDisabled}
-                                  onClick={() =>
-                                    onCollection({ action: "cancel", id: plan.id, target })
-                                  }
-                                >
-                                  {t("automatic.collection.cancel")}
-                                </Button>
-                              )}
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                )
-            )
+                  )
+              )
+            ))}
+          {onDiagnostics && (
+            <div className={`space-y-2.5 px-3 py-2.5 ${ROW_DIVIDER}`}>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {feedbackActions}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  loading={diagLoading}
+                  disabled={loading || busy}
+                  onClick={() => void handleToggleDiagPreview()}
+                >
+                  {diagPreview !== null ? t("automatic.hideDiag") : t("automatic.previewDiag")}
+                </Button>
+              </div>
+              {diagPreview !== null && (
+                <pre className="border-line-1 bg-surface text-ink-1 font-tau-mono text-tau-micro max-h-[220px] overflow-auto rounded-[10px] border p-3 leading-relaxed">
+                  {diagPreview}
+                </pre>
+              )}
+            </div>
           )}
         </SettingsGroup>
       )}
