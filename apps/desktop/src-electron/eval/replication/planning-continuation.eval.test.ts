@@ -342,6 +342,13 @@ async function fixture(
     loseAcknowledgement() {
       lostAcknowledgement = true;
     },
+    writeDuringSnapshot(sql: string) {
+      access.openSnapshot = async () => {
+        const { stamp, image } = await access.snapshot();
+        write(sql);
+        return { stamp, driver: new ReplicaDriver({}, Buffer.from(image)) };
+      };
+    },
     raceNextInstall(sql: string) {
       race = sql;
     },
@@ -812,6 +819,37 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
     { title: "remote", score: 7n, extra: "new value" },
   ]);
 });
+
+it("冻结后追加的本机写入沿原生证明接续，原捕获和接收副本都不必重建", async () => {
+  const f = await fixture();
+  const snapshots = f.endpoint.diagnostics.snapshots;
+  f.write("INSERT INTO facts VALUES(1,'offline',0)");
+  f.writeDuringSnapshot("UPDATE facts SET score=7 WHERE id=1");
+  await f.endpoint.reconcile();
+  expect(f.native.db.prepare("SELECT title,score FROM facts").get()).toEqual({
+    title: "offline",
+    score: 7n,
+  });
+  expect(f.native.db.prepare("SELECT id FROM replica_capture_batches").all()).toEqual([]);
+  expect(f.endpoint.diagnostics.snapshots).toBe(snapshots);
+  await f.replay();
+});
+
+it("离线队列跨页时，复制期间追加的修改排在原队列末尾且不重读整库", async () => {
+  const f = await fixture();
+  f.write("INSERT INTO facts VALUES(1,'offline',0)");
+  // 跨过首批 128 条原件，后续增量依赖最后一条的前值。
+  for (let score = 1; score <= 128; score++) f.write("UPDATE facts SET score=score+1 WHERE id=1");
+  f.writeDuringSnapshot("UPDATE facts SET score=score+1 WHERE id=1");
+  const first = await f.planner.convert();
+  expect(first).toMatchObject({ status: "committed", pending: true });
+  const snapshots = f.planner.diagnostics.snapshots;
+  await f.endpoint.reconcile();
+  expect(f.planner.diagnostics.snapshots).toBe(snapshots);
+  expect(f.native.db.prepare("SELECT score FROM facts").pluck().get()).toBe(129n);
+  expect(f.native.db.prepare("SELECT id FROM replica_capture_batches").all()).toEqual([]);
+  await f.replay();
+}, 30000);
 
 it("原生确认的远端增量能推进空闲来源观察，随后本地写入按准确尾段继续且与完整重放一致", async () => {
   const f = await fixture();

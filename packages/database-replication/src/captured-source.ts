@@ -63,6 +63,7 @@ export interface CapturedSourceAccess {
     driver: ReplicaDriver;
   }>;
   readonly localInverse?: true;
+  yieldToHost?(): Promise<void>;
   inverse(receipt: CapturedSourceReceipt): Promise<Uint8Array>;
   commit(input: {
     expected: string;
@@ -280,8 +281,14 @@ async function openObservation(
       throw new Error("原生捕获没有覆盖准确复制profile，原件保留");
     let page = readBatchPage(driver, configuration, true);
     const snapshotLast = page[0]!.id;
+    let slice = Date.now();
     while (page.length) {
       for (const batch of page) {
+        if (access.yieldToHost && Date.now() - slice >= 12) {
+          await access.yieldToHost();
+          access.check();
+          slice = Date.now();
+        }
         const original = readBytes(driver, batch);
         const inverse = access.localInverse
           ? original
@@ -324,7 +331,7 @@ async function openObservation(
       batches,
       after: snapshotLast,
       witness,
-      nextPage: last.id !== snapshotLast,
+      nextPage: last.id !== snapshotLast ? { last: snapshotLast, tail: [] } : undefined,
       stamp,
       delta: true,
     };
@@ -342,7 +349,7 @@ interface CapturedObservation {
   readonly store: ReplicaStore;
   batches: Batch[];
   after: string;
-  nextPage: boolean;
+  nextPage?: { last: string; tail: Batch[] };
   witness?: string;
   stamp: string;
   delta: boolean;
@@ -497,12 +504,15 @@ export class CapturedSourcePlanner {
               ? { openSnapshot: this.access.openSnapshot.bind(this.access) }
               : {}),
             localInverse: this.access.localInverse,
+            yieldToHost: this.access.yieldToHost?.bind(this.access),
             inverse: receipt => this.access.inverse(receipt),
             commit: input => this.access.commit(input),
             check: () => this.check(),
           },
           this.options
         );
+        // 冻结和导入文件期间业务仍可写入，只接续原生能证明连续的新增批次。
+        if (this.access.openSnapshot && this.#observation) await this.extend();
         if (previous && this.#observation) await this.connectPreviousObservation(previous);
       }
       this.check();
@@ -514,6 +524,7 @@ export class CapturedSourcePlanner {
       const receipts: CapturedSourceReceipt[] = [];
       const raw: Uint8Array[] = [];
       let total = 0;
+      let slice = Date.now();
       for (let index = 0; index < batches.length; index++) {
         const batch = batches[index];
         if (!batch) throw new Error("原生捕获批次缺失");
@@ -524,6 +535,11 @@ export class CapturedSourcePlanner {
           break;
         if (batch.length > (this.options.maxBytes ?? maxCaptureBytes))
           throw new Error("单份原生捕获超过本轮转换预算，原批次保留");
+        if (this.access.yieldToHost && Date.now() - slice >= 12) {
+          await this.access.yieldToHost();
+          this.check();
+          slice = Date.now();
+        }
         const bytes = readBytes(driver, batch);
         if (!replayLocalCapture(store, bytes, this.options.policies)) store.applyCaptured(bytes);
         raw.push(bytes);
@@ -597,7 +613,10 @@ export class CapturedSourcePlanner {
         );
         const last = observed.batches.at(-1);
         if (!last) throw new Error("原观察后续队列页缺失");
-        observed.nextPage = last.id !== observed.after;
+        if (last.id === observed.nextPage.last) {
+          observed.batches.push(...observed.nextPage.tail);
+          observed.nextPage = undefined;
+        }
       }
       observed.stamp = committed;
       const pending = observed.batches.length > 0;
@@ -651,7 +670,7 @@ export class CapturedSourcePlanner {
   }
   private async connectPreviousObservation(previous: string): Promise<void> {
     const observed = this.#observation;
-    if (!observed) return;
+    if (!observed || observed.nextPage) return;
     const tail = await this.access.tail({ expected: previous, after: "0" });
     this.check();
     if (tail.status === "snapshot-required" || tail.stamp !== observed.stamp) return;
@@ -665,7 +684,7 @@ export class CapturedSourcePlanner {
       Object.values(tail.sequences).some(value => typeof value !== "string")
     )
       throw new Error("原生捕获尾段回执无效");
-    if (observed.nextPage || tail.batches.length !== observed.batches.length) return;
+    if (tail.batches.length !== observed.batches.length) return;
     let bytes = 0;
     for (const [index, item] of tail.batches.entries()) {
       const batch = observed.batches[index];
@@ -687,7 +706,7 @@ export class CapturedSourcePlanner {
   }
   private async extend(): Promise<boolean> {
     const observed = this.#observation;
-    if (!observed || observed.nextPage) return false;
+    if (!observed) return false;
     const tail = await this.access.tail({ expected: observed.stamp, after: observed.after });
     this.check();
     if (tail.status === "snapshot-required") return false;
@@ -734,17 +753,18 @@ export class CapturedSourcePlanner {
         bytes: Buffer.from(item.bytes),
       });
     }
+    // 快照内的原件仍按页读取，新增批次只能排在最后一页之后。
+    const queue = observed.nextPage?.tail ?? observed.batches;
     if (
-      observed.batches.length + batches.length > 8192 ||
-      observed.batches.reduce((sum, batch) => sum + (batch.bytes?.length ?? 0), total) >
-        64 * 1024 * 1024
+      queue.length + batches.length > 8192 ||
+      queue.reduce((sum, batch) => sum + (batch.bytes?.length ?? 0), total) > 64 * 1024 * 1024
     )
       return false;
     observed.sequences = { ...tail.sequences };
     observed.continuation = !observed.batches.length
       ? { expected: observed.stamp, sequences: observed.sequences }
       : undefined;
-    observed.batches.push(...batches);
+    queue.push(...batches);
     observed.after = String(after);
     observed.stamp = tail.stamp;
     this.#tails++;

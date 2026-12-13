@@ -38,6 +38,7 @@ export async function createMobileCapturePlanner(
   check();
   const access: CapturedSourceAccess = {
     localInverse: true,
+    yieldToHost: () => new Promise<void>(resolve => setTimeout(resolve, 0)),
     ...(runtime.planningPool && (options.storeOptions?.protocolEpoch ?? 1) >= 1
       ? {
           stream: {

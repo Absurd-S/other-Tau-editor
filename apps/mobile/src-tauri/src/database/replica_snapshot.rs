@@ -218,6 +218,10 @@ fn validate_generation(db: &Connection, scope: &CaptureScope) -> Result<(), Stri
 }
 pub(crate) fn read(db: &Connection, input: &ReadRequest) -> Result<Value, String> {
     validate_generation(db, &input.scope)?;
+    read_owned(input)
+}
+
+fn read_owned(input: &ReadRequest) -> Result<Value, String> {
     let file = {
         let state = snapshots()?;
         let owned = state.files.get(&input.id).ok_or(FAILURE)?;
@@ -265,24 +269,50 @@ pub(crate) fn open_material(
     directory: &Path,
     cache: Option<Connection>,
 ) -> Result<Value, String> {
+    let tx = db.unchecked_transaction().map_err(|_| FAILURE)?;
+    let stamp = replica_commit::token(&tx)?;
+    open_pinned(&tx, input, directory, cache, stamp)
+}
+
+// 水位包含连接身份。独立连接先固定读取版本，安装仍须用原业务连接的水位。
+fn pin_reader<'a>(
+    active: &Connection,
+    reader: &'a Connection,
+    scope: &CaptureScope,
+) -> Result<(rusqlite::Transaction<'a>, String), String> {
+    let stamp = replica_commit::token(active)?;
+    let tx = reader.unchecked_transaction().map_err(|_| FAILURE)?;
+    validate_generation(&tx, scope)?;
+    if replica_commit::token(active)? != stamp {
+        return Err("REPLICA_SNAPSHOT_FAILED: 固定读取版本时资料库已变化".into());
+    }
+    Ok((tx, stamp))
+}
+
+fn open_pinned(
+    tx: &rusqlite::Transaction<'_>,
+    input: &OpenRequest,
+    directory: &Path,
+    cache: Option<Connection>,
+    main_stamp: String,
+) -> Result<Value, String> {
     if cache.is_some() != matches!(input.purpose, SnapshotPurpose::Retention) {
         return Err("REPLICA_SNAPSHOT_INVALID: 缓存用途不符".into());
     }
-    validate_generation(db, &input.scope)?;
-    let tx = db.unchecked_transaction().map_err(|_| FAILURE)?;
+    validate_generation(tx, &input.scope)?;
     match input.purpose {
         SnapshotPurpose::Bootstrap => {
-            if !super::replica_bootstrap::uninitialized(&tx, &input.scope.configuration)? {
+            if !super::replica_bootstrap::uninitialized(tx, &input.scope.configuration)? {
                 return Ok(json!({"status":"ready"}));
             }
         }
         SnapshotPurpose::Capture => {
-            super::capture::verify_configuration(&tx, &input.scope.configuration)?
+            super::capture::verify_configuration(tx, &input.scope.configuration)?
         }
-        SnapshotPurpose::Receive => super::replica_exchange::validate_state(&tx, &input.scope)?,
-        SnapshotPurpose::Upgrade => super::replica_upgrade::ready(&tx, &input.scope)?,
+        SnapshotPurpose::Receive => super::replica_exchange::validate_state(tx, &input.scope)?,
+        SnapshotPurpose::Upgrade => super::replica_upgrade::ready(tx, &input.scope)?,
         SnapshotPurpose::Retention => {
-            super::replica_exchange::validate_state(&tx, &input.scope)?;
+            super::replica_exchange::validate_state(tx, &input.scope)?;
             if cache.is_none() {
                 return Err("REPLICA_SNAPSHOT_INVALID: 缓存来源缺失".into());
             }
@@ -314,12 +344,13 @@ pub(crate) fn open_material(
         }
         state.roots.insert(directory.to_owned());
     }
-    let main_stamp = replica_commit::token(&tx)?;
     let snapshot = if let Some(cache) = &cache {
         let cache_tx = cache.unchecked_transaction().map_err(|_| FAILURE)?;
         SnapshotFile::freeze(&cache_tx, directory)?
     } else {
-        SnapshotFile::freeze(&tx, directory)?
+        let mut snapshot = SnapshotFile::freeze(tx, directory)?;
+        snapshot.stamp = main_stamp.clone();
+        snapshot
     };
     let id = uuid::Uuid::new_v4().to_string();
     let result = json!({"status":"snapshot","id":id,"stamp":snapshot.stamp,"mainStamp":main_stamp,"bytes":snapshot.bytes,"sha256":snapshot.sha256});
@@ -462,12 +493,23 @@ pub async fn replica_snapshot_open(
         if db.database_name() != payload.scope.database {
             return Err("DATABASE_REPLACED: 规划资料库已切换".into());
         }
-        let result = if cache.is_some() {
-            open_material(&db, &payload, &directory, cache)?
+        let result = if matches!(
+            payload.purpose,
+            SnapshotPurpose::Capture | SnapshotPurpose::Receive
+        ) {
+            let reader = Connection::open_with_flags(
+                db.path().ok_or(FAILURE)?,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE,
+            )
+            .map_err(|_| FAILURE)?;
+            let (tx, stamp) = pin_reader(&db, &reader, &payload.scope)?;
+            drop(db);
+            open_pinned(&tx, &payload, &directory, None, stamp)?
         } else {
-            open(&db, &payload, &directory)?
+            let result = open_material(&db, &payload, &directory, cache)?;
+            drop(db);
+            result
         };
-        drop(db);
         drop(_cache_lock);
         seal(result)
     })
@@ -506,7 +548,9 @@ pub async fn replica_snapshot_read(
         if db.database_name() != payload.scope.database {
             return Err("DATABASE_REPLACED: 规划资料库已切换".into());
         }
-        read(&db, &payload)
+        validate_generation(&db, &payload.scope)?;
+        drop(db);
+        read_owned(&payload)
     })
     .await
     .map_err(|_| FAILURE.to_string())?
@@ -762,6 +806,68 @@ mod tests {
             configuration,
         };
         (db, scope)
+    }
+    #[test]
+    fn pinned_reader_keeps_original_version_and_rejects_install_after_local_write() {
+        let _registry = SNAPSHOT_TEST_LOCK.lock().unwrap();
+        let directory = std::env::temp_dir().join(format!("tau-reader-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("source.db");
+        let (fixture, scope) = scope_fixture();
+        fixture
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let active = Connection::open(&path).unwrap();
+        active.execute_batch("PRAGMA journal_mode=WAL;UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)").unwrap();
+        let reader = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let before = replica_commit::token(&active).unwrap();
+        let (tx, stamp) = pin_reader(&active, &reader, &scope).unwrap();
+        let write = super::super::capture::transaction(&active).unwrap();
+        write.execute("UPDATE facts SET value='later'", []).unwrap();
+        write.commit().unwrap();
+        let result = open_pinned(
+            &tx,
+            &OpenRequest {
+                scope: scope.clone(),
+                purpose: SnapshotPurpose::Receive,
+            },
+            &directory,
+            None,
+            stamp,
+        )
+        .unwrap();
+        drop(tx);
+        assert_eq!(result["stamp"], before);
+        let id = result["id"].as_str().unwrap().to_owned();
+        let copy = snapshots().unwrap().files[&id]
+            .snapshot
+            .lock()
+            .unwrap()
+            .path
+            .clone();
+        let frozen = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let value = |db: &Connection| {
+            db.query_row("SELECT value FROM facts", [], |row| row.get::<_, String>(0))
+                .unwrap()
+        };
+        assert_eq!(value(&frozen), "original");
+        assert_eq!(value(&active), "later");
+        assert!(
+            replica_commit::commit(&active, &before, &[], &BTreeMap::new(), || panic!(
+                "过期快照不可提交"
+            ))
+            .unwrap()
+            .is_none()
+        );
+        drop(frozen);
+        release(&ReleaseRequest {
+            scope,
+            id: Some(id),
+        })
+        .unwrap();
+        drop(reader);
+        drop(active);
+        fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn scope_generation_and_pending_queue_are_preserved_until_owned_release() {
