@@ -82,7 +82,7 @@ import {
   replicaDiagnosticId,
   replicaDiagnosticReason,
 } from "./diagnostics";
-import { ReplicaDriver, type CapturedRow, type NativeScalar } from "./driver";
+import { ReplicaApplyError, ReplicaDriver, type CapturedRow, type NativeScalar } from "./driver";
 import { ReplicaEventWindow, type EventWindowLimits } from "./event-window";
 import { createFactMirror, syncFactProjections, syncFactSequences } from "./fact-mirror";
 import type { ReplicaFieldOriginal, ReplicaFieldOriginalRequest } from "./field-original";
@@ -378,6 +378,7 @@ export class ReplicaStore {
   readonly #listeners = new Set<(change: ReplicaCommitted) => void>();
   #depth = 0;
   #reconciledStamp: string | undefined;
+  #failedReplay?: { stamp: string; error: ReplicaApplyError };
   readonly #verificationScope: (() => string) | undefined;
   readonly #openedScope: string | undefined;
   #restoredStamp: string | undefined;
@@ -2545,7 +2546,16 @@ export class ReplicaStore {
     }
   }
 
+  retryFailedReplay(): void {
+    this.#failedReplay = undefined;
+  }
+
+  private checkFailedReplay(): void {
+    if (this.#failedReplay?.stamp === this.driver.stamp()) throw this.#failedReplay.error;
+  }
+
   async reconcileRemote(): Promise<void> {
+    this.checkFailedReplay();
     if (!this.#backgroundPlan || this.#preparingApply) return this.reconcile();
     if (this.#reconciledStamp === this.driver.stamp()) return;
     if (this.#verifiedFactsStamp === this.driver.stamp()) {
@@ -3123,8 +3133,12 @@ export class ReplicaStore {
       });
     } catch (error) {
       this.#materializedProfile = materializedProfile;
+      // SQLite 的 total_changes 包含回滚的写入，必须在事务退出后记录水位。
+      if (error instanceof ReplicaApplyError && (error.status === 4 || error.status === 19))
+        this.#failedReplay = { stamp: this.driver.stamp(), error };
       throw error;
     }
+    if (result !== "stale") this.#failedReplay = undefined;
     if (changed) {
       confirmAdmission?.();
       this.updateFactMirror(prepared.changeset, [], prepared.adoption);
@@ -3238,6 +3252,7 @@ export class ReplicaStore {
     this.#publicationReplayRequired = false;
   }
   private reconcileForWrite(step: "before-write" | "after-write"): void {
+    this.checkFailedReplay();
     const started = Date.now();
     this.reconcile();
     const durationMs = Date.now() - started;

@@ -136,6 +136,7 @@ export interface ReplicaEndpoint
   ): Promise<"known" | "incompatible" | "invalid">;
   reconcile(): void | Promise<void>;
   reconcileRemote?(): Promise<void>;
+  retryFailedReplay?(): void;
   refreshProjections?(): void | Promise<void>;
   resourceCollectionHeld?(): boolean | Promise<boolean>;
   admitMaintenancePublication?(
@@ -755,6 +756,7 @@ export class AutomaticReplicaSync {
     return names;
   }
   async syncNow(): Promise<void> {
+    this.endpoint.retryFailedReplay?.();
     if (!this.#running) await this.start({ foreground: false });
     this.#failures = 0;
     this.#retryAt = undefined;

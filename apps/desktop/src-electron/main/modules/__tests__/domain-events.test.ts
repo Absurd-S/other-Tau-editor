@@ -193,7 +193,9 @@ describe("业务数据变更事件", () => {
       source.stop();
       db.transaction(() => target.applyVerified(changes, tables))();
       for (const callback of hoisted.connected) callback("alpha.db", "connect");
+      const committed = target.stamp();
       await vi.advanceTimersByTimeAsync(600);
+      expect(target.stamp()).toBe(committed);
       const received = hoisted.send.mock.calls
         .filter(([channel]) => channel === "domain-events")
         .flatMap(([, message]) => message.events);

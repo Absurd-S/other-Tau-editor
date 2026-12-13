@@ -118,6 +118,38 @@ async function equalFull(
   oracle.close();
 }
 
+it("回放中止后自动同步和业务请求不重复安装，手动重试和新输入可恢复", async () => {
+  const { source, target, last } = await missing();
+  const db = target.driver.db;
+  let attempts = 0;
+  db.function("record_attempt", () => ++attempts);
+  db.exec(`CREATE TEMP TRIGGER reject_note BEFORE UPDATE ON notes BEGIN
+    SELECT record_attempt();
+    SELECT RAISE(ABORT,'install interrupted');
+  END`);
+  await target.receive(last);
+  await expect(target.reconcileRemote()).rejects.toThrow("同步原生回放失败");
+  const afterFailure = attempts;
+  expect(afterFailure).toBeGreaterThan(0);
+  await expect(target.reconcileRemote()).rejects.toThrow("同步原生回放失败");
+  expect(() => target.write(connection => connection.exec("DELETE FROM notes"))).toThrow(
+    "同步原生回放失败"
+  );
+  expect(attempts).toBe(afterFailure);
+  expect(db.prepare("SELECT title FROM notes").pluck().get()).toBe("original");
+  target.retryFailedReplay();
+  await expect(target.reconcileRemote()).rejects.toThrow("同步原生回放失败");
+  expect(attempts).toBeGreaterThan(afterFailure);
+  db.exec("DROP TRIGGER reject_note");
+  source.write(connection => connection.exec("INSERT INTO folders(title) VALUES('new')"));
+  for (const frame of source.frames()) await target.receive(frame);
+  await target.reconcileRemote();
+  expect(db.prepare("SELECT title,body FROM notes").get()).toEqual({
+    title: "prepared",
+    body: "prepared",
+  });
+});
+
 it("切回缺片库时分批核验，期间连接被改写不能交付，重新打开后可补齐原件", async () => {
   const { target, last } = await missing();
   const image = target.driver.db.serialize();

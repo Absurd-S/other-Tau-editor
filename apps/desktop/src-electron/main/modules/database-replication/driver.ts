@@ -55,11 +55,24 @@ interface CommitEffectPublication {
 }
 const commitEffects = new WeakMap<object, CommitEffects>();
 const effectTable = "tau_commit_effects";
+export const domainEventQueue = "tau_domain_event_queue";
+const consumedEvents = new WeakMap<object, bigint>();
 const effectBatch = 256;
 const rawPrepare = (db: Database.Database, sql: string): Database.Statement =>
   Database.prototype.prepare.call(db, sql);
 const totalChanges = (db: Database.Database): bigint =>
   rawPrepare(db, "SELECT total_changes()").safeIntegers(true).pluck().get() as bigint;
+
+/** 只扣除临时队列实际删除的行，触发器造成的其他变化仍须使复制水位失效。 */
+export function consumeDomainEvents(db: Database.Database, through?: bigint): void {
+  const handle = nativeHandle(db);
+  const remove = rawPrepare(
+    db,
+    `DELETE FROM temp.${domainEventQueue}${through === undefined ? "" : " WHERE seq<=?"}`
+  );
+  const { changes } = through === undefined ? remove.run() : remove.run(through);
+  consumedEvents.set(handle, (consumedEvents.get(handle) ?? 0n) + BigInt(changes));
+}
 
 function effectWrite<T>(state: CommitEffects, body: () => T): T {
   const before = totalChanges(state.database);
@@ -247,7 +260,8 @@ export class ReplicaDriver extends SharedReplicaDriver {
             database.pragma("data_version", { simple: true }),
             database.pragma("schema_version", { simple: true }),
             totalChanges(database) -
-              (commitEffects.get(nativeHandle(database))?.ignoredChanges ?? 0n),
+              (commitEffects.get(nativeHandle(database))?.ignoredChanges ?? 0n) -
+              (consumedEvents.get(nativeHandle(database)) ?? 0n),
           ],
           (_, value: unknown) => (typeof value === "bigint" ? String(value) : value)
         ),

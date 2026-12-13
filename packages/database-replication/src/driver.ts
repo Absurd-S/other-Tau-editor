@@ -4,6 +4,12 @@ import { canonicalJson, sqlValue } from "@tau/db-schema/replication";
 import { diagnoseReplicaDatabase } from "./diagnostics";
 import { withReplicaInstallScope } from "./install-scope";
 
+export class ReplicaApplyError extends Error {
+  constructor(readonly status: number) {
+    super(`同步原生回放失败: ${status}`);
+  }
+}
+
 export type NativeScalar = null | bigint | number | string | Uint8Array;
 export type ReplicaChangesetRead = (capacity: number) => Uint8Array;
 export const REPLICA_STREAM_CHUNK_BYTES = 512 * 1024;
@@ -162,7 +168,7 @@ export class ReplicaDriver {
           conflictType: conflict && Reflect.get(conflict, "type"),
         });
         if (typeof status !== "number") throw new Error("同步回放回执无效");
-        throw new Error(`同步原生回放失败: ${status}`);
+        throw new ReplicaApplyError(status);
       }
     });
   }

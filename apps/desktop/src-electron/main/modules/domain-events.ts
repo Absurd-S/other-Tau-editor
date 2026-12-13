@@ -10,6 +10,10 @@
 import { BrowserWindow } from "electron";
 import log from "electron-log";
 import type Database from "better-sqlite3";
+import {
+  consumeDomainEvents,
+  domainEventQueue as QUEUE_TABLE,
+} from "./database-replication/driver";
 import { replicaDatabasePhysicalConnection } from "./database-replication/managed";
 import { installEventSchema } from "./database-replication/verified-image";
 import DataChangeEventsTable from "./tables/data-change-events";
@@ -36,7 +40,6 @@ type Entity =
 type Action = "created" | "updated" | "deleted";
 
 const FUNCTION_NAME = "tau_domain_change";
-const QUEUE_TABLE = "tau_domain_event_queue";
 const DEBOUNCE_MS = 500;
 const MAX_WAIT_MS = 2000;
 
@@ -238,6 +241,7 @@ interface Pending {
   contents: Map<number, Pick<Change, "pluginId" | "origin">>;
   reset: boolean;
   resetOrigin?: "app" | "sync";
+  retryDelay?: number;
   since: number;
   timer?: NodeJS.Timeout;
 }
@@ -505,17 +509,16 @@ ${TRIGGERS_SQL}`
       const events: DomainEventRecord[] = [];
       let more = false;
       if (pending.reset) {
-        db.prepare(`DELETE FROM ${QUEUE_TABLE}`).run();
+        consumeDomainEvents(physical);
         this.objectCursors.set(dbName, { db: physical, after: DataChangeEventsTable.head(db) });
         events.push({ type: "workspace.reset", at, origin: pending.resetOrigin ?? "app" });
       } else {
-        const rows = db.transaction(() => {
-          const rows = db
-            .prepare(`SELECT seq,payload FROM ${QUEUE_TABLE} ORDER BY seq LIMIT 500`)
-            .safeIntegers(false)
-            .all() as { seq: number; payload: string }[];
-          if (rows.length)
-            db.prepare(`DELETE FROM ${QUEUE_TABLE} WHERE seq<=?`).run(rows[rows.length - 1].seq);
+        const rows = physical.transaction(() => {
+          const rows = physical
+            .prepare(`SELECT seq,payload FROM temp.${QUEUE_TABLE} ORDER BY seq LIMIT 500`)
+            .safeIntegers(true)
+            .all() as { seq: bigint; payload: string }[];
+          if (rows.length) consumeDomainEvents(physical, rows[rows.length - 1].seq);
           return rows;
         })();
         more = rows.length === 500;
@@ -594,7 +597,8 @@ ${TRIGGERS_SQL}`
     } catch (error) {
       log.warn("[domain-events] 提交事件读取失败", error);
       pending.reset = true;
-      pending.timer = setTimeout(() => this.flush(dbName, pending), 500);
+      pending.retryDelay = Math.min((pending.retryDelay ?? 250) * 2, 30_000);
+      pending.timer = setTimeout(() => this.flush(dbName, pending), pending.retryDelay);
     }
   }
 }
