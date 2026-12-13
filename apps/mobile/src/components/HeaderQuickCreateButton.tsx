@@ -23,6 +23,7 @@ function HeaderQuickCreateTrigger() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [anchor, setAnchor] = useState<{ top: number; right: number }>({ top: 72, right: 18 });
   const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const longPressRef = useRef(false);
   const entries = state.screens.entries;
   const topEntryId = entries[entries.length - 1]?.id;
 
@@ -54,10 +55,10 @@ function HeaderQuickCreateTrigger() {
 
   const quickCreate = useQuickCreate({
     onTap: () => {
-      updateAnchor();
-      setMenuOpen(open => !open);
+      longPressRef.current = false;
     },
     onHoldStart: () => {
+      longPressRef.current = true;
       updateAnchor();
       setMenuOpen(false);
     },
@@ -99,6 +100,12 @@ function HeaderQuickCreateTrigger() {
           transform: holding ? "scale(1.08)" : menuOpen ? "rotate(45deg)" : undefined,
         }}
         onPointerDown={quickCreate.fabBind.onPointerDown}
+        onClick={event => {
+          // 等点击落到按钮后再挂载遮罩，避免同一次轻点又关闭菜单。
+          if (longPressRef.current && event.detail > 0) return;
+          updateAnchor();
+          setMenuOpen(open => !open);
+        }}
         onMouseDown={quickCreate.fabBind.onMouseDown}
         onContextMenu={quickCreate.fabBind.onContextMenu}
       >
