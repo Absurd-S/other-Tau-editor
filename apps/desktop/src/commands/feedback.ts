@@ -40,9 +40,17 @@ export function hideFeedbackWindow() {
   return request<void>("app-feedback:hide");
 }
 
+function subscribe<Args extends unknown[]>(channel: string, listener: (...args: Args) => void) {
+  const handler = (_event: unknown, ...args: Args) => listener(...args);
+  const dispose = on(channel, handler);
+  return () => {
+    if (dispose) dispose();
+    else off(channel, handler);
+  };
+}
+
 export function onFeedbackCloseRequested(listener: () => void) {
-  on("app-feedback:close-requested", listener);
-  return () => off("app-feedback:close-requested", listener);
+  return subscribe("app-feedback:close-requested", listener);
 }
 
 /** 取走主进程暂存的截图（「截取当前窗口并反馈」产生） */
@@ -56,8 +64,7 @@ export function takePendingThread() {
 }
 
 export function onOpenFeedbackThread(listener: () => void) {
-  on("app-feedback:open-thread", listener);
-  return () => off("app-feedback:open-thread", listener);
+  return subscribe("app-feedback:open-thread", listener);
 }
 
 export function getFeedbackInbox() {
@@ -70,8 +77,7 @@ export function syncFeedbackInbox() {
 }
 
 export function onFeedbackInboxChanged(listener: (snapshot: AppFeedbackInboxSnapshot) => void) {
-  on("app-feedback:changed", listener);
-  return () => off("app-feedback:changed", listener);
+  return subscribe("app-feedback:changed", listener);
 }
 
 /** 打开对话即标为已读；未读只记在本机 */
@@ -84,8 +90,7 @@ export function replyFeedback(input: AppFeedbackReplyInput) {
 }
 
 export function onPendingCaptures(listener: () => void) {
-  on("app-feedback:pending", listener);
-  return () => off("app-feedback:pending", listener);
+  return subscribe("app-feedback:pending", listener);
 }
 
 export function listCaptureSources() {
@@ -122,7 +127,7 @@ export function onSyncFeedback(listener: (message: string) => void) {
     void request<string | null>("app-feedback:take-sync-message").then(message => {
       if (message) listener(message);
     });
-  on("app-feedback:sync-message", pull);
+  const dispose = subscribe("app-feedback:sync-message", pull);
   pull();
-  return () => off("app-feedback:sync-message", pull);
+  return dispose;
 }

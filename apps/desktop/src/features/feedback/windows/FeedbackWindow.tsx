@@ -369,17 +369,17 @@ export default function FeedbackWindow() {
               <Segmented.Item
                 value="mine"
                 label={
-                  <>
-                    {feedbackTranslator.t("tab.mine")}
+                  <span className="flex items-center gap-1.5">
+                    <span>{feedbackTranslator.t("tab.mine")}</span>
                     {unread > 0 && (
                       <span
                         aria-label={feedbackText("inbox.unreadCount", { count: unread })}
-                        className="bg-accent text-ink-inverse ml-1 grid h-4 min-w-[16px] place-items-center rounded-full px-[5px] text-[10.5px] leading-none font-semibold tabular-nums"
+                        className="bg-accent text-ink-inverse inline-grid h-4 min-w-[16px] shrink-0 place-items-center rounded-full px-[5px] text-[10.5px] leading-none font-semibold tabular-nums"
                       >
                         {unread.toLocaleString(locale)}
                       </span>
                     )}
-                  </>
+                  </span>
                 }
               />
             </Segmented>

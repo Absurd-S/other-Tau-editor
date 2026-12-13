@@ -5,11 +5,15 @@ import {
   feedbackResult,
 } from "../../../../src-electron/main/services/app-feedback";
 const wire = vi.hoisted(() => vi.fn());
-vi.mock("@/electron", () => ({ invoke: wire }));
+const onWire = vi.hoisted(() => vi.fn());
+const offWire = vi.hoisted(() => vi.fn());
+vi.mock("@/electron", () => ({ invoke: wire, on: onWire, off: offWire }));
 
 beforeEach(() => {
   vi.resetModules();
   wire.mockReset();
+  onWire.mockReset();
+  offWire.mockReset();
 });
 
 it("后台模块尚未就绪时，并发的收件箱命令等待初始化完成再访问通道", async () => {
@@ -86,4 +90,25 @@ it("服务端声明的提交失败仍作为响应返回，不被误判为命令�
   const result = await submitFeedback(input);
   expect(result).toEqual({ ok: false, reason: "limit", message: "服务端原始诊断" });
   expect(wire).toHaveBeenLastCalledWith("app-feedback:submit", input);
+});
+
+it("收件箱变更事件剥离 IPC event 参数后再交给订阅者，退订优先走 on 返回的清理函数", async () => {
+  // 回归：ipcRenderer.on 首参为 IpcRendererEvent，未剥离时渲染端把 event 当 snapshot，已读广播无法清掉未读角标
+  const dispose = vi.fn();
+  let registered: ((event: unknown, payload: unknown) => void) | undefined;
+  onWire.mockImplementation(
+    (_channel: string, listener: (event: unknown, payload: unknown) => void) => {
+      registered = listener;
+      return dispose;
+    }
+  );
+  const { onFeedbackInboxChanged } = await import("../../../commands/feedback");
+  const received: unknown[] = [];
+  const unsubscribe = onFeedbackInboxChanged(snapshot => received.push(snapshot));
+  const snapshot = { items: [], revision: 2, lastSyncedAt: 1700000000000 };
+  registered?.({ sender: {} }, snapshot);
+  expect(received).toEqual([snapshot]);
+  unsubscribe();
+  expect(dispose).toHaveBeenCalledTimes(1);
+  expect(offWire).not.toHaveBeenCalled();
 });
