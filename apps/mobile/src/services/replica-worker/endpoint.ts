@@ -113,6 +113,7 @@ async function createWorkerClient(
   const pending = new Map<
     number,
     {
+      progress?: ReplicaProgressListener;
       resolve(value: unknown): void;
       reject(error: Error): void;
     }
@@ -143,7 +144,8 @@ async function createWorkerClient(
   };
   const request = <K extends keyof WorkerReplicaCalls>(
     method: K,
-    input: WorkerReplicaCalls[K]["input"]
+    input: WorkerReplicaCalls[K]["input"],
+    progress?: ReplicaProgressListener
   ): Promise<WorkerReplicaCalls[K]["output"]> => {
     try {
       active();
@@ -154,6 +156,7 @@ async function createWorkerClient(
     const id = ++sequence;
     return new Promise((resolve, reject) => {
       pending.set(id, {
+        progress,
         resolve: value => resolve(value as WorkerReplicaCalls[K]["output"]),
         reject,
       });
@@ -174,7 +177,8 @@ async function createWorkerClient(
   worker.onmessage = ({ data }: MessageEvent<WorkerReplicaReply>) => {
     if (closed) return;
     if (data.type === "progress") {
-      onProgress?.(data.progress);
+      if (data.id !== undefined) pending.get(data.id)?.progress?.(data.progress);
+      else onProgress?.(data.progress);
       return;
     }
     if (data.type === "diagnostic") {
@@ -731,8 +735,10 @@ export async function createMobileReplicaWorker(
       protocolEpoch: opened.protocolEpoch ?? 1,
       setDiagnosticRound: round => request("diagnosticRound", round),
       receive: (bytes, sourceProtocolEpoch) => request("receive", { bytes, sourceProtocolEpoch }),
+      receiveBatch: (frames, sourceProtocolEpoch) =>
+        request("receiveBatch", { frames, sourceProtocolEpoch }),
       retryRejectedInputs: () => request("retryRejectedInputs", undefined),
-      reconcile: () => request("reconcile", undefined),
+      reconcile: progress => request("reconcile", undefined, progress),
       historyCollection: {
         observe: () => request("historyGcObserve", undefined),
         propose: ids => request("historyGcPropose", ids),

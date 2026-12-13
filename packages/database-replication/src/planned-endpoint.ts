@@ -1,3 +1,5 @@
+import type { ReplicaProgressListener } from "./progress";
+import { intakeLimit, intakeBytes } from "./receive-window";
 import type {
   ReplicaCheckpoint,
   ReplicaCheckpointSource,
@@ -122,6 +124,7 @@ export class PlannedReplicaEndpoint {
   #history!: ReplicaProfileHistory;
   #cache: NativePlanningCache | undefined;
   #snapshots = 0;
+  #receiptAttempt?: string;
   #deltaBytes = 0;
   #staleCommits = 0;
   #captures = 0;
@@ -246,7 +249,8 @@ export class PlannedReplicaEndpoint {
     operation: (store: ReplicaStore, retention?: PlannedReplicaRetention) => T | Promise<T>,
     checkpoint?: ReplicaCheckpoint,
     crashBeforeCommit = false,
-    retain = false
+    retain = false,
+    progress?: ReplicaProgressListener
   ): Promise<T> {
     return this.exclusive(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -331,7 +335,10 @@ export class PlannedReplicaEndpoint {
             );
             this.#cache = { driver, store, token };
             store.restorePageFacts(token);
-            if (this.#snapshots === 1) await store.restorePageReceipt(token);
+            if (this.#receiptAttempt !== token) {
+              await store.restorePageReceipt(token);
+              this.#receiptAttempt = token;
+            }
             const readyAt = Date.now();
             if (readyAt - started >= 500)
               this.#trace.emit("plan", "summary", {
@@ -357,7 +364,9 @@ export class PlannedReplicaEndpoint {
           stopNotices = store.onCommitted(change => notices.push(change));
           effects = this.access.effects?.(driver.db);
           if (retain) retention = await this.access.retention?.(token);
+          const operationAt = Date.now();
           const result = await operation(store, retention);
+          const encodedAt = Date.now();
           this.access.check();
           const staged = await readReplicaDelta(driver, this.access.stream?.create);
           release = staged.release;
@@ -373,6 +382,7 @@ export class PlannedReplicaEndpoint {
             this.discardCache();
             continue;
           }
+          progress?.({ stage: "writing-changes" });
           attempted = true;
           const verification =
             delta &&
@@ -381,6 +391,7 @@ export class PlannedReplicaEndpoint {
               bytes: delta,
               sequences,
             });
+          const commitAt = Date.now();
           const appliedToken = staged.changes
             ? await this.access.stream!.commit({
                 expected: token,
@@ -413,6 +424,10 @@ export class PlannedReplicaEndpoint {
             role: "source",
             tables: [...new Set(notices.flatMap(change => change.tables))],
             commitHash: replicaDiagnosticId(committedToken),
+            setupMs: operationAt - started,
+            applyMs: encodedAt - operationAt,
+            encodeMs: commitAt - encodedAt,
+            commitMs: Date.now() - commitAt,
             durationMs: Date.now() - started,
           });
           this.#cache.token = committedToken;
@@ -560,6 +575,23 @@ export class PlannedReplicaEndpoint {
   ): Promise<"known" | "incompatible" | "invalid"> {
     return this.mutate(store => store.receive(bytes, sourceProtocolEpoch));
   }
+  receiveBatch(frames: readonly Uint8Array[], sourceProtocolEpoch: number) {
+    if (
+      !frames.length ||
+      frames.length > intakeLimit ||
+      frames.reduce((sum, frame) => sum + frame.byteLength, 0) > intakeBytes
+    )
+      throw new Error("REPLICA_CAPACITY: 收件批次超过预算");
+    const frozen = frames.map(frame => new Uint8Array(frame));
+    return this.mutate(async store => {
+      const outcomes: Awaited<ReturnType<ReplicaStore["receive"]>>[] = [];
+      for (const frame of frozen) {
+        this.access.check();
+        outcomes.push(await store.receive(frame, sourceProtocolEpoch));
+      }
+      return outcomes;
+    });
+  }
   retryRejectedInputs(): Promise<number> {
     return this.mutate(store => store.retryRejectedInputs());
   }
@@ -635,11 +667,28 @@ export class PlannedReplicaEndpoint {
   retirePeer(actor: string) {
     return this.mutate(store => store.retirePeer(actor));
   }
-  reconcile(): Promise<void> {
-    return this.mutate(async store => {
-      await store.preparePageFacts();
-      store.reconcile();
-    });
+  reconcile(progress?: ReplicaProgressListener): Promise<void> {
+    return this.mutate(
+      async store => {
+        await store.preparePageFacts(progress);
+        progress?.({ stage: "applying" });
+        const started = Date.now();
+        store.reconcile();
+        const elapsed = Date.now() - started;
+        if (elapsed >= 100)
+          this.#trace.emit("plan", "summary", {
+            step: "replay",
+            mode: store.replayDiagnostics.mode,
+            count: store.replayDiagnostics.events,
+            durationMs: elapsed,
+            role: "candidate",
+          });
+      },
+      undefined,
+      false,
+      false,
+      progress
+    );
   }
   retentionRoots(target: string) {
     return this.mutate(async store => {

@@ -25,7 +25,6 @@ class Arena {
   private readonly free: number[] = [];
   private readonly cache = new Map<number, Uint8Array>();
   private readonly dirty = new Map<Slot, Uint8Array>();
-  private previous = -1;
   files = 0;
   constructor(
     readonly source: ReplicaPageSource,
@@ -62,15 +61,21 @@ class Arena {
   original(index: number) {
     const { pageSize, pages } = this.source;
     const hit = this.cache.get(index);
-    if (hit) return hit;
-    const sequential = index === this.previous || index === 0;
-    const count = Math.min(
+    if (hit) {
+      this.cache.delete(index);
+      this.cache.set(index, hit);
+      return hit;
+    }
+    // 逻辑行、身份和业务表交错顺读，各自沿缓存边界续读，避免重复跨端取页。
+    const sequential = index === 0 || this.cache.has(index - 1);
+    const limit = Math.min(
       pages - index,
-      Math.max(1, Math.floor((sequential ? 262144 : 32768) / pageSize))
+      Math.max(1, Math.floor((sequential ? 262144 : 65536) / pageSize))
     );
+    let count = 1;
+    while (count < limit && !this.cache.has(index + count)) count++;
     const block = this.source.read(index + 1, count);
     if (block.length !== count * pageSize) throw new Error("REPLICA_PAGES_INVALID");
-    this.previous = index + count;
     if (!index) {
       const view = new DataView(block.buffer, block.byteOffset, block.byteLength);
       const size = view.getUint16(16);
@@ -91,7 +96,7 @@ class Arena {
     for (let i = 0; i < count; i++)
       this.cache.set(index + i, new Uint8Array(block.subarray(i * pageSize, (i + 1) * pageSize)));
     for (const key of this.cache.keys()) {
-      if (this.cache.size * pageSize <= 4 * 1024 * 1024) break;
+      if (this.cache.size * pageSize <= 8 * 1024 * 1024) break;
       this.cache.delete(key);
     }
     const page = this.cache.get(index);

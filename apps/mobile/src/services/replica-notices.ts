@@ -120,8 +120,15 @@ export async function subscribeReplicaNotices(
       .then(async () => {
         while (dirty && active()) {
           dirty = false;
-          recordReplicaDiagnostic(diagnosticContext, "apply", "invalidate");
+          const trace = diagnosticContext;
+          const started = Date.now();
+          recordReplicaDiagnostic(trace, "apply", "invalidate");
           await client.invalidateQueries({ refetchType: "active" }, { cancelRefetch: false });
+          if (active() && Date.now() - started >= 500)
+            recordReplicaDiagnostic(trace, "apply", "summary", {
+              durationMs: Date.now() - started,
+              step: "refresh",
+            });
           refreshChats();
           if (active()) publishReminderChange();
         }

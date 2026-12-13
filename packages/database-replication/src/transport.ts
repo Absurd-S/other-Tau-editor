@@ -1,3 +1,4 @@
+import { frameLimit, receiveWindow } from "./receive-window";
 import type { ReplicaIndex, ReplicaTransferReceipt } from "./transfer-receipt";
 export type { ReplicaTransferReceipt } from "./transfer-receipt";
 export type { ReplicaSyncProgress } from "./progress";
@@ -136,7 +137,11 @@ export interface ReplicaEndpoint
     bytes: Uint8Array,
     sourceProtocolEpoch?: number
   ): Promise<"known" | "incompatible" | "invalid">;
-  reconcile(): void | Promise<void>;
+  receiveBatch?(
+    frames: readonly Uint8Array[],
+    sourceProtocolEpoch: number
+  ): Promise<readonly ("known" | "invalid" | "incompatible")[]>;
+  reconcile(progress?: ReplicaProgressListener): void | Promise<void>;
   reconcileRemote?(options?: { retryFailed?: boolean }): Promise<void>;
   refreshProjections?(): void | Promise<void>;
   resourceCollectionHeld?(): boolean | Promise<boolean>;
@@ -491,6 +496,8 @@ export class AutomaticReplicaSync {
     if (this.#quietCheck) {
       if (
         progress.stage !== "downloading-changes" &&
+        progress.stage !== "verifying-facts" &&
+        progress.stage !== "writing-changes" &&
         progress.stage !== "publishing-rollup" &&
         progress.stage !== "verifying-rollup" &&
         !(progress.stage === "syncing-resources" && progress.total)
@@ -1139,9 +1146,9 @@ export class AutomaticReplicaSync {
   ): Promise<T> {
     const started = Date.now();
     const lifecycle = this.#lifecycleGeneration;
-    const phase = this.#activePhase;
+    const phase = step === "fetch" ? "transport" : this.#activePhase;
     const active = () => this.#running && lifecycle === this.#lifecycleGeneration;
-    // 同批请求需全部返回后才开始接收，未返回的请求也必须能定位。
+    // 网络和原生安装可以重叠，按请求开始时的阶段记录慢调用。
     const timer = setTimeout(() => {
       if (active())
         this.diagnostics.emit(phase, "summary", {
@@ -1580,7 +1587,7 @@ export class AutomaticReplicaSync {
       await this.observe("reconcile", () =>
         this.endpoint.reconcileRemote
           ? this.endpoint.reconcileRemote({ retryFailed: true })
-          : this.endpoint.reconcile()
+          : this.endpoint.reconcile(this.progress)
       );
     } catch (error) {
       if (error instanceof Error) this.#replayError = error;
@@ -1859,6 +1866,8 @@ export class AutomaticReplicaSync {
     return false;
   }
   private async receiveNames(eventsRoot: string, names: readonly string[]) {
+    const { check } = this.maintenanceContext();
+    check();
     let complete = true,
       received = false;
     const records = names.map(name => {
@@ -1872,6 +1881,7 @@ export class AutomaticReplicaSync {
     const known = new Set(
       await this.endpoint.knownEncodings(candidates.map(record => record.hash))
     );
+    check();
     const missing = candidates.filter(({ name, hash }) => {
       if (known.has(hash)) {
         this.#known++;
@@ -1886,75 +1896,87 @@ export class AutomaticReplicaSync {
     }
     if (missing.length)
       this.progress({ stage: "downloading-changes", completed: 0, total: missing.length });
-    for (let offset = 0; offset < missing.length; offset += 4) {
-      const batch = missing.slice(offset, offset + 4);
-      this.diagnostics.emit("transport", "start", {
-        step: "fetch",
-        count: batch.length,
-        pending: missing.length - offset,
-        packageHash: batch[0]?.hash,
+    const epoch = Number(/\/epoch-(\d+)\//.exec(eventsRoot)?.[1] ?? 1);
+    const started = Date.now();
+    let downloaded = 0,
+      saved = 0,
+      commits = 0,
+      commitMs = 0;
+    const report = () =>
+      this.progress({
+        stage: "downloading-changes",
+        completed: downloaded,
+        total: missing.length,
+        saved,
       });
-      const results = await Promise.allSettled(
-        batch.map(async ({ name, hash }) => {
-          const frame = await this.observe(
-            "fetch",
-            () => this.provider.getListed?.(name) ?? this.provider.get(name),
-            hash
-          );
-          if (!frame) throw new Error("已列出的同步对象不可读取");
-          if (eventsRoot === this.eventsRoot && frame.byteLength > 16 * 1024 * 1024)
-            throw new Error("REPLICA_CAPACITY");
-          if (bytesHash(frame) !== hash) {
-            this.diagnostics.emit(
-              "transport",
-              "download",
-              { bytes: frame.byteLength, eventHash: hash },
-              new Error("REPLICA_OBJECT_HASH_MISMATCH")
-            );
-            throw new Error("REPLICA_OBJECT_HASH_MISMATCH: 同步对象校验失败");
-          }
-          this.transferred("events", "download", frame.byteLength);
-          return frame;
-        })
+    const fetchFrame = async ({ name, hash }: (typeof missing)[number]) => {
+      const frame = await this.observe(
+        "fetch",
+        () => this.provider.getListed?.(name) ?? this.provider.get(name),
+        hash
       );
-      if (results.every(r => r.status === "fulfilled"))
-        this.progress({
-          stage: "downloading-changes",
-          completed: offset + batch.length,
-          total: missing.length,
-        });
-      for (const [index, result] of results.entries()) {
-        if (result.status === "rejected") throw result.reason;
-        const record = batch[index];
-        if (!record) throw new Error("同步接收分页丢失对象身份");
+      check();
+      if (!frame) throw new Error("已列出的同步对象不可读取");
+      if (eventsRoot === this.eventsRoot && frame.byteLength > frameLimit)
+        throw new Error("REPLICA_CAPACITY");
+      if (bytesHash(frame) !== hash) {
+        this.diagnostics.emit(
+          "transport",
+          "download",
+          { bytes: frame.byteLength, eventHash: hash },
+          new Error("REPLICA_OBJECT_HASH_MISMATCH")
+        );
+        throw new Error("REPLICA_OBJECT_HASH_MISMATCH: 同步对象校验失败");
+      }
+      this.transferred("events", "download", frame.byteLength);
+      downloaded++;
+      report();
+      return frame;
+    };
+    const batch = this.endpoint.receiveBatch?.bind(this.endpoint);
+    for await (const group of receiveWindow(missing, fetchFrame, check, !!batch)) {
+      const ready: typeof group = [];
+      for (const item of group) {
+        check();
         try {
           await this.observe(
             "fields",
-            () =>
-              this.fieldClosure(
-                result.value,
-                "receive",
-                Number(/\/epoch-(\d+)\//.exec(eventsRoot)?.[1] ?? 1)
-              ),
-            record.hash
+            () => this.fieldClosure(item.frame, "receive", epoch),
+            item.record.hash
           );
+          ready.push(item);
         } catch (error) {
           if (!(error instanceof ReplicaFieldWaiting)) throw error;
           complete = false;
-          continue;
         }
-        this.#activePhase = "commit";
-        const match = /\/data\/epoch-([1-9][0-9]*)\/events\/$/.exec(eventsRoot);
-        const outcome = await this.observe(
-          "receive",
-          () => this.endpoint.receive(result.value, match ? Number(match[1]) : 1),
-          record.hash
-        );
-        received = true;
+      }
+      const first = ready[0];
+      if (!first) continue;
+      check();
+      const commitAt = Date.now();
+      this.#activePhase = "commit";
+      const outcomes = await this.observe(
+        "receive",
+        async () =>
+          batch && ready.length > 1
+            ? batch(
+                ready.map(item => item.frame),
+                epoch
+              )
+            : [await this.endpoint.receive(first.frame, epoch)],
+        first.record.hash
+      );
+      this.#activePhase = "transport";
+      check();
+      if (outcomes.length !== ready.length) throw new Error("复制接收回执数量不匹配");
+      commits++;
+      commitMs += Date.now() - commitAt;
+      received = true;
+      for (const [index, { record, frame }] of ready.entries()) {
+        const outcome = outcomes[index];
         if (outcome === "known" && this.#replayError) this.#retryAt = undefined;
-        this.#activePhase = "transport";
         this.diagnostics.emit("transport", "download", {
-          bytes: result.value.byteLength,
+          bytes: frame.byteLength,
           eventHash: record.hash,
         });
         if (outcome !== "known")
@@ -1967,8 +1989,19 @@ export class AutomaticReplicaSync {
             )
           );
         this.rememberPublished(record.name);
+        saved++;
       }
+      report();
     }
+    if (missing.length)
+      this.diagnostics.emit("transport", "summary", {
+        step: "intake",
+        count: downloaded,
+        applied: saved,
+        commitMs,
+        batches: commits,
+        durationMs: Date.now() - started,
+      });
     if (missing.length && complete && this.#receipt) this.#dirty = true;
     return { complete, received };
   }

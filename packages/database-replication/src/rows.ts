@@ -20,6 +20,7 @@ import type { IdentityBinding } from "./physical";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { ReplicaRowRecords } from "./row-records";
 import { readReplicaRowWitness, replicaRowWitnesses } from "./row-witness";
+import { decodeStoredKey } from "./stored-values";
 import { storedPayloadSizeSql } from "./stored-payload";
 
 export const ROW_STORAGE_FORMAT = Buffer.from("replica-rows-v3");
@@ -189,10 +190,12 @@ export class ReplicaRows {
       for (const page of this.records.pages(kind, 500)) yield page.map(row => this.decode(row));
   }
   /** 全范围只读核验不依赖引用排序，连续读取避免每页重新查询逻辑索引。 */
-  *scanCurrentPages(size = 500): Generator<LogicalRow[]> {
+  *scanCurrentPages(size = 500, bindings?: IdentityBinding[]): Generator<LogicalRow[]> {
     if (!Number.isSafeInteger(size) || size < 1 || size > 1000) throw new Error("复制分页大小无效");
     const projection = "COALESCE(materialized,baseline)",
-      records = this.records.scan(projection) as Iterable<StoredReplicaRow & { bytes: bigint }>;
+      records = this.records.scan(projection, undefined, undefined, false, !!bindings) as Iterable<
+        StoredReplicaRow & { bytes: bigint; local_key?: Uint8Array | null }
+      >;
     let page: LogicalRow[] = [],
       bytes = 0;
     for (const record of records) {
@@ -200,10 +203,15 @@ export class ReplicaRows {
       if (!Number.isSafeInteger(length) || length < 1) throw new Error("复制行长度无效");
       if (page.length && (page.length === size || bytes + length + 1 > 4 * 1024 * 1024 - 1)) {
         yield page;
+        if (bindings) bindings.length = 0;
         page = [];
         bytes = 0;
       }
-      page.push(this.decode(record));
+      const row = this.decode(record);
+      // 沿同一身份连接读取本机键，避免核验每行时再随机查一次引用索引。
+      if (bindings && record.local_key != null && record.row_key === referenceKey(row.ref))
+        bindings.push({ ref: row.ref, local: decodeStoredKey(record.local_key) });
+      page.push(row);
       bytes += length + 1;
     }
     if (page.length) yield page;

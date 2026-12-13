@@ -4,6 +4,7 @@ use rusqlite::{ffi, params, session::Session, Connection};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::slice;
+use std::time::{Duration, Instant};
 
 #[path = "replica_commit_stream.rs"]
 mod stream;
@@ -356,31 +357,47 @@ pub(crate) fn commit_observed_checked(
 ) -> Result<Option<String>, String> {
     commit_transaction(connection, expected, || {
         before_apply()?;
-        apply_in_transaction(connection, bytes, sequences, observed_tables)?;
-        before_commit()
+        let timing = apply_in_transaction(connection, bytes, sequences, observed_tables)?;
+        before_commit()?;
+        Ok(timing)
     })
 }
 
 fn commit_transaction(
     connection: &Connection,
     expected: &str,
-    apply: impl FnOnce() -> Result<(), String>,
+    apply: impl FnOnce() -> Result<(Duration, Duration), String>,
 ) -> Result<Option<String>, String> {
+    let started = Instant::now();
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| e.to_string())?;
+    let queue = started.elapsed();
     let result = (|| {
         if token(connection)? != expected {
             return Ok(None);
         }
-        apply()?;
-        Ok(Some(token(connection)?))
+        let timings = apply()?;
+        Ok(Some((token(connection)?, timings)))
     })();
     match result {
-        Ok(Some(committed_token)) => {
+        Ok(Some((committed_token, (apply, verify)))) => {
+            let committing = Instant::now();
             if let Err(error) = connection.execute_batch("COMMIT") {
                 let _ = connection.execute_batch("ROLLBACK");
                 return Err(error.to_string());
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= Duration::from_millis(100) {
+                super::replica_diagnostics::slow_install(
+                    connection,
+                    &committed_token,
+                    elapsed,
+                    queue,
+                    apply,
+                    verify,
+                    committing.elapsed(),
+                );
             }
             Ok(Some(committed_token))
         }
@@ -415,42 +432,60 @@ pub fn scalar(value: rusqlite::types::ValueRef<'_>) -> Result<Value, String> {
     })
 }
 
+// 表结构在同一个安装事务内固定，仍逐行比对变化集携带的主键掩码。
+fn verify_primary_key(
+    connection: &Connection,
+    tables: &mut Vec<String>,
+    keys: &mut BTreeMap<String, Vec<bool>>,
+    table: &str,
+    expected: &[bool],
+) -> Result<(), String> {
+    if !keys.contains_key(table) {
+        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+        let mut statement = connection
+            .prepare(&format!("PRAGMA table_info({quoted})"))
+            .map_err(|e| e.to_string())?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, i64>(5))
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        keys.insert(
+            table.to_owned(),
+            columns.iter().map(|key| *key != 0).collect::<Vec<_>>(),
+        );
+        if !tables.iter().any(|name| name == table) {
+            tables.push(table.to_owned());
+        }
+    }
+    let actual_keys = &keys[table];
+    if actual_keys.is_empty() || actual_keys.as_slice() != expected {
+        return Err("Native schema changed; input retained".into());
+    }
+    Ok(())
+}
+
 /** 已有迁移事务复用相同安装核验，事务的提交与回滚仍由外层持有。 */
 pub(crate) fn apply_in_transaction(
     connection: &Connection,
     bytes: &[u8],
     sequences: &BTreeMap<String, i64>,
     observed_tables: &[String],
-) -> Result<(), String> {
+) -> Result<(Duration, Duration), String> {
     if connection.is_autocommit() {
         return Err("REPLICA_INSTALL_INVALID: 安装要求现有事务".into());
     }
     let changes = replica_native::inspect(bytes)?;
     let mut tables = observed_tables.to_vec();
+    let mut keys = BTreeMap::new();
     for row in changes {
-        let table = row.table().to_owned();
-        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
-        let mut statement = connection
-            .prepare(&format!("PRAGMA table_info({quoted})"))
-            .map_err(|e| e.to_string())?;
-        let keys = statement
-            .query_map([], |row| row.get::<_, i64>(5))
-            .map_err(|e| e.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
-        let expected_keys = row.primary_key();
-        if keys.is_empty()
-            || keys.len() != expected_keys.len()
-            || keys
-                .iter()
-                .zip(expected_keys)
-                .any(|(key, want)| (*key != 0) != *want)
-        {
-            return Err("Native schema changed; input retained".into());
-        }
-        if !tables.contains(&table) {
-            tables.push(table);
-        }
+        verify_primary_key(
+            connection,
+            &mut tables,
+            &mut keys,
+            row.table(),
+            row.primary_key(),
+        )?;
     }
     let mut session = Session::new(connection).map_err(|e| e.to_string())?;
     for table in &tables {
@@ -458,7 +493,9 @@ pub(crate) fn apply_in_transaction(
             .attach(Some(table.as_str()))
             .map_err(|e| e.to_string())?;
     }
+    let started = Instant::now();
     let applied = replica_native::apply(connection, bytes)?;
+    let applied_at = Instant::now();
     if applied.status != ffi::SQLITE_OK {
         return Err(format!("Native apply refused: {}", applied.status));
     }
@@ -470,7 +507,9 @@ pub(crate) fn apply_in_transaction(
     if !replica_native::same_effects(bytes, &actual)? {
         return Err("Unexpected native side effects; transaction rolled back".into());
     }
-    apply_sequences(connection, sequences)
+    let verified = applied_at.elapsed();
+    apply_sequences(connection, sequences)?;
+    Ok((applied_at.duration_since(started), verified))
 }
 
 fn apply_sequences(

@@ -28,6 +28,8 @@ export function ReplicaProgress({
   const scale = effective.stage === "syncing-resources" ? 10 : 1;
   const percent = clamped === undefined ? undefined : Math.floor(clamped * scale) / scale;
   const [stage, ...details] = label.split(" · ");
+  if (effective.saved !== undefined)
+    details.push(syncTranslator.t("progress.saved", { amount: String(effective.saved) }));
 
   return (
     <div className="mt-2.5 space-y-1.5 text-left tabular-nums">

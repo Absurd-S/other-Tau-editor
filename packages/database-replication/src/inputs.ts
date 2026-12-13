@@ -70,6 +70,27 @@ export function readReplicaInputs(
   decode: (bytes: Uint8Array) => ReplicaEvent = bytes => decodeReplicaEvent(bytes, profile, limits),
   beforeFull?: () => void
 ) {
+  // 已决定完整重放时只读取一次全部原件，避免同时保有待接纳输入的第二份解码结果。
+  const allEvents = () => {
+    beforeFull?.();
+    const decoded: ReplicaEvent[] = [],
+      quarantined: string[] = [];
+    for (const row of db
+      .prepare("SELECT payload,equivocated FROM replica_events")
+      .iterate() as Iterable<StoredEvent>) {
+      const event = decode(row.payload);
+      decoded.push(event);
+      if (row.equivocated) quarantined.push(event.id);
+    }
+    return {
+      decoded,
+      quarantined,
+      incremental: false,
+      knownApplied: new Set<string>(),
+      window: undefined,
+    };
+  };
+  if (forceFull) return allEvents();
   const pending = db
     .prepare(
       "SELECT payload,equivocated FROM replica_events WHERE id IN(SELECT event_id FROM replica_inbox WHERE status='received' AND event_id IS NOT NULL)"
@@ -86,7 +107,7 @@ export function readReplicaInputs(
     !db
       .prepare("SELECT 1 FROM replica_applications WHERE status IN('waiting','conflict') LIMIT 1")
       .get();
-  let incremental = !forceFull && complete && uncontested;
+  let incremental = complete && uncontested;
   if (incremental && decoded.length) {
     const clock =
       (db
@@ -109,14 +130,9 @@ export function readReplicaInputs(
     }
   }
   if (incremental && !settled) incremental = waitingRemainsBlocked(db, decoded, retainWaiting);
-  const window = !incremental && settled && !forceFull ? selectWindow?.(decoded) : undefined;
-  if (!incremental && !window) beforeFull?.();
-  const events =
-    incremental || window
-      ? pending
-      : (db.prepare("SELECT payload,equivocated FROM replica_events").all() as StoredEvent[]);
+  const window = !incremental && settled ? selectWindow?.(decoded) : undefined;
+  if (!incremental && !window) return allEvents();
   if (window) decoded = [...window.events];
-  else if (!incremental) decoded = events.map(row => decode(row.payload));
   const knownApplied = new Set<string>();
   if (incremental || window) {
     const selected = new Set(decoded.map(event => event.id));
@@ -147,7 +163,7 @@ export function readReplicaInputs(
         knownApplied.add(dependency);
     }
   }
-  const quarantined = events.flatMap((row, index) =>
+  const quarantined = pending.flatMap((row, index) =>
     row.equivocated && decoded[index] ? [decoded[index].id] : []
   );
   return { decoded, quarantined, incremental, knownApplied, window };

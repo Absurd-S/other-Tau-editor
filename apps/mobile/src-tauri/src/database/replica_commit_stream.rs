@@ -13,8 +13,9 @@ pub(crate) fn commit_stream_checked(
 ) -> Result<Option<String>, String> {
     commit_transaction(connection, expected, || {
         before_apply()?;
-        apply_stream_in_transaction(connection, changes, sequences, observed_tables)?;
-        before_commit()
+        let timing = apply_stream_in_transaction(connection, changes, sequences, observed_tables)?;
+        before_commit()?;
+        Ok(timing)
     })
 }
 
@@ -23,7 +24,7 @@ pub(crate) fn apply_stream_in_transaction(
     changes: &mut ChangesetSource<'_>,
     sequences: &BTreeMap<String, i64>,
     observed_tables: &[String],
-) -> Result<(), String> {
+) -> Result<(Duration, Duration), String> {
     if connection.is_autocommit() {
         return Err("REPLICA_INSTALL_INVALID: 安装要求现有事务".into());
     }
@@ -34,29 +35,13 @@ pub(crate) fn apply_stream_in_transaction(
     let mut keys = BTreeMap::new();
     let mut count = 0u64;
     changes.visit(|row| {
-        let table = row.table();
-        if !keys.contains_key(table) {
-            let quoted = format!("\"{}\"", table.replace('"', "\"\""));
-            let mut statement = connection
-                .prepare(&format!("PRAGMA table_info({quoted})"))
-                .map_err(|e| e.to_string())?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, i64>(5))
-                .map_err(|e| e.to_string())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| e.to_string())?;
-            keys.insert(
-                table.to_owned(),
-                columns.iter().map(|key| *key != 0).collect::<Vec<_>>(),
-            );
-            if !tables.iter().any(|name| name == table) {
-                tables.push(table.to_owned());
-            }
-        }
-        let actual_keys = &keys[table];
-        if actual_keys.is_empty() || actual_keys.as_slice() != row.primary_key() {
-            return Err("Native schema changed; input retained".into());
-        }
+        verify_primary_key(
+            connection,
+            &mut tables,
+            &mut keys,
+            row.table(),
+            row.primary_key(),
+        )?;
         proof
             .prepare_cached(
                 "INSERT INTO expected VALUES(?1,1) ON CONFLICT(digest) DO UPDATE SET count=count+1",
@@ -76,7 +61,9 @@ pub(crate) fn apply_stream_in_transaction(
             .attach(Some(table.as_str()))
             .map_err(|e| e.to_string())?;
     }
+    let started = Instant::now();
     let applied = changes.read(|input| replica_native::apply_stream(connection, input))?;
+    let applied_at = Instant::now();
     if applied.status != ffi::SQLITE_OK {
         return Err(format!("Native apply refused: {}", applied.status));
     }
@@ -116,7 +103,9 @@ pub(crate) fn apply_stream_in_transaction(
     {
         return Err("Unexpected native side effects; transaction rolled back".into());
     }
-    apply_sequences(connection, sequences)
+    let verified = applied_at.elapsed();
+    apply_sequences(connection, sequences)?;
+    Ok((applied_at.duration_since(started), verified))
 }
 
 struct PartsWriter<'a> {

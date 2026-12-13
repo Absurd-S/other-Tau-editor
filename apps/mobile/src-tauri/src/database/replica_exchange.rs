@@ -173,12 +173,16 @@ pub(super) fn commit_stream(
     changes: &mut replica_native::ChangesetSource<'_>,
     sequences: &BTreeMap<String, String>,
     index: &mut super::reconcile::IndexScope,
+    tables: &mut Vec<String>,
 ) -> Result<Option<String>, String> {
     let allowed = &scope.configuration.tables;
     let mut fields = super::replica_field_objects::Install::default();
     changes.visit(|row| {
         if !allowed.iter().any(|n| n == row.table()) && !METADATA.contains(&row.table()) {
             return Err("REPLICA_INSTALL_INVALID: 安装超出已核验物理范围".into());
+        }
+        if !METADATA.contains(&row.table()) && !tables.iter().any(|name| name == row.table()) {
+            tables.push(row.table().to_owned());
         }
         index.observe(row.table(), row.integer_key(0));
         fields.inspect(&row)

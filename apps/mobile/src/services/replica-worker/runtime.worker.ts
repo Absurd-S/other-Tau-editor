@@ -325,12 +325,16 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
     case "diagnosticRound":
       diagnostics?.setRound(request.input);
       return;
+    case "receiveBatch":
+      return value.receiveBatch(request.input.frames, request.input.sourceProtocolEpoch);
     case "receive":
       return value.receive(request.input.bytes, request.input.sourceProtocolEpoch);
     case "retryRejectedInputs":
       return value.retryRejectedInputs();
     case "reconcile":
-      return value.reconcile();
+      return value.reconcile(
+        throttleReplicaProgress(progress => post({ type: "progress", id: request.id, progress }))
+      );
     case "retentionRoots":
       return value.retentionRoots(request.input);
     case "fieldOriginal":

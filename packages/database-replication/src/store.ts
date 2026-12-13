@@ -2330,6 +2330,7 @@ export class ReplicaStore {
       status = error instanceof UnsupportedReplicaProtocol ? "incompatible" : "invalid";
       detail = error instanceof Error ? error.message : String(error);
     }
+    const beforeReceipt = this.driver.stamp();
     let verifiedStamp: string | undefined;
     this.driver.db
       .transaction(() => {
@@ -2421,7 +2422,16 @@ export class ReplicaStore {
         if (owned) verifiedStamp = this.driver.stamp();
       })
       .immediate();
-    if (verifiedStamp) this.#verifiedFactsStamp = verifiedStamp;
+    if (verifiedStamp) {
+      this.#verifiedFactsStamp = verifiedStamp;
+      // 收件只延续物化事实证明。待接纳输入仍须重放，不能推进已协调水位。
+      if (
+        this.#pageSession &&
+        !this.#publicationReplayRequired &&
+        (beforeReceipt === this.#reconciledStamp || beforeReceipt === this.#cleanMetadataStamp)
+      )
+        this.#cleanMetadataStamp = verifiedStamp;
+    }
     if (received && event)
       this.diagnostics.emit("transport", "transaction", {
         role: this.#diagnosticRole,
@@ -2794,14 +2804,24 @@ export class ReplicaStore {
   /** 只恢复原生完整映像已核对的事实。收件、等待条件与投影仍走正常协调。 */
   async restorePageReceipt(token: string): Promise<void> {
     const session = this.#pageSession;
+    if (!session) return;
+    const started = Date.now();
+    const report = (reason: string) =>
+      this.diagnostics.emit("plan", "summary", {
+        step: "fact-receipt",
+        role: this.#diagnosticRole,
+        reason,
+        durationMs: Date.now() - started,
+      });
+    if (this.#verifiedFactsStamp && this.#factMirror) return report("memory-proof");
     if (
-      !session?.receipts ||
+      !session.receipts ||
       this.#verifiedFactsStamp ||
       this.#factMirror ||
       this.driver.db.inTransaction ||
       session.scope() !== this.#pageScope
     )
-      return;
+      return report("receipt-unavailable");
     const stamp = this.driver.stamp();
     const material = await session.receipts.read(this.driver, token, this.receiptContext());
     session.check();
@@ -2812,9 +2832,9 @@ export class ReplicaStore {
       stamp !== this.driver.stamp() ||
       !this.driver.pages?.valid()
     )
-      return;
+      return report(material ? "receipt-stale" : "receipt-miss");
     const state = this.state();
-    if (state.profile_hash !== this.profile.hash) return;
+    if (state.profile_hash !== this.profile.hash) return report("receipt-rejected");
     try {
       const data = readObject(JSON.parse(material));
       if (
@@ -2822,7 +2842,7 @@ export class ReplicaStore {
         !Array.isArray(data.excluded) ||
         typeof data.admissions !== "boolean"
       )
-        return;
+        return report("receipt-rejected");
       const local = new LocalRows(
         this.driver.db,
         this.profile,
@@ -2832,9 +2852,9 @@ export class ReplicaStore {
       );
       const excluded = new Map<string, ReplicaRowAddress>();
       for (const id of data.excluded) {
-        if (typeof id !== "string" || excluded.has(id)) return;
+        if (typeof id !== "string" || excluded.has(id)) return report("receipt-rejected");
         const [name, values] = JSON.parse(id);
-        if (!local.tables.has(name) || !Array.isArray(values)) return;
+        if (!local.tables.has(name) || !Array.isArray(values)) return report("receipt-rejected");
         const table = replicationTable(this.profile, name);
         const key = values.map(readSqlValue);
         if (
@@ -2842,9 +2862,9 @@ export class ReplicaStore {
           localKey(name, key) !== id ||
           this.rowStorage.binding(name, key)
         )
-          return;
+          return report("receipt-rejected");
         const row = local.read(table, key.map(bindValue));
-        if (!row || !local.isLocal(table, row)) return;
+        if (!row || !local.isLocal(table, row)) return report("receipt-rejected");
         excluded.set(id, { table: name, key });
       }
       this.#factMirror = forkFactMirror(this.driver, this.profile, excluded.values());
@@ -2852,11 +2872,13 @@ export class ReplicaStore {
       this.#pageLocalTables = local.tables;
       this.#verifiedFactsStamp = stamp;
       this.#publicationReplayRequired = false;
+      this.#cleanMetadataStamp = stamp;
       if (data.admissions) this.#admissions.restoreVerifiedImage();
       session.receipts.accepted(token);
+      report("receipt-hit");
     } catch {
       // 缓存损坏或不再适用时，仍须从原库完成物化对账。
-      return;
+      return report("receipt-rejected");
     }
   }
   /** 仅可用于原生观察或已核对连续尾段的准确前值。 */
@@ -2943,17 +2965,22 @@ export class ReplicaStore {
       });
     }
   }
-  async preparePageFacts(): Promise<void> {
+  async preparePageFacts(progress?: ReplicaStoreOptions["onBootstrapProgress"]): Promise<void> {
     const session = this.#pageSession;
     if (!session || (this.#factMirror && this.#verifiedFactsStamp === this.driver.stamp())) return;
     if (this.driver.db.inTransaction) throw new Error("分页核验需要空闲连接");
     const stamp = this.driver.stamp();
-    let slice = Date.now();
+    const started = Date.now();
+    let slice = started,
+      rowsAt = started;
+    progress?.({ stage: "verifying-facts", completed: 0 });
     // 迭代器和临时证明只占用串行规划器的私有连接，原库每次取页即结束读事务。
     let count = 0;
-    for (const rows of this.auditFacts(this.rowStorage.scanCurrentPages(2))) {
+    for (const rows of this.auditFacts()) {
       count += rows;
+      if (rows) rowsAt = Date.now();
       if (count > rows && Date.now() - slice < 12) continue;
+      progress?.({ stage: "verifying-facts", completed: count });
       await session.yieldToHost();
       session.check();
       slice = Date.now();
@@ -2962,7 +2989,15 @@ export class ReplicaStore {
     if (this.driver.stamp() !== stamp || !this.driver.pages?.valid())
       throw new Error("REPLICA_PAGES_STALE");
     this.#verifiedFactsStamp = stamp;
-    this.diagnostics.emit("lifecycle", "prepared", { role: this.#diagnosticRole, count });
+    progress?.({ stage: "verifying-facts", completed: count });
+    this.diagnostics.emit("lifecycle", "prepared", {
+      role: this.#diagnosticRole,
+      count,
+      step: "fact-audit",
+      readMs: rowsAt - started,
+      verifyMs: Date.now() - rowsAt,
+      durationMs: Date.now() - started,
+    });
   }
   private verifyStoredFacts(): void {
     const audit = this.auditFacts();
@@ -3332,6 +3367,7 @@ export class ReplicaStore {
     const before = this.driver.stamp();
     let verifiedAt = started,
       inputsAt = started;
+    const verified = this.#verifiedFactsStamp === before && !!this.#factMirror;
     const data = this.driver.db.transaction(() => {
       this.verifyStoredFacts();
       verifiedAt = Date.now();
@@ -3667,6 +3703,13 @@ export class ReplicaStore {
       if (plan.outcomes.length || merged - started >= 100)
         this.diagnostics.changed("plan", "prepared", {
           ...plan.decisions,
+          reason: !verified
+            ? "facts-unverified"
+            : window
+              ? "event-window"
+              : !incremental && this.#publicationReplayRequired && publications.length
+                ? "publication-replay"
+                : undefined,
           verifyMs: verifiedAt - started,
           readMs: inputsAt - verifiedAt,
           validateMs,

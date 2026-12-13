@@ -361,6 +361,8 @@
   "progress.uploading-changes": "正在上传本机改动",
   "progress.checking-remote": "正在检查云端变化…",
   "progress.downloading-changes": "正在下载云端改动",
+  "progress.verifying-facts": "正在核验本机记录",
+  "progress.writing-changes": "正在写入本机…",
   "progress.applying": "正在合并写入本机…",
   "progress.remaining": "预计剩余 {{time}}",
   "progress.syncing-resources": "正在同步附件",

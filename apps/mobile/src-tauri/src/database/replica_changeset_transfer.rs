@@ -167,13 +167,14 @@ pub(crate) fn execute(
     request: Request,
     directory: &Path,
 ) -> Result<Value, String> {
-    execute_scoped(db, request, directory, &mut Default::default())
+    execute_scoped(db, request, directory, &mut Default::default(), &mut None)
 }
 fn execute_scoped(
     db: &rusqlite::Connection,
     request: Request,
     directory: &Path,
     index: &mut super::reconcile::IndexScope,
+    received_tables: &mut Option<Vec<String>>,
 ) -> Result<Value, String> {
     let scope = request.scope();
     if let Request::Release { scope, id } = &request {
@@ -355,6 +356,7 @@ fn execute_scoped(
                     &mut changes,
                     sequences,
                     index,
+                    received_tables.get_or_insert_with(Vec::new),
                 ),
                 Target::Bootstrap {
                     join,
@@ -435,10 +437,12 @@ pub async fn replica_changeset_transfer(
         let db=super::schema::open_active_replica_database(&app)?;
         if db.database_name()!=scope.database { return Err("DATABASE_REPLACED: 变化流资料库已切换".into()); }
         let mut index = super::reconcile::IndexScope::default();
-        let result=execute_scoped(&db,payload,&directory,&mut index)?;
+        let mut received_tables = None;
+        let result=execute_scoped(&db,payload,&directory,&mut index,&mut received_tables)?;
+        let tables = received_tables.as_ref().unwrap_or(&scope.configuration.tables);
         drop(db);
-        if commit && result.is_string() {
-            let _=app.emit("database:replica-committed",json!({"database":scope.database,"generation":scope.configuration.generation,"tables":scope.configuration.tables}));
+        if commit && result.is_string() && !tables.is_empty() {
+            let _=app.emit("database:replica-committed",json!({"database":scope.database,"generation":scope.configuration.generation,"tables":tables}));
             super::reconcile::enqueue(&app,&scope.database,index);
         }
         Ok(result)

@@ -53,7 +53,7 @@ export async function createMobileCapturePlanner(
       ? {
           check,
           yieldToHost,
-          receipts: createPageReceipts(),
+          receipts: createPageReceipts(options.storeOptions?.diagnostics),
           scope: () =>
             JSON.stringify([
               frozen.database,

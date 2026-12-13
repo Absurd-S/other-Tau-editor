@@ -150,12 +150,13 @@ export class ReplicaRowRecords {
     projection: ReplicaRowProjection,
     table?: string,
     key?: string,
-    pair = false
-  ): Generator<StoredReplicaRow> {
+    pair = false,
+    withBinding = false
+  ): Generator<StoredReplicaRow & { local_key?: Uint8Array | null }> {
     if (!this.identities.initialized) return;
     const p = this.projection(projection),
       scope = this.scope(table, key);
-    const sql = `SELECT ${integerColumns},${p} AS payload,${pair ? "r.baseline,r.materialized," : ""}${storedPayloadSizeSql(p)} AS bytes FROM ${fromInteger} WHERE ${p} IS NOT NULL${scope.sql}`;
+    const sql = `SELECT ${integerColumns},${withBinding ? "i.local_key," : ""}${p} AS payload,${pair ? "r.baseline,r.materialized," : ""}${storedPayloadSizeSql(p)} AS bytes FROM ${fromInteger} WHERE ${p} IS NOT NULL${scope.sql}`;
     for (const row of this.statement(sql).iterate(...scope.values) as Iterable<Record>)
       yield this.normalize(row);
   }

@@ -107,6 +107,10 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
     input: { bytes: Uint8Array; sourceProtocolEpoch?: number };
     output: "known" | "incompatible" | "invalid";
   };
+  receiveBatch: {
+    input: { frames: readonly Uint8Array[]; sourceProtocolEpoch: number };
+    output: readonly ("known" | "incompatible" | "invalid")[];
+  };
   retryRejectedInputs: { input: undefined; output: number };
   reconcile: { input: undefined; output: void };
   retentionRoots: { input: string; output: ReplicaRetentionRoots };
@@ -176,7 +180,7 @@ export type WorkerNativeReply = { type: "nativeReply"; id: number } & (
   | { ok: false; error: string }
 );
 export type WorkerReplicaReply =
-  | { type: "progress"; progress: ReplicaSyncProgress }
+  | { type: "progress"; id?: number; progress: ReplicaSyncProgress }
   | ({ type: "reply"; id: number } & ({ ok: true; value: unknown } | { ok: false; error: string }))
   | { type: "native"; id: number; command: string; args: { payload: unknown } }
   | { type: "checkpoint"; id: number; name: string }

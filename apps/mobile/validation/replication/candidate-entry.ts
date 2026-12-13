@@ -1,5 +1,4 @@
 import { ReplicaRegistrations } from "@tau/database-replication/registration";
-import { MainReplicationNotReady } from "@tau/db-schema/main-replication";
 import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
 import {
   installMobileReplicaLibrary,
@@ -73,7 +72,8 @@ window.publishMobileCandidateBrowser = async fixture => {
     await publishMobileReplicaLibrary(base);
     throw new Error("full publication gate unexpectedly opened");
   } catch (error) {
-    if (!(error instanceof MainReplicationNotReady)) throw error;
+    if (!(error instanceof Error && error.message.startsWith("REPLICA_PROFILE_PATH_INVALID:")))
+      throw error;
     fullGateRetained = true;
   }
   let database: string | undefined, failed: string | undefined;
@@ -195,7 +195,8 @@ window.runMobileCandidateBrowser = async (
       await prepareMobileReplicaLibrary(base);
       throw new Error("full gate unexpectedly opened");
     } catch (error) {
-      if (!(error instanceof MainReplicationNotReady)) throw error;
+      if (!(error instanceof Error && error.message.startsWith("REPLICA_PROFILE_CHANGED:")))
+        throw error;
       fullGateRetained = true;
     }
   }

@@ -44,6 +44,34 @@ afterEach(async () => {
   for (const close of owned.splice(0).reverse()) await close();
 });
 
+it("批量收件丢确认后按原件恢复，合并遇到并发本机修改仍与冷重放一致", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  const f = await fixture(64, driver => driver.db.exec("INSERT INTO facts VALUES(1,'local',0)"), {
+    createDriver: image => pageCandidate(runtime, image),
+  });
+  const peer = await f.peer("remote");
+  peer.write(db => db.exec("INSERT INTO facts VALUES(2,'remote',1)"));
+  peer.write(db => db.exec("UPDATE facts SET score=2 WHERE id=2"));
+  const frames = [...peer.frames()].reverse();
+  await f.endpoint.reconcile();
+  f.loseAcknowledgement();
+  await expect(f.endpoint.receiveBatch(frames, 1)).rejects.toThrow("lost native acknowledgement");
+  expect(f.native.db.prepare("SELECT title FROM facts").pluck().all()).toEqual(["local"]);
+  const resumed = await f.openEndpoint();
+  expect(new Set(await resumed.knownEncodings(frames.map(digest)))).toEqual(
+    new Set(frames.map(digest))
+  );
+  await resumed.receiveBatch(frames, 1);
+  f.raceNextInstall("UPDATE facts SET score=7 WHERE id=1");
+  await resumed.reconcile();
+  expect(f.native.db.prepare("SELECT title,score FROM facts ORDER BY title").all()).toEqual([
+    { title: "local", score: 7n },
+    { title: "remote", score: 2n },
+  ]);
+  await f.replay();
+});
+
 it("分页重规划不能让远端删除留下未改写的孤儿行", async () => {
   const runtime = await WasmReplicaRuntime.create();
   owned.push(() => runtime.closePlanningFiles());
@@ -994,6 +1022,18 @@ it("分页接续后新增和删除的私有行仍与可发送事实隔离", asyn
   expect(f.native.db.prepare("SELECT title FROM facts ORDER BY id").pluck().all()).toEqual([
     "changed",
     "new-private",
+  ]);
+  // 进程可能在收件落库后、协调前退出。回执只能免去事实对账，不能跳过未应用的输入。
+  peer.write(db => db.exec("UPDATE facts SET score=5 WHERE title='changed'"));
+  peer.write(db => db.exec("INSERT INTO facts(title,score) VALUES('late',2)"));
+  await reopened.receiveBatch(peer.frames(), 1);
+  await reopened.close();
+  const resumed = await f.openEndpoint({ pageSession: session(true) });
+  await resumed.reconcile();
+  expect(f.native.db.prepare("SELECT title,score FROM facts ORDER BY title").all()).toEqual([
+    { title: "changed", score: 5n },
+    { title: "late", score: 2n },
+    { title: "new-private", score: 1n },
   ]);
 });
 

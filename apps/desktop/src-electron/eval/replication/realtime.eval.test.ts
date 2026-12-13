@@ -102,6 +102,39 @@ async function setup(autoSyncEnabled = true) {
   };
 }
 
+it("乱序下载时损坏的包不会越过校验，修复后已接收的前缀无需重取", async () => {
+  const f = await setup();
+  await f.sync.syncNow();
+  for (const title of ["one", "two", "three", "four", "five", "six"])
+    f.source.write(db => db.prepare("INSERT INTO folders(title) VALUES(?)").run(title));
+  f.remote();
+  const names = [...f.objects.keys()].filter(name => name.startsWith(f.sync.eventsRoot)).sort();
+  const [first, , damaged] = names;
+  if (!first || !damaged) throw new Error("发布的远端输入不足");
+  const original = f.objects.get(damaged);
+  if (!original) throw new Error("待校验的原包缺失");
+  f.objects.set(damaged, new Uint8Array([0]));
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const get = f.provider.get.bind(f.provider);
+  f.provider.get = async name => {
+    if (name === first) await wait;
+    if (name === damaged) release();
+    return get(name);
+  };
+  await expect(f.sync.syncNow()).rejects.toThrow("REPLICA_OBJECT_HASH_MISMATCH");
+  expect(f.visible()).toEqual([]);
+  f.objects.set(damaged, original);
+  f.provider.get = async name => {
+    if (name === first) throw new Error("已保存的前缀被重新下载");
+    return get(name);
+  };
+  await f.sync.syncNow();
+  expect(f.visible()).toEqual(["five", "four", "one", "six", "three", "two"]);
+});
+
 async function interruptedReplay() {
   const f = await setup();
   await f.sync.syncNow();

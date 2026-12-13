@@ -361,6 +361,8 @@
   "progress.uploading-changes": "正在上傳本機變更",
   "progress.checking-remote": "正在檢查雲端變化…",
   "progress.downloading-changes": "正在下載雲端變更",
+  "progress.verifying-facts": "正在核驗本機記錄",
+  "progress.writing-changes": "正在寫入本機…",
   "progress.applying": "正在合併寫入本機…",
   "progress.remaining": "預計剩餘 {{time}}",
   "progress.syncing-resources": "正在同步附件",

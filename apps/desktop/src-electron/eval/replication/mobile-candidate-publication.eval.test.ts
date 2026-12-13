@@ -175,6 +175,13 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_PUBLICATION === "1")(
       for (const stage of ["reserved", "moved", "ready", "registered"]) {
         root = join(directory, stage);
         mkdirSync(root);
+        // 空目录会选中首个发布的资料库；验证保留已有活动库需要先提供原登记。
+        writeFileSync(
+          join(root, "setting.json"),
+          JSON.stringify({
+            database: { active: "data.db", databases: [{ name: "data.db", version: 1 }] },
+          })
+        );
         const context = await browser.newContext();
         const page = await context.newPage();
         const errors: string[] = [];
@@ -317,10 +324,16 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_PUBLICATION === "1")(
         });
         await context.close();
       }
-      expect(requests.length).toBeGreaterThan(0);
+      const discovery = new Set(
+        ["schema/", "data/epoch-1/rollups/manifests/"].map(
+          suffix => "/objects?prefix=" + encodeURIComponent(sync.libraryRoot + suffix)
+        )
+      );
+      expect(requests.some(request => request.path.startsWith("/objects/"))).toBe(true);
       expect(
         requests.filter(
-          request => request.method !== "GET" || !request.path.startsWith("/objects/")
+          ({ method, path }) =>
+            method !== "GET" || (!path.startsWith("/objects/") && !discovery.has(path))
         )
       ).toEqual([]);
       writeFileSync(

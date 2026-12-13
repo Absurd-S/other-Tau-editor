@@ -135,6 +135,31 @@ fn identity(db: &Connection) -> Option<(String, String)> {
     Some((library, hash(actor.as_bytes())))
 }
 
+pub(super) fn slow_install(
+    db: &Connection,
+    token: &str,
+    elapsed: std::time::Duration,
+    queue: std::time::Duration,
+    apply: std::time::Duration,
+    verify: std::time::Duration,
+    commit: std::time::Duration,
+) {
+    let Some((library, actor)) = identity(db) else {
+        return;
+    };
+    let commit_hash = hash(token.as_bytes());
+    let ms = |value: std::time::Duration| value.as_secs_f64() * 1000.0;
+    emit(
+        "commit",
+        json!({
+            "version":1,"phase":"commit","action":"summary","role":"source",
+            "library":library,"actor":actor,"syncRound":format!("native-{commit_hash}"),
+            "commitHash":commit_hash,"durationMs":ms(elapsed),"queueMs":ms(queue),
+            "applyMs":ms(apply),"verifyMs":ms(verify),"commitMs":ms(commit)
+        }),
+    );
+}
+
 pub(crate) fn record_history(
     db: &Connection,
     payload: &crate::history_preparation::HistoryPreparationPayload,

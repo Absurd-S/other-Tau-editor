@@ -579,7 +579,7 @@ fn commit_changes(
                     &BTreeMap::new(),
                     &next.tables,
                 )?,
-            }
+            };
             if let Some(replay) = replay {
                 replay.verify(
                     tx,

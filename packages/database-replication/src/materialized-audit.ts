@@ -14,7 +14,7 @@ import { ChunkedBlobVerifier } from "./chunked-blobs";
 import type { NativeScalar, ReplicaDriver } from "./driver";
 import { validateReplicaHierarchies } from "./hierarchy";
 import { LocalRows } from "./local-rows";
-import { bindValue, PhysicalRows } from "./physical";
+import { bindValue, type IdentityBinding, PhysicalRows } from "./physical";
 import { encodeStoredKey } from "./stored-values";
 import type { ReplicaRows } from "./rows";
 import { validateReplicaSlotKeys } from "./slot-keys";
@@ -68,7 +68,7 @@ export function* auditStoredReplicaFacts(
   rows: ReplicaRows,
   codecs: ReplicaCodecs,
   localScope?: ReplicaLocalScope,
-  pages = rows.scanCurrentPages(64)
+  pages?: ReturnType<ReplicaRows["scanCurrentPages"]>
 ): Generator<number, LocalRows> {
   assertMaterializedScope(driver, profile, true);
   const proof = driver.scratch();
@@ -85,8 +85,9 @@ export function* auditStoredReplicaFacts(
     const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
     // 只有私有临时库保持事务。开库分批让出线程时，来源连接由调用方复核。
     proof.db.exec("BEGIN");
-    for (const page of pages) {
-      const physical = new PhysicalRows(profile, page, [], driver.db, codecs, {
+    const bindings: IdentityBinding[] = [];
+    for (const page of pages ?? rows.scanCurrentPages(driver.pages ? 32 : 64, bindings)) {
+      const physical = new PhysicalRows(profile, page, bindings, driver.db, codecs, {
         existingOnly: true,
         row: ref => rows.current(ref),
         binding: ref => rows.byReference(ref),

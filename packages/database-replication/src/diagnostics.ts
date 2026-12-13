@@ -63,6 +63,11 @@ const steps = [
   "checkpoint",
   "upload",
   "worker-open",
+  "fact-receipt",
+  "fact-audit",
+  "refresh",
+  "replay",
+  "intake",
   "before-write",
   "after-write",
   "history-input",
@@ -139,6 +144,7 @@ export interface ReplicaDiagnosticDetail {
     | "paused"
     | "closed";
   readonly atomic?: number;
+  readonly batches?: number;
   readonly yjs?: number;
   readonly chat?: number;
   readonly branches?: number;
@@ -369,6 +375,18 @@ export function replicaDiagnosticError(error: unknown): string {
   return "REPLICA_FAILURE";
 }
 const reasons = new Set([
+  "memory-proof",
+  "receipt-hit",
+  "receipt-miss",
+  "receipt-rejected",
+  "receipt-unavailable",
+  "receipt-saved",
+  "receipt-skipped",
+  "receipt-stale",
+  "receipt-error",
+  "publication-replay",
+  "facts-unverified",
+  "event-window",
   "constraint",
   "declared-unique-constraint",
   "declared-hierarchy-constraint",
@@ -541,6 +559,7 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "uploadBytes",
     "downloadBytes",
     "atomic",
+    "batches",
     "yjs",
     "chat",
     "branches",

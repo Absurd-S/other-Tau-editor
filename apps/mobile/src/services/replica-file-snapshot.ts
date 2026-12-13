@@ -1,5 +1,8 @@
 import type { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { replicaDiagnosticId } from "@tau/database-replication/diagnostics";
+import {
+  replicaDiagnosticId,
+  type ReplicaDiagnostics,
+} from "@tau/database-replication/diagnostics";
 import { Buffer } from "@tau/database-replication/bytes";
 import type { ReplicaDriver } from "@tau/database-replication/driver";
 import type {
@@ -20,7 +23,15 @@ type ReceiptPort = (
 const receiptPorts = new WeakMap<ReplicaDriver, ReceiptPort>();
 
 // 同一会话只保留最新的已确认提交，摘要工作不占用规划队列。
-export function createPageReceipts() {
+export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
+  const report = (reason: string, started: number) =>
+    diagnostics?.emit("plan", "summary", {
+      step: "fact-receipt",
+      role: "source",
+      reason,
+      durationMs: Date.now() - started,
+    });
+  let queuedAt: number | undefined;
   let saved: string | undefined;
   let pending: { token: string; run: () => Promise<void> } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -34,24 +45,30 @@ export function createPageReceipts() {
         const task = pending;
         if (!task) return;
         pending = undefined;
+        queuedAt = undefined;
         writing = true;
+        const started = Date.now();
         try {
           await task.run();
         } catch {
-          // 拒绝过期水位或缓存写入失败不改变已经提交的业务结果。
+          report("receipt-error", started);
         } finally {
           writing = false;
           arm();
         }
       },
-      saved ? 10000 : 1500
+      Math.min(saved ? 10000 : 1500, Math.max(0, 30000 - (Date.now() - (queuedAt ?? Date.now()))))
     );
   };
   return {
     async read(driver: ReplicaDriver, token: string, context: string) {
       const port = receiptPorts.get(driver);
       if (!port) return;
-      const reply = await port(token, context).catch(() => undefined);
+      const started = Date.now();
+      const reply = await port(token, context).catch(() => {
+        report("receipt-error", started);
+        return undefined;
+      });
       if (reply?.status === "hit" && typeof reply.material === "string") {
         return reply.material;
       }
@@ -68,11 +85,17 @@ export function createPageReceipts() {
       const port = receiptPorts.get(driver);
       if (!port || token === saved) return;
       const refresh = pending?.token !== token;
+      queuedAt ??= Date.now();
       pending = {
         token,
         async run() {
+          const started = Date.now();
           const material = encode();
-          if (material && (await port(token, context, material)).status === "saved") saved = token;
+          if (!material) return report("receipt-skipped", started);
+          if ((await port(token, context, material)).status === "saved") {
+            saved = token;
+            report("receipt-saved", started);
+          } else report("receipt-stale", started);
         },
       };
       if (refresh) arm();

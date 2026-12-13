@@ -13,6 +13,8 @@ export interface ReplicaSyncProgress {
     | "uploading-changes"
     | "checking-remote"
     | "downloading-changes"
+    | "verifying-facts"
+    | "writing-changes"
     | "applying"
     | "syncing-resources"
     | "reading-manifest"
@@ -20,6 +22,7 @@ export interface ReplicaSyncProgress {
     | "installing"
     | "registering";
   readonly completed?: number;
+  readonly saved?: number;
   readonly total?: number;
   readonly bytesCompleted?: number;
   readonly bytesTotal?: number;
