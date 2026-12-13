@@ -112,9 +112,14 @@ export async function prepareContentHistoryWithAccess(
   access.check();
   if (!result.prepared) return result;
   if (trace) trace.step = "history-resources";
+  const resourceScope = (includeBaseline?: boolean) =>
+    includeBaseline ? { ...scope, includeBaseline } : scope;
   const ready = await prepareHistoryResources({
-    read: () => access.readResources(scope),
-    commit: value => access.commitResources({ scope, ...value }).then(() => undefined),
+    read: includeBaseline => access.readResources(resourceScope(includeBaseline)),
+    commit: (value, includeBaseline) =>
+      access
+        .commitResources({ scope: resourceScope(includeBaseline), ...value })
+        .then(() => undefined),
     check: () => access.check(),
   });
   access.check();

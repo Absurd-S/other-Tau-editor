@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import {
   base64ToBytes,
+  HistoryBaselineRequired,
   buildDocumentHistoryUpdate,
   readDocumentHistoryPreview,
   type DocumentHistoryAction,
@@ -52,23 +53,36 @@ async function readLocalHistory(
 ): Promise<
   DocumentHistoryReader & { versionKey: string; resourceProofs: ScopedHistoryResourceCommit[] }
 > {
-  const version = await tauri.collabLocalHistoryVersion(id, sequence);
-  check();
-  const previous =
+  const read = async (requested: number, dependencyOf?: number) => {
+    const load = async (includeBaseline: boolean) => {
+      check();
+      const version = await tauri.collabLocalHistoryVersion(
+        id,
+        requested,
+        dependencyOf,
+        includeBaseline
+      );
+      check();
+      const proof = await verifyHistoryVersionResources(version, check);
+      check();
+      return { version, proof };
+    };
+    try {
+      return await load(false);
+    } catch (error) {
+      if (!(error instanceof HistoryBaselineRequired)) throw error;
+      return load(true);
+    }
+  };
+  const { version, proof: target } = await read(sequence);
+  const prior =
     version.entry.kind === "baseline"
       ? undefined
-      : await tauri.collabLocalHistoryVersion(
-          id,
-          version.previousSequence ?? sequence - 1,
-          sequence
-        );
-  check();
-  const target = await verifyHistoryVersionResources(version, check),
-    prior = previous && (await verifyHistoryVersionResources(previous, check));
-  check();
+      : await read(version.previousSequence ?? sequence - 1, sequence);
+  const previous = prior?.version;
   return {
     versionKey: version.versionKey,
-    resourceProofs: [target, ...(prior ? [prior] : [])],
+    resourceProofs: [target, ...(prior ? [prior.proof] : [])],
     previousSequence: () => version.previousSequence ?? sequence - 1,
     entry: () => version.entry,
     undone: () => version.undone,

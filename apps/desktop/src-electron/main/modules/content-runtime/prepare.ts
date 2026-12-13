@@ -1,3 +1,4 @@
+import { activationDiagnostics } from "../database-replication/activation-diagnostics";
 import type { ContentDatabase, ContentSessionRuntime } from ".";
 import { scheduleIdleClose } from "./removal";
 import { recoverContentDrafts } from "./recovery";
@@ -39,6 +40,7 @@ export async function prepareContent(
   prepareResources = false
 ): Promise<ContentPreparationResult> {
   if (!Number.isSafeInteger(contentId) || contentId <= 0) throw new Error("内容 ID 不合法");
+  const trace = activationDiagnostics();
   const { db, name } = binding;
   if (db.inTransaction) throw new Error("正文准备不能在业务事务内执行");
   const active = runtime.lifecycle.guard({ databaseName: name });
@@ -90,6 +92,12 @@ export async function prepareContent(
       if (opened.mode !== "local" || repository.shared()) return { status: "shared", contentId };
       session = runtime.requireSession(opened.documentId);
     }
+    trace?.at("session-ready", {
+      borrowed,
+      frozen: !!session.info.frozen,
+      leaving: !!session.info.leaving,
+      draining: runtime.draining.has(session),
+    });
     if (
       session.info.mode !== "local" ||
       session.info.frozen ||
@@ -101,6 +109,7 @@ export async function prepareContent(
     if (repository.shared()) return { status: "shared", contentId };
     if (borrowed) {
       const recovered = session;
+      trace?.at("draft-recovery");
       await recoverContentDrafts(runtime.store, recovered, runtime.contentUpdates(), () => {
         assertCurrent();
         return (
@@ -108,13 +117,17 @@ export async function prepareContent(
           recovered.info.source?.projectionRevision === repository.head()?.revision
         );
       });
+      trace?.at("cache-recovery");
       await runtime.recoverCache(session, assertCurrent, repository.checkpoint()?.state);
     }
+    trace?.at("resource-update");
     if (prepareResources)
       await prepareReplicaSessionResources(runtime, session, assertCurrent, true);
+    trace?.at("projection");
     await runtime.project(session, assertCurrent);
     assertCurrent();
     if (repository.shared()) return { status: "shared", contentId };
+    trace?.at("checkpoint");
     const head = repository.head();
     const checkpoint = repository.checkpoint();
     if (
@@ -123,8 +136,16 @@ export async function prepareContent(
       !checkpoint ||
       checkpoint.projectionRevision !== head.revision ||
       repository.pendingIntents().length
-    )
+    ) {
+      trace?.at("checkpoint-pending", {
+        hasIdentity: !!head?.documentId,
+        hasRevision: !!head?.revision,
+        hasCheckpoint: !!checkpoint,
+        revisionMatches: !!checkpoint && checkpoint.projectionRevision === head?.revision,
+      });
       return { status: "pending", contentId };
+    }
+    trace?.at("history-reconcile");
     const historyPrepared = prepareContentHistory(
       runtime,
       db,
@@ -134,12 +155,18 @@ export async function prepareContent(
       checkpoint
     );
     if (prepareResources && historyPrepared) {
+      trace?.at("history-inventory");
       const resources = new HistoryResourceSets(db);
       while (!resources.prepare(head.documentId)) {
         await setImmediate();
         assertCurrent();
       }
     }
+    if (historyPrepared)
+      trace?.at("content-confirm", {
+        projectionDirty: !!session.projectionDirty,
+        cacheWriteFailed: !!session.cacheWriteFailed,
+      });
     return {
       status: "prepared",
       contentId,
@@ -203,14 +230,19 @@ export async function prepareContentPage(
   for (const { id } of rows.slice(0, limit)) {
     if (background && results.length) await setImmediate();
     check();
+    const trace = activationDiagnostics();
+    trace?.content(id);
     try {
       const installed = background
         ? await prepareInstalledHistory(runtime, binding, id, check)
         : undefined;
-      results.push(
-        installed ?? (await prepareContent(runtime, binding, id, check, options.prepareResources))
-      );
+      const result =
+        installed ?? (await prepareContent(runtime, binding, id, check, options.prepareResources));
+      if (result.status === "pending" || (result.status === "prepared" && result.pending))
+        trace?.blockedContent();
+      results.push(result);
     } catch (error) {
+      trace?.blockedContent(error);
       check();
       results.push({
         status: "failed",

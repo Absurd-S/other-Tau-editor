@@ -170,6 +170,44 @@ it("桌面归档的旧会话基线须与正文、原件摘要和元数据一致�
   );
 });
 
+it("旧会话的中途快照须追溯到可核验的原始基线，不能换绑另一会话", async () => {
+  // 首次启用同步时，周期性完整快照曾被当作原始基线而遭拒。
+  const f = await sample(`local:${"a".repeat(64)}`);
+  const [base, edit] = f.candidate.chain;
+  if (!base || !edit) throw new Error("fixture chain missing");
+  base.version_key = `base:${digest(f.state)}`;
+  base.id = JSON.stringify([base.document_id, base.version_key]);
+  edit.previous_id = base.id;
+  edit.checkpoint = 1;
+  edit.state = bytesToBase64(f.after);
+  const short = { ...f.candidate, chain: [edit] };
+  await expect(calculateHistoryResourceCandidate(short, () => undefined)).rejects.toThrow(
+    "缺少原始基线"
+  );
+  let saved = false;
+  await prepareHistoryResources({
+    read: async includeBaseline =>
+      saved ? { phase: "prepared", ready: true, chain: [] } : includeBaseline ? f.candidate : short,
+    commit: async value => {
+      expect(value.value.stateHash).toBe(digest(f.after));
+      expect(value.chain.map(part => part.id)).toEqual([base.id, edit.id]);
+      saved = true;
+    },
+    check: () => undefined,
+  });
+  expect(saved).toBe(true);
+  const foreign = await sample(`local:${"b".repeat(64)}`);
+  edit.state = bytesToBase64(foreign.after);
+  await expect(calculateHistoryResourceCandidate(f.candidate, () => undefined)).rejects.toThrow(
+    "回放无效"
+  );
+  edit.state = bytesToBase64(f.after);
+  base.state = bytesToBase64(f.after);
+  await expect(calculateHistoryResourceCandidate(f.candidate, () => undefined)).rejects.toThrow(
+    "回放无效"
+  );
+});
+
 it("浏览器历史回放包含删除节点的资源，旧路径仅记录摘要并保持归档原字节", async () => {
   const f = await sample(),
     before = JSON.stringify(f.candidate),

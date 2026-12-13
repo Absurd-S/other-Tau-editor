@@ -1,3 +1,4 @@
+import { activationDiagnostics } from "../database-replication/activation-diagnostics";
 import type Database from "better-sqlite3";
 import { realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -13,6 +14,17 @@ export async function prepareLibraryResourceReference(
   check: () => void,
   field = ""
 ): Promise<string> {
+  const trace = activationDiagnostics();
+  const detail = trace && {
+    managed: reference.startsWith(RESOURCE_REFERENCE_PREFIX),
+    collaboration: reference.startsWith("tau-collab"),
+    blob: reference.startsWith("blob:"),
+    inline: reference.startsWith("data:"),
+    remote: /^https?:/i.test(reference),
+    absolute: isAbsolute(reference),
+    banner: field === "bannerBg",
+  };
+  trace?.at("resource-resolve", detail);
   const context = databaseModule.replicaResourceContext(database.name);
   const assertCurrent = () => {
     check();
@@ -47,9 +59,11 @@ export async function prepareLibraryResourceReference(
     throw new Error("本机资源来源不可用，原引用保留");
   }
   if (database.db.inTransaction) throw new Error("资源读取不能持有业务写锁");
+  trace?.at("resource-root", detail);
   const root = await realpath(join(context.directory, "resources"));
   let actual: string;
   try {
+    trace?.at("resource-file", detail);
     actual = await realpath(path);
   } catch (error) {
     assertCurrent();
@@ -94,5 +108,6 @@ export async function prepareLibraryResourceReference(
     isAbsolute(within)
   )
     throw new Error("库外文件尚未导入托管资源，原引用保留");
+  trace?.at("resource-import", detail);
   return databaseModule.importReplicaResource(database.name, actual, assertCurrent);
 }

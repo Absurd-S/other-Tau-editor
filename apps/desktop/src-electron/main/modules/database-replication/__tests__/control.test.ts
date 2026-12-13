@@ -2,6 +2,12 @@
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 vi.mock("electron");
 import Database from "better-sqlite3";
+import log from "electron-log";
+import * as Y from "yjs";
+import { gunzipSync } from "node:zlib";
+import { collectAppLog } from "../../../services/app-feedback";
+import { HistoryResourceSets } from "../../content-runtime/history-resources";
+import { activationDiagnostics, traceActivation } from "../activation-diagnostics";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -262,6 +268,74 @@ it("首次准备时确认退出，只有原窗口和本次任务能中止，退�
   expect((await started).registration).toBeUndefined();
   expect(isDatabaseSyncLocked(input.database.name)).toBe(false);
   expect(jobs.active(input.name)).toBe(false);
+});
+
+it("反馈包保留最先阻塞的历史版本和失败原因，不带正文、原始身份或异常原文", async () => {
+  const { raw, directory } = await fixture("activation-log");
+  const secret = "private-" + randomUUID();
+  const doc = new Y.Doc();
+  const meta = doc.getMap("meta");
+  meta.set("documentId", "local:" + "a".repeat(64));
+  meta.set("baselineId", secret);
+  meta.set("version", 2);
+  meta.set("epoch", 0);
+  const id = JSON.stringify([secret, "base:" + "0".repeat(64)]);
+  raw.exec(
+    "INSERT INTO contents(id,create_time,update_time,content,count,ref_count)VALUES(40,1,1,'[]',0,1)"
+  );
+  raw
+    .prepare(
+      "INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(40,?,4,'[]','revision')"
+    )
+    .run(secret);
+  raw
+    .prepare(
+      "INSERT INTO content_history_versions(id,document_id,version_key,sequence,checkpoint,metadata,state)VALUES(?,?,?,17,1,?,?)"
+    )
+    .run(
+      id,
+      secret,
+      "base:" + "0".repeat(64),
+      JSON.stringify({ kind: "baseline" }),
+      Y.encodeStateAsUpdate(doc)
+    );
+  doc.destroy();
+  const file = join(directory, "session-test.log");
+  const warn = vi.spyOn(log, "warn").mockImplementation((tag, message) => {
+    if (tag === "[replica:activation]") writeFileSync(file, message);
+  });
+  try {
+    const outer = new Error("REPLICA_BASELINE_NOT_READY: " + secret, {
+      cause: new Error("https://example.org/" + secret),
+    });
+    await expect(
+      traceActivation(secret, "enable", async () => {
+        const trace = activationDiagnostics();
+        trace?.phase("content");
+        trace?.content(40);
+        try {
+          new HistoryResourceSets(raw).prepareVersion(id);
+        } catch (error) {
+          trace?.blockedContent(error);
+        }
+        trace?.content(41);
+        throw outer;
+      })
+    ).rejects.toBe(outer);
+    const feedback = gunzipSync(await collectAppLog(directory, file)).toString();
+    expect(feedback).not.toContain(secret);
+    expect(feedback).not.toContain(directory);
+    const event = JSON.parse(feedback.slice(feedback.indexOf("{")));
+    expect(event.blockers).toContainEqual(
+      expect.objectContaining({
+        contentId: 40,
+        detail: expect.objectContaining({ sequence: 17, checkpoint: true }),
+        causes: expect.arrayContaining([expect.objectContaining({ mismatch: "baseline-digest" })]),
+      })
+    );
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 it("普通启用尊重安全备份及整库文件租约，拒绝时原数据与登记均不改写", async () => {

@@ -1,3 +1,4 @@
+import { activationFailure } from "../modules/database-replication/activation-failure";
 import { parentPort, workerData } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
@@ -112,5 +113,9 @@ async function run() {
 }
 void run().then(
   () => send({ done: true }),
-  error => send({ error: error instanceof Error ? error.message : String(error) })
+  error =>
+    send({
+      error: error instanceof Error ? error.message : String(error),
+      causes: activationFailure(error),
+    })
 );

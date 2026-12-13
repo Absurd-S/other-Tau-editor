@@ -452,6 +452,7 @@ pub fn collab_local_history(
     before: Option<i64>,
     sequence: Option<i64>,
     dependency_of: Option<i64>,
+    include_baseline: Option<bool>,
 ) -> Result<Value, String> {
     let _lock = crate::collaboration::CACHE_WRITE_LOCK
         .lock()
@@ -465,5 +466,13 @@ pub fn collab_local_history(
         )
         .map_err(|error| error.to_string())?;
     let value = serde_json::from_str(&metadata).map_err(|error| error.to_string())?;
-    crate::history_archive::read(&app, &connection, &value, before, sequence, dependency_of)
+    crate::history_archive::read(
+        &app,
+        &connection,
+        &value,
+        before,
+        sequence,
+        dependency_of,
+        include_baseline.unwrap_or(false),
+    )
 }

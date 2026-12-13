@@ -221,6 +221,7 @@ pub(crate) fn read(
     before: Option<i64>,
     sequence: Option<i64>,
     dependency_of: Option<i64>,
+    include_baseline: bool,
 ) -> Result<Value, String> {
     let source = &session["source"];
     let document = source["contentDocumentId"].as_str().ok_or("正文身份缺失")?;
@@ -241,6 +242,7 @@ pub(crate) fn read(
             .ok_or("正文历史缺少创建身份")?,
         expected_source_id: library.into(),
         expected_document_id: document.into(),
+        include_baseline,
     };
     if session["mode"] != "local" || db.database_name() != scope.expected_database_name {
         return Err("正文历史来源已变化".into());

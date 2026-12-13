@@ -15,6 +15,8 @@ pub struct HistoryResourceScope {
     pub expected_created_at: i64,
     pub expected_source_id: String,
     pub expected_document_id: String,
+    #[serde(default)]
+    pub include_baseline: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -125,7 +127,12 @@ fn read_version(db: &Connection, id: &str) -> Result<HistoryResourceVersion, Str
     Ok(version)
 }
 
-fn chain(db: &Connection, id: &str, document: &str) -> Result<Vec<HistoryResourceVersion>, String> {
+fn chain(
+    db: &Connection,
+    id: &str,
+    scope: &HistoryResourceScope,
+) -> Result<Vec<HistoryResourceVersion>, String> {
+    let document = scope.expected_document_id.as_str();
     let mut current = read_version(db, id)?;
     let metadata: serde_json::Value =
         serde_json::from_str(&current.metadata).map_err(|e| e.to_string())?;
@@ -152,7 +159,11 @@ fn chain(db: &Connection, id: &str, document: &str) -> Result<Vec<HistoryResourc
         if total > 64 * 1024 * 1024 || result.len() >= 8192 {
             return Err("CONTENT_HISTORY_CAPACITY: 历史资源回放超过预算".into());
         }
-        let complete = current.checkpoint == 1;
+        let complete = current.checkpoint == 1
+            && (!scope.include_baseline
+                || serde_json::from_str::<serde_json::Value>(&current.metadata)
+                    .map_err(|e| e.to_string())?["kind"]
+                    == "baseline");
         let previous = current.previous_id.clone();
         result.push(current);
         if complete {
@@ -176,7 +187,7 @@ pub(crate) fn version_candidate(
     Ok(HistoryResourceCandidate {
         phase: "pending",
         ready: false,
-        chain: chain(db, id, &request.expected_document_id)?,
+        chain: chain(db, id, request)?,
     })
 }
 
@@ -185,7 +196,7 @@ pub(crate) fn verify_basis(db: &Connection, request: &HistoryResourceCommit) -> 
     if request.chain.is_empty() || request.chain.len() > 8192 {
         return Err("CONTENT_HISTORY_INVALID: 历史依据超过预算".into());
     }
-    let actual = chain(db, &request.version_id, &request.scope.expected_document_id)?;
+    let actual = chain(db, &request.version_id, &request.scope)?;
     if actual.len() != request.chain.len() {
         return Err("CONTENT_HISTORY_CONFLICT: 历史依据已变化".into());
     }
@@ -270,7 +281,7 @@ pub(crate) fn read_candidate(
         return Ok(HistoryResourceCandidate {
             phase: "pending",
             ready: false,
-            chain: chain(&tx, &id, &request.expected_document_id)?,
+            chain: chain(&tx, &id, request)?,
         });
     }
     let missing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM content_history_versions v LEFT JOIN content_history_resources r ON r.version_id=v.id WHERE v.document_id=?1 AND r.version_id IS NULL)",[&request.expected_document_id],|row|row.get(0)).map_err(|e|e.to_string())?;
@@ -314,11 +325,7 @@ pub(crate) fn commit(db: &mut Connection, request: &HistoryResourceCommit) -> Re
     )? {
         return Err("CONTENT_HISTORY_MIGRATION_REQUIRED: 旧复制日志未完成迁移".into());
     }
-    let actual = chain(
-        &tx,
-        &request.version_id,
-        &request.scope.expected_document_id,
-    )?;
+    let actual = chain(&tx, &request.version_id, &request.scope)?;
     if actual.len() != request.chain.len() {
         return Err("CONTENT_HISTORY_CONFLICT: 历史链在计算期间已变化".into());
     }

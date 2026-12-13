@@ -1,3 +1,4 @@
+import { activationDiagnostics, traceActivation } from "./activation-diagnostics";
 import { throttleReplicaProgress } from "@tau/database-replication/progress";
 import { runActivationWorker } from "./activation-worker";
 import { randomUUID } from "node:crypto";
@@ -32,7 +33,9 @@ async function backupBeforeEnrollment(database: Database.Database, signal?: Abor
   const temporary = join(directory, randomUUID() + ".tmp");
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 });
+    activationDiagnostics()?.at("backup-copy");
     await database.backup(temporary);
+    activationDiagnostics()?.at("backup-verify");
     if (process.type === "browser")
       await runActivationWorker({ kind: "verify", file: temporary }, signal);
     else {
@@ -43,8 +46,10 @@ async function backupBeforeEnrollment(database: Database.Database, signal?: Abor
         snapshot.close();
       }
     }
+    activationDiagnostics()?.at("backup-install");
     await rename(temporary, join(directory, "before-incremental-sync.db"));
-  } catch {
+  } catch (cause) {
+    activationDiagnostics()?.backupFailed(cause);
     throw new Error("REPLICA_BACKUP_FAILED");
   } finally {
     await Promise.all(
@@ -102,18 +107,33 @@ export async function readDesktopReplicaControl(
   };
 }
 
+type ControlChange = ControlInput & {
+  readonly request: MainReplicaControlRequest;
+  readonly signal?: AbortSignal;
+  readonly resourceDirectory: string;
+  readonly assertCurrentSchema: () => void;
+  readonly provider: Parameters<typeof restoreDesktopReplicaRegistration>[0]["provider"];
+  readonly report: (error: unknown) => void;
+  readonly policies?: DesktopReplicaRegistration["policies"];
+};
 export async function setDesktopReplicaControl(
-  input: ControlInput & {
-    readonly request: MainReplicaControlRequest;
-    readonly signal?: AbortSignal;
-    readonly resourceDirectory: string;
-    readonly assertCurrentSchema: () => void;
-    readonly provider: Parameters<typeof restoreDesktopReplicaRegistration>[0]["provider"];
-    readonly report: (error: unknown) => void;
-    readonly policies?: DesktopReplicaRegistration["policies"];
-  }
+  input: ControlChange
 ): Promise<MainReplicaControlStatus> {
   const { request } = input;
+  if (!request?.enabled || request.collection || request.retireActor !== undefined)
+    return changeControl(input);
+  return traceActivation(
+    input.generation,
+    request.intentId ? "resume" : "enable",
+    () => changeControl(input),
+    input.signal
+  );
+}
+
+async function changeControl(input: ControlChange): Promise<MainReplicaControlStatus> {
+  const { request } = input;
+  const trace = activationDiagnostics();
+  trace?.phase("lock");
   if (
     !request ||
     typeof request.enabled !== "boolean" ||
@@ -145,6 +165,7 @@ export async function setDesktopReplicaControl(
     input.host.reportPreparation(input.name, value);
   });
   try {
+    trace?.phase("registration-read");
     let saved = await registration({ ...input, check });
     if (saved?.intentId !== request.intentId) throw conflict();
     if (request.retireActor !== undefined || request.collection !== undefined) {
@@ -174,6 +195,7 @@ export async function setDesktopReplicaControl(
     }
     if (request.enabled) {
       if (!saved && request.providerId) {
+        trace?.phase("backup");
         progress({ stage: "backing-up" });
         await backupBeforeEnrollment(
           replicaDatabasePhysicalConnection(input.database),
@@ -181,6 +203,7 @@ export async function setDesktopReplicaControl(
         );
         check();
       }
+      trace?.phase("plugin-readiness");
       if (request.localReadOnlyPlugins !== undefined) {
         if (saved) throw conflict();
         confirmPluginStorageReadOnly(
@@ -190,6 +213,7 @@ export async function setDesktopReplicaControl(
       }
       if (!request.providerId || (saved && saved.providerId !== request.providerId))
         throw new Error("REPLICA_PROVIDER_CHANGED: 请使用原同步服务继续，原登记与队列保留");
+      trace?.phase("actor");
       await confirmDesktopReplicaActor(input);
       saved = await registration({ ...input, check });
       const initialized =
@@ -207,14 +231,18 @@ export async function setDesktopReplicaControl(
         if (saved && requested.intentId !== saved.intentId) throw conflict();
         saved = requested;
       }
+      trace?.registered(saved.sourceId, saved.epoch);
+      trace?.phase("enable-registration");
       saved = await input.registrations.update(saved, { enabled: true });
       // 登记、恢复核验、连接接管会分别编译规则，避免连续占用同一轮主线程。
       if (input.signal) await setImmediate();
       check();
       if (!input.host.attached(input.name, input.database)) {
+        trace?.phase("restore");
         await restoreDesktopReplicaRegistration(input);
         if (input.signal) await setImmediate();
         check();
+        trace?.phase("open");
         const connection = await input.host.open(
           input.name,
           input.database,
@@ -225,7 +253,14 @@ export async function setDesktopReplicaControl(
           throw new Error("REPLICA_CONNECTION_CONFLICT: 普通连接入口不能在启用时更换");
       }
       check();
-      void input.host.start(input.name, { explicit: true }).catch(input.report);
+      trace?.phase("start-request");
+      void input.host.start(input.name, { explicit: true }).then(
+        () => trace?.write("runtime-started"),
+        error => {
+          trace?.write("runtime-failed", error);
+          input.report(error);
+        }
+      );
     } else {
       if (!saved) throw conflict();
       await input.registrations.update(saved, { enabled: false });

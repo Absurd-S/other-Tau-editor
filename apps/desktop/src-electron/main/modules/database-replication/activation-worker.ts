@@ -1,3 +1,5 @@
+import type { activationFailure } from "./activation-failure";
+import { activationDiagnostics } from "./activation-diagnostics";
 import { Worker } from "node:worker_threads";
 import { join } from "node:path";
 import type { TablePolicy } from "@tau/db-schema/replication";
@@ -37,7 +39,7 @@ export type ActivationMessage =
   | { result: ReplicaBackgroundPlan }
   | { diagnostic: import("@tau/database-replication/diagnostics").ReplicaDiagnosticEvent }
   | { done: true }
-  | { error: string };
+  | { error: string; causes: ReturnType<typeof activationFailure> };
 
 /** 原窗口只接收已关闭独立连接的工作线程结果。 */
 export function runActivationWorker(
@@ -47,6 +49,8 @@ export function runActivationWorker(
   diagnostics?: ReplicaStore["diagnostics"]
 ) {
   signal?.throwIfAborted();
+  const trace = activationDiagnostics();
+  trace?.at(job.kind);
   const cancel = new Int32Array(new SharedArrayBuffer(4));
   return new Promise<ReplicaBackgroundPlan | undefined>((resolve, reject) => {
     const worker = new Worker(join(__dirname, "replica-activation-worker.js"), {
@@ -60,11 +64,15 @@ export function runActivationWorker(
     let done = false,
       failure: Error | undefined;
     worker.on("message", (message: ActivationMessage) => {
-      if ("progress" in message) progress?.(message.progress);
-      else if ("result" in message) result = message.result;
+      if ("progress" in message) {
+        trace?.worker(message.progress);
+        progress?.(message.progress);
+      } else if ("result" in message) result = message.result;
       else if ("diagnostic" in message) diagnostics?.forward(message.diagnostic);
-      else if ("error" in message) failure = new Error(message.error);
-      else done = true;
+      else if ("error" in message) {
+        if (trace) trace.workerFailure = message.causes;
+        failure = new Error(message.error);
+      } else done = true;
     });
     worker.on("error", error => {
       failure = error;

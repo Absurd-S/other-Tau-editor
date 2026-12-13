@@ -2487,11 +2487,17 @@ export function collabLocalHistoryList(documentId: string, before?: number) {
 export function collabLocalHistoryVersion(
   documentId: string,
   sequence: number,
-  dependencyOf?: number
+  dependencyOf?: number,
+  includeBaseline = false
 ) {
   return trackedInvoke<import("./content-history-resources").LocalHistoryResourceVersion>(
     "collab_local_history",
-    { documentId, sequence, ...(dependencyOf === undefined ? {} : { dependencyOf }) }
+    {
+      documentId,
+      sequence,
+      includeBaseline,
+      ...(dependencyOf === undefined ? {} : { dependencyOf }),
+    }
   );
 }
 export function collabNodeViews(documentId: string) {

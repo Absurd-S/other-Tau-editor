@@ -1,3 +1,4 @@
+import { activationDiagnostics, traceActivation } from "./activation-diagnostics";
 import { runActivationWorker } from "./activation-worker";
 import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { settleOperationDailyCounts } from "@tau/database-replication/main/operation-counts";
@@ -151,7 +152,7 @@ export async function rejoinDesktopReplicaActor(
   return input.registrations.completeActorReplacement(intent, store.configuration.actor);
 }
 
-export async function requestDesktopReplicaRegistration(input: {
+type RegistrationInput = {
   readonly database: Database.Database;
   readonly generation: string;
   readonly enrollment: MainReplicaEnrollment;
@@ -162,7 +163,21 @@ export async function requestDesktopReplicaRegistration(input: {
   readonly policies?: (
     catalog: readonly TableDefinition[]
   ) => Readonly<Record<string, TablePolicy>>;
-}): Promise<ReplicaRegistration> {
+};
+export async function requestDesktopReplicaRegistration(
+  input: RegistrationInput
+): Promise<ReplicaRegistration> {
+  if (activationDiagnostics()) return register(input);
+  return traceActivation(
+    input.generation,
+    input.enrollment.initialization,
+    () => register(input),
+    input.activation
+  );
+}
+async function register(input: RegistrationInput): Promise<ReplicaRegistration> {
+  const trace = activationDiagnostics();
+  trace?.phase("catalog");
   const database = replicaDatabasePhysicalConnection(input.database);
   input.check();
   const initial = observeMainReplicaRegistration(database, input.generation);
@@ -171,6 +186,7 @@ export async function requestDesktopReplicaRegistration(input: {
     !initial.hasReplicaMaterial &&
     initial.sourceId
   ) {
+    trace?.phase("legacy-schema");
     if (initial.schemaRevision !== undefined && initial.schemaRevision !== SCHEMA_REVISION)
       throw new Error(
         "REPLICA_REGISTRATION_MIGRATION_REQUIRED: 首次准备前须完成当前结构升级，原材料保留"
@@ -203,6 +219,7 @@ export async function requestDesktopReplicaRegistration(input: {
     await setImmediate();
     check();
   }
+  trace?.phase("policies");
   const observation = observeMainReplicaRegistration(database, input.generation);
   const sourceId = observation.sourceId;
   const policies = (input.policies ?? requireMainReplicationPolicies)(observation.catalog);
@@ -216,23 +233,32 @@ export async function requestDesktopReplicaRegistration(input: {
 
   if (input.enrollment.initialization === "create" && !observation.hasReplicaMaterial && sourceId)
     await withLegacyResourcePreparation(database, async () => {
+      trace?.phase("learning");
       if (
         policies.vibe_learning_resources &&
         (policies.vibe_learning_resources.scope ?? "fact") === "fact"
       )
         await prepareLegacyLearningResources(input.database, sourceId, check);
+      trace?.phase("question-text");
       for (const table of ["flashcards", "vl_quiz_item"] as const)
-        if (policies[table] && (policies[table].scope ?? "fact") === "fact")
+        if (policies[table] && (policies[table].scope ?? "fact") === "fact") {
+          trace?.at(table);
           await prepareLegacyQuestionText(input.database, table, sourceId, check);
+        }
+      trace?.phase("descriptions");
       for (const table of ["project", "database_item", "vibe_learning_project"] as const)
-        if (policies[table] && (policies[table].scope ?? "fact") === "fact")
+        if (policies[table] && (policies[table].scope ?? "fact") === "fact") {
+          trace?.at(table);
           await prepareLegacyDescriptions(input.database, table, sourceId, check);
+        }
+      trace?.phase("data-tables");
       if (
         policies.data_tables &&
         (policies.data_tables.scope ?? "fact") === "fact" &&
         policies.resource_blobs
       )
         await prepareLegacyTableResources(input.database, sourceId, check);
+      trace?.phase("file-sources");
       for (const table of [
         "diary_entries",
         "articles",
@@ -242,14 +268,17 @@ export async function requestDesktopReplicaRegistration(input: {
         "transcriptions",
         "resource_sync_blacklist",
       ] as const)
-        if (policies[table] && (policies[table].scope ?? "fact") === "fact")
+        if (policies[table] && (policies[table].scope ?? "fact") === "fact") {
+          trace?.at(table);
           await prepareLegacyFileSources(input.database, table, sourceId, check);
+        }
       if (
         policies.whiteboard_documents &&
         (policies.whiteboard_documents.scope ?? "fact") === "fact" &&
         policies.resource_blobs &&
         (policies.resource_blobs.scope ?? "fact") === "fact"
       ) {
+        trace?.phase("whiteboards");
         const { default: databaseModule } = await import("../database");
         const name = [...databaseModule.databases].find(
           ([, connection]) => replicaDatabasePhysicalConnection(connection) === database
@@ -275,6 +304,8 @@ export async function requestDesktopReplicaRegistration(input: {
           (policies[table].scope ?? "fact") === "fact" &&
           database.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()
         ) {
+          trace?.phase("pdf-and-ebooks");
+          trace?.at(table);
           const preparation = replicaFilePreparation(input.database, check);
           let after: string | undefined;
           while (true) {
@@ -290,19 +321,23 @@ export async function requestDesktopReplicaRegistration(input: {
           }
         }
       if (policies.pdf_bookmarks && (policies.pdf_bookmarks.scope ?? "fact") === "fact") {
+        trace?.phase("pdf-bookmarks");
         while (prepareLegacyPdfBookmarks(database, { source: sourceId, check }).hasMore) {
           await setImmediate();
           check();
         }
       }
+      trace?.phase("pdf-annotations");
       if (policies.pdf_annotations && (policies.pdf_annotations.scope ?? "fact") === "fact")
         await prepareLegacyPdfAnnotations(database, {
           source: sourceId,
           access: inlineDocumentPreparation(input.database, check),
         });
+      trace?.phase("ebook-annotations");
       if (policies.ebook_annotations && (policies.ebook_annotations.scope ?? "fact") === "fact")
         await prepareLegacyEbookAnnotations(input.database, sourceId, check);
       // 拥有者范围扫描会读取结构化字段，须先完成这些字段的旧声明与资源准备。
+      trace?.phase("bootstrap");
       const preparation = mainReplicaBootstrapPreparation(sourceId, policies);
       if (
         preparation &&
@@ -337,6 +372,7 @@ export async function requestDesktopReplicaRegistration(input: {
           database.defaultSafeIntegers(false);
         }
       }
+      trace?.phase("session-logs");
       if (
         policies.chat_session_records &&
         policies.chat_session &&
@@ -361,6 +397,7 @@ export async function requestDesktopReplicaRegistration(input: {
           ([, connection]) => replicaDatabasePhysicalConnection(connection) === database
         )?.[0];
         if (!name) throw new Error("正文准备所属资料库未连接，原材料保留");
+        trace?.phase("content");
         const { getLocalContentRuntime } = await import("../content-runtime/composition");
         const runtime = getLocalContentRuntime(name);
         const total = Number(
@@ -368,6 +405,7 @@ export async function requestDesktopReplicaRegistration(input: {
         );
         let after = 0,
           completed = 0;
+        trace?.progress(completed, total);
         input.onProgress?.({ stage: "preparing-content", completed, total });
         while (true) {
           const page = await runtime.prepareContentPage(
@@ -388,11 +426,14 @@ export async function requestDesktopReplicaRegistration(input: {
               result.status === "pending" ||
               (result.status === "prepared" && result.pending)
           );
-          if (unresolved)
+          if (unresolved) {
+            trace?.pageBlocked(unresolved.contentId);
             throw new Error(
               `REPLICA_BASELINE_NOT_READY: 正文 ${unresolved.contentId} 尚未完成准备，原材料保留${unresolved.status === "failed" ? `：${unresolved.error}` : ""}`
             );
+          }
           completed += page.results.length;
+          trace?.progress(completed, total);
           input.onProgress?.({
             stage: "preparing-content",
             completed,
@@ -404,12 +445,14 @@ export async function requestDesktopReplicaRegistration(input: {
         }
       }
     });
+  trace?.phase("operation-counts");
   if (input.enrollment.initialization === "create" && !observation.hasReplicaMaterial)
     settleOperationDailyCounts(input.database, { prune: true });
   if (input.activation) {
     await setImmediate();
     check();
   }
+  trace?.phase("register");
   input.onProgress?.({ stage: "registering" });
   const registration = await requestMainReplicaRegistrationObservation(
     observeMainReplicaRegistration(database, input.generation),
@@ -420,6 +463,7 @@ export async function requestDesktopReplicaRegistration(input: {
   );
   check();
   assertMainReplicaRegistration(database, registration);
+  trace?.registered(registration.sourceId, registration.epoch);
   return registration;
 }
 

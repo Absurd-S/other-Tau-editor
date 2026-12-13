@@ -1,3 +1,4 @@
+import { activationDiagnostics } from "../database-replication/activation-diagnostics";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
@@ -34,7 +35,9 @@ export function preserveUnavailableResource(
 ) {
   if (!isLegacyResourcePreparation(db))
     throw new Error("RESOURCE_ORIGINAL_UNAVAILABLE: 历史资源原件暂不可用，原引用已保留");
-  return rememberUnavailableResource(db, reference, check, reason);
+  const result = rememberUnavailableResource(db, reference, check, reason);
+  activationDiagnostics()?.unavailable();
+  return result;
 }
 
 /** 正文投影写入前同事务保全原行；后台准备的异步权限不会传给其他本机编辑。 */

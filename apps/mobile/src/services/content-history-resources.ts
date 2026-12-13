@@ -1,5 +1,6 @@
 import {
   base64ToBytes,
+  HistoryBaselineRequired,
   historyResourceChain,
   historyResourcePayloadHash,
   historyResourceValue,
@@ -20,6 +21,7 @@ export interface HistoryResourceCommit {
   value: HistoryResourceSet;
 }
 export interface HistoryResourceScope {
+  includeBaseline?: boolean;
   expectedDatabaseName: string;
   expectedGeneration: string;
   contentId: number;
@@ -91,8 +93,8 @@ export async function calculateHistoryResourceCandidate(
 /** 有界处理持久缺口；丢确认可重读，旧原件和旧路径不被改写。 */
 export async function prepareHistoryResources(
   access: {
-    read(): Promise<HistoryResourceCandidate>;
-    commit(value: HistoryResourceCommit): Promise<void>;
+    read(includeBaseline?: boolean): Promise<HistoryResourceCandidate>;
+    commit(value: HistoryResourceCommit, includeBaseline?: boolean): Promise<void>;
     check(): void;
   },
   limit = 4
@@ -105,9 +107,21 @@ export async function prepareHistoryResources(
     access.check();
     if (candidate.ready) return true;
     if (!candidate.chain.length || index === limit) return false;
-    const value = await calculateHistoryResourceCandidate(candidate, access.check);
+    let value: HistoryResourceCommit;
+    let includeBaseline = false;
+    try {
+      value = await calculateHistoryResourceCandidate(candidate, access.check);
+    } catch (error) {
+      if (!(error instanceof HistoryBaselineRequired)) throw error;
+      access.check();
+      includeBaseline = true;
+      const extended = await access.read(true);
+      if (extended.chain.at(-1)?.id !== candidate.chain.at(-1)?.id)
+        throw new Error("CONTENT_HISTORY_CONFLICT: 追溯基线时目标版本已变化");
+      value = await calculateHistoryResourceCandidate(extended, access.check);
+    }
     access.check();
-    await access.commit(value);
+    await access.commit(value, includeBaseline);
     access.check();
   }
   return false;

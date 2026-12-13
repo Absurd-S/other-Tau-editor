@@ -22,11 +22,12 @@ fn fixture() -> (Connection, HistoryResourceScope) {
             expected_created_at: 1,
             expected_source_id: "library".into(),
             expected_document_id: "document".into(),
+            include_baseline: false,
         },
     )
 }
 fn request(db: &Connection, scope: &HistoryResourceScope, id: &str) -> HistoryResourceCommit {
-    let chain = chain(db, id, &scope.expected_document_id).unwrap();
+    let chain = chain(db, id, scope).unwrap();
     HistoryResourceCommit {
         scope: scope.clone(),
         version_id: id.into(),
@@ -45,6 +46,29 @@ fn request(db: &Connection, scope: &HistoryResourceScope, id: &str) -> HistoryRe
             .collect(),
     }
 }
+#[test]
+fn legacy_checkpoint_proof_rejects_a_baseline_changed_after_read() {
+    let (mut db, mut scope) = fixture();
+    db.execute(
+        "UPDATE content_history_versions SET checkpoint=1 WHERE sequence=1",
+        [],
+    )
+    .unwrap();
+    let id = r#"["document","edit"]"#;
+    let ordinary = request(&db, &scope, id);
+    scope.include_baseline = true;
+    let legacy = request(&db, &scope, id);
+    db.execute(
+        "UPDATE content_history_versions SET state=x'0506' WHERE sequence=0",
+        [],
+    )
+    .unwrap();
+    assert!(commit(&mut db, &legacy)
+        .unwrap_err()
+        .contains("CONTENT_HISTORY_CONFLICT"));
+    commit(&mut db, &ordinary).unwrap();
+}
+
 #[test]
 fn compression_keeps_resource_proofs_and_logical_replay_budget_and_rejects_corruption() {
     let (mut db, scope) = fixture();

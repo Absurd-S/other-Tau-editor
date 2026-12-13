@@ -94,6 +94,28 @@ export function historyResourceValue<T>(
   }
 }
 
+const localIdentity = /^local:[a-f0-9]{64}$/;
+
+export class HistoryBaselineRequired extends Error {
+  constructor() {
+    super("历史准入回放无效，旧会话快照缺少原始基线，原材料保留");
+  }
+}
+
+// 中途快照能独立恢复内容，但旧会话与稳定正文的绑定只记录在原始基线中。
+function needsLocalBaseline(part: HistoryResourceVersion): boolean {
+  const doc = new Y.Doc({ gc: false });
+  try {
+    Y.applyUpdate(doc, part.state as Uint8Array);
+    const { documentId } = readDocumentIdentity(doc);
+    return documentId !== part.document_id && localIdentity.test(documentId);
+  } catch (error) {
+    throw new Error("历史准入回放无效，无法读取快照身份，原材料保留", { cause: error });
+  } finally {
+    doc.destroy();
+  }
+}
+
 export function historyResourceChain(
   target: HistoryResourceVersion,
   read: (id: string) => HistoryResourceVersion | undefined
@@ -101,6 +123,7 @@ export function historyResourceChain(
   const chain: HistoryResourceVersion[] = [],
     seen = new Set<string>();
   let current = target,
+    tracingBaseline = false,
     total = 0;
   for (;;) {
     if (seen.has(current.id) || current.document_id !== target.document_id || !current.state)
@@ -110,65 +133,98 @@ export function historyResourceChain(
     total += current.state.byteLength;
     if (total > 64 * 1024 * 1024 || chain.length > 8192)
       throw new Error("历史准入回放超过接纳预算，原材料保留");
-    if (current.checkpoint) break;
+    if (current.checkpoint) {
+      if (JSON.parse(current.metadata).kind === "baseline") break;
+      if (!tracingBaseline && !needsLocalBaseline(current)) break;
+      tracingBaseline = true;
+    }
+    if (tracingBaseline && !current.previous_id) throw new HistoryBaselineRequired();
     if (!current.previous_id) throw new Error("历史准入缺少检查点");
     const prior = read(current.previous_id);
+    if (!prior && tracingBaseline) throw new HistoryBaselineRequired();
     if (!prior) throw new Error("历史准入缺少前一版本");
     current = prior;
   }
   return chain.reverse();
 }
 
-function matchesLocalBaseline(part: HistoryResourceVersion): boolean {
-  if (part.checkpoint !== 1 || !part.state || JSON.parse(part.metadata).kind !== "baseline")
-    return false;
+function localBaselineMismatch(part: HistoryResourceVersion) {
+  if (Number(part.checkpoint) !== 1 || !part.state || JSON.parse(part.metadata).kind !== "baseline")
+    return "baseline-kind";
   const revision = bytesToHex(sha256(part.state));
-  if (part.version_key === `base:${revision}`) return true;
+  if (part.version_key.startsWith("base:"))
+    return part.version_key === `base:${revision}` ? undefined : "baseline-digest";
 
   // 主库归档以正文 ID 为来源，桌面缓存则以 [资料库来源, 正文 ID] 为来源。
   const prefix = "observed-base:";
-  if (!part.version_key.startsWith(prefix)) return false;
+  if (!part.version_key.startsWith(prefix)) return "baseline-format";
   const key: unknown = JSON.parse(part.version_key.slice(prefix.length));
-  if (!Array.isArray(key) || typeof key[0] !== "string") return false;
+  if (!Array.isArray(key) || typeof key[0] !== "string") return "baseline-format";
   const source = key[0];
   if (source !== part.document_id) {
     const cache: unknown = JSON.parse(source);
-    if (!Array.isArray(cache) || typeof cache[0] !== "string" || !cache[0]) return false;
-    if (source !== canonicalJson([cache[0], part.document_id])) return false;
+    if (!Array.isArray(cache) || typeof cache[0] !== "string" || !cache[0])
+      return "baseline-source";
+    if (source !== canonicalJson([cache[0], part.document_id])) return "baseline-source";
   }
-  return part.version_key === prefix + canonicalJson([source, revision, part.metadata]);
+  if (key[1] !== revision) return "baseline-digest";
+  if (key[2] !== part.metadata) return "baseline-metadata";
+  return part.version_key === prefix + canonicalJson([source, revision, part.metadata])
+    ? undefined
+    : "baseline-format";
 }
 
 export function replayHistoryResourceChain(
   target: HistoryResourceVersion,
   chain: readonly HistoryResourceVersion[]
 ): Y.Doc {
-  const doc = new Y.Doc({ gc: false });
+  let doc = new Y.Doc({ gc: false });
+  let stage = "读取历史快照";
+  let index = -1;
+  let mismatch: string | undefined;
   try {
     let identity: ReturnType<typeof readDocumentIdentity> | undefined;
     for (const part of chain) {
+      index++;
+      if (identity && part.checkpoint) {
+        // 独立读取完整快照，避免合并旧状态掩盖身份变化或改变目标原件的摘要。
+        doc.destroy();
+        doc = new Y.Doc({ gc: false });
+      }
+      stage = "解码历史版本";
       Y.applyUpdate(doc, part.state as Uint8Array);
+      stage = "检查先行结构";
       if (doc.store.pendingStructs || doc.store.pendingDs) throw new Error("历史准入缺少先行结构");
+      stage = "读取文档身份";
       const current = readDocumentIdentity(doc);
       if (!identity) {
-        if (
-          current.documentId !== target.document_id &&
-          (!/^local:[a-f0-9]{64}$/.test(current.documentId) || !matchesLocalBaseline(part))
-        )
-          throw new Error("历史准入的正文身份不匹配");
+        stage = "核对原始基线与正文归属";
+        if (current.documentId !== target.document_id) {
+          mismatch = "foreign-document";
+          if (localIdentity.test(current.documentId)) {
+            mismatch = "baseline-format";
+            mismatch = localBaselineMismatch(part);
+          }
+          if (mismatch) throw new Error("历史准入的正文身份不匹配");
+        }
         identity = current;
-      } else if (
-        current.documentId !== identity.documentId ||
-        current.baselineId !== identity.baselineId ||
-        current.epoch !== identity.epoch ||
-        current.version !== identity.version
-      )
-        throw new Error("历史准入不能更换原文档身份");
+      } else {
+        stage = "核对历史版本间的文档身份";
+        mismatch = (["documentId", "baselineId", "epoch", "version"] as const).find(
+          key => current[key] !== identity?.[key]
+        );
+        if (mismatch) throw new Error("历史准入不能更换原文档身份");
+      }
     }
     if (!identity) throw new Error("历史准入缺少原始检查点");
     return doc;
   } catch (error) {
     doc.destroy();
-    throw new Error("历史准入回放无效，原材料保留", { cause: error });
+    throw Object.assign(new Error(`历史准入回放无效，${stage}失败，原材料保留`, { cause: error }), {
+      historyIndex: index,
+      historyLength: chain.length,
+      historyCheckpoint: !!chain[index]?.checkpoint,
+      historyMismatch: mismatch,
+    });
   }
 }

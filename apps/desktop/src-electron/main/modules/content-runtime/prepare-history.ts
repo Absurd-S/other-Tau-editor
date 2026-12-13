@@ -1,3 +1,4 @@
+import { activationDiagnostics } from "../database-replication/activation-diagnostics";
 import * as Y from "yjs";
 import type { ContentSessionRuntime, ContentDatabase } from ".";
 import type { ContentPreparationResult } from "./prepare";
@@ -32,10 +33,12 @@ export function prepareContentHistory(
       !Buffer.from(Y.encodeStateAsUpdate(current)).equals(Buffer.from(before))
     )
       return false;
+    activationDiagnostics()?.at("history-archive");
     captureLibraryHistory(db, runtime.store, documentId, false, undefined, {
       contentId,
       stateHash: checkpoint.hash,
     });
+    activationDiagnostics()?.at("history-inventory");
     return databaseModule.replicaIncludes(
       session.info.source?.databaseName ?? "",
       "content_history_resources"

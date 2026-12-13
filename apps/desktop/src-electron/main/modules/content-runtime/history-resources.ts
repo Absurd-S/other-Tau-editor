@@ -1,3 +1,4 @@
+import { activationDiagnostics } from "../database-replication/activation-diagnostics";
 import type Database from "better-sqlite3";
 import {
   canonicalJson,
@@ -78,6 +79,7 @@ export class HistoryResourceSets {
     for (const id of ids) {
       this.prepareVersion(id);
     }
+    activationDiagnostics()?.at("history-page", { versions: ids.length });
     return !this.db
       .prepare(
         `SELECT 1 FROM content_history_versions v LEFT JOIN content_history_resources r ON r.version_id=v.id WHERE v.document_id=? AND r.version_id IS NULL LIMIT 1`
@@ -86,12 +88,30 @@ export class HistoryResourceSets {
   }
   prepareVersion(id: string): HistoryResourceSet {
     if (this.db.inTransaction) throw new Error("历史资源回放不能持有业务写锁");
+    const trace = activationDiagnostics();
+    trace?.at("history-read");
     const version = this.read(id);
     if (!version) throw new Error("历史版本在准备期间已变化");
+    const detail = trace && {
+      sequence: Number(version.sequence),
+      checkpoint: !!version.checkpoint,
+      retired: !!version.retired,
+      hasPrevious: !!version.previous_id,
+      bytes: version.state?.byteLength,
+      observedBase: version.version_key.startsWith("observed-base:"),
+      base: version.version_key.startsWith("base:"),
+    };
+    trace?.at("history-metadata", detail);
     const metadata = JSON.parse(version.metadata) as { kind?: string; sealed?: boolean };
     if (metadata.kind === "edit" && metadata.sealed !== true)
       throw new Error("历史版本尚未封口，资源原材料保留");
+    trace?.at("history-replay", detail);
     const expected = this.expected(version);
+    trace?.at("history-commit", {
+      ...detail,
+      resources: expected.resources.length,
+      unresolved: expected.unresolved.length,
+    });
     this.db.transaction(() => {
       const latest = this.read(id);
       if (!latest || historyResourcePayloadHash(latest) !== expected.payloadHash)
