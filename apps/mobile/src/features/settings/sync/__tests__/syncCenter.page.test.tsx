@@ -4,6 +4,8 @@ import { syncTranslator } from "../i18n";
 import { createStorageRuntime } from "../../__tests__/storageProviders";
 import { MobilePluginsContext } from "../../../../app/plugins/context";
 import { setActiveDatabase } from "../../../../services/database-runtime";
+import { activationMessages } from "@tau/shared/sync-activation";
+import { mobileI18n } from "../../../../services/i18n";
 import { mobileReplicaRegistrations } from "../../../../services/replica-registration-storage";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 let storageRuntime: Awaited<ReturnType<typeof createStorageRuntime>>;
@@ -27,14 +29,23 @@ const tauriMock = vi.hoisted(() => ({
   savePluginProviderConfig: vi.fn(),
   resourceSyncPlan: vi.fn(),
   secrets: new Map<string, string>(),
+  beforeBackup: vi.fn(async () => undefined),
 }));
 vi.mock("@tauri-apps/api/core", async importOriginal => ({
   ...(await importOriginal<object>()),
   invoke: async (
     command: string,
-    input: { operation?: string; key?: string; expected?: string; value?: string }
+    input: {
+      operation?: string;
+      key?: string;
+      expected?: string;
+      value?: string;
+      payload?: { backupBeforeCreate?: boolean };
+    }
   ) => {
     if (command === "database_generation") return "sync-center-generation";
+    if (command === "replica_registration_observe" && input.payload?.backupBeforeCreate)
+      await tauriMock.beforeBackup();
     if (command === "replica_registration_observe")
       return {
         sourceId: "library",
@@ -344,6 +355,48 @@ describe("同步中心", () => {
     expect(app.handleCheckVersions).not.toHaveBeenCalled();
   });
 
+  it("首次启用阻止跳转，系统返回要确认，停止完成后才允许退出", async () => {
+    const { app } = createApp({
+      setting: makeSetting("s3"),
+      versions: { databaseName: "data.db", localVersion: 9, remoteVersion: 0 },
+    });
+    const t = mobileI18n.get(activationMessages).t;
+    let release!: () => void;
+    const pending = new Promise<undefined>(resolve => {
+      release = () => resolve(undefined);
+    });
+    tauriMock.beforeBackup.mockImplementationOnce(() => pending);
+    mount(app);
+    await openCenter(app);
+    await click(
+      activePage()?.querySelector<HTMLInputElement>('input[value="incremental"]') ?? null
+    );
+    await click(findButton(syncTranslator.t("automatic.enable"), activePage()));
+    const navigator = getNavigator(),
+      id = navigator.getActiveScreen()?.id;
+    try {
+      await vi.waitFor(() => expect(tauriMock.beforeBackup).toHaveBeenCalled());
+      act(() => navigator.push("settingsModule", { module: "databases" }));
+      expect(navigator.getActiveScreen()?.id).toBe(id);
+      await act(async () => {
+        await navigator.goBack("android");
+      });
+      await click(findButton(t("stay")));
+      expect(navigator.getActiveScreen()?.id).toBe(id);
+      await act(async () => {
+        await navigator.goBack("ui");
+      });
+      await click(findButton(t("leave")));
+      expect(navigator.getActiveScreen()?.id).toBe(id);
+    } finally {
+      await act(async () => release());
+    }
+    await waitFor(() => navigator.getActiveScreen()?.id !== id);
+    expect(
+      await mobileReplicaRegistrations.readGeneration("sync-center-generation")
+    ).toBeUndefined();
+  });
+
   it("普通启用先执行完整资料门禁，拒绝后不留下登记且原整库操作仍可用", async () => {
     const { app } = createApp({
       setting: makeSetting("s3"),
@@ -362,6 +415,7 @@ describe("同步中心", () => {
     expect(
       await mobileReplicaRegistrations.readGeneration("sync-center-generation")
     ).toBeUndefined();
+    await click(findButton(mobileI18n.get(activationMessages).t("settings"), activePage()));
     await switchToOverwrite();
     await waitFor(() => {
       const button = findButton(syncTranslator.t("action.uploadChanges"), activePage());

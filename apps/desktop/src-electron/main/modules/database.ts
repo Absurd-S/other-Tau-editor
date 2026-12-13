@@ -11,6 +11,7 @@ import {
 } from "@tau/database-replication/main/registration";
 import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
 import { TABLE_CONTENT_LINK_TARGETS } from "@tau/db-schema/content-identities";
+import { ReplicaActivations } from "@tau/database-replication/main/activation";
 import { assertDatabaseNotSyncing } from "@tau/db-schema/sync";
 import { setCommandBroadcastSink, type CommandContext } from "@tau/rpc";
 import Database from "better-sqlite3";
@@ -465,10 +466,26 @@ class DatabaseModule implements Module {
   readReplicaControl(name: string, check: () => void) {
     return readDesktopReplicaControl(this.replicaControlContext(name, check));
   }
+  private readonly activations = new ReplicaActivations();
   setReplicaControl(name: string, request: MainReplicaControlRequest, check: () => void) {
+    const context = this.replicaControlContext(name, check);
+    return this.activations.control(context.name, context.connection.connectionId, request, {
+      check: context.check,
+      status: () => context.host.status(context.name),
+      read: () => readDesktopReplicaControl(context),
+      set: (next, signal) => this.changeReplicaControl(name, next, check, signal),
+    });
+  }
+  private changeReplicaControl(
+    name: string,
+    request: MainReplicaControlRequest,
+    check: () => void,
+    signal?: AbortSignal
+  ) {
     const context = this.replicaControlContext(name, check);
     return setDesktopReplicaControl({
       ...context,
+      signal,
       request,
       resourceDirectory: libraryRegistry.paths(context.name).resources,
       assertCurrentSchema: () => assertCurrentMainSchema(context.database),
@@ -1289,6 +1306,8 @@ class DatabaseModule implements Module {
       name = this.registeredDatabaseName(name);
       const ownerWindow = BrowserWindow.fromWebContents(event.sender);
       const previousName = ownerWindow ? this.windowToDatabase.get(ownerWindow.id) : undefined;
+      if (this.activations.active(name) || (previousName && this.activations.active(previousName)))
+        throw new Error("REPLICA_ACTIVATION_BUSY: 正在启用增量同步，请稍后切换资料库");
       const restoring = ownerWindow && this.replacedWindows.get(ownerWindow.id) === name;
       const run = async () => {
         const connectMode: DatabaseConnectMode = mode === "normal" ? "normal" : "maintenance";

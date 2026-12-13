@@ -1,3 +1,4 @@
+import { runActivationWorker } from "./activation-worker";
 import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { settleOperationDailyCounts } from "@tau/database-replication/main/operation-counts";
 import { replaceReplicaActor } from "@tau/database-replication/actor-replacement";
@@ -154,6 +155,7 @@ export async function requestDesktopReplicaRegistration(input: {
   readonly database: Database.Database;
   readonly generation: string;
   readonly enrollment: MainReplicaEnrollment;
+  readonly activation?: AbortSignal;
   readonly onProgress?: ReplicaProgressListener;
   readonly registrations: ReplicaRegistrations;
   readonly check: () => void;
@@ -297,7 +299,31 @@ export async function requestDesktopReplicaRegistration(input: {
         await prepareLegacyEbookAnnotations(input.database, sourceId, check);
       // 拥有者范围扫描会读取结构化字段，须先完成这些字段的旧声明与资源准备。
       const preparation = mainReplicaBootstrapPreparation(sourceId, policies);
-      if (preparation) {
+      if (
+        preparation &&
+        input.activation &&
+        process.type === "browser" &&
+        database.name &&
+        database.name !== ":memory:"
+      ) {
+        check();
+        const capture = prepareReplicaDatabaseConnection(database);
+        try {
+          await runActivationWorker(
+            {
+              kind: "prepare",
+              file: database.name,
+              source: sourceId,
+              schemaVersion: Number(cookie),
+              policies,
+            },
+            input.activation
+          );
+          check();
+        } finally {
+          capture.finish(false);
+        }
+      } else if (preparation) {
         const driver = new ReplicaDriver({}, database);
         try {
           await preparation.run(database, check, driver, desktopReplicaCodecs);

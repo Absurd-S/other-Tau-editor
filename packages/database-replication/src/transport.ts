@@ -176,6 +176,7 @@ function readDataScope(input: unknown): ReplicaDataScope {
   return { schemaRevision: Number(value.schemaRevision), profile: value.profile };
 }
 export type ReplicationStatus = {
+  readonly checkpointPublished?: boolean;
   readonly deleteForbidden?: boolean;
   readonly progress?: ReplicaSyncProgress;
   readonly pendingLocal?: boolean;
@@ -516,6 +517,7 @@ export class AutomaticReplicaSync {
   private statusChanged(status: ReplicationStatus): void {
     status = {
       ...status,
+      checkpointPublished: this.#checkpointUploaded,
       progress: status.phase === "syncing" ? status.progress : undefined,
       deleteForbidden: this.#deleteForbidden || undefined,
       pendingLocal: this.#pendingLocal,
@@ -934,6 +936,7 @@ export class AutomaticReplicaSync {
       if (this.#receipt?.binding !== index.binding) throw new Error("同步提供方身份不匹配");
       this.#frameCursor = this.#receipt.frameCursor;
       this.#checkpointUploaded = true;
+      this.statusChanged(this.#status);
       this.#schemaHistoryUploaded = true;
     }
     return index;
@@ -1061,6 +1064,7 @@ export class AutomaticReplicaSync {
         durationMs: Date.now() - started,
       });
       this.#checkpointUploaded = true;
+      this.statusChanged(this.#status);
     }
     const eventsRoot = this.eventsRoot;
     const indexedEvents = index && new Set(index.names.filter(name => name.startsWith(eventsRoot)));

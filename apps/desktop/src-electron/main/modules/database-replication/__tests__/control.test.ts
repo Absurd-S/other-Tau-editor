@@ -14,6 +14,8 @@ import {
   ReplicaRegistrations,
   type ReplicaRegistrationPort,
 } from "@tau/database-replication/registration";
+import { ReplicaActivations } from "@tau/database-replication/main/activation";
+import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
 import { DesktopReplicaHost } from "../host";
 import { readDesktopReplicaControl, setDesktopReplicaControl } from "../control";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
@@ -166,6 +168,101 @@ async function fixture(name: string, intercept?: (value: string) => Promise<void
   await freeze("before");
   return { input, raw, values, reports, directory, freeze };
 }
+
+it("首次启用需要云端检查点确认，迟到退出不能暂停已成功的资料库", async () => {
+  const { input } = await fixture("activation-publish");
+  const relay = await startLocalReplicaRelay({ database: ":memory:" });
+  closers.unshift(() => relay.close());
+  let publish!: () => void, entered!: () => void;
+  const waiting = new Promise<void>(resolve => {
+    publish = resolve;
+  });
+  const publishing = new Promise<void>(resolve => {
+    entered = resolve;
+  });
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const put = provider.putImmutable.bind(provider);
+  provider.putImmutable = async (name, bytes) => {
+    if (name.endsWith("checkpoint.json")) {
+      entered();
+      await waiting;
+    }
+    return put(name, bytes);
+  };
+  const jobs = new ReplicaActivations();
+  const activationId = randomUUID();
+  const run = (enabled: boolean) =>
+    jobs.control(
+      input.name,
+      input.connection.connectionId,
+      { enabled, activationId, providerId: "control.bytes" },
+      {
+        check: input.check,
+        read: () => readDesktopReplicaControl(input),
+        status: () => input.host.status(input.name),
+        set: (request: MainReplicaControlRequest, signal) =>
+          setDesktopReplicaControl({
+            ...input,
+            provider: async () => provider,
+            request,
+            policies,
+            signal,
+          }),
+      }
+    );
+  const started = run(true);
+  try {
+    await publishing;
+    expect((await readDesktopReplicaControl(input)).registration?.phase).toBe("active");
+    expect(jobs.active(input.name)).toBe(true);
+    expect(input.host.status(input.name).checkpointPublished).not.toBe(true);
+  } finally {
+    publish();
+  }
+  const completed = await started;
+  expect(completed.runtime.checkpointPublished).toBe(true);
+  await expect(run(false)).rejects.toThrow("REPLICA_ACTIVATION_CHANGED");
+  expect((await readDesktopReplicaControl(input)).registration?.enabled).toBe(true);
+});
+
+it("首次准备时确认退出，只有原窗口和本次任务能中止，退出等待准备释放", async () => {
+  const { input } = await fixture("activation-cancel");
+  const jobs = new ReplicaActivations();
+  let release!: () => void, enter!: () => void;
+  const waiting = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const entered = new Promise<void>(resolve => {
+    enter = resolve;
+  });
+  const run = (owner: string, enabled: boolean, activationId = "one") =>
+    jobs.control(
+      input.name,
+      owner,
+      { enabled, activationId, providerId: "control.bytes" },
+      {
+        check: input.check,
+        read: () => readDesktopReplicaControl(input),
+        status: () => input.host.status(input.name),
+        set: async (request, signal) => {
+          enter();
+          await waiting;
+          return setDesktopReplicaControl({ ...input, request, policies, signal });
+        },
+      }
+    );
+  const started = run("original", true);
+  await entered;
+  await expect(run("other", false)).rejects.toThrow("REPLICA_ACTIVATION_CHANGED");
+  await expect(run("original", false, "old")).rejects.toThrow("REPLICA_ACTIVATION_CHANGED");
+  const stopped = run("original", false);
+  expect(jobs.active(input.name)).toBe(true);
+  release();
+  expect((await stopped).registration).toBeUndefined();
+  expect((await started).registration).toBeUndefined();
+  expect(isDatabaseSyncLocked(input.database.name)).toBe(false);
+  expect(jobs.active(input.name)).toBe(false);
+});
 
 it("普通启用尊重安全备份及整库文件租约，拒绝时原数据与登记均不改写", async () => {
   const f = await fixture("gate");

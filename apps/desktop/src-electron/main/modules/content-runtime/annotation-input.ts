@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import { inlineDocumentPreparation } from "./inline-input";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { canonicalJson } from "@tau/db-schema/replication";
@@ -60,5 +61,6 @@ export async function prepareLegacyEbookAnnotations(
         })();
       after = row.id;
     }
+    await setImmediate();
   }
 }

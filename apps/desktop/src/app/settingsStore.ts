@@ -42,6 +42,7 @@ export interface SettingsTarget extends SettingsArrival {
 }
 
 interface SettingsUiStore {
+  beforeLeave?: (leave: () => void) => boolean;
   voiceTab: VoiceTab;
   setVoiceTab: (tab: VoiceTab) => void;
   openTTSSettings: () => void;
@@ -64,43 +65,51 @@ interface SettingsUiStore {
 
 export const useSettingsStore = create<SettingsUiStore>()(
   persist(
-    set => ({
-      open: false,
-      voiceTab: "transcription",
-      setVoiceTab: voiceTab => set({ voiceTab }),
-      openTTSSettings: () => set({ open: true, section: "voice", voiceTab: "tts" }),
-      openSpeechInputSettings: () => set({ open: true, section: "voice", voiceTab: "input" }),
-      llmTab: "providers",
-      usagePluginId: "",
-      openAIUsage: (pluginId = "") =>
-        set({
-          open: true,
-          section: "llm",
-          llmTab: "usage",
-          usagePluginId: pluginId,
-        }),
-      section: "appearance",
-      openSettings: section => set({ open: true, arrival: null, ...(section ? { section } : {}) }),
-      openSettingsAt: ({ section, voiceTab, llmTab, ...arrival }) =>
-        set({
-          open: true,
-          section,
-          ...(voiceTab ? { voiceTab } : {}),
-          ...(llmTab ? { llmTab } : {}),
-          arrival: { ...arrival, section },
-        }),
-      arrival: null,
-      clearArrival: () => set({ arrival: null }),
-      settleArrival: focus =>
-        set(s =>
-          s.arrival?.pending?.includes(focus)
-            ? { arrival: { ...s.arrival, pending: s.arrival.pending.filter(id => id !== focus) } }
-            : {}
-        ),
-      closeSettings: () => set({ open: false, arrival: null }),
-      setSection: section =>
-        set(s => ({ section, arrival: s.arrival?.section === section ? s.arrival : null })),
-    }),
+    (set, get) => {
+      const navigate = (patch: Partial<SettingsUiStore>) => {
+        const apply = () => set(patch);
+        if (!get().beforeLeave?.(apply)) apply();
+      };
+      return {
+        open: false,
+        voiceTab: "transcription",
+        setVoiceTab: voiceTab => set({ voiceTab }),
+        openTTSSettings: () => navigate({ open: true, section: "voice", voiceTab: "tts" }),
+        openSpeechInputSettings: () =>
+          navigate({ open: true, section: "voice", voiceTab: "input" }),
+        llmTab: "providers",
+        usagePluginId: "",
+        openAIUsage: (pluginId = "") =>
+          navigate({
+            open: true,
+            section: "llm",
+            llmTab: "usage",
+            usagePluginId: pluginId,
+          }),
+        section: "appearance",
+        openSettings: section =>
+          navigate({ open: true, arrival: null, ...(section ? { section } : {}) }),
+        openSettingsAt: ({ section, voiceTab, llmTab, ...arrival }) =>
+          navigate({
+            open: true,
+            section,
+            ...(voiceTab ? { voiceTab } : {}),
+            ...(llmTab ? { llmTab } : {}),
+            arrival: { ...arrival, section },
+          }),
+        arrival: null,
+        clearArrival: () => set({ arrival: null }),
+        settleArrival: focus =>
+          set(s =>
+            s.arrival?.pending?.includes(focus)
+              ? { arrival: { ...s.arrival, pending: s.arrival.pending.filter(id => id !== focus) } }
+              : {}
+          ),
+        closeSettings: () => navigate({ open: false, arrival: null }),
+        setSection: section =>
+          navigate({ section, arrival: get().arrival?.section === section ? get().arrival : null }),
+      };
+    },
     {
       name: "tau-settings-ui",
       partialize: s => ({ section: s.section }),

@@ -577,6 +577,7 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
       this.sharing?.removeWindowViews(window.id);
     });
     window.on("close", event => {
+      if (event.defaultPrevented) return;
       if (isAppQuitting()) {
         event.preventDefault();
         forcePendingDocumentExit();

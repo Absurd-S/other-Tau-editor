@@ -124,17 +124,20 @@ export function useBackHandler(handler: () => boolean | Promise<boolean>): void 
 }
 
 /** 动态离开守卫：返回 false 阻止本实例被返回/弹出（未保存提示等） */
-export function usePageGuard(guard: () => boolean | Promise<boolean>): void {
+export function usePageGuard(
+  guard: () => boolean | Promise<boolean>,
+  options?: { blockForward: boolean }
+): void {
   const ctx = usePageInstanceContext();
   const guardRef = useRef(guard);
   guardRef.current = guard;
   const entryId = ctx.entry.id;
 
   useEffect(() => {
-    ctx.navigator.registerGuard(entryId, () => guardRef.current());
+    ctx.navigator.registerGuard(entryId, () => guardRef.current(), options?.blockForward);
     return () => {
       ctx.navigator.registerGuard(entryId, null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entryId]);
+  }, [entryId, options?.blockForward]);
 }

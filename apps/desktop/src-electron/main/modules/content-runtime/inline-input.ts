@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import type Database from "better-sqlite3";
 import type { Descendant } from "slate";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
@@ -98,35 +99,50 @@ export async function prepareLegacyDescriptions(
   check: () => void
 ) {
   const archive = new RecoveryRowStore(db, source, new Set([table]));
-  for (const row of db
-    .prepare(`SELECT id,desc,desc_contracts FROM ${table} ORDER BY id`)
-    .safeIntegers(true)
-    .all() as { id: bigint; desc: string | null; desc_contracts: string }[]) {
+  const page = db
+    .prepare<
+      [bigint | null, bigint | null],
+      { id: bigint; desc: string | null; desc_contracts: string }
+    >(`SELECT id,desc,desc_contracts FROM ${table} WHERE (? IS NULL OR id>?) ORDER BY id LIMIT 32`)
+    .safeIntegers(true);
+  let after: bigint | null = null;
+  while (true) {
+    await setImmediate();
     check();
-    if (row.id > BigInt(Number.MAX_SAFE_INTEGER))
-      throw new Error("旧项目编号超出业务安全范围，原行保留");
-    const input = {
-      id: Number(row.id),
-      desc: JSON.parse(row.desc ?? "[]") as Descendant[],
-      descContracts: JSON.parse(row.desc_contracts) as ContentContractDictionary,
-    };
-    const prepared = await prepareReplicaDescription(db, table, input, true, check);
-    const desc = JSON.stringify(prepared.desc),
-      contracts = JSON.stringify(prepared.descContracts ?? {});
-    if (desc === row.desc && contracts === row.desc_contracts) continue;
-    db.transaction(() => {
+    const rows = page.all(after, after);
+    if (!rows.length) return;
+    for (const row of rows) {
+      after = row.id;
       check();
-      const current = db
-        .prepare(`SELECT desc,desc_contracts FROM ${table} WHERE id=?`)
-        .get(row.id) as { desc: string | null; desc_contracts: string } | undefined;
-      if (current?.desc !== row.desc || current.desc_contracts !== row.desc_contracts)
-        throw new Error("旧描述准备期间原行已变化，原件保留");
-      archive.capture({ table, key: [row.id] }, "legacy-inline-description", `${table}:${row.id}`);
-      db.prepare(`UPDATE ${table} SET desc=?,desc_contracts=? WHERE id=?`).run(
-        desc,
-        contracts,
-        row.id
-      );
-    })();
+      if (row.id > BigInt(Number.MAX_SAFE_INTEGER))
+        throw new Error("旧项目编号超出业务安全范围，原行保留");
+      const input = {
+        id: Number(row.id),
+        desc: JSON.parse(row.desc ?? "[]") as Descendant[],
+        descContracts: JSON.parse(row.desc_contracts) as ContentContractDictionary,
+      };
+      const prepared = await prepareReplicaDescription(db, table, input, true, check);
+      const desc = JSON.stringify(prepared.desc),
+        contracts = JSON.stringify(prepared.descContracts ?? {});
+      if (desc === row.desc && contracts === row.desc_contracts) continue;
+      db.transaction(() => {
+        check();
+        const current = db
+          .prepare(`SELECT desc,desc_contracts FROM ${table} WHERE id=?`)
+          .get(row.id) as { desc: string | null; desc_contracts: string } | undefined;
+        if (current?.desc !== row.desc || current.desc_contracts !== row.desc_contracts)
+          throw new Error("旧描述准备期间原行已变化，原件保留");
+        archive.capture(
+          { table, key: [row.id] },
+          "legacy-inline-description",
+          `${table}:${row.id}`
+        );
+        db.prepare(`UPDATE ${table} SET desc=?,desc_contracts=? WHERE id=?`).run(
+          desc,
+          contracts,
+          row.id
+        );
+      })();
+    }
   }
 }

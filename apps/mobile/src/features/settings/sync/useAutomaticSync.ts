@@ -132,7 +132,8 @@ export function useAutomaticSync(database: string | null) {
       providerId?: string,
       localReadOnlyPlugins?: readonly string[],
       retireActor?: string,
-      collection?: MainReplicaControlRequest["collection"]
+      collection?: MainReplicaControlRequest["collection"],
+      activationId?: string
     ) => {
       const current = owner.current;
       if (!database || !status || !current?.active || current.key !== key || current.changing)
@@ -162,6 +163,7 @@ export function useAutomaticSync(database: string | null) {
           check,
           request: {
             enabled,
+            ...(activationId ? { activationId } : {}),
             providerId,
             intentId: status.registration?.intentId,
             ...(localReadOnlyPlugins !== undefined ? { localReadOnlyPlugins } : {}),
@@ -171,8 +173,10 @@ export function useAutomaticSync(database: string | null) {
         });
         check();
         setSnapshot({ key, status: next });
+        return next;
       } catch (error) {
         if (current.active && owner.current === current) setFailure({ key, error });
+        if (activationId) throw error;
       } finally {
         if (current.active && owner.current === current) {
           await read(true);
@@ -268,6 +272,24 @@ export function useAutomaticSync(database: string | null) {
     syncNow,
     set: (enabled: boolean, providerId?: string, localReadOnlyPlugins?: readonly string[]) =>
       void set(enabled, providerId, localReadOnlyPlugins),
+    activate: (id: string, providerId?: string, plugins?: readonly string[]) =>
+      set(true, providerId, status?.registration ? undefined : plugins, undefined, undefined, id),
+    stopActivation: async (id: string) => {
+      if (!database) throw new Error("DATABASE_REPLACED");
+      const current = owner.current;
+      const context = await captureContentWriteContext(database);
+      const check = () => {
+        if (!current?.active || owner.current !== current || current.key !== key)
+          throw new Error("DATABASE_REPLACED");
+        assertContentWriteContext(context);
+      };
+      check();
+      return setMobileReplicaControl({
+        context,
+        check,
+        request: { enabled: false, activationId: id },
+      });
+    },
     cancelCollection: (id: string, target?: ReplicaCollectionTarget) =>
       void set(true, status?.registration?.providerId, undefined, undefined, {
         action: "cancel",

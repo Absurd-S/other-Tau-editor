@@ -1,0 +1,89 @@
+import { parentPort, workerData } from "node:worker_threads";
+import Database from "better-sqlite3";
+import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
+import {
+  mainReplicaSource,
+  mainReplicaMaterial,
+} from "@tau/database-replication/main/registration";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { throttleReplicaProgress } from "@tau/database-replication/progress";
+import { desktopReplicaCodecs } from "../modules/database-replication/codecs";
+import { ReplicaDriver } from "../modules/database-replication/driver";
+import { desktopMainReplicaStoreOptions } from "../modules/database-replication/main-storage";
+import type {
+  ActivationJob,
+  ActivationMessage,
+} from "../modules/database-replication/activation-worker";
+
+const { job, cancel } = workerData as { job: ActivationJob; cancel: Int32Array };
+const send = (message: ActivationMessage) => parentPort?.postMessage(message);
+const check = () => {
+  if (Atomics.load(cancel, 0)) throw new Error("REPLICA_ACTIVATION_CANCELLED");
+};
+async function run() {
+  check();
+  const db = new Database(job.file, { fileMustExist: true, readonly: job.kind === "verify" });
+  try {
+    if (job.kind === "verify") {
+      if (db.pragma("quick_check", { simple: true }) !== "ok")
+        throw new Error("REPLICA_BACKUP_FAILED");
+      return;
+    }
+    if (job.kind === "prepare") {
+      if (
+        mainReplicaSource(db) !== job.source ||
+        mainReplicaMaterial(db) ||
+        db.pragma("schema_version", { simple: true }) !== job.schemaVersion
+      )
+        throw new Error("REPLICA_PROFILE_CHANGED");
+      const driver = new ReplicaDriver({}, db);
+      try {
+        const current = () => {
+          check();
+          if (Number(db.pragma("schema_version", { simple: true })) !== job.schemaVersion)
+            throw new Error("REPLICA_PROFILE_CHANGED");
+        };
+        await mainReplicaBootstrapPreparation(job.source, job.policies)?.run(
+          db,
+          current,
+          driver,
+          desktopReplicaCodecs
+        );
+      } finally {
+        driver.stop();
+      }
+      return;
+    }
+    if (mainReplicaSource(db) !== job.configuration.source)
+      throw new Error("REPLICA_PROFILE_CHANGED");
+    const report = throttleReplicaProgress(progress => send({ progress }));
+    const store = await ReplicaStore.open(
+      new ReplicaDriver({}, db),
+      job.configuration,
+      job.policies,
+      undefined,
+      undefined,
+      desktopReplicaCodecs,
+      {
+        ...desktopMainReplicaStoreOptions(job.policies),
+        initialization: "create",
+        resolvePreviousProfiles: async (_, profile) => {
+          check();
+          if (profile.hash !== job.profileHash) throw new Error("REPLICA_PROFILE_CHANGED");
+          return job.previousProfiles;
+        },
+        onBootstrapProgress: progress => {
+          check();
+          report(progress);
+        },
+      }
+    );
+    store.close({ keepDatabase: true });
+  } finally {
+    db.close();
+  }
+}
+void run().then(
+  () => send({ done: true }),
+  error => send({ error: error instanceof Error ? error.message : String(error) })
+);

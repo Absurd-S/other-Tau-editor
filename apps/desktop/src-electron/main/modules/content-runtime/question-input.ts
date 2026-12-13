@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import type Database from "better-sqlite3";
 import type { Descendant } from "slate";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
@@ -118,6 +119,8 @@ export async function prepareLegacyQuestionText(
   const archive = new RecoveryRowStore(db, source, new Set([table]));
   let after = 0n;
   while (true) {
+    await setImmediate();
+    check();
     const rows = db
       .prepare(
         `SELECT id,prompt,prompt_contracts,detail,detail_contracts,data,CAST(prompt AS BLOB) prompt_bytes,CAST(detail AS BLOB) detail_bytes FROM ${table} WHERE id>? ORDER BY id LIMIT 64`

@@ -1,3 +1,4 @@
+import { useSettingsStore } from "@/app/settingsStore";
 import { desktopLocaleSource } from "@/app/i18n/runtime";
 import { EventEmitter } from "node:events";
 import * as electron from "@/electron";
@@ -127,9 +128,8 @@ vi.mock("@/services/storage-providers", async importOriginal => ({
 }));
 vi.mock("@/services/page-navigation", () => ({ openPage: vi.fn() }));
 vi.mock("@/services/usageSyncRunner", () => ({ runUsageSync: vi.fn(async () => null) }));
-vi.mock("@/app/settingsStore", () => ({
-  useSettingsStore: { getState: () => ({ openSettings: vi.fn(), closeSettings: vi.fn() }) },
-}));
+import { activationMessages } from "@tau/shared/sync-activation";
+import { desktopI18n } from "@/app/i18n/runtime";
 const file = (
   syncStatus: ResourceSyncStatus,
   extra: Partial<IFileSyncStatus> = {}
@@ -986,6 +986,41 @@ it("切换语言保留进行中的数据库同步进度，不重发上传或重�
   }
 });
 
+it("启用期间返回不会直接关设置，继续不会重发，确认退出等停止成功才离开", async () => {
+  const t = desktopI18n.get(activationMessages).t;
+  let finish!: (value: MainReplicaControlStatus) => void;
+  const pending = new Promise<MainReplicaControlStatus>(resolve => {
+    finish = resolve;
+  });
+  libraries.controlSet.mockImplementation(() => pending);
+  useSettingsStore.getState().openSettings("sync");
+  render();
+  await switchToIncremental();
+  await vi.waitFor(() => expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(false));
+  await act(async () => button(syncTranslator.t("automatic.enable")).click());
+  const back = () => act(async () => useSettingsStore.getState().closeSettings());
+  const choose = async (label: string) => {
+    const choice = Array.from(document.querySelectorAll("button")).find(
+      item => item.textContent?.trim() === label
+    );
+    if (!choice) throw new Error("missing confirmation action");
+    await act(async () => choice.click());
+  };
+  await back();
+  expect(useSettingsStore.getState().open).toBe(true);
+  await choose(t("stay"));
+  expect(libraries.controlSet).toHaveBeenCalledTimes(1);
+  await back();
+  await choose(t("leave"));
+  expect(libraries.controlSet.mock.calls[1][0]).toEqual({
+    enabled: false,
+    activationId: libraries.controlSet.mock.calls[0][0].activationId,
+  });
+  expect(useSettingsStore.getState().open).toBe(true);
+  await act(async () => finish({ runtime: { phase: "stopped" } }));
+  await vi.waitFor(() => expect(useSettingsStore.getState().open).toBe(false));
+});
+
 it("旧插件资料须明确选择本机只读，选择不能带到另一个资料库", async () => {
   const status: MainReplicaControlStatus = {
     runtime: { phase: "stopped" },
@@ -1032,6 +1067,7 @@ it("旧插件资料须明确选择本机只读，选择不能带到另一个资�
       providerId: "test.sync",
       intentId: undefined,
       localReadOnlyPlugins: ["legacy.any"],
+      activationId: expect.any(String),
     },
     { databaseName: "other.db", connectionId: "other-connection" }
   );
@@ -1128,7 +1164,8 @@ it("两库启停请求并行时各自解锁，迟到回执不能改变另一资�
       })
   );
   await act(async () => button(syncTranslator.t("automatic.enable")).click());
-  expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(true);
+  const activationPage = container.querySelector('section[aria-busy="true"]');
+  expect(activationPage).not.toBeNull();
   await act(async () => {
     saved = {
       registration: { ...registration, enabled: true, intentId: "resumed-original" },
@@ -1136,18 +1173,27 @@ it("两库启停请求并行时各自解锁，迟到回执不能改变另一资�
     };
     finish?.(saved);
   });
-  expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(true);
+  expect(container.querySelector('section[aria-busy="true"]')).toBe(activationPage);
   expect(
     queryClient.getQueryData(["settings", "sync", "automatic", "other.db", "other-connection"])
   ).toEqual(fresh);
   await act(async () => failNew?.(new Error("not-ready")));
+  await vi.waitFor(() =>
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("not-ready")
+  );
+  await act(async () => button(desktopI18n.get(activationMessages).t("settings")).click());
   await vi.waitFor(() => expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(false));
   expect(libraries.controlSet).toHaveBeenCalledWith(
     { enabled: true, providerId: "test.sync", intentId: "paused-original" },
     { databaseName: "data.db", connectionId: "settings-fixture" }
   );
   expect(libraries.controlSet).toHaveBeenCalledWith(
-    { enabled: true, providerId: "test.sync", intentId: undefined },
+    {
+      enabled: true,
+      providerId: "test.sync",
+      intentId: undefined,
+      activationId: expect.any(String),
+    },
     { databaseName: "other.db", connectionId: "other-connection" }
   );
   await act(async () => {

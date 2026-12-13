@@ -1,3 +1,4 @@
+import { ReplicaActivations } from "@tau/database-replication/main/activation";
 import {
   inspectMainReplicaRegistrationObservation,
   isReplicaCollectionRequest,
@@ -101,14 +102,29 @@ export async function readMobileReplicaControl(
   };
 }
 
+const activations = new ReplicaActivations();
+type ControlChange = ControlInput &
+  Pick<
+    Parameters<typeof requestMobileReplicaRegistration>[0],
+    "transport" | "policies" | "onProgress"
+  > & {
+    readonly request: MainReplicaControlRequest;
+  };
+
 export async function setMobileReplicaControl(
-  input: ControlInput &
-    Pick<
-      Parameters<typeof requestMobileReplicaRegistration>[0],
-      "transport" | "policies" | "onProgress"
-    > & {
-      readonly request: MainReplicaControlRequest;
-    }
+  input: ControlChange
+): Promise<MainReplicaControlStatus> {
+  return activations.control(input.context.database, input.context.generation, input.request, {
+    check: input.check,
+    status: () => mobileReplicaBackgroundStatus(input.context),
+    read: () => readMobileReplicaControl(input),
+    set: (request, signal) => changeControl({ ...input, request }, signal),
+  });
+}
+
+async function changeControl(
+  input: ControlChange,
+  signal?: AbortSignal
 ): Promise<MainReplicaControlStatus> {
   const { request } = input;
   const conflict = () =>
@@ -193,10 +209,18 @@ export async function setMobileReplicaControl(
         check();
         if (current.intentId !== saved.intentId) throw conflict();
       } else {
+        let preparing = true;
         saved = await requestMobileReplicaRegistration({
           ...input,
+          onProgress: progress => {
+            if (progress.stage === "registering") preparing = false;
+            input.onProgress?.(progress);
+          },
           localReadOnlyPlugins: request.localReadOnlyPlugins,
-          check,
+          check: () => {
+            check();
+            if (preparing) signal?.throwIfAborted();
+          },
           registrations,
           enrollment: { initialization: "create", providerId: request.providerId },
         });

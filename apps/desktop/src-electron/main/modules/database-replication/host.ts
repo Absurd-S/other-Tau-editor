@@ -1,3 +1,4 @@
+import { runActivationWorker } from "./activation-worker";
 import { setImmediate } from "node:timers/promises";
 import type { DatabaseConnection } from "@/types/database-connection";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
@@ -408,7 +409,7 @@ export class DesktopReplicaHost {
     name: string,
     database: Database.Database,
     connection: DatabaseConnection,
-    options?: { allowLocalAfterRollback: boolean }
+    options?: { allowLocalAfterRollback?: boolean; activation?: AbortSignal }
   ): Promise<Database.Database> {
     const registration = this.registrations.get(key(name));
     if (!registration) return replicaDatabaseConnection(database);
@@ -519,6 +520,32 @@ export class DesktopReplicaHost {
       check();
       initializing = true;
       const codecs = { ...desktopReplicaCodecs, ...registration.codecs };
+      const background =
+        options?.activation &&
+        process.type === "browser" &&
+        !checkpoint &&
+        !registration.codecs &&
+        database.name &&
+        database.name !== ":memory:" &&
+        storeOptions.initialization === "create";
+      if (background) {
+        const previousProfiles =
+          (await storeOptions.resolvePreviousProfiles?.(database, profile, undefined)) ?? [];
+        check();
+        await runActivationWorker(
+          {
+            kind: "baseline",
+            file: database.name,
+            configuration: registration.configuration,
+            policies,
+            profileHash: profile.hash,
+            previousProfiles,
+          },
+          options?.activation,
+          storeOptions.onBootstrapProgress
+        );
+        check();
+      }
       store =
         checkpoint && "rollup" in checkpoint
           ? await importReplicaRollup({
@@ -538,7 +565,7 @@ export class DesktopReplicaHost {
               checkpoint,
               undefined,
               codecs,
-              initialOptions
+              background ? { ...initialOptions, initialization: "resume" } : initialOptions
             );
       if (storeOptions.metadataStorage === 2 && !replicaMetadataStorageReady(database)) {
         const previousProfiles = store.previousProfiles;
@@ -775,7 +802,7 @@ export class DesktopReplicaHost {
           this.configurations.get(key(name)) ?? defaultReplicaSyncConfiguration
         ));
       };
-      if (registration.storeOptions?.initialization === "resume") {
+      if (background || registration.storeOptions?.initialization === "resume") {
         await store.prepareOpening(async () => {
           await setImmediate();
           check();

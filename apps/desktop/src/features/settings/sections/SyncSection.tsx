@@ -1,4 +1,14 @@
-import { on } from "@/electron";
+import { on, invoke } from "@/electron";
+import {
+  ActivationConfirmation,
+  ActivationPanel,
+  useActivationI18n,
+  useSyncActivation,
+} from "@tau/shared/sync-activation";
+import { useSettingsStore } from "@/app/settingsStore";
+import { closeWindow } from "@/commands/window";
+import { Dialog, DialogBody } from "@tau/ui";
+import { describeActivationProgress } from "@tau/database-replication/progress";
 import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 /** 统一云端同步：数据库、对话记录与资源文件合为一次同步流程，大文件按阈值温和拦截。 */
 
@@ -6,7 +16,7 @@ import { formatDatabaseSyncStatus, type DatabaseSyncStatus } from "@tau/shared/s
 import type { LargeFileCandidate } from "@tau/shared/sync-large-files";
 import { syncCount, syncDisplayContext, syncTranslator, useSyncI18n } from "../sync/i18n";
 import { formatSyncFileSize } from "../sync/format";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMemoizedFn } from "ahooks";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Cloud, CloudOff, CloudUpload, Download, RefreshCw, Square } from "lucide-react";
@@ -204,20 +214,58 @@ export function SyncSection() {
       setControlPending(new Set(inFlight.current));
     },
   });
-  const setAutomatic = (
+  const activationStrings = useActivationI18n();
+  const activation = useSyncActivation(controlOwner, {
+    enable: (id, plugins) =>
+      changeAutomatic(
+        true,
+        automatic.data?.registration ? undefined : plugins,
+        undefined,
+        undefined,
+        id
+      ),
+    stop: id => setReplicaControl({ enabled: false, activationId: id }, controlScope),
+  });
+  useLayoutEffect(() => {
+    if (!activation.locked) return;
+    const gate = activation.requestExit;
+    useSettingsStore.setState({ beforeLeave: gate });
+    const unload = (event: BeforeUnloadEvent) => {
+      if (gate(() => void closeWindow())) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    };
+    const release = on("database:activation-leave", (_event, reason: string) =>
+      gate(() => {
+        if (reason === "quit") void invoke("window:resume-activation-quit");
+        else void closeWindow();
+      })
+    );
+    window.addEventListener("beforeunload", unload);
+    return () => {
+      if (useSettingsStore.getState().beforeLeave === gate)
+        useSettingsStore.setState({ beforeLeave: undefined });
+      release?.();
+      window.removeEventListener("beforeunload", unload);
+    };
+  }, [activation.locked, activation.requestExit]);
+  const changeAutomatic = async (
     enabled: boolean,
     localReadOnlyPlugins?: readonly string[],
     retireActor?: string,
-    collection?: MainReplicaControlRequest["collection"]
+    collection?: MainReplicaControlRequest["collection"],
+    activationId?: string
   ) => {
     if (!isCurrentScope(controlScope) || inFlight.current.has(controlOwner)) return;
     inFlight.current.add(controlOwner);
     setControlPending(new Set(inFlight.current));
-    control.mutate({
+    return control.mutateAsync({
       scope: controlScope,
       key: controlKey,
       request: {
         enabled,
+        ...(activationId ? { activationId } : {}),
         providerId: selectedId,
         intentId: automatic.data?.registration?.intentId,
         ...(localReadOnlyPlugins !== undefined ? { localReadOnlyPlugins } : {}),
@@ -225,6 +273,22 @@ export function SyncSection() {
         ...(collection ? { collection } : {}),
       },
     });
+  };
+  const setAutomatic = (
+    enabled: boolean,
+    plugins?: readonly string[],
+    retireActor?: string,
+    collection?: MainReplicaControlRequest["collection"]
+  ) => {
+    const registration = automatic.data?.registration;
+    if (
+      enabled &&
+      !retireActor &&
+      !collection &&
+      (!registration || registration.phase === "requested")
+    ) {
+      void activation.start(plugins);
+    } else void changeAutomatic(enabled, plugins, retireActor, collection).catch(() => undefined);
   };
   const currentControl =
     control.variables?.scope.databaseName === controlScope.databaseName &&
@@ -614,6 +678,37 @@ export function SyncSection() {
       ? (100 * resourceSync.progress.processedFiles) / resourceSync.progress.totalFiles
       : 0;
 
+  if (activation.attempt) {
+    return (
+      <>
+        <ActivationPanel
+          activation={activation}
+          library={controlScope.databaseName ?? database.active ?? ""}
+          provider={providerTitle}
+          {...describeActivationProgress(
+            automatic.data?.runtime.progress,
+            stage => syncTranslator.t(`progress.${stage}`),
+            amount => syncTranslator.t("progress.parts", { amount })
+          )}
+          onBack={() => {
+            activation.dismiss();
+            useSettingsStore.getState().closeSettings();
+          }}
+        />
+        <Dialog
+          open={Boolean(activation.attempt.confirming)}
+          title={activationStrings.t("confirm")}
+          onOpenChange={open => {
+            if (!open) activation.stay();
+          }}
+        >
+          <DialogBody>
+            <ActivationConfirmation activation={activation} />
+          </DialogBody>
+        </Dialog>
+      </>
+    );
+  }
   return (
     <>
       <SettingsTabs

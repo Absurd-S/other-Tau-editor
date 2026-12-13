@@ -148,6 +148,7 @@ export function RouterProvider({
   const suppressHistoryWriteRef = useRef(false);
   const pendingsRef = useRef(new Map<string, PendingResult>());
   const settlesRef = useRef(new Map<string, PendingSettle>());
+  const forwardBlocks = useRef(new Set<string>());
   const guardsRef = useRef(new Map<string, () => boolean | Promise<boolean>>());
   const backHandlersRef = useRef(new Map<string, Array<() => boolean | Promise<boolean>>>());
   const edgeBackBlockersRef = useRef(new Map<string, number>());
@@ -210,7 +211,9 @@ export function RouterProvider({
     }
   };
 
+  const forwardBlocked = () => forwardBlocks.current.has(topEntryOf()?.id ?? "");
   const applyPush = (key: string, params: Record<string, unknown> | undefined): string | null => {
+    if (forwardBlocked()) return null;
     const sanitized = sanitizePageParams(key, params);
     if (sanitized === null) return null;
     const meta = getPageMeta(key)!;
@@ -345,6 +348,7 @@ export function RouterProvider({
         );
       },
       replace: (key, params) => {
+        if (forwardBlocked()) return;
         const sanitized = sanitizePageParams(key, params);
         if (sanitized === null) return;
         const meta = getPageMeta(key)!;
@@ -499,7 +503,9 @@ export function RouterProvider({
         return false;
       },
       canGoBack: () => totalDepth() > 1,
-      registerGuard: (entryId, guard) => {
+      registerGuard: (entryId, guard, blockForward) => {
+        if (guard && blockForward) forwardBlocks.current.add(entryId);
+        else forwardBlocks.current.delete(entryId);
         if (guard === null) {
           guardsRef.current.delete(entryId);
         } else {

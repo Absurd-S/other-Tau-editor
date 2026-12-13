@@ -1,6 +1,15 @@
 // 同步中心：统一一个主按钮完成数据库、对话与资源文件同步，首次遇超限大文件先弹轻量确认表；
 // 下方提供启动静默检查开关、大文件阈值、跳过名单一键恢复及整库覆盖入口。
 
+import {
+  ActivationPanel,
+  ActivationConfirmation,
+  useSyncActivation,
+  useActivationI18n,
+} from "@tau/shared/sync-activation";
+import { describeActivationProgress } from "@tau/database-replication/progress";
+import { BottomSheet } from "../../../components/BottomSheet";
+import { usePageGuard } from "../../../router";
 import { formatDatabaseSyncStatus } from "@tau/shared/sync-progress";
 import {
   LARGE_FILE_THRESHOLD_PRESETS_MB,
@@ -513,6 +522,14 @@ export function SyncCenterSection(props: SyncCenterProps) {
   };
 
   const openProvider = (providerId: string) => navigator.push("syncProvider", { providerId });
+  const activationStrings = useActivationI18n();
+  const activation = useSyncActivation(automatic.scopeKey, {
+    enable: (id, plugins) => automatic.activate(id, provider?.id, plugins),
+    stop: automatic.stopActivation,
+  });
+  usePageGuard(() => !activation.requestExit(() => void navigator.goBackBypassed("ui")), {
+    blockForward: activation.locked,
+  });
   const originalProvider = automatic.status?.registration?.providerId;
   const ready =
     configured &&
@@ -540,7 +557,10 @@ export function SyncCenterSection(props: SyncCenterProps) {
       busy={automatic.busy || busy}
       ready={ready}
       onSet={(enabled, localReadOnlyPlugins) =>
-        automatic.set(enabled, provider?.id, localReadOnlyPlugins)
+        enabled &&
+        (!automatic.status?.registration || automatic.status.registration.phase === "requested")
+          ? void activation.start(localReadOnlyPlugins)
+          : automatic.set(enabled, provider?.id, localReadOnlyPlugins)
       }
       onRead={automatic.read}
       onSyncNow={automatic.syncNow}
@@ -555,6 +575,30 @@ export function SyncCenterSection(props: SyncCenterProps) {
   if (!props.setting) {
     return null;
   }
+  if (activation.attempt)
+    return (
+      <>
+        <ActivationPanel
+          mobile
+          activation={activation}
+          library={props.activeDatabase ?? ""}
+          provider={provider?.name}
+          {...describeActivationProgress(
+            automatic.status?.runtime.progress,
+            stage => syncTranslator.t(`progress.${stage}`),
+            amount => syncTranslator.t("progress.parts", { amount })
+          )}
+          onBack={() => void navigator.goBack("ui")}
+        />
+        <BottomSheet
+          open={Boolean(activation.attempt.confirming)}
+          title={activationStrings.t("confirm")}
+          onClose={activation.stay}
+        >
+          <ActivationConfirmation mobile activation={activation} />
+        </BottomSheet>
+      </>
+    );
   const databaseRow = (
     <GroupRow onClick={() => props.onOpenModule("databases")} disabled={syncing}>
       <span className="bg-tag-3-soft text-tag-3 grid h-[34px] w-[34px] shrink-0 place-items-center rounded-xl">

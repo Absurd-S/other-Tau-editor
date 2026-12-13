@@ -99,6 +99,7 @@
     "./main/prepare-content-headers": "./src/main/prepare-content-headers.ts",
     "./main/codecs": "./src/main/codecs.ts",
     "./main/storage": "./src/main/storage.ts",
+    "./main/activation": "./src/main/activation.ts",
     "./main/registration": "./src/main/registration.ts",
     "./main/profile-material": "./src/main/profile-material.ts",
     "./main/library-pairing": "./src/main/library-pairing.ts",

@@ -2,6 +2,7 @@ import type { LibraryFileScope } from "@/commands/contracts/library-storage";
 import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
 import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
 import { BrowserWindow, type WebContents } from "electron";
+import { guardActivationExit } from "../../windows/activation-exit";
 import database from "../../modules/database";
 import { fileContextForEvent, libraryNameForRequest } from "./request";
 
@@ -33,6 +34,25 @@ export function replicaControlForWindow(
       database.writeReplicaSyncConfiguration(name, value, check),
     syncNow: () => database.syncReplicaNow(name, check),
     diagnostics: () => database.readReplicaDiagnostics(name, check),
-    set: (request: MainReplicaControlRequest) => database.setReplicaControl(name, request, check),
+    set: async (request: MainReplicaControlRequest) => {
+      if (!window || !request?.activationId || !request.enabled)
+        return database.setReplicaControl(name, request, check);
+      const release = guardActivationExit(window);
+      const peers: BrowserWindow[] = [];
+      try {
+        for (const [id, library] of database.windowToDatabase) {
+          if (id === window.id || library !== name) continue;
+          const peer = BrowserWindow.fromId(id);
+          if (peer?.isEnabled()) {
+            peer.setEnabled(false);
+            peers.push(peer);
+          }
+        }
+        return await database.setReplicaControl(name, request, check);
+      } finally {
+        release();
+        for (const peer of peers) if (!peer.isDestroyed()) peer.setEnabled(true);
+      }
+    },
   };
 }

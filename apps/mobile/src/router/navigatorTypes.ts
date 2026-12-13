@@ -48,7 +48,11 @@ export type Navigator = {
   goBackBypassed(source: BackSource): Promise<boolean>;
   canGoBack(): boolean;
   /** 页面实例注册动态离开守卫（usePageGuard 内部使用） */
-  registerGuard(entryId: string, guard: (() => boolean | Promise<boolean>) | null): void;
+  registerGuard(
+    entryId: string,
+    guard: (() => boolean | Promise<boolean>) | null,
+    blockForward?: boolean
+  ): void;
   /**
    * 页面实例注册返回消费器（useBackHandler 内部使用）：返回 true 表示已消费本次返回。
    * 同一页面可注册多个（页内多浮层叠加），仲裁按 LIFO——后注册（更上层浮层）先问；

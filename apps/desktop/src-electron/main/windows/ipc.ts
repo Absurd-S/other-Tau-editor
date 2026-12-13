@@ -5,6 +5,7 @@ import type {
   NotificationRouteOptions,
   SystemNotificationPayload,
 } from "@tau/platform";
+import { consumeActivationQuit } from "./activation-exit";
 import { closeEditorWindow, openEditorWindow } from "./editor-window";
 import { refreshMainWindowMinSize, showOrCreateMainWindow } from "./main-window";
 import {
@@ -39,6 +40,10 @@ const senderWindow = (event: IpcMainInvokeEvent) => BrowserWindow.fromWebContent
 export function registerWindowIpc() {
   registerPluginWindowIpc();
   // 作用于发起调用的窗口
+  ipcMain.handle("window:resume-activation-quit", event => {
+    const window = senderWindow(event);
+    if (window && consumeActivationQuit(window)) app.quit();
+  });
   ipcMain.handle("close-window", event => senderWindow(event)?.close());
   ipcMain.handle("minimize-window", event => senderWindow(event)?.minimize());
   ipcMain.handle("maximize-window", event => {

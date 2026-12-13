@@ -1,3 +1,4 @@
+import { deferActivationQuit } from "./windows/activation-exit";
 import { isAppQuitting, setAppQuitting } from "./app-quit-state";
 import {
   forcePendingDocumentExit,
@@ -59,6 +60,7 @@ export function setupQuitController(deps: QuitControllerDeps): void {
 
 /** 更新安装也从保存屏障进入，不能让安装器先关闭业务窗口。 */
 export function requestAppQuit(installUpdate?: () => void): Promise<void> {
+  if (deferActivationQuit()) return Promise.reject(new Error("REPLICA_ACTIVATION_BUSY"));
   if (quitTask) {
     if (!installUpdate) forcePendingDocumentExit();
     return quitTask;

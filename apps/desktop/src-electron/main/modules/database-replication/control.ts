@@ -1,4 +1,5 @@
 import { throttleReplicaProgress } from "@tau/database-replication/progress";
+import { runActivationWorker } from "./activation-worker";
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -25,17 +26,21 @@ import {
 } from "./registration";
 import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
 
-async function backupBeforeEnrollment(database: Database.Database) {
+async function backupBeforeEnrollment(database: Database.Database, signal?: AbortSignal) {
   const directory = join(dirname(database.name), "backup");
   const temporary = join(directory, randomUUID() + ".tmp");
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await database.backup(temporary);
-    const snapshot = new Database(temporary, { readonly: true, fileMustExist: true });
-    try {
-      if (snapshot.pragma("quick_check", { simple: true }) !== "ok") throw new Error();
-    } finally {
-      snapshot.close();
+    if (process.type === "browser")
+      await runActivationWorker({ kind: "verify", file: temporary }, signal);
+    else {
+      const snapshot = new Database(temporary, { readonly: true, fileMustExist: true });
+      try {
+        if (snapshot.pragma("quick_check", { simple: true }) !== "ok") throw new Error();
+      } finally {
+        snapshot.close();
+      }
     }
     await rename(temporary, join(directory, "before-incremental-sync.db"));
   } catch {
@@ -99,6 +104,7 @@ export async function readDesktopReplicaControl(
 export async function setDesktopReplicaControl(
   input: ControlInput & {
     readonly request: MainReplicaControlRequest;
+    readonly signal?: AbortSignal;
     readonly resourceDirectory: string;
     readonly assertCurrentSchema: () => void;
     readonly provider: Parameters<typeof restoreDesktopReplicaRegistration>[0]["provider"];
@@ -123,14 +129,17 @@ export async function setDesktopReplicaControl(
   const release = request.enabled
     ? acquireDatabaseSyncLock(replicaDatabasePhysicalConnection(input.database).name)
     : undefined;
+  let preparingInput = !request.intentId;
   const check = () => {
     input.check();
+    if (preparingInput) input.signal?.throwIfAborted();
     if (release)
       assertDatabaseSyncLockOwned(replicaDatabasePhysicalConnection(input.database).name);
   };
   let preparing = false;
   const progress = throttleReplicaProgress(value => {
     check();
+    if (value.stage === "registering") preparingInput = false;
     preparing = true;
     input.host.reportPreparation(input.name, value);
   });
@@ -165,7 +174,10 @@ export async function setDesktopReplicaControl(
     if (request.enabled) {
       if (!saved && request.providerId) {
         progress({ stage: "backing-up" });
-        await backupBeforeEnrollment(replicaDatabasePhysicalConnection(input.database));
+        await backupBeforeEnrollment(
+          replicaDatabasePhysicalConnection(input.database),
+          input.signal
+        );
         check();
       }
       if (request.localReadOnlyPlugins !== undefined) {
@@ -189,6 +201,7 @@ export async function setDesktopReplicaControl(
           enrollment: { initialization: "create", providerId: request.providerId },
           check,
           onProgress: progress,
+          activation: input.signal,
         });
         if (saved && requested.intentId !== saved.intentId) throw conflict();
         saved = requested;
@@ -198,7 +211,12 @@ export async function setDesktopReplicaControl(
       if (!input.host.attached(input.name, input.database)) {
         await restoreDesktopReplicaRegistration(input);
         check();
-        const connection = await input.host.open(input.name, input.database, input.connection);
+        const connection = await input.host.open(
+          input.name,
+          input.database,
+          input.connection,
+          input.signal ? { activation: input.signal } : undefined
+        );
         if (connection !== input.database)
           throw new Error("REPLICA_CONNECTION_CONFLICT: 普通连接入口不能在启用时更换");
       }

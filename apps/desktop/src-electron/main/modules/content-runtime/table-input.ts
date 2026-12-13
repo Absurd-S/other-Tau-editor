@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import type Database from "better-sqlite3";
 import {
   mapTableResources,
@@ -54,15 +55,18 @@ export async function prepareLegacyTableResources(
   check: () => void
 ) {
   const archive = new RecoveryRowStore(db, source, new Set(["data_tables"]));
-  for (const record of db
-    .prepare("SELECT id,columns,rows FROM data_tables ORDER BY id")
-    .safeIntegers(true)
-    .all() as {
-    id: bigint;
-    columns: string;
-    rows: string;
-  }[]) {
+  const next = db
+    .prepare<[bigint | null, bigint | null], { id: bigint; columns: string; rows: string }>(
+      "SELECT id,columns,rows FROM data_tables WHERE (? IS NULL OR id>?) ORDER BY id LIMIT 1"
+    )
+    .safeIntegers(true);
+  let after: bigint | null = null;
+  while (true) {
+    await setImmediate();
     check();
+    const record = next.get(after, after);
+    if (!record) return;
+    after = record.id;
     const rows = await prepareReplicaTableResources(
       db,
       JSON.parse(record.columns),

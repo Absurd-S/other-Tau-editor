@@ -159,6 +159,30 @@ function remainingTime(seconds: number) {
   return parts.map(part => String(part).padStart(2, "0")).join(":");
 }
 
+export function describeActivationProgress(
+  progress: ReplicaSyncProgress | undefined,
+  label: (stage: ReplicaSyncProgress["stage"]) => string,
+  parts: (amount: string) => string
+) {
+  if (!progress) return { step: 0 };
+  const stage = progress.stage;
+  const step =
+    stage === "backing-up"
+      ? 0
+      : stage === "uploading-checkpoint"
+        ? progress.total && progress.completed === progress.total
+          ? 3
+          : 2
+        : stage === "syncing-resources" || stage === "uploading-changes"
+          ? 3
+          : 1;
+  return {
+    step,
+    progress:
+      step === 3 ? undefined : describeReplicaProgress(progress, label(stage), undefined, parts),
+  };
+}
+
 export function describeReplicaProgress(
   p: ReplicaSyncProgress,
   stage: string,

@@ -15,6 +15,7 @@ import { ArrowLeft } from "lucide-react";
 import clsx from "clsx";
 import { useOverlayDismiss } from "@/page/PageProvider";
 import { useEdgeFade } from "@tau/ui";
+import { closeWindow } from "@/commands/window";
 import { isMac, isWinOrLinux } from "@/platform";
 import { useSettingsStore, type SettingsLocation } from "@/app/settingsStore";
 import { MacTrafficLights, WindowControls } from "@/app/WindowControls";
@@ -28,6 +29,7 @@ export function SettingsScreen() {
   const { t } = useAppI18n();
   const open = useSettingsStore(s => s.open);
   const closeSettings = useSettingsStore(s => s.closeSettings);
+  const locked = useSettingsStore(s => Boolean(s.beforeLeave));
   const section = useSettingsStore(s => s.section);
   const setSection = useSettingsStore(s => s.setSection);
   const fullScreen = useFullScreen();
@@ -75,10 +77,27 @@ export function SettingsScreen() {
   // 会盖住底下侧栏头部与标题栏的按钮，故只在打开时挂
   const dragRegion = open && "app-region-drag";
 
+  useEffect(() => {
+    if (!locked) return;
+    const blockCommands = (event: KeyboardEvent) => {
+      if (event.isComposing || event.key === "Escape" || event.key === "Tab") return;
+      if (event.ctrlKey || event.metaKey || event.altKey || /^F\d+$/.test(event.key)) {
+        if ((event.ctrlKey || event.metaKey) && event.key === ",") closeSettings();
+        else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "w")
+          void closeWindow();
+        else if (event.altKey && event.key === "ArrowLeft") closeSettings();
+        else if (event.metaKey && event.key.toLowerCase() === "q") return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener("keydown", blockCommands, true);
+    return () => window.removeEventListener("keydown", blockCommands, true);
+  }, [locked, closeSettings]);
   // 切换分区回到页顶
   useEffect(() => {
     if (scrollEl) scrollEl.scrollTop = 0;
-  }, [section, scrollEl]);
+  }, [section, scrollEl, locked]);
 
   return (
     <div
@@ -120,6 +139,9 @@ export function SettingsScreen() {
         </button>
         <div
           ref={setNavEl}
+          inert={locked}
+          aria-disabled={locked}
+          style={locked ? { opacity: 0.55 } : undefined}
           className="edge-fade-scroll -mr-[5px] min-h-0 flex-1 overflow-y-auto pr-[5px]"
         >
           {SETTINGS_GROUPS.map(group => (
@@ -156,7 +178,7 @@ export function SettingsScreen() {
           <div className="mx-auto w-full max-w-[880px] px-10 pt-6 pb-16">
             <header className="mb-7">
               <h1 className="text-tau-title-lg text-ink-1 font-semibold">{activeDef.label}</h1>
-              <p className="text-tau-meta text-ink-2 mt-1">{activeDef.description}</p>
+              {!locked && <p className="text-tau-meta text-ink-2 mt-1">{activeDef.description}</p>}
             </header>
             <SettingsArrivalNote section={activeDef.key} />
             <ActiveSection key={activeDef.key} />
