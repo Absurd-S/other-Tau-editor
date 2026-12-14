@@ -17,14 +17,22 @@ import { ReplicaIdentities } from "../reference-storage";
 
 export function contentIdentityCheck(db: Database.Database, profile?: ReplicationProfile) {
   // 旧桌面会话把本机哈希写入 Yjs 身份。只有同一正文已通过历史回放校验的完整状态才能作证。
-  const archivedState = profile?.tables.some(
+  const hasHistory = profile?.tables.some(
     table =>
       table.name === "content_history_resources" &&
       table.fields.some(field => field.codec === "history-resources@1")
-  )
-    ? db.prepare(`SELECT json_extract(r.data,'$.stateHash')=? AS matched FROM content_history_versions v JOIN content_history_resources r ON r.version_id=v.id
-    WHERE v.document_id=? ORDER BY matched DESC LIMIT 1`)
-    : undefined;
+  );
+  return identityCheck(hasHistory ? db : undefined);
+}
+
+export function preparedContentIdentityCheck(db: Database.Database, verify: (id: string) => void) {
+  return identityCheck(db, verify);
+}
+
+function identityCheck(db?: Database.Database, verify?: (id: string) => void) {
+  const archivedState =
+    db?.prepare(`SELECT v.id,json_extract(r.data,'$.stateHash')=? AS matched FROM content_history_versions v JOIN content_history_resources r ON r.version_id=v.id
+    WHERE v.document_id=? ORDER BY matched DESC LIMIT 1`);
   return (doc: Y.Doc, expected: string, hash: string) => {
     if (doc.store.pendingStructs) return "REPLICA_CONTENT_PENDING_STRUCTS";
     if (doc.store.pendingDs) return "REPLICA_CONTENT_PENDING_DELETE";
@@ -37,10 +45,11 @@ export function contentIdentityCheck(db: Database.Database, profile?: Replicatio
     if (documentId === expected) return;
     if (!/^local:[a-f0-9]{64}$/.test(documentId)) return "REPLICA_CONTENT_IDENTITY_MISMATCH";
     const proof = archivedState?.get(hash, expected) as
-      | { matched: number | bigint | null }
+      | { id: string; matched: number | bigint | null }
       | undefined;
     if (!proof) return "REPLICA_CONTENT_LEGACY_PROOF_MISSING";
     if (!proof.matched) return "REPLICA_CONTENT_HISTORY_HASH_MISMATCH";
+    verify?.(proof.id);
   };
 }
 

@@ -67,7 +67,7 @@ export class HistoryResourceSets {
       );
     });
   }
-  prepare(documentId: string, limit = 16): boolean {
+  prepare(documentId: string, limit = 16, { requireProgress = false } = {}): boolean {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 64)
       throw new Error("历史资源准备批次超过预算");
     if (this.db.inTransaction) throw new Error("历史资源回放不能持有业务写锁");
@@ -80,11 +80,14 @@ export class HistoryResourceSets {
       this.prepareVersion(id);
     }
     activationDiagnostics()?.at("history-page", { versions: ids.length });
-    return !this.db
+    const pending = this.db
       .prepare(
         `SELECT 1 FROM content_history_versions v LEFT JOIN content_history_resources r ON r.version_id=v.id WHERE v.document_id=? AND r.version_id IS NULL LIMIT 1`
       )
       .get(documentId);
+    if (requireProgress && pending && !ids.length)
+      throw new Error("历史版本尚未封口，资源原材料保留");
+    return !pending;
   }
   prepareVersion(id: string): HistoryResourceSet {
     if (this.db.inTransaction) throw new Error("历史资源回放不能持有业务写锁");

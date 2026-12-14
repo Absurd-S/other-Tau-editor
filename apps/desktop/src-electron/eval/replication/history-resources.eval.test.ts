@@ -65,6 +65,7 @@ import {
   mainReplicaCaptureTables,
   mainReplicaStoreOptions,
 } from "@tau/database-replication/main/storage";
+import { observeReplicaHistoryGc } from "@tau/database-replication/main/history-gc";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -85,7 +86,10 @@ import {
   LibraryHistory,
 } from "../../main/modules/content-runtime/library-history";
 import { compressHistoryPayload } from "../../main/modules/history-payload";
-import { retainLibraryHistory } from "../../main/modules/content-runtime/history-retention";
+import {
+  retainDocumentHistory,
+  retainLibraryHistory,
+} from "../../main/modules/content-runtime/history-retention";
 import { localContentHistoryId } from "../../main/modules/collaboration/session-identity";
 import type { RuntimeSession } from "../../main/modules/collaboration/types";
 import CardTable from "../../main/modules/tables/card";
@@ -107,7 +111,7 @@ const { peer, create, documentId, localContent, hash } = contentResourceFixture(
   cleanup,
   true
 );
-it.each(["stable", "legacy", "unverified", "recovery"])(
+it.each(["stable", "legacy", "mixed", "closed", "unverified", "recovery"])(
   "首次启用在基线提交前拒绝只有回执的旧身份并保留本机写入（%s）",
   async kind => {
     // 旧版允许只有本机回执的正文提交基线，随后在开库投影失败。
@@ -142,24 +146,40 @@ it.each(["stable", "legacy", "unverified", "recovery"])(
       const directory = mkdtempSync(join(tmpdir(), "replica-history-"));
       const cache = new CollaborationLocalStore(directory);
       try {
-        cache.history.importVersion(JSON.stringify([source, "card-body"]), {
-          entry: {
-            sequence: 0,
-            operationId: "baseline:0",
-            time: 1,
-            actorId: "",
-            actorName: "",
-            kind: "baseline",
-          },
-          revision: digest,
-          checkpoint: 0,
-          storage: [archived.toString("base64")],
-        });
+        const entry = {
+          sequence: 0,
+          operationId: "baseline:0",
+          time: 1,
+          actorId: "",
+          actorName: "",
+          kind: "baseline" as const,
+        };
+        if (kind === "closed") {
+          connection
+            .prepare("INSERT INTO document_history_entries VALUES('card-body',0,?,?,0,?,?)")
+            .run(entry.operationId, digest, archived.byteLength, JSON.stringify(entry));
+          connection
+            .prepare("INSERT INTO document_history_payloads VALUES('card-body',0,0,?)")
+            .run(archived);
+        } else {
+          cache.history.importVersion(JSON.stringify([source, "card-body"]), {
+            entry,
+            revision: digest,
+            checkpoint: 0,
+            storage: [archived.toString("base64")],
+          });
+        }
         captureLibraryHistory(connection, cache, "card-body", false, undefined, {
           contentId: 42,
           stateHash: digest,
           legacyBaseline: archived,
         });
+        if (kind === "legacy") {
+          // 启用在归档提交后中断，后台清理必须独立识别尚未生成资源清单的缓存来源。
+          connection.exec(`INSERT INTO content_history_versions(id,document_id,version_key,checkpoint,metadata,state,retired)
+            VALUES(json_array('card-body','previous'),'card-body','previous',1,'{"kind":"baseline","time":0}',NULL,1)`);
+          retainDocumentHistory(connection, "card-body");
+        }
         new HistoryResourceSets(connection).prepare("card-body");
       } finally {
         cache.db.close();
@@ -167,6 +187,23 @@ it.each(["stable", "legacy", "unverified", "recovery"])(
       }
     };
     if (kind === "legacy") repair(db);
+    if (kind === "mixed" || kind === "closed") {
+      // 旧会话已退役时，另一会话的独立原始快照仍是当前正文唯一的身份证明。
+      db.exec(`INSERT INTO content_history_versions(id,document_id,version_key,checkpoint,metadata,state,retired)
+        VALUES(json_array('card-body','old'),'card-body','old',1,'{"kind":"baseline","time":0}',NULL,1)`);
+      repair(db);
+      const version = db
+        .prepare("SELECT id FROM content_history_versions WHERE state IS NOT NULL")
+        .pluck()
+        .get() as string;
+      const compressed = await compressHistoryPayload(archived);
+      if (!compressed) throw new Error("缺少压缩历史样本");
+      db.prepare(
+        "UPDATE content_history_versions SET payload_codec='gzip-v1',state=? WHERE id=?"
+      ).run(compressed, version);
+      if (kind === "mixed") repair(db);
+      expect(new HistoryResourceSets(db).verify(version).stateHash).toBe(digest);
+    }
     if (kind === "recovery") {
       const old = await ReplicaStore.open(
         new ReplicaDriver({}, db),
@@ -237,6 +274,16 @@ it.each(["stable", "legacy", "unverified", "recovery"])(
     const owner = await opening;
     cleanup.push(() => owner.close());
     await owner.prepareOpening(async () => undefined);
+    if (kind === "mixed") {
+      const proof = db
+        .prepare(
+          "SELECT version_id FROM content_history_resources WHERE json_extract(data,'$.stateHash')=?"
+        )
+        .pluck()
+        .get(digest);
+      const observation = observeReplicaHistoryGc(owner, 1, { complete: true, versions: [] });
+      expect(observation.roots).toContain(proof);
+    }
     if (kind === "legacy") {
       const edited = new Y.Doc({ gc: false });
       Y.applyUpdate(edited, archived);

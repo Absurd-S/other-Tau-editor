@@ -1,5 +1,7 @@
 import { activationDiagnostics } from "../database-replication/activation-diagnostics";
 import * as Y from "yjs";
+import { setImmediate } from "node:timers/promises";
+import { preparedContentIdentityCheck } from "@tau/database-replication/main/content-publication";
 import type { ContentSessionRuntime, ContentDatabase } from ".";
 import type { ContentPreparationResult } from "./prepare";
 import { readDocumentIdentity, validateNodeDocument } from "@tau/collaboration";
@@ -9,19 +11,20 @@ import { localContentHistoryId } from "../collaboration/session-identity";
 import type Database from "better-sqlite3";
 import type { ContentDocumentState } from "../tables/content-document-state";
 import { ContentDocumentStateTable } from "../tables/content-document-state";
-import { captureLibraryHistory } from "./library-history";
+import { captureLibraryHistory, historyCheckpointCurrent } from "./library-history";
 import { HistoryResourceSets } from "./history-resources";
 import databaseModule from "../database";
 
 /** 状态向量不包含删除；合入后完整编码不变才证明已覆盖耐久缓存输入。 */
-export function prepareContentHistory(
+export async function prepareContentHistory(
   runtime: ContentSessionRuntime,
   db: Database.Database,
   session: RuntimeSession,
   documentId: string,
   contentId: number,
-  checkpoint: ContentDocumentState
-): boolean {
+  checkpoint: ContentDocumentState,
+  checkActivation?: () => void
+): Promise<boolean> {
   const current = ContentDocumentStateTable.restore(checkpoint),
     cached = runtime.store.load(session.info.id);
   try {
@@ -35,7 +38,7 @@ export function prepareContentHistory(
       return false;
     const identity = readDocumentIdentity(current);
     activationDiagnostics()?.at("history-archive");
-    captureLibraryHistory(db, runtime.store, documentId, false, undefined, {
+    const evidence = captureLibraryHistory(db, runtime.store, documentId, false, undefined, {
       contentId,
       stateHash: checkpoint.hash,
       legacyBaseline:
@@ -43,13 +46,43 @@ export function prepareContentHistory(
           ? checkpoint.state
           : undefined,
     });
-    activationDiagnostics()?.at("history-inventory");
-    return databaseModule.replicaIncludes(
-      session.info.source?.databaseName ?? "",
-      "content_history_resources"
-    )
-      ? new HistoryResourceSets(db).prepare(documentId)
-      : true;
+    activationDiagnostics()?.at("history-inventory", evidence);
+    const resources = new HistoryResourceSets(db);
+    if (!checkActivation)
+      return (
+        !databaseModule.replicaIncludes(
+          session.info.source?.databaseName ?? "",
+          "content_history_resources"
+        ) || resources.prepare(documentId)
+      );
+    while (!resources.prepare(documentId, undefined, { requireProgress: true })) {
+      await setImmediate();
+      checkActivation();
+    }
+    if (!historyCheckpointCurrent(db, contentId, documentId, checkpoint.hash)) return false;
+    if (identity.documentId !== documentId) {
+      const trace = activationDiagnostics();
+      if (trace) {
+        const counts = db
+          .prepare(`SELECT count(*) AS versions,count(r.version_id) AS manifests,
+        count(*) FILTER(WHERE v.state IS NULL) AS missingPayloads,
+        count(*) FILTER(WHERE v.retired=1 OR EXISTS(SELECT 1 FROM content_history_retirements t WHERE t.version_id=v.id)) AS retiredVersions,
+        count(*) FILTER(WHERE json_extract(r.data,'$.stateHash')=?) AS replayMatches
+        FROM content_history_versions v LEFT JOIN content_history_resources r ON r.version_id=v.id
+        WHERE v.document_id=?`)
+          .safeIntegers(false)
+          .get(checkpoint.hash, documentId) as Record<string, number>;
+        trace.at("history-identity", { ...evidence, ...counts });
+      }
+      const issue = preparedContentIdentityCheck(db, id => resources.verify(id))(
+        current,
+        documentId,
+        checkpoint.hash
+      );
+      if (issue)
+        throw new Error(`${issue}: 正文 ${contentId} 缺少与当前状态一致的原始历史证明，原输入保留`);
+    }
+    return true;
   } finally {
     current.destroy();
     cached.doc.destroy();

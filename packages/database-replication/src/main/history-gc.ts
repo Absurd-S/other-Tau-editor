@@ -1,3 +1,4 @@
+import { readDocumentIdentity, readDocumentState } from "@tau/collaboration";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import {
   canonicalJson,
@@ -127,9 +128,44 @@ export function observeReplicaHistoryGc(
           throw new Error("REPLICA_HISTORY_GC_INVALID");
         roots.push(field.values[0].value);
       }
+      const byId = new Map(versions.map(version => [version.id, version]));
+      // 旧会话的身份链必须回溯到原始基线，中间的完整检查点不能截断这条依赖。
+      if (
+        store.profile.tables.some(table => table.name === "content_history_resources") &&
+        versions.some(version => version.marked)
+      ) {
+        const matches = db
+          .prepare(`SELECT v.id FROM content_history_versions v
+          JOIN content_history_resources r ON r.version_id=v.id
+          WHERE v.document_id=? AND json_extract(r.data,'$.stateHash')=?`)
+          .pluck();
+        const protectedIds = new Set<string>();
+        for (const row of db
+          .prepare(`SELECT d.document_id,s.state,s.state_hash FROM content_documents d
+          JOIN content_document_states s USING(content_id)
+          WHERE EXISTS(SELECT 1 FROM content_history_retirements t WHERE t.document_id=d.document_id)`)
+          .iterate() as Iterable<{ document_id: string; state: Uint8Array; state_hash: string }>) {
+          const doc = new Y.Doc({ gc: false });
+          try {
+            Y.applyUpdate(doc, readDocumentState(row.state));
+            if (readDocumentIdentity(doc).documentId === row.document_id) continue;
+            const proofs = matches.all(row.document_id, row.state_hash) as string[];
+            if (!proofs.length) blockers.add("pending-input");
+            for (const proof of proofs) {
+              let id: string | null = proof;
+              while (id && !protectedIds.has(id)) {
+                protectedIds.add(id);
+                id = byId.get(id)?.previous ?? null;
+              }
+            }
+          } finally {
+            doc.destroy();
+          }
+        }
+        for (const id of protectedIds) roots.push(id);
+      }
       roots = [...new Set(roots)].sort();
-      const byId = new Map(versions.map(version => [version.id, version])),
-        originals = new Map<string, ReplicaFieldOriginalRequest>(),
+      const originals = new Map<string, ReplicaFieldOriginalRequest>(),
         guards = new Map<string, Record<string, string>>();
       for (const page of store.logicalRowPages(table.name))
         for (const row of page) {

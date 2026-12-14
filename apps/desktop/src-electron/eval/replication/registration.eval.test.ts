@@ -2398,10 +2398,17 @@ it("实际基线确认失败可沿原身份重开，暂停与冷重开只发送�
       failed.close();
     }
   }
+  // 确认失败后原连接仍负责离线捕获，关闭它才是一次真实的重开。
+  const offline = replicaDatabaseConnection(source);
+  offline.prepare("UPDATE home_panel_layout SET sort=9 WHERE panel_id='edited'").run();
+  const pending = offline.prepare("SELECT event_id FROM replica_outbox").pluck().get();
+  expect(typeof pending).toBe("string");
+  const checkpoint = offline.prepare("SELECT checkpoint FROM replica_state").pluck().get();
+  expect(opens).toBe(0);
+  await host.close("data.db");
   secrets.database().exec("DROP TRIGGER fail_ack");
   registered = await secrets.registrations.update(registered, { enabled: false });
-  const reopened = db("source.db");
-  const checkpoint = reopened.prepare("SELECT checkpoint FROM replica_state").pluck().get();
+  const reopened = new Database(join(f.directory, "source.db"), { fileMustExist: true });
   await restore("data.db", reopened, "left-local");
   const managed = await host.open("data.db", reopened, {
     databaseName: "data.db",
@@ -2410,8 +2417,10 @@ it("实际基线确认失败可沿原身份重开，暂停与冷重开只发送�
   await host.start("data.db");
   expect(opens).toBe(0);
   freeze("before-network.db", reopened);
-  managed.prepare("UPDATE home_panel_layout SET sort=9 WHERE panel_id='edited'").run();
-  expect(managed.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(1);
+  expect(managed.prepare("SELECT event_id FROM replica_outbox").pluck().all()).toEqual([pending]);
+  expect(
+    managed.prepare("SELECT sort FROM home_panel_layout WHERE panel_id='edited'").pluck().get()
+  ).toBe(9);
   expect(managed.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(checkpoint);
   const active = await secrets.registrations.read(scope);
   if (!active) throw new Error("fixture registration missing after baseline confirmation");

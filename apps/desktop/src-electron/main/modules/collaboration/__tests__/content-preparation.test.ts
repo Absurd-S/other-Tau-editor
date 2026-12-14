@@ -2,6 +2,8 @@
 import { cleanup, host, resetAfterEach } from "./manager-node-document.mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
+import log from "electron-log";
+import { traceActivation } from "../../database-replication/activation-diagnostics";
 import { dirname, join, resolve } from "node:path";
 import { writeFileSync, createReadStream, mkdirSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -240,6 +242,87 @@ async function publicationReplica(raw: Database.Database) {
 }
 
 describe("正文后台准备", () => {
+  it("启用时拒绝仅有本机回执的旧身份，补回原始历史后再确认同一检查点", async () => {
+    const f = await setup();
+    const session = f.sessionRuntime.requireSession(f.localId);
+    const document = readDocumentIdentity(session.doc).documentId;
+    session.doc.getMap("meta").set("documentId", "local:" + "a".repeat(64));
+    f.localStore.compact(f.localId, session.doc);
+    const current = ContentDocumentStateTable.capture(session.doc);
+    f.db
+      .prepare("UPDATE content_document_states SET state=?,state_hash=? WHERE content_id=7")
+      .run(current.state, current.hash);
+    const prepare = () =>
+      f.sessionRuntime.prepareContentPage(binding(f), { prepareResources: true });
+    expect((await prepare()).results).toMatchObject([
+      { status: "failed", error: expect.stringContaining("REPLICA_CONTENT_LEGACY_PROOF_MISSING") },
+    ]);
+    const source = f.db.prepare("SELECT source_id FROM library_identity").pluck().get();
+    const original = {
+      entry: {
+        sequence: 0,
+        operationId: "baseline:0",
+        time: 1,
+        actorId: "",
+        actorName: "",
+        kind: "baseline" as const,
+      },
+      revision: current.hash,
+      checkpoint: 0,
+      storage: [Buffer.from(current.state).toString("base64")],
+    };
+    f.localStore.history.importVersion(JSON.stringify(["foreign", document]), original);
+    const cacheId = JSON.stringify([source, document]);
+    f.localStore.history.importVersion(cacheId, {
+      ...original,
+      storage: [Buffer.from([0, 0]).toString("base64")],
+    });
+    f.db
+      .prepare(`INSERT INTO content_history_versions(id,document_id,version_key,checkpoint,metadata,state,retired)
+      VALUES(json_array(?,'old'),?,'old',1,'{"kind":"baseline","time":0}',NULL,1)`)
+      .run(document, document);
+    const info = vi.spyOn(log, "info");
+    try {
+      const page = await traceActivation("test", "enable", prepare);
+      expect(page.results).toMatchObject([
+        {
+          status: "failed",
+          error: expect.stringContaining("REPLICA_CONTENT_HISTORY_HASH_MISMATCH"),
+        },
+      ]);
+      const event = info.mock.calls.filter(([tag]) => tag === "[replica:activation]").at(-1)?.[1];
+      expect(JSON.parse(event).blockers).toContainEqual(
+        expect.objectContaining({
+          contentId: 7,
+          detail: expect.objectContaining({
+            digestMatches: 1,
+            byteMatches: 0,
+            missingPayloads: 1,
+            replayMatches: 0,
+          }),
+        })
+      );
+      expect(event).not.toContain(current.hash);
+      expect(event).not.toContain(document);
+    } finally {
+      info.mockRestore();
+    }
+    f.localStore.db
+      .prepare(
+        "UPDATE document_history_payloads SET state=? WHERE document_id=? AND sequence=0 AND part=0"
+      )
+      .run(current.state, cacheId);
+    expect((await prepare()).results).toMatchObject([
+      { status: "prepared", pending: false, stateHash: current.hash },
+    ]);
+    f.db
+      .prepare("UPDATE content_history_versions SET state=? WHERE document_id=?")
+      .run(Buffer.from([0, 0]), document);
+    expect((await prepare()).results).toMatchObject([
+      { status: "failed", error: expect.stringContaining("REPLICA_CONTENT_HISTORY_HASH_MISMATCH") },
+    ]);
+  });
+
   it("新库补历史回执时不创建编辑会话，未保存的本机编辑仍按原会话归档", async () => {
     const f = await setup();
     const file = join(dirname(f.db.name), "paired.db");

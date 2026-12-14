@@ -7,7 +7,6 @@ import databaseModule from "../database";
 import { ClosedCacheRecoveryDiscovery } from "./cache-recovery-discovery";
 import { pendingContentHistorySql } from "@tau/database-replication/main/content-publication";
 import { prepareReplicaSessionResources } from "./resource-preparation";
-import { HistoryResourceSets } from "./history-resources";
 import { replicaWriteTask } from "../database-replication/write-diagnostics";
 import { setImmediate } from "node:timers/promises";
 
@@ -146,22 +145,15 @@ export async function prepareContent(
       return { status: "pending", contentId };
     }
     trace?.at("history-reconcile");
-    const historyPrepared = prepareContentHistory(
+    const historyPrepared = await prepareContentHistory(
       runtime,
       db,
       session,
       head.documentId,
       contentId,
-      checkpoint
+      checkpoint,
+      prepareResources ? assertCurrent : undefined
     );
-    if (prepareResources && historyPrepared) {
-      trace?.at("history-inventory");
-      const resources = new HistoryResourceSets(db);
-      while (!resources.prepare(head.documentId)) {
-        await setImmediate();
-        assertCurrent();
-      }
-    }
     if (historyPrepared)
       trace?.at("content-confirm", {
         projectionDirty: !!session.projectionDirty,

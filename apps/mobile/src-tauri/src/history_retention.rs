@@ -1,5 +1,7 @@
 use rusqlite::{named_params, Connection, OptionalExtension, TransactionBehavior};
 
+const IMMUTABLE: &str =
+    include_str!("../../../../packages/db-schema/src/history-archive/immutable.sql");
 const REQUIRED: &str =
     include_str!("../../../../packages/db-schema/src/history-archive/required.sql");
 const RETIRE: &str = include_str!("../../../../packages/db-schema/src/history-archive/retire.sql");
@@ -36,7 +38,7 @@ pub(crate) fn retain_document(
     conn: &Connection,
     document: &str,
 ) -> rusqlite::Result<(usize, usize)> {
-    if conn.query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
+    if conn.query_row(IMMUTABLE, named_params! {"@document": document}, |row| {
         row.get::<_, bool>(0)
     })? {
         if !crate::database::capture::replica_writes_allowed(conn, &["content_history_retirements"])

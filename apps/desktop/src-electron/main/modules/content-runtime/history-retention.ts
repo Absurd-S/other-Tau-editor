@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import policy from "@tau/db-schema/document-history-policy.json";
+import immutableSql from "@tau/db-schema/src/history-archive/immutable.sql?raw";
 import retireSql from "@tau/db-schema/src/history-archive/retire.sql?raw";
 import requiredSql from "@tau/db-schema/src/history-archive/required.sql?raw";
 import pruneSql from "@tau/db-schema/src/history-archive/prune.sql?raw";
@@ -12,8 +13,8 @@ export function hydrateHistoryDependencies(db: Database.Database, document: stri
   db.prepare(requiredSql + hydrateSql).run({ document });
 }
 
-export function retainDocumentHistory(db: Database.Database, document: string) {
-  if (db.prepare("SELECT 1 FROM replica_state LIMIT 1").get())
+export function retainDocumentHistory(db: Database.Database, document: string, legacy = false) {
+  if (legacy || db.prepare(immutableSql).pluck().get({ document }))
     return {
       retired: db.prepare(replicaRetireSql).run({ document, keep: policy.retainedRecords }).changes,
       pruned: 0,
