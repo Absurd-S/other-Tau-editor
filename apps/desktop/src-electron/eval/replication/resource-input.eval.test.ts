@@ -57,6 +57,18 @@ import DailyNoteTable from "../../main/modules/tables/daily-note";
 import DiaryTable from "../../main/modules/tables/diary";
 import PdfTable from "../../main/modules/tables/pdf";
 import { resourceInputFixture } from "./resource-input-fixture";
+import { dialog } from "electron";
+import { importPdf } from "../../main/modules/browser-companion/handoff";
+import { fetchMediaStream } from "../../main/services/online-video-stream-request";
+vi.mock("../../main/services/online-video-stream-request", () => ({ fetchMediaStream: vi.fn() }));
+vi.mock("../../main/modules/browser-companion/handoff-navigation", () => ({
+  enqueueHandoff: vi.fn(),
+}));
+vi.mock("../../main/modules/database-notifications", () => ({ broadcastDatabaseChange: vi.fn() }));
+vi.mock("../../main/services/library-storage/host", () => ({
+  libraryRegistry: { location: () => ({ root: host.directory, locationId: "left" }) },
+  libraryExecution: { run: (_name: string, _id: string, run: () => unknown) => run() },
+}));
 const host = vi.hoisted(() => ({
   directory: "",
   databases: new Map<string, DatabaseType.Database>(),
@@ -64,12 +76,16 @@ const host = vi.hoisted(() => ({
 }));
 vi.mock("electron", () => ({
   app: { getPath: () => host.directory },
+  dialog: { showOpenDialog: vi.fn() },
   BrowserWindow: { getAllWindows: () => [], fromWebContents: () => ({ id: 1 }) },
   ipcMain: { handle: vi.fn(), removeHandler: vi.fn() },
 }));
 vi.mock("../../main/modules/database", () => ({
   default: {
     databases: host.databases,
+    getCurrentDatabase: () => host.databases.get("left"),
+    commandConnection: () => ({ connectionId: "left" }),
+    notifyExternalWrite: vi.fn(),
     getDatabase: (name: string) => host.databases.get(name),
     replicaResourceContext: (name: string) => {
       const db = host.databases.get(name);
@@ -233,6 +249,87 @@ it("缺目标的旧发布账目和缺原件的排除意图原样进入首次基�
   );
   expect(raw(left)).toEqual(original);
   expect(right.db.prepare("SELECT * FROM resource_blobs").all()).toEqual([]);
+});
+
+it("浏览器伴侣送入同步库时，登录页不建档，链接和上传副本都能读取已保存的原件", async () => {
+  const left = await peer(pathFor("pdf-handoff"), "left", noNetwork, undefined, false, undefined, {
+    pdfs: pdfReplicationPolicy,
+  });
+  host.directory = left.directory;
+  const request = { url: "https://example.test/test.pdf", mode: "remote", connectionId: "left" };
+  vi.mocked(fetchMediaStream).mockResolvedValueOnce(new Response("<html>login</html>"));
+  await expect(importPdf(request)).rejects.toThrow();
+  expect(PdfTable.getPdfList(left.db)).toEqual([]);
+  const bytes = Buffer.from("%PDF-1.7\nsource\n%%EOF");
+  vi.mocked(fetchMediaStream).mockResolvedValueOnce(new Response(bytes));
+  for (const result of [
+    await importPdf(request),
+    await importPdf({ ...request, mode: "upload", dataBase64: bytes.toString("base64") }),
+  ]) {
+    const pdf = PdfTable.getPdfById(left.db, result.pdfId);
+    expect(pdf.originalUnavailable).toBe(false);
+    expect(readFileSync((await left.files.resolve(pdf.filePath))!)).toEqual(bytes);
+  }
+});
+
+it("打开旧链接可原位补回 PDF，哈希不符时只接受匹配的本地原件，迟到下载不能覆盖新来源", async () => {
+  const bytes = Buffer.from("%PDF-1.7\noriginal\n%%EOF");
+  const left = await peer(
+    pathFor("pdf-recover"),
+    "left",
+    noNetwork,
+    undefined,
+    false,
+    db => {
+      for (const id of [1, 2, 3])
+        db.prepare(
+          "INSERT INTO pdfs(id,file_path,remote_url,is_local,create_time,update_time,last_page,content_hash) VALUES(?,NULL,?,0,1,2,8,?)"
+        ).run(id, "https://example.test/old.pdf", id === 2 ? hash(bytes) : null);
+      db.prepare(
+        "INSERT INTO pdf_bookmarks(pdf_id,bookmark_payload,create_time,update_time) VALUES(1,'{}',1,1)"
+      ).run();
+    },
+    { pdfs: pdfReplicationPolicy, pdf_bookmarks: pdfBookmarkReplicationPolicy }
+  );
+  const { db } = left;
+  const recover = (id: number, source: "remote" | "local" = "remote") =>
+    executeDatabaseCommand(db, PdfTable.getListenEvents()["pdf:recover"], db, {
+      id,
+      createTime: 1,
+      updateTime: 2,
+      remoteUrl: "https://example.test/old.pdf",
+      source,
+    });
+  vi.mocked(fetchMediaStream).mockResolvedValueOnce(new Response(bytes));
+  const restored = await recover(1);
+  expect(restored).toMatchObject({ id: 1, lastPage: 8, originalUnavailable: false });
+  expect(await recover(1)).toEqual(restored);
+  expect(db.prepare("SELECT pdf_id FROM pdf_bookmarks").pluck().all()).toEqual([1]);
+  expect(readFileSync((await left.files.resolve(PdfTable.getPdfById(db, 1).filePath))!)).toEqual(
+    bytes
+  );
+
+  vi.mocked(fetchMediaStream).mockResolvedValueOnce(new Response("%PDF-1.7\nchanged\n%%EOF"));
+  expect(await recover(2)).toBe("mismatch");
+  expect(PdfTable.getPdfById(db, 2).originalUnavailable).toBe(true);
+  const local = join(left.directory, "copy.pdf");
+  writeFileSync(local, bytes);
+  vi.mocked(dialog.showOpenDialog).mockResolvedValueOnce({ canceled: false, filePaths: [local] });
+  expect(await recover(2, "local")).toMatchObject({
+    id: 2,
+    originalUnavailable: false,
+    contentHash: hash(bytes),
+  });
+
+  vi.mocked(fetchMediaStream).mockImplementationOnce(async () => {
+    db.prepare("UPDATE pdfs SET remote_url=? WHERE id=3").run("https://example.test/new.pdf");
+    return new Response(bytes);
+  });
+  await expect(recover(3)).rejects.toThrow();
+  expect(PdfTable.getPdfById(db, 3)).toMatchObject({
+    originalUnavailable: true,
+    remoteUrl: "https://example.test/new.pdf",
+  });
 });
 
 it("旧远程PDF缺少历史原件时保留原行并跨端建立缺件基线，不下载今天的文件充当原件", async () => {

@@ -3,7 +3,9 @@
  * 查询按库连接、PDF 版本与备用路径隔离；离开后不留大体积字节缓存。
  */
 
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { recoverPdf } from "@/commands/pdf";
+import { pdfText } from "../i18n";
 import { readBinaryFile } from "@/commands";
 import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
 import { bindDatabaseCommands, databaseQueryKey } from "@/services/command-context";
@@ -15,13 +17,21 @@ export interface PdfFileSource {
   bytes: Uint8Array | null;
   resolvedPath: string | null;
   error: Error | null;
+  recovery?: { retry(): void; chooseFile(): void; mismatch: boolean };
 }
 
-const FILE_COMMANDS = { captureLibraryFiles, readBinaryFile };
+class PdfMismatchError extends Error {}
+const FILE_COMMANDS = { captureLibraryFiles, readBinaryFile, recoverPdf };
 
 export function usePdfFile(pdf: Pdf, fallbackPath?: string): PdfFileSource {
   const { database } = useDatabaseReady();
   const { commands, connectionId } = useDatabaseCommands(FILE_COMMANDS, database);
+  const recover = async (source: "remote" | "local") => {
+    const { id, createTime, updateTime, remoteUrl } = pdf;
+    const result = await commands.recoverPdf({ id, createTime, updateTime, remoteUrl, source });
+    if (result === "mismatch") throw new PdfMismatchError(pdfText("reader.hashMismatch"));
+    return result === "cancelled" ? null : result;
+  };
   const query = useQuery({
     queryKey: databaseQueryKey(
       [
@@ -43,6 +53,12 @@ export function usePdfFile(pdf: Pdf, fallbackPath?: string): PdfFileSource {
         const raw = await files.readBinaryFile(resolvedPath);
         return { bytes: raw.slice(), resolvedPath };
       };
+      if (pdf.originalUnavailable) {
+        signal.throwIfAborted();
+        const restored = await recover("remote");
+        signal.throwIfAborted();
+        if (restored) return read(restored);
+      }
       try {
         return await read(pdf);
       } catch (error) {
@@ -62,11 +78,34 @@ export function usePdfFile(pdf: Pdf, fallbackPath?: string): PdfFileSource {
     staleTime: Infinity,
     gcTime: 0,
     retry: false,
+    networkMode: "always",
     structuralSharing: false,
   });
+  const local = useMutation({
+    networkMode: "always",
+    mutationFn: () => recover("local"),
+    onSuccess: async restored => {
+      if (restored) await query.refetch();
+    },
+  });
+  const error =
+    query.isFetching || local.isPending
+      ? null
+      : ((pdf.originalUnavailable ? local.error : null) ?? query.error);
   return {
     bytes: query.data?.bytes ?? null,
     resolvedPath: query.data?.resolvedPath ?? null,
-    error: query.error ? (query.error as Error) : null,
+    error,
+    recovery:
+      pdf.originalUnavailable && error
+        ? {
+            retry: () => {
+              local.reset();
+              void query.refetch();
+            },
+            chooseFile: () => local.mutate(),
+            mismatch: error instanceof PdfMismatchError,
+          }
+        : undefined,
   };
 }

@@ -14,7 +14,7 @@
   "pdf.namePlaceholder": "paper.pdf",
   "pdf.modeLabel": "入庫方式",
   "pdf.modeRemote": "直接以連結開啟",
-  "pdf.modeRemoteDesc": "秒開，不佔額外空間",
+  "pdf.modeRemoteDesc": "開啟同步的資料庫會儲存 PDF 副本",
   "pdf.modeUpload": "下載副本存進 Tau",
   "pdf.modeUploadDesc": "適合需登入 / 防盜連",
   "pdf.tagsLabel": "標籤",

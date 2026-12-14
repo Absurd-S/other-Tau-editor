@@ -14,7 +14,7 @@
   "pdf.namePlaceholder": "paper.pdf",
   "pdf.modeLabel": "Import method",
   "pdf.modeRemote": "Open via link",
-  "pdf.modeRemoteDesc": "Instant, no extra disk space",
+  "pdf.modeRemoteDesc": "Synced libraries save a copy of the PDF",
   "pdf.modeUpload": "Save copy to Tau",
   "pdf.modeUploadDesc": "For sign-in / gated PDFs",
   "pdf.tagsLabel": "Tags",

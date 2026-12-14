@@ -574,7 +574,7 @@ class DatabaseModule implements Module {
     }
     // PDF 元数据 / 标签 / 状态写入：保活页面与其他窗口按库失效列表与阅读页状态
     if (
-      /^(create-pdf|update-pdf|delete-pdf|pdf:(import|patch-meta|batch-update|rename-tag|delete-tag|record-open|record-page|save-thumbnail))$/.test(
+      /^(create-pdf|update-pdf|delete-pdf|pdf:(import|recover|patch-meta|batch-update|rename-tag|delete-tag|record-open|record-page|save-thumbnail))$/.test(
         eventName
       )
     ) {

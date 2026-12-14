@@ -15,6 +15,8 @@ import {
   PdfRelatedItems,
   PdfCreateInput,
   PdfImportResult,
+  PdfRecoveryRequest,
+  PdfRecoveryResult,
   PdfMetaPatch,
   PdfReadingStatus,
 } from "@/types";
@@ -27,6 +29,9 @@ export const createPdf = async (pdf: PdfCreateInput): Promise<Pdf> => {
 export const importPdf = async (pdf: PdfCreateInput): Promise<PdfImportResult> => {
   return await invoke("pdf:import", pdf);
 };
+
+export const recoverPdf = async (request: PdfRecoveryRequest): Promise<PdfRecoveryResult> =>
+  invoke("pdf:recover", request);
 
 export const updatePdf = async (pdf: Pdf): Promise<Pdf> => {
   return await invoke("update-pdf", pdf);

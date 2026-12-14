@@ -1,3 +1,5 @@
+import { dialog } from "electron";
+import { PdfHashMismatch, preparePdfSnapshot } from "../content-runtime/pdf-input";
 import Database from "better-sqlite3";
 import { basename, dirname, join } from "node:path";
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -14,6 +16,8 @@ import {
   CreatePdfAnnotation,
   type PdfCreateInput,
   type PdfImportResult,
+  type PdfRecoveryRequest,
+  type PdfRecoveryResult,
   type PdfMetaPatch,
   type PdfReadingStatus,
 } from "@/types";
@@ -65,6 +69,7 @@ export default class PdfTable {
           return db.transaction(() => this.createPdf(db, { ...pdf, filePath }))();
         }
       ),
+      "pdf:recover": asynchronousDatabaseCommand(this.recoverPdf.bind(this)),
       "pdf:import": asynchronousDatabaseCommand(
         async (db: Database.Database, input: PdfCreateInput) => {
           const pdf = structuredClone(input);
@@ -225,6 +230,54 @@ export default class PdfTable {
     Operation.insertOperation(db, "pdf", "insert", res.lastInsertRowid, now);
 
     return this.getPdfById(db, Number(res.lastInsertRowid));
+  }
+
+  static async recoverPdf(
+    db: Database.Database,
+    request: PdfRecoveryRequest
+  ): Promise<PdfRecoveryResult> {
+    const { id, createTime, remoteUrl, updateTime } = request;
+    const read = () => {
+      const row = db.prepare("SELECT * FROM pdfs WHERE id=?").get(id) as SqliteRow | undefined;
+      if (!row || row.create_time !== createTime || row.remote_url !== remoteUrl)
+        throw new Error("PDF 来源已变化，请重新打开");
+      return this.parsePdf(row, Boolean(replicaDatabaseProfile(db)));
+    };
+    const original = read();
+    if (!original.originalUnavailable) return original;
+    const check = () => {
+      const pdf = read();
+      if (
+        !pdf.originalUnavailable ||
+        pdf.updateTime !== updateTime ||
+        pdf.filePath !== original.filePath ||
+        pdf.contentHash !== original.contentHash
+      )
+        throw new Error("PDF 来源已变化，请重新打开");
+    };
+    let source: { url: string } | { path: string } = { url: remoteUrl };
+    if (request.source === "local") {
+      const picked = await dialog.showOpenDialog({
+        properties: ["openFile"],
+        filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+      if (picked.canceled || !picked.filePaths[0]) return "cancelled";
+      source = { path: picked.filePaths[0] };
+    }
+    let filePath: string;
+    try {
+      filePath = await preparePdfSnapshot(db, source, check, original.contentHash);
+    } catch (error) {
+      if (error instanceof PdfHashMismatch) return "mismatch";
+      throw error;
+    }
+    return db.transaction(() => {
+      check();
+      const now = Date.now();
+      db.prepare("UPDATE pdfs SET file_path=?,update_time=? WHERE id=?").run(filePath, now, id);
+      Operation.insertOperation(db, "pdf", "update", id, now);
+      return this.getPdfById(db, id);
+    })();
   }
 
   static importPdf(db: Database.Database, pdf: PdfCreateInput): PdfImportResult {

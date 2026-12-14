@@ -112,7 +112,15 @@ interface PdfReaderViewProps extends LayoutPassThrough {
   index: ReturnType<typeof usePdfIndex>;
 }
 
-function ReaderOpenError({ pdf, error }: { pdf: Pdf; error: unknown }) {
+function ReaderOpenError({
+  pdf,
+  error,
+  recovery,
+}: {
+  pdf: Pdf;
+  error: unknown;
+  recovery?: PdfFileSource["recovery"];
+}) {
   usePdfI18n();
   return (
     <div className="flex min-h-0 min-w-0 flex-1">
@@ -121,7 +129,23 @@ function ReaderOpenError({ pdf, error }: { pdf: Pdf; error: unknown }) {
         error={error}
         title={pdfText("reader.openFailed")}
         description={
-          pdf.isLocal ? pdfText("reader.localFailedHint") : pdfText("reader.remoteFailedHint")
+          recovery
+            ? pdfText(recovery.mismatch ? "reader.hashMismatch" : "reader.recoverHint")
+            : pdf.isLocal
+              ? pdfText("reader.localFailedHint")
+              : pdfText("reader.remoteFailedHint")
+        }
+        actions={
+          recovery
+            ? [
+                { label: pdfText("reader.retryLink"), onClick: recovery.retry },
+                {
+                  label: pdfText("reader.choosePdf"),
+                  onClick: recovery.chooseFile,
+                  variant: "secondary",
+                },
+              ]
+            : undefined
         }
         className="flex-1"
       />
@@ -179,7 +203,7 @@ function PdfReaderSession({ pdf, file, index, ...layout }: PdfReaderViewProps) {
 
   // 宿主是左右排列（阅读器｜对话栏），加载 / 出错时也要撑满阅读器那一格
   if (file.error) {
-    return <ReaderOpenError pdf={pdf} error={file.error} />;
+    return <ReaderOpenError pdf={pdf} error={file.error} recovery={file.recovery} />;
   }
   if (!file.bytes) {
     return <Loading minHeight={0} className="min-w-0 flex-1" />;

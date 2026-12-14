@@ -156,6 +156,12 @@ export interface Pdf {
 /** 待读 / 在读 / 已读 / 归档：首次打开自动进入在读，在读时翻到末页自动推进已读 */
 export type PdfReadingStatus = "unread" | "reading" | "done" | "archived";
 
+export type PdfRecoveryRequest = Pick<Pdf, "id" | "createTime" | "remoteUrl" | "updateTime"> & {
+  source: "remote" | "local";
+};
+
+export type PdfRecoveryResult = Pdf | "mismatch" | "cancelled";
+
 export type PdfCreateInput = Omit<Pdf, "id" | "createTime" | "updateTime">;
 
 export interface PdfImportResult {

@@ -35,7 +35,9 @@ export async function prepareReplicaFileSource(
     readonly files: Pick<ReplicaResourceFiles, "importFile">;
     readonly directory: string;
     readonly localPath: (reference: string) => string | null;
-    readonly download: (url: string) => Promise<Response>;
+    readonly download: (
+      url: string
+    ) => Promise<Pick<Response, "ok" | "status" | "headers" | "body">>;
     readonly check: () => void;
     readonly unavailable?: (reference: string) => string;
     readonly unresolved?: (reference: string, check: () => void) => string;

@@ -38,6 +38,10 @@ import { contentExecutor } from "../../services/content-execution";
 import { pluginVideoRelay } from "../../services/plugin-video";
 import databaseModule from "../database";
 import ContentTable from "../tables/content";
+import { replicaDatabaseProfile } from "../database-replication/managed";
+import { prepareReplicaBytes } from "../database-replication/resource-source";
+import { replicaFilePreparation } from "../content-runtime/file-source-input";
+import { preparePdfSnapshot } from "../content-runtime/pdf-input";
 import PdfTable from "../tables/pdf";
 import ProjectTable from "../tables/project";
 import VideoNoteTable from "../tables/video-note";
@@ -199,15 +203,22 @@ export async function importPdf(raw: unknown): Promise<PdfImportResult> {
     let writtenAbsolutePath: string | undefined;
     try {
       let filePath = "";
-      if (bytes) {
+      const check = () => {
+        assertConnection(db, connectionId);
+        libraryRegistry.location(dbName, location.locationId);
+      };
+      if (replicaDatabaseProfile(db)) {
+        filePath = bytes
+          ? await prepareReplicaBytes(bytes, replicaFilePreparation(db, check))
+          : await preparePdfSnapshot(db, { url }, check);
+      } else if (bytes) {
         const resourceDir = join(location.root, "resources");
         await fs.mkdir(resourceDir, { recursive: true });
         writtenAbsolutePath = join(resourceDir, `${randomUUID()}.pdf`);
         await fs.writeFile(writtenAbsolutePath, bytes, { flag: "wx" });
         filePath = toLibraryResourceReference(writtenAbsolutePath, location.root);
       }
-      assertConnection(db, connectionId);
-      libraryRegistry.location(dbName, location.locationId);
+      check();
       return db.transaction(() =>
         PdfTable.createPdf(db, {
           fileName,
