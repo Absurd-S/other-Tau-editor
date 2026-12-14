@@ -169,6 +169,7 @@ export async function resolveReadableMarkdown(params: {
   };
   absolutePath: string;
 }> {
+  const db = databaseModule.getDatabase(params.mainDbName);
   const resource = await resolveResource(params);
   const label = params.resourceId ?? params.resourceName ?? "unknown";
 
@@ -180,10 +181,25 @@ export async function resolveReadableMarkdown(params: {
     throw new Error(`资源 "${resource.name}" 尚未转换为 Markdown`);
   }
 
-  const absolutePath = getAbsoluteMarkdownPath(resource.markdownPath, params.mainDbName);
-  const exists = await checkMarkdownExists(resource.markdownPath, params.mainDbName);
-  if (!exists) {
-    throw new Error("Markdown 文件不存在，可能需要重新转换");
+  const reference = resource.markdownPath;
+  let absolutePath: string;
+  if (reference.startsWith("tau-resource:")) {
+    const check = () => {
+      if (!db?.open || databaseModule.getDatabase(params.mainDbName) !== db)
+        throw new Error("学习资料所属库已切换");
+    };
+    check();
+    const path = await databaseModule.resolveReplicaResource(params.mainDbName, reference, check);
+    check();
+    const current = db && VibeLearningResourceTable.getResourceById(db, resource.id);
+    if (current?.projectId !== params.projectId || current.markdownPath !== reference)
+      throw new Error("学习资料已变化，请重新打开");
+    if (!path) throw new Error("学习资料原件尚未到齐");
+    absolutePath = path;
+  } else {
+    absolutePath = getAbsoluteMarkdownPath(reference, params.mainDbName);
+    if (!(await checkMarkdownExists(reference, params.mainDbName)))
+      throw new Error("Markdown 文件不存在，可能需要重新转换");
   }
 
   return {

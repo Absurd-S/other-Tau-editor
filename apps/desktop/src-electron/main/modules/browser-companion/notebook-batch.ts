@@ -3,9 +3,8 @@
  * - 列出当前知识库中未归档的 Notebook；
  * - 将多张网页（实时正文或已同步标注摘要）批量写入指定或新建 Notebook，触发索引入队并在 Tau 中打开。
  */
-import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import type Database from "better-sqlite3";
 import type {
   ClipNotebookOption,
@@ -13,7 +12,11 @@ import type {
   NotebookBatchImportResult,
   NotebookListResult,
 } from "@tau/shared/browser-companion";
-import { toLibraryResourceReference } from "@tau/shared/resource-path";
+import {
+  prepareNotebookMarkdown,
+  saveNotebookMarkdown,
+  type NotebookMarkdown,
+} from "./notebook-markdown";
 import { normalizeWebPageUrl } from "@/entity/excerpt/web";
 import type { SqliteRow } from "../../types/table";
 import { libraryExecution, libraryRegistry } from "../../services/library-storage/host";
@@ -21,7 +24,6 @@ import databaseModule from "../database";
 import { broadcastDatabaseChange } from "../database-notifications";
 import ExcerptTable, { WEB_EXCERPT_SYNCED_EVENT } from "../tables/excerpt";
 import VibeLearningProjectTable from "../tables/vibe-learning-project";
-import ResourceTable from "../tables/vibe-learning-resource";
 import indexQueue from "../vibe-learning-index-queue";
 import { recordClipArchive } from "./clip-archives";
 import { enqueueHandoff } from "./handoff-navigation";
@@ -181,22 +183,32 @@ export async function batchImportToNotebook(raw: unknown): Promise<NotebookBatch
   const preparedPages = pages.map(page => ({
     ...page,
     content: buildPageMarkdown(db, page.url, page.title, page.markdown),
-    relativePath: `resources/clip-${randomUUID()}.md`,
   }));
 
   const committed = await libraryExecution.run(dbName, location.locationId, async () => {
     const writtenPaths: string[] = [];
     try {
-      const resourceDir = join(location.root, "resources");
-      await fs.mkdir(resourceDir, { recursive: true });
+      const check = () => {
+        assertConnection(db, connectionId);
+        libraryRegistry.location(dbName, location.locationId);
+      };
+      const files: Array<{ page: (typeof preparedPages)[number]; file: NotebookMarkdown }> = [];
       for (const page of preparedPages) {
-        const absPath = join(location.root, page.relativePath);
-        writtenPaths.push(absPath);
-        await fs.writeFile(absPath, page.content, "utf8");
+        const file = await prepareNotebookMarkdown(
+          db,
+          location.root,
+          page.content,
+          check,
+          writtenPaths
+        );
+        files.push({ page, file });
       }
-
-      assertConnection(db, connectionId);
-      libraryRegistry.location(dbName, location.locationId);
+      check();
+      if (targetId) {
+        existingNotebook = VibeLearningProjectTable.getById(db, targetId);
+        if (!existingNotebook || existingNotebook.archived)
+          throw new Error("目标 Notebook 不存在或已归档");
+      }
 
       const createdResources: Array<{
         resourceId: number;
@@ -221,41 +233,23 @@ export async function batchImportToNotebook(raw: unknown): Promise<NotebookBatch
           createdNotebook = true;
           existingNotebook = created;
         }
-        for (const page of preparedPages) {
-          const absPath = join(location.root, page.relativePath);
-          const originalPath = toLibraryResourceReference(absPath, location.root);
+        for (const { page, file } of files) {
           const resourceName = `${safeFileBase(page.title)}.md`;
-          const fileSize = Buffer.byteLength(page.content);
-          const resource = ResourceTable.createResource(db, {
-            projectId: notebookId,
-            name: resourceName,
-            originalPath,
-            resourceType: "md",
-            fileSize,
-            sourceType: "remote",
-            sourceMetaInfo: JSON.stringify({ url: page.url }),
-          });
-          ResourceTable.updateResource(db, {
-            id: resource.id,
-            name: resourceName,
-            originalPath,
-            markdownPath: page.relativePath,
-            fileSize,
-          });
+          const resourceId = saveNotebookMarkdown(db, file, notebookId, resourceName, page.url);
           recordClipArchive(db, {
             url: page.url,
             pageTitle: page.title,
             target: "notebook",
-            entityId: resource.id,
+            entityId: resourceId,
             containerId: notebookId,
             engine: "smart",
             translated: false,
           });
           createdResources.push({
-            resourceId: resource.id,
-            originalPath,
+            resourceId,
+            originalPath: file.originalPath,
             resourceName,
-            markdownPath: page.relativePath,
+            markdownPath: file.markdownPath,
           });
         }
       })();

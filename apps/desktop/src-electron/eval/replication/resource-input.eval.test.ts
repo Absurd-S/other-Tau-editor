@@ -58,6 +58,21 @@ import DiaryTable from "../../main/modules/tables/diary";
 import PdfTable from "../../main/modules/tables/pdf";
 import { resourceInputFixture } from "./resource-input-fixture";
 import { dialog } from "electron";
+import { prepareLegacyLearningResources } from "../../main/modules/content-runtime/learning-resource-input";
+import { withLegacyResourcePreparation } from "../../main/modules/content-runtime/legacy-resources";
+import { batchImportToNotebook } from "../../main/modules/browser-companion/notebook-batch";
+import { prepareClipTask, saveClipTask } from "../../main/modules/browser-companion/clip-save";
+import type { ClipTask } from "../../main/modules/browser-companion/clip";
+import ResourceTable from "../../main/modules/tables/vibe-learning-resource";
+import { readMarkdownContent } from "../../main/modules/vibe-learning-index-queue/reading";
+vi.mock("../../main/modules/vibe-learning-index-queue", () => ({
+  default: { addTask: () => ({ accepted: true }) },
+}));
+vi.mock("../../main/services/content-execution", () => ({
+  contentExecutor: {
+    execute: async (request: { input: { nodes: unknown } }) => ({ content: request.input.nodes }),
+  },
+}));
 import { importPdf } from "../../main/modules/browser-companion/handoff";
 import { fetchMediaStream } from "../../main/services/online-video-stream-request";
 vi.mock("../../main/services/online-video-stream-request", () => ({ fetchMediaStream: vi.fn() }));
@@ -250,6 +265,146 @@ it("缺目标的旧发布账目和缺原件的排除意图原样进入首次基�
   expect(raw(left)).toEqual(original);
   expect(right.db.prepare("SELECT * FROM resource_blobs").all()).toEqual([]);
 });
+
+it("Notebook 剪藏旧库登记复用现存正文，文件缺失时保留资料且重复登记不重写", async () => {
+  const directory = pathFor("notebook-legacy");
+  const db = new Database(join(directory, "main.db"));
+  cleanup.push(() => {
+    db.close();
+  });
+  ensureMainSchema(db);
+  const source = ContentIdentityTable.establishBaseline(db).sourceId;
+  host.databases.set("legacy", db);
+  const files = new ReplicaResourceFiles(
+    { driver: { db }, write: body => db.transaction(() => body(db))() },
+    join(directory, "replica-resources")
+  );
+  host.resources.set("legacy", files);
+  mkdirSync(join(directory, "resources"), { recursive: true });
+  db.prepare(
+    "INSERT INTO vibe_learning_project(id,title,create_time,update_time) VALUES(1,'N',1,1)"
+  ).run();
+  for (const id of [1, 2]) {
+    const path = `resources/clip-${id}.md`;
+    if (id === 1) writeFileSync(join(directory, path), "旧译文和摘录");
+    db.prepare(
+      "INSERT INTO vibe_learning_resources(id,project_id,create_time,update_time,name,resource_type,source_type,original_path,markdown_path) VALUES(?,1,1,2,'网页','md','remote',?,?)"
+    ).run(id, "~/.editor/" + path, path);
+  }
+  const prepare = () =>
+    withLegacyResourcePreparation(db, () =>
+      prepareLegacyLearningResources(db, source, () => undefined)
+    );
+  await prepare();
+  expect(
+    await readMarkdownContent({ mainDbName: "legacy", projectId: 1, resourceId: 1 })
+  ).toMatchObject({ content: "旧译文和摘录" });
+  const missing = ResourceTable.getResourceById(db, 2);
+  if (!missing?.markdownPath) throw new Error("缺件资料记录丢失");
+  expect(missing).toMatchObject({ id: 2, projectId: 1, name: "网页" });
+  await expect(files.resolve(missing.markdownPath)).rejects.toThrow(
+    "RESOURCE_ORIGINAL_UNAVAILABLE"
+  );
+  const changes = db.prepare("SELECT total_changes()").pluck();
+  const before = changes.get();
+  await prepare();
+  expect(changes.get()).toBe(before);
+});
+
+it("Notebook 剪藏在同步库批量保存后可单篇更新，接收端按需读取同一份正文", async () => {
+  const path = pathFor("notebook-clip");
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const left = await fullPeer(path, "left", provider);
+  const right = await fullPeer(path, "right", provider, left.store.checkpoint());
+  host.directory = left.directory;
+  const url = "https://example.test/article";
+  const { notebookId } = await batchImportToNotebook({
+    connectionId: "left",
+    newNotebookTitle: "调研",
+    openInTau: false,
+    pages: [
+      { url, title: "A", markdown: "旧正文" },
+      { url: url + "/b", title: "B", markdown: "另一篇" },
+    ],
+  });
+  const original = ResourceTable.getAllResources(left.db).find(row => row.name === "A.md");
+  if (!original) throw new Error("批量导入未保存首篇资料");
+  const originalFile = await left.files.resolve(original.originalPath);
+  if (!originalFile) throw new Error("剪藏原件未保存");
+  expect(readFileSync(originalFile, "utf8")).toContain("旧正文");
+  const task: ClipTask = {
+    owner: "owner",
+    senderId: 1,
+    time: 1,
+    notify: () => undefined,
+    context: {
+      databaseName: "left",
+      connectionId: "left",
+      locationId: "left",
+      directory: left.directory,
+      home: path,
+    },
+    params: {
+      taskId: "update",
+      contextId: "context",
+      url,
+      title: "A",
+      html: "<p>正文</p>",
+      target: "notebook",
+      engine: "smart",
+      notebookId,
+      updateEntityId: original.id,
+    },
+  };
+  await prepareClipTask(task, []);
+  const saved = await saveClipTask(
+    task,
+    [{ type: "paragraph", children: [{ type: "formatted", text: "正文" }] }],
+    "# 新正文"
+  );
+  expect(saved.entityId).toBe(original.id);
+  const fresh: ClipTask = {
+    ...task,
+    prepared: false,
+    params: {
+      ...task.params,
+      taskId: "fresh",
+      url: url + "/c",
+      title: "C",
+      updateEntityId: undefined,
+    },
+  };
+  await prepareClipTask(fresh, []);
+  await saveClipTask(
+    fresh,
+    [{ type: "paragraph", children: [{ type: "formatted", text: "单篇" }] }],
+    "单篇剪藏"
+  );
+  await left.sync.start();
+  await left.sync.flush();
+  await right.sync.start();
+  await right.sync.flush();
+  const received = ResourceTable.getAllResources(right.db);
+  for (const [name, text] of [
+    ["A.md", "新正文"],
+    ["B.md", "另一篇"],
+    ["C.md", "单篇剪藏"],
+  ]) {
+    const row = received.find(item => item.name === name);
+    if (!row) throw new Error(`接收端缺少剪藏资料 ${name}`);
+    const result = await readMarkdownContent({
+      mainDbName: "right",
+      projectId: row.projectId,
+      resourceId: row.id,
+    });
+    expect(result.content).toContain(text);
+    const file = await right.files.resolve(row.originalPath);
+    if (!file) throw new Error(`接收端缺少剪藏原件 ${name}`);
+    expect(readFileSync(file, "utf8")).toBe(result.content);
+  }
+}, 30000);
 
 it("浏览器伴侣送入同步库时，登录页不建档，链接和上传副本都能读取已保存的原件", async () => {
   const left = await peer(pathFor("pdf-handoff"), "left", noNetwork, undefined, false, undefined, {

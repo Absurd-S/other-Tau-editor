@@ -1,5 +1,6 @@
 import { asynchronousDatabaseCommand, singleQueryCommand } from "../database-command";
 import {
+  legacyClipMarkdownPath,
   prepareReplicaLearningResource,
   prepareLearningMarkdownPath,
 } from "../content-runtime/learning-resource-input";
@@ -97,6 +98,19 @@ export default class VibeLearningResourceTable {
             ...(record.thumbnail_resource ? { thumbnail: record.thumbnail_resource } : {}),
           }
         : metadata;
+    let markdownPath = record.markdown_resource || record.markdown_path || null;
+    if (
+      !record.markdown_resource &&
+      record.resource_type === "md" &&
+      record.source_type === "remote"
+    ) {
+      if (
+        record.original_path.startsWith("tau-resource:") &&
+        (!markdownPath || markdownPath.startsWith("resources/clip-"))
+      )
+        markdownPath = record.original_path;
+      else markdownPath ??= legacyClipMarkdownPath(record.original_path);
+    }
     return {
       id: record.id,
       projectId: record.project_id,
@@ -105,7 +119,7 @@ export default class VibeLearningResourceTable {
       updateTime: record.update_time,
       name: record.name,
       originalPath: record.original_path,
-      markdownPath: record.markdown_resource || record.markdown_path || null,
+      markdownPath,
       sourceContentId: record.source_content_id,
       thumbnailResource: record.thumbnail_resource,
       resourceType: record.resource_type as VLResourceType,
@@ -370,7 +384,11 @@ export default class VibeLearningResourceTable {
     };
   }
 
-  static updateResource(db: Database.Database, params: UpdateVLResource): VLResource | null {
+  static updateResource(
+    db: Database.Database,
+    params: UpdateVLResource,
+    markdownResource?: string | null
+  ): VLResource | null {
     const existing = this.getResourceById(db, params.id);
     if (!existing) {
       return null;
@@ -382,7 +400,8 @@ export default class VibeLearningResourceTable {
         update_time = ?,
         name = ?,
         original_path = ?,
-        markdown_path = ?,
+        markdown_path = CASE WHEN ? THEN ? ELSE markdown_path END,
+        markdown_resource = CASE WHEN ? THEN ? ELSE markdown_resource END,
         file_size = ?,
         duration = ?,
         source_meta_info = ?
@@ -393,7 +412,10 @@ export default class VibeLearningResourceTable {
       now,
       params.name ?? existing.name,
       params.originalPath ?? existing.originalPath,
-      params.markdownPath !== undefined ? params.markdownPath : existing.markdownPath,
+      Number(params.markdownPath !== undefined),
+      params.markdownPath ?? null,
+      Number(markdownResource !== undefined),
+      markdownResource ?? null,
       params.fileSize ?? existing.fileSize,
       params.duration ?? existing.duration,
       params.sourceMetaInfo !== undefined ? params.sourceMetaInfo : existing.sourceMetaInfo,
@@ -571,14 +593,14 @@ export default class VibeLearningResourceTable {
   static getPendingResources(db: Database.Database, projectId?: number): VLResource[] {
     if (projectId !== undefined) {
       const stmt = db.prepare(
-        "SELECT * FROM vibe_learning_resources WHERE markdown_path IS NULL AND project_id = ? ORDER BY create_time ASC"
+        "SELECT * FROM vibe_learning_resources WHERE markdown_path IS NULL AND markdown_resource IS NULL AND project_id = ? ORDER BY create_time ASC"
       );
       const records = stmt.all(projectId) as VLResourceRecord[];
       return records.map(record => this.parseResource(record));
     }
 
     const stmt = db.prepare(
-      "SELECT * FROM vibe_learning_resources WHERE markdown_path IS NULL ORDER BY create_time ASC"
+      "SELECT * FROM vibe_learning_resources WHERE markdown_path IS NULL AND markdown_resource IS NULL ORDER BY create_time ASC"
     );
     const records = stmt.all() as VLResourceRecord[];
     return records.map(record => this.parseResource(record));

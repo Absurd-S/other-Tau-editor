@@ -51,7 +51,10 @@ export async function checkAndRecoverResources(
         forceEmbedding,
       });
 
-      if (status === "pending" || status === "need_convert" || status === "need_download") {
+      // 托管正文按需读取，文件到齐后由回执通知触发索引。
+      const needsDownload =
+        status === "need_download" && !resource.markdownPath?.startsWith("tau-resource:");
+      if (status === "pending" || status === "need_convert" || needsDownload) {
         // 需要完整处理（对于在线视频，full 任务会自动处理下载）
         const result = manager.addTask({
           resourceId: resource.id,
@@ -150,7 +153,7 @@ export async function computeResourceStatus(
   // 检查 Markdown 文件是否存在
   const mdExists = await checkMarkdownExists(resource.markdownPath, mainDbName);
   if (!mdExists) {
-    return "need_convert";
+    return resource.markdownPath.startsWith("tau-resource:") ? "need_download" : "need_convert";
   }
 
   // 检查 FTS 索引是否存在

@@ -125,13 +125,11 @@ export function recordClipArchive(db: Database.Database, input: ClipArchiveMetaI
   db.transaction(() => {
     WebPageTable.touch(db, url, pageTitle);
     db.prepare(
-      `DELETE FROM entity_lineage
-        WHERE src_kind = ? AND src_id = ? AND dst_kind = ? AND dst_id = ? AND relation = ?`
-    ).run(WEB_PAGE_LINEAGE_KIND, url, dstKind, String(input.entityId), CLIPPED_RELATION);
-    db.prepare(
       `INSERT INTO entity_lineage
         (src_kind, src_id, src_anchor, dst_kind, dst_id, relation, create_time)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(src_kind, src_id, dst_kind, dst_id, relation) DO UPDATE SET
+         src_anchor = excluded.src_anchor, create_time = excluded.create_time`
     ).run(
       WEB_PAGE_LINEAGE_KIND,
       url,

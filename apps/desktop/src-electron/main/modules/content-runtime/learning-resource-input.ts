@@ -13,6 +13,10 @@ import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import ContentTable from "../tables/content";
 import { getAbsoluteMarkdownPath } from "../vibe-learning-index-queue/markdown-store";
 
+export function legacyClipMarkdownPath(originalPath: string) {
+  return /^~\/\.editor\/(resources\/clip-[^/\\]+\.md)$/.exec(originalPath)?.[1] ?? null;
+}
+
 export async function prepareLearningMarkdownPath(
   db: Database.Database,
   id: number,
@@ -95,7 +99,7 @@ export async function prepareLegacyLearningResources(
   const archive = new RecoveryRowStore(db, source, new Set(["vibe_learning_resources"]));
   let after = 0n;
   const selection =
-    "SELECT id,original_path,source_type,source_meta_info,source_content_id,thumbnail_resource,markdown_resource,markdown_path,CAST(create_time AS TEXT) AS birth FROM vibe_learning_resources";
+    "SELECT id,original_path,resource_type,source_type,source_meta_info,source_content_id,thumbnail_resource,markdown_resource,markdown_path,CAST(create_time AS TEXT) AS birth FROM vibe_learning_resources";
   const encoded = (value: unknown) =>
     JSON.stringify(value, (_, entry) => (typeof entry === "bigint" ? entry.toString() : entry));
   while (true) {
@@ -105,6 +109,7 @@ export async function prepareLegacyLearningResources(
       .all(after) as {
       id: bigint;
       original_path: string;
+      resource_type: string;
       source_type: string | null;
       source_meta_info: string | null;
       source_content_id: bigint | null;
@@ -141,6 +146,13 @@ export async function prepareLegacyLearningResources(
         current
       );
       let markdown = row.markdown_resource;
+      // 旧网页剪藏的原件与正文指向同一个文件，缺失时也沿用原件的缺件描述。
+      const clipPath =
+        row.resource_type === "md" && row.source_type === "remote"
+          ? legacyClipMarkdownPath(row.original_path)
+          : null;
+      if (!markdown && clipPath && (!row.markdown_path || row.markdown_path === clipPath))
+        markdown = prepared.originalPath;
       if (!markdown && row.markdown_path) {
         markdown = await databaseModule.importReplicaResource(
           name,

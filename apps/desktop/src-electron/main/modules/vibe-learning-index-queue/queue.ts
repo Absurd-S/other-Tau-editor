@@ -730,8 +730,8 @@ export async function deleteResourceComplete(
       // 继续执行，不中断删除流程
     }
 
-    // 3. 删除 Markdown 文件
-    if (markdownPath) {
+    // 托管副本可能由多份资料共同持有，只清理本机生成文件。
+    if (markdownPath && !markdownPath.startsWith("tau-resource:")) {
       try {
         const absolutePath = getAbsoluteMarkdownPath(markdownPath, mainDbName);
         await fs.unlink(absolutePath);

@@ -1,11 +1,13 @@
 import { fallbackCommandContext } from "@tau/rpc";
-import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
-import { join } from "node:path";
 import type { IContent } from "@/types";
 import { EProjectItemType } from "@/types/project";
 import { assertContentNodes } from "@tau/plugins/content-input";
-import { toLibraryResourceReference } from "@tau/shared/resource-path";
+import {
+  prepareNotebookMarkdown,
+  saveNotebookMarkdown,
+  type NotebookMarkdown,
+} from "./notebook-markdown";
 import { libraryRegistry } from "../../services/library-storage/host";
 import { contentExecutor } from "../../services/content-execution";
 import ContentTable from "../tables/content";
@@ -163,31 +165,26 @@ export async function saveClipTask(task: ClipTask, nodes: unknown, markdown: unk
     if (p.target === "notebook") {
       if (typeof markdown !== "string" || !markdown.trim() || markdown.length > 8 * 1024 * 1024)
         throw new Error("Notebook 正文无效");
-      const relativePath = `resources/clip-${randomUUID()}.md`;
-      const filename = join(task.context.directory, relativePath);
-      await fs.mkdir(join(task.context.directory, "resources"), { recursive: true });
-      await fs.writeFile(filename, markdown, "utf8");
+      const writtenPaths: string[] = [];
+      let file: NotebookMarkdown;
       try {
-        check();
+        file = await prepareNotebookMarkdown(
+          db,
+          task.context.directory,
+          markdown,
+          check,
+          writtenPaths
+        );
         db.transaction(() => {
-          const originalPath = toLibraryResourceReference(filename, task.context.directory);
-          if (!entityId)
-            entityId = ResourceTable.createResource(db, {
-              projectId: requiredId(p.notebookId),
-              name: `${p.title || "Web"}.md`,
-              originalPath,
-              resourceType: "md",
-              fileSize: Buffer.byteLength(markdown),
-              sourceType: "remote",
-              sourceMetaInfo: JSON.stringify({ url: p.url }),
-            }).id;
-          ResourceTable.updateResource(db, {
-            id: entityId,
-            name: `${p.title || "Web"}.md`,
-            originalPath,
-            markdownPath: relativePath,
-            fileSize: Buffer.byteLength(markdown),
-          });
+          check();
+          entityId = saveNotebookMarkdown(
+            db,
+            file,
+            requiredId(p.notebookId),
+            `${p.title || "Web"}.md`,
+            p.url,
+            entityId
+          );
           recordClipArchive(db, {
             url: p.url,
             pageTitle: p.title,
@@ -199,7 +196,7 @@ export async function saveClipTask(task: ClipTask, nodes: unknown, markdown: unk
           });
         })();
       } catch (error) {
-        await fs.unlink(filename).catch(() => undefined);
+        await Promise.all(writtenPaths.map(path => fs.unlink(path).catch(() => undefined)));
         throw error;
       }
       const queued = indexQueue.addTask({
@@ -207,9 +204,9 @@ export async function saveClipTask(task: ClipTask, nodes: unknown, markdown: unk
         projectId: requiredId(p.notebookId),
         mainDbName: task.context.databaseName,
         connectionId: task.context.connectionId,
-        originalPath: toLibraryResourceReference(filename, task.context.directory),
+        originalPath: file.originalPath,
         resourceName: `${p.title || "Web"}.md`,
-        markdownPath: relativePath,
+        markdownPath: file.markdownPath,
         type: "index_only",
         replaceRunning: true,
       });
