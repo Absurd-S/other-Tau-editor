@@ -157,6 +157,39 @@ fn client(redirect: &str) -> Result<&'static reqwest::Client, String> {
         .as_ref()
         .map_err(Clone::clone)
 }
+// 只返回固定类别，底层错误链可能含有请求地址。
+fn network_failure(error: reqwest::Error) -> &'static str {
+    use std::error::Error;
+    if error.is_timeout() {
+        return "FETCH_TIMEOUT:插件网络请求超时";
+    }
+    let mut source = error.source();
+    while let Some(cause) = source {
+        // hyper 的 ConnectError 将解析阶段保存在独立的固定消息中。
+        if cause.to_string() == "dns error" {
+            return "FETCH_DNS:无法解析服务器地址";
+        }
+        if cause.is::<rustls::Error>() {
+            return "FETCH_TLS:服务器安全连接失败";
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::TimedOut {
+                return "FETCH_TIMEOUT:插件网络请求超时";
+            }
+            if let Some(inner) = io.get_ref() {
+                source = Some(inner);
+                continue;
+            }
+        }
+        source = cause.source();
+    }
+    if error.is_connect() || error.is_body() || error.is_decode() {
+        "FETCH_CONNECT:插件网络连接失败，请检查网络与服务器"
+    } else {
+        "插件网络连接失败，请检查网络与服务器"
+    }
+}
+
 fn open_with_timeout(
     request: FetchRequest,
     idle_timeout: Duration,
@@ -214,17 +247,17 @@ fn open_with_timeout(
         let result = loop {
             tokio::select! {
                 biased;
-                _ = cancelled.changed() => break Err("插件网络请求已取消".into()),
+                _ = cancelled.changed() => break Err("FETCH_CANCELLED:插件网络请求已取消".into()),
                 result = &mut request_future => break match result {
                     Ok(response) if request.redirect == "error" && response.status().is_redirection() => Err("插件请求不允许重定向".into()),
                     Ok(response) => Ok(response),
-                    Err(_) => Err("插件网络连接失败，请检查网络与服务器".into()),
+                    Err(error) => Err(network_failure(error).into()),
                 },
                 changed = progress.changed() => {
-                    if changed.is_err() { break Err("插件网络请求已取消".into()); }
+                    if changed.is_err() { break Err("FETCH_CANCELLED:插件网络请求已取消".into()); }
                     idle.as_mut().reset(*progress.borrow_and_update() + idle_timeout);
                 },
-                _ = &mut idle => break Err("插件网络传输长时间没有进展".into()),
+                _ = &mut idle => break Err("FETCH_TIMEOUT:插件网络传输长时间没有进展".into()),
             }
         };
         let _ = sender.send(result);
@@ -234,7 +267,7 @@ fn open_with_timeout(
 async fn upload(transfer: &Transfer, chunk: Option<Vec<u8>>) -> Result<bool, String> {
     let mut cancelled = transfer.cancel.subscribe();
     if *cancelled.borrow() {
-        return Err("插件网络请求已取消".into());
+        return Err("FETCH_CANCELLED:插件网络请求已取消".into());
     }
     let mut upload = transfer.upload.lock().await;
     let Some(chunk) = chunk else {
@@ -250,7 +283,7 @@ async fn upload(transfer: &Transfer, chunk: Option<Vec<u8>>) -> Result<bool, Str
     };
     tokio::select! {
         biased;
-        _ = cancelled.changed() => Err("插件网络请求已取消".into()),
+        _ = cancelled.changed() => Err("FETCH_CANCELLED:插件网络请求已取消".into()),
         result = sender.send(chunk) => {
             if result.is_ok() { transfer.activity.send_replace(tokio::time::Instant::now()); }
             Ok(result.is_ok())
@@ -260,13 +293,13 @@ async fn upload(transfer: &Transfer, chunk: Option<Vec<u8>>) -> Result<bool, Str
 async fn response(transfer: &Transfer) -> Result<FetchResponse, String> {
     let mut cancelled = transfer.cancel.subscribe();
     if *cancelled.borrow() {
-        return Err("插件网络请求已取消".into());
+        return Err("FETCH_CANCELLED:插件网络请求已取消".into());
     }
     let mut download = transfer.download.lock().await;
     let ready = download.ready.take().ok_or("插件响应头已读取")?;
     let response = tokio::select! {
         biased;
-        _ = cancelled.changed() => return Err("插件网络请求已取消".into()),
+        _ = cancelled.changed() => return Err("FETCH_CANCELLED:插件网络请求已取消".into()),
         result = ready => result.map_err(|_| "插件网络连接已结束")??,
     };
     if transfer
@@ -301,7 +334,7 @@ async fn response(transfer: &Transfer) -> Result<FetchResponse, String> {
 async fn read(transfer: &Transfer) -> Result<Option<Bytes>, String> {
     let mut cancelled = transfer.cancel.subscribe();
     if *cancelled.borrow() {
-        return Err("插件网络请求已取消".into());
+        return Err("FETCH_CANCELLED:插件网络请求已取消".into());
     }
     let mut download = transfer.download.lock().await;
     loop {
@@ -312,8 +345,8 @@ async fn read(transfer: &Transfer) -> Result<Option<Bytes>, String> {
         let response = download.response.as_mut().ok_or("插件响应尚未就绪")?;
         let chunk = tokio::select! {
             biased;
-            _ = cancelled.changed() => return Err("插件网络请求已取消".into()),
-            result = tokio::time::timeout(transfer.idle_timeout, response.chunk()) => result.map_err(|_| "插件网络读取长时间没有进展")?.map_err(|_| "读取插件网络响应失败")?,
+            _ = cancelled.changed() => return Err("FETCH_CANCELLED:插件网络请求已取消".into()),
+            result = tokio::time::timeout(transfer.idle_timeout, response.chunk()) => result.map_err(|_| "FETCH_TIMEOUT:插件网络读取长时间没有进展")?.map_err(network_failure)?,
         };
         match chunk {
             Some(chunk) => {
@@ -429,7 +462,7 @@ pub async fn plugin_fetch_buffer(
         let descriptor = lease.descriptor.clone();
         with_host(&token, || {
             if *transfer.cancel.borrow() {
-                return Err("插件网络请求已取消".into());
+                return Err("FETCH_CANCELLED:插件网络请求已取消".into());
             }
             *transfer.spool.lock().map_err(|_| "插件网络状态不可用")? = Some(Spool {
                 _lease: lease,
@@ -471,6 +504,24 @@ mod tests {
         }
         headers
     }
+    #[tokio::test]
+    async fn refused_connection_does_not_expose_request_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let transfer = open(request(
+            format!("http://{address}/private?token=hidden"),
+            "GET",
+            None,
+        ))
+        .unwrap();
+        let Err(message) = response(&transfer).await else {
+            panic!("unexpected response")
+        };
+        assert!(message.starts_with("FETCH_CONNECT:"));
+        assert!(!message.contains("private") && !message.contains("hidden"));
+    }
+
     #[tokio::test]
     async fn sequential_requests_reuse_a_connection_after_consuming_the_body() {
         // 公网追赶会连续读取小对象；每次新建客户端会重复 DNS、TCP 和 TLS 握手。

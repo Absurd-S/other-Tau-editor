@@ -61,8 +61,11 @@ async function networkCall<T>(command: string, args: Record<string, unknown>): P
   try {
     return await invoke<T>(command, args);
   } catch (issue) {
+    const message = issue instanceof Error ? issue.message : String(issue);
+    const match = /^(FETCH_(?:DNS|TLS|CONNECT|TIMEOUT|CANCELLED)):(.*)$/.exec(message);
+    if (match) throw Object.assign(new TypeError(match[2]), { code: match[1] });
     if (issue instanceof Error) throw issue;
-    throw new TypeError(String(issue));
+    throw new TypeError(message);
   }
 }
 export function createPluginFetch(
