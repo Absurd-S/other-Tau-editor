@@ -28,3 +28,17 @@ it("远程下载接收取消信号，本地读取后拒绝迟到数据", async (
     )
   ).rejects.toMatchObject({ name: "AbortError" });
 });
+
+it("同步图片继续编辑时不依赖缓存文件后缀", async () => {
+  const bytes = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ),
+    c => c.charCodeAt(0)
+  );
+  const file = await resolveImageInputFile("tau-resource:" + "1".repeat(64), {
+    readBinaryFile: async () => bytes,
+  });
+  expect(file.type).toBe("image/png");
+  expect(new Uint8Array(await file.arrayBuffer())).toEqual(bytes);
+});

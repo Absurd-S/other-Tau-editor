@@ -31,7 +31,10 @@ import { randomUUID, createHash } from "node:crypto";
 import { join, dirname, resolve } from "node:path";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { parseSessionFile } from "@tau/ai/session";
-import { isSessionProjectionCursor } from "@tau/database-replication/main/session-log";
+import {
+  isSessionProjectionCursor,
+  isToolImageProjection,
+} from "@tau/database-replication/main/session-log";
 import { recordSyncIo } from "./perf-record";
 import {
   CURRENT_SESSION_VERSION,
@@ -122,7 +125,11 @@ export function receiveActiveSessionProjection(
     after = read(candidate);
   const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
   if (digest(before) !== input.before) return false;
-  if (digest(after) !== input.after || !after.subarray(0, before.length).equals(before))
+  if (
+    digest(after) !== input.after ||
+    (!after.subarray(0, before.length).equals(before) &&
+      !isToolImageProjection(before.toString("utf8"), after.toString("utf8")))
+  )
     throw new Error("会话接收材料与原历史不一致");
   const source = parseSessionFile(before.toString("utf8")),
     target = parseSessionFile(after.toString("utf8"));

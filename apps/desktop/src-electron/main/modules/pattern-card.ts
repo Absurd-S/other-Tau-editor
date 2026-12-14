@@ -8,6 +8,7 @@
  */
 
 import type Database from "better-sqlite3";
+import { prepareReplicaContentInput } from "./content-runtime/resource-input";
 import { DEFAULT_CARD_CONTENT } from "@/constants/card";
 import type { ICard } from "@/types";
 import { WRITE_CARD_KINDS } from "@/types/knowledge-insights";
@@ -24,11 +25,14 @@ export interface PatternCardResult {
   linked: boolean;
 }
 
-export function createPatternCard(
+export async function createPatternCard(
   db: Database.Database,
   nodeId: number,
-  markId: string
-): PatternCardResult {
+  markId: string,
+  check: () => void = () => undefined
+): Promise<PatternCardResult> {
+  const document = await prepareReplicaContentInput(db, { content: DEFAULT_CARD_CONTENT }, check);
+  check();
   return db.transaction(() => {
     const mark = KnowledgeAiInsightsTable.get(db, nodeId)?.result.marks.find(
       item => item.id === markId
@@ -48,7 +52,7 @@ export function createPatternCard(
       }
     }
     const created = CardTable.createCard(db, {
-      content: DEFAULT_CARD_CONTENT,
+      ...document,
       count: 0,
       tags: [],
       isTop: false,

@@ -1,5 +1,15 @@
 // @vitest-environment node
-import { PDF_ZOOM_MODE as PdfZoomMode } from "@/types";
+import {
+  projectSessionLog,
+  isToolImageProjection,
+} from "@tau/database-replication/main/session-log";
+import { readSessionLog } from "@tau/collaboration/replication";
+import { captureMediaSessionLogs } from "../../main/modules/database-replication/prepare-pdf-sources";
+import { createPatternCard } from "../../main/modules/pattern-card";
+import { executeInsightAction } from "../../main/modules/insight-actions";
+import Insights, { emptyResult } from "../../main/modules/tables/knowledge-ai-insights";
+import { knowledgeMarkKey } from "@/types/insight-actions";
+import { EProjectItemType, PDF_ZOOM_MODE as PdfZoomMode } from "@/types";
 import { mediaSourceFingerprint } from "@/utils/mediaNoteSource";
 import { NodeTree, readNodeDocument } from "@tau/collaboration";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
@@ -300,6 +310,238 @@ it("缺目标的旧发布账目和缺原件的排除意图原样进入首次基�
   expect(raw(left)).toEqual(original);
   expect(right.db.prepare("SELECT * FROM resource_blobs").all()).toEqual([]);
 });
+
+it("工具图片在原设备补回后跨端恢复，旧消息和后续分支保持原身份", async () => {
+  const path = pathFor("tool-images");
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const left = await fullPeer(path, "left", provider);
+  const right = await fullPeer(path, "right", provider, left.store.checkpoint());
+  host.directory = left.directory;
+  const db = left.db;
+  const directory = join(left.directory, "resources");
+  const sessions = join(left.directory, "sessions", "main");
+  mkdirSync(sessions, { recursive: true });
+  left.store.driver.db.exec(
+    "INSERT OR IGNORE INTO library_identity VALUES(1,'content-resources','base',NULL,1)"
+  );
+  db.prepare(
+    "INSERT INTO chat_session(id,scope,session_file,create_time,update_time) VALUES('tools','main-chat','tools.jsonl',1,2)"
+  ).run();
+  const timestamp = "2026-12-12T00:00:00Z";
+  const header = { type: "session", id: "tools", version: 3, timestamp, cwd: "" };
+  const local = "~/.editor/resources/";
+  const tool = (id: string, parentId: string | null, url: string) => ({
+    type: "message",
+    id,
+    parentId,
+    timestamp,
+    message: {
+      role: "toolResult",
+      toolName: id,
+      toolCallId: id,
+      isError: false,
+      timestamp: 1,
+      content: [{ type: "text", text: local + "text.png" }],
+      details: {
+        render: {
+          rendererKey: id,
+          payload: { images: [{ url }, { url: "file:///private/image.png" }] },
+        },
+      },
+    },
+  });
+  const lines = [
+    header,
+    tool("generate_image", null, local + "old.png"),
+    tool("plugin", "generate_image", local + "new.png"),
+    {
+      type: "message",
+      id: "last",
+      parentId: "plugin",
+      timestamp,
+      message: { role: "user", content: "next" },
+    },
+  ];
+  const file = join(sessions, "tools.jsonl");
+  writeFileSync(file, lines.map(item => JSON.stringify(item)).join("\n") + "\n");
+  const bytes = await sharp({ create: { width: 2, height: 3, channels: 3, background: "#345678" } })
+    .png()
+    .toBuffer();
+  writeFileSync(join(directory, "new.png"), bytes);
+  const cache = new Map<string, string>();
+  const capture = () =>
+    captureMediaSessionLogs(
+      db,
+      {
+        source: db
+          .prepare("SELECT source_id FROM library_identity WHERE id=1")
+          .pluck()
+          .get() as string,
+        directory,
+        files: left.files,
+        check: () => undefined,
+        localPath: ref => join(directory, ref.slice(local.length)),
+        download: async () => {
+          throw new Error("unexpected download");
+        },
+      },
+      cache
+    );
+  const read = (side: Peer) =>
+    readSessionLog(
+      Object.fromEntries(
+        (
+          side.db.prepare("SELECT id,material FROM chat_session_records").all() as {
+            id: string;
+            material: string;
+          }[]
+        ).map(row => [row.id, JSON.parse(row.material)])
+      )
+    );
+  const access = {
+    check: () => undefined,
+    read: async () => undefined,
+    onBranches: () => {
+      throw new Error("extra branch");
+    },
+  };
+  await capture();
+  const original = read(left);
+  const initial = await projectSessionLog("tools", original, undefined, "", access);
+  if (!initial) throw new Error("missing projection");
+  const first = Buffer.from(initial).toString();
+  expect(first).toContain(local + "old.png");
+  expect(first).not.toContain(local + "new.png");
+  const oldBytes = await sharp(bytes).resize(3, 4).png().toBuffer();
+  writeFileSync(join(directory, "old.png"), oldBytes);
+  expect((await capture()).prepared).toBeGreaterThan(0);
+  for (const side of [left, right]) await side.sync.start();
+  for (let pass = 0; pass < 3; pass++) for (const side of [left, right]) await side.sync.flush();
+  const received = read(right);
+  expect(received).toMatchObject(original);
+  const restored = await projectSessionLog("tools", received, initial, "", access);
+  if (!restored) throw new Error("missing restored projection");
+  const messages = (data: Uint8Array) =>
+    Buffer.from(data)
+      .toString()
+      .trim()
+      .split("\n")
+      .map(line => JSON.parse(line))
+      .filter(row => row.type === "message");
+  const projected = Buffer.from(restored).toString();
+  expect(isToolImageProjection(first, projected)).toBe(true);
+  expect(isToolImageProjection(first, projected.replace("text.png", "changed.png"))).toBe(false);
+  const entries = messages(restored);
+  expect(entries.map(row => [row.id, row.parentId])).toEqual(
+    messages(initial).map(row => [row.id, row.parentId])
+  );
+  for (const row of entries.slice(0, 2)) {
+    const images = row.message.details.render.payload.images;
+    expect(images[1].url).toBe("file:///private/image.png");
+    expect(row.message.content[0].text).toBe(local + "text.png");
+    const saved = await right.files.resolve(images[0].url);
+    if (!saved) throw new Error("missing tool image");
+    expect(readFileSync(saved)).toEqual(row.message.toolName === "plugin" ? bytes : oldBytes);
+  }
+  const native = await projectSessionLog("tools", received, readFileSync(file), "", access);
+  if (!native) throw new Error("missing native projection");
+  for (const data of [native, restored]) {
+    writeFileSync(file, data);
+    expect((await capture()).prepared).toBe(0);
+  }
+}, 30000);
+
+it("项目文档和洞见在同步库中保全图片，缺件时不留下空文档", async () => {
+  const path = pathFor("project-insight");
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const left = await fullPeer(path, "left", new LoopbackReplicaProvider(relay.url, relay.token));
+  host.directory = left.directory;
+  const db = left.db;
+  const projectId = ProjectTable.createProject(db, {
+    title: "项目",
+    desc: [],
+    children: [],
+    archived: false,
+    pinned: false,
+  }).id;
+  const file = randomUUID() + ".png";
+  const doc = await input("~/.editor/resources/" + file);
+  const handlers = ProjectTable.getListenEvents();
+  const create = () =>
+    executeDatabaseCommand(db, handlers["project:mutate-document"], db, {
+      action: "create",
+      position: { projectId, parentId: 0 },
+      item: { ...doc, title: "文档" },
+    });
+  await expect(create()).rejects.toThrow();
+  expect(ProjectTable.getProject(db, projectId).children).toEqual([]);
+  const bytes = await sharp({ create: { width: 3, height: 2, channels: 3, background: "#123456" } })
+    .png()
+    .toBuffer();
+  writeFileSync(join(left.directory, "resources", file), bytes);
+  const parent = await create();
+  const item = {
+    ...doc,
+    title: "文档",
+    projectItemType: EProjectItemType.Document,
+    children: [],
+    refType: "" as const,
+    refId: 0,
+    whiteboardContentId: 0,
+  };
+  await executeDatabaseCommand(db, handlers["add-root-project-item"], db, projectId, item);
+  await executeDatabaseCommand(db, handlers["add-child-project-item"], db, parent.documentId, item);
+  const mark = {
+    id: "m",
+    kind: "asked",
+    why: "原因",
+    text: "问题",
+    ends: [],
+    status: "open",
+  } as const;
+  const node = Insights.save(db, {
+    scope: "topic",
+    parentId: null,
+    projectId: null,
+    label: "主题",
+    members: [],
+    overview: { overview: "", shift: "" },
+    result: { ...emptyResult(), marks: [{ ...mark, ends: [] }] },
+    increments: 0,
+    model: "m",
+  });
+  const draft = await createPatternCard(db, node.id, mark.id);
+  await executeInsightAction(
+    db,
+    {
+      kind: "compose",
+      input: {
+        nodeId: node.id,
+        key: knowledgeMarkKey({ ...mark, ends: [] }),
+        article: { ...doc, title: "文章", author: "", links: [], isDelete: false, bannerBg: "" },
+        intent: "写作",
+        groupName: "素材",
+        fromCardId: draft.card.id,
+      },
+    },
+    () => undefined
+  );
+  const ids = db
+    .prepare("SELECT content_id FROM project_item UNION ALL SELECT content_id FROM articles")
+    .pluck()
+    .all() as number[];
+  expect(ids).toHaveLength(4);
+  for (const id of ids) {
+    const ref = stored(left, id).content[0].url;
+    if (typeof ref !== "string") throw new Error("missing image");
+    const saved = await left.files.resolve(ref);
+    if (!saved) throw new Error("missing file");
+    expect(readFileSync(saved)).toEqual(bytes);
+  }
+}, 30000);
 
 it("伴侣新建带离线图片的项目、文章、卡片与视频笔记时保全附件，项目失败不留下空条目", async () => {
   const path = pathFor("companion-images");
@@ -3752,7 +3994,7 @@ it("项目三模块共享编号隔离，描述原件和树关系在两端并发�
       ] as import("slate").Descendant[],
       contracts: { [paragraph.id]: paragraph.contract },
     });
-    const created = executeDatabaseCommand(
+    const created = await executeDatabaseCommand(
       side.db,
       Projects.getListenEvents()["project:mutate-document"],
       side.db,

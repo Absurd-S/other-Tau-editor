@@ -1,3 +1,4 @@
+import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import { getFileExtension, readBinaryFile } from "@/commands/file";
 import { desktopFetch } from "@/commands/fetch";
 import { resolveLocalMediaPath } from "../localMediaPath";
@@ -114,6 +115,19 @@ export const resolveImageInputFile = async (
     const { data, mimeType } = await (dependencies.fetchBinary ?? fetchRemoteImage)(value, signal);
     signal?.throwIfAborted();
     return createImageFile(data, mimeType);
+  }
+
+  // 同步缓存使用 .bin 文件名，继续编辑图片时按原件字节识别格式。
+  if (value.startsWith(RESOURCE_REFERENCE_PREFIX)) {
+    const bytes = await (dependencies.readBinaryFile ?? readBinaryFile)(value);
+    signal?.throwIfAborted();
+    const starts = (...magic: number[]) => magic.every((byte, index) => bytes[index] === byte);
+    if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a))
+      return createImageFile(bytes, "image/png");
+    if (starts(0xff, 0xd8, 0xff)) return createImageFile(bytes, "image/jpeg");
+    if (starts(0x52, 0x49, 0x46, 0x46) && String.fromCharCode(...bytes.subarray(8, 12)) === "WEBP")
+      return createImageFile(bytes, "image/webp");
+    throw new Error("本地图片格式不受支持，仅支持 png、jpeg、webp");
   }
 
   const localPath = await (dependencies.resolveLocalMediaPath ?? resolveLocalMediaPath)(value);

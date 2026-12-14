@@ -218,7 +218,7 @@ describe("正文持有基准 F5：独立对账与插件恢复", () => {
       projectItemType: EProjectItemType.Document,
     };
     const handler = ProjectTable.getListenEvents()["add-child-project-item"];
-    const [, first] = requireFixture(handler(db, item.id, input, {}), "第一项");
+    const [, first] = requireFixture(await handler(db, item.id, input, {}), "第一项");
     const [, third] = requireFixture(
       ProjectTable.addChildProjectItem(db, item.id, input),
       "第三项"

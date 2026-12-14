@@ -13,7 +13,7 @@ import type { KnowledgeMap } from "@/knowledge-map/types";
 import type { InsightActionRequest } from "@/types/insight-actions";
 import type { DatabaseConnection } from "@/types/database-connection";
 import { onContentWritten } from "./content-events";
-import { performInsightAction, completeInsightOutput } from "./insight-actions";
+import { executeInsightAction, completeInsightOutput } from "./insight-actions";
 import type { InsightStatus } from "@/types/content-insights";
 import type {
   KnowledgeInsightNode,
@@ -172,7 +172,20 @@ class KnowledgeInsightsModule implements Module {
       "knowledge-insights:write-pattern-card",
       async (event, input: { id: number; itemId: string }) => {
         const { mainDb, dbName } = await this.databases(event.sender);
-        const result = createPatternCard(mainDb, Number(input?.id), String(input?.itemId));
+        const result = await createPatternCard(
+          mainDb,
+          Number(input?.id),
+          String(input?.itemId),
+          () => {
+            const win = BrowserWindow.fromWebContents(event.sender);
+            if (
+              !win ||
+              databaseModule.windowToDatabase.get(win.id) !== dbName ||
+              databaseModule.getDatabase(dbName) !== mainDb
+            )
+              throw new Error("DATABASE_CONNECTION_CHANGED");
+          }
+        );
         this.afterPatternCard(dbName, "create-card", result.linked);
         return result.card;
       }
@@ -222,7 +235,7 @@ class KnowledgeInsightsModule implements Module {
     );
     ipcMain.handle(
       "knowledge-insights:action",
-      (event, request: InsightActionRequest & { scope: DatabaseConnection }) => {
+      async (event, request: InsightActionRequest & { scope: DatabaseConnection }) => {
         const win = BrowserWindow.fromWebContents(event.sender);
         const dbName = win && databaseModule.windowToDatabase.get(win.id);
         if (
@@ -234,7 +247,15 @@ class KnowledgeInsightsModule implements Module {
           throw new Error("DATABASE_CONNECTION_CHANGED");
         const db = databaseModule.getDatabase(dbName);
         if (!db?.open) throw new Error("DATABASE_CONNECTION_CHANGED");
-        const result = performInsightAction(db, request);
+        const result = await executeInsightAction(db, request, () => {
+          if (
+            !win ||
+            win.isDestroyed() ||
+            databaseModule.windowToDatabase.get(win.id) !== dbName ||
+            databaseModule.commandConnection(dbName).connectionId !== request.scope.connectionId
+          )
+            throw new Error("DATABASE_CONNECTION_CHANGED");
+        });
         if (request.kind === "composition") return result;
         broadcastDatabaseChange(KNOWLEDGE_INSIGHTS_CHANGED_EVENT, dbName);
         broadcastDatabaseChange("content-insights:changed", dbName);

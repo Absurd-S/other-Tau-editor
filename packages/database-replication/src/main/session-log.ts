@@ -1,3 +1,5 @@
+export { isToolImageProjection } from "./session-tool-images";
+import { SessionToolImages } from "./session-tool-images";
 import { parseSessionFile, type SessionFileEntry as SessionEntry } from "@tau/shared/session-file";
 import {
   readSessionLog,
@@ -11,6 +13,7 @@ import { canonicalJson, readObject } from "@tau/db-schema/replication";
 export interface SessionLogPreparation {
   bytes(bytes: Uint8Array): Promise<string>;
   resource(reference: string): Promise<string>;
+  toolImage?(reference: string): Promise<string | undefined>;
   read?(reference: string): Promise<Uint8Array>;
   check(): void;
 }
@@ -108,6 +111,7 @@ export async function prepareSessionLog(
   const before = readSessionLog(JSON.parse(previous));
   if (Object.values(before).some(record => record.session !== session))
     throw new Error("会话材料拥有者不一致，原资料保留");
+  const images = new SessionToolImages(before);
   const entriesByNative = new Map<string, [string, SessionLogRecord][]>();
   for (const [id, record] of Object.entries(before)) {
     if (record.kind !== "entry") continue;
@@ -167,7 +171,7 @@ export async function prepareSessionLog(
     const projected = before[entry.id];
     if (projected?.kind === "entry") {
       const raw = JSON.parse(await originalLine(projected, access));
-      if (!matchesSessionProjection(entry, projected, parent, links, raw))
+      if (!matchesSessionProjection(entry, projected, parent, links, raw, images, entry.id))
         throw new Error("会话接收投影与原件矛盾，原文件保留");
       keys.set(entry.id, entry.id);
       continue;
@@ -184,7 +188,7 @@ export async function prepareSessionLog(
           ? record.line
           : await originalLine(record, access).catch(() => undefined);
       access.check();
-      if (original === text) {
+      if (original === text || (original && images.matchesNative(id, original, entry))) {
         known = id;
         break;
       }
@@ -209,6 +213,13 @@ export async function prepareSessionLog(
       entry.id,
       append({ session, kind: "entry", nativeId: entry.id, parent, links, line, ...material })
     );
+  }
+  if (access.toolImage) {
+    for (const entry of document.entries) {
+      const target = keys.get(entry.id);
+      if (target && entry.type === "message")
+        await images.capture(entry, target, session, access.toolImage, append);
+    }
   }
   access.check();
   for (const record of Object.values(log))
@@ -242,7 +253,9 @@ function matchesSessionProjection(
   record: SessionLogRecord,
   parent: string | null,
   links: Readonly<Record<string, string>>,
-  raw: unknown
+  raw: unknown,
+  images: SessionToolImages,
+  id: string
 ) {
   if (parent !== record.parent || canonicalJson(links) !== canonicalJson(record.links))
     return false;
@@ -252,6 +265,7 @@ function matchesSessionProjection(
   for (const path of Object.keys(record.links)) setSessionPath(expected, path, entry[path]);
   for (const [path, reference] of Object.entries(record.assets))
     setSessionPath(expected, path, reference);
+  images.project(id, expected, entry);
   return canonicalJson(expected) === canonicalJson(entry);
 }
 
@@ -300,9 +314,10 @@ export async function projectSessionLog(
     .sort()
     .find(id => log[id].kind === "header");
   if (!header) return undefined;
+  const images = new SessionToolImages(log);
   const children = new Map<string | null, number>();
-  for (const record of Object.values(log))
-    if (record.kind === "entry")
+  for (const [id, record] of Object.entries(log))
+    if (record.kind === "entry" && !images.supplements.has(id))
       children.set(record.parent, (children.get(record.parent) ?? 0) + 1);
   const branches = [...children.values()].reduce((sum, count) => sum + Math.max(0, count - 1), 0);
   if (branches) access.onBranches?.(branches);
@@ -350,7 +365,9 @@ export async function projectSessionLog(
     if (document.header.id !== session || document.diagnostics.length)
       throw new Error("会话本机原件身份或尾部无效，原文件保留");
     timestamp = document.header.timestamp;
-    const lines = prefix.split("\n").filter(line => line.trim());
+    const lines = prefix.split("\n");
+    const positions = lines.flatMap((line, index) => (line.trim() ? [index] : []));
+    let patched = false;
     for (const [index, entry] of document.entries.entries()) {
       const cursor = sessionLogCursor(entry, known, log);
       if (cursor !== undefined) {
@@ -364,19 +381,31 @@ export async function projectSessionLog(
       const candidates =
         log[entry.id]?.kind === "entry"
           ? [entry.id]
-          : (nativeEntries.get(entry.id) ?? []).filter(id => decoded(id) === lines[index + 1]);
+          : (nativeEntries.get(entry.id) ?? []).filter(
+              id =>
+                decoded(id) === lines[positions[index + 1]] ||
+                images.matchesNative(id, decoded(id), entry)
+            );
       const id = candidates.find(
         id =>
           parent !== undefined &&
           (id === entry.id
-            ? matchesSessionProjection(entry, log[id], parent, links, parsed(id))
+            ? matchesSessionProjection(entry, log[id], parent, links, parsed(id), images, id)
             : log[id].parent === parent && canonicalJson(log[id].links) === canonicalJson(links))
       );
       if (!id) throw new Error("会话本机记录尚未归档或已改写，原文件保留");
+      if (images.project(id, entry)) {
+        lines[positions[index + 1]] = JSON.stringify(entry);
+        patched = true;
+      }
       known.set(entry.id, id);
       ids.set(id, entry.id);
       leaf = entry.id;
       timestamp = entry.timestamp;
+    }
+    if (patched) {
+      prefix = lines.join("\n");
+      current = new TextEncoder().encode(prefix);
     }
   } else {
     const value = parsed(header);
@@ -388,7 +417,7 @@ export async function projectSessionLog(
     timestamp = String(value.timestamp);
   }
   const pending = newSessionLogRecords(log, new Set(ids.keys())).filter(
-    item => log[item.id].kind === "entry"
+    item => log[item.id].kind === "entry" && !images.supplements.has(item.id)
   );
   const final = pending.at(-1);
   if (!final) return current ?? new TextEncoder().encode(prefix);
@@ -409,6 +438,7 @@ export async function projectSessionLog(
     }
     for (const [path, reference] of Object.entries(record.assets))
       setSessionPath(entry, path, reference);
+    images.project(id, entry);
     ids.set(id, id);
     appended.push(JSON.stringify(entry));
   }
@@ -418,7 +448,7 @@ export async function projectSessionLog(
     let parent: string | null = initial;
     const children = new Map<string | null, string[]>();
     for (const [id, record] of Object.entries(log)) {
-      if (record.kind !== "entry") continue;
+      if (record.kind !== "entry" || images.supplements.has(id)) continue;
       const siblings = children.get(record.parent) ?? [];
       siblings.push(id);
       children.set(record.parent, siblings);

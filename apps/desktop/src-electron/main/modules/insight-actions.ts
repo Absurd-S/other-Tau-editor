@@ -1,3 +1,4 @@
+import { prepareReplicaContentInput } from "./content-runtime/resource-input";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { isContentEmpty } from "@tau/db-schema/content-metrics";
@@ -299,6 +300,20 @@ function compose(
   }
   completeInsightOutput(db, article.contentId);
   return article;
+}
+
+export async function executeInsightAction(
+  db: Database.Database,
+  request: InsightActionRequest,
+  check: () => void
+) {
+  assertActionRequest(request);
+  if (request.kind === "compose") {
+    const article = await prepareReplicaContentInput(db, request.input.article, check);
+    check();
+    return performInsightAction(db, { ...request, input: { ...request.input, article } });
+  }
+  return performInsightAction(db, request);
 }
 
 export function performInsightAction(

@@ -1,3 +1,4 @@
+import { prepareReplicaContentInput } from "../content-runtime/resource-input";
 import { prepareReplicaDescription } from "../content-runtime/inline-input";
 import WebNoteTable from "./web-note";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
@@ -121,6 +122,15 @@ const getProjectTargetParentId = ({
 
 export default class ProjectTable {
   static getListenEvents() {
+    const prepareItem = async (db: Database.Database, item: CreateProjectItem) =>
+      item.projectItemType === EProjectItemType.Document &&
+      !item.contentId &&
+      !(
+        item.refId &&
+        (item.refType === "content" || item.refType === "card" || item.refType === "article")
+      )
+        ? prepareReplicaContentInput(db, item)
+        : item;
     return {
       "create-project": asynchronousDatabaseCommand(
         async (db: Database.Database, input: CreateProject) =>
@@ -179,20 +189,25 @@ export default class ProjectTable {
       "get-project-items-by-content-id": singleQueryCommand(
         this.getProjectItemsByContentId.bind(this)
       ),
-      "add-root-project-item": this.addRootProjectItem.bind(this),
+      "add-root-project-item": asynchronousDatabaseCommand(
+        async (db: Database.Database, projectId: number, item: CreateProjectItem) =>
+          this.addRootProjectItem(db, projectId, await prepareItem(db, item))
+      ),
       "project:add-online-media": this.addOnlineMedia.bind(this),
-      "add-child-project-item": (
-        db: Database.Database,
-        parentId: number,
-        item: CreateProjectItem,
-        beforeId?: unknown
-      ) =>
-        this.addChildProjectItem(
-          db,
-          parentId,
-          item,
-          typeof beforeId === "number" ? beforeId : undefined
-        ),
+      "add-child-project-item": asynchronousDatabaseCommand(
+        async (
+          db: Database.Database,
+          parentId: number,
+          item: CreateProjectItem,
+          beforeId?: unknown
+        ) =>
+          this.addChildProjectItem(
+            db,
+            parentId,
+            await prepareItem(db, item),
+            typeof beforeId === "number" ? beforeId : undefined
+          )
+      ),
       "add-ref-root-project-item": this.addRefRootProjectItem.bind(this),
       "add-ref-child-project-item": this.addRefChildProjectItem.bind(this),
       "remove-root-project-item": (
@@ -208,7 +223,15 @@ export default class ProjectTable {
         itemId: number,
         notDelete?: unknown
       ) => this.removeChildProjectItem(db, projectId, parentId, itemId, notDelete === true),
-      "project:mutate-document": this.mutateDocument.bind(this),
+      "project:mutate-document": asynchronousDatabaseCommand(
+        async (db: Database.Database, request: ProjectDocumentMutation) =>
+          this.mutateDocument(
+            db,
+            request.action === "create"
+              ? { ...request, item: await prepareReplicaContentInput(db, request.item) }
+              : request
+          )
+      ),
       "move-project-tree-item": this.moveProjectTreeItem.bind(this),
       "get-project-items-by-dates": singleQueryCommand(this.getProjectItemsByDates.bind(this)),
       "get-project-items-by-date-range": singleQueryCommand(

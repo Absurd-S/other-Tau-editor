@@ -160,8 +160,8 @@ it("完成写入失败保留待完成关系，重试成功后才确认产出", (
   expect(current().status).toBe("linked");
 });
 
-it("空卡交接给文章后，迟到的撤回不会重新打开已完成洞见", () => {
-  const draft = createPatternCard(db, nodeId, mark.id).card;
+it("空卡交接给文章后，迟到的撤回不会重新打开已完成洞见", async () => {
+  const draft = (await createPatternCard(db, nodeId, mark.id)).card;
   const article = compose(draft.id);
   db.prepare("UPDATE contents SET content = ? WHERE id = ?").run(
     JSON.stringify([{ type: "paragraph", children: [{ type: "formatted", text: "文章完成" }] }]),
@@ -218,8 +218,8 @@ it("同一正文的不同补写问题各自暂缓，重复加入仍复用各自�
   expect(add(second).item.id).toBe(b.item.id);
 });
 
-it("卡片写入正文并完成后仍可带原文转入文章，旧卡保留且完成归属转移", () => {
-  const draft = createPatternCard(db, nodeId, mark.id).card;
+it("卡片写入正文并完成后仍可带原文转入文章，旧卡保留且完成归属转移", async () => {
+  const draft = (await createPatternCard(db, nodeId, mark.id)).card;
   const body: Descendant[] = [
     { type: "paragraph", children: [{ type: "formatted", text: "已写下的思路" }] },
   ];

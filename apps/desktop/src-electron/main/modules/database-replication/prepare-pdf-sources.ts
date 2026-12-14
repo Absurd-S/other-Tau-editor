@@ -12,6 +12,7 @@ import {
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { rememberUnavailableResource } from "@tau/database-replication/main/unavailable-resources";
 import { prepareReplicaFileSource, prepareReplicaBytes } from "./resource-source";
+import { dirname } from "node:path";
 import { open, readFile } from "node:fs/promises";
 import { constants, lstatSync, readFileSync, type BigIntStats } from "node:fs";
 import { chatSessionDirOfDb, resolveSessionFile, sessionFilesById } from "../pi-session-paths";
@@ -105,6 +106,10 @@ async function prepareMediaSessionLogs(
   if (!directory) throw new Error("会话文件所属库没有持久目录");
   const check = input.check;
   const rows = new RecoveryRowStore(db, input.source, new Set(["chat_session"]));
+  const imageDirectoryStamp = () => {
+    const info = lstatSync(input.directory, { bigint: true, throwIfNoEntry: false });
+    return info ? fileFingerprint(info) : "missing";
+  };
   const seen = new Set<string>();
   let historicalFiles: ReadonlyMap<string, readonly string[]> | undefined;
   let after: string | null = null,
@@ -182,7 +187,12 @@ async function prepareMediaSessionLogs(
         throw error;
       }
       const stamp = fingerprint + ":" + fileFingerprint(observed);
-      if (cache?.get(id) === stamp) {
+      const cached = cache?.get(id);
+      if (
+        cached === stamp ||
+        (cached?.startsWith(stamp + ":images:") &&
+          cached === stamp + ":images:" + imageDirectoryStamp())
+      ) {
         after = id;
         continue;
       }
@@ -215,11 +225,36 @@ async function prepareMediaSessionLogs(
           throw new Error("会话准备期间原行或文件已变化，原资料保留");
       };
       const access = { ...input, check: current };
+      let missingImages = false;
       const value = readSessionLog(
         JSON.parse(
           await prepareSessionLog(id, bytes, canonicalJson(before), {
             bytes: bytes => prepareReplicaBytes(bytes, access),
             resource: reference => prepareReplicaFileSource(reference, access),
+            toolImage: async reference => {
+              current();
+              if (reference.startsWith(RESOURCE_REFERENCE_PREFIX)) {
+                return db
+                  .prepare("SELECT 1 FROM resource_blobs WHERE id=?")
+                  .get(resourceReferenceId(reference))
+                  ? reference
+                  : undefined;
+              }
+              const local = input.localPath(reference);
+              if (!local || dirname(local) !== input.directory) return;
+              try {
+                if (!lstatSync(input.directory).isDirectory() || !lstatSync(local).isFile()) {
+                  missingImages = true;
+                  return;
+                }
+                return await input.files.importFile(local, current);
+              } catch (error) {
+                current();
+                if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+                missingImages = true;
+                return;
+              }
+            },
             read: input.read,
             check: current,
           })
@@ -255,7 +290,10 @@ async function prepareMediaSessionLogs(
         return count;
       })();
       prepared += inserted;
-      cache?.set(id, fingerprint + ":" + witness);
+      cache?.set(
+        id,
+        fingerprint + ":" + witness + (missingImages ? ":images:" + imageDirectoryStamp() : "")
+      );
       after = id;
       await setImmediate();
     }

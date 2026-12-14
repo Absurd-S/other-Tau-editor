@@ -159,7 +159,7 @@ export const createImageToolDefinitions = (
       name: "edit_image",
       risk: "read",
       description:
-        "使用已配置的图片生成模型编辑图片。prompt 和 image_paths 必填；image_paths 可传本地路径、file://、~、相对路径、远程 URL 或 data URL。size、quality、output_format、background、n 是单次可选参数，仅按用户本次需求传入。",
+        "使用已配置的图片生成模型编辑图片。prompt 和 image_paths 必填；image_paths 可传 tau-resource: 同步图片引用、本地路径、file://、~、相对路径、远程 URL 或 data URL。size、quality、output_format、background、n 是单次可选参数，仅按用户本次需求传入。",
       parameters: {
         type: "object",
         properties: {
@@ -170,7 +170,7 @@ export const createImageToolDefinitions = (
           image_paths: {
             type: "array",
             description:
-              "待编辑图片列表，支持本地路径、file://、~、相对路径、远程 URL 或 data:image base64。",
+              "待编辑图片列表，支持 tau-resource: 同步图片引用、本地路径、file://、~、相对路径、远程 URL 或 data:image base64。",
             items: { type: "string" },
           },
           ...optionSchema,

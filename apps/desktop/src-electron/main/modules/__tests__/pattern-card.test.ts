@@ -87,12 +87,12 @@ const statusOf = (nodeId: number) =>
 const card$ = (id: number) => ({ kind: "card", id }) as const;
 
 describe("同一思路写成卡片", () => {
-  it("新建空卡片建立材料关系，保留待处理且重复请求复用草稿", () => {
+  it("新建空卡片建立材料关系，保留待处理且重复请求复用草稿", async () => {
     const a = card();
     const b = card();
     const nodeId = savePattern([card$(a), card$(b), { kind: "article", id: 7 }]);
 
-    const { card: created, linked } = createPatternCard(db, nodeId, "p1");
+    const { card: created, linked } = await createPatternCard(db, nodeId, "p1");
     expect(created.content).toEqual([
       { type: "paragraph", children: [{ type: "formatted", text: "" }] },
     ]);
@@ -106,32 +106,32 @@ describe("同一思路写成卡片", () => {
       { node: { kind: "article", id: 7 }, relation: "distilled_from" },
     ]);
     expect(statusOf(nodeId)).toBe("open");
-    expect(createPatternCard(db, nodeId, "p1").card.id).toBe(created.id);
+    expect((await createPatternCard(db, nodeId, "p1")).card.id).toBe(created.id);
   });
 
-  it("连接类与矛盾不建卡片", () => {
+  it("连接类与矛盾不建卡片", async () => {
     for (const kind of ["dup", "conflict"] as const) {
       const nodeId = savePattern([card$(card())], { kind });
-      expect(() => createPatternCard(db, nodeId, "p1")).toThrow();
+      await expect(createPatternCard(db, nodeId, "p1")).rejects.toThrow();
     }
     expect(CardTable.getAllCards(db)).toHaveLength(2);
   });
 
-  it("缺一环连上两端；问了没写不涉及笔记，只建卡片", () => {
+  it("缺一环连上两端；问了没写不涉及笔记，只建卡片", async () => {
     const a = card();
     const chain = savePattern([card$(a), { kind: "article", id: 7 }], { kind: "chain" });
-    const linked = createPatternCard(db, chain, "p1");
+    const linked = await createPatternCard(db, chain, "p1");
     expect(linked.linked).toBe(true);
     const asked = savePattern([], { kind: "asked", text: "组播地址怎么分配" });
-    const alone = createPatternCard(db, asked, "p1");
+    const alone = await createPatternCard(db, asked, "p1");
     expect(alone.linked).toBe(false);
     expect(KnowledgeAiInsightsTable.get(db, asked)?.result.marks[0].status).toBe("open");
   });
 
-  it("撤回空卡片后保留正文与连接，移除卡片和谱系并重开标记", () => {
+  it("撤回空卡片后保留正文与连接，移除卡片和谱系并重开标记", async () => {
     const a = card();
     const nodeId = savePattern([card$(a), { kind: "project-item", id: 3 }]);
-    const { card: created } = createPatternCard(db, nodeId, "p1");
+    const { card: created } = await createPatternCard(db, nodeId, "p1");
 
     const result = discardPatternCard(db, nodeId, "p1", created.id);
     expect(result?.card.id).toBe(created.id);
@@ -141,11 +141,11 @@ describe("同一思路写成卡片", () => {
     expect(statusOf(nodeId)).toBe("open");
   });
 
-  it("撤回时标记写入失败会回滚卡片、正文和关系，重试后完整撤回", () => {
+  it("撤回时标记写入失败会回滚卡片、正文和关系，重试后完整撤回", async () => {
     const peer = card();
     const source = { kind: "project-item", id: 3 } as const;
     const nodeId = savePattern([card$(peer), source]);
-    const { card: created } = createPatternCard(db, nodeId, "p1");
+    const { card: created } = await createPatternCard(db, nodeId, "p1");
     const readBody = db.prepare("SELECT * FROM contents WHERE id = ?");
     const readOperations = db.prepare("SELECT * FROM operation ORDER BY id");
     const snapshot = () => ({
@@ -182,10 +182,10 @@ describe("同一思路写成卡片", () => {
     });
   });
 
-  it("已经写了内容的卡片不撤回", () => {
+  it("已经写了内容的卡片不撤回", async () => {
     const a = card();
     const nodeId = savePattern([card$(a)]);
-    const { card: created } = createPatternCard(db, nodeId, "p1");
+    const { card: created } = await createPatternCard(db, nodeId, "p1");
     db.prepare(`UPDATE contents SET content = ? WHERE id = ?`).run(
       JSON.stringify([{ type: "paragraph", children: [{ type: "formatted", text: "我的话" }] }]),
       created.contentId
