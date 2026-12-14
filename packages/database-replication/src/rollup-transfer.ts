@@ -9,7 +9,7 @@ import {
   type ReplicaCheckpoint,
 } from "@tau/db-schema/replication";
 import * as encoding from "lib0/encoding";
-import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
+import { decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
 import {
   publishReplicaFieldClosure,
   receiveReplicaFieldClosure,
@@ -20,7 +20,7 @@ import {
 } from "./large-field-transport";
 import { bytesHash, libraryObjectRoot } from "./objects";
 import { decodeStoredPayload, encodeStoredPayload } from "./stored-payload";
-import { decodeStoredKey, StoredValueReader } from "./stored-values";
+import { decodeStoredNativeValues, StoredValueReader } from "./stored-values";
 import type { ReplicaObjectProvider } from "./transport";
 export type { ReplicaFieldObjects } from "./large-field-transport";
 const MANIFEST_BYTES = 4 * 1024 * 1024;
@@ -229,14 +229,13 @@ function fieldPayload(item: Uint8Array, kind: ReplicaRollupSection) {
     return origin.baseline === null ? undefined : encodeUtf8(canonicalJson(origin.baseline));
   }
   if (kind === "metadata") {
-    const [name, payload] = decodeStoredKey(item);
-    if (name?.kind !== "text" || payload?.kind !== "blob") return invalid();
-    const index =
-      name.value === "replica_events" ? 4 : name.value === "replica_inbox" ? 1 : undefined;
+    const [name, payload] = decodeStoredNativeValues(item);
+    if (typeof name !== "string" || !isReplicaBytes(payload)) return invalid();
+    const index = name === "replica_events" ? 4 : name === "replica_inbox" ? 1 : undefined;
     if (index !== undefined) {
-      const raw = decodeStoredKey(Buffer.from(payload.value, "hex"))[index];
-      if (raw?.kind !== "blob") return invalid();
-      return Buffer.from(raw.value, "hex");
+      const raw = decodeStoredNativeValues(payload)[index];
+      if (!isReplicaBytes(raw)) return invalid();
+      return raw;
     }
   }
   return undefined;

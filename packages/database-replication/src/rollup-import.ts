@@ -2,7 +2,6 @@ import {
   canonicalJson,
   decodeReplicaCheckpoint,
   encodeReplicaCheckpoint,
-  nativeValue,
   readLogicalRows,
   readObject,
   readReference,
@@ -37,7 +36,7 @@ import { ReplicaRowRecords } from "./row-records";
 import { ReplicaRows } from "./rows";
 import { decodeReplicaProfileMaterial } from "./schema-history";
 import { ReplicaStore, type ReplicaConfiguration, type ReplicaStoreOptions } from "./store";
-import { decodeStoredKey } from "./stored-values";
+import { decodeStoredNativeValues } from "./stored-values";
 function invalid(): never {
   throw new Error("REPLICA_ROLLUP_INVALID: 滚动状态与原始输入不符，原材料保留");
 }
@@ -83,14 +82,14 @@ function restoreMetadata(driver: ReplicaDriver, pages: Pages) {
   );
   for (const page of pages("metadata"))
     for (const bytes of page) {
-      const pair = decodeStoredKey(bytes),
+      const pair = decodeStoredNativeValues(bytes),
         [name, payload] = pair;
-      if (pair.length !== 2 || name?.kind !== "text" || payload?.kind !== "blob") invalid();
-      const table = tables.get(name.value);
+      if (pair.length !== 2 || typeof name !== "string" || !isReplicaBytes(payload)) invalid();
+      const table = tables.get(name);
       if (!table) invalid();
-      const values = decodeStoredKey(Buffer.from(payload.value, "hex"));
+      const values = decodeStoredNativeValues(payload);
       if (values.length !== table.size) invalid();
-      table.insert.run(...values.map(nativeValue));
+      table.insert.run(...values);
     }
 }
 function verifyOriginals(

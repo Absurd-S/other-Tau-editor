@@ -1,5 +1,6 @@
 import {
   canonicalJson,
+  nativeValue,
   readSqlValue,
   type RowReference,
   type SqlValue,
@@ -96,6 +97,16 @@ export class StoredValueReader {
     return text.decode(this.data());
   }
   sql(): SqlValue {
+    const value = this.readSql();
+    return isReplicaBytes(value)
+      ? { kind: "blob", value: Buffer.from(value).toString("hex") }
+      : value;
+  }
+  native(): ReturnType<typeof nativeValue> {
+    const value = this.readSql();
+    return isReplicaBytes(value) ? value : nativeValue(value);
+  }
+  private readSql(): SqlValue | Uint8Array {
     switch (this.byte()) {
       case 0:
         return { kind: "null" };
@@ -117,7 +128,7 @@ export class StoredValueReader {
       case 3:
         return readSqlValue({ kind: "text", value: this.string() });
       case 4:
-        return { kind: "blob", value: Buffer.from(this.data()).toString("hex") };
+        return this.data();
       default:
         throw damagedReplicaStorage();
     }
@@ -148,14 +159,33 @@ export function storedTextKeySql(valueSql: string, byteLength: number): string {
 }
 
 export function decodeStoredKey(value: unknown): readonly SqlValue[] {
+  return readStoredKey(value, reader => reader.sql(), readSqlValue);
+}
+
+// 滚动元数据嵌套二进制记录，避免在 WebKit 上逐字节截取长十六进制字符串。
+export function decodeStoredNativeValues(
+  value: Uint8Array
+): readonly ReturnType<typeof nativeValue>[] {
+  return readStoredKey(
+    value,
+    reader => reader.native(),
+    item => nativeValue(readSqlValue(item))
+  );
+}
+
+function readStoredKey<T>(
+  value: unknown,
+  read: (reader: StoredValueReader) => T,
+  legacy: (item: unknown) => T
+): readonly T[] {
   const bytes = isReplicaBytes(value) || Buffer.isBuffer(value) ? value : undefined;
   if (bytes && bytes[0] === keyPrefix[0]) {
     const reader = new StoredValueReader(bytes);
     if (reader.byte() !== keyPrefix[0] || reader.byte() !== keyPrefix[1])
       throw damagedReplicaStorage();
     const count = reader.count(),
-      values: SqlValue[] = [];
-    for (let index = 0; index < count; index++) values.push(reader.sql());
+      values: T[] = [];
+    for (let index = 0; index < count; index++) values.push(read(reader));
     reader.end();
     return values;
   }
@@ -164,7 +194,7 @@ export function decodeStoredKey(value: unknown): readonly SqlValue[] {
   else if (bytes) parsed = JSON.parse(text.decode(bytes));
   else throw damagedReplicaStorage();
   if (!Array.isArray(parsed)) throw damagedReplicaStorage();
-  return parsed.map(readSqlValue);
+  return parsed.map(legacy);
 }
 
 export interface StoredReferenceBasis {

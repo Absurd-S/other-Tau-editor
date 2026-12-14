@@ -10,7 +10,11 @@ import { replicaResourceFactSql } from "@tau/database-replication/resource-facts
 import { decodeStoredRow, encodeStoredRow } from "@tau/database-replication/row-encoding";
 import { ReplicaRows, replicaRowsPageSql } from "@tau/database-replication/rows";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { decodeStoredKey, encodeStoredKey } from "@tau/database-replication/stored-values";
+import {
+  decodeStoredKey,
+  decodeStoredNativeValues,
+  encodeStoredKey,
+} from "@tau/database-replication/stored-values";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import type { LogicalRow } from "@tau/db-schema/replication";
 import {
@@ -211,6 +215,10 @@ it("私有行和身份紧凑编码保留旧逻辑版本与SQL类型，损坏字�
     { kind: "null" as const },
   ];
   expect(decodeStoredKey(encodeStoredKey(originalKey))).toEqual(originalKey);
+  for (const bytes of [encodeStoredKey(originalKey), Buffer.from(canonicalJson(originalKey))]) {
+    expect(decodeStoredNativeValues(bytes).map(sqlValue)).toEqual(originalKey);
+    expect(() => decodeStoredNativeValues(bytes.subarray(0, -1))).toThrow();
+  }
   expect(decodeStoredKey(canonicalJson(originalKey))).toEqual(originalKey);
   expect(decodeStoredKey(Buffer.from(canonicalJson(originalKey)))).toEqual(originalKey);
   expect(encodeStoredKey([{ kind: "integer", value: "1" }])).not.toEqual(

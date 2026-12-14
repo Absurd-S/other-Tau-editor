@@ -3,7 +3,7 @@ import {
   readObject,
   readReplicaCheckpointIdentity,
 } from "@tau/db-schema/replication";
-import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
+import { decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
 import type { ReplicaFieldObjects } from "./large-field-transport";
 import { receiveReplicaFieldClosure } from "./large-field-transport";
 import { bytesHash, libraryObjectRoot } from "./objects";
@@ -15,31 +15,31 @@ import {
   readReplicaRollupPage,
   type VerifiedReplicaRollup,
 } from "./rollup-transfer";
-import { decodeStoredKey } from "./stored-values";
+import { decodeStoredNativeValues } from "./stored-values";
 import type { ReplicaEndpoint, ReplicaObjectProvider } from "./transport";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 
 function schema(bytes: Uint8Array): ReplicaSchemaAnnouncement | undefined {
-  const pair = decodeStoredKey(bytes),
+  const pair = decodeStoredNativeValues(bytes),
     [name, payload] = pair;
-  if (pair.length !== 2 || name?.kind !== "text" || payload?.kind !== "blob")
+  if (pair.length !== 2 || typeof name !== "string" || !isReplicaBytes(payload))
     throw new Error("REPLICA_ROLLUP_INVALID: 协议原件结构不符");
-  if (name.value !== "replica_schema_versions") return undefined;
-  const values = decodeStoredKey(Buffer.from(payload.value, "hex")),
+  if (name !== "replica_schema_versions") return undefined;
+  const values = decodeStoredNativeValues(payload),
     [profile, epoch, revision, material] = values;
   if (
     values.length !== 4 ||
-    profile?.kind !== "text" ||
-    epoch?.kind !== "integer" ||
-    revision?.kind !== "integer" ||
-    material?.kind !== "blob"
+    typeof profile !== "string" ||
+    typeof epoch !== "bigint" ||
+    typeof revision !== "bigint" ||
+    !isReplicaBytes(material)
   )
     throw new Error("REPLICA_ROLLUP_INVALID: 规则原件结构不符");
   return {
-    profileHash: profile.value,
-    protocolEpoch: Number(epoch.value),
-    schemaRevision: Number(revision.value),
-    material: Buffer.from(material.value, "hex"),
+    profileHash: profile,
+    protocolEpoch: Number(epoch),
+    schemaRevision: Number(revision),
+    material,
   };
 }
 
