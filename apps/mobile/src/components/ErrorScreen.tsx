@@ -9,6 +9,7 @@ export interface ErrorScreenProps {
   detail?: string;
   /** 开发态堆栈 */
   stack?: string;
+  secondaryAction?: React.ReactNode;
   retryLabel: string;
   onRetry: () => void;
   /** 传入时在顶部渲染带返回的 PageHeader（页面级失败）；不传则全屏安全区居中 */
@@ -20,6 +21,7 @@ export function ErrorScreen({
   description,
   detail,
   stack,
+  secondaryAction,
   retryLabel,
   onRetry,
   onBack,
@@ -45,6 +47,7 @@ export function ErrorScreen({
       >
         {retryLabel}
       </Button>
+      {secondaryAction}
       {stack ? (
         <pre className="bg-surface border-line-1 text-ink-2 font-tau-mono mt-6 max-h-56 w-full overflow-auto rounded-2xl border p-3.5 text-left text-xs leading-relaxed break-words whitespace-pre-wrap">
           {stack}

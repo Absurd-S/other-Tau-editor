@@ -1,3 +1,8 @@
+import { useState } from "react";
+import { Share2 } from "lucide-react";
+import { Button } from "@tau/ui";
+import { MobileConfirmDialog } from "../components/MobileConfirmDialog";
+import { shareStartupLogs } from "../services/tauri";
 import { useShellI18n } from "./shell.i18n";
 import { parseUpgradeRequiredError } from "@tau/shared/upgrade-prompt";
 import { ErrorScreen } from "../components/ErrorScreen";
@@ -56,10 +61,55 @@ export function StartupFailure({
   return (
     <ErrorScreen
       title={t("failure.title")}
+      secondaryAction={<ShareStartupLogs detail={detail || message} />}
       description={message}
       detail={detail}
       retryLabel={t("action.retry")}
       onRetry={onRetry}
     />
+  );
+}
+
+function ShareStartupLogs({ detail }: { detail: string }) {
+  const { t } = useShellI18n();
+  const [state, setState] = useState<"idle" | "confirm" | "sharing" | "failed">("idle");
+
+  const share = async () => {
+    if (state !== "confirm") return;
+    setState("sharing");
+    try {
+      await shareStartupLogs(detail, t("startup.shareLogs"));
+      setState("idle");
+    } catch {
+      setState("failed");
+    }
+  };
+
+  return (
+    <>
+      <Button
+        variant="ghost"
+        icon={Share2}
+        className="mt-2 min-h-11 rounded-full"
+        disabled={state === "sharing"}
+        onClick={() => setState("confirm")}
+      >
+        {t("startup.shareLogs")}
+      </Button>
+      {state === "failed" && (
+        <p role="status" className="text-danger text-tau-meta mt-2">
+          {t("startup.shareFailed")}
+        </p>
+      )}
+      <MobileConfirmDialog
+        open={state === "confirm" || state === "sharing"}
+        loading={state === "sharing"}
+        title={t("startup.shareLogs")}
+        description={t("startup.sharePrivacy")}
+        confirmText={t("startup.continueShare")}
+        onCancel={() => setState("idle")}
+        onConfirm={share}
+      />
+    </>
   );
 }

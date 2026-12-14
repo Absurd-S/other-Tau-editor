@@ -1,6 +1,6 @@
 use super::legacy_history_payload as payload;
 use super::recovery_rows::RecoveryRowStore;
-use rusqlite::{params, types::Value, Connection};
+use rusqlite::{params, types::Value, Connection, OptionalExtension};
 
 const SCHEMA: &str =
     include_str!("../../../../../packages/db-schema/schema/main/14_content_history_versions.sql");
@@ -62,14 +62,6 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), String> {
             "../../../../../packages/db-schema/schema/main/57_recovery_records.sql"
         ))
         .map_err(|e| e.to_string())?;
-        let source: String = conn
-            .query_row(
-                "SELECT source_id FROM library_identity WHERE id=1",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        let archive = RecoveryRowStore::new(conn, &source, &["content_history_versions"])?;
         let rows = conn
             .prepare("SELECT document_id,sequence FROM content_history_versions ORDER BY rowid")
             .and_then(|mut stmt| {
@@ -79,16 +71,29 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), String> {
                 .collect::<Result<Vec<_>, _>>()
             })
             .map_err(|e| e.to_string())?;
-        for (document, sequence) in rows {
-            let component = serde_json::to_string(&[document.clone(), sequence.to_string()])
-                .map_err(|e| e.to_string())?;
-            let record = archive.capture(
-                "content_history_versions",
-                &[Value::Text(document), Value::Integer(sequence)],
-                "legacy-history-payload",
-                &component,
-            )?;
-            archive.verify(&record.id)?;
+        // 旧库可能尚未写过正文，空历史无需资料库身份即可升级表结构。
+        if !rows.is_empty() {
+            let source: String = conn
+                .query_row(
+                    "SELECT source_id FROM library_identity WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or("DB_SCHEMA_MIGRATION_FAILED: 旧正文历史缺少资料库来源，已保留原始数据")?;
+            let archive = RecoveryRowStore::new(conn, &source, &["content_history_versions"])?;
+            for (document, sequence) in rows {
+                let component = serde_json::to_string(&[document.clone(), sequence.to_string()])
+                    .map_err(|e| e.to_string())?;
+                let record = archive.capture(
+                    "content_history_versions",
+                    &[Value::Text(document), Value::Integer(sequence)],
+                    "legacy-history-payload",
+                    &component,
+                )?;
+                archive.verify(&record.id)?;
+            }
         }
     }
     let objects = conn.prepare("SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND (type IN ('view','trigger') OR (type='index' AND tbl_name='content_history_versions')) ORDER BY rowid")

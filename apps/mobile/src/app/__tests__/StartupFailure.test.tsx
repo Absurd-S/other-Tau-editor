@@ -1,6 +1,8 @@
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
+import shell from "../locales/shell.zh-CN.json";
+import common from "../../locales/zh-CN.json";
 import { StartupCodeFailure, StartupFailure } from "../StartupFailure";
 import { mobileLocaleSource } from "../../services/i18n";
 
@@ -15,6 +17,7 @@ async function mount(node: ReactNode) {
 }
 afterEach(async () => {
   await act(async () => root?.unmount());
+  vi.unstubAllGlobals();
   container?.remove();
   root = null;
   container = null;
@@ -65,5 +68,35 @@ it("失败后切换语言保留原始诊断与同一个重试动作", async () =
     expect(onRetry).not.toHaveBeenCalled();
   }
   await act(async () => retry?.click());
+  expect(onRetry).toHaveBeenCalledTimes(1);
+});
+
+it("取消分享不读取日志，确认后才请求系统分享，失败后仍能重试启动", async () => {
+  const invoke = vi.fn().mockRejectedValue(new Error("unavailable"));
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  const onRetry = vi.fn();
+  const detail = "Query returned no rows";
+  const view = await mount(<StartupCodeFailure code="UNKNOWN" detail={detail} onRetry={onRetry} />);
+  const click = async (label: string) => {
+    const button = [...document.querySelectorAll("button")].find(
+      item => item.textContent === label
+    );
+    if (!button) throw new Error(label);
+    await act(async () => button.click());
+  };
+
+  await click(shell["startup.shareLogs"]);
+  await click(common["common.cancel"]);
+  expect(invoke).not.toHaveBeenCalled();
+  await click(shell["startup.shareLogs"]);
+  await click(shell["startup.continueShare"]);
+  expect(invoke.mock.calls[0]?.slice(0, 2)).toEqual([
+    "share_startup_logs",
+    expect.objectContaining({ detail }),
+  ]);
+  expect(view.querySelector('[role="status"]')).not.toBeNull();
+  expect(view.textContent).toContain(detail);
+  expect(onRetry).not.toHaveBeenCalled();
+  await click(shell["action.retry"]);
   expect(onRetry).toHaveBeenCalledTimes(1);
 });

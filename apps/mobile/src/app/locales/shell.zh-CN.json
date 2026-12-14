@@ -1,5 +1,9 @@
 {
   "failure.title": "Tau 没能完成启动",
+  "startup.shareLogs": "分享日志",
+  "startup.sharePrivacy": "将分享启动错误和最近两次运行的日志片段，可能包含文件路径、资料库名称等个人信息。请只发给信任的人。",
+  "startup.continueShare": "继续分享",
+  "startup.shareFailed": "无法打开分享面板，请重试或截屏反馈。",
   "action.retry": "重试",
   "failure.open": "暂时无法打开",
   "failure.pageHint": "请重试，或返回后重新打开。",

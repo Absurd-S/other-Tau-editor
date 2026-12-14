@@ -1,5 +1,9 @@
 {
   "failure.title": "Tau 無法完成啟動",
+  "startup.shareLogs": "分享日誌",
+  "startup.sharePrivacy": "將分享啟動錯誤和最近兩次執行的日誌片段，可能包含檔案路徑、資料庫名稱等個人資訊。請只傳給信任的人。",
+  "startup.continueShare": "繼續分享",
+  "startup.shareFailed": "無法開啟分享面板，請重試或截圖回報。",
   "action.retry": "重試",
   "failure.open": "暫時無法開啟",
   "failure.pageHint": "請重試，或返回後重新開啟。",

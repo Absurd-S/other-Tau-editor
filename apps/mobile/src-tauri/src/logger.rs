@@ -251,18 +251,20 @@ pub fn app_log(level: String, message: String) {
 
 /// 反馈附带的日志：本次 session 尾部 + 上次 session 尾部，gzip 压缩。
 pub(crate) fn collect_feedback_log() -> Vec<u8> {
-    let located = match &*lock() {
-        State::Ready(session) => Some((session.dir.clone(), session.path.clone())),
-        State::Pending(_) => None,
-    };
-    let text = located
-        .map(|(dir, current)| collect_text(&dir, &current))
-        .unwrap_or_default();
+    let text = recent_log_text();
     gzip(if text.is_empty() {
         EMPTY_LOG_NOTICE
     } else {
         &text
     })
+}
+
+pub(crate) fn recent_log_text() -> String {
+    let (dir, current) = match &*lock() {
+        State::Ready(session) => (session.dir.clone(), session.path.clone()),
+        State::Pending(queue) => return queue.iter().map(String::as_str).collect(),
+    };
+    collect_text(&dir, &current)
 }
 
 fn collect_text(dir: &Path, current: &Path) -> String {

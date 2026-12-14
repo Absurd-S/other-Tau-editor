@@ -488,6 +488,44 @@ fn native_capture_tables_upgrade_atomically_and_preserve_pending_replication_byt
 }
 
 #[test]
+fn empty_legacy_history_upgrades_without_identity_but_unattributed_payload_is_preserved() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE library_identity(id INTEGER PRIMARY KEY,source_id TEXT);
+      CREATE TABLE content_history_versions(document_id TEXT,sequence INTEGER,version_key TEXT,
+        previous_key TEXT,target_key TEXT,checkpoint INTEGER,metadata TEXT,payload BLOB,
+        payload_codec TEXT,retired INTEGER,PRIMARY KEY(document_id,sequence));
+      INSERT INTO content_history_versions VALUES('doc',1,'base',NULL,NULL,1,'{}',x'0102','raw',0);").unwrap();
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(content_history::migrate(&tx).is_err());
+    }
+    assert_eq!(
+        conn.query_row(
+            "SELECT hex(payload) FROM content_history_versions",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "0102"
+    );
+    conn.execute("DELETE FROM content_history_versions", [])
+        .unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    content_history::migrate(&tx).unwrap();
+    tx.commit().unwrap();
+    assert!(!conn
+        .prepare("SELECT id,state FROM content_history_versions")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    assert!(!conn
+        .prepare("SELECT 1 FROM library_identity")
+        .unwrap()
+        .exists([])
+        .unwrap());
+}
+
+#[test]
 fn historical_resource_upgrade_rolls_back_without_changing_archive_or_pending_events() {
     let conn = Connection::open_in_memory().unwrap();
     ensure_main_schema(&conn).unwrap();

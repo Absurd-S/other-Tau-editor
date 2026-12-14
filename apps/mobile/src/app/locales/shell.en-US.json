@@ -1,5 +1,9 @@
 {
   "failure.title": "Tau could not finish starting",
+  "startup.shareLogs": "Share logs",
+  "startup.sharePrivacy": "The startup error and excerpts from the last two sessions may include personal information such as file paths and library names. Only share them with someone you trust.",
+  "startup.continueShare": "Continue sharing",
+  "startup.shareFailed": "Unable to open the share sheet. Try again or send a screenshot.",
   "action.retry": "Retry",
   "failure.open": "Unable to open right now",
   "failure.pageHint": "Try again, or go back and reopen it.",
