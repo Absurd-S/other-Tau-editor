@@ -22,6 +22,7 @@ import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { trackLibraryRequest } from "./ipc-requests";
 
 interface Access {
+  onMissingSession?(): void;
   diagnostics?: ReplicaDiagnostics;
   resolve?(reference: string): Promise<string | undefined>;
   request<T>(request: object): Promise<T>;
@@ -313,6 +314,12 @@ async function receiveMobilePdfSessions(
         continue;
       }
       const log = await sessionRecords(access, id, revision, recordsRevision);
+      if (size === null && !Object.keys(log).length) {
+        // 没有可投影的历史，等目录、文件或记录变化后再检查。
+        if (witnessed !== undefined) cache.set(id, witnessed);
+        after = id;
+        continue;
+      }
       const stamp = (value: string) =>
         recordsRevision === undefined
           ? bytesHash(
@@ -376,6 +383,13 @@ export async function prepareMobilePdfSessions(
       seen.add(id);
       access.check();
       const observed = page.targets?.[id];
+      // 只放行分页时已确认缺失的文件，读取期间消失仍由原件校验拦截。
+      if (observed?.size === null) {
+        access.onMissingSession?.();
+        cache?.delete(id);
+        after = id;
+        continue;
+      }
       if (observed && cache?.get(id) === observed.revision) {
         after = id;
         continue;

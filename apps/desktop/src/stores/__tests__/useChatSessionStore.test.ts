@@ -3,6 +3,7 @@
  * 目录命令与 pi 会话命令都 mock，只测 store 的编排与状态。
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Role } from "@/constants";
 import type { ChatSessionInsert, ChatSessionRow } from "@/types/chat-session";
 import useChatSessionStore, {
   bucketOfChatScope,
@@ -106,6 +107,22 @@ beforeEach(() => {
 });
 
 describe("新对话首发登记", () => {
+  it("缺失历史不缓存为空对话，文件恢复后能重新读取原消息", async () => {
+    seedCatalog([row({ id: "pending" })]);
+    const store = useChatSessionStore.getState();
+    await store.loadBucket(MAIN);
+    vi.mocked(piSessionTranscript)
+      .mockResolvedValueOnce({ ok: true, historyMissing: true })
+      .mockResolvedValueOnce({
+        ok: true,
+        messages: [{ clientId: "answer", role: Role.Assistant, content: "恢复的回答" }],
+      });
+    expect((await store.openChat("pending"))?.historyMissing).toBe(true);
+    const recovered = await store.openChat("pending");
+    expect(recovered?.messages[0].content).toBe("恢复的回答");
+    expect(recovered?.historyMissing).toBeUndefined();
+  });
+
   it("同步重载使迟到投影作废，恢复的同 ID 对话仍可打开", async () => {
     seedCatalog([row({ id: "restore" })]);
     const store = useChatSessionStore.getState();

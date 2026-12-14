@@ -175,6 +175,7 @@ export const adoptTranscript = (
   messages: ChatSessionMessage[]
 ): ChatMessage => ({
   ...current,
+  historyMissing: undefined,
   messages: messages.map((message, index) => {
     const previous = current.messages[index];
     if (!previous?.clientId || previous.role !== message.role) return message;

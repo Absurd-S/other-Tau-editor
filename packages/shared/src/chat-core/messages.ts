@@ -230,6 +230,7 @@ export interface ChatSessionRecord {
   source?: ChatSessionSource;
   /** 相对会话目录的 JSONL 文件名；草稿（尚未登记）为空 */
   sessionFile?: string;
+  historyMissing?: boolean;
   /** 聊天场景（main-chat / pdf-chat / …）与所属对象 */
   scope?: string;
   domainRef?: string | null;

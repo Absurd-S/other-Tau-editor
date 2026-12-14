@@ -22,6 +22,7 @@ interface Attempt {
   at: number;
   plugins?: readonly string[];
   error?: string;
+  missingSessions?: number;
   leave?: () => void;
   confirming?: boolean;
 }
@@ -29,7 +30,7 @@ interface ActivationActions {
   enable(
     id: string,
     plugins?: readonly string[]
-  ): Promise<{ registration?: { enabled: boolean } } | undefined>;
+  ): Promise<{ registration?: { enabled: boolean }; missingSessions?: number } | undefined>;
   stop(id: string): Promise<unknown>;
 }
 
@@ -61,7 +62,7 @@ export function useSyncActivation(owner: string, actions: ActivationActions) {
         return;
       }
       if (result.registration?.enabled) {
-        change({ ...base, phase: "success" });
+        change({ ...base, phase: "success", missingSessions: result.missingSessions });
         return;
       }
       const leave = job.phase === "stopping" && job.leave;

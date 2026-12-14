@@ -117,7 +117,7 @@ describe("piChatRuntime settled 投影回写与标题", () => {
     ]);
     expect(container.current.title).toBe(title);
     expect(piChatRuntime.ensureConversation(key, baseChat(), deps)).toBe(container);
-    expect(piChatRuntime.dequeueMessage(key)).toEqual(queued);
+    expect(piChatRuntime.dequeueMessage(key)).toEqual({ content: queued });
     expect(mocks.listeners.has(sessionId)).toBe(true);
     expect(deps.settle).not.toHaveBeenCalled();
     expect(deps.generateTitle).not.toHaveBeenCalled();
@@ -167,7 +167,7 @@ describe("piChatRuntime settled 投影回写与标题", () => {
     piChatRuntime.setPending(key, false);
     await flush();
     expect(container.current.messages.at(-1)?.content).toBe("远端完成");
-    expect(piChatRuntime.dequeueMessage(key)).toEqual(queued);
+    expect(piChatRuntime.dequeueMessage(key)).toEqual({ content: queued });
   });
   it("删除后迟到的投影不再发布", async () => {
     const waiting = deferred<ChatSessionMessage[] | null>();

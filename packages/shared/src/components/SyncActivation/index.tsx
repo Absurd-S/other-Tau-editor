@@ -317,6 +317,11 @@ export function ActivationPanel({
           )}
         </p>
       )}
+      {!!job.missingSessions && (
+        <p role="status" className="text-ink-2 text-tau-meta mt-3 leading-relaxed">
+          {t("missingSessions", { count: job.missingSessions })}
+        </p>
+      )}
       {job.error && (
         <div
           role="alert"

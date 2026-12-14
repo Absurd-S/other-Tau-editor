@@ -162,6 +162,7 @@ async function changeControl(
   signal?: AbortSignal
 ): Promise<MainReplicaControlStatus> {
   const { request } = input;
+  let missingSessions = 0;
   const conflict = () =>
     new Error("REPLICA_REGISTRATION_CONFLICT: 启停意图已变化，请读取当前状态后重试");
   if (
@@ -247,6 +248,9 @@ async function changeControl(
         let preparing = true;
         saved = await requestMobileReplicaRegistration({
           ...input,
+          onMissingSession: () => {
+            missingSessions++;
+          },
           trace,
           onProgress: progress => {
             if (progress.stage === "registering") preparing = false;
@@ -296,5 +300,6 @@ async function changeControl(
     // 普通后台是唯一宿主入口；暂停后原生捕获继续保留本机写入。
     if (changed) notifyReplicaIntent(input.context.database);
   }
-  return readMobileReplicaControl(input);
+  const status = await readMobileReplicaControl(input);
+  return missingSessions ? { ...status, missingSessions } : status;
 }

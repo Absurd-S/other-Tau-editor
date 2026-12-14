@@ -18,6 +18,7 @@
   "prompt.summarizeWhole": "總結這篇",
   "prompt.keyPoints": "列出重點",
   "prompt.review": "出幾道問答題幫我複習",
+  "error.missingHistory": "此對話的歷史記錄尚未復原，暫時無法繼續對話。",
   "error.load": "對話讀取失敗",
   "error.create": "對話建立失敗",
   "error.check": "前往檢查",

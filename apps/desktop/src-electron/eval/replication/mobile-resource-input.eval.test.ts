@@ -221,6 +221,9 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
     string,
     unknown
   >;
+  db.exec(
+    "INSERT INTO chat_session(id,scope,session_file,cwd,create_time,update_time) VALUES('unavailable','main-chat','unavailable.jsonl','',1,2)"
+  );
   db.close();
   const openPort = () =>
     nativeResourcePort(directory, join(directory, "native.log"), {
@@ -435,7 +438,15 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
     expect(readFileSync(sessionPath)).toEqual(sessionBytes);
     await port.close();
     port = openPort();
-    const registered = await requestMobileReplicaRegistration(input);
+    let missing = 0;
+    const registered = await requestMobileReplicaRegistration({
+      ...input,
+      onMissingSession: () => {
+        missing++;
+      },
+    });
+    expect(missing).toBe(1);
+    expect(existsSync(join(directory, "sessions/library/unavailable.jsonl"))).toBe(false);
     const current = new Database(file, { readonly: true });
     try {
       expect(current.prepare("SELECT * FROM pdfs WHERE id=90").safeIntegers(true).get()).toEqual(
@@ -452,6 +463,15 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           id: string;
           material: string;
         }[];
+      expect(
+        current
+          .prepare("SELECT session_file FROM chat_session WHERE id='unavailable'")
+          .pluck()
+          .get()
+      ).toBe("unavailable.jsonl");
+      expect(
+        current.prepare("SELECT id FROM chat_session_records WHERE session_id='unavailable'").all()
+      ).toEqual([]);
       const accepted = materials();
       const log = readSessionLog(
         Object.fromEntries(accepted.map(row => [row.id, JSON.parse(row.material)]))

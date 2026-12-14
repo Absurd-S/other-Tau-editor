@@ -46,6 +46,7 @@ import { emitMemorySourceChanged, setMemoryForeground } from "./assistant-memory
 import { emitAgentRunEnded } from "./agent-run-events";
 import userSettingModule from "./user-setting";
 import databaseModule from "./database";
+import { replicaDatabaseProfile } from "./database-replication/managed";
 import { getLocalContentRuntime } from "./content-runtime/composition";
 import whiteboardDocumentsModule from "./whiteboard-documents";
 import PathUtil from "../utils/PathUtil";
@@ -125,7 +126,7 @@ import { RemotePiSession } from "./agent-runtime/session";
 import type { AgentSessionTarget } from "./agent-runtime/bindings";
 import type { AgentMethodContext } from "@tau/plugins/agent-peer";
 import { spawnElectronAgentRuntime } from "./agent-runtime/electron-process";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, statSync } from "node:fs";
 import { PiSessionAccess, canonicalSessionPath } from "./pi-session-access";
 import { PiSubagentHost } from "./pi-subagents/host";
 import type { PiPermissionScope } from "./pi-permission-scope";
@@ -740,6 +741,8 @@ class PiSessionHostModule {
     ipcMain.handle("pi-session:transcript", async (_event, location: PiSessionLocation) =>
       PiSessionHostModule.guard(async () => {
         const { file, sessionDir } = await PiSessionHostModule.locate(location);
+        if ("sessionFile" in location && file && missingReplicaHistory(sessionDir, file))
+          return { historyMissing: true };
         return readChatTranscript(file, sessionDir);
       })
     );
@@ -1177,6 +1180,13 @@ class PiSessionHostModule {
             : request.sessionFile
               ? resolveSessionFile(sessionDir, request.sessionFile)
               : undefined);
+      if (
+        sessionDir &&
+        sessionFile &&
+        request.sessionFile &&
+        missingReplicaHistory(sessionDir, sessionFile)
+      )
+        throw new Error("此对话的历史记录尚未恢复，暂时无法继续对话");
       const conflict = resolveFileConflict(PiSessionHostModule.states(), sessionFile);
       if ("reject" in conflict) throw new Error(conflict.reject);
       await Promise.all(conflict.dispose.map(id => PiSessionHostModule.disposeSession(id)));
@@ -2306,3 +2316,10 @@ async function readPromptImage(
 }
 
 export default PiSessionHostModule;
+
+// 已接管的目录可能先于历史到达，不能让 SDK 用空文件头占据原路径。
+function missingReplicaHistory(sessionDir: string, file: string) {
+  if (lstatSync(file, { throwIfNoEntry: false })) return false;
+  const database = databaseModule.getDatabase(basename(sessionDir) + ".db");
+  return !!database && !!replicaDatabaseProfile(database);
+}

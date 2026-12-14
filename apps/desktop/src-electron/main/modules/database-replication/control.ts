@@ -147,6 +147,7 @@ export async function setDesktopReplicaControl(
 
 async function changeControl(input: ControlChange): Promise<MainReplicaControlStatus> {
   const { request } = input;
+  let missingSessions = 0;
   const trace = activationDiagnostics();
   trace?.phase("lock");
   if (
@@ -282,6 +283,9 @@ async function changeControl(input: ControlChange): Promise<MainReplicaControlSt
         progress({ stage: "preparing" });
         const requested = await requestDesktopReplicaRegistration({
           ...input,
+          onMissingSession: () => {
+            missingSessions++;
+          },
           enrollment: { initialization: "create", providerId: request.providerId },
           check,
           onProgress: progress,
@@ -346,5 +350,6 @@ async function changeControl(input: ControlChange): Promise<MainReplicaControlSt
     release?.();
     if (preparing) input.host.reportPreparation(input.name, undefined);
   }
-  return readDesktopReplicaControl(input);
+  const status = await readDesktopReplicaControl(input);
+  return missingSessions ? { ...status, missingSessions } : status;
 }

@@ -10,6 +10,10 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import { useMemoizedFn } from "ahooks";
+import { on } from "@/electron";
+import { getDatabaseConnection } from "@/services/command-context";
+import { getChatDatabase } from "@/services/chatDatabase";
+import type { DatabaseReplicaNotice } from "../../shared/database-reads";
 import type { ChatMessage } from "@/types";
 import useChatSessionStore, {
   ChatBucketStatus,
@@ -81,10 +85,26 @@ export function useScopedChat(bucket: ChatBucketRef, options: UseScopedChatOptio
     else useChatSessionStore.getState().setCurrent(bucket, id);
   });
 
-  // 选中了已登记但还没打开的对话：读投影
+  // 文件补回时即使消息数不变，也要重新读取当前缺失的对话。
+  const needsHistory = !opened || opened.historyMissing === true;
   useEffect(() => {
-    if (row && !opened) void useChatSessionStore.getState().openChat(row.id);
-  }, [row, opened]);
+    if (!row || !needsHistory) return;
+    const databaseName = getChatDatabase();
+    const read = () => void useChatSessionStore.getState().openChat(row.id);
+    const unsubscribe = on(
+      "database:replica-committed",
+      (_event, notice: DatabaseReplicaNotice) => {
+        if (
+          notice.tables.includes("chat_session") &&
+          databaseName === getChatDatabase() &&
+          notice.connectionId === getDatabaseConnection(databaseName)?.connectionId
+        )
+          read();
+      }
+    );
+    read();
+    return unsubscribe;
+  }, [row, needsHistory]);
 
   // 选中项失效（被删、属于别的库、旧版本的 id）：列表加载完后退回新对话
   const loaded = status === ChatBucketStatus.SUCCESS || status === ChatBucketStatus.FAIL;

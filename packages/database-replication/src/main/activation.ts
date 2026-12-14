@@ -100,7 +100,12 @@ export class ReplicaActivations {
     for (;;) {
       host.check();
       const runtime = host.status();
-      if (runtime.checkpointPublished) return host.read();
+      if (runtime.checkpointPublished) {
+        const status = await host.read();
+        return result.missingSessions
+          ? { ...status, missingSessions: result.missingSessions }
+          : status;
+      }
       if (signal.aborted) {
         if (!saved.enabled) return result;
         return host.set({ enabled: false, providerId: saved.providerId, intentId: saved.intentId });

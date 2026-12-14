@@ -232,6 +232,7 @@ export async function requestMobileReplicaRegistration(
     readonly trace?: ActivationTrace;
     readonly enrollment: MainReplicaEnrollment;
     readonly onProgress?: ReplicaProgressListener;
+    readonly onMissingSession?: () => void;
     readonly registrations?: ReplicaRegistrations;
     readonly policies?: (
       catalog: readonly TableDefinition[]
@@ -633,6 +634,7 @@ export async function requestMobileReplicaRegistration(
     trace.location = undefined;
     trace.stage = "preparing-sessions";
     await prepareMobilePdfSessions({
+      onMissingSession: input.onMissingSession,
       check,
       request: request => requestPdf("replica_pdf_sessions", { source: sourceId, request }),
       resource: reference =>

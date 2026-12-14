@@ -26,6 +26,7 @@
   "contentFailedHint": "Some documents failed the sync check. You can keep editing and saving locally, then retry sync later.",
   "failedHint": "Your local data is safe. Check the error and try again.",
   "success": "Incremental sync is on",
+  "missingSessions": "Local history files were missing for {{count}} chats during setup. These chats remain listed and will be available when their history arrives.",
   "ready": "You can edit now or pair another device. Attachments will sync in the background.",
   "retry": "Retry",
   "settings": "Sync settings",

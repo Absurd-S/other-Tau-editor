@@ -826,6 +826,20 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
       check: () => undefined,
     };
     const rawRow = db.prepare("SELECT * FROM chat_session").get();
+    renameSync(path, path + ".saved");
+    let missing = 0;
+    await prepareLegacyMediaSessionLogs(db, {
+      ...replicaFilePreparation(db, input.check),
+      source: "pdf-log-source",
+      onMissingSession: () => {
+        missing++;
+      },
+    });
+    expect(missing).toBe(1);
+    expect(existsSync(path)).toBe(false);
+    expect(db.prepare("SELECT * FROM chat_session").get()).toEqual(rawRow);
+    expect(db.prepare("SELECT * FROM chat_session_records").all()).toEqual([]);
+    renameSync(path + ".saved", path);
     db.exec(
       "CREATE TEMP TRIGGER fail_session_material BEFORE INSERT ON chat_session_records WHEN json_extract(NEW.material,'$.kind')='entry' BEGIN SELECT RAISE(ABORT,'session material fault');END"
     );

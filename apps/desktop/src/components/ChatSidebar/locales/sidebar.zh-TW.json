@@ -51,6 +51,7 @@
   "message.deleteHint": "刪除後無法復原。",
   "message.fileFailed": "無法開啟檔案",
   "error.request": "請求失敗",
+  "error.missingHistory": "此對話的歷史記錄尚未復原，暫時無法繼續對話。",
   "error.tree": "讀取對話分支失敗",
   "error.history": "修改對話記錄失敗",
   "error.send": "傳送失敗",

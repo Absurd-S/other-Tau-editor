@@ -18,6 +18,7 @@
   "prompt.summarizeWhole": "Summarize this content",
   "prompt.keyPoints": "List the key points",
   "prompt.review": "Ask me a few review questions",
+  "error.missingHistory": "You can continue this chat once its history is restored.",
   "error.load": "Failed to load chat",
   "error.create": "Failed to create chat",
   "error.check": "Check settings",

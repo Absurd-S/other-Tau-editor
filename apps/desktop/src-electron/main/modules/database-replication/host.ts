@@ -665,24 +665,25 @@ export class DesktopReplicaHost {
         );
       }
 
+      const notifyProjection = (table: string) =>
+        this.notify({
+          ...connection,
+          tables: [table],
+          revision: String(
+            driver.db
+              .prepare("SELECT revision FROM replica_state WHERE id='main'")
+              .safeIntegers(true)
+              .pluck()
+              .get()
+          ),
+        });
       const resources =
         hasResources && registration.resourceDirectory
           ? new ReplicaResourceFiles(
               store,
               registration.resourceDirectory,
               provider,
-              () =>
-                this.notify({
-                  ...connection,
-                  tables: ["resource_local_files"],
-                  revision: String(
-                    driver.db
-                      .prepare("SELECT revision FROM replica_state WHERE id='main'")
-                      .safeIntegers(true)
-                      .pluck()
-                      .get()
-                  ),
-                }),
+              () => notifyProjection("resource_local_files"),
               undefined,
               registration.canIdlePrefetch
             )
@@ -837,6 +838,7 @@ export class DesktopReplicaHost {
                   await import("../content-runtime/file-source-input");
                 const current = replicaDatabaseConnection(database);
                 const preparation = replicaFilePreparation(current, check);
+                let restored = false;
                 await resources.readBatch(async () => {
                   await captureMediaSessionLogs(
                     current,
@@ -853,10 +855,18 @@ export class DesktopReplicaHost {
                     read: reference => readSessionResource(resources, reference, preparation.check),
                     install: async (path, before, after, currentCheck) => {
                       const { default: sessions } = await import("../pi-session-host");
-                      return sessions.receiveSessionFile(path, before, after, currentCheck);
+                      const installed = await sessions.receiveSessionFile(
+                        path,
+                        before,
+                        after,
+                        currentCheck
+                      );
+                      if (installed && !before) restored = true;
+                      return installed;
                     },
                   });
                 }, preparation.check);
+                if (restored) notifyProjection("chat_session");
               }
               return progress;
             }),

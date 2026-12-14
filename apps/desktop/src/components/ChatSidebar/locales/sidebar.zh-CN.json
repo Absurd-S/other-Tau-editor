@@ -51,6 +51,7 @@
   "message.deleteHint": "删除后无法恢复。",
   "message.fileFailed": "无法打开文件",
   "error.request": "请求失败",
+  "error.missingHistory": "此对话的历史记录尚未恢复，暂时无法继续对话。",
   "error.tree": "读取对话分支失败",
   "error.history": "修改对话历史失败",
   "error.send": "发送失败",

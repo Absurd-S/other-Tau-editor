@@ -312,11 +312,11 @@ export function piSessionDispose(sessionId: string): Promise<Outcome> {
 
 /**
  * 读对话内容（M4）：会话文件当前叶子路径 → 桌面展示消息。纯读，不起 pi 会话。
- * 文件尚不存在（首轮没等到回答 pi 不落盘）返回空数组。
+ * 增量库的会话文件尚未恢复时返回 historyMissing。
  */
 export function piSessionTranscript(
   location: PiSessionLocation
-): Promise<Outcome & Partial<Pick<ChatMessage, "messages" | "compaction">>> {
+): Promise<Outcome & Partial<Pick<ChatMessage, "messages" | "compaction" | "historyMissing">>> {
   return invoke("pi-session:transcript", location);
 }
 

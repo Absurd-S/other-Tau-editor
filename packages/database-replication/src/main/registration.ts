@@ -52,6 +52,8 @@ export interface MainReplicaRegistration {
   readonly dataScope?: ReplicaDataScope;
 }
 export interface MainReplicaControlStatus {
+  /** 仅本次启用时发现的缺失会话文件数。 */
+  readonly missingSessions?: number;
   readonly pluginStorage?: PluginStorageReadiness;
   readonly registration?: Pick<
     ReplicaRegistration,

@@ -511,6 +511,14 @@ const ChatContainer = forwardRef<ChatContainerHandle, ChatContainerProps>(
       return null;
     }
 
+    if (currentChat.historyMissing) {
+      return (
+        <p role="status" className="text-ink-2 text-tau-body p-4">
+          {t("error.missingHistory")}
+        </p>
+      );
+    }
+
     const supportFile = true;
 
     const coreMessages: CoreChatMessageType[] = visibleMessages.map((message, index) => {

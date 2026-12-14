@@ -48,6 +48,7 @@
   "message.deleteHint": "This cannot be undone.",
   "message.fileFailed": "Unable to open file",
   "error.request": "Request failed",
+  "error.missingHistory": "You can continue this chat once its history is restored.",
   "error.tree": "Failed to read chat branches",
   "error.history": "Failed to edit chat history",
   "error.send": "Failed to send",

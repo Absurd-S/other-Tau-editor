@@ -369,7 +369,7 @@ const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
           const identity = chatIdentity(id, databaseName);
           if (deletedChats.has(identity)) return undefined;
           const existing = get().opened[id];
-          if (existing) return existing;
+          if (existing && !existing.historyMissing) return existing;
           const row = findRow(id);
           if (!row) return undefined;
           const outcome = await piSessionTranscript({
@@ -387,8 +387,10 @@ const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
           }
           // 读投影期间运行时可能已经发布过（后台轮次）：以已发布的为准
           const current = get().opened[id];
-          if (current) return current;
+          if (current && (!current.historyMissing || !outcome.ok || !outcome.messages))
+            return current;
           const chat = {
+            historyMissing: outcome.historyMissing,
             ...rowToChat(findRow(id) ?? row, outcome.messages ?? []),
             compaction: outcome.compaction,
           };

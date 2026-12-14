@@ -57,6 +57,7 @@ export async function prepareLegacyMediaSessionLogs(
   db: Database.Database,
   input: Parameters<typeof prepareReplicaFileSource>[1] & {
     readonly source: string;
+    readonly onMissingSession?: () => void;
     readonly read?: (reference: string) => Promise<Uint8Array>;
   }
 ): Promise<{ prepared: number }> {
@@ -176,11 +177,12 @@ async function prepareMediaSessionLogs(
         observed = lstatSync(path, { bigint: true });
       } catch (error) {
         if (
-          cache &&
           (error as NodeJS.ErrnoException).code === "ENOENT" &&
           (!sessionIds ||
             db.prepare("SELECT 1 FROM chat_session_records WHERE session_id=? LIMIT 1").get(id))
         ) {
+          input.onMissingSession?.();
+          cache?.delete(id);
           after = id;
           continue;
         }

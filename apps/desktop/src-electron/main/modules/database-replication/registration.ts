@@ -158,6 +158,7 @@ type RegistrationInput = {
   readonly enrollment: MainReplicaEnrollment;
   readonly activation?: AbortSignal;
   readonly onProgress?: ReplicaProgressListener;
+  readonly onMissingSession?: () => void;
   readonly registrations: Pick<ReplicaRegistrations, "request">;
   readonly check: () => void;
   readonly policies?: (
@@ -380,6 +381,7 @@ async function register(input: RegistrationInput): Promise<ReplicaRegistration> 
           .get()
       )
         await prepareLegacyMediaSessionLogs(database, {
+          onMissingSession: input.onMissingSession,
           ...replicaFilePreparation(input.database, check),
           source: sourceId,
         });
