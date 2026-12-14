@@ -9,10 +9,10 @@ import {
   type SqlValue,
 } from "@tau/db-schema/replication";
 import type Database from "better-sqlite3";
-import { isReplicaBytes } from "./bytes";
+import { Buffer, isReplicaBytes } from "./bytes";
 import { quoteIdentifier } from "./catalog";
 import { ChunkedBlobVerifier } from "./chunked-blobs";
-import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
+import type { NativeScalar, ReplicaDriver } from "./driver";
 import { validateReplicaHierarchies } from "./hierarchy";
 import { LocalRows } from "./local-rows";
 import { bindValue, type IdentityBinding, PhysicalRows } from "./physical";
@@ -62,37 +62,55 @@ export function normalizedMaterializedValues(
   return canonicalJson(table.columns.map(column => values.get(column.name)));
 }
 
-/** 增列会给新字段补入不同的历史时钟。仅当原行和回放行按整组 codec 核对相等时才沿用原编码。 */
-export function equivalentReplicaUpdates(
+/** 在无触发器的规划镜像里保留等价编码，避免升级解包时夹带无关的业务列写入。 */
+export function preserveUpgradeEncoding(
   db: Database.Database,
+  mirror: ReplicaDriver,
   profile: ReplicationProfile,
   codecs: ReplicaCodecs,
-  changes: readonly CapturedRow[]
-): boolean {
-  return changes.every(change => {
-    if (change.operation !== "update") return false;
+  changeset: Buffer
+) {
+  let restored = false;
+  for (const change of mirror.inspect(changeset)) {
+    if (change.operation !== "update") continue;
     const table = profile.tables.find(table => table.name === change.table);
-    if (!table) return false;
-    const keys = table.primaryKey.map(
-      key => change.oldValues[table.columns.findIndex(column => column.name === key)]
+    if (!table) continue;
+    const groups = table.fields.filter(
+      field => field.jsonReferences || (field.codec && codecs[field.codec]?.normalizeSql)
     );
-    if (keys.some(value => value === undefined)) return false;
-    const original = db
-      .prepare(
-        `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(key => quoteIdentifier(key) + " IS ?").join(" AND ")}`
-      )
-      .get(...keys) as Record<string, NativeScalar> | undefined;
-    if (!original) return false;
+    if (!groups.length) continue;
+    const index = (name: string) => table.columns.findIndex(column => column.name === name);
+    const keys = table.primaryKey.map(key => change.oldValues[index(key)]);
+    if (keys.some(value => value === undefined)) continue;
+    const name = quoteIdentifier(table.name);
+    const where = table.primaryKey.map(key => quoteIdentifier(key) + " IS ?").join(" AND ");
+    const original = db.prepare(`SELECT * FROM ${name} WHERE ${where}`).get(...keys) as
+      | Record<string, NativeScalar>
+      | undefined;
+    if (!original) continue;
     const before = table.columns.map(column => sqlValue(original[column.name] ?? null));
-    const after = before.map((value, i) => {
-      const next = change.newValues[i];
-      return next === undefined ? value : sqlValue(next);
-    });
-    return (
-      normalizedMaterializedValues(table, codecs, before) ===
-      normalizedMaterializedValues(table, codecs, after)
+    const after = before.map((value, i) =>
+      change.newValues[i] === undefined ? value : sqlValue(change.newValues[i])
     );
-  });
+    const expected = normalizedMaterializedValues(table, codecs, after);
+    const columns: string[] = [];
+    for (const group of groups) {
+      const changed = group.columns.filter(column => change.newValues[index(column)] !== undefined);
+      if (!changed.length) continue;
+      const candidate = after.slice();
+      for (const column of changed) candidate[index(column)] = before[index(column)];
+      if (normalizedMaterializedValues(table, codecs, candidate) !== expected) continue;
+      for (const column of changed) after[index(column)] = before[index(column)];
+      columns.push(...changed);
+    }
+    if (!columns.length) continue;
+    const assignments = columns.map(column => quoteIdentifier(column) + "=?").join(",");
+    mirror.db
+      .prepare(`UPDATE ${name} SET ${assignments} WHERE ${where}`)
+      .run(...columns.map(column => original[column]), ...keys);
+    restored = true;
+  }
+  return restored ? mirror.take() : changeset;
 }
 
 function sameScalar(expected: NativeScalar, actual: NativeScalar) {

@@ -122,7 +122,7 @@ import {
   assertMaterializedScope,
   auditStoredReplicaFacts,
   normalizedMaterializedValues,
-  equivalentReplicaUpdates,
+  preserveUpgradeEncoding,
 } from "./materialized-audit";
 import {
   compactReplicaImmutableRows,
@@ -3952,7 +3952,16 @@ export class ReplicaStore {
           : undefined;
         if (local) throw new LocalAdoptionRequired(local);
       }
-      const changeset = result.driver.take();
+      let changeset = result.driver.take();
+      if (state.profile_hash !== this.profile.hash && !adoption && changeset.length) {
+        changeset = preserveUpgradeEncoding(
+          this.driver.db,
+          mirror,
+          this.profile,
+          this.codecs,
+          changeset
+        );
+      }
       const adoptedKeys = new Set(adoption?.bindings.map(binding => binding.ref.key));
       const acceptedAdoptions = new Set(
         adoption
@@ -4005,18 +4014,6 @@ export class ReplicaStore {
           unchangedAdmissions = verified.snapshot();
         }
       }
-      // 已审计的用户事实不因编码不同而重写，提交时仍逐行核对物化结果。
-      const retainEncoding =
-        state.profile_hash !== this.profile.hash &&
-        !adoption &&
-        !this.#unknownState?.materializable &&
-        changeset.length > 0 &&
-        equivalentReplicaUpdates(
-          this.driver.db,
-          this.profile,
-          this.codecs,
-          mirror.inspect(changeset)
-        );
       this.#prepared.set(token, {
         unchangedAdmissions,
         stamp: before,
@@ -4030,7 +4027,7 @@ export class ReplicaStore {
               }
             : plan,
         bindings: result.bindings,
-        changeset: retainEncoding ? Buffer.alloc(0) : changeset,
+        changeset,
         rowsChanged,
         outcomesChanged,
         scope: new Set([...current, ...plan.rows].map(row => referenceKey(row.ref))),
