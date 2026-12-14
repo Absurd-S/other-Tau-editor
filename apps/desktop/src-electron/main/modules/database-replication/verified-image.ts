@@ -34,12 +34,13 @@ export function verifiedReplicaImage(
   scope: string,
   context: string,
   operation: "read" | "save",
-  readPages: (buffer: Buffer, firstPage: number) => void
+  readPages: (buffer: Buffer, firstPage: number) => void,
+  evidence?: { tail?: string }
 ): boolean | "day-changed" {
   if (db.memory || !db.name) return false;
   if (!db.inTransaction)
     return db.transaction(() =>
-      verifiedReplicaImage(app, db, scope, context, operation, readPages)
+      verifiedReplicaImage(app, db, scope, context, operation, readPages, evidence)
     )();
   try {
     const schema = temporarySchema(db);
@@ -51,7 +52,7 @@ export function verifiedReplicaImage(
     if (
       operation === "read" &&
       (!Array.isArray(previous) ||
-        previous.length !== 2 ||
+        (previous.length !== 2 && (previous.length !== 3 || typeof previous[2] !== "string")) ||
         typeof previous[0] !== "string" ||
         !previous[0] ||
         typeof previous[1] !== "string")
@@ -59,6 +60,7 @@ export function verifiedReplicaImage(
       return false;
     // 用回执原日期核对摘要，日期本身损坏也不能跳过刷新。
     const savedDay: string = Array.isArray(previous) ? previous[0] : context;
+    const tail: string | undefined = Array.isArray(previous) ? previous[2] : evidence?.tail;
     const pages = Number(db.pragma("main.page_count", { simple: true }));
     const pageSize = Number(db.pragma("main.page_size", { simple: true }));
     const chunkSize = 1024 * 1024;
@@ -72,6 +74,7 @@ export function verifiedReplicaImage(
         schema,
       ])
     );
+    if (tail !== undefined) hash.update(JSON.stringify(["publication-tail", tail]));
     const buffer = Buffer.allocUnsafe(chunkSize);
     const batch = chunkSize / pageSize;
     for (let first = 1; first <= pages; first += batch) {
@@ -82,12 +85,17 @@ export function verifiedReplicaImage(
     const digest = hash.digest("hex");
     if (Array.isArray(previous)) {
       if (previous[1] !== digest) return false;
+      if (evidence) evidence.tail = tail;
       return savedDay === context ? true : "day-changed";
     }
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const temp = join(folder, randomUUID());
     try {
-      writeFileSync(temp, JSON.stringify([context, digest]), { flag: "wx", mode: 0o600 });
+      writeFileSync(
+        temp,
+        JSON.stringify(tail === undefined ? [context, digest] : [context, digest, tail]),
+        { flag: "wx", mode: 0o600 }
+      );
       renameSync(temp, file);
     } finally {
       rmSync(temp, { force: true });

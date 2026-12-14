@@ -18,9 +18,11 @@ import {
   type AdmissionRead,
 } from "./codec-admission-memo";
 
+const updatedColumns = Symbol("replica-updated-columns");
 export interface ReplicaRowAddress {
   readonly table: string;
   readonly key: readonly SqlValue[];
+  readonly [updatedColumns]?: ReadonlySet<string>;
 }
 export type ReplicaAdmissionRead = (input: {
   readonly owner: ReplicaRowAddress;
@@ -40,13 +42,35 @@ export function codecAdmissionChanges(
   return changes.flatMap(change => {
     const table = profile.tables.find(table => table.name === change.table);
     if (!table) return [];
+    const updated =
+      change.operation === "update" &&
+      !change.retained &&
+      change.newValues.length === table.columns.length &&
+      change.oldValues.length === table.columns.length &&
+      table.columns.every(
+        (column, index) =>
+          !column.primaryKey ||
+          (change.oldValues[index] !== undefined && change.newValues[index] === undefined)
+      )
+        ? new Set(
+            table.columns.flatMap((column, index) =>
+              change.newValues[index] === undefined ? [] : [column.name]
+            )
+          )
+        : undefined;
     return [change.oldValues, change.newValues].flatMap(values => {
       const key = table.primaryKey.map(
         column => values[table.columns.findIndex(item => item.name === column)]
       );
       return key.some(value => value === undefined)
         ? []
-        : [{ table: table.name, key: key.map(value => sqlValue(value as NativeScalar)) }];
+        : [
+            {
+              table: table.name,
+              key: key.map(value => sqlValue(value as NativeScalar)),
+              ...(updated ? { [updatedColumns]: updated } : {}),
+            },
+          ];
     });
   });
 }
@@ -118,6 +142,79 @@ export class CodecRowAdmissions {
       .safeIntegers(true)
       .raw()
       .all(...kinds, ...(match ? [bound(match.value)] : [])) as NativeScalar[][];
+  }
+  // 冷开没有内存反向索引。只在校验器能精确描述全部读取方时缩小扫描。
+  private affectedOwners(owner: string, changes: readonly ReplicaRowAddress[]) {
+    const rules = this.validators.get(owner);
+    if (rules?.length !== 1 || !rules[0].cacheable) return;
+    const { reads, readVariants, readChain } = rules[0];
+    const changed = changes.filter(change => reads.includes(change.table));
+    if (changed.some(row => row.key.length !== 1)) return;
+    const table = this.profile.tables.find(t => t.name === owner)!;
+    const columns = table.primaryKey.map(q).join(",");
+    if (readVariants?.lookup) {
+      if (changed.length > 64) return;
+      const { key, inactive } = readVariants.lookup;
+      const statement = this.db
+        .prepare(
+          `SELECT ${columns} FROM ${q(owner)} WHERE ${q(readVariants.column)}=? AND ${q(key)} IS ? AND ${q(inactive)} IS NULL`
+        )
+        .safeIntegers(true)
+        .raw();
+      return changed.flatMap(change =>
+        Object.entries(readVariants.targets).flatMap(([kind, target]) =>
+          target === change.table
+            ? (statement.all(kind, bound(change.key[0])) as NativeScalar[][])
+            : []
+        )
+      );
+    }
+    if (!readChain || reads.length !== 1 || table.primaryKey.length !== 1) return;
+    const target = this.profile.tables.find(t => t.name === reads[0]);
+    if (!target || target.primaryKey.length !== 1) return;
+    const name = q(target.name),
+      key = q(target.primaryKey[0]);
+    const partition = q(readChain.partition),
+      previous = q(readChain.previous);
+    if (
+      !target.columns.some(c => c.name === readChain.partition) ||
+      !target.columns.some(c => c.name === readChain.previous)
+    )
+      return;
+    const group = this.db
+      .prepare(`SELECT ${partition} FROM ${name} WHERE ${key}=?`)
+      .safeIntegers(true)
+      .pluck();
+    const roots = new Map<NativeScalar, NativeScalar[]>();
+    for (const row of changed) {
+      const value = bound(row.key[0]);
+      const id = group.get(value) as NativeScalar | undefined;
+      // 删除或无法解析的旧键可能还有读取方，必须退回完整依赖核验。
+      if (id == null) return;
+      const keys = roots.get(id) ?? [];
+      keys.push(value);
+      roots.set(id, keys);
+    }
+    // 同一历史链的多个祖先共用后继遍历，参数分批不能截断跨批依赖。
+    const result: NativeScalar[][] = [];
+    for (const [id, keys] of roots) {
+      for (let start = 0; start < keys.length; start += 64) {
+        const batch = keys.slice(start, start + 64);
+        const descendants = this.db
+          .prepare(`
+          WITH RECURSIVE affected(id) AS (
+            VALUES ${batch.map(() => "(?)").join(",")}
+            UNION SELECT v.${key} FROM ${name} v JOIN affected a ON v.${previous}=a.id WHERE v.${partition}=?
+          )
+          SELECT ${columns} FROM ${q(owner)} WHERE ${columns} IN (SELECT id FROM affected)
+        `)
+          .safeIntegers(true)
+          .raw();
+        for (const address of descendants.iterate(...batch, id))
+          result.push(address as NativeScalar[]);
+      }
+    }
+    return result;
   }
   private read(address: ReplicaRowAddress) {
     const table = this.profile.tables.find(table => table.name === address.table);
@@ -214,7 +311,11 @@ export class CodecRowAdmissions {
     this.checks.clear();
     this.dependents.clear();
   }
-  prepare(changes?: readonly ReplicaRowAddress[], snapshot?: LocalRows): () => void {
+  prepare(
+    changes?: readonly ReplicaRowAddress[],
+    snapshot?: LocalRows,
+    preserved?: ReadonlyMap<string, ReadonlySet<string>>
+  ): () => void {
     if (!this.validators.size) return () => undefined;
     // 校验只读同一事务快照；下一次 prepare 重新读取，不能沿用旧祖先。
     const memo = CodecAdmissionMemo.for(this.profile);
@@ -248,14 +349,31 @@ export class CodecRowAdmissions {
     const scan = full
       ? [...this.validators.keys()]
       : [...this.unindexed].filter(owner =>
-          changes.some(change => this.readOwners.get(owner)?.has(change.table))
+          changes.some(change => {
+            if (!this.readOwners.get(owner)?.has(change.table)) return false;
+            const updated = change[updatedColumns];
+            const stable = preserved?.get(change.table);
+            if (!updated && !stable) return true;
+            return this.validators
+              .get(owner)!
+              .some(
+                rule =>
+                  rule.reads.includes(change.table) &&
+                  (!rule.cacheable ||
+                    !rule.readColumns ||
+                    rule.readColumns.some(name =>
+                      updated ? updated.has(name) : !stable?.has(name)
+                    ))
+              );
+          })
         );
     const indexed: string[] = [];
     const targets = full ? undefined : new Set(changes.map(change => change.table));
     for (const name of scan) {
       const table = this.profile.tables.find(table => table.name === name);
       if (!table) throw new Error("存储类型校验表缺失");
-      const subset = this.ownerKeys(name, targets);
+      const subset =
+        (full ? undefined : this.affectedOwners(name, changes)) ?? this.ownerKeys(name, targets);
       if (!subset) indexed.push(name);
       const keys =
         subset ??
@@ -309,7 +427,11 @@ export class CodecRowAdmissions {
               address: { table, key: key.map(value => ({ ...value })) },
               signature: value.signature(),
             });
-          const row = value.sql();
+          const originalRow = value.sql();
+          const row =
+            originalRow && rule.readColumns
+              ? Object.fromEntries(rule.readColumns.map(name => [name, originalRow[name]]))
+              : originalRow;
           return this.readRow ? this.readRow({ owner: address, target, row }) : row;
         });
         if (

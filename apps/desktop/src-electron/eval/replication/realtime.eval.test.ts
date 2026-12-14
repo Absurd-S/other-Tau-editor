@@ -439,6 +439,26 @@ it("本机提交早于订阅能力确认时，确认支持推送后无需等到�
   expect(saved && Buffer.from(saved)).toEqual(Buffer.from(frame));
 });
 
+it("在途读取遇到刚提交的本机捕获时，重新读取耐久输入且不等待网络退避", async () => {
+  const f = await setup();
+  await f.sync.syncNow();
+  const read = f.target.framesPage.bind(f.target);
+  let raced = false;
+  f.target.framesPage = after => {
+    if (!raced) {
+      raced = true;
+      f.target.write(db => db.exec("INSERT INTO folders(title)VALUES('during-read')"));
+      throw new Error("REPLICA_CAPTURE_PENDING: 先转换已提交的本机输入");
+    }
+    return read(after);
+  };
+  await f.sync.syncNow();
+  const frame = f.target.frames().at(-1)!;
+  const uploaded = f.objects.get(f.sync.eventsRoot + bytesHash(frame) + ".bin");
+  expect(uploaded && Buffer.from(uploaded)).toEqual(Buffer.from(frame));
+  expect(f.sync.status.retryAt).toBeUndefined();
+});
+
 it("持续断线仅降级轮询，同一提供方不重绑，停止后旧回调不能唤醒", async () => {
   const f = await setup();
   f.state("connected");

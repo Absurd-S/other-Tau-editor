@@ -75,12 +75,15 @@ export function replicaResourcePrefetchSql(marked: readonly string[], referenced
 
 export class ReplicaResourcePrefetchYield extends Error {}
 
+// 会话恢复需要原件，但缺件应留待下一轮，不能占用主动打开文件的退避时间。
+export type ReplicaResourceRequest = boolean | "session";
+
 /** 前台读取共享同一下载；后台在下个分块边界观察配置、前台和宿主让路信号。 */
 export class ReplicaResourceDownloads {
   mode: ReplicaResourceDownloadMode = "on-demand";
   active = 0;
   private revision = 0;
-  private readonly inFlight = new Map<string, Promise<boolean>>();
+  private readonly inFlight = new Map<string, { task: Promise<boolean>; session: boolean }>();
   configure(mode: ReplicaResourceDownloadMode): void {
     if (this.mode !== mode) this.revision++;
     this.mode = mode;
@@ -94,13 +97,21 @@ export class ReplicaResourceDownloads {
       this.active--;
     }
   }
-  download(id: string, read: () => Promise<boolean>): Promise<boolean> {
+  download(
+    id: string,
+    read: () => Promise<boolean>,
+    requested: ReplicaResourceRequest = false
+  ): Promise<boolean> {
     const known = this.inFlight.get(id);
-    if (known) return known;
+    if (known) {
+      if (requested === true && known.session)
+        return known.task.then(ready => ready || this.download(id, read, requested));
+      return known.task;
+    }
     const task = read().finally(() => {
-      if (this.inFlight.get(id) === task) this.inFlight.delete(id);
+      if (this.inFlight.get(id)?.task === task) this.inFlight.delete(id);
     });
-    this.inFlight.set(id, task);
+    this.inFlight.set(id, { task, session: requested === "session" });
     return task;
   }
   prefetchCheck(check: () => void, allowed: () => boolean, withinBudget: () => boolean) {

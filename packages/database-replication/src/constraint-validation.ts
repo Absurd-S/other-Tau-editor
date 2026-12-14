@@ -1,5 +1,6 @@
 import type { ReplicationProfile } from "@tau/db-schema/replication";
 import type { ReplicaDriver, CapturedRow } from "./driver";
+import { preparePageReferenceTargets } from "./page-foreign-keys";
 import { randomUUID } from "./crypto";
 import type { ReplicaRowAddress } from "./codec-admissions";
 import type { SqlValue } from "@tau/db-schema/replication";
@@ -52,31 +53,45 @@ export function createConstraintChangeCheck(profile: ReplicationProfile) {
 
 export function createReplicaConstraintScope(profile: ReplicationProfile) {
   const dependents = new Map<string, Set<string>>();
-  const depends = (owner: string, target: string) => {
+  const inputs = new Map<string, Set<string> | undefined>();
+  const depends = (owner: string, target: string, columns?: readonly string[]) => {
+    if (!columns?.length) inputs.set(target, undefined);
+    else {
+      if (!inputs.has(target)) inputs.set(target, new Set());
+      for (const column of columns) inputs.get(target)?.add(column);
+    }
     const owners = dependents.get(target) ?? new Set<string>();
     owners.add(owner);
     dependents.set(target, owners);
   };
   for (const table of profile.tables) {
-    for (const key of table.foreignKeys) depends(table.name, key.targetTable);
+    for (const key of table.foreignKeys) depends(table.name, key.targetTable, key.targetColumns);
     for (const field of table.fields) {
       const reference = field.reference;
       if (reference && reference.required !== false)
         for (const target of reference.variants
           ? Object.values(reference.variants)
           : [reference.table])
-          if (target !== null) depends(table.name, target);
+          if (target !== null) depends(table.name, target, reference.columns);
       for (const reference of field.jsonReferences ?? []) {
         if (reference.required !== false)
           for (const target of reference.variants
             ? Object.values(reference.variants)
             : [reference.targetTable])
-            if (target !== null) depends(table.name, target);
+            if (target !== null)
+              depends(
+                table.name,
+                target,
+                profile.tables.find(item => item.name === target)?.primaryKey
+              );
         if (reference.relation) depends(table.name, reference.relation.table);
       }
     }
   }
-  return (changes: readonly ReplicaRowAddress[]) => {
+  const collect = (
+    changes: readonly ReplicaRowAddress[],
+    preserved?: ReadonlyMap<string, ReadonlySet<string>>
+  ) => {
     const rows = new Map<string, (readonly SqlValue[])[]>();
     for (const change of changes) {
       const keys = rows.get(change.table) ?? [];
@@ -86,12 +101,21 @@ export function createReplicaConstraintScope(profile: ReplicationProfile) {
     const changed = new Set(rows.keys());
     // 约束只读取直接目标；实际改写的依赖行已经进入 changed。
     const affected = new Set(changed);
-    for (const target of changed)
+    for (const target of changed) {
+      if (preserved?.has(target)) continue;
       for (const owner of dependents.get(target) ?? []) {
         affected.add(owner);
         rows.delete(owner);
       }
-    return { tables: affected, rows };
+    }
+    return { tables: affected, rows, preserved };
+  };
+  return (changes: readonly ReplicaRowAddress[], mirror?: ReplicaDriver) => {
+    const scope = collect(changes);
+    const verify = mirror
+      ? preparePageReferenceTargets(mirror.db, profile, changes, inputs)
+      : undefined;
+    return { ...scope, implicit: () => (verify ? collect(changes, verify()) : scope) };
   };
 }
 
@@ -130,9 +154,9 @@ export class ConstraintValidation {
         .get() === this.#token
     );
   }
-  scope(changes: readonly ReplicaRowAddress[]) {
+  scope(changes: readonly ReplicaRowAddress[], verifyTargets = false) {
     if (!this.#scopable || !this.current()) return;
-    return this.#scope(changes);
+    return this.#scope(changes, verifyTargets ? this.driver : undefined);
   }
   prepare(): () => void {
     const token = randomUUID(),

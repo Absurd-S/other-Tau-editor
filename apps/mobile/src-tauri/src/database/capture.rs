@@ -154,35 +154,43 @@ fn validate_scope(
         {
             return Err(failure("REPLICA_CAPTURE_INVALID: 捕获表身份无效"));
         }
-        let sql: Option<String> = db
-            .prepare_cached("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1")?
-            .query_row([name], |row| row.get(0))
-            .optional()?;
-        if sql.is_none_or(|sql| sql.to_ascii_uppercase().contains("VIRTUAL TABLE")) {
+    }
+    // 同一次观察只遍历一次目录，仍从当前事务逐表读取主键，不能凭 schema_version 跨回滚复用。
+    let tables =
+        serde_json::to_string(&configuration.tables).map_err(|e| failure(e.to_string()))?;
+    let mut statement = db.prepare_cached(
+        "SELECT name,instr(upper(sql),'VIRTUAL TABLE')=0
+         FROM main.sqlite_schema
+         WHERE type='table' AND name IN (SELECT value FROM json_each(?1))
+         ORDER BY name COLLATE BINARY",
+    )?;
+    let mut rows = statement.query([&tables])?;
+    for expected in &configuration.tables {
+        let Some(row) = rows.next()? else {
+            return Err(failure("REPLICA_CAPTURE_INVALID: 捕获表缺失或不是普通表"));
+        };
+        if row.get_ref(0)?.as_str().ok() != Some(expected.as_str())
+            || row.get::<_, Option<bool>>(1)? != Some(true)
+        {
             return Err(failure("REPLICA_CAPTURE_INVALID: 捕获表缺失或不是普通表"));
         }
-        let mut query =
-            db.prepare_cached("SELECT pk,\"notnull\",type FROM pragma_table_info(?1) WHERE pk>0")?;
-        let keys = query
-            .query_map([name], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let keys = keys
-            .iter()
-            .filter(|(position, _, _)| *position > 0)
-            .collect::<Vec<_>>();
-        if keys.is_empty()
-            || keys.iter().any(|(_, not_null, kind)| {
-                !not_null && !(keys.len() == 1 && kind.eq_ignore_ascii_case("INTEGER"))
-            })
-        {
-            return Err(failure("REPLICA_CAPTURE_INVALID: 捕获表需要非空显式主键"));
-        }
+    }
+    if rows.next()?.is_some() {
+        return Err(failure("REPLICA_CAPTURE_INVALID: 捕获表身份无效"));
+    }
+    let invalid:bool=db.prepare_cached(
+        r#"SELECT EXISTS(
+            SELECT 1 FROM json_each(?1) requested
+            WHERE EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type IN ('table','view') AND name=requested.value COLLATE NOCASE)
+               OR NOT (SELECT count(*)>0 AND
+                    (min(p."notnull")=1 OR (count(*)=1 AND upper(min(p.type))='INTEGER'))
+                  FROM pragma_table_info(requested.value,'main') p WHERE p.pk>0)
+        )"#,
+    )?.query_row([tables], |row|row.get(0))?;
+    if invalid {
+        return Err(failure(
+            "REPLICA_CAPTURE_INVALID: 捕获表需要非空显式主键且不能被临时对象遮蔽",
+        ));
     }
     Ok(())
 }

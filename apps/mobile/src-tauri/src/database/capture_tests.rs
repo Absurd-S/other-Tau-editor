@@ -345,6 +345,14 @@ fn scoped_writes_recheck_live_source_and_structure_after_cached_ddl_rollback() {
         .unwrap();
     db.execute_batch("SAVEPOINT valid_shape;DROP TABLE facts;CREATE TABLE facts(id TEXT PRIMARY KEY NOT NULL,label TEXT)").unwrap();
     validate(&db, &config).unwrap();
+    db.execute_batch("CREATE TEMP TABLE facts(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    assert!(validate(&db, &config)
+        .unwrap_err()
+        .to_string()
+        .contains("REPLICA_CAPTURE_INVALID"));
+    db.execute_batch("DROP TABLE temp.facts").unwrap();
+    validate(&db, &config).unwrap();
     let prior_cookie: i64 = db
         .pragma_query_value(None, "schema_version", |row| row.get(0))
         .unwrap();
@@ -929,7 +937,7 @@ fn native_capture_ports() {
                         super::super::replica_snapshot::pages::open(&db, &request, "main")?;
                     if let Some(url) = &page_url {
                         opened["url"] = json!(url);
-                        opened["receipt"] = json!(input["payload"]["purpose"] == "receive");
+                        opened["receipt"] = json!(true);
                     }
                     return Ok(opened);
                 }

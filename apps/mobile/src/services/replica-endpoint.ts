@@ -40,6 +40,7 @@ export async function createMobileReplicaEndpoint(
   const endpoint = new PlannedReplicaEndpoint(
     {
       check: active,
+      checksPendingOnRead: true,
       ...(spools
         ? {
             stream: {

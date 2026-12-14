@@ -219,7 +219,10 @@ export class ReplicaPeerChannel {
   }
 
   private async position(current: ReplicaPeerView["devices"][number] | undefined) {
-    const position = await this.endpoint.peerPosition();
+    // 发送前只需要本机序号上限。发布水位仍由 preparePeerWatermark 核对连续接纳结果。
+    const localSequence = this.endpoint.localSequence
+      ? await this.endpoint.localSequence()
+      : (await this.endpoint.peerPosition()).localSequence;
     // 旧快照可能在本轮接回自身后续事件；已确认的自身水位也证明这些序号早已发布。
     const confirmedSequence =
       current?.state === "active" && current.watermark?.settled
@@ -227,9 +230,7 @@ export class ReplicaPeerChannel {
         : "0";
     return {
       publishedSequence:
-        BigInt(confirmedSequence) > BigInt(position.localSequence)
-          ? confirmedSequence
-          : position.localSequence,
+        BigInt(confirmedSequence) > BigInt(localSequence) ? confirmedSequence : localSequence,
       complete: this.healthy,
       canPublish: !this.ownUnconfirmed && current?.state !== "retired",
     };

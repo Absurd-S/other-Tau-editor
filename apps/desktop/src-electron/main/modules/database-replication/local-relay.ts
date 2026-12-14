@@ -4,7 +4,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import Database from "better-sqlite3";
 import { transferableAbortController } from "node:util";
 import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
-import { bytesHash } from "@tau/database-replication/transport";
+import { bytesHash, type ReplicaWatchState } from "@tau/database-replication/transport";
 import { replicaDeletionNames } from "@tau/database-replication/object-deletion";
 
 export interface LocalRelayOptions {
@@ -276,23 +276,59 @@ export class LoopbackReplicaProvider extends HttpReplicaProvider {
       throw new Error("本地提供方只允许回环地址");
     super(url, token, { ...options, createAbortController: transferableAbortController });
   }
-  watch(prefix: string, changed: () => void): () => void {
-    const socket = new WebSocket(this.url.replace(/^http/, "ws"), { headers: this.headers });
-    socket.on("message", bytes => {
-      try {
-        const value: unknown = JSON.parse(bytes.toString());
-        if (
-          value &&
-          typeof value === "object" &&
-          typeof Reflect.get(value, "name") === "string" &&
-          String(Reflect.get(value, "name")).startsWith(prefix)
-        )
-          changed();
-      } catch {
-        socket.close();
-      }
-    });
-    socket.on("error", () => socket.close());
-    return () => socket.terminate();
+  watch(
+    prefix: string,
+    changed: () => void,
+    state?: (value: ReplicaWatchState) => void
+  ): () => void {
+    let active = true;
+    let current: WebSocket | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let delay = 250;
+    const connect = () => {
+      if (!active) return;
+      const socket = new WebSocket(this.url.replace(/^http/, "ws"), {
+        headers: this.headers,
+        handshakeTimeout: 5000,
+      });
+      current = socket;
+      socket.on("error", () => socket.terminate());
+      socket.once("close", () => {
+        if (!active || current !== socket) return;
+        current = undefined;
+        retry = setTimeout(connect, delay);
+        retry.unref?.();
+        delay = Math.min(15000, delay * 2);
+        state?.("reconnecting");
+      });
+      socket.once("open", () => {
+        if (!active || current !== socket) return;
+        delay = 250;
+        // 订阅空窗内的推送不可补发，重连后由同步泵沿耐久游标补拉。
+        if (state) state("connected");
+        else changed();
+      });
+      socket.on("message", bytes => {
+        if (!active || current !== socket) return;
+        try {
+          const value: unknown = JSON.parse(bytes.toString());
+          if (
+            value &&
+            typeof value === "object" &&
+            typeof Reflect.get(value, "name") === "string" &&
+            String(Reflect.get(value, "name")).startsWith(prefix)
+          )
+            changed();
+        } catch {
+          socket.terminate();
+        }
+      });
+    };
+    connect();
+    return () => {
+      active = false;
+      clearTimeout(retry);
+      current?.terminate();
+    };
   }
 }

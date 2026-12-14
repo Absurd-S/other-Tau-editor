@@ -174,6 +174,7 @@ export function pluginValueReplicaCodec(
   return {
     rowValidation: {
       reads: [...new Set(Object.values(PLUGIN_REFERENCE_TABLES))],
+      readColumns: ["create_time"],
       cacheable: true,
       validate(row, read) {
         const values = columns.map(column => {
@@ -273,6 +274,7 @@ export function pluginTargetReplicaCodec(
     },
     rowValidation: {
       reads: [...new Set(Object.values(PLUGIN_REFERENCE_TABLES))],
+      readColumns: ["create_time"],
       cacheable: true,
       validate(row, read) {
         const values = columns.map(column => row[column]);

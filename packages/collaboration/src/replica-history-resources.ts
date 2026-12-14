@@ -106,6 +106,7 @@ export function createHistoryResourceAdmission(
   const historyResourceRowValidation: NonNullable<ReplicaValueCodec["rowValidation"]> = {
     cacheable: true,
     reads: ["content_history_versions"],
+    readChain: { previous: "previous_id", partition: "document_id" },
     validate(row, read) {
       const original = read("content_history_versions", [sqlValue(text(row, "version_id"))]);
       if (!original) throw new Error("历史资源准入缺少原版本");

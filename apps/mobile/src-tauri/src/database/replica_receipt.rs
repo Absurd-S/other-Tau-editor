@@ -11,6 +11,9 @@ use std::{
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 
+#[path = "replica_receipt_tail.rs"]
+pub(crate) mod tail;
+
 const INVALID: &str = "REPLICA_RECEIPT_INVALID";
 const STALE: &str = "REPLICA_PAGES_STALE";
 const LIMIT: usize = 512 * 1024;
@@ -108,14 +111,14 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
 ) -> Result<Value, String> {
     let saving = request.save.is_some();
     let check = || {
-        pages::check_receive(
+        pages::check_receipt(
             owner,
             &request.scope,
             &request.id,
             (!saving).then_some(request.expected.as_str()),
         )
     };
-    check()?;
+    let capture = check()?;
     if request.context.is_empty() || request.context.len() > 4096 {
         return Err(INVALID.into());
     }
@@ -125,7 +128,7 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     let context = hex(digest::digest(
         &SHA256,
         &serde_json::to_vec(&(
-            "tau-page-receipt-v1",
+            "tau-page-receipt-v2",
             env!("CARGO_PKG_VERSION"),
             key,
             &request.context,
@@ -152,7 +155,11 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     if stamp != request.expected {
         return Err(STALE.into());
     }
-    replica_exchange::validate_state(&tx, &request.scope)?;
+    if capture {
+        replica_exchange::validate_identity(&tx, &request.scope)?;
+    } else {
+        replica_exchange::validate_state(&tx, &request.scope)?;
+    }
     let inactive: bool = tx
         .query_row(
             "SELECT active=0 FROM replica_install_context WHERE id='main'",
@@ -163,6 +170,13 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     if !inactive {
         return Err(INVALID.into());
     }
+    let revision = tx
+        .query_row(
+            "SELECT revision FROM replica_state WHERE id='main'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|_| INVALID)?;
     let version = pages::version(&tx)?;
     let size: usize = tx
         .pragma_query_value(None, "page_size", |row| row.get(0))
@@ -170,17 +184,25 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     let count: u32 = tx
         .pragma_query_value(None, "page_count", |row| row.get(0))
         .map_err(|_| INVALID)?;
-    drop(tx);
     if count == 0 || count == u32::MAX || !size.is_power_of_two() || !(512..=65536).contains(&size)
     {
         return Err(INVALID.into());
     }
+    let rewind = if capture {
+        let Some(rewind) = tail::Rewind::load(&tx, &path, count) else {
+            return Ok(json!({"status":"miss","bytes":0}));
+        };
+        Some(rewind)
+    } else {
+        None
+    };
+    drop(tx);
     let mut hash = digest::Context::new(&SHA256);
     hash.update(receipt.context.as_bytes());
     hash.update(&(receipt.material.len() as u64).to_le_bytes());
     hash.update(receipt.material.as_bytes());
     hash.update(&(size as u32).to_le_bytes());
-    hash.update(&count.to_le_bytes());
+    hash.update(&rewind.as_ref().map_or(count, |r| r.count).to_le_bytes());
     let mut first = 1;
     while first <= count {
         // 同一独立连接逐段检查 data_version，任何并发提交都放弃本轮，避免长读事务拖住 WAL。
@@ -194,7 +216,22 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
         }
         let block = pages::block(&tx, size, first, length)?;
         drop(tx);
-        hash.update(&block);
+        for (index, page) in block.chunks_exact(size).enumerate() {
+            let digest = digest::digest(&SHA256, page);
+            if let Some(rewind) = &rewind {
+                match rewind.original(first + index as u32, digest.as_ref()) {
+                    Some(Some(original)) => hash.update(&original),
+                    Some(None) => {}
+                    None => {
+                        return Ok(
+                            json!({"status":"miss","bytes":u64::from(first-1+length)*size as u64}),
+                        )
+                    }
+                }
+            } else {
+                hash.update(digest.as_ref());
+            }
+        }
         first += length;
     }
     let digest = hex(hash.finish());
@@ -212,8 +249,10 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     if saving {
         receipt.digest = digest;
         save(&path, &receipt)?;
+        tail::activate(&reader, &path, revision);
         Ok(json!({"status":"saved","bytes":bytes}))
     } else if receipt.digest == digest {
+        tail::activate(&reader, &path, revision);
         Ok(json!({"status":"hit","bytes":bytes,"material":receipt.material}))
     } else {
         Ok(json!({"status":"miss","bytes":bytes}))

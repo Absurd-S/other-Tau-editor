@@ -11,14 +11,21 @@ import {
   replicaVectorCovers,
   type ReplicaPeerWatermark,
 } from "@tau/db-schema/replication";
-import { readReplicaAppliedHorizon } from "@tau/database-replication/applied-horizon";
+import {
+  readCompletePageHorizon,
+  readReplicaAppliedHorizon,
+} from "@tau/database-replication/applied-horizon";
 
-it("设备水位只越过连续接纳前缀，缺包、等待、无裁决冲突和歧义均阻塞", () => {
+it("设备水位只越过连续接纳前缀，缺包、等待、无裁决冲突和歧义均阻塞", async () => {
   const db = new Database(":memory:").defaultSafeIntegers();
   try {
     db.exec(
       "CREATE TABLE replica_events(id TEXT PRIMARY KEY,actor TEXT,sequence INTEGER,equivocated INTEGER);CREATE TABLE replica_applications(event_id TEXT PRIMARY KEY,status TEXT,detail TEXT);CREATE TABLE replica_publication_members(event_id TEXT PRIMARY KEY,publication_id TEXT)"
     );
+    db.exec(
+      "CREATE TABLE replica_state(id TEXT,revision INTEGER);INSERT INTO replica_state VALUES('main',1)"
+    );
+    const read = async (sql: string) => db.prepare<[], Record<string, unknown>>(sql).all();
     const add = (actor: string, sequence: number, status?: string, equivocated = 0) => {
       db.prepare("INSERT INTO replica_events VALUES(?,?,?,?)").run(
         `${actor}#${sequence}`,
@@ -33,6 +40,7 @@ it("设备水位只越过连续接纳前缀，缺包、等待、无裁决冲突�
         );
     };
     add("missing", 2, "applied");
+    expect(await readCompletePageHorizon(db, 1n, read)).toBeUndefined();
     add("waiting", 1, "applied");
     add("waiting", 2, "waiting");
     add("waiting", 3, "applied");
@@ -53,9 +61,12 @@ it("设备水位只越过连续接纳前缀，缺包、等待、无裁决冲突�
       },
     });
     add("missing", 1, "applied");
+    expect(await readCompletePageHorizon(db, 1n, read)).toBeUndefined();
     db.exec(
       "UPDATE replica_applications SET status='applied';INSERT INTO replica_applications(event_id,status) VALUES('received#1','applied');UPDATE replica_events SET equivocated=0"
     );
+    expect(await readCompletePageHorizon(db, 0n, read)).toBeUndefined();
+    expect(await readCompletePageHorizon(db, 1n, read)).toEqual(readReplicaAppliedHorizon(db));
     expect(readReplicaAppliedHorizon(db)).toEqual({
       complete: true,
       applied: {

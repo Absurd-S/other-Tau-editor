@@ -12,6 +12,7 @@ import {
 
 export function LocalDatabaseBackground({ database }: { database: string }) {
   const plugins = useMobilePlugins();
+  const sync = plugins?.workspaceId === database ? plugins.sync : undefined;
   const intent = useSyncExternalStore(subscribeDatabaseReplacement, () =>
     replicaIntentVersion(database)
   );
@@ -20,10 +21,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
   );
   useEffect(() => {
     if (!database || replacement.active) return;
-    const lease = startMobileReplicaBackground(
-      database,
-      plugins?.workspaceId === database ? plugins.sync : undefined
-    );
+    const lease = startMobileReplicaBackground(database, sync);
     return () => {
       void lease.close().catch(error =>
         console.warn("[replica] 同步后台关闭未完成", {
@@ -31,7 +29,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         })
       );
     };
-  }, [database, plugins, replacement.active, replacement.version, intent]);
+  }, [database, sync, replacement.active, replacement.version, intent]);
   useEffect(() => {
     if (!database || replacement.active) return;
     let disposed = false;

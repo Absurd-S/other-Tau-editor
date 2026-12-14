@@ -529,7 +529,7 @@ export class MobileReplicaHost {
               check,
               this.transport,
               this.diagnostics,
-              resources && (reference => resources.resolve(reference)),
+              resources && (reference => resources.resolve(reference, "session")),
               this.sessionObservations,
               () => yieldSessions?.() ?? false
             )

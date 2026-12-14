@@ -244,6 +244,12 @@ function documentReferences(doc: Y.Doc) {
 
 export const nodeDocumentReferenceReplicaCodec: ReplicaValueCodec = {
   ...nodeDocumentReplicaCodec,
+  fromSql(values, previous, context) {
+    return nodeDocumentReplicaCodec.fromSql(documentValues(values), previous, context);
+  },
+  normalizeSql(values) {
+    return nodeDocumentReplicaCodec.normalizeSql!(documentValues(values));
+  },
   references(value) {
     const doc = document(value);
     try {
@@ -264,12 +270,6 @@ function documentValues(values: readonly SqlValue[]) {
 
 export const nodeDocumentResourceReplicaCodec: ReplicaValueCodec = {
   ...nodeDocumentReferenceReplicaCodec,
-  fromSql(values, previous, context) {
-    return nodeDocumentReplicaCodec.fromSql(documentValues(values), previous, context);
-  },
-  normalizeSql(values) {
-    return nodeDocumentReplicaCodec.normalizeSql!(documentValues(values));
-  },
   references(value) {
     const doc = document(value);
     try {

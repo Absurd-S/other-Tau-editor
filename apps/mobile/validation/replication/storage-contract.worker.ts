@@ -74,6 +74,25 @@ async function run({ scope, lease, fault, resume }: Input) {
       }
       return { error: "security", opens, events };
     }
+    // 捕获仍在使用接收页分叉时，WAL 换代需要另一份接收覆盖文件。
+    const prior = await storage.overlay("receive");
+    try {
+      const original = Uint8Array.of(3, 1);
+      if (prior.write(original, { at: 0 }) !== original.length)
+        throw new Error("short overlay write");
+      const next = await storage.overlay("receive");
+      try {
+        if (next.write(Uint8Array.of(9), { at: 0 }) !== 1)
+          throw new Error("short replacement write");
+      } finally {
+        next.close();
+      }
+      const read = new Uint8Array(original.length);
+      if (prior.read(read, { at: 0 }) !== original.length || read[0] !== 3 || read[1] !== 1)
+        throw new Error("replacement damaged active overlay");
+    } finally {
+      prior.close();
+    }
     const db = runtime.open();
     try {
       db.db.exec("CREATE TABLE typed(id INTEGER PRIMARY KEY,wide INTEGER,b BLOB,t TEXT,n TEXT)");

@@ -1,4 +1,4 @@
-import { decodeStoredKey } from "@tau/database-replication/stored-values";
+import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 // @vitest-environment node
 import {
   CapturedSourcePlanner,
@@ -30,9 +30,9 @@ import {
 import { nativeCaptureTail, nativeResourcePort } from "./native-resource-port";
 vi.mock("electron");
 
-it.runIf(process.env.TAU_CAPTURE_LEGACY_METADATA === "1")(
-  "旧源缺少新增本机元数据表时，隔离规划仍保全原捕获并经原生事务确认",
-  async () => {
+it.runIf(process.env.TAU_CAPTURE_LEGACY_METADATA === "1").each([false, true])(
+  "旧源缺少可重建表仍可转换，紧凑身份基准丢失时保全队列并拒绝确认 (基准丢失 %s)",
+  async damaged => {
     const directory = resolve(
       "../../output/replica-business/capture-legacy-metadata",
       randomUUID()
@@ -79,7 +79,7 @@ it.runIf(process.env.TAU_CAPTURE_LEGACY_METADATA === "1")(
       // 真实既有库停留在v2以前，原队列确认必须先于新增本机表的正式迁移。
       const missing = [
         "replica_row_origins",
-        "replica_reference_basis",
+        ...(damaged ? ["replica_reference_basis"] : []),
         "replica_unknown_state",
         "replica_schema_versions",
         "replica_reference_index",
@@ -133,13 +133,34 @@ it.runIf(process.env.TAU_CAPTURE_LEGACY_METADATA === "1")(
           if (!db.open) throw new Error("fixture closed");
         },
       };
-      const result = await convertCapturedSource(access, {
-        configuration,
-        policies,
-        storeOptions: { initialization: "resume", protocolEpoch: 1 },
-        createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
-      });
-      expect(result).toMatchObject({ status: "committed", converted: 1, pending: false });
+      const convert = () =>
+        convertCapturedSource(access, {
+          configuration,
+          policies,
+          storeOptions: { initialization: "resume", protocolEpoch: 1 },
+          createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
+        });
+      if (damaged) {
+        const originals = () =>
+          db
+            .prepare(
+              "SELECT * FROM replica_capture_batches JOIN replica_capture_parts ON batch_id=id"
+            )
+            .all();
+        const before = originals();
+        expect(before.length).toBeGreaterThan(0);
+        await expect(convert()).rejects.toThrow(/REPLICA_STORAGE_DAMAGED.*复制身份基准缺失/);
+        expect(originals()).toEqual(before);
+        expect(db.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(
+          checkpoint
+        );
+        expect(
+          db.prepare("SELECT value FROM legacy_facts WHERE id=1").safeIntegers(true).pluck().get()
+        ).toBe(2n);
+        expect(db.prepare("SELECT id FROM replica_events").all()).toEqual([]);
+        return;
+      }
+      expect(await convert()).toMatchObject({ status: "committed", converted: 1, pending: false });
       expect(
         db.prepare("SELECT count(*) FROM replica_capture_batches").safeIntegers(true).pluck().get()
       ).toBe(0n);
@@ -515,7 +536,7 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
         crashes = 0,
         reopens = 0,
         metadataBytes = 0;
-      let lateAtCommit = false;
+      let lateAtCommit: "captured" | "unmanaged" | undefined;
       const write = async (sql: string) => {
         await port.request({ action: "write", sql });
         oracle.write(connection => connection.exec(sql));
@@ -548,8 +569,15 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
         },
         async commit(input) {
           if (lateAtCommit) {
-            lateAtCommit = false;
-            await write("UPDATE capture_facts SET score=123456 WHERE id=16");
+            const kind = lateAtCommit;
+            lateAtCommit = undefined;
+            if (kind === "captured")
+              await write("UPDATE capture_facts SET score=123456 WHERE id=16");
+            else
+              await port.request({
+                action: "unmanaged",
+                sql: "UPDATE replica_state SET revision=revision+1",
+              });
           }
           return port.request<string | null>({
             action: "convert",
@@ -585,15 +613,10 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
                 "birth" in value
               ) {
                 const row = value as { table: string; key: string; birth: string };
-                const local = connection
-                  .prepare(
-                    "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-                  )
-                  .pluck()
-                  .get(row.table, row.key, row.birth);
+                const local = new ReplicaIdentities(connection).byReference(row)?.local;
                 if (local === undefined)
                   throw new Error("event reference lost its durable local binding");
-                return { table: row.table, local: decodeStoredKey(local), birth: row.birth };
+                return { table: row.table, local, birth: row.birth };
               }
               return value;
             }) as { mutations: unknown[] };
@@ -642,7 +665,7 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
           const before = count("replica_events");
           const result = await convert({
             async commit(input) {
-              await write("UPDATE capture_facts SET score=1234 WHERE id=16");
+              await write("UPDATE capture_facts SET score=score+1 WHERE id=16");
               return access.commit(input);
             },
           });
@@ -738,11 +761,15 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
         expect(planner.diagnostics.snapshots).toBe(snapshots);
         expect(planner.diagnostics.reuses).toBeGreaterThan(0);
         await write("UPDATE capture_facts SET score=9876 WHERE id=16");
-        lateAtCommit = true;
-        expect((await convert()).status).toBe("stale");
-        stale++;
-        await convert();
-        expect(planner.diagnostics.snapshots).toBeGreaterThan(snapshots);
+        lateAtCommit = "captured";
+        // 小米冷启动核验期间又有写入，已核验队首应只发布一次，迟到事务留给下一轮。
+        expect(await convert()).toMatchObject({ status: "committed", converted: 1, pending: true });
+        expect(await convert()).toMatchObject({
+          status: "committed",
+          converted: 1,
+          pending: false,
+        });
+        expect(planner.diagnostics.snapshots).toBe(snapshots);
         if (tailMode) {
           const current = planner.diagnostics.snapshots;
           for (let index = 0; index < 32; index++) {
@@ -768,7 +795,7 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
             200100n
           );
           await write("UPDATE capture_facts SET score=250000 WHERE id=16");
-          lateAtCommit = true;
+          lateAtCommit = "unmanaged";
           expect((await convert()).status).toBe("stale");
           stale++;
           await convert();
@@ -966,7 +993,18 @@ it.runIf(process.env.TAU_CAPTURE_PAGED_REGRESSION === "1").each([
     });
     try {
       if (kind === "over-wire-limit") {
-        await expect(planner.convert()).rejects.toThrow("复制包超出接纳预算");
+        const limited = new CapturedSourcePlanner(access, {
+          configuration,
+          policies,
+          maxBytes: 16 * 1024 * 1024,
+          createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
+        });
+        try {
+          await expect(limited.convert()).rejects.toThrow("单份原生捕获超过本轮转换预算");
+        } finally {
+          await limited.close();
+        }
+
         expect(confirmed).toBe(0);
         expect(
           db.prepare("SELECT payload_hash FROM replica_capture_batches").pluck().all()
@@ -974,6 +1012,22 @@ it.runIf(process.env.TAU_CAPTURE_PAGED_REGRESSION === "1").each([
         expect(db.prepare("SELECT length(v) FROM capture_fact").pluck().get()).toBe(
           BigInt(value.length)
         );
+        // 大字段可外置，接收端须能从耐久分片还原全部字节。
+        expect(await planner.convert()).toMatchObject({ status: "committed", eventCount: 1 });
+        expect(confirmed).toBe(1);
+        const reopened = await ReplicaStore.open(source, { ...namespace, actor }, policies);
+        try {
+          const [frame] = reopened.frames();
+          expect(frame!.length).toBeLessThan(16 * 1024 * 1024);
+          const { event } = reopened.readStoredFrame(frame!);
+          expect(event.mutations).toMatchObject([
+            { kind: "update", fields: { v: { values: [{ kind: "text", value }] } } },
+          ]);
+          expect(db.pragma("foreign_key_check")).toEqual([]);
+          expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+        } finally {
+          reopened.close({ keepDatabase: true });
+        }
         return;
       }
       while (confirmed < count) {

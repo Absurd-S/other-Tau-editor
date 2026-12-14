@@ -36,6 +36,7 @@ export type ReplicaProjectorFactory = (
 
 /** 派生表只在事实提交的原事务内重建，不成为另一份可竞争的用户事实。 */
 export class ReplicaProjections {
+  static readonly captureLimit = 16 * 1024 * 1024;
   readonly tables: readonly string[];
   readonly #projector: ReplicaProjector | undefined;
   #pending: boolean;
@@ -91,6 +92,10 @@ export class ReplicaProjections {
   get fullRefreshPending() {
     return this.#pending;
   }
+  capturedScope() {
+    if (this.#pending || !this.#captured.length) return;
+    return { changes: this.#captured.slice(), bytes: this.#capturedBytes };
+  }
   complete() {
     this.#pending = false;
     this.#captured = [];
@@ -111,7 +116,7 @@ export class ReplicaProjections {
   queueCaptured(changes: readonly CapturedRow[], bytes: number) {
     if (!this.#projector || this.#pending) return;
     if (
-      this.#capturedBytes + bytes > 16 * 1024 * 1024 ||
+      this.#capturedBytes + bytes > ReplicaProjections.captureLimit ||
       this.observesLocalTables(changes.map(change => change.table))
     )
       return this.invalidate();

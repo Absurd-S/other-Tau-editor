@@ -369,6 +369,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.checkpointPublicationReceipt();
     case "confirmCheckpointPublication":
       return value.confirmCheckpointPublication(request.input);
+    case "localSequence":
+      return value.localSequence();
     case "peerPosition":
       return value.peerPosition();
     case "rollupReceipt":

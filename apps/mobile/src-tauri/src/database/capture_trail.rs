@@ -1,4 +1,4 @@
-use super::super::replica_commit;
+use super::super::{replica_commit, replica_snapshot::receipt::tail};
 use rusqlite::{functions::FunctionFlags, Connection};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -20,6 +20,7 @@ pub(super) struct Observation {
     links: Arc<Links>,
 }
 pub(super) struct Confirmation {
+    evidence: Option<tail::Pending>,
     link: Link,
     links: Arc<Links>,
 }
@@ -73,6 +74,7 @@ pub(super) fn observe(db: &Connection) -> Result<Observation, String> {
 impl Observation {
     pub(super) fn prepare(&self, db: &Connection, batch: i64) -> Result<Confirmation, String> {
         Ok(Confirmation {
+            evidence: tail::pin(db),
             link: Link {
                 batch: Some(batch),
                 before: self.before.clone(),
@@ -95,6 +97,7 @@ impl Observation {
             return;
         }
         Confirmation {
+            evidence: None,
             link: Link {
                 batch: None,
                 before: self.before,
@@ -109,6 +112,9 @@ impl Confirmation {
     pub(super) fn committed(self, db: &Connection) {
         if replica_commit::token(db).ok().as_deref() != Some(self.link.after.as_str()) {
             return;
+        }
+        if let (Some(evidence), Some(batch)) = (self.evidence, self.link.batch) {
+            let _ = evidence.committed(db, batch, &self.link.after);
         }
         if let Ok(mut links) = self.links.lock() {
             if links.len() == MAX_LINKS {

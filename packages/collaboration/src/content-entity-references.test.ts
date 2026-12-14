@@ -6,6 +6,7 @@ import { createNodeDocument, readNodeDocument } from "./node-document";
 import { NodeTree } from "./node-tree";
 import { collectNodeDocumentEntityReferences } from "./content-entity-references";
 import { nodeDocumentReferenceReplicaCodec } from "./replica-codecs";
+import { storeDocumentState } from "./document-storage";
 
 it("删除的内嵌节点保留稳定引用，正文类型不改写来源或生成新 Yjs 身份", async () => {
   const contract = await prepareContentContract("host.whiteboard", {
@@ -57,6 +58,20 @@ it("删除的内嵌节点保留稳定引用，正文类型不改写来源或生�
       },
     ]);
     expect(nativeValue(nodeDocumentReferenceReplicaCodec.toSql(state)[0])).toEqual(before);
+    // 桌面重开后相同的正文可能已压缩，不能把物理封装当作 Yjs 更新。
+    const stored = storeDocumentState(before);
+    expect(stored.length).toBeLessThan(before.length);
+    const physical = [sqlValue(stored)];
+    const decoded = nodeDocumentReferenceReplicaCodec.fromSql(physical, undefined, {
+      actor: "source",
+      event: "source#1",
+    });
+    expect(nodeDocumentReferenceReplicaCodec.references?.(decoded)).toEqual(references);
+    expect(nodeDocumentReferenceReplicaCodec.normalizeSql?.(physical)).toEqual(state.values);
+    const damaged = stored.slice();
+    const middle = Math.floor(damaged.length / 2);
+    damaged[middle] = damaged[middle]! ^ 1;
+    expect(() => nodeDocumentReferenceReplicaCodec.normalizeSql?.([sqlValue(damaged)])).toThrow();
     const deletion = tree.removeNodes(["embed"], "local");
     expect(readNodeDocument(doc).content).toEqual([]);
     expect(collectNodeDocumentEntityReferences(doc)).toEqual([reference]);

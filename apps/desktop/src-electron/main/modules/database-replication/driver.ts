@@ -275,9 +275,15 @@ export class ReplicaDriver extends SharedReplicaDriver {
       },
       verifiedImage:
         host &&
-        ((scope, context, operation) =>
-          verifiedReplicaImage(host, database, scope, context, operation, (buffer, firstPage) =>
-            nativeCommand(database, "imagePages", buffer, firstPage)
+        ((scope, context, operation, evidence) =>
+          verifiedReplicaImage(
+            host,
+            database,
+            scope,
+            context,
+            operation,
+            (buffer, firstPage) => nativeCommand(database, "imagePages", buffer, firstPage),
+            evidence
           )),
       readTables: body => readDatabaseTables(database, body),
     });

@@ -9,6 +9,7 @@ import {
 } from "@tau/db-schema/replication";
 import { ReplicaConstraintPlanner } from "@tau/database-replication/constraint-planner";
 import { createFactMirror } from "@tau/database-replication/fact-mirror";
+import { preparePageForeignKeys } from "@tau/database-replication/page-foreign-keys";
 import { readBindings } from "@tau/database-replication/physical";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
@@ -218,6 +219,84 @@ it("引用非主键的目标值改变时重建未改写的引用者", async () =
   ).toBeUndefined();
   expect(mirror.db.prepare("SELECT code FROM aliases").pluck().get()).toBe("renamed");
 });
+
+it.each(["node", "wasm"] as const)(
+  "%s 分页候选改键、删父行或解除归属时不能遗漏窗口外的引用者",
+  async engine => {
+    const { store, mirror, edit, rows, field } = await fixture(engine);
+    const selected = new Set(["parents", "holds", "documents"]);
+    const bindings = readBindings(store.driver.db).filter(binding =>
+      selected.has(binding.ref.table)
+    );
+    const planner = new ReplicaConstraintPlanner(
+      mirror,
+      store.profile,
+      bindings,
+      {},
+      new Set(),
+      store.driver.db,
+      undefined,
+      [],
+      undefined,
+      undefined,
+      true
+    );
+    const base = rows.filter(row => selected.has(row.ref.table));
+    expect(planner.validate(base)).toBeUndefined();
+    const before = physical(mirror);
+    // aliases 不在本次规划范围，不能用未改变的 id 证明它引用的 code 仍存在。
+    for (const candidate of [
+      edit("parents", 1, row => field(row, "code", "replaced"), base),
+      edit("parents", 2, row => ({ ...row, deleted: true }), base),
+      edit("holds", 1, row => ({ ...row, deleted: true }), base),
+    ]) {
+      expect(planner.validate(candidate)).toEqual(
+        expect.objectContaining({ code: expect.any(String) })
+      );
+      expect(physical(mirror)).toEqual(before);
+      expect(planner.validate(base)).toBeUndefined();
+    }
+  }
+);
+
+it.each(["node", "wasm"] as const)(
+  "%s 分页候选更换文本父键或写入悬空子行时不能沿用前值证明",
+  async engine => {
+    const driver =
+      engine === "wasm" ? (await WasmReplicaRuntime.create()).open() : new ReplicaDriver();
+    const db = driver.db;
+    db.exec(`
+      CREATE TABLE documents(id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE);
+      CREATE TABLE versions(id TEXT NOT NULL PRIMARY KEY, document TEXT REFERENCES documents(code),
+        previous TEXT REFERENCES versions(id));
+      INSERT INTO documents VALUES(1,'doc');
+      INSERT INTO versions VALUES('first','doc',NULL);
+      INSERT INTO versions VALUES('last','doc','first');
+    `);
+    const store = await ReplicaStore.open(
+      driver,
+      { source: "history", epoch: "epoch", actor: "source" },
+      { versions: { identity: "natural" } }
+    );
+    owned.push(() => store.close());
+    db.pragma("foreign_keys=OFF");
+    const verify = (table: string, key: string | bigint, sql: string) => {
+      db.exec("BEGIN");
+      try {
+        const check = preparePageForeignKeys(db, store.profile, [{ table, key: [sqlValue(key)] }]);
+        db.exec(sql);
+        const valid = (db.pragma("foreign_key_check") as unknown[]).length === 0;
+        expect(check?.() === true).toBe(valid);
+      } finally {
+        db.exec("ROLLBACK");
+      }
+    };
+    verify("versions", "last", "UPDATE versions SET previous=NULL WHERE id='last'");
+    verify("versions", "last", "UPDATE versions SET document='missing' WHERE id='last'");
+    verify("versions", "first", "DELETE FROM versions WHERE id='first'");
+    verify("documents", 1n, "UPDATE documents SET code='other' WHERE id=1");
+  }
+);
 
 it("外层保存点撤销后不能沿用已撤销的约束证明", async () => {
   const { mirror, rows, planner, edit, field } = await fixture();

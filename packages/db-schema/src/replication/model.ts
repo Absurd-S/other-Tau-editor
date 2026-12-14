@@ -57,11 +57,17 @@ export interface ReplicaValueCodec {
   readonly projectedSql?: (row: ReplicaSqlRow) => boolean;
   readonly rowValidation?: {
     readonly reads: readonly string[];
+    /** 纯校验只观察目标行是否存在和这些列。未声明时观察整行。 */
+    readonly readColumns?: readonly string[];
     /** 读取目标由主键首列唯一决定时，允许按该列查找受影响的校验行。 */
     readonly readVariants?: {
       readonly column: string;
       readonly targets: Readonly<Record<string, string>>;
+      /** 只读单列目标键，指定失效列非空时不读取目标。 */
+      readonly lookup?: { key: string; inactive: string };
     };
+    /** 读取从所属主键出发，只沿同一分区的前驱链追溯。 */
+    readonly readChain?: { previous: string; partition: string };
     /** 仅适用于结果完全取决于 row 与 read 的同步纯校验。 */
     readonly cacheable?: true;
     validate(row: ReplicaSqlRow, read: ReplicaSqlRead): void;

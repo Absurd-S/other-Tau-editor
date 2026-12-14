@@ -99,6 +99,8 @@ export interface PlannedReplicaAccess {
   createDriver(image: Uint8Array): ReplicaDriver;
   openSnapshot?(): Promise<{ token: string; driver: ReplicaDriver }>;
   check(): void;
+  /** stamp/query 与原生队列空检查必须在同一只读事务中完成。 */
+  readonly checksPendingOnRead?: boolean;
   prepare?(advance: (input: CapturedSourceCommit) => boolean, previous?: string): Promise<void>;
   committed?(input: PlannedReplicaCommit): Promise<void>;
   effects?(database: Database.Database): PlannedReplicaEffects;
@@ -245,6 +247,22 @@ export class PlannedReplicaEndpoint {
       return false;
     }
   };
+  private async readPrepared(request: { command: "stamp" } | { command: "query"; sql: string }) {
+    this.access.check();
+    // 原生同一快照已核对身份、配置和待发队列，不另做一次跨线程观察。
+    if (this.access.checksPendingOnRead) {
+      try {
+        return await this.access.request(request);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/^(?:Error: )?REPLICA_CAPTURE_PENDING:/.test(message)) throw error;
+      }
+    }
+    this.access.check();
+    await this.access.prepare?.(this.advanceCaptured, this.#cache?.token);
+    this.access.check();
+    return this.access.request(request);
+  }
   private mutate<T>(
     operation: (store: ReplicaStore, retention?: PlannedReplicaRetention) => T | Promise<T>,
     checkpoint?: ReplicaCheckpoint,
@@ -256,9 +274,7 @@ export class PlannedReplicaEndpoint {
     return this.exclusive(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
         const started = Date.now();
-        await this.access.prepare?.(this.advanceCaptured, this.#cache?.token);
-        this.access.check();
-        const current = await this.access.request({ command: "stamp" });
+        const current = await this.readPrepared({ command: "stamp" });
         this.access.check();
         if (
           !current ||
@@ -378,7 +394,7 @@ export class PlannedReplicaEndpoint {
           const length = delta?.length ?? staged.changes!.byteLength;
           const sequences = allocatorSequences(driver, this.access.allocators);
           if (!length && canonicalJson(sequences) === canonicalJson(originalSequences)) {
-            store.confirmPageFacts(token);
+            store.confirmPageFacts(token, "receive");
             effects?.publish();
             return result;
           }
@@ -482,7 +498,7 @@ export class PlannedReplicaEndpoint {
             durationMs: Date.now() - started,
           });
           this.#cache.token = committedToken;
-          store.confirmPageFacts(committedToken);
+          store.confirmPageFacts(committedToken, "receive");
           this.#deltaBytes += length;
           if (delta)
             await this.access.committed?.({
@@ -684,8 +700,33 @@ export class PlannedReplicaEndpoint {
     const frozen = structuredClone(input);
     return this.mutate(store => store.acceptSchema(frozen));
   }
+  localSequence() {
+    return this.mutate(store => store.localSequence());
+  }
+  private async preparePageHorizon(store: ReplicaStore) {
+    const cache = this.#cache;
+    if (!this.access.checksPendingOnRead || !cache || cache.store !== store) return;
+    // mutate 已核对读前水位。原生查询和再次读水位均检查空队列，不在候选事务内推进捕获。
+    await store.preparePageHorizon(async sql => {
+      const token = cache.token;
+      const response = await this.access.request({ command: "query", sql }).catch(error => {
+        if (String(error).includes("REPLICA_QUERY_CAPACITY")) return;
+        throw error;
+      });
+      this.access.check();
+      if (!response || typeof response !== "object") return;
+      const current = await this.access.request({ command: "stamp" });
+      this.access.check();
+      if (!current || typeof current !== "object" || Reflect.get(current, "token") !== token)
+        return;
+      return this.queryRows(response);
+    });
+  }
   peerPosition() {
-    return this.mutate(store => store.peerPosition());
+    return this.mutate(async store => {
+      await this.preparePageHorizon(store);
+      return store.peerPosition();
+    });
   }
   prepareReferenceTarget(target: string) {
     return this.mutate(store => store.prepareReferenceTarget(target));
@@ -712,7 +753,10 @@ export class PlannedReplicaEndpoint {
     });
   }
   preparePeerWatermark(input: Parameters<ReplicaStore["preparePeerWatermark"]>[0]) {
-    return this.mutate(store => store.preparePeerWatermark(input));
+    return this.mutate(async store => {
+      await this.preparePageHorizon(store);
+      return store.preparePeerWatermark(input);
+    });
   }
   peerView() {
     return this.mutate(store => store.peerView());
@@ -876,21 +920,19 @@ export class PlannedReplicaEndpoint {
   }
   private query(sql: string): Promise<Record<string, unknown>[]> {
     return this.exclusive(async () => {
-      await this.access.prepare?.(this.advanceCaptured, this.#cache?.token);
+      const response = await this.readPrepared({ command: "query", sql });
       this.access.check();
-      const response = await this.access.request({ command: "query", sql });
-      if (
-        !response ||
-        typeof response !== "object" ||
-        !Array.isArray(Reflect.get(response, "rows"))
-      )
-        throw new Error("手机查询回执无效");
-      return (Reflect.get(response, "rows") as Record<string, unknown>[]).map(row =>
-        Object.fromEntries(
-          Object.entries(row).map(([name, value]) => [name, nativeValue(readSqlValue(value))])
-        )
-      );
+      return this.queryRows(response);
     });
+  }
+  private queryRows(response: unknown): Record<string, unknown>[] {
+    if (!response || typeof response !== "object" || !Array.isArray(Reflect.get(response, "rows")))
+      throw new Error("手机查询回执无效");
+    return (Reflect.get(response, "rows") as Record<string, unknown>[]).map(row =>
+      Object.fromEntries(
+        Object.entries(row).map(([name, value]) => [name, nativeValue(readSqlValue(value))])
+      )
+    );
   }
   async frames(): Promise<Uint8Array[]> {
     const frames = new Map<string, Uint8Array>();

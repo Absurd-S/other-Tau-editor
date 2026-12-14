@@ -159,6 +159,7 @@ export interface ReplicaEndpoint
   ): ReplicaAdmittedPublication | Promise<ReplicaAdmittedPublication>;
   backlog(): ReplicaBacklog | Promise<ReplicaBacklog>;
   localPending?(): boolean | Promise<boolean>;
+  localSequence?(): string | Promise<string>;
   setDiagnosticRound?(round: string): void | Promise<void>;
   onCommitted(listener: (change: ReplicaCommitted) => void): () => void;
 }
@@ -898,6 +899,7 @@ export class AutomaticReplicaSync {
   }
   private async pump(): Promise<void> {
     let rebound = false;
+    let retriedCapture = false;
     try {
       while (this.#running && this.#dirty) {
         this.#dirty = false;
@@ -958,6 +960,19 @@ export class AutomaticReplicaSync {
               this.#dirty = true;
               continue;
             }
+          }
+          // 在途查询或安装遇到新捕获时，从耐久输入补跑一次。提交结果未知仍按原路径保留。
+          if (
+            !retriedCapture &&
+            this.#dirty &&
+            this.#localQueuedAt !== undefined &&
+            this.#running &&
+            this.#configuration.autoSyncEnabled &&
+            error !== this.#replayError &&
+            roundError.message.startsWith("REPLICA_CAPTURE_PENDING:")
+          ) {
+            retriedCapture = true;
+            continue;
           }
           if (error !== this.#replayError) this.#replayError = undefined;
           this.diagnostics.changed(this.#activePhase, "unconfirmed", {}, error);
@@ -1660,10 +1675,10 @@ export class AutomaticReplicaSync {
     const now = new Date();
     const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}:${now.getTimezoneOffset()}`;
     if (this.#projectionDay !== day) {
-      await this.endpoint.refreshProjections?.();
+      await this.observe("refresh", () => this.endpoint.refreshProjections?.());
       this.#projectionDay = day;
     }
-    this.#backlog = await this.endpoint.backlog();
+    this.#backlog = await this.observe("backlog", () => this.endpoint.backlog());
     if (peerRound?.finish && this.#peers) {
       this.#peerView = { ...(await this.#peers.view()), verified: false };
       const finished = await this.observe("peer-before", peerRound.finish);
@@ -1676,13 +1691,16 @@ export class AutomaticReplicaSync {
     // 发布组未封口、成员尚未到齐或已有下一轮时，暂不发布中间水位，也不授予回收资格。
     const deferWatermark =
       !maintenance && (this.#dirty || this.#waitingForPreparation || this.#backlog.waiting);
-    if (this.#peers && fieldsReady)
-      this.#peerView = deferWatermark
-        ? { ...(await this.#peers.view()), verified: false }
-        : await this.#peers.after(
-            peerRound?.canPublish ? peerRound.publishedSequence : undefined,
-            Boolean(index)
-          );
+    const peers = this.#peers;
+    if (peers && fieldsReady)
+      this.#peerView = await this.observe("peer-after", async () =>
+        deferWatermark
+          ? { ...(await peers.view()), verified: false }
+          : peers.after(
+              peerRound?.canPublish ? peerRound.publishedSequence : undefined,
+              Boolean(index)
+            )
+      );
     const receipt =
       index &&
       fieldsReady &&
@@ -1701,8 +1719,9 @@ export class AutomaticReplicaSync {
     // 基线目录可能已过时；先用原游标追平并发改动，再开始附件和维护。
     if (receipt && index?.baseline) this.#dirty = true;
     const runResources = !this.#dirty;
-    if (runResources) await this.drainResources();
-    this.#backlog = await this.endpoint.backlog();
+    if (runResources && this.syncResources)
+      await this.observe("resource-sync", () => this.drainResources());
+    this.#backlog = await this.observe("backlog", () => this.endpoint.backlog());
     if (this.#backlog.incompatible && !this.#backlog.invalid && recovered) {
       this.#dirty = true;
       return;
@@ -1719,7 +1738,7 @@ export class AutomaticReplicaSync {
         !index.baseline &&
         (!this.#savedReceipt || canonicalJson(this.#savedReceipt) !== canonicalJson(receipt))
       ) {
-        await this.endpoint.confirmTransfer?.(receipt);
+        await this.observe("confirm-transfer", () => this.endpoint.confirmTransfer?.(receipt));
         this.#savedReceipt = receipt;
       }
       this.#receipt = receipt;
@@ -1734,7 +1753,7 @@ export class AutomaticReplicaSync {
       !this.#rollupScan &&
       fieldsReady
     )
-      await this.maintenance?.(this.maintenanceContext());
+      await this.observe("maintenance", () => this.maintenance?.(this.maintenanceContext()));
   }
   private async applyReceived(): Promise<void> {
     this.#activePhase = "plan";

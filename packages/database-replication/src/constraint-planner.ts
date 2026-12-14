@@ -24,7 +24,7 @@ import {
 } from "./codec-admissions";
 import { LocalRows } from "./local-rows";
 import { ConstraintValidation } from "./constraint-validation";
-import { pageForeignKeysValid } from "./page-foreign-keys";
+import { preparePageForeignKeys } from "./page-foreign-keys";
 import {
   bindValue,
   PhysicalRows,
@@ -204,8 +204,17 @@ export class ReplicaConstraintPlanner {
         if (binding) addresses.push({ table: binding.ref.table, key: binding.local });
       }
       database.transaction(() => {
-        const scope = this.#validation.scope(addresses),
+        const scope = this.#validation.scope(
+            addresses,
+            this.verifiedPageMirror && addresses.length === dirty.size
+          ),
           tables = scope?.tables;
+        const checkForeignKeys =
+          this.verifiedPageMirror &&
+          (!this.#initialized || current) &&
+          addresses.length === dirty.size
+            ? preparePageForeignKeys(database, this.profile, addresses)
+            : undefined;
         for (const key of dirty) {
           const row = next.get(key) ?? this.#accepted.get(key);
           const original = row ? undefined : this.#bindingIndex.get(key);
@@ -243,13 +252,8 @@ export class ReplicaConstraintPlanner {
             )
             .run(...values.map(value => (isReplicaBytes(value) ? Buffer.from(value) : value)));
         }
-        const unchanged =
-          this.verifiedPageMirror &&
-          (!this.#initialized || current) &&
-          addresses.length === dirty.size &&
-          pageForeignKeysValid(database, this.profile, addresses);
         const foreignKeys = (
-          unchanged
+          checkForeignKeys?.()
             ? []
             : tables
               ? [...tables].flatMap(
@@ -270,11 +274,16 @@ export class ReplicaConstraintPlanner {
             code: diagnosticReason,
           });
         }
-        validateImplicitReferences(database, this.profile, tables, scope?.rows);
+        const implicit = scope?.implicit();
+        validateImplicitReferences(database, this.profile, implicit?.tables, implicit?.rows);
         blobs.validateOwners(changedBlobs, (table, key) =>
           incomplete.has(localKey(table.name, [sqlValue(key)]))
         );
-        confirmAdmission = this.#admissions.prepare(tables ? addresses : undefined);
+        confirmAdmission = this.#admissions.prepare(
+          tables ? addresses : undefined,
+          undefined,
+          implicit?.preserved
+        );
         confirmValidation = this.#validation.prepare();
       })();
       confirmAdmission?.();

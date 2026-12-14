@@ -148,13 +148,18 @@ pub struct ReplicaReply {
     index: super::reconcile::IndexScope,
 }
 
-pub(crate) fn validate_state(db: &Connection, scope: &CaptureScope) -> Result<(), String> {
+pub(crate) fn validate_identity(db: &Connection, scope: &CaptureScope) -> Result<(), String> {
     verify_configuration(db, &scope.configuration)?;
     let c = &scope.configuration;
     let correct:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)",params![c.source_id,c.epoch,c.actor,c.profile_hash],|row|row.get(0)).map_err(|e|e.to_string())?;
     if !correct {
         return Err("REPLICA_IDENTITY_CHANGED: 复制身份已变化，原输入保留".into());
     }
+    Ok(())
+}
+
+pub(crate) fn validate_state(db: &Connection, scope: &CaptureScope) -> Result<(), String> {
+    validate_identity(db, scope)?;
     let pending: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM replica_capture_batches)",

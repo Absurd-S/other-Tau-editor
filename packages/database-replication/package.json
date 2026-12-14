@@ -33,6 +33,7 @@
     "./hierarchy": "./src/hierarchy.ts",
     "./inputs": "./src/inputs.ts",
     "./install-scope": "./src/install-scope.ts",
+    "./page-foreign-keys": "./src/page-foreign-keys.ts",
     "./physical": "./src/physical.ts",
     "./physical-rows": "./src/physical-rows.ts",
     "./projections": "./src/projections.ts",

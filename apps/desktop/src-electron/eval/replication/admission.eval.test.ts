@@ -1,6 +1,9 @@
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { CodecRowAdmissions } from "@tau/database-replication/codec-admissions";
+import {
+  CodecRowAdmissions,
+  codecAdmissionChanges,
+} from "@tau/database-replication/codec-admissions";
 import { readBindings } from "@tau/database-replication/physical";
 import type { ReplicaStore } from "@tau/database-replication/store";
 import {
@@ -170,6 +173,122 @@ it("已核验映像按主键类型补建依赖时，后续另一类型的同号�
     expect(() => admissions.prepare([{ table: "tasks", key: [sqlValue("one")] }])).toThrow(
       "引用目标缺失"
     );
+  } finally {
+    driver.close();
+  }
+});
+
+it("重开后正文小改可沿用插件出生证明，目标消失或同号重建仍拒绝旧引用", async () => {
+  const driver = new ReplicaDriver({ nativeBinding: binding });
+  const db = driver.db;
+  try {
+    db.exec(`
+      CREATE TABLE notes(id TEXT PRIMARY KEY NOT NULL,created INTEGER NOT NULL,body TEXT NOT NULL);
+      CREATE TABLE links(id TEXT PRIMARY KEY NOT NULL,birth TEXT NOT NULL);
+      INSERT INTO notes VALUES('target',1,'before');
+      INSERT INTO links VALUES('target','1');
+    `);
+    const profile = await compileReplicationProfile(
+      readReplicationCatalog(db),
+      { links: { codecs: { birth: "json-value@1" } } },
+      async bytes => createHash("sha256").update(bytes).digest("hex")
+    );
+    const admissions = new CodecRowAdmissions(db, profile, {
+      "json-value@1": {
+        ...standardReplicaCodecs["json-value@1"],
+        rowValidation: {
+          reads: ["notes"],
+          readColumns: ["created"],
+          cacheable: true,
+          validate(row, read) {
+            const target = read("notes", [row.id]);
+            if (
+              !target ||
+              target.created.kind !== "integer" ||
+              target.created.value !== nativeValue(row.birth)
+            )
+              throw new Error("引用出生证明不符");
+          },
+        },
+      },
+    });
+    admissions.prepare()();
+    const update = (sql: string) =>
+      db.transaction(() => {
+        driver.start(["notes"]);
+        try {
+          db.exec(sql);
+          return admissions.prepare(codecAdmissionChanges(profile, driver.inspect(driver.take())));
+        } finally {
+          driver.stop();
+        }
+      })()();
+    admissions.restoreVerifiedImage();
+    update("UPDATE notes SET body='after'");
+    expect(() => update("UPDATE notes SET created=2")).toThrow("引用出生证明不符");
+    expect(() => update("DELETE FROM notes")).toThrow("引用出生证明不符");
+    expect(() => update("DELETE FROM notes;INSERT INTO notes VALUES('target',3,'other')")).toThrow(
+      "引用出生证明不符"
+    );
+    expect(db.prepare("SELECT created,body FROM notes").get()).toEqual({
+      created: 1n,
+      body: "after",
+    });
+  } finally {
+    driver.close();
+  }
+});
+
+it("冷开后批量改写历史时，最后一批祖先变化仍会拒绝不匹配的未改写后继", async () => {
+  const driver = new ReplicaDriver({ nativeBinding: binding });
+  const db = driver.db;
+  try {
+    db.exec(`
+      CREATE TABLE versions(id INTEGER PRIMARY KEY AUTOINCREMENT,doc TEXT NOT NULL,previous INTEGER,value TEXT NOT NULL);
+      CREATE TABLE receipts(id INTEGER PRIMARY KEY AUTOINCREMENT,expected TEXT NOT NULL);
+      WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<72)
+      INSERT INTO versions SELECT i,'doc',CASE WHEN i>70 THEN i-1 END,'original' FROM seq;
+      INSERT INTO receipts VALUES(72,'"original"');
+    `);
+    const profile = await compileReplicationProfile(
+      readReplicationCatalog(db),
+      { receipts: { codecs: { expected: "json-value@1" } } },
+      async bytes => createHash("sha256").update(bytes).digest("hex")
+    );
+    const admissions = new CodecRowAdmissions(db, profile, {
+      "json-value@1": {
+        ...standardReplicaCodecs["json-value@1"],
+        rowValidation: {
+          reads: ["versions"],
+          readChain: { partition: "doc", previous: "previous" },
+          cacheable: true,
+          validate(row, read) {
+            const current = read("versions", [row.id]);
+            const parent = current && read("versions", [current.previous]);
+            const ancestor = parent && read("versions", [parent.previous]);
+            if (
+              row.expected.kind !== "text" ||
+              ancestor?.value.kind !== "text" ||
+              JSON.parse(row.expected.value) !== ancestor.value.value
+            )
+              throw new Error("历史祖先已经改变");
+          },
+        },
+      },
+    });
+    admissions.prepare()();
+    admissions.restoreVerifiedImage();
+    const update = db.transaction(() => {
+      db.exec("UPDATE versions SET value='changed' WHERE id<=70");
+      admissions.prepare(
+        Array.from({ length: 70 }, (_, index) => ({
+          table: "versions",
+          key: [sqlValue(BigInt(index + 1))],
+        }))
+      );
+    });
+    expect(update).toThrow("历史祖先已经改变");
+    expect(db.prepare("SELECT value FROM versions WHERE id=70").pluck().get()).toBe("original");
   } finally {
     driver.close();
   }

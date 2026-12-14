@@ -78,6 +78,7 @@ type HistoryGcCalls = {
   };
 };
 export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
+  localSequence: { input: undefined; output: string };
   diagnosticRound: { input: string; output: void };
   flushPageReceipt: { input: "idle" | "suspend"; output: void };
   upgrade: {

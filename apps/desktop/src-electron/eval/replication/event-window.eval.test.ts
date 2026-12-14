@@ -319,6 +319,35 @@ it("近期迟到修改只重算有界尾段，结果与关闭缓存的规范重�
   equal(warm, cold);
 });
 
+it("原生捕获后收到同一时钟的独立写入，只撤回有前值的尾段并与完整重放一致", async () => {
+  // 待办编辑与另一端回传的身份记录同钟，捕获后不能丢掉可核验的事务前值。
+  const checkpoint = await seed(),
+    warm = await make(checkpoint),
+    cold = await make(checkpoint, "cold", false),
+    remote = await make(checkpoint, "remote", false);
+  warm.write(db => db.exec("UPDATE notes SET title='已同步标题' WHERE id=1"));
+  await apply(remote, warm.frames());
+  const native = new ReplicaDriver({}, warm.driver.db.serialize());
+  try {
+    native.start(["notes"]);
+    native.db.exec("UPDATE notes SET title='本机编辑' WHERE id=1");
+    warm.applyCaptured(native.take());
+  } finally {
+    native.stop();
+    native.close();
+  }
+  remote.write(db => db.exec("UPDATE notes SET body='远端修改' WHERE id=1"));
+  await apply(cold, warm.frames());
+  await apply(cold, remote.frames());
+  await apply(warm, remote.frames());
+  expect(warm.replayDiagnostics.mode).toBe("window");
+  expect(warm.driver.db.prepare("SELECT title,body FROM notes").get()).toEqual({
+    title: "本机编辑",
+    body: "远端修改",
+  });
+  equal(warm, cold);
+});
+
 it("撤回尾段时补齐修改前的引用闭包，不把旧引用遗失为不存在", async () => {
   const origin = await make(undefined, "origin", false),
     checkpoint = origin.checkpoint();
@@ -638,44 +667,76 @@ it("尾段重算保留协同文字、仅删除更新、计数集合与记录内�
   equal(warm, cold);
 });
 
-it("正文先到、历史后到时，跨过独立后台事件仍与规范回放收敛", async () => {
-  const checkpoint = await seed();
-  const source = await make(checkpoint, "mobile");
-  const background = await make(checkpoint, "background");
-  const cold = await make(checkpoint, "cold", false);
-  const warm = await peer(checkpoint, ":memory:", "receiver", {
-    storeOptions: {
-      eventWindow: { maxTransactions: 2 },
-      lateEventPolicy(event) {
-        if (event.mutations.every(m => m.row.table === "folders")) return "independent";
-        if (event.mutations.every(m => m.row.table === "notes" && m.kind === "update"))
-          return "update";
-        return undefined;
-      },
-    },
-  });
-  stores.push(warm);
-  source.write(db => db.exec("UPDATE notes SET body='gg'"));
-  source.write(db => db.exec("INSERT INTO folders(title) VALUES('interleaved')"));
-  source.write(db => db.exec("UPDATE notes SET title='published'"));
-  source.registerPublication({ id: "edit", events: ["mobile#1", "mobile#3"] });
-  const [first, other, last] = source.frames();
-  for (let i = 0; i < 10; i++) {
-    background.write(db => db.prepare("INSERT INTO folders(title) VALUES(?)").run(String(i)));
-    if (i === 4) background.write(db => db.exec("UPDATE notes SET title='later'"));
+// 删除 gg 的编辑发生在一段独立后台写入之前，迟到时接收端可能已经重开。
+it.each(["同一会话", "重开", "重开后收紧规则"])(
+  "正文先到、历史后到时，跨过独立后台事件仍与规范回放收敛 (%s)",
+  async reopen => {
+    const checkpoint = await seed();
+    const source = await make(checkpoint, "mobile");
+    const background = await make(checkpoint, "background");
+    const cold = await make(checkpoint, "cold", false);
+    const directory = mkdtempSync(join(tmpdir(), "tau-publication-"));
+    directories.push(directory);
+    const file = join(directory, "test.db");
+    const open = (first: boolean) =>
+      peer(first ? checkpoint : undefined, file, "receiver", {
+        driver: new ReplicaDriver({ verificationHost: { getPath: () => directory } }, file),
+        initialize(db) {
+          if (first) {
+            db.exec(
+              "CREATE TABLE padding(data BLOB);INSERT INTO padding VALUES(zeroblob(1048576))"
+            );
+          }
+        },
+        policies: { ...policies, padding: { scope: "local" } },
+        storeOptions: {
+          verificationScope: () => "today",
+          eventWindow: { maxTransactions: 2 },
+          lateEventPolicy(event) {
+            if (
+              (first || reopen !== "重开后收紧规则") &&
+              event.mutations.every(m => m.row.table === "folders")
+            )
+              return "independent";
+            if (event.mutations.every(m => m.row.table === "notes" && m.kind === "update"))
+              return "update";
+            return undefined;
+          },
+        },
+      });
+    let warm = await open(true);
+    stores.push(warm);
+    source.write(db => db.exec("UPDATE notes SET body='gg'"));
+    source.write(db => db.exec("INSERT INTO folders(title) VALUES('interleaved')"));
+    source.write(db => db.exec("UPDATE notes SET title='published'"));
+    source.registerPublication({ id: "edit", events: ["mobile#1", "mobile#3"] });
+    const [first, other, last] = source.frames();
+    for (let i = 0; i < 10; i++) {
+      background.write(db => db.prepare("INSERT INTO folders(title) VALUES(?)").run(String(i)));
+      if (i === 4) background.write(db => db.exec("UPDATE notes SET title='later'"));
+    }
+    for (const store of [warm, cold]) {
+      await apply(store, [other!, ...background.frames()]);
+    }
+    if (reopen !== "同一会话") {
+      warm.close();
+      warm = await open(false);
+      stores.push(warm);
+      await warm.prepareOpening(() => Promise.resolve());
+    }
+    for (const store of [warm, cold]) {
+      await apply(store, [first!]);
+      expect(store.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("共同正文");
+    }
+    equal(warm, cold);
+    expect(warm.replayDiagnostics.events).toBeLessThan(background.frames().length);
+    for (const store of [warm, cold]) await apply(store, [last!]);
+    equal(warm, cold);
+    if (reopen === "重开后收紧规则") expect(warm.replayDiagnostics.mode).toBe("full");
+    else expect(warm.replayDiagnostics.events).toBeLessThan(background.frames().length);
+    expect(warm.driver.db.prepare("SELECT title,body FROM notes").get()).toEqual({
+      title: "later",
+      body: "gg",
+    });
   }
-  for (const store of [warm, cold]) {
-    await apply(store, [other!, ...background.frames()]);
-    await apply(store, [first!]);
-    expect(store.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("共同正文");
-  }
-  equal(warm, cold);
-  expect(warm.replayDiagnostics.events).toBeLessThan(background.frames().length);
-  for (const store of [warm, cold]) await apply(store, [last!]);
-  equal(warm, cold);
-  expect(warm.replayDiagnostics.events).toBeLessThan(background.frames().length);
-  expect(warm.driver.db.prepare("SELECT title,body FROM notes").get()).toEqual({
-    title: "later",
-    body: "gg",
-  });
-});
+);

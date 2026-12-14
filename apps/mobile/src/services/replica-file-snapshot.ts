@@ -19,7 +19,7 @@ type ReceiptPort = (
   expected: string,
   context: string,
   save?: string
-) => Promise<{ status: "saved" | "hit" | "miss"; material?: string }>;
+) => Promise<{ status: "saved" | "hit" | "miss" | "stale"; material?: string }>;
 const receiptPorts = new WeakMap<ReplicaDriver, ReceiptPort>();
 
 // 同一会话只保留最新的已确认提交，摘要工作不占用规划队列。
@@ -32,15 +32,18 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
       durationMs: Date.now() - started,
     });
   let queuedAt: number | undefined;
-  let saved: string | undefined;
-  let pending: { token: string; run: () => Promise<void> } | undefined;
+  type Watermark = { token: string; settled: boolean };
+  let saved: Watermark | undefined;
+  let pending: (Watermark & { run: () => Promise<void> }) | undefined;
+  const covers = (prior: Watermark | undefined, next: Watermark) =>
+    prior?.token === next.token && (prior.settled || !next.settled);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let writing = false;
   let lastStarted: number | undefined;
   let requested = false;
   const arm = () => {
     clearTimeout(timer);
-    if (pending?.token === saved) pending = undefined;
+    if (pending && covers(saved, pending)) pending = undefined;
     if (!pending) {
       queuedAt = undefined;
       requested = false;
@@ -96,27 +99,31 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
         return reply.material;
       }
     },
-    accepted(token: string) {
-      saved = token;
+    accepted(token: string, settled: boolean) {
+      saved = { token, settled };
     },
     schedule(
       driver: ReplicaDriver,
       token: string,
       context: string,
-      encode: () => string | undefined
+      encode: () => string | undefined,
+      settled: boolean
     ) {
       const port = receiptPorts.get(driver);
-      if (!port || token === saved) return;
+      const next = { token, settled };
+      if (!port || covers(saved, next)) return;
+      if (pending?.token === token && pending.settled && !settled) return;
       const refresh = pending?.token !== token;
       queuedAt ??= Date.now();
       pending = {
         token,
+        settled,
         async run() {
           const started = Date.now();
           const material = encode();
           if (!material) return report("receipt-skipped", started);
           if ((await port(token, context, material)).status === "saved") {
-            saved = token;
+            saved = next;
             report("receipt-saved", started);
           } else report("receipt-stale", started);
         },
@@ -130,16 +137,11 @@ export type OpenReplicaOverlay = (
   purpose: "capture" | "receive"
 ) => Promise<Parameters<WasmReplicaRuntime["openPages"]>[1]>;
 
-export async function openMobileReplicaFileSnapshot(
-  scope: MobileCaptureScope,
+async function openPageLease(
+  frozen: MobileCaptureScope,
   purpose: "capture" | "receive",
-  runtime: WasmReplicaRuntime,
-  check: () => void,
-  transport: ReplicaInvoke,
-  overlay: OpenReplicaOverlay
-): Promise<{ stamp: string; driver: ReplicaDriver }> {
-  check();
-  const frozen = structuredClone(scope);
+  transport: ReplicaInvoke
+) {
   const lease = await trackLibraryRequest(
     transport<{
       status: string;
@@ -154,6 +156,20 @@ export async function openMobileReplicaFileSnapshot(
   );
   if (lease?.status !== "pages" || !/^[a-f0-9-]{36}$/.test(lease.id))
     throw new Error("REPLICA_PAGES_INVALID");
+  return lease;
+}
+
+export async function openMobileReplicaFileSnapshot(
+  scope: MobileCaptureScope,
+  purpose: "capture" | "receive",
+  runtime: WasmReplicaRuntime,
+  check: () => void,
+  transport: ReplicaInvoke,
+  overlay: OpenReplicaOverlay
+): Promise<{ stamp: string; driver: ReplicaDriver }> {
+  check();
+  const frozen = structuredClone(scope);
+  const lease = await openPageLease(frozen, purpose, transport);
   const { id, url, pageSize, pages, stamp } = lease;
   let closed = false;
   let file: Awaited<ReturnType<OpenReplicaOverlay>> | undefined;
@@ -251,17 +267,35 @@ export async function openMobileReplicaFileSnapshot(
       },
       file
     );
-    if (purpose === "receive" && lease.receipt) {
+    if (lease.receipt) {
       receiptPorts.set(driver, async (expected, context, save) => {
         check();
-        if (closed) throw new Error("REPLICA_PAGES_STALE");
-        const command = "replica_snapshot_receipt";
-        return trackLibraryRequest(
-          transport<Awaited<ReturnType<ReceiptPort>>>(command, {
-            payload: { scope: frozen, id, expected, context, save },
-          }),
-          command
-        );
+        const run = (id: string) => {
+          const command = "replica_snapshot_receipt";
+          return trackLibraryRequest(
+            transport<Awaited<ReturnType<ReceiptPort>>>(command, {
+              payload: { scope: frozen, id, expected, context, save },
+            }),
+            command
+          );
+        };
+        if (save === undefined || (purpose === "receive" && !closed)) {
+          if (closed) throw new Error("REPLICA_PAGES_STALE");
+          return run(id);
+        }
+        // 捕获租约只证明写前状态。签发时重新核实队列已空、主库身份与提交水位。
+        const current = await openPageLease(frozen, "receive", transport);
+        try {
+          check();
+          if (!current.receipt || current.stamp !== expected) return { status: "stale" };
+          return await run(current.id);
+        } finally {
+          const command = "replica_snapshot_release";
+          await trackLibraryRequest(
+            transport(command, { payload: { scope: frozen, id: current.id } }),
+            command
+          );
+        }
       });
     }
     return { stamp, driver };

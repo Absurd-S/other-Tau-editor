@@ -1,7 +1,8 @@
 import { Buffer } from "./bytes";
 import type Database from "better-sqlite3";
-import { compareStamp, referenceKey } from "@tau/db-schema/replication";
-import type { LogicalRow, ReplicaEvent } from "@tau/db-schema/replication";
+import { canonicalJson, compareStamp, referenceKey } from "@tau/db-schema/replication";
+import type { LogicalRow, ReplicaEvent, RowReference } from "@tau/db-schema/replication";
+import { createHash } from "./crypto";
 
 export interface EventWindowLimits {
   readonly maxTransactions?: number;
@@ -89,6 +90,7 @@ export class ReplicaEventWindow {
       maxBytes: this.maxBytes,
       maxTransactions: this.maxTransactions,
       entries: this.#entries,
+      tail: this.tail.snapshot(),
       bytes: this.#bytes,
       beforeClock: this.#beforeClock,
       initialized: this.#initialized,
@@ -100,12 +102,11 @@ export class ReplicaEventWindow {
     window.#bytes = snapshot.bytes;
     window.#beforeClock = snapshot.beforeClock;
     window.#initialized = snapshot.initialized;
+    window.tail = PublicationTail.restore(window.tail.limits, snapshot.tail);
     return window;
   }
   fork(): ReplicaEventWindow {
-    const copy = ReplicaEventWindow.restore(this.snapshot());
-    copy.tail = this.tail.fork();
-    return copy;
+    return ReplicaEventWindow.restore(this.snapshot());
   }
   empty(beforeClock?: bigint): ReplicaEventWindow {
     const next = new ReplicaEventWindow(this);
@@ -138,12 +139,12 @@ export class ReplicaEventWindow {
     }
     if (!this.#initialized) {
       this.#beforeClock = BigInt(
-        database
+        (database
           .prepare(
-            "SELECT COALESCE(MAX(e.lamport),0) FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE a.status='applied' AND e.lamport<?"
+            "SELECT e.lamport FROM replica_events e WHERE e.lamport<? AND EXISTS(SELECT 1 FROM replica_applications a WHERE a.event_id=e.id AND a.status='applied') ORDER BY e.lamport DESC LIMIT 1"
           )
           .pluck()
-          .get(BigInt(first.clock)) as bigint | number
+          .get(BigInt(first.clock)) as bigint | number) ?? 0n
       );
       this.#initialized = true;
     }
@@ -218,17 +219,165 @@ export type LateEventPolicy = (
   event: ReplicaEvent
 ) => "independent" | "update" | "edit" | undefined;
 
+// 回执只保留定位旧字段的事件号与整行摘要，插件值等业务内容只从原件读取。
+type RowOrigin = {
+  digest: string;
+  fields: Record<string, { event: string; sources?: readonly string[] }>;
+};
+type TailHint = { origins: RowOrigin[]; bytes: number };
+type TailEntry = Entry | TailHint | null;
+export interface TailReader {
+  event(id: string): ReplicaEvent | undefined;
+  current(ref: RowReference): LogicalRow | undefined;
+  baseline(ref: RowReference): LogicalRow | undefined;
+  policy: LateEventPolicy;
+}
+const rowDigest = (row: LogicalRow) =>
+  createHash("sha256").update(canonicalJson(row)).digest("hex");
+
+function rowOrigin(row: LogicalRow): RowOrigin {
+  return {
+    digest: rowDigest(row),
+    fields: Object.fromEntries(
+      Object.entries(row.fields).map(([key, { event, sources }]) => [key, { event, sources }])
+    ),
+  };
+}
+
+function restoreUpdate(
+  id: string,
+  hint: TailHint,
+  reader: TailReader,
+  budget: number
+): Entry | undefined {
+  const event = reader.event(id);
+  if (!event || reader.policy(event) !== "update" || event.mutations.length !== hint.origins.length)
+    return;
+  const before: [string, LogicalRow][] = [];
+  for (const [index, mutation] of event.mutations.entries()) {
+    if (mutation.kind !== "update") return;
+    const origin = hint.origins[index];
+    const key = referenceKey(mutation.row);
+    const current = reader.current(mutation.row);
+    if (!origin || !current || current.deleted) return;
+    const fields = { ...current.fields };
+    let baseline: LogicalRow | undefined;
+    for (const name of Object.keys(fields)) {
+      const field = origin.fields?.[name];
+      if (
+        !field ||
+        typeof field.event !== "string" ||
+        (field.sources !== undefined && !Array.isArray(field.sources))
+      )
+        return;
+      const { event: source, sources } = field;
+      if (
+        source === fields[name].event &&
+        canonicalJson(sources ?? []) === canonicalJson(fields[name].sources ?? [])
+      )
+        continue;
+      baseline ??= reader.baseline(mutation.row);
+      if (baseline?.fields[name]?.event === source) {
+        fields[name] = baseline.fields[name];
+        continue;
+      }
+      const original = reader.event(source);
+      const write = original?.mutations.find(item => referenceKey(item.row) === key);
+      if (!original || !write || write.kind === "delete" || !write.fields[name]) return;
+      const { actor, sequence, clock } = original;
+      fields[name] = {
+        event: source,
+        stamp: { actor, sequence, clock },
+        value: write.fields[name],
+        ...(sources ? { sources } : {}),
+      };
+    }
+    const row = { ...current, fields };
+    // 合并值、多来源字段、删除恢复或规则变化无法精确重建时不能猜测前值。
+    if (rowDigest(row) !== origin.digest) return;
+    before.push([key, row]);
+  }
+  const events = [event];
+  const bytes = boundedSize({ events, before }, budget);
+  if (bytes <= budget) return { event, events, before, firstClock: BigInt(event.clock), bytes };
+}
+
 export class PublicationTail {
-  readonly #entries = new Map<string, Entry | null>();
+  readonly #entries = new Map<string, TailEntry>();
   #bytes = 0;
   #high = 0n;
+  #fromReceipt = false;
   constructor(readonly limits: Required<EventWindowLimits>) {}
-  fork() {
-    const copy = new PublicationTail(this.limits);
-    for (const [key, entry] of this.#entries) copy.#entries.set(key, entry);
-    copy.#bytes = this.#bytes;
-    copy.#high = this.#high;
+  snapshot() {
+    return {
+      entries: this.#entries,
+      bytes: this.#bytes,
+      high: this.#high,
+      fromReceipt: this.#fromReceipt,
+    };
+  }
+  static restore(
+    limits: Required<EventWindowLimits>,
+    snapshot: ReturnType<PublicationTail["snapshot"]>
+  ) {
+    const copy = new PublicationTail(limits);
+    for (const [key, entry] of snapshot.entries) copy.#entries.set(key, entry);
+    copy.#bytes = snapshot.bytes;
+    copy.#high = snapshot.high;
+    copy.#fromReceipt = snapshot.fromReceipt;
     return copy;
+  }
+  fork() {
+    return PublicationTail.restore(this.limits, this.snapshot());
+  }
+  receipt(): string | undefined {
+    if (!this.#entries.size) return;
+    const hints: [string, RowOrigin[] | null][] = [];
+    let budget = 128 * 1024;
+    for (const [id, entry] of [...this.#entries].reverse()) {
+      if (entry && "before" in entry && entry.before.some(([, row]) => !row || row.deleted))
+        continue;
+      const origins = !entry
+        ? null
+        : "origins" in entry
+          ? entry.origins
+          : entry.before.flatMap(([, row]) => (row ? [rowOrigin(row)] : []));
+      budget -= boundedSize([id, origins], budget) + 1;
+      if (budget < 0) break;
+      hints.push([id, origins]);
+    }
+    if (hints.length) return JSON.stringify([String(this.#high), hints.reverse()]);
+  }
+  // 只允许在宿主已核对完整映像及回执摘要后使用。实际撤回时再按需取原件。
+  restoreReceipt(material: string) {
+    try {
+      const [high, hints]: [string, [string, RowOrigin[] | null][]] = JSON.parse(material);
+      if (
+        material.length > 128 * 1024 ||
+        !Array.isArray(hints) ||
+        hints.length > 1024 ||
+        !/^\d+$/.test(high)
+      )
+        return;
+      const entries = new Map<string, TailEntry>();
+      let total = 0;
+      for (const [id, origins] of hints) {
+        if (typeof id !== "string" || entries.has(id)) return;
+        const bytes =
+          origins === null ? 0 : boundedSize([id, origins], this.limits.maxBytes - total);
+        total += bytes;
+        if (total > this.limits.maxBytes) return;
+        if (origins !== null && (!Array.isArray(origins) || !origins.length)) return;
+        entries.set(id, origins === null ? null : { origins, bytes });
+      }
+      this.#high = BigInt(high);
+      this.#fromReceipt = true;
+      this.#entries.clear();
+      for (const [id, entry] of entries) this.#entries.set(id, entry);
+      this.#bytes = total;
+    } catch {
+      // 可选的迟到依据损坏时仍走规范重放。
+    }
   }
   remember(
     events: readonly ReplicaEvent[],
@@ -269,22 +418,43 @@ export class PublicationTail {
     db: Database.Database,
     pending: readonly ReplicaEvent[],
     cut: bigint,
-    firstIndependent: bigint
+    firstIndependent: bigint,
+    reader: TailReader
   ): EventWindowSelection | undefined {
     const tail = db
       .prepare(
         "SELECT e.id,e.lamport FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE a.status='applied' AND e.lamport>=? LIMIT 1025"
       )
       .all(cut) as { id: string; lamport: bigint }[];
+    // 已有成员后来被编入多事件发布组时，单事件前值不能再证明组边界。
+    const grouped = db.prepare(`SELECT 1 FROM replica_publication_members m
+      JOIN replica_publication_members s ON s.publication_id=m.publication_id
+      WHERE m.event_id=? AND s.event_id<>m.event_id LIMIT 1`);
     for (const row of tail) {
       const entry = this.#entries.get(row.id);
-      if (entry === undefined || (entry === null && row.lamport >= firstIndependent)) return;
+      if (
+        entry === undefined ||
+        (entry === null && row.lamport >= firstIndependent) ||
+        grouped.get(row.id)
+      )
+        return;
+      // 重开后宿主的可交换性判定可能收紧，不能仅凭旧分类跳过事件。
+      if (entry === null && this.#fromReceipt) {
+        const event = reader.event(row.id);
+        if (!event || reader.policy(event) !== "independent") return;
+      }
     }
     const ids = new Set(tail.map(row => row.id));
-    const entries = [...this.#entries].flatMap(([id, entry]) =>
-      entry && ids.has(id) ? [entry] : []
-    );
-    if (entries.length > this.limits.maxTransactions) return;
+    const entries: Entry[] = [];
+    let budget = this.limits.maxBytes;
+    for (const [id, entry] of this.#entries) {
+      if (!entry || !ids.has(id)) continue;
+      if (entries.length >= this.limits.maxTransactions) return;
+      const update = "origins" in entry ? restoreUpdate(id, entry, reader, budget) : entry;
+      if (!update || update.bytes > budget) return;
+      budget -= update.bytes;
+      entries.push(update);
+    }
     return selectEntries(entries, pending, cut - 1n, true);
   }
 }

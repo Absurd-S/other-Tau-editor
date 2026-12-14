@@ -13,7 +13,7 @@ import {
   subscribeDatabaseReplacement,
   prepareLibraryReplacement,
 } from "../services/database-runtime";
-import { useMemoizedFn, useThrottleFn } from "ahooks";
+import { useDebounceFn, useMemoizedFn } from "ahooks";
 import type { Descendant } from "slate";
 import * as tauri from "../services/tauri";
 import { parseInvokeError } from "../services/errors";
@@ -210,12 +210,14 @@ export function useEditContent(
     return write;
   });
 
-  const { run: throttledSave, cancel: cancelThrottledSave } = useThrottleFn(
+  const { run: throttledSave, cancel: cancelThrottledSave } = useDebounceFn(
     (request: SaveRequest) => {
       void saveContent(request);
     },
     {
-      wait: options?.wait ?? 1000,
+      // 停笔后尽快保存，长时间连续输入仍按原先的最长间隔落库。
+      wait: options?.wait ?? 300,
+      maxWait: options?.wait ?? 1000,
       leading: false,
       trailing: true,
     }

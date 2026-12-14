@@ -35,8 +35,10 @@ import {
 
 const desktop = resolve(__dirname, ".."),
   localRequire = createRequire(join(desktop, "package.json"));
+const documentStart = process.platform === "darwin" ? "Meta+ArrowUp" : "Control+Home";
 const documentEnd = process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End";
 const applications: ElectronApplication[] = [];
+const latencyBenchmark = process.env.TAU_REPLICA_LATENCY === "1";
 async function invoke<T>(page: Page, channel: string, ...args: unknown[]): Promise<T> {
   return page.evaluate(
     ({ channel, args }) =>
@@ -60,6 +62,7 @@ async function launch(
   const Database = localRequire("better-sqlite3");
   const schema = readFileSync(resolve(desktop, "../../packages/db-schema/schema/main.sql"), "utf8");
   const databaseFile = join(directory, "home/.editor", configuration.database);
+  const measureReopen = latencyBenchmark && existsSync(databaseFile);
   if (!existsSync(databaseFile)) {
     const initial = new Database(databaseFile);
     try {
@@ -117,7 +120,25 @@ async function launch(
   const environment = Object.fromEntries(
     Object.entries(process.env).filter(
       ([name, value]) =>
-        !["ELECTRON_RUN_AS_NODE", "VITE_DEV_SERVER_URL"].includes(name) && typeof value === "string"
+        (latencyBenchmark
+          ? [
+              "LANG",
+              "LC_ALL",
+              "PATH",
+              "SHELL",
+              "USER",
+              "LOGNAME",
+              "TMPDIR",
+              "__CF_USER_TEXT_ENCODING",
+              "XPC_SERVICE_NAME",
+              "XPC_FLAGS",
+              "SystemRoot",
+              "WINDIR",
+              "TEMP",
+              "TMP",
+            ].includes(name)
+          : !["ELECTRON_RUN_AS_NODE", "VITE_DEV_SERVER_URL"].includes(name)) &&
+        typeof value === "string"
     )
   ) as Record<string, string>;
   const temporary = join(directory, "temporary");
@@ -132,6 +153,7 @@ async function launch(
     env: {
       ...environment,
       TAU_HOME_DIR: join(directory, "home"),
+      ...(latencyBenchmark ? { HOME: join(directory, "home") } : {}),
       TMPDIR: temporary,
       TAU_TELEMETRY_DISABLED: "1",
       TAU_CONTENT_PRODUCTION_DIRECTORY: directory,
@@ -156,12 +178,13 @@ async function launch(
     () => Boolean((window as unknown as { electron?: unknown }).electron),
     { timeout: 60000 }
   );
-  await expect
-    .poll(() => invoke(page, "database-replica:status", "data.db"), { timeout: 90000 })
-    .toMatchObject({
-      phase: offline ? "error" : "idle",
-      validationTables,
-    });
+  if (!measureReopen)
+    await expect
+      .poll(() => invoke(page, "database-replica:status", "data.db"), { timeout: 90000 })
+      .toMatchObject({
+        phase: offline ? "error" : "idle",
+        validationTables,
+      });
   return { application, page, validationTables };
 }
 async function openTodos(page: Page) {
@@ -974,7 +997,9 @@ test("两个正式 Tau 实例自动复制真实写入，接收保留页面草稿
 });
 
 test("真实正文编辑器双向增量合入，保留原编辑器、焦点、撤销并在离线重开后恢复", async () => {
-  test.setTimeout(process.env.TAU_REPLICA_CONTENT_STRESS === "1" ? 360000 : 240000);
+  test.setTimeout(
+    latencyBenchmark ? 480000 : process.env.TAU_REPLICA_CONTENT_STRESS === "1" ? 360000 : 240000
+  );
   const directory = resolve(desktop, "../../output/replica-desktop-content-live", randomUUID());
   mkdirSync(directory, { recursive: true });
   const relayFile = join(directory, "relay.db");
@@ -1055,6 +1080,74 @@ test("真实正文编辑器双向增量合入，保留原编辑器、焦点、�
     await expect(createDialog).toBeHidden({ timeout: 30000 });
     const aEditor = await openEditor(a.page, initial),
       bEditor = await openEditor(b.page, initial);
+    if (latencyBenchmark) {
+      const report = join(directory, "latency.ndjson");
+      console.info("latency", report);
+      const record = (sample: object) => appendFileSync(report, JSON.stringify(sample) + "\n");
+      let sender = a,
+        editor = aEditor;
+      const slow: number[] = [];
+      const measure = async (kind: "hot" | "cold" | "burst", n: number) => {
+        await editor.click();
+        await sender.page.keyboard.press(documentEnd);
+        const before = await editor.innerText();
+        expect(await bEditor.innerText()).toBe(before);
+        const marker = "[" + kind + n + "]";
+        if (kind === "burst") {
+          await sender.page.keyboard.insertText(marker + "gg");
+          await sender.page.keyboard.press("Backspace");
+        }
+        const started = performance.now();
+        if (kind === "burst") await sender.page.keyboard.press("Backspace");
+        else await sender.page.keyboard.insertText(marker);
+        const expected = await editor.innerText();
+        expect(expected.split(marker)).toHaveLength(2);
+        expect(expected.replace(marker, "")).toBe(before);
+        // 计入最后一次输入、保存与显示，不把数据库收到帧当作编辑器已经合入。
+        const shown = await bEditor.evaluate(async (element, value) => {
+          const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+          const limit = performance.now() + 12000;
+          while (performance.now() < limit) {
+            if (
+              element.isConnected &&
+              element.getClientRects().length &&
+              (element as HTMLElement).innerText === value
+            ) {
+              await frame();
+              await frame();
+              if (
+                element.isConnected &&
+                element.getClientRects().length &&
+                (element as HTMLElement).innerText === value
+              )
+                return true;
+            }
+            await frame();
+          }
+          return false;
+        }, expected);
+        const ms = performance.now() - started;
+        const same =
+          (await editor.innerText()) === expected && (await bEditor.innerText()) === expected;
+        record({ kind, n, ms, shown, same });
+        expect(shown && same).toBe(true);
+        if (ms > (kind === "cold" ? 5000 : 2000)) slow.push(ms);
+      };
+      for (let i = 0; i < 30; i++) await measure("hot", i);
+      for (let i = 0; i < 15; i++) await measure("burst", i);
+      for (let i = 0; i < 6; i++) {
+        await invoke(sender.page, "close-all-database");
+        await sender.application.close();
+        applications.splice(applications.indexOf(sender.application), 1);
+        const started = performance.now();
+        sender = await launch(folders[0], relayUrl, false, tables);
+        editor = await openEditor(sender.page, initial);
+        record({ kind: "open", n: i, ms: performance.now() - started });
+        await measure("cold", i);
+      }
+      expect(slow).toEqual([]);
+      return;
+    }
     const connection = await invoke<{ connectionId: string }>(
       b.page,
       "create-or-connect-database",
@@ -1062,9 +1155,30 @@ test("真实正文编辑器双向增量合入，保留原编辑器、焦点、�
       false,
       "normal"
     );
-    await bEditor.click();
-    await b.page.keyboard.press("Control+Home");
-    for (let step = 0; step < 3; step++) await b.page.keyboard.press("ArrowRight");
+    const placeCaret = async () => {
+      await bEditor.click();
+      await b.page.keyboard.press(process.platform === "darwin" ? "Meta+a" : "Control+a");
+      await b.page.keyboard.press("ArrowLeft");
+      for (let step = 0; step < 3; step++) await b.page.keyboard.press("ArrowRight");
+      await expect
+        .poll(() =>
+          bEditor.evaluate(element => {
+            const selection = window.getSelection();
+            if (
+              !selection?.isCollapsed ||
+              !selection.anchorNode ||
+              !element.contains(selection.anchorNode)
+            )
+              return -1;
+            const range = document.createRange();
+            range.selectNodeContents(element);
+            range.setEnd(selection.anchorNode, selection.anchorOffset);
+            return range.toString().length;
+          })
+        )
+        .toBe(3);
+    };
+    await placeCaret();
     const selection = () =>
       b.page.evaluate(() => {
         const current = window.getSelection();
@@ -1101,9 +1215,7 @@ test("真实正文编辑器双向增量合入，保留原编辑器、焦点、�
     expect(
       await invoke(b.page, "create-or-connect-database", "data.db", false, "normal")
     ).toMatchObject({ connectionId: connection.connectionId });
-    await bEditor.click();
-    await b.page.keyboard.press("Control+Home");
-    for (let step = 0; step < 3; step++) await b.page.keyboard.press("ArrowRight");
+    await placeCaret();
     const compositionPosition = await bEditor.evaluate(element => {
       const selected = window.getSelection();
       if (!selected?.anchorNode || !element.contains(selected.anchorNode))
@@ -1203,10 +1315,35 @@ test("真实正文编辑器双向增量合入，保留原编辑器、焦点、�
       { length: rounds },
       (_, index) => `【离线B${String(index).padStart(3, "0")}】`
     );
+    const offlineAppend = async (page: Page, editor: typeof aEditor, marker: string) => {
+      const before = await editor.innerText();
+      await page.keyboard.press(documentEnd);
+      await expect
+        .poll(() =>
+          editor.evaluate(element => {
+            const selection = window.getSelection();
+            if (
+              !selection?.isCollapsed ||
+              !selection.anchorNode ||
+              !element.contains(selection.anchorNode)
+            )
+              return false;
+            const tail = document.createRange();
+            tail.selectNodeContents(element);
+            tail.setStart(selection.anchorNode, selection.anchorOffset);
+            return tail.toString().length === 0;
+          })
+        )
+        .toBe(true);
+      await page.keyboard.insertText(marker);
+      expect(await editor.innerText()).toBe(before + marker);
+    };
+    await aEditor.click();
+    await bEditor.click();
     for (let index = 0; index < rounds; index++)
       await Promise.all([
-        appendText(a.page, aEditor, leftInputs[index]),
-        appendText(b.page, bEditor, rightInputs[index]),
+        offlineAppend(a.page, aEditor, leftInputs[index]),
+        offlineAppend(b.page, bEditor, rightInputs[index]),
       ]);
     relay = await startLocalReplicaRelay({
       database: relayFile,
@@ -1233,11 +1370,11 @@ test("真实正文编辑器双向增量合入，保留原编辑器、焦点、�
       .toBe(cardA.id);
     await bEditor.click();
     await b.page.keyboard.press(documentEnd);
-    await b.page.keyboard.press("Control+Z");
+    await b.page.keyboard.press(process.platform === "darwin" ? "Meta+z" : "Control+z");
     await expect(bEditor).not.toContainText(rightInputs[rounds - 1], { timeout: 15000 });
     for (const input of leftInputs) await expect(bEditor).toContainText(input);
     await expect(aEditor).not.toContainText(rightInputs[rounds - 1], { timeout: 30000 });
-    await b.page.keyboard.press("Control+Shift+Z");
+    await b.page.keyboard.press(process.platform === "darwin" ? "Meta+Shift+z" : "Control+Shift+z");
     await expect(aEditor).toContainText(rightInputs[rounds - 1], { timeout: 30000 });
     await relay.close();
     relayClosed = true;
@@ -1704,7 +1841,7 @@ test("真实白板双实例原位合入、离线输入和重开保留画布与�
       "normal"
     );
     await right.editor.click();
-    await b.page.keyboard.press("Control+Home");
+    await b.page.keyboard.press(documentStart);
     await b.page.keyboard.press("ArrowRight");
     const selection = await b.page.evaluate(() => ({
       anchor: window.getSelection()?.anchorOffset,
@@ -1741,9 +1878,6 @@ test("真实白板双实例原位合入、离线输入和重开保留画布与�
     ).toMatchObject({ connectionId: connection.connectionId });
     await relay.close();
     relayClosed = true;
-    await expect
-      .poll(() => invoke(b.page, "database-replica:status", "data.db"))
-      .toMatchObject({ phase: "error" });
     const rounds = process.env.TAU_REPLICA_WHITEBOARD_STRESS === "1" ? 64 : 2,
       inputsA = Array.from({ length: rounds }, (_, index) => `【白板A${index}】`),
       inputsB = Array.from({ length: rounds }, (_, index) => `【白板B${index}】`);
@@ -1752,6 +1886,10 @@ test("真实白板双实例原位合入、离线输入和重开保留画布与�
         append(a.page, left.editor, inputsA[index]),
         append(b.page, right.editor, inputsB[index]),
       ]);
+    // 断开订阅只切回轮询，首次离线写入才一定会触发传输。
+    await expect
+      .poll(() => invoke(b.page, "database-replica:status", "data.db"))
+      .toMatchObject({ phase: "error" });
     relay = await startLocalReplicaRelay({ database: relayFile, port, token });
     relayClosed = false;
     for (const editor of [left.editor, right.editor]) {

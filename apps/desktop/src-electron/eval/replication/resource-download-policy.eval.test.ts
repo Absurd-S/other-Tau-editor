@@ -1,6 +1,7 @@
 // @vitest-environment node
 import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
+import { ReplicaResourceDownloads } from "@tau/database-replication/resource-sync-page";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import {
   defaultReplicaSyncConfiguration,
@@ -299,12 +300,28 @@ it("远端原件晚于清单时仅前台补读，损坏与切库立即终止，�
   await objects.refresh(check);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
-    await expect(objects.fileReader(false, check)(part)).resolves.toBeUndefined();
-    const arriving = objects.fileReader(true, check)(part);
+    const downloads = new ReplicaResourceDownloads();
+    // 会话后台缺件时，已合并的前台请求仍要等到原件可见并通过分片核验。
+    const background = downloads.download(
+      part.sha256,
+      async () => !!(await objects.fileReader(false, check)(part)),
+      "session"
+    );
+    let received: Uint8Array | undefined;
+    const arriving = downloads.download(
+      part.sha256,
+      async () => {
+        received = (await objects.fileReader(true, check)(part))?.bytes;
+        return !!received;
+      },
+      true
+    );
+    await expect(background).resolves.toBe(false);
     await vi.advanceTimersByTimeAsync(0);
     remote = bytes;
     await vi.runAllTimersAsync();
-    expect((await arriving)?.bytes).toEqual(bytes);
+    await expect(arriving).resolves.toBe(true);
+    expect(received).toEqual(bytes);
     remote = Uint8Array.from(bytes, value => value ^ 1);
     await expect(objects.fileReader(true, check)(part)).rejects.toThrow(
       "REPLICA_RESOURCES_INVALID"

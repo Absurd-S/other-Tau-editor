@@ -732,7 +732,15 @@ it.runIf(process.env.TAU_TASK_PROFILE_STRESS === "1")(
             .run(task, new Date(2026, 0, 2).getTime(), skip ? null : 9, skip ? 1 : 0);
           endpoint.db
             .prepare("INSERT INTO todo_occurrence_override VALUES(?,2,?,'2026-01-02',?,9)")
-            .run(task, seriesId, JSON.stringify({ completedAt: skip ? null : 9, skipped: skip }));
+            .run(
+              task,
+              seriesId,
+              JSON.stringify({
+                completedAt: skip ? null : 9,
+                skipped: skip,
+                completionCreatedAt: 8,
+              })
+            );
           ItemReminderTable.setTodoReminders(
             endpoint.db,
             task,

@@ -12,6 +12,7 @@ import {
   replicaResourcePrefetchSql,
   ReplicaResourceDownloads,
   ReplicaResourcePrefetchYield,
+  type ReplicaResourceRequest,
   type ReplicaResourceInventory,
 } from "@tau/database-replication/resource-sync-page";
 import Database from "better-sqlite3";
@@ -462,12 +463,12 @@ export class ReplicaResourceFiles {
   async resolve(
     reference: string,
     check: Check = () => undefined,
-    foreground = true
+    foreground: ReplicaResourceRequest = true
   ): Promise<string | undefined> {
     if (!foreground) return this.resolveFile(reference, check, false);
     let path: string | undefined;
     try {
-      path = await this.downloads.foreground(() => this.resolveFile(reference, check, true));
+      path = await this.downloads.foreground(() => this.resolveFile(reference, check, foreground));
       return path;
     } finally {
       if (path) await this.trimAfterRead(check);
@@ -476,7 +477,7 @@ export class ReplicaResourceFiles {
   private async resolveFile(
     reference: string,
     check: Check = () => undefined,
-    foreground = true
+    foreground: ReplicaResourceRequest = true
   ): Promise<string | undefined> {
     const id = resourceReferenceId(reference),
       manifest = this.manifest(id);
@@ -506,7 +507,8 @@ export class ReplicaResourceFiles {
       }
       if (!verified) {
         this.forget(id, check);
-        if (!foreground || !this.provider || !(await this.transfer(reference, check, true))) return;
+        if (!foreground || !this.provider || !(await this.transfer(reference, check, foreground)))
+          return;
       }
       this.checked(check);
       this.remember(manifest, check);
@@ -529,14 +531,14 @@ export class ReplicaResourceFiles {
   async transfer(
     reference: string,
     check: Check = () => undefined,
-    requested = false
+    requested: ReplicaResourceRequest = false
   ): Promise<boolean> {
     return this.transferScoped(reference, check, requested, () => this.refreshObjects(check));
   }
   private async transferScoped(
     reference: string,
     check: Check,
-    requested: boolean,
+    requested: ReplicaResourceRequest,
     refresh: () => Promise<void>,
     upload?: ReplicaResourceUpload,
     onTransfer?: ReplicaResourceSyncContext["onTransfer"],
@@ -555,16 +557,16 @@ export class ReplicaResourceFiles {
     const id = resourceReferenceId(reference);
     const run = () => this.useTransfer(reference, check, requested, refresh, undefined, onTransfer);
     try {
-      return await this.downloads.download(id, run);
+      return await this.downloads.download(id, run, requested);
     } catch (error) {
       if (!requested || !(error instanceof ReplicaResourcePrefetchYield)) throw error;
-      return this.downloads.download(id, run);
+      return this.downloads.download(id, run, requested);
     }
   }
   private async useTransfer(
     reference: string,
     check: Check,
-    requested: boolean,
+    requested: ReplicaResourceRequest,
     refresh: () => Promise<void>,
     upload?: ReplicaResourceUpload,
     onTransfer?: ReplicaResourceSyncContext["onTransfer"],
@@ -589,7 +591,7 @@ export class ReplicaResourceFiles {
   private async transferFile(
     reference: string,
     check: Check,
-    requested: boolean,
+    requested: ReplicaResourceRequest,
     refresh: () => Promise<void>,
     upload?: ReplicaResourceUpload,
     onTransfer?: ReplicaResourceSyncContext["onTransfer"],
@@ -633,7 +635,7 @@ export class ReplicaResourceFiles {
     }
     await this.directories(check);
     const ready = await this.resolve(reference, check, false);
-    const read = objects.fileReader(requested, () => this.checked(check));
+    const read = objects.fileReader(requested === true, () => this.checked(check));
     let offset = 0;
     for (const part of manifest.chunks) {
       this.checked(check);

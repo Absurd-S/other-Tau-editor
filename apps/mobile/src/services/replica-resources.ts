@@ -12,6 +12,7 @@ import {
   readReplicaResourceInventory,
   ReplicaResourceDownloads,
   ReplicaResourcePrefetchYield,
+  type ReplicaResourceRequest,
 } from "@tau/database-replication/resource-sync-page";
 import type { ReplicaResourceDownloadMode } from "@tau/database-replication/schedule";
 import type { ReplicaResourceSyncContext } from "@tau/database-replication/transport";
@@ -198,7 +199,7 @@ export class MobileReplicaResources {
   private async transfer(
     id: string,
     manifest: ChunkManifest,
-    requested = false,
+    requested: ReplicaResourceRequest = false,
     refresh = () => this.refreshObjects(),
     upload?: ReplicaResourceUpload,
     check = this.check,
@@ -235,7 +236,7 @@ export class MobileReplicaResources {
         throw new Error("RESOURCE_INVALID: 原生资源同步回执无效");
       input = value;
     }
-    const read = this.objects.fileReader(requested, check);
+    const read = this.objects.fileReader(requested === true, check);
     const ready = input ? input.path : await this.request<unknown>("resolve", id);
     if (ready !== null && typeof ready !== "string")
       throw new Error("RESOURCE_INVALID: 原生资源就绪回执无效");
@@ -320,11 +321,14 @@ export class MobileReplicaResources {
   configure(mode: ReplicaResourceDownloadMode): void {
     this.downloads.configure(mode);
   }
-  async resolve(reference: string): Promise<string | undefined> {
+  async resolve(
+    reference: string,
+    requested: true | "session" = true
+  ): Promise<string | undefined> {
     await this.eviction;
     let path: string | undefined;
     try {
-      path = await this.downloads.foreground(() => this.resolveFile(reference));
+      path = await this.downloads.foreground(() => this.resolveFile(reference, requested));
       return path;
     } finally {
       if (path && !this.downloads.active)
@@ -334,7 +338,10 @@ export class MobileReplicaResources {
         });
     }
   }
-  private async resolveFile(reference: string): Promise<string | undefined> {
+  private async resolveFile(
+    reference: string,
+    requested: true | "session"
+  ): Promise<string | undefined> {
     const id = resourceReferenceId(reference);
     const ready = await this.request<unknown>("resolve", id, undefined, undefined, true);
     if (typeof ready === "string") return ready;
@@ -347,12 +354,12 @@ export class MobileReplicaResources {
     if (manifest.rootHash !== id) throw new Error("RESOURCE_INVALID: 资源清单与引用不符");
     if (isUnavailableResource(manifest))
       throw new Error("RESOURCE_ORIGINAL_UNAVAILABLE: 历史资源原件暂不可用，旧引用已保留");
-    const download = () => this.transfer(id, manifest, true);
+    const download = () => this.transfer(id, manifest, requested);
     try {
-      if (!(await this.downloads.download(id, download))) return;
+      if (!(await this.downloads.download(id, download, requested))) return;
     } catch (error) {
       if (!(error instanceof ReplicaResourcePrefetchYield)) throw error;
-      if (!(await this.downloads.download(id, download))) return;
+      if (!(await this.downloads.download(id, download, requested))) return;
     }
     const path = await this.request<unknown>("resolve", id, undefined, undefined, true);
     if (typeof path !== "string") throw new Error("RESOURCE_INVALID");

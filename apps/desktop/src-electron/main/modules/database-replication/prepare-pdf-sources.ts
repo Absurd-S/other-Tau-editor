@@ -72,7 +72,9 @@ export async function prepareLegacyMediaSessionLogs(
 
 export function captureMediaSessionLogs(
   db: Database.Database,
-  input: Parameters<typeof prepareLegacyMediaSessionLogs>[1],
+  input: Parameters<typeof prepareLegacyMediaSessionLogs>[1] & {
+    readonly shouldYield?: () => boolean;
+  },
   cache: Map<string, string>,
   sessionIds?: ReadonlySet<string>
 ): Promise<{ prepared: number }> {
@@ -98,7 +100,7 @@ function sessionCaptureCheck(db: Database.Database, source: string, scope: () =>
 
 async function prepareMediaSessionLogs(
   db: Database.Database,
-  input: Parameters<typeof prepareLegacyMediaSessionLogs>[1],
+  input: Parameters<typeof captureMediaSessionLogs>[1],
   cache?: Map<string, string>,
   sessionIds?: ReadonlySet<string>
 ): Promise<{ prepared: number }> {
@@ -131,6 +133,8 @@ async function prepareMediaSessionLogs(
     }
     for (const row of page) {
       check();
+      // 指定会话的删除前保全必须完成。只有后台扫描可以在两份原件之间让出。
+      if (!sessionIds && input.shouldYield?.()) return { prepared };
       const decode = (bytes: Uint8Array) =>
         new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
       const id = decode(row.id);
@@ -315,6 +319,7 @@ export async function receiveMediaSessionLogs(
       check: () => void
     ) => Promise<boolean>;
     readonly cache: Map<string, string>;
+    readonly shouldYield?: () => boolean;
   }
 ): Promise<void> {
   const scope = sessionCaptureCheck(db, input.source, input.check);
@@ -330,8 +335,14 @@ export async function receiveMediaSessionLogs(
     session_file: string;
     cwd: string;
   }[];
+  let slice = performance.now();
   for (const row of rows) {
+    if (input.shouldYield && performance.now() - slice >= 12) {
+      await setImmediate();
+      slice = performance.now();
+    }
     scope();
+    if (input.shouldYield?.()) return;
     const path = resolveSessionFile(directory, row.session_file);
     const witness = () => {
       try {
@@ -412,12 +423,14 @@ export async function receiveMediaSessionLogs(
 }
 
 export const readSessionResource = async (
-  files: { resolve(reference: string, check: () => void): Promise<string | undefined> },
+  files: {
+    resolve(reference: string, check: () => void, purpose: "session"): Promise<string | undefined>;
+  },
   reference: string,
   check: () => void
 ): Promise<Uint8Array | undefined> => {
   check();
-  const path = await files.resolve(reference, check);
+  const path = await files.resolve(reference, check, "session");
   const bytes = path ? await readFile(path) : undefined;
   check();
   return bytes;

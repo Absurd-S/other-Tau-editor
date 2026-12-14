@@ -91,7 +91,11 @@ export const mainReplicaCodecs: ReplicaCodecs = {
         ...standardReplicaCodecs["max-integer@1"],
         rowValidation: {
           reads: [...new Set(Object.values(targets))],
-          readVariants: { column: "entity_kind", targets },
+          readVariants: {
+            column: "entity_kind",
+            targets,
+            lookup: { key: "local_id", inactive: "retired_at" },
+          },
           cacheable: true,
           validate(row, read) {
             if (!row.retired_at || !["null", "integer"].includes(row.retired_at.kind))

@@ -888,6 +888,7 @@ export async function createMobileReplicaWorker(
       writeFieldObject: (kind, hash, bytes) => request("writeFieldObject", { kind, hash, bytes }),
       schemaMaterial: () => request("schemaMaterial", undefined),
       acceptSchema: input => request("acceptSchema", input),
+      localSequence: () => request("localSequence", undefined),
       peerPosition: () => request("peerPosition", undefined),
       rollupReceipt: options => request("rollupReceipt", options),
       adoptRollup: input => request("adoptRollup", input),

@@ -553,9 +553,7 @@ pub async fn replica_snapshot_open(
             SnapshotPurpose::Capture | SnapshotPurpose::Receive
         ) {
             let mut opened = pages::open(db, &payload, window.label())?;
-            if matches!(payload.purpose, SnapshotPurpose::Receive) {
-                opened["receipt"] = json!(true);
-            }
+            opened["receipt"] = json!(true);
             return Ok(opened);
         } else {
             let result = open_material(&db, &payload, &directory, cache)?;
@@ -942,6 +940,94 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn receipt_rewinds_only_exact_captured_pages_after_checkpoint_and_reopen() {
+        use super::super::{capture, main_connection::MainConnection};
+        let _registry = SNAPSHOT_TEST_LOCK.lock().unwrap();
+        crate::init_sqlite_extensions();
+        let root = std::env::temp_dir().join(format!("tau-pending-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("db");
+        let folder = root.join("receipt");
+        let (source, scope) = scope_fixture();
+        source
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let db = MainConnection::new(Connection::open(&path).unwrap());
+        db.execute_batch("PRAGMA journal_mode=WAL;UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)").unwrap();
+        let request = |db: &MainConnection, purpose, save: bool| {
+            let lease = pages::open(
+                db,
+                &OpenRequest {
+                    scope: scope.clone(),
+                    purpose,
+                },
+                "main",
+            )
+            .unwrap();
+            let input = receipt::Request {
+                scope: scope.clone(),
+                id: lease["id"].as_str().unwrap().into(),
+                expected: lease["stamp"].as_str().unwrap().into(),
+                context: "today".into(),
+                save: save.then(|| "[]".to_owned()),
+            };
+            let result = receipt::run(input, "main", &folder, || Ok(db));
+            release(&ReleaseRequest {
+                scope: scope.clone(),
+                id: None,
+            })
+            .unwrap();
+            result
+        };
+        assert_eq!(
+            request(&db, SnapshotPurpose::Receive, true).unwrap()["status"],
+            "saved"
+        );
+        for value in ["gg", "", "final"] {
+            let write = capture::transaction(&db).unwrap();
+            write
+                .execute("UPDATE facts SET value=? WHERE id=1", [value])
+                .unwrap();
+            write.commit().unwrap();
+        }
+        receipt::tail::flush();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        drop(db);
+        let db = MainConnection::new(Connection::open(&path).unwrap());
+        assert!(request(&db, SnapshotPurpose::Capture, true).is_err());
+        let read = || request(&db, SnapshotPurpose::Capture, false).unwrap();
+        assert_eq!(read()["status"], "hit");
+        let evidence = fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|f| f.path())
+            .find(|p| p.extension().is_some())
+            .unwrap();
+        let saved = fs::read(&evidence).unwrap();
+        fs::write(&evidence, b"{").unwrap();
+        assert_eq!(read()["status"], "miss");
+        fs::write(&evidence, saved).unwrap();
+        assert_eq!(read()["status"], "hit");
+        db.execute_batch("UPDATE facts SET value='other' WHERE id=1")
+            .unwrap();
+        assert_eq!(read()["status"], "miss");
+        let write = capture::transaction(&db).unwrap();
+        write
+            .execute_batch("UPDATE facts SET value='final' WHERE id=1")
+            .unwrap();
+        write.commit().unwrap();
+        receipt::tail::flush();
+        assert_eq!(read()["status"], "miss");
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM replica_capture_batches", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn page_lease_reads_wal_without_pinning_checkpoint_or_exposing_writes() {
         let _registry = SNAPSHOT_TEST_LOCK.lock().unwrap();

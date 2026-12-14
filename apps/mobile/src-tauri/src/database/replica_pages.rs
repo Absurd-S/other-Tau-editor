@@ -40,7 +40,8 @@ struct Reader {
     connection: Connection,
     scope: CaptureScope,
     owner: String,
-    receive_stamp: Option<String>,
+    stamp: String,
+    receive: bool,
     last: Instant,
     page_size: usize,
     pages: u32,
@@ -129,23 +130,25 @@ pub(super) fn block(
     Ok(result)
 }
 
-pub(super) fn check_receive(
+pub(super) fn check_receipt(
     owner: &str,
     scope: &CaptureScope,
     id: &str,
     initial: Option<&str>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let readers = READERS.lock().map_err(|_| STALE)?;
     let reader = readers.get(id).ok_or(STALE)?;
-    let stamp = reader.receive_stamp.as_deref().ok_or(INVALID)?;
+    if initial.is_none() && !reader.receive {
+        return Err(INVALID.into());
+    }
     if reader.owner != owner
         || !owns(&reader.scope, scope)
         || reader.last.elapsed() >= TTL
-        || initial.is_some_and(|expected| expected != stamp)
+        || initial.is_some_and(|expected| expected != reader.stamp)
     {
         return Err(STALE.into());
     }
-    Ok(())
+    Ok(!reader.receive)
 }
 
 pub(super) fn open_reader(active: &Connection) -> Result<Connection, String> {
@@ -232,8 +235,8 @@ pub(crate) fn open(
             connection,
             scope: request.scope.clone(),
             owner: owner.to_owned(),
-            receive_stamp: matches!(request.purpose, SnapshotPurpose::Receive)
-                .then(|| stamp.clone()),
+            stamp: stamp.clone(),
+            receive: matches!(request.purpose, SnapshotPurpose::Receive),
             page_size,
             pages,
             version,
@@ -317,9 +320,7 @@ pub(crate) fn planning(database: &str, generation: &str) -> bool {
 pub(crate) fn receiving(database: &str) -> bool {
     READERS.try_lock().map_or(true, |readers| {
         readers.values().any(|reader| {
-            reader.scope.database == database
-                && reader.receive_stamp.is_some()
-                && reader.last.elapsed() < TTL
+            reader.scope.database == database && reader.receive && reader.last.elapsed() < TTL
         })
     })
 }

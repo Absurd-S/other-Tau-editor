@@ -49,7 +49,7 @@ import {
   type ReplicaActorReplacement,
 } from "./actor-replacement";
 import { applyAllocatorSequences } from "./allocator-sequences";
-import { readReplicaAppliedHorizon } from "./applied-horizon";
+import { readCompletePageHorizon, readReplicaAppliedHorizon } from "./applied-horizon";
 import {
   readReplicaBacklog,
   readReplicaLocalPending,
@@ -206,7 +206,8 @@ const commitVerifications = new WeakMap<
     scope: string;
     digest: string;
     replayRequired: boolean;
-    tail?: ReplicaEventWindow["tail"];
+    window?: ReplicaEventWindow;
+    projection?: PageProjection;
     retained: boolean;
   }
 >();
@@ -251,17 +252,25 @@ interface PageSession {
   scope(): string;
   receipts?: {
     read(driver: ReplicaDriver, token: string, context: string): Promise<string | undefined>;
-    accepted(token: string): void;
+    accepted(token: string, settled: boolean): void;
     schedule(
       driver: ReplicaDriver,
       token: string,
       context: string,
-      encode: () => string | undefined
+      encode: () => string | undefined,
+      settled: boolean
     ): void;
   };
 }
+interface PageProjection {
+  context: string;
+  changes: readonly CapturedRow[];
+  bytes: number;
+}
 interface PageVerification {
-  tail?: ReplicaEventWindow["tail"];
+  fork?: () => ReplicaDriver | undefined;
+  window?: ReplicaEventWindow;
+  projection?: PageProjection;
   token: string;
   scope: string;
   revision: bigint;
@@ -368,6 +377,7 @@ export interface ReplicaBackgroundPlan {
   readonly profile: string;
   readonly configuration: ReplicaConfiguration;
   readonly prepared: Omit<PreparedData, "stamp" | "window">;
+  readonly window?: WindowSnapshot;
   readonly projectionsCurrent: boolean;
   readonly admissions: ReturnType<CodecRowAdmissions["snapshot"]>;
   readonly events: number;
@@ -2033,7 +2043,7 @@ export class ReplicaStore {
       | {
           event: ReplicaEvent;
           before: readonly LogicalRow[];
-          settled: boolean;
+          retainBefore: boolean;
         }
       | undefined;
     const schema = this.driver.db.pragma("schema_version", { simple: true });
@@ -2096,7 +2106,16 @@ export class ReplicaStore {
             if (generated) {
               event = generated.event;
               retainedBindings = generated.retainedBindings;
-              windowEntry = { event, before: generated.before, settled: canSettle };
+              // 原生捕获有精确前值，但不能据此推进收件和投影的已协调水位。
+              const retainBefore =
+                canSettle ||
+                (captured &&
+                  !!this.#eventWindow &&
+                  !this.#captureOnly &&
+                  !this.#publicationReplayRequired &&
+                  !retainedBindings.length &&
+                  !this.hasUnsettledInputs());
+              windowEntry = { event, before: generated.before, retainBefore };
             }
           }
         }
@@ -2164,7 +2183,7 @@ export class ReplicaStore {
     if (windowEntry && this.#eventWindow) {
       try {
         const before = new Map(windowEntry.before.map(row => [referenceKey(row.ref), row]));
-        if (!windowEntry.settled) this.#eventWindow.clear(!this.#publicationReplayRequired);
+        if (!windowEntry.retainBefore) this.#eventWindow.clear(!this.#publicationReplayRequired);
         else this.#eventWindow.append(windowEntry.event, before, this.driver.db);
         if (this.#lateEventPolicy && !this.#publicationReplayRequired)
           this.#eventWindow.tail.remember([windowEntry.event], before, this.#lateEventPolicy);
@@ -2290,11 +2309,9 @@ export class ReplicaStore {
     if (verifiedStamp) this.#verifiedFactsStamp = verifiedStamp;
     this.#eventWindow?.clear();
   }
-  private isFreshPublication(members: readonly string[], freshEvent?: string): boolean {
-    if (!freshEvent || !members.includes(freshEvent)) return false;
-    const db = this.driver.db;
-    if (
-      db
+  private hasUnsettledInputs(): boolean {
+    return Boolean(
+      this.driver.db
         .prepare(
           `SELECT 1 WHERE EXISTS(SELECT 1 FROM replica_inbox WHERE status='received')
          OR EXISTS(SELECT 1 FROM replica_applications WHERE status IN ('waiting','conflict'))
@@ -2302,7 +2319,12 @@ export class ReplicaStore {
          OR EXISTS(SELECT 1 FROM replica_events WHERE equivocated=1)`
         )
         .get()
-    ) {
+    );
+  }
+  private isFreshPublication(members: readonly string[], freshEvent?: string): boolean {
+    if (!freshEvent || !members.includes(freshEvent)) return false;
+    const db = this.driver.db;
+    if (this.hasUnsettledInputs()) {
       // 收件期间新捕获的单笔普通更新不改变旧组边界，迟到规划仍须逐笔核对后缀。
       if (
         members.length !== 1 ||
@@ -2811,6 +2833,19 @@ export class ReplicaStore {
         .immediate()
     );
   }
+  localSequence(): string {
+    return this.state().next_sequence.toString();
+  }
+  async preparePageHorizon(read: Parameters<typeof readCompletePageHorizon>[2]): Promise<void> {
+    if (!this.#pageSession || !this.driver.pages) return;
+    const { revision, profile_hash: profile } = this.state();
+    if (this.#peerHorizon?.revision === revision && this.#peerHorizon.profile === profile) return;
+    const stamp = this.driver.stamp();
+    const value = await readCompletePageHorizon(this.driver.db, revision, read);
+    this.#pageSession.check();
+    if (value && this.driver.stamp() === stamp && this.driver.pages.valid())
+      this.#peerHorizon = { revision, profile, value };
+  }
   peerPosition(): ReplicaPeerPosition {
     const state = this.state();
     if (
@@ -2983,6 +3018,10 @@ export class ReplicaStore {
   get verifiedPageToken() {
     return this.pageVerification()?.token;
   }
+  static forkCaptureSource(session: PageSession, token: string): ReplicaDriver | undefined {
+    const proof = pageVerifications.get(session);
+    return proof?.token === token ? proof.fork?.() : undefined;
+  }
   private receiptContext() {
     return canonicalJson([
       this.#pageScope,
@@ -2991,6 +3030,19 @@ export class ReplicaStore {
       this.protocolEpoch,
       this.compatibleReadEpochs,
     ]);
+  }
+  private pageProjectionContext(): string | undefined {
+    const scope = this.#verificationScope?.();
+    if (!scope || !this.projectionTables.length) return;
+    return canonicalJson([scope, new Date().getTimezoneOffset(), this.projectionTables]);
+  }
+  private restorePageProjection(projection: PageProjection | undefined) {
+    if (!projection || projection.context !== this.pageProjectionContext()) return;
+    this.#projections.complete();
+    if (projection.changes.length)
+      this.#projections.queueCaptured(projection.changes, projection.bytes);
+    else this.#cleanMetadataStamp = this.#verifiedFactsStamp;
+    this.#projectionScope = this.#verificationScope?.() + ":" + new Date().getTimezoneOffset();
   }
   /** 只恢复原生完整映像已核对的事实。收件、等待条件与投影仍走正常协调。 */
   async restorePageReceipt(token: string): Promise<void> {
@@ -3028,8 +3080,14 @@ export class ReplicaStore {
     if (state.profile_hash !== this.profile.hash) return report("receipt-rejected");
     try {
       const data = readObject(JSON.parse(material));
+      const settled = data.revision !== undefined;
       if (
-        data.revision !== String(state.revision) ||
+        (settled ? data.revision : data.factRevision) !== String(state.revision) ||
+        (settled
+          ? data.factRevision !== undefined || data.replayRequired !== undefined
+          : data.tail !== undefined ||
+            data.projection !== undefined ||
+            typeof data.replayRequired !== "boolean") ||
         !Array.isArray(data.excluded) ||
         typeof data.admissions !== "boolean"
       )
@@ -3062,11 +3120,20 @@ export class ReplicaStore {
       this.#excluded = excluded;
       this.#pageLocalTables = local.tables;
       this.#verifiedFactsStamp = stamp;
-      this.#publicationReplayRequired = false;
-      this.#cleanMetadataStamp = stamp;
+      // 捕获接续只沿用已核验的发布屏障，不能据此认定收件和投影已协调。
+      this.#publicationReplayRequired = !settled && data.replayRequired !== false;
+      this.#cleanMetadataStamp = settled ? stamp : undefined;
+      if (settled && typeof data.projection === "string")
+        this.restorePageProjection({ context: data.projection, changes: [], bytes: 0 });
+      else {
+        this.#projectionScope = undefined;
+        this.#eventWindow?.clear();
+      }
       if (data.admissions) this.#admissions.restoreVerifiedImage();
-      session.receipts.accepted(token);
-      report("receipt-hit");
+      if (typeof data.tail === "string" && this.#lateEventPolicy)
+        this.#eventWindow?.tail.restoreReceipt(data.tail);
+      session.receipts.accepted(token, settled);
+      report(settled ? "receipt-hit" : "receipt-facts");
     } catch {
       // 缓存损坏或不再适用时，仍须从原库完成物化对账。
       return report("receipt-rejected");
@@ -3131,13 +3198,17 @@ export class ReplicaStore {
     this.#pageLocalTables = proof.localTables;
     this.#verifiedFactsStamp = this.driver.stamp();
     this.#publicationReplayRequired = proof.replayRequired;
-    if (proof.tail && this.#eventWindow && this.#lateEventPolicy)
-      this.#eventWindow.tail = proof.tail.fork();
+    this.restoreVerifiedWindow(proof.window);
+    this.restorePageProjection(proof.projection);
     if (proof.index.current) this.#admissions.restore(proof.index.current);
     else if (proof.admissions) this.#admissions.restoreVerifiedImage();
   }
   /** 只记录未修改的来源或已获原生成功回执的完整水位，绝不为部分捕获签发证明。 */
-  confirmPageFacts(token: string): void {
+  confirmPageFacts(
+    token: string,
+    purpose: "capture" | "receive",
+    verification?: ReplicaCommitVerification
+  ): void {
     const session = this.#pageSession;
     if (
       !session ||
@@ -3162,8 +3233,41 @@ export class ReplicaStore {
       state.epoch !== this.configuration.epoch
     )
       return;
+    const settled =
+      purpose === "receive" &&
+      !this.#publicationReplayRequired &&
+      !this.#projections.pending &&
+      (this.#verifiedFactsStamp === this.#reconciledStamp ||
+        this.#verifiedFactsStamp === this.#cleanMetadataStamp);
+    // 接收读取和元数据提交也会更换页租约，未落库的投影范围必须随已确认前值接续。
+    const captured =
+      purpose === "receive" && !this.#publicationReplayRequired
+        ? this.#projections.capturedScope()
+        : undefined;
+    const context = settled || captured ? this.pageProjectionContext() : undefined;
+    const stamp = this.driver.stamp();
     const proof: PageVerification = {
-      tail: this.#eventWindow?.tail.fork(),
+      fork:
+        purpose === "receive"
+          ? () => {
+              if (
+                this.#closed ||
+                !this.driver.db.open ||
+                this.driver.db.inTransaction ||
+                this.#pageScope !== session.scope() ||
+                this.driver.stamp() !== stamp ||
+                !this.driver.pages?.valid()
+              )
+                return;
+              return this.driver.pages.fork();
+            }
+          : undefined,
+      window: this.#eventWindow?.fork(),
+      projection: context
+        ? { context, ...(captured ?? { changes: [], bytes: 0 }) }
+        : purpose === "capture" && verification
+          ? commitVerifications.get(verification)?.projection
+          : undefined,
       token,
       scope: canonicalJson([this.configuration, this.profile.hash, this.#pageScope]),
       revision: state.revision,
@@ -3174,28 +3278,37 @@ export class ReplicaStore {
       index: this.#admissions.share(),
     };
     pageVerifications.set(session, proof);
-    if (
-      session.receipts &&
-      !proof.replayRequired &&
-      !this.#projections.pending &&
-      (this.#verifiedFactsStamp === this.#reconciledStamp ||
-        this.#verifiedFactsStamp === this.#cleanMetadataStamp)
-    ) {
-      session.receipts.schedule(this.driver, token, this.receiptContext(), () => {
-        const excluded: string[] = [];
-        let length = 0;
-        for (const id of proof.excluded.keys()) {
-          length += id.length + 3;
-          if (length > 512 * 1024) return;
-          excluded.push(id);
-        }
-        const material = JSON.stringify({
-          revision: String(proof.revision),
-          admissions: proof.admissions,
-          excluded,
-        });
-        return encodeUtf8(material).length <= 512 * 1024 ? material : undefined;
-      });
+    if (session.receipts) {
+      session.receipts.schedule(
+        this.driver,
+        token,
+        this.receiptContext(),
+        () => {
+          const excluded: string[] = [];
+          let length = 0;
+          for (const id of proof.excluded.keys()) {
+            length += id.length + 3;
+            if (length > 512 * 1024) return;
+            excluded.push(id);
+          }
+          // 仅完成事实核验时省略 revision，使旧读取方也不会把它当成已协调的水位。
+          const body = {
+            ...(settled
+              ? { revision: String(proof.revision), projection: context }
+              : { factRevision: String(proof.revision), replayRequired: proof.replayRequired }),
+            admissions: proof.admissions,
+            excluded,
+          };
+          const tail = settled ? proof.window?.tail.receipt() : undefined;
+          if (tail) {
+            const extended = JSON.stringify({ ...body, tail });
+            if (encodeUtf8(extended).length <= 512 * 1024) return extended;
+          }
+          const material = JSON.stringify(body);
+          return encodeUtf8(material).length <= 512 * 1024 ? material : undefined;
+        },
+        settled
+      );
     }
   }
   async preparePageFacts(progress?: ReplicaStoreOptions["onBootstrapProgress"]): Promise<void> {
@@ -3319,13 +3432,14 @@ export class ReplicaStore {
       !plan.rowsChanged &&
       !plan.outcomesChanged &&
       this.driver.db.transaction(() => this.#projections.apply(undefined).length === 0)();
-    const { stamp: _stamp, window: _window, ...prepared } = plan;
+    const { stamp: _stamp, window, ...prepared } = plan;
     check();
     await saveMirror(this.#factMirror);
     return {
       profile: this.profile.hash,
       configuration: this.configuration,
       prepared,
+      window: window?.snapshot(),
       projectionsCurrent,
       admissions: this.#admissions.snapshot(),
       events: this.#replay.events,
@@ -3383,6 +3497,7 @@ export class ReplicaStore {
       ...result.prepared,
       stamp,
       changeset: Buffer.from(result.prepared.changeset),
+      window: result.window && this.#eventWindow && ReplicaEventWindow.restore(result.window),
     });
     const current =
       result.projectionsCurrent &&
@@ -3698,9 +3813,33 @@ export class ReplicaStore {
           progress?.({ stage: "scanning", completed: ++completed, total });
           return event;
         },
-        beforeFull,
+        reason => {
+          this.diagnostics.emit("plan", "start", {
+            step: "replay",
+            mode: "full",
+            role: this.#diagnosticRole,
+            reason:
+              reason === "forced-replay" && !verified
+                ? "facts-unverified"
+                : reason === "forced-replay" && hasPublications && this.#publicationReplayRequired
+                  ? "publication-replay"
+                  : reason,
+          });
+          beforeFull?.();
+        },
         allowWindow && this.#lateEventPolicy && this.#eventWindow
-          ? { policy: this.#lateEventPolicy, tail: this.#eventWindow.tail }
+          ? {
+              policy: this.#lateEventPolicy,
+              tail: this.#eventWindow.tail,
+              current: ref => this.rowStorage.current(ref),
+              baseline: ref => this.rowStorage.baseline(ref),
+              event: id => {
+                const payload = stored.get(id) as Buffer | undefined;
+                if (!payload) return;
+                const event = this.replayEvent(readPacket(this.driver.db, payload));
+                return event.id === id ? event : undefined;
+              },
+            }
           : undefined
       );
       inputsAt = Date.now();
@@ -4369,6 +4508,7 @@ export class ReplicaStore {
       this.protocolEpoch,
     ]);
     const zone = this.#openedZone;
+    const evidence = { tail: operation === "save" ? this.#eventWindow?.tail.receipt() : undefined };
     let refreshed = false;
     let projected: readonly string[] = [];
     let verified: string | undefined;
@@ -4379,7 +4519,7 @@ export class ReplicaStore {
           this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
         )
           return;
-        const result = this.driver.verifiedImage?.(scope, context, operation);
+        const result = this.driver.verifiedImage?.(scope, context, operation, evidence);
         if (!result || this.driver.stamp() !== stamp) return;
         if (result === "day-changed") {
           refreshed = true;
@@ -4397,6 +4537,8 @@ export class ReplicaStore {
     if (!verified || this.driver.stamp() !== verified) return;
     if (operation === "read") {
       this.restoreVerifiedMirror(verified);
+      if (evidence.tail && this.#lateEventPolicy)
+        this.#eventWindow?.tail.restoreReceipt(evidence.tail);
       // 跨日即使没有写入，也要在正常关库时保存新的业务日期。
       if (!refreshed) this.#restoredStamp = verified;
       this.#projectionScope = context + ":" + zone;
@@ -4565,11 +4707,36 @@ export class ReplicaStore {
     const verification: ReplicaCommitVerification = Object.freeze({
       [verificationBrand]: true as const,
     });
+    // 原生页租约可能在捕获提交时失效。仅在已核验的连续前值上接续同一批投影输入。
+    const origin = this.pageVerification();
+    let projection: PageProjection | undefined;
+    if (
+      input.batches?.length &&
+      !this.#capturedRetained &&
+      !this.#publicationReplayRequired &&
+      origin?.token === input.expected &&
+      origin.projection
+    ) {
+      const bytes = input.batches.reduce(
+        (size, batch) => size + batch.length,
+        origin.projection.bytes
+      );
+      if (bytes <= ReplicaProjections.captureLimit)
+        projection = {
+          context: origin.projection.context,
+          bytes,
+          changes: [
+            ...origin.projection.changes,
+            ...input.batches.flatMap(batch => this.driver.inspect(batch)),
+          ],
+        };
+    }
     commitVerifications.set(verification, {
       scope: canonicalJson([this.configuration, this.profile.hash]),
       digest: commitMaterialDigest(input),
       replayRequired: this.#publicationReplayRequired,
-      tail: input.batches?.length ? this.#eventWindow?.tail.fork() : undefined,
+      window: input.batches?.length ? this.#eventWindow?.fork() : undefined,
+      projection,
       retained: this.#capturedRetained,
     });
     this.#capturedRetained = false;
@@ -4637,14 +4804,7 @@ export class ReplicaStore {
     this.#verifiedFactsStamp = driver.stamp();
     this.#reconciledStamp = undefined;
     this.#publicationReplayRequired ||= proof.replayRequired;
-    this.#eventWindow?.clear();
-    if (
-      !this.#publicationReplayRequired &&
-      this.#eventWindow &&
-      proof.tail &&
-      this.#lateEventPolicy
-    )
-      this.#eventWindow.tail = proof.tail.fork();
+    this.restoreVerifiedWindow(proof.window);
     if (input.batches?.length && !proof.retained)
       this.#projections.queueCaptured(
         captured,
@@ -4653,6 +4813,17 @@ export class ReplicaStore {
     else this.#projections.invalidate();
     this.updateFactMirror(facts);
     return true;
+  }
+  private restoreVerifiedWindow(window: ReplicaEventWindow | undefined): void {
+    if (
+      window &&
+      this.#eventWindow &&
+      !this.#publicationReplayRequired &&
+      window.maxTransactions === this.#eventWindow.maxTransactions &&
+      window.maxBytes === this.#eventWindow.maxBytes
+    )
+      this.#eventWindow = window.fork();
+    else this.#eventWindow?.clear();
   }
   /** 本机私有表及纯投影更新不改变已核验事实，派生读取依赖仍需重新计算。 */
   invalidatePlanning(confirmed?: { previousStamp: string; changes: readonly CapturedRow[] }): void {
@@ -4685,7 +4856,7 @@ export class ReplicaStore {
     this.#reconciledStamp = undefined;
     this.#verifiedFactsStamp = preserveFacts ? this.driver.stamp() : undefined;
     if (!preserveFacts || publicationAffected) this.#publicationReplayRequired = true;
-    this.#eventWindow?.clear();
+    if (this.#publicationReplayRequired || changedTables.length) this.#eventWindow?.clear();
     if (preserveFacts) this.updateFactMirror(new Uint8Array(), projectionChanges);
     else {
       this.#factMirror?.close();

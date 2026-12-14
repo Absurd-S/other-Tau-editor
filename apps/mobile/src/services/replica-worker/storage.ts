@@ -21,24 +21,42 @@ export type MobileCaptureStorage = Pick<MobilePlanningStorage, "runtime"> &
   Partial<Pick<MobilePlanningStorage, "spools" | "overlay">>;
 
 function opfsOverlay(scope: MobileCaptureScope): OpenReplicaOverlay {
+  // 接收租约过期后，捕获分叉仍可能持有旧文件，直到最后一个使用者关闭。
+  const active = new Set<string>();
   return async purpose => {
     const root = await navigator.storage.getDirectory();
     const dir = await root.getDirectoryHandle(replicaPlanningDirectory(scope) + "-pages", {
       create: true,
     });
-    const entry = await dir.getFileHandle(purpose, { create: true });
-    const file = await (
-      entry as FileSystemFileHandle & {
-        createSyncAccessHandle(): Promise<SyncFile & { truncate(size: number): void }>;
-      }
-    ).createSyncAccessHandle();
+    let name: string = purpose;
+    for (let slot = 1; active.has(name); slot++) name = `${purpose}-${slot}`;
+    active.add(name);
+    let file: (SyncFile & { truncate(size: number): void }) | undefined;
     try {
+      const entry = await dir.getFileHandle(name, { create: true });
+      file = await (
+        entry as FileSystemFileHandle & {
+          createSyncAccessHandle(): Promise<SyncFile & { truncate(size: number): void }>;
+        }
+      ).createSyncAccessHandle();
       file.truncate(0);
-      return file;
     } catch (error) {
-      file.close();
+      file?.close();
+      active.delete(name);
       throw error;
     }
+    const handle = file;
+    let closed = false;
+    return {
+      read: (bytes, options) => handle.read(bytes, options),
+      write: (bytes, options) => handle.write(bytes, options),
+      close() {
+        if (closed) return;
+        handle.close();
+        closed = true;
+        active.delete(name);
+      },
+    };
   };
 }
 type Stage =

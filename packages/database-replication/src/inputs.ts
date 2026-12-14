@@ -9,7 +9,7 @@ import type {
   ReplicationProfile,
   RowReference,
 } from "@tau/db-schema/replication";
-import type { EventWindowSelection, LateEventPolicy, PublicationTail } from "./event-window";
+import type { EventWindowSelection, PublicationTail, TailReader } from "./event-window";
 
 interface StoredEvent {
   payload: Buffer;
@@ -69,12 +69,12 @@ export function readReplicaInputs(
   forceFull = false,
   retainWaiting?: (event: string) => boolean,
   decode: (bytes: Uint8Array) => ReplicaEvent = bytes => decodeReplicaEvent(bytes, profile, limits),
-  beforeFull?: () => void,
-  late?: { policy: LateEventPolicy; tail: PublicationTail }
+  beforeFull?: (reason: string) => void,
+  late?: TailReader & { tail: PublicationTail }
 ) {
   // 已决定完整重放时只读取一次全部原件，避免同时保有待接纳输入的第二份解码结果。
-  const allEvents = () => {
-    beforeFull?.();
+  const allEvents = (reason: string) => {
+    beforeFull?.(reason);
     const decoded: ReplicaEvent[] = [],
       quarantined: string[] = [];
     for (const row of db
@@ -92,7 +92,7 @@ export function readReplicaInputs(
       window: undefined,
     };
   };
-  if (forceFull) return allEvents();
+  if (forceFull) return allEvents("forced-replay");
   const pending = db
     .prepare(
       "SELECT payload,equivocated FROM replica_events WHERE id IN(SELECT event_id FROM replica_inbox WHERE status='received' AND event_id IS NOT NULL)"
@@ -132,7 +132,7 @@ export function readReplicaInputs(
     for (const row of waiting) {
       const outcome = JSON.parse(row.detail) as EventOutcome;
       if (outcome.reason !== "publication-dependency" || !retainWaiting(outcome.event))
-        return allEvents();
+        return allEvents("waiting-dependency");
       decoded.push(decode(readPacket(db, row.payload)));
     }
   }
@@ -165,11 +165,21 @@ export function readReplicaInputs(
   let window = !incremental && settled ? selectWindow?.(decoded) : undefined;
   const selection =
     !incremental && !window && late && retainWaiting && (settled || retryTail)
-      ? latePublication(db, decoded, highClock, late.policy, late.tail)
+      ? latePublication(db, decoded, highClock, late)
       : undefined;
   if (selection === "waiting") incremental = true;
+  else if (typeof selection === "string") return allEvents(selection);
   else if (selection) window = selection;
-  if (!incremental && !window) return allEvents();
+  if (!incremental && !window)
+    return allEvents(
+      !complete
+        ? "incomplete-ledger"
+        : !uncontested
+          ? "equivocation"
+          : !settled
+            ? "waiting-dependency"
+            : "outside-window"
+    );
   if (window) decoded = [...window.events];
   const knownApplied = new Set<string>();
   if (incremental || window) {
@@ -203,7 +213,7 @@ export function readReplicaInputs(
       if (selected.has(dependency)) continue;
       const row = status.get(dependency) as { status: string; lamport: bigint } | undefined;
       if (selection && row?.status === "applied" && row.lamport >= dependentClock)
-        return allEvents();
+        return allEvents("dependency-clock");
       if (
         row?.status === "applied" &&
         (!window || row.lamport <= window.beforeClock || window.sparse)
@@ -222,15 +232,11 @@ function latePublication(
   db: Database.Database,
   pending: readonly ReplicaEvent[],
   high: bigint,
-  policy: LateEventPolicy,
-  tail: PublicationTail
+  reader: TailReader & { tail: PublicationTail }
 ) {
-  if (
-    !pending.length ||
-    pending.length > 128 ||
-    db.prepare("SELECT 1 FROM replica_publication_disputes LIMIT 1").get()
-  )
-    return;
+  if (!pending.length || pending.length > 128) return "late-budget";
+  if (db.prepare("SELECT 1 FROM replica_publication_disputes LIMIT 1").get())
+    return "publication-disputed";
   const byId = new Map(pending.map(event => [event.id, event]));
   const members =
     db.prepare(`SELECT sibling.event_id id,e.lamport FROM replica_publication_members m
@@ -244,9 +250,10 @@ function latePublication(
   for (const event of pending) {
     const clock = BigInt(event.clock),
       sequence = BigInt(event.sequence);
-    if (invalid.get(event.actor, sequence, clock, sequence, clock)) return;
+    if (invalid.get(event.actor, sequence, clock, sequence, clock)) return "actor-clock";
     const group = members.all(event.id) as { id: string; lamport: bigint | null }[];
-    if (group.length > 128 || group.some(m => m.lamport !== null && !byId.has(m.id))) return;
+    if (group.length > 128 || group.some(m => m.lamport !== null && !byId.has(m.id)))
+      return "late-group";
     if (group.some(m => m.lamport === null)) {
       missing++;
       continue;
@@ -256,13 +263,13 @@ function latePublication(
       clock
     );
     if (rank <= high) {
-      const kind = policy(event);
+      const kind = reader.policy(event);
       if (kind === "independent" && group.length <= 1) {
         if (clock < firstIndependent) firstIndependent = clock;
-      } else if (kind !== "update" && kind !== "edit") return;
+      } else if (kind !== "update" && kind !== "edit") return "late-policy";
       if (rank < cut) cut = rank;
     }
   }
-  if (missing) return missing === pending.length ? "waiting" : undefined;
-  return tail.select(db, pending, cut, firstIndependent);
+  if (missing) return missing === pending.length ? "waiting" : "late-group";
+  return reader.tail.select(db, pending, cut, firstIndependent, reader) ?? "late-proof";
 }

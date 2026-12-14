@@ -35,7 +35,8 @@ export interface ReplicaDriverRuntime {
   readonly verifiedImage?: (
     scope: string,
     context: string,
-    operation: "read" | "save"
+    operation: "read" | "save",
+    evidence?: { tail?: string }
   ) => boolean | "day-changed";
   command(name: string, input?: unknown): unknown;
   fork(input?: string | Uint8Array): ReplicaDriver;

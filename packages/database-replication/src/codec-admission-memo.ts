@@ -44,7 +44,14 @@ export class CodecAdmissionMemo {
       id = ++this.nextRule;
       this.rules.set(rule.validate, id);
     }
-    return canonicalJson([id, rule.reads, address.table, address.key, signature]);
+    return canonicalJson([
+      id,
+      rule.reads,
+      rule.readColumns ?? null,
+      address.table,
+      address.key,
+      signature,
+    ]);
   }
   get(key: string) {
     const known = this.entries.get(key);

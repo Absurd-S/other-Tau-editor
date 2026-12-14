@@ -174,6 +174,7 @@ async function runBenchmark(factMiB?: number) {
     throw error;
   });
   const receiptTest = !!factMiB && process.env.TAU_FACT_RECEIPT === "1";
+  const captureFirst = receiptTest && process.env.TAU_FACT_CAPTURE_FIRST === "1";
   const startPort = () =>
     nativeResourcePort(dir, log, {
       executable,
@@ -216,13 +217,17 @@ async function runBenchmark(factMiB?: number) {
     const receipts: { status: string; bytes: number; ms: number }[] = [];
     let sealed: string | undefined;
     let notifySave: (() => void) | undefined;
-    const write = () =>
-      port.request({
+    const writeTimes: number[] = [];
+    const write = async () => {
+      const started = performance.now();
+      await port.request({
         action: "write",
         sql: factMiB
           ? "UPDATE notes SET score=score+1 WHERE id=1"
           : "UPDATE facts SET score=score+1 WHERE id=1",
       });
+      writeTimes.push(performance.now() - started);
+    };
     await page.exposeFunction(
       "pageProbeNative",
       async (command: string, { payload }: { payload: Record<string, unknown> }) => {
@@ -407,6 +412,7 @@ async function runBenchmark(factMiB?: number) {
         const row = {
           persistent,
           receipts: receipts.splice(0),
+          writeTimes: writeTimes.splice(0),
           storage: await page.evaluate(() => navigator.storage.estimate()),
           failure: failure ? String(failure) : undefined,
           mib,
@@ -449,7 +455,8 @@ async function runBenchmark(factMiB?: number) {
         if (!factMiB) expect(row.original).toBeLessThan(fileBytes);
         else {
           const visited = usage.scans.reduce((total, scan) => total + scan.rows, usage.currentRows);
-          expect(visited).toBe(phase === "first-reconcile" ? mib * 16 : 0);
+          const initialAudit = captureFirst ? "first-capture" : "first-reconcile";
+          expect(visited).toBe(phase === initialAudit ? mib * 16 : 0);
           if (phase.startsWith("reopen"))
             expect(row.receipts).toContainEqual(expect.objectContaining({ status: "hit" }));
           if (phase === "tampered")
@@ -498,6 +505,20 @@ async function runBenchmark(factMiB?: number) {
       };
       await measure("cold", open);
       if (factMiB) {
+        if (captureFirst) {
+          // 小米在首轮收件协调完成前退出，重开须复用事实证明并保留协调义务。
+          await write();
+          await measure("first-capture", () =>
+            page.evaluate(async () => {
+              const { endpoint } = window.pageProbe.mobile;
+              if (!endpoint.prepareLocal || !endpoint.flushPublications)
+                throw new Error("移动验证缺少捕获或发布端口");
+              await endpoint.prepareLocal();
+              await endpoint.flushPublications();
+            })
+          );
+          await verifyRestart("-facts");
+        }
         await measure("first-reconcile", reconcile);
         if (receiptTest) await verifyRestart("");
         if (process.env.TAU_FACT_AUDIT_ONLY === "1") {
@@ -506,10 +527,17 @@ async function runBenchmark(factMiB?: number) {
           return;
         }
         await write();
-        await measure("first-change", reconcile);
+        if (receiptTest) {
+          // 进程退出前已写业务和捕获原件，尚未转换；重开须核实写前映像。
+          await restart();
+          await measure("reopen-pending", open);
+          await measure("pending-reconcile", reconcile);
+        } else await measure("first-change", reconcile);
       }
-      await write();
-      await measure("small", reconcile);
+      if (!captureFirst) {
+        await write();
+        await measure("small", reconcile);
+      }
       for (let i = 0; i < 80; i++) await write();
       await measure("offline", reconcile);
       const send = async () => {

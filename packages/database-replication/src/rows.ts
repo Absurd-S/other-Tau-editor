@@ -8,6 +8,7 @@ import type {
 import {
   canonicalJson,
   compareText,
+  naturalRowKey,
   readLogicalRows,
   referenceKey,
   sqlValue,
@@ -269,7 +270,7 @@ export class ReplicaRows {
       .map(row => this.decode(row, kind))
       .sort((a, b) => compareText(referenceKey(a.ref), referenceKey(b.ref)));
   }
-  lifetimes(ref: RowReference): LogicalRow[] {
+  lifetimes(ref: Pick<RowReference, "table" | "key">): LogicalRow[] {
     return [...this.records.scan("COALESCE(materialized,baseline)", ref.table, ref.key)].map(row =>
       this.decode(row)
     );
@@ -318,6 +319,7 @@ export class ReplicaRows {
     const scanned = new Set<string>();
     const lookups = new Map<string, number>();
     const validationOwners = (ref: RowReference, binding: IdentityBinding | undefined) => {
+      const direct: LogicalRow[] = [];
       // 多态读取按目标分区，其他读取方只在首次命中时展开一次。
       for (const [owner, reads] of validationReads) {
         if (scanned.has(owner) || !reads.has(ref.table)) continue;
@@ -345,6 +347,25 @@ export class ReplicaRows {
         }
         // 单列主键引用可由本机绑定精确定位；多路径、无绑定及批量重放保留分区扫描。
         const field = fields?.length === 1 ? fields[0] : undefined;
+        // 历史资源等读取方以完整引用作唯一自然键，未分配本机地址时也能查齐所有生命期。
+        if (
+          table?.identity === "natural" &&
+          table.keyFields.length === 1 &&
+          table.keyFields[0] === field?.id &&
+          field?.reference?.table === ref.table &&
+          field.reference.required !== false &&
+          !field.reference.discriminator &&
+          !field.reference.variants &&
+          !field.codec &&
+          !field.codecReferences &&
+          !field.jsonReferences &&
+          !table.unorderedReferences?.length
+        ) {
+          const key = naturalRowKey(table, { [field.id]: { kind: "reference", target: ref } });
+          for (const row of this.lifetimes({ table: owner, key }))
+            if (!row.deleted) direct.push(row);
+          continue;
+        }
         const value = binding?.local.length === 1 ? binding.local[0] : undefined;
         const column = field?.columns.length === 1 ? field.columns[0] : undefined;
         const match =
@@ -393,7 +414,7 @@ export class ReplicaRows {
           }
         }
       }
-      return validationBacklinks.get(referenceKey(ref)) ?? [];
+      return direct.concat(validationBacklinks.get(referenceKey(ref)) ?? []);
     };
     const queue: RowReference[] = [];
     for (const row of previousRows) {

@@ -831,7 +831,7 @@ export class DesktopReplicaHost {
           resources &&
             (async (check, context) => {
               const progress = await resources.sync(check, undefined, context);
-              if (captureSessions && !context.continuation) {
+              if (captureSessions && !context.continuation && !context.shouldYield?.()) {
                 const { captureMediaSessionLogs, receiveMediaSessionLogs, readSessionResource } =
                   await import("./prepare-pdf-sources");
                 const { replicaFilePreparation } =
@@ -839,12 +839,14 @@ export class DesktopReplicaHost {
                 const current = replicaDatabaseConnection(database);
                 const preparation = replicaFilePreparation(current, check);
                 let restored = false;
+                const started = Date.now();
                 await resources.readBatch(async () => {
                   await captureMediaSessionLogs(
                     current,
                     {
                       ...preparation,
                       source: registration.configuration.source,
+                      shouldYield: context.shouldYield,
                     },
                     sessionFiles
                   );
@@ -852,6 +854,7 @@ export class DesktopReplicaHost {
                     check: preparation.check,
                     source: registration.configuration.source,
                     cache: receivedSessions,
+                    shouldYield: context.shouldYield,
                     read: reference => readSessionResource(resources, reference, preparation.check),
                     install: async (path, before, after, currentCheck) => {
                       const { default: sessions } = await import("../pi-session-host");
@@ -867,6 +870,13 @@ export class DesktopReplicaHost {
                   });
                 }, preparation.check);
                 if (restored) notifyProjection("chat_session");
+                const durationMs = Date.now() - started;
+                if (durationMs >= 500)
+                  diagnostics.emit("resource", "summary", {
+                    step: "session-files",
+                    durationMs,
+                    pending: context.shouldYield?.() ? 1 : 0,
+                  });
               }
               return progress;
             }),

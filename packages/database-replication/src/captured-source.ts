@@ -238,13 +238,17 @@ function reversedChange(row: CapturedRow): CapturedRow {
 
 async function openObservation(
   access: CapturedSourceAccess,
-  options: CapturedSourceOptions
+  options: CapturedSourceOptions,
+  prior?: { driver: ReplicaDriver; stamp: string }
 ): Promise<CapturedObservation | undefined> {
-  access.check();
+  if (!prior) access.check();
   const started = Date.now();
   let driver: ReplicaDriver;
   let stamp: string;
-  if (access.openSnapshot) {
+  if (prior) {
+    driver = prior.driver;
+    stamp = prior.stamp;
+  } else if (access.openSnapshot) {
     const opened = await access.openSnapshot();
     driver = opened.driver;
     stamp = opened.stamp;
@@ -264,7 +268,7 @@ async function openObservation(
       throw new Error("REPLICA_SNAPSHOT_INVALID: 原观察水位无效");
     const configuration = options.configuration,
       batches = readBatchPage(driver, configuration, false);
-    if (!batches.length) {
+    if (prior ? batches.length !== 0 : !batches.length) {
       driver.close();
       return;
     }
@@ -298,7 +302,8 @@ async function openObservation(
       throw new Error("原生捕获没有覆盖准确复制profile，原件保留");
     const verifiedAt = Date.now();
     let page = readBatchPage(driver, configuration, true);
-    const snapshotLast = page[0]!.id;
+    const snapshotLast = prior ? "0" : page[0]!.id;
+    let verifiedInverse = true;
     let slice = Date.now();
     while (page.length) {
       for (const batch of page) {
@@ -329,7 +334,10 @@ async function openObservation(
             batch.length <= 16 * 1024 * 1024
           )
             driver.runVerified(rows.map(reversedChange), configuration.tables, apply);
-          else apply();
+          else {
+            verifiedInverse = false;
+            apply();
+          }
         })();
       }
       page =
@@ -362,14 +370,15 @@ async function openObservation(
         durationMs: readyAt - started,
       });
     const last = batches.at(-1);
-    if (!last) throw new Error("原生捕获批次缺失");
+    if (!last && !prior) throw new Error("原生捕获批次缺失");
     return {
       driver,
       store,
       batches,
       after: snapshotLast,
+      verifiedInverse,
       witness,
-      nextPage: last.id !== snapshotLast ? { last: snapshotLast, tail: [] } : undefined,
+      nextPage: last && last.id !== snapshotLast ? { last: snapshotLast, tail: [] } : undefined,
       stamp,
       delta: true,
     };
@@ -388,6 +397,7 @@ interface CapturedObservation {
   readonly store: ReplicaStore;
   batches: Batch[];
   after: string;
+  readonly verifiedInverse: boolean;
   nextPage?: { last: string; tail: Batch[] };
   witness?: string;
   stamp: string;
@@ -540,6 +550,24 @@ export class CapturedSourcePlanner {
         } else this.#reuses++;
       }
       if (!current.pending) return { status: "idle", converted: 0 };
+      // 已确认的空队列接收页可以提供写前映像。只有原生完整连续尾段才能推进它。
+      const session = this.options.storeOptions?.pageSession;
+      if (
+        !this.#observation &&
+        previous &&
+        session &&
+        this.access.localInverse &&
+        this.access.openSnapshot
+      ) {
+        const driver = ReplicaStore.forkCaptureSource(session, previous);
+        if (driver) {
+          this.#observation = await openObservation(this.access, this.options, {
+            driver,
+            stamp: previous,
+          });
+          if (this.#observation && !(await this.extend())) this.discard();
+        }
+      }
       if (!this.#observation) {
         this.#snapshots++;
         this.#observation = await openObservation(
@@ -558,16 +586,26 @@ export class CapturedSourcePlanner {
           },
           this.options
         );
-        // 观察期间业务仍可写入，只接续原生能证明连续的新增批次。
-        if (this.access.openSnapshot && this.#observation) await this.extend();
+        const snapshotStamp = this.#observation?.stamp;
         const verified = this.#observation?.store.verifiedPageToken;
         const origin = previous ?? verified;
         if (origin && this.#observation) {
+          if (this.access.openSnapshot) await this.extend();
           await this.connectPreviousObservation(origin);
           if (!this.#observation) return { status: "stale", converted: 0 };
           if (this.access.localInverse && this.#observation.continuation?.expected === origin)
             this.#observation.store.restorePageFacts(origin);
         }
+        // 原生先核对整份写前映像和各批页差，私有副本已逐批验原件并逆转。
+        if (
+          this.#observation?.verifiedInverse &&
+          this.#observation.driver.pages &&
+          !this.#observation.continuation &&
+          this.#observation.stamp === snapshotStamp
+        )
+          await this.#observation.store.restorePageReceipt(this.#observation.stamp);
+        // 观察期间业务仍可写入，只接续原生能证明连续的新增批次。
+        if (!origin && this.access.openSnapshot && this.#observation) await this.extend();
       }
       this.check();
       const observed = this.#observation;
@@ -644,20 +682,27 @@ export class CapturedSourcePlanner {
           : undefined;
       const verification = continuationMaterial && store.verifyCommitMaterial(continuationMaterial);
       const commitAt = Date.now();
-      const committed = delta.changes
-        ? await this.access.stream!.commit({
-            expected: observed.stamp,
-            changes: delta.changes,
-            receipts,
-            witness: observed.witness,
-          })
-        : await this.access.commit({
-            expected: observed.stamp,
-            bytes: delta.bytes,
-            receipts,
-            witness: observed.witness,
-          });
+      const commit = () =>
+        delta.changes
+          ? this.access.stream!.commit({
+              expected: observed.stamp,
+              changes: delta.changes,
+              receipts,
+              witness: observed.witness,
+            })
+          : this.access.commit({
+              expected: observed.stamp,
+              bytes: delta.bytes,
+              receipts,
+              witness: observed.witness,
+            });
+      let committed = await commit();
       this.check();
+      // 核验期间若只追加了可证明连续的捕获，按新水位重试一次，仍只确认原队首。
+      if (committed === null && (await this.extend()) && (!driver.pages || driver.pages.valid())) {
+        committed = await commit();
+        this.check();
+      }
       if (committed === null) {
         this.#trace.emit("capture", "stale", {
           count: receipts.length,
@@ -712,7 +757,7 @@ export class CapturedSourcePlanner {
         });
       if (!pending) {
         observed.sequences = undefined;
-        store.confirmPageFacts(committed);
+        store.confirmPageFacts(committed, "capture", verification);
       }
       observed.continuation = undefined;
       const continuation =
