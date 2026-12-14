@@ -35,6 +35,16 @@ export interface ImportRecord {
   undoRemaining?: number;
 }
 
+export function libraryImportRecords(
+  records: ImportRecord[],
+  database: string,
+  sourceId?: string | null
+) {
+  return sourceId
+    ? records.filter(record => record.database === database && record.sourceId === sourceId)
+    : [];
+}
+
 const MAX_RECORDS = 30;
 const MAX_WARNINGS = 200;
 
@@ -50,16 +60,25 @@ export const useImportHistoryStore = create<ImportHistoryStore>()(
     set => ({
       records: [],
       add: record =>
-        set(state => ({
-          records: [
-            {
-              ...record,
-              warnings: record.warnings.slice(0, MAX_WARNINGS),
-              issues: record.issues?.slice(0, MAX_WARNINGS),
-            },
-            ...state.records.filter(current => current.id !== record.id),
-          ].slice(0, MAX_RECORDS),
-        })),
+        set(state => {
+          let retained = 0;
+          const previous = state.records.filter(current => {
+            if (current.id === record.id) return false;
+            if (current.sourceId !== record.sourceId || current.database !== record.database)
+              return true;
+            return ++retained < MAX_RECORDS;
+          });
+          return {
+            records: [
+              {
+                ...record,
+                warnings: record.warnings.slice(0, MAX_WARNINGS),
+                issues: record.issues?.slice(0, MAX_WARNINGS),
+              },
+              ...previous,
+            ],
+          };
+        }),
       remove: id => set(state => ({ records: state.records.filter(r => r.id !== id) })),
       update: (id, patch) =>
         set(state => ({

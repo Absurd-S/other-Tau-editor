@@ -244,6 +244,19 @@ export const executeImport = async (
   };
 };
 
+export async function deleteImportRecord(record: ImportRecord) {
+  if (record.database !== activeDatabase())
+    throw new Error(importTranslator.t("undo.wrongDatabase"));
+  if (!record.sourceId) throw new Error(importTranslator.t("undo.legacy"));
+  if (record.runId) {
+    const connection = getDatabaseConnection(record.database);
+    if (!connection) throw new Error("资料库连接尚未就绪");
+    const command = bindDatabaseCommands({ invoke }, connection);
+    await command.invoke("content-import:history-forget", record.runId, record.sourceId);
+  }
+  useImportHistoryStore.getState().remove(record.id);
+}
+
 export interface UndoImportResult {
   removed: number;
   remaining: number;

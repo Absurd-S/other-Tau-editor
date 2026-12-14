@@ -157,12 +157,12 @@ import PathUtil from "../../../src-electron/main/utils/PathUtil";
 import "@/commands/contracts/install";
 import { createCard } from "@/commands/card";
 import { getContentById } from "@/commands/content";
-import { executeImport, scanImport } from "@/services/batch-import";
+import { deleteImportRecord, executeImport, scanImport, undoImport } from "@/services/batch-import";
 import { rememberDatabaseConnection } from "@/services/command-context";
 import { exportContentAsMarkdown } from "@/services/content-transfer";
 import useDynamicExtensionsStore from "@/stores/useDynamicExtensionsStore";
 import useSettingStore, { EImageBed } from "@/stores/useSettingStore";
-import { useImportHistoryStore } from "@/stores/useImportHistoryStore";
+import { libraryImportRecords, useImportHistoryStore } from "@/stores/useImportHistoryStore";
 
 import CardTable from "../../../src-electron/main/modules/tables/card";
 import ArticleTable from "../../../src-electron/main/modules/tables/article";
@@ -307,7 +307,7 @@ it("正式 Markdown 导出和批量导入在独立库保留正文、契约和资
     useSourceTags: true,
     importTables: false,
   };
-  const { result } = await executeImport(plan, options);
+  const { result, record } = await executeImport(plan, options);
   expect(result.stopped, result.error).toBeUndefined();
   expect(result).toMatchObject({ docCount: 1, assetCount: 1, warnings: [] });
 
@@ -366,6 +366,29 @@ it("正式 Markdown 导出和批量导入在独立库保留正文、契约和资
   });
   expect(await readFile(destinationImage)).toEqual(image);
   await retryPlan.source.close();
+
+  if (!record?.runId || !record.sourceId || !failedAsset.record) throw new Error("缺少导入回执");
+  const { runId, sourceId } = record;
+  const history = useImportHistoryStore.getState();
+  const otherSource = ContentImportTable.identity(sourceDb);
+  const currentSource =
+    ContentImportTable.getListenEvents()["content-import:history-source"](destinationDb);
+  expect(
+    libraryImportRecords(history.records, "destination.db", currentSource).map(item => item.id)
+  ).toEqual([failedAsset.record.id, record.id]);
+  // 旧库被删除后，新库可沿用旧文件名。
+  expect(libraryImportRecords(history.records, "destination.db", otherSource)).toEqual([]);
+  await expect(deleteImportRecord({ ...record, sourceId: otherSource })).rejects.toThrow();
+  expect(importHistory(destinationDb).count(runId, sourceId)).toBeGreaterThan(0);
+  await deleteImportRecord(record);
+  expect(useImportHistoryStore.getState().records.map(item => item.id)).toEqual([
+    failedAsset.record.id,
+  ]);
+  expect(() => importHistory(destinationDb).assert(runId, sourceId)).toThrow();
+  expect(await getContentById(row.content_id)).toEqual(copied);
+  expect(await readFile(destinationImage)).toEqual(image);
+  expect(await undoImport(failedAsset.record)).toMatchObject({ remaining: 0, removed: 1 });
+  expect(await getContentById(row.content_id)).toEqual(copied);
   selectLibrary("source.db");
   expect(await getContentById(card.contentId)).toEqual(original);
   expect(await readFile(sourceImage)).toEqual(image);

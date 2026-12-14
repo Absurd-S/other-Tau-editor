@@ -3,10 +3,12 @@
  * 撤销进行中锁定窗口；撤销未完成时保留剩余项，可再次撤销。旧记录缺少可核验身份时不提供撤销。
  */
 
-import { Button, Dialog } from "@tau/ui";
+import { useState } from "react";
+import { deleteImportRecord } from "@/services/batch-import";
+import { Button, ConfirmDialog, Dialog, toast } from "@tau/ui";
 import { useSettingsStore } from "@/app/settingsStore";
 import { openPage } from "@/services/page-navigation";
-import { useImportHistoryStore, type ImportRecord } from "@/stores/useImportHistoryStore";
+import type { ImportRecord } from "@/stores/useImportHistoryStore";
 import { IssueGroups } from "./IssueGroups";
 import { legacyIssues } from "./issues";
 import { UndoStatus } from "./UndoStatus";
@@ -32,17 +34,16 @@ export const recordIssueCount = (record: ImportRecord) =>
   record.issues?.length ?? record.warnings.length;
 
 export function ImportRecordDialog({
-  recordId,
+  record,
   onClose,
 }: {
-  recordId: string;
+  record: ImportRecord;
   onClose: () => void;
 }) {
   const text = useImportText();
   const { t, count, number, locale } = text;
-  const record = useImportHistoryStore(s => s.records.find(item => item.id === recordId));
+  const [deleting, setDeleting] = useState(false);
   const undo = useUndoImport(onClose);
-  if (!record) return null;
 
   const canUndo = !!record.runId && !!record.sourceId;
   const kind = importedKind(record) ?? (canUndo ? record.target : undefined);
@@ -82,6 +83,14 @@ export function ImportRecordDialog({
         width={640}
         footer={
           <>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={undo.running}
+              onClick={() => setDeleting(true)}
+            >
+              {t("history.delete")}
+            </Button>
             {canUndo && (
               <Button
                 size="sm"
@@ -136,6 +145,29 @@ export function ImportRecordDialog({
           )}
         </div>
       </Dialog>
+      {deleting && (
+        <ConfirmDialog
+          open
+          danger
+          onOpenChange={setDeleting}
+          title={t("history.deleteTitle")}
+          description={t("history.deleteHint")}
+          confirmText={t("history.delete")}
+          onConfirm={async () => {
+            try {
+              await deleteImportRecord(record);
+              onClose();
+            } catch (error) {
+              toast.error(
+                t("history.deleteFailed", {
+                  reason: error instanceof Error ? error.message : String(error),
+                })
+              );
+              throw error;
+            }
+          }}
+        />
+      )}
       {undo.confirm}
     </>
   );

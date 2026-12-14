@@ -9,7 +9,13 @@ import { SettingRow, Button } from "@tau/ui";
 import { useSettingsStore } from "@/app/settingsStore";
 import { useTransferStore } from "@/app/transferStore";
 import useSettingStore from "@/stores/useSettingStore";
-import { useImportHistoryStore, type ImportRecord } from "@/stores/useImportHistoryStore";
+import { useActiveDatabaseQuery } from "@/hooks/useDatabaseQuery";
+import { invoke } from "@/electron";
+import {
+  libraryImportRecords,
+  useImportHistoryStore,
+  type ImportRecord,
+} from "@/stores/useImportHistoryStore";
 import {
   ImportRecordDialog,
   recordIssueCount,
@@ -42,8 +48,19 @@ export function TransferSection() {
   const text = useImportText();
   const { t } = text;
   const database = useSettingStore(s => s.setting.database.active);
-  const records = useImportHistoryStore(s => s.records).filter(r => r.database === database);
+  const history = useImportHistoryStore(s => s.records);
+  const source = useActiveDatabaseQuery(
+    { invoke },
+    {
+      queryKey: ["import-history-source"],
+      enabled: history.length > 0,
+      queryFn: commands => commands.invoke<string | null>("content-import:history-source"),
+    }
+  );
+  const records = libraryImportRecords(history, database, source.data);
   const [viewing, setViewing] = useState<string | null>(null);
+
+  const selected = records.find(record => record.id === viewing);
 
   const leaveTo = (open: () => void) => {
     useSettingsStore.getState().closeSettings();
@@ -96,7 +113,7 @@ export function TransferSection() {
         </SettingsGroup>
       )}
 
-      {viewing && <ImportRecordDialog recordId={viewing} onClose={() => setViewing(null)} />}
+      {selected && <ImportRecordDialog record={selected} onClose={() => setViewing(null)} />}
     </>
   );
 }

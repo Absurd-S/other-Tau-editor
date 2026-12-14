@@ -68,6 +68,13 @@ export default class ContentImportTable {
           return this.finishTable(db, id, runId);
         }
       ),
+      "content-import:history-source": (db: Database.Database) =>
+        ContentIdentityTable.library(db)?.sourceId ?? null,
+      "content-import:history-forget": (db: Database.Database, runId: string, sourceId: string) => {
+        if (!sourceId || ContentIdentityTable.library(db)?.sourceId !== sourceId)
+          throw new Error("导入记录属于另一份资料库");
+        importHistory(db).forget(runId, sourceId);
+      },
       "content-import:history-begin": (db: Database.Database, runId: string) =>
         importHistory(db).begin(runId, this.identity(db)),
       "content-import:history-page": (db: Database.Database, runId: string, after: number) =>

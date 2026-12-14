@@ -59,6 +59,14 @@ export class ImportHistory {
       .all(runId, after)
       .map(row => ({ id: row.id, receipt: JSON.parse(row.receipt) as ImportObjectReceipt }));
   }
+  forget(runId: string, sourceId: string) {
+    this.db.transaction(() => {
+      const result = this.db
+        .prepare("DELETE FROM runs WHERE id=? AND source_id=?")
+        .run(runId, sourceId);
+      if (result.changes) this.db.prepare("DELETE FROM receipts WHERE run_id=?").run(runId);
+    })();
+  }
   remove(runId: string, id: number) {
     this.db.prepare("DELETE FROM receipts WHERE run_id=? AND id=?").run(runId, id);
   }
