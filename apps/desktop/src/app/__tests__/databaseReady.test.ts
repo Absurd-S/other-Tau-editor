@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import * as electron from "@/electron";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 vi.mock("@/commands/database", () => ({ connectDatabaseByName: vi.fn() }));
@@ -107,4 +109,40 @@ it("已经过期的连接结果不能清除当前库缓存", async () => {
   finish();
   expect(await connecting).toBe(false);
   expect(queryClient.getQueryData(["home", "snapshot"])).toEqual(["当前库数据"]);
+});
+
+it("大库核对持续推进时可超过两分钟，停滞后重复进度和其他库的进度不能续期", async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  const ipc = new EventEmitter();
+  const subscription = vi.spyOn(electron, "on").mockImplementation((channel, listener) => {
+    ipc.on(channel, listener);
+    return () => ipc.off(channel, listener);
+  });
+  onTestFinished(() => {
+    subscription.mockRestore();
+    vi.useRealTimers();
+  });
+  const pending = Promise.withResolvers<void>();
+  vi.mocked(connectDatabaseByName).mockReturnValueOnce(pending.promise);
+  const failed = vi.fn();
+  const opening = ensureDatabaseReady(failed);
+  const report = (databaseName: string, completed: number) =>
+    ipc.emit("database:replica-progress", null, {
+      databaseName,
+      progress: { stage: "scanning", completed, total: 100 },
+    });
+  await vi.advanceTimersByTimeAsync(90_000);
+  report("new.db", 10);
+  await vi.advanceTimersByTimeAsync(90_000);
+  report("new.db", 20);
+  await vi.advanceTimersByTimeAsync(90_000);
+  expect(failed).not.toHaveBeenCalled();
+  report("new.db", 20);
+  report("other.db", 50);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(failed).toHaveBeenCalledOnce();
+  expect(await opening).toBe(false);
+  expect(ipc.listenerCount("database:replica-progress")).toBe(0);
 });
