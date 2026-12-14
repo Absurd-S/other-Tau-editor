@@ -571,6 +571,7 @@ async function upgradeDesktopReplicaRegistration(
         desktopReplicaCodecs,
         {
           initialization: "resume",
+          upgradeOnly: true,
           previousProfiles: history.previousProfiles,
           ...(mainReplicaStorageTypes(policies).length
             ? desktopMainReplicaStoreOptions(policies)
@@ -617,6 +618,7 @@ async function upgradeDesktopReplicaRegistration(
       desktopReplicaCodecs,
       {
         initialization: "resume",
+        upgradeOnly: true,
         previousProfiles: history.previousProfiles,
         ...(mainReplicaStorageTypes(policies).length
           ? desktopMainReplicaStoreOptions(policies)

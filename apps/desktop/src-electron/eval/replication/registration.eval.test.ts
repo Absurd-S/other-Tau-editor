@@ -3971,6 +3971,10 @@ it("普通桌面开库沿原登记升级并合并旧版离线队列，预检及C
       originalNames = new Set(originalObjects.map(object => object.name));
     const before = puts.length;
     oldRight.write(db => db.exec("UPDATE upgrade_facts SET score=7"));
+    // 旧端收件已耐久但还没应用时切换规则，普通业务写必须留给正式开库。
+    for (const frame of oldRight.frames()) expect(await oldLeft.receive(frame)).toBe("known");
+    const score = () => left.prepare("SELECT score FROM upgrade_facts").pluck().get();
+    expect(score()).toBe(0n);
     const raw = (db: Database.Database) => {
       const identities = new ReplicaIdentities(db);
       const baseline = true
@@ -4045,6 +4049,10 @@ it("普通桌面开库沿原登记升级并合并旧版离线队列，预检及C
             throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: old schema");
         },
       });
+      if (database === left) {
+        expect(score()).toBe(0n);
+        expect(raw(left)).toEqual(frozenLeft);
+      }
       return host.open(name, database, { databaseName: name, connectionId: saved.generation });
     };
     const beforeFailure = left.serialize();
@@ -4068,6 +4076,7 @@ it("普通桌面开库沿原登记升级并合并旧版离线队列，预检及C
     const entry = replicaDatabaseConnection(left);
     const managedLeft = await restore(left, savedLeft, "upgrade-left.db");
     expect(managedLeft).toBe(entry);
+    expect(score()).toBe(7n);
     managedLeft.exec("UPDATE upgrade_facts SET title='upgraded',extra='remote extra'");
     await host.start("upgrade-left.db");
     expect(raw(right)).toEqual(frozenRight);

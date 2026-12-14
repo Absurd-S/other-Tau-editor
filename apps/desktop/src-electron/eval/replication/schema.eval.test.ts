@@ -1320,3 +1320,105 @@ it.each(["node", "wasm"] as const)(
     }
   }
 );
+
+it.each(["node", "wasm"] as const)(
+  "%s 移动升级解包未知列时，独立待收事件及其回执留给正式接收",
+  async backend => {
+    const runtime = backend === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const sender = new ReplicaDriver();
+    const target = runtime?.open() ?? new ReplicaDriver();
+    const sql =
+      "CREATE TABLE cards(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL);CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL)";
+    const addition = "ALTER TABLE notes ADD COLUMN extra TEXT";
+    const identity = { source: "mixed-upgrade", epoch: "epoch", actor: "desktop" };
+    const phone = { ...identity, actor: "phone" };
+    const options = { protocolEpoch: 1 };
+    sender.db.exec(sql + ";INSERT INTO notes(title)VALUES('before')");
+    target.db.exec(sql);
+    try {
+      const first = await ReplicaStore.open(
+        sender,
+        identity,
+        {},
+        undefined,
+        undefined,
+        {},
+        options
+      );
+      const previous = first.profile;
+      const old = await ReplicaStore.open(
+        target,
+        phone,
+        {},
+        first.checkpoint(),
+        undefined,
+        {},
+        options
+      );
+      first.close({ keepDatabase: true });
+      sender.db.exec(addition);
+      const resume = {
+        ...options,
+        previousProfiles: [previous],
+        initialization: "resume" as const,
+      };
+      const current = await ReplicaStore.open(
+        sender,
+        identity,
+        {},
+        undefined,
+        undefined,
+        {},
+        resume
+      );
+      old.acceptSchema({
+        protocolEpoch: 1,
+        schemaRevision: 2,
+        profileHash: current.profile.hash,
+        material: await current.schemaMaterial(),
+      });
+      current.write(db => db.exec("UPDATE notes SET extra='saved'"));
+      for (const frame of current.frames()) expect(await old.receive(frame)).toBe("known");
+      old.reconcile();
+      expect(target.db.prepare("SELECT field_id FROM replica_unknown_state").pluck().all()).toEqual(
+        ["extra"]
+      );
+      current.write(db => db.exec("INSERT INTO cards(label) VALUES('pending')"));
+      for (const frame of current.frames()) expect(await old.receive(frame)).toBe("known");
+      const receipts = () =>
+        target.db
+          .prepare("SELECT event_id,status,detail FROM replica_applications ORDER BY event_id")
+          .all();
+      const inbox = () =>
+        target.db.prepare("SELECT event_id,status FROM replica_inbox ORDER BY event_id").all();
+      const before = receipts(),
+        queued = inbox();
+      old.close({ keepDatabase: true });
+      target.db.exec(addition);
+      const upgraded = await ReplicaStore.open(
+        target,
+        phone,
+        {},
+        undefined,
+        undefined,
+        {},
+        { ...resume, upgradeOnly: true }
+      );
+      expect(target.db.prepare("SELECT extra FROM notes").pluck().get()).toBe("saved");
+      expect(target.db.prepare("SELECT field_id FROM replica_unknown_state").all()).toEqual([]);
+      expect(target.db.prepare("SELECT label FROM cards").all()).toEqual([]);
+      expect(receipts()).toEqual(before);
+      expect(inbox()).toEqual(queued);
+      upgraded.close({ keepDatabase: true });
+      const reopened = await ReplicaStore.open(target, phone, {}, undefined, undefined, {}, resume);
+      reopened.reconcile();
+      expect(target.db.prepare("SELECT label FROM cards").pluck().all()).toEqual(["pending"]);
+      expect(target.db.prepare("SELECT extra FROM notes").pluck().get()).toBe("saved");
+      reopened.close({ keepDatabase: true });
+      current.close({ keepDatabase: true });
+    } finally {
+      sender.close();
+      target.close();
+    }
+  }
+);

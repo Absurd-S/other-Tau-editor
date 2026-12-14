@@ -276,7 +276,7 @@ const pageVerifications = new WeakMap<PageSession, PageVerification>();
 export interface ReplicaStoreOptions {
   readonly pageSession?: PageSession;
   readonly onBootstrapProgress?: import("./progress").ReplicaProgressListener;
-  /** 移动端在隔离副本上只提交规则迁移，待收事件留给正式开库。 */
+  /** 升级阶段只提交规则迁移，待收事件留给正式开库。 */
   readonly upgradeOnly?: boolean;
   readonly onUpgradeProgress?: import("./progress").ReplicaProgressListener;
   readonly metadataStorage?: 2;
@@ -4021,7 +4021,14 @@ export class ReplicaStore {
         unchangedAdmissions,
         stamp: before,
         revision: state.revision,
-        plan,
+        // 升级时为普通收件临时设置的等待条件不能成为持久回执或提前确认收件。
+        plan:
+          state.profile_hash !== this.profile.hash && deferredEvents.size
+            ? {
+                ...plan,
+                outcomes: plan.outcomes.filter(outcome => !deferredEvents.has(outcome.event)),
+              }
+            : plan,
         bindings: result.bindings,
         changeset: retainEncoding ? Buffer.alloc(0) : changeset,
         rowsChanged,

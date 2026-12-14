@@ -35,6 +35,7 @@ if (
     "soak",
     "attachments",
     "upgrade",
+    "upgrade-contracts",
     "mixed",
     "latency",
     "sessions",
@@ -98,6 +99,14 @@ const programs = readFileSync(build, "utf8")
   .filter(msg => msg.reason === "compiler-artifact" && msg.executable);
 if (programs.length !== 1) throw new Error("Missing native validation host");
 const executable = programs[0].executable;
+if (active("upgrade-contracts") || active("contracts") || active("upgrade")) {
+  evaluate("upgrade-contracts", ["schema", "additive-schema"]);
+  evaluate("upgrade-desktop", ["registration"], {}, ["-t", "普通桌面开库沿原登记"]);
+  execute("upgrade-native", executable, [
+    "database::replica_upgrade::tests::",
+    "database::replica_upgrade_unknown::tests::",
+  ]);
+}
 if (active("contracts")) {
   evaluate("sync-catchup", ["realtime", "peer-watermark", "planning-continuation"]);
   execute(
