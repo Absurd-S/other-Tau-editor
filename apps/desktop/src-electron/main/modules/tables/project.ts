@@ -463,7 +463,10 @@ export default class ProjectTable {
     ctx: CommandContext,
     requestedTitle: string | undefined
   ): { saved: ProjectItem | null; publishTitle?: () => void } {
-    const title = prepareCanonicalContentTitle(db, item.contentId, requestedTitle);
+    const title =
+      requestedTitle === undefined
+        ? { title: item.title }
+        : prepareCanonicalContentTitle(db, item.contentId, requestedTitle);
 
     const stmt = db.prepare(`
       UPDATE project_item SET

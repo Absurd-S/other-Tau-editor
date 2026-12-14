@@ -14,7 +14,6 @@ import {
   defaultProjectItemEventBus,
 } from "@/utils";
 import type { Descendant, Editor } from "slate";
-import { produce } from "immer";
 import { useDraggingStore } from "@/stores/useDraggingStore";
 import useSettingStore from "@/stores/useSettingStore";
 import { getDatabaseConnection } from "@/services/command-context";
@@ -125,17 +124,26 @@ const useEdit = (
     if (!current || current.content === content) return;
     box.model.setDraft({ ...current, content, count: getContentLength(content) });
   });
+  // 实时标题只供视图使用，随正文会话保存，避免把同一次输入再提交为重命名。
+  const [liveTitle, setLiveTitle] = useState<{
+    model: ProjectItemMetadataSession;
+    contentId: number;
+    title: string;
+  }>();
   const onTitleChange = useMemoizedFn((title: string) => {
     const current = box.model.current;
-    if (current && current.title !== title)
-      box.model.setDraft(
-        produce(current, draft => {
-          draft.title = title;
-        })
-      );
+    if (current) setLiveTitle({ model: box.model, contentId: current.contentId, title });
   });
+  const item = view?.model === box.model ? view.item : box.model.current;
+  const projectItem = useMemo(
+    () =>
+      item && liveTitle?.model === box.model && liveTitle.contentId === item.contentId
+        ? { ...item, title: liveTitle.title }
+        : item,
+    [item, liveTitle, box.model]
+  );
   return {
-    projectItem: view?.model === box.model ? view.item : box.model.current,
+    projectItem,
     loadError: view?.model === box.model ? view.error : undefined,
     saveProjectItem,
     onInit,

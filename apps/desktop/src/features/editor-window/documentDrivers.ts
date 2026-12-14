@@ -2,8 +2,7 @@
  * 正文实体的内容驱动：把卡片 / 文章 / 项目文档（编辑窗口与右栏）和日记（仅右栏）映射成统一的
  * 「文档」视图，并提供读、写、进程内广播与订阅。外壳只依赖 DocumentDriver，不感知具体实体。
  *
- * 保存分工同详情页：正文走 ContentEditor 文档会话，这里只负责元数据
- * （标题 / 标签）；跨窗口同步由主进程 broadcastOthers → useItemUpdateListener 转进程内总线。
+ * 保存分工同详情页：正文和标题走文档会话，这里只保存标签等元数据；跨窗口同步由主进程 broadcastOthers → useItemUpdateListener 转进程内总线。
  */
 
 import type { Descendant } from "slate";
@@ -11,9 +10,10 @@ import { CreditCard, FileText, FolderOpen, NotebookPen, type LucideIcon } from "
 import type { EditorWindowKind } from "@tau/platform";
 import type { EditorExtension } from "@tau/editor";
 import { getCardById, getScopedCardTagCounts, updateCard } from "@/commands/card";
-import { findOneArticle, getArticleTagCounts, updateArticle } from "@/commands/article";
+import { findOneArticle, getArticleTagCounts, patchScopedArticle } from "@/commands/article";
 import { getProjectItemById, updateProjectItem } from "@/commands/project";
 import { getDiaryMoment, updateDiarySegment } from "@/commands/diary";
+import { currentCommandScope } from "@/services/command-context";
 import { queryClient } from "@/queryClient";
 import { createProjectCardListExtension } from "@/editor-extensions";
 import {
@@ -70,9 +70,9 @@ export interface DocumentDriver<Entity = unknown, Kind extends string = EditorWi
   signature?(entity: Entity): string;
 }
 
-/** 元数据变更比对：正文与字数不参与（正文另有链路，字数由主进程按正文计算） */
+/** 元数据变更比对：正文和标题由文档会话保存，字数由主进程按正文计算 */
 export const metadataSignature = (entity: unknown) =>
-  JSON.stringify({ ...(entity as object), content: undefined, count: undefined });
+  JSON.stringify({ ...(entity as object), title: undefined, content: undefined, count: undefined });
 
 const cardDriver: DocumentDriver<ICard> = {
   kind: "card",
@@ -115,7 +115,11 @@ const articleDriver: DocumentDriver<IArticle> = {
   hasTags: true,
   loadTagSuggestions: () => getArticleTagCounts(),
   load: id => findOneArticle(id).then(article => article ?? null),
-  save: article => updateArticle(article),
+  save: article => {
+    const databaseName = currentCommandScope()?.databaseName;
+    if (!databaseName) throw new Error("资料库尚未连接");
+    return patchScopedArticle(databaseName, article.id, { tags: article.tags });
+  },
   toDocument: article => ({
     id: article.id,
     contentId: article.contentId,

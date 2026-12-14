@@ -219,19 +219,13 @@ const EditProjectItem = (props: { projectItemId: number }) => {
     const unsubscribe = projectItemEventBus.subscribeToProjectItemWithId(
       "project-item:updated",
       projectItemId,
-      data => {
-        const visibleTitle = onProjectItemUpdated(data.projectItem);
-        if (!projectItem) return;
-        if (visibleTitle !== undefined && visibleTitle !== projectItem.title) {
-          titleRef.current?.setValue(visibleTitle);
-        }
-      }
+      data => onProjectItemUpdated(data.projectItem)
     );
 
     return () => {
       unsubscribe();
     };
-  }, [projectItemId, projectItemEventBus, onProjectItemUpdated, projectItem]);
+  }, [projectItemId, projectItemEventBus, onProjectItemUpdated]);
 
   if (loadError) throw loadError;
   if (!projectItem) return null;

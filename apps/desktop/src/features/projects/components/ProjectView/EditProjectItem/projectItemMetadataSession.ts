@@ -14,7 +14,6 @@ function merge(current: ProjectItem, base: ProjectItem | null, incoming: Project
           updateTime: Math.max(current.updateTime, incoming.updateTime),
         }
       : {}),
-    title: base && current.title !== base.title ? current.title : incoming.title,
     tags: base && !sameTags(current.tags, base.tags) ? current.tags : incoming.tags,
   };
 }
@@ -47,12 +46,11 @@ export class ProjectItemMetadataSession {
 
   receive(incoming: ProjectItem) {
     if (incoming.id !== this.id || (this.baseline && version(incoming) < version(this.baseline)))
-      return this.current?.title;
+      return;
     const base = this.baseline;
     this.baseline = incoming;
     this.revision++;
     this.setDraft(this.current ? merge(this.current, base, incoming) : incoming);
-    return this.current?.title;
   }
 
   async save(): Promise<ProjectItem | undefined> {
@@ -62,16 +60,10 @@ export class ProjectItemMetadataSession {
     }
     const submitted = this.current;
     if (!submitted || !this.baseline) return;
-    const titleChanged = submitted.title !== this.baseline.title;
-    const tagsChanged = !sameTags(submitted.tags, this.baseline.tags);
+    if (sameTags(submitted.tags, this.baseline.tags)) return;
     const revision = this.revision;
-    if (!titleChanged && !tagsChanged) return;
     const promise = (async () => {
-      const saved = await this.persist({
-        id: this.id,
-        ...(titleChanged ? { title: submitted.title } : {}),
-        ...(tagsChanged ? { tags: submitted.tags ?? [] } : {}),
-      });
+      const saved = await this.persist({ id: this.id, tags: submitted.tags ?? [] });
       if (!saved) return;
       const acknowledged =
         this.revision !== revision && this.baseline && version(this.baseline) > version(saved)

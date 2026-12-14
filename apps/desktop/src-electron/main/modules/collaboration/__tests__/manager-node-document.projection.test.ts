@@ -251,6 +251,25 @@ describe("桌面编辑投影与资产保全", () => {
     ).toBe(before);
   });
 
+  it("项目保存标签不提前写入会话标题，投影后前后插入的文字各保留一次", async () => {
+    const { local, localSessions, db, localId } = await setup();
+    const session = must(localSessions.get(localId), "local session");
+    const title = session.doc.getText("title");
+    title.insert(0, "第七章 动机");
+    await local.project(session);
+    db.exec(`INSERT INTO project_item(id,title,create_time,update_time,content_id,project_item_type)
+      VALUES (1,'第七章 动机',1,50,7,'document')`);
+    title.insert(0, "【");
+    title.insert(title.length, "旧版】");
+    const saved = ProjectTable.updateProjectItemMetadata(db, { id: 1, tags: ["复习"] });
+    expect(saved).toMatchObject({ title: "第七章 动机", tags: ["复习"] });
+    await local.project(session);
+    expect(ProjectTable.getProjectItem(db, 1)).toMatchObject({
+      title: "【第七章 动机旧版】",
+      tags: ["复习"],
+    });
+  });
+
   it("投影期间的新输入与落库失败不会被当成本轮已保存", async () => {
     const { local, localSessions, localAssets, db, localId } = await setup();
     const session = must(localSessions.get(localId), "localSessions.get(localId)");

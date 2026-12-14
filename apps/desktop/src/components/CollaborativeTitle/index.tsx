@@ -79,6 +79,7 @@ export const CollaborativeTitleField = forwardRef<EditTextHandle, FieldProps>(
     callback.current = onChange;
     const commitTitle = (title: string) => {
       if (
+        composing.current ||
         !binding ||
         frozen ||
         !props.contentEditable ||
@@ -89,7 +90,6 @@ export const CollaborativeTitleField = forwardRef<EditTextHandle, FieldProps>(
         () => replaceText(binding.doc.getText("title"), title.slice(0, 500)),
         binding.origin
       );
-      callback.current?.(title);
     };
     useEffect(() => {
       if (!binding) return;

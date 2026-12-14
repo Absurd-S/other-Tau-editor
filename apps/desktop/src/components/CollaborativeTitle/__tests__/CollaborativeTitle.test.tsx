@@ -46,3 +46,57 @@ it("正文快照尚未发布或晚到时，标题仍跟随实时文档且不会�
     vi.useRealTimers();
   }
 });
+
+it("输入法选词期间 DOM 变化不提交拼音，确认后只插入一次", async () => {
+  const doc = new Y.Doc();
+  const awareness = new Awareness(doc);
+  const binding: ContentCollaborationBinding = {
+    doc,
+    awareness,
+    origin: {},
+    uploadResource: async () => "",
+    resolveResource: async url => url,
+  };
+  const title = doc.getText("title");
+  title.insert(0, "【第七章 动机】");
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(<CollaborativeTitleField binding={binding} contentEditable />)
+    );
+    const input = host.querySelector("div")!;
+    // jsdom 的 innerText 不会更新文本节点，选区需要真实的 DOM 文本。
+    Object.defineProperty(input, "innerText", {
+      get: () => input.textContent,
+      set: (value: string) => {
+        input.textContent = value;
+      },
+    });
+    const selection = window.getSelection()!;
+    await act(async () => {
+      input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      input.innerText = "【第七章 动机j】";
+    });
+    await act(async () => {
+      input.innerText = "【第七章 动机jiuban】";
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+    });
+    expect(title.toString()).toBe("【第七章 动机】");
+    await act(async () => {
+      input.innerText = "【第七章 动机旧版】";
+      selection.collapse(input.firstChild, "【第七章 动机旧版".length);
+      input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+      input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    });
+    expect(title.toString()).toBe("【第七章 动机旧版】");
+    expect(selection.anchorNode).toBe(input.firstChild);
+    expect(selection.anchorOffset).toBe("【第七章 动机旧版".length);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    awareness.destroy();
+    doc.destroy();
+  }
+});

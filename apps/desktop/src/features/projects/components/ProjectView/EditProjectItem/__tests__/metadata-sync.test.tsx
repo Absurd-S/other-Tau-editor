@@ -84,17 +84,27 @@ it("收到同步标签和更新时间后只更新视图，不触发自动保存�
   expect(updateProjectItem).not.toHaveBeenCalled();
 });
 
-it("同步新标签时保留本地待保存标题，保存标题不会用旧标签覆盖关联组", async () => {
-  await act(async () => api.onTitleChange("本地标题"));
+it("会话标题不再作为重命名提交，标签保存也不会回写标题", async () => {
+  await act(async () => api.onTitleChange("【第七章 动机旧版】"));
   stored = { ...stored, tags: ["新标签"], updateTime: 2 };
   await act(async () => api.onProjectItemUpdated({ ...stored }));
-  expect(api.projectItem).toMatchObject({ title: "本地标题", tags: ["新标签"] });
+  expect(api.projectItem).toMatchObject({ title: "【第七章 动机旧版】", tags: ["新标签"] });
   await act(async () => {
     await api.saveProjectItem();
   });
-  expect(stored).toMatchObject({ title: "本地标题", tags: ["新标签"] });
-  expect(vi.mocked(updateProjectItem).mock.calls[0][0].tags).toBeUndefined();
+  expect(updateProjectItem).not.toHaveBeenCalled();
+  await act(async () => setTag("本地标签"));
+  await act(async () => {
+    await api.saveProjectItem();
+  });
+  expect(stored.tags).toEqual(["本地标签"]);
+  expect(vi.mocked(updateProjectItem).mock.calls[0][0].title).toBeUndefined();
+  expect(api.projectItem?.title).toBe("【第七章 动机旧版】");
 });
+
+function setTag(tag: string) {
+  api.setProjectItem(current => (current ? { ...current, tags: [tag] } : current));
+}
 
 it("本地清空标签尚未保存时，收到其他元数据不会丢掉清空操作", async () => {
   await act(async () =>
@@ -113,7 +123,7 @@ it("本地清空标签尚未保存时，收到其他元数据不会丢掉清空�
   expect(updateProjectItem).toHaveBeenCalledTimes(1);
 });
 
-it("保存响应迟到时保留用户在等待期间继续修改的标题", async () => {
+it("保存响应迟到时保留用户在等待期间继续修改的标签", async () => {
   let finish: (value: ProjectItem) => void = () => undefined;
   vi.mocked(updateProjectItem).mockImplementationOnce(
     () =>
@@ -121,24 +131,24 @@ it("保存响应迟到时保留用户在等待期间继续修改的标题", asyn
         finish = resolve;
       })
   );
-  await act(async () => api.onTitleChange("第一稿"));
+  await act(async () => setTag("第一稿"));
   let saving: Promise<ProjectItem | undefined> | undefined;
   await act(async () => {
     saving = api.saveProjectItem();
   });
-  await act(async () => api.onTitleChange("第二稿"));
+  await act(async () => setTag("第二稿"));
   await act(async () => {
-    finish({ ...stored, title: "第一稿", updateTime: 2 });
+    finish({ ...stored, tags: ["第一稿"], updateTime: 2 });
     await saving;
   });
-  expect(api.projectItem?.title).toBe("第二稿");
+  expect(api.projectItem?.tags).toEqual(["第二稿"]);
   await act(async () => {
     await api.saveProjectItem();
   });
-  expect(stored.title).toBe("第二稿");
+  expect(stored.tags).toEqual(["第二稿"]);
 });
 
-it("保存尚未完成时再次保存会串行提交后续标题，不重复写入同一稿", async () => {
+it("保存尚未完成时再次保存会串行提交后续标签，不重复写入同一稿", async () => {
   let finish: (value: ProjectItem) => void = () => undefined;
   vi.mocked(updateProjectItem).mockImplementationOnce(
     () =>
@@ -146,23 +156,23 @@ it("保存尚未完成时再次保存会串行提交后续标题，不重复写�
         finish = resolve;
       })
   );
-  await act(async () => api.onTitleChange("第一稿"));
+  await act(async () => setTag("第一稿"));
   let first: ReturnType<typeof api.saveProjectItem>;
   let second: ReturnType<typeof api.saveProjectItem>;
   await act(async () => {
     first = api.saveProjectItem();
   });
-  await act(async () => api.onTitleChange("第二稿"));
+  await act(async () => setTag("第二稿"));
   await act(async () => {
     second = api.saveProjectItem();
   });
   expect(updateProjectItem).toHaveBeenCalledTimes(1);
   await act(async () => {
-    stored = { ...stored, title: "第一稿", updateTime: 2 };
+    stored = { ...stored, tags: ["第一稿"], updateTime: 2 };
     finish({ ...stored });
     await Promise.all([first, second]);
   });
-  expect(stored.title).toBe("第二稿");
+  expect(stored.tags).toEqual(["第二稿"]);
   await act(async () => {
     await api.saveProjectItem();
   });
@@ -207,7 +217,7 @@ it("切换条目后先到达的更新通知不会被迟到的初始读取覆盖"
   expect(updateProjectItem).not.toHaveBeenCalled();
 });
 
-it("离页冲刷等待在途保存后再提交最后一稿，不并发覆盖标题", async () => {
+it("离页冲刷等待在途保存后再提交最后一稿，不并发覆盖标签", async () => {
   let finish: (value: ProjectItem) => void = () => undefined;
   vi.mocked(updateProjectItem).mockImplementationOnce(
     () =>
@@ -215,22 +225,22 @@ it("离页冲刷等待在途保存后再提交最后一稿，不并发覆盖标�
         finish = resolve;
       })
   );
-  await act(async () => api.onTitleChange("第一稿"));
+  await act(async () => setTag("第一稿"));
   let first: ReturnType<typeof api.saveProjectItem> | undefined;
   await act(async () => {
     first = api.saveProjectItem();
   });
-  await act(async () => api.onTitleChange("离页前最后一稿"));
+  await act(async () => setTag("离页前最后一稿"));
   await act(async () => root.unmount());
   const closing = api.saveProjectItem();
   expect(updateProjectItem).toHaveBeenCalledTimes(1);
   await act(async () => {
-    stored = { ...stored, title: "第一稿", updateTime: 2 };
+    stored = { ...stored, tags: ["第一稿"], updateTime: 2 };
     finish({ ...stored });
     await first;
     await closing;
   });
-  expect(stored.title).toBe("离页前最后一稿");
+  expect(stored.tags).toEqual(["离页前最后一稿"]);
   expect(updateProjectItem).toHaveBeenCalledTimes(2);
 });
 
@@ -242,19 +252,19 @@ it("切换笔记后旧笔记仍提交最后一稿，但旧响应不能覆盖新�
         finish = resolve;
       })
   );
-  await act(async () => api.onTitleChange("第一稿"));
+  await act(async () => setTag("第一稿"));
   let saving: ReturnType<typeof api.saveProjectItem> | undefined;
   await act(async () => {
     saving = api.saveProjectItem();
   });
-  await act(async () => api.onTitleChange("最后一稿"));
+  await act(async () => setTag("最后一稿"));
   vi.mocked(getProjectItemById).mockResolvedValueOnce({ ...stored, id: 2, title: "另一篇笔记" });
   await act(async () => root.render(<Probe itemId={2} />));
   await act(async () => {
-    finish({ ...stored, title: "第一稿", updateTime: 2 });
+    finish({ ...stored, tags: ["第一稿"], updateTime: 2 });
     await saving;
   });
-  expect(stored.title).toBe("最后一稿");
+  expect(stored.tags).toEqual(["最后一稿"]);
   expect(api.projectItem).toMatchObject({ id: 2, title: "另一篇笔记" });
   expect(vi.mocked(updateProjectItem).mock.calls.map(([patch]) => patch.id)).toEqual([1, 1]);
 });
@@ -273,12 +283,12 @@ it("切换资料库后旧队列仍绑定旧库，旧回执不进入新库的通�
     stored = { ...stored, ...input, tags: input.tags ?? stored.tags, updateTime: 3 };
     return Promise.resolve({ ...stored });
   });
-  await act(async () => api.onTitleChange("旧库第一稿"));
+  await act(async () => setTag("旧库第一稿"));
   let saving: ReturnType<typeof api.saveProjectItem> | undefined;
   await act(async () => {
     saving = api.saveProjectItem();
   });
-  await act(async () => api.onTitleChange("旧库最后一稿"));
+  await act(async () => setTag("旧库最后一稿"));
   vi.mocked(getProjectItemById).mockResolvedValueOnce({ ...stored, title: "新库标题" });
   await act(async () => {
     connectTestDatabase("other");
@@ -288,7 +298,7 @@ it("切换资料库后旧队列仍绑定旧库，旧回执不进入新库的通�
     });
   });
   await act(async () => {
-    finish({ ...stored, title: "旧库第一稿", updateTime: 2 });
+    finish({ ...stored, tags: ["旧库第一稿"], updateTime: 2 });
     expect(await saving).toBeUndefined();
   });
   expect(scopes).toEqual(["metadata", "metadata"]);
@@ -311,7 +321,7 @@ it("并发保存同一稿只通知一次，并保留编辑器自身的事件身�
         finish = resolve;
       })
   );
-  await act(async () => api.onTitleChange("新标题"));
+  await act(async () => setTag("新标签"));
   let first: ReturnType<typeof api.saveProjectItem> | undefined;
   let second: ReturnType<typeof api.saveProjectItem> | undefined;
   await act(async () => {
@@ -319,7 +329,7 @@ it("并发保存同一稿只通知一次，并保留编辑器自身的事件身�
     second = api.saveProjectItem();
   });
   await act(async () => {
-    finish({ ...stored, title: "新标题", updateTime: 2 });
+    finish({ ...stored, tags: ["新标签"], updateTime: 2 });
     await first;
     await second;
   });
@@ -362,17 +372,17 @@ it("保存失败保留草稿和基线，重试成功后只通知一次", async (
   const notified = vi.fn();
   const unsubscribe = defaultProjectItemEventBus.subscribe("project-item:updated", notified);
   await act(async () => root.render(<Probe publisher={publisher} />));
-  await act(async () => api.onTitleChange("失败后仍保留的标题"));
+  await act(async () => setTag("失败后仍保留的标签"));
   vi.mocked(updateProjectItem).mockRejectedValueOnce(new Error("暂时无法写入"));
   await act(async () => {
     await expect(api.saveProjectItem()).rejects.toThrow("暂时无法写入");
   });
-  expect(api.projectItem?.title).toBe("失败后仍保留的标题");
+  expect(api.projectItem?.tags).toEqual(["失败后仍保留的标签"]);
   expect(notified).not.toHaveBeenCalled();
   await act(async () => {
     await api.saveProjectItem();
   });
-  expect(stored.title).toBe("失败后仍保留的标题");
+  expect(stored.tags).toEqual(["失败后仍保留的标签"]);
   expect(notified).toHaveBeenCalledTimes(1);
   unsubscribe();
 });
@@ -387,7 +397,7 @@ it("保存中收到更新的服务端标题后旧回执不回发，后续保存�
         finish = resolve;
       })
   );
-  await act(async () => api.onTitleChange("提交标题"));
+  await act(async () => setTag("提交标签"));
   let saving: ReturnType<typeof api.saveProjectItem> | undefined;
   await act(async () => {
     saving = api.saveProjectItem();
@@ -396,15 +406,17 @@ it("保存中收到更新的服务端标题后旧回执不回发，后续保存�
     api.onProjectItemUpdated({
       ...stored,
       title: "更新的服务端标题",
+      tags: ["服务端标签"],
       metadataUpdateTime: 4,
       updateTime: 4,
     })
   );
   await act(async () => {
-    finish({ ...stored, title: "提交标题", metadataUpdateTime: 3, updateTime: 3 });
+    finish({ ...stored, tags: ["提交标签"], metadataUpdateTime: 3, updateTime: 3 });
     await saving;
   });
   expect(api.projectItem?.title).toBe("更新的服务端标题");
+  expect(api.projectItem?.tags).toEqual(["服务端标签"]);
   await act(async () => {
     await api.saveProjectItem();
   });
@@ -429,11 +441,11 @@ it.runIf(process.env.TAU_PROJECT_TREE_STRESS === "1")(
       expect(api.projectItem?.title).toBe(`外部标题 ${round}`);
     }
     expect(updateProjectItem).not.toHaveBeenCalled();
-    await act(async () => api.onTitleChange("最后一次本地修改"));
+    await act(async () => setTag("最后一次本地修改"));
     await act(async () => {
       await api.saveProjectItem();
     });
-    expect(stored.title).toBe("最后一次本地修改");
+    expect(stored.tags).toEqual(["最后一次本地修改"]);
     expect(updateProjectItem).toHaveBeenCalledTimes(1);
   }
 );
