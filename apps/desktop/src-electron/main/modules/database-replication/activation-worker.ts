@@ -73,6 +73,8 @@ export function runActivationWorker(
       else if ("error" in message) {
         if (trace) trace.workerFailure = message.causes;
         failure = new Error(message.error);
+        if (message.causes[0]?.code === "REPLICA_REFERENCE_MISSING")
+          Object.assign(failure, { code: message.causes[0].code });
       } else done = true;
     });
     worker.on("error", error => {

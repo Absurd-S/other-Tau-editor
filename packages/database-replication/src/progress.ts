@@ -22,6 +22,7 @@ export interface ReplicaSyncProgress {
     | "downloading"
     | "installing"
     | "registering";
+  readonly table?: string;
   readonly completed?: number;
   readonly saved?: number;
   readonly total?: number;
@@ -64,6 +65,7 @@ export function throttleReplicaProgress(send: ReplicaProgressListener): ReplicaP
     const now = Date.now();
     if (
       last?.stage === progress.stage &&
+      last.table === progress.table &&
       now - at < 200 &&
       !(progress.stage === "syncing-resources" && last.completed !== progress.completed) &&
       !(progress.total && progress.completed === progress.total)
@@ -223,7 +225,8 @@ export function describeReplicaProgress(
 ) {
   const ratio = (value: number, total?: number) => (total ? value + " / " + total : String(value));
   const details = [stage];
-  if (p.rowsTotal && !p.total) details.push(ratio(p.rowsCompleted ?? 0, p.rowsTotal));
+  if (p.table) details.push(p.table, ratio(p.rowsCompleted ?? 0, p.rowsTotal));
+  else if (p.rowsTotal && !p.total) details.push(ratio(p.rowsCompleted ?? 0, p.rowsTotal));
   if (p.completed !== undefined && (p.completed || p.total)) {
     const amount = ratio(p.completed, p.total);
     const parts =

@@ -806,6 +806,7 @@ export function preserveLocalRows(
   }
 ): Readonly<Record<string, number>> {
   const db = driver.db;
+  // 只有归档真正写入时才升级写锁。若读快照已过期，SQLite 拒绝升级并回滚。
   return db
     .transaction(() => {
       if (
@@ -849,7 +850,7 @@ export function preserveLocalRows(
       input.check();
       return preserved;
     })
-    .immediate();
+    .deferred();
 }
 
 export function scopeCapturedRows(

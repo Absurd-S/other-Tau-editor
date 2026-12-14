@@ -24,6 +24,7 @@ class ActivationDiagnostics {
   private backupFailure?: ReturnType<typeof activationFailure>;
   private stage = "begin";
   private step = "";
+  private table?: string;
   private detail: Detail = {};
   private contentId?: number;
   private completed = 0;
@@ -59,6 +60,7 @@ class ActivationDiagnostics {
   }
 
   at(step: string, detail: Detail = {}) {
+    this.table = undefined;
     this.step = step;
     this.detail = detail;
   }
@@ -75,6 +77,7 @@ class ActivationDiagnostics {
       items: progress.completed,
       itemsTotal: progress.total,
     });
+    this.table = progress.table;
   }
 
   content(id: number) {
@@ -139,7 +142,7 @@ class ActivationDiagnostics {
         elapsedMs: Math.round(now - this.started),
         stageMs: runtime ? undefined : Math.round(now - this.stageStarted),
         ...(this.contentId !== undefined && !runtime ? { contentId: this.contentId } : {}),
-        ...(this.step && !runtime ? { step: this.step, ...this.detail } : {}),
+        ...(this.step && !runtime ? { step: this.step, table: this.table, ...this.detail } : {}),
         processed: this.processed,
         completed: this.completed,
         total: this.total,

@@ -3849,6 +3849,17 @@ it("旧表格附件准备失败保留原SQL字节，重试保全原行且重复�
   );
   expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(0);
   db.exec("DROP TRIGGER fail_table_upgrade");
+  const unsafe = rows.replace('"extension":17', '"extension":16,"extension":17');
+  const setRows = db.prepare("UPDATE data_tables SET rows=? WHERE id=9007199254740993");
+  setRows.run(unsafe);
+  await expect(prepareLegacyTableResources(db, source, () => undefined)).rejects.toThrow(
+    "无法无损改写"
+  );
+  expect(db.prepare("SELECT rows FROM data_tables WHERE id=9007199254740993").pluck().get()).toBe(
+    unsafe
+  );
+  expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(0);
+  setRows.run(rows);
   await prepareLegacyTableResources(db, source, () => undefined);
   const recovered = db
     .prepare("SELECT id FROM recovery_records WHERE table_name='data_tables'")

@@ -1,4 +1,7 @@
-import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
+import {
+  replicaDiagnosticError,
+  ReplicaReferenceMissing,
+} from "@tau/database-replication/diagnostics";
 
 const systemCodes = new Set([
   "EEXIST",
@@ -85,6 +88,7 @@ export function activationFailure(error: unknown) {
       const index = Reflect.get(error, "historyIndex");
       const length = Reflect.get(error, "historyLength");
       causes.push({
+        ...(error instanceof ReplicaReferenceMissing ? { reference: error.reference } : {}),
         ...(Number.isSafeInteger(index) && Number.isSafeInteger(length)
           ? {
               historyIndex: index,

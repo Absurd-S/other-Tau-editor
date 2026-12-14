@@ -288,7 +288,30 @@ const actions: readonly ReplicaDiagnosticAction[] = [
   "summary",
 ];
 export const replicaDiagnosticId = (value: string) => bytesHash(Buffer.from(value)).slice(0, 16);
+export class ReplicaReferenceMissing extends Error {
+  readonly code = "REPLICA_REFERENCE_MISSING";
+  readonly reference;
+  constructor(
+    sourceTable: string,
+    sourceField: string,
+    sourceKey: string,
+    targetTable: string,
+    targetKey: string
+  ) {
+    super(`复制外键目标不存在（${sourceTable}.${sourceField} → ${targetTable}），原资料已保留`);
+    this.reference = {
+      sourceTable,
+      sourceField,
+      targetTable,
+      required: true,
+      sourceKeyHash: replicaDiagnosticId(sourceKey),
+      targetKeyHash: replicaDiagnosticId(targetKey),
+    };
+  }
+}
+
 const errorCodes = new Set([
+  "REPLICA_REFERENCE_MISSING",
   "RESOURCE_INVALID",
   "REPLICA_RESOURCES_INVALID",
   "REPLICA_PAIRING_CONFLICT",

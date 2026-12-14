@@ -316,6 +316,273 @@ function fixture(persistent?: string) {
   };
 }
 
+it.each(["正常引用", "并发编辑", "并发恢复", "新增草稿"])(
+  "旧表格正文只读检查允许另一连接写入并拒绝过期修复（%s）",
+  async scenario => {
+    const { directory } = fixture();
+    const file = join(directory, "concurrent.db");
+    const driver = new ReplicaDriver({ verificationHost: { getPath: () => directory } }, file);
+    const db = driver.db;
+    db.pragma("journal_mode=WAL");
+    const writer = new Database(file, { timeout: 0 });
+    try {
+      initializeReplicaMainSchema(db, "concurrent");
+      const source = ContentIdentityTable.establishBaseline(db).sourceId;
+      const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
+      const preparation = mainReplicaBootstrapPreparation(source, policies);
+      if (!preparation) throw new Error("缺少旧资料准备");
+      const original = '[{"id":"entry","detailContentId":91}]';
+      const edited = '[{"id":"entry","note":"new","detailContentId":91}]';
+      db.prepare(
+        "INSERT INTO data_tables(id,create_time,update_time,columns,rows) VALUES(1,1,1,'[]',?)"
+      ).run(original);
+      if (scenario === "正常引用")
+        db.exec("INSERT INTO contents(id,create_time,update_time,content) VALUES(91,1,1,'[]')");
+      else db.exec("INSERT INTO entity_identities VALUES('content','retired-detail',91,1,2)");
+      const codec = desktopReplicaCodecs["data-table@2"];
+      if (!codec?.sqlReferences) throw new Error("表格引用未声明");
+      const references = codec.sqlReferences;
+      let committed = false;
+      const run = preparation.run(db, () => undefined, driver, {
+        ...desktopReplicaCodecs,
+        "data-table@2": {
+          ...codec,
+          sqlReferences(values) {
+            const result = references(values);
+            if (!committed && db.inTransaction) {
+              if (scenario === "并发恢复")
+                writer.exec(
+                  "INSERT INTO contents(id,create_time,update_time,content) VALUES(91,1,1,'[]')"
+                );
+              else if (scenario === "新增草稿") {
+                writer.pragma("foreign_keys=OFF");
+                writer.exec(
+                  "INSERT INTO content_document_intents(intent_id,content_id,base_hash,kind,payload) VALUES('draft',91,'','initial','{}')"
+                );
+              } else writer.prepare("UPDATE data_tables SET rows=? WHERE id=1").run(edited);
+              committed = true;
+            }
+            return result;
+          },
+        },
+      });
+      if (scenario === "正常引用") await run;
+      else await expect(run).rejects.toThrow("资料库已变化");
+      expect(committed).toBe(true);
+      expect(db.prepare("SELECT rows FROM data_tables").pluck().get()).toBe(
+        ["正常引用", "并发编辑"].includes(scenario) ? edited : original
+      );
+      expect(
+        db.prepare("SELECT 1 FROM recovery_records WHERE table_name='data_tables'").get()
+      ).toBeUndefined();
+    } finally {
+      writer.close();
+      driver.close();
+    }
+  }
+);
+
+it("旧表格正文存在残片或富文本断链时原样保留整表", async () => {
+  const { directory } = fixture();
+  const driver = new ReplicaDriver(
+    { verificationHost: { getPath: () => directory } },
+    join(directory, "mixed.db")
+  );
+  const db = driver.db;
+  try {
+    initializeReplicaMainSchema(db, "mixed");
+    const source = ContentIdentityTable.establishBaseline(db).sourceId;
+    const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
+    const preparation = mainReplicaBootstrapPreparation(source, policies);
+    if (!preparation) throw new Error("缺少旧资料准备");
+    const prepare = () => preparation.run(db, () => undefined, driver, desktopReplicaCodecs);
+    db.exec("INSERT INTO contents(id,create_time,update_time,content) VALUES(73,1,1,'[]')");
+    db.exec(
+      "INSERT INTO entity_identities VALUES('content','retired-detail',91,1,2),('content','retired-rich',92,1,2)"
+    );
+    const raw =
+      '[{"id":"one","detailContentId":91,"rich":[{"contentId":73},{"id":"old","contentId":92,"title":"保留","preview":"预览"}]}]';
+    db.prepare(
+      "INSERT INTO data_tables(id,create_time,update_time,columns,rows) VALUES(1,1,1,?,?)"
+    ).run('[{"id":"rich","type":"rich-text","title":"文本"}]', raw);
+    db.pragma("foreign_keys=OFF");
+    db.exec(
+      "INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision) VALUES(92,'unresolved',4,'[]','')"
+    );
+    db.pragma("foreign_keys=ON");
+    await expect(prepare()).rejects.toThrow("REPLICA_LEGACY_CONTENT");
+    const current = () => db.prepare("SELECT rows FROM data_tables").pluck().get() as string;
+    expect(current()).toBe(raw);
+    db.exec("DELETE FROM content_documents WHERE content_id=92");
+    await expect(prepare()).rejects.toMatchObject({ code: "REPLICA_REFERENCE_MISSING" });
+    expect(current()).toBe(raw);
+    expect(
+      db.prepare("SELECT 1 FROM recovery_records WHERE table_name='data_tables'").get()
+    ).toBeUndefined();
+  } finally {
+    driver.close();
+  }
+});
+
+it.each(["无退役证据", "未提交正文", "孤立历史", "重复键", "高精度数值", "列定义重复键"])(
+  "旧表格正文无法确认无损时保留原始字节（%s）",
+  async scenario => {
+    const { directory } = fixture();
+    const driver = new ReplicaDriver(
+      { verificationHost: { getPath: () => directory } },
+      join(directory, "uncertain.db")
+    );
+    const db = driver.db;
+    try {
+      initializeReplicaMainSchema(db, "uncertain");
+      const source = ContentIdentityTable.establishBaseline(db).sourceId;
+      const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
+      const preparation = mainReplicaBootstrapPreparation(source, policies);
+      if (!preparation) throw new Error("缺少旧资料准备");
+      if (scenario !== "无退役证据")
+        db.exec("INSERT INTO entity_identities VALUES('content','retired-detail',91,1,2)");
+      const extra =
+        scenario === "重复键"
+          ? ',"label":"first","label":"second"'
+          : scenario === "高精度数值"
+            ? ',"extra":0.1234567890123456789'
+            : "";
+      const rows = '[{"id":"row","detailContentId":91' + extra + "}]";
+      const columns =
+        scenario === "列定义重复键" ? '[{"id":"old","id":"new","type":"text"}]' : "[]";
+      db.prepare(
+        "INSERT INTO data_tables(id,create_time,update_time,columns,rows) VALUES(1,1,1,?,?)"
+      ).run(columns, rows);
+      db.pragma("foreign_keys=OFF");
+      if (scenario === "未提交正文")
+        db.prepare(
+          "INSERT INTO content_document_intents(intent_id,content_id,base_hash,kind,payload) VALUES('draft',91,'','initial',?)"
+        ).run('{"content":[{"text":"草稿"}]}');
+      if (scenario === "孤立历史")
+        db.exec(
+          "INSERT INTO document_history_entries VALUES('lost-document',1,'edit','rev',1,1,'{}')"
+        );
+      db.pragma("foreign_keys=ON");
+      const prepare = () => preparation.run(db, () => undefined, driver, desktopReplicaCodecs);
+      await expect(prepare()).rejects.toThrow(/原行保留|复制外键目标不存在/);
+      expect(db.prepare("SELECT columns,rows FROM data_tables").get()).toEqual({ columns, rows });
+      expect(
+        db.prepare("SELECT 1 FROM recovery_records WHERE table_name='data_tables'").get()
+      ).toBeUndefined();
+    } finally {
+      driver.close();
+    }
+  }
+);
+
+it("旧表格正文断链在扫描时报告，保全失败回滚，重试可跨端恢复原字节", async () => {
+  const { activationFailure } =
+    await import("../../main/modules/database-replication/activation-failure");
+  const { directory } = fixture();
+  const open = (name: string) => {
+    const driver = new ReplicaDriver(
+      { verificationHost: { getPath: () => directory } },
+      join(directory, name)
+    );
+    initializeReplicaMainSchema(driver.db, name);
+    return driver;
+  };
+  const driver = open("orphan"),
+    db = driver.db;
+  const source = ContentIdentityTable.establishBaseline(db).sourceId;
+  const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
+  const configuration = { source, epoch: randomUUID(), actor: randomUUID() };
+  db.exec("INSERT INTO entity_identities VALUES('content','retired-detail',91,1,2)");
+  const raw =
+    '[{"id":"one","detailContentId":91,"rich":[],"other":{"contentId":91,"title":"private-title","extra":42}},{"id":"two","detailContentId":0}]';
+  db.prepare(
+    "INSERT INTO data_tables(id,create_time,update_time,columns,rows) VALUES(1,1,1,?,?)"
+  ).run('[{"id":"rich","type":"rich-text","title":"文本"}]', raw);
+  const progress: import("@tau/database-replication/progress").ReplicaSyncProgress[] = [];
+  const start = () =>
+    ReplicaStore.open(driver, configuration, policies, undefined, undefined, desktopReplicaCodecs, {
+      ...desktopMainReplicaStoreOptions(policies),
+      onBootstrapProgress: value => progress.push(value),
+    });
+  const failure = await start().then(store => {
+    store.close();
+    throw new Error("缺失引用未拦截");
+  }, activationFailure);
+  expect(failure[0]).toMatchObject({
+    code: "REPLICA_REFERENCE_MISSING",
+    reference: {
+      sourceTable: "data_tables",
+      sourceField: "rows",
+      targetTable: "contents",
+      sourceKeyHash: expect.stringMatching(/^[a-f0-9]{16}$/),
+      targetKeyHash: expect.stringMatching(/^[a-f0-9]{16}$/),
+    },
+  });
+  expect(JSON.stringify(failure)).not.toContain("private-title");
+  expect(progress.at(-1)).toMatchObject({ stage: "scanning", table: "data_tables" });
+  const preparation = mainReplicaBootstrapPreparation(source, policies);
+  if (!preparation) throw new Error("缺少旧资料准备");
+  const prepare = () => preparation.run(db, () => undefined, driver, desktopReplicaCodecs);
+  db.exec(
+    "CREATE TEMP TRIGGER refuse_archive BEFORE INSERT ON recovery_records BEGIN SELECT RAISE(ABORT,'archive failed');END"
+  );
+  await expect(prepare()).rejects.toThrow("archive failed");
+  expect(db.prepare("SELECT rows FROM data_tables").pluck().get()).toBe(raw);
+  db.exec("DROP TRIGGER refuse_archive");
+  await prepare();
+  await prepare();
+  const left = await start();
+  try {
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        stage: "building",
+        table: "data_tables",
+        rowsCompleted: 1,
+        rowsTotal: 1,
+      })
+    );
+    const target = open("repaired");
+    const right = await ReplicaStore.open(
+      target,
+      { ...configuration, actor: randomUUID() },
+      policies,
+      left.checkpoint(),
+      undefined,
+      desktopReplicaCodecs,
+      desktopMainReplicaStoreOptions(policies)
+    );
+    try {
+      for (const connection of [db, target.db]) {
+        const data = connection.prepare("SELECT rows FROM data_tables").pluck().get() as string;
+        expect(JSON.parse(data)).toEqual([
+          {
+            id: "one",
+            detailContentId: null,
+            rich: [],
+            other: { contentId: 91, title: "private-title", extra: 42 },
+          },
+          { id: "two", detailContentId: 0 },
+        ]);
+        const ids = connection
+          .prepare("SELECT id FROM recovery_records WHERE table_name='data_tables'")
+          .pluck()
+          .all() as string[];
+        expect(ids).toHaveLength(1);
+        const packet = new RecoveryRowStore(connection, source, new Set(["data_tables"])).read(
+          ids[0]
+        );
+        expect(
+          packet.values[packet.header.columns.findIndex(column => column.name === "rows")]
+        ).toEqual({ type: "text", bytes: new Uint8Array(Buffer.from(raw)) });
+      }
+    } finally {
+      right.close();
+    }
+  } finally {
+    left.close();
+  }
+});
+
 it("跨日冷开只切换已生效的周期规则，刷新失败回滚后仍能重试", async () => {
   const { directory } = fixture();
   const file = join(directory, "day.db");

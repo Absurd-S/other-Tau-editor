@@ -1,5 +1,9 @@
 import type Database from "better-sqlite3";
 import {
+  canonicalJson,
+  codecSqlDefinitions,
+  visitJsonReferences,
+  type ReplicationField,
   encodeSqlFieldValue,
   isEmptyReplicationReference,
   normalizeUnorderedReferences,
@@ -15,6 +19,7 @@ import {
   type RowReference,
   type SqlValue,
 } from "@tau/db-schema/replication";
+import { ReplicaReferenceMissing } from "./diagnostics";
 import { Buffer } from "./bytes";
 import { quoteIdentifier } from "./catalog";
 import type { NativeScalar } from "./driver";
@@ -60,7 +65,85 @@ export type ReplicaSqlReferenceResolver = (
   columns: readonly string[],
   values: readonly SqlValue[],
   required: boolean
-) => RowReference;
+) => RowReference | undefined;
+
+function fieldValues(field: ReplicationField, row: ReplicaSqlRow) {
+  return field.columns.map(column => {
+    const value = row[column];
+    if (value === undefined) throw new Error("复制字段列缺失");
+    return value;
+  });
+}
+
+function referenceTarget(table: ReplicationTable, field: ReplicationField, row: ReplicaSqlRow) {
+  const ref = field.reference;
+  if (!ref) throw new Error("复制引用未声明");
+  if (!ref.variants || !ref.discriminator) return ref.table;
+  const target = selectSqlReferenceTarget(ref, row[ref.discriminator]);
+  if (target === undefined)
+    throw new Error(`多态引用类型未声明: ${table.name}.${ref.discriminator}`);
+  return target;
+}
+
+function missing(
+  table: ReplicationTable,
+  field: ReplicationField,
+  row: ReplicaSqlRow,
+  target: string,
+  values: readonly SqlValue[],
+  sourceField = field.columns.join("+")
+): never {
+  throw new ReplicaReferenceMissing(
+    table.name,
+    sourceField,
+    canonicalJson(table.primaryKey.map(column => row[column])),
+    target,
+    canonicalJson(values)
+  );
+}
+
+/** 只验证物理目标。跨表身份尚未分配完毕，不能在扫描阶段尝试绑定。 */
+export function checkBootstrapReferences(
+  profile: ReplicationProfile,
+  table: ReplicationTable,
+  fields: readonly ReplicationField[],
+  row: ReplicaSqlRow,
+  codecs: ReplicaCodecs,
+  exists: (name: string, columns: readonly string[], values: readonly SqlValue[]) => boolean
+) {
+  for (const field of fields) {
+    const values = fieldValues(field, row);
+    if (field.reference && !isEmptyReplicationReference(field, values)) {
+      const target = referenceTarget(table, field, row);
+      if (
+        target &&
+        field.reference.required !== false &&
+        !exists(target, field.reference.columns, values)
+      )
+        missing(table, field, row, target, values);
+      continue;
+    }
+    const visit =
+      (column: number): Parameters<typeof visitJsonReferences>[2] =>
+      (value, definition) => {
+        if (definition.required === false) return;
+        const target = replicationTable(profile, definition.targetTable);
+        const key = [sqlValue(typeof value === "number" ? BigInt(value) : value)];
+        if (!exists(target.name, target.primaryKey, key))
+          missing(table, field, row, target.name, key, field.columns[column]);
+      };
+    if (field.jsonReferences && values[0])
+      visitJsonReferences(values[0], field.jsonReferences, visit(0));
+    const codec = field.codec && codecs[field.codec];
+    if (!codec || !codec.sqlReferences) continue;
+    const prepared = codec.prepareSql?.(values, row) ?? values;
+    for (const group of codecSqlDefinitions(field, codec, prepared)) {
+      const input = prepared[group.column];
+      if (!input) throw new Error("存储类型的 SQL 引用列缺失");
+      visitJsonReferences(input, group.definitions, visit(group.column));
+    }
+  }
+}
 
 /** 捕获和不可变物理行重建共用字段、codec及引用编码。 */
 export function encodeReplicaSqlFields(
@@ -74,11 +157,7 @@ export function encodeReplicaSqlFields(
 ): Record<string, FieldValue> {
   const fields: Record<string, FieldValue> = Object.create(null);
   for (const field of table.fields) {
-    const values = field.columns.map(column => {
-      const value = row[column];
-      if (value === undefined) throw new Error("复制字段列缺失");
-      return value;
-    });
+    const values = fieldValues(field, row);
     if (!field.reference || isEmptyReplicationReference(field, values)) {
       fields[field.id] = encodeSqlFieldValue(
         field,
@@ -87,34 +166,26 @@ export function encodeReplicaSqlFields(
         { ...context, row },
         (value, definition) => {
           const target = replicationTable(profile, definition.targetTable);
-          return resolve(
-            target.name,
-            target.primaryKey,
-            [sqlValue(typeof value === "number" ? BigInt(value) : value)],
-            definition.required !== false
+          const key = [sqlValue(typeof value === "number" ? BigInt(value) : value)];
+          return (
+            resolve(target.name, target.primaryKey, key, definition.required !== false) ??
+            missing(table, field, row, target.name, key)
           );
         },
         field.codec ? previous?.(field.id) : undefined
       );
       continue;
     }
-    let target = field.reference.table;
-    if (field.reference.variants && field.reference.discriminator) {
-      const selected = selectSqlReferenceTarget(
-        field.reference,
-        row[field.reference.discriminator]
-      );
-      if (selected === undefined)
-        throw new Error(`多态引用类型未声明: ${table.name}.${field.reference.discriminator}`);
-      if (selected === null) {
-        fields[field.id] = { kind: "values", values };
-        continue;
-      }
-      target = selected;
+    const target = referenceTarget(table, field, row);
+    if (!target) {
+      fields[field.id] = { kind: "values", values };
+      continue;
     }
     fields[field.id] = {
       kind: "reference",
-      target: resolve(target, field.reference.columns, values, field.reference.required !== false),
+      target:
+        resolve(target, field.reference.columns, values, field.reference.required !== false) ??
+        missing(table, field, row, target, values),
     };
   }
   return normalizeUnorderedReferences(table, fields);

@@ -12,7 +12,7 @@ import {
   type RowReference,
   type SqlValue,
 } from "@tau/db-schema/replication";
-import { bootstrapPage } from "./capture";
+import { bootstrapPage, referenceReader } from "./capture";
 import { quoteIdentifier } from "./catalog";
 import { randomUUID } from "./crypto";
 import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
@@ -25,11 +25,45 @@ import {
   type IdentityBinding,
 } from "./physical";
 import { ReplicaIdentities } from "./reference-storage";
-import { encodeReplicaSqlFields, replicaSqlReader } from "./sql-fields";
+import { checkBootstrapReferences, encodeReplicaSqlFields, replicaSqlReader } from "./sql-fields";
 import type { ReplicaProgressListener } from "./progress";
 import { encodeStoredKey } from "./stored-values";
 
 const selection = "_tau_bootstrap_selection";
+
+/** 仅在同一基线事务内复用命中的短单列主键。保留 SQLite 返回的实际类型和拼写。 */
+function baselineReferenceReader(db: Database.Database): ReturnType<typeof referenceReader> {
+  const read = referenceReader(db);
+  const cache = new Map<ReplicationTable, Map<string, Record<string, NativeScalar>>>();
+  let count = 0;
+  return (table, columns, values) => {
+    const key = values[0];
+    if (
+      table.primaryKey.length !== 1 ||
+      columns.length !== 1 ||
+      columns[0] !== table.primaryKey[0] ||
+      values.length !== 1 ||
+      !key ||
+      (key.kind !== "integer" && key.kind !== "text") ||
+      key.value.length > 256
+    )
+      return read(table, columns, values);
+    const token = key.kind + ":" + key.value;
+    let entries = cache.get(table);
+    const known = entries?.get(token);
+    if (known) return known;
+    const found = read(table, columns, values);
+    if (found && count < 8192) {
+      if (!entries) {
+        entries = new Map();
+        cache.set(table, entries);
+      }
+      entries.set(token, found);
+      count++;
+    }
+    return found;
+  };
+}
 
 /** 首次基线只在同一事务快照中暂存地址，完整逻辑行沿共同捕获规则分批落盘。 */
 export function seedBootstrapSource(
@@ -98,16 +132,65 @@ export function seedBootstrapSource(
       return row && sql.decode(row);
     };
     progress?.({ stage: "scanning" });
+    const counts = new Map<string, number>();
+    const readTarget = baselineReferenceReader(db);
+    const exists = (name: string, columns: readonly string[], values: readonly SqlValue[]) =>
+      !!readTarget(replicationTable(profile, name), columns, values);
     let selectedRows = 0;
     for (const table of profile.tables) {
       const sql = reader(table);
+      const fields = table.fields.filter(
+        field =>
+          (field.reference && field.reference.required !== false) ||
+          field.jsonReferences?.some(ref => ref.required !== false) ||
+          (field.codec &&
+            codecs[field.codec]?.sqlReferences &&
+            field.codecReferences?.some(ref => ref.required))
+      );
+      // 未参与核验的大字段（例如历史正文快照）不在扫描时再编码为十六进制。
+      const names = new Set([
+        ...table.primaryKey,
+        ...fields.flatMap(field => [...field.columns, field.reference?.discriminator]),
+      ]);
+      const fullRow = fields.some(field => field.codec && codecs[field.codec]?.prepareSql);
+      const columns = table.columns.flatMap(({ name }, index) =>
+        fullRow || names.has(name) ? [{ name, index }] : []
+      );
+      const start = selectedRows;
+      progress?.({
+        stage: "scanning",
+        table: table.name,
+        completed: selectedRows,
+        rowsCompleted: 0,
+      });
       for (const raw of sourceRows(table)) {
         if (local.isLocal(table, local.row(table, raw.slice(0, table.columns.length)))) continue;
         const values = sql.decode(raw),
           address = key(table, values);
+        if (fields.length)
+          checkBootstrapReferences(
+            profile,
+            table,
+            fields,
+            Object.fromEntries(
+              columns.map(({ name, index }) => {
+                const value = values[index];
+                if (value === undefined) throw new Error("复制字段列缺失");
+                return [name, sqlValue(value)];
+              })
+            ),
+            codecs,
+            exists
+          );
         choose.run(table.name, encodeStoredKey(address));
         selectedRows++;
-        if (selectedRows % 1024 === 0) progress?.({ stage: "scanning", completed: selectedRows });
+        if (selectedRows % 1024 === 0)
+          progress?.({
+            stage: "scanning",
+            table: table.name,
+            completed: selectedRows,
+            rowsCompleted: selectedRows - start,
+          });
         if (
           table.identity === "allocated" &&
           (!table.slotKey ||
@@ -117,6 +200,7 @@ export function seedBootstrapSource(
             { ref: { table: table.name, key: randomUUID(), birth: checkpoint }, local: address },
           ]);
       }
+      counts.set(table.name, selectedRows - start);
     }
     const resolving = new Set<string>();
     const bind = (
@@ -199,12 +283,10 @@ export function seedBootstrapSource(
       columns: readonly string[],
       values: readonly SqlValue[],
       required: boolean
-    ): RowReference => {
+    ): RowReference | undefined => {
       const table = replicationTable(profile, name);
-      const found = statement(
-        `SELECT ${table.primaryKey.map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(name)} WHERE ${columns.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-      ).get(...values.map(bindValue)) as Record<string, NativeScalar> | undefined;
-      if (!found && required) throw new Error("复制外键目标不存在");
+      const found = readTarget(table, columns, values);
+      if (!found && required) return undefined;
       if (!found && canonicalJson(columns) !== canonicalJson(table.primaryKey))
         throw new Error("缺失的历史目标只能按主键引用");
       const address = (
@@ -240,15 +322,34 @@ export function seedBootstrapSource(
     progress?.({ stage: "building", completed: 0, total: selectedRows });
     for (const table of profile.tables) {
       const sql = reader(table);
+      const start = written;
+      const report = () =>
+        progress?.({
+          stage: "building",
+          table: table.name,
+          completed: written,
+          total: selectedRows,
+          rowsCompleted: written - start,
+          rowsTotal: counts.get(table.name),
+        });
+      if (counts.get(table.name)) report();
       let page: CapturedRow[] = [],
         bytes = 0;
       const flush = () => {
         if (!page.length) return;
-        const normalized = bootstrapPage(driver, profile, page, checkpoint, codecs, lookup);
+        const normalized = bootstrapPage(
+          driver,
+          profile,
+          page,
+          checkpoint,
+          codecs,
+          lookup,
+          readTarget
+        );
         persistBindings(db, normalized.bindings, profile);
         append(normalized.rows);
         written += normalized.rows.length;
-        progress?.({ stage: "building", completed: written, total: selectedRows });
+        report();
         page = [];
         bytes = 0;
       };

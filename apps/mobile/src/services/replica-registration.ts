@@ -455,7 +455,9 @@ export async function requestMobileReplicaRegistration(
               }
             );
             check();
-            if (JSON.stringify(rows) !== JSON.stringify(meta.rows))
+            if (JSON.stringify(rows) !== JSON.stringify(meta.rows)) {
+              if (JSON.stringify(meta) !== row.metadata)
+                throw new Error("旧表格 JSON 无法无损改写，原行保留");
               await requestPdf("replica_file_sources", {
                 table,
                 after,
@@ -466,6 +468,7 @@ export async function requestMobileReplicaRegistration(
                   metadata: JSON.stringify({ ...meta, rows }),
                 },
               });
+            }
             after = row.id;
             continue;
           }

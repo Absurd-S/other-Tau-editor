@@ -64,6 +64,29 @@ export function mapJsonPath(
   return visitJsonPath(input, path, transform, undefined, strict);
 }
 
+/** 只读遍历不构造替换树。路径的空值和通配符语义与 mapJsonPath 一致。 */
+export function forEachJsonPath(
+  input: unknown,
+  path: readonly string[],
+  visit: (value: unknown, parent: unknown) => void
+) {
+  function walk(value: unknown, depth: number, parent?: unknown): void {
+    const part = path[depth];
+    if (part === undefined) return visit(value, parent);
+    if (value === null) return;
+    if (typeof value !== "object") throw new Error("JSON 引用路径穿过非容器值");
+    if (part === "*") {
+      for (const child of Array.isArray(value) ? value : Object.values(value))
+        walk(child, depth + 1, value);
+    } else if (Object.hasOwn(value, part)) {
+      if (Array.isArray(value) && !/^(0|[1-9][0-9]*)$/.test(part))
+        throw new Error("JSON 数组引用路径无效");
+      walk(Reflect.get(value, part), depth + 1, value);
+    }
+  }
+  walk(input, 0);
+}
+
 function selected(
   definition: JsonReferenceDefinition,
   value: unknown,
@@ -179,10 +202,21 @@ export function visitJsonReferences(
   definitions: readonly JsonReferenceDefinition[],
   visit: (value: JsonId, reference: SelectedReference) => void
 ): void {
-  transformSql(value, definitions, (input, definition) => {
-    visit(id(input), definition);
-    return input;
-  });
+  if (value.kind === "null") return;
+  if (value.kind !== "text") throw new Error("JSON 引用列要求文本或 NULL");
+  if (definitions.some(definition => definition.keyPrefix)) {
+    transformSql(value, definitions, (input, definition) => {
+      visit(id(input), definition);
+      return input;
+    });
+    return;
+  }
+  const json: unknown = JSON.parse(value.value);
+  for (const definition of definitions)
+    forEachJsonPath(json, definition.path, (input, parent) => {
+      const target = selected(definition, input, parent);
+      if (target) visit(id(input), target);
+    });
 }
 
 export function decodeJsonReferences(
@@ -234,7 +268,7 @@ export function normalizeJsonSql(value: SqlValue): SqlValue {
   return { kind: "text", value: canonicalJson(JSON.parse(value.value)) };
 }
 
-function codecSqlDefinitions(
+export function codecSqlDefinitions(
   field: ReplicationField,
   codec: ReplicaValueCodec,
   values: readonly SqlValue[]

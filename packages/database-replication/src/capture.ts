@@ -17,6 +17,7 @@ import type {
   ReplicaCodecs,
   ReplicaEvent,
   ReplicationProfile,
+  ReplicationTable,
   RowReference,
   SqlValue,
 } from "@tau/db-schema/replication";
@@ -59,7 +60,20 @@ type CaptureInput = [
 ];
 
 export function normalizeCapture(...input: CaptureInput): CapturedEvent {
-  return captureRows(input, false);
+  return captureRows(input);
+}
+
+export function referenceReader(db: Database.Database) {
+  const targets = new Map<string, Database.Statement>();
+  return (target: ReplicationTable, columns: readonly string[], values: readonly SqlValue[]) => {
+    const sql = `SELECT ${target.primaryKey.map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(target.name)} WHERE ${columns.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`;
+    let query = targets.get(sql);
+    if (!query) {
+      query = db.prepare(sql);
+      targets.set(sql, query);
+    }
+    return query.get(...values.map(bindValue)) as Record<string, NativeScalar> | undefined;
+  };
 }
 
 function captureRows(
@@ -75,8 +89,9 @@ function captureRows(
     lookupStored,
     localScope,
   ]: CaptureInput,
-  bootstrap: boolean
+  bootstrapReader?: ReturnType<typeof referenceReader>
 ): CapturedEvent {
+  const bootstrap = !!bootstrapReader;
   const bindings = [...existing];
   const byLocal = new Map(
     existing.map(binding => [localKey(binding.ref.table, binding.local), binding])
@@ -284,24 +299,16 @@ function captureRows(
     resolving.delete(local);
     return add({ ref, local: key });
   };
-  const targets = new Map<string, Database.Statement>();
+  const readTarget = bootstrapReader ?? referenceReader(driver.db);
   const resolveTarget = (
     targetName: string,
     columns: readonly string[],
     values: readonly SqlValue[],
     required: boolean
-  ): RowReference => {
+  ): RowReference | undefined => {
     const target = replicationTable(profile, targetName);
-    const sql = `SELECT ${target.primaryKey.map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(target.name)} WHERE ${columns.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`;
-    let query = targets.get(sql);
-    if (!query) {
-      query = driver.db.prepare(sql);
-      targets.set(sql, query);
-    }
-    const targetRow = query.get(...values.map(bindValue)) as
-      | Record<string, NativeScalar>
-      | undefined;
-    if (!targetRow && required) throw new Error("复制外键目标不存在");
+    const targetRow = readTarget(target, columns, values);
+    if (!targetRow && required) return undefined;
     if (!targetRow && canonicalJson(columns) !== canonicalJson(target.primaryKey))
       throw new Error("缺失的历史目标只能按主键引用");
     let targetKey = !targetRow
@@ -473,7 +480,8 @@ export function bootstrapPage(
   changes: readonly CapturedRow[],
   checkpointId: string,
   codecs: ReplicaCodecs = {},
-  lookup: CaptureLookup
+  lookup: CaptureLookup,
+  readTarget: ReturnType<typeof referenceReader>
 ): { rows: LogicalRow[]; bindings: IdentityBinding[] } {
   const header = {
     protocol: 1 as const,
@@ -487,7 +495,7 @@ export function bootstrapPage(
   };
   const normalized = captureRows(
     [driver, profile, changes, [], [], header, checkpointId, codecs, lookup],
-    true
+    readTarget
   );
   const stamp = { clock: "0", actor: "seed", sequence: "0" };
   const rows = normalized.event.mutations.flatMap(mutation =>

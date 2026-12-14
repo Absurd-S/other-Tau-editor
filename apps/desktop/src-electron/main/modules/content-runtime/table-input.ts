@@ -73,7 +73,9 @@ export async function prepareLegacyTableResources(
       JSON.parse(record.rows),
       { force: true, check }
     );
-    if (JSON.stringify(rows) === JSON.stringify(JSON.parse(record.rows))) continue;
+    const saved = JSON.stringify(rows);
+    const original = JSON.stringify(JSON.parse(record.rows));
+    if (saved === original) continue;
     db.transaction(() => {
       check();
       const current = db
@@ -81,12 +83,19 @@ export async function prepareLegacyTableResources(
         .get(record.id) as typeof record | undefined;
       if (current?.columns !== record.columns || current.rows !== record.rows)
         throw new Error("旧表格准备期间已修改，原行保留");
+      // 资源准备先于正文核验，不能在这里吞掉重复键或舍入其他单元格。
+      if (
+        !db
+          .prepare("SELECT 1 FROM data_tables WHERE id=? AND json(rows)=? AND json(columns)=?")
+          .get(record.id, original, JSON.stringify(JSON.parse(record.columns)))
+      )
+        throw new Error("旧表格 JSON 无法无损改写，原行保留");
       archive.capture(
         { table: "data_tables", key: [record.id] },
         "legacy-table-resources",
         `data_tables:${record.id}`
       );
-      db.prepare("UPDATE data_tables SET rows=? WHERE id=?").run(JSON.stringify(rows), record.id);
+      db.prepare("UPDATE data_tables SET rows=? WHERE id=?").run(saved, record.id);
     })();
   }
 }
