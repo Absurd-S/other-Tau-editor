@@ -287,7 +287,13 @@ function ShellBody() {
 function ShellReady({ startedAt, databaseName }: { startedAt: number; databaseName: string }) {
   const { t } = useAppI18n();
   const preferences = useWorkspacePreferences();
-  if (preferences.isPending) {
+  // 同库同步会临时暂停查询，保留已进入的界面和插件宿主；切库由 ShellBody 的 key 重置。
+  const [screen, setScreen] = useState<"loading" | "onboarding" | "workspace">("loading");
+  if (!preferences.isPending) {
+    const next = preferences.data?.onboarding === "pending" ? "onboarding" : "workspace";
+    if (screen !== next) setScreen(next);
+  }
+  if (screen === "loading") {
     return (
       <StartupScreen
         title={t("shell.dbConnecting")}
@@ -296,7 +302,7 @@ function ShellReady({ startedAt, databaseName }: { startedAt: number; databaseNa
       />
     );
   }
-  if (preferences.data?.onboarding === "pending") {
+  if (screen === "onboarding") {
     return (
       <div className={cn(shellRootClass, "grid-cols-1")}>
         <FeatureOnboarding />

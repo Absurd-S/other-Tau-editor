@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { EventEmitter } from "node:events";
 import * as electron from "@/electron";
@@ -26,7 +26,7 @@ vi.mock("@/commands/file", async original => ({
 vi.mock("@/commands/database", () => ({ connectDatabaseByName: vi.fn() }));
 vi.mock("@/utils/perf-observer", () => ({ recordPerfStage: vi.fn() }));
 vi.mock("@/page/PageProvider", () => ({
-  PageProvider: () => <div>页面已就绪</div>,
+  PageProvider: ({ children }: { children: ReactNode }) => children,
   usePage: vi.fn(),
 }));
 vi.mock("@/page/PageHost", () => ({ PageHost: () => null }));
@@ -55,8 +55,11 @@ vi.mock("@/features/transfer/ImportWizardHost", () => ({
 vi.mock("@/features/search/searchStore", () => ({ useSearchStore: vi.fn() }));
 vi.mock("@/features/search/searchMeta", () => ({ isReplayableVisit: vi.fn() }));
 vi.mock("../useThemeRuntime", () => ({ useThemeRuntime: vi.fn() }));
-vi.mock("../featureQueries", () => ({
-  useWorkspacePreferences: () => ({ isPending: false, data: { onboarding: "done" } }),
+vi.mock("../plugins/PluginProvider", () => ({
+  DesktopPluginProvider: () => <div data-plugin-host />,
+}));
+vi.mock("@/commands/workspace-preferences", () => ({
+  getWorkspacePreferences: vi.fn(async () => ({ onboarding: "done", disabledFeatures: [] })),
 }));
 vi.mock("../Sidebar", () => ({ Sidebar: () => null }));
 vi.mock("../Titlebar", () => ({ Titlebar: () => null }));
@@ -71,6 +74,8 @@ vi.mock("@/components/JoinRequestNotifications", () => ({
 vi.mock("@/components/AutoUpdateChecker", () => ({ default: () => null }));
 vi.mock("@/pages", () => ({}));
 
+import { getWorkspacePreferences } from "@/commands/workspace-preferences";
+import type { WorkspacePreferences } from "@/types/workspace-preferences";
 import AppShell from "../AppShell";
 import { useShellStore } from "../shellStore";
 import {
@@ -85,7 +90,16 @@ import { recordPerfStage } from "@/utils/perf-observer";
 let client: QueryClient;
 let root: Root;
 let container: HTMLDivElement;
+const pluginHost = () => container.querySelector("[data-plugin-host]");
+async function waitForPluginHost() {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(pluginHost()).not.toBeNull();
+}
+
 beforeEach(() => {
+  vi.useFakeTimers();
   vi.clearAllMocks();
   client = new QueryClient();
   client.setQueryData(LIBRARY_CATALOG_QUERY, {
@@ -115,6 +129,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   client.clear();
+  vi.useRealTimers();
 });
 
 it("缓存库名不变时等待设置就绪，再自动连接并进入页面", async () => {
@@ -134,9 +149,51 @@ it("缓存库名不变时等待设置就绪，再自动连接并进入页面", a
     useSettingStore.setState({ inited: true });
   });
   expect(connectDatabaseByName).toHaveBeenCalledExactlyOnceWith("data.db");
-  expect(container.textContent).toContain("页面已就绪");
+  await waitForPluginHost();
   expect(getWindowReadConnection("data.db")?.connectionId).toBe("data.db");
   expect(recordPerfStage).toHaveBeenCalledWith("startup:database-ready", expect.any(Number));
+});
+
+it("首次打开和切库等待偏好，同库同步暂停读取和重连期间保留插件宿主", async () => {
+  const first = Promise.withResolvers<WorkspacePreferences>();
+  const other = Promise.withResolvers<WorkspacePreferences>();
+  vi.mocked(getWorkspacePreferences).mockReturnValueOnce(first.promise);
+  useSettingStore.setState({ inited: true });
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <AppShell />
+      </QueryClientProvider>
+    )
+  );
+  expect(pluginHost()).toBeNull();
+  const preferences: WorkspacePreferences = { onboarding: "done", disabledFeatures: [] };
+  await act(async () => first.resolve(preferences));
+  await waitForPluginHost();
+  const host = pluginHost();
+
+  let reads!: ReturnType<typeof suspendWindowReads>;
+  act(() => {
+    reads = suspendWindowReads();
+  });
+  expect(pluginHost()).toBe(host);
+  act(() => {
+    rememberDatabaseConnection({ databaseName: "data.db", connectionId: "reconnected" });
+    reads.resume("data.db");
+  });
+  expect(pluginHost()).toBe(host);
+
+  vi.mocked(getWorkspacePreferences).mockReturnValueOnce(other.promise);
+  await act(async () => {
+    useSettingStore.setState(({ setting }) => ({
+      setting: { ...setting, database: { ...setting.database, active: "other.db" } },
+    }));
+  });
+  expect(getWindowReadConnection("other.db")?.connectionId).toBe("other.db");
+  expect(pluginHost()).toBeNull();
+  await act(async () => other.resolve(preferences));
+  await waitForPluginHost();
+  expect(pluginHost()).not.toBe(host);
 });
 
 it("设置已就绪时直接连接，真实连接失败仍显示错误并可重试", async () => {
@@ -156,7 +213,7 @@ it("设置已就绪时直接连接，真实连接失败仍显示错误并可重�
   await act(async () => {
     container.querySelector("button")?.click();
   });
-  expect(container.textContent).toContain("页面已就绪");
+  await waitForPluginHost();
   expect(connectDatabaseByName).toHaveBeenCalledTimes(2);
 });
 
@@ -205,6 +262,6 @@ it("切换库时释放旧网页与返回目标，再连接新库", async ({ onTe
     rememberDatabaseConnection({ databaseName: "other.db", connectionId: "other" });
     opening.resolve();
   });
-  expect(container.textContent).toContain("页面已就绪");
+  await waitForPluginHost();
   expect(getWindowReadConnection("other.db")?.connectionId).toBe("other");
 });
