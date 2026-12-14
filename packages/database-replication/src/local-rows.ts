@@ -129,6 +129,12 @@ export class LocalRows {
     }
     return query.get(...key) as SqlRow | undefined;
   }
+  hasKnownLocal(table: string): boolean {
+    return this.#localTables.has(table);
+  }
+  hasLocalCodec(table: string): boolean {
+    return this.#directTables.has(table);
+  }
   isKnownLocal(table: ReplicationTable, values: readonly NativeScalar[]): boolean {
     return (
       this.#localTables.has(table.name) &&

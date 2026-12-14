@@ -116,10 +116,10 @@ describe("业务数据变更事件", () => {
     db.close();
   });
 
-  it("正常重装业务事件后仍能核对冷开映像，其他临时对象不能沿用回执", () => {
+  it("应用升级并重装业务事件后仍能复用冷开回执，其他临时对象不能沿用回执", () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-event-image-"));
-    const verificationHost = { getPath: () => directory, getVersion: () => "test" };
-    const open = () => {
+    const open = (version: string) => {
+      const verificationHost = { getPath: () => directory, getVersion: () => version };
       const driver = new ReplicaDriver({ verificationHost }, join(directory, "events.db"));
       for (const callback of hoisted.prepared) callback("events.db", driver.db, false);
       return driver;
@@ -132,13 +132,13 @@ describe("业务数据变更事件", () => {
         "CREATE TABLE tail(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO tail VALUES(1,'a')"
       );
       source.close();
-      const initial = open();
+      const initial = open("1.0.0");
       try {
         expect(initial.verifiedImage?.("library", "day", "save")).toBe(true);
       } finally {
         initial.close();
       }
-      const next = open();
+      const next = open("1.0.1");
       try {
         expect(next.verifiedImage?.("library", "day", "read")).toBe(true);
         next.db.pragma("wal_autocheckpoint=0");

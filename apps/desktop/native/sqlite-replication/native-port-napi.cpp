@@ -18,6 +18,46 @@ Napi::Value Fail(Napi::Env env, Database* db, int status) {
 	return env.Undefined();
 }
 
+// Both handles stay on the calling thread. Bind SQLite values directly, including
+// signed 64-bit integers, empty blobs and text with embedded NULs.
+int CopyTable(sqlite3* source, sqlite3* target, const std::string& name) {
+	char* query = sqlite3_mprintf("SELECT * FROM main.\"%w\"", name.c_str());
+	if (!query) return SQLITE_NOMEM;
+	sqlite3_stmt* read = nullptr;
+	int status = sqlite3_prepare_v2(source, query, -1, &read, nullptr);
+	sqlite3_free(query);
+	if (status != SQLITE_OK) return status;
+	const int columns = sqlite3_column_count(read);
+	sqlite3_str* sql = sqlite3_str_new(target);
+	sqlite3_str_appendf(sql, "INSERT INTO main.\"%w\"(", name.c_str());
+	for (int i = 0; i < columns; ++i) {
+		const char* column = sqlite3_column_name(read, i);
+		if (!column) { status = SQLITE_NOMEM; break; }
+		sqlite3_str_appendf(sql, "%s\"%w\"", i ? "," : "", column);
+	}
+	sqlite3_str_appendall(sql, ") VALUES(?");
+	for (int i = 1; i < columns; ++i) sqlite3_str_appendall(sql, ",?");
+	sqlite3_str_appendall(sql, ")");
+	char* insert = sqlite3_str_finish(sql);
+	sqlite3_stmt* write = nullptr;
+	if (!insert) status = SQLITE_NOMEM;
+	if (status == SQLITE_OK) status = sqlite3_prepare_v2(target, insert, -1, &write, nullptr);
+	sqlite3_free(insert);
+	while (status == SQLITE_OK && (status = sqlite3_step(read)) == SQLITE_ROW) {
+		for (int i = 0; i < columns; ++i) {
+			status = sqlite3_bind_value(write, i + 1, sqlite3_column_value(read, i));
+			if (status != SQLITE_OK) break;
+		}
+		if (status != SQLITE_OK) break;
+		status = sqlite3_step(write);
+		if (status != SQLITE_DONE) break;
+		status = sqlite3_reset(write);
+	}
+	sqlite3_finalize(write);
+	sqlite3_finalize(read);
+	return status == SQLITE_DONE ? SQLITE_OK : status;
+}
+
 Napi::Value Value(Napi::Env env, sqlite3_value* value) {
 	return value ? Data::GetValueJS(env, value, true) : env.Undefined();
 }
@@ -178,6 +218,24 @@ NODE_METHOD(Database::JS_tauSync) {
 	REQUIRE_DATABASE_NOT_BUSY(db->GetState());
 	REQUIRE_DATABASE_NO_ITERATORS_UNLESS_UNSAFE(db->GetState());
 	std::string action = command.Utf8Value();
+	if (action == "copyFactTable") {
+		if (!info[1].IsObject() || !IsInstanceOf<Database>(env, info[1]) || !info[2].IsString())
+			return ThrowTypeError(env, "Expected fact mirror and table name");
+		UNWRAP_OR_RETURN(Database, mirror, info[1]);
+		REQUIRE_DATABASE_OPEN(mirror->GetState());
+		REQUIRE_DATABASE_NOT_BUSY(mirror->GetState());
+		REQUIRE_DATABASE_NO_ITERATORS(mirror->GetState());
+		const auto name = info[2].As<Napi::String>().Utf8Value();
+		const char* file = sqlite3_db_filename(mirror->db_handle, "main");
+		if (db == mirror || (file && *file) || sqlite3_get_autocommit(mirror->db_handle) ||
+			sqlite3_get_autocommit(db->db_handle) || name.empty() || name.find('\0') != std::string::npos)
+			return ThrowTypeError(env, "Expected source transaction and private mirror transaction");
+		db->busy = mirror->busy = true;
+		int status = TauSync::CopyTable(db->db_handle, mirror->db_handle, name);
+		db->busy = mirror->busy = false;
+		if (status != SQLITE_OK) return TauSync::Fail(env, db, status);
+		return env.Undefined();
+	}
 	if (action == "snapshot") {
 		const char* path = sqlite3_db_filename(db->db_handle, "main");
 		if (!path || !*path || !info[1].IsFunction() || TauSnapshot::pending) return ThrowTypeError(env, "Expected snapshot factory");

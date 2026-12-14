@@ -475,6 +475,7 @@ export class ReplicaStore {
   #failedReplay?: { stamp: string; error: ReplicaApplyError };
   readonly #verificationScope: (() => string) | undefined;
   readonly #openedScope: string | undefined;
+  readonly #openedZone: number | undefined;
   #restoredStamp: string | undefined;
   #projectionScope: string | undefined;
   #verifiedFactsStamp: string | undefined;
@@ -553,6 +554,7 @@ export class ReplicaStore {
       options.verificationScope
     ) {
       this.#openedScope = options.verificationScope();
+      this.#openedZone = new Date().getTimezoneOffset();
     }
     bindReplicaDiagnostics(driver.db, this.diagnostics, this.#diagnosticRole);
     this.previousProfiles = options.previousProfiles ?? [];
@@ -3169,11 +3171,7 @@ export class ReplicaStore {
   ): Promise<void> {
     if (this.driver.db.inTransaction) throw new Error("复制开库核验需要空闲连接");
     if (this.#verifiedFactsStamp) return;
-    const verified = this.verifiedImage("read");
-    if (verified) {
-      this.restoreVerifiedMirror(verified);
-      return;
-    }
+    if (this.verifiedImage("read")) return;
     if (this.#backgroundPlan) {
       await this.installBackgroundPlan(yieldToHost, progress);
       return;
@@ -3531,8 +3529,8 @@ export class ReplicaStore {
         if (this.#factMirror !== fork) fork.close();
       }
     } else {
-      this.#factMirror = createFactMirror(this.driver, this.profile, (table, values) =>
-        local.isKnownLocal(table, values)
+      this.#factMirror = createFactMirror(this.driver, this.profile, table =>
+        local.hasKnownLocal(table.name) ? values => local.isKnownLocal(table, values) : undefined
       );
     }
   }
@@ -4208,7 +4206,8 @@ export class ReplicaStore {
       !this.driver.verifiedImage ||
       !db.open ||
       db.inTransaction ||
-      context !== this.#verificationScope?.()
+      context !== this.#verificationScope?.() ||
+      this.#openedZone !== new Date().getTimezoneOffset()
     )
       return;
     const stamp = this.driver.stamp();
@@ -4228,15 +4227,52 @@ export class ReplicaStore {
       this.profile.hash,
       this.protocolEpoch,
     ]);
-    const verified = db.transaction(() => {
-      if (
-        this.driver.stamp() !== stamp ||
-        this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
-      )
-        return false;
-      return this.driver.verifiedImage?.(scope, context, operation);
-    })();
-    return verified && this.driver.stamp() === stamp ? stamp : undefined;
+    const zone = this.#openedZone;
+    let refreshed = false;
+    let projected: readonly string[] = [];
+    let verified: string | undefined;
+    try {
+      verified = db.transaction(() => {
+        if (
+          this.driver.stamp() !== stamp ||
+          this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
+        )
+          return;
+        const result = this.driver.verifiedImage?.(scope, context, operation);
+        if (!result || this.driver.stamp() !== stamp) return;
+        if (result === "day-changed") {
+          refreshed = true;
+          projected = this.refreshStoredProjections("day");
+        }
+        if (context !== this.#verificationScope?.() || zone !== new Date().getTimezoneOffset())
+          throw new Error("核验期间业务日期或时区发生变化");
+        return this.driver.stamp();
+      })();
+    } catch (error) {
+      if (operation === "save") throw error;
+      this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
+      return;
+    }
+    if (!verified || this.driver.stamp() !== verified) return;
+    if (operation === "read") {
+      this.restoreVerifiedMirror(verified);
+      // 跨日即使没有写入，也要在正常关库时保存新的业务日期。
+      if (!refreshed) this.#restoredStamp = verified;
+      this.#projectionScope = context + ":" + zone;
+      if (projected.length) this.notify("local", projected);
+    }
+    return verified;
+  }
+  // 墓碑可能仍占用绑定，须逐个匹配现存主键，不能只比较行数。
+  private allKeysBound(table: string, column: string): boolean {
+    return !this.driver.db
+      .prepare(`SELECT 1 FROM main.${quoteIdentifier(table)} AS fact
+      WHERE NOT EXISTS (
+        SELECT 1 FROM replica_identity i JOIN replica_rows r USING(id)
+        WHERE i.table_name=? AND i.local_key=tau_replica_integer_key(fact.${quoteIdentifier(column)})
+          AND (r.materialized IS NOT NULL OR r.baseline IS NOT NULL)
+      ) LIMIT 1`)
+      .get(table);
   }
   private restoreVerifiedMirror(stamp: string): void {
     const db = this.driver.db;
@@ -4247,17 +4283,26 @@ export class ReplicaStore {
       // 整份映像已经核对过物理主键单射与行数，直接按既有绑定排除本机原件。
       const local = new LocalRows(db, this.profile, this.codecs, undefined, this.#localScope);
       const bound = db.prepare(`SELECT 1 FROM replica_identity i JOIN replica_rows r USING(id)
-        WHERE i.table_name=? AND i.local_key=? AND COALESCE(r.materialized,r.baseline) IS NOT NULL`);
-      return createFactMirror(this.driver, this.profile, (table, values) => {
-        if (!local.tables.has(table.name)) return false;
-        const row = local.row(table, values);
-        return (
-          local.isLocal(table, row, undefined, true) ||
-          !bound.get(
-            table.name,
-            encodeStoredKey(table.primaryKey.map(column => sqlValue(row[column] ?? null)))
-          )
+        WHERE i.table_name=? AND i.local_key=? AND (r.materialized IS NOT NULL OR r.baseline IS NOT NULL)`);
+      return createFactMirror(this.driver, this.profile, table => {
+        if (!local.tables.has(table.name)) return;
+        const direct = local.hasLocalCodec(table.name);
+        if (
+          !direct &&
+          this.driver.copyFactTable &&
+          table.identity === "allocated" &&
+          table.primaryKey.length === 1 &&
+          this.allKeysBound(table.name, table.primaryKey[0])
+        )
+          return;
+        const keys = table.primaryKey.map(column =>
+          table.columns.findIndex(item => item.name === column)
         );
+        const missing = (key: readonly NativeScalar[]) =>
+          !bound.get(table.name, encodeStoredKey(key.map(sqlValue)));
+        return values =>
+          (direct && local.isLocal(table, local.row(table, values), undefined, true)) ||
+          missing(keys.map(index => values[index]));
       });
     })();
     if (stamp !== this.driver.stamp()) {
@@ -4266,7 +4311,6 @@ export class ReplicaStore {
     }
     this.#factMirror = mirror;
     this.#admissions.restoreVerifiedImage();
-    this.#restoredStamp = stamp;
     this.#verifiedFactsStamp = stamp;
     this.#reconciledStamp = stamp;
     this.#projections.complete();
@@ -4289,8 +4333,7 @@ export class ReplicaStore {
   reconcile(): void {
     if (this.#preparingApply) return;
     if (this.#reconciledStamp === this.driver.stamp()) return;
-    const verified = !this.#verifiedFactsStamp && this.verifiedImage("read");
-    if (verified) return this.restoreVerifiedMirror(verified);
+    if (!this.#verifiedFactsStamp && this.verifiedImage("read")) return;
     for (let attempt = 0; attempt < 3; attempt++) {
       const profile = this.state().profile_hash;
       if (this.commit(this.prepare()) !== "stale" && this.state().profile_hash === profile) return;
@@ -4303,6 +4346,15 @@ export class ReplicaStore {
     this.#prepared.delete(token);
     if (!prepared || prepared.rowsChanged || prepared.outcomesChanged)
       throw new Error("REPLICA_ROLLUP_INVALID: 当前状态与原基线完整重放不符，原材料保留");
+  }
+  private refreshStoredProjections(mode: "day" | "all"): readonly string[] {
+    const projected =
+      mode === "day" ? this.#projections.refreshDay() : this.#projections.apply(undefined);
+    if (projected.length)
+      this.driver.db
+        .prepare("UPDATE replica_state SET revision=? WHERE id='main'")
+        .run(increment(this.state().revision));
+    return projected;
   }
   refreshProjections(): void {
     this.reconcile();
@@ -4323,11 +4375,7 @@ export class ReplicaStore {
       .transaction(() => {
         if (this.#verifiedFactsStamp !== this.driver.stamp())
           throw new Error("派生刷新前事实水位变化，请重试");
-        projected = this.#projections.apply(undefined);
-        if (projected.length)
-          this.driver.db
-            .prepare("UPDATE replica_state SET revision=? WHERE id='main'")
-            .run(increment(this.state().revision));
+        projected = this.refreshStoredProjections("all");
         stamp = this.driver.stamp();
       })
       .immediate();

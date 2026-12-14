@@ -18,6 +18,7 @@ export interface ReplicaProjector {
   readonly tables: readonly string[];
   /** 本机表读取依赖；未声明时保守重建。 */
   readonly localInputs?: readonly string[];
+  readonly refreshDay?: () => readonly string[];
   /** 捕获具有完整SQL改写集合；物化还可能只改变逻辑历史。 */
   apply(
     changedFacts: readonly CapturedRow[] | undefined,
@@ -199,10 +200,17 @@ export class ReplicaProjections {
         .sort()
     );
   }
+  refreshDay(): readonly string[] {
+    const refresh = this.#projector?.refreshDay;
+    if (!refresh) throw new Error("当前派生端口不支持跨日刷新");
+    return this.applyChecked(refresh);
+  }
   apply(changedFacts: readonly CapturedRow[] | undefined, before?: Uint8Array): readonly string[] {
-    this.changeset = undefined;
-    this.#local = undefined;
-    if (!this.#projector || (!this.pending && changedFacts?.length === 0)) return [];
+    const projector = this.#projector;
+    if (!projector || (!this.pending && changedFacts?.length === 0)) {
+      this.changeset = undefined;
+      return [];
+    }
     // 直到原事务成功才清空，失败重试必须再次覆盖已接续的本机修改。
     const inputs =
       this.#pending || !changedFacts
@@ -210,17 +218,22 @@ export class ReplicaProjections {
         : this.#captured.length
           ? [...this.#captured, ...changedFacts]
           : changedFacts;
+    return this.applyChecked(
+      () => projector.apply(inputs, before === undefined ? "materialization" : "capture"),
+      before
+    );
+  }
+  private applyChecked(project: () => readonly string[], before?: Uint8Array): readonly string[] {
     if (!this.driver.db.inTransaction) throw new Error("复制派生更新必须在原事务内执行");
+    this.changeset = undefined;
+    this.#local = undefined;
     let tables: readonly string[] = [];
     let missingReceipt = false;
     let changed = false;
     const schema = this.driver.db.pragma("schema_version", { simple: true });
     const changes = replicaDataChanges(this.driver.db);
     const apply = () => {
-      const result = this.#projector?.apply(
-        inputs,
-        before === undefined ? "materialization" : "capture"
-      );
+      const result = project();
       if (!Array.isArray(result) || result.some(table => !this.tables.includes(table)))
         throw new Error("复制派生更新未返回声明内的变更表");
       if (this.driver.db.pragma("schema_version", { simple: true }) !== schema)

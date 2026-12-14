@@ -9,7 +9,11 @@ import {
   recoverMainReplicaProfile,
   rememberMainReplicaProfile,
 } from "@tau/database-replication/main/profile-material";
-import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
+import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
+import {
+  mainReplicaCaptureTables,
+  mainReplicaStoreOptions,
+} from "@tau/database-replication/main/storage";
 import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
@@ -312,6 +316,113 @@ function fixture(persistent?: string) {
   };
 }
 
+it("跨日冷开只切换已生效的周期规则，刷新失败回滚后仍能重试", async () => {
+  const { directory } = fixture();
+  const file = join(directory, "day.db");
+  const configuration = { source: randomUUID(), actor: randomUUID(), epoch: randomUUID() };
+  const db = new Database(file);
+  initializeReplicaMainSchema(db, "day");
+  db.exec(`
+    INSERT INTO todo_group(id,title,create_time,update_time) VALUES(1,'tasks',1,1);
+    INSERT INTO todo_item(id,group_id,title,type,create_time,update_time) VALUES(1,1,'task','recurring',1,1);
+  `);
+  const insert = db.prepare(
+    "INSERT INTO todo_recurrence_history(series_id,todo_item_id,todo_created_at,effective_date,rule_json,create_time) VALUES(?,1,1,?,?,1)"
+  );
+  for (const [startDate, type] of [
+    ["2026-01-01", "daily"],
+    ["2026-01-02", "weekly"],
+  ]) {
+    insert.run(
+      startDate,
+      startDate,
+      JSON.stringify({
+        type,
+        interval: 1,
+        startDate,
+        endDate: null,
+        maxOccurrences: null,
+        ...(type === "weekly" ? { weekdays: [5] } : {}),
+      })
+    );
+  }
+  db.close();
+  let day = "2026-01-01";
+  const open = async (mode: "initial" | "fail" | "refresh" | "same") => {
+    const driver = new ReplicaDriver({ verificationHost: { getPath: () => directory } }, file);
+    const { policies } = auditMainReplicationCatalog(readReplicationCatalog(driver.db));
+    const options = mainReplicaStoreOptions(policies, {
+      taskDay: () => day,
+      content: contentReplicaProjection,
+    });
+    return ReplicaStore.open(
+      driver,
+      configuration,
+      policies,
+      undefined,
+      undefined,
+      desktopReplicaCodecs,
+      {
+        ...options,
+        projector(...args) {
+          const projector = options.projector?.(...args);
+          if (!projector) throw new Error("缺少周期任务投影");
+          return {
+            ...projector,
+            refreshDay() {
+              if (!projector.refreshDay) throw new Error("缺少跨日刷新");
+              const tables = projector.refreshDay();
+              if (mode === "fail" || mode === "same") throw new Error("day-refresh");
+              return tables;
+            },
+            apply(changes, source) {
+              if (mode !== "initial") throw new Error("unexpected full projection");
+              return projector.apply(changes, source);
+            },
+          };
+        },
+        backgroundPlan:
+          mode === "initial"
+            ? undefined
+            : async () => {
+                throw new Error("full-audit");
+              },
+      }
+    );
+  };
+  const rule = (store: ReplicaStore) =>
+    store.driver.db.prepare("SELECT type FROM todo_recurrence WHERE todo_item_id=1").pluck().get();
+  const initial = await open("initial");
+  try {
+    initial.reconcile();
+    expect(rule(initial)).toBe("daily");
+  } finally {
+    initial.close();
+  }
+  day = "2026-01-02";
+  const failed = await open("fail");
+  try {
+    await expect(failed.prepareOpening(() => Promise.resolve())).rejects.toThrow("full-audit");
+    expect(rule(failed)).toBe("daily");
+  } finally {
+    failed.close();
+  }
+  for (const [date, mode] of [
+    ["2026-01-02", "refresh"],
+    ["2026-02-02", "refresh"],
+    ["2026-02-02", "same"],
+  ] as const) {
+    day = date;
+    const current = await open(mode);
+    try {
+      await current.prepareOpening(() => Promise.resolve());
+      expect(rule(current)).toBe("weekly");
+    } finally {
+      current.close();
+    }
+  }
+});
+
 it("冷开命中回执无需后台副本，同长度的事务外业务改写必须重新核验", async () => {
   const { directory } = fixture();
   const verificationHost = { getPath: () => directory, getVersion: () => "test" };
@@ -350,6 +461,13 @@ it("冷开命中回执无需后台副本，同长度的事务外业务改写必�
     expect(
       reopened.driver.db.prepare("SELECT value FROM plugin_kv WHERE plugin_id='cold'").pluck().get()
     ).toBe("100");
+    reopened.write(connection =>
+      connection.exec("UPDATE plugin_kv SET value='102' WHERE plugin_id='cold'")
+    );
+    reopened.assertOriginalReplay();
+    expect(
+      reopened.driver.db.prepare("SELECT value FROM plugin_kv WHERE plugin_id='cold'").pluck().get()
+    ).toBe("102");
   } finally {
     reopened.close();
   }

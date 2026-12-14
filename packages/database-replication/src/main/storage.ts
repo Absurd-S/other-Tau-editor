@@ -83,7 +83,9 @@ export function mainReplicaStoreOptions(
       ? {
           projector(database, profile, scope) {
             const projections = factories.map(create => create(database, profile, scope));
+            const recurrence = projections[types.indexOf("task-recurrence")];
             return {
+              refreshDay: () => recurrence?.apply(undefined) ?? [],
               localInputs: projections.every(projection => projection.localInputs !== undefined)
                 ? [...new Set(projections.flatMap(projection => projection.localInputs ?? []))]
                 : undefined,

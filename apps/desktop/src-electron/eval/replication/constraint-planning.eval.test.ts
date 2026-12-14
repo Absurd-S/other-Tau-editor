@@ -101,6 +101,26 @@ const physical = (mirror: SharedDriver) =>
     )
     .all();
 
+it("镜像按同一事务保留宽整数、二进制和内嵌零字节，并排除本机行", async () => {
+  const { store } = await fixture();
+  const { db } = store.driver;
+  const mirror = db.transaction(() => {
+    db.exec(`INSERT INTO independent VALUES
+      (2,'private'),(3,X''),(4,'a'||char(0)||'b'),(9007199254740993,X'00FF');
+      INSERT INTO documents VALUES(2,'private');`);
+    return createFactMirror(store.driver, store.profile, table =>
+      table.name === "documents" ? values => values[0] === 2n : undefined
+    );
+  })();
+  owned.push(() => mirror.close());
+  const query = "SELECT id,typeof(value),hex(value) FROM independent ORDER BY id";
+  expect(mirror.db.prepare(query).raw().all()).toEqual(db.prepare(query).raw().all());
+  expect(mirror.db.prepare("SELECT id FROM documents").pluck().all()).toEqual([1n]);
+  expect(
+    mirror.db.prepare("INSERT INTO independent(value) VALUES('next')").run().lastInsertRowid
+  ).toBe(9007199254740994n);
+});
+
 for (const engine of ["node", "wasm"] as const) {
   it.each([
     {

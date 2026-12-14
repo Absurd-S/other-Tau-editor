@@ -270,6 +270,9 @@ export class ReplicaDriver extends SharedReplicaDriver {
           ],
           (_, value: unknown) => (typeof value === "bigint" ? String(value) : value)
         ),
+      copyFactTable: (mirror, name) => {
+        nativeCommand(database, "copyFactTable", nativeHandle(mirror), name);
+      },
       verifiedImage:
         host &&
         ((scope, context, operation) =>

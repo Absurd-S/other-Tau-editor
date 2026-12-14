@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { isReplicaBytes, Buffer } from "./bytes";
 import { canonicalJson, sqlValue } from "@tau/db-schema/replication";
 import { diagnoseReplicaDatabase } from "./diagnostics";
+import { encodeStoredKey } from "./stored-values";
 import { withReplicaInstallScope } from "./install-scope";
 
 export class ReplicaApplyError extends Error {
@@ -30,7 +31,12 @@ export interface StreamedCapturedRow extends CapturedRow {
 }
 export interface ReplicaDriverRuntime {
   readonly database: Database.Database;
-  readonly verifiedImage?: (scope: string, context: string, operation: "read" | "save") => boolean;
+  readonly copyFactTable?: (mirror: Database.Database, name: string) => void;
+  readonly verifiedImage?: (
+    scope: string,
+    context: string,
+    operation: "read" | "save"
+  ) => boolean | "day-changed";
   command(name: string, input?: unknown): unknown;
   fork(input?: string | Uint8Array): ReplicaDriver;
   scratch?(): ReplicaDriver;
@@ -48,6 +54,12 @@ export class ReplicaDriver {
     this.db.defaultSafeIntegers();
     this.db.pragma("foreign_keys=ON");
     this.db.function("tau_replica_mode", () => this.mode);
+    if (runtime.copyFactTable)
+      this.db.function(
+        "tau_replica_integer_key",
+        { directOnly: true, deterministic: true, safeIntegers: true },
+        (id: unknown) => (typeof id === "bigint" ? encodeStoredKey([sqlValue(id)]) : null)
+      );
   }
   fork(input?: string | Uint8Array): ReplicaDriver {
     return this.runtime.fork(input);
@@ -186,6 +198,9 @@ export class ReplicaDriver {
       if (!value || typeof value !== "object" || Reflect.get(value, "status") !== 0)
         throw new Error("本机捕获还原失败，原批次保留");
     });
+  }
+  get copyFactTable() {
+    return this.runtime.copyFactTable;
   }
   get verifiedImage() {
     return this.runtime.verifiedImage;

@@ -61,16 +61,26 @@ export function forkFactMirror(
 export function createFactMirror(
   source: ReplicaDriver,
   profile: ReplicationProfile,
-  local?: (table: ReplicationTable, values: readonly NativeScalar[]) => boolean
+  filter?: (table: ReplicationTable) => ((values: readonly NativeScalar[]) => boolean) | undefined
 ): ReplicaDriver {
   const mirror = source.fork();
   try {
     for (const table of profile.tables) mirror.db.exec(table.sql);
+    // 外键可能依赖唯一索引，普通索引在装载后一次构建。
+    const deferred: string[] = [];
     for (const table of profile.tables)
-      for (const index of table.indexes) mirror.db.exec(index.sql);
+      for (const index of table.indexes) {
+        if (/^CREATE\s+INDEX\s/i.test(index.sql)) deferred.push(index.sql);
+        else mirror.db.exec(index.sql);
+      }
     mirror.db.transaction(() => {
       mirror.db.pragma("defer_foreign_keys=ON");
       for (const table of profile.tables) {
+        const local = filter?.(table);
+        if (!local && source.copyFactTable && source.db.inTransaction) {
+          source.copyFactTable(mirror.db, table.name);
+          continue;
+        }
         const columns = table.columns.map(column => quoteIdentifier(column.name)).join(",");
         const write = mirror.db.prepare(
           `INSERT INTO ${quoteIdentifier(table.name)}(${columns}) VALUES(${table.columns.map(() => "?").join(",")})`
@@ -80,10 +90,11 @@ export function createFactMirror(
           .raw()
           .iterate() as Iterable<NativeScalar[]>;
         for (const values of rows) {
-          if (local?.(table, values)) continue;
+          if (local?.(values)) continue;
           write.run(...values.map(value => (isReplicaBytes(value) ? Buffer.from(value) : value)));
         }
       }
+      for (const sql of deferred) mirror.db.exec(sql);
       syncFactSequences(source, mirror, profile);
     })();
     return mirror;

@@ -4,7 +4,10 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import type { App } from "electron";
 
-export type VerificationHost = Pick<App, "getPath" | "getVersion">;
+export type VerificationHost = Pick<App, "getPath">;
+
+// 核验语义或摘要格式与旧回执不兼容时递增。
+const VERIFICATION_VERSION = 3;
 
 const eventSchemas = new WeakMap<Database.Database, string>();
 
@@ -32,10 +35,10 @@ export function verifiedReplicaImage(
   context: string,
   operation: "read" | "save",
   readPages: (buffer: Buffer, firstPage: number) => void
-): boolean {
+): boolean | "day-changed" {
   if (db.memory || !db.name) return false;
   if (!db.inTransaction)
-    return db.transaction((): boolean =>
+    return db.transaction(() =>
       verifiedReplicaImage(app, db, scope, context, operation, readPages)
     )();
   try {
@@ -43,13 +46,31 @@ export function verifiedReplicaImage(
     if (schema !== (eventSchemas.get(db) ?? "[]")) return false;
     const folder = join(app.getPath("userData"), "replica-verification");
     const file = join(folder, createHash("sha256").update(scope).digest("hex"));
-    const previous = operation === "read" ? readFileSync(file, "utf8") : undefined;
+    const previous: unknown =
+      operation === "read" ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+    if (
+      operation === "read" &&
+      (!Array.isArray(previous) ||
+        previous.length !== 2 ||
+        typeof previous[0] !== "string" ||
+        !previous[0] ||
+        typeof previous[1] !== "string")
+    )
+      return false;
+    // 用回执原日期核对摘要，日期本身损坏也不能跳过刷新。
+    const savedDay: string = Array.isArray(previous) ? previous[0] : context;
     const pages = Number(db.pragma("main.page_count", { simple: true }));
     const pageSize = Number(db.pragma("main.page_size", { simple: true }));
     const chunkSize = 1024 * 1024;
     if (pages * pageSize < chunkSize) return false;
     const hash = createHash("sha256").update(
-      JSON.stringify([1, app.getVersion(), scope, context, new Date().getTimezoneOffset(), schema])
+      JSON.stringify([
+        VERIFICATION_VERSION,
+        scope,
+        savedDay,
+        new Date().getTimezoneOffset(),
+        schema,
+      ])
     );
     const buffer = Buffer.allocUnsafe(chunkSize);
     const batch = chunkSize / pageSize;
@@ -59,11 +80,14 @@ export function verifiedReplicaImage(
       hash.update(chunk);
     }
     const digest = hash.digest("hex");
-    if (operation === "read") return previous === digest;
+    if (Array.isArray(previous)) {
+      if (previous[1] !== digest) return false;
+      return savedDay === context ? true : "day-changed";
+    }
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const temp = join(folder, randomUUID());
     try {
-      writeFileSync(temp, digest, { flag: "wx", mode: 0o600 });
+      writeFileSync(temp, JSON.stringify([context, digest]), { flag: "wx", mode: 0o600 });
       renameSync(temp, file);
     } finally {
       rmSync(temp, { force: true });
