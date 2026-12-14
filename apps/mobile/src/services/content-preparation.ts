@@ -197,9 +197,11 @@ export class LocalContentPreparation {
   private stopped = false;
   private busy = false;
   private idleDelay = 1000;
+  private readonly changedIds = new Set<number>();
   private readonly failures = new Map<number, { retryAt: number; delay: number }>();
 
   changed(contentId: number) {
+    this.changedIds.add(contentId);
     this.failures.delete(contentId);
     this.idleDelay = 1000;
   }
@@ -223,6 +225,7 @@ export class LocalContentPreparation {
       check();
       const key = JSON.stringify(context);
       if (this.context !== key) {
+        if (this.context) this.changedIds.clear();
         this.context = key;
         this.failures.clear();
         this.discoveryAfter = "";
@@ -230,29 +233,6 @@ export class LocalContentPreparation {
         this.cacheAfter = "";
         this.recoveryAfter = "";
       }
-      const indexed = await indexCacheRecoveryPage(
-        new NativeCacheRecovery(),
-        this.discoveryAfter,
-        4,
-        check
-      );
-      this.discoveryAfter = indexed.hasMore ? indexed.after : "";
-      const page = await tauri.readContentPreparationPage(context, {
-        after: this.after,
-        pendingOnly: true,
-        limit: 4,
-      });
-      check();
-      const cachePage = await tauri.readLocalCachePreparationPage(context, {
-        after: this.cacheAfter,
-        limit: 4,
-      });
-      check();
-      const recoveryPage = await tauri.readLocalRecoveryPreparationPage(context, {
-        after: this.recoveryAfter,
-        limit: 4,
-      });
-      check();
       const results: ContentPreparationResult[] = [];
       const prepare = async (id: number, entry?: tauri.LocalCachePreparationEntry) => {
         check();
@@ -281,7 +261,44 @@ export class LocalContentPreparation {
           });
         }
       };
-      for (const id of page.contentIds) await prepare(id);
+      // 已保存的正文可能只缺历史前缀证明，不一定还在任一待处理分页里。
+      const attempted = new Set<number>();
+      for (const id of [...this.changedIds]) {
+        if (attempted.size >= 4) break;
+        if ((this.failures.get(id)?.retryAt ?? 0) > Date.now()) continue;
+        attempted.add(id);
+        this.changedIds.delete(id);
+        try {
+          await prepare(id);
+        } finally {
+          if (this.changedIds.has(id)) this.failures.delete(id);
+          else if (this.failures.has(id)) this.changedIds.add(id);
+        }
+      }
+      const indexed = await indexCacheRecoveryPage(
+        new NativeCacheRecovery(),
+        this.discoveryAfter,
+        4,
+        check
+      );
+      this.discoveryAfter = indexed.hasMore ? indexed.after : "";
+      const page = await tauri.readContentPreparationPage(context, {
+        after: this.after,
+        pendingOnly: true,
+        limit: 4,
+      });
+      check();
+      const cachePage = await tauri.readLocalCachePreparationPage(context, {
+        after: this.cacheAfter,
+        limit: 4,
+      });
+      check();
+      const recoveryPage = await tauri.readLocalRecoveryPreparationPage(context, {
+        after: this.recoveryAfter,
+        limit: 4,
+      });
+      check();
+      for (const id of page.contentIds) if (!attempted.has(id)) await prepare(id);
       const prepared = new Set(
         results.filter(result => result.status !== "failed").map(result => result.cacheId)
       );
@@ -294,7 +311,11 @@ export class LocalContentPreparation {
       this.cacheAfter = cachePage.hasMore ? cachePage.after : "";
       this.recoveryAfter = recoveryPage.hasMore ? recoveryPage.after : "";
       this.busy = Boolean(
-        this.after || this.cacheAfter || this.recoveryAfter || this.discoveryAfter
+        this.changedIds.size ||
+        this.after ||
+        this.cacheAfter ||
+        this.recoveryAfter ||
+        this.discoveryAfter
       );
       if (results.some(result => result.status === "prepared" && !result.pending))
         this.idleDelay = 1000;

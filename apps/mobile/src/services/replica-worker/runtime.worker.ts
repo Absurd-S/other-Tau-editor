@@ -70,8 +70,11 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
   if (request.method === "upgrade") {
     if (endpoint || typeof document !== "undefined")
       throw new Error("REPLICA_WORKER_REQUIRED: 升级要求独立规划线程");
-    return upgradeMobileReplica(request.input, transport, event =>
-      post({ type: "diagnostic", event })
+    return upgradeMobileReplica(
+      request.input,
+      transport,
+      event => post({ type: "diagnostic", event }),
+      throttleReplicaProgress(progress => post({ type: "progress", progress }))
     );
   }
   if (request.method === "open" || request.method === "bootstrap") {
@@ -384,6 +387,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.peerRecords();
     case "knownPeerRecords":
       return value.knownPeerRecords(request.input);
+    case "receivePeerBatch":
+      return value.receivePeerBatch(request.input);
     case "receivePeer":
       return value.receivePeer(request.input);
     case "confirmPeer":

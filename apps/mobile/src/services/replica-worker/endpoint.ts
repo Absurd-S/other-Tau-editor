@@ -1,3 +1,4 @@
+import { reportUpgradeStep, reportUpgradeProgress } from "../replica-upgrade-progress";
 import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { readCaptureRegistration } from "@tau/database-replication/capture-registration";
 import { replicaCheckpointPrefix } from "@tau/database-replication/checkpoint-transfer";
@@ -88,7 +89,9 @@ async function createWorkerClient(
     epoch: scope.configuration.epoch,
     actor: scope.configuration.actor,
   }),
-  onProgress?: ReplicaProgressListener
+  onProgress: ReplicaProgressListener | undefined = mode === "upgrade"
+    ? reportUpgradeProgress
+    : undefined
 ) {
   check();
   if (signal?.aborted) throw new Error("REPLICA_CLOSED: 规划工作线程已取消");
@@ -227,6 +230,8 @@ async function createWorkerClient(
       return;
     }
     if (data.type === "diagnostic") {
+      if (mode === "upgrade" && data.event.action === "upgrade" && data.event.state === "requested")
+        reportUpgradeStep(data.event.reason);
       if (data.event.phase === "capture" && data.event.action === "converted")
         converted += data.event.count ?? 0;
       if (data.event.phase === "capture" && data.event.action === "drained") converted = 0;
@@ -896,6 +901,7 @@ export async function createMobileReplicaWorker(
       peerView: () => request("peerView", undefined),
       peerRecords: () => request("peerRecords", undefined),
       knownPeerRecords: hashes => request("knownPeerRecords", hashes),
+      receivePeerBatch: bytes => request("receivePeerBatch", bytes),
       receivePeer: bytes => request("receivePeer", bytes),
       confirmPeer: digest => request("confirmPeer", digest),
       retirePeer: actor => request("retirePeer", actor),

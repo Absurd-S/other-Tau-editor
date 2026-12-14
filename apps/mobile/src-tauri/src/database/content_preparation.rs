@@ -130,7 +130,9 @@ pub(super) fn read_page(
            AND json_extract(r.configuration,'$.generation')=(SELECT value FROM schema_meta WHERE key='local_generation'))
          UNION SELECT d.content_id FROM content_documents d JOIN content_document_states s USING(content_id) LEFT JOIN content_document_history_receipts h USING(content_id)
          WHERE d.content_id>?1 AND s.projection_revision=d.revision AND h.state_hash IS NOT s.state_hash
-         AND NOT EXISTS(SELECT 1 FROM replica_capture_state WHERE id='main')
+         AND (h.content_id IS NOT NULL
+              OR EXISTS(SELECT 1 FROM content_document_cache_receipts cr WHERE cr.content_id=d.content_id)
+              OR NOT EXISTS(SELECT 1 FROM replica_capture_state WHERE id='main'))
          AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=d.content_id)
          UNION SELECT d.content_id FROM content_documents d JOIN content_history_versions v ON v.document_id=d.document_id LEFT JOIN content_history_resources r ON r.version_id=v.id
          WHERE d.content_id>?1 AND r.version_id IS NULL AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=d.content_id))
@@ -205,6 +207,25 @@ mod tests {
         }
     }
 
+    fn enable_capture(db: &mut Connection, generation: &str) {
+        super::super::capture::configure(
+            db,
+            &super::super::capture::CaptureConfiguration {
+                source_id: "source".into(),
+                generation: generation.to_owned(),
+                epoch: "background".into(),
+                actor: "mobile".into(),
+                profile_hash: "a".repeat(64),
+                tables: vec![
+                    "content_document_states".into(),
+                    "content_documents".into(),
+                    "contents".into(),
+                ],
+            },
+        )
+        .unwrap();
+    }
+
     #[test]
     fn newly_created_closed_content_is_discovered_without_an_edit_intent() {
         let mut db = database();
@@ -224,22 +245,7 @@ mod tests {
         let mut request = payload(&db);
         request.limit = 64;
         assert!(!read_page(&db, &request).unwrap().content_ids.contains(&id));
-        super::super::capture::configure(
-            &mut db,
-            &super::super::capture::CaptureConfiguration {
-                source_id: "source".into(),
-                generation: request.expected_generation.clone(),
-                epoch: "background".into(),
-                actor: "mobile".into(),
-                profile_hash: "a".repeat(64),
-                tables: vec![
-                    "content_document_states".into(),
-                    "content_documents".into(),
-                    "contents".into(),
-                ],
-            },
-        )
-        .unwrap();
+        enable_capture(&mut db, &request.expected_generation);
         let page = read_page(&db, &request).unwrap();
         assert!(
             page.content_ids.contains(&id),
@@ -313,7 +319,7 @@ mod tests {
 
     #[test]
     fn saved_heads_waiting_for_history_remain_in_the_bounded_preparation_sweep() {
-        let db = database();
+        let mut db = database();
         db.execute_batch("DELETE FROM content_document_intents;
           INSERT INTO content_document_states(content_id,projection_revision,state_hash,state) VALUES(7,'original','saved-7',x'01'),(11,'original','saved-11',x'01'),(27,'original','saved-27',x'01');
           INSERT INTO content_document_history_receipts VALUES(7,'older-7'),(11,'saved-11');").unwrap();
@@ -338,6 +344,10 @@ mod tests {
             [],
         )
         .unwrap();
+        assert_eq!(read_page(&db, &request).unwrap().content_ids, [11]);
+
+        // 进程重启后，已保存但历史回执过期的正文仍需由前端补齐缓存前缀证明。
+        enable_capture(&mut db, &request.expected_generation);
         assert_eq!(read_page(&db, &request).unwrap().content_ids, [11]);
     }
 

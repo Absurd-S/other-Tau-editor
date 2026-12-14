@@ -14,6 +14,7 @@ import { ReplicaProviderSession } from "@tau/database-replication/provider-sessi
 import { defaultReplicaSyncConfiguration } from "@tau/database-replication/schedule";
 import { replicaSyncState } from "@tau/database-replication/progress";
 import { peer } from "./fixture";
+import { decodeReplicaPeerRecord, encodeReplicaPeerRecord } from "@tau/db-schema/replication";
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -322,6 +323,81 @@ it("目录请求未返回时先整理本机捕获，发布仍等待远端检查"
   const saved = f.objects.get(`${f.sync.eventsRoot}${bytesHash(frame)}.bin`);
   expect(saved && Buffer.from(saved)).toEqual(Buffer.from(frame));
 });
+
+it.each(["开始前", "进行中"])(
+  "离线追赶设备声明%s追加句号，对端在积压清空前就能应用修改",
+  async timing => {
+    const f = await setup();
+    f.target.write(db => db.exec("INSERT INTO notes(title,body) VALUES('test','正文')"));
+    await f.sync.syncNow();
+    const { source, epoch, actor } = f.source.configuration;
+    const root = libraryObjectRoot(source, epoch) + "peers/" + bytesHash(Buffer.from(actor)) + "/";
+    const template = decodeReplicaPeerRecord(
+      f.source.preparePeerWatermark({ schemaRevision: 1, now: 1 })
+    );
+    // Android 事故日志在截止时已连续收取 119 条声明，期间本机编辑一直没有发出。
+    const remaining = new Set<string>();
+    for (let sequence = 1; sequence <= 119; sequence++) {
+      const bytes = encodeReplicaPeerRecord({
+        ...template,
+        sequence: String(sequence),
+        updatedAt: sequence,
+      });
+      const name = root + bytesHash(bytes) + ".json";
+      f.objects.set(name, bytes);
+      remaining.add(name);
+    }
+    const entered = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const get = f.provider.get.bind(f.provider);
+    f.provider.get = async name => {
+      if (remaining.has(name)) {
+        entered.resolve();
+        await released.promise;
+        remaining.delete(name);
+      }
+      return get(name);
+    };
+    const put = f.provider.putImmutable.bind(f.provider);
+    let visibleDuringCatchup: unknown;
+    f.provider.putImmutable = async (name, bytes) => {
+      await put(name, bytes);
+      if (!name.startsWith(f.sync.eventsRoot) || !remaining.size) return;
+      for (const [key, frame] of f.objects)
+        if (key.startsWith(f.sync.eventsRoot)) await f.source.receive(Buffer.from(frame));
+      f.source.reconcile();
+      visibleDuringCatchup = f.source.driver.db.prepare("SELECT body FROM notes").pluck().get();
+    };
+    const edit = () =>
+      f.target.write(db => db.exec("UPDATE notes SET body=body||'。' WHERE title='test'"));
+    if (timing === "开始前") {
+      await f.sync.stop();
+      edit();
+      released.resolve();
+      f.sync.configure({ ...f.sync.configuration, syncOnForeground: true });
+      await f.sync.start();
+    } else {
+      const round = f.sync.syncNow();
+      try {
+        await Promise.race([
+          entered.promise,
+          round.then(() => {
+            throw new Error("未进入设备补收");
+          }),
+        ]);
+        edit();
+      } finally {
+        released.resolve();
+      }
+      await round;
+    }
+    expect(visibleDuringCatchup).toBe("正文。");
+    expect(remaining.size).toBe(0);
+    expect(f.target.peerView().devices.find(device => device.actor === actor)?.state).toBe(
+      "active"
+    );
+  }
+);
 
 it("连续写入合并且后续提交不会推迟首笔发布，关闭总闸不建立监听且手动同步仍可完整发布", async () => {
   const f = await setup();

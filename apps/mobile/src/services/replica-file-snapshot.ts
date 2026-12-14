@@ -283,7 +283,8 @@ export async function observeMobileReplicaFileSnapshot(
   purpose: "bootstrap" | "upgrade" | "retention",
   runtime: WasmReplicaRuntime,
   check: () => void,
-  transport: ReplicaInvoke
+  transport: ReplicaInvoke,
+  onCopy?: (received: number, total: number) => void
 ): Promise<
   | { status: "ready" }
   | {
@@ -357,6 +358,7 @@ export async function observeMobileReplicaFileSnapshot(
       (typeof result.mainStamp !== "string" || !result.mainStamp || result.mainStamp.length > 1024)
     )
       throw new Error("REPLICA_SNAPSHOT_INVALID: 原主库见证无效");
+    onCopy?.(0, result.bytes);
     const chunks = async function* () {
       for (let offset = 0; offset < result.bytes;) {
         const length = Math.min(
@@ -380,10 +382,12 @@ export async function observeMobileReplicaFileSnapshot(
         if (bytes.length !== length) throw new Error("REPLICA_SNAPSHOT_INVALID: 原生分片不完整");
         offset += bytes.length;
         yield bytes;
+        if (offset < result.bytes) onCopy?.(offset, result.bytes);
       }
     };
     driver = await runtime.openFile(chunks(), result);
     check();
+    onCopy?.(result.bytes, result.bytes);
   } catch (error) {
     driver?.close();
     failed = true;

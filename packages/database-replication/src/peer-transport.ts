@@ -60,14 +60,7 @@ export class ReplicaPeerChannel {
     return { ...view, verified: view.verified && this.healthy };
   }
 
-  async before(
-    changes?: readonly string[]
-  ): Promise<{ publishedSequence: string; canPublish: boolean; complete: boolean }> {
-    this.healthy = true;
-    this.ownUnconfirmed = false;
-    this.currentDigest = undefined;
-    const names =
-      changes?.filter(name => name.startsWith(this.root)) ?? (await this.names(this.root));
+  private async receive(names: readonly string[], interrupted?: () => boolean) {
     for (let offset = 0; offset < names.length; offset += 128) {
       const batch = names.slice(offset, offset + 128).map(name => ({
         name,
@@ -82,43 +75,119 @@ export class ReplicaPeerChannel {
           )
         ).map(item => [item.digest, item])
       );
+      const missing = [];
       for (const { name, parts } of batch) {
         if (!parts?.[1] || !parts[2]) {
           this.healthy = false;
           continue;
         }
-        const own = parts[1] === this.actorHash,
+        const actor = parts[1],
           digest = parts[2];
         const receipt = known.get(digest);
-        if (receipt) {
-          if (
-            receipt.status === "invalid" ||
-            !receipt.actor ||
-            bytesHash(Buffer.from(receipt.actor)) !== parts[1]
-          ) {
-            this.healthy = false;
-            if (own) this.ownUnconfirmed = true;
+        if (!receipt) missing.push({ name, actor, digest });
+        else if (
+          receipt.status === "invalid" ||
+          !receipt.actor ||
+          bytesHash(Buffer.from(receipt.actor)) !== actor
+        )
+          this.reject(actor);
+      }
+      for (let i = 0; i < missing.length; i += 8) {
+        if (interrupted?.()) return false;
+        const window = missing.slice(i, i + 8);
+        const downloads = await Promise.allSettled(
+          window.map(async ({ name }) => this.provider.getListed?.(name) ?? this.provider.get(name))
+        );
+        const incoming = [];
+        for (const [index, result] of downloads.entries()) {
+          if (result.status === "rejected") throw result.reason;
+          const { actor, digest } = window[index]!;
+          const bytes = result.value;
+          if (!bytes || bytesHash(bytes) !== digest) {
+            this.reject(actor);
+            continue;
           }
-          continue;
+          try {
+            if (bytesHash(Buffer.from(decodeReplicaPeerRecord(bytes).actor)) !== actor) {
+              this.reject(actor);
+              continue;
+            }
+          } catch {
+            // 损坏的原包仍交给存储层留存。
+            this.reject(actor);
+          }
+          incoming.push({ actor, bytes });
         }
-        const bytes = await (this.provider.getListed?.(name) ?? this.provider.get(name));
-        if (!bytes || bytesHash(bytes) !== digest) {
-          this.healthy = false;
-          if (own) this.ownUnconfirmed = true;
-          continue;
-        }
-        let valid = false;
-        try {
-          valid = bytesHash(Buffer.from(decodeReplicaPeerRecord(bytes).actor)) === parts[1];
-        } catch {
-          await this.endpoint.receivePeer(bytes);
-        }
-        if (!valid || (await this.endpoint.receivePeer(bytes)) !== "known") {
-          this.healthy = false;
-          if (own) this.ownUnconfirmed = true;
+        if (!incoming.length) continue;
+        if (this.endpoint.receivePeerBatch) {
+          const statuses = await this.endpoint.receivePeerBatch(incoming.map(item => item.bytes));
+          for (const [index, item] of incoming.entries())
+            if (statuses[index] !== "known") this.reject(item.actor);
+        } else {
+          for (const item of incoming)
+            if ((await this.endpoint.receivePeer(item.bytes)) !== "known") this.reject(item.actor);
         }
       }
     }
+    return true;
+  }
+
+  private reject(actor: string) {
+    this.healthy = false;
+    if (actor === this.actorHash) this.ownUnconfirmed = true;
+  }
+
+  async before(
+    changes?: readonly string[],
+    deferOthers?: () => boolean
+  ): Promise<{
+    publishedSequence: string;
+    canPublish: boolean;
+    complete: boolean;
+    finish?: () => Promise<{ complete: boolean } | undefined>;
+  }> {
+    this.healthy = true;
+    this.ownUnconfirmed = false;
+    this.currentDigest = undefined;
+    const names =
+      changes?.filter(name => name.startsWith(this.root)) ?? (await this.names(this.root));
+    if (deferOthers && names.some(name => !name.startsWith(this.root + this.actorHash + "/"))) {
+      // 退役记录按被退役设备归档。只有已确认的本机才能先传业务，完整目录到齐前不能签发水位或回收。
+      const own = this.root + this.actorHash + "/";
+      await this.receive(names.filter(name => name.startsWith(own)));
+      const current = (await this.endpoint.peerView()).devices.find(device => device.current);
+      if (
+        this.healthy &&
+        !this.ownUnconfirmed &&
+        current?.state === "active" &&
+        current.watermark
+      ) {
+        const position = await this.position(current);
+        this.healthy = false;
+        return {
+          ...position,
+          complete: false,
+          finish: async () => {
+            this.healthy = true;
+            if (
+              !(await this.receive(
+                names.filter(name => !name.startsWith(own)),
+                deferOthers
+              ))
+            ) {
+              this.healthy = false;
+              return;
+            }
+            return this.confirm(Boolean(changes));
+          },
+        };
+      }
+      await this.receive(names.filter(name => !name.startsWith(own)));
+    } else await this.receive(names);
+    return this.confirm(Boolean(changes));
+  }
+
+  private async confirm(changes: boolean) {
     let retired = false;
     const records = await this.endpoint.peerRecords();
     const confirmed = new Set<string>();
@@ -146,6 +215,10 @@ export class ReplicaPeerChannel {
       );
       current = (await this.endpoint.peerView()).devices.find(device => device.current);
     }
+    return this.position(current);
+  }
+
+  private async position(current: ReplicaPeerView["devices"][number] | undefined) {
     const position = await this.endpoint.peerPosition();
     // 旧快照可能在本轮接回自身后续事件；已确认的自身水位也证明这些序号早已发布。
     const confirmedSequence =

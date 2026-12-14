@@ -99,6 +99,14 @@ const programs = readFileSync(build, "utf8")
 if (programs.length !== 1) throw new Error("Missing native validation host");
 const executable = programs[0].executable;
 if (active("contracts")) {
+  evaluate("sync-catchup", ["realtime", "peer-watermark", "planning-continuation"]);
+  execute(
+    "content-preparation",
+    "pnpm",
+    ["exec", "vitest", "run", "--config", "vitest.config.ts", "content-preparation.test.ts"],
+    {},
+    join(root, "apps/mobile")
+  );
   evaluate("contract", ["native-storage-contract", "native-storage-recovery"], {
     TAU_NATIVE_STORAGE_CONTRACT: "1",
     TAU_STORAGE_SWITCH: "1",

@@ -108,6 +108,7 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
     input: { bytes: Uint8Array; sourceProtocolEpoch?: number };
     output: "known" | "incompatible" | "invalid";
   };
+  receivePeerBatch: { input: readonly Uint8Array[]; output: ("known" | "invalid")[] };
   receiveBatch: {
     input: { frames: readonly Uint8Array[]; sourceProtocolEpoch: number };
     output: readonly ("known" | "incompatible" | "invalid")[];

@@ -1,3 +1,4 @@
+import { beginStartupUpgrade, startupUpgrade } from "./replica-upgrade-progress";
 import { mediaSourceLocation } from "@tau/collaboration/replication";
 import type { TodoReminderAnchor } from "@tau/shared/reminders";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
@@ -252,6 +253,28 @@ function normalizeDiaryEntry(raw: RawDiaryEntry): DiaryEntry {
 const BOOTSTRAP_TIMEOUT_MS = 8_000;
 let bootstrapInFlight: Promise<BootstrapResponse> | null = null;
 
+export class LibraryUpgradeFailure extends Error {}
+
+export function rememberUpgradeFailure(database: string | null) {
+  try {
+    if (database)
+      localStorage.setItem("tau.failedUpgrade", JSON.stringify([database, import.meta.url]));
+    else localStorage.removeItem("tau.failedUpgrade");
+  } catch {
+    // 浏览器存储不可用时仍允许正常重试。
+  }
+}
+
+function failedOnThisBuild(database: string) {
+  try {
+    return (
+      localStorage.getItem("tau.failedUpgrade") === JSON.stringify([database, import.meta.url])
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function runBootstrap(): Promise<BootstrapResponse> {
   const load = () =>
     withTimeout(
@@ -263,9 +286,23 @@ async function runBootstrap(): Promise<BootstrapResponse> {
     return await load();
   } catch (error) {
     if (!String(error).includes("REPLICA_UPGRADE_REQUIRED:")) throw error;
-    const { prepareActiveMobileReplicaUpgrade } = await import("./replica-upgrade");
-    await prepareActiveMobileReplicaUpgrade();
-    return load();
+    if (
+      await listDatabases()
+        .then(({ activeDatabase }) => failedOnThisBuild(activeDatabase))
+        .catch(() => false)
+    ) {
+      throw new LibraryUpgradeFailure("REPLICA_UPGRADE_REQUIRED");
+    }
+    beginStartupUpgrade();
+    try {
+      const { prepareActiveMobileReplicaUpgrade } = await import("./replica-upgrade");
+      await prepareActiveMobileReplicaUpgrade();
+      return await load();
+    } catch (cause) {
+      throw new LibraryUpgradeFailure(String(cause).replace(/^Error:\s*/, ""), { cause });
+    } finally {
+      startupUpgrade.setState({ current: null });
+    }
   }
 }
 
@@ -284,6 +321,37 @@ export function readSettingJson() {
 
 export function writeSettingJson(payload: string) {
   return trackedInvoke<SettingWriteResponse>("write_setting_json", { payload });
+}
+
+export type RecoveryLibraries = { database: string; names: string[]; backup: number | null };
+export function recoveryLibraries() {
+  return trackedInvoke<RecoveryLibraries>("startup_recovery", { payload: { command: "list" } });
+}
+export function recoveryCards(database: string, query: string, offset: number) {
+  return trackedInvoke<{ items: { id: string; text: string }[]; more: boolean }>(
+    "startup_recovery",
+    { payload: { command: "read", database, query, offset } }
+  );
+}
+export function openRecoveryLibrary(
+  database: string,
+  name: string,
+  timestamp: number | undefined,
+  adopt: (name: string) => void
+) {
+  return replaceLocalLibrary(activeDatabase(), async () => {
+    const selected = await trackedInvoke<string>(
+      "startup_recovery",
+      {
+        payload:
+          timestamp === undefined
+            ? { command: "switch", database, name }
+            : { command: "restore", database, name, timestamp },
+      },
+      true
+    );
+    adopt(selected);
+  });
 }
 
 export function listDatabases() {
@@ -312,6 +380,8 @@ export function setActiveDatabase(name: string, adopt: (result: ActiveDatabaseRe
     );
     adopt(result);
     if (result.replicaUpgradeRequired) {
+      if (failedOnThisBuild(result.activeDatabase))
+        throw new LibraryUpgradeFailure("REPLICA_UPGRADE_REQUIRED");
       const { prepareActiveMobileReplicaUpgrade } = await import("./replica-upgrade");
       await prepareActiveMobileReplicaUpgrade();
       const ready = await trackedInvoke<BootstrapResponse>("bootstrap_app", undefined, true);

@@ -62,21 +62,23 @@ class Arena {
   }
   original(index: number) {
     const { pageSize, pages } = this.source;
-    const hit = this.cache.get(index);
+    // 交错扫描索引与正文时按整块淘汰，避免把同一块拆成多次跨端缺页请求。
+    const width = Math.floor((64 * 1024) / pageSize);
+    const first = index - (index % width);
+    const offset = (index - first) * pageSize;
+    const hit = this.cache.get(first);
     if (hit) {
-      this.cache.delete(index);
-      this.cache.set(index, hit);
-      return hit;
+      this.cache.delete(first);
+      this.cache.set(first, hit);
+      return hit.subarray(offset, offset + pageSize);
     }
-    // 相邻表交错取页时，从缺页所在块的首个未缓存页起读，避免反向访问逐页跨端。
-    const sequential = index === 0 || this.cache.has(index - 1);
-    const width = Math.max(1, Math.floor((sequential ? 262144 : 65536) / pageSize));
-    let first = index;
-    const base = index - (index % width);
-    while (first > base && !this.cache.has(first - 1)) first--;
-    const limit = Math.min(pages - first, width);
-    let count = index - first + 1;
-    while (count < limit && !this.cache.has(first + count)) count++;
+    // 顺序扫描一次最多读取 256 KiB，跳过已缓存的后续块。
+    let count = width;
+    if (index === first && (first === 0 || this.cache.has(first - width))) {
+      while (count < 4 * width && first + count < pages && !this.cache.has(first + count))
+        count += width;
+    }
+    count = Math.min(pages - first, count);
     let block: Uint8Array;
     try {
       block = this.source.read(first + 1, count);
@@ -105,15 +107,16 @@ class Arena {
       // 来源的 WAL 已由原生 pager 合成，私有库使用自己的回滚日志。
       block[18] = block[19] = 1;
     }
-    for (let i = 0; i < count; i++)
-      this.cache.set(first + i, new Uint8Array(block.subarray(i * pageSize, (i + 1) * pageSize)));
-    for (const key of this.cache.keys()) {
-      if (this.cache.size * pageSize <= 8 * 1024 * 1024) break;
-      this.cache.delete(key);
+    for (let start = 0; start < count; start += width) {
+      const bytes =
+        count > width ? block.slice(start * pageSize, (start + width) * pageSize) : block;
+      this.cache.set(first + start, bytes);
+      if (this.cache.size > 256) {
+        const oldest = this.cache.keys().next();
+        if (!oldest.done) this.cache.delete(oldest.value);
+      }
     }
-    const page = this.cache.get(index);
-    if (!page) throw new Error("REPLICA_PAGES_INVALID");
-    return page;
+    return block.subarray(offset, offset + pageSize);
   }
 }
 

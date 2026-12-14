@@ -53,6 +53,7 @@ export function mainReplicaStoreOptions(
   | "prepareApply"
   | "deferApply"
   | "readAdmission"
+  | "lateEventPolicy"
   | "metadataStorage"
   | "verificationScope"
 > {
@@ -75,6 +76,49 @@ export function mainReplicaStoreOptions(
   });
   return {
     metadataStorage: 2,
+    lateEventPolicy(event) {
+      const mutations = event.mutations;
+      if (mutations.every(m => m.row.table === "knowledge_ai_insights")) return "independent";
+      if (
+        mutations.every(
+          m =>
+            m.kind === "update" &&
+            Object.keys(m.fields).every(field => {
+              switch (m.row.table) {
+                case "plugin_kv":
+                  return field === "update_time" || field === "value";
+                case "content_ai_meta":
+                  return field === "update_time";
+                case "walk_visits":
+                  return ["last_seen_time", "seen_count", "update_time"].includes(field);
+                default:
+                  return false;
+              }
+            })
+        )
+      )
+        return "update";
+      if (
+        mutations.every(m => {
+          switch (m.row.table) {
+            case "cards":
+            case "contents":
+              return (
+                m.kind === "update" && Object.keys(m.fields).every(field => field === "update_time")
+              );
+            case "content_document_states":
+              return m.kind === "update" && Object.keys(m.fields).every(field => field === "state");
+            case "content_history_versions":
+            case "content_history_resources":
+              return m.kind === "create";
+            default:
+              return false;
+          }
+        })
+      )
+        return "edit";
+      return undefined;
+    },
     verificationScope: () => ports.taskDay?.() ?? localDate(Date.now()),
     localRoots: mainReplicaRootContributor(types, ports.retention ?? {}),
     ...mainReplicaProtocolOptions(),

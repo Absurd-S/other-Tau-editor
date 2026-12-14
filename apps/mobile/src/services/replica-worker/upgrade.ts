@@ -1,3 +1,4 @@
+import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { drainCapturedChanges } from "@tau/database-replication/capture-registration";
 import { openPlanningStorage } from "./storage";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
@@ -41,7 +42,8 @@ import type { WorkerReplicaCalls } from "./protocol";
 export async function upgradeMobileReplica(
   input: WorkerReplicaCalls["upgrade"]["input"],
   transport: ReplicaInvoke,
-  report?: (event: import("@tau/database-replication/diagnostics").ReplicaDiagnosticEvent) => void
+  report?: (event: import("@tau/database-replication/diagnostics").ReplicaDiagnosticEvent) => void,
+  progress?: ReplicaProgressListener
 ) {
   const { scope, anchor } = input;
   const diagnostics = new ReplicaDiagnostics(
@@ -135,7 +137,14 @@ export async function upgradeMobileReplica(
       await capture.planner.close();
     }
     const prepared = await step("prepare-upgrade-file", () =>
-      observeMobileReplicaFileSnapshot(scope, "upgrade", runtime, () => undefined, transport)
+      observeMobileReplicaFileSnapshot(
+        scope,
+        "upgrade",
+        runtime,
+        () => undefined,
+        transport,
+        (completed, total) => progress?.({ stage: "backing-up", completed, total })
+      )
     );
     if (prepared.status !== "snapshot")
       throw new Error("REPLICA_REPLY_INVALID: 升级文件预检未打开");
@@ -167,6 +176,10 @@ export async function upgradeMobileReplica(
         profile.hash === previous.hash
           ? history.previousProfiles
           : [...history.previousProfiles, previous];
+      const materializingUnknown = driver.db
+        .prepare("SELECT 1 FROM replica_unknown_state LIMIT 1")
+        .get();
+      // 捕获完整变化，确保意外业务写入仍由原生拒绝。
       driver.startDelta([
         ...profile.tables.map(table => table.name),
         ...REPLICA_METADATA,
@@ -174,6 +187,10 @@ export async function upgradeMobileReplica(
       ]);
       rememberMainReplicaProfileStep(driver.db, anchor, profile, SCHEMA_REVISION);
       const expandUnknownForInstall = retainNativeUpgradeUnknownRows(driver.db);
+      const options = mainReplicaStoreOptions(policies, {
+        content: mobileContentReplicaProjection,
+      });
+      // 纯元数据升级不能夹带本机投影修复，留给正常开库刷新。
       store = await step("logical-storage-and-profile", () =>
         ReplicaStore.open(
           driver,
@@ -184,9 +201,12 @@ export async function upgradeMobileReplica(
           mobileReplicaCodecs,
           {
             initialization: "resume",
+            upgradeOnly: true,
+            onUpgradeProgress: progress,
             previousProfiles,
             protocolEpoch: REPLICA_VERSION.protocolEpoch,
-            ...mainReplicaStoreOptions(policies, { content: mobileContentReplicaProjection }),
+            ...options,
+            projector: materializingUnknown ? options.projector : undefined,
           }
         )
       );
@@ -198,7 +218,14 @@ export async function upgradeMobileReplica(
       expandUnknownForInstall();
       const output = await spools.create();
       spool = output;
-      await step("export-upgrade-changes", () => driver.writeDelta(bytes => output.write(bytes)));
+      await step("export-upgrade-changes", () => {
+        let completed = 0;
+        driver.writeDelta(bytes => {
+          output.write(bytes);
+          completed += bytes.length;
+          progress?.({ stage: "building", completed });
+        });
+      });
       const changes = output.seal();
       const next = {
         ...scope.configuration,
@@ -223,7 +250,8 @@ export async function upgradeMobileReplica(
               },
             },
           },
-          transport
+          transport,
+          (completed, total) => progress?.({ stage: "installing", completed, total })
         )
       );
       if (typeof token !== "string" || !token)

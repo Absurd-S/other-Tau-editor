@@ -233,7 +233,13 @@ pub(super) fn resume(
         let mut changes =
             replica_native::ChangesetSource::new(&mut file, material.bytes, &material.sha256)?;
         let token =
-            replica_upgrade::commit_stream(db, scope, expected, &material.plan, &mut changes)?;
+            match replica_upgrade::commit_stream(db, scope, expected, &material.plan, &mut changes)
+            {
+                Ok(token) => Some(token),
+                // 已核验的缓存若不符合安装契约，交给当前版本重新规划，避免每次启动重试同一份无效材料。
+                Err(error) if error.starts_with("REPLICA_UPGRADE_INVALID:") => None,
+                Err(error) => return Err(error),
+            };
         for (path, _) in &candidates {
             if verified_file(
                 &path.with_extension("bin"),
@@ -245,7 +251,7 @@ pub(super) fn resume(
                 retire(path);
             }
         }
-        return Ok(Some(token));
+        return Ok(token);
     }
     Ok(None)
 }

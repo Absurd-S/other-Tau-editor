@@ -248,6 +248,7 @@ pub fn run() {
             setting::read_setting_json,
             setting::write_setting_json,
             database::list_databases,
+            database::startup_recovery::startup_recovery,
             database::get_active_database_size,
             database::create_database,
             database::set_active_database,

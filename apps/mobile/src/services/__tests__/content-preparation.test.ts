@@ -666,8 +666,13 @@ it("未确认的历史不会每轮空转，新编辑能唤醒原正文", async (
   const worker = new LocalContentPreparation();
   expect(await worker.flush(context)).toMatchObject([{ contentId: 7, pending: true }]);
   expect(await worker.flush(context)).toEqual([]);
+  // 开启复制后，正文和缓存都可能先于历史确认退出扫描页。
+  io.page.mockResolvedValue({ contentIds: [], after: 0, hasMore: false });
+  io.cachePage.mockResolvedValue({ entries: [], after: "", hasMore: false });
+  worker.changed(7);
   worker.changed(7);
   expect(await worker.flush(context)).toMatchObject([{ contentId: 7, pending: false }]);
+  expect(await worker.flush(context)).toEqual([]);
 });
 
 it("单篇损坏不阻断后续项，停止批次不消费尚未提交的意图", async () => {

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Share2 } from "lucide-react";
+import { ChevronRight, Share2 } from "lucide-react";
 import { Button } from "@tau/ui";
 import { MobileConfirmDialog } from "../components/MobileConfirmDialog";
 import { shareStartupLogs } from "../services/tauri";
@@ -8,11 +8,6 @@ import { parseUpgradeRequiredError } from "@tau/shared/upgrade-prompt";
 import { ErrorScreen } from "../components/ErrorScreen";
 import { mapErrorToMessage } from "../services/errors";
 import { MobileStartupUpgradeCard } from "../features/upgradePrompt/UpgradePromptSheet";
-
-export function StartupLoadingText() {
-  const { t } = useShellI18n();
-  return <p style={{ fontSize: 14, color: "var(--tau-ink-2)" }}>{t("startup.loading")}</p>;
-}
 
 export function StartupCodeFailure({
   code,
@@ -70,7 +65,13 @@ export function StartupFailure({
   );
 }
 
-function ShareStartupLogs({ detail }: { detail: string }) {
+export function ShareStartupLogs({
+  detail,
+  variant = "button",
+}: {
+  detail: string;
+  variant?: "button" | "row";
+}) {
   const { t } = useShellI18n();
   const [state, setState] = useState<"idle" | "confirm" | "sharing" | "failed">("idle");
 
@@ -87,19 +88,53 @@ function ShareStartupLogs({ detail }: { detail: string }) {
 
   return (
     <>
-      <Button
-        variant="ghost"
-        icon={Share2}
-        className="mt-2 min-h-11 rounded-full"
-        disabled={state === "sharing"}
-        onClick={() => setState("confirm")}
-      >
-        {t("startup.shareLogs")}
-      </Button>
-      {state === "failed" && (
-        <p role="status" className="text-danger text-tau-meta mt-2">
-          {t("startup.shareFailed")}
-        </p>
+      {variant === "row" ? (
+        <button
+          type="button"
+          className="setting-row disabled:opacity-50"
+          disabled={state === "sharing"}
+          onClick={() => setState("confirm")}
+        >
+          <span
+            className="bg-hover text-ink-2 grid h-8 w-8 shrink-0 place-items-center rounded-[10px]"
+            aria-hidden="true"
+          >
+            <Share2 size={16} strokeWidth={1.95} />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="text-ink-1 block truncate text-[15px] font-medium">
+              {t("startup.shareLogs")}
+            </span>
+            {state === "failed" && (
+              <span role="status" className="text-danger mt-0.5 block text-[12px] leading-snug">
+                {t("startup.shareFailed")}
+              </span>
+            )}
+          </span>
+          <ChevronRight
+            size={15}
+            strokeWidth={2}
+            className="text-ink-3 shrink-0"
+            aria-hidden="true"
+          />
+        </button>
+      ) : (
+        <>
+          <Button
+            variant="ghost"
+            icon={Share2}
+            className="mt-2 min-h-11 rounded-full"
+            disabled={state === "sharing"}
+            onClick={() => setState("confirm")}
+          >
+            {t("startup.shareLogs")}
+          </Button>
+          {state === "failed" && (
+            <p role="status" className="text-danger text-tau-meta mt-2">
+              {t("startup.shareFailed")}
+            </p>
+          )}
+        </>
       )}
       <MobileConfirmDialog
         open={state === "confirm" || state === "sharing"}

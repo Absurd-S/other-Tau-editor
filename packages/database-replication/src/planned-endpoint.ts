@@ -250,7 +250,8 @@ export class PlannedReplicaEndpoint {
     checkpoint?: ReplicaCheckpoint,
     crashBeforeCommit = false,
     retain = false,
-    progress?: ReplicaProgressListener
+    progress?: ReplicaProgressListener,
+    preserveInput = false
   ): Promise<T> {
     return this.exclusive(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -272,6 +273,7 @@ export class PlannedReplicaEndpoint {
         )
           this.discardCache();
         let driver: ReplicaDriver | undefined = this.#cache?.driver;
+        let prior: ReturnType<ReplicaStore["forkReconciliation"]>;
         let stopNotices: (() => void) | undefined;
         let effects: PlannedReplicaEffects | undefined;
         let retention: PlannedReplicaRetention | undefined;
@@ -360,6 +362,8 @@ export class PlannedReplicaEndpoint {
             ]);
           }
           const { store, token } = this.#cache;
+          // 原生 CAS 失败时，只有写入前的分页副本能接续已核验的本机捕获。
+          if (preserveInput && attempt < 2) prior = store.forkReconciliation(token);
           const notices: ReplicaCommitted[] = [];
           stopNotices = store.onCommitted(change => notices.push(change));
           effects = this.access.effects?.(driver.db);
@@ -392,31 +396,78 @@ export class PlannedReplicaEndpoint {
               sequences,
             });
           const commitAt = Date.now();
-          const appliedToken = staged.changes
-            ? await this.access.stream!.commit({
-                expected: token,
-                changes: staged.changes,
-                sequences,
-              })
-            : undefined;
-          const committed = staged.changes
-            ? { applied: appliedToken !== null, token: appliedToken }
-            : await this.access.request({
+          const submit = async (expected: string) => {
+            try {
+              if (staged.changes) {
+                const installed = await this.access.stream!.commit({
+                  expected,
+                  changes: staged.changes,
+                  sequences,
+                });
+                return installed;
+              }
+              const reply = await this.access.request({
                 command: "commit",
-                expected: token,
+                expected,
                 bytes: staged.bytes!.toString("base64"),
                 sequences,
                 crashBeforeCommit,
               });
+              if (!reply || typeof reply !== "object") throw new Error("手机提交回执无效");
+              if (Reflect.get(reply, "applied") === false) return null;
+              if (Reflect.get(reply, "applied") !== true) throw new Error("手机提交回执无效");
+              const installed = Reflect.get(reply, "token");
+              if (typeof installed !== "string") throw new Error("手机提交缺少事务内核验水位");
+              return installed;
+            } catch (error) {
+              if (preserveInput && String(error).includes("REPLICA_CAPTURE_PENDING:")) return null;
+              throw error;
+            }
+          };
+          let committedToken = await submit(token);
           this.access.check();
-          if (!committed || typeof committed !== "object") throw new Error("手机提交回执无效");
-          if (Reflect.get(committed, "applied") !== true) {
+          if (committedToken === null) {
             this.#staleCommits++;
             this.#trace.emit("commit", "stale", { bytes: length, role: "source" });
+            // 只有原生连续回滚证明可以复用候选。仍以新水位重新执行原子安装。
+            if (preserveInput) {
+              const stamp = await this.access
+                .request({ command: "stamp", previous: token })
+                .catch(error => {
+                  if (String(error).includes("REPLICA_CAPTURE_PENDING:")) return;
+                  throw error;
+                });
+              this.access.check();
+              if (
+                stamp &&
+                typeof stamp === "object" &&
+                Reflect.get(stamp, "rolledBackFrom") === token
+              ) {
+                const next = Reflect.get(stamp, "token");
+                if (typeof next === "string" && next && next !== token)
+                  committedToken = await submit(next);
+                this.access.check();
+              }
+            }
+          }
+          if (committedToken === null) {
             this.discardCache();
+            if (prior?.driver.pages?.valid()) {
+              const original = await ReplicaStore.open(
+                prior.driver,
+                this.configuration,
+                this.policies,
+                undefined,
+                undefined,
+                this.codecs,
+                { ...this.storeOptions, diagnostics: this.#trace, diagnosticRole: "candidate" }
+              );
+              this.#cache = { driver: prior.driver, store: original, token };
+              prior.restore(original);
+              prior = undefined;
+            }
             continue;
           }
-          const committedToken = Reflect.get(committed, "token");
           if (typeof committedToken !== "string") throw new Error("手机提交缺少事务内核验水位");
           acknowledged = true;
           this.#trace.emit("commit", "installed", {
@@ -475,6 +526,7 @@ export class PlannedReplicaEndpoint {
           throw error;
         } finally {
           try {
+            if (prior?.driver.db.open) prior.driver.close();
             effects?.discard();
             stopNotices?.();
             if (driver?.db.open) driver.stopDelta();
@@ -671,6 +723,12 @@ export class PlannedReplicaEndpoint {
   knownPeerRecords(hashes: readonly string[]) {
     return this.mutate(store => store.knownPeerRecords(hashes));
   }
+  receivePeerBatch(records: readonly Uint8Array[]) {
+    if (records.length > 8 || records.some(bytes => bytes.byteLength > 1024 * 1024))
+      throw new Error("REPLICA_PEER_CAPACITY");
+    const frozen = records.map(bytes => new Uint8Array(bytes));
+    return this.mutate(store => frozen.map(bytes => store.receivePeer(bytes)));
+  }
   receivePeer(bytes: Uint8Array) {
     return this.mutate(store => store.receivePeer(bytes));
   }
@@ -700,7 +758,8 @@ export class PlannedReplicaEndpoint {
       undefined,
       false,
       false,
-      progress
+      progress,
+      true
     );
   }
   retentionRoots(target: string) {

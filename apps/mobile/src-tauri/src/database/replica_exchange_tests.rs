@@ -432,3 +432,44 @@ fn diagnostic_reads_preserve_pending_capture_and_reject_writes_and_old_generatio
         pending + 1
     );
 }
+
+#[test]
+fn stamp_proves_only_an_uninterrupted_chain_of_rolled_back_writes() {
+    let (db, scope) = fixture();
+    let previous = replica_commit::token(&db).unwrap();
+    let observe = || {
+        execute(
+            &db,
+            &ReplicaRequest {
+                scope: scope.clone(),
+                request: ReplicaCommand::Stamp {
+                    previous: Some(previous.clone()),
+                },
+            },
+        )
+        .unwrap()
+        .value
+    };
+    for _ in 0..2 {
+        let transaction = capture::transaction(&db).unwrap();
+        transaction
+            .execute("UPDATE facts SET label='temporary'", [])
+            .unwrap();
+        transaction.rollback().unwrap();
+    }
+    assert_eq!(
+        install(&db, &scope, &previous).unwrap().value["applied"],
+        false
+    );
+    let receipt = observe();
+    assert_ne!(receipt["token"], previous);
+    assert_eq!(receipt["rolledBackFrom"], previous);
+    db.execute("UPDATE facts SET label='committed'", []).unwrap();
+    assert!(observe()["rolledBackFrom"].is_null());
+    assert_eq!(
+        install(&db, &scope, receipt["token"].as_str().unwrap())
+            .unwrap()
+            .value["applied"],
+        false
+    );
+}

@@ -237,6 +237,8 @@ it.each(["node", "wasm"] as const)(
         driver.db.prepare("SELECT id AS row_key,baseline FROM replica_rows ORDER BY row_key").all()
       ).toEqual(originalBaseline);
       driver.db.exec("DROP TRIGGER reject_paged_upgrade");
+      // 手机上曾在整个大库核验期间只显示同一个阶段，进度须能对账原始行数和事件数。
+      const progress: import("@tau/database-replication/progress").ReplicaSyncProgress[] = [];
       store = await ReplicaStore.open(
         driver,
         configuration,
@@ -247,6 +249,7 @@ it.each(["node", "wasm"] as const)(
         {
           initialization: "resume",
           previousProfiles: [previous],
+          onUpgradeProgress: value => progress.push(value),
         }
       );
       expect(
@@ -255,6 +258,22 @@ it.each(["node", "wasm"] as const)(
       expect(
         driver.db.prepare("SELECT id AS row_key,baseline FROM replica_rows ORDER BY row_key").all()
       ).toEqual(originalBaseline);
+      for (const [stage, total] of [
+        ["verifying-facts", originalValues.length],
+        ["scanning", originalFrames.length],
+        ["applying", originalFrames.length],
+        ["writing-changes", originalValues.length],
+      ] as const) {
+        const samples = progress.filter(item => item.stage === stage);
+        expect(samples[0]).toMatchObject({ completed: 0, total });
+        expect(samples.at(-1)).toMatchObject({ completed: total, total });
+        if (total > 1)
+          expect(
+            samples.some(
+              ({ completed }) => completed !== undefined && completed > 0 && completed < total
+            )
+          ).toBe(true);
+      }
       const rank = store.profile.tables
         .find(table => table.name === "records")
         ?.fields.find(field => field.columns.includes("rank"));
@@ -1181,3 +1200,123 @@ it("已确认规则路径可扩展新表引用目录，旧目标改绑和引用�
     else if (db.open) db.close();
   }
 });
+
+it("增列升级保留已核验的 JSON 原文，真正脱离同步的修改仍然阻止升级", async () => {
+  // 历史回放会规范化 JSON 格式，直接安装这份物理差异曾导致手机升级失败。
+  for (const diverged of [false, true]) {
+    const driver = new ReplicaDriver();
+    const db = driver.db;
+    const identity = { source: "upgrade-representation", epoch: "epoch", actor: "mobile" };
+    const policies = { records: { codecs: { payload: "json-value@1" } } };
+    const codecs = { "json-value@1": jsonValueReplicaCodec() };
+    db.exec("CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,payload TEXT NOT NULL)");
+    const original = await ReplicaStore.open(
+      driver,
+      identity,
+      policies,
+      undefined,
+      undefined,
+      codecs
+    );
+    const raw = '{ "z": 2, "a": 1 }';
+    original.write(db => db.prepare("INSERT INTO records(payload) VALUES(?)").run(raw));
+    const previous = original.profile;
+    original.close({ keepDatabase: true });
+    db.exec("ALTER TABLE records ADD COLUMN note TEXT");
+    if (diverged) db.exec("UPDATE records SET payload='{}'");
+    const before = db.prepare("SELECT payload FROM records").pluck().get();
+    const queue = db.prepare("SELECT * FROM replica_outbox").all();
+    try {
+      const upgrade = ReplicaStore.open(driver, identity, policies, undefined, undefined, codecs, {
+        previousProfiles: [previous],
+        initialization: "resume",
+      });
+      if (diverged) {
+        await expect(upgrade).rejects.toThrow(/未进入复制事务.*records/);
+        expect(db.prepare("SELECT profile_hash FROM replica_state").pluck().get()).toBe(
+          previous.hash
+        );
+      } else {
+        const store = await upgrade;
+        expect(store.profile.hash).not.toBe(previous.hash);
+        expect(before).toBe(raw);
+        store.close({ keepDatabase: true });
+      }
+      expect(db.prepare("SELECT payload FROM records").pluck().get()).toBe(before);
+      expect(db.prepare("SELECT * FROM replica_outbox").all()).toEqual(queue);
+    } finally {
+      driver.close();
+    }
+  }
+});
+
+it.each(["node", "wasm"] as const)(
+  "%s 移动升级保留已收到但尚未应用的事件，正式重开后才写入业务行",
+  async backend => {
+    // Android 在切换规则后又跑了普通接收，把尚未落库的创建和修改一起装入了升级包。
+    const runtime = backend === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const sender = new ReplicaDriver();
+    const target = runtime?.open() ?? new ReplicaDriver();
+    const sql = "CREATE TABLE cards(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL)";
+    sender.db.exec(sql + ";INSERT INTO cards(label) VALUES('original')");
+    target.db.exec(sql);
+    const identity = { source: "upgrade-inbox", epoch: "epoch", actor: "phone" };
+    const source = await ReplicaStore.open(sender, { ...identity, actor: "desktop" });
+    const phone = await ReplicaStore.open(target, identity, {}, source.checkpoint());
+    try {
+      const previous = phone.profile;
+      source.write(db =>
+        db.exec(
+          "UPDATE cards SET label='changed' WHERE id=1;INSERT INTO cards(label) VALUES('incoming')"
+        )
+      );
+      for (const bytes of source.frames()) expect(await phone.receive(bytes)).toBe("known");
+      const rows = () => target.db.prepare("SELECT label FROM cards ORDER BY id").pluck().all();
+      const packets = () =>
+        target.db
+          .prepare("SELECT id,hex(payload) AS payload FROM replica_events ORDER BY id")
+          .all();
+      const original = packets();
+      expect(original.length).toBeGreaterThan(0);
+      expect(rows()).toEqual(["original"]);
+      phone.close({ keepDatabase: true });
+      target.db.exec("ALTER TABLE cards ADD COLUMN note TEXT");
+      const options = { initialization: "resume" as const, previousProfiles: [previous] };
+      target.startDelta(["cards", "replica_rows", "replica_state"]);
+      const upgraded = await ReplicaStore.open(
+        target,
+        identity,
+        {},
+        undefined,
+        undefined,
+        {},
+        { ...options, upgradeOnly: true }
+      );
+      const changes = target.inspect(target.takeDelta());
+      target.stopDelta();
+      expect(changes.map(change => change.table)).not.toContain("cards");
+      expect(
+        changes.some(change => change.table === "replica_rows" && change.operation === "insert")
+      ).toBe(false);
+      expect(rows()).toEqual(["original"]);
+      expect(packets()).toEqual(original);
+      upgraded.close({ keepDatabase: true });
+      const reopened = await ReplicaStore.open(
+        target,
+        identity,
+        {},
+        undefined,
+        undefined,
+        {},
+        options
+      );
+      reopened.reconcile();
+      expect(rows()).toEqual(["changed", "incoming"]);
+      expect(packets()).toEqual(original);
+      reopened.close({ keepDatabase: true });
+    } finally {
+      source.close();
+      target.close();
+    }
+  }
+);

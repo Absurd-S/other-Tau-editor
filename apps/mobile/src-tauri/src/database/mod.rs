@@ -126,6 +126,7 @@ pub(crate) mod replica_resource_gc;
 pub(crate) mod replica_snapshot;
 pub(crate) mod replica_storage;
 mod schema;
+pub(crate) mod startup_recovery;
 mod search;
 mod sql_query;
 mod sql_snapshot;

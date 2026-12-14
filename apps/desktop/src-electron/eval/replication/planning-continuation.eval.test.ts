@@ -63,8 +63,11 @@ it("批量收件丢确认后按原件恢复，合并遇到并发本机修改仍�
     new Set(frames.map(digest))
   );
   await resumed.receiveBatch(frames, 1);
+  const beforeRace = resumed.diagnostics.snapshots;
   f.raceNextInstall("UPDATE facts SET score=7 WHERE id=1");
   await resumed.reconcile();
+  expect(resumed.diagnostics.staleCommits).toBe(1);
+  expect(resumed.diagnostics.snapshots).toBe(beforeRace);
   expect(f.native.db.prepare("SELECT title,score FROM facts ORDER BY title").all()).toEqual([
     { title: "local", score: 7n },
     { title: "remote", score: 2n },
@@ -506,6 +509,24 @@ async function fixture(
     },
   };
 }
+
+it("批量接收设备声明后重开仍保留有效水位，损坏原包阻断回收", async () => {
+  const f = await fixture();
+  const remote = await f.peer("phone");
+  const watermark = remote.preparePeerWatermark({ schemaRevision: 1, now: 1 });
+  const broken = new TextEncoder().encode("broken peer");
+  expect(await f.endpoint.receivePeerBatch([watermark, broken])).toEqual(["known", "invalid"]);
+  const reopened = await f.openEndpoint();
+  const view = await reopened.peerView();
+  expect(view.devices.find(device => device.actor === "phone")?.state).toBe("active");
+  expect(view.verified).toBe(false);
+  expect(
+    f.native.db
+      .prepare("SELECT payload FROM replica_peer_records WHERE status='invalid'")
+      .pluck()
+      .get()
+  ).toEqual(Buffer.from(broken));
+});
 
 it("规划端物理见证分页保持原检查点字节，来源增量后续读取和冷重开不改写基线", async () => {
   const rules = {

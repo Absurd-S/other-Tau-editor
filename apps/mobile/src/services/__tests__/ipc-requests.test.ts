@@ -16,6 +16,11 @@ import { settleLibraryRequests } from "../ipc-requests";
 import { recordingDocumentKey, recoverRecording } from "../recording";
 import * as replicaUpgrade from "../replica-upgrade";
 import {
+  startupUpgrade,
+  reportUpgradeStep,
+  reportUpgradeProgress,
+} from "../replica-upgrade-progress";
+import {
   bootstrapMobileReplicaWorker,
   createMobileReplicaWorker,
 } from "../replica-worker/endpoint";
@@ -26,6 +31,10 @@ import type {
 } from "../replica-worker/protocol";
 import {
   articleDelete,
+  bootstrapApp,
+  LibraryUpgradeFailure,
+  rememberUpgradeFailure,
+  openRecoveryLibrary,
   collabProjectContent,
   collabResource,
   getContentDetail,
@@ -704,4 +713,74 @@ it("旧准备回调重复释放不能移除后继编辑会话的输入守护", a
     switchDatabase("other", result => setActiveDatabase(result.activeDatabase))
   ).rejects.toThrow("pending successor input");
   expect(activeDatabase()).toBe("preparation-owner");
+});
+
+it("升级失败后清空启动进度，重试不沿用上轮计数或迟到的文件进度", async () => {
+  vi.mocked(invoke).mockRejectedValue(new Error("REPLICA_UPGRADE_REQUIRED: upgrade"));
+  const upgrade = vi
+    .spyOn(replicaUpgrade, "prepareActiveMobileReplicaUpgrade")
+    .mockImplementation(async () => {
+      expect(startupUpgrade.getState().current?.detail).toBeUndefined();
+      reportUpgradeStep("logical-storage-and-profile");
+      reportUpgradeProgress({ stage: "verifying-facts", completed: 32, total: 80 });
+      reportUpgradeProgress({ stage: "backing-up", completed: 512, total: 512 });
+      expect(startupUpgrade.getState().current?.detail).toMatchObject({ completed: 32, total: 80 });
+      throw new Error("upgrade interrupted");
+    });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await expect(bootstrapApp()).rejects.toThrow("upgrade interrupted");
+    expect(startupUpgrade.getState().current).toBeNull();
+  }
+  upgrade.mockRestore();
+});
+
+it("同一构建重开故障库不重复长时间升级，切换失败保留原目标，成功后正常启动普通库", async () => {
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    setItem: (key: string, value: string) => storage.set(key, value),
+    getItem: (key: string) => storage.get(key),
+    removeItem: (key: string) => storage.delete(key),
+  });
+  try {
+    setActiveDatabase("fault.db");
+    let native = "fault.db";
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "bootstrap_app") {
+        if (native === "fault.db") throw new Error("REPLICA_UPGRADE_REQUIRED: pending");
+        return { activeDatabase: native, needsDatabase: false };
+      }
+      if (command === "list_databases") return { activeDatabase: native };
+      if (command === "startup_recovery") {
+        const { payload } = args as {
+          payload: { command: string; database: string; name: string };
+        };
+        if (
+          payload.database !== native ||
+          payload.command !== "switch" ||
+          payload.name !== "local.db"
+        )
+          throw new Error("RECOVERY_UNAVAILABLE");
+        native = payload.name;
+        return native;
+      }
+      throw new Error("unexpected " + command);
+    });
+    rememberUpgradeFailure(native);
+    await expect(bootstrapApp()).rejects.toMatchObject({
+      constructor: LibraryUpgradeFailure,
+      message: "REPLICA_UPGRADE_REQUIRED",
+    });
+    await expect(
+      openRecoveryLibrary(native, "missing.db", undefined, setActiveDatabase)
+    ).rejects.toThrow("RECOVERY_UNAVAILABLE");
+    expect(activeDatabase()).toBe("fault.db");
+    await openRecoveryLibrary(native, "local.db", undefined, setActiveDatabase);
+    expect(activeDatabase()).toBe("local.db");
+    await expect(bootstrapApp()).resolves.toMatchObject({
+      activeDatabase: "local.db",
+      needsDatabase: false,
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

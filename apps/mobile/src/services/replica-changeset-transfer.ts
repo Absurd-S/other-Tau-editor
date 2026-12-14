@@ -223,7 +223,8 @@ export type MobileChangesetTarget =
 export async function transferMobileReplicaChanges(
   scope: MobileCaptureScope,
   input: { expected: string; changes: ReplicaChangesetSource; target: MobileChangesetTarget },
-  transport: ReplicaInvoke
+  transport: ReplicaInvoke,
+  onWrite?: (completed: number, total: number) => void
 ): Promise<string | null> {
   const { changes, ...proposal } = input;
   const opened = await transport<{ id: string }>("replica_changeset_transfer", {
@@ -239,6 +240,7 @@ export async function transferMobileReplicaChanges(
     throw new Error("REPLICA_REPLY_INVALID: 变化流暂存身份无效");
   try {
     const hash = createHash("sha256");
+    onWrite?.(0, changes.byteLength);
     for (let offset = 0; offset < changes.byteLength;) {
       const bytes = changes.read(offset, Math.min(512 * 1024, changes.byteLength - offset));
       if (
@@ -260,6 +262,7 @@ export async function transferMobileReplicaChanges(
       offset += bytes.length;
       if (!reply || reply.offset !== offset)
         throw new Error("REPLICA_REPLY_INVALID: 变化流分片回执不符");
+      onWrite?.(offset, changes.byteLength);
     }
     if (hash.digest("hex") !== changes.sha256)
       throw new Error("REPLICA_CHANGESET_DAMAGED: 变化流摘要不符");

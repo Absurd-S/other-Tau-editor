@@ -104,7 +104,7 @@ export class ReplicaPeers {
   private records(): { record: ReplicaPeerRecord; confirmed: boolean }[] {
     const rows = this.db
       .prepare(
-        "SELECT digest,payload,actor_id,issuer_id,sequence,kind,published FROM replica_peer_records AS r WHERE status='known' AND (kind='retirement' OR sequence=(SELECT MAX(sequence) FROM replica_peer_records WHERE status='known' AND issuer_id=r.issuer_id AND kind='watermark')) ORDER BY issuer_id,sequence,digest"
+        "WITH latest AS (SELECT issuer_id,MAX(sequence) AS watermark FROM replica_peer_records WHERE status='known' AND kind='watermark' GROUP BY issuer_id) SELECT digest,payload,actor_id,issuer_id,sequence,kind,published FROM replica_peer_records LEFT JOIN latest USING(issuer_id) WHERE status='known' AND (kind='retirement' OR sequence=watermark) ORDER BY issuer_id,sequence,digest"
       )
       .all() as {
       digest: string;

@@ -67,6 +67,7 @@ export class MobileReplicaHost {
   private queue: Promise<unknown> = Promise.resolve();
   private session: Session | undefined;
   private controller: AbortController | undefined;
+  private opening?: { suspended: boolean };
   private wanted = false;
   private closed = false;
   private generation = 0;
@@ -471,6 +472,10 @@ export class MobileReplicaHost {
       this.diagnostics.emit("lifecycle", "resume");
       const controller = new AbortController();
       this.controller = controller;
+      // 首次加入可能在开库时访问网络，只有普通自动恢复可保留本机核验。
+      const opening =
+        !manual && !this.registration.options.bootstrap ? { suspended: false } : undefined;
+      this.opening = opening;
       const check = () => {
         if (controller.signal.aborted || this.closed || generation !== this.generation)
           throw new Error("REPLICA_CLOSED: 移动同步会话已暂停");
@@ -491,7 +496,8 @@ export class MobileReplicaHost {
           provider,
           this.diagnostics,
           progress => {
-            if (!controller.signal.aborted) this.publish({ phase: "syncing", progress });
+            if (!controller.signal.aborted && this.wanted)
+              this.publish({ phase: "syncing", progress });
           }
         );
         check();
@@ -560,6 +566,7 @@ export class MobileReplicaHost {
                 })
               )
             : undefined;
+        check();
         const sync = new AutomaticReplicaSync(
           worker.endpoint,
           provider,
@@ -637,7 +644,11 @@ export class MobileReplicaHost {
           collection,
           historyCollection,
         };
-        await sync.start({ foreground: foreground && this.takeForeground() });
+        // 隐藏期间完成的核验等待下一次前台登记与作用域复核，不能在后台启动订阅。
+        if (opening?.suspended) {
+          this.session.suspended = provider.pause();
+          await this.session.suspended;
+        } else await sync.start({ foreground: foreground && this.takeForeground() });
         if (
           this.session?.sync === sync &&
           !controller.signal.aborted &&
@@ -674,6 +685,8 @@ export class MobileReplicaHost {
           });
         if (!this.wanted || this.closed || generation !== this.generation) return;
         throw error;
+      } finally {
+        this.opening = undefined;
       }
     }).catch(async error => {
       if (
@@ -722,13 +735,22 @@ export class MobileReplicaHost {
   }
   suspend(): Promise<void> {
     const session = this.session;
-    if (!session || session.closing || this.needsRecovery || this.recovering) return this.pause();
+    const opening = this.opening;
+    if ((!session && !opening) || session?.closing || this.needsRecovery || this.recovering)
+      return this.pause();
+    const controller = this.controller;
     this.wanted = false;
     clearTimeout(this.releaseTimer);
     this.releaseTimer = setTimeout(() => {
-      if (!this.wanted && this.session === session)
+      if (!this.wanted && this.controller === controller)
         void this.pause().catch(error => this.diagnostics.changed("lifecycle", "stop", {}, error));
     }, 60_000);
+    if (!session) {
+      if (opening) opening.suspended = true;
+      this.publish({ phase: "stopped" });
+      this.diagnostics.emit("lifecycle", "pause", { state: "paused" });
+      return Promise.resolve();
+    }
     session.maintenance?.interrupt();
     return (session.suspended ??= (async () => {
       const stopped = await Promise.allSettled([session.sync.stop(), session.provider.pause()]);

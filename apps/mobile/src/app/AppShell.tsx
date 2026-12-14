@@ -1,4 +1,5 @@
-import { StartupLoadingText } from "./StartupFailure";
+import { LibraryRecovery } from "./LibraryRecovery";
+import { StartupLoading } from "./StartupLoading";
 import { shellT } from "./shell.binding";
 import { cardsTranslator } from "../features/cards/i18n";
 import { waitForMobilePluginReady } from "./plugins/content";
@@ -127,6 +128,7 @@ async function withTimeout<T>(
 type StartupState =
   | { phase: "starting" }
   | { phase: "needs-database" }
+  | { phase: "recovery"; detail: string }
   | { phase: "failed"; code: string; detail: string }
   | { phase: "ready" };
 
@@ -234,7 +236,7 @@ function AppShellInner() {
     [refreshAfterDatabaseChange]
   );
 
-  // 设置与数据库是启动必需项，失败停在启动失败页由用户重试；其余数据失败只提示
+  // 复制升级失败时不挂载写入服务，用户可以转到其他资料库。
   const startup = useMemoizedFn(async () => {
     setStartupState({ phase: "starting" });
     try {
@@ -247,6 +249,10 @@ function AppShellInner() {
     } catch (error) {
       const parsed = parseInvokeError(error);
       console.error(`[app] 启动失败 ${parsed.code}`, error);
+      if (error instanceof tauri.LibraryUpgradeFailure) {
+        setStartupState({ phase: "recovery", detail: error.message });
+        return false;
+      }
       setStartupState({
         phase: "failed",
         code: parsed.code,
@@ -381,8 +387,7 @@ function AppShellInner() {
       } catch (error) {
         if (preparingUpgrade) {
           setStartupState({
-            phase: "failed",
-            code: parseInvokeError(error).code,
+            phase: "recovery",
             detail: String(error ?? "").replace(/^Error:\s*/, ""),
           });
         }
@@ -521,38 +526,7 @@ function AppShellInner() {
     ]
   );
 
-  // 加载态 - 使用内联样式作为后备，确保即使 CSS 未加载也能显示
-  if (startupState.phase === "starting") {
-    return (
-      <main
-        className="bg-page flex min-h-dvh items-center justify-center px-6"
-        style={{
-          display: "flex",
-          minHeight: "100dvh",
-          alignItems: "center",
-          justifyContent: "center",
-          backgroundColor: "var(--tau-bg-page)",
-          padding: "0 24px",
-        }}
-      >
-        <div style={{ textAlign: "center" }}>
-          <div
-            style={{
-              width: 40,
-              height: 40,
-              margin: "0 auto 16px",
-              border: "2px solid var(--tau-line-1)",
-              borderTopColor: "transparent",
-              borderRadius: "50%",
-              animation: "spin 1s linear infinite",
-            }}
-          />
-          <StartupLoadingText />
-        </div>
-        <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
-      </main>
-    );
-  }
+  if (startupState.phase === "starting") return <StartupLoading />;
 
   if (startupState.phase === "needs-database") {
     return (
@@ -572,6 +546,27 @@ function AppShellInner() {
     );
   }
 
+  if (startupState.phase === "recovery") {
+    return (
+      <KeyboardViewportProvider>
+        <LibraryRecovery
+          detail={startupState.detail}
+          onRetry={() => {
+            tauri.rememberUpgradeFailure(null);
+            void startup();
+          }}
+          onOpen={async (database, name, timestamp) => {
+            await tauri.openRecoveryLibrary(database, name, timestamp, selected =>
+              flushSync(() => bootstrap.selectDatabase(selected))
+            );
+            await startup();
+          }}
+          onCreate={handleCreateFirstDatabase}
+        />
+        <ToastViewport />
+      </KeyboardViewportProvider>
+    );
+  }
   if (startupState.phase === "failed") {
     return (
       <StartupCodeFailure

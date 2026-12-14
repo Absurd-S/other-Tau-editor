@@ -561,7 +561,7 @@ export class CapturedSourcePlanner {
         // 观察期间业务仍可写入，只接续原生能证明连续的新增批次。
         if (this.access.openSnapshot && this.#observation) await this.extend();
         const verified = this.#observation?.store.verifiedPageToken;
-        const origin = verified ?? previous;
+        const origin = previous ?? verified;
         if (origin && this.#observation) {
           await this.connectPreviousObservation(origin);
           if (!this.#observation) return { status: "stale", converted: 0 };

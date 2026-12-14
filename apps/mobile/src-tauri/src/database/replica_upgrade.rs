@@ -318,10 +318,22 @@ fn validate_metadata_changes(
                 "replica_unknown_state",
                 "replica_reference_index",
                 "replica_reference_index_state",
+                "replica_reference_targets",
             ]
             .contains(&table)
         {
-            return Err("REPLICA_UPGRADE_INVALID: 升级安装不能覆盖用户事实或原发件".into());
+            let reason = "REPLICA_UPGRADE_INVALID: 升级安装不能覆盖用户事实或原发件";
+            if super::capture_exchange::METADATA.contains(&table)
+                || request
+                    .scope
+                    .configuration
+                    .tables
+                    .iter()
+                    .any(|name| name == table)
+            {
+                return Err(format!("{reason} ({table})"));
+            }
+            return Err(reason.into());
         }
         if !column_names.contains_key(table) {
             let mut query = db
@@ -365,10 +377,12 @@ fn validate_metadata_changes(
             "replica_state" => updates_only(&["profile_hash", "revision", "materialized"]),
             "replica_rows" => {
                 if materializing_unknown && row.operation() == "insert" {
-                    columns
-                        .iter()
-                        .position(|name| name == "baseline")
-                        .is_some_and(|index| row.new_is_null(index))
+                    ["baseline", "baseline_order"].iter().all(|field| {
+                        columns
+                            .iter()
+                            .position(|name| name == field)
+                            .is_some_and(|index| row.new_is_null(index))
+                    })
                 } else if updates_only(&["materialized"]) {
                     true
                 } else if updates_only(&["baseline", "materialized"]) {
@@ -439,6 +453,8 @@ fn validate_metadata_changes(
             "replica_row_origins" => row.operation() == "insert",
             "replica_unknown_state" => materializing_unknown && row.operation() == "delete",
             "replica_reference_index" | "replica_reference_index_state" => true,
+            // 规则切换只能撤销旧索引覆盖标记，新标记必须由本机重新索引后建立。
+            "replica_reference_targets" => row.operation() == "delete",
             "schema_meta" => {
                 row.operation() != "delete"
                     && row.text_key(0).is_some_and(|key| {
@@ -450,7 +466,17 @@ fn validate_metadata_changes(
             _ => false,
         };
         if !allowed {
-            return Err("REPLICA_UPGRADE_INVALID: 升级安装不能覆盖原始材料".into());
+            let operation = row.operation();
+            let fields = columns
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| row.changes_column(*index))
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            return Err(format!(
+                "REPLICA_UPGRADE_INVALID: 升级安装不能覆盖原始材料 ({table} {operation} {fields})"
+            ));
         }
         Ok(())
     };
@@ -921,6 +947,7 @@ mod tests {
             "scope",
             "revision",
             "ambiguous",
+            "invalid_plan",
         ] {
             let directory =
                 std::env::temp_dir().join(format!("tau-upgrade-resume-{}", uuid::Uuid::new_v4()));
@@ -986,18 +1013,21 @@ mod tests {
                     serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
                 value["material"]["plan"]["witness"] = json!("damaged");
                 std::fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
-            } else if fault == "revision" || fault == "ambiguous" {
+            } else if matches!(fault, "revision" | "ambiguous" | "invalid_plan") {
                 let mut value: Value =
                     serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
                 if fault == "revision" {
                     value["material"]["schemaRevision"] =
                         json!(migrator::main_schema_version() + 1);
                 } else {
+                    if fault == "invalid_plan" {
+                        value["material"]["plan"]["profile"]["hash"] = json!("invalid");
+                    }
                     value["material"]["plan"]["protocolEpoch"] = json!(1);
                 }
                 value["sha256"] =
                     json!(super::super::replica_json::canonical_hash(&value["material"]).unwrap());
-                let target = if fault == "revision" {
+                let target = if fault != "ambiguous" {
                     manifest.clone()
                 } else {
                     let target = cache.join(format!("upgrade-{}.json", uuid::Uuid::new_v4()));
@@ -1048,7 +1078,8 @@ mod tests {
                 );
                 assert_eq!(material(&db), retained);
                 assert!(!has_new_column(&db));
-                assert!(manifest.exists() && binary.exists());
+                assert_eq!(manifest.exists(), fault != "invalid_plan");
+                assert_eq!(binary.exists(), fault != "invalid_plan");
             }
             assert_eq!(
                 db.pragma_query_value(None, "integrity_check", |row| row.get::<_, String>(0))
@@ -1473,6 +1504,86 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<capture::CaptureConfiguration>(&configured).unwrap(),
                 input.next
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_upgrade_rejects_inbox_rows_even_when_the_business_write_was_filtered() {
+        let (db, scope) = fixture(true);
+        let (plan, _) = fixture(false);
+        let input = request(&db, scope);
+        let mut session = Session::new(&plan).unwrap();
+        session.attach(Some("replica_rows")).unwrap();
+        plan.execute("INSERT INTO replica_rows(materialized) SELECT materialized FROM replica_rows WHERE id=1",[]).unwrap();
+        let mut bytes = STANDARD.decode(input.bytes).unwrap();
+        session.changeset_strm(&mut bytes).unwrap();
+        let original = material(&db);
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let size = bytes.len() as u64;
+        let mut reader = std::io::Cursor::new(bytes);
+        let mut changes = replica_native::ChangesetSource::new(&mut reader, size, &digest).unwrap();
+        let result = commit_stream(
+            &db,
+            &input.scope,
+            &input.expected,
+            &UpgradePlan {
+                protocol_epoch: None,
+                next: input.next,
+                profile: input.profile,
+                witness: input.witness,
+            },
+            &mut changes,
+        );
+        assert!(result.unwrap_err().contains("REPLICA_UPGRADE_INVALID"));
+        assert!(!has_new_column(&db));
+        assert_eq!(material(&db), original);
+    }
+    #[test]
+    fn upgrade_can_invalidate_but_not_forge_reference_target_coverage() {
+        for invalidate in [false, true] {
+            let (db, scope) = fixture(true);
+            let (plan, _) = fixture(false);
+            let seed = |conn: &Connection| {
+                conn.execute(
+                    "INSERT INTO replica_reference_targets VALUES('home_panel_layout',?1)",
+                    [&scope.configuration.profile_hash],
+                )
+                .unwrap();
+            };
+            if invalidate {
+                seed(&db);
+                seed(&plan);
+            }
+            let mut input = request(&db, scope.clone());
+            let original = material(&db);
+            let mut session = Session::new(&plan).unwrap();
+            session.attach(Some("replica_reference_targets")).unwrap();
+            if invalidate {
+                plan.execute("DELETE FROM replica_reference_targets", [])
+                    .unwrap();
+            } else {
+                seed(&plan);
+            }
+            let mut bytes = STANDARD.decode(&input.bytes).unwrap();
+            session.changeset_strm(&mut bytes).unwrap();
+            input.bytes = STANDARD.encode(bytes);
+            let result = commit(&db, &input);
+            if invalidate {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().contains("REPLICA_UPGRADE_INVALID"));
+                assert_eq!(material(&db), original);
+            }
+            assert_eq!(has_new_column(&db), invalidate);
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM replica_reference_targets",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
             );
         }
     }

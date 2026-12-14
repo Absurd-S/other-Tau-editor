@@ -11,22 +11,35 @@ import { defaultReplicaSyncConfiguration } from "@tau/database-replication/sched
 
 afterEach(() => vi.useRealTimers());
 
-it("短暂隐藏断开网络并复用同库规划，重连补发离线输入，显式暂停释放规划", async () => {
+it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用或释放规划", async phase => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  // Android 启动核验超过一分钟时，短暂隐藏曾导致排队正文每次都从头等待。
+  let markEntered!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => {
+    markEntered = resolve;
+  });
+  const waiting = new Promise<void>(resolve => {
+    release = resolve;
+  });
   const store = await peer();
   const objects = new Map<string, Uint8Array>();
   let closed = false;
   let online = false;
   planning.open
-    .mockImplementationOnce(async () => ({
-      endpoint: store,
-      flushPageReceipt: () => Promise.resolve(),
-      get closed() {
-        return closed;
-      },
-      async close() {
-        closed = true;
-      },
-    }))
+    .mockImplementationOnce(async () => {
+      markEntered();
+      await waiting;
+      return {
+        endpoint: store,
+        flushPageReceipt: () => Promise.resolve(),
+        get closed() {
+          return closed;
+        },
+        async close() {
+          closed = true;
+        },
+      };
+    })
     .mockRejectedValue(new Error("unexpected cold open"));
   const host = new MobileReplicaHost(
     {
@@ -62,10 +75,24 @@ it("短暂隐藏断开网络并复用同库规划，重连补发离线输入，�
     () => undefined
   );
   try {
-    await host.resume();
-    expect(online).toBe(true);
-    await host.suspend();
+    const opening = host.resume();
+    await entered;
+    if (phase !== "已就绪") {
+      const hidden = host.suspend();
+      if (phase === "核验超时") await vi.advanceTimersByTimeAsync(61_000);
+      release();
+      await Promise.all([opening, hidden]);
+    } else {
+      release();
+      await opening;
+      expect(online).toBe(true);
+      await host.suspend();
+    }
     expect(online).toBe(false);
+    if (phase === "核验超时") {
+      expect(closed).toBe(true);
+      return;
+    }
     expect(closed).toBe(false);
     store.write(db => db.exec("INSERT INTO folders(title)VALUES('offline')"));
     const suffix = "/events/" + bytesHash(store.frames().at(-1)!) + ".bin";

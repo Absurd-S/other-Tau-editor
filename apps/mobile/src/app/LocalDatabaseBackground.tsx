@@ -37,6 +37,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
     let disposed = false;
     let worker: import("../services/content-preparation").LocalContentPreparation | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const earlyChanges = new Set<number>();
     let wake = false;
     let failureDelay = 0;
     let task: Promise<void> | undefined;
@@ -54,6 +55,8 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         const { LocalContentPreparation } = await import("../services/content-preparation");
         check();
         worker ??= new LocalContentPreparation();
+        for (const id of earlyChanges) worker.changed(id);
+        earlyChanges.clear();
         const results = await worker.flush(context, check);
         failureDelay = 0;
         const failed = results.filter(result => result.status === "failed");
@@ -86,7 +89,8 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
     };
     const unsubscribe = subscribeContentUpdateAll(({ contentId, sourceId }) => {
       if (sourceId === "local-content-preparation") return;
-      worker?.changed(contentId);
+      if (worker) worker.changed(contentId);
+      else earlyChanges.add(contentId);
       if (!wake && !task) {
         clearTimeout(timer);
         timer = setTimeout(run, 250);

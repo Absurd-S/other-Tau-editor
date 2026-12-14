@@ -244,8 +244,10 @@ it("正式自动传输发布设备水位，稳定重开0 PUT，退役来源的�
   const { AutomaticReplicaSync } = await import("@tau/database-replication/transport");
   const objects = new Map<string, Uint8Array>(),
     puts: string[] = [];
+  const transfers: string[] = [];
   const provider = {
     async get(name: string) {
+      if (name.includes("/peers/")) transfers.push("peer");
       return objects.get(name)?.slice();
     },
     async putImmutable(name: string, bytes: Uint8Array) {
@@ -253,6 +255,7 @@ it("正式自动传输发布设备水位，稳定重开0 PUT，退役来源的�
       if (previous && !Buffer.from(previous).equals(Buffer.from(bytes)))
         throw new Error("immutable conflict");
       objects.set(name, bytes.slice());
+      if (name.includes("/events/")) transfers.push("event");
       puts.push(name);
     },
     async list(prefix: string) {
@@ -298,13 +301,16 @@ it("正式自动传输发布设备水位，稳定重开0 PUT，退役来源的�
   try {
     await syncA.start();
     await syncB.start();
+    // 手机刚加入，桌面端已有确认水位，积压的外机声明不能挡住本地事件。
+    transfers.length = 0;
+    a.write(db => db.exec("INSERT INTO entries(title)VALUES('from desktop')"));
     await syncA.flush();
+    expect(transfers).toContain("peer");
+    expect(transfers[0]).toBe("event");
     expect(syncA.status.peers?.devices.map(device => [device.actor, device.state])).toEqual([
       ["desktop", "active"],
       ["phone", "active"],
     ]);
-    a.write(db => db.exec("INSERT INTO entries(title)VALUES('from desktop')"));
-    await syncA.flush();
     await syncB.flush();
     await syncA.flush();
     expect(right.db.prepare("SELECT title FROM entries").get()).toEqual({ title: "from desktop" });

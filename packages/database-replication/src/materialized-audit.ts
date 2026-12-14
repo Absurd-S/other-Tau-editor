@@ -12,7 +12,7 @@ import type Database from "better-sqlite3";
 import { isReplicaBytes } from "./bytes";
 import { quoteIdentifier } from "./catalog";
 import { ChunkedBlobVerifier } from "./chunked-blobs";
-import type { NativeScalar, ReplicaDriver } from "./driver";
+import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
 import { validateReplicaHierarchies } from "./hierarchy";
 import { LocalRows } from "./local-rows";
 import { bindValue, type IdentityBinding, PhysicalRows } from "./physical";
@@ -60,6 +60,39 @@ export function normalizedMaterializedValues(
     }
   }
   return canonicalJson(table.columns.map(column => values.get(column.name)));
+}
+
+/** 增列会给新字段补入不同的历史时钟。仅当原行和回放行按整组 codec 核对相等时才沿用原编码。 */
+export function equivalentReplicaUpdates(
+  db: Database.Database,
+  profile: ReplicationProfile,
+  codecs: ReplicaCodecs,
+  changes: readonly CapturedRow[]
+): boolean {
+  return changes.every(change => {
+    if (change.operation !== "update") return false;
+    const table = profile.tables.find(table => table.name === change.table);
+    if (!table) return false;
+    const keys = table.primaryKey.map(
+      key => change.oldValues[table.columns.findIndex(column => column.name === key)]
+    );
+    if (keys.some(value => value === undefined)) return false;
+    const original = db
+      .prepare(
+        `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(key => quoteIdentifier(key) + " IS ?").join(" AND ")}`
+      )
+      .get(...keys) as Record<string, NativeScalar> | undefined;
+    if (!original) return false;
+    const before = table.columns.map(column => sqlValue(original[column.name] ?? null));
+    const after = before.map((value, i) => {
+      const next = change.newValues[i];
+      return next === undefined ? value : sqlValue(next);
+    });
+    return (
+      normalizedMaterializedValues(table, codecs, before) ===
+      normalizedMaterializedValues(table, codecs, after)
+    );
+  });
 }
 
 function sameScalar(expected: NativeScalar, actual: NativeScalar) {

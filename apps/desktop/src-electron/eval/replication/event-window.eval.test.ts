@@ -637,3 +637,45 @@ it("尾段重算保留协同文字、仅删除更新、计数集合与记录内�
   expect(warm.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("远端本机");
   equal(warm, cold);
 });
+
+it("正文先到、历史后到时，跨过独立后台事件仍与规范回放收敛", async () => {
+  const checkpoint = await seed();
+  const source = await make(checkpoint, "mobile");
+  const background = await make(checkpoint, "background");
+  const cold = await make(checkpoint, "cold", false);
+  const warm = await peer(checkpoint, ":memory:", "receiver", {
+    storeOptions: {
+      eventWindow: { maxTransactions: 2 },
+      lateEventPolicy(event) {
+        if (event.mutations.every(m => m.row.table === "folders")) return "independent";
+        if (event.mutations.every(m => m.row.table === "notes" && m.kind === "update"))
+          return "update";
+        return undefined;
+      },
+    },
+  });
+  stores.push(warm);
+  source.write(db => db.exec("UPDATE notes SET body='gg'"));
+  source.write(db => db.exec("INSERT INTO folders(title) VALUES('interleaved')"));
+  source.write(db => db.exec("UPDATE notes SET title='published'"));
+  source.registerPublication({ id: "edit", events: ["mobile#1", "mobile#3"] });
+  const [first, other, last] = source.frames();
+  for (let i = 0; i < 10; i++) {
+    background.write(db => db.prepare("INSERT INTO folders(title) VALUES(?)").run(String(i)));
+    if (i === 4) background.write(db => db.exec("UPDATE notes SET title='later'"));
+  }
+  for (const store of [warm, cold]) {
+    await apply(store, [other!, ...background.frames()]);
+    await apply(store, [first!]);
+    expect(store.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("共同正文");
+  }
+  equal(warm, cold);
+  expect(warm.replayDiagnostics.events).toBeLessThan(background.frames().length);
+  for (const store of [warm, cold]) await apply(store, [last!]);
+  equal(warm, cold);
+  expect(warm.replayDiagnostics.events).toBeLessThan(background.frames().length);
+  expect(warm.driver.db.prepare("SELECT title,body FROM notes").get()).toEqual({
+    title: "later",
+    body: "gg",
+  });
+});

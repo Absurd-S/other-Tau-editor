@@ -122,7 +122,9 @@ impl Drop for QueryScope<'_> {
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ReplicaCommand {
-    Stamp,
+    Stamp {
+        previous: Option<String>,
+    },
     Snapshot,
     Query {
         sql: String,
@@ -326,7 +328,14 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
     validate_state(&tx, &input.scope)?;
     let value = match &input.request {
-        ReplicaCommand::Stamp => json!({"token":replica_commit::token(&tx)?}),
+        ReplicaCommand::Stamp { previous } => {
+            let token = replica_commit::token(&tx)?;
+            let rolled_back = previous.as_ref().filter(|before| {
+                super::capture::continuation_batches(before, &token)
+                    .is_some_and(|batches| batches.is_empty())
+            });
+            json!({"token":token, "rolledBackFrom":rolled_back})
+        }
         ReplicaCommand::Snapshot => {
             let pages: i64 = tx
                 .pragma_query_value(None, "page_count", |row| row.get(0))

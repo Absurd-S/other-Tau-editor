@@ -116,6 +116,7 @@ export interface ReplicaEndpoint
     Partial<ReplicaPeerEndpoint>,
     Partial<ReplicaRollupEndpoint>,
     Partial<ReplicaFieldObjects> {
+  receivePeerBatch?(bytes: readonly Uint8Array[]): Promise<readonly ("known" | "invalid")[]>;
   readonly protocolEpoch: number;
   readonly compatibleReadEpochs?: readonly number[];
   schemaMaterial?(): Promise<Uint8Array>;
@@ -1385,7 +1386,10 @@ export class AutomaticReplicaSync {
     if (recovered && this.#replayError) this.#retryAt = undefined;
     if (this.#peers) this.progress({ stage: "checking-remote", detail: "peers" });
     const peerRound = await this.observe("peer-before", () =>
-      this.#peers?.before(index && !index.baseline ? index.names : undefined)
+      this.#peers?.before(
+        index && !index.baseline ? index.names : undefined,
+        () => !this.#running || this.#localQueuedAt !== undefined || this.#remoteWake !== wakeAtList
+      )
     );
     this.#waitingForPreparation ||= peerRound?.canPublish === false;
     let rollupReady = true;
@@ -1660,6 +1664,15 @@ export class AutomaticReplicaSync {
       this.#projectionDay = day;
     }
     this.#backlog = await this.endpoint.backlog();
+    if (peerRound?.finish && this.#peers) {
+      this.#peerView = { ...(await this.#peers.view()), verified: false };
+      const finished = await this.observe("peer-before", peerRound.finish);
+      if (!finished) {
+        this.#dirty = this.#running;
+        return;
+      }
+      peerRound.complete = finished.complete;
+    }
     // 发布组未封口、成员尚未到齐或已有下一轮时，暂不发布中间水位，也不授予回收资格。
     const deferWatermark =
       !maintenance && (this.#dirty || this.#waitingForPreparation || this.#backlog.waiting);

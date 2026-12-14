@@ -15,6 +15,7 @@ interface Entry {
   readonly bytes: number;
 }
 export interface EventWindowSelection {
+  readonly sparse?: boolean;
   readonly events: readonly ReplicaEvent[];
   readonly beforeClock: bigint;
   readonly previousRows: readonly LogicalRow[];
@@ -51,12 +52,17 @@ export class ReplicaEventWindow {
   readonly maxTransactions: number;
   readonly maxBytes: number;
   #entries: Entry[] = [];
+  tail: PublicationTail;
   #bytes = 0;
   #beforeClock = 0n;
   #initialized = false;
   constructor(limits: EventWindowLimits = {}) {
     this.maxTransactions = limits.maxTransactions ?? 32;
     this.maxBytes = limits.maxBytes ?? 8 * 1024 * 1024;
+    this.tail = new PublicationTail({
+      maxTransactions: this.maxTransactions,
+      maxBytes: this.maxBytes,
+    });
     if (
       !Number.isSafeInteger(this.maxTransactions) ||
       this.maxTransactions < 1 ||
@@ -71,7 +77,8 @@ export class ReplicaEventWindow {
   get estimatedBytes(): number {
     return this.#bytes;
   }
-  clear(): void {
+  clear(keepTail = false): void {
+    if (!keepTail) this.tail = new PublicationTail(this.tail.limits);
     this.#entries = [];
     this.#bytes = 0;
     this.#beforeClock = 0n;
@@ -96,7 +103,9 @@ export class ReplicaEventWindow {
     return window;
   }
   fork(): ReplicaEventWindow {
-    return ReplicaEventWindow.restore(this.snapshot());
+    const copy = ReplicaEventWindow.restore(this.snapshot());
+    copy.tail = this.tail.fork();
+    return copy;
   }
   empty(beforeClock?: bigint): ReplicaEventWindow {
     const next = new ReplicaEventWindow(this);
@@ -200,20 +209,105 @@ export class ReplicaEventWindow {
         BigInt(previous.get(event.actor, this.#beforeClock) as bigint | number)
       )
         return;
-    const entries = [...this.#entries];
-    return {
-      events: [...entries.flatMap(entry => entry.events), ...pending],
-      beforeClock: this.#beforeClock,
-      previousRows: entries.flatMap(entry => entry.before.flatMap(([, row]) => (row ? [row] : []))),
-      rewind(rows) {
-        const state = new Map(rows.map(row => [referenceKey(row.ref), row]));
-        for (const entry of [...entries].reverse())
-          for (const [key, row] of entry.before) {
-            if (row) state.set(key, row);
-            else state.delete(key);
-          }
-        return [...state.values()];
-      },
-    };
+    return selectEntries(this.#entries, pending, this.#beforeClock, false);
   }
+}
+
+// 分区策略只允许跳过与迟到写入在事实、引用及约束上均独立的事务。
+export type LateEventPolicy = (
+  event: ReplicaEvent
+) => "independent" | "update" | "edit" | undefined;
+
+export class PublicationTail {
+  readonly #entries = new Map<string, Entry | null>();
+  #bytes = 0;
+  #high = 0n;
+  constructor(readonly limits: Required<EventWindowLimits>) {}
+  fork() {
+    const copy = new PublicationTail(this.limits);
+    for (const [key, entry] of this.#entries) copy.#entries.set(key, entry);
+    copy.#bytes = this.#bytes;
+    copy.#high = this.#high;
+    return copy;
+  }
+  remember(
+    events: readonly ReplicaEvent[],
+    before: ReadonlyMap<string, LogicalRow>,
+    policy: LateEventPolicy
+  ) {
+    const event = events.at(-1);
+    if (!event) return;
+    const clock = BigInt(event.clock);
+    if (clock < this.#high) {
+      this.#entries.clear();
+      this.#bytes = 0;
+      return;
+    }
+    this.#high = clock;
+    if (events.length !== 1) return;
+    const kind = policy(event);
+    const budget = this.limits.maxBytes;
+    if (kind === "independent") this.#entries.set(event.id, null);
+    else if (kind === "update") {
+      const rows = event.mutations.map(m => {
+        const key = referenceKey(m.row);
+        return [key, before.get(key) ?? null] as const;
+      });
+      const bytes = boundedSize({ events, before: rows }, budget);
+      if (bytes > budget) return;
+      this.#entries.set(event.id, { event, events, firstClock: clock, before: rows, bytes });
+      this.#bytes += bytes;
+    } else return;
+    while (this.#entries.size > 1024 || this.#bytes > budget) {
+      const oldest = this.#entries.keys().next().value;
+      if (!oldest) break;
+      this.#bytes -= this.#entries.get(oldest)?.bytes ?? 0;
+      this.#entries.delete(oldest);
+    }
+  }
+  select(
+    db: Database.Database,
+    pending: readonly ReplicaEvent[],
+    cut: bigint,
+    firstIndependent: bigint
+  ): EventWindowSelection | undefined {
+    const tail = db
+      .prepare(
+        "SELECT e.id,e.lamport FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE a.status='applied' AND e.lamport>=? LIMIT 1025"
+      )
+      .all(cut) as { id: string; lamport: bigint }[];
+    for (const row of tail) {
+      const entry = this.#entries.get(row.id);
+      if (entry === undefined || (entry === null && row.lamport >= firstIndependent)) return;
+    }
+    const ids = new Set(tail.map(row => row.id));
+    const entries = [...this.#entries].flatMap(([id, entry]) =>
+      entry && ids.has(id) ? [entry] : []
+    );
+    if (entries.length > this.limits.maxTransactions) return;
+    return selectEntries(entries, pending, cut - 1n, true);
+  }
+}
+
+function selectEntries(
+  entries: readonly Entry[],
+  pending: readonly ReplicaEvent[],
+  beforeClock: bigint,
+  sparse: boolean
+): EventWindowSelection {
+  return {
+    events: [...entries.flatMap(entry => entry.events), ...pending],
+    beforeClock,
+    sparse,
+    previousRows: entries.flatMap(entry => entry.before.flatMap(([, row]) => (row ? [row] : []))),
+    rewind(rows) {
+      const state = new Map(rows.map(row => [referenceKey(row.ref), row]));
+      for (const entry of [...entries].reverse())
+        for (const [key, row] of entry.before) {
+          if (row) state.set(key, row);
+          else state.delete(key);
+        }
+      return [...state.values()];
+    },
+  };
 }
