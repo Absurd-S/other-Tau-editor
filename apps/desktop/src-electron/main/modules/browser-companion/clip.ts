@@ -4,6 +4,7 @@ import { basename } from "node:path";
 import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
 import type Database from "better-sqlite3";
 import sharp from "sharp";
+import type { IContent } from "@/types";
 import type { LibraryFileContext } from "@/commands/contracts/library-storage";
 import { libraryRegistry } from "../../services/library-storage/host";
 import { fileContextForEvent } from "../../services/library-storage/request";
@@ -54,6 +55,7 @@ export interface ClipTask {
   revision?: string;
   contentId?: number;
   webClipId?: number;
+  projectNote?: { document: Pick<IContent, "content" | "contracts">; title: string };
   originalResourcePath?: string;
   committing?: boolean;
   prepared?: boolean;
@@ -469,6 +471,7 @@ export class ClipRendererBridge {
   }
 
   private retainTerminal(task: ClipTask): void {
+    task.projectNote = undefined;
     clearTimeout(task.timer);
     task.timer = setTimeout(() => this.tasks.delete(task.params.taskId), 10 * 60_000);
     task.timer.unref();

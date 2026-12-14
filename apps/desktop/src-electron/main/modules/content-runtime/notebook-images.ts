@@ -1,0 +1,188 @@
+import type Database from "better-sqlite3";
+import type { Descendant } from "slate";
+import { lstat } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
+import log from "electron-log";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
+import { resourceReferenceId, RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
+import { CLIP_IMAGE_MAX_BYTES } from "@tau/shared/browser-companion";
+import databaseModule from "../database";
+import { replicaFilePreparation } from "./file-source-input";
+import { hasReplicaResources } from "./resource-input-guard";
+
+const parser = unified().use(remarkParse);
+const clipImage =
+  /^~\/\.editor\/resources\/[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}\.(?:png|jpe?g|webp|gif|avif)$/i;
+type Image = { url: string; id: string };
+type SavedImages = { source: string; images: Image[]; pending: boolean };
+
+function imageUrls(markdown: string) {
+  const urls = new Set<string>();
+  if (markdown.includes("~/.editor/resources/")) {
+    const visit = (node: { type: string; url?: string; children?: (typeof node)[] }) => {
+      if (node.type === "image" && node.url && clipImage.test(node.url)) urls.add(node.url);
+      node.children?.forEach(visit);
+    };
+    visit(parser.parse(markdown));
+  }
+  return urls;
+}
+
+export async function prepareNotebookImages(
+  db: Database.Database,
+  source: string,
+  markdown: string,
+  check: () => void,
+  uploaded: ReadonlySet<string> | null,
+  previous: Image[] = []
+) {
+  const preparation = replicaFilePreparation(db, check);
+  const images = [...previous];
+  const known = new Set(images.map(image => image.url));
+  let pending = false;
+  for (const url of imageUrls(markdown)) {
+    if (known.has(url) || (uploaded && !uploaded.has(url))) continue;
+    const path = preparation.localPath(url);
+    if (!path) continue;
+    try {
+      preparation.check();
+      const info = await lstat(path);
+      if (!info.isFile() || info.size > CLIP_IMAGE_MAX_BYTES)
+        throw new Error("剪藏图片文件无效或过大");
+      const ref = await preparation.files.importFile(path, preparation.check);
+      images.push({ url, id: resourceReferenceId(ref) });
+    } catch (error) {
+      preparation.check();
+      if (uploaded || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      pending = true;
+    }
+  }
+  return { source, images, pending };
+}
+
+interface ClipRow {
+  id: number;
+  source: string;
+  markdown_images: string | null;
+}
+const clips = `SELECT r.id, COALESCE(r.markdown_resource,r.original_path) AS source,r.markdown_images
+  FROM vibe_learning_resources r
+  WHERE r.resource_type='md' AND r.source_type='remote'
+    AND EXISTS(SELECT 1 FROM entity_lineage l WHERE l.dst_kind='vl-resource' AND l.dst_id=CAST(r.id AS TEXT)
+      AND l.src_kind='web-page' AND l.relation='clipped_from')`;
+
+function saved(row: ClipRow): SavedImages | undefined {
+  if (!row.markdown_images) return;
+  const value: SavedImages = JSON.parse(row.markdown_images);
+  if (value?.source !== row.source || !Array.isArray(value.images)) return;
+  if (
+    value.images.every(
+      image => image && clipImage.test(image.url) && /^[a-f0-9]{64}$/.test(image.id)
+    )
+  )
+    return value;
+}
+
+async function recover(db: Database.Database, name: string, row: ClipRow, content?: string) {
+  const previous = saved(row);
+  if (previous && !previous.pending) return previous;
+  const check = () => {
+    if (!db.open || databaseModule.getDatabase(name) !== db || !hasReplicaResources(db))
+      throw new Error("Notebook 资料库已切换");
+  };
+  check();
+  if (content === undefined) {
+    // 后台仅处理本机已有的剪藏，远端正文在用户打开时再检查。
+    if (
+      !db
+        .prepare("SELECT 1 FROM resource_local_files WHERE blob_id=?")
+        .get(resourceReferenceId(row.source))
+    )
+      return;
+    const bytes = await replicaFilePreparation(db, check).read(row.source, 32 * 1024 * 1024);
+    content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  }
+  const next = await prepareNotebookImages(db, row.source, content, check, null, previous?.images);
+  if (!next.images.length || (next.pending && next.images.length === previous?.images.length))
+    return previous;
+  check();
+  const changed = db.transaction(
+    () =>
+      db
+        .prepare(
+          `UPDATE vibe_learning_resources SET markdown_images=? WHERE id=?
+       AND COALESCE(markdown_resource,original_path)=? AND markdown_images IS ?`
+        )
+        .run(JSON.stringify(next), row.id, row.source, row.markdown_images).changes
+  )();
+  if (changed) return next;
+  const current = db.prepare(`${clips} AND r.id=?`).get(row.id) as ClipRow | undefined;
+  if (current?.source === row.source) return saved(current);
+}
+
+export async function recoverNotebookImages(name: string) {
+  const db = databaseModule.getDatabase(name);
+  if (!db?.open || !hasReplicaResources(db)) return;
+  let after = 0;
+  const select = db.prepare(`${clips} AND r.id>? AND (r.markdown_images IS NULL OR
+    json_extract(r.markdown_images,'$.pending')=1) ORDER BY r.id LIMIT 32`);
+  while (db.open && databaseModule.getDatabase(name) === db && hasReplicaResources(db)) {
+    const rows = select.all(after) as ClipRow[];
+    if (!rows.length) break;
+    for (const row of rows) {
+      after = row.id;
+      if (!row.source.startsWith(RESOURCE_REFERENCE_PREFIX)) continue;
+      try {
+        await recover(db, name, row);
+      } catch {
+        if (!db.open || databaseModule.getDatabase(name) !== db) return;
+        log.warn("[Notebook] 暂时无法补齐剪藏图片，保留原资料", { resourceId: row.id });
+      }
+    }
+    await setImmediate();
+  }
+}
+
+export async function resolveNotebookImages(
+  name: string,
+  id: number,
+  source: string,
+  markdown: string,
+  nodes: Descendant[],
+  truncated: boolean
+) {
+  const db = databaseModule.getDatabase(name);
+  if (
+    !db?.open ||
+    !source.startsWith(RESOURCE_REFERENCE_PREFIX) ||
+    !markdown.includes("~/.editor/resources/")
+  )
+    return;
+  const row = db.prepare(`${clips} AND r.id=?`).get(id) as ClipRow | undefined;
+  if (!row || row.source !== source) return;
+  let binding = saved(row);
+  if (hasReplicaResources(db) && (!binding || binding.pending)) {
+    try {
+      binding = await recover(db, name, row, truncated ? undefined : markdown);
+    } catch {
+      log.warn("[Notebook] 剪藏图片暂不可用，保留正文", { resourceId: id });
+    }
+  }
+  if (!binding?.images.length || !db.open || databaseModule.getDatabase(name) !== db) return;
+  const urls = new Map(
+    binding.images.map(image => [image.url, RESOURCE_REFERENCE_PREFIX + image.id])
+  );
+  // 只替换阅读节点，原 Markdown 与批注、摘录使用的字符偏移保持不变。
+  function visit(node: Descendant) {
+    if (!("children" in node)) return;
+    if (
+      (node.type === "image" || node.type === "inline-image") &&
+      "url" in node &&
+      typeof node.url === "string"
+    )
+      node.url = urls.get(node.url) ?? node.url;
+    node.children.forEach(visit);
+  }
+  nodes.forEach(visit);
+}

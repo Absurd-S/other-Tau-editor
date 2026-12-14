@@ -17,6 +17,8 @@ import { parseClozeTextSegments } from "@tau/shared/flashcard-cloze";
 import type Database from "better-sqlite3";
 import databaseModule from "../database";
 import { broadcastDatabaseChange } from "../database-notifications";
+import type { CreateFlashcardInput } from "@/types";
+import { prepareReplicaQuestionInput } from "../content-runtime/question-input";
 import FlashcardTable from "../tables/flashcard";
 
 function currentDatabase() {
@@ -109,7 +111,9 @@ export function listCompanionFlashcardDecks(): CompanionFlashcardDecksResult {
   };
 }
 
-export function createCompanionFlashcard(raw: unknown): CompanionFlashcardCreateResult {
+export async function createCompanionFlashcard(
+  raw: unknown
+): Promise<CompanionFlashcardCreateResult> {
   const params = (raw ?? {}) as Partial<CompanionFlashcardCreateParams>;
   const text = typeof params.text === "string" ? params.text.trim() : "";
   const url = typeof params.url === "string" ? params.url.trim() : "";
@@ -119,21 +123,20 @@ export function createCompanionFlashcard(raw: unknown): CompanionFlashcardCreate
 
   const db = currentDatabase();
   const connectionId = databaseModule.commandConnection(basename(db.name)).connectionId;
-  if (params.connectionId !== connectionId) throw new Error("资料库已切换，请重新选择闪卡卡组");
+  const check = () => {
+    if (
+      params.connectionId !== connectionId ||
+      !db.open ||
+      databaseModule.getCurrentDatabase() !== db ||
+      databaseModule.commandConnection(basename(db.name)).connectionId !== connectionId
+    )
+      throw new Error("资料库已切换，请重新选择闪卡卡组");
+  };
+  check();
   const decks = FlashcardTable.listDecks(db);
-  let targetDeck =
-    typeof params.deckId === "number" && Number.isSafeInteger(params.deckId)
-      ? (decks.find(d => d.id === params.deckId) ?? null)
-      : (decks[0] ?? null);
-
-  if (!targetDeck) {
-    if (params.deckId !== undefined) throw new Error("闪卡卡组不存在，请重新选择");
-    targetDeck = FlashcardTable.createDeck(db, {
-      name: "伴读闪卡",
-      description: "来自浏览器伴读划词创建的闪卡",
-      emoji: "🌐",
-    });
-  }
+  const selected =
+    params.deckId === undefined ? decks[0] : decks.find(deck => deck.id === params.deckId);
+  if (!selected && params.deckId !== undefined) throw new Error("闪卡卡组不存在，请重新选择");
 
   const mode = params.mode === "reversible" ? "reversible" : params.mode === "qa" ? "qa" : "cloze";
   const contextText =
@@ -142,23 +145,39 @@ export function createCompanionFlashcard(raw: unknown): CompanionFlashcardCreate
       : text;
   const sourceAnchor = resolveWebSourceAnchor(db, url, title, contextText);
 
-  const input = {
-    deckId: targetDeck.id,
-    type: mode === "cloze" ? ("cloze" as const) : ("qa" as const),
+  const input: Omit<CreateFlashcardInput, "deckId"> = {
+    type: mode === "cloze" ? "cloze" : "qa",
     prompt: mode === "cloze" ? buildClozeNodes(contextText, text) : textToPromptNodes(text),
     data: {
       sourceAnchor,
       ...(mode !== "cloze" ? { answer: params.answer?.trim() || contextText } : {}),
     },
-    difficulty: "standard" as const,
+    difficulty: "standard",
   };
-  const cards = FlashcardTable.createFlashcards(db, {
-    cards: expandFlashcardDraft(input, {
-      reversible: mode === "reversible",
-      textToNodes: textToPromptNodes,
-      plainText: () => text,
-    }),
+  const drafts = expandFlashcardDraft(input, {
+    reversible: mode === "reversible",
+    textToNodes: textToPromptNodes,
+    plainText: () => text,
   });
+  const prepared: Omit<CreateFlashcardInput, "deckId">[] = [];
+  for (const draft of drafts)
+    prepared.push(await prepareReplicaQuestionInput(db, "flashcards", draft, false, check));
+  const { targetDeck, cards } = db.transaction(() => {
+    check();
+    const targetDeck = selected
+      ? FlashcardTable.getDeck(db, selected.id)
+      : (FlashcardTable.listDecks(db)[0] ??
+        FlashcardTable.createDeck(db, {
+          name: "伴读闪卡",
+          description: "来自浏览器伴读划词创建的闪卡",
+          emoji: "🌐",
+        }));
+    if (!targetDeck) throw new Error("闪卡卡组不存在，请重新选择");
+    const cards = FlashcardTable.createFlashcards(db, {
+      cards: prepared.map(card => ({ ...card, deckId: targetDeck.id })),
+    });
+    return { targetDeck, cards };
+  })();
   const firstCardId = cards[0].id;
   const createdCount = cards.length;
 

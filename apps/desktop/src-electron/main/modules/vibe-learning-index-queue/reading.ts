@@ -3,6 +3,7 @@ import log from "electron-log";
 import databaseModule from "../database";
 import VibeLearningResourceTable from "../tables/vibe-learning-resource";
 import vibeLearningDBManager, { computeResourceContentHash } from "../vibe-learning-db";
+import { resolveNotebookImages } from "../content-runtime/notebook-images";
 import { readMarkdownLines } from "../vibe-learning-resource-read-utils";
 import {
   compactMarkdownOutline,
@@ -42,6 +43,16 @@ export async function readResourceDocument(
     return { success: false, error: result.error || "读取资料失败" };
   const source = result.content;
   const parsed = await parseMarkdownWithPositions(source, signal);
+  signal?.throwIfAborted();
+  if (result.markdownPath)
+    await resolveNotebookImages(
+      params.mainDbName,
+      params.resourceId,
+      result.markdownPath,
+      source,
+      parsed.content,
+      Boolean(result.truncated)
+    );
   signal?.throwIfAborted();
   return {
     success: true,
@@ -383,6 +394,7 @@ export async function readResourceRange(params: {
   content?: string;
   resourceId?: number;
   resourceName?: string;
+  markdownPath?: string;
   startOffset?: number;
   endOffset?: number;
   totalChars?: number;
@@ -403,6 +415,7 @@ export async function readResourceRange(params: {
     return {
       success: true,
       resourceId: resource.id,
+      markdownPath: resource.markdownPath,
       resourceName: resource.name,
       startOffset: range.start,
       endOffset: range.end,

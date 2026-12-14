@@ -718,6 +718,7 @@ fn prepare_main_schema(
                 "vibe_learning_resources",
                 vec![
                     ("markdown_resource", "TEXT"),
+                    ("markdown_images", "TEXT"),
                     ("source_content_id", "INTEGER"),
                     ("thumbnail_resource", "TEXT"),
                 ],

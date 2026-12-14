@@ -1709,7 +1709,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `vibe_learning_resources`
 
-`source_type`：`local` / `remote` / `note`（`source_content_id` 持有原正文）/ `material`（`source_meta_info.refs` 为摘录 / PDF 标注 / 剪藏）；其他值为在线视频提供方插件 ID。`source_meta_info.originalId` 为类型化来源引用；`thumbnail_resource` 与 `markdown_resource` 分别保留来源缩略图和转换原件，`markdown_path` 仅为本机路径。
+`source_type`：`local` / `remote` / `note`（`source_content_id` 持有原正文）/ `material`（`source_meta_info.refs` 为摘录 / PDF 标注 / 剪藏）；其他值为在线视频提供方插件 ID。`source_meta_info.originalId` 为类型化来源引用；`thumbnail_resource` 与 `markdown_resource` 分别保留来源缩略图和转换原件，`markdown_path` 仅为本机路径。`markdown_images` 保存网页剪藏正文对应的图片引用，images[].id 指向 resource_blobs。
 
 | 字段                  | SQLite 定义                         |
 | --------------------- | ----------------------------------- |
@@ -1730,6 +1730,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `source_type`         | `TEXT`                              |
 | `source_meta_info`    | `TEXT`                              |
 | `transcript_segments` | `TEXT`                              |
+| `markdown_images`     | `TEXT`                              |
 
 ### `vl_note`
 

@@ -64,16 +64,51 @@ import { batchImportToNotebook } from "../../main/modules/browser-companion/note
 import { prepareClipTask, saveClipTask } from "../../main/modules/browser-companion/clip-save";
 import type { ClipTask } from "../../main/modules/browser-companion/clip";
 import ResourceTable from "../../main/modules/tables/vibe-learning-resource";
-import { readMarkdownContent } from "../../main/modules/vibe-learning-index-queue/reading";
+import {
+  readMarkdownContent,
+  readResourceDocument,
+} from "../../main/modules/vibe-learning-index-queue/reading";
 vi.mock("../../main/modules/vibe-learning-index-queue", () => ({
   default: { addTask: () => ({ accepted: true }) },
 }));
 vi.mock("../../main/services/content-execution", () => ({
   contentExecutor: {
-    execute: async (request: { input: { nodes: unknown } }) => ({ content: request.input.nodes }),
+    execute: async (
+      request:
+        | { input: { nodes: import("slate").Descendant[] } }
+        | { operation: "parse-with-positions"; markdown: string }
+    ) => {
+      if ("markdown" in request) {
+        const { importFromMarkdownWithPositions } = await import("@/utils/markdown");
+        const { content, positionMap } = importFromMarkdownWithPositions(request.markdown);
+        return { content, mappings: positionMap.getMappings() };
+      }
+      const { ContentPluginRegistry } = await import("@tau/plugins/content");
+      const { flashcardBlankElementDefinition } = await import("@tau/db-schema/flashcard-content");
+      const catalog = await new ContentPluginRegistry().prepareElementContracts([
+        { id: "tau.paragraph", elements: [{ type: "paragraph", kind: "block", dataVersion: 1 }] },
+        {
+          id: "tau.image",
+          elements: [
+            {
+              type: "image",
+              kind: "block",
+              isVoid: true,
+              dataVersion: 1,
+              resources: [{ path: "url", kind: "image" }],
+            },
+          ],
+        },
+        { id: "host.flashcard-blank", elements: [flashcardBlankElementDefinition] },
+      ]);
+      return catalog.createDocument(request.input.nodes);
+    },
   },
 }));
-import { importPdf } from "../../main/modules/browser-companion/handoff";
+import ProjectTable from "../../main/modules/tables/project";
+import { createCompanionFlashcard } from "../../main/modules/browser-companion/flashcards";
+import { recoverNotebookImages } from "../../main/modules/content-runtime/notebook-images";
+import { importPdf, importVideo } from "../../main/modules/browser-companion/handoff";
 import { fetchMediaStream } from "../../main/services/online-video-stream-request";
 vi.mock("../../main/services/online-video-stream-request", () => ({ fetchMediaStream: vi.fn() }));
 vi.mock("../../main/modules/browser-companion/handoff-navigation", () => ({
@@ -266,6 +301,118 @@ it("缺目标的旧发布账目和缺原件的排除意图原样进入首次基�
   expect(right.db.prepare("SELECT * FROM resource_blobs").all()).toEqual([]);
 });
 
+it("伴侣新建带离线图片的项目、文章、卡片与视频笔记时保全附件，项目失败不留下空条目", async () => {
+  const path = pathFor("companion-images");
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const left = await fullPeer(path, "left", provider);
+  const right = await fullPeer(path, "right", provider, left.store.checkpoint());
+  host.directory = left.directory;
+  const db = left.db;
+  const projectId = ProjectTable.createProject(db, {
+    title: "来源",
+    desc: [],
+    children: [],
+    archived: false,
+    pinned: false,
+  }).id;
+  const url = "https://example.test/web";
+  const file = randomUUID() + ".png";
+  const local = "~/.editor/resources/" + file;
+  const bytes = await sharp({ create: { width: 2, height: 3, channels: 3, background: "#234567" } })
+    .png()
+    .toBuffer();
+  writeFileSync(join(left.directory, "resources", file), bytes);
+  const nodes = [{ type: "image", url: local, children: [{ type: "formatted", text: "" }] }];
+  const clip = async (target: "project" | "article" | "card") => {
+    const task: ClipTask = {
+      owner: "owner",
+      senderId: 1,
+      time: 1,
+      notify: () => undefined,
+      context: {
+        databaseName: "left",
+        connectionId: "left",
+        locationId: "left",
+        directory: left.directory,
+        home: path,
+      },
+      params: {
+        taskId: randomUUID(),
+        contextId: "ctx",
+        url,
+        title: "page",
+        html: "<p>test</p>",
+        target,
+        engine: "smart",
+        projectId,
+        imageMap: { "https://example.test/image.png": local },
+      },
+    };
+    await prepareClipTask(task, nodes);
+    await saveClipTask(task, nodes, "");
+  };
+  left.store.driver.db.exec(
+    "CREATE TEMP TRIGGER reject_web_clip BEFORE INSERT ON web_clip BEGIN SELECT RAISE(ABORT,'clip failure'); END"
+  );
+  await expect(clip("project")).rejects.toThrow("clip failure");
+  for (const table of ["web_link", "project_item", "web_note"])
+    expect(db.prepare(`SELECT id FROM ${table}`).all()).toEqual([]);
+  left.store.driver.db.exec("DROP TRIGGER reject_web_clip");
+  for (const target of ["project", "article", "card"] as const) await clip(target);
+  await importVideo({ url: url + ".mp4", projectId, connectionId: "left", noteNodes: nodes });
+  for (const id of db.prepare("SELECT id FROM contents").pluck().all() as number[])
+    await prepareAndClose(left, id);
+  for (const side of [left, right]) await side.sync.start();
+  for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  for (const table of ["web_clip", "web_note", "articles", "cards", "video_note_item"]) {
+    const id = right.db.prepare(`SELECT content_id FROM ${table}`).pluck().get();
+    if (typeof id !== "number") throw new Error("未收到正文 " + table);
+    const image = ContentTable.getContentById(right.db, id)?.content[0];
+    if (!image || !("url" in image) || typeof image.url !== "string")
+      throw new Error("未收到图片 " + table);
+    const received = await right.files.resolve(image.url);
+    if (!received) throw new Error("缺少图片 " + table);
+    expect(readFileSync(received)).toEqual(bytes);
+  }
+}, 30000);
+
+it("划词闪卡在同步库中保留挖空题面和双向答案", async () => {
+  const path = pathFor("companion-cards");
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const side = await fullPeer(path, "left", provider);
+  const receiver = await fullPeer(path, "right", provider, side.store.checkpoint());
+  host.directory = side.directory;
+  const input = {
+    url: "https://example.test/term",
+    text: "term",
+    answer: "meaning",
+    connectionId: "left",
+  };
+  for (const mode of ["cloze", "qa", "reversible"]) {
+    const result = await createCompanionFlashcard({ ...input, mode });
+    const row = side.db
+      .prepare("SELECT prompt,data FROM flashcards WHERE id=?")
+      .get(result.cardId) as { prompt: string; data: string };
+    expect(row.prompt).toContain("term");
+    if (mode === "cloze") expect(row.prompt).toContain("flashcard-blank");
+    else expect(JSON.parse(row.data).answer).toBe("meaning");
+  }
+  await side.sync.start();
+  await side.sync.flush();
+  await receiver.sync.start();
+  await receiver.sync.flush();
+  expect(
+    receiver.db
+      .prepare("SELECT prompt FROM flashcards WHERE json_extract(data,'$.answer')='term'")
+      .pluck()
+      .get()
+  ).toContain("meaning");
+});
+
 it("Notebook 剪藏旧库登记复用现存正文，文件缺失时保留资料且重复登记不重写", async () => {
   const directory = pathFor("notebook-legacy");
   const db = new Database(join(directory, "main.db"));
@@ -320,15 +467,29 @@ it("Notebook 剪藏在同步库批量保存后可单篇更新，接收端按需�
   const right = await fullPeer(path, "right", provider, left.store.checkpoint());
   host.directory = left.directory;
   const url = "https://example.test/article";
+  const legacyFile = randomUUID() + ".png";
+  const legacyUrl = "~/.editor/resources/" + legacyFile;
+  const legacyBytes = await sharp({
+    create: { width: 1, height: 4, channels: 3, background: "#403045" },
+  })
+    .png()
+    .toBuffer();
   const { notebookId } = await batchImportToNotebook({
     connectionId: "left",
     newNotebookTitle: "调研",
     openInTau: false,
     pages: [
       { url, title: "A", markdown: "旧正文" },
-      { url: url + "/b", title: "B", markdown: "另一篇" },
+      { url: url + "/b", title: "B", markdown: "另一篇\n\n![原图](" + legacyUrl + ")" },
     ],
   });
+  // 模拟旧版已同步正文、图片仍留在原设备的资料。
+  left.db
+    .prepare("UPDATE vibe_learning_resources SET markdown_images=NULL WHERE name='B.md'")
+    .run();
+  await recoverNotebookImages("left");
+  writeFileSync(join(left.directory, "resources", legacyFile), legacyBytes);
+  await recoverNotebookImages("left");
   const original = ResourceTable.getAllResources(left.db).find(row => row.name === "A.md");
   if (!original) throw new Error("批量导入未保存首篇资料");
   const originalFile = await left.files.resolve(original.originalPath);
@@ -365,12 +526,19 @@ it("Notebook 剪藏在同步库批量保存后可单篇更新，接收端按需�
     "# 新正文"
   );
   expect(saved.entityId).toBe(original.id);
+  const imageName = randomUUID() + ".png";
+  const imageUrl = "~/.editor/resources/" + imageName;
+  const bytes = await sharp({ create: { width: 3, height: 3, channels: 3, background: "#385621" } })
+    .png()
+    .toBuffer();
+  writeFileSync(join(left.directory, "resources", imageName), bytes);
   const fresh: ClipTask = {
     ...task,
     prepared: false,
     params: {
       ...task.params,
       taskId: "fresh",
+      imageMap: { "https://example.test/image.png": imageUrl },
       url: url + "/c",
       title: "C",
       updateEntityId: undefined,
@@ -380,7 +548,7 @@ it("Notebook 剪藏在同步库批量保存后可单篇更新，接收端按需�
   await saveClipTask(
     fresh,
     [{ type: "paragraph", children: [{ type: "formatted", text: "单篇" }] }],
-    "单篇剪藏"
+    "单篇剪藏\n\n![图](" + imageUrl + ")"
   );
   await left.sync.start();
   await left.sync.flush();
@@ -399,6 +567,22 @@ it("Notebook 剪藏在同步库批量保存后可单篇更新，接收端按需�
       projectId: row.projectId,
       resourceId: row.id,
     });
+    if (name !== "A.md" && result.content) {
+      const document = await readResourceDocument({
+        mainDbName: "right",
+        projectId: row.projectId,
+        resourceId: row.id,
+        requestId: randomUUID(),
+      });
+      if (!document.success) throw new Error(document.error);
+      expect(document.source).toBe(result.content);
+      const node = document.content.find(item => "type" in item && item.type === "image");
+      if (!node || !("url" in node) || typeof node.url !== "string")
+        throw new Error("没有图片引用");
+      const image = await right.files.resolve(node.url);
+      if (!image) throw new Error("缺少 Markdown 图片");
+      expect(readFileSync(image)).toEqual(name === "C.md" ? bytes : legacyBytes);
+    }
     expect(result.content).toContain(text);
     const file = await right.files.resolve(row.originalPath);
     if (!file) throw new Error(`接收端缺少剪藏原件 ${name}`);

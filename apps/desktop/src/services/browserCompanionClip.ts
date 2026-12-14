@@ -39,7 +39,7 @@ export function clipNodes(markdown: string, imageMap?: Record<string, string>): 
     for (const node of items) {
       if ("children" in node) {
         const image = node as unknown as { type: string; url?: string; src?: string };
-        if (image.type === "image") {
+        if (image.type === "image" || image.type === "inline-image") {
           if (image.url && imageMap?.[image.url]) image.url = imageMap[image.url];
           if (image.src && imageMap?.[image.src]) image.src = imageMap[image.src];
         }
@@ -141,8 +141,7 @@ async function execute(
     if (!quickMarkdown) throw new Error(clipText("empty"));
     return { status: "done", archive: (await save(quickMarkdown)).archive };
   }
-  if (params.target === "project") {
-    if (!prepared.projectItemId) throw new Error(clipText("failed"));
+  if (params.target === "project" && prepared.projectItemId) {
     const projectItemId = prepared.projectItemId;
     let lastEmit = 0;
     const offProgress = webClipTaskRunner.onProgress(data => {

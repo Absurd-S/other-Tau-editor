@@ -361,7 +361,18 @@ class DatabaseModule implements Module {
     (name, progress) => broadcastDatabaseChange("database:replica-progress", name, { progress })
   );
 
+  private scheduleNotebookImages(name: string) {
+    const db = this.databases.get(name);
+    if (!db?.open || !this.replicaHost.includes(name, "vibe_learning_resources")) return;
+    void import("./content-runtime/notebook-images")
+      .then(({ recoverNotebookImages }) => {
+        if (this.databases.get(name) === db && db.open) return recoverNotebookImages(name);
+      })
+      .catch(error => log.warn("[Notebook] 旧剪藏图片准备未完成", error));
+  }
+
   private installReplicaDerivedSubscriptions() {
+    this.onDatabaseConnected(name => this.scheduleNotebookImages(name));
     onReplicaTablesChanged(["pdfs", "resource_local_files"], async name => {
       const db = this.databases.get(name);
       if (!db?.open) return;
@@ -483,14 +494,14 @@ class DatabaseModule implements Module {
       set: (next, signal) => this.changeReplicaControl(name, next, check, signal),
     });
   }
-  private changeReplicaControl(
+  private async changeReplicaControl(
     name: string,
     request: MainReplicaControlRequest,
     check: () => void,
     signal?: AbortSignal
   ) {
     const context = this.replicaControlContext(name, check);
-    return setDesktopReplicaControl({
+    const result = await setDesktopReplicaControl({
       ...context,
       signal,
       request,
@@ -504,6 +515,8 @@ class DatabaseModule implements Module {
           errorName: error instanceof Error ? error.name : "Error",
         }),
     });
+    if (request.enabled && request.activationId) this.scheduleNotebookImages(context.name);
+    return result;
   }
   replicaResourceContext(name: string) {
     return resourceContextForLocation(libraryRegistry.location(name));

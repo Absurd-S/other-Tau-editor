@@ -40,6 +40,7 @@ import databaseModule from "../database";
 import ContentTable from "../tables/content";
 import { replicaDatabaseProfile } from "../database-replication/managed";
 import { prepareReplicaBytes } from "../database-replication/resource-source";
+import { prepareReplicaContentInput } from "../content-runtime/resource-input";
 import { replicaFilePreparation } from "../content-runtime/file-source-input";
 import { preparePdfSnapshot } from "../content-runtime/pdf-input";
 import PdfTable from "../tables/pdf";
@@ -560,10 +561,14 @@ export async function importVideo(raw: unknown): Promise<VideoImportResult> {
         node => (node as { type?: string }).type === "paragraph" && isBlankNode(node)
       );
       if (nonEmpty) {
-        preparedNote = (await contentExecutor.execute({
+        const document = (await contentExecutor.execute({
           operation: "prepare-content",
           input: { nodes: structuredClone(params.noteNodes) as never },
         })) as Pick<IContent, "content" | "contracts">;
+        preparedNote = await prepareReplicaContentInput(db, document, () => {
+          assertConnection(db, connectionId);
+          libraryRegistry.location(basename(db.name), location.locationId);
+        });
       }
     }
 

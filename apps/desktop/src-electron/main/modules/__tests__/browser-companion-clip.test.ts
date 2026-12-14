@@ -144,7 +144,7 @@ it("非法笔记和伪造图片在业务写入前拒绝，原连接被替换后�
   expect(db.prepare("SELECT COUNT(*) FROM cards").pluck().get()).toBe(0);
 });
 
-const paragraph = (text: string) => [
+const paragraph = (text: string): import("slate").Descendant[] => [
   { type: "paragraph", children: [{ type: "formatted", text }] },
 ];
 const taskFor = (target: ClipStartParams["target"], updateEntityId?: number): ClipTask => ({
@@ -224,6 +224,33 @@ it.each(["article", "card", "project", "notebook"] as const)(
     expect(WebPageTable.listSites(db)).toEqual([]);
   }
 );
+
+it("旧项目网页只有随附笔记时，重新剪藏补回正文并保留原条目和笔记", async () => {
+  db.exec(`
+    INSERT INTO project(id,title,children,create_time,update_time) VALUES (1,'A','[7]',1,1);
+    INSERT INTO project_item(id,title,children,parents,projects,ref_type,ref_id,project_item_type,create_time,update_time)
+      VALUES(7,'Page','[]','[]','[1]','web-link',3,'web-view',1,1);
+  `);
+  db.prepare(
+    "INSERT INTO web_link(id,title,url,source_type,create_time,update_time) VALUES(3,'Page',?,'remote',1,1)"
+  ).run(params.url);
+  const noteId = ContentTable.createContent(db, { content: paragraph("旧笔记") });
+  db.prepare(
+    "INSERT INTO web_note(project_item_id,content_id,title,create_time,update_time) VALUES(7,?,'note',1,1)"
+  ).run(noteId);
+  const task = taskFor("project", 7);
+  await prepareClipTask(task, []);
+  const archive = await saveClipTask(task, paragraph("补回的正文"), "补回的正文");
+  expect(archive.entityId).toBe(7);
+  expect(
+    db.prepare("SELECT content_id FROM web_note WHERE project_item_id=7").pluck().all()
+  ).toEqual([noteId]);
+  const body = db
+    .prepare("SELECT content_id FROM web_clip WHERE url=?")
+    .pluck()
+    .get(params.url) as number;
+  expect(ContentTable.getContentById(db, body)?.content).toEqual(paragraph("补回的正文"));
+});
 
 it("更新目标在生成期间删除时不复活、不另建且不写入其他库", async () => {
   const created = taskFor("card");

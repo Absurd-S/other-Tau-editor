@@ -419,6 +419,7 @@ function prepareMainSchema(
           "vibe_learning_resources",
           [
             ["markdown_resource", "TEXT"],
+            ["markdown_images", "TEXT"],
             ["source_content_id", "INTEGER"],
             ["thumbnail_resource", "TEXT"],
           ],

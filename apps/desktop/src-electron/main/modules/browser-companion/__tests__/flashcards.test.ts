@@ -42,20 +42,32 @@ const request = () => ({
   title: "来源",
 });
 
-it.each(["切库", "重连"])("选择卡组后%s，旧连接请求不写入任何卡片", action => {
+it.each(["切库", "重连"])("选择卡组后%s，旧连接请求不写入任何卡片", async action => {
   const input = request();
   if (action === "切库") state.current = second;
   state.connectionId = "new-connection";
-  expect(() => createCompanionFlashcard(input)).toThrow("资料库已切换");
+  await expect(createCompanionFlashcard(input)).rejects.toThrow("资料库已切换");
   for (const db of [first, second])
     expect(db.prepare("SELECT COUNT(*) AS n FROM flashcards").get()).toEqual({ n: 0 });
-  const created = createCompanionFlashcard(request());
+  const created = await createCompanionFlashcard(request());
   expect(created.deckName).toBe(action === "切库" ? "B 的卡组" : "A 的卡组");
 });
 
-it("指定卡组删除后拒绝创建，不另建默认卡组", () => {
+it("指定卡组删除后拒绝创建，不另建默认卡组", async () => {
   const input = request();
   FlashcardTable.deleteDeck(first, input.deckId);
-  expect(() => createCompanionFlashcard(input)).toThrow("卡组不存在");
+  await expect(createCompanionFlashcard(input)).rejects.toThrow("卡组不存在");
+  expect(FlashcardTable.listDecks(first)).toEqual([]);
+});
+
+it("首张闪卡保存失败时回滚默认卡组", async () => {
+  const input = request();
+  FlashcardTable.deleteDeck(first, input.deckId);
+  first.exec(
+    "CREATE TEMP TRIGGER reject_card BEFORE INSERT ON flashcards BEGIN SELECT RAISE(ABORT,'card write failed'); END"
+  );
+  await expect(createCompanionFlashcard({ ...input, deckId: undefined })).rejects.toThrow(
+    "card write failed"
+  );
   expect(FlashcardTable.listDecks(first)).toEqual([]);
 });

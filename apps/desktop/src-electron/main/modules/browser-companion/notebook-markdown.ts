@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { toLibraryResourceReference } from "@tau/shared/resource-path";
+import { prepareNotebookImages } from "../content-runtime/notebook-images";
 import { replicaFilePreparation } from "../content-runtime/file-source-input";
 import { replicaDatabaseProfile } from "../database-replication/managed";
 import { prepareReplicaBytes } from "../database-replication/resource-source";
@@ -12,6 +13,7 @@ export interface NotebookMarkdown {
   originalPath: string;
   markdownPath: string;
   fileSize: number;
+  images?: string;
 }
 
 export async function prepareNotebookMarkdown(
@@ -19,7 +21,8 @@ export async function prepareNotebookMarkdown(
   directory: string,
   content: string,
   check: () => void,
-  writtenPaths: string[]
+  writtenPaths: string[],
+  imageMap?: Record<string, string>
 ): Promise<NotebookMarkdown> {
   check();
   const fileSize = Buffer.byteLength(content);
@@ -28,7 +31,19 @@ export async function prepareNotebookMarkdown(
       Buffer.from(content),
       replicaFilePreparation(db, check)
     );
-    return { originalPath: reference, markdownPath: reference, fileSize };
+    const images = await prepareNotebookImages(
+      db,
+      reference,
+      content,
+      check,
+      new Set(Object.values(imageMap ?? {}))
+    );
+    return {
+      originalPath: reference,
+      markdownPath: reference,
+      fileSize,
+      images: JSON.stringify(images),
+    };
   }
 
   const markdownPath = `resources/clip-${randomUUID()}.md`;
@@ -70,7 +85,8 @@ export function saveNotebookMarkdown(
       fileSize,
       markdownPath: managed ? null : markdownPath,
     },
-    managed ? originalPath : null
+    managed ? originalPath : null,
+    file.images ?? null
   );
   if (!saved) throw new Error("Notebook 资料已删除，请刷新后重试");
   return id;

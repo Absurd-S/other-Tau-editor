@@ -10,6 +10,7 @@ import {
 } from "./notebook-markdown";
 import { libraryRegistry } from "../../services/library-storage/host";
 import { contentExecutor } from "../../services/content-execution";
+import { prepareReplicaContentInput } from "../content-runtime/resource-input";
 import ContentTable from "../tables/content";
 import { replaceContent } from "../tables/content-replacement";
 import ArticleTable from "../tables/article";
@@ -60,66 +61,59 @@ const existingContentId = (task: ClipTask): number | undefined => {
     : CardTable.getCardById(db, p.updateEntityId)?.contentId;
 };
 
-/** 校验和笔记准备先于创建；项目网页立即可见，解析产物稍后独立提交。 */
+function createProjectPage(db: ReturnType<typeof taskDatabase>, p: ClipTask["params"]) {
+  const link = WebLinkTable.create(db, {
+    title: p.title || p.url,
+    url: p.url,
+    sourceType: "remote",
+  });
+  const item = {
+    title: p.title || p.url,
+    content: [],
+    children: [],
+    refType: "web-link",
+    refId: link.id,
+    projectItemType: EProjectItemType.WebView,
+    count: 0,
+    whiteboardContentId: 0,
+  };
+  const created = p.parentProjectItemId
+    ? ProjectTable.addChildProjectItem(db, p.parentProjectItemId, item)?.[1]
+    : ProjectTable.addRootProjectItem(db, requiredId(p.projectId), item)[1];
+  if (!created) throw new Error("创建项目网页失败");
+  return created.id;
+}
+
 export async function prepareClipTask(task: ClipTask, noteNodes: unknown, noteTitle?: string) {
   if (task.prepared) return { projectItemId: task.projectItemId };
-  const note =
-    task.params.target === "project" && Array.isArray(noteNodes) && noteNodes.length
-      ? await prepare(noteNodes)
-      : undefined;
   const db = taskDatabase(task);
-  assertClipTarget(db, task.params);
-  if (task.event?.type === "error") throw new Error("剪藏任务已结束");
-  db.transaction(() => {
-    const p = task.params;
-    if (p.target === "project") {
-      let id = p.updateEntityId;
-      if (!id) {
-        const link = WebLinkTable.create(db, {
-          title: p.title || p.url,
-          url: p.url,
-          sourceType: "remote",
-        });
-        const item = {
-          title: p.title || p.url,
-          content: [],
-          children: [],
-          refType: "web-link",
-          refId: link.id,
-          projectItemType: EProjectItemType.WebView,
-          count: 0,
-          whiteboardContentId: 0,
-        };
-        const created = p.parentProjectItemId
-          ? ProjectTable.addChildProjectItem(db, p.parentProjectItemId, item)?.[1]
-          : ProjectTable.addRootProjectItem(db, requiredId(p.projectId), item)[1];
-        if (!created) throw new Error("创建项目网页失败");
-        id = created.id;
-      }
-      task.projectItemId = id;
-      if (note) {
-        const contentId = ContentTable.createContent(db, note);
-        WebNoteTable.create(db, {
-          projectItemId: id,
-          contentId,
-          title: noteTitle?.trim().slice(0, 512) || task.params.title,
-        });
-      }
+  const check = () => {
+    if (taskDatabase(task) !== db || task.event?.type === "error")
+      throw new Error("剪藏任务已结束");
+    assertClipTarget(db, task.params);
+  };
+  check();
+  if (task.params.target === "project") {
+    task.projectItemId = task.params.updateEntityId;
+    if (Array.isArray(noteNodes) && noteNodes.length) {
+      const document = await prepareReplicaContentInput(db, await prepare(noteNodes), check);
+      check();
+      task.projectNote = { document, title: noteTitle?.trim().slice(0, 512) || task.params.title };
     }
-    if (task.params.target === "notebook" && task.params.updateEntityId)
-      task.originalResourcePath = ResourceTable.getResourceById(
-        db,
-        task.params.updateEntityId
-      )?.originalPath;
-    task.contentId = existingContentId(task);
-    if (task.contentId) {
-      const current = ContentTable.getContentById(db, task.contentId);
-      if (!current) throw new Error("归档正文已删除");
-      task.revision = current.revision ?? `u:${current.updateTime}`;
-    }
-    task.prepared = true;
-  })();
-  databaseModule.notifyExternalWrite("add-root-project-item", task.context.databaseName);
+  }
+  if (task.params.target === "notebook" && task.params.updateEntityId)
+    task.originalResourcePath = ResourceTable.getResourceById(
+      db,
+      task.params.updateEntityId
+    )?.originalPath;
+  task.contentId = existingContentId(task);
+  if (task.contentId) {
+    const current = ContentTable.getContentById(db, task.contentId);
+    if (!current) throw new Error("归档正文已删除");
+    task.revision = current.revision ?? `u:${current.updateTime}`;
+  }
+  task.prepared = true;
+
   return { projectItemId: task.projectItemId };
 }
 
@@ -127,11 +121,11 @@ export async function saveClipTask(task: ClipTask, nodes: unknown, markdown: unk
   if (!task.prepared || task.committing) throw new Error("剪藏任务提交状态无效");
   task.committing = true;
   try {
-    const document = await prepare(nodes);
+    let document = await prepare(nodes);
     const db = taskDatabase(task),
       p = task.params;
     const check = () => {
-      taskDatabase(task);
+      if (taskDatabase(task) !== db) throw new Error("原资料库连接已失效");
       libraryRegistry.location(task.context.databaseName, task.context.locationId);
       if (task.event?.type === "error") throw new Error("剪藏任务已结束");
       assertClipTarget(db, {
@@ -149,6 +143,9 @@ export async function saveClipTask(task: ClipTask, nodes: unknown, markdown: unk
         throw new Error("资料已更新，请刷新后重试");
     };
     check();
+    if (!task.contentId && p.target !== "notebook") {
+      document = await prepareReplicaContentInput(db, document, check);
+    }
     if (task.contentId) {
       const current = ContentTable.getContentById(db, task.contentId);
       if (!current) throw new Error("归档正文已删除");
@@ -162,6 +159,7 @@ export async function saveClipTask(task: ClipTask, nodes: unknown, markdown: unk
       check();
     }
     let entityId = p.updateEntityId;
+    let savedClip: { id: number; contentId: number } | undefined;
     if (p.target === "notebook") {
       if (typeof markdown !== "string" || !markdown.trim() || markdown.length > 8 * 1024 * 1024)
         throw new Error("Notebook 正文无效");
@@ -173,7 +171,8 @@ export async function saveClipTask(task: ClipTask, nodes: unknown, markdown: unk
           task.context.directory,
           markdown,
           check,
-          writtenPaths
+          writtenPaths,
+          p.imageMap
         );
         db.transaction(() => {
           check();
@@ -252,9 +251,17 @@ export async function saveClipTask(task: ClipTask, nodes: unknown, markdown: unk
             CardTable.updateCard(db, { ...card, tags: p.tags ?? card.tags });
           }
         } else {
-          entityId = task.projectItemId;
-          if (!entityId) throw new Error("项目网页已删除");
-          ProjectTable.updateProjectItemMetadata(db, { id: entityId, title: p.title });
+          entityId = task.projectItemId ?? createProjectPage(db, p);
+          if (task.projectItemId)
+            ProjectTable.updateProjectItemMetadata(db, { id: entityId, title: p.title });
+          if (task.projectNote) {
+            const contentId = ContentTable.createContent(db, task.projectNote.document);
+            WebNoteTable.create(db, {
+              projectItemId: entityId,
+              contentId,
+              title: task.projectNote.title,
+            });
+          }
           const clipRef = EntityLineageTable.findDst(
             db,
             { kind: "project-item", id: entityId },
@@ -262,14 +269,13 @@ export async function saveClipTask(task: ClipTask, nodes: unknown, markdown: unk
             "web-clip"
           )[0];
           const existingClip = clipRef ? WebClipTable.getById(db, Number(clipRef.id)) : null;
-          if (existingClip) task.webClipId = existingClip.id;
+          savedClip = existingClip ?? undefined;
           if (existingClip)
             WebClipTable.update(db, { id: existingClip.id, title: p.title, url: p.url });
           if (!task.contentId) {
             const contentId = ContentTable.createContent(db, document);
             const clip = WebClipTable.create(db, { contentId, url: p.url, title: p.title });
-            task.contentId = contentId;
-            task.webClipId = clip.id;
+            savedClip = clip;
             EntityLineageTable.record(db, {
               src: { kind: "project-item", id: entityId },
               dst: { kind: "web-clip", id: clip.id },
@@ -287,6 +293,12 @@ export async function saveClipTask(task: ClipTask, nodes: unknown, markdown: unk
           translated: p.translateToChinese,
         });
       })();
+    }
+    if (p.target === "project") {
+      task.projectItemId = entityId;
+      task.contentId = savedClip?.contentId;
+      task.webClipId = savedClip?.id;
+      databaseModule.notifyExternalWrite("add-root-project-item", task.context.databaseName);
     }
     databaseModule.notifyExternalWrite(WEB_EXCERPT_SYNCED_EVENT, task.context.databaseName);
     databaseModule.notifyExternalWrite(

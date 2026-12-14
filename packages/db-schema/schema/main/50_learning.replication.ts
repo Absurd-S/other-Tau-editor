@@ -92,6 +92,9 @@ export const vibeLearningResourceReplicationPolicy = {
     thumbnail_resource: [{ targetTable: "resource_blobs", required: true }],
   },
   jsonReferences: {
+    markdown_images: [
+      { path: ["images", "*", "id"], targetTable: "resource_blobs", required: true },
+    ],
     source_meta_info: [
       {
         path: ["originalId"],

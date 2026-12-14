@@ -387,7 +387,8 @@ export default class VibeLearningResourceTable {
   static updateResource(
     db: Database.Database,
     params: UpdateVLResource,
-    markdownResource?: string | null
+    markdownResource?: string | null,
+    markdownImages?: string | null
   ): VLResource | null {
     const existing = this.getResourceById(db, params.id);
     if (!existing) {
@@ -402,6 +403,7 @@ export default class VibeLearningResourceTable {
         original_path = ?,
         markdown_path = CASE WHEN ? THEN ? ELSE markdown_path END,
         markdown_resource = CASE WHEN ? THEN ? ELSE markdown_resource END,
+        markdown_images = CASE WHEN ? THEN ? ELSE markdown_images END,
         file_size = ?,
         duration = ?,
         source_meta_info = ?
@@ -416,6 +418,8 @@ export default class VibeLearningResourceTable {
       params.markdownPath ?? null,
       Number(markdownResource !== undefined),
       markdownResource ?? null,
+      Number(markdownImages !== undefined),
+      markdownImages ?? null,
       params.fileSize ?? existing.fileSize,
       params.duration ?? existing.duration,
       params.sourceMetaInfo !== undefined ? params.sourceMetaInfo : existing.sourceMetaInfo,

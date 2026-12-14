@@ -1159,6 +1159,7 @@ CREATE TABLE IF NOT EXISTS vibe_learning_resources (
         resource_type TEXT NOT NULL,
         file_size INTEGER,
         duration INTEGER, source_type TEXT, source_meta_info TEXT, transcript_segments TEXT,
+        markdown_images TEXT,
         FOREIGN KEY(project_id) REFERENCES vibe_learning_project(id)
       );
 CREATE TABLE IF NOT EXISTS vl_note (
