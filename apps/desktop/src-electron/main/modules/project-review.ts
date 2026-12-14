@@ -153,9 +153,13 @@ export function projectsDue(
   const projects = ctx.mainDb
     .prepare(`SELECT id, archived, update_time FROM project`)
     .all() as Array<{ id: number; archived: number | null; update_time: number }>;
-  const rows = new Map(
-    KnowledgeAiInsightsTable.list(ctx.mainDb, "project").map(row => [row.projectId, row])
-  );
+  // 离线生成的同项目回顾可能有多行，到期判断、展示与更新必须选择同一份。
+  const rows = new Map<number, KnowledgeAiInsightsRow>();
+  for (const row of KnowledgeAiInsightsTable.list(ctx.mainDb, "project")) {
+    if (row.projectId === null) continue;
+    const latest = rows.get(row.projectId);
+    if (!latest || latest.updateTime <= row.updateTime) rows.set(row.projectId, row);
+  }
   const due: Array<{ projectId: number; kind: "growth" | "final" }> = [];
   for (const project of projects) {
     const row = rows.get(project.id);
@@ -385,6 +389,9 @@ export async function reviewProject(
   }
   signal?.throwIfAborted();
   ctx.assertCurrent();
+  const latest = KnowledgeAiInsightsTable.getProject(ctx.mainDb, projectId);
+  if (latest?.id !== row?.id || latest?.updateTime !== row?.updateTime)
+    throw new DOMException("项目回顾已变化", "AbortError");
   return KnowledgeAiInsightsTable.save(
     ctx.mainDb,
     {

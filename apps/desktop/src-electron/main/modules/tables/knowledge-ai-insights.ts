@@ -251,7 +251,9 @@ export default class KnowledgeAiInsightsTable {
 
   static getProject(db: Database.Database, projectId: number): KnowledgeAiInsightsRow | null {
     const row = db
-      .prepare(`SELECT * FROM knowledge_ai_insights WHERE scope = 'project' AND project_id = ?`)
+      .prepare(
+        `SELECT * FROM knowledge_ai_insights WHERE scope = 'project' AND project_id = ? ORDER BY update_time DESC,id DESC LIMIT 1`
+      )
       .get(projectId) as RawRow | undefined;
     return row ? toRow(row) : null;
   }
@@ -299,25 +301,6 @@ export default class KnowledgeAiInsightsTable {
     const created = this.get(db, createdId);
     if (!created) throw new Error(`知识洞察写入后读取失败：${createdId}`);
     return created;
-  }
-
-  /** 只换成员快照与主题名（变化很小时保留原结果，只记下现在的成员） */
-  static updateMembers(
-    db: Database.Database,
-    id: number,
-    members: MemberSnapshot,
-    label: string,
-    parentId: number | null
-  ): void {
-    db.prepare(
-      `UPDATE knowledge_ai_insights SET members = ?, label = ?, parent_id = ? WHERE id = ?`
-    ).run(JSON.stringify(members), label, parentId, id);
-  }
-
-  /** 子主题行挂到所属主题行下（主题行可能晚于子主题生成） */
-  static setParent(db: Database.Database, ids: number[], parentId: number): void {
-    const update = db.prepare(`UPDATE knowledge_ai_insights SET parent_id = ? WHERE id = ?`);
-    for (const id of ids) update.run(parentId, id);
   }
 
   /** 记下用户看过这份结果（不动生成时间） */

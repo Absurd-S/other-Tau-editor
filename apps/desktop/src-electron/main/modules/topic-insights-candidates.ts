@@ -5,6 +5,7 @@
  * 换嵌入模型时跟着变，不写死相似度。
  */
 
+import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { KnowledgeMap } from "@/knowledge-map/types";
 import { CHAT_PROMPT_TYPE, parseChatPromptKey } from "./chat-prompt-key";
@@ -196,6 +197,17 @@ export function shortHash(text: string): string {
   return (hash >>> 0).toString(36);
 }
 
+// 正文身份由复制 codec 映射；摘要只含各端一致的输入，不含本机编号、组名或写入时间。
+export function insightDigest(meta: ContentAiMetaRow | undefined): string {
+  if (!meta) return "";
+  return (
+    "v1:" +
+    createHash("sha256")
+      .update(JSON.stringify([meta.schemaVer, meta.textDigest, meta.meta]))
+      .digest("hex")
+  );
+}
+
 /** 成员快照 [[contentId, 元信息指纹]]，按正文去重排序；没有元信息的指纹为空串 */
 export function memberSnapshot(
   members: MapEntity[],
@@ -204,10 +216,7 @@ export function memberSnapshot(
   const ids = [...new Set(members.map(member => member.contentId).filter(id => id > 0))].sort(
     (a, b) => a - b
   );
-  return ids.map(id => {
-    const meta = metas.get(id);
-    return [id, meta ? shortHash(JSON.stringify(meta.meta)) : ""];
-  });
+  return ids.map(id => [id, insightDigest(metas.get(id))]);
 }
 
 const QUARTER_MS = 91.31 * 24 * 3600_000;

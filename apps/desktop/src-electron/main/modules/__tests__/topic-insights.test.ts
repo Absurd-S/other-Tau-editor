@@ -424,7 +424,7 @@ describe("topic-insights 分层阅读", () => {
     expect(payload.coverage).toBe(1);
   });
 
-  it("主题消失：对不上的旧行删掉；元信息覆盖率", async () => {
+  it("本机地图暂缺主题时保留共享结果并按当前地图计算覆盖率", async () => {
     await run();
     const map = must(KnowledgeMapTable.load(index), "KnowledgeMapTable.load(index)");
     KnowledgeMapTable.save(
@@ -445,9 +445,17 @@ describe("topic-insights 分层阅读", () => {
     );
     expect(planInsights(ctx).orphans).toHaveLength(2);
     await run();
-    expect(KnowledgeAiInsightsTable.list(main, "topic").map(row => row.label)).toEqual([
-      "JavaScript",
-    ]);
+    expect(calls).toHaveLength(0);
+    expect(
+      KnowledgeAiInsightsTable.list(main, "topic")
+        .map(row => row.label)
+        .sort()
+    ).toEqual(["JavaScript", "学习方法"]);
+    expect(
+      readKnowledgeInsights(ctx, main, { configured: true, running: false }).topics.map(
+        row => row.label
+      )
+    ).toEqual(["JavaScript"]);
     main
       .prepare(`DELETE FROM content_ai_meta WHERE content_id IN (?, ?)`)
       .run(contentIds.c1, contentIds.c2);
@@ -460,6 +468,56 @@ describe("topic-insights 分层阅读", () => {
         )
       )
     ).toBeCloseTo(6 / 8);
+  });
+
+  it("另一端只重分组、改标签不会回写，真正改动元信息后只更新受影响的主题", async () => {
+    await run();
+    const map = must(KnowledgeMapTable.load(index), "map");
+    const before = main.prepare("SELECT total_changes()").pluck().get();
+    for (const node of map.nodes) {
+      if (node.key === keys.c1) node.subtopic = 11;
+      if (node.key === keys.c5) node.subtopic = 10;
+    }
+    for (const topic of map.topics) topic.label += " B";
+    KnowledgeMapTable.save(index, map, "model-a");
+    await run();
+    expect(calls).toHaveLength(0);
+    expect(main.prepare("SELECT total_changes()").pluck().get()).toBe(before);
+    setMeta("c2", "新摘要");
+    expect(await run()).toMatchObject({ topics: 1, subtopics: 1 });
+    saveMap();
+    await run();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("主题生成失败时子主题不单独发布，分析期间输入改变也不能写回旧结果", async () => {
+    const context = () => buildContext(main, index, must(KnowledgeMapTable.load(index), "map"));
+    const failing = {
+      ...deps,
+      complete: async (request: Omit<PiSingleShotRequest, "requestId">) =>
+        request.system === TOPIC_SYSTEM_PROMPT
+          ? { ok: false, text: "", error: "拒绝" }
+          : deps.complete(request),
+    };
+    await expect(analyzeKnowledge(failing, context(), SLOT, { force: true })).rejects.toThrow(
+      "拒绝"
+    );
+    expect(KnowledgeAiInsightsTable.list(main)).toEqual([]);
+    await expect(
+      analyzeKnowledge(
+        {
+          ...deps,
+          complete: async request => {
+            if (request.system === TOPIC_SYSTEM_PROMPT) setMeta("c1", "分析期间变化");
+            return deps.complete(request);
+          },
+        },
+        context(),
+        SLOT,
+        { force: false }
+      )
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(KnowledgeAiInsightsTable.list(main)).toEqual([]);
   });
 
   it("后台调用失败只跳过那一处；点按钮时直接报错", async () => {

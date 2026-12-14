@@ -151,18 +151,13 @@ describe("KnowledgeAiInsightsTable", () => {
     ).toBe("open");
   });
 
-  it("按范围列出、取项目回顾、只换成员", () => {
+  it("按范围列出、取项目回顾和删除主题", () => {
     const topic = KnowledgeAiInsightsTable.save(db, input([], { scope: "topic", label: "JS" }));
     KnowledgeAiInsightsTable.save(db, input([], { parentId: topic.id }));
     KnowledgeAiInsightsTable.save(db, input([], { scope: "project", projectId: 7 }));
     expect(KnowledgeAiInsightsTable.list(db, "subtopic")).toHaveLength(1);
     expect(KnowledgeAiInsightsTable.list(db)).toHaveLength(3);
     expect(KnowledgeAiInsightsTable.getProject(db, 7)?.scope).toBe("project");
-    KnowledgeAiInsightsTable.updateMembers(db, topic.id, [[9, "z"]], "JavaScript", null);
-    expect(KnowledgeAiInsightsTable.get(db, topic.id)).toMatchObject({
-      label: "JavaScript",
-      members: [[9, "z"]],
-    });
     // 删主题连带它的子主题
     KnowledgeAiInsightsTable.delete(db, topic.id);
     expect(KnowledgeAiInsightsTable.list(db).map(row => row.scope)).toEqual(["project"]);

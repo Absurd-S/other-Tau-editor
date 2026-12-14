@@ -5,8 +5,8 @@
  * - 主题读子主题概述、关键概念、生长数字与子主题的发现 → 概述、报告两三句、还缺、问题，并挑出要画的 ≤ 6 处；
  * - 全局读主题概述 + 跨主题的笔记对 + 问了但没写的提问组 → 报告两三句、呼应、问了没写。
  *
- * 主题编号每次整体重算都会重排：结果行按成员快照的重合度（≥ 0.7）对回当前主题，对不上的删掉、新出现的新建。
- * 变化量分三档：< 10% 不动；10%–40% 增量改写；≥ 40% 或已连续增量 3 次完整重写。子主题动了主题才重写，
+ * 主题编号每次整体重算都会重排：结果行按成员快照的重合度（≥ 0.7）对回当前主题，本机未匹配的行仍属于共享成果。
+ * 已分析的成员不因分组变化而重算。新输入增量改写，变化 ≥ 40% 或已连续增量 3 次时完整重写，
  * 任一主题重写后全局最多每 6 小时重写一次（点按钮时不受这个限制）。
  */
 
@@ -49,6 +49,8 @@ import ContentTable from "./tables/content";
 import KnowledgeAiInsightsTable, {
   emptyResult,
   markKey,
+  mergeResults,
+  type KnowledgeAiInsightsInput,
   memberChange,
   memberOverlap,
   type KnowledgeAiInsightsRow,
@@ -59,6 +61,8 @@ import {
   growthSeries,
   mapGroups,
   memberSnapshot,
+  insightDigest,
+  shortHash,
   recentCount,
   type MapGroup,
   type MapTopicGroups,
@@ -83,7 +87,6 @@ export const KNOWLEDGE_INSIGHTS_CHANGED_EVENT = "knowledge-insights:changed";
 /** 元信息覆盖率到这个比例才开始后台计算：概述读的是元信息，覆盖太低读出来是偏的 */
 export const COVERAGE_GATE = 0.8;
 export const IDENTITY_OVERLAP = 0.7;
-export const TIER_KEEP_BELOW = 0.1;
 export const TIER_FULL_FROM = 0.4;
 export const MAX_INCREMENTS = 3;
 export const GLOBAL_MIN_INTERVAL_MS = 6 * 3600_000;
@@ -276,6 +279,7 @@ export interface TopicPlan {
   snapshot: MemberSnapshot;
   row: KnowledgeAiInsightsRow | null;
   subtopics: SubtopicPlan[];
+  needsAnalysis: boolean;
 }
 
 export interface InsightsPlan {
@@ -312,52 +316,90 @@ export function matchRows<T>(
 export function tierOf(row: KnowledgeAiInsightsRow | null, snapshot: MemberSnapshot): Tier {
   if (!row) return "full";
   const change = memberChange(row.members, snapshot);
-  if (change < TIER_KEEP_BELOW) return "keep";
+  if (!change) return "keep";
   if (change >= TIER_FULL_FROM || row.increments >= MAX_INCREMENTS) return "full";
   return "incremental";
 }
 
-export function planInsights(ctx: InsightsContext): InsightsPlan {
+export function planInsights(ctx: InsightsContext, requestedModel?: string): InsightsPlan {
   const rows = KnowledgeAiInsightsTable.list(ctx.mainDb);
+  // 旧版只记录元信息摘要。相同输入可沿用，直到下次真实写入再升级。
+  for (const row of rows) {
+    if (row.scope !== "topic" && row.scope !== "subtopic") continue;
+    for (const member of row.members) {
+      const meta = ctx.metas.get(member[0]);
+      if (meta && !member[1].includes(":") && member[1] === shortHash(JSON.stringify(meta.meta)))
+        member[1] = insightDigest(meta);
+    }
+  }
   const topicRows = rows.filter(row => row.scope === "topic");
   const subtopicRows = rows.filter(row => row.scope === "subtopic");
   const groups = ctx.topics.flatMap(topic => topic.groups);
-  const topicMatch = matchRows(topicRows, ctx.topics, topic =>
-    memberSnapshot(topic.members, ctx.metas)
+  const snapshots = new Map(
+    [...ctx.topics, ...groups].map(item => [item, memberSnapshot(item.members, ctx.metas)])
   );
-  const groupMatch = matchRows(subtopicRows, groups, group =>
-    memberSnapshot(group.members, ctx.metas)
-  );
+  const snapshotOf = (item: MapTopicGroups | MapGroup) => {
+    const snapshot = snapshots.get(item);
+    if (!snapshot) throw new Error("洞察计划缺少成员快照");
+    return snapshot;
+  };
+  const topicMatch = matchRows(topicRows, ctx.topics, snapshotOf);
+  const groupMatch = matchRows(subtopicRows, groups, snapshotOf);
+  // 新的本机分组不代表有新输入。只用已完成的主题判断成员是否已有对应结果。
+  const covered = new Set<number>();
+  const live = new Set([...ctx.byKey.values()].map(entity => entity.contentId));
+  for (const row of topicRows) {
+    if (requestedModel && row.model !== requestedModel) continue;
+    for (const [id, digest] of row.members)
+      if (digest === insightDigest(ctx.metas.get(id))) covered.add(id);
+  }
+  const changed = (snapshot: MemberSnapshot, row: KnowledgeAiInsightsRow | null) =>
+    snapshot.some(([id]) => !covered.has(id)) || !!row?.members.some(([id]) => !live.has(id));
+  // 用新的局部分组覆盖共享行会丢掉其他端仍在使用的成员，使下一轮反向重算。
+  const writable = (row: KnowledgeAiInsightsRow | undefined, snapshot: MemberSnapshot) => {
+    if (!row) return null;
+    const members = new Set(snapshot.map(([id]) => id));
+    return row.members.some(([id]) => live.has(id) && !members.has(id)) ? null : row;
+  };
   const matched = new Set([
     ...[...topicMatch.values()].map(row => row.id),
     ...[...groupMatch.values()].map(row => row.id),
   ]);
   return {
-    topics: ctx.topics.map(topic => ({
-      topic,
-      snapshot: memberSnapshot(topic.members, ctx.metas),
-      row: topicMatch.get(topic) ?? null,
-      subtopics: topic.groups.map(group => {
-        const snapshot = memberSnapshot(group.members, ctx.metas);
-        const row = groupMatch.get(group) ?? null;
-        const withMeta = group.members.filter(member => ctx.metas.has(member.contentId)).length;
-        return {
-          group,
-          snapshot,
-          row,
-          tier: withMeta < MIN_GROUP_NOTES ? "skip" : tierOf(row, snapshot),
-        };
-      }),
-    })),
+    topics: ctx.topics.map(topic => {
+      const match = topicMatch.get(topic) ?? null;
+      const snapshot = snapshotOf(topic);
+      const needsAnalysis =
+        changed(snapshot, match) ||
+        (!!requestedModel && (!match || match.model !== requestedModel));
+      const row = needsAnalysis ? writable(match ?? undefined, snapshot) : match;
+      return {
+        topic,
+        snapshot,
+        row,
+        needsAnalysis,
+        subtopics: topic.groups.map(group => {
+          const snapshot = snapshotOf(group);
+          const match = groupMatch.get(group);
+          const row =
+            needsAnalysis && changed(snapshot, match ?? null)
+              ? writable(match, snapshot)
+              : (match ?? null);
+          const withMeta = group.members.filter(member => ctx.metas.has(member.contentId)).length;
+          let tier: Tier = "keep";
+          if (withMeta < MIN_GROUP_NOTES) tier = "skip";
+          else if (needsAnalysis && requestedModel && requestedModel !== row?.model) tier = "full";
+          else if (needsAnalysis && changed(snapshot, row)) {
+            tier = tierOf(row, snapshot);
+          }
+          return { group, snapshot, row, tier };
+        }),
+      };
+    }),
     orphans: rows
       .filter(row => (row.scope === "topic" || row.scope === "subtopic") && !matched.has(row.id))
       .map(row => row.id),
   };
-}
-
-/** 主题是否要重写：没有结果、子主题这轮动了、或成员本身变了（子主题重新划分） */
-export function topicNeedsWork(plan: TopicPlan, changedSubtopics: boolean): boolean {
-  return !plan.row || changedSubtopics || tierOf(plan.row, plan.snapshot) !== "keep";
 }
 
 // ───────────────────────── 笔记 → 提示词与端点 ─────────────────────────
@@ -541,13 +583,13 @@ function prioritize(ctx: InsightsContext, members: MapEntity[], limit: number): 
     .sort((a, b) => a.createdAt - b.createdAt);
 }
 
-export async function runSubtopic(
+async function runSubtopic(
   deps: TopicInsightsDeps,
   ctx: InsightsContext,
   plan: SubtopicPlan,
   slot: LlmRef,
   signal?: AbortSignal
-): Promise<KnowledgeAiInsightsRow> {
+): Promise<KnowledgeAiInsightsInput> {
   const { group, snapshot, row } = plan;
   const incremental = plan.tier === "incremental" && row;
   const topicLabel = topicLabelOf(ctx, group);
@@ -668,22 +710,17 @@ export async function runSubtopic(
   };
   signal?.throwIfAborted();
   ctx.assertCurrent();
-  return KnowledgeAiInsightsTable.save(
-    ctx.mainDb,
-    {
-      scope: "subtopic",
-      parentId: row?.parentId ?? null,
-      projectId: null,
-      label: group.label,
-      members: snapshot,
-      overview: { overview: parsed.overview, shift: parsed.shift },
-      result,
-      increments: incremental ? row.increments + 1 : 0,
-      model: modelName(slot),
-    },
-    row?.id ?? null,
-    deps.now()
-  );
+  return {
+    scope: "subtopic",
+    parentId: row?.parentId ?? null,
+    projectId: null,
+    label: group.label,
+    members: snapshot,
+    overview: { overview: parsed.overview, shift: parsed.shift },
+    result,
+    increments: incremental ? row.increments + 1 : 0,
+    model: modelName(slot),
+  };
 }
 
 // ───────────────────────── 主题 ─────────────────────────
@@ -709,11 +746,19 @@ export function repeatsChain(gap: string, picked: KnowledgeMark[]): boolean {
   });
 }
 
-export async function runTopic(
+interface PreparedSubtopic {
+  group: MapGroup;
+  row: KnowledgeAiInsightsInput | null;
+  previous: KnowledgeAiInsightsRow | null;
+  pending?: KnowledgeAiInsightsInput;
+}
+
+async function runTopic(
   deps: TopicInsightsDeps,
   ctx: InsightsContext,
   plan: TopicPlan,
-  subtopicRows: Array<{ group: MapGroup; row: KnowledgeAiInsightsRow | null }>,
+  subtopicRows: PreparedSubtopic[],
+  validateInput: () => void,
   slot: LlmRef,
   signal?: AbortSignal
 ): Promise<KnowledgeAiInsightsRow> {
@@ -798,7 +843,9 @@ export async function runTopic(
   ].map((mark, index) => ({ ...mark, id: `t${index + 1}` }));
   signal?.throwIfAborted();
   ctx.assertCurrent();
+  validateInput();
   return ctx.mainDb.transaction(() => {
+    const now = deps.now();
     const row = KnowledgeAiInsightsTable.save(
       ctx.mainDb,
       {
@@ -820,13 +867,17 @@ export async function runTopic(
         model: modelName(slot),
       },
       plan.row?.id ?? null,
-      deps.now()
+      now
     );
-    KnowledgeAiInsightsTable.setParent(
-      ctx.mainDb,
-      subtopicRows.flatMap(item => (item.row ? [item.row.id] : [])),
-      row.id
-    );
+    for (const sub of subtopicRows) {
+      if (sub.pending)
+        KnowledgeAiInsightsTable.save(
+          ctx.mainDb,
+          { ...sub.pending, parentId: row.id },
+          sub.previous?.id ?? null,
+          now
+        );
+    }
     return row;
   })();
 }
@@ -844,9 +895,11 @@ export async function runGlobal(
   ctx: InsightsContext,
   topicRows: Array<{ topic: MapTopicGroups; row: KnowledgeAiInsightsRow | null }>,
   slot: LlmRef,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  stale?: () => boolean
 ): Promise<KnowledgeAiInsightsRow> {
   const now = deps.now();
+  const previous = KnowledgeAiInsightsTable.list(ctx.mainDb, "global")[0];
   await prepareInsightThreshold(deps, ctx, signal);
   const { pairs: bridges, asked } =
     ctx.threshold != null
@@ -1012,9 +1065,11 @@ export async function runGlobal(
       status: "open",
     });
   }
-  const existing = KnowledgeAiInsightsTable.list(ctx.mainDb, "global")[0] ?? null;
   signal?.throwIfAborted();
   ctx.assertCurrent();
+  const existing = KnowledgeAiInsightsTable.list(ctx.mainDb, "global")[0];
+  if (stale?.() || previous?.id !== existing?.id || previous?.updateTime !== existing?.updateTime)
+    throw new DOMException("全局洞察已变化", "AbortError");
   return KnowledgeAiInsightsTable.save(
     ctx.mainDb,
     {
@@ -1064,17 +1119,12 @@ export async function analyzeKnowledge(
   slot: LlmRef,
   options: AnalyzeOptions
 ): Promise<AnalyzeOutcome> {
-  await prepareInsightThreshold(deps, ctx, options.signal);
-  const plan = planInsights(ctx);
-  if (plan.orphans.length && !options.stale?.())
-    ctx.mainDb.transaction(() => {
-      for (const id of plan.orphans) KnowledgeAiInsightsTable.delete(ctx.mainDb, id);
-    })();
-  const staleTopics = plan.topics.filter(
-    topic =>
-      topic.subtopics.some(sub => sub.tier === "full" || sub.tier === "incremental") ||
-      topicNeedsWork(topic, false)
-  );
+  const plan = planInsights(ctx, options.force ? modelName(slot) : undefined);
+  const latest = ctx.mainDb
+    .prepare("SELECT max(id) FROM knowledge_ai_insights WHERE scope IN ('topic','subtopic')")
+    .pluck();
+  let lastResult = latest.get();
+  const staleTopics = plan.topics.filter(topic => topic.needsAnalysis);
   options.onPhase?.({
     phase: "reading",
     topics: plan.topics.length,
@@ -1082,6 +1132,11 @@ export async function analyzeKnowledge(
     notes: plan.topics.reduce((sum, topic) => sum + topic.topic.members.length, 0),
   });
   const outcome: AnalyzeOutcome = { subtopics: 0, topics: 0, global: false, failures: 0 };
+  if (!staleTopics.length && KnowledgeAiInsightsTable.list(ctx.mainDb, "global").length) {
+    options.onPhase?.({ phase: "done" });
+    return outcome;
+  }
+  await prepareInsightThreshold(deps, ctx, options.signal);
   let consecutive = 0;
   const attempt = async <T>(run: () => Promise<T>): Promise<T | null> => {
     options.signal?.throwIfAborted();
@@ -1095,7 +1150,7 @@ export async function analyzeKnowledge(
       if (
         options.force ||
         options.signal?.aborted ||
-        (error instanceof Error && error.name === "AbortError")
+        ((error instanceof Error || error instanceof DOMException) && error.name === "AbortError")
       )
         throw error;
       outcome.failures++;
@@ -1121,38 +1176,48 @@ export async function analyzeKnowledge(
   };
   for (const topicPlan of plan.topics) {
     if (consecutive >= ABORT_AFTER_FAILURES || options.stale?.()) break;
-    const subRows: Array<{ group: MapGroup; row: KnowledgeAiInsightsRow | null }> = [];
-    let changed = false;
+    const subRows: PreparedSubtopic[] = [];
+    let failed = false;
     for (const sub of topicPlan.subtopics) {
-      // 连续失败即停对内层同样生效：密钥失效等全局问题下，不再对剩余子主题逐个发出注定失败的请求
-      if (consecutive >= ABORT_AFTER_FAILURES || options.stale?.()) break;
+      if (consecutive >= ABORT_AFTER_FAILURES || options.stale?.()) {
+        failed = true;
+        break;
+      }
       if (sub.tier === "full" || sub.tier === "incremental") {
         reading(topicPlan);
-        const row = await attempt(() => runSubtopic(deps, ctx, sub, slot, options.signal));
-        if (row) {
-          outcome.subtopics++;
-          changed = true;
-          subRows.push({ group: sub.group, row });
+        const pending = await attempt(() => runSubtopic(deps, ctx, sub, slot, options.signal));
+        if (!pending) {
+          failed = true;
           continue;
         }
-      } else if (sub.row && sub.row.label !== sub.group.label) {
-        KnowledgeAiInsightsTable.updateMembers(
-          ctx.mainDb,
-          sub.row.id,
-          sub.row.members,
-          sub.group.label,
-          sub.row.parentId
-        );
-      }
-      subRows.push({ group: sub.group, row: sub.row });
+        const row = { ...pending, result: mergeResults(sub.row?.result ?? null, pending.result) };
+        subRows.push({ group: sub.group, previous: sub.row, row, pending });
+      } else subRows.push({ group: sub.group, previous: sub.row, row: sub.row });
     }
     let topicRow = topicPlan.row;
-    if (topicNeedsWork(topicPlan, changed) && consecutive < ABORT_AFTER_FAILURES) {
+    if (!failed && topicPlan.needsAnalysis && consecutive < ABORT_AFTER_FAILURES) {
       reading(topicPlan);
+      const validateInput = () => {
+        if (options.stale?.() || latest.get() !== lastResult)
+          throw new DOMException("洞察输入已变化", "AbortError");
+        const ids = topicPlan.snapshot.map(([id]) => id);
+        const current = ContentAiMetaTable.getMany(ctx.mainDb, ids);
+        if (topicPlan.snapshot.some(([id, digest]) => insightDigest(current.get(id)) !== digest))
+          throw new DOMException("洞察元信息已变化", "AbortError");
+        for (const previous of [topicPlan.row, ...subRows.map(sub => sub.previous)])
+          if (
+            previous &&
+            KnowledgeAiInsightsTable.get(ctx.mainDb, previous.id)?.updateTime !==
+              previous.updateTime
+          )
+            throw new DOMException("洞察结果已变化", "AbortError");
+      };
       const row = await attempt(() =>
-        runTopic(deps, ctx, topicPlan, subRows, slot, options.signal)
+        runTopic(deps, ctx, topicPlan, subRows, validateInput, slot, options.signal)
       );
       if (row) {
+        lastResult = latest.get();
+        outcome.subtopics += subRows.filter(sub => sub.pending).length;
         outcome.topics++;
         topicRow = row;
       }
@@ -1166,9 +1231,11 @@ export async function analyzeKnowledge(
     !globalRow ||
     (outcome.topics > 0 &&
       (options.force || deps.now() - globalRow.updateTime >= GLOBAL_MIN_INTERVAL_MS));
-  if (due && consecutive < ABORT_AFTER_FAILURES && !options.stale?.()) {
+  if (due && !outcome.failures && consecutive < ABORT_AFTER_FAILURES && !options.stale?.()) {
     options.onPhase?.({ phase: "global" });
-    const row = await attempt(() => runGlobal(deps, ctx, topicResults, slot, options.signal));
+    const row = await attempt(() =>
+      runGlobal(deps, ctx, topicResults, slot, options.signal, options.stale)
+    );
     outcome.global = !!row;
   }
   options.onPhase?.({ phase: "done" });

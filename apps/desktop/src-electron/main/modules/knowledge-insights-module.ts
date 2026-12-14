@@ -1,7 +1,7 @@
 /**
  * 主题与全局层 AI 洞见、项目回顾的后台调度与 IPC（KL-062 / KL-065）。
  *
- * 后台：连库 2 分钟后、每 30 分钟、项目有改动（归档）半分钟后检查一次；地图过时先重算，
+ * 后台：连库和来源变化后合并检查，定时器只补追未完成的分析和到期项目，
  * 元信息覆盖率够了才按变化量分析主题，再写到期的项目回顾。点「AI 洞见」/「回顾」时立即做。
  * 串行执行；切库、换槽作废进行中的一轮。
  */
@@ -12,6 +12,8 @@ import log from "electron-log";
 import type { KnowledgeMap } from "@/knowledge-map/types";
 import type { InsightActionRequest } from "@/types/insight-actions";
 import type { DatabaseConnection } from "@/types/database-connection";
+import { CONTENT_AI_META_CHANGED_EVENT } from "./tables/content-ai-meta";
+import { onReplicaTablesChanged } from "./replica-derived-events";
 import { onContentWritten } from "./content-events";
 import { executeInsightAction, completeInsightOutput } from "./insight-actions";
 import type { InsightStatus } from "@/types/content-insights";
@@ -76,6 +78,9 @@ class KnowledgeInsightsModule implements Module {
   private slot: LlmRef | null = null;
   private dbName: string | null = null;
   private generation = 0;
+  private inputRevision = 0;
+  private analyzedRevision = -1;
+  private backgroundQueued = false;
   private chain: Promise<unknown> = Promise.resolve();
   private abort: AbortController | null = null;
   private running = false;
@@ -99,12 +104,27 @@ class KnowledgeInsightsModule implements Module {
     databaseModule.onDatabaseConnected(dbName => {
       if (databaseModule.getCurrentDatabaseName() === dbName) this.onConnected(dbName);
     });
-    databaseModule.onDatabaseWrite((dbName, eventName) => {
-      // 归档即结项：项目一改就稍后检查一次，回顾很快出现在今日页
-      if (eventName === "update-project" && dbName === this.dbName) {
-        this.scheduleBackground(PROJECT_WRITE_DELAY_MS);
-      }
+    const changed = (name: string) => {
+      if (name !== this.dbName) return;
+      this.inputRevision++;
+      this.scheduleBackground(PROJECT_WRITE_DELAY_MS);
+    };
+    databaseModule.onDatabaseWrite((name, event) => {
+      if (event === "update-project" || event === CONTENT_AI_META_CHANGED_EVENT) changed(name);
     });
+    onContentWritten(({ dbName }) => changed(dbName));
+    onReplicaTablesChanged(
+      [
+        "cards",
+        "articles",
+        "project",
+        "project_item",
+        "contents",
+        "content_document_states",
+        "content_ai_meta",
+      ],
+      name => changed(name)
+    );
     const current = databaseModule.getCurrentDatabase();
     if (current?.open) this.onConnected(databaseModule.getCurrentDatabaseName());
     setInterval(() => this.scheduleBackground(0), CHECK_INTERVAL_MS).unref?.();
@@ -344,6 +364,7 @@ class KnowledgeInsightsModule implements Module {
 
   private invalidate() {
     this.generation++;
+    this.inputRevision++;
     this.abort?.abort();
     this.abort = null;
     // 挂起的后台检查一并清掉，避免旧库挂的 timer 缩短新库的连库静置
@@ -382,10 +403,16 @@ class KnowledgeInsightsModule implements Module {
       this.timer = null;
       const dbName = this.dbName;
       const slot = this.slot;
-      if (!dbName || !slot) return;
-      void this.enqueue(() => this.runBackground(dbName, slot)).catch(error =>
-        log.warn("[KnowledgeInsights] 后台分析失败", error)
-      );
+      if (!dbName || !slot || this.backgroundQueued) return;
+      this.backgroundQueued = true;
+      const generation = this.generation;
+      void this.enqueue(async () => {
+        this.backgroundQueued = false;
+        if (generation === this.generation) await this.runBackground(dbName, slot);
+      }).catch(error => {
+        if (!(error instanceof Error && error.name === "AbortError"))
+          log.warn("[KnowledgeInsights] 后台分析失败", error);
+      });
     }, delay);
     this.timer.unref?.();
   }
@@ -398,14 +425,19 @@ class KnowledgeInsightsModule implements Module {
 
   private async runBackground(dbName: string, slot: LlmRef) {
     if (this.deferBackground(dbName)) return;
-    const payload = await this.runTopics(dbName, slot, false);
-    if (!payload || databaseModule.getCurrentDatabaseName() !== dbName) return;
+    if (
+      this.inputRevision !== this.analyzedRevision &&
+      !(await this.runTopics(dbName, slot, false))
+    )
+      return;
+    if (databaseModule.getCurrentDatabaseName() !== dbName) return;
     const generation = this.generation;
     const mainDb = databaseModule.getDatabase(dbName);
     const indexDb = databaseModule.getIndexDatabase(dbName);
     const map = indexDb ? KnowledgeMapTable.load(indexDb) : null;
     if (!mainDb?.open || !indexDb || !map) return;
     const ctx = this.context(dbName, mainDb, indexDb, map);
+    if (metaCoverage(ctx) < COVERAGE_GATE) return;
     for (const due of projectsDue(ctx, this.deps.now())) {
       if (generation !== this.generation || this.deferBackground(dbName)) return;
       try {
@@ -443,18 +475,31 @@ class KnowledgeInsightsModule implements Module {
     if (!map || !mainDb?.open || !indexDb || generation !== this.generation) return null;
     const ctx = this.context(dbName, mainDb, indexDb, map);
     if (!force && (this.deferBackground(dbName) || metaCoverage(ctx) < COVERAGE_GATE)) return null;
+    const revision = this.inputRevision;
+    let interrupted = false;
     const startedAt = Date.now();
     const outcome = await this.withAbort(signal =>
       analyzeKnowledge(this.deps, ctx, slot, {
         force,
         onPhase,
         signal,
-        stale: () =>
-          generation !== this.generation ||
-          !(mainDb as Database.Database).open ||
-          (!force && this.deferBackground(dbName)),
+        stale: () => {
+          interrupted ||=
+            generation !== this.generation ||
+            revision !== this.inputRevision ||
+            !mainDb.open ||
+            (!force && this.deferBackground(dbName));
+          return interrupted;
+        },
       })
     );
+    if (
+      !interrupted &&
+      !outcome.failures &&
+      revision === this.inputRevision &&
+      !databaseModule.isReplicaSyncing(dbName)
+    )
+      this.analyzedRevision = revision;
     log.info(
       `[KnowledgeInsights] ${force ? "点击" : "后台"} db=${dbName} subtopics=${outcome.subtopics} topics=${outcome.topics} global=${outcome.global} failures=${outcome.failures} elapsedMs=${Date.now() - startedAt}`
     );

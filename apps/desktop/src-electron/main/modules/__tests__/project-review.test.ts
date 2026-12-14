@@ -254,6 +254,17 @@ describe("项目回顾", () => {
     expect(final.result.marks).toHaveLength(0);
   });
 
+  it("其他设备较旧的回顾迟到后，已经完成的结项不会再次排队", async () => {
+    const id = ids["浏览器渲染"];
+    const previous = must(await reviewProject(deps, ctx(), id, SLOT), "growth");
+    main.prepare("UPDATE project SET archived=1,update_time=? WHERE id=?").run(now, id);
+    now += DAY;
+    const final = must(await reviewProject(deps, ctx(), id, SLOT), "final");
+    KnowledgeAiInsightsTable.save(main, previous, null, previous.updateTime);
+    expect(KnowledgeAiInsightsTable.getProject(main, id)?.id).toBe(final.id);
+    expect(projectsDue(ctx(), now).some(item => item.projectId === id)).toBe(false);
+  });
+
   it("到期判断：最近归档的写结项；生长回顾隔 7 天且变化够大才重写；第一次不自动写", async () => {
     expect(projectsDue(ctx(), now)).toEqual([]);
     await reviewProject(deps, ctx(), ids["浏览器渲染"], SLOT);
