@@ -1105,9 +1105,26 @@ code {
   }
 }
 
+@keyframes sync-progress-glide {
+  0% {
+    transform: translateX(-110%);
+  }
+  50% {
+    transform: translateX(150%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
 .sync-progress-indeterminate {
   width: 42%;
   animation: sync-indeterminate 1.4s ease-in-out infinite;
+}
+
+.sync-progress-glide {
+  width: 32%;
+  animation: sync-progress-glide 2.6s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1117,7 +1134,8 @@ code {
   .voice-caret,
   .dictation-polishing,
   .feature-wiggle,
-  .sync-progress-indeterminate {
+  .sync-progress-indeterminate,
+  .sync-progress-glide {
     animation: none;
   }
   .dictation-polishing {

@@ -9,7 +9,12 @@ import { useAppI18n } from "@/app/i18n/react";
 import { useSettingsStore } from "@/app/settingsStore";
 import { closeWindow } from "@/commands/window";
 import { Dialog, DialogBody } from "@tau/ui";
-import { describeActivationProgress, replicaSyncState } from "@tau/database-replication/progress";
+import {
+  describeActivationProgress,
+  newerReplicaRuntime,
+  replicaSyncState,
+} from "@tau/database-replication/progress";
+import type { ReplicationStatus } from "@tau/database-replication/transport";
 import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 /** 统一云端同步：数据库、对话记录与资源文件合为一次同步流程，大文件按阈值温和拦截。 */
 
@@ -125,30 +130,78 @@ export function SyncSection() {
   );
   const automatic = useWindowQuery(connection, {
     queryKey: controlKey,
-    queryFn: scope => readReplicaControl(scope),
+    queryFn: async scope => {
+      const next = await readReplicaControl(scope);
+      const current = queryClient.getQueryData<typeof next>(controlKey);
+      return { ...next, runtime: newerReplicaRuntime(current?.runtime, next.runtime) };
+    },
     retry: false,
     refetchInterval: 1000,
   });
   useEffect(() => {
     if (!activeControl) return;
-    return on(
+    let disposed = false;
+    let refreshing = false;
+    let queued = false;
+    const refresh = () => {
+      if (refreshing) {
+        queued = true;
+        return;
+      }
+      refreshing = true;
+      void queryClient.invalidateQueries({ queryKey: controlKey, exact: true }).finally(() => {
+        refreshing = false;
+        if (!disposed && queued) {
+          queued = false;
+          refresh();
+        }
+      });
+    };
+    const unsubscribe = on(
       "database:replica-progress",
-      (_event, value: { databaseName: string; progress?: ReplicaSyncProgress }) => {
+      (
+        _event,
+        value: { databaseName: string; progress?: ReplicaSyncProgress; runtime?: ReplicationStatus }
+      ) => {
         if (value.databaseName !== controlScope.databaseName) return;
-        queryClient.setQueryData<typeof automatic.data>(controlKey, current =>
-          current
-            ? {
-                ...current,
-                runtime: {
-                  ...current.runtime,
-                  ...(value.progress && { phase: "syncing" as const, quietCheck: false }),
-                  progress: value.progress,
-                },
-              }
-            : current
-        );
+        const runtime = value.runtime;
+        const current = queryClient.getQueryData<typeof automatic.data>(controlKey);
+        if (!current) return;
+        if (!runtime) {
+          if (!value.progress) return refresh();
+          if (current.registration?.phase === "active") return;
+          queryClient.setQueryData(controlKey, {
+            ...current,
+            runtime: { phase: "syncing", progress: value.progress },
+          });
+          return;
+        }
+        if (!runtime.sessionId || runtime.sessionId !== current.runtime.sessionId) return refresh();
+        if (newerReplicaRuntime(current.runtime, runtime) !== runtime) return;
+        if (runtime.phase !== "syncing") {
+          if (
+            current.runtime.phase !== runtime.phase ||
+            current.runtime.watchState !== runtime.watchState
+          )
+            refresh();
+          return;
+        }
+        queryClient.setQueryData(controlKey, {
+          ...current,
+          runtime: {
+            ...current.runtime,
+            ...runtime,
+            progress: value.progress,
+            error: undefined,
+            retryError: current.runtime.error ?? current.runtime.retryError,
+          },
+        });
       }
     );
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
   }, [activeControl, controlScope.databaseName, controlKey, queryClient]);
   const scheduleKey = [
     "settings",
@@ -192,7 +245,10 @@ export function SyncSection() {
       syncReplicaNow(input.scope),
     onSuccess: async (status, input) => {
       await queryClient.cancelQueries({ queryKey: input.key, exact: true });
-      queryClient.setQueryData(input.key, status);
+      queryClient.setQueryData<typeof status>(input.key, current => ({
+        ...status,
+        runtime: newerReplicaRuntime(current?.runtime, status.runtime),
+      }));
       if (isCurrentScope(input.scope) && replicaSyncState(status.runtime).confirmed)
         toast.success(syncTranslator.t("automatic.syncNowDone"));
     },
@@ -218,7 +274,10 @@ export function SyncSection() {
     onMutate: input => queryClient.cancelQueries({ queryKey: input.key, exact: true }),
     onSuccess: async (status, input) => {
       await queryClient.cancelQueries({ queryKey: input.key, exact: true });
-      queryClient.setQueryData(input.key, status);
+      queryClient.setQueryData<typeof status>(input.key, current => ({
+        ...status,
+        runtime: newerReplicaRuntime(current?.runtime, status.runtime),
+      }));
     },
     onSettled: async (_status, _error, input) => {
       await queryClient.invalidateQueries({ queryKey: input.key, exact: true });

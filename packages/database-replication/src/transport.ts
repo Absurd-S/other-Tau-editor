@@ -1,11 +1,18 @@
 import { frameLimit, receiveWindow } from "./receive-window";
 import type { ReplicaIndex, ReplicaTransferReceipt } from "./transfer-receipt";
 export type { ReplicaTransferReceipt } from "./transfer-receipt";
-export type { ReplicaSyncProgress } from "./progress";
+export type {
+  ReplicaCheckDetail,
+  ReplicaSyncProgress,
+  ReplicaSyncRoundSummary,
+  ReplicaSyncTrigger,
+} from "./progress";
 import {
   throttleReplicaProgress,
   type ReplicaProgressListener,
   type ReplicaSyncProgress,
+  type ReplicaSyncRoundSummary,
+  type ReplicaSyncTrigger,
 } from "./progress";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
 import {
@@ -203,6 +210,14 @@ export type ReplicationStatus = {
   readonly lastSyncedAt?: number;
   readonly lastCheckedAt?: number;
   readonly quietCheck?: boolean;
+  readonly sessionId?: string;
+  readonly revision?: number;
+  readonly roundId?: string;
+  readonly roundStages?: readonly ReplicaSyncProgress["stage"][];
+  readonly checkObservation?: ReplicaSyncProgress;
+  readonly roundStartedAt?: number;
+  readonly activeTrigger?: ReplicaSyncTrigger;
+  readonly recentRounds?: readonly ReplicaSyncRoundSummary[];
   readonly historyCollection?: {
     readonly canPlan: boolean;
     readonly canExecute: boolean;
@@ -237,6 +252,9 @@ export class AutomaticReplicaSync {
   readonly #readProtocolEpochs: readonly number[];
   readonly #schemas = new Set<string>();
   #round = 0;
+  #revision = 0;
+  #roundStages = new Set<ReplicaSyncProgress["stage"]>();
+  #lastStage: ReplicaSyncProgress["stage"] | undefined;
   #activePhase: ReplicaDiagnosticPhase = "lifecycle";
   #known = 0;
   readonly #session = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -288,6 +306,12 @@ export class AutomaticReplicaSync {
   #lastSyncedAt: number | undefined;
   #lastCheckedAt: number | undefined;
   #trigger: Trigger = "follow-up";
+  #activeTrigger: ReplicaSyncTrigger | undefined;
+  #roundStartedAt: number | undefined;
+  #roundUploaded = 0;
+  #roundDownloaded = 0;
+  #roundAttachmentChunks = 0;
+  #recentRounds: ReplicaSyncRoundSummary[] = [];
   #quietCheck = false;
   readonly #transfers = new Map<
     PayloadKind,
@@ -490,26 +514,46 @@ export class AutomaticReplicaSync {
   get status(): ReplicationStatus {
     return this.#status;
   }
+  private enrichProgress(progress: ReplicaSyncProgress): ReplicaSyncProgress {
+    const trigger = progress.trigger ?? this.#activeTrigger;
+    const startedAt = progress.startedAt ?? this.#roundStartedAt;
+    if (trigger === progress.trigger && startedAt === progress.startedAt) return progress;
+    return { ...progress, ...(trigger ? { trigger } : {}), ...(startedAt ? { startedAt } : {}) };
+  }
   private revealTransfer(progress: ReplicaSyncProgress): void {
     if (!this.#quietCheck || !this.#running) return;
     this.#quietCheck = false;
-    this.statusChanged({ ...this.#status, progress });
+    this.#lastStage = progress.stage;
+    this.#roundStages.add(progress.stage);
+    this.statusChanged({ ...this.#status, progress: this.enrichProgress(progress) });
   }
-  private readonly progress = throttleReplicaProgress(progress => {
+  private readonly progress = (progress: ReplicaSyncProgress) => {
     if (!this.#running || this.#status.phase !== "syncing") return;
+    this.#lastStage = progress.stage;
+    if (progress.stage !== "syncing-resources" || progress.total || progress.bytesTotal)
+      this.#roundStages.add(progress.stage);
+    this.reportProgress(this.enrichProgress(progress));
+  };
+  private readonly reportProgress = throttleReplicaProgress(enriched => {
+    if (!this.#running || this.#status.phase !== "syncing") return;
+
     if (this.#quietCheck) {
+      if (enriched.stage === "checking-remote") {
+        this.statusChanged({ ...this.#status, checkObservation: enriched });
+        return;
+      }
       if (
-        progress.stage !== "downloading-changes" &&
-        progress.stage !== "verifying-facts" &&
-        progress.stage !== "writing-changes" &&
-        progress.stage !== "publishing-rollup" &&
-        progress.stage !== "verifying-rollup" &&
-        !(progress.stage === "syncing-resources" && progress.total)
+        enriched.stage !== "downloading-changes" &&
+        enriched.stage !== "verifying-facts" &&
+        enriched.stage !== "writing-changes" &&
+        enriched.stage !== "publishing-rollup" &&
+        enriched.stage !== "verifying-rollup" &&
+        !(enriched.stage === "syncing-resources" && enriched.total)
       )
         return;
       this.#quietCheck = false;
     }
-    this.statusChanged({ ...this.#status, progress });
+    this.statusChanged({ ...this.#status, progress: enriched });
   });
   private maintenanceContext(): ReplicaMaintenanceContext {
     const generation = this.#providerGeneration;
@@ -597,6 +641,12 @@ export class AutomaticReplicaSync {
   private statusChanged(status: ReplicationStatus): void {
     status = {
       ...status,
+      sessionId: this.#session,
+      revision: ++this.#revision,
+      roundStages: status.phase === "syncing" ? [...this.#roundStages] : undefined,
+      roundId: status.phase === "syncing" ? `${this.#session}-${this.#round}` : undefined,
+      checkObservation:
+        this.#quietCheck && status.phase === "syncing" ? status.checkObservation : undefined,
       checkpointPublished: this.#checkpointUploaded,
       progress: status.phase === "syncing" && !this.#quietCheck ? status.progress : undefined,
       deleteForbidden: this.#deleteForbidden || undefined,
@@ -605,6 +655,9 @@ export class AutomaticReplicaSync {
       retryError: status.phase === "syncing" ? this.#failureError : undefined,
       watchState: this.#watchState,
       quietCheck: (status.phase === "syncing" && this.#quietCheck) || undefined,
+      roundStartedAt: status.phase === "syncing" ? this.#roundStartedAt : undefined,
+      activeTrigger: status.phase === "syncing" ? this.#activeTrigger : undefined,
+      recentRounds: this.#recentRounds.length ? this.#recentRounds : undefined,
       lastCheckedAt: this.#lastCheckedAt,
       ...(this.#lastSyncedAt !== undefined ? { lastSyncedAt: this.#lastSyncedAt } : {}),
     };
@@ -813,6 +866,8 @@ export class AutomaticReplicaSync {
     }
     if (!this.#task)
       this.#task = (async () => {
+        // 先发布共享任务，避免状态监听器同步重入时启动第二个 pump。
+        await Promise.resolve();
         do {
           const lifecycle = this.#lifecycleGeneration;
           await this.pump();
@@ -852,16 +907,30 @@ export class AutomaticReplicaSync {
         if (local !== undefined && this.#replayError) this.#retryAt = undefined;
         this.#localQueuedAt = this.#pushQueuedAt = undefined;
         this.#trigger = "follow-up";
+        this.#activeTrigger = trigger;
+        this.#roundStartedAt = started;
+        this.#roundUploaded = 0;
+        this.#roundDownloaded = 0;
+        this.#roundAttachmentChunks = 0;
         this.#transfers.clear();
+        let roundError: Error | undefined;
+        let willRebind = false;
+        const round = `${this.#session}-${++this.#round}`;
+        this.#lastStage = "preparing";
+        this.#roundStages = new Set(["preparing"]);
         this.#quietCheck =
           trigger !== "manual" &&
           trigger !== "retry" &&
           !this.#pendingLocal &&
           this.#lastCheckedAt !== undefined &&
           (this.#status.phase === "idle" || !!this.#status.quietCheck);
-        this.statusChanged({ phase: "syncing", progress: { stage: "preparing" } });
+        this.statusChanged({
+          phase: "syncing",
+          progress: this.enrichProgress({ stage: "preparing" }),
+          resources: this.#resources,
+          backlog: this.#backlog,
+        });
         try {
-          const round = `${this.#session}-${++this.#round}`;
           this.diagnostics.setRound(round);
           for (const [cause, queuedAt] of [
             ["local", local],
@@ -877,11 +946,14 @@ export class AutomaticReplicaSync {
           await this.once(local !== undefined);
           if (this.#running && this.#transfers.size) this.#lastSyncedAt = Date.now();
         } catch (error) {
+          roundError = error instanceof Error ? error : new Error(String(error));
           if (error instanceof ReplicaProviderSessionChanged) {
             this.diagnostics.emit("transport", "session-reset");
             this.resetTransfers(true);
             if (!rebound) {
               rebound = true;
+              willRebind = true;
+              if (this.#trigger === "follow-up") this.#trigger = trigger;
               this.#dirty = true;
               continue;
             }
@@ -891,7 +963,30 @@ export class AutomaticReplicaSync {
           throw error;
         } finally {
           this.#quietCheck = false;
-          const durationMs = Date.now() - started;
+          const finishedAt = Date.now();
+          const durationMs = Math.max(0, finishedAt - started);
+          if (this.#running && trigger !== "flush" && !willRebind) {
+            const hasActivity =
+              this.#roundUploaded > 0 ||
+              this.#roundDownloaded > 0 ||
+              this.#roundAttachmentChunks > 0 ||
+              this.#transfers.size > 0;
+            this.recordRound({
+              roundId: round,
+              finishedAt,
+              trigger,
+              durationMs,
+              uploaded: this.#roundUploaded,
+              downloaded: this.#roundDownloaded,
+              attachmentChunks: this.#roundAttachmentChunks,
+              stages: [...this.#roundStages],
+              failedStage: roundError !== undefined ? this.#lastStage : undefined,
+              outcome: roundError !== undefined ? "error" : hasActivity ? "ok" : "no-change",
+              error: roundError?.message,
+            });
+          }
+          this.#roundStartedAt = undefined;
+          this.#activeTrigger = undefined;
           if (!this.#transfers.size && trigger !== "flush")
             this.diagnostics.emit("transport", "summary", {
               trigger,
@@ -933,12 +1028,22 @@ export class AutomaticReplicaSync {
         });
     }
   }
+  private recordRound(summary: ReplicaSyncRoundSummary) {
+    this.#recentRounds = [summary, ...this.#recentRounds].slice(0, 6);
+  }
   private transferred(kind: PayloadKind, direction: "upload" | "download", bytes: number) {
     const stats = this.#transfers.get(kind) ?? { uploadBytes: 0, downloadBytes: 0, count: 0 };
     stats.count++;
     if (direction === "upload") stats.uploadBytes += bytes;
     else stats.downloadBytes += bytes;
     this.#transfers.set(kind, stats);
+    if (kind === "events") {
+      if (direction === "upload") this.#roundUploaded++;
+      else this.#roundDownloaded++;
+    } else if (kind === "attachments") {
+      this.#roundAttachmentChunks++;
+      this.#roundStages.add("syncing-resources");
+    }
   }
   private resetTransfers(providerChanged = false): void {
     this.#receipt = undefined;
@@ -1207,6 +1312,7 @@ export class AutomaticReplicaSync {
     let index: ReplicaIndex | undefined;
     try {
       if (local) this.prepareDuringList();
+      this.progress({ stage: "checking-remote", detail: "list-remote" });
       index = await this.observe("list", () => this.remoteIndex());
     } finally {
       this.#listing = false;
@@ -1256,8 +1362,10 @@ export class AutomaticReplicaSync {
         failed: preparation.failed.length,
       });
     this.#activePhase = "transport";
-    this.progress({ stage: "checking-remote" });
-    if (!index || index.baseline) await this.checkSchema();
+    if (!index || index.baseline) {
+      this.progress({ stage: "checking-remote", detail: "schema" });
+      await this.checkSchema();
+    }
     const checkpoint = !this.#checkpointUploaded
       ? await this.observe(
           "checkpoint",
@@ -1275,6 +1383,7 @@ export class AutomaticReplicaSync {
       );
     const recovered = await this.endpoint.retryRejectedInputs?.();
     if (recovered && this.#replayError) this.#retryAt = undefined;
+    if (this.#peers) this.progress({ stage: "checking-remote", detail: "peers" });
     const peerRound = await this.observe("peer-before", () =>
       this.#peers?.before(index && !index.baseline ? index.names : undefined)
     );
@@ -1282,6 +1391,7 @@ export class AutomaticReplicaSync {
     let rollupReady = true;
     if (peerRound?.canPublish !== false && (maintenance || index?.baseline || this.#rollupScan)) {
       try {
+        this.progress({ stage: "checking-remote", detail: "rollups" });
         await this.observe("rollup-read", () => this.receiveRollups(local));
         if (this.#rollupScan && this.#receivingCoverage) this.#dirty = true;
       } catch (error) {
@@ -1480,7 +1590,7 @@ export class AutomaticReplicaSync {
         else this.#receivingCursor = page.cursor;
       }
     } while (page.hasMore && this.#running && peerRound?.canPublish !== false);
-    this.progress({ stage: "checking-remote" });
+    this.progress({ stage: "checking-remote", detail: "list-remote" });
     let fieldsReady = outgoingReady && rollupReady;
     for (const root of this.#readEventRoots) {
       if (root === eventsRoot) continue;
@@ -1493,11 +1603,14 @@ export class AutomaticReplicaSync {
         fieldsReady = false;
     } else if (this.provider.changes) {
       let more = true;
+      let listedCount = 0;
       let scanCursor = this.#providerCursor;
       let persistCursor = true;
       const cursors = new Set<string>(this.#providerCursor ? [this.#providerCursor] : []);
       const listChanges = this.provider.changes.bind(this.provider);
       while (more && this.#running) {
+        if (listedCount)
+          this.progress({ stage: "checking-remote", detail: "list-remote", checked: listedCount });
         let changes: ReplicaObjectChanges;
         try {
           changes = await this.observe("list", () => listChanges(eventsRoot, scanCursor));
@@ -1505,6 +1618,7 @@ export class AutomaticReplicaSync {
           if (!(error instanceof ReplicaProviderCursorExpired) || !scanCursor) throw error;
           this.diagnostics.emit("transport", "cursor-reset");
           this.resetTransfers();
+          listedCount = 0;
           scanCursor = undefined;
           persistCursor = true;
           this.#dirty = true;
@@ -1513,6 +1627,13 @@ export class AutomaticReplicaSync {
         }
         if (changes.hasMore && (!changes.names.length || cursors.has(changes.cursor)))
           throw new Error("同步变更游标没有前进");
+        listedCount += changes.names.length;
+        if (listedCount > 0)
+          this.progress({
+            stage: "checking-remote",
+            detail: "list-remote",
+            checked: listedCount,
+          });
         if (!(await this.receiveNames(eventsRoot, changes.names)).complete) {
           fieldsReady = false;
           persistCursor = false;
@@ -1908,10 +2029,26 @@ export class AutomaticReplicaSync {
     });
     // 固定本批候选，避免更新有界缓存时淘汰后面的已知对象并将其误判为缺失。
     const candidates = records.filter(record => !this.#published.has(record.name));
+    if (candidates.length) {
+      this.progress({
+        stage: "checking-remote",
+        detail: "diff-local",
+        checked: records.length - candidates.length,
+        checkedTotal: records.length,
+      });
+    }
     const known = new Set(
       await this.endpoint.knownEncodings(candidates.map(record => record.hash))
     );
     check();
+    if (candidates.length) {
+      this.progress({
+        stage: "checking-remote",
+        detail: "diff-local",
+        checked: records.length,
+        checkedTotal: records.length,
+      });
+    }
     const missing = candidates.filter(({ name, hash }) => {
       if (known.has(hash)) {
         this.#known++;

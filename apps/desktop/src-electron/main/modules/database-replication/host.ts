@@ -174,7 +174,8 @@ export class DesktopReplicaHost {
     private readonly notify: (notice: DatabaseReplicaNotice) => void,
     private readonly notifyProgress?: (
       name: string,
-      progress: ReplicationStatus["progress"]
+      progress: ReplicationStatus["progress"],
+      runtime?: ReplicationStatus
     ) => void
   ) {}
 
@@ -1175,7 +1176,31 @@ export class DesktopReplicaHost {
     session.stopStatus();
     session.stopStatus = session.sync.onStatus(status => {
       if (status.phase === "syncing") session.maintenance?.interrupt();
-      this.notifyProgress?.(name, status.progress);
+      // 广播只含进度和时序，错误明细、历史与资源清单通过绑定连接的查询获取。
+      const {
+        phase,
+        sessionId,
+        revision,
+        roundId,
+        roundStages,
+        roundStartedAt,
+        activeTrigger,
+        watchState,
+        quietCheck,
+        checkObservation,
+      } = status;
+      this.notifyProgress?.(name, status.progress, {
+        phase,
+        sessionId,
+        revision,
+        roundId,
+        roundStages,
+        roundStartedAt,
+        activeTrigger,
+        watchState,
+        quietCheck,
+        checkObservation,
+      });
       if (status.phase !== "error" || !status.error?.includes("REPLICA_DEVICE_RETIRED")) return;
       if (!this.registrations.get(key(name))?.rejoin) return;
       session.needsRecovery = true;

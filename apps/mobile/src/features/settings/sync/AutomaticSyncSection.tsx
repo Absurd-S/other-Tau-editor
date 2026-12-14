@@ -6,6 +6,9 @@ import { prepareSyncFeedback, hasFeedbackDraft } from "../feedback/useFeedbackDr
 import { APP_FEEDBACK_LIMITS } from "../../../services/appFeedback";
 import { SyncSegments } from "./SyncSegments";
 import { ReplicaProgress } from "./ReplicaProgress";
+import { SyncActivityStrip } from "./SyncActivityStrip";
+import { useTimedPresentation } from "@tau/shared/use-timed-presentation";
+import { replicaPresentation } from "@tau/database-replication/presentation";
 import { DeviceNameEditSheet } from "./DeviceNameRow";
 import { toast } from "../../../components/toast";
 import type {
@@ -19,7 +22,6 @@ import {
   Check,
   ChevronRight,
   CloudAlert,
-  CloudUpload,
   Copy,
   LoaderCircle,
   MessageSquare,
@@ -136,33 +138,27 @@ export function AutomaticSyncSection(props: {
   const [consent, setConsent] = useState<string>();
   const localOnly = consent === pendingKey;
   const runtime = props.status?.runtime;
-  const failure = props.error ?? runtime?.error;
-  const { syncing, confirmed, attachments } = replicaSyncState(runtime);
+  const failure = runtime?.error ?? props.error;
   const canDiagnose = Boolean(props.onDiagnostics) && !copying && !props.loading && !props.busy;
 
   const schedule = props.schedule;
   const intervalMin = schedule ? Math.round(schedule.pollIntervalMs / 60_000) : 0;
-  const watchState = props.status?.runtime.watchState;
-  const isRealtimeConnected = Boolean(
-    registration?.enabled && schedule?.autoSyncEnabled && watchState === "connected"
-  );
-  const isRealtimeDegraded = Boolean(
-    registration?.enabled &&
-    schedule?.autoSyncEnabled &&
-    (watchState === "reconnecting" || watchState === "disconnected")
-  );
+  const presentation = useTimedPresentation(replicaPresentation, {
+    enabled: Boolean(registration?.enabled),
+    registrationPhase: registration?.phase,
+    autoSyncEnabled: schedule?.autoSyncEnabled,
+    syncingNow: props.syncingNow,
+    busy: props.busy,
+    hasError: failure !== undefined,
+    runtime,
+  });
+  const isRealtimeStable =
+    presentation.realtimeStatus === "connected" ||
+    presentation.realtimeStatus === "reconnecting-grace";
+  const isRealtimeDegraded = presentation.realtimeStatus === "degraded";
   const isManualOff = Boolean(registration?.enabled && schedule && !schedule.autoSyncEnabled);
-  const isManualPending = Boolean(isManualOff && props.status?.runtime.pendingLocal);
   const lastCheckedText = formatLastSynced(runtime?.lastCheckedAt, locale);
   const lastSyncedText = formatLastSynced(runtime?.lastSyncedAt, locale);
-  const lastSyncedLine = [
-    lastCheckedText
-      ? syncTranslator.t("automatic.lastChecked", { time: lastCheckedText })
-      : undefined,
-    lastSyncedText ? syncTranslator.t("automatic.lastSynced", { time: lastSyncedText }) : undefined,
-  ]
-    .filter(Boolean)
-    .join(" · ");
 
   const openPairingSheet = async () => {
     setPairingOpen(true);
@@ -381,23 +377,7 @@ export function AutomaticSyncSection(props: {
     );
   }
 
-  /* ── 已启用增量同步：单行紧凑头 + 全宽进度/说明 + 克制情境操作 ── */
-  const phase = !registration.enabled
-    ? "paused"
-    : runtime?.phase === "error" ||
-        (registration.phase === "requested" && failure !== undefined && !props.busy)
-      ? "error"
-      : registration.phase === "requested"
-        ? "preparing"
-        : syncing
-          ? "syncing"
-          : confirmed
-            ? "current"
-            : "waiting";
-  const isSyncingPhase =
-    phase === "preparing" ||
-    phase === "syncing" ||
-    (Boolean(props.syncingNow) && phase !== "paused" && phase !== "error");
+  /* ── 已启用增量同步：一处动、其余皆静（顶头冻结 + 60px 活动轨 + 永驻操作按钮） ── */
   const canPause = registration.enabled && !props.busy && !props.loading;
   const canResume = !registration.enabled && !props.busy && !props.loading && props.ready;
   const failureMessage =
@@ -413,26 +393,48 @@ export function AutomaticSyncSection(props: {
       ? syncTranslator.t("automatic.pageIO")
       : failureMessage;
 
+  const activeDevicesCount = orderedDevices.filter(device => device.state !== "retired").length;
+  const channelLabel = !schedule
+    ? undefined
+    : !schedule.autoSyncEnabled
+      ? syncTranslator.t("activity.channelManual")
+      : isRealtimeStable
+        ? syncTranslator.t("activity.channelRealtime")
+        : syncTranslator.t("activity.channelPoll", { minutes: intervalMin });
+  const metaLeft = [
+    channelLabel,
+    activeDevicesCount > 0
+      ? syncTranslator.t("activity.devicesCount", { amount: activeDevicesCount })
+      : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const metaRight = lastSyncedText
+    ? syncTranslator.t("automatic.lastSynced", { time: lastSyncedText })
+    : lastCheckedText
+      ? syncTranslator.t("automatic.lastChecked", { time: lastCheckedText })
+      : "";
+
   const hero = (() => {
-    if (phase === "error")
+    if (presentation.healthMode === "error")
       return {
         tone: "bg-danger-soft text-danger",
         icon: <CloudAlert size={17} strokeWidth={2.1} aria-hidden="true" />,
         title: syncTranslator.t("automatic.errorTitle"),
         badge: syncTranslator.t("status.error"),
         badgeTone: "bg-danger-soft text-danger",
-        desc: "",
+        liveDot: false,
       };
-    if (phase === "paused")
+    if (presentation.healthMode === "paused")
       return {
         tone: "bg-warn-soft text-warn",
         icon: <Pause size={16} strokeWidth={2.2} aria-hidden="true" />,
         title: syncTranslator.t("automatic.pausedTitle"),
         badge: syncTranslator.t("automatic.badgePaused"),
         badgeTone: "bg-warn-soft text-warn",
-        desc: syncTranslator.t("automatic.pausedDesc"),
+        liveDot: false,
       };
-    if (isSyncingPhase)
+    if (presentation.healthMode === "preparing")
       return {
         tone: "bg-accent-soft text-accent-text",
         icon: (
@@ -443,75 +445,10 @@ export function AutomaticSyncSection(props: {
             aria-hidden="true"
           />
         ),
-        title: syncTranslator.t(
-          phase === "preparing" ? "automatic.preparing" : "automatic.syncing"
-        ),
+        title: syncTranslator.t("automatic.preparing"),
         badge: syncTranslator.t("mode.incremental"),
         badgeTone: "bg-accent-soft text-accent-text",
-        desc: "",
-      };
-    if (attachments)
-      return {
-        tone: "bg-info-soft text-info",
-        icon: <CloudUpload size={17} strokeWidth={2.1} aria-hidden="true" />,
-        title: syncTranslator.t(
-          attachments === "failed" ? "automatic.attachmentsFailed" : "automatic.attachmentsPending"
-        ),
-        badge: syncTranslator.t("mode.incremental"),
-        badgeTone: "bg-info-soft text-info",
-        desc: "",
-      };
-    if (isManualPending)
-      return {
-        tone: "bg-info-soft text-info",
-        icon: <CloudUpload size={17} strokeWidth={2.1} aria-hidden="true" />,
-        title: syncTranslator.t("automatic.manualPending"),
-        badge: syncTranslator.t("mode.incremental"),
-        badgeTone: "bg-info-soft text-info",
-        desc: syncTranslator.t("automatic.manualPendingDesc"),
-      };
-    if (isManualOff)
-      return {
-        tone: "bg-accent-soft text-accent-text",
-        icon: <Check size={17} strokeWidth={2.4} aria-hidden="true" />,
-        title: syncTranslator.t("automatic.manualClosed"),
-        badge: syncTranslator.t("mode.incremental"),
-        badgeTone: "bg-accent-soft text-accent-text",
-        desc: syncTranslator.t("automatic.manualClosedDesc"),
-      };
-    if (phase === "waiting")
-      return {
-        tone: "bg-accent-soft text-accent-text",
-        icon: <CloudUpload size={17} strokeWidth={2.1} aria-hidden="true" />,
-        title: syncTranslator.t(
-          runtime?.pendingLocal ? "automatic.manualPending" : "automatic.waiting"
-        ),
-        badge: syncTranslator.t(
-          isRealtimeConnected
-            ? "automatic.badgeRealtime"
-            : isRealtimeDegraded
-              ? "automatic.badgeDegraded"
-              : "mode.incremental"
-        ),
-        badgeTone: isRealtimeConnected
-          ? "bg-ok-soft text-ok"
-          : isRealtimeDegraded
-            ? "bg-warn-soft text-warn"
-            : "bg-accent-soft text-accent-text",
-        liveDot: isRealtimeConnected,
-        desc: isRealtimeDegraded
-          ? syncTranslator.t("automatic.realtimeDegradedDesc", { minutes: intervalMin })
-          : "",
-      };
-    if (isRealtimeConnected)
-      return {
-        tone: "bg-ok-soft text-ok",
-        icon: <Check size={17} strokeWidth={2.4} aria-hidden="true" />,
-        title: syncTranslator.t("automatic.current"),
-        badge: syncTranslator.t("automatic.badgeRealtime"),
-        badgeTone: "bg-ok-soft text-ok",
-        liveDot: true,
-        desc: syncTranslator.t("automatic.realtimeConnectedDesc"),
+        liveDot: false,
       };
     if (isRealtimeDegraded)
       return {
@@ -520,19 +457,26 @@ export function AutomaticSyncSection(props: {
         title: syncTranslator.t("automatic.realtimeDegraded"),
         badge: syncTranslator.t("automatic.badgeDegraded"),
         badgeTone: "bg-warn-soft text-warn",
-        desc: syncTranslator.t("automatic.realtimeDegradedDesc", { minutes: intervalMin }),
+        liveDot: false,
+      };
+    if (isRealtimeStable)
+      return {
+        tone: "bg-ok-soft text-ok",
+        icon: <Check size={17} strokeWidth={2.4} aria-hidden="true" />,
+        title: syncTranslator.t("activity.healthyTitle"),
+        badge: syncTranslator.t("automatic.badgeRealtime"),
+        badgeTone: "bg-ok-soft text-ok",
+        liveDot: true,
       };
     return {
       tone: "bg-ok-soft text-ok",
       icon: <Check size={17} strokeWidth={2.4} aria-hidden="true" />,
-      title: syncTranslator.t("automatic.current"),
+      title: syncTranslator.t(isManualOff ? "automatic.manualClosed" : "activity.healthyTitle"),
       badge: syncTranslator.t("mode.incremental"),
       badgeTone: "bg-accent-soft text-accent-text",
-      desc: "",
+      liveDot: false,
     };
   })();
-
-  const normalSummary = [lastSyncedLine, hero.desc].filter(Boolean).join(" · ");
 
   const runSyncNow = () => {
     void Promise.resolve(props.onSyncNow?.())
@@ -587,16 +531,15 @@ export function AutomaticSyncSection(props: {
 
   return (
     <>
-      {/* 1. 紧凑同步状态卡（单行状态头 + 全宽进度/说明 + 情境按钮） */}
+      {/* 1. 零抖动同步状态卡（顶头稳态 + 60px 固定活动轨 + 永驻操作按钮） */}
       <section className="setting-group p-4 text-left">
         <div className="flex items-center gap-2.5">
-          <span className={`grid size-8 shrink-0 place-items-center rounded-[10px] ${hero.tone}`}>
+          <span
+            className={`grid size-8 shrink-0 place-items-center rounded-[10px] transition-colors duration-200 ${hero.tone}`}
+          >
             {hero.icon}
           </span>
-          <h2
-            role="status"
-            className="text-ink-1 text-tau-title min-w-0 flex-1 leading-tight font-bold tracking-tight text-pretty [overflow-wrap:anywhere]"
-          >
+          <h2 className="text-ink-1 text-tau-title min-w-0 flex-1 truncate leading-tight font-bold tracking-tight">
             {hero.title}
           </h2>
           <span
@@ -607,24 +550,39 @@ export function AutomaticSyncSection(props: {
           </span>
         </div>
 
-        {/* 同步中：始终展示真实阶段或兜底检查进度 + 后台提示，不重复堆放「立即同步」 */}
-        {isSyncingPhase && (
-          <>
-            <ReplicaProgress
-              progress={props.status?.runtime.progress}
-              fallbackStage={phase === "preparing" ? "preparing" : "checking-remote"}
-              lastSyncedLine={lastSyncedLine}
-            />
-            <p className="border-line-2 text-ink-3 text-tau-micro mt-3 border-t pt-2.5">
-              {runtime?.retryError
-                ? syncTranslator.t("automatic.retryingAfterError", { reason: runtime.retryError })
-                : syncTranslator.t("automatic.backgroundHint")}
-            </p>
-          </>
-        )}
+        <SyncActivityStrip
+          view={presentation}
+          lastCheckedAt={runtime?.lastCheckedAt}
+          lastSyncedAt={runtime?.lastSyncedAt}
+          retryError={runtime?.retryError}
+          errorText={presentation.healthMode === "error" ? errorText : undefined}
+          isManualOff={isManualOff}
+          pendingLocal={runtime?.pendingLocal}
+        />
 
-        {/* 同步异常：全宽错误条 + 重试主按钮 + 实体诊断按钮 */}
-        {!isSyncingPhase && phase === "error" && (
+        <div className="text-ink-3 text-tau-micro mt-2.5 flex h-5 items-center justify-between gap-2 tabular-nums">
+          <span className="min-w-0 truncate">{metaLeft}</span>
+          <span className="min-w-0 truncate text-right">{metaRight}</span>
+        </div>
+
+        {props.error !== undefined && presentation.healthMode !== "error" && (
+          <div
+            role="alert"
+            className="bg-danger-soft text-ink-1 text-tau-sm mt-3 rounded-[10px] p-3 [overflow-wrap:anywhere]"
+          >
+            {errorText}
+            <button
+              type="button"
+              className={HERO_SUBTLE_BTN + " mt-2"}
+              disabled={props.busy || props.scheduleBusy}
+              onClick={props.onRead}
+            >
+              {syncTranslator.t("activity.refresh")}
+            </button>
+          </div>
+        )}
+        {/* 同步异常：全宽错误说明 + 重试主按钮 + 诊断按钮 */}
+        {presentation.healthMode === "error" && (
           <>
             <p
               role="alert"
@@ -694,64 +652,54 @@ export function AutomaticSyncSection(props: {
           </>
         )}
 
-        {/* 已暂停：简洁说明 + 唯一「恢复同步」主按钮 */}
-        {!isSyncingPhase && phase === "paused" && (
-          <>
-            <p className="text-ink-2 text-tau-sm mt-2 leading-snug text-pretty">{hero.desc}</p>
-            <div className="mt-3.5">
-              <button
-                type="button"
-                disabled={!canResume}
-                onClick={() => props.onSet(true)}
-                className={`${HERO_PRIMARY_BTN} w-full`}
-              >
-                {props.busy && (
-                  <LoaderCircle size={15} className="shrink-0 animate-spin" aria-hidden="true" />
-                )}
-                {syncTranslator.t("automatic.resume")}
-              </button>
-            </div>
-          </>
+        {/* 已暂停：唯一「恢复同步」主按钮 */}
+        {presentation.healthMode === "paused" && (
+          <div className="mt-3">
+            <button
+              type="button"
+              disabled={!canResume}
+              onClick={() => props.onSet(true)}
+              className={`${HERO_PRIMARY_BTN} w-full`}
+            >
+              {props.busy && (
+                <LoaderCircle size={15} className="shrink-0 animate-spin" aria-hidden="true" />
+              )}
+              {syncTranslator.t("automatic.resume")}
+            </button>
+          </div>
         )}
 
-        {/* 正常在线 / 手动 / 等待态：全宽单行摘要 + 最多 1 主 1 次按钮 */}
-        {!isSyncingPhase && phase !== "error" && phase !== "paused" && (
-          <>
-            {normalSummary && (
-              <p className="text-ink-2 text-tau-sm mt-2 leading-snug text-pretty tabular-nums">
-                {normalSummary}
-              </p>
-            )}
-            {registration.enabled &&
-              registration.phase === "active" &&
-              (props.onSyncNow || canAddDevice) && (
-                <div className="mt-3.5 flex flex-wrap gap-2">
-                  {props.onSyncNow && (
-                    <button
-                      type="button"
-                      disabled={
-                        props.busy || props.loading || !props.ready || Boolean(props.syncingNow)
-                      }
-                      onClick={runSyncNow}
-                      className={`${HERO_PRIMARY_BTN} grow basis-32`}
-                    >
-                      {syncTranslator.t("automatic.syncNow")}
-                    </button>
-                  )}
-                  {canAddDevice && (
-                    <button
-                      type="button"
-                      disabled={props.busy || props.loading}
-                      onClick={() => void openPairingSheet()}
-                      className={HERO_SECONDARY_BTN}
-                    >
-                      {syncTranslator.t("pair.addShort")}
-                    </button>
-                  )}
-                </div>
+        {/* 正常态 / 同步中：操作按钮永驻原位，不随后台检查消失塌缩 */}
+        {presentation.healthMode !== "error" &&
+          presentation.healthMode !== "paused" &&
+          registration.enabled &&
+          registration.phase === "active" &&
+          (props.onSyncNow || canAddDevice) && (
+            <div className="mt-3 grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+              {props.onSyncNow && (
+                <button
+                  type="button"
+                  disabled={
+                    props.busy || props.loading || !props.ready || Boolean(props.syncingNow)
+                  }
+                  onClick={runSyncNow}
+                  className={HERO_PRIMARY_BTN}
+                >
+                  {syncTranslator.t("automatic.syncNow")}
+                </button>
               )}
-          </>
-        )}
+              {canAddDevice && (
+                <button
+                  type="button"
+                  disabled={props.busy || props.loading}
+                  onClick={() => void openPairingSheet()}
+                  className={HERO_SECONDARY_BTN}
+                >
+                  {syncTranslator.t("pair.addShort")}
+                </button>
+              )}
+            </div>
+          )}
       </section>
 
       {/* 2. 自动同步（实时推送在线时隐藏同步频率选择器） */}
@@ -790,7 +738,7 @@ export function AutomaticSyncSection(props: {
                 </div>
                 <div className="text-ink-3 mt-0.5 text-[12.5px]">
                   {schedule.autoSyncEnabled
-                    ? isRealtimeConnected
+                    ? isRealtimeStable
                       ? syncTranslator.t("schedule.autoSyncDescRealtime")
                       : isRealtimeDegraded
                         ? syncTranslator.t("schedule.autoSyncDescDegraded", {
@@ -808,7 +756,7 @@ export function AutomaticSyncSection(props: {
               />
             </div>
 
-            {schedule.autoSyncEnabled && !isRealtimeConnected && (
+            {schedule.autoSyncEnabled && !isRealtimeStable && (
               <div className="border-line-2 space-y-2 border-t px-4 py-3">
                 <div className="flex items-center gap-1">
                   <span className="text-ink-1 text-[15px] font-medium">

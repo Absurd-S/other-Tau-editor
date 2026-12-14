@@ -1,5 +1,33 @@
 import type { ReplicationStatus } from "./transport";
 
+export type ReplicaSyncTrigger =
+  | "manual"
+  | "poll"
+  | "foreground"
+  | "local"
+  | "push"
+  | "connected"
+  | "configuration"
+  | "retry"
+  | "follow-up"
+  | "flush";
+
+export type ReplicaCheckDetail = "schema" | "peers" | "rollups" | "list-remote" | "diff-local";
+
+export interface ReplicaSyncRoundSummary {
+  readonly roundId?: string;
+  readonly finishedAt: number;
+  readonly trigger: ReplicaSyncTrigger;
+  readonly durationMs: number;
+  readonly uploaded: number;
+  readonly downloaded: number;
+  readonly attachmentChunks: number;
+  readonly stages?: readonly ReplicaSyncProgress["stage"][];
+  readonly failedStage?: ReplicaSyncProgress["stage"];
+  readonly outcome: "ok" | "no-change" | "error";
+  readonly error?: string;
+}
+
 export interface ReplicaSyncProgress {
   readonly stage:
     | "preparing"
@@ -23,6 +51,11 @@ export interface ReplicaSyncProgress {
     | "installing"
     | "registering";
   readonly table?: string;
+  readonly trigger?: ReplicaSyncTrigger;
+  readonly startedAt?: number;
+  readonly detail?: ReplicaCheckDetail;
+  readonly checked?: number;
+  readonly checkedTotal?: number;
   readonly completed?: number;
   readonly saved?: number;
   readonly total?: number;
@@ -66,9 +99,12 @@ export function throttleReplicaProgress(send: ReplicaProgressListener): ReplicaP
     if (
       last?.stage === progress.stage &&
       last.table === progress.table &&
+      last.startedAt === progress.startedAt &&
+      last.detail === progress.detail &&
       now - at < 200 &&
       !(progress.stage === "syncing-resources" && last.completed !== progress.completed) &&
-      !(progress.total && progress.completed === progress.total)
+      !(progress.total && progress.completed === progress.total) &&
+      !(progress.checkedTotal && progress.checked === progress.checkedTotal)
     )
       return;
     last = progress;
@@ -270,4 +306,16 @@ export function describeReplicaProgress(
         ? (p.rowsCompleted ?? 0) / p.rowsTotal
         : undefined;
   return { label: details.join(" · "), value: fraction === undefined ? undefined : 100 * fraction };
+}
+
+/** 同一宿主内，较晚返回的轮询不能撤销已收到的进度。 */
+export function newerReplicaRuntime(
+  current: ReplicationStatus | undefined,
+  incoming: ReplicationStatus
+) {
+  return current?.sessionId &&
+    current.sessionId === incoming.sessionId &&
+    (current.revision ?? 0) > (incoming.revision ?? 0)
+    ? current
+    : incoming;
 }

@@ -58,6 +58,8 @@
     "./store": "./src/store.ts",
     "./feedback": "./src/feedback.ts",
     "./progress": "./src/progress.ts",
+    "./activity": "./src/activity.ts",
+    "./presentation": "./src/presentation.ts",
     "./transport": "./src/transport.ts",
     "./unique-keys": "./src/unique-keys.ts",
     "./driver": "./src/driver.ts",

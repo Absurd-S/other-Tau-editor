@@ -1,9 +1,11 @@
-import { replicaSyncState } from "@tau/database-replication/progress";
 import { replicaFeedbackMessage } from "@tau/database-replication/feedback";
 import type { ReplicaDiagnosticSummary } from "@tau/database-replication/diagnostics";
 import { openFeedbackWindow } from "@/commands/feedback";
 import { APP_FEEDBACK_LIMITS } from "@/types/app-feedback";
 import { ReplicaProgress } from "./ReplicaProgress";
+import { SyncActivityStrip } from "./SyncActivityStrip";
+import { useTimedPresentation } from "@tau/shared/use-timed-presentation";
+import { replicaPresentation } from "@tau/database-replication/presentation";
 import type {
   MainReplicaControlStatus,
   ReplicaCollectionRequest,
@@ -150,38 +152,21 @@ export function AutomaticSyncSection({
   );
   const collectionDisabled = busy || loading || !ready || !registration?.enabled;
 
-  const sync = replicaSyncState(status?.runtime);
-  const phase = loading
-    ? "reading"
-    : !status && failure
-      ? "error"
-      : !registration
-        ? "off"
-        : !registration.enabled
-          ? "paused"
-          : status?.runtime.phase === "error" ||
-              (registration.phase === "requested" && failure !== undefined && !busy)
-            ? "error"
-            : registration.phase === "requested"
-              ? "preparing"
-              : sync.syncing
-                ? "syncing"
-                : sync.confirmed
-                  ? "current"
-                  : "waiting";
-
   const intervalMin = schedule ? Math.round(schedule.pollIntervalMs / 60_000) : 0;
-  const watchState = status?.runtime.watchState;
-  const isRealtimeConnected = Boolean(
-    registration?.enabled && schedule?.autoSyncEnabled && watchState === "connected"
-  );
-  const isRealtimeDegraded = Boolean(
-    registration?.enabled &&
-    schedule?.autoSyncEnabled &&
-    (watchState === "reconnecting" || watchState === "disconnected")
-  );
+  const presentation = useTimedPresentation(replicaPresentation, {
+    enabled: Boolean(registration?.enabled),
+    registrationPhase: registration?.phase,
+    autoSyncEnabled: schedule?.autoSyncEnabled,
+    syncingNow,
+    busy,
+    hasError: failure !== undefined,
+    runtime: status?.runtime,
+  });
+  const isRealtimeStable =
+    presentation.realtimeStatus === "connected" ||
+    presentation.realtimeStatus === "reconnecting-grace";
+  const isRealtimeDegraded = presentation.realtimeStatus === "degraded";
   const isManualOff = Boolean(registration?.enabled && schedule && !schedule.autoSyncEnabled);
-  const isManualPending = Boolean(isManualOff && status?.runtime.pendingLocal);
   const lastCheckedText = formatLastSynced(status?.runtime.lastCheckedAt, locale);
   const lastSyncedText = formatLastSynced(status?.runtime.lastSyncedAt, locale);
 
@@ -413,24 +398,20 @@ export function AutomaticSyncSection({
     );
   }
 
-  /* ── 已启用增量同步：状态（融合添加其他设备）+ 自动同步 + 附件下载方式 + 设备 + 云端维护 ── */
+  /* ── 已启用增量同步：一处动、其余皆静（顶头冻结 + 固定活动轨 + 稳态摘要） ── */
   const statusDisplay = (() => {
-    if (phase === "error") return { title: t("automatic.error"), desc: undefined };
-    if (phase === "paused") return { title: t("automatic.paused"), desc: undefined };
-    if (phase === "preparing") return { title: t("automatic.preparing"), desc: undefined };
-    if (phase === "syncing" || syncingNow)
-      return { title: t("automatic.syncing"), desc: undefined };
-    if (isManualPending)
-      return {
-        title: t("automatic.manualPending"),
-        desc: t("automatic.manualPendingDesc"),
-      };
+    if (presentation.healthMode === "error")
+      return { title: t("automatic.error"), desc: undefined };
+    if (presentation.healthMode === "paused")
+      return { title: t("automatic.paused"), desc: undefined };
+    if (presentation.healthMode === "preparing")
+      return { title: t("automatic.preparing"), desc: undefined };
     if (isManualOff)
       return {
         title: t("automatic.manualClosed"),
         desc: t("automatic.manualClosedDesc"),
       };
-    if (isRealtimeConnected)
+    if (isRealtimeStable)
       return {
         title: t("automatic.realtimeConnected"),
         desc: undefined,
@@ -440,24 +421,19 @@ export function AutomaticSyncSection({
         title: t("automatic.realtimeDegraded"),
         desc: t("automatic.realtimeDegradedDesc", { minutes: intervalMin }),
       };
-    if (phase === "waiting") return { title: t("automatic.waiting"), desc: undefined };
-    return { title: t("automatic.current"), desc: undefined };
+    return { title: t("activity.healthyTitle"), desc: undefined };
   })();
 
-  const confirmed = phase === "current" && !syncingNow;
-  const attachmentStatus =
-    sync.attachments === "syncing"
-      ? t("progress.syncing-resources")
-      : sync.attachments === "failed"
-        ? t("automatic.attachmentsFailed")
-        : sync.attachments === "pending"
-          ? t("automatic.attachmentsPending")
-          : undefined;
+  const attachmentStatus = status?.runtime.resources?.failed.length
+    ? t("automatic.attachmentsFailed")
+    : status?.runtime.resources?.pending
+      ? t("automatic.attachmentsPending")
+      : undefined;
   const triggerStatText = !schedule
     ? t("automatic.reading")
     : !schedule.autoSyncEnabled
       ? t("automatic.triggerManual")
-      : isRealtimeConnected
+      : isRealtimeStable
         ? t("automatic.triggerRealtime")
         : isRealtimeDegraded
           ? t("automatic.triggerDegraded", { minutes: intervalMin })
@@ -471,17 +447,17 @@ export function AutomaticSyncSection({
   ];
 
   const heroIcon = (() => {
-    if (phase === "error")
+    if (presentation.healthMode === "error")
       return {
         tone: "bg-danger-soft text-danger",
         node: <CloudOff size={18} strokeWidth={2} aria-hidden="true" />,
       };
-    if (phase === "paused")
+    if (presentation.healthMode === "paused")
       return {
         tone: "bg-warn-soft text-warn",
         node: <Pause size={17} strokeWidth={2.1} aria-hidden="true" />,
       };
-    if (phase === "preparing" || phase === "syncing" || syncingNow)
+    if (presentation.healthMode === "preparing")
       return {
         tone: "bg-accent-soft text-accent-text",
         node: (
@@ -504,6 +480,15 @@ export function AutomaticSyncSection({
     };
   })();
 
+  const heroErrorText =
+    failure !== undefined
+      ? String(failure).includes("REPLICA_BACKUP_FAILED")
+        ? t("automatic.backupFailed")
+        : failure instanceof Error
+          ? failure.message
+          : String(failure)
+      : undefined;
+
   const timeMeta = lastSyncedText
     ? t("automatic.lastSynced", { time: lastSyncedText })
     : lastCheckedText
@@ -514,21 +499,21 @@ export function AutomaticSyncSection({
 
   return (
     <>
-      {/* 1. 运行状态（紧凑头行 + 右侧精简动作条，常态不堆叠诊断按钮） */}
+      {/* 1. 运行状态（顶头稳态 + 固定高度活动轨 + 稳态三列摘要，日常同步零抖动） */}
       <SettingsGroup bare>
         <Panel pad="none" className="rounded-[16px] p-5">
           <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3.5">
-            <div className="flex min-w-0 items-center gap-3.5">
+            <div className="flex min-w-0 flex-[1_1_190px] items-center gap-3.5">
               <span
                 className={cn(
-                  "grid size-10 shrink-0 place-items-center rounded-[11px]",
+                  "grid size-10 shrink-0 place-items-center rounded-[11px] transition-colors duration-200",
                   heroIcon.tone
                 )}
               >
                 {heroIcon.node}
               </span>
               <div className="min-w-0">
-                <p role="status" className="text-tau-body-lg text-ink-1 leading-snug font-semibold">
+                <p className="text-tau-body-lg text-ink-1 leading-snug font-semibold">
                   {statusDisplay.title}
                 </p>
                 {statusMetaLine && (
@@ -540,10 +525,11 @@ export function AutomaticSyncSection({
             </div>
 
             <div className="flex shrink-0 flex-wrap items-center gap-2">
-              {phase === "error" && registration.enabled && (
+              {presentation.healthMode === "error" && registration.enabled && (
                 <Button
                   variant="primary"
                   size="sm"
+                  className="w-[108px]"
                   loading={syncingNow}
                   disabled={
                     busy ||
@@ -559,7 +545,7 @@ export function AutomaticSyncSection({
                   {t("action.retry")}
                 </Button>
               )}
-              {phase !== "error" &&
+              {presentation.healthMode !== "error" &&
                 registration.enabled &&
                 registration.phase === "active" &&
                 onSyncNow && (
@@ -567,8 +553,8 @@ export function AutomaticSyncSection({
                     variant="primary"
                     size="sm"
                     icon={RefreshCw}
+                    className="w-[108px]"
                     loading={syncingNow}
-                    loadingText={t("automatic.syncingNow")}
                     disabled={busy || loading || !ready || syncingNow}
                     onClick={() => void onSyncNow()}
                   >
@@ -600,27 +586,22 @@ export function AutomaticSyncSection({
             </div>
           </div>
 
-          {status?.runtime.progress && (
-            <div className="border-line-2 mt-4 border-t pt-4">
-              <ReplicaProgress progress={status.runtime.progress} />
-              {status.runtime.retryError && (
-                <p className="text-tau-meta text-ink-2 mt-2 [overflow-wrap:anywhere]">
-                  {t("automatic.retryingAfterError", { reason: status.runtime.retryError })}
-                </p>
-              )}
-            </div>
-          )}
+          <SyncActivityStrip
+            view={presentation}
+            lastCheckedAt={status?.runtime.lastCheckedAt}
+            lastSyncedAt={status?.runtime.lastSyncedAt}
+            retryError={status?.runtime.retryError}
+            errorText={heroErrorText}
+            isManualOff={isManualOff}
+            pendingLocal={status?.runtime.pendingLocal}
+          />
 
           {failure !== undefined && (
-            <div className="bg-danger-soft text-ink-1 mt-4 space-y-2.5 rounded-[12px] px-3.5 py-3">
+            <div className="bg-danger-soft text-ink-1 mt-3.5 space-y-2.5 rounded-[12px] px-3.5 py-3">
               <p role="alert" className="text-tau-meta leading-relaxed">
-                {String(failure).includes("REPLICA_BACKUP_FAILED")
-                  ? t("automatic.backupFailed")
-                  : failure instanceof Error
-                    ? failure.message
-                    : String(failure)}
+                {heroErrorText}
               </p>
-              {phase === "error" && (
+              {presentation.healthMode === "error" && (
                 <p className="text-tau-sm text-ink-2 leading-relaxed">
                   {t("help.errorRecovery.body")}
                 </p>
@@ -655,17 +636,17 @@ export function AutomaticSyncSection({
               <dt className="text-tau-sm text-ink-3">{t("automatic.statPending")}</dt>
               <dd
                 className={cn(
-                  "text-tau-body mt-1 font-semibold",
-                  status?.runtime.pendingLocal || attachmentStatus
+                  "text-tau-body mt-1 truncate font-semibold",
+                  status?.runtime.pendingLocal ||
+                    attachmentStatus ||
+                    status?.runtime.backlog?.waiting
                     ? "text-accent-text"
-                    : confirmed
-                      ? "text-ok"
-                      : "text-ink-3"
+                    : "text-ok"
                 )}
               >
-                {status?.runtime.pendingLocal
+                {status?.runtime.pendingLocal || status?.runtime.backlog?.waiting
                   ? t("automatic.pendingYes")
-                  : (attachmentStatus ?? (confirmed ? t("automatic.pendingNone") : "—"))}
+                  : (attachmentStatus ?? t("automatic.pendingNone"))}
               </dd>
             </div>
             <div className="min-w-0">
@@ -767,7 +748,7 @@ export function AutomaticSyncSection({
           action={
             schedule.autoSyncEnabled && (
               <span className="text-tau-sm text-ink-3 tabular-nums">
-                {isRealtimeConnected
+                {isRealtimeStable
                   ? t("schedule.nextRealtime")
                   : isRealtimeDegraded
                     ? t("schedule.nextDegraded", { minutes: intervalMin })
@@ -780,7 +761,7 @@ export function AutomaticSyncSection({
             title={t("schedule.autoSync")}
             description={
               schedule.autoSyncEnabled
-                ? isRealtimeConnected
+                ? isRealtimeStable
                   ? t("schedule.autoSyncDescRealtime")
                   : isRealtimeDegraded
                     ? t("schedule.autoSyncDescDegraded")
@@ -796,7 +777,7 @@ export function AutomaticSyncSection({
             />
           </SettingRow>
 
-          {schedule.autoSyncEnabled && !isRealtimeConnected && (
+          {schedule.autoSyncEnabled && !isRealtimeStable && (
             <SettingRow
               title={
                 <span className="inline-flex items-center gap-1.5">

@@ -140,3 +140,26 @@ html {
 ::view-transition-old(page-morph) {
   animation-duration: 180ms;
 }
+
+@keyframes sync-progress-glide {
+  0% {
+    transform: translateX(-110%);
+  }
+  50% {
+    transform: translateX(150%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+.sync-progress-glide {
+  width: 32%;
+  animation: sync-progress-glide 2.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sync-progress-glide {
+    animation: none;
+  }
+}

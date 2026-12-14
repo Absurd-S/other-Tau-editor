@@ -1,4 +1,4 @@
-import { throttleReplicaProgress } from "@tau/database-replication/progress";
+import { newerReplicaRuntime, throttleReplicaProgress } from "@tau/database-replication/progress";
 import { subscribeMobileReplicaProgress } from "../../../services/replica-background";
 import { readMobileReplicaDiagnostics } from "../../../services/replica-diagnostics";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -28,10 +28,11 @@ import {
 interface Owner {
   readonly key: string;
   active: boolean;
-  reading: boolean;
+  reading?: number;
   changing: boolean;
   configuring: boolean;
   serial: number;
+  runtimeVersion: number;
 }
 export function useAutomaticSync(database: string | null) {
   const replacement = useSyncExternalStore(subscribeDatabaseReplacement, () =>
@@ -40,21 +41,6 @@ export function useAutomaticSync(database: string | null) {
   const key = JSON.stringify([database, replacement.version]);
   const owner = useRef<Owner | undefined>(undefined);
   const [snapshot, setSnapshot] = useState<{ key: string; status: MainReplicaControlStatus }>();
-  useEffect(
-    () =>
-      subscribeMobileReplicaProgress((name, progress) => {
-        if (name === database)
-          setSnapshot(previous =>
-            previous?.key === key
-              ? {
-                  key,
-                  status: { ...previous.status, runtime: { ...previous.status.runtime, progress } },
-                }
-              : previous
-          );
-      }),
-    [database, key]
-  );
   const [scheduleSnapshot, setScheduleSnapshot] = useState<{
     key: string;
     config: ReplicaSyncConfiguration;
@@ -64,6 +50,20 @@ export function useAutomaticSync(database: string | null) {
   const [failure, setFailure] = useState<{ key: string; error: unknown }>();
   const [readFailure, setReadFailure] = useState<{ key: string; error: unknown }>();
   const [changing, setChanging] = useState<string>();
+  const applySnapshot = useMemoizedFn((status: MainReplicaControlStatus, keepRuntime = false) => {
+    setSnapshot(previous => ({
+      key,
+      status: {
+        ...status,
+        runtime:
+          previous?.key !== key
+            ? status.runtime
+            : keepRuntime
+              ? previous.status.runtime
+              : newerReplicaRuntime(previous.status.runtime, status.runtime),
+      },
+    }));
+  });
   const read = useMemoizedFn(async (force = false) => {
     const current = owner.current;
     if (
@@ -74,8 +74,9 @@ export function useAutomaticSync(database: string | null) {
     )
       return;
     if (current.reading && !force) return;
-    current.reading = true;
     const serial = ++current.serial;
+    current.reading = serial;
+    const runtimeVersion = current.runtimeVersion;
     const check = () => {
       if (!current.active || owner.current !== current)
         throw new Error("DATABASE_REPLACED: 原同步状态页面已失效");
@@ -89,7 +90,8 @@ export function useAutomaticSync(database: string | null) {
       ]);
       check();
       if (serial === current.serial) {
-        if (status.status === "fulfilled") setSnapshot({ key, status: status.value });
+        if (status.status === "fulfilled")
+          applySnapshot(status.value, runtimeVersion !== current.runtimeVersion);
         setScheduleSnapshot(
           config.status === "fulfilled" ? { key, config: config.value } : undefined
         );
@@ -101,7 +103,7 @@ export function useAutomaticSync(database: string | null) {
       if (current.active && owner.current === current && serial === current.serial)
         setReadFailure({ key, error });
     } finally {
-      if (serial === current.serial) current.reading = false;
+      if (current.reading === serial) current.reading = undefined;
     }
   });
   useEffect(() => {
@@ -109,10 +111,10 @@ export function useAutomaticSync(database: string | null) {
     const current: Owner = {
       key,
       active: true,
-      reading: false,
       changing: false,
       configuring: false,
       serial: 0,
+      runtimeVersion: 0,
     };
     owner.current = current;
     void read();
@@ -122,6 +124,30 @@ export function useAutomaticSync(database: string | null) {
       clearInterval(timer);
     };
   }, [database, key, replacement.active, read]);
+  useEffect(
+    () =>
+      subscribeMobileReplicaProgress((context, runtime) => {
+        const current = owner.current;
+        if (
+          context.database !== database ||
+          context.version !== replacement.version ||
+          !current?.active ||
+          current.key !== key ||
+          current.changing
+        )
+          return;
+        current.runtimeVersion++;
+        setSnapshot(previous => {
+          if (
+            previous?.key !== key ||
+            newerReplicaRuntime(previous.status.runtime, runtime) !== runtime
+          )
+            return previous;
+          return { key, status: { ...previous.status, runtime } };
+        });
+      }),
+    [database, key, replacement.version]
+  );
   const status = snapshot?.key === key ? snapshot.status : undefined;
   const schedule = scheduleSnapshot?.key === key ? scheduleSnapshot.config : undefined;
   const error =
@@ -173,7 +199,7 @@ export function useAutomaticSync(database: string | null) {
           },
         });
         check();
-        setSnapshot({ key, status: next });
+        applySnapshot(next);
         return next;
       } catch (error) {
         if (current.active && owner.current === current) setFailure({ key, error });
@@ -237,6 +263,7 @@ export function useAutomaticSync(database: string | null) {
   const syncNow = useMemoizedFn(async () => {
     const current = owner.current;
     if (!database || !current?.active || current.key !== key || current.changing) return;
+    const runtimeVersion = current.runtimeVersion;
     setSyncingNow(key);
     setFailure(undefined);
     const check = () => {
@@ -248,7 +275,7 @@ export function useAutomaticSync(database: string | null) {
       check();
       const next = await syncMobileReplicaNow({ context, check });
       check();
-      setSnapshot({ key, status: next });
+      applySnapshot(next, runtimeVersion !== current.runtimeVersion);
       return next;
     } catch (error) {
       if (current.active && owner.current === current) setFailure({ key, error });
@@ -268,7 +295,10 @@ export function useAutomaticSync(database: string | null) {
     syncingNow: syncingNow === key,
     savingSchedule: savingSchedule === key,
     blocked: replacement.active || !status || changing === key || Boolean(status.registration),
-    read: () => void read(),
+    read: () => {
+      setFailure(undefined);
+      void read();
+    },
     configure,
     syncNow,
     set: (enabled: boolean, providerId?: string, localReadOnlyPlugins?: readonly string[]) =>

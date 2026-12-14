@@ -5,6 +5,7 @@ import {
   bytesHash,
   libraryObjectRoot,
   ReplicaProviderCursorExpired,
+  ReplicaProviderSessionChanged,
   type ReplicaObjectProvider,
   type ReplicaWatchState,
 } from "@tau/database-replication/transport";
@@ -252,7 +253,10 @@ it("实时连接空闲时延后兜底，空检查不展示传输或刷新数据�
   await vi.waitFor(() => expect(f.sync.status.lastCheckedAt).toBeDefined());
   const before = f.sync.status;
   const visible: string[] = [];
+  const observations = new Set<string>();
   f.sync.onStatus(status => {
+    if (status.quietCheck && status.checkObservation?.detail)
+      observations.add(status.checkObservation.detail);
     if (status.progress || (status.phase === "syncing" && !status.quietCheck))
       visible.push(status.progress?.stage ?? status.phase);
   });
@@ -262,6 +266,7 @@ it("实时连接空闲时延后兜底，空检查不展示传输或刷新数据�
   expect(f.sync.status.lastCheckedAt).toBeGreaterThan(before.lastCheckedAt!);
   expect(f.sync.status.lastSyncedAt).toBe(before.lastSyncedAt);
   expect(visible).toEqual([]);
+  expect(observations.has("list-remote")).toBe(true);
   expect(f.sync.diagnostics.snapshot().recent).toContainEqual(
     expect.objectContaining({
       trigger: "poll",
@@ -409,7 +414,7 @@ it("同步进行中关闭自动同步立即发布订阅状态，旧推送不能�
 it("停止时失败的同步轮次保留上次真实成功时间", async () => {
   const f = await setup();
   await f.sync.syncNow();
-  const lastSyncedAt = f.sync.status.lastSyncedAt;
+  const { lastSyncedAt, recentRounds } = f.sync.status;
   vi.setSystemTime(Date.now() + 60_000);
   let reject: (error: Error) => void = () => undefined;
   let entered = false;
@@ -426,6 +431,9 @@ it("停止时失败的同步轮次保留上次真实成功时间", async () => {
   await Promise.all([syncing, stopping]);
   expect(f.sync.status.phase).toBe("stopped");
   expect(f.sync.status.lastSyncedAt).toBe(lastSyncedAt);
+  expect(f.sync.status.recentRounds).toEqual(recentRounds);
+  expect(f.sync.status.roundStartedAt).toBeUndefined();
+  expect(f.sync.status.activeTrigger).toBeUndefined();
 });
 
 it("SDK 游标失效重新获取位置并列举基线，过滤其他库和删除记录不丢后页", async () => {
@@ -646,4 +654,13 @@ it("重开复用本机传输回执，漏收与游标失效能补齐，换空间�
   await switched.start();
   for (const bytes of source.frames())
     expect(objects.get(switched.eventsRoot + bytesHash(bytes) + ".bin")).toEqual(bytes);
+});
+
+it("重绑失败只记录最终错误并保留手动触发来源", async () => {
+  const f = await setup(false);
+  f.provider.list = async () => {
+    throw new ReplicaProviderSessionChanged("session changed");
+  };
+  await expect(f.sync.syncNow()).rejects.toThrow("session changed");
+  expect(f.sync.status.recentRounds).toMatchObject([{ trigger: "manual", outcome: "error" }]);
 });

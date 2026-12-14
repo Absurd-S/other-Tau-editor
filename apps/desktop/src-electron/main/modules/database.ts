@@ -358,7 +358,8 @@ class DatabaseModule implements Module {
       )
         this.notifyDatabaseWrite(notice.databaseName, DATA_TABLE_REPLICA_CHANGED_EVENT);
     },
-    (name, progress) => broadcastDatabaseChange("database:replica-progress", name, { progress })
+    (name, progress, runtime) =>
+      broadcastDatabaseChange("database:replica-progress", name, { progress, runtime })
   );
 
   private scheduleNotebookImages(name: string) {

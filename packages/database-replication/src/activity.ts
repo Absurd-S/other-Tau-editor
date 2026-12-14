@@ -1,0 +1,269 @@
+import {
+  describeReplicaProgress,
+  type ReplicaCheckDetail,
+  type ReplicaSyncProgress,
+  type ReplicaSyncRoundSummary,
+  type ReplicaSyncTrigger,
+} from "./progress";
+import type { ReplicaPresentationView } from "./presentation";
+
+type ActivityKey =
+  | `activity.trigger.${ReplicaSyncTrigger}`
+  | `activity.detail.${ReplicaCheckDetail}`
+  | `progress.${ReplicaSyncProgress["stage"]}`
+  | "activity.checkedCount"
+  | "activity.checkingMetric"
+  | "activity.duration"
+  | "activity.elapsed"
+  | "activity.errorKept"
+  | "activity.errorMetric"
+  | "activity.errorRetryIn"
+  | "activity.idleConsistent"
+  | "activity.idleNoChange"
+  | "activity.listedCount"
+  | "activity.manualOffLead"
+  | "activity.manualPendingSub"
+  | "activity.pausedLead"
+  | "activity.pausedSub"
+  | "activity.quietCheck"
+  | "activity.reconnecting"
+  | "activity.reconnectingMetric"
+  | "activity.reconnectingSub"
+  | "activity.roundChunks"
+  | "activity.roundDownloaded"
+  | "activity.roundError"
+  | "activity.roundNoChange"
+  | "activity.roundUpdated"
+  | "activity.roundUploaded"
+  | "activity.settled"
+  | "activity.slowCheckTitle"
+  | "automatic.attachmentsFailed"
+  | "automatic.attachmentsPending"
+  | "automatic.current"
+  | "automatic.error"
+  | "automatic.manualClosedDesc"
+  | "automatic.manualPending"
+  | "automatic.retryingAfterError"
+  | "automatic.syncing"
+  | "automatic.waiting"
+  | "progress.parts"
+  | "progress.remaining"
+  | "progress.saved";
+type Translate = (key: ActivityKey, values?: Readonly<Record<string, string | number>>) => string;
+
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+export function formatClock(timestamp: number | undefined, locale: string): string | null {
+  if (!timestamp || !Number.isFinite(timestamp)) return null;
+  return new Date(timestamp).toLocaleTimeString(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function formatRoundSummary(round: ReplicaSyncRoundSummary, t: Translate): string {
+  if (round.outcome === "error") return t("activity.roundError");
+  if (round.outcome === "no-change") return t("activity.roundNoChange");
+  const parts: string[] = [];
+  if (round.uploaded > 0) parts.push(t("activity.roundUploaded", { amount: round.uploaded }));
+  if (round.downloaded > 0) parts.push(t("activity.roundDownloaded", { amount: round.downloaded }));
+  if (round.attachmentChunks > 0)
+    parts.push(t("activity.roundChunks", { amount: round.attachmentChunks }));
+  return parts.length > 0 ? parts.join(" · ") : t("activity.roundUpdated");
+}
+
+export interface ReplicaActivityProps {
+  view: ReplicaPresentationView;
+  lastCheckedAt?: number;
+  lastSyncedAt?: number;
+  retryError?: string;
+  errorText?: string;
+  isManualOff?: boolean;
+  pendingLocal?: boolean;
+}
+export function describeReplicaActivity(
+  {
+    view,
+    lastCheckedAt,
+    lastSyncedAt,
+    retryError,
+    errorText,
+    isManualOff,
+    pendingLocal,
+  }: ReplicaActivityProps,
+  t: Translate,
+  locale: string
+) {
+  const lastCheckedClock = formatClock(lastCheckedAt, locale);
+  const lastSyncedClock = formatClock(lastSyncedAt, locale);
+  const latestRound = view.latestRound;
+  const triggerText = view.trigger ? t(`activity.trigger.${view.trigger}`) : undefined;
+
+  const text = (() => {
+    if (view.activityMode === "paused") {
+      return {
+        lead: t("activity.pausedLead"),
+        sub: t("activity.pausedSub"),
+        metric: "",
+        metricAccent: false,
+        tone: "warn",
+      };
+    }
+
+    if (view.activityMode === "error") {
+      const { retrySeconds } = view;
+      return {
+        lead: errorText || t("automatic.error"),
+        sub: retrySeconds
+          ? t("activity.errorRetryIn", { seconds: retrySeconds })
+          : t("activity.errorKept"),
+        metric: t("activity.errorMetric"),
+        metricAccent: false,
+        tone: "danger",
+      };
+    }
+
+    if (view.activityMode === "reconnecting") {
+      return {
+        lead: t("activity.reconnecting"),
+        sub: t("activity.reconnectingSub"),
+        metric: t("activity.reconnectingMetric"),
+        metricAccent: false,
+        tone: "warn",
+      };
+    }
+
+    if (view.activityMode === "waiting") {
+      const lead =
+        view.waitingFor === "failed"
+          ? t("automatic.attachmentsFailed")
+          : view.waitingFor === "attachments"
+            ? t("automatic.attachmentsPending")
+            : view.waitingFor === "local"
+              ? t("automatic.manualPending")
+              : t("automatic.waiting");
+      return {
+        lead,
+        sub: isManualOff ? t("activity.manualOffLead") : "",
+        metric: "",
+        metricAccent: false,
+        tone: "warn",
+      };
+    }
+
+    if (view.macroStep === "check") {
+      const progress = view.progress;
+      const detail = progress?.detail ? t(`activity.detail.${progress.detail}`) : undefined;
+      const count =
+        progress?.checked === undefined
+          ? undefined
+          : progress.checkedTotal
+            ? t("activity.checkedCount", {
+                checked: progress.checked,
+                total: progress.checkedTotal,
+              })
+            : t("activity.listedCount", { count: progress.checked });
+      const quiet = view.activityMode === "quiet-check";
+      return {
+        lead: quiet
+          ? t("activity.quietCheck")
+          : (detail ?? t("activity.slowCheckTitle")) + " (2/4)",
+        sub: [count, quiet && detail, triggerText].filter(Boolean).join(" · "),
+        metric:
+          view.elapsedSeconds !== undefined
+            ? t("activity.elapsed", { seconds: view.elapsedSeconds })
+            : view.trackMode === "determinate"
+              ? Math.floor(view.trackPercent) + "%"
+              : t("activity.checkingMetric"),
+        metricAccent: !quiet,
+        tone: quiet ? "muted" : "accent",
+      };
+    }
+    if (view.activityMode === "active") {
+      const progress = view.progress;
+      const described = progress
+        ? describeReplicaProgress(
+            progress,
+            t(`progress.${progress.stage}`),
+            time => t("progress.remaining", { time }),
+            amount => t("progress.parts", { amount })
+          )
+        : undefined;
+      const parts = described ? described.label.split(" · ") : [];
+      const stageLead = parts[0] ?? t("automatic.syncing");
+      const detailItems = parts.slice(1);
+      if (progress?.saved !== undefined) {
+        detailItems.push(t("progress.saved", { amount: String(progress.saved) }));
+      }
+      if (retryError) {
+        detailItems.push(t("automatic.retryingAfterError", { reason: retryError }));
+      }
+      const scale = progress?.stage === "syncing-resources" ? 10 : 1;
+      const pctText =
+        view.trackMode === "determinate"
+          ? `${Math.floor(view.trackPercent * scale) / scale}%`
+          : view.elapsedSeconds !== undefined
+            ? t("activity.elapsed", { seconds: view.elapsedSeconds })
+            : "";
+      return {
+        lead: view.stepIndex ? `${stageLead} (${view.stepIndex}/4)` : stageLead,
+        sub: [...detailItems, triggerText].filter(Boolean).join(" · "),
+        metric: pctText,
+        metricAccent: true,
+        tone: "accent",
+      };
+    }
+
+    if (view.activityMode === "settled" && latestRound) {
+      return {
+        lead: t("activity.settled"),
+        sub: formatRoundSummary(latestRound, t),
+        metric: t("activity.duration", { time: formatDuration(latestRound.durationMs) }),
+        metricAccent: false,
+        tone: "ok",
+      };
+    }
+
+    if (isManualOff) {
+      return {
+        lead: t("activity.manualOffLead"),
+        sub: pendingLocal ? t("activity.manualPendingSub") : t("automatic.manualClosedDesc"),
+        metric: lastSyncedClock ? lastSyncedClock : "",
+        metricAccent: false,
+        tone: pendingLocal ? "warn" : "ok",
+      };
+    }
+
+    if (latestRound) {
+      const clock = formatClock(latestRound.finishedAt, locale);
+      return {
+        lead: clock ? `${clock} ${t("automatic.current")}` : t("automatic.current"),
+        sub:
+          latestRound.outcome === "no-change"
+            ? t("activity.idleNoChange")
+            : formatRoundSummary(latestRound, t),
+        metric: t("activity.duration", { time: formatDuration(latestRound.durationMs) }),
+        metricAccent: false,
+        tone: "ok",
+      };
+    }
+
+    const fallbackClock = lastCheckedClock ?? lastSyncedClock;
+    return {
+      lead: fallbackClock ? `${fallbackClock} ${t("automatic.current")}` : t("automatic.current"),
+      sub: pendingLocal ? t("automatic.manualPending") : t("activity.idleConsistent"),
+      metric: "",
+      metricAccent: false,
+      tone: "ok",
+    };
+  })();
+
+  return {
+    ...text,
+    triggerText,
+    showTrack: view.trackMode === "determinate" || view.trackMode === "glide",
+  };
+}

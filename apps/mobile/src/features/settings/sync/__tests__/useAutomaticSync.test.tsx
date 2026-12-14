@@ -170,3 +170,37 @@ it("配置读取失败时仍可读取登记，但不能用默认值覆盖已关�
     vi.clearAllMocks();
   }
 });
+
+it("轮询期间写入配置失败，旧读取完成后仍可获取新状态", async () => {
+  const status: MainReplicaControlStatus = { runtime: { phase: "idle", lastCheckedAt: 10 } };
+  boundary.read.mockResolvedValue(status);
+  boundary.writeSchedule.mockRejectedValueOnce(new Error("write failed"));
+  let state: ReturnType<typeof useAutomaticSync>;
+  function Screen() {
+    state = useAutomaticSync("schedule-race");
+    return null;
+  }
+  const root = createRoot(document.createElement("div"));
+  setActiveDatabase("schedule-race");
+  let resolve!: (value: MainReplicaControlStatus) => void;
+  const stale = new Promise<MainReplicaControlStatus>(done => {
+    resolve = done;
+  });
+  try {
+    await act(async () => root.render(<Screen />));
+    boundary.read.mockReturnValueOnce(stale);
+    await act(async () => state.read());
+    await act(async () => {
+      await state.configure({ autoSyncEnabled: false });
+    });
+    await act(async () => resolve(status));
+    boundary.read.mockResolvedValue({ runtime: { phase: "idle", lastCheckedAt: 20 } });
+    await act(async () => state.read());
+    await vi.waitFor(() => expect(state.status?.runtime.lastCheckedAt).toBe(20));
+  } finally {
+    resolve(status);
+    await act(async () => root.unmount());
+    setActiveDatabase("");
+    vi.clearAllMocks();
+  }
+});
