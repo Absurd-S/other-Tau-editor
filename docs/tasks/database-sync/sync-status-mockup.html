@@ -1,0 +1,2205 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper" data-mode="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tau 增量同步状态与进度体验 · 真正零抖动交互设计稿</title>
+  <style>
+    /* =====================================================================
+       Tau 暖纸主题令牌（对齐 packages/themes/src/tokens.css & scale.css）
+       ===================================================================== */
+    :root {
+      --tau-radius-sm: 8px;
+      --tau-radius-md: 12px;
+      --tau-radius-lg: 16px;
+      --tau-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      --tau-dur-fast: 160ms;
+      --tau-dur-normal: 260ms;
+      --tau-font: -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif;
+      --tau-font-mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+    }
+
+    [data-theme="paper"][data-mode="light"] {
+      color-scheme: light;
+      --tau-bg-canvas: #f2ede2;
+      --tau-bg-page: #f3eee2;
+      --tau-bg-surface: #fffdf9;
+      --tau-bg-surface-hover: #f9f6f0;
+      --tau-bg-track: #e6dfd1;
+      --tau-bg-hover: rgba(67, 57, 44, 0.042);
+      --tau-bg-press: rgba(67, 57, 44, 0.08);
+      --tau-bg-selected: rgba(217, 119, 87, 0.11);
+
+      --tau-ink-1: #43392c;
+      --tau-ink-2: #6a5c49;
+      --tau-ink-3: #9e8f7a;
+      --tau-ink-inverse: #fff8ef;
+
+      --tau-line-1: #e9e1d2;
+      --tau-line-2: rgba(233, 225, 210, 0.62);
+
+      --tau-accent: hsl(22 58% 42%);
+      --tau-accent-hover: hsl(22 58% 35%);
+      --tau-accent-soft: hsla(22, 58%, 42%, 0.1);
+      --tau-accent-text: #a05236;
+
+      --tau-ok: #5e785b;
+      --tau-ok-soft: #e7efe4;
+      --tau-warn: #9d8543;
+      --tau-warn-soft: #f6efd6;
+      --tau-danger: #b0564d;
+      --tau-danger-soft: #f6e3e0;
+      --tau-info: #567895;
+      --tau-info-soft: #e4edf5;
+
+      --tau-overlay: rgba(67, 57, 44, 0.34);
+      --tau-shadow-card: 0 1px 2px rgba(120, 100, 70, 0.04), 0 8px 20px -14px rgba(120, 100, 70, 0.16);
+      --tau-shadow-lift: 0 1px 2px rgba(120, 100, 70, 0.06), 0 6px 14px -10px rgba(120, 100, 70, 0.22);
+      --tau-shadow-float: 0 16px 40px -12px rgba(120, 100, 70, 0.35);
+      --tau-shadow-paper: 0 0 0 1px rgba(120, 100, 70, 0.07), 0 2px 4px -1px rgba(120, 100, 70, 0.1), 0 22px 44px -18px rgba(120, 100, 70, 0.34);
+      --tau-phone-bezel: #322a22;
+    }
+
+    [data-theme="paper"][data-mode="dark"] {
+      color-scheme: dark;
+      --tau-bg-canvas: #1c1812;
+      --tau-bg-page: #221d16;
+      --tau-bg-surface: #2e2820;
+      --tau-bg-surface-hover: #363027;
+      --tau-bg-track: #463d31;
+      --tau-bg-hover: rgba(236, 226, 208, 0.055);
+      --tau-bg-press: rgba(236, 226, 208, 0.1);
+      --tau-bg-selected: hsla(22, 62%, 65%, 0.18);
+
+      --tau-ink-1: #ece2d0;
+      --tau-ink-2: #a89a85;
+      --tau-ink-3: #857768;
+      --tau-ink-inverse: #241a10;
+
+      --tau-line-1: #3a3227;
+      --tau-line-2: rgba(58, 50, 39, 0.65);
+
+      --tau-accent: hsl(22 62% 65%);
+      --tau-accent-hover: hsl(22 62% 72%);
+      --tau-accent-soft: hsla(22, 62%, 65%, 0.16);
+      --tau-accent-text: hsl(22 66% 70%);
+
+      --tau-ok: #8cab87;
+      --tau-ok-soft: #243023;
+      --tau-warn: #c4a458;
+      --tau-warn-soft: #302917;
+      --tau-danger: #d97e66;
+      --tau-danger-soft: #34201a;
+      --tau-info: #83aecf;
+      --tau-info-soft: #1e2a35;
+
+      --tau-overlay: rgba(10, 8, 5, 0.58);
+      --tau-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24), 0 10px 24px -14px rgba(0, 0, 0, 0.48);
+      --tau-shadow-lift: 0 1px 2px rgba(0, 0, 0, 0.26), 0 6px 14px -10px rgba(0, 0, 0, 0.5);
+      --tau-shadow-float: 0 16px 40px -12px rgba(0, 0, 0, 0.65);
+      --tau-shadow-paper: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 2px 4px -1px rgba(0, 0, 0, 0.4), 0 24px 48px -16px rgba(0, 0, 0, 0.72);
+      --tau-phone-bezel: #110e0b;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: var(--tau-font);
+      background: var(--tau-bg-canvas);
+      color: var(--tau-ink-1);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+      border: 0;
+      background: none;
+      padding: 0;
+    }
+
+    button:focus-visible {
+      outline: none;
+      box-shadow: 0 0 0 3px rgba(217, 119, 87, 0.3);
+    }
+
+    .tabular { font-variant-numeric: tabular-nums; }
+
+    /* ── 顶部工作台（自身高度固定，切换状态绝不顶动下方舞台） ── */
+    .workbench {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .wb-header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--tau-bg-surface);
+      border-bottom: 1px solid var(--tau-line-1);
+      padding: 13px 24px 11px;
+      box-shadow: var(--tau-shadow-card);
+    }
+
+    .wb-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 18px;
+      max-width: 1360px;
+      margin: 0 auto;
+    }
+
+    .wb-brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+    }
+
+    .wb-logo {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--tau-accent-soft);
+      color: var(--tau-accent-text);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 15px;
+    }
+
+    .wb-brand h1 {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .wb-brand p {
+      margin: 1px 0 0;
+      font-size: 11.5px;
+      color: var(--tau-ink-2);
+    }
+
+    .wb-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .seg {
+      display: inline-flex;
+      background: var(--tau-bg-hover);
+      border: 1px solid var(--tau-line-1);
+      border-radius: 10px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .seg-btn {
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--tau-ink-2);
+      transition: background var(--tau-dur-fast), color var(--tau-dur-fast);
+    }
+    .seg-btn:hover { color: var(--tau-ink-1); }
+    .seg-btn.active {
+      background: var(--tau-bg-surface);
+      color: var(--tau-ink-1);
+      box-shadow: var(--tau-shadow-lift);
+    }
+
+    .wb-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--tau-line-1);
+      background: var(--tau-bg-surface);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--tau-ink-1);
+      transition: background var(--tau-dur-fast), border-color var(--tau-dur-fast);
+    }
+    .wb-btn:hover { background: var(--tau-bg-surface-hover); }
+    .wb-btn.primary {
+      background: var(--tau-accent);
+      border-color: transparent;
+      color: var(--tau-ink-inverse);
+    }
+    .wb-btn.primary:hover { background: var(--tau-accent-hover); }
+    .wb-btn.running {
+      background: var(--tau-accent-soft);
+      border-color: var(--tau-accent);
+      color: var(--tau-accent-text);
+    }
+
+    .wb-rows {
+      max-width: 1360px;
+      margin: 9px auto 0;
+      padding-top: 9px;
+      border-top: 1px solid var(--tau-line-2);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 16px;
+    }
+
+    .wb-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .wb-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--tau-ink-3);
+      margin-right: 4px;
+    }
+
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--tau-ink-2);
+      border: 1px solid transparent;
+      background: var(--tau-bg-hover);
+      transition: background var(--tau-dur-fast), color var(--tau-dur-fast);
+    }
+    .pill:hover { color: var(--tau-ink-1); background: var(--tau-bg-press); }
+    .pill.active {
+      background: var(--tau-accent-soft);
+      color: var(--tau-accent-text);
+      border-color: hsla(22, 58%, 42%, 0.24);
+      font-weight: 600;
+    }
+
+    /* ── 固定单行高度的监测条（绝不换行，绝不顶动下方舞台！） ── */
+    .wb-telemetry {
+      max-width: 1360px;
+      width: 100%;
+      margin: 14px auto 0;
+      padding: 0 24px;
+    }
+
+    .telemetry-bar {
+      height: 44px;
+      background: var(--tau-bg-surface);
+      border: 1px solid var(--tau-line-1);
+      border-radius: 12px;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      box-shadow: var(--tau-shadow-card);
+      overflow: hidden;
+    }
+
+    .telemetry-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .telemetry-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
+    .telemetry-tag.new { background: var(--tau-ok-soft); color: var(--tau-ok); }
+    .telemetry-tag.old { background: var(--tau-danger-soft); color: var(--tau-danger); }
+
+    .telemetry-summary {
+      font-size: 12px;
+      color: var(--tau-ink-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .telemetry-metrics {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+      font-size: 11.5px;
+      color: var(--tau-ink-2);
+    }
+
+    .metric-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 7px;
+      background: var(--tau-bg-hover);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .metric-val.zero { color: var(--tau-ok); }
+    .metric-val.bad { color: var(--tau-danger); }
+
+    /* ── 主舞台 ── */
+    .stage {
+      max-width: 1360px;
+      width: 100%;
+      margin: 16px auto 28px;
+      padding: 0 24px;
+      display: grid;
+      gap: 24px;
+      align-items: start;
+    }
+
+    .stage.both { grid-template-columns: minmax(0, 1fr) 416px; }
+    .stage.desktop { grid-template-columns: minmax(0, 960px); justify-content: center; }
+    .stage.mobile { grid-template-columns: 416px; justify-content: center; }
+
+    @media (max-width: 1120px) {
+      .stage.both { grid-template-columns: 1fr; justify-items: center; }
+    }
+
+    .stage-col { width: 100%; }
+
+    .stage-col-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 9px;
+      padding: 0 4px;
+    }
+    .stage-col-title { font-size: 12.5px; font-weight: 700; color: var(--tau-ink-2); }
+    .stage-col-hint { font-size: 11.5px; color: var(--tau-ink-3); }
+
+    /* =====================================================================
+       桌面端 DESKTOP
+       ===================================================================== */
+    .desktop-window {
+      background: var(--tau-bg-page);
+      border: 1px solid var(--tau-line-1);
+      border-radius: 18px;
+      box-shadow: var(--tau-shadow-paper);
+      overflow: hidden;
+      display: grid;
+      grid-template-columns: 192px minmax(0, 1fr);
+      min-height: 690px;
+    }
+
+    .dt-sidebar {
+      background: var(--tau-bg-page);
+      border-right: 1px solid var(--tau-line-2);
+      padding: 16px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .dt-traffic { display: flex; gap: 7px; padding: 2px 8px 16px; }
+    .dt-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--tau-bg-track); }
+    .dt-nav-group { font-size: 11px; font-weight: 600; color: var(--tau-ink-3); padding: 10px 10px 4px; }
+    .dt-nav-item { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 9px; font-size: 13px; color: var(--tau-ink-2); font-weight: 500; }
+    .dt-nav-item.active { background: var(--tau-bg-selected); color: var(--tau-accent-text); font-weight: 600; }
+
+    .dt-main {
+      background: var(--tau-bg-page);
+      padding: 22px 26px 28px;
+      overflow-y: auto;
+    }
+
+    .dt-page-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+    }
+    .dt-page-title { font-size: 18px; font-weight: 700; margin: 0; letter-spacing: -0.015em; }
+    .dt-tabs {
+      display: inline-flex;
+      gap: 4px;
+      background: var(--tau-bg-hover);
+      padding: 3px;
+      border-radius: 10px;
+      border: 1px solid var(--tau-line-2);
+    }
+    .dt-tab { padding: 4px 12px; border-radius: 7px; font-size: 12px; font-weight: 600; color: var(--tau-ink-2); }
+    .dt-tab.active { background: var(--tau-bg-surface); color: var(--tau-ink-1); box-shadow: var(--tau-shadow-lift); }
+
+    .dt-card {
+      background: var(--tau-bg-surface);
+      border: 1px solid var(--tau-line-1);
+      border-radius: 16px;
+      box-shadow: var(--tau-shadow-card);
+      margin-bottom: 14px;
+    }
+
+    .dt-status-card { padding: 18px 20px 16px; }
+
+    /* ── 顶部稳态区（日常同步全程冻结：不换图标、不换标题、不换色、按钮不跳） ── */
+    .dt-hero-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .dt-hero-left {
+      display: flex;
+      align-items: center;
+      gap: 13px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .hero-icon-box {
+      width: 40px;
+      height: 40px;
+      border-radius: 11px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      transition: background 280ms var(--tau-ease-out), color 280ms var(--tau-ease-out);
+    }
+
+    .tone-ok { background: var(--tau-ok-soft); color: var(--tau-ok); }
+    .tone-accent { background: var(--tau-accent-soft); color: var(--tau-accent-text); }
+    .tone-warn { background: var(--tau-warn-soft); color: var(--tau-warn); }
+    .tone-danger { background: var(--tau-danger-soft); color: var(--tau-danger); }
+    .tone-muted { background: var(--tau-bg-hover); color: var(--tau-ink-2); }
+
+    .dt-hero-text { min-width: 0; flex: 1; }
+    .dt-title-line { display: flex; align-items: center; gap: 8px; height: 22px; }
+    .dt-status-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--tau-ink-1);
+      margin: 0;
+      white-space: nowrap;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 260ms, color 260ms;
+    }
+
+    .dt-meta-line {
+      font-size: 12px;
+      color: var(--tau-ink-2);
+      margin-top: 2px;
+      height: 18px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .dt-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 9px;
+      font-size: 12.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      transition: background var(--tau-dur-fast), color var(--tau-dur-fast), opacity var(--tau-dur-fast);
+    }
+    .btn:disabled { opacity: 0.55; cursor: default; }
+    .btn-sync-fixed { width: 92px; } /* 严格定宽，横向 0 位移 */
+
+    .btn-primary { background: var(--tau-accent); color: var(--tau-ink-inverse); }
+    .btn-primary:hover:not(:disabled) { background: var(--tau-accent-hover); }
+    .btn-secondary { background: var(--tau-bg-surface); border: 1px solid var(--tau-line-1); color: var(--tau-ink-1); }
+    .btn-secondary:hover:not(:disabled) { background: var(--tau-bg-hover); }
+    .btn-ghost { color: var(--tau-ink-2); }
+    .btn-ghost:hover:not(:disabled) { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+
+    /* =====================================================================
+       真正零抖动核心：「一处动，其余皆静」的定格网格活动轨
+       - 桌面严格 4 列定格网格：16px 点位 | 1fr 文本 | 74px 右对齐指标 | 54px 详情
+       - 颜色克制：单色暖墨，绝不在绿/蓝/橙/黄之间频繁变色闪烁
+       - 仅在 DOM 原位更新文本与进度线宽度，不销毁节点、不重置动画
+       ===================================================================== */
+    .calm-strip {
+      position: relative;
+      margin-top: 14px;
+      border-radius: 11px;
+      border: 1px solid var(--tau-line-2);
+      background: var(--tau-bg-hover);
+      overflow: hidden;
+      transition: background var(--tau-dur-normal), border-color var(--tau-dur-normal);
+    }
+    .calm-strip:hover {
+      border-color: var(--tau-line-1);
+    }
+    .calm-strip.is-error {
+      background: var(--tau-danger-soft);
+      border-color: rgba(176, 86, 77, 0.22);
+    }
+
+    .calm-row-dt {
+      height: 41px;
+      padding: 0 12px;
+      display: grid;
+      grid-template-columns: 14px minmax(0, 1fr) 76px 52px;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+    }
+
+    /* 唯一安静的状态小圆点（6px，绝不换宽、绝不转圈） */
+    .calm-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      justify-self: center;
+      background: var(--tau-ok);
+      transition: background 320ms var(--tau-ease-out), opacity 320ms;
+    }
+    .calm-dot.busy {
+      background: var(--tau-accent);
+      animation: calmBreath 2.2s ease-in-out infinite;
+    }
+    .calm-dot.quiet {
+      background: var(--tau-ink-3);
+      animation: calmBreath 2.6s ease-in-out infinite;
+    }
+    .calm-dot.warn { background: var(--tau-warn); }
+    .calm-dot.danger { background: var(--tau-danger); }
+
+    .calm-text-dt {
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: 12.5px;
+      color: var(--tau-ink-1);
+    }
+    .calm-text-dt .sub {
+      color: var(--tau-ink-2);
+      font-weight: 400;
+    }
+
+    .calm-metric-dt {
+      text-align: right;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--tau-ink-2);
+      white-space: nowrap;
+    }
+    .calm-metric-dt.accent { color: var(--tau-accent-text); }
+
+    .calm-detail-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 3px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--tau-ink-2);
+      white-space: nowrap;
+    }
+
+    /* 永久占位的 3px 进度线：DOM 永不卸载，靠 opacity & width 丝滑过渡 */
+    .hairline-track {
+      height: 3px;
+      width: 100%;
+      position: relative;
+      overflow: hidden;
+      background: transparent;
+      transition: background 280ms var(--tau-ease-out);
+    }
+    .hairline-track.show-track {
+      background: var(--tau-bg-track);
+    }
+
+    .hairline-fill {
+      position: absolute;
+      inset: 0 auto 0 0;
+      width: 0%;
+      opacity: 0;
+      border-radius: 999px;
+      background: var(--tau-accent);
+      transition: width 360ms var(--tau-ease-out), opacity 280ms var(--tau-ease-out), background 280ms;
+    }
+    .hairline-fill.visible { opacity: 1; }
+    .hairline-fill.ok { background: var(--tau-ok); }
+    .hairline-fill.danger { background: var(--tau-danger); }
+
+    .hairline-glide {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 32%;
+      border-radius: 999px;
+      background: var(--tau-ink-3);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 280ms var(--tau-ease-out);
+      animation: calmGlide 2.6s ease-in-out infinite;
+    }
+    .hairline-glide.visible { opacity: 0.42; }
+
+    /* 桌面端可展开流水线与动态（仅用户主动点击时展开） */
+    .activity-drawer {
+      display: none;
+      border-top: 1px solid var(--tau-line-2);
+      background: var(--tau-bg-surface);
+      padding: 14px 15px;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    .activity-drawer.open { display: grid; }
+
+    .drawer-col-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--tau-ink-3);
+      margin-bottom: 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .pipeline { display: flex; flex-direction: column; gap: 8px; }
+    .pipe-step { display: flex; align-items: flex-start; gap: 9px; font-size: 12px; }
+    .pipe-dot {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      font-size: 10px;
+      font-weight: 700;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+    .pipe-dot.done { background: var(--tau-ok-soft); color: var(--tau-ok); }
+    .pipe-dot.active { background: var(--tau-accent-soft); color: var(--tau-accent-text); }
+    .pipe-dot.pending { background: var(--tau-bg-hover); color: var(--tau-ink-3); }
+    .pipe-dot.error { background: var(--tau-danger-soft); color: var(--tau-danger); }
+
+    .pipe-content { min-width: 0; flex: 1; }
+    .pipe-name-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .pipe-name { font-weight: 600; color: var(--tau-ink-1); }
+    .pipe-step.is-pending .pipe-name { color: var(--tau-ink-3); font-weight: 500; }
+    .pipe-time { font-size: 11px; color: var(--tau-ink-3); }
+    .pipe-detail { font-size: 11.5px; color: var(--tau-ink-2); margin-top: 1px; }
+
+    .round-list { display: flex; flex-direction: column; gap: 6px; }
+    .round-item {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--tau-bg-hover);
+      font-size: 11.5px;
+    }
+    .round-left { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
+    .round-time { color: var(--tau-ink-3); flex-shrink: 0; }
+    .round-trigger {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--tau-bg-surface);
+      border: 1px solid var(--tau-line-2);
+      color: var(--tau-ink-2);
+      flex-shrink: 0;
+    }
+    .round-summary { color: var(--tau-ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .round-dur { color: var(--tau-ink-3); flex-shrink: 0; }
+
+    /* 桌面端底部三列结构性事实（日常同步期间 100% 静止不变！） */
+    .dt-stats {
+      margin: 14px 0 0;
+      padding-top: 13px;
+      border-top: 1px solid var(--tau-line-2);
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .dt-stat-label { font-size: 11.5px; color: var(--tau-ink-3); }
+    .dt-stat-val {
+      margin: 3px 0 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--tau-ink-1);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .dt-stat-val.ok { color: var(--tau-ok); }
+    .dt-stat-val.warn { color: var(--tau-warn); }
+    .dt-stat-val.danger { color: var(--tau-danger); }
+
+    /* 下方设置组 */
+    .dt-group-head { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 7px; }
+    .dt-group-title { font-size: 12.5px; font-weight: 600; color: var(--tau-ink-2); }
+    .dt-group-meta { font-size: 12px; color: var(--tau-ink-3); }
+    .dt-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--tau-line-2);
+    }
+    .dt-row:last-child { border-bottom: 0; }
+    .dt-row-title { font-size: 13px; font-weight: 500; color: var(--tau-ink-1); }
+    .dt-row-desc { font-size: 12px; color: var(--tau-ink-3); margin-top: 2px; }
+
+    .switch {
+      width: 36px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--tau-accent);
+      position: relative;
+      flex-shrink: 0;
+    }
+    .switch::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      right: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: var(--tau-ink-inverse);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    }
+    .switch.off { background: var(--tau-bg-track); }
+    .switch.off::after { right: auto; left: 2px; }
+
+    .old-dt-progress-box {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--tau-line-2);
+    }
+
+    /* =====================================================================
+       移动端 MOBILE
+       ===================================================================== */
+    .phone-frame {
+      width: 390px;
+      margin: 0 auto;
+      background: var(--tau-phone-bezel);
+      border-radius: 42px;
+      padding: 11px;
+      box-shadow: var(--tau-shadow-paper);
+      position: relative;
+    }
+
+    .phone-screen {
+      background: var(--tau-bg-page);
+      border-radius: 32px;
+      overflow: hidden;
+      height: 738px;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+
+    .phone-statusbar {
+      height: 34px;
+      padding: 9px 22px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--tau-ink-1);
+      flex-shrink: 0;
+    }
+
+    .phone-topbar {
+      height: 44px;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .phone-back { font-size: 15px; font-weight: 600; color: var(--tau-ink-1); }
+    .phone-title { font-size: 16px; font-weight: 700; color: var(--tau-ink-1); }
+
+    .phone-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px 14px 24px;
+    }
+
+    .mb-seg {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      background: var(--tau-bg-hover);
+      border: 1px solid var(--tau-line-2);
+      border-radius: 11px;
+      padding: 3px;
+      margin-bottom: 12px;
+    }
+    .mb-seg-item { text-align: center; padding: 6px 0; border-radius: 8px; font-size: 13px; font-weight: 600; color: var(--tau-ink-2); }
+    .mb-seg-item.active { background: var(--tau-bg-surface); color: var(--tau-ink-1); box-shadow: var(--tau-shadow-lift); }
+
+    .mb-card {
+      background: var(--tau-bg-surface);
+      border: 1px solid var(--tau-line-1);
+      border-radius: 16px;
+      box-shadow: var(--tau-shadow-card);
+      margin-bottom: 14px;
+      overflow: hidden;
+    }
+
+    .mb-hero-card { padding: 15px; }
+
+    .mb-hero-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .mb-icon-box {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      transition: background 280ms, color 280ms;
+    }
+    .mb-hero-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--tau-ink-1);
+      flex: 1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* 移动端定格网格活动轨（严格 60px，零水平/垂直位移） */
+    .mb-calm-btn {
+      width: 100%;
+      text-align: left;
+      margin-top: 12px;
+      border-radius: 12px;
+      border: 1px solid var(--tau-line-2);
+      background: var(--tau-bg-hover);
+      overflow: hidden;
+      display: block;
+      transition: background var(--tau-dur-normal), border-color var(--tau-dur-normal);
+    }
+    .mb-calm-btn:active { background: var(--tau-bg-press); }
+    .mb-calm-btn.is-error {
+      background: var(--tau-danger-soft);
+      border-color: rgba(176, 86, 77, 0.24);
+    }
+
+    .mb-calm-inner {
+      height: 57px;
+      padding: 9px 11px 8px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 3px;
+    }
+
+    .mb-calm-row1 {
+      display: grid;
+      grid-template-columns: 12px minmax(0, 1fr) 54px 14px;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .mb-calm-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--tau-ink-1);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .mb-calm-metric {
+      text-align: right;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--tau-ink-2);
+      white-space: nowrap;
+    }
+    .mb-calm-metric.accent { color: var(--tau-accent-text); }
+
+    .mb-calm-chev {
+      display: grid;
+      place-items: center;
+      color: var(--tau-ink-3);
+    }
+
+    .mb-calm-row2 {
+      padding-left: 20px; /* 与第一行文字左缘严格对齐 */
+      font-size: 12px;
+      color: var(--tau-ink-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .mb-meta-footer {
+      margin-top: 10px;
+      height: 18px;
+      font-size: 12px;
+      color: var(--tau-ink-3);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .mb-actions {
+      margin-top: 12px;
+      display: grid;
+      grid-template-columns: 1fr 96px; /* 严格定格两列，永不消失、永不位移 */
+      gap: 8px;
+    }
+
+    .mb-btn {
+      height: 38px;
+      border-radius: 11px;
+      font-size: 13.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 0 12px;
+      white-space: nowrap;
+      transition: background var(--tau-dur-fast), opacity var(--tau-dur-fast);
+    }
+    .mb-btn:disabled { opacity: 0.55; cursor: default; }
+    .mb-btn-primary { background: var(--tau-accent); color: var(--tau-ink-inverse); box-shadow: var(--tau-shadow-lift); }
+    .mb-btn-secondary { background: var(--tau-bg-surface); border: 1px solid var(--tau-line-1); color: var(--tau-ink-1); }
+
+    .mb-group-label { font-size: 12px; font-weight: 600; color: var(--tau-ink-3); padding: 4px 6px 6px; }
+    .mb-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--tau-line-2);
+    }
+    .mb-row:last-child { border-bottom: 0; }
+    .mb-row-title { font-size: 14px; font-weight: 500; color: var(--tau-ink-1); }
+    .mb-row-desc { font-size: 12px; color: var(--tau-ink-3); margin-top: 2px; }
+
+    /* ── 移动端 Bottom Sheet ── */
+    .sheet-backdrop {
+      position: absolute;
+      inset: 0;
+      background: var(--tau-overlay);
+      z-index: 30;
+      display: flex;
+      align-items: flex-end;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 200ms var(--tau-ease-out);
+    }
+    .sheet-backdrop.open { opacity: 1; pointer-events: auto; }
+
+    .sheet-panel {
+      width: 100%;
+      max-height: 76%;
+      background: var(--tau-bg-surface);
+      border-radius: 22px 22px 0 0;
+      box-shadow: var(--tau-shadow-float);
+      display: flex;
+      flex-direction: column;
+      transform: translateY(18px);
+      transition: transform 220ms var(--tau-ease-out);
+    }
+    .sheet-backdrop.open .sheet-panel { transform: translateY(0); }
+
+    .sheet-handle { width: 36px; height: 4px; border-radius: 999px; background: var(--tau-bg-track); margin: 10px auto 4px; flex-shrink: 0; }
+    .sheet-head { padding: 6px 16px 12px; border-bottom: 1px solid var(--tau-line-2); display: flex; align-items: center; justify-content: space-between; }
+    .sheet-title { font-size: 15px; font-weight: 700; margin: 0; }
+    .sheet-close { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; color: var(--tau-ink-2); font-size: 18px; }
+    .sheet-close:hover { background: var(--tau-bg-hover); }
+    .sheet-body { padding: 14px 16px 22px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
+    .sheet-meta-banner {
+      padding: 10px 12px;
+      border-radius: 11px;
+      border: 1px solid var(--tau-line-2);
+      background: var(--tau-bg-hover);
+      font-size: 12px;
+      color: var(--tau-ink-2);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* ── 底部说明卡（放在舞台下方，绝不顶动页面） ── */
+    .spec-strip {
+      max-width: 1360px;
+      width: 100%;
+      margin: 0 auto 44px;
+      padding: 0 24px;
+    }
+    .spec-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    @media (max-width: 900px) { .spec-grid { grid-template-columns: 1fr; } }
+    .spec-card {
+      background: var(--tau-bg-surface);
+      border: 1px solid var(--tau-line-1);
+      border-radius: 14px;
+      padding: 14px 16px;
+      box-shadow: var(--tau-shadow-card);
+    }
+    .spec-card h3 { margin: 0 0 6px; font-size: 13px; font-weight: 700; color: var(--tau-ink-1); }
+    .spec-card p { margin: 0; font-size: 12px; color: var(--tau-ink-2); line-height: 1.6; }
+
+    /* ── 动画 ── */
+    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    .spin { animation: spin 1.6s linear infinite; }
+    @keyframes calmBreath { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+    @keyframes calmGlide { 0% { transform: translateX(-110%); } 50% { transform: translateX(150%); } 100% { transform: translateX(320%); } }
+  </style>
+</head>
+<body>
+  <div class="workbench">
+    <header class="wb-header">
+      <div class="wb-top">
+        <div class="wb-brand">
+          <span class="wb-logo" aria-hidden="true">τ</span>
+          <div>
+            <h1>Tau 增量同步 · 真正零抖动交互设计稿（v2）</h1>
+            <p>「一处动，其余皆静」：主标题 / 图标 / 胶囊 / 按钮 / 三列摘要全程冻结，仅活动轨内单行原位丝滑更新</p>
+          </div>
+        </div>
+        <div class="wb-controls">
+          <div class="seg" role="tablist" aria-label="视图模式">
+            <button type="button" class="seg-btn active" data-view="both">双端并排</button>
+            <button type="button" class="seg-btn" data-view="desktop">桌面端</button>
+            <button type="button" class="seg-btn" data-view="mobile">移动端</button>
+          </div>
+          <div class="seg" role="tablist" aria-label="版本对照">
+            <button type="button" class="seg-btn active" data-edition="new">新设计（一处动）</button>
+            <button type="button" class="seg-btn" data-edition="old">旧版现状（痛点）</button>
+          </div>
+          <button type="button" class="wb-btn primary" id="simStressBtn">
+            <span id="simStressIcon">▶</span>
+            <span id="simStressLabel">模拟高频同步流（8秒）</span>
+          </button>
+          <button type="button" class="wb-btn" id="themeBtn">
+            <span id="themeLabel">深色暖纸</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="wb-rows">
+        <div class="wb-strip" id="stateStrip"></div>
+        <div class="wb-strip">
+          <span class="wb-label">服务类型</span>
+          <div class="seg">
+            <button type="button" class="seg-btn active" data-provider="s3">S3 / WebDAV（轮询）</button>
+            <button type="button" class="seg-btn" data-provider="realtime">自部署（实时推送）</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- 严格单行 44px 固定高度，绝不撑开顶动下方界面 -->
+    <div class="wb-telemetry">
+      <div class="telemetry-bar">
+        <div class="telemetry-left">
+          <span class="telemetry-tag new" id="editionTag">新设计 · 一处动</span>
+          <span class="telemetry-summary" id="stateNote"></span>
+        </div>
+        <div class="telemetry-metrics tabular">
+          <span class="metric-chip">变动区块：<strong class="metric-val zero" id="regionsVal">1 处</strong></span>
+          <span class="metric-chip">桌面跳高：<strong class="metric-val zero" id="dtDeltaVal">0 px</strong></span>
+          <span class="metric-chip">移动跳高：<strong class="metric-val zero" id="mbDeltaVal">0 px</strong></span>
+          <span class="metric-chip">跳变：<strong class="metric-val zero" id="jumpCountVal">0 次</strong></span>
+        </div>
+      </div>
+    </div>
+
+    <main class="stage both" id="stage">
+      <!-- 桌面端 -->
+      <section class="stage-col" id="desktopCol">
+        <div class="stage-col-head">
+          <span class="stage-col-title">桌面端 Desktop · 设置 › 云端同步</span>
+          <span class="stage-col-hint">运行「模拟高频同步流」时盯住标题、按钮与下方卡片：纹丝不动</span>
+        </div>
+        <div class="desktop-window">
+          <aside class="dt-sidebar">
+            <div class="dt-traffic"><span class="dt-dot"></span><span class="dt-dot"></span><span class="dt-dot"></span></div>
+            <div class="dt-nav-group">常规</div>
+            <div class="dt-nav-item">外观与主题</div>
+            <div class="dt-nav-item">编辑器</div>
+            <div class="dt-nav-item">快捷键</div>
+            <div class="dt-nav-group">数据与多端</div>
+            <div class="dt-nav-item active">云端同步</div>
+            <div class="dt-nav-item">资料库管理</div>
+            <div class="dt-nav-item">插件中心</div>
+          </aside>
+          <div class="dt-main" id="desktopMount"></div>
+        </div>
+      </section>
+
+      <!-- 移动端 -->
+      <section class="stage-col" id="mobileCol">
+        <div class="stage-col-head">
+          <span class="stage-col-title">移动端 Mobile · 同步中心</span>
+          <span class="stage-col-hint">点活动条拉起「同步动态」Bottom Sheet</span>
+        </div>
+        <div class="phone-frame">
+          <div class="phone-screen">
+            <div class="phone-statusbar tabular">
+              <span>12:26</span>
+              <span>5G · 86%</span>
+            </div>
+            <div class="phone-topbar">
+              <span class="phone-back">‹ 设置</span>
+              <span class="phone-title">云端同步</span>
+              <span style="font-size:18px;color:var(--tau-ink-2);padding:0 4px;">⋯</span>
+            </div>
+            <div class="phone-scroll" id="mobileMount"></div>
+
+            <div class="sheet-backdrop" id="mobileSheet">
+              <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="同步进度与动态">
+                <div class="sheet-handle"></div>
+                <div class="sheet-head">
+                  <h3 class="sheet-title">同步进度与动态</h3>
+                  <button type="button" class="sheet-close" id="closeSheetBtn" aria-label="关闭">×</button>
+                </div>
+                <div class="sheet-body" id="mobileSheetBody"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <section class="spec-strip">
+      <div class="spec-grid">
+        <div class="spec-card">
+          <h3>为什么 v1 看着「还在抖」？</h3>
+          <p>v1 虽然卡片总高度不变，但每次状态切换同时让 6 个区域闪变（图标换转圈、标题换字、胶囊变色、左侧步骤徽章变宽推文字、右侧百分比时有时无、底部三列统计变字变色），且原型顶部说明换行把整个页面往下顶了 20px。</p>
+        </div>
+        <div class="spec-card">
+          <h3>v2 铁律：一处动，其余皆静</h3>
+          <p>日常同步（空闲 / 静默检查 / 慢速核对 / 传输 / 合并 / 瞬断重连）期间，顶部主标题、图标、胶囊、操作按钮、底部三列事实与下方设置组 100% 冻结不动，不做任何转圈或变色；只有活动轨内的单行文字与 3px 细线在定格网格内平滑推进。</p>
+        </div>
+        <div class="spec-card">
+          <h3>移动端看得清在干嘛，又不打扰</h3>
+          <p>不再用空转进度条取代整个卡片。60px 定格活动条直接交代真实动作与计数（如「正在核对云端目录 · 已比对 42/59 项 · 5s」），点击拉起 Bottom Sheet 看 4 步流水线与最近 5 次同步记录。</p>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const ICON = {
+      check: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>',
+      sync: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
+      pause: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>',
+      alert: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>',
+      radio: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>',
+      qr: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v3M14 20h6"/></svg>',
+      chevDown: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
+      chevUp: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>',
+      chevRight: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>',
+    };
+
+    /* =====================================================================
+       场景状态定义
+       注意：日常态（idle / quiet-check / slow-check / transferring / applying / reconnecting）
+       均保持 healthMode = "healthy" —— 主头、按钮、三列统计全部冻结！
+       只有真正需要用户感知的持久模式（paused / error）才切换主头健康态。
+       ===================================================================== */
+    const STATES = [
+      {
+        id: "idle",
+        label: "空闲已同步",
+        healthMode: "healthy",
+        note: "常态下极简静止：主头稳定展示，活动轨一行交代上次结果，底部 3px 轨隐藏占位。",
+        oldNote: "旧版常态无进度块；但每次轮询或切前台都会插入进度区把整页往下顶 64–90px。",
+        dot: "",
+        dtLead: "12:24 已同步",
+        dtSub: " · 本机与云端一致",
+        dtMetric: "耗时 1.2s",
+        dtMetricAccent: false,
+        mbTitle: "12:24 已同步",
+        mbSub: "本机与云端一致 · 点此查看动态",
+        mbMetric: "1.2s",
+        mbMetricAccent: false,
+        trackMode: "none",
+        percent: 0,
+        triggerLabel: "定时检查",
+        pipeline: [
+          { name: "整理本机更改", status: "done", time: "0.1s", detail: "无待发布改动" },
+          { name: "检查云端变化", status: "done", time: "1.0s", detail: "核对 59 条记录 · 云端无更新" },
+          { name: "传输与合并", status: "done", time: "跳过", detail: "无需下载或合并" },
+          { name: "同步附件", status: "done", time: "0.1s", detail: "无待传附件（按需加载）" },
+        ],
+        oldSyncing: false,
+      },
+      {
+        id: "quiet-check",
+        label: "后台静默检查",
+        healthMode: "healthy",
+        note: "后台检查：主标题/图标/按钮/三列摘要完全不动！仅活动轨内柔和提示，400ms 内完成则完全静默。",
+        oldNote: "旧版后台轮询直接把主卡闪成「正在同步」、隐藏移动端按钮并弹出无进度空转条。",
+        dot: "quiet",
+        dtLead: "正在后台检查云端变化",
+        dtSub: " · 定时检查 · 核对云端目录",
+        dtMetric: "检查中",
+        dtMetricAccent: false,
+        mbTitle: "后台检查云端变化",
+        mbSub: "定时检查 · 核对云端目录与设备水位",
+        mbMetric: "1s",
+        mbMetricAccent: false,
+        trackMode: "glide",
+        percent: 0,
+        triggerLabel: "定时检查",
+        pipeline: [
+          { name: "整理本机更改", status: "done", time: "0.1s", detail: "无待发布改动" },
+          { name: "检查云端变化", status: "active", time: "1s", detail: "正在核对设备水位与云端目录…" },
+          { name: "传输与合并", status: "pending", time: "—", detail: "发现新变更时自动下载" },
+          { name: "同步附件", status: "pending", time: "—", detail: "按需加载" },
+        ],
+        oldSyncing: true,
+        oldStageText: "正在检查云端变化…",
+        oldPercent: null,
+      },
+      {
+        id: "slow-check",
+        label: "慢速云端检查 (S3 · 5s)",
+        healthMode: "healthy",
+        note: "耗时超 3 秒自动在活动轨内显露真实进度（已比对 42/59 项 · 5s），整张卡片依然零抖动。",
+        oldNote: "旧版 S3 发几十次请求耗时 5 秒，全程只看到「正在检查云端变化…」配空转滑块，不知道是不是卡死。",
+        dot: "busy",
+        dtLead: "正在核对云端目录（2/4）",
+        dtSub: " · 已比对 42 / 59 条记录 · 云端正常响应中",
+        dtMetric: "已耗时 5s",
+        dtMetricAccent: true,
+        mbTitle: "正在核对云端目录（2/4）",
+        mbSub: "已比对 42 / 59 条记录 · 正常响应中",
+        mbMetric: "5s",
+        mbMetricAccent: true,
+        trackMode: "determinate",
+        percent: 71,
+        triggerLabel: "回到前台检查",
+        pipeline: [
+          { name: "整理本机更改", status: "done", time: "0.2s", detail: "无待发布改动" },
+          { name: "检查云端变化", status: "active", time: "已耗时 5s", detail: "已读取目录 2 页 · 核对 42 / 59 条记录（S3 无游标比对）" },
+          { name: "传输与合并", status: "pending", time: "—", detail: "等待目录比对结束" },
+          { name: "同步附件", status: "pending", time: "—", detail: "等待上一阶段完成" },
+        ],
+        oldSyncing: true,
+        oldStageText: "正在检查云端变化…",
+        oldPercent: null,
+      },
+      {
+        id: "transferring",
+        label: "同步变更与附件",
+        healthMode: "healthy",
+        note: "实质传输时仍只动活动轨：原位平滑推进 3px 进度线与真实速率/剩余时间，主头与按钮不闪不跳。",
+        oldNote: "旧版每次切换阶段都在单行文字(20px)与两行进度条(46px)之间上下弹跳，同时主头图标与按钮反复闪烁。",
+        dot: "busy",
+        dtLead: "正在同步附件（3/4）",
+        dtSub: " · 4 / 6 个 · 8.4 / 12.6 MiB · 1.9 MiB/s · 剩 2s",
+        dtMetric: "67%",
+        dtMetricAccent: true,
+        mbTitle: "正在同步附件（3/4）",
+        mbSub: "4/6 个 · 8.4 / 12.6 MiB · 剩余 2s",
+        mbMetric: "67%",
+        mbMetricAccent: true,
+        trackMode: "determinate",
+        percent: 67,
+        triggerLabel: "手动同步",
+        pipeline: [
+          { name: "整理本机更改", status: "done", time: "0.2s", detail: "打包 2 条本地编辑" },
+          { name: "检查云端变化", status: "done", time: "0.9s", detail: "发现其他设备 5 条新变更" },
+          { name: "传输与合并", status: "done", time: "0.7s", detail: "上传 2 条 · 下载并合并 5 条" },
+          { name: "同步附件", status: "active", time: "剩余 2s", detail: "已完成 4 / 6 个 · 8.4 / 12.6 MiB · 1.9 MiB/s" },
+        ],
+        oldSyncing: true,
+        oldStageText: "正在同步附件 · 4 / 6 · 8.4 / 12.6 MiB · 1.9 MiB/s",
+        oldPercent: 66.7,
+      },
+      {
+        id: "applying",
+        label: "合并写入本机",
+        healthMode: "healthy",
+        note: "合并写入阶段进度线丝滑推至 94%，绝不退化回纯文字，完成后落定 1.5s 再静静回归空闲态。",
+        oldNote: "旧版进入 applying（无百分比）瞬间缩回单行 <p>，卡片立缩 26px，结束又缩 64px。",
+        dot: "busy",
+        dtLead: "正在合并 5 条云端改动（4/4）",
+        dtSub: " · 已保存 5 个变更包 · 自动融合中",
+        dtMetric: "94%",
+        dtMetricAccent: true,
+        mbTitle: "正在合并 5 条改动（4/4）",
+        mbSub: "已保存 5 个变更包 · 自动融合写入本机",
+        mbMetric: "94%",
+        mbMetricAccent: true,
+        trackMode: "determinate",
+        percent: 94,
+        triggerLabel: "实时推送",
+        pipeline: [
+          { name: "整理本机更改", status: "done", time: "0.1s", detail: "无待发本地改动" },
+          { name: "检查云端变化", status: "done", time: "0.3s", detail: "收到推送 · 5 条新变更" },
+          { name: "传输与合并", status: "active", time: "合并中", detail: "已下载 5 / 5 条 · 正在确定性融合并刷新视图" },
+          { name: "同步附件", status: "pending", time: "—", detail: "待检查新增引用附件" },
+        ],
+        oldSyncing: true,
+        oldStageText: "正在合并写入本机…",
+        oldPercent: null,
+      },
+      {
+        id: "reconnecting",
+        label: "实时通道瞬断 (<8s)",
+        healthMode: "healthy",
+        note: "WebSocket 8 秒内短暂重连：不切黄告警、不插出「同步频率」行，仅在活动轨轻声告知正在重连。",
+        oldNote: "旧版瞬断立即变黄标题，并在下方突然插入一整行「同步频率 1/5/10分钟」（+64px 跳动），重连又缩回去。",
+        dot: "warn",
+        dtLead: "实时通道正在自动重连",
+        dtSub: " · 数据已同步 · 若持续断开将自动切回每 5 分钟检查",
+        dtMetric: "重连中",
+        dtMetricAccent: false,
+        mbTitle: "实时通道正在自动重连",
+        mbSub: "12:24 已同步 · 持续断开会自动切回定时检查",
+        mbMetric: "重连中",
+        mbMetricAccent: false,
+        trackMode: "glide",
+        percent: 0,
+        triggerLabel: "通道重连",
+        pipeline: [
+          { name: "实时通道状态", status: "active", time: "重连 2s", detail: "网络切换后自动重连，未超过 8 秒降级阈值" },
+          { name: "本机数据状态", status: "done", time: "安全", detail: "无未同步改动，随时可继续离线编辑" },
+        ],
+        oldSyncing: false,
+        oldDegraded: true,
+      },
+      {
+        id: "paused",
+        label: "已暂停",
+        healthMode: "paused",
+        note: "持久模式切换（用户主动暂停）：主头平稳切至「同步已暂停」，主按钮变为「恢复同步」，卡片高度不变。",
+        oldNote: "旧版暂停态删除元素改变卡片高度，恢复后再次跳动。",
+        dot: "warn",
+        dtLead: "自动同步已暂停",
+        dtSub: " · 本机 3 条改动已安全暂存，恢复后自动增量合并",
+        dtMetric: "暂存 3 条",
+        dtMetricAccent: false,
+        mbTitle: "自动同步已暂停",
+        mbSub: "本机 3 条改动已安全暂存，恢复后自动合并",
+        mbMetric: "暂存 3",
+        mbMetricAccent: false,
+        trackMode: "none",
+        percent: 0,
+        triggerLabel: "手动暂停",
+        pipeline: [
+          { name: "本地变更记录", status: "done", time: "3 条", detail: "已安全写入本机捕获队列，等待恢复后上传" },
+        ],
+        oldSyncing: false,
+      },
+      {
+        id: "error",
+        label: "同步异常",
+        healthMode: "error",
+        note: "真正需要介入的异常态：活动轨直接交代原因与自动重试倒计时，点击详情展开排障与诊断，不把整页顶飞。",
+        oldNote: "旧版错误态直接挂载大块红色告警 + 帮助文案 + 诊断按钮组，整页骤然下移 130+ px。",
+        dot: "danger",
+        dtLead: "连接云端存储超时",
+        dtSub: " · 本机 2 条改动已保留 · 28 秒后自动重试",
+        dtMetric: "待重试",
+        dtMetricAccent: false,
+        mbTitle: "连接云端存储超时",
+        mbSub: "本机改动已保留 · 28 秒后重试 · 点此排障",
+        mbMetric: "待重试",
+        mbMetricAccent: false,
+        trackMode: "error",
+        percent: 100,
+        triggerLabel: "重试失败",
+        pipeline: [
+          { name: "整理本机更改", status: "done", time: "0.1s", detail: "已准备 2 条本地变更" },
+          { name: "检查云端变化", status: "error", time: "超时 15s", detail: "请求 S3 终端节点超时（ETIMEDOUT），原队列已保留" },
+          { name: "传输与合并", status: "pending", time: "未开始", detail: "网络恢复后自动续传" },
+          { name: "同步附件", status: "pending", time: "未开始", detail: "无待传附件" },
+        ],
+        oldSyncing: false,
+      },
+    ];
+
+    const RECENT_ROUNDS = [
+      { time: "12:24", trigger: "定时检查", summary: "无新变化", dur: "1.2s" },
+      { time: "12:19", trigger: "本机改动", summary: "上传 2 条变更 · 1 个附件（1.4 MiB）", dur: "2.6s" },
+      { time: "12:12", trigger: "回到前台", summary: "下载 5 条变更 · 已合并", dur: "1.8s" },
+      { time: "12:05", trigger: "定时检查", summary: "无新变化", dur: "0.9s" },
+      { time: "11:52", trigger: "手动同步", summary: "上传 1 条变更 · 下载 3 条变更", dur: "2.1s" },
+    ];
+
+    const app = {
+      view: "both",
+      edition: "new",
+      provider: "s3",
+      stateId: "idle",
+      drawerOpen: false,
+      sheetOpen: false,
+      simRunning: false,
+      simTimers: [],
+      mountedNewShellKey: "",
+      baseDtHeight: null,
+      baseMbHeight: null,
+      maxDtDelta: 0,
+      maxMbDelta: 0,
+      lastDtHeight: null,
+      lastMbHeight: null,
+      jumpCount: 0,
+    };
+
+    const $ = id => document.getElementById(id);
+    const currentState = () => STATES.find(s => s.id === app.stateId) || STATES[0];
+
+    function resetTelemetry() {
+      app.baseDtHeight = null;
+      app.baseMbHeight = null;
+      app.maxDtDelta = 0;
+      app.maxMbDelta = 0;
+      app.lastDtHeight = null;
+      app.lastMbHeight = null;
+      app.jumpCount = 0;
+      updateTelemetryDisplay();
+    }
+
+    function measureHeights() {
+      const dtCard = document.querySelector("#desktopMount .dt-status-card");
+      const mbCard = document.querySelector("#mobileMount .mb-hero-card");
+      if (dtCard) {
+        const h = Math.round(dtCard.getBoundingClientRect().height);
+        if (app.baseDtHeight === null) app.baseDtHeight = h;
+        const delta = Math.abs(h - app.baseDtHeight);
+        if (delta > app.maxDtDelta) app.maxDtDelta = delta;
+        if (app.lastDtHeight !== null && Math.abs(h - app.lastDtHeight) >= 3) app.jumpCount++;
+        app.lastDtHeight = h;
+      }
+      if (mbCard) {
+        const h = Math.round(mbCard.getBoundingClientRect().height);
+        if (app.baseMbHeight === null) app.baseMbHeight = h;
+        const delta = Math.abs(h - app.baseMbHeight);
+        if (delta > app.maxMbDelta) app.maxMbDelta = delta;
+        if (app.lastMbHeight !== null && Math.abs(h - app.lastMbHeight) >= 3) app.jumpCount++;
+        app.lastMbHeight = h;
+      }
+      updateTelemetryDisplay();
+    }
+
+    function updateTelemetryDisplay() {
+      const dtEl = $("dtDeltaVal"), mbEl = $("mbDeltaVal"), jcEl = $("jumpCountVal"), regEl = $("regionsVal");
+      dtEl.textContent = `${app.maxDtDelta} px`;
+      mbEl.textContent = `${app.maxMbDelta} px`;
+      jcEl.textContent = `${app.jumpCount} 次`;
+      dtEl.className = `metric-val ${app.maxDtDelta === 0 ? "zero" : "bad"}`;
+      mbEl.className = `metric-val ${app.maxMbDelta === 0 ? "zero" : "bad"}`;
+      jcEl.className = `metric-val ${app.jumpCount === 0 ? "zero" : "bad"}`;
+
+      if (app.edition === "new") {
+        regEl.textContent = "仅 1 处（活动轨）";
+        regEl.className = "metric-val zero";
+      } else {
+        regEl.textContent = "6 处同时闪变";
+        regEl.className = "metric-val bad";
+      }
+    }
+
+    function renderStateStrip() {
+      const strip = $("stateStrip");
+      if (!strip.dataset.built) {
+        strip.dataset.built = "1";
+        strip.innerHTML = `<span class="wb-label">场景状态</span>` + STATES.map(s =>
+          `<button type="button" class="pill" data-state="${s.id}">${s.label}</button>`
+        ).join("");
+        strip.querySelectorAll("[data-state]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            stopSim();
+            app.stateId = btn.dataset.state;
+            render();
+          });
+        });
+      }
+      strip.querySelectorAll("[data-state]").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.state === app.stateId);
+      });
+    }
+
+    /* =====================================================================
+       新设计：只挂载一次 DOM 壳，状态切换全部原位 Patch（零重绘、零动画重启！）
+       ===================================================================== */
+    function mountNewShellsIfNeeded() {
+      const shellKey = `new:${app.provider}`;
+      if (app.mountedNewShellKey === shellKey) return;
+      app.mountedNewShellKey = shellKey;
+
+      const isRt = app.provider === "realtime";
+      const providerTitle = isRt ? "Tau 自部署服务" : "S3 兼容存储";
+
+      $("desktopMount").innerHTML = `
+        <div class="dt-page-head">
+          <h2 class="dt-page-title">云端同步</h2>
+          <div class="dt-tabs"><span class="dt-tab active">同步方式</span><span class="dt-tab">本地数据库</span></div>
+        </div>
+
+        <div class="dt-card dt-status-card">
+          <div class="dt-hero-row">
+            <div class="dt-hero-left">
+              <span class="hero-icon-box tone-ok" id="dtHeroIcon">${ICON.check}</span>
+              <div class="dt-hero-text">
+                <div class="dt-title-line">
+                  <h3 class="dt-status-title" id="dtHeroTitle"></h3>
+                  <span class="status-pill tone-ok" id="dtHeroBadge"></span>
+                </div>
+                <div class="dt-meta-line tabular" id="dtHeroMeta">${providerTitle} · ${isRt ? "实时推送在线" : "每 5 分钟自动检查"} · 上次数据同步 12:19</div>
+              </div>
+            </div>
+            <div class="dt-actions">
+              <button type="button" class="btn btn-primary btn-sync-fixed" id="dtPrimaryBtn">立即同步</button>
+              <button type="button" class="btn btn-secondary" id="dtSecondaryBtn">${ICON.qr} 添加设备</button>
+              <button type="button" class="btn btn-ghost" id="dtPauseBtn">暂停</button>
+            </div>
+          </div>
+
+          <!-- 唯一会温和变化的定格网格活动轨 -->
+          <div class="calm-strip" id="dtCalmStrip">
+            <div class="calm-row-dt" id="dtCalmRow" role="button" tabindex="0">
+              <span class="calm-dot" id="dtDot"></span>
+              <div class="calm-text-dt tabular">
+                <strong id="dtLead"></strong><span class="sub" id="dtSub"></span>
+              </div>
+              <span class="calm-metric-dt tabular" id="dtMetric"></span>
+              <span class="calm-detail-btn" id="dtToggleText">详情 ${ICON.chevDown}</span>
+            </div>
+            <div class="hairline-track" id="dtTrack">
+              <div class="hairline-fill" id="dtFill"></div>
+              <div class="hairline-glide" id="dtGlide"></div>
+            </div>
+            <div class="activity-drawer" id="dtDrawer"></div>
+          </div>
+
+          <!-- 底部结构性事实（日常同步期间 100% 静止） -->
+          <dl class="dt-stats">
+            <div><dt class="dt-stat-label">本机待发</dt><dd class="dt-stat-val ok tabular" id="dtStatPending">无待发改动</dd></div>
+            <div><dt class="dt-stat-label">参与设备</dt><dd class="dt-stat-val tabular">3 台</dd></div>
+            <div><dt class="dt-stat-label">同步策略</dt><dd class="dt-stat-val tabular">${isRt ? "实时推送" : "每 5 分钟"}</dd></div>
+          </dl>
+        </div>
+
+        <div class="dt-group-head">
+          <span class="dt-group-title">自动同步</span>
+          <span class="dt-group-meta tabular">${isRt ? "实时推送 · 波动时自动降级" : "每 5 分钟自动检查"}</span>
+        </div>
+        <div class="dt-card">
+          <div class="dt-row">
+            <div>
+              <div class="dt-row-title">自动同步</div>
+              <div class="dt-row-desc">${isRt ? "实时推送已连接，修改约 1 秒自动同步（波动时自动退回每 5 分钟检查）" : "后台按设定周期增量同步，无需手动操作"}</div>
+            </div>
+            <div class="switch" id="dtAutoSwitch"></div>
+          </div>
+          ${!isRt ? `
+          <div class="dt-row">
+            <div>
+              <div class="dt-row-title">同步频率</div>
+              <div class="dt-row-desc">平衡及时性与云端请求次数</div>
+            </div>
+            <div class="seg">
+              <span class="seg-btn">1 分钟</span>
+              <span class="seg-btn active">5 分钟</span>
+              <span class="seg-btn">10 分钟</span>
+            </div>
+          </div>` : ""}
+          <div class="dt-row">
+            <div>
+              <div class="dt-row-title">打开应用或回到前台时立即同步一次</div>
+              <div class="dt-row-desc">从手机切回电脑时无需等待下一周期</div>
+            </div>
+            <div class="switch"></div>
+          </div>
+        </div>
+
+        <div class="dt-group-head">
+          <span class="dt-group-title">附件下载方式</span>
+          <span class="dt-group-meta">仅对本机生效</span>
+        </div>
+        <div class="dt-card">
+          <div class="dt-row">
+            <div>
+              <div class="dt-row-title">按需加载 <span class="status-pill tone-accent" style="margin-left:5px">推荐</span></div>
+              <div class="dt-row-desc">打开笔记或查看图片、音频、PDF 时再下载，最省流量与空间</div>
+            </div>
+            <span style="width:16px;height:16px;border-radius:50%;border:5px solid var(--tau-accent)"></span>
+          </div>
+        </div>
+      `;
+
+      $("mobileMount").innerHTML = `
+        <div class="mb-seg">
+          <span class="mb-seg-item">覆盖同步</span>
+          <span class="mb-seg-item active">增量同步</span>
+        </div>
+
+        <section class="mb-card mb-hero-card">
+          <div class="mb-hero-head">
+            <span class="mb-icon-box tone-ok" id="mbHeroIcon">${ICON.check}</span>
+            <h2 class="mb-hero-title" id="mbHeroTitle"></h2>
+            <span class="status-pill tone-ok" id="mbHeroBadge"></span>
+          </div>
+
+          <button type="button" class="mb-calm-btn" id="mbCalmBtn">
+            <div class="mb-calm-inner">
+              <div class="mb-calm-row1">
+                <span class="calm-dot" id="mbDot"></span>
+                <span class="mb-calm-title" id="mbTitle"></span>
+                <span class="mb-calm-metric tabular" id="mbMetric"></span>
+                <span class="mb-calm-chev">${ICON.chevRight}</span>
+              </div>
+              <div class="mb-calm-row2 tabular" id="mbSub"></div>
+            </div>
+            <div class="hairline-track" id="mbTrack">
+              <div class="hairline-fill" id="mbFill"></div>
+              <div class="hairline-glide" id="mbGlide"></div>
+            </div>
+          </button>
+
+          <div class="mb-meta-footer tabular">
+            <span>${isRt ? "Tau 自部署 · 实时推送" : "S3 存储 · 每 5 分钟"} · 3 台设备</span>
+            <span>上次同步 12:19</span>
+          </div>
+
+          <div class="mb-actions">
+            <button type="button" class="mb-btn mb-btn-primary" id="mbPrimaryBtn">立即同步</button>
+            <button type="button" class="mb-btn mb-btn-secondary" id="mbSecondaryBtn">添加设备</button>
+          </div>
+        </section>
+
+        <div class="mb-group-label">自动同步</div>
+        <section class="mb-card">
+          <div class="mb-row">
+            <div>
+              <div class="mb-row-title">自动同步</div>
+              <div class="mb-row-desc">${isRt ? "实时推送在线，修改约 1 秒同步" : "每 5 分钟自动检查"}</div>
+            </div>
+            <div class="switch" id="mbAutoSwitch"></div>
+          </div>
+          ${!isRt ? `
+          <div class="mb-row">
+            <div class="mb-row-title">同步频率</div>
+            <span style="font-size:13px;color:var(--tau-ink-2);font-weight:600">5 分钟 ›</span>
+          </div>` : ""}
+          <div class="mb-row">
+            <div class="mb-row-title">打开或回到前台时立即同步</div>
+            <div class="switch"></div>
+          </div>
+        </section>
+
+        <div class="mb-group-label">附件下载方式</div>
+        <section class="mb-card">
+          <div class="mb-row">
+            <div>
+              <div class="mb-row-title">按需加载 <span class="status-pill tone-accent" style="margin-left:4px">推荐</span></div>
+              <div class="mb-row-desc">查看图片、音频、PDF 时再下载</div>
+            </div>
+            <span style="width:16px;height:16px;border-radius:50%;border:5px solid var(--tau-accent)"></span>
+          </div>
+        </section>
+      `;
+
+      // 绑定一次事件，永不重复销毁
+      $("dtCalmRow").addEventListener("click", () => {
+        app.drawerOpen = !app.drawerOpen;
+        patchDrawer();
+      });
+      $("dtPrimaryBtn").addEventListener("click", () => {
+        if (currentState().healthMode === "paused") { stopSim(); app.stateId = "idle"; render(); }
+        else runManualSyncDemo();
+      });
+      $("dtPauseBtn").addEventListener("click", () => {
+        stopSim();
+        app.stateId = currentState().healthMode === "paused" ? "idle" : "paused";
+        render();
+      });
+      $("mbCalmBtn").addEventListener("click", () => {
+        app.sheetOpen = true;
+        renderMobileSheet();
+      });
+      $("mbPrimaryBtn").addEventListener("click", () => {
+        if (currentState().healthMode === "paused") { stopSim(); app.stateId = "idle"; render(); }
+        else runManualSyncDemo();
+      });
+    }
+
+    function patchNewViews() {
+      mountNewShellsIfNeeded();
+      const s = currentState();
+      const isRt = app.provider === "realtime";
+      const hm = s.healthMode;
+
+      // 1. 顶部健康态：日常 6 个同步状态全部保持完全一致，绝不闪烁！
+      const heroCfg = hm === "paused"
+        ? { tone: "tone-warn", icon: ICON.pause, title: "同步已暂停", badge: "已暂停", badgeTone: "tone-warn", pending: "暂存 3 条", pendingCls: "warn", primary: "恢复同步", pauseTxt: "已暂停" }
+        : hm === "error"
+          ? { tone: "tone-danger", icon: ICON.alert, title: "同步需要重试", badge: "同步异常", badgeTone: "tone-danger", pending: "待重传 2 条", pendingCls: "danger", primary: "立即重试", pauseTxt: "暂停" }
+          : { tone: "tone-ok", icon: ICON.check, title: isRt ? "实时同步已连接" : "增量同步正常", badge: isRt ? "实时在线" : "增量同步", badgeTone: isRt ? "tone-ok" : "tone-accent", pending: "无待发改动", pendingCls: "ok", primary: "立即同步", pauseTxt: "暂停" };
+
+      const dtIcon = $("dtHeroIcon");
+      if (dtIcon.dataset.mode !== hm) {
+        dtIcon.dataset.mode = hm;
+        dtIcon.className = `hero-icon-box ${heroCfg.tone}`;
+        dtIcon.innerHTML = heroCfg.icon;
+      }
+      $("dtHeroTitle").textContent = heroCfg.title;
+      $("dtHeroBadge").textContent = heroCfg.badge;
+      $("dtHeroBadge").className = `status-pill ${heroCfg.badgeTone}`;
+      $("dtPrimaryBtn").textContent = heroCfg.primary;
+      $("dtPauseBtn").textContent = heroCfg.pauseTxt;
+      $("dtPauseBtn").style.visibility = hm === "paused" ? "hidden" : "visible";
+      $("dtStatPending").textContent = heroCfg.pending;
+      $("dtStatPending").className = `dt-stat-val ${heroCfg.pendingCls} tabular`;
+      $("dtAutoSwitch").className = `switch ${hm === "paused" ? "off" : ""}`;
+
+      // 移动端主头：同样日常态完全冻结
+      const mbIcon = $("mbHeroIcon");
+      if (mbIcon.dataset.mode !== hm) {
+        mbIcon.dataset.mode = hm;
+        mbIcon.className = `mb-icon-box ${heroCfg.tone}`;
+        mbIcon.innerHTML = heroCfg.icon;
+      }
+      $("mbHeroTitle").textContent = heroCfg.title;
+      $("mbHeroBadge").textContent = heroCfg.badge;
+      $("mbHeroBadge").className = `status-pill ${heroCfg.badgeTone}`;
+      $("mbPrimaryBtn").textContent = heroCfg.primary;
+      $("mbSecondaryBtn").textContent = hm === "error" ? "诊断反馈" : "添加设备";
+      $("mbAutoSwitch").className = `switch ${hm === "paused" ? "off" : ""}`;
+
+      // 2. 唯一在动的区域：定格网格活动轨（原位平滑更新文本与进度线）
+      $("dtCalmStrip").className = `calm-strip ${hm === "error" ? "is-error" : ""}`;
+      $("dtDot").className = `calm-dot ${s.dot}`;
+      $("dtLead").textContent = s.dtLead;
+      $("dtSub").textContent = s.dtSub;
+      $("dtMetric").textContent = s.dtMetric;
+      $("dtMetric").className = `calm-metric-dt tabular ${s.dtMetricAccent ? "accent" : ""}`;
+
+      $("mbCalmBtn").className = `mb-calm-btn ${hm === "error" ? "is-error" : ""}`;
+      $("mbDot").className = `calm-dot ${s.dot}`;
+      $("mbTitle").textContent = s.mbTitle;
+      $("mbSub").textContent = s.mbSub;
+      $("mbMetric").textContent = s.mbMetric;
+      $("mbMetric").className = `mb-calm-metric tabular ${s.mbMetricAccent ? "accent" : ""}`;
+
+      // 3px 进度线原位丝滑过渡（绝不挂载/卸载）
+      patchTrack($("dtTrack"), $("dtFill"), $("dtGlide"), s);
+      patchTrack($("mbTrack"), $("mbFill"), $("mbGlide"), s);
+
+      patchDrawer();
+    }
+
+    function patchTrack(track, fill, glide, s) {
+      const showTrack = s.trackMode === "determinate" || s.trackMode === "glide";
+      track.classList.toggle("show-track", showTrack);
+
+      if (s.trackMode === "determinate") {
+        fill.className = "hairline-fill visible";
+        fill.style.width = `${s.percent}%`;
+        glide.classList.remove("visible");
+      } else if (s.trackMode === "error") {
+        fill.className = "hairline-fill visible danger";
+        fill.style.width = "100%";
+        glide.classList.remove("visible");
+      } else if (s.trackMode === "glide") {
+        fill.classList.remove("visible");
+        glide.classList.add("visible");
+      } else {
+        fill.classList.remove("visible");
+        glide.classList.remove("visible");
+      }
+    }
+
+    function patchDrawer() {
+      const drawer = $("dtDrawer");
+      const toggle = $("dtToggleText");
+      if (!drawer || !toggle) return;
+      drawer.classList.toggle("open", app.drawerOpen);
+      toggle.innerHTML = `详情 ${app.drawerOpen ? ICON.chevUp : ICON.chevDown}`;
+      if (!app.drawerOpen) return;
+
+      const s = currentState();
+      drawer.innerHTML = `
+        <div>
+          <div class="drawer-col-title"><span>本轮流水线（${s.triggerLabel}）</span><span>真实观测</span></div>
+          <div class="pipeline">
+            ${s.pipeline.map((step, idx) => `
+              <div class="pipe-step ${step.status === "pending" ? "is-pending" : ""}">
+                <span class="pipe-dot ${step.status}">${step.status === "done" ? "✓" : step.status === "error" ? "!" : idx + 1}</span>
+                <div class="pipe-content">
+                  <div class="pipe-name-row">
+                    <span class="pipe-name">${step.name}</span>
+                    <span class="pipe-time tabular">${step.time}</span>
+                  </div>
+                  <div class="pipe-detail tabular">${step.detail}</div>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+        <div>
+          <div class="drawer-col-title"><span>最近 5 次同步动态</span><span>纯内存记录</span></div>
+          <div class="round-list tabular">
+            ${RECENT_ROUNDS.map(r => `
+              <div class="round-item">
+                <div class="round-left">
+                  <span class="round-time">${r.time}</span>
+                  <span class="round-trigger">${r.trigger}</span>
+                  <span class="round-summary">${r.summary}</span>
+                </div>
+                <span class="round-dur">${r.dur}</span>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    /* =====================================================================
+       旧版现状对照（忠实复现现网 6 处同时闪变 + 上下大幅跳高）
+       ===================================================================== */
+    function renderOldViews() {
+      app.mountedNewShellKey = "";
+      const s = currentState();
+      const isRt = app.provider === "realtime";
+      const providerTitle = isRt ? "Tau 自部署服务" : "S3 兼容存储";
+      const syncing = s.oldSyncing;
+      const degraded = isRt && s.oldDegraded;
+      const isPaused = s.healthMode === "paused";
+      const isErr = s.healthMode === "error";
+
+      const dtTitle = isErr ? "同步需要重试，原资料已保留" : isPaused ? "已暂停，本机修改会在恢复后继续同步" : syncing ? "正在同步" : degraded ? "实时连接暂时中断" : isRt ? "实时同步已连接" : "已同步";
+      const dtTone = isErr ? "tone-danger" : isPaused ? "tone-warn" : syncing ? "tone-accent" : degraded ? "tone-warn" : "tone-ok";
+      const dtIcon = isErr ? ICON.alert : isPaused ? ICON.pause : syncing ? ICON.sync : degraded ? ICON.radio : ICON.check;
+
+      $("desktopMount").innerHTML = `
+        <div class="dt-page-head">
+          <h2 class="dt-page-title">云端同步</h2>
+          <div class="dt-tabs"><span class="dt-tab active">同步方式</span><span class="dt-tab">本地数据库</span></div>
+        </div>
+
+        <div class="dt-card dt-status-card">
+          <div class="dt-hero-row">
+            <div class="dt-hero-left">
+              <span class="hero-icon-box ${dtTone}"><span class="${syncing ? "spin" : ""}" style="display:grid;place-items:center">${dtIcon}</span></span>
+              <div class="dt-hero-text">
+                <h3 class="dt-status-title">${dtTitle}</h3>
+                <div class="dt-meta-line tabular">${providerTitle}${degraded ? " · 已自动切回每 5 分钟检查" : ""} · 上次数据同步 12:19:08</div>
+              </div>
+            </div>
+            <div class="dt-actions">
+              <button type="button" class="btn btn-primary" ${syncing ? "disabled" : ""}>${syncing ? "正在同步…" : "立即同步"}</button>
+              <button type="button" class="btn btn-secondary">${ICON.qr} 添加其他设备</button>
+              <button type="button" class="btn btn-ghost">暂停同步</button>
+            </div>
+          </div>
+
+          ${syncing ? `
+            <div class="old-dt-progress-box">
+              ${s.oldPercent === null ? `
+                <p style="margin:0;font-size:12px;color:var(--tau-ink-2)">${s.oldStageText}</p>
+              ` : `
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:8px" class="tabular">
+                  <span style="font-weight:600">${s.oldStageText}</span>
+                  <strong>${s.oldPercent}%</strong>
+                </div>
+                <div style="height:6px;border-radius:999px;background:var(--tau-bg-track);overflow:hidden">
+                  <div style="height:100%;width:${s.oldPercent}%;background:var(--tau-accent)"></div>
+                </div>
+              `}
+            </div>` : ""}
+
+          ${isErr ? `
+            <div style="margin-top:14px;padding:12px 14px;border-radius:12px;background:var(--tau-danger-soft)">
+              <p style="margin:0 0 6px;font-size:12.5px">请求 S3 终端节点超时（ETIMEDOUT）</p>
+              <p style="margin:0 0 10px;font-size:12px;color:var(--tau-ink-2)">先点「重试」或「立即同步」。若只有这台设备持续异常，请先发送错误反馈。</p>
+              <div style="display:flex;gap:8px">
+                <button type="button" class="btn btn-secondary">发送错误反馈</button>
+                <button type="button" class="btn btn-secondary">复制诊断摘要</button>
+              </div>
+            </div>` : ""}
+
+          <dl class="dt-stats">
+            <div><dt class="dt-stat-label">待同步改动</dt><dd class="dt-stat-val ${syncing ? "" : "ok"}">${syncing ? "—" : "本机已同步"}</dd></div>
+            <div><dt class="dt-stat-label">参与设备</dt><dd class="dt-stat-val">3 台</dd></div>
+            <div><dt class="dt-stat-label">触发方式</dt><dd class="dt-stat-val">${isRt ? (degraded ? "降级轮询 · 5 分钟" : "实时推送") : "每 5 分钟"}</dd></div>
+          </dl>
+        </div>
+
+        <div class="dt-group-head"><span class="dt-group-title">自动同步</span></div>
+        <div class="dt-card">
+          <div class="dt-row">
+            <div><div class="dt-row-title">自动同步</div><div class="dt-row-desc">${isRt ? (degraded ? "实时连接暂时中断，已自动切回定时检查" : "实时推送已连接") : "后台按设定周期增量同步"}</div></div>
+            <div class="switch"></div>
+          </div>
+          ${(!isRt || degraded) ? `
+            <div class="dt-row">
+              <div><div class="dt-row-title">同步频率</div><div class="dt-row-desc">${degraded ? "实时连接恢复前，暂按此频率定时检查" : ""}</div></div>
+              <div class="seg"><span class="seg-btn">1 分钟</span><span class="seg-btn active">5 分钟</span><span class="seg-btn">10 分钟</span></div>
+            </div>` : ""}
+          <div class="dt-row">
+            <div><div class="dt-row-title">打开应用或回到前台时立即同步一次</div></div>
+            <div class="switch"></div>
+          </div>
+        </div>
+      `;
+
+      const mbTitle = isErr ? "同步需要重试" : isPaused ? "同步已暂停" : syncing ? "正在同步" : degraded ? "实时连接暂时中断" : "已同步";
+      $("mobileMount").innerHTML = `
+        <div class="mb-seg"><span class="mb-seg-item">覆盖同步</span><span class="mb-seg-item active">增量同步</span></div>
+        <section class="mb-card mb-hero-card">
+          <div class="mb-hero-head">
+            <span class="mb-icon-box ${dtTone}"><span class="${syncing ? "spin" : ""}" style="display:grid;place-items:center">${dtIcon}</span></span>
+            <h2 class="mb-hero-title">${mbTitle}</h2>
+            <span class="status-pill ${dtTone}">${isRt && !syncing && !degraded ? "实时在线" : "增量同步"}</span>
+          </div>
+          ${syncing ? `
+            <div style="margin-top:11px">
+              <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--tau-ink-2);margin-bottom:6px" class="tabular">
+                <span>${s.oldStageText}</span>
+                ${s.oldPercent !== null ? `<strong style="color:var(--tau-accent-text)">${s.oldPercent}%</strong>` : ""}
+              </div>
+              <div style="height:5px;border-radius:999px;background:var(--tau-bg-track);overflow:hidden;position:relative">
+                ${s.oldPercent === null
+                  ? `<div class="hairline-glide visible" style="background:var(--tau-accent);opacity:0.75"></div>`
+                  : `<div style="height:100%;width:${s.oldPercent}%;background:var(--tau-accent)"></div>`}
+              </div>
+              <div style="text-align:right;font-size:11.5px;color:var(--tau-ink-3);margin-top:5px" class="tabular">上次检查 12:24 · 上次数据同步 12:19</div>
+              <p style="margin:10px 0 0;padding-top:9px;border-top:1px solid var(--tau-line-2);font-size:11.5px;color:var(--tau-ink-3)">可以离开此页。切换到其他应用会暂停同步，回到 Tau 后继续。</p>
+            </div>` : isErr ? `
+            <p style="margin:10px 0 0;padding:9px 11px;border-radius:10px;background:var(--tau-danger-soft);font-size:12.5px">请求 S3 终端节点超时（ETIMEDOUT）</p>
+            <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px">
+              <button type="button" class="mb-btn mb-btn-primary">重试</button>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+                <button type="button" class="mb-btn mb-btn-secondary">发送错误反馈</button>
+                <button type="button" class="mb-btn mb-btn-secondary">复制诊断摘要</button>
+              </div>
+            </div>` : `
+            <p style="margin:9px 0 0;font-size:12.5px;color:var(--tau-ink-2)" class="tabular">上次检查 12:24 · 上次数据同步 12:19</p>
+            <div class="mb-actions">
+              <button type="button" class="mb-btn mb-btn-primary">${isPaused ? "恢复同步" : "立即同步"}</button>
+              <button type="button" class="mb-btn mb-btn-secondary">添加设备</button>
+            </div>`}
+        </section>
+        <div class="mb-group-label">自动同步</div>
+        <section class="mb-card">
+          <div class="mb-row"><div><div class="mb-row-title">自动同步</div><div class="mb-row-desc">每 5 分钟自动检查</div></div><div class="switch"></div></div>
+          <div class="mb-row"><div class="mb-row-title">打开或回到前台时立即同步</div><div class="switch"></div></div>
+        </section>
+      `;
+    }
+
+    function renderMobileSheet() {
+      const backdrop = $("mobileSheet");
+      backdrop.classList.toggle("open", app.sheetOpen);
+      if (!app.sheetOpen) return;
+      const s = currentState();
+      $("mobileSheetBody").innerHTML = `
+        <div class="sheet-meta-banner tabular">
+          <span>触发方式：<strong>${s.triggerLabel}</strong></span>
+          <span>切出 App 暂停，回到 Tau 继续</span>
+        </div>
+        <div>
+          <div class="drawer-col-title"><span>本轮 4 步进度</span><span>真实观测</span></div>
+          <div class="pipeline">
+            ${s.pipeline.map((step, idx) => `
+              <div class="pipe-step ${step.status === "pending" ? "is-pending" : ""}">
+                <span class="pipe-dot ${step.status}">${step.status === "done" ? "✓" : step.status === "error" ? "!" : idx + 1}</span>
+                <div class="pipe-content">
+                  <div class="pipe-name-row">
+                    <span class="pipe-name">${step.name}</span>
+                    <span class="pipe-time tabular">${step.time}</span>
+                  </div>
+                  <div class="pipe-detail tabular">${step.detail}</div>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+        <div>
+          <div class="drawer-col-title"><span>最近 5 次同步动态</span><span>纯内存记录</span></div>
+          <div class="round-list tabular">
+            ${RECENT_ROUNDS.map(r => `
+              <div class="round-item">
+                <div class="round-left">
+                  <span class="round-time">${r.time}</span>
+                  <span class="round-trigger">${r.trigger}</span>
+                  <span class="round-summary">${r.summary}</span>
+                </div>
+                <span class="round-dur">${r.dur}</span>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    function stopSim() {
+      app.simTimers.forEach(clearTimeout);
+      app.simTimers = [];
+      app.simRunning = false;
+      $("simStressBtn").classList.remove("running");
+      $("simStressIcon").textContent = "▶";
+      $("simStressLabel").textContent = "模拟高频同步流（8秒）";
+    }
+
+    function startStressSim() {
+      if (app.simRunning) { stopSim(); return; }
+      resetTelemetry();
+      app.simRunning = true;
+      $("simStressBtn").classList.add("running");
+      $("simStressIcon").textContent = "■";
+      $("simStressLabel").textContent = "停止模拟";
+
+      const sequence = [
+        { at: 0,    id: "idle" },
+        { at: 700,  id: "quiet-check" },
+        { at: 1900, id: "slow-check" },
+        { at: 3500, id: "transferring" },
+        { at: 5100, id: "applying" },
+        { at: 6400, id: "reconnecting" },
+        { at: 7600, id: "idle" },
+      ];
+      sequence.forEach((step, idx) => {
+        const t = setTimeout(() => {
+          app.stateId = step.id;
+          render();
+          if (idx === sequence.length - 1) stopSim();
+        }, step.at);
+        app.simTimers.push(t);
+      });
+    }
+
+    function runManualSyncDemo() {
+      stopSim();
+      const sequence = [
+        { at: 0,    id: "slow-check" },
+        { at: 1400, id: "transferring" },
+        { at: 2800, id: "applying" },
+        { at: 4000, id: "idle" },
+      ];
+      sequence.forEach(step => {
+        const t = setTimeout(() => {
+          app.stateId = step.id;
+          render();
+        }, step.at);
+        app.simTimers.push(t);
+      });
+    }
+
+    function render() {
+      const s = currentState();
+      $("stage").className = `stage ${app.view}`;
+      $("desktopCol").style.display = app.view === "mobile" ? "none" : "";
+      $("mobileCol").style.display = app.view === "desktop" ? "none" : "";
+
+      const tag = $("editionTag");
+      tag.textContent = app.edition === "new" ? "新设计 · 一处动" : "旧版现状 · 痛点";
+      tag.className = `telemetry-tag ${app.edition}`;
+      $("stateNote").textContent = app.edition === "new" ? s.note : s.oldNote;
+
+      renderStateStrip();
+      if (app.edition === "new") patchNewViews();
+      else renderOldViews();
+
+      if (app.sheetOpen) renderMobileSheet();
+      requestAnimationFrame(measureHeights);
+    }
+
+    document.querySelectorAll("[data-view]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        app.view = btn.dataset.view;
+        document.querySelectorAll("[data-view]").forEach(b => b.classList.toggle("active", b === btn));
+        render();
+      });
+    });
+
+    document.querySelectorAll("[data-edition]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        stopSim();
+        app.edition = btn.dataset.edition;
+        app.drawerOpen = false;
+        app.sheetOpen = false;
+        document.querySelectorAll("[data-edition]").forEach(b => b.classList.toggle("active", b === btn));
+        resetTelemetry();
+        render();
+      });
+    });
+
+    document.querySelectorAll("[data-provider]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        app.provider = btn.dataset.provider;
+        document.querySelectorAll("[data-provider]").forEach(b => b.classList.toggle("active", b === btn));
+        resetTelemetry();
+        render();
+      });
+    });
+
+    $("themeBtn").addEventListener("click", () => {
+      const root = document.documentElement;
+      const next = root.dataset.mode === "light" ? "dark" : "light";
+      root.dataset.mode = next;
+      $("themeLabel").textContent = next === "light" ? "深色暖纸" : "浅色暖纸";
+    });
+
+    $("simStressBtn").addEventListener("click", startStressSim);
+    $("closeSheetBtn").addEventListener("click", () => { app.sheetOpen = false; renderMobileSheet(); });
+    $("mobileSheet").addEventListener("click", e => { if (e.target === $("mobileSheet")) { app.sheetOpen = false; renderMobileSheet(); } });
+
+    render();
+  </script>
+</body>
+</html>
