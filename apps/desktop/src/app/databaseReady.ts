@@ -9,22 +9,29 @@ const CONNECT_IDLE_TIMEOUT_MS = 120_000;
 
 async function connectWithProgressTimeout(databaseName: string) {
   const timeout = Promise.withResolvers<never>();
-  const expired = () =>
-    timeout.reject(
-      new Error(`数据库连接超时（连续 ${CONNECT_IDLE_TIMEOUT_MS / 1000} 秒无新进度）`)
-    );
-  let timer = setTimeout(expired, CONNECT_IDLE_TIMEOUT_MS);
-  const completedByStage = new Map<ReplicaSyncProgress["stage"], number>();
+  let lastProgress = performance.now();
+  const checkIdle = () => {
+    const remaining = CONNECT_IDLE_TIMEOUT_MS - (performance.now() - lastProgress);
+    if (remaining > 0) timer = setTimeout(checkIdle, Math.ceil(remaining));
+    else
+      timeout.reject(
+        new Error(`数据库连接超时（连续 ${CONNECT_IDLE_TIMEOUT_MS / 1000} 秒无新进度）`)
+      );
+  };
+  let timer = setTimeout(checkIdle, CONNECT_IDLE_TIMEOUT_MS);
+  const completedByStage = new Map<string, number>();
   const stop = on(
     "database:replica-progress",
     (_event, payload: { databaseName: string; progress?: ReplicaSyncProgress }) => {
       if (payload.databaseName !== databaseName || !payload.progress) return;
-      const { stage, completed = 0 } = payload.progress;
-      if (stage !== "scanning" && stage !== "verifying-facts" && stage !== "applying") return;
-      if (completed <= (completedByStage.get(stage) ?? -1)) return;
-      completedByStage.set(stage, completed);
-      clearTimeout(timer);
-      timer = setTimeout(expired, CONNECT_IDLE_TIMEOUT_MS);
+      const { stage, upgrade, completed = 0 } = payload.progress;
+      if (!upgrade && stage !== "scanning" && stage !== "verifying-facts" && stage !== "applying")
+        return;
+      const key = `${upgrade ?? "opening"}:${stage}`;
+      if (!Number.isSafeInteger(completed) || completed <= (completedByStage.get(key) ?? -1))
+        return;
+      completedByStage.set(key, completed);
+      lastProgress = performance.now();
     }
   );
   try {

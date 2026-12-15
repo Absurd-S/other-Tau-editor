@@ -139,7 +139,8 @@ export function rememberMainReplicaProfileStep(
   db: Database.Database,
   anchor: ProfileAnchor,
   profile: ReplicationProfile,
-  schemaRevision: number
+  schemaRevision: number,
+  updatedAt = Date.now()
 ): void {
   db.transaction(() => {
     const previous = readMainReplicaProfilePath(db, anchor);
@@ -153,7 +154,7 @@ export function rememberMainReplicaProfileStep(
           previous.steps.some(step => step.profile === profile.hash)))
     )
       throw pathError();
-    rememberMainReplicaProfile(db, profile);
+    rememberMainReplicaProfile(db, profile, updatedAt);
     if (profile.hash === last.profile) return;
     const value = canonicalJson({
       ...previous,
@@ -162,7 +163,7 @@ export function rememberMainReplicaProfileStep(
     if (new TextEncoder().encode(value).byteLength > 65536) throw pathError();
     db.prepare(
       "INSERT INTO schema_meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at"
-    ).run(pathKey, value, Date.now());
+    ).run(pathKey, value, updatedAt);
   }).immediate();
 }
 
@@ -357,14 +358,18 @@ const damaged = () =>
   new Error("REPLICA_PROFILE_MATERIAL_DAMAGED: 旧结构与声明见证损坏，原队列保留");
 
 /** 每个指纹的原定义只保全一次，后续结构变化不能覆盖旧迁移输入。 */
-export function rememberMainReplicaProfile(db: Database.Database, profile: ReplicationProfile) {
+export function rememberMainReplicaProfile(
+  db: Database.Database,
+  profile: ReplicationProfile,
+  updatedAt = Date.now()
+) {
   if (!profile.definition) throw new Error("REPLICA_PROFILE_MATERIAL_MISSING: 缺少结构与声明见证");
   const material = canonicalJson(profile.definition);
   if (new TextEncoder().encode(material).byteLength > 64 * 1024 * 1024)
     throw new Error("REPLICA_PROFILE_MATERIAL_CAPACITY: 结构见证超过保存预算，原队列保留");
   db.prepare(
     "INSERT INTO schema_meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING"
-  ).run(key(profile.hash), material, Date.now());
+  ).run(key(profile.hash), material, updatedAt);
 }
 
 export async function recoverMainReplicaProfile(

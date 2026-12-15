@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { verifiedReplicaImage, type VerificationHost } from "./verified-image";
 import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { ReplicaDriver as SharedReplicaDriver } from "@tau/database-replication/driver";
 import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
 export type { CapturedRow, NativeScalar } from "@tau/database-replication/driver";
@@ -29,6 +29,27 @@ function nativeCommand(database: Database.Database, name: string, ...args: unkno
   const command: unknown = Reflect.get(handle, "tauSync");
   if (typeof command !== "function") throw new Error("同步原生端口未启用");
   return Reflect.apply(command, handle, [name, ...args]);
+}
+
+/** 在线备份会重写文件变更计数、结构 cookie 和版本有效计数，结构本身仍逐页核对。 */
+export function upgradeImageDigest(
+  db: Database.Database,
+  progress: (completed: number, total: number) => void
+) {
+  return db.transaction(() => {
+    const total = Number(db.pragma("page_count", { simple: true }));
+    const pageSize = Number(db.pragma("page_size", { simple: true }));
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    const hash = createHash("sha256");
+    for (let offset = 0; offset < total; offset += buffer.length / pageSize) {
+      const chunk = buffer.subarray(0, Math.min(buffer.length, (total - offset) * pageSize));
+      nativeCommand(db, "imagePages", chunk, offset + 1);
+      if (!offset) for (const start of [24, 40, 92]) chunk.fill(0, start, start + 4);
+      hash.update(chunk);
+      progress(offset + chunk.length / pageSize, total);
+    }
+    return hash.digest("hex");
+  })();
 }
 
 /** 私有写页只存在于规划线程的回滚事务中，底层快照只读。 */

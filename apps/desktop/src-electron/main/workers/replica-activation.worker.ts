@@ -1,3 +1,6 @@
+import { runReplicaUpgrade } from "../modules/database-replication/upgrade";
+import { ensureMainSchema, assertCurrentMainSchema } from "../modules/main-schema";
+import { sqliteVecExtensionPath } from "../utils/sqlite-vec-path";
 import { activationFailure } from "../modules/database-replication/activation-failure";
 import { parentPort, workerData } from "node:worker_threads";
 import Database from "better-sqlite3";
@@ -29,6 +32,26 @@ async function run() {
   check();
   const db = new Database(job.file, { fileMustExist: true, readonly: job.kind === "verify" });
   try {
+    if (job.kind === "upgrade") {
+      db.loadExtension(sqliteVecExtensionPath());
+      await runReplicaUpgrade(db, job, {
+        check,
+        confirm: async step => {
+          const port = parentPort;
+          if (!port) throw new Error("REPLICA_ACTIVATION_WORKER_CLOSED");
+          await new Promise<void>(resolve => {
+            port.once("message", () => resolve());
+            send({ confirm: step });
+          });
+          check();
+        },
+        migrate: ensureMainSchema,
+        assertSchema: () => assertCurrentMainSchema(db),
+        progress: progress => send({ progress }),
+        diagnostic: diagnostic => send({ diagnostic }),
+      });
+      return;
+    }
     if (job.kind === "verify") {
       if (db.pragma("quick_check", { simple: true }) !== "ok")
         throw new Error("REPLICA_BACKUP_FAILED");
@@ -95,7 +118,10 @@ async function run() {
         async mirror => {
           await mirror.db.backup(job.mirrorFile);
         },
-        report
+        progress => {
+          check();
+          report(progress);
+        }
       );
       check();
       send({ result });

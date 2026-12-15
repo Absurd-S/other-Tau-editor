@@ -128,11 +128,15 @@ it("大库核对持续推进时可超过两分钟，停滞后重复进度和其�
   vi.mocked(connectDatabaseByName).mockReturnValueOnce(pending.promise);
   const failed = vi.fn();
   const opening = ensureDatabaseReady(failed);
-  const report = (databaseName: string, completed: number) =>
+  const report = (databaseName: string, completed: number, upgrade?: string) =>
     ipc.emit("database:replica-progress", null, {
       databaseName,
-      progress: { stage: "scanning", completed, total: 100 },
+      progress: { stage: upgrade ? "writing-changes" : "scanning", upgrade, completed, total: 100 },
     });
+  await vi.advanceTimersByTimeAsync(90_000);
+  report("new.db", 90, "preflight");
+  await vi.advanceTimersByTimeAsync(90_000);
+  report("new.db", 10, "install");
   await vi.advanceTimersByTimeAsync(90_000);
   report("new.db", 10);
   await vi.advanceTimersByTimeAsync(90_000);

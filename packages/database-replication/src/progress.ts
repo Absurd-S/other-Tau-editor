@@ -29,6 +29,7 @@ export interface ReplicaSyncRoundSummary {
 }
 
 export interface ReplicaSyncProgress {
+  readonly upgrade?: "preflight" | "install";
   readonly stage:
     | "preparing"
     | "backing-up"
@@ -98,6 +99,7 @@ export function throttleReplicaProgress(send: ReplicaProgressListener): ReplicaP
     const now = Date.now();
     if (
       last?.stage === progress.stage &&
+      last.upgrade === progress.upgrade &&
       last.table === progress.table &&
       last.startedAt === progress.startedAt &&
       last.detail === progress.detail &&

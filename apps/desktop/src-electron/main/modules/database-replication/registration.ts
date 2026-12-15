@@ -3,7 +3,7 @@ import { runActivationWorker } from "./activation-worker";
 import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { settleOperationDailyCounts } from "@tau/database-replication/main/operation-counts";
 import { replaceReplicaActor } from "@tau/database-replication/actor-replacement";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { runReplicaUpgrade, type UpgradeStep } from "./upgrade";
 import { prepareLegacySchema } from "@tau/database-replication/main/legacy-schema";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
 import {
@@ -13,7 +13,6 @@ import {
   rebindMainReplicaProfileActor,
   recoverMainReplicaProfilePath,
   rememberMainReplicaProfile,
-  rememberMainReplicaProfileStep,
 } from "@tau/database-replication/main/profile-material";
 import {
   assertMainReplicaRegistration,
@@ -23,7 +22,6 @@ import {
   type MainReplicaEnrollment,
 } from "@tau/database-replication/main/registration";
 import {
-  completeReplicaMetadataStorage,
   packReplicaMetadata,
   replicaMetadataStorageReady,
 } from "@tau/database-replication/metadata-maintenance";
@@ -33,18 +31,11 @@ import {
   type ReplicaRegistrations,
 } from "@tau/database-replication/registration";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { bytesHash } from "@tau/database-replication/transport";
 import {
   mainReplicaStorageTypes,
   requireMainReplicationPolicies,
 } from "@tau/db-schema/main-replication";
-import {
-  compileReplicationProfile,
-  replicaMetadataPolicies,
-  type ReplicationProfile,
-  type TableDefinition,
-  type TablePolicy,
-} from "@tau/db-schema/replication";
+import { type TableDefinition, type TablePolicy } from "@tau/db-schema/replication";
 import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import replicaVersion from "@tau/db-schema/schema/replication-version.json";
@@ -70,7 +61,6 @@ import { prepareAssistantOrigin } from "../task-assistant/ownership";
 import { desktopReplicaCodecs } from "./codecs";
 import { ReplicaDriver } from "./driver";
 import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
-import { desktopMainReplicaStoreOptions } from "./main-storage";
 import { prepareReplicaDatabaseConnection, replicaDatabasePhysicalConnection } from "./managed";
 import {
   prepareLegacyMediaSessionLogs,
@@ -532,116 +522,63 @@ async function upgradeDesktopReplicaRegistration(
   let directory: string | undefined;
   let completed = false;
   try {
-    directory = await mkdtemp(join(tmpdir(), "tau-replica-upgrade-"));
     const driver = new ReplicaDriver({}, database);
     const stamp = driver.stamp();
+    directory = await mkdtemp(join(tmpdir(), "tau-replica-upgrade-"));
     const file = join(directory, "planning.db");
-    await database.backup(file);
-    if (driver.stamp() !== stamp)
-      throw new Error("REPLICA_UPGRADE_STALE: 升级预检期间原库变化，原资料保留，可重试");
-    const candidate = driver.fork(file);
-    let planned: ReplicaStore | undefined;
-    let profile: ReplicationProfile;
-    let policies: Readonly<Record<string, TablePolicy>>;
-    let history: Awaited<ReturnType<typeof recoverMainReplicaProfilePath>>;
-    try {
-      input.migrateSchema(candidate.db);
-      const catalog = readReplicationCatalog(candidate.db);
-      policies = (input.policies ?? requireMainReplicationPolicies)(catalog);
-      profile = await compileReplicationProfile(
-        catalog,
-        { ...policies, ...replicaMetadataPolicies },
-        async bytes => bytesHash(bytes)
+    const job = {
+      kind: "upgrade" as const,
+      file: database.name,
+      snapshot: file,
+      registration,
+      originalProfile: state.profileHash,
+    };
+    const check = () => {
+      input.signal?.throwIfAborted();
+      input.checkCurrent?.();
+    };
+    let verifiedStamp: string | undefined;
+    const confirm = async (step: UpgradeStep) => {
+      const saved = await requireCurrentReplicaRegistration(input.registrations, registration);
+      if (
+        saved.intentId !== registration.intentId ||
+        saved.generation !== registration.generation ||
+        saved.sourceId !== registration.sourceId
+      )
+        throw new Error("REPLICA_UPGRADE_STALE: 升级期间登记已变化");
+      if (step === "verified") verifiedStamp = driver.stamp();
+      check();
+      if (step === "migrate" && driver.stamp() !== stamp)
+        throw new Error("REPLICA_UPGRADE_STALE: 升级预检期间原库变化，原资料保留，可重试");
+    };
+    check();
+    if (input.policies) {
+      await runReplicaUpgrade(database, job, {
+        check,
+        confirm,
+        migrate: input.migrateSchema,
+        assertSchema: input.assertCurrentSchema,
+        policies: input.policies,
+        progress: input.onUpgradeProgress,
+      });
+    } else {
+      await runActivationWorker(
+        job,
+        input.signal,
+        input.onUpgradeProgress,
+        input.diagnostics,
+        confirm
       );
-      rememberMainReplicaProfileStep(candidate.db, registration, profile, SCHEMA_REVISION);
-      history = await recoverMainReplicaProfilePath(
-        candidate.db,
-        registration,
-        profile,
-        SCHEMA_REVISION
-      );
-      planned = await ReplicaStore.open(
-        candidate,
-        {
-          source: registration.sourceId,
-          epoch: registration.epoch,
-          actor: registration.actor,
-        },
-        policies,
-        undefined,
-        undefined,
-        desktopReplicaCodecs,
-        {
-          initialization: "resume",
-          upgradeOnly: true,
-          previousProfiles: history.previousProfiles,
-          ...(mainReplicaStorageTypes(policies).length
-            ? desktopMainReplicaStoreOptions(policies)
-            : {}),
-        }
-      );
-      candidate.db
-        .transaction(() => {
-          completeReplicaMetadataStorage(candidate.db);
-          candidate.db
-            .prepare(
-              "UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)WHERE id='main'"
-            )
-            .run();
-        })
-        .immediate();
-    } finally {
-      if (planned) planned.close();
-      else if (candidate.db.open) candidate.close();
     }
-    await requireCurrentReplicaRegistration(input.registrations, registration);
-    if (driver.stamp() !== stamp)
-      throw new Error("REPLICA_UPGRADE_STALE: 升级预检期间原库变化，原资料保留，可重试");
-    input.migrateSchema(database);
+    await confirm("commit");
     input.assertCurrentSchema();
-    const actual = await compileReplicationProfile(
-      readReplicationCatalog(database),
-      { ...policies, ...replicaMetadataPolicies },
-      async bytes => bytesHash(bytes)
-    );
-    if (actual.hash !== profile.hash)
-      throw new Error("REPLICA_PROFILE_CHANGED: 实际升级结构与预检不同，原队列保留");
-    rememberMainReplicaProfileStep(database, registration, actual, SCHEMA_REVISION);
-    const upgraded = await ReplicaStore.open(
-      driver,
-      {
-        source: registration.sourceId,
-        epoch: registration.epoch,
-        actor: registration.actor,
-      },
-      policies,
-      undefined,
-      undefined,
-      desktopReplicaCodecs,
-      {
-        initialization: "resume",
-        upgradeOnly: true,
-        previousProfiles: history.previousProfiles,
-        ...(mainReplicaStorageTypes(policies).length
-          ? desktopMainReplicaStoreOptions(policies)
-          : {}),
-      }
-    );
-    try {
-      database
-        .transaction(() => {
-          completeReplicaMetadataStorage(database);
-          database
-            .prepare(
-              "UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)WHERE id='main'"
-            )
-            .run();
-        })
-        .immediate();
-    } finally {
-      upgraded.close({ keepDatabase: true });
-    }
     completed = true;
+    if (verifiedStamp)
+      return (source: ReplicaStore["driver"]) => {
+        const current = source.db === database && source.stamp() === verifiedStamp;
+        verifiedStamp = undefined;
+        return current;
+      };
   } finally {
     capture.finish(!completed);
     if (directory) await rm(directory, { recursive: true, force: true });
@@ -660,6 +597,10 @@ export async function restoreDesktopReplicaRegistration(input: {
   ) => ReturnType<DesktopReplicaRegistration["provider"]>;
   readonly resourceDirectory: string;
   readonly assertCurrentSchema: () => void;
+  readonly signal?: AbortSignal;
+  readonly checkCurrent?: () => void;
+  readonly onUpgradeProgress?: ReplicaProgressListener;
+  readonly diagnostics?: Parameters<typeof runActivationWorker>[3];
   readonly migrateSchema?: (database: Database.Database) => void;
   readonly policies?: DesktopReplicaRegistration["policies"];
 }): Promise<boolean> {
@@ -676,7 +617,7 @@ export async function restoreDesktopReplicaRegistration(input: {
   }
   packReplicaMetadata(database);
   await confirmDesktopReplicaActor(input);
-  await upgradeDesktopReplicaRegistration(input);
+  const verifiedUpgrade = await upgradeDesktopReplicaRegistration(input);
   const inspected = await inspectMainReplicaRegistration(
     database,
     input.generation,
@@ -706,6 +647,7 @@ export async function restoreDesktopReplicaRegistration(input: {
     : undefined;
   const { default: collaboration } = await import("../collaboration");
   input.host.register(input.name, {
+    verifiedUpgrade,
     schedule: {
       read: () => input.registrations.readSyncConfiguration(registration.generation),
       write: value => input.registrations.writeSyncConfiguration(registration.generation, value),

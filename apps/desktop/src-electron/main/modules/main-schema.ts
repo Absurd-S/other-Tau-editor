@@ -177,9 +177,15 @@ export function assertCurrentMainSchema(db: Database.Database): void {
  *  空库（没有任何表）是新建的工作区，在同一事务里标记等待首次启动选用途。 */
 export function ensureMainSchema(
   db: Database.Database,
-  options?: { onUpgradeStart?: () => void }
+  options?: {
+    onUpgradeStart?: () => void;
+    onBatch?: (completed: number) => void;
+    check?: () => void;
+    upgradedAt?: number;
+    beforeCommit?: () => void;
+  }
 ): void {
-  prepareMainSchema(db, undefined, options?.onUpgradeStart);
+  prepareMainSchema(db, undefined, options);
 }
 
 function assertEmptyReplicaSchema(db: Database.Database): void {
@@ -197,7 +203,7 @@ export function initializeReplicaMainSchema(db: Database.Database, generation: s
 function prepareMainSchema(
   db: Database.Database,
   replicaGeneration?: string,
-  onUpgradeStart?: () => void
+  options?: Parameters<typeof ensureMainSchema>[1]
 ): void {
   const tables = db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -226,6 +232,13 @@ function prepareMainSchema(
   const historyPayloadUpgrade = needsHistoryPayloadUpgrade(db);
   const hashChanged = meta.main_schema_hash !== schemaHash;
   const versionChanged = meta.main_schema_version !== String(MAIN_SCHEMA_VERSION);
+  const prepareTaskIdentities = () => {
+    let completed = 0;
+    while (!DocumentTaskIdentitiesTable.prepare(db)) {
+      options?.check?.();
+      options?.onBatch?.(++completed);
+    }
+  };
   if (
     !projectionMissing &&
     !lineageMissing &&
@@ -237,13 +250,10 @@ function prepareMainSchema(
     !hashChanged &&
     !versionChanged
   ) {
-    while (!DocumentTaskIdentitiesTable.prepare(db)) {
-      /* 每批独立提交，允许中断后续建。 */
-    }
-    return;
+    return prepareTaskIdentities();
   }
   // 升级期间资料库不可用；每次启动都触发升级说明标记没有落住，靠 reasons 定位
-  onUpgradeStart?.();
+  options?.onUpgradeStart?.();
   const upgradeStartAt = Date.now();
   const reasons = [
     projectionMissing && "projection",
@@ -264,6 +274,7 @@ function prepareMainSchema(
   db.pragma("foreign_keys = OFF");
   try {
     db.transaction(() => {
+      options?.check?.();
       if (replicaGeneration !== undefined) assertEmptyReplicaSchema(db);
       const foreignKeys = new Set(foreignKeyErrors().map(foreignKeyFingerprint));
       // 旧复制表以文本为主键，仅空表可在通用整数编号升级前转换。
@@ -591,10 +602,11 @@ function prepareMainSchema(
       seedRowIdSequences(db, independentRowIdTables);
       if (foreignKeyErrors().some(row => !foreignKeys.has(foreignKeyFingerprint(row))))
         throw new Error("主库编号升级引入了外键不一致");
+      options?.check?.();
       const write = db.prepare(
         "INSERT INTO schema_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
       );
-      const now = Date.now();
+      const now = options?.upgradedAt ?? Date.now();
       write.run("main_schema_version", String(MAIN_SCHEMA_VERSION), now);
       write.run("main_schema_hash", schemaHash, now);
       if (replicaGeneration !== undefined) write.run("local_generation", replicaGeneration, now);
@@ -602,6 +614,7 @@ function prepareMainSchema(
         db.prepare(
           "INSERT OR IGNORE INTO workspace_preferences (key, value, update_time) VALUES (?, ?, ?)"
         ).run(FEATURE_ONBOARDING_KEY, "pending", now);
+      options?.beforeCommit?.();
     }).immediate();
   } finally {
     db.pragma("foreign_keys = ON");
@@ -609,7 +622,5 @@ function prepareMainSchema(
   console.info(
     `[database] 主库结构升级完成: fromVersion=${meta.main_schema_version ?? "none"}, fromHash=${String(meta.main_schema_hash ?? "none").slice(0, 8)}, toVersion=${MAIN_SCHEMA_VERSION}, reasons=${reasons.join(",")}, elapsedMs=${Date.now() - upgradeStartAt}`
   );
-  while (!DocumentTaskIdentitiesTable.prepare(db)) {
-    /* 每批独立提交，允许中断后续建。 */
-  }
+  prepareTaskIdentities();
 }

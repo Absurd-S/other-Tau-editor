@@ -66,7 +66,10 @@ import { LibraryUnavailable } from "@/features/library-storage/LibraryUnavailabl
 import { libraryDisplayName } from "@/features/library-storage/move-state";
 import { StartupScreen } from "./StartupScreen";
 import { off, on } from "@/electron";
-import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
+import {
+  throttleReplicaProgress,
+  type ReplicaSyncProgress,
+} from "@tau/database-replication/progress";
 import { STARTUP_PROGRESS_CHANNEL, type StartupProgressEvent } from "../../shared/startup-progress";
 
 /** 启动态叶子：只订阅语言刷新启动文案，不连带壳层主树重渲染。 */
@@ -97,19 +100,34 @@ function BootState({
       : t("shell.dbUpgrading")
     : displayName || undefined;
   if (boot === "connecting") {
-    if (progress?.stage === "scanning" || progress?.stage === "applying")
+    if (
+      progress &&
+      (progress.upgrade || ["scanning", "verifying-facts", "applying"].includes(progress.stage))
+    ) {
+      const titles: Partial<Record<ReplicaSyncProgress["stage"], Parameters<typeof t>[0]>> = {
+        "backing-up": "shell.dbBackup",
+        preparing: "shell.dbUpgrading",
+        building: "shell.dbImage",
+        "verifying-facts": "shell.dbChecking",
+        scanning: progress.upgrade ? "shell.dbHistory" : "shell.dbChecking",
+        applying: progress.upgrade ? "shell.dbReplay" : "shell.dbApplying",
+        "writing-changes": "shell.dbWriting",
+        registering: "shell.dbRegistering",
+      };
+      const phase =
+        progress.upgrade &&
+        t(progress.upgrade === "preflight" ? "shell.dbPreflight" : "shell.dbInstall");
       return (
         <StartupScreen
-          title={t(progress.stage === "scanning" ? "shell.dbChecking" : "shell.dbApplying")}
-          detail={displayName}
+          title={t(titles[progress.stage] ?? "shell.dbUpgrading")}
+          detail={[displayName, phase].filter(Boolean).join(" · ")}
           progress={
-            progress.stage === "scanning" && progress.total
-              ? { current: progress.completed ?? 0, total: progress.total }
-              : undefined
+            progress.total ? { current: progress.completed ?? 0, total: progress.total } : undefined
           }
-          indeterminate
+          indeterminate={!progress.total}
         />
       );
+    }
     return <StartupScreen title={t("shell.dbConnecting")} detail={detail} indeterminate />;
   }
   const upgradeMatch = parseUpgradeRequiredError(bootError);
@@ -228,10 +246,13 @@ function ShellBody() {
       }
     };
     on(STARTUP_PROGRESS_CHANNEL, handleProgress);
+    const report = throttleReplicaProgress(setProgress);
     const stop = on(
       "database:replica-progress",
       (_event, payload: { databaseName: string; progress?: ReplicaSyncProgress }) => {
-        if (payload.databaseName === databaseName) setProgress(payload.progress);
+        if (payload.databaseName !== databaseName) return;
+        if (payload.progress) report(payload.progress);
+        else setProgress(undefined);
       }
     );
     return () => {

@@ -1,3 +1,4 @@
+import type { UpgradeStep, UpgradeJob } from "./upgrade";
 import type { activationFailure } from "./activation-failure";
 import { activationDiagnostics } from "./activation-diagnostics";
 import { Worker } from "node:worker_threads";
@@ -14,6 +15,7 @@ import type {
 } from "@tau/database-replication/progress";
 
 export type ActivationJob =
+  | UpgradeJob
   | { kind: "verify"; file: string }
   | {
       kind: "prepare";
@@ -36,6 +38,7 @@ export type ActivationJob =
       previousProfiles: ReplicaStore["previousProfiles"];
     });
 export type ActivationMessage =
+  | { confirm: UpgradeStep }
   | { progress: ReplicaSyncProgress }
   | { result: ReplicaBackgroundPlan }
   | { diagnostic: import("@tau/database-replication/diagnostics").ReplicaDiagnosticEvent }
@@ -47,7 +50,8 @@ export function runActivationWorker(
   job: ActivationJob,
   signal?: AbortSignal,
   progress?: ReplicaProgressListener,
-  diagnostics?: ReplicaStore["diagnostics"]
+  diagnostics?: Pick<ReplicaStore["diagnostics"], "forward">,
+  confirm?: (step: UpgradeStep) => Promise<void>
 ) {
   signal?.throwIfAborted();
   const trace = activationDiagnostics();
@@ -65,14 +69,27 @@ export function runActivationWorker(
     let done = false,
       failure: Error | undefined;
     worker.on("message", (message: ActivationMessage) => {
-      if ("progress" in message) {
+      if ("confirm" in message) {
+        void (async () => {
+          try {
+            if (!confirm || job.kind !== "upgrade") throw new Error("REPLICA_PLAN_INVALID");
+            await confirm(message.confirm);
+            signal?.throwIfAborted();
+          } catch (error) {
+            failure = error instanceof Error ? error : new Error(String(error));
+            stop();
+          } finally {
+            worker.postMessage("checked");
+          }
+        })();
+      } else if ("progress" in message) {
         trace?.worker(message.progress);
         progress?.(message.progress);
       } else if ("result" in message) result = message.result;
       else if ("diagnostic" in message) diagnostics?.forward(message.diagnostic);
       else if ("error" in message) {
         if (trace) trace.workerFailure = message.causes;
-        failure = new Error(message.error);
+        failure ??= new Error(message.error);
         if (message.causes[0]?.code === "REPLICA_REFERENCE_MISSING")
           Object.assign(failure, { code: message.causes[0].code });
       } else done = true;
@@ -84,6 +101,7 @@ export function runActivationWorker(
       signal?.removeEventListener("abort", stop);
       if (failure || code !== 0 || !done)
         reject(failure ?? new Error("REPLICA_ACTIVATION_WORKER_CLOSED"));
+      else if (job.kind === "upgrade" && signal?.aborted) reject(signal.reason);
       else resolve(result);
     });
   });

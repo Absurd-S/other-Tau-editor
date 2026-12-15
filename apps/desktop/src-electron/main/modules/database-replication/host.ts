@@ -103,6 +103,7 @@ import { desktopBackgroundPlan } from "./background-plan";
 import { reserveDesktopRollup } from "./rollup-process";
 
 export interface DesktopReplicaRegistration {
+  readonly verifiedUpgrade?: Parameters<ReplicaStore["prepareOpening"]>[2];
   readonly schedule?: ReplicaSyncConfigurationPort;
   readonly canIdlePrefetch?: () => boolean;
   readonly configuration: ReplicaConfiguration;
@@ -899,10 +900,14 @@ export class DesktopReplicaHost {
       let activationError: Error | undefined;
       if (registration.storeOptions?.initialization === "resume") {
         try {
-          await store.prepareOpening(async () => {
-            await setImmediate();
-            check();
-          }, storeOptions.onBootstrapProgress);
+          await store.prepareOpening(
+            async () => {
+              await setImmediate();
+              check();
+            },
+            storeOptions.onBootstrapProgress,
+            registration.verifiedUpgrade
+          );
         } catch (error) {
           if (joining || !registration.validateConnection) throw error;
           // 已登记库不能裸写。重新核验本机事实后，先在原事务捕获编辑，暂缓接收及发布。

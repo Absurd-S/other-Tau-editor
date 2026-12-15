@@ -284,7 +284,17 @@ interface PageVerification {
 }
 const pageVerifications = new WeakMap<PageSession, PageVerification>();
 
+/** 仅在同一次隔离升级内从预检向正式库传递一次，不能跨会话保存。 */
+interface UpgradeSession {
+  digest(db: ReplicaDriver["db"]): string;
+  beforeCommit(): Promise<void>;
+  finalize(db: ReplicaDriver["db"]): void;
+  check(): void;
+}
+const upgradePlans = new WeakMap<UpgradeSession, { key: string; data: PreparedData }>();
+
 export interface ReplicaStoreOptions {
+  readonly upgradeSession?: UpgradeSession;
   readonly pageSession?: PageSession;
   readonly onBootstrapProgress?: import("./progress").ReplicaProgressListener;
   /** 升级阶段只提交规则迁移，待收事件留给正式开库。 */
@@ -536,6 +546,8 @@ export class ReplicaStore {
   readonly #schemaHistory: ReplicaStoreOptions["schemaHistory"];
   readonly #history: ReplicaProfileHistory;
   #materializedProfile: string;
+  #upgradeSession?: UpgradeSession;
+  #openingProgress?: ReplicaStoreOptions["onBootstrapProgress"];
   #upgradeProgress?: ReplicaStoreOptions["onUpgradeProgress"];
   #baselineIdentity:
     | {
@@ -850,11 +862,7 @@ export class ReplicaStore {
         try {
           store.#upgradeProgress = options.onUpgradeProgress;
           if (options.upgradeOnly) {
-            if (
-              store.commit(store.prepare()) === "stale" ||
-              store.state().profile_hash !== profile.hash
-            )
-              throw new Error("REPLICA_UPGRADE_STALE: 升级副本已变化");
+            await store.commitUpgrade(options.upgradeSession);
             // 规则已经安装，但本轮有意延后的收件仍需要普通重放。
             store.#reconciledStamp = undefined;
           } else store.reconcile();
@@ -866,6 +874,7 @@ export class ReplicaStore {
           store.close({ keepDatabase: true });
           throw error;
         } finally {
+          store.#upgradeSession = undefined;
           store.#upgradeProgress = undefined;
         }
         return store;
@@ -3423,6 +3432,55 @@ export class ReplicaStore {
       durationMs: Date.now() - started,
     });
   }
+  private async commitUpgrade(session?: UpgradeSession) {
+    const saved = session && upgradePlans.get(session);
+    if (session) upgradePlans.delete(session);
+    this.#upgradeSession = session;
+    const stamp = this.driver.stamp();
+    const scope = this.#verificationScope?.();
+    const zone = new Date().getTimezoneOffset();
+    const key =
+      session &&
+      canonicalJson([
+        this.configuration,
+        this.state().profile_hash,
+        this.profile.hash,
+        this.previousProfiles.map(profile => profile.hash),
+        scope ?? null,
+        zone,
+        session.digest(this.driver.db),
+      ]);
+    let token: PreparedReplicaPlan;
+    if (saved && saved.key === key) {
+      token = { prepared: true };
+      this.#prepared.set(token, { ...saved.data, stamp });
+    } else token = this.prepare();
+    const data = this.#prepared.get(token);
+    if (session) await session.beforeCommit();
+    if (
+      (session &&
+        (this.driver.stamp() !== stamp ||
+          this.#verificationScope?.() !== scope ||
+          new Date().getTimezoneOffset() !== zone)) ||
+      this.commit(token) === "stale" ||
+      this.state().profile_hash !== this.profile.hash
+    )
+      throw new Error("REPLICA_UPGRADE_STALE: 升级副本已变化");
+    // 含事实写入、局部窗口或本机接管的计划依赖原镜像，必须在目标连接重新规划。
+    if (
+      session &&
+      !saved &&
+      key &&
+      data &&
+      !data.changeset.length &&
+      !data.rowsChanged &&
+      !data.adoption &&
+      !data.windowed &&
+      !data.window
+    )
+      upgradePlans.set(session, { key, data });
+  }
+
   private verifyStoredFacts(): void {
     const report = this.#upgradeProgress;
     const total = report ? this.rowStorage.currentCount() : 0;
@@ -3439,13 +3497,14 @@ export class ReplicaStore {
   /** 仅在交付连接前使用，核验期间不发布部分结果，也不跳过后续回放。 */
   async prepareOpening(
     yieldToHost: () => Promise<void>,
-    progress?: ReplicaStoreOptions["onBootstrapProgress"]
+    progress?: ReplicaStoreOptions["onBootstrapProgress"],
+    verifiedUpgrade?: (driver: ReplicaDriver) => boolean
   ): Promise<void> {
     if (this.driver.db.inTransaction) throw new Error("复制开库核验需要空闲连接");
     if (this.#verifiedFactsStamp) return;
-    if (this.verifiedImage("read")) return;
+    if (!verifiedUpgrade && this.verifiedImage("read")) return;
     if (this.#backgroundPlan) {
-      await this.installBackgroundPlan(yieldToHost, progress);
+      await this.installBackgroundPlan(yieldToHost, progress, verifiedUpgrade);
       return;
     }
     await this.auditOpening(yieldToHost, progress);
@@ -3456,7 +3515,8 @@ export class ReplicaStore {
   }
   private async auditOpening(
     yieldToHost: () => Promise<void>,
-    progress?: ReplicaStoreOptions["onBootstrapProgress"]
+    progress?: ReplicaStoreOptions["onBootstrapProgress"],
+    stage: "scanning" | "verifying-facts" = "scanning"
   ) {
     const stamp = this.driver.stamp();
     const started = Date.now();
@@ -3466,7 +3526,7 @@ export class ReplicaStore {
     // 不跨事件循环持有 SQLite 迭代器，避免阻塞连接上的代次核对。
     for (const rows of this.auditFacts(this.rowStorage.currentPages(64))) {
       count += rows;
-      progress?.({ stage: "scanning", completed: count, total });
+      progress?.({ stage, completed: count, total });
       if (count > rows && Date.now() - slice < 12) continue;
       await yieldToHost();
       slice = Date.now();
@@ -3497,11 +3557,17 @@ export class ReplicaStore {
     if (verified) {
       this.restoreVerifiedMirror(this.driver.stamp());
       this.#publicationReplayRequired = true;
-    } else await this.auditOpening(async () => check(), progress);
+    } else await this.auditOpening(async () => check(), progress, "verifying-facts");
     check();
     const confirm = this.#admissions.prepare();
     confirm();
-    const token = this.prepare();
+    this.#openingProgress = progress;
+    let token: PreparedReplicaPlan;
+    try {
+      token = this.prepare();
+    } finally {
+      this.#openingProgress = undefined;
+    }
     const plan = this.#prepared.get(token);
     this.#prepared.delete(token);
     if (!plan || !this.#factMirror || plan.windowed) throw new Error("REPLICA_PLAN_INVALID");
@@ -3526,7 +3592,8 @@ export class ReplicaStore {
 
   private async installBackgroundPlan(
     yieldToHost: () => Promise<void>,
-    progress?: ReplicaStoreOptions["onBootstrapProgress"]
+    progress?: ReplicaStoreOptions["onBootstrapProgress"],
+    verifiedUpgrade?: (driver: ReplicaDriver) => boolean
   ) {
     if (
       !this.#backgroundPlan ||
@@ -3539,7 +3606,8 @@ export class ReplicaStore {
     const stamp = this.driver.stamp();
     const scope = this.#verificationScope?.();
     const zone = new Date().getTimezoneOffset();
-    const verified = this.#verifiedFactsStamp === stamp && !!this.#factMirror;
+    const verified =
+      verifiedUpgrade?.(this.driver) || (this.#verifiedFactsStamp === stamp && !!this.#factMirror);
     const { result, mirror } = await this.#backgroundPlan(this, verified, progress);
     try {
       await yieldToHost();
@@ -3845,7 +3913,7 @@ export class ReplicaStore {
           this.driver.db
             .prepare("SELECT 1 FROM replica_publication_links WHERE kind='scope' LIMIT 1")
             .get());
-      const progress = state.profile_hash !== this.profile.hash ? this.#upgradeProgress : undefined;
+      const progress = this.#upgradeProgress ?? this.#openingProgress;
       const total = progress
         ? Number(this.driver.db.prepare("SELECT count(*) FROM replica_events").pluck().get())
         : 0;
@@ -4099,7 +4167,7 @@ export class ReplicaStore {
             ? relevant.current
             : relevant.baseline,
       };
-      const progress = state.profile_hash !== this.profile.hash ? this.#upgradeProgress : undefined;
+      const progress = this.#upgradeProgress ?? this.#openingProgress;
       let replayed = 0;
       progress?.({ stage: "applying", completed: 0, total: decoded.length });
       let validateMs = 0;
@@ -4392,6 +4460,7 @@ export class ReplicaStore {
       const state = this.state();
       if (this.driver.stamp() !== prepared.stamp || state.revision !== prepared.revision)
         return "stale" as const;
+      this.#upgradeSession?.check();
       const upgrading = state.profile_hash !== this.profile.hash;
       const upgradeChanges = upgrading ? this.driver.inspect(prepared.changeset) : [];
       const previousProfile = this.previousProfiles.find(
@@ -4505,6 +4574,8 @@ export class ReplicaStore {
         this.driver.db
           .prepare("UPDATE replica_state SET revision=? WHERE id='main'")
           .run(increment(state.revision));
+        this.#upgradeSession?.finalize(this.driver.db);
+        this.#upgradeSession?.check();
         changed = true;
         verifiedStamp = this.driver.stamp();
         return "applied" as const;

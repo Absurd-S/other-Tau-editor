@@ -18,7 +18,7 @@ import Database from "better-sqlite3";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import log from "electron-log";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { isTracedDatabaseCommand, parsePerfTrace } from "../../../shared/perf-diagnostics";
 import { closeImportTables } from "../services/import-table-stage";
@@ -333,6 +333,7 @@ class DatabaseModule implements Module {
   >();
   private indexEnsurePromises: Map<string, Promise<EnsureIndexReadyResult | null>> = new Map();
   private readonly syncReconnectTasks = new Map<string, Promise<void>>();
+  private readonly openingControllers = new Map<string, AbortController>();
   private readyDatabaseTasks: Map<string, Promise<Database.Database>> = new Map();
   private databaseWriteCallbacks: Array<(dbName: string, eventName: string) => void> = [];
   private readonly operationCounts = new OperationCountsService(() => this.databases);
@@ -876,13 +877,19 @@ class DatabaseModule implements Module {
     return newDatabaseName;
   }
 
-  private async openRawDatabase(name: string, mode: DatabaseConnectMode, allowOwnedSync: boolean) {
+  private async openRawDatabase(
+    name: string,
+    mode: DatabaseConnectMode,
+    allowOwnedSync: boolean,
+    signal: AbortSignal
+  ) {
     const startedAt = Date.now();
     const dbPath = libraryRegistry.databasePath(name);
     assertDatabaseNotSyncing(dbPath, allowOwnedSync);
     log.info(`[database] openDatabase start: db=${name}, mode=${mode}, dbPath=${dbPath}`);
 
     const openStartAt = Date.now();
+    const identity = statSync(dbPath, { bigint: true });
     const database = new Database(dbPath, { fileMustExist: true });
     // 失败时配合最后一条 done 日志定位卡在哪一步
     let step = "sqlite-open";
@@ -950,6 +957,23 @@ class DatabaseModule implements Module {
           resourceDirectory: libraryRegistry.paths(name).resources,
           assertCurrentSchema: () => assertCurrentMainSchema(database),
           migrateSchema,
+          signal,
+          checkCurrent: () => {
+            const current = statSync(dbPath, { bigint: true });
+            if (
+              !database.open ||
+              current.dev !== identity.dev ||
+              current.ino !== identity.ino ||
+              libraryRegistry.location(name).id !== location.id ||
+              libraryRegistry.databasePath(name) !== dbPath
+            )
+              throw new Error("REPLICA_UPGRADE_STALE: 资料库位置已变更");
+          },
+          onUpgradeProgress: progress =>
+            broadcastDatabaseChange("database:replica-progress", name, { progress }),
+          diagnostics: {
+            forward: event => log.info(`[replica:${event.phase}]`, JSON.stringify(event)),
+          },
           provider: (registration, signal) => this.openReplicaProvider(name, registration, signal),
         });
       }
@@ -1134,6 +1158,8 @@ class DatabaseModule implements Module {
   }
 
   async closeAll(): Promise<void> {
+    for (const controller of this.openingControllers.values()) controller.abort();
+    await Promise.allSettled(this.readyDatabaseTasks.values());
     for (const [name, database] of this.databases) {
       this.notifyDatabaseClosing(name);
       closeImportTables(database);
@@ -1152,6 +1178,8 @@ class DatabaseModule implements Module {
     if (open?.open) return Promise.resolve(open);
     const pending = this.readyDatabaseTasks.get(name);
     if (pending) return pending;
+    const controller = new AbortController();
+    this.openingControllers.set(name, controller);
     const task = Promise.resolve()
       .then(async () => {
         await recoverLibraryDownload(libraryRegistry, name, allowOwnedSync);
@@ -1163,9 +1191,11 @@ class DatabaseModule implements Module {
         const database = await this.openRawDatabase(
           name,
           this.replicaHost.joining(name) ? "normal" : mode,
-          allowOwnedSync
+          allowOwnedSync,
+          controller.signal
         );
         try {
+          controller.signal.throwIfAborted();
           const joining =
             this.replicaHost.joining(name) &&
             !database.prepare("SELECT 1 FROM replica_state LIMIT 1").get();
@@ -1184,6 +1214,7 @@ class DatabaseModule implements Module {
             },
             { allowLocalAfterRollback: true }
           );
+          controller.signal.throwIfAborted();
           const mergedChats = ChatSessionTable.mergeLegacyReadingScopes(managed);
           if (mergedChats > 0)
             log.info(`[database] 归并历史阅读对话至主对话: db=${name}, count=${mergedChats}`);
@@ -1215,6 +1246,7 @@ class DatabaseModule implements Module {
         }
       })
       .finally(() => {
+        this.openingControllers.delete(name);
         this.readyDatabaseTasks.delete(name);
       });
     this.readyDatabaseTasks.set(name, task);
@@ -1254,6 +1286,8 @@ class DatabaseModule implements Module {
   async closeForSync(name: string, replace = false) {
     name = this.registeredDatabaseName(name);
     if (replace) await this.assertWholeDatabaseReplacement(name);
+    this.openingControllers.get(name)?.abort();
+    await this.readyDatabaseTasks.get(name)?.catch(() => undefined);
     const drain = await prepareDurableDocuments({
       databaseName: name,
       reason: "database-sync",
