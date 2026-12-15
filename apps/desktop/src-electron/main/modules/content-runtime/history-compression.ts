@@ -3,9 +3,6 @@ import policy from "@tau/db-schema/document-history-policy.json";
 import nextSql from "@tau/db-schema/src/history-archive/cold-next.sql?raw";
 import updateSql from "@tau/db-schema/src/history-archive/compress.sql?raw";
 import { compressHistoryPayload } from "../history-payload";
-import { warnThrottled } from "../../utils/throttled-log";
-import { replicaWriteTask } from "../database-replication/write-diagnostics";
-import { retainLibraryHistory } from "./history-retention";
 
 export interface HistoryCompressionResult {
   scanned: number;
@@ -170,64 +167,4 @@ export async function compressLibraryHistory(
     } else result.conflicted++;
   }
   return result;
-}
-
-const pending = new Map<Database.Database, HistoryCompressionCursor | undefined>();
-const rescan = new WeakSet<Database.Database>();
-let active: Database.Database | undefined;
-let scheduled = false;
-function drain(): void {
-  if (scheduled || !pending.size) return;
-  scheduled = true;
-  setImmediate(() => {
-    const next = pending.entries().next().value;
-    if (!next) {
-      scheduled = false;
-      return;
-    }
-    const [db, after] = next;
-    pending.delete(db);
-    try {
-      const retention = replicaWriteTask.run("history-retention", () => retainLibraryHistory(db));
-      if (retention.deferred || retention.processed) {
-        if (retention.processed) pending.set(db, after);
-        scheduled = false;
-        drain();
-        return;
-      }
-    } catch (error) {
-      warnThrottled("history-retention", "[history] 历史条数清理未完成，事务已回滚", error);
-      scheduled = false;
-      drain();
-      return;
-    }
-    active = db;
-    void replicaWriteTask
-      .run("history-compression", () => compressLibraryHistory(db, { after }))
-      .then(result => {
-        if (!result.deferred && result.scanned === 64 && db.open) pending.set(db, result.cursor);
-        else if (!result.deferred && rescan.has(db) && db.open) {
-          rescan.delete(db);
-          pending.set(db, undefined);
-        }
-      })
-      .catch(error =>
-        warnThrottled("history-compression", "[history] 历史压缩未完成，原载荷保留", error)
-      )
-      .finally(() => {
-        if (!pending.has(db)) rescan.delete(db);
-        active = undefined;
-        scheduled = false;
-        drain();
-      });
-  });
-}
-export function requestHistoryCompression(db: Database.Database): void {
-  if (!db.open) return;
-  if (active === db) {
-    rescan.add(db);
-    return;
-  }
-  if (!pending.has(db)) pending.set(db, undefined);
-  drain();
 }

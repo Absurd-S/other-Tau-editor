@@ -71,6 +71,7 @@
     "./device-name": "./device-name.ts",
     "./use-timed-presentation": "./use-timed-presentation.ts",
     "./sync-activation": "./sync-activation.ts",
+    "./space-optimization": "./space-optimization.ts",
     "./sync-progress": "./sync-progress.ts",
     "./sync-large-files": "./sync-large-files.ts",
     "./qr-code": "./qr-code.ts",

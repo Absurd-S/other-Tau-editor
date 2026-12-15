@@ -38,12 +38,13 @@ import { DATA_TABLE_REPLICA_CHANGED_EVENT } from "./data-table-events";
 import { executeDatabaseCommand, executeDatabaseCommandWithReads } from "./database-command";
 import { recoverLibraryDownload } from "../services/library-storage/sync-download";
 import EbookTable from "./tables/ebook";
-import { shouldVacuumDatabase } from "./database-maintenance";
 import { broadcastDatabaseChange } from "./database-notifications";
 import {
   readDesktopReplicaControl,
   setDesktopReplicaControl,
 } from "./database-replication/control";
+import { ManualSpaceHost } from "./database-replication/manual-space-host";
+import type { SpaceRequest } from "@tau/shared/space-optimization";
 import { DesktopReplicaHost } from "./database-replication/host";
 import { OperationCountsService } from "./operation-counts-service";
 import { settleOperationDailyCounts } from "@tau/database-replication/main/operation-counts";
@@ -1000,7 +1001,7 @@ class DatabaseModule implements Module {
     }
   }
 
-  private maintainDatabase(database: Database.Database, name: string, physical: Database.Database) {
+  private maintainDatabase(database: Database.Database, name: string) {
     const maintenanceStartAt = Date.now();
     settleOperationDailyCounts(database, { prune: true });
     TodoGroupTable.ensureSystemGroups(database);
@@ -1044,25 +1045,6 @@ class DatabaseModule implements Module {
     log.info(
       `[database] openDatabase maintenance done: db=${name}, tableCount=${this.tables.length}, elapsedMs=${Date.now() - maintenanceStartAt}`
     );
-
-    const pageCount = Number(database.pragma("page_count", { simple: true }));
-    const freelistCount = Number(database.pragma("freelist_count", { simple: true }));
-    const pageSize = Number(database.pragma("page_size", { simple: true }));
-    if (
-      !mainReplicaMaterial(physical) &&
-      shouldVacuumDatabase({ pageCount, freelistCount, pageSize })
-    ) {
-      try {
-        const vacuumStartAt = Date.now();
-        physical.exec("VACUUM");
-        physical.pragma("wal_checkpoint(TRUNCATE)");
-        log.info(
-          `[database] openDatabase vacuum done: db=${name}, reclaimedPages=${freelistCount}, elapsedMs=${Date.now() - vacuumStartAt}`
-        );
-      } catch (error) {
-        console.error(`[database] openDatabase vacuum 失败: db=${name}`, error);
-      }
-    }
   }
 
   forceCheckpoint(name: string) {
@@ -1225,7 +1207,7 @@ class DatabaseModule implements Module {
           if (this.replicaHost.configured(name)) ensureMainSchema(managed);
           finishMainSchemaDataMigrations(managed);
           if (mode === "maintenance" && !this.replicaHost.joining(name))
-            this.maintainDatabase(managed, name, database);
+            this.maintainDatabase(managed, name);
           // 先交付本机连接，再启动网络；离线不把资料库保持在加载状态。
           void this.replicaHost.start(name).catch(error => {
             log.warn("[database-replication] 首轮传输暂未完成，本机队列保留", {
@@ -1256,6 +1238,7 @@ class DatabaseModule implements Module {
   }
 
   async reconnectForSync(name: string, source: DatabaseReconnectSource) {
+    if (this.manualSpace.busy) throw Error("SPACE_BUSY");
     name = this.registeredDatabaseName(name);
     await this.assertWholeDatabaseReplacement(name);
     const key = JSON.stringify([this.formatDatabaseName(name), source]);
@@ -1286,6 +1269,7 @@ class DatabaseModule implements Module {
   }
 
   async closeForSync(name: string, replace = false) {
+    if (this.manualSpace.busy) throw Error("SPACE_BUSY");
     name = this.registeredDatabaseName(name);
     if (replace) await this.assertWholeDatabaseReplacement(name);
     this.openingControllers.get(name)?.abort();
@@ -1334,6 +1318,14 @@ class DatabaseModule implements Module {
     }
   }
 
+  private readonly manualSpace = new ManualSpaceHost(name => {
+    const current = this.registeredDatabaseName(name);
+    const ctx = this.replicaControlContext(current, () => {
+      if (this.registeredDatabaseName(this.currentDatabaseName) !== current)
+        throw Error("SPACE_REPLACED");
+    });
+    return { ...ctx, token: ctx.connection.connectionId };
+  });
   async init() {
     const validation = readReplicaValidation();
     if (validation) {
@@ -1343,6 +1335,33 @@ class DatabaseModule implements Module {
     ipcMain.handle("database-replica:status", (_event, name: string) =>
       this.replicaHost.status(name)
     );
+    const checkSpaceOwner = (event: IpcMainInvokeEvent, name: string) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (
+        !win ||
+        event.senderFrame !== event.sender.mainFrame ||
+        this.windowToDatabase.get(win.id) !== this.registeredDatabaseName(name)
+      )
+        throw Error("SPACE_REPLACED");
+    };
+    ipcMain.handle("database-space:inspect", (event, name: string, full: boolean) => {
+      checkSpaceOwner(event, name);
+      return this.manualSpace.inspect(name, full);
+    });
+    ipcMain.handle("database-space:run", (event, request: SpaceRequest) => {
+      checkSpaceOwner(event, request.database);
+      return this.manualSpace.run(request, progress =>
+        event.sender.send("database-space:progress", request.runId, progress)
+      );
+    });
+    ipcMain.handle("database-space:stop", (event, request: SpaceRequest) => {
+      checkSpaceOwner(event, request.database);
+      return this.manualSpace.stop(request);
+    });
+    ipcMain.handle("database-space:retry", (event, request: SpaceRequest) => {
+      checkSpaceOwner(event, request.database);
+      return this.manualSpace.retry(request);
+    });
     this.operationCounts.start();
     // 无来源上下文（联动调用链）的全广播出口，须早于任何命令调用装配
     setCommandBroadcastSink((channel, args) => {
@@ -1362,6 +1381,7 @@ class DatabaseModule implements Module {
     ) => {
       name = this.registeredDatabaseName(name);
       const ownerWindow = BrowserWindow.fromWebContents(event.sender);
+      if (this.manualSpace.busy) throw Error("SPACE_BUSY");
       const previousName = ownerWindow ? this.windowToDatabase.get(ownerWindow.id) : undefined;
       if (this.activations.active(name) || (previousName && this.activations.active(previousName)))
         throw new Error("REPLICA_ACTIVATION_BUSY: 正在启用增量同步，请稍后切换资料库");

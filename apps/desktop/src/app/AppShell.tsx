@@ -63,6 +63,7 @@ import { parseUpgradeRequiredError } from "@tau/shared/upgrade-prompt";
 import { UpgradePromptCard } from "@/features/upgrade-prompt/UpgradePromptContent";
 import { LibraryGate } from "@/features/library-storage/LibraryGate";
 import { LibraryUnavailable } from "@/features/library-storage/LibraryUnavailable";
+import { SpaceOptimizationReadOnlyStrip } from "@/features/library-storage/space-optimization/SpaceOptimizationAttention";
 import { libraryDisplayName } from "@/features/library-storage/move-state";
 import { StartupScreen } from "./StartupScreen";
 import { off, on } from "@/electron";
@@ -386,14 +387,14 @@ function ShellLayout({ startedAt }: { startedAt: number }) {
             min-w-0 必需：clip 不是滚动容器，不会清零自动最小宽度，页面内容（nowrap 长标题等）
             的 min-content 会经隐式 auto 列轨道把整列连同标题栏撑出窗口 */}
         <div className="relative flex min-h-0 min-w-0 overflow-x-clip">
-          <main
-            className={cn(
-              "min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto",
-              assistExpanded && "invisible"
-            )}
+          <div
+            className={cn("flex min-h-0 min-w-0 flex-1 flex-col", assistExpanded && "invisible")}
           >
-            <PageHost state={state} />
-          </main>
+            <SpaceOptimizationReadOnlyStrip />
+            <main className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
+              <PageHost state={state} />
+            </main>
+          </div>
           <AssistDock />
         </div>
       </div>

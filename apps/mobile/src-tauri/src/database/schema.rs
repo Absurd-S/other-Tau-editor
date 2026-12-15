@@ -126,14 +126,14 @@ fn open_active_connection(app: &AppHandle, replica: bool) -> Result<ActiveConnec
     } else {
         open_database_by_name(app, &db_name)?
     };
-    let compression_name = db_name.clone();
+    let retention_name = (!replica).then(|| db_name.clone());
     *guard = Some(CachedConnection {
         db_name,
         conn,
         prepared: !replica,
     });
-    if !replica {
-        crate::history_compression::request(app.clone(), compression_name);
+    if let Some(name) = retention_name {
+        crate::history_retention::request(app.clone(), name);
     }
     Ok(ActiveConnection { _guard: guard })
 }
@@ -404,4 +404,47 @@ pub(crate) fn database_generation(conn: &Connection) -> Result<String, String> {
         |row| row.get(0),
     )
     .map_err(|e| e.to_string())
+}
+
+pub(super) struct ReadOnlyGuard(Option<String>);
+pub(super) fn hold_read_only(db: ActiveConnection) -> Result<ReadOnlyGuard, String> {
+    if !db.is_autocommit()
+        || db
+            .pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))
+            .map_err(|e| e.to_string())?
+    {
+        return Err("SPACE_BUSY".into());
+    }
+    db.pragma_update(None, "query_only", true)
+        .map_err(|e| e.to_string())?;
+    Ok(ReadOnlyGuard(Some(db.database_name().to_owned())))
+}
+impl ReadOnlyGuard {
+    fn restore(&mut self) -> Result<(), String> {
+        let Some(name) = self.0.take() else {
+            return Ok(());
+        };
+        let mut guard = ACTIVE_CONNECTION_CACHE
+            .get()
+            .ok_or("SPACE_REPLACED")?
+            .lock()
+            .map_err(|_| "SPACE_REPLACED")?;
+        let db = guard
+            .as_ref()
+            .filter(|db| db.db_name == name)
+            .ok_or("SPACE_REPLACED")?;
+        if let Err(err) = db.conn.pragma_update(None, "query_only", false) {
+            *guard = None;
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+    pub(super) fn release(mut self) -> Result<(), String> {
+        self.restore()
+    }
+}
+impl Drop for ReadOnlyGuard {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
 }

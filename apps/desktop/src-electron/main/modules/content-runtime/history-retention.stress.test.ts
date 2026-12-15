@@ -14,8 +14,8 @@ import readSql from "@tau/db-schema/src/history-archive/read.sql?raw";
 import { ensureMainSchema } from "../main-schema";
 import { decodeHistoryPayload } from "../history-payload";
 import { readContractDictionaries } from "@tau/database-replication/main/content-contract-store";
-import { retainLibraryHistory } from "./history-retention";
-import { compressLibraryHistory, requestHistoryCompression } from "./history-compression";
+import { retainLibraryHistory, requestHistoryRetention } from "./history-retention";
+import { compressLibraryHistory } from "./history-compression";
 import { LibraryHistory } from "./library-history";
 
 const hash = (value: Uint8Array | string) => createHash("sha256").update(value).digest("hex");
@@ -431,7 +431,7 @@ it.runIf(process.env.TAU_HISTORY_RETENTION_FINALIZE === "1")(
       delay.enable();
       await new Promise<void>(done => setImmediate(done));
       const started = performance.now();
-      requestHistoryCompression(db);
+      requestHistoryRetention(db);
       await vi.waitFor(
         () =>
           expect(

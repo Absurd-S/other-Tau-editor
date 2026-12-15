@@ -1,6 +1,5 @@
 import { observeResourceWork, recordRetry, type ResourceWork } from "./resource-diagnostics";
 import { isAbsolute } from "node:path";
-import { backgroundCompaction } from "./compaction";
 import { encodeDesktopCheckpointPart } from "./checkpoint-worker";
 import { prepareDesktopBaseline } from "./isolated-baseline";
 import { setImmediate } from "node:timers/promises";
@@ -131,7 +130,6 @@ export interface DesktopReplicaRegistration {
   readonly rejoin?: (store: ReplicaStore, check: () => void) => Promise<void>;
 }
 interface Session {
-  maintenance?: ReturnType<typeof backgroundCompaction>;
   readonly drainPlanner?: () => Promise<void>;
   readonly planning: AbortController;
   store: ReplicaStore;
@@ -984,25 +982,6 @@ export class DesktopReplicaHost {
       }
       if (session.activationError)
         diagnostics.changed("lifecycle", "open", {}, session.activationError);
-      if (
-        process.type === "browser" &&
-        registration.validateConnection &&
-        storeOptions.metadataStorage === 2 &&
-        !database.memory &&
-        database.name
-      ) {
-        session.maintenance = backgroundCompaction(
-          store,
-          () =>
-            !session.closing &&
-            !session.activationError &&
-            !session.recovering &&
-            !session.needsRecovery &&
-            !reconciling &&
-            !database.inTransaction &&
-            ["idle", "waiting", "stopped"].includes(session.sync.status.phase)
-        );
-      }
       if (checkpoint)
         this.notify({
           ...connection,
@@ -1088,6 +1067,7 @@ export class DesktopReplicaHost {
     return saved;
   }
   async syncNow(name: string): Promise<void> {
+    if (this.optimizing.has(key(name))) throw Error("SPACE_BUSY");
     const session = this.sessions.get(key(name));
     if (!session || session.closing) throw new Error("REPLICA_CLOSED");
     if (this.openings.has(key(name))) throw new Error("REPLICA_CONNECTION_OPENING");
@@ -1171,6 +1151,7 @@ export class DesktopReplicaHost {
   ): Promise<void> {
     const session = this.sessions.get(key(name));
     if (session?.closing) throw new DOMException("资料库复制正在关闭", "AbortError");
+    if (this.optimizing.has(key(name))) throw Error("SPACE_BUSY");
     if (!session) return;
     if (this.openings.has(key(name))) throw new Error("REPLICA_CONNECTION_OPENING");
     if (session.activationError) {
@@ -1225,8 +1206,6 @@ export class DesktopReplicaHost {
   private bindRecovery(name: string, session: Session): void {
     session.stopStatus();
     session.stopStatus = session.sync.onStatus(status => {
-      if (status.phase === "syncing")
-        session.maintenance?.interrupt(status.activeTrigger === "poll" && status.quietCheck);
       // 广播只含进度和时序，错误明细、历史与资源清单通过绑定连接的查询获取。
       const {
         phase,
@@ -1343,6 +1322,40 @@ export class DesktopReplicaHost {
     return recovering;
   }
 
+  private readonly optimizing = new Set<string>();
+  async pauseForOptimization(name: string) {
+    const id = key(name),
+      session = this.sessions.get(id);
+    if (
+      this.openings.has(id) ||
+      this.optimizing.has(id) ||
+      session?.recovering ||
+      session?.closing ||
+      session?.activationError ||
+      session?.needsRecovery ||
+      session?.sync.status.phase === "syncing" ||
+      (!session && this.configured(name))
+    )
+      throw Error("SPACE_BUSY");
+    const wanted = session?.wanted;
+    this.optimizing.add(id);
+    const restore = async (verify = false) => {
+      try {
+        if (session !== this.sessions.get(id)) throw Error("SPACE_REPLACED");
+        if (verify && session) await session.store.reconcileRemote();
+      } finally {
+        this.optimizing.delete(id);
+      }
+      if (wanted) await this.start(name);
+    };
+    try {
+      await this.pause(name);
+      return restore;
+    } catch (error) {
+      await restore();
+      throw error;
+    }
+  }
   async pause(name: string): Promise<void> {
     const opening = this.openings.get(key(name));
     if (
@@ -1420,7 +1433,6 @@ export class DesktopReplicaHost {
         session.confirming?.catch(() => undefined),
         session.sync.stop(),
         session.provider.close(),
-        session.maintenance?.close(),
         session.drainPlanner?.(),
       ]);
       await session.lifecycle.catch(() => undefined);

@@ -21,7 +21,6 @@
     "./constraint-planner": "./src/constraint-planner.ts",
     "./event-window": "./src/event-window.ts",
     "./fact-mirror": "./src/fact-mirror.ts",
-    "./compaction-scheduler": "./src/compaction-scheduler.ts",
     "./local-compaction": "./src/local-compaction.ts",
     "./frame-pages": "./src/frame-pages.ts",
     "./large-field": "./src/large-field.ts",

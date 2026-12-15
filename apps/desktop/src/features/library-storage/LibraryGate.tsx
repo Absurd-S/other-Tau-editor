@@ -14,6 +14,7 @@ import type { LibraryLocation } from "@/commands/contracts/library-storage";
 import useSettingStore from "@/stores/useSettingStore";
 import { CreateLibraryForm } from "./CreateLibraryForm";
 import { LibraryMoveDialogs } from "./LibraryMoveDialogs";
+import { SpaceOptimizationDialog } from "./space-optimization/SpaceOptimizationDialog";
 import { useLibraryStorageI18n } from "./i18n";
 import {
   activateLibrary,
@@ -61,6 +62,7 @@ export function LibraryGate({ children }: { children: ReactNode }) {
       <>
         {children}
         <LibraryMoveDialogs />
+        <SpaceOptimizationDialog />
       </>
     );
   if (!ready || query.isPending || (query.data && query.data.libraries.length > 0)) {

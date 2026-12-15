@@ -53,8 +53,8 @@ const sources = [
   ["content_document_states", "state", "1", "state_hash"],
 ] as const;
 type Row = { pos: bigint; raw: Buffer; identity: string };
-type Result = import("./compaction-scheduler").CompactionResult;
-function safe(db: Database.Database) {
+type Result = "reclaim" | "more" | "idle" | "defer" | "done";
+export function replicaCompactionSafe(db: Database.Database) {
   return db
     .prepare(`SELECT 1 WHERE EXISTS(SELECT 1 FROM replica_install_context WHERE id='main' AND active=0)
  AND NOT EXISTS(SELECT 1 FROM replica_capture_batches) AND NOT EXISTS(SELECT 1 FROM replica_capture_parts)
@@ -72,7 +72,39 @@ export function compactLocalReplica(
   cancelled: () => boolean = () => false,
   canRebuild: (bytes: number) => boolean = () => true
 ): Result {
-  if (db.inTransaction || db.readonly || cancelled()) return "defer";
+  if (db.inTransaction) return "defer";
+  return compactBatch(db, idle, cancelled, canRebuild);
+}
+
+/** 手动维护持有外层写事务，批次只能建立保存点，不单独提交或改变表结构。 */
+export function compactReplicaPayloads(
+  db: Database.Database,
+  cancelled: () => boolean,
+  progress: (completed: number) => void
+) {
+  if (!db.inTransaction || !replicaCompactionSafe(db) || !replicaMetadataStorageReady(db))
+    throw damagedReplicaStorage();
+  const previous = db.prepare("SELECT value FROM schema_meta WHERE key=?").pluck().get(key);
+  if (
+    previous !== undefined &&
+    (typeof previous !== "string" || !/^([0-4]):(\d{1,19}):(\d{1,19})$/.test(previous))
+  )
+    throw damagedReplicaStorage();
+  db.prepare("DELETE FROM schema_meta WHERE key=?").run(key);
+  for (let count = 1; ; count++) {
+    const result = compactBatch(db, false, cancelled, () => false);
+    if (count % 8 === 1 || result === "idle") progress(count);
+    if (result === "idle") return;
+    if (result !== "more") throw new Error("REPLICA_COMPACTION_DEFERRED");
+  }
+}
+function compactBatch(
+  db: Database.Database,
+  idle: boolean,
+  cancelled: () => boolean,
+  canRebuild: (bytes: number) => boolean
+): Result {
+  if (db.readonly || cancelled()) return "defer";
   const version = () => db.pragma("data_version", { simple: true });
   const start = version();
   if (
@@ -126,7 +158,7 @@ export function compactLocalReplica(
     packReplicaMetadata(db);
     return "defer";
   }
-  if (!safe(db)) return "defer";
+  if (!replicaCompactionSafe(db)) return "defer";
   const stale = () => cancelled() || version() !== start || cursor() !== before;
   const advance = db.prepare(
     "INSERT INTO schema_meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at"
@@ -142,7 +174,7 @@ export function compactLocalReplica(
     if (
       !db
         .transaction(() => {
-          if (stale() || !safe(db)) return false;
+          if (stale() || !replicaCompactionSafe(db)) return false;
           compactIdentity(db);
           return true;
         })
@@ -153,7 +185,7 @@ export function compactLocalReplica(
     const free = () => Number(db.pragma("main.freelist_count", { simple: true }));
     if (mode() === 0) {
       const required = Number(db.pragma("main.page_count", { simple: true })) * pageSize * 2;
-      if (!canRebuild(required) || stale() || !safe(db)) return "defer";
+      if (!canRebuild(required) || stale() || !replicaCompactionSafe(db)) return "defer";
       if (!packReplicaMetadata(db, true, true) || mode() !== 2) return "defer";
     } else if (mode() === 1) {
       if (stale()) return "defer";
@@ -166,7 +198,7 @@ export function compactLocalReplica(
       if (
         !db
           .transaction(() => {
-            if (stale() || !safe(db) || mode() !== 2) return false;
+            if (stale() || !replicaCompactionSafe(db) || mode() !== 2) return false;
             db.exec(`PRAGMA main.incremental_vacuum(${limit})`);
             if (cancelled()) throw new Error("REPLICA_COMPACTION_CANCELLED");
             return true;
@@ -222,7 +254,7 @@ export function compactLocalReplica(
   if (stale()) return "defer";
   return db
     .transaction((): Result => {
-      if (stale() || !safe(db)) return "defer";
+      if (stale() || !replicaCompactionSafe(db)) return "defer";
       const insert = db.prepare("INSERT INTO replica_payload_chunks(hash,bytes) VALUES(?,?)");
       for (const [hash, data] of pending) insert.run(Buffer.from(hash, "hex"), data);
       const update = db.prepare(

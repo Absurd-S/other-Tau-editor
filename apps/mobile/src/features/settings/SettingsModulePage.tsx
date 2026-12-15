@@ -30,10 +30,15 @@ import { GroupLabel } from "../../components/GroupLabel";
 import { GroupCard, GroupNote, GroupRow, IconDatabase } from "./components/ui";
 import { PageHeader, PageHeaderButton } from "../../components/PageHeader";
 import { syncTranslator } from "./sync/i18n";
+import { isOptimizationBusy, useSpaceOptimization } from "@tau/shared/space-optimization";
 import { useEdgeFade } from "../../hooks/useScrollState";
 import { useAppContext } from "../../app/AppContext";
 import { useNavigator } from "../../router";
 import { databaseDisplayName } from "../../services/database-name";
+import {
+  DatabaseMaintenanceSection,
+  MobileOptimizationBanner,
+} from "./space-optimization/DatabaseMaintenanceSection";
 
 function getTitle(module: SettingModuleKey): string {
   switch (module) {
@@ -84,8 +89,11 @@ type ModuleSectionProps = SettingsPageProps & {
 function DatabasesView(props: ModuleSectionProps) {
   const { t, locale } = useSettingsShellI18n();
   const activeName = props.databases?.activeDatabase ?? "";
+  const optimizing = isOptimizationBusy(useSpaceOptimization(activeName));
+  const rowDisabled = props.isSyncing || props.isResourceSyncing || optimizing;
   return (
     <div className="page-enter space-y-1">
+      <MobileOptimizationBanner database={activeName} />
       <GroupLabel>{t("database.listLabel")}</GroupLabel>
       <GroupCard>
         {(props.databases?.databases ?? []).map(db => {
@@ -93,7 +101,7 @@ function DatabasesView(props: ModuleSectionProps) {
           return (
             <GroupRow
               key={db.name}
-              disabled={props.isSyncing || props.isResourceSyncing}
+              disabled={rowDisabled}
               onClick={() => void props.onSwitchDatabase(db.name)}
             >
               <IconDatabase />
@@ -118,6 +126,10 @@ function DatabasesView(props: ModuleSectionProps) {
         })}
       </GroupCard>
       <GroupNote>{t("database.switchHint")}</GroupNote>
+      <DatabaseMaintenanceSection
+        database={activeName}
+        disabled={props.isSyncing || props.isResourceSyncing}
+      />
     </div>
   );
 }
@@ -227,11 +239,14 @@ function SettingsModuleShell(props: { module: SettingModuleKey }) {
     navigator.push("settingsModule", { module });
   };
 
+  const activeDatabase = app.bootstrap.databases?.activeDatabase ?? "";
+  const optimizing = isOptimizationBusy(useSpaceOptimization(activeDatabase));
+
   const headerActions =
     props.module === "databases" ? (
       <button
         type="button"
-        disabled={app.syncSettings.isSyncing || app.resourceSync.isResourceSyncing}
+        disabled={app.syncSettings.isSyncing || app.resourceSync.isResourceSyncing || optimizing}
         onClick={() => setCreateDatabaseOpen(true)}
         className="bg-accent text-ink-inverse active:bg-accent-hover inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-3 text-[13px] font-semibold transition-opacity disabled:opacity-45"
       >

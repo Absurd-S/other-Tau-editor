@@ -1,4 +1,6 @@
 use rusqlite::{named_params, Connection, OptionalExtension, TransactionBehavior};
+use std::sync::{Mutex, OnceLock};
+use tauri::AppHandle;
 
 const IMMUTABLE: &str =
     include_str!("../../../../packages/db-schema/src/history-archive/immutable.sql");
@@ -85,6 +87,75 @@ pub(crate) fn retain(conn: &Connection) -> rusqlite::Result<bool> {
     }
     tx.commit()?;
     Ok(document.is_some())
+}
+
+pub(crate) fn nonblocking<T>(
+    conn: &Connection,
+    operation: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let timeout = conn.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?;
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    let result = operation();
+    conn.busy_timeout(std::time::Duration::from_millis(timeout))?;
+    result
+}
+pub(crate) fn busy(error: &rusqlite::Error) -> bool {
+    matches!(error,rusqlite::Error::SqliteFailure(code,_) if matches!(code.code,rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked))
+}
+
+#[derive(Default)]
+struct Scheduler {
+    pending: Option<(AppHandle, String)>,
+    running: bool,
+}
+static SCHEDULER: OnceLock<Mutex<Scheduler>> = OnceLock::new();
+
+fn run(app: &AppHandle, name: &str) -> Result<(), String> {
+    loop {
+        let conn = crate::database::open_active_database(app)?;
+        if conn.database_name() != name || !conn.is_autocommit() {
+            return Ok(());
+        }
+        match nonblocking(&conn, || retain(&conn)) {
+            Ok(true) => {
+                drop(conn);
+                std::thread::yield_now();
+            }
+            Ok(false) => return Ok(()),
+            Err(error) if busy(&error) => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+pub(crate) fn request(app: AppHandle, name: String) {
+    let scheduler = SCHEDULER.get_or_init(|| Mutex::new(Scheduler::default()));
+    let Ok(mut state) = scheduler.lock() else {
+        return;
+    };
+    state.pending = Some((app, name));
+    if state.running {
+        return;
+    }
+    state.running = true;
+    drop(state);
+    tauri::async_runtime::spawn_blocking(move || loop {
+        let job = {
+            let Ok(mut state) = scheduler.lock() else {
+                return;
+            };
+            match state.pending.take() {
+                Some(job) => job,
+                None => {
+                    state.running = false;
+                    return;
+                }
+            }
+        };
+        if let Err(error) = run(&job.0, &job.1) {
+            crate::logger::warn(format!("[history] 历史条数清理未完成，事务已回滚: {error}"));
+        }
+    });
 }
 
 #[cfg(test)]

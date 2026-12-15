@@ -104,7 +104,6 @@ const steps = [
   "upload",
   "worker-open",
   "fact-receipt",
-  "local-compaction",
   "fact-audit",
   "capture-queue",
   "capture-wait",

@@ -7,8 +7,11 @@ import recoverRetirements from "@tau/db-schema/src/history-archive/recover-retir
 import preserveRetirements from "@tau/db-schema/src/history-archive/preserve-retirements.sql?raw";
 import { upgradeHistoryBackup } from "../main-history-payload";
 import { decodeHistoryPayload } from "../history-payload";
-import { requestHistoryCompression } from "./history-compression";
-import { hydrateHistoryDependencies, retainDocumentHistory } from "./history-retention";
+import {
+  hydrateHistoryDependencies,
+  retainDocumentHistory,
+  requestHistoryRetention,
+} from "./history-retention";
 import recover from "@tau/db-schema/src/history-archive/recover.sql?raw";
 import preserve from "@tau/db-schema/src/history-archive/preserve.sql?raw";
 import fixVersions from "@tau/db-schema/src/history-archive/fix-versions.sql?raw";
@@ -224,7 +227,7 @@ export function captureLibraryHistory(
   } finally {
     db.prepare("DETACH DATABASE history_cache").run();
     // 新设备逐篇补本机回执时没有新增历史，不重复唤醒整库清理。
-    if (!receiptOnly) requestHistoryCompression(db);
+    if (!receiptOnly) requestHistoryRetention(db);
   }
   return evidence;
 }

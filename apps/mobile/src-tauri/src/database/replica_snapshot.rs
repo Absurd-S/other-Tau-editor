@@ -19,6 +19,41 @@ pub(crate) mod receipt;
 const PART_BYTES: usize = 512 * 1024;
 const FAILURE: &str = "REPLICA_SNAPSHOT_FAILED: 规划快照不可用，原资料与队列保留";
 
+pub(super) fn copy_snapshot_pages(db: &Connection, destination: &Connection) -> Result<(), String> {
+    if db.is_autocommit() {
+        return Err(FAILURE.into());
+    }
+    // 来源读事务固定同一版本；只复制私有文件，不序列化完整映像。
+    let backup = unsafe {
+        ffi::sqlite3_backup_init(
+            destination.handle(),
+            c"main".as_ptr(),
+            db.handle(),
+            c"main".as_ptr(),
+        )
+    };
+    if backup.is_null() {
+        return Err(FAILURE.into());
+    }
+    let status = loop {
+        let status = unsafe { ffi::sqlite3_backup_step(backup, 128) };
+        if status != ffi::SQLITE_OK {
+            break status;
+        }
+    };
+    let finish = unsafe { ffi::sqlite3_backup_finish(backup) };
+    if status != ffi::SQLITE_DONE || finish != ffi::SQLITE_OK {
+        return Err(FAILURE.into());
+    }
+    // Backup会更新目标的schema cookie；隔离规划必须继续使用来源捕获见证。
+    let cookie: i64 = db
+        .pragma_query_value(None, "schema_version", |row| row.get(0))
+        .map_err(|_| FAILURE)?;
+    destination
+        .pragma_update(None, "schema_version", cookie)
+        .map_err(|_| FAILURE)?;
+    Ok(())
+}
 struct SnapshotFile {
     path: PathBuf,
     file: Option<File>,
@@ -70,35 +105,7 @@ impl SnapshotFile {
             destination
                 .execute_batch("PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF")
                 .map_err(|_| FAILURE)?;
-            // 来源读事务固定同一版本；只复制私有文件，不序列化完整映像。
-            let backup = unsafe {
-                ffi::sqlite3_backup_init(
-                    destination.handle(),
-                    c"main".as_ptr(),
-                    db.handle(),
-                    c"main".as_ptr(),
-                )
-            };
-            if backup.is_null() {
-                return Err(FAILURE.into());
-            }
-            let status = loop {
-                let status = unsafe { ffi::sqlite3_backup_step(backup, 128) };
-                if status != ffi::SQLITE_OK {
-                    break status;
-                }
-            };
-            let finish = unsafe { ffi::sqlite3_backup_finish(backup) };
-            if status != ffi::SQLITE_DONE || finish != ffi::SQLITE_OK {
-                return Err(FAILURE.into());
-            }
-            // Backup会更新目标的schema cookie；隔离规划必须继续使用来源捕获见证。
-            let cookie: i64 = db
-                .pragma_query_value(None, "schema_version", |row| row.get(0))
-                .map_err(|_| FAILURE)?;
-            destination
-                .pragma_update(None, "schema_version", cookie)
-                .map_err(|_| FAILURE)?;
+            copy_snapshot_pages(db, &destination)?;
         }
         if replica_commit::token(db)? != snapshot.stamp {
             return Err(FAILURE.into());

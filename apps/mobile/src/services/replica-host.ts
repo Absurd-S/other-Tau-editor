@@ -1,4 +1,3 @@
-import { mobileCompaction } from "./replica-compaction";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { ReplicaFactGcChannel } from "@tau/database-replication/fact-gc-channel";
 import { replicaHistoryGcPorts } from "@tau/database-replication/main/history-gc-endpoint";
@@ -49,7 +48,6 @@ export interface MobileReplicaRegistration {
   ) => Promise<MobileCaptureScope>;
 }
 interface Session {
-  maintenance?: ReturnType<typeof mobileCompaction>;
   readonly worker: Awaited<ReturnType<typeof createMobileReplicaWorker>>;
   readonly sync: AutomaticReplicaSync;
   readonly provider: ReplicaProviderSession;
@@ -359,7 +357,27 @@ export class MobileReplicaHost {
     this.lastForeground = Date.now();
     return true;
   }
+  private optimizing = false;
+  async pauseForOptimization() {
+    if (this.optimizing || this.closed || this.status.phase === "syncing" || this.needsRecovery)
+      throw Error("SPACE_BUSY");
+    this.optimizing = true;
+    const wanted = this.wanted;
+    const restore = async () => {
+      this.optimizing = false;
+      if (this.closed) throw Error("SPACE_REPLACED");
+      if (wanted && globalThis.document?.visibilityState !== "hidden") await this.resume();
+    };
+    try {
+      await this.pause();
+      return restore;
+    } catch (error) {
+      await restore();
+      throw error;
+    }
+  }
   resume(): Promise<void> {
+    if (this.optimizing) return Promise.resolve();
     if (
       this.configuration.autoSyncEnabled &&
       this.needsRecovery &&
@@ -406,6 +424,7 @@ export class MobileReplicaHost {
     });
   }
   private openSession(allowRecovery: boolean, manual = false, foreground = true): Promise<void> {
+    if (this.optimizing) return Promise.reject(Error("SPACE_BUSY"));
     if (this.closed) return Promise.reject(new Error("REPLICA_CLOSED: 移动同步宿主已关闭"));
     clearTimeout(this.releaseTimer);
     this.wanted = true;
@@ -613,10 +632,6 @@ export class MobileReplicaHost {
         this.initialized = true;
         const planning = worker;
         const unsubscribe = sync.onStatus(status => {
-          if (status.phase === "syncing")
-            this.session?.maintenance?.interrupt(
-              status.activeTrigger === "poll" && status.quietCheck
-            );
           if (!controller.signal.aborted && this.wanted && generation === this.generation) {
             if (
               this.state.phase === "syncing" &&
@@ -652,24 +667,6 @@ export class MobileReplicaHost {
           this.session.suspended = provider.pause();
           await this.session.suspended;
         } else await sync.start({ foreground: foreground && this.takeForeground() });
-        if (
-          this.session?.sync === sync &&
-          !controller.signal.aborted &&
-          this.registration.pendingLocal
-        ) {
-          this.session.maintenance = mobileCompaction(
-            this.registration.scope,
-            this.transport,
-            () =>
-              this.session?.sync === sync &&
-              this.wanted &&
-              !controller.signal.aborted &&
-              !this.needsRecovery &&
-              ["idle", "waiting"].includes(sync.status.phase) &&
-              (this.registration.canIdlePrefetch?.() ?? true),
-            error => this.diagnostics.changed("plan", "stale", { step: "local-compaction" }, error)
-          );
-        }
         this.needsRecovery = false;
       } catch (error) {
         this.diagnostics.changed("lifecycle", "open", {}, error);
@@ -708,7 +705,6 @@ export class MobileReplicaHost {
       session.unsubscribe();
       const results = await Promise.allSettled([
         session.sync.stop(),
-        session.maintenance?.close(),
         session.worker.close(),
         session.provider.close?.(),
       ]);
@@ -754,7 +750,6 @@ export class MobileReplicaHost {
       this.diagnostics.emit("lifecycle", "pause", { state: "paused" });
       return Promise.resolve();
     }
-    session.maintenance?.interrupt();
     return (session.suspended ??= (async () => {
       const stopped = await Promise.allSettled([session.sync.stop(), session.provider.pause()]);
       for (const result of stopped) if (result.status === "rejected") throw result.reason;

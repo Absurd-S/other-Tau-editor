@@ -1434,3 +1434,84 @@ it("本机调度端口关闭自动网络但保留普通编辑，动态修改配�
     vi.useRealTimers();
   }
 });
+
+it("主动优化持有写入保护，恢复后原连接上的新修改仍能双向送达", async () => {
+  const { ManualSpaceHost } =
+    await import("../../main/modules/database-replication/manual-space-host");
+  const { optimizeSpace } = await import("../../main/modules/database-replication/manual-space");
+  const root = mkdtempSync(join(tmpdir(), "tau-space-host-"));
+  const relay = await startLocalReplicaRelay({ database: ":memory:" });
+  relays.push(relay);
+  const left = new DesktopReplicaHost(() => undefined),
+    right = new DesktopReplicaHost(() => undefined);
+  hosts.push(left, right);
+  const source = new Database(join(root, "source.db"));
+  databases.push(source);
+  try {
+    source.exec(MAIN_SQL);
+    for (const [host, actor, join] of [
+      [left, "a", false],
+      [right, "b", true],
+    ] as const)
+      host.register("data.db", {
+        configuration: { source: "manual", epoch: "epoch", actor },
+        schemaRevision: 1,
+        join,
+        provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+        policies,
+        storeOptions: { metadataStorage: 2 },
+      });
+    const a = await left.open("data.db", source, { databaseName: "data.db", connectionId: "left" });
+    await left.start("data.db");
+    const b = await right.open("data.db", database(), {
+      databaseName: "data.db",
+      connectionId: "right",
+    });
+    await right.start("data.db");
+    const write = a.prepare("INSERT INTO home_panel_layout VALUES(?,0,0,1)");
+    const read = (db: Database.Database) =>
+      db.prepare("SELECT panel_id FROM home_panel_layout ORDER BY panel_id").pluck().all();
+    write.run("earlier");
+    await vi.waitFor(() => {
+      expect(read(b)).toEqual(["earlier"]);
+      expect(left.status("data.db").phase).not.toBe("syncing");
+    });
+    const host = new ManualSpaceHost(
+      () => ({
+        name: "data.db",
+        token: "left",
+        host: left,
+        database: a,
+        check: () => expect(source.open).toBe(true),
+      }),
+      async (file, control, progress) => {
+        const worker = new Database(file);
+        try {
+          expect(() => write.run("blocked")).toThrow();
+          return await optimizeSpace(worker, control, progress);
+        } finally {
+          worker.close();
+        }
+      }
+    );
+    const result = await host.run(
+      { database: "data.db", token: "left", runId: randomUUID() },
+      () => undefined
+    );
+    expect(result.receipt).toEqual({
+      databaseSafetyConfirmed: true,
+      optimizationSucceededConfirmed: true,
+      syncRecoveryConfirmed: true,
+    });
+    expect(source.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(1n);
+    write.run("local");
+    b.prepare("INSERT INTO home_panel_layout VALUES('remote',0,0,1)").run();
+    await vi.waitFor(() => {
+      for (const db of [a, b]) expect(read(db)).toEqual(["earlier", "local", "remote"]);
+    });
+  } finally {
+    await left.close("data.db");
+    if (source.open) source.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1,7 +1,7 @@
+#[cfg(test)]
+use crate::history_retention::{busy, nonblocking};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Deserialize;
-use std::sync::{Mutex, OnceLock};
-use tauri::AppHandle;
 
 const NEXT: &str = include_str!("../../../../packages/db-schema/src/history-archive/cold-next.sql");
 const UPDATE: &str =
@@ -45,12 +45,19 @@ pub(crate) fn candidate(
     conn.query_row(NEXT,named_params!{"@cutoff":now-policy.cold_after_days*86_400_000,"@after_time":after.map(|r|r.time),"@after_document":after.map(|r|r.document.as_str()),"@after_sequence":after.map(|r|r.sequence)},|row|Ok(Candidate{document:row.get(0)?,sequence:row.get(1)?,version:row.get(2)?,metadata:row.get(3)?,payload:row.get(4)?,time:row.get(5)?,library_identity:row.get(6)?})).optional()
 }
 
+#[cfg(test)]
 pub(crate) fn commit(conn: &Connection, row: &Candidate, payload: &[u8]) -> rusqlite::Result<bool> {
     let tx = crate::database::capture::transaction_with_behavior(
         conn,
         rusqlite::TransactionBehavior::Immediate,
     )?;
-    if !crate::database::capture::replica_writes_allowed(&tx, &["content_history_versions"])
+    let changed = apply(&tx, row, payload)?;
+    tx.commit()?;
+    Ok(changed)
+}
+
+pub(crate) fn apply(tx: &Connection, row: &Candidate, payload: &[u8]) -> rusqlite::Result<bool> {
+    if !crate::database::capture::replica_writes_allowed(tx, &["content_history_versions"])
         .map_err(rusqlite::Error::InvalidParameterName)?
     {
         return Err(rusqlite::Error::InvalidParameterName(
@@ -58,23 +65,9 @@ pub(crate) fn commit(conn: &Connection, row: &Candidate, payload: &[u8]) -> rusq
         ));
     }
     let changed = tx.execute(UPDATE,named_params!{"@payload":payload,"@document_id":row.document,"@sequence":row.sequence,"@version_key":row.version,"@metadata":row.metadata,"@before_payload":row.payload,"@library_identity":row.library_identity})? > 0;
-    tx.commit()?;
     Ok(changed)
 }
 
-fn nonblocking<T>(
-    conn: &Connection,
-    operation: impl FnOnce() -> rusqlite::Result<T>,
-) -> rusqlite::Result<T> {
-    let timeout = conn.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?;
-    conn.busy_timeout(std::time::Duration::ZERO)?;
-    let result = operation();
-    conn.busy_timeout(std::time::Duration::from_millis(timeout))?;
-    result
-}
-fn busy(error: &rusqlite::Error) -> bool {
-    matches!(error,rusqlite::Error::SqliteFailure(code,_) if matches!(code.code,rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked))
-}
 #[cfg(test)]
 pub(crate) fn compress(conn: &Connection, now: i64, limit: usize) -> Result<Stats, String> {
     let mut result = Stats::default();
@@ -112,120 +105,6 @@ pub(crate) fn compress(conn: &Connection, now: i64, limit: usize) -> Result<Stat
         after = Some(row);
     }
     Ok(result)
-}
-
-fn identity(conn: &Connection) -> rusqlite::Result<Option<(String, String)>> {
-    conn.query_row(
-        "SELECT source_id,baseline_id FROM library_identity WHERE id=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()
-}
-
-#[derive(Default)]
-struct Scheduler {
-    pending: Option<(AppHandle, String)>,
-    running: bool,
-}
-static SCHEDULER: OnceLock<Mutex<Scheduler>> = OnceLock::new();
-fn run(app: &AppHandle, name: &str) -> Result<(), String> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_millis() as i64;
-    let mut after = None;
-    let mut source = None;
-    let mut retained = false;
-    loop {
-        if !retained {
-            let conn = crate::database::open_active_database(app)?;
-            if conn.database_name() != name || !conn.is_autocommit() {
-                return Ok(());
-            }
-            match nonblocking(&conn, || crate::history_retention::retain(&conn)) {
-                Ok(true) => {
-                    drop(conn);
-                    std::thread::yield_now();
-                    continue;
-                }
-                Ok(false) => retained = true,
-                Err(error) if busy(&error) => return Ok(()),
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        let (current, row) = {
-            let conn = crate::database::open_active_database(app)?;
-            if conn.database_name() != name || !conn.is_autocommit() {
-                return Ok(());
-            }
-            match nonblocking(&conn, || {
-                Ok((identity(&conn)?, candidate(&conn, now, after.as_ref())?))
-            }) {
-                Ok(value) => value,
-                Err(error) if busy(&error) => return Ok(()),
-                Err(error) => return Err(error.to_string()),
-            }
-        };
-        if let Some(expected) = source.as_ref() {
-            if expected != &current {
-                return Ok(());
-            }
-        } else {
-            source = Some(current)
-        }
-        let Some(row) = row else { break };
-        let payload = crate::history_payload::encode(&row.payload)?;
-        if let Some(payload) = payload {
-            let conn = crate::database::open_active_database(app)?;
-            if conn.database_name() != name || !conn.is_autocommit() {
-                return Ok(());
-            }
-            match nonblocking(&conn, || {
-                if Some(identity(&conn)?) != source {
-                    return Ok(false);
-                }
-                commit(&conn, &row, &payload)
-            }) {
-                Ok(_) => {}
-                Err(error) if busy(&error) => return Ok(()),
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        after = Some(row);
-        std::thread::yield_now();
-    }
-    Ok(())
-}
-
-pub(crate) fn request(app: AppHandle, name: String) {
-    let scheduler = SCHEDULER.get_or_init(|| Mutex::new(Scheduler::default()));
-    let Ok(mut state) = scheduler.lock() else {
-        return;
-    };
-    state.pending = Some((app, name));
-    if state.running {
-        return;
-    }
-    state.running = true;
-    drop(state);
-    tauri::async_runtime::spawn_blocking(move || loop {
-        let job = {
-            let Ok(mut state) = scheduler.lock() else {
-                return;
-            };
-            match state.pending.take() {
-                Some(job) => job,
-                None => {
-                    state.running = false;
-                    return;
-                }
-            }
-        };
-        if let Err(error) = run(&job.0, &job.1) {
-            crate::logger::warn(format!("[history] 历史压缩未完成，原载荷保留: {error}"));
-        }
-    });
 }
 
 #[cfg(test)]

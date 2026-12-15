@@ -6,8 +6,11 @@ import { mkdtempSync, rmSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import schema from "@tau/db-schema/schema/main.sql?raw";
-import { retainDocumentHistory, retainLibraryHistory } from "./history-retention";
-import { requestHistoryCompression } from "./history-compression";
+import {
+  retainDocumentHistory,
+  retainLibraryHistory,
+  requestHistoryRetention,
+} from "./history-retention";
 import { LibraryHistory, captureLibraryHistory } from "./library-history";
 import { CollaborationLocalStore } from "../collaboration/local-store";
 import { createHash } from "node:crypto";
@@ -165,12 +168,16 @@ it("清理中写入故障回滚淘汰标记与载荷，重试不改变保留版�
   }
 });
 
-it("前台事务和外部写锁让位，后台请求完成条数清理且恢复busy timeout", async () => {
+it("前台事务和外部写锁让位，后台只清理超额历史，保留原载荷并恢复busy timeout", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tau-history-retention-lock-"));
   const db = database(join(directory, "library.db")),
     other = new Database(db.name);
   try {
     branch(db, 300);
+    const retained = db.prepare(
+      "SELECT sequence,state,payload_codec FROM content_history_versions ORDER BY sequence DESC LIMIT 100"
+    );
+    const original = retained.all();
     db.pragma("busy_timeout=321");
     db.exec("BEGIN IMMEDIATE");
     expect(retainLibraryHistory(db)).toMatchObject({ deferred: true, processed: false });
@@ -179,8 +186,9 @@ it("前台事务和外部写锁让位，后台请求完成条数清理且恢复b
     expect(retainLibraryHistory(db)).toMatchObject({ deferred: true, processed: false });
     expect(db.pragma("busy_timeout", { simple: true })).toBe(321);
     other.exec("ROLLBACK");
-    requestHistoryCompression(db);
+    requestHistoryRetention(db);
     await vi.waitFor(() => expect(listed(db)).toHaveLength(100));
+    expect(retained.all()).toEqual(original);
     expect(db.pragma("busy_timeout", { simple: true })).toBe(321);
   } finally {
     other.close();

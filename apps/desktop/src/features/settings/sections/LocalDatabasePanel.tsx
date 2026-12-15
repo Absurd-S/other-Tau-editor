@@ -40,12 +40,19 @@ import {
   retainedFilesOf,
 } from "@/features/library-storage/move-state";
 import { Banner, PathText } from "@/features/library-storage/parts";
+import {
+  LocalDatabaseOptimizationBanner,
+  LocalDatabaseOptimizationRow,
+} from "@/features/library-storage/space-optimization/SpaceOptimizationAttention";
+import { isOptimizationBusy, useSpaceOptimization } from "@tau/shared/space-optimization";
 import { SettingsGroup } from "../components/SettingsGroup";
 
 export function LocalDatabasePanel() {
   const { t } = useLibraryStorageI18n();
   const queryClient = useQueryClient();
   const active = useSettingStore(s => s.setting.database.active);
+  const optimization = useSpaceOptimization(active);
+  const optimizing = isOptimizationBusy(optimization);
   const openDialog = useLibraryMoveDialogs(s => s.open);
   const [createOpen, setCreateOpen] = useState(false);
   const [detachTarget, setDetachTarget] = useState<LibraryLocation | null>(null);
@@ -140,6 +147,7 @@ export function LocalDatabasePanel() {
   return (
     <>
       {banner}
+      <LocalDatabaseOptimizationBanner databaseName={active} />
       <SettingsGroup title={t("database.heading")}>
         {current ? (
           <div className="@container px-3 pt-3.5 pb-3">
@@ -166,9 +174,11 @@ export function LocalDatabasePanel() {
                   {t("action.openFolder")}
                 </Button>
                 {outcome === "switched" ? (
-                  <Button onClick={() => openDialog("result")}>{t("database.finish")}</Button>
+                  <Button disabled={optimizing} onClick={() => openDialog("result")}>
+                    {t("database.finish")}
+                  </Button>
                 ) : (
-                  <Button onClick={() => openDialog("move")}>
+                  <Button disabled={optimizing} onClick={() => openDialog("move")}>
                     {outcome === "notSwitched" ? t("database.retryShort") : t("move.change")}
                   </Button>
                 )}
@@ -206,6 +216,7 @@ export function LocalDatabasePanel() {
                 </div>
               )}
             </div>
+            <LocalDatabaseOptimizationRow databaseName={current.name} />
           </div>
         ) : (
           <div className="text-ink-2 px-3 py-4">{active}</div>
@@ -220,11 +231,12 @@ export function LocalDatabasePanel() {
               size="sm"
               variant="ghost"
               icon={FolderSearch}
+              disabled={optimizing}
               onClick={() => void openExisting()}
             >
               {t("action.openShort")}
             </Button>
-            <Button size="sm" icon={Plus} onClick={() => setCreateOpen(true)}>
+            <Button size="sm" icon={Plus} disabled={optimizing} onClick={() => setCreateOpen(true)}>
               {t("action.new")}
             </Button>
           </>
@@ -235,6 +247,7 @@ export function LocalDatabasePanel() {
           <LibraryRow
             key={location.name}
             location={location}
+            disabled={optimizing}
             onSwitch={() => switchTo(location)}
             onDetach={() => setDetachTarget(location)}
           />
@@ -293,11 +306,13 @@ export function LocalDatabasePanel() {
 function LibraryRow({
   location,
   current = false,
+  disabled = false,
   onSwitch,
   onDetach,
 }: {
   location: LibraryLocation;
   current?: boolean;
+  disabled?: boolean;
   onSwitch?: () => void;
   onDetach?: () => void;
 }) {
@@ -326,13 +341,13 @@ function LibraryRow({
       </div>
       {!current && (
         <div className="flex flex-none items-center gap-1">
-          <Button size="sm" onClick={onSwitch}>
+          <Button size="sm" disabled={disabled} onClick={onSwitch}>
             {t("action.switch")}
           </Button>
           <Menu
             align="end"
             trigger={
-              <IconButton aria-label={t("action.more", { name })}>
+              <IconButton disabled={disabled} aria-label={t("action.more", { name })}>
                 <Ellipsis size={16} strokeWidth={1.75} />
               </IconButton>
             }

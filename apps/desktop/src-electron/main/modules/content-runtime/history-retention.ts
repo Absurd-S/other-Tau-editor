@@ -7,6 +7,8 @@ import pruneSql from "@tau/db-schema/src/history-archive/prune.sql?raw";
 import hydrateSql from "@tau/db-schema/src/history-archive/hydrate.sql?raw";
 import replicaRetireSql from "@tau/db-schema/src/history-archive/replica-retire.sql?raw";
 import nextSql from "@tau/db-schema/src/history-archive/retention-next.sql?raw";
+import { warnThrottled } from "../../utils/throttled-log";
+import { replicaWriteTask } from "../database-replication/write-diagnostics";
 
 // Called inside the archive transaction, while native payload views are still available.
 export function hydrateHistoryDependencies(db: Database.Database, document: string): void {
@@ -59,4 +61,32 @@ export function retainLibraryHistory(db: Database.Database) {
   } finally {
     if (db.open) db.pragma(`busy_timeout=${timeout}`);
   }
+}
+
+const pending = new Set<Database.Database>();
+let scheduled = false;
+
+function drain() {
+  if (scheduled || !pending.size) return;
+  scheduled = true;
+  setImmediate(() => {
+    const db = pending.values().next().value;
+    if (db) {
+      pending.delete(db);
+      try {
+        const result = replicaWriteTask.run("history-retention", () => retainLibraryHistory(db));
+        if (result.processed) pending.add(db);
+      } catch (error) {
+        warnThrottled("history-retention", "[history] 历史条数清理未完成，事务已回滚", error);
+      }
+    }
+    scheduled = false;
+    drain();
+  });
+}
+
+export function requestHistoryRetention(db: Database.Database): void {
+  if (!db.open) return;
+  pending.add(db);
+  drain();
 }

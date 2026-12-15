@@ -72,6 +72,8 @@ import { AppUpdateCheckHost } from "../features/settings/about/appUpdate";
 import { FeedbackInboxHost } from "../features/settings/feedback/FeedbackInboxHost";
 import { SyncLaunchProbeHost } from "../features/settings/sync/SyncLaunchProbeHost";
 import { UpgradePromptSheet } from "../features/upgradePrompt/UpgradePromptSheet";
+import { SpaceOptimizationActivityBar } from "../features/settings/space-optimization/SpaceOptimizationActivityBar";
+import { SpaceOptimizationSheet } from "../features/settings/space-optimization/SpaceOptimizationSheet";
 import { CollaborationBackground } from "../features/collaboration/CollaborationBackground";
 import { LocalDatabaseBackground } from "./LocalDatabaseBackground";
 import "../pages";
@@ -597,12 +599,14 @@ function AppShellInner() {
                     <main className="bg-page min-h-dvh">
                       <PageHost rootContent={<HomeScreen />} />
                       {MOBILE_AI_ENABLED && <ChatActivityBar />}
+                      <SpaceOptimizationActivityBar database={databaseName} />
                       {windowClass === "compact" ? <AppDock /> : <AppRail />}
                       <OverlayHost />
                       <EditorConfirmHost />
                       <EditorPromptHost />
                       <ToastViewport />
                       <UpgradePromptSheet />
+                      <SpaceOptimizationSheet database={databaseName} />
                       <IncomingFileHost />
                       <WidgetSnapshotSyncHost />
                       <ReminderHost />

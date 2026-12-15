@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import log from "electron-log";
 import type { ReplicaStore } from "@tau/database-replication/store";
 
-type Task = "content-preparation" | "history-compression" | "history-retention";
+type Task = "content-preparation" | "history-retention";
 export const replicaWriteTask = new AsyncLocalStorage<Task>();
 
 // 仅保留应用构建文件和代码位置，禁止输出调用栈原文、SQL、参数和用户目录。

@@ -24,6 +24,7 @@ import { useShellStore } from "./shellStore";
 import { useVisibleAssist } from "./useVisibleAssist";
 import { SubagentAttention } from "@/features/chat/components/subagents/SubagentAttention";
 import { PiTerminalAttention } from "@/features/chat/components/PiTerminalAttention";
+import { SpaceOptimizationAttention } from "@/features/library-storage/space-optimization/SpaceOptimizationAttention";
 import { useFeatureEnabled } from "./featureQueries";
 import { useHistoryNavigation } from "./useHistoryNavigation";
 
@@ -96,6 +97,7 @@ export function Titlebar() {
       {currentKey !== "chat" && chatEnabled && <AssistToggle />}
       {/* 主题切换：浅色 → 深色 → 跟随系统 循环（完整外观设置在 M5 设置中心） */}
       <ThemeToggle />
+      <SpaceOptimizationAttention />
       <SubagentAttention showRunning={!chatVisible} />
       <PiTerminalAttention />
       {/* Windows/Linux 三键（Mac：自绘信号灯见 Sidebar 头部）；拖拽区行为见 header 类 */}

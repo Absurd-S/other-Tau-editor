@@ -1,6 +1,5 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
-import { scheduleCompaction } from "@tau/database-replication/compaction-scheduler";
 import { MobileReplicaHost } from "../replica-host";
 import { peer } from "../../../../desktop/src-electron/eval/replication/fixture";
 import { bytesHash } from "@tau/database-replication/transport";
@@ -12,7 +11,7 @@ import { defaultReplicaSyncConfiguration } from "@tau/database-replication/sched
 afterEach(() => vi.useRealTimers());
 
 it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用或释放规划", async phase => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   // Android 启动核验超过一分钟时，短暂隐藏曾导致排队正文每次都从头等待。
   let markEntered!: () => void, release!: () => void;
   const entered = new Promise<void>(resolve => {
@@ -23,6 +22,7 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
   });
   const store = await peer();
   const objects = new Map<string, Uint8Array>();
+  const compactions: string[] = [];
   let closed = false;
   let online = false;
   planning.open
@@ -56,6 +56,7 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
       },
       schemaRevision: 1,
       options: { policies: { folders: {} } },
+      pendingLocal: async () => false,
       async provider() {
         online = true;
         return {
@@ -72,9 +73,14 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
         };
       },
     },
-    () => undefined
+    () => undefined,
+    async command => {
+      if (command === "replica_compact_batch") compactions.push(command);
+      throw new Error("unexpected native request");
+    }
   );
   try {
+    vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible" }));
     const opening = host.resume();
     await entered;
     if (phase !== "已就绪") {
@@ -86,6 +92,9 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
       release();
       await opening;
       expect(online).toBe(true);
+      // 空闲时独立压缩连接曾使下次正文接收重新核验整库。
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(compactions).toEqual([]);
       await host.suspend();
     }
     expect(online).toBe(false);
@@ -103,6 +112,7 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
     expect(closed).toBe(true);
     expect(online).toBe(false);
   } finally {
+    vi.unstubAllGlobals();
     await host.close();
     store.close();
   }
@@ -223,6 +233,12 @@ it("关闭自动同步的冷宿主只读耐久状态，不创建网络会话；�
       syncOnForeground: false,
       resourceDownloadMode: "idle-prefetch",
     });
+    const restore = await host.pauseForOptimization();
+    await host.resume();
+    expect(host.status.phase).toBe("stopped");
+    await expect(host.syncNow()).rejects.toThrow("SPACE_BUSY");
+    await restore();
+    expect(host.status).toMatchObject({ phase: "waiting", pendingLocal: true });
     await host.pause();
     await host.resume();
     expect(await host.readSyncConfiguration()).toEqual({
@@ -240,53 +256,4 @@ it("关闭自动同步的冷宿主只读耐久状态，不创建网络会话；�
   } finally {
     await host.close();
   }
-});
-
-it("后台整理等待持续空闲，同步抢占时取消在途批次，切库后不再唤醒", async () => {
-  vi.useFakeTimers();
-  let available = false;
-  let finish: (() => void) | undefined;
-  let calls = 0;
-  const task = scheduleCompaction({
-    available: () => available,
-    quietSeconds: () => Infinity,
-    async batch(idle) {
-      calls++;
-      if (!idle) return "idle";
-      await new Promise<void>(resolve => {
-        finish = resolve;
-      });
-      return "defer";
-    },
-    cancel: () => {
-      finish?.();
-      finish = undefined;
-    },
-    error: error => {
-      throw error;
-    },
-  });
-  await vi.advanceTimersByTimeAsync(12000);
-  expect(calls).toBe(0);
-  available = true;
-  // 真实副本在首笔正文前的短暂间隙启动压缩，独立写连接导致接收再次整库核验。
-  await vi.advanceTimersByTimeAsync(15000);
-  expect(calls).toBe(0);
-  task.interrupt(true);
-  await vi.advanceTimersByTimeAsync(20000);
-  expect(calls).toBe(1);
-  expect(finish).toBeUndefined();
-  task.interrupt();
-  await vi.advanceTimersByTimeAsync(30000);
-  expect(finish).toBeUndefined();
-  await vi.advanceTimersByTimeAsync(95000);
-  expect(typeof finish).toBe("function");
-  available = false;
-  task.interrupt();
-  expect(finish).toBeUndefined();
-  await task.close();
-  const before = calls;
-  available = true;
-  await vi.advanceTimersByTimeAsync(120000);
-  expect(calls).toBe(before);
 });

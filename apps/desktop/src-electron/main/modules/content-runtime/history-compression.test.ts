@@ -2,14 +2,14 @@
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import * as Y from "yjs";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it } from "vitest";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import {
   compressHistoryPayload,
   decodeHistoryPayload,
   MAX_HISTORY_PAYLOAD_BYTES,
 } from "../history-payload";
-import { compressLibraryHistory, requestHistoryCompression } from "./history-compression";
+import { compressLibraryHistory } from "./history-compression";
 import { LibraryHistory } from "./library-history";
 import { upgradeHistoryPayload } from "../main-history-payload";
 import { mkdtempSync, unlinkSync, rmdirSync } from "node:fs";
@@ -112,7 +112,7 @@ it("收益不足的载荷保持raw并继续扫描后面的版本", async () => {
   ).toEqual({ state: noise });
 });
 
-it("后台分批越过收益不足的记录，重复维护请求仍能处理最后的版本", async () => {
+it("显式分批压缩越过收益不足的记录，续接游标后处理最后的版本", async () => {
   const doc = new Y.Doc();
   doc.getArray("binary").insert(0, [Uint8Array.from({ length: 256 }, (_, i) => i)]);
   const noise = Buffer.from(Y.encodeStateAsUpdate(doc));
@@ -121,22 +121,16 @@ it("后台分批越过收益不足的记录，重复维护请求仍能处理最�
   insert("first", 0, historyBytes(), old - 1);
   for (let i = 0; i < 70; i++) insert(`noise-${i}`, 0, noise, old);
   insert("last", 0, historyBytes(), old + 1);
-  db.function("request_again", () => {
-    requestHistoryCompression(db);
-    return 0;
-  });
-  db.exec(
-    "CREATE TEMP TRIGGER ask_again AFTER UPDATE OF state ON content_history_versions WHEN NEW.document_id='first' BEGIN SELECT request_again(); END"
-  );
-  requestHistoryCompression(db);
-  requestHistoryCompression(db);
-  await vi.waitFor(() =>
-    expect(
-      db
-        .prepare("SELECT payload_codec FROM content_history_versions WHERE document_id='last'")
-        .get()
-    ).toEqual({ payload_codec: "gzip-v1" })
-  );
+  const first = await compressLibraryHistory(db, { limit: 32 });
+  const next = await compressLibraryHistory(db, { after: first.cursor, limit: 64 });
+  expect(first.compressed).toBe(1);
+  expect(next.compressed).toBe(1);
+  expect(
+    db
+      .prepare("SELECT payload_codec FROM content_history_versions WHERE document_id='last'")
+      .pluck()
+      .get()
+  ).toBe("gzip-v1");
   expect(
     (
       db

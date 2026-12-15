@@ -195,6 +195,42 @@ fn version(db: &Connection) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+pub(super) fn compact_payloads(
+    db: &Connection,
+    revision: i64,
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(usize),
+) -> Result<(), String> {
+    if db.is_autocommit() || !safe(db)? || !super::replica_reference_storage::completed(db)? {
+        return Err(INVALID.into());
+    }
+    if let Some(raw) = cursor(db)? {
+        let parts = raw
+            .split(':')
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| INVALID)?;
+        if !matches!(parts.as_slice(), [0..=4, _, _]) {
+            return Err(INVALID.into());
+        }
+    }
+    db.execute("DELETE FROM schema_meta WHERE key=?1", [CURSOR])
+        .map_err(|e| e.to_string())?;
+    let mut count = 0;
+    loop {
+        let result = batch(db, revision, false, &cancelled)?;
+        count += 1;
+        if count % 8 == 1 || result == "idle" {
+            progress(count)
+        }
+        match result {
+            "idle" => return Ok(()),
+            "more" => (),
+            _ => return Err(INVALID.into()),
+        }
+    }
+}
+
 fn batch(
     db: &Connection,
     revision: i64,
@@ -342,9 +378,14 @@ fn batch(
     if stale()? {
         return Ok("defer");
     }
-    let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)
+    // 手动操作由外层事务统一核验与回滚，单批接口仍独立提交。
+    let own = db
+        .is_autocommit()
+        .then(|| rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate))
+        .transpose()
         .map_err(|e| e.to_string())?;
-    if stale()? || !safe(&tx)? {
+    let tx = own.as_deref().unwrap_or(db);
+    if stale()? || !safe(tx)? {
         return Ok("defer");
     }
     {
@@ -380,7 +421,9 @@ fn batch(
     if cancelled() {
         return Ok("defer");
     }
-    tx.commit().map_err(|e| e.to_string())?;
+    if let Some(tx) = own {
+        tx.commit().map_err(|e| e.to_string())?;
+    }
     Ok(if phase == 3 { "idle" } else { "more" })
 }
 

@@ -3,7 +3,7 @@ import type * as Y from "yjs";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { recoverArchivedCache } from "./recover-cache";
-import { requestHistoryCompression } from "./history-compression";
+import { requestHistoryRetention } from "./history-retention";
 import { localSessionId } from "../collaboration/session-identity";
 import type {
   CollaborationSession,
@@ -365,7 +365,7 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
   startLocal(registration?: LibraryIpcRegistration): void {
     const { store, contentState, assets, nodeUpdates } = this.storage;
     this.initDurability(true);
-    for (const db of databaseModule.databases.values()) requestHistoryCompression(db);
+    for (const db of databaseModule.databases.values()) requestHistoryRetention(db);
     this.stopPreparationWake = onDatabaseChangeBroadcast((channel, name, notice) => {
       if (
         channel !== "database:replica-committed" ||
@@ -385,7 +385,7 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
     });
     this.stopDatabaseReconnect = databaseModule.onDatabaseConnected((name, reason) => {
       const db = databaseModule.getDatabase(name);
-      if (db) requestHistoryCompression(db);
+      if (db) requestHistoryRetention(db);
       if (reason !== "sync_download_reconnect") return;
       for (const session of this.frozenForDownload) {
         if (session.info.source?.databaseName !== name) continue;

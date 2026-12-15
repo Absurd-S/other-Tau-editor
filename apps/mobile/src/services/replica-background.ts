@@ -143,6 +143,25 @@ export function mobileReplicaBackgroundStatus(context: ContentWriteContext): Rep
     ? (owner.host?.status ?? owner.status)
     : { phase: "stopped" };
 }
+export async function pauseForSpaceOptimization(context: ContentWriteContext) {
+  assertContentWriteContext(context);
+  const current = owner;
+  await current?.lease?.ready;
+  const check = () => {
+    assertContentWriteContext(context);
+    if (current !== owner || (current && (!ownsContext(current, context) || current.lease?.closed)))
+      throw Error("SPACE_REPLACED");
+  };
+  check();
+  if (current?.status.phase === "error" && !current.host) throw Error("SPACE_BUSY");
+  const restore = await current?.host?.pauseForOptimization();
+  return async () => {
+    check();
+    await restore?.();
+    check();
+    if (current?.host?.status.phase === "error") throw Error("SPACE_RESUME_FAILED");
+  };
+}
 export async function refreshMobileReplicaLocalStatus(context: ContentWriteContext): Promise<void> {
   assertContentWriteContext(context);
   const current = owner;

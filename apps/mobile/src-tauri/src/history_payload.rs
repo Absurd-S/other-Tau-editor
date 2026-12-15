@@ -1,7 +1,7 @@
-use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
+use flate2::read::MultiGzDecoder;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::Read;
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const HEADER: usize = 36;
@@ -35,6 +35,8 @@ pub(crate) fn decode(codec: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) fn encode(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
     if raw.is_empty() || raw.len() > MAX_BYTES {
         return Err(invalid());
     }
