@@ -157,6 +157,8 @@ export const libraryStorageCommands = {
   moves: command<[], LibraryMoveSnapshot>("library-storage:moves"),
   move: command<[MoveLibraryRequest], void>("library-storage:move"),
   context: command<[LibraryFileScope?], LibraryFileContext>("library-storage:context"),
+  startResource: command<[LibraryFileScope], string>("library-storage:start-resource"),
+  finishResource: command<[string, number | null], string>("library-storage:finish-resource"),
   resolveResource: command<[string, LibraryFileScope?], string>("library-storage:resolve-resource"),
   previewHtml: command<[string, LibraryFileContext], { url: string; partition: string }>(
     "library-storage:preview-html"

@@ -827,24 +827,31 @@ describe("http_fetch & read_image 安全边界与视觉输入契约", () => {
     // 本机应用资源（如 generate_image 产物）通过 readImageResource 读取，metadata 不落原始 dataUrl
     const pngBase64 =
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
-    mocks.readImageResource.mockResolvedValueOnce(pngBase64);
-    const localRes = await readImageTool.execute(
-      { path: "~/.editor/resources/ai-image-1.png" },
-      makeCtx({ id: "claude-sonnet-4", name: "Claude Sonnet 4", input: ["text", "image"] })
-    );
-    expect(mocks.readImageResource).toHaveBeenCalledWith(
-      "batch2.db",
+    for (const reference of [
       "~/.editor/resources/ai-image-1.png",
-      10 * 1024 * 1024
-    );
-    expect(JSON.parse(localRes.content)).toMatchObject({
-      success: true,
-      source: "local-resource",
-      mimeType: "image/png",
-    });
-    const previewMeta = (localRes.metadata?.imagePreview ?? {}) as Record<string, unknown>;
-    expect(previewMeta.resourceUrl).toBe("~/.editor/resources/ai-image-1.png");
-    expect(previewMeta.dataUrl).toBeUndefined();
-    expect(getReadImagePreview(String(previewMeta.previewId))).toMatch(/^data:image\/png;base64,/);
+      "tau-resource:" + "a".repeat(64),
+    ]) {
+      mocks.readImageResource.mockResolvedValueOnce(pngBase64);
+      const localRes = await readImageTool.execute(
+        { path: reference },
+        makeCtx({ id: "claude-sonnet-4", name: "Claude Sonnet 4", input: ["text", "image"] })
+      );
+      expect(mocks.readImageResource).toHaveBeenCalledWith(
+        "batch2.db",
+        reference,
+        10 * 1024 * 1024
+      );
+      expect(JSON.parse(localRes.content)).toMatchObject({
+        success: true,
+        source: "local-resource",
+        mimeType: "image/png",
+      });
+      const previewMeta = (localRes.metadata?.imagePreview ?? {}) as Record<string, unknown>;
+      expect(previewMeta.resourceUrl).toBe(reference);
+      expect(previewMeta.dataUrl).toBeUndefined();
+      expect(getReadImagePreview(String(previewMeta.previewId))).toMatch(
+        /^data:image\/png;base64,/
+      );
+    }
   });
 });

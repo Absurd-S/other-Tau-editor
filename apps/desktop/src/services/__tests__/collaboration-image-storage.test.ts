@@ -49,7 +49,9 @@ it("收到的图片交给作者常规上传流程，返回持久地址且释放�
     });
     expect(host.upload).toHaveBeenCalledWith(
       expect.objectContaining({ name: "member.png", type: "image/png", size: 2 }),
-      expect.any(AbortSignal)
+      expect.any(AbortSignal),
+      undefined,
+      { collaboration: true }
     );
     expect(host.reply).toHaveBeenCalledWith({
       requestId: "member",

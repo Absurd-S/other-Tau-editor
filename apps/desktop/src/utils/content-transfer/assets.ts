@@ -9,6 +9,7 @@ import {
   type ContentResourceDeclarations,
   type ContentResourceKind,
 } from "@tau/db-schema/content-resources";
+import { resourceMimeFromBytes } from "@tau/collaboration";
 import { readBinaryFile } from "@/commands/file";
 import { getMediaMimeType, resolveLocalMediaPath } from "@/utils/localMediaPath";
 import { contentResourceDeclarations } from "@/services/content-resources";
@@ -16,7 +17,11 @@ import { contentResourceDeclarations } from "@/services/content-resources";
 export type AssetKind = ContentResourceKind;
 
 /** 改写一个资源地址；返回 undefined 保持原值 */
-export type AssetUrlMapper = (url: string, kind: AssetKind) => string | undefined;
+export type AssetUrlMapper = (
+  url: string,
+  kind: AssetKind,
+  fileName?: string
+) => string | undefined;
 
 type SlateRecord = Record<string, unknown> & { children?: unknown[] };
 
@@ -40,7 +45,11 @@ const mapAttachment = (
 ): SlateRecord => {
   const source = String((record.isLocal && record.localFilePath) || record.filePath || "").trim();
   if (!source) return record;
-  const next = mapper(source, "file");
+  const next = mapper(
+    source,
+    "file",
+    typeof record.fileName === "string" ? record.fileName : undefined
+  );
   if (next === undefined) return record;
   const rest = { ...record };
   delete rest.localFilePath;
@@ -70,7 +79,10 @@ const mapNode = (
       typeof record.tauContract === "string"
         ? options.contracts?.[record.tauContract]?.resources
         : declarations[record.type],
-      (url, kind) => (url.trim() ? mapper(url.trim(), kind) : undefined)
+      (url, kind) =>
+        url.trim()
+          ? mapper(url.trim(), kind, record.type === "webview" ? "webpage.html" : undefined)
+          : undefined
     );
   const original = record.children;
   if (Array.isArray(original)) {
@@ -133,6 +145,7 @@ const MIME_TO_EXTENSION: Record<string, string> = {
   "image/bmp": "bmp",
   "image/svg+xml": "svg",
   "image/avif": "avif",
+  "audio/mp4": "m4a",
 };
 
 const decodeBase64ToBytes = (base64: string) => {
@@ -200,6 +213,15 @@ export const readAssetBytes = async (
   const resolved = stripLtohProtocol((await io.resolveLocalMediaPath(src)) || src);
   const bytes = await io.readBinaryFile(resolved);
   const fileName = baseNameOf(resolved) || "file";
+  if (src.startsWith("tau-resource:") || extensionOf(fileName) === "bin") {
+    const mimeType = resourceMimeFromBytes(bytes);
+    if (mimeType)
+      return {
+        bytes,
+        fileName: `${fileName.replace(/\.bin$/i, "")}.${MIME_TO_EXTENSION[mimeType] ?? mimeType.split("/")[1]}`,
+        mimeType,
+      };
+  }
   return { bytes, fileName, mimeType: mimeTypeOf(fileName) };
 };
 

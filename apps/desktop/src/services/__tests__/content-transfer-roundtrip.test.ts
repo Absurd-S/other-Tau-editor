@@ -129,11 +129,23 @@ vi.mock("electron", () => ({
   },
   app: { getPath: () => join(bridge.directory, "profile") },
 }));
+import { localResourceFixture } from "../../../src-electron/main/modules/__tests__/local-resource-fixture";
 vi.mock("../../../src-electron/main/modules/video-note-index-queue");
+vi.mock("../../../src-electron/main/modules/database", () => ({
+  default: {
+    commandConnection: (name: string) => ({ connectionId: `roundtrip-${name}` }),
+    importReplicaResource: (name: string, path: string, check: () => void) =>
+      localResourceFixture(
+        bridge.databases.get(name)!,
+        libraryRegistry.location(name).root
+      ).importFile(path, check),
+  },
+}));
 vi.mock("../../../src-electron/main/services/library-storage/request", async () => {
   const { libraryRegistry, libraryExecution } =
     await import("../../../src-electron/main/services/library-storage/host");
   return {
+    fileContextForEvent: () => ({ connectionId: `roundtrip-${bridge.active}` }),
     runLibraryRequest: (_event: unknown, task: () => unknown) => {
       const location = libraryRegistry.location(bridge.active);
       return libraryExecution.run(location.name, location.locationId, task);
@@ -320,15 +332,16 @@ it("正式 Markdown 导出和批量导入在独立库保留正文、契约和资
     refCount: 1,
     content: [
       { type: "paragraph", children: [{ text: "随包正文包外卡片" }] },
-      { type: "image", url: expect.stringContaining("~/.editor/resources/") },
+      { type: "image", url: expect.stringMatching(/^tau-resource:[a-f0-9]{64}$/) },
       { type: "historical-code", tauContract: retired.id, source: "保留自旧版插件的正文" },
     ],
   });
   const importedImage = copied!.content[1] as { url: string };
-  const destinationImage = resolveLibraryResourcePath(
-    importedImage.url,
-    resourceContextForLocation(libraryRegistry.location("destination.db"))
-  );
+  const destinationImage = await localResourceFixture(
+    destinationDb,
+    libraryRegistry.location("destination.db").root
+  ).resolve(importedImage.url);
+  if (!destinationImage) throw new Error("导入图片缺失");
   const destinationBytes = await readFile(destinationImage);
   expect(destinationBytes).toEqual(image);
   const sourceContractIds = original!.contracts!;

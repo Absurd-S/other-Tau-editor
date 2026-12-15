@@ -140,38 +140,41 @@ function remoteStore() {
   return { files, store };
 }
 
-it("退出后覆盖传输按接收库清单找回托管附件，原引用可读", async () => {
-  const { ReplicaResourceFiles } = await import("../database-replication/resource-files");
-  remoteStore();
-  const local = (db: Database.Database, root: string) =>
-    new ReplicaResourceFiles(
-      { driver: { db }, write: body => db.transaction(() => body(db))() },
-      path.join(root, "resources")
-    );
-  const source = mock.databases.get(mock.active);
-  if (!source) throw new Error("source missing");
-  const original = path.join(mock.root, "original");
-  const bytes = Buffer.from("offline attachment");
-  await writeFile(original, bytes);
-  const ref = await local(source, mock.root).importFile(original);
-  const mark = "INSERT INTO schema_meta VALUES('replica:exit','intent',0)";
-  source.exec(mark);
-  expect(await invoke("resource-sync:start", options)).toMatchObject({ ok: true });
-  const other = await createLibrary("B.db");
-  mock.active = "B.db";
-  const receiver = mock.databases.get(mock.active);
-  if (!receiver) throw new Error("receiver missing");
-  receiver.exec(mark);
-  const row = source.prepare("SELECT id,manifest FROM resource_blobs").get() as {
-    id: string;
-    manifest: string;
-  };
-  receiver.prepare("INSERT INTO resource_blobs VALUES(?,?)").run(row.id, row.manifest);
-  expect(await invoke("resource-sync:start", options)).toMatchObject({ ok: true });
-  const restored = await local(receiver, other.root).resolve(ref);
-  if (!restored) throw new Error("missing attachment");
-  expect(await readFile(restored)).toEqual(bytes);
-});
+it.each([false, true])(
+  "覆盖传输按接收库清单找回托管附件，原引用可读（曾退出增量同步 %s）",
+  async exited => {
+    const { ReplicaResourceFiles } = await import("../database-replication/resource-files");
+    remoteStore();
+    const local = (db: Database.Database, root: string) =>
+      new ReplicaResourceFiles(
+        { driver: { db }, write: body => db.transaction(() => body(db))() },
+        path.join(root, "resources")
+      );
+    const source = mock.databases.get(mock.active);
+    if (!source) throw new Error("source missing");
+    const original = path.join(mock.root, "original");
+    const bytes = Buffer.from("offline attachment");
+    await writeFile(original, bytes);
+    const ref = await local(source, mock.root).importFile(original);
+    const mark = "INSERT INTO schema_meta VALUES('replica:exit','intent',0)";
+    if (exited) source.exec(mark);
+    expect(await invoke("resource-sync:start", options)).toMatchObject({ ok: true });
+    const other = await createLibrary("B.db");
+    mock.active = "B.db";
+    const receiver = mock.databases.get(mock.active);
+    if (!receiver) throw new Error("receiver missing");
+    if (exited) receiver.exec(mark);
+    const row = source.prepare("SELECT id,manifest FROM resource_blobs").get() as {
+      id: string;
+      manifest: string;
+    };
+    receiver.prepare("INSERT INTO resource_blobs VALUES(?,?)").run(row.id, row.manifest);
+    expect(await invoke("resource-sync:start", options)).toMatchObject({ ok: true });
+    const restored = await local(receiver, other.root).resolve(ref);
+    if (!restored) throw new Error("missing attachment");
+    expect(await readFile(restored)).toEqual(bytes);
+  }
+);
 
 it("异常资源引用保留原因且不阻断其余上传，诊断不保存地址凭据", async () => {
   // 用户反馈中的旧引用曾让整轮资源同步在生成计划前退出。

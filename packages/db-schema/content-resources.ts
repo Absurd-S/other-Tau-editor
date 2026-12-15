@@ -33,6 +33,7 @@ export const BUILTIN_CONTENT_RESOURCES = {
   "video-screenshot": [{ path: "url", kind: "image", caption: "caption" }],
   audio: [{ path: "src", kind: "audio" }],
   video: [{ path: "src", kind: "video" }],
+  webview: [{ path: "url", kind: "file" }],
   "file-attachment": [
     { path: "filePath", kind: "file" },
     { path: "localFilePath", kind: "file" },
@@ -117,12 +118,18 @@ export interface ContentResourceSlot {
   field: string;
 }
 
+// 网页块的普通网址是导航目标，不能随附件下载或改写。
+function isRemoteWebview(node: object) {
+  const { type, url } = node as Record<string, unknown>;
+  return type === "webview" && typeof url === "string" && /^https?:\/\//i.test(url);
+}
+
 /** 按声明列出一个节点里的资源位置（不深入子节点） */
 export function contentResourceSlots(
   node: unknown,
   specs: readonly ContentResourceSpec[] | undefined
 ): ContentResourceSlot[] {
-  if (!specs?.length || !node || typeof node !== "object") return [];
+  if (!specs?.length || !node || typeof node !== "object" || isRemoteWebview(node)) return [];
   const slots: ContentResourceSlot[] = [];
   for (const spec of specs) {
     const segments = parsePath(spec.path);
@@ -197,7 +204,7 @@ export function mapNodeResources<T>(
   specs: readonly ContentResourceSpec[] | undefined,
   mapper: ContentResourceMapper
 ): T {
-  if (!specs?.length || !node || typeof node !== "object") return node;
+  if (!specs?.length || !node || typeof node !== "object" || isRemoteWebview(node)) return node;
   let result = node as unknown as Record<string, unknown>;
   for (const spec of specs) {
     // parsePath 基于 split(".")，产物恒非空，末段直接下标取

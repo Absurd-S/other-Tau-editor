@@ -5,7 +5,12 @@ import * as fileCommands from "@/commands/file";
 import { bindDatabaseCommands } from "@/services/command-context";
 import { resolveLibraryResourcePath, toLibraryResourceReference } from "@tau/shared/resource-path";
 import { extractAttachmentExtension } from "@tau/shared/file-attachment";
-import { getRemoteResourceMapping, rememberRemoteResource } from "@/commands/library-storage";
+import {
+  startLibraryResource,
+  finishLibraryResource,
+  getRemoteResourceMapping,
+  rememberRemoteResource,
+} from "@/commands/library-storage";
 import { v4 as uuid } from "uuid";
 import { isLocalMediaPath, resolveLocalMediaPath } from "./localMediaPath";
 import { writeBlobToLocalFile } from "@/services/chunkedSync";
@@ -121,7 +126,31 @@ export const remoteResourceToLocal = async (
   return resourcePath;
 };
 
+/** 业务仅持有内容引用。临时文件的生命周期止于宿主登记，不能由业务按引用删除。 */
 export const copyFileToLocal = async (
+  file: File,
+  input?: LibraryFileContext,
+  signal?: AbortSignal
+) => {
+  const context = input ?? (await captureLibraryFiles()).context;
+  signal?.throwIfAborted();
+  const stage = await startLibraryResource(context);
+  try {
+    await writeBlobToLocalFile(stage, file, context, signal);
+    signal?.throwIfAborted();
+  } catch (error) {
+    await finishLibraryResource(stage, null).catch(cleanup =>
+      console.warn("取消资源导入失败", cleanup)
+    );
+    throw error;
+  }
+  const reference = await finishLibraryResource(stage, file.size);
+  signal?.throwIfAborted();
+  return reference;
+};
+
+/** 共享会话由协作服务登记带文件名的原件，并按文档权限转换为协作地址。 */
+export const copyCollaborationFile = async (
   file: File,
   fileName = file.name,
   input?: LibraryFileContext

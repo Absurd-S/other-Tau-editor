@@ -155,6 +155,11 @@ export function DocumentBoardCanvas(props: Props) {
     </div>
   );
 }
+function hasSharedResources(client: WhiteboardDocumentClient) {
+  const remote = whiteboardRemoteSync(client);
+  return !!remote && remote.getSnapshot().phase !== "local";
+}
+
 function BoundDocumentCanvas({
   client,
   catalog,
@@ -210,7 +215,7 @@ function BoundDocumentCanvas({
         return uploadWhiteboardResource(
           client,
           new File([file.blob], file.name, { type: file.mime }),
-          { preserveOriginal: true }
+          { preserveOriginal: true, collaboration: hasSharedResources(client) }
         );
       },
       importResource: (reference, source) => {
@@ -320,7 +325,8 @@ function BoundDocumentCanvas({
           document={binding}
           presence={remoteSync ? { pageId, channel: remoteSync } : undefined}
           documentResources={{
-            upload: file => uploadWhiteboardResource(client, file),
+            upload: file =>
+              uploadWhiteboardResource(client, file, { collaboration: hasSharedResources(client) }),
             remoteResourceToLocal: async reference => {
               if (!client.leaseId) throw new Error("白板会话已关闭");
               return resolveWhiteboardDocumentResource(client.leaseId, reference);

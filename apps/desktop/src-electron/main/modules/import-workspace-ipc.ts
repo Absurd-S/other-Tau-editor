@@ -2,8 +2,8 @@ import type { NativeImportRequest } from "../../../shared/content-import-native"
 import { ipcMain, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
 import { ImportWorkspace, type AssetLocation } from "../services/import-workspace";
-import { runLibraryRequest } from "../services/library-storage/request";
-import { libraryExecution } from "../services/library-storage/host";
+import { fileContextForEvent, runLibraryRequest } from "../services/library-storage/request";
+import { libraryExecution, libraryRegistry } from "../services/library-storage/host";
 import {
   parseOnlineImportRequest,
   type OnlineImportRequest,
@@ -21,6 +21,7 @@ export function registerImportWorkspaces() {
       close: () => Promise<void>;
       name: string;
       locationId: string;
+      connectionId: string;
     }
   >();
   const session = (sender: WebContents, id: string) => {
@@ -36,7 +37,8 @@ export function registerImportWorkspaces() {
   ) => {
     const id = randomUUID();
     const location = libraryExecution.paths().location;
-    const work = new ImportWorkspace(path, online, location.root);
+    const { connectionId } = fileContextForEvent({ sender });
+    const work = new ImportWorkspace(path, online);
     const close = async () => {
       sender.removeListener("did-navigate", close);
       sender.removeListener("destroyed", close);
@@ -51,6 +53,7 @@ export function registerImportWorkspaces() {
       close,
       name: location.name,
       locationId: location.locationId,
+      connectionId,
     });
     sender.once("did-navigate", close);
     sender.once("destroyed", close);
@@ -158,10 +161,20 @@ export function registerImportWorkspaces() {
   );
   ipcMain.handle(
     "import:copy",
-    ({ sender }, id, location: AssetLocation, name, compress, version?: string) => {
+    ({ sender }, id, location: AssetLocation, _name, compress, version?: string) => {
       const entry = session(sender, id);
       return libraryExecution.run(entry.name, entry.locationId, () =>
-        entry.work.copyAsset(location, name, compress, version)
+        entry.work.copyAsset(location, compress, version, async file => {
+          const { default: database } = await import("./database");
+          const check = () => {
+            session(sender, id);
+            libraryRegistry.location(entry.name, entry.locationId);
+            if (database.commandConnection(entry.name).connectionId !== entry.connectionId)
+              throw new Error("导入期间原资料库已重连");
+          };
+          check();
+          return database.importReplicaResource(entry.name, file, check);
+        })
       );
     }
   );

@@ -550,12 +550,15 @@ export default class EbookTable {
     const context = { directory: dirname(db.name), home: os.homedir(), locationId: "local" };
     const rows = db
       .prepare(
-        `SELECT e.*, (SELECT COUNT(*) FROM ebook_annotations a WHERE a.book_id = e.id) AS annotation_count
-         FROM ebooks e ORDER BY e.create_time DESC`
+        `SELECT e.*,f.file_path AS resource_file_path, (SELECT COUNT(*) FROM ebook_annotations a WHERE a.book_id = e.id) AS annotation_count
+         FROM ebooks e LEFT JOIN resource_local_files f ON f.blob_id=substr(e.file_path,length(:prefix)+1) AND substr(e.file_path,1,length(:prefix))=:prefix ORDER BY e.create_time DESC`
       )
-      .all() as SqliteRow[];
+      .all({ prefix: RESOURCE_REFERENCE_PREFIX }) as SqliteRow[];
     return rows.map(row => {
       const parsed = this.parseEbook(row);
+      const local = parsed.filePath.startsWith(RESOURCE_REFERENCE_PREFIX)
+        ? String(row.resource_file_path ?? "")
+        : parsed.filePath;
       const coverExists = Boolean(parsed.coverPath && existsSync(parsed.coverPath));
       const coverVersion =
         coverExists && parsed.coverPath ? statSync(parsed.coverPath).mtimeMs : null;
@@ -565,8 +568,7 @@ export default class EbookTable {
         coverVersion,
         annotationCount: Number(row.annotation_count) || 0,
         fileMissing:
-          parsed.isLocal &&
-          (!parsed.filePath || !existsSync(resolveLibraryResourcePath(parsed.filePath, context))),
+          parsed.isLocal && (!local || !existsSync(resolveLibraryResourcePath(local, context))),
       };
     });
   }

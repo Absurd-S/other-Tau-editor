@@ -4,9 +4,7 @@
  * - 视频：检测已启用视频插件或直链视频、查重、在所选项目下创建 video_note + project_item，
  *   可选同步页面笔记草稿为视频笔记正文，并在 Tau 项目详情打开。
  */
-import { randomUUID } from "node:crypto";
-import { promises as fs } from "node:fs";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import type Database from "better-sqlite3";
 import {
   PDF_UPLOAD_MAX_BYTES,
@@ -26,7 +24,6 @@ import {
   type VideoOpenParams,
 } from "@tau/shared/browser-companion";
 import { assertContentNodes } from "@tau/plugins/content-input";
-import { toLibraryResourceReference } from "@tau/shared/resource-path";
 import type { IContent, VideoMetaInfo } from "@/types";
 import { EProjectItemType } from "@/types/project";
 import { buildOnlineVideoMeta } from "@/types/online-video";
@@ -201,44 +198,26 @@ export async function importPdf(raw: unknown): Promise<PdfImportResult> {
   }
   const location = libraryRegistry.location(dbName);
   const created = await libraryExecution.run(dbName, location.locationId, async () => {
-    let writtenAbsolutePath: string | undefined;
-    try {
-      let filePath = "";
-      const check = () => {
-        assertConnection(db, connectionId);
-        libraryRegistry.location(dbName, location.locationId);
-      };
-      if (replicaDatabaseProfile(db)) {
-        filePath = bytes
-          ? await prepareReplicaBytes(bytes, replicaFilePreparation(db, check))
-          : await preparePdfSnapshot(db, { url }, check);
-      } else if (bytes) {
-        const resourceDir = join(location.root, "resources");
-        await fs.mkdir(resourceDir, { recursive: true });
-        writtenAbsolutePath = join(resourceDir, `${randomUUID()}.pdf`);
-        await fs.writeFile(writtenAbsolutePath, bytes, { flag: "wx" });
-        filePath = toLibraryResourceReference(writtenAbsolutePath, location.root);
-      }
-      check();
-      return db.transaction(() =>
-        PdfTable.createPdf(db, {
-          fileName,
-          filePath,
-          isLocal: mode === "upload",
-          remoteUrl: url,
-          tags,
-          category: "",
-        })
-      )();
-    } catch (error) {
-      if (writtenAbsolutePath) {
-        await fs.unlink(writtenAbsolutePath).catch(cleanupError => {
-          if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT")
-            console.warn("[browser-companion] 清理未提交的 PDF 文件失败", cleanupError);
-        });
-      }
-      throw error;
-    }
+    const check = () => {
+      assertConnection(db, connectionId);
+      libraryRegistry.location(dbName, location.locationId);
+    };
+    const filePath = bytes
+      ? await prepareReplicaBytes(bytes, replicaFilePreparation(db, check))
+      : replicaDatabaseProfile(db)
+        ? await preparePdfSnapshot(db, { url }, check)
+        : "";
+    check();
+    return db.transaction(() =>
+      PdfTable.createPdf(db, {
+        fileName,
+        filePath,
+        isLocal: mode === "upload",
+        remoteUrl: url,
+        tags,
+        category: "",
+      })
+    )();
   });
 
   databaseModule.notifyExternalWrite("create-pdf", dbName);

@@ -1,3 +1,4 @@
+import { resourceMimeFromBytes } from "@tau/collaboration";
 import { readBinaryFile } from "@/commands";
 import type { EpubAsset, EpubChapter } from "@/types";
 import { resolveLocalMediaPath } from "@/utils/localMediaPath";
@@ -231,7 +232,7 @@ export const processEpubAssets = async (
 
         localPath = stripLtohProtocol(localPath);
         bytes = await dependencies.readBinaryFile(localPath);
-        mimeType = getImageMimeType(rawSrc);
+        mimeType = getImageMimeType(rawSrc, resourceMimeFromBytes(bytes));
       }
 
       const extension = getImageExtension(mimeType, rawSrc);

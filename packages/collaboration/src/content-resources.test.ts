@@ -29,6 +29,12 @@ const nodes = [
     ],
   },
   { type: "webview", url: "https://example.com", children: [{ type: "formatted", text: "" }] },
+  {
+    type: "webview",
+    sourceType: "local",
+    url: "tau-resource:" + "a".repeat(64),
+    children: [{ type: "formatted", text: "" }],
+  },
 ];
 
 describe("正文资源声明", () => {
@@ -37,12 +43,13 @@ describe("正文资源声明", () => {
       { url: "a.png", kind: "image" },
       { url: "a-crop.png", kind: "image" },
       { url: "b.png", kind: "image" },
+      { url: "tau-resource:" + "a".repeat(64), kind: "file" },
     ]);
   });
 
   it("不可变改写：只换声明的字段，未改动的分支保持原引用", () => {
     const mapped = mapContentResources(nodes, declarations, url =>
-      url === "a.png" ? "asset:a" : undefined
+      url === "a.png" || url === "https://example.com" ? "asset:a" : undefined
     );
     expect(mapped[0]).toMatchObject({ url: "asset:a", previewUrl: "a-crop.png" });
     const gallery = (mapped[1] as { children: { sections: { images: { url: string }[] }[] }[] })

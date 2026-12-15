@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { localResourceFixture } from "./local-resource-fixture";
 import { listArchivesForUrls } from "../browser-companion/clip-archives";
 import {
   validateClipStartParams,
@@ -60,6 +61,19 @@ vi.mock("../../services/library-storage/request", () => ({
 }));
 vi.mock("../database", () => ({
   default: {
+    get databases() {
+      return new Map([
+        ["A", env.db],
+        ["B", env.other],
+      ]);
+    },
+    replicaResourceContext: () => ({
+      directory: env.directory,
+      home: "/home",
+      locationId: "location",
+    }),
+    importReplicaResource: (_name: string, path: string, check: () => void) =>
+      localResourceFixture(env.db!, env.directory).importFile(path, check),
     getCurrentDatabase: () => (env.current === "A" ? env.db : env.other),
     notifyExternalWrite: vi.fn(),
     getDatabase: (name: string) => (name === "B" ? env.other : env.db),
@@ -201,8 +215,10 @@ it.each(["article", "card", "project", "notebook"] as const)(
     if (target === "notebook") {
       const resource = ResourceTable.getResourceById(db, archive.entityId);
       if (!resource?.markdownPath) throw new Error("missing saved markdown");
-      expect(readFileSync(join(env.directory, resource.markdownPath), "utf8")).toBe("updated");
-      expect(resource.originalPath).toBe(`~/.editor/${resource.markdownPath}`);
+      const saved = await localResourceFixture(db, env.directory).resolve(resource.markdownPath);
+      if (!saved) throw new Error("剪藏原件不可读");
+      expect(readFileSync(saved, "utf8")).toBe("updated");
+      expect(resource.originalPath).toBe(resource.markdownPath);
     } else {
       const contentId = update.contentId;
       if (!contentId) throw new Error("missing updated content");

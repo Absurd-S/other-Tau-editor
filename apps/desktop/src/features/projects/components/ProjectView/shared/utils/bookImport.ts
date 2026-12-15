@@ -31,7 +31,7 @@ export const importLocalPdf = async (): Promise<ImportLocalBookResult | null> =>
     type: config.mimeType,
   });
 
-  const storedPath = await copyFileToLocal(file, fileName, context);
+  const storedPath = await copyFileToLocal(file, context);
 
   return {
     fileName,

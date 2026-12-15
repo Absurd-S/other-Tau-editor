@@ -5,10 +5,7 @@
  * 移入资源目录并写回音频笔记；ffmpeg 不可用时保留原文件。下次打开时可恢复未结束的录音。
  */
 
-import {
-  prepareReplicaMediaInput,
-  prepareReplicaFileForDatabase,
-} from "./content-runtime/file-source-input";
+import { prepareReplicaFileForDatabase } from "./content-runtime/file-source-input";
 import { ipcMain, systemPreferences } from "electron";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -127,6 +124,7 @@ async function commit(sessionId: string, durationMs?: number) {
     const saved = current();
     await fs.rm(infoOf(sessionId), { force: true });
     await fs.rm(part, { force: true });
+    if (reference.startsWith("tau-resource:")) await fs.rm(output, { force: true });
     return saved;
   }
   try {
@@ -139,19 +137,14 @@ async function commit(sessionId: string, durationMs?: number) {
   try {
     if (databaseModule.getDatabase(info.database) !== db)
       throw new Error("录音所属资料库连接已变化");
-    const metaInfo = await prepareReplicaMediaInput(
-      db,
-      "audio_note_sources",
-      { type: "recording" as const, resourcePath },
-      () => {
-        if (databaseModule.getDatabase(info.database) !== db)
-          throw new Error("录音所属资料库连接已变化");
-      }
-    );
+    const reference = await prepareReplicaFileForDatabase(db, resourcePath, () => {
+      if (databaseModule.getDatabase(info.database) !== db)
+        throw new Error("录音所属资料库连接已变化");
+    });
     saved = db.transaction(() => {
       const note = AudioNoteTable.updateMeta(db, {
         id: info.audioNoteId,
-        metaInfo,
+        metaInfo: { type: "recording", resourcePath: reference },
       });
       return durationMs && durationMs > 0
         ? AudioNoteTable.updateDuration(db, { id: info.audioNoteId, durationMs })
@@ -163,6 +156,7 @@ async function commit(sessionId: string, durationMs?: number) {
   }
   await fs.rm(infoOf(sessionId), { force: true });
   await fs.rm(part, { force: true });
+  await fs.rm(output, { force: true });
   return saved;
 }
 

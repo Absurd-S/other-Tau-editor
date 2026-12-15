@@ -182,6 +182,38 @@ describe("导出包", () => {
     expect(encodeMarkdownPath("assets/my pic (1).png")).toBe("assets/my%20pic%20%281%29.png");
   });
 
+  it("导出托管原件按内容校验附件名和网页后缀，普通网页链接不下载", async () => {
+    const pdf = "tau-resource:" + "a".repeat(64);
+    const html = "tau-resource:" + "b".repeat(64);
+    const io = fakeIo({
+      [pdf]: new TextEncoder().encode("%PDF-1.7"),
+      [html]: new TextEncoder().encode("<p>正文</p>"),
+    });
+    const assets = await collectBundleAssets(
+      [
+        doc(
+          { type: "file-attachment", filePath: pdf, fileName: "报价单.pdf", children: [text("")] },
+          { type: "webview", url: html, sourceType: "local", children: [text("")] },
+          {
+            type: "webview",
+            url: "https://example.org",
+            sourceType: "remote",
+            children: [text("")],
+          }
+        ),
+      ],
+      {
+        io,
+        fetchRemote: async () => {
+          throw new Error("普通网址不应下载");
+        },
+      }
+    );
+    expect(assets.warnings).toEqual([]);
+    expect(assets.paths.get(pdf)).toBe("assets/报价单.pdf");
+    expect(assets.paths.get(html)).toMatch(/\.html$/);
+  });
+
   it("本机资源去重、同名改名、远程地址不入包、读取失败记警告", async () => {
     const io = fakeIo({
       "/home/me/x/a.png": new Uint8Array([1]),

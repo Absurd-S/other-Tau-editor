@@ -46,7 +46,7 @@ import { readPublishPlugins } from "../services/plugin-publish";
 import type { PluginRenderContext } from "@tau/plugins/rendering";
 import PathUtil from "../utils/PathUtil";
 import { libraryRegistry } from "../services/library-storage/host";
-import { resourceContextForLocation } from "../services/library-storage/resource-context";
+import { resourceContextForPublication } from "../services/library-storage/resource-context";
 import { basename } from "node:path";
 import type { ISiteMeta, PublishDataSource, PublishSelectionInput } from "./publish-site-generator";
 import {
@@ -415,7 +415,10 @@ class PublishModule implements Module {
       site,
       settings,
       resourceDeclarations: PluginElementResourcesTable.catalog(db),
-      resourceContext: resourceContextForLocation(libraryRegistry.location(basename(db.name))),
+      resourceContext: resourceContextForPublication(
+        db,
+        libraryRegistry.location(basename(db.name))
+      ),
       plugins: editorContext
         ? await readPublishPlugins(join(PathUtil.getAppDir(), "plugins"), editorContext)
         : undefined,

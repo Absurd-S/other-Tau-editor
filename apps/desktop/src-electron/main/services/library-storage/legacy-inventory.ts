@@ -162,6 +162,12 @@ export async function collectLegacyLibraryInventory(
     if (relative) direct.add(relative);
   }
   for (const relative of direct) await add(relative, true);
+  // 覆盖同步收到的平铺原件在第一次打开前还没有本机回执。
+  for (const id of references.managedIds) {
+    const blob = path.join("resources", "blobs", id + ".bin");
+    if (!files.has(blob) && !(await add(blob)))
+      await add(path.join("resources", "tau-blob-" + id + ".bin"));
+  }
   for (const relative of caches) {
     if (!(await add(relative))) continue;
     const raw: unknown = JSON.parse(await fs.readFile(path.join(location.root, relative), "utf8"));

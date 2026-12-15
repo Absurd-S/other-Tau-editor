@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { extname, isAbsolute, relative } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { extname, isAbsolute, relative, join } from "node:path";
 import {
   BUILTIN_CONTENT_RESOURCES,
   mapContentResources,
@@ -8,7 +8,10 @@ import {
   type ContentResourceDeclarations,
 } from "@tau/db-schema/content-resources";
 import type { ContentRef, PublishedData } from "@tau/plugins/publish-data";
-import { resolveLibraryResourcePath, type LibraryResourceContext } from "@tau/shared/resource-path";
+import type { PublicationResourceContext } from "../services/library-storage/resource-context";
+import { resourceMimeFromBytes } from "@tau/collaboration";
+import { resourceReferenceId, RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
+import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
 import type { IPublishFile, PublishImageWarning } from "@/types/publish";
 import PathUtil from "../utils/PathUtil";
 import { isServableStaticPath } from "./server-access";
@@ -27,7 +30,14 @@ const IMAGE_EXTENSIONS = new Set([
   ".apng",
 ]);
 
-export function localImagePath(source: string, input?: LibraryResourceContext): string | null {
+export function localImagePath(source: string, input?: PublicationResourceContext): string | null {
+  if (source.startsWith(RESOURCE_REFERENCE_PREFIX)) {
+    const id = resourceReferenceId(source);
+    if (!input?.localResourceIds?.has(id)) throw new Error("图片原件尚未下载");
+    const file = join(realpathSync(input.directory), "resources", "blobs", id + ".bin");
+    if (relative(file, realpathSync(file))) throw new Error("图片原件路径无效");
+    return file;
+  }
   const context = input ?? {
     directory: PathUtil.getAppDir(),
     home: PathUtil.getHomeDir(),
@@ -88,7 +98,7 @@ export class PublishImages {
   constructor(
     private readonly basePath: string,
     declarations: ContentResourceDeclarations = {},
-    private readonly resourceContext?: LibraryResourceContext
+    private readonly resourceContext?: PublicationResourceContext
   ) {
     this.declarations = mergeContentResources(declarations, BUILTIN_CONTENT_RESOURCES);
   }
@@ -117,12 +127,17 @@ export class PublishImages {
         try {
           const localPath = localImagePath(source, this.resourceContext);
           if (localPath === null) return undefined;
-          const extension = extname(localPath)
+          const content = readLocalImage(localPath);
+          let extension = extname(localPath)
             .toLowerCase()
             .replace(/^\.jpeg$/, ".jpg");
+          if (extension === ".bin") {
+            const mime = resourceMimeFromBytes(content);
+            if (mime?.startsWith("image/"))
+              extension = mime === "image/jpeg" ? ".jpg" : "." + mime.slice(6);
+          }
           if (!IMAGE_EXTENSIONS.has(extension))
             throw new Error("无法识别本地图片格式，请重新选择图片");
-          const content = readLocalImage(localPath);
           if (!content.length) throw new Error("本地图片文件为空");
           const hash = createHash("sha256").update(content).digest("hex");
           let file = this.output.get(hash);

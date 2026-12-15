@@ -22,7 +22,6 @@ import {
   getPdfIndexStatuses,
   getPdfLibrary,
   importPdf,
-  removeFile,
   removePdf,
   batchUpdatePdfs,
   deleteUnifiedEbookTag,
@@ -295,7 +294,7 @@ export function usePdfActions() {
     upload: boolean,
     context: LibraryFileContext
   ) => {
-    const bound = bindDatabaseCommands({ importPdf, savePdfThumbnail, removeFile }, context);
+    const bound = bindDatabaseCommands({ importPdf, savePdfThumbnail }, context);
     const inspected = await inspectPdfForImport(bytes);
     const embedded = sanitizePdfMetadata(inspected.metadata, file.name);
     let remoteUrl = "";
@@ -311,7 +310,7 @@ export function usePdfActions() {
       if (!remoteUrl)
         toast.warning(pdfText("feedback.localAfterUploadFailure", { name: pdfValue(file.name) }));
     }
-    const filePath = remoteUrl ? "" : await copyFileToLocal(file, file.name, context);
+    const filePath = remoteUrl ? "" : await copyFileToLocal(file, context);
     const result = await bound.importPdf({
       fileName: file.name,
       filePath,
@@ -324,13 +323,6 @@ export function usePdfActions() {
       contentHash: hash,
     });
     const { pdf, created } = result;
-    if (!created && filePath && filePath !== pdf.filePath) {
-      try {
-        await bound.removeFile(await resolveLocalMediaPath(filePath, context));
-      } catch (error) {
-        console.warn("[pdfs] 清理重复导入的临时文件失败", error);
-      }
-    }
     if (created && inspected.image && inspected.pageCount != null) {
       try {
         await bound.savePdfThumbnail(pdf.id, inspected.image, inspected.pageCount, {

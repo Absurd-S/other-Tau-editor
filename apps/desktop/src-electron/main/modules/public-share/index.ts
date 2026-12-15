@@ -18,7 +18,7 @@ import {
   libraryRequestHandler,
 } from "../../services/library-storage/request";
 import { libraryRegistry } from "../../services/library-storage/host";
-import { resourceContextForLocation } from "../../services/library-storage/resource-context";
+import { resourceContextForPublication } from "../../services/library-storage/resource-context";
 import { readPublishPlugins } from "../../services/plugin-publish";
 import { PluginUpdates } from "../../services/plugin-updates";
 import CardTable from "../tables/card";
@@ -151,7 +151,7 @@ async function snapshotContext(
   return {
     content: resolve(entity.content as Descendant[]),
     declarations: PluginElementResourcesTable.catalog(db),
-    resourceContext: resourceContextForLocation(libraryRegistry.location(basename(db.name))),
+    resourceContext: resourceContextForPublication(db, libraryRegistry.location(basename(db.name))),
     builtinTypes: published?.builtinTypes ?? [],
     plugins: (published?.plugins ?? []).map(plugin => {
       const source = sources[plugin.artifact.manifest.id];

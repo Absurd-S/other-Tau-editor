@@ -3,7 +3,7 @@ import { copyJson } from "@tau/plugins/host";
 import useSettingStore, { EImageBed } from "@/stores/useSettingStore";
 import { compressImage } from "@/commands/file";
 import { uploadPluginResource } from "@/commands/plugin-local";
-import { copyFileToLocal } from "@/utils/resouce";
+import { copyFileToLocal, copyCollaborationFile } from "@/utils/resouce";
 import { splitUploadName, uniqueUploadName, UploadPluginError } from "@/services/resource-upload";
 import { captureLibraryFiles } from "@/services/library-files";
 import type { LibraryFileContext } from "@/commands/contracts/library-storage";
@@ -12,7 +12,7 @@ export const uploadResource = async (
   file: File,
   signal?: AbortSignal,
   input?: LibraryFileContext,
-  options: { compress?: boolean } = {}
+  options: { compress?: boolean; collaboration?: boolean } = {}
 ): Promise<string> => {
   signal?.throwIfAborted();
   // 固定本次目标与配置，压缩期间切换设置不会把文件发往另一个存储。
@@ -42,10 +42,11 @@ export const uploadResource = async (
       console.error("图片压缩失败，使用原始文件", error);
     }
   }
-  const name = uniqueUploadName(processedFile.name);
   signal?.throwIfAborted();
   if (imageBed.active === EImageBed.Local) {
-    const path = await copyFileToLocal(processedFile, name, local?.context);
+    const path = options.collaboration
+      ? await copyCollaborationFile(processedFile, processedFile.name, local?.context)
+      : await copyFileToLocal(processedFile, local?.context, signal);
     signal?.throwIfAborted();
     return path;
   }
@@ -55,7 +56,7 @@ export const uploadResource = async (
       pluginId,
       config,
       file: {
-        name,
+        name: uniqueUploadName(processedFile.name),
         mimeType: processedFile.type,
         content: new Uint8Array(await processedFile.arrayBuffer()),
       },

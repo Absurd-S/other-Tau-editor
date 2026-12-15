@@ -38,13 +38,8 @@ struct ProcessedUploadFile {
 }
 
 #[derive(Debug, Clone)]
-struct LocalConfig {
-    path: String,
-}
-
-#[derive(Debug, Clone)]
 enum ResourceProvider {
-    Local(LocalConfig),
+    Local(crate::library_resources::ResourceScope),
     Plugin(crate::plugin_provider::PluginProvider),
     Collaboration(crate::collaboration_assets::AssetContext),
 }
@@ -67,40 +62,6 @@ fn normalized_file_name(input: &str) -> String {
         "resource.bin".to_string()
     } else {
         trimmed.replace('\\', "/")
-    }
-}
-
-fn sanitize_local_path(path: &str) -> String {
-    let mut normalized = path.trim().replace('\\', "/");
-    normalized = normalized.trim_matches('/').to_string();
-
-    if normalized == ".editor" {
-        return "resources".to_string();
-    }
-    if let Some(stripped) = normalized.strip_prefix(".editor/") {
-        normalized = stripped.to_string();
-    }
-
-    if normalized.is_empty() {
-        return "resources".to_string();
-    }
-
-    let mut segments = Vec::new();
-    for segment in normalized.split('/') {
-        let item = segment.trim();
-        if item.is_empty() {
-            continue;
-        }
-        if item == "." || item == ".." || item.contains(':') {
-            return "resources".to_string();
-        }
-        segments.push(item);
-    }
-
-    if segments.is_empty() {
-        "resources".to_string()
-    } else {
-        segments.join("/")
     }
 }
 
@@ -227,9 +188,10 @@ fn parse_resource_provider(
     active: &str,
 ) -> Result<ResourceProvider, AppError> {
     if active == "local" {
-        return Ok(ResourceProvider::Local(LocalConfig {
-            path: sanitize_local_path(&as_string(setting.pointer("/imageBed/local/path"))),
-        }));
+        let name = crate::setting::get_active_database_name(setting);
+        return crate::library_resources::capture_resource_scope(app, &name)
+            .map(ResourceProvider::Local)
+            .map_err(|error| AppError::new("RESOURCE_WRITE_FAILED", error));
     }
     let selected = if active == "plugin" {
         None
@@ -239,37 +201,6 @@ fn parse_resource_provider(
     crate::plugin_provider::PluginProvider::from_setting(app, setting, "imageBed", selected)
         .map(ResourceProvider::Plugin)
         .map_err(|error| AppError::new("RESOURCE_CONFIG_MISSING", error))
-}
-
-fn upload_to_local(
-    app: &AppHandle,
-    config: &LocalConfig,
-    object_name: &str,
-    content: &[u8],
-) -> Result<String, AppError> {
-    let app_dir = resolve_app_dir(app).map_err(|e| {
-        AppError::new(
-            "RESOURCE_WRITE_FAILED",
-            format!("解析本地资源目录失败: {e}"),
-        )
-    })?;
-    let local_path = sanitize_local_path(&config.path);
-    let resource_dir = app_dir.join(&local_path);
-    fs::create_dir_all(&resource_dir).map_err(|e| {
-        AppError::new(
-            "RESOURCE_WRITE_FAILED",
-            format!("创建本地资源目录失败: {e}"),
-        )
-    })?;
-    let target_path = resource_dir.join(object_name);
-    fs::write(&target_path, content).map_err(|e| {
-        AppError::new(
-            "RESOURCE_WRITE_FAILED",
-            format!("写入本地资源文件失败: {e}"),
-        )
-    })?;
-
-    Ok(format!("~/.editor/{local_path}/{object_name}"))
 }
 
 struct UploadInput {
@@ -432,7 +363,7 @@ pub async fn upload_resource(
     store_file(&app, provider, &file.path, &file_name, &mime_type).await
 }
 
-/// 按路径写入资源：本地复制、插件流式上传、协作入队，不把文件整段读进内存
+/// 本地登记、插件流式上传、协作入队均通过文件路径传递原件。
 async fn store_file(
     app: &AppHandle,
     provider: ResourceProvider,
@@ -442,12 +373,8 @@ async fn store_file(
 ) -> Result<String, String> {
     let object_name = build_object_name(file_name);
     match provider {
-        ResourceProvider::Local(config) => {
-            let local_path = sanitize_local_path(&config.path);
-            let directory = resolve_app_dir(app)?.join(&local_path);
-            fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-            fs::copy(path, directory.join(&object_name)).map_err(|e| e.to_string())?;
-            Ok(format!("~/.editor/{local_path}/{object_name}"))
+        ResourceProvider::Local(scope) => {
+            crate::library_resources::import_owned_file(app, scope, path).await
         }
         ResourceProvider::Plugin(plugin) => {
             plugin
@@ -513,26 +440,7 @@ pub(crate) fn active_provider_is_plugin(app: &AppHandle) -> Result<bool, String>
     ))
 }
 
-async fn upload_with_provider(
-    app: &AppHandle,
-    provider: &ResourceProvider,
-    name: &str,
-    file: &ProcessedUploadFile,
-) -> Result<String, AppError> {
-    match provider {
-        ResourceProvider::Local(config) => upload_to_local(app, config, name, &file.bytes),
-        ResourceProvider::Plugin(plugin) => plugin
-            .upload_resource(name, &file.mime_type, &file.bytes)
-            .await
-            .map_err(|error| AppError::new("RESOURCE_UPLOAD_FAILED", error)),
-        ResourceProvider::Collaboration(_) => Err(AppError::new(
-            "RESOURCE_UPLOAD_FAILED",
-            "协作上传不能用作常规图床",
-        )),
-    }
-}
-
-pub(crate) async fn upload_owned_resource(
+pub(crate) async fn store_collaboration_asset(
     app: &AppHandle,
     _window: &WebviewWindow,
     path: &Path,
@@ -542,12 +450,17 @@ pub(crate) async fn upload_owned_resource(
     let setting = load_or_init_setting(app)?;
     let token =
         crate::plugin_transport::host_token(&crate::setting::get_active_database_name(&setting))?;
-    let provider = parse_resource_provider(
-        app,
-        &setting,
-        &as_string(setting.pointer("/imageBed/active")),
-    )
-    .map_err(format_error)?;
+    let active = as_string(setting.pointer("/imageBed/active"));
+    let plugin = if active == "local" {
+        None
+    } else {
+        let ResourceProvider::Plugin(plugin) =
+            parse_resource_provider(app, &setting, &active).map_err(format_error)?
+        else {
+            return Err("协作资产存储配置无效".into());
+        };
+        Some(plugin)
+    };
     let compress =
         as_bool(setting.pointer("/imageBed/enableCompression")) && compression_fits_memory(path);
     let memory = crate::plugin_files::memory_permit().await?;
@@ -562,14 +475,22 @@ pub(crate) async fn upload_owned_resource(
     .map_err(|e| e.to_string())??;
     drop(memory);
     with_host(&token, || Ok(()))?;
-    let result = upload_with_provider(
-        app,
-        &provider,
-        &build_object_name(&processed.file_name),
-        &processed,
-    )
-    .await
-    .map_err(format_error)?;
+    let result = if let Some(plugin) = plugin {
+        plugin
+            .upload_resource(
+                &build_object_name(&processed.file_name),
+                &processed.mime_type,
+                &processed.bytes,
+            )
+            .await
+            .map_err(|error| format!("RESOURCE_UPLOAD_FAILED:{error}"))?
+    } else {
+        crate::collaboration_assets::save_collaboration_copy(
+            app,
+            &processed.bytes,
+            &processed.mime_type,
+        )?
+    };
     with_host(&token, || Ok(()))?;
     Ok(result)
 }
@@ -617,12 +538,12 @@ pub async fn resource_upload_test(
     let setting = load_or_init_setting(&app)
         .map_err(|e| format!("SETTING_INVALID:读取 setting.json 失败: {e}"))?;
     let parsed = parse_resource_provider(&app, &setting, &provider).map_err(format_error)?;
-    if matches!(parsed, ResourceProvider::Local(_)) {
+    let ResourceProvider::Plugin(plugin) = parsed else {
         return Err(format_error(AppError::new(
             "RESOURCE_CONFIG_MISSING",
             "保存在本机无需测试",
         )));
-    }
+    };
     let file = ProcessedUploadFile {
         file_name: UPLOAD_TEST_OBJECT_NAME.to_string(),
         mime_type: "image/png".to_string(),
@@ -630,9 +551,10 @@ pub async fn resource_upload_test(
     };
     let started = Instant::now();
     let name = build_object_name(UPLOAD_TEST_OBJECT_NAME);
-    let url = upload_with_provider(&app, &parsed, &name, &file)
+    let url = plugin
+        .upload_resource(&name, &file.mime_type, &file.bytes)
         .await
-        .map_err(format_error)?;
+        .map_err(|error| format!("RESOURCE_UPLOAD_FAILED:{error}"))?;
     let readable = is_url_readable(&url).await;
     Ok(UploadTestResponse {
         url,
@@ -693,7 +615,11 @@ pub async fn read_image_resource(
                 path.trim().trim_start_matches('/')
             })
         });
-        let path = if let Some(rel) = normalized {
+        let path = if path.trim().starts_with("tau-resource:") {
+            let scope = crate::library_resources::capture_resource_scope(&app, &database)?;
+            crate::library_resources::resolve_local_file(&app, &scope, path.trim())?
+                .ok_or("RESOURCE_PENDING: 图片原件尚未下载")?
+        } else if let Some(rel) = normalized {
             root.join(rel)
         } else {
             let p = Path::new(path.trim());

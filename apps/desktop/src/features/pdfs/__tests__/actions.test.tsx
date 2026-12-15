@@ -96,8 +96,8 @@ vi.mock("@/stores/useSettingStore", () => ({
 vi.mock("@/stores/useGlobalStateStore", () => ({ default: vi.fn() }));
 vi.mock("@/utils", () => ({ remoteResourceToLocal: vi.fn() }));
 vi.mock("@/utils/resouce", () => ({
-  copyFileToLocal: async (_file: File, name: string, context: LibraryFileContext) =>
-    `${context.directory}/resources/${name}`,
+  copyFileToLocal: async (file: File, context: LibraryFileContext) =>
+    `${context.directory}/resources/${file.name}`,
 }));
 vi.mock("../thumbnails", () => ({
   saveThumbnailFromBytes: vi.fn(),

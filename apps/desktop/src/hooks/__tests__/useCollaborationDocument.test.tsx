@@ -290,7 +290,9 @@ it.each(["local", "shared"] as const)(
       arrayBuffer: async () => bytes.buffer,
     });
     await expect(current!.binding!.uploadResource(file)).resolves.toBe(uploaded);
-    expect(host.upload).toHaveBeenCalledWith(file);
+    if (mode === "local") expect(host.upload).toHaveBeenCalledWith(file);
+    else
+      expect(host.upload).toHaveBeenCalledWith(file, undefined, undefined, { collaboration: true });
     expect(host.prepareResource).toHaveBeenCalledWith(current!.binding!.viewId, uploaded);
 
     await act(async () => current!.binding!.doc.getText("title").insert(0, "未送达"));

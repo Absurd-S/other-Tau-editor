@@ -1853,7 +1853,7 @@ export function EbookReader({
                     const fileObj = new File([blob], `ebook-fig-${Date.now()}.${ext}`, {
                       type: blob.type || "image/png",
                     });
-                    const savedPath = await copyFileToLocal(fileObj, fileObj.name, context);
+                    const savedPath = await copyFileToLocal(fileObj, context);
                     action.assertActive();
                     const ok = await dockTarget.insertEbookExcerpt?.({
                       bookId: book.id,

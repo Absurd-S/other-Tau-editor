@@ -484,7 +484,7 @@ async fn prepare(
                 None,
             );
         }
-        let saved = crate::resource_upload::upload_owned_resource(
+        let saved = crate::resource_upload::store_collaboration_asset(
             app,
             window,
             &file.path,
@@ -702,6 +702,19 @@ async fn resolve(
     Ok(path)
 }
 
+// 共享正文可在原资料库关闭时补存，协作资产不绑定当前活动库。
+pub(crate) fn save_collaboration_copy(
+    app: &AppHandle,
+    bytes: &[u8],
+    mime: &str,
+) -> Result<String, String> {
+    let name = format!("{:x}.{}", Sha256::digest(bytes), image_extension(mime));
+    let directory = resolve_app_dir(app)?.join("resources/collaboration");
+    fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    fs::write(directory.join(&name), bytes).map_err(|e| e.to_string())?;
+    Ok(format!("~/.editor/resources/collaboration/{name}"))
+}
+
 async fn localize(
     app: &AppHandle,
     window: &WebviewWindow,
@@ -745,7 +758,7 @@ async fn localize(
     let saved = if resource.mime.starts_with("image/")
         && session_role(app, context)?.as_deref() == Some("owner")
     {
-        crate::resource_upload::upload_owned_resource(
+        crate::resource_upload::store_collaboration_asset(
             app,
             window,
             &path,
@@ -757,15 +770,7 @@ async fn localize(
         return Ok(path.to_string_lossy().into_owned());
     } else {
         let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-        let name = format!(
-            "{:x}.{}",
-            Sha256::digest(&bytes),
-            path.extension().and_then(|v| v.to_str()).unwrap_or("bin")
-        );
-        let directory = resolve_app_dir(app)?.join("resources/collaboration");
-        fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-        fs::write(directory.join(&name), bytes).map_err(|e| e.to_string())?;
-        format!("~/.editor/resources/collaboration/{name}")
+        save_collaboration_copy(app, &bytes, &resource.mime)?
     };
     if !persistent_reference(app, &saved) {
         return Err("图片尚未保存到持久存储".into());

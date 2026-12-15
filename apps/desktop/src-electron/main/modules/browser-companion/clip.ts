@@ -310,7 +310,10 @@ export class ClipRendererBridge {
       if (!result || typeof result.url !== "string") throw new Error("图片存储未返回有效地址");
       if (result.url.startsWith("~/.editor/"))
         resolveLibraryResourcePath(result.url, entry.context);
-      else if (!["http:", "https:"].includes(new URL(result.url).protocol))
+      else if (
+        !/^tau-resource:[a-f0-9]{64}$/.test(result.url) &&
+        !["http:", "https:"].includes(new URL(result.url).protocol)
+      )
         throw new Error("图片存储地址协议无效");
       entry.urls.add(result.url);
       return result;

@@ -13,7 +13,7 @@ import {
   type ContentResourceDeclarations,
   type ContentResourceKind,
 } from "@tau/db-schema/content-resources";
-import type { LibraryResourceContext } from "@tau/shared/resource-path";
+import type { PublicationResourceContext } from "../../services/library-storage/resource-context";
 import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
 import { PUBLISHED_HOST_ELEMENT_TYPES } from "@tau/plugins/publish-data";
 import {
@@ -52,7 +52,7 @@ export interface ShareSnapshotInput {
   /** 已解析过站内引用的 Slate 正文（不会被修改）。 */
   content: readonly unknown[];
   declarations?: ContentResourceDeclarations;
-  resourceContext?: LibraryResourceContext;
+  resourceContext?: PublicationResourceContext;
   builtinTypes?: readonly string[];
   plugins: readonly SharePluginCandidate[];
   /** 决定上传构建产物的本地扩展 ID；不在其中的本地扩展块替换为占位。 */
@@ -126,7 +126,7 @@ const DATA_OR_PROTOCOL_RELATIVE = /^(?:data:|\/\/)/i;
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const LOCAL_SERVER_PORT = "24678";
 /** 本机文件协议与 Windows 盘符路径按本地文件处理，其他协议（mailto: 等）原样保留。 */
-const LOCAL_PROTOCOL = /^(?:file:|ltoh:|[a-z]:[\\/])/i;
+const LOCAL_PROTOCOL = /^(?:tau-resource:|file:|ltoh:|[a-z]:[\\/])/i;
 
 const startsWith = (bytes: Uint8Array, signature: readonly number[], at = 0) =>
   bytes.length >= at + signature.length &&
@@ -144,6 +144,7 @@ export function sniffImageType(bytes: Uint8Array): ShareImageType | null {
 }
 
 function labelOf(url: string): string {
+  if (url.startsWith("tau-resource:")) return "本地附件";
   const raw = url.split(/[?#]/)[0];
   let name = basename(raw.replace(/\\/g, "/")) || raw;
   try {
@@ -263,7 +264,11 @@ export async function buildShareSnapshot(input: ShareSnapshotInput): Promise<Bui
       let size: number | null = null;
       try {
         if (input.resourceContext)
-          size = statSync(resolveLibraryResourcePath(source, input.resourceContext)).size;
+          size = statSync(
+            source.startsWith("tau-resource:")
+              ? localImagePath(source, input.resourceContext)!
+              : resolveLibraryResourcePath(source, input.resourceContext)
+          ).size;
       } catch {
         // 读不到时只显示名称
       }

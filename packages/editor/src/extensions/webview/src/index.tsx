@@ -1,3 +1,4 @@
+import { BUILTIN_CONTENT_RESOURCES } from "@tau/db-schema/content-resources";
 import { defineElement, defineExtension, type ElementRenderProps } from "@tau/editor/api";
 import { editorT } from "../../../i18n-runtime";
 import type { WebviewElement } from "./types";
@@ -12,6 +13,7 @@ const webviewExtension = defineExtension({
   elements: [
     defineElement<WebviewElement>({
       type: "webview",
+      resources: BUILTIN_CONTENT_RESOURCES.webview,
       dataVersion: 1,
       kind: "block",
       isVoid: true,

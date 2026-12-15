@@ -58,7 +58,7 @@ fn share_resource_resolver<'a>(
         expected_generation: scope.generation.clone(),
         expected_source_id: Some(source_id.to_owned()),
     };
-    move |reference| crate::library_resources::resolve_for_share(app, &scope, reference)
+    move |reference| crate::library_resources::resolve_local_file(app, &scope, reference)
 }
 
 fn scoped_source_id(app: &AppHandle, scope: &ShareScope, expected: &str) -> Result<String, String> {

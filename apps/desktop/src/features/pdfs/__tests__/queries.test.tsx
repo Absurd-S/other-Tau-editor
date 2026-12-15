@@ -105,6 +105,15 @@ vi.mock("@/commands/file", () => ({
   },
 }));
 vi.mock("@/commands/library-storage", () => ({
+  startLibraryResource: async () => "/tmp/staged",
+  finishLibraryResource: async (stage: string, size: number | null) => {
+    const data = boundary.files.get(stage);
+    boundary.files.delete(stage);
+    if (!data || data.length !== size) throw new Error("原件缺失");
+    const hash = "a".repeat(64);
+    boundary.files.set(`/home/test/.editor/resources/blobs/${hash}.bin`, data);
+    return "tau-resource:" + hash;
+  },
   readLibraryFileContext: async () => ({
     directory: "/home/test/.editor",
     home: "/home/test",
@@ -497,7 +506,7 @@ it("前一份文件处理完成前不读取后一份文件，预读失败也不�
   expect(saved.fileName).toBe("second.pdf");
 });
 
-it("并发请求被主进程判为重复时保留原文件并清理本次多复制的文件", async () => {
+it("并发请求判为重复时保留原文件和其他引用持有的托管原件，清除暂存", async () => {
   const original: Pdf = {
     id: 7,
     tags: ["课程"],
@@ -516,7 +525,10 @@ it("并发请求被主进程判为重复时保留原文件并清理本次多复�
     false
   );
   expect(result).toEqual({ createdIds: [], added: 0, merged: 1 });
-  expect([...boundary.files.entries()]).toEqual([[original.filePath, bytes]]);
+  expect(boundary.files.get(original.filePath)).toEqual(bytes);
+  const input = boundary.import.mock.calls[0][0];
+  expect(boundary.files.get(await resolvePdfPath({ ...original, ...input }))).toEqual(bytes);
+  expect(boundary.files.has("/tmp/staged")).toBe(false);
 });
 
 it.each(["fixture", "fixture.db"])(

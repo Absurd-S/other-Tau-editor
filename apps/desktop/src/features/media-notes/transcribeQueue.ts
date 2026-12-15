@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { toast } from "@tau/ui";
-import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
+import { resolveLocalMediaPath } from "@/utils/localMediaPath";
 import { mediaNoteT } from "@/components/MediaNote/binding";
 import { getMediaNoteEntry, saveMediaNoteTranscriptIfEmpty } from "@/commands/media-note";
 import {
@@ -132,8 +132,14 @@ async function pumpQueue() {
             if (entry.sourceKind === "recording") {
               const context = await commands.readLibraryFileContext(scope);
               const resourcePath = (entry.metaInfo as { resourcePath?: string }).resourcePath;
-              audioPath = resourcePath ? resolveLibraryResourcePath(resourcePath, context) : "";
+              audioPath = resourcePath ? await resolveLocalMediaPath(resourcePath, context) : "";
             } else if (entry.sourceKind !== "local" || entry.sourceMissing) audioPath = "";
+            else if (audioPath?.startsWith("tau-resource:")) {
+              audioPath = await resolveLocalMediaPath(
+                audioPath,
+                await commands.readLibraryFileContext(scope)
+              );
+            }
             if (!audioPath) throw new Error(mediaNoteT("library.transcribe.noLocalSource"));
             if (entry.kind === "video") {
               const extracted = await commands.extractAudioFromVideo(audioPath);

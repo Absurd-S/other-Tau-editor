@@ -5,7 +5,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
+import { resolveLocalMediaPath } from "@/utils/localMediaPath";
 import { convertFileSrc } from "@/commands/file";
 import { getAudioPeaks } from "@/commands/audio-peaks";
 import { saveMediaNoteCover } from "@/commands/media-note";
@@ -287,7 +287,10 @@ export function useAudioCardPeaks(entry: MediaNoteEntry) {
         const resourcePath = (entry.metaInfo as { resourcePath?: string }).resourcePath;
         if (!resourcePath) return;
         const context = await readLibraryFileContext({ databaseName: db, connectionId });
-        localPath = resolveLibraryResourcePath(resourcePath, context);
+        localPath = await resolveLocalMediaPath(resourcePath, context);
+      } else if (localPath?.startsWith("tau-resource:")) {
+        const context = await readLibraryFileContext({ databaseName: db, connectionId });
+        localPath = await resolveLocalMediaPath(localPath, context);
       }
       if (cancelled || !localPath) return;
       const result = await getAudioPeaks(localPath);

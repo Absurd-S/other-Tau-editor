@@ -19,9 +19,14 @@ type SavedImages = { source: string; images: Image[]; pending: boolean };
 
 function imageUrls(markdown: string) {
   const urls = new Set<string>();
-  if (markdown.includes("~/.editor/resources/")) {
+  if (markdown.includes("~/.editor/resources/") || markdown.includes(RESOURCE_REFERENCE_PREFIX)) {
     const visit = (node: { type: string; url?: string; children?: (typeof node)[] }) => {
-      if (node.type === "image" && node.url && clipImage.test(node.url)) urls.add(node.url);
+      if (
+        node.type === "image" &&
+        node.url &&
+        (clipImage.test(node.url) || /^tau-resource:[a-f0-9]{64}$/.test(node.url))
+      )
+        urls.add(node.url);
       node.children?.forEach(visit);
     };
     visit(parser.parse(markdown));
@@ -43,6 +48,14 @@ export async function prepareNotebookImages(
   let pending = false;
   for (const url of imageUrls(markdown)) {
     if (known.has(url) || (uploaded && !uploaded.has(url))) continue;
+    if (url.startsWith(RESOURCE_REFERENCE_PREFIX)) {
+      const id = resourceReferenceId(url);
+      if (!db.prepare("SELECT 1 FROM resource_blobs WHERE id=?").get(id)) {
+        if (uploaded) throw new Error("剪藏图片清单不存在");
+        pending = true;
+      } else images.push({ url, id });
+      continue;
+    }
     const path = preparation.localPath(url);
     if (!path) continue;
     try {
@@ -78,7 +91,10 @@ function saved(row: ClipRow): SavedImages | undefined {
   if (value?.source !== row.source || !Array.isArray(value.images)) return;
   if (
     value.images.every(
-      image => image && clipImage.test(image.url) && /^[a-f0-9]{64}$/.test(image.id)
+      image =>
+        image &&
+        /^[a-f0-9]{64}$/.test(image.id) &&
+        (clipImage.test(image.url) || image.url === RESOURCE_REFERENCE_PREFIX + image.id)
     )
   )
     return value;

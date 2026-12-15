@@ -564,7 +564,19 @@ pub(crate) fn legacy_missing_source(
     Ok(false)
 }
 
-pub(crate) fn resolve_for_share(
+pub(crate) fn capture_resource_scope(app: &AppHandle, name: &str) -> Result<ResourceScope, String> {
+    let db = crate::database::open_active_database(app)?;
+    if db.database_name() != name {
+        return Err("DATABASE_REPLACED: 资源资料库已切换".into());
+    }
+    Ok(ResourceScope {
+        expected_database_name: name.to_owned(),
+        expected_generation: crate::database::history_generation(&db)?,
+        expected_source_id: None,
+    })
+}
+
+pub(crate) fn resolve_local_file(
     app: &AppHandle,
     scope: &ResourceScope,
     reference: &str,
@@ -581,6 +593,47 @@ pub(crate) fn resolve_for_share(
 }
 
 fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Result<Value, String> {
+    process_resource(app, request, token, None)
+}
+
+/// 只有宿主创建的上传临时文件和录音可直接导入，前端地址仍受本库目录限制。
+pub(crate) async fn import_owned_file(
+    app: &AppHandle,
+    scope: ResourceScope,
+    path: &Path,
+) -> Result<String, String> {
+    let app = app.clone();
+    let path = path.to_owned();
+    let token = crate::plugin_transport::host_token(&scope.expected_database_name)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let value = process_resource(
+            &app,
+            &ResourceRequest {
+                scope,
+                action: ResourceAction::Prepare,
+                reference: String::new(),
+                chunk: None,
+                bytes: None,
+                background: true,
+            },
+            Some(&token),
+            Some(&path),
+        )?;
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "RESOURCE_INVALID: 资源登记未返回引用".into())
+    })
+    .await
+    .map_err(|_| "资源导入任务中断".to_string())?
+}
+
+fn process_resource(
+    app: &AppHandle,
+    request: &ResourceRequest,
+    token: Option<&str>,
+    owned: Option<&Path>,
+) -> Result<Value, String> {
     if matches!(request.action, ResourceAction::ReadSyncInput) {
         check_sync_input(request)?;
     }
@@ -646,11 +699,14 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
                 remember_unavailable(db, &request.scope, &request.reference).map(Value::String)
             });
         }
-        let path = managed_source_for_library(
-            &app_root,
-            &request.reference,
-            &request.scope.expected_database_name,
-        )?;
+        let path = match owned {
+            Some(path) => path.to_owned(),
+            None => managed_source_for_library(
+                &app_root,
+                &request.reference,
+                &request.scope.expected_database_name,
+            )?,
+        };
         let manifest = files::import(&root, &path, &check)?;
         check()?;
         with_active(app, &request.scope, &source, token, |db| {
@@ -662,7 +718,8 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
                 &files::file_path(&root, &manifest),
                 true,
                 |tx| {
-                    if matches!(request.action, ResourceAction::Prepare)
+                    if owned.is_none()
+                        && matches!(request.action, ResourceAction::Prepare)
                         && path.parent() == Some(app_root.join("resources").as_path())
                     {
                         if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
@@ -909,15 +966,7 @@ pub async fn plugin_library_resource(
     crate::provider_settings::validate_plugin_id(&plugin_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let scope = guard_plugin(Some(&token), &database, || {
-            let db = crate::database::open_active_database(&app)?;
-            if db.database_name() != database {
-                return Err("插件工作区已失效".into());
-            }
-            Ok(ResourceScope {
-                expected_database_name: database.clone(),
-                expected_generation: crate::database::history_generation(&db)?,
-                expected_source_id: None,
-            })
+            capture_resource_scope(&app, &database)
         })?;
         let value = run(
             &app,

@@ -1,13 +1,8 @@
 import { fallbackCommandContext } from "@tau/rpc";
-import { promises as fs } from "node:fs";
 import type { IContent } from "@/types";
 import { EProjectItemType } from "@/types/project";
 import { assertContentNodes } from "@tau/plugins/content-input";
-import {
-  prepareNotebookMarkdown,
-  saveNotebookMarkdown,
-  type NotebookMarkdown,
-} from "./notebook-markdown";
+import { prepareNotebookMarkdown, saveNotebookMarkdown } from "./notebook-markdown";
 import { libraryRegistry } from "../../services/library-storage/host";
 import { contentExecutor } from "../../services/content-execution";
 import { prepareReplicaContentInput } from "../content-runtime/resource-input";
@@ -163,41 +158,27 @@ export async function saveClipTask(task: ClipTask, nodes: unknown, markdown: unk
     if (p.target === "notebook") {
       if (typeof markdown !== "string" || !markdown.trim() || markdown.length > 8 * 1024 * 1024)
         throw new Error("Notebook 正文无效");
-      const writtenPaths: string[] = [];
-      let file: NotebookMarkdown;
-      try {
-        file = await prepareNotebookMarkdown(
+      const file = await prepareNotebookMarkdown(db, markdown, check, p.imageMap);
+      db.transaction(() => {
+        check();
+        entityId = saveNotebookMarkdown(
           db,
-          task.context.directory,
-          markdown,
-          check,
-          writtenPaths,
-          p.imageMap
+          file,
+          requiredId(p.notebookId),
+          `${p.title || "Web"}.md`,
+          p.url,
+          entityId
         );
-        db.transaction(() => {
-          check();
-          entityId = saveNotebookMarkdown(
-            db,
-            file,
-            requiredId(p.notebookId),
-            `${p.title || "Web"}.md`,
-            p.url,
-            entityId
-          );
-          recordClipArchive(db, {
-            url: p.url,
-            pageTitle: p.title,
-            target: p.target,
-            entityId,
-            containerId: p.notebookId,
-            engine: p.engine,
-            translated: p.translateToChinese,
-          });
-        })();
-      } catch (error) {
-        await Promise.all(writtenPaths.map(path => fs.unlink(path).catch(() => undefined)));
-        throw error;
-      }
+        recordClipArchive(db, {
+          url: p.url,
+          pageTitle: p.title,
+          target: p.target,
+          entityId,
+          containerId: p.notebookId,
+          engine: p.engine,
+          translated: p.translateToChinese,
+        });
+      })();
       const queued = indexQueue.addTask({
         resourceId: requiredId(entityId),
         projectId: requiredId(p.notebookId),

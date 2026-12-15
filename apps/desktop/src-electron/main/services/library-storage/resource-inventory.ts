@@ -22,6 +22,7 @@ const object = (value: unknown): value is Record<string, unknown> =>
 /** 扫描只读材料；资源声明之外的 JSON 字段也保留，避免插件和旧格式附件漏迁。 */
 export class LibraryResourceReferences {
   readonly values = new Set<string>();
+  readonly managedIds = new Set<string>();
   readonly onlineVideos = new Map<string, { providerId: string; ref: VideoRef }>();
 
   onlineVideo(raw: string, providerId?: string): void {
@@ -189,8 +190,11 @@ export function scanSqliteResourceReferences(
   for (const table of tables) {
     for (const row of db.prepare(`SELECT * FROM ${quoted(table)}`).iterate() as Iterable<
       Record<string, unknown>
-    >)
+    >) {
+      if (table === "resource_blobs" && typeof row.id === "string" && /^[0-9a-f]{64}$/.test(row.id))
+        references.managedIds.add(row.id);
       references.add(row);
+    }
   }
   if (tables.has("video_notes"))
     for (const row of db.prepare("SELECT meta_info FROM video_notes").iterate() as Iterable<{

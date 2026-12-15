@@ -76,14 +76,18 @@ export const syncFileSize = (filePath: string) => fileCall<number>("sync:file-si
 export async function writeBlobToLocalFile(
   target: string,
   blob: Blob,
-  context: LibraryFileContext
+  context: LibraryFileContext,
+  signal?: AbortSignal
 ) {
   const call = bindDatabaseCommands({ invoke }, context).invoke;
   await withModule("file", async () => {
     try {
+      signal?.throwIfAborted();
       await call("sync:file-write", target, 0, new Uint8Array());
       for (let offset = 0; offset < blob.size; offset += CHUNK_BYTES) {
+        signal?.throwIfAborted();
         const bytes = new Uint8Array(await blob.slice(offset, offset + CHUNK_BYTES).arrayBuffer());
+        signal?.throwIfAborted();
         await call("sync:file-write", target, offset, bytes);
       }
     } catch (error) {

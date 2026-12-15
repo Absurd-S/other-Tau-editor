@@ -56,7 +56,7 @@ export async function prepareChatAttachment(
     if (await isDirectory(path))
       throw new ChatAttachmentError("attachment.directory", "请选择文件，暂不支持文件夹");
   } else if (source === "paste" && imageExtension) {
-    path = await copyFileToLocal(file, `${id}.${imageExtension}`, context);
+    path = await copyFileToLocal(file, context);
   } else {
     throw new ChatAttachmentError(
       "attachment.path",

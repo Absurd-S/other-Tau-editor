@@ -306,7 +306,11 @@ export default function useCollaborationDocument(
           },
           uploadResource: async file => {
             checkResourceView();
-            return prepareResource(await uploadResource(file));
+            const address =
+              snapshot.session.mode === "local"
+                ? await uploadResource(file)
+                : await uploadResource(file, undefined, undefined, { collaboration: true });
+            return prepareResource(address);
           },
           prepareResource,
           resolveResource: async url =>

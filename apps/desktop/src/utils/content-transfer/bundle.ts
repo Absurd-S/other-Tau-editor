@@ -13,9 +13,10 @@ import {
   configure as configureZip,
 } from "@zip.js/zip.js";
 import { normalizeEntityRefKind, type EntityRef } from "@/entity/ref";
+import { matchingExtensions } from "../../../shared/attachment-format";
 import { getMarkdown } from "@/utils/markdown";
 import {
-  collectAssetUrls,
+  baseNameOf,
   defaultAssetIo,
   extensionOf,
   isPortableAssetSource,
@@ -76,15 +77,19 @@ export const collectBundleAssets = async (
   } = {}
 ): Promise<BundleAssets> => {
   const io = options.io ?? defaultAssetIo;
-  const sources = [
-    ...new Set(
-      contents.flatMap(content =>
-        collectAssetUrls(content, undefined, options.contracts)
-          .map(ref => ref.url)
-          .filter(url => isPortableAssetSource(url) || (!!options.fetchRemote && isRemoteUrl(url)))
-      )
-    ),
-  ];
+  const names = new Map<string, string | undefined>();
+  for (const content of contents) {
+    mapAssetUrls(
+      content,
+      (url, _kind, fileName) => {
+        if (isPortableAssetSource(url) || (options.fetchRemote && isRemoteUrl(url)))
+          names.set(url, names.get(url) ?? fileName);
+        return undefined;
+      },
+      { contracts: options.contracts }
+    );
+  }
+  const sources = [...names.keys()];
   const nameAsset = createUniqueAssetNamer();
   const paths = new Map<string, string>();
   const files: BundleFile[] = [];
@@ -94,7 +99,15 @@ export const collectBundleAssets = async (
       const local =
         options.fetchRemote && isRemoteUrl(source) ? await options.fetchRemote(source) : source;
       const { bytes, fileName } = await readAssetBytes(local, io);
-      const path = `${ASSET_DIR}/${nameAsset(toAssetFileName(fileName))}`;
+      let name = fileName;
+      if (source.startsWith("tau-resource:")) {
+        const suggested = baseNameOf(names.get(source) ?? "");
+        const extensions = matchingExtensions(bytes);
+        if (suggested && extensions.includes(extensionOf(suggested))) name = suggested;
+        else if (extensionOf(fileName) === "bin" && extensions.length)
+          name = `attachment.${extensions[0]}`;
+      }
+      const path = `${ASSET_DIR}/${nameAsset(toAssetFileName(name))}`;
       paths.set(source, path);
       files.push({ path, data: bytes });
     } catch (error) {

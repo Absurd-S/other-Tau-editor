@@ -28,7 +28,7 @@ it("默认本地保存不调用插件，保留无扩展名文件", async () => {
   expect(useSettingStore.getState().setting.imageBed.active).toBe(EImageBed.Local);
   await expect(uploadResource(file("image"))).resolves.toBe("~/resources/a.png");
   expect(mocks.remote).not.toHaveBeenCalled();
-  expect(mocks.local.mock.calls[0][1]).toMatch(/^image_[\w-]+$/);
+  expect(mocks.local.mock.calls[0][0].name).toBe("image");
 });
 it("恢复文件包时保留原始图片，即使用户启用了图片压缩", async () => {
   useSettingStore.setState({
@@ -85,9 +85,9 @@ it.each([EImageBed.Local, EImageBed.Plugin])(
       await uploadResource(file("a.png"));
       expect(mocks.compress).toHaveBeenCalledWith(new Uint8Array([0, 255]), "image/png");
       if (active === EImageBed.Local) {
-        const [saved, name] = mocks.local.mock.calls[0];
+        const [saved] = mocks.local.mock.calls[0];
         expect(saved.type).toBe("image/webp");
-        expect(name).toMatch(/^a_[\w-]+\.webp$/);
+        expect(saved.name).toBe("a.webp");
         expect(new Uint8Array(await saved.arrayBuffer())).toEqual(compressed);
         expect(mocks.remote).not.toHaveBeenCalled();
       } else {

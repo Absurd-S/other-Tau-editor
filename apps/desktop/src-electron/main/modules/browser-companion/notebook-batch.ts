@@ -3,7 +3,6 @@
  * - 列出当前知识库中未归档的 Notebook；
  * - 将多张网页（实时正文或已同步标注摘要）批量写入指定或新建 Notebook，触发索引入队并在 Tau 中打开。
  */
-import { promises as fs } from "node:fs";
 import { basename } from "node:path";
 import type Database from "better-sqlite3";
 import type {
@@ -186,79 +185,67 @@ export async function batchImportToNotebook(raw: unknown): Promise<NotebookBatch
   }));
 
   const committed = await libraryExecution.run(dbName, location.locationId, async () => {
-    const writtenPaths: string[] = [];
-    try {
-      const check = () => {
-        assertConnection(db, connectionId);
-        libraryRegistry.location(dbName, location.locationId);
-      };
-      const files: Array<{ page: (typeof preparedPages)[number]; file: NotebookMarkdown }> = [];
-      for (const page of preparedPages) {
-        const file = await prepareNotebookMarkdown(
-          db,
-          location.root,
-          page.content,
-          check,
-          writtenPaths
-        );
-        files.push({ page, file });
-      }
-      check();
-      if (targetId) {
-        existingNotebook = VibeLearningProjectTable.getById(db, targetId);
-        if (!existingNotebook || existingNotebook.archived)
-          throw new Error("目标 Notebook 不存在或已归档");
-      }
-
-      const createdResources: Array<{
-        resourceId: number;
-        originalPath: string;
-        resourceName: string;
-        markdownPath: string;
-      }> = [];
-      let notebookId = existingNotebook?.id ?? 0;
-      let notebookTitle = existingNotebook?.title ?? "";
-      let createdNotebook = false;
-
-      db.transaction(() => {
-        if (!existingNotebook) {
-          const created = VibeLearningProjectTable.create(db, {
-            title: newTitle,
-            desc: [],
-            archived: false,
-            pinned: false,
-          });
-          notebookId = created.id;
-          notebookTitle = created.title;
-          createdNotebook = true;
-          existingNotebook = created;
-        }
-        for (const { page, file } of files) {
-          const resourceName = `${safeFileBase(page.title)}.md`;
-          const resourceId = saveNotebookMarkdown(db, file, notebookId, resourceName, page.url);
-          recordClipArchive(db, {
-            url: page.url,
-            pageTitle: page.title,
-            target: "notebook",
-            entityId: resourceId,
-            containerId: notebookId,
-            engine: "smart",
-            translated: false,
-          });
-          createdResources.push({
-            resourceId,
-            originalPath: file.originalPath,
-            resourceName,
-            markdownPath: file.markdownPath,
-          });
-        }
-      })();
-
-      return { notebookId, notebookTitle, createdNotebook, createdResources };
-    } catch (error) {
-      await Promise.all(writtenPaths.map(file => fs.unlink(file).catch(() => undefined)));
-      throw error;
+    const check = () => {
+      assertConnection(db, connectionId);
+      libraryRegistry.location(dbName, location.locationId);
+    };
+    const files: Array<{ page: (typeof preparedPages)[number]; file: NotebookMarkdown }> = [];
+    for (const page of preparedPages) {
+      const file = await prepareNotebookMarkdown(db, page.content, check);
+      files.push({ page, file });
     }
+    check();
+    if (targetId) {
+      existingNotebook = VibeLearningProjectTable.getById(db, targetId);
+      if (!existingNotebook || existingNotebook.archived)
+        throw new Error("目标 Notebook 不存在或已归档");
+    }
+
+    const createdResources: Array<{
+      resourceId: number;
+      originalPath: string;
+      resourceName: string;
+      markdownPath: string;
+    }> = [];
+    let notebookId = existingNotebook?.id ?? 0;
+    let notebookTitle = existingNotebook?.title ?? "";
+    let createdNotebook = false;
+
+    db.transaction(() => {
+      if (!existingNotebook) {
+        const created = VibeLearningProjectTable.create(db, {
+          title: newTitle,
+          desc: [],
+          archived: false,
+          pinned: false,
+        });
+        notebookId = created.id;
+        notebookTitle = created.title;
+        createdNotebook = true;
+        existingNotebook = created;
+      }
+      for (const { page, file } of files) {
+        const resourceName = `${safeFileBase(page.title)}.md`;
+        const resourceId = saveNotebookMarkdown(db, file, notebookId, resourceName, page.url);
+        recordClipArchive(db, {
+          url: page.url,
+          pageTitle: page.title,
+          target: "notebook",
+          entityId: resourceId,
+          containerId: notebookId,
+          engine: "smart",
+          translated: false,
+        });
+        createdResources.push({
+          resourceId,
+          originalPath: file.originalPath,
+          resourceName,
+          markdownPath: file.markdownPath,
+        });
+      }
+    })();
+
+    return { notebookId, notebookTitle, createdNotebook, createdResources };
   });
 
   for (const resource of committed.createdResources) {

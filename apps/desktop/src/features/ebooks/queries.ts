@@ -35,7 +35,6 @@ import {
   removeEbook,
   removeEbookAnnotation,
   removeEbookBookmark,
-  removeFile,
   selectFile,
   showInFolder,
   updateEbookAnnotation,
@@ -430,7 +429,7 @@ export function useEbookActions() {
     if ((format === "mobi" || format === "azw3") && isMobiDrmProtected(bytes)) {
       throw new Error("MOBI_DRM_ENCRYPTED: 该文件受 Kindle DRM 加密保护，暂不支持解密阅读");
     }
-    const bound = bindDatabaseCommands({ importEbook, removeFile }, context);
+    const bound = bindDatabaseCommands({ importEbook }, context);
     let remoteUrl = "";
     if (upload && hasRemoteUploadTarget(useSettingStore.getState().setting.imageBed)) {
       try {
@@ -442,36 +441,17 @@ export function useEbookActions() {
         console.error("[ebooks] 上传失败", error);
       }
     }
-    const filePath = remoteUrl ? "" : await copyFileToLocal(file, file.name, context);
-    try {
-      const result = await bound.importEbook({
-        format,
-        fileName: file.name,
-        filePath,
-        isLocal: !remoteUrl,
-        remoteUrl,
-        tags,
-        contentHash: hash,
-        parseOptions: parseOptions ?? null,
-      });
-      if (!result.created && filePath && filePath !== result.book.filePath) {
-        try {
-          await bound.removeFile(await resolveLocalMediaPath(filePath, context));
-        } catch (error) {
-          console.warn("[ebooks] 清理重复导入临时文件失败", error);
-        }
-      }
-      return result;
-    } catch (error) {
-      if (filePath) {
-        try {
-          await bound.removeFile(await resolveLocalMediaPath(filePath, context));
-        } catch {
-          // ignore
-        }
-      }
-      throw error;
-    }
+    const filePath = remoteUrl ? "" : await copyFileToLocal(file, context);
+    return bound.importEbook({
+      format,
+      fileName: file.name,
+      filePath,
+      isLocal: !remoteUrl,
+      remoteUrl,
+      tags,
+      contentHash: hash,
+      parseOptions: parseOptions ?? null,
+    });
   };
 
   return {

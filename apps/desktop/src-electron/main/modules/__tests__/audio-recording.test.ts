@@ -1,3 +1,7 @@
+// @vitest-environment node
+import Database from "better-sqlite3";
+import schema from "@tau/db-schema/schema/main.sql?raw";
+import { localResourceFixture } from "./local-resource-fixture";
 import { mkdtemp, readFile, readdir, rm, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +13,7 @@ const ctx = vi.hoisted(() => ({
   updateMeta: vi.fn(),
   getById: vi.fn(),
   updateDuration: vi.fn(),
-  db: { transaction: (apply: () => unknown) => apply },
+  db: null as Database.Database | null,
 }));
 
 vi.mock("electron", () => ({
@@ -27,7 +31,17 @@ vi.mock("../../services/library-storage/request", () => ({
 vi.mock("../../utils/FfmpegService", () => ({
   default: { ensureBinary: vi.fn(async () => Promise.reject(new Error("no ffmpeg"))) },
 }));
-vi.mock("../database", () => ({ default: { getDatabase: () => ctx.db } }));
+vi.mock("../database", () => ({
+  default: {
+    getDatabase: () => ctx.db,
+    get databases() {
+      return new Map([["library.db", ctx.db]]);
+    },
+    replicaResourceContext: () => ({ directory: ctx.root, home: "/home", locationId: "location" }),
+    importReplicaResource: (_name: string, path: string, check: () => void) =>
+      localResourceFixture(ctx.db!, ctx.root).importFile(path, check),
+  },
+}));
 vi.mock("../tables/audio-note", () => ({
   default: {
     updateMeta: ctx.updateMeta,
@@ -45,11 +59,14 @@ async function freshModule() {
 }
 
 beforeEach(async () => {
+  ctx.db = new Database(":memory:");
+  ctx.db.exec(schema);
   ctx.root = await mkdtemp(join(tmpdir(), "tau-recording-"));
   ctx.getById.mockReset().mockReturnValue({ metaInfo: { type: "recording", resourcePath: "" } });
   ctx.updateMeta.mockReset().mockImplementation((_db, payload) => payload);
 });
 afterEach(async () => {
+  ctx.db?.close();
   await rm(ctx.root, { recursive: true, force: true });
 });
 
@@ -70,8 +87,8 @@ it("录音中途退出后，重启能列出未结束的录音并恢复到原音�
   await call("audio-recording:finish", sessionId);
   const meta = ctx.updateMeta.mock.calls[0]?.[1].metaInfo as { type: string; resourcePath: string };
   expect(meta.type).toBe("recording");
-  expect(meta.resourcePath).toMatch(/^~\/\.editor\/resources\/.+\.webm$/);
-  const saved = join(ctx.root, meta.resourcePath.slice("~/.editor/".length));
+  const saved = await localResourceFixture(ctx.db!, ctx.root).resolve(meta.resourcePath);
+  if (!saved) throw new Error("录音原件不可读");
   expect([...(await readFile(saved))]).toEqual([1, 2, 3, 4, 5]);
   expect(await readdir(join(ctx.root, "recordings"))).toEqual([]);
   expect(await call("audio-recording:pending")).toEqual([]);
@@ -95,9 +112,13 @@ it("收尾写库失败后仍能恢复原始音频并安全重试", async () => {
   await expect(call("audio-recording:finish", id)).rejects.toThrow("database unavailable");
   expect(await call("audio-recording:pending")).toMatchObject([{ sessionId: id, bytes: 3 }]);
   expect([...(await readFile(join(ctx.root, "recordings", `${id}.webm.part`)))]).toEqual([9, 8, 7]);
-  expect(await readdir(join(ctx.root, "resources"))).toEqual([]);
+  expect(await readdir(join(ctx.root, "resources"))).not.toContain(`${id}.webm`);
   await call("audio-recording:finish", id);
-  expect([...(await readFile(join(ctx.root, "resources", `${id}.webm`)))]).toEqual([9, 8, 7]);
+  const saved = await localResourceFixture(ctx.db!, ctx.root).resolve(
+    ctx.updateMeta.mock.calls.at(-1)![1].metaInfo.resourcePath
+  );
+  if (!saved) throw new Error("录音重试后不可读");
+  expect([...(await readFile(saved))]).toEqual([9, 8, 7]);
   expect(await call("audio-recording:pending")).toEqual([]);
 });
 
@@ -109,19 +130,15 @@ it("托管录音已保存后重试收尾保留原件并完成旧片段清理", a
   await mkdir(join(ctx.root, "resources"), { recursive: true });
   const output = join(ctx.root, "resources", `${id}.webm`);
   await writeFile(output, new Uint8Array([1, 2, 3]));
-  const reference = `tau-resource:${"a".repeat(64)}`;
+  const files = localResourceFixture(ctx.db!, ctx.root);
+  const reference = await files.importFile(output);
   ctx.getById.mockReturnValue({ metaInfo: { type: "recording", resourcePath: reference } });
-  const input = await import("../content-runtime/file-source-input");
-  const prepare = vi.spyOn(input, "prepareReplicaFileForDatabase").mockResolvedValue(reference);
-  try {
-    const note = (await call("audio-recording:finish", id)) as {
-      metaInfo: { resourcePath: string };
-    };
-    expect(note.metaInfo.resourcePath).toBe(reference);
-    expect([...(await readFile(output))]).toEqual([1, 2, 3]);
-    expect(await call("audio-recording:pending")).toEqual([]);
-    expect(await readdir(join(ctx.root, "recordings"))).toEqual([]);
-  } finally {
-    prepare.mockRestore();
-  }
+  const note = (await call("audio-recording:finish", id)) as { metaInfo: { resourcePath: string } };
+  expect(note.metaInfo.resourcePath).toBe(reference);
+  const saved = await files.resolve(reference);
+  if (!saved) throw new Error("恢复时丢失已登记的录音");
+  expect([...(await readFile(saved))]).toEqual([1, 2, 3]);
+  expect(await call("audio-recording:pending")).toEqual([]);
+  expect(await readdir(join(ctx.root, "recordings"))).toEqual([]);
+  expect(await readdir(join(ctx.root, "resources"))).not.toContain(`${id}.webm`);
 });

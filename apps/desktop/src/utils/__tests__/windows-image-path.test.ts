@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMarkdownProcessor } from "@tau/markdown";
 import { paragraphCodec } from "@tau/editor/markdown";
 import { mediaMarkdownCodecs } from "@tau/editor/extensions/media/markdown";
-import { copyFileToLocal, remoteResourceToLocal } from "../resouce";
+import { copyCollaborationFile, remoteResourceToLocal } from "../resouce";
 import { resolveLocalMediaPath, toLocalMediaPreviewUrl } from "../localMediaPath";
 
 const mocks = vi.hoisted(() => ({
@@ -162,7 +162,7 @@ describe("资源下载入口的本地路径", () => {
   });
 });
 
-describe("Windows 本地图片引用", () => {
+describe("Windows 协作图片引用", () => {
   it.each([
     ["C:\\Users\\Administrator", "\\"],
     ["C:/Users/Administrator", "\\"],
@@ -173,7 +173,7 @@ describe("Windows 本地图片引用", () => {
     mocks.editor = `${home}${sep}.editor`;
     const bytes = new Uint8Array([1, 2, 3]);
     const file = new File([bytes], imageName);
-    const reference = await copyFileToLocal(file);
+    const reference = await copyCollaborationFile(file);
     expect(reference).toMatch(/^~\/\.editor\/resources\/[^/]+\.png$/);
     const written = [...mocks.files][0];
     expect(written[1]).toEqual(bytes);
@@ -228,8 +228,8 @@ describe("Windows 本地图片引用", () => {
     );
     const bytes = new Uint8Array([1, 2, 3]);
     const file = new File([bytes], imageName);
-    const first = await copyFileToLocal(file);
-    const second = await copyFileToLocal(file);
+    const first = await copyCollaborationFile(file);
+    const second = await copyCollaborationFile(file);
     expect(first).not.toBe(second);
     const firstPath = await resolveLocalMediaPath(first);
     const secondPath = await resolveLocalMediaPath(second);

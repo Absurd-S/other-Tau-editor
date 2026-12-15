@@ -5,7 +5,7 @@ import { ImportDatabaseReader } from "./import-database";
 import Database from "better-sqlite3";
 import { Entry, type ZipFile } from "yauzl";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, opendir, rm, rename, stat, lstat, mkdtemp, open, realpath } from "node:fs/promises";
+import { opendir, rm, stat, lstat, mkdtemp, open, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, sep, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -13,8 +13,6 @@ import { randomUUID, createHash, type Hash } from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
 import { crc32 } from "node:zlib";
-import { libraryExecution } from "./library-storage/host";
-import { toLibraryResourceReference } from "@tau/shared/resource-path";
 import sharp from "sharp";
 import type { OnlineImportRequest } from "../../../shared/content-import-online";
 
@@ -92,8 +90,7 @@ export class ImportWorkspace {
   >();
   constructor(
     input: string | readonly string[],
-    private readonly online?: OnlineImportRequest,
-    private readonly destination?: string
+    private readonly online?: OnlineImportRequest
   ) {
     this.selected = typeof input === "string" ? [input] : input;
     if (!this.selected.length) throw new Error("没有选择导入来源");
@@ -916,36 +913,36 @@ export class ImportWorkspace {
     await this.verify(location, version);
     return Buffer.concat(chunks, size);
   }
-  private resourceUrl(path: string) {
-    return toLibraryResourceReference(
-      path,
-      this.destination ?? libraryExecution.paths().location.root
-    );
-  }
-  async copyAsset(location: AssetLocation, name: string, compress = false, version?: string) {
+  async copyAsset(
+    location: AssetLocation,
+    compress: boolean,
+    version: string | undefined,
+    store: (file: string) => Promise<string>
+  ) {
     await this.verify(location, version);
-    const dir = join(this.destination ?? libraryExecution.paths().location.root, "resources");
-    await mkdir(dir, { recursive: true });
-    const target = join(dir, randomUUID() + extname(basename(name)));
-    const temp = target + ".tmp";
+    const directory = await mkdtemp(join(tmpdir(), "tau-import-asset-"));
+    const temp = join(directory, "source");
     try {
-      await pipeline(await this.stream(location), createWriteStream(temp, { flags: "wx" }), {
-        signal: this.abort.signal,
-      });
+      await pipeline(
+        await this.stream(location),
+        createWriteStream(temp, { flags: "wx", mode: 0o600 }),
+        { signal: this.abort.signal }
+      );
       await this.verify(location, version);
+      let source = temp;
       if (compress) {
-        const webp = target + ".webp";
+        const converted = join(directory, "image.webp");
         try {
-          await sharp(temp).webp({ quality: 80 }).toFile(webp);
-          return this.resourceUrl(webp);
-        } catch {
-          await rm(webp, { force: true });
+          await sharp(temp).webp({ quality: 80 }).toFile(converted);
+          source = converted;
+        } catch (error) {
+          console.warn("导入图片压缩失败，保留原始文件", error);
         }
       }
-      await rename(temp, target);
-      return this.resourceUrl(target);
+      this.abort.signal.throwIfAborted();
+      return await store(source);
     } finally {
-      await rm(temp, { force: true });
+      await rm(directory, { recursive: true, force: true });
     }
   }
   close(): Promise<void> {

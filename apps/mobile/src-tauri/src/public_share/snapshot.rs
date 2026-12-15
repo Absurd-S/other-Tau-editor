@@ -385,6 +385,14 @@ fn builtin_resource_declarations() -> HashMap<String, Vec<ResourceSpec>> {
         }],
     );
     map.insert(
+        "webview".into(),
+        vec![ResourceSpec {
+            path: "url".into(),
+            kind: "file".into(),
+            preview: None,
+        }],
+    );
+    map.insert(
         "file-attachment".into(),
         vec![
             ResourceSpec {
@@ -423,6 +431,9 @@ fn builtin_resource_declarations() -> HashMap<String, Vec<ResourceSpec>> {
 }
 
 fn label_of(url: &str) -> String {
+    if url.starts_with("tau-resource:") {
+        return "本地附件".into();
+    }
     let raw = url.split(['?', '#']).next().unwrap_or(url);
     let normalized = raw.replace('\\', "/");
     let segment = normalized
@@ -1321,6 +1332,7 @@ mod tests {
         assert_eq!(snap["content"][3]["type"], SHARE_OMITTED_NODE_TYPE);
         assert_eq!(snap["content"][4]["url"], expected_url);
         assert_eq!(snap["content"][5]["type"], SHARE_OMITTED_NODE_TYPE);
+        assert!(!snap.to_string().contains("tau-resource:"));
 
         let _ = fs::remove_dir_all(root);
     }

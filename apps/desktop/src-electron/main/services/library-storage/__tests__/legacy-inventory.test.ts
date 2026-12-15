@@ -32,6 +32,7 @@ import { LibraryResourceReferences, scanSqliteResourceReferences } from "../reso
 import { extractLegacyLibraryState } from "../legacy-state";
 import { compressHistoryPayload } from "../../../modules/history-payload";
 import { sourceDraftKey } from "../../../modules/collaboration/content-local-state";
+import { localResourceFixture } from "../../../modules/__tests__/local-resource-fixture";
 import { ImportHistory } from "../../import-history";
 import { CollaborationLocalStore } from "../../../modules/collaboration/local-store";
 
@@ -110,6 +111,28 @@ afterEach(async () => {
 });
 
 describe("旧共享资源的按库引用闭包与保全", () => {
+  it("首次打开前搬库也保全覆盖同步收到的原件，只选本库清单内的内容", async () => {
+    const db = new Database(path.join(source, a.name));
+    const file = path.join(root, "课堂笔记.html");
+    await fs.writeFile(file, "<h1>原始内容</h1>");
+    let flat: string;
+    try {
+      const ref = await localResourceFixture(db, source).importFile(file);
+      const id = ref.slice("tau-resource:".length);
+      flat = path.join("resources", "tau-blob-" + id + ".bin");
+      await fs.rename(
+        path.join(source, "resources", "blobs", id + ".bin"),
+        path.join(source, flat)
+      );
+      db.prepare("DELETE FROM resource_local_files WHERE blob_id=?").run(id);
+    } finally {
+      db.close();
+    }
+    const included = async (location: LibraryLocation) =>
+      (await collectLegacyLibraryInventory(location)).tree.files.map(file => file.relative);
+    expect(await included(a)).toContain(flat);
+    expect(await included(b)).not.toContain(flat);
+  });
   it("历史工具结果与状态表中的文件指纹不阻断扫描，真实附件仍进入迁移清单", async () => {
     // PDF 工具结果曾把路径、大小和修改时间拼成指纹，历史对话扫描将它误认成附件。
     const pdf = path.join(a.root, "remote-resources", "document.pdf");

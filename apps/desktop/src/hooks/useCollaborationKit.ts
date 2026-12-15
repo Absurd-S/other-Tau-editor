@@ -45,10 +45,7 @@ export function collaborationKit(
                 ? binding.prepareResource(reference)
                 : reference;
             }
-          : async file => {
-              if (!binding.prepareResource) throw new Error("共享资源转换服务尚未就绪");
-              return binding.prepareResource(await base.get(IResourceService).upload(file));
-            },
+          : file => binding.uploadResource(file),
     });
     register(IEditorSlots, () => {
       const slots = base.get(IEditorSlots);

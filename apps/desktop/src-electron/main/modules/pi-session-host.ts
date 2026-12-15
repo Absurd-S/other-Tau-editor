@@ -45,6 +45,7 @@ import assistantMemory from "./assistant-memory";
 import { emitMemorySourceChanged, setMemoryForeground } from "./assistant-memory/activity";
 import { emitAgentRunEnded } from "./agent-run-events";
 import userSettingModule from "./user-setting";
+import { resourceMimeFromBytes } from "@tau/collaboration";
 import databaseModule from "./database";
 import { replicaDatabaseProfile } from "./database-replication/managed";
 import { getLocalContentRuntime } from "./content-runtime/composition";
@@ -659,7 +660,9 @@ class PiSessionHostModule {
           const runId = hosted.session.activePromptRunId;
           if (runId === undefined) return { ok: false, reason: "not-streaming" };
           const piImages = await Promise.all(
-            (images ?? []).map(image => readPromptImage(image, signal, hosted.resourceContext))
+            (images ?? []).map(image =>
+              readPromptImage(image, signal, hosted.databaseName, hosted.resourceContext)
+            )
           );
           signal.throwIfAborted();
           const inputId = randomUUID();
@@ -1896,7 +1899,9 @@ class PiSessionHostModule {
         }
         // 渲染端只传定位信息（path/dataUrl），主进程读文件转 pi 的 base64 ImageContent
         const piImages = await Promise.all(
-          (images ?? []).map(image => readPromptImage(image, signal, hosted.resourceContext))
+          (images ?? []).map(image =>
+            readPromptImage(image, signal, hosted.databaseName, hosted.resourceContext)
+          )
         );
         signal.throwIfAborted();
         PiSessionHostModule.assertCatalogWritable(hosted);
@@ -2278,6 +2283,7 @@ const MIME_BY_EXTENSION: Record<string, string> = {
 async function readPromptImage(
   image: { path?: string; dataUrl?: string },
   signal: AbortSignal,
+  databaseName: string,
   context?: LibraryResourceContext
 ): Promise<ImageContent> {
   if (image.dataUrl) {
@@ -2286,6 +2292,21 @@ async function readPromptImage(
     return { type: "image", data: match[2], mimeType: match[1] };
   }
   if (!image.path) throw new Error("缺少图片路径，请重新添加图片");
+  if (image.path.startsWith("tau-resource:")) {
+    if (!context) throw new Error("本库图片缺少所属资料库上下文");
+    const check = () => {
+      signal.throwIfAborted();
+      libraryRegistry.location(databaseName, context.locationId);
+    };
+    check();
+    const path = await databaseModule.resolveReplicaResource(databaseName, image.path, check);
+    if (!path) throw new Error("图片原件尚未下载");
+    const bytes = await readFile(path, { signal });
+    check();
+    const mimeType = resourceMimeFromBytes(bytes);
+    if (!mimeType?.startsWith("image/")) throw new Error("无法识别图片格式，请重新添加图片");
+    return { type: "image", data: bytes.toString("base64"), mimeType };
+  }
   if (!context && image.path.startsWith("~/.editor/"))
     throw new Error("本库图片缺少所属资料库上下文");
   const resolved = context ? resolveLibraryResourcePath(image.path, context) : image.path;

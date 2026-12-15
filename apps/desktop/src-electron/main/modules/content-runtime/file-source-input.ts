@@ -24,6 +24,7 @@ export async function prepareReplicaFileInput(
   fallback = ""
 ): Promise<string> {
   if (
+    !reference?.startsWith("tau-resource:") &&
     !replicaDatabaseProfile(db)
       ?.tables.find(item => item.name === table)
       ?.fields.some(field =>
@@ -40,13 +41,13 @@ export async function prepareReplicaFileForDatabase(
   check: () => void,
   bindExclusions = true
 ): Promise<string> {
-  const preparation = replicaFilePreparation(db, check, bindExclusions);
-  if (
-    reference.startsWith("tau-resource:") &&
-    !db.prepare("SELECT 1 FROM resource_blobs WHERE id=?").get(resourceReferenceId(reference))
-  )
-    throw new Error("文件资源清单缺失，原引用保留");
-  return prepareReplicaFileSource(reference, preparation);
+  if (reference.startsWith("tau-resource:")) {
+    check();
+    if (!db.prepare("SELECT 1 FROM resource_blobs WHERE id=?").get(resourceReferenceId(reference)))
+      throw new Error("文件资源清单缺失，原引用保留");
+    return reference;
+  }
+  return prepareReplicaFileSource(reference, replicaFilePreparation(db, check, bindExclusions));
 }
 
 export function replicaFilePreparation(

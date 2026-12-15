@@ -1,7 +1,8 @@
 import { expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { localResourceFixture } from "../../../src-electron/main/modules/__tests__/local-resource-fixture";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -127,6 +128,8 @@ it.runIf(process.env.TAU_KEEP_STRESS === "1" || isBear)(
       await once(stream, "finish");
       opened = await openFixture(sourcePath);
       const workspace = opened.workspace;
+      const resources = localResourceFixture(db, join(boundary.root, ".editor"));
+      let reference = "";
       const sourceBytes = opened.host.entries?.reduce((total, entry) => total + entry.size, 0) ?? 0;
       const registry = new ImporterRegistry();
       const signal = new AbortController().signal;
@@ -188,7 +191,12 @@ it.runIf(process.env.TAU_KEEP_STRESS === "1" || isBear)(
           mapAssets: (content, mapper, contracts) =>
             mapAssetUrls(content, mapper, { uploaded: true, contracts }),
           upload: asset =>
-            workspace.copyAsset(asset.location, asset.fileName, false, asset.version),
+            workspace.copyAsset(
+              asset.location,
+              false,
+              asset.version,
+              async path => (reference = await resources.importFile(path))
+            ),
           createArticle: async input =>
             db.transaction(() => {
               // The large plain paragraphs use the real business snapshot and metadata transaction.
@@ -229,10 +237,8 @@ it.runIf(process.env.TAU_KEEP_STRESS === "1" || isBear)(
       };
       const stored = ContentTable.getContentById(db, first.content_id);
       expect(JSON.stringify(stored?.content)).toContain("尾段");
-      const resourceDirectory = join(boundary.root, ".editor", "resources");
-      const resources = await readdir(resourceDirectory);
-      expect(resources).toHaveLength(1);
-      const resourcePath = join(resourceDirectory, resources[0]);
+      const resourcePath = await resources.resolve(reference);
+      if (!resourcePath) throw new Error("导入后原件不可用");
       expect((await stat(resourcePath)).size).toBe(assetBytes);
       const actualHash = createHash("sha256");
       for await (const chunk of createReadStream(resourcePath)) actualHash.update(chunk);

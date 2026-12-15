@@ -26,7 +26,9 @@ export function connectCollaborationImageStorage() {
       reply = {
         requestId: message.requestId,
         hostSession,
-        reference: await uploadResource(file, controller.signal),
+        reference: await uploadResource(file, controller.signal, undefined, {
+          collaboration: true,
+        }),
       };
     } catch (error) {
       // 失败原因只回传给来访窗口，实际执行上传的作者窗口不留痕就无从排查；

@@ -221,6 +221,16 @@ export function registerLibraryStorageCommands(): void {
     const { fileContextForEvent } = await import("./request");
     return fileContextForEvent(event, scope);
   });
+  libraryStorageCommands.startResource.register(async (event, scope) => {
+    assertWindow(event);
+    const { startResource } = await import("./import-resource");
+    return startResource(event.sender as WebContents, scope);
+  });
+  libraryStorageCommands.finishResource.register(async (event, stage, size) => {
+    assertWindow(event);
+    const { finishResource } = await import("./import-resource");
+    return finishResource(event.sender as WebContents, stage, size);
+  });
   libraryStorageCommands.resolveResource.register(async (event, reference, scope) => {
     assertWindow(event);
     const { fileContextForEvent } = await import("./request");

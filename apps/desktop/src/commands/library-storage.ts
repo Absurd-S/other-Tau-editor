@@ -54,6 +54,10 @@ export const moveLibraryDirectory = (request: MoveLibraryRequest) =>
 export const readLibraryFileContext = (
   scope: LibraryFileScope | undefined = currentCommandScope()
 ) => withModule("setting", () => libraryStorageCommands.context.call(scope));
+export const startLibraryResource = (context: LibraryFileContext) =>
+  withModule("setting", () => libraryStorageCommands.startResource.call(context));
+export const finishLibraryResource = (stage: string, size: number | null) =>
+  withModule("setting", () => libraryStorageCommands.finishResource.call(stage, size));
 export const resolveLibraryResource = (
   reference: string,
   scope: LibraryFileScope | undefined = currentCommandScope()

@@ -282,7 +282,7 @@ async function createCompactThumbDataUrl(dataUrl: string): Promise<string | unde
 
 function isLocalResourceImagePath(raw: string): boolean {
   if (!raw || raw.startsWith("data:") || /^https?:\/\//i.test(raw)) return false;
-  if (raw.startsWith("file://")) return true;
+  if (raw.startsWith("file://") || /^tau-resource:[a-f0-9]{64}$/.test(raw)) return true;
   // 拒绝其他自定义协议（ftp:/javascript:/blob: 等）
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) && !/^[a-zA-Z]:[\\/]/.test(raw)) return false;
   return true;
@@ -331,7 +331,7 @@ export const readImageTool: HostTool = {
       path: {
         type: "string",
         description:
-          "本机应用资源路径（如 generate_image 返回的 ~/.editor/resources/...）、http(s) 图片 URL 或 data:image base64",
+          "本机图片地址（如 generate_image 返回的 tau-resource 引用）、http(s) 图片 URL 或 data:image base64",
       },
     },
     ["path"]

@@ -9,7 +9,7 @@ import ChatInputArea, { type ChatInputAreaHandle } from "../ChatInputArea";
 
 const uploadFileMock = vi.hoisted(() => vi.fn(async (file: File) => `/saved/${file.name}`));
 const copyFileToLocalMock = vi.hoisted(() =>
-  vi.fn(async (_file: File, name: string) => `~/.editor/resources/${name}`)
+  vi.fn(async (_file: File) => `tau-resource:${"a".repeat(64)}`)
 );
 vi.mock("@/services/library-files", () => ({
   captureLibraryFiles: async () => ({
@@ -273,7 +273,7 @@ describe("桌面端 ChatInputArea Editor 输入", () => {
     expect(ref.current?.getValue()).toEqual([]);
   });
 
-  it("外部拖入的文件保留原路径，剪贴板截图每张只添加一次并独立保存", async () => {
+  it("外部拖入的文件保留原路径，相同截图可分别添加并共享原件", async () => {
     const ref = { current: null } as React.RefObject<ChatInputAreaHandle | null>;
     await renderChatInputArea(ref);
     await act(async () => root?.render(<ChatInputArea ref={ref} isSupportFile isSupportImage />));
@@ -312,10 +312,9 @@ describe("桌面端 ChatInputArea Editor 输入", () => {
     ]);
     const savedPaths = items.slice(3).map(item => (item.type === "image" ? item.path : undefined));
     expect(savedPaths).toEqual([
-      expect.stringMatching(/^~\/\.editor\/resources\//),
-      expect.stringMatching(/^~\/\.editor\/resources\//),
+      `tau-resource:${"a".repeat(64)}`,
+      `tau-resource:${"a".repeat(64)}`,
     ]);
-    expect(savedPaths[0]).not.toBe(savedPaths[1]);
     expect(copyFileToLocalMock.mock.calls.map(([file]) => file)).toEqual([screenshot, screenshot]);
   });
 

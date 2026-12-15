@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,42 @@ const PNG = Buffer.concat([
 ]);
 
 describe("公开分享快照", () => {
+  it("共享目录只发布本库已登记的图片，并从原件识别格式", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "share-managed-"));
+    directories.push(dir);
+    const id = "b".repeat(64);
+    const blobs = path.join(dir, "resources", "blobs");
+    mkdirSync(blobs, { recursive: true });
+    writeFileSync(path.join(blobs, id + ".bin"), PNG);
+    const build = (ids: string[]) =>
+      buildShareSnapshot({
+        contentType: "article",
+        title: "随笔",
+        content: [
+          { type: "image", url: "tau-resource:" + id, children: [{ type: "formatted", text: "" }] },
+        ],
+        resourceContext: {
+          directory: dir,
+          home: dir,
+          locationId: "test",
+          localResourceIds: new Set(ids),
+        },
+        plugins: [],
+        uploadPlugins: new Set(),
+        now: 1,
+      });
+    const owned = await build([id]);
+    expect(owned.declarations.resources).toEqual([
+      {
+        sha256: createHash("sha256").update(PNG).digest("hex"),
+        size: PNG.length,
+        mediaType: "image/png",
+      },
+    ]);
+    const other = await build([]);
+    expect(other.resources).toEqual([]);
+    expect(JSON.stringify(other.snapshot)).not.toContain("tau-resource:");
+  });
   it("本地图片改写为平台资源地址并收集字节，外链原样保留，本地视频替换为占位并记入 omitted", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "share-snapshot-"));
     directories.push(dir);
