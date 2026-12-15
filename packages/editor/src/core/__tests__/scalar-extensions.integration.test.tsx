@@ -1,6 +1,6 @@
 import { act, createRef, useEffect } from "react";
 import { createRoot } from "react-dom/client";
-import { Editor as SlateEditor, Node, type Descendant, type Element } from "slate";
+import { Editor as SlateEditor, Node, Transforms, type Descendant } from "slate";
 import { ReactEditor } from "slate-react";
 import { DndProvider } from "react-dnd";
 import { HTML5Backend } from "react-dnd-html5-backend";
@@ -8,10 +8,10 @@ import { expect, it } from "vitest";
 import { Editor, createEditorKit, type EditorExtension, type EditorRef } from "../index";
 import { IOverlayBackDismiss, type OverlayBackDismissProps } from "../api";
 import linkExtension from "@tau/editor/extensions/link";
-import commentExtension from "@tau/editor/extensions/comment";
+import commentExtension, { wrapComment } from "@tau/editor/extensions/comment";
 import annotationExtension from "@tau/editor/extensions/annotation";
 
-async function mount(extension: EditorExtension, node: Element, readonly: boolean) {
+async function mount(extension: EditorExtension, node: Descendant, readonly: boolean) {
   const dismissals = new Set<() => void>();
   function Layer({ onDismiss }: OverlayBackDismissProps) {
     useEffect(() => {
@@ -71,6 +71,32 @@ it("链接保留 Slate DOM 引用，挂载不主动弹出浮层或改写正文",
     expect(view.dismissals.size).toBe(0);
   } finally {
     await view.dispose();
+  }
+});
+
+it("白板卡片收到新批注时，阅读纸上的批注输入框保持打开", async () => {
+  const reader = await mount(commentExtension, { type: "formatted", text: "选中这一句" }, false);
+  try {
+    await act(async () => {
+      Transforms.select(reader.editor, SlateEditor.range(reader.editor, [0]));
+      wrapComment(reader.editor);
+      Transforms.collapse(reader.editor, { edge: "end" });
+    });
+    const entry = [...Node.descendants(reader.editor)].find(([node]) => node.type === "comment");
+    if (!entry) throw new Error("选区未生成批注");
+    expect(reader.dismissals.size).toBe(1);
+
+    // 白板上的只读卡片和阅读纸订阅同一篇正文，预览会收到刚创建的空批注。
+    const card = await mount(commentExtension, structuredClone(entry[0]), true);
+    try {
+      expect(reader.dismissals.size).toBe(1);
+      expect(card.dismissals.size).toBe(0);
+      expect(document.activeElement).toBeInstanceOf(HTMLTextAreaElement);
+    } finally {
+      await card.dispose();
+    }
+  } finally {
+    await reader.dispose();
   }
 });
 

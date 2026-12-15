@@ -20,7 +20,9 @@ const Comment: React.FC<CommentProps> = ({ attributes, children, element }) => {
   const { comments, openEdit = false } = element;
   const editor = useSlateStatic();
   const readOnly = useReadOnly();
-  const [open, setOpen] = useState(openEdit);
+  // 只读预览也会收到正文里的开窗标记，自动弹出会关闭编辑视图中的批注框。
+  const autoOpen = !readOnly && openEdit;
+  const [open, setOpen] = useState(autoOpen);
   const indicatorRef = useRef<HTMLSpanElement | null>(null);
   const [anchorElement, setAnchorElement] = useState<HTMLSpanElement | null>(null);
 
@@ -32,11 +34,11 @@ const Comment: React.FC<CommentProps> = ({ attributes, children, element }) => {
   const totalCommentsCount = useMemo(() => getTotalCommentCount(comments), [comments]);
 
   useEffect(() => {
-    setOpen(openEdit);
-  }, [openEdit]);
+    setOpen(autoOpen);
+  }, [autoOpen]);
 
   useEffect(() => {
-    if (open) return;
+    if (readOnly || open) return;
     if (comments.length === 0) {
       const path = getCommandElementPath(editor, { element });
       if (path) unwrapComment(editor, path);
@@ -177,7 +179,7 @@ const Comment: React.FC<CommentProps> = ({ attributes, children, element }) => {
           }}
           role="button"
           aria-label={totalCommentsCount > 0 ? `查看 ${totalCommentsCount} 条批注` : "添加批注"}
-          className="ml-0.5 inline-flex h-[18px] cursor-pointer select-none items-center gap-0.5 rounded-[6px] px-1 align-text-bottom font-mono text-[11px] font-semibold leading-none text-[var(--ed-comment-icon)] transition-colors hover:bg-[var(--ed-bg-press)]"
+          className="ml-0.5 inline-flex h-[18px] cursor-pointer items-center gap-0.5 rounded-[6px] px-1 align-text-bottom font-mono text-[11px] leading-none font-semibold text-[var(--ed-comment-icon)] transition-colors select-none hover:bg-[var(--ed-bg-press)]"
           contentEditable={false}
           onClick={event => {
             event.stopPropagation();
