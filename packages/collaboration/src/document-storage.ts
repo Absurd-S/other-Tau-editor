@@ -2,6 +2,10 @@ import { unzlibSync, zlibSync } from "fflate";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { NODE_DOCUMENT_MAX_BYTES } from "./node-document";
 
+const nativeHash = globalThis.process?.getBuiltinModule?.("node:crypto").createHash;
+const digest = (bytes: Uint8Array) =>
+  nativeHash ? nativeHash("sha256").update(bytes).digest() : sha256(bytes);
+
 // 十个连续的延续位不能是 Yjs update 的合法首个 varUint。
 const tag = new Uint8Array([...Array(10).fill(255), 84, 68, 1]);
 const header = tag.length + 4 + 32;
@@ -17,7 +21,7 @@ export function readDocumentState(bytes: Uint8Array): Uint8Array {
   } catch {
     throw invalid();
   }
-  if (raw.length !== size || !sha256(raw).every((v, i) => v === bytes[tag.length + 4 + i]))
+  if (raw.length !== size || !digest(raw).every((v, i) => v === bytes[tag.length + 4 + i]))
     throw invalid();
   return raw;
 }
@@ -29,7 +33,7 @@ export function storeDocumentState(raw: Uint8Array): Uint8Array {
   const result = new Uint8Array(header + compressed.length);
   result.set(tag);
   new DataView(result.buffer).setUint32(tag.length, raw.length);
-  result.set(sha256(new Uint8Array(raw.buffer, raw.byteOffset, raw.length)), tag.length + 4);
+  result.set(digest(new Uint8Array(raw.buffer, raw.byteOffset, raw.length)), tag.length + 4);
   result.set(compressed, header);
   const restored = readDocumentState(result);
   if (!raw.every((byte, i) => byte === restored[i])) throw new Error("正文压缩回读不一致");

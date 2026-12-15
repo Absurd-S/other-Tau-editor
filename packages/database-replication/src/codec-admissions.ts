@@ -400,7 +400,8 @@ export class CodecRowAdmissions {
     changes?: readonly ReplicaRowAddress[],
     snapshot?: LocalRows,
     preserved?: ReadonlyMap<string, ReadonlySet<string>>,
-    verifiedExclusions?: ReadonlyMap<string, ReplicaRowAddress>
+    verifiedExclusions?: ReadonlyMap<string, ReplicaRowAddress>,
+    progress?: (completed: number) => void
   ): () => void {
     if (!this.validators.size) return () => undefined;
     // 校验只读同一事务快照；下一次 prepare 重新读取，不能沿用旧祖先。
@@ -563,7 +564,11 @@ export class CodecRowAdmissions {
           if (check) affected.set(dependent, check.address);
         }
       }
-    for (const [key, address] of affected) if (!staged.has(key)) check(address, load(address));
+    for (const [key, address] of affected) {
+      if (staged.has(key)) continue;
+      check(address, load(address));
+      progress?.(staged.size);
+    }
     return () => {
       this.revoke();
       for (const owner of indexed) {

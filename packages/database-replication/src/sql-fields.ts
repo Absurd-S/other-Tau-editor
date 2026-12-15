@@ -153,10 +153,12 @@ export function encodeReplicaSqlFields(
   codecs: ReplicaCodecs,
   context: Parameters<ReplicaValueCodec["fromSql"]>[2],
   resolve: ReplicaSqlReferenceResolver,
-  previous?: (field: string) => FieldValue | undefined
+  previous?: (field: string) => FieldValue | undefined,
+  selected?: ReadonlySet<string>
 ): Record<string, FieldValue> {
   const fields: Record<string, FieldValue> = Object.create(null);
   for (const field of table.fields) {
+    if (selected && !selected.has(field.id)) continue;
     const values = fieldValues(field, row);
     if (!field.reference || isEmptyReplicationReference(field, values)) {
       fields[field.id] = encodeSqlFieldValue(

@@ -1,0 +1,35 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { build } from "esbuild";
+
+export async function upgradeWorkers(onTestFinished: (cleanup: () => void) => void) {
+  const root = join(__dirname, "../../../output");
+  mkdirSync(root, { recursive: true });
+  const directory = mkdtempSync(join(root, "upgrade-"));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  await build({
+    entryPoints: {
+      background: join(__dirname, "../../main/modules/database-replication/background-plan.ts"),
+      "replica-activation-worker": join(
+        __dirname,
+        "../../main/workers/replica-activation.worker.ts"
+      ),
+      runner: join(__dirname, "../../main/modules/database-replication/activation-worker.ts"),
+    },
+    outdir: directory,
+    platform: "node",
+    bundle: true,
+    format: "cjs",
+    external: ["better-sqlite3", "electron", "electron-log", "sqlite-vec"],
+    loader: { ".sql": "text" },
+    logOverride: { "empty-import-meta": "silent" },
+  });
+  const { runActivationWorker } = createRequire(import.meta.url)(
+    join(directory, "runner.js")
+  ) as typeof import("../../main/modules/database-replication/activation-worker");
+  const { desktopBackgroundPlan } = createRequire(import.meta.url)(
+    join(directory, "background.js")
+  ) as typeof import("../../main/modules/database-replication/background-plan");
+  return { directory, runActivationWorker, desktopBackgroundPlan };
+}

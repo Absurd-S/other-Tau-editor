@@ -126,6 +126,11 @@ const steps = [
   "replay",
   "intake",
   "before-write",
+  "write-verification",
+  "admission",
+  "install-plan",
+  "plan-snapshot",
+  "plan-worker",
   "after-write",
   "history-input",
   "history-generation",
@@ -221,6 +226,10 @@ export interface ReplicaDiagnosticDetail {
   readonly businessMs?: number;
   readonly admissionMs?: number;
   readonly publicationMs?: number;
+  readonly observedRows?: number;
+  readonly dependencyCount?: number;
+  readonly scopeCount?: number;
+  readonly checkedScopes?: number;
   readonly captureMs?: number;
   readonly normalizeMs?: number;
   readonly encodeMs?: number;
@@ -383,6 +392,7 @@ const errorCodes = new Set([
   "REPLICA_CHANGESET_CAPACITY",
   "REPLICA_CHANGESET_CLOSED",
   "REPLICA_PLAN_STALE",
+  "REPLICA_VERIFICATION_PENDING",
   "REPLICA_PLAN_CANCELLED",
   "REPLICA_PLAN_INVALID",
   "REPLICA_PLANNING_SCOPE",
@@ -525,6 +535,10 @@ const reasons = new Set([
   "receipt-error",
   "publication-replay",
   "facts-unverified",
+  "missing-mirror",
+  "schema-changed",
+  "external-commit",
+  "connection-changes",
   "event-window",
   "forced-replay",
   "waiting-dependency",
@@ -741,6 +755,10 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "businessMs",
     "admissionMs",
     "publicationMs",
+    "observedRows",
+    "dependencyCount",
+    "scopeCount",
+    "checkedScopes",
     "captureMs",
     "normalizeMs",
     "encodeMs",

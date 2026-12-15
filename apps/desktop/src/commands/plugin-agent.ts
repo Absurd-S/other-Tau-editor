@@ -10,7 +10,8 @@ export function preparePluginAgentRuntime(
   signal: AbortSignal
 ): Disposable & { readonly ready: Promise<AgentRuntimeModuleRef> } {
   const id = crypto.randomUUID();
-  let sent = false;
+  const started = performance.now();
+  let sentAt: number | undefined;
   let disposed = false;
   let releasing: Promise<void> | undefined;
   const dispose = () => {
@@ -18,7 +19,7 @@ export function preparePluginAgentRuntime(
     disposed = true;
     owner.signal.removeEventListener("abort", cancel);
     signal.removeEventListener("abort", cancel);
-    if (sent) releasing = invoke<void>("plugin-local:agent-runtime-release", id);
+    if (sentAt !== undefined) releasing = invoke<void>("plugin-local:agent-runtime-release", id);
     return releasing;
   };
   const cancel = () => {
@@ -30,7 +31,7 @@ export function preparePluginAgentRuntime(
     if (disposed) throw new DOMException("运行模块准备已取消", "AbortError");
     signal.throwIfAborted();
     owner.signal.throwIfAborted();
-    sent = true;
+    sentAt = performance.now();
     const reference = await invoke<AgentRuntimeModuleRef>("plugin-local:agent-runtime-prepare", {
       id,
       pluginId: owner.pluginId,
@@ -41,8 +42,24 @@ export function preparePluginAgentRuntime(
     return reference;
   });
   // 请求信号只取消准备；已返回的引用归插件激活实例所有。
-  void ready.then(() => {
-    if (signal !== owner.signal) signal.removeEventListener("abort", cancel);
-  }, cancel);
+  const report = (outcome: "ready" | "cancelled" | "failed") => {
+    console.info("[agent-extension] runtime", {
+      requestId: id,
+      pluginId: owner.pluginId,
+      outcome,
+      moduleMs: Math.round((sentAt ?? performance.now()) - started),
+      ipcMs: sentAt === undefined ? undefined : Math.round(performance.now() - sentAt),
+    });
+  };
+  void ready.then(
+    () => {
+      if (signal !== owner.signal) signal.removeEventListener("abort", cancel);
+      report("ready");
+    },
+    () => {
+      report(disposed ? "cancelled" : "failed");
+      cancel();
+    }
+  );
   return { ready, dispose };
 }

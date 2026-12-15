@@ -146,6 +146,7 @@ import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections"
 import { replicaReadProtocolEpochs } from "./protocol-epochs";
 import {
   PublicationReferences,
+  metadataEvent,
   ReplicaPublicationQueue,
   type PublicationFlushResult,
   type ReplicaPublicationPolicy,
@@ -1733,6 +1734,24 @@ export class ReplicaStore {
         throw new Error(`检测到未进入复制事务的写入，保留本机数据并暂停覆盖: ${table.name}`);
     }
   }
+  private needsWriteVerification(stamp: string): boolean {
+    return (
+      !!this.#backgroundPlan &&
+      !!this.#onReconcileNeeded &&
+      !this.#captureOnly &&
+      !this.#preparingApply &&
+      (!this.#factMirror || this.#verifiedFactsStamp !== stamp)
+    );
+  }
+
+  /** 只在写入前等待核验。等待期间不持有事务，也不重复执行业务回调。 */
+  prepareWrite(): Promise<void> | undefined {
+    if (this.#depth || !this.#backgroundPlan || !this.needsWriteVerification(this.driver.stamp()))
+      return;
+    if (this.#closed || this.driver.db.inTransaction) throw new Error("REPLICA_PLAN_CANCELLED");
+    return this.reconcileRemote();
+  }
+
   write<T>(
     body: (database: Database.Database) => T,
     admit?: (event: ReplicaEvent | undefined) => undefined
@@ -1765,7 +1784,13 @@ export class ReplicaStore {
   private generateLocalEvent(
     changes: readonly CapturedRow[],
     state: LocalState,
-    timing: { normalizeMs: number; encodeMs: number },
+    timing: {
+      normalizeMs: number;
+      encodeMs: number;
+      scopeCount: number;
+      observedRows: number;
+      dependencyCount: number;
+    },
     lap: () => number,
     references?: PublicationReferences
   ) {
@@ -1798,8 +1823,11 @@ export class ReplicaStore {
       checkpoint.id,
       this.codecs,
       this.rowStorage,
-      this.#localScope
+      this.#localScope,
+      this.#publicationPolicy?.metadataOnly
     );
+    timing.observedRows = captured.observedRows.length;
+    timing.dependencyCount = captured.event.dependencies.length;
     timing.normalizeMs = lap();
     if (captured.event.mutations.length) {
       const logical = encodeReplicaEvent(captured.event);
@@ -1829,7 +1857,7 @@ export class ReplicaStore {
         const key = referenceKey(row.ref);
         if (!observed.has(key)) observed.set(key, row);
       }
-      this.#publicationQueue?.capture(
+      const publication = this.#publicationQueue?.capture(
         event,
         ref => observed.get(referenceKey(ref)) ?? this.rowStorage.current(ref),
         references
@@ -1839,7 +1867,13 @@ export class ReplicaStore {
           "UPDATE replica_state SET next_sequence=?,lamport=?,revision=?,materialized=? WHERE id='main'"
         )
         .run(sequence, clock, increment(state.revision), ROW_STORAGE_FORMAT);
-      return { event, before: captured.observedRows, retainedBindings: captured.retainedBindings };
+      timing.scopeCount = publication?.scopeCount ?? 0;
+      return {
+        event,
+        before: captured.observedRows,
+        retainedBindings: captured.retainedBindings,
+        metadata: publication?.metadata,
+      };
     }
   }
   /** 仅供规划线程中的隔离副本调用，返回复制元数据，不接管业务投影或触发器。 */
@@ -1895,7 +1929,7 @@ export class ReplicaStore {
         const generated = candidate.generateLocalEvent(
           driver.inspect(bytes),
           state,
-          { normalizeMs: 0, encodeMs: 0 },
+          { normalizeMs: 0, encodeMs: 0, scopeCount: 0, observedRows: 0, dependencyCount: 0 },
           () => 0
         );
         if (!generated || generated.retainedBindings.length) return;
@@ -1932,6 +1966,9 @@ export class ReplicaStore {
   private async prepareBatchWrite<T>(
     body: (db: Database.Database, preview?: boolean) => T
   ): Promise<T> {
+    const verification = this.prepareWrite();
+    if (verification) await verification;
+    if (this.#closed) throw new Error("REPLICA_PLAN_CANCELLED");
     const planner = this.#incrementalPlanner,
       mirror = this.#factMirror,
       db = this.driver.db;
@@ -2036,6 +2073,10 @@ export class ReplicaStore {
     };
     const timing = {
       setupMs: 0,
+      scopeCount: 0,
+      checkedScopes: 0,
+      observedRows: 0,
+      dependencyCount: 0,
       admissionMs: 0,
       publicationMs: 0,
       businessMs: 0,
@@ -2048,6 +2089,19 @@ export class ReplicaStore {
     };
     // 已核验的物化行可继续捕获本机修改，尚未安装的收件由后台按逻辑时钟重放。
     const beforeWrite = this.driver.stamp();
+    if (!captured && this.needsWriteVerification(beforeWrite)) {
+      // 同步调用无法在事务边界挂起。唤醒已有规划器，禁止在主线程重放或放行未核验写入。
+      this.#onReconcileNeeded?.();
+      this.diagnostics.changed("plan", "state", {
+        step: "write-verification",
+        role: "source",
+        reason: "facts-unverified",
+        outcome: "waiting",
+      });
+      throw new Error(
+        "REPLICA_VERIFICATION_PENDING: 资料库正在后台核验，本次写入未执行，请稍后重试"
+      );
+    }
     const background =
       !this.#captureOnly &&
       this.#backgroundPlan &&
@@ -2064,6 +2118,7 @@ export class ReplicaStore {
     } else if (!background) this.reconcileForWrite("before-write");
     let event: ReplicaEvent | undefined;
     let installed: ReplicaBatchPlan | undefined;
+    let metadata = false;
     // 只在分页捕获副本相邻的成功事务间移交。回滚、换库和其他写入均撤销复用。
     const references =
       captured && this.driver.pages && this.#publicationQueue
@@ -2148,6 +2203,7 @@ export class ReplicaStore {
             const generated = this.generateLocalEvent(changes, state, timing, lap, references);
             if (generated) {
               event = generated.event;
+              metadata = generated.metadata === true;
               retainedBindings = generated.retainedBindings;
               // 原生捕获有精确前值，但不能据此推进收件和投影的已协调水位。
               const retainBefore =
@@ -2180,7 +2236,11 @@ export class ReplicaStore {
           this.#publicationQueue &&
           (event || installed || this.driver.stamp() !== beforeWrite)
         )
-          this.#publicationQueue.flush(undefined, event?.id ?? installed?.eventId);
+          timing.checkedScopes = this.#publicationQueue.flush(
+            undefined,
+            event?.id ?? installed?.eventId,
+            metadata
+          ).checkedScopes;
         if (admit) {
           const readOnly = Boolean(this.driver.db.pragma("query_only", { simple: true }));
           try {
@@ -3564,15 +3624,17 @@ export class ReplicaStore {
   private async auditOpening(
     yieldToHost: () => Promise<void>,
     progress?: ReplicaStoreOptions["onBootstrapProgress"],
-    stage: "scanning" | "verifying-facts" = "scanning"
+    isolated = false
   ) {
+    const stage = isolated ? "verifying-facts" : "scanning";
     const stamp = this.driver.stamp();
     const started = Date.now();
     const total = this.rowStorage.currentCount();
     let count = 0,
       slice = started;
-    // 不跨事件循环持有 SQLite 迭代器，避免阻塞连接上的代次核对。
-    for (const rows of this.auditFacts(this.rowStorage.currentPages(64))) {
+    // 冻结副本可连续读取行和本机键。活动连接仍逐页释放迭代器，允许宿主复核代次。
+    const pages = isolated ? undefined : this.rowStorage.currentPages(64);
+    for (const rows of this.auditFacts(pages)) {
       count += rows;
       progress?.({ stage, completed: count, total });
       if (count > rows && Date.now() - slice < 12) continue;
@@ -3605,10 +3667,28 @@ export class ReplicaStore {
     if (verified) {
       this.restoreVerifiedMirror(this.driver.stamp());
       this.#publicationReplayRequired = true;
-    } else await this.auditOpening(async () => check(), progress, "verifying-facts");
+    } else await this.auditOpening(async () => check(), progress, true);
     check();
-    const confirm = this.#admissions.prepare();
+    const admissionStart = performance.now();
+    let checked = 0;
+    const confirm = this.#admissions.prepare(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      completed => {
+        checked = completed;
+        progress?.({ stage: "verifying-facts", table: "admission", completed });
+      }
+    );
     confirm();
+    check();
+    this.diagnostics.emit("plan", "prepared", {
+      step: "admission",
+      role: this.#diagnosticRole,
+      count: checked,
+      durationMs: performance.now() - admissionStart,
+    });
     this.#openingProgress = progress;
     let token: PreparedReplicaPlan;
     try {
@@ -3659,7 +3739,14 @@ export class ReplicaStore {
     const { result, mirror } = await this.#backgroundPlan(this, verified, progress);
     try {
       await yieldToHost();
+      const started = performance.now();
       this.adoptBackgroundPlan(result, mirror, stamp, scope, zone);
+      this.diagnostics.emit("plan", "installed", {
+        role: this.#diagnosticRole,
+        step: "install-plan",
+        count: result.events,
+        durationMs: performance.now() - started,
+      });
     } finally {
       if (this.#factMirror !== mirror) mirror.close();
     }
@@ -3673,6 +3760,7 @@ export class ReplicaStore {
     zone: number
   ) {
     if (
+      this.#closed ||
       !this.driver.db.open ||
       this.driver.stamp() !== stamp ||
       this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name)) ||
@@ -3847,8 +3935,8 @@ export class ReplicaStore {
       if (this.#closed) throw new Error("REPLICA_PLAN_CANCELLED");
       if (!options?.retryFailed) this.checkFailedReplay();
     }
-    if (this.#reconciledStamp === this.driver.stamp()) return;
     const stamp = this.driver.stamp();
+    if (this.#reconciledStamp === stamp && !this.needsWriteVerification(stamp)) return;
     const mirror = this.#factMirror;
     const done = this.runRemotePlan()
       .catch(error => {
@@ -3876,8 +3964,8 @@ export class ReplicaStore {
     return done;
   }
   private async runRemotePlan(): Promise<void> {
-    if (this.#verifiedFactsStamp === this.driver.stamp()) {
-      if (this.#incrementalPlanner && this.#factMirror) {
+    if (this.#verifiedFactsStamp === this.driver.stamp() && this.#factMirror) {
+      if (this.#incrementalPlanner) {
         if (await this.planIncremental(this.#incrementalPlanner, this.#factMirror)) return;
         return this.installBackgroundPlan(async () => undefined);
       }
@@ -3890,7 +3978,32 @@ export class ReplicaStore {
         if (!(error instanceof BackgroundReplayRequired)) throw error;
       }
     }
-    await this.installBackgroundPlan(async () => {});
+    const started = performance.now();
+    const previous = this.#verifiedFactsStamp;
+    const current = this.driver.stamp();
+    const reason = !this.#factMirror
+      ? "missing-mirror"
+      : previous === current
+        ? "forced-replay"
+        : (previous && this.driver.stampChange?.(previous, current)) || "facts-unverified";
+    const detail = { step: "write-verification", role: this.#diagnosticRole, reason } as const;
+    this.diagnostics.emit("plan", "start", detail);
+    try {
+      await this.installBackgroundPlan(async () => undefined);
+      this.diagnostics.emit("plan", "summary", {
+        ...detail,
+        outcome: "applied",
+        durationMs: performance.now() - started,
+      });
+    } catch (error) {
+      this.diagnostics.emit(
+        "plan",
+        "summary",
+        { ...detail, outcome: "error", durationMs: performance.now() - started },
+        error
+      );
+      throw error;
+    }
   }
   private *auditFacts(pages?: Generator<LogicalRow[]>): Generator<number> {
     const mirror = this.#factMirror;
@@ -4013,7 +4126,11 @@ export class ReplicaStore {
               const payload = stored.get(id) as Buffer | undefined;
               if (!payload) return false;
               const event = this.replayEvent(readPacket(this.driver.db, payload));
-              if (event.actor === this.configuration.actor) return true;
+              if (
+                event.actor === this.configuration.actor ||
+                metadataEvent(this.#publicationPolicy, event)
+              )
+                return true;
               return this.#publicationPolicy
                 .scopes(event, ref => this.rowStorage.current(ref))
                 .every(
@@ -4091,7 +4208,12 @@ export class ReplicaStore {
       if (checkScopes && this.#publicationPolicy)
         for (const event of inputs.decoded) {
           // 本机新意图只延后尚未接纳的输入，不能撤回其已经观察过的远端前提。
-          if (event.actor === this.configuration.actor || applied.get(event.id)) continue;
+          if (
+            event.actor === this.configuration.actor ||
+            applied.get(event.id) ||
+            metadataEvent(this.#publicationPolicy, event)
+          )
+            continue;
           const scopes = this.#publicationPolicy.scopes(
             event,
             ref => current.get(referenceKey(ref)) ?? this.rowStorage.current(ref)

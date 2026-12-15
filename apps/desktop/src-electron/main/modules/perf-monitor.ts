@@ -1,3 +1,4 @@
+import { replicaPerformanceReport } from "./database-replication/write-diagnostics";
 import { resourceReport } from "./database-replication/resource-diagnostics";
 import { startStallMonitor, stallReport } from "../services/perf-stall";
 import {
@@ -270,6 +271,7 @@ export async function buildSnapshot() {
       replicaMemory: replicaMemoryReport(),
       stalls: stallReport(),
       replicaWork: resourceReport(),
+      replicaPerformance: replicaPerformanceReport(),
     },
     graphics: {
       environment: graphicsInfo,

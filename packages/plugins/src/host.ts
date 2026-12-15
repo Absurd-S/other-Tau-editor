@@ -1849,6 +1849,22 @@ export class PluginHost {
       entry.migrationFailure = undefined;
       entry.state = "activating";
       this.changed();
+      const agent =
+        entry.packageManifest &&
+        typeof entry.packageManifest === "object" &&
+        "agent" in entry.packageManifest &&
+        entry.packageManifest.agent;
+      const started = performance.now();
+      let stage = "definition";
+      const report = (outcome: "active" | "timeout" | "failed") => {
+        if (!agent) return;
+        console.info("[agent-extension] activation", {
+          pluginId: id,
+          stage,
+          outcome,
+          elapsedMs: Math.round(performance.now() - started),
+        });
+      };
       try {
         const activation: Activation = {
           migrations: new ActivationMigrations(),
@@ -1862,6 +1878,7 @@ export class PluginHost {
         await waitForLifecycle(
           async () => {
             const definition = await entry.resolveDefinition(activation.controller.signal);
+            stage = "bind";
             this.assertActive(entry, activation);
             if (
               definition.id !== entry.metadata.id ||
@@ -1915,9 +1932,12 @@ export class PluginHost {
             });
             this.assertActive(entry, activation);
             activation.windows = windows?.api;
+            stage = "activate";
             await activation.instance.activate(activation.context);
+            stage = "storage";
             await activation.storageReady?.();
             this.assertActive(entry, activation);
+            stage = "windows";
             await windows?.ready();
           },
           Date.now() + ACTIVATION_TIMEOUT_MS,
@@ -1930,8 +1950,10 @@ export class PluginHost {
         for (const validate of activation.beforeActivated.splice(0)) validate();
         entry.state = "active";
         for (const commit of activation.onActivated.splice(0)) commit();
+        report("active");
         this.changed();
       } catch (error) {
+        report(error instanceof LifecycleTimeoutError ? "timeout" : "failed");
         const activation = entry.activation;
         if (activation?.migrations.pending) this.restartRequired.set(id, "migration-unconfirmed");
         else if (error instanceof LifecycleTimeoutError)

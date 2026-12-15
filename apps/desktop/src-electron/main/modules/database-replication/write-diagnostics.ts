@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import log from "electron-log";
+import type { ReplicaDiagnosticEvent } from "@tau/database-replication/diagnostics";
 import type { ReplicaStore } from "@tau/database-replication/store";
 
 type Task = "content-preparation" | "history-retention";
@@ -18,6 +19,69 @@ function locations() {
         );
       return file ? [file[1]] : [];
     });
+}
+
+const stages = new Map<string, { count: number; slow: number; maxMs: number; samples: number[] }>();
+const recentPlans: ReplicaDiagnosticEvent[] = [];
+const slowWrites: ReplicaDiagnosticEvent[] = [];
+
+// 只取 ReplicaDiagnostics 已过滤的事件。计数覆盖本次运行，分位数取各类最近的样本。
+export function recordReplicaPerformance(event: ReplicaDiagnosticEvent) {
+  const { phase, action, role, step, tables, durationMs } = event;
+  const write = phase === "capture" && action === "transaction" && role === "source";
+  const plan =
+    phase === "plan" &&
+    (step === "replay" ||
+      step === "admission" ||
+      step === "plan-snapshot" ||
+      step === "plan-worker" ||
+      step === "install-plan" ||
+      step === "write-verification" ||
+      step === "before-write" ||
+      step === "after-write" ||
+      (action === "prepared" && event.mode === "full"));
+  if (!write && !plan) return;
+  if (plan) {
+    recentPlans.push(event);
+    if (recentPlans.length > 32) recentPlans.shift();
+  }
+  if (durationMs === undefined) return;
+  const table = tables?.length === 1 ? tables[0] : undefined;
+  const kind = write
+    ? table === "project" || table === "project_item" || table === "walk_visits"
+      ? table
+      : "other-write"
+    : (role ?? "source") + "/" + (step ?? "full");
+  const stats = stages.get(kind) ?? { count: 0, slow: 0, maxMs: 0, samples: [] as number[] };
+  stats.count++;
+  stats.maxMs = Math.max(stats.maxMs, durationMs);
+  stats.samples.push(durationMs);
+  if (stats.samples.length > 256) stats.samples.shift();
+  if (durationMs >= 100) {
+    stats.slow++;
+    if (write) {
+      slowWrites.push(event);
+      slowWrites.sort((a, b) => (b.durationMs ?? 0) - (a.durationMs ?? 0));
+      if (slowWrites.length > 12) slowWrites.pop();
+    }
+  }
+  stages.set(kind, stats);
+}
+
+export function replicaPerformanceReport() {
+  const summary = Array.from(stages, ([kind, { count, slow, maxMs, samples }]) => {
+    const sorted = [...samples].sort((a, b) => a - b);
+    return {
+      kind,
+      count,
+      slow,
+      maxMs,
+      window: sorted.length,
+      p50Ms: sorted[Math.ceil(sorted.length * 0.5) - 1],
+      p95Ms: sorted[Math.ceil(sorted.length * 0.95) - 1],
+    };
+  });
+  return structuredClone({ summary, recentPlans, slowWrites });
 }
 
 export function createWriteDiagnostics() {

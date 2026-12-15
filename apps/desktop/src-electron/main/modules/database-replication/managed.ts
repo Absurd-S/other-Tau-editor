@@ -38,6 +38,17 @@ function connectionFor(database: Database.Database): Connection {
   return connection;
 }
 
+export function prepareReplicaWrite(database: Database.Database): Promise<void> | undefined {
+  const connection = connections.get(database);
+  const store = connection?.store;
+  if (!store || connection.proxy !== database || database.inTransaction) return;
+  const pending = store.prepareWrite();
+  return pending?.then(() => {
+    if (!database.open || connection.store !== store || connection.opening || connection.failure)
+      throw new Error("DATABASE_CONNECTION_CHANGED: 原资料库连接已失效");
+  });
+}
+
 export function replicaDatabaseProfile(
   database: Database.Database
 ): ReplicationProfile | undefined {

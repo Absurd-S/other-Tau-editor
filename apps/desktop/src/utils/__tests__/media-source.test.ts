@@ -87,6 +87,7 @@ it("资料库资源通过当前正文解析本机地址，附件未就绪时不�
     resolveCollaborationResource: async () => "/replica/blobs/image.bin",
   });
   expect(value?.url).toBe("preview:/replica/blobs/image.bin");
+  mocks.resolveLocalMediaPath.mockClear();
   await expect(
     resolveMediaSource(reference, {
       kind: "image",

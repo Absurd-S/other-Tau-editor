@@ -12,6 +12,7 @@ import type { CapturedRow, NativeScalar } from "./driver";
 import { quoteIdentifier as q } from "./catalog";
 import { referencedPublicationScopes, type ReplicaPublicationPolicy } from "./publication-queue";
 import { replicaDiagnosticId } from "./diagnostics";
+import { includeReferrers } from "./local-rows";
 import { ReplicaIdentities } from "./reference-storage";
 
 export const CHUNKED_SCOPE_PREFIX = "chunked-blob:";
@@ -215,9 +216,12 @@ export function chunkedBlobPublicationPolicy(
 ): ReplicaPublicationPolicy | undefined {
   if (!verifier.manifests.length) return;
   const identities = new ReplicaIdentities(database);
+  const owners = new Set(verifier.manifests.map(table => table.name));
+  includeReferrers(verifier.profile, owners);
   return {
     localInputs: [],
     scopes(event, current) {
+      if (!event.mutations.some(m => owners.has(m.row.table))) return [];
       return [
         ...new Set(
           verifier.manifests
@@ -263,6 +267,7 @@ export function combineChunkedPublicationPolicy(
   if (!automatic) return provided;
   if (!provided) return automatic;
   return {
+    metadataOnly: provided.metadataOnly,
     localInputs:
       automatic.localInputs && provided.localInputs
         ? [...new Set([...automatic.localInputs, ...provided.localInputs])]

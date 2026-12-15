@@ -178,6 +178,22 @@ it("解析失败报告错误，retry 作废缓存后重新解析", async () => {
   });
 });
 
+it("历史原件已确认缺失时停止轮询，手动重试仍可加载修复后的原件", async () => {
+  vi.useFakeTimers();
+  mocks.resolveMediaSource.mockRejectedValueOnce(
+    new Error(
+      "Error invoking remote method 'local-content:resource': Error: RESOURCE_ORIGINAL_UNAVAILABLE"
+    )
+  );
+  await render(<Probe url={`tau-resource:${"a".repeat(64)}`} />);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5000);
+  });
+  expect(captured.resource?.status).toBe("error");
+  await act(async () => captured.resource?.retry());
+  expect(captured.resource?.status).toBe("ready");
+});
+
 it("晚到的资料库附件自动重试并显示，离开组件后不继续查询", async () => {
   vi.useFakeTimers();
   const reference = `tau-resource:${"b".repeat(64)}`;

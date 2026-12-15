@@ -3,6 +3,7 @@ import React, { forwardRef, useEffect, useState } from "react";
 import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import { useMemoizedFn } from "ahooks";
 import { remoteResourceToLocal } from "@/utils";
+import { isOriginalUnavailable } from "@/utils/localMediaPath";
 import useSettingStore from "@/stores/useSettingStore";
 import { useOptionalService } from "@tau/editor";
 import {
@@ -87,7 +88,7 @@ const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) =
         if (!active) return;
         if (url.startsWith(RESOURCE_REFERENCE_PREFIX)) {
           setPreviewUrl(undefined);
-          setWaiting(true);
+          setWaiting(!isOriginalUnavailable(e));
         } else {
           console.error(e);
           setPreviewUrl(url);

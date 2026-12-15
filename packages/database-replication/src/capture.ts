@@ -21,6 +21,7 @@ import type {
   RowReference,
   SqlValue,
 } from "@tau/db-schema/replication";
+import type { ReplicaPublicationPolicy } from "./publication-queue";
 import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
 import { bindValue, localKey, needsRetiredAddress, type IdentityBinding } from "./physical";
 import { quoteIdentifier } from "./catalog";
@@ -57,6 +58,7 @@ type CaptureInput = [
   codecs?: ReplicaCodecs,
   lookupStored?: CaptureLookup,
   localScope?: ReplicaLocalScope,
+  metadataOnly?: ReplicaPublicationPolicy["metadataOnly"],
 ];
 
 export function normalizeCapture(...input: CaptureInput): CapturedEvent {
@@ -88,6 +90,7 @@ function captureRows(
     codecs = {},
     lookupStored,
     localScope,
+    metadataOnly,
   ]: CaptureInput,
   bootstrapReader?: ReturnType<typeof referenceReader>
 ): CapturedEvent {
@@ -290,7 +293,11 @@ function captureRows(
       throw new Error("数据行尚未加入复制基线");
     if (resolving.has(local)) throw new Error("自然主键互相引用，无法推断稳定身份");
     resolving.add(local);
-    const fields = fieldsFor(input);
+    // 自然键只取身份字段。完整正文仍在生成变更时编码，避免为分配地址重复解码。
+    const fields = fieldsFor(
+      input,
+      table.unorderedReferences?.length ? undefined : new Set(table.keyFields)
+    );
     const ref: RowReference = {
       table: tableName,
       key: naturalRowKey(table, fields),
@@ -333,7 +340,10 @@ function captureRows(
         if (event !== checkpointId) dependencies.add(event);
     return binding.ref;
   };
-  const fieldsFor = (input: CapturedInput): Record<string, FieldValue> => {
+  const fieldsFor = (
+    input: CapturedInput,
+    selected?: ReadonlySet<string>
+  ): Record<string, FieldValue> => {
     const table = replicationTable(profile, input.change.table);
     const row = Object.fromEntries(
       table.columns.map((column, index) => [column.name, sqlValue(input.values[index]!)])
@@ -348,7 +358,8 @@ function captureRows(
       id => {
         const known = knownBinding(table.name, input.key);
         return known && knownRow(known.ref)?.fields[id]?.value;
-      }
+      },
+      selected
     );
     for (const field of table.fields) {
       const value = fields[field.id];
@@ -383,19 +394,27 @@ function captureRows(
     }
     const input = inputs.get(localKey(table.name, key));
     if (!input) throw new Error("复制捕获后像缺失");
-    let fields = fieldsFor(input);
+    let fields: Record<string, FieldValue>;
     if (change.operation === "update") {
       const changed = new Set(
         table.columns
           .filter((_, index) => change.newValues[index] !== undefined)
           .map(column => column.name)
       );
-      const groups = table.groups
-        .filter(group =>
-          group.some(id =>
-            table.fields.find(field => field.id === id)?.columns.some(column => changed.has(column))
-          )
+      const affected = table.groups.filter(group =>
+        group.some(id =>
+          table.fields.find(field => field.id === id)?.columns.some(column => changed.has(column))
         )
+      );
+      // 仅对单行、已知前值的纯元数据修改收窄编码，保留整组及直接目标的依赖。
+      const ids = affected.flat();
+      const narrow =
+        changes.length === 1 &&
+        observed &&
+        !table.unorderedReferences?.length &&
+        metadataOnly?.(table.name, "update", ids);
+      fields = fieldsFor(input, narrow ? new Set(ids) : undefined);
+      const groups = affected
         .filter(
           group =>
             !observed ||
@@ -414,7 +433,7 @@ function captureRows(
       fields = Object.fromEntries(Object.entries(fields).filter(([id]) => groups.includes(id)));
       if (!Object.keys(fields).length) continue;
       if (table.appendOnly) throw new Error(`只追加记录不能修改: ${table.name}`);
-    }
+    } else fields = fieldsFor(input);
     const previous =
       table.identity === "allocated" && binding.ref.birth !== "keyed"
         ? restoring.get(localKey(table.name, key))

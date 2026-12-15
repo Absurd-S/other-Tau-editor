@@ -127,6 +127,53 @@ export function createContentPublicationPolicy(
     codecs: ReplicaCodecs = mainReplicaCodecs
   ): ReplicaPublicationPolicy {
     const identities = new ReplicaIdentities(database);
+    // 用协议字段对应的实际列判定，原子组若新增内容相关列则自动退回完整检查。
+    const metadata = new Map<string, Set<string>>();
+    for (const [name, columns] of [
+      ["project", ["last_open_time", "last_open_item_id", "pinned", "archived"]],
+      [
+        "walk_visits",
+        [
+          "kind",
+          "entity_id",
+          "last_seen_time",
+          "seen_count",
+          "muted",
+          "create_time",
+          "update_time",
+        ],
+      ],
+    ] as const) {
+      const table = profile?.tables.find(item => item.name === name);
+      if (!table || table.chunkedBlob) continue;
+      const allowed = new Set<string>(columns);
+      metadata.set(
+        name,
+        new Set(
+          table.fields
+            .filter(
+              field =>
+                field.columns.length > 0 && field.columns.every(column => allowed.has(column))
+            )
+            .map(field => field.id)
+        )
+      );
+    }
+    const itemFields = profile?.tables.find(table => table.name === "project_item")?.fields;
+    const directoryLinks = new Set(
+      itemFields
+        ?.filter(field =>
+          field.columns.every(column => ["children", "parents", "projects"].includes(column))
+        )
+        .map(field => field.id)
+    );
+    const itemDetails = new Set(
+      itemFields
+        ?.filter(field =>
+          field.columns.every(column => ["title", "update_time", "tags"].includes(column))
+        )
+        .map(field => field.id)
+    );
     const histories = Boolean(
       profile?.tables.some(table => table.name === "content_history_versions")
     );
@@ -135,7 +182,8 @@ export function createContentPublicationPolicy(
       table => table.name === "content_history_resources"
     );
     // 只复用相同正文解析出的资源编号。附件可在正文不变时到达或被移除，每轮仍在当前事务核对。
-    const resourceIds = new Map<string, readonly string[]>();
+    const resourceIds = new Map<string, { ids: readonly string[]; bytes: number }>();
+    let cachedBytes = 0;
     const identityIssue = contentIdentityCheck(database, profile);
     const resourceReady = (
       state: Uint8Array,
@@ -146,7 +194,7 @@ export function createContentPublicationPolicy(
       if (!resources) return true;
       const digest = createHash("sha256").update(state).digest("hex");
       const key = digest + ":" + expected;
-      let ids = resourceIds.get(key);
+      let ids = resourceIds.get(key)?.ids;
       if (!ids) {
         const doc = new Y.Doc({ gc: false });
         try {
@@ -177,12 +225,18 @@ export function createContentPublicationPolicy(
           }
           ids = found;
           // 旧身份依赖可变的历史证明，不能仅按正文缓存准入结果。
-          if (ids.length <= 128 && readDocumentIdentity(doc).documentId === expected) {
-            if (resourceIds.size >= 128) {
-              const oldest = resourceIds.keys().next().value;
-              if (oldest) resourceIds.delete(oldest);
+          // 大知识库会按相同顺序遍历正文，按摘要和引用的体积限额，避免小条目逐轮互相淘汰。
+          const bytes = 128 + key.length * 2 + ids.reduce((sum, id) => sum + id.length * 2 + 32, 0);
+          const budget = 4 * 1024 * 1024;
+          if (bytes <= budget && readDocumentIdentity(doc).documentId === expected) {
+            while (cachedBytes + bytes > budget) {
+              const oldest = resourceIds.entries().next().value;
+              if (!oldest) break;
+              resourceIds.delete(oldest[0]);
+              cachedBytes -= oldest[1].bytes;
             }
-            resourceIds.set(key, ids);
+            resourceIds.set(key, { ids, bytes });
+            cachedBytes += bytes;
           }
         } finally {
           doc.destroy();
@@ -275,22 +329,30 @@ export function createContentPublicationPolicy(
           .get(contentId)
       )
         return { reason: "resource", step: "history-resources" };
-      return !histories ||
-        (!baseline &&
-          profile &&
-          isReplicaFieldPublished(
-            database,
-            profile,
-            "content_document_states",
-            [sqlValue(BigInt(contentId))],
-            "state"
-          )) ||
+      // 本机历史回执已匹配时，无需再解码复制行来证明同一份正文已发布。
+      if (
+        !histories ||
         database
-          .prepare(`
-        SELECT 1 FROM content_documents d WHERE d.content_id=?
-        AND (EXISTS(SELECT 1 FROM content_document_history_receipts h WHERE h.content_id=d.content_id AND h.state_hash=?)
-          ${historyResources ? "OR EXISTS(SELECT 1 FROM content_history_versions v JOIN content_history_resources r ON r.version_id=v.id WHERE v.document_id=d.document_id AND json_extract(r.data,'$.stateHash')=?)" : ""})`)
-          .get(contentId, checkpoint.hash, ...(historyResources ? [checkpoint.hash] : []))
+          .prepare(
+            "SELECT 1 FROM content_document_history_receipts WHERE content_id=? AND state_hash=?"
+          )
+          .get(contentId, checkpoint.hash)
+      )
+        return;
+      return (!baseline &&
+        profile &&
+        isReplicaFieldPublished(
+          database,
+          profile,
+          "content_document_states",
+          [sqlValue(BigInt(contentId))],
+          "state"
+        )) ||
+        (historyResources &&
+          database
+            .prepare(`SELECT 1 FROM content_history_versions v JOIN content_history_resources r ON r.version_id=v.id
+              WHERE v.document_id=? AND json_extract(r.data,'$.stateHash')=? LIMIT 1`)
+            .get(content.document_id, checkpoint.hash))
         ? undefined
         : { reason: "history", step: "history-receipt" };
     };
@@ -301,6 +363,15 @@ export function createContentPublicationPolicy(
     return {
       // 发件资格每次封组都重新核对，只有共享绑定和编辑意图改变收件准入。
       localInputs: contentReceptionInputs,
+      metadataOnly(table, kind, fields) {
+        const allowed = metadata.get(table);
+        return (
+          !!allowed &&
+          (kind === "update" || (table === "walk_visits" && kind === "create")) &&
+          fields.length > 0 &&
+          fields.every(id => allowed.has(id))
+        );
+      },
       assertBaselineReady(snapshot) {
         const contents = profile?.tables.find(table => table.name === "contents");
         const local =
@@ -316,7 +387,30 @@ export function createContentPublicationPolicy(
             );
         }
       },
-      scopes: (event, current) => referencedPublicationScopes(event, current, "contents"),
+      scopes(event, current) {
+        // 条目属性修改仍需等自己的正文准备好，目录变动和混合写入保留全部新旧引用。
+        const detailsOnly = event.mutations.every(
+          m =>
+            m.kind === "update" &&
+            m.row.table === "project_item" &&
+            Object.keys(m.fields).every(id => itemDetails.has(id))
+        );
+        if (!detailsOnly) return referencedPublicationScopes(event, current, "contents");
+        return referencedPublicationScopes(
+          event,
+          ref => {
+            const row = current(ref);
+            if (!row || ref.table !== "project_item") return row;
+            return {
+              ...row,
+              fields: Object.fromEntries(
+                Object.entries(row.fields).filter(([id]) => !directoryLinks.has(id))
+              ),
+            };
+          },
+          "contents"
+        );
+      },
       ready(scope) {
         const contentId = localContentId(scope);
         if (contentId === undefined) throw new Error("正文发布范围尚未映射到本机");

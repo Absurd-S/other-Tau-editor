@@ -11,6 +11,7 @@ import {
   type SourceBinding,
 } from "@tau/collaboration";
 import databaseModule from "../database";
+import { prepareReplicaWrite } from "../database-replication/managed";
 import ContentTable from "../tables/content";
 import { ContentDocumentStateTable } from "../tables/content-document-state";
 import { findContentTitle, registerContentSession } from "../collaboration/content-sessions";
@@ -93,6 +94,11 @@ export async function openContent(
   { db, name }: ContentDatabase,
   check: () => void
 ): Promise<ContentSessionSnapshot> {
+  const verification = prepareReplicaWrite(db);
+  if (verification) {
+    await verification;
+    check();
+  }
   const { contentId } = target;
   const repository = runtime.storage.source(db, name, contentId);
   if (repository.shared()) return runtime.openSharedContent(event, target, check);

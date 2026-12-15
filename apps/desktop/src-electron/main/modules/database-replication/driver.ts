@@ -258,6 +258,13 @@ export function readDatabaseTables<T>(
 
 /** Node-API连接与提交效果由桌面宿主持有；SQL复制行为使用共享端口。 */
 export class ReplicaDriver extends SharedReplicaDriver {
+  override readonly stampChange = (before: string, after: string) => {
+    const [data, schema] = JSON.parse(before);
+    const [nextData, nextSchema] = JSON.parse(after);
+    if (schema !== nextSchema) return "schema-changed" as const;
+    return data !== nextData ? ("external-commit" as const) : ("connection-changes" as const);
+  };
+
   constructor(
     readonly options: ReplicaDriverOptions = {},
     input: string | Buffer | Database.Database = ":memory:"

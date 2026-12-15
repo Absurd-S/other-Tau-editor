@@ -27,7 +27,7 @@ async function connectWithProgressTimeout(databaseName: string) {
       const { stage, upgrade, completed = 0 } = payload.progress;
       if (!upgrade && stage !== "scanning" && stage !== "verifying-facts" && stage !== "applying")
         return;
-      const key = `${upgrade ?? "opening"}:${stage}`;
+      const key = `${upgrade ?? "opening"}:${stage}:${payload.progress.table ?? ""}`;
       if (!Number.isSafeInteger(completed) || completed <= (completedByStage.get(key) ?? -1))
         return;
       completedByStage.set(key, completed);

@@ -2,6 +2,7 @@ import { useEffect, useState, type ComponentType, type Ref } from "react";
 import { isManagedResource } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import type { ContentCollaborationBinding } from "@tau/editor-collab";
+import { isOriginalUnavailable } from "@/utils/localMediaPath";
 import { useRoomI18n } from "./room.i18n";
 
 /**
@@ -18,7 +19,7 @@ export function createAssetMedia<P extends { src?: string; ref?: Ref<HTMLMediaEl
     const { t } = useRoomI18n();
     const source = typeof props.src === "string" ? props.src : "";
     const managed = isManagedResource(source);
-    const [resolved, setResolved] = useState<string>();
+    const [resolved, setResolved] = useState<string | null>();
     useEffect(() => {
       let active = true;
       let retry: ReturnType<typeof setTimeout> | undefined;
@@ -29,8 +30,12 @@ export function createAssetMedia<P extends { src?: string; ref?: Ref<HTMLMediaEl
           .then(path => {
             if (active) setResolved(path);
           })
-          .catch(() => {
+          .catch(error => {
             if (active) {
+              if (isOriginalUnavailable(error)) {
+                setResolved(null);
+                return;
+              }
               setResolved("");
               if (source.startsWith(RESOURCE_REFERENCE_PREFIX)) retry = setTimeout(resolve, 1000);
             }
@@ -42,6 +47,7 @@ export function createAssetMedia<P extends { src?: string; ref?: Ref<HTMLMediaEl
         if (retry) clearTimeout(retry);
       };
     }, [source, managed]);
+    if (managed && resolved === null) return <span>{t("asset.unavailable")}</span>;
     if (managed && resolved === "")
       return (
         <div
@@ -52,7 +58,9 @@ export function createAssetMedia<P extends { src?: string; ref?: Ref<HTMLMediaEl
           {t(source.startsWith(RESOURCE_REFERENCE_PREFIX) ? "asset.pending" : `asset.${kind}`)}
         </div>
       );
-    return <Component {...props} ref={props.ref} src={managed ? resolved : source} />;
+    return (
+      <Component {...props} ref={props.ref} src={managed ? (resolved ?? undefined) : source} />
+    );
   }
   AssetMedia.displayName = "CollaborationAssetMedia";
   return AssetMedia;

@@ -1,6 +1,11 @@
 // @vitest-environment node
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
+import {
+  recordReplicaPerformance,
+  replicaPerformanceReport,
+} from "../../modules/database-replication/write-diagnostics";
 import { gunzipSync } from "node:zlib";
 import os from "node:os";
 import {
@@ -47,6 +52,45 @@ it("日志附带本次运行与上次运行，跳过轮转产物，超长只取�
   expect(text).not.toContain("轮转");
   expect(text).not.toContain("xxxxxxxxxx");
   expect(await logFileBytes(dir, current)).toBe(2 * 1024 * 1024 + "上次运行崩溃".length * 3);
+});
+
+it("同步慢写与核验阶段进入压缩快照，原始库名和错误参数不会随反馈导出", async () => {
+  const secret = "private-source/secret.db";
+  const trace = new ReplicaDiagnostics(
+    { source: secret, actor: secret, epoch: secret },
+    recordReplicaPerformance
+  );
+  trace.emit("capture", "transaction", {
+    role: "source",
+    tables: ["project"],
+    durationMs: 8000,
+    checkedScopes: 160,
+  });
+  trace.emit(
+    "plan",
+    "summary",
+    {
+      role: "source",
+      step: "write-verification",
+      reason: "external-commit",
+      outcome: "error",
+      durationMs: 9000,
+    },
+    new Error(secret)
+  );
+  const text = gunzipSync(
+    await compressPerfSnapshot({ main: { replicaPerformance: replicaPerformanceReport() } })
+  ).toString();
+  expect(text).not.toContain(secret);
+  const { recentPlans, slowWrites } = JSON.parse(text).main.replicaPerformance;
+  expect(recentPlans.at(-1)).toMatchObject({
+    reason: "external-commit",
+    outcome: "error",
+    durationMs: 9000,
+  });
+  expect(slowWrites).toContainEqual(
+    expect.objectContaining({ durationMs: 8000, checkedScopes: 160 })
+  );
 });
 
 it("会话同步故障随反馈保留阶段和错误码，文件名与错误原文不进入快照", async () => {

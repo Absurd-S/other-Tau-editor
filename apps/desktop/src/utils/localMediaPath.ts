@@ -17,6 +17,10 @@ const DIRECT_PREFIXES = ["data:", "blob:", "http://localhost", "http://127.0.0.1
 
 const fileDirCache = new Map<string, string>();
 
+// Electron 会在跨进程错误前附加通道信息。历史缺件没有可供轮询下载的原件。
+export const isOriginalUnavailable = (error: unknown) =>
+  String(error).includes("RESOURCE_ORIGINAL_UNAVAILABLE");
+
 const tryDecodeURIComponent = (value: string) => {
   try {
     return decodeURIComponent(value);

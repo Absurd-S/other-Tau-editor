@@ -1,7 +1,10 @@
 // @vitest-environment node
 import { ReplicaRows } from "@tau/database-replication/rows";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { replicaSchemaCookieMatches } from "@tau/database-replication/metadata-maintenance";
+import {
+  packReplicaMetadata,
+  replicaSchemaCookieMatches,
+} from "@tau/database-replication/metadata-maintenance";
 import {
   decodeStoredReference,
   encodeStoredReference,
@@ -19,7 +22,7 @@ import { expect, it } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { policies, schema } from "./fixture";
 
-it("首次分页加入交付前压页，既有语句与结构cookie在压页后仍可捕获新事实", async () => {
+it("首次分页加入不自动压页，显式压页后原语句与结构 cookie 仍能捕获新事实", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tau-first-packed-join-"));
   const source = new ReplicaDriver(),
     target = new ReplicaDriver({}, new Database(join(directory, "target.db")));
@@ -53,6 +56,9 @@ it("首次分页加入交付前压页，既有语句与结构cookie在压页后�
       undefined,
       { metadataStorage: 2 }
     );
+    expect(received.checkpoint()).toEqual(original.checkpoint());
+    expect(String(target.db.pragma("schema_version", { simple: true }))).toBe(cookie);
+    expect(packReplicaMetadata(target.db, true)).toBe(true);
     expect(received.checkpoint()).toEqual(original.checkpoint());
     expect(String(target.db.pragma("schema_version", { simple: true }))).not.toBe(cookie);
     expect(replicaSchemaCookieMatches(target.db, cookie)).toBe(true);

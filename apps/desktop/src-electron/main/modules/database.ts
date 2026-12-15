@@ -35,7 +35,11 @@ import { loadSqliteVecExtension } from "../utils/sqlite-vec-loader";
 import { bindContentWriteConnection } from "./content-events";
 import { createContentAgentCommands } from "./content-runtime/agent/commands";
 import { DATA_TABLE_REPLICA_CHANGED_EVENT } from "./data-table-events";
-import { executeDatabaseCommand, executeDatabaseCommandWithReads } from "./database-command";
+import {
+  executeDatabaseCommand,
+  executeDatabaseCommandWithReads,
+  prepareDatabaseCommand,
+} from "./database-command";
 import { recoverLibraryDownload } from "../services/library-storage/sync-download";
 import EbookTable from "./tables/ebook";
 import { broadcastDatabaseChange } from "./database-notifications";
@@ -1566,7 +1570,8 @@ class DatabaseModule implements Module {
 
     Object.keys(this.eventAndHandlers).forEach(eventName => {
       ipcMain.handle(eventName, async (event, ...args) => {
-        if (event.senderFrame?.isDestroyed()) throw new Error("资料库窗口已重新加载");
+        const frame = event.senderFrame;
+        if (frame?.isDestroyed()) throw new Error("资料库窗口已重新加载");
         const sender = event.sender;
         const win = BrowserWindow.fromWebContents(sender);
         if (!win) throw new Error("No window found");
@@ -1596,6 +1601,21 @@ class DatabaseModule implements Module {
         const commandConnectionId = this.commandConnection(dbName).connectionId;
         const call = trackDatabaseCall("调用", dbName, eventName);
         try {
+          const handler = this.eventAndHandlers[eventName];
+          const pending = prepareDatabaseCommand(db, handler);
+          if (pending) {
+            await pending;
+            this.assertCommandConnection(dbName, commandConnectionId);
+            if (
+              win.isDestroyed() ||
+              sender.isDestroyed() ||
+              frame?.isDestroyed() ||
+              frame !== event.senderFrame ||
+              this.getDatabase(dbName) !== db ||
+              (explicit === undefined && this.windowToDatabase.get(win.id) !== dbName)
+            )
+              throw new Error("DATABASE_CONNECTION_CHANGED: 资料库窗口已重新加载");
+          }
           const res = await withPerfTrace(
             perfTrace,
             {
@@ -1606,7 +1626,6 @@ class DatabaseModule implements Module {
             },
             () =>
               libraryExecution.run(dbName, libraryRegistry.location(dbName).locationId, () => {
-                const handler = this.eventAndHandlers[eventName];
                 if (!readConnection)
                   return executeDatabaseCommand(
                     db,

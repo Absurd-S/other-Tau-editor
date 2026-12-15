@@ -181,31 +181,68 @@ it("切回缺片库时分批核验，期间连接被改写不能交付，重新�
   expect(resumed.driver.db.prepare("SELECT done FROM notes").pluck().get()).toBe(1n);
 });
 
+const backgroundPlan: NonNullable<ReplicaStoreOptions["backgroundPlan"]> = async (
+  source,
+  verified
+) => {
+  const snapshot = await peer(undefined, ":memory:", "receiver", {
+    driver: new ReplicaDriver({}, source.driver.db.serialize()),
+    storeOptions: { initialization: "resume" },
+  });
+  try {
+    let image: Buffer | undefined;
+    const result = await snapshot.planSnapshot(
+      verified,
+      () => undefined,
+      async mirror => {
+        image = mirror.db.serialize();
+      }
+    );
+    if (!image) throw new Error("副本没有生成事实镜像");
+    return { result: structuredClone(result), mirror: new ReplicaDriver({}, image) };
+  } finally {
+    snapshot.close();
+  }
+};
+
+it("核验依据失效时同步写入在回调前被拦下，候选过期或发现未受管事实时原数据保留", async () => {
+  const f = await missing();
+  const store = await peer(undefined, ":memory:", "receiver", {
+    driver: new ReplicaDriver({}, f.target.driver.db.serialize()),
+    storeOptions: { initialization: "resume", backgroundPlan, onReconcileNeeded: () => undefined },
+  });
+  stores.push(store);
+  await store.prepareOpening(() => setImmediate());
+  const db = store.driver.db;
+  const original = store.frames();
+  const invalidate = () =>
+    db.exec("CREATE TEMP TABLE IF NOT EXISTS scratch(v); INSERT INTO scratch VALUES(1)");
+  invalidate();
+  let ran = false;
+  expect(() =>
+    store.write(() => {
+      ran = true;
+    })
+  ).toThrow("REPLICA_VERIFICATION_PENDING");
+  expect(ran).toBe(false);
+  const stale = store.prepareWrite();
+  invalidate();
+  await expect(stale).rejects.toThrow("REPLICA_PLAN_STALE");
+  await Promise.all([store.prepareWrite(), store.prepareWrite()]);
+  expect(store.frames()).toEqual(original);
+  store.write(db => db.exec("INSERT INTO folders(title) VALUES('kept')"));
+  const before = store.frames();
+  db.exec("UPDATE notes SET title='external'");
+  await expect(store.prepareWrite()).rejects.toThrow();
+  expect(db.prepare("SELECT title FROM notes").pluck().get()).toBe("external");
+  expect(db.prepare("SELECT title FROM folders WHERE title='kept'").get()).toEqual({
+    title: "kept",
+  });
+  expect(store.frames()).toEqual(before);
+});
+
 it("后台核验拒绝过时副本，等待的发布组补齐后由原连接原子安装", async () => {
   const f = await missing();
-  const backgroundPlan: NonNullable<ReplicaStoreOptions["backgroundPlan"]> = async (
-    source,
-    verified
-  ) => {
-    const snapshot = await peer(undefined, ":memory:", "receiver", {
-      driver: new ReplicaDriver({}, source.driver.db.serialize()),
-      storeOptions: { initialization: "resume" },
-    });
-    try {
-      let image: Buffer | undefined;
-      const result = await snapshot.planSnapshot(
-        verified,
-        () => {},
-        async mirror => {
-          image = mirror.db.serialize();
-        }
-      );
-      if (!image) throw new Error("副本没有生成事实镜像");
-      return { result: structuredClone(result), mirror: new ReplicaDriver({}, image) };
-    } finally {
-      snapshot.close();
-    }
-  };
   const reopen = async (onReconcileNeeded?: () => void) => {
     const store = await peer(undefined, ":memory:", "receiver", {
       driver: new ReplicaDriver({}, f.target.driver.db.serialize()),

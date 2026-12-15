@@ -7,13 +7,14 @@ import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import { IEditorSlots } from "@tau/editor/extensions/media/services";
 import useSettingStore from "@/stores/useSettingStore";
 import { remoteResourceToLocal } from "@/utils";
+import { isOriginalUnavailable } from "@/utils/localMediaPath";
 import { imagePreviewCache, imagePreviewCacheKey, resolveMediaSource } from "@/utils/mediaSource";
 import {
   desktopEditorSlots,
   desktopResourceService,
 } from "@/services/editorServiceImplementations";
 
-type ResolvedState = Omit<ResourceState, "retry">;
+type ResolvedState = Omit<ResourceState, "retry"> & { unavailable?: boolean };
 
 /** 与内置媒体组件同一套解析：编辑器内走当前 kit 的资源服务（共享文档经协作 binding），编辑器外走应用默认实现 */
 function useResource(url: string, { kind }: { kind: ResourceKind }): ResourceState {
@@ -55,7 +56,8 @@ function useResource(url: string, { kind }: { kind: ResourceKind }): ResourceSta
       })
       .catch(error => {
         console.error(error);
-        if (active) setState({ src: undefined, status: "error" });
+        if (active)
+          setState({ src: undefined, status: "error", unavailable: isOriginalUnavailable(error) });
       });
     return () => {
       active = false;
@@ -67,12 +69,13 @@ function useResource(url: string, { kind }: { kind: ResourceKind }): ResourceSta
     setAttempt(value => value + 1);
   }, [cacheKey]);
   useEffect(() => {
-    if (state.status !== "error" || !url.startsWith(RESOURCE_REFERENCE_PREFIX)) return;
+    if (state.status !== "error" || state.unavailable || !url.startsWith(RESOURCE_REFERENCE_PREFIX))
+      return;
     const timer = setTimeout(retry, 1000);
     return () => clearTimeout(timer);
-  }, [state.status, url, retry]);
+  }, [state.status, state.unavailable, url, retry]);
 
-  return { ...state, retry };
+  return { src: state.src, status: state.status, retry };
 }
 
 function useResourceUpload() {

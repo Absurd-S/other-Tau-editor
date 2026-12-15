@@ -67,6 +67,12 @@ function referrers(profile: ReplicationProfile) {
   return index;
 }
 
+/** 按声明反向扩展可达表，循环引用只访问一次。 */
+export function includeReferrers(profile: ReplicationProfile, tables: Set<string>) {
+  const index = referrers(profile);
+  for (const target of tables) for (const owner of index.get(target) ?? []) tables.add(owner);
+}
+
 /** 存储类型决定本机原材料边界，引用者不能暴露尚未发布的目标身份。 */
 export class LocalRows {
   readonly tables = new Set<string>();
@@ -80,10 +86,12 @@ export class LocalRows {
   readonly #matches = new Map<string, Database.Statement>();
   readonly #references = new Map<string, Database.Statement>();
   readonly #relations = new WeakMap<Database.Database, Map<string, Database.Statement>>();
+  #referenceBytes = 0;
   readonly #fieldReferences = new Map<
     string,
     {
       row: SqlRow;
+      cost: number;
       references: readonly ValueReference[];
       local: ReadonlyMap<string, ScopeAddress>;
     }
@@ -119,10 +127,7 @@ export class LocalRows {
     if (this.tables.size) {
       for (const name of this.#owned) this.tables.add(name);
       for (const name of Object.keys(options.aliases ?? {})) this.tables.add(name);
-      const index = referrers(profile);
-      // Set 会继续访问新加入的引用方，同时截断环。
-      for (const target of this.tables)
-        for (const owner of index.get(target) ?? []) this.tables.add(owner);
+      includeReferrers(profile, this.tables);
     }
   }
   row(table: ReplicationTable, values: readonly NativeScalar[]): SqlRow {
@@ -387,16 +392,26 @@ export class LocalRows {
       ) +
       [...local.keys()].reduce((size, key) => size + key.length * 2 + 256, 0);
     // 只缓存纯解析；身份及别名仍在每次调用时重新读取当前SQL。
-    if (!this.options.bootstrap && cost <= 65536) {
+    // 大目录的引用列表在同一轮归属判断中会被多次访问，按总字节控制缓存。
+    if (!this.options.bootstrap && cost <= 1024 * 1024) {
       const original = Object.fromEntries(
         Object.entries(row).map(([column, value]) => [
           column,
           isReplicaBytes(value) ? new Uint8Array(value) : value,
         ])
       );
-      this.#fieldReferences.set(key, { row: original, references, local });
-      if (this.#fieldReferences.size > 128)
-        this.#fieldReferences.delete(this.#fieldReferences.keys().next().value!);
+      if (cached) {
+        this.#fieldReferences.delete(key);
+        this.#referenceBytes -= cached.cost;
+      }
+      while (this.#referenceBytes + cost > 8 * 1024 * 1024 || this.#fieldReferences.size >= 4096) {
+        const oldest = this.#fieldReferences.entries().next().value;
+        if (!oldest) break;
+        this.#fieldReferences.delete(oldest[0]);
+        this.#referenceBytes -= oldest[1].cost;
+      }
+      this.#fieldReferences.set(key, { row: original, references, local, cost });
+      this.#referenceBytes += cost;
     }
     return this.referenceAddresses(references, local);
   }

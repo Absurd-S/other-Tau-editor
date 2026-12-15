@@ -1,3 +1,4 @@
+import { recordReplicaPerformance } from "./write-diagnostics";
 import { observeResourceWork, recordRetry, type ResourceWork } from "./resource-diagnostics";
 import { isAbsolute } from "node:path";
 import { encodeDesktopCheckpointPart } from "./checkpoint-worker";
@@ -149,6 +150,7 @@ interface Session {
   recovering?: Promise<void>;
   needsRecovery?: boolean;
   recoveryError?: string;
+  verification?: ReplicationStatus["progress"];
   activationError?: Error;
   confirming?: Promise<void>;
   recoveryFailures?: number;
@@ -227,6 +229,9 @@ export class DesktopReplicaHost {
     return session
       ? {
           ...session.sync.status,
+          ...(session.verification
+            ? { phase: "syncing" as const, progress: session.verification }
+            : {}),
           ...(session.historyCollection
             ? {
                 historyCollection: {
@@ -433,6 +438,7 @@ export class DesktopReplicaHost {
       throw new Error("资料库复制已经登记到另一连接");
     const diagnostics = new ReplicaDiagnostics(registration.configuration, event => {
       recordRetry(event);
+      recordReplicaPerformance(event);
       log.info(`[replica:${event.phase}]`, JSON.stringify(event));
     });
     diagnostics.emit("lifecycle", "open");
@@ -516,7 +522,21 @@ export class DesktopReplicaHost {
         ...(incrementalPlanner
           ? {
               incrementalPlanner,
-              backgroundPlan: desktopBackgroundPlan(policies, check, opening.planning.signal),
+              backgroundPlan: desktopBackgroundPlan(
+                policies,
+                check,
+                opening.planning.signal,
+                progress => {
+                  const session = this.sessions.get(key(name));
+                  if (!session || session.store !== store || session.closing) return;
+                  session.verification = progress;
+                  try {
+                    this.notifyProgress?.(name, progress ?? session.sync.status.progress);
+                  } catch (error) {
+                    diagnostics.changed("plan", "state", { step: "write-verification" }, error);
+                  }
+                }
+              ),
               onReconcileNeeded: scheduleReconcile,
             }
           : {}),

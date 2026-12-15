@@ -54,6 +54,11 @@ export interface ReplicaDriverRuntime {
 
 /** SQL复制端口；宿主负责实际SQLite连接和原生调用。 */
 export class ReplicaDriver {
+  /** 水位只作等值比较，宿主可给诊断提供不含水位原值的失效原因。 */
+  readonly stampChange?: (
+    before: string,
+    after: string
+  ) => "schema-changed" | "external-commit" | "connection-changes";
   readonly db: Database.Database;
   mode = 1;
   constructor(private readonly runtime: ReplicaDriverRuntime) {

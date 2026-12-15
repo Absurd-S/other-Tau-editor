@@ -33,6 +33,15 @@
 2. 在 `main.replicaMemory` 中用时间、线程编号和连接编号比较峰值前后及空闲后的样本。查看是 JS 堆、外部内存还是 SQLite 缓存、语句或差异缓冲上升。用 `workers.latest` 和 `workers.peak` 查其他线程；按采样时间去重，勿累加各线程 RSS 或把临时写盘量算成驻留内存。
 3. 用 `main.replicaWork.stages` 的 `syncRound` 对齐 `retries` 和普通日志，检查文件大小、历史与新增记录数、已提交批次、失败阶段、错误码和退避时长。输入改变导致的单会话推迟需要在后续轮次核查补齐情况。若错误码不明确，结合构建映射还原 `locations`，并查看同一轮出现的第一处失败。字段口径见[性能诊断架构](/docs/architecture/desktop/performance.md#主进程内存与同步阻塞)。
 
+4. 查看 `main.replicaPerformance.summary` 和 `slowWrites`。对照 `businessMs`、`normalizeMs`、`persistMs`、`publicationMs` 与 `observedRows`、`checkedScopes`，区分业务执行、捕获、持久化与正文检查。只有浏览记录的独立事务通常不应触发正文检查，有未封存依赖时还需核对关联组。
+5. 在 `recentPlans` 中按角色对齐 `write-verification`、`plan-snapshot`、`plan-worker`、`admission`、`install-plan`。父阶段包含子阶段，不能直接相加。用 `main.stalls` 区分等待与主线程阻塞。出现 `REPLICA_VERIFICATION_PENDING` 表示本次业务回调尚未执行，先核查后续核验结果。Agent 扩展超时可按插件和时间比对 `[agent-extension] activation` 与 `runtime` 的阶段、模块加载和 IPC 耗时，再按请求编号查宿主记录。
+
+## 桌面发布前增量同步检查
+
+在仓库根目录运行 `pnpm check:sync-performance`，使用 Node 对应的本机 SQLite 绑定。脚本串行运行真实工作线程评测和一致性用例。桌面发布命令在写版本号、构建和上传之前执行同一检查。复用安装包时检查的仍是当前工作区，需另核对安装包构建来源。
+
+查看 `apps/desktop/output/replica-performance/latest.json` 的生成时间、平台和各档数据，避免误读上次成功生成的报告。时间单位为毫秒。独立浏览操作 P95 应低于 100，最多观察两行且正文检查数为零。外部提交后同水位请求须合并，不得前台全量回放，5 毫秒心跳最大间隔应低于 500。冷开和单次核验等待各低于 15000。超预算时先查范围与回放，再在空闲机器复测。事件原件、完整性、外键或收发一致性检查失败时停止发布。
+
 ## 视频只有声音或画面停滞
 
 1. 播放问题视频后打开反馈，附带「性能日志」；需要离线分析时执行「导出性能快照」。先按 `media.sessions` 的播放身份、换源代次、页面和时间找到对应记录。重启后同时检查 `incidents[].media` 和 `incidentIndex[].media`。

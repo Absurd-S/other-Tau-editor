@@ -262,6 +262,9 @@ async function main() {
   // 先于回写版本号与构建校验，避免构建完成后才发现没写公告
   assertReleaseNote(releaseNotesDir, version);
 
+  // 本机数据与性能验收在版本回写、构建和上传之前运行，复用安装包时同样检查当前工作区。
+  runPnpm(["check:sync-performance"], { cwd: root, stdio: "inherit" });
+
   if (options.version && !options.dryRun) {
     console.log(`▶ 回写版本号（根目录与 apps/desktop）...`);
     desktopPkg.version = version;
