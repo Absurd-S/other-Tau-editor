@@ -15,7 +15,11 @@ import { NodeTree } from "./node-tree";
 import { NODE_TREE_LIMITS } from "./model-limits";
 import { CollaborationError, type ContentNode, type SharedContent } from "./protocol";
 import { sharedValueEquals } from "./shared-values";
-import { contentResourceSlots, contentResourceValues } from "@tau/db-schema/content-resources";
+import {
+  contractResourceSpecs,
+  contentResourceSlots,
+  contentResourceValues,
+} from "@tau/db-schema/content-resources";
 import { isSafeResource } from "./resource-policy";
 
 import { NODE_DOCUMENT_VERSION, readDocumentIdentity } from "./document-version";
@@ -427,7 +431,7 @@ export function validateNodeTreeWithContracts(
         json(value instanceof Y.AbstractType ? value.toJSON() : value);
       }
       const payload = { ...properties.toJSON(), ...fields.toJSON() };
-      for (const slot of contentResourceSlots(payload, contract.resources))
+      for (const slot of contentResourceSlots(payload, contractResourceSpecs(contract)))
         for (const value of contentResourceValues(slot))
           if (!options.allowLocalResources && !isSafeResource(value))
             fail("INVALID_DOCUMENT", "共享资源包含本地路径或私有资源地址");
@@ -580,7 +584,7 @@ export function collectNodeDocumentResources(doc: Y.Doc): string[] {
       const contract = tree.contract(id);
       if (!contract) throw new Error("资源节点契约缺失");
       const payload = { ...tree.properties(id).toJSON(), ...tree.fields(id).toJSON() };
-      for (const slot of contentResourceSlots(payload, contract.resources))
+      for (const slot of contentResourceSlots(payload, contractResourceSpecs(contract)))
         for (const reference of contentResourceValues(slot)) references.add(reference);
     }
     const banner = doc.getMap("meta").get("bannerBg");

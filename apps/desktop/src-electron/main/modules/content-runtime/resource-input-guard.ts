@@ -4,7 +4,11 @@ import {
   NODE_CONTRACT_PROPERTY,
   type ContentContractDictionary,
 } from "@tau/db-schema/content-contracts";
-import { contentResourceSlots, contentResourceValues } from "@tau/db-schema/content-resources";
+import {
+  contractResourceSpecs,
+  contentResourceSlots,
+  contentResourceValues,
+} from "@tau/db-schema/content-resources";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
 import { replicaDatabaseProfile } from "../database-replication/managed";
 
@@ -28,7 +32,7 @@ export function assertReplicaContentResources(
       (!contract || contract.type !== node.type || contract.domain !== "editor-node")
     )
       throw new Error("正文附件契约尚未准备，请通过资源准备入口重试");
-    const specs = contract?.resources;
+    const specs = contract && contractResourceSpecs(contract);
     for (const slot of contentResourceSlots(node, specs))
       for (const reference of contentResourceValues(slot)) {
         if (reference.startsWith(RESOURCE_REFERENCE_PREFIX)) {

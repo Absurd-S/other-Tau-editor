@@ -8,7 +8,11 @@ import {
 import { NodeTree } from "./node-tree";
 import { CollaborationError } from "./protocol";
 import { WHITEBOARD_LIMITS } from "./model-limits";
-import { contentResourceSlots, contentResourceValues } from "@tau/db-schema/content-resources";
+import {
+  contractResourceSpecs,
+  contentResourceSlots,
+  contentResourceValues,
+} from "@tau/db-schema/content-resources";
 import { isSafeResource } from "./resource-policy";
 import type { WhiteboardFieldBindings } from "./whiteboard-types";
 
@@ -188,7 +192,7 @@ export function collectWhiteboardDocumentResources(doc: Y.Doc): string[] {
             if (!contract) throw new Error("富文本契约缺失");
             scan(
               { ...tree.properties(id).toJSON(), ...tree.fields(id).toJSON() },
-              contract.resources
+              contractResourceSpecs(contract)
             );
           }
         } finally {

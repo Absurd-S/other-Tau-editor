@@ -115,7 +115,24 @@ export interface LibraryFileScope {
   locationId?: string;
 }
 
+export type ResourceUpgradeAction = "status" | "start" | "next" | "pause" | "undo";
+export type ResourceIssue = "missing" | "changed" | "busy" | "invalid" | "excluded";
+export interface ResourceUpgradeStatus {
+  mode: "upgrade" | "undo";
+  phase: "idle" | "running" | "paused" | "done";
+  checked: number;
+  changed: number;
+  issues: Record<ResourceIssue, number>;
+  examples: { table: string; key: string; reason: ResourceIssue }[];
+  canUndo: boolean;
+  run: string;
+}
+
 export const libraryStorageCommands = {
+  resourceUpgrade: command<
+    [LibraryFileScope, ResourceUpgradeAction, string],
+    ResourceUpgradeStatus
+  >("library-storage:resource-upgrade"),
   replicaDiagnostics: command<[LibraryFileScope], ReplicaDiagnosticSummary>(
     "library-storage:replica-diagnostics"
   ),

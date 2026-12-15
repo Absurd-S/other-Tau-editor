@@ -1,3 +1,4 @@
+import { ResourceUpgrade } from "../storage/ResourceUpgrade";
 import { storageTranslator, useStorageI18n } from "../storage/i18n";
 import { produce } from "immer";
 import { Info } from "lucide-react";
@@ -75,6 +76,7 @@ export function ResourceSection() {
           />
         </SettingRow>
       </SettingsGroup>
+      <ResourceUpgrade />
       <SettingsNote icon={<Info size={14} />}>
         {storageTranslator.t("destination.note")}
       </SettingsNote>

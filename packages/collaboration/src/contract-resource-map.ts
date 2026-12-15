@@ -4,6 +4,7 @@ import {
   type ContentContractDictionary,
 } from "@tau/db-schema/content-contracts";
 import {
+  contractResourceSpecs,
   contentResourceSlots,
   contentResourceValues,
   mapNodeResources,
@@ -32,11 +33,13 @@ export async function mapContractDocumentResources(
     if (!contract || contract.domain !== "editor-node" || contract.type !== node.type)
       throw new Error("资源投影缺少匹配的节点契约");
     const replacements = new Map<string, string>();
-    for (const slot of contentResourceSlots(node, contract.resources))
+    for (const slot of contentResourceSlots(node, contractResourceSpecs(contract)))
       for (const reference of contentResourceValues(slot))
         replacements.set(reference, await transform(reference));
     return {
-      ...mapNodeResources(node, contract.resources, reference => replacements.get(reference)),
+      ...mapNodeResources(node, contractResourceSpecs(contract), reference =>
+        replacements.get(reference)
+      ),
       children: await Promise.all(node.children.map(visit)),
     };
   };

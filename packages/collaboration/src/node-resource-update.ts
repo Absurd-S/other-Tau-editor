@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import { NodeTree } from "./node-tree";
 import {
+  contractResourceSpecs,
   contentResourceSlots,
   contentResourceValues,
   mapNodeResources,
@@ -35,10 +36,10 @@ export async function prepareNodeResourceUpdate(
       if (!contract) throw new Error("资源准备缺少节点契约");
       const properties = tree.properties(id).toJSON(),
         next = new Map<string, string>();
-      for (const slot of contentResourceSlots(properties, contract.resources))
+      for (const slot of contentResourceSlots(properties, contractResourceSpecs(contract)))
         for (const reference of contentResourceValues(slot))
           next.set(reference, await transform(reference));
-      const mapped = mapNodeResources(properties, contract.resources, reference =>
+      const mapped = mapNodeResources(properties, contractResourceSpecs(contract), reference =>
         next.get(reference)
       );
       if (canonicalJson(properties) !== canonicalJson(mapped)) {

@@ -221,6 +221,45 @@ export function registerLibraryStorageCommands(): void {
     const { fileContextForEvent } = await import("./request");
     return fileContextForEvent(event, scope);
   });
+  libraryStorageCommands.resourceUpgrade.register(async (event, scope, action, run) => {
+    assertWindow(event);
+    const { fileContextForEvent } = await import("./request");
+    const { default: database } = await import("../../modules/database");
+    const { resourceUpgrade } = await import("./resource-upgrade");
+    const context = fileContextForEvent(event);
+    const name = context.databaseName;
+    const db = database.getDatabase(name);
+    if (
+      !db?.open ||
+      scope?.databaseName !== name ||
+      scope.connectionId !== context.connectionId ||
+      scope.locationId !== context.locationId
+    )
+      throw new Error("DATABASE_REPLACED: 附件整理所属资料库已变化");
+    const check = () => {
+      assertWindow(event);
+      const current = fileContextForEvent(event);
+      if (
+        !db.open ||
+        database.getDatabase(name) !== db ||
+        current.databaseName !== name ||
+        current.connectionId !== context.connectionId ||
+        current.locationId !== context.locationId
+      )
+        throw new Error("DATABASE_REPLACED: 整理期间资料库已变化");
+    };
+    return resourceUpgrade(
+      {
+        db,
+        context,
+        check,
+        importFile: (path, guard) => database.importReplicaResource(name, path, guard),
+        onChange: () => database.notifyExternalWrite("library-storage:resource-upgrade", name),
+      },
+      action,
+      run
+    );
+  });
   libraryStorageCommands.startResource.register(async (event, scope) => {
     assertWindow(event);
     const { startResource } = await import("./import-resource");

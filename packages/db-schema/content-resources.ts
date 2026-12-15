@@ -45,6 +45,28 @@ export const BUILTIN_CONTENT_RESOURCES = {
   ],
 } as const satisfies ContentResourceDeclarations;
 
+/** 网页块从第二版起声明本地 HTML 原件，旧版契约仍用于历史正文。 */
+export const WEBVIEW_ELEMENT = {
+  type: "webview",
+  kind: "block",
+  isVoid: true,
+  dataVersion: 2,
+  resources: BUILTIN_CONTENT_RESOURCES.webview,
+} as const;
+
+/** 第一版网页块没有声明 HTML 资源。历史节点的契约身份不可改写，读写两端补足相同的字段语义。 */
+export function contractResourceSpecs(contract: import("./content-contracts").DataContract) {
+  if (
+    contract.domain === "editor-node" &&
+    contract.owner === "tau.webview" &&
+    contract.type === "webview" &&
+    contract.dataVersion === 1 &&
+    !contract.resources.length
+  )
+    return BUILTIN_CONTENT_RESOURCES.webview;
+  return contract.resources;
+}
+
 const UNSAFE_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 const SEGMENT = /^[A-Za-z_$][\w$-]*(\[\])?$/;
 const FIELD = /^[A-Za-z_$][\w$-]*$/;

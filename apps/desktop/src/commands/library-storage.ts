@@ -2,7 +2,11 @@ import { libraryStorageCommands } from "./contracts/library-storage";
 import type { CreateLibraryRequest, MoveLibraryRequest } from "./contracts/library-storage";
 import { withModule } from "./module-init";
 import { currentCommandScope } from "@/services/command-context";
-import type { LibraryFileContext, LibraryFileScope } from "./contracts/library-storage";
+import type {
+  LibraryFileContext,
+  LibraryFileScope,
+  ResourceUpgradeAction,
+} from "./contracts/library-storage";
 import type { ReplicaLibraryPairingRequest } from "@tau/database-replication/main/library-pairing";
 import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
 import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
@@ -54,6 +58,11 @@ export const moveLibraryDirectory = (request: MoveLibraryRequest) =>
 export const readLibraryFileContext = (
   scope: LibraryFileScope | undefined = currentCommandScope()
 ) => withModule("setting", () => libraryStorageCommands.context.call(scope));
+export const upgradeLibraryResources = (
+  scope: LibraryFileScope,
+  action: ResourceUpgradeAction,
+  run = ""
+) => withModule("setting", () => libraryStorageCommands.resourceUpgrade.call(scope, action, run));
 export const startLibraryResource = (context: LibraryFileContext) =>
   withModule("setting", () => libraryStorageCommands.startResource.call(context));
 export const finishLibraryResource = (stage: string, size: number | null) =>

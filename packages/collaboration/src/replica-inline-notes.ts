@@ -4,6 +4,7 @@ import {
   validateContentContractsWithDigest,
 } from "@tau/db-schema/content-contracts";
 import {
+  contractResourceSpecs,
   contentResourceSlots,
   contentResourceValues,
   type ContentResourceSpec,
@@ -52,9 +53,10 @@ export function documentReferences(value: unknown): ValueReference[] {
       contract = typeof id === "string" && contracts[id];
     if (!contract || contract.domain !== "editor-node" || contract.type !== node.type)
       throw new Error("内联笔记节点契约尚未准备");
-    for (const slot of contentResourceSlots(node, contract.resources))
+    for (const slot of contentResourceSlots(node, contractResourceSpecs(contract)))
       for (const reference of contentResourceValues(slot))
-        references.push(resourceValueReference(reference));
+        if (contract.resources.length || reference.startsWith("tau-resource:"))
+          references.push(resourceValueReference(reference));
     const entity = CONTENT_ENTITY_NODE_CONTRACTS[contract.type];
     const metadata = contentMetadataReference(node, contract.owner, contract.type);
     if ((entity && entity.owner === contract.owner) || metadata) {

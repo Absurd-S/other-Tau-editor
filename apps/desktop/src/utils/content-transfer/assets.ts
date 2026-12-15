@@ -5,6 +5,7 @@
 
 import type { Descendant } from "slate";
 import {
+  contractResourceSpecs,
   mapNodeResources,
   type ContentResourceDeclarations,
   type ContentResourceKind,
@@ -77,7 +78,7 @@ const mapNode = (
     record = mapNodeResources(
       record,
       typeof record.tauContract === "string"
-        ? options.contracts?.[record.tauContract]?.resources
+        ? contract && contractResourceSpecs(contract)
         : declarations[record.type],
       (url, kind) =>
         url.trim()
