@@ -29,13 +29,13 @@ export function mobileCompaction(
     error,
   });
   const events = ["pointerdown", "keydown", "input", "scroll", "visibilitychange"];
+  const active = () => task.interrupt();
   for (const name of events)
-    globalThis.document?.addEventListener(name, task.interrupt, { passive: true, capture: true });
+    globalThis.document?.addEventListener(name, active, { passive: true, capture: true });
   return {
     interrupt: task.interrupt,
     async close() {
-      for (const name of events)
-        globalThis.document?.removeEventListener(name, task.interrupt, true);
+      for (const name of events) globalThis.document?.removeEventListener(name, active, true);
       await task.close();
       await cancelling;
     },

@@ -25,6 +25,7 @@ export interface PlanningRequest {
 }
 export type PlanningReply =
   | { diagnostic: ReplicaDiagnosticEvent }
+  | { unconsumed: true }
   | { result: ReplicaIncrementalPlan | ReplicaBatchPlan | undefined }
   | { error: string };
 
@@ -94,10 +95,9 @@ export function desktopIncrementalPlanner(
         queueMs: performance.now() - queuedAt,
       });
     }
-    if (!("batch" in input)) {
-      changes = [];
-      pendingBytes = 0;
-    }
+    // 读事务开始前可能有新提交。收到成功回执后才移除已消费前缀，在途追加仍计入预算。
+    const sent = message.changes.length;
+    const sentBytes = sent ? pendingBytes : 0;
     return new Promise<ReplicaIncrementalPlan | ReplicaBatchPlan | undefined>((resolve, reject) => {
       const cleanup = () => {
         worker.off("message", receive);
@@ -115,6 +115,11 @@ export function desktopIncrementalPlanner(
         if ("diagnostic" in reply) return source.diagnostics.forward(reply.diagnostic);
         if ("error" in reply) return fail(new Error(reply.error));
         cleanup();
+        if ("unconsumed" in reply) return reject(new Error("REPLICA_PLAN_STALE"));
+        if (sent) {
+          changes.splice(0, sent);
+          pendingBytes -= sentBytes;
+        }
         resolve(reply.result);
       };
       worker.on("message", receive);

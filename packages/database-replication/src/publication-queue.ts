@@ -21,6 +21,37 @@ import {
 import type { LocalRows } from "./local-rows";
 import { ReplicaRows } from "./rows";
 
+const references = Symbol("publicationReferences");
+type ReadRow = ((ref: RowReference) => LogicalRow | undefined) & {
+  [references]?: PublicationReferences;
+};
+
+/** 同一写入水位只记直接引用，不保留历史正文。每次从原事件重新求完整闭包。 */
+export class PublicationReferences {
+  private readonly links = new Map<string, readonly RowReference[]>();
+  private remaining = 512 * 1024;
+
+  targets(ref: RowReference, read: ReadRow) {
+    const key = referenceKey(ref);
+    const cached = this.links.get(key);
+    if (cached) return cached;
+    const row = read(ref);
+    if (!row) return [];
+    const targets = Object.values(row.fields).flatMap(field =>
+      valueReferences(field.value).map(value => value.target)
+    );
+    if (this.remaining > 0 && this.links.size < 2048) {
+      this.remaining -=
+        key.length + targets.reduce((sum, target) => sum + referenceKey(target).length, 0);
+      if (this.remaining >= 0) this.links.set(key, targets);
+    }
+    return targets;
+  }
+  changed(event: ReplicaEvent) {
+    for (const mutation of event.mutations) this.links.delete(referenceKey(mutation.row));
+  }
+}
+
 export interface ReplicaPublicationPolicy {
   /** 本机准备依赖；未声明时保守重放发布状态。 */
   readonly localInputs?: readonly string[];
@@ -41,7 +72,7 @@ export interface ReplicaPublicationPolicy {
 /** 引用由复制声明归一化，新业务只需沿用同一种存储引用。 */
 export function referencedPublicationScopes(
   event: ReplicaEvent,
-  current: (ref: RowReference) => LogicalRow | undefined,
+  current: ReadRow,
   table: string
 ): string[] {
   const queue = event.mutations.map(mutation => mutation.row),
@@ -59,10 +90,15 @@ export function referencedPublicationScopes(
       scopes.add(referenceKey(ref));
       continue;
     }
-    const row = current(ref);
-    if (row)
-      for (const field of Object.values(row.fields))
-        for (const reference of valueReferences(field.value)) queue.push(reference.target);
+    const index = current[references];
+    if (index) {
+      for (const target of index.targets(ref, current)) queue.push(target);
+    } else {
+      const row = current(ref);
+      if (row)
+        for (const field of Object.values(row.fields))
+          for (const reference of valueReferences(field.value)) queue.push(reference.target);
+    }
   }
   return [...scopes].sort();
 }
@@ -143,9 +179,17 @@ export class ReplicaPublicationQueue {
     private readonly diagnostics?: ReplicaDiagnostics
   ) {}
 
-  capture(event: ReplicaEvent, current: (ref: RowReference) => LogicalRow | undefined) {
+  capture(
+    event: ReplicaEvent,
+    current: (ref: RowReference) => LogicalRow | undefined,
+    index = new PublicationReferences()
+  ) {
     if (!this.db.inTransaction) throw new Error("待发布事件必须与业务修改同事务保存");
-    const scopes = [...new Set(this.policy.scopes(event, current))];
+    // 更新使用前值，新增使用本次写入值，下一笔读取不得继承本次事件的旧边。
+    index.changed(event);
+    const read = Object.assign((ref: RowReference) => current(ref), { [references]: index });
+    const scopes = [...new Set(this.policy.scopes(event, read))];
+    index.changed(event);
     if (
       scopes.some(
         scope => typeof scope !== "string" || !scope || scope.length > 16384 || scope.includes("\0")

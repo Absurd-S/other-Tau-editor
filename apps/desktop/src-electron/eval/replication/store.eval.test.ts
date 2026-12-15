@@ -43,6 +43,54 @@ import { binding, exchange, namespace, peer, policies, schema, visible } from ".
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
 
+it.each(["Node", "WASM"] as const)(
+  "%s 追加版本时保全旧链，同轮修改祖先必须生效，过期计划不能重新安装旧引用",
+  async engine => {
+    // 正文接收曾将整条版本链带入写回。只读的祖先一旦被另一事件修改就必须重算。
+    const runtime = engine === "WASM" ? await WasmReplicaRuntime.create() : undefined;
+    const create = async (actor: string, checkpoint?: ReplicaCheckpoint) => {
+      const store = await peer(checkpoint, ":memory:", actor, {
+        driver: runtime?.open(),
+        policies: { ...policies, versions: { identity: "natural" } },
+        initialize(db) {
+          db.exec(
+            "CREATE TABLE versions(id TEXT PRIMARY KEY NOT NULL,parent TEXT REFERENCES versions(id),value TEXT NOT NULL)"
+          );
+          if (!checkpoint)
+            db.exec(
+              "INSERT INTO versions VALUES('a',NULL,'one'),('b','a','two'),('c','b','three')"
+            );
+        },
+      });
+      owned.push(store);
+      return store;
+    };
+    const source = await create("sender");
+    const target = await create("receiver", source.checkpoint());
+    source.write(db => db.exec("INSERT INTO versions VALUES('d','c','four')"));
+    await exchange(source, target);
+    target.assertOriginalReplay();
+    source.write(db => db.exec("INSERT INTO versions VALUES('e','d','five')"));
+    for (const frame of source.frames()) await target.receive(frame);
+    const stale = target.prepare();
+    source.write(db => db.exec("UPDATE versions SET value='revised' WHERE id='b'"));
+    for (const frame of source.frames()) await target.receive(frame);
+    expect(target.commit(stale)).toBe("stale");
+    target.reconcile();
+    expect(
+      target.driver.db.prepare("SELECT id,parent,value FROM versions ORDER BY id").raw().all()
+    ).toEqual([
+      ["a", null, "one"],
+      ["b", "a", "revised"],
+      ["c", "b", "three"],
+      ["d", "c", "four"],
+      ["e", "d", "five"],
+    ]);
+    expect(target.driver.db.pragma("foreign_key_check")).toEqual([]);
+    target.assertOriginalReplay();
+  }
+);
+
 it("解析器修复后重新接纳隔离原件，坏包与本机未确认队列继续保留", async () => {
   const source = await peer();
   owned.push(source);

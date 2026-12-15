@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { canonicalJson, decodeReplicaEvent, encodeReplicaEvent } from "@tau/db-schema/replication";
-import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
+import type { ReplicaCheckpoint, ReplicaValueCodec } from "@tau/db-schema/replication";
 import { buildIncrementalReader, peer, binding, namespace, schema, policies } from "./fixture";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
@@ -177,7 +177,12 @@ it("只读规划线程复用镜像，过时结果不能覆盖本机事务，迟�
     await target.warmIncrementalPlanner();
     // 本机连续提交的两笔修改必须先于远端对同一行的修改进入规划镜像。
     target.write(db => db.exec("INSERT INTO folders(title) VALUES('initial')"));
+    // 在途任务先占住读线程，第二次请求必定在主库新提交之后才取得读快照。
+    const warm = target.warmIncrementalPlanner();
+    const queued = target.warmIncrementalPlanner();
     target.write(db => db.exec("UPDATE folders SET title='edited' WHERE title='initial'"));
+    const [, stale] = await Promise.allSettled([warm, queued]);
+    expect(stale).toMatchObject({ status: "rejected", reason: { message: "REPLICA_PLAN_STALE" } });
     await apply(source, target.frames());
     source.write(db => db.exec("UPDATE folders SET title='remote' WHERE title='edited'"));
     for (const title of ["one", "two"]) {
@@ -187,6 +192,14 @@ it("只读规划线程复用镜像，过时结果不能覆盖本机事务，迟�
       expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe(title);
     }
     expect(target.driver.db.prepare("SELECT title FROM folders").pluck().get()).toBe("remote");
+    // 收件在规划期间前进，传输重试必须从新快照重算，不能把先完成的旧结果当成最终状态。
+    source.write(db => db.exec("UPDATE folders SET title='incoming'"));
+    for (const frame of source.frames()) await target.receive(frame);
+    const refreshing = target.reconcileRemote({ retryFailed: true });
+    source.write(db => db.exec("UPDATE folders SET title='newest'"));
+    for (const frame of source.frames()) await target.receive(frame);
+    await refreshing;
+    expect(target.driver.db.prepare("SELECT title FROM folders").pluck().get()).toBe("newest");
     late.write(db => db.exec("UPDATE notes SET body='late'"));
     for (const frame of late.frames()) await target.receive(frame);
     await target.reconcileRemote();
@@ -318,6 +331,50 @@ it("近期迟到修改只重算有界尾段，结果与关闭缓存的规范重�
     body: "本机正文 79",
   });
   equal(warm, cold);
+});
+
+it("尾段回退保留未改行的读取依赖，迟到写入使其失效时与完整重放一致", async () => {
+  // 待办的迟到输入曾使一次小窗口核验整库。这里只通过校验器读取分组，没有外键提示。
+  const validation: NonNullable<ReplicaValueCodec["rowValidation"]> = {
+    cacheable: true,
+    reads: ["folders"],
+    validate(row, read) {
+      if (row.title.kind !== "text" || row.title.value !== "locked") return;
+      const group = read("folders", [{ kind: "integer", value: "1" }]);
+      if (group?.title.kind !== "text" || group.title.value !== "open")
+        throw new Error("分组不能关闭");
+    },
+  };
+  const create = async (actor: string, checkpoint?: ReplicaCheckpoint, full = false) => {
+    const store = await peer(checkpoint, ":memory:", actor, {
+      storeOptions: full ? { eventWindow: false } : {},
+      policies: { notes: { ...policies.notes, codecs: { body: "json-value@1" } } },
+      codecs: {
+        ...standardReplicaCodecs,
+        "json-value@1": { ...standardReplicaCodecs["json-value@1"], rowValidation: validation },
+      },
+      initialize(db) {
+        if (!checkpoint)
+          db.exec(
+            "INSERT INTO folders(title) VALUES('open');INSERT INTO notes(title,body) VALUES('free','{}')"
+          );
+      },
+    });
+    stores.push(store);
+    return store;
+  };
+  const warm = await create("a");
+  const checkpoint = warm.checkpoint();
+  const late = await create("b", checkpoint);
+  const cold = await create("c", checkpoint, true);
+  warm.write(db => db.exec("UPDATE notes SET title='locked'"));
+  warm.write(db => db.exec("INSERT INTO opaque(wide) VALUES(42)"));
+  late.write(db => db.exec("UPDATE folders SET title='closed'"));
+  await apply(cold, warm.frames());
+  await apply(warm, late.frames());
+  await apply(cold, late.frames());
+  equal(warm, cold);
+  expect(warm.driver.db.prepare("SELECT title FROM folders").pluck().get()).toBe("open");
 });
 
 it("原生捕获后收到同一时钟的独立写入，只撤回有前值的尾段并与完整重放一致", async () => {

@@ -85,12 +85,12 @@ function pageReadAhead(
         for (const n of group) siblings.set(n, group);
       }
     },
-    take(number: number) {
+    take(number: number, cached: (page: number) => boolean) {
       const hints = blocks.has(number) ? blocks : siblings;
       const block = hints.get(number);
       if (!block) return;
       for (const n of block) hints.delete(n);
-      return [number, ...block.filter(n => n !== number)];
+      return [number, ...block.filter(n => n !== number && !cached(n))];
     },
     restore(material: string) {
       try {
@@ -351,8 +351,8 @@ export async function openMobileReplicaFileSnapshot(
         pages,
         read,
         accessed: hints?.accessed,
-        readAhead(number) {
-          const numbers = hints?.take(number);
+        readAhead(number, cached) {
+          const numbers = hints?.take(number, cached);
           if (numbers) return { numbers, bytes: read(number, numbers.length, numbers) };
         },
         close,

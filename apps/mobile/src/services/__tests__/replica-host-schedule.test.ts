@@ -249,7 +249,7 @@ it("后台整理等待持续空闲，同步抢占时取消在途批次，切库�
   let calls = 0;
   const task = scheduleCompaction({
     available: () => available,
-    quietSeconds: () => 100,
+    quietSeconds: () => Infinity,
     async batch(idle) {
       calls++;
       if (!idle) return "idle";
@@ -269,13 +269,17 @@ it("后台整理等待持续空闲，同步抢占时取消在途批次，切库�
   await vi.advanceTimersByTimeAsync(12000);
   expect(calls).toBe(0);
   available = true;
-  await vi.advanceTimersByTimeAsync(10000);
+  // 真实副本在首笔正文前的短暂间隙启动压缩，独立写连接导致接收再次整库核验。
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(calls).toBe(0);
+  task.interrupt(true);
+  await vi.advanceTimersByTimeAsync(20000);
   expect(calls).toBe(1);
   expect(finish).toBeUndefined();
   task.interrupt();
   await vi.advanceTimersByTimeAsync(30000);
   expect(finish).toBeUndefined();
-  await vi.advanceTimersByTimeAsync(15000);
+  await vi.advanceTimersByTimeAsync(95000);
   expect(typeof finish).toBe("function");
   available = false;
   task.interrupt();

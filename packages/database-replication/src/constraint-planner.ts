@@ -31,6 +31,7 @@ import {
   validateImplicitReferences,
   validationIssue,
   type IdentityBinding,
+  type PhysicalLookup,
   localKey,
 } from "./physical";
 
@@ -61,7 +62,8 @@ export class ReplicaConstraintPlanner {
     readAdmission?: ReplicaAdmissionRead,
     verified?: CodecRowAdmissions,
     private readonly verifiedPageMirror = false,
-    private readonly appendBaseline?: readonly LogicalRow[]
+    private readonly appendBaseline?: readonly LogicalRow[],
+    private readonly ancestors?: PhysicalLookup
   ) {
     this.#validation = new ConstraintValidation(driver, profile);
     const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
@@ -129,7 +131,7 @@ export class ReplicaConstraintPlanner {
           this.#bindings,
           this.driver.db,
           this.codecs,
-          undefined,
+          this.ancestors,
           undefined,
           this.localDatabase
         );

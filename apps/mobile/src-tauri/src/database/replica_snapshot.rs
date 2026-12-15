@@ -909,6 +909,39 @@ mod tests {
         db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         assert_eq!(run(request(&opened, "today", false))["status"], "hit");
         assert_eq!(run(request(&opened, "tomorrow", false))["status"], "miss");
+        // 首笔是接收安装时没有业务捕获尾段，提交后的摘要必须与重新读取整库相同。
+        let receive = open();
+        assert_eq!(run(request(&receive, "today", false))["status"], "hit");
+        let mut origin = Connection::open_in_memory().unwrap();
+        origin.execute_batch("CREATE TABLE facts(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO facts VALUES(1,'second')").unwrap();
+        let delta = super::super::replica_native::capture_transaction(
+            &mut origin,
+            &["facts"],
+            |tx| tx.execute("UPDATE facts SET value='received'", []),
+            |_, _| Ok(()),
+        )
+        .unwrap()
+        .1;
+        let installed = replica_commit::commit(
+            &db,
+            receive["stamp"].as_str().unwrap(),
+            &delta,
+            &Default::default(),
+            || {},
+        )
+        .unwrap()
+        .unwrap();
+        let mut updated = request(&receive, "today", true);
+        updated.expected = installed;
+        let sealed = run(updated);
+        assert_eq!(sealed["status"], "saved");
+        assert!(sealed["bytes"].as_u64().unwrap() < checked["bytes"].as_u64().unwrap());
+        release(&ReleaseRequest {
+            scope: scope.clone(),
+            id: Some(receive["id"].as_str().unwrap().to_owned()),
+        })
+        .unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         let cold = open();
         let cold_id = cold["id"].as_str().unwrap();
         assert_eq!(run(request(&cold, "today", false))["status"], "hit");
@@ -921,7 +954,7 @@ mod tests {
             .unwrap();
         let original = pages::read("main", cold_id, root_page, 1).unwrap();
         let mutating = std::cell::Cell::new(false);
-        let changed = receipt::run(request(&opened, "today", true), "main", &folder, || {
+        let changed = receipt::run(request(&cold, "today", true), "main", &folder, || {
             if mutating.replace(true) {
                 db.execute_batch("UPDATE facts SET value='other'").unwrap();
             }

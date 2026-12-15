@@ -389,7 +389,9 @@ class DatabaseModule implements Module {
         const { getLocalContentRuntime } = await import("./content-runtime/composition");
         if (this.databases.get(name) === db && db.open)
           await getLocalContentRuntime(name).refreshReplicaContent({ db, name });
-      }
+      },
+      // 已打开的正文在下一轮事件循环合并通知，仍串行核对会话、检查点及投影版本。
+      0
     );
     onReplicaTablesChanged(
       ["whiteboard_documents", "whiteboard_document_pages", "white_board_contents"],

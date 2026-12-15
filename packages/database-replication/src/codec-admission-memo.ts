@@ -86,17 +86,26 @@ export function admissionRowSignature(
 ): string {
   if (!row) return "absent";
   const hash = createHash("sha256");
+  // 相邻文字列使用相同的规范字节流，减少 WebView 中逐列编码和摘要更新。
+  let text = "";
   for (const column of columns) {
     const value = row[column] ?? null;
     if (isReplicaBytes(value)) {
-      hash.update(canonicalJson([column, "blob", value.byteLength])).update(value);
+      hash.update(text + JSON.stringify([column, "blob", value.byteLength])).update(value);
+      text = "";
     } else if (typeof value === "bigint")
-      hash.update(canonicalJson([column, "integer", String(value)]));
+      text += JSON.stringify([column, "integer", String(value)]);
     else if (typeof value === "number") {
       const bits = new Uint8Array(8);
       new DataView(bits.buffer).setFloat64(0, value, false);
-      hash.update(canonicalJson([column, "real"])).update(bits);
-    } else hash.update(canonicalJson([column, value === null ? "null" : "text", value]));
+      hash.update(text + JSON.stringify([column, "real"])).update(bits);
+      text = "";
+    } else text += JSON.stringify([column, value === null ? "null" : "text", value]);
+    if (text.length >= 65536) {
+      hash.update(text);
+      text = "";
+    }
   }
+  if (text) hash.update(text);
   return hash.digest("hex");
 }

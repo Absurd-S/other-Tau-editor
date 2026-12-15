@@ -247,41 +247,30 @@ export class ReplicaIdentities {
     }
     return result;
   }
-  binding(table: string, local: readonly SqlValue[]): IdentityBinding | undefined {
+  private lookup(table: string, key: Buffer) {
     if (!this.initialized) return;
-    const find = this.statement(
+    const row = this.statement(
       "SELECT row_key FROM replica_identity WHERE table_name=? AND local_key=?"
-    );
-    let result: RowReference | undefined;
-    for (const candidate of [encodeStoredKey(local)]) {
-      const row = find.get(table, candidate) as
-        | {
-            row_key: Uint8Array;
-            global_key: string;
-            birth: string;
-          }
-        | undefined;
-      if (!row) continue;
-      const ref = this.reference(row.row_key, table);
-      if (result && referenceKey(ref) !== referenceKey(result))
-        throw new Error("REPLICA_IDENTITY_CONFLICT: 复制本机身份映射冲突，原材料保留");
-      result = ref;
-    }
-    return result && { ref: result, local };
+    ).get(table, key) as { row_key: Uint8Array } | undefined;
+    return row && { ref: this.reference(row.row_key, table), bytes: row.row_key };
+  }
+  binding(table: string, local: readonly SqlValue[]): IdentityBinding | undefined {
+    const known = this.lookup(table, encodeStoredKey(local));
+    return known && { ref: known.ref, local };
   }
   persist(bindings: readonly IdentityBinding[]): void {
     for (const binding of bindings) {
-      const known = this.binding(binding.ref.table, binding.local);
+      const local = encodeStoredKey(binding.local);
+      const known = this.lookup(binding.ref.table, local);
       if (known && referenceKey(known.ref) !== referenceKey(binding.ref))
         throw new Error("REPLICA_IDENTITY_CONFLICT: 复制本机身份映射冲突，原材料保留");
-      const local = encodeStoredKey(binding.local);
-      {
-        this.address(binding.ref, true);
-        this.statement("UPDATE replica_identity SET local_key=? WHERE row_key=?").run(
-          local,
-          this.key(binding.ref)
-        );
-      }
+      // 按唯一的本机键反查且规范字节一致，历史祖先无需重复写入身份索引。
+      if (known && this.key(binding.ref).equals(known.bytes)) continue;
+      this.address(binding.ref, true);
+      this.statement("UPDATE replica_identity SET local_key=? WHERE row_key=?").run(
+        local,
+        this.key(binding.ref)
+      );
     }
   }
   all(): IdentityBinding[] {

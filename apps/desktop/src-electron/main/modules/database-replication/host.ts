@@ -1201,7 +1201,8 @@ export class DesktopReplicaHost {
   private bindRecovery(name: string, session: Session): void {
     session.stopStatus();
     session.stopStatus = session.sync.onStatus(status => {
-      if (status.phase === "syncing") session.maintenance?.interrupt();
+      if (status.phase === "syncing")
+        session.maintenance?.interrupt(status.activeTrigger === "poll" && status.quietCheck);
       // 广播只含进度和时序，错误明细、历史与资源清单通过绑定连接的查询获取。
       const {
         phase,

@@ -613,7 +613,10 @@ export class MobileReplicaHost {
         this.initialized = true;
         const planning = worker;
         const unsubscribe = sync.onStatus(status => {
-          if (status.phase === "syncing") this.session?.maintenance?.interrupt();
+          if (status.phase === "syncing")
+            this.session?.maintenance?.interrupt(
+              status.activeTrigger === "poll" && status.quietCheck
+            );
           if (!controller.signal.aborted && this.wanted && generation === this.generation) {
             if (
               this.state.phase === "syncing" &&

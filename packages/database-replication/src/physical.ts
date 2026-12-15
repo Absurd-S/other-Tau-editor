@@ -179,6 +179,22 @@ export class PhysicalRows {
     this.byRow = new Map();
     const sequences = reservations ?? new Map<string, bigint>();
     this.sequences = sequences;
+    let hasSequence: boolean | undefined;
+    const watermarks = new Map<string, bigint>();
+    const watermark = (name: string) => {
+      const known = watermarks.get(name);
+      if (known !== undefined) return known;
+      hasSequence ??= !!physicalRead(
+        database,
+        "SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'"
+      ).get();
+      const value = hasSequence
+        ? physicalRead(database, "SELECT seq FROM sqlite_sequence WHERE name=?", "value").get(name)
+        : undefined;
+      const high = value === undefined ? 0n : integerWatermark(value);
+      watermarks.set(name, high);
+      return high;
+    };
     for (const table of profile.tables)
       if (!lookup?.existingOnly && table.identity !== "natural" && integerAddress(table)) {
         const key = table.primaryKey[0];
@@ -190,36 +206,17 @@ export class PhysicalRows {
             "value"
           ).get()
         );
-        const sequence = physicalRead(
-          database,
-          "SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'"
-        ).get()
-          ? (physicalRead(database, "SELECT seq FROM sqlite_sequence WHERE name=?", "value").get(
-              table.name
-            ) as unknown)
-          : undefined;
         const mapped = existing
           .filter(item => item.ref.table === table.name)
           .flatMap(item =>
             item.local.filter(value => value.kind === "integer").map(value => BigInt(value.value))
           );
-        const poolSequence =
-          table.allocator === table.name ||
-          !physicalRead(database, "SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'").get()
-            ? undefined
-            : physicalRead(database, "SELECT seq FROM sqlite_sequence WHERE name=?", "value").get(
-                table.allocator
-              );
         const previous = sequences.get(table.allocator) ?? 0n;
         sequences.set(
           table.allocator,
-          [
-            max,
-            sequence === undefined ? 0n : integerWatermark(sequence),
-            poolSequence === undefined ? 0n : integerWatermark(poolSequence),
-            previous,
-            ...mapped,
-          ].reduce((a, b) => (a > b ? a : b))
+          [max, watermark(table.name), watermark(table.allocator), previous, ...mapped].reduce(
+            (a, b) => (a > b ? a : b)
+          )
         );
       }
     this.updateRows(rows);

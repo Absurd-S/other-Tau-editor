@@ -19,7 +19,12 @@ import type { ReplicaDiagnostics } from "./diagnostics";
 import { standaloneImage } from "./physical";
 import { installPageVfs, type ReplicaPageFile, type ReplicaPageSource } from "./page-vfs";
 
-type RawText = {
+type RawColumns = {
+  sqlite3_column_type(statement: number, column: number): number;
+  sqlite3_column_int64(statement: number, column: number): bigint;
+  sqlite3_column_double(statement: number, column: number): number;
+  sqlite3_column_blob(statement: number, column: number): number;
+  sqlite3_column_bytes(statement: number, column: number): number;
   sqlite3_column_text(statement: number, column: number): number;
   sqlite3_value_text(value: number): number;
 };
@@ -568,7 +573,7 @@ class WasmDatabase {
         return Buffer.from(this.wasm.heap8u().subarray(data, data + length));
       }
       case this.capi.SQLITE_TEXT: {
-        const data = (this.wasm.exports as RawText).sqlite3_value_text(pointer),
+        const data = (this.wasm.exports as RawColumns).sqlite3_value_text(pointer),
           length = this.capi.sqlite3_value_bytes(pointer);
         return decodeUtf8(this.wasm.heap8u().subarray(data, data + length));
       }
@@ -628,7 +633,7 @@ class WasmDatabase {
             if (rawText) {
               let text: Uint8Array | undefined;
               if (pointer && this.capi.sqlite3_value_type(pointer) === this.capi.SQLITE_TEXT) {
-                const data = (this.wasm.exports as RawText).sqlite3_value_text(pointer);
+                const data = (this.wasm.exports as RawColumns).sqlite3_value_text(pointer);
                 text = Buffer.from(
                   this.wasm.heap8u().subarray(data, data + this.capi.sqlite3_value_bytes(pointer))
                 );
@@ -916,23 +921,25 @@ class WasmDatabase {
   column(statement: PreparedStatement, index: number, safe: boolean): NativeScalar {
     const pointer = statement.pointer;
     if (!pointer) throw new Error("WASM语句已结束");
-    switch (this.capi.sqlite3_column_type(pointer, index)) {
+    // 这里的参数均为已检查的语句指针和列号，直接读取原生标量，避免每列重复建立转换作用域。
+    const raw = this.wasm.exports as RawColumns;
+    switch (raw.sqlite3_column_type(pointer, index)) {
       case this.capi.SQLITE_NULL:
         return null;
       case this.capi.SQLITE_INTEGER: {
-        const value = this.capi.sqlite3_column_int64(pointer, index);
+        const value = raw.sqlite3_column_int64(pointer, index);
         return safe ? value : Number(value);
       }
       case this.capi.SQLITE_FLOAT:
-        return this.capi.sqlite3_column_double(pointer, index);
+        return raw.sqlite3_column_double(pointer, index);
       case this.capi.SQLITE_BLOB: {
-        const data = this.capi.sqlite3_column_blob(pointer, index),
-          length = this.capi.sqlite3_column_bytes(pointer, index);
+        const data = raw.sqlite3_column_blob(pointer, index),
+          length = raw.sqlite3_column_bytes(pointer, index);
         return Buffer.from(this.wasm.heap8u().subarray(data, data + length));
       }
       case this.capi.SQLITE_TEXT: {
-        const data = (this.wasm.exports as RawText).sqlite3_column_text(pointer, index),
-          length = this.capi.sqlite3_column_bytes(pointer, index);
+        const data = raw.sqlite3_column_text(pointer, index),
+          length = raw.sqlite3_column_bytes(pointer, index);
         return decodeUtf8(this.wasm.heap8u().subarray(data, data + length));
       }
       default:
@@ -1069,15 +1076,22 @@ class WasmStatement {
     try {
       let names: string[] | undefined;
       while (statement.step()) {
+        if (this.pluckMode) {
+          yield this.database.column(statement, 0, this.safe);
+          continue;
+        }
+        if (this.rawMode) {
+          const values: NativeScalar[] = [];
+          const count = statement.columnCount;
+          for (let i = 0; i < count; i++)
+            values.push(this.database.column(statement, i, this.safe));
+          yield values;
+          continue;
+        }
         names ??= statement.getColumnNames();
-        const values = names.map((_name, index) =>
-          this.database.column(statement, index, this.safe)
+        yield Object.fromEntries(
+          names.map((name, index) => [name, this.database.column(statement, index, this.safe)])
         );
-        yield this.pluckMode
-          ? values[0]
-          : this.rawMode
-            ? values
-            : Object.fromEntries(names.map((name, index) => [name, values[index]]));
       }
     } catch (error) {
       statement.finalize();

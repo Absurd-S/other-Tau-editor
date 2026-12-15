@@ -15,6 +15,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 pub(crate) mod tail;
 #[path = "replica_receipt_pages.rs"]
 mod verified;
+pub(crate) use verified::FirstCommit;
 
 const INVALID: &str = "REPLICA_RECEIPT_INVALID";
 const STALE: &str = "REPLICA_PAGES_STALE";

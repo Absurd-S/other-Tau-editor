@@ -86,8 +86,12 @@ it("完整隔离验证保留全部事实及投影声明，缺项或新增未分�
       url: "http://127.0.0.1:12345",
       token: "fixture",
     };
-    const save = (value: typeof configuration) =>
-      writeFileSync(join(root, "replica-validation.json"), JSON.stringify(value));
+    const save = (
+      value: typeof configuration & {
+        resume?: boolean;
+        dataScope?: { profile: string; schemaRevision: number };
+      }
+    ) => writeFileSync(join(root, "replica-validation.json"), JSON.stringify(value));
     save(configuration);
     vi.stubEnv("TAU_HOME_DIR", home);
     vi.stubEnv("TAU_REPLICA_VALIDATION", "");
@@ -96,6 +100,18 @@ it("完整隔离验证保留全部事实及投影声明，缺项或新增未分�
     const registration = readReplicaValidation()?.registration;
     if (!registration?.policies) throw new Error("full validation registration missing");
     expect(registration.policies(catalog)).toEqual(audit.policies);
+    save({ ...configuration, resume: true, join: true });
+    expect(() => readReplicaValidation()).toThrow("已经初始化");
+    save({ ...configuration, resume: true });
+    expect(() => readReplicaValidation()).toThrow("原数据范围");
+    save({
+      ...configuration,
+      resume: true,
+      dataScope: { profile: "a".repeat(64), schemaRevision: 1 },
+    });
+    const verify = readReplicaValidation()?.registration.validateConnection;
+    if (!verify) throw new Error("missing resume identity validation");
+    expect(() => verify(database)).toThrow("原复制身份不一致");
     expect(() =>
       registration.policies?.([...catalog, { ...catalog[0], name: "undeclared_future_table" }])
     ).toThrow("全部声明与事实范围");

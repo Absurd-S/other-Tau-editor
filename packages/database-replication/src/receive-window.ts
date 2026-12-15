@@ -9,9 +9,12 @@ export async function* receiveWindow<T>(
   records: readonly T[],
   fetchFrame: (record: T) => Promise<Uint8Array>,
   check: () => void,
-  batch: boolean
+  batch: boolean,
+  outstandingRead = false
 ) {
   const pending = new Map<number, Promise<Result>>();
+  // 上一批还未结束的只读请求仍占一个最大帧预算。
+  const capacity = outstandingRead ? 3 : 4;
   let next = 0,
     active = 0,
     reserved = 0,
@@ -20,9 +23,9 @@ export async function* receiveWindow<T>(
     while (
       !stopped &&
       next < records.length &&
-      active < 4 &&
+      active < capacity &&
       pending.size < 2 * intakeLimit &&
-      reserved + frameLimit <= 4 * frameLimit + intakeBytes
+      reserved + frameLimit <= capacity * frameLimit + intakeBytes
     ) {
       const index = next++;
       const record = records[index];

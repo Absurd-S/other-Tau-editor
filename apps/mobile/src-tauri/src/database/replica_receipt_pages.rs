@@ -134,6 +134,44 @@ pub(super) fn after_first_write(current: &Connection, stamp: &str) {
     }
 }
 
+// 空日志重开后，第一笔也可能是同伴水位或收件安装，并不经过业务捕获。
+pub(crate) struct FirstCommit {
+    old: Connection,
+    stamp: String,
+}
+
+impl FirstCommit {
+    pub(crate) fn pin(db: &Connection, expected: &str) -> Option<Self> {
+        let stamp = before_first_write(expected)?;
+        verify_file(db).ok()?;
+        let old = pages::open_reader(db).ok()?;
+        old.execute_batch("PRAGMA busy_timeout=0;BEGIN;SELECT 1 FROM sqlite_schema LIMIT 1")
+            .ok()?;
+        let mode: String = old
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .ok()?;
+        if mode != "wal" || !pages::unchanged_base(expected) {
+            return None;
+        }
+        Some(Self { old, stamp })
+    }
+
+    pub(crate) fn committed(self, db: &Connection, expected: &str) -> Option<()> {
+        let reader = pages::open_reader(db).ok()?;
+        reader
+            .execute_batch("PRAGMA busy_timeout=0;BEGIN;SELECT 1 FROM sqlite_schema LIMIT 1")
+            .ok()?;
+        verify_file(&self.old).ok()?;
+        verify_file(&reader).ok()?;
+        verify_file(db).ok()?;
+        if super::replica_commit::token(db).ok()? != expected {
+            return None;
+        }
+        after_first_write(&reader, &self.stamp);
+        Some(())
+    }
+}
+
 fn word(bytes: &[u8]) -> u32 {
     u32::from_be_bytes(bytes[..4].try_into().unwrap())
 }

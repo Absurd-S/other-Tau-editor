@@ -544,7 +544,7 @@ export class CapturedSourcePlanner {
         .catch(error => {
           if (!this.#closing) this.#trace.changed("capture", "stale", { role: "candidate" }, error);
         });
-    }, 350);
+    }, 64);
   }
   convert(previous?: string): Promise<CapturedSourceResult> {
     const task = this.#queue.then(() => this.run(previous));

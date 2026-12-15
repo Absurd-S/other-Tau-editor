@@ -27,7 +27,8 @@ export const MAIN_CONTENT_SOURCE_TABLES = [
 /** 提交只登记脏表；跨提交合并且串行运行，执行期间的新提交会在结束后补追。 */
 export function onReplicaTablesChanged(
   sourceTables: readonly string[],
-  changed: (databaseName: string, tables: ReadonlySet<string>) => void | Promise<void>
+  changed: (databaseName: string, tables: ReadonlySet<string>) => void | Promise<void>,
+  debounceMs = 200
 ): () => void {
   const sources = new Set(sourceTables);
   const pending = new Map<
@@ -58,7 +59,7 @@ export function onReplicaTablesChanged(
       entry.running = false;
       if (!closed && entry.tables.size) {
         entry.since = Date.now();
-        entry.timer = setTimeout(() => void run(name, entry), 200);
+        entry.timer = setTimeout(() => void run(name, entry), debounceMs);
       } else pending.delete(name);
     }
   };
@@ -85,7 +86,7 @@ export function onReplicaTablesChanged(
     const current = entry;
     entry.timer = setTimeout(
       () => void run(name, current),
-      Math.max(0, Math.min(200, entry.since + 2000 - Date.now()))
+      Math.max(0, Math.min(debounceMs, entry.since + 2000 - Date.now()))
     );
   });
   return () => {

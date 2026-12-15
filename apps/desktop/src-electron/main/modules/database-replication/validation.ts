@@ -57,6 +57,20 @@ export function readReplicaValidation():
   const resourceNotes = data.profile === "resource-notes";
   const basicBoards = data.profile === "basic-boards";
   const fullLibrary = data.profile === "full-library";
+  const resume = data.resume === true;
+  if (resume && (!fullLibrary || data.join))
+    throw new Error("重开验证仅适用于已经初始化的完整资料库");
+  const scope = data.dataScope as Record<string, unknown> | undefined;
+  const dataScope =
+    resume &&
+    typeof scope?.profile === "string" &&
+    /^[0-9a-f]{64}$/.test(scope.profile) &&
+    typeof scope.schemaRevision === "number" &&
+    Number.isSafeInteger(scope.schemaRevision) &&
+    scope.schemaRevision > 0
+      ? { profile: scope.profile, schemaRevision: scope.schemaRevision }
+      : undefined;
+  if (resume && !dataScope) throw new Error("重开验证缺少原数据范围");
   if (
     basicBoards &&
     (tables.size !== whiteboardValidationTables.length ||
@@ -83,26 +97,47 @@ export function readReplicaValidation():
     registration: {
       configuration: { source: data.source, epoch: data.epoch, actor: data.actor },
       schemaRevision: fullLibrary ? SCHEMA_REVISION : 1,
+      dataScope,
       join: data.join,
       provider: async () => new LoopbackReplicaProvider(endpoint, token),
       validationTables: [...tables].sort(),
       resourceDirectory: join(PathUtil.getAppDir(), "replica-resources", data.database),
-      validateConnection: basicTodos
+      // 重开验证和正式登记共用后台规划，缺失原身份时不能自动新建基线。
+      storeOptions: resume ? { initialization: "resume" } : undefined,
+      validateConnection: dataScope
         ? database => {
-            const unsupported =
-              "type IS NOT 'normal' OR coalesce(description_content_id,0)<>0 OR due_at IS NOT NULL OR start_at IS NOT NULL OR remind_before IS NOT NULL";
-            if (database.prepare(`SELECT 1 FROM todo_item WHERE ${unsupported} LIMIT 1`).get())
-              throw new Error("复制验证仅支持无正文、无日期、无提醒的普通待办，原数据保留");
-            for (const action of ["INSERT", "UPDATE"])
-              database.exec(`CREATE TEMP TRIGGER IF NOT EXISTS tau_replica_validation_todo_${action.toLowerCase()} BEFORE ${action} ON main.todo_item
+            const exists = database
+              .prepare(
+                `SELECT 1 FROM replica_state s
+                 JOIN library_identity i ON i.id=1 AND i.source_id=s.source_id
+                 JOIN replica_schema_versions v ON v.profile_hash=? AND v.schema_revision=?
+                 WHERE s.id='main' AND s.source_id=? AND s.epoch=? AND s.actor_id=?`
+              )
+              .get(
+                dataScope.profile,
+                dataScope.schemaRevision,
+                data.source,
+                data.epoch,
+                data.actor
+              );
+            if (!exists) throw new Error("重开验证资料库与原复制身份不一致");
+          }
+        : basicTodos
+          ? database => {
+              const unsupported =
+                "type IS NOT 'normal' OR coalesce(description_content_id,0)<>0 OR due_at IS NOT NULL OR start_at IS NOT NULL OR remind_before IS NOT NULL";
+              if (database.prepare(`SELECT 1 FROM todo_item WHERE ${unsupported} LIMIT 1`).get())
+                throw new Error("复制验证仅支持无正文、无日期、无提醒的普通待办，原数据保留");
+              for (const action of ["INSERT", "UPDATE"])
+                database.exec(`CREATE TEMP TRIGGER IF NOT EXISTS tau_replica_validation_todo_${action.toLowerCase()} BEFORE ${action} ON main.todo_item
             WHEN NEW.type IS NOT 'normal' OR coalesce(NEW.description_content_id,0)<>0 OR NEW.due_at IS NOT NULL OR NEW.start_at IS NOT NULL OR NEW.remind_before IS NOT NULL
             BEGIN SELECT RAISE(ABORT,'复制验证仅支持无正文、无日期、无提醒的普通待办');END`);
-          }
-        : basicNotes || resourceNotes
-          ? database => validateNoteConnection(database, data.join === true)
-          : basicBoards
-            ? database => validateWhiteboardConnection(database, data.join === true)
-            : undefined,
+            }
+          : basicNotes || resourceNotes
+            ? database => validateNoteConnection(database, data.join === true)
+            : basicBoards
+              ? database => validateWhiteboardConnection(database, data.join === true)
+              : undefined,
       policies(catalog) {
         if (basicNotes || resourceNotes)
           return noteValidationPolicies(catalog, true, resourceNotes);

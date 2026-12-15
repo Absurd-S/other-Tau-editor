@@ -377,15 +377,19 @@ fn commit_transaction(
         if token(connection)? != expected {
             return Ok(None);
         }
+        let prior = super::replica_snapshot::receipt::FirstCommit::pin(connection, expected);
         let timings = apply()?;
-        Ok(Some((token(connection)?, timings)))
+        Ok(Some((token(connection)?, timings, prior)))
     })();
     match result {
-        Ok(Some((committed_token, (apply, verify)))) => {
+        Ok(Some((committed_token, (apply, verify), prior))) => {
             let committing = Instant::now();
             if let Err(error) = connection.execute_batch("COMMIT") {
                 let _ = connection.execute_batch("ROLLBACK");
                 return Err(error.to_string());
+            }
+            if let Some(prior) = prior {
+                let _ = prior.committed(connection, &committed_token);
             }
             let elapsed = started.elapsed();
             if elapsed >= Duration::from_millis(100) {

@@ -8,6 +8,7 @@ import type {
 import {
   canonicalJson,
   compareText,
+  entityKey,
   naturalRowKey,
   readLogicalRows,
   referenceKey,
@@ -17,7 +18,7 @@ import {
 import type Database from "better-sqlite3";
 import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
 import type { CodecRowAdmissions } from "./codec-admissions";
-import type { IdentityBinding } from "./physical";
+import type { IdentityBinding, PhysicalLookup } from "./physical";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { ReplicaRowRecords } from "./row-records";
 import { readReplicaRowWitness, replicaRowWitnesses } from "./row-witness";
@@ -305,14 +306,24 @@ export class ReplicaRows {
     }
     return found;
   }
+  // 只允许从已核验的只读祖先解析主键。不能把这些行加入本轮的删除、分配或写回范围。
+  ancestorLookup(keys?: ReadonlySet<string>): PhysicalLookup | undefined {
+    if (!keys?.size) return;
+    return {
+      row: ref => (keys.has(referenceKey(ref)) ? this.current(ref) : undefined),
+      binding: ref => (keys.has(referenceKey(ref)) ? this.byReference(ref) : undefined),
+    };
+  }
   relevant(
     events: readonly ReplicaEvent[],
     previousRows: Iterable<LogicalRow> = [],
-    admissions?: CodecRowAdmissions
+    admissions?: CodecRowAdmissions,
+    verifiedAppend = false
   ): {
     baseline: LogicalRow[];
     current: LogicalRow[];
     bindings: IdentityBinding[];
+    ancestors?: ReadonlySet<string>;
   } {
     const validationReads = admissions?.readOwners ?? new Map<string, ReadonlySet<string>>();
     const validationBacklinks = new Map<string, LogicalRow[]>();
@@ -432,6 +443,57 @@ export class ReplicaRows {
           for (const value of Object.values(mutation.fields))
             for (const reference of valueReferences(value)) queue.push(reference.target);
       }
+    const ancestors = new Set<string>();
+    const roots = new Set(queue.map(entityKey));
+    const links = new Map<string, Set<string>>();
+    if (verifiedAppend) {
+      // 已验证的物理外键只读取目标主键。新增、修改及显式引用的每一代仍按原路径展开。
+      for (const table of this.profile.tables) {
+        if (
+          table.identity !== "natural" ||
+          table.hierarchy ||
+          table.primaryKey.length !== 1 ||
+          table.keyFields.length !== 1 ||
+          !table.fields.some(
+            field =>
+              field.id === table.keyFields[0] &&
+              !field.reference &&
+              !field.codec &&
+              field.columns.length === 1 &&
+              field.columns[0] === table.primaryKey[0]
+          )
+        )
+          continue;
+        for (const field of table.fields) {
+          const ref = field.reference;
+          if (
+            !ref ||
+            field.codec ||
+            field.codecReferences ||
+            field.jsonReferences ||
+            ref.table !== table.name ||
+            ref.discriminator ||
+            ref.variants ||
+            ref.required === false ||
+            ref.columns.length !== 1 ||
+            ref.columns[0] !== table.primaryKey[0] ||
+            field.columns.length !== 1 ||
+            !table.foreignKeys.some(
+              fk =>
+                fk.targetTable === table.name &&
+                fk.columns.length === 1 &&
+                fk.columns[0] === field.columns[0] &&
+                fk.targetColumns.length === 1 &&
+                fk.targetColumns[0] === table.primaryKey[0]
+            )
+          )
+            continue;
+          const fields = links.get(table.name) ?? new Set<string>();
+          fields.add(field.id);
+          links.set(table.name, fields);
+        }
+      }
+    }
     const seen = new Set<string>(),
       baseline = new Map<string, LogicalRow>(),
       current = new Map<string, LogicalRow>(),
@@ -458,17 +520,33 @@ export class ReplicaRows {
             key = referenceKey(row.ref);
           (kind === "baseline" ? baseline : current).set(key, row);
           queue.push(row.ref);
-          for (const field of Object.values(row.fields))
+          for (const [id, field] of Object.entries(row.fields)) {
+            if (field.value.kind === "reference" && links.get(row.ref.table)?.has(id)) {
+              const ref = field.value.target;
+              const key = referenceKey(ref);
+              if (
+                ref.table === row.ref.table &&
+                !roots.has(entityKey(ref)) &&
+                (ancestors.has(key) ||
+                  (this.byReference(ref) && this.current(ref)?.deleted === false))
+              ) {
+                ancestors.add(key);
+                continue;
+              }
+            }
             for (const reference of valueReferences(field.value)) queue.push(reference.target);
+          }
         }
       }
     }
     const sorted = (rows: Iterable<LogicalRow>) =>
       [...rows].sort((left, right) => compareText(referenceKey(left.ref), referenceKey(right.ref)));
+    for (const key of seen) ancestors.delete(key);
     return {
       baseline: sorted(baseline.values()),
       current: sorted(current.values()),
       bindings: [...bindings.values()],
+      ancestors: ancestors.size ? ancestors : undefined,
     };
   }
   seed(rows: readonly LogicalRow[]): void {

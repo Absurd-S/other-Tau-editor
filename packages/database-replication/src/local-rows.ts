@@ -38,6 +38,35 @@ export interface LocalRowsOptions extends ReplicaLocalScope {
   readonly global?: (table: string, key: readonly NativeScalar[]) => boolean;
 }
 
+// 复制声明只决定哪些表可能传递本机范围，具体归属始终按当前事务中的值判断。
+const referringTables = new WeakMap<ReplicationProfile, Map<string, Set<string>>>();
+function referrers(profile: ReplicationProfile) {
+  const existing = referringTables.get(profile);
+  if (existing) return existing;
+  const index = new Map<string, Set<string>>();
+  for (const table of profile.tables) {
+    const add = (target: string | null) => {
+      if (target === null) return;
+      let owners = index.get(target);
+      if (!owners) index.set(target, (owners = new Set()));
+      owners.add(table.name);
+    };
+    for (const field of table.fields) {
+      if (field.reference) {
+        add(field.reference.table);
+        for (const target of Object.values(field.reference.variants ?? {})) add(target);
+      }
+      for (const ref of field.codecReferences ?? []) add(ref.targetTable);
+      for (const ref of field.jsonReferences ?? []) {
+        add(ref.targetTable);
+        for (const target of Object.values(ref.variants ?? {})) add(target);
+      }
+    }
+  }
+  referringTables.set(profile, index);
+  return index;
+}
+
 /** 存储类型决定本机原材料边界，引用者不能暴露尚未发布的目标身份。 */
 export class LocalRows {
   readonly tables = new Set<string>();
@@ -90,27 +119,11 @@ export class LocalRows {
     if (this.tables.size) {
       for (const name of this.#owned) this.tables.add(name);
       for (const name of Object.keys(options.aliases ?? {})) this.tables.add(name);
+      const index = referrers(profile);
+      // Set 会继续访问新加入的引用方，同时截断环。
+      for (const target of this.tables)
+        for (const owner of index.get(target) ?? []) this.tables.add(owner);
     }
-    let previous: number;
-    do {
-      previous = this.tables.size;
-      for (const table of profile.tables)
-        if (
-          table.fields.some(field =>
-            [
-              ...(field.reference
-                ? [field.reference.table, ...Object.values(field.reference.variants ?? {})]
-                : []),
-              ...(field.codecReferences ?? []).map(ref => ref.targetTable),
-              ...(field.jsonReferences ?? []).flatMap(ref => [
-                ref.targetTable,
-                ...Object.values(ref.variants ?? {}),
-              ]),
-            ].some(target => target !== null && this.tables.has(target))
-          )
-        )
-          this.tables.add(table.name);
-    } while (previous !== this.tables.size);
   }
   row(table: ReplicationTable, values: readonly NativeScalar[]): SqlRow {
     return Object.fromEntries(table.columns.map((column, index) => [column.name, values[index]!]));
@@ -209,8 +222,7 @@ export class LocalRows {
     if (this.options.global?.(table.name, key)) return true;
     const adopted = this.#adopted;
     if (!adopted) return false;
-    const identity = adopted.identities.binding(table.name, key.map(sqlValue));
-    return Boolean(identity && adopted.exists(identity.ref));
+    return adopted.hasMaterializedBinding(table.name, key.map(sqlValue));
   }
   private aliasHolds(name: string, target?: string): boolean {
     const table = this.profile.tables.find(table => table.name === name);
@@ -649,6 +661,12 @@ export class LocalRows {
     path: Map<string, number>,
     global: boolean
   ): boolean {
+    // 没有直接本机规则的已接管行无需先将整份正文与资源二进制转换为 SQL 值。
+    const direct = this.#directTables.has(table.name);
+    if (!direct && this.adopted(table, row)) {
+      this.rememberGlobal(key);
+      return false;
+    }
     const values = Object.fromEntries(
       Object.entries(row).map(([column, value]) => [column, sqlValue(value)])
     );
@@ -665,9 +683,8 @@ export class LocalRows {
         return true;
       }
     }
-    if (global || this.adopted(table, row)) {
-      this.#global.add(key);
-      if (this.#global.size > 4096) this.#global.delete(this.#global.values().next().value!);
+    if (global || (direct && this.adopted(table, row))) {
+      this.rememberGlobal(key);
       return false;
     }
     if (this.#owned.has(table.name)) {
@@ -733,6 +750,10 @@ export class LocalRows {
       }
     }
     return false;
+  }
+  private rememberGlobal(key: string) {
+    this.#global.add(key);
+    if (this.#global.size > 4096) this.#global.delete(this.#global.values().next().value!);
   }
   sharesLocalMaterial(before: LocalRows, changes: readonly CapturedRow[]): boolean {
     return changes.some(change => {

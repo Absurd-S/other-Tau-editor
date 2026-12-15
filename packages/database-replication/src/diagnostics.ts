@@ -94,6 +94,7 @@ const steps = [
   "checkpoint-receipt",
   "round-unmeasured",
   "fetch",
+  "fetch-repeat",
   "fields",
   "receive",
   "reconcile",

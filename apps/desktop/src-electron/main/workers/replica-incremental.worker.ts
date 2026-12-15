@@ -1,7 +1,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
-import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaPlanningInputStale, ReplicaStore } from "@tau/database-replication/store";
 import { desktopReplicaCodecs } from "../modules/database-replication/codecs";
 import { openPlanningSnapshot, ReplicaDriver } from "../modules/database-replication/driver";
 import { desktopMainReplicaStoreOptions } from "../modules/database-replication/main-storage";
@@ -59,7 +59,9 @@ async function run() {
         }
       } else send({ result: store.planReadOnly(input, changes) });
     } catch (error) {
-      fail(error);
+      if (!("batch" in input) && error instanceof ReplicaPlanningInputStale)
+        send({ unconsumed: true });
+      else fail(error);
     }
   });
 }

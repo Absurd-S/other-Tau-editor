@@ -5,7 +5,10 @@ export interface ReplicaPageSource {
   readonly pages: number;
   read(first: number, count: number): Uint8Array;
   /** 提示只能选择同一来源内的页号，首块仍经过 SQLite 文件头核验。 */
-  readAhead?(page: number): { numbers: readonly number[]; bytes: Uint8Array } | undefined;
+  readAhead?(
+    page: number,
+    cached: (page: number) => boolean
+  ): { numbers: readonly number[]; bytes: Uint8Array } | undefined;
   accessed?(page: number, bytes: Uint8Array): void;
   valid(): boolean;
   close(): void;
@@ -69,6 +72,11 @@ class Arena {
     this.source.accessed?.(index + 1, page);
     return page;
   }
+  private readonly cached = (page: number) => {
+    const index = page - 1;
+    const width = Math.floor((64 * 1024) / this.source.pageSize);
+    return this.recentPages.has(index) || this.cache.has(index - (index % width));
+  };
   private loadOriginal(index: number) {
     // 保持原页总预算 16 MiB。稀疏索引按页保留，避免每个热页长期占用整块预读空间。
     const hit = this.recentPages.get(index);
@@ -78,9 +86,9 @@ class Arena {
       return hit;
     }
     const { pageSize } = this.source;
-    if (this.source.readAhead && index * pageSize >= 256 * 1024) {
+    if (this.source.readAhead && index * pageSize >= 256 * 1024 && !this.cached(index + 1)) {
       try {
-        const batch = this.source.readAhead(index + 1);
+        const batch = this.source.readAhead(index + 1, this.cached);
         if (batch) {
           const { numbers, bytes } = batch;
           if (

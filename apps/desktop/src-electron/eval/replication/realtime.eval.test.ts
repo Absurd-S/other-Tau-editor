@@ -104,6 +104,46 @@ async function setup(autoSyncEnabled = true) {
   };
 }
 
+it.each([false, true])(
+  "小批只剩一份慢原件时可以补读，迟到的响应不重复应用，损坏的补读拒绝安装 (%s)",
+  async damaged => {
+    const f = await setup();
+    await f.sync.syncNow();
+    for (const title of ["a", "b", "c"])
+      f.source.write(db => db.prepare("INSERT INTO folders(title)VALUES(?)").run(title));
+    f.remote();
+    const first = [...f.objects.keys()]
+      .filter(name => name.startsWith(f.sync.eventsRoot))
+      .sort()[0];
+    const get = f.provider.get.bind(f.provider);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    let reads = 0;
+    f.provider.get = async name => {
+      if (name === first) {
+        if (++reads === 1) await held;
+        else if (damaged) return new Uint8Array([1]);
+      }
+      return get(name);
+    };
+    try {
+      const run = f.sync.syncNow();
+      const checked = damaged ? expect(run).rejects.toThrow("REPLICA_OBJECT_HASH_MISMATCH") : run;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(reads).toBe(2);
+      await checked;
+      expect(f.visible()).toEqual(damaged ? [] : ["a", "b", "c"]);
+    } finally {
+      release();
+    }
+    f.provider.get = get;
+    await f.sync.syncNow();
+    expect(f.visible()).toEqual(["a", "b", "c"]);
+  }
+);
+
 it("乱序下载时损坏的包不会越过校验，修复后已接收的前缀无需重取", async () => {
   const f = await setup();
   await f.sync.syncNow();

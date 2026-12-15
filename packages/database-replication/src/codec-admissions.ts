@@ -399,7 +399,8 @@ export class CodecRowAdmissions {
   prepare(
     changes?: readonly ReplicaRowAddress[],
     snapshot?: LocalRows,
-    preserved?: ReadonlyMap<string, ReadonlySet<string>>
+    preserved?: ReadonlyMap<string, ReadonlySet<string>>,
+    verifiedExclusions?: ReadonlyMap<string, ReplicaRowAddress>
   ): () => void {
     if (!this.validators.size) return () => undefined;
     // 校验只读同一事务快照；下一次 prepare 重新读取，不能沿用旧祖先。
@@ -460,12 +461,19 @@ export class CodecRowAdmissions {
     >();
     const check = (
       address: ReplicaRowAddress,
-      original: ReturnType<CodecRowAdmissions["read"]>
+      original: ReturnType<CodecRowAdmissions["read"]>,
+      unchangedOwner = false
     ) => {
       const key = addressKey(address);
       const table = this.profile.tables.find(table => table.name === address.table)!;
       local ??= new LocalRows(this.db, this.profile, this.codecs, undefined, this.localScope);
-      if (!original.exists || (original.native && local.isLocal(table, original.native))) {
+      // 已核验分页镜像精确列出了未接管的本机行。仅在整张读取方表未改时复用其余行的归属，
+      // 直接本机规则、原件值与实际依赖仍在当前事务逐项检查。
+      const global = unchangedOwner && !!verifiedExclusions && !verifiedExclusions.has(key);
+      if (
+        !original.exists ||
+        (original.native && local.isLocal(table, original.native, undefined, global))
+      ) {
         staged.set(key, undefined);
         return;
       }
@@ -525,7 +533,11 @@ export class CodecRowAdmissions {
           const rows = this.db.prepare(`SELECT * FROM ${q(name)}`).safeIntegers(true);
           for (const row of rows.iterate() as Iterable<Record<string, NativeScalar>>) {
             const key = table.primaryKey.map(column => sqlValue(row[column]));
-            check({ table: name, key }, this.validationRow(table, row));
+            check(
+              { table: name, key },
+              this.validationRow(table, row),
+              !!targets && !targets.has(name)
+            );
           }
           continue;
         }

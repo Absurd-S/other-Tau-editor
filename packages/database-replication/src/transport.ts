@@ -310,6 +310,7 @@ export class AutomaticReplicaSync {
   #localQueuedAt?: number;
   #listing = false;
   #preparingLocal?: Promise<void>;
+  #extraRead?: Promise<void>;
   #pushQueuedAt?: number;
   #localTimer: ReturnType<typeof setTimeout> | undefined;
   #pushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -745,6 +746,7 @@ export class AutomaticReplicaSync {
   }
   private bindWatch(): void {
     const generation = ++this.#watchGeneration;
+    let burst = 0;
     clearTimeout(this.#pushTimer);
     this.#pushTimer = undefined;
     this.#stopWatch?.();
@@ -761,13 +763,16 @@ export class AutomaticReplicaSync {
           // 同一正文发布组的原件分别唤醒监听。只合并空闲时的首批通知，不延后在途补拉。
           if (this.#lastCheckedAt !== undefined && !this.#task && !this.#replayError) {
             if (!this.#pushTimer) {
+              burst = 1;
               this.#pushTimer = setTimeout(() => {
                 this.#pushTimer = undefined;
                 if (generation === this.#watchGeneration) this.schedule("push");
-              }, 64);
+              }, 32);
               this.#pushTimer.unref?.();
+              return;
             }
-            return;
+            // 连续通知已形成小批时立即列举。完整性只由目录、清单和接纳结果判定。
+            if (++burst < 3) return;
           }
           this.schedule("push");
         },
@@ -987,8 +992,12 @@ export class AutomaticReplicaSync {
                 watchState: this.#watchState,
                 queueMs: Math.max(0, started - queuedAt),
               });
-          // 移动端的轮次标记也在串行工作线程中排队，可能等到前一笔捕获完成。
-          await this.observe("round-setup", () => this.endpoint.setDiagnosticRound?.(round));
+          // 轮次标记与捕获在同一工作线程排队，在等待标记前合并已发起的转换。
+          const setup = this.observe("round-setup", () =>
+            this.endpoint.setDiagnosticRound?.(round)
+          );
+          if (local !== undefined) this.prepareLocalCapture();
+          await setup;
           await this.once(local !== undefined);
           retriedCapture = false;
           if (this.#running && this.#transfers.size) this.#lastSyncedAt = Date.now();
@@ -1444,7 +1453,6 @@ export class AutomaticReplicaSync {
     this.#listing = true;
     let index: ReplicaIndex | undefined;
     try {
-      if (local) this.prepareLocalCapture();
       this.progress({ stage: "checking-remote", detail: "list-remote" });
       index = await this.observe("list", () => this.remoteIndex());
     } finally {
@@ -2269,12 +2277,51 @@ export class AutomaticReplicaSync {
         total: missing.length,
         saved,
       });
+    const outstanding = new Set<() => void>();
+    const outstandingRead = !!this.#extraRead;
+    let frameBytes = 0;
+    const read = async (name: string, hash: string) => {
+      const get = () => this.provider.getListed?.(name) ?? this.provider.get(name);
+      const first = get();
+      if (missing.length < 3 || missing.length > 4 || outstandingRead) return first;
+      // 只对小批中唯一迟迟不返回的不可变原件补读。正常缺失、错误和整批拥塞均不触发重试。
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let arm!: () => void;
+      const repeat = new Promise<Uint8Array | undefined>((resolve, reject) => {
+        arm = () => {
+          timer = setTimeout(() => {
+            if (this.#extraRead || !this.#running) return;
+            try {
+              check();
+              this.diagnostics.emit("transport", "start", {
+                step: "fetch-repeat",
+                packageHash: hash,
+              });
+              const second = get();
+              const finished = () => undefined;
+              this.#extraRead = Promise.all([
+                first.then(finished, finished),
+                second.then(finished, finished),
+              ]).then(() => {
+                this.#extraRead = undefined;
+              });
+              resolve(second);
+            } catch (error) {
+              reject(error);
+            }
+          }, 150);
+        };
+      });
+      outstanding.add(arm);
+      try {
+        return await Promise.race([first, repeat]);
+      } finally {
+        outstanding.delete(arm);
+        clearTimeout(timer);
+      }
+    };
     const fetchFrame = async ({ name, hash }: (typeof missing)[number]) => {
-      const frame = await this.observe(
-        "fetch",
-        () => this.provider.getListed?.(name) ?? this.provider.get(name),
-        hash
-      );
+      const frame = await this.observe("fetch", () => read(name, hash), hash);
       check();
       if (!frame) throw new Error("已列出的同步对象不可读取");
       if (eventsRoot === this.eventsRoot && frame.byteLength > frameLimit)
@@ -2290,11 +2337,14 @@ export class AutomaticReplicaSync {
       }
       this.transferred("events", "download", frame.byteLength);
       downloaded++;
+      frameBytes += frame.byteLength;
+      if (downloaded === missing.length - 1 && frameBytes <= 2 * frameLimit)
+        for (const arm of outstanding) arm();
       report();
       return frame;
     };
     const batch = this.endpoint.receiveBatch?.bind(this.endpoint);
-    for await (const group of receiveWindow(missing, fetchFrame, check, !!batch)) {
+    for await (const group of receiveWindow(missing, fetchFrame, check, !!batch, outstandingRead)) {
       const ready: typeof group = [];
       for (const item of group) {
         check();
@@ -2387,6 +2437,7 @@ export class AutomaticReplicaSync {
     this.#watchState = "unsupported";
     await this.#task;
     await this.#preparingLocal;
+    await this.#extraRead;
     this.statusChanged({ phase: "stopped" });
   }
 }

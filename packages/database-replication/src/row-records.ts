@@ -1,11 +1,11 @@
-import { referenceKey, type RowReference } from "@tau/db-schema/replication";
+import { referenceKey, type RowReference, type SqlValue } from "@tau/db-schema/replication";
 import type Database from "better-sqlite3";
 import { Buffer } from "./bytes";
 import { ReplicaIdentities } from "./reference-storage";
 import type { StoredReplicaRow } from "./row-encoding";
 import { REPLICA_ROW_WITNESS_PREFIX } from "./row-witness";
 import { storedPayloadSizeSql } from "./stored-payload";
-import { decodeStoredKey } from "./stored-values";
+import { decodeStoredKey, encodeStoredKey } from "./stored-values";
 export type ReplicaRowProjection = "baseline" | "COALESCE(materialized,baseline)" | "materialized";
 type Pair = StoredReplicaRow & {
   baseline: Buffer | null;
@@ -62,6 +62,20 @@ export class ReplicaRowRecords {
   }
   exists(ref: RowReference): boolean {
     return this.size(ref, "COALESCE(materialized,baseline)") !== undefined;
+  }
+  hasMaterializedBinding(table: string, key: readonly SqlValue[]): boolean {
+    if (!this.identities.initialized) return false;
+    // 绑定和逻辑行在同一快照内联查，仍解码校验表名、校验和与规范地址。
+    const row = this.statement(
+      `SELECT i.row_key, r.materialized IS NOT NULL OR r.baseline IS NOT NULL
+       FROM replica_identity i LEFT JOIN replica_rows r ON r.id=i.id
+       WHERE i.table_name=? AND i.local_key=?`
+    )
+      .raw()
+      .get(table, encodeStoredKey(key)) as [Uint8Array, number | bigint] | undefined;
+    if (!row) return false;
+    const ref = this.identities.reference(row[0], table);
+    return this.identities.key(ref).equals(row[0]) ? Boolean(row[1]) : this.exists(ref);
   }
   localKeys(table: string): readonly (readonly import("@tau/db-schema/replication").SqlValue[])[] {
     const sql = `SELECT i.local_key FROM ${fromInteger} WHERE i.table_name=? AND i.local_key IS NOT NULL AND COALESCE(r.materialized,r.baseline)IS NOT NULL`;
