@@ -8,7 +8,7 @@ import {
   hasBlockNavigation,
   hasBlockNavigationBoundary,
 } from "../utils";
-import useBlockPanelStore from "../stores/useBlockPanelStore";
+import { hasBlockPanelItems } from "../stores/useBlockPanelStore";
 
 const getCurrentBlockEntry = (editor: Editor) => {
   const { selection } = editor;
@@ -28,10 +28,7 @@ const createArrowCommand = (direction: BlockNavigationMeta["direction"]): Editor
   id: direction === "backward" ? "tau.edit.block-up" : "tau.edit.block-down",
   title: direction === "backward" ? "聚焦上一块" : "聚焦下一块",
   run: (editor, ctx) => {
-    const { blockPanelVisible, ownerEditor } = useBlockPanelStore.getState();
-    if (blockPanelVisible && ownerEditor === editor) {
-      return;
-    }
+    if (hasBlockPanelItems(editor)) return;
 
     const blockEntry = getCurrentBlockEntry(editor);
     if (!blockEntry) {

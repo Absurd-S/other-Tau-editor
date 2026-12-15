@@ -1,5 +1,5 @@
 import type { EditorCommand, EditorHotkey } from "../api/command";
-import useBlockPanelStore from "../stores/useBlockPanelStore";
+import useBlockPanelStore, { hasBlockPanelItems } from "../stores/useBlockPanelStore";
 
 /** 块面板（斜杠菜单）打开时的键盘管理。未命中（面板不可见或不归当前编辑器）时不拦默认 */
 export const slashCommandCommands: EditorCommand[] = [
@@ -32,44 +32,38 @@ export const slashCommandCommands: EditorCommand[] = [
   {
     id: "tau.panel.next",
     title: "块面板下一项",
-    run: (editor, ctx) => {
-      // 选择下一个
-      const { blockPanelVisible, ownerEditor, setActiveIndex } = useBlockPanelStore.getState();
-      if (blockPanelVisible && ownerEditor === editor) {
-        setActiveIndex(true);
-        ctx.event?.preventDefault();
-      }
+    when: hasBlockPanelItems,
+    run: (_editor, ctx) => {
+      useBlockPanelStore.getState().setActiveIndex(true);
+      ctx.event?.preventDefault();
     },
   },
   {
     id: "tau.panel.prev",
     title: "块面板上一项",
-    run: (editor, ctx) => {
-      // 选择上一个
-      const { blockPanelVisible, ownerEditor, setActiveIndex } = useBlockPanelStore.getState();
-      if (blockPanelVisible && ownerEditor === editor) {
-        setActiveIndex(false);
-        ctx.event?.preventDefault();
-      }
+    when: hasBlockPanelItems,
+    run: (_editor, ctx) => {
+      useBlockPanelStore.getState().setActiveIndex(false);
+      ctx.event?.preventDefault();
     },
   },
   {
     id: "tau.panel.confirm",
     title: "块面板确认",
     run: (editor, ctx) => {
-      const { blockPanelVisible, ownerEditor, selectItem, getActiveItem, enterSubmenu } =
+      const { blockPanelVisible, ownerEditor, selectItem, getActiveItem, enterSubmenu, reset } =
         useBlockPanelStore.getState();
-      if (blockPanelVisible && ownerEditor === editor) {
-        const currentItem = getActiveItem();
-
-        // 如果当前项有子菜单且没有 onClick，进入子菜单
-        if (currentItem?.children && currentItem.children.length > 0 && !currentItem.onClick) {
-          enterSubmenu();
-        } else {
-          selectItem(editor);
-        }
-        ctx.event?.preventDefault();
+      if (!blockPanelVisible || ownerEditor !== editor) return;
+      const currentItem = getActiveItem();
+      if (currentItem?.onClick) {
+        if (!selectItem(editor)) return;
+      } else if (currentItem?.children?.length) {
+        enterSubmenu();
+      } else {
+        reset();
+        return;
       }
+      ctx.event?.preventDefault();
     },
   },
   {

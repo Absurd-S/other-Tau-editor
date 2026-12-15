@@ -80,7 +80,7 @@ const BlockPanel = memo((props: IBlockPanelProps) => {
         event.target.closest("[data-editor-block-panel-layer]")
       )
         return;
-      if (panelRef.current && !panelRef.current.contains(event.target as Node)) {
+      if (!panelRef.current?.contains(event.target as Node)) {
         reset();
       }
     };

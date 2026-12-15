@@ -1,6 +1,6 @@
 import { allowsParagraphBlockInsertion } from "../utils/insertElement";
 import { create } from "zustand";
-import { Editor } from "slate";
+import { Editor, Range, Transforms } from "slate";
 
 import { IBlockPanelListItem } from "../types";
 
@@ -64,7 +64,7 @@ interface IState {
 interface IActions {
   filterList: (value: string, allListItem: IBlockPanelListItem[]) => void;
   setActiveIndex: (next: boolean) => void;
-  selectItem: (editor: Editor, targetPath?: number[]) => void;
+  selectItem: (editor: Editor, targetPath?: number[]) => boolean;
   enterSubmenu: () => void;
   exitSubmenu: () => void;
   setActivePath: (path: number[]) => void;
@@ -160,29 +160,28 @@ const useBlockPanelStore = create<IState & IActions>((set, get) => ({
     set({ activePath: newPath, interactionMode: "keyboard" });
   },
   selectItem: (editor: Editor, targetPath?: number[]) => {
-    const { list, inputValue, reset, activePath } = get();
-    const path = targetPath ?? activePath;
-    if (path.length === 0) return;
+    const { list, ownerEditor, inputValue, reset, activePath } = get();
+    const item = getItemByPath(list, targetPath ?? activePath);
+    if (ownerEditor !== editor || !item?.onClick) return false;
 
-    const item = getItemByPath(list, path);
-    if (!item) return;
-
-    if (item.children && !item.onClick) {
-      return;
-    }
-
-    if (item.onClick) {
-      if (item.requiresBlockInsertion && !allowsParagraphBlockInsertion(editor)) {
-        reset();
-        return;
-      }
-      const deleteCount = inputValue.length;
-      for (let i = 0; i < deleteCount; i++) {
-        editor.deleteBackward("character");
-      }
-      item.onClick(editor);
+    const { selection } = editor;
+    if (
+      !selection ||
+      !Range.isCollapsed(selection) ||
+      (item.requiresBlockInsertion && !allowsParagraphBlockInsertion(editor))
+    ) {
       reset();
+      return false;
     }
+    // 只替换仍在光标前的命令文本，避免选区变化后按旧查询长度误删正文。
+    const focus = selection.focus;
+    const anchor = { path: focus.path, offset: focus.offset - inputValue.length };
+    const query = { anchor, focus };
+    reset();
+    if (anchor.offset < 0 || Editor.string(editor, query) !== inputValue) return false;
+    Transforms.delete(editor, { at: query });
+    item.onClick(editor);
+    return true;
   },
   enterSubmenu: () => {
     const { list, activePath } = get();
@@ -224,5 +223,10 @@ const useBlockPanelStore = create<IState & IActions>((set, get) => ({
     });
   },
 }));
+
+export const hasBlockPanelItems = (editor: Editor) => {
+  const { blockPanelVisible, ownerEditor, list } = useBlockPanelStore.getState();
+  return blockPanelVisible && ownerEditor === editor && list.length > 0;
+};
 
 export default useBlockPanelStore;

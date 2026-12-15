@@ -1,4 +1,4 @@
-import { Editor } from "slate";
+import { Editor, Range } from "slate";
 import useBlockPanelStore from "../stores/useBlockPanelStore";
 
 const getSelectionPosition = () => {
@@ -17,15 +17,28 @@ const getSelectionPosition = () => {
 };
 
 export const withSlashCommands = (editor: Editor) => {
-  const { insertText } = editor;
+  const { apply, insertText } = editor;
 
-  editor.insertText = (text) => {
+  editor.apply = operation => {
+    const previous = editor.selection;
+    apply(operation);
+    // 普通输入和退格会自然移动光标，显式移动选区或换段才退出搜索。
+    if (operation.type !== "set_selection" && operation.type !== "split_node") return;
+    const { ownerEditor, reset } = useBlockPanelStore.getState();
+    if (ownerEditor !== editor) return;
+    if (previous && editor.selection && Range.equals(previous, editor.selection)) return;
+    reset();
+  };
+
+  editor.insertText = (text, options) => {
+    if (options?.at) return insertText(text, options);
     const state = useBlockPanelStore.getState();
     const { blockPanelVisible, ownerEditor, inputValue, list, reset } = state;
     const isOwner = ownerEditor === editor;
 
     if (text === "/" && (!blockPanelVisible || !isOwner || list.length === 0)) {
       const position = getSelectionPosition();
+      insertText(text, options);
       if (position) {
         useBlockPanelStore.setState({
           blockPanelVisible: true,
@@ -37,7 +50,6 @@ export const withSlashCommands = (editor: Editor) => {
           interactionMode: "keyboard",
         });
       }
-      insertText(text);
       return;
     }
 
@@ -54,7 +66,7 @@ export const withSlashCommands = (editor: Editor) => {
         }
       }
     }
-    insertText(text);
+    insertText(text, options);
   };
 
   return editor;
