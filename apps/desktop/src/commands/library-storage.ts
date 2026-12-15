@@ -2,7 +2,7 @@ import { libraryStorageCommands } from "./contracts/library-storage";
 import type { CreateLibraryRequest, MoveLibraryRequest } from "./contracts/library-storage";
 import { withModule } from "./module-init";
 import { currentCommandScope } from "@/services/command-context";
-import type { LibraryFileScope } from "./contracts/library-storage";
+import type { LibraryFileContext, LibraryFileScope } from "./contracts/library-storage";
 import type { ReplicaLibraryPairingRequest } from "@tau/database-replication/main/library-pairing";
 import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
 import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
@@ -58,6 +58,12 @@ export const resolveLibraryResource = (
   reference: string,
   scope: LibraryFileScope | undefined = currentCommandScope()
 ) => withModule("setting", () => libraryStorageCommands.resolveResource.call(reference, scope));
+export const prepareHtmlPreview = (filename: string, context: LibraryFileContext) =>
+  withModule("setting", () => libraryStorageCommands.previewHtml.call(filename, context));
+export const releaseHtmlPreview = (url: string) =>
+  withModule("setting", () => libraryStorageCommands.releaseHtml.call(url));
+export const openAttachmentCopy = (filename: string, name: string, context: LibraryFileContext) =>
+  withModule("setting", () => libraryStorageCommands.openCopy.call(filename, name, context));
 export const getRemoteResourceMapping = (
   url: string,
   scope: LibraryFileScope | undefined = currentCommandScope()

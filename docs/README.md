@@ -82,6 +82,8 @@ Notebook 阅读、跨资料检索、摘录与测验导入闪卡的契约见[桌�
 
 ## tasks/ — 进行中任务
 
+[资料库资源统一](./tasks/library-resources/README.md) 说明托管附件如何独立于同步保存，以及 HTML 预览、系统打开副本和旧引用转换的分阶段方案。
+
 [公开分享功能](./tasks/public-sharing/README.md) 记录单篇快照分享、动态插件、客户端与运营管理、10 MB 空间额度、多设备授权及资源回收的 UI 和基本功能交接要求。
 
 [统一管理后台](./tasks/admin-console/README.md) 记录 admin.taunote.app 的 GitHub 白名单登录、分享运营 / 埋点 / 用户反馈三个板块、服务绑定调用与迁移顺序。

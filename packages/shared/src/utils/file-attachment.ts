@@ -229,6 +229,7 @@ export function describeAttachmentSource(
     return { kind: isLocal === true ? "local" : "unknown", detail: null };
   }
   if (
+    /^tau-resource:[0-9a-f]{64}$/.test(trimmed) ||
     extractManagedResourceFileName(trimmed) ||
     /^~\/\.editor\//i.test(trimmed.replace(/\\/g, "/"))
   ) {

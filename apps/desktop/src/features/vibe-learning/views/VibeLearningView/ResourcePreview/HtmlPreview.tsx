@@ -1,7 +1,6 @@
 import { useMemo } from "react";
 import { Webview } from "@tau/shared";
-import { remoteResourceToLocal } from "@/utils";
-import { convertFileSrc, getHomeDir } from "@/commands";
+import { previewLocalHtml } from "@/services/open-attachment";
 import type { VLResource, RemoteSourceMeta } from "@/types/vibe-learning";
 
 interface HtmlPreviewProps {
@@ -31,9 +30,7 @@ const HtmlPreview: React.FC<HtmlPreviewProps> = ({ resource }) => {
       <Webview
         src={src}
         sourceType={sourceType}
-        remoteResourceToLocal={remoteResourceToLocal}
-        convertFileSrc={convertFileSrc}
-        getHomeDir={getHomeDir}
+        previewHtml={previewLocalHtml}
         className="h-full w-full"
       />
     </div>

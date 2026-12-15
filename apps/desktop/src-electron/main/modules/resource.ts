@@ -1,8 +1,8 @@
-import { ipcMain, dialog, shell, BrowserWindow, type OpenDialogOptions } from "electron";
+import { app, ipcMain, dialog, shell, BrowserWindow, type OpenDialogOptions } from "electron";
 import { basename, parse, extname, join, resolve, dirname } from "node:path";
-import { exec } from "node:child_process";
 import { getFonts } from "font-list";
 import { promises as fs } from "node:fs";
+import { cleanupAttachmentCopies, copyRoot } from "../services/library-storage/attachment-copy";
 import PathUtil from "../utils/PathUtil";
 import { Module } from "../types/module";
 import crypto from "node:crypto";
@@ -17,6 +17,9 @@ class ResourceModule implements Module {
   name = "resource";
 
   async init() {
+    void cleanupAttachmentCopies(copyRoot(app.getPath("userData")), file =>
+      shell.trashItem(file)
+    ).catch(error => console.warn("[attachments] 无法检查旧副本", error));
     ipcMain.handle("get-home-dir", async () => {
       return PathUtil.getHomeDir();
     });
@@ -141,14 +144,7 @@ class ResourceModule implements Module {
   }
 
   showInFolder(path: string) {
-    // shell.openPath(path);
-    if (process.platform === "darwin") {
-      exec(`open -R ${path}`);
-    } else if (process.platform === "win32") {
-      exec(`explorer /select,${path}`);
-    } else {
-      exec(`xdg-open ${path}`);
-    }
+    shell.showItemInFolder(path);
   }
 
   async selectFile(

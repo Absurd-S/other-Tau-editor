@@ -32,6 +32,7 @@ export function openEditorWindow(target: EditorWindowTarget) {
     ...bounds,
     minWidth: 480,
     minHeight: 400,
+    webPreferences: { webviewTag: true },
   });
   registerWindow(key, win);
   rememberBounds(stateKey, win);

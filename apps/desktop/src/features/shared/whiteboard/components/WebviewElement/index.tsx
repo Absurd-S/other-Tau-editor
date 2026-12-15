@@ -18,6 +18,7 @@ import { ArrowDropConnectPoint as ArrowDropConnectPoint } from "@tau/whiteboard"
 import { SketchRect as SketchRect } from "@tau/whiteboard";
 import { Webview } from "@tau/shared";
 import type { WebviewRef } from "@tau/shared";
+import { previewLocalHtml } from "@/services/open-attachment";
 import { convertFileSrc, getHomeDir } from "@/commands";
 import { remoteResourceToLocal } from "@/utils";
 
@@ -40,7 +41,8 @@ import {
   SKETCH_MEDIA_FRAME,
 } from "@tau/whiteboard";
 import { IResourceService } from "@tau/shared/host-services";
-import { selectFile, readTextFile, getFileBaseName } from "@/commands";
+import { htmlUploadError } from "@/services/html-upload";
+import { selectFile, readBinaryFile, getFileBaseName } from "@/commands";
 import { normalizeWebviewUrl } from "@/utils";
 
 const styles = {
@@ -199,8 +201,8 @@ const WebviewElementComponent = memo((props: WebviewElementProps) => {
     try {
       setLocalUploadLoading(true);
       const fileName = await getFileBaseName(filePath);
-      const fileContent = await readTextFile(filePath);
-      const htmlFile = new File([fileContent], fileName, {
+      const fileContent = await readBinaryFile(filePath);
+      const htmlFile = new File([fileContent.slice().buffer], fileName, {
         type: "text/html",
       });
       const uploadedUrl = await uploadResource(htmlFile);
@@ -222,8 +224,9 @@ const WebviewElementComponent = memo((props: WebviewElementProps) => {
         toast.success(imageWebviewTranslator.t("webview.htmlAdded"));
       }
     } catch (error) {
-      console.error(error);
-      toast.error(imageWebviewTranslator.t("webview.fileFailed"));
+      const failure = htmlUploadError(error);
+      if (failure) toast.error(failure.message, { action: failure.action });
+      else toast.error(imageWebviewTranslator.t("webview.fileFailed"));
     } finally {
       setLocalUploadLoading(false);
     }
@@ -275,6 +278,7 @@ const WebviewElementComponent = memo((props: WebviewElementProps) => {
               height: "100%",
               pointerEvents: isMoving || isSelecting || isResizing || isSelected ? "none" : "auto",
             }}
+            previewHtml={previewLocalHtml}
             convertFileSrc={convertFileSrc}
             getHomeDir={getHomeDir}
             remoteResourceToLocal={resolveResource}

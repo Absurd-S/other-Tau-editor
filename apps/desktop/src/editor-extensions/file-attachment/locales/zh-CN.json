@@ -1,4 +1,5 @@
 {
+  "action.openCopy": "打开副本",
   "title": "文件附件",
   "insert.title": "插入文件附件",
   "select.required": "请先选择文件",

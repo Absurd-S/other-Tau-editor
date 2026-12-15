@@ -240,6 +240,21 @@ export function registerLibraryStorageCommands(): void {
     if (!path) throw new Error("RESOURCE_PENDING: 附件尚未就绪，请确认来源设备已上传原件后重试");
     return path;
   });
+  libraryStorageCommands.previewHtml.register(async (event, filename, context) => {
+    assertWindow(event);
+    const { previewHtml } = await import("./open-attachment");
+    return previewHtml(event.sender as WebContents, filename, context);
+  });
+  libraryStorageCommands.releaseHtml.register(async (event, url) => {
+    assertWindow(event);
+    const { releaseHtmlPreview } = await import("./html-preview");
+    releaseHtmlPreview(event.sender as WebContents, url);
+  });
+  libraryStorageCommands.openCopy.register(async (event, filename, name, context) => {
+    assertWindow(event);
+    const { openAttachmentCopy } = await import("./open-attachment");
+    return openAttachmentCopy(event.sender as WebContents, filename, name, context);
+  });
   libraryStorageCommands.remoteCached.register(async (event, url, scope) => {
     assertWindow(event);
     const { fileContextForEvent } = await import("./request");

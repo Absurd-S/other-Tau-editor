@@ -1,6 +1,6 @@
 import { projectsTranslator } from "@/features/projects/i18n";
 import { useMemoizedFn } from "ahooks";
-import { createWebLink, getFileBaseName, readTextFile, selectFile } from "@/commands";
+import { createWebLink, getFileBaseName, readBinaryFile, selectFile } from "@/commands";
 import { WebLinkSourceType } from "@/types";
 import { toast } from "@tau/ui";
 
@@ -61,8 +61,8 @@ export const useWebLinkHandlers = (options: UseWebLinkHandlersOptions) => {
     try {
       const fileName = await getFileBaseName(filePath);
       const fileTitle = await getFileBaseName(filePath, true);
-      const fileContent = await readTextFile(filePath);
-      const htmlFile = new File([fileContent], fileName, {
+      const fileContent = await readBinaryFile(filePath);
+      const htmlFile = new File([fileContent.slice().buffer], fileName, {
         type: "text/html",
       });
 
@@ -81,10 +81,8 @@ export const useWebLinkHandlers = (options: UseWebLinkHandlersOptions) => {
         title: fileTitle || fileName,
       };
     } catch (error) {
-      console.error("选择 HTML 文件失败:", error);
       toast.dismiss(loadingId);
-      toast.error(t("html.selectFailed"));
-      return null;
+      throw error;
     }
   });
 

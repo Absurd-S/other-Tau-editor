@@ -58,11 +58,11 @@ const WebviewComponent = (props: IExtensionBaseProps<WebviewElement>) => {
   const resourceService = editor.getService(IResourceService);
   const selectFile = fileService.select;
   const getFileBaseName = fileService.getBaseName;
-  const readTextFile = fileService.readText;
   const uploadResource = resourceService.upload;
   const [localUrl, setLocalUrl] = useState<string | null>(null);
 
   useEffect(() => {
+    if (fileService.previewHtml) return;
     if (element.sourceType === WebLinkSourceType.LOCAL && url) {
       const remoteResourceToLocal = resourceService.remoteResourceToLocal;
       if (remoteResourceToLocal) {
@@ -79,9 +79,10 @@ const WebviewComponent = (props: IExtensionBaseProps<WebviewElement>) => {
     } else {
       setLocalUrl(null);
     }
-  }, [url, element.sourceType, resourceService]);
+  }, [url, element.sourceType, resourceService, fileService]);
 
-  const displayUrl = element.sourceType === WebLinkSourceType.LOCAL ? localUrl : url;
+  const displayUrl =
+    !fileService.previewHtml && element.sourceType === WebLinkSourceType.LOCAL ? localUrl : url;
 
   const handleHeightChange = useMemoizedFn((newHeight: number) => {
     const path = ReactEditor.findPath(editor, element);
@@ -193,8 +194,10 @@ const WebviewComponent = (props: IExtensionBaseProps<WebviewElement>) => {
       setLocalUploadLoading(true);
       progress = notifier.loading(t("image.web.uploading"));
       const fileName = getFileBaseName?.(filePath) || "";
-      const fileContent = await readTextFile?.(filePath);
-      const htmlFile = new File([fileContent as string], fileName, {
+      const fileContent = fileService.readBinary
+        ? (await fileService.readBinary(filePath)).slice().buffer
+        : await fileService.readText(filePath);
+      const htmlFile = new File([fileContent], fileName, {
         type: "text/html",
       });
       const uploadedUrl = await uploadResource(htmlFile);
@@ -202,12 +205,11 @@ const WebviewComponent = (props: IExtensionBaseProps<WebviewElement>) => {
         progress.error(t("image.web.uploadFailed"));
         return;
       }
-      const normalizedUrl = normalizeWebviewUrl(uploadedUrl);
       const path = ReactEditor.findPath(editor, element);
       Transforms.setNodes(
         editor,
         {
-          url: normalizedUrl,
+          url: uploadedUrl,
           sourceType: WebLinkSourceType.LOCAL,
         },
         {
@@ -216,7 +218,11 @@ const WebviewComponent = (props: IExtensionBaseProps<WebviewElement>) => {
       );
       progress.success(t("image.web.inserted"));
     } catch (error) {
-      console.error("选择 HTML 文件失败:", error);
+      const failure = fileService.htmlUploadError?.(error);
+      if (failure && progress) {
+        progress.error(failure.message, failure.action);
+        return;
+      }
       if (progress) progress.error(t("image.web.selectionFailed"));
       else notifier.error(t("image.web.selectionFailed"));
     } finally {
@@ -276,6 +282,7 @@ const WebviewComponent = (props: IExtensionBaseProps<WebviewElement>) => {
                 pointerEvents: isResizing ? "none" : "auto",
               }}
               allowPopups={false}
+              previewHtml={fileService.previewHtml}
               convertFileSrc={fileService.convertFileSrc}
               getHomeDir={fileService.getHomeDir}
               resolveLocalPath={fileService.resolveLocalPath}

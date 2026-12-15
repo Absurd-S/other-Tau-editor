@@ -5,7 +5,15 @@
 import { type FileService, type ResourceService } from "@tau/shared/host-services";
 
 import { type EditorSlots } from "@tau/editor/extensions/media/services";
-import { selectFile, readTextFile, getHomeDir, convertFileSrc } from "@/commands/file";
+import { previewLocalHtml } from "./open-attachment";
+import { htmlUploadError } from "./html-upload";
+import {
+  selectFile,
+  readBinaryFile,
+  readTextFile,
+  getHomeDir,
+  convertFileSrc,
+} from "@/commands/file";
 
 // Slot 组件
 import LocalImage from "@/components/LocalImage";
@@ -45,6 +53,9 @@ export const desktopResourceService: ResourceService = {
 // ==================== File ====================
 
 export const desktopFileService: FileService = {
+  previewHtml: previewLocalHtml,
+  readBinary: readBinaryFile,
+  htmlUploadError,
   select: async options => {
     return await selectFile(options);
   },

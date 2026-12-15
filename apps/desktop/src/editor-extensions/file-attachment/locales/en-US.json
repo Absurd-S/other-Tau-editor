@@ -1,4 +1,5 @@
 {
+  "action.openCopy": "Open copy",
   "title": "File attachment",
   "insert.title": "Insert file attachment",
   "select.required": "Select a file first",

@@ -8,6 +8,7 @@ const host = vi.hoisted(() => ({
   roots: new Map<string, string>(),
 }));
 vi.mock("electron", () => ({
+  app: { getPath: () => libraryRoot("library") },
   ipcMain: {
     handle: (name: string, handler: (...args: unknown[]) => Promise<unknown>) =>
       host.handlers.set(name, handler),

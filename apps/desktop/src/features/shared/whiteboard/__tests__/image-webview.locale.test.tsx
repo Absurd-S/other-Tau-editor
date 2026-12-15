@@ -15,7 +15,7 @@ import { imageWebviewTranslator } from "../image-webview.i18n";
 
 const mocks = vi.hoisted(() => ({
   selectFile: vi.fn(),
-  readTextFile: vi.fn(),
+  readBinaryFile: vi.fn(),
   getFileBaseName: vi.fn(),
   upload: vi.fn(),
   resolveResource: vi.fn(),
@@ -24,7 +24,7 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("@/commands", () => ({
   selectFile: mocks.selectFile,
-  readTextFile: mocks.readTextFile,
+  readBinaryFile: mocks.readBinaryFile,
   getFileBaseName: mocks.getFileBaseName,
   convertFileSrc: async () => "about:blank",
   getHomeDir: async () => "/test-home",
@@ -106,7 +106,9 @@ beforeEach(() => {
   mocks.resolveResource.mockResolvedValue("/cached/page.html");
   mocks.selectFile.mockResolvedValue(["/picked/original.html"]);
   mocks.getFileBaseName.mockResolvedValue("original.html");
-  mocks.readTextFile.mockResolvedValue("<html><body>用户原始 HTML 字节</body></html>");
+  mocks.readBinaryFile.mockResolvedValue(
+    new TextEncoder().encode("<html><body>用户原始 HTML 字节</body></html>")
+  );
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);

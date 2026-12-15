@@ -1,3 +1,4 @@
+import type { LocalHtmlPreview } from "../../../host-services";
 import {
   forwardRef,
   useImperativeHandle,
@@ -33,6 +34,7 @@ export interface WebviewProps {
   onURLChange?: (url: string) => void;
   sourceType?: "local" | "remote" | "url";
 
+  previewHtml?: (reference: string) => Promise<LocalHtmlPreview>;
   convertFileSrc?: (path: string) => Promise<string>;
   getHomeDir?: () => Promise<string>;
   resolveLocalPath?: (reference: string) => Promise<string>;
@@ -71,6 +73,7 @@ const Webview = forwardRef<WebviewRef, WebviewProps>((props, ref) => {
     onTitleChange,
     onURLChange,
     sourceType,
+    previewHtml,
     convertFileSrc,
     getHomeDir,
     resolveLocalPath,
@@ -79,12 +82,20 @@ const Webview = forwardRef<WebviewRef, WebviewProps>((props, ref) => {
 
   const webviewRef = useRef<ElectronWebviewElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const [resolvedSrc, setResolvedSrc] = useState<string | undefined>(undefined);
+  const [resolvedSrc, setResolvedSrc] = useState<string>();
+  const [preview, setPreview] = useState<LocalHtmlPreview>();
+  const [failure, setFailure] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
+    let lease: LocalHtmlPreview | undefined;
+    setFailure(undefined);
+    setPreview(undefined);
+    setResolvedSrc(undefined);
 
     const resolveLocalFile = async (path: string) => {
+      if (cancelled) return;
       if (!convertFileSrc) {
         setResolvedSrc(path);
         return;
@@ -109,7 +120,29 @@ const Webview = forwardRef<WebviewRef, WebviewProps>((props, ref) => {
 
       const trimmedSrc = src.trim();
       const isHttp = /^https?:\/\//i.test(trimmedSrc);
-      if (/^tau-collab-(asset|local):/.test(trimmedSrc)) {
+      const collaboration = /^tau-collab-(asset|local):/.test(trimmedSrc);
+      const mounted = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):24678\//i.test(trimmedSrc);
+      if (isElectron && previewHtml && (sourceType === "local" || mounted || !isHttp)) {
+        try {
+          if (collaboration && !remoteResourceToLocal) throw new Error("资源解析能力未提供");
+          const reference =
+            collaboration && remoteResourceToLocal
+              ? await remoteResourceToLocal(trimmedSrc)
+              : trimmedSrc;
+          if (cancelled) return;
+          const result = await previewHtml(reference);
+          if (cancelled) result.release();
+          else {
+            lease = result;
+            setPreview(result);
+            setResolvedSrc(result.url);
+          }
+        } catch (error) {
+          if (!cancelled) setFailure(error instanceof Error ? error.message : String(error));
+        }
+        return;
+      }
+      if (collaboration) {
         try {
           if (!remoteResourceToLocal) throw new Error("资源解析能力未提供");
           await resolveLocalFile(await remoteResourceToLocal(trimmedSrc));
@@ -159,8 +192,18 @@ const Webview = forwardRef<WebviewRef, WebviewProps>((props, ref) => {
 
     return () => {
       cancelled = true;
+      lease?.release();
     };
-  }, [src, sourceType, convertFileSrc, getHomeDir, resolveLocalPath, remoteResourceToLocal]);
+  }, [
+    src,
+    sourceType,
+    previewHtml,
+    convertFileSrc,
+    getHomeDir,
+    resolveLocalPath,
+    remoteResourceToLocal,
+    attempt,
+  ]);
 
   useImperativeHandle(ref, () => ({
     getTitle: () => {
@@ -201,6 +244,10 @@ const Webview = forwardRef<WebviewRef, WebviewProps>((props, ref) => {
       return "";
     },
     reload: () => {
+      if (failure) {
+        setAttempt(value => value + 1);
+        return;
+      }
       if (isElectron && webviewRef.current) {
         webviewRef.current.reload?.();
       }
@@ -291,19 +338,28 @@ const Webview = forwardRef<WebviewRef, WebviewProps>((props, ref) => {
     }
   }, [onLoad, onError, onTitleChange, onURLChange, resolvedSrc]);
 
+  if (failure)
+    return (
+      <div className={className} style={style}>
+        <button type="button" onClick={() => setAttempt(value => value + 1)}>
+          {failure}
+        </button>
+      </div>
+    );
   if (isElectron) {
+    if (!resolvedSrc) return <div className={className} style={style} />;
     return (
       <div className={className} style={style}>
         <webview
           key={resolvedSrc}
           ref={webviewRef}
-          src={resolvedSrc}
           style={{ width: "100%", height: "100%" }}
-          preload={preload}
+          preload={preview ? undefined : preload}
           {...(allowPopups ? { allowpopups: true } : {})}
           useragent={userAgent}
           webpreferences="sandbox=true,contextIsolation=true,enableRemoteModule=false,nodeIntegration=false"
-          partition="persist:main"
+          partition={preview?.partition ?? "persist:main"}
+          src={resolvedSrc}
         />
       </div>
     );

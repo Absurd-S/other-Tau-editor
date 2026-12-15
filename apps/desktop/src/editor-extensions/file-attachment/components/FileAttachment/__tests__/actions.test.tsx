@@ -16,6 +16,7 @@ import FileAttachment from "..";
 
 const io = vi.hoisted(() => ({
   open: vi.fn(),
+  copy: vi.fn(),
   reveal: vi.fn(),
   fetch: vi.fn(),
   files: new Map<string, Uint8Array>(),
@@ -50,6 +51,7 @@ vi.mock("@/commands/file", () => ({
 }));
 vi.mock("@/commands/extra", () => ({ resolvePath: async (path: string) => path }));
 vi.mock("@/commands/library-storage", () => ({
+  openAttachmentCopy: io.copy,
   getRemoteResourceMapping: async (url: string) => io.mappings.get(url) ?? null,
   rememberRemoteResource: async (url: string, path: string) => {
     io.mappings.set(url, path);
@@ -74,6 +76,7 @@ beforeEach(() => {
   io.files.clear();
   io.mappings.clear();
   io.open.mockResolvedValue("");
+  io.copy.mockResolvedValue({ path: "/copies/report.pdf" });
   io.reveal.mockResolvedValue(undefined);
   io.fetch.mockImplementation(async () => new Response(Uint8Array.of(37, 80, 68, 70)));
   vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -243,8 +246,8 @@ it.each(["download", "open", "open-result", "reveal"] as const)(
   async failure => {
     await mount({ remote: true });
     if (failure === "download") io.fetch.mockRejectedValueOnce(new Error("offline"));
-    if (failure === "open") io.open.mockRejectedValueOnce(new Error("IPC failed"));
-    if (failure === "open-result") io.open.mockResolvedValueOnce("No application");
+    if (failure === "open") io.copy.mockRejectedValueOnce(new Error("IPC failed"));
+    if (failure === "open-result") io.copy.mockResolvedValueOnce("failed");
     if (failure === "reveal") io.reveal.mockRejectedValueOnce(new Error("IPC failed"));
     const target =
       failure === "reveal" ? button(getPlatformLabels().revealInFileManagerLabel) : mainButton();
@@ -271,6 +274,7 @@ it("下载途中卸载后只保留缓存，不打开文件或发送过期提示"
   await act(async () => finish?.(new Response(Uint8Array.of(37, 80, 68, 70))));
   expect([...io.files.values()]).toEqual([Uint8Array.of(37, 80, 68, 70)]);
   expect(io.open).not.toHaveBeenCalled();
+  expect(io.copy).not.toHaveBeenCalled();
   expect(io.reveal).not.toHaveBeenCalled();
   expect(notices).toEqual([]);
 });

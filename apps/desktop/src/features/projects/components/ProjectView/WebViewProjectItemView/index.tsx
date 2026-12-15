@@ -38,11 +38,12 @@ import { useLocalStorageState, useMemoizedFn } from "ahooks";
 import { renderMenuEntries, usePluginMenuEntries, type MenuEntryList } from "../shared/menuEntries";
 import { Descendant, Path, Transforms } from "slate";
 import { Webview } from "@tau/shared";
+import { isRemoteAttachmentUrl } from "@tau/shared/file-attachment";
 import type { WebviewRef } from "@tau/shared";
-import { convertFileSrc, getHomeDir, createWebClip, updateWebClip } from "@/commands";
+import { createWebClip, updateWebClip } from "@/commands";
+import { openManagedCopy, previewLocalHtml } from "@/services/open-attachment";
 import { findClippedWebClipId, recordWebClip } from "@/commands/lineage";
 import {
-  remoteResourceToLocal,
   getContentHTML,
   getContentLength,
   importFromMarkdown,
@@ -70,7 +71,6 @@ import { FadeScroll } from "@tau/ui";
 import {
   getProjectItemById,
   openExternal,
-  openFileWithDefaultApp,
   updateProjectItem,
   updateWebLink,
   getWebClipById,
@@ -638,10 +638,11 @@ const WebViewProjectItemView = (props: WebViewProjectItemViewProps) => {
   const handleOpenInBrowser = useMemoizedFn(async () => {
     if (!currentUrl) return;
     try {
-      if (meta.sourceType === "local") {
-        const localPath = await remoteResourceToLocal(currentUrl);
-        const failure = await openFileWithDefaultApp(localPath);
-        if (failure) throw new Error(failure);
+      if (meta.sourceType === "local" || !isRemoteAttachmentUrl(currentUrl)) {
+        await openManagedCopy(
+          currentUrl,
+          /\.html?$/i.test(title) ? title : `${title || "index"}.html`
+        );
       } else {
         await openExternal(currentUrl);
       }
@@ -654,7 +655,7 @@ const WebViewProjectItemView = (props: WebViewProjectItemViewProps) => {
   // 在独立网页页面中打开当前地址。
   const handleOpenInNewTab = useMemoizedFn(() => {
     if (!currentUrl) return;
-    navigator.push("webview", { url: currentUrl });
+    navigator.push("webview", { url: currentUrl, sourceType: meta.sourceType });
   });
 
   // 确认编辑标题
@@ -1044,9 +1045,7 @@ const WebViewProjectItemView = (props: WebViewProjectItemViewProps) => {
               className="h-full w-full"
               allowPopups={false}
               onError={err => console.error("加载失败:", err)}
-              convertFileSrc={convertFileSrc}
-              getHomeDir={getHomeDir}
-              remoteResourceToLocal={remoteResourceToLocal}
+              previewHtml={previewLocalHtml}
             />
           </div>
           <div

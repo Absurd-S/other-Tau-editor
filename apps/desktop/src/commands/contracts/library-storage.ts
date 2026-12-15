@@ -158,6 +158,14 @@ export const libraryStorageCommands = {
   move: command<[MoveLibraryRequest], void>("library-storage:move"),
   context: command<[LibraryFileScope?], LibraryFileContext>("library-storage:context"),
   resolveResource: command<[string, LibraryFileScope?], string>("library-storage:resolve-resource"),
+  previewHtml: command<[string, LibraryFileContext], { url: string; partition: string }>(
+    "library-storage:preview-html"
+  ),
+  releaseHtml: command<[string], void>("library-storage:release-html"),
+  openCopy: command<
+    [string, string, LibraryFileContext],
+    { path: string } | "unsupported" | "failed"
+  >("library-storage:open-copy"),
   remoteCached: command<[string, LibraryFileScope?], string | null>(
     "library-storage:remote-cached"
   ),

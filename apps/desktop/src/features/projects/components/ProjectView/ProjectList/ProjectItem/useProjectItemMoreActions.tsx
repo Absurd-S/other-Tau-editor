@@ -116,6 +116,7 @@ export const useProjectItemMoreActions = (
   const {
     title: projectItemTitle,
     url: displayWebviewUrl,
+    sourceType: webSourceType,
     linkId: webLinkId,
   } = useProjectWebLinkMeta(projectItem);
 
@@ -358,7 +359,7 @@ export const useProjectItemMoreActions = (
     } else if (key === "open-in-new-tab") {
       if (projectItem.projectItemType === EProjectItemType.WebView) {
         if (displayWebviewUrl) {
-          navigator.push("webview", { url: displayWebviewUrl });
+          navigator.push("webview", { url: displayWebviewUrl, sourceType: webSourceType });
         } else {
           toast.error(t("url.failed"));
         }

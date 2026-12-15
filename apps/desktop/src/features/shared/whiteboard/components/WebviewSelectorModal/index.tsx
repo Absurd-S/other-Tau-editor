@@ -14,7 +14,8 @@ import { Button, Dialog, DialogBody, Input, toast } from "@tau/ui";
 
 import { Board as Board } from "@tau/whiteboard";
 import { IResourceService } from "@tau/shared/host-services";
-import { selectFile, readTextFile, getFileBaseName } from "@/commands";
+import { htmlUploadError } from "@/services/html-upload";
+import { selectFile, readBinaryFile, getFileBaseName } from "@/commands";
 
 interface WebviewSelectorModalProps {
   open: boolean;
@@ -102,8 +103,8 @@ const WebviewSelectorModal = ({ open, onClose, board }: WebviewSelectorModalProp
     try {
       setUploading(true);
       const fileName = (await getFileBaseName(filePath)) || "";
-      const fileContent = await readTextFile(filePath);
-      const htmlFile = new File([fileContent], fileName, { type: "text/html" });
+      const fileContent = await readBinaryFile(filePath);
+      const htmlFile = new File([fileContent.slice().buffer], fileName, { type: "text/html" });
       const uploadedUrl = await uploadResource(htmlFile);
       if (!uploadedUrl) {
         toast.error(imageWebviewTranslator.t("webview.uploadFailed"));
@@ -111,8 +112,18 @@ const WebviewSelectorModal = ({ open, onClose, board }: WebviewSelectorModalProp
       }
       if (canSubmit()) insertWebview(uploadedUrl, "local");
     } catch (error) {
-      console.error("选择 HTML 文件失败:", error);
-      toast.error(imageWebviewTranslator.t("webview.selectFailed"));
+      const failure = htmlUploadError(error);
+      if (failure)
+        toast.error(failure.message, {
+          action: {
+            label: failure.action.label,
+            onClick: () => {
+              onClose();
+              failure.action.onClick();
+            },
+          },
+        });
+      else toast.error(imageWebviewTranslator.t("webview.selectFailed"));
     } finally {
       setUploading(false);
     }

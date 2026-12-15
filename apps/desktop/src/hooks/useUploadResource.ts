@@ -4,7 +4,7 @@ import useSettingStore, { EImageBed } from "@/stores/useSettingStore";
 import { compressImage } from "@/commands/file";
 import { uploadPluginResource } from "@/commands/plugin-local";
 import { copyFileToLocal } from "@/utils/resouce";
-import { splitUploadName, uniqueUploadName } from "@/services/resource-upload";
+import { splitUploadName, uniqueUploadName, UploadPluginError } from "@/services/resource-upload";
 import { captureLibraryFiles } from "@/services/library-files";
 import type { LibraryFileContext } from "@/commands/contracts/library-storage";
 
@@ -49,7 +49,7 @@ export const uploadResource = async (
     signal?.throwIfAborted();
     return path;
   }
-  if (!pluginId) throw new Error("请先配置资源上传插件");
+  if (!pluginId) throw new UploadPluginError("");
   return uploadPluginResource(
     {
       pluginId,
@@ -61,7 +61,10 @@ export const uploadResource = async (
       },
     },
     signal
-  );
+  ).catch((error: unknown) => {
+    signal?.throwIfAborted();
+    throw new UploadPluginError(pluginId, error);
+  });
 };
 
 export default function useUploadResource() {

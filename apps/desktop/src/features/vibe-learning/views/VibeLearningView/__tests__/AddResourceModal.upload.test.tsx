@@ -20,7 +20,7 @@ vi.mock("@/features/pdfs/thumbnails", () => ({
   inspectPdfForImport: async () => ({ metadata: {}, image: null, pageCount: null }),
 }));
 vi.mock("@/hooks/useVideoProviders", () => ({
-  useVideoProviders: () => ({ ready: true, providers: [] }),
+  useVideoPickerProviders: () => [],
 }));
 vi.mock("@/components/EntityPicker", () => ({ EntityPicker: () => null }));
 

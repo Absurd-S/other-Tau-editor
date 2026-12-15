@@ -1,8 +1,8 @@
 import { definePage } from "@/page/definePage";
-import { createPageSchema, paramString } from "@/page/core/paramsSchema";
+import { createPageSchema, paramOptional, paramString } from "@/page/core/paramsSchema";
 import { WebView } from "../views/WebView";
 
-const schema = createPageSchema({ url: paramString() });
+const schema = createPageSchema({ url: paramString(), sourceType: paramOptional(paramString()) });
 
 export default definePage({
   key: "webview",

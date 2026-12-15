@@ -3,7 +3,7 @@ import { useEditorI18n, type EditorMessageKey } from "../../../../i18n";
  * 网页地址弹窗（插入 / 编辑共用）：远程网址直接使用，本地 HTML 选文件上传后取资源地址。
  * 版式对齐桌面端「添加网页」弹窗（@tau/ui Dialog + Segmented 切换来源）。
  */
-import { IFileService, IResourceService } from "@tau/shared/host-services";
+import { IFileService, IResourceService, type HtmlUploadFailure } from "@tau/shared/host-services";
 
 import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useMemoizedFn } from "ahooks";
@@ -70,7 +70,7 @@ const InputUrlModal = ({
   const [localUrl, setLocalUrl] = useState(isDefaultLocal ? defaultValue : "");
   const [localFileName, setLocalFileName] = useState("");
   const [uploading, setUploading] = useState(false);
-  const [error, setError] = useState<EditorMessageKey | null>(null);
+  const [error, setError] = useState<EditorMessageKey | HtmlUploadFailure | null>(null);
 
   // 编辑态每次打开回填当前块的地址
   useEffect(() => {
@@ -97,7 +97,9 @@ const InputUrlModal = ({
     setError(null);
     try {
       const fileName = (await fileService.getBaseName(filePath)) || "";
-      const content = await fileService.readText(filePath);
+      const content = fileService.readBinary
+        ? (await fileService.readBinary(filePath)).slice().buffer
+        : await fileService.readText(filePath);
       const uploadedUrl = await resourceService.upload(
         new File([content], fileName, { type: "text/html" })
       );
@@ -108,8 +110,7 @@ const InputUrlModal = ({
       setLocalUrl(uploadedUrl);
       setLocalFileName(fileName);
     } catch (err) {
-      console.error("选择 HTML 文件失败:", err);
-      setError("image.web.pickFailed");
+      setError(fileService.htmlUploadError?.(err) ?? "image.web.pickFailed");
     } finally {
       setUploading(false);
     }
@@ -227,7 +228,19 @@ const InputUrlModal = ({
               role="alert"
               className="bg-danger-soft text-danger text-tau-meta rounded-tau-sm px-3.5 py-2.5"
             >
-              {t(error)}
+              {typeof error === "string" ? t(error) : error.message}
+              {typeof error !== "string" && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    onCancel();
+                    error.action.onClick();
+                  }}
+                >
+                  {error.action.label}
+                </Button>
+              )}
             </p>
           )}
         </div>

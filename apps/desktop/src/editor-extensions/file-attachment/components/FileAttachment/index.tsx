@@ -34,6 +34,7 @@ import {
   type AttachmentFileCategory,
   type AttachmentTagSlot,
 } from "@tau/shared/file-attachment";
+import { openManagedCopy } from "@/services/open-attachment";
 import { openFileWithDefaultApp, showInFolder } from "@/commands";
 import { usePlatformLabels } from "@/platform/i18n";
 import { remoteResourceToLocal } from "@/utils/resouce";
@@ -123,6 +124,12 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
   const classification = classifyAttachmentFile(fileName);
   const source = describeAttachmentSource(rawPath, isLocal);
   const isRemote = isRemoteAttachmentUrl(rawPath);
+  const managed = !isLocal || source.kind === "library" || rawPath.startsWith("tau-resource:");
+  const openLabel = isRemote
+    ? t("action.download")
+    : managed
+      ? t("action.openCopy")
+      : t("action.open");
   const sizeText = formatAttachmentFileSize(fileSize);
   const displayName = fileName?.trim() || t("category.file");
   const categoryLabel = t(`category.${classification.category}`);
@@ -152,6 +159,10 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
       | "file.openFailed"
       | "file.revealFailed" = isRemote ? "file.downloadFailed" : "file.missing";
     try {
+      if (action === "open" && managed) {
+        await openManagedCopy(rawPath, fileName, isCurrent, notifier);
+        return;
+      }
       const localPath = isRemote
         ? await remoteResourceToLocal(rawPath, fileName)
         : await resolveLocalMediaPath(rawPath);
@@ -165,9 +176,7 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
         await showInFolder(localPath);
       }
       if (isCurrent() && isRemote) {
-        notifier.success(
-          fileAttachmentTranslator.t(action === "open" ? "file.opened" : "file.revealed")
-        );
+        notifier.success(fileAttachmentTranslator.t("file.revealed"));
       }
     } catch (error) {
       if (isCurrent()) {
@@ -204,7 +213,7 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
       <button
         type="button"
         disabled={pending}
-        aria-label={`${isRemote ? t("action.download") : t("action.open")} ${displayName}`}
+        aria-label={`${openLabel} ${displayName}`}
         title={displayName}
         className="cursor-inherit focus-visible:outline-accent absolute inset-0 rounded-[inherit] border-none bg-transparent focus-visible:outline-2 focus-visible:outline-offset-[-3px]"
         onClick={() => {
@@ -281,7 +290,7 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
           <button
             type="button"
             disabled={pending}
-            aria-label={isRemote ? t("action.download") : t("action.open")}
+            aria-label={openLabel}
             className="border-line-1 bg-surface text-ink-1 hover:bg-hover pointer-events-auto inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors duration-150"
             onClick={() => void runAction("open")}
           >
@@ -290,7 +299,7 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
             ) : (
               <ArrowUpRight size={13} strokeWidth={1.75} aria-hidden="true" />
             )}
-            <span>{isRemote ? t("action.download") : t("action.open")}</span>
+            <span>{openLabel}</span>
           </button>
           <button
             type="button"

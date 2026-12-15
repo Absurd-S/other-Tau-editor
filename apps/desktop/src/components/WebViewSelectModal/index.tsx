@@ -1,3 +1,4 @@
+import { htmlUploadError } from "@/services/html-upload";
 import React, { useState, useEffect, type KeyboardEvent } from "react";
 import { useMemoizedFn } from "ahooks";
 import { Check, FileCode, Globe, Upload } from "lucide-react";
@@ -40,7 +41,7 @@ const WebViewSelectModal: React.FC<WebViewSelectModalProps> = ({
   const [localUrl, setLocalUrl] = useState("");
   const [localFileName, setLocalFileName] = useState("");
   const [localTitle, setLocalTitle] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | ReturnType<typeof htmlUploadError> | null>(null);
   const [isUploading, setIsUploading] = useState(false);
 
   useEffect(() => {
@@ -71,7 +72,7 @@ const WebViewSelectModal: React.FC<WebViewSelectModalProps> = ({
         setActiveTab("local");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "选择文件失败");
+      setError(htmlUploadError(err) ?? "无法读取 HTML 文件，请检查文件和访问权限。");
     } finally {
       setIsUploading(false);
     }
@@ -220,7 +221,21 @@ const WebViewSelectModal: React.FC<WebViewSelectModalProps> = ({
             </div>
           )}
 
-          {error && <ResourceSelectError text={error} />}
+          {error && (
+            <ResourceSelectError text={typeof error === "string" ? error : error.message} />
+          )}
+          {error && typeof error !== "string" && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                onCancel();
+                error.action.onClick();
+              }}
+            >
+              {error.action.label}
+            </Button>
+          )}
         </div>
       </DialogBody>
     </Dialog>

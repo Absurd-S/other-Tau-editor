@@ -14,8 +14,22 @@ export interface ResourceService {
   remoteResourceToLocal?: (url: string) => Promise<string>;
 }
 
+export interface HtmlUploadFailure {
+  message: string;
+  action: { label: string; onClick(): void };
+}
+
+export interface LocalHtmlPreview {
+  url: string;
+  partition: string;
+  release(): void;
+}
+
 /** 宿主文件选择与读取能力。 */
 export interface FileService {
+  previewHtml?: (reference: string) => Promise<LocalHtmlPreview>;
+  readBinary?: (filePath: string) => Promise<Uint8Array>;
+  htmlUploadError?: (error: unknown) => HtmlUploadFailure | undefined;
   /**
    * 打开宿主文件选择器。
    */

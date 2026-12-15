@@ -8,8 +8,8 @@ import usePromptStore from "../stores/usePromptStore";
  * （编辑器自带挂载点）。有自己提示体系的宿主（mobile）注册自己的实现。
  */
 export interface EditorNotifier {
-  success(message: string): void;
-  error(message: string): void;
+  success(message: string, action?: { label: string; onClick(): void }): void;
+  error(message: string, action?: { label: string; onClick(): void }): void;
   warning(message: string): void;
   /** 常驻的进行中提示；返回的句柄用来把同一条提示落定为成功 / 失败 */
   loading(message: string): EditorLoadingHandle;
@@ -21,7 +21,7 @@ export interface EditorNotifier {
 
 export interface EditorLoadingHandle {
   success(message: string): void;
-  error(message: string): void;
+  error(message: string, action?: { label: string; onClick(): void }): void;
 }
 
 export interface EditorConfirmOptions {
@@ -53,16 +53,16 @@ export interface EditorPromptOptions {
 export type EditorFeedback = Pick<EditorNotifier, "success" | "error" | "warning">;
 
 export const defaultEditorNotifier: EditorNotifier = {
-  success: message => void toast.success(message),
-  error: message => void toast.error(message),
+  success: (message, action) => void toast.success(message, { action }),
+  error: (message, action) => void toast.error(message, { action }),
   warning: message => void toast.warning(message),
   loading: message => {
     const id = toast.loading(message, { duration: 0 });
     return {
       success: next => toast.resolve(id, next),
-      error: next => {
+      error: (next, action) => {
         toast.dismiss(id);
-        toast.error(next);
+        toast.error(next, { action });
       },
     };
   },

@@ -32,6 +32,7 @@ import {
   ensureVLNoteResource,
   ensureVLOnlineVideoResources,
 } from "@/commands/vibe-learning";
+import { htmlUploadError } from "@/services/html-upload";
 import { uploadResource } from "@/hooks/useUploadResource";
 import { desktopFetch } from "@/commands/fetch";
 import { createSmartExtractProvider } from "@/utils/web-clipper/providers";
@@ -464,6 +465,19 @@ const AddResourceModal = memo((props: AddResourceModalProps) => {
       onSuccess();
     } catch (error) {
       if (!isMaterialActionActive(scope)) return false;
+      const failure = htmlUploadError(error);
+      if (failure) {
+        toast.error(failure.message, {
+          action: {
+            label: failure.action.label,
+            onClick: () => {
+              onClose();
+              failure.action.onClick();
+            },
+          },
+        });
+        return false;
+      }
       console.error("Upload failed:", error);
       // 带上原因：只说「上传失败」的话，图床配错、网络不通、超时都长一个样
       toast.error(

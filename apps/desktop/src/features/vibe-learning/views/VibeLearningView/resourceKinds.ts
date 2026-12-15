@@ -13,8 +13,7 @@ import {
 } from "lucide-react";
 import { isElectron } from "@/electron";
 import type { VLResource, VLResourceType } from "@/types/vibe-learning";
-import { remoteResourceToLocal } from "@/utils";
-import { openFileWithDefaultApp } from "@/commands/file";
+import { openManagedCopy } from "@/services/open-attachment";
 import { openExternal } from "@/commands/extra";
 import { toast } from "@tau/ui";
 
@@ -84,8 +83,12 @@ export async function openResourceExternally(resource: VLResource) {
         // 元信息损坏时回退到本地文件打开
       }
     }
-    const localPath = await remoteResourceToLocal(resource.originalPath);
-    await openFileWithDefaultApp(localPath);
+    const type = resource.resourceType;
+    const name =
+      type !== "other" && !/\.[a-z\d]{1,10}$/i.test(resource.name)
+        ? `${resource.name}.${type}`
+        : resource.name;
+    await openManagedCopy(resource.originalPath, name);
   } catch (error) {
     console.error("Open file failed:", error);
     toast.error(notebookTranslator.t("resource.openFailed"));

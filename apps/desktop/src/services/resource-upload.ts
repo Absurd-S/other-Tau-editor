@@ -4,6 +4,15 @@ import { v4 as uuid } from "uuid";
 import useSettingStore, { EImageBed, type ISetting } from "@/stores/useSettingStore";
 import { uploadPluginResource } from "@/commands/plugin-local";
 
+export class UploadPluginError extends Error {
+  constructor(
+    readonly pluginId: string,
+    cause?: unknown
+  ) {
+    super(cause instanceof Error ? cause.message : "请先配置资源上传插件", { cause });
+  }
+}
+
 export function splitUploadName(name: string) {
   const dot = name.lastIndexOf(".");
   return dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
