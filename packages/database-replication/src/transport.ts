@@ -168,6 +168,7 @@ export interface ReplicaDataScope {
   readonly profile: string;
 }
 export interface ReplicaMaintenanceContext {
+  readonly shouldYield?: () => boolean;
   readonly noRemoteCollection?: boolean;
   onDeletePermission?(forbidden: boolean): void;
   readonly onProgress?: ReplicaProgressListener;
@@ -1753,7 +1754,9 @@ export class AutomaticReplicaSync {
       !this.#rollupScan &&
       fieldsReady
     )
-      await this.observe("maintenance", () => this.maintenance?.(this.maintenanceContext()));
+      await this.observe("maintenance", () =>
+        this.maintenance?.({ ...this.maintenanceContext(), shouldYield: () => this.#dirty })
+      );
   }
   private async applyReceived(): Promise<void> {
     this.#activePhase = "plan";

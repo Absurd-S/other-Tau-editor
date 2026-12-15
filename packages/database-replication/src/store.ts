@@ -250,6 +250,8 @@ interface PageSession {
   check(): void;
   yieldToHost(): Promise<void>;
   scope(): string;
+  /** 只在日期仅影响派生数据时提供，租约的内存作用域仍包含当天。 */
+  dailyReceiptScope?(): string;
   receipts?: {
     read(driver: ReplicaDriver, token: string, context: string): Promise<string | undefined>;
     accepted(token: string, settled: boolean): void;
@@ -290,6 +292,7 @@ export interface ReplicaStoreOptions {
   readonly onUpgradeProgress?: import("./progress").ReplicaProgressListener;
   readonly metadataStorage?: 2;
   readonly verificationScope?: () => string;
+  readonly verificationScopeKind?: "business-day";
   readonly readAdmission?: (
     store: ReplicaStore,
     input: Parameters<import("./codec-admissions").ReplicaAdmissionRead>[0]
@@ -695,7 +698,7 @@ export class ReplicaStore {
       new ReplicaPublicationQueue(
         driver.db,
         publicationPolicy,
-        (group, freshEvent) => this.recordPublication(group, freshEvent),
+        (group, freshEvent) => this.recordPublication(group, { freshEvent }),
         this.diagnostics
       );
     this.#lateEventPolicy = options.lateEventPolicy;
@@ -2417,7 +2420,64 @@ export class ReplicaStore {
     }
     return true;
   }
-  private recordPublication(group: ReplicaPublicationGroup, freshEvent?: string): void {
+  /** 本机历史回执可晚于正文事务。只有完整占据已应用末尾的本机待封组才不会重排其他事务。 */
+  private isPendingLocalSuffix(members: readonly string[]): boolean {
+    if (
+      this.#publicationReplayRequired ||
+      this.#verifiedFactsStamp !== this.driver.stamp() ||
+      !this.#eventWindow ||
+      !members.length ||
+      members.length > this.#eventWindow.maxTransactions ||
+      this.hasUnsettledInputs()
+    )
+      return false;
+    const state = this.state();
+    if (state.actor_id !== this.configuration.actor || state.profile_hash !== this.profile.hash)
+      return false;
+    const remaining = new Set(members);
+    const tail = this.driver.db
+      .prepare(
+        `SELECT e.id,e.actor,e.sequence,e.lamport,a.status,p.event_id AS pending,o.event_id AS outgoing
+       FROM replica_events e
+       LEFT JOIN replica_applications a ON a.event_id=e.id
+       LEFT JOIN replica_publication_pending p ON p.event_id=e.id
+       LEFT JOIN replica_outbox o ON o.event_id=e.id
+       ORDER BY e.lamport DESC,e.actor DESC,e.sequence DESC LIMIT ?`
+      )
+      .safeIntegers(true)
+      .iterate(members.length + 1) as Iterable<{
+      id: string;
+      actor: string;
+      sequence: bigint;
+      lamport: bigint;
+      status: string | null;
+      pending: string | null;
+      outgoing: string | null;
+    }>;
+    let sequence = state.next_sequence;
+    let clock = state.lamport + 1n;
+    for (const row of tail) {
+      if (
+        row.lamport >= clock ||
+        (sequence === state.next_sequence && row.lamport !== state.lamport)
+      )
+        return false;
+      if (!remaining.size) return true;
+      if (
+        row.actor !== this.configuration.actor ||
+        row.sequence !== sequence ||
+        row.status !== "applied" ||
+        row.pending !== row.id ||
+        row.outgoing !== row.id ||
+        !remaining.delete(row.id)
+      )
+        return false;
+      sequence--;
+      clock = row.lamport;
+    }
+    return !remaining.size;
+  }
+  private recordPublication(group: ReplicaPublicationGroup, local?: { freshEvent?: string }): void {
     group = readReplicaPublicationGroup(group, this.limits.maxDependencies);
     const manifest = canonicalJson(group);
     if (Buffer.byteLength(manifest) > this.limits.maxBytes)
@@ -2436,6 +2496,7 @@ export class ReplicaStore {
     for (const member of group.events)
       if (owner.get(member) !== undefined)
         throw new PublicationConflict("复制事件已经归属其他发布组");
+    const delayedSuffix = local && !local.freshEvent && this.isPendingLocalSuffix(group.events);
     this.driver.db
       .prepare("INSERT INTO replica_publications(id,manifest) VALUES(?,?)")
       .run(group.id, manifest);
@@ -2447,7 +2508,8 @@ export class ReplicaStore {
       "SELECT 1 FROM replica_applications WHERE event_id=? AND status='applied'"
     );
     if (
-      !this.isFreshPublication(group.events, freshEvent) &&
+      !delayedSuffix &&
+      !this.isFreshPublication(group.events, local?.freshEvent) &&
       group.events.some(member => applied.get(member))
     ) {
       this.#publicationReplayRequired = true;
@@ -3024,15 +3086,14 @@ export class ReplicaStore {
   }
   private receiptContext() {
     return canonicalJson([
-      this.#pageScope,
+      this.#pageSession?.dailyReceiptScope?.() ?? this.#pageScope,
       this.configuration,
       this.profile.hash,
       this.protocolEpoch,
       this.compatibleReadEpochs,
     ]);
   }
-  private pageProjectionContext(): string | undefined {
-    const scope = this.#verificationScope?.();
+  private pageProjectionContext(scope = this.#verificationScope?.()): string | undefined {
     if (!scope || !this.projectionTables.length) return;
     return canonicalJson([scope, new Date().getTimezoneOffset(), this.projectionTables]);
   }
@@ -3081,6 +3142,11 @@ export class ReplicaStore {
     try {
       const data = readObject(JSON.parse(material));
       const settled = data.revision !== undefined;
+      const previousProjection: unknown =
+        session.dailyReceiptScope && settled && typeof data.projection === "string"
+          ? JSON.parse(data.projection)
+          : undefined;
+      const projectionDay = Array.isArray(previousProjection) ? previousProjection[0] : undefined;
       if (
         (settled ? data.revision : data.factRevision) !== String(state.revision) ||
         (settled
@@ -3123,16 +3189,23 @@ export class ReplicaStore {
       // 捕获接续只沿用已核验的发布屏障，不能据此认定收件和投影已协调。
       this.#publicationReplayRequired = !settled && data.replayRequired !== false;
       this.#cleanMetadataStamp = settled ? stamp : undefined;
-      if (settled && typeof data.projection === "string")
+      if (settled && typeof data.projection === "string") {
         this.restorePageProjection({ context: data.projection, changes: [], bytes: 0 });
-      else {
+        if (
+          typeof projectionDay === "string" &&
+          /^\d{4}-\d{2}-\d{2}$/.test(projectionDay) &&
+          projectionDay !== this.#verificationScope?.() &&
+          data.projection === this.pageProjectionContext(projectionDay)
+        )
+          this.#projections.queueDayRefresh();
+      } else {
         this.#projectionScope = undefined;
         this.#eventWindow?.clear();
       }
       if (data.admissions) this.#admissions.restoreVerifiedImage();
       if (typeof data.tail === "string" && this.#lateEventPolicy)
         this.#eventWindow?.tail.restoreReceipt(data.tail);
-      session.receipts.accepted(token, settled);
+      session.receipts.accepted(token, settled && !this.#projections.pending);
       report(settled ? "receipt-hit" : "receipt-facts");
     } catch {
       // 缓存损坏或不再适用时，仍须从原库完成物化对账。
@@ -3991,7 +4064,15 @@ export class ReplicaStore {
       (incremental || window?.sparse) && !adoption && !this.#publicationReplayRequired
         ? this.#admissions
         : undefined,
-      !!mirror.pages && !adoption
+      !!mirror.pages && !adoption,
+      verified &&
+        incremental &&
+        !window &&
+        !adoption &&
+        !this.#publicationReplayRequired &&
+        !incompleteManifests.size
+        ? current
+        : undefined
     );
     let capturing = false,
       saved = false;
@@ -4368,7 +4449,7 @@ export class ReplicaStore {
           }
           this.#upgradeProgress = undefined;
         }
-        this.rowStorage.replace(prepared.plan.rows, prepared.scope);
+        const logicalTables = this.rowStorage.replace(prepared.plan.rows, prepared.scope);
         const apply = this.driver.db.prepare(
           "INSERT INTO replica_applications(event_id,status,detail) VALUES(?,?,?) ON CONFLICT(event_id) DO UPDATE SET status=excluded.status,detail=excluded.detail WHERE replica_applications.status IS NOT excluded.status OR replica_applications.detail IS NOT excluded.detail"
         );
@@ -4398,7 +4479,16 @@ export class ReplicaStore {
         this.#referenceIndex?.update(prepared.plan.rows, prepared.scope);
         const factChanges = this.driver.inspect(prepared.changeset);
         timings.persistMs = elapsed();
-        projected = this.#projections.apply(factChanges);
+        projected = this.#projections.apply(
+          factChanges,
+          undefined,
+          !upgrading &&
+            !prepared.adoption &&
+            !cascaded.length &&
+            !this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
+            ? logicalTables
+            : undefined
+        );
         timings.projectionMs = elapsed();
         appliedTables = [
           ...new Set([...factChanges.map(row => row.table), ...projected, ...cascaded]),

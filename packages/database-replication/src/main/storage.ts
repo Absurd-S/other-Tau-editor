@@ -56,6 +56,7 @@ export function mainReplicaStoreOptions(
   | "lateEventPolicy"
   | "metadataStorage"
   | "verificationScope"
+  | "verificationScopeKind"
 > {
   const types = mainReplicaStorageTypes(policies),
     localScope = mainReplicaLocalScope(policies);
@@ -120,6 +121,7 @@ export function mainReplicaStoreOptions(
       return undefined;
     },
     verificationScope: () => ports.taskDay?.() ?? localDate(Date.now()),
+    verificationScopeKind: "business-day",
     localRoots: mainReplicaRootContributor(types, ports.retention ?? {}),
     ...mainReplicaProtocolOptions(),
     localScope,
@@ -134,9 +136,13 @@ export function mainReplicaStoreOptions(
                 ? [...new Set(projections.flatMap(projection => projection.localInputs ?? []))]
                 : undefined,
               tables: [...new Set(projections.flatMap(projection => projection.tables))],
-              apply(changes, source) {
+              apply(changes, source, logicalTables) {
                 return [
-                  ...new Set(projections.flatMap(projection => projection.apply(changes, source))),
+                  ...new Set(
+                    projections.flatMap(projection =>
+                      projection.apply(changes, source, logicalTables)
+                    )
+                  ),
                 ];
               },
             };

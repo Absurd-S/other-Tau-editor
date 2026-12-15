@@ -98,6 +98,57 @@ export function codecRetentionReader(
   };
 }
 
+// 物化可能只改变协同字段的历史持有。必须同时限定逻辑替换范围及实际写入列。
+export function preservesContentOwners(
+  changes: readonly CapturedRow[] | undefined,
+  logicalTables: ReadonlySet<string> | undefined,
+  profile: ReplicationProfile
+) {
+  if (!logicalTables || !changes?.length) return false;
+  const history = new Set([
+    "content_history_versions",
+    "content_history_resources",
+    "content_history_retirements",
+  ]);
+  for (const name of logicalTables) {
+    if (
+      !history.has(name) &&
+      name !== "contents" &&
+      name !== "content_documents" &&
+      name !== "content_document_states"
+    )
+      return false;
+    const table = profile.tables.find(item => item.name === name);
+    if (
+      !table ||
+      table.fields.some(
+        field =>
+          field.reference?.retains || field.codecReferences?.some(reference => reference.retains)
+      )
+    )
+      return false;
+  }
+  return changes.every(change => {
+    if (change.retained || !logicalTables.has(change.table)) return false;
+    if (history.has(change.table)) return true;
+    if (change.operation !== "update") return false;
+    const table = profile.tables.find(item => item.name === change.table);
+    const allowed =
+      change.table === "contents"
+        ? ["update_time", "content", "count"]
+        : change.table === "content_document_states"
+          ? ["state", "state_hash", "projection_revision"]
+          : [];
+    return (
+      !!table &&
+      change.newValues.length === table.columns.length &&
+      change.newValues.every(
+        (value, index) => value === undefined || allowed.includes(table.columns[index]?.name ?? "")
+      )
+    );
+  });
+}
+
 /** 白板目录的普通属性不改变页面、文档绑定和协同投影。 */
 export function isBoardMetadata(change: CapturedRow, profile: ReplicationProfile) {
   if (change.table !== "white_boards" || change.operation !== "update") return false;

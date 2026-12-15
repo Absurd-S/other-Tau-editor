@@ -41,7 +41,13 @@ export interface ReplicaDriverRuntime {
   command(name: string, input?: unknown): unknown;
   fork(input?: string | Uint8Array): ReplicaDriver;
   scratch?(): ReplicaDriver;
-  readonly pages?: { fork(): ReplicaDriver; valid(): boolean; failure?(): Error | undefined };
+  readonly pages?: {
+    /** 共享同一原生页租约的私有分支使用相同身份，提交水位仍须另行核验。 */
+    readonly lease?: object;
+    fork(): ReplicaDriver;
+    valid(): boolean;
+    failure?(): Error | undefined;
+  };
   stamp(): string;
   readTables<T>(body: () => T): { value: T; tables: readonly string[] };
 }

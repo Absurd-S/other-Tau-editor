@@ -487,7 +487,7 @@ export class ReplicaRows {
       this.records.write(row.ref, "materialized", baseline ? null : this.encode(row, "current"));
     }
   }
-  replace(rows: readonly LogicalRow[], scope?: ReadonlySet<string>): void {
+  replace(rows: readonly LogicalRow[], scope?: ReadonlySet<string>): ReadonlySet<string> {
     const keep = new Set(rows.map(row => referenceKey(row.ref)));
     const created = scope
       ? [...scope].map(key => {
@@ -495,7 +495,13 @@ export class ReplicaRows {
           return { table, key: key_, birth };
         })
       : this.records.created();
-    for (const ref of created) if (!keep.has(referenceKey(ref))) this.records.removeDerived(ref);
+    const touched = new Set(rows.map(row => row.ref.table));
+    for (const ref of created)
+      if (!keep.has(referenceKey(ref))) {
+        this.records.removeDerived(ref);
+        touched.add(ref.table);
+      }
     this.save(rows);
+    return touched;
   }
 }

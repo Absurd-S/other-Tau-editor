@@ -43,9 +43,9 @@ export class WasmReplicaRuntime {
     this.pages.mount(path, source, file);
     return this.openPagedDatabase(path);
   }
-  private openPagedDatabase(path: string) {
+  private openPagedDatabase(path: string, lease: object = {}) {
     try {
-      return this.openDatabase(undefined, path);
+      return this.openDatabase(undefined, path, lease);
     } catch (error) {
       const failure = this.pages?.has(path) ? this.releaseFile(path) : undefined;
       throw failure ?? error;
@@ -239,7 +239,7 @@ export class WasmReplicaRuntime {
   open(image?: Uint8Array): ReplicaDriver {
     return this.openDatabase(image, this.storage && !image ? this.fileName() : undefined);
   }
-  private openDatabase(image?: Uint8Array, name?: string): ReplicaDriver {
+  private openDatabase(image?: Uint8Array, name?: string, lease?: object): ReplicaDriver {
     const database = new WasmDatabase(this, image, name);
     if (name) this.files.add(name);
     return new ReplicaDriver({
@@ -261,11 +261,12 @@ export class WasmReplicaRuntime {
       ...(name && this.pages?.has(name)
         ? {
             pages: {
+              lease,
               fork: () => {
                 const child = this.fileName();
                 if (!this.pages) throw new Error("REPLICA_PAGES_CLOSED");
                 this.pages.fork(name, child);
-                return this.openPagedDatabase(child);
+                return this.openPagedDatabase(child, lease);
               },
               valid: () => this.pages?.valid(name) ?? false,
               failure: () => this.pages?.failure(name),

@@ -563,7 +563,9 @@ it("后台整理退出后从失败时刻退避，普通事件照常发送，之�
       return { names: [...files.keys()].filter(name => name.startsWith(prefix)).sort() };
     },
   };
-  let failed = false,
+  let interrupted = false,
+    deferred = false,
+    failed = false,
     released = false;
   const maintenance = new ReplicaRollupMaintenance(
     source,
@@ -572,16 +574,26 @@ it("后台整理退出后从失败时刻退避，普通事件照常发送，之�
     policies,
     options,
     async check => {
+      if (!interrupted) {
+        interrupted = true;
+        source.write(db => db.exec("INSERT INTO entries(title) VALUES('during-backup')"));
+        check();
+      }
       if (!failed)
         return {
-          async execute(): Promise<string> {
+          async execute(_existing, context) {
+            if (!deferred) {
+              source.write(db => db.exec("INSERT INTO entries(title) VALUES('during-replay')"));
+              if (context.shouldYield?.()) return undefined;
+            }
             // 现场完整回放比检查间隔更长，开始时间不能作为下次重试的起点。
             vi.advanceTimersByTime(120_000);
             failed = true;
             throw new Error("REPLICA_ROLLUP_PROCESS_EXIT");
           },
           async close() {
-            released = true;
+            if (failed) released = true;
+            else deferred = true;
           },
         };
       return openDesktopReplicaRollupSnapshot(source, policies, options, check);
@@ -602,6 +614,20 @@ it("后台整理退出后从失败时刻退避，普通事件照常发送，之�
   try {
     source.write(db => db.exec("INSERT INTO entries(title) VALUES('first')"));
     await sync.start();
+    expect(source.rollupReceipt()).toBeUndefined();
+    expect(released).toBe(false);
+    for (const frame of source.frames())
+      expect(files.get(sync.eventsRoot + bytesHash(frame) + ".bin")).toEqual(Buffer.from(frame));
+    // 新输入打断的是备份，下一次例行检查仍要执行，不能算作整理失败而长时间退避。
+    vi.advanceTimersByTime(61_000);
+    await sync.flush();
+    expect(deferred).toBe(true);
+    expect(source.rollupReceipt()).toBeUndefined();
+    expect([...files.keys()].some(name => name.includes("/manifests/"))).toBe(false);
+    for (const frame of source.frames())
+      expect(files.get(sync.eventsRoot + bytesHash(frame) + ".bin")).toEqual(Buffer.from(frame));
+    vi.advanceTimersByTime(61_000);
+    await sync.flush();
     expect(released).toBe(true);
     expect(source.rollupReceipt()).toBeUndefined();
     vi.advanceTimersByTime(61_000);

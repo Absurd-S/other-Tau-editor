@@ -792,7 +792,18 @@ it.runIf(process.env.TAU_REPLICA_OWNERS_STRESS === "1")(
     const all = [left, middle, right, reference];
     for (const store of all) {
       expect(canonicalJson(store.logicalRows())).toBe(canonicalJson(reference.logicalRows()));
-      expect(store.driver.db.prepare("SELECT count(*) FROM contents").pluck().get()).toBe(56n);
+      // 失去最后一个入口的正文仍须保留两个端的编辑，直到满足跨副本回收条件。
+      expect(store.driver.db.prepare("SELECT count(*) FROM contents").pluck().get()).toBe(64n);
+      expect(
+        store.driver.db.prepare("SELECT count(*) FROM contents WHERE ref_count>0").pluck().get()
+      ).toBe(56n);
+      for (const document of documents.slice(0, 8)) {
+        const text = read(store, document, 0n);
+        expect(text).toBe(read(reference, document, 0n));
+        expect(text).toContain("-A");
+        expect(text).toContain("-C");
+        expect(text).not.toContain("must-rollback");
+      }
       expect(store.driver.db.prepare("SELECT count(*) FROM cards").pluck().get()).toBe(37n);
       expect(store.driver.db.prepare("SELECT count(*) FROM articles").pluck().get()).toBe(38n);
       expect(store.driver.db.prepare("SELECT count(*) FROM todo_item").pluck().get()).toBe(84n);
@@ -815,7 +826,8 @@ it.runIf(process.env.TAU_REPLICA_OWNERS_STRESS === "1")(
           devices: 3,
           fullReplayReference: true,
           initialDocuments: 64,
-          finalDocuments: 56,
+          finalDocuments: 64,
+          finalOwnedDocuments: 56,
           finalCards: 37,
           finalArticles: 38,
           finalTodoItems: 84,

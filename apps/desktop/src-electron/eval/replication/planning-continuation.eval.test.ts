@@ -981,6 +981,77 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
   ]);
 });
 
+// 跨日曾使没有新增写入的整库重新对账。日期刷新仍须经过原生提交，且不能冒充用户修改。
+it("分页重开跨日只刷新日期投影，校验环境改变仍需重新核验事实", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  const f = await fixture(
+    64,
+    driver => {
+      driver.db.exec(
+        "ALTER TABLE facts ADD COLUMN today TEXT;INSERT INTO facts VALUES(1,'kept',1,NULL)"
+      );
+    },
+    {
+      createDriver: image => pageCandidate(runtime, image),
+      policies: { facts: { columnScopes: { today: "projection" } } },
+    }
+  );
+  let saved: { token: string; context: string; material: string } | undefined;
+  const open = (day: string, environment: string, onlyDay: boolean) =>
+    f.openEndpoint({
+      verificationScope: () => day,
+      projector(database) {
+        const refresh = () => {
+          database.prepare("UPDATE facts SET today=? WHERE today IS NOT ?").run(day, day);
+          return ["facts"];
+        };
+        return {
+          tables: ["facts"],
+          refreshDay: refresh,
+          apply() {
+            if (onlyDay) throw new Error("不应重建无关投影");
+            return refresh();
+          },
+        };
+      },
+      pageSession: {
+        scope: () => JSON.stringify([environment, day]),
+        dailyReceiptScope: () => environment,
+        check: () => {},
+        yieldToHost: async () => {
+          if (onlyDay) throw new Error("跨日不应重扫事实");
+        },
+        receipts: {
+          async read(_driver, token, context) {
+            return saved?.token === token && saved.context === context ? saved.material : undefined;
+          },
+          accepted() {
+            if (!onlyDay) throw new Error("错误沿用了另一个校验环境的回执");
+          },
+          schedule(_driver, token, context, encode) {
+            const material = encode();
+            if (material) saved = { token, context, material };
+          },
+        },
+      },
+    });
+  for (const [day, zone, reuse] of [
+    ["2026-12-14", "east", false],
+    ["2026-12-15", "east", true],
+    ["2026-12-16", "west", false],
+  ] as const) {
+    const endpoint = await open(day, zone, reuse);
+    await endpoint.reconcile();
+    await endpoint.close();
+    expect(f.native.db.prepare("SELECT title,today FROM facts").get()).toEqual({
+      title: "kept",
+      today: day,
+    });
+    expect(f.native.db.prepare("SELECT id FROM replica_events").all()).toEqual([]);
+  }
+});
+
 it("分页接续后新增和删除的私有行仍与可发送事实隔离", async () => {
   const runtime = await WasmReplicaRuntime.create();
   owned.push(() => runtime.closePlanningFiles());

@@ -173,6 +173,26 @@ pub(crate) fn open(
 ) -> Result<Value, String> {
     let connection = open_reader(&active)?;
     let (tx, stamp) = pin_reader(&active, &connection, &request.scope)?;
+    let page_size: usize = tx
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .map_err(|_| INVALID)?;
+    if !page_size.is_power_of_two() || !(512..=65536).contains(&page_size) {
+        return Err(INVALID.into());
+    }
+    // 连续编辑时，过早的自动检查点会使分页租约反复失效。仅调整当前连接的默认阈值。
+    let threshold = (16 * 1024 * 1024 / page_size).min(4096);
+    if threshold > 1000
+        && matches!(
+            active.pragma_query_value(None, "wal_autocheckpoint", |row| row.get::<_, usize>(0)),
+            Ok(1000)
+        )
+    {
+        let _ = active.query_row(
+            &format!("PRAGMA wal_autocheckpoint={threshold}"),
+            [],
+            |row| row.get::<_, usize>(0),
+        );
+    }
     drop(active);
     match request.purpose {
         SnapshotPurpose::Capture => {
@@ -184,13 +204,10 @@ pub(crate) fn open(
         _ => return Err(INVALID.into()),
     }
     let version = version(&tx)?;
-    let page_size: usize = tx
-        .pragma_query_value(None, "page_size", |row| row.get(0))
-        .map_err(|_| INVALID)?;
     let pages: u32 = tx
         .pragma_query_value(None, "page_count", |row| row.get(0))
         .map_err(|_| INVALID)?;
-    if pages == 0 || !page_size.is_power_of_two() || !(512..=65536).contains(&page_size) {
+    if pages == 0 {
         return Err(INVALID.into());
     }
     // 无 WAL 帧时 SQLite 不提供历史位置，后续每次在同一连接读事务中复核版本。

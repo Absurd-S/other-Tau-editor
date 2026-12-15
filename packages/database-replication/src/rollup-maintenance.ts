@@ -39,7 +39,11 @@ export interface ReplicaRollupSnapshot {
 }
 
 export interface ReplicaRollupProcess {
-  execute(existing: string | undefined, context: ReplicaMaintenanceContext): Promise<string>;
+  /** 仅在尚未开始发布时允许让出，未完成的副本不能用于接纳或裁剪。 */
+  execute(
+    existing: string | undefined,
+    context: ReplicaMaintenanceContext
+  ): Promise<string | undefined>;
   close(): Promise<void>;
 }
 
@@ -351,14 +355,29 @@ export class ReplicaRollupMaintenance {
           !(await this.barrier(context, rollup))
         )
           return;
-        const snapshot = await this.snapshot(context.check);
+        // 建立私有副本时可以让出。已进入发布、接纳或裁剪流程的核验不能中断或省略。
+        const defer = new Error("REPLICA_ROLLUP_DEFERRED");
+        const checkSnapshot = () => {
+          context.check();
+          if (context.shouldYield?.()) throw defer;
+        };
+        let snapshot: ReplicaRollupSnapshot | ReplicaRollupProcess | undefined;
+        try {
+          checkSnapshot();
+          snapshot = await this.snapshot(checkSnapshot);
+        } catch (error) {
+          if (error === defer) return;
+          throw error;
+        }
         if (!snapshot) return;
         try {
           context.check();
+          if (context.shouldYield?.()) return;
           context.onProgress?.({ stage: due ? "publishing-rollup" : "verifying-rollup" });
           if ("execute" in snapshot) {
             const id = await snapshot.execute(due ? undefined : rollup?.id, context);
             context.check();
+            if (id === undefined) return;
             if (!due && id !== rollup?.id) throw new Error("REPLICA_ROLLUP_INVALID");
             if (due) rollup = await readReplicaRollup(this.provider, { ...scope, id });
           } else {

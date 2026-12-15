@@ -1,5 +1,9 @@
 import { isReplicaBytes } from "../bytes";
-import { entityRetentionProjection, isBoardMetadata } from "./retained-references";
+import {
+  entityRetentionProjection,
+  isBoardMetadata,
+  preservesContentOwners,
+} from "./retained-references";
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
 import { WhiteboardModel } from "@tau/collaboration";
@@ -56,7 +60,7 @@ export function whiteboardReplicaProjection(
   return {
     localInputs: [],
     tables,
-    apply(changes, source) {
+    apply(changes, source, logicalTables) {
       const ids = new Set<string>();
       if (changes === undefined)
         for (const id of db
@@ -115,7 +119,8 @@ export function whiteboardReplicaProjection(
           doc.destroy();
         }
       }
-      changed = entities.apply(changes, source) || changed;
+      if (ids.size || !preservesContentOwners(changes, logicalTables, profile))
+        changed = entities.apply(changes, source) || changed;
       return changed ? tables : [];
     },
   };

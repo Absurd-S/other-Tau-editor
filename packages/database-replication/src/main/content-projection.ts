@@ -14,6 +14,7 @@ import {
   retainedReferenceCount,
   codecRetentionReader,
   entityRetentionProjection,
+  preservesContentOwners,
 } from "./retained-references";
 import { withReplicaInstallScope } from "../install-scope";
 import { historyReplicaProjection } from "./history-projection";
@@ -214,29 +215,34 @@ export function contentReplicaProjection(
   return {
     localInputs: contentProjectionInputs,
     tables,
-    apply(changes, source) {
+    apply(changes, source, logicalTables) {
       let changed = false;
+      const ownersUnchanged = preservesContentOwners(changes, logicalTables, profile);
+      let relationsChanged = false;
       const affected = new Set(sources(changes, source === "capture"));
       const diaryTargets = diary?.targets(changes);
       for (const id of diaryTargets?.contents ?? []) affected.add(id);
       const retentionChanged = changes?.some(change => codecRetentions.tables.has(change.table));
       const retentions =
-        source !== "capture" || changes === undefined || affected.size || retentionChanged
+        !ownersUnchanged &&
+        (source !== "capture" || changes === undefined || affected.size || retentionChanged)
           ? codecRetentions.read()
           : undefined;
       // 逻辑历史可以新增持有而不改变当前SQL，物理变化表不能证明持有未变。
       for (const id of retentions?.addresses ?? []) affected.add(id);
       for (const contentId of affected) {
         if (scope?.isLocal("contents", [contentId])) continue;
-        const references =
-          referenceCount(contentId) +
-          (retentions?.counts.get(contentId) ?? 0) +
-          Number(localPins?.get(contentId) ?? 0n) -
-          (diary?.aliases(contentId) ?? 0);
-        if (!Number.isSafeInteger(references) || references < 0)
-          throw new Error("正文持有计数无效");
-        changed =
-          Boolean(updateReferences.run(references, contentId, references).changes) || changed;
+        if (!ownersUnchanged) {
+          const references =
+            referenceCount(contentId) +
+            (retentions?.counts.get(contentId) ?? 0) +
+            Number(localPins?.get(contentId) ?? 0n) -
+            (diary?.aliases(contentId) ?? 0);
+          if (!Number.isSafeInteger(references) || references < 0)
+            throw new Error("正文持有计数无效");
+          changed =
+            Boolean(updateReferences.run(references, contentId, references).changes) || changed;
+        }
         if (shared.get(contentId)) continue;
         const row = read.get(contentId) as
           | {
@@ -315,7 +321,9 @@ export function contentReplicaProjection(
               installDocument: true,
               projection: true,
               preserveUpdateTime: true,
-              applyRelations: () => undefined,
+              applyRelations: (removed, added) => {
+                relationsChanged ||= removed.length > 0 || added.length > 0;
+              },
               count: access.count(snapshot.content),
             }
           );
@@ -332,7 +340,8 @@ export function contentReplicaProjection(
       }
       const historyTables = history.apply(changes);
       if (diary && diaryTargets) changed = diary.apply(diaryTargets.ids) || changed;
-      changed = entities.apply(changes, source) || changed;
+      if (!ownersUnchanged || relationsChanged)
+        changed = entities.apply(changes, source) || changed;
       return changed ? tables : historyTables;
     },
   };

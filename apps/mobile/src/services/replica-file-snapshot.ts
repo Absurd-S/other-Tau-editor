@@ -20,7 +20,7 @@ type ReceiptPort = (
   context: string,
   save?: string
 ) => Promise<{ status: "saved" | "hit" | "miss" | "stale"; material?: string }>;
-const receiptPorts = new WeakMap<ReplicaDriver, ReceiptPort>();
+const receiptPorts = new WeakMap<object, ReceiptPort>();
 
 // 同一会话只保留最新的已确认提交，摘要工作不占用规划队列。
 export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
@@ -109,7 +109,8 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
       encode: () => string | undefined,
       settled: boolean
     ) {
-      const port = receiptPorts.get(driver);
+      // CAS 重试或捕获使用的写前分支也可能提交最后一笔。只有签发端口可共享，读取限原始租约。
+      const port = receiptPorts.get(driver.pages?.lease ?? driver);
       const next = { token, settled };
       if (!port || covers(saved, next)) return;
       if (pending?.token === token && pending.settled && !settled) return;
@@ -268,7 +269,7 @@ export async function openMobileReplicaFileSnapshot(
       file
     );
     if (lease.receipt) {
-      receiptPorts.set(driver, async (expected, context, save) => {
+      const port: ReceiptPort = async (expected, context, save) => {
         check();
         const run = (id: string) => {
           const command = "replica_snapshot_receipt";
@@ -296,7 +297,9 @@ export async function openMobileReplicaFileSnapshot(
             command
           );
         }
-      });
+      };
+      receiptPorts.set(driver, port);
+      if (driver.pages?.lease) receiptPorts.set(driver.pages.lease, port);
     }
     return { stamp, driver };
   } catch (error) {

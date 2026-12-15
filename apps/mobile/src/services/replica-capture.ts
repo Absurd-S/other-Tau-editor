@@ -57,6 +57,16 @@ export async function createMobileCapturePlanner(
           check,
           yieldToHost,
           receipts: createPageReceipts(options.storeOptions?.diagnostics),
+          dailyReceiptScope:
+            options.storeOptions?.verificationScopeKind === "business-day"
+              ? () =>
+                  JSON.stringify([
+                    frozen.database,
+                    frozen.configuration.generation,
+                    "business-day",
+                    new Date().getTimezoneOffset(),
+                  ])
+              : undefined,
           scope: () =>
             JSON.stringify([
               frozen.database,

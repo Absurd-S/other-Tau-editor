@@ -60,7 +60,8 @@ export class ReplicaConstraintPlanner {
     localAdoptions: readonly IdentityBinding[] = [],
     readAdmission?: ReplicaAdmissionRead,
     verified?: CodecRowAdmissions,
-    private readonly verifiedPageMirror = false
+    private readonly verifiedPageMirror = false,
+    private readonly appendBaseline?: readonly LogicalRow[]
   ) {
     this.#validation = new ConstraintValidation(driver, profile);
     const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
@@ -180,12 +181,24 @@ export class ReplicaConstraintPlanner {
           }
         }
       }
+      // 增量起点包含只读的祖先。逐列核对当前私有镜像，避免把相同原件当成删除再插入。
+      const compareBaseline =
+        rows === this.appendBaseline && !this.#initialized && current && this.#validation.scope([]);
       const replacements = rows
         .filter(row => !row.deleted && dirty.has(referenceKey(row.ref)))
-        .map(row => {
+        .flatMap(row => {
           activeRow = row.ref;
           activeTable = row.ref.table;
-          return { row, values: physical.values(row) };
+          const values = physical.values(row);
+          if (compareBaseline) {
+            const key = referenceKey(row.ref);
+            const binding = this.#bindingIndex.get(key);
+            if (binding && this.#original.has(key) && this.matchesStoredRow(binding, values)) {
+              dirty.delete(key);
+              return [];
+            }
+          }
+          return [{ row, values }];
         });
       const database = this.driver.db;
       const blobs = new ChunkedBlobVerifier(database, this.profile),
@@ -313,6 +326,31 @@ export class ReplicaConstraintPlanner {
   }
   admissionSnapshot() {
     return this.#admissions.snapshot();
+  }
+  private matchesStoredRow(binding: IdentityBinding, values: readonly NativeScalar[]) {
+    const table = replicationTable(this.profile, binding.ref.table);
+    const current = this.driver.db
+      .prepare(
+        `SELECT ${table.columns.map(column => quoteIdentifier(column.name)).join(",")} FROM ${quoteIdentifier(table.name)}
+       WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+      )
+      .safeIntegers(true)
+      .raw()
+      .get(...binding.local.map(bindValue)) as NativeScalar[] | undefined;
+    return (
+      current?.length === values.length &&
+      values.every((value, index) => {
+        const stored = current[index];
+        // 替换字符无法证明底层 UTF-8 字节相同。
+        if (typeof value === "string" && value.includes("\uFFFD")) return false;
+        return (
+          Object.is(value, stored) ||
+          (isReplicaBytes(value) &&
+            isReplicaBytes(stored) &&
+            Buffer.from(value.buffer, value.byteOffset, value.byteLength).equals(stored))
+        );
+      })
+    );
   }
   result(rows: readonly LogicalRow[]): {
     driver: ReplicaDriver;

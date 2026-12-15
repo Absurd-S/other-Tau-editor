@@ -54,12 +54,13 @@ async function execute(
   );
   let active = true;
   let timer: NodeJS.Timeout | undefined;
+  let yieldTimer: NodeJS.Timeout | undefined;
   const send = (command: RollupCommand) => {
     context.check();
     if (active && !ended) child.postMessage(command);
   };
   try {
-    return await new Promise<string>((resolve, reject) => {
+    return await new Promise<string | undefined>((resolve, reject) => {
       child.once("exit", () => reject(new Error("REPLICA_ROLLUP_PROCESS_EXIT")));
       child.once("error", () => reject(new Error("REPLICA_ROLLUP_PROCESS_ERROR")));
       child.once("spawn", () => {
@@ -75,6 +76,11 @@ async function execute(
         if (!(await memoryAvailable())) throw new Error("REPLICA_ROLLUP_MEMORY_PRESSURE");
       };
       timer = setInterval(() => void monitor().catch(reject), 3000);
+      // 子进程重放期间可能很久没有消息。开始写入后，自己的上传也会触发推送。
+      if (context.shouldYield)
+        yieldTimer = setInterval(() => {
+          if (context.shouldYield?.()) resolve(undefined);
+        }, 100);
       const handle = async (message: RollupMessage) => {
         if (!active) return;
         context.check();
@@ -89,6 +95,7 @@ async function execute(
         )
           throw new Error("REPLICA_ROLLUP_INVALID");
         if (message.kind === "put") {
+          clearInterval(yieldTimer);
           await provider.putImmutable(message.name, message.bytes);
           if (active) context.onRollupUpload?.(message.bytes.byteLength);
           send({ kind: "reply", id: message.id });
@@ -101,6 +108,7 @@ async function execute(
   } finally {
     active = false;
     clearInterval(timer);
+    clearInterval(yieldTimer);
     if (!ended) child.kill();
     await exited;
   }

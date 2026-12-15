@@ -24,6 +24,7 @@ class Arena {
   private next = 0;
   private readonly free: number[] = [];
   private readonly cache = new Map<number, Uint8Array>();
+  private readonly recentPages = new Map<number, Uint8Array>();
   private readonly dirty = new Map<Slot, Uint8Array>();
   files = 0;
   // VFS 回调只能向 SQLite 返回整数，保留首个读页故障供规划器区分过期和真实 I/O 错误。
@@ -61,6 +62,22 @@ class Arena {
     this.dirty.set(slot, page);
   }
   original(index: number) {
+    // 保持原页总预算 16 MiB。稀疏索引按页保留，避免每个热页长期占用整块预读空间。
+    const hit = this.recentPages.get(index);
+    if (hit) {
+      this.recentPages.delete(index);
+      this.recentPages.set(index, hit);
+      return hit;
+    }
+    const page = new Uint8Array(this.blockPage(index));
+    this.recentPages.set(index, page);
+    if (this.recentPages.size * page.length > 12 * 1024 * 1024) {
+      const oldest = this.recentPages.keys().next();
+      if (!oldest.done) this.recentPages.delete(oldest.value);
+    }
+    return page;
+  }
+  private blockPage(index: number) {
     const { pageSize, pages } = this.source;
     // 交错扫描索引与正文时按整块淘汰，避免把同一块拆成多次跨端缺页请求。
     const width = Math.floor((64 * 1024) / pageSize);
@@ -111,7 +128,7 @@ class Arena {
       const bytes =
         count > width ? block.slice(start * pageSize, (start + width) * pageSize) : block;
       this.cache.set(first + start, bytes);
-      if (this.cache.size > 256) {
+      if (this.cache.size > 64) {
         const oldest = this.cache.keys().next();
         if (!oldest.done) this.cache.delete(oldest.value);
       }

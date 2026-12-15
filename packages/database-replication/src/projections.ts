@@ -22,7 +22,8 @@ export interface ReplicaProjector {
   /** 捕获具有完整SQL改写集合；物化还可能只改变逻辑历史。 */
   apply(
     changedFacts: readonly CapturedRow[] | undefined,
-    source?: ReplicaProjectionSource
+    source?: ReplicaProjectionSource,
+    logicalTables?: ReadonlySet<string>
   ): readonly string[];
 }
 export interface ReplicaProjectionScope {
@@ -39,7 +40,7 @@ export class ReplicaProjections {
   static readonly captureLimit = 16 * 1024 * 1024;
   readonly tables: readonly string[];
   readonly #projector: ReplicaProjector | undefined;
-  #pending: boolean;
+  #pending: boolean | "day";
   #captured: CapturedRow[] = [];
   #capturedBytes = 0;
   #local: LocalRows | undefined;
@@ -87,10 +88,13 @@ export class ReplicaProjections {
     this.tables = Object.freeze([...tables]);
   }
   get pending() {
-    return this.#pending || this.#captured.length > 0;
+    return Boolean(this.#pending) || this.#captured.length > 0;
   }
   get fullRefreshPending() {
-    return this.#pending;
+    return Boolean(this.#pending);
+  }
+  queueDayRefresh() {
+    if (this.#pending && this.#projector?.refreshDay) this.#pending = "day";
   }
   capturedScope() {
     if (this.#pending || !this.#captured.length) return;
@@ -114,6 +118,7 @@ export class ReplicaProjections {
     this.#pending = Boolean(this.#projector);
   }
   queueCaptured(changes: readonly CapturedRow[], bytes: number) {
+    if (this.#pending === "day" && changes.length) this.#pending = true;
     if (!this.#projector || this.#pending) return;
     if (
       this.#capturedBytes + bytes > ReplicaProjections.captureLimit ||
@@ -210,8 +215,14 @@ export class ReplicaProjections {
     if (!refresh) throw new Error("当前派生端口不支持跨日刷新");
     return this.applyChecked(refresh);
   }
-  apply(changedFacts: readonly CapturedRow[] | undefined, before?: Uint8Array): readonly string[] {
+  apply(
+    changedFacts: readonly CapturedRow[] | undefined,
+    before?: Uint8Array,
+    logicalTables?: ReadonlySet<string>
+  ): readonly string[] {
     const projector = this.#projector;
+    if (this.#pending === "day" && changedFacts?.length === 0 && before === undefined)
+      return this.refreshDay();
     if (!projector || (!this.pending && changedFacts?.length === 0)) {
       this.changeset = undefined;
       return [];
@@ -224,7 +235,12 @@ export class ReplicaProjections {
           ? [...this.#captured, ...changedFacts]
           : changedFacts;
     return this.applyChecked(
-      () => projector.apply(inputs, before === undefined ? "materialization" : "capture"),
+      () =>
+        projector.apply(
+          inputs,
+          before === undefined ? "materialization" : "capture",
+          this.pending ? undefined : logicalTables
+        ),
       before
     );
   }

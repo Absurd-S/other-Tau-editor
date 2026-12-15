@@ -252,6 +252,33 @@ it("正文和历史之间插入独立计数后，下一次收件保持增量并�
   expect(canonicalJson(source.logicalRows())).toBe(canonicalJson(target.logicalRows()));
 });
 
+// 日记的正文、历史已应用后，本机准备回执才解除封存屏障。跨越其他事件的组仍需重新裁决。
+it.each([false, true])("本机延迟封组只接续连续已应用尾段，穿插其他提交=%s", async gap => {
+  let ready = false;
+  const source = await peer(undefined, ":memory:", "author", {
+    storeOptions: {
+      publicationPolicy: () => ({
+        scopes: event => (event.mutations.some(m => m.row.table === "notes") ? ["document"] : []),
+        ready: () => ready,
+      }),
+    },
+  });
+  owned.push(source);
+  source.write(db => db.exec("INSERT INTO notes(title,body)VALUES('diary','first')"));
+  if (gap) source.write(db => db.exec("INSERT INTO folders(title)VALUES('independent')"));
+  source.write(db => db.exec("UPDATE notes SET body='sealed' WHERE title='diary'"));
+  expect(source.flushPublications().waiting).toContain("author#1");
+  ready = true;
+  expect(source.flushPublications().pending).toBe(false);
+  source.reconcile();
+  expect(source.replayDiagnostics.mode).toBe(gap ? "full" : "append");
+  expect(source.publications().map(group => group.events)).toContainEqual([
+    "author#1",
+    gap ? "author#3" : "author#2",
+  ]);
+  source.assertOriginalReplay();
+});
+
 it("一笔跨正文修改先归并所有未发布依赖，全部范围就绪后才封存", async () => {
   const source = await queued();
   source.write(db => db.exec("UPDATE notes SET title='first' WHERE id=7"));
