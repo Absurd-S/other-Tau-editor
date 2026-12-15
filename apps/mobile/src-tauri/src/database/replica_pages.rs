@@ -1,8 +1,9 @@
 use super::{owns, pin_reader, CaptureScope, OpenRequest, ReleaseRequest, SnapshotPurpose};
+use ring::digest::{self, SHA256};
 use rusqlite::{ffi, Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const STALE: &str = "REPLICA_PAGES_STALE";
@@ -34,7 +35,36 @@ pub(crate) unsafe extern "C" fn restrict_dbpage(
 
 // SQLite 在 C 中按 WAL 头访问这个不透明结构。
 #[repr(align(8))]
-struct WalPosition(ffi::sqlite3_snapshot);
+pub(super) struct WalPosition(ffi::sqlite3_snapshot);
+
+impl WalPosition {
+    pub(super) fn get(tx: &Connection) -> Result<Option<Self>, String> {
+        if tx.is_autocommit() {
+            return Ok(None);
+        }
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            match ffi::sqlite3_snapshot_get(tx.handle(), c"main".as_ptr(), &mut raw) {
+                ffi::SQLITE_OK => {
+                    let value = *raw;
+                    ffi::sqlite3_snapshot_free(raw);
+                    Ok(Some(WalPosition(value)))
+                }
+                ffi::SQLITE_ERROR => Ok(None),
+                _ => Err(STALE.into()),
+            }
+        }
+    }
+
+    pub(super) fn reopen(&mut self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        let status =
+            unsafe { ffi::sqlite3_snapshot_open(tx.handle(), c"main".as_ptr(), &mut self.0) };
+        if status != ffi::SQLITE_OK {
+            return Err(page_error(status));
+        }
+        Ok(())
+    }
+}
 
 struct Reader {
     connection: Connection,
@@ -47,6 +77,70 @@ struct Reader {
     pages: u32,
     version: i64,
     snapshot: Option<WalPosition>,
+    verified_base: Option<Arc<Vec<[u8; 32]>>>,
+}
+
+// 空 WAL 没有可重开的历史位置。只能用已通过完整回执验证的逐页摘要恢复该租约的原始页。
+pub(super) fn bind_verified_base(id: &str, stamp: &str, hashes: Arc<Vec<[u8; 32]>>) {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.get_mut(id) {
+            if reader.receive
+                && reader.snapshot.is_none()
+                && reader.stamp == stamp
+                && reader.pages as usize == hashes.len()
+            {
+                reader.verified_base = Some(hashes);
+            }
+        }
+    }
+}
+
+pub(super) fn unchanged_base(stamp: &str) -> bool {
+    READERS.try_lock().is_ok_and(|readers| {
+        readers.values().any(|r| {
+            r.stamp == stamp
+                && r.verified_base.is_some()
+                && r.last.elapsed() < TTL
+                && version(&r.connection).ok() == Some(r.version)
+        })
+    })
+}
+
+fn verified_base_pages(
+    tx: &rusqlite::Transaction<'_>,
+    size: usize,
+    hashes: &[[u8; 32]],
+    numbers: impl ExactSizeIterator<Item = u32>,
+) -> Result<Vec<u8>, String> {
+    // 借用当前只读连接的 VFS 句柄，另开并关闭同名文件会干扰 SQLite 的进程级锁。
+    let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+    let read = unsafe {
+        let status = ffi::sqlite3_file_control(
+            tx.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_FILE_POINTER,
+            (&mut file as *mut *mut ffi::sqlite3_file).cast(),
+        );
+        if status != ffi::SQLITE_OK {
+            return Err(STALE.into());
+        }
+        file.as_ref()
+            .and_then(|f| f.pMethods.as_ref())
+            .and_then(|m| m.xRead)
+            .ok_or(STALE)?
+    };
+    let mut result = vec![0; numbers.len() * size];
+    for (number, bytes) in numbers.zip(result.chunks_exact_mut(size)) {
+        let index = number.checked_sub(1).ok_or(INVALID)? as usize;
+        let expected = hashes.get(index).ok_or(STALE)?;
+        let offset = index as i64 * size as i64;
+        // 只读当前事务持有的文件，检查点已覆盖或读到不完整页面时丢弃整批。
+        let status = unsafe { read(file, bytes.as_mut_ptr().cast(), size as i32, offset) };
+        if status != ffi::SQLITE_OK || digest::digest(&SHA256, bytes).as_ref() != expected {
+            return Err(STALE.into());
+        }
+    }
+    Ok(result)
 }
 
 fn page_error(code: i32) -> String {
@@ -81,26 +175,39 @@ impl Reader {
         {
             return Err(INVALID.into());
         }
+        self.read_numbers(first..first + count)
+    }
+
+    fn read_numbers(
+        &mut self,
+        numbers: impl ExactSizeIterator<Item = u32>,
+    ) -> Result<Vec<u8>, String> {
+        let count = numbers.len();
+        if count > 256 * 1024 / self.page_size {
+            return Err(INVALID.into());
+        }
         let tx = self
             .connection
             .unchecked_transaction()
             .map_err(read_error)?;
         // 只保留 WAL 位置。检查点覆盖历史版本时停止，绝不拼接另一版本的页。
         if let Some(snapshot) = &mut self.snapshot {
-            let status = unsafe {
-                ffi::sqlite3_snapshot_open(tx.handle(), c"main".as_ptr(), &mut snapshot.0)
-            };
-            if status != ffi::SQLITE_OK {
-                return Err(page_error(status));
-            }
+            snapshot.reopen(&tx)?;
         } else {
             tx.query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))
                 .map_err(read_error)?;
             if version(&tx)? != self.version {
-                return Err(STALE.into());
+                let hashes = self.verified_base.as_deref().ok_or(STALE)?;
+                let bytes = verified_base_pages(&tx, self.page_size, hashes, numbers)?;
+                self.last = Instant::now();
+                return Ok(bytes);
             }
         }
-        let result = block(&tx, self.page_size, first, count)?;
+        // 所有散页在同一个已固定版本的短事务中读取，不能拼接不同快照。
+        let mut result = Vec::with_capacity(count * self.page_size);
+        visit_numbers(&tx, self.page_size, numbers, |_, page| {
+            result.extend_from_slice(page)
+        })?;
         self.last = Instant::now();
         Ok(result)
     }
@@ -125,19 +232,28 @@ pub(super) fn visit_pages(
     page_size: usize,
     first: u32,
     count: u32,
+    visit: impl FnMut(u32, &[u8]),
+) -> Result<(), String> {
+    visit_numbers(tx, page_size, first..first + count, visit)
+}
+
+pub(super) fn visit_numbers(
+    tx: &Connection,
+    page_size: usize,
+    numbers: impl Iterator<Item = u32>,
     mut visit: impl FnMut(u32, &[u8]),
 ) -> Result<(), String> {
     let mut query = tx
         .prepare_cached("SELECT data FROM sqlite_dbpage('main') WHERE pgno=?1")
         .map_err(read_error)?;
-    for index in 0..count {
+    for number in numbers {
         let valid = query
-            .query_row([first + index], |row| {
+            .query_row([number], |row| {
                 let page = row.get_ref(0)?.as_blob()?;
                 if page.len() != page_size {
                     return Ok(false);
                 }
-                visit(first + index, page);
+                visit(number, page);
                 Ok(true)
             })
             .map_err(read_error)?;
@@ -225,22 +341,11 @@ pub(crate) fn open(
     let pages: u32 = tx
         .pragma_query_value(None, "page_count", |row| row.get(0))
         .map_err(|_| INVALID)?;
-    if pages == 0 {
+    if pages == 0 || pages == u32::MAX {
         return Err(INVALID.into());
     }
     // 无 WAL 帧时 SQLite 不提供历史位置，后续每次在同一连接读事务中复核版本。
-    let snapshot = unsafe {
-        let mut raw = std::ptr::null_mut();
-        match ffi::sqlite3_snapshot_get(tx.handle(), c"main".as_ptr(), &mut raw) {
-            ffi::SQLITE_OK => {
-                let value = *raw;
-                ffi::sqlite3_snapshot_free(raw);
-                Some(WalPosition(value))
-            }
-            ffi::SQLITE_ERROR => None,
-            _ => return Err(STALE.into()),
-        }
-    };
+    let snapshot = WalPosition::get(&tx)?;
     drop(tx);
     let id = uuid::Uuid::new_v4().to_string();
     let mut readers = READERS.lock().map_err(|_| STALE)?;
@@ -276,13 +381,47 @@ pub(crate) fn open(
             pages,
             version,
             snapshot,
+            verified_base: None,
             last: Instant::now(),
         },
     );
-    Ok(json!({"status":"pages","id":id,"stamp":stamp,"pageSize":page_size,"pages":pages}))
+    Ok(
+        json!({"status":"pages","scatter":true,"id":id,"stamp":stamp,"pageSize":page_size,"pages":pages}),
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum PageRequest {
+    Range(String, u32, u32),
+    Scatter(String, Vec<u32>),
+}
+
+pub(crate) fn read_request(owner: &str, request: PageRequest) -> Result<Vec<u8>, String> {
+    let (id, numbers) = match request {
+        PageRequest::Range(id, first, count) => return read(owner, &id, first, count),
+        PageRequest::Scatter(id, numbers) => (id, numbers),
+    };
+    with_reader(owner, &id, |reader| {
+        if numbers.is_empty()
+            || numbers.len() > 128
+            || numbers.iter().any(|n| *n == 0 || *n > reader.pages)
+        {
+            return Err(INVALID.into());
+        }
+        reader.read_numbers(numbers.into_iter())
+    })
 }
 
 pub(crate) fn read(owner: &str, id: &str, first: u32, count: u32) -> Result<Vec<u8>, String> {
+    with_reader(owner, id, |reader| reader.read(first, count))
+}
+
+fn with_reader(
+    owner: &str,
+    id: &str,
+    f: impl FnOnce(&mut Reader) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
     let mut readers = READERS.lock().map_err(|_| STALE)?;
     let reader = readers.get_mut(id).ok_or(STALE)?;
     if reader.owner != owner {
@@ -292,7 +431,7 @@ pub(crate) fn read(owner: &str, id: &str, first: u32, count: u32) -> Result<Vec<
         readers.remove(id);
         return Err(STALE.into());
     }
-    reader.read(first, count)
+    f(reader)
 }
 
 pub(super) fn initial(input: &super::ReadRequest) -> Result<Option<Vec<u8>>, String> {
@@ -396,12 +535,10 @@ pub(crate) fn respond(
             .get("x-tau-pages")
             .ok_or(INVALID)?
             .as_bytes();
-        if header.len() > 128 {
+        if header.len() > 2048 {
             return Err(INVALID.into());
         }
-        let (id, first, count): (String, u32, u32) =
-            serde_json::from_slice(header).map_err(|_| INVALID)?;
-        read(owner, &id, first, count)
+        read_request(owner, serde_json::from_slice(header).map_err(|_| INVALID)?)
     })();
     match result {
         Ok(bytes) => response.status(200).body(bytes).unwrap(),

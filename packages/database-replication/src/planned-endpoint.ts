@@ -113,6 +113,20 @@ interface NativePlanningCache {
   token: string;
 }
 
+const pendingCapture = (error: unknown) =>
+  /^(?:Error: )?REPLICA_CAPTURE_PENDING:/.test(
+    error instanceof Error ? error.message : String(error)
+  );
+
+class InterruptedPageRead extends Error {
+  constructor(
+    readonly stamp: string,
+    cause: unknown
+  ) {
+    super("读取水位时有新捕获", { cause });
+  }
+}
+
 /** 模拟 WebView 与原生存储的隔离：规划在副本进行，原生只持有短 CAS 写事务。 */
 export class PlannedReplicaEndpoint {
   readonly #trace: ReplicaDiagnostics;
@@ -254,8 +268,7 @@ export class PlannedReplicaEndpoint {
       try {
         return await this.access.request(request);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (!/^(?:Error: )?REPLICA_CAPTURE_PENDING:/.test(message)) throw error;
+        if (!pendingCapture(error)) throw error;
       }
     }
     this.access.check();
@@ -518,7 +531,20 @@ export class PlannedReplicaEndpoint {
               }
           return result;
         } catch (cause) {
-          const error = attempted ? cause : (driver?.pages?.failure?.() ?? cause);
+          // 仅在准备水位的纯读取被打断且副本未改变时接续，下一轮从原生重新核对空队列。
+          if (
+            cause instanceof InterruptedPageRead &&
+            !attempted &&
+            attempt === 0 &&
+            driver?.pages &&
+            driver === this.#cache?.driver &&
+            !driver.db.inTransaction &&
+            !driver.pages.failure?.() &&
+            driver.stamp() === cause.stamp
+          )
+            continue;
+          const original = cause instanceof InterruptedPageRead ? cause.cause : cause;
+          const error = attempted ? original : (driver?.pages?.failure?.() ?? original);
           const stale =
             !attempted &&
             (error instanceof Error ? error.message : error) === "REPLICA_PAGES_STALE";
@@ -721,8 +747,14 @@ export class PlannedReplicaEndpoint {
         return;
       return this.queryRows(response);
     };
-    if (kind === "peers") await store.preparePagePeers(read);
-    else await store.preparePageHorizon(read);
+    const stamp = cache.driver.stamp();
+    try {
+      if (kind === "peers") await store.preparePagePeers(read);
+      else await store.preparePageHorizon(read);
+    } catch (error) {
+      if (pendingCapture(error)) throw new InterruptedPageRead(stamp, error);
+      throw error;
+    }
   }
   peerPosition() {
     return this.mutate(async store => {

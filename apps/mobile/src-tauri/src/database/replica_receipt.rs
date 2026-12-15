@@ -13,6 +13,8 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 #[path = "replica_receipt_tail.rs"]
 pub(crate) mod tail;
+#[path = "replica_receipt_pages.rs"]
+mod verified;
 
 const INVALID: &str = "REPLICA_RECEIPT_INVALID";
 const STALE: &str = "REPLICA_PAGES_STALE";
@@ -151,6 +153,11 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     verify_file(&active)?;
     let reader = pages::open_reader(&active)?;
     let (tx, stamp) = pin_reader(&active, &reader, &request.scope)?;
+    let frames = if saving {
+        verified::frame_count(&active)
+    } else {
+        None
+    };
     drop(active);
     if stamp != request.expected {
         return Err(STALE.into());
@@ -196,6 +203,13 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     } else {
         None
     };
+    let mut cache = verified::VerifiedPages::new(&tx, &stamp, &receipt.context, size, count);
+    let extended = frames.and_then(|frames| cache.as_mut()?.extend(&tx, count, frames));
+    if let Some(current) = &mut cache {
+        if extended.is_none() {
+            std::sync::Arc::make_mut(&mut current.hashes).reserve_exact(count as usize);
+        }
+    }
     drop(tx);
     let mut hash = digest::Context::new(&SHA256);
     hash.update(receipt.context.as_bytes());
@@ -204,6 +218,16 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     hash.update(&(size as u32).to_le_bytes());
     hash.update(&rewind.as_ref().map_or(count, |r| r.count).to_le_bytes());
     let mut first = 1;
+    if extended.is_some() {
+        let current = cache.as_ref().ok_or(INVALID)?;
+        if current.hashes.len() != count as usize {
+            return Err(INVALID.into());
+        }
+        for digest in current.hashes.iter() {
+            hash.update(digest);
+        }
+        first = count + 1;
+    }
     while first <= count {
         // 同一独立连接逐段检查 data_version，任何并发提交都放弃本轮，避免长读事务拖住 WAL。
         check()?;
@@ -217,6 +241,11 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
         let mut matched = true;
         pages::visit_pages(&tx, size, first, length, |number, page| {
             let digest = digest::digest(&SHA256, page);
+            if let Some(current) = &mut cache {
+                let mut page_hash = [0; 32];
+                page_hash.copy_from_slice(digest.as_ref());
+                std::sync::Arc::make_mut(&mut current.hashes).push(page_hash);
+            }
             if let Some(rewind) = &rewind {
                 match rewind.original(number, digest.as_ref()) {
                     Some(Some(original)) => hash.update(&original),
@@ -244,13 +273,19 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     if current != stamp {
         return Err(STALE.into());
     }
-    let bytes = u64::from(count) * size as u64;
+    let bytes = extended.unwrap_or(u64::from(count) * size as u64);
     if saving {
         receipt.digest = digest;
         save(&path, &receipt)?;
+        if let Some(current) = cache {
+            current.publish(None);
+        }
         tail::activate(&reader, &path, revision);
         Ok(json!({"status":"saved","bytes":bytes}))
     } else if receipt.digest == digest {
+        if let Some(current) = cache {
+            current.publish((!capture).then_some((&request.id, &stamp)));
+        }
         tail::activate(&reader, &path, revision);
         Ok(json!({"status":"hit","bytes":bytes,"material":receipt.material}))
     } else {

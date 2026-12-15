@@ -906,9 +906,9 @@ fn native_capture_ports() {
                 result
             }
             "pagesRead" => {
-                let (id, first, count): (String, u32, u32) =
+                let request =
                     serde_json::from_value(input["range"].clone()).map_err(|e| e.to_string())?;
-                let bytes = super::super::replica_snapshot::pages::read("main", &id, first, count)?;
+                let bytes = super::super::replica_snapshot::pages::read_request("main", request)?;
                 Ok(json!(STANDARD.encode(bytes)))
             }
             "snapshotReceipt" => {

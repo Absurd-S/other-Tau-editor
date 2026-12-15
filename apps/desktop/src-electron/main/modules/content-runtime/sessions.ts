@@ -157,6 +157,8 @@ export function restore(runtime: ContentSessionRuntime, info: CollaborationSessi
         runtime.changed(session);
       }
       runtime.store.metadata(session.info);
+      if (origin === "renderer-persisted" && !authoritative)
+        runtime.scheduleLocalProjection(session);
       runtime.broadcast("collaboration:update", { documentId: session.info.id, update });
       runtime.broadcast("collaboration:content", {
         documentId: session.info.id,

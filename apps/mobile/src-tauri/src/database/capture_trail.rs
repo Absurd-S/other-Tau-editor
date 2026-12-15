@@ -74,7 +74,7 @@ pub(super) fn observe(db: &Connection) -> Result<Observation, String> {
 impl Observation {
     pub(super) fn prepare(&self, db: &Connection, batch: i64) -> Result<Confirmation, String> {
         Ok(Confirmation {
-            evidence: tail::pin(db),
+            evidence: tail::pin(db, &self.before),
             link: Link {
                 batch: Some(batch),
                 before: self.before.clone(),

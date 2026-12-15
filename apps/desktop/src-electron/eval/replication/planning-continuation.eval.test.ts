@@ -174,6 +174,8 @@ async function fixture(
   initialize?: (driver: ReplicaDriver) => void,
   rules: {
     yieldToHost?: () => Promise<void>;
+    checksPendingOnRead?: boolean;
+    openSnapshot?: PlannedReplicaAccess["createDriver"];
     policies?: Record<string, TablePolicy>;
     publicationPolicy?: ReplicaStoreOptions["publicationPolicy"];
     codecs?: ReplicaCodecs;
@@ -258,6 +260,12 @@ async function fixture(
   };
   const access: CapturedSourceAccess = {
     localInverse: rules.createDriver ? true : undefined,
+    openSnapshot:
+      rules.openSnapshot &&
+      (async () => ({
+        stamp: native.stamp(),
+        driver: rules.openSnapshot!(native.db.serialize()),
+      })),
     check() {
       if (!native.db.open) throw new Error("native closed");
     },
@@ -349,6 +357,7 @@ async function fixture(
           if (!native.db.open) throw new Error("native closed");
         },
         allocators: tables,
+        checksPendingOnRead: rules.checksPendingOnRead,
         createDriver: image =>
           rules.createDriver?.(image) ?? new ReplicaDriver({}, Buffer.from(image)),
         async prepare(advance, previous) {
@@ -364,6 +373,13 @@ async function fixture(
           await planner.advance(input);
         },
         async request(input) {
+          const requireEmpty = () => {
+            if (
+              rules.checksPendingOnRead &&
+              native.db.prepare("SELECT 1 FROM replica_capture_batches LIMIT 1").get()
+            )
+              throw new Error("REPLICA_CAPTURE_PENDING: 存在待转换的捕获");
+          };
           if (input.command === "query") {
             const pause = pausedRead;
             pausedRead = undefined;
@@ -371,6 +387,7 @@ async function fixture(
               pause.entered();
               await pause.wait;
             }
+            requireEmpty();
             return {
               rows: (
                 native.db.prepare(String(input.sql)).all() as Record<
@@ -384,7 +401,10 @@ async function fixture(
               ),
             };
           }
-          if (input.command === "stamp") return { token: native.stamp() };
+          if (input.command === "stamp") {
+            requireEmpty();
+            return { token: native.stamp() };
+          }
           if (input.command === "snapshot")
             return { token: native.stamp(), image: native.db.serialize().toString("base64") };
           if (input.command !== "commit") throw new Error("unexpected command");
@@ -1246,6 +1266,49 @@ it("原生确认的远端增量能推进空闲来源观察，随后本地写入�
     title: "remote-3",
     score: 4n,
   });
+  await f.replay();
+});
+
+it("空闲准备的写前分支拒绝损坏的尾段，耐久原件仍可再次转换并与完整重放一致", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  const createDriver = (image: Uint8Array) => pageCandidate(runtime, image);
+  const f = await fixture(64, undefined, { createDriver, openSnapshot: createDriver });
+  await f.endpoint.reconcile();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  f.planner.prepareBranch(f.native.stamp());
+  await vi.runOnlyPendingTimersAsync();
+  expect(await f.planner.convert()).toMatchObject({ status: "idle" });
+  f.write("INSERT INTO facts VALUES(1,'first',3)");
+  const original = () => f.native.db.prepare("SELECT * FROM replica_capture_parts").all();
+  const pending = original();
+  expect(pending.length).toBeGreaterThan(0);
+  f.corruptNextTail();
+  await expect(f.planner.convert()).rejects.toThrow("原生捕获尾段身份、顺序或摘要错误");
+  expect(original()).toEqual(pending);
+  await f.endpoint.reconcile();
+  expect(original()).toEqual([]);
+  await f.replay();
+});
+
+it("读取同伴水位期间新增捕获，按新队列推进已核验的副本并返回完整连续序号", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  const f = await fixture(64, undefined, {
+    checksPendingOnRead: true,
+    createDriver: image => pageCandidate(runtime, image),
+  });
+  f.write("INSERT INTO facts VALUES(1,'before',0)");
+  await f.endpoint.reconcile();
+  const snapshots = f.endpoint.diagnostics.snapshots;
+  const barrier = f.pauseNextRead();
+  const reading = f.endpoint.peerPosition();
+  await barrier.entered;
+  f.write("UPDATE facts SET score=9 WHERE id=1");
+  barrier.release();
+  expect(await reading).toMatchObject({ localSequence: "2", applied: { source: "2" } });
+  expect(f.endpoint.diagnostics.snapshots).toBe(snapshots);
+  expect(f.native.db.prepare("SELECT score FROM facts").pluck().get()).toBe(9n);
   await f.replay();
 });
 

@@ -110,16 +110,19 @@ export function isReplicaFieldPublished(
     id => id !== checkpoint.id
   );
   if (!events.length) return false;
-  const accepted = db.prepare(
-      "SELECT e.actor FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE e.id=? AND a.status='applied'"
-    ),
-    pending = db.prepare("SELECT 1 FROM replica_publication_pending WHERE event_id=?"),
-    sealed = db.prepare("SELECT 1 FROM replica_publication_members WHERE event_id=?");
-  return events.every(id => {
-    if (pending.get(id)) return false;
-    const event = accepted.get(id) as { actor: string } | undefined;
-    return Boolean(event && (event.actor !== state.actor_id || sealed.get(id)));
-  });
+  // 已封组时仍核对原件和应用状态，只有未封组的来源需要读取原件所在页判定作者。
+  const blocked = db.prepare(`
+    SELECT 1 FROM json_each(?) d WHERE
+      EXISTS(SELECT 1 FROM replica_publication_pending p WHERE p.event_id=d.value)
+      OR NOT EXISTS(SELECT 1 FROM replica_applications a WHERE a.event_id=d.value AND a.status='applied')
+      OR NOT EXISTS(SELECT 1 FROM replica_events e WHERE e.id=d.value)
+      OR (NOT EXISTS(SELECT 1 FROM replica_publication_members m WHERE m.event_id=d.value)
+        AND EXISTS(SELECT 1 FROM replica_events e WHERE e.id=d.value AND e.actor=?))
+    LIMIT 1`);
+  for (let offset = 0; offset < events.length; offset += 256)
+    if (blocked.get(JSON.stringify(events.slice(offset, offset + 256)), state.actor_id))
+      return false;
+  return true;
 }
 
 export interface PublicationFlushResult {
@@ -154,7 +157,13 @@ export class ReplicaPublicationQueue {
       "INSERT INTO replica_publication_links(event_id,kind,link_key) VALUES(?,?,?)"
     );
     for (const scope of scopes) insert.run(event.id, "scope", scope);
-    for (const dependency of event.dependencies) insert.run(event.id, "dependency", dependency);
+    if (event.dependencies.length) {
+      const dependencies = this.db.prepare(
+        "INSERT INTO replica_publication_links(event_id,kind,link_key) SELECT ?,'dependency',value FROM json_each(?)"
+      );
+      for (let offset = 0; offset < event.dependencies.length; offset += 256)
+        dependencies.run(event.id, JSON.stringify(event.dependencies.slice(offset, offset + 256)));
+    }
   }
 
   private component(seed: string) {
@@ -170,7 +179,8 @@ export class ReplicaPublicationQueue {
     };
     const pending = this.db.prepare("SELECT 1 FROM replica_publication_pending WHERE event_id=?");
     const links = this.db.prepare(
-      "SELECT kind,link_key FROM replica_publication_links WHERE event_id=?"
+      `SELECT kind,link_key FROM replica_publication_links l WHERE l.event_id=?
+       AND (kind='scope' OR EXISTS(SELECT 1 FROM replica_publication_pending p WHERE p.event_id=l.link_key))`
     );
     const reverse = this.db.prepare(
       "SELECT event_id FROM replica_publication_links WHERE kind=? AND link_key=?"

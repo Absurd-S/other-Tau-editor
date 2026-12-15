@@ -20,7 +20,6 @@ import {
   UnsupportedReplicaProtocol,
   appendLocalReplicaEvent,
   canonicalJson,
-  compileReplicationProfile,
   decodeReplicaCheckpoint,
   decodeReplicaEvent,
   encodeReplicaCheckpoint,
@@ -61,7 +60,7 @@ import { seedBootstrapSource } from "./bootstrap-source";
 import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
 import { normalizeCapture } from "./capture";
 import { ReplicaCascades } from "./cascade-install";
-import { quoteIdentifier, readReplicationCatalog } from "./catalog";
+import { databaseProfile, quoteIdentifier } from "./catalog";
 import {
   readReplicaCheckpointPublicationReceipt,
   takeDownloadedCheckpointReceipt,
@@ -250,6 +249,7 @@ interface PageSession {
   check(): void;
   yieldToHost(): Promise<void>;
   scope(): string;
+  onSettled?(token: string): void;
   /** 只在日期仅影响派生数据时提供，租约的内存作用域仍包含当天。 */
   dailyReceiptScope?(): string;
   receipts?: {
@@ -766,10 +766,10 @@ export class ReplicaStore {
     )
       throw new Error("复制安装作用域尚未结束，原资料保留");
     const declaredPolicies = { ...policies, ...replicaMetadataPolicies };
-    const profile = await compileReplicationProfile(
-      readReplicationCatalog(driver.db),
+    const profile = await databaseProfile(
+      driver.db,
       declaredPolicies,
-      digest
+      driver.pages ? options.pageSession : undefined
     );
     const declaredCodecs = codecs;
     codecs = Object.fromEntries(
@@ -2093,7 +2093,11 @@ export class ReplicaStore {
         if (changes.length && !this.#projections.preservesFacts(changes)) {
           const scope = this.#temporaryFactShadows.get(...captureTables)
             ? undefined
-            : this.#constraintScope(codecAdmissionChanges(this.profile, changes));
+            : this.#constraintScope(
+                codecAdmissionChanges(this.profile, changes),
+                undefined,
+                changes
+              );
           if (!scope || changes.some(this.#constraintChanged))
             validateImplicitReferences(this.driver.db, this.profile, scope?.tables, scope?.rows);
         }
@@ -3216,7 +3220,7 @@ export class ReplicaStore {
         this.#projectionScope = undefined;
         this.#eventWindow?.clear();
       }
-      if (data.admissions) this.#admissions.restoreVerifiedImage();
+      if (data.admissions) this.#admissions.restoreVerifiedImage(data.admissionReads);
       if (typeof data.tail === "string" && this.#lateEventPolicy)
         this.#eventWindow?.tail.restoreReceipt(data.tail);
       session.receipts.accepted(token, settled && !this.#projections.pending);
@@ -3238,6 +3242,7 @@ export class ReplicaStore {
       checks: new Map(index.checks),
       dependents: new Map([...index.dependents].map(([key, owners]) => [key, new Set(owners)])),
       unindexed: new Set(index.unindexed),
+      priorReads: new Map(index.priorReads),
     };
     const projected = verified && !this.#projections.pending;
     const scope = this.#verificationScope?.(),
@@ -3365,6 +3370,7 @@ export class ReplicaStore {
       index: this.#admissions.share(),
     };
     pageVerifications.set(session, proof);
+    if (settled) session.onSettled?.(token);
     if (session.receipts) {
       session.receipts.schedule(
         this.driver,
@@ -3387,6 +3393,11 @@ export class ReplicaStore {
             excluded,
           };
           const tail = settled ? proof.window?.tail.receipt() : undefined;
+          const admissionReads = this.#admissions.coverage(proof.index.current);
+          if (admissionReads) {
+            const withReads = JSON.stringify({ ...body, tail, admissionReads });
+            if (encodeUtf8(withReads).length <= 512 * 1024) return withReads;
+          }
           if (tail) {
             const extended = JSON.stringify({ ...body, tail });
             if (encodeUtf8(extended).length <= 512 * 1024) return extended;

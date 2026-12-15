@@ -4,6 +4,9 @@ export interface ReplicaPageSource {
   readonly pageSize: number;
   readonly pages: number;
   read(first: number, count: number): Uint8Array;
+  /** 提示只能选择同一来源内的页号，首块仍经过 SQLite 文件头核验。 */
+  readAhead?(page: number): { numbers: readonly number[]; bytes: Uint8Array } | undefined;
+  accessed?(page: number, bytes: Uint8Array): void;
   valid(): boolean;
   close(): void;
 }
@@ -62,6 +65,11 @@ class Arena {
     this.dirty.set(slot, page);
   }
   original(index: number) {
+    const page = this.loadOriginal(index);
+    this.source.accessed?.(index + 1, page);
+    return page;
+  }
+  private loadOriginal(index: number) {
     // 保持原页总预算 16 MiB。稀疏索引按页保留，避免每个热页长期占用整块预读空间。
     const hit = this.recentPages.get(index);
     if (hit) {
@@ -69,13 +77,49 @@ class Arena {
       this.recentPages.set(index, hit);
       return hit;
     }
-    const page = new Uint8Array(this.blockPage(index));
+    const { pageSize } = this.source;
+    if (this.source.readAhead && index * pageSize >= 256 * 1024) {
+      try {
+        const batch = this.source.readAhead(index + 1);
+        if (batch) {
+          const { numbers, bytes } = batch;
+          if (
+            numbers[0] !== index + 1 ||
+            bytes.length !== numbers.length * pageSize ||
+            bytes.length > 256 * 1024 ||
+            numbers.some(n => !Number.isInteger(n) || n <= 1 || n > this.source.pages)
+          )
+            throw new Error("REPLICA_PAGES_INVALID");
+          for (const [position, number] of numbers.entries()) {
+            if (position && !this.recentPages.has(number - 1))
+              this.remember(
+                number - 1,
+                bytes.subarray(position * pageSize, (position + 1) * pageSize)
+              );
+          }
+          return this.remember(index, bytes.subarray(0, pageSize));
+        }
+      } catch (error) {
+        this.fail(error);
+      }
+    }
+    return this.remember(index, this.blockPage(index));
+  }
+  private remember(index: number, bytes: Uint8Array) {
+    const page = new Uint8Array(bytes);
     this.recentPages.set(index, page);
     if (this.recentPages.size * page.length > 12 * 1024 * 1024) {
       const oldest = this.recentPages.keys().next();
       if (!oldest.done) this.recentPages.delete(oldest.value);
     }
     return page;
+  }
+  private fail(error: unknown): never {
+    this.failure ??=
+      error instanceof Error && /^REPLICA_PAGES_(STALE|INVALID|IO(:[0-9]+)?)$/.test(error.message)
+        ? error
+        : new Error("REPLICA_PAGES_IO");
+    throw error;
   }
   private blockPage(index: number) {
     const { pageSize, pages } = this.source;
@@ -100,11 +144,7 @@ class Arena {
     try {
       block = this.source.read(first + 1, count);
     } catch (error) {
-      this.failure ??=
-        error instanceof Error && /^REPLICA_PAGES_(STALE|INVALID|IO(:[0-9]+)?)$/.test(error.message)
-          ? error
-          : new Error("REPLICA_PAGES_IO");
-      throw error;
+      this.fail(error);
     }
     if (block.length !== count * pageSize) throw new Error("REPLICA_PAGES_INVALID");
     if (!first) {

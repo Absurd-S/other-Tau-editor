@@ -562,6 +562,39 @@ it("在途读取遇到刚提交的本机捕获时，重新读取耐久输入且�
   expect(f.sync.status.retryAt).toBeUndefined();
 });
 
+it("原生先报待捕获而提交通知尚未到达时，从队列补跑一次，持续拒绝则退出", async () => {
+  const f = await setup();
+  await f.sync.syncNow();
+  const read = f.target.framesPage.bind(f.target);
+  let pending = false;
+  Object.assign(f.target, {
+    prepareLocal: async () => {
+      if (!pending) return;
+      pending = false;
+      f.target.write(db => db.exec("INSERT INTO folders(title)VALUES('durable')"));
+    },
+  });
+  let initial = true;
+  f.target.framesPage = after => {
+    if (initial) {
+      initial = false;
+      pending = true;
+      throw new Error("REPLICA_CAPTURE_PENDING: 先转换已提交的本机输入");
+    }
+    return read(after);
+  };
+  await f.sync.syncNow();
+  const frame = f.target.frames().at(-1)!;
+  const uploaded = f.objects.get(f.sync.eventsRoot + bytesHash(frame) + ".bin");
+  expect(uploaded && Buffer.from(uploaded)).toEqual(Buffer.from(frame));
+  let failures = 0;
+  f.target.framesPage = () => {
+    if (++failures > 2) throw new Error("待捕获反复重试");
+    throw new Error("REPLICA_CAPTURE_PENDING: 先转换已提交的本机输入");
+  };
+  await expect(f.sync.syncNow()).rejects.toThrow("REPLICA_CAPTURE_PENDING");
+});
+
 it("持续断线仅降级轮询，同一提供方不重绑，停止后旧回调不能唤醒", async () => {
   const f = await setup();
   f.state("connected");

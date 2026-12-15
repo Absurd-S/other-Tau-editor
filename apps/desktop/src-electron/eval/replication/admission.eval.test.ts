@@ -111,13 +111,37 @@ it("纯准入复用仍复核二进制与缺失依赖，回滚和替换校验器�
     reopened.prepare([])();
     const candidate = make();
     candidate.restore(reopened.snapshot());
+    const cold = make();
+    cold.restoreVerifiedImage(
+      JSON.parse(JSON.stringify(admissions.coverage(admissions.snapshot())))
+    );
+    db.exec("INSERT INTO originals VALUES('another',X'0001');UPDATE receipts SET target='another'");
+    cold.prepare([
+      { table: "originals", key: [sqlValue("another")] },
+      { table: "receipts", key: [sqlValue("receipt")] },
+    ])();
+    const resumed = make();
+    const updated = cold.coverage(cold.snapshot());
+    resumed.restoreVerifiedImage(updated);
+    const damaged = make();
+    damaged.restoreVerifiedImage([["receipts", ["invalid"]]]);
+    db.exec("UPDATE originals SET bytes=X'0002' WHERE id='another'");
+    for (const copy of [resumed, damaged])
+      expect(() => copy.prepare([{ table: "originals", key: [sqlValue("another")] }])).toThrow(
+        "原件或缺失依赖已经改变"
+      );
+    db.exec("UPDATE originals SET bytes=X'0001' WHERE id='another'");
     db.exec("INSERT INTO originals VALUES('blocked',X'00')");
+    expect(() => resumed.prepare([{ table: "originals", key: [sqlValue("blocked")] }])).toThrow(
+      "原件或缺失依赖已经改变"
+    );
     expect(() => candidate.prepare([{ table: "originals", key: [sqlValue("blocked")] }])).toThrow(
       "原件或缺失依赖已经改变"
     );
     expect(() => admissions.prepare([{ table: "originals", key: [sqlValue("blocked")] }])).toThrow(
       "原件或缺失依赖已经改变"
     );
+    db.exec("UPDATE receipts SET target='source';DELETE FROM originals WHERE id='another'");
     db.exec("DELETE FROM originals WHERE id='blocked';UPDATE receipts SET expected='\"0003\"'");
     expect(() => make().prepare()).toThrow("原件或缺失依赖已经改变");
     db.exec("UPDATE receipts SET expected='\"0001\"'");

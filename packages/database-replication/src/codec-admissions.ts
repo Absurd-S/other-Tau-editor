@@ -4,6 +4,7 @@ import { LocalRows, type LocalRowsOptions } from "./local-rows";
 import {
   canonicalJson,
   nativeValue,
+  readSqlValue,
   sqlValue,
   type ReplicaCodecs,
   type ReplicaSqlRow,
@@ -83,6 +84,7 @@ export class CodecRowAdmissions {
   private initialized = false;
   private shared?: { current: ReturnType<CodecRowAdmissions["snapshot"]> };
   private readonly unindexed = new Set<string>();
+  private readonly priorReads = new Map<string, ReadonlySet<string>>();
   private readonly validators: Map<string, NonNullable<ReplicaCodecs[string]["rowValidation"]>[]>;
   private readonly readStatements = new Map<string, Database.Statement>();
   constructor(
@@ -232,6 +234,12 @@ export class CodecRowAdmissions {
     const original = statement.get(...address.key.map(bound)) as
       | Record<string, NativeScalar>
       | undefined;
+    return this.validationRow(table, original);
+  }
+  private validationRow(
+    table: ReplicationProfile["tables"][number],
+    original?: Record<string, NativeScalar>
+  ) {
     const columns = table.columns
       .filter(column => !table.columnScopes[column.name])
       .map(column => column.name);
@@ -274,16 +282,91 @@ export class CodecRowAdmissions {
   get reusable() {
     return [...this.validators.values()].every(rules => rules.every(rule => rule.cacheable));
   }
+  private exactKey(address: ReplicaRowAddress) {
+    const table = this.profile.tables.find(t => t.name === address.table);
+    if (!table || table.primaryKey.length !== address.key.length || /\bCOLLATE\b/i.test(table.sql))
+      return false;
+    return table.primaryKey.every((name, i) => {
+      const type = table.columns.find(c => c.name === name)?.type.toUpperCase();
+      return (
+        (type === "INTEGER" && address.key[i].kind === "integer") ||
+        (type === "TEXT" && address.key[i].kind === "text")
+      );
+    });
+  }
   // 已核验的整库映像不携带内存依赖。首次改动被读取的表时，先补齐对应读取方的索引。
-  restoreVerifiedImage(): void {
+  restoreVerifiedImage(coverage?: unknown): void {
     this.invalidate();
     if (!this.reusable) return;
     for (const [owner, reads] of this.readOwners) if (reads.size) this.unindexed.add(owner);
     this.initialized = true;
+    if (!Array.isArray(coverage)) return;
+    // 仅从已核对完整映像及摘要的收据恢复。只证明哪些目标没被读过，命中仍须重建依赖。
+    try {
+      for (const pair of coverage) {
+        if (!Array.isArray(pair) || pair.length !== 2) throw new Error();
+        const [owner, targets] = pair;
+        if (!this.unindexed.has(owner) || this.priorReads.has(owner) || !Array.isArray(targets))
+          throw new Error();
+        const keys = new Set<string>();
+        for (const target of targets) {
+          if (typeof target !== "string") throw new Error();
+          const [table, values] = JSON.parse(target);
+          if (
+            !this.readOwners.get(owner)?.has(table) ||
+            !Array.isArray(values) ||
+            !this.exactKey({ table, key: values.map(readSqlValue) }) ||
+            addressKey({ table, key: values.map(readSqlValue) }) !== target
+          )
+            throw new Error();
+          keys.add(target);
+        }
+        this.priorReads.set(owner, keys);
+      }
+    } catch {
+      this.priorReads.clear();
+    }
+  }
+  coverage(index: ReturnType<CodecRowAdmissions["snapshot"]>) {
+    if (!index || index.checks.size > 32768) return;
+    const reads = new Map<string, Set<string>>();
+    for (const [owner, rules] of this.validators) {
+      if (
+        !this.readOwners.get(owner)?.size ||
+        (rules.length === 1 && (rules[0]?.readVariants?.lookup || rules[0]?.readChain))
+      )
+        continue;
+      if (!index.unindexed.has(owner) || index.priorReads.has(owner))
+        reads.set(owner, new Set(index.priorReads.get(owner)));
+    }
+    if (!reads.size) return;
+    // 重开后未重建的读取集合仍保留旧键；新增和改写的读取方由本次事务的完整记录补齐。
+    let budget = 128 * 1024;
+    for (const { address, reads: keys } of index.checks.values()) {
+      const targets = reads.get(address.table);
+      if (!targets) continue;
+      for (const key of keys) {
+        if (targets.has(key)) continue;
+        const [table, values] = JSON.parse(key);
+        if (!this.exactKey({ table, key: values })) {
+          reads.delete(address.table);
+          break;
+        }
+        budget -= key.length + 4;
+        if (budget < 0) return;
+        targets.add(key);
+      }
+    }
+    return [...reads].map(([owner, keys]) => [owner, [...keys]]);
   }
   snapshot() {
     return this.initialized && this.reusable
-      ? { checks: this.checks, dependents: this.dependents, unindexed: this.unindexed }
+      ? {
+          checks: this.checks,
+          dependents: this.dependents,
+          unindexed: this.unindexed,
+          priorReads: this.priorReads,
+        }
       : undefined;
   }
   // 同一资料库的另一观察只在接手续用时复制索引。当前观察修改索引前撤销借用。
@@ -300,6 +383,7 @@ export class CodecRowAdmissions {
     this.invalidate();
     if (!snapshot) return;
     for (const owner of snapshot.unindexed) this.unindexed.add(owner);
+    for (const [owner, targets] of snapshot.priorReads) this.priorReads.set(owner, targets);
     for (const [key, check] of snapshot.checks) this.checks.set(key, check);
     for (const [key, owners] of snapshot.dependents) this.dependents.set(key, new Set(owners));
     this.initialized = true;
@@ -308,6 +392,7 @@ export class CodecRowAdmissions {
     this.revoke();
     this.initialized = false;
     this.unindexed.clear();
+    this.priorReads.clear();
     this.checks.clear();
     this.dependents.clear();
   }
@@ -351,6 +436,8 @@ export class CodecRowAdmissions {
       : [...this.unindexed].filter(owner =>
           changes.some(change => {
             if (!this.readOwners.get(owner)?.has(change.table)) return false;
+            const prior = this.priorReads.get(owner);
+            if (prior && this.exactKey(change) && !prior.has(addressKey(change))) return false;
             const updated = change[updatedColumns];
             const stable = preserved?.get(change.table);
             if (!updated && !stable) return true;
@@ -367,46 +454,20 @@ export class CodecRowAdmissions {
               );
           })
         );
-    const indexed: string[] = [];
-    const targets = full ? undefined : new Set(changes.map(change => change.table));
-    for (const name of scan) {
-      const table = this.profile.tables.find(table => table.name === name);
-      if (!table) throw new Error("存储类型校验表缺失");
-      const subset =
-        (full ? undefined : this.affectedOwners(name, changes)) ?? this.ownerKeys(name, targets);
-      if (!subset) indexed.push(name);
-      const keys =
-        subset ??
-        (this.db
-          .prepare(`SELECT ${table.primaryKey.map(q).join(",")} FROM ${q(name)}`)
-          .safeIntegers(true)
-          .raw()
-          .iterate() as Iterable<NativeScalar[]>);
-      for (const row of keys) {
-        const address = { table: name, key: row.map(value => sqlValue(value)) };
-        affected.set(addressKey(address), address);
-      }
-    }
-    if (!full)
-      for (const address of changes) {
-        const key = addressKey(address);
-        if (this.validators.has(address.table)) affected.set(key, address);
-        for (const dependent of this.dependents.get(key) ?? []) {
-          const check = this.checks.get(dependent);
-          if (check) affected.set(dependent, check.address);
-        }
-      }
     const staged = new Map<
       string,
       { address: ReplicaRowAddress; reads: Set<string> } | undefined
     >();
-    for (const [key, address] of affected) {
-      const original = load(address);
+    const check = (
+      address: ReplicaRowAddress,
+      original: ReturnType<CodecRowAdmissions["read"]>
+    ) => {
+      const key = addressKey(address);
       const table = this.profile.tables.find(table => table.name === address.table)!;
       local ??= new LocalRows(this.db, this.profile, this.codecs, undefined, this.localScope);
       if (!original.exists || (original.native && local.isLocal(table, original.native))) {
         staged.set(key, undefined);
-        continue;
+        return;
       }
       const reads = new Set<string>();
       for (const rule of this.validators.get(address.table) ?? []) {
@@ -446,10 +507,57 @@ export class CodecRowAdmissions {
         if (key) memo.set(key, [...recorded.values()]);
       }
       staged.set(key, { address, reads });
+    };
+    const indexed: string[] = [];
+    const targets = full ? undefined : new Set(changes.map(change => change.table));
+    for (const name of scan) {
+      const table = this.profile.tables.find(table => table.name === name);
+      if (!table) throw new Error("存储类型校验表缺失");
+      const subset =
+        (full ? undefined : this.affectedOwners(name, changes)) ?? this.ownerKeys(name, targets);
+      if (!subset) {
+        indexed.push(name);
+        // 重开后没有持久依赖证据时，顺序读出完整行，避免每个主键再随机回表。
+        if (
+          !full &&
+          table.primaryKey.every(name => table.columns.find(c => c.name === name)?.notNull)
+        ) {
+          const rows = this.db.prepare(`SELECT * FROM ${q(name)}`).safeIntegers(true);
+          for (const row of rows.iterate() as Iterable<Record<string, NativeScalar>>) {
+            const key = table.primaryKey.map(column => sqlValue(row[column]));
+            check({ table: name, key }, this.validationRow(table, row));
+          }
+          continue;
+        }
+      }
+      const keys =
+        subset ??
+        (this.db
+          .prepare(`SELECT ${table.primaryKey.map(q).join(",")} FROM ${q(name)}`)
+          .safeIntegers(true)
+          .raw()
+          .iterate() as Iterable<NativeScalar[]>);
+      for (const row of keys) {
+        const address = { table: name, key: row.map(value => sqlValue(value)) };
+        affected.set(addressKey(address), address);
+      }
     }
+    if (!full)
+      for (const address of changes) {
+        const key = addressKey(address);
+        if (this.validators.has(address.table)) affected.set(key, address);
+        for (const dependent of this.dependents.get(key) ?? []) {
+          const check = this.checks.get(dependent);
+          if (check) affected.set(dependent, check.address);
+        }
+      }
+    for (const [key, address] of affected) if (!staged.has(key)) check(address, load(address));
     return () => {
       this.revoke();
-      for (const owner of indexed) this.unindexed.delete(owner);
+      for (const owner of indexed) {
+        this.unindexed.delete(owner);
+        this.priorReads.delete(owner);
+      }
       if (full) {
         this.checks.clear();
         this.dependents.clear();

@@ -1,6 +1,42 @@
 import type Database from "better-sqlite3";
-import type { ColumnDefinition, TableDefinition } from "@tau/db-schema/replication";
+import {
+  compileReplicationProfile,
+  type ColumnDefinition,
+  type ReplicationProfile,
+  type TableDefinition,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import { createHash } from "./crypto";
 export const quoteIdentifier = (value: string) => `"${value.replaceAll('"', '""')}"`;
+
+const compiled = new WeakMap<object, { input: string; profile: ReplicationProfile }>();
+
+// 捕获逆放前后与接收端都重读完整目录，只有编译器实际输入逐字相同时复用结果。
+export async function databaseProfile(
+  db: Database.Database,
+  policies: Readonly<Record<string, TablePolicy>>,
+  session?: object,
+  witness?: (bytes: Uint8Array) => void
+) {
+  const catalog = readReplicationCatalog(db);
+  const input = session ? JSON.stringify({ version: 1, catalog, policies }) : undefined;
+  if (session && input && !witness) {
+    const known = compiled.get(session);
+    if (known?.input === input) return structuredClone(known.profile);
+  }
+  const profile = await compileReplicationProfile(catalog, policies, async bytes => {
+    witness?.(bytes);
+    return createHash("sha256").update(bytes).digest("hex");
+  });
+  if (
+    session &&
+    input &&
+    input.length <= 2 * 1024 * 1024 &&
+    JSON.stringify(profile.definition) === input
+  )
+    compiled.set(session, { input, profile: structuredClone(profile) });
+  return profile;
+}
 
 export function readReplicationCatalog(db: Database.Database): TableDefinition[] {
   const tables = db

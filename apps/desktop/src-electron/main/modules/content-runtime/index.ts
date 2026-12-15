@@ -143,6 +143,7 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
   freezeWaiters = new Map<string, { id: string; resolve(): void }>();
 
   protected autoFlushInterval: ReturnType<typeof setInterval> | null = null;
+  private readonly localProjections = new Map<RuntimeSession, ReturnType<typeof setTimeout>>();
 
   private contentAgent?: ContentAgent;
 
@@ -468,6 +469,9 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
     this.contentAgent?.dispose();
     this.contentAgent = undefined;
     if (this.autoFlushInterval) clearInterval(this.autoFlushInterval);
+    this.autoFlushInterval = null;
+    for (const timer of this.localProjections.values()) clearTimeout(timer);
+    this.localProjections.clear();
     this.stopContentRetention?.();
     this.stopContentRetention = undefined;
     this.stopDocumentDrain?.();
@@ -718,6 +722,33 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
         });
   }
 
+  scheduleLocalProjection(session: RuntimeSession) {
+    if (!this.autoFlushInterval || session.info.mode !== "local") return;
+    clearTimeout(this.localProjections.get(session));
+    // 已持久化的输入停顿后尽早投影，连续输入和失败重试仍由周期任务兜底。
+    const timer = setTimeout(() => {
+      this.localProjections.delete(session);
+      if (
+        this.sessions.get(session.info.id) === session &&
+        session.info.mode === "local" &&
+        !this.draining.has(session) &&
+        !this.frozenForDownload.has(session) &&
+        !this.projecting.has(session)
+      )
+        this.flushProjection(session);
+    }, 160);
+    timer.unref();
+    this.localProjections.set(session, timer);
+  }
+
+  private flushProjection(session: RuntimeSession) {
+    if (session.projectionDirty && !session.info.leaving && session.info.status === "active")
+      void this.project(session).catch(error => {
+        session.info.error = error instanceof Error ? error.message : "本地保存失败";
+        this.changed(session);
+      });
+  }
+
   startAutoFlush() {
     this.autoFlushInterval = setInterval(() => {
       for (const session of this.sessions.values()) {
@@ -730,11 +761,7 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
             session.dirty = false;
             session.cacheWriteFailed = false;
           }
-          if (session.projectionDirty && !session.info.leaving && session.info.status === "active")
-            void this.project(session).catch(error => {
-              session.info.error = error instanceof Error ? error.message : "本地保存失败";
-              this.changed(session);
-            });
+          this.flushProjection(session);
         } catch (error) {
           reportContentSaveIssue(session, "checkpoint", error);
           session.info.error = error instanceof Error ? error.message : "本地保存失败";

@@ -56,6 +56,7 @@ export async function createMobileCapturePlanner(
       ? {
           check,
           yieldToHost,
+          onSettled: (token: string): void => planner.prepareBranch(token),
           receipts: createPageReceipts(options.storeOptions?.diagnostics),
           dailyReceiptScope:
             options.storeOptions?.verificationScopeKind === "business-day"
@@ -146,14 +147,11 @@ export async function createMobileCapturePlanner(
       }),
     check,
   };
-  return {
-    runtime,
+  const planner = new CapturedSourcePlanner(access, {
+    ...options,
     storeOptions,
-    planner: new CapturedSourcePlanner(access, {
-      ...options,
-      storeOptions,
-      configuration: frozen.configuration,
-      createDriver: image => runtime.open(image),
-    }),
-  };
+    configuration: frozen.configuration,
+    createDriver: image => runtime.open(image),
+  });
+  return { runtime, storeOptions, planner };
 }

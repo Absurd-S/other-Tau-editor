@@ -1,6 +1,5 @@
 import {
   canonicalJson,
-  compileReplicationProfile,
   REPLICA_METADATA,
   replicaMetadataPolicies,
   type ReplicaCodecs,
@@ -9,7 +8,7 @@ import {
 import type Database from "better-sqlite3";
 import { applyAllocatorSequences } from "./allocator-sequences";
 import { Buffer, isReplicaBytes } from "./bytes";
-import { readReplicationCatalog } from "./catalog";
+import { databaseProfile } from "./catalog";
 import { readReplicaDelta, type ReplicaChangesetSource, type ReplicaDeltaSpool } from "./changeset";
 import { createHash } from "./crypto";
 import { ReplicaDiagnostics } from "./diagnostics";
@@ -287,27 +286,35 @@ async function openObservation(
       canonicalJson(JSON.parse(saved)) !== canonicalJson(configuration)
     )
       throw new Error("原生捕获配置已变化");
-    initializeReplicaMetadata(driver.db);
+    if (!prior) initializeReplicaMetadata(driver.db);
     const needWitness = !driver.db
       .prepare("SELECT 1 FROM replica_schema_versions WHERE profile_hash=?")
       .get(configuration.profileHash);
     let witness: string | undefined;
-    const profile = await compileReplicationProfile(
-      readReplicationCatalog(driver.db),
-      { ...options.policies, ...replicaMetadataPolicies },
-      async bytes => {
-        if (needWitness) witness = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-        return hash(bytes);
-      }
-    );
-    access.check();
-    if (
-      profile.hash !== configuration.profileHash ||
-      profile.tables.some(table => !configuration.tables.includes(table.name))
-    )
-      throw new Error("原生捕获没有覆盖准确复制profile，原件保留");
+    const checkProfile = (profile: ReplicaStore["profile"]) => {
+      if (
+        profile.hash !== configuration.profileHash ||
+        profile.tables.some(table => !configuration.tables.includes(table.name))
+      )
+        throw new Error("原生捕获没有覆盖准确复制profile，原件保留");
+    };
+    // 已证明空队列的写前分支无需逆放，可直接核对下方开库读取的完整目录。
+    if (!prior || needWitness) {
+      const profile = await databaseProfile(
+        driver.db,
+        { ...options.policies, ...replicaMetadataPolicies },
+        driver.pages ? options.storeOptions?.pageSession : undefined,
+        needWitness
+          ? bytes => {
+              witness = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+            }
+          : undefined
+      );
+      access.check();
+      checkProfile(profile);
+    }
     const verifiedAt = Date.now();
-    let page = readBatchPage(driver, configuration, true);
+    let page = prior ? [] : readBatchPage(driver, configuration, true);
     const snapshotLast = prior ? "0" : page[0]!.id;
     let verifiedInverse = true;
     let slice = Date.now();
@@ -364,6 +371,7 @@ async function openObservation(
       { ...options.storeOptions, projector: undefined }
     );
     access.check();
+    checkProfile(store.profile);
     const readyAt = Date.now();
     if (readyAt - started >= 500)
       options.storeOptions?.diagnostics?.emit("capture", "summary", {
@@ -420,6 +428,8 @@ export class CapturedSourcePlanner {
   #observation: CapturedObservation | undefined;
   #queue: Promise<unknown> = Promise.resolve();
   #closing = false;
+  #warmTimer?: ReturnType<typeof setTimeout>;
+  #warmed = false;
   #snapshots = 0;
   #reuses = 0;
   #tails = 0;
@@ -484,8 +494,57 @@ export class CapturedSourcePlanner {
   }
   async close(): Promise<void> {
     this.#closing = true;
+    clearTimeout(this.#warmTimer);
     await this.#queue;
     this.discard();
+  }
+  /** 只从已协调的接收副本分支一次。不给启动加等待，也不访问原生队列或提交任何数据。 */
+  prepareBranch(token: string): void {
+    const session = this.options.storeOptions?.pageSession;
+    if (
+      this.#closing ||
+      this.#warmed ||
+      this.#observation ||
+      !session ||
+      !this.access.localInverse ||
+      !this.access.openSnapshot
+    )
+      return;
+    clearTimeout(this.#warmTimer);
+    this.#warmTimer = setTimeout(() => {
+      this.#queue = this.#queue
+        .then(async () => {
+          if (this.#closing || this.#observation || this.#warmed) return;
+          this.check();
+          const driver = ReplicaStore.forkCaptureSource(session, token);
+          if (!driver) return;
+          this.#warmed = true;
+          const started = Date.now();
+          const observed = await openObservation(this.access, this.options, {
+            driver,
+            stamp: token,
+          });
+          if (!observed) return;
+          try {
+            this.check();
+            if (driver.takeDelta().length || observed.store.verifiedPageToken !== token) return;
+            driver.stopDelta();
+            observed.delta = false;
+            observed.store.restorePageFacts(token);
+            if (observed.store.verifiedPageToken === token) this.#observation = observed;
+          } finally {
+            if (this.#observation !== observed) observed.store.close();
+          }
+          this.#trace.emit("capture", "summary", {
+            step: "worker-open",
+            role: "candidate",
+            durationMs: Date.now() - started,
+          });
+        })
+        .catch(error => {
+          if (!this.#closing) this.#trace.changed("capture", "stale", { role: "candidate" }, error);
+        });
+    }, 350);
   }
   convert(previous?: string): Promise<CapturedSourceResult> {
     const task = this.#queue.then(() => this.run(previous));

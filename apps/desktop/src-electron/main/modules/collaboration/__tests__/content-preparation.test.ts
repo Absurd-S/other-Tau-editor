@@ -21,6 +21,7 @@ import { ContentDocumentStateTable } from "../../tables/content-document-state";
 import { ContentDocumentIntents } from "../../tables/content-document-intents";
 import ContentTable from "../../tables/content";
 import { LibraryHistory } from "../../content-runtime/library-history";
+import { decodeHistoryPayload } from "../../history-payload";
 import { ensureMainSchema } from "../../main-schema";
 import ArticleTable from "../../tables/article";
 import PluginDataTable from "../../tables/plugin-data";
@@ -919,18 +920,27 @@ it.runIf(process.env.TAU_CONTENT_STRESS === "1")(
     );
     const history = new LibraryHistory(f.db);
     let replayed = 0;
-    const archiveSql =
-      "SELECT sequence,version_key,json_extract(previous_id,'$[1]') AS previous_key,json_extract(target_id,'$[1]') AS target_key,checkpoint,metadata,state FROM content_history_versions WHERE document_id=? ORDER BY sequence";
+    // 两个独立库的后台压缩进度可能不同，逐版核对元数据和校验解码后的完整原件。
+    const archive = (db: Database.Database, documentId: string) =>
+      db
+        .prepare<
+          [string],
+          { sequence: number; version_key: string; payload_codec: string; state: Buffer }
+        >(
+          "SELECT sequence,version_key,json_extract(previous_id,'$[1]') AS previous_key,json_extract(target_id,'$[1]') AS target_key,checkpoint,metadata,payload_codec,state,retired FROM content_history_versions WHERE document_id=? ORDER BY sequence"
+        )
+        .all(documentId)
+        .map(({ payload_codec, state, ...row }) => ({
+          ...row,
+          state: decodeHistoryPayload(payload_codec, state),
+        }));
     for (const id of ids) {
       const documentId = `cold-${id}`,
         checkpoint = must(ContentDocumentStateTable.read(f.db, id), "最终检查点"),
-        rows = f.db.prepare(archiveSql).all(documentId) as {
-          sequence: number;
-          version_key: string;
-        }[];
+        rows = archive(f.db, documentId);
       expect(rows.length).toBeGreaterThan(1);
       expect(ContentDocumentStateTable.read(peer, id)).toEqual(checkpoint);
-      expect(peer.prepare(archiveSql).all(documentId)).toEqual(rows);
+      expect(archive(peer, documentId)).toEqual(rows);
       expect(ContentDocumentIntents.read(f.db, id)).toEqual([]);
       expect(ContentDocumentIntents.read(peer, id)).toEqual([]);
       for (const row of rows) {
@@ -956,7 +966,7 @@ it.runIf(process.env.TAU_CONTENT_STRESS === "1")(
         stateHash: checkpoint.hash,
         pending: false,
       });
-      expect(f.db.prepare(archiveSql).all(documentId)).toEqual(rows);
+      expect(archive(f.db, documentId)).toEqual(rows);
     }
     expect(replayed).toBe(expected.size);
     for (const db of [f.db, peer]) {

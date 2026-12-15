@@ -206,19 +206,26 @@ export function readReplicaInputs(
             for (const item of valueReferences(field)) reference(item.target);
       }
     }
+    // 普通追加只需确认原件存在并已应用。迟到窗口还须逐条核对时钟。
+    const clocks = !!selection || (!!window && !window.sparse);
     const status = db.prepare(
-      "SELECT a.status,e.lamport FROM replica_applications a JOIN replica_events e ON e.id=a.event_id WHERE e.id=?"
+      `SELECT a.event_id AS id${clocks ? ",e.lamport" : ""}
+       FROM json_each(?) d CROSS JOIN replica_applications a ON a.event_id=d.value
+       CROSS JOIN replica_events e ON e.id=a.event_id WHERE a.status='applied'`
     );
-    for (const [dependency, dependentClock] of dependencies) {
-      if (selected.has(dependency)) continue;
-      const row = status.get(dependency) as { status: string; lamport: bigint } | undefined;
-      if (selection && row?.status === "applied" && row.lamport >= dependentClock)
-        return allEvents("dependency-clock");
-      if (
-        row?.status === "applied" &&
-        (!window || row.lamport <= window.beforeClock || window.sparse)
-      )
-        knownApplied.add(dependency);
+    const ids = [...dependencies.keys()].filter(id => !selected.has(id));
+    for (let offset = 0; offset < ids.length; offset += 256) {
+      const rows = status.all(JSON.stringify(ids.slice(offset, offset + 256))) as {
+        id: string;
+        lamport: bigint;
+      }[];
+      for (const row of rows) {
+        const dependentClock = dependencies.get(row.id);
+        if (dependentClock === undefined || selected.has(row.id))
+          throw new Error("复制依赖地址无效");
+        if (selection && row.lamport >= dependentClock) return allEvents("dependency-clock");
+        if (!window || window.sparse || row.lamport <= window.beforeClock) knownApplied.add(row.id);
+      }
     }
   }
   const quarantined = pending.flatMap((row, index) =>

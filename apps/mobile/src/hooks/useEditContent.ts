@@ -216,7 +216,7 @@ export function useEditContent(
     },
     {
       // 停笔后尽快保存，长时间连续输入仍按原先的最长间隔落库。
-      wait: options?.wait ?? 300,
+      wait: options?.wait ?? 160,
       maxWait: options?.wait ?? 1000,
       leading: false,
       trailing: true,

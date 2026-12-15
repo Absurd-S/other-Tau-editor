@@ -899,9 +899,27 @@ mod tests {
             .is_err()
         );
         assert_eq!(run(request(&opened, "today", true))["status"], "saved");
+        db.execute_batch("UPDATE facts SET value='second'").unwrap();
+        let opened = open();
+        let advanced = run(request(&opened, "today", true));
+        let checked = run(request(&opened, "today", false));
+        assert_eq!(advanced["status"], "saved");
+        assert_eq!(checked["status"], "hit");
+        assert!(advanced["bytes"].as_u64().unwrap() < checked["bytes"].as_u64().unwrap());
         db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         assert_eq!(run(request(&opened, "today", false))["status"], "hit");
         assert_eq!(run(request(&opened, "tomorrow", false))["status"], "miss");
+        let cold = open();
+        let cold_id = cold["id"].as_str().unwrap();
+        assert_eq!(run(request(&cold, "today", false))["status"], "hit");
+        let root_page: u32 = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name='facts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let original = pages::read("main", cold_id, root_page, 1).unwrap();
         let mutating = std::cell::Cell::new(false);
         let changed = receipt::run(request(&opened, "today", true), "main", &folder, || {
             if mutating.replace(true) {
@@ -910,6 +928,15 @@ mod tests {
             Ok(&db)
         });
         assert!(changed.is_err());
+        assert_eq!(
+            pages::read("main", cold_id, root_page, 1).unwrap(),
+            original
+        );
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        assert_eq!(
+            pages::read("main", cold_id, root_page, 1).unwrap_err(),
+            "REPLICA_PAGES_STALE"
+        );
         let next = open();
         assert_eq!(run(request(&next, "today", false))["status"], "miss");
         assert_eq!(run(request(&next, "today", true))["status"], "saved");
@@ -1061,6 +1088,21 @@ mod tests {
             .unwrap();
         let bytes = pages::read("main", id, root, 1).unwrap();
         assert!(bytes.windows(6).any(|part| part == b"in wal"));
+        let scatter = |owner, numbers: &[u32]| {
+            pages::respond(
+                owner,
+                tauri::http::Request::builder()
+                    .header("x-tau-pages", json!([id, numbers]).to_string())
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+        };
+        let combined = scatter("main", &[root, 1]);
+        assert_eq!(combined.status(), 200);
+        assert_eq!(&combined.body()[..bytes.len()], bytes.as_slice());
+        assert!(combined.body()[bytes.len()..].starts_with(b"SQLite format 3"));
+        assert_eq!(scatter("other", &[root, 1]).status(), 400);
+        assert_eq!(scatter("main", &[root, 0]).status(), 400);
         assert!(pages::read("other", id, root, 1).is_err());
         assert!(pages::read("main", id, 0, 1).is_err());
         assert!(pages::read("main", id, 1, u32::MAX).is_err());
@@ -1075,6 +1117,7 @@ mod tests {
             pages::read("main", id, root, 1).unwrap_err(),
             "REPLICA_PAGES_STALE"
         );
+        assert_eq!(scatter("main", &[root, 1]).status(), 409);
         release(&ReleaseRequest {
             scope: scope.clone(),
             id: Some(id.to_owned()),

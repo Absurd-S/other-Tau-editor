@@ -990,6 +990,7 @@ export class AutomaticReplicaSync {
           // 移动端的轮次标记也在串行工作线程中排队，可能等到前一笔捕获完成。
           await this.observe("round-setup", () => this.endpoint.setDiagnosticRound?.(round));
           await this.once(local !== undefined);
+          retriedCapture = false;
           if (this.#running && this.#transfers.size) this.#lastSyncedAt = Date.now();
         } catch (error) {
           roundError = error instanceof Error ? error : new Error(String(error));
@@ -1004,17 +1005,19 @@ export class AutomaticReplicaSync {
               continue;
             }
           }
-          // 在途查询或安装遇到新捕获时，从耐久输入补跑一次。提交结果未知仍按原路径保留。
+          // 原生可能先报队列非空，业务提交通知稍后才到。仅明确的待捕获拒绝可从耐久输入补跑一次。
           if (
             !retriedCapture &&
-            this.#dirty &&
-            this.#localQueuedAt !== undefined &&
+            (this.endpoint.prepareLocal || (this.#dirty && this.#localQueuedAt !== undefined)) &&
             this.#running &&
             this.#configuration.autoSyncEnabled &&
             error !== this.#replayError &&
-            roundError.message.startsWith("REPLICA_CAPTURE_PENDING:")
+            /^(?:Error: )?REPLICA_CAPTURE_PENDING:/.test(roundError.message)
           ) {
             retriedCapture = true;
+            this.#localQueuedAt ??= Date.now();
+            this.#dirty = true;
+            if (trigger === "manual" || this.#trigger === "follow-up") this.#trigger = trigger;
             continue;
           }
           if (error !== this.#replayError) this.#replayError = undefined;

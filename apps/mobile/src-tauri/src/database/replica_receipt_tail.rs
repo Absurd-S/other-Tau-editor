@@ -43,6 +43,7 @@ pub(super) fn activate(db: &Connection, anchor: &Path, revision: i64) {
 
 pub(crate) struct Pending {
     anchor: PathBuf,
+    first_write: Option<String>,
     old: Connection,
     size: usize,
     before: u32,
@@ -59,7 +60,7 @@ fn page(db: &Connection, number: u32, size: usize) -> Option<Hash> {
 }
 
 // 只读事务固定写前版本。它必须在业务 COMMIT 返回后立即释放，不能由文件写队列持有。
-pub(crate) fn pin(db: &Connection) -> Option<Pending> {
+pub(crate) fn pin(db: &Connection, stamp: &str) -> Option<Pending> {
     let (anchor, revision) = ANCHORS.lock().ok()?.get(Path::new(db.path()?))?.clone();
     // 安装或队列转换已推进物化修订时，继续给旧锚点记页差没有收益。
     if db
@@ -92,6 +93,7 @@ pub(crate) fn pin(db: &Connection) -> Option<Pending> {
     let before = page_count(&old)?;
     Some(Pending {
         anchor,
+        first_write: super::verified::before_first_write(stamp),
         old,
         size,
         before,
@@ -205,6 +207,9 @@ impl Pending {
         verify_file(db).ok()?;
         if replica_commit::token(db).ok()? != expected {
             return None;
+        }
+        if let Some(stamp) = &self.first_write {
+            super::verified::after_first_write(&current, stamp);
         }
         drop(current);
         drop(self.old);

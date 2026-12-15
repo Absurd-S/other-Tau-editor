@@ -90,7 +90,8 @@ export function createReplicaConstraintScope(profile: ReplicationProfile) {
   }
   const collect = (
     changes: readonly ReplicaRowAddress[],
-    preserved?: ReadonlyMap<string, ReadonlySet<string>>
+    preserved?: ReadonlyMap<string, ReadonlySet<string>>,
+    additions?: ReadonlySet<string>
   ) => {
     const rows = new Map<string, (readonly SqlValue[])[]>();
     for (const change of changes) {
@@ -102,7 +103,8 @@ export function createReplicaConstraintScope(profile: ReplicationProfile) {
     // 约束只读取直接目标；实际改写的依赖行已经进入 changed。
     const affected = new Set(changed);
     for (const target of changed) {
-      if (preserved?.has(target)) continue;
+      // 在已核验的写前库中，纯新增不会使既有必需目标消失。新增行自身仍须核对所有约束。
+      if (preserved?.has(target) || (additions?.has(target) && inputs.get(target))) continue;
       for (const owner of dependents.get(target) ?? []) {
         affected.add(owner);
         rows.delete(owner);
@@ -110,8 +112,16 @@ export function createReplicaConstraintScope(profile: ReplicationProfile) {
     }
     return { tables: affected, rows, preserved };
   };
-  return (changes: readonly ReplicaRowAddress[], mirror?: ReplicaDriver) => {
-    const scope = collect(changes);
+  return (
+    changes: readonly ReplicaRowAddress[],
+    mirror?: ReplicaDriver,
+    captured?: readonly CapturedRow[]
+  ) => {
+    const additions = captured && new Set(captured.map(row => row.table));
+    if (captured)
+      for (const row of captured)
+        if (row.operation !== "insert" || row.retained) additions?.delete(row.table);
+    const scope = collect(changes, undefined, additions);
     const verify = mirror
       ? preparePageReferenceTargets(mirror.db, profile, changes, inputs)
       : undefined;

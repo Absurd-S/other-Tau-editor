@@ -21,6 +21,97 @@ type ReceiptPort = (
   save?: string
 ) => Promise<{ status: "saved" | "hit" | "miss" | "stale"; material?: string }>;
 const receiptPorts = new WeakMap<object, ReceiptPort>();
+const pageHints = new WeakMap<WasmReplicaRuntime, { scope: string; numbers: Set<number> }>();
+
+// 只记页号，历史租约的任何字节都不能进入新快照。命中提示后按历史访问顺序合并离散读取。
+function pageReadAhead(
+  runtime: WasmReplicaRuntime,
+  scope: MobileCaptureScope,
+  pageSize: number,
+  pages: number
+) {
+  const key = JSON.stringify([scope, pageSize]);
+  let history = pageHints.get(runtime);
+  if (history?.scope !== key) {
+    history = { scope: key, numbers: new Set() };
+    pageHints.set(runtime, history);
+  }
+  const { numbers } = history;
+  const width = Math.min(128, (256 * 1024) / pageSize);
+  const limit = 8192;
+  const blocks = new Map<number, readonly number[]>();
+  const siblings = new Map<number, readonly number[]>();
+  const visited = new Set<number>();
+  const plan = () => {
+    blocks.clear();
+    const prior = [...numbers].filter(n => n <= pages);
+    for (let i = 0; i < prior.length; i += width) {
+      const group = prior.slice(i, i + width);
+      for (const n of group) blocks.set(n, group);
+    }
+  };
+  plan();
+  const remember = (number: number) => {
+    if (number * pageSize <= 256 * 1024) return;
+    numbers.delete(number);
+    numbers.add(number);
+    if (numbers.size > limit) {
+      const first = numbers.keys().next();
+      if (!first.done) numbers.delete(first.value);
+    }
+  };
+  return {
+    accessed(number: number, bytes: Uint8Array) {
+      remember(number);
+      // 首次访问还没有提示。内部页只提供相邻子页号，所有数据仍由原租约按页返回。
+      if ((bytes[0] !== 2 && bytes[0] !== 5) || visited.has(number) || visited.size >= 512) return;
+      visited.add(number);
+      const page = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+      const count = page.getUint16(3);
+      const end = 12 + 2 * count;
+      if (count < 3 || end > pageSize || siblings.size + count + 1 > limit) return;
+      const children: number[] = [];
+      for (let i = 0; i <= count; i++) {
+        const offset = i === count ? 8 : page.getUint16(12 + i * 2);
+        if (offset + 4 > pageSize || (i < count && offset < end)) return;
+        const child = page.getUint32(offset);
+        if (child < 2 || child > pages || child === number) return;
+        if (child * pageSize > 256 * 1024 && !blocks.has(child)) children.push(child);
+      }
+      const batch = Math.min(32, width);
+      for (let i = 0; i < children.length; i += batch) {
+        const group = children.slice(i, i + batch);
+        if (group.length < 2 || group.every((n, j) => n === group[0] + j)) continue;
+        for (const n of group) siblings.set(n, group);
+      }
+    },
+    take(number: number) {
+      const hints = blocks.has(number) ? blocks : siblings;
+      const block = hints.get(number);
+      if (!block) return;
+      for (const n of block) hints.delete(n);
+      return [number, ...block.filter(n => n !== number)];
+    },
+    restore(material: string) {
+      try {
+        const prior: unknown = JSON.parse(material)?.readAhead;
+        if (!Array.isArray(prior) || prior.length > limit) return;
+        for (const n of prior)
+          if (Number.isSafeInteger(n) && n > (256 * 1024) / pageSize && n <= pages) remember(n);
+        plan();
+      } catch {
+        // 回执正文仍由事实核验方独立校验。
+      }
+    },
+    include(material: string) {
+      if (!numbers.size || material.length > 448 * 1024) return material;
+      const data = JSON.parse(material);
+      if (!data || typeof data !== "object" || Array.isArray(data)) return material;
+      const next = JSON.stringify({ ...data, readAhead: [...numbers] });
+      return new TextEncoder().encode(next).length <= 512 * 1024 ? next : material;
+    },
+  };
+}
 
 // 同一会话只保留最新的已确认提交，摘要工作不占用规划队列。
 export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
@@ -151,6 +242,7 @@ async function openPageLease(
       pageSize: number;
       pages: number;
       receipt?: boolean;
+      scatter?: boolean;
       stamp: string;
     }>("replica_snapshot_open", { payload: { scope: frozen, purpose } }),
     "replica_snapshot_open"
@@ -218,9 +310,10 @@ export async function openMobileReplicaFileSnapshot(
     file = await overlay(purpose);
     check();
     let stale = false;
-    const read = (first: number, count: number) => {
+    const hints = lease.scatter ? pageReadAhead(runtime, frozen, pageSize, pages) : undefined;
+    const read = (first: number, count: number, scatter?: readonly number[]) => {
       if (stale || closed) throw new Error("REPLICA_PAGES_STALE");
-      if (count && (first + count - 1) * pageSize <= length)
+      if (!scatter && count && (first + count - 1) * pageSize <= length)
         return new Uint8Array(
           initial.subarray((first - 1) * pageSize, (first + count - 1) * pageSize)
         );
@@ -228,7 +321,10 @@ export async function openMobileReplicaFileSnapshot(
       xhr.open("GET", url, false);
       xhr.responseType = "arraybuffer";
       xhr.timeout = 15000;
-      xhr.setRequestHeader("x-tau-pages", JSON.stringify([id, first, count]));
+      xhr.setRequestHeader(
+        "x-tau-pages",
+        JSON.stringify(scatter ? [id, scatter] : [id, first, count])
+      );
       try {
         xhr.send();
       } catch (cause) {
@@ -254,6 +350,11 @@ export async function openMobileReplicaFileSnapshot(
         pageSize,
         pages,
         read,
+        accessed: hints?.accessed,
+        readAhead(number) {
+          const numbers = hints?.take(number);
+          if (numbers) return { numbers, bytes: read(number, numbers.length, numbers) };
+        },
         close,
         valid() {
           if (stale || closed) return false;
@@ -275,14 +376,23 @@ export async function openMobileReplicaFileSnapshot(
           const command = "replica_snapshot_receipt";
           return trackLibraryRequest(
             transport<Awaited<ReturnType<ReceiptPort>>>(command, {
-              payload: { scope: frozen, id, expected, context, save },
+              payload: {
+                scope: frozen,
+                id,
+                expected,
+                context,
+                save: save && hints ? hints.include(save) : save,
+              },
             }),
             command
           );
         };
         if (save === undefined || (purpose === "receive" && !closed)) {
           if (closed) throw new Error("REPLICA_PAGES_STALE");
-          return run(id);
+          const reply = await run(id);
+          if (reply.status === "hit" && typeof reply.material === "string")
+            hints?.restore(reply.material);
+          return reply;
         }
         // 捕获租约只证明写前状态。签发时重新核实队列已空、主库身份与提交水位。
         const current = await openPageLease(frozen, "receive", transport);
