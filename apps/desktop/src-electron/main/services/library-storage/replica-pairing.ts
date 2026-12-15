@@ -11,6 +11,10 @@ import {
   type ReplicaLibraryPairingRequest,
 } from "@tau/database-replication/main/library-pairing";
 import {
+  activationDiagnostics,
+  traceActivation,
+} from "../../modules/database-replication/activation-diagnostics";
+import {
   desktopReplicaPairings,
   desktopReplicaRegistrations,
 } from "../../modules/database-replication/registration-storage";
@@ -162,10 +166,17 @@ export async function continueDesktopReplicaPairing(event: PairingEvent, id: str
       });
       let failure: unknown;
       try {
-        await installDesktopReplicaLibrary({
-          ...options(request),
-          checkpointProvider: provider,
-          onProgress,
+        await traceActivation(request.id, "join", async () => {
+          const trace = activationDiagnostics();
+          trace?.registered(pairing.sourceId, pairing.epoch);
+          await installDesktopReplicaLibrary({
+            ...options(request),
+            checkpointProvider: provider,
+            onProgress(progress) {
+              trace?.worker(progress);
+              onProgress(progress);
+            },
+          });
         });
       } catch (error) {
         failure = error;

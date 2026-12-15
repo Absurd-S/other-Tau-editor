@@ -4,13 +4,18 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { canonicalJson, type TableDefinition, type TablePolicy } from "@tau/db-schema/replication";
 import {
+  assertMainReplicaRegistration,
   mainReplicaLibraryRequest,
+  observeMainReplicaRegistration,
+  requestMainReplicaRegistrationObservation,
   type MainReplicaEnrollment,
   type ReplicaLibraryRequest,
 } from "@tau/database-replication/main/registration";
-import type { ReplicaRegistrations } from "@tau/database-replication/registration";
+import type {
+  ReplicaRegistration,
+  ReplicaRegistrations,
+} from "@tau/database-replication/registration";
 import { replicaSchemaCookieMatches } from "@tau/database-replication/metadata-maintenance";
-import { requestDesktopReplicaRegistration } from "../../modules/database-replication/registration";
 import { assertCurrentMainSchema, initializeReplicaMainSchema } from "../../modules/main-schema";
 import { isMissingFile } from "./error";
 import {
@@ -107,7 +112,7 @@ type CandidateOperation<T> = (
   prepared: {
     candidate: ReplicaLibraryRequest;
     directory: string;
-    registration: Awaited<ReturnType<typeof requestDesktopReplicaRegistration>>;
+    registration: ReplicaRegistration;
   },
   database: Database.Database,
   check: () => void
@@ -229,14 +234,6 @@ async function prepareCandidate<T>(
         throw new Error("DATABASE_REPLACED: 原候选代次已变化，原资料与队列保留");
     }
     await claimOwnership(candidate, "schema.ready", request.id);
-    const registration = await requestDesktopReplicaRegistration({
-      database: db,
-      generation: request.id,
-      enrollment: input.enrollment,
-      registrations: input.registrations,
-      check: input.check,
-      policies: input.policies,
-    });
     const schemaCookie = String(db.pragma("schema_version", { simple: true }));
     const check = () => {
       input.check();
@@ -278,6 +275,16 @@ async function prepareCandidate<T>(
         throw new Error("DATABASE_REPLACED: 原候选代次已变化");
     };
     check();
+    // 候选库只需按配对资料登记，工作线程不能加载主进程的旧库准备逻辑。
+    const registration = await requestMainReplicaRegistrationObservation(
+      observeMainReplicaRegistration(db, request.id),
+      input.registrations,
+      input.enrollment,
+      input.policies,
+      check
+    );
+    check();
+    assertMainReplicaRegistration(db, registration);
     return await apply({ candidate: request, directory: candidate, registration }, db, check);
   } finally {
     db.close();

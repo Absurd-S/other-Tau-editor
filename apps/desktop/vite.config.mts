@@ -73,6 +73,27 @@ const embedpdfDedupePlugin = (target: "renderer" | "main"): Plugin => ({
   },
 });
 
+// 配对曾通过共享分块加载主进程的安全存储，导致安装包中的工作线程启动失败。
+const replicaWorkerGuard = {
+  name: "assert-replica-worker-imports",
+  generateBundle(_, bundle) {
+    const entries = Object.values(bundle).filter(
+      chunk => chunk.type === "chunk" && chunk.isEntry && /^replica-.*-worker$/.test(chunk.name)
+    );
+    if (!entries.length) throw new Error("未找到增量同步工作线程入口");
+    const paths = new Map(entries.map(entry => [entry.fileName, entry.fileName]));
+    for (const [file, chain] of paths) {
+      const chunk = bundle[file];
+      if (chunk?.type !== "chunk") continue;
+      for (const dependency of [...chunk.imports, ...chunk.dynamicImports]) {
+        if (dependency === "electron" || dependency.startsWith("electron/"))
+          throw new Error(`增量同步工作线程依赖 Electron：${chain} → ${dependency}`);
+        if (!paths.has(dependency)) paths.set(dependency, `${chain} → ${dependency}`);
+      }
+    }
+  },
+} satisfies Plugin;
+
 /** 产物级哨兵：主进程侧 chunk 禁含渲染侧动画库特征，防止依赖泄漏再次静默发生 */
 const rendererLibGuard = (distDir: string) => ({
   name: "assert-no-renderer-libs",
@@ -218,6 +239,7 @@ export default defineConfig(({ mode, command }) => {
                     sourcemap: perfBuild ? "hidden" : false,
                   }),
                   ...(perfBuild ? [perfSymbolsPlugin(perfBuild, "main")] : []),
+                  replicaWorkerGuard,
                   rendererLibGuard("dist-electron/main"),
                   {
                     name: "copy-tailwind-runtime-worker",
