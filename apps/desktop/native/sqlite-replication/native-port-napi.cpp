@@ -218,6 +218,23 @@ NODE_METHOD(Database::JS_tauSync) {
 	REQUIRE_DATABASE_NOT_BUSY(db->GetState());
 	REQUIRE_DATABASE_NO_ITERATORS_UNLESS_UNSAFE(db->GetState());
 	std::string action = command.Utf8Value();
+	if (action == "memory") {
+		auto result = Napi::Object::New(env);
+		auto measure = [&](const char* key, int counter) {
+			sqlite3_int64 value = 0, peak = 0;
+			if (sqlite3_db_status64(db->db_handle, counter, &value, &peak, 0) == SQLITE_OK)
+				result.Set(key, Napi::Number::New(env, static_cast<double>(value)));
+		};
+		measure("cacheBytes", SQLITE_DBSTATUS_CACHE_USED);
+		measure("schemaBytes", SQLITE_DBSTATUS_SCHEMA_USED);
+		measure("statementBytes", SQLITE_DBSTATUS_STMT_USED);
+		measure("tempSpillBytes", SQLITE_DBSTATUS_TEMPBUF_SPILL);
+		const auto capture = db->tau_session ? sqlite3session_memory_used(db->tau_session) : 0;
+		const auto delta = db->tau_delta ? sqlite3session_memory_used(db->tau_delta) : 0;
+		result.Set("sessionBytes", Napi::Number::New(env, static_cast<double>(capture + delta)));
+		result.Set("diffBytes", Napi::Number::New(env, db->tau_diff_image.capacity()));
+		return result;
+	}
 	if (action == "copyFactTable") {
 		if (!info[1].IsObject() || !IsInstanceOf<Database>(env, info[1]) || !info[2].IsString())
 			return ThrowTypeError(env, "Expected fact mirror and table name");
@@ -369,9 +386,9 @@ NODE_METHOD(Database::JS_tauSync) {
 			if (name.empty() || name.find('\0')!=std::string::npos) return ThrowTypeError(env,"Invalid diff table name");
 			names.push_back(name);
 		}
-		db->tau_diff_image.assign(before.Data(),before.Data()+before.Length());
 		int status=sqlite3_exec(db->db_handle,"ATTACH ':memory:' AS replica_before",nullptr,nullptr,nullptr);
 		if (status!=SQLITE_OK) return TauSync::Fail(env,db,status);
+		db->tau_diff_image.assign(before.Data(),before.Data()+before.Length());
 		db->tau_diff_attached=true;
 		status=sqlite3_deserialize(db->db_handle,"replica_before",reinterpret_cast<unsigned char*>(db->tau_diff_image.data()),before.Length(),before.Length(),SQLITE_DESERIALIZE_READONLY);
 		sqlite3_session* session=nullptr;
@@ -397,7 +414,11 @@ NODE_METHOD(Database::JS_tauSync) {
 		}
 		if (session) sqlite3session_delete(session);
 		int detached=sqlite3_exec(db->db_handle,"DETACH replica_before",nullptr,nullptr,nullptr);
-		if (detached==SQLITE_OK) {db->tau_diff_attached=false; db->tau_diff_image.clear();}
+		if (detached==SQLITE_OK) {
+			db->tau_diff_attached=false;
+			// SQLite no longer borrows this image. Do not retain its capacity on the connection.
+			std::vector<char>().swap(db->tau_diff_image);
+		}
 		if (status==SQLITE_OK) status=detached;
 		if (env.IsExceptionPending()) { sqlite3_free(bytes); return env.Undefined(); }
 		if (status!=SQLITE_OK) {sqlite3_free(bytes); return TauSync::Fail(env,db,status);}

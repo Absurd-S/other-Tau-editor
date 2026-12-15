@@ -1,3 +1,13 @@
+import { resourceReport } from "./database-replication/resource-diagnostics";
+import { startStallMonitor, stallReport } from "../services/perf-stall";
+import {
+  memorySample,
+  recordMemory,
+  replicaMemoryReport,
+  setMemoryLogger,
+  observeWorkerHeaps,
+  sampleWorkerHeaps,
+} from "../services/replica-memory";
 import { ipcMain, app, BrowserWindow, shell, type WebContents } from "electron";
 import { monitorEventLoopDelay, type IntervalHistogram } from "node:perf_hooks";
 import { cpus, release } from "node:os";
@@ -152,6 +162,8 @@ function sample() {
     });
     histogram.reset();
   }
+  sampleWorkerHeaps();
+  recordMemory(memorySample("main", "periodic"));
   const memory = process.memoryUsage();
   recordPerf({
     t,
@@ -161,6 +173,7 @@ function sample() {
       totalMB: memory.heapTotal / 1024 / 1024,
       rssMB: memory.rss / 1024 / 1024,
       externalMB: memory.external / 1024 / 1024,
+      arrayBuffersMB: memory.arrayBuffers / 1024 / 1024,
     },
   });
   const identities = windows();
@@ -234,6 +247,7 @@ export async function buildSnapshot() {
       return incidentReport(current.incidents, perfDiagnostics.sessionId, 1);
     });
   const selected = saved.incidents;
+  recordMemory(memorySample("main", "feedback"));
   return {
     schemaVersion: 2,
     meta: {
@@ -251,7 +265,12 @@ export async function buildSnapshot() {
       cpuBasis: "machine-and-single-core",
       eventLoopResolutionMs: EVENT_LOOP_RESOLUTION_MS,
     },
-    main: { startupCpuProfile },
+    main: {
+      startupCpuProfile,
+      replicaMemory: replicaMemoryReport(),
+      stalls: stallReport(),
+      replicaWork: resourceReport(),
+    },
     graphics: {
       environment: graphicsInfo,
       featureStatus: app.getGPUFeatureStatus(),
@@ -284,6 +303,14 @@ export async function exportSnapshot(): Promise<PerfSnapshotResult> {
 }
 
 const init = async (): Promise<void> => {
+  setMemoryLogger(value => log.info("[replica:memory]", JSON.stringify(value)));
+  recordMemory(memorySample("main", "start"));
+  const stopHeaps = observeWorkerHeaps();
+  const stopMonitor = startStallMonitor(
+    log.transports.file.getFile().path,
+    perfBuildId,
+    perfDiagnostics.sessionId
+  );
   let syncingMedia = false;
   video = new VideoPlaybackDiagnostics({
     environment: () => ({
@@ -401,6 +428,8 @@ const init = async (): Promise<void> => {
   ipcMain.handle("perf-monitor:export-snapshot", exportSnapshot);
   app.once("will-quit", () => {
     stopped = true;
+    stopMonitor?.();
+    stopHeaps();
     video?.close();
     app.removeListener("child-process-gone", childGone);
     clearInterval(interval);

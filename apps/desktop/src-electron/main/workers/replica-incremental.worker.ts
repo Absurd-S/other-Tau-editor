@@ -1,3 +1,4 @@
+import { memorySample } from "../services/replica-memory";
 import { parentPort, workerData } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
@@ -35,7 +36,15 @@ async function run() {
     options
   );
   if (store.profile.hash !== job.profileHash) throw new Error("REPLICA_PROFILE_CHANGED");
+  let lastSample = 0;
   parentPort?.on("message", ({ input, changes, round }: PlanningRequest) => {
+    const started = performance.now();
+    const sample = (stage: string) => {
+      if (lastSample && performance.now() - lastSample < 5000 && performance.now() - started < 500)
+        return;
+      lastSample = performance.now();
+      send({ memory: memorySample("incremental", stage) });
+    };
     try {
       diagnostics.setRound(round);
       if ("batch" in input) {
@@ -52,12 +61,17 @@ async function run() {
             options,
             desktopReplicaCodecs
           );
+          sample("batch");
           copy.exec("ROLLBACK");
           send({ result });
         } finally {
           copy.close();
         }
-      } else send({ result: store.planReadOnly(input, changes) });
+      } else {
+        const result = store.planReadOnly(input, changes);
+        sample(input.warm ? "warm" : "reconcile");
+        send({ result });
+      }
     } catch (error) {
       if (!("batch" in input) && error instanceof ReplicaPlanningInputStale)
         send({ unconsumed: true });

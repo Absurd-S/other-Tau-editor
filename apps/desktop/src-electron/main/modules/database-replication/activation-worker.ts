@@ -1,3 +1,4 @@
+import { recordMemory, type ReplicaMemoryMessage } from "../../services/replica-memory";
 import type { UpgradeStep, UpgradeJob } from "./upgrade";
 import type { activationFailure } from "./activation-failure";
 import { activationDiagnostics } from "./activation-diagnostics";
@@ -38,6 +39,7 @@ export type ActivationJob =
       previousProfiles: ReplicaStore["previousProfiles"];
     });
 export type ActivationMessage =
+  | ReplicaMemoryMessage
   | { confirm: UpgradeStep }
   | { progress: ReplicaSyncProgress }
   | { result: ReplicaBackgroundPlan }
@@ -69,6 +71,7 @@ export function runActivationWorker(
     let done = false,
       failure: Error | undefined;
     worker.on("message", (message: ActivationMessage) => {
+      if ("memory" in message) return recordMemory(message.memory);
       if ("confirm" in message) {
         void (async () => {
           try {

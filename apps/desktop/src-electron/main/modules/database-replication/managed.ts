@@ -1,3 +1,4 @@
+import { enterReplicaStage } from "../../services/perf-stall";
 import type Database from "better-sqlite3";
 import type { ReplicaStore } from "@tau/database-replication/store";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
@@ -116,10 +117,12 @@ export function replicaDatabaseConnection(database: Database.Database): Database
     depth++;
     const started = performance.now();
     const store = connection.store;
+    const leave = enterReplicaStage("managed-write");
     try {
       return store.write(() => body());
     } finally {
       depth--;
+      leave();
       record(store, started);
     }
   };
@@ -217,18 +220,23 @@ export function replicaDatabaseConnection(database: Database.Database): Database
       const store = connection.store;
       if (!store || depth || connection.opening || connection.failure)
         return proxy.transaction(body)();
-      return store.writeBatch((_, preview) => {
-        if (connection.store !== store || connection.opening || connection.failure)
-          throw new Error("REPLICA_PLAN_CANCELLED");
-        depth++;
-        batchStatements = new Map();
-        try {
-          return body(preview);
-        } finally {
-          batchStatements = undefined;
-          depth--;
-        }
-      });
+      const leave = enterReplicaStage("batch-write");
+      try {
+        return await store.writeBatch((_, preview) => {
+          if (connection.store !== store || connection.opening || connection.failure)
+            throw new Error("REPLICA_PLAN_CANCELLED");
+          depth++;
+          batchStatements = new Map();
+          try {
+            return body(preview);
+          } finally {
+            batchStatements = undefined;
+            depth--;
+          }
+        });
+      } finally {
+        leave();
+      }
     },
   };
   connections.set(database, connection);

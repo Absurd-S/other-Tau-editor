@@ -1,3 +1,4 @@
+import { recordMemory, type ReplicaMemoryMessage } from "../../services/replica-memory";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import type { TablePolicy } from "@tau/db-schema/replication";
@@ -24,6 +25,7 @@ export interface PlanningRequest {
   round: string;
 }
 export type PlanningReply =
+  | ReplicaMemoryMessage
   | { diagnostic: ReplicaDiagnosticEvent }
   | { unconsumed: true }
   | { result: ReplicaIncrementalPlan | ReplicaBatchPlan | undefined }
@@ -112,6 +114,7 @@ export function desktopIncrementalPlanner(
       const closed = () => fail(new Error("REPLICA_PLAN_CANCELLED"));
       const receive = (reply: PlanningReply) => {
         if (current?.worker !== worker) return closed();
+        if ("memory" in reply) return recordMemory(reply.memory);
         if ("diagnostic" in reply) return source.diagnostics.forward(reply.diagnostic);
         if ("error" in reply) return fail(new Error(reply.error));
         cleanup();

@@ -1,3 +1,4 @@
+import { observeResourceWork, recordRetry, type ResourceWork } from "./resource-diagnostics";
 import { isAbsolute } from "node:path";
 import { backgroundCompaction } from "./compaction";
 import { encodeDesktopCheckpointPart } from "./checkpoint-worker";
@@ -432,9 +433,10 @@ export class DesktopReplicaHost {
     if (!registration) return replicaDatabaseConnection(database);
     if (this.sessions.has(key(name)) || this.openings.has(key(name)))
       throw new Error("资料库复制已经登记到另一连接");
-    const diagnostics = new ReplicaDiagnostics(registration.configuration, event =>
-      log.info(`[replica:${event.phase}]`, JSON.stringify(event))
-    );
+    const diagnostics = new ReplicaDiagnostics(registration.configuration, event => {
+      recordRetry(event);
+      log.info(`[replica:${event.phase}]`, JSON.stringify(event));
+    });
     diagnostics.emit("lifecycle", "open");
     const background = Boolean(
       process.type === "browser" &&
@@ -831,55 +833,77 @@ export class DesktopReplicaHost {
           undefined,
           resources &&
             (async (check, context) => {
-              const progress = await resources.sync(check, undefined, context);
-              if (captureSessions && !context.continuation && !context.shouldYield?.()) {
-                const { captureMediaSessionLogs, receiveMediaSessionLogs, readSessionResource } =
-                  await import("./prepare-pdf-sources");
-                const { replicaFilePreparation } =
-                  await import("../content-runtime/file-source-input");
-                const current = replicaDatabaseConnection(database);
-                const preparation = replicaFilePreparation(current, check);
-                let restored = false;
-                const started = Date.now();
-                await resources.readBatch(async () => {
-                  await captureMediaSessionLogs(
-                    current,
-                    {
-                      ...preparation,
-                      source: registration.configuration.source,
-                      shouldYield: context.shouldYield,
-                    },
-                    sessionFiles
-                  );
-                  await receiveMediaSessionLogs(current, {
-                    check: preparation.check,
-                    source: registration.configuration.source,
-                    cache: receivedSessions,
-                    shouldYield: context.shouldYield,
-                    read: reference => readSessionResource(resources, reference, preparation.check),
-                    install: async (path, before, after, currentCheck) => {
-                      const { default: sessions } = await import("../pi-session-host");
-                      const installed = await sessions.receiveSessionFile(
-                        path,
-                        before,
-                        after,
-                        currentCheck
+              const work: ResourceWork = { step: "files" };
+              return observeResourceWork(
+                "resource-sync",
+                work,
+                async () => {
+                  const progress = await resources.sync(check, undefined, context);
+                  work.pending = progress.pending;
+                  work.failed = progress.failed.length;
+                  if (captureSessions && !context.continuation && !context.shouldYield?.()) {
+                    const {
+                      captureMediaSessionLogs,
+                      receiveMediaSessionLogs,
+                      readSessionResource,
+                    } = await import("./prepare-pdf-sources");
+                    const { replicaFilePreparation } =
+                      await import("../content-runtime/file-source-input");
+                    const current = replicaDatabaseConnection(database);
+                    const preparation = replicaFilePreparation(current, check);
+                    let restored = false;
+                    const started = Date.now();
+                    await resources.readBatch(async () => {
+                      const deferred = new Set<string>();
+                      work.step = "capture";
+                      await captureMediaSessionLogs(
+                        current,
+                        {
+                          ...preparation,
+                          source: registration.configuration.source,
+                          shouldYield: context.shouldYield,
+                          deferChanged: id => deferred.add(id),
+                        },
+                        sessionFiles
                       );
-                      if (installed && !before) restored = true;
-                      return installed;
-                    },
-                  });
-                }, preparation.check);
-                if (restored) notifyProjection("chat_session");
-                const durationMs = Date.now() - started;
-                if (durationMs >= 500)
-                  diagnostics.emit("resource", "summary", {
-                    step: "session-files",
-                    durationMs,
-                    pending: context.shouldYield?.() ? 1 : 0,
-                  });
-              }
-              return progress;
+                      work.deferred = deferred.size;
+                      work.step = "receive";
+                      await receiveMediaSessionLogs(current, {
+                        deferred,
+                        check: preparation.check,
+                        source: registration.configuration.source,
+                        cache: receivedSessions,
+                        shouldYield: context.shouldYield,
+                        read: reference =>
+                          readSessionResource(resources, reference, preparation.check),
+                        install: async (path, before, after, currentCheck) => {
+                          work.step = "install";
+                          const { default: sessions } = await import("../pi-session-host");
+                          const installed = await sessions.receiveSessionFile(
+                            path,
+                            before,
+                            after,
+                            currentCheck
+                          );
+                          work.step = "receive";
+                          if (installed && !before) restored = true;
+                          return installed;
+                        },
+                      });
+                    }, preparation.check);
+                    if (restored) notifyProjection("chat_session");
+                    const durationMs = Date.now() - started;
+                    if (durationMs >= 500)
+                      diagnostics.emit("resource", "summary", {
+                        step: "session-files",
+                        durationMs,
+                        pending: context.shouldYield?.() ? 1 : 0,
+                      });
+                  }
+                  return progress;
+                },
+                diagnostics.context()
+              );
             }),
           registration.dataScope,
           diagnostics,

@@ -85,6 +85,7 @@ const steps = [
   "events-list",
   "checkpoint-list",
   "retry-inputs",
+  "retry-scheduled",
   "collection-held",
   "peer-view",
   "local-diff",
@@ -244,6 +245,7 @@ export interface ReplicaDiagnosticDetail {
   readonly readMs?: number;
   readonly validateMs?: number;
   readonly queueMs?: number;
+  readonly retryMs?: number;
   readonly mergeMs?: number;
   readonly packageHash?: string;
   readonly dependencyHash?: string;
@@ -343,6 +345,7 @@ export class ReplicaReferenceMissing extends Error {
 }
 
 const errorCodes = new Set([
+  "REPLICA_SESSION_INPUT_CHANGED",
   "REPLICA_REFERENCE_MISSING",
   "RESOURCE_INVALID",
   "REPLICA_RESOURCES_INVALID",
@@ -761,6 +764,7 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "readMs",
     "validateMs",
     "queueMs",
+    "retryMs",
     "mergeMs",
   ] as const) {
     const value = input[key];

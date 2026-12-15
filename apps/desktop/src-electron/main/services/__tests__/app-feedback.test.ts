@@ -3,6 +3,10 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 import os from "node:os";
+import {
+  observeResourceWork,
+  resourceReport,
+} from "../../modules/database-replication/resource-diagnostics";
 import path from "node:path";
 import {
   collectAppLog,
@@ -43,6 +47,24 @@ it("日志附带本次运行与上次运行，跳过轮转产物，超长只取�
   expect(text).not.toContain("轮转");
   expect(text).not.toContain("xxxxxxxxxx");
   expect(await logFileBytes(dir, current)).toBe(2 * 1024 * 1024 + "上次运行崩溃".length * 3);
+});
+
+it("会话同步故障随反馈保留阶段和错误码，文件名与错误原文不进入快照", async () => {
+  const secret = "private-session-material";
+  const error = Object.assign(new Error("read /Users/test/" + secret), { code: "EACCES" });
+  await expect(
+    observeResourceWork("session-capture", { step: "read" }, async () => {
+      throw error;
+    })
+  ).rejects.toBe(error);
+  const packed = await compressPerfSnapshot({ main: { replicaWork: resourceReport() } });
+  const text = gunzipSync(packed).toString();
+  expect(text).not.toContain(secret);
+  expect(JSON.parse(text).main.replicaWork.stages.at(-1)).toMatchObject({
+    stage: "session-capture",
+    step: "read",
+    failure: [{ code: "EACCES" }],
+  });
 });
 
 it("性能快照超限时先去掉启动剖析", async () => {

@@ -640,10 +640,10 @@ export class LocalRows {
     visiting.set(key, visiting.size);
     try {
       const result = this.resolveLocal(table, row, key, visiting, global);
-      // 只有指向更早祖先的回边仍依赖入口。闭合环本身不能证明存在本机原件。
+      // 基线和捕获前后各自是固定快照。引用指向更早祖先时仍依赖入口，不能复用。
       if (
         !result &&
-        this.options.bootstrap &&
+        (this.options.bootstrap || this.options.observed) &&
         this.#blockedDepth >= visiting.size - 1 &&
         this.#global.size < 65536
       )

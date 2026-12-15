@@ -63,7 +63,8 @@ export function createFactMirror(
   profile: ReplicationProfile,
   filter?: (table: ReplicationTable) => ((values: readonly NativeScalar[]) => boolean) | undefined
 ): ReplicaDriver {
-  const mirror = source.fork();
+  // 使用宿主的私有临时库，避免主线程与规划线程各自常驻整份事实。
+  const mirror = source.scratch();
   try {
     for (const table of profile.tables) mirror.db.exec(table.sql);
     // 外键可能依赖唯一索引，普通索引在装载后一次构建。

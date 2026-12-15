@@ -178,6 +178,7 @@ export default defineConfig(({ mode, command }) => {
               "src-electron/main/workers/topic-insights-candidate.worker.ts",
             "pi-conversation-turn-worker":
               "src-electron/main/workers/pi-conversation-turn.worker.ts",
+            "replica-session-worker": "src-electron/main/workers/replica-session.worker.ts",
             "replica-join-worker": "src-electron/main/workers/replica-join.worker.ts",
             "replica-checkpoint-worker": "src-electron/main/workers/replica-checkpoint.worker.ts",
             "replica-incremental-worker": "src-electron/main/workers/replica-incremental.worker.ts",
@@ -185,6 +186,7 @@ export default defineConfig(({ mode, command }) => {
             "replica-activation-worker": "src-electron/main/workers/replica-activation.worker.ts",
             "replica-rollup-worker": "src-electron/main/workers/replica-rollup.worker.ts",
             "local-inference-worker": "src-electron/main/workers/local-inference.worker.ts",
+            "perf-stall-worker": "src-electron/main/workers/perf-stall.worker.ts",
             "perf-cpu-worker": "src-electron/main/workers/perf-cpu.worker.ts",
             "content-import-worker": "src-electron/main/workers/content-import.worker.ts",
             "plugin-backend-worker": "src-electron/main/workers/plugin-backend.worker.ts",

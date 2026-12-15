@@ -171,6 +171,16 @@ it.each([429, 503])("HTTP %d 采用有界指数退避，成功和立即同步均
   expect(f.sync.status.phase).toBe("error");
   for (const delay of [2_000, 5_000, 15_000, 30_000, 60_000, 60_000]) {
     expect(f.sync.status.retryAt).toBe(Date.now() + delay);
+    // 反馈里的等待时间和失败原因必须对应这次实际退避。
+    expect(
+      f.sync.diagnostics
+        .snapshot()
+        .recent.filter(entry => entry.step === "retry-scheduled")
+        .at(-1)
+    ).toMatchObject({
+      retryMs: delay,
+      errorCode: `REPLICA_HTTP_${code}`,
+    });
     const before = f.lists.length;
     await vi.advanceTimersByTimeAsync(delay - 1);
     expect(f.lists).toHaveLength(before);

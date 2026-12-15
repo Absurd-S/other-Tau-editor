@@ -1,3 +1,4 @@
+import { memorySample } from "../services/replica-memory";
 import { runReplicaUpgrade } from "../modules/database-replication/upgrade";
 import { ensureMainSchema, assertCurrentMainSchema } from "../modules/main-schema";
 import { sqliteVecExtensionPath } from "../utils/sqlite-vec-path";
@@ -116,6 +117,7 @@ async function run() {
         job.kind === "plan" && job.verified,
         check,
         async mirror => {
+          send({ memory: memorySample("activation", "mirror-ready") });
           await mirror.db.backup(job.mirrorFile);
         },
         progress => {
@@ -129,6 +131,7 @@ async function run() {
       store.close({ keepDatabase: true });
     }
   } finally {
+    send({ memory: memorySample("activation", job.kind) });
     db.close();
   }
 }

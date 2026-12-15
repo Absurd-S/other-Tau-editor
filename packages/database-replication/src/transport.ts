@@ -925,6 +925,20 @@ export class AutomaticReplicaSync {
               const delay = replicaSyncRetryMilliseconds(this.#failures++, this.pollMilliseconds);
               this.#retryAt = Date.now() + delay;
             }
+            if (trigger !== "flush")
+              this.diagnostics.emit(
+                "lifecycle",
+                "summary",
+                {
+                  step: "retry-scheduled",
+                  trigger,
+                  count: this.#failures,
+                  retryMs: Math.max(0, this.#retryAt - Date.now()),
+                  watchState: this.#watchState,
+                  outcome: "error",
+                },
+                new Error(this.#status.error)
+              );
             this.#failureError = this.#status.error;
             this.statusChanged(this.#status);
             throw new Error(this.#status.error);

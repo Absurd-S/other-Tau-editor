@@ -27,6 +27,12 @@
 
 旧快照没有 schemaVersion 2 时按原 renderer/main 数组阅读，不假设它具备操作关联或持久异常证据。
 
+## 内存升高和同步卡死
+
+1. 强制退出后先在普通日志的上次会话找 `[perf:stall]`，按构建和会话匹配同一时段的 `[replica:memory]`、`[replica:work]` 与 `[replica:write]`。当前会话可直接看 `main.stalls`。
+2. 在 `main.replicaMemory` 中用时间、线程编号和连接编号比较峰值前后及空闲后的样本。查看是 JS 堆、外部内存还是 SQLite 缓存、语句或差异缓冲上升。用 `workers.latest` 和 `workers.peak` 查其他线程；按采样时间去重，勿累加各线程 RSS 或把临时写盘量算成驻留内存。
+3. 用 `main.replicaWork.stages` 的 `syncRound` 对齐 `retries` 和普通日志，检查文件大小、历史与新增记录数、已提交批次、失败阶段、错误码和退避时长。输入改变导致的单会话推迟需要在后续轮次核查补齐情况。若错误码不明确，结合构建映射还原 `locations`，并查看同一轮出现的第一处失败。字段口径见[性能诊断架构](/docs/architecture/desktop/performance.md#主进程内存与同步阻塞)。
+
 ## 视频只有声音或画面停滞
 
 1. 播放问题视频后打开反馈，附带「性能日志」；需要离线分析时执行「导出性能快照」。先按 `media.sessions` 的播放身份、换源代次、页面和时间找到对应记录。重启后同时检查 `incidents[].media` 和 `incidentIndex[].media`。

@@ -2174,8 +2174,13 @@ export class ReplicaStore {
           captured && this.#factMirror && !retainedBindings.length ? this.#excluded : undefined
         );
         timing.admissionMs = lap();
-        if (!this.#captureOnly)
-          this.#publicationQueue?.flush(undefined, event?.id ?? installed?.eventId);
+        // 空事务不会解除发布屏障。回执等本机写入仍按连接水位检查，传输轮次也会主动排队封存。
+        if (
+          !this.#captureOnly &&
+          this.#publicationQueue &&
+          (event || installed || this.driver.stamp() !== beforeWrite)
+        )
+          this.#publicationQueue.flush(undefined, event?.id ?? installed?.eventId);
         if (admit) {
           const readOnly = Boolean(this.driver.db.pragma("query_only", { simple: true }));
           try {

@@ -48,6 +48,11 @@ const mismatches = new Set([
   "version",
 ]);
 const reasons = [
+  ["session-incomplete", /会话文件身份不一致或尾部未完成|会话本机原件身份或尾部无效/],
+  ["session-projection", /会话接收投影|接收会话的原始材料|会话本机记录尚未归档/],
+  ["session-reference", /会话历史引用|会话记录父节点|会话记录引用/],
+  ["session-integrity", /不可变材料|会话日志记录摘要|会话日志记录身份/],
+  ["session-resource", /会话原件或附件|会话接收原字节/],
   ["lock-busy", /正在同步|文件租约/],
   ["schema", /结构升级|结构已变化|未分类/],
   ["baseline-required", /旧会话快照缺少原始基线/],

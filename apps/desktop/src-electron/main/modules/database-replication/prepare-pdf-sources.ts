@@ -13,21 +13,12 @@ import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { rememberUnavailableResource } from "@tau/database-replication/main/unavailable-resources";
 import { prepareReplicaFileSource, prepareReplicaBytes } from "./resource-source";
 import { dirname } from "node:path";
-import { open, readFile } from "node:fs/promises";
-import { constants, lstatSync, readFileSync, type BigIntStats } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { lstatSync, type BigIntStats } from "node:fs";
 import { chatSessionDirOfDb, resolveSessionFile, sessionFilesById } from "../pi-session-paths";
-import {
-  prepareSessionLog,
-  projectSessionLog,
-  isSessionProjectionCursor,
-} from "@tau/database-replication/main/session-log";
-import { parseSessionFile, projectSessionMessages } from "@tau/ai/session";
-import {
-  readSessionLog,
-  sessionRecordResources,
-  type SessionLogRecord,
-} from "@tau/collaboration/replication";
-import { canonicalJson } from "@tau/db-schema/replication";
+import { sessionRecordResources, type SessionLogRecord } from "@tau/collaboration/replication";
+import { changedSessionInput, fileFingerprint, type SessionRecordRow } from "./session-job";
+import { runSessionJob } from "./session-worker";
 import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
 import pendingBookmarks from "@tau/db-schema/src/replication/pdf-bookmarks-pending.sql?raw";
 import annotationPage from "@tau/db-schema/src/replication/pdf-annotations-page.sql?raw";
@@ -38,7 +29,11 @@ import {
   type LegacyPdfAnnotation,
 } from "@tau/database-replication/main/pdf-annotations";
 import { setImmediate } from "node:timers/promises";
-import { replicaDatabaseProfile } from "./managed";
+import {
+  replicaDatabaseBatch,
+  replicaDatabasePhysicalConnection,
+  replicaDatabaseProfile,
+} from "./managed";
 
 function preparationCheck(db: Database.Database, source: string, scope: () => void) {
   return () => {
@@ -50,8 +45,20 @@ function preparationCheck(db: Database.Database, source: string, scope: () => vo
   };
 }
 
-const fileFingerprint = (info: BigIntStats) =>
-  [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String).join(":");
+function sessionRecords(db: Database.Database, id: string, check: () => void) {
+  const page = db.prepare(
+    "SELECT id,material FROM chat_session_records WHERE session_id=? AND id>? ORDER BY id LIMIT 32"
+  );
+  return async (cursor: string) => {
+    check();
+    if (
+      !cursor &&
+      db.prepare("SELECT 1 FROM chat_session_records WHERE session_id=? AND id=''").get(id)
+    )
+      throw new Error("会话日志记录身份无效");
+    return page.all(id, cursor) as SessionRecordRow[];
+  };
+}
 
 export async function prepareLegacyMediaSessionLogs(
   db: Database.Database,
@@ -74,6 +81,7 @@ export function captureMediaSessionLogs(
   db: Database.Database,
   input: Parameters<typeof prepareLegacyMediaSessionLogs>[1] & {
     readonly shouldYield?: () => boolean;
+    readonly deferChanged?: (id: string) => void;
   },
   cache: Map<string, string>,
   sessionIds?: ReadonlySet<string>
@@ -118,6 +126,7 @@ async function prepareMediaSessionLogs(
   let after: string | null = null,
     prepared = 0;
   while (true) {
+    await setImmediate();
     check();
     const page = db.prepare(sessionPage).all({ after, limit: 16, history: cache ? 1 : 0 }) as {
       id: Buffer;
@@ -175,7 +184,8 @@ async function prepareMediaSessionLogs(
           throw new Error("会话目录已变化，请重试");
         return rows.fingerprint(ref);
       };
-      const fingerprint = db.transaction(rowFingerprint)();
+      const inspect = replicaDatabasePhysicalConnection(db).transaction(rowFingerprint);
+      const fingerprint = inspect();
       let observed: BigIntStats;
       try {
         observed = lstatSync(path, { bigint: true });
@@ -192,7 +202,8 @@ async function prepareMediaSessionLogs(
         }
         throw error;
       }
-      const stamp = fingerprint + ":" + fileFingerprint(observed);
+      const witness = fileFingerprint(observed);
+      const stamp = fingerprint + ":" + witness;
       const cached = cache?.get(id);
       if (
         cached === stamp ||
@@ -202,39 +213,33 @@ async function prepareMediaSessionLogs(
         after = id;
         continue;
       }
-      const original = db
-        .prepare("SELECT id,material FROM chat_session_records WHERE session_id=?")
-        .all(id) as { id: string; material: string }[];
-      const before = Object.fromEntries(
-        original.map(record => [record.id, JSON.parse(record.material)])
-      );
-      readSessionLog(before);
-      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-      let bytes: Buffer, witness: string;
-      try {
-        const info = await file.stat({ bigint: true });
-        if (!info.isFile()) throw new Error("会话来源不是普通文件，原资料保留");
-        witness = fileFingerprint(info);
-        bytes = await file.readFile();
-        if (fileFingerprint(await file.stat({ bigint: true })) !== witness)
-          throw new Error("会话文件读取期间已变化，请重试");
-      } finally {
-        await file.close();
-      }
       const current = () => {
         check();
         if (
-          (db.inTransaction ? rowFingerprint() : db.transaction(rowFingerprint)()) !==
-            fingerprint ||
+          (db.inTransaction ? rowFingerprint() : inspect()) !== fingerprint ||
           fileFingerprint(lstatSync(path, { bigint: true })) !== witness
         )
-          throw new Error("会话准备期间原行或文件已变化，原资料保留");
+          throw new Error(changedSessionInput + " 会话准备期间原行或文件已变化，原资料保留");
       };
       const access = { ...input, check: current };
       let missingImages = false;
-      const value = readSessionLog(
-        JSON.parse(
-          await prepareSessionLog(id, bytes, canonicalJson(before), {
+      const pageRecords = sessionRecords(db, id, check);
+      let historySize = 0;
+      const resource = db.prepare("SELECT 1 FROM resource_blobs WHERE id=?");
+      const verifyResources = (references: readonly string[]) => {
+        for (const reference of references)
+          if (!resource.get(resourceReferenceId(reference)))
+            throw new Error("会话原件或附件资源清单缺失，原文件保留");
+      };
+      try {
+        const result = await runSessionJob(
+          { kind: "capture", id, path, witness },
+          {
+            page: async cursor => {
+              const page = await pageRecords(cursor);
+              historySize += page.length;
+              return page;
+            },
             bytes: bytes => prepareReplicaBytes(bytes, access),
             resource: reference => prepareReplicaFileSource(reference, access),
             toolImage: async reference => {
@@ -261,49 +266,72 @@ async function prepareMediaSessionLogs(
                 return;
               }
             },
-            read: input.read,
-            check: current,
-          })
-        )
-      );
-      const inserted = db.transaction(() => {
-        current();
-        let count = 0;
-        for (const [key, material] of Object.entries(value)) {
-          for (const reference of sessionRecordResources(material))
-            if (
-              !db
-                .prepare("SELECT 1 FROM resource_blobs WHERE id=?")
-                .get(resourceReferenceId(reference))
-            )
-              throw new Error("会话原件或附件资源清单缺失，原文件保留");
-          const text = canonicalJson(material satisfies SessionLogRecord);
-          const known = db
-            .prepare("SELECT session_id,material FROM chat_session_records WHERE id=?")
-            .get(key) as { session_id: string; material: string } | undefined;
-          if (known) {
-            if (known.session_id !== id || known.material !== text)
-              throw new Error("会话日志不可变材料存在矛盾");
-          } else {
-            db.prepare("INSERT INTO chat_session_records(id,session_id,material)VALUES(?,?,?)").run(
-              key,
-              id,
-              text
-            );
-            count++;
+            read: async reference => {
+              current();
+              return input.read?.(reference);
+            },
+            verify: async references => {
+              current();
+              verifyResources(references);
+            },
+            commit: async records => {
+              await setImmediate();
+              // 单条追加也可能沿父记录追溯整段历史。
+              const inserted = await replicaDatabaseBatch(db, historySize + records.length, () => {
+                current();
+                const known = db.prepare(
+                  "SELECT session_id,material FROM chat_session_records WHERE id=?"
+                );
+                const insert = db.prepare(
+                  "INSERT INTO chat_session_records(id,session_id,material)VALUES(?,?,?)"
+                );
+                let count = 0;
+                for (const record of records) {
+                  const material: SessionLogRecord = JSON.parse(record.material);
+                  verifyResources(sessionRecordResources(material));
+                  const existing = known.get(record.id) as
+                    | { session_id: string; material: string }
+                    | undefined;
+                  if (existing) {
+                    if (existing.session_id !== id || existing.material !== record.material)
+                      throw new Error("会话日志不可变材料存在矛盾");
+                  } else {
+                    insert.run(record.id, id, record.material);
+                    count++;
+                  }
+                }
+                return count;
+              });
+              historySize += inserted;
+              return inserted;
+            },
           }
-        }
-        return count;
-      })();
-      prepared += inserted;
-      cache?.set(
-        id,
-        fingerprint + ":" + witness + (missingImages ? ":images:" + imageDirectoryStamp() : "")
-      );
+        );
+        current();
+        if (!result || !("prepared" in result)) throw new Error("REPLICA_SESSION_CAPTURE_INVALID");
+        prepared += result.prepared;
+        cache?.set(id, stamp + (missingImages ? ":images:" + imageDirectoryStamp() : ""));
+      } catch (error) {
+        // 活动会话并发追加只作废本轮候选。删除前保全及旧库准备仍必须成功。
+        if (
+          !input.deferChanged ||
+          sessionIds ||
+          !(error instanceof Error) ||
+          !error.message.startsWith(changedSessionInput)
+        )
+          throw error;
+        check();
+        cache?.delete(id);
+        input.deferChanged(id);
+      }
       after = id;
       await setImmediate();
     }
   }
+}
+
+async function rejectCapture(): Promise<never> {
+  throw new Error("会话接收不能修改原始记录");
 }
 
 export async function receiveMediaSessionLogs(
@@ -319,6 +347,7 @@ export async function receiveMediaSessionLogs(
       check: () => void
     ) => Promise<boolean>;
     readonly cache: Map<string, string>;
+    readonly deferred?: ReadonlySet<string>;
     readonly shouldYield?: () => boolean;
   }
 ): Promise<void> {
@@ -343,6 +372,7 @@ export async function receiveMediaSessionLogs(
     }
     scope();
     if (input.shouldYield?.()) return;
+    if (input.deferred?.has(row.id)) continue;
     const path = resolveSessionFile(directory, row.session_file);
     const witness = () => {
       try {
@@ -358,25 +388,8 @@ export async function receiveMediaSessionLogs(
       .get(row.id);
     const stamp = (file: string) =>
       JSON.stringify([row.session_file, row.cwd, String(count), file]);
-    if (input.cache.get(row.id) === stamp(witness())) continue;
-    const material = db
-      .prepare("SELECT id,material FROM chat_session_records WHERE session_id=? ORDER BY id")
-      .all(row.id) as { id: string; material: string }[];
-    if (!material.length) continue;
-    const log = readSessionLog(
-      Object.fromEntries(material.map(record => [record.id, JSON.parse(record.material)]))
-    );
-    let before: Uint8Array | undefined;
-    try {
-      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-      try {
-        before = await file.readFile();
-      } finally {
-        await file.close();
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+    const observed = witness();
+    if (input.cache.get(row.id) === stamp(observed) || !count) continue;
     const check = () => {
       scope();
       const current = db
@@ -387,36 +400,43 @@ export async function receiveMediaSessionLogs(
       if (current?.session_file !== row.session_file || current.cwd !== row.cwd)
         throw new Error("PDF会话接收所属目录已变化，原文件保留");
     };
-    const after = await projectSessionLog(row.id, log, before, row.cwd, {
-      onBranches: branches =>
-        diagnoseReplicaDatabase(db, "plan", "prepared", {
-          branches,
-          chat: 1,
-          scopeHash: replicaDiagnosticId(row.id),
-          tables: ["chat_session_records"],
-        }),
-      read: input.read,
-      check,
-    });
-    check();
-    if (
-      after &&
-      ((before && Buffer.from(before).equals(after)) ||
-        (await input.install(path, before, after, check)))
-    ) {
-      check();
-      if (!readFileSync(path).equals(after)) continue;
-      const document = parseSessionFile(new TextDecoder("utf-8", { fatal: true }).decode(after));
-      if (isSessionProjectionCursor(document.entries.at(-1))) {
-        const count = projectSessionMessages(document).filter(
-          message => message.role === "user"
-        ).length;
-        db.prepare(
-          "UPDATE chat_session SET message_count=? WHERE id=? AND message_count IS NOT ?"
-        ).run(count, row.id, count);
+    const result = await runSessionJob(
+      { kind: "receive", id: row.id, path, witness: observed, cwd: row.cwd },
+      {
+        page: sessionRecords(db, row.id, check),
+        read: async reference => {
+          check();
+          return input.read(reference);
+        },
+        commit: rejectCapture,
+        verify: rejectCapture,
+        bytes: rejectCapture,
+        resource: rejectCapture,
+        toolImage: rejectCapture,
       }
-      input.cache.set(row.id, stamp(witness()));
+    );
+    check();
+    if (!result || "prepared" in result || observed !== witness()) continue;
+    diagnoseReplicaDatabase(db, "plan", "prepared", {
+      branches: result.branches,
+      chat: 1,
+      scopeHash: replicaDiagnosticId(row.id),
+      tables: ["chat_session_records"],
+    });
+    if (result.replacement) {
+      const { before, after } = result.replacement;
+      if (!(await input.install(path, before, after, check))) continue;
+      check();
+      const installed = witness();
+      if (!(await readFile(path)).equals(after) || witness() !== installed) continue;
+      check();
     }
+    if (result.messages !== undefined) {
+      db.prepare(
+        "UPDATE chat_session SET message_count=? WHERE id=? AND message_count IS NOT ?"
+      ).run(result.messages, row.id, result.messages);
+    }
+    input.cache.set(row.id, stamp(witness()));
   }
   const seen = new Set(rows.map(row => row.id));
   for (const id of input.cache.keys()) if (!seen.has(id)) input.cache.delete(id);

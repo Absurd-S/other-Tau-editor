@@ -103,12 +103,21 @@ export async function prepareSessionLog(
   previous: string,
   access: SessionLogPreparation
 ): Promise<string> {
+  return canonicalJson(await prepareSessionRecords(session, bytes, JSON.parse(previous), access));
+}
+
+export async function prepareSessionRecords(
+  session: string,
+  bytes: Uint8Array,
+  previous: SessionLog,
+  access: SessionLogPreparation
+): Promise<SessionLog> {
   access.check();
   const text = decoder.decode(bytes);
   const document = parseSessionFile(text);
   if (document.header.id !== session || document.diagnostics.length)
     throw new Error("会话文件身份不一致或尾部未完成，原文件保留");
-  const before = readSessionLog(JSON.parse(previous));
+  const before = readSessionLog(previous);
   if (Object.values(before).some(record => record.session !== session))
     throw new Error("会话材料拥有者不一致，原资料保留");
   const images = new SessionToolImages(before);
@@ -229,7 +238,7 @@ export async function prepareSessionLog(
     ])
       if (log[target]?.kind !== "entry" || log[target].session !== session)
         throw new Error("会话材料缺少同会话历史引用，原资料保留");
-  return canonicalJson(readSessionLog(log) satisfies SessionLog);
+  return readSessionLog(log);
 }
 
 function setSessionPath(input: Record<string, unknown>, path: string, value: unknown) {

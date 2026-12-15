@@ -71,12 +71,17 @@ export const contentObservationTables = [
   "document_history_payloads",
 ] as const;
 
-export const pendingContentHistorySql = `EXISTS(
+// 先排除没有本机历史的正文，再按文档做差集，避免每条编辑都解析全部版本。
+export const pendingContentHistorySql = `(EXISTS(
   SELECT 1 FROM document_history_entries e WHERE e.document_id=d.document_id
   AND json_extract(e.metadata,'$.kind')!='baseline'
-  AND NOT EXISTS(SELECT 1 FROM content_history_versions v
-    WHERE v.document_id=d.document_id AND json_extract(v.metadata,'$.operationId')=e.operation_id)
-)`;
+) AND EXISTS(
+  SELECT e.operation_id FROM document_history_entries e WHERE e.document_id=d.document_id
+  AND json_extract(e.metadata,'$.kind')!='baseline'
+  EXCEPT
+  SELECT CAST(json_extract(v.metadata,'$.operationId') AS TEXT)
+  FROM content_history_versions v WHERE v.document_id=d.document_id
+))`;
 
 /** 正文存储类型的发布前提；业务表沿声明的引用关系自动归入对应范围。 */
 export interface ContentPublicationCheckpoint {
@@ -289,6 +294,10 @@ export function createContentPublicationPolicy(
         ? undefined
         : { reason: "history", step: "history-receipt" };
     };
+    // 诊断只描述刚刚阻塞的检查，避免再次读取和解码整份正文。
+    let lastBlocked:
+      | { scope: string; issue: NonNullable<ReturnType<typeof readiness>> }
+      | undefined;
     return {
       // 发件资格每次封组都重新核对，只有共享绑定和编辑意图改变收件准入。
       localInputs: contentReceptionInputs,
@@ -311,13 +320,16 @@ export function createContentPublicationPolicy(
       ready(scope) {
         const contentId = localContentId(scope);
         if (contentId === undefined) throw new Error("正文发布范围尚未映射到本机");
-        return readiness(contentId) === undefined;
+        const issue = readiness(contentId);
+        lastBlocked = issue && { scope, issue };
+        return !issue;
       },
       diagnosticScope(scope) {
         const contentId = localContentId(scope);
         const detail = { table: "contents", rowHash: replicaDiagnosticId(scope) };
         if (contentId === undefined) return { ...detail, reason: "document" };
-        const blocked = readiness(contentId);
+        const blocked = lastBlocked?.scope === scope ? lastBlocked.issue : readiness(contentId);
+        lastBlocked = undefined;
         const document = database
           .prepare("SELECT document_id FROM content_documents WHERE content_id=?")
           .get(contentId) as { document_id: string } | undefined;

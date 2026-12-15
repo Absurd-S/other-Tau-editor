@@ -169,13 +169,14 @@ it.runIf(process.env.TAU_CHAT_SESSION_PRESSURE === "1")(
     };
     const source = (side: Peer) =>
       side.db.prepare("SELECT source_id FROM library_identity").pluck().get() as string;
-    const capture = (side: Peer) => {
+    const capture = (side: Peer, deferred?: Set<string>) => {
       let cache = captureCaches.get(side);
       if (!cache) captureCaches.set(side, (cache = new Map()));
       return captureMediaSessionLogs(
         side.db,
         {
           source: source(side),
+          deferChanged: deferred ? id => deferred.add(id) : undefined,
           files: side.files,
           directory: join(side.directory, "staging"),
           localPath: reference => (isAbsolute(reference) ? reference : null),
@@ -192,10 +193,11 @@ it.runIf(process.env.TAU_CHAT_SESSION_PRESSURE === "1")(
         cache
       );
     };
-    const receive = (side: Peer) => {
+    const receive = (side: Peer, deferred?: Set<string>) => {
       let cache = receiveCaches.get(side);
       if (!cache) receiveCaches.set(side, (cache = new Map()));
       return receiveMediaSessionLogs(side.db, {
+        deferred,
         source: source(side),
         read: reference => readSessionResource(side.files, reference, check),
         install: async (path, before, after, current) =>
@@ -378,6 +380,35 @@ it.runIf(process.env.TAU_CHAT_SESSION_PRESSURE === "1")(
     expect(lost).toBeGreaterThan(0);
     expect(corrupt).toBeGreaterThan(0);
     const published = await verifyPublishedFrames(reopened.db, actual, reopened.sync.eventsRoot);
+    await reopened.sync.stop();
+    // 首批提交后活动会话继续写入，旧候选不能覆盖新消息，重试也不能重复归档前缀。
+    const concurrent = SessionManager.open(file(reopened));
+    const append = (text: string) =>
+      concurrent.appendMessage({ role: "user", content: text, timestamp: 2000 });
+    const added = Array.from({ length: 128 }, (_, index) => append(`分段消息 ${index}`));
+    const stop = reopened.store.onCommitted(change => {
+      if (!change.tables.includes("chat_session_records")) return;
+      stop();
+      added.push(append("并发追加"));
+    });
+    const deferred = new Set<string>();
+    await capture(reopened, deferred);
+    expect(deferred.has("conversation")).toBe(true);
+    const latest = readFileSync(file(reopened));
+    await receive(reopened, deferred);
+    expect(readFileSync(file(reopened))).toEqual(latest);
+    await capture(reopened);
+    await receive(reopened);
+    expect(readFileSync(file(reopened))).toEqual(latest);
+    const archived = reopened.db
+      .prepare(
+        "SELECT json_extract(material, '$.nativeId') FROM chat_session_records WHERE session_id=?"
+      )
+      .pluck()
+      .all("conversation");
+    const expected = new Set(added);
+    expect(archived.filter(id => expected.has(String(id))).sort()).toEqual(added.sort());
+
     writeFileSync(
       join(root, "summary.json"),
       JSON.stringify(

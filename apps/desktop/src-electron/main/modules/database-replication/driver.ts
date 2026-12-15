@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { observeReplicaConnection } from "../../services/replica-memory";
 import { verifiedReplicaImage, type VerificationHost } from "./verified-image";
 import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
@@ -283,7 +284,16 @@ export class ReplicaDriver extends SharedReplicaDriver {
       command: (name, value) => nativeCommand(database, name, value),
       fork: value =>
         new ReplicaDriver(options, value instanceof Uint8Array ? Buffer.from(value) : value),
-      scratch: () => new ReplicaDriver(options, ""),
+      scratch: () => {
+        const scratch = new ReplicaDriver(options, "");
+        try {
+          scratch.db.pragma("cache_size=-16384");
+          return scratch;
+        } catch (error) {
+          scratch.close();
+          throw error;
+        }
+      },
       stamp: () =>
         JSON.stringify(
           [
@@ -313,5 +323,6 @@ export class ReplicaDriver extends SharedReplicaDriver {
       readTables: body => readDatabaseTables(database, body),
     });
     options.configure?.(database);
+    observeReplicaConnection(database, db => nativeCommand(db, "memory"));
   }
 }
