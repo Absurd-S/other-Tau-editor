@@ -474,7 +474,6 @@ pub fn run() {
             resource_upload::read_resource_bytes,
             resource_upload::read_image_resource,
             resource_upload::read_resource_thumb,
-            content_export::share_startup_logs,
             content_export::export_share_file,
             content_export::export_save_image,
             remote_resource_cache::remote_resource_to_local,

@@ -157,33 +157,6 @@ fn write_staged_export_file(
 }
 
 #[tauri::command]
-pub async fn share_startup_logs(
-    app: AppHandle,
-    detail: String,
-    title: String,
-) -> Result<(), String> {
-    // 即使日志未能落盘，也保留失败页上的错误和应用版本。
-    let text = format!(
-        "Tau {} ({})\n{}\n\n{}",
-        app.package_info().version,
-        std::env::consts::OS,
-        detail.chars().take(4000).collect::<String>(),
-        crate::logger::recent_log_text()
-    );
-    export_share_file(
-        app,
-        ExportShareFilePayload {
-            file_name: "Tau-startup.txt".into(),
-            mime_type: "text/plain".into(),
-            title: Some(title),
-            text: Some(text),
-            base64_data: None,
-        },
-    )
-    .await
-}
-
-#[tauri::command]
 pub async fn export_share_file(
     app: AppHandle,
     payload: ExportShareFilePayload,

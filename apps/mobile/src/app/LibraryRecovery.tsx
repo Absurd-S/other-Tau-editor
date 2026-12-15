@@ -1,7 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
   AlertCircle,
-  ArrowUpCircle,
   BookOpen,
   ChevronRight,
   Database,
@@ -17,10 +16,9 @@ import { GroupLabel } from "../components/GroupLabel";
 import { MobileConfirmDialog } from "../components/MobileConfirmDialog";
 import { PageHeader } from "../components/PageHeader";
 import { SearchField } from "../components/SearchField";
-import { AboutSection } from "../features/settings/about/AboutSection";
 import { databaseDisplayName, validateDatabaseName } from "../services/database-name";
 import { recoveryLibraries, recoveryCards, rememberUpgradeFailure } from "../services/tauri";
-import { ShareStartupLogs } from "./StartupFailure";
+import { UploadStartupFeedback } from "./StartupFailure";
 import { useShellI18n } from "./shell.i18n";
 
 function RowIcon({ tone = "muted", children }: { tone?: "accent" | "muted"; children: ReactNode }) {
@@ -138,7 +136,7 @@ export function LibraryRecovery({
   onCreate(name: string): Promise<void>;
 }) {
   const { t } = useShellI18n();
-  const [view, setView] = useState<"libraries" | "read" | "about">("libraries");
+  const [view, setView] = useState<"libraries" | "read">("libraries");
   const [dialog, setDialog] = useState<"restore" | "create">();
   const [name, setName] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -171,15 +169,14 @@ export function LibraryRecovery({
   const backup = info?.backup;
   const currentName = databaseDisplayName(info?.database) || t("recovery.current");
 
-  if (view !== "libraries") {
+  if (view === "read") {
     return (
       <div className="mobile-kb-screen bg-page text-ink-1 flex flex-col">
         <PageHeader
           onBack={() => setView("libraries")}
           backLabel={t("recovery.libraries")}
-          title={view === "about" ? t("recovery.about") : undefined}
           center={
-            view === "read" && info ? (
+            info ? (
               <div className="text-center">
                 <div className="text-ink-1 truncate text-[15.5px] leading-tight font-bold">
                   {databaseDisplayName(info.database)}
@@ -192,13 +189,7 @@ export function LibraryRecovery({
           }
         />
         <div className="mobile-page-scroll flex-1 overflow-y-auto px-4 pt-2">
-          <div className="mx-auto max-w-lg">
-            {view === "about" ? (
-              <AboutSection recovery />
-            ) : (
-              info && <Reader database={info.database} />
-            )}
-          </div>
+          <div className="mx-auto max-w-lg">{info && <Reader database={info.database} />}</div>
         </div>
       </div>
     );
@@ -419,26 +410,7 @@ export function LibraryRecovery({
               {t("recovery.help")}
             </GroupLabel>
             <div className="setting-group">
-              <button
-                type="button"
-                disabled={busy}
-                className="setting-row disabled:opacity-50"
-                onClick={() => setView("about")}
-              >
-                <RowIcon>
-                  <ArrowUpCircle size={16} strokeWidth={1.95} />
-                </RowIcon>
-                <span className="text-ink-1 min-w-0 flex-1 text-[15px] font-medium">
-                  {t("recovery.about")}
-                </span>
-                <ChevronRight
-                  size={15}
-                  strokeWidth={2}
-                  className="text-ink-3 shrink-0"
-                  aria-hidden="true"
-                />
-              </button>
-              <ShareStartupLogs detail={detail} variant="row" />
+              <UploadStartupFeedback detail={detail} variant="row" />
             </div>
           </section>
 

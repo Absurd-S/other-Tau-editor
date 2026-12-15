@@ -1843,15 +1843,6 @@ export interface ExportSaveImageResult {
   location?: string;
 }
 
-// 启动失败时资料库可能仍被锁定，日志分享不经过资料库请求队列。
-export function shareStartupLogs(detail: string, title: string) {
-  return withTimeout(
-    invoke<void>("share_startup_logs", { detail, title }),
-    BOOTSTRAP_TIMEOUT_MS,
-    "SHARE_STARTUP_LOGS_TIMEOUT"
-  );
-}
-
 export function exportShareFile(payload: ExportShareFilePayload) {
   return trackedInvoke<void>("export_share_file", { payload });
 }

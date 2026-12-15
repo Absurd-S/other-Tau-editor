@@ -71,8 +71,11 @@ it("失败后切换语言保留原始诊断与同一个重试动作", async () =
   expect(onRetry).toHaveBeenCalledTimes(1);
 });
 
-it("取消分享不读取日志，确认后才请求系统分享，失败后仍能重试启动", async () => {
-  const invoke = vi.fn().mockRejectedValue(new Error("unavailable"));
+it("取消上传不发送反馈，确认后携带日志直接提交，失败重试复用请求 ID 且仍可重试启动", async () => {
+  const invoke = vi
+    .fn()
+    .mockResolvedValueOnce({ ok: false, reason: "network", message: "网络连接超时" })
+    .mockResolvedValueOnce({ ok: true, id: "fb-startup-1" });
   vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
   const onRetry = vi.fn();
   const detail = "Query returned no rows";
@@ -85,18 +88,42 @@ it("取消分享不读取日志，确认后才请求系统分享，失败后仍�
     await act(async () => button.click());
   };
 
-  await click(shell["startup.shareLogs"]);
+  await click(shell["startup.uploadFeedback"]);
   await click(common["common.cancel"]);
   expect(invoke).not.toHaveBeenCalled();
-  await click(shell["startup.shareLogs"]);
-  await click(shell["startup.continueShare"]);
-  expect(invoke.mock.calls[0]?.slice(0, 2)).toEqual([
-    "share_startup_logs",
-    expect.objectContaining({ detail }),
-  ]);
-  expect(view.querySelector('[role="status"]')).not.toBeNull();
+
+  await click(shell["startup.uploadFeedback"]);
+  await click(shell["startup.confirmUpload"]);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  const [cmd1, payload1] = invoke.mock.calls[0] as [
+    string,
+    {
+      input: {
+        kind: string;
+        message: string;
+        includeLogs: boolean;
+        includeContext: boolean;
+        clientRequestId: string;
+      };
+    },
+  ];
+  expect(cmd1).toBe("app_feedback_submit");
+  expect(payload1.input.kind).toBe("bug");
+  expect(payload1.input.includeLogs).toBe(true);
+  expect(payload1.input.includeContext).toBe(true);
+  expect(payload1.input.message).toContain(detail);
+  expect(view.querySelector('[role="status"]')?.textContent).toContain("网络连接超时");
   expect(view.textContent).toContain(detail);
   expect(onRetry).not.toHaveBeenCalled();
+
+  // 重试上传应复用同一个 clientRequestId 实现幂等去重
+  await click(shell["startup.uploadFeedback"]);
+  await click(shell["startup.confirmUpload"]);
+  expect(invoke).toHaveBeenCalledTimes(2);
+  const [, payload2] = invoke.mock.calls[1] as [string, { input: { clientRequestId: string } }];
+  expect(payload2.input.clientRequestId).toBe(payload1.input.clientRequestId);
+  expect(view.querySelector('[role="status"]')?.textContent).toContain(shell["startup.uploadSent"]);
+
   await click(shell["action.retry"]);
   expect(onRetry).toHaveBeenCalledTimes(1);
 });

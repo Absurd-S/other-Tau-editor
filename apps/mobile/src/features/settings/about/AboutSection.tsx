@@ -232,7 +232,7 @@ const UPDATE_ACTIONS: Partial<
   ready: { label: "action.install", run: "install" },
 };
 
-function UpdateSection({ recovery }: { recovery?: boolean }) {
+function UpdateSection() {
   useAboutI18n();
   const { phase, check, error, download, install } = useAppUpdate();
   useAutoUpdateCheck();
@@ -245,7 +245,7 @@ function UpdateSection({ recovery }: { recovery?: boolean }) {
       <GroupLabel>{aboutTranslator.t("update.mobileTitle")}</GroupLabel>
       <GroupCard>
         <UpdateRow />
-        {!recovery && check && <ReleaseNotesRow check={check} />}
+        {check && <ReleaseNotesRow check={check} />}
       </GroupCard>
       {error && (
         <p className="text-warn flex items-center gap-1.5 px-[15px] pt-2 text-[12px]">
@@ -271,13 +271,13 @@ function UpdateSection({ recovery }: { recovery?: boolean }) {
   );
 }
 
-export function AboutSection({ recovery }: { recovery?: boolean } = {}) {
+export function AboutSection() {
   useAboutI18n();
   const version = useAppVersion();
   return (
     <div className="page-enter space-y-1 pb-8">
       <IdentityCard version={version} />
-      {supportsInAppUpdate() && <UpdateSection recovery={recovery} />}
+      {supportsInAppUpdate() && <UpdateSection />}
       <GroupLabel>{aboutTranslator.t("more")}</GroupLabel>
       <GroupCard>
         {LINKS.map(link => (
