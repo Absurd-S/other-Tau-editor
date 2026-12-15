@@ -202,16 +202,18 @@ it("删除原 PDF 后旧无 ID 引用不能跳到后来讨论的 PDF", async () 
   const db = new Database(":memory:");
   db.exec(`CREATE TABLE chat_session (id TEXT PRIMARY KEY,scope TEXT NOT NULL,domain_ref TEXT,session_file TEXT NOT NULL,cwd TEXT NOT NULL DEFAULT '',title TEXT NOT NULL DEFAULT '',title_dirty INTEGER NOT NULL DEFAULT 0,group_id INTEGER,order_num INTEGER,archived INTEGER NOT NULL DEFAULT 0,source TEXT NOT NULL DEFAULT 'desktop',message_count INTEGER NOT NULL DEFAULT 0,create_time INTEGER NOT NULL,update_time INTEGER NOT NULL);
   CREATE TABLE entity_lineage (id INTEGER PRIMARY KEY AUTOINCREMENT,src_kind TEXT NOT NULL,src_id TEXT NOT NULL,src_anchor TEXT,dst_kind TEXT NOT NULL,dst_id TEXT NOT NULL,relation TEXT NOT NULL,create_time INTEGER NOT NULL,UNIQUE(src_kind,src_id,dst_kind,dst_id,relation));`);
+  db.exec("CREATE TABLE pdfs(id INTEGER PRIMARY KEY); INSERT INTO pdfs VALUES(42),(99)");
   ChatSessionTable.create(db, {
     id: "legacy-chat",
     scope: "pdf-chat",
     domainRef: "42",
     sessionFile: "legacy.jsonl",
   });
-  ChatSessionTable.mergeLegacyReadingScopes(db);
+  await ChatSessionTable.mergeLegacyReadingScopes(db);
   const dst = { kind: "chat-session" as const, id: "legacy-chat" };
   EntityLineageTable.record(db, { src: { kind: "pdf", id: 99 }, dst, relation: "discussed_in" });
   EntityLineageTable.removeFromSrc(db, { kind: "pdf", id: 42 }, "discussed_in");
+  db.exec("DELETE FROM pdfs WHERE id=42");
   wire.nodes = EntityLineageTable.findSrc(db, dst, "discussed_in").filter(
     n => n.kind === "pdf"
   ) as Array<{ kind: string; id: number }>;

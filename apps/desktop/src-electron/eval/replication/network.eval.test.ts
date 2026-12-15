@@ -7,7 +7,7 @@ import {
 } from "@tau/database-replication/checkpoint-transfer";
 import { referencedPublicationScopes } from "@tau/database-replication/publication-queue";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { readReplicaFramePage } from "@tau/database-replication/frame-pages";
+import { readReplicaFramePage, ReplicaFrameReader } from "@tau/database-replication/frame-pages";
 import {
   AutomaticReplicaSync,
   bytesHash,
@@ -1252,6 +1252,42 @@ it("移动端按原生查询预算读取发件，跨页和单条超限都保留�
   } finally {
     db.close();
   }
+});
+
+it("同一水位的发布成员共用一次清单读取，换代后重新取证且每个封套仍能独立接收", async () => {
+  const source = await peer(undefined, ":memory:", "outgoing");
+  const target = await peer(source.checkpoint(), ":memory:", "incoming");
+  stores.push(source, target);
+  for (const title of ["first", "second", "last"])
+    source.write(db => db.prepare("INSERT INTO folders(title)VALUES(?)").run(title));
+  const group = { id: "one-manifest", events: ["outgoing#1", "outgoing#2", "outgoing#3"] };
+  source.registerPublication(group);
+  const manifest = Buffer.from(canonicalJson(group));
+  const reader = new ReplicaFrameReader();
+  let copies = 0;
+  const query = async (sql: string) => {
+    const rows = source.driver.db.prepare(sql).all() as Record<string, unknown>[];
+    for (const row of rows)
+      for (const value of Object.values(row))
+        if (value instanceof Uint8Array && manifest.equals(value)) copies++;
+    return rows;
+  };
+  const page = await reader.read(query, undefined, source.driver.stamp(), () =>
+    source.driver.stamp()
+  );
+  expect(copies).toBe(1);
+  for (const frame of page.frames) expect(await target.receive(frame)).toBe("known");
+  target.reconcile();
+  expect(
+    target.driver.db.prepare("SELECT title FROM folders ORDER BY title").pluck().all()
+  ).toEqual(["first", "last", "second"]);
+  source.write(db => db.exec("INSERT INTO folders(title)VALUES('new')"));
+  const later = await reader.read(query, page.cursor, source.driver.stamp());
+  for (const frame of later.frames) expect(await target.receive(frame)).toBe("known");
+  target.reconcile();
+  expect(
+    target.driver.db.prepare("SELECT title FROM folders WHERE title='new'").pluck().get()
+  ).toBe("new");
 });
 
 it("发件分页可补传乱序收件与歧义原件，VACUUM 后重新扫描仍保留所有事件", async () => {

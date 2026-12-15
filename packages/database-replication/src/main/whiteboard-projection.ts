@@ -1,6 +1,7 @@
 import { isReplicaBytes } from "../bytes";
 import {
   entityRetentionProjection,
+  type EntityProjectionScope,
   isBoardMetadata,
   preservesContentOwners,
 } from "./retained-references";
@@ -10,12 +11,12 @@ import { WhiteboardModel } from "@tau/collaboration";
 import { validateContentContractsSync } from "./content-contracts";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
 import { WhiteboardDocumentRepository } from "./whiteboard-repository";
-import type { ReplicaProjector, ReplicaProjectionScope } from "../projections";
+import type { ReplicaProjector } from "../projections";
 
 export function whiteboardReplicaProjection(
   database: Database.Database,
   profile: ReplicationProfile,
-  scope?: ReplicaProjectionScope
+  scope?: EntityProjectionScope
 ): ReplicaProjector {
   const db = new Proxy(database, {
     get(target, key) {
@@ -24,7 +25,7 @@ export function whiteboardReplicaProjection(
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  const entities = entityRetentionProjection(db, profile, scope);
+  const entities = scope?.entities ?? entityRetentionProjection(db, profile, scope);
   const repository = new WhiteboardDocumentRepository(db, ""),
     table = profile.tables.find(table => table.name === "whiteboard_documents");
   const documentIndex = table?.columns.findIndex(column => column.name === "document_id") ?? -1;
@@ -61,6 +62,7 @@ export function whiteboardReplicaProjection(
     localInputs: [],
     tables,
     apply(changes, source, logicalTables) {
+      if (!scope?.entities) entities.begin();
       const ids = new Set<string>();
       if (changes === undefined)
         for (const id of db
@@ -99,6 +101,12 @@ export function whiteboardReplicaProjection(
               }
           }
         }
+      if (
+        changes &&
+        source === "materialization" &&
+        !changes.some(row => row.operation === "delete" || row.retained)
+      )
+        scope?.onDocuments?.("whiteboard_documents", ids);
       let changed = false;
       for (const id of ids) {
         if (scope?.isLocal("whiteboard_documents", [id])) continue;
@@ -113,14 +121,19 @@ export function whiteboardReplicaProjection(
         try {
           Y.applyUpdate(doc, state);
           model.validateWithContracts(validateContentContractsSync(model.contracts.toJSON()));
+          if (changes) entities.board(id);
           changed = repository.replicate(id, model) || changed;
+          if (changes) entities.board(id);
         } finally {
           model.dispose();
           doc.destroy();
         }
       }
-      if (ids.size || !preservesContentOwners(changes, logicalTables, profile))
-        changed = entities.apply(changes, source) || changed;
+      if (
+        !scope?.entities &&
+        (ids.size || !preservesContentOwners(changes, logicalTables, profile))
+      )
+        changed = entities.apply(changes, source, logicalTables) || changed;
       return changed ? tables : [];
     },
   };

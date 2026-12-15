@@ -1,7 +1,10 @@
 // @vitest-environment node
 import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
-import { ReplicaResourceDownloads } from "@tau/database-replication/resource-sync-page";
+import {
+  ReplicaResourceDownloads,
+  ReplicaResourceUploads,
+} from "@tau/database-replication/resource-sync-page";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import {
   defaultReplicaSyncConfiguration,
@@ -190,6 +193,7 @@ async function fixture(
         })
       : undefined;
   if (native) cleanup.push(() => native.close());
+  let inventoryReads = 0;
   const resources = native
     ? new MobileReplicaResources(
         {
@@ -221,6 +225,7 @@ async function fixture(
             bytes?: string;
             background: boolean;
           };
+          if (value.action === "cacheInventory") inventoryReads++;
           return native.request<T>({
             action:
               value.action === "readChunk"
@@ -251,6 +256,7 @@ async function fixture(
   gets.length = 0;
   return {
     resources,
+    inventoryReads: () => inventoryReads,
     target,
     references,
     originals,
@@ -685,6 +691,62 @@ it("配置缺字段、未知字段与非法下载模式均拒绝，本机存储�
   expect(readReplicaSyncConfiguration(JSON.parse(JSON.stringify(config)))).toEqual(config);
 });
 
+it("上传被抢占后只保留一份空间估算，失效候选退出进度，续页不重读库存", async () => {
+  const db = new Database(":memory:");
+  cleanup.push(() => {
+    db.close();
+  });
+  db.exec(schema);
+  const first = "a".repeat(64),
+    second = "b".repeat(64);
+  for (const id of [first, second]) {
+    db.prepare("INSERT INTO resource_blobs VALUES(?,?)").run(
+      id,
+      JSON.stringify({ rootHash: id, size: 3, chunks: [] })
+    );
+  }
+  const uploads = new ReplicaResourceUploads();
+  const progress: ReplicaSyncProgress[] = [];
+  const drain = {};
+  const page = (continuation: boolean) =>
+    uploads.page(
+      2,
+      {
+        configuration: defaultReplicaSyncConfiguration,
+        canIdlePrefetch: () => false,
+        drain,
+        continuation,
+        onProgress: update => progress.push(update),
+      },
+      async () => {
+        if (continuation) throw new Error("同轮重复读取库存");
+        return { usedBytes: 6, blobs: [first, second], chunks: [] };
+      },
+      "1",
+      async sql => db.prepare(sql).all() as Record<string, unknown>[]
+    );
+  const initial = await page(false);
+  expect(initial.ids).toEqual([first, second]);
+  await initial.upload(first, async () => false);
+  const reserved = initial.queue.usedBytes;
+  expect(reserved).toBeGreaterThan(6);
+  const resumed = await page(true);
+  await resumed.upload(first, async () => false);
+  expect(resumed.queue.usedBytes).toBe(reserved);
+  resumed.reconcile([{ id: second }]);
+  await resumed.upload(second, async transfer => {
+    transfer.confirmed(3, true);
+    return true;
+  });
+  expect(progress.at(-1)).toMatchObject({
+    completed: 1,
+    total: 1,
+    bytesCompleted: 3,
+    bytesTotal: 3,
+  });
+  expect((await page(true)).ids).toEqual([]);
+});
+
 it.each(["desktop", "mobile"] as const)(
   "%s 新增量到达时在附件分片之间让出，恢复后不重传已确认的分片",
   async backend => {
@@ -804,8 +866,23 @@ it.each(["desktop", "mobile"] as const)(
     );
     const later = await f.importLocal("after-partial-cache");
     const tailName = `${libraryObjectRoot("library", "epoch")}resources/chunks/${tail.sha256}.bin`;
-    expect(await f.sync(undefined, 1)).toMatchObject({ examined: 1, pending: 1, failed: [] });
-    expect(await f.sync(undefined, 1)).toMatchObject({ examined: 1, pending: 0, failed: [] });
+    const context = {
+      configuration: defaultReplicaSyncConfiguration,
+      canIdlePrefetch: () => false,
+      drain: {},
+    };
+    expect(await f.sync(context, 1)).toMatchObject({ examined: 1, pending: 1, failed: [] });
+    // 排空读到一半又落盘，须留待下一轮。重新枚举会把它混入本轮候选。
+    const added = Buffer.from("next drain");
+    await f.importLocal("arrived-between-pages", added);
+    expect(await f.sync({ ...context, continuation: true }, 1)).toMatchObject({
+      examined: 1,
+      pending: 0,
+      failed: [],
+    });
+    if (backend === "mobile") expect(f.inventoryReads()).toBe(1);
+    const addedName = `${libraryObjectRoot("library", "epoch")}resources/chunks/${hash(added)}.bin`;
+    expect(f.objects.has(addedName)).toBe(false);
     const laterManifest = JSON.parse(
       f.db
         .prepare("SELECT manifest FROM resource_blobs WHERE id=?")
@@ -822,6 +899,7 @@ it.each(["desktop", "mobile"] as const)(
     writeFileSync(join(f.cache, "chunks", `${tail.sha256}.part`), tailBytes);
     expect(await f.sync()).toMatchObject({ pending: 0, failed: [] });
     expect(f.objects.get(tailName)).toEqual(tailBytes);
+    expect(f.objects.get(addedName)).toEqual(added);
   },
   60000
 );

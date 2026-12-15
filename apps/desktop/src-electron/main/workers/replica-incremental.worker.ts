@@ -12,6 +12,8 @@ import type {
   PlanningRequest,
 } from "../modules/database-replication/incremental-plan";
 
+import { requiresIsolatedInstall } from "../modules/database-replication/isolated-install";
+
 const job: PlanningReader = workerData;
 const send = (reply: PlanningReply) => parentPort?.postMessage(reply);
 const fail = (error: unknown) =>
@@ -47,7 +49,16 @@ async function run() {
     };
     try {
       diagnostics.setRound(round);
-      if ("batch" in input) {
+      if ("horizon" in input) {
+        const result = store.planPeerHorizon(input);
+        sample("horizon");
+        send({ result });
+      } else if ("publication" in input) {
+        const { after, limit } = input.publication;
+        const result = store.planPublications(input.revision, after, limit);
+        sample("publication");
+        send({ result });
+      } else if ("batch" in input) {
         const copy = openPlanningSnapshot(db);
         try {
           const driver = new ReplicaDriver({}, copy);
@@ -63,14 +74,18 @@ async function run() {
           );
           sample("batch");
           copy.exec("ROLLBACK");
-          send({ result });
+          if (result?.delta && result.delta.byteLength > 1024 * 1024) {
+            // 原生 Buffer 可能不可转移。只转交独占的有效区间。
+            const delta = Uint8Array.from(result.delta);
+            parentPort?.postMessage({ result: { ...result, delta } }, [delta.buffer]);
+          } else send({ result });
         } finally {
           copy.close();
         }
       } else {
         const result = store.planReadOnly(input, changes);
         sample(input.warm ? "warm" : "reconcile");
-        send({ result });
+        send({ result: result && requiresIsolatedInstall(result) ? undefined : result });
       }
     } catch (error) {
       if (!("batch" in input) && error instanceof ReplicaPlanningInputStale)

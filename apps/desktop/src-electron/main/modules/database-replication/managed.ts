@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { enterReplicaStage } from "../../services/perf-stall";
 import type Database from "better-sqlite3";
 import type { ReplicaStore } from "@tau/database-replication/store";
@@ -22,8 +23,13 @@ export async function replicaDatabaseBatch<T>(
   body: (preview?: boolean) => T
 ): Promise<T> {
   const connection = connections.get(database);
-  if (size < 64 || !connection?.store || connection.proxy !== database || database.inTransaction)
+  if (!connection?.store || connection.proxy !== database || database.inTransaction)
     return database.transaction(body)();
+  if (size < 64) {
+    const ready = prepareReplicaWrite(database);
+    if (ready) await ready;
+    return database.transaction(body)();
+  }
   return connection.batch(body);
 }
 
@@ -38,15 +44,62 @@ function connectionFor(database: Database.Database): Connection {
   return connection;
 }
 
+interface CommandScope {
+  database?: Database.Database;
+  check?: () => void;
+}
+const activeCommand = new AsyncLocalStorage<CommandScope>();
+
+/** 异步命令准备附件后可能已切换窗口或复制会话。只约束命令本身，不把窗口租约留给后续后台任务。 */
+export async function withReplicaCommand<T>(
+  database: Database.Database,
+  validate: () => void,
+  run: () => T
+): Promise<T> {
+  const connection = connections.get(database);
+  if (!connection?.store) return run();
+  const store = connection.store;
+  const scope: CommandScope = {
+    database,
+    check() {
+      if (!database.open || connection.store !== store)
+        throw new Error("DATABASE_CONNECTION_CHANGED: 原资料库连接已失效");
+      validate();
+    },
+  };
+  try {
+    return await activeCommand.run(scope, run);
+  } finally {
+    scope.database = undefined;
+    scope.check = undefined;
+  }
+}
+
+function checkReplicaCommand(database: Database.Database) {
+  const command = activeCommand.getStore();
+  if (command?.database === database) command.check?.();
+}
+
 export function prepareReplicaWrite(database: Database.Database): Promise<void> | undefined {
+  checkReplicaCommand(database);
   const connection = connections.get(database);
   const store = connection?.store;
   if (!store || connection.proxy !== database || database.inTransaction) return;
   const pending = store.prepareWrite();
-  return pending?.then(() => {
+  if (!pending) return;
+  const validate = () => {
+    checkReplicaCommand(database);
     if (!database.open || connection.store !== store || connection.opening || connection.failure)
       throw new Error("DATABASE_CONNECTION_CHANGED: 原资料库连接已失效");
-  });
+  };
+  // 只重试核验候选。业务回调尚未开始，第二次竞争仍保留原输入。
+  return pending
+    .catch(error => {
+      validate();
+      if (!(error instanceof Error && error.message.startsWith("REPLICA_PLAN_STALE"))) throw error;
+      return store.prepareWrite();
+    })
+    .then(validate);
 }
 
 export function replicaDatabaseProfile(
@@ -121,6 +174,7 @@ export function replicaDatabaseConnection(database: Database.Database): Database
     return value;
   };
   const write = <T>(body: () => T): T => {
+    if (!depth) checkReplicaCommand(proxy);
     if (connection.opening)
       throw new Error("REPLICA_CONNECTION_OPENING: 同步正在接管原连接，请稍后重试写入");
     if (connection.failure) throw connection.failure;
@@ -234,6 +288,7 @@ export function replicaDatabaseConnection(database: Database.Database): Database
       const leave = enterReplicaStage("batch-write");
       try {
         return await store.writeBatch((_, preview) => {
+          checkReplicaCommand(proxy);
           if (connection.store !== store || connection.opening || connection.failure)
             throw new Error("REPLICA_PLAN_CANCELLED");
           depth++;

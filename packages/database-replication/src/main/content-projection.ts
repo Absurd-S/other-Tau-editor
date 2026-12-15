@@ -9,13 +9,15 @@ import type { ContentContractDictionary } from "@tau/db-schema/content-contracts
 import { canonicalJson, sqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
 import { createContentDocumentTable } from "./content-document";
 import type { CapturedRow } from "../driver";
-import type { ReplicaProjector, ReplicaProjectionScope } from "../projections";
+import type { ReplicaProjector } from "../projections";
 import {
   retainedReferenceCount,
   codecRetentionReader,
   entityRetentionProjection,
+  type EntityProjectionScope,
   preservesContentOwners,
 } from "./retained-references";
+import { quoteIdentifier } from "../catalog";
 import { withReplicaInstallScope } from "../install-scope";
 import { historyReplicaProjection } from "./history-projection";
 import { diaryContentProjection } from "./diary-content-projection";
@@ -40,10 +42,10 @@ export function contentReplicaProjection(
   access: {
     count(content: ContentNode[]): number;
   },
-  scope?: ReplicaProjectionScope
+  scope?: EntityProjectionScope
 ): ReplicaProjector {
   const referenceCount = retainedReferenceCount(db, profile, "contents");
-  const codecRetentions = codecRetentionReader(db, profile, "contents");
+  const codecRetentions = codecRetentionReader(db, profile, "contents", scope);
   const shared = db.prepare("SELECT 1 FROM collaboration_bindings WHERE content_id=?");
   const updateReferences = db.prepare(
     "UPDATE contents SET ref_count=? WHERE id=? AND ref_count IS NOT ?"
@@ -51,7 +53,7 @@ export function contentReplicaProjection(
   const pendingIntent = db.prepare(
     "SELECT 1 FROM content_document_intents WHERE content_id=? LIMIT 1"
   );
-  const entities = entityRetentionProjection(db, profile, scope);
+  const entities = scope?.entities ?? entityRetentionProjection(db, profile, scope);
   const localPins = db
     .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_assistant_content_pin'")
     .get()
@@ -170,9 +172,12 @@ export function contentReplicaProjection(
         })
       )
         continue;
+      const required = new Set(
+        indices.flatMap(({ index, field, columns }) => field?.columns ?? [columns[index].name])
+      );
       const current = db
         .prepare(
-          `SELECT * FROM "${table.name}" WHERE ${table.primaryKey.map(column => `"${column}" IS ?`).join(" AND ")}`
+          `SELECT ${[...required].map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
         )
         .get(
           ...table.primaryKey.map(column => {
@@ -216,17 +221,32 @@ export function contentReplicaProjection(
     localInputs: contentProjectionInputs,
     tables,
     apply(changes, source, logicalTables) {
+      if (!scope?.entities) entities.begin();
       let changed = false;
       const ownersUnchanged = preservesContentOwners(changes, logicalTables, profile);
       let relationsChanged = false;
-      const affected = new Set(sources(changes, source === "capture"));
+      const affected = new Set(
+        sources(changes, source === "capture" || logicalTables !== undefined)
+      );
       const diaryTargets = diary?.targets(changes);
       for (const id of diaryTargets?.contents ?? []) affected.add(id);
-      const retentionChanged = changes?.some(change => codecRetentions.tables.has(change.table));
+      const retentionChanged =
+        changes?.some(change => codecRetentions.tables.has(change.table)) ||
+        (logicalTables && [...logicalTables].some(table => codecRetentions.tables.has(table)));
       const retentions =
         !ownersUnchanged &&
-        (source !== "capture" || changes === undefined || affected.size || retentionChanged)
-          ? codecRetentions.read()
+        ((source !== "capture" && !logicalTables) ||
+          changes === undefined ||
+          affected.size ||
+          retentionChanged)
+          ? codecRetentions.read(
+              !!retentionChanged,
+              changes !== undefined &&
+                (source === "capture" || logicalTables !== undefined) &&
+                !changes.some(
+                  change => change.table === "contents" && change.operation !== "update"
+                )
+            )
           : undefined;
       // 逻辑历史可以新增持有而不改变当前SQL，物理变化表不能证明持有未变。
       for (const id of retentions?.addresses ?? []) affected.add(id);
@@ -323,6 +343,8 @@ export function contentReplicaProjection(
               preserveUpdateTime: true,
               applyRelations: (removed, added) => {
                 relationsChanged ||= removed.length > 0 || added.length > 0;
+                for (const { target } of [...removed, ...added])
+                  entities.relation(target.kind, target.entityId);
               },
               count: access.count(snapshot.content),
             }
@@ -340,8 +362,8 @@ export function contentReplicaProjection(
       }
       const historyTables = history.apply(changes);
       if (diary && diaryTargets) changed = diary.apply(diaryTargets.ids) || changed;
-      if (!ownersUnchanged || relationsChanged)
-        changed = entities.apply(changes, source) || changed;
+      if (!scope?.entities && (!ownersUnchanged || relationsChanged))
+        changed = entities.apply(changes, source, logicalTables) || changed;
       return changed ? tables : historyTables;
     },
   };

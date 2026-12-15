@@ -35,10 +35,14 @@ class Arena {
   files = 0;
   // VFS 回调只能向 SQLite 返回整数，保留首个读页故障供规划器区分过期和真实 I/O 错误。
   failure?: Error;
+  private readonly blockPages: number;
   constructor(
     readonly source: ReplicaPageSource,
     readonly file: ReplicaPageFile
-  ) {}
+  ) {
+    // 稀疏读取只取小块，顺序访问仍合并为一次跨端调用。
+    this.blockPages = Math.max(1, (16 * 1024) / source.pageSize);
+  }
   allocate(): Slot {
     return { offset: (this.free.pop() ?? this.next++) * this.source.pageSize, owners: 1 };
   }
@@ -74,7 +78,7 @@ class Arena {
   }
   private readonly cached = (page: number) => {
     const index = page - 1;
-    const width = Math.floor((64 * 1024) / this.source.pageSize);
+    const width = this.blockPages;
     return this.recentPages.has(index) || this.cache.has(index - (index % width));
   };
   private loadOriginal(index: number) {
@@ -132,7 +136,7 @@ class Arena {
   private blockPage(index: number) {
     const { pageSize, pages } = this.source;
     // 交错扫描索引与正文时按整块淘汰，避免把同一块拆成多次跨端缺页请求。
-    const width = Math.floor((64 * 1024) / pageSize);
+    const width = this.blockPages;
     const first = index - (index % width);
     const offset = (index - first) * pageSize;
     const hit = this.cache.get(first);
@@ -141,12 +145,16 @@ class Arena {
       this.cache.set(first, hit);
       return hit.subarray(offset, offset + pageSize);
     }
-    // 顺序扫描一次最多读取 256 KiB，跳过已缓存的后续块。
+    // 稀疏访问从请求页向后保留一个小块，跨对齐边界本身不代表长顺序扫描。
+    const sequential = index === first && (first === 0 || this.cache.has(first - width));
+    const budget = sequential
+      ? 256 * 1024
+      : first * pageSize < 1024 * 1024
+        ? 64 * 1024
+        : offset + 16 * 1024;
     let count = width;
-    if (index === first && (first === 0 || this.cache.has(first - width))) {
-      while (count < 4 * width && first + count < pages && !this.cache.has(first + count))
-        count += width;
-    }
+    while (count * pageSize < budget && first + count < pages && !this.cache.has(first + count))
+      count += width;
     count = Math.min(pages - first, count);
     let block: Uint8Array;
     try {
@@ -176,7 +184,7 @@ class Arena {
       const bytes =
         count > width ? block.slice(start * pageSize, (start + width) * pageSize) : block;
       this.cache.set(first + start, bytes);
-      if (this.cache.size > 64) {
+      if (this.cache.size * width * pageSize > 4 * 1024 * 1024) {
         const oldest = this.cache.keys().next();
         if (!oldest.done) this.cache.delete(oldest.value);
       }

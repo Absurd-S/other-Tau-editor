@@ -5,6 +5,7 @@ import {
 } from "@tau/database-replication/main/learning-resources";
 import { prepareReplicaFileForDatabase } from "./file-source-input";
 import {
+  prepareReplicaWrite,
   replicaDatabaseProfile,
   replicaDatabasePhysicalConnection,
 } from "../database-replication/managed";
@@ -52,6 +53,8 @@ export async function prepareLearningMarkdownPath(
     getAbsoluteMarkdownPath(path, name),
     check
   );
+  const ready = prepareReplicaWrite(db);
+  if (ready) await ready;
   check();
   return reference;
 }
@@ -82,6 +85,8 @@ export async function prepareReplicaLearningResource<T extends LearningResourceS
   const prepared = await prepareLearningResourceSource(input, reference =>
     prepareReplicaFileForDatabase(db, reference, scope)
   );
+  const ready = prepareReplicaWrite(db);
+  if (ready) await ready;
   scope();
   return prepared;
 }

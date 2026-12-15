@@ -9,6 +9,8 @@ export interface DatabaseReadResponse<T> {
   readonly value: T;
 }
 export interface DatabaseReplicaNotice extends DatabaseConnection {
+  readonly documentKeys?: import("@tau/database-replication/store").ReplicaCommitted["documentKeys"];
+  readonly updates?: readonly import("@tau/database-replication/store").ReplicaTableUpdate[];
   readonly origin?: "local" | "remote";
   readonly reset?: boolean;
   readonly diagnosticContext?: import("@tau/database-replication/diagnostics").ReplicaDiagnosticContext;

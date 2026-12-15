@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
 import type { CapturedRow } from "../driver";
-import type { ReplicaProjector } from "../projections";
+import type { ReplicaProjectionScope, ReplicaProjector } from "../projections";
 import { quoteIdentifier } from "../catalog";
 import { withReplicaInstallScope } from "../install-scope";
 import { materializePomodoroCalendarPlan } from "./pomodoro-calendar-plan";
@@ -9,7 +9,8 @@ import { materializePomodoroCalendarPlan } from "./pomodoro-calendar-plan";
 /** 用户安排及历史番茄钟从规范事实还原，待办窗口标记保持本机来源。 */
 export function calendarRecordProjection(
   db: Database.Database,
-  profile: ReplicationProfile
+  profile: ReplicationProfile,
+  scope?: ReplicaProjectionScope
 ): ReplicaProjector {
   const record = profile.tables.find(table => table.name === "calendar_event_records");
   const mapping = profile.tables.find(table => table.name === "pomodoro_calendar_mapping");
@@ -25,29 +26,33 @@ export function calendarRecordProjection(
   const actual = db.prepare("PRAGMA table_info(calendar_event)").all() as { name: string }[];
   if (actual.length !== columns.length || actual.some(column => !columns.includes(column.name)))
     throw new Error("日程读取列与规范存储不一致，需要同源迁移");
-  if (db.prepare("SELECT 1 FROM calendar_event_origins WHERE kind='legacy' LIMIT 1").get())
-    throw new Error("旧日程来源尚未证明，原始记录保留");
-  if (
-    !mapping &&
-    db.prepare("SELECT 1 FROM calendar_event_origins WHERE kind='pomodoro' LIMIT 1").get()
-  )
-    throw new Error("历史番茄钟日程需要会话来源事实，不能作为缓存忽略");
-  if (
-    db
-      .prepare(
-        "SELECT 1 FROM calendar_event e WHERE NOT EXISTS(SELECT 1 FROM calendar_event_origins o WHERE o.calendar_event_id=e.id) LIMIT 1"
-      )
-      .get()
-  )
-    throw new Error("日程读取行没有来源回执，需要显式准备");
-  if (
-    db
-      .prepare(
-        "SELECT 1 FROM calendar_event_origins o WHERE o.kind IN('manual','pomodoro') AND NOT EXISTS(SELECT 1 FROM calendar_event_records r WHERE r.id=o.calendar_event_id) LIMIT 1"
-      )
-      .get()
-  )
-    throw new Error("日程规范记录缺失，不能从缓存重新造事实");
+  const validate = () => {
+    if (db.prepare("SELECT 1 FROM calendar_event_origins WHERE kind='legacy' LIMIT 1").get())
+      throw new Error("旧日程来源尚未证明，原始记录保留");
+    if (
+      !mapping &&
+      db.prepare("SELECT 1 FROM calendar_event_origins WHERE kind='pomodoro' LIMIT 1").get()
+    )
+      throw new Error("历史番茄钟日程需要会话来源事实，不能作为缓存忽略");
+    if (
+      db
+        .prepare(
+          "SELECT 1 FROM calendar_event e WHERE NOT EXISTS(SELECT 1 FROM calendar_event_origins o WHERE o.calendar_event_id=e.id) LIMIT 1"
+        )
+        .get()
+    )
+      throw new Error("日程读取行没有来源回执，需要显式准备");
+    if (
+      db
+        .prepare(
+          "SELECT 1 FROM calendar_event_origins o WHERE o.kind IN('manual','pomodoro') AND NOT EXISTS(SELECT 1 FROM calendar_event_records r WHERE r.id=o.calendar_event_id) LIMIT 1"
+        )
+        .get()
+    )
+      throw new Error("日程规范记录缺失，不能从缓存重新造事实");
+  };
+  if (scope?.onAudit) scope.onAudit(validate);
+  else validate();
   const fields = columns.filter(column => column !== "id"),
     names = columns.map(quoteIdentifier).join(",");
   const install =

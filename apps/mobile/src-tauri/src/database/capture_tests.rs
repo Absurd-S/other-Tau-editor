@@ -78,7 +78,10 @@ fn daily_actor_settlement_is_captured_and_replay_has_only_the_declared_effects()
     assert_eq!(applied.status, rusqlite::ffi::SQLITE_OK);
     let mut effects = Vec::new();
     observed.changeset_strm(&mut effects).unwrap();
-    assert!(super::super::replica_native::same_effects(&bytes, &effects).unwrap());
+    let expected = super::super::replica_native::ExpectedEffects::new(
+        super::super::replica_native::inspect(&bytes).unwrap(),
+    );
+    assert!(super::super::replica_native::same_effects(&expected, &effects).unwrap());
     target.execute_batch("COMMIT").unwrap();
     assert_eq!(
         target
@@ -922,6 +925,10 @@ fn native_capture_ports() {
                     Ok(&db)
                 })
             }
+            "snapshotEvidenceFlushed" => {
+                super::super::replica_snapshot::receipt::tail::flush();
+                Ok(serde_json::Value::Null)
+            }
             "snapshotInventory" => Ok(json!(super::super::replica_snapshot::active_count()?)),
             "snapshotOpen" => {
                 if input["payload"]["scope"]["database"] != "library" {
@@ -1382,7 +1389,12 @@ fn native_capture_ports() {
                 let cache = crate::replica_resource_cache::pins(&root)?;
                 let mut pinned = cache.lock().map_err(|_| "cache fixture poisoned")?;
                 if matches!(request.action, ResourceAction::CacheInventory) {
-                    return crate::replica_resource_cache::inventory(&db, &root, &pinned);
+                    return crate::replica_resource_cache::inventory(
+                        &db,
+                        &root,
+                        &pinned,
+                        path.parent().ok_or("fixture root missing")?,
+                    );
                 }
                 if matches!(request.action, ResourceAction::RetentionPins) {
                     return crate::replica_resource_cache::retention_pins(&db, &pinned);

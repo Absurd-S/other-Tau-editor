@@ -1,6 +1,6 @@
 //! Native installs acknowledge a portable field only once all referenced bytes authenticate.
 use super::{capture, replica_json, replica_native::RowChange};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -28,21 +28,45 @@ fn count(value: &Value, max: usize) -> Result<usize, String> {
         .filter(|n| *n > 0 && *n <= max && n.to_string() == text)
         .ok_or_else(|| INVALID.into())
 }
-fn object(db: &Connection, kind: &str, key: &str) -> Result<Vec<u8>, String> {
-    let bytes: Vec<u8> = db
-        .query_row(
-            "SELECT bytes FROM replica_field_objects WHERE kind=?1 AND hash=unhex(?2)",
-            params![kind, key],
-            |r| r.get(0),
-        )
-        .map_err(|_| INVALID)?;
-    if bytes.is_empty() || bytes.len() > CHUNK || hash(&bytes) != key {
-        return Err(INVALID.into());
-    }
-    Ok(bytes)
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    saved: &'a Connection,
+    staged: Option<&'a Connection>,
 }
-fn manifest(db: &Connection, kind: &str, key: &str) -> Result<Vec<Value>, String> {
-    let bytes = object(db, kind, key)?;
+
+impl<'a> Source<'a> {
+    fn existing(saved: &'a Connection) -> Self {
+        Self {
+            saved,
+            staged: None,
+        }
+    }
+    fn object(self, kind: &str, key: &str) -> Result<Vec<u8>, String> {
+        let read = |db: &Connection| {
+            db.prepare_cached(
+                "SELECT bytes FROM replica_field_objects WHERE kind=?1 AND hash=unhex(?2)",
+            )?
+            .query_row(params![kind, key], |r| r.get::<_, Vec<u8>>(0))
+            .optional()
+        };
+        let new = self
+            .staged
+            .map(read)
+            .transpose()
+            .map_err(|_| INVALID)?
+            .flatten();
+        let bytes = match new {
+            Some(bytes) => bytes,
+            None => read(self.saved).map_err(|_| INVALID)?.ok_or(INVALID)?,
+        };
+        if bytes.is_empty() || bytes.len() > CHUNK || hash(&bytes) != key {
+            return Err(INVALID.into());
+        }
+        Ok(bytes)
+    }
+}
+fn manifest(source: Source<'_>, kind: &str, key: &str) -> Result<Vec<Value>, String> {
+    let bytes = source.object(kind, key)?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     if replica_json::canonical_bytes(&value)? != bytes {
         return Err(INVALID.into());
@@ -54,7 +78,10 @@ fn manifest(db: &Connection, kind: &str, key: &str) -> Result<Vec<Value>, String
     }
 }
 pub(super) fn root(db: &Connection, key: &str) -> Result<(usize, String, Vec<Value>), String> {
-    let root = manifest(db, "roots", key)?;
+    source_root(Source::existing(db), key)
+}
+fn source_root(source: Source<'_>, key: &str) -> Result<(usize, String, Vec<Value>), String> {
+    let root = manifest(source, "roots", key)?;
     if root.len() != 5 || root[0] != "tau.field@1" || root[1] != "canonical-field-json@1" {
         return Err(INVALID.into());
     }
@@ -68,18 +95,51 @@ pub(super) fn root(db: &Connection, key: &str) -> Result<(usize, String, Vec<Val
     Ok((total, expected.to_owned(), pages.clone()))
 }
 fn read_root(db: &Connection, key: &str) -> Result<Value, String> {
-    read_root_with(db, key, |_, _| Ok(()))
+    read_root_with(Source::existing(db), key, true, |_, _| Ok(()))?.ok_or_else(|| INVALID.into())
 }
+// 单个无转义 SQL 文本或十六进制二进制有唯一的规范表示。片界切开 UTF-8、转义或结构化字段时走完整校验。
+fn scalar_part(bytes: &[u8], offset: usize, total: usize, blob: &mut bool) -> bool {
+    const TEXT: &[u8] = br#"{"kind":"values","values":[{"kind":"text","value":""#;
+    const BLOB: &[u8] = br#"{"kind":"values","values":[{"kind":"blob","value":""#;
+    const END: &[u8] = br#""}]}"#;
+    if offset == 0 {
+        *blob = bytes.starts_with(BLOB);
+        if !*blob && !bytes.starts_with(TEXT) {
+            return false;
+        }
+        if *blob && (total - BLOB.len() - END.len()) % 2 != 0 {
+            return false;
+        }
+    }
+    let start = TEXT.len().saturating_sub(offset);
+    let end = (total - END.len()).saturating_sub(offset).min(bytes.len());
+    let suffix = &bytes[end..];
+    if !suffix.is_empty() {
+        let begin = offset + end - (total - END.len());
+        if END.get(begin..begin + suffix.len()) != Some(suffix) {
+            return false;
+        }
+    }
+    let body = &bytes[start..end];
+    if *blob {
+        body.iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    } else {
+        std::str::from_utf8(body).is_ok()
+            && !body.iter().any(|b| *b < 32 || matches!(*b, b'"' | b'\\'))
+    }
+}
+
 fn read_root_with(
-    db: &Connection,
+    source: Source<'_>,
     key: &str,
+    expand: bool,
     mut visit: impl FnMut(&str, &str) -> Result<(), String>,
-) -> Result<Value, String> {
+) -> Result<Option<Value>, String> {
     visit("roots", key)?;
-    let (total, expected, pages) = root(db, key)?;
-    let mut original = Vec::with_capacity(total);
+    let (total, expected, pages) = source_root(source, key)?;
+    let mut parts = Vec::new();
     let mut sent = 0;
-    let mut hash = Sha256::new();
     for p in pages {
         let desc = p.as_array().filter(|a| a.len() == 2).ok_or(INVALID)?;
         let n = count(&desc[0], PAGE)?;
@@ -88,7 +148,7 @@ fn read_root_with(
         }
         let page_key = digest(&desc[1])?;
         visit("pages", page_key)?;
-        let page = manifest(db, "pages", page_key)?;
+        let page = manifest(source, "pages", page_key)?;
         if page.len() != 2 || page[0] != "tau.field-parts@1" {
             return Err(INVALID.into());
         }
@@ -101,17 +161,42 @@ fn read_root_with(
             }
             let chunk_key = digest(&desc[1])?;
             visit("chunks", chunk_key)?;
-            let bytes = object(db, "chunks", chunk_key)?;
-            if bytes.len() != n {
-                return Err(INVALID.into());
-            }
+            parts.push((chunk_key.to_owned(), n));
             sent += n;
-            hash.update(&bytes);
-            original.extend_from_slice(&bytes);
         }
     }
-    if sent != total || format!("{:x}", hash.finalize()) != expected {
+    if sent != total {
         return Err(INVALID.into());
+    }
+    let mut hash = Sha256::new();
+    let mut original = Vec::with_capacity(if expand { total } else { 0 });
+    let mut blob = false;
+    let mut scalar = !expand;
+    let mut offset = 0;
+    for (index, (key, n)) in parts.iter().enumerate() {
+        let bytes = source.object("chunks", key)?;
+        if bytes.len() != *n {
+            return Err(INVALID.into());
+        }
+        hash.update(&bytes);
+        if scalar && !scalar_part(&bytes, offset, total, &mut blob) {
+            scalar = false;
+            original.reserve_exact(total);
+            // 只在后续分片首次出现转义或结构变化时回读已验前缀；每片仍重新核对内容地址。
+            for (key, _) in &parts[..index] {
+                original.extend_from_slice(&source.object("chunks", key)?);
+            }
+        }
+        if !scalar {
+            original.extend_from_slice(&bytes);
+        }
+        offset += bytes.len();
+    }
+    if format!("{:x}", hash.finalize()) != expected {
+        return Err(INVALID.into());
+    }
+    if scalar {
+        return Ok(None);
     }
     let field: Value = serde_json::from_slice(&original).map_err(|_| INVALID)?;
     drop(original);
@@ -119,7 +204,7 @@ fn read_root_with(
         return Err(INVALID.into());
     }
     super::replica_row_reencoding::validate_field(&field).map_err(|_| INVALID)?;
-    Ok(field)
+    Ok(Some(field))
 }
 fn fields(
     event: &mut Value,
@@ -165,13 +250,17 @@ impl Frame {
         })?;
         Ok(frame)
     }
-    fn budget(&self, db: &Connection, sizes: &mut BTreeMap<String, usize>) -> Result<(), String> {
+    fn budget(
+        &self,
+        source: Source<'_>,
+        sizes: &mut BTreeMap<String, usize>,
+    ) -> Result<(), String> {
         let mut total = self.bytes;
         for (key, occurrences) in &self.occurrences {
             let size = match sizes.get(key) {
                 Some(size) => *size,
                 None => {
-                    let (size, _, _) = root(db, key)?;
+                    let (size, _, _) = source_root(source, key)?;
                     sizes.insert(key.clone(), size);
                     size
                 }
@@ -189,7 +278,7 @@ impl Frame {
     }
 }
 pub(super) fn inflate(db: &Connection, event: &mut Value, bytes: usize) -> Result<(), String> {
-    Frame::read(event, bytes)?.budget(db, &mut BTreeMap::new())?;
+    Frame::read(event, bytes)?.budget(Source::existing(db), &mut BTreeMap::new())?;
     fields(event, |value, key| {
         *value = read_root(db, key)?;
         Ok(())
@@ -294,13 +383,88 @@ impl Install {
         db.execute("UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version) WHERE id='main'",[]).map_err(|_|INVALID)?;
         Ok(())
     }
-    pub(super) fn verify(&self, db: &Connection) -> Result<(), String> {
+    // 同一变化集可同时带来标记和新分片。只在存在标记时为新旧对象组成临时读取视图。
+    pub(super) fn preflight(
+        &self,
+        db: &Connection,
+        changes: &mut super::replica_commit::PreparedChanges<'_, '_>,
+    ) -> Result<FieldProof, String> {
+        if self.frames.is_empty() {
+            return Ok(FieldProof(None));
+        }
+        let view = Connection::open("").map_err(|_| INVALID)?;
+        view.execute_batch("PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-4096;
+            CREATE TABLE objects(kind TEXT,hash TEXT,PRIMARY KEY(kind,hash)) WITHOUT ROWID;
+            CREATE TABLE replica_field_objects(kind TEXT,hash BLOB,bytes BLOB,PRIMARY KEY(kind,hash)) WITHOUT ROWID;
+            BEGIN").map_err(|_| INVALID)?;
+        if self.needs_table {
+            let mut insert = view
+                .prepare("INSERT INTO replica_field_objects VALUES(?1,?2,?3)")
+                .map_err(|_| INVALID)?;
+            changes.visit(|row| {
+                if row.table() == "replica_field_objects" {
+                    insert
+                        .execute(params![
+                            row.text_key(0).ok_or(INVALID)?,
+                            row.new_blob(1).ok_or(INVALID)?,
+                            row.new_blob(2).ok_or(INVALID)?
+                        ])
+                        .map_err(|_| INVALID)?;
+                }
+                Ok(())
+            })?;
+        }
+        let source = Source {
+            saved: db,
+            staged: self.needs_table.then_some(&view),
+        };
+        let include = |kind: &str, key: &str| -> Result<(), String> {
+            view.prepare_cached("INSERT OR IGNORE INTO objects VALUES(?1,?2)")
+                .map_err(|_| INVALID)?
+                .execute(params![kind, key])
+                .map_err(|_| INVALID)?;
+            Ok(())
+        };
         let mut sizes = BTreeMap::new();
         for frame in &self.frames {
-            frame.budget(db, &mut sizes)?;
+            frame.budget(source, &mut sizes)?;
         }
         for key in sizes.keys() {
-            read_root(db, key)?;
+            read_root_with(source, key, false, include)?;
+        }
+        Ok(FieldProof(Some(view)))
+    }
+}
+
+// 原事务独立核对每一个已验对象的内容地址，不再次组装整份逻辑字段。
+pub(super) struct FieldProof(Option<Connection>);
+impl FieldProof {
+    pub(super) fn verify(&self, db: &Connection) -> Result<(), String> {
+        let Some(view) = &self.0 else {
+            return Ok(());
+        };
+        if db.is_autocommit() {
+            return Err(INVALID.into());
+        }
+        let mut objects = view
+            .prepare("SELECT kind,hash FROM objects")
+            .map_err(|_| INVALID)?;
+        let mut rows = objects.query([]).map_err(|_| INVALID)?;
+        let mut read = db
+            .prepare("SELECT bytes FROM replica_field_objects WHERE kind=?1 AND hash=unhex(?2)")
+            .map_err(|_| INVALID)?;
+        while let Some(row) = rows.next().map_err(|_| INVALID)? {
+            let kind: String = row.get(0).map_err(|_| INVALID)?;
+            let key: String = row.get(1).map_err(|_| INVALID)?;
+            let relevant = read
+                .query_row(params![kind, key], |record| {
+                    let bytes = record.get_ref(0)?.as_blob()?;
+                    Ok(!bytes.is_empty() && bytes.len() <= CHUNK && hash(bytes) == key)
+                })
+                .map_err(|_| INVALID)?;
+            if !relevant {
+                return Err(INVALID.into());
+            }
         }
         Ok(())
     }
@@ -349,7 +513,7 @@ pub(super) fn verify_rollup(
             return Err(INVALID.into());
         }
         previous = key;
-        read_root_with(db, key, |kind, hash| {
+        read_root_with(Source::existing(db), key, false, |kind, hash| {
             insert
                 .execute(params![kind, hash])
                 .map(|_| ())
@@ -457,11 +621,26 @@ mod tests {
     }
     #[test]
     fn authenticated_chunks_must_restore_a_canonical_typed_field() {
-        let db = table();
-        for value in [
-            json!({"kind":"values","values":[{"kind":"text","value":"a".repeat(CHUNK)}]}),
-            json!({"kind":"other","data":"a".repeat(CHUNK)}),
+        for (value, valid) in [
+            (
+                json!({"kind":"values","values":[{"kind":"text","value":"a".repeat(CHUNK)}]}),
+                true,
+            ),
+            (
+                json!({"kind":"values","values":[{"kind":"blob","value":"af".repeat(CHUNK/2)}]}),
+                true,
+            ),
+            (
+                json!({"kind":"values","values":[{"kind":"text","value":format!("{}\n尾行","a".repeat(CHUNK))}]}),
+                true,
+            ),
+            (
+                json!({"kind":"values","values":[{"kind":"blob","value":format!("{}ff0G","af".repeat(CHUNK/2))}]}),
+                false,
+            ),
+            (json!({"kind":"other","data":"a".repeat(CHUNK)}), false),
         ] {
+            let db = table();
             let raw = replica_json::canonical_bytes(&value).unwrap();
             let parts = raw
                 .chunks(CHUNK)
@@ -484,7 +663,46 @@ mod tests {
                 ]))
                 .unwrap(),
             );
-            if value["kind"] == "values" {
+            if valid {
+                assert_eq!(read_root(&db, &root).unwrap(), value);
+                // 预检同时读取旧页和本次新增的末片，安装时不能放过已换字节的旧对象。
+                let last = &raw[CHUNK..];
+                let remove = || {
+                    db.execute(
+                        "DELETE FROM replica_field_objects WHERE kind='chunks' AND hash=unhex(?1)",
+                        [hash(last)],
+                    )
+                    .unwrap()
+                };
+                remove();
+                let mut session = rusqlite::session::Session::new(&db).unwrap();
+                session.attach(Some("replica_field_objects")).unwrap();
+                put(&db, "chunks", last);
+                let mut delta = Vec::new();
+                session.changeset_strm(&mut delta).unwrap();
+                drop(session);
+                remove();
+                let mut event = json!({"mutations":[{"fields":{"body":{"$tauField":root}}}]});
+                let mut fields = Install::default();
+                let bytes = replica_json::canonical_bytes(&event).unwrap().len();
+                fields.frames.push(Frame::read(&mut event, bytes).unwrap());
+                let mut changes = super::super::replica_commit::Changes::Flat(&delta)
+                    .prepare(|row| fields.inspect(row))
+                    .unwrap();
+                let proof = fields.preflight(&db, &mut changes).unwrap();
+                let tx = db.unchecked_transaction().unwrap();
+                changes
+                    .apply_in_transaction(&tx, &BTreeMap::new(), &[])
+                    .unwrap();
+                proof.verify(&tx).unwrap();
+                tx.execute(
+                    "UPDATE replica_field_objects SET bytes=x'01' WHERE kind='pages'",
+                    [],
+                )
+                .unwrap();
+                assert!(proof.verify(&tx).is_err());
+                tx.rollback().unwrap();
+                put(&db, "chunks", last);
                 assert_eq!(read_root(&db, &root).unwrap(), value);
                 let roots = json!([root]);
                 verify_rollup(&db, 3, Some(&roots)).unwrap();
@@ -501,6 +719,9 @@ mod tests {
                 assert!(verify_rollup(&db, 3, Some(&roots)).is_err());
             } else {
                 assert!(read_root(&db, &root).is_err());
+                assert!(
+                    read_root_with(Source::existing(&db), &root, false, |_, _| Ok(())).is_err()
+                );
             }
         }
     }

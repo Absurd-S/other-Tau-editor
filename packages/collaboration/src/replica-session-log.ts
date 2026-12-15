@@ -113,6 +113,8 @@ export const sessionRecordReplicaCodec: ReplicaValueCodec = {
   },
   rowValidation: {
     reads: ["chat_session_records"],
+    requiresExistingReads: true,
+    readColumns: ["material"],
     cacheable: true,
     validate(row, read) {
       const record = sqlRecord([row.material]);

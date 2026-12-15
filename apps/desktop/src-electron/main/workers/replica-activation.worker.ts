@@ -1,8 +1,16 @@
+import { joinDesktopReplica } from "../modules/database-replication/join-activation";
+import { prepareHistoricalBoards } from "../modules/whiteboard-documents/resource-references";
 import { memorySample } from "../services/replica-memory";
 import { runReplicaUpgrade } from "../modules/database-replication/upgrade";
 import { ensureMainSchema, assertCurrentMainSchema } from "../modules/main-schema";
 import { sqliteVecExtensionPath } from "../utils/sqlite-vec-path";
 import { activationFailure } from "../modules/database-replication/activation-failure";
+import { statSync } from "node:fs";
+import {
+  installDesktopPlan,
+  requiresIsolatedInstall,
+} from "../modules/database-replication/isolated-install";
+import { installDesktopBaseline } from "../modules/database-replication/isolated-baseline";
 import { parentPort, workerData } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
@@ -10,11 +18,14 @@ import {
   mainReplicaSource,
   mainReplicaMaterial,
 } from "@tau/database-replication/main/registration";
-import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
-import { ReplicaStore } from "@tau/database-replication/store";
+import {
+  ReplicaDiagnostics,
+  readReplicaDiagnosticState,
+} from "@tau/database-replication/diagnostics";
+import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { throttleReplicaProgress } from "@tau/database-replication/progress";
 import { desktopReplicaCodecs } from "../modules/database-replication/codecs";
-import { ReplicaDriver } from "../modules/database-replication/driver";
+import { readReplicaImageDigest, ReplicaDriver } from "../modules/database-replication/driver";
 import { desktopMainReplicaStoreOptions } from "../modules/database-replication/main-storage";
 import type {
   ActivationJob,
@@ -29,23 +40,66 @@ const check = () => {
       job.kind === "plan" ? "REPLICA_PLAN_CANCELLED" : "REPLICA_ACTIVATION_CANCELLED"
     );
 };
+async function confirm(
+  message: Extract<
+    ActivationMessage,
+    | { confirm: unknown }
+    | { board: unknown }
+    | { installBaseline: unknown }
+    | { installation: unknown }
+    | { references: true }
+  >
+) {
+  const port = parentPort;
+  if (!port) throw new Error("REPLICA_ACTIVATION_WORKER_CLOSED");
+  await new Promise<void>(resolve => {
+    port.once("message", () => resolve());
+    send(message);
+  });
+  check();
+}
 async function run() {
   check();
-  const db = new Database(job.file, { fileMustExist: true, readonly: job.kind === "verify" });
+  const db = new Database(job.file, {
+    fileMustExist: true,
+    readonly:
+      job.kind === "diagnostics" ||
+      job.kind === "whiteboards" ||
+      job.kind === "verify" ||
+      job.kind === "image" ||
+      job.kind === "audit" ||
+      job.kind === "admissions" ||
+      job.kind === "references",
+  });
   try {
+    if (job.kind === "join") {
+      await joinDesktopReplica(db, job, check, send);
+      return;
+    }
+    if (job.kind === "diagnostics") {
+      const state = db.transaction(() => ({
+        sampledAt: Date.now(),
+        ...readReplicaDiagnosticState(db),
+      }))();
+      send({ state });
+      return;
+    }
+    if (job.kind === "whiteboards") {
+      await prepareHistoricalBoards(db, check, board => confirm({ board }));
+      return;
+    }
+    if (job.kind === "image") {
+      const digest = readReplicaImageDigest(db, job.image, check);
+      if (job.read && db.prepare("PRAGMA foreign_key_check").get())
+        throw new Error("冷开复制快照未通过外键核验");
+      send({ digest });
+      return;
+    }
     if (job.kind === "upgrade") {
       db.loadExtension(sqliteVecExtensionPath());
       await runReplicaUpgrade(db, job, {
         check,
-        confirm: async step => {
-          const port = parentPort;
-          if (!port) throw new Error("REPLICA_ACTIVATION_WORKER_CLOSED");
-          await new Promise<void>(resolve => {
-            port.once("message", () => resolve());
-            send({ confirm: step });
-          });
-          check();
-        },
+        confirm: step => confirm({ confirm: step }),
         migrate: ensureMainSchema,
         assertSchema: () => assertCurrentMainSchema(db),
         progress: progress => send({ progress }),
@@ -98,7 +152,7 @@ async function run() {
       desktopReplicaCodecs,
       {
         ...desktopMainReplicaStoreOptions(job.policies),
-        initialization: job.kind === "plan" ? "resume" : "create",
+        initialization: job.kind === "baseline" ? "create" : "resume",
         diagnostics: new ReplicaDiagnostics(job.configuration, diagnostic => send({ diagnostic })),
         diagnosticRole: "candidate",
         resolvePreviousProfiles: async (_, profile) => {
@@ -113,20 +167,113 @@ async function run() {
       }
     );
     try {
+      if (job.kind === "references" || job.kind === "admissions") {
+        const current = () => {
+          check();
+          const info = statSync(job.file, { bigint: true });
+          if (info.dev !== job.device || info.ino !== job.inode)
+            throw new Error("REPLICA_PLAN_STALE");
+        };
+        current();
+        if (job.kind === "admissions") {
+          const ranges = store.collectAdmissionRanges(job.owners, check);
+          current();
+          send({ ranges });
+          return;
+        }
+        const writer = new Database(job.file, { fileMustExist: true });
+        try {
+          await store.installReferenceIndex(writer, job.targetIndex, current, () =>
+            confirm({ references: true })
+          );
+        } finally {
+          writer.close();
+        }
+        return;
+      }
+      if (job.kind === "audit") {
+        await store.prepareLocalCapture();
+        check();
+        return;
+      }
+      let baselineMirror: NonNullable<ReplicaStoreOptions["preparedBaseline"]>["mirror"];
       const result = await store.planSnapshot(
         job.kind === "plan" && job.verified,
         check,
         async mirror => {
           send({ memory: memorySample("activation", "mirror-ready") });
-          await mirror.db.backup(job.mirrorFile);
+          if (job.mirrorFile) await mirror.db.backup(job.mirrorFile);
+          if ("target" in job && job.target) baselineMirror = mirror;
         },
         progress => {
           check();
           report(progress);
-        }
+        },
+        job.kind === "plan" ? job.maintenance : undefined
       );
       check();
-      send({ result });
+      if (job.kind === "baseline" && job.target) {
+        const target = job.target;
+        const current = () => {
+          check();
+          const file = statSync(target.file, { bigint: true });
+          if (file.dev !== target.device || file.ino !== target.inode)
+            throw new Error("REPLICA_PLAN_STALE");
+        };
+        current();
+        const active = new Database(target.file, { fileMustExist: true });
+        try {
+          const driver = new ReplicaDriver({}, active);
+          const stamp = driver.stamp();
+          // 两条连接的观察在安装授权时重叠，任一侧有提交都不得覆盖旧候选。
+          const version = active.pragma("data_version", { simple: true });
+          await confirm({ installBaseline: "before" });
+          current();
+          if (
+            driver.stamp() !== stamp ||
+            mainReplicaMaterial(active) ||
+            mainReplicaSource(active) !== job.configuration.source
+          )
+            throw new Error("REPLICA_PLAN_STALE");
+          const installed = await ReplicaStore.open(
+            driver,
+            job.configuration,
+            job.policies,
+            undefined,
+            undefined,
+            desktopReplicaCodecs,
+            {
+              ...desktopMainReplicaStoreOptions(job.policies),
+              previousProfiles: job.previousProfiles,
+              initialization: "create",
+              diagnosticRole: "candidate",
+              preparedBaseline: {
+                result,
+                mirror: baselineMirror,
+                zone: new Date().getTimezoneOffset(),
+                install: commit => installDesktopBaseline(driver, job.file, stamp, current, commit),
+              },
+            }
+          );
+          installed.close({ keepDatabase: true });
+          await confirm({ installBaseline: "committed" });
+          current();
+          if (active.pragma("data_version", { simple: true }) !== version)
+            throw new Error("REPLICA_PLAN_STALE");
+        } finally {
+          active.close();
+        }
+      } else if (job.kind === "plan" && job.target && requiresIsolatedInstall(result)) {
+        await installDesktopPlan(
+          job,
+          job.target,
+          result,
+          baselineMirror,
+          check,
+          installation => confirm({ installation }),
+          store.diagnostics
+        );
+      } else send({ result });
     } finally {
       store.close({ keepDatabase: true });
     }

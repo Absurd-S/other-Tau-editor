@@ -279,7 +279,8 @@ it("未发布复制布局被拒绝时保全原字节、额外列和未确认输�
 
 it("插件声明的加列升级失败保留旧原字节和未确认输入，重试只增加空版本列", () => {
   db.exec(currentSchema);
-  db.exec(`ALTER TABLE plugin_entities DROP COLUMN storage_contract;
+  db.exec(`DROP INDEX idx_plugin_entities_undeclared; DROP INDEX idx_plugin_records_undeclared;
+    ALTER TABLE plugin_entities DROP COLUMN storage_contract;
     ALTER TABLE plugin_records DROP COLUMN storage_contract;
     INSERT INTO plugin_entities(id,plugin_id,kind,key,content_id,meta,create_time,update_time) VALUES(7,'legacy','note','old',0,CAST(x'00FF80' AS TEXT),9007199254740993,2);
     INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time) VALUES('old','legacy','notes',CAST(x'7B0020' AS TEXT),9007199254740993,2);
@@ -460,7 +461,7 @@ it("闪卡排期升级保留原进度与旧评分，失败回滚且不会从旧�
     "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(3,'old deck',1,2);INSERT INTO flashcards(id,deck_id,type,prompt,data,due_time,last_review_time,review_count,memory_stability,memory_difficulty,status,create_time,update_time)VALUES(7,3,'qa','[]','{}',1700100000000,1700000000000,9,5.25,4.5,'suspended',3,4);INSERT INTO flashcard_reviews(id,card_id,deck_id,rating,review_time,interval)VALUES(8,7,3,'easy',1600000000000,123);INSERT INTO schema_meta VALUES('main_schema_version','34',1);INSERT INTO replica_inbox VALUES('flashcard-queued',x'00FF80',NULL,'received',NULL)"
   );
   db.exec(
-    "ALTER TABLE vibe_learning_resources DROP COLUMN markdown_images;ALTER TABLE vibe_learning_resources DROP COLUMN markdown_resource;ALTER TABLE vibe_learning_resources DROP COLUMN source_content_id;ALTER TABLE vibe_learning_resources DROP COLUMN thumbnail_resource;INSERT INTO vibe_learning_project(id,title,create_time,update_time)VALUES(9,'retained',1,2);INSERT INTO vibe_learning_resources(id,project_id,create_time,update_time,name,original_path,resource_type,markdown_path)VALUES(71,9,9007199254740993,2,'raw','original.bin','txt','original.md');INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time)VALUES(81,9,'retained',1,2);INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,detail,data,create_time,update_time)VALUES(91,81,'qa',CAST(x'FF0080' AS TEXT),'retained question detail','{}',9007199254740993,2)"
+    "DROP INDEX idx_vlr_pending_clip;DROP INDEX idx_vlr_blob_markdown_resource;ALTER TABLE vibe_learning_resources DROP COLUMN markdown_images;ALTER TABLE vibe_learning_resources DROP COLUMN markdown_resource;ALTER TABLE vibe_learning_resources DROP COLUMN source_content_id;ALTER TABLE vibe_learning_resources DROP COLUMN thumbnail_resource;INSERT INTO vibe_learning_project(id,title,create_time,update_time)VALUES(9,'retained',1,2);INSERT INTO vibe_learning_resources(id,project_id,create_time,update_time,name,original_path,resource_type,markdown_path)VALUES(71,9,9007199254740993,2,'raw','original.bin','txt','original.md');INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time)VALUES(81,9,'retained',1,2);INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,detail,data,create_time,update_time)VALUES(91,81,'qa',CAST(x'FF0080' AS TEXT),'retained question detail','{}',9007199254740993,2)"
   );
   const learning = () => ({
     quiz: db
@@ -524,7 +525,10 @@ it("闪卡排期升级保留原进度与旧评分，失败回滚且不会从旧�
 });
 
 it("正文任务转出槽位升级保留旧待办和关联，失败不留下半个字段且重开不重写", () => {
-  db.exec(currentSchema.replaceAll(", document_task_origin TEXT", ""));
+  db.exec(currentSchema);
+  db.exec(`DROP INDEX idx_todo_item_origin; DROP INDEX idx_todo_note_origin;
+      ALTER TABLE todo_item DROP COLUMN document_task_origin;
+      ALTER TABLE todo_note_link DROP COLUMN document_task_origin;`);
   db.exec(
     "INSERT INTO schema_meta VALUES('main_schema_version','33',1);INSERT INTO todo_group(id,title,create_time,update_time)VALUES(7,'original',1,2);INSERT INTO todo_item(id,group_id,title,create_time,update_time,tags)VALUES(41,7,'retained',3,4,'[\"original\"]');INSERT INTO todo_note_link(id,todo_id,content_id,title,create_time,update_time)VALUES(42,41,999,'retained note',5,6);INSERT INTO replica_inbox VALUES('queued',x'00FF',NULL,'received',NULL)"
   );
@@ -813,7 +817,8 @@ it("规则来源时间升级保留旧行，未知时间保持空值，失败后�
 
 it("系统槽位升级保留原编号、偏好和同名用户数据，新增字段失败时整笔回滚", () => {
   db.exec(currentSchema);
-  db.exec(`ALTER TABLE calendar_group DROP COLUMN system_key; ALTER TABLE calendar DROP COLUMN system_key;
+  db.exec(`DROP INDEX idx_calendar_group_system_key; DROP INDEX idx_calendar_system_key;
+    ALTER TABLE calendar_group DROP COLUMN system_key; ALTER TABLE calendar DROP COLUMN system_key;
     INSERT INTO calendar_group(id,name,is_system,parent_group_id,create_time,update_time) VALUES(100,'系统日历',1,NULL,1,2),(102,'用户',0,NULL,1,2),(110,'待办清单',0,100,1,2),(111,'待办清单',0,100,1,2);
     INSERT INTO calendar(id,title,color,group_id,visible,pinned,order_index,create_time,update_time) VALUES(120,'截止任务','purple',110,0,1,42,3,4),(121,'截止任务','red',110,1,0,0,3,4),(122,'周期任务','green',110,1,0,0,3,4),(123,'番茄钟','red',100,1,0,0,3,4),(124,'截止任务','blue',102,1,0,0,3,4);
     CREATE VIEW retained_system_view AS SELECT id,title FROM calendar;

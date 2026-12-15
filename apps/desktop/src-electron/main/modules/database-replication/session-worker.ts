@@ -1,3 +1,4 @@
+import { beginReplicaPlanning } from "./planning-load";
 import { observeResourceWork, type ResourceWork } from "./resource-diagnostics";
 import { replicaDiagnosticId } from "@tau/database-replication/diagnostics";
 import { recordMemory, type ReplicaMemoryMessage } from "../../services/replica-memory";
@@ -55,6 +56,7 @@ async function execute(job: SessionJob, access: SessionAccess, work: ResourceWor
       work.step = phase;
     });
   const worker = new Worker(join(__dirname, "replica-session-worker.js"), { workerData: job });
+  worker.once("exit", beginReplicaPlanning());
   try {
     return await new Promise<Result>((resolve, reject) => {
       const serve = async <K extends keyof SessionRequests>({ kind, value, port }: Request<K>) => {

@@ -34,7 +34,19 @@ import { fallbackCommandContext } from "@tau/rpc";
 import type DatabaseType from "better-sqlite3";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { fileFingerprint } from "../../main/modules/database-replication/session-projection";
+import { runSessionJob } from "../../main/modules/database-replication/session-worker";
+import type { SessionPrefix } from "../../main/modules/database-replication/session-job";
+import { replicaDatabasePhysicalConnection } from "../../main/modules/database-replication/managed";
+import { measureReplicaWork } from "@tau/database-replication/diagnostics";
+import {
+  appendFileSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import sharp from "sharp";
 import { afterEach, expect, it, vi } from "vitest";
@@ -160,10 +172,15 @@ vi.mock("../../main/modules/database", () => ({
       if (!files) throw new Error("missing resource service");
       return files.importFile(path, check);
     },
-    resolveReplicaResource: (name: string, reference: string, check: () => void) => {
+    resolveReplicaResource: (
+      name: string,
+      reference: string,
+      check: () => void,
+      foreground = true
+    ) => {
       const files = host.resources.get(name);
       if (!files) throw new Error("missing resource service");
-      return files.resolve(reference, check);
+      return files.resolve(reference, check, foreground);
     },
   },
 }));
@@ -310,6 +327,162 @@ it("缺目标的旧发布账目和缺原件的排除意图原样进入首次基�
   expect(raw(left)).toEqual(original);
   expect(right.db.prepare("SELECT * FROM resource_blobs").all()).toEqual([]);
 });
+
+it.runIf(process.env.TAU_CHAT_SESSION_PRESSURE === "1")(
+  "跨页盘点 129 份会话时跳过全部未改原件，替换一份只复核这一份",
+  async () => {
+    const side = await fullPeer(pathFor("idle-session"), "left", noNetwork);
+    const db = side.db;
+    host.directory = side.directory;
+    const directory = join(side.directory, "sessions", "main");
+    mkdirSync(directory, { recursive: true });
+    side.store.driver.db.exec(
+      "INSERT OR IGNORE INTO library_identity VALUES(1,'content-resources','base',NULL,1)"
+    );
+    const timestamp = "2026-12-12T00:00:00Z";
+    const header = (id: string) =>
+      JSON.stringify({ type: "session", id, version: 3, timestamp, cwd: "" }) + "\n";
+    db.transaction(() => {
+      const insert = db.prepare(
+        "INSERT INTO chat_session(id,scope,session_file,create_time,update_time) VALUES(?,'main-chat',?,1,2)"
+      );
+      for (let i = 0; i < 129; i++) {
+        const id = "session-" + i;
+        writeFileSync(join(directory, id + ".jsonl"), header(id));
+        insert.run(id, id + ".jsonl");
+      }
+    })();
+    const cache = new Map<string, string>();
+    const capture = () =>
+      captureMediaSessionLogs(
+        db,
+        {
+          source: db
+            .prepare("SELECT source_id FROM library_identity WHERE id=1")
+            .pluck()
+            .get() as string,
+          directory: join(side.directory, "resources"),
+          files: side.files,
+          check: () => undefined,
+          localPath: () => null,
+          download: async () => {
+            throw new Error("unexpected download");
+          },
+        },
+        cache
+      );
+    const physical = replicaDatabasePhysicalConnection(db);
+    const cold = measureReplicaWork(physical);
+    expect((await capture()).prepared).toBe(129);
+    expect(cold().sessionCaptureBytes).toBeGreaterThan(0);
+    const hot = measureReplicaWork(physical);
+    expect((await capture()).prepared).toBe(0);
+    expect(hot().sessionCaptureBytes).toBe(0);
+    const text =
+      header("session-128") +
+      JSON.stringify({
+        type: "message",
+        id: "last",
+        parentId: null,
+        timestamp,
+        message: { role: "user", content: "恢复" },
+      }) +
+      "\n";
+    writeFileSync(join(directory, "replacement"), text);
+    renameSync(join(directory, "replacement"), join(directory, "session-128.jsonl"));
+    expect((await capture()).prepared).toBe(1);
+    expect(hot().sessionCaptureBytes).toBe(Buffer.byteLength(text));
+  },
+  30000
+);
+
+it.runIf(process.env.TAU_CHAT_SESSION_PRESSURE === "1")(
+  "会话末尾续写只接收新增材料，旧行改写、跨分支和重号重新核对原件",
+  async () => {
+    const path = join(pathFor("append"), "tail.jsonl");
+    const timestamp = "2026-12-12T00:00:00Z";
+    const line = (id: string, parentId: string | null) =>
+      JSON.stringify({
+        type: "message",
+        id,
+        parentId,
+        timestamp,
+        message: { role: "user", content: "你好" },
+      }) + "\n";
+    const start =
+      JSON.stringify({ type: "session", id: "tail", version: 3, timestamp, cwd: "" }) + "\n";
+    let text =
+      start +
+      Array.from({ length: 513 }, (_, i) => line(String(i), i ? String(i - 1) : null)).join("");
+    writeFileSync(path, text);
+    const history = new Map<string, string>();
+    let prefix: SessionPrefix | undefined;
+    let loaded = 0;
+    const unexpected = async (): Promise<never> => {
+      throw new Error("unexpected resource");
+    };
+    const capture = async () => {
+      const result = await runSessionJob(
+        {
+          kind: "capture",
+          id: "tail",
+          path,
+          witness: fileFingerprint(lstatSync(path, { bigint: true })),
+          prefix,
+        },
+        {
+          page: async after => {
+            const ids = [...history.keys()]
+              .sort()
+              .filter(id => id > after)
+              .slice(0, 32);
+            loaded += ids.length;
+            return ids.map(id => {
+              const material = history.get(id);
+              if (!material) throw new Error("missing material");
+              return { id, material };
+            });
+          },
+          commit: async records => {
+            for (const row of records) history.set(row.id, row.material);
+            return records.length;
+          },
+          read: unexpected,
+          resource: unexpected,
+          bytes: unexpected,
+          toolImage: unexpected,
+          verify: unexpected,
+        }
+      );
+      if (!result || !("prepared" in result)) throw new Error("missing capture");
+      prefix = result.prefix;
+      return result.prepared;
+    };
+    await capture();
+    text += line("next", "512");
+    appendFileSync(path, line("next", "512"));
+    expect(await capture()).toBe(1);
+    expect(loaded).toBe(0);
+    const log = () =>
+      readSessionLog(
+        Object.fromEntries([...history].map(([id, material]) => [id, JSON.parse(material)]))
+      );
+    const records = log();
+    const next = Object.values(records).find(row => row.nativeId === "next");
+    if (!next?.parent) throw new Error("missing parent");
+    expect(records[next.parent].nativeId).toBe("512");
+    text = text.replace("你好", "旧行") + line("later", "next");
+    writeFileSync(path, text);
+    expect(await capture()).toBeGreaterThan(1);
+    expect(loaded).toBeGreaterThan(0);
+    appendFileSync(path, line("branch", "0"));
+    expect(await capture()).toBe(1);
+    const prior = log();
+    appendFileSync(path, line("next", "branch"));
+    await expect(capture()).rejects.toThrow(/重复/);
+    expect(log()).toEqual(prior);
+  }
+);
 
 it("工具图片在原设备补回后跨端恢复，旧消息和后续分支保持原身份", async () => {
   const path = pathFor("tool-images");
@@ -727,9 +900,20 @@ it("Notebook 剪藏在同步库批量保存后可单篇更新，接收端按需�
   });
   // 模拟旧版已同步正文、图片仍留在原设备的资料。
   left.db
-    .prepare("UPDATE vibe_learning_resources SET markdown_images=NULL WHERE name='B.md'")
+    .prepare(
+      "UPDATE vibe_learning_resources SET markdown_images=NULL WHERE name IN ('A.md','B.md')"
+    )
     .run();
   await recoverNotebookImages("left");
+  const marked = left.db
+    .prepare("SELECT markdown_images FROM vibe_learning_resources WHERE name='A.md'")
+    .pluck()
+    .get();
+  expect(JSON.parse(String(marked))).toMatchObject({ images: [], pending: false });
+  const stable = left.db.prepare("SELECT total_changes()").pluck();
+  const before = stable.get();
+  await recoverNotebookImages("left");
+  expect(stable.get()).toBe(before);
   writeFileSync(join(left.directory, "resources", legacyFile), legacyBytes);
   await recoverNotebookImages("left");
   const original = ResourceTable.getAllResources(left.db).find(row => row.name === "A.md");
@@ -2159,7 +2343,7 @@ it("音视频正式生产者跨端保全原字节、正文拥有者及并发说�
   expect(stored(right, remoteAudioItem.contentId).content).toEqual(
     stored(left, body.contentId).content
   );
-});
+}, 30000);
 
 it.runIf(process.env.TAU_FIVE_LIBRARY_DELETE_STRESS === "1")(
   "五类内容库批量删除与离线更新冲突后不复活，原附件及三端全量事实保持一致",

@@ -171,8 +171,8 @@ export async function peer(
           const projection = contentReplicaProjection(database, profile, scope);
           return {
             tables: projection.tables,
-            apply(changes, source) {
-              const tables = projection.apply(changes, source);
+            apply(changes, source, logicalTables) {
+              const tables = projection.apply(changes, source, logicalTables);
               if (control.fail) throw new Error("table-reference projection interrupted");
               return tables;
             },

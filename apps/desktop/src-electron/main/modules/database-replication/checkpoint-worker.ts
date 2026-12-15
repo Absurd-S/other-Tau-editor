@@ -1,3 +1,4 @@
+import { beginReplicaPlanning } from "./planning-load";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import type {
@@ -15,6 +16,7 @@ export const encodeDesktopCheckpointPart: CheckpointPartEncoder = (input, signal
       const worker = new Worker(join(__dirname, "replica-checkpoint-worker.js"), {
         workerData: input,
       });
+      worker.once("exit", beginReplicaPlanning());
       const cancel = () => void worker.terminate();
       signal.addEventListener("abort", cancel, { once: true });
       let result: EncodedCheckpointPart | undefined;

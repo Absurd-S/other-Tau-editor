@@ -1,3 +1,4 @@
+import { prepareReplicaWrite } from "../database-replication/managed";
 import { canonicalJson } from "@tau/db-schema/replication";
 import {
   readPluginStorageDeclaration,
@@ -154,6 +155,8 @@ export default class PluginEntityTable {
             request.patch.meta === undefined
               ? undefined
               : await preparePluginStoragePayload(db, request.patch.meta, storage);
+          const preparingWrite = prepareReplicaWrite(db);
+          if (preparingWrite) await preparingWrite;
           return this.update(db, {
             ...request,
             patch: { ...request.patch, ...(meta === undefined ? {} : { meta }) },
@@ -296,6 +299,8 @@ export default class PluginEntityTable {
     assertPluginStorageDeclaration(db, request.input.storage);
     const content = await this.resolveContent(db, request.input);
     const meta = await preparePluginStoragePayload(db, request.input.meta, request.input.storage);
+    const preparingWrite = prepareReplicaWrite(db);
+    if (preparingWrite) await preparingWrite;
     request = { ...request, input: { ...request.input, meta } };
     // Markdown 转换期间可能已切库或关库
     this.assertDatabase(db, request.databaseName);

@@ -240,6 +240,16 @@ it("资源根同时保留冷缓存、未落盘正文与历史旧封面，损坏�
   writeFileSync(join(output, "active.yjs"), Y.encodeStateAsUpdate(doc));
   writeFileSync(join(output, "roots.json"), JSON.stringify(result));
   console.info("[hot-retention-roots]", output);
+  const next = "5".repeat(64);
+  doc.transact(() => {
+    doc.getMap("meta").set("bannerBg", "tau-resource:" + next);
+    expect(readContentCacheRoots(local, active).complete).toBe(false);
+  });
+  const changed = readContentCacheRoots(local, active);
+  expect(changed.complete).toBe(true);
+  expect(changed.roots.map(ref => JSON.parse(ref.key)[0][1].values[0].value).sort()).toEqual(
+    [...refs.slice(0, 3).map(ref => ref.slice(13)), next].sort()
+  );
   new ContentLocalState(local.db).saveDocumentDraft(
     { workspaceId: "library", ...identity },
     "view",

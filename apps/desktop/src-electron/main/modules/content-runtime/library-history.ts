@@ -7,11 +7,7 @@ import recoverRetirements from "@tau/db-schema/src/history-archive/recover-retir
 import preserveRetirements from "@tau/db-schema/src/history-archive/preserve-retirements.sql?raw";
 import { upgradeHistoryBackup } from "../main-history-payload";
 import { decodeHistoryPayload } from "../history-payload";
-import {
-  hydrateHistoryDependencies,
-  retainDocumentHistory,
-  requestHistoryRetention,
-} from "./history-retention";
+import { hydrateHistoryDependencies, retainDocumentHistory } from "./history-retention";
 import recover from "@tau/db-schema/src/history-archive/recover.sql?raw";
 import preserve from "@tau/db-schema/src/history-archive/preserve.sql?raw";
 import fixVersions from "@tau/db-schema/src/history-archive/fix-versions.sql?raw";
@@ -135,7 +131,6 @@ export function captureLibraryHistory(
   publication?: { contentId: number; stateHash: string; legacyBaseline?: Uint8Array }
 ) {
   prepareHistoryBackup(store.db);
-  let receiptOnly = false;
   const evidence = { baselines: 0, digestMatches: 0, byteMatches: 0, added: 0, retired: 0 };
   db.prepare("ATTACH DATABASE ? AS history_cache").run(store.db.name);
   try {
@@ -176,7 +171,6 @@ export function captureLibraryHistory(
       ) {
         confirmPublication();
         db.exec("DROP TABLE temp.history_documents");
-        receiptOnly = true;
         return;
       }
       db.exec(recoverRetirements);
@@ -226,8 +220,6 @@ export function captureLibraryHistory(
     }).immediate();
   } finally {
     db.prepare("DETACH DATABASE history_cache").run();
-    // 新设备逐篇补本机回执时没有新增历史，不重复唤醒整库清理。
-    if (!receiptOnly) requestHistoryRetention(db);
   }
   return evidence;
 }

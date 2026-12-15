@@ -299,8 +299,13 @@ fn flashcard_schedule_upgrade_preserves_legacy_state_and_rollback_without_seedin
 #[test]
 fn document_task_origin_columns_upgrade_atomically_without_guessing_old_promotions() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(&MAIN_SCHEMA_SQL.replace(", document_task_origin TEXT", ""))
-        .unwrap();
+    db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    db.execute_batch(
+        "DROP INDEX idx_todo_item_origin; DROP INDEX idx_todo_note_origin;
+      ALTER TABLE todo_item DROP COLUMN document_task_origin;
+      ALTER TABLE todo_note_link DROP COLUMN document_task_origin;",
+    )
+    .unwrap();
     db.execute_batch("INSERT INTO schema_meta VALUES('main_schema_version','33',1);INSERT INTO todo_group(id,title,create_time,update_time)VALUES(7,'original',1,2);INSERT INTO todo_item(id,group_id,title,create_time,update_time,tags)VALUES(41,7,'retained',3,4,'[\"original\"]');INSERT INTO todo_note_link(id,todo_id,content_id,title,create_time,update_time)VALUES(42,41,999,'retained note',5,6);INSERT INTO replica_inbox VALUES('queued',x'00FF',NULL,'received',NULL)").unwrap();
     let exists = |table: &str| {
         db.query_row(&format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name='document_task_origin'"),[],|r|r.get::<_,i64>(0)).unwrap()
@@ -1173,7 +1178,8 @@ fn recurrence_projection_receipts_upgrade_without_adopting_or_dropping_legacy_ro
 fn system_slots_upgrade_keeps_original_addresses_preferences_and_duplicate_history() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(MAIN_SCHEMA_SQL).unwrap();
-    conn.execute_batch("ALTER TABLE calendar_group DROP COLUMN system_key; ALTER TABLE calendar DROP COLUMN system_key;
+    conn.execute_batch("DROP INDEX idx_calendar_group_system_key; DROP INDEX idx_calendar_system_key;
+    ALTER TABLE calendar_group DROP COLUMN system_key; ALTER TABLE calendar DROP COLUMN system_key;
       INSERT INTO calendar_group(id,name,is_system,parent_group_id,create_time,update_time) VALUES(100,'系统日历',1,NULL,1,2),(102,'用户',0,NULL,1,2),(110,'待办清单',0,100,1,2),(111,'待办清单',0,100,1,2);
       INSERT INTO calendar(id,title,color,group_id,visible,pinned,order_index,create_time,update_time) VALUES(120,'截止任务','purple',110,0,1,42,3,4),(121,'截止任务','red',110,1,0,0,3,4),(122,'周期任务','green',110,1,0,0,3,4),(123,'番茄钟','red',100,1,0,0,3,4),(124,'截止任务','blue',102,1,0,0,3,4);
       CREATE TRIGGER reject_system_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'system-upgrade-failure'); END;").unwrap();
@@ -2530,7 +2536,7 @@ fn flashcard_inline_upgrade_preserves_original_bytes_and_unconfirmed_queue() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
     db.execute_batch("ALTER TABLE flashcards DROP COLUMN prompt_contracts;ALTER TABLE flashcards DROP COLUMN detail_contracts;INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,detail,data,due_time,review_count,status,create_time,update_time)VALUES(7,1,'qa',CAST(x'FF0080' AS TEXT),'retained detail','{}',100,3,'review',9007199254740993,2);INSERT INTO replica_inbox VALUES('flashcard-queued',x'00FF80',NULL,'received',NULL);CREATE TRIGGER fail_flashcard_inline_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'flashcard-inline-failure');END").unwrap();
-    db.execute_batch("ALTER TABLE vl_quiz_item DROP COLUMN prompt_contracts;ALTER TABLE vl_quiz_item DROP COLUMN detail_contracts;ALTER TABLE vibe_learning_resources DROP COLUMN markdown_images;ALTER TABLE vibe_learning_resources DROP COLUMN markdown_resource;ALTER TABLE vibe_learning_resources DROP COLUMN source_content_id;ALTER TABLE vibe_learning_resources DROP COLUMN thumbnail_resource;INSERT INTO vibe_learning_project(id,title,create_time,update_time)VALUES(9,'retained',1,2);INSERT INTO vibe_learning_resources(id,project_id,create_time,update_time,name,original_path,resource_type,markdown_path)VALUES(71,9,9007199254740993,2,'raw','original.bin','txt','original.md');INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time)VALUES(81,9,'retained',1,2);INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,detail,data,create_time,update_time)VALUES(91,81,'qa',CAST(x'FF0080' AS TEXT),'retained detail','{}',9007199254740993,2)").unwrap();
+    db.execute_batch("ALTER TABLE vl_quiz_item DROP COLUMN prompt_contracts;ALTER TABLE vl_quiz_item DROP COLUMN detail_contracts;DROP INDEX idx_vlr_pending_clip;DROP INDEX idx_vlr_blob_markdown_resource;ALTER TABLE vibe_learning_resources DROP COLUMN markdown_images;ALTER TABLE vibe_learning_resources DROP COLUMN markdown_resource;ALTER TABLE vibe_learning_resources DROP COLUMN source_content_id;ALTER TABLE vibe_learning_resources DROP COLUMN thumbnail_resource;INSERT INTO vibe_learning_project(id,title,create_time,update_time)VALUES(9,'retained',1,2);INSERT INTO vibe_learning_resources(id,project_id,create_time,update_time,name,original_path,resource_type,markdown_path)VALUES(71,9,9007199254740993,2,'raw','original.bin','txt','original.md');INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time)VALUES(81,9,'retained',1,2);INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,detail,data,create_time,update_time)VALUES(91,81,'qa',CAST(x'FF0080' AS TEXT),'retained detail','{}',9007199254740993,2)").unwrap();
     let learning = || {
         let quiz = db
             .query_row(

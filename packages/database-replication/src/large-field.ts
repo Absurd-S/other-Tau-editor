@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { canonicalJson } from "@tau/db-schema/replication";
+import { canonicalJson, encodeReplicaEvent, type ReplicaEvent } from "@tau/db-schema/replication";
 import { isReplicaBytes, Buffer, encodeUtf8 } from "./bytes";
 import { createHash } from "./crypto";
 import { bytesHash } from "./objects";
@@ -124,28 +124,29 @@ function putValue(bytes: Uint8Array, put: ObjectPut) {
   );
 }
 
-function getValue(hash: string, get: ObjectGet) {
-  const root = readReplicaFieldRoot(get("roots", hash) ?? pending(), hash);
-  const parts = root.pages.flatMap(page => {
-    const list = readReplicaFieldPage(get("pages", page.hash) ?? pending(), page.hash);
-    if (list.length !== page.count) return invalid();
-    return list;
-  });
+type FieldRequest = readonly [ReplicaFieldKind, string];
+function* getValue(
+  root: ReturnType<typeof readReplicaFieldRoot>
+): Generator<FieldRequest, JsonObject, Uint8Array> {
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const whole = createHash("sha256");
   const strings: string[] = [];
   let offset = 0;
-  for (const part of parts) {
-    if (part.size !== Math.min(replicaFieldChunkBytes, root.length - offset)) return invalid();
-    const bytes = get("chunks", part.hash) ?? pending();
-    if (bytes.length !== part.size || bytesHash(bytes) !== part.hash) return invalid();
-    whole.update(bytes);
-    try {
-      strings.push(text.decode(bytes, { stream: true }));
-    } catch {
-      return invalid();
+  for (const page of root.pages) {
+    const parts = readReplicaFieldPage(yield ["pages", page.hash], page.hash);
+    if (parts.length !== page.count) return invalid();
+    for (const part of parts) {
+      if (part.size !== Math.min(replicaFieldChunkBytes, root.length - offset)) return invalid();
+      const bytes = yield ["chunks", part.hash];
+      if (bytes.length !== part.size || bytesHash(bytes) !== part.hash) return invalid();
+      whole.update(bytes);
+      try {
+        strings.push(text.decode(bytes, { stream: true }));
+      } catch {
+        return invalid();
+      }
+      offset += part.size;
     }
-    offset += part.size;
   }
   if (offset !== root.length || whole.digest("hex") !== root.sha256) return invalid();
   let raw: string, value: unknown;
@@ -231,32 +232,83 @@ export function validateReplicaFieldWire(bytes: Uint8Array): void {
 export function deflateReplicaFields(bytes: Uint8Array, put: ObjectPut): Uint8Array {
   if (bytes.length <= replicaFieldChunkBytes) return bytes;
   if (bytes.length > replicaFieldMaxBytes) return invalid();
-  const frame = json(bytes);
+  return deflate(json(bytes), bytes, put);
+}
+
+export function encodeCapturedPacket(event: ReplicaEvent, put: ObjectPut): Uint8Array {
+  const bytes = encodeReplicaEvent(event);
+  if (bytes.length <= replicaFieldChunkBytes) return bytes;
+  if (bytes.length > replicaFieldMaxBytes) return invalid();
+  // 只复制会被大字段标记替换的字段容器，保留已校验的逻辑事件交给本机合并。
+  const mutations = event.mutations.map(mutation =>
+    mutation.kind === "delete" ? mutation : { ...mutation, fields: { ...mutation.fields } }
+  );
+  return deflate({ ...event, mutations }, bytes, put);
+}
+
+function deflate(frame: unknown, bytes: Uint8Array, put: ObjectPut): Uint8Array {
   let changed = false;
+  const written = new Set<string>();
+  const save: ObjectPut = (kind, hash, value) => {
+    if (written.has(kind + hash)) return;
+    put(kind, hash, value);
+    written.add(kind + hash);
+  };
   visitFieldSlots(frame, (fields, key) => {
     if (marker(fields[key])) return;
     const raw = encodeUtf8(canonicalJson(fields[key]));
     if (raw.length <= replicaFieldChunkBytes) return;
-    fields[key] = { $tauField: putValue(raw, put) };
+    fields[key] = { $tauField: putValue(raw, save) };
     changed = true;
   });
   return changed ? encodeUtf8(canonicalJson(frame)) : bytes;
 }
-export function inflateReplicaFields(bytes: Uint8Array, get: ObjectGet): Uint8Array {
+// 同步存储与异步下载共用解码器。先按出现次数核对整帧预算，再逐块读取原件。
+function* inflate(bytes: Uint8Array): Generator<FieldRequest, Uint8Array, Uint8Array> {
   if (!containsMarker(bytes)) return bytes;
   const frame = json(bytes);
   const refs = fieldReferences(frame);
   if (!refs.size) return bytes;
   const sizes = new Map<string, number>();
-  for (const hash of refs.keys())
-    sizes.set(hash, readReplicaFieldRoot(get("roots", hash) ?? pending(), hash).length);
+  const roots = new Map<string, ReturnType<typeof readReplicaFieldRoot>>();
+  for (const hash of refs.keys()) {
+    const root = readReplicaFieldRoot(yield ["roots", hash], hash);
+    sizes.set(hash, root.length);
+    roots.set(hash, root);
+  }
   assertReplicaFieldBudget(bytes.length, refs, sizes);
   if (canonicalJson(frame) !== decoder.decode(bytes)) return invalid();
+  const values = new Map<string, JsonObject>();
+  for (const [hash, root] of roots) values.set(hash, yield* getValue(root));
   visitFieldSlots(frame, (fields, key) => {
     const hash = marker(fields[key]);
-    if (hash) fields[key] = getValue(hash, get);
+    if (hash) fields[key] = values.get(hash) ?? invalid();
   });
   return encodeUtf8(canonicalJson(frame));
+}
+
+export function inflateReplicaFields(bytes: Uint8Array, get: ObjectGet): Uint8Array {
+  const reader = inflate(bytes);
+  let step = reader.next();
+  while (!step.done) step = reader.next(get(...step.value) ?? pending());
+  return step.value;
+}
+
+export async function inflateReplicaFieldsAsync(
+  bytes: Uint8Array,
+  get: (kind: ReplicaFieldKind, hash: string) => Promise<Uint8Array>
+): Promise<Uint8Array> {
+  const reader = inflate(bytes);
+  let step = reader.next();
+  let last: { hash: string; bytes: Uint8Array } | undefined;
+  while (!step.done) {
+    const [kind, hash] = step.value;
+    const value: Uint8Array =
+      kind === "chunks" && last?.hash === hash ? last.bytes : await get(kind, hash);
+    last = kind === "chunks" ? { hash, bytes: value } : undefined;
+    step = reader.next(value);
+  }
+  return step.value;
 }
 
 export function replicaFieldStorage(db: Database.Database): { get: ObjectGet; put: ObjectPut } {

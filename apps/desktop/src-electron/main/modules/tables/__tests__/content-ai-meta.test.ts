@@ -43,8 +43,12 @@ describe("content_ai_meta", () => {
     const row = must(ContentAiMetaTable.get(db, id), "ContentAiMetaTable.get(db, id)");
     expect(row).toMatchObject({ createTime: 100, updateTime: 200, textDigest: "d2", model: "p/n" });
     expect(row.meta.title).toBe("新标题");
-    ContentAiMetaTable.touch(db, id, 300);
-    expect(ContentAiMetaTable.get(db, id)).toMatchObject({ updateTime: 300, textDigest: "d2" });
+    ContentAiMetaTable.upsert(
+      db,
+      { contentId: id, textDigest: "d2", meta: row.meta, model: "p/n" },
+      300
+    );
+    expect(ContentAiMetaTable.get(db, id)).toMatchObject({ updateTime: 200, textDigest: "d2" });
   });
 
   it("正文引用计数归零后保留元信息", () => {
@@ -62,7 +66,17 @@ describe("content_ai_meta", () => {
     const kept = addContent();
     ContentAiMetaTable.upsert(db, { contentId: kept, textDigest: "d", meta: META, model: "p/m" });
     ContentAiMetaTable.upsert(db, { contentId: 999, textDigest: "d", meta: META, model: "p/m" });
-    expect(ContentAiMetaTable.removeOrphans(db)).toBe(1);
+    const restored = addContent();
+    const { ids } = ContentAiMetaTable.orphanPage(db);
+    expect(ids).toEqual([999]);
+    ContentAiMetaTable.upsert(db, {
+      contentId: restored,
+      textDigest: "d",
+      meta: META,
+      model: "p/m",
+    });
+    expect(ContentAiMetaTable.removeOrphans(db, [...ids, restored])).toBe(1);
+    expect(ContentAiMetaTable.get(db, restored)?.meta).toEqual(META);
     expect([...ContentAiMetaTable.getMany(db, [kept, 999]).keys()]).toEqual([kept]);
   });
 

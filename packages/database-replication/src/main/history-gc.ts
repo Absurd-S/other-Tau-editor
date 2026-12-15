@@ -1,11 +1,6 @@
-import { readDocumentIdentity, readDocumentState } from "@tau/collaboration";
-import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import {
-  canonicalJson,
-  nativeValue,
-  replicaVectorCovers,
-  sqlValue,
-} from "@tau/db-schema/replication";
+import { verifiedDocumentId } from "./retention-roots";
+import { standardReplicaCodecs, decodeReplicaHistoryPayload } from "@tau/collaboration/replication";
+import { canonicalJson, replicaVectorCovers } from "@tau/db-schema/replication";
 import * as Y from "yjs";
 import { Buffer, encodeUtf8, isReplicaBytes } from "../bytes";
 import type { ReplicaFieldOriginalRequest } from "../field-original";
@@ -14,6 +9,23 @@ import type { ReplicaPeerPosition, ReplicaPeerView } from "../peers";
 import type { ReplicaResourceGcScope } from "../resource-gc";
 import { replicaResourceGcMembership } from "../resource-gc-control";
 import type { ReplicaStore } from "../store";
+
+const verifiedPayloads = new Map<string, string>();
+function historyDigest(state: Uint8Array | null, codec: string) {
+  if (codec !== "raw" && codec !== "gzip-v1") throw new Error("REPLICA_HISTORY_GC_INVALID");
+  if (state === null) return null;
+  if (!isReplicaBytes(state)) throw new Error("REPLICA_HISTORY_GC_INVALID");
+  const digest = bytesHash(state);
+  const key = codec + ":" + digest;
+  const known = verifiedPayloads.get(key);
+  if (known) return known;
+  const bytes = new Uint8Array(state.buffer, state.byteOffset, state.byteLength);
+  const payload = decodeReplicaHistoryPayload(codec, bytes);
+  Y.decodeUpdate(payload);
+  const value = bytes === payload ? digest : bytesHash(payload);
+  if (verifiedPayloads.size < 16384) verifiedPayloads.set(key, value);
+  return value;
+}
 
 interface HistoryPayload {
   readonly id: string;
@@ -47,6 +59,20 @@ export function observeReplicaHistoryGc(
   schemaRevision: number,
   local?: { readonly complete: boolean; readonly versions: Iterable<string> }
 ): ReplicaHistoryGcObservation {
+  const inventory = readHistoryInventory(store, schemaRevision, local);
+  const position = store.peerPosition();
+  const blockers =
+    store.driver.stamp() === inventory.stamp
+      ? inventory.blockers
+      : [...new Set([...inventory.blockers, "source-changed"])].sort();
+  return { ...inventory, position, blockers };
+}
+
+function readHistoryInventory(
+  store: ReplicaStore,
+  schemaRevision: number,
+  local?: { readonly complete: boolean; readonly versions: Iterable<string> }
+): Omit<ReplicaHistoryGcObservation, "position"> {
   const { db } = store.driver;
   if (db.inTransaction && !store.applyingMaintenance) throw new Error("REPLICA_TRANSACTION_ACTIVE");
   const stamp = store.driver.stamp();
@@ -86,14 +112,7 @@ export function observeReplicaHistoryGc(
           ![0, 1].includes(Number(row.retired))
         )
           throw new Error("REPLICA_HISTORY_GC_INVALID");
-        const values = standardReplicaCodecs["history-payload@1"]!.normalizeSql!([
-          sqlValue(row.state),
-          sqlValue(row.payload_codec),
-        ]);
-        const payload = nativeValue(values[0]!);
-        if (payload !== null && !isReplicaBytes(payload))
-          throw new Error("REPLICA_HISTORY_GC_INVALID");
-        if (payload) Y.decodeUpdate(payload);
+        const payload = historyDigest(row.state, row.payload_codec);
         const metadata = JSON.parse(row.metadata);
         if (!metadata || typeof metadata !== "object" || Array.isArray(metadata))
           throw new Error("REPLICA_HISTORY_GC_INVALID");
@@ -107,7 +126,7 @@ export function observeReplicaHistoryGc(
           retired: Boolean(row.retired),
           marked: Boolean(row.marked),
           metadata: row.metadata,
-          payload: payload === null ? null : bytesHash(payload),
+          payload,
           physicalBytes: row.state?.length ?? 0,
         });
       }
@@ -145,21 +164,15 @@ export function observeReplicaHistoryGc(
           JOIN content_document_states s USING(content_id)
           WHERE EXISTS(SELECT 1 FROM content_history_retirements t WHERE t.document_id=d.document_id)`)
           .iterate() as Iterable<{ document_id: string; state: Uint8Array; state_hash: string }>) {
-          const doc = new Y.Doc({ gc: false });
-          try {
-            Y.applyUpdate(doc, readDocumentState(row.state));
-            if (readDocumentIdentity(doc).documentId === row.document_id) continue;
-            const proofs = matches.all(row.document_id, row.state_hash) as string[];
-            if (!proofs.length) blockers.add("pending-input");
-            for (const proof of proofs) {
-              let id: string | null = proof;
-              while (id && !protectedIds.has(id)) {
-                protectedIds.add(id);
-                id = byId.get(id)?.previous ?? null;
-              }
+          if (verifiedDocumentId(row.state, row.state_hash) === row.document_id) continue;
+          const proofs = matches.all(row.document_id, row.state_hash) as string[];
+          if (!proofs.length) blockers.add("pending-input");
+          for (const proof of proofs) {
+            let id: string | null = proof;
+            while (id && !protectedIds.has(id)) {
+              protectedIds.add(id);
+              id = byId.get(id)?.previous ?? null;
             }
-          } finally {
-            doc.destroy();
           }
         }
         for (const id of protectedIds) roots.push(id);
@@ -237,7 +250,6 @@ export function observeReplicaHistoryGc(
   } finally {
     if (!readOnly) db.pragma("query_only=OFF");
   }
-  const position = store.peerPosition();
   if (store.driver.stamp() !== stamp) blockers.add("source-changed");
   return {
     scope: {
@@ -250,7 +262,6 @@ export function observeReplicaHistoryGc(
     },
     actor: store.configuration.actor,
     stamp,
-    position,
     inventory: digest(versions.map(({ physicalBytes: _bytes, ...version }) => version)),
     roots,
     blockers: [...blockers].sort(),
@@ -444,22 +455,52 @@ export function restoreReplicaHistoryGcAncestors(
     readonly payload: string;
     readonly original: ReplicaFieldOriginalRequest;
   }>,
-  local?: { readonly complete: boolean; readonly versions: Iterable<string> }
+  local?: { readonly complete: boolean; readonly versions: Iterable<string> },
+  retiring?: readonly { readonly id: string }[]
 ) {
-  const observation = observeReplicaHistoryGc(store, schemaRevision, local),
+  return hydrateReplicaHistoryGcPayloads(
+    store,
+    missingHistoryAncestors(store, schemaRevision, local, retiring),
+    originals
+  );
+}
+
+export function missingHistoryAncestors(
+  store: ReplicaStore,
+  schemaRevision: number,
+  local?: { readonly complete: boolean; readonly versions: Iterable<string> },
+  retiring?: readonly { readonly id: string }[]
+) {
+  const observation = readHistoryInventory(store, schemaRevision, local),
     versions = new Map(observation.versions.map(version => [version.id, version]));
   if (
     observation.blockers.includes("invalid-material") ||
     observation.blockers.includes("source-changed")
   )
     throw new Error("REPLICA_HISTORY_GC_INVALID: 历史材料无法核对，原输入保留");
+  const missing = (ids: ReadonlySet<string>) => [...ids].filter(id => !versions.get(id)?.payload);
   const { needed, blockers } = replicaHistoryPayloadDependencies(
     versions,
     local?.complete ? observation.roots : versions.keys()
   );
   if (blockers.has("invalid-history-chain"))
     throw new Error("REPLICA_HISTORY_GC_INVALID: 历史依赖不完整，原输入保留");
-  return hydrateReplicaHistoryGcPayloads(store, needed, originals);
+  // 本轮仍需要的退役项本身成为根，差异预览还可能需要该项的前态。
+  if (retiring && local?.complete) {
+    const protectedIds = retiring.filter(
+      entry => observation.blockers.length || needed.has(entry.id)
+    );
+    if (protectedIds.length) {
+      const expanded = replicaHistoryPayloadDependencies(versions, [
+        ...observation.roots,
+        ...protectedIds.map(entry => entry.id),
+      ]);
+      if (expanded.blockers.has("invalid-history-chain"))
+        throw new Error("REPLICA_HISTORY_GC_INVALID: 历史依赖不完整，原输入保留");
+      return missing(expanded.needed);
+    }
+  }
+  return missing(needed);
 }
 
 /** 调用方证明依赖后，只点查并补回指定的NULL载荷；缺一原件不写。 */

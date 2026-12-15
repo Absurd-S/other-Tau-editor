@@ -140,7 +140,8 @@ export async function prepareReplicaRollupSource(
     throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
   if (!Number.isSafeInteger(schemaRevision) || schemaRevision < 1)
     throw new Error("REPLICA_SCHEMA_REVISION_INVALID");
-  store.reconcile();
+  await store.reconcileRemote();
+  await store.preparePeerHorizon();
   const position = store.peerPosition(),
     own = store.peerView().devices.find(device => device.current);
   if (

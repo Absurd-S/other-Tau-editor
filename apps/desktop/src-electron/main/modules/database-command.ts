@@ -6,6 +6,7 @@ import {
   replicaDatabasePhysicalConnection,
   replicaDatabaseBatch,
   prepareReplicaWrite,
+  withReplicaCommand,
 } from "./database-replication/managed";
 
 const snapshotHandlers = new WeakSet<object>();
@@ -48,6 +49,15 @@ export function batchDatabaseCommand<A, R>(
     committed?.(db, result);
     return result;
   });
+}
+
+export function runDatabaseCommand<T>(
+  db: Database.Database,
+  handler: object,
+  check: () => void,
+  run: () => T
+) {
+  return asynchronousHandlers.has(handler) ? withReplicaCommand(db, check, run) : run();
 }
 
 export function prepareDatabaseCommand(database: Database.Database, handler: object) {

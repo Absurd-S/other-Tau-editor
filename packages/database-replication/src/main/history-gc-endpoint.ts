@@ -116,6 +116,8 @@ export class ReplicaHistoryGcEndpoint {
   execute(input: ReplicaFactGcAuthorization) {
     const authorization = structuredClone(input);
     return this.collect(async (store, proof) => {
+      await store.reconcileRemote();
+      await store.preparePeerHorizon();
       await valid(proof);
       const result = executeReplicaHistoryGc(
         store,
@@ -141,7 +143,8 @@ export class ReplicaHistoryGcEndpoint {
         request.frame,
         this.schemaRevision,
         localRoots(store, proof),
-        replicaHistoryGcOriginals(store, request.authorization.plan)
+        replicaHistoryGcOriginals(store, request.authorization.plan),
+        () => valid(proof)
       );
       await valid(proof);
       return result;
@@ -155,15 +158,19 @@ export class ReplicaHistoryGcEndpoint {
         ...store.configuration,
         id: bytesHash(request.plan),
       });
-      if (mark.handler !== "history-payload@1") throw new Error("REPLICA_HISTORY_GC_INVALID");
+      if (
+        mark.handler !== "history-payload@1" ||
+        mark.scope.checkpoint !== store.publicationCheckpointSource().header.id
+      )
+        throw new Error("REPLICA_HISTORY_GC_INVALID");
       const roots = localRoots(store, proof);
-      inspectReplicaHistoryGc(store, request.plan, this.schemaRevision, roots);
       const result = restoreReplicaHistoryGcAncestors(
         store,
         this.schemaRevision,
         replicaHistoryGcOriginals(store, request.plan),
         request.all ? { complete: false, versions: roots.versions } : roots
       );
+      if (result.restored.length) await store.preparePeerHorizon();
       await valid(proof);
       return {
         result,

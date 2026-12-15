@@ -1,3 +1,4 @@
+import { prepareReplicaWrite } from "../database-replication/managed";
 import { preparePluginStoragePayload } from "./plugin-storage";
 import Database from "better-sqlite3";
 import { basename } from "node:path";
@@ -61,6 +62,8 @@ export default class PluginTransactionTable {
         preparedOps.push({ ...op, data });
       } else preparedOps.push(op);
     }
+    const preparingWrite = prepareReplicaWrite(db);
+    if (preparingWrite) await preparingWrite;
     ops = preparedOps;
     // 正文转换期间可能已切库或关库
     this.assertDatabase(db, request.databaseName);

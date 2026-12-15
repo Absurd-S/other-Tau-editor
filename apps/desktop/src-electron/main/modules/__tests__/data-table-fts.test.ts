@@ -4,7 +4,8 @@ import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   diffDataTableFtsSources,
-  findDataTablesByDetailContentIds,
+  findDataTablesByContent,
+  invalidateTableDependencies,
   reconcileDataTableRowsFts,
   reindexDataTableRowsFts,
   searchDataTableRows,
@@ -181,12 +182,14 @@ describe("数据表行级 FTS 索引与全局检索", () => {
     expect(searchDataTableRows(mainDb, indexDb, { keyword: "归档专属词条" })).toEqual([]);
     expect(searchDataTableRows(mainDb, indexDb, { keyword: "查询专属词条" })).toEqual([]);
 
-    // 行正文更新后，findDataTablesByDetailContentIds 定位到该表并增量重索引
+    // 行正文更新后，findDataTablesByContent 定位到该表并增量重索引
     mainDb
       .prepare(`UPDATE contents SET content = ?, update_time = ? WHERE id = ?`)
       .run(slateJson("全新替换后的检索词"), clock++, bodyId);
     expect(diffDataTableFtsSources(mainDb, indexDb)).toEqual([activeTableId]);
-    expect(findDataTablesByDetailContentIds(mainDb, [bodyId])).toEqual([activeTableId]);
+    expect(await findDataTablesByContent(mainDb, [bodyId], [], () => false)).toEqual([
+      activeTableId,
+    ]);
 
     reindexDataTableRowsFts(mainDb, indexDb, [activeTableId]);
     expect(searchDataTableRows(mainDb, indexDb, { keyword: "全新替换" })[0]?.rowId).toBe("r1");
@@ -270,6 +273,15 @@ describe("数据表行级 FTS 索引与全局检索", () => {
       [{ id: "r1", title: "引用记录", rel: ["t1"], links: [{ kind: "article", id: artId }] }]
     );
     insertDatabaseItem("引用库", refTableId);
+    const linked = (id: number) =>
+      findDataTablesByContent(mainDb, [], [{ kind: "article", id }], () => false);
+    expect(await linked(artId + 1)).toEqual([]);
+    expect(await linked(artId)).toEqual([refTableId]);
+    mainDb.prepare("UPDATE data_tables SET ref_count=0 WHERE id=?").run(refTableId);
+    invalidateTableDependencies(mainDb);
+    expect(await linked(artId)).toEqual([]);
+    mainDb.prepare("UPDATE data_tables SET ref_count=1 WHERE id=?").run(refTableId);
+    invalidateTableDependencies(mainDb);
 
     await reconcileDataTableRowsFts(mainDb, indexDb, () => false);
     expect(

@@ -21,7 +21,6 @@ import {
   writeFileSync,
   readFileSync,
   renameSync,
-  rmSync,
   openSync,
   closeSync,
   constants,
@@ -51,46 +50,10 @@ export type { ConversationTreeNode };
 export const DISPLAY_ENTRY_TYPE = "desktop-display";
 export const LEAF_ENTRY_TYPE = "desktop-leaf";
 
-export function stageSessionProjection(file: string, bytes: Uint8Array) {
-  mkdirSync(dirname(file), { recursive: true });
-  const path = `${file}.replica-${randomUUID()}.tmp`;
-  const handle = openSync(path, "wx", 0o600);
-  try {
-    try {
-      writeFileSync(handle, bytes);
-    } finally {
-      closeSync(handle);
-    }
-  } catch (error) {
-    rmSync(path, { force: true });
-    throw error;
-  }
-  return { path, dispose: () => rmSync(path, { force: true }) };
-}
-
 const sameProjectionSource = (file: string, before: Uint8Array | undefined) =>
   existsSync(file)
     ? before !== undefined && readFileSync(file).equals(before)
     : before === undefined;
-
-export function installSessionProjection(
-  file: string,
-  before: Uint8Array | undefined,
-  after: Uint8Array,
-  check: () => void
-): boolean {
-  check();
-  if (!sameProjectionSource(file, before)) return false;
-  const staged = stageSessionProjection(file, after);
-  try {
-    check();
-    if (!sameProjectionSource(file, before)) return false;
-    renameSync(staged.path, file);
-    return true;
-  } finally {
-    staged.dispose();
-  }
-}
 
 /** 在现有SDK串行修改入口内调用，接收不替换会话对象或本机运行配置。 */
 export function receiveActiveSessionProjection(

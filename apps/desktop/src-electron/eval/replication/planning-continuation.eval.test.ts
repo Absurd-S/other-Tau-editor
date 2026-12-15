@@ -75,6 +75,38 @@ it("批量收件丢确认后按原件恢复，合并遇到并发本机修改仍�
   await f.replay();
 });
 
+it("连续本机提交使收件安装耗尽重试时保留原包，写入静默后只安装一次", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  const f = await fixture(64, driver => driver.db.exec("INSERT INTO facts VALUES(1,'local',0)"), {
+    createDriver: image => pageCandidate(runtime, image),
+  });
+  const peer = await f.peer("remote");
+  peer.write(db => db.exec("INSERT INTO facts VALUES(2,'remote',1)"));
+  const frames = peer.frames();
+  await f.endpoint.receiveBatch(frames, 1);
+  const updates: string[] = [];
+  f.endpoint.onCommitted(change => {
+    if (change.origin === "remote") updates.push(...change.tables);
+  });
+  const edit = "UPDATE facts SET score=score+1 WHERE id=1";
+  f.raceNextInstall(edit, edit, edit);
+  await expect(f.endpoint.reconcile()).rejects.toThrow("手机原生状态持续变化");
+  expect(updates).toEqual([]);
+  expect(f.native.db.prepare("SELECT title,score FROM facts").all()).toEqual([
+    { title: "local", score: 3n },
+  ]);
+  expect(await f.endpoint.knownEncodings(frames.map(digest))).toEqual(frames.map(digest));
+  await f.endpoint.reconcile();
+  await f.endpoint.reconcile();
+  expect(updates).toEqual(["facts"]);
+  expect(f.native.db.prepare("SELECT title,score FROM facts ORDER BY title").all()).toEqual([
+    { title: "local", score: 3n },
+    { title: "remote", score: 1n },
+  ]);
+  await f.replay();
+});
+
 it("分页重规划不能让远端删除留下未改写的孤儿行", async () => {
   const runtime = await WasmReplicaRuntime.create();
   owned.push(() => runtime.closePlanningFiles());
@@ -223,7 +255,7 @@ async function fixture(
     [];
   let lostAcknowledgement = false,
     corruptTail = false;
-  let race: string | undefined;
+  const installationRaces: string[] = [];
   let observation: SharedReplicaDriver | undefined;
   let pausedRead: { entered(): void; wait: Promise<void> } | undefined;
   const write = (sql: string) => {
@@ -258,6 +290,7 @@ async function fixture(
       bytes,
     });
   };
+  const captureRaces: string[] = [];
   const access: CapturedSourceAccess = {
     localInverse: rules.createDriver ? true : undefined,
     openSnapshot:
@@ -315,6 +348,8 @@ async function fixture(
       return { status: "ready", stamp: native.stamp(), batches, sequences };
     },
     async commit(input) {
+      const concurrent = captureRaces.shift();
+      if (concurrent) write(concurrent);
       if (input.expected !== native.stamp()) return null;
       native.db.transaction(() => {
         native.db.pragma("defer_foreign_keys=ON");
@@ -408,11 +443,8 @@ async function fixture(
           if (input.command === "snapshot")
             return { token: native.stamp(), image: native.db.serialize().toString("base64") };
           if (input.command !== "commit") throw new Error("unexpected command");
-          if (race) {
-            const sql = race;
-            race = undefined;
-            write(sql);
-          }
+          const race = installationRaces.shift();
+          if (race) write(race);
           if (input.expected !== native.stamp()) return { applied: false };
           native.db.transaction(() => {
             native.db.pragma("defer_foreign_keys=ON");
@@ -506,8 +538,11 @@ async function fixture(
         return { stamp, driver: new ReplicaDriver({}, Buffer.from(image)) };
       };
     },
-    raceNextInstall(sql: string) {
-      race = sql;
+    raceCaptureCommits(...sql: string[]) {
+      captureRaces.push(...sql);
+    },
+    raceNextInstall(...sql: string[]) {
+      installationRaces.push(...sql);
     },
     pauseNextRead() {
       let release: () => void = () => {
@@ -1219,6 +1254,34 @@ it("冻结后追加的本机写入沿原生证明接续，原捕获和接收副�
   });
   expect(f.native.db.prepare("SELECT id FROM replica_capture_batches").all()).toEqual([]);
   expect(f.endpoint.diagnostics.snapshots).toBe(snapshots);
+  await f.replay();
+});
+
+it("捕获提交被连续追加抢先后只确认原队首，断链时丢弃未确认结果", async () => {
+  const f = await fixture();
+  const increment = "UPDATE facts SET score=score+1 WHERE id=1";
+  f.write("INSERT INTO facts VALUES(1,'first',0)");
+  f.raceCaptureCommits(increment, increment);
+  expect(await f.planner.convert()).toMatchObject({ status: "stale", converted: 0 });
+  const queued = () =>
+    f.native.db.prepare("SELECT id FROM replica_capture_batches ORDER BY id").pluck().all();
+  const original = queued();
+  expect(original).toHaveLength(3);
+  const snapshots = f.planner.diagnostics.snapshots;
+  expect(await f.planner.convert()).toMatchObject({
+    status: "committed",
+    converted: 1,
+    pending: true,
+  });
+  expect(queued()).toEqual(original.slice(1));
+  expect(f.planner.diagnostics.snapshots).toBe(snapshots);
+  f.raceCaptureCommits(increment, increment);
+  expect(await f.planner.convert()).toMatchObject({ status: "stale", converted: 0 });
+  f.native.db.exec("UPDATE replica_state SET revision=revision+1");
+  await f.endpoint.reconcile();
+  expect(f.planner.diagnostics.snapshots).toBeGreaterThan(snapshots);
+  expect(queued()).toEqual([]);
+  expect(f.native.db.prepare("SELECT score FROM facts").pluck().get()).toBe(4n);
   await f.replay();
 });
 

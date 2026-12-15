@@ -158,6 +158,7 @@ vi.mock("../material-index", () => ({
 
 vi.mock("../video-note-index-db", () => ({
   default: mockContext.videoNoteIndexDbMock,
+  audioNoteIndexDBManager: mockContext.videoNoteIndexDbMock,
 }));
 
 vi.mock("../local-inference", () => ({

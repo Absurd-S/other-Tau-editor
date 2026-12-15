@@ -450,7 +450,9 @@ export async function importReplicaRollup(input: {
       }
     );
     if (!store.peerPosition().settled) invalid();
+    options.checkBootstrap?.();
     store.assertOriginalReplay();
+    options.checkBootstrap?.();
     driver.db.exec("RELEASE replica_rollup_import");
     active = false;
     return store;

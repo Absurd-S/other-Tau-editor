@@ -8,6 +8,7 @@ import hydrateSql from "@tau/db-schema/src/history-archive/hydrate.sql?raw";
 import replicaRetireSql from "@tau/db-schema/src/history-archive/replica-retire.sql?raw";
 import nextSql from "@tau/db-schema/src/history-archive/retention-next.sql?raw";
 import { warnThrottled } from "../../utils/throttled-log";
+import { prepareReplicaWrite } from "../database-replication/managed";
 import { replicaWriteTask } from "../database-replication/write-diagnostics";
 
 // Called inside the archive transaction, while native payload views are still available.
@@ -34,20 +35,12 @@ export function retainDocumentHistory(db: Database.Database, document: string, l
   return { retired, pruned };
 }
 
-export function retainLibraryHistory(db: Database.Database) {
-  if (!db.open || db.readonly || db.inTransaction) return { deferred: true, processed: false };
+function nonblocking<T>(db: Database.Database, work: () => T): T | undefined {
+  if (!db.open || db.readonly || db.inTransaction) return;
   const timeout = db.pragma("busy_timeout", { simple: true }) as number;
   db.pragma("busy_timeout=0");
   try {
-    return db
-      .transaction(() => {
-        const row = db.prepare(nextSql).get({ keep: policy.retainedRecords }) as
-          | { document_id: string }
-          | undefined;
-        if (!row) return { deferred: false, processed: false };
-        return { deferred: false, processed: true, ...retainDocumentHistory(db, row.document_id) };
-      })
-      .immediate();
+    return work();
   } catch (error) {
     if (
       typeof error === "object" &&
@@ -56,26 +49,71 @@ export function retainLibraryHistory(db: Database.Database) {
       typeof error.code === "string" &&
       /^(SQLITE_BUSY|SQLITE_LOCKED)/.test(error.code)
     )
-      return { deferred: true, processed: false };
+      return;
     throw error;
   } finally {
     if (db.open) db.pragma(`busy_timeout=${timeout}`);
   }
 }
 
-const pending = new Set<Database.Database>();
+function inspectPage(db: Database.Database, after: string | null) {
+  return nonblocking(
+    db,
+    () =>
+      db.prepare(nextSql).get({ after, keep: policy.retainedRecords }) as {
+        document_id: string | null;
+        next_document: string | null;
+      }
+  );
+}
+
+function retainCandidate(db: Database.Database, document: string) {
+  return nonblocking(db, () =>
+    db.transaction(() => retainDocumentHistory(db, document)).immediate()
+  );
+}
+
+export function retainLibraryHistory(db: Database.Database) {
+  let after: string | null = null;
+  do {
+    const page = inspectPage(db, after);
+    if (!page) return { deferred: true, processed: false };
+    if (page.document_id !== null) {
+      const result = retainCandidate(db, page.document_id);
+      return result
+        ? { deferred: false, processed: true, ...result }
+        : { deferred: true, processed: false };
+    }
+    after = page.next_document;
+  } while (after !== null);
+  return { deferred: false, processed: false };
+}
+
+const pending = new Map<Database.Database, string | null>();
 let scheduled = false;
+
+async function scan(db: Database.Database, after: string | null) {
+  const page = inspectPage(db, after);
+  if (!page) return;
+  const document = page.document_id;
+  if (document !== null) {
+    const ready = prepareReplicaWrite(db);
+    if (ready) await ready;
+    if (!replicaWriteTask.run("history-retention", () => retainCandidate(db, document))) return;
+  }
+  const next = document ?? page.next_document;
+  if (next !== null && !pending.has(db)) pending.set(db, next);
+}
 
 function drain() {
   if (scheduled || !pending.size) return;
   scheduled = true;
-  setImmediate(() => {
-    const db = pending.values().next().value;
-    if (db) {
-      pending.delete(db);
+  setImmediate(async () => {
+    const job = pending.entries().next().value;
+    if (job) {
+      pending.delete(job[0]);
       try {
-        const result = replicaWriteTask.run("history-retention", () => retainLibraryHistory(db));
-        if (result.processed) pending.add(db);
+        await scan(...job);
       } catch (error) {
         warnThrottled("history-retention", "[history] 历史条数清理未完成，事务已回滚", error);
       }
@@ -87,6 +125,6 @@ function drain() {
 
 export function requestHistoryRetention(db: Database.Database): void {
   if (!db.open) return;
-  pending.add(db);
+  pending.set(db, null);
   drain();
 }

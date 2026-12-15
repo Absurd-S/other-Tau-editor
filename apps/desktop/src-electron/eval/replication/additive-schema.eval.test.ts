@@ -37,6 +37,53 @@ const policies: Record<string, TablePolicy> = {
 const options = { protocolEpoch: 1 };
 
 it.each(["node", "wasm"] as const)(
+  "%s多个新增列版本交错后仍能按早期原规则解码，不用最近的定义替代",
+  async platform => {
+    const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const make = async (version: number) => {
+      const driver = runtime ? runtime.open() : new ReplicaDriver();
+      driver.db.exec(base);
+      if (version) driver.db.exec(`ALTER TABLE entries ADD COLUMN extra${version} TEXT`);
+      return ReplicaStore.open(
+        driver,
+        { source: "history", epoch: "epoch", actor: "device-" + version },
+        policies,
+        undefined,
+        undefined,
+        {},
+        options
+      );
+    };
+    const target = await make(0);
+    try {
+      const frames = [];
+      for (let version = 1; version <= 18; version++) {
+        const peer = await make(version);
+        try {
+          target.acceptSchema({
+            protocolEpoch: 1,
+            schemaRevision: version + 1,
+            profileHash: peer.profile.hash,
+            material: await peer.schemaMaterial(),
+          });
+          peer.write(db => db.exec(`UPDATE entries SET extra${version}='copy'`));
+          const event = peer.frames()[0];
+          if (!event) throw new Error("缺少旧规则原包");
+          frames.push({ event, hash: peer.profile.hash });
+        } finally {
+          peer.close();
+        }
+      }
+      for (const { event, hash } of frames) {
+        expect(target.readStoredFrame(event).event.profile).toBe(hash);
+      }
+    } finally {
+      target.close();
+    }
+  }
+);
+
+it.each(["node", "wasm"] as const)(
   "%s未知列到达既有物理见证时同事务保全完整原件，COMMIT回滚和升级解包均不丢旧版本",
   async platform => {
     const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
@@ -112,12 +159,20 @@ it.each(["node", "wasm"] as const)(
           },
         ],
       });
-      older.acceptSchema({
+      const material = await newer.schemaMaterial();
+      const announcement = {
         protocolEpoch: 1,
         schemaRevision: 2,
         profileHash: newer.profile.hash,
-        material: await newer.schemaMaterial(),
-      });
+        material,
+      };
+      older.acceptSchema(announcement);
+      const damaged = Uint8Array.from(material);
+      damaged[damaged.length - 1] = 0;
+      expect(() => older.acceptSchema({ ...announcement, material: damaged })).toThrow(
+        "REPLICA_SCHEMA_HISTORY_INVALID"
+      );
+      older.acceptSchema(announcement);
       right.db.exec(
         "CREATE TRIGGER fail_unknown_witness AFTER INSERT ON replica_unknown_state BEGIN INSERT INTO guard_child VALUES(909);END"
       );
@@ -306,6 +361,7 @@ for (const platform of ["node", "wasm"] as const)
       expect(() => latest.acceptSchema(announcement)).toThrow(/FOREIGN KEY|787/i);
       expect(right.db.prepare("SELECT * FROM replica_schema_versions").all()).toEqual([]);
       expect(await latest.receive(frame)).toBe("incompatible");
+      expect(await latest.retryRejectedInputs()).toBe(0);
       expect(originals()).toEqual(before);
       right.db.exec("DROP TRIGGER fail_intermediate_material");
       latest.acceptSchema(announcement);
@@ -667,6 +723,7 @@ it("正式自动收发在同epoch保持双版本实时同步、旧对象不重�
         checkpointSource: () => a.checkpointSource(),
         publicationCheckpointSource: () => a.publicationCheckpointSource(),
         frames: () => a.frames(),
+        framesPage: a.framesPage.bind(a),
         receive: (bytes: Uint8Array) => a.receive(bytes),
         reconcile: () => a.reconcile(),
         knownEncodings: (hashes: readonly string[]) => a.knownEncodings(hashes),

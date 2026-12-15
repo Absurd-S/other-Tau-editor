@@ -641,6 +641,51 @@ fn local_pending_observation_keeps_disabled_network_status_durable_and_ignores_r
     let bytes = super::super::replica_json::canonical_bytes(&packet).unwrap();
     db.execute("INSERT INTO replica_peer_records(digest,payload,status,actor_id,issuer_id,sequence,kind,published) VALUES(?1,?2,'known','native','native',1,'watermark',1)",rusqlite::params![format!("{:x}",Sha256::digest(&bytes)),bytes]).unwrap();
     assert!(!observe(&db, &configuration).unwrap().pending_local);
+    // 设备名是 JSON 键。后继未结算声明不能隐藏已确认原件，其他设备的同号回执不能代偿。
+    {
+        let tx = db.unchecked_transaction().unwrap();
+        let actor = r#"phone."a\b"#;
+        tx.execute(
+            "UPDATE replica_state SET actor_id=?1,next_sequence=2",
+            [actor],
+        )
+        .unwrap();
+        for (sequence, settled) in [(1, true), (2, false)] {
+            let packet =
+                serde_json::json!({"settled":settled,"applied":{(actor):"2","native":"3"}});
+            let bytes = super::super::replica_json::canonical_bytes(&packet).unwrap();
+            tx.execute(
+                "INSERT INTO replica_peer_records VALUES(?1,?2,'known',?3,?3,?4,'watermark',1)",
+                rusqlite::params![
+                    format!("{:x}", Sha256::digest(&bytes)),
+                    bytes,
+                    actor,
+                    sequence
+                ],
+            )
+            .unwrap();
+        }
+        let pending = || {
+            tx.query_row(
+                include_str!("../../../../../packages/db-schema/schema/replica-local-pending.sql"),
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(!pending());
+        tx.execute("UPDATE replica_state SET next_sequence=3", [])
+            .unwrap();
+        assert!(pending());
+        tx.execute("UPDATE replica_state SET next_sequence=2", [])
+            .unwrap();
+        tx.execute(
+            "DELETE FROM replica_peer_records WHERE issuer_id=?1 AND sequence=1",
+            [actor],
+        )
+        .unwrap();
+        assert!(pending());
+    }
     let tx = capture::transaction(&db).unwrap();
     tx.execute_batch("UPDATE facts SET label='rollback';INSERT INTO guard_child VALUES(404)")
         .unwrap();

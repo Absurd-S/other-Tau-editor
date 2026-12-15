@@ -3,7 +3,7 @@ import { Buffer } from "@tau/database-replication/bytes";
 import { bytesHash } from "@tau/database-replication/transport";
 import {
   newSessionLogRecords,
-  prepareSessionLog,
+  prepareSessionRecords,
   projectSessionLog,
 } from "@tau/database-replication/main/session-log";
 import {
@@ -34,6 +34,7 @@ interface SessionTarget {
   size: number | null;
   revision: string;
   recordsRevision?: string;
+  recordsProof?: string;
   resourcesReady?: boolean;
 }
 interface SessionPage {
@@ -201,17 +202,15 @@ export function mobilePdfSessionSync(
   };
 }
 
-async function readSessionResource(
-  access: Access,
-  reference: string
-): Promise<Uint8Array | undefined> {
+async function readSessionResource(access: Access, reference: string): Promise<string | undefined> {
   access.check();
   const id = resourceReferenceId(reference);
   const raw = await access.request<unknown>({ action: "resource", reference });
   if (raw === null) return undefined;
   const manifest = readResourceManifest(raw, bytesHash);
   if (manifest.rootHash !== id) throw new Error("PDF 对话原件清单身份不一致");
-  const chunks: Uint8Array[] = [];
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let line = "";
   for (const [part, expected] of manifest.chunks.entries()) {
     const request = { action: "resource", reference, part };
     let data = await access.request<unknown>(request);
@@ -223,28 +222,34 @@ async function readSessionResource(
     const bytes = Buffer.from(data, "base64");
     if (bytes.length !== expected.size || bytesHash(bytes) !== expected.sha256)
       throw new Error("PDF 对话原件分片校验失败");
-    chunks.push(bytes);
+    line += decoder.decode(bytes, { stream: true });
   }
   access.check();
-  return Buffer.concat(chunks);
+  return line + decoder.decode();
 }
 
 async function sessionRecords(
   access: Access,
   id: string,
   revision: string,
-  recordsRevision?: string
+  recordsRevision?: string,
+  recordsProof?: string
 ) {
   const before: Record<string, SessionLogRecord> = Object.create(null);
   let after: string | null = null;
   while (true) {
-    const { records }: { records: { id: string; material: string }[] } = await access.request({
-      action: "records",
-      id,
-      revision,
-      ...(recordsRevision === undefined ? {} : { recordsRevision }),
-      after,
-    });
+    const {
+      records,
+      recordsProof: nextProof,
+    }: { records: { id: string; material: string }[]; recordsProof?: string | null } =
+      await access.request({
+        action: "records",
+        id,
+        revision,
+        ...(recordsRevision === undefined ? {} : { recordsRevision, recordsProof }),
+        after,
+      });
+    recordsProof = nextProof ?? undefined;
     if (!records.length) return readSessionLog(before);
     for (const record of records) before[record.id] = JSON.parse(record.material);
     after = records[records.length - 1].id;
@@ -253,7 +258,7 @@ async function sessionRecords(
 
 async function sessionBytes(access: Access, id: string, revision: string, size: number) {
   if (!Number.isSafeInteger(size) || size < 0) throw new Error("PDF 对话原字节长度无效");
-  const chunks: Uint8Array[] = [];
+  let result: Uint8Array | undefined;
   let offset = 0;
   do {
     const chunk = await access.request<{ data: string; nextOffset: number; eof: boolean }>({
@@ -270,10 +275,12 @@ async function sessionBytes(access: Access, id: string, revision: string, size: 
       (!chunk.eof && !bytes.length)
     )
       throw new Error("PDF 对话原字节读取不完整，原文件保留");
-    chunks.push(bytes);
+    if (!result && chunk.eof) return bytes;
+    result ??= new Uint8Array(size);
+    result.set(bytes, offset);
     offset = chunk.nextOffset;
   } while (offset < size);
-  return Buffer.concat(chunks);
+  return result;
 }
 
 async function receiveMobilePdfSessions(
@@ -297,7 +304,7 @@ async function receiveMobilePdfSessions(
     if (!ids.length) break;
     for (const id of ids) {
       seen.add(id);
-      const { size, revision, recordsRevision, resourcesReady } =
+      const { size, revision, recordsRevision, recordsProof, resourcesReady } =
         targets?.[id] ??
         (await access.request<SessionTarget>({
           action: "target",
@@ -313,7 +320,7 @@ async function receiveMobilePdfSessions(
         after = id;
         continue;
       }
-      const log = await sessionRecords(access, id, revision, recordsRevision);
+      const log = await sessionRecords(access, id, revision, recordsRevision, recordsProof);
       if (size === null && !Object.keys(log).length) {
         // 没有可投影的历史，等目录、文件或记录变化后再检查。
         if (witnessed !== undefined) cache.set(id, witnessed);
@@ -409,38 +416,44 @@ export async function prepareMobilePdfSessions(
       const bytes = await sessionBytes(access, id, revision, size);
       const ranges = new Map<string, { offset: number; length: number }>();
       let start = 0;
-      for (let index = 0; index <= bytes.length; index++) {
-        if (index === bytes.length || bytes[index] === 10) {
-          const line = bytes.subarray(start, index);
-          if (line.length > sessionInlineBytes)
-            ranges.set(bytesHash(line), { offset: start, length: line.length });
-          start = index + 1;
+      const locate = (raw: Uint8Array) => {
+        const digest = bytesHash(raw);
+        const known = ranges.get(digest);
+        if (known) return known;
+        while (start < bytes.length) {
+          const offset = start;
+          const newline = bytes.indexOf(10, offset);
+          const end = newline < 0 ? bytes.length : newline;
+          start = end + 1;
+          const length = end - offset;
+          if (length <= sessionInlineBytes) continue;
+          const hash = bytesHash(bytes.subarray(offset, end));
+          const range = { offset, length };
+          ranges.set(hash, range);
+          if (hash === digest) return range;
         }
-      }
+        return undefined;
+      };
       const archive = async (range: { offset: number; length: number }) => {
         const reference = await request<string>({ action: "archive", ...range });
         resourceReferenceId(reference);
         return reference;
       };
-      const log = readSessionLog(
-        JSON.parse(
-          await prepareSessionLog(id, bytes, canonicalJson(before), {
-            check: access.check,
-            bytes: raw => {
-              const range = ranges.get(bytesHash(raw));
-              if (!range || range.length !== raw.length)
-                throw new Error("PDF 对话原行见证缺失，原文件保留");
-              return archive(range);
-            },
-            resource: access.resource,
-            read: async reference => {
-              const bytes = await readSessionResource(access, reference);
-              if (!bytes) throw new Error("PDF 对话原件尚未恢复，原文件保留");
-              return bytes;
-            },
-          })
-        )
-      );
+      const log = await prepareSessionRecords(id, bytes, before, {
+        check: access.check,
+        bytes: raw => {
+          const range = locate(raw);
+          if (!range || range.length !== raw.length)
+            throw new Error("PDF 对话原行见证缺失，原文件保留");
+          return archive(range);
+        },
+        resource: access.resource,
+        read: async reference => {
+          const line = await readSessionResource(access, reference);
+          if (!line) throw new Error("PDF 对话原件尚未恢复，原文件保留");
+          return line;
+        },
+      });
       const records = newSessionLogRecords(log, new Set(Object.keys(before)));
       for (let index = 0; index < records.length;) {
         let end = index,

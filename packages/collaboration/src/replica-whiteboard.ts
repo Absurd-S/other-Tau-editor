@@ -34,17 +34,19 @@ const roots = [
 export function whiteboardReplicaCodec(
   verifyContracts: (value: unknown) => ContentContractDictionary
 ): ReplicaValueCodec {
-  const open = (value: FieldValue) => {
+  type VerifiedBoard = { model: WhiteboardModel; state: Uint8Array };
+  const open = (value: FieldValue, prior?: VerifiedBoard): VerifiedBoard => {
     const encoded = value.kind === "values" && value.values.length === 1 && value.values[0],
       raw = encoded && nativeValue(encoded);
     if (!(raw instanceof Uint8Array)) throw new Error("白板状态必须是单列二进制");
     const doc = new Y.Doc({ gc: false });
     try {
+      if (prior) Y.applyUpdate(doc, prior.state);
       Y.applyUpdate(doc, raw);
       if (doc.store.pendingStructs || doc.store.pendingDs) throw new Error("白板状态缺少先行结构");
       const model = new WhiteboardModel(doc),
         dictionary = verifyContracts(model.contracts.toJSON());
-      model.validateWithContracts(dictionary);
+      const state = model.validateWithContracts(dictionary, prior?.model);
       const allowed = new Set(roots);
       for (const record of model.elements.values()) {
         const binding = record.get("fieldBindings") as { body?: { mode: string; rootId: string } };
@@ -71,93 +73,77 @@ export function whiteboardReplicaCodec(
         )
           throw new Error("白板共享信封类型无效");
       }
-      return model;
+      if (prior) {
+        const previous = prior.model.doc;
+        if (previous.share.has("meta") !== doc.share.has("meta"))
+          throw new Error("普通复制不能切换白板共享基线");
+        if (previous.share.has("meta")) {
+          if (
+            canonicalJson(readDocumentIdentity(previous)) !==
+            canonicalJson(readDocumentIdentity(doc))
+          )
+            throw new Error("普通复制不能切换白板共享基线");
+          assertStableDocumentIdentity(doc, previous);
+        }
+      }
+      return { model, state };
     } catch (error) {
       doc.destroy();
       throw error;
     }
   };
-  const close = (model: WhiteboardModel) => {
+  const close = ({ model }: VerifiedBoard) => {
     model.dispose();
     model.doc.destroy();
   };
-  const merged = (left: FieldValue, right: FieldValue) => {
-    const prior = open(left),
-      candidateDoc = new Y.Doc({ gc: false });
-    let candidate: WhiteboardModel | undefined;
-    try {
-      Y.applyUpdate(candidateDoc, Y.encodeStateAsUpdate(prior.doc));
-      const value = right.kind === "values" && right.values[0],
-        raw = value && nativeValue(value);
-      if (!(raw instanceof Uint8Array)) throw new Error("白板增量无效");
-      Y.applyUpdate(candidateDoc, raw);
-      const encoded: FieldValue = {
-        kind: "values",
-        values: [sqlValue(Y.encodeStateAsUpdate(candidateDoc))],
-      };
-      candidate = open(encoded);
-      candidate.validateWithContracts(verifyContracts(candidate.contracts.toJSON()), prior);
-      if (prior.doc.share.has("meta") !== candidate.doc.share.has("meta"))
-        throw new Error("普通复制不能切换白板共享基线");
-      if (prior.doc.share.has("meta")) {
-        if (
-          canonicalJson(readDocumentIdentity(prior.doc)) !==
-          canonicalJson(readDocumentIdentity(candidate.doc))
-        )
-          throw new Error("普通复制不能切换白板共享基线");
-        assertStableDocumentIdentity(candidate.doc, prior.doc);
-      }
-      return encoded;
-    } finally {
-      close(prior);
-      candidateDoc.destroy();
-      if (candidate) close(candidate);
-    }
-  };
   const toSql: ReplicaValueCodec["toSql"] = value => {
-    const model = open(value);
+    const board = open(value);
     try {
-      return [sqlValue(Y.encodeStateAsUpdate(model.doc))];
+      return [sqlValue(board.state)];
     } finally {
-      close(model);
+      close(board);
     }
   };
   return {
     diagnosticKind: "yjs",
     fromSql(values, previous) {
       const next: FieldValue = { kind: "values", values };
-      const model = open(next);
+      const board = open(next);
+      let before: VerifiedBoard | undefined;
       try {
-        if (previous) merged(previous, next);
-        const before = previous && open(previous);
-        try {
-          return {
-            kind: "values",
-            values: [
-              sqlValue(
-                Y.encodeStateAsUpdate(
-                  model.doc,
-                  before ? Y.encodeStateVector(before.doc) : undefined
-                )
-              ),
-            ],
-          };
-        } finally {
-          if (before) close(before);
-        }
+        if (!previous) return { kind: "values", values: [sqlValue(board.state)] };
+        before = open(previous);
+        // 仍校验合并结果，不能因当前状态单独合法就允许它替换原基线。
+        close(open(next, before));
+        const vector = Y.encodeStateVector(before.model.doc);
+        return {
+          kind: "values",
+          values: [sqlValue(Y.encodeStateAsUpdate(board.model.doc, vector))],
+        };
       } finally {
-        close(model);
+        if (before) close(before);
+        close(board);
       }
     },
     toSql,
     normalizeSql(values) {
       return toSql({ kind: "values", values });
     },
-    merge: merged,
-    references(value) {
-      const model = open(value);
+    merge(left, right) {
+      const before = open(left);
+      let candidate: VerifiedBoard | undefined;
       try {
-        return collectWhiteboardRelations(model, true).map(({ target }) => ({
+        candidate = open(right, before);
+        return { kind: "values", values: [sqlValue(candidate.state)] };
+      } finally {
+        if (candidate) close(candidate);
+        close(before);
+      }
+    },
+    references(value) {
+      const board = open(value);
+      try {
+        return collectWhiteboardRelations(board.model, true).map(({ target }) => ({
           required: false,
           target: {
             table: "entity_identities",
@@ -169,7 +155,7 @@ export function whiteboardReplicaCodec(
           },
         }));
       } finally {
-        close(model);
+        close(board);
       }
     },
   };

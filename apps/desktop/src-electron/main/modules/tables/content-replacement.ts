@@ -1,3 +1,4 @@
+import { prepareReplicaWrite } from "../database-replication/managed";
 import { contentStateRevision } from "../content-state-revision";
 import type Database from "better-sqlite3";
 import type { ContentNode } from "@tau/collaboration";
@@ -137,6 +138,8 @@ export async function replaceContent(
       assertContentIsLocal(db, contentId);
     }
   );
+  const preparingWrite = prepareReplicaWrite(db);
+  if (preparingWrite) await preparingWrite;
   return bindContentReplacement(db, ctx, options).replace(contentId, prepared);
 }
 

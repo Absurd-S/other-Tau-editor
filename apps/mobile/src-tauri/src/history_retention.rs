@@ -1,4 +1,4 @@
-use rusqlite::{named_params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{named_params, Connection, TransactionBehavior};
 use std::sync::{Mutex, OnceLock};
 use tauri::AppHandle;
 
@@ -73,20 +73,33 @@ pub(crate) fn retain_document(
     Ok((retired, pruned))
 }
 
-// One document per independent transaction; callers yield between documents.
-pub(crate) fn retain(conn: &Connection) -> rusqlite::Result<bool> {
+fn retain_page(conn: &Connection, after: &mut Option<String>) -> rusqlite::Result<bool> {
+    let (document, next): (Option<String>, Option<String>) = conn.query_row(
+        NEXT,
+        named_params! {"@keep":keep()?, "@after": after.as_deref()},
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let Some(document) = document else {
+        *after = next;
+        return Ok(false);
+    };
     let tx =
         crate::database::capture::transaction_with_behavior(conn, TransactionBehavior::Immediate)?;
-    let document = tx
-        .query_row(NEXT, named_params! {"@keep":keep()?}, |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()?;
-    if let Some(document) = document.as_ref() {
-        retain_document(&tx, document)?;
-    }
+    retain_document(&tx, &document)?;
     tx.commit()?;
-    Ok(document.is_some())
+    *after = Some(document);
+    Ok(true)
+}
+
+#[cfg(test)]
+pub(crate) fn retain(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut after = None;
+    loop {
+        let processed = retain_page(conn, &mut after)?;
+        if processed || after.is_none() {
+            return Ok(processed);
+        }
+    }
 }
 
 pub(crate) fn nonblocking<T>(
@@ -111,17 +124,18 @@ struct Scheduler {
 static SCHEDULER: OnceLock<Mutex<Scheduler>> = OnceLock::new();
 
 fn run(app: &AppHandle, name: &str) -> Result<(), String> {
+    let mut after = None;
     loop {
         let conn = crate::database::open_active_database(app)?;
         if conn.database_name() != name || !conn.is_autocommit() {
             return Ok(());
         }
-        match nonblocking(&conn, || retain(&conn)) {
-            Ok(true) => {
+        match nonblocking(&conn, || retain_page(&conn, &mut after)) {
+            Ok(_) if after.is_some() => {
                 drop(conn);
                 std::thread::yield_now();
             }
-            Ok(false) => return Ok(()),
+            Ok(_) => return Ok(()),
             Err(error) if busy(&error) => return Ok(()),
             Err(error) => return Err(error.to_string()),
         }
@@ -171,6 +185,17 @@ mod tests {
         ))
         .unwrap();
         db.execute_batch("INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);INSERT INTO contents(id,create_time,update_time,content,count,ref_count)VALUES(1,1,1,'[]',0,1);INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(1,'document',4,'[]','revision')").unwrap();
+        // 早于目标的连续空页不得吞掉后续文档的退休事实。
+        db.execute_batch(
+            "WITH RECURSIVE ids(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM ids WHERE i<40)
+             INSERT INTO contents(id,create_time,update_time,content,count,ref_count) SELECT i,1,1,'[]',0,1 FROM ids;
+             INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)
+               SELECT id,'a-'||id,4,'[]','revision' FROM contents WHERE id>1;
+             INSERT INTO content_history_versions(id,document_id,sequence,version_key,checkpoint,metadata,state)
+               SELECT json_array(document_id,'z'),document_id,0,'z',1,json_object('kind','baseline'),x'01'
+               FROM content_documents WHERE document_id LIKE 'a-%';",
+        )
+        .unwrap();
         for index in 0..=125 {
             let key = format!("v{index:04}");
             let previous = if index == 0 {

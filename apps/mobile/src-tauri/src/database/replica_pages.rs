@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 const STALE: &str = "REPLICA_PAGES_STALE";
 const INVALID: &str = "REPLICA_PAGES_INVALID";
 const TTL: Duration = Duration::from_secs(120);
-static READERS: Mutex<BTreeMap<String, Reader>> = Mutex::new(BTreeMap::new());
+static READERS: Mutex<BTreeMap<String, Arc<Lease>>> = Mutex::new(BTreeMap::new());
 
 thread_local! {
     static OPENING_READER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -66,12 +66,16 @@ impl WalPosition {
     }
 }
 
-struct Reader {
-    connection: Connection,
+struct Lease {
     scope: CaptureScope,
     owner: String,
     stamp: String,
     receive: bool,
+    reader: Mutex<Option<Reader>>,
+}
+
+struct Reader {
+    connection: Connection,
     last: Instant,
     page_size: usize,
     pages: u32,
@@ -80,28 +84,67 @@ struct Reader {
     verified_base: Option<Arc<Vec<[u8; 32]>>>,
 }
 
+// 注册表只管理归属和生命周期。SQLite 读事务按租约串行，不占用其他库的锁。
+fn lookup(id: &str) -> Result<Option<Arc<Lease>>, String> {
+    Ok(READERS.lock().map_err(|_| STALE)?.get(id).cloned())
+}
+
+impl Lease {
+    fn active(&self, ttl: Duration) -> bool {
+        match self.reader.try_lock() {
+            Ok(reader) => reader.as_ref().is_some_and(|r| r.last.elapsed() < ttl),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+        }
+    }
+    fn read<T>(
+        &self,
+        id: &str,
+        run: impl FnOnce(&mut Reader) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut guard = self.reader.lock().map_err(|_| STALE)?;
+        let reader = guard.as_mut().ok_or(STALE)?;
+        if reader.last.elapsed() >= TTL {
+            guard.take();
+            drop(guard);
+            READERS.lock().map_err(|_| STALE)?.remove(id);
+            return Err(STALE.into());
+        }
+        run(reader)
+    }
+}
+
 // 空 WAL 没有可重开的历史位置。只能用已通过完整回执验证的逐页摘要恢复该租约的原始页。
 pub(super) fn bind_verified_base(id: &str, stamp: &str, hashes: Arc<Vec<[u8; 32]>>) {
-    if let Ok(mut readers) = READERS.lock() {
-        if let Some(reader) = readers.get_mut(id) {
-            if reader.receive
-                && reader.snapshot.is_none()
-                && reader.stamp == stamp
-                && reader.pages as usize == hashes.len()
-            {
+    let Ok(Some(lease)) = lookup(id) else {
+        return;
+    };
+    if lease.receive && lease.stamp == stamp {
+        let _ = lease.read(id, |reader| {
+            if reader.snapshot.is_none() && reader.pages as usize == hashes.len() {
                 reader.verified_base = Some(hashes);
             }
-        }
+            Ok(())
+        });
     }
 }
 
 pub(super) fn unchanged_base(stamp: &str) -> bool {
-    READERS.try_lock().is_ok_and(|readers| {
-        readers.values().any(|r| {
-            r.stamp == stamp
-                && r.verified_base.is_some()
-                && r.last.elapsed() < TTL
-                && version(&r.connection).ok() == Some(r.version)
+    let candidates: Vec<_> = match READERS.try_lock() {
+        Ok(readers) => readers
+            .values()
+            .filter(|lease| lease.stamp == stamp)
+            .cloned()
+            .collect(),
+        Err(_) => return false,
+    };
+    candidates.iter().any(|lease| {
+        lease.reader.try_lock().is_ok_and(|slot| {
+            slot.as_ref().is_some_and(|r| {
+                r.verified_base.is_some()
+                    && r.last.elapsed() < TTL
+                    && version(&r.connection).ok() == Some(r.version)
+            })
         })
     })
 }
@@ -213,19 +256,6 @@ impl Reader {
     }
 }
 
-pub(super) fn block(
-    tx: &Connection,
-    page_size: usize,
-    first: u32,
-    count: u32,
-) -> Result<Vec<u8>, String> {
-    let mut result = Vec::with_capacity(count as usize * page_size);
-    visit_pages(tx, page_size, first, count, |_, page| {
-        result.extend_from_slice(page)
-    })?;
-    Ok(result)
-}
-
 // 核验只需要页摘要，直接消费 pager 返回的页，避免每段再分配和复制整块。
 pub(super) fn visit_pages(
     tx: &Connection,
@@ -270,19 +300,17 @@ pub(super) fn check_receipt(
     id: &str,
     initial: Option<&str>,
 ) -> Result<bool, String> {
-    let readers = READERS.lock().map_err(|_| STALE)?;
-    let reader = readers.get(id).ok_or(STALE)?;
-    if initial.is_none() && !reader.receive {
+    let lease = lookup(id)?.ok_or(STALE)?;
+    if initial.is_none() && !lease.receive {
         return Err(INVALID.into());
     }
-    if reader.owner != owner
-        || !owns(&reader.scope, scope)
-        || reader.last.elapsed() >= TTL
-        || initial.is_some_and(|expected| expected != reader.stamp)
+    if lease.owner != owner
+        || !owns(&lease.scope, scope)
+        || initial.is_some_and(|expected| expected != lease.stamp)
     {
         return Err(STALE.into());
     }
-    Ok(!reader.receive)
+    lease.read(id, |_| Ok(!lease.receive))
 }
 
 pub(super) fn open_reader(active: &Connection) -> Result<Connection, String> {
@@ -348,8 +376,8 @@ pub(crate) fn open(
     let snapshot = WalPosition::get(&tx)?;
     drop(tx);
     let id = uuid::Uuid::new_v4().to_string();
+    release_matching(|_, lease| Ok(!lease.active(TTL)))?;
     let mut readers = READERS.lock().map_err(|_| STALE)?;
-    readers.retain(|_, r| r.last.elapsed() < TTL);
     if readers.len() >= 4 {
         return Err("REPLICA_SNAPSHOT_CAPACITY".into());
     }
@@ -360,10 +388,9 @@ pub(crate) fn open(
                 .name("replica-page-expiry".into())
                 .spawn(|| loop {
                     std::thread::sleep(TTL / 2);
-                    let Ok(mut readers) = READERS.lock() else {
+                    if release_matching(|_, lease| Ok(!lease.active(TTL))).is_err() {
                         break;
-                    };
-                    readers.retain(|_, r| r.last.elapsed() < TTL);
+                    }
                 })
                 .map(|_| ())
                 .map_err(|_| STALE.to_owned())
@@ -371,19 +398,21 @@ pub(crate) fn open(
         .clone()?;
     readers.insert(
         id.clone(),
-        Reader {
-            connection,
+        Arc::new(Lease {
             scope: request.scope.clone(),
             owner: owner.to_owned(),
             stamp: stamp.clone(),
             receive: matches!(request.purpose, SnapshotPurpose::Receive),
-            page_size,
-            pages,
-            version,
-            snapshot,
-            verified_base: None,
-            last: Instant::now(),
-        },
+            reader: Mutex::new(Some(Reader {
+                connection,
+                page_size,
+                pages,
+                version,
+                snapshot,
+                verified_base: None,
+                last: Instant::now(),
+            })),
+        }),
     );
     Ok(
         json!({"status":"pages","scatter":true,"id":id,"stamp":stamp,"pageSize":page_size,"pages":pages}),
@@ -422,41 +451,50 @@ fn with_reader(
     id: &str,
     f: impl FnOnce(&mut Reader) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
-    let mut readers = READERS.lock().map_err(|_| STALE)?;
-    let reader = readers.get_mut(id).ok_or(STALE)?;
-    if reader.owner != owner {
+    let lease = lookup(id)?.ok_or(STALE)?;
+    if lease.owner != owner {
         return Err(INVALID.into());
     }
-    if reader.last.elapsed() >= TTL {
-        readers.remove(id);
-        return Err(STALE.into());
-    }
-    f(reader)
+    lease.read(id, f)
 }
 
 pub(super) fn initial(input: &super::ReadRequest) -> Result<Option<Vec<u8>>, String> {
-    let mut readers = READERS.lock().map_err(|_| STALE)?;
-    let Some(reader) = readers.get_mut(&input.id) else {
+    let Some(lease) = lookup(&input.id)? else {
         return Ok(None);
     };
-    if !owns(&reader.scope, &input.scope)
-        || input.offset != 0
-        || input.length % reader.page_size != 0
-        || input.length > 256 * 1024
-    {
+    if !owns(&lease.scope, &input.scope) || input.offset != 0 || input.length > 256 * 1024 {
         return Err(INVALID.into());
     }
-    if reader.last.elapsed() >= TTL {
-        return Err(STALE.into());
-    }
-    reader
-        .read(1, (input.length / reader.page_size) as u32)
-        .map(Some)
+    lease.read(&input.id, |reader| {
+        if input.length % reader.page_size != 0 {
+            return Err(INVALID.into());
+        }
+        reader
+            .read(1, (input.length / reader.page_size) as u32)
+            .map(Some)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn during_read(id: &str, f: impl FnOnce()) {
+    with_reader("main", id, |_| {
+        f();
+        Ok(Vec::new())
+    })
+    .unwrap();
 }
 
 #[cfg(test)]
 pub(super) fn expire(id: &str) {
-    READERS.lock().unwrap().get_mut(id).unwrap().last -= TTL;
+    lookup(id)
+        .unwrap()
+        .unwrap()
+        .reader
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .last -= TTL;
 }
 
 #[cfg(test)]
@@ -464,51 +502,70 @@ pub(super) fn active_count() -> usize {
     READERS.lock().unwrap().len()
 }
 
-pub(super) fn release(request: &ReleaseRequest) -> Result<(), String> {
-    let mut readers = READERS.lock().map_err(|_| STALE)?;
-    if let Some(id) = &request.id {
-        if readers
-            .get(id)
-            .is_some_and(|r| !owns(&r.scope, &request.scope))
-        {
-            return Err(INVALID.into());
+// 先撤回入口，再在注册表外排空该租约。已取得句柄但尚未开始的读请求不能复活已释放的连接。
+fn release_matching(select: impl Fn(&str, &Lease) -> Result<bool, String>) -> Result<(), String> {
+    let released: Vec<_> = {
+        let mut readers = READERS.lock().map_err(|_| STALE)?;
+        let mut ids = Vec::new();
+        for (id, lease) in readers.iter() {
+            if select(id, lease)? {
+                ids.push(id.clone());
+            }
         }
-        readers.remove(id);
-    } else {
-        readers.retain(|_, r| !owns(&r.scope, &request.scope));
+        ids.into_iter()
+            .filter_map(|id| readers.remove(&id))
+            .collect()
+    };
+    for lease in released {
+        lease
+            .reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
     Ok(())
+}
+
+pub(super) fn release(request: &ReleaseRequest) -> Result<(), String> {
+    release_matching(|id, lease| {
+        if let Some(expected) = &request.id {
+            if expected != id {
+                return Ok(false);
+            }
+            if !owns(&lease.scope, &request.scope) {
+                return Err(INVALID.into());
+            }
+            return Ok(true);
+        }
+        Ok(owns(&lease.scope, &request.scope))
+    })
 }
 
 // 页观察能跨轮复用，只有近期确实取过页的规划才需要后台让行。
 pub(crate) fn planning(database: &str, generation: &str) -> bool {
     READERS.try_lock().map_or(true, |readers| {
-        readers.values().any(|reader| {
-            reader.scope.database == database
-                && reader.scope.configuration.generation == generation
-                && reader.last.elapsed() < Duration::from_secs(2)
+        readers.values().any(|lease| {
+            lease.scope.database == database
+                && lease.scope.configuration.generation == generation
+                && lease.active(Duration::from_secs(2))
         })
     })
 }
 
 pub(crate) fn receiving(database: &str) -> bool {
     READERS.try_lock().map_or(true, |readers| {
-        readers.values().any(|reader| {
-            reader.scope.database == database && reader.receive && reader.last.elapsed() < TTL
-        })
+        readers
+            .values()
+            .any(|lease| lease.scope.database == database && lease.receive && lease.active(TTL))
     })
 }
 
 pub(crate) fn release_database(database: &str) {
-    if let Ok(mut readers) = READERS.lock() {
-        readers.retain(|_, r| r.scope.database != database);
-    }
+    let _ = release_matching(|_, lease| Ok(lease.scope.database == database));
 }
 
 pub(crate) fn release_window(owner: &str) {
-    if let Ok(mut readers) = READERS.lock() {
-        readers.retain(|_, r| r.owner != owner);
-    }
+    let _ = release_matching(|_, lease| Ok(lease.owner == owner));
 }
 
 pub(crate) fn respond(

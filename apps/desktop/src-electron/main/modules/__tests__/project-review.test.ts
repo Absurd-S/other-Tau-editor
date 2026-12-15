@@ -208,6 +208,25 @@ describe("项目回顾", () => {
     expect(tree.items[2].ref).toEqual({ kind: "card", id: ids["已经引用的卡片"] });
   });
 
+  it("模型回复前项目已归档时不把生长回顾写到结项版本", async () => {
+    const id = ids["浏览器渲染"];
+    const review = reviewProject(
+      {
+        ...deps,
+        async complete(...args) {
+          const result = await deps.complete(...args);
+          main.prepare("UPDATE project SET archived=1 WHERE id=?").run(id);
+          return result;
+        },
+      },
+      ctx(),
+      id,
+      SLOT
+    );
+    await expect(review).rejects.toMatchObject({ name: "AbortError" });
+    expect(KnowledgeAiInsightsTable.getProject(main, id)).toBeNull();
+  });
+
   it("生长回顾：可能属于这里只提项目外散落的卡片（已引用、无关的不提），还薄落在那一支", async () => {
     const row = must(
       await reviewProject(deps, ctx(), ids["浏览器渲染"], SLOT),

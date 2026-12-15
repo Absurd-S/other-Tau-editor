@@ -1,4 +1,4 @@
-import { replicaDatabaseProfile } from "../database-replication/managed";
+import { replicaDatabaseBatch, replicaDatabaseProfile } from "../database-replication/managed";
 /**
  * pi 会话目录表：会话内容的事实源是 pi JSONL，本表只存列表与管理要用的轻量元数据，
  * **不存消息载荷**，所以列表查询是常数级的，不会把整库消息拉进内存。
@@ -373,21 +373,34 @@ export default class ChatSessionTable {
    * 幂等原地归并旧阅读页分桶（pdf-chat / video-note-chat / audio-note-chat）至 main-chat：
    * 保留原有 JSONL 文件不动，将文档归属写入 entity_lineage(discussed_in) 后改写 scope。
    */
-  static mergeLegacyReadingScopes(db: Database.Database): number {
+  static async mergeLegacyReadingScopes(
+    db: Database.Database,
+    check: () => void = () => undefined
+  ): Promise<number> {
     const scopeKindMap: Record<string, "pdf" | "video-note" | "audio-note"> = {
       "pdf-chat": "pdf",
       "video-note-chat": "video-note",
       "audio-note-chat": "audio-note",
     };
-    const tx = db.transaction(() => {
-      const rows = db
-        .prepare(
-          `SELECT id, scope, domain_ref FROM chat_session
-         WHERE scope IN ('pdf-chat', 'video-note-chat', 'audio-note-chat')`
-        )
-        .all() as Array<{ id: string; scope: string; domain_ref: string | null }>;
-      if (rows.length === 0) return 0;
-      for (const row of rows) {
+    const scopes = Object.keys(scopeKindMap);
+    const legacy = db.prepare(
+      `SELECT id, scope, domain_ref FROM chat_session WHERE scope IN (${scopes.map(() => "?").join(",")})`
+    );
+    const size = db
+      .prepare(
+        `SELECT count(*) FROM (SELECT 1 FROM chat_session WHERE scope IN (${scopes.map(() => "?").join(",")}) LIMIT 64)`
+      )
+      .pluck()
+      .get(...scopes) as number;
+    if (!size) return 0;
+    const now = Date.now();
+    return replicaDatabaseBatch(db, size, () => {
+      check();
+      for (const row of legacy.iterate(...scopes) as Iterable<{
+        id: string;
+        scope: string;
+        domain_ref: string | null;
+      }>) {
         if (
           !row.domain_ref ||
           !/^[1-9]\d*$/.test(row.domain_ref) ||
@@ -398,23 +411,21 @@ export default class ChatSessionTable {
           );
         }
       }
-      const now = Date.now();
       const insertLineage = db.prepare(
         `INSERT OR IGNORE INTO entity_lineage
-        (src_kind, src_id, src_anchor, dst_kind, dst_id, relation, create_time)
-       VALUES (?, ?, NULL, 'chat-session', ?, 'discussed_in', ?)`
+          (src_kind, src_id, src_anchor, dst_kind, dst_id, relation, create_time)
+         SELECT ?,domain_ref,NULL,'chat-session',id,'discussed_in',? FROM chat_session WHERE scope=?`
       );
       const updateScope = db.prepare(
-        `UPDATE chat_session SET scope = 'main-chat', domain_ref = NULL WHERE id = ?`
+        "UPDATE chat_session SET scope='main-chat',domain_ref=NULL WHERE scope=?"
       );
-      for (const row of rows) {
-        const kind = scopeKindMap[row.scope];
-        insertLineage.run(kind, row.domain_ref, row.id, now);
-        updateScope.run(row.id);
+      let merged = 0;
+      for (const [scope, kind] of Object.entries(scopeKindMap)) {
+        insertLineage.run(kind, now, scope);
+        merged += updateScope.run(scope).changes;
       }
-      return rows.length;
+      return merged;
     });
-    return tx();
   }
 
   private static deleteRows(db: Database.Database, rows: ChatSessionRow[]): void {

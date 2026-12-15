@@ -11,6 +11,7 @@ import ContentTable from "../../tables/content";
 import { TaskAssistantEngine, readTask } from "../engine";
 import { readCalendarEvent, readCalendarEventOccurrence } from "../calendar";
 import { revision } from "../common";
+import { DocumentScheduleRecovery } from "../schedule-recovery";
 import {
   taskKey,
   type AssistantCalendarEvent,
@@ -578,6 +579,83 @@ describe("助理任务业务命令", () => {
         .get(result.operationId)
     ).toMatchObject({ status: "succeeded" });
   });
+  it("正文安排恢复在同一来源可见后修正标题，重复通知和编号复用不回写", async () => {
+    const contentId = ContentTable.createContent(db, {
+      content: [{ type: "paragraph", children: [{ text: "原文" }] }] as never,
+    });
+    db.prepare(
+      "INSERT INTO articles(title,content_id,create_time,update_time) VALUES('原文',?,1,1)"
+    ).run(contentId);
+    const content = must(ContentTable.getContentById(db, contentId), "document");
+    expect(
+      engine.execute(
+        "create_todo",
+        {
+          requestId: "linked",
+          title: "读书",
+          document: {
+            contentId,
+            createdAt: content.createTime,
+            revision: revision(content.content),
+          },
+          schedule: { calendarId, start: "2030-10-10", end: "2030-10-11", allDay: true },
+        },
+        "b"
+      ).status
+    ).toBe("succeeded");
+    const title = db
+      .prepare(
+        "SELECT title FROM calendar_event e JOIN doc_task_calendar_link l ON e.id=l.calendar_event_id WHERE l.content_id=?"
+      )
+      .pluck();
+    db.prepare(
+      "UPDATE calendar_event SET title='旧标题' WHERE id IN (SELECT calendar_event_id FROM doc_task_calendar_link WHERE content_id=?)"
+    ).run(contentId);
+    db.prepare("UPDATE articles SET is_delete=1 WHERE content_id=?").run(contentId);
+    vi.useFakeTimers();
+    try {
+      let notifications = 0;
+      const queue = new DocumentScheduleRecovery(
+        db,
+        () => true,
+        () => notifications++
+      );
+      queue.poll();
+      await vi.runAllTimersAsync();
+      expect(title.get(contentId)).toBe("旧标题");
+      db.prepare("UPDATE articles SET is_delete=0 WHERE content_id=?").run(contentId);
+      queue.poll();
+      await vi.runAllTimersAsync();
+      expect(title.get(contentId)).toBe("读书");
+      const before = db.prepare("SELECT total_changes()").pluck().get();
+      queue.enqueue(new Set([contentId]));
+      queue.enqueue(new Set([contentId]));
+      queue.poll();
+      await vi.runAllTimersAsync();
+      expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
+      db.prepare(
+        "UPDATE calendar_event SET title='日志已截断' WHERE id IN (SELECT calendar_event_id FROM doc_task_calendar_link WHERE content_id=?)"
+      ).run(contentId);
+      db.exec(`DELETE FROM data_change_log;
+        INSERT INTO data_change_log(domain,entity_id,operation) VALUES('todo','unrelated','upsert')`);
+      queue.poll();
+      await vi.runAllTimersAsync();
+      expect(title.get(contentId)).toBe("读书");
+      queue.poll();
+      await vi.runAllTimersAsync();
+      expect(notifications).toBe(2);
+      db.prepare("UPDATE contents SET create_time=create_time+1, content='[]' WHERE id=?").run(
+        contentId
+      );
+      queue.enqueue(new Set([contentId]));
+      await vi.runAllTimersAsync();
+      expect(title.get(contentId)).toBe("读书");
+      expect(notifications).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("正文写入前校验安排；已保存正文但联动失败时仍可撤销", () => {
     const contentId = ContentTable.createContent(db, {
       content: [{ type: "paragraph", children: [{ text: "原文" }] }] as never,

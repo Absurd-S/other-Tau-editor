@@ -490,6 +490,37 @@ describe("topic-insights 分层阅读", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("同一毫秒同步过来的同源主题结果不会被本机较晚的回包覆盖", async () => {
+    await run();
+    setMeta("c1", "成员的新要点");
+    const ctx = buildContext(main, index, must(KnowledgeMapTable.load(index), "map"));
+    const { row, snapshot } = must(
+      planInsights(ctx).topics.find(t => t.needsAnalysis),
+      "待更新主题"
+    );
+    const id = must(row, "原主题").id;
+    await expect(
+      analyzeKnowledge(
+        {
+          ...deps,
+          complete: async request => {
+            if (request.system === TOPIC_SYSTEM_PROMPT)
+              main
+                .prepare("UPDATE knowledge_ai_insights SET members=?, model=? WHERE id=?")
+                .run(JSON.stringify(snapshot), "remote", id);
+            return deps.complete(request);
+          },
+        },
+        ctx,
+        SLOT,
+        { force: false }
+      )
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(KnowledgeAiInsightsTable.get(main, id)?.model).toBe("remote");
+    await run();
+    expect(calls).toHaveLength(0);
+  });
+
   it("主题生成失败时子主题不单独发布，分析期间输入改变也不能写回旧结果", async () => {
     const context = () => buildContext(main, index, must(KnowledgeMapTable.load(index), "map"));
     const failing = {

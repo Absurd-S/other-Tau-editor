@@ -19,7 +19,10 @@ export interface IndexCandidate {
 }
 
 /** 只取身份与修订号；全文在确认需要更新后逐篇读取，不加载播客、连接数等展示数据。 */
-export function* listContentIndexCandidates(db: Database.Database): Generator<IndexCandidate> {
+export function* listContentIndexCandidates(
+  db: Database.Database,
+  contentIds?: readonly number[]
+): Generator<IndexCandidate> {
   const sources = [
     { type: "card", table: "cards", title: "''", where: "", whole: true },
     { type: "article", table: "articles", title: "e.title", where: "AND e.is_delete = 0" },
@@ -36,10 +39,15 @@ export function* listContentIndexCandidates(db: Database.Database): Generator<In
       SELECT e.id, e.content_id AS contentId, ${source.title} AS title,
              MAX(e.update_time, c.update_time) AS updateTime
       FROM ${source.table} e JOIN content_snapshots c ON c.id = e.content_id
-      WHERE c.content IS NOT NULL ${source.where}
+      WHERE ${contentIds ? "e.content_id IN (SELECT value FROM json_each(?))" : "c.content IS NOT NULL"} ${source.where}
     `
       )
-      .all() as Array<{ id: number; contentId: number; title: string; updateTime: number }>;
+      .all(...(contentIds ? [JSON.stringify(contentIds)] : [])) as Array<{
+      id: number;
+      contentId: number;
+      title: string;
+      updateTime: number;
+    }>;
     for (const row of rows) {
       yield {
         id: row.id,

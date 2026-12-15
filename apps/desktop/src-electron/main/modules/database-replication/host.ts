@@ -1,6 +1,8 @@
+import { runActivationWorker } from "./activation-worker";
 import { recordReplicaPerformance } from "./write-diagnostics";
 import { observeResourceWork, recordRetry, type ResourceWork } from "./resource-diagnostics";
 import { isAbsolute } from "node:path";
+import { stat } from "node:fs/promises";
 import { encodeDesktopCheckpointPart } from "./checkpoint-worker";
 import { prepareDesktopBaseline } from "./isolated-baseline";
 import { setImmediate } from "node:timers/promises";
@@ -11,6 +13,7 @@ import {
   ReplicaDiagnostics,
   bindReplicaDiagnostics,
   readReplicaDiagnosticState,
+  type ReplicaDiagnosticState,
 } from "@tau/database-replication/diagnostics";
 import { ReplicaFactGcChannel } from "@tau/database-replication/fact-gc-channel";
 import {
@@ -100,7 +103,12 @@ import {
 } from "./managed";
 import { ReplicaResourceFiles } from "./resource-files";
 import { desktopIncrementalPlanner } from "./incremental-plan";
-import { desktopBackgroundPlan } from "./background-plan";
+import { app } from "electron";
+import {
+  desktopBackgroundPlan,
+  desktopBackgroundVerification,
+  desktopReconcileScheduler,
+} from "./background-plan";
 import { reserveDesktopRollup } from "./rollup-process";
 
 export interface DesktopReplicaRegistration {
@@ -112,6 +120,7 @@ export interface DesktopReplicaRegistration {
   readonly dataScope?: ReplicaDataScope;
   readonly join: boolean;
   readonly joinOrigin?: ReplicaJoinOrigin;
+  readonly joinGeneration?: string;
   readonly provider: (
     signal: AbortSignal
   ) => Promise<ReplicaObjectProvider & { close?(): Promise<void> }>;
@@ -173,7 +182,7 @@ export class DesktopReplicaHost {
   private readonly preparation = new Map<string, ReplicationStatus>();
   private readonly openings = new Map<string, Opening>();
   constructor(
-    private readonly notify: (notice: DatabaseReplicaNotice) => void,
+    private readonly notify: (notice: DatabaseReplicaNotice, localBlobId?: string) => void,
     private readonly notifyProgress?: (
       name: string,
       progress: ReplicationStatus["progress"],
@@ -285,13 +294,16 @@ export class DesktopReplicaHost {
   private async withRetention<T>(
     name: string,
     check: () => void,
-    operation: (session: Session, registration: DesktopReplicaRegistration) => T | Promise<T>
+    operation: (session: Session, registration: DesktopReplicaRegistration) => T | Promise<T>,
+    needsHorizon = false
   ): Promise<T> {
     const session = this.sessions.get(key(name)),
       registration = this.registrations.get(key(name));
     if (!session || !registration || session.closing) throw new Error("REPLICA_CLOSED");
     const generation = session.generation;
     await registration.prepareRetention?.();
+    check();
+    if (needsHorizon) await session.store.preparePeerHorizon();
     check();
     if (
       this.sessions.get(key(name)) !== session ||
@@ -315,19 +327,32 @@ export class DesktopReplicaHost {
     check: () => void = () => undefined
   ): Promise<ReplicaResourceGcParticipation> {
     const frozen = structuredClone(input);
-    return this.withRetention(name, check, (session, registration) => ({
-      inspection: inspectReplicaResourceGc(session.store, frozen.plan, registration.schemaRevision),
-      valid: true,
-      transition:
-        frozen.action === "inspect"
-          ? { applied: false }
-          : transitionReplicaResourceGc(session.store, frozen, registration.schemaRevision),
-    }));
+    return this.withRetention(
+      name,
+      check,
+      (session, registration) => ({
+        inspection: inspectReplicaResourceGc(
+          session.store,
+          frozen.plan,
+          registration.schemaRevision
+        ),
+        valid: true,
+        transition:
+          frozen.action === "inspect"
+            ? { applied: false }
+            : transitionReplicaResourceGc(session.store, frozen, registration.schemaRevision),
+      }),
+      true
+    );
   }
   resourceGcProbe(name: string, bytes: Uint8Array, check: () => void) {
     const frozen = Uint8Array.from(bytes);
-    return this.withRetention(name, check, (session, registration) =>
-      inspectReplicaResourceGcProbe(session.store, frozen, registration.schemaRevision)
+    return this.withRetention(
+      name,
+      check,
+      (session, registration) =>
+        inspectReplicaResourceGcProbe(session.store, frozen, registration.schemaRevision),
+      true
     );
   }
   resourceGcCandidates(
@@ -412,18 +437,40 @@ export class DesktopReplicaHost {
     });
   }
 
-  diagnosticSummary(name: string, database: Database.Database) {
+  async diagnosticSummary(name: string, database: Database.Database) {
     const session = this.sessions.get(key(name));
-    if (session && session.store.driver.db !== replicaDatabasePhysicalConnection(database))
+    const db = replicaDatabasePhysicalConnection(database);
+    if (session && session.store.driver.db !== db)
       throw new Error("DATABASE_CONNECTION_CHANGED: 原诊断资料库连接已变化");
-    return session
-      ? session.store.diagnosticSummary()
-      : {
-          version: 1 as const,
-          recent: [],
-          suppressed: 0,
-          state: readReplicaDiagnosticState(replicaDatabasePhysicalConnection(database)),
-        };
+    const runtime = session?.store.diagnostics.snapshot() ?? {
+      version: 1 as const,
+      recent: [],
+      suppressed: 0,
+    };
+    if (db.memory || !db.name)
+      return {
+        ...runtime,
+        state: db.transaction(() => ({
+          sampledAt: Date.now(),
+          ...readReplicaDiagnosticState(db),
+        }))(),
+      };
+    let state: ReplicaDiagnosticState | undefined;
+    await runActivationWorker(
+      { kind: "diagnostics", file: db.name },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        state: sample => {
+          state = sample;
+        },
+      }
+    );
+    if (!state || !db.open || this.sessions.get(key(name)) !== session)
+      throw new Error("DATABASE_CONNECTION_CHANGED: 原诊断资料库连接已变化");
+    return { ...runtime, state };
   }
 
   async open(
@@ -452,6 +499,7 @@ export class DesktopReplicaHost {
     );
     const capture = prepareReplicaDatabaseConnection(database, background);
     let preparedBaseline: ReplicaStoreOptions["preparedBaseline"];
+    let verifiedBaseline: Parameters<ReplicaStore["prepareOpening"]>[2];
     database = capture.database;
     const provider = new ReplicaProviderSession(signal => registration.provider(signal));
     let finish!: () => void;
@@ -478,31 +526,11 @@ export class DesktopReplicaHost {
       const policies =
         registration.policies?.(readReplicationCatalog(database)) ??
         requireMainReplicationPolicies(readReplicationCatalog(database));
-      let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
-      let reconciling = false;
-      const scheduleReconcile = () => {
-        if (reconcileTimer || opening.planning.signal.aborted) return;
-        reconcileTimer = setTimeout(() => {
-          reconcileTimer = undefined;
-          const session = this.sessions.get(key(name));
-          if (!session || session.store !== store || session.closing || session.activationError)
-            return;
-          // 下载由传输轮次统一安装，离线和暂停期间也要处理本机写入解除的等待。
-          if (reconciling || session.sync.status.phase === "syncing") return scheduleReconcile();
-          reconciling = true;
-          void session.store
-            .reconcileRemote()
-            .catch(error =>
-              session.store.diagnostics.changed("plan", "stale", { role: "source" }, error)
-            )
-            .finally(() => {
-              reconciling = false;
-            });
-        }, 1000);
-        reconcileTimer.unref?.();
-      };
-      opening.planning.signal.addEventListener("abort", () => clearTimeout(reconcileTimer), {
-        once: true,
+      const scheduleReconcile = desktopReconcileScheduler(opening.planning.signal, () => {
+        const session = this.sessions.get(key(name));
+        if (!session || session.store !== store || session.closing || session.activationError)
+          return;
+        return { store: session.store, busy: session.sync.status.phase === "syncing" };
       });
       const incrementalPlanner =
         process.type === "browser" &&
@@ -522,6 +550,12 @@ export class DesktopReplicaHost {
         ...(incrementalPlanner
           ? {
               incrementalPlanner,
+              backgroundVerification: desktopBackgroundVerification(
+                app,
+                policies,
+                opening.planning.signal,
+                check
+              ),
               backgroundPlan: desktopBackgroundPlan(
                 policies,
                 check,
@@ -594,22 +628,65 @@ export class DesktopReplicaHost {
               },
             }
           : storeOptions;
-      const checkpoint = joining
-        ? await readReplicaJoinSource(
-            pages
-              ? {
-                  get: cachedReplicaJoinRead(name => provider.get(name), pages),
-                  list: provider.list.bind(provider),
-                }
-              : provider,
-            origin,
-            profile,
-            registration.schemaRevision,
-            storeOptions.protocolEpoch,
-            undefined,
-            storeOptions.compatibleReadEpochs
-          )
-        : undefined;
+      const joinGeneration = joining && incrementalPlanner && registration.joinGeneration;
+      if (joinGeneration) {
+        const file = await stat(database.name, { bigint: true });
+        check();
+        initializing = true;
+        const { sourceId, epoch, profileHash, schemaRevision, dataScope, schemaHistory } = origin;
+        await runActivationWorker(
+          {
+            kind: "join",
+            file: database.name,
+            device: file.dev,
+            inode: file.ino,
+            configuration: registration.configuration,
+            anchor: {
+              sourceId,
+              epoch,
+              profileHash,
+              schemaRevision,
+              dataScope,
+              schemaHistory,
+              generation: joinGeneration,
+              actor: registration.configuration.actor,
+            },
+            policies,
+            profileHash: profile.hash,
+            schemaRevision: registration.schemaRevision,
+          },
+          options?.activation
+            ? AbortSignal.any([options.activation, opening.planning.signal])
+            : opening.planning.signal,
+          storeOptions.onBootstrapProgress,
+          diagnostics,
+          undefined,
+          { join: provider }
+        );
+        check();
+        const current = await stat(database.name, { bigint: true });
+        check();
+        if (current.dev !== file.dev || current.ino !== file.ino)
+          throw new Error("REPLICA_PLAN_STALE");
+        registration.validateConnection?.(database);
+      }
+      const checkpoint =
+        joining && !joinGeneration
+          ? await readReplicaJoinSource(
+              pages
+                ? {
+                    get: cachedReplicaJoinRead(name => provider.get(name), pages),
+                    list: provider.list.bind(provider),
+                  }
+                : provider,
+              origin,
+              profile,
+              registration.schemaRevision,
+              storeOptions.protocolEpoch,
+              undefined,
+              storeOptions.compatibleReadEpochs
+            )
+          : undefined;
       check();
       initializing = true;
       const codecs = { ...desktopReplicaCodecs, ...registration.codecs };
@@ -618,7 +695,7 @@ export class DesktopReplicaHost {
         const previousProfiles =
           (await storeOptions.resolvePreviousProfiles?.(database, profile, undefined)) ?? [];
         check();
-        preparedBaseline = await prepareDesktopBaseline(
+        const baseline = await prepareDesktopBaseline(
           driver,
           {
             kind: "baseline",
@@ -634,8 +711,12 @@ export class DesktopReplicaHost {
             : opening.planning.signal,
           storeOptions
         );
+        if ("verifiedBaseline" in baseline) verifiedBaseline = baseline.verifiedBaseline;
+        else preparedBaseline = baseline;
         check();
       }
+      const resumedBaseline = !!verifiedBaseline;
+      if (resumedBaseline) registration.validateConnection?.(database);
       store =
         checkpoint && "rollup" in checkpoint
           ? await importReplicaRollup({
@@ -655,7 +736,11 @@ export class DesktopReplicaHost {
               checkpoint,
               undefined,
               codecs,
-              preparedBaseline ? { ...initialOptions, preparedBaseline } : initialOptions
+              joinGeneration || resumedBaseline
+                ? { ...storeOptions, initialization: "resume" }
+                : preparedBaseline
+                  ? { ...initialOptions, preparedBaseline }
+                  : initialOptions
             );
       if (storeOptions.metadataStorage === 2 && !replicaMetadataStorageReady(database)) {
         const previousProfiles = store.previousProfiles;
@@ -686,25 +771,28 @@ export class DesktopReplicaHost {
         );
       }
 
-      const notifyProjection = (table: string) =>
-        this.notify({
-          ...connection,
-          tables: [table],
-          revision: String(
-            driver.db
-              .prepare("SELECT revision FROM replica_state WHERE id='main'")
-              .safeIntegers(true)
-              .pluck()
-              .get()
-          ),
-        });
+      const notifyProjection = (table: string, localBlobId?: string) =>
+        this.notify(
+          {
+            ...connection,
+            tables: [table],
+            revision: String(
+              driver.db
+                .prepare("SELECT revision FROM replica_state WHERE id='main'")
+                .safeIntegers(true)
+                .pluck()
+                .get()
+            ),
+          },
+          localBlobId
+        );
       const resources =
         hasResources && registration.resourceDirectory
           ? new ReplicaResourceFiles(
               store,
               registration.resourceDirectory,
               provider,
-              () => notifyProjection("resource_local_files"),
+              id => notifyProjection("resource_local_files", id),
               undefined,
               registration.canIdlePrefetch
             )
@@ -775,46 +863,51 @@ export class DesktopReplicaHost {
         collection = gc;
         const historyEndpoint = new ReplicaHistoryGcEndpoint(
           operation =>
-            this.withRetention(name, current, async session => {
-              const roots = session.store.factRoots("history-payload@1"),
-                snapshot = canonicalJson(roots);
-              const proof = {
-                local: {
-                  read: () => ({ complete: false, roots: [] }),
-                  facts: (_db: unknown, handler: string) =>
-                    handler === "history-payload@1" ? roots : { complete: false, identities: [] },
-                },
-                valid: async () => {
-                  current();
-                  return canonicalJson(session.store.factRoots("history-payload@1")) === snapshot;
-                },
-                close: () => Promise.resolve(),
-                async transition(input: {
-                  action: "remember" | "hold" | "release";
-                  plan: Uint8Array;
-                  roots: string;
-                }) {
-                  current();
-                  const local = { complete: roots.complete, versions: roots.identities },
-                    inspection = inspectReplicaHistoryGc(
+            this.withRetention(
+              name,
+              current,
+              async session => {
+                const roots = session.store.factRoots("history-payload@1"),
+                  snapshot = canonicalJson(roots);
+                const proof = {
+                  local: {
+                    read: () => ({ complete: false, roots: [] }),
+                    facts: (_db: unknown, handler: string) =>
+                      handler === "history-payload@1" ? roots : { complete: false, identities: [] },
+                  },
+                  valid: async () => {
+                    current();
+                    return canonicalJson(session.store.factRoots("history-payload@1")) === snapshot;
+                  },
+                  close: () => Promise.resolve(),
+                  async transition(input: {
+                    action: "remember" | "hold" | "release";
+                    plan: Uint8Array;
+                    roots: string;
+                  }) {
+                    current();
+                    const local = { complete: roots.complete, versions: roots.identities },
+                      inspection = inspectReplicaHistoryGc(
+                        session.store,
+                        input.plan,
+                        registration.schemaRevision,
+                        local
+                      );
+                    return transitionReplicaHistoryGc(
                       session.store,
-                      input.plan,
+                      {
+                        ...input,
+                        verified: { roots: input.roots, payloads: inspection.payloadsDigest },
+                      },
                       registration.schemaRevision,
                       local
                     );
-                  return transitionReplicaHistoryGc(
-                    session.store,
-                    {
-                      ...input,
-                      verified: { roots: input.roots, payloads: inspection.payloadsDigest },
-                    },
-                    registration.schemaRevision,
-                    local
-                  );
-                },
-              };
-              return operation(session.store, proof);
-            }),
+                  },
+                };
+                return operation(session.store, proof);
+              },
+              true
+            ),
           registration.schemaRevision
         );
         const historyGc =
@@ -894,17 +987,16 @@ export class DesktopReplicaHost {
                         shouldYield: context.shouldYield,
                         read: reference =>
                           readSessionResource(resources, reference, preparation.check),
-                        install: async (path, before, after, currentCheck) => {
+                        install: async (path, staged, currentCheck) => {
                           work.step = "install";
                           const { default: sessions } = await import("../pi-session-host");
                           const installed = await sessions.receiveSessionFile(
                             path,
-                            before,
-                            after,
+                            staged,
                             currentCheck
                           );
                           work.step = "receive";
-                          if (installed && !before) restored = true;
+                          if (installed && !staged.before) restored = true;
                           return installed;
                         },
                       });
@@ -940,7 +1032,11 @@ export class DesktopReplicaHost {
         ));
       };
       let activationError: Error | undefined;
-      if (registration.storeOptions?.initialization === "resume") {
+      if (
+        joinGeneration ||
+        resumedBaseline ||
+        registration.storeOptions?.initialization === "resume"
+      ) {
         try {
           await store.prepareOpening(
             async () => {
@@ -948,12 +1044,16 @@ export class DesktopReplicaHost {
               check();
             },
             storeOptions.onBootstrapProgress,
-            registration.verifiedUpgrade
+            verifiedBaseline ?? registration.verifiedUpgrade
           );
         } catch (error) {
-          if (joining || !registration.validateConnection) throw error;
+          if (joining || resumedBaseline || !registration.validateConnection) throw error;
           // 已登记库不能裸写。重新核验本机事实后，先在原事务捕获编辑，暂缓接收及发布。
-          store.prepareLocalCapture();
+          check();
+          registration.validateConnection(database);
+          await store.prepareLocalCapture();
+          check();
+          registration.validateConnection(database);
           activationError = error instanceof Error ? error : new Error(String(error));
         }
       }
@@ -1002,7 +1102,7 @@ export class DesktopReplicaHost {
       }
       if (session.activationError)
         diagnostics.changed("lifecycle", "open", {}, session.activationError);
-      if (checkpoint)
+      if (checkpoint || joinGeneration)
         this.notify({
           ...connection,
           tables: profile.tables.map(table => table.name),
@@ -1025,7 +1125,9 @@ export class DesktopReplicaHost {
       return replicaDatabaseConnection(database);
     } catch (error) {
       if (initialized) throw error;
-      if (!store) preparedBaseline?.mirror.close();
+      if (!store) {
+        preparedBaseline?.mirror?.close();
+      }
       diagnostics.changed("lifecycle", "open", {}, error);
       try {
         await provider.close();
@@ -1425,15 +1527,20 @@ export class DesktopReplicaHost {
   async resolveResource(
     name: string,
     reference: string,
-    check: () => void = () => undefined
+    check: () => void = () => undefined,
+    foreground = true
   ): Promise<string | undefined> {
     const session = this.sessions.get(key(name));
     if (!session?.resources) throw new Error("资料库资源同步尚未就绪");
-    return session.resources.resolve(reference, () => {
-      check();
-      if (session.closing || this.sessions.get(key(name)) !== session)
-        throw new Error("资源所属资料库已切换");
-    });
+    return session.resources.resolve(
+      reference,
+      () => {
+        check();
+        if (session.closing || this.sessions.get(key(name)) !== session)
+          throw new Error("资源所属资料库已切换");
+      },
+      foreground
+    );
   }
 
   async close(name: string, keepDatabase = false): Promise<void> {
@@ -1458,6 +1565,7 @@ export class DesktopReplicaHost {
       await session.lifecycle.catch(() => undefined);
       try {
         session.stopStatus();
+        if (!keepDatabase) await session.store.saveVerifiedImage();
         session.release();
         session.store.close({ keepDatabase });
         session.store.diagnostics.emit("lifecycle", "stop", { state: "closed" });

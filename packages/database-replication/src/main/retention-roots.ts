@@ -1,4 +1,5 @@
-import { readDocumentState } from "@tau/collaboration";
+import { readDocumentIdentity, readDocumentState } from "@tau/collaboration";
+import { replicaWork } from "../diagnostics";
 import { isReplicaBytes } from "../bytes";
 import { replicaResourceFactSql } from "../resource-facts";
 import type Database from "better-sqlite3";
@@ -15,6 +16,59 @@ import * as Y from "yjs";
 import type { ReplicaRootContributor } from "../retention-roots";
 import { bytesHash } from "../objects";
 import { pendingContentHistorySql } from "./content-publication";
+
+// 只复用成功解析的不可变状态，不记住现场持有、删除资格或损坏结果。
+interface DocumentProof {
+  hash: string;
+  documentId?: string;
+  resources?: ReturnType<typeof inspectNodeDocumentResources<string>>;
+}
+const verifiedStates = new Map<string, { proof: DocumentProof; bytes: number }>();
+let retainedBytes = 0;
+export function verifiedDocumentId(stored: Uint8Array, expected: string) {
+  return documentProof(stored, expected, "identity").documentId;
+}
+
+function documentProof(
+  stored: Uint8Array,
+  expected: string,
+  purpose: "identity" | "resources",
+  database?: Database.Database
+) {
+  if (!isReplicaBytes(stored)) throw new Error("REPLICA_ROOTS_INVALID");
+  const key = bytesHash(stored);
+  const known = verifiedStates.get(key);
+  const proof = known?.proof ?? { hash: expected };
+  if (proof.hash !== expected) throw new Error("REPLICA_ROOTS_INVALID");
+  if (known && (purpose === "resources" ? proof.resources : proof.documentId)) return proof;
+  if (database) replicaWork(database).resourceStateReplays++;
+  const state = readDocumentState(stored);
+  if ((state === stored ? key : bytesHash(state)) !== expected)
+    throw new Error("REPLICA_ROOTS_INVALID");
+  const doc = new Y.Doc({ gc: false });
+  try {
+    Y.applyUpdate(doc, state);
+    if (doc.store.pendingStructs || doc.store.pendingDs) throw new Error("REPLICA_ROOTS_INVALID");
+    if (purpose === "resources") proof.resources = inspectNodeDocumentResources(doc, bytesHash);
+    else proof.documentId = readDocumentIdentity(doc).documentId;
+  } finally {
+    doc.destroy();
+  }
+  const bytes =
+    512 +
+    (proof.documentId?.length ?? 0) * 2 +
+    ((proof.resources?.resources.length ?? 0) + (proof.resources?.unresolved.length ?? 0)) * 160;
+  if (known) {
+    verifiedStates.delete(key);
+    retainedBytes -= known.bytes;
+  }
+  // 大范围巡视不应逐项驱逐下一轮仍要用的摘要。
+  if (retainedBytes + bytes <= 4 * 1024 * 1024) {
+    retainedBytes += bytes;
+    verifiedStates.set(key, { proof, bytes });
+  }
+  return proof;
+}
 
 export interface MainReplicaRootPorts {
   readonly resources?: () => { readonly complete: boolean; readonly ids: Iterable<string> };
@@ -81,18 +135,10 @@ export function mainReplicaRootContributor(
           .prepare("SELECT state,state_hash FROM content_document_states")
           .iterate() as Iterable<{ state: Uint8Array; state_hash: string }>;
         for (const { state: stored, state_hash } of states) {
-          const state = readDocumentState(stored);
-          if (!isReplicaBytes(state) || bytesHash(state) !== state_hash)
-            throw new Error("REPLICA_ROOTS_INVALID");
-          const doc = new Y.Doc({ gc: false });
-          try {
-            Y.applyUpdate(doc, state);
-            const resources = inspectNodeDocumentResources(doc, bytesHash);
-            if (resources.unresolved.length) complete = false;
-            for (const id of resources.resources) keep(`tau-resource:${id}`);
-          } finally {
-            doc.destroy();
-          }
+          const { resources } = documentProof(stored, state_hash, "resources", db);
+          if (!resources) throw new Error("REPLICA_ROOTS_INVALID");
+          if (resources.unresolved.length) complete = false;
+          for (const id of resources.resources) keep(`tau-resource:${id}`);
         }
         const hot = ports.content?.read(db);
         complete &&= hot?.complete === true;

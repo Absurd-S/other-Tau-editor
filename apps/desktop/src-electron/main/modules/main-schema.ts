@@ -56,8 +56,14 @@ export function finishMainSchemaDataMigrations(db: Database.Database): void {
       })
     ),
   ];
+  const keys = migrations.map(migration => migration.key);
+  if (
+    !db
+      .prepare(`SELECT 1 FROM schema_meta WHERE key IN (${keys.map(() => "?").join(",")}) LIMIT 1`)
+      .get(...keys)
+  )
+    return;
   const pending = db.prepare("SELECT 1 FROM schema_meta WHERE key=?");
-  if (!migrations.some(migration => pending.get(migration.key))) return;
   db.transaction(() => {
     for (const migration of migrations) {
       if (!pending.get(migration.key)) continue;

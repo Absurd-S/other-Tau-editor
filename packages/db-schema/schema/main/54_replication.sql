@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS replica_row_origins (
   UNIQUE(profile_hash,event_id,actor,clock,sequence)
 );
 CREATE INDEX IF NOT EXISTS idx_replica_inbox_status_event ON replica_inbox(status,event_id);
+CREATE INDEX IF NOT EXISTS idx_replica_inbox_rejected ON replica_inbox(status)
+  WHERE status='invalid' OR status='incompatible';
 CREATE INDEX IF NOT EXISTS idx_replica_events_order ON replica_events(lamport,actor,sequence);
 CREATE INDEX IF NOT EXISTS idx_replica_events_equivocated ON replica_events(id) WHERE equivocated=1;
 
@@ -171,6 +173,14 @@ CREATE TABLE IF NOT EXISTS replica_peer_records (
   CHECK(status='invalid' OR (actor_id IS NOT NULL AND issuer_id IS NOT NULL AND sequence>0 AND kind IN('watermark','retirement')))
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_replica_peer_records_issuer ON replica_peer_records(issuer_id,sequence) WHERE status='known';
+CREATE INDEX IF NOT EXISTS idx_replica_peer_confirmed ON replica_peer_records(
+  issuer_id,
+  CASE WHEN json_valid(CAST(payload AS TEXT)) THEN
+    CASE WHEN json_extract(CAST(payload AS TEXT),'$.settled')=1 THEN
+      COALESCE(CAST(json_extract(CAST(payload AS TEXT),'$.applied.'||json_quote(issuer_id)) AS TEXT),'0')
+    END
+  END
+) WHERE kind='watermark' AND status='known' AND published=1;
 CREATE TABLE IF NOT EXISTS replica_peer_counter (
   id TEXT PRIMARY KEY NOT NULL CHECK(id='main'),
   sequence INTEGER NOT NULL CHECK(sequence>=0)

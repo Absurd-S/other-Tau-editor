@@ -1,9 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { nativeValue, readSqlValue } from "@tau/db-schema/replication";
 import {
-  replicaDiagnosticCatalogSql,
-  replicaDiagnosticStateSql,
-  decodeReplicaDiagnosticState,
+  sampleReplicaDiagnosticState,
   readReplicaDiagnosticEvent,
   type ReplicaDiagnosticEvent,
   type ReplicaDiagnosticSummary,
@@ -45,8 +43,7 @@ export async function readMobileReplicaDiagnostics(
       )
     );
   };
-  const tables = new Set((await query(replicaDiagnosticCatalogSql)).map(row => String(row.name)));
-  const state = decodeReplicaDiagnosticState(await query(replicaDiagnosticStateSql(tables)));
+  const state = await sampleReplicaDiagnosticState(query);
   active();
   const runtime = mobileReplicaBackgroundDiagnostics(context) ?? {
     version: 1 as const,

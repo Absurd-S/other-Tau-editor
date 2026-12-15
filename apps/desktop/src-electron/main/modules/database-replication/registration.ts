@@ -277,16 +277,32 @@ async function register(input: RegistrationInput): Promise<ReplicaRegistration> 
         if (!name) throw new Error("白板旧资源所属资料库未连接");
         const { default: whiteboards } = await import("../whiteboard-documents");
         const service = await whiteboards.forLibrary(name);
-        for (const row of database
-          .prepare("SELECT document_id,state FROM whiteboard_documents ORDER BY document_id")
-          .all() as { document_id: string; state: Uint8Array }[]) {
-          await service.prepareResources(input.database, row.document_id, row.state, {
+        const { historicalBoardGuard, prepareHistoricalBoards } =
+          await import("../whiteboard-documents/resource-references");
+        const prepare = async (
+          board: import("../whiteboard-documents/resource-references").HistoricalBoard
+        ) => {
+          const current = historicalBoardGuard(database, board, check);
+          current();
+          await service.prepareResources(input.database, board.documentId, board, {
             force: true,
             historical: true,
-            check,
+            check: current,
           });
           await setImmediate();
-          check();
+          current();
+        };
+        if (database.prepare("SELECT 1 FROM whiteboard_documents LIMIT 1").get()) {
+          if (process.type === "browser" && !database.memory && database.name)
+            await runActivationWorker(
+              { kind: "whiteboards", file: database.name },
+              input.activation,
+              undefined,
+              undefined,
+              undefined,
+              { board: prepare }
+            );
+          else await prepareHistoricalBoards(database, check, prepare);
         }
       }
       for (const table of ["pdfs", "ebooks"] as const)
@@ -661,6 +677,7 @@ export async function restoreDesktopReplicaRegistration(input: {
     dataScope: inspected.dataScope,
     join: registration.initialization === "join",
     joinOrigin: registration,
+    joinGeneration: registration.generation,
     policies: () => inspected.policies,
     resourceDirectory: input.resourceDirectory,
     ...(retention

@@ -201,7 +201,7 @@ pub(crate) fn commit(db: &Connection, request: &UpgradeCommit) -> Result<String,
     if bytes.len() > MAX_BYTES {
         return Err("REPLICA_UPGRADE_CAPACITY: 升级提交超过预算".into());
     }
-    commit_changes(db, request, UpgradeChanges::Flat(&bytes))
+    commit_changes(db, request, replica_commit::Changes::Flat(&bytes))
 }
 
 pub(crate) fn commit_stream(
@@ -223,9 +223,9 @@ pub(crate) fn commit_stream(
     };
     if changes.bytes == 0 {
         changes.read(|_| Ok(()))?;
-        commit_changes(db, &request, UpgradeChanges::Flat(&[]))
+        commit_changes(db, &request, replica_commit::Changes::Flat(&[]))
     } else {
-        commit_changes(db, &request, UpgradeChanges::Stream(changes))
+        commit_changes(db, &request, replica_commit::Changes::Stream(changes))
     }
 }
 
@@ -251,21 +251,18 @@ pub(super) fn row_basis(db: &Connection) -> Result<(Vec<u8>, String), String> {
     Ok((dictionary, profile))
 }
 
-enum UpgradeChanges<'a, 'b> {
-    Flat(&'a [u8]),
-    Stream(&'a mut replica_native::ChangesetSource<'b>),
-}
-fn validate_metadata_changes(
+fn validate_metadata_changes<'a, 'input>(
     db: &Connection,
     request: &UpgradeCommit,
     tables: &[String],
-    materializing_unknown: bool,
-    changes: &mut UpgradeChanges<'_, '_>,
+    unknown: Option<(Value, super::replica_upgrade_unknown::UnknownReplay)>,
+    changes: replica_commit::Changes<'a, 'input>,
 ) -> Result<
     (
         super::replica_row_reencoding::RowOriginProofs,
         Option<String>,
         Option<super::replica_upgrade_unknown::UnknownReplay>,
+        replica_commit::PreparedChanges<'a, 'input>,
     ),
     String,
 > {
@@ -285,25 +282,15 @@ fn validate_metadata_changes(
     let mut original_basis: Option<(Vec<u8>, String)> = None;
     let origins = super::replica_row_reencoding::RowOriginProofs::new()?;
     let mut references = super::replica_reference_storage::ReferenceLookup::new(db)?;
-    let profile: Value = if materializing_unknown {
-        serde_json::from_str(&request.witness)
-            .map_err(|_| "REPLICA_UPGRADE_INVALID: 规则见证损坏")?
-    } else {
-        Value::Null
+    let materializing_unknown = unknown.is_some();
+    let (profile, mut replay) = match unknown {
+        Some((profile, replay)) => (profile, Some(replay)),
+        None => (Value::Null, None),
     };
-    let mut replay = materializing_unknown
-        .then(|| {
-            super::replica_upgrade_unknown::UnknownReplay::load(
-                db,
-                &profile,
-                &request.scope.configuration,
-            )
-        })
-        .transpose()?;
-    let mut validate = |row: replica_native::RowChange| {
+    let prepared = changes.prepare(|row| {
         let table = row.table();
         if table == "replica_field_objects" {
-            return super::replica_field_objects::Install::default().inspect(&row);
+            return super::replica_field_objects::Install::default().inspect(row);
         }
         if !(materializing_unknown && tables.iter().any(|name| name == table))
             && ![
@@ -356,15 +343,15 @@ fn validate_metadata_changes(
                     .as_array()
                     .and_then(|tables| tables.iter().find(|t| t["name"] == table))
                     .ok_or("REPLICA_UPGRADE_INVALID: 业务表规则缺失")?;
-                return proof.fact(&row, definition, columns);
+                return proof.fact(row, definition, columns);
             }
             if table == "replica_unknown_state" && row.operation() == "delete" {
-                proof.remove(&row)?;
+                proof.remove(row)?;
             }
             if table == "replica_applications"
                 && (row.operation() != "update" || row.changes_column(1))
             {
-                proof.outcome(&row)?;
+                proof.outcome(row)?;
             }
         }
         let updates_only = |allowed: &[&str]| {
@@ -479,25 +466,21 @@ fn validate_metadata_changes(
             ));
         }
         Ok(())
-    };
-    match changes {
-        UpgradeChanges::Flat(bytes) => {
-            for row in replica_native::inspect(bytes)? {
-                validate(row)?;
-            }
-        }
-        UpgradeChanges::Stream(source) => source.visit(&mut validate)?,
-    }
-    drop(validate);
+    })?;
     if let Some(replay) = replay.as_mut() {
         replay.prepare(db, &request.scope.configuration, &profile)?;
     }
-    Ok((origins, original_basis.map(|(_, profile)| profile), replay))
+    Ok((
+        origins,
+        original_basis.map(|(_, profile)| profile),
+        replay,
+        prepared,
+    ))
 }
 fn commit_changes(
     db: &Connection,
     request: &UpgradeCommit,
-    mut changes: UpgradeChanges<'_, '_>,
+    changes: replica_commit::Changes<'_, '_>,
 ) -> Result<String, String> {
     let timing = std::time::Instant::now();
     let previous = &request.scope.configuration;
@@ -561,13 +544,31 @@ fn commit_changes(
         && has_unknown
         && db.query_row("SELECT EXISTS(SELECT 1 FROM replica_unknown_state) AND NOT EXISTS(SELECT 1 FROM replica_schema_versions WHERE protocol_epoch NOT IN(SELECT value FROM json_each(?1)))", [readable_epochs], |row| row.get::<_, bool>(0))
             .map_err(|e| e.to_string())?;
+    // 未知字段按旧库原包核对。只有新列位置和实际写入效果依赖迁移后的事务。
+    let unknown = if materializing_unknown {
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        ready(&tx, &request.scope)?;
+        if replica_commit::token(&tx)? != request.expected {
+            return Err("REPLICA_UPGRADE_STALE: 原库在规划后变化，原材料保留，可重试".into());
+        }
+        let profile: Value = serde_json::from_str(&request.witness)
+            .map_err(|_| "REPLICA_UPGRADE_INVALID: 规则见证损坏")?;
+        let replay = super::replica_upgrade_unknown::UnknownReplay::load(&tx, &profile, previous)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Some((profile, replay))
+    } else {
+        None
+    };
+    let mut changes = Some(changes);
     let mut validation = if !materializing_unknown {
         Some(validate_metadata_changes(
             db,
             request,
             &tables,
-            materializing_unknown,
-            &mut changes,
+            None,
+            changes
+                .take()
+                .ok_or("REPLICA_UPGRADE_INVALID: 变化流已使用")?,
         )?)
     } else {
         None
@@ -584,28 +585,20 @@ fn commit_changes(
         |tx| {
             upgrade_timing(timing, "schema-ready", previous);
             upgrade_timing(timing, "references-ready", previous);
-            let (origins, original_profile, replay) = match validation.take() {
+            let (origins, original_profile, replay, mut prepared) = match validation.take() {
                 Some(validation) => validation,
                 None => validate_metadata_changes(
                     db,
                     request,
                     &tables,
-                    materializing_unknown,
-                    &mut changes,
+                    unknown,
+                    changes
+                        .take()
+                        .ok_or("REPLICA_UPGRADE_INVALID: 变化流已使用")?,
                 )?,
             };
             upgrade_timing(timing, "metadata-validated", previous);
-            match &mut changes {
-                UpgradeChanges::Flat(bytes) => {
-                    replica_commit::apply_in_transaction(tx, bytes, &BTreeMap::new(), &next.tables)?
-                }
-                UpgradeChanges::Stream(source) => replica_commit::apply_stream_in_transaction(
-                    tx,
-                    source,
-                    &BTreeMap::new(),
-                    &next.tables,
-                )?,
-            };
+            prepared.apply_in_transaction(tx, &BTreeMap::new(), &next.tables)?;
             if let Some(replay) = replay {
                 replay.verify(
                     tx,

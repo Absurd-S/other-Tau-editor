@@ -70,10 +70,11 @@ const ATTACHED_WEB_CLIP_SQL = `
 
 /** 全部材料候选；剪藏正文逐条读，不一次把所有解析文档读进内存 */
 export async function listMaterialIndexDocs(
-  mainDb: Database.Database
+  mainDb: Database.Database,
+  contentIds?: readonly number[]
 ): Promise<MaterialIndexDoc[]> {
   const docs: MaterialIndexDoc[] = [];
-  for (const candidate of listMaterialIndexCandidates(mainDb)) {
+  for (const candidate of listMaterialIndexCandidates(mainDb, contentIds)) {
     const input = await candidate.read();
     if (!("raw" in input)) {
       docs.push({
@@ -87,13 +88,13 @@ export async function listMaterialIndexDocs(
     const nodes = parseContent(input.raw);
     const prepared = await prepareContentNodes(nodes, candidate.title ?? "");
     const body = prepared.content;
-    if (!body) continue;
+    if (!body && !contentIds) continue;
     docs.push({
       id: Number(candidate.id),
       type: candidate.type as MaterialKind,
       title: candidate.title,
       updateTime: candidate.updateTime,
-      content: joinLines(candidate.title ?? "", body),
+      content: body ? joinLines(candidate.title ?? "", body) : "",
       sections: prepared.sections,
     });
   }
@@ -101,7 +102,15 @@ export async function listMaterialIndexDocs(
 }
 
 /** 候选先提供修订号，剪藏全文仅在调用 read 时读取。 */
-export function* listMaterialIndexCandidates(mainDb: Database.Database): Generator<IndexCandidate> {
+export function* listMaterialIndexCandidates(
+  mainDb: Database.Database,
+  contentIds?: readonly number[]
+): Generator<IndexCandidate> {
+  if (!contentIds) yield* independentMaterials(mainDb);
+  yield* clipCandidates(mainDb, contentIds);
+}
+
+function* independentMaterials(mainDb: Database.Database): Generator<IndexCandidate> {
   for (const excerpt of ExcerptTable.listActive(mainDb)) {
     yield {
       id: excerpt.id,
@@ -141,8 +150,17 @@ export function* listMaterialIndexCandidates(mainDb: Database.Database): Generat
       updateTime: Number(row.update_time || 0),
     };
   }
-
-  const clips = mainDb.prepare(ATTACHED_WEB_CLIP_SQL).all() as Array<{
+}
+function* clipCandidates(
+  mainDb: Database.Database,
+  contentIds?: readonly number[]
+): Generator<IndexCandidate> {
+  const clips = mainDb
+    .prepare(
+      ATTACHED_WEB_CLIP_SQL +
+        (contentIds ? " AND c.content_id IN (SELECT value FROM json_each(?))" : "")
+    )
+    .all(...(contentIds ? [JSON.stringify(contentIds)] : [])) as Array<{
     id: number;
     title: string;
     url: string;

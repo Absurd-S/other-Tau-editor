@@ -29,20 +29,23 @@ export default class DataChangeEventsTable {
         .get() as { head: number }
     ).head;
   }
+  static floor(db: Database.Database, head: number): number {
+    return (
+      db
+        .prepare(
+          "SELECT MAX(pruned_through,?-retention,COALESCE((SELECT MIN(seq)-1 FROM data_change_log),?)) AS floor FROM data_change_state WHERE id='main'"
+        )
+        .safeIntegers(false)
+        .get(head, head) as { floor: number }
+    ).floor;
+  }
   static read(db: Database.Database, after: number | null, at = Date.now()): ObjectEventPage {
     if (db.inTransaction) throw new Error("对象通知不能读取未提交事务");
     if (after !== null && (!Number.isSafeInteger(after) || after < 0))
       throw new Error("对象事件水位无效");
     return db.transaction(() => {
       const head = this.head(db);
-      const floor = (
-        db
-          .prepare(
-            "SELECT MAX(pruned_through,?-retention,COALESCE((SELECT MIN(seq)-1 FROM data_change_log),?)) AS floor FROM data_change_state WHERE id='main'"
-          )
-          .safeIntegers(false)
-          .get(head, head) as { floor: number }
-      ).floor;
+      const floor = this.floor(db, head);
       if (after === null) return { cursor: head, events: [], hasMore: false, reset: false };
       if (after < floor || after > head)
         return { cursor: head, events: [], hasMore: false, reset: true };

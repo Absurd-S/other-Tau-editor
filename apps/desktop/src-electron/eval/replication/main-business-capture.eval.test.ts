@@ -549,12 +549,12 @@ it.runIf(process.env.TAU_MAIN_BUSINESS_CAPTURE === "1")(
             if (result.status !== "committed")
               throw new Error("business conversion stale without another writer");
             consumed += result.converted;
-            incrementalEvents = result.eventCount;
           }
         } finally {
           await planner.close();
         }
         expect(consumed).toBe(batches);
+        incrementalEvents = Number(db.prepare("SELECT count(*) FROM replica_events").pluck().get());
         expect(incrementalEvents).toBeGreaterThan(0);
         const sender = await ReplicaStore.open(
           new ReplicaDriver({}, activeFile),

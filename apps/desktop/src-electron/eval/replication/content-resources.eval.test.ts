@@ -1107,6 +1107,13 @@ it("学习普通写入口原子保全原件、转换文件和题面，来源重�
     resource.id,
     "resources/converted.md"
   );
+  const converted = left.store.localSequence();
+  await VibeLearningResourceTable.getListenEvents()["vl-update-markdown-path"](
+    left.db,
+    resource.id,
+    "resources/converted.md"
+  );
+  expect(left.store.localSequence()).toBe(converted);
   const note = left.db.transaction(() => {
     const id = ContentTable.createContent(left.db, {
       content: question.prompt,

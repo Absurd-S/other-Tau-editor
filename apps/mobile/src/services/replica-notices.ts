@@ -82,6 +82,7 @@ export async function subscribeReplicaNotices(
   let closed = false,
     dirty = false,
     chatsDirty = true;
+  let pendingTables: Set<string> | undefined;
   let diagnosticContext: unknown;
   let task: Promise<void> | undefined;
   let chatsTask: Promise<void> | undefined;
@@ -121,9 +122,26 @@ export async function subscribeReplicaNotices(
         while (dirty && active()) {
           dirty = false;
           const trace = diagnosticContext;
+          const tables = pendingTables;
+          pendingTables = new Set();
           const started = Date.now();
           recordReplicaDiagnostic(trace, "apply", "invalidate");
-          await client.invalidateQueries({ refetchType: "active" }, { cancelRefetch: false });
+          await client.invalidateQueries(
+            {
+              refetchType: "active",
+              predicate(query) {
+                const reads = query.meta?.replicaTables;
+                // 初始订阅、来源丢失或查询未声明完整依赖时保留全量失效。
+                return (
+                  !tables ||
+                  !Array.isArray(reads) ||
+                  !reads.length ||
+                  reads.some(table => typeof table !== "string" || tables.has(table))
+                );
+              },
+            },
+            { cancelRefetch: false }
+          );
           if (active() && Date.now() - started >= 500)
             recordReplicaDiagnostic(trace, "apply", "summary", {
               durationMs: Date.now() - started,
@@ -143,6 +161,9 @@ export async function subscribeReplicaNotices(
   };
   const stop = await subscribeReplicaCommits(context, (tables, trace) => {
     diagnosticContext = trace;
+    for (const table of tables) pendingTables?.add(table);
+    if (pendingTables && (pendingTables.size > 256 || pendingTables.has("*")))
+      pendingTables = undefined;
     if (tables.some(table => table === "chat_session" || table === "chat_session_records"))
       chatsDirty = true;
     refresh();

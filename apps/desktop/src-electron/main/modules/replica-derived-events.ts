@@ -24,17 +24,59 @@ export const MAIN_CONTENT_SOURCE_TABLES = [
   "entity_lineage",
 ] as const;
 
-/** 提交只登记脏表；跨提交合并且串行运行，执行期间的新提交会在结束后补追。 */
+function tableUpdate(table: string, updates: unknown) {
+  if (!Array.isArray(updates)) return;
+  const matches = updates.filter(row => row?.table === table);
+  if (matches.length !== 1) return;
+  const [row] = matches;
+  if (
+    !Array.isArray(row.ids) ||
+    !row.ids.length ||
+    row.ids.length > 128 ||
+    !row.ids.every((id: unknown) => Number.isSafeInteger(id) && Number(id) > 0) ||
+    !Array.isArray(row.columns) ||
+    !row.columns.length ||
+    !row.columns.every((column: unknown) => typeof column === "string")
+  )
+    return;
+  return row as import("@tau/database-replication/store").ReplicaTableUpdate;
+}
+
+export function replicaAccessOnly(table: string, updates: unknown) {
+  if (table !== "project" && table !== "database_item" && table !== "vibe_learning_project")
+    return false;
+  const row = tableUpdate(table, updates);
+  return (
+    row?.key === "id" &&
+    row.columns.every(name => name === "last_open_time" || name === "last_open_item_id")
+  );
+}
+
+function contentKey(table: string) {
+  if (table === "contents") return "id";
+  if (table === "content_document_states" || table === "content_documents") return "content_id";
+}
+
+/** 只有合并窗口内每次提交都有完整、同种地址时才定向刷新。 */
 export function onReplicaTablesChanged(
   sourceTables: readonly string[],
-  changed: (databaseName: string, tables: ReadonlySet<string>) => void | Promise<void>,
-  debounceMs = 200
+  changed: (
+    databaseName: string,
+    tables: ReadonlySet<string>,
+    ids?: ReadonlySet<number>,
+    documents?: ReadonlySet<string>
+  ) => void | Promise<void>,
+  debounceMs = 200,
+  keyFor: ((table: string) => string | undefined) | string = contentKey,
+  fileOwners?: (name: string, blobId: string) => readonly number[] | undefined
 ): () => void {
   const sources = new Set(sourceTables);
   const pending = new Map<
     string,
     {
       tables: Set<string>;
+      ids?: Set<number>;
+      documents?: Set<string>;
       timer?: ReturnType<typeof setTimeout>;
       running: boolean;
       since: number;
@@ -45,10 +87,12 @@ export function onReplicaTablesChanged(
     entry.timer = undefined;
     if (closed || entry.running || pending.get(name) !== entry) return;
     entry.running = true;
-    const tables = entry.tables;
+    const { tables, ids, documents } = entry;
     entry.tables = new Set();
+    entry.ids = new Set();
+    entry.documents = new Set();
     try {
-      await changed(name, tables);
+      await changed(name, tables, ids, documents);
     } catch (error) {
       log.warn(
         "[database-replication] 本机衍生更新失败",
@@ -63,7 +107,7 @@ export function onReplicaTablesChanged(
       } else pending.delete(name);
     }
   };
-  const stop = onDatabaseChangeBroadcast((channel, name, notice) => {
+  const stop = onDatabaseChangeBroadcast((channel, name, notice, localBlobId) => {
     if (
       closed ||
       channel !== "database:replica-committed" ||
@@ -72,15 +116,59 @@ export function onReplicaTablesChanged(
     )
       return;
     const tables = notice.tables.filter(
-      (table): table is string => typeof table === "string" && sources.has(table)
+      (table): table is string =>
+        typeof table === "string" &&
+        sources.has(table) &&
+        (notice.reset === true || !replicaAccessOnly(table, notice.updates))
     );
     if (!tables.length) return;
     let entry = pending.get(name);
     if (!entry) {
-      entry = { tables: new Set(), running: false, since: Date.now() };
+      entry = {
+        tables: new Set(),
+        ids: new Set(),
+        documents: new Set(),
+        running: false,
+        since: Date.now(),
+      };
       pending.set(name, entry);
     }
-    for (const table of tables) entry.tables.add(table);
+    if (typeof keyFor === "string" && entry.documents) {
+      const groups = notice.documentKeys;
+      const keys = groups && typeof groups === "object" && Reflect.get(groups, keyFor);
+      if (
+        notice.reset ||
+        !Array.isArray(keys) ||
+        !keys.length ||
+        keys.length > 128 ||
+        !keys.every(key => typeof key === "string" && /^[0-9a-f]{16}$/.test(key))
+      )
+        entry.documents = undefined;
+      else {
+        for (const key of keys) entry.documents.add(key);
+        if (entry.documents.size > 128) entry.documents = undefined;
+      }
+    } else entry.documents = undefined;
+    for (const table of tables) {
+      entry.tables.add(table);
+      if (!entry.ids) continue;
+      if (fileOwners && table === "resource_local_files" && !notice.reset && localBlobId) {
+        const owners = fileOwners(name, localBlobId);
+        if (owners) {
+          for (const id of owners) entry.ids.add(id);
+          if (entry.ids.size > 128 || owners.length > 128) entry.ids = undefined;
+          continue;
+        }
+      }
+      const row = tableUpdate(table, notice.updates);
+      const key = typeof keyFor === "function" ? keyFor(table) : undefined;
+      if (!key || !row || row.key !== key || notice.reset === true) {
+        entry.ids = undefined;
+        continue;
+      }
+      for (const id of row.ids) entry.ids.add(id);
+      if (entry.ids.size > 128) entry.ids = undefined;
+    }
     if (entry.running) return;
     clearTimeout(entry.timer);
     const current = entry;

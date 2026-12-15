@@ -1,8 +1,8 @@
 import { basename } from "node:path";
 import { readResourceAliases, type ResourceAlias } from "@tau/collaboration/replication";
 import type Database from "better-sqlite3";
-import * as Y from "yjs";
-import { collectWhiteboardDocumentResources, isSafeResource } from "@tau/collaboration";
+import { isSafeResource } from "@tau/collaboration";
+import { whiteboardResourceReferences, type WhiteboardResourceInput } from "./resource-references";
 import { canonicalJson, resourceReferenceId, sqlValue } from "@tau/db-schema/replication";
 import type { CollaborationAssetService } from "../collaboration/asset-service";
 import databaseModule from "../database";
@@ -12,7 +12,7 @@ import { hasReplicaResources } from "../content-runtime/resource-input-guard";
 export async function prepareWhiteboardResources(
   db: Database.Database,
   documentId: string,
-  state: Uint8Array,
+  state: WhiteboardResourceInput,
   assets: CollaborationAssetService,
   options: {
     force?: boolean;
@@ -38,65 +38,59 @@ export async function prepareWhiteboardResources(
     .get(documentId) as string | undefined;
   const aliases: Record<string, ResourceAlias> =
     stored === undefined ? {} : readResourceAliases([sqlValue(stored)]);
-  const doc = new Y.Doc({ gc: false });
-  try {
-    Y.applyUpdate(doc, state);
-    const owner = doc.share.has("meta") ? String(doc.getMap("meta").get("documentId")) : documentId;
-    const references = new Set([
-      ...collectWhiteboardDocumentResources(doc),
-      ...(options.extraReferences ?? []),
-    ]);
-    if (options.historical)
-      for (const id of new Set([owner, documentId]))
-        for (const reference of assets.ownedReferences(id)) references.add(reference);
-    for (const reference of references) {
-      check();
-      if (/^https?:\/\//i.test(reference) && isSafeResource(reference)) continue;
-      if (Object.hasOwn(aliases, reference)) {
-        if (
-          !db
-            .prepare("SELECT 1 FROM resource_blobs WHERE id=?")
-            .get(resourceReferenceId(aliases[reference]!.reference))
-        )
-          throw new Error("白板历史资源清单缺失，原映射保留");
-        continue;
-      }
-      const input = reference.startsWith("tau-collab-")
-        ? await assets.resolveReference(options.url ?? "", owner, reference)
-        : reference;
-      check();
-      const metadata = reference.startsWith("tau-collab-")
-        ? await assets.inspectTransferFile(options.url ?? "", owner, reference)
-        : assets.resourceMetadata(owner, reference);
-      aliases[reference] = {
-        reference: await prepareReplicaFileForDatabase(db, input, check),
-        name: metadata?.name ?? basename(input),
-        mime: metadata?.mime ?? "application/octet-stream",
-      };
-    }
+  const original = "references" in state ? state : whiteboardResourceReferences(documentId, state);
+  const { owner } = original;
+  const references = new Set([...original.references, ...(options.extraReferences ?? [])]);
+  if (options.historical)
+    for (const id of new Set([owner, documentId]))
+      for (const reference of assets.ownedReferences(id)) references.add(reference);
+  for (const reference of references) {
     check();
-    return db.transaction(() => {
-      check();
-      const current = db
-        .prepare("SELECT resources FROM whiteboard_documents WHERE document_id=?")
-        .pluck()
-        .get(documentId) as string | undefined;
-      if (current === undefined) return aliases;
-      const latest = readResourceAliases([sqlValue(current)]);
-      for (const [key, value] of Object.entries(aliases))
-        if (Object.hasOwn(latest, key) && canonicalJson(latest[key]) !== canonicalJson(value))
-          throw new Error("白板原件映射在准备期间变化，原材料保留");
-      const merged = { ...latest, ...aliases };
-      if (canonicalJson(merged) !== canonicalJson(latest))
-        db.prepare("UPDATE whiteboard_documents SET resources=? WHERE document_id=?").run(
-          canonicalJson(merged),
-          documentId
-        );
-      return merged;
-    })();
-  } finally {
-    doc.destroy();
+    if (/^https?:\/\//i.test(reference) && isSafeResource(reference)) continue;
+    if (Object.hasOwn(aliases, reference)) {
+      const alias = aliases[reference];
+      if (
+        !alias ||
+        !db
+          .prepare("SELECT 1 FROM resource_blobs WHERE id=?")
+          .get(resourceReferenceId(alias.reference))
+      )
+        throw new Error("白板历史资源清单缺失，原映射保留");
+      continue;
+    }
+    const input = reference.startsWith("tau-collab-")
+      ? await assets.resolveReference(options.url ?? "", owner, reference)
+      : reference;
+    check();
+    const metadata = reference.startsWith("tau-collab-")
+      ? await assets.inspectTransferFile(options.url ?? "", owner, reference)
+      : assets.resourceMetadata(owner, reference);
+    aliases[reference] = {
+      reference: await prepareReplicaFileForDatabase(db, input, check),
+      name: metadata?.name ?? basename(input),
+      mime: metadata?.mime ?? "application/octet-stream",
+    };
   }
+  check();
+  return db.transaction(() => {
+    check();
+    const current = db
+      .prepare("SELECT resources FROM whiteboard_documents WHERE document_id=?")
+      .pluck()
+      .get(documentId) as string | undefined;
+    if (current === undefined) return aliases;
+    const latest = readResourceAliases([sqlValue(current)]);
+    for (const [key, value] of Object.entries(aliases))
+      if (Object.hasOwn(latest, key) && canonicalJson(latest[key]) !== canonicalJson(value))
+        throw new Error("白板原件映射在准备期间变化，原材料保留");
+    const merged = { ...latest, ...aliases };
+    if (canonicalJson(merged) !== canonicalJson(latest))
+      db.prepare("UPDATE whiteboard_documents SET resources=? WHERE document_id=?").run(
+        canonicalJson(merged),
+        documentId
+      );
+    return merged;
+  })();
 }
 
 export async function resolveWhiteboardResource(

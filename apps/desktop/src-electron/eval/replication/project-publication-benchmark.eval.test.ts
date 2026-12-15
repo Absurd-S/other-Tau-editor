@@ -2,6 +2,7 @@
 import { expect, it, vi } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { threadId } from "node:worker_threads";
 import { platform, arch, cpus } from "node:os";
 import { setImmediate as yieldTask } from "node:timers/promises";
 import { upgradeWorkers } from "./activation-worker-fixture";
@@ -9,17 +10,28 @@ import {
   prepareDatabaseCommand,
   executeDatabaseCommand,
 } from "../../main/modules/database-command";
+import { desktopIncrementalPlanner } from "../../main/modules/database-replication/incremental-plan";
+import { connectReplicaQueryNotifications } from "../../main/modules/database-replication/live";
+import { replicaAccessOnly } from "../../main/modules/replica-derived-events";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
-import { canonicalJson, type ReplicaCheckpoint } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  referenceKey,
+  sqlValue,
+  replicaMetadataPolicies,
+  type ReplicaCheckpoint,
+} from "@tau/db-schema/replication";
 import Database from "better-sqlite3";
 import { createInitialNodeDocument, storeDocumentState } from "@tau/collaboration";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { databaseProfile, readReplicationCatalog } from "@tau/database-replication/catalog";
 import {
   ReplicaDiagnostics,
   type ReplicaDiagnosticEvent,
 } from "@tau/database-replication/diagnostics";
+import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
+import { createContentPublicationPolicy } from "@tau/database-replication/main/content-publication";
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
@@ -126,6 +138,8 @@ async function projectImage(size: number, extraRows = 0) {
         database.prepare("INSERT INTO content_document_history_receipts VALUES(?,?)").run(id, hash);
       }
     });
+    // 规模样本从初始正文已经整组发布后开始，超前台预算的组由显式冲刷完成。
+    expect(store.flushPublications().pending).toBe(false);
     if (extraRows) {
       const update = db.prepare("UPDATE home_panel_layout SET sort=sort+1 WHERE panel_id=?");
       for (let i = 0; i < 441; i++) store.write(() => update.run(String(i)));
@@ -176,10 +190,21 @@ it("浏览记录越过无关正文的等待，混合修改不可提前发出，�
         .get();
     hold(source);
     hold(target);
+    const visits: boolean[] = [];
+    const stop = connectReplicaQueryNotifications(
+      target,
+      { databaseName: "remote.db", connectionId: "live" },
+      notice => {
+        if (notice.tables.includes("project"))
+          visits.push(replicaAccessOnly("project", notice.updates));
+      }
+    );
     source.write(db => ProjectTable.recordOpen(db, 1, 2));
     source.write(db => RandomWalkTable.markSeen(db, { kind: "project-item", id: 2 }));
     await send();
     expect(lastOpened()).toBe("doc2");
+    stop();
+    expect(visits).toEqual([true]);
     expect(
       other
         .prepare(
@@ -218,6 +243,556 @@ it("浏览记录越过无关正文的等待，混合修改不可提前发出，�
   }
 });
 
+it("首次建立引用索引在隔离连接完成，抢先写入不发布半份覆盖", async ({ onTestFinished }) => {
+  const { directory, desktopBackgroundPlan, desktopBackgroundVerification } =
+    await upgradeWorkers(onTestFinished);
+  const path = join(directory, "references.db");
+  writeFileSync(path, await projectImage(4));
+  const db = new Database(path);
+  db.pragma("journal_mode=WAL");
+  const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
+  const { signal } = new AbortController();
+  const verification = desktopBackgroundVerification(
+    { getPath: () => directory },
+    policies,
+    signal
+  );
+  const planner = desktopIncrementalPlanner(
+    policies,
+    signal,
+    join(directory, "replica-incremental-worker.js")
+  );
+  let interrupt = true;
+  let rescue = false;
+  const store = await open(db, {
+    incrementalPlanner: planner,
+    initialization: "resume",
+    onReconcileNeeded: () => undefined,
+    backgroundPlan: desktopBackgroundPlan(policies, () => undefined, signal),
+    backgroundVerification: {
+      ...verification,
+      async admissions(source, owners) {
+        if (!verification.admissions) throw new Error("缺少隔离补验能力");
+        const result = await verification.admissions(source, owners);
+        if (rescue) {
+          rescue = false;
+          source.write(db => ProjectTable.recordOpen(db, 1, 4));
+        }
+        return result;
+      },
+      references(source, target, beforeInstall) {
+        if (!verification.references) throw new Error("缺少隔离索引能力");
+        return verification.references(source, target, () => {
+          if (interrupt) source.write(db => ProjectTable.recordOpen(db, 1, 2));
+          beforeInstall();
+        });
+      },
+    },
+  });
+  try {
+    await store.prepareOpening(yieldTask);
+    const coverage = () =>
+      db
+        .prepare("SELECT 1 FROM replica_reference_targets WHERE target_table='contents'")
+        .pluck()
+        .get();
+    await expect(store.prepareReferenceTarget("contents")).rejects.toThrow("REPLICA_PLAN_STALE");
+    expect(coverage()).toBeUndefined();
+    interrupt = false;
+    const writes = db.prepare("SELECT total_changes()").pluck();
+    const before = writes.get();
+    await store.prepareReferenceTarget("contents");
+    expect(writes.get()).toBe(before);
+    expect(coverage()).toBe(1n);
+    expect(
+      db.prepare("SELECT count(*) FROM replica_reference_index").pluck().get()
+    ).toBeGreaterThan(0n);
+    await store.prepareWrite();
+    store.write(db => ProjectTable.recordOpen(db, 1, 3));
+    await store.prepareReferenceTarget("contents");
+    expect(coverage()).toBe(1n);
+    await store.prepareLocalCapture();
+    rescue = true;
+    await expect(store.prepareWrite()).rejects.toThrow("REPLICA_PLAN_STALE");
+    await store.prepareWrite();
+    store.write(db => ProjectTable.recordOpen(db, 1, 5));
+    expect(store.prepareWrite()).toBeUndefined();
+  } finally {
+    await planner.drain();
+    store.close();
+  }
+}, 30000);
+
+it("大批收件在隔离连接整组安装，原连接保留抢先写入且仅交付一次提交", async ({ onTestFinished }) => {
+  const { directory, desktopBackgroundPlan, desktopBackgroundVerification, installEventSchema } =
+    await upgradeWorkers(onTestFinished);
+  const file = join(directory, "large.db");
+  const db = new Database(file);
+  initializeReplicaMainSchema(db, "bench");
+  db.prepare("INSERT INTO library_identity VALUES(1,?,'base',NULL,1)").run(configuration.source);
+  const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
+  const { signal } = new AbortController();
+  const planner = desktopIncrementalPlanner(
+    policies,
+    signal,
+    join(directory, "replica-incremental-worker.js")
+  );
+  const background = desktopBackgroundPlan(policies, () => undefined, signal);
+  let race = false;
+  let afterCommit = false;
+  const seed = await open(db);
+  seed.close({ keepDatabase: true });
+  const store = await open(db, {
+    initialization: "resume",
+    incrementalPlanner: planner,
+    onReconcileNeeded: () => undefined,
+    backgroundVerification: desktopBackgroundVerification(
+      { getPath: () => directory },
+      policies,
+      signal
+    ),
+    async backgroundPlan(source, verified, progress, request) {
+      return background(
+        source,
+        verified,
+        progress,
+        request && {
+          ...request,
+          beforeInstall() {
+            if (race) {
+              race = false;
+              source.write(db => db.exec("INSERT INTO home_panel_layout VALUES('local',1,0,1)"));
+            }
+            request.beforeInstall?.();
+          },
+          committed(change) {
+            request.committed?.(change);
+            if (!afterCommit) return;
+            const writer = new Database(file);
+            try {
+              writer.exec("INSERT INTO schema_meta VALUES('receipt-race','1',0)");
+            } finally {
+              writer.close();
+            }
+          },
+        }
+      );
+    },
+  });
+  const other = new Database(":memory:");
+  initializeReplicaMainSchema(other, "bench");
+  const sender = await open(other, {}, store.checkpoint());
+  try {
+    await store.prepareOpening(() => Promise.resolve());
+    sender.write(db => {
+      const insert = db.prepare("INSERT INTO home_panel_layout VALUES(?,?,0,1)");
+      for (let i = 0; i < 300; i++) insert.run("incoming-" + i, i);
+    });
+    const notices: string[] = [];
+    store.onCommitted(change => {
+      if (change.origin === "remote") notices.push(change.revision);
+    });
+    for (const frame of sender.frames()) expect(await store.receive(frame)).toBe("known");
+    race = true;
+    await expect(store.reconcileRemote()).rejects.toThrow("REPLICA_PLAN_STALE");
+    expect(notices).toEqual([]);
+    expect(db.prepare("SELECT panel_id FROM home_panel_layout").pluck().all()).toEqual(["local"]);
+    const events = `CREATE TEMP TABLE tau_domain_event_queue(seq INTEGER PRIMARY KEY,payload TEXT NOT NULL);
+      CREATE TEMP TRIGGER notify AFTER INSERT ON main.home_panel_layout WHEN NEW.panel_id LIKE 'incoming-%'
+      BEGIN INSERT INTO tau_domain_event_queue(payload)
+      SELECT tau_domain_change(1,'project',NEW.sort,'created'); END;`;
+    db.function("tau_domain_change", { varargs: true }, () => {
+      throw new Error("主连接不应安装大组");
+    });
+    installEventSchema(
+      db,
+      events +
+        `CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.home_panel_layout
+      WHEN NEW.sort=250 BEGIN SELECT RAISE(ABORT,'injected'); END;`
+    );
+    await expect(store.reconcileRemote()).rejects.toThrow();
+    expect(db.prepare("SELECT panel_id FROM home_panel_layout").pluck().all()).toEqual(["local"]);
+    expect(db.prepare("SELECT 1 FROM temp.tau_domain_event_queue").get()).toBeUndefined();
+    expect(notices).toEqual([]);
+    db.exec(
+      "DROP TRIGGER temp.refuse; DROP TRIGGER temp.notify; DROP TABLE temp.tau_domain_event_queue"
+    );
+    installEventSchema(db, events);
+    const { afterDatabaseCommit } = await import("../../main/modules/database-replication/driver");
+    await new Promise<void>(resolve => db.transaction(() => afterDatabaseCommit(db, resolve))());
+    const count = db.prepare("SELECT total_changes()").pluck();
+    const before = count.get();
+    await store.reconcileRemote();
+    expect(count.get()).toBe(BigInt(before as bigint) + 300n);
+    expect(
+      db
+        .prepare(`SELECT count(DISTINCT json_extract(payload,'$.id')) FROM temp.tau_domain_event_queue
+      WHERE json_extract(payload,'$.origin')='sync'`)
+        .pluck()
+        .get()
+    ).toBe(300n);
+    expect(
+      db
+        .prepare("SELECT count(*) FROM home_panel_layout WHERE panel_id LIKE 'incoming-%'")
+        .pluck()
+        .get()
+    ).toBe(300n);
+    expect(db.pragma("foreign_key_check")).toEqual([]);
+    expect(notices).toHaveLength(1);
+    await store.reconcileRemote();
+    expect(notices).toHaveLength(1);
+    store.write(db => db.exec("UPDATE home_panel_layout SET update_time=2 WHERE panel_id='local'"));
+    expect(store.localSequence()).toBe("2");
+    sender.write(db =>
+      db.exec("UPDATE home_panel_layout SET hidden=1 WHERE panel_id LIKE 'incoming-%'")
+    );
+    for (const frame of sender.frames()) await store.receive(frame);
+    afterCommit = true;
+    await expect(store.reconcileRemote()).rejects.toThrow("REPLICA_PLAN_STALE");
+    expect(notices).toHaveLength(2);
+    expect(db.prepare("SELECT count(*) FROM home_panel_layout WHERE hidden=1").pluck().get()).toBe(
+      300n
+    );
+    expect(() => store.write(db => db.exec("DELETE FROM home_panel_layout"))).toThrow(
+      "REPLICA_VERIFICATION_PENDING"
+    );
+    afterCommit = false;
+    await store.prepareWrite();
+    expect(notices).toHaveLength(2);
+    expect(db.prepare("SELECT count(*) FROM home_panel_layout").pluck().get()).toBe(301n);
+  } finally {
+    sender.close();
+    await planner.drain();
+    store.close();
+  }
+}, 30000);
+
+it("首次基线交付后可在原连接继续捕获并由独立读线程接续", async ({ onTestFinished }) => {
+  const {
+    directory,
+    prepareDesktopBaseline,
+    desktopBackgroundPlan,
+    desktopBackgroundVerification,
+  } = await upgradeWorkers(onTestFinished);
+  const file = join(directory, "first.db");
+  const db = new Database(file);
+  const driver = new ReplicaDriver({}, db);
+  initializeReplicaMainSchema(db, "first");
+  db.prepare("INSERT INTO library_identity VALUES(1,?,'base',NULL,1)").run(configuration.source);
+  const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
+  const profile = await databaseProfile(db, { ...policies, ...replicaMetadataPolicies });
+  const { signal } = new AbortController();
+  const planner = desktopIncrementalPlanner(
+    policies,
+    signal,
+    join(directory, "replica-incremental-worker.js")
+  );
+  const options: ReplicaStoreOptions = {
+    ...desktopMainReplicaStoreOptions(policies),
+    initialization: "create",
+    incrementalPlanner: planner,
+    onReconcileNeeded: () => undefined,
+    backgroundPlan: desktopBackgroundPlan(policies, () => undefined, signal),
+    backgroundVerification: desktopBackgroundVerification(
+      { getPath: () => directory },
+      policies,
+      signal
+    ),
+  };
+  const prepare = (installing: () => void, cancellation = signal) =>
+    prepareDesktopBaseline(
+      driver,
+      {
+        kind: "baseline",
+        configuration,
+        profileHash: profile.hash,
+        policies,
+        previousProfiles: [],
+      },
+      () => undefined,
+      installing,
+      cancellation,
+      options
+    );
+  try {
+    const abort = new AbortController();
+    await expect(prepare(() => abort.abort(), abort.signal)).rejects.toThrow();
+    expect(db.prepare("SELECT 1 FROM replica_state").get()).toBeUndefined();
+    await expect(
+      prepare(() => {
+        db.exec("INSERT INTO home_panel_layout VALUES('before-install',0,0,1)");
+      })
+    ).rejects.toThrow("REPLICA_PLAN_STALE");
+    expect(db.prepare("SELECT 1 FROM replica_state").get()).toBeUndefined();
+    expect(
+      db
+        .prepare("SELECT panel_id FROM home_panel_layout WHERE panel_id='before-install'")
+        .pluck()
+        .get()
+    ).toBe("before-install");
+    const changes = db.prepare("SELECT total_changes()").pluck();
+    const before = changes.get();
+    const preparedBaseline = await prepare(() => undefined);
+    expect(changes.get()).toBe(before);
+    if (!("verifiedBaseline" in preparedBaseline)) throw new Error("未隔离基线安装");
+    const store = await ReplicaStore.open(
+      driver,
+      configuration,
+      policies,
+      undefined,
+      undefined,
+      desktopReplicaCodecs,
+      { ...options, initialization: "resume" }
+    );
+    try {
+      await store.prepareOpening(
+        () => Promise.resolve(),
+        undefined,
+        preparedBaseline.verifiedBaseline
+      );
+      await store.warmIncrementalPlanner();
+      store.write(db => db.exec("INSERT INTO home_panel_layout VALUES('after-baseline',0,0,1)"));
+      await store.reconcileRemote();
+      expect(store.localSequence()).toBe("1");
+      const position = store.preparePeerHorizon();
+      store.write(db => db.exec("INSERT INTO home_panel_layout VALUES('after-observation',1,0,1)"));
+      await expect(position).rejects.toThrow("REPLICA_PLAN_STALE");
+      await store.reconcileRemote();
+      await store.preparePeerHorizon();
+      expect(store.peerPosition()).toMatchObject({
+        applied: { [configuration.actor]: "2" },
+        settled: true,
+      });
+      expect(
+        db
+          .prepare("SELECT panel_id FROM home_panel_layout WHERE panel_id='after-baseline'")
+          .pluck()
+          .get()
+      ).toBe("after-baseline");
+      expect(store.frames().length).toBeGreaterThan(0);
+    } finally {
+      await planner.drain();
+      store.close();
+    }
+  } finally {
+    if (db.open) driver.close();
+  }
+}, 30000);
+
+it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧回执，救援写入仍保留事件", async ({
+  onTestFinished,
+}) => {
+  const { directory, desktopBackgroundPlan, desktopBackgroundVerification } =
+    await upgradeWorkers(onTestFinished);
+  const file = join(directory, "receipt.db");
+  writeFileSync(file, await projectImage(4));
+  const reader = new Database(file, { readonly: true }).defaultSafeIntegers(true);
+  try {
+    const { policies } = auditMainReplicationCatalog(readReplicationCatalog(reader));
+    const profile = await databaseProfile(reader, { ...policies, ...replicaMetadataPolicies });
+    const binding = new ReplicaIdentities(reader).binding("contents", [sqlValue(1n)]);
+    if (!binding) throw new Error("正文测试身份缺失");
+    let reads = 0;
+    const policy = createContentPublicationPolicy((db, id) => {
+      reads++;
+      return ContentDocumentStateTable.read(db, id);
+    })(reader, profile, desktopReplicaCodecs);
+    const ready = reader.transaction(() => policy.ready(referenceKey(binding.ref)));
+    expect(ready()).toBe(true);
+    const before = reads;
+    expect(before).toBeGreaterThan(0);
+    expect(ready()).toBe(true);
+    expect(reads).toBe(before);
+    // 外写不更新 state_hash 时也不能沿用以前核准的正文。
+    const writer = new Database(file);
+    try {
+      const state = writer
+        .prepare("SELECT state FROM content_document_states WHERE content_id=1")
+        .pluck()
+        .get();
+      const update = writer.prepare(
+        "UPDATE content_document_states SET state=? WHERE content_id=1"
+      );
+      const writable = createContentPublicationPolicy((db, id) => {
+        reads++;
+        return ContentDocumentStateTable.read(db, id);
+      })(writer.defaultSafeIntegers(true), profile, desktopReplicaCodecs);
+      const committed = () => writer.prepare("SELECT total_changes()").pluck().get() as bigint;
+      const checkWriter = writer.transaction((stamp: bigint) =>
+        writable.ready(referenceKey(binding.ref), stamp)
+      );
+      expect(checkWriter(committed())).toBe(true);
+      const warm = reads;
+      expect(checkWriter(committed())).toBe(true);
+      expect(reads).toBe(warm);
+      update.run(Buffer.from([1]));
+      expect(ready).toThrow();
+      // total_changes 在回滚后不倒退。事务内修复的有效正文不能替原来的损坏字节背书。
+      const stamp = committed();
+      expect(() =>
+        writer.transaction(() => {
+          update.run(state);
+          expect(writable.ready(referenceKey(binding.ref), stamp)).toBe(true);
+          throw new Error("rollback-content");
+        })()
+      ).toThrow("rollback-content");
+      expect(() => checkWriter(committed())).toThrow();
+      update.run(state);
+      expect(ready()).toBe(true);
+    } finally {
+      writer.close();
+    }
+  } finally {
+    reader.close();
+  }
+  const events: ReplicaDiagnosticEvent[] = [];
+  let race = false;
+  const connect = async () => {
+    const db = new Database(file);
+    const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
+    const activation = new AbortController();
+    const { signal } = activation;
+    const planner = desktopIncrementalPlanner(
+      policies,
+      signal,
+      join(directory, "replica-incremental-worker.js")
+    );
+    const store = await open(db, {
+      initialization: "resume",
+      onReconcileNeeded: () => undefined,
+      incrementalPlanner: planner,
+      diagnostics: new ReplicaDiagnostics(configuration, event => {
+        events.push({ threadId, ...event });
+        if (race && event.step === "fact-receipt") {
+          race = false;
+          db.exec("INSERT INTO schema_meta VALUES('interleaved','1',0)");
+        }
+      }),
+      backgroundPlan: desktopBackgroundPlan(policies, () => undefined, signal),
+      backgroundVerification: desktopBackgroundVerification(
+        { getPath: () => directory },
+        policies,
+        signal
+      ),
+    });
+    return {
+      activation,
+      store,
+      async close() {
+        await planner.drain();
+        await store.saveVerifiedImage();
+        store.close();
+      },
+    };
+  };
+  const cold = await connect();
+  try {
+    await cold.store.prepareOpening(yieldTask);
+  } finally {
+    await cold.close();
+  }
+  const audits = () =>
+    events.filter(event => event.step === "fact-audit" && event.action === "start");
+  const images = () => events.filter(event => event.step === "fact-receipt");
+  expect(audits().length).toBeGreaterThan(0);
+  expect(images().some(event => (event.count ?? 0) > 0)).toBe(true);
+  events.length = 0;
+  const warm = await connect();
+  try {
+    await warm.store.prepareOpening(yieldTask);
+    await warm.store.warmIncrementalPlanner();
+    warm.store.write(db => ProjectTable.recordOpen(db, 1, 2));
+    expect(audits()).toEqual([]);
+    expect(images().some(event => (event.count ?? 0) > 0)).toBe(true);
+    expect(events.some(event => event.step === "replay" && event.mode === "full")).toBe(false);
+  } finally {
+    await warm.close();
+  }
+  race = true;
+  const changed = await connect();
+  try {
+    await changed.store.prepareOpening(yieldTask);
+    expect(race).toBe(false);
+    expect(audits().length).toBeGreaterThan(0);
+    const beforeAudit = audits().length;
+    await Promise.all([changed.store.prepareLocalCapture(), changed.store.prepareLocalCapture()]);
+    expect(audits().length - beforeAudit).toBe(1);
+    const before = changed.store.localSequence();
+    let calls = 0;
+    const edit = (db: Database.Database) => {
+      calls++;
+      ProjectTable.recordOpen(db, 1, 3);
+    };
+    const other = new Database(file);
+    try {
+      other.exec("UPDATE schema_meta SET value='2' WHERE key='interleaved'");
+      expect(() => changed.store.write(edit)).toThrow("REPLICA_VERIFICATION_PENDING");
+      expect(calls).toBe(0);
+      await changed.store.prepareWrite();
+      changed.store.write(edit);
+      expect(calls).toBe(1);
+      await changed.store.resumeLocalCapture();
+      // 收件协调与当日刷新之间另一连接抢先提交，须重新验算后才能刷新。
+      await changed.store.reconcileRemote();
+      other.exec("UPDATE schema_meta SET value='3' WHERE key='interleaved'");
+      const previous = audits().length;
+      await changed.store.refreshProjections();
+      expect(audits().length).toBeGreaterThan(previous);
+    } finally {
+      other.close();
+    }
+    expect(BigInt(changed.store.localSequence())).toBe(BigInt(before) + 1n);
+    const store = changed.store;
+    const beforePublication = store.frames();
+    store.write(db => db.exec("UPDATE project_item SET update_time=4 WHERE id=4"));
+    const inflight = store.flushPublicationsRemote();
+    store.write(db =>
+      db.exec(
+        "INSERT INTO content_document_intents(intent_id,content_id,base_hash,kind,payload) VALUES('editing',4,'','title','{}')"
+      )
+    );
+    expect((await inflight).pending).toBe(true);
+    expect((await store.flushPublicationsRemote()).waiting).toContain(
+      "desktop#" + store.localSequence()
+    );
+    expectSameFrames(store, beforePublication);
+    expect(
+      events.some(
+        event =>
+          event.action === "publication" &&
+          event.reason === "document" &&
+          typeof event.threadId === "number" &&
+          event.threadId !== threadId
+      )
+    ).toBe(true);
+    store.write(db => db.exec("DELETE FROM content_document_intents WHERE intent_id='editing'"));
+    expect((await store.flushPublicationsRemote()).pending).toBe(false);
+    expect(store.frames().length).toBeGreaterThan(beforePublication.length);
+    expect(changed.store.driver.db.pragma("foreign_key_check")).toEqual([]);
+  } finally {
+    await changed.close();
+  }
+  const cancelled = await connect();
+  try {
+    const capture = cancelled.store.prepareLocalCapture();
+    cancelled.activation.abort();
+    await expect(capture).rejects.toThrow();
+    const before = cancelled.store.localSequence();
+    expect(() => cancelled.store.write(db => ProjectTable.recordOpen(db, 1, 5))).toThrow();
+    expect(cancelled.store.localSequence()).toBe(before);
+  } finally {
+    await cancelled.close();
+  }
+  for (const event of [
+    ...events.filter(event => event.step === "fact-mirror"),
+    ...audits(),
+    ...images(),
+    ...events.filter(event => event.step === "replay" && event.mode === "full"),
+  ]) {
+    expect(event.threadId).not.toBe(threadId);
+  }
+}, 30000);
+
 function summarize(values: number[]) {
   const sorted = values.slice().sort((a, b) => a - b);
   if (!sorted.length) throw new Error("缺少测量样本");
@@ -229,7 +804,8 @@ function summarize(values: number[]) {
 it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
   "大知识库浏览成本有界，外部提交后全量核验不占用主线程",
   async ({ onTestFinished }) => {
-    const { directory, desktopBackgroundPlan } = await upgradeWorkers(onTestFinished);
+    const { directory, desktopBackgroundPlan, desktopBackgroundVerification } =
+      await upgradeWorkers(onTestFinished);
     const results = [];
     for (const [size, extraRows] of [
       [16, 0],
@@ -243,13 +819,43 @@ it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
       const db = new Database(file);
       const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
       const events: ReplicaDiagnosticEvent[] = [];
+      const { signal } = new AbortController();
+      const planner = desktopIncrementalPlanner(
+        policies,
+        signal,
+        join(directory, "replica-incremental-worker.js")
+      );
+      const handoffs: {
+        physicalBytes: number;
+        rows: number;
+        bindings: number;
+        outcomes: number;
+        checks: number;
+      }[] = [];
+      const plan = desktopBackgroundPlan(policies, () => undefined, signal);
       const store = await open(db, {
         initialization: "resume",
-        diagnostics: new ReplicaDiagnostics(configuration, event => events.push(event)),
-        backgroundPlan: desktopBackgroundPlan(
+        diagnostics: new ReplicaDiagnostics(configuration, event =>
+          events.push({ threadId, ...event })
+        ),
+        async backgroundPlan(...args) {
+          const next = await plan(...args);
+          if ("installed" in next) return next;
+          const { prepared, admissions } = next.result;
+          handoffs.push({
+            physicalBytes: prepared.changeset.byteLength,
+            rows: prepared.plan.rows.length,
+            bindings: prepared.bindings.length,
+            outcomes: prepared.plan.outcomes.length,
+            checks: admissions?.checks.size ?? 0,
+          });
+          return next;
+        },
+        incrementalPlanner: planner,
+        backgroundVerification: desktopBackgroundVerification(
+          { getPath: () => file + ".data" },
           policies,
-          () => undefined,
-          new AbortController().signal
+          signal
         ),
         onReconcileNeeded: () => undefined,
       });
@@ -267,6 +873,7 @@ it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
           expect(facts).toBeGreaterThanOrEqual(72695);
           expect(eventCount).toBeGreaterThanOrEqual(442);
         }
+        await store.warmIncrementalPlanner();
         const proxy = managedReplicaDatabase(store);
         const project: number[] = [],
           walk: number[] = [],
@@ -290,6 +897,10 @@ it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
             event.publicationMs === undefined
           )
             throw new Error("缺少发布范围或耗时诊断");
+          expect(event.fullOwnerScans).toBe(0);
+          expect(event.referenceScans).toBe(0);
+          expect(event.decodedEvents).toBe(0);
+          expect(event.decodedRows).toBeLessThanOrEqual(12);
           maxRows = Math.max(maxRows, event.observedRows);
           maxChecks = Math.max(maxChecks, event.checkedScopes);
           publication.push(event.publicationMs);
@@ -345,15 +956,23 @@ it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
               event.reason === "external-commit" &&
               event.outcome === "applied"
           ).length;
-        const foreground = events
-          .slice(measurements)
-          .filter(
-            event => event.role === "source" && event.step === "replay" && event.mode === "full"
-          ).length;
+        await planner.drain();
+        await store.saveVerifiedImage();
+        const images = events.filter(event => event.step === "fact-receipt");
+        expect(images.some(event => (event.count ?? 0) > 0)).toBe(true);
+        const audits = events.filter(
+          event => event.step === "fact-audit" && event.action === "start"
+        );
+        const replays = events.filter(event => event.step === "replay" && event.mode === "full");
+        const foreground = [...audits, ...replays, ...images].filter(
+          event => event.threadId === threadId
+        ).length;
+        const workers = new Set(audits.map(event => event.threadId));
         results.push({
           size,
           facts,
           eventCount,
+          handoffs,
           seedMs,
           openMs,
           project: summarize(project),
@@ -365,8 +984,13 @@ it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
           stall: summarize(stall),
           recoveries,
           foreground,
+          imagePages: images.reduce((sum, event) => sum + (event.count ?? 0), 0),
+          audits: audits.length,
+          workers: workers.size,
+          replays: replays.length,
         });
       } finally {
+        await planner.drain();
         store.close();
       }
     }
@@ -388,6 +1012,12 @@ it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
       expect(sample.maxChecks).toBe(0);
       expect(sample.maxRows).toBeLessThanOrEqual(2);
       expect(sample.foreground).toBe(0);
+      expect(sample.handoffs.length).toBeGreaterThan(0);
+      for (const handoff of sample.handoffs)
+        expect(handoff).toEqual({ physicalBytes: 0, rows: 0, bindings: 0, outcomes: 0, checks: 0 });
+      expect(sample.workers).toBeGreaterThan(0);
+      expect(sample.audits).toBeGreaterThanOrEqual(sample.recoveries + 1);
+      expect(sample.replays).toBeGreaterThan(0);
       expect(sample.recoveries).toBe(sample.wait.count);
       expect(sample.project.p95).toBeLessThan(100);
       expect(sample.walk.p95).toBeLessThan(100);

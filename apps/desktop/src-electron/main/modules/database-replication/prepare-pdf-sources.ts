@@ -1,5 +1,6 @@
 import {
   diagnoseReplicaDatabase,
+  replicaWork,
   replicaDiagnosticId,
 } from "@tau/database-replication/diagnostics";
 import type { InlineDocumentPreparation } from "@tau/database-replication/main/inline-documents";
@@ -17,7 +18,14 @@ import { readFile } from "node:fs/promises";
 import { lstatSync, type BigIntStats } from "node:fs";
 import { chatSessionDirOfDb, resolveSessionFile, sessionFilesById } from "../pi-session-paths";
 import { sessionRecordResources, type SessionLogRecord } from "@tau/collaboration/replication";
-import { changedSessionInput, fileFingerprint, type SessionRecordRow } from "./session-job";
+import {
+  fileFingerprint,
+  sessionFileWitness,
+  discardSessionProjection,
+  verifySessionFile,
+  type StagedSessionProjection,
+} from "./session-projection";
+import { changedSessionInput, type SessionPrefix, type SessionRecordRow } from "./session-job";
 import { runSessionJob } from "./session-worker";
 import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
 import pendingBookmarks from "@tau/db-schema/src/replication/pdf-bookmarks-pending.sql?raw";
@@ -106,6 +114,17 @@ function sessionCaptureCheck(db: Database.Database, source: string, scope: () =>
   return check;
 }
 
+// 水位覆盖整条连接。另一笔提交、文件替换或连接切换都会撤销追加资格。
+const lastPrefix = new WeakMap<
+  Map<string, string>,
+  {
+    id: string;
+    db: Database.Database;
+    version: string;
+    prefix: SessionPrefix;
+  }
+>();
+
 async function prepareMediaSessionLogs(
   db: Database.Database,
   input: Parameters<typeof captureMediaSessionLogs>[1],
@@ -125,10 +144,11 @@ async function prepareMediaSessionLogs(
   let historicalFiles: ReadonlyMap<string, readonly string[]> | undefined;
   let after: string | null = null,
     prepared = 0;
+  const sessions = db.prepare(sessionPage);
   while (true) {
     await setImmediate();
     check();
-    const page = db.prepare(sessionPage).all({ after, limit: 16, history: cache ? 1 : 0 }) as {
+    const page = sessions.all({ after, limit: 16, history: cache ? 1 : 0 }) as {
       id: Buffer;
       file: Buffer | null;
       invalid: number;
@@ -137,7 +157,7 @@ async function prepareMediaSessionLogs(
     if (!page.length) {
       if (sessionIds && [...sessionIds].some(id => !seen.has(id)))
         throw new Error("待删除会话的原始材料未能全部保全，原文件保留");
-      for (const id of cache?.keys() ?? []) if (!seen.has(id)) cache?.delete(id);
+      if (!sessionIds) for (const id of cache?.keys() ?? []) if (!seen.has(id)) cache?.delete(id);
       return { prepared };
     }
     for (const row of page) {
@@ -176,7 +196,7 @@ async function prepareMediaSessionLogs(
         }
         const current = db
           .prepare(
-            "SELECT CAST(session_file AS BLOB) FROM chat_session WHERE id=? AND scope IN ('pdf-chat','audio-note-chat','video-note-chat','main-chat','vibe-learning-chat','content-chat') AND (? OR ((scope='main-chat' AND chat_session.domain_ref IS NULL) OR (scope='content-chat' AND EXISTS(SELECT 1 FROM contents WHERE 'content:'||CAST(contents.id AS TEXT)=chat_session.domain_ref)) OR (scope='vibe-learning-chat' AND EXISTS(SELECT 1 FROM vibe_learning_project WHERE CAST(vibe_learning_project.id AS TEXT)=chat_session.domain_ref)) OR (scope='pdf-chat' AND EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=chat_session.domain_ref)) OR (scope='audio-note-chat' AND EXISTS(SELECT 1 FROM audio_note_sources WHERE CAST(audio_note_sources.id AS TEXT)=chat_session.domain_ref)) OR (scope='video-note-chat' AND EXISTS(SELECT 1 FROM video_notes WHERE CAST(video_notes.id AS TEXT)=chat_session.domain_ref))))"
+            "SELECT CAST(session_file AS BLOB) FROM chat_session WHERE id=? AND scope IN ('pdf-chat','audio-note-chat','video-note-chat','main-chat','vibe-learning-chat','content-chat') AND (? OR ((scope='main-chat' AND chat_session.domain_ref IS NULL) OR (scope='content-chat' AND EXISTS(SELECT 1 FROM contents WHERE contents.id=substr(chat_session.domain_ref,9) AND 'content:'||CAST(contents.id AS TEXT)=chat_session.domain_ref)) OR (scope='vibe-learning-chat' AND EXISTS(SELECT 1 FROM vibe_learning_project WHERE vibe_learning_project.id=chat_session.domain_ref AND CAST(vibe_learning_project.id AS TEXT)=chat_session.domain_ref)) OR (scope='pdf-chat' AND EXISTS(SELECT 1 FROM pdfs WHERE pdfs.id=chat_session.domain_ref AND CAST(pdfs.id AS TEXT)=chat_session.domain_ref)) OR (scope='audio-note-chat' AND EXISTS(SELECT 1 FROM audio_note_sources WHERE audio_note_sources.id=chat_session.domain_ref AND CAST(audio_note_sources.id AS TEXT)=chat_session.domain_ref)) OR (scope='video-note-chat' AND EXISTS(SELECT 1 FROM video_notes WHERE video_notes.id=chat_session.domain_ref AND CAST(video_notes.id AS TEXT)=chat_session.domain_ref))))"
           )
           .pluck()
           .get(id, historical ? 1 : 0);
@@ -223,6 +243,22 @@ async function prepareMediaSessionLogs(
       };
       const access = { ...input, check: current };
       let missingImages = false;
+      const physical = replicaDatabasePhysicalConnection(db);
+      const revision = physical.prepare("SELECT total_changes()").safeIntegers(true).pluck();
+      const version = () =>
+        physical.pragma("data_version", { simple: true }) + ":" + revision.get();
+      let generation = version();
+      const previous = cache && lastPrefix.get(cache);
+      const prefix =
+        !sessionIds &&
+        previous?.id === id &&
+        previous.db === db &&
+        previous.version === generation &&
+        cached?.endsWith(":" + previous.prefix.witness)
+          ? previous.prefix
+          : undefined;
+      let appending = !!prefix;
+      let stable = true;
       const pageRecords = sessionRecords(db, id, check);
       let historySize = 0;
       const resource = db.prepare("SELECT 1 FROM resource_blobs WHERE id=?");
@@ -232,10 +268,12 @@ async function prepareMediaSessionLogs(
             throw new Error("会话原件或附件资源清单缺失，原文件保留");
       };
       try {
+        replicaWork(physical).sessionCaptureBytes += Number(observed.size);
         const result = await runSessionJob(
-          { kind: "capture", id, path, witness },
+          { kind: "capture", id, path, witness, prefix },
           {
             page: async cursor => {
+              appending = false;
               const page = await pageRecords(cursor);
               historySize += page.length;
               return page;
@@ -276,9 +314,16 @@ async function prepareMediaSessionLogs(
             },
             commit: async records => {
               await setImmediate();
-              // 单条追加也可能沿父记录追溯整段历史。
+              let checked = false;
               const inserted = await replicaDatabaseBatch(db, historySize + records.length, () => {
                 current();
+                if (!checked) {
+                  checked = true;
+                  if (version() !== generation) {
+                    stable = false;
+                    if (appending) throw new Error(changedSessionInput + " 会话历史已变化");
+                  }
+                }
                 const known = db.prepare(
                   "SELECT session_id,material FROM chat_session_records WHERE id=?"
                 );
@@ -302,6 +347,9 @@ async function prepareMediaSessionLogs(
                 }
                 return count;
               });
+              const committed = version();
+              if (committed.split(":")[0] !== generation.split(":")[0]) stable = false;
+              generation = committed;
               historySize += inserted;
               return inserted;
             },
@@ -309,6 +357,8 @@ async function prepareMediaSessionLogs(
         );
         current();
         if (!result || !("prepared" in result)) throw new Error("REPLICA_SESSION_CAPTURE_INVALID");
+        if (cache && result.prefix && !missingImages && stable && generation === version())
+          lastPrefix.set(cache, { id, db, version: generation, prefix: result.prefix });
         prepared += result.prepared;
         cache?.set(id, stamp + (missingImages ? ":images:" + imageDirectoryStamp() : ""));
       } catch (error) {
@@ -342,8 +392,7 @@ export async function receiveMediaSessionLogs(
     readonly read: (reference: string) => Promise<Uint8Array | undefined>;
     readonly install: (
       path: string,
-      before: Uint8Array | undefined,
-      after: Uint8Array,
+      staged: StagedSessionProjection,
       check: () => void
     ) => Promise<boolean>;
     readonly cache: Map<string, string>;
@@ -374,20 +423,14 @@ export async function receiveMediaSessionLogs(
     if (input.shouldYield?.()) return;
     if (input.deferred?.has(row.id)) continue;
     const path = resolveSessionFile(directory, row.session_file);
-    const witness = () => {
-      try {
-        return fileFingerprint(lstatSync(path, { bigint: true }));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
-        throw error;
-      }
-    };
-    const count = db
+    const witness = () => sessionFileWitness(path);
+    const readCount = db
       .prepare("SELECT COUNT(*) FROM chat_session_records WHERE session_id=?")
-      .pluck()
-      .get(row.id);
+      .pluck();
+    const count = readCount.get(row.id);
+    const version = db.pragma("data_version", { simple: true });
     const stamp = (file: string) =>
-      JSON.stringify([row.session_file, row.cwd, String(count), file]);
+      JSON.stringify([row.session_file, row.cwd, String(count), file, String(version)]);
     const observed = witness();
     if (input.cache.get(row.id) === stamp(observed) || !count) continue;
     const check = () => {
@@ -415,28 +458,44 @@ export async function receiveMediaSessionLogs(
         toolImage: rejectCapture,
       }
     );
-    check();
-    if (!result || "prepared" in result || observed !== witness()) continue;
-    diagnoseReplicaDatabase(db, "plan", "prepared", {
-      branches: result.branches,
-      chat: 1,
-      scopeHash: replicaDiagnosticId(row.id),
-      tables: ["chat_session_records"],
-    });
-    if (result.replacement) {
-      const { before, after } = result.replacement;
-      if (!(await input.install(path, before, after, check))) continue;
+    if (!result || "prepared" in result) continue;
+    const staged = result.replacement;
+    // 同库受管日志只追加。安装前后还须排除另一连接替换同数量的记录。
+    const checkRecords = () => {
       check();
-      const installed = witness();
-      if (!(await readFile(path)).equals(after) || witness() !== installed) continue;
-      check();
+      if (
+        readCount.get(row.id) !== count ||
+        db.pragma("data_version", { simple: true }) !== version
+      )
+        throw new Error(changedSessionInput + " 会话记录接收期间已变化，请重试");
+    };
+    try {
+      checkRecords();
+      if (observed !== witness()) continue;
+      diagnoseReplicaDatabase(db, "plan", "prepared", {
+        branches: result.branches,
+        chat: 1,
+        scopeHash: replicaDiagnosticId(row.id),
+        tables: ["chat_session_records"],
+      });
+      let installed = observed;
+      if (staged) {
+        if (!(await input.install(path, staged, checkRecords))) continue;
+        checkRecords();
+        installed = witness();
+        if (!(await verifySessionFile(path, installed, staged.after))) continue;
+        checkRecords();
+        if (installed !== witness()) continue;
+      }
+      if (result.messages !== undefined) {
+        db.prepare(
+          "UPDATE chat_session SET message_count=? WHERE id=? AND message_count IS NOT ?"
+        ).run(result.messages, row.id, result.messages);
+      }
+      input.cache.set(row.id, stamp(installed));
+    } finally {
+      if (staged) discardSessionProjection(path, staged);
     }
-    if (result.messages !== undefined) {
-      db.prepare(
-        "UPDATE chat_session SET message_count=? WHERE id=? AND message_count IS NOT ?"
-      ).run(result.messages, row.id, result.messages);
-    }
-    input.cache.set(row.id, stamp(witness()));
   }
   const seen = new Set(rows.map(row => row.id));
   for (const id of input.cache.keys()) if (!seen.has(id)) input.cache.delete(id);

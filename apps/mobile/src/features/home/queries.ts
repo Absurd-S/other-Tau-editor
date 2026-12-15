@@ -11,6 +11,7 @@ export function useHomeStatsQuery() {
   return useQuery({
     queryKey: homeStatsKey,
     queryFn: () => tauri.getHomeStats(),
+    meta: { replicaTables: ["articles", "project", "project_item"] },
     staleTime: HOME_STATS_STALE_MS,
   });
 }

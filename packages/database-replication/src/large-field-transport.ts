@@ -2,7 +2,7 @@ import { createHash } from "./crypto";
 import {
   assertReplicaFieldBudget,
   deflateReplicaFields,
-  inflateReplicaFields,
+  inflateReplicaFieldsAsync,
   readReplicaFieldPage,
   readReplicaFieldRoot,
   replicaFieldChunkBytes,
@@ -170,14 +170,11 @@ export async function publishReplicaCheckpointRow(
 }
 
 export async function inflateReplicaLocalWire(bytes: Uint8Array, read: Read) {
-  const objects = new Map<string, Uint8Array>();
-  const roots = await replicaTransferFieldRoots(bytes, hash => read("roots", hash));
-  if (!roots.length) return bytes;
-  for (const hash of roots)
-    await transfer(hash, read, (kind, hash, value) => {
-      objects.set(kind + hash, value);
-    });
-  return inflateReplicaFields(bytes, (kind, hash) => objects.get(kind + hash));
+  return inflateReplicaFieldsAsync(bytes, async (kind, hash) => {
+    const value = await read(kind, hash);
+    if (!value) throw new ReplicaFieldWaiting();
+    return value;
+  });
 }
 
 export async function receiveReplicaCheckpointRow(
@@ -186,24 +183,7 @@ export async function receiveReplicaCheckpointRow(
   bytes: Uint8Array,
   protocolEpoch = 1
 ) {
-  const roots = await replicaTransferFieldRoots(bytes, hash =>
-    provider.get(replicaFieldObjectName(libraryRoot, "roots", hash, protocolEpoch))
+  return inflateReplicaLocalWire(bytes, (kind, hash) =>
+    provider.get(replicaFieldObjectName(libraryRoot, kind, hash, protocolEpoch))
   );
-  if (!roots.length) return bytes;
-  const objects = new Map<string, Uint8Array>();
-  const read = (kind: ReplicaFieldKind, hash: string) => objects.get(kind + hash);
-  for (const root of roots)
-    await receiveReplicaFieldClosure(
-      provider,
-      libraryRoot,
-      {
-        readFieldObject: read,
-        writeFieldObject: (kind, hash, value) => {
-          objects.set(kind + hash, value);
-        },
-      },
-      root,
-      protocolEpoch
-    );
-  return inflateReplicaFields(bytes, read);
 }

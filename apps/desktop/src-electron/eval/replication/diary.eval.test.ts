@@ -326,6 +326,11 @@ it("兼容首段别名不重复计数，删除日记片段不抹除另一端新�
   expect(
     left.db.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(first.contentId)
   ).toBe(1);
+  // 只变更片段时也必须保护旧分组的正文别名，并回滚整个事务。
+  expect(() => left.db.prepare("DELETE FROM diary_segments WHERE id=?").run(first.id)).toThrow();
+  expect(
+    left.db.prepare("SELECT content_id FROM diary_segments WHERE id=?").pluck().get(first.id)
+  ).toBe(first.contentId);
   const right = await peer("b", left.store.checkpoint());
   await exchange(left, right);
   const body = DiaryTable.getDiaryEntryByDate(right.db, "2026-12-02")?.segments[0].contentId;

@@ -1107,6 +1107,10 @@ mod tests {
         assert!(call(json!({"action":"records","id":"pdf-session","revision":revision,"recordsRevision":empty_target["recordsRevision"],"after":null})).unwrap_err().contains("见证已过期"));
         let records = call(json!({"action":"records","id":"pdf-session","revision":revision,"recordsRevision":populated_target["recordsRevision"],"after":null})).unwrap();
         assert_eq!(records["records"], json!([item]));
+        let next_page = json!({"action":"records","id":"pdf-session","revision":revision,
+            "recordsRevision":populated_target["recordsRevision"], "recordsProof":records["recordsProof"],
+            "after":item["id"]});
+        assert_eq!(call(next_page.clone()).unwrap()["records"], json!([]));
         assert_eq!(
             call(json!({"action":"target","id":"pdf-session"})).unwrap(),
             populated_target
@@ -1117,6 +1121,8 @@ mod tests {
             [format!("{material} ")],
         )
         .unwrap();
+        // 即使只改上页的材料，旧游标也不能把最后一页误报为已完成。
+        assert!(call(next_page).unwrap_err().contains("见证已过期"));
         let edited_target = call(json!({"action":"target","id":"pdf-session"})).unwrap();
         assert_eq!(edited_target["revision"], populated_target["revision"]);
         assert_ne!(

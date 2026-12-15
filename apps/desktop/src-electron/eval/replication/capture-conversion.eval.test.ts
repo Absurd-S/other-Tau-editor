@@ -572,7 +572,7 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
             const kind = lateAtCommit;
             lateAtCommit = undefined;
             if (kind === "captured")
-              await write("UPDATE capture_facts SET score=123456 WHERE id=16");
+              await write("UPDATE capture_facts SET score=score+1 WHERE id=16");
             else
               await port.request({
                 action: "unmanaged",
@@ -771,6 +771,21 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
         });
         expect(planner.diagnostics.snapshots).toBe(snapshots);
         if (tailMode) {
+          await write("UPDATE capture_facts SET score=score+1 WHERE id=16");
+          let additions = 0;
+          const continuous = {
+            async convert() {
+              if (++additions > 3) throw new Error("持续新增批次未让行");
+              lateAtCommit = "captured";
+              return convert();
+            },
+          };
+          await expect(drainCapturedChanges(continuous, () => undefined)).rejects.toThrow(
+            "REPLICA_CAPTURE_PENDING"
+          );
+          expect(count("replica_capture_batches")).toBe(1);
+          await drainCapturedChanges({ convert: () => convert() }, () => undefined);
+          expect(count("replica_capture_batches")).toBe(0);
           const current = planner.diagnostics.snapshots;
           for (let index = 0; index < 32; index++) {
             await write(`UPDATE capture_facts SET score=${200000 + index} WHERE id=16`);
@@ -1013,7 +1028,8 @@ it.runIf(process.env.TAU_CAPTURE_PAGED_REGRESSION === "1").each([
           BigInt(value.length)
         );
         // 大字段可外置，接收端须能从耐久分片还原全部字节。
-        expect(await planner.convert()).toMatchObject({ status: "committed", eventCount: 1 });
+        expect(await planner.convert()).toMatchObject({ status: "committed" });
+        expect(db.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(1n);
         expect(confirmed).toBe(1);
         const reopened = await ReplicaStore.open(source, { ...namespace, actor }, policies);
         try {
@@ -1033,9 +1049,11 @@ it.runIf(process.env.TAU_CAPTURE_PAGED_REGRESSION === "1").each([
       while (confirmed < count) {
         expect(await planner.convert()).toMatchObject({
           status: "committed",
-          eventCount: business ? 1 : 0,
           pending: confirmed < count,
         });
+        expect(db.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(
+          business ? 1n : 0n
+        );
       }
       if (business) {
         const bytes = db.prepare("SELECT payload FROM replica_events").pluck().get() as Buffer;
@@ -1163,8 +1181,8 @@ it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
         status: "committed",
         converted: 1,
         pending: false,
-        eventCount: 2,
       });
+      expect(db.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(2n);
       expect(
         db
           .prepare("SELECT payload FROM replica_events WHERE id=?")

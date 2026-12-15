@@ -182,14 +182,36 @@ function documentSql(doc: Y.Doc) {
   return [sqlValue(Y.encodeStateAsUpdate(doc))];
 }
 
+function validateDocumentMerge(left: FieldValue, right: FieldValue, before: Y.Doc) {
+  const merged = yjsUpdateReplicaCodec.merge(left, right);
+  const candidate = document(merged);
+  try {
+    readNodeDocument(candidate);
+    assertStableDocumentIdentity(candidate, before);
+    return merged;
+  } finally {
+    candidate.destroy();
+  }
+}
+
 /** 复制增量不能把另一个基线伪装成当前正文，即使可见 JSON 相同。 */
 export const nodeDocumentReplicaCodec: ReplicaValueCodec = {
   diagnosticKind: "yjs",
-  fromSql(values, previous, context) {
+  fromSql(values, previous) {
     const value: FieldValue = { kind: "values", values };
-    nodeDocumentReplicaCodec.toSql(value);
-    if (previous) nodeDocumentReplicaCodec.merge(previous, value);
-    return yjsUpdateReplicaCodec.fromSql(values, previous, context);
+    const doc = document(value);
+    let before: Y.Doc | undefined;
+    try {
+      readNodeDocument(doc);
+      if (previous) {
+        before = document(previous);
+        validateDocumentMerge(previous, value, before);
+      }
+      return encoded(doc, before && Y.encodeStateVector(before));
+    } finally {
+      before?.destroy();
+      doc.destroy();
+    }
   },
   toSql(value) {
     const doc = document(value);
@@ -200,16 +222,10 @@ export const nodeDocumentReplicaCodec: ReplicaValueCodec = {
     }
   },
   merge(left, right) {
-    const merged = yjsUpdateReplicaCodec.merge(left, right),
-      before = document(left);
-    let candidate: Y.Doc | undefined;
+    const before = document(left);
     try {
-      candidate = document(merged);
-      readNodeDocument(candidate);
-      assertStableDocumentIdentity(candidate, before);
-      return merged;
+      return validateDocumentMerge(left, right, before);
     } finally {
-      candidate?.destroy();
       before.destroy();
     }
   },
@@ -664,6 +680,8 @@ export const standardReplicaCodecs: ReplicaCodecs = {
     ...maxIntegerReplicaCodec,
     rowValidation: {
       reads: ["contents"],
+      requiresExistingReads: true,
+      readColumns: ["create_time"],
       cacheable: true,
       validate(row, read) {
         const id = row.content_id,
@@ -720,7 +738,8 @@ export const standardReplicaCodecs: ReplicaCodecs = {
       row.project_item_type.value === "document" &&
       row.content_id?.kind === "integer" &&
       BigInt(row.content_id.value) > 0n,
-    sqlValue("")
+    sqlValue(""),
+    ["project_item_type"]
   ),
   "project-items@1": referenceListReplicaCodec(recordListReplicaCodec, "project_item"),
   "project-roots@1": referenceListReplicaCodec(recordListReplicaCodec, "project"),
@@ -762,8 +781,8 @@ export const standardReplicaCodecs: ReplicaCodecs = {
   "record-list@1": recordListReplicaCodec,
   "counter@1": counterReplicaCodec,
   "counter-zero@1": zeroCounterReplicaCodec,
-  "max-integer@1": maxIntegerReplicaCodec,
-  "set@1": setReplicaCodec,
+  "max-integer@1": { ...maxIntegerReplicaCodec, captureColumns: [] },
+  "set@1": { ...setReplicaCodec, captureColumns: [] },
   "resource-aliases@1": resourceAliasesReplicaCodec,
   "whiteboard-page-value@1": projectedValueReplicaCodec("page_key"),
   "whiteboard-directory-value@1": projectedValueReplicaCodec("document_id"),
@@ -773,6 +792,8 @@ export const standardReplicaCodecs: ReplicaCodecs = {
     ]),
     rowValidation: {
       reads: ["whiteboard_documents"],
+      requiresExistingReads: true,
+      readColumns: ["board_id"],
       cacheable: true,
       validate(row, read) {
         if (row.document_id?.kind === "null") return;

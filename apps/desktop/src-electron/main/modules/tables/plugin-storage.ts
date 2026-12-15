@@ -1,3 +1,4 @@
+import { prepareReplicaWrite } from "../database-replication/managed";
 import type { CommandContext } from "@tau/rpc";
 import type Database from "better-sqlite3";
 import { basename } from "node:path";
@@ -103,6 +104,8 @@ export default class PluginStorageTable {
       });
       report(updates.length === input.updates.length ? 0 : 200);
     }
+    const preparingWrite = prepareReplicaWrite(db);
+    if (preparingWrite) await preparingWrite;
     this.check(db, input);
     return commitPluginStorageValues(
       db,

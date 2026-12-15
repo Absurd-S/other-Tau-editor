@@ -1,5 +1,11 @@
 import type Database from "better-sqlite3";
-import { canonicalJson, sqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  sqlValue,
+  nativeValue,
+  type SqlValue,
+  type ReplicationProfile,
+} from "@tau/db-schema/replication";
 import { quoteIdentifier } from "./catalog";
 import type { NativeScalar } from "./driver";
 
@@ -7,7 +13,8 @@ import type { NativeScalar } from "./driver";
 export function validateReplicaHierarchies(
   db: Database.Database,
   profile: ReplicationProfile,
-  tables?: ReadonlySet<string>
+  tables?: ReadonlySet<string>,
+  changedRows?: ReadonlyMap<string, readonly (readonly SqlValue[])[]>
 ): void {
   for (const table of profile.tables) {
     if (tables && !tables.has(table.name)) continue;
@@ -15,12 +22,26 @@ export function validateReplicaHierarchies(
     if (!hierarchy) continue;
     const primary = table.primaryKey[0];
     if (!primary) throw new Error("复制树主键缺失");
-    const rows = db
-      .prepare(
-        `SELECT ${[primary, hierarchy.parent, ...(hierarchy.partition ?? [])].map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(table.name)}`
-      )
-      .raw()
-      .all() as NativeScalar[][];
+    const selected = table.primaryKey.length === 1 ? changedRows?.get(table.name) : undefined;
+    const sql = `SELECT ${[primary, hierarchy.parent, ...(hierarchy.partition ?? [])].map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(table.name)}`;
+    const lookup = selected
+      ? db.prepare(`${sql} WHERE ${quoteIdentifier(primary)} IS ?`).raw()
+      : undefined;
+    const rows: NativeScalar[][] = [];
+    if (selected && lookup) {
+      // 移动父节点会改变未编辑子节点的分区约束，删除父节点也不能留下孤儿。
+      const children = db.prepare(`${sql} WHERE ${quoteIdentifier(hierarchy.parent)} IS ?`).raw();
+      for (const address of selected) {
+        const values = address.map(nativeValue);
+        const row = lookup.get(...values) as NativeScalar[] | undefined;
+        if (row) rows.push(row);
+        if (!row || hierarchy.partition?.length)
+          for (const child of children.iterate(...values) as Iterable<NativeScalar[]>)
+            rows.push(child);
+      }
+    } else {
+      for (const row of db.prepare(sql).raw().iterate() as Iterable<NativeScalar[]>) rows.push(row);
+    }
     const key = (value: NativeScalar | undefined) => {
       if (value === undefined) throw new Error("复制树字段缺失");
       return canonicalJson(sqlValue(value));
@@ -40,7 +61,15 @@ export function validateReplicaHierarchies(
           });
         path.add(id);
         if (current[1] === null) break;
-        const ancestor = forest.get(key(current[1]));
+        const parent = key(current[1]);
+        let ancestor = forest.get(parent);
+        if (!ancestor && lookup) {
+          const found = lookup.get(current[1]) as NativeScalar[] | undefined;
+          if (found && key(found[0]) === parent) {
+            ancestor = found;
+            forest.set(parent, found);
+          }
+        }
         if (!ancestor) throw new Error(`复制树父级不存在: ${table.name}`);
         if (
           canonicalJson(current.slice(2).map(sqlValue)) !==

@@ -420,11 +420,15 @@ impl UnknownReplay {
             let id = text(4)?;
             if !previous
                 .as_ref()
-                .is_some_and(|(old, _): &(String, Value)| *old == id)
+                .is_some_and(|(old, _, _): &(String, Value, Value)| *old == id)
             {
-                previous = Some((id.clone(), read_event_raw(db, &id, scope)?));
+                let original = read_event_raw(db, &id, scope)?;
+                let mut expanded = original.clone();
+                let bytes = super::replica_row_reencoding::json_bytes(&expanded)? as usize;
+                super::replica_field_objects::inflate(db, &mut expanded, bytes)?;
+                previous = Some((id.clone(), original, expanded));
             }
-            let event = &previous.as_ref().ok_or(INVALID)?.1;
+            let (_, event, expanded) = previous.as_ref().ok_or(INVALID)?;
             if event["profile"] != text(5)? {
                 return Err(INVALID.into());
             }
@@ -447,10 +451,7 @@ impl UnknownReplay {
                 || !mutation["fields"]
                     .as_object()
                     .is_some_and(|f| f.keys().any(|name| !known(name)));
-            let mut expanded = event.clone();
-            let bytes = super::replica_row_reencoding::json_bytes(&expanded)? as usize;
-            super::replica_field_objects::inflate(db, &mut expanded, bytes)?;
-            let (written, targets) = effects(&expanded, profile, Some((&r, &field)))?;
+            let (written, targets) = effects(expanded, profile, Some((&r, &field)))?;
             proof.related.extend(targets);
             proof.related.extend(written.keys().cloned());
             for (r, cols) in written {

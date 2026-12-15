@@ -28,7 +28,10 @@ import { assertCurrentMainSchema, ensureMainSchema } from "../../main/modules/ma
 async function seed(file: string, rows: number, events: number) {
   const driver = new ReplicaDriver({}, file);
   const db = driver.db;
-  db.exec(main.replace("markdown_images TEXT,", ""));
+  db.exec(main);
+  db.exec(
+    "DROP INDEX idx_vlr_pending_clip; ALTER TABLE vibe_learning_resources DROP COLUMN markdown_images"
+  );
   db.exec(
     "INSERT INTO library_identity VALUES(1,'upgrade-source','base',NULL,1);INSERT INTO schema_meta VALUES('main_schema_version','56',1)"
   );

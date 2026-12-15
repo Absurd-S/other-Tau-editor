@@ -83,6 +83,8 @@ export async function drainCapturedChanges(
   previous?: string
 ) {
   let stalled = 0;
+  let through: bigint | undefined;
+  let finishing = false;
   for (;;) {
     check();
     const result = await planner.convert(previous);
@@ -92,6 +94,10 @@ export async function drainCapturedChanges(
       if (result.continuation) advance?.(result.continuation);
       if (!result.pending) return;
       if (result.converted > 0) {
+        // 只追到首轮观察的队尾，再给迟到写入一次合并机会。其余批次留给下一轮。
+        through ??= BigInt(result.observedThrough);
+        if (finishing) throw new Error("REPLICA_CAPTURE_PENDING: 本轮队首已确认，后续更改已保留");
+        finishing = BigInt(result.confirmedThrough) >= through;
         stalled = 0;
         continue;
       }

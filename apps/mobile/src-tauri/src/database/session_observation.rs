@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Budget {
     rows: usize,
     bytes: usize,
@@ -162,6 +163,68 @@ pub(super) fn observe(
     }
     observe_with_budget(db, root, request, Budget::default())
 }
+#[derive(Clone, Copy)]
+struct DatabaseProof {
+    key: [u8; 32],
+    limit: Budget,
+    remaining: Budget,
+    digest: Option<[u8; 32]>,
+}
+
+// 只复用同一连接和已提交水位的 SQL 部分，日志和文件指纹每次独立检查。
+static PROOFS: std::sync::Mutex<std::collections::VecDeque<DatabaseProof>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn observe_rows(
+    tx: &Transaction<'_>,
+    before: &str,
+    mut hash: Sha256,
+    mut budget: Budget,
+) -> Result<DatabaseProof, String> {
+    let temp: i64 = tx
+        .query_row("PRAGMA temp.schema_version", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    let mut identity = hash.clone();
+    identity.update(before.as_bytes());
+    identity.update(temp.to_le_bytes());
+    let key: [u8; 32] = identity.finalize().into();
+    if let Ok(proofs) = PROOFS.lock() {
+        if let Some(proof) = proofs
+            .iter()
+            .find(|proof| proof.key == key && proof.limit == budget)
+        {
+            return Ok(*proof);
+        }
+    }
+    let limit = budget;
+    // 超限只复用「仍需分页」这个结论，不签发不完整的见证。
+    let exhausted = DatabaseProof {
+        key,
+        limit,
+        remaining: budget,
+        digest: None,
+    };
+    for table in ["chat_session", "chat_session_records"] {
+        if !table_rows(tx, table, "id", &mut hash, &mut budget)? {
+            return Ok(exhausted);
+        }
+    }
+    if !view_rows(tx, PAGE, &mut hash, &mut budget)? {
+        return Ok(exhausted);
+    }
+    // 就绪条件与实际投影共用同一谓词；无关资源或本机路径改名不重复巡视。
+    let missing = format!("WITH sources AS({PAGE}) SELECT DISTINCT CAST(r.session_id AS BLOB) FROM sources s CROSS JOIN chat_session_records r ON r.session_id=CAST(s.id AS TEXT) WHERE {MISSING_RECORD_RESOURCE} ORDER BY r.session_id");
+    if !view_rows(tx, &missing, &mut hash, &mut budget)? {
+        return Ok(exhausted);
+    }
+    Ok(DatabaseProof {
+        key,
+        limit,
+        remaining: budget,
+        digest: Some(hash.finalize().into()),
+    })
+}
+
 fn observe_with_budget(
     db: &Connection,
     root: &Path,
@@ -189,19 +252,23 @@ fn observe_with_budget(
             return Ok(None);
         }
     }
-    for table in ["chat_session", "chat_session_records"] {
-        if !table_rows(&tx, table, "id", &mut hash, &mut budget)? {
-            return Ok(None);
+    let proof = observe_rows(&tx, &before, hash, budget)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    if before != super::super::replica_commit::token(db)? {
+        return Ok(None);
+    }
+    if let Ok(mut proofs) = PROOFS.lock() {
+        proofs.retain(|item| item.key != proof.key);
+        proofs.push_back(proof);
+        if proofs.len() > 8 {
+            proofs.pop_front();
         }
     }
-    if !view_rows(&tx, PAGE, &mut hash, &mut budget)? {
+    let Some(digest) = proof.digest else {
         return Ok(None);
-    }
-    // 就绪条件与实际投影共用同一谓词；无关资源或本机路径改名不重复巡视。
-    let missing = format!("WITH sources AS({PAGE}) SELECT DISTINCT CAST(r.session_id AS BLOB) FROM sources s CROSS JOIN chat_session_records r ON r.session_id=CAST(s.id AS TEXT) WHERE {MISSING_RECORD_RESOURCE} ORDER BY r.session_id");
-    if !view_rows(&tx, &missing, &mut hash, &mut budget)? {
-        return Ok(None);
-    }
+    };
+    let mut hash = Sha256::new_with_prefix(digest);
+    budget = proof.remaining;
     let directory = crate::ai::store::session_dir(root, &request.scope.database)?;
     let entries = match fs::read_dir(directory) {
         Ok(entries) => Some(entries),
@@ -249,7 +316,6 @@ fn observe_with_budget(
             }
         }
     }
-    tx.commit().map_err(|e| e.to_string())?;
     if before != super::super::replica_commit::token(db)? || pending(root, request)? {
         return Ok(None);
     }
@@ -296,6 +362,58 @@ mod tests {
         let request = serde_json::from_value(json!({"scope":{"database":"library","generation":"generation"},"source":"source","capture":configuration,"request":{"action":"observe"}})).unwrap();
         (db, Directory(root), request)
     }
+    #[test]
+    #[ignore = "isolated SQLite instruction benchmark"]
+    fn idle_observation_does_not_read_the_session_history_again() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let mut work = Vec::new();
+        for count in [16, 128, 512] {
+            let (mut db, root, request) = fixture();
+            db.execute(
+                "WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<?1)
+                 INSERT INTO chat_session_records SELECT 'r'||i,'observed',json_object('kind','entry','line','item'||i) FROM ids",
+                [count]
+            ).unwrap();
+            let steps = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&steps);
+            db.progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+            let cold = observe(&db, &root.0, &request).unwrap().unwrap();
+            let first = steps.swap(0, Ordering::Relaxed);
+            assert_eq!(observe(&db, &root.0, &request).unwrap(), Some(cold.clone()));
+            let second = steps.swap(0, Ordering::Relaxed);
+            let record = |db: &Connection| {
+                let tx = db.unchecked_transaction().unwrap();
+                let token = super::super::records_token(&tx).unwrap();
+                let result = super::super::record_state(&tx, &token, "observed").unwrap();
+                tx.commit().unwrap();
+                result
+            };
+            let previous = record(&db);
+            let initial = steps.swap(0, Ordering::Relaxed);
+            assert_eq!(record(&db), previous);
+            let reused = steps.swap(0, Ordering::Relaxed);
+            assert!(initial > reused);
+            db.progress_handler(0, None::<fn() -> bool>).unwrap();
+            db.execute("UPDATE chat_session_records SET material=json_object('kind','entry','line','changed') WHERE id='r1'",[]).unwrap();
+            assert_ne!(record(&db).0, previous.0);
+            assert_ne!(observe(&db, &root.0, &request).unwrap(), Some(cold));
+            work.push((first, second));
+        }
+        eprintln!("session cold/idle: {work:?}");
+        assert!(work[2].0 > work[0].0 * 4);
+        assert!(work[0].1 > 0 && work[2].1 <= work[0].1 * 2);
+    }
+
     #[test]
     fn witness_rechecks_typed_rows_file_replacement_readiness_journals_and_source() {
         let (db, root, request) = fixture();

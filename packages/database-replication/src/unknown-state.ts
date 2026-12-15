@@ -52,16 +52,19 @@ export class ReplicaUnknownState {
   get materializable(): boolean {
     const entries = this.db
       .prepare("SELECT DISTINCT table_name,field_id FROM replica_unknown_state")
-      .all() as {
+      .iterate() as Iterable<{
       table_name: string;
       field_id: string;
-    }[];
-    return entries.some(entry => {
+    }>;
+    for (const entry of entries) {
       const table = this.current.tables.find(table => table.name === entry.table_name);
-      return (
-        table && (entry.field_id === "*" || table.fields.some(field => field.id === entry.field_id))
-      );
-    });
+      if (
+        table &&
+        (entry.field_id === "*" || table.fields.some(field => field.id === entry.field_id))
+      )
+        return true;
+    }
+    return false;
   }
   constructor(
     private readonly db: Database.Database,
@@ -73,18 +76,18 @@ export class ReplicaUnknownState {
     const epochs = replicaReadProtocolEpochs(protocolEpoch, compatibleReadEpochs);
     const versions = db
       .prepare("SELECT profile_hash,protocol_epoch,material FROM replica_schema_versions")
-      .all() as {
+      .iterate() as Iterable<{
       profile_hash: string;
       protocol_epoch: bigint;
       material: Buffer;
-    }[];
+    }>;
     for (const version of versions) {
       if (!epochs.some(epoch => version.protocol_epoch === BigInt(epoch)))
         throw new UnsupportedReplicaProtocol(
           "REPLICA_PROTOCOL_EPOCH_MIGRATION_REQUIRED: 原规则和队列保留"
         );
       const profile = decodeReplicaProfileMaterial(version.material, version.profile_hash);
-      history.registerSchema(profile);
+      history.registerSchema(profile, version.material.byteLength);
     }
   }
 
@@ -139,7 +142,7 @@ export class ReplicaUnknownState {
           );
       })
       .immediate();
-    this.history.registerSchema(profile);
+    this.history.registerSchema(profile, input.material.byteLength);
   }
 
   retain(event: ReplicaEvent, original?: Uint8Array): void {
@@ -177,9 +180,16 @@ export class ReplicaUnknownState {
   }
 
   materialized(outcomes: readonly EventOutcome[]): void {
+    if (!outcomes.length || !this.db.prepare("SELECT 1 FROM replica_unknown_state LIMIT 1").get())
+      return;
     const entries = this.db.prepare(
-      "SELECT table_name,global_key,birth,field_id,payload FROM replica_unknown_state WHERE event_id=?"
+      "SELECT table_name,global_key,birth,field_id FROM replica_unknown_state WHERE event_id=?"
     );
+    const read = this.db
+      .prepare(
+        "SELECT payload FROM replica_unknown_state WHERE table_name=? AND global_key=? AND birth=? AND field_id=? AND event_id=?"
+      )
+      .pluck();
     const remove = this.db.prepare(
       "DELETE FROM replica_unknown_state WHERE table_name=? AND global_key=? AND birth=? AND field_id=? AND event_id=?"
     );
@@ -190,25 +200,31 @@ export class ReplicaUnknownState {
         global_key: string;
         birth: string;
         field_id: string;
-        payload: Buffer;
       }[]) {
         const table = this.current.tables.find(table => table.name === entry.table_name);
-        if (!table) continue;
-        const payload = JSON.parse(decodeUtf8(entry.payload)) as { kind: string; fields?: object };
+        if (
+          !table ||
+          (entry.field_id !== "*" && !table.fields.some(field => field.id === entry.field_id))
+        )
+          continue;
+        const key = [
+          entry.table_name,
+          entry.global_key,
+          entry.birth,
+          entry.field_id,
+          outcome.event,
+        ];
+        const payload = JSON.parse(decodeUtf8(read.get(...key) as Buffer)) as {
+          kind: string;
+          fields?: object;
+        };
         const known =
           entry.field_id === "*" && ["create", "update", "delete", "restore"].includes(payload.kind)
             ? Object.keys(payload.fields ?? {}).every(id =>
                 table.fields.some(field => field.id === id)
               )
             : table.fields.some(field => field.id === entry.field_id);
-        if (known)
-          remove.run(
-            entry.table_name,
-            entry.global_key,
-            entry.birth,
-            entry.field_id,
-            outcome.event
-          );
+        if (known) remove.run(...key);
       }
     }
   }

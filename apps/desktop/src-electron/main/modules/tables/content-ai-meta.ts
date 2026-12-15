@@ -2,7 +2,7 @@
  * 正文的 AI 元信息（主库 content_ai_meta，KL-053）：按 content_id 存一份，共用正文的投影共用。
  *
  * 只由主进程 content-ai-queue 写入，正文释放后保留，对账时清理正文已不存在的孤儿行。
- * update_time 是最后一次生成或核对（正文改动未达重算条件）的时间。
+ * update_time 只随生成结果变化，纯核对回执留在本机索引库。
  */
 
 import type Database from "better-sqlite3";
@@ -115,7 +115,11 @@ export default class ContentAiMetaTable {
        VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(content_id) DO UPDATE SET schema_ver = excluded.schema_ver,
          text_digest = excluded.text_digest, meta = excluded.meta, model = excluded.model,
-         update_time = excluded.update_time`
+         update_time = excluded.update_time
+       WHERE content_ai_meta.schema_ver IS NOT excluded.schema_ver
+          OR content_ai_meta.text_digest IS NOT excluded.text_digest
+          OR content_ai_meta.meta IS NOT excluded.meta
+          OR content_ai_meta.model IS NOT excluded.model`
     ).run(
       input.contentId,
       CONTENT_AI_META_SCHEMA_VER,
@@ -127,22 +131,29 @@ export default class ContentAiMetaTable {
     );
   }
 
-  /** 正文改动没到重算条件：只记核对时间，指纹仍是生成时的，避免小改累积后永不重算 */
-  static touch(db: Database.Database, contentId: number, now = Date.now()): void {
-    db.prepare(`UPDATE content_ai_meta SET update_time = ? WHERE content_id = ?`).run(
-      now,
-      contentId
-    );
+  static orphanPage(db: Database.Database, after?: number) {
+    const query = db.prepare(`SELECT content_id AS id,
+      NOT EXISTS (SELECT 1 FROM content_snapshots c WHERE c.id=m.content_id) AS orphan
+      FROM content_ai_meta m ${after === undefined ? "" : "WHERE content_id>?"}
+      ORDER BY content_id LIMIT 128`);
+    const rows = (after === undefined ? query.all() : query.all(after)) as {
+      id: number;
+      orphan: number;
+    }[];
+    return {
+      ids: rows.filter(row => row.orphan).map(row => row.id),
+      after: rows.length === 128 ? rows.at(-1)?.id : undefined,
+    };
   }
 
-  /** 清理正文已不存在的孤儿行。 */
-  static removeOrphans(db: Database.Database): number {
+  /** 分页观察和提交之间可能恢复正文，删前重新按键核对。 */
+  static removeOrphans(db: Database.Database, ids: number[]): number {
+    if (!ids.length) return 0;
     return db
-      .prepare(
-        `DELETE FROM content_ai_meta
-         WHERE NOT EXISTS (SELECT 1 FROM content_snapshots c WHERE c.id = content_ai_meta.content_id)`
-      )
-      .run().changes;
+      .prepare(`DELETE FROM content_ai_meta
+         WHERE content_id IN (SELECT value FROM json_each(?))
+         AND NOT EXISTS (SELECT 1 FROM content_snapshots c WHERE c.id = content_ai_meta.content_id)`)
+      .run(JSON.stringify(ids)).changes;
   }
 }
 

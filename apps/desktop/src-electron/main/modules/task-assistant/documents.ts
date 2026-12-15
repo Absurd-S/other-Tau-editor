@@ -131,15 +131,7 @@ function removeEmptyTaskContainer(tree: TaskContentNode[], path: number[]) {
   const node = parent.siblings[index];
   if (node?.type === "check-list" && !node.children?.length) parent.siblings.splice(index, 1);
 }
-export function readDocumentTask(
-  db: Database.Database,
-  ref: Extract<TaskRef, { kind: "document" }>,
-  cachedTree?: TaskContentNode[]
-): AssistantTask {
-  const tree = cachedTree ?? readTaskContent(db, ref.contentId, ref.createdAt);
-  const node = taskNode(tree, ref.taskId) as TaskNode | undefined;
-  if (!node) return fail("NOT_FOUND", "原文中已没有这个待办");
-  const groups = listTaskGroups(db);
+function documentTaskFields(node: TaskNode, groups: ReturnType<typeof listTaskGroups>) {
   const parsed = extractDocTasks([node], groups).tasks[0];
   if (!parsed) return fail("NOT_FOUND", "待办身份无效");
   const unanchored =
@@ -156,6 +148,38 @@ export function readDocumentTask(
         .replace(/\s+/g, " ")
         .trim()
     : parsed.title;
+  return { parsed, due, title };
+}
+
+export function documentScheduleTitles(
+  db: Database.Database,
+  tree: TaskContentNode[],
+  wanted: ReadonlySet<string>
+) {
+  const groups = listTaskGroups(db);
+  const titles = new Map<string, string>();
+  const visit = (nodes: TaskContentNode[]) => {
+    for (const node of nodes) {
+      if (node.type === "check-list-item" && node.taskId && wanted.has(node.taskId)) {
+        if (titles.has(node.taskId)) return fail("VERSION_CONFLICT", "正文待办身份重复");
+        titles.set(node.taskId, documentTaskFields(node, groups).title);
+      }
+      if (node.children) visit(node.children);
+    }
+  };
+  visit(tree);
+  return titles;
+}
+
+export function readDocumentTask(
+  db: Database.Database,
+  ref: Extract<TaskRef, { kind: "document" }>,
+  cachedTree?: TaskContentNode[]
+): AssistantTask {
+  const tree = cachedTree ?? readTaskContent(db, ref.contentId, ref.createdAt);
+  const node = taskNode(tree, ref.taskId) as TaskNode | undefined;
+  if (!node) return fail("NOT_FOUND", "原文中已没有这个待办");
+  const { parsed, due, title } = documentTaskFields(node, listTaskGroups(db));
   let readonlyReason: string | undefined;
   try {
     assertTaskContentWritable(db, ref.contentId);

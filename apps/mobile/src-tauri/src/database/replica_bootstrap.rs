@@ -308,7 +308,7 @@ fn commit_with(
         db,
         configuration,
         expected,
-        BootstrapChanges::Flat(bytes),
+        replica_commit::Changes::Flat(bytes),
         metadata_storage,
         join,
         prepared_tables,
@@ -343,7 +343,7 @@ pub(crate) fn commit_stream(
         db,
         configuration,
         expected,
-        BootstrapChanges::Stream(changes),
+        replica_commit::Changes::Stream(changes),
         metadata_storage,
         join,
         &tables,
@@ -351,16 +351,11 @@ pub(crate) fn commit_stream(
     )
 }
 
-enum BootstrapChanges<'a, 'b> {
-    Flat(&'a [u8]),
-    Stream(&'a mut replica_native::ChangesetSource<'b>),
-}
-
 fn commit_changes(
     db: &Connection,
     configuration: &CaptureConfiguration,
     expected: &str,
-    mut changes: BootstrapChanges<'_, '_>,
+    changes: replica_commit::Changes<'_, '_>,
     metadata_storage: Option<u8>,
     join: Option<&JoinBootstrap>,
     prepared_tables: &[String],
@@ -381,8 +376,8 @@ fn commit_changes(
     }
     let mut count = 0u64;
     let mut fields = super::replica_field_objects::Install::default();
-    let mut validate = |row: replica_native::RowChange| {
-        fields.inspect(&row)?;
+    let mut prepared = changes.prepare(|row| {
+        fields.inspect(row)?;
         count += 1;
         let outside = {
             if row.table() == "schema_meta" {
@@ -414,18 +409,11 @@ fn commit_changes(
             return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围".into());
         }
         Ok(())
-    };
-    match &mut changes {
-        BootstrapChanges::Flat(bytes) => {
-            for row in replica_native::inspect(bytes)? {
-                validate(row)?;
-            }
-        }
-        BootstrapChanges::Stream(source) => source.visit(&mut validate)?,
-    }
+    })?;
     if count == 0 {
         return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线没有事实".into());
     }
+    let proof = fields.preflight(db, &mut prepared)?;
     let counters = if let Some(join) = join {
         join_tables(join, configuration)?;
         if join.tables.is_empty()
@@ -475,7 +463,7 @@ fn commit_changes(
         Ok(())
     };
     let validate_commit = || {
-        fields.verify(db)?;
+        proof.verify(db)?;
         capture::validate(db, configuration).map_err(|e| e.to_string())?;
         let valid: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)",
@@ -497,26 +485,14 @@ fn commit_changes(
         }
         before_commit()
     };
-    match changes {
-        BootstrapChanges::Flat(bytes) => replica_commit::commit_observed_checked(
-            db,
-            expected,
-            bytes,
-            &counters,
-            &observed,
-            before_apply,
-            validate_commit,
-        ),
-        BootstrapChanges::Stream(source) => replica_commit::commit_stream_checked(
-            db,
-            expected,
-            source,
-            &counters,
-            &observed,
-            before_apply,
-            validate_commit,
-        ),
-    }
+    prepared.commit(
+        db,
+        expected,
+        &counters,
+        &observed,
+        before_apply,
+        validate_commit,
+    )
 }
 
 #[cfg(test)]

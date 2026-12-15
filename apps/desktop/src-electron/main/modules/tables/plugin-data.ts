@@ -1,3 +1,4 @@
+import { prepareReplicaWrite } from "../database-replication/managed";
 import Database from "better-sqlite3";
 import { asynchronousDatabaseCommand, snapshotQueryCommand } from "../database-command";
 import { basename } from "node:path";
@@ -369,6 +370,8 @@ export default class PluginDataTable {
         ctx
       );
     const document = await resolvePluginContent(db, input.content, DEFAULT_CARD_CONTENT);
+    const preparingWrite = prepareReplicaWrite(db);
+    if (preparingWrite) await preparingWrite;
     this.assertDatabase(db, request);
     if (!db.open) throw new Error("数据库连接已失效");
     const id = db.transaction(() =>
@@ -556,6 +559,8 @@ export default class PluginDataTable {
     const document = shared
       ? { content: [] }
       : await resolvePluginContent(db, input.content, DEFAULT_CARD_CONTENT);
+    const preparingWrite = prepareReplicaWrite(db);
+    if (preparingWrite) await preparingWrite;
     this.assertDatabase(db, request);
     if (!db.open) throw new Error("数据库连接已失效");
     const id = db.transaction(() =>

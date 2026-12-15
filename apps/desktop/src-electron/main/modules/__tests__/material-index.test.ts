@@ -95,6 +95,8 @@ describe("外部材料进索引（KL-037）", () => {
       "pdf-annotation:1",
       "web-clip:3",
     ]);
+    expect(await listMaterialIndexDocs(db, [1])).toEqual([docs[2]]);
+    expect(await listMaterialIndexDocs(db, [2])).toEqual([]);
     expect(docs[0].content).toBe("置身事内 › 第一章\n地方政府\n想法：关键");
     expect(docs[1].content).toBe("论文.pdf · 第 1 页\n高亮");
     expect(docs[2]).toMatchObject({ content: "剪藏标题\n解析后的正文", updateTime: 50 });

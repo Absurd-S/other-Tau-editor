@@ -94,12 +94,18 @@ export class ReplicaRowRecords {
       `SELECT 1 FROM ${fromInteger} WHERE ${p} IS NOT NULL${scope.sql} AND (typeof(${p})<>'blob' OR substr(${p},1,?)<>?) LIMIT 1`
     ).get(...scope.values, REPLICA_ROW_WITNESS_PREFIX.length, REPLICA_ROW_WITNESS_PREFIX);
   }
-  pair(ref: RowReference): Pair | undefined {
+  pair(ref: RowReference, witnessOnly = false): Pair | undefined {
     if (!this.identities.initialized) return;
+    const filter = witnessOnly
+      ? " AND (substr(r.baseline,1,2)=? OR substr(r.materialized,1,2)=?)"
+      : "";
+    const magic = REPLICA_ROW_WITNESS_PREFIX.subarray(0, 2);
     const value = this.statement(
-      `SELECT ${integerColumns},r.baseline,r.materialized,COALESCE(r.materialized,r.baseline)AS payload FROM ${fromInteger} WHERE i.row_key=? AND COALESCE(r.materialized,r.baseline)IS NOT NULL`
-    ).get(this.identities.key(ref));
-    return value ? (this.normalize(value as Record) as Pair) : undefined;
+      `SELECT ${integerColumns},r.baseline,r.materialized FROM ${fromInteger} WHERE i.row_key=? AND COALESCE(r.materialized,r.baseline)IS NOT NULL${filter}`
+    ).get(this.identities.key(ref), ...(witnessOnly ? [magic, magic] : [])) as Record | undefined;
+    if (!value) return;
+    const payload = value.materialized ?? value.baseline;
+    if (payload) return this.normalize({ ...value, payload }) as Pair;
   }
   update(ref: RowReference, baseline: Buffer | null, materialized: Buffer | null): void {
     const address = this.identities.address(ref);

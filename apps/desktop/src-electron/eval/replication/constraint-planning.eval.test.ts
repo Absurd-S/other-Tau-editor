@@ -269,14 +269,20 @@ it.each(["node", "wasm"] as const)(
       CREATE TABLE documents(id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE);
       CREATE TABLE versions(id TEXT NOT NULL PRIMARY KEY, document TEXT REFERENCES documents(code),
         previous TEXT REFERENCES versions(id));
-      INSERT INTO documents VALUES(1,'doc');
+      CREATE TABLE blocks(doc TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(doc,seq));
+      CREATE TABLE links(id INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT, seq INTEGER,
+        FOREIGN KEY(doc,seq) REFERENCES blocks(doc,seq));
+      CREATE INDEX links_by_block ON links(doc,seq);
+      INSERT INTO blocks VALUES('a',1),('b',1);
+      INSERT INTO links VALUES(1,'a',1),(2,NULL,1);
+      INSERT INTO documents VALUES(1,'doc'),(2,'spare');
       INSERT INTO versions VALUES('first','doc',NULL);
       INSERT INTO versions VALUES('last','doc','first');
     `);
     const store = await ReplicaStore.open(
       driver,
       { source: "history", epoch: "epoch", actor: "source" },
-      { versions: { identity: "natural" } }
+      { versions: { identity: "natural" }, blocks: { identity: "natural" } }
     );
     owned.push(() => store.close());
     db.pragma("foreign_keys=OFF");
@@ -294,7 +300,29 @@ it.each(["node", "wasm"] as const)(
     verify("versions", "last", "UPDATE versions SET previous=NULL WHERE id='last'");
     verify("versions", "last", "UPDATE versions SET document='missing' WHERE id='last'");
     verify("versions", "first", "DELETE FROM versions WHERE id='first'");
+    verify("versions", "last", "DELETE FROM versions WHERE id='last'");
     verify("documents", 1n, "UPDATE documents SET code='other' WHERE id=1");
+    verify("documents", 2n, "UPDATE documents SET code='other' WHERE id=2");
+    verify("links", 2n, "UPDATE links SET doc='a',seq=2 WHERE id=2");
+    verify("links", 1n, "UPDATE links SET doc=NULL,seq=2 WHERE id=1");
+    for (const update of [
+      "DELETE FROM blocks WHERE doc='a'",
+      "DELETE FROM blocks WHERE doc='b'",
+      "UPDATE links SET doc='b' WHERE id=1; DELETE FROM blocks WHERE doc='a'",
+    ]) {
+      db.exec("BEGIN");
+      try {
+        const proof = preparePageForeignKeys(db, store.profile, [
+          { table: "blocks", key: [sqlValue("a"), sqlValue(1n)] },
+          { table: "blocks", key: [sqlValue("b"), sqlValue(1n)] },
+          { table: "links", key: [sqlValue(1n)] },
+        ]);
+        db.exec(update);
+        expect(proof?.()).toBe((db.pragma("foreign_key_check") as unknown[]).length === 0);
+      } finally {
+        db.exec("ROLLBACK");
+      }
+    }
   }
 );
 

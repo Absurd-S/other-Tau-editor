@@ -224,17 +224,43 @@ impl RowChange {
     }
 }
 
+pub(crate) struct ExpectedEffects(Vec<RowChange>);
+
+impl ExpectedEffects {
+    pub(super) fn rows(&self) -> &[RowChange] {
+        &self.0
+    }
+
+    pub(crate) fn new(mut rows: Vec<RowChange>) -> Self {
+        rows.sort_unstable_by(RowChange::compare_effect);
+        Self(rows)
+    }
+}
+
 /** 对账保留原始类型和字节，只忽略来源／回放的间接标记及行输出顺序。 */
-pub(crate) fn same_effects(expected: &[u8], actual: &[u8]) -> Result<bool, String> {
-    let mut expected = inspect(expected)?;
-    let mut actual = inspect(actual)?;
-    expected.sort_unstable_by(RowChange::compare_effect);
-    actual.sort_unstable_by(RowChange::compare_effect);
-    Ok(expected.len() == actual.len()
-        && expected
-            .iter()
-            .zip(&actual)
-            .all(|(a, b)| a.compare_effect(b) == Ordering::Equal))
+pub(crate) fn same_effects(expected: &ExpectedEffects, actual: &[u8]) -> Result<bool, String> {
+    let rows = &expected.0;
+    let mut consumed = vec![0usize; rows.len()];
+    let mut matched = 0usize;
+    let mut unexpected = false;
+    // 对同值只消费对应的连续区间，不能用一份实际变化抵消两份预期。
+    if !actual.is_empty() {
+        visit_stream(&mut std::io::Cursor::new(actual), |row| {
+            let first = rows.partition_point(|item| item.compare_effect(&row).is_lt());
+            if first < rows.len()
+                && rows
+                    .get(first + consumed[first])
+                    .is_some_and(|item| item.compare_effect(&row).is_eq())
+            {
+                consumed[first] += 1;
+                matched += 1;
+            } else {
+                unexpected = true;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(!unexpected && matched == rows.len())
 }
 
 #[derive(Debug, Serialize)]

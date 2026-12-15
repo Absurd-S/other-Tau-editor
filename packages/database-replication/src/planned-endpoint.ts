@@ -30,7 +30,7 @@ import type { ReplicaCheckpointPublicationReceipt } from "./checkpoint-transfer"
 import { ReplicaDiagnostics, replicaDiagnosticId } from "./diagnostics";
 import type { CapturedRow, ReplicaDriver } from "./driver";
 import type { ReplicaFieldOriginalRequest } from "./field-original";
-import { readReplicaFramePage, type ReplicaFramePage } from "./frame-pages";
+import { ReplicaFrameReader, type ReplicaFramePage } from "./frame-pages";
 import { bytesHash } from "./objects";
 import { standaloneImage } from "./physical";
 import { ReplicaProfileHistory } from "./profile-history";
@@ -699,8 +699,8 @@ export class PlannedReplicaEndpoint {
       return outcomes;
     });
   }
-  retryRejectedInputs(): Promise<number> {
-    return this.mutate(store => store.retryRejectedInputs());
+  retryRejectedInputs(manual = false): Promise<number> {
+    return this.mutate(store => store.retryRejectedInputs(manual));
   }
   schemaHistory(): Promise<Uint8Array | undefined> {
     return this.mutate(store => store.schemaHistory());
@@ -986,8 +986,17 @@ export class PlannedReplicaEndpoint {
       cursor = page.cursor;
     }
   }
-  framesPage(after?: string): Promise<ReplicaFramePage> {
-    return readReplicaFramePage(this.query.bind(this), after);
+  readonly #frameReader = new ReplicaFrameReader();
+  async framesPage(after?: string): Promise<ReplicaFramePage> {
+    const stamp = () =>
+      this.exclusive(async () => {
+        const response = await this.readPrepared({ command: "stamp" });
+        this.access.check();
+        const stamp = response && typeof response === "object" && Reflect.get(response, "token");
+        if (typeof stamp !== "string" || !stamp) throw new Error("手机原生水位无效");
+        return stamp;
+      });
+    return this.#frameReader.read(this.query.bind(this), after, await stamp(), stamp);
   }
   async knownEncodings(encodings: readonly string[]): Promise<readonly string[]> {
     const unique = [...new Set(encodings)];

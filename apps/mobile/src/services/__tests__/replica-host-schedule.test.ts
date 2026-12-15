@@ -23,6 +23,11 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
   const store = await peer();
   const objects = new Map<string, Uint8Array>();
   const compactions: string[] = [];
+  let rejectSigning!: (error: Error) => void;
+  const signing = new Promise<void>((_, reject) => {
+    rejectSigning = reject;
+  });
+  let saving = false;
   let closed = false;
   let online = false;
   planning.open
@@ -31,7 +36,12 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
       await waiting;
       return {
         endpoint: store,
-        flushPageReceipt: () => Promise.resolve(),
+        async flushPageReceipt(reason: string) {
+          if (reason === "suspend") {
+            saving = true;
+            await signing;
+          }
+        },
         get closed() {
           return closed;
         },
@@ -96,6 +106,7 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
       await vi.advanceTimersByTimeAsync(180_000);
       expect(compactions).toEqual([]);
       await host.suspend();
+      expect(saving).toBe(true);
     }
     expect(online).toBe(false);
     if (phase === "核验超时") {
@@ -107,6 +118,10 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
     const suffix = "/events/" + bytesHash(store.frames().at(-1)!) + ".bin";
     expect([...objects.keys()].some(name => name.endsWith(suffix))).toBe(false);
     await host.resume();
+    // 挂起时的签发晚于前台恢复失败，不能撤销恢复后重新确认的离线修改。
+    if (saving) rejectSigning(new Error("REPLICA_PAGES_STALE"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.status.phase).not.toBe("error");
     expect([...objects.keys()].some(name => name.endsWith(suffix))).toBe(true);
     await host.pause();
     expect(closed).toBe(true);
@@ -117,69 +132,74 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
     store.close();
   }
 });
-it("冷启动捕获竞争结束后沿原登记自动上传离线修改，暂停会取消等待中的重开", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  const store = await peer();
-  store.write(db => db.exec("INSERT INTO folders(title)VALUES('local before upgrade')"));
-  const frame = store.frames().at(-1);
-  if (!frame) throw new Error("缺少离线编辑");
-  const event = "/events/" + bytesHash(frame) + ".bin";
-  const remote = new Map<string, Uint8Array>();
-  const busy = new Error("REPLICA_CAPTURE_PENDING");
-  planning.open
-    .mockRejectedValueOnce(busy)
-    .mockRejectedValueOnce(busy)
-    .mockResolvedValueOnce({
-      endpoint: store,
-      closed: false,
-      close: async () => undefined,
-      flushPageReceipt: async () => undefined,
-    });
-  const host = new MobileReplicaHost(
-    {
-      scope: {
-        database: "library",
-        configuration: {
-          sourceId: store.configuration.source,
-          epoch: store.configuration.epoch,
-          actor: store.configuration.actor,
-          generation: "existing",
-          profileHash: store.profile.hash,
-          tables: ["folders"],
+it.each(["REPLICA_CAPTURE_PENDING", "REPLICA_STORAGE_FULL"])(
+  "冷启动 %s 解除后沿原登记自动上传，暂停会取消等待中的重开",
+  async code => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const store = await peer();
+    store.write(db => db.exec("INSERT INTO folders(title)VALUES('local before upgrade')"));
+    const frame = store.frames().at(-1);
+    if (!frame) throw new Error("缺少离线编辑");
+    const event = "/events/" + bytesHash(frame) + ".bin";
+    const remote = new Map<string, Uint8Array>();
+    const busy = new Error(code);
+    planning.open
+      .mockRejectedValueOnce(busy)
+      .mockRejectedValueOnce(busy)
+      .mockResolvedValueOnce({
+        endpoint: store,
+        closed: false,
+        close: async () => undefined,
+        flushPageReceipt: async () => undefined,
+      });
+    const host = new MobileReplicaHost(
+      {
+        scope: {
+          database: "library",
+          configuration: {
+            sourceId: store.configuration.source,
+            epoch: store.configuration.epoch,
+            actor: store.configuration.actor,
+            generation: "existing",
+            profileHash: store.profile.hash,
+            tables: ["folders"],
+          },
+        },
+        schemaRevision: 1,
+        options: { policies: { folders: {} } },
+        async provider() {
+          return {
+            get: async name => remote.get(name),
+            putImmutable: async (name, bytes) => {
+              remote.set(name, bytes.slice());
+            },
+            list: async prefix => ({
+              names: [...remote.keys()].filter(name => name.startsWith(prefix)),
+            }),
+          };
         },
       },
-      schemaRevision: 1,
-      options: { policies: { folders: {} } },
-      async provider() {
-        return {
-          get: async name => remote.get(name),
-          putImmutable: async (name, bytes) => {
-            remote.set(name, bytes.slice());
-          },
-          list: async prefix => ({
-            names: [...remote.keys()].filter(name => name.startsWith(prefix)),
-          }),
-        };
-      },
-    },
-    () => undefined
-  );
-  try {
-    await host.resume();
-    await host.pause();
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(host.status.phase).toBe("stopped");
-    await host.resume();
-    expect(host.status.pendingLocal).toBe(true);
-    await vi.advanceTimersByTimeAsync(5000);
-    await vi.waitFor(() =>
-      expect([...remote.keys()].some(name => name.endsWith(event))).toBe(true)
+      () => undefined
     );
-  } finally {
-    await host.close();
-    store.close();
+    try {
+      await host.resume();
+      await host.pause();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(host.status.phase).toBe("stopped");
+      await host.resume();
+      expect(host.status.pendingLocal).toBe(true);
+      if (code === "REPLICA_STORAGE_FULL") expect(host.status.phase).toBe("error");
+      expect([...remote.keys()].some(name => name.endsWith(event))).toBe(false);
+      await vi.advanceTimersByTimeAsync(5000);
+      await vi.waitFor(() =>
+        expect([...remote.keys()].some(name => name.endsWith(event))).toBe(true)
+      );
+    } finally {
+      await host.close();
+      store.close();
+    }
   }
-});
+);
 
 it("关闭自动同步的冷宿主只读耐久状态，不创建网络会话；暂停和前台恢复不丢本机配置", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });

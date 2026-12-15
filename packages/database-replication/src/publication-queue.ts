@@ -29,28 +29,44 @@ type ReadRow = ((ref: RowReference) => LogicalRow | undefined) & {
 
 /** 同一写入水位只记直接引用，不保留历史正文。每次从原事件重新求完整闭包。 */
 export class PublicationReferences {
-  private readonly links = new Map<string, readonly RowReference[]>();
+  private readonly links = new Map<string, { targets: readonly RowReference[]; size: number }>();
   private remaining = 512 * 1024;
 
   targets(ref: RowReference, read: ReadRow) {
     const key = referenceKey(ref);
     const cached = this.links.get(key);
-    if (cached) return cached;
+    if (cached) return cached.targets;
     const row = read(ref);
     if (!row) return [];
     const targets = Object.values(row.fields).flatMap(field =>
       valueReferences(field.value).map(value => value.target)
     );
     if (this.remaining > 0 && this.links.size < 2048) {
-      this.remaining -=
+      const size =
         key.length + targets.reduce((sum, target) => sum + referenceKey(target).length, 0);
-      if (this.remaining >= 0) this.links.set(key, targets);
+      if (this.remaining >= size) {
+        this.remaining -= size;
+        this.links.set(key, { targets, size });
+      }
     }
     return targets;
   }
   changed(event: ReplicaEvent) {
-    for (const mutation of event.mutations) this.links.delete(referenceKey(mutation.row));
+    for (const mutation of event.mutations) {
+      const key = referenceKey(mutation.row);
+      const cached = this.links.get(key);
+      if (cached) {
+        this.remaining += cached.size;
+        this.links.delete(key);
+      }
+    }
   }
+}
+
+export interface CapturedPublication {
+  readonly eventId: string;
+  readonly metadataOnly: boolean;
+  readonly scopeCount: number;
 }
 
 export interface ReplicaPublicationPolicy {
@@ -63,13 +79,26 @@ export interface ReplicaPublicationPolicy {
     event: ReplicaEvent,
     current: (ref: RowReference) => LogicalRow | undefined
   ): readonly string[];
-  ready(scope: string): boolean;
+  /** 只有最外层事务开始前读取的写入计数才可证明未混入尚能回滚的值。 */
+  ready(scope: string, committedChanges?: bigint): boolean;
   diagnosticScope?(
     scope: string
   ): Pick<ReplicaDiagnosticDetail, "table" | "rowHash" | "documentHash" | "reason" | "step">;
   /** 仅对当前读取事务有效。未提供整体证明时逐个范围核验。 */
   allReceivable?(): boolean;
   receivable?(scope: string): boolean;
+}
+
+export function publicationSnapshot(db: Database.Database, committedChanges?: bigint) {
+  if (!db.inTransaction || (!db.readonly && committedChanges === undefined)) return;
+  const count = db.prepare("SELECT total_changes()").safeIntegers(true).pluck().get();
+  if (!db.readonly && count !== committedChanges) return;
+  return [
+    count,
+    ...["main.data_version", "main.schema_version", "temp.schema_version"].map(pragma =>
+      db.pragma(pragma, { simple: true })
+    ),
+  ].join(":");
 }
 
 export function metadataEvent(policy: ReplicaPublicationPolicy, event: ReplicaEvent): boolean {
@@ -99,10 +128,12 @@ export function referencedPublicationScopes(
         for (const reference of valueReferences(value)) queue.push(reference.target);
   for (let at = 0; at < queue.length; at++) {
     const ref = queue[at];
-    if (!ref || seen.has(referenceKey(ref))) continue;
-    seen.add(referenceKey(ref));
+    if (!ref) continue;
+    const key = referenceKey(ref);
+    if (seen.has(key)) continue;
+    seen.add(key);
     if (ref.table === table) {
-      scopes.add(referenceKey(ref));
+      scopes.add(key);
       continue;
     }
     const index = current[references];
@@ -184,13 +215,30 @@ export interface PublicationFlushResult {
   readonly hasMore: boolean;
 }
 
+export interface PublicationPlan {
+  readonly after: string;
+  readonly ready: readonly ReplicaPublicationGroup[];
+  readonly waiting: string[];
+  readonly failed: { event: string; error: string; members: string[] }[];
+  readonly checkedScopes: number;
+}
+
+interface DiscoveryBudget {
+  members: number;
+  links: number;
+  bytes: number;
+}
+
 /** 等待、依赖和范围与原事件同事务保存；内存仅保留公平轮询位置。 */
 export class ReplicaPublicationQueue {
   private after = "";
   constructor(
     private readonly db: Database.Database,
     private readonly policy: ReplicaPublicationPolicy,
-    private readonly seal: (group: ReplicaPublicationGroup, freshEvent?: string) => void,
+    private readonly seal: (
+      group: ReplicaPublicationGroup,
+      freshEvent?: CapturedPublication
+    ) => void,
     private readonly diagnostics?: ReplicaDiagnostics
   ) {}
 
@@ -224,13 +272,13 @@ export class ReplicaPublicationQueue {
       for (let offset = 0; offset < event.dependencies.length; offset += 256)
         dependencies.run(event.id, JSON.stringify(event.dependencies.slice(offset, offset + 256)));
     }
-    return { metadata, scopeCount: scopes.length };
+    return { eventId: event.id, metadataOnly: metadata, scopeCount: scopes.length };
   }
 
-  private component(seed: string) {
+  private component(seed: string, budget?: DiscoveryBudget) {
     const queue = [seed],
       enqueued = new Set([seed]),
-      members = new Set<string>(),
+      members: string[] = [],
       scopes = new Set<string>();
     const enqueue = (event: string) => {
       if (!enqueued.has(event)) {
@@ -238,60 +286,84 @@ export class ReplicaPublicationQueue {
         queue.push(event);
       }
     };
+    const spend = (value: string) =>
+      !budget || (--budget.links >= 0 && (budget.bytes -= value.length * 2) >= 0);
     const pending = this.db.prepare("SELECT 1 FROM replica_publication_pending WHERE event_id=?");
     const links = this.db.prepare(
-      `SELECT kind,link_key FROM replica_publication_links l WHERE l.event_id=?
-       AND (kind='scope' OR EXISTS(SELECT 1 FROM replica_publication_pending p WHERE p.event_id=l.link_key))`
+      `SELECT kind,link_key FROM replica_publication_links WHERE event_id=?`
     );
-    const reverse = this.db.prepare(
-      "SELECT event_id FROM replica_publication_links WHERE kind=? AND link_key=?"
-    );
+    const reverse = this.db
+      .prepare("SELECT event_id FROM replica_publication_links WHERE kind=? AND link_key=?")
+      .pluck();
     for (let at = 0; at < queue.length; at++) {
       const event = queue[at];
-      if (!event || members.has(event) || !pending.get(event)) continue;
-      members.add(event);
-      for (const link of links.all(event) as { kind: string; link_key: string }[]) {
+      if (!event || !pending.get(event)) continue;
+      if (budget && --budget.members < 0) return;
+      members.push(event);
+      for (const link of links.iterate(event) as Iterable<{ kind: string; link_key: string }>) {
+        if (!spend(link.link_key)) return;
         if (link.kind === "scope") {
           if (!scopes.has(link.link_key)) {
             scopes.add(link.link_key);
-            for (const row of reverse.all("scope", link.link_key) as { event_id: string }[])
-              enqueue(row.event_id);
+            for (const id of reverse.iterate("scope", link.link_key) as Iterable<string>) {
+              if (!spend(id)) return;
+              enqueue(id);
+            }
           }
         } else enqueue(link.link_key);
       }
-      for (const row of reverse.all("dependency", event) as { event_id: string }[])
-        enqueue(row.event_id);
+      for (const id of reverse.iterate("dependency", event) as Iterable<string>) {
+        if (!spend(id)) return;
+        enqueue(id);
+      }
     }
-    return { members: [...members].sort(), scopes: [...scopes].sort() };
+    return { members: members.sort(), scopes: [...scopes].sort() };
   }
 
-  flush(limit = 16, freshEvent?: string, onlyFresh = false) {
-    if (!this.db.inTransaction) throw new Error("复制发布封存必须在原事务中执行");
+  get cursor() {
+    return this.after;
+  }
+
+  prepare(
+    limit: number,
+    after: string,
+    freshEvent?: CapturedPublication,
+    foreground?: "bounded" | "metadata",
+    committedChanges?: bigint
+  ): PublicationPlan {
+    if (!this.db.inTransaction) throw new Error("复制发布检查需要一致快照");
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 64)
       throw new Error("复制封存批次超过预算");
-    // 浏览事件不会解除其他正文的等待。仅封存本次连通分量，不推进后台轮询游标。
-    const page =
-      onlyFresh && freshEvent
-        ? [{ event_id: freshEvent }]
-        : (this.db
-            .prepare(
-              "SELECT event_id FROM replica_publication_pending WHERE event_id>? ORDER BY event_id LIMIT ?"
-            )
-            .all(this.after, limit + 1) as { event_id: string }[]);
-    const sealed: string[] = [],
+    const budget = foreground && { members: 64, links: 256, bytes: 256 * 1024 };
+    const page = freshEvent
+      ? [{ event_id: freshEvent.eventId }]
+      : (this.db
+          .prepare(
+            "SELECT event_id FROM replica_publication_pending WHERE event_id>? ORDER BY event_id LIMIT ?"
+          )
+          .all(after, limit + 1) as { event_id: string }[]);
+    const ready: ReplicaPublicationGroup[] = [],
       waiting: string[] = [],
-      failed: { event: string; error: string }[] = [],
+      failed: PublicationPlan["failed"] = [],
       seen = new Set<string>();
     let checkedScopes = 0;
     for (const seed of page.slice(0, limit)) {
       if (seen.has(seed.event_id)) continue;
-      const component = this.component(seed.event_id);
+      const component =
+        foreground === "metadata" && freshEvent?.scopeCount
+          ? undefined
+          : this.component(seed.event_id, budget);
+      // 超限分量整体留给传输轮次，不拿不完整的边集作封存依据。
+      if (!component || (foreground === "metadata" && component.scopes.length)) {
+        waiting.push(seed.event_id);
+        break;
+      }
       for (const member of component.members) seen.add(member);
       if (!component.members.length) continue;
       try {
         const blocked = component.scopes.find(scope => {
           checkedScopes++;
-          return !this.policy.ready(scope);
+          return !this.policy.ready(scope, committedChanges);
         });
         if (blocked !== undefined) {
           waiting.push(...component.members);
@@ -314,28 +386,71 @@ export class ReplicaPublicationQueue {
           id: `publication:${createHash("sha256").update(canonicalJson(component.members)).digest("hex")}`,
           events: component.members,
         };
+        ready.push(group);
+      } catch (error) {
+        failed.push({
+          event: seed.event_id,
+          error: error instanceof Error ? error.message : String(error),
+          members: component.members,
+        });
+      }
+    }
+    return {
+      after: !freshEvent && page.length > limit ? page[limit - 1].event_id : "",
+      ready,
+      waiting,
+      failed,
+      checkedScopes,
+    };
+  }
+
+  flush(limit = 16, freshEvent?: CapturedPublication, foreground?: "bounded" | "metadata") {
+    return this.install(this.prepare(limit, this.after, freshEvent, foreground), freshEvent);
+  }
+
+  install(plan: PublicationPlan, freshEvent?: CapturedPublication) {
+    if (!this.db.inTransaction) throw new Error("复制发布封存必须在原事务中执行");
+    const sealed: string[] = [],
+      failed: { event: string; error: string }[] = [];
+    const recordFailure = (event: string, error: string, members: readonly string[]) => {
+      this.db
+        .prepare(
+          "UPDATE replica_publication_pending SET detail=? WHERE event_id IN (SELECT value FROM json_each(?)) AND detail IS NOT ?"
+        )
+        .run(error, JSON.stringify(members), error);
+      failed.push({ event, error });
+    };
+    for (const item of plan.failed) recordFailure(item.event, item.error, item.members);
+    for (const group of plan.ready) {
+      try {
         this.db.transaction(() => {
           this.seal(group, freshEvent);
-          const remove = this.db.prepare(
-            "DELETE FROM replica_publication_pending WHERE event_id=?"
-          );
-          for (const member of component.members) remove.run(member);
+          this.db
+            .prepare(
+              "DELETE FROM replica_publication_pending WHERE event_id IN (SELECT event_id FROM replica_publication_members WHERE publication_id=?)"
+            )
+            .run(group.id);
         })();
         sealed.push(group.id);
       } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        const record = this.db.prepare(
-          "UPDATE replica_publication_pending SET detail=? WHERE event_id=?"
+        recordFailure(
+          group.events[0],
+          error instanceof Error ? error.message : String(error),
+          group.events
         );
-        for (const member of component.members) record.run(detail, member);
-        failed.push({ event: seed.event_id, error: detail });
       }
     }
-    const hasMore = page.length > limit;
-    if (!onlyFresh) this.after = hasMore ? (page[limit - 1]?.event_id ?? "") : "";
+    if (!freshEvent) this.after = plan.after;
     const pending = Boolean(
       this.db.prepare("SELECT 1 FROM replica_publication_pending LIMIT 1").get()
     );
-    return { sealed, waiting, failed, hasMore, pending, checkedScopes };
+    return {
+      sealed,
+      waiting: plan.waiting,
+      failed,
+      hasMore: !!plan.after,
+      pending,
+      checkedScopes: plan.checkedScopes,
+    };
   }
 }

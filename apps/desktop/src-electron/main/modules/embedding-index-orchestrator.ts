@@ -119,7 +119,7 @@ class EmbeddingIndexOrchestrator implements Module {
   }
 
   async init() {
-    onReplicaTablesChanged(MAIN_CONTENT_SOURCE_TABLES, dbName => {
+    onReplicaTablesChanged(MAIN_CONTENT_SOURCE_TABLES, (dbName, _tables, contentIds) => {
       this.reconcileChain = this.reconcileChain
         .then(async () => {
           if (!databaseModule.getDatabase(dbName)) return;
@@ -135,6 +135,7 @@ class EmbeddingIndexOrchestrator implements Module {
             fingerprintChanged: false,
             autoIndex: config.provider === "local",
             reason: "replica_committed",
+            contentIds: contentIds && [...contentIds],
           });
         })
         .catch(error => log.error("[EmbeddingIndexOrchestrator] Replica reconcile failed:", error));

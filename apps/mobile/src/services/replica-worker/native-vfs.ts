@@ -17,6 +17,7 @@ export type FileCall = (request: FileRequest, bytes?: Uint8Array) => Uint8Array;
 const blockBytes = 32 * 1024;
 const cacheBlocks = (2 * 1024 * 1024) / blockBytes;
 const readAheadBlocks = (256 * 1024) / blockBytes;
+const writeBlocks = (512 * 1024) / blockBytes;
 const decode = new TextDecoder();
 export function allocate(call: FileCall, purpose: "plan" | "changes" | "page") {
   const id = decode.decode(call({ op: "create", purpose }));
@@ -62,11 +63,32 @@ class PlanningFile {
   ) {}
   private save(at: number, block: Block) {
     if (block.start >= block.end) return;
-    const bytes = block.bytes.subarray(block.start, block.end);
+    // 只合并连续脏区。整个区间写成前不清标记，短写或空间不足仍可保留原字节。
+    const dirty = [block];
+    let end = block.end;
+    while (end === dirty.length * blockBytes && dirty.length < writeBlocks) {
+      const next = this.blocks.get(at + end);
+      if (!next || next.start !== 0 || !next.end) break;
+      dirty.push(next);
+      end += next.end;
+    }
+    const bytes =
+      dirty.length === 1
+        ? block.bytes.subarray(block.start, block.end)
+        : new Uint8Array(end - block.start);
+    if (dirty.length > 1) {
+      let offset = 0;
+      for (const part of dirty) {
+        bytes.set(part.bytes.subarray(part.start, part.end), offset);
+        offset += part.end - part.start;
+      }
+    }
     this.call({ op: "write", id: this.id, offset: at + block.start }, bytes);
-    this.persisted = Math.max(this.persisted, at + block.end);
-    block.start = blockBytes;
-    block.end = 0;
+    this.persisted = Math.max(this.persisted, at + end);
+    for (const part of dirty) {
+      part.start = blockBytes;
+      part.end = 0;
+    }
   }
   append(bytes: Uint8Array) {
     this.call({ op: "write", id: this.id, offset: this.size }, bytes);

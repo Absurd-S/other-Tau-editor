@@ -105,6 +105,7 @@ const steps = [
   "worker-open",
   "fact-receipt",
   "fact-audit",
+  "fact-mirror",
   "capture-queue",
   "capture-wait",
   "round-setup",
@@ -226,7 +227,22 @@ export interface ReplicaDiagnosticDetail {
   readonly businessMs?: number;
   readonly admissionMs?: number;
   readonly publicationMs?: number;
+  readonly threadId?: number;
   readonly observedRows?: number;
+  readonly decodedRows?: number;
+  readonly decodedRowBytes?: number;
+  readonly replayRetainedBytes?: number;
+  readonly resourceStateReplays?: number;
+  readonly sessionCaptureBytes?: number;
+  readonly replayReloads?: number;
+  readonly decodedEvents?: number;
+  readonly decodedEventBytes?: number;
+  readonly admissionRows?: number;
+  readonly admissionReads?: number;
+  readonly fullOwnerScans?: number;
+  readonly referenceScans?: number;
+  readonly referenceRows?: number;
+  readonly cancelledBytes?: number;
   readonly dependencyCount?: number;
   readonly scopeCount?: number;
   readonly checkedScopes?: number;
@@ -535,6 +551,8 @@ const reasons = new Set([
   "receipt-error",
   "publication-replay",
   "facts-unverified",
+  "planner-queue-budget",
+  "planner-reset",
   "missing-mirror",
   "schema-changed",
   "external-commit",
@@ -707,6 +725,40 @@ export function rememberReplicaDiagnosticContext(key: string, value: unknown): v
 export function replicaDiagnosticContext(key: string): ReplicaDiagnosticContext | undefined {
   return viewContexts.get(key);
 }
+// 同一物理连接上的同步阶段取差值。只记录数量与字节，不保存地址、字段和输入内容。
+const emptyWork = {
+  decodedRows: 0,
+  decodedRowBytes: 0,
+  replayRetainedBytes: 0,
+  resourceStateReplays: 0,
+  sessionCaptureBytes: 0,
+  replayReloads: 0,
+  decodedEvents: 0,
+  decodedEventBytes: 0,
+  admissionRows: 0,
+  admissionReads: 0,
+  fullOwnerScans: 0,
+  referenceScans: 0,
+  referenceRows: 0,
+};
+const workByDatabase = new WeakMap<object, typeof emptyWork>();
+export function replicaWork(db: object) {
+  let work = workByDatabase.get(db);
+  if (!work) {
+    work = { ...emptyWork };
+    workByDatabase.set(db, work);
+  }
+  return work;
+}
+export function measureReplicaWork(db: object) {
+  const work = replicaWork(db);
+  const start = { ...work };
+  return () => {
+    const delta = { ...work };
+    for (const key of Object.keys(start) as (keyof typeof start)[]) delta[key] -= start[key];
+    return delta;
+  };
+}
 const databaseTraces = new WeakMap<
   object,
   { trace: ReplicaDiagnostics; role: "source" | "candidate" }
@@ -755,7 +807,22 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "businessMs",
     "admissionMs",
     "publicationMs",
+    "threadId",
     "observedRows",
+    "decodedRows",
+    "decodedRowBytes",
+    "replayRetainedBytes",
+    "resourceStateReplays",
+    "sessionCaptureBytes",
+    "replayReloads",
+    "decodedEvents",
+    "decodedEventBytes",
+    "admissionRows",
+    "admissionReads",
+    "fullOwnerScans",
+    "referenceScans",
+    "referenceRows",
+    "cancelledBytes",
     "dependencyCount",
     "scopeCount",
     "checkedScopes",
@@ -1014,6 +1081,8 @@ export class ReplicaDiagnostics {
 }
 
 export interface ReplicaDiagnosticState {
+  readonly sampledAt?: number;
+  readonly omitted?: "query-capacity";
   readonly registered: boolean;
   readonly revision?: string;
   readonly sequence?: string;
@@ -1066,7 +1135,12 @@ export function replicaDiagnosticStateSql(tables: ReadonlySet<string>): string {
       );
   if (tables.has("replica_events"))
     selects.push(
-      "SELECT 'watermark' kind,actor name,sequence value FROM (SELECT actor,CAST(max(sequence) AS TEXT) sequence FROM replica_events GROUP BY actor ORDER BY actor LIMIT 129)"
+      `SELECT 'watermark' kind, actor name, CAST((SELECT max(sequence) FROM replica_events e WHERE e.actor=a.actor) AS TEXT) value
+       FROM (WITH RECURSIVE actors(actor) AS (
+         SELECT min(actor) FROM replica_events
+         UNION ALL SELECT (SELECT min(e.actor) FROM replica_events e WHERE e.actor>a.actor)
+           FROM actors a WHERE a.actor IS NOT NULL LIMIT 129
+       ) SELECT actor FROM actors WHERE actor IS NOT NULL ORDER BY actor) a`
     );
   return selects.length ? selects.join(" UNION ALL ") : "SELECT '' kind,'' name,'' value WHERE 0";
 }
@@ -1127,6 +1201,28 @@ export function readReplicaDiagnosticState(db: Database.Database): ReplicaDiagno
     (db.prepare(replicaDiagnosticCatalogSql).all() as { name: string }[]).map(row => row.name)
   );
   return decodeReplicaDiagnosticState(db.prepare(replicaDiagnosticStateSql(tables)).all());
+}
+
+/** 原生查询达到预算时仍保留当次修订，不能把缺失的队列或水位报告为零。 */
+export async function sampleReplicaDiagnosticState(
+  query: (sql: string) => Promise<readonly Record<string, unknown>[]>
+): Promise<ReplicaDiagnosticState> {
+  const tables = new Set((await query(replicaDiagnosticCatalogSql)).map(row => String(row.name)));
+  const sampledAt = Date.now();
+  try {
+    return {
+      ...decodeReplicaDiagnosticState(await query(replicaDiagnosticStateSql(tables))),
+      sampledAt,
+    };
+  } catch (error) {
+    if (!String(error).includes("REPLICA_QUERY_CAPACITY")) throw error;
+    const minimal = new Set(tables.has("replica_state") ? ["replica_state"] : []);
+    return {
+      ...decodeReplicaDiagnosticState(await query(replicaDiagnosticStateSql(minimal))),
+      sampledAt: Date.now(),
+      omitted: "query-capacity",
+    };
+  }
 }
 
 export interface ReplicaDiagnosticSummary {

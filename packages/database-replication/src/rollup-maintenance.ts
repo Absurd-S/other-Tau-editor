@@ -122,6 +122,7 @@ export class ReplicaRollupMaintenance {
   private retryAfter = -Infinity;
   private failures = 0;
   private generation: number | undefined;
+  private belowLimit?: { stamp: string; witness?: string };
   private async measure<T>(
     step: "rollup-snapshot" | "rollup-verify" | "rollup-adopt" | "rollup-prune",
     operation: () => Promise<T>
@@ -155,31 +156,51 @@ export class ReplicaRollupMaintenance {
     private readonly limits = { events: 5000, bytes: 32 * 1024 * 1024, intervalMs: 60000 }
   ) {}
 
-  private due(witness?: ReplicaRollupWitness): boolean {
+  private due(
+    stamp: string,
+    applied: Readonly<Record<string, string>>,
+    witness?: ReplicaRollupWitness
+  ): boolean {
+    if (this.belowLimit?.stamp === stamp && this.belowLimit.witness === witness?.id) return false;
     const manifest = witness
       ? (JSON.parse(witness.manifest) as VerifiedReplicaRollup["manifest"])
       : undefined;
     if (manifest && manifest.current.profile !== this.source.profile.hash) return true;
-    let count = 0,
-      bytes = 0;
-    const query = this.source.driver.db.prepare(
-      `SELECT count(*) AS count,COALESCE(sum(${packetLengthSql("payload")}),0) AS bytes FROM replica_events WHERE actor=? AND sequence>?`
-    );
-    for (const actor of Object.keys(this.source.peerPosition().applied)) {
-      const row = query.get(actor, BigInt(manifest?.covered[actor] ?? "0")) as {
-        count: bigint;
-        bytes: bigint;
-      };
-      count += Number(row.count);
-      bytes += Number(row.bytes);
+    // 只有已结算的连续水位可按序号差计数。达到条数门槛后不再读取原包。
+    const ranges = [];
+    let count = 0;
+    for (const [actor, sequence] of Object.entries(applied)) {
+      const floor = BigInt(
+        manifest && Object.hasOwn(manifest.covered, actor) ? manifest.covered[actor] : "0"
+      );
+      const last = BigInt(sequence);
+      if (last <= floor) continue;
+      count += Number(last - floor);
+      if (count >= this.limits.events) return true;
+      ranges.push({ actor, floor, last });
     }
-    return count >= this.limits.events || bytes >= this.limits.bytes;
+    if (ranges.length) {
+      const query = this.source.driver.db
+        .prepare(
+          `SELECT COALESCE(sum(${packetLengthSql("payload")}),0) FROM replica_events WHERE actor=? AND sequence>? AND sequence<=?`
+        )
+        .pluck();
+      let bytes = 0;
+      for (const { actor, floor, last } of ranges) {
+        bytes += Number(query.get(actor, floor, last));
+        if (bytes >= this.limits.bytes) return true;
+      }
+    }
+    this.belowLimit = { stamp, witness: witness?.id };
+    return false;
   }
 
   private async barrier(
     context: ReplicaMaintenanceContext,
     rollup: VerifiedReplicaRollup
   ): Promise<boolean> {
+    context.check();
+    await this.source.preparePeerHorizon();
     context.check();
     const position = this.source.peerPosition(),
       peers = await context.peers();
@@ -331,17 +352,24 @@ export class ReplicaRollupMaintenance {
       this.pruned = undefined;
       this.deletionUnavailable = false;
       this.inspected = -Infinity;
+      this.belowLimit = undefined;
       this.retryAfter = -Infinity;
       this.failures = 0;
     }
+    const now = Date.now();
     if (
+      now < this.retryAfter ||
+      now - this.inspected < this.limits.intervalMs ||
       this.source.protocolEpoch === undefined ||
       this.source.protocolEpoch < 1 ||
-      !this.source.peerPosition().settled
+      context.shouldYield?.()
     )
       return;
-    const now = Date.now();
-    if (now < this.retryAfter || now - this.inspected < this.limits.intervalMs) return;
+    await this.source.preparePeerHorizon();
+    context.check();
+    const stamp = this.source.driver.stamp();
+    const position = this.source.peerPosition();
+    if (!position.settled) return;
     this.inspected = now;
     try {
       context.check();
@@ -350,14 +378,23 @@ export class ReplicaRollupMaintenance {
       const missing =
         receipt &&
         !(await this.provider.get(`${replicaRollupObjectRoot(scope)}manifests/${receipt.id}.json`));
+      context.check();
+      if (context.shouldYield?.() || this.source.driver.stamp() !== stamp) return;
+      const merge =
+        context.rollupUnion !== undefined &&
+        replicaVectorCovers(position.applied, context.rollupUnion);
+      const due = merge || Boolean(missing) || this.due(stamp, position.applied, receipt);
+      if (
+        !due &&
+        receipt &&
+        this.verified === receipt.id &&
+        (this.pruned === receipt.id || this.deletionUnavailable || !this.provider.deleteObjects)
+      )
+        return;
       let rollup =
         receipt && !missing
           ? await readReplicaRollup(this.provider, { ...scope, id: receipt.id })
           : undefined;
-      const merge =
-        context.rollupUnion !== undefined &&
-        replicaVectorCovers(this.source.peerPosition().applied, context.rollupUnion);
-      const due = merge || Boolean(missing) || this.due(receipt);
       if (due || (receipt && this.verified !== receipt.id)) {
         if (
           !due &&

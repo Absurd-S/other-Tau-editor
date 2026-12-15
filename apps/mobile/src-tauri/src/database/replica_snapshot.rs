@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -20,6 +21,14 @@ const PART_BYTES: usize = 512 * 1024;
 const FAILURE: &str = "REPLICA_SNAPSHOT_FAILED: 规划快照不可用，原资料与队列保留";
 
 pub(super) fn copy_snapshot_pages(db: &Connection, destination: &Connection) -> Result<(), String> {
+    copy_pages(db, destination, &AtomicBool::new(false))
+}
+
+fn copy_pages(
+    db: &Connection,
+    destination: &Connection,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
     if db.is_autocommit() {
         return Err(FAILURE.into());
     }
@@ -36,12 +45,18 @@ pub(super) fn copy_snapshot_pages(db: &Connection, destination: &Connection) -> 
         return Err(FAILURE.into());
     }
     let status = loop {
+        if cancelled.load(Ordering::Relaxed) {
+            break ffi::SQLITE_INTERRUPT;
+        }
         let status = unsafe { ffi::sqlite3_backup_step(backup, 128) };
         if status != ffi::SQLITE_OK {
             break status;
         }
     };
     let finish = unsafe { ffi::sqlite3_backup_finish(backup) };
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("REPLICA_SNAPSHOT_CANCELLED: 规划已关闭".into());
+    }
     if status != ffi::SQLITE_DONE || finish != ffi::SQLITE_OK {
         return Err(FAILURE.into());
     }
@@ -73,7 +88,7 @@ impl Drop for SnapshotFile {
     }
 }
 impl SnapshotFile {
-    fn freeze(db: &Connection, directory: &Path) -> Result<Self, String> {
+    fn freeze(db: &Connection, directory: &Path, cancelled: &AtomicBool) -> Result<Self, String> {
         if db.is_autocommit() {
             return Err("REPLICA_SNAPSHOT_INVALID: 快照要求一致性读取事务".into());
         }
@@ -105,7 +120,7 @@ impl SnapshotFile {
             destination
                 .execute_batch("PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF")
                 .map_err(|_| FAILURE)?;
-            copy_snapshot_pages(db, &destination)?;
+            copy_pages(db, &destination, cancelled)?;
         }
         if replica_commit::token(db)? != snapshot.stamp {
             return Err(FAILURE.into());
@@ -121,12 +136,15 @@ impl SnapshotFile {
         snapshot.file = Some(file);
         Ok(snapshot)
     }
-    fn seal(&mut self) -> Result<(), String> {
+    fn seal(&mut self, cancelled: &AtomicBool) -> Result<(), String> {
         let file = self.file.as_mut().ok_or(FAILURE)?;
         file.seek(SeekFrom::Start(0)).map_err(|_| FAILURE)?;
         let mut hash = Sha256::new();
         let mut buffer = vec![0; PART_BYTES];
         loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("REPLICA_SNAPSHOT_CANCELLED: 规划已关闭".into());
+            }
             let length = file.read(&mut buffer).map_err(|_| FAILURE)?;
             if length == 0 {
                 break;
@@ -153,11 +171,18 @@ struct OwnedSnapshot {
     scope: CaptureScope,
     purpose: SnapshotPurpose,
     snapshot: Arc<Mutex<SnapshotFile>>,
+    cancelled: Arc<AtomicBool>,
     cache: Option<Connection>,
     main_stamp: String,
 }
+impl Drop for OwnedSnapshot {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
 #[derive(Default)]
 struct Snapshots {
+    freezing: BTreeMap<String, (CaptureScope, Arc<AtomicBool>)>,
     files: BTreeMap<String, OwnedSnapshot>,
     roots: HashSet<PathBuf>,
 }
@@ -303,6 +328,11 @@ pub(crate) fn release(input: &ReleaseRequest) -> Result<(), String> {
         }
         state.files.remove(id);
     } else {
+        for (scope, cancelled) in state.freezing.values() {
+            if owns(scope, &input.scope) {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        }
         state
             .files
             .retain(|_, owned| !owns(&owned.scope, &input.scope));
@@ -324,7 +354,7 @@ pub(crate) fn open_material(
 ) -> Result<Value, String> {
     let tx = db.unchecked_transaction().map_err(|_| FAILURE)?;
     let stamp = replica_commit::token(&tx)?;
-    open_pinned(&tx, input, directory, cache, stamp)
+    open_pinned(&tx, input, directory, cache, stamp, || {})
 }
 
 // 水位包含连接身份。独立连接先固定读取版本，安装仍须用原业务连接的水位。
@@ -348,6 +378,7 @@ fn open_pinned(
     directory: &Path,
     cache: Option<Connection>,
     main_stamp: String,
+    release_cache: impl FnOnce(),
 ) -> Result<Value, String> {
     if cache.is_some() != matches!(input.purpose, SnapshotPurpose::Retention) {
         return Err("REPLICA_SNAPSHOT_INVALID: 缓存用途不符".into());
@@ -372,7 +403,7 @@ fn open_pinned(
         }
     }
     let mut state = snapshots()?;
-    if state.files.len() >= 2 {
+    if state.files.len() + state.freezing.len() >= 2 {
         return Err("REPLICA_SNAPSHOT_CAPACITY: 原规划快照尚未释放".into());
     }
     if !state.roots.contains(directory) {
@@ -397,15 +428,33 @@ fn open_pinned(
         }
         state.roots.insert(directory.to_owned());
     }
-    let snapshot = if let Some(cache) = &cache {
-        let cache_tx = cache.unchecked_transaction().map_err(|_| FAILURE)?;
-        SnapshotFile::freeze(&cache_tx, directory)?
-    } else {
-        let mut snapshot = SnapshotFile::freeze(tx, directory)?;
-        snapshot.stamp = main_stamp.clone();
-        snapshot
-    };
     let id = uuid::Uuid::new_v4().to_string();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    state
+        .freezing
+        .insert(id.clone(), (input.scope.clone(), Arc::clone(&cancelled)));
+    drop(state);
+    // 占用容量但不持有登记锁，关闭同一作用域可中止正在复制的文件。
+    let frozen = (|| {
+        if let Some(cache) = &cache {
+            let cache_tx = cache.unchecked_transaction().map_err(|_| FAILURE)?;
+            cache_tx
+                .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |_| Ok(()))
+                .map_err(|_| FAILURE)?;
+            release_cache();
+            SnapshotFile::freeze(&cache_tx, directory, &cancelled)
+        } else {
+            let mut snapshot = SnapshotFile::freeze(tx, directory, &cancelled)?;
+            snapshot.stamp = main_stamp.clone();
+            Ok(snapshot)
+        }
+    })();
+    let mut state = snapshots()?;
+    state.freezing.remove(&id);
+    let snapshot = frozen?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("REPLICA_SNAPSHOT_CANCELLED: 规划已关闭".into());
+    }
     let result = json!({"status":"snapshot","id":id,"stamp":snapshot.stamp,"mainStamp":main_stamp,"bytes":snapshot.bytes,"sha256":snapshot.sha256});
     state.files.insert(
         id,
@@ -413,6 +462,7 @@ fn open_pinned(
             scope: input.scope.clone(),
             purpose: input.purpose,
             snapshot: Arc::new(Mutex::new(snapshot)),
+            cancelled,
             cache,
             main_stamp,
         },
@@ -438,10 +488,14 @@ pub(crate) fn seal(mut result: Value) -> Result<Value, String> {
         return Ok(result);
     }
     let id = result["id"].as_str().ok_or(FAILURE)?.to_owned();
-    let (file, purpose) = {
+    let (file, purpose, cancelled) = {
         let state = snapshots()?;
         let owned = state.files.get(&id).ok_or(FAILURE)?;
-        (Arc::clone(&owned.snapshot), owned.purpose)
+        (
+            Arc::clone(&owned.snapshot),
+            owned.purpose,
+            Arc::clone(&owned.cancelled),
+        )
     };
     let mut snapshot = file.lock().map_err(|_| FAILURE)?;
     let sealed = (|| {
@@ -473,7 +527,7 @@ pub(crate) fn seal(mut result: Value) -> Result<Value, String> {
                 .map_err(|_| FAILURE)?
                 .len();
         }
-        snapshot.seal()
+        snapshot.seal(&cancelled)
     })();
     if let Err(error) = sealed {
         drop(snapshot);
@@ -482,6 +536,10 @@ pub(crate) fn seal(mut result: Value) -> Result<Value, String> {
     }
     result["sha256"] = json!(snapshot.sha256);
     result["bytes"] = json!(snapshot.bytes);
+    drop(snapshot);
+    if !snapshots()?.files.contains_key(&id) {
+        return Err("REPLICA_SNAPSHOT_CANCELLED: 规划已关闭".into());
+    }
     Ok(result)
 }
 
@@ -537,7 +595,7 @@ pub async fn replica_snapshot_open(
             .map_err(|_| FAILURE)?
             .join("replica-planning");
         // 缓存写入沿缓存→主库取锁，检查沿同一顺序，冻结后不保留读事务。
-        let _cache_lock = if matches!(payload.purpose, SnapshotPurpose::Retention) {
+        let cache_lock = if matches!(payload.purpose, SnapshotPurpose::Retention) {
             Some(
                 crate::collaboration::CACHE_WRITE_LOCK
                     .lock()
@@ -563,11 +621,11 @@ pub async fn replica_snapshot_open(
             opened["receipt"] = json!(true);
             return Ok(opened);
         } else {
-            let result = open_material(&db, &payload, &directory, cache)?;
+            let reader = pages::open_reader(&db)?;
+            let (tx, stamp) = pin_reader(&db, &reader, &payload.scope)?;
             drop(db);
-            result
+            open_pinned(&tx, &payload, &directory, cache, stamp, || drop(cache_lock))?
         };
-        drop(_cache_lock);
         seal(result)
     })
     .await
@@ -735,10 +793,11 @@ mod tests {
         let source = Connection::open_with_flags(&input, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let started = std::time::Instant::now();
         let tx = source.unchecked_transaction().unwrap();
-        let mut snapshot = SnapshotFile::freeze(&tx, &directory.join("cache")).unwrap();
+        let mut snapshot =
+            SnapshotFile::freeze(&tx, &directory.join("cache"), &AtomicBool::new(false)).unwrap();
         let freeze_ms = started.elapsed().as_secs_f64() * 1000.0;
         drop(tx);
-        snapshot.seal().unwrap();
+        snapshot.seal(&AtomicBool::new(false)).unwrap();
         let copy =
             Connection::open_with_flags(&snapshot.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let before = fingerprints(&source);
@@ -783,14 +842,14 @@ mod tests {
         source.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE facts(id INTEGER PRIMARY KEY,value TEXT,wide INTEGER,real REAL,bytes BLOB);INSERT INTO facts VALUES(1,CAST(x'610062FF' AS TEXT),9223372036854775807,1.25,x'00FF')").unwrap();
         source.pragma_update(None, "schema_version", 79).unwrap();
         let tx = source.unchecked_transaction().unwrap();
-        let mut snapshot = SnapshotFile::freeze(&tx, &directory).unwrap();
+        let mut snapshot = SnapshotFile::freeze(&tx, &directory, &AtomicBool::new(false)).unwrap();
         let path = snapshot.path.clone();
         let old_stamp = snapshot.stamp.clone();
         drop(tx);
         source
             .execute("INSERT INTO facts(id,value) VALUES(2,'later')", [])
             .unwrap();
-        snapshot.seal().unwrap();
+        snapshot.seal(&AtomicBool::new(false)).unwrap();
         assert_ne!(replica_commit::token(&source).unwrap(), old_stamp);
         let copy = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         assert_eq!(
@@ -911,6 +970,8 @@ mod tests {
         let advanced = run(request(&opened, "today", true));
         let checked = run(request(&opened, "today", false));
         assert_eq!(advanced["status"], "saved");
+        assert_eq!(advanced["fullScan"], false);
+        assert_eq!(advanced["rootPages"], opened["pages"]);
         assert_eq!(checked["status"], "hit");
         assert!(advanced["bytes"].as_u64().unwrap() < checked["bytes"].as_u64().unwrap());
         db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
@@ -1072,6 +1133,8 @@ mod tests {
             .find(|p| p.extension().is_some())
             .unwrap();
         let saved = fs::read(&evidence).unwrap();
+        fs::remove_file(&evidence).unwrap();
+        assert_eq!(read()["status"], "miss");
         fs::write(&evidence, b"{").unwrap();
         assert_eq!(read()["status"], "miss");
         fs::write(&evidence, saved).unwrap();
@@ -1128,6 +1191,24 @@ mod tests {
             .unwrap();
         let bytes = pages::read("main", id, root, 1).unwrap();
         assert!(bytes.windows(6).any(|part| part == b"in wal"));
+        // 一份观察取页时，其他库不应被误判为正在接收，第二份观察也能独立读取新水位。
+        let newer = pages::open(&active, &request, "main").unwrap();
+        let newer_id = newer["id"].as_str().unwrap();
+        pages::during_read(id, || {
+            assert!(pages::receiving(&scope.database));
+            assert!(!pages::receiving("unrelated.db"));
+            assert!(!pages::planning(&scope.database, "another-generation"));
+            assert!(pages::read("main", newer_id, root, 1)
+                .unwrap()
+                .windows(5)
+                .any(|part| part == b"newer"));
+        });
+        release(&ReleaseRequest {
+            scope: scope.clone(),
+            id: Some(newer_id.to_owned()),
+        })
+        .unwrap();
+        assert!(pages::read("main", newer_id, root, 1).is_err());
         let scatter = |owner, numbers: &[u32]| {
             pages::respond(
                 owner,
@@ -1218,7 +1299,7 @@ mod tests {
             .unwrap();
         let active = Connection::open(&path).unwrap();
         active.execute_batch("PRAGMA journal_mode=WAL;UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)").unwrap();
-        let reader = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let reader = pages::open_reader(&active).unwrap();
         let before = replica_commit::token(&active).unwrap();
         let (tx, stamp) = pin_reader(&active, &reader, &scope).unwrap();
         let write = super::super::capture::transaction(&active).unwrap();
@@ -1233,6 +1314,7 @@ mod tests {
             &directory,
             None,
             stamp,
+            || {},
         )
         .unwrap();
         drop(tx);
@@ -1406,6 +1488,30 @@ mod tests {
             scope: scope.clone(),
             purpose: SnapshotPurpose::Retention,
         };
+        // 同作用域在两份读快照固定后关闭时不能登记半份文件，也不能占用重试容量。
+        let stamp = replica_commit::token(&db).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        let root = directory.join("snapshots");
+        let cancelled = open_pinned(
+            &tx,
+            &input,
+            &root,
+            Some(Connection::open(&path).unwrap()),
+            stamp,
+            || {
+                release(&ReleaseRequest {
+                    scope: scope.clone(),
+                    id: None,
+                })
+                .unwrap()
+            },
+        );
+        drop(tx);
+        assert!(cancelled
+            .unwrap_err()
+            .contains("REPLICA_SNAPSHOT_CANCELLED"));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        assert!(snapshots().unwrap().freezing.is_empty());
         let result =
             seal(open_material(&db, &input, &directory.join("snapshots"), Some(cache)).unwrap())
                 .unwrap();
@@ -1740,11 +1846,11 @@ mod tests {
             .unwrap();
         let directory =
             std::env::temp_dir().join(format!("tau-snapshot-failure-{}", uuid::Uuid::new_v4()));
-        assert!(SnapshotFile::freeze(&source, &directory).is_err());
+        assert!(SnapshotFile::freeze(&source, &directory, &AtomicBool::new(false)).is_err());
         assert!(!directory.exists());
         fs::write(&directory, b"keep").unwrap();
         let tx = source.unchecked_transaction().unwrap();
-        assert!(SnapshotFile::freeze(&tx, &directory).is_err());
+        assert!(SnapshotFile::freeze(&tx, &directory, &AtomicBool::new(false)).is_err());
         assert_eq!(
             tx.query_row("SELECT id FROM facts", [], |row| row.get::<_, i64>(0))
                 .unwrap(),

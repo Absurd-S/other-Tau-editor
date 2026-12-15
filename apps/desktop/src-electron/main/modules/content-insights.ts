@@ -10,7 +10,9 @@
  */
 
 import { createScopedModelTaskIdentity } from "@tau/ai/model-request";
+import { isDeepStrictEqual } from "node:util";
 import type Database from "better-sqlite3";
+import { prepareReplicaWrite } from "./database-replication/managed";
 import { BrowserWindow, ipcMain } from "electron";
 import log from "electron-log";
 import type { Descendant } from "slate";
@@ -376,6 +378,7 @@ export async function analyzeContent(
   if (!self) throw new Error("内容不存在");
   const plain = contentPlainText(self.content);
   if (!plain.trim()) throw new Error("正文还没有文字");
+  const previous = ContentAiInsightsTable.get(mainDb, self.contentId);
   const { candidates, linkedKeys, notes } = findCandidates(mainDb, indexDb, self, options);
   onPhase({ contentId: self.contentId, phase: "candidates", candidates: candidates.length, notes });
 
@@ -451,6 +454,18 @@ export async function analyzeContent(
     })),
     candidates: candidates.length,
   };
+  const preparation = prepareReplicaWrite(mainDb);
+  if (preparation) await preparation;
+  signal?.throwIfAborted();
+  const current = selfOf(mainDb, ref);
+  if (
+    !current ||
+    current.contentId !== self.contentId ||
+    current.title !== self.title ||
+    contentPlainText(current.content) !== plain ||
+    !isDeepStrictEqual(ContentAiInsightsTable.get(mainDb, self.contentId), previous)
+  )
+    throw new DOMException("正文或洞见已变化", "AbortError");
   const row = ContentAiInsightsTable.save(
     mainDb,
     {

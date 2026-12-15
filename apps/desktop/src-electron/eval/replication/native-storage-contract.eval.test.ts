@@ -66,6 +66,7 @@ it.runIf(process.env.TAU_NATIVE_STORAGE_CONTRACT === "1")(
               new Promise<{
                 events: string[];
                 opens: number;
+                sequentialWrites?: number;
                 error?: string;
                 hash: string;
                 downloads: number[];
@@ -115,10 +116,16 @@ it.runIf(process.env.TAU_NATIVE_STORAGE_CONTRACT === "1")(
       })) {
         expect(await run(fault)).toMatchObject({ opens: 0, error: reason });
       }
+      expect(await run("native-full")).toMatchObject({ opens: 1, error: "full" });
       for (const fault of ["opfs", "security", "missing", "handle"]) {
         const first = await run(fault);
         expect(first.opens).toBe(fault === "opfs" ? 0 : 1);
         expect(first.downloads).toEqual([0, 1]);
+        if (fault === "security") {
+          console.info("原生覆盖文件顺序写次数", first.sequentialWrites);
+          expect(first.sequentialWrites).toBeGreaterThan(0);
+          expect(first.sequentialWrites).toBeLessThanOrEqual(48);
+        }
         if (fault !== "opfs") {
           const pages = join(root, "isolated.storage/pages");
           const [scopeDirectory] = readdirSync(pages);

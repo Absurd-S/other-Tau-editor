@@ -1,3 +1,4 @@
+import type { WhiteboardResourceInput } from "./resource-references";
 import { prepareWhiteboardResources, whiteboardResourceFile } from "./resources";
 import { WHITEBOARD_LIMITS } from "@tau/collaboration";
 import { WhiteboardAgentPresence } from "./agent-presence";
@@ -321,7 +322,7 @@ export class WhiteboardDocumentsModule {
   prepareResources(
     db: Database.Database,
     documentId: string,
-    state: Uint8Array,
+    state: WhiteboardResourceInput,
     options: { force?: boolean; historical?: boolean; check?: () => void } = {}
   ) {
     const name = [...databaseModule.databases].find(([, connection]) => connection === db)?.[0];

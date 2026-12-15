@@ -24,7 +24,7 @@ export interface EventWindowSelection {
   rewind(rows: readonly LogicalRow[]): LogicalRow[];
 }
 
-function boundedSize(value: unknown, budget: number): number {
+export function boundedSize(value: unknown, budget: number): number {
   if (budget < 0) return Infinity;
   if (value === null) return 4;
   if (typeof value === "string")
@@ -196,19 +196,19 @@ export class ReplicaEventWindow {
     const retained = new Set(this.#entries.flatMap(entry => entry.events.map(event => event.id)));
     const tail = database
       .prepare(
-        "SELECT e.id FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE a.status='applied' AND e.lamport>? ORDER BY e.lamport DESC,e.actor DESC,e.sequence DESC LIMIT ?"
+        "SELECT e.id FROM replica_events e WHERE e.lamport>? AND EXISTS(SELECT 1 FROM replica_applications a WHERE a.event_id=e.id AND a.status='applied') ORDER BY e.lamport DESC,e.actor DESC,e.sequence DESC LIMIT ?"
       )
       .all(this.#beforeClock, retained.size + 1) as { id: string }[];
     if (tail.length !== retained.size || tail.some(value => !retained.has(value.id))) return;
     const previous = database
       .prepare(
-        "SELECT COALESCE(MAX(e.sequence),0) FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE a.status='applied' AND e.actor=? AND e.lamport<=?"
+        "SELECT e.sequence FROM replica_events e WHERE e.actor=? AND e.lamport<=? AND EXISTS(SELECT 1 FROM replica_applications a WHERE a.event_id=e.id AND a.status='applied') ORDER BY e.sequence DESC LIMIT 1"
       )
       .pluck();
     for (const event of pending)
       if (
         BigInt(event.sequence) <=
-        BigInt(previous.get(event.actor, this.#beforeClock) as bigint | number)
+        BigInt((previous.get(event.actor, this.#beforeClock) as bigint | number | undefined) ?? 0n)
       )
         return;
     return selectEntries(this.#entries, pending, this.#beforeClock, false);
@@ -422,9 +422,11 @@ export class PublicationTail {
       const rows = [...keys].map(key => [key, before.get(key) ?? null] as const);
       const bytes = boundedSize({ events, before: rows }, budget);
       if (bytes > budget) return;
+      // 尾段可跨过本次规划，不能保留延迟读取原件的连接和缓存。
+      const retained = events.map(member => ({ ...member }));
       this.#entries.set(event.id, {
-        event,
-        events,
+        event: retained[retained.length - 1],
+        events: retained,
         firstClock: BigInt(events[0]!.clock),
         before: rows,
         bytes,
@@ -453,7 +455,7 @@ export class PublicationTail {
     | "late-proof-missing" {
     const tail = db
       .prepare(
-        "SELECT e.id,e.lamport FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE a.status='applied' AND e.lamport>=? LIMIT 1025"
+        "SELECT e.id,e.lamport FROM replica_events e WHERE e.lamport>=? AND EXISTS(SELECT 1 FROM replica_applications a WHERE a.event_id=e.id AND a.status='applied') LIMIT 1025"
       )
       .all(cut) as { id: string; lamport: bigint }[];
     if (tail.length > 1024) return "late-proof-limit";

@@ -360,6 +360,26 @@ fn bounded_receiver_queries_preserve_native_types_and_reject_writes_without_chan
 }
 
 #[test]
+fn diagnostic_file_observes_only_committed_state_and_checks_generation() {
+    let (db, _) = fixture();
+    let file = std::env::temp_dir().join(format!("tau-diagnostic-{}.db", uuid::Uuid::new_v4()));
+    db.execute("VACUUM INTO ?1", [file.to_str().unwrap()])
+        .unwrap();
+    let writer = Connection::open(&file).unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE; UPDATE replica_state SET next_sequence=8")
+        .unwrap();
+    let sql = "SELECT CAST(next_sequence AS TEXT) AS seq FROM replica_state";
+    let sample = || diagnostic_file(&file, "generation", sql).unwrap();
+    assert_eq!(sample()["rows"][0]["seq"]["value"], "0");
+    writer.execute_batch("COMMIT").unwrap();
+    assert_eq!(sample()["rows"][0]["seq"]["value"], "8");
+    assert!(diagnostic_file(&file, "old", sql).is_err());
+    drop(writer);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
 fn diagnostic_reads_preserve_pending_capture_and_reject_writes_and_old_generation() {
     let (db, scope) = fixture();
     let secret = "私密正文标题/Users/隐私资料/病历文件.txt?token=credential";
@@ -464,7 +484,8 @@ fn stamp_proves_only_an_uninterrupted_chain_of_rolled_back_writes() {
     let receipt = observe();
     assert_ne!(receipt["token"], previous);
     assert_eq!(receipt["rolledBackFrom"], previous);
-    db.execute("UPDATE facts SET label='committed'", []).unwrap();
+    db.execute("UPDATE facts SET label='committed'", [])
+        .unwrap();
     assert!(observe()["rolledBackFrom"].is_null());
     assert_eq!(
         install(&db, &scope, receipt["token"].as_str().unwrap())

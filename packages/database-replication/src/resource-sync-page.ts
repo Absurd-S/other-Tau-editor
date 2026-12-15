@@ -1,3 +1,7 @@
+import { resourceReferenceId } from "@tau/db-schema/replication";
+import type { ChunkManifest } from "@tau/db-schema/sync-protocol";
+import { ReplicaResourceUploadProgress } from "./progress";
+import type { ReplicaResourceSyncContext } from "./transport";
 import type { ReplicaResourceDownloadMode } from "./schedule";
 
 export const REPLICA_RESOURCE_PAGE_LIMIT = 32;
@@ -28,37 +32,197 @@ export function readReplicaResourceInventory(value: unknown): ReplicaResourceInv
   return { usedBytes: Number(usedBytes), blobs: blobs as string[], chunks: chunks as string[] };
 }
 
-export function replicaResourceUploadSql(
-  inventory: ReplicaResourceInventory,
+interface UploadQueue {
+  candidates: Map<string, number>;
+  usedBytes: number;
+  reserved: Set<string>;
+  transfer: ReturnType<ReplicaResourceUploadProgress["page"]>;
+}
+
+/** 一次排空复用同一批上传候选，资格、清单和实际分片仍按页在当前库复核。 */
+export class ReplicaResourceUploads {
+  readonly completed = new Set<string>();
+  readonly recheck = new Set<string>();
+  private readonly partial = new Map<string, Set<string>>();
+  private missingCount = 0;
+  private readonly progress = new ReplicaResourceUploadProgress();
+  private drains = new WeakMap<object, UploadQueue>();
+
+  missing(id: string, hash: string) {
+    // 只保留缺片地址。超过预算让该原件下轮重新取证，不能漏掉后来恢复的原件。
+    if (this.missingCount >= 8192) {
+      this.recheck.add(id);
+      return;
+    }
+    const missing = this.partial.get(id) ?? new Set<string>();
+    if (missing.has(hash)) return;
+    missing.add(hash);
+    this.partial.set(id, missing);
+    this.missingCount++;
+  }
+
+  reset() {
+    this.drains = new WeakMap();
+    this.missingCount = 0;
+    this.completed.clear();
+    this.partial.clear();
+    this.recheck.clear();
+    this.progress.reset();
+  }
+
+  async page(
+    limit: number,
+    context: ReplicaResourceSyncContext | undefined,
+    inventory: () => Promise<ReplicaResourceInventory>,
+    fact: string,
+    query: (sql: string) => Promise<Record<string, unknown>[]>
+  ) {
+    const drain = context?.drain;
+    const generation = this.drains;
+    let queue = drain && context?.continuation ? generation.get(drain) : undefined;
+    if (!queue) {
+      const files = await inventory();
+      if (generation !== this.drains) throw new Error("REPLICA_PLAN_STALE");
+      // 缺片在库存改变后重新取证，标记回收的对象在下一轮重查引用。
+      const blobs = new Set(files.blobs),
+        chunks = new Set(files.chunks);
+      for (const [id, missing] of this.partial) {
+        if (blobs.has(id) || [...missing].some(hash => chunks.has(hash))) this.recheck.add(id);
+      }
+      for (const id of this.recheck) {
+        this.completed.delete(id);
+        this.missingCount -= this.partial.get(id)?.size ?? 0;
+        this.partial.delete(id);
+      }
+      this.recheck.clear();
+      const candidates = await uploadCandidates(query, fact, blobs, chunks, this.completed);
+      if (generation !== this.drains) throw new Error("REPLICA_PLAN_STALE");
+      queue = {
+        candidates,
+        reserved: new Set(),
+        usedBytes: files.usedBytes,
+        transfer: this.progress.page(candidates, context?.onProgress),
+      };
+      if (drain) generation.set(drain, queue);
+    }
+    const current = queue;
+    const ids: string[] = [];
+    for (const id of current.candidates.keys()) {
+      ids.push(id);
+      if (ids.length === limit) break;
+    }
+    return {
+      ids,
+      queue: current,
+      // 页面按 ids 顺序返回。只移除已核对且不再有资格的前缀，字节限制截断的后缀仍在队列。
+      reconcile: (rows: readonly Record<string, unknown>[]) => {
+        const available = new Set(rows.map(row => row.id));
+        if (
+          available.size !== rows.length ||
+          rows.some(row => typeof row.id !== "string" || !ids.includes(row.id))
+        )
+          throw new Error("RESOURCE_INVALID: 附件分页超出候选范围");
+        for (const id of ids) {
+          if (!available.has(id)) {
+            current.transfer.discard(id);
+            current.candidates.delete(id);
+            current.reserved.delete(id);
+          }
+          if (id === rows.at(-1)?.id) break;
+        }
+        if (!current.candidates.size) this.progress.reset();
+      },
+      upload: async (id: string, transfer: Parameters<UploadQueue["transfer"]["upload"]>[1]) => {
+        // 同一排空中，前台抢占或重试不重复预留拼装与分片空间。
+        if (!current.reserved.has(id)) {
+          current.reserved.add(id);
+          current.usedBytes += (current.candidates.get(id) ?? 0) * 2;
+        }
+        if ((await current.transfer.upload(id, transfer)) && generation === this.drains) {
+          current.reserved.delete(id);
+          current.candidates.delete(id);
+          this.completed.add(id);
+          if (!current.candidates.size) this.progress.reset();
+        }
+      },
+    };
+  }
+}
+
+// 在资格和分片展开之前限制物理行数，即使整页都不参与同步也要推进游标。
+async function uploadCandidates(
+  query: (sql: string) => Promise<Record<string, unknown>[]>,
+  fact: string,
+  blobs: ReadonlySet<string>,
+  chunks: ReadonlySet<string>,
   completed: ReadonlySet<string>
-): string {
-  const local = ["resource_blobs.id IN(SELECT blob_id FROM resource_local_files)"];
-  if (inventory.blobs.length)
-    local.push(
-      `resource_blobs.id IN(SELECT value FROM json_each('${JSON.stringify(inventory.blobs)}'))`
-    );
-  if (inventory.chunks.length)
-    local.push(`EXISTS(SELECT 1 FROM json_each(resource_blobs.manifest,'$.chunks') part
-      WHERE json_extract(part.value,'$.sha256') IN(SELECT value FROM json_each('${JSON.stringify(inventory.chunks)}')))`);
-  return `resource_blobs.id NOT IN(SELECT value FROM json_each('${JSON.stringify([...completed])}')) AND (${local.join(" OR ")})`;
+) {
+  const candidates = new Map<string, number>();
+  let after: bigint | undefined;
+  let end: bigint | undefined;
+  for (;;) {
+    const rows = await query(`WITH page AS MATERIALIZED (
+      SELECT rowid AS position, length(CAST(manifest AS BLOB)) AS bytes
+      FROM resource_blobs ${after === undefined ? "" : `WHERE rowid>${after} AND rowid<=${end}`}
+      ORDER BY rowid LIMIT 128
+    ), bounded AS (
+      SELECT position, SUM(bytes) OVER (ORDER BY position) AS bytes FROM page
+    )
+    SELECT bounded.position, ${end ?? "(SELECT max(rowid) FROM resource_blobs)"} AS last,
+      CASE WHEN ${fact} THEN resource_blobs.id END AS id, f.blob_id AS local,
+      json_extract(manifest,'$.size') AS size,
+      ${chunks.size ? "CASE WHEN f.blob_id IS NULL THEN json_extract(manifest,'$.chunks') END" : "NULL"} AS chunks
+    FROM bounded CROSS JOIN resource_blobs ON resource_blobs.rowid=bounded.position
+    LEFT JOIN resource_local_files f ON f.blob_id=resource_blobs.id
+    WHERE bounded.bytes<=1048576 OR bounded.position=(SELECT min(position) FROM page)
+    ORDER BY bounded.position`);
+    if (!rows.length) return candidates;
+    const position = (value: unknown) => {
+      if (typeof value !== "bigint" && !Number.isSafeInteger(value))
+        throw new Error("RESOURCE_INVALID: 资源分页位置无效");
+      return BigInt(value as number | bigint);
+    };
+    end ??= position(rows[0].last);
+    for (const row of rows) {
+      const next = position(row.position);
+      if (next > end || (after !== undefined && next <= after))
+        throw new Error("RESOURCE_INVALID: 资源分页没有前进");
+      after = next;
+      if (row.id === null) continue;
+      const id = resourceReferenceId(`tau-resource:${row.id}`);
+      if (completed.has(id)) continue;
+      if (row.local === id || blobs.has(id)) candidates.set(id, Number(row.size));
+      else if (typeof row.chunks === "string") {
+        const parts = JSON.parse(row.chunks) as ChunkManifest["chunks"];
+        if (parts.some(part => chunks.has(part.sha256))) candidates.set(id, Number(row.size));
+      }
+    }
+    if (after === end) return candidates;
+  }
 }
 
 export function replicaResourcePageSql(
   limit: number,
   fact: string,
-  where: string,
+  where: string | readonly string[],
   prefetch = false
 ): string {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > REPLICA_RESOURCE_PAGE_LIMIT)
     throw new Error("RESOURCE_INVALID: 资源同步分页超过预算");
-  const order = prefetch
-    ? "COALESCE(c.last_access,0) DESC,resource_blobs.rowid DESC"
-    : "resource_blobs.rowid";
+  const keyed = typeof where !== "string";
+  const order = keyed
+    ? "page.key"
+    : prefetch
+      ? "COALESCE(c.last_access,0) DESC,resource_blobs.rowid DESC"
+      : "resource_blobs.rowid";
+  const source = keyed
+    ? `json_each('${JSON.stringify(where).replaceAll("'", "''")}') page CROSS JOIN resource_blobs ON resource_blobs.id=page.value`
+    : "resource_blobs";
   return `WITH candidates AS MATERIALIZED(
     SELECT resource_blobs.id,COALESCE(length(CAST(manifest AS BLOB)),0)+256 AS bytes,
-      ROW_NUMBER()OVER(ORDER BY ${order})AS position FROM resource_blobs
+      ROW_NUMBER()OVER(ORDER BY ${order})AS position FROM ${source}
     LEFT JOIN replica_resource_cache c ON c.blob_id=resource_blobs.id
-    WHERE (${fact}) AND (${where}) ORDER BY ${order} LIMIT ${limit}
+    WHERE (${fact}) AND (${keyed ? "1" : where}) ORDER BY ${order} LIMIT ${limit}
   ),bounded AS(SELECT id,position,SUM(bytes)OVER(ORDER BY position)AS bytes FROM candidates)
   SELECT b.id,b.manifest FROM bounded JOIN resource_blobs b ON b.id=bounded.id
   WHERE bytes<=${4 * 1024 * 1024} OR position=1 ORDER BY position`;

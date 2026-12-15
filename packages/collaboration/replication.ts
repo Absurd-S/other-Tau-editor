@@ -1,4 +1,5 @@
 export * from "./src/replica-codecs";
+export { decodeReplicaHistoryPayload } from "./src/replica-history-payload";
 export { readReplicaJson } from "./src/replica-json-value";
 export { readResourceAliases, type ResourceAlias } from "./src/replica-resource-aliases";
 export {

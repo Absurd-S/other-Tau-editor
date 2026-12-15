@@ -1,3 +1,4 @@
+import { prepareReplicaWrite } from "../database-replication/managed";
 import { canonicalJson } from "@tau/db-schema/replication";
 import {
   readPluginStorageDeclaration,
@@ -87,6 +88,8 @@ export default class PluginRecordTable {
       "plugin-records:insert": asynchronousDatabaseCommand(
         async (db: Database.Database, request: PluginRecordInsert) => {
           const data = await preparePluginStoragePayload(db, request.data, request.storage);
+          const preparingWrite = prepareReplicaWrite(db);
+          if (preparingWrite) await preparingWrite;
           return this.insert(db, { ...request, data });
         }
       ),
@@ -96,6 +99,8 @@ export default class PluginRecordTable {
       "plugin-records:update": asynchronousDatabaseCommand(
         async (db: Database.Database, request: PluginRecordUpdate) => {
           const data = await preparePluginStoragePayload(db, request.data, request.storage);
+          const preparingWrite = prepareReplicaWrite(db);
+          if (preparingWrite) await preparingWrite;
           return this.update(db, { ...request, data });
         }
       ),

@@ -16,6 +16,7 @@ import type {
   Mutation,
   ReplicaCodecs,
   ReplicaEvent,
+  ReplicaSqlRow,
   ReplicationProfile,
   ReplicationTable,
   RowReference,
@@ -25,6 +26,7 @@ import type { ReplicaPublicationPolicy } from "./publication-queue";
 import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
 import { bindValue, localKey, needsRetiredAddress, type IdentityBinding } from "./physical";
 import { quoteIdentifier } from "./catalog";
+import type { ReplicaRowAddress } from "./codec-admissions";
 import { scopeCapturedRows } from "./local-rows";
 import { retainedRowKey } from "./retained-identity";
 import { encodeReplicaSqlFields, replicaSqlReader } from "./sql-fields";
@@ -34,18 +36,71 @@ export interface CapturedEvent {
   readonly bindings: readonly IdentityBinding[];
   readonly observedRows: readonly LogicalRow[];
   readonly retainedBindings: readonly IdentityBinding[];
+  readonly retainedRows: readonly CapturedRow[];
 }
 export interface CaptureLookup {
   binding(table: string, key: readonly SqlValue[]): IdentityBinding | undefined;
   current(ref: RowReference): LogicalRow | undefined;
   lifetimes?(ref: RowReference): readonly LogicalRow[];
-  referrers?(ref: RowReference): readonly LogicalRow[];
+  deletionOwners(targets: ReadonlyMap<string, RowReference>): Iterable<LogicalRow>;
 }
 type CapturedInput = {
   readonly change: CapturedRow;
-  readonly values: readonly NativeScalar[];
+  readonly row: ReplicaSqlRow;
   readonly key: readonly SqlValue[];
+  readonly groups?: ReplicationTable["groups"];
+  readonly selected?: ReadonlySet<string>;
 };
+
+function updateScope(
+  table: ReplicationTable,
+  change: CapturedRow,
+  codecs: ReplicaCodecs,
+  observed: LogicalRow | undefined,
+  metadataOnly?: ReplicaPublicationPolicy["metadataOnly"]
+) {
+  const changed = new Set(
+    table.columns.filter((_, i) => change.newValues[i] !== undefined).map(column => column.name)
+  );
+  const groups = table.groups.filter(group =>
+    group.some(id =>
+      table.fields.find(field => field.id === id)?.columns.some(column => changed.has(column))
+    )
+  );
+  if (!observed || observed.deleted || change.retained || table.unorderedReferences?.length)
+    return { groups };
+  // 引用字段还提供事件依赖，只有已证明独立的元数据组可略过其他引用。
+  const ids = groups.flat();
+  const selected = new Set(ids);
+  const metadata = metadataOnly?.(table.name, "update", ids);
+  const names = new Set([...table.primaryKey, ...changed]);
+  for (const field of table.fields) {
+    const codec = field.codec ? codecs[field.codec] : undefined;
+    if (
+      !metadata &&
+      (field.reference ||
+        field.jsonReferences ||
+        field.codecReferences ||
+        (field.codec &&
+          (!codec?.captureColumns ||
+            codec.references ||
+            codec.sqlReferences ||
+            codec.localSql ||
+            codec.captureColumns.some(name => changed.has(name)))))
+    )
+      selected.add(field.id);
+    if (codec?.restoresSql || (field.codec && selected.has(field.id) && !codec?.captureColumns))
+      return { groups, selected: metadata ? new Set(ids) : undefined };
+    if (selected.has(field.id)) for (const column of codec?.captureColumns ?? []) names.add(column);
+  }
+  for (const field of table.fields) {
+    if (!selected.has(field.id)) continue;
+    for (const column of field.columns) names.add(column);
+    if (field.reference?.discriminator) names.add(field.reference.discriminator);
+  }
+  const columns = table.columns.filter(column => names.has(column.name));
+  return { groups, selected, columns };
+}
 
 type CaptureInput = [
   driver: ReplicaDriver,
@@ -59,6 +114,7 @@ type CaptureInput = [
   lookupStored?: CaptureLookup,
   localScope?: ReplicaLocalScope,
   metadataOnly?: ReplicaPublicationPolicy["metadataOnly"],
+  privateRows?: ReadonlyMap<string, ReplicaRowAddress>,
 ];
 
 export function normalizeCapture(...input: CaptureInput): CapturedEvent {
@@ -91,6 +147,7 @@ function captureRows(
     lookupStored,
     localScope,
     metadataOnly,
+    privateRows,
   ]: CaptureInput,
   bootstrapReader?: ReturnType<typeof referenceReader>
 ): CapturedEvent {
@@ -123,7 +180,8 @@ function captureRows(
         const binding = knownBinding(table, key.map(sqlValue));
         return Boolean(binding && knownRow(binding.ref));
       },
-      localScope
+      localScope,
+      privateRows
     );
   const readers = new Map<
     string,
@@ -156,9 +214,24 @@ function captureRows(
         knownRow(prior.ref)?.deleted === false)
     )
       throw new Error("本机实体编号被复用或文本主键不能无损识别");
-    let reader = readers.get(table.name);
+    const update =
+      change.operation === "update"
+        ? updateScope(
+            table,
+            change,
+            codecs,
+            prior && knownRow(prior.ref),
+            changes.length === 1 ? metadataOnly : undefined
+          )
+        : undefined;
+    const columns = update?.columns ?? table.columns;
+    const shape =
+      columns === table.columns
+        ? table.name
+        : canonicalJson([table.name, columns.map(column => column.name)]);
+    let reader = readers.get(shape);
     if (!reader) {
-      const sql = replicaSqlReader(driver.db, table);
+      const sql = replicaSqlReader(driver.db, { name: table.name, columns });
       reader = {
         reader: sql,
         statement: driver.db
@@ -167,12 +240,18 @@ function captureRows(
           )
           .raw(),
       };
-      readers.set(table.name, reader);
+      readers.set(shape, reader);
     }
     const after = reader.statement.get(...key.map(bindValue)) as NativeScalar[] | undefined;
     if (!after) throw new Error("捕获结束后数据行缺失");
     const values = reader.reader.decode(after);
-    inputs.set(localKey(table.name, key), { change, values, key });
+    const row: Record<string, SqlValue> = Object.create(null);
+    for (const [index, column] of columns.entries()) {
+      const value = values[index];
+      if (value === undefined) throw new Error("捕获后像列缺失");
+      row[column.name] = sqlValue(value);
+    }
+    inputs.set(id, { change, row, key, groups: update?.groups, selected: update?.selected });
   }
   const add = (binding: IdentityBinding) => {
     if (knownBinding(binding.ref.table, binding.local)) throw new Error("本机实体编号被复用");
@@ -184,20 +263,20 @@ function captureRows(
   if (!bootstrap)
     for (const input of inputs.values()) {
       const table = replicationTable(profile, input.change.table);
-      const after = Object.fromEntries(
-        table.columns.map((column, index) => [column.name, sqlValue(input.values[index]!)])
-      );
+      if (!table.fields.some(field => field.codec && codecs[field.codec]?.restoresSql)) continue;
+      const after = input.row;
       const before = Object.fromEntries(
-        table.columns.map((column, index) => [
-          column.name,
-          sqlValue(
+        table.columns.map((column, index) => {
+          const previous = input.change.oldValues[index];
+          return [
+            column.name,
             input.change.operation === "insert"
-              ? null
-              : input.change.oldValues[index] === undefined
-                ? input.values[index]!
-                : input.change.oldValues[index]!
-          ),
-        ])
+              ? sqlValue(null)
+              : previous === undefined
+                ? after[column.name]
+                : sqlValue(previous),
+          ];
+        })
       );
       for (const field of table.fields)
         for (const intent of (field.codec && codecs[field.codec]?.restoresSql?.(before, after)) ||
@@ -222,10 +301,11 @@ function captureRows(
     }
   for (const input of inputs.values()) {
     const table = replicationTable(profile, input.change.table);
-    const slot = table.slotKey
-      ? input.values[table.columns.findIndex(column => column.name === table.slotKey)]
-      : null;
-    if (input.change.operation === "insert" && table.identity === "allocated" && slot === null) {
+    if (
+      input.change.operation === "insert" &&
+      table.identity === "allocated" &&
+      (!table.slotKey || input.row[table.slotKey]?.kind === "null")
+    ) {
       if (bootstrap && knownBinding(table.name, input.key)) continue;
       const previous = restoring.get(localKey(table.name, input.key));
       add({
@@ -345,13 +425,10 @@ function captureRows(
     selected?: ReadonlySet<string>
   ): Record<string, FieldValue> => {
     const table = replicationTable(profile, input.change.table);
-    const row = Object.fromEntries(
-      table.columns.map((column, index) => [column.name, sqlValue(input.values[index]!)])
-    );
     const fields = encodeReplicaSqlFields(
       profile,
       table,
-      row,
+      input.row,
       codecs,
       { actor: header.actor, event: header.id, clock: header.clock, sequence: header.sequence },
       resolveTarget,
@@ -396,24 +473,9 @@ function captureRows(
     if (!input) throw new Error("复制捕获后像缺失");
     let fields: Record<string, FieldValue>;
     if (change.operation === "update") {
-      const changed = new Set(
-        table.columns
-          .filter((_, index) => change.newValues[index] !== undefined)
-          .map(column => column.name)
-      );
-      const affected = table.groups.filter(group =>
-        group.some(id =>
-          table.fields.find(field => field.id === id)?.columns.some(column => changed.has(column))
-        )
-      );
-      // 仅对单行、已知前值的纯元数据修改收窄编码，保留整组及直接目标的依赖。
-      const ids = affected.flat();
-      const narrow =
-        changes.length === 1 &&
-        observed &&
-        !table.unorderedReferences?.length &&
-        metadataOnly?.(table.name, "update", ids);
-      fields = fieldsFor(input, narrow ? new Set(ids) : undefined);
+      const affected = input.groups;
+      if (!affected) throw new Error("捕获修改缺少原子组");
+      fields = fieldsFor(input, input.selected);
       const groups = affected
         .filter(
           group =>
@@ -454,15 +516,12 @@ function captureRows(
       .filter(mutation => mutation.kind === "create" || mutation.kind === "restore")
       .map(mutation => referenceKey(mutation.row))
   );
-  const removed = new Set(
-    mutations
-      .filter(mutation => mutation.kind === "delete")
-      .map(mutation => referenceKey(mutation.row))
-  );
+  const removed = new Map<string, RowReference>();
   for (const mutation of mutations)
-    if (mutation.kind === "delete")
-      for (const owner of lookupStored?.referrers?.(mutation.row) ?? [])
-        rows.set(referenceKey(owner.ref), owner);
+    if (mutation.kind === "delete") removed.set(referenceKey(mutation.row), mutation.row);
+  if (removed.size && lookupStored)
+    for (const owner of lookupStored.deletionOwners(removed))
+      rows.set(referenceKey(owner.ref), owner);
   for (const mutation of mutations)
     if (mutation.kind !== "delete") {
       const table = replicationTable(profile, mutation.row.table);
@@ -483,6 +542,7 @@ function captureRows(
     event: { ...header, dependencies: [...dependencies].sort(), mutations },
     bindings,
     observedRows: [...rows.values()],
+    retainedRows: changes.filter(change => change.retained),
     retainedBindings: [...inputs.values()]
       .filter(input => input.change.retained)
       .map(input => {

@@ -2,7 +2,7 @@ import { isReplicaBytes, Buffer } from "./bytes";
 import type Database from "better-sqlite3";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "./catalog";
-import type { ReplicaDriver, NativeScalar } from "./driver";
+import type { CapturedRow, ReplicaDriver, NativeScalar } from "./driver";
 import { withReplicaInstallScope } from "./install-scope";
 
 interface Rule {
@@ -100,8 +100,8 @@ export class ReplicaCascades {
       };
     });
   }
-  apply(bytes: Uint8Array): readonly string[] {
-    const deletes = this.driver.inspect(bytes).filter(row => row.operation === "delete");
+  apply(changes: readonly CapturedRow[]): readonly string[] {
+    const deletes = changes.filter(row => row.operation === "delete");
     if (!deletes.length || !this.actions.length) return [];
     let changed = false;
     this.driver.runVerified(

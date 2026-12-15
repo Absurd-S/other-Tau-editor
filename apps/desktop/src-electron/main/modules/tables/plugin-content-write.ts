@@ -1,3 +1,4 @@
+import { prepareReplicaWrite } from "../database-replication/managed";
 import TodoGroupTable from "./todo-group";
 import { contentStateRevision } from "../content-state-revision";
 import type Database from "better-sqlite3";
@@ -113,6 +114,8 @@ export async function writePluginContentEdit(
   const session = contentSession(db, contentId);
 
   const prepared = await applyEdit(db, current, request.edit);
+  const preparingWrite = prepareReplicaWrite(db);
+  if (preparingWrite) await preparingWrite;
   assertDatabase();
   const latest = read();
   if (

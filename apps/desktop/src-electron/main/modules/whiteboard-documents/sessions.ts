@@ -1,3 +1,4 @@
+import { replicaDiagnosticId } from "@tau/database-replication/diagnostics";
 import { sqlValue, canonicalJson } from "@tau/db-schema/replication";
 import { readResourceAliases, type ResourceAlias } from "@tau/collaboration/replication";
 import type Database from "better-sqlite3";
@@ -296,7 +297,7 @@ export class WhiteboardDocumentSessions {
     this.notify(session, update);
     return true;
   }
-  async refreshReplica(databaseName: string) {
+  async refreshReplica(databaseName: string, documents?: ReadonlySet<string>) {
     const results: {
       documentId: string;
       status: "merged" | "unchanged" | "failed";
@@ -305,6 +306,9 @@ export class WhiteboardDocumentSessions {
     for (const [key, session] of this.sessions) {
       if (
         session.value.databaseName.replace(/\.db$/, "") !== databaseName.replace(/\.db$/, "") ||
+        (documents &&
+          !session.error &&
+          !documents.has(replicaDiagnosticId(session.value.documentId))) ||
         (session.shared && this.external(session.value.databaseName, session.value.documentId))
       )
         continue;

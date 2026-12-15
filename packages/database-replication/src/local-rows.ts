@@ -24,6 +24,7 @@ import type { CapturedRow, NativeScalar } from "./driver";
 import { bindValue, localKey, PhysicalRows } from "./physical";
 import { ReplicaRows } from "./rows";
 import { RecoveryRowStore } from "./recovery-rows";
+import type { ReplicaRowAddress } from "./codec-admissions";
 import { ReplicaRowRecords } from "./row-records";
 import type { ReplicaDriver } from "./driver";
 
@@ -770,28 +771,47 @@ export class LocalRows {
     this.#global.add(key);
     if (this.#global.size > 4096) this.#global.delete(this.#global.values().next().value!);
   }
+  changedHoldings(table: ReplicationTable, change: CapturedRow) {
+    if (change.operation === "delete") return [];
+    const touched = (name: string) => {
+      const index = table.columns.findIndex(item => item.name === name);
+      return change.newValues[index] !== undefined || change.oldValues[index] !== undefined;
+    };
+    return table.fields.filter(field => {
+      const ref = field.reference;
+      if (
+        change.operation === "update" &&
+        !field.columns.some(touched) &&
+        !(ref?.discriminator && touched(ref.discriminator)) &&
+        !(field.codec && this.codecs[field.codec]?.captureColumns?.some(touched))
+      )
+        return false;
+      return (
+        this.hasHoldingField(field) ||
+        (ref &&
+          (ref.variants ? Object.values(ref.variants) : [ref.table]).some(
+            target =>
+              target !== null && this.#owned.has(target) && this.holdingSql(table, field, target)
+          ))
+      );
+    });
+  }
   sharesLocalMaterial(before: LocalRows, changes: readonly CapturedRow[]): boolean {
     return changes.some(change => {
       if (change.operation === "delete") return false;
       const table = this.profile.tables.find(table => table.name === change.table);
       if (!table) return false;
+      const affected = this.changedHoldings(table, change);
+      if (!affected.length) return false;
       const key = table.primaryKey.map(column => {
         const index = table.columns.findIndex(item => item.name === column);
         return (change.operation === "insert" ? change.newValues[index] : change.oldValues[index])!;
       });
       const row = this.read(table, key);
       if (!row) return false;
-      const sharesSql = table.fields.some(field => {
+      const sharesSql = affected.some(field => {
         const ref = field.reference;
-        if (
-          !ref ||
-          (change.operation === "update" &&
-            !field.columns.some(column => {
-              const at = table.columns.findIndex(item => item.name === column);
-              return change.oldValues[at] !== undefined || change.newValues[at] !== undefined;
-            }))
-        )
-          return false;
+        if (!ref) return false;
         const name = ref.discriminator
           ? selectSqlReferenceTarget(ref, sqlValue(row[ref.discriminator]!))
           : ref.table;
@@ -807,15 +827,7 @@ export class LocalRows {
           .some(original => before.isLocal(target, original) && !this.isLocal(target, original));
       });
       if (sharesSql) return true;
-      const fields = table.fields.filter(
-        field =>
-          this.hasHoldingField(field) &&
-          (change.operation === "insert" ||
-            field.columns.some(column => {
-              const at = table.columns.findIndex(item => item.name === column);
-              return change.oldValues[at] !== undefined || change.newValues[at] !== undefined;
-            }))
-      );
+      const fields = affected.filter(field => this.hasHoldingField(field));
       return this.fieldReferences(table, row, fields).some(ref => {
         if (!ref.required || !this.#owned.has(ref.table.name)) return false;
         const original = before.read(ref.table, ref.key);
@@ -895,7 +907,8 @@ export function scopeCapturedRows(
   codecs: ReplicaCodecs,
   changes: readonly CapturedRow[],
   bound: (table: string, key: readonly NativeScalar[]) => boolean,
-  localScope?: ReplicaLocalScope
+  localScope?: ReplicaLocalScope,
+  privateRows?: ReadonlyMap<string, ReplicaRowAddress>
 ): readonly CapturedRow[] {
   const observed = new Set(
     changes.map(change => {
@@ -917,6 +930,18 @@ export function scopeCapturedRows(
     observed,
   });
   if (!after.tables.size) return changes;
+  // 单独改写已接管行、无直接本机判据且未触及持有边时，归属不可能变化。
+  const single = changes.length === 1 ? changes[0] : undefined;
+  if (single?.operation === "update" && !single.retained) {
+    const table = profile.tables.find(table => table.name === single.table);
+    if (table && !after.hasLocalCodec(table.name) && !after.changedHoldings(table, single).length) {
+      if (!after.tables.has(table.name)) return changes;
+      const key = table.primaryKey.map(
+        column => single.oldValues[table.columns.findIndex(item => item.name === column)]
+      );
+      if (key.every(value => value !== undefined) && bound(table.name, key)) return changes;
+    }
+  }
   const originals = new Map<string, SqlRow | undefined>();
   for (const change of changes) {
     if (!after.tables.has(change.table)) continue;
@@ -984,20 +1009,38 @@ export function scopeCapturedRows(
       promoted = true;
     } else result.push(change);
   }
-  if (promoted)
-    for (const table of profile.tables) {
-      if (!after.tables.has(table.name)) continue;
-      for (const row of db
-        .prepare(`SELECT * FROM ${quoteIdentifier(table.name)}`)
-        .safeIntegers(true)
-        .iterate() as Iterable<SqlRow>) {
-        const key = table.primaryKey.map(column => row[column]!);
-        const id = localKey(table.name, key.map(sqlValue));
-        if (included.has(id) || bound(table.name, key) || after.isLocal(table, row)) continue;
-        const original = before.read(table, key);
-        if (original && before.isLocal(table, original))
-          result.push({ ...insert(table, row), retained: true });
-      }
+  if (!promoted) return result;
+  const adopt = (table: ReplicationTable, id: string, key: readonly NativeScalar[]) => {
+    if (included.has(id) || bound(table.name, key)) return;
+    const row = after.read(table, key);
+    if (!row || after.isLocal(table, row)) return;
+    const original = before.read(table, key);
+    if (original && before.isLocal(table, original))
+      result.push({ ...insert(table, row), retained: true });
+  };
+  if (privateRows) {
+    // 已验证的前像完整列出未接管地址，新行和显式改写已由变化集覆盖。
+    for (const [id, address] of privateRows) {
+      if (!after.tables.has(address.table)) continue;
+      const table = profile.tables.find(table => table.name === address.table);
+      if (!table) throw new Error("REPLICA_LOCAL_SCOPE: 本机地址缺少表声明");
+      adopt(table, id, address.key.map(bindValue));
     }
+    return result;
+  }
+  const records = new ReplicaRowRecords(db);
+  for (const table of profile.tables) {
+    if (!after.tables.has(table.name)) continue;
+    const columns = table.primaryKey.map(quoteIdentifier).join(",");
+    for (const key of db
+      .prepare(`SELECT ${columns} FROM ${quoteIdentifier(table.name)}`)
+      .safeIntegers(true)
+      .raw()
+      .iterate() as Iterable<NativeScalar[]>) {
+      const values = key.map(sqlValue);
+      if (records.hasMaterializedBinding(table.name, values)) continue;
+      adopt(table, localKey(table.name, values), key);
+    }
+  }
   return result;
 }

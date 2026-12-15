@@ -54,11 +54,15 @@ export interface ReplicaValueCodec {
     readonly key: readonly SqlValue[];
     readonly previousKey?: readonly SqlValue[];
   }[];
+  /** 捕获编码及投影判定额外读取的同行列。未声明时必须提供整行。 */
+  readonly captureColumns?: readonly string[];
   readonly projectedSql?: (row: ReplicaSqlRow) => boolean;
   readonly rowValidation?: {
     readonly reads: readonly string[];
     /** 纯校验只观察目标行是否存在和这些列。未声明时观察整行。 */
     readonly readColumns?: readonly string[];
+    /** 所有实际读取均要求目标已存在。合法的旧行不可能读过本次新增的主键。 */
+    readonly requiresExistingReads?: true;
     /** 读取目标由主键首列唯一决定时，允许按该列查找受影响的校验行。 */
     readonly readVariants?: {
       readonly column: string;

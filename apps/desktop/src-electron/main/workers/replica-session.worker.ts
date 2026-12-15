@@ -45,12 +45,4 @@ void processSessionJob(
   phase => host.postMessage({ phase })
 )
   .finally(() => host.postMessage({ memory: memorySample("session", job.kind) }))
-  .then(result => {
-    const replacement = result && "replacement" in result && result.replacement;
-    const transfer: ArrayBuffer[] = [];
-    if (replacement)
-      for (const bytes of [replacement.before, replacement.after])
-        if (bytes?.buffer instanceof ArrayBuffer && !Buffer.isBuffer(bytes))
-          transfer.push(bytes.buffer);
-    host.postMessage({ result }, transfer);
-  });
+  .then(result => host.postMessage({ result }));

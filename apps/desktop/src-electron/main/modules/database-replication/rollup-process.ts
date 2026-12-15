@@ -12,6 +12,7 @@ import type {
   ReplicaObjectProvider,
 } from "@tau/database-replication/transport";
 import type { RollupCommand, RollupJob, RollupMessage } from "./rollup-protocol";
+import { replicaPlanningBusy } from "./planning-load";
 import { backupDesktopRollup } from "./rollup-snapshot";
 
 let reserved = false;
@@ -39,6 +40,8 @@ async function execute(
   context: ReplicaMaintenanceContext
 ) {
   context.check();
+  const shouldYield = () => replicaPlanningBusy() || context.shouldYield?.();
+  if (shouldYield()) return;
   const { source, epoch } = job.configuration;
   const prefix = libraryObjectRoot(source, epoch) + "data/epoch-" + job.protocolEpoch + "/";
   const child = utilityProcess.fork(join(__dirname, "replica-rollup-worker.js"), [], {
@@ -77,10 +80,20 @@ async function execute(
       };
       timer = setInterval(() => void monitor().catch(reject), 3000);
       // 子进程重放期间可能很久没有消息。开始写入后，自己的上传也会触发推送。
-      if (context.shouldYield)
-        yieldTimer = setInterval(() => {
-          if (context.shouldYield?.()) resolve(undefined);
-        }, 100);
+      let publishing = false;
+      const defer = () => {
+        if (!active || publishing || !shouldYield()) return false;
+        active = false;
+        resolve(undefined);
+        return true;
+      };
+      yieldTimer = setInterval(() => {
+        try {
+          defer();
+        } catch (error) {
+          reject(error);
+        }
+      }, 100);
       const handle = async (message: RollupMessage) => {
         if (!active) return;
         context.check();
@@ -95,6 +108,8 @@ async function execute(
         )
           throw new Error("REPLICA_ROLLUP_INVALID");
         if (message.kind === "put") {
+          if (defer()) return;
+          publishing = true;
           clearInterval(yieldTimer);
           await provider.putImmutable(message.name, message.bytes);
           if (active) context.onRollupUpload?.(message.bytes.byteLength);
@@ -120,18 +135,24 @@ export async function reserveDesktopRollup(
   provider: ReplicaObjectProvider,
   policies: Readonly<Record<string, TablePolicy>>,
   schemaRevision: number,
-  check: () => void
+  check: () => void,
+  hasMemory = memoryAvailable
 ): Promise<ReplicaRollupProcess | undefined> {
-  if (reserved) return;
+  if (reserved || replicaPlanningBusy()) return;
   reserved = true;
+  const defer = new Error("REPLICA_ROLLUP_DEFERRED");
+  const available = () => {
+    check();
+    if (replicaPlanningBusy()) throw defer;
+  };
   try {
-    if (!(await memoryAvailable())) {
+    if (!(await hasMemory())) {
       reserved = false;
       return;
     }
-    check();
+    available();
     const history = await source.schemaHistory();
-    const snapshot = await backupDesktopRollup(source, check);
+    const snapshot = await backupDesktopRollup(source, available);
     return {
       execute(existing, context) {
         return execute(
@@ -161,6 +182,7 @@ export async function reserveDesktopRollup(
     };
   } catch (error) {
     reserved = false;
+    if (error === defer) return;
     throw error;
   }
 }

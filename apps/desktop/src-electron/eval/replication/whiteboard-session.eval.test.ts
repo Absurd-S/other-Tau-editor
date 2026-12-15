@@ -220,13 +220,23 @@ it("尚未投影的耐久输入与远端并存，之后的撤销保留远端输�
 it("复制日志写入失败不推进原画布，重试继续原来源而不丢失接收状态", async () => {
   const f = await fixture(),
     original = f.host.journal.load(journalKey(f.opened.identity));
+  const documents = new Set<string>();
+  const stop = f.target.store.onCommitted(change => {
+    if (change.origin === "remote")
+      for (const key of change.documentKeys?.whiteboard_documents ?? []) documents.add(key);
+  });
   change(f.content.model, f.content.id, "-已落主库");
   update(f.source.db, f.content.model);
   await exchange(f.source.store, f.target.store);
+  stop();
+  const { replicaDiagnosticId } = await import("@tau/database-replication/diagnostics");
+  expect(
+    await f.host.sessions.refreshReplica("library", new Set([replicaDiagnosticId("other")]))
+  ).toEqual([]);
   f.host.journal.db.exec(
     "CREATE TEMP TRIGGER reject_replica_log BEFORE UPDATE ON documents BEGIN SELECT RAISE(ABORT,'replica journal unavailable');END"
   );
-  expect(await f.host.sessions.refreshReplica("library")).toMatchObject([
+  expect(await f.host.sessions.refreshReplica("library", documents)).toMatchObject([
     { documentId: "document", status: "failed", error: "replica journal unavailable" },
   ]);
   expect(text(f.view, f.content.id)).toBe("真实白板");

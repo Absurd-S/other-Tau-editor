@@ -212,6 +212,7 @@ async function runBenchmark(factMiB?: number) {
     page.on("pageerror", error => console.error(error));
     const cdp = await browser.newBrowserCDPSession();
     let header = 0,
+      headerCalls = 0,
       race = false,
       races = 0;
     const receipts: { status: string; bytes: number; ms: number }[] = [];
@@ -260,7 +261,10 @@ async function runBenchmark(factMiB?: number) {
             });
           else await write();
         }
-        if (action === "snapshotRead") header += Number(payload.length);
+        if (action === "snapshotRead") {
+          headerCalls++;
+          header += Number(payload.length);
+        }
         const start = performance.now();
         const value = await port.request(
           action === "registration" || action === "observe"
@@ -319,7 +323,22 @@ async function runBenchmark(factMiB?: number) {
           "UPDATE schema_meta SET updated_at=updated_at+1 WHERE key='local_generation'"
         );
       const fileBytes = statSync(path).size;
-      let previous = { original: 0, writes: 0, bridgeMs: 0, calls: 0, staleReads: 0 };
+      const pageSize = Number(driver.db.pragma("page_size", { simple: true }));
+      const empty = {
+        original: 0,
+        writes: 0,
+        bridgeMs: 0,
+        calls: 0,
+        staleReads: 0,
+        pageCalls: 0,
+        usedPageBytes: 0,
+        unusedPageBytes: 0,
+        pendingPageBytes: 0,
+        leases: 0,
+        scatterCalls: 0,
+        proofCalls: 0,
+      };
+      let previous = empty;
       const heartbeatSetup = () =>
         page.evaluate(() => {
           let last = performance.now(),
@@ -344,6 +363,7 @@ async function runBenchmark(factMiB?: number) {
       await heartbeatSetup();
       const measure = async (phase: string, work: () => Promise<unknown>) => {
         header = 0;
+        headerCalls = 0;
         const processes = await cdp.send("SystemInfo.getProcessInfo");
         const pids = processes.processInfo
           .filter(info => info.type === "renderer")
@@ -409,6 +429,8 @@ async function runBenchmark(factMiB?: number) {
         await collect();
         waits.sort((a, b) => a - b);
         const diagnostics = await page.evaluate(() => window.pageProbe.mobile.diagnostics());
+        const original = header + usage.original - previous.original;
+        const pageCalls = usage.pageCalls - previous.pageCalls;
         const row = {
           persistent,
           receipts: receipts.splice(0),
@@ -425,7 +447,16 @@ async function runBenchmark(factMiB?: number) {
           checks: usage.checks,
           fileBytes,
           ms,
-          original: header + usage.original - previous.original,
+          original,
+          sourcePageReads: original / pageSize,
+          usedPageBytes: usage.usedPageBytes - previous.usedPageBytes,
+          unusedPageBytes: usage.unusedPageBytes - previous.unusedPageBytes,
+          pendingPageBytes: usage.pendingPageBytes,
+          leases: usage.leases - previous.leases,
+          sourceCalls: headerCalls + pageCalls,
+          scatterCalls: usage.scatterCalls - previous.scatterCalls,
+          proofCalls: usage.proofCalls - previous.proofCalls,
+          temporaryCalls: usage.calls - previous.calls - pageCalls,
           staleReads: usage.staleReads - previous.staleReads,
           writes: usage.writes - previous.writes,
           calls: usage.calls - previous.calls,
@@ -446,17 +477,38 @@ async function runBenchmark(factMiB?: number) {
           wait,
           wal: statSync(path + "-wal").size,
         };
+        const incoming = previous.pendingPageBytes + original;
         previous = usage;
         report.push(row);
         console.info(dir, row);
         writeFileSync(join(dir, "usage.json"), JSON.stringify(report, null, 2));
         if (failure) throw failure;
+        expect(row.usedPageBytes + row.unusedPageBytes + row.pendingPageBytes, phase).toBe(
+          incoming
+        );
         expect(row.peak).toBeLessThan(fileBytes);
         if (!factMiB) expect(row.original).toBeLessThan(fileBytes);
         else {
           const visited = usage.scans.reduce((total, scan) => total + scan.rows, usage.currentRows);
           const initialAudit = captureFirst ? "first-capture" : "first-reconcile";
           expect(visited).toBe(phase === initialAudit ? mib * 16 : 0);
+          if (phase === initialAudit) {
+            expect(row.original).toBeGreaterThanOrEqual(mib * 1024 ** 2);
+            expect(pageCalls).toBeGreaterThan(0);
+            // 固定交错布局同时限制读取放大和调用次数，防止用大块浪费换取少量调用。
+            if (!captureFirst && !prefetch && !maxBatches && !auditRows && pageSize === 4096) {
+              expect(row.original, phase).toBeLessThanOrEqual(mib * 1.5 * 1024 ** 2);
+              expect(row.sourceCalls, phase).toBeLessThanOrEqual(mib * 15);
+            }
+          } else if (!prefetch && !maxBatches) {
+            // 每轮为库头、目标和索引路径预留 16 个 256 KiB 页组，另计散读和水位复核。
+            const rounds =
+              phase === "offline" || phase === "race" || phase === "reopen-pending" ? 2 : 1;
+            expect(row.sourcePageReads, phase).toBeLessThanOrEqual(
+              (rounds * 4 * 1024 ** 2) / pageSize
+            );
+            expect(row.sourceCalls, phase).toBeLessThanOrEqual(rounds * 64);
+          }
           if (phase.startsWith("reopen"))
             expect(row.receipts).toContainEqual(expect.objectContaining({ status: "hit" }));
           if (phase === "tampered")
@@ -474,7 +526,7 @@ async function runBenchmark(factMiB?: number) {
         await port.crash();
         port = startPort();
         await port.request({ action: "snapshotInventory" });
-        previous = { original: 0, writes: 0, bridgeMs: 0, calls: 0, staleReads: 0 };
+        previous = empty;
         sealed = undefined;
         await heartbeatSetup();
       };
@@ -528,7 +580,8 @@ async function runBenchmark(factMiB?: number) {
         }
         await write();
         if (receiptTest) {
-          // 进程退出前已写业务和捕获原件，尚未转换；重开须核实写前映像。
+          // 只在页差证据已持久化后要求命中。提交和写证据之间崩溃时必须退回全验。
+          await port.request({ action: "snapshotEvidenceFlushed" });
           await restart();
           await measure("reopen-pending", open);
           await measure("pending-reconcile", reconcile);

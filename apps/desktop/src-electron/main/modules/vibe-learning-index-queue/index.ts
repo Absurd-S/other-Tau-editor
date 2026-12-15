@@ -145,13 +145,26 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
     initializeResourceCardQueue();
     onReplicaTablesChanged(
       ["vibe_learning_resources", "vibe_learning_project", "resource_local_files"],
-      dbName => this.checkAndRecoverResources(dbName)
+      (dbName, _tables, resourceIds) => {
+        if (resourceIds?.size === 0) return;
+        return this.checkAndRecoverResources(dbName, { resourceIds });
+      },
+      200,
+      table => (table === "vibe_learning_resources" ? "id" : undefined),
+      (name, id) => {
+        const db = databaseModule.getDatabase(name);
+        if (db?.open) return VibeLearningResourceTable.recoveryFileOwners(db, id);
+      }
     );
     onReplicaTablesChanged(
       ["contents", "content_documents", "content_document_states", "content_document_blocks"],
-      dbName => {
+      (dbName, _tables, contentIds) => {
         const db = databaseModule.getDatabase(dbName);
         if (!db?.open) return;
+        if (contentIds) {
+          for (const id of contentIds) this.scheduleNoteResourceSync(dbName, id);
+          return;
+        }
         const linked = db
           .prepare(
             "SELECT DISTINCT CAST(substr(original_path,8) AS INTEGER) AS id FROM vibe_learning_resources WHERE source_type='note' AND original_path LIKE 'note://%'"
@@ -485,6 +498,8 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
   }
 
   private scheduleNoteResourceSync(mainDbName: string, contentId: number): void {
+    const source = databaseModule.getDatabase(mainDbName);
+    if (!source?.open) return;
     const key = `${mainDbName}:${contentId}`;
     const existing = this.noteSyncTimers.get(key);
     if (existing) clearTimeout(existing);
@@ -492,7 +507,7 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
       this.noteSyncTimers.delete(key);
       try {
         const db = databaseModule.getDatabase(mainDbName);
-        if (!db?.open) return;
+        if (!db?.open || db !== source) return;
         const linked = VibeLearningResourceTable.getNoteResourcesByContentId(db, contentId);
         if (linked.length === 0) return;
         const connectionId = databaseModule.commandConnection(mainDbName).connectionId;

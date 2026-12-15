@@ -114,31 +114,45 @@ export class RecoveryRowStore {
   }
   private cells(ref: RecoveryRowReference, table: Table): Cell[] {
     if (ref.key.length !== table.keys.length) throw new Error("保全主键列数不符");
-    return table.columns.map(column => {
-      const name = quoteIdentifier(column.name);
+    // 同一主键的类型、长度和数值一起读，正文和二进制原件仍按片取原始字节。
+    const key = ref.key.map(binding);
+    const cells: Cell[] = [];
+    for (let start = 0; start < table.columns.length; start += 64) {
+      const columns = table.columns.slice(start, start + 64);
+      const projection = columns.map(column => {
+        const name = quoteIdentifier(column.name);
+        return `typeof(${name}),CASE WHEN typeof(${name}) IN('text','blob') THEN length(CAST(${name} AS BLOB)) ELSE 0 END,CASE WHEN typeof(${name}) IN('integer','real') THEN ${name} ELSE NULL END`;
+      });
       const rows = this.statement(
-        `SELECT typeof(${name}),CASE WHEN typeof(${name}) IN('text','blob') THEN length(CAST(${name} AS BLOB)) ELSE 0 END,CASE WHEN typeof(${name}) IN('integer','real') THEN ${name} ELSE NULL END FROM ${quoteIdentifier(ref.table)} WHERE ${table.where} LIMIT 2`
+        `SELECT ${projection.join(",")} FROM ${quoteIdentifier(ref.table)} WHERE ${table.where} LIMIT 2`
       )
         .raw()
         .safeIntegers(true)
-        .all(...ref.key.map(binding)) as unknown[][];
-      if (rows.length !== 1) throw new Error("原记录不存在或主键不唯一，未移除任何原件");
-      const [storage, length, scalar] = rows[0];
-      if (!["null", "integer", "real", "text", "blob"].includes(String(storage)))
-        throw new Error("原记录存储类型未知");
-      const kind = storage as RecoveryStorageClass;
-      if (
-        (kind === "integer" && typeof scalar !== "bigint") ||
-        (kind === "real" && typeof scalar !== "number")
-      )
-        throw new Error("原记录数值读取无效");
-      return {
-        column,
-        storage: kind,
-        bytes: kind === "integer" || kind === "real" ? 8 : kind === "null" ? 0 : integer(length),
-        scalar: scalar as NativeScalar,
-      };
-    });
+        .all(...key) as unknown[][];
+      const values = rows[0];
+      if (rows.length !== 1 || !values || values.length !== columns.length * 3)
+        throw new Error("原记录不存在或主键不唯一，未移除任何原件");
+      for (const [index, column] of columns.entries()) {
+        const storage = values[3 * index],
+          length = values[3 * index + 1],
+          scalar = values[3 * index + 2];
+        if (!["null", "integer", "real", "text", "blob"].includes(String(storage)))
+          throw new Error("原记录存储类型未知");
+        const kind = storage as RecoveryStorageClass;
+        if (
+          (kind === "integer" && typeof scalar !== "bigint") ||
+          (kind === "real" && typeof scalar !== "number")
+        )
+          throw new Error("原记录数值读取无效");
+        cells.push({
+          column,
+          storage: kind,
+          bytes: kind === "integer" || kind === "real" ? 8 : kind === "null" ? 0 : integer(length),
+          scalar: scalar as NativeScalar,
+        });
+      }
+    }
+    return cells;
   }
   private streamSource(
     ref: RecoveryRowReference,
@@ -157,6 +171,7 @@ export class RecoveryRowStore {
         write(bytes);
         continue;
       }
+      if (!cell.bytes) continue;
       const query = this.statement(
         `SELECT substr(CAST(${quoteIdentifier(cell.column.name)} AS BLOB),?,?) FROM ${quoteIdentifier(ref.table)} WHERE ${table.where}`
       ).pluck();

@@ -636,16 +636,19 @@ async function createWorkerClient(
           data.command
         );
         if (data.command === "replica_capture_observe" && value && typeof value === "object") {
-          const remaining = Reflect.get(value, "pendingBatches");
-          if (Number.isSafeInteger(remaining) && remaining > 0) {
-            diagnostics.changed("capture", "summary", { pending: remaining, role: "source" });
+          if (Reflect.get(value, "pending") === true) {
+            const remaining: unknown = Reflect.get(value, "pendingBatches");
+            const known =
+              typeof remaining === "number" && Number.isSafeInteger(remaining) && remaining > 0;
+            if (known)
+              diagnostics.changed("capture", "summary", { pending: remaining, role: "source" });
             const task = pending.values().next().value;
             const report =
               task?.method === "open" || task?.method === "upgrade" ? onProgress : task?.progress;
             report?.({
               stage: "preparing-local",
               completed: converted,
-              total: converted + remaining,
+              total: known ? converted + remaining : undefined,
             });
           } else converted = 0;
         }
@@ -861,7 +864,7 @@ export async function createMobileReplicaWorker(
       receive: (bytes, sourceProtocolEpoch) => request("receive", { bytes, sourceProtocolEpoch }),
       receiveBatch: (frames, sourceProtocolEpoch) =>
         request("receiveBatch", { frames, sourceProtocolEpoch }),
-      retryRejectedInputs: () => request("retryRejectedInputs", undefined),
+      retryRejectedInputs: (manual = false) => request("retryRejectedInputs", manual),
       reconcile: progress => request("reconcile", undefined, progress),
       historyCollection: {
         observe: () => request("historyGcObserve", undefined),

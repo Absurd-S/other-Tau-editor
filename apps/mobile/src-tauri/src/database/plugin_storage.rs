@@ -530,7 +530,8 @@ mod tests {
     fn plugin_declaration_schema_upgrade_keeps_raw_values_and_unconfirmed_input() {
         let conn = Connection::open_in_memory().unwrap();
         super::super::migrator::ensure_main_schema(&conn).unwrap();
-        conn.execute_batch("ALTER TABLE plugin_entities DROP COLUMN storage_contract; ALTER TABLE plugin_records DROP COLUMN storage_contract;
+        conn.execute_batch("DROP INDEX idx_plugin_entities_undeclared; DROP INDEX idx_plugin_records_undeclared;
+    ALTER TABLE plugin_entities DROP COLUMN storage_contract; ALTER TABLE plugin_records DROP COLUMN storage_contract;
             INSERT INTO plugin_entities(id,plugin_id,kind,key,content_id,meta,create_time,update_time) VALUES(7,'legacy','note','old',0,CAST(x'00FF80' AS TEXT),9007199254740993,2);
             INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time) VALUES('old','legacy','notes',CAST(x'7B0020' AS TEXT),9007199254740993,2);
             INSERT INTO replica_inbox VALUES('plugin-queued',x'00FF80',NULL,'received',NULL);

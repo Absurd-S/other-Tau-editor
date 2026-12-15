@@ -64,7 +64,7 @@ function localFrameReader(
       ahead = undefined;
       return bytes;
     }
-    if (!endpoint.framesPage || mismatch) return;
+    if (mismatch) return;
     const page: Uint8Array[] = [];
     let size = 0;
     mismatch = true;
@@ -227,13 +227,21 @@ export async function* receiveReplicaRollupPages(
   }
   check?.();
   incremental?.progress({ stage: "applying" });
-  await endpoint.reconcile();
+  if (endpoint.reconcileRemote) await endpoint.reconcileRemote({ retryFailed: true });
+  else await endpoint.reconcile();
+  check?.();
   if (!historical && manifest.current.profile === endpoint.profile.hash) {
     try {
+      await endpoint.preparePeerHorizon?.();
+      check?.();
       await endpoint.adoptRollup({ witness, schemaRevision });
       return { witness, adopted: true };
     } catch (error) {
-      if (!(error instanceof Error) || !error.message.startsWith("REPLICA_ROLLUP_WAITING"))
+      if (
+        !(error instanceof Error) ||
+        (!error.message.startsWith("REPLICA_ROLLUP_WAITING") &&
+          !error.message.startsWith("REPLICA_PLAN_STALE"))
+      )
         throw error;
     }
   }

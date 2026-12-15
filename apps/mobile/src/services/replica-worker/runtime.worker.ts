@@ -328,7 +328,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
     case "receive":
       return value.receive(request.input.bytes, request.input.sourceProtocolEpoch);
     case "retryRejectedInputs":
-      return value.retryRejectedInputs();
+      return value.retryRejectedInputs(request.input);
     case "reconcile":
       return value.reconcile(
         throttleReplicaProgress(progress => post({ type: "progress", id: request.id, progress }))

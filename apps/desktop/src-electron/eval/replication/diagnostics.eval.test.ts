@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { upgradeWorkers } from "./activation-worker-fixture";
 import { replicaFeedbackMessage } from "@tau/database-replication/feedback";
 import { type ReplicaSyncProgress } from "@tau/database-replication/progress";
 // @vitest-environment node
@@ -6,6 +8,8 @@ import { canonicalJson } from "@tau/db-schema/replication";
 import {
   ReplicaDiagnostics,
   readReplicaDiagnosticState,
+  sampleReplicaDiagnosticState,
+  type ReplicaDiagnosticState,
   readReplicaDiagnosticEvent,
   replicaDiagnosticError,
   type ReplicaDiagnosticEvent,
@@ -177,6 +181,51 @@ it("只读摘要保持当前水位、未确认原包和冲突原件，失败事�
   expect(store.frames().map(frame => Buffer.from(frame).toString("hex"))).toEqual(framesBefore);
   db.exec("PRAGMA query_only=ON");
   expect(readReplicaDiagnosticState(db)).toEqual(summary.state);
+});
+
+it("诊断线程只看已提交快照，原生超出查询预算时保留水位并标出缺项", async ({ onTestFinished }) => {
+  const { directory, runActivationWorker } = await upgradeWorkers(onTestFinished);
+  const file = join(directory, "sample.db");
+  const store = await peer(undefined, file, "sample");
+  stores.push(store);
+  store.write(db => db.exec("INSERT INTO folders VALUES(1,'private input')"));
+  const db = store.driver.db;
+  const expected = readReplicaDiagnosticState(db);
+  const samples: ReplicaDiagnosticState[] = [];
+  db.exec("BEGIN IMMEDIATE; DELETE FROM replica_outbox");
+  try {
+    await runActivationWorker(
+      { kind: "diagnostics", file },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        state: value => samples.push(value),
+      }
+    );
+    expect(samples).toEqual([{ ...expected, sampledAt: expect.any(Number) }]);
+  } finally {
+    db.exec("ROLLBACK");
+  }
+  let queries = 0;
+  const partial = await sampleReplicaDiagnosticState(async sql => {
+    if (++queries === 2) throw new Error("REPLICA_QUERY_CAPACITY");
+    return db.prepare(sql).all() as Record<string, unknown>[];
+  });
+  expect(partial).toMatchObject({
+    revision: expected.revision,
+    sequence: "1",
+    omitted: "query-capacity",
+  });
+  expect(partial.queues.replica_outbox).toBeUndefined();
+  const message = replicaFeedbackMessage(
+    "feedback",
+    { ...store.diagnostics.snapshot(), state: partial },
+    4000
+  );
+  expect(message).toContain("query-capacity");
+  expect(message).not.toContain("private input");
 });
 
 it("真实收发关联同一轮次，空闲轮询不刷日志，故障重试后恢复且摘要有界", async () => {

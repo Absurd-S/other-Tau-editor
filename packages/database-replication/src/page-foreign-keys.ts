@@ -4,27 +4,31 @@ import { quoteIdentifier as quote } from "./catalog";
 import type { ReplicaRowAddress } from "./codec-admissions";
 import { bindValue } from "./physical";
 
-// 只分解单列、同存储类型的实际外键。复合键和隐式类型转换交回 SQLite。
+// 复合外键任意一列为 NULL 即不要求父行。比较时由父列提供亲和性和排序规则。
 function rowChecks(table: ReplicationTable, profile: ReplicationProfile, incremental = false) {
   const checks: string[] = [];
   for (const key of table.foreignKeys) {
     const target = profile.tables.find(item => item.name === key.targetTable);
-    const column = target?.columns.find(item => item.name === key.targetColumns[0]);
-    const type = column?.type.toLowerCase();
-    if (
-      !target ||
-      key.columns.length !== 1 ||
-      key.targetColumns.length !== 1 ||
-      !key.columns[0] ||
-      !column ||
-      (!(type === "integer" && target.primaryKey.length === 1 && column.primaryKey) &&
-        !(incremental && type === "text"))
-    )
-      return;
-    const child = "c." + quote(key.columns[0]);
-    const parent = "p." + quote(column.name);
-    checks.push(`(${child} IS NULL OR (typeof(${child})='${type}' AND EXISTS (
-      SELECT 1 FROM ${quote(target.name)} AS p WHERE ${parent}=+${child} AND typeof(${parent})='${type}')))`);
+    if (!target || !key.columns.length || key.columns.length !== key.targetColumns.length) return;
+    const absent: string[] = [];
+    const match: string[] = [];
+    for (const [index, name] of key.targetColumns.entries()) {
+      const column = target.columns.find(item => item.name === name);
+      const type = column?.type.toLowerCase();
+      if (!column || !key.columns[index]) return;
+      if (
+        !incremental &&
+        !(type === "integer" && target.primaryKey.length === 1 && column.primaryKey)
+      )
+        return;
+      const child = "c." + quote(key.columns[index]);
+      const parent = "p." + quote(name);
+      absent.push(child + " IS NULL");
+      match.push(parent + "=+" + child);
+      if (!incremental) match.push(`typeof(${child})='integer' AND typeof(${parent})='integer'`);
+    }
+    checks.push(`(${absent.join(" OR ")} OR EXISTS (
+      SELECT 1 FROM ${quote(target.name)} AS p WHERE ${match.join(" AND ")}))`);
   }
   return `SELECT ${checks.join(" AND ")} FROM ${quote(table.name)} AS c`;
 }
@@ -53,26 +57,22 @@ function checkReferencedColumn(
   db: Database.Database,
   target: ReplicationTable,
   name: string,
-  changes: readonly ReplicaRowAddress[],
-  requireExisting = false
+  changes: readonly ReplicaRowAddress[]
 ): (() => boolean) | undefined {
-  if (target.primaryKey.length !== 1) return;
-  const [pk] = target.primaryKey;
-  if (!pk) return;
+  if (!target.primaryKey.length) return;
   const column = target.columns.find(item => item.name === name);
   const type = column?.type.toUpperCase();
   if (type !== "TEXT" && type !== "INTEGER") return;
   const checks: (() => boolean)[] = [];
   const read = db
     .prepare(
-      `SELECT typeof(${quote(name)}) || ':' || hex(${quote(name)}) FROM ${quote(target.name)} WHERE ${quote(pk)} IS ?`
+      `SELECT typeof(${quote(name)}) || ':' || hex(${quote(name)}) FROM ${quote(target.name)} WHERE ${target.primaryKey.map(pk => quote(pk) + " IS ?").join(" AND ")}`
     )
     .pluck();
   for (const address of changes) {
     if (address.table !== target.name) continue;
     const values = address.key.map(bindValue);
     const before = read.get(...values);
-    if (before === undefined && !requireExisting) continue;
     if (typeof before !== "string" || !before.startsWith(type.toLowerCase() + ":")) return;
     checks.push(() => read.get(...values) === before);
   }
@@ -90,9 +90,9 @@ export function preparePageReferenceTargets(
   for (const name of new Set(changes.map(change => change.table))) {
     const columns = targets.get(name);
     const table = profile.tables.find(item => item.name === name);
-    if (!columns?.size || !table || table.primaryKey.length !== 1) continue;
+    if (!columns?.size || !table || !table.primaryKey.length) continue;
     const checks = [...new Set([...table.primaryKey, ...columns])].map(column =>
-      checkReferencedColumn(db, table, column, changes, true)
+      checkReferencedColumn(db, table, column, changes)
     );
     if (checks.every(check => check !== undefined))
       proofs.set(name, () => checks.every(check => check()));
@@ -112,22 +112,27 @@ export function preparePageForeignKeys(
 ): (() => boolean) | undefined {
   if (!changes.length) return () => true;
   const changed = new Set(changes.map(address => address.table));
-  const present = new Set<string>();
+  const references = new Map<
+    string,
+    {
+      target: ReplicationTable;
+      names: readonly string[];
+      children: { table: ReplicationTable; columns: readonly string[] }[];
+    }
+  >();
   const checks: (() => boolean)[] = [];
   for (const table of profile.tables) {
     if (!table.foreignKeys.length) continue;
     for (const key of table.foreignKeys) {
       if (!changed.has(key.targetTable)) continue;
       const target = profile.tables.find(item => item.name === key.targetTable);
-      const name = key.targetColumns[0];
-      if (!target || !name || key.targetColumns.length !== 1 || target.primaryKey.length !== 1)
+      const names = key.targetColumns;
+      if (!target?.primaryKey.length || !names.length || names.length !== key.columns.length)
         return;
-      const id = JSON.stringify([target.name, name]);
-      if (present.has(id)) continue;
-      present.add(id);
-      const preserved = checkReferencedColumn(db, target, name, changes);
-      if (!preserved) return;
-      checks.push(preserved);
+      const id = JSON.stringify([target.name, names]);
+      const reference = references.get(id) ?? { target, names, children: [] };
+      reference.children.push({ table, columns: key.columns });
+      references.set(id, reference);
     }
     if (!changed.has(table.name)) continue;
     const sql = rowChecks(table, profile, true);
@@ -142,6 +147,46 @@ export function preparePageForeignKeys(
       checks.push(() => {
         const valid = check.get(...address.key.map(bindValue));
         return valid === undefined || valid === 1n;
+      });
+    }
+  }
+  for (const { target, names, children } of references.values()) {
+    const types = names.map(name =>
+      target.columns.find(column => column.name === name)?.type.toLowerCase()
+    );
+    if (types.some(type => type !== "integer" && type !== "text")) return;
+    const exact =
+      !/\bCOLLATE\b/i.test(target.sql) &&
+      children.every(
+        ({ table, columns }) =>
+          !/\bCOLLATE\b/i.test(table.sql) &&
+          columns.every(
+            (name, i) =>
+              table.columns.find(column => column.name === name)?.type.toLowerCase() === types[i]
+          )
+      );
+    // 旧键可能是非主键，文本以原字节往返，避免 JS 字符串转换改变键。
+    const read = db
+      .prepare(`SELECT ${names.map(name => `typeof(${quote(name)}),CAST(${quote(name)} AS BLOB)`).join(",")}
+      FROM ${quote(target.name)} WHERE ${target.primaryKey.map(pk => quote(pk) + " IS ?").join(" AND ")}`)
+      .raw();
+    const lookup = (table: ReplicationTable, columns: readonly string[]) =>
+      db.prepare(
+        `SELECT 1 FROM ${quote(table.name)} WHERE ${columns.map((column, i) => `${quote(column)}=CAST(? AS ${types[i]})`).join(" AND ")} LIMIT 1`
+      );
+    const exists = lookup(target, names);
+    let reverse: Database.Statement[] | undefined;
+    for (const address of changes) {
+      if (address.table !== target.name) continue;
+      const before = read.get(...address.key.map(bindValue)) as unknown[] | undefined;
+      if (!before || types.some((_, i) => before[2 * i] === "null")) continue;
+      if (types.some((type, i) => before[2 * i] !== type)) return;
+      const values = types.map((_, i) => before[2 * i + 1] as Uint8Array);
+      checks.push(() => {
+        if (exists.get(...values)) return true;
+        if (!exact) return false;
+        reverse ??= children.map(({ table, columns }) => lookup(table, columns));
+        return !reverse.some(check => check.get(...values));
       });
     }
   }

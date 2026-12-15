@@ -12,6 +12,7 @@ export function useCalendars() {
   return useQuery({
     queryKey: ["calendar", "calendars"],
     queryFn: () => tauri.calendarGetAll(),
+    meta: { replicaTables: ["calendar", "calendar_group", "calendar_event"] },
     staleTime: CALENDAR_STALE_MS,
   });
 }

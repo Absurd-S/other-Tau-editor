@@ -7,7 +7,7 @@ import {
   type ReplicationProfile,
   type ReplicaProfileHistoryStep,
 } from "@tau/db-schema/replication";
-import { encodeUtf8, decodeUtf8 } from "./bytes";
+import { Buffer, encodeUtf8, decodeUtf8 } from "./bytes";
 import { createHash } from "./crypto";
 import type { ReplicaDataScope } from "./transport";
 
@@ -70,9 +70,28 @@ export async function encodeReplicaProfileMaterial(
   return bytes;
 }
 
+// 同一进程的只读规划、接管与重开会遇到相同原件。规则摘要不覆盖本机声明，复用前必须核对完整字节。
+const materials = new Map<string, { raw: Buffer; profile: ReplicationProfile }>();
+let materialBytes = 0;
+function immutable(value: unknown) {
+  if (!value || typeof value !== "object" || Object.isFrozen(value)) return;
+  for (const child of Object.values(value)) immutable(child);
+  Object.freeze(value);
+}
+
 export function decodeReplicaProfileMaterial(bytes: Uint8Array, hash: string): ReplicationProfile {
   if (bytes.byteLength > maxMaterialBytes) throw capacity();
   if (!profileHash(hash)) throw damaged();
+  const previous = materials.get(hash);
+  if (
+    previous &&
+    previous.raw.length === bytes.length &&
+    previous.raw.equals(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
+  ) {
+    materials.delete(hash);
+    materials.set(hash, previous);
+    return previous.profile;
+  }
   try {
     const value = readObject(JSON.parse(decodeUtf8(bytes)));
     if (
@@ -105,7 +124,23 @@ export function decodeReplicaProfileMaterial(bytes: Uint8Array, hash: string): R
         )
     )
       throw damaged();
-    return { version: 1, hash, tables };
+    const profile: ReplicationProfile = { version: 1, hash, tables };
+    if (bytes.byteLength <= 4 * 1024 * 1024) {
+      immutable(profile);
+      if (previous) {
+        materials.delete(hash);
+        materialBytes -= previous.raw.byteLength;
+      }
+      while (materialBytes + bytes.byteLength > 4 * 1024 * 1024 || materials.size >= 16) {
+        const first = materials.entries().next().value;
+        if (!first) break;
+        materials.delete(first[0]);
+        materialBytes -= first[1].raw.byteLength;
+      }
+      materials.set(hash, { raw: Buffer.from(bytes), profile });
+      materialBytes += bytes.byteLength;
+    }
+    return profile;
   } catch {
     throw damaged();
   }

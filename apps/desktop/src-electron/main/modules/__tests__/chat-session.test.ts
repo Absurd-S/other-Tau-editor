@@ -309,7 +309,7 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
     ).run(id, extra.scope, extra.domainRef ?? null, extra.sessionFile ?? `${id}.jsonl`);
   };
 
-  it("幂等归并旧阅读页分桶至 main-chat，保留 sessionFile 并写入 discussed_in 血缘", () => {
+  it("幂等归并旧阅读页分桶至 main-chat，保留 sessionFile 并写入 discussed_in 血缘", async () => {
     db.exec(`
       CREATE TABLE entity_lineage (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -340,7 +340,7 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
     legacy("main-s1", { scope: "main-chat", sessionFile: "104_main-s1.jsonl" });
 
     // 第一次归并迁移 3 条阅读页历史会话
-    expect(ChatSessionTable.mergeLegacyReadingScopes(db)).toBe(3);
+    expect(await ChatSessionTable.mergeLegacyReadingScopes(db)).toBe(3);
 
     expect(ChatSessionTable.getById(db, "pdf-s1")).toMatchObject({
       scope: "main-chat",
@@ -379,7 +379,7 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
     ).toEqual([{ kind: "chat-session", id: "aud-s1" }]);
 
     // 重复执行幂等无副作用
-    expect(ChatSessionTable.mergeLegacyReadingScopes(db)).toBe(0);
+    expect(await ChatSessionTable.mergeLegacyReadingScopes(db)).toBe(0);
     expect(readFileSync(original.sessionFile)).toEqual(originalBytes);
     expect(
       EntityLineageTable.findSrc(db, { kind: "chat-session", id: "pdf-s1" }, "discussed_in")
@@ -393,19 +393,19 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
 
   it.each([null, "", "pdf-target", "0x2", "1e3", "9007199254740993", "-1", "1.5"])(
     "归属 %s 非法时拒绝整批迁移并保全原始数据",
-    domainRef => {
+    async domainRef => {
       createLineage();
       legacy("valid", { scope: "pdf-chat", domainRef: "42" });
       legacy("invalid", { scope: "audio-note-chat", domainRef });
       const before = db.prepare("SELECT * FROM chat_session ORDER BY id").all();
-      expect(() => ChatSessionTable.mergeLegacyReadingScopes(db)).toThrow("归属无效");
+      await expect(ChatSessionTable.mergeLegacyReadingScopes(db)).rejects.toThrow("归属无效");
       expect(db.prepare("SELECT * FROM chat_session ORDER BY id").all()).toEqual(before);
       expect(db.prepare("SELECT count(*) AS count FROM entity_lineage").get()).toEqual({
         count: 0,
       });
     }
   );
-  it("迁移中途写入失败时回滚先前行与血缘，不触碰会话文件", () => {
+  it("迁移中途写入失败时回滚先前行与血缘，不触碰会话文件", async () => {
     createLineage();
     const session = native("rollback-reading");
     const bytes = readFileSync(session.sessionFile);
@@ -419,26 +419,28 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
       `CREATE TRIGGER fail_second BEFORE INSERT ON entity_lineage WHEN NEW.dst_id='second' BEGIN SELECT RAISE(ABORT,'lineage unavailable'); END`
     );
     const before = db.prepare("SELECT * FROM chat_session ORDER BY id").all();
-    expect(() => ChatSessionTable.mergeLegacyReadingScopes(db)).toThrow("lineage unavailable");
+    await expect(ChatSessionTable.mergeLegacyReadingScopes(db)).rejects.toThrow(
+      "lineage unavailable"
+    );
     expect(db.prepare("SELECT * FROM chat_session ORDER BY id").all()).toEqual(before);
     expect(db.prepare("SELECT count(*) AS count FROM entity_lineage").get()).toEqual({ count: 0 });
     expect(readFileSync(session.sessionFile)).toEqual(bytes);
   });
-  it("缺少或损坏血缘表时明确失败并保留旧作用域供修复重试", () => {
+  it("缺少或损坏血缘表时明确失败并保留旧作用域供修复重试", async () => {
     legacy("legacy", { scope: "video-note-chat", domainRef: "7" });
-    expect(() => ChatSessionTable.mergeLegacyReadingScopes(db)).toThrow("no such table");
+    await expect(ChatSessionTable.mergeLegacyReadingScopes(db)).rejects.toThrow("no such table");
     expect(ChatSessionTable.getById(db, "legacy")).toMatchObject({
       scope: "video-note-chat",
       domainRef: "7",
     });
     db.exec("CREATE TABLE entity_lineage(id INTEGER PRIMARY KEY)");
-    expect(() => ChatSessionTable.mergeLegacyReadingScopes(db)).toThrow();
+    await expect(ChatSessionTable.mergeLegacyReadingScopes(db)).rejects.toThrow();
     expect(ChatSessionTable.getById(db, "legacy")).toMatchObject({
       scope: "video-note-chat",
       domainRef: "7",
     });
     db.exec("DROP TABLE entity_lineage");
     createLineage();
-    expect(ChatSessionTable.mergeLegacyReadingScopes(db)).toBe(1);
+    expect(await ChatSessionTable.mergeLegacyReadingScopes(db)).toBe(1);
   });
 });

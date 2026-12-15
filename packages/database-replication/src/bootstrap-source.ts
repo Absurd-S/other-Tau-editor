@@ -310,6 +310,9 @@ export function seedBootstrapSource(
     }
     const stamp = { clock: "0", actor: "seed", sequence: "0" };
     const lookup = {
+      deletionOwners(): never {
+        throw new Error("初次复制快照不能包含删除事件");
+      },
       binding: (name: string, address: readonly SqlValue[]) => identities.binding(name, address),
       current(ref: RowReference): LogicalRow | undefined {
         const binding = identities.byReference(ref);

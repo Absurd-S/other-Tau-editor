@@ -1,4 +1,5 @@
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { measureReplicaWork } from "@tau/database-replication/diagnostics";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import {
   CodecRowAdmissions,
@@ -27,6 +28,85 @@ import { binding, exchange, peer, policies, visible } from "./fixture";
 
 const stores: ReplicaStore[] = [];
 const directories: string[] = [];
+
+it.runIf(process.env.TAU_CODEC_REFERENCE_STRESS === "1")(
+  "多轮顺扫超过缓存预算后仍复用稳定依据，原件改动撤销命中",
+  async () => {
+    const driver = new ReplicaDriver({ nativeBinding: binding });
+    const { db } = driver;
+    try {
+      db.exec(`CREATE TABLE inputs(id TEXT PRIMARY KEY NOT NULL,value INTEGER NOT NULL);
+      CREATE TABLE checks(id TEXT PRIMARY KEY NOT NULL,target TEXT NOT NULL,expected TEXT NOT NULL);
+      INSERT INTO inputs VALUES('shared',1);
+      WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<1200)
+      INSERT INTO checks SELECT printf('%02048d', n),'shared','1' FROM ids;`);
+      const profile = await compileReplicationProfile(
+        readReplicationCatalog(db),
+        { checks: { codecs: { expected: "json-value@1" } } },
+        async bytes => createHash("sha256").update(bytes).digest("hex")
+      );
+      let checks = 0;
+      const rule: NonNullable<ReplicaValueCodec["rowValidation"]> = {
+        cacheable: true,
+        reads: ["inputs"],
+        validate(row, read) {
+          checks++;
+          const value = read("inputs", [row.target])?.value;
+          if (
+            value?.kind !== "integer" ||
+            row.expected?.kind !== "text" ||
+            value.value !== row.expected.value
+          )
+            throw new Error("dependency changed");
+        },
+      };
+      const admissions = new CodecRowAdmissions(db, profile, {
+        "json-value@1": { ...standardReplicaCodecs["json-value@1"], rowValidation: rule },
+      });
+      const scan = () => {
+        checks = 0;
+        admissions.prepare()();
+        return checks;
+      };
+      const cold = scan();
+      const warm = scan();
+      console.info("超额准入顺扫", { cold, warm });
+      expect(cold).toBeGreaterThan(1000);
+      expect(warm).toBeLessThan(cold);
+      db.exec("INSERT INTO inputs SELECT id,1 FROM checks;UPDATE checks SET target=id");
+      scan();
+      const proof = admissions.coverage(admissions.snapshot());
+      if (!proof) throw new Error("超额引用丢失未命中证明");
+      admissions.restoreVerifiedImage(JSON.parse(JSON.stringify(proof)));
+      const changed = (id: string) => [{ table: "inputs", key: [sqlValue(id)] }];
+      checks = 0;
+      db.exec("INSERT INTO inputs VALUES('unrelated',1)");
+      admissions.prepare(changed("unrelated"))();
+      expect(checks).toBe(0);
+      const target = db
+        .prepare("SELECT target FROM checks ORDER BY id DESC LIMIT 1")
+        .pluck()
+        .get() as string;
+      const ranges = admissions.collectRanges(admissions.missingCoverage(), () => undefined);
+      admissions.useRanges(structuredClone(ranges));
+      const work = measureReplicaWork(db);
+      db.prepare("UPDATE inputs SET value=2 WHERE id=?").run(target);
+      expect(() => admissions.prepare(changed(target))).toThrow("dependency changed");
+      const cost = work();
+      console.info("补验证明命中", { rows: cost.admissionRows, scans: cost.fullOwnerScans });
+      expect(cost.fullOwnerScans).toBe(0);
+      expect(cost.admissionRows).toBeLessThan(cold / 4);
+      expect(scan).toThrow("dependency changed");
+      db.prepare("UPDATE inputs SET value=1 WHERE id=?").run(target);
+      db.prepare("UPDATE checks SET target='unrelated' WHERE id=?").run(target);
+      admissions.prepare([{ table: "checks", key: [sqlValue(target)] }])();
+      db.exec("UPDATE inputs SET value=2 WHERE id='unrelated'");
+      expect(() => admissions.prepare(changed("unrelated"))).toThrow("dependency changed");
+    } finally {
+      driver.close();
+    }
+  }
+);
 
 it("纯准入复用仍复核二进制与缺失依赖，回滚和替换校验器不能沿用旧依据", async () => {
   const driver = new ReplicaDriver({ nativeBinding: binding }),
@@ -312,6 +392,18 @@ it("冷开后批量改写历史时，最后一批祖先变化仍会拒绝不匹�
       );
     });
     expect(update).toThrow("历史祖先已经改变");
+    // 旧后继仍指向原主键。根据新分区反查会漏掉它。
+    for (const sql of [
+      "UPDATE versions SET doc='other', value='changed' WHERE id=70",
+      "DELETE FROM versions WHERE id=70",
+    ]) {
+      expect(
+        db.transaction(() => {
+          db.exec(sql);
+          admissions.prepare([{ table: "versions", key: [sqlValue(70n)] }]);
+        })
+      ).toThrow("历史祖先已经改变");
+    }
     expect(db.prepare("SELECT value FROM versions WHERE id=70").pluck().get()).toBe("original");
   } finally {
     driver.close();

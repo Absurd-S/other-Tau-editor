@@ -1,7 +1,8 @@
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { cachedReplicaJoinRead } from "@tau/database-replication/rollup-join";
 import { bytesHash } from "@tau/database-replication/transport";
-import type { StorageLease } from "../../src/services/replica-worker/native-files";
+import { nativeOverlay } from "../../src/services/replica-worker/native-vfs";
+import { nativeFileCall, type StorageLease } from "../../src/services/replica-worker/native-files";
 import { openPlanningStorage, storageFailure } from "../../src/services/replica-worker/storage";
 import type { MobileCaptureScope } from "../../src/services/replica-capture";
 
@@ -33,7 +34,8 @@ async function run({ scope, lease, fault, resume }: Input) {
   }
   const failure = names[fault];
   if (failure) FileSystemDirectoryHandle.prototype.getFileHandle = fail(failure);
-  if (fault === "missing") Object.defineProperty(navigator, "storage", { value: undefined });
+  if (fault === "missing" || fault === "native-full")
+    Object.defineProperty(navigator, "storage", { value: undefined });
   if (fault === "handle")
     Object.defineProperty(FileSystemFileHandle.prototype, "createSyncAccessHandle", {
       value: fail("NotSupportedError"),
@@ -52,6 +54,7 @@ async function run({ scope, lease, fault, resume }: Input) {
       scope,
       async <T>() => {
         opens++;
+        if (fault === "native-full") throw new Error("REPLICA_STORAGE_FULL");
         return lease as T;
       },
       diagnostics
@@ -60,7 +63,49 @@ async function run({ scope, lease, fault, resume }: Input) {
     return { error: storageFailure(error), opens, events };
   }
   const { runtime } = storage;
+  let sequentialWrites: number | undefined;
   try {
+    if (fault === "security" && !resume) {
+      let reject = true;
+      let writes = 0;
+      const call = nativeFileCall(lease, diagnostics);
+      const overlay = nativeOverlay((request, data) => {
+        if (request.op === "write") {
+          if (reject) {
+            reject = false;
+            throw new Error("REPLICA_STORAGE_FULL");
+          }
+          writes++;
+        }
+        return call(request, data);
+      });
+      try {
+        const bytes = Uint8Array.from({ length: 4 * 1024 * 1024 + 13 }, (_, i) => i % 251);
+        try {
+          overlay.write(bytes, { at: 0 });
+          throw new Error("capacity failure lost");
+        } catch (error) {
+          if (!(error instanceof Error && error.message === "REPLICA_STORAGE_FULL")) throw error;
+        }
+        // 驱逐时写失败不可把脏字节标成已保存。后续读使余下的脏块也经过原生端口。
+        const tail = bytes.subarray(bytes.length - 9);
+        overlay.write(tail, { at: bytes.length - tail.length });
+        const prefix = new Uint8Array(65536);
+        overlay.read(prefix, { at: 0 });
+        if (bytesHash(prefix) !== bytesHash(bytes.subarray(0, prefix.length)))
+          throw new Error("capacity retry lost prefix");
+        overlay.write(bytes, { at: 0 });
+        const actual = new Uint8Array(bytes.length);
+        if (
+          overlay.read(actual, { at: 0 }) !== bytes.length ||
+          bytesHash(actual) !== bytesHash(bytes)
+        )
+          throw new Error("native overlay readback failed");
+        sequentialWrites = writes;
+      } finally {
+        overlay.close();
+      }
+    }
     if (fault === "runtime") {
       FileSystemDirectoryHandle.prototype.getFileHandle = fail("SecurityError");
       const spools = await storage.spools();
@@ -184,7 +229,7 @@ async function run({ scope, lease, fault, resume }: Input) {
       await read("fixture/checkpoint-parts/" + slot + ".bin");
     }
     if (resume) await cache.clear();
-    return { opens, events, downloads, hash: hashes[0] };
+    return { opens, events, downloads, hash: hashes[0], sequentialWrites };
   } finally {
     await runtime.closePlanningFiles();
   }

@@ -10,12 +10,37 @@ import {
 import { readRecoveryHeader, RECOVERY_HEADER_BYTES } from "@tau/db-schema/recovery";
 import type { CapturedRow, NativeScalar } from "./driver";
 import { quoteIdentifier as q } from "./catalog";
-import { referencedPublicationScopes, type ReplicaPublicationPolicy } from "./publication-queue";
+import {
+  publicationSnapshot,
+  referencedPublicationScopes,
+  type ReplicaPublicationPolicy,
+} from "./publication-queue";
 import { replicaDiagnosticId } from "./diagnostics";
 import { includeReferrers } from "./local-rows";
 import { ReplicaIdentities } from "./reference-storage";
 
-export const CHUNKED_SCOPE_PREFIX = "chunked-blob:";
+const chunkedScope = "chunked-blob";
+export const CHUNKED_SCOPE_PREFIX = chunkedScope + ":";
+// BINARY 排序中冒号的直接后继是分号，范围内包含以任意 Unicode 字符开头的清单键。
+const scopeEnd = chunkedScope + ";";
+
+export function pendingChunkedManifests(db: Database.Database) {
+  const keys = db
+    .prepare(
+      "SELECT DISTINCT link_key FROM replica_publication_links WHERE kind='scope' AND link_key>=? AND link_key<?"
+    )
+    .pluck()
+    .all(CHUNKED_SCOPE_PREFIX, scopeEnd) as string[];
+  return new Set(keys.map(key => key.slice(CHUNKED_SCOPE_PREFIX.length)));
+}
+
+export function hasOtherPublicationScopes(db: Database.Database) {
+  return !!db
+    .prepare(`SELECT 1 FROM replica_publication_links WHERE kind='scope' AND link_key<?
+    UNION ALL SELECT 1 FROM replica_publication_links WHERE kind='scope' AND link_key>=? LIMIT 1`)
+    .get(CHUNKED_SCOPE_PREFIX, scopeEnd);
+}
+
 export class ChunkedBlobError extends Error {
   constructor(
     readonly code:
@@ -218,6 +243,8 @@ export function chunkedBlobPublicationPolicy(
   const identities = new ReplicaIdentities(database);
   const owners = new Set(verifier.manifests.map(table => table.name));
   includeReferrers(verifier.profile, owners);
+  const verified = new Map<string, boolean>();
+  let snapshot: string | undefined;
   return {
     localInputs: [],
     scopes(event, current) {
@@ -230,7 +257,7 @@ export function chunkedBlobPublicationPolicy(
         ),
       ].sort();
     },
-    ready(scope) {
+    ready(scope, committedChanges) {
       if (!scope.startsWith(CHUNKED_SCOPE_PREFIX)) return invalid("发布范围类型未知");
       const ref: unknown = JSON.parse(scope.slice(CHUNKED_SCOPE_PREFIX.length));
       if (!Array.isArray(ref) || ref.length !== 3 || ref.some(item => typeof item !== "string"))
@@ -245,7 +272,16 @@ export function chunkedBlobPublicationPolicy(
       if (!local) return false;
       const key = local.local;
       if (key.length !== 1) return invalid("发布清单本机映射无效");
-      return verifier.verify(table, nativeValue(readSqlValue(key[0])), true);
+      const stamp = publicationSnapshot(database, committedChanges);
+      if (stamp !== snapshot) {
+        verified.clear();
+        snapshot = stamp;
+      }
+      const previous = verified.get(scope);
+      if (stamp && previous !== undefined) return previous;
+      const valid = verifier.verify(table, nativeValue(readSqlValue(key[0])), true);
+      if (stamp && scope.length <= 1024 && verified.size < 1024) verified.set(scope, valid);
+      return valid;
     },
     diagnosticScope(scope) {
       const ref: unknown = JSON.parse(scope.slice(CHUNKED_SCOPE_PREFIX.length));
@@ -280,8 +316,11 @@ export function combineChunkedPublicationPolicy(
       [
         ...new Set([...automatic.scopes(event, current), ...provided.scopes(event, current)]),
       ].sort(),
-    ready: scope =>
-      scope.startsWith(CHUNKED_SCOPE_PREFIX) ? automatic.ready(scope) : provided.ready(scope),
+    ready: (scope, committedChanges) =>
+      (scope.startsWith(CHUNKED_SCOPE_PREFIX) ? automatic : provided).ready(
+        scope,
+        committedChanges
+      ),
     diagnosticScope: scope =>
       (scope.startsWith(CHUNKED_SCOPE_PREFIX) ? automatic : provided).diagnosticScope?.(scope) ??
       {},

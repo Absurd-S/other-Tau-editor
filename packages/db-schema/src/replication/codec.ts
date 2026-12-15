@@ -280,7 +280,52 @@ export function decodeReplicaEvent(
 ): ReplicaEvent {
   if (bytes.length > limits.maxBytes) throw new Error("复制包超出接纳预算");
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  const value = readObject(JSON.parse(text));
+  const event = readEvent(JSON.parse(text), profile, limits);
+  if (text !== canonicalJson(event)) throw new Error("复制包不是规范编码");
+  return event;
+}
+
+// 本机捕获已是对象。仍拒绝额外字段、重复成员及非规范顺序，避免将整份正文再次解析成对象。
+export function validateCapturedEvent(
+  input: ReplicaEvent,
+  profile: ReplicationProfile,
+  limits: ReplicaDecodeLimits
+) {
+  const event = readEvent(input, profile, limits);
+  const same = (left: unknown, right: unknown): boolean => {
+    if (left === right) return true;
+    if (Array.isArray(right))
+      return (
+        Array.isArray(left) &&
+        left.length === right.length &&
+        right.every((value, index) => Object.hasOwn(left, index) && same(left[index], value))
+      );
+    if (
+      !left ||
+      !right ||
+      typeof left !== "object" ||
+      typeof right !== "object" ||
+      Array.isArray(left)
+    )
+      return false;
+    const keys = Object.keys(right);
+    return (
+      Object.keys(left).length === keys.length &&
+      keys.every(
+        key => Object.hasOwn(left, key) && same(Reflect.get(left, key), Reflect.get(right, key))
+      )
+    );
+  };
+  if (!same(input, event)) throw new Error("复制包不是规范编码");
+  return event;
+}
+
+function readEvent(
+  input: unknown,
+  profile: ReplicationProfile,
+  limits: ReplicaDecodeLimits
+): ReplicaEvent {
+  const value = readObject(input);
   if (value.protocol !== 1) throw new UnsupportedReplicaProtocol("复制协议不兼容");
   if (value.profile !== profile.hash) throw new UnsupportedReplicaProtocol("复制 schema 不兼容");
   const actor = readText(value.actor);
@@ -315,6 +360,5 @@ export function decodeReplicaEvent(
     dependencies,
     mutations,
   };
-  if (text !== canonicalJson(event)) throw new Error("复制包不是规范编码");
   return event;
 }

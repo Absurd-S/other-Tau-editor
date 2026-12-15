@@ -41,9 +41,7 @@ import { TaskAssistantEngine, type TaskInput } from "./engine";
 import { queryEvents, queryOperations, queryTasks } from "./query";
 import { descendantIds } from "./independent";
 import { fail } from "./common";
-import { syncDocumentSchedules } from "./calendar";
-import { readDocumentTask } from "./documents";
-import { resolveDocTaskSources } from "../doc-tasks/sources";
+import { DocumentScheduleRecovery } from "./schedule-recovery";
 import holidayService from "../holiday-service";
 import { dateTime, localDate } from "./common";
 
@@ -391,6 +389,21 @@ class TaskAssistantModule {
         return result;
       }
     );
+    const queues = new WeakMap<import("better-sqlite3").Database, DocumentScheduleRecovery>();
+    const schedules = (name: string) => {
+      const db = databaseModule.getDatabase(name);
+      if (!db?.open) return;
+      let queue = queues.get(db);
+      if (!queue) {
+        queue = new DocumentScheduleRecovery(
+          db,
+          () => db.open && databaseModule.getDatabase(name) === db,
+          () => notify(name)
+        );
+        queues.set(db, queue);
+      }
+      return queue;
+    };
     const recover = (onlyName?: string) => {
       for (const [name, db] of databaseModule.databases) {
         if (onlyName && onlyName !== name) continue;
@@ -417,33 +430,7 @@ class TaskAssistantModule {
               );
             this.indexedDays.set(name, day);
           }
-          const links = db
-            .prepare(
-              "SELECT DISTINCT content_id,content_created_at,task_id FROM doc_task_calendar_link"
-            )
-            .all() as Array<{ content_id: number; content_created_at: number; task_id: string }>;
-          const sources = resolveDocTaskSources(
-            db,
-            links.map(link => link.content_id)
-          );
-          db.transaction(() => {
-            for (const link of links) {
-              const ref = {
-                kind: "document" as const,
-                contentId: link.content_id,
-                createdAt: link.content_created_at,
-                taskId: link.task_id,
-              };
-              const row = db
-                .prepare("SELECT 1 FROM content_snapshots WHERE id=? AND create_time=?")
-                .get(ref.contentId, ref.createdAt);
-              const exists =
-                row &&
-                sources.has(ref.contentId) &&
-                taskNode(readTaskContent(db, ref.contentId, ref.createdAt), ref.taskId);
-              syncDocumentSchedules(db, ref, exists ? readDocumentTask(db, ref).title : null);
-            }
-          })();
+          schedules(name)?.poll();
           if ((db.prepare("SELECT total_changes() n").get() as { n: number }).n !== before)
             notify(name);
           void this.prepareHolidays(
@@ -459,58 +446,13 @@ class TaskAssistantModule {
     };
     databaseModule.onDatabaseConnected(name => recover(name));
     onReplicaTablesChanged(
-      [
-        "contents",
-        "content_documents",
-        "content_document_states",
-        "content_document_blocks",
-        "todo_item",
-        "todo_group",
-        "calendar",
-        "calendar_event",
-        "calendar_event_recurrence",
-        "calendar_event_exception",
-        "doc_task_calendar_link",
-        "document_task_exclusions",
-        "document_task_promotions",
-      ],
-      name => recover(name)
+      ["contents", "content_documents", "content_document_states", "content_document_blocks"],
+      (name, _tables, ids) => schedules(name)?.enqueue(ids)
     );
-    onContentWritten(({ dbName, contentId }) => {
-      // 正文通知可能发生在事务内，提交后读取最新状态再协调关联安排。
-      setTimeout(() => {
-        const db = databaseModule.getDatabase(dbName);
-        if (!db?.open || db.inTransaction) return;
-        const links = db
-          .prepare(
-            "SELECT DISTINCT content_created_at,task_id FROM doc_task_calendar_link WHERE content_id=?"
-          )
-          .all(contentId) as Array<{ content_created_at: number; task_id: string }>;
-        if (!links.length) return;
-        try {
-          db.transaction(() => {
-            for (const link of links) {
-              const ref = {
-                kind: "document" as const,
-                contentId,
-                createdAt: link.content_created_at,
-                taskId: link.task_id,
-              };
-              let title: string | null = null;
-              const exists = db
-                .prepare("SELECT 1 FROM content_snapshots WHERE id=? AND create_time=?")
-                .get(contentId, ref.createdAt);
-              if (exists && taskNode(readTaskContent(db, contentId, ref.createdAt), ref.taskId))
-                title = readDocumentTask(db, ref).title;
-              syncDocumentSchedules(db, ref, title);
-            }
-          })();
-          notify(dbName);
-        } catch (error) {
-          console.error("[task-assistant] 正文安排联动失败", { dbName, contentId, error });
-        }
-      }, 0);
-    });
+    onReplicaTablesChanged(["todo_group", "calendar_event", "doc_task_calendar_link"], name =>
+      schedules(name)?.poll()
+    );
+    onContentWritten(({ dbName, contentId }) => schedules(dbName)?.enqueue(new Set([contentId])));
     this.timer = setInterval(recover, 60_000);
     this.timer.unref();
     recover();

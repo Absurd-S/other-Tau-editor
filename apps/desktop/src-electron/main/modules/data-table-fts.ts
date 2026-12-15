@@ -221,7 +221,8 @@ function resolveTableOwners(
     });
   }
 
-  const activeProjects = activeProjectsInput ?? loadActiveProjectIds(mainDb);
+  const activeProject = mainDb.prepare("SELECT 1 FROM project WHERE id=? AND archived=0");
+  const isActive = (pid: number) => activeProjectsInput?.has(pid) ?? !!activeProject.get(pid);
 
   // 2. 项目表格（同表对应多个 project_item 时，只要存在任意未归档项目归属即可打开）
   const remaining = uniqueIds.filter(id => !owners.has(id));
@@ -244,7 +245,7 @@ function resolveTableOwners(
     for (const item of pItems) {
       if (owners.has(item.ref_id)) continue;
       const pids = parseArray<number>(item.projects, "project_item.projects").map(Number);
-      const projectId = pids.find(pid => activeProjects.has(pid));
+      const projectId = pids.find(isActive);
       if (!projectId) continue;
       owners.set(item.ref_id, {
         title: item.title || "未命名表格",
@@ -270,7 +271,7 @@ function resolveTableOwners(
               | undefined;
             if (!pRow) continue;
             const pids = parseArray<number>(pRow.projects, "project_item.projects").map(Number);
-            if (!pids.some(pid => activeProjects.has(pid))) continue;
+            if (!pids.some(isActive)) continue;
           }
           const pickerKind =
             ref.kind === "project-item"
@@ -298,14 +299,18 @@ function resolveTableOwners(
 }
 
 /** 查询当前库中允许进入行级 FTS 的普通数据表 id 与 update_time（与可打开归属单一事实源一致） */
-function listEligibleTableMeta(mainDb: Database.Database): Map<number, number> {
+function listEligibleTableMeta(
+  mainDb: Database.Database,
+  ids?: readonly number[]
+): Map<number, number> {
   const rows = mainDb
     .prepare(
       `SELECT t.id, t.update_time FROM data_tables t
        LEFT JOIN data_table_queries q ON q.table_id = t.id
-       WHERE t.ref_count > 0 AND q.table_id IS NULL`
+       WHERE t.ref_count > 0 AND q.table_id IS NULL
+       ${ids ? "AND t.id IN (SELECT value FROM json_each(?))" : ""}`
     )
-    .all() as Array<{ id: number; update_time: number }>;
+    .all(...(ids ? [JSON.stringify(ids)] : [])) as Array<{ id: number; update_time: number }>;
   if (rows.length === 0) return new Map();
 
   const owners = resolveTableOwners(
@@ -893,7 +898,7 @@ export async function reindexDataTableRowsFtsAsync(
   if (!ensureFtsSourcesSchema(indexDb)) return { processed: 0, indexedRows: 0, aborted: false };
   const ids = [...new Set(tableIds.filter(id => Number.isSafeInteger(id) && id > 0))];
   if (ids.length === 0) return { processed: 0, indexedRows: 0, aborted: false };
-  const eligible = listEligibleTableMeta(mainDb);
+  const eligible = listEligibleTableMeta(mainDb, ids);
   let processed = 0;
   let indexedRows = 0;
   for (let i = 0; i < ids.length; i++) {
@@ -937,29 +942,67 @@ export async function reconcileDataTableRowsFts(
   return { processed, indexedRows, aborted: false };
 }
 
-/** 根据被修改的正文 contentId 找出所属数据表 id（行详情正文更新时增量刷新用） */
-export function findDataTablesByDetailContentIds(
-  mainDb: Database.Database,
-  contentIds: readonly number[]
-): number[] {
-  const target = new Set(contentIds.filter(id => Number.isSafeInteger(id) && id > 0));
-  if (target.size === 0) return [];
-  const rows = mainDb
-    .prepare(
-      `SELECT id, rows FROM data_tables
-       WHERE ref_count > 0 AND instr(rows, '"detailContentId"') > 0`
-    )
-    .all() as Array<{ id: number; rows: string | null }>;
-  const matched: number[] = [];
-  for (const table of rows) {
-    const tableRows = parseArray<RowData>(table.rows, "data_tables.rows");
-    if (
-      tableRows.some(r => typeof r.detailContentId === "number" && target.has(r.detailContentId))
-    ) {
-      matched.push(table.id);
-    }
+interface TableDependencies {
+  version: number;
+  owners?: Map<string, Set<number>>;
+}
+
+const tableDependencies = new WeakMap<Database.Database, TableDependencies>();
+
+export function invalidateTableDependencies(db: Database.Database) {
+  tableDependencies.delete(db);
+}
+
+/** 远端和本机表写都撤销覆盖。过大时仍按页找本批命中，不发布残缺的反查。 */
+export async function findDataTablesByContent(
+  db: Database.Database,
+  contentIds: readonly number[],
+  refs: Iterable<{ kind: string; id: number }>,
+  isAborted: () => boolean
+): Promise<number[]> {
+  const keys = new Set(contentIds.map(id => `body:${id}`));
+  for (const ref of refs)
+    keys.add(`${ref.kind === "project-item" ? "project_item" : ref.kind}:${ref.id}`);
+  const matched = new Set<number>();
+  const version = () => Number(db.pragma("data_version", { simple: true }));
+  const cached = tableDependencies.get(db);
+  if (cached?.owners && cached.version === version()) {
+    for (const key of keys) for (const id of cached.owners.get(key) ?? []) matched.add(id);
+    return [...matched];
   }
-  return matched;
+  const snapshot = { version: version() };
+  tableDependencies.set(db, snapshot);
+  let owners: Map<string, Set<number>> | undefined = new Map();
+  let budget = 32768;
+  const add = (key: string, tableId: number) => {
+    if (keys.has(key)) matched.add(tableId);
+    if (--budget < 0) owners = undefined;
+    if (!owners) return;
+    const tables = owners.get(key) ?? new Set<number>();
+    tables.add(tableId);
+    owners.set(key, tables);
+  };
+  const page = db.prepare(`SELECT id, columns, rows FROM data_tables
+    WHERE id > ? AND ref_count > 0 ORDER BY id LIMIT 8`);
+  let cursor = 0;
+  while (!isAborted()) {
+    const tables = page.all(cursor) as Pick<RawDataTable, "id" | "columns" | "rows">[];
+    if (!tables.length) {
+      if (owners && tableDependencies.get(db) === snapshot && snapshot.version === version())
+        tableDependencies.set(db, { ...snapshot, owners });
+      break;
+    }
+    for (const table of tables) {
+      cursor = table.id;
+      const rows = parseArray<RowData>(table.rows, "data_tables.rows");
+      for (const row of rows)
+        if (typeof row.detailContentId === "number") add(`body:${row.detailContentId}`, table.id);
+      const columns = parseArray<ColumnDef>(table.columns, "data_tables.columns");
+      for (const ref of collectContentLinkRefs(columns, rows)) add(contentLinkKey(ref), table.id);
+    }
+    await yieldToEventLoop();
+  }
+  return [...matched];
 }
 
 /** 构造安全 FTS5 MATCH 查询串：优先 AND 精确命中全部词元，无结果时再退回 OR */

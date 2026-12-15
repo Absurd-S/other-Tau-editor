@@ -1,4 +1,5 @@
-import type Database from "better-sqlite3";
+import { replicaEventActors } from "./applied-horizon";
+import type { ReplicaDriver } from "./driver";
 import {
   canonicalJson,
   decodeReplicaPeerRecord,
@@ -66,61 +67,129 @@ type PeerRow = {
   kind: string;
   published: bigint;
 };
+type PeerKey = Pick<PeerRow, "digest" | "kind" | "issuer_id" | "sequence">;
+interface PeerSelection {
+  stamp: string;
+  keys: PeerKey[];
+  forks?: Set<string>;
+  invalid?: boolean;
+}
 const peerRecordsSql =
   "WITH latest AS (SELECT issuer_id,MAX(sequence) AS watermark FROM replica_peer_records WHERE status='known' AND kind='watermark' GROUP BY issuer_id) SELECT digest,payload,actor_id,issuer_id,sequence,kind,published FROM replica_peer_records LEFT JOIN latest USING(issuer_id) WHERE status='known' AND (kind='retirement' OR sequence=watermark) ORDER BY issuer_id,sequence,digest";
+const forkedPeerSql =
+  "SELECT DISTINCT issuer_id FROM replica_peer_records WHERE status='known' GROUP BY issuer_id,sequence HAVING count(*)>1";
 const invalidPeerSql = "SELECT 1 FROM replica_peer_records WHERE status='invalid' LIMIT 1";
 
 /** 设备声明是本机耐久元数据；退役不可被后继active声明撤销。 */
 export class ReplicaPeers {
   constructor(
-    private readonly db: Database.Database,
+    private readonly driver: ReplicaDriver,
     private readonly configuration: ReplicaConfiguration
   ) {}
 
-  #page?: { current: () => boolean; rows: PeerRow[]; invalid: boolean };
+  private get db() {
+    return this.driver.db;
+  }
+  #page?: { stamp: string; rows: PeerRow[]; invalid: boolean; forks: Set<string> };
+  #selection?: PeerSelection;
 
-  private pageRecords() {
-    return this.#page?.current() ? this.#page : undefined;
+  readSelection() {
+    const keys = this.db
+      .prepare(`SELECT digest,issuer_id,sequence,kind FROM (${peerRecordsSql})`)
+      .all() as PeerKey[];
+    const forks = new Set(this.db.prepare(forkedPeerSql).pluck().all() as string[]);
+    return { keys, forks, invalid: Boolean(this.db.prepare(invalidPeerSql).get()) };
+  }
+
+  acceptSelection(stamp: string, selection: ReturnType<ReplicaPeers["readSelection"]>) {
+    this.#selection = { ...selection, stamp };
+    this.#page = undefined;
+  }
+
+  hasSelection(stamp: string) {
+    return this.#selection?.stamp === stamp;
+  }
+
+  advanceFacts(previous: string, stamp: string) {
+    if (this.#selection?.stamp !== previous) return;
+    this.#selection.stamp = stamp;
+    this.#page = undefined;
+  }
+
+  private selection(stamp: string) {
+    return this.#selection?.stamp === stamp ? this.#selection : undefined;
+  }
+
+  // 只缓存摘要键。原件与发布确认仍取自当前连接，嵌套事务不能提前交付可复用结果。
+  private write<T>(body: (selection?: PeerSelection) => T): T {
+    const nested = this.db.inTransaction;
+    let selection: PeerSelection | undefined;
+    const result = this.db
+      .transaction(() => {
+        if (!nested && this.#selection) selection = this.selection(this.driver.stamp());
+        this.#selection = undefined;
+        this.#page = undefined;
+        const value = body(selection);
+        if (selection) selection.stamp = this.driver.stamp();
+        return value;
+      })
+      .immediate();
+    this.#selection = selection;
+    return result;
   }
 
   // 设备水位原包分散在历史页中，按同一原生快照筛选，仍逐份核对摘要、身份和投影。
   async preparePageRecords(
-    read: (sql: string) => Promise<readonly Record<string, unknown>[] | undefined>,
-    stamp: () => string
+    read: (sql: string) => Promise<readonly Record<string, unknown>[] | undefined>
   ) {
-    if (this.pageRecords()) return;
-    const before = stamp();
-    const result = await read(`WITH selected AS (${peerRecordsSql} LIMIT 513)
+    const before = this.driver.stamp();
+    if (this.#page?.stamp === before || this.selection(before)) return;
+    const result =
+      await read(`WITH selected AS (${peerRecordsSql} LIMIT 513), forks AS (${forkedPeerSql} LIMIT 513)
       SELECT 0 AS summary,digest,payload,actor_id,issuer_id,sequence,kind,published FROM selected
-      UNION ALL SELECT 1,NULL,NULL,NULL,NULL,count(*),NULL,EXISTS(${invalidPeerSql}) FROM selected
+      UNION ALL SELECT 1,NULL,NULL,NULL,issuer_id,NULL,NULL,NULL FROM forks
+      UNION ALL SELECT 2,NULL,NULL,NULL,NULL,count(*)+(SELECT count(*) FROM forks),NULL,EXISTS(${invalidPeerSql}) FROM selected
       ORDER BY summary,issuer_id,sequence,digest`);
     const summary = result?.at(-1);
     if (
       !result ||
       !summary ||
-      summary.summary !== 1n ||
+      summary.summary !== 2n ||
       summary.sequence !== BigInt(result.length - 1) ||
       result.length > 513 ||
       (summary.published !== 0n && summary.published !== 1n) ||
-      stamp() !== before
+      this.driver.stamp() !== before
     )
       return;
-    const rows = result.slice(0, -1);
-    if (rows.some(row => row.summary !== 0n)) return;
+    const rows: PeerRow[] = [];
+    const forks = new Set<string>();
+    for (const record of result.slice(0, -1)) {
+      if (record.summary === 0n) rows.push(record as PeerRow);
+      else if (record.summary === 1n && typeof record.issuer_id === "string")
+        forks.add(record.issuer_id);
+      else return;
+    }
     this.#page = {
-      current: () => stamp() === before,
-      rows: rows as PeerRow[],
+      forks,
+      stamp: before,
+      rows,
       invalid: summary.published === 1n,
     };
   }
 
-  private record(bytes: Uint8Array, value?: ReplicaPeerRecord, published = false): void {
+  private record(
+    selection: PeerSelection | undefined,
+    bytes: Uint8Array,
+    value?: ReplicaPeerRecord,
+    published = false
+  ): void {
+    const digest = bytesHash(bytes);
     this.db
       .prepare(
         "INSERT INTO replica_peer_records(digest,payload,status,actor_id,issuer_id,sequence,kind,published) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(digest) DO UPDATE SET published=max(published,excluded.published)"
       )
       .run(
-        bytesHash(bytes),
+        digest,
         Buffer.from(bytes),
         value ? "known" : "invalid",
         value?.actor ?? null,
@@ -135,6 +204,29 @@ export class ReplicaPeers {
           "INSERT INTO replica_peer_counter VALUES('main',?) ON CONFLICT(id) DO UPDATE SET sequence=max(sequence,excluded.sequence)"
         )
         .run(BigInt(value.sequence));
+    if (!selection) return;
+    if (!value) {
+      selection.invalid = true;
+      return;
+    }
+    const sequence = BigInt(value.sequence);
+    // 更旧的分叉仍撤销安全资格，即使分叉两边都已被后继水位覆盖。
+    if (
+      selection.forks &&
+      this.db
+        .prepare(
+          "SELECT 1 FROM replica_peer_records WHERE status='known' AND issuer_id=? AND sequence=? AND digest<>? LIMIT 1"
+        )
+        .get(value.issuer, sequence, digest)
+    )
+      selection.forks.add(value.issuer);
+    if (selection.keys.some(key => key.digest === digest)) return;
+    if (value.kind === "watermark") {
+      const own = (key: PeerKey) => key.kind === "watermark" && key.issuer_id === value.issuer;
+      if (selection.keys.some(key => own(key) && key.sequence > sequence)) return;
+      selection.keys = selection.keys.filter(key => !own(key) || key.sequence === sequence);
+    }
+    selection.keys.push({ digest, issuer_id: value.issuer, sequence, kind: value.kind });
   }
 
   receive(bytes: Uint8Array): "known" | "invalid" {
@@ -147,13 +239,26 @@ export class ReplicaPeers {
     } catch {
       value = undefined;
     }
-    this.db.transaction(() => this.record(bytes, value, true)).immediate();
+    this.write(selection => this.record(selection, bytes, value, true));
     return value ? "known" : "invalid";
   }
 
   private records(): { record: ReplicaPeerRecord; confirmed: boolean }[] {
-    const rows = this.pageRecords()?.rows ?? (this.db.prepare(peerRecordsSql).all() as PeerRow[]);
-    return rows.map(row => {
+    const stamp = this.driver.stamp();
+    if (this.#page?.stamp !== stamp) this.#page = undefined;
+    const page = this.#page;
+    const selection = this.selection(stamp);
+    const rows =
+      page?.rows ??
+      ((selection
+        ? this.db
+            .prepare(
+              "SELECT digest,payload,actor_id,issuer_id,sequence,kind,published FROM replica_peer_records WHERE digest IN (SELECT value FROM json_each(?)) AND status='known' ORDER BY issuer_id,sequence,digest"
+            )
+            .all(JSON.stringify(selection.keys.map(key => key.digest)))
+        : this.db.prepare(peerRecordsSql).all()) as PeerRow[]);
+    if (selection && rows.length !== selection.keys.length) throw new Error("REPLICA_PEER_INVALID");
+    const result = rows.map(row => {
       if (bytesHash(row.payload) !== row.digest)
         throw new Error("REPLICA_PEER_INVALID: 本机设备记录损坏，原材料保留");
       const record = decodeReplicaPeerRecord(row.payload);
@@ -168,47 +273,59 @@ export class ReplicaPeers {
         throw new Error("REPLICA_PEER_INVALID: 设备投影与原包不符");
       return { record, confirmed: row.published === 1n };
     });
+    if (!selection && !this.db.inTransaction && this.driver.stamp() === stamp) {
+      this.#selection = {
+        stamp,
+        keys: rows.map(({ digest, issuer_id, sequence, kind }) => ({
+          digest,
+          issuer_id,
+          sequence,
+          kind,
+        })),
+        invalid: page?.invalid,
+        forks: page?.forks,
+      };
+    }
+    return result;
   }
 
   view(): ReplicaPeerView {
     const envelopes = this.records();
-    const records = envelopes.map(item => item.record);
-    const confirmed = new Set(envelopes.filter(item => item.confirmed).map(item => item.record));
-    const forks = new Set<string>();
+    const selection = this.selection(this.driver.stamp());
+    const forks =
+      selection?.forks ?? new Set(this.db.prepare(forkedPeerSql).pluck().all() as string[]);
+    // 原生筛选返回的声明也要独立核对，不能靠副本的历史分组掩盖重复序号。
     const identities = new Set<string>();
-    for (const record of records) {
+    for (const { record } of envelopes) {
       const identity = canonicalJson([record.issuer, record.sequence]);
       if (identities.has(identity)) forks.add(record.issuer);
       identities.add(identity);
     }
-    for (const row of this.db
-      .prepare(
-        "SELECT issuer_id FROM replica_peer_records WHERE status='known' GROUP BY issuer_id,sequence HAVING count(*)>1"
-      )
-      .all() as { issuer_id: string }[])
-      forks.add(row.issuer_id);
+    const invalid = selection?.invalid ?? Boolean(this.db.prepare(invalidPeerSql).get());
+    if (selection) {
+      selection.forks = forks;
+      selection.invalid = invalid;
+    }
     const actors = new Set<string>([this.configuration.actor]);
-    for (const row of this.db.prepare("SELECT DISTINCT actor FROM replica_events").all() as {
-      actor: string;
-    }[])
-      actors.add(row.actor);
-    for (const record of records) {
+    const sources = this.db
+      .prepare(`${replicaEventActors} SELECT actor FROM sources WHERE actor IS NOT NULL`)
+      .pluck();
+    for (const actor of sources.iterate() as Iterable<string>) actors.add(actor);
+    const watermarks = new Map<string, ReplicaPeerWatermark>();
+    const retired = new Set<string>();
+    const uncertain = new Set(forks);
+    for (const { record, confirmed } of envelopes) {
       actors.add(record.actor);
       actors.add(record.issuer);
+      if (record.kind === "watermark") watermarks.set(record.actor, record);
+      else retired.add(record.actor);
+      if (!confirmed || forks.has(record.issuer)) uncertain.add(record.actor);
     }
     const devices = [...actors].sort().map(actor => {
-      const own = records.filter(record => record.actor === actor && record.kind === "watermark");
-      const watermark = own.at(-1) as ReplicaPeerWatermark | undefined;
-      const retirements = records.filter(
-        record => record.actor === actor && record.kind === "retirement"
-      );
-      const uncertain =
-        forks.has(actor) ||
-        retirements.some(record => forks.has(record.issuer) || !confirmed.has(record)) ||
-        Boolean(watermark && !confirmed.has(watermark));
-      const state = uncertain
+      const watermark = watermarks.get(actor);
+      const state = uncertain.has(actor)
         ? ("unconfirmed" as const)
-        : retirements.length
+        : retired.has(actor)
           ? ("retired" as const)
           : watermark
             ? ("active" as const)
@@ -223,17 +340,16 @@ export class ReplicaPeers {
     });
     return {
       devices,
-      verified:
-        !forks.size &&
-        !(this.pageRecords()?.invalid ?? this.db.prepare(invalidPeerSql).get()) &&
-        devices.every(device => device.state !== "unconfirmed"),
+      verified: !forks.size && !invalid && devices.every(device => device.state !== "unconfirmed"),
     };
   }
 
   confirm(digest: string): void {
-    this.db
-      .prepare("UPDATE replica_peer_records SET published=1 WHERE digest=? AND published=0")
-      .run(digest);
+    this.write(() =>
+      this.db
+        .prepare("UPDATE replica_peer_records SET published=1 WHERE digest=? AND published=0")
+        .run(digest)
+    );
   }
 
   known(digests: readonly string[]): readonly ReplicaPeerReceipt[] {
@@ -249,27 +365,25 @@ export class ReplicaPeers {
   }
 
   private allocate(make: (sequence: string) => ReplicaPeerRecord): Uint8Array {
-    return this.db
-      .transaction(() => {
-        const local =
-          (this.db
-            .prepare("SELECT sequence FROM replica_peer_counter WHERE id='main'")
-            .pluck()
-            .get() as bigint | undefined) ?? 0n;
-        const received = this.db
-          .prepare(
-            "SELECT COALESCE(MAX(sequence),0) FROM replica_peer_records WHERE status='known' AND issuer_id=?"
-          )
+    return this.write(selection => {
+      const local =
+        (this.db
+          .prepare("SELECT sequence FROM replica_peer_counter WHERE id='main'")
           .pluck()
-          .get(this.configuration.actor) as bigint;
-        const current = local > received ? local : received;
-        if (current >= MAX_COUNTER) throw new Error("REPLICA_PEER_CAPACITY");
-        const record = make((current + 1n).toString());
-        const bytes = encodeReplicaPeerRecord(record);
-        this.record(bytes, record);
-        return bytes;
-      })
-      .immediate();
+          .get() as bigint | undefined) ?? 0n;
+      const received = this.db
+        .prepare(
+          "SELECT COALESCE(MAX(sequence),0) FROM replica_peer_records WHERE status='known' AND issuer_id=?"
+        )
+        .pluck()
+        .get(this.configuration.actor) as bigint;
+      const current = local > received ? local : received;
+      if (current >= MAX_COUNTER) throw new Error("REPLICA_PEER_CAPACITY");
+      const record = make((current + 1n).toString());
+      const bytes = encodeReplicaPeerRecord(record);
+      this.record(selection, bytes, record);
+      return bytes;
+    });
   }
 
   watermark(

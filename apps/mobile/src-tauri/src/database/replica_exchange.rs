@@ -85,7 +85,7 @@ impl<'a> QueryScope<'a> {
             db,
             budget: Box::new(10_000),
         };
-        // 调用方持有缓存连接锁；回调只覆盖本次查询，读事务的建立与结束不受限制。
+        // 调用方独占此连接，回调只覆盖本次查询。
         unsafe {
             if ffi::sqlite3_set_authorizer(
                 db.handle(),
@@ -184,7 +184,7 @@ pub(super) fn commit_stream(
 ) -> Result<Option<String>, String> {
     let allowed = &scope.configuration.tables;
     let mut fields = super::replica_field_objects::Install::default();
-    changes.visit(|row| {
+    let mut prepared = replica_commit::Changes::Stream(changes).prepare(|row| {
         if !allowed.iter().any(|n| n == row.table()) && !METADATA.contains(&row.table()) {
             return Err("REPLICA_INSTALL_INVALID: 安装超出已核验物理范围".into());
         }
@@ -192,15 +192,15 @@ pub(super) fn commit_stream(
             tables.push(row.table().to_owned());
         }
         index.observe(row.table(), row.integer_key(0));
-        fields.inspect(&row)
+        fields.inspect(row)
     })?;
+    let proof = fields.preflight(db, &mut prepared)?;
     let counters = replica_commit::allocator_counters(sequences, allowed)?;
     let mut observed = allowed.clone();
     observed.extend(METADATA.iter().map(|n| n.to_string()));
-    replica_commit::commit_stream_checked(
+    prepared.commit(
         db,
         expected,
-        changes,
         &counters,
         &observed,
         || {
@@ -208,7 +208,7 @@ pub(super) fn commit_stream(
             fields.prepare(db, &scope.configuration)
         },
         || {
-            fields.verify(db)?;
+            proof.verify(db)?;
             validate_state(db, scope)
         },
     )
@@ -281,8 +281,8 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
         let mut tables = Vec::new();
         let mut index = super::reconcile::IndexScope::default();
         let mut fields = super::replica_field_objects::Install::default();
-        for row in replica_native::inspect(&bytes)? {
-            fields.inspect(&row)?;
+        let mut prepared = replica_commit::Changes::Flat(&bytes).prepare(|row| {
+            fields.inspect(row)?;
             index.observe(row.table(), row.integer_key(0));
             if !allowed.iter().any(|name| name == row.table()) && !METADATA.contains(&row.table()) {
                 return Err("REPLICA_INSTALL_INVALID: 安装超出已核验物理范围".into());
@@ -290,15 +290,16 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
             if !METADATA.contains(&row.table()) && !tables.iter().any(|name| name == row.table()) {
                 tables.push(row.table().to_owned());
             }
-        }
+            Ok(())
+        })?;
+        let proof = fields.preflight(db, &mut prepared)?;
         let counters = replica_commit::allocator_counters(sequences, allowed)?;
         validate_state(db, &input.scope)?;
         let mut observed = allowed.clone();
         observed.extend(METADATA.iter().map(|name| name.to_string()));
-        let committed = replica_commit::commit_observed_checked(
+        let committed = prepared.commit(
             db,
             expected,
-            &bytes,
             &counters,
             &observed,
             || {
@@ -306,7 +307,7 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
                 fields.prepare(db, &input.scope.configuration)
             },
             || {
-                fields.verify(db)?;
+                proof.verify(db)?;
                 validate_state(db, &input.scope)
             },
         )?;
@@ -421,6 +422,13 @@ pub(crate) fn diagnostic_query(
     Ok(value)
 }
 
+fn diagnostic_file(path: &std::path::Path, generation: &str, sql: &str) -> Result<Value, String> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| "DATABASE_REPLACED: 诊断资料库不可读".to_string())?;
+    let snapshot = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    diagnostic_query(&snapshot, generation, sql)
+}
+
 #[tauri::command]
 pub async fn replica_diagnostic_query(
     app: AppHandle,
@@ -429,11 +437,20 @@ pub async fn replica_diagnostic_query(
 ) -> Result<Value, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let db = super::open_active_database(&app)?;
-        if db.database_name() != payload.database {
+        let current = || {
+            let setting = crate::setting::load_or_init_setting(&app)?;
+            let name = crate::setting::get_active_database_name(&setting);
+            if name.is_empty() || name != payload.database {
+                return Err("DATABASE_REPLACED: 诊断资料库已切换".to_string());
+            }
+            crate::setting::resolve_database_path(&app, &name)
+        };
+        let path = current()?;
+        let result = diagnostic_file(&path, &payload.generation, &payload.sql)?;
+        if current()? != path {
             return Err("DATABASE_REPLACED: 诊断资料库已切换".into());
         }
-        diagnostic_query(&db, &payload.generation, &payload.sql)
+        Ok(result)
     })
     .await
     .map_err(|_| "REPLICA_DIAGNOSTICS_FAILED: 只读诊断中断".to_string())?

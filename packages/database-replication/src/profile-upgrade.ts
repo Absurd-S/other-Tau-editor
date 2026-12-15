@@ -22,55 +22,38 @@ export function prepareReplicaProfileUpgrade(
   next: ReplicationProfile,
   codecs: ReplicaCodecs = {}
 ) {
-  const values = new Map<string, Record<string, SqlValue>>();
+  const defaults = new Map<string, string>();
+  let values: Map<string, Record<string, SqlValue>> | undefined;
+  // 当前版本的输入不消耗历史默认值。路径先校验，首次转换需要新增列时再由 SQLite 求值。
+  const evaluate = () => {
+    const rows = new Map<string, Record<string, SqlValue>>();
+    const scratch = driver.fork();
+    try {
+      for (const [table, sql] of defaults) {
+        scratch.db.exec(sql);
+        const row = scratch.db.prepare(`SELECT * FROM ${quoteIdentifier(table)}`).get() as Record<
+          string,
+          NativeScalar
+        >;
+        rows.set(
+          table,
+          Object.fromEntries(Object.entries(row).map(([key, value]) => [key, sqlValue(value)]))
+        );
+      }
+      defaults.clear();
+      return rows;
+    } finally {
+      scratch.close();
+    }
+  };
   const compatibleCodec = (before: string, after: string) =>
     codecs[after]?.wireCompatibleWith?.includes(before) === true;
   // 先核验已有契约，不能为了求默认值而接纳不支持的身份或字段变化。
-  replicaProfileUpgrade(
-    previous,
-    next,
-    () => {
-      throw new Error("REPLICA_PROFILE_MIGRATION_REQUIRED: 默认值未准备");
-    },
-    compatibleCodec
-  );
-  const scratch = driver.fork();
-  try {
-    for (const old of previous.tables) {
-      const table = next.tables.find(table => table.name === old.name);
-      if (!table) throw new Error("REPLICA_PROFILE_MIGRATION_REQUIRED: 原表缺失");
-      const oldIds = new Set(old.fields.map(field => field.id));
-      const columns = table.fields
-        .filter(field => !oldIds.has(field.id))
-        .flatMap(field => field.columns)
-        .map(name => {
-          const column = table.columns.find(column => column.name === name);
-          if (!column) throw new Error("REPLICA_PROFILE_MIGRATION_REQUIRED: 新列缺失");
-          if (column.defaultValue !== null && !isReplicaConstantDefault(column.defaultValue))
-            throw new Error(
-              `REPLICA_PROFILE_MIGRATION_REQUIRED: 非常量默认值需要显式迁移: ${table.name}.${name}`
-            );
-          return column;
-        });
-      if (!columns.length) continue;
-      const name = quoteIdentifier(table.name);
-      scratch.db.exec(
-        `CREATE TABLE ${name} (${columns.map(column => `${quoteIdentifier(column.name)} ${quoteIdentifier(column.type)}${column.notNull ? " NOT NULL" : ""}${column.defaultValue === null ? "" : ` DEFAULT ${column.defaultValue}`}`).join(",")});INSERT INTO ${name} DEFAULT VALUES`
-      );
-      const row = scratch.db.prepare(`SELECT * FROM ${name}`).get() as Record<string, NativeScalar>;
-      values.set(
-        table.name,
-        Object.fromEntries(Object.entries(row).map(([key, value]) => [key, sqlValue(value)]))
-      );
-    }
-  } finally {
-    scratch.close();
-  }
-  return replicaProfileUpgrade(
+  const upgrade = replicaProfileUpgrade(
     previous,
     next,
     (table, field, origin) => {
-      const row = values.get(table.name);
+      const row = (values ??= evaluate()).get(table.name);
       let sql = field.columns.map(column => {
         const value = row?.[column];
         if (!value) throw new Error("REPLICA_PROFILE_MIGRATION_REQUIRED: 新字段默认值缺失");
@@ -118,4 +101,36 @@ export function prepareReplicaProfileUpgrade(
     },
     compatibleCodec
   );
+  const byName = new Map(next.tables.map(table => [table.name, table]));
+  for (const old of previous.tables) {
+    const table = byName.get(old.name);
+    if (!table) throw new Error("REPLICA_PROFILE_MIGRATION_REQUIRED: 原表缺失");
+    const oldIds = new Set(old.fields.map(field => field.id));
+    const columns = table.fields
+      .filter(field => !oldIds.has(field.id))
+      .flatMap(field => field.columns)
+      .map(name => {
+        const column = table.columns.find(column => column.name === name);
+        if (!column) throw new Error("REPLICA_PROFILE_MIGRATION_REQUIRED: 新列缺失");
+        if (column.defaultValue !== null && !isReplicaConstantDefault(column.defaultValue))
+          throw new Error(
+            `REPLICA_PROFILE_MIGRATION_REQUIRED: 非常量默认值需要显式迁移: ${table.name}.${name}`
+          );
+        if (
+          column.notNull &&
+          (column.defaultValue === null || /^\(*\s*NULL\s*\)*$/i.test(column.defaultValue))
+        )
+          throw new Error(
+            `REPLICA_PROFILE_MIGRATION_REQUIRED: 非空新列缺少默认值: ${table.name}.${name}`
+          );
+        return column;
+      });
+    if (!columns.length) continue;
+    const name = quoteIdentifier(table.name);
+    defaults.set(
+      table.name,
+      `CREATE TABLE ${name} (${columns.map(column => `${quoteIdentifier(column.name)} ${quoteIdentifier(column.type)}${column.notNull ? " NOT NULL" : ""}${column.defaultValue === null ? "" : ` DEFAULT ${column.defaultValue}`}`).join(",")});INSERT INTO ${name} DEFAULT VALUES`
+    );
+  }
+  return upgrade;
 }

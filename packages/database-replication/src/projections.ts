@@ -1,24 +1,30 @@
 import { Buffer } from "./bytes";
+import { replicaDiagnosticId } from "./diagnostics";
 import type Database from "better-sqlite3";
 import {
-  canonicalJson,
   sqlValue,
   type ReplicationProfile,
+  type RowReference,
   type TablePolicy,
   type ReplicaCodecs,
   type ReplicaLocalScope,
 } from "@tau/db-schema/replication";
 import { LocalRows } from "./local-rows";
-import type { CapturedRow, ReplicaDriver, NativeScalar } from "./driver";
+import { capturedEffects, type CapturedRow, type ReplicaDriver, type NativeScalar } from "./driver";
 import { quoteIdentifier } from "./catalog";
 import { replicaDataChanges } from "./install-scope";
+
+interface CaptureSnapshot {
+  readonly bytes: Uint8Array;
+  take(): Buffer;
+}
 
 export type ReplicaProjectionSource = "capture" | "materialization";
 export interface ReplicaProjector {
   readonly tables: readonly string[];
   /** 本机表读取依赖；未声明时保守重建。 */
   readonly localInputs?: readonly string[];
-  readonly refreshDay?: () => readonly string[];
+  readonly refreshDay?: (previousDay?: string) => readonly string[];
   /** 捕获具有完整SQL改写集合；物化还可能只改变逻辑历史。 */
   apply(
     changedFacts: readonly CapturedRow[] | undefined,
@@ -26,7 +32,15 @@ export interface ReplicaProjector {
     logicalTables?: ReadonlySet<string>
   ): readonly string[];
 }
+export interface ProjectionInput {
+  readonly version: object;
+  readonly changed?: () => Iterable<RowReference>;
+}
 export interface ReplicaProjectionScope {
+  input?: () => ProjectionInput | undefined;
+  /** 已由回执或隔离任务核验的来源仅在重新冷验时复查全局约束。 */
+  onAudit?(check: () => void): void;
+  onDocuments?(table: string, ids: ReadonlySet<string>): void;
   isLocal(table: string, key: readonly NativeScalar[]): boolean;
 }
 export type ReplicaProjectorFactory = (
@@ -40,20 +54,32 @@ export class ReplicaProjections {
   static readonly captureLimit = 16 * 1024 * 1024;
   readonly tables: readonly string[];
   readonly #projector: ReplicaProjector | undefined;
-  #pending: boolean | "day";
+  #pending: boolean | { previousDay: string };
   #captured: CapturedRow[] = [];
   #capturedBytes = 0;
   #local: LocalRows | undefined;
+  #confirmed?: string;
+  #input?: ProjectionInput;
+  readonly #checks: (() => void)[] = [];
   changeset: Buffer | undefined;
+  documentKeys: Readonly<Record<string, readonly string[]>> | undefined;
   constructor(
     private readonly driver: ReplicaDriver,
     private readonly profile: ReplicationProfile,
     policies: Readonly<Record<string, TablePolicy>>,
     create: ReplicaProjectorFactory | undefined,
     private readonly codecs: ReplicaCodecs = {},
-    localScope: ReplicaLocalScope = {}
+    localScope: ReplicaLocalScope = {},
+    deferChecks = false
   ) {
     this.#projector = create?.(driver.db, profile, {
+      input: () => this.#input,
+      onAudit: deferChecks ? check => this.#checks.push(check) : undefined,
+      onDocuments: (table, ids) => {
+        // 只用于缩小刷新候选。摘要碰撞至多多刷新一个会话，实际合并仍按文档身份核验。
+        if (ids.size && ids.size <= 128)
+          this.documentKeys = { ...this.documentKeys, [table]: [...ids].map(replicaDiagnosticId) };
+      },
       isLocal: (name, key) => {
         const table = profile.tables.find(table => table.name === name);
         if (!table) return false;
@@ -87,20 +113,31 @@ export class ReplicaProjections {
     }
     this.tables = Object.freeze([...tables]);
   }
+  auditSource() {
+    for (const check of this.#checks) check();
+  }
   get pending() {
     return Boolean(this.#pending) || this.#captured.length > 0;
   }
   get fullRefreshPending() {
     return Boolean(this.#pending);
   }
-  queueDayRefresh() {
-    if (this.#pending && this.#projector?.refreshDay) this.#pending = "day";
+  queueDayRefresh(previousDay: string) {
+    if (this.#pending && this.#projector?.refreshDay) this.#pending = { previousDay };
   }
   capturedScope() {
     if (this.#pending || !this.#captured.length) return;
     return { changes: this.#captured.slice(), bytes: this.#capturedBytes };
   }
-  complete() {
+  // 只有成功提交且下次起点仍一致时沿用派生计数。事务中断后不能沿用已修改过的集合。
+  begin(stamp: string, changed?: ProjectionInput["changed"]) {
+    const version = this.#confirmed === stamp && !this.pending ? this.#input?.version : undefined;
+    this.#confirmed = undefined;
+    this.#input = { version: version ?? {}, changed };
+  }
+  complete(stamp?: string) {
+    this.#confirmed = this.driver.db.inTransaction ? undefined : stamp;
+    this.#input = this.#confirmed && this.#input ? { version: this.#input.version } : undefined;
     this.#pending = false;
     this.#captured = [];
     this.#capturedBytes = 0;
@@ -118,7 +155,7 @@ export class ReplicaProjections {
     this.#pending = Boolean(this.#projector);
   }
   queueCaptured(changes: readonly CapturedRow[], bytes: number) {
-    if (this.#pending === "day" && changes.length) this.#pending = true;
+    if (typeof this.#pending === "object" && changes.length) this.#pending = true;
     if (!this.#projector || this.#pending) return;
     if (
       this.#capturedBytes + bytes > ReplicaProjections.captureLimit ||
@@ -128,7 +165,7 @@ export class ReplicaProjections {
     this.#capturedBytes += bytes;
     for (const change of changes) this.#captured.push(change);
   }
-  private facts(bytes: Uint8Array): string {
+  private facts(bytes: Uint8Array) {
     return this.factVersions(this.driver.inspect(bytes));
   }
   preservesFacts(changes: readonly CapturedRow[]): boolean {
@@ -143,87 +180,101 @@ export class ReplicaProjections {
         const field = table.fields.find(field => field.columns.includes(column));
         return Boolean(field?.codec && this.codecs[field.codec]?.projectedSql);
       });
-      return projected && this.factVersions([row]) === "[]";
+      return projected && this.factVersions([row]).length === 0;
     });
   }
-  private factVersions(changes: readonly CapturedRow[]): string {
-    return canonicalJson(
-      changes
-        .flatMap(row => {
-          const table = this.profile.tables.find(table => table.name === row.table);
-          const dynamic = new Set<string>();
-          const fields =
-            table?.fields.filter(field => field.codec && this.codecs[field.codec]?.projectedSql) ??
-            [];
-          if (table && fields.length) {
-            const key = table.primaryKey.map(column => {
-              const index = table.columns.findIndex(item => item.name === column);
-              return row.newValues[index] ?? row.oldValues[index];
-            });
-            const current = this.driver.db
-              .prepare(
-                `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-              )
-              .get(...key) as Record<string, import("./driver").NativeScalar> | undefined;
-            const complete = (items: CapturedRow["oldValues"]) =>
-              Object.fromEntries(
-                table.columns.map((column, index) => {
-                  const value = items[index] === undefined ? current?.[column.name] : items[index];
-                  return [column.name, value === undefined ? sqlValue(null) : sqlValue(value)];
-                })
-              );
-            const before = complete(row.oldValues),
-              after = complete(row.newValues);
-            for (const field of fields) {
-              const projected = this.codecs[field.codec!]!.projectedSql!;
-              if (
-                (row.operation === "insert" || projected(before)) &&
-                (row.operation === "delete" || projected(after))
-              )
-                for (const column of field.columns) dynamic.add(column);
-            }
-          }
-          const ignored = (index: number) =>
-            table?.columnScopes[table.columns[index]?.name ?? ""] === "projection" ||
-            dynamic.has(table?.columns[index]?.name ?? "");
-          if (
+  private factVersions(changes: readonly CapturedRow[]) {
+    return changes.flatMap(row => {
+      const table = this.profile.tables.find(table => table.name === row.table);
+      const dynamic = new Set<string>();
+      const fields =
+        table?.fields.filter(field => field.codec && this.codecs[field.codec]?.projectedSql) ?? [];
+      if (table && fields.length) {
+        const key = table.primaryKey.map(column => {
+          const index = table.columns.findIndex(item => item.name === column);
+          return row.newValues[index] ?? row.oldValues[index];
+        });
+        const inputs = fields.map(field =>
+          field.codec ? this.codecs[field.codec]?.captureColumns : undefined
+        );
+        const selected = inputs.every(names => names !== undefined)
+          ? new Set(inputs.flat())
+          : undefined;
+        const columns = table.columns.flatMap((column, index) =>
+          !selected || selected.has(column.name) ? [{ column, index }] : []
+        );
+        const missing = columns.filter(
+          ({ index }) =>
             row.operation === "update" &&
-            !row.newValues.some(
-              (value, index) => !row.primaryKey[index] && !ignored(index) && value !== undefined
-            )
+            (row.oldValues[index] === undefined || row.newValues[index] === undefined)
+        );
+        const current = missing.length
+          ? (this.driver.db
+              .prepare(
+                `SELECT ${missing.map(({ column }) => quoteIdentifier(column.name)).join(",")} FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+              )
+              .get(...key) as Record<string, NativeScalar> | undefined)
+          : undefined;
+        const complete = (items: CapturedRow["oldValues"]) =>
+          Object.fromEntries(
+            columns.map(({ column, index }) => {
+              const value = items[index] === undefined ? current?.[column.name] : items[index];
+              return [column.name, value === undefined ? sqlValue(null) : sqlValue(value)];
+            })
+          );
+        const before = complete(row.oldValues),
+          after = complete(row.newValues);
+        for (const field of fields) {
+          const projected = field.codec && this.codecs[field.codec]?.projectedSql;
+          if (!projected) continue;
+          if (
+            (row.operation === "insert" || projected(before)) &&
+            (row.operation === "delete" || projected(after))
           )
-            return [];
-          const values = (items: CapturedRow["oldValues"]) =>
-            items.map((value, index) =>
-              ignored(index) ? ["projection"] : value === undefined ? ["missing"] : sqlValue(value)
-            );
-          return [
-            canonicalJson([
-              row.table,
-              row.operation,
-              row.primaryKey,
-              values(row.oldValues),
-              values(row.newValues),
-            ]),
-          ];
-        })
-        .sort()
-    );
+            for (const column of field.columns) dynamic.add(column);
+        }
+      }
+      const ignored = (index: number) =>
+        table?.columnScopes[table.columns[index]?.name ?? ""] === "projection" ||
+        dynamic.has(table?.columns[index]?.name ?? "");
+      if (
+        row.operation === "update" &&
+        !row.newValues.some(
+          (value, index) => !row.primaryKey[index] && !ignored(index) && value !== undefined
+        )
+      )
+        return [];
+      return [{ ...row, projected: row.primaryKey.map((_, index) => ignored(index)) }];
+    });
   }
-  refreshDay(): readonly string[] {
+  refreshDay(previousDay?: string): readonly string[] {
     const refresh = this.#projector?.refreshDay;
     if (!refresh) throw new Error("当前派生端口不支持跨日刷新");
-    return this.applyChecked(refresh);
+    return this.applyChecked(() => refresh(previousDay));
   }
   apply(
     changedFacts: readonly CapturedRow[] | undefined,
-    before?: Uint8Array,
+    before?: CaptureSnapshot,
     logicalTables?: ReadonlySet<string>
   ): readonly string[] {
+    this.documentKeys = undefined;
     const projector = this.#projector;
-    if (this.#pending === "day" && changedFacts?.length === 0 && before === undefined)
-      return this.refreshDay();
-    if (!projector || (!this.pending && changedFacts?.length === 0)) {
+    const logicalRetention =
+      changedFacts?.length === 0 &&
+      logicalTables?.size &&
+      this.profile.tables.some(
+        table =>
+          logicalTables.has(table.name) &&
+          table.fields.some(field => field.codecReferences?.some(ref => ref.retains))
+      );
+    if (
+      !logicalRetention &&
+      typeof this.#pending === "object" &&
+      changedFacts?.length === 0 &&
+      before === undefined
+    )
+      return this.refreshDay(this.#pending.previousDay);
+    if (!projector || (!this.pending && changedFacts?.length === 0 && !logicalRetention)) {
       this.changeset = undefined;
       return [];
     }
@@ -244,7 +295,10 @@ export class ReplicaProjections {
       before
     );
   }
-  private applyChecked(project: () => readonly string[], before?: Uint8Array): readonly string[] {
+  private applyChecked(
+    project: () => readonly string[],
+    before?: CaptureSnapshot
+  ): readonly string[] {
     if (!this.driver.db.inTransaction) throw new Error("复制派生更新必须在原事务内执行");
     this.changeset = undefined;
     this.#local = undefined;
@@ -266,16 +320,19 @@ export class ReplicaProjections {
     };
     if (before !== undefined) {
       apply();
-      const after = this.driver.take();
-      if (!after.equals(before) && this.facts(before) !== this.facts(after))
-        throw new Error("复制派生更新意外修改事实，原事务已拒绝");
+      const after = before.take();
+      if (!after.equals(before.bytes)) {
+        const original = this.facts(before.bytes);
+        const projected = this.facts(after);
+        if (!capturedEffects(original)(projected))
+          throw new Error("复制派生更新意外修改事实，原事务已拒绝");
+      }
     } else {
       this.driver.start(this.profile.tables.map(table => table.name));
       try {
         apply();
         const changeset = this.driver.take();
-        if (this.facts(changeset) !== "[]")
-          throw new Error("复制派生更新意外修改事实，原事务已拒绝");
+        if (this.facts(changeset).length) throw new Error("复制派生更新意外修改事实，原事务已拒绝");
         this.changeset = changeset;
       } finally {
         this.driver.stop();

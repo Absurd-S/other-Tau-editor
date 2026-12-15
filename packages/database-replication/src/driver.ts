@@ -23,11 +23,75 @@ export interface CapturedRow {
   readonly oldValues: readonly (NativeScalar | undefined)[];
   readonly newValues: readonly (NativeScalar | undefined)[];
 }
+type ComparableRow = CapturedRow & { readonly projected?: readonly boolean[] };
+
+// 变化集没有固定行序。仅为键建立索引，宽字段逐值核对，不展开二进制的十六进制副本。
+export function capturedEffects(rows: readonly ComparableRow[]) {
+  const index = new Map<string, ComparableRow[]>();
+  const key = (row: ComparableRow) => {
+    const values = row.operation === "insert" ? row.newValues : row.oldValues;
+    return canonicalJson([
+      row.table,
+      row.operation,
+      row.primaryKey,
+      row.projected ?? null,
+      values.flatMap((value, i) =>
+        row.primaryKey[i] ? [value === undefined ? null : sqlValue(value)] : []
+      ),
+    ]);
+  };
+  for (const row of rows) {
+    for (const values of [row.oldValues, row.newValues]) {
+      for (const [i, value] of values.entries()) {
+        if (!row.projected?.[i] && value !== undefined && !isReplicaBytes(value)) sqlValue(value);
+      }
+    }
+    const id = key(row),
+      matches = index.get(id);
+    if (matches) matches.push(row);
+    else index.set(id, [row]);
+  }
+  const equal = (
+    a: CapturedRow["oldValues"],
+    b: CapturedRow["oldValues"],
+    projected?: readonly boolean[]
+  ) =>
+    a.length === b.length &&
+    a.every((value, i) => {
+      const other = b[i];
+      return (
+        projected?.[i] ||
+        value === other ||
+        (isReplicaBytes(value) && isReplicaBytes(other) && Buffer.compare(value, other) === 0)
+      );
+    });
+  return (actual: readonly ComparableRow[]) => {
+    if (rows.length !== actual.length) return false;
+    for (const row of actual) {
+      const matches = index.get(key(row));
+      if (!matches?.length) return false;
+      const position = matches.findIndex(
+        candidate =>
+          equal(candidate.oldValues, row.oldValues, row.projected) &&
+          equal(candidate.newValues, row.newValues, row.projected)
+      );
+      if (position < 0) return false;
+      matches.splice(position, 1);
+    }
+    return true;
+  };
+}
+
 export interface StreamedCapturedRow extends CapturedRow {
   readonly textBytes: {
     readonly oldValues: readonly (Uint8Array | undefined)[];
     readonly newValues: readonly (Uint8Array | undefined)[];
   };
+}
+export interface ReplicaImageEvidence {
+  tail?: string;
+  previousDay?: string;
+  admissionReads?: unknown;
 }
 export interface ReplicaDriverRuntime {
   readonly database: Database.Database;
@@ -36,7 +100,7 @@ export interface ReplicaDriverRuntime {
     scope: string,
     context: string,
     operation: "read" | "save",
-    evidence?: { tail?: string }
+    evidence?: ReplicaImageEvidence
   ) => boolean | "day-changed";
   command(name: string, input?: unknown): unknown;
   fork(input?: string | Uint8Array): ReplicaDriver;
@@ -220,31 +284,23 @@ export class ReplicaDriver {
   stamp(): string {
     return this.runtime.stamp();
   }
-  applyVerified(bytes: Uint8Array, tables: readonly string[]): void {
-    this.runVerified(this.inspect(bytes), tables, () => this.apply(bytes));
+  applyVerified(
+    bytes: Uint8Array,
+    tables: readonly string[],
+    expectedRows = this.inspect(bytes)
+  ): void {
+    this.runVerified(expectedRows, tables, () => this.apply(bytes));
   }
   runVerified(
     expectedRows: readonly CapturedRow[],
     tables: readonly string[],
     body: () => void
   ): void {
-    const normalized = (rows: readonly CapturedRow[]) =>
-      rows
-        .map(row =>
-          canonicalJson([
-            row.table,
-            row.operation,
-            row.primaryKey,
-            row.oldValues.map(value => (value === undefined ? ["missing"] : sqlValue(value))),
-            row.newValues.map(value => (value === undefined ? ["missing"] : sqlValue(value))),
-          ])
-        )
-        .sort();
-    const expected = normalized(expectedRows);
+    const matches = capturedEffects(expectedRows);
     this.start(tables);
     try {
       body();
-      if (canonicalJson(normalized(this.inspect(this.take()))) !== canonicalJson(expected))
+      if (!matches(this.inspect(this.take())))
         throw new Error("复制安装产生未计划的事实副作用，保留原输入并回滚");
     } finally {
       this.stop();

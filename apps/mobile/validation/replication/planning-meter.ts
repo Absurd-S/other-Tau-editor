@@ -4,6 +4,13 @@ import { WasmReplicaRuntime as MeterRuntime } from "@tau/database-replication/wa
 
 export interface PlanningUsage {
   original: number;
+  pageCalls: number;
+  usedPageBytes: number;
+  unusedPageBytes: number;
+  pendingPageBytes: number;
+  leases: number;
+  scatterCalls: number;
+  proofCalls: number;
   staleReads: number;
   writes: number;
   peak: number;
@@ -33,6 +40,13 @@ export function installPlanningMeter(prefetch: boolean, auditRows?: number) {
     wasmBytes: 0,
     sqlitePeak: 0,
     original: 0,
+    pageCalls: 0,
+    usedPageBytes: 0,
+    unusedPageBytes: 0,
+    pendingPageBytes: 0,
+    leases: 0,
+    scatterCalls: 0,
+    proofCalls: 0,
     staleReads: 0,
     writes: 0,
     peak: 0,
@@ -42,10 +56,53 @@ export function installPlanningMeter(prefetch: boolean, auditRows?: number) {
     scans: [],
     currentRows: 0,
   };
+  if (prefetch) installReadAhead();
   const open = MeterRuntime.prototype.openPages;
   let measured = false;
-  MeterRuntime.prototype.openPages = function (...args) {
-    const driver = open.apply(this, args);
+  MeterRuntime.prototype.openPages = function (source, file) {
+    // 同页再次取回或租约结束时才结算未用预读，跨阶段留存的页不能提前计为浪费。
+    const pending = new Set<number>();
+    const { pageSize, pages } = source;
+    const header = Math.min(pages, 262144 / pageSize);
+    usage.leases++;
+    const loaded = (page: number) => {
+      if (pending.has(page)) usage.unusedPageBytes += pageSize;
+      else {
+        pending.add(page);
+        usage.pendingPageBytes += pageSize;
+      }
+    };
+    for (let n = 1; n <= header; n++) loaded(n);
+    const driver = open.call(
+      this,
+      {
+        ...source,
+        read(first, count) {
+          const bytes = source.read(first, count);
+          if (first + count - 1 > header) for (let n = first; n < first + count; n++) loaded(n);
+          return bytes;
+        },
+        readAhead(page, cached) {
+          const batch = source.readAhead?.(page, cached);
+          batch?.numbers.forEach(loaded);
+          return batch;
+        },
+        accessed(page, bytes) {
+          if (pending.delete(page)) {
+            usage.pendingPageBytes -= pageSize;
+            usage.usedPageBytes += pageSize;
+          }
+          source.accessed?.(page, bytes);
+        },
+        close() {
+          usage.unusedPageBytes += pending.size * pageSize;
+          usage.pendingPageBytes -= pending.size * pageSize;
+          pending.clear();
+          source.close();
+        },
+      },
+      file
+    );
     if (!measured) {
       measured = true;
       const db = Object.getPrototypeOf(driver.db);
@@ -178,10 +235,15 @@ export function installPlanningMeter(prefetch: boolean, auditRows?: number) {
   }
   // tauplan 临时文件流量与 taupages 主库读取分账。
   const commands = new WeakMap<XMLHttpRequest, FileRequest>();
+  const pageRequests = new WeakMap<XMLHttpRequest, "scatter" | "proof" | "read">();
   const sizes = new Map<string, number>();
   const setHeader = XMLHttpRequest.prototype.setRequestHeader;
   XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
     if (name.toLowerCase() === "x-tau-plan") commands.set(this, JSON.parse(value)[1]);
+    if (name.toLowerCase() === "x-tau-pages") {
+      const [, first, count] = JSON.parse(value);
+      pageRequests.set(this, Array.isArray(first) ? "scatter" : count === 0 ? "proof" : "read");
+    }
     setHeader.call(this, name, value);
   };
   const send = XMLHttpRequest.prototype.send;
@@ -206,11 +268,15 @@ export function installPlanningMeter(prefetch: boolean, auditRows?: number) {
       );
       return result;
     }
+    const kind = pageRequests.get(this);
+    if (!kind) return result;
+    usage.pageCalls++;
+    if (kind === "scatter") usage.scatterCalls++;
+    if (kind === "proof") usage.proofCalls++;
     if (this.status === 200) usage.original += this.response?.byteLength || 0;
     if (this.status === 409) usage.staleReads++;
     return result;
   };
-  if (prefetch) installReadAhead();
 }
 
 // 实验组在同一租约中按 256 KiB 对齐取页，最多额外缓存 4 MiB。

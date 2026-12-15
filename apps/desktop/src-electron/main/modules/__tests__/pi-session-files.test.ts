@@ -24,10 +24,13 @@ import {
   rewindToBeforeEntry,
   switchToVersion,
   writeSessionFile,
-  installSessionProjection,
-  stageSessionProjection,
   receiveActiveSessionProjection,
 } from "../pi-session-files";
+import {
+  discardSessionProjection,
+  installSessionProjection,
+  stageSessionProjection,
+} from "../database-replication/session-projection";
 import { ConversationTurnReader } from "../pi-conversation-turn";
 import { NativePiRuntime, AgentRuntimeTerminal } from "../agent-runtime/native";
 import type { RequestMessage } from "@/types";
@@ -61,7 +64,7 @@ if (typeof AbortSignal.any !== "function") {
 
 const workDirs: string[] = [];
 const sessions: AgentSession[] = [];
-it("接收落盘前本机文件变化或作用域失效时保留新输入并清理临时文件", () => {
+it("接收落盘前本机文件变化或作用域失效时保留新输入并清理临时文件", async () => {
   const directory = mkdtempSync(join(tmpdir(), "pi-receive-"));
   workDirs.push(directory);
   const file = join(directory, "session.jsonl");
@@ -69,19 +72,24 @@ it("接收落盘前本机文件变化或作用域失效时保留新输入并清�
     local = Buffer.from("before\nlocal\n"),
     received = Buffer.from("received\n");
   writeFileSync(file, before);
-  let checks = 0;
-  expect(
-    installSessionProjection(file, before, received, () => {
-      if (++checks === 2) writeFileSync(file, local);
-    })
-  ).toBe(false);
+  const install = async (source: Buffer, change: () => void) => {
+    const staged = stageSessionProjection(file, source, received);
+    let checks = 0;
+    try {
+      return await installSessionProjection(file, staged, () => {
+        if (++checks === 2) change();
+      });
+    } finally {
+      discardSessionProjection(file, staged);
+    }
+  };
+  expect(await install(before, () => writeFileSync(file, local))).toBe(false);
   expect(readFileSync(file)).toEqual(local);
-  checks = 0;
-  expect(() =>
-    installSessionProjection(file, local, received, () => {
-      if (++checks === 2) throw new Error("scope changed");
+  await expect(
+    install(local, () => {
+      throw new Error("scope changed");
     })
-  ).toThrow("scope changed");
+  ).rejects.toThrow("scope changed");
   expect(readFileSync(file)).toEqual(local);
   expect(readdirSync(directory).filter(name => name.includes(".replica-"))).toEqual([]);
 });
@@ -182,14 +190,14 @@ describe("会话文件操作", () => {
           message: user("远端新问题", 5),
         };
         const after = Buffer.concat([before, Buffer.from(JSON.stringify(entry) + "\n")]);
-        const staged = stageSessionProjection(file, after);
+        const staged = stageSessionProjection(file, before, after);
         return {
           before,
           staged,
           run: () =>
             runtime.mutate(current =>
               receiveActiveSessionProjection(current, {
-                candidate: staged.path,
+                candidate: staged.candidate,
                 before: digest(before),
                 after: digest(after),
               })
@@ -200,7 +208,7 @@ describe("会话文件操作", () => {
       try {
         expect(await received.run()).toBe(true);
       } finally {
-        received.staged.dispose();
+        discardSessionProjection(file, received.staged);
       }
       expect(session.sessionManager).toBe(manager);
       expect(session.sessionId).toBe("migrated-1");
@@ -236,7 +244,7 @@ describe("会话文件操作", () => {
           await expect(busy.run()).rejects.toMatchObject({ code: "SESSION_BUSY" });
           expect(readFileSync(file)).toEqual(busy.before);
         } finally {
-          busy.staged.dispose();
+          discardSessionProjection(file, busy.staged);
         }
       } finally {
         release?.();
@@ -254,7 +262,7 @@ describe("会话文件操作", () => {
         expect(manager.getLeafId()).toBe(selected.id);
         expect(readFileSync(file)).toEqual(unflushed.before);
       } finally {
-        unflushed.staged.dispose();
+        discardSessionProjection(file, unflushed.staged);
       }
     } finally {
       await runtime.dispose();

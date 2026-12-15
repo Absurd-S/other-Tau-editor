@@ -101,7 +101,8 @@ export type CapturedSourceResult =
       readonly converted: number;
       readonly pending: boolean;
       readonly metadataBytes: number;
-      readonly eventCount: number;
+      readonly observedThrough: string;
+      readonly confirmedThrough: string;
       readonly continuation?: CapturedSourceCommit;
     };
 export interface CapturedSourceCommit extends PlannedReplicaCommit {
@@ -416,6 +417,12 @@ interface CapturedObservation {
   witness?: string;
   stamp: string;
   delta: boolean;
+  prepared?: {
+    bytes: Buffer;
+    receipts: readonly CapturedSourceReceipt[];
+    touched: ReadonlySet<string>;
+    observedThrough: string;
+  };
   continuation?: {
     expected: string;
     sequences: Readonly<Record<string, string>>;
@@ -676,15 +683,18 @@ export class CapturedSourcePlanner {
       const observed = this.#observation;
       if (!observed || !observed.batches.length) return { status: "idle", converted: 0 };
       const preparedAt = Date.now();
-      const { driver, store, batches } = observed;
-      if (!observed.delta) driver.startDelta(metadata);
-      observed.delta = true;
-      const receipts: CapturedSourceReceipt[] = [];
-      const touched = new Set<string>();
+      const { driver, store, batches, prepared } = observed;
+      const observedThrough = prepared?.observedThrough ?? observed.after;
+      if (!prepared && !observed.delta) {
+        driver.startDelta(metadata);
+        observed.delta = true;
+      }
+      const receipts: CapturedSourceReceipt[] = prepared ? [...prepared.receipts] : [];
+      const touched = new Set<string>(prepared?.touched);
       const raw: Uint8Array[] = [];
       let total = 0;
       let slice = Date.now();
-      for (let index = 0; index < batches.length; index++) {
+      for (let index = 0; !prepared && index < batches.length; index++) {
         const batch = batches[index];
         if (!batch) throw new Error("原生捕获批次缺失");
         if (
@@ -713,6 +723,8 @@ export class CapturedSourcePlanner {
         });
         total += bytes.length;
       }
+      const confirmedThrough = receipts.at(-1)?.id;
+      if (!confirmedThrough) throw new Error("原生捕获队首缺失");
       const capturedAt = Date.now();
       const proof = observed.continuation;
       if (!observed.nextPage && receipts.length === batches.length && observed.sequences) {
@@ -724,18 +736,19 @@ export class CapturedSourcePlanner {
         if (driver.stamp() !== previousStamp)
           store.invalidatePlanning({ previousStamp, changes: [] });
       }
-      const delta = await readReplicaDelta(driver, this.access.stream?.create);
+      const delta: Awaited<ReturnType<typeof readReplicaDelta>> = prepared
+        ? { bytes: prepared.bytes }
+        : await readReplicaDelta(driver, this.access.stream?.create);
       release = delta.release;
       const bytes = delta.bytes;
       const length = bytes?.length ?? delta.changes!.byteLength;
-      driver.stopDelta();
-      observed.delta = false;
+      if (observed.delta) {
+        driver.stopDelta();
+        observed.delta = false;
+      }
       this.check();
       if (bytes && bytes.length > 64 * 1024 * 1024)
         throw new Error("捕获转换元数据超过提交预算，原批次保留");
-      const eventCount = Number(
-        driver.db.prepare("SELECT count(*) FROM replica_events").pluck().get()
-      );
       if (driver.pages && !driver.pages.valid()) {
         this.discard();
         return { status: "stale", converted: 0 };
@@ -764,7 +777,9 @@ export class CapturedSourcePlanner {
       let committed = await commit();
       this.check();
       // 核验期间若只追加了可证明连续的捕获，按新水位重试一次，仍只确认原队首。
-      if (committed === null && (await this.extend()) && (!driver.pages || driver.pages.valid())) {
+      const appended = async () => (await this.extend()) && (!driver.pages || driver.pages.valid());
+      const retry = committed === null && (await appended());
+      if (retry) {
         committed = await commit();
         this.check();
       }
@@ -773,9 +788,14 @@ export class CapturedSourcePlanner {
           count: receipts.length,
           tables: [...touched].slice(0, 16),
         });
-        this.discard();
+        // 两次抢先都只在尾部追加时，下一轮仍只提交已转换的原队首。失证或流式材料不跨轮保存。
+        committing = false;
+        if (retry && bytes && bytes.length <= 512 * 1024 && (await appended()))
+          observed.prepared = { bytes, receipts, touched, observedThrough };
+        else this.discard();
         return { status: "stale", converted: 0 };
       }
+      observed.prepared = undefined;
       const committedAt = Date.now();
       this.#trace.emit("capture", "converted", {
         tables: [...touched].slice(0, 16),
@@ -794,7 +814,8 @@ export class CapturedSourcePlanner {
         converted: receipts.length,
         pending: true,
         metadataBytes: length,
-        eventCount,
+        observedThrough,
+        confirmedThrough,
       };
       committing = false;
       observed.batches.splice(0, receipts.length);
@@ -803,7 +824,7 @@ export class CapturedSourcePlanner {
           driver,
           this.options.configuration,
           false,
-          receipts.at(-1)!.id
+          confirmedThrough
         );
         const last = observed.batches.at(-1);
         if (!last) throw new Error("原观察后续队列页缺失");
@@ -845,11 +866,8 @@ export class CapturedSourcePlanner {
       )
         this.discard();
       return {
-        status: "committed",
-        converted: receipts.length,
+        ...confirmed,
         pending,
-        metadataBytes: length,
-        eventCount,
         continuation,
       };
     } catch (cause) {

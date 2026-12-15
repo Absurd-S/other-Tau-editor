@@ -2,112 +2,103 @@ use super::*;
 use replica_native::ChangesetSource;
 use std::io::{Read, Write};
 
-pub(crate) fn commit_stream_checked(
-    connection: &Connection,
-    expected: &str,
-    changes: &mut ChangesetSource<'_>,
-    sequences: &BTreeMap<String, i64>,
-    observed_tables: &[String],
-    before_apply: impl FnOnce() -> Result<(), String>,
-    before_commit: impl FnOnce() -> Result<(), String>,
-) -> Result<Option<String>, String> {
-    commit_transaction(connection, expected, || {
-        before_apply()?;
-        let timing = apply_stream_in_transaction(connection, changes, sequences, observed_tables)?;
-        before_commit()?;
-        Ok(timing)
-    })
+pub(crate) struct PreparedStream<'a, 'input> {
+    pub(super) changes: &'a mut ChangesetSource<'input>,
+    proof: Connection,
+    expected: u64,
+    keys: BTreeMap<String, Vec<bool>>,
 }
 
-pub(crate) fn apply_stream_in_transaction(
-    connection: &Connection,
-    changes: &mut ChangesetSource<'_>,
-    sequences: &BTreeMap<String, i64>,
-    observed_tables: &[String],
-) -> Result<(Duration, Duration), String> {
-    if connection.is_autocommit() {
-        return Err("REPLICA_INSTALL_INVALID: 安装要求现有事务".into());
-    }
-    // 空文件名由SQLite持有临时磁盘库，关闭自动删除，不增加主库材料或恢复协议。
-    let proof = Connection::open("").map_err(|e| e.to_string())?;
-    proof.execute_batch("PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-8192;CREATE TABLE expected(digest BLOB PRIMARY KEY,count INTEGER NOT NULL) WITHOUT ROWID;CREATE TABLE actual_parts(id INTEGER PRIMARY KEY,bytes BLOB NOT NULL);BEGIN").map_err(|e|e.to_string())?;
-    let mut tables = observed_tables.to_vec();
-    let mut keys = BTreeMap::new();
-    let mut count = 0u64;
-    changes.visit(|row| {
-        verify_primary_key(
-            connection,
-            &mut tables,
-            &mut keys,
-            row.table(),
-            row.primary_key(),
-        )?;
-        proof
-            .prepare_cached(
+impl<'a, 'input> PreparedStream<'a, 'input> {
+    pub(crate) fn prepare(
+        changes: &'a mut ChangesetSource<'input>,
+        mut validate: impl FnMut(&replica_native::RowChange) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        // 主库写事务前随准入生成预期效果，SQLite 持有的临时盘库在关闭时自动删除。
+        let proof = Connection::open("").map_err(|e| e.to_string())?;
+        proof.execute_batch("PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-8192;CREATE TABLE expected(digest BLOB PRIMARY KEY,count INTEGER NOT NULL) WITHOUT ROWID;CREATE TABLE actual_parts(id INTEGER PRIMARY KEY,bytes BLOB NOT NULL);BEGIN").map_err(|e|e.to_string())?;
+        let mut keys = BTreeMap::new();
+        let mut expected = 0;
+        let mut insert = proof
+            .prepare(
                 "INSERT INTO expected VALUES(?1,1) ON CONFLICT(digest) DO UPDATE SET count=count+1",
             )
-            .map_err(|e| e.to_string())?
-            .execute([row.digest()])
             .map_err(|e| e.to_string())?;
-        count += 1;
-        Ok(())
-    })?;
-    if count == 0 {
-        return Err("REPLICA_CHANGESET_INVALID: 变化流没有事实".into());
-    }
-    let mut session = Session::new(connection).map_err(|e| e.to_string())?;
-    for table in &tables {
-        session
-            .attach(Some(table.as_str()))
-            .map_err(|e| e.to_string())?;
-    }
-    let started = Instant::now();
-    let applied = changes.read(|input| replica_native::apply_stream(connection, input))?;
-    let applied_at = Instant::now();
-    if applied.status != ffi::SQLITE_OK {
-        return Err(format!("Native apply refused: {}", applied.status));
-    }
-    let mut output = PartsWriter {
-        db: &proof,
-        sequence: 0,
-    };
-    session
-        .changeset_strm(&mut output)
-        .map_err(|e| e.to_string())?;
-    drop(session);
-    let mut input = PartsReader {
-        db: &proof,
-        sequence: 0,
-        current: std::io::Cursor::new(Vec::new()),
-    };
-    if output.sequence > 0 {
-        replica_native::visit_stream(&mut input, |row| {
-            let removed = proof
-                .prepare_cached("UPDATE expected SET count=count-1 WHERE digest=?1 AND count>0")
-                .map_err(|e| e.to_string())?
-                .execute([row.digest()])
-                .map_err(|e| e.to_string())?;
-            if removed != 1 {
-                return Err("Unexpected native side effects; transaction rolled back".into());
-            }
+        changes.visit(|row| {
+            validate(&row)?;
+            remember_key(&mut keys, &row)?;
+            expected += 1;
+            insert.execute([row.digest()]).map_err(|e| e.to_string())?;
             Ok(())
         })?;
+        drop(insert);
+        if keys.is_empty() {
+            return Err("REPLICA_CHANGESET_INVALID: 变化流没有事实".into());
+        }
+        Ok(Self {
+            changes,
+            proof,
+            expected,
+            keys,
+        })
     }
-    if proof
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM expected WHERE count<>0)",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(|e| e.to_string())?
-    {
-        return Err("Unexpected native side effects; transaction rolled back".into());
-    }
-    let verified = applied_at.elapsed();
-    apply_sequences(connection, sequences)?;
-    Ok((applied_at.duration_since(started), verified))
-}
 
+    pub(crate) fn apply_in_transaction(
+        &mut self,
+        connection: &Connection,
+        sequences: &BTreeMap<String, i64>,
+        observed_tables: &[String],
+    ) -> Result<(Duration, Duration), String> {
+        let tables = verify_keys(connection, observed_tables, &self.keys)?;
+        let proof = &self.proof;
+        let mut session = Session::new(connection).map_err(|e| e.to_string())?;
+        for table in &tables {
+            session
+                .attach(Some(table.as_str()))
+                .map_err(|e| e.to_string())?;
+        }
+        let started = Instant::now();
+        let applied = self
+            .changes
+            .read(|input| replica_native::apply_stream(connection, input))?;
+        let applied_at = Instant::now();
+        if applied.status != ffi::SQLITE_OK {
+            return Err(format!("Native apply refused: {}", applied.status));
+        }
+        let mut output = PartsWriter {
+            db: proof,
+            sequence: 0,
+        };
+        session
+            .changeset_strm(&mut output)
+            .map_err(|e| e.to_string())?;
+        drop(session);
+        let mut input = PartsReader {
+            db: proof,
+            sequence: 0,
+            current: std::io::Cursor::new(Vec::new()),
+        };
+        let mut matched = 0u64;
+        if output.sequence > 0 {
+            let mut consume = proof
+                .prepare("UPDATE expected SET count=count-1 WHERE digest=?1 AND count>0")
+                .map_err(|e| e.to_string())?;
+            replica_native::visit_stream(&mut input, |row| {
+                if consume.execute([row.digest()]).map_err(|e| e.to_string())? != 1 {
+                    return Err("Unexpected native side effects; transaction rolled back".into());
+                }
+                matched += 1;
+                Ok(())
+            })?;
+        }
+        if matched != self.expected {
+            return Err("Unexpected native side effects; transaction rolled back".into());
+        }
+        let verified = applied_at.elapsed();
+        apply_sequences(connection, sequences)?;
+        Ok((applied_at.duration_since(started), verified))
+    }
+}
 struct PartsWriter<'a> {
     db: &'a Connection,
     sequence: i64,
@@ -194,58 +185,66 @@ mod tests {
         let mut input = std::io::Cursor::new(bytes.clone());
         let mut changes = ChangesetSource::new(&mut input, bytes.len() as u64, &sha).unwrap();
         target.execute_batch("CREATE TEMP TRIGGER rewrite AFTER UPDATE ON main.facts BEGIN UPDATE facts SET payload=x'00FF81' WHERE id=NEW.id;END").unwrap();
-        assert!(commit_stream_checked(
-            &target,
-            &token(&target).unwrap(),
-            &mut changes,
-            &BTreeMap::new(),
-            &[],
-            || Ok(()),
-            || Ok(())
-        )
-        .unwrap_err()
-        .contains("Unexpected native side effects"));
+        assert!(Changes::Stream(&mut changes)
+            .prepare(|_| Ok(()))
+            .unwrap()
+            .commit(
+                &target,
+                &token(&target).unwrap(),
+                &BTreeMap::new(),
+                &[],
+                || Ok(()),
+                || Ok(())
+            )
+            .unwrap_err()
+            .contains("Unexpected native side effects"));
         assert_eq!(original(), before);
         target.execute_batch("DROP TRIGGER rewrite").unwrap();
-        assert!(commit_stream_checked(
-            &target,
-            &token(&target).unwrap(),
-            &mut changes,
-            &BTreeMap::new(),
-            &[],
-            || Ok(()),
-            || {
-                target
-                    .execute("INSERT INTO commit_guard VALUES(999)", [])
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            }
-        )
-        .unwrap_err()
-        .contains("FOREIGN KEY constraint failed"));
+        assert!(Changes::Stream(&mut changes)
+            .prepare(|_| Ok(()))
+            .unwrap()
+            .commit(
+                &target,
+                &token(&target).unwrap(),
+                &BTreeMap::new(),
+                &[],
+                || Ok(()),
+                || {
+                    target
+                        .execute("INSERT INTO commit_guard VALUES(999)", [])
+                        .map_err(|e| e.to_string())?;
+                    Ok(())
+                }
+            )
+            .unwrap_err()
+            .contains("FOREIGN KEY constraint failed"));
         assert_eq!(original(), before);
-        assert!(commit_stream_checked(
-            &target,
-            "stale",
-            &mut changes,
-            &BTreeMap::new(),
-            &[],
-            || Ok(()),
-            || Ok(())
-        )
-        .unwrap()
-        .is_none());
-        assert!(commit_stream_checked(
-            &target,
-            &token(&target).unwrap(),
-            &mut changes,
-            &BTreeMap::new(),
-            &[],
-            || Ok(()),
-            || Ok(())
-        )
-        .unwrap()
-        .is_some());
+        assert!(Changes::Stream(&mut changes)
+            .prepare(|_| Ok(()))
+            .unwrap()
+            .commit(
+                &target,
+                "stale",
+                &BTreeMap::new(),
+                &[],
+                || Ok(()),
+                || Ok(())
+            )
+            .unwrap()
+            .is_none());
+        assert!(Changes::Stream(&mut changes)
+            .prepare(|_| Ok(()))
+            .unwrap()
+            .commit(
+                &target,
+                &token(&target).unwrap(),
+                &BTreeMap::new(),
+                &[],
+                || Ok(()),
+                || Ok(())
+            )
+            .unwrap()
+            .is_some());
         assert_eq!(
             original(),
             ("62FE0063".into(), 9007199254740993, "00FF80".into(), -2.5)

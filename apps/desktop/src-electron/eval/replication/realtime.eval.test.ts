@@ -206,6 +206,76 @@ async function interruptedReplay() {
   };
 }
 
+it("回放失败后合并重复空推送，保留最后一次推送带来的补片", async () => {
+  const f = await interruptedReplay();
+  const list = f.provider.list.bind(f.provider);
+  let scans = 0;
+  f.provider.list = async (prefix, after) => {
+    if (prefix === f.sync.eventsRoot) scans++;
+    return list(prefix, after);
+  };
+  for (let n = 0; n < 10; n++) {
+    f.changed();
+    await vi.advanceTimersByTimeAsync(5);
+  }
+  expect(scans).toBe(1);
+  f.recover();
+  f.source.write(db => db.exec("INSERT INTO folders(title) VALUES('second')"));
+  f.remote();
+  f.changed();
+  await vi.advanceTimersByTimeAsync(f.retryAt - Date.now() - 1);
+  expect(f.visible()).toEqual(["first", "second"]);
+  expect(f.sync.retryState().failures).toBe(0);
+});
+
+it("订阅反复重连不能解除传输退避，期限内漏掉的事件到期后补拉", async () => {
+  const f = await setup();
+  const list = f.provider.list.bind(f.provider);
+  let scans = 0;
+  f.provider.list = async (prefix, after) => {
+    if (prefix === f.sync.eventsRoot && ++scans === 1) throw new Error("HTTP 429");
+    return list(prefix, after);
+  };
+  await expect(f.sync.syncNow()).rejects.toThrow("HTTP 429");
+  const retry = f.sync.status.retryAt;
+  if (!retry) throw new Error("传输失败后没有安排重试");
+  f.source.write(db => db.exec("INSERT INTO folders(title) VALUES('missed')"));
+  f.remote();
+  for (let n = 0; n < 4; n++) {
+    f.state("connected");
+    f.changed();
+    f.state("reconnecting");
+    await vi.advanceTimersByTimeAsync(50);
+  }
+  await vi.advanceTimersByTimeAsync(retry - Date.now() - 1);
+  expect(scans).toBe(1);
+  expect(f.visible()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(f.visible()).toEqual(["missed"]);
+});
+
+it("游标在分页中连续失效时结束本轮，恢复后从基线补齐原件", async () => {
+  const f = await setup();
+  await f.sync.syncNow();
+  f.source.write(db => db.exec("INSERT INTO folders(title) VALUES('retained')"));
+  f.remote();
+  let baselines = 0,
+    expired = true;
+  f.provider.changes = async (prefix, cursor) => {
+    if (cursor && expired) throw new ReplicaProviderCursorExpired();
+    if (!cursor && ++baselines > 2) throw new Error("重复扫描");
+    const { names } = await f.provider.list(prefix);
+    return { names, cursor: "head", hasMore: expired };
+  };
+  await expect(f.sync.syncNow()).rejects.toThrow("同步变更游标连续失效");
+  expect(f.visible()).toEqual([]);
+  expect(f.sync.status.retryAt).toBeGreaterThan(Date.now());
+  expired = false;
+  baselines = 0;
+  await f.sync.syncNow();
+  expect(f.visible()).toEqual(["retained"]);
+});
+
 it("重建会话后重连和空推送不重算也不推迟期限，原输入到期自动提交", async () => {
   const f = await interruptedReplay();
   const attempts = f.attempts();

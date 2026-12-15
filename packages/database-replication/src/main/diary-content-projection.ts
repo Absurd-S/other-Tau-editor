@@ -26,8 +26,10 @@ export function diaryContentProjection(db: Database.Database, profile: Replicati
           .map(address);
   };
   const legacy = db
-    .prepare("SELECT content_id FROM diary_entries WHERE id=? AND content_id IS NOT NULL")
-    .pluck();
+    .prepare(`SELECT e.content_id, EXISTS(
+      SELECT 1 FROM diary_segments s WHERE s.diary_id=e.id AND s.content_id=e.content_id
+    ) AS paired FROM diary_entries e WHERE e.id=? AND e.content_id IS NOT NULL`)
+    .safeIntegers(true);
   const aliases = db
     .prepare(
       "SELECT count(*) FROM diary_entries e WHERE e.content_id=? AND EXISTS(SELECT 1 FROM diary_segments s WHERE s.diary_id=e.id AND s.content_id=e.content_id)"
@@ -52,7 +54,9 @@ export function diaryContentProjection(db: Database.Database, profile: Replicati
       return result;
     },
     targets(changes: readonly CapturedRow[] | undefined) {
+      // 单笔提交只可能破坏变更前后所属日记的别名。完整投影仍须拦下未迁移的旧库。
       if (
+        changes === undefined &&
         db
           .prepare(
             "SELECT 1 FROM diary_entries e WHERE e.content_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM diary_segments s WHERE s.diary_id=e.id AND s.content_id=e.content_id) LIMIT 1"
@@ -89,8 +93,10 @@ export function diaryContentProjection(db: Database.Database, profile: Replicati
             for (const owner of owners.all(id, id)) ids.add(address(owner));
       }
       for (const id of ids) {
-        const content = legacy.get(id);
-        if (content !== undefined && content !== null) contents.add(address(content));
+        const entry = legacy.get(id) as { content_id: bigint; paired: bigint } | undefined;
+        if (!entry) continue;
+        if (!entry.paired) throw new Error("旧日记正文尚未进入片段，原资料保留");
+        contents.add(address(entry.content_id));
       }
       return { ids, contents };
     },

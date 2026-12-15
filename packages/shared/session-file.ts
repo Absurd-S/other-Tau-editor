@@ -122,6 +122,56 @@ function readEntry(value: unknown, line: number, ids: Set<string>): SessionFileE
   return value as SessionFileEntry;
 }
 
+function sessionLines(bytes: Uint8Array) {
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let offset = 0,
+    line = 0;
+  const next = () => {
+    while (offset < bytes.length) {
+      const start = offset;
+      const lf = bytes.indexOf(10, start);
+      const end = lf === -1 ? bytes.length : lf;
+      const text = decoder.decode(bytes.subarray(start, end));
+      line++;
+      offset = end + 1;
+      if (!text.trim()) continue;
+      try {
+        const value: unknown = JSON.parse(text);
+        return { value, text, start, end };
+      } catch {
+        return invalid(
+          lf === -1 ? "会话文件尾部未完成，原文件保留" : "会话文件存在无法解析的完整记录",
+          line
+        );
+      }
+    }
+  };
+  function* entries(ids: Set<string>) {
+    for (let row = next(); row; row = next()) {
+      const entry = readEntry(row.value, line, ids);
+      yield { entry, text: row.text, start: row.start, end: row.end };
+    }
+  }
+  return { next, entries };
+}
+
+/** 复制端只接纳完整文件，按行解码并保留原始字节位置。 */
+export function sessionFileBytes(bytes: Uint8Array) {
+  const lines = sessionLines(bytes);
+  const first = lines.next();
+  if (!first) return invalid("会话文件为空");
+  return {
+    header: readHeader(first.value),
+    rawHeader: first.text,
+    entries: lines.entries(new Set()),
+  };
+}
+
+/** 只允许从已核实的尾节点继续，跨分支引用交给完整文件核对。 */
+export function sessionFileAppend(bytes: Uint8Array, parent: string) {
+  return sessionLines(bytes).entries(new Set([parent]));
+}
+
 export function parseSessionFile(text: string) {
   const lines = text.split("\n");
   const entries: SessionFileEntry[] = [];

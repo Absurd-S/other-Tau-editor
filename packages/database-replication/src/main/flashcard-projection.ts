@@ -14,6 +14,7 @@ import {
   compareStamp,
   compareText,
   nativeValue,
+  sqlValue,
   referenceKey,
   type LogicalRow,
   type ReplicationProfile,
@@ -25,6 +26,7 @@ import {
   fsrsSchedule,
   fsrsStatusAfter,
 } from "@tau/shared/fsrs-schedule";
+import type { CapturedRow } from "../driver";
 import { ReplicaRows } from "../rows";
 import type { ReplicaProjector } from "../projections";
 
@@ -115,31 +117,84 @@ export function flashcardReplicaProjection(
   db: Database.Database,
   profile: ReplicationProfile
 ): ReplicaProjector {
-  for (const name of ["flashcards", "flashcard_reviews", "flashcard_references"])
-    if (!profile.tables.some(table => table.name === name))
-      throw new Error("闪卡排期投影缺少完整事实声明");
+  const inputs = new Map(
+    ["flashcards", "flashcard_reviews", "flashcard_references"].map(name => {
+      const table = profile.tables.find(table => table.name === name);
+      const id = table?.columns.findIndex(column => column.name === "id") ?? -1;
+      const owner =
+        name === "flashcards"
+          ? id
+          : (table?.columns.findIndex(column => column.name === "card_id") ?? -1);
+      if (id < 0 || owner < 0) throw new Error("闪卡排期投影缺少完整事实声明");
+      const current =
+        name === "flashcards"
+          ? undefined
+          : db.prepare(`SELECT card_id FROM ${name} WHERE id=?`).safeIntegers(true).pluck();
+      return [name, { id, owner, current }] as const;
+    })
+  );
+  const targets = (changes: readonly CapturedRow[]) => {
+    const ids = new Set<bigint>();
+    for (const change of changes) {
+      const input = inputs.get(change.table);
+      if (!input) continue;
+      const before = change.oldValues[input.owner],
+        after = change.newValues[input.owner];
+      if (typeof before === "bigint") ids.add(before);
+      if (typeof after === "bigint") ids.add(after);
+      // Session 省略未改写的 card_id。标题或评分内容单独更新时从本机键补齐。
+      if (before === undefined && after === undefined) {
+        const id = change.oldValues[input.id] ?? change.newValues[input.id];
+        if (typeof id !== "bigint" || !input.current) return;
+        const card = input.current.get(id);
+        if (typeof card !== "bigint") return;
+        ids.add(card);
+      } else if (typeof before !== "bigint" && typeof after !== "bigint") return;
+    }
+    return ids;
+  };
+  const reviewIds = db
+    .prepare("SELECT id FROM flashcard_reviews WHERE card_id=? AND schedule_version IS NOT NULL")
+    .safeIntegers(true)
+    .pluck();
+  const readCard = db
+    .prepare("SELECT id,schedule_seed,suspended FROM flashcards WHERE id=?")
+    .safeIntegers(true);
+  type Card = { id: bigint; schedule_seed: string | null; suspended: bigint };
   return {
     localInputs: [],
     tables: ["flashcards"],
     apply(changes) {
-      if (
-        changes?.every(
-          change =>
-            !["flashcards", "flashcard_reviews", "flashcard_references"].includes(change.table)
-        )
-      )
-        return [];
+      const ids = changes && targets(changes);
+      if (ids && !ids.size) return [];
       let recomputed = 0;
       const rows = new ReplicaRows(db, profile);
+      function* selected(table: string, keys: Iterable<bigint> | undefined) {
+        if (!keys) return yield* rows.inTable(table);
+        for (const key of keys) {
+          const binding = rows.binding(table, [sqlValue(key)]);
+          const row = binding && rows.current(binding.ref);
+          if (!row || row.deleted) throw new Error("闪卡排期缺少已物化的逻辑事实");
+          yield row;
+        }
+      }
+      const cards = ids
+        ? [...ids].flatMap(id => {
+            const card = readCard.get(id) as Card | undefined;
+            return card ? [card] : [];
+          })
+        : (db
+            .prepare("SELECT id,schedule_seed,suspended FROM flashcards")
+            .safeIntegers(true)
+            .all() as Card[]);
       const reviews = new Map<bigint, Review[]>();
-      const definition = profile.tables.find(table => table.name === "flashcard_reviews");
-      if (!definition) throw new Error("闪卡评分声明缺失");
       const read = db
         .prepare(
           "SELECT card_id,rating,review_time,schedule_version,schedule_context FROM flashcard_reviews WHERE id=?"
         )
         .safeIntegers(true);
-      for (const row of rows.inTable("flashcard_reviews")) {
+      const keys = ids && cards.flatMap(card => reviewIds.all(card.id) as bigint[]);
+      for (const row of selected("flashcard_reviews", keys)) {
         if (row.deleted) continue;
         const key = rows.byReference(row.ref)?.local;
         if (!key || key.length !== 1) throw new Error("闪卡评分缺少稳定本机地址");
@@ -157,17 +212,13 @@ export function flashcardReplicaProjection(
         ?.fields.find(field => field.columns.includes("schedule_seed"));
       if (!seedField) throw new Error("闪卡共同起点声明缺失");
       const seedStamps = new Map<bigint, import("@tau/db-schema/replication").Stamp>();
-      for (const row of rows.inTable("flashcards")) {
+      for (const row of selected("flashcards", ids && cards.map(card => card.id))) {
         if (row.deleted) continue;
         const address = rows.byReference(row.ref)?.local;
         const stamp = row.fields[seedField.id]?.stamp;
         if (address?.length === 1 && stamp)
           seedStamps.set(BigInt(String(nativeValue(address[0]))), stamp);
       }
-      const cards = db
-        .prepare("SELECT id,schedule_seed,suspended FROM flashcards")
-        .safeIntegers(true)
-        .all() as { id: bigint; schedule_seed: string | null; suspended: bigint }[];
       const update = db.prepare(
         "UPDATE flashcards SET due_time=?,last_review_time=?,review_count=?,memory_stability=?,memory_difficulty=?,status=?,reference_summary=?,schedule_srs=? WHERE id=? AND (due_time IS NOT ? OR last_review_time IS NOT ? OR review_count IS NOT ? OR memory_stability IS NOT ? OR memory_difficulty IS NOT ? OR status IS NOT ? OR reference_summary IS NOT ? OR schedule_srs IS NOT ?)"
       );

@@ -386,14 +386,15 @@ export class MobileReplicaHost {
     )
       return this.recover();
     return this.openSession(true).catch(error => {
-      // 冷启动尚无 AutomaticReplicaSync 调度器，给本机写入竞争一次独立的恢复机会。
+      // 冷启动尚无传输调度器。容量故障保留提示，退避后只重试一次。
+      const full = String(error).includes("REPLICA_STORAGE_FULL");
       if (
         !this.session &&
         this.wanted &&
         !this.closed &&
         this.configuration.autoSyncEnabled &&
         !this.recoveryTimer &&
-        String(error).includes("REPLICA_CAPTURE_PENDING")
+        (full || String(error).includes("REPLICA_CAPTURE_PENDING"))
       ) {
         const generation = this.generation;
         this.recoveryTimer = setTimeout(
@@ -413,11 +414,18 @@ export class MobileReplicaHost {
           },
           replicaSyncRetryMilliseconds(0, this.configuration.pollIntervalMs)
         );
-        this.publish({
-          phase: "syncing",
-          pendingLocal: true,
-          progress: { stage: "preparing-local" },
-        });
+        if (full)
+          this.publish({
+            phase: "error",
+            pendingLocal: true,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        else
+          this.publish({
+            phase: "syncing",
+            pendingLocal: true,
+            progress: { stage: "preparing-local" },
+          });
         return;
       }
       throw error;

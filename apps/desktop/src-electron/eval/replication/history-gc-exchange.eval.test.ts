@@ -10,7 +10,10 @@ import { ReplicaHistoryGcEndpoint } from "@tau/database-replication/main/history
 import {
   acceptReplicaHistoryGc,
   admitReplicaHistoryGcPublication,
+  planHistoryGcRecovery,
   committedReplicaHistoryGc,
+  deferReplicaHistoryGcApply,
+  prepareReplicaHistoryGcApply,
   executeReplicaHistoryGc,
 } from "@tau/database-replication/main/history-gc-exchange";
 import {
@@ -20,7 +23,7 @@ import {
 } from "@tau/database-replication/main/history-gc-participant";
 import { historyReplicaProjection } from "@tau/database-replication/main/history-projection";
 import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
-import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import {
   AutomaticReplicaSync,
   bytesHash,
@@ -68,7 +71,49 @@ for (const backend of ["node", "wasm"] as const)
       protocolEpoch: 1,
       projector: historyReplicaProjection,
       admitMaintenancePublication: admitReplicaHistoryGcPublication,
+      planMaintenanceRecovery: planHistoryGcRecovery,
       publicationPolicy: () => ({ scopes: () => ["history"], ready: () => ready }),
+    };
+    let race = false;
+    let afterPlanning: (() => void) | undefined;
+    const prepareBackgroundPlan: NonNullable<ReplicaStoreOptions["backgroundPlan"]> = async (
+      source,
+      verified,
+      progress,
+      request
+    ) => {
+      const snapshot = await ReplicaStore.open(
+        new ReplicaDriver({}, source.driver.db.serialize()),
+        source.configuration,
+        rules,
+        undefined,
+        undefined,
+        standardReplicaCodecs,
+        {
+          ...options,
+          initialization: "resume",
+          diagnosticRole: "candidate",
+          deferApply: deferReplicaHistoryGcApply,
+        }
+      );
+      try {
+        let image: Buffer | undefined;
+        const result = await snapshot.planSnapshot(
+          verified,
+          () => undefined,
+          async mirror => {
+            image = mirror.db.serialize();
+          },
+          progress,
+          request?.maintenance
+        );
+        if (!image) throw new Error("缺少候选镜像");
+        if (race) source.driver.db.exec("INSERT INTO guard_parent VALUES(42)");
+        afterPlanning?.();
+        return { result: structuredClone(result), mirror: new ReplicaDriver({}, image) };
+      } finally {
+        snapshot.close();
+      }
     };
     const stores: ReplicaStore[] = [];
     const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") }),
@@ -109,7 +154,13 @@ for (const backend of ["node", "wasm"] as const)
           stores[0]!.checkpoint(),
           undefined,
           standardReplicaCodecs,
-          options
+          runtime
+            ? options
+            : {
+                ...options,
+                backgroundPlan: prepareBackgroundPlan,
+                prepareApply: prepareReplicaHistoryGcApply,
+              }
         )
       );
       const a = stores[0]!,
@@ -427,6 +478,45 @@ for (const backend of ["node", "wasm"] as const)
           ) === 0
         )
       );
+      if (!runtime) {
+        race = true;
+        await expect(
+          acceptReplicaHistoryGc(b, authorization, committed.frame, 52, local)
+        ).rejects.toThrow("REPLICA_PLAN_STALE");
+        expect(seen).toEqual([]);
+        expect(
+          peer.db
+            .prepare("SELECT count(*) FROM content_history_versions WHERE state IS NULL")
+            .pluck()
+            .get()
+        ).toBe(0n);
+        race = false;
+        const draft = new Set<string>();
+        const desktop = new ReplicaHistoryGcEndpoint(
+          async operation =>
+            operation(b, {
+              local: {
+                read: () => ({ complete: true, roots: [] }),
+                facts: () => ({ complete: true, identities: [...draft] }),
+              },
+              valid: async () => draft.size === 0,
+              close: async () => undefined,
+            }),
+          52
+        );
+        afterPlanning = () => draft.add(id("v0"));
+        await expect(desktop.accept({ authorization, frame: committed.frame })).rejects.toThrow(
+          "REPLICA_HISTORY_GC_SOURCE_CHANGED"
+        );
+        afterPlanning = undefined;
+        expect(seen).toEqual([]);
+        expect(
+          peer.db
+            .prepare("SELECT count(*) FROM content_history_versions WHERE state IS NULL")
+            .pluck()
+            .get()
+        ).toBe(0n);
+      }
       expect(
         (await acceptReplicaHistoryGc(b, authorization, (await actual.get(name))!, 52, local))
           .restored

@@ -94,7 +94,17 @@ it.each(["Node", "WASM"] as const)(
 it("解析器修复后重新接纳隔离原件，坏包与本机未确认队列继续保留", async () => {
   const source = await peer();
   owned.push(source);
-  const target = await peer(source.checkpoint());
+  let payloadReads = 0;
+  const db = new Database(":memory:", {
+    nativeBinding: binding,
+    verbose(sql) {
+      if (typeof sql !== "string") throw new Error("缺少 SQL 计量输入");
+      if (/^SELECT payload FROM replica_inbox WHERE rowid/i.test(sql)) payloadReads++;
+    },
+  });
+  const target = await peer(source.checkpoint(), ":memory:", "receiver", {
+    driver: new ReplicaDriver({}, db),
+  });
   owned.push(target);
   source.write(db => db.exec("INSERT INTO opaque(bits,wide)VALUES(x'00FF80',9223372036854775806)"));
   const frame = source.frames()[0]!;
@@ -109,6 +119,13 @@ it("解析器修复后重新接纳隔离原件，坏包与本机未确认队列�
   const pending = target.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all();
 
   expect(await target.retryRejectedInputs()).toBe(1);
+  expect(payloadReads).toBeGreaterThan(0);
+  payloadReads = 0;
+  await target.retryRejectedInputs();
+  await target.retryRejectedInputs();
+  expect(payloadReads).toBe(0);
+  await target.retryRejectedInputs(true);
+  expect(payloadReads).toBeGreaterThan(0);
   target.reconcile();
 
   expect(
@@ -191,6 +208,66 @@ it.each(["readiness", "commit"] as const)(
       driver.close();
       throw error;
     }
+  }
+);
+
+it.each(["Node", "WASM"] as const)(
+  "%s冷验后新增的私有原件在共享失败时保留，重试只接管被引用的原件",
+  async engine => {
+    const driver = engine === "WASM" ? (await WasmReplicaRuntime.create()).open() : undefined;
+    const integer = standardReplicaCodecs["max-integer@1"];
+    if (!integer) throw new Error("缺少原件归属存储类型");
+    const store = await peer(undefined, ":memory:", "switch-owner", {
+      driver,
+      codecs: {
+        "private@1": {
+          ...integer,
+          localSql: ([value]) => value?.kind === "integer" && value.value === "1",
+        },
+      },
+      policies: {
+        ...policies,
+        roots: {
+          references: [
+            {
+              columns: ["document_id"],
+              targetTable: "documents",
+              targetColumns: ["id"],
+              retains: true,
+            },
+          ],
+          codecs: { private_flag: "private@1" },
+        },
+      },
+      storeOptions: { localScope: { ownedTables: ["documents"] } },
+      initialize(db) {
+        db.exec(`CREATE TABLE documents(id INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT NOT NULL);
+        CREATE TABLE roots(id INTEGER PRIMARY KEY AUTOINCREMENT,document_id INTEGER REFERENCES documents(id),private_flag INTEGER NOT NULL);
+        INSERT INTO documents VALUES(1,'kept');
+        INSERT INTO roots VALUES(1,1,1);`);
+      },
+    });
+    owned.push(store);
+    store.reconcile();
+    store.write(db =>
+      db.exec("INSERT INTO documents VALUES(2,'promoted');INSERT INTO roots VALUES(2,2,1)")
+    );
+    expect(store.frames()).toEqual([]);
+    const share = (db: Database.Database) => db.exec("INSERT INTO roots VALUES(3,2,0)");
+    expect(() =>
+      store.write(share, () => {
+        throw new Error("rollback-adoption");
+      })
+    ).toThrow("rollback-adoption");
+    expect(store.frames()).toEqual([]);
+    store.write(share);
+    const documents = store.logicalRows().filter(row => row.ref.table === "documents");
+    expect(documents.map(row => row.fields.body.value)).toEqual([
+      { kind: "values", values: [sqlValue("promoted")] },
+    ]);
+    expect(store.driver.db.prepare("SELECT body FROM documents ORDER BY id").pluck().all()).toEqual(
+      ["kept", "promoted"]
+    );
   }
 );
 

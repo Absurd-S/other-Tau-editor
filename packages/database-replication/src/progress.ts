@@ -163,7 +163,19 @@ export class ReplicaResourceUploadProgress {
       });
     };
     report();
-    return async (id: string, transfer: (upload: ReplicaResourceUpload) => Promise<boolean>) => {
+    const discard = (id: string) => {
+      const size = pending.get(id);
+      if (size === undefined) return;
+      total--;
+      bytesTotal -= size;
+      bytesCompleted -= this.partial.get(id) ?? 0;
+      this.partial.delete(id);
+      report();
+    };
+    const upload = async (
+      id: string,
+      transfer: (upload: ReplicaResourceUpload) => Promise<boolean>
+    ) => {
       const size = pending.get(id);
       let confirmed = 0;
       let started = performance.now();
@@ -186,17 +198,15 @@ export class ReplicaResourceUploadProgress {
       });
       if (success && size !== undefined) {
         // 仅有部分缓存、被淘汰或等待重新检查的附件不算整件上传成功。
-        if (confirmed === size) this.finished.set(id, size);
-        else {
-          total--;
-          bytesTotal -= size;
-          bytesCompleted -= this.partial.get(id) ?? 0;
-        }
-        this.partial.delete(id);
-        report();
+        if (confirmed === size) {
+          this.finished.set(id, size);
+          this.partial.delete(id);
+          report();
+        } else discard(id);
       }
       return success;
     };
+    return { upload, discard };
   }
 }
 

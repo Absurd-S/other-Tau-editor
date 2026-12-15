@@ -16,6 +16,8 @@ export function connectReplicaQueryNotifications(
     notify({
       ...connection,
       tables: change.tables,
+      ...(change.documentKeys ? { documentKeys: change.documentKeys } : {}),
+      ...(change.updates ? { updates: change.updates } : {}),
       revision: change.revision,
       origin: change.origin,
     })

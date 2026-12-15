@@ -1,6 +1,6 @@
-import { rm } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
-import type { ReplicaStoreOptions } from "@tau/database-replication/store";
+import type { ReplicaStore, ReplicaStoreOptions } from "@tau/database-replication/store";
 import { REPLICA_METADATA } from "@tau/db-schema/replication";
 import type { ReplicaDriver } from "./driver";
 import { runActivationWorker, type ActivationJob } from "./activation-worker";
@@ -29,9 +29,11 @@ export function installDesktopBaseline(
       db.exec("INSERT INTO main.replica_rows SELECT * FROM activation_candidate.replica_rows");
       for (const table of REPLICA_METADATA) {
         if (table === "replica_rows" || table === "replica_install_context") continue;
+        check();
         db.exec(`INSERT INTO main."${table}" SELECT * FROM activation_candidate."${table}"`);
       }
       commit();
+      check();
     }).immediate();
   } finally {
     db.exec("DETACH DATABASE activation_candidate");
@@ -40,13 +42,17 @@ export function installDesktopBaseline(
 
 export async function prepareDesktopBaseline(
   driver: ReplicaDriver,
-  job: Omit<Extract<ActivationJob, { kind: "baseline" }>, "file" | "mirrorFile">,
+  job: Omit<Extract<ActivationJob, { kind: "baseline" }>, "file" | "mirrorFile" | "target">,
   check: () => void,
   installing: () => void,
   signal: AbortSignal,
   options: ReplicaStoreOptions
-): Promise<Baseline> {
+): Promise<
+  Baseline | { verifiedBaseline: NonNullable<Parameters<ReplicaStore["prepareOpening"]>[2]> }
+> {
   const stamp = driver.stamp();
+  const file = driver.db.name;
+  const identity = options.backgroundVerification ? await stat(file, { bigint: true }) : undefined;
   const scope = options.verificationScope?.();
   const zone = new Date().getTimezoneOffset();
   const snapshot = await backupDesktopRollup({ driver }, () => {
@@ -54,6 +60,54 @@ export async function prepareDesktopBaseline(
     if (driver.stamp() !== stamp)
       throw new Error("REPLICA_PLAN_STALE: 准备期间资料库已变化，本机修改已保留，请重新启用");
   });
+  if (identity) {
+    let installedStamp: string | undefined;
+    const target = { file, device: identity.dev, inode: identity.ino };
+    try {
+      await runActivationWorker(
+        { ...job, file: snapshot.file, target },
+        signal,
+        options.onBootstrapProgress,
+        options.diagnostics,
+        undefined,
+        {
+          installBaseline(step) {
+            check();
+            if (step === "before") installing();
+            if (
+              driver.db.inTransaction ||
+              driver.db
+                .prepare(`SELECT 1 FROM temp.sqlite_schema t JOIN main.sqlite_schema m
+                  ON t.name=m.name COLLATE NOCASE WHERE t.type IN ('table','view') LIMIT 1`)
+                .get()
+            )
+              throw new Error("REPLICA_PLAN_INVALID");
+            if (step === "before") {
+              if (driver.stamp() !== stamp) throw new Error("REPLICA_PLAN_STALE");
+            } else installedStamp = driver.stamp();
+          },
+        }
+      );
+      check();
+      const current = await stat(file, { bigint: true });
+      if (current.dev !== identity.dev || current.ino !== identity.ino)
+        throw new Error("REPLICA_PLAN_STALE");
+      return {
+        verifiedBaseline(source) {
+          const verified =
+            source.db === driver.db &&
+            source.stamp() === installedStamp &&
+            scope !== undefined &&
+            scope === options.verificationScope?.() &&
+            zone === new Date().getTimezoneOffset();
+          installedStamp = undefined;
+          return verified ? "baseline" : false;
+        },
+      };
+    } finally {
+      await snapshot.close();
+    }
+  }
   const mirrorFile = snapshot.file + ".facts";
   try {
     const result = await runActivationWorker(

@@ -7,7 +7,6 @@ import { canonicalJson, readText } from "./value";
 import {
   decodeReplicaCheckpoint,
   decodeReplicaEvent,
-  encodeReplicaCheckpoint,
   encodeReplicaEvent,
   readLogicalRows,
   type ReplicaDecodeLimits,
@@ -193,11 +192,11 @@ export function replicaProfileUpgrade(
       (additions.get(table.name) ?? []).map(field => [field.id, initialize(table, field, origin)])
     );
   };
-  const rows = (input: unknown, checkpoint: string): LogicalRow[] => {
+  const decodedRows = (input: readonly LogicalRow[], checkpoint: string): LogicalRow[] => {
     const stamp = { clock: "0", actor: "seed", sequence: "0" };
     const event = readText(checkpoint);
     return readLogicalRows(
-      readLogicalRows(input, previous).map(row => ({
+      input.map(row => ({
         ...row,
         fields: {
           ...row.fields,
@@ -211,42 +210,51 @@ export function replicaProfileUpgrade(
       next
     );
   };
+  const decodedCheckpoint = (checkpoint: ReplicaCheckpoint): ReplicaCheckpoint => {
+    if (checkpoint.profile !== previous.hash) requireMigration(checkpoint.profile);
+    return {
+      ...checkpoint,
+      profile: next.hash,
+      rows: decodedRows(checkpoint.rows, checkpoint.id),
+    };
+  };
+  const decodedEvent = (event: ReplicaEvent, limits: ReplicaDecodeLimits): ReplicaEvent => {
+    if (event.profile !== previous.hash) requireMigration(event.profile);
+    const stamp = { actor: event.actor, clock: event.clock, sequence: event.sequence };
+    const converted = encodeReplicaEvent({
+      ...event,
+      profile: next.hash,
+      mutations: event.mutations.map(mutation =>
+        mutation.kind === "delete" || mutation.kind === "update"
+          ? mutation
+          : {
+              ...mutation,
+              fields: {
+                ...mutation.fields,
+                ...fields({ row: mutation.row, stamp, event: event.id }),
+              },
+            }
+      ),
+    });
+    // 派生视图不发送；原包已按接纳预算核验，新增声明不能使合法旧包越界。
+    return decodeReplicaEvent(converted, next, {
+      ...limits,
+      maxBytes: Math.max(limits.maxBytes, converted.byteLength),
+    });
+  };
   return {
-    rows,
+    // 上一步已按前代规则核验的视图只需再验目标代，原始字节仍从下面的入口接纳。
+    decodedRows,
+    decodedCheckpoint,
+    decodedEvent,
+    rows(input: unknown, checkpoint: string) {
+      return decodedRows(readLogicalRows(input, previous), checkpoint);
+    },
     checkpoint(bytes: Uint8Array): ReplicaCheckpoint {
-      const checkpoint = decodeReplicaCheckpoint(bytes, previous);
-      return decodeReplicaCheckpoint(
-        encodeReplicaCheckpoint({
-          ...checkpoint,
-          profile: next.hash,
-          rows: rows(checkpoint.rows, checkpoint.id),
-        }),
-        next
-      );
+      return decodedCheckpoint(decodeReplicaCheckpoint(bytes, previous));
     },
     event(bytes: Uint8Array, limits: ReplicaDecodeLimits): ReplicaEvent {
-      const event = decodeReplicaEvent(bytes, previous, limits);
-      const stamp = { actor: event.actor, clock: event.clock, sequence: event.sequence };
-      const converted = encodeReplicaEvent({
-        ...event,
-        profile: next.hash,
-        mutations: event.mutations.map(mutation =>
-          mutation.kind === "delete" || mutation.kind === "update"
-            ? mutation
-            : {
-                ...mutation,
-                fields: {
-                  ...mutation.fields,
-                  ...fields({ row: mutation.row, stamp, event: event.id }),
-                },
-              }
-        ),
-      });
-      // 派生视图不发送；原包已按接纳预算核验，新增声明不能使合法旧包越界。
-      return decodeReplicaEvent(converted, next, {
-        ...limits,
-        maxBytes: Math.max(limits.maxBytes, converted.byteLength),
-      });
+      return decodedEvent(decodeReplicaEvent(bytes, previous, limits), limits);
     },
   };
 }

@@ -1,3 +1,4 @@
+import { measureReplicaWork } from "@tau/database-replication/diagnostics";
 import { chromium } from "@playwright/test";
 import { createInitialNodeDocument, documentHistorySchema } from "@tau/collaboration";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
@@ -162,6 +163,56 @@ const ids = (roots: ReturnType<ReplicaStore["retentionRoots"]>) =>
   roots.roots.map(ref => JSON.parse(ref.key)[0][1].values[0].value).sort();
 
 for (const platform of ["node", "wasm"] as const) {
+  it.runIf(process.env.TAU_REPLAY_PRESSURE === "1")(
+    `${platform}千篇正文第二轮盘点不重放未改状态，最后一篇损坏仍阻止删除`,
+    async () => {
+      const f = await fixture(platform);
+      const db = f.driver.db;
+      try {
+        f.setHot(true);
+        const original = db
+          .prepare("SELECT state FROM content_document_states")
+          .pluck()
+          .get() as Uint8Array;
+        const content = db.prepare(
+          "INSERT INTO contents(id,create_time,update_time) VALUES(?,1,1)"
+        );
+        const metadata = db.prepare(
+          "INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision) VALUES(?,?,4,'[]','private-revision')"
+        );
+        const insert = db.prepare(
+          "INSERT INTO content_document_states VALUES(?,'private-revision',?,?)"
+        );
+        db.transaction(() => {
+          for (let id = 2; id <= 1000; id++) {
+            const doc = new Y.Doc({ gc: false });
+            Y.applyUpdate(doc, new Uint8Array(original));
+            const name = "private-document-" + id;
+            doc.getMap("meta").set("documentId", name);
+            const state = Y.encodeStateAsUpdate(doc);
+            doc.destroy();
+            content.run(id);
+            metadata.run(id, name);
+            insert.run(id, bytesHash(state), state);
+          }
+        })();
+        const cold = measureReplicaWork(db);
+        const roots = f.read();
+        expect(roots.complete).toBe(true);
+        expect(ids(roots)).toContain(f.blobs.body.rootHash);
+        expect(cold().resourceStateReplays).toBeGreaterThan(0);
+        const hot = measureReplicaWork(db);
+        expect(f.read()).toEqual(roots);
+        expect(hot().resourceStateReplays).toBe(0);
+        db.exec("UPDATE content_document_states SET state=X'01' WHERE content_id=1000");
+        expect(f.read().complete).toBe(false);
+      } finally {
+        f.store.close();
+      }
+    },
+    30000
+  );
+
   it(`${platform}本机缓存、私有正文与热缓存及打开的资源共同持有，未采用的本机原件无需伪造同步行`, async () => {
     const f = await fixture(platform);
     try {

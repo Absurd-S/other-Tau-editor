@@ -186,6 +186,16 @@ it("前台事务和外部写锁让位，后台只清理超额历史，保留原�
     expect(retainLibraryHistory(db)).toMatchObject({ deferred: true, processed: false });
     expect(db.pragma("busy_timeout", { simple: true })).toBe(321);
     other.exec("ROLLBACK");
+    // 超额文档在多页未超额文档之后，空页不能被误判成整个资料库已清理。
+    db.exec(`
+      WITH RECURSIVE ids(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM ids WHERE i<40)
+      INSERT INTO contents(id,create_time,update_time,content,count,ref_count) SELECT i,1,1,'[]',0,1 FROM ids;
+      INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)
+        SELECT id,'a-'||id,4,'[]','' FROM contents WHERE id>1;
+      INSERT INTO content_history_versions(id,document_id,sequence,version_key,checkpoint,metadata,state)
+        SELECT json_array(document_id,'base'),document_id,0,'base',1,'{"kind":"baseline"}',x'01'
+        FROM content_documents WHERE content_id>1;
+    `);
     requestHistoryRetention(db);
     await vi.waitFor(() => expect(listed(db)).toHaveLength(100));
     expect(retained.all()).toEqual(original);

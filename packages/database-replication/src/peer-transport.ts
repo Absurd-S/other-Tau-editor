@@ -60,6 +60,7 @@ export class ReplicaPeerChannel {
   }
 
   async view(): Promise<ReplicaPeerView> {
+    await this.endpoint.preparePeerHorizon?.("records");
     const view = await this.endpoint.peerView();
     return { ...view, verified: view.verified && this.healthy };
   }
@@ -160,7 +161,7 @@ export class ReplicaPeerChannel {
       // 退役记录按被退役设备归档。只有已确认的本机才能先传业务，完整目录到齐前不能签发水位或回收。
       const own = this.root + this.actorHash + "/";
       await this.receive(names.filter(name => name.startsWith(own)));
-      const current = (await this.endpoint.peerView()).devices.find(device => device.current);
+      const current = (await this.view()).devices.find(device => device.current);
       if (
         this.healthy &&
         !this.ownUnconfirmed &&
@@ -194,6 +195,7 @@ export class ReplicaPeerChannel {
 
   private async confirm(changes: boolean, listed: ReadonlySet<string>) {
     let retired = false;
+    await this.endpoint.preparePeerHorizon?.("records");
     const records = await this.endpoint.peerRecords();
     const confirmed = new Set<string>();
     if (changes) {
@@ -208,17 +210,18 @@ export class ReplicaPeerChannel {
         this.currentDigest = digest;
       retired ||= value.kind === "retirement" && value.actor === this.endpoint.configuration.actor;
     }
-    let current = (await this.endpoint.peerView()).devices.find(device => device.current);
+    let current = (await this.view()).devices.find(device => device.current);
     if (retired || current?.state === "retired")
       throw new Error("REPLICA_DEVICE_RETIRED: 本机离线修改已保留，须重新加入");
     if (!current?.watermark && !this.ownUnconfirmed) {
+      await this.endpoint.preparePeerHorizon?.();
       await this.publish(
         await this.endpoint.preparePeerWatermark({
           schemaRevision: this.schemaRevision,
           now: Date.now(),
         })
       );
-      current = (await this.endpoint.peerView()).devices.find(device => device.current);
+      current = (await this.view()).devices.find(device => device.current);
     }
     return this.position(current);
   }
@@ -243,6 +246,7 @@ export class ReplicaPeerChannel {
 
   async after(publishedSequence: string | undefined, indexed = false): Promise<ReplicaPeerView> {
     if (publishedSequence !== undefined) {
+      await this.endpoint.preparePeerHorizon?.();
       const record = await this.endpoint.preparePeerWatermark({
         schemaRevision: this.schemaRevision,
         publishedSequence,
@@ -255,6 +259,7 @@ export class ReplicaPeerChannel {
   }
 
   async retire(actor: string): Promise<ReplicaPeerView> {
+    await this.endpoint.preparePeerHorizon?.("records");
     await this.publish(await this.endpoint.retirePeer(actor));
     return this.view();
   }

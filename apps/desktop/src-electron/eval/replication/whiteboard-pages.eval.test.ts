@@ -18,6 +18,11 @@ import { upgradeWhiteboardPageKeys } from "../../main/modules/main-whiteboard-pa
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { upgradeWorkers } from "./activation-worker-fixture";
+import {
+  historicalBoardGuard,
+  type HistoricalBoard,
+} from "../../main/modules/whiteboard-documents/resource-references";
 import { namespace, exchange } from "./fixture";
 
 const cleanups: (() => void)[] = [];
@@ -57,7 +62,7 @@ function fixture(database: Database.Database) {
 function legacy(database: Database.Database) {
   fixture(database);
   database.exec(
-    "INSERT INTO white_board_contents(id,create_time,update_time,name,data,ref_count)VALUES(900,2,3,'未转换旧页','{}',0);DROP INDEX idx_whiteboard_page_key;ALTER TABLE white_board_contents DROP COLUMN page_key;ALTER TABLE whiteboard_documents DROP COLUMN resources;ALTER TABLE white_boards DROP COLUMN document_id;"
+    "INSERT INTO white_board_contents(id,create_time,update_time,name,data,ref_count)VALUES(900,2,3,'未转换旧页','{}',0);DROP INDEX idx_whiteboard_page_key;ALTER TABLE white_board_contents DROP COLUMN page_key;ALTER TABLE whiteboard_documents DROP COLUMN resources;DROP INDEX idx_white_boards_unbound;ALTER TABLE white_boards DROP COLUMN document_id;"
   );
 }
 const material = (database: Database.Database) =>
@@ -67,6 +72,43 @@ const material = (database: Database.Database) =>
     )
     .raw()
     .all();
+it("登记逐板核对旧资源，前一板变化即停止，重试时不接受损坏的检查点", async ({ onTestFinished }) => {
+  const { runActivationWorker, directory } = await upgradeWorkers(onTestFinished);
+  const file = join(directory, "boards.db");
+  const database = db(file);
+  fixture(database);
+  database.exec(`INSERT INTO whiteboard_documents
+    SELECT 'next',source_id,baseline_id,epoch,NULL,NULL,revision,revision_hash,creation_hash,state,contracts,snapshot,create_time,update_time,resources
+    FROM whiteboard_documents WHERE document_id='document'`);
+  const received: string[] = [];
+  const prepare = (change: boolean) =>
+    runActivationWorker({ kind: "whiteboards", file }, undefined, undefined, undefined, undefined, {
+      async board(board: HistoricalBoard) {
+        received.push(board.documentId);
+        const current = historicalBoardGuard(database, board, () => undefined);
+        current();
+        if (change)
+          database
+            .prepare("UPDATE whiteboard_documents SET revision=revision+1 WHERE document_id=?")
+            .run(board.documentId);
+        current();
+      },
+    });
+  await expect(prepare(true)).rejects.toThrow("REPLICA_PLAN_STALE");
+  expect(received).toEqual(["document"]);
+  received.length = 0;
+  await prepare(false);
+  expect(received).toEqual(["document", "next"]);
+  database.exec("UPDATE whiteboard_documents SET state=x'00' WHERE document_id='next'");
+  await expect(prepare(false)).rejects.toThrow("白板原始状态与版本不符");
+  expect(
+    database
+      .prepare("SELECT hex(state) FROM whiteboard_documents WHERE document_id='next'")
+      .pluck()
+      .get()
+  ).toBe("00");
+});
+
 it("白板页槽位升级保留旧地址与所有材料，失败回滚且非文档旧页不猜身份", () => {
   const database = db();
   legacy(database);

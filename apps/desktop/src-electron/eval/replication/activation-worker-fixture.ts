@@ -10,7 +10,12 @@ export async function upgradeWorkers(onTestFinished: (cleanup: () => void) => vo
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   await build({
     entryPoints: {
-      background: join(__dirname, "../../main/modules/database-replication/background-plan.ts"),
+      baseline: join(__dirname, "../../main/modules/database-replication/isolated-baseline.ts"),
+      background: join(__dirname, "background-worker-fixture.ts"),
+      "replica-incremental-worker": join(
+        __dirname,
+        "../../main/workers/replica-incremental.worker.ts"
+      ),
       "replica-activation-worker": join(
         __dirname,
         "../../main/workers/replica-activation.worker.ts"
@@ -28,8 +33,19 @@ export async function upgradeWorkers(onTestFinished: (cleanup: () => void) => vo
   const { runActivationWorker } = createRequire(import.meta.url)(
     join(directory, "runner.js")
   ) as typeof import("../../main/modules/database-replication/activation-worker");
-  const { desktopBackgroundPlan } = createRequire(import.meta.url)(
-    join(directory, "background.js")
-  ) as typeof import("../../main/modules/database-replication/background-plan");
-  return { directory, runActivationWorker, desktopBackgroundPlan };
+  const { desktopBackgroundPlan, desktopBackgroundVerification, installEventSchema } =
+    createRequire(import.meta.url)(
+      join(directory, "background.js")
+    ) as typeof import("./background-worker-fixture");
+  const { prepareDesktopBaseline } = createRequire(import.meta.url)(
+    join(directory, "baseline.js")
+  ) as typeof import("../../main/modules/database-replication/isolated-baseline");
+  return {
+    directory,
+    runActivationWorker,
+    installEventSchema,
+    desktopBackgroundPlan,
+    desktopBackgroundVerification,
+    prepareDesktopBaseline,
+  };
 }

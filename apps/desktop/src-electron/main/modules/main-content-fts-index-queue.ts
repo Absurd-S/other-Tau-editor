@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { Module } from "../types/module";
 import databaseModule, { DatabaseConnectReason } from "./database";
 import { onContentWritten } from "./content-events";
+import { onDatabaseChangeBroadcast } from "./database-notifications";
 import { onDataTableRefChanged } from "./data-table-events";
 import EntitySearchTable from "./tables/entity-search";
 import CardTable from "./tables/card";
@@ -18,7 +19,8 @@ import { MAIN_CHUNK_VERSION, type ContentSection } from "@/entity/sections";
 import type { IndexType } from "@/types";
 import { yieldEvery, yieldToEventLoop } from "../utils/event-loop-yield";
 import {
-  findDataTablesByDetailContentIds,
+  findDataTablesByContent,
+  invalidateTableDependencies,
   reconcileDataTableRowsFts,
   reindexDataTableRowsFtsAsync,
 } from "./data-table-fts";
@@ -150,8 +152,14 @@ class MainContentFtsIndexQueue implements Module {
   private readonly pendingDataTableTimers = new Map<string, NodeJS.Timeout>();
 
   async init() {
-    onReplicaTablesChanged(MAIN_CONTENT_SOURCE_TABLES, dbName =>
-      this.enqueue(() => this.runReconcile(this.generation, dbName, "reconnect"))
+    onReplicaTablesChanged(MAIN_CONTENT_SOURCE_TABLES, (dbName, _tables, contentIds) =>
+      this.enqueue(() =>
+        contentIds &&
+        databaseModule.getIndexRebuildState(dbName, "fts") === "ready" &&
+        databaseModule.getIndexDatabase(dbName)
+          ? this.runIncremental(this.generation, dbName, [...contentIds])
+          : this.runReconcile(this.generation, dbName, "reconnect")
+      )
     );
     onReplicaTablesChanged(
       ["data_tables", "data_table_views", "data_table_queries", "database_item", "white_boards"],
@@ -169,6 +177,13 @@ class MainContentFtsIndexQueue implements Module {
     onContentWritten(event => {
       if (event.action !== "delete") this.scheduleWrite(event.dbName, event.contentId);
     });
+    onDatabaseChangeBroadcast((channel, name, notice) => {
+      if (channel !== "database:replica-committed") return;
+      if (!notice?.reset && Array.isArray(notice?.tables) && !notice.tables.includes("data_tables"))
+        return;
+      const db = databaseModule.getDatabase(name);
+      if (db) invalidateTableDependencies(db);
+    });
     onDataTableRefChanged(({ dbName }) => this.scheduleDataTables(dbName));
     databaseModule.onDatabaseWrite?.((dbName, eventName) => {
       if (DATA_TABLE_FTS_WRITE_EVENTS.has(eventName)) this.scheduleDataTables(dbName);
@@ -177,6 +192,8 @@ class MainContentFtsIndexQueue implements Module {
   }
 
   private scheduleDataTables(dbName: string) {
+    const db = databaseModule.getDatabase(dbName);
+    if (db) invalidateTableDependencies(db);
     clearTimeout(this.pendingDataTableTimers.get(dbName));
     this.pendingDataTableTimers.set(
       dbName,
@@ -243,10 +260,9 @@ class MainContentFtsIndexQueue implements Module {
     const indexDb = databaseModule.getIndexDatabase(dbName);
     if (!mainDb || !indexDb) return;
     let indexed = 0;
-    let entityContentChanged = false;
-    for (const refs of EntitySearchTable.locateAll(mainDb, contentIds).values()) {
+    const entities = EntitySearchTable.locateAll(mainDb, contentIds);
+    for (const refs of entities.values()) {
       for (const ref of refs) {
-        entityContentChanged = true;
         if (this.isStale(generation)) return;
         const task = await this.entityTask(mainDb, ref.kind, ref.id);
         if (this.isStale(generation) || databaseModule.getDatabase(dbName) !== mainDb) return;
@@ -257,26 +273,30 @@ class MainContentFtsIndexQueue implements Module {
         await yieldToEventLoop();
       }
     }
-    const affectedTables = findDataTablesByDetailContentIds(mainDb, contentIds);
-    if (affectedTables.length && !this.isStale(generation)) {
-      await reindexDataTableRowsFtsAsync(
-        mainDb,
-        indexDb,
-        affectedTables,
-        () => this.isStale(generation) || databaseModule.getDatabase(dbName) !== mainDb
-      );
+    for (const clip of await listMaterialIndexDocs(mainDb, contentIds)) {
+      if (
+        this.isStale(generation) ||
+        databaseModule.getDatabase(dbName) !== mainDb ||
+        databaseModule.getIndexDatabase(dbName) !== indexDb
+      )
+        return;
+      if (!clip.content) FTSTable.removeIndexByIdAndType(indexDb, clip.id, clip.type);
+      else if (await FTSTable.indexContent(indexDb, clip)) indexed++;
+      await yieldToEventLoop();
     }
-    // 正文改写可能改变无独立标题实体的展示标题（如卡片首段、日记），触发含关联内容列的数据表对账
-    if (
-      entityContentChanged &&
-      !this.isStale(generation) &&
-      mainDb
-        .prepare(
-          `SELECT 1 FROM data_tables WHERE ref_count > 0 AND instr(columns, '"content-link"') > 0 LIMIT 1`
-        )
-        .get()
-    ) {
-      this.scheduleDataTables(dbName);
+    const stale = () =>
+      this.isStale(generation) ||
+      databaseModule.getDatabase(dbName) !== mainDb ||
+      databaseModule.getIndexDatabase(dbName) !== indexDb;
+    if (stale()) return;
+    const affectedTables = await findDataTablesByContent(
+      mainDb,
+      contentIds,
+      [...entities.values()].flat(),
+      stale
+    );
+    if (affectedTables.length && !stale()) {
+      await reindexDataTableRowsFtsAsync(mainDb, indexDb, affectedTables, stale);
     }
     log.debug(`[MainContentFtsIndexQueue] Incremental done: db=${dbName}, indexed=${indexed}`);
   }

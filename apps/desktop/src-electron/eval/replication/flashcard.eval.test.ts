@@ -937,6 +937,33 @@ it.runIf(Boolean(process.env.TAU_REPLICA_PROJECTION_SOURCE))(
   process.env.TAU_REPLICA_PROJECTION_CYCLE === "1" ? 600000 : 180000
 );
 
+it("复习一张卡只重算该卡的评分，移动评分时同时更新新旧卡片", async () => {
+  const store = await open("review-scope");
+  const db = managedReplicaDatabase(store);
+  const material = await question("scope");
+  const deck = FlashcardTable.createDeck(db, { name: "scope" });
+  const create = () =>
+    FlashcardTable.createFlashcard(db, {
+      deckId: deck.id,
+      type: "qa",
+      ...material,
+      data: { answer: "answer" },
+    });
+  const [first, second] = db.transaction(() => [create(), create()] as const)();
+  for (const card of [first, second]) {
+    const before = store.diagnostics.snapshot().recent.length;
+    FlashcardTable.submitReview(db, { cardId: card.id, deckId: deck.id, rating: "normal" });
+    const projection = store.diagnostics
+      .snapshot()
+      .recent.slice(before)
+      .findLast(event => event.fsrs !== undefined);
+    expect(projection?.fsrs).toBe(1);
+  }
+  db.prepare("UPDATE flashcard_reviews SET card_id=? WHERE card_id=?").run(second.id, first.id);
+  expect(state(store)).toMatchObject([{ review_count: 0n }, { review_count: 2n }]);
+  store.assertOriginalReplay();
+});
+
 it("学习步跨端重放，重置与改期使用新起点且保留历史", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(Date.UTC(2026, 0, 1, 8));

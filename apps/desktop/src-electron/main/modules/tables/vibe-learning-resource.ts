@@ -437,6 +437,18 @@ export default class VibeLearningResourceTable {
     markdownPath: string,
     markdownResource?: string | null
   ): boolean {
+    // 同一受管资源只需修正本机缓存路径。未托管的同名文件可能已经改写。
+    if (
+      markdownResource &&
+      db
+        .prepare("SELECT 1 FROM vibe_learning_resources WHERE id=? AND markdown_resource=?")
+        .get(id, markdownResource)
+    ) {
+      db.prepare(
+        "UPDATE vibe_learning_resources SET markdown_path=? WHERE id=? AND markdown_path IS NOT ?"
+      ).run(markdownPath, id, markdownPath);
+      return true;
+    }
     const now = Date.now();
     const stmt = db.prepare(`
       UPDATE vibe_learning_resources SET
@@ -529,6 +541,43 @@ export default class VibeLearningResourceTable {
     const records = stmt.all(projectId) as VLResourceRecord[];
 
     return records.map(record => this.parseResource(record));
+  }
+
+  static recoveryFileOwners(db: Database.Database, blobId: string): number[] | undefined {
+    if (!/^[a-f0-9]{64}$/.test(blobId)) return;
+    const ref = `tau-resource:${blobId}`;
+    // 只给地址完整的小批次签发范围，超限交给分页恢复。
+    const ids = db
+      .prepare(`
+      SELECT id FROM vibe_learning_resources WHERE original_path GLOB 'tau-resource:*' AND original_path=?
+      UNION ALL SELECT id FROM vibe_learning_resources WHERE markdown_resource GLOB 'tau-resource:*' AND markdown_resource=?
+      UNION ALL SELECT id FROM vibe_learning_resources WHERE markdown_path GLOB 'tau-resource:*' AND markdown_path=?
+      LIMIT 129`)
+      .pluck()
+      .all(ref, ref, ref) as number[];
+    if (ids.every(id => Number.isSafeInteger(id) && id > 0) && ids.length <= 128)
+      return [...new Set(ids)];
+  }
+
+  // 分页间释放游标，避免索引恢复期间持有主库读快照或解析无关的字幕。
+  static *recoveryResources(db: Database.Database, ids?: ReadonlySet<number>) {
+    const columns = `id,project_id,sort_index,create_time,update_time,name,original_path,markdown_path,
+      markdown_resource,source_content_id,thumbnail_resource,resource_type,file_size,duration,
+      source_type,source_meta_info,NULL AS transcript_segments`;
+    const read = db.prepare(`SELECT ${columns} FROM vibe_learning_resources WHERE
+      ${ids ? "id IN (SELECT value FROM json_each(?))" : "id>?"} ORDER BY id LIMIT 32`);
+    const keys = ids && [...ids];
+    let after = 0;
+    for (let offset = 0; ; offset += 32) {
+      const page = read.all(
+        keys ? JSON.stringify(keys.slice(offset, offset + 32)) : after
+      ) as VLResourceRecord[];
+      for (const row of page) {
+        after = row.id;
+        yield this.parseResource(row);
+      }
+      if (keys ? offset + 32 >= keys.length : page.length < 32) return;
+    }
   }
 
   static getAllResources(db: Database.Database): VLResource[] {

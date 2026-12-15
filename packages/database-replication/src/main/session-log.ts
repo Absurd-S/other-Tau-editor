@@ -1,6 +1,10 @@
 export { isToolImageProjection } from "./session-tool-images";
 import { SessionToolImages } from "./session-tool-images";
-import { parseSessionFile, type SessionFileEntry as SessionEntry } from "@tau/shared/session-file";
+import {
+  sessionFileBytes,
+  type SessionFileEntry as SessionEntry,
+  type SessionHeader,
+} from "@tau/shared/session-file";
 import {
   readSessionLog,
   sessionLogRecord,
@@ -14,7 +18,8 @@ export interface SessionLogPreparation {
   bytes(bytes: Uint8Array): Promise<string>;
   resource(reference: string): Promise<string>;
   toolImage?(reference: string): Promise<string | undefined>;
-  read?(reference: string): Promise<Uint8Array>;
+  read?(reference: string): Promise<Uint8Array | string>;
+  onPrefix?(keys: ReadonlyMap<string, string | null>): void;
   check(): void;
 }
 
@@ -93,7 +98,8 @@ async function storeLine(
 async function originalLine({ line }: SessionLogRecord, access: SessionLogPreparation) {
   if (typeof line === "string") return line;
   if (!access.read) throw new Error("会话接收原字节尚未就绪，原文件保留");
-  return decoder.decode(await access.read(line.blob));
+  const value = await access.read(line.blob);
+  return typeof value === "string" ? value : decoder.decode(value);
 }
 
 /** 保留已接管的原行和分支，接收投影只参与核对。 */
@@ -113,10 +119,8 @@ export async function prepareSessionRecords(
   access: SessionLogPreparation
 ): Promise<SessionLog> {
   access.check();
-  const text = decoder.decode(bytes);
-  const document = parseSessionFile(text);
-  if (document.header.id !== session || document.diagnostics.length)
-    throw new Error("会话文件身份不一致或尾部未完成，原文件保留");
+  const document = sessionFileBytes(bytes);
+  if (document.header.id !== session) throw new Error("会话文件身份不一致或尾部未完成，原文件保留");
   const before = readSessionLog(previous);
   if (Object.values(before).some(record => record.session !== session))
     throw new Error("会话材料拥有者不一致，原资料保留");
@@ -129,7 +133,6 @@ export async function prepareSessionRecords(
     entriesByNative.set(record.nativeId, entries);
   }
   const log: Record<string, SessionLogRecord> = Object.assign(Object.create(null), before);
-  const lines = text.split("\n").filter(line => line.trim());
   const append = (record: SessionLogRecord) => {
     const item = sessionLogRecord(record);
     Object.assign(log, item);
@@ -144,13 +147,6 @@ export async function prepareSessionRecords(
     unverifiedAssets: [],
   } as const;
   const headers = Object.values(before).filter(record => record.kind === "header");
-  if (
-    !headers.length &&
-    document.entries.some(
-      entry => isSessionProjectionCursor(entry) || before[entry.id]?.kind === "entry"
-    )
-  )
-    throw new Error("接收会话的原始材料尚未到齐，原文件保留");
   const headerIdentity = (value: Record<string, unknown>) => {
     const header = { ...value };
     delete header.cwd;
@@ -165,9 +161,19 @@ export async function prepareSessionRecords(
       break;
     }
   }
-  if (!knownHeader) append({ ...base, kind: "header", line: await storeLine(lines[0], access) });
+  if (!knownHeader)
+    append({ ...base, kind: "header", line: await storeLine(document.rawHeader, access) });
   const keys = new Map<string, string | null>();
-  for (const [index, entry] of document.entries.entries()) {
+  const toolResults: SessionEntry[] = [];
+  for (const { entry, text } of document.entries) {
+    if (!headers.length && (isSessionProjectionCursor(entry) || before[entry.id]?.kind === "entry"))
+      throw new Error("接收会话的原始材料尚未到齐，原文件保留");
+    if (
+      access.toolImage &&
+      entry.type === "message" &&
+      readObject(entry.message).role === "toolResult"
+    )
+      toolResults.push(entry);
     access.check();
     const cursor = sessionLogCursor(entry, keys, before);
     if (cursor !== undefined) {
@@ -185,7 +191,6 @@ export async function prepareSessionRecords(
       keys.set(entry.id, entry.id);
       continue;
     }
-    const text = lines[index + 1];
     const candidates = (entriesByNative.get(entry.id) ?? []).filter(
       ([, record]) =>
         record.parent === parent && canonicalJson(record.links) === canonicalJson(links)
@@ -224,7 +229,7 @@ export async function prepareSessionRecords(
     );
   }
   if (access.toolImage) {
-    for (const entry of document.entries) {
+    for (const entry of toolResults) {
       const target = keys.get(entry.id);
       if (target && entry.type === "message")
         await images.capture(entry, target, session, access.toolImage, append);
@@ -238,7 +243,9 @@ export async function prepareSessionRecords(
     ])
       if (log[target]?.kind !== "entry" || log[target].session !== session)
         throw new Error("会话材料缺少同会话历史引用，原资料保留");
-  return readSessionLog(log);
+  const verified = readSessionLog(log);
+  if (!toolResults.length) access.onPrefix?.(keys);
+  return verified;
 }
 
 function setSessionPath(input: Record<string, unknown>, path: string, value: unknown) {
@@ -311,9 +318,14 @@ export async function projectSessionLog(
   current: Uint8Array | undefined,
   cwd: string,
   access: {
-    read(reference: string): Promise<Uint8Array | undefined>;
+    read(reference: string): Promise<Uint8Array | string | undefined>;
     check(): void;
     onBranches?(branches: number): void;
+    onDocument?(document: {
+      header: SessionHeader;
+      entries: SessionEntry[];
+      diagnostics: [];
+    }): void;
   }
 ): Promise<Uint8Array | undefined> {
   const log = readSessionLog(input);
@@ -345,16 +357,20 @@ export async function projectSessionLog(
   for (let offset = 0; offset < overflow.length; offset += 4) {
     access.check();
     const reads = await Promise.allSettled(
-      overflow
-        .slice(offset, offset + 4)
-        .map(async ({ id, blob }) => ({ id, bytes: await access.read(blob) }))
+      overflow.slice(offset, offset + 4).map(async ({ id, blob }) => {
+        const value = await access.read(blob);
+        return {
+          id,
+          line: typeof value === "string" || value === undefined ? value : decoder.decode(value),
+        };
+      })
     );
     access.check();
     for (const result of reads) {
       if (result.status === "rejected") throw result.reason;
-      const { id, bytes } = result.value;
-      if (!bytes) return undefined;
-      raw.set(id, decoder.decode(bytes));
+      const { id, line } = result.value;
+      if (line === undefined) return undefined;
+      raw.set(id, line);
     }
   }
   const decoded = (id: string) => {
@@ -365,19 +381,39 @@ export async function projectSessionLog(
   const parsed = (id: string) => readObject(JSON.parse(decoded(id)));
   const known = new Map<string, string | null>();
   const ids = new Map<string, string>();
-  let prefix: string,
-    leaf: string | null = null,
+  const encoder = new TextEncoder();
+  const parts: Uint8Array[] = [];
+  const output = () => {
+    const bytes =
+      parts.length === 1
+        ? parts[0]
+        : new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+    if (parts.length > 1) {
+      let offset = 0;
+      for (const part of parts) {
+        bytes.set(part, offset);
+        offset += part.length;
+      }
+    }
+    const verified = sessionFileBytes(bytes);
+    const entries = access.onDocument ? ([] as SessionEntry[]) : undefined;
+    for (const { entry } of verified.entries) {
+      access.check();
+      entries?.push(entry);
+    }
+    if (entries) access.onDocument?.({ header: verified.header, entries, diagnostics: [] });
+    access.check();
+    return bytes;
+  };
+  let leaf: string | null = null,
     timestamp: string;
   if (current) {
-    prefix = decoder.decode(current);
-    const document = parseSessionFile(prefix);
-    if (document.header.id !== session || document.diagnostics.length)
-      throw new Error("会话本机原件身份或尾部无效，原文件保留");
+    const document = sessionFileBytes(current);
+    if (document.header.id !== session) throw new Error("会话本机原件身份或尾部无效，原文件保留");
     timestamp = document.header.timestamp;
-    const lines = prefix.split("\n");
-    const positions = lines.flatMap((line, index) => (line.trim() ? [index] : []));
-    let patched = false;
-    for (const [index, entry] of document.entries.entries()) {
+    let copied = 0;
+    for (const { entry, text, start, end } of document.entries) {
+      access.check();
       const cursor = sessionLogCursor(entry, known, log);
       if (cursor !== undefined) {
         known.set(entry.id, cursor);
@@ -391,9 +427,7 @@ export async function projectSessionLog(
         log[entry.id]?.kind === "entry"
           ? [entry.id]
           : (nativeEntries.get(entry.id) ?? []).filter(
-              id =>
-                decoded(id) === lines[positions[index + 1]] ||
-                images.matchesNative(id, decoded(id), entry)
+              id => decoded(id) === text || images.matchesNative(id, decoded(id), entry)
             );
       const id = candidates.find(
         id =>
@@ -404,33 +438,35 @@ export async function projectSessionLog(
       );
       if (!id) throw new Error("会话本机记录尚未归档或已改写，原文件保留");
       if (images.project(id, entry)) {
-        lines[positions[index + 1]] = JSON.stringify(entry);
-        patched = true;
+        parts.push(current.subarray(copied, start), encoder.encode(JSON.stringify(entry)));
+        copied = end;
       }
       known.set(entry.id, id);
       ids.set(id, entry.id);
       leaf = entry.id;
       timestamp = entry.timestamp;
     }
-    if (patched) {
-      prefix = lines.join("\n");
-      current = new TextEncoder().encode(prefix);
-    }
+    if (copied < current.length) parts.push(current.subarray(copied));
   } else {
     const value = parsed(header);
     if (value.type !== "session" || value.id !== session)
       throw new Error("会话接收文件头与目录不一致");
     value.cwd = cwd;
     delete value.parentSession;
-    prefix = JSON.stringify(value) + "\n";
+    parts.push(encoder.encode(JSON.stringify(value) + "\n"));
     timestamp = String(value.timestamp);
   }
   const pending = newSessionLogRecords(log, new Set(ids.keys())).filter(
     item => log[item.id].kind === "entry" && !images.supplements.has(item.id)
   );
   const final = pending.at(-1);
-  if (!final) return current ?? new TextEncoder().encode(prefix);
-  const appended: string[] = [];
+  if (!final) {
+    if (!access.onDocument && parts.length === 1 && current && parts[0].length === current.length)
+      return current;
+    return output();
+  }
+  if (parts.at(-1)?.at(-1) !== 10) parts.push(Uint8Array.of(10));
+  const append = (value: unknown) => parts.push(encoder.encode(JSON.stringify(value) + "\n"));
   for (const { id } of pending) {
     access.check();
     const record = log[id],
@@ -449,7 +485,7 @@ export async function projectSessionLog(
       setSessionPath(entry, path, reference);
     images.project(id, entry);
     ids.set(id, id);
-    appended.push(JSON.stringify(entry));
+    append(entry);
   }
   {
     const initial = leaf === null ? null : known.get(leaf);
@@ -494,15 +530,9 @@ export async function projectSessionLog(
       customType: "desktop-leaf",
       data: { reason: "replica", watermark },
     };
-    appended.push(JSON.stringify(cursor));
+    append(cursor);
   }
-  const result = new TextEncoder().encode(
-    prefix + (prefix.endsWith("\n") ? "" : "\n") + appended.join("\n") + "\n"
-  );
-  const document = parseSessionFile(decoder.decode(result));
-  if (document.diagnostics.length) throw new Error("会话接收投影尾部不完整");
-  access.check();
-  return result;
+  return output();
 }
 
 /** 分页提交先写依赖，重试只补不存在的不可变记录。 */

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 #[path = "replica_commit_stream.rs"]
 mod stream;
-pub(crate) use stream::{apply_stream_in_transaction, commit_stream_checked};
+use stream::PreparedStream;
 
 #[cfg(test)]
 mod installation_tests {
@@ -33,11 +33,14 @@ mod installation_tests {
             .1
         };
         let bytes = deletion("CAST(x'61FF0062' AS TEXT)");
-        assert!(replica_native::same_effects(&bytes, &bytes).unwrap());
+        let expected =
+            replica_native::ExpectedEffects::new(replica_native::inspect(&bytes).unwrap());
+        assert!(replica_native::same_effects(&expected, &bytes).unwrap());
         assert!(
-            !replica_native::same_effects(&bytes, &deletion("CAST(x'61FE0062' AS TEXT)")).unwrap()
+            !replica_native::same_effects(&expected, &deletion("CAST(x'61FE0062' AS TEXT)"))
+                .unwrap()
         );
-        assert!(!replica_native::same_effects(&bytes, &deletion("x'61FF0062'")).unwrap());
+        assert!(!replica_native::same_effects(&expected, &deletion("x'61FF0062'")).unwrap());
         let target = original("CAST(x'61FF0062' AS TEXT)");
         assert!(commit(
             &target,
@@ -313,10 +316,12 @@ pub(crate) fn commit_observed(
     observed_tables: &[String],
     before_commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
-    commit_observed_checked(
+    if token(connection)? != expected {
+        return Ok(None);
+    }
+    Changes::Flat(bytes).prepare(|_| Ok(()))?.commit(
         connection,
         expected,
-        bytes,
         sequences,
         observed_tables,
         || Ok(()),
@@ -344,23 +349,6 @@ pub(crate) fn allocator_counters(
         counters.insert(table.clone(), sequence);
     }
     Ok(counters)
-}
-
-pub(crate) fn commit_observed_checked(
-    connection: &Connection,
-    expected: &str,
-    bytes: &[u8],
-    sequences: &BTreeMap<String, i64>,
-    observed_tables: &[String],
-    before_apply: impl FnOnce() -> Result<(), String>,
-    before_commit: impl FnOnce() -> Result<(), String>,
-) -> Result<Option<String>, String> {
-    commit_transaction(connection, expected, || {
-        before_apply()?;
-        let timing = apply_in_transaction(connection, bytes, sequences, observed_tables)?;
-        before_commit()?;
-        Ok(timing)
-    })
 }
 
 fn commit_transaction(
@@ -436,86 +424,173 @@ pub fn scalar(value: rusqlite::types::ValueRef<'_>) -> Result<Value, String> {
     })
 }
 
-// 表结构在同一个安装事务内固定，仍逐行比对变化集携带的主键掩码。
-fn verify_primary_key(
-    connection: &Connection,
-    tables: &mut Vec<String>,
+fn remember_key(
     keys: &mut BTreeMap<String, Vec<bool>>,
-    table: &str,
-    expected: &[bool],
+    row: &replica_native::RowChange,
 ) -> Result<(), String> {
-    if !keys.contains_key(table) {
-        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
-        let mut statement = connection
-            .prepare(&format!("PRAGMA table_info({quoted})"))
-            .map_err(|e| e.to_string())?;
-        let columns = statement
-            .query_map([], |row| row.get::<_, i64>(5))
-            .map_err(|e| e.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
-        keys.insert(
-            table.to_owned(),
-            columns.iter().map(|key| *key != 0).collect::<Vec<_>>(),
-        );
-        if !tables.iter().any(|name| name == table) {
-            tables.push(table.to_owned());
+    match keys.get(row.table()) {
+        Some(key) if key != row.primary_key() => {
+            return Err("Native schema changed; input retained".into())
         }
-    }
-    let actual_keys = &keys[table];
-    if actual_keys.is_empty() || actual_keys.as_slice() != expected {
-        return Err("Native schema changed; input retained".into());
+        Some(_) => {}
+        None => {
+            keys.insert(row.table().to_owned(), row.primary_key().to_vec());
+        }
     }
     Ok(())
 }
 
-/** 已有迁移事务复用相同安装核验，事务的提交与回滚仍由外层持有。 */
-pub(crate) fn apply_in_transaction(
+// 预检已逐行对账掩码，安装事务仍须按真实表结构复核每种主键。
+fn verify_keys(
     connection: &Connection,
-    bytes: &[u8],
-    sequences: &BTreeMap<String, i64>,
     observed_tables: &[String],
-) -> Result<(Duration, Duration), String> {
+    keys: &BTreeMap<String, Vec<bool>>,
+) -> Result<Vec<String>, String> {
     if connection.is_autocommit() {
         return Err("REPLICA_INSTALL_INVALID: 安装要求现有事务".into());
     }
-    let changes = replica_native::inspect(bytes)?;
     let mut tables = observed_tables.to_vec();
-    let mut keys = BTreeMap::new();
-    for row in changes {
-        verify_primary_key(
-            connection,
-            &mut tables,
-            &mut keys,
-            row.table(),
-            row.primary_key(),
-        )?;
-    }
-    let mut session = Session::new(connection).map_err(|e| e.to_string())?;
-    for table in &tables {
-        session
-            .attach(Some(table.as_str()))
+    for (table, expected) in keys {
+        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+        let mut statement = connection
+            .prepare(&format!("PRAGMA main.table_info({quoted})"))
             .map_err(|e| e.to_string())?;
+        let actual = statement
+            .query_map([], |row| Ok(row.get::<_, i64>(5)? != 0))
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        if actual.is_empty() || &actual != expected {
+            return Err("Native schema changed; input retained".into());
+        }
+        if !tables.contains(table) {
+            tables.push(table.clone());
+        }
     }
-    let started = Instant::now();
-    let applied = replica_native::apply(connection, bytes)?;
-    let applied_at = Instant::now();
-    if applied.status != ffi::SQLITE_OK {
-        return Err(format!("Native apply refused: {}", applied.status));
-    }
-    let mut actual = Vec::new();
-    session
-        .changeset_strm(&mut actual)
-        .map_err(|e| e.to_string())?;
-    drop(session);
-    if !replica_native::same_effects(bytes, &actual)? {
-        return Err("Unexpected native side effects; transaction rolled back".into());
-    }
-    let verified = applied_at.elapsed();
-    apply_sequences(connection, sequences)?;
-    Ok((applied_at.duration_since(started), verified))
+    Ok(tables)
 }
 
+pub(crate) enum Changes<'a, 'input> {
+    Flat(&'a [u8]),
+    Stream(&'a mut replica_native::ChangesetSource<'input>),
+}
+pub(crate) enum PreparedChanges<'a, 'input> {
+    Flat(PreparedFlat<'a>),
+    Stream(PreparedStream<'a, 'input>),
+}
+impl<'a, 'input> Changes<'a, 'input> {
+    pub(crate) fn prepare(
+        self,
+        validate: impl FnMut(&replica_native::RowChange) -> Result<(), String>,
+    ) -> Result<PreparedChanges<'a, 'input>, String> {
+        match self {
+            Self::Flat(bytes) => PreparedFlat::prepare(bytes, validate).map(PreparedChanges::Flat),
+            Self::Stream(changes) => {
+                PreparedStream::prepare(changes, validate).map(PreparedChanges::Stream)
+            }
+        }
+    }
+}
+
+impl PreparedChanges<'_, '_> {
+    pub(super) fn visit(
+        &mut self,
+        mut read: impl FnMut(&replica_native::RowChange) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Flat(flat) => flat.effects.rows().iter().try_for_each(read),
+            Self::Stream(stream) => stream.changes.visit(|row| read(&row)),
+        }
+    }
+
+    pub(crate) fn commit(
+        mut self,
+        connection: &Connection,
+        expected: &str,
+        sequences: &BTreeMap<String, i64>,
+        observed_tables: &[String],
+        before_apply: impl FnOnce() -> Result<(), String>,
+        before_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Option<String>, String> {
+        commit_transaction(connection, expected, || {
+            before_apply()?;
+            let timing = self.apply_in_transaction(connection, sequences, observed_tables)?;
+            before_commit()?;
+            Ok(timing)
+        })
+    }
+
+    pub(crate) fn apply_in_transaction(
+        &mut self,
+        connection: &Connection,
+        sequences: &BTreeMap<String, i64>,
+        observed_tables: &[String],
+    ) -> Result<(Duration, Duration), String> {
+        match self {
+            Self::Flat(flat) => flat.apply_in_transaction(connection, sequences, observed_tables),
+            Self::Stream(stream) => {
+                stream.apply_in_transaction(connection, sequences, observed_tables)
+            }
+        }
+    }
+}
+
+pub(crate) struct PreparedFlat<'a> {
+    bytes: &'a [u8],
+    effects: replica_native::ExpectedEffects,
+    keys: BTreeMap<String, Vec<bool>>,
+}
+
+impl<'a> PreparedFlat<'a> {
+    pub(crate) fn prepare(
+        bytes: &'a [u8],
+        mut validate: impl FnMut(&replica_native::RowChange) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let mut keys = BTreeMap::new();
+        let rows = replica_native::inspect(bytes)?;
+        for row in &rows {
+            validate(row)?;
+            remember_key(&mut keys, row)?;
+        }
+        Ok(Self {
+            bytes,
+            effects: replica_native::ExpectedEffects::new(rows),
+            keys,
+        })
+    }
+
+    pub(crate) fn apply_in_transaction(
+        &self,
+        connection: &Connection,
+        sequences: &BTreeMap<String, i64>,
+        observed_tables: &[String],
+    ) -> Result<(Duration, Duration), String> {
+        let tables = verify_keys(connection, observed_tables, &self.keys)?;
+        let mut session = Session::new(connection).map_err(|e| e.to_string())?;
+        for table in &tables {
+            session
+                .attach(Some(table.as_str()))
+                .map_err(|e| e.to_string())?;
+        }
+        let started = Instant::now();
+        let applied = replica_native::apply(connection, self.bytes)?;
+        let applied_at = Instant::now();
+        if applied.status != ffi::SQLITE_OK {
+            return Err(format!("Native apply refused: {}", applied.status));
+        }
+        let mut actual = Vec::new();
+        session
+            .changeset_strm(&mut actual)
+            .map_err(|e| e.to_string())?;
+        drop(session);
+        if !replica_native::same_effects(&self.effects, &actual)? {
+            return Err("Unexpected native side effects; transaction rolled back".into());
+        }
+        let verified = applied_at.elapsed();
+        apply_sequences(connection, sequences)?;
+        Ok((applied_at.duration_since(started), verified))
+    }
+}
 fn apply_sequences(
     connection: &Connection,
     sequences: &BTreeMap<String, i64>,

@@ -1,5 +1,4 @@
-import * as Y from "yjs";
-import { inspectNodeDocumentResources } from "@tau/collaboration";
+import { readActiveDocumentResources } from "@tau/database-replication/main/content-cache-roots";
 import {
   canonicalJson,
   resourceValueReference,
@@ -13,13 +12,10 @@ import { collaborationManager as manager } from "../features/collaboration/core/
 export function readMobileLiveReplicaRoots() {
   const roots = new Map<string, RowReference>(),
     states: unknown[] = [];
-  let complete =
-    contentWritesSettled() && !manager.opening.size && !manager.leaves.size && !manager.starting;
-  for (const [id, session] of [...manager.sessions].sort(([a], [b]) =>
-    a < b ? -1 : a > b ? 1 : 0
-  )) {
-    if (session.doc.isDestroyed || session.doc.store.pendingStructs || session.doc.store.pendingDs)
-      throw new Error("REPLICA_ROOTS_INVALID");
+  const waiting = () => ({ complete: false, roots: [], stamp: "" });
+  if (!contentWritesSettled() || manager.opening.size || manager.leaves.size || manager.starting)
+    return waiting();
+  for (const session of manager.sessions.values()) {
     if (
       session.pendingUpdates.length ||
       session.saveError ||
@@ -27,18 +23,22 @@ export function readMobileLiveReplicaRoots() {
       session.assetsPending ||
       session.resourcesDirty
     )
-      complete = false;
-    const resources = inspectNodeDocumentResources(session.doc, bytesHash);
-    if (resources.unresolved.length) complete = false;
+      return waiting();
+  }
+  for (const [id, session] of [...manager.sessions].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0
+  )) {
+    const resources = readActiveDocumentResources(session.doc, true);
+    if (!resources?.complete || !resources.stamp) return waiting();
     for (const id of resources.resources) {
       const target = resourceValueReference(`tau-resource:${id}`).target;
       roots.set(canonicalJson(target), target);
     }
-    states.push([id, bytesHash(Y.encodeStateAsUpdate(session.doc))]);
+    states.push([id, resources.stamp]);
   }
   return {
-    complete,
+    complete: true,
     roots: [...roots.values()],
-    stamp: bytesHash(new TextEncoder().encode(canonicalJson({ complete, states }))),
+    stamp: bytesHash(new TextEncoder().encode(canonicalJson({ complete: true, states }))),
   };
 }

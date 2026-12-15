@@ -11,6 +11,9 @@ CREATE TABLE IF NOT EXISTS plugin_operations (
   restored_time INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_plugin_operations_plugin ON plugin_operations(plugin_id, create_time);
+CREATE INDEX IF NOT EXISTS idx_plugin_operations_undeclared ON plugin_operations(plugin_id)
+  WHERE entity='plugin-entity' AND action='delete'
+    AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.row.storage_contract') IS NULL;
 
 -- 插件自建的业务对象：持有一份正文引用，作为搜索、@ 与反链的实体单位；
 -- 卸载默认保留；orphaned_time 仅用于识别旧版本留下的标记
@@ -30,6 +33,8 @@ CREATE TABLE IF NOT EXISTS plugin_entities (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_plugin_entities_key ON plugin_entities(plugin_id, kind, key);
 CREATE INDEX IF NOT EXISTS idx_plugin_entities_content ON plugin_entities(content_id);
 CREATE INDEX IF NOT EXISTS idx_plugin_entities_created ON plugin_entities(plugin_id, kind, create_time, id);
+CREATE INDEX IF NOT EXISTS idx_plugin_entities_undeclared ON plugin_entities(plugin_id) WHERE storage_contract IS NULL;
+CREATE INDEX IF NOT EXISTS idx_plugin_entities_orphaned ON plugin_entities(plugin_id) WHERE orphaned_time IS NOT NULL;
 
 -- 插件声明的内容类型外观（类型名与图标 SVG）：随库保存，插件停用或卸载时保留数据，仍可显示
 CREATE TABLE IF NOT EXISTS plugin_entity_kinds (
@@ -72,6 +77,8 @@ CREATE TABLE IF NOT EXISTS plugin_records (
   storage_contract TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_plugin_records_created ON plugin_records(plugin_id, collection, create_time, id);
+CREATE INDEX IF NOT EXISTS idx_plugin_records_undeclared ON plugin_records(plugin_id) WHERE storage_contract IS NULL;
+CREATE INDEX IF NOT EXISTS idx_plugin_records_orphaned ON plugin_records(plugin_id) WHERE orphaned_time IS NOT NULL;
 
 -- 插件关联（context.links）：从插件实体指向任意可引用内容的有序边，随主库云同步；
 -- to_kind / to_id 为插件引用的类型与 ID，to_created_at 为建立时目标的创建时间（编号被复用时判为已删除）。

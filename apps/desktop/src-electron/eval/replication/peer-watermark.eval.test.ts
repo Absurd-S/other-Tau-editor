@@ -60,12 +60,32 @@ it("设备水位只越过连续接纳前缀，缺包、等待、无裁决冲突�
         settled: "2",
       },
     });
+    const prefix = readReplicaAppliedHorizon(db);
     add("missing", 1, "applied");
+    expect(readReplicaAppliedHorizon(db, prefix.applied, new Set(["missing"]), true)).toEqual(
+      readReplicaAppliedHorizon(db)
+    );
     expect(await readCompletePageHorizon(db, 1n, read)).toBeUndefined();
     db.exec(
       "UPDATE replica_applications SET status='applied';INSERT INTO replica_applications(event_id,status) VALUES('received#1','applied');UPDATE replica_events SET equivocated=0"
     );
+    expect(readReplicaAppliedHorizon(db, prefix.applied, new Set(["missing"]), true)).toEqual(
+      readReplicaAppliedHorizon(db)
+    );
     expect(await readCompletePageHorizon(db, 0n, read)).toBeUndefined();
+    // 跨桥丢掉一个完整来源或读到更晚的序号时，不可沿用其余来源的成功结果。
+    await expect(
+      readCompletePageHorizon(db, 1n, async sql => (await read(sql)).slice(1))
+    ).resolves.toBeUndefined();
+    await expect(
+      readCompletePageHorizon(db, 1n, async sql =>
+        (await read(sql)).map(group =>
+          group.actor === "settled"
+            ? { ...group, last: 3n, entries: 3n, sequences: 3n, accepted: 3n }
+            : group
+        )
+      )
+    ).resolves.toBeUndefined();
     expect(await readCompletePageHorizon(db, 1n, read)).toEqual(readReplicaAppliedHorizon(db));
     expect(readReplicaAppliedHorizon(db)).toEqual({
       complete: true,
@@ -161,8 +181,8 @@ it("设备声明同位置重开不产生新版本，显式退役不能被后继a
   const configuration = { source: "peers", epoch: "epoch", actor: "desktop" };
   const a = await ReplicaStore.open(left, configuration),
     b = await ReplicaStore.open(right, { ...configuration, actor: "phone" }, {}, a.checkpoint());
-  const peersA = new ReplicaPeers(left.db, configuration),
-    peersB = new ReplicaPeers(right.db, b.configuration);
+  const peersA = new ReplicaPeers(left, configuration),
+    peersB = new ReplicaPeers(right, b.configuration);
   const input = {
     name: "Tau",
     protocolEpoch: 1,
@@ -182,7 +202,7 @@ it("设备声明同位置重开不产生新版本，显式退役不能被后继a
     peersA.confirm(bytesHash(first));
     peersB.confirm(bytesHash(phone));
     expect(peersA.view().verified).toBe(true);
-    const reopened = new ReplicaPeers(left.db, configuration);
+    const reopened = new ReplicaPeers(left, configuration);
     expect(reopened.watermark(input, 999)).toEqual(first);
     expect(left.db.prepare("SELECT count(*) AS n FROM replica_peer_records").get()).toEqual({
       n: 2n,
@@ -194,18 +214,17 @@ it("设备声明同位置重开不产生新版本，显式退役不能被后继a
     ];
     const phoneRead = async (sql: string) =>
       right.db.prepare(sql).all() as Record<string, unknown>[];
-    const stamp = () => right.stamp();
-    await peersB.preparePageRecords(phoneRead, stamp);
+    await peersB.preparePageRecords(phoneRead);
     expect(peersB.view().verified).toBe(true);
     const retirement = peersA.retire("phone", 44);
     expect(peersB.receive(retirement)).toBe("known");
     expect(peersB.receive(phone)).toBe("known");
     expect(peersB.view().devices.find(device => device.current)?.state).toBe("retired");
     expect(() => peersB.watermark(input, 45)).toThrow("REPLICA_DEVICE_RETIRED");
-    const reopenedPhone = new ReplicaPeers(right.db, b.configuration);
-    await reopenedPhone.preparePageRecords(async sql => (await phoneRead(sql)).slice(0, -1), stamp);
+    const reopenedPhone = new ReplicaPeers(right, b.configuration);
+    await reopenedPhone.preparePageRecords(async sql => (await phoneRead(sql)).slice(0, -1));
     expect(() => reopenedPhone.watermark(input, 46)).toThrow("REPLICA_DEVICE_RETIRED");
-    await reopenedPhone.preparePageRecords(phoneRead, stamp);
+    await reopenedPhone.preparePageRecords(phoneRead);
     expect(reopenedPhone.view()).toEqual(peersB.view());
     expect([
       right.db.prepare("SELECT * FROM replica_events").all(),
@@ -230,7 +249,7 @@ it("损坏或分叉设备声明保留原件并撤销安全资格，不阻断独�
     actor: "desktop",
   });
   try {
-    const peers = new ReplicaPeers(driver.db, store.configuration);
+    const peers = new ReplicaPeers(driver, store.configuration);
     const input = {
       name: "Tau",
       protocolEpoch: 1,
@@ -241,10 +260,22 @@ it("损坏或分叉设备声明保留原件并撤销安全资格，不阻断独�
       settled: true,
     };
     const first = peers.watermark(input, 1);
+    const { bytesHash } = await import("@tau/database-replication/transport");
+    peers.confirm(bytesHash(first));
+    const next = peers.watermark({ ...input, name: "renamed" }, 2);
+    peers.confirm(bytesHash(next));
+    expect(peers.view().verified).toBe(true);
+    // 旧序号在新水位之后才分叉，热读仍须撤销安全资格。
     const fork = { ...decodeReplicaPeerRecord(first), updatedAt: 2 };
     expect(peers.receive(encodeReplicaPeerRecord(fork))).toBe("known");
     expect(peers.view().verified).toBe(false);
     expect(peers.view().devices.find(device => device.current)?.state).toBe("unconfirmed");
+    const cold = new ReplicaPeers(driver, store.configuration);
+    await cold.preparePageRecords(
+      async sql => driver.db.prepare(sql).all() as Record<string, unknown>[]
+    );
+    expect(cold.view()).toEqual(peers.view());
+    expect(peers.view()).toEqual(new ReplicaPeers(driver, store.configuration).view());
     const broken = new TextEncoder().encode("broken peer record");
     expect(peers.receive(broken)).toBe("invalid");
     expect(

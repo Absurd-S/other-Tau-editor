@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { receiveReplicaCheckpointRow } from "@tau/database-replication/large-field-transport";
 import { standaloneImage } from "@tau/database-replication/physical";
 import { importReplicaRollup } from "@tau/database-replication/rollup-import";
@@ -24,10 +25,19 @@ import {
 } from "@tau/db-schema/replication";
 import replicaMetadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { expect, it, vi } from "vitest";
+import { upgradeWorkers } from "./activation-worker-fixture";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { desktopReplicaJoinPages } from "../../main/modules/database-replication/join-pages";
 import { openDesktopReplicaRollupSnapshot } from "../../main/modules/database-replication/rollup-snapshot";
@@ -551,6 +561,126 @@ it("分页列举超过一代的滚动清单时保持完整，重试加入复用�
   expect(await resumed(key(first))).toEqual(first);
   expect(reads.filter(name => name === key(first))).toHaveLength(2);
 });
+
+it("空目标线程分批加入，取消、目标抢先写和远端改版不能覆盖原件，滚动加入可沿原连接接续", async ({
+  onTestFinished,
+}) => {
+  const { directory, runActivationWorker } = await upgradeWorkers(onTestFinished);
+  const sql =
+    "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);CREATE TABLE schema_meta(key TEXT PRIMARY KEY,value TEXT,updated_at INTEGER)";
+  const source = new ReplicaDriver();
+  source.db.exec(sql + ";INSERT INTO entries VALUES(1,'baseline')");
+  const configuration = { source: "isolated-join", epoch: "epoch", actor: "remote" };
+  const policies = { entries: {}, schema_meta: { scope: "local" as const } };
+  const store = await ReplicaStore.open(
+    source,
+    configuration,
+    policies,
+    undefined,
+    undefined,
+    {},
+    { protocolEpoch: 1 }
+  );
+  const provider = objects();
+  const sync = new AutomaticReplicaSync(store, provider, 1, 600000);
+  const target = (name: string) => {
+    const file = resolve(directory, name + ".db");
+    const driver = new ReplicaDriver({}, file);
+    driver.db.exec(sql + ";" + replicaMetadataSql);
+    const { dev: device, ino: inode } = statSync(file, { bigint: true });
+    const anchor = {
+      sourceId: configuration.source,
+      epoch: configuration.epoch,
+      actor: name,
+      generation: name,
+      profileHash: store.profile.hash,
+      schemaRevision: 1,
+    };
+    const job = {
+      kind: "join" as const,
+      file,
+      device,
+      inode,
+      anchor,
+      configuration: { ...configuration, actor: name },
+      profileHash: store.profile.hash,
+      policies,
+      schemaRevision: 1,
+    };
+    const join = (get = provider.get, signal?: AbortSignal) =>
+      runActivationWorker(job, signal, undefined, undefined, undefined, {
+        join: { get, list: provider.list },
+      });
+    return { driver, join, job };
+  };
+  const initial = target("baseline"),
+    updated = target("updated");
+  try {
+    await sync.start();
+    await sync.stop();
+    const cancel = new AbortController();
+    await expect(
+      initial.join(async name => {
+        cancel.abort();
+        return provider.get(name);
+      }, cancel.signal)
+    ).rejects.toThrow();
+    expect(initial.driver.db.prepare("SELECT id FROM replica_state").get()).toBeUndefined();
+    await expect(
+      initial.join(async name => {
+        initial.driver.db.exec("INSERT OR IGNORE INTO schema_meta VALUES('interleaved','1',1)");
+        return provider.get(name);
+      })
+    ).rejects.toThrow("REPLICA_PLAN_STALE");
+    expect(initial.driver.db.prepare("SELECT title FROM entries").all()).toEqual([]);
+    await initial.join();
+    expect(initial.driver.db.prepare("SELECT title FROM entries").all()).toEqual([
+      { title: "baseline" },
+    ]);
+    store.write(db => db.exec("INSERT INTO entries(title) VALUES('remote')"));
+    await sync.start();
+    await sync.stop();
+    await publishReplicaRollup(provider, await prepareReplicaRollupSource(store, 1));
+    for (const name of provider.values.keys())
+      if (name.includes("/checkpoint-parts/")) provider.values.delete(name);
+    const successor = `${sync.libraryRoot}schema/epoch-1/2/${"c".repeat(64)}.json`;
+    await expect(
+      updated.join(async name => {
+        if (name.includes("/rollups/parts/")) provider.values.set(successor, new Uint8Array());
+        return provider.get(name);
+      })
+    ).rejects.toThrow("REPLICA_PROFILE_CHANGED");
+    expect(updated.driver.db.prepare("SELECT id FROM replica_state").get()).toBeUndefined();
+    provider.values.delete(successor);
+    await updated.join();
+    const joined = await ReplicaStore.open(
+      updated.driver,
+      updated.job.configuration,
+      policies,
+      undefined,
+      undefined,
+      {},
+      { initialization: "resume", protocolEpoch: 1 }
+    );
+    try {
+      expect(joined.frames().map(bytesHash)).toEqual(store.frames().map(bytesHash));
+      expect(joined.driver.db.prepare("SELECT title FROM entries ORDER BY id").all()).toEqual([
+        { title: "baseline" },
+        { title: "remote" },
+      ]);
+      expect(joined.driver.db.pragma("foreign_key_check")).toEqual([]);
+      joined.write(db => db.exec("INSERT INTO entries(title) VALUES('local')"));
+      expect(joined.localSequence()).toBe("1");
+    } finally {
+      joined.close({ keepDatabase: true });
+    }
+  } finally {
+    await sync.stop();
+    store.close();
+    initial.driver.close();
+    updated.driver.close();
+  }
+}, 30000);
 
 it("桌面普通宿主从已裁剪原基线分片的滚动材料首次加入，沿原连接保留实际原事件", async () => {
   const { DesktopReplicaHost } = await import("../../main/modules/database-replication/host");

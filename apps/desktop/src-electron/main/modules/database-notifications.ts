@@ -4,7 +4,8 @@ import log from "electron-log";
 type BroadcastListener = (
   channel: string,
   databaseName: string,
-  extra?: Readonly<Record<string, unknown>>
+  extra?: Readonly<Record<string, unknown>>,
+  localBlobId?: string
 ) => void;
 const broadcastListeners = new Set<BroadcastListener>();
 
@@ -18,11 +19,12 @@ export function onDatabaseChangeBroadcast(listener: BroadcastListener): () => vo
 export function broadcastDatabaseChange(
   channel: string,
   databaseName: string,
-  extra?: Record<string, unknown>
+  extra?: Record<string, unknown>,
+  localBlobId?: string
 ) {
   for (const listener of broadcastListeners) {
     try {
-      listener(channel, databaseName, extra);
+      listener(channel, databaseName, extra, localBlobId);
     } catch (error) {
       log.warn(`[database] 变更通知监听失败：${channel}`, error);
     }

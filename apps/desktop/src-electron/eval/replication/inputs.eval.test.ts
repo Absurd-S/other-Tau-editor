@@ -1,4 +1,4 @@
-import { replicaDiagnosticId } from "@tau/database-replication/diagnostics";
+import { measureReplicaWork, replicaDiagnosticId } from "@tau/database-replication/diagnostics";
 import type { ReplicaStore, ReplicaStoreOptions } from "@tau/database-replication/store";
 import {
   canonicalJson,
@@ -13,7 +13,9 @@ import { join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { peer } from "./fixture";
+import Database from "better-sqlite3";
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { binding, peer, policies } from "./fixture";
 
 it("本机捕获直接还原来源触发器结果，失败后仍恢复触发器并保留正常安装的副作用检查", () => {
   const schema = `CREATE TABLE raw_records(id INTEGER PRIMARY KEY,value TEXT NOT NULL);
@@ -228,6 +230,30 @@ it("核验依据失效时同步写入在回调前被拦下，候选过期或发�
   const stale = store.prepareWrite();
   invalidate();
   await expect(stale).rejects.toThrow("REPLICA_PLAN_STALE");
+  const { managedReplicaDatabase, prepareReplicaWrite, withReplicaCommand } =
+    await import("../../main/modules/database-replication/managed");
+  const managed = managedReplicaDatabase(store);
+  const preparing = prepareReplicaWrite(managed);
+  invalidate();
+  await preparing;
+  let current = true;
+  const command = withReplicaCommand(
+    managed,
+    () => {
+      if (!current) throw new Error("DATABASE_CONNECTION_CHANGED");
+    },
+    async () => {
+      await Promise.resolve();
+      managed.transaction(() => {
+        ran = true;
+        managed.exec("DELETE FROM notes");
+      })();
+    }
+  );
+  current = false;
+  await expect(command).rejects.toThrow("DATABASE_CONNECTION_CHANGED");
+  expect(ran).toBe(false);
+  invalidate();
   await Promise.all([store.prepareWrite(), store.prepareWrite()]);
   expect(store.frames()).toEqual(original);
   store.write(db => db.exec("INSERT INTO folders(title) VALUES('kept')"));
@@ -285,6 +311,148 @@ it("后台核验拒绝过时副本，等待的发布组补齐后由原连接原�
   await equalFull(concurrent, f.checkpoint, concurrent.frames());
 });
 
+it.each([false, true])(
+  "含本机范围和存储类型=%s 时，勾选不取未变正文且完整原子组跨端接纳",
+  async scoped => {
+    const queries = new Set<string>();
+    const db = new Database(":memory:", {
+      nativeBinding: binding,
+      verbose(sql) {
+        if (typeof sql === "string" && /^SELECT\b/i.test(sql) && /FROM "?notes"?\b/i.test(sql))
+          queries.add(sql);
+      },
+    });
+    const integer = standardReplicaCodecs["max-integer@1"];
+    if (!integer) throw new Error("缺少勾选存储类型");
+    const options: Parameters<typeof peer>[3] = scoped
+      ? {
+          codecs: {
+            "max-integer@1": integer,
+            "local@1": {
+              ...integer,
+              localSql: values => values[0]?.kind === "null",
+            },
+          },
+          policies: {
+            notes: { ...policies.notes, codecs: { done: "max-integer@1" } },
+            opaque: { codecs: { wide: "local@1" } },
+          },
+          storeOptions: { localScope: { ownedTables: ["notes"] } },
+        }
+      : {};
+    const source = await peer(undefined, ":memory:", "writer", {
+      ...options,
+      driver: new ReplicaDriver({}, db),
+    });
+    const target = await peer(source.checkpoint(), ":memory:", "reader", options);
+    stores.push(source, target);
+    source.reconcile();
+    const seen = () =>
+      new Set(
+        [...queries].flatMap(sql =>
+          db
+            .prepare(sql)
+            .columns()
+            .filter(column => column.table === "notes")
+            .map(column => column.column)
+        )
+      );
+    queries.clear();
+    source.write(db => db.exec("INSERT INTO notes(title,body) VALUES('task','unchanged')"));
+    expect(seen().has("body")).toBe(true);
+    queries.clear();
+    source.write(db => db.exec("UPDATE notes SET done=1,completed_at=42 WHERE id=1"));
+    expect(seen().has("body")).toBe(false);
+    await receive(target, source.frames());
+    expect(target.driver.db.prepare("SELECT done,completed_at,body FROM notes").get()).toEqual({
+      done: 1n,
+      completed_at: 42n,
+      body: "unchanged",
+    });
+  }
+);
+
+it("已核对的账本只读新增输入，外部删除旧回执后重新建账", async () => {
+  const f = await missing();
+  // SQLite Count 只占一条 VM 指令，仍需访问整棵索引的叶页。
+  let counts = 0,
+    waits = 0;
+  const db = new Database(":memory:", {
+    nativeBinding: binding,
+    verbose(sql) {
+      if (typeof sql !== "string") throw new Error("缺少 SQL 计量输入");
+      if (/\bcount\s*\(\s*\*\s*\)\s+from\s+replica_(events|applications)\b/i.test(sql)) counts++;
+      if (
+        /\bselect\s+detail\s+from\s+replica_applications\s+where\s+status\s*=\s*'waiting'/i.test(
+          sql
+        )
+      )
+        waits++;
+    },
+  });
+  const target = await peer(f.checkpoint, ":memory:", "ledger", {
+    driver: new ReplicaDriver({}, db),
+    storeOptions: {
+      publicationPolicy: () => ({ scopes: () => [], ready: () => true, allReceivable: () => true }),
+      deferApply: () => [],
+    },
+  });
+  stores.push(target);
+  await receive(target, f.observed);
+  const append = async (name: string) => {
+    f.source.write(db => db.prepare("INSERT INTO folders(title) VALUES(?)").run(name));
+    const page = await f.source.framesPage(f.cursor);
+    f.cursor = page.cursor;
+    await receive(target, page.frames);
+  };
+  await append("first");
+  db.prepare("SELECT count(*) FROM replica_events").get();
+  expect(counts).toBeGreaterThan(0);
+  expect(waits).toBeGreaterThan(0);
+  counts = waits = 0;
+  await append("second");
+  expect(target.replayDiagnostics).toMatchObject({ mode: "append", events: 1 });
+  expect({ counts, waits }).toEqual({ counts: 0, waits: 0 });
+  db.exec("DELETE FROM replica_applications WHERE event_id='source#3'");
+  await append("third");
+  expect(target.replayDiagnostics.mode).toBe("full");
+  expect(target.outcomes()).toContainEqual(
+    expect.objectContaining({ event: "source#3", status: "applied" })
+  );
+  await receive(target, [f.last]);
+  await equalFull(target, f.checkpoint, f.source.frames());
+});
+
+it.runIf(process.env.TAU_REPLAY_PRESSURE === "1")(
+  "历史正文超过驻留预算后从原件回读，迟到重排的结果仍与逐笔提交一致",
+  async () => {
+    const source = await peer();
+    stores.push(source);
+    const target = await peer(source.checkpoint());
+    stores.push(target);
+    source.write(db => db.exec("INSERT INTO notes(title,body) VALUES('large','start')"));
+    const text = "x".repeat(512 * 1024);
+    for (let index = 0; index < 24; index++)
+      source.write(db => db.prepare("UPDATE notes SET body=?").run(text + index));
+    const frames = source.frames();
+    for (const frame of [...frames].reverse()) await target.receive(frame);
+    target.reconcile();
+    const db = target.driver.db;
+    db.exec("DELETE FROM replica_applications");
+    const work = measureReplicaWork(db);
+    target.reconcile();
+    const { replayRetainedBytes, replayReloads } = work();
+    console.info("重放正文驻留与回读", { replayRetainedBytes, replayReloads });
+    expect(target.replayDiagnostics.mode).toBe("full");
+    expect(replayReloads).toBeGreaterThan(0);
+    expect(replayRetainedBytes).toBeLessThan(text.length * 24);
+    expect(target.logicalRows()).toEqual(source.logicalRows());
+    expect(target.outcomes()).toEqual(source.outcomes());
+    expect(db.prepare("SELECT body FROM notes").pluck().get()).toBe(text + "23");
+  },
+  60000
+);
+
 it("缺片组仍在已应用前缀之后时，补齐只重算等待尾段且与完整回放一致", async () => {
   const f = await missing();
   const target = await peer(f.checkpoint, ":memory:", "tail");
@@ -305,6 +473,43 @@ it("缺片组仍在已应用前缀之后时，补齐只重算等待尾段且与�
   await equalFull(target, f.checkpoint, [...first, f.last]);
 });
 
+it("补齐一个发布组时保留独立缺片组的等待回执，后续可继续接纳", async () => {
+  const f = await missing();
+  const other = await peer(f.checkpoint, ":memory:", "other");
+  const target = await peer(f.checkpoint, ":memory:", "two-groups");
+  stores.push(other, target);
+  other.write(db => db.exec("INSERT INTO folders(title) VALUES('first')"));
+  other.write(db => db.exec("INSERT INTO folders(title) VALUES('last')"));
+  other.registerPublication({ id: "others", events: ["other#1", "other#2"] });
+  const select = (frames: readonly Uint8Array[], id: string) => {
+    const frame = frames.find(
+      frame => readReplicaPublicationFrame(frame, f.source.profile, limits)?.event.id === id
+    );
+    if (!frame) throw new Error("缺少发布成员");
+    return frame;
+  };
+  const partial = [select(f.observed, "source#1"), select(other.frames(), "other#1")];
+  await receive(target, partial);
+  expect(
+    target
+      .outcomes()
+      .filter(row => row.status === "waiting")
+      .map(row => row.event)
+      .sort()
+  ).toEqual(["other#1", "source#1"]);
+  await receive(target, [f.last]);
+  expect(target.replayDiagnostics).toMatchObject({ mode: "append", events: 2 });
+  expect(
+    target
+      .outcomes()
+      .filter(row => row.status === "waiting")
+      .map(row => row.event)
+  ).toEqual(["other#1"]);
+  await equalFull(target, f.checkpoint, [...partial, f.last]);
+  await receive(target, [select(other.frames(), "other#2")]);
+  await equalFull(target, f.checkpoint, [...partial, f.last, ...other.frames()]);
+});
+
 it("缺片期间写入本机回执不重复回放旧事件，缺片到达后仍按原组接纳", async () => {
   const f = await missing();
   const before = f.target.outcomes();
@@ -319,6 +524,24 @@ it("缺片期间写入本机回执不重复回放旧事件，缺片到达后仍�
   await receive(f.target, [f.last]);
   await equalFull(f.target, f.checkpoint, [...f.observed, f.last]);
   expect(f.target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("prepared");
+});
+
+it("缺片期间独立的本机元数据组不重放旧事件，补齐后与原件回放一致", async () => {
+  const { target, checkpoint, last } = await missing({
+    publicationPolicy: () => ({
+      metadataOnly: (table, kind) => table === "folders" && kind === "create",
+      scopes: () => [],
+      ready: () => true,
+    }),
+  });
+  const waiting = target.outcomes().filter(outcome => outcome.status === "waiting");
+  expect(waiting.length).toBeGreaterThan(0);
+  target.write(db => db.exec("INSERT INTO folders(title) VALUES('new local')"));
+  expect(target.replayDiagnostics).toMatchObject({ mode: "append", events: 0 });
+  expect(target.outcomes().filter(outcome => outcome.status === "waiting")).toEqual(waiting);
+  await receive(target, [last]);
+  expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("prepared");
+  await equalFull(target, checkpoint, target.frames());
 });
 
 it("缺片时完成操作只记等待，补齐后事务回滚不报成功，重试提交才记生效", async () => {
@@ -488,8 +711,15 @@ it("宿主准备条件曾阻止旧输入时，独立新输入仍触发完整核�
   expect(f.target.outcomes().every(outcome => outcome.status === "applied")).toBe(true);
 });
 
-it("迟到缺片改变旧时钟判定时完整重算，不能仅把新片段接在旧回执之后", async () => {
-  const f = await missing();
+it("迟到缺片改变旧时钟判定时完整重算，后续独立浏览不再重算已裁决冲突", async () => {
+  const f = await missing({
+    publicationPolicy: () => ({
+      metadataOnly: (table, kind) => table === "folders" && kind === "create",
+      scopes: () => [],
+      allReceivable: () => true,
+      ready: () => true,
+    }),
+  });
   const publication = readReplicaPublicationFrame(f.last, f.source.profile, limits);
   if (!publication) throw new Error("发布片段缺失");
   const changed = wrapReplicaPublicationFrame(
@@ -507,6 +737,13 @@ it("迟到缺片改变旧时钟判定时完整重算，不能仅把新片段接�
     })
   );
   await equalFull(f.target, f.checkpoint, f.observed);
+  f.target.write(db => db.exec("INSERT INTO folders(title) VALUES('independent browse')"));
+  expect(f.target.replayDiagnostics).toMatchObject({ mode: "append", events: 0 });
+  await equalFull(f.target, f.checkpoint, f.target.frames());
+  f.target.driver.db.exec("DELETE FROM replica_applications WHERE event_id='source#3'");
+  f.target.reconcile();
+  expect(f.target.replayDiagnostics.mode).toBe("full");
+  await equalFull(f.target, f.checkpoint, f.target.frames());
 });
 
 it("旧等待输入的宿主范围新近被保护时，重新计算等待依据而不是保留过时回执", async () => {

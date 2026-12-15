@@ -202,7 +202,6 @@ async fn sync_upload_database_impl(
             false,
             None,
         )?;
-        crate::history_retention::request(app.clone(), ctx.database_name.clone());
         create_database_snapshot(&ctx.database_path, TemporaryFile::new(&app)?)
     })() {
         Ok(file) => file,

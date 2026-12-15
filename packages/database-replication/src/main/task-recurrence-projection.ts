@@ -12,6 +12,7 @@ import { dateTime, localDate } from "./task-time";
 interface Owner {
   todo_item_id: bigint;
   todo_created_at: bigint;
+  dates?: Set<string>;
 }
 interface History {
   series_id: string;
@@ -21,6 +22,18 @@ interface History {
   rule_create_time: bigint | null;
   rule_update_time: bigint | null;
 }
+interface Occurrence {
+  series_id: string;
+  occurrence_date: string;
+  state_json: string;
+  update_time: bigint;
+}
+
+const readRule = (row: History) => ({
+  ...row,
+  rule: readTaskRecurrenceRule(row.rule_json === null ? null : JSON.parse(row.rule_json)),
+});
+
 export const taskRecurrenceRuleColumns = [
   "type",
   "interval",
@@ -102,12 +115,31 @@ export function taskRecurrenceProjection(
     const item = db
       .prepare("SELECT create_time,update_time FROM todo_item WHERE id=?")
       .get(owner.todo_item_id) as { create_time: bigint; update_time: bigint } | undefined;
-    const history = db
-      .prepare(
-        "SELECT series_id,effective_date,rule_json,create_time,rule_create_time,rule_update_time FROM todo_recurrence_history WHERE todo_item_id=? AND todo_created_at=? ORDER BY effective_date"
-      )
-      .all(owner.todo_item_id, owner.todo_created_at) as History[];
-    if (!item || item.create_time !== owner.todo_created_at || !history.length) {
+    const existing = db
+      .prepare("SELECT * FROM todo_recurrence WHERE todo_item_id=?")
+      .get(owner.todo_item_id) as Record<string, NativeScalar> | undefined;
+    // 仅修改例外且本机回执仍指向当前规则时，按日期定位有效分段和已物化的完成行。
+    const historySql =
+      "SELECT series_id,effective_date,rule_json,create_time,rule_create_time,rule_update_time FROM todo_recurrence_history WHERE todo_item_id=? AND todo_created_at=?";
+    const key = [owner.todo_item_id, owner.todo_created_at];
+    const at = db.prepare(
+      historySql + " AND effective_date<=? ORDER BY effective_date DESC LIMIT 1"
+    );
+    const activeOn = (date: string) => {
+      const row = at.get(...key, date) as History | undefined;
+      return row && readRule(row);
+    };
+    const exact =
+      owner.dates && adopted?.recurrence_id != null && adopted.recurrence_id === existing?.id
+        ? activeOn(day)
+        : undefined;
+    const dates = exact?.rule ? owner.dates : undefined;
+    const segments = exact?.rule
+      ? [exact]
+      : (db.prepare(historySql + " ORDER BY effective_date").all(...key) as History[]).map(
+          readRule
+        );
+    if (!item || item.create_time !== owner.todo_created_at || !segments.length) {
       if (adopted) {
         drop(owner, adopted.recurrence_id);
         run(
@@ -118,35 +150,42 @@ export function taskRecurrenceProjection(
       }
       return;
     }
-    const segments = history.map(row => ({
-      ...row,
-      rule: readTaskRecurrenceRule(row.rule_json === null ? null : JSON.parse(row.rule_json)),
-    }));
-    const active = [...segments].reverse().find(segment => segment.effective_date <= day),
+    const segmentAt = (date: string) => {
+      let lo = 0,
+        hi = segments.length;
+      while (lo < hi) {
+        const middle = Math.floor((lo + hi) / 2);
+        if (segments[middle].effective_date <= date) lo = middle + 1;
+        else hi = middle;
+      }
+      return segments[lo - 1];
+    };
+    const active = segmentAt(day),
       current = active?.rule
         ? active
         : segments.find(segment => segment.effective_date > day && segment.rule);
-    const existing = db
-      .prepare("SELECT * FROM todo_recurrence WHERE todo_item_id=?")
-      .get(owner.todo_item_id) as Record<string, NativeScalar> | undefined;
     const desired = new Map<
       bigint,
       { completed: bigint | null; skipped: bigint; time: bigint | null; fallback: bigint }
     >();
-    for (const row of db
-      .prepare(
-        "SELECT series_id,occurrence_date,state_json,update_time FROM todo_occurrence_override WHERE todo_item_id=? AND todo_created_at=?"
-      )
-      .all(owner.todo_item_id, owner.todo_created_at) as {
-      series_id: string;
-      occurrence_date: string;
-      state_json: string;
-      update_time: bigint;
-    }[]) {
-      const segment = [...segments]
-        .reverse()
-        .find(value => value.effective_date <= row.occurrence_date);
-      if (!segment?.rule || segment.series_id !== row.series_id) continue;
+    const overrides =
+      "SELECT series_id,occurrence_date,state_json,update_time FROM todo_occurrence_override WHERE todo_item_id=? AND todo_created_at=?";
+    function* occurrences() {
+      if (dates) {
+        const read = db.prepare(overrides + " AND series_id=? AND occurrence_date=?");
+        for (const date of dates) {
+          const segment = activeOn(date);
+          if (!segment?.rule) continue;
+          const row = read.get(...key, segment.series_id, date) as Occurrence | undefined;
+          if (row) yield row;
+        }
+      } else yield* db.prepare(overrides).iterate(...key) as Iterable<Occurrence>;
+    }
+    for (const row of occurrences()) {
+      if (!dates) {
+        const segment = segmentAt(row.occurrence_date);
+        if (!segment?.rule || segment.series_id !== row.series_id) continue;
+      }
       const state = JSON.parse(row.state_json) as TaskOccurrenceState;
       if (state.completedAt == null && state.skipped !== true) continue;
       desired.set(BigInt(dateTime(row.occurrence_date)), {
@@ -230,9 +269,10 @@ export function taskRecurrenceProjection(
         );
       for (const row of db
         .prepare(
-          "SELECT scheduled_date,completed_at,skipped,create_time FROM todo_recurrence_completion WHERE recurrence_id=?"
+          "SELECT scheduled_date,completed_at,skipped,create_time FROM todo_recurrence_completion WHERE recurrence_id=?" +
+            (dates ? " AND scheduled_date IN (SELECT value FROM json_each(?))" : "")
         )
-        .all(id) as {
+        .all(id, ...(dates ? [JSON.stringify([...dates].map(dateTime))] : [])) as {
         scheduled_date: bigint;
         completed_at: bigint | null;
         skipped: bigint;
@@ -317,13 +357,36 @@ export function taskRecurrenceProjection(
             )
             .get(field("series_id")) as Owner | undefined;
       }
-      if (owner) owners.set(`${owner.todo_item_id}:${owner.todo_created_at}`, owner);
+      if (!owner) continue;
+      const key = `${owner.todo_item_id}:${owner.todo_created_at}`;
+      const date = change.table === "todo_occurrence_override" && field("occurrence_date");
+      if (typeof date === "string") {
+        const previous = owners.get(key);
+        if (previous) previous.dates?.add(date);
+        else owners.set(key, { ...owner, dates: new Set([date]) });
+      } else owners.set(key, owner);
     }
     return [...owners.values()];
   };
   return {
     localInputs: [],
     tables: ["todo_recurrence", "todo_recurrence_completion", "todo_recurrence_projection_state"],
+    refreshDay(previous) {
+      changed.clear();
+      const day = today();
+      if (!previous || !/^\d{4}-\d{2}-\d{2}$/.test(previous) || !/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+        for (const owner of ownersOf(undefined)) materialize(owner, day);
+      } else {
+        // 当前规则只在跨过分段边界时改变。时区不变时，已有完成行仍按各自的发生日归属。
+        const [from, to] = previous < day ? [previous, day] : [day, previous];
+        const owners = db
+          .prepare(`SELECT DISTINCT todo_item_id,todo_created_at FROM todo_recurrence_history
+           WHERE effective_date>? AND effective_date<=?`)
+          .all(from, to) as Owner[];
+        for (const owner of owners) materialize({ ...owner, dates: new Set() }, day);
+      }
+      return [...changed];
+    },
     apply(changes) {
       changed.clear();
       const day = today();

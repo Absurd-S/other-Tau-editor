@@ -104,6 +104,7 @@ export interface HandleEmbeddingSwitchByPolicyResult {
 }
 
 export interface RecoverResourcesOptions {
+  resourceIds?: ReadonlySet<number>;
   forceEmbedding?: boolean;
 }
 

@@ -48,5 +48,7 @@ CREATE TABLE IF NOT EXISTS content_entity_relations (
 );
 CREATE INDEX IF NOT EXISTS idx_entity_identities_active
   ON entity_identities(entity_kind, local_id) WHERE retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_entity_identities_retired
+  ON entity_identities(entity_kind, local_id) WHERE retired_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_content_entity_relations_target
   ON content_entity_relations(source_id, entity_kind, entity_id);

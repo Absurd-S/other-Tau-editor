@@ -138,6 +138,9 @@ describe("content-ai-queue", () => {
   it("范围：卡片、文章、项目文档，最近更新的先处理；日记、空正文、外部材料不处理", async () => {
     const old = addCard(mainDb, "较早的卡片正文", 1);
     const recent = addCard(mainDb, "最近的卡片正文", 5);
+    // 同一时间的无效页不能截断同钟正文及更早的资料。
+    mainDb.exec(`WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<137)
+      INSERT INTO contents(create_time,update_time,content,count,ref_count) SELECT 1,5,'[]',0,0 FROM ids`);
     const articleContent = addContent(mainDb, "文章正文", 3);
     mainDb
       .prepare(
@@ -189,7 +192,7 @@ describe("content-ai-queue", () => {
     expect(status).toMatchObject({ total: 5, processed: 5 });
   });
 
-  it("编辑静置 10 分钟后才判断；小改只记核对时间，大改重算", async () => {
+  it("编辑静置后才判断，小改不写入同步库，大改仍从上次生成的正文重算", async () => {
     const card = addCard(mainDb, LONG);
     queue.applySetting(SETTING);
     queue.onDatabaseConnected("a.db");
@@ -198,6 +201,9 @@ describe("content-ai-queue", () => {
 
     now += 1000;
     editContent(mainDb, card, LONG.replace("枢纽", "中心"), now);
+    const before = ContentAiMetaTable.get(mainDb, card);
+    const local = indexDb.prepare("SELECT total_changes()").pluck();
+    const checked = local.get();
     queue.onContentWritten("a.db", card, "update");
     now += IDLE_MS - 1;
     queue.sweep();
@@ -210,9 +216,13 @@ describe("content-ai-queue", () => {
     queue.sweep();
     await queue.idle();
     expect(complete).toHaveBeenCalledTimes(1);
-    expect(
-      must(ContentAiMetaTable.get(mainDb, card), "ContentAiMetaTable.get(mainDb, card)").updateTime
-    ).toBe(now);
+    expect(ContentAiMetaTable.get(mainDb, card)).toEqual(before);
+    expect(local.get()).toBeGreaterThan(checked as number);
+    const after = local.get();
+    queue.onDatabaseConnected("a.db");
+    await queue.idle();
+    expect(local.get()).toBe(after);
+    expect(ContentAiMetaTable.get(mainDb, card)).toEqual(before);
 
     complete.mockResolvedValue({ ok: true, text: okOutput("新标题") });
     now += 1000;
@@ -280,6 +290,39 @@ describe("content-ai-queue", () => {
     queue.onDatabaseConnected("a.db");
     await queue.idle();
     expect(complete).toHaveBeenCalledTimes(5 * 3);
+  });
+
+  it.each(["同钟正文编辑", "远端元信息先到"])("%s 后迟到的模型回复不能覆盖当前版本", async mode => {
+    const card = addCard(mainDb, LONG);
+    let release!: (result: { ok: boolean; text: string }) => void;
+    complete.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          release = resolve;
+        })
+    );
+    queue.applySetting(SETTING);
+    queue.onDatabaseConnected("a.db");
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledTimes(1));
+    if (mode === "同钟正文编辑") {
+      editContent(mainDb, card, "文章已经换成另一份正文，旧答案不应覆盖", 1);
+    } else {
+      ContentAiMetaTable.upsert(
+        mainDb,
+        {
+          contentId: card,
+          model: "remote",
+          textDigest: "remote",
+          meta: { title: "远端", summary: "", concepts: [], claims: [] },
+        },
+        now
+      );
+    }
+    release({ ok: true, text: okOutput("过期") });
+    await queue.idle();
+    if (mode === "同钟正文编辑") expect(ContentAiMetaTable.get(mainDb, card)).toBeNull();
+    else expect(ContentAiMetaTable.get(mainDb, card)?.meta.title).toBe("远端");
+    expect(notifyChanged.mock.calls.flatMap(call => call[1])).toEqual([]);
   });
 
   it("切库作废进行中的一轮，迟到的结果不写入", async () => {

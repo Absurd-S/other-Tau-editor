@@ -14,9 +14,11 @@ export interface AdmissionRead {
   readonly signature: string;
 }
 interface Proof {
+  scan: number;
   readonly reads: readonly AdmissionRead[];
   readonly bytes: number;
 }
+const maxBytes = 4 * 1024 * 1024;
 const memoByProfile = new Map<string, CodecAdmissionMemo>();
 
 /** 只记已成功纯校验的输入摘要与实际读取地址，不保留正文或二进制。 */
@@ -25,6 +27,10 @@ export class CodecAdmissionMemo {
   private readonly rules = new WeakMap<Rule["validate"], number>();
   private nextRule = 0;
   private bytes = 0;
+  private scan = 0;
+  beginScan() {
+    this.scan++;
+  }
   static for(profile: ReplicationProfile) {
     let memo = memoByProfile.get(profile.hash);
     if (!memo) {
@@ -48,6 +54,7 @@ export class CodecAdmissionMemo {
       id,
       rule.reads,
       rule.readColumns ?? null,
+      !!rule.requiresExistingReads,
       address.table,
       address.key,
       signature,
@@ -56,27 +63,34 @@ export class CodecAdmissionMemo {
   get(key: string) {
     const known = this.entries.get(key);
     if (known) {
+      known.scan = this.scan;
       this.entries.delete(key);
       this.entries.set(key, known);
     }
     return known;
   }
-  set(key: string, reads: readonly AdmissionRead[]) {
-    const bytes = (key.length + canonicalJson(reads).length) * 2 + 64;
-    if (bytes > 4 * 1024 * 1024) return;
+  set(key: string, reads: readonly AdmissionRead[], scanning: boolean) {
+    let bytes = key.length * 2 + 72;
+    if (bytes > maxBytes) return;
+    for (const read of reads) {
+      bytes += canonicalJson(read).length * 2 + 2;
+      if (bytes > maxBytes) return;
+    }
     const previous = this.entries.get(key);
     if (previous) {
       this.bytes -= previous.bytes;
       this.entries.delete(key);
     }
-    this.entries.set(key, { reads, bytes });
-    this.bytes += bytes;
-    while (this.bytes > 4 * 1024 * 1024) {
+    while (this.bytes + bytes > maxBytes) {
       const first = this.entries.entries().next().value;
       if (!first) break;
+      // 顺扫不能挤掉本轮和上轮仍在使用的依据。单行更新照常替换最久未访问项。
+      if (scanning && first[1].scan >= this.scan - 1) return;
       this.entries.delete(first[0]);
       this.bytes -= first[1].bytes;
     }
+    this.entries.set(key, { reads, bytes, scan: this.scan });
+    this.bytes += bytes;
   }
 }
 

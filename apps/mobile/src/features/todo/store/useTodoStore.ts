@@ -117,15 +117,18 @@ async function fetchAllGroupData() {
     queryClient.fetchQuery({
       queryKey: ["todo", "groups"],
       queryFn: () => tauri.todoListGroups(),
+      meta: { replicaTables: ["todo_group"] },
       staleTime: TODO_QUERY_STALE_MS,
     }),
     queryClient.fetchQuery({
       queryKey: ["todo", "systemGroups"],
       queryFn: () => tauri.todoGetSystemGroups(),
+      meta: { replicaTables: ["todo_group"] },
       staleTime: TODO_QUERY_STALE_MS,
     }),
     queryClient.fetchQuery({
       queryKey: ["todo", "stats"],
+      meta: { replicaTables: ["todo_group", "todo_item"] },
       queryFn: async () => {
         const [groupStats, systemStats] = await Promise.all([
           tauri.todoGetGroupStats(),

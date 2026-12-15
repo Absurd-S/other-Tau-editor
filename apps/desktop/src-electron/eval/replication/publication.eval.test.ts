@@ -135,6 +135,10 @@ it("实际事务自动留下等待事件，新普通引用表沿声明归组，�
   source.write(db => db.exec("UPDATE notes SET title='prepared' WHERE id=7"));
   source.write(db => db.exec("INSERT INTO future_feature(note_id,value) VALUES(7,'new-feature')"));
   source.write(db => db.exec("INSERT INTO folders(title) VALUES('independent')"));
+  const independent = source.diagnostics
+    .snapshot()
+    .recent.findLast(event => event.phase === "capture" && event.action === "transaction");
+  expect(independent?.checkedScopes).toBe(0);
   expect(
     source
       .diagnosticSummary()

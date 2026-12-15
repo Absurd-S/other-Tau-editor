@@ -49,12 +49,15 @@ CREATE INDEX IF NOT EXISTS idx_todo_item_due ON todo_item(due_at);
 CREATE INDEX IF NOT EXISTS idx_todo_item_description_content ON todo_item(description_content_id);
 CREATE INDEX IF NOT EXISTS idx_todo_item_type ON todo_item(type);
 CREATE INDEX IF NOT EXISTS idx_todo_item_start ON todo_item(start_at);
+CREATE INDEX IF NOT EXISTS idx_todo_item_origin ON todo_item(document_task_origin) WHERE document_task_origin IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_todo_note_todo ON todo_note_link(todo_id);
 CREATE INDEX IF NOT EXISTS idx_todo_note_content ON todo_note_link(content_id);
 CREATE INDEX IF NOT EXISTS idx_todo_note_sort ON todo_note_link(todo_id, sort_index);
+CREATE INDEX IF NOT EXISTS idx_todo_note_origin ON todo_note_link(document_task_origin) WHERE document_task_origin IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_todo_recurrence_todo_item ON todo_recurrence(todo_item_id);
 CREATE INDEX IF NOT EXISTS idx_todo_recurrence_type ON todo_recurrence(type);
 CREATE INDEX IF NOT EXISTS idx_todo_recurrence_start_date ON todo_recurrence(start_date);
+CREATE INDEX IF NOT EXISTS idx_todo_history_effective ON todo_recurrence_history(effective_date,todo_item_id,todo_created_at);
 CREATE INDEX IF NOT EXISTS idx_todo_recurrence_end_date ON todo_recurrence(end_date);
 CREATE INDEX IF NOT EXISTS idx_recurrence_completion_recurrence ON todo_recurrence_completion(recurrence_id);
 CREATE INDEX IF NOT EXISTS idx_recurrence_completion_date ON todo_recurrence_completion(scheduled_date);
@@ -72,10 +75,12 @@ CREATE INDEX IF NOT EXISTS idx_mapping_event ON pomodoro_calendar_mapping(calend
 CREATE INDEX IF NOT EXISTS idx_calendar_group_is_system ON calendar_group(is_system);
 CREATE INDEX IF NOT EXISTS idx_calendar_group_order_index ON calendar_group(order_index);
 CREATE INDEX IF NOT EXISTS idx_calendar_group_parent ON calendar_group(parent_group_id);
+CREATE INDEX IF NOT EXISTS idx_calendar_group_system_key ON calendar_group(system_key) WHERE system_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_calendar_archived ON calendar(archived);
 CREATE INDEX IF NOT EXISTS idx_calendar_visible ON calendar(visible);
 CREATE INDEX IF NOT EXISTS idx_calendar_order_index ON calendar(order_index);
 CREATE INDEX IF NOT EXISTS idx_calendar_group_id ON calendar(group_id);
+CREATE INDEX IF NOT EXISTS idx_calendar_system_key ON calendar(system_key) WHERE system_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_calendar_event_calendar_id ON calendar_event(calendar_id);
 CREATE INDEX IF NOT EXISTS idx_calendar_event_start_date ON calendar_event(start_date);
 CREATE INDEX IF NOT EXISTS idx_calendar_event_end_date ON calendar_event(end_date);
@@ -99,6 +104,13 @@ CREATE INDEX IF NOT EXISTS idx_flashcard_references_card ON flashcard_references
 CREATE INDEX IF NOT EXISTS idx_flashcard_references_content ON flashcard_references(content_id);
 CREATE INDEX IF NOT EXISTS idx_vlr_project_id
       ON vibe_learning_resources(project_id);
+CREATE INDEX IF NOT EXISTS idx_vlr_note_path ON vibe_learning_resources(original_path,create_time DESC) WHERE source_type='note';
+CREATE INDEX IF NOT EXISTS idx_vlr_blob_original_path ON vibe_learning_resources(original_path) WHERE original_path GLOB 'tau-resource:*';
+CREATE INDEX IF NOT EXISTS idx_vlr_blob_markdown_resource ON vibe_learning_resources(markdown_resource) WHERE markdown_resource GLOB 'tau-resource:*';
+CREATE INDEX IF NOT EXISTS idx_vlr_blob_markdown_path ON vibe_learning_resources(markdown_path) WHERE markdown_path GLOB 'tau-resource:*';
+CREATE INDEX IF NOT EXISTS idx_vlr_pending_clip ON vibe_learning_resources(id)
+  WHERE resource_type='md' AND source_type='remote'
+    AND CASE WHEN json_valid(markdown_images) THEN json_extract(markdown_images,'$.pending') ELSE 1 END=1;
 CREATE INDEX IF NOT EXISTS idx_vl_note_project ON vl_note(project_id);
 CREATE INDEX IF NOT EXISTS idx_vl_quiz_set_project ON vl_quiz_set(project_id);
 CREATE INDEX IF NOT EXISTS idx_vl_quiz_item_set ON vl_quiz_item(quiz_set_id);
@@ -109,6 +121,10 @@ CREATE INDEX IF NOT EXISTS idx_flashcard_reviews_time ON flashcard_reviews(revie
 CREATE INDEX IF NOT EXISTS idx_cards_content_id ON cards(content_id);
 CREATE INDEX IF NOT EXISTS idx_articles_content_id ON articles(content_id);
 CREATE INDEX IF NOT EXISTS idx_project_item_content_id ON project_item(content_id);
+CREATE INDEX IF NOT EXISTS idx_project_table_owner ON project(data_table_id);
+CREATE INDEX IF NOT EXISTS idx_database_item_table_owner ON database_item(data_table_id);
+CREATE INDEX IF NOT EXISTS idx_project_item_page_owner ON project_item(white_board_content_id);
+CREATE INDEX IF NOT EXISTS idx_white_boards_unbound ON white_boards(id) WHERE document_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_project_item_ref ON project_item(ref_type, ref_id);
 CREATE INDEX IF NOT EXISTS idx_diary_segments_content_id ON diary_segments(content_id);
 CREATE INDEX IF NOT EXISTS idx_knowledge_ai_insights_scope ON knowledge_ai_insights(scope, project_id);
@@ -120,6 +136,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_compose_boards_page ON compose_boards(page
 -- 日期区间内按类型和目标去重，覆盖索引避免回读活动载荷。
 CREATE INDEX IF NOT EXISTS idx_operation_time ON operation(operation_time, operation_content_type, operation_id);
 
+CREATE INDEX IF NOT EXISTS idx_content_history_pending ON content_history_versions(document_id,id) WHERE sequence=-1;
+CREATE INDEX IF NOT EXISTS idx_content_history_previous ON content_history_versions(previous_id,document_id) WHERE previous_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_content_history_cold ON content_history_versions(json_extract(metadata,'$.time'),document_id,sequence) WHERE payload_codec='raw' AND state IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_content_history_recent ON content_history_versions(document_id,json_extract(metadata,'$.time') DESC,version_key DESC) WHERE retired=0 AND json_extract(metadata,'$.kind')!='baseline';
 

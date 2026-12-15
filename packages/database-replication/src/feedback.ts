@@ -19,6 +19,8 @@ export function replicaFeedbackMessage(
       phase,
       registered: state.registered,
       revision: state.revision,
+      sampledAt: state.sampledAt,
+      omitted: state.omitted,
       sequence: state.sequence,
       errorCode: latest?.errorCode,
       suppressed,

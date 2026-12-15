@@ -82,6 +82,7 @@ enum Action {
         id: String,
         revision: String,
         records_revision: Option<String>,
+        records_proof: Option<String>,
         after: Option<String>,
     },
     Read {
@@ -155,6 +156,68 @@ fn records_revision(db: &Connection, id: &str) -> Result<String, String> {
         }
     }
     Ok(format!("{:x}", digest.finalize()))
+}
+
+// 只为当前连接的同一读水位复用记录摘要，文件见证和最终安装仍独立核验。
+fn records_token(db: &Connection) -> Result<String, String> {
+    let temp: i64 = db
+        .query_row("PRAGMA temp.schema_version", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    Ok(format!("{}:{}", super::replica_commit::token(db)?, temp))
+}
+
+fn records_proof(token: &str, id: &str, revision: &str) -> String {
+    use ring::hmac;
+    static KEY: std::sync::OnceLock<hmac::Key> = std::sync::OnceLock::new();
+    let key =
+        KEY.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, uuid::Uuid::new_v4().as_bytes()));
+    let input = json!([token, id, revision]).to_string();
+    crate::plugin_files::encode_chunk(hmac::sign(key, input.as_bytes()).as_ref())
+}
+
+// 整库摘要超限后仍逐文件核实，但同一只读水位不必为每页重算历史正文和附件就绪条件。
+fn record_state(db: &Transaction<'_>, token: &str, id: &str) -> Result<(String, bool), String> {
+    use std::{collections::VecDeque, sync::Mutex};
+    type Revisions = BTreeMap<[u8; 32], (String, bool)>;
+    static OBSERVED: Mutex<VecDeque<(String, Revisions)>> = Mutex::new(VecDeque::new());
+    let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+    if let Ok(entries) = OBSERVED.lock() {
+        if let Some(state) = entries
+            .iter()
+            .find(|entry| entry.0 == token)
+            .and_then(|entry| entry.1.get(&key))
+        {
+            return Ok(state.clone());
+        }
+    }
+    let state = (records_revision(db, id)?, records_ready(db, id)?);
+    if let Ok(mut entries) = OBSERVED.lock() {
+        if let Some((_, items)) = entries.iter_mut().find(|entry| entry.0 == token) {
+            if items.len() < 4096 {
+                items.insert(key, state.clone());
+            }
+        } else {
+            if entries.len() >= 4 {
+                entries.pop_front();
+            }
+            entries.push_back((token.into(), BTreeMap::from([(key, state.clone())])));
+        }
+    }
+    Ok(state)
+}
+
+fn session_target(
+    db: &Transaction<'_>,
+    token: &str,
+    id: &str,
+    size: Option<u64>,
+    revision: String,
+) -> Result<Json, String> {
+    let (records, ready) = record_state(db, token, id)?;
+    Ok(json!({
+        "size":size, "revision":revision, "recordsRevision":records,
+        "recordsProof":records_proof(token,id,&records), "resourcesReady":ready
+    }))
 }
 
 fn records_ready(db: &Connection, id: &str) -> Result<bool, String> {
@@ -621,12 +684,9 @@ pub(crate) fn prepare(
             let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
                 .map_err(|e| e.to_string())?;
             let (_, size, revision) = target(&tx, root, request, id)?;
-            let records_revision = records_revision(&tx, id)?;
-            let resources_ready = records_ready(&tx, id)?;
+            let details = session_target(&tx, &records_token(&tx)?, id, size, revision)?;
             tx.commit().map_err(|e| e.to_string())?;
-            return Ok(
-                json!({"size":size,"revision":revision,"recordsRevision":records_revision,"resourcesReady":resources_ready}),
-            );
+            return Ok(details);
         }
         Action::Confirm {
             id,
@@ -655,26 +715,39 @@ pub(crate) fn prepare(
             id,
             revision,
             records_revision: expected_records,
+            records_proof: prior,
             after,
         } => {
             let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
                 .map_err(|e| e.to_string())?;
-            if target(&tx, root, request, id)?.2 != *revision
-                || match expected_records {
-                    Some(expected) => records_revision(&tx, id)? != *expected,
-                    None => false,
-                }
-            {
+            if target(&tx, root, request, id)?.2 != *revision {
                 return Err("PDF 对话准备见证已过期，请重试；原文件保留".into());
             }
+            let proof = if let Some(expected) = expected_records {
+                let proof = records_proof(&records_token(&tx)?, id, expected);
+                if prior.as_ref() != Some(&proof) && records_revision(&tx, id)? != *expected {
+                    return Err("PDF 对话准备见证已过期，请重试；原文件保留".into());
+                }
+                Some(proof)
+            } else {
+                None
+            };
             let mut records = Vec::new();
             let mut budget = RECORD_PAGE_BYTES - 2;
             {
-                let mut query = tx.prepare("SELECT id,material FROM chat_session_records WHERE session_id=?1 AND (?2 IS NULL OR id>?2) ORDER BY id LIMIT 64").map_err(|e|e.to_string())?;
+                let sql = if after.is_some() {
+                    "SELECT id,material FROM chat_session_records WHERE session_id=?1 AND id>?2 ORDER BY id LIMIT 64"
+                } else {
+                    "SELECT id,material FROM chat_session_records WHERE session_id=?1 ORDER BY id LIMIT 64"
+                };
+                let mut query = tx.prepare(sql).map_err(|e| e.to_string())?;
                 let rows = query
-                    .query_map(params![id, after], |r| {
-                        Ok(json!({"id":r.get::<_,String>(0)?,"material":r.get::<_,String>(1)?}))
-                    })
+                    .query_map(
+                        rusqlite::params_from_iter(std::iter::once(id).chain(after.iter())),
+                        |r| {
+                            Ok(json!({"id":r.get::<_,String>(0)?,"material":r.get::<_,String>(1)?}))
+                        },
+                    )
                     .map_err(|e| e.to_string())?;
                 for row in rows {
                     let item = row.map_err(|e| e.to_string())?;
@@ -690,7 +763,7 @@ pub(crate) fn prepare(
                 }
             }
             tx.commit().map_err(|e| e.to_string())?;
-            return Ok(json!({"records":records}));
+            return Ok(json!({"records":records,"recordsProof":proof}));
         }
         _ => (),
     }
@@ -714,6 +787,7 @@ pub(crate) fn prepare(
             .map_err(|e| e.to_string())?;
         let mut ids = Vec::new();
         let mut targets = BTreeMap::new();
+        let token = records_token(&tx)?;
         for (id, name, invalid, orphan) in rows {
             let id = String::from_utf8(id).map_err(|_| "PDF 对话编号损坏")?;
             let historical = request.capture.is_some()
@@ -735,7 +809,10 @@ pub(crate) fn prepare(
                 return Err("PDF 对话编号无效".into());
             }
             let (_, size, revision) = target_observed(&tx, root, request, &id)?;
-            targets.insert(id.clone(), json!({"size":size,"revision":revision,"recordsRevision":records_revision(&tx, &id)?,"resourcesReady":records_ready(&tx, &id)?}));
+            targets.insert(
+                id.clone(),
+                session_target(&tx, &token, &id, size, revision)?,
+            );
             ids.push(id);
         }
         tx.commit().map_err(|e| e.to_string())?;

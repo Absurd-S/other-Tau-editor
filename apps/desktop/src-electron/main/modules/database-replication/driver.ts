@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { observeReplicaConnection } from "../../services/replica-memory";
-import { verifiedReplicaImage, type VerificationHost } from "./verified-image";
+import { replicaImageDigest, verifiedReplicaImage, type VerificationHost } from "./verified-image";
 import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -30,6 +30,24 @@ function nativeCommand(database: Database.Database, name: string, ...args: unkno
   const command: unknown = Reflect.get(handle, "tauSync");
   if (typeof command !== "function") throw new Error("同步原生端口未启用");
   return Reflect.apply(command, handle, [name, ...args]);
+}
+
+export function readReplicaImageDigest(
+  db: Database.Database,
+  input: Parameters<typeof replicaImageDigest>[0],
+  check: () => void
+) {
+  return db.transaction(() => {
+    if (
+      Number(db.pragma("main.page_count", { simple: true })) !== input.pages ||
+      Number(db.pragma("main.page_size", { simple: true })) !== input.pageSize
+    )
+      throw new Error("REPLICA_PLAN_STALE");
+    return replicaImageDigest(input, (buffer, firstPage) => {
+      check();
+      nativeCommand(db, "imagePages", buffer, firstPage);
+    });
+  })();
 }
 
 /** 在线备份会重写文件变更计数、结构 cookie 和版本有效计数，结构本身仍逐页核对。 */
@@ -89,6 +107,17 @@ const rawPrepare = (db: Database.Database, sql: string): Database.Statement =>
   Database.prototype.prepare.call(db, sql);
 const totalChanges = (db: Database.Database): bigint =>
   rawPrepare(db, "SELECT total_changes()").safeIntegers(true).pluck().get() as bigint;
+
+/** 工作线程只交付已提交的临时事件，不让队列自身推进原连接的业务写水位。 */
+export function appendReplicaEvents(db: Database.Database, events: readonly string[]) {
+  const handle = nativeHandle(db);
+  const insert = rawPrepare(
+    db,
+    `INSERT INTO temp.${domainEventQueue}(payload) SELECT value FROM json_each(?)`
+  );
+  const { changes } = insert.run(JSON.stringify(events));
+  consumedEvents.set(handle, (consumedEvents.get(handle) ?? 0n) + BigInt(changes));
+}
 
 /** 只扣除临时队列实际删除的行，触发器造成的其他变化仍须使复制水位失效。 */
 export function consumeDomainEvents(db: Database.Database, through?: bigint): void {

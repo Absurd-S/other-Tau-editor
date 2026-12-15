@@ -60,17 +60,17 @@ export async function peer(
       desktopReplicaCodecs,
       {
         eventWindow: fullReplay ? false : undefined,
-        projector(db, profile) {
+        projector(db, profile, scope) {
           const projection = (
             fullLibrary
               ? desktopMainReplicaStoreOptions(declaration)
               : mainReplicaStoreOptions(declaration, {})
-          ).projector!(db, profile);
+          ).projector!(db, profile, scope);
           return {
             localInputs: projection.localInputs,
             tables: projection.tables,
-            apply(changes, source) {
-              const tables = projection.apply(changes, source);
+            apply(changes, source, tablesChanged) {
+              const tables = projection.apply(changes, source, tablesChanged);
               if (control.fail) throw new Error("board projection interrupted");
               if (control.corruptLegacy) {
                 db.exec(

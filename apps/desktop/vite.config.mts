@@ -178,6 +178,7 @@ export default defineConfig(({ mode, command }) => {
               "src-electron/main/workers/topic-insights-candidate.worker.ts",
             "pi-conversation-turn-worker":
               "src-electron/main/workers/pi-conversation-turn.worker.ts",
+            "notebook-images-worker": "src-electron/main/workers/notebook-images.worker.ts",
             "replica-session-worker": "src-electron/main/workers/replica-session.worker.ts",
             "replica-join-worker": "src-electron/main/workers/replica-join.worker.ts",
             "manual-space-worker": "src-electron/main/workers/manual-space.worker.ts",

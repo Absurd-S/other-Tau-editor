@@ -103,7 +103,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `content_history_versions`
 
-随资料库同步的正文历史。版本身份稳定，回放和撤销按同一篇正文内的身份引用定位。每篇保留最近 100 条编辑记录；retired 版本仅作依赖或去重标记，不显示为恢复点。payload_codec 为 raw 或 gzip-v1，通过历史入口解码；已退役且无依赖的 payload 为空。
+随资料库同步的正文历史。版本身份稳定，回放和撤销按同一篇正文内的身份引用定位。索引 `idx_content_history_previous(previous_id,document_id)` 支持在同一篇正文内反查直接后继。`idx_content_history_pending(document_id,id)` 仅包含尚无本机序号的历史版本。每篇保留最近 100 条编辑记录；retired 版本仅作依赖或去重标记，不显示为恢复点。payload_codec 为 raw 或 gzip-v1，通过历史入口解码；已退役且无依赖的 payload 为空。
 
 | 字段            | SQLite 定义                                                                                                            |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -153,7 +153,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `entity_identities`
 
-库内实体稳定身份到本地记录的映射。支持正文、卡片、文章、日记片段、项目条目、白板、白板页、数据表与视频笔记；物理删除触发器退役身份，数值主键和创建时间同时复用也不能继承原身份。
+库内实体稳定身份到本地记录的映射。支持正文、卡片、文章、日记片段、项目条目、白板、白板页、数据表与视频笔记；物理删除触发器退役身份，数值主键和创建时间同时复用也不能继承原身份。部分索引 `idx_entity_identities_active` 和 `idx_entity_identities_retired` 分别按实体类型和本地编号定位在用与已退役的身份。
 
 | 字段          | SQLite 定义        |
 | ------------- | ------------------ |
@@ -202,6 +202,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `plugin_operations`
 
+部分索引 `idx_plugin_operations_undeclared(plugin_id)` 用于按插件统计缺少存储声明的实体删除凭据，含无法解析的原件。
+
 插件对业务数据的可恢复操作（当前为删除）。`action` 为 `delete`；`entity` 为 `card` / `article` / `todo` / `event`；`payload` 为恢复所需的 JSON（卡片、文章是删除前的行快照，待办与日程是助理操作 ID），不要整列返回；`restored_time` 非空表示已恢复。写入新记录时清除超过 7 天的记录。
 
 | 字段            | SQLite 定义                         |
@@ -217,6 +219,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `restored_time` | `INTEGER`                           |
 
 ### `plugin_entities`
+
+部分索引 `idx_plugin_entities_undeclared(plugin_id)` 用于按插件统计缺少存储声明的实体。部分索引 `idx_plugin_entities_orphaned(plugin_id)` 用于定位残留的旧卸载标记。
 
 插件自建的内容（如周记），每项持有一份 `contents` 正文。`(plugin_id, kind, key)` 唯一，`kind` 与 `key` 由插件定义；`meta` 为插件附带的 JSON；`orphaned_time` 是旧版本留下的标记。卸载默认保留数据，用户可在卸载时选择清除。
 
@@ -287,6 +291,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `plugin_records`
 
+部分索引 `idx_plugin_records_undeclared(plugin_id)` 用于按插件统计缺少存储声明的记录。部分索引 `idx_plugin_records_orphaned(plugin_id)` 用于定位残留的旧卸载标记。
+
 插件内部的结构化数据（插件里的 `context.records`，如分组、操作轨迹），用户在界面上看不到。`collection` 为插件定义的集合名，`data` 为 JSON 文本；`orphaned_time` 是旧版本留下的标记。卸载默认保留数据，用户可在卸载时选择清除。
 
 | 字段               | SQLite 定义                  |
@@ -344,6 +350,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `create_time`      | `INTEGER NOT NULL`          |
 | `rule_create_time` | `INTEGER`                   |
 | `rule_update_time` | `INTEGER`                   |
+
+索引 `idx_todo_history_effective` 按生效日、待办编号和出生时间定位日期切换时受影响的规则。
 
 ### `todo_occurrence_override`
 
@@ -543,6 +551,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `released_at` | `INTEGER NOT NULL`    |
 
 ### `white_boards`
+
+部分索引 `idx_white_boards_unbound(id)` 只包含尚未绑定协同文档的旧白板。
 
 | 字段                            | SQLite 定义                                                                                          |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------- |
@@ -1028,6 +1038,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `database_item`
 
+索引 `idx_database_item_table_owner(data_table_id)` 用于定位持有指定数据表的目录条目。
+
 | 字段             | SQLite 定义                         |
 | ---------------- | ----------------------------------- |
 | `id`             | `INTEGER PRIMARY KEY AUTOINCREMENT` |
@@ -1042,6 +1054,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `last_open_time` | `INTEGER`                           |
 
 ### `project`
+
+索引 `idx_project_table_owner(data_table_id)` 支持按数据表反查仍持有它的项目。
 
 | 字段                | SQLite 定义                         |
 | ------------------- | ----------------------------------- |
@@ -1060,6 +1074,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `last_open_item_id` | `INTEGER`                           |
 
 ### `project_item`
+
+索引 `idx_project_item_page_owner(white_board_content_id)` 支持按白板页反查持有该页的项目条目。
 
 | 字段                     | SQLite 定义                         |
 | ------------------------ | ----------------------------------- |
@@ -1230,6 +1246,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `tags`                   | `TEXT NOT NULL DEFAULT '[]'`                                                     |
 | `document_task_origin`   | `TEXT`                                                                           |
 
+部分索引 `idx_todo_item_origin(document_task_origin)` 支持按非空槽位核对逻辑唯一性。
+
 ### `todo_note_link`
 
 | 字段                   | SQLite 定义                         |
@@ -1243,6 +1261,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `create_time`          | `INTEGER NOT NULL`                  |
 | `update_time`          | `INTEGER NOT NULL`                  |
 | `document_task_origin` | `TEXT`                              |
+
+部分索引 `idx_todo_note_origin(document_task_origin)` 支持按非空槽位核对逻辑唯一性。
 
 ### `todo_recurrence`
 
@@ -1370,6 +1390,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `parent_group_id` | `INTEGER DEFAULT NULL`              |
 | `system_key`      | `TEXT`                              |
 
+部分索引 `idx_calendar_group_system_key(system_key)` 支持按非空槽位核对逻辑唯一性。
+
 ### `calendar`
 
 | 字段                     | SQLite 定义                         |
@@ -1386,6 +1408,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `order_index`            | `INTEGER DEFAULT 0`                 |
 | `group_id`               | `INTEGER DEFAULT NULL`              |
 | `system_key`             | `TEXT`                              |
+
+部分索引 `idx_calendar_system_key(system_key)` 支持按非空槽位核对逻辑唯一性。
 
 ### `calendar_event`
 
@@ -1732,6 +1756,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `transcript_segments` | `TEXT`                              |
 | `markdown_images`     | `TEXT`                              |
 
+部分索引 `idx_vlr_note_path(original_path,create_time DESC)` 支持笔记正文变更后定位关联学习资料。托管文件回执通过部分索引 `idx_vlr_blob_original_path`、`idx_vlr_blob_markdown_resource`、`idx_vlr_blob_markdown_path` 定位使用原件或 Markdown 的资料。部分索引 `idx_vlr_pending_clip(id)` 用于分页查找尚未完成图片登记的远程 Markdown 资料。
+
 ### `vl_note`
 
 | 字段          | SQLite 定义                         |
@@ -1944,6 +1970,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `replica_inbox`
 
+部分索引 `idx_replica_inbox_rejected(status)` 只包含损坏和暂不兼容的原包，支持按接收顺序分批复核。
+
 | 字段          | SQLite 定义                                                                    |
 | ------------- | ------------------------------------------------------------------------------ |
 | `encoding_id` | `TEXT PRIMARY KEY NOT NULL`                                                    |
@@ -2118,6 +2146,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 `WITHOUT ROWID`；按公开目标建立引用索引的完整性见证，不保存业务行载荷。
 
 ### `replica_peer_records`
+
+部分索引 `idx_replica_peer_confirmed` 按签发设备和本机已应用序号定位已发布且已结算的水位。
 
 | 字段        | SQLite 定义                                           |
 | ----------- | ----------------------------------------------------- |

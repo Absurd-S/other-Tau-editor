@@ -52,6 +52,8 @@ const taskScheduleCodec: ReplicaValueCodec = {
   merge: scheduleDateRegister.merge,
   rowValidation: {
     reads: ["calendar_event_records", "todo_recurrence_history", "todo_item"],
+    requiresExistingReads: true,
+    readColumns: ["todo_item_id", "create_time", "todo_created_at", "effective_date", "rule_json"],
     cacheable: true,
     validate(row, read) {
       const event =
@@ -91,6 +93,7 @@ export const mainReplicaCodecs: ReplicaCodecs = {
         ...standardReplicaCodecs["max-integer@1"],
         rowValidation: {
           reads: [...new Set(Object.values(targets))],
+          readColumns: ["create_time"],
           readVariants: {
             column: "entity_kind",
             targets,
@@ -155,6 +158,8 @@ export const mainReplicaCodecs: ReplicaCodecs = {
     ...standardReplicaCodecs["max-integer@1"],
     rowValidation: {
       reads: Object.values(pluginCreateTargets),
+      requiresExistingReads: true,
+      readColumns: ["create_time"],
       cacheable: true,
       validate(row, read) {
         const kind = row.entity,
@@ -277,6 +282,8 @@ export const mainReplicaCodecs: ReplicaCodecs = {
     merge: documentTaskAddress.merge,
     rowValidation: {
       reads: ["calendar_event_records"],
+      requiresExistingReads: true,
+      readColumns: ["todo_item_id"],
       cacheable: true,
       validate(row, read) {
         const event =

@@ -37,20 +37,19 @@ export async function checkAndRecoverResources(
       return;
     }
 
-    // 获取所有资源
-    const allResources = VibeLearningResourceTable.getAllResources(db);
-
-    log.info(`[VibeLearningIndexQueue] Found ${allResources.length} resources to check`);
-
+    const active = () => db.open && databaseModule.getDatabase(mainDbName) === db;
+    const resources = VibeLearningResourceTable.recoveryResources(db, options.resourceIds);
     const forceEmbedding = options.forceEmbedding === true;
     let processed = 0;
 
-    for (const resource of allResources) {
+    for (const resource of resources) {
+      if (!active()) return;
       // 检查状态
       const status = await manager.computeResourceStatus(resource, mainDbName, {
         forceEmbedding,
       });
 
+      if (!active()) return;
       // 托管正文按需读取，文件到齐后由回执通知触发索引。
       const needsDownload =
         status === "need_download" && !resource.markdownPath?.startsWith("tau-resource:");
@@ -114,6 +113,7 @@ export async function checkAndRecoverResources(
       }
       processed += 1;
       await yieldEvery(processed, RECOVER_YIELD_EVERY);
+      if (!active()) return;
     }
     await yieldToEventLoop();
   } catch (error) {

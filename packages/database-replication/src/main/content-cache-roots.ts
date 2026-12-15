@@ -202,6 +202,29 @@ export function readContentCacheDocument(db: Database.Database, id: string) {
 }
 
 /** 读取现有缓存与历史回放；检查不能触发损坏材料归档或草稿恢复。 */
+interface ActiveResources {
+  readonly resources: readonly string[];
+  readonly complete: boolean;
+  stamp?: string;
+}
+const activeResources = new WeakMap<Y.Doc, ActiveResources>();
+
+// 写事务开始时即撤销证明。观察器重入或缺少前驱时不能用上一次的资源集合授权回收。
+export function readActiveDocumentResources(doc: Y.Doc, hashState = false) {
+  if (doc.isDestroyed || doc.store.pendingStructs || doc.store.pendingDs)
+    throw new Error("REPLICA_ROOTS_INVALID");
+  if (doc._transaction || doc._transactionCleanups.length) return;
+  let proof = activeResources.get(doc);
+  if (!proof) {
+    const { resources, unresolved } = inspectNodeDocumentResources(doc, bytesHash);
+    proof = { resources: Object.freeze(resources), complete: !unresolved.length };
+    activeResources.set(doc, proof);
+    doc.once("beforeTransaction", () => activeResources.delete(doc));
+  }
+  if (hashState && proof.complete) proof.stamp ??= bytesHash(Y.encodeStateAsUpdate(doc));
+  return { ...proof };
+}
+
 export function readContentCacheRoots(
   store: {
     readonly db: Database.Database;
@@ -219,15 +242,18 @@ export function readContentCacheRoots(
   let complete = true;
   let histories = { complete: false, identities: [] as string[] };
   let integrity = { complete: false };
+  const retain = (ids: readonly string[]) => {
+    for (const id of ids) {
+      const target = resourceValueReference(`tau-resource:${id}`).target;
+      roots.set(canonicalJson(target), target);
+    }
+  };
   const collect = (doc: Y.Doc) => {
     if (doc.isDestroyed || doc.store.pendingStructs || doc.store.pendingDs)
       throw new Error("REPLICA_ROOTS_INVALID");
     const resources = inspectNodeDocumentResources(doc, bytesHash);
     if (resources.unresolved.length) complete = false;
-    for (const id of resources.resources) {
-      const target = resourceValueReference(`tau-resource:${id}`).target;
-      roots.set(canonicalJson(target), target);
-    }
+    retain(resources.resources);
   };
   if (db.inTransaction) throw new Error("REPLICA_TRANSACTION_ACTIVE");
   const readOnly = Boolean(db.pragma("query_only", { simple: true }));
@@ -276,8 +302,9 @@ export function readContentCacheRoots(
         }
       }
       for (const session of active) {
-        collect(session.doc);
-        if (!session.complete) complete = false;
+        const proof = readActiveDocumentResources(session.doc);
+        if (proof) retain(proof.resources);
+        if (!session.complete || !proof?.complete) complete = false;
       }
       integrity = { complete };
       if (main) {

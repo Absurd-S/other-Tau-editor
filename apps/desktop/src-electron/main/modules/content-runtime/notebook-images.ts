@@ -3,41 +3,54 @@ import type { Descendant } from "slate";
 import { lstat } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import log from "electron-log";
-import remarkParse from "remark-parse";
-import { unified } from "unified";
+import { join } from "node:path";
+import { Worker } from "node:worker_threads";
+import { beginReplicaPlanning } from "../database-replication/planning-load";
+import { clipImage, imageUrls } from "./notebook-image-urls";
 import { resourceReferenceId, RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import { CLIP_IMAGE_MAX_BYTES } from "@tau/shared/browser-companion";
 import databaseModule from "../database";
+import { prepareReplicaWrite } from "../database-replication/managed";
 import { replicaFilePreparation } from "./file-source-input";
 import { hasReplicaResources } from "./resource-input-guard";
 
-const parser = unified().use(remarkParse);
-const clipImage =
-  /^~\/\.editor\/resources\/[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}\.(?:png|jpe?g|webp|gif|avif)$/i;
 type Image = { url: string; id: string };
 type SavedImages = { source: string; images: Image[]; pending: boolean };
 
-function imageUrls(markdown: string) {
-  const urls = new Set<string>();
-  if (markdown.includes("~/.editor/resources/") || markdown.includes(RESOURCE_REFERENCE_PREFIX)) {
-    const visit = (node: { type: string; url?: string; children?: (typeof node)[] }) => {
-      if (
-        node.type === "image" &&
-        node.url &&
-        (clipImage.test(node.url) || /^tau-resource:[a-f0-9]{64}$/.test(node.url))
-      )
-        urls.add(node.url);
-      node.children?.forEach(visit);
-    };
-    visit(parser.parse(markdown));
-  }
-  return urls;
+async function readImageUrls(input: string | Uint8Array, check: () => void) {
+  if (
+    typeof input === "string" &&
+    !input.includes("~/.editor/resources/") &&
+    !input.includes(RESOURCE_REFERENCE_PREFIX)
+  )
+    return [];
+  if (process.type !== "browser" || (typeof input === "string" && input.length < 16384))
+    return imageUrls(input);
+  check();
+  const transferList =
+    input instanceof Uint8Array &&
+    input.buffer instanceof ArrayBuffer &&
+    input.byteOffset === 0 &&
+    input.byteLength === input.buffer.byteLength &&
+    input.byteLength > Buffer.poolSize
+      ? [input.buffer]
+      : [];
+  const worker = new Worker(join(__dirname, "notebook-images-worker.js"), {
+    workerData: input,
+    transferList,
+  });
+  worker.once("exit", beginReplicaPlanning());
+  return new Promise<Set<string>>((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", () => reject(new Error("剪藏解析线程已退出")));
+  });
 }
 
 export async function prepareNotebookImages(
   db: Database.Database,
   source: string,
-  markdown: string,
+  markdown: string | Uint8Array,
   check: () => void,
   uploaded: ReadonlySet<string> | null,
   previous: Image[] = []
@@ -46,7 +59,14 @@ export async function prepareNotebookImages(
   const images = [...previous];
   const known = new Set(images.map(image => image.url));
   let pending = false;
-  for (const url of imageUrls(markdown)) {
+  const urls = await readImageUrls(markdown, check);
+  preparation.check();
+  let processed = 0;
+  for (const url of urls) {
+    if (++processed % 64 === 0) {
+      await setImmediate();
+      preparation.check();
+    }
     if (known.has(url) || (uploaded && !uploaded.has(url))) continue;
     if (url.startsWith(RESOURCE_REFERENCE_PREFIX)) {
       const id = resourceReferenceId(url);
@@ -108,6 +128,7 @@ async function recover(db: Database.Database, name: string, row: ClipRow, conten
       throw new Error("Notebook 资料库已切换");
   };
   check();
+  let input: string | Uint8Array;
   if (content === undefined) {
     // 后台仅处理本机已有的剪藏，远端正文在用户打开时再检查。
     if (
@@ -116,12 +137,12 @@ async function recover(db: Database.Database, name: string, row: ClipRow, conten
         .get(resourceReferenceId(row.source))
     )
       return;
-    const bytes = await replicaFilePreparation(db, check).read(row.source, 32 * 1024 * 1024);
-    content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  }
-  const next = await prepareNotebookImages(db, row.source, content, check, null, previous?.images);
-  if (!next.images.length || (next.pending && next.images.length === previous?.images.length))
-    return previous;
+    input = await replicaFilePreparation(db, check).read(row.source, 32 * 1024 * 1024, false);
+  } else input = content;
+  const next = await prepareNotebookImages(db, row.source, input, check, null, previous?.images);
+  if (next.pending && next.images.length === (previous?.images.length ?? 0)) return previous;
+  const preparing = prepareReplicaWrite(db);
+  if (preparing) await preparing;
   check();
   const changed = db.transaction(
     () =>
@@ -141,8 +162,9 @@ export async function recoverNotebookImages(name: string) {
   const db = databaseModule.getDatabase(name);
   if (!db?.open || !hasReplicaResources(db)) return;
   let after = 0;
-  const select = db.prepare(`${clips} AND r.id>? AND (r.markdown_images IS NULL OR
-    json_extract(r.markdown_images,'$.pending')=1) ORDER BY r.id LIMIT 32`);
+  const select = db.prepare(`${clips} AND r.id>? AND
+    CASE WHEN json_valid(r.markdown_images) THEN json_extract(r.markdown_images,'$.pending') ELSE 1 END=1
+    ORDER BY r.id LIMIT 32`);
   while (db.open && databaseModule.getDatabase(name) === db && hasReplicaResources(db)) {
     const rows = select.all(after) as ClipRow[];
     if (!rows.length) break;

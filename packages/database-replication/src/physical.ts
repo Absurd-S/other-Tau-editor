@@ -4,7 +4,7 @@ import type Database from "better-sqlite3";
 import { randomUUID } from "./crypto";
 import { validateReplicaHierarchies } from "./hierarchy";
 import { validateReplicaSlotKeys } from "./slot-keys";
-import { validateReplicaUniqueKeys } from "./unique-keys";
+import { validateReplicaUniqueKeys, type ConstraintRows } from "./unique-keys";
 import {
   canonicalJson,
   nativeValue,
@@ -529,14 +529,16 @@ export function validationIssue(error: unknown): ValidationIssue {
 export function validateImplicitReferences(
   db: Database.Database,
   profile: ReplicationProfile,
-  tables?: ReadonlySet<string>,
-  changedRows?: ReadonlyMap<string, readonly (readonly SqlValue[])[]>
+  scope?: { tables: ReadonlySet<string>; rows: ConstraintRows; direct: ConstraintRows }
 ): void {
   if (!db.inTransaction)
-    return db.transaction(() => validateImplicitReferences(db, profile, tables, changedRows))();
-  validateReplicaHierarchies(db, profile, tables);
-  validateReplicaSlotKeys(db, profile, tables);
-  validateReplicaUniqueKeys(db, profile, tables);
+    return db.transaction(() => validateImplicitReferences(db, profile, scope))();
+  const tables = scope?.tables,
+    changedRows = scope?.rows;
+  const direct = scope && new Set(scope.direct.keys());
+  validateReplicaHierarchies(db, profile, direct, scope?.direct);
+  validateReplicaSlotKeys(db, profile, direct, scope?.direct);
+  validateReplicaUniqueKeys(db, profile, direct, scope?.direct);
   const targets = new Map<string, Database.Statement>(),
     relations = new Map<string, Database.Statement>(),
     verified = new Map<string, number>();

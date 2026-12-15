@@ -88,6 +88,7 @@ it("原查询保持旧数据，接收期间的新提交在进行中的读取完�
   const observer = new QueryObserver(client, {
     queryKey: ["facts"],
     initialData: "visible original",
+    meta: { replicaTables: ["related", "facts"] },
     queryFn: async () => {
       reads++;
       if (reads === 2)
@@ -120,10 +121,17 @@ it("原查询保持旧数据，接收期间的新提交在进行中的读取完�
       tables: ["facts"],
       diagnosticContext,
     };
+    client.setQueryData(["unclassified"], "prior");
+    notice({ ...committed, tables: ["unrelated"] });
+    await vi.waitFor(() =>
+      expect(client.getQueryState(["unclassified"])?.isInvalidated).toBe(true)
+    );
+    expect(reads).toBe(1);
     notice(committed);
     await vi.waitFor(() => expect(reads).toBe(2));
     expect(client.getQueryData(["facts"])).toBe("subscription recovered");
-    notice(committed);
+    notice({ ...committed, tables: ["related"] });
+    notice({ ...committed, tables: ["unrelated"] });
     if (!finish) throw new Error("pending native read absent");
     finish("earlier durable commit");
     await vi.waitFor(() => expect(client.getQueryData(["facts"])).toBe("latest durable commit"));

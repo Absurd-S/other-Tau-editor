@@ -82,7 +82,8 @@ vi.mock("../../main/modules/whiteboard-documents", () => ({
   },
 }));
 vi.mock("../../main/modules/pi-session-host", async () => {
-  const { installSessionProjection } = await import("../../main/modules/pi-session-files");
+  const { installSessionProjection } =
+    await import("../../main/modules/database-replication/session-projection");
   const { PiSessionAccess } = await import("../../main/modules/pi-session-access");
   const access = new PiSessionAccess();
   return {
@@ -636,9 +637,9 @@ it("跨日冷开只切换已生效的周期规则，刷新失败回滚后仍能�
           if (!projector) throw new Error("缺少周期任务投影");
           return {
             ...projector,
-            refreshDay() {
+            refreshDay(previous?: string) {
               if (!projector.refreshDay) throw new Error("缺少跨日刷新");
-              const tables = projector.refreshDay();
+              const tables = projector.refreshDay(previous);
               if (mode === "fail" || mode === "same") throw new Error("day-refresh");
               return tables;
             },

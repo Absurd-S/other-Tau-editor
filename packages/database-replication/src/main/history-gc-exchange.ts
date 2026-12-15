@@ -20,6 +20,7 @@ import { historyResourcePayloadHash, type HistoryResourceVersion } from "@tau/co
 import { decodeReplicaFactGcMark, type ReplicaFactGcMark } from "../fact-gc-mark";
 import { inspectReplicaHistoryGc } from "./history-gc-participant";
 import {
+  missingHistoryAncestors,
   restoreReplicaHistoryGcAncestors,
   hydrateReplicaHistoryGcPayloads,
   replicaHistoryPayloadEdges,
@@ -502,6 +503,29 @@ export function admitReplicaHistoryGcPublication(
   }
 }
 
+export function planHistoryGcRecovery(store: ReplicaStore, raw: unknown) {
+  const input = readObject(raw);
+  if (input.handler !== "history-payload@1" || !store.applyingMaintenance) return invalid();
+  const { mark } = verifyReplicaFactGcAuthorization(
+    input.authorization as ReplicaFactGcAuthorization,
+    store.configuration
+  );
+  const local = input.local === undefined ? undefined : readObject(input.local);
+  if (
+    local &&
+    (typeof local.complete !== "boolean" ||
+      !Array.isArray(local.versions) ||
+      local.versions.some(id => typeof id !== "string"))
+  )
+    return invalid();
+  return missingHistoryAncestors(
+    store,
+    mark.scope.schemaRevision,
+    local && { complete: local.complete === true, versions: local.versions as string[] },
+    mark.entries
+  );
+}
+
 /** 在所属规划副本中一并接纳与水合；外层短CAS提交后才公开效果。 */
 export async function acceptReplicaHistoryGc(
   store: ReplicaStore,
@@ -509,7 +533,8 @@ export async function acceptReplicaHistoryGc(
   frame: Uint8Array,
   schemaRevision: number,
   local?: Local,
-  originals?: ReplicaFactGcMark["entries"]
+  originals?: ReplicaFactGcMark["entries"],
+  validate?: () => Promise<void>
 ) {
   const contribution = local && { complete: local.complete, versions: [...local.versions] };
   const permission = verifyReplicaFactGcAuthorization(authorization, store.configuration);
@@ -524,30 +549,32 @@ export async function acceptReplicaHistoryGc(
     return invalid();
   validateEvent(store, permission, event);
   if (
-    inspectReplicaHistoryGc(store, authorization.plan, schemaRevision, contribution).phase ===
-    "absent"
+    permission.mark.handler !== "history-payload@1" ||
+    permission.mark.scope.checkpoint !== store.publicationCheckpointSource().header.id ||
+    replicaCollectionGcPhase(store, permission.id) === "absent"
   )
     return invalid();
   const status = await store.receive(Uint8Array.from(frame));
   if (status !== "known") return invalid();
-  return store.applyMaintenance(historyGcPublication(authorization, frame), () => {
-    store.reconcile();
-    const inspection = inspectReplicaHistoryGc(
-      store,
-      authorization.plan,
-      schemaRevision,
-      contribution
-    );
-    const restored = restoreReplicaHistoryGcAncestors(
-      store,
-      schemaRevision,
-      originals ?? permission.mark.entries,
-      contribution && {
-        complete: contribution.complete,
-        versions: [...contribution.versions, ...inspection.needed],
-      }
-    );
-    if (restored.pending.length) throw new Error("REPLICA_HISTORY_GC_ORIGINAL_UNAVAILABLE");
-    return { event: event.id, restored: restored.restored };
-  });
+  const request = { ...historyGcPublication(authorization, frame), local: contribution };
+  return store.applyMaintenance(
+    request,
+    recovery => {
+      if (permission.mark.scope.checkpoint !== store.publicationCheckpointSource().header.id)
+        return invalid();
+      const material = originals ?? permission.mark.entries;
+      const restored = recovery
+        ? hydrateReplicaHistoryGcPayloads(store, recovery, material)
+        : restoreReplicaHistoryGcAncestors(
+            store,
+            schemaRevision,
+            material,
+            contribution,
+            permission.mark.entries
+          );
+      if (restored.pending.length) throw new Error("REPLICA_HISTORY_GC_ORIGINAL_UNAVAILABLE");
+      return { event: event.id, restored: restored.restored };
+    },
+    validate
+  );
 }

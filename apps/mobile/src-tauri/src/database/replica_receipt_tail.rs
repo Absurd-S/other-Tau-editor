@@ -54,12 +54,7 @@ fn page_count(db: &Connection) -> Option<u32> {
         .ok()
 }
 
-fn page(db: &Connection, number: u32, size: usize) -> Option<Hash> {
-    let data = pages::block(db, size, number, 1).ok()?;
-    digest::digest(&SHA256, &data).as_ref().try_into().ok()
-}
-
-// 只读事务固定写前版本。它必须在业务 COMMIT 返回后立即释放，不能由文件写队列持有。
+// 只读事务固定写前版本。仅有界核验阶段可持有读者，文件写队列不持有 WAL。
 pub(crate) fn pin(db: &Connection, stamp: &str) -> Option<Pending> {
     let (anchor, revision) = ANCHORS.lock().ok()?.get(Path::new(db.path()?))?.clone();
     // 安装或队列转换已推进物化修订时，继续给旧锚点记页差没有收益。
@@ -100,7 +95,7 @@ pub(crate) fn pin(db: &Connection, stamp: &str) -> Option<Pending> {
     })
 }
 
-fn changed_pages(db: &Connection, size: usize, after: u32) -> Option<BTreeSet<u32>> {
+fn committed_frames(db: &Connection) -> Option<u32> {
     // NOOP 只取当前有效帧数，不执行检查点，也不替换 SQLite 的自动检查点回调。
     let (busy, frames): (i32, u32) = db
         .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
@@ -110,6 +105,10 @@ fn changed_pages(db: &Connection, size: usize, after: u32) -> Option<BTreeSet<u3
     if busy != 0 || frames == 0 {
         return None;
     }
+    Some(frames)
+}
+
+fn changed_pages(db: &Connection, size: usize, after: u32, frames: u32) -> Option<BTreeSet<u32>> {
     let mut wal = File::open(format!("{}-wal", db.path()?)).ok()?;
     let mut numbers = BTreeSet::new();
     for i in (0..frames).rev().take(MAX_FRAMES + 1) {
@@ -148,28 +147,39 @@ fn checksum(anchor: &Path, material: &str) -> Option<String> {
 type Write = Box<dyn FnOnce() + Send>;
 #[cfg(test)]
 pub(crate) fn flush() {
-    let (send, receive) = mpsc::channel();
-    writer()
-        .unwrap()
-        .send(Box::new(move || send.send(()).unwrap()))
-        .unwrap();
-    receive.recv().unwrap();
+    for queue in [reader(), writer()] {
+        let (send, receive) = mpsc::channel();
+        queue
+            .unwrap()
+            .send(Box::new(move || send.send(()).unwrap()))
+            .unwrap();
+        receive.recv().unwrap();
+    }
+}
+
+fn queue(name: &str, capacity: usize) -> Option<mpsc::SyncSender<Write>> {
+    let (sender, receiver) = mpsc::sync_channel::<Write>(capacity);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            for run in receiver {
+                run();
+            }
+        })
+        .ok()?;
+    Some(sender)
+}
+
+fn reader() -> Option<&'static mpsc::SyncSender<Write>> {
+    static READER: OnceLock<Option<mpsc::SyncSender<Write>>> = OnceLock::new();
+    READER
+        .get_or_init(|| queue("replica-evidence-reader", 2))
+        .as_ref()
 }
 fn writer() -> Option<&'static mpsc::SyncSender<Write>> {
     static WRITER: OnceLock<Option<mpsc::SyncSender<Write>>> = OnceLock::new();
     WRITER
-        .get_or_init(|| {
-            let (sender, receiver) = mpsc::sync_channel::<Write>(16);
-            std::thread::Builder::new()
-                .name("replica-page-evidence".into())
-                .spawn(move || {
-                    for write in receiver {
-                        write();
-                    }
-                })
-                .ok()?;
-            Some(sender)
-        })
+        .get_or_init(|| queue("replica-page-evidence", 16))
         .as_ref()
 }
 impl Pending {
@@ -182,7 +192,26 @@ impl Pending {
         if after < self.before || after - self.before > MAX_FRAMES as u32 {
             return None;
         }
-        let changed = changed_pages(db, self.size, after)?;
+        let frames = committed_frames(db)?;
+        verify_file(&self.old).ok()?;
+        verify_file(&current).ok()?;
+        verify_file(db).ok()?;
+        if replica_commit::token(db).ok()? != expected {
+            return None;
+        }
+        if let Some(stamp) = &self.first_write {
+            super::verified::after_first_write(&current, stamp);
+        }
+        // 先固定首尾读版本及提交边界。后续写入可以追加帧，不能改变本次取证的末帧。
+        reader()?
+            .try_send(Box::new(move || {
+                let _ = self.collect(current, batch, after, frames);
+            }))
+            .ok()
+    }
+
+    fn collect(self, current: Connection, batch: i64, after: u32, frames: u32) -> Option<()> {
+        let changed = changed_pages(&current, self.size, after, frames)?;
         if changed.len() * self.size > 1024 * 1024 {
             return None;
         }
@@ -193,24 +222,34 @@ impl Pending {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .ok()?;
+        // 前后页只保留摘要，写文件前必须释放两个快照。
         let mut changes = Changes::new();
-        for number in changed {
-            let prior = if number > self.before {
-                None
-            } else {
-                Some(page(&self.old, number, self.size)?)
-            };
-            changes.insert(number, (prior, page(&current, number, self.size)?));
-        }
+        pages::visit_numbers(
+            &current,
+            self.size,
+            changed.iter().copied(),
+            |number, bytes| {
+                let mut hash = [0; 32];
+                hash.copy_from_slice(digest::digest(&SHA256, bytes).as_ref());
+                changes.insert(number, (None, hash));
+            },
+        )
+        .ok()?;
+        pages::visit_numbers(
+            &self.old,
+            self.size,
+            changed.into_iter().take_while(|n| *n <= self.before),
+            |number, bytes| {
+                let mut hash = [0; 32];
+                hash.copy_from_slice(digest::digest(&SHA256, bytes).as_ref());
+                if let Some(change) = changes.get_mut(&number) {
+                    change.0 = Some(hash);
+                }
+            },
+        )
+        .ok()?;
         verify_file(&self.old).ok()?;
         verify_file(&current).ok()?;
-        verify_file(db).ok()?;
-        if replica_commit::token(db).ok()? != expected {
-            return None;
-        }
-        if let Some(stamp) = &self.first_write {
-            super::verified::after_first_write(&current, stamp);
-        }
         drop(current);
         drop(self.old);
         writer()?

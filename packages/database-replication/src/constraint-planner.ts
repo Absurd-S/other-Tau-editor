@@ -219,15 +219,11 @@ export class ReplicaConstraintPlanner {
         if (binding) addresses.push({ table: binding.ref.table, key: binding.local });
       }
       database.transaction(() => {
-        const scope = this.#validation.scope(
-            addresses,
-            this.verifiedPageMirror && addresses.length === dirty.size
-          ),
+        const complete = addresses.length === dirty.size;
+        const scope = complete ? this.#validation.scope(addresses, true) : undefined,
           tables = scope?.tables;
         const checkForeignKeys =
-          this.verifiedPageMirror &&
-          (!this.#initialized || current) &&
-          addresses.length === dirty.size
+          scope || (this.verifiedPageMirror && !this.#initialized && complete)
             ? preparePageForeignKeys(database, this.profile, addresses)
             : undefined;
         for (const key of dirty) {
@@ -290,7 +286,7 @@ export class ReplicaConstraintPlanner {
           });
         }
         const implicit = scope?.implicit();
-        validateImplicitReferences(database, this.profile, implicit?.tables, implicit?.rows);
+        validateImplicitReferences(database, this.profile, implicit);
         blobs.validateOwners(changedBlobs, (table, key) =>
           incomplete.has(localKey(table.name, [sqlValue(key)]))
         );

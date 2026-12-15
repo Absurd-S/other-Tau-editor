@@ -53,6 +53,28 @@ async function create(path: string, actor: string, checkpoint?: ReplicaCheckpoin
 }
 
 it.runIf(process.env.TAU_PUBLICATION_QUEUE_STRESS === "1")(
+  "同一正文的长等待链不在普通写入中截断封组，补齐后一次发布完整组",
+  async () => {
+    const source = await create(":memory:", "long-chain");
+    const versions = 96;
+    for (let i = 0; i < versions; i++)
+      source.write(db => db.prepare("UPDATE notes SET body=? WHERE id=1").run("body-" + i));
+    source.write(db => db.exec("UPDATE preparation_ready SET ready=1 WHERE note_id=1"));
+    expect(source.publications()).toEqual([]);
+    source.write(db => db.exec("INSERT INTO folders(title) VALUES('independent')"));
+    expect(source.publications().map(group => group.events)).toEqual([
+      ["long-chain#" + (versions + 1)],
+    ]);
+    expect(source.flushPublications().pending).toBe(false);
+    const group = source.publications().find(row => row.events.includes("long-chain#1"));
+    expect(new Set(group?.events)).toEqual(
+      new Set(Array.from({ length: versions }, (_, i) => "long-chain#" + (i + 1)))
+    );
+    source.assertOriginalReplay();
+  }
+);
+
+it.runIf(process.env.TAU_PUBLICATION_QUEUE_STRESS === "1")(
   "自动等待队列在复杂冷写、重开、回滚和封存故障后不漏传也不呈现中间正文",
   async () => {
     const directory = resolve(

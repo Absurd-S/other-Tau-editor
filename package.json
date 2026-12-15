@@ -8,7 +8,7 @@
     "check:whiteboard-boundaries": "node scripts/check-whiteboard-boundaries.mjs",
     "check:desktop-startup": "node scripts/check-desktop-startup-boundaries.mjs",
     "check:plugin-process-boundaries": "node scripts/check-plugin-process-boundaries.mjs",
-    "check:sync-performance": "cross-env TAU_PROJECT_PUBLICATION_BENCH=1 pnpm --filter desktop exec vitest run --silent=passed-only --config vitest.eval.config.ts --maxWorkers=1 --no-file-parallelism src-electron/eval/replication/project-publication-benchmark.eval.test.ts src-electron/eval/replication/inputs.eval.test.ts src-electron/eval/replication/event-window.eval.test.ts",
+    "check:sync-performance": "cross-env TAU_PROJECT_PUBLICATION_BENCH=1 TAU_REPLICA_BATCH_LARGE=1 TAU_CODEC_REFERENCE_STRESS=1 TAU_REPLAY_PRESSURE=1 TAU_CHAT_SESSION_PRESSURE=1 TAU_FIVE_LIBRARY_DELETE_STRESS=1 pnpm --filter desktop exec vitest run --silent=passed-only --config vitest.eval.config.ts --maxWorkers=1 --no-file-parallelism src-electron/eval/replication/replication-work.eval.test.ts src-electron/eval/replication/project-publication-benchmark.eval.test.ts src-electron/eval/replication/inputs.eval.test.ts src-electron/eval/replication/event-window.eval.test.ts src-electron/eval/replication/admission.eval.test.ts src-electron/eval/replication/codec-references.eval.test.ts src-electron/eval/replication/resource-input.eval.test.ts src-electron/eval/replication/main-retention-roots.eval.test.ts",
     "check:database-boundaries": "node scripts/check-database-boundaries.mjs",
     "check:docs": "node scripts/check-docs.mjs",
     "check:tests": "node scripts/check-tests.mjs",

@@ -1,4 +1,4 @@
-import { onReplicaTablesChanged } from "./replica-derived-events";
+import { onReplicaTablesChanged, replicaAccessOnly } from "./replica-derived-events";
 import type { DatabaseConnection } from "@/types/database-connection";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type {
@@ -39,6 +39,7 @@ import {
   executeDatabaseCommand,
   executeDatabaseCommandWithReads,
   prepareDatabaseCommand,
+  runDatabaseCommand,
 } from "./database-command";
 import { recoverLibraryDownload } from "../services/library-storage/sync-download";
 import EbookTable from "./tables/ebook";
@@ -343,23 +344,30 @@ class DatabaseModule implements Module {
   private databaseWriteCallbacks: Array<(dbName: string, eventName: string) => void> = [];
   private readonly operationCounts = new OperationCountsService(() => this.databases);
   private readonly replicaHost = new DesktopReplicaHost(
-    notice => {
-      broadcastDatabaseChange("database:replica-committed", notice.databaseName, { ...notice });
+    (notice, localBlobId) => {
+      broadcastDatabaseChange(
+        "database:replica-committed",
+        notice.databaseName,
+        { ...notice },
+        localBlobId
+      );
       const database = this.databases.get(notice.databaseName);
       if (
         database &&
-        notice.tables.some(table =>
-          [
-            "data_tables",
-            "data_table_views",
-            "data_table_queries",
-            "database_item",
-            "project",
-            "contents",
-            "content_documents",
-            "content_document_states",
-            ...Object.values(TABLE_CONTENT_LINK_TARGETS),
-          ].includes(table)
+        notice.tables.some(
+          table =>
+            (notice.reset || !replicaAccessOnly(table, notice.updates)) &&
+            [
+              "data_tables",
+              "data_table_views",
+              "data_table_queries",
+              "database_item",
+              "project",
+              "contents",
+              "content_documents",
+              "content_document_states",
+              ...Object.values(TABLE_CONTENT_LINK_TARGETS),
+            ].includes(table)
         )
       )
         this.notifyDatabaseWrite(notice.databaseName, DATA_TABLE_REPLICA_CHANGED_EVENT);
@@ -388,31 +396,33 @@ class DatabaseModule implements Module {
     });
     onReplicaTablesChanged(
       ["contents", "content_documents", "content_document_states", "content_document_blocks"],
-      async name => {
+      async (name, _tables, contentIds) => {
         const db = this.databases.get(name);
         if (!db?.open) return;
         const { getLocalContentRuntime } = await import("./content-runtime/composition");
         if (this.databases.get(name) === db && db.open)
-          await getLocalContentRuntime(name).refreshReplicaContent({ db, name });
+          await getLocalContentRuntime(name).refreshReplicaContent({ db, name }, contentIds);
       },
       // 已打开的正文在下一轮事件循环合并通知，仍串行核对会话、检查点及投影版本。
       0
     );
     onReplicaTablesChanged(
       ["whiteboard_documents", "whiteboard_document_pages", "white_board_contents"],
-      async name => {
+      async (name, _tables, _ids, documents) => {
         const db = this.databases.get(name);
         if (!db?.open) return;
         const { default: host } = await import("./whiteboard-documents");
         if (this.databases.get(name) !== db || !db.open) return;
         const boards = await host.forLibrary(name);
         if (this.databases.get(name) !== db || !db.open || !boards.sessions) return;
-        const failed = (await boards.sessions.refreshReplica(name)).filter(
+        const failed = (await boards.sessions.refreshReplica(name, documents)).filter(
           result => result.status === "failed"
         );
         if (failed.length)
           log.warn("[database-replication] 白板会话保留待处理输入", { documents: failed.length });
-      }
+      },
+      200,
+      "whiteboard_documents"
     );
   }
 
@@ -449,10 +459,10 @@ class DatabaseModule implements Module {
       host: this.replicaHost,
     };
   }
-  readReplicaDiagnostics(name: string, check: () => void) {
+  async readReplicaDiagnostics(name: string, check: () => void) {
     const context = this.replicaControlContext(name, check);
     context.check();
-    const result = this.replicaHost.diagnosticSummary(name, context.database);
+    const result = await this.replicaHost.diagnosticSummary(name, context.database);
     context.check();
     return result;
   }
@@ -536,11 +546,16 @@ class DatabaseModule implements Module {
     const local = this.localReplicaResources(name, check);
     return local.files.importFile(path, local.check);
   }
-  resolveReplicaResource(name: string, reference: string, check: () => void = () => undefined) {
+  resolveReplicaResource(
+    name: string,
+    reference: string,
+    check: () => void = () => undefined,
+    foreground = true
+  ) {
     if (this.replicaHost.includes(name, "resource_blobs"))
-      return this.replicaHost.resolveResource(name, reference, check);
+      return this.replicaHost.resolveResource(name, reference, check, foreground);
     const local = this.localReplicaResources(name, check);
-    return local.files.resolve(reference, local.check);
+    return local.files.resolve(reference, local.check, foreground);
   }
   private localReplicaResources(name: string, check: () => void) {
     const db = this.getDatabase(name);
@@ -1026,15 +1041,22 @@ class DatabaseModule implements Module {
     } catch (error) {
       log.error("[database] 回收待释放数据表失败:", error);
     }
-    // 旧版本曾按本机安装清单标记数据；资料库可能仍在其他设备使用。
-    database.transaction(() => {
+    // 旧版本按本机安装清单留下的标记不能作为删除资料的依据。
+    if (
       database
-        .prepare("UPDATE plugin_entities SET orphaned_time=NULL WHERE orphaned_time IS NOT NULL")
-        .run();
-      database
-        .prepare("UPDATE plugin_records SET orphaned_time=NULL WHERE orphaned_time IS NOT NULL")
-        .run();
-    })();
+        .prepare(`SELECT 1 WHERE
+      EXISTS(SELECT 1 FROM plugin_entities WHERE orphaned_time IS NOT NULL) OR
+      EXISTS(SELECT 1 FROM plugin_records WHERE orphaned_time IS NOT NULL)`)
+        .get()
+    )
+      database.transaction(() => {
+        database
+          .prepare("UPDATE plugin_entities SET orphaned_time=NULL WHERE orphaned_time IS NOT NULL")
+          .run();
+        database
+          .prepare("UPDATE plugin_records SET orphaned_time=NULL WHERE orphaned_time IS NOT NULL")
+          .run();
+      })();
     try {
       const purgedPages = WhiteboardContentTable.collectPendingReleases(database, {
         now: Date.now(),
@@ -1203,7 +1225,10 @@ class DatabaseModule implements Module {
             { allowLocalAfterRollback: true }
           );
           controller.signal.throwIfAborted();
-          const mergedChats = ChatSessionTable.mergeLegacyReadingScopes(managed);
+          const mergedChats = await ChatSessionTable.mergeLegacyReadingScopes(managed, () =>
+            controller.signal.throwIfAborted()
+          );
+          controller.signal.throwIfAborted();
           if (mergedChats > 0)
             log.info(`[database] 归并历史阅读对话至主对话: db=${name}, count=${mergedChats}`);
           bindContentWriteConnection(managed, name);
@@ -1602,9 +1627,7 @@ class DatabaseModule implements Module {
         const call = trackDatabaseCall("调用", dbName, eventName);
         try {
           const handler = this.eventAndHandlers[eventName];
-          const pending = prepareDatabaseCommand(db, handler);
-          if (pending) {
-            await pending;
+          const checkCommand = () => {
             this.assertCommandConnection(dbName, commandConnectionId);
             if (
               win.isDestroyed() ||
@@ -1615,6 +1638,11 @@ class DatabaseModule implements Module {
               (explicit === undefined && this.windowToDatabase.get(win.id) !== dbName)
             )
               throw new Error("DATABASE_CONNECTION_CHANGED: 资料库窗口已重新加载");
+          };
+          const pending = prepareDatabaseCommand(db, handler);
+          if (pending) {
+            await pending;
+            checkCommand();
           }
           const res = await withPerfTrace(
             perfTrace,
@@ -1625,24 +1653,26 @@ class DatabaseModule implements Module {
               webContentsId: sender.id,
             },
             () =>
-              libraryExecution.run(dbName, libraryRegistry.location(dbName).locationId, () => {
-                if (!readConnection)
-                  return executeDatabaseCommand(
+              libraryExecution.run(dbName, libraryRegistry.location(dbName).locationId, () =>
+                runDatabaseCommand(db, handler, checkCommand, () => {
+                  if (!readConnection)
+                    return executeDatabaseCommand(
+                      db,
+                      handler,
+                      db,
+                      ...args,
+                      createWindowCommandContext(win)
+                    );
+                  return executeDatabaseCommandWithReads(
                     db,
+                    readConnection,
                     handler,
                     db,
                     ...args,
                     createWindowCommandContext(win)
                   );
-                return executeDatabaseCommandWithReads(
-                  db,
-                  readConnection,
-                  handler,
-                  db,
-                  ...args,
-                  createWindowCommandContext(win)
-                );
-              })
+                })
+              )
           );
           const elapsedMs = call.done();
           withPerfTrace(

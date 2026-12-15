@@ -5,6 +5,18 @@ fn invalid() -> String {
     "REPLICA_JSON_INVALID".into()
 }
 
+// serde_json 直接输出转义片段，摘要路径无需再为大字符串分配整份 JSON。
+struct Sink<'a>(&'a mut dyn FnMut(&[u8]));
+impl std::io::Write for Sink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        (self.0)(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn write(value: &Value, output: &mut dyn FnMut(&[u8])) -> Result<(), String> {
     match value {
         Value::Number(number) => {
@@ -36,17 +48,13 @@ fn write(value: &Value, output: &mut dyn FnMut(&[u8])) -> Result<(), String> {
                 if index > 0 {
                     output(b",");
                 }
-                output(
-                    serde_json::to_string(key)
-                        .map_err(|_| invalid())?
-                        .as_bytes(),
-                );
+                serde_json::to_writer(Sink(output), key).map_err(|_| invalid())?;
                 output(b":");
                 write(&values[key], output)?;
             }
             output(b"}");
         }
-        _ => output(value.to_string().as_bytes()),
+        _ => serde_json::to_writer(Sink(output), value).map_err(|_| invalid())?,
     }
     Ok(())
 }

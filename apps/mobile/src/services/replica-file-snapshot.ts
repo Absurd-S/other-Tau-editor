@@ -19,7 +19,13 @@ type ReceiptPort = (
   expected: string,
   context: string,
   save?: string
-) => Promise<{ status: "saved" | "hit" | "miss" | "stale"; material?: string }>;
+) => Promise<{
+  status: "saved" | "hit" | "miss" | "stale";
+  material?: string;
+  bytes?: number;
+  fullScan?: boolean;
+  rootPages?: number;
+}>;
 const receiptPorts = new WeakMap<object, ReceiptPort>();
 const pageHints = new WeakMap<WasmReplicaRuntime, { scope: string; numbers: Set<number> }>();
 
@@ -42,6 +48,11 @@ function pageReadAhead(
   const blocks = new Map<number, readonly number[]>();
   const siblings = new Map<number, readonly number[]>();
   const visited = new Set<number>();
+  const span = Math.max(1, (16 * 1024) / pageSize);
+  let lastMiss = 0,
+    stride = 0,
+    repeated = 0,
+    contiguous = 0;
   const plan = () => {
     blocks.clear();
     const prior = [...numbers].filter(n => n <= pages);
@@ -62,6 +73,7 @@ function pageReadAhead(
   };
   return {
     accessed(number: number, bytes: Uint8Array) {
+      if (number === lastMiss + contiguous) contiguous++;
       remember(number);
       // 首次访问还没有提示。内部页只提供相邻子页号，所有数据仍由原租约按页返回。
       if ((bytes[0] !== 2 && bytes[0] !== 5) || visited.has(number) || visited.size >= 512) return;
@@ -88,7 +100,29 @@ function pageReadAhead(
     take(number: number, cached: (page: number) => boolean) {
       const hints = blocks.has(number) ? blocks : siblings;
       const block = hints.get(number);
-      if (!block) return;
+      // 不同表的短记录和长原件交错落页。只对反复出现的短跨度缺页合并散读。
+      const step = number - lastMiss;
+      repeated =
+        !block && lastMiss && step > span * 2 && contiguous <= span
+          ? step === stride
+            ? repeated + 1
+            : 1
+          : 0;
+      stride = step;
+      lastMiss = number;
+      contiguous = 0;
+      if (!block) {
+        if (repeated < 2) return;
+        const group: number[] = [];
+        for (let i = 0; i < 6 && group.length + span <= width; i++) {
+          const first = number + i * step;
+          if (first > pages) break;
+          for (let n = first; n < first + span && n <= pages; n++)
+            if (n === number || !cached(n)) group.push(n);
+        }
+        if (group.length > span) return group;
+        return;
+      }
       for (const n of block) hints.delete(n);
       return [number, ...block.filter(n => n !== number && !cached(n))];
     },
@@ -115,39 +149,47 @@ function pageReadAhead(
 
 // 同一会话只保留最新的已确认提交，摘要工作不占用规划队列。
 export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
-  const report = (reason: string, started: number) =>
+  const report = (reason: string, started: number, reply?: Awaited<ReturnType<ReceiptPort>>) =>
     diagnostics?.emit("plan", "summary", {
       step: "fact-receipt",
       role: "source",
       reason,
+      bytes: reply?.bytes,
+      count: reply?.rootPages,
       durationMs: Date.now() - started,
     });
   let queuedAt: number | undefined;
-  type Watermark = { token: string; settled: boolean };
+  type Watermark = { token: string; settled: boolean; context: string };
   let saved: Watermark | undefined;
   let pending: (Watermark & { run: () => Promise<void> }) | undefined;
   const covers = (prior: Watermark | undefined, next: Watermark) =>
-    prior?.token === next.token && (prior.settled || !next.settled);
+    prior?.token === next.token &&
+    prior.context === next.context &&
+    (prior.settled || !next.settled);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let writing = false;
   let lastStarted: number | undefined;
-  let requested = false;
+  let automaticAfter = 0;
+  let requested: "idle" | "suspend" | undefined;
   const arm = () => {
     clearTimeout(timer);
     if (pending && covers(saved, pending)) pending = undefined;
     if (!pending) {
       queuedAt = undefined;
-      requested = false;
+      requested = undefined;
       return;
     }
     if (writing) return;
-    if (requested) {
+    if (requested === "suspend" || (requested === "idle" && Date.now() >= automaticAfter)) {
       void saveLatest();
       return;
     }
     timer = setTimeout(
       saveLatest,
-      Math.min(saved ? 10000 : 1500, Math.max(0, 30000 - (Date.now() - (queuedAt ?? Date.now()))))
+      Math.max(
+        automaticAfter - Date.now(),
+        Math.min(saved ? 10000 : 1500, Math.max(0, 30000 - (Date.now() - (queuedAt ?? Date.now()))))
+      )
     );
   };
   async function saveLatest() {
@@ -155,12 +197,13 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
     if (!task || writing) return;
     pending = undefined;
     queuedAt = undefined;
-    requested = false;
+    requested = undefined;
     writing = true;
     lastStarted = Date.now();
     try {
       await task.run();
     } catch {
+      automaticAfter = Date.now() + 10000;
       report("receipt-error", lastStarted);
     } finally {
       writing = false;
@@ -172,10 +215,12 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
       // 连续推送不逐轮扫描主库，进入后台时优先提交最后一份已确认水位。
       if (
         !pending ||
-        (!suspending && lastStarted !== undefined && Date.now() - lastStarted < 10000)
+        (!suspending &&
+          (Date.now() < automaticAfter ||
+            (lastStarted !== undefined && Date.now() - lastStarted < 10000)))
       )
         return;
-      requested = true;
+      if (requested !== "suspend") requested = suspending ? "suspend" : "idle";
       arm();
     },
     async read(driver: ReplicaDriver, token: string, context: string) {
@@ -190,8 +235,8 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
         return reply.material;
       }
     },
-    accepted(token: string, settled: boolean) {
-      saved = { token, settled };
+    accepted(token: string, settled: boolean, context: string) {
+      saved = { token, settled, context };
     },
     schedule(
       driver: ReplicaDriver,
@@ -202,22 +247,26 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
     ) {
       // CAS 重试或捕获使用的写前分支也可能提交最后一笔。只有签发端口可共享，读取限原始租约。
       const port = receiptPorts.get(driver.pages?.lease ?? driver);
-      const next = { token, settled };
+      const next = { token, settled, context };
       if (!port || covers(saved, next)) return;
-      if (pending?.token === token && pending.settled && !settled) return;
-      const refresh = pending?.token !== token;
+      if (pending?.token === token && pending.context === context && pending.settled && !settled)
+        return;
+      const refresh = pending?.token !== token || pending.context !== context;
       queuedAt ??= Date.now();
       pending = {
-        token,
-        settled,
+        ...next,
         async run() {
           const started = Date.now();
           const material = encode();
           if (!material) return report("receipt-skipped", started);
-          if ((await port(token, context, material)).status === "saved") {
+          const reply = await port(token, context, material);
+          // 无法续算且实际扫描过大库时降低自动频率，挂起仍可立即签发最后一个水位。
+          if (reply.fullScan && (reply.bytes ?? 0) >= 64 * 1024 * 1024)
+            automaticAfter = Date.now() + 60000;
+          if (reply.status === "saved") {
             saved = next;
-            report("receipt-saved", started);
-          } else report("receipt-stale", started);
+            report("receipt-saved", started, reply);
+          } else report("receipt-stale", started, reply);
         },
       };
       if (refresh) arm();

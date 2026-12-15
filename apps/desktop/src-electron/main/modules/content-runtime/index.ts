@@ -327,8 +327,8 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
     return this.project(session);
   }
 
-  refreshReplicaContent(binding: ContentDatabase) {
-    return refreshReplicaContent(this, binding);
+  refreshReplicaContent(binding: ContentDatabase, ids?: ReadonlySet<number>) {
+    return refreshReplicaContent(this, binding, ids);
   }
 
   prepareContent(binding: ContentDatabase, contentId: number, check?: () => void) {

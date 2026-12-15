@@ -8,7 +8,10 @@
  * 一个项目一行（scope = project）；结项回顾覆盖生长回顾，已处理的状态照常继承。
  */
 
+import { isDeepStrictEqual } from "node:util";
 import type Database from "better-sqlite3";
+import ContentAiMetaTable from "./tables/content-ai-meta";
+import { prepareReplicaWrite } from "./database-replication/managed";
 import type { KnowledgeEndpoint, KnowledgeMark } from "@/types/knowledge-insights";
 import KnowledgeAiInsightsTable, {
   emptyResult,
@@ -84,29 +87,32 @@ export function projectTree(
     | { title: string; children: string | null; archived: number | null; update_time: number }
     | undefined;
   if (!project) return null;
-  const rows = mainDb
-    .prepare(
-      `SELECT p.id, p.title, p.children, p.content_id, p.ref_type, p.ref_id,
+  const read = mainDb.prepare<
+    [number, number],
+    {
+      id: number;
+      title: string;
+      children: string | null;
+      content_id: number | null;
+      ref_type: string | null;
+      ref_id: number | null;
+      update_time: number;
+    }
+  >(`SELECT p.id, p.title, p.children, p.content_id, p.ref_type, p.ref_id,
               MAX(p.update_time, COALESCE(c.update_time, 0)) AS update_time
-       FROM project_item p LEFT JOIN content_snapshots c ON c.id = p.content_id
-       WHERE EXISTS (SELECT 1 FROM json_each(p.projects) WHERE value = ?)`
-    )
-    .all(projectId) as Array<{
-    id: number;
-    title: string;
-    children: string | null;
-    content_id: number | null;
-    ref_type: string | null;
-    ref_id: number | null;
-    update_time: number;
-  }>;
-  const byId = new Map(rows.map(row => [row.id, row]));
+       FROM project_item p LEFT JOIN contents c ON c.id = p.content_id
+       WHERE p.id=? AND EXISTS (SELECT 1 FROM json_each(p.projects) WHERE value = ?)`);
   const items: TreeItem[] = [];
   const seen = new Set<number>();
-  const walk = (id: number, depth: number, root: number) => {
-    const row = byId.get(id);
-    if (!row || seen.has(id)) return;
+  const stack = parseIds(project.children)
+    .reverse()
+    .map(id => ({ id, depth: 0, root: id }));
+  for (let current = stack.pop(); current; current = stack.pop()) {
+    const { id, depth, root } = current;
+    if (seen.has(id)) continue;
     seen.add(id);
+    const row = read.get(id, projectId);
+    if (!row) continue;
     const ref =
       (row.ref_type === "card" || row.ref_type === "article") && row.ref_id
         ? { kind: row.ref_type as "card" | "article", id: row.ref_id }
@@ -120,9 +126,9 @@ export function projectTree(
       ref,
       updateTime: row.update_time,
     });
-    for (const child of parseIds(row.children)) walk(child, depth + 1, root);
-  };
-  for (const id of parseIds(project.children)) walk(id, 0, id);
+    for (const child of parseIds(row.children).reverse())
+      stack.push({ id: child, depth: depth + 1, root });
+  }
   return {
     title: project.title,
     archived: Boolean(project.archived),
@@ -387,11 +393,22 @@ export async function reviewProject(
       candidates: homes.length,
     };
   }
+  const preparation = prepareReplicaWrite(ctx.mainDb);
+  if (preparation) await preparation;
   signal?.throwIfAborted();
   ctx.assertCurrent();
+  const members = projectSnapshot(ctx, tree.items);
+  const metas = ContentAiMetaTable.getMany(
+    ctx.mainDb,
+    members.map(([id]) => id)
+  );
+  if (
+    !isDeepStrictEqual(projectTree(ctx.mainDb, projectId), tree) ||
+    members.some(([id]) => !isDeepStrictEqual(metas.get(id)?.meta, ctx.metas.get(id)?.meta))
+  )
+    throw new DOMException("项目回顾输入已变化", "AbortError");
   const latest = KnowledgeAiInsightsTable.getProject(ctx.mainDb, projectId);
-  if (latest?.id !== row?.id || latest?.updateTime !== row?.updateTime)
-    throw new DOMException("项目回顾已变化", "AbortError");
+  if (!isDeepStrictEqual(latest, row)) throw new DOMException("项目回顾已变化", "AbortError");
   return KnowledgeAiInsightsTable.save(
     ctx.mainDb,
     {
@@ -399,7 +416,7 @@ export async function reviewProject(
       parentId: null,
       projectId,
       label: tree.title,
-      members: projectSnapshot(ctx, tree.items),
+      members,
       overview: { overview: result.lead, shift: "", kind },
       result,
       increments: 0,

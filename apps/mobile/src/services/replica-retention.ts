@@ -35,9 +35,10 @@ export async function prepareMobileReplicaRetention(
     valid: async () => false,
     close: async () => {},
   });
-  const pins = await ports.pins(),
-    live = await ports.live();
-  if (pins.stamp !== expected) return waiting();
+  const pins = await ports.pins();
+  if (!pins.complete || pins.stamp !== expected) return waiting();
+  const live = await ports.live();
+  if (!live.complete || !live.stamp) return waiting();
   const opened = await observeMobileReplicaFileSnapshot(
     scope,
     "retention",

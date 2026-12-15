@@ -2,12 +2,14 @@
  * 笔记元信息队列（KL-053 / KL-054 / KL-055）：为卡片、文章、项目文档的正文生成 AI 元信息，写进主库 content_ai_meta。
  *
  * - 功能槽 contentMetadata 配上即处理全部、清空即停止；没有其他开关，进度只在设置页显示。
- * - 连库对账：清孤儿行，找出没有元信息、结构版本过低、或正文在上次生成 / 核对之后改过的正文，按更新时间倒序处理。
+ * - 连库对账：清孤儿行，找出没有元信息、结构版本过低、或正文在上次生成之后改过的正文，按更新时间倒序处理。
  * - 增量：正文写入总线触发，静置 IDLE_MS 后再判断；协作投影每秒都发事件，这里只记最后写入时间。
- * - 正文改过不等于重算：纯文本 MinHash 相似度低于阈值才调模型，否则只记核对时间（标题稳定）。
+ * - 正文改过不等于重算：纯文本 MinHash 相似度低于阈值才调模型，否则在索引库记下核对依据。
  * - 串行、每次一份；切库或换槽作废进行中的一轮；单份失败重试 2 次后跳过并记入 index_meta，下次连库再试。
  */
 
+import { createHash } from "node:crypto";
+import { prepareReplicaWrite } from "./database-replication/managed";
 import { createScopedModelTaskIdentity } from "@tau/ai/model-request";
 import type Database from "better-sqlite3";
 import { ipcMain } from "electron";
@@ -37,6 +39,7 @@ import { resolveUsageSlot, type LlmRef, type SettingForLlmSlots } from "./llm-us
 import ContentAiMetaTable, {
   CONTENT_AI_META_CHANGED_EVENT,
   CONTENT_AI_META_SCHEMA_VER,
+  type ContentAiMeta,
   contentTitles,
 } from "./tables/content-ai-meta";
 import ContentTable from "./tables/content";
@@ -57,13 +60,16 @@ const KIND_BY_RANK: ContentAiKind[] = ["card", "article", "project-item"];
 const EMPTY_META = { title: "", summary: "", concepts: [], claims: [] };
 
 /** 范围：卡片、未删文章、项目文档的正文；共用正文按 卡片 > 文章 > 项目文档 取一种身份 */
-const SCOPE_SQL = `
+const scopeSql = (subset: boolean) => {
+  const filter = subset ? " AND content_id IN (SELECT value FROM json_each(@ids))" : "";
+  return `
   SELECT content_id, MIN(rank) AS rank FROM (
-    SELECT content_id, 0 AS rank FROM cards WHERE content_id IS NOT NULL
-    UNION ALL SELECT content_id, 1 FROM articles WHERE is_delete = 0 AND content_id IS NOT NULL
+    SELECT content_id, 0 AS rank FROM cards WHERE content_id IS NOT NULL${filter}
+    UNION ALL SELECT content_id, 1 FROM articles WHERE is_delete = 0 AND content_id IS NOT NULL${filter}
     UNION ALL SELECT content_id, 2 FROM project_item
-      WHERE project_item_type = 'document' AND content_id IS NOT NULL
+      WHERE project_item_type = 'document' AND content_id IS NOT NULL${filter}
   ) GROUP BY content_id`;
+};
 
 interface Candidate {
   id: number;
@@ -102,27 +108,17 @@ interface FailureRecord {
 
 const yieldToEventLoop = () => new Promise<void>(resolve => setImmediate(resolve));
 
-/** 全部候选及其元信息状态（不读正文，2 万份也是一次查询） */
-export function listCandidates(mainDb: Database.Database, ids?: number[]): Candidate[] {
-  const select = `SELECT ct.id, ct.update_time AS updateTime, ct.count, s.rank,
+function listCandidates(mainDb: Database.Database, ids: number[]): Candidate[] {
+  if (!ids.length) return [];
+  const select = mainDb.prepare(`SELECT ct.id, ct.update_time AS updateTime, ct.count, s.rank,
       m.schema_ver AS schemaVer, m.update_time AS metaTime
-    FROM (${SCOPE_SQL}) s JOIN content_snapshots ct ON ct.id = s.content_id
+    FROM (${scopeSql(true)}) s JOIN contents ct ON ct.id = s.content_id
     LEFT JOIN content_ai_meta m ON m.content_id = ct.id
-    WHERE ct.count > 0`;
-  if (!ids) return mainDb.prepare(select).all() as Candidate[];
-  const result: Candidate[] = [];
-  for (let start = 0; start < ids.length; start += 500) {
-    const batch = ids.slice(start, start + 500);
-    result.push(
-      ...(mainDb
-        .prepare(`${select} AND ct.id IN (${batch.map(() => "?").join(",")})`)
-        .all(...batch) as Candidate[])
-    );
-  }
-  return result;
+    WHERE ct.count > 0`);
+  return select.all({ ids: JSON.stringify(ids) }) as Candidate[];
 }
 
-/** 需要处理：没有元信息、结构版本过低，或正文在上次生成 / 核对之后改过 */
+/** 没有元信息、结构版本过低或正文在生成后改过，才检查本机依据。 */
 export const needsWork = (candidate: Candidate) =>
   candidate.metaTime === null ||
   (candidate.schemaVer ?? 0) < CONTENT_AI_META_SCHEMA_VER ||
@@ -133,12 +129,12 @@ export function computeContentAiStatus(
   configured: boolean,
   running: boolean
 ): ContentAiStatus {
-  const candidates = listCandidates(mainDb);
-  let processed = 0;
-  for (const candidate of candidates) {
-    if (candidate.metaTime !== null) processed++;
-  }
-  return { configured, running, total: candidates.length, processed };
+  const { total, processed } = mainDb
+    .prepare(`SELECT count(*) AS total,count(m.update_time) AS processed
+    FROM (${scopeSql(false)}) s JOIN contents ct ON ct.id = s.content_id
+    LEFT JOIN content_ai_meta m ON m.content_id = ct.id WHERE ct.count>0`)
+    .get() as { total: number; processed: number };
+  return { configured, running, total, processed };
 }
 
 function documentTitle(mainDb: Database.Database, kind: ContentAiKind, contentId: number): string {
@@ -258,6 +254,34 @@ export class ContentAiQueue {
     return generation !== this.generation || !mainDb.open;
   }
 
+  private async *candidates(mainDb: Database.Database, generation: number, ids?: number[]) {
+    const tasks = (keys: number[]) =>
+      listCandidates(mainDb, keys)
+        .filter(needsWork)
+        .sort((a, b) => b.updateTime - a.updateTime || b.id - a.id);
+    if (ids) {
+      yield* tasks(ids);
+      return;
+    }
+    // 同钟正文可能横跨多页。显式分两段走更新时间和 rowid，避免反复跳过同钟前缀。
+    const first = mainDb.prepare(
+      "SELECT id, update_time FROM contents ORDER BY update_time DESC,id DESC LIMIT 128"
+    );
+    const next =
+      mainDb.prepare(`SELECT id,update_time FROM contents WHERE update_time=@update_time AND id<@id
+      UNION ALL SELECT id,update_time FROM contents WHERE update_time<@update_time
+      ORDER BY update_time DESC,id DESC LIMIT 128`);
+    type Cursor = { id: number; update_time: number };
+    let after: Cursor | undefined;
+    while (!this.isStale(generation, mainDb)) {
+      const page = (after ? next.all(after) : first.all()) as Cursor[];
+      yield* tasks(page.map(row => row.id));
+      if (page.length < 128) return;
+      after = page.at(-1);
+      await yieldToEventLoop();
+    }
+  }
+
   /** ids 缺省为整库对账；给定时只判断这些正文 */
   private async runRound(dbName: string, generation: number, ids?: number[]) {
     const slot = this.slot;
@@ -267,29 +291,41 @@ export class ContentAiQueue {
     const { mainDb, indexDb } = dbs;
     const startedAt = this.deps.now();
     if (!ids) {
-      const removed = ContentAiMetaTable.removeOrphans(mainDb);
+      let removed = 0;
+      let after: number | undefined;
+      do {
+        if (this.isStale(generation, mainDb)) return;
+        const page = ContentAiMetaTable.orphanPage(mainDb, after);
+        if (page.ids.length) {
+          const preparation = prepareReplicaWrite(mainDb);
+          if (preparation) await preparation;
+          if (this.isStale(generation, mainDb)) return;
+          removed += ContentAiMetaTable.removeOrphans(mainDb, page.ids);
+        }
+        after = page.after;
+        if (after !== undefined) await yieldToEventLoop();
+      } while (after !== undefined);
       if (removed) log.info(`[ContentAiQueue] 清理孤儿元信息 ${removed} 行`);
     }
-    const tasks = listCandidates(mainDb, ids)
-      .filter(needsWork)
-      .sort((a, b) => b.updateTime - a.updateTime);
-    if (!tasks.length) return;
-
+    const handled: number[] = [];
     const abort = new AbortController();
     this.abort = abort;
-    this.running = true;
-    this.requestNotify(dbName);
     const counts: Record<Outcome, number> = { generated: 0, checked: 0, skipped: 0, failed: 0 };
     let consecutiveFailures = 0;
     let stopped = false;
     const failures = new Map<number, FailureRecord>();
     try {
-      for (const task of tasks) {
+      for await (const task of this.candidates(mainDb, generation, ids)) {
         if (this.isStale(generation, mainDb)) {
           stopped = true;
           break;
         }
-        const result = await this.processOne(mainDb, task, slot, generation, abort.signal);
+        if (!this.running) {
+          this.running = true;
+          this.requestNotify(dbName);
+        }
+        const result = await this.processOne(mainDb, indexDb, task, slot, generation, abort.signal);
+        handled.push(task.id);
         counts[result.outcome]++;
         if (result.outcome === "failed") {
           failures.set(task.id, { contentId: task.id, error: result.error, at: this.deps.now() });
@@ -308,54 +344,129 @@ export class ContentAiQueue {
       }
     } finally {
       if (this.abort === abort) this.abort = null;
-      this.running = false;
-      this.requestNotify(dbName);
+      if (this.running) {
+        this.running = false;
+        this.requestNotify(dbName);
+      }
     }
+    if (!handled.length) return;
     if (indexDb?.open && generation === this.generation) {
-      this.recordFailures(
-        indexDb,
-        failures,
-        tasks.map(task => task.id)
-      );
+      this.recordFailures(indexDb, failures, handled);
     }
     log.info(
-      `[ContentAiQueue] ${ids ? "增量" : "对账"} db=${dbName} tasks=${tasks.length} generated=${counts.generated} checked=${counts.checked} skipped=${counts.skipped} failed=${counts.failed} stopped=${stopped} elapsedMs=${this.deps.now() - startedAt}`
+      `[ContentAiQueue] ${ids ? "增量" : "对账"} db=${dbName} tasks=${handled.length} generated=${counts.generated} checked=${counts.checked} skipped=${counts.skipped} failed=${counts.failed} stopped=${stopped} elapsedMs=${this.deps.now() - startedAt}`
     );
   }
 
   private async processOne(
     mainDb: Database.Database,
+    indexDb: Database.Database | null,
     task: Candidate,
     slot: LlmRef,
     generation: number,
     signal: AbortSignal
   ): Promise<{ outcome: Exclude<Outcome, "failed"> } | { outcome: "failed"; error: string }> {
+    const current = listCandidates(mainDb, [task.id])[0];
+    if (!current || !needsWork(current)) return { outcome: "skipped" };
     const content = ContentTable.getContentById(mainDb, task.id);
     if (!content) return { outcome: "skipped" };
-    const kind = KIND_BY_RANK[task.rank] ?? "card";
+    const kind = KIND_BY_RANK[current.rank] ?? "card";
     const body = content.content as Descendant[];
-    const userPrompt = buildContentAiUserPrompt({
-      kind,
-      title: documentTitle(mainDb, kind, task.id),
-      content: body,
-    });
-    const digest = textDigest(contentPlainText(body));
+    const title = documentTitle(mainDb, kind, task.id);
+    const text = contentPlainText(body);
+    const existing = ContentAiMetaTable.get(mainDb, task.id);
+    const receiptKey = "content_ai_check:" + task.id;
+    const signature =
+      existing &&
+      createHash("sha256")
+        .update(
+          JSON.stringify([
+            CONTENT_AI_META_SCHEMA_VER,
+            DIGEST_RECOMPUTE_THRESHOLD,
+            content.createTime,
+            kind,
+            title,
+            existing,
+          ])
+        )
+        .update(text)
+        .digest("hex");
+    if (
+      signature &&
+      indexDb?.open &&
+      indexDb.prepare("SELECT 1 FROM index_meta WHERE key=? AND value=?").get(receiptKey, signature)
+    )
+      return { outcome: "checked" };
+    const userPrompt = buildContentAiUserPrompt({ kind, title, content: body });
+    const digest = textDigest(text);
+    const remember = () => {
+      if (signature && indexDb?.open)
+        indexDb
+          .prepare(`INSERT INTO index_meta(key,value,updated_at) VALUES(?,?,?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+          WHERE index_meta.value IS NOT excluded.value`)
+          .run(receiptKey, signature, this.deps.now());
+    };
+    const stillCurrent = () => {
+      if (this.isStale(generation, mainDb)) return false;
+      const next = listCandidates(mainDb, [task.id])[0];
+      if (
+        !next ||
+        next.rank !== current.rank ||
+        !needsWork(next) ||
+        JSON.stringify(ContentAiMetaTable.get(mainDb, task.id)) !== JSON.stringify(existing)
+      )
+        return false;
+      const latest = ContentTable.getContentById(mainDb, task.id);
+      return (
+        latest &&
+        latest.createTime === content.createTime &&
+        latest.updateTime === content.updateTime &&
+        latest.revision === content.revision &&
+        documentTitle(mainDb, kind, task.id) === title &&
+        contentPlainText(latest.content) === text &&
+        (kind === "card" ||
+          buildContentAiUserPrompt({ kind, title, content: latest.content }) === userPrompt)
+      );
+    };
+    const install = async (meta: ContentAiMeta, model: string) => {
+      const pending = prepareReplicaWrite(mainDb);
+      if (pending) await pending;
+      if (this.isStale(generation, mainDb)) return false;
+      const version = mainDb.pragma("data_version", { simple: true });
+      if (!stillCurrent()) return false;
+      // 大正文在锁外比较，取得写锁时仍须拒绝另一连接抢先提交的结果。
+      return mainDb
+        .transaction(() => {
+          if (version !== mainDb.pragma("data_version", { simple: true })) return false;
+          ContentAiMetaTable.upsert(
+            mainDb,
+            { contentId: task.id, textDigest: digest, meta, model },
+            this.deps.now()
+          );
+          return true;
+        })
+        .immediate();
+    };
     if (!userPrompt) {
       // 没有文字（只有图片等）：记一行空元信息，进度能走满；之后加了文字，指纹相似度为 0 会重算
-      ContentAiMetaTable.upsert(
-        mainDb,
-        { contentId: task.id, textDigest: digest, meta: EMPTY_META, model: "" },
-        this.deps.now()
-      );
-      return { outcome: "checked" };
+      if (
+        existing?.schemaVer === CONTENT_AI_META_SCHEMA_VER &&
+        existing.textDigest === digest &&
+        existing.model === "" &&
+        JSON.stringify(existing.meta) === JSON.stringify(EMPTY_META)
+      ) {
+        remember();
+        return { outcome: "checked" };
+      }
+      return { outcome: (await install(EMPTY_META, "")) ? "checked" : "skipped" };
     }
-    const existing = ContentAiMetaTable.get(mainDb, task.id);
     if (
       existing &&
       existing.schemaVer >= CONTENT_AI_META_SCHEMA_VER &&
       digestSimilarity(existing.textDigest, digest) >= DIGEST_RECOMPUTE_THRESHOLD
     ) {
-      ContentAiMetaTable.touch(mainDb, task.id, this.deps.now());
+      remember();
       return { outcome: "checked" };
     }
 
@@ -366,7 +477,7 @@ export class ContentAiQueue {
       String(task.id),
     ]);
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      if (this.isStale(generation, mainDb)) return { outcome: "skipped" };
+      if (!stillCurrent()) return { outcome: "skipped" };
       const result = await this.deps.complete(
         {
           providerId: slot.providerId,
@@ -382,17 +493,8 @@ export class ContentAiQueue {
       if (this.isStale(generation, mainDb)) return { outcome: "skipped" };
       const meta = result.ok && !result.error ? parseContentAiOutput(result.text) : null;
       if (meta) {
-        ContentAiMetaTable.upsert(
-          mainDb,
-          {
-            contentId: task.id,
-            textDigest: digest,
-            meta,
-            model: `${slot.providerId}/${slot.modelId}`,
-          },
-          this.deps.now()
-        );
-        return { outcome: "generated" };
+        const saved = await install(meta, `${slot.providerId}/${slot.modelId}`);
+        return { outcome: saved ? "generated" : "skipped" };
       }
       lastError = result.error || (result.ok ? "输出无法解析" : "模型请求失败");
       log.warn(`[ContentAiQueue] content=${task.id} 第 ${attempt} 次失败：${lastError}`);

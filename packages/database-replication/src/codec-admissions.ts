@@ -1,5 +1,7 @@
 import { isReplicaBytes, Buffer } from "./bytes";
 import type Database from "better-sqlite3";
+import { replicaWork } from "./diagnostics";
+import { createHash } from "./crypto";
 import { LocalRows, type LocalRowsOptions } from "./local-rows";
 import {
   canonicalJson,
@@ -19,10 +21,40 @@ import {
   type AdmissionRead,
 } from "./codec-admission-memo";
 
-const updatedColumns = Symbol("replica-updated-columns");
+// 超出回执预算时只保留不命中的证明。命中必须回查，不能据此认可某一条引用。
+const filterBytes = 8192;
+const maxIndexBytes = 8 * 1024 * 1024;
+function entryBytes(key: string, reads: ReadonlySet<string>) {
+  let bytes = 256 + 4 * key.length;
+  for (const read of reads) bytes += 192 + 2 * read.length;
+  return bytes;
+}
+function readBits(key: string) {
+  const hash = createHash("sha256").update(key).digest("hex");
+  return [0, 4, 8].map(offset => Number.parseInt(hash.slice(offset, offset + 4), 16));
+}
+function rememberRead(bits: Uint8Array, key: string) {
+  for (const i of readBits(key)) bits[i >>> 3] |= 1 << (i & 7);
+}
+interface AdmissionRange {
+  start: readonly SqlValue[];
+  end: readonly SqlValue[];
+  bits: Uint8Array;
+}
+type AdmissionRanges = Map<string, AdmissionRange[] | null>;
+type PriorReads = ReadonlySet<string> | Uint8Array;
+function mayRead(prior: PriorReads, key: string) {
+  return isReplicaBytes(prior)
+    ? readBits(key).every(i => prior[i >>> 3] & (1 << (i & 7)))
+    : prior.has(key);
+}
+
+const inserted = Symbol("replica-inserted");
+export const updatedColumns = Symbol("replica-updated-columns");
 export interface ReplicaRowAddress {
   readonly table: string;
   readonly key: readonly SqlValue[];
+  readonly [inserted]?: true;
   readonly [updatedColumns]?: ReadonlySet<string>;
 }
 export type ReplicaAdmissionRead = (input: {
@@ -69,6 +101,9 @@ export function codecAdmissionChanges(
             {
               table: table.name,
               key: key.map(value => sqlValue(value as NativeScalar)),
+              ...(change.operation === "insert" && !change.retained
+                ? { [inserted]: true as const }
+                : {}),
               ...(updated ? { [updatedColumns]: updated } : {}),
             },
           ];
@@ -82,9 +117,11 @@ export class CodecRowAdmissions {
   private readonly checks = new Map<string, { address: ReplicaRowAddress; reads: Set<string> }>();
   private readonly dependents = new Map<string, Set<string>>();
   private initialized = false;
+  private retained = 0;
   private shared?: { current: ReturnType<CodecRowAdmissions["snapshot"]> };
   private readonly unindexed = new Set<string>();
-  private readonly priorReads = new Map<string, ReadonlySet<string>>();
+  private readonly ranges: AdmissionRanges = new Map();
+  private readonly priorReads = new Map<string, PriorReads>();
   private readonly validators: Map<string, NonNullable<ReplicaCodecs[string]["rowValidation"]>[]>;
   private readonly readStatements = new Map<string, Database.Statement>();
   constructor(
@@ -121,6 +158,10 @@ export class CodecRowAdmissions {
       ])
     );
   }
+  hasVariantLookup(owner: string, column: string) {
+    const rules = this.validators.get(owner);
+    return rules?.length === 1 && rules[0]?.readVariants?.lookup?.key === column;
+  }
   ownerKeys(
     owner: string,
     targets?: ReadonlySet<string>,
@@ -137,13 +178,24 @@ export class CodecRowAdmissions {
       .map(([kind]) => kind);
     if (!kinds.length) return;
     const columns = table.primaryKey.map(q);
+    const select = `SELECT ${columns.join(",")} FROM ${q(owner)} WHERE ${columns[0]} IN (${kinds.map(() => "?").join(",")})${match ? ` AND ${q(match.column)} IS ?` : ""}`;
+    const parameters = [...kinds, ...(match ? [bound(match.value)] : [])];
+    // 逻辑回放须查齐已退役生命期，物理行准入则只读取仍在使用的身份。
+    if (match && variants.lookup?.key === match.column) {
+      const inactive = q(variants.lookup.inactive);
+      return this.db
+        .prepare(
+          `${select} AND ${inactive} IS NULL UNION ALL ${select} AND ${inactive} IS NOT NULL`
+        )
+        .safeIntegers(true)
+        .raw()
+        .all(...parameters, ...parameters) as NativeScalar[][];
+    }
     return this.db
-      .prepare(
-        `SELECT ${columns.join(",")} FROM ${q(owner)} WHERE ${columns[0]} IN (${kinds.map(() => "?").join(",")})${match ? ` AND ${q(match.column)} IS ?` : ""}`
-      )
+      .prepare(select)
       .safeIntegers(true)
       .raw()
-      .all(...kinds, ...(match ? [bound(match.value)] : [])) as NativeScalar[][];
+      .all(...parameters) as NativeScalar[][];
   }
   // 冷开没有内存反向索引。只在校验器能精确描述全部读取方时缩小扫描。
   private affectedOwners(owner: string, changes: readonly ReplicaRowAddress[]) {
@@ -155,7 +207,6 @@ export class CodecRowAdmissions {
     const table = this.profile.tables.find(t => t.name === owner)!;
     const columns = table.primaryKey.map(q).join(",");
     if (readVariants?.lookup) {
-      if (changed.length > 64) return;
       const { key, inactive } = readVariants.lookup;
       const statement = this.db
         .prepare(
@@ -176,73 +227,66 @@ export class CodecRowAdmissions {
     if (!target || target.primaryKey.length !== 1) return;
     const name = q(target.name),
       key = q(target.primaryKey[0]);
-    const partition = q(readChain.partition),
-      previous = q(readChain.previous);
+    const previous = q(readChain.previous);
+    const type = target.columns.find(c => c.name === target.primaryKey[0])?.type.toUpperCase();
     if (
       !target.columns.some(c => c.name === readChain.partition) ||
-      !target.columns.some(c => c.name === readChain.previous)
+      !target.columns.some(c => c.name === readChain.previous) ||
+      (type !== "TEXT" && type !== "INTEGER")
     )
       return;
-    const group = this.db
-      .prepare(`SELECT ${partition} FROM ${name} WHERE ${key}=?`)
+    // 沿前驱键反查，不依赖写后的分区。原件删除或换分区时也要找到旧后继。
+    const roots = new Set<string>();
+    for (const address of changed) {
+      const value = address.key[0];
+      if (value.kind !== "integer" && value.kind !== "text") return;
+      if (value.kind.toUpperCase() !== type || value.value.includes("\0")) return;
+      roots.add(value.value);
+    }
+    return this.db
+      .prepare(`
+        WITH RECURSIVE affected(id) AS (
+          SELECT CAST(value AS ${type}) FROM json_each(?)
+          UNION SELECT v.${key} FROM affected a CROSS JOIN ${name} v ON v.${previous}=a.id
+        )
+        SELECT ${columns} FROM ${q(owner)} WHERE ${columns} IN (SELECT id FROM affected)
+      `)
       .safeIntegers(true)
-      .pluck();
-    const roots = new Map<NativeScalar, NativeScalar[]>();
-    for (const row of changed) {
-      const value = bound(row.key[0]);
-      const id = group.get(value) as NativeScalar | undefined;
-      // 删除或无法解析的旧键可能还有读取方，必须退回完整依赖核验。
-      if (id == null) return;
-      const keys = roots.get(id) ?? [];
-      keys.push(value);
-      roots.set(id, keys);
-    }
-    // 同一历史链的多个祖先共用后继遍历，参数分批不能截断跨批依赖。
-    const result: NativeScalar[][] = [];
-    for (const [id, keys] of roots) {
-      for (let start = 0; start < keys.length; start += 64) {
-        const batch = keys.slice(start, start + 64);
-        const descendants = this.db
-          .prepare(`
-          WITH RECURSIVE affected(id) AS (
-            VALUES ${batch.map(() => "(?)").join(",")}
-            UNION SELECT v.${key} FROM ${name} v JOIN affected a ON v.${previous}=a.id WHERE v.${partition}=?
-          )
-          SELECT ${columns} FROM ${q(owner)} WHERE ${columns} IN (SELECT id FROM affected)
-        `)
-          .safeIntegers(true)
-          .raw();
-        for (const address of descendants.iterate(...batch, id))
-          result.push(address as NativeScalar[]);
-      }
-    }
-    return result;
+      .raw()
+      .iterate(JSON.stringify([...roots])) as Iterable<NativeScalar[]>;
   }
-  private read(address: ReplicaRowAddress) {
+  private read(address: ReplicaRowAddress, projection?: readonly string[]) {
     const table = this.profile.tables.find(table => table.name === address.table);
     if (!table || address.key.length !== table.primaryKey.length)
       throw new Error("存储类型校验读取地址无效");
-    let statement = this.readStatements.get(table.name);
+    const columns =
+      projection &&
+      table.columns
+        .filter(column => !table.columnScopes[column.name] && projection.includes(column.name))
+        .map(column => column.name);
+    const shape = canonicalJson([table.name, columns ?? null]);
+    let statement = this.readStatements.get(shape);
     if (!statement) {
       statement = this.db
         .prepare(
-          `SELECT * FROM ${q(table.name)} WHERE ${table.primaryKey.map(column => `${q(column)} IS ?`).join(" AND ")}`
+          `SELECT ${columns ? columns.map(q).join(",") || "1" : "*"} FROM ${q(table.name)} WHERE ${table.primaryKey.map(column => `${q(column)} IS ?`).join(" AND ")}`
         )
         .safeIntegers(true);
-      this.readStatements.set(table.name, statement);
+      this.readStatements.set(shape, statement);
     }
     const original = statement.get(...address.key.map(bound)) as
       | Record<string, NativeScalar>
       | undefined;
-    return this.validationRow(table, original);
+    return this.validationRow(table, original, columns);
   }
   private validationRow(
     table: ReplicationProfile["tables"][number],
-    original?: Record<string, NativeScalar>
+    original?: Record<string, NativeScalar>,
+    projection?: readonly string[]
   ) {
-    const columns = table.columns
-      .filter(column => !table.columnScopes[column.name])
-      .map(column => column.name);
+    const columns =
+      projection ??
+      table.columns.filter(column => !table.columnScopes[column.name]).map(column => column.name);
     const row =
       original &&
       Object.fromEntries(
@@ -290,24 +334,29 @@ export class CodecRowAdmissions {
       const type = table.columns.find(c => c.name === name)?.type.toUpperCase();
       return (
         (type === "INTEGER" && address.key[i].kind === "integer") ||
-        (type === "TEXT" && address.key[i].kind === "text")
+        (type === "TEXT" && address.key[i].kind === "text" && !address.key[i].value.includes("\0"))
       );
     });
   }
-  // 已核验的整库映像不携带内存依赖。首次改动被读取的表时，先补齐对应读取方的索引。
+  // 仅从已核验的整库映像恢复读取关系。没有精确来源时，旧目标集合只证明未命中。
   restoreVerifiedImage(coverage?: unknown): void {
     this.invalidate();
     if (!this.reusable) return;
     for (const [owner, reads] of this.readOwners) if (reads.size) this.unindexed.add(owner);
     this.initialized = true;
     if (!Array.isArray(coverage)) return;
-    // 仅从已核对完整映像及摘要的收据恢复。只证明哪些目标没被读过，命中仍须重建依赖。
     try {
       for (const pair of coverage) {
-        if (!Array.isArray(pair) || pair.length !== 2) throw new Error();
-        const [owner, targets] = pair;
-        if (!this.unindexed.has(owner) || this.priorReads.has(owner) || !Array.isArray(targets))
-          throw new Error();
+        if (!Array.isArray(pair) || (pair.length !== 2 && pair.length !== 3)) throw new Error();
+        const [owner, targets, sources] = pair;
+        if (!this.unindexed.has(owner) || this.priorReads.has(owner)) throw new Error();
+        if (typeof targets === "string" && pair.length === 2) {
+          const bits = Buffer.from(targets, "base64");
+          if (bits.length !== filterBytes || bits.toString("base64") !== targets) throw new Error();
+          this.priorReads.set(owner, bits);
+          continue;
+        }
+        if (!Array.isArray(targets)) throw new Error();
         const keys = new Set<string>();
         for (const target of targets) {
           if (typeof target !== "string") throw new Error();
@@ -321,43 +370,243 @@ export class CodecRowAdmissions {
             throw new Error();
           keys.add(target);
         }
-        this.priorReads.set(owner, keys);
+        if (pair.length === 2) {
+          this.priorReads.set(owner, keys);
+          continue;
+        }
+        if (!Array.isArray(sources) || keys.size !== targets.length) throw new Error();
+        for (const source of sources) {
+          if (!Array.isArray(source) || source.length !== 2) throw new Error();
+          const [raw, positions] = source;
+          if (typeof raw !== "string" || !Array.isArray(positions) || !positions.length)
+            throw new Error();
+          const address = { table: owner, key: JSON.parse(raw).map(readSqlValue) };
+          const id = addressKey(address);
+          if (!this.exactKey(address) || canonicalJson(address.key) !== raw || this.checks.has(id))
+            throw new Error();
+          const reads = new Set<string>();
+          for (const position of positions) {
+            if (!Number.isSafeInteger(position) || position < 0 || position >= targets.length)
+              throw new Error();
+            const target = targets[position];
+            keys.delete(target);
+            reads.add(target);
+            const owners = this.dependents.get(target) ?? new Set<string>();
+            owners.add(id);
+            this.dependents.set(target, owners);
+          }
+          this.retained += entryBytes(id, reads);
+          if (this.retained > maxIndexBytes) throw new Error();
+          this.checks.set(id, { address, reads });
+        }
+        if (keys.size) throw new Error();
+        this.unindexed.delete(owner);
       }
     } catch {
-      this.priorReads.clear();
+      this.restoreVerifiedImage();
     }
   }
-  coverage(index: ReturnType<CodecRowAdmissions["snapshot"]>) {
-    if (!index || index.checks.size > 32768) return;
-    const reads = new Map<string, Set<string>>();
-    for (const [owner, rules] of this.validators) {
-      if (
-        !this.readOwners.get(owner)?.size ||
-        (rules.length === 1 && (rules[0]?.readVariants?.lookup || rules[0]?.readChain))
-      )
-        continue;
-      if (!index.unindexed.has(owner) || index.priorReads.has(owner))
-        reads.set(owner, new Set(index.priorReads.get(owner)));
-    }
-    if (!reads.size) return;
-    // 重开后未重建的读取集合仍保留旧键；新增和改写的读取方由本次事务的完整记录补齐。
-    let budget = 128 * 1024;
-    for (const { address, reads: keys } of index.checks.values()) {
-      const targets = reads.get(address.table);
-      if (!targets) continue;
-      for (const key of keys) {
-        if (targets.has(key)) continue;
-        const [table, values] = JSON.parse(key);
-        if (!this.exactKey({ table, key: values })) {
-          reads.delete(address.table);
-          break;
+  missingCoverage() {
+    return [...this.unindexed].filter(
+      owner =>
+        !this.sqlLookup(owner) &&
+        !this.ranges.has(owner) &&
+        this.validators.get(owner)?.every(rule => rule.cacheable) &&
+        this.readOwners.get(owner)?.size
+    );
+  }
+
+  // 只在同一只读快照上生成。每段只证明目标未被读取，命中仍走真实行校验。
+  collectRanges(owners: readonly string[], check: () => void): AdmissionRanges {
+    const result: AdmissionRanges = new Map();
+    for (const owner of owners) {
+      check();
+      const table = this.profile.tables.find(item => item.name === owner);
+      if (!table || !this.validators.has(owner)) throw new Error("REPLICA_PLAN_INVALID");
+      const ranges: AdmissionRange[] = [];
+      const count = Number(
+        this.db
+          .prepare(`SELECT count(*) FROM ${q(owner)}`)
+          .pluck()
+          .get()
+      );
+      const budget = Math.floor(maxIndexBytes / this.readOwners.size);
+      let remaining = budget;
+      let eligible = true;
+      let index = 0,
+        next = 0,
+        lastBytes = 0;
+      this.prepare(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        completed => {
+          index = completed;
+          if (completed % 128 === 0) check();
+        },
+        {
+          owner,
+          observe: (address, reads) => {
+            if (!eligible || !reads.size) return;
+            if (!this.exactKey(address)) {
+              eligible = false;
+              return;
+            }
+            let range = ranges.at(-1);
+            const bytes = 128 + 2 * addressKey(address).length;
+            const slots = Math.min(
+              128 - ranges.length,
+              Math.floor(remaining / (filterBytes + bytes * 2))
+            );
+            if (index >= next && slots > 0) {
+              next = index + Math.max(16, Math.ceil((count - index) / slots));
+              range = { start: address.key, end: address.key, bits: new Uint8Array(filterBytes) };
+              ranges.push(range);
+              remaining -= filterBytes + bytes * 2;
+            } else {
+              remaining += lastBytes - bytes;
+              if (!range || remaining < 0) {
+                eligible = false;
+                return;
+              }
+              range.end = address.key;
+            }
+            lastBytes = bytes;
+            for (const read of reads) {
+              const [table, key] = JSON.parse(read);
+              if (!this.exactKey({ table, key })) {
+                eligible = false;
+                return;
+              }
+              rememberRead(range.bits, read);
+            }
+          },
         }
-        budget -= key.length + 4;
-        if (budget < 0) return;
-        targets.add(key);
+      );
+      result.set(owner, eligible ? ranges : null);
+    }
+    check();
+    return result;
+  }
+  useRanges(ranges: AdmissionRanges) {
+    for (const [owner, rows] of ranges) if (this.unindexed.has(owner)) this.ranges.set(owner, rows);
+  }
+  private rangeKeys(owner: string, changes: readonly ReplicaRowAddress[]) {
+    const ranges = this.ranges.get(owner);
+    if (!ranges || changes.some(change => !this.exactKey(change))) return;
+    const table = this.profile.tables.find(item => item.name === owner);
+    if (!table) throw new Error("存储类型校验表缺失");
+    const columns = table.primaryKey.map(q).join(",");
+    const row = `(${columns})`;
+    const keys = `(${table.primaryKey.map(() => "?").join(",")})`;
+    const matches = changes.map(change => readBits(addressKey(change)));
+    const db = this.db;
+    function* selected(parts: readonly AdmissionRange[]) {
+      const select = db
+        .prepare(`SELECT ${columns} FROM ${q(owner)} WHERE ${row} BETWEEN ${keys} AND ${keys}`)
+        .safeIntegers(true)
+        .raw();
+      for (const range of parts) {
+        if (!matches.some(bits => bits.every(bit => range.bits[bit >>> 3] & (1 << (bit & 7)))))
+          continue;
+        yield* select.iterate(...range.start.map(bound), ...range.end.map(bound)) as Iterable<
+          NativeScalar[]
+        >;
       }
     }
-    return [...reads].map(([owner, keys]) => [owner, [...keys]]);
+    return selected(ranges);
+  }
+  private sqlLookup(owner: string) {
+    const rules = this.validators.get(owner);
+    return (
+      rules?.length === 1 &&
+      rules[0].cacheable &&
+      !!(rules[0].readVariants?.lookup || rules[0].readChain)
+    );
+  }
+  coverage(index: ReturnType<CodecRowAdmissions["snapshot"]>) {
+    if (!index) return;
+    type Group = {
+      targets: Map<string, number>;
+      sources?: [string, number[]][];
+      filter?: Uint8Array;
+      targetBytes: number;
+      sourceBytes: number;
+    };
+    const groups = new Map<string, Group>();
+    const add = (group: Group, key: string) => {
+      if (group.filter) {
+        rememberRead(group.filter, key);
+        return;
+      }
+      const position = group.targets.get(key);
+      if (position !== undefined) return position;
+      group.targetBytes += Buffer.byteLength(JSON.stringify(key)) + 1;
+      if (group.targetBytes > 128 * 1024) {
+        group.filter = new Uint8Array(filterBytes);
+        for (const existing of group.targets.keys()) rememberRead(group.filter, existing);
+        group.targets.clear();
+        group.sources = undefined;
+        rememberRead(group.filter, key);
+        return;
+      }
+      group.targets.set(key, group.targets.size);
+      return group.targets.size - 1;
+    };
+    for (const [owner, tables] of this.readOwners) {
+      if (!tables.size || this.sqlLookup(owner)) continue;
+      const prior = index.priorReads.get(owner);
+      if (index.unindexed.has(owner) && !prior) continue;
+      const group: Group = {
+        targets: new Map(),
+        sources: prior ? undefined : [],
+        targetBytes: 0,
+        sourceBytes: 0,
+      };
+      if (prior && isReplicaBytes(prior)) group.filter = Uint8Array.from(prior);
+      else for (const key of prior ?? []) add(group, key);
+      groups.set(owner, group);
+    }
+    if (!groups.size) return;
+    for (const { address, reads } of index.checks.values()) {
+      const group = groups.get(address.table);
+      if (!group || !reads.size) continue;
+      const positions: number[] = [];
+      for (const key of reads) {
+        const [table, values] = JSON.parse(key);
+        if (!this.exactKey({ table, key: values })) {
+          groups.delete(address.table);
+          break;
+        }
+        const position = add(group, key);
+        if (group.sources && position !== undefined) positions.push(position);
+      }
+      if (!group.sources || !groups.has(address.table)) continue;
+      const raw = canonicalJson(address.key);
+      group.sourceBytes += Buffer.byteLength(JSON.stringify(raw)) + positions.length * 8 + 8;
+      if (group.sourceBytes > 128 * 1024 || !this.exactKey(address)) group.sources = undefined;
+      else group.sources.push([raw, positions]);
+    }
+    // 先保留小表，避免大量历史或正文地址挤掉插件等可选读取的证明。
+    const result: unknown[][] = [];
+    let budget = 256 * 1024 - 2;
+    for (const [owner, group] of [...groups].sort((a, b) => a[1].targetBytes - b[1].targetBytes)) {
+      const targets = [...group.targets.keys()];
+      let entry: unknown[] = group.sources ? [owner, targets, group.sources] : [owner, targets];
+      const size = () => Buffer.byteLength(JSON.stringify(entry)) + 1;
+      if (size() > budget) entry = [owner, targets];
+      if (group.filter || size() > budget) {
+        const bits = group.filter ?? new Uint8Array(filterBytes);
+        for (const key of targets) rememberRead(bits, key);
+        entry = [owner, Buffer.from(bits).toString("base64")];
+      }
+      const bytes = size();
+      if (bytes > budget) continue;
+      result.push(entry);
+      budget -= bytes;
+    }
+    return result;
   }
   snapshot() {
     return this.initialized && this.reusable
@@ -384,14 +633,19 @@ export class CodecRowAdmissions {
     if (!snapshot) return;
     for (const owner of snapshot.unindexed) this.unindexed.add(owner);
     for (const [owner, targets] of snapshot.priorReads) this.priorReads.set(owner, targets);
-    for (const [key, check] of snapshot.checks) this.checks.set(key, check);
+    for (const [key, check] of snapshot.checks) {
+      this.retained += entryBytes(key, check.reads);
+      this.checks.set(key, check);
+    }
     for (const [key, owners] of snapshot.dependents) this.dependents.set(key, new Set(owners));
     this.initialized = true;
   }
   invalidate(): void {
     this.revoke();
     this.initialized = false;
+    this.retained = 0;
     this.unindexed.clear();
+    this.ranges.clear();
     this.priorReads.clear();
     this.checks.clear();
     this.dependents.clear();
@@ -401,23 +655,28 @@ export class CodecRowAdmissions {
     snapshot?: LocalRows,
     preserved?: ReadonlyMap<string, ReadonlySet<string>>,
     verifiedExclusions?: ReadonlyMap<string, ReplicaRowAddress>,
-    progress?: (completed: number) => void
+    progress?: (completed: number) => void,
+    supplement?: { owner: string; observe(address: ReplicaRowAddress, reads: Set<string>): void }
   ): () => void {
     if (!this.validators.size) return () => undefined;
     // 校验只读同一事务快照；下一次 prepare 重新读取，不能沿用旧祖先。
+    const work = replicaWork(this.db);
     const memo = CodecAdmissionMemo.for(this.profile);
     let local = snapshot;
     const cache = new Map<string, { row: ReturnType<CodecRowAdmissions["read"]>; bytes: number }>();
     let cachedBytes = 0;
-    const load = (address: ReplicaRowAddress) => {
-      const key = addressKey(address),
+    const load = (address: ReplicaRowAddress, projection?: readonly string[]) => {
+      const key = projection
+          ? canonicalJson([address.table, address.key, projection])
+          : addressKey(address),
         known = cache.get(key);
       if (known) {
         cache.delete(key);
         cache.set(key, known);
         return known.row;
       }
-      const row = this.read(address),
+      work.admissionReads++;
+      const row = this.read(address, projection),
         bytes = key.length * 2 + row.bytes;
       if (bytes <= 8 * 1024 * 1024) {
         cache.set(key, { row, bytes });
@@ -433,38 +692,74 @@ export class CodecRowAdmissions {
     };
     const affected = new Map<string, ReplicaRowAddress>(),
       full = !this.initialized || changes === undefined;
-    const scan = full
-      ? [...this.validators.keys()]
-      : [...this.unindexed].filter(owner =>
-          changes.some(change => {
-            if (!this.readOwners.get(owner)?.has(change.table)) return false;
-            const prior = this.priorReads.get(owner);
-            if (prior && this.exactKey(change) && !prior.has(addressKey(change))) return false;
-            const updated = change[updatedColumns];
-            const stable = preserved?.get(change.table);
-            if (!updated && !stable) return true;
-            return this.validators
-              .get(owner)!
-              .some(
-                rule =>
-                  rule.reads.includes(change.table) &&
-                  (!rule.cacheable ||
-                    !rule.readColumns ||
-                    rule.readColumns.some(name =>
-                      updated ? updated.has(name) : !stable?.has(name)
-                    ))
-              );
-          })
-        );
+    const affectedReader = (owner: string, change: ReplicaRowAddress) => {
+      if (!this.readOwners.get(owner)?.has(change.table)) return false;
+      const updated = change[updatedColumns];
+      const stable = preserved?.get(change.table);
+      if (!updated && !stable && !change[inserted]) return true;
+      const rules = this.validators.get(owner);
+      if (!rules) throw new Error("存储类型校验规则缺失");
+      return rules.some(
+        rule =>
+          rule.reads.includes(change.table) &&
+          !(change[inserted] && rule.requiresExistingReads && rule.cacheable) &&
+          ((!updated && !stable) ||
+            !rule.cacheable ||
+            !rule.readColumns ||
+            rule.readColumns.some(name => (updated ? updated.has(name) : !stable?.has(name))))
+      );
+    };
+    const scan = supplement
+      ? [supplement.owner]
+      : full
+        ? [...this.validators.keys()]
+        : [...this.unindexed].filter(owner =>
+            changes.some(change => {
+              if (!affectedReader(owner, change)) return false;
+              const prior = this.priorReads.get(owner);
+              return !prior || !this.exactKey(change) || mayRead(prior, addressKey(change));
+            })
+          );
+    if (scan.length) memo.beginScan();
     const staged = new Map<
       string,
       { address: ReplicaRowAddress; reads: Set<string> } | undefined
     >();
+    // 确认之前，候选只写自己的增量。超额时整份精确索引失效，不能留下部分覆盖。
+    let remaining = maxIndexBytes - (full ? 0 : this.retained);
+    const filters = new Map<string, Uint8Array | null>();
+    const summarize = (owner: string, reads: Set<string>) => {
+      if (!full || filters.get(owner) === null) return;
+      const bits = filters.get(owner) ?? new Uint8Array(filterBytes);
+      for (const read of reads) {
+        const [table, key] = JSON.parse(read);
+        if (!this.exactKey({ table, key })) {
+          filters.set(owner, null);
+          return;
+        }
+        rememberRead(bits, read);
+      }
+      filters.set(owner, bits);
+    };
+    const stage = (key: string, address: ReplicaRowAddress, reads: Set<string>) => {
+      if (remaining >= 0) {
+        remaining -= entryBytes(key, reads);
+        if (remaining >= 0) {
+          staged.set(key, { address, reads });
+          return;
+        }
+        for (const prior of staged.values()) if (prior) summarize(prior.address.table, prior.reads);
+        staged.clear();
+      }
+      summarize(address.table, reads);
+    };
+    let completed = 0;
     const check = (
       address: ReplicaRowAddress,
       original: ReturnType<CodecRowAdmissions["read"]>,
       unchangedOwner = false
     ) => {
+      work.admissionRows++;
       const key = addressKey(address);
       const table = this.profile.tables.find(table => table.name === address.table)!;
       local ??= new LocalRows(this.db, this.profile, this.codecs, undefined, this.localScope);
@@ -475,23 +770,30 @@ export class CodecRowAdmissions {
         !original.exists ||
         (original.native && local.isLocal(table, original.native, undefined, global))
       ) {
-        staged.set(key, undefined);
+        if (!full && this.checks.has(key)) staged.set(key, undefined);
         return;
       }
       const reads = new Set<string>();
       for (const rule of this.validators.get(address.table) ?? []) {
         const key = rule.cacheable ? memo.key(rule, address, original.signature()) : undefined,
           known = key ? memo.get(key) : undefined;
-        if (known && known.reads.every(read => load(read.address).signature() === read.signature)) {
+        if (
+          known &&
+          known.reads.every(
+            read => load(read.address, rule.readColumns).signature() === read.signature
+          )
+        ) {
           for (const read of known.reads) reads.add(addressKey(read.address));
           continue;
         }
         const recorded = new Map<string, AdmissionRead>();
+        let missing = false;
         const result: unknown = rule.validate(original.sql() ?? {}, (table, key) => {
           if (!rule.reads.includes(table)) throw new Error("存储类型校验越出声明的读取范围");
           const target = { table, key };
           reads.add(addressKey(target));
-          const value = load(target);
+          const value = load(target, rule.readColumns);
+          if (!value.exists) missing = true;
           if (rule.cacheable)
             recorded.set(addressKey(target), {
               address: { table, key: key.map(value => ({ ...value })) },
@@ -513,9 +815,13 @@ export class CodecRowAdmissions {
           void Promise.resolve(result).catch(() => undefined);
           throw new Error("存储类型校验必须同步完成");
         }
-        if (key) memo.set(key, [...recorded.values()]);
+        if (missing && rule.requiresExistingReads)
+          throw new Error("存储类型校验缺少必需的读取目标");
+        if (key) memo.set(key, [...recorded.values()], scan.length > 0);
       }
-      staged.set(key, { address, reads });
+      if (supplement) return supplement.observe(address, reads);
+      if (reads.size && !this.sqlLookup(address.table)) stage(key, address, reads);
+      else if (!full && this.checks.has(key)) staged.set(key, undefined);
     };
     const indexed: string[] = [];
     const targets = full ? undefined : new Set(changes.map(change => change.table));
@@ -523,15 +829,20 @@ export class CodecRowAdmissions {
       const table = this.profile.tables.find(table => table.name === name);
       if (!table) throw new Error("存储类型校验表缺失");
       const subset =
-        (full ? undefined : this.affectedOwners(name, changes)) ?? this.ownerKeys(name, targets);
+        (full
+          ? undefined
+          : (this.affectedOwners(name, changes) ??
+            this.rangeKeys(
+              name,
+              changes.filter(change => affectedReader(name, change))
+            ))) ?? this.ownerKeys(name, targets);
+      const order = supplement ? " ORDER BY " + table.primaryKey.map(q).join(",") : "";
       if (!subset) {
+        work.fullOwnerScans++;
         indexed.push(name);
         // 重开后没有持久依赖证据时，顺序读出完整行，避免每个主键再随机回表。
-        if (
-          !full &&
-          table.primaryKey.every(name => table.columns.find(c => c.name === name)?.notNull)
-        ) {
-          const rows = this.db.prepare(`SELECT * FROM ${q(name)}`).safeIntegers(true);
+        if (table.primaryKey.every(name => table.columns.find(c => c.name === name)?.notNull)) {
+          const rows = this.db.prepare(`SELECT * FROM ${q(name)}${order}`).safeIntegers(true);
           for (const row of rows.iterate() as Iterable<Record<string, NativeScalar>>) {
             const key = table.primaryKey.map(column => sqlValue(row[column]));
             check(
@@ -539,6 +850,7 @@ export class CodecRowAdmissions {
               this.validationRow(table, row),
               !!targets && !targets.has(name)
             );
+            progress?.(++completed);
           }
           continue;
         }
@@ -546,13 +858,16 @@ export class CodecRowAdmissions {
       const keys =
         subset ??
         (this.db
-          .prepare(`SELECT ${table.primaryKey.map(q).join(",")} FROM ${q(name)}`)
+          .prepare(`SELECT ${table.primaryKey.map(q).join(",")} FROM ${q(name)}${order}`)
           .safeIntegers(true)
           .raw()
           .iterate() as Iterable<NativeScalar[]>);
       for (const row of keys) {
         const address = { table: name, key: row.map(value => sqlValue(value)) };
-        affected.set(addressKey(address), address);
+        if (full) {
+          check(address, load(address));
+          progress?.(++completed);
+        } else affected.set(addressKey(address), address);
       }
     }
     if (!full)
@@ -561,32 +876,44 @@ export class CodecRowAdmissions {
         if (this.validators.has(address.table)) affected.set(key, address);
         for (const dependent of this.dependents.get(key) ?? []) {
           const check = this.checks.get(dependent);
-          if (check) affected.set(dependent, check.address);
+          if (check && affectedReader(check.address.table, address))
+            affected.set(dependent, check.address);
         }
       }
     for (const [key, address] of affected) {
       if (staged.has(key)) continue;
       check(address, load(address));
-      progress?.(staged.size);
+      progress?.(++completed);
     }
     return () => {
+      if (remaining < 0) {
+        this.restoreVerifiedImage();
+        for (const [owner, bits] of filters) if (bits) this.priorReads.set(owner, bits);
+        return;
+      }
       this.revoke();
       for (const owner of indexed) {
-        this.unindexed.delete(owner);
+        if (this.sqlLookup(owner)) this.unindexed.add(owner);
+        else this.unindexed.delete(owner);
         this.priorReads.delete(owner);
+        this.ranges.delete(owner);
       }
       if (full) {
+        this.retained = 0;
         this.checks.clear();
         this.dependents.clear();
       }
       for (const [key, next] of staged) {
-        for (const dependency of this.checks.get(key)?.reads ?? []) {
+        const prior = this.checks.get(key);
+        if (prior) this.retained -= entryBytes(key, prior.reads);
+        for (const dependency of prior?.reads ?? []) {
           const owners = this.dependents.get(dependency);
           owners?.delete(key);
           if (!owners?.size) this.dependents.delete(dependency);
         }
         this.checks.delete(key);
         if (!next) continue;
+        this.retained += entryBytes(key, next.reads);
         this.checks.set(key, next);
         for (const dependency of next.reads) {
           const owners = this.dependents.get(dependency) ?? new Set<string>();

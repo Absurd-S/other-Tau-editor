@@ -3,7 +3,11 @@ import type { ReplicaLocalScope, ReplicaCodecs } from "@tau/db-schema/replicatio
 import type Database from "better-sqlite3";
 import { readSqlValue, sqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
 import type { ReplicaPublicationPolicy } from "../publication-queue";
-import { referencedPublicationScopes, isReplicaFieldPublished } from "../publication-queue";
+import {
+  publicationSnapshot,
+  referencedPublicationScopes,
+  isReplicaFieldPublished,
+} from "../publication-queue";
 import * as Y from "yjs";
 import { createHash } from "../crypto";
 import { isReplicaBytes, Buffer } from "../bytes";
@@ -182,20 +186,36 @@ export function createContentPublicationPolicy(
       table => table.name === "content_history_resources"
     );
     // 只复用相同正文解析出的资源编号。附件可在正文不变时到达或被移除，每轮仍在当前事务核对。
-    const resourceIds = new Map<string, { ids: readonly string[]; bytes: number }>();
+    const resourceIds = new Map<
+      string,
+      { ids: readonly string[]; bytes: number; snapshot?: string }
+    >();
+    const header = resources
+      ? database.prepare(
+          "SELECT state_hash AS hash,projection_revision AS projectionRevision FROM content_document_states WHERE content_id=?"
+        )
+      : undefined;
     let cachedBytes = 0;
     const identityIssue = contentIdentityCheck(database, profile);
     const resourceReady = (
-      state: Uint8Array,
+      checkpoint: { hash: string; state?: Uint8Array },
       expected: string,
       contentId: number,
-      baseline: boolean
+      baseline: boolean,
+      snapshot?: string
     ) => {
       if (!resources) return true;
-      const digest = createHash("sha256").update(state).digest("hex");
+      const { hash: digest, state } = checkpoint;
       const key = digest + ":" + expected;
-      let ids = resourceIds.get(key)?.ids;
+      const cached = resourceIds.get(key);
+      let ids = cached?.ids;
+      if (cached) {
+        cached.snapshot = snapshot;
+        resourceIds.delete(key);
+        resourceIds.set(key, cached);
+      }
       if (!ids) {
+        if (!state) throw new Error("正文检查点验证已失效");
         const doc = new Y.Doc({ gc: false });
         try {
           Y.applyUpdate(doc, state);
@@ -235,7 +255,7 @@ export function createContentPublicationPolicy(
               resourceIds.delete(oldest[0]);
               cachedBytes -= oldest[1].bytes;
             }
-            resourceIds.set(key, { ids, bytes });
+            resourceIds.set(key, { ids, bytes, snapshot });
             cachedBytes += bytes;
           }
         } finally {
@@ -272,7 +292,8 @@ export function createContentPublicationPolicy(
     };
     const readiness = (
       contentId: number,
-      baseline = false
+      baseline = false,
+      committedChanges?: bigint
     ):
       | { reason: "document" | "history" | "resource"; step?: ReplicaDiagnosticDetail["step"] }
       | undefined => {
@@ -315,10 +336,25 @@ export function createContentPublicationPolicy(
           .get(contentId)
       )
         return { reason: "history", step: "history-unsealed" };
-      const checkpoint = read(database, contentId);
+      let checkpoint:
+        | (Omit<ContentPublicationCheckpoint, "state"> & { state?: Uint8Array })
+        | undefined;
+      const version = !baseline && header && publicationSnapshot(database, committedChanges);
+      const snapshot = version ? `${contentId}:${version}` : undefined;
+      if (snapshot && header) {
+        const observed = header.get(contentId) as
+          | { hash: string; projectionRevision: string }
+          | undefined;
+        if (
+          observed &&
+          resourceIds.get(observed.hash + ":" + content.document_id)?.snapshot === snapshot
+        )
+          checkpoint = observed;
+      }
+      checkpoint ??= read(database, contentId);
       if (!checkpoint || checkpoint.projectionRevision !== content.revision)
         return { reason: "document" };
-      if (!resourceReady(checkpoint.state, content.document_id, contentId, baseline))
+      if (!resourceReady(checkpoint, content.document_id, contentId, baseline, snapshot))
         return { reason: "resource" };
       if (
         historyResources &&
@@ -411,10 +447,10 @@ export function createContentPublicationPolicy(
           "contents"
         );
       },
-      ready(scope) {
+      ready(scope, committedChanges) {
         const contentId = localContentId(scope);
         if (contentId === undefined) throw new Error("正文发布范围尚未映射到本机");
-        const issue = readiness(contentId);
+        const issue = readiness(contentId, false, committedChanges);
         lastBlocked = issue && { scope, issue };
         return !issue;
       },

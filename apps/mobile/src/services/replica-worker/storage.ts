@@ -158,6 +158,7 @@ export function storageFailure(error: unknown) {
       return "unavailable";
     case "REPLICA_STORAGE_INVALID":
       return "invalid";
+    case "SQLITE_FULL":
     case "REPLICA_STORAGE_FULL":
       return "full";
     case "SQLITE_CORRUPT":
@@ -230,12 +231,18 @@ export async function openPlanningStorage(
       error
     );
     if (runtime) await runtime.closePlanningFiles();
+    if (reason === "quota")
+      throw new DOMException(
+        "REPLICA_STORAGE_FULL: 临时存储空间不足，请释放空间后重试",
+        "QuotaExceededError"
+      );
     if (!["missing", "unsupported", "security"].includes(reason)) throw error;
   }
+  runtime = undefined;
   try {
     const lease = await transport<StorageLease>("replica_storage", { payload: {} });
     const call = nativeFileCall(lease, diagnostics);
-    const runtime = await WasmReplicaRuntime.create({
+    runtime = await WasmReplicaRuntime.create({
       wasmUrl,
       install: sqlite => installNativeVfs(sqlite, call),
       diagnostics,
@@ -263,6 +270,9 @@ export async function openPlanningStorage(
       },
       error
     );
+    if (runtime) await runtime.closePlanningFiles();
+    if (storageFailure(error) === "full")
+      throw new Error("REPLICA_STORAGE_FULL: 临时存储空间不足，请释放空间后重试", { cause: error });
     throw new Error("REPLICA_STORAGE_UNAVAILABLE: 原生临时存储不可用，原资料和待同步修改已保留", {
       cause: error,
     });

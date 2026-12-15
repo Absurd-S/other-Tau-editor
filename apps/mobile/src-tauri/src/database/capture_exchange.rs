@@ -190,18 +190,17 @@ pub(crate) fn commit_with_witness(
         return Err("REPLICA_CAPTURE_CAPACITY: 转换提交超过预算".into());
     }
     let mut fields = super::replica_field_objects::Install::default();
-    for row in replica_native::inspect(bytes)? {
-        capture_row(&row, &mut fields)?;
-    }
-    replica_commit::commit_observed_checked(
+    let mut prepared =
+        replica_commit::Changes::Flat(bytes).prepare(|row| capture_row(row, &mut fields))?;
+    let proof = fields.preflight(db, &mut prepared)?;
+    prepared.commit(
         db,
         expected,
-        bytes,
         &BTreeMap::new(),
         &[],
         || fields.prepare(db, &scope.configuration),
         || {
-            fields.verify(db)?;
+            proof.verify(db)?;
             let originals =
                 super::replica_field_capture::verify(db, scope, receipts, &fields, witness)?;
             confirm(db, scope, receipts, originals)
@@ -231,16 +230,17 @@ pub(super) fn commit_stream(
         return Err("REPLICA_CAPTURE_CAPACITY: 转换提交超过预算".into());
     }
     let mut fields = super::replica_field_objects::Install::default();
-    changes.visit(|row| capture_row(&row, &mut fields))?;
-    replica_commit::commit_stream_checked(
+    let mut prepared =
+        replica_commit::Changes::Stream(changes).prepare(|row| capture_row(row, &mut fields))?;
+    let proof = fields.preflight(db, &mut prepared)?;
+    prepared.commit(
         db,
         expected,
-        changes,
         &BTreeMap::new(),
         &[],
         || fields.prepare(db, &scope.configuration),
         || {
-            fields.verify(db)?;
+            proof.verify(db)?;
             let originals =
                 super::replica_field_capture::verify(db, scope, receipts, &fields, witness)?;
             confirm(db, scope, receipts, originals)
@@ -316,7 +316,7 @@ pub struct CaptureObservation {
     pub stamp: String,
     pub pending: bool,
     #[serde(rename = "pendingBatches")]
-    pub pending_batches: usize,
+    pub pending_batches: Option<usize>,
     #[serde(rename = "pendingLocal")]
     pub pending_local: bool,
 }
@@ -327,12 +327,17 @@ pub(crate) fn observe(
 ) -> Result<CaptureObservation, String> {
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
     verify_configuration(&tx, configuration)?;
-    let pending_batches: usize = tx
-        .query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
-            row.get(0)
-        })
+    // 积压较多时只报告已完成量，避免每次观察都遍历整个队列。
+    const PROGRESS_LIMIT: usize = 256;
+    let observed: usize = tx
+        .query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM replica_capture_batches LIMIT ?1)",
+            [PROGRESS_LIMIT + 1],
+            |row| row.get(0),
+        )
         .map_err(|e| e.to_string())?;
-    let pending = pending_batches > 0;
+    let pending = observed > 0;
+    let pending_batches = (observed <= PROGRESS_LIMIT).then_some(observed);
     let pending_local = if tx
         .table_exists(None, "replica_peer_records")
         .map_err(|e| e.to_string())?

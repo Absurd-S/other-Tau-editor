@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -8,6 +8,9 @@ import type { ReplicaCheckpoint, ReplicaValueCodec } from "@tau/db-schema/replic
 import { buildIncrementalReader, peer, binding, namespace, schema, policies } from "./fixture";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import { desktopReconcileScheduler } from "../../main/modules/database-replication/background-plan";
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
+import { reserveDesktopRollup } from "../../main/modules/database-replication/rollup-process";
 import { desktopIncrementalPlanner } from "../../main/modules/database-replication/incremental-plan";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
@@ -113,6 +116,11 @@ it("批量事件和业务同事务落库，试写不发布，竞争写入和关�
     const second = store.writeBatch(() => db.exec("UPDATE folders SET title=title||'-done'"));
     store.write(() => db.exec("UPDATE folders SET title='latest' WHERE title='a'"));
     await second;
+    const capture = store.diagnostics
+      .snapshot()
+      .recent.filter(event => event.phase === "capture" && event.action === "transaction")
+      .at(-1);
+    expect(capture).toMatchObject({ outcome: "applied", count: 2 });
     expect(db.prepare("SELECT title FROM folders ORDER BY id").pluck().all()).toEqual([
       "latest-done",
       "b-done",
@@ -150,6 +158,120 @@ it("批量事件和业务同事务落库，试写不发布，竞争写入和关�
     await planner.drain();
   }
 }, 60000);
+
+it.runIf(process.env.TAU_REPLICA_BATCH_LARGE === "1")(
+  "原始批变化大于网络封包预算时由只读线程生成分块事件，回滚保留原字节",
+  async () => {
+    const { directory, entry } = await buildIncrementalReader();
+    directories.push(directory);
+    const controller = new AbortController();
+    const planner = desktopIncrementalPlanner(policies, controller.signal, entry);
+    const store = await peer(await seed(), join(directory, "large.db"), "bulk", {
+      storeOptions: {
+        incrementalPlanner: planner,
+        backgroundPlan: async () => {
+          throw new Error("unexpected full replay");
+        },
+        onReconcileNeeded: () => undefined,
+      },
+    });
+    stores.push(store);
+    try {
+      store.reconcile();
+      const size = 17 * 1024 * 1024;
+      const db = store.driver.db;
+      await expect(
+        store.writeBatch((_, preview) =>
+          db.prepare("INSERT INTO opaque(bits) VALUES(zeroblob(?))").run(preview ? 1 : size)
+        )
+      ).rejects.toThrow("REPLICA_PLAN_STALE");
+      expect(db.prepare("SELECT 1 FROM opaque").get()).toBeUndefined();
+      expect(db.prepare("SELECT 1 FROM replica_outbox").get()).toBeUndefined();
+      store.reconcile();
+      await store.writeBatch(() =>
+        db.prepare("INSERT INTO opaque(bits) VALUES(zeroblob(?))").run(size)
+      );
+      expect(db.prepare("SELECT length(bits) FROM opaque").pluck().get()).toBe(BigInt(size));
+      expect(
+        store.diagnostics
+          .snapshot()
+          .recent.filter(e => e.phase === "capture" && e.action === "transaction")
+          .at(-1)
+      ).toMatchObject({ outcome: "applied", count: 1 });
+      const frames = store.frames();
+      expect(frames.length).toBeGreaterThan(0);
+      expect(() =>
+        store.write(() => {
+          db.exec("DELETE FROM opaque");
+          throw new Error("rollback-original");
+        })
+      ).toThrow("rollback-original");
+      expect(db.prepare("SELECT bits=zeroblob(?) FROM opaque").pluck().get(size)).toBe(1n);
+      expect(store.frames()).toEqual(frames);
+      store.assertOriginalReplay();
+    } finally {
+      controller.abort();
+      await planner.drain();
+    }
+  },
+  90000
+);
+
+it("另一资料库开始规划时整理让出备份，旧读线程关闭后可重新取得快照", async () => {
+  const { directory, entry } = await buildIncrementalReader();
+  directories.push(directory);
+  const checkpoint = await seed();
+  const controller = new AbortController();
+  const planner = desktopIncrementalPlanner(policies, controller.signal, entry);
+  const idle = await make(checkpoint, "idle", false, join(directory, "idle.db"));
+  const foreground = await peer(checkpoint, join(directory, "editing.db"), "editing", {
+    storeOptions: { incrementalPlanner: planner, onReconcileNeeded: () => undefined },
+  });
+  stores.push(foreground);
+  const provider = {
+    async get() {
+      return undefined;
+    },
+    async list() {
+      return { names: [] };
+    },
+    async putImmutable() {
+      throw new Error("不可提前发布");
+    },
+  };
+  const reserve = (check: () => void = () => undefined) =>
+    reserveDesktopRollup(idle, provider, policies, 1, check, async () => true);
+  try {
+    foreground.reconcile();
+    const first = foreground.warmIncrementalPlanner();
+    expect(await reserve()).toBeUndefined();
+    await first;
+    let active: Promise<void> | undefined;
+    const interrupted = await reserve(() => {
+      active ??= foreground.warmIncrementalPlanner();
+    });
+    expect(interrupted).toBeUndefined();
+    await active;
+    planner.reset();
+    const restarting = foreground.warmIncrementalPlanner();
+    await Promise.all([planner.drain(), expect(restarting).rejects.toThrow("REPLICA_PLAN_STALE")]);
+    const snapshot = await reserve();
+    if (!snapshot) throw new Error("整理名额未释放");
+    try {
+      expect(await reserve()).toBeUndefined();
+    } finally {
+      await snapshot.close();
+    }
+    foreground.write(db => db.exec("UPDATE notes SET title='changed'"));
+    await foreground.warmIncrementalPlanner();
+    const oracle = await make(checkpoint, "oracle", false);
+    await apply(oracle, foreground.frames());
+    equal(foreground, oracle);
+  } finally {
+    controller.abort();
+    await planner.drain();
+  }
+});
 
 it("只读规划线程复用镜像，过时结果不能覆盖本机事务，迟到输入与完整回放收敛", async () => {
   const { directory, entry } = await buildIncrementalReader();
@@ -231,6 +353,121 @@ it("只读规划线程复用镜像，过时结果不能覆盖本机事务，迟�
   } finally {
     controller.abort();
     await planner.drain();
+  }
+});
+
+it.each(["提交", "超时", "关库"])("重规划让行结束于%s，写入只执行一次或在关库时取消", async end => {
+  const { directory, entry } = await buildIncrementalReader();
+  directories.push(directory);
+  const checkpoint = await seed();
+  const source = await make(checkpoint, "source");
+  const controller = new AbortController();
+  const reader = desktopIncrementalPlanner(policies, controller.signal, entry);
+  const ready = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const retries = [Promise.withResolvers<number>(), Promise.withResolvers<number>()];
+  let attempt = 0;
+  const target = await peer(checkpoint, join(directory, "receiver.db"), "receiver", {
+    initialize(db) {
+      db.pragma("journal_mode=WAL");
+    },
+    storeOptions: {
+      publicationPolicy: () => ({ scopes: () => [], ready: () => true }),
+      diagnostics: new ReplicaDiagnostics({ ...namespace, actor: "receiver" }, event => {
+        if (event.phase === "plan" && event.action === "stale" && event.retryMs && event.count)
+          retries[event.count - 1]?.resolve(event.retryMs);
+      }),
+      incrementalPlanner: {
+        ...reader,
+        async plan(...args) {
+          const result = await reader.plan(...args);
+          if (++attempt === 1)
+            args[0].write(db => db.exec("INSERT INTO folders(title) VALUES('first')"));
+          else if (attempt === 2) {
+            ready.resolve();
+            await resume.promise;
+          } else if (attempt <= 6) {
+            args[0].write(db =>
+              db.prepare("INSERT INTO folders(title) VALUES(?)").run("race-" + attempt)
+            );
+          }
+          return result;
+        },
+      },
+      backgroundPlan: async () => {
+        throw new Error("不应复制全库");
+      },
+      onReconcileNeeded: () => undefined,
+    },
+  });
+  stores.push(target);
+  try {
+    target.reconcile();
+    source.write(db => db.exec("UPDATE notes SET title='incoming'"));
+    for (const frame of source.frames()) await target.receive(frame);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const plan = target.reconcileRemote({ retryStale: true });
+    await Promise.race([ready.promise, plan]);
+    expect(attempt).toBe(2);
+    const titles: string[] = [];
+    const write = Promise.resolve(target.prepareWrite()).then(() =>
+      target.write(db => {
+        titles.push(String(db.prepare("SELECT title FROM notes").pluck().get()));
+        db.exec("INSERT INTO folders(title) VALUES('second')");
+      })
+    );
+    await Promise.resolve();
+    expect(titles).toEqual([]);
+    if (end === "关库") {
+      target.close({ keepDatabase: true });
+      await expect(write).rejects.toThrow("REPLICA_PLAN_CANCELLED");
+      resume.resolve();
+      await expect(plan).rejects.toThrow("REPLICA_PLAN_CANCELLED");
+      expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("共同条目");
+      target.driver.close();
+      return;
+    }
+    if (end === "超时") {
+      await vi.runOnlyPendingTimersAsync();
+      await write;
+      expect(titles).toEqual(["共同条目"]);
+      resume.resolve();
+      await expect(plan).rejects.toThrow("REPLICA_PLAN_STALE");
+      // 后续写入不再另发通知，最后一次碰撞后仍须自行安装最早收到的输入。
+      const schedule = desktopReconcileScheduler(controller.signal, () => ({
+        store: target,
+        busy: false,
+      }));
+      const applied = Promise.withResolvers<void>();
+      target.onCommitted(event => {
+        if (event.origin === "remote") applied.resolve();
+      });
+      schedule();
+      schedule();
+      let delay = 0;
+      for (const retry of retries) {
+        await vi.runOnlyPendingTimersAsync();
+        const next = await retry.promise;
+        expect(next).toBeGreaterThan(delay);
+        delay = next;
+        expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("共同条目");
+      }
+      await vi.runOnlyPendingTimersAsync();
+      await applied.promise;
+      expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("incoming");
+    } else {
+      resume.resolve();
+      await Promise.all([plan, write]);
+      expect(titles).toEqual(["incoming"]);
+    }
+    const oracle = await make(checkpoint, "oracle", false);
+    await apply(oracle, target.frames());
+    equal(target, oracle);
+  } finally {
+    vi.useRealTimers();
+    resume.resolve();
+    controller.abort();
+    await reader.drain();
   }
 });
 

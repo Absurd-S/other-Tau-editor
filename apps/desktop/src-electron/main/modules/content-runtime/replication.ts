@@ -49,11 +49,16 @@ export async function refreshReplicaSession(
 
 export async function refreshReplicaContent(
   runtime: ContentSessionRuntime,
-  binding: ContentDatabase
+  binding: ContentDatabase,
+  ids?: ReadonlySet<number>
 ): Promise<void> {
   for (const session of runtime.sessions.values()) {
     const source = session.info.source;
-    if (source && source.databaseName.replace(/\.db$/, "") === binding.name.replace(/\.db$/, ""))
+    if (
+      source &&
+      (!ids || ids.has(source.contentId)) &&
+      source.databaseName.replace(/\.db$/, "") === binding.name.replace(/\.db$/, "")
+    )
       await refreshReplicaSession(runtime, binding, session);
   }
 }

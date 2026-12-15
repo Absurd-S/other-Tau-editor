@@ -123,6 +123,34 @@ describe("VibeLearningResourceTable.ensureNoteResource", () => {
   });
 });
 
+it("恢复学习资料时跨过已删除的整页地址，仍能找到后续资料及其当前正文", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(MAIN_SCHEMA_SQL);
+    db.exec(`INSERT INTO vibe_learning_project(id,create_time,update_time,title) VALUES(1,1,1,'Notebook');
+      INSERT INTO vibe_learning_resources(id,project_id,create_time,update_time,name,original_path,resource_type,markdown_resource)
+      VALUES (1,1,1,1,'unrelated','other','md',NULL),(100,1,1,1,'kept','source','md','new.md')`);
+    const hash = "a".repeat(64);
+    const ref = `tau-resource:${hash}`;
+    db.prepare("UPDATE vibe_learning_resources SET original_path=? WHERE id=100").run(ref);
+    expect(VibeLearningResourceTable.recoveryFileOwners(db, hash)).toEqual([100]);
+    db.prepare("UPDATE vibe_learning_resources SET markdown_resource=? WHERE id=1").run(ref);
+    expect(new Set(VibeLearningResourceTable.recoveryFileOwners(db, hash))).toEqual(
+      new Set([1, 100])
+    );
+    expect(VibeLearningResourceTable.recoveryFileOwners(db, "b".repeat(64))).toEqual([]);
+    const ids = new Set(Array.from({ length: 99 }, (_, i) => i + 2));
+    expect([...VibeLearningResourceTable.recoveryResources(db, ids)]).toMatchObject([
+      { id: 100, markdownPath: "new.md" },
+    ]);
+    expect([...VibeLearningResourceTable.recoveryResources(db)].map(row => row.id)).toEqual([
+      1, 100,
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
 it("在线视频批量写入可回滚，按私有引用复用空 URL 资料并保持选中顺序", () => {
   const db = new Database(":memory:");
   db.exec(MAIN_SCHEMA_SQL);

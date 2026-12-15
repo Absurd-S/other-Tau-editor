@@ -34,7 +34,7 @@ export function historyReplicaProjection(
         let sequence = Number(
           db
             .prepare(
-              "SELECT COALESCE(MAX(sequence),-1) FROM content_history_versions WHERE document_id=?"
+              "SELECT COALESCE(MAX(sequence),-1) FROM content_history_versions WHERE document_id=? AND sequence>=0"
             )
             .pluck()
             .get(document)

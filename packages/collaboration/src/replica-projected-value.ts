@@ -18,7 +18,8 @@ export function projectedValueReplicaCodec(
   slotColumn: string,
   definitions: readonly JsonReferenceDefinition[] = [],
   projectedSql: (row: ReplicaSqlRow) => boolean = row => row[slotColumn]?.kind === "text",
-  projectedValue: SqlValue = { kind: "null" }
+  projectedValue: SqlValue = { kind: "null" },
+  extraColumns: readonly string[] = []
 ): ReplicaValueCodec {
   const register = jsonValueReplicaCodec();
   const marker: FieldValue = {
@@ -57,6 +58,7 @@ export function projectedValueReplicaCodec(
     return [normalizeJsonSql(value)];
   };
   return {
+    captureColumns: [slotColumn, ...extraColumns],
     projectedSql,
     fromSql(values, previous, context) {
       const projected = context.row !== undefined && projectedSql(context.row),

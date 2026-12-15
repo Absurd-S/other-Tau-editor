@@ -10,7 +10,9 @@
  * 任一主题重写后全局最多每 6 小时重写一次（点按钮时不受这个限制）。
  */
 
+import { isDeepStrictEqual } from "node:util";
 import type Database from "better-sqlite3";
+import { prepareReplicaWrite } from "./database-replication/managed";
 import log from "electron-log";
 import type { Descendant } from "slate";
 import { normalizeEntityRefKind, type EntityRef } from "@/entity/ref";
@@ -321,17 +323,19 @@ export function tierOf(row: KnowledgeAiInsightsRow | null, snapshot: MemberSnaps
   return "incremental";
 }
 
+// 旧版只记录元信息摘要。相同输入可沿用，直到下次真实写入再升级。
+function normalizeMemberDigests(ctx: InsightsContext, row: KnowledgeAiInsightsRow) {
+  if (row.scope !== "topic" && row.scope !== "subtopic") return;
+  for (const member of row.members) {
+    const meta = ctx.metas.get(member[0]);
+    if (meta && !member[1].includes(":") && member[1] === shortHash(JSON.stringify(meta.meta)))
+      member[1] = insightDigest(meta);
+  }
+}
+
 export function planInsights(ctx: InsightsContext, requestedModel?: string): InsightsPlan {
   const rows = KnowledgeAiInsightsTable.list(ctx.mainDb);
-  // 旧版只记录元信息摘要。相同输入可沿用，直到下次真实写入再升级。
-  for (const row of rows) {
-    if (row.scope !== "topic" && row.scope !== "subtopic") continue;
-    for (const member of row.members) {
-      const meta = ctx.metas.get(member[0]);
-      if (meta && !member[1].includes(":") && member[1] === shortHash(JSON.stringify(meta.meta)))
-        member[1] = insightDigest(meta);
-    }
-  }
+  for (const row of rows) normalizeMemberDigests(ctx, row);
   const topicRows = rows.filter(row => row.scope === "topic");
   const subtopicRows = rows.filter(row => row.scope === "subtopic");
   const groups = ctx.topics.flatMap(topic => topic.groups);
@@ -841,6 +845,8 @@ async function runTopic(
         status: "open" as const,
       })),
   ].map((mark, index) => ({ ...mark, id: `t${index + 1}` }));
+  const preparation = prepareReplicaWrite(ctx.mainDb);
+  if (preparation) await preparation;
   signal?.throwIfAborted();
   ctx.assertCurrent();
   validateInput();
@@ -1065,10 +1071,20 @@ export async function runGlobal(
       status: "open",
     });
   }
+  const preparation = prepareReplicaWrite(ctx.mainDb);
+  if (preparation) await preparation;
   signal?.throwIfAborted();
   ctx.assertCurrent();
   const existing = KnowledgeAiInsightsTable.list(ctx.mainDb, "global")[0];
-  if (stale?.() || previous?.id !== existing?.id || previous?.updateTime !== existing?.updateTime)
+  if (
+    stale?.() ||
+    !isDeepStrictEqual(previous, existing) ||
+    topicRows.some(
+      ({ row }) =>
+        row &&
+        !isDeepStrictEqual(KnowledgeAiInsightsTable.get(ctx.mainDb, row.id)?.overview, row.overview)
+    )
+  )
     throw new DOMException("全局洞察已变化", "AbortError");
   return KnowledgeAiInsightsTable.save(
     ctx.mainDb,
@@ -1204,13 +1220,13 @@ export async function analyzeKnowledge(
         const current = ContentAiMetaTable.getMany(ctx.mainDb, ids);
         if (topicPlan.snapshot.some(([id, digest]) => insightDigest(current.get(id)) !== digest))
           throw new DOMException("洞察元信息已变化", "AbortError");
-        for (const previous of [topicPlan.row, ...subRows.map(sub => sub.previous)])
-          if (
-            previous &&
-            KnowledgeAiInsightsTable.get(ctx.mainDb, previous.id)?.updateTime !==
-              previous.updateTime
-          )
+        for (const previous of [topicPlan.row, ...subRows.map(sub => sub.previous)]) {
+          if (!previous) continue;
+          const existing = KnowledgeAiInsightsTable.get(ctx.mainDb, previous.id);
+          if (existing) normalizeMemberDigests(ctx, existing);
+          if (!isDeepStrictEqual(existing, previous))
             throw new DOMException("洞察结果已变化", "AbortError");
+        }
       };
       const row = await attempt(() =>
         runTopic(deps, ctx, topicPlan, subRows, validateInput, slot, options.signal)

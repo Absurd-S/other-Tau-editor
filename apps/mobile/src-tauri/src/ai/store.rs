@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use rusqlite::{params, OptionalExtension};
@@ -119,7 +119,7 @@ pub fn safe_file(value: &str) -> Result<(), String> {
     }
     Ok(())
 }
-const HASH_CACHE_CAPACITY: usize = 128;
+const HASH_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileFingerprint {
@@ -146,41 +146,64 @@ impl FileFingerprint {
 }
 struct CachedHash {
     fingerprint: FileFingerprint,
-    hash: String,
+    hash: Box<str>,
     last_used: u64,
 }
 #[derive(Default)]
 struct HashCache {
-    entries: HashMap<PathBuf, CachedHash>,
+    entries: HashMap<Arc<Path>, CachedHash>,
+    order: BTreeMap<u64, Arc<Path>>,
+    bytes: usize,
     clock: u64,
 }
 impl HashCache {
+    fn weight(path: &Path, hash: &str) -> usize {
+        // 路径在两个索引间共享，另计摘要和索引项的常驻开销。
+        path.as_os_str().len()
+            + hash.len()
+            + std::mem::size_of::<CachedHash>()
+            + 2 * std::mem::size_of::<Arc<Path>>()
+            + 64
+    }
     fn get(&mut self, path: &Path, fingerprint: &FileFingerprint) -> Option<String> {
-        self.clock = self.clock.wrapping_add(1);
         let entry = self.entries.get_mut(path)?;
         if entry.fingerprint != *fingerprint {
             return None;
         }
+        let key = self.order.remove(&entry.last_used)?;
+        self.clock = self.clock.wrapping_add(1);
         entry.last_used = self.clock;
-        Some(entry.hash.clone())
+        self.order.insert(self.clock, key);
+        Some(entry.hash.to_string())
+    }
+    fn remove(&mut self, path: &Path) {
+        if let Some(entry) = self.entries.remove(path) {
+            self.order.remove(&entry.last_used);
+            self.bytes -= Self::weight(path, &entry.hash);
+        }
     }
     fn insert(&mut self, path: &Path, fingerprint: FileFingerprint, hash: String) {
-        if !self.entries.contains_key(path) && self.entries.len() >= HASH_CACHE_CAPACITY {
-            if let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(path, _)| path.clone())
-            {
-                self.entries.remove(&oldest);
-            }
+        self.remove(path);
+        let weight = Self::weight(path, &hash);
+        if weight > HASH_CACHE_BYTES {
+            return;
+        }
+        while self.bytes + weight > HASH_CACHE_BYTES {
+            let Some((_, oldest)) = self.order.first_key_value() else {
+                return;
+            };
+            let oldest = Arc::clone(oldest);
+            self.remove(&oldest);
         }
         self.clock = self.clock.wrapping_add(1);
+        let key: Arc<Path> = Arc::from(path);
+        self.order.insert(self.clock, Arc::clone(&key));
+        self.bytes += weight;
         self.entries.insert(
-            path.into(),
+            key,
             CachedHash {
                 fingerprint,
-                hash,
+                hash: hash.into_boxed_str(),
                 last_used: self.clock,
             },
         );
@@ -194,7 +217,6 @@ fn invalidate_file_hash(path: &Path) -> Result<(), String> {
     hash_cache()
         .lock()
         .map_err(|_| "AI_STORAGE_FAILED:文件摘要缓存不可用")?
-        .entries
         .remove(path);
     Ok(())
 }
@@ -1762,20 +1784,31 @@ mod tests {
         let fingerprint =
             FileFingerprint::of(&fs::metadata(fixture.0.root.join("data.db")).unwrap()).unwrap();
         let mut cache = HashCache::default();
-        for index in 0..HASH_CACHE_CAPACITY {
+        // 整轮扫描曾在超过 128 个会话时逐项驱逐下一轮需要的摘要。
+        for index in 0..1000 {
             cache.insert(
-                Path::new(&format!("{index}")),
+                Path::new(&format!("sessions/{index}.jsonl")),
                 fingerprint.clone(),
                 index.to_string(),
             );
         }
-        cache.get(Path::new("0"), &fingerprint).unwrap();
-        cache.insert(Path::new("extra"), fingerprint.clone(), "extra".into());
-        assert_eq!(cache.entries.len(), HASH_CACHE_CAPACITY);
-        assert_eq!(
-            cache.get(Path::new("0"), &fingerprint).as_deref(),
-            Some("0")
-        );
-        assert!(cache.get(Path::new("1"), &fingerprint).is_none());
+        for index in 0..1000 {
+            assert_eq!(
+                cache.get(Path::new(&format!("sessions/{index}.jsonl")), &fingerprint),
+                Some(index.to_string())
+            );
+        }
+        let hot = Path::new("sessions/0.jsonl");
+        let before = cache.bytes;
+        cache.insert(hot, fingerprint.clone(), "0".into());
+        assert_eq!(cache.bytes, before);
+        let large = "x".repeat(HASH_CACHE_BYTES / 2);
+        cache.insert(Path::new("older"), fingerprint.clone(), large.clone());
+        assert_eq!(cache.get(hot, &fingerprint).as_deref(), Some("0"));
+        cache.insert(Path::new("recent"), fingerprint.clone(), large);
+        assert!(cache.bytes <= HASH_CACHE_BYTES);
+        assert!(cache.get(Path::new("older"), &fingerprint).is_none());
+        assert_eq!(cache.get(hot, &fingerprint).as_deref(), Some("0"));
+        assert_eq!(cache.entries.len(), cache.order.len());
     }
 }

@@ -1,5 +1,6 @@
 import { localDate } from "./task-time";
 import { taskRecurrenceProjection } from "./task-recurrence-projection";
+import { entityRetentionProjection } from "./retained-references";
 import { tableReplicaProjection } from "./table-projection";
 import { whiteboardReplicaProjection } from "./whiteboard-projection";
 import {
@@ -18,6 +19,7 @@ import replicaVersion from "@tau/db-schema/schema/replication-version.json";
 import { mainReplicaRootContributor, type MainReplicaRootPorts } from "./retention-roots";
 import {
   admitReplicaHistoryGcPublication,
+  planHistoryGcRecovery,
   prepareReplicaHistoryGcApply,
   deferReplicaHistoryGcApply,
   readReplicaHistoryGcAdmission,
@@ -50,6 +52,7 @@ export function mainReplicaStoreOptions(
   | "compatibleReadEpochs"
   | "localRoots"
   | "admitMaintenancePublication"
+  | "planMaintenanceRecovery"
   | "prepareApply"
   | "deferApply"
   | "readAdmission"
@@ -134,22 +137,30 @@ export function mainReplicaStoreOptions(
     ...(factories.length
       ? {
           projector(database, profile, scope) {
-            const projections = factories.map(create => create(database, profile, scope));
+            // 两类文档可能同时转移同一个目标，全部边落库后再核对一次。
+            const entities =
+              types.includes("content") && types.includes("whiteboard")
+                ? entityRetentionProjection(database, profile, scope)
+                : undefined;
+            const shared = entities ? { isLocal: () => false, ...scope, entities } : scope;
+            const projections = factories.map(create => create(database, profile, shared));
             const recurrence = projections[types.indexOf("task-recurrence")];
             return {
-              refreshDay: () => recurrence?.apply(undefined) ?? [],
+              refreshDay: previous => recurrence?.refreshDay?.(previous) ?? [],
               localInputs: projections.every(projection => projection.localInputs !== undefined)
                 ? [...new Set(projections.flatMap(projection => projection.localInputs ?? []))]
                 : undefined,
               tables: [...new Set(projections.flatMap(projection => projection.tables))],
               apply(changes, source, logicalTables) {
-                return [
-                  ...new Set(
-                    projections.flatMap(projection =>
-                      projection.apply(changes, source, logicalTables)
-                    )
-                  ),
-                ];
+                entities?.begin();
+                const changed = new Set(
+                  projections.flatMap(projection =>
+                    projection.apply(changes, source, logicalTables)
+                  )
+                );
+                if (entities?.apply(changes, source, logicalTables))
+                  for (const table of entities.tables) changed.add(table);
+                return [...changed];
               },
             };
           },
@@ -158,6 +169,7 @@ export function mainReplicaStoreOptions(
     ...(types.includes("content")
       ? {
           admitMaintenancePublication: admitReplicaHistoryGcPublication,
+          planMaintenanceRecovery: planHistoryGcRecovery,
           prepareApply: prepareReplicaHistoryGcApply,
           deferApply: deferReplicaHistoryGcApply,
           readAdmission: readReplicaHistoryGcAdmission,

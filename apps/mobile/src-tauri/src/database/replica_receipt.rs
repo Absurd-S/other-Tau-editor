@@ -224,8 +224,13 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
         if current.hashes.len() != count as usize {
             return Err(INVALID.into());
         }
-        for digest in current.hashes.iter() {
-            hash.update(digest);
+        // 保留原根的逐页字节顺序，分段释放取消机会，写入抢先时无需等整个根计算完。
+        for segment in current.hashes.chunks(8192) {
+            check()?;
+            if pages::version(&reader)? != version {
+                return Err(STALE.into());
+            }
+            hash.update(segment.as_flattened());
         }
         first = count + 1;
     }
@@ -282,7 +287,7 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
             current.publish(None);
         }
         tail::activate(&reader, &path, revision);
-        Ok(json!({"status":"saved","bytes":bytes}))
+        Ok(json!({"status":"saved","bytes":bytes,"fullScan":extended.is_none(),"rootPages":count}))
     } else if receipt.digest == digest {
         if let Some(current) = cache {
             current.publish((!capture).then_some((&request.id, &stamp)));

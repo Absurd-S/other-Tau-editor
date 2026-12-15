@@ -60,7 +60,7 @@ import {
   readSessionResource,
 } from "../../main/modules/database-replication/prepare-pdf-sources";
 import ChatSessionTable from "../../main/modules/tables/chat-session";
-import { installSessionProjection } from "../../main/modules/pi-session-files";
+import { installSessionProjection } from "../../main/modules/database-replication/session-projection";
 import { chatSessionDirOfDb } from "../../main/modules/pi-session-paths";
 import DatabaseConnection from "better-sqlite3";
 import { MobileAiService } from "../../../../mobile/src/services/ai/service";
@@ -200,8 +200,7 @@ it.runIf(process.env.TAU_CHAT_SESSION_PRESSURE === "1")(
         deferred,
         source: source(side),
         read: reference => readSessionResource(side.files, reference, check),
-        install: async (path, before, after, current) =>
-          installSessionProjection(path, before, after, current),
+        install: installSessionProjection,
         check,
         cache,
       });
@@ -730,8 +729,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       return receiveMediaSessionLogs(side.db, {
         source: desktopSource(side),
         read: reference => readSessionResource(side.files, reference, () => undefined),
-        install: async (path, before, after, current) =>
-          installSessionProjection(path, before, after, current),
+        install: installSessionProjection,
         check: () => undefined,
         cache,
       });

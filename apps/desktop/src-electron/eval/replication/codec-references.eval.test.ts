@@ -218,41 +218,48 @@ it("加入检查点必须从完整二进制复核引用，不能接受被删去�
   }
 });
 
-it("持有目标的来源删除整笔回滚，同一事务先移除引用后允许删除", async () => {
-  const store = await peer(),
-    ref = target(store, "held"),
-    doc = new Y.Doc({ gc: false });
-  try {
-    doc.getMap("references").set("embed", { target: ref });
-    save(store, doc);
-    const frames = store.frames();
-    expect(() =>
-      store.write(db =>
-        db.exec(
-          "INSERT INTO targets(title)VALUES('rollback');DELETE FROM targets WHERE title='held'"
-        )
-      )
-    ).toThrow("missing-codec-reference");
-    expect(store.frames()).toEqual(frames);
-    expect(store.driver.db.prepare("SELECT title FROM targets").pluck().all()).toEqual(["held"]);
-    doc.getMap("references").delete("embed");
-    store.write(db => {
-      db.prepare("UPDATE documents SET state=? WHERE id='body'").run(
-        Buffer.from(Y.encodeStateAsUpdate(doc))
-      );
-      db.exec("DELETE FROM targets WHERE title='held'");
-    });
-    expect(store.driver.db.prepare("SELECT title FROM targets").all()).toEqual([]);
-    const loaded = restore(store);
+it.each([false, true])(
+  "批量删除遇到仍被持有的目标整笔回滚，解除引用后允许删除，预建索引=%s",
+  async indexed => {
+    const store = await peer(),
+      ref = target(store, "held"),
+      doc = new Y.Doc({ gc: false });
+    target(store, "free");
+    if (indexed) store.prepareReferenceTarget("targets");
     try {
-      expect(loaded.getMap("references").size).toBe(0);
+      doc.getMap("references").set("embed", { target: ref });
+      save(store, doc);
+      const frames = store.frames();
+      expect(() =>
+        store.write(db =>
+          db.exec(
+            "INSERT INTO targets(title)VALUES('rollback');DELETE FROM targets WHERE title IN ('held','free')"
+          )
+        )
+      ).toThrow("missing-codec-reference");
+      expect(store.frames()).toEqual(frames);
+      expect(
+        store.driver.db.prepare("SELECT title FROM targets ORDER BY title").pluck().all()
+      ).toEqual(["free", "held"]);
+      doc.getMap("references").delete("embed");
+      store.write(db => {
+        db.prepare("UPDATE documents SET state=? WHERE id='body'").run(
+          Buffer.from(Y.encodeStateAsUpdate(doc))
+        );
+        db.exec("DELETE FROM targets WHERE title IN ('held','free')");
+      });
+      expect(store.driver.db.prepare("SELECT title FROM targets").all()).toEqual([]);
+      const loaded = restore(store);
+      try {
+        expect(loaded.getMap("references").size).toBe(0);
+      } finally {
+        loaded.destroy();
+      }
     } finally {
-      loaded.destroy();
+      doc.destroy();
     }
-  } finally {
-    doc.destroy();
   }
-});
+);
 
 it("并发添加和仅删除引用在乱序重放、重开和真实 Rust 接收后保持一致", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tau-binary-reference-"));

@@ -119,6 +119,7 @@ interface ReconcileByPolicyParams {
   fingerprintChanged: boolean;
   autoIndex: boolean;
   reason: MainContentIndexRunReason;
+  contentIds?: readonly number[];
 }
 
 export interface MainContentReconcileResult {
@@ -200,7 +201,8 @@ class MainContentVecIndexQueue implements Module {
     indexDb: Database.Database,
     forceReindex: boolean,
     prepareTasks: boolean,
-    isCurrent: () => boolean = () => true
+    isCurrent: () => boolean = () => true,
+    contentIds?: readonly number[]
   ) {
     const emptyCounts = (): MainContentIndexCounts => ({
       total: 0,
@@ -215,7 +217,10 @@ class MainContentVecIndexQueue implements Module {
       ) as Record<MainContentIndexType, MainContentIndexCounts>,
     };
 
-    const indexedTimes = this.loadIndexedUpdateTimes(indexDb);
+    // 合并后的正文可能沿用较新的实体时间。已定位的改动必须重读，且不能据此清理其他实体。
+    const indexedTimes = contentIds
+      ? new Map<string, number>()
+      : this.loadIndexedUpdateTimes(indexDb);
     const tasks: MainContentVecIndexTask[] = [];
     const candidates = new Set<string>();
     const client = new IndexContentClient();
@@ -231,7 +236,7 @@ class MainContentVecIndexQueue implements Module {
           if (!isCurrent()) throw new Error("索引扫描已失效");
           const id = `${candidate.type}:${candidate.id}`;
           alive.add(id);
-          if (emptyRevisions.get(id) === candidate.updateTime) return;
+          if (!contentIds && emptyRevisions.get(id) === candidate.updateTime) return;
           const indexedTime = indexedTimes.get(id);
           const changed =
             forceReindex || indexedTime === undefined || indexedTime !== candidate.updateTime;
@@ -248,6 +253,11 @@ class MainContentVecIndexQueue implements Module {
                 : input;
             if (!isCurrent()) throw new Error("索引扫描已失效");
             if (!result.content.trim()) {
+              if (
+                contentIds &&
+                !VecDocumentTable.removeIndexByIdAndType(indexDb, candidate.id, candidate.type)
+              )
+                throw new Error("清理空正文向量失败");
               emptyRevisions.set(id, candidate.updateTime);
               return;
             }
@@ -279,11 +289,13 @@ class MainContentVecIndexQueue implements Module {
           bucket.total += 1;
           bucket[key] += 1;
         },
-        prepareTasks
+        prepareTasks,
+        contentIds
       );
       if (!isCurrent()) throw new Error("索引扫描已失效");
-      for (const id of emptyRevisions.keys()) if (!alive.has(id)) emptyRevisions.delete(id);
-      if (prepareTasks) {
+      if (!contentIds)
+        for (const id of emptyRevisions.keys()) if (!alive.has(id)) emptyRevisions.delete(id);
+      if (prepareTasks && !contentIds) {
         const removed = VecDocumentTable.removeIndexesNotIn(indexDb, candidates, [
           ...MAIN_CONTENT_INDEX_TYPES,
           CHAT_PROMPT_TYPE,
@@ -389,6 +401,7 @@ class MainContentVecIndexQueue implements Module {
     }
 
     let reinitialized = false;
+    let contentIds: readonly number[] | undefined;
 
     if (params.fingerprintChanged) {
       VecDocumentTable.clearTableData(indexDb);
@@ -410,7 +423,14 @@ class MainContentVecIndexQueue implements Module {
           );
       }
     } else if (params.autoIndex) {
-      this.ensureVecTableReady(indexDb, params.embeddingConfig.dimensions);
+      const existed = this.ensureVecTableReady(indexDb, params.embeddingConfig.dimensions);
+      if (
+        existed &&
+        params.reason === "replica_committed" &&
+        params.contentIds?.length &&
+        databaseModule.getIndexRebuildState(params.mainDbName, "vec") === "ready"
+      )
+        contentIds = params.contentIds;
     }
 
     if (!params.autoIndex) {
@@ -457,9 +477,13 @@ class MainContentVecIndexQueue implements Module {
         () =>
           !this.isStale(generation) &&
           databaseModule.getDatabase(params.mainDbName) === mainDb &&
-          databaseModule.getIndexDatabase(params.mainDbName) === indexDb
+          databaseModule.getIndexDatabase(params.mainDbName) === indexDb,
+        contentIds
       );
-      this.updateProgress({ phase: "indexing", queued: tasks.length, stats }, true);
+      this.updateProgress(
+        { phase: "indexing", queued: tasks.length, stats: contentIds ? undefined : stats },
+        true
+      );
       let indexed = 0;
       let failed = 0;
       let consecutiveFailures = 0;
@@ -496,7 +520,7 @@ class MainContentVecIndexQueue implements Module {
           indexed += 1;
           consecutiveFailures = 0;
           // 提问不进覆盖率统计（只服务「问了但没写」）
-          if (task.type !== CHAT_PROMPT_TYPE) {
+          if (!contentIds && task.type !== CHAT_PROMPT_TYPE) {
             markIndexed(stats, task.type, previouslyIndexed.has(`${task.type}:${task.id}`));
           }
           this.updateProgress({ processed: indexed + failed, indexed, failed });
@@ -680,13 +704,15 @@ class MainContentVecIndexQueue implements Module {
     if (!tableExists && dimensions > 0) {
       VecDocumentTable.initTableByVecLength(db, dimensions);
     }
+    return Boolean(tableExists);
   }
 
   /** 元数据按批让出事件循环，正文转换在工作线程等待期间不占用主进程。 */
   private async forEachCandidate(
     mainDb: Database.Database,
     visit: (candidate: IndexCandidate) => Promise<void>,
-    withChatPrompts: boolean
+    withChatPrompts: boolean,
+    contentIds?: readonly number[]
   ) {
     let processed = 0;
     const handle = async (candidate: IndexCandidate) => {
@@ -694,10 +720,11 @@ class MainContentVecIndexQueue implements Module {
       processed += 1;
       await yieldEvery(processed, MainContentVecIndexQueue.COLLECT_YIELD_EVERY);
     };
-    for (const candidate of listContentIndexCandidates(mainDb)) await handle(candidate);
+    for (const candidate of listContentIndexCandidates(mainDb, contentIds)) await handle(candidate);
     await yieldToEventLoop();
-    for (const candidate of listMaterialIndexCandidates(mainDb)) await handle(candidate);
-    if (!withChatPrompts) return;
+    for (const candidate of listMaterialIndexCandidates(mainDb, contentIds))
+      await handle(candidate);
+    if (!withChatPrompts || contentIds) return;
     await yieldToEventLoop();
     for (const doc of listChatPromptDocs(mainDb)) {
       await handle({ ...doc, read: () => doc });
