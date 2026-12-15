@@ -42,10 +42,14 @@ export class ReplicaPeerChannel {
     return `${this.root}${bytesHash(Buffer.from(record.actor))}/${bytesHash(bytes)}.json`;
   }
 
-  private async publish(bytes: Uint8Array, fresh = false): Promise<void> {
+  private async publish(bytes: Uint8Array, fresh = false, listed = false): Promise<void> {
     const name = this.name(bytes),
       hash = bytesHash(bytes);
-    let saved = fresh ? undefined : await this.provider.get(name);
+    let saved = fresh
+      ? undefined
+      : listed && this.provider.getListed
+        ? await this.provider.getListed(name)
+        : await this.provider.get(name);
     if (!saved) {
       await this.provider.putImmutable(name, bytes);
       saved = await (this.provider.getListed?.(name) ?? this.provider.get(name));
@@ -151,6 +155,7 @@ export class ReplicaPeerChannel {
     this.currentDigest = undefined;
     const names =
       changes?.filter(name => name.startsWith(this.root)) ?? (await this.names(this.root));
+    const listed = new Set(names);
     if (deferOthers && names.some(name => !name.startsWith(this.root + this.actorHash + "/"))) {
       // 退役记录按被退役设备归档。只有已确认的本机才能先传业务，完整目录到齐前不能签发水位或回收。
       const own = this.root + this.actorHash + "/";
@@ -178,16 +183,16 @@ export class ReplicaPeerChannel {
               this.healthy = false;
               return;
             }
-            return this.confirm(Boolean(changes));
+            return this.confirm(Boolean(changes), listed);
           },
         };
       }
       await this.receive(names.filter(name => !name.startsWith(own)));
     } else await this.receive(names);
-    return this.confirm(Boolean(changes));
+    return this.confirm(Boolean(changes), listed);
   }
 
-  private async confirm(changes: boolean) {
+  private async confirm(changes: boolean, listed: ReadonlySet<string>) {
     let retired = false;
     const records = await this.endpoint.peerRecords();
     const confirmed = new Set<string>();
@@ -197,7 +202,7 @@ export class ReplicaPeerChannel {
     }
     for (const record of records) {
       const digest = bytesHash(record);
-      if (!confirmed.has(digest)) await this.publish(record);
+      if (!confirmed.has(digest)) await this.publish(record, false, listed.has(this.name(record)));
       const value = decodeReplicaPeerRecord(record);
       if (value.kind === "watermark" && value.actor === this.endpoint.configuration.actor)
         this.currentDigest = digest;
@@ -243,7 +248,8 @@ export class ReplicaPeerChannel {
         publishedSequence,
         now: Date.now(),
       });
-      if (!indexed || this.currentDigest !== bytesHash(record)) await this.publish(record, indexed);
+      const confirmed = this.currentDigest === bytesHash(record);
+      if (!indexed || !confirmed) await this.publish(record, indexed, confirmed);
     }
     return this.view();
   }

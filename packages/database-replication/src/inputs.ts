@@ -271,5 +271,5 @@ function latePublication(
     }
   }
   if (missing) return missing === pending.length ? "waiting" : "late-group";
-  return reader.tail.select(db, pending, cut, firstIndependent, reader) ?? "late-proof";
+  return reader.tail.select(db, pending, cut, firstIndependent, reader);
 }

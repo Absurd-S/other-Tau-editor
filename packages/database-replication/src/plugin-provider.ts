@@ -50,10 +50,11 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
           const identity = createHash("sha256")
             .update(canonicalJson([root, target.pluginId, target.config]))
             .digest("hex");
-          this.index = (scope, receipt) =>
+          this.index = (scope, receipt, prefixes) =>
             this.readIndex(
               createHash("sha256").update(identity).update(scope).digest("hex"),
-              receipt
+              receipt,
+              prefixes
             );
         }
       }
@@ -216,50 +217,84 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
   }
   private async readIndex(
     binding: string,
-    receipt?: ReplicaTransferReceipt
+    receipt?: ReplicaTransferReceipt,
+    prefixes?: readonly string[]
   ): Promise<ReplicaIndex> {
+    const started = Date.now();
+    let pages = 0;
+    let rebuild: ReplicaIndex["rebuild"] = receipt ? "binding" : "initial";
     if (receipt?.binding === binding) {
       let cursor = receipt.cursor;
       const seen = new Set([cursor]);
       const names = new Set<string>();
       for (;;) {
         const page = await this.changeBatch(cursor);
-        if (page.resetRequired) break;
+        pages++;
+        if (page.resetRequired) {
+          rebuild = "expired";
+          break;
+        }
         if (
           (page.hasMore && !page.entries.length) ||
           (seen.has(page.cursor) && (page.entries.length || page.cursor !== cursor))
         )
           throw new Error("同步变更游标没有前进");
-        let rebuild = false;
+        let deleted = false;
         for (const item of page.entries) {
           if (!item.path.startsWith(this.root)) continue;
           this.name(item.path);
           // 删除可能撤销先前的发布确认，须先核对远端现有原件再决定是否补传。
-          if (item.type === "delete") rebuild = true;
+          if (item.type === "delete") deleted = true;
           else names.add(item.path);
         }
-        if (rebuild) break;
+        if (deleted) {
+          rebuild = "deleted";
+          break;
+        }
         cursor = page.cursor;
-        if (!page.hasMore) return { binding, cursor, names: [...names], baseline: false };
+        if (!page.hasMore)
+          return {
+            binding,
+            cursor,
+            names: [...names],
+            baseline: false,
+            pages,
+            changesMs: Date.now() - started,
+          };
         seen.add(cursor);
       }
     }
     const head = await this.changeBatch();
     if (head.resetRequired || head.hasMore) throw new Error("同步变更基线无效");
-    return { binding, cursor: head.cursor, names: await this.files(this.root), baseline: true };
+    const changesMs = Date.now() - started;
+    // 先取游标再列所需目录，列举期间的并发提交由下一轮按游标追平。
+    const roots = prefixes?.length ? prefixes : [this.root];
+    const names: string[] = [];
+    for (let offset = 0; offset < roots.length; offset += 4) {
+      const results = await Promise.allSettled(
+        roots.slice(offset, offset + 4).map(root => this.files(root))
+      );
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+        for (const name of result.value) names.push(name);
+      }
+    }
+    return {
+      binding,
+      cursor: head.cursor,
+      names,
+      baseline: true,
+      rebuild,
+      pages: pages + 1,
+      changesMs,
+    };
   }
   private async changedObjects(prefix: string, cursor?: string) {
     this.name(prefix, true);
     if (cursor === undefined) {
       const head = await this.changeBatch();
       if (head.resetRequired) throw new Error("同步变更基线无效");
-      const names: string[] = [];
-      let after: string | undefined;
-      do {
-        const page = await this.list(prefix, after);
-        names.push(...page.names);
-        after = page.next;
-      } while (after);
+      const names = await this.listAll(prefix);
       return { names, cursor: head.cursor, hasMore: false };
     }
     const seen = new Set([cursor]);

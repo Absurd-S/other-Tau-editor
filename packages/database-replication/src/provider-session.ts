@@ -159,8 +159,8 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
     void task.finally(() => this.pending.delete(task)).catch(() => undefined);
     return task;
   }
-  index(scope: string, receipt?: ReplicaTransferReceipt) {
-    return this.request(async provider => provider.index?.(scope, receipt));
+  index(scope: string, receipt?: ReplicaTransferReceipt, prefixes?: readonly string[]) {
+    return this.request(async provider => provider.index?.(scope, receipt, prefixes));
   }
   getListed(name: string) {
     return this.request(provider => provider.getListed?.(name) ?? provider.get(name));

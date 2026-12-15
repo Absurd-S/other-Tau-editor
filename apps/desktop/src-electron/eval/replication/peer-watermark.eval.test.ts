@@ -192,11 +192,21 @@ it("设备声明同位置重开不产生新版本，显式退役不能被后继a
       right.db.prepare("SELECT * FROM replica_events").all(),
       right.db.prepare("SELECT * FROM replica_outbox").all(),
     ];
+    const phoneRead = async (sql: string) =>
+      right.db.prepare(sql).all() as Record<string, unknown>[];
+    const stamp = () => right.stamp();
+    await peersB.preparePageRecords(phoneRead, stamp);
+    expect(peersB.view().verified).toBe(true);
     const retirement = peersA.retire("phone", 44);
     expect(peersB.receive(retirement)).toBe("known");
     expect(peersB.receive(phone)).toBe("known");
     expect(peersB.view().devices.find(device => device.current)?.state).toBe("retired");
     expect(() => peersB.watermark(input, 45)).toThrow("REPLICA_DEVICE_RETIRED");
+    const reopenedPhone = new ReplicaPeers(right.db, b.configuration);
+    await reopenedPhone.preparePageRecords(async sql => (await phoneRead(sql)).slice(0, -1), stamp);
+    expect(() => reopenedPhone.watermark(input, 46)).toThrow("REPLICA_DEVICE_RETIRED");
+    await reopenedPhone.preparePageRecords(phoneRead, stamp);
+    expect(reopenedPhone.view()).toEqual(peersB.view());
     expect([
       right.db.prepare("SELECT * FROM replica_events").all(),
       right.db.prepare("SELECT * FROM replica_outbox").all(),

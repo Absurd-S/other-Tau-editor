@@ -14,6 +14,9 @@ export interface ReplicaIndex {
   readonly cursor: string;
   readonly names: readonly string[];
   readonly baseline: boolean;
+  readonly rebuild?: "initial" | "binding" | "expired" | "deleted";
+  readonly changesMs?: number;
+  readonly pages?: number;
 }
 
 export function sealTransferReceipt(value: ReplicaTransferReceipt) {

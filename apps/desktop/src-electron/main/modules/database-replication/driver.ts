@@ -253,6 +253,10 @@ export class ReplicaDriver extends SharedReplicaDriver {
       (process.versions.electron && process.type === "browser"
         ? (require("electron") as typeof import("electron")).app
         : undefined);
+    // 大批次捕获反复核对写前水位，复用语句但每次都从同一连接读最新值。
+    const dataVersion = rawPrepare(database, "PRAGMA data_version").safeIntegers(true).pluck();
+    const schemaVersion = rawPrepare(database, "PRAGMA schema_version").safeIntegers(true).pluck();
+    const changes = rawPrepare(database, "SELECT total_changes()").safeIntegers(true).pluck();
     super({
       database,
       command: (name, value) => nativeCommand(database, name, value),
@@ -262,9 +266,9 @@ export class ReplicaDriver extends SharedReplicaDriver {
       stamp: () =>
         JSON.stringify(
           [
-            database.pragma("data_version", { simple: true }),
-            database.pragma("schema_version", { simple: true }),
-            totalChanges(database) -
+            dataVersion.get(),
+            schemaVersion.get(),
+            (changes.get() as bigint) -
               (commitEffects.get(nativeHandle(database))?.ignoredChanges ?? 0n) -
               (consumedEvents.get(nativeHandle(database)) ?? 0n),
           ],

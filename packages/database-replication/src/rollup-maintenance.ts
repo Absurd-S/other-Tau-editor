@@ -122,6 +122,27 @@ export class ReplicaRollupMaintenance {
   private retryAfter = -Infinity;
   private failures = 0;
   private generation: number | undefined;
+  private async measure<T>(
+    step: "rollup-snapshot" | "rollup-verify" | "rollup-adopt" | "rollup-prune",
+    operation: () => Promise<T>
+  ): Promise<T> {
+    const started = Date.now();
+    try {
+      const result = await operation();
+      const durationMs = Date.now() - started;
+      if (durationMs >= 500)
+        this.source.diagnostics.emit("transport", "summary", { step, durationMs });
+      return result;
+    } catch (error) {
+      this.source.diagnostics.changed(
+        "transport",
+        "summary",
+        { step, durationMs: Date.now() - started, outcome: "error" },
+        error
+      );
+      throw error;
+    }
+  }
   constructor(
     private readonly source: ReplicaStore,
     private readonly provider: ReplicaObjectProvider,
@@ -361,21 +382,23 @@ export class ReplicaRollupMaintenance {
           context.check();
           if (context.shouldYield?.()) throw defer;
         };
-        let snapshot: ReplicaRollupSnapshot | ReplicaRollupProcess | undefined;
-        try {
-          checkSnapshot();
-          snapshot = await this.snapshot(checkSnapshot);
-        } catch (error) {
-          if (error === defer) return;
-          throw error;
-        }
+        const snapshot = await this.measure("rollup-snapshot", async () => {
+          try {
+            checkSnapshot();
+            return await this.snapshot(checkSnapshot);
+          } catch (error) {
+            if (error !== defer) throw error;
+          }
+        });
         if (!snapshot) return;
         try {
           context.check();
           if (context.shouldYield?.()) return;
           context.onProgress?.({ stage: due ? "publishing-rollup" : "verifying-rollup" });
           if ("execute" in snapshot) {
-            const id = await snapshot.execute(due ? undefined : rollup?.id, context);
+            const id = await this.measure("rollup-verify", () =>
+              snapshot.execute(due ? undefined : rollup?.id, context)
+            );
             context.check();
             if (id === undefined) return;
             if (!due && id !== rollup?.id) throw new Error("REPLICA_ROLLUP_INVALID");
@@ -403,7 +426,10 @@ export class ReplicaRollupMaintenance {
         }
         if (!rollup) return;
         context.check();
-        await receiveReplicaRollup(this.source, rollup, this.schemaRevision, context.check);
+        const verified = rollup;
+        await this.measure("rollup-adopt", () =>
+          receiveReplicaRollup(this.source, verified, this.schemaRevision, context.check)
+        );
         this.verified = rollup.id;
         if (due)
           this.source.diagnostics.emit("transport", "rollup", {
@@ -419,7 +445,7 @@ export class ReplicaRollupMaintenance {
         this.provider.deleteObjects &&
         this.verified === rollup.id &&
         this.pruned !== rollup.id &&
-        (await this.prune(context, rollup))
+        (await this.measure("rollup-prune", () => this.prune(context, rollup!)))
       )
         this.pruned = rollup.id;
     } catch (error) {

@@ -6,6 +6,7 @@ import {
   type ReplicaCodecs,
   type TablePolicy,
 } from "@tau/db-schema/replication";
+import type Database from "better-sqlite3";
 import { applyAllocatorSequences } from "./allocator-sequences";
 import { Buffer, isReplicaBytes } from "./bytes";
 import { readReplicationCatalog } from "./catalog";
@@ -131,7 +132,7 @@ function replayLocalCapture(
   try {
     driver.mode = 0;
     driver.db.transaction(() => {
-      driver.db.pragma("defer_foreign_keys=ON");
+      driver.db.exec("PRAGMA defer_foreign_keys=ON");
       driver.applyCaptured(bytes);
       if (driver.take().length)
         throw new Error("REPLICA_LOCAL_CAPTURE_SIDE_EFFECT: 本机回放产生同步副作用，原批次保留");
@@ -188,16 +189,21 @@ function readBatchPage(
     };
   });
 }
+const partQueries = new WeakMap<ReplicaDriver, Database.Statement>();
 function readBytes(driver: ReplicaDriver, batch: Batch): Buffer {
   if (batch.bytes) {
     if (batch.bytes.length !== batch.length || hash(batch.bytes) !== batch.payloadHash)
       throw new Error("新增捕获载荷损坏，原件保留");
     return batch.bytes;
   }
-  const rows = driver.db
-    .prepare("SELECT part,bytes,sha256 FROM replica_capture_parts WHERE batch_id=? ORDER BY part")
-    .safeIntegers(true)
-    .iterate(BigInt(batch.id)) as Iterable<{
+  let query = partQueries.get(driver);
+  if (!query) {
+    query = driver.db
+      .prepare("SELECT part,bytes,sha256 FROM replica_capture_parts WHERE batch_id=? ORDER BY part")
+      .safeIntegers(true);
+    partQueries.set(driver, query);
+  }
+  const rows = query.iterate(BigInt(batch.id)) as Iterable<{
     part: bigint;
     bytes: Buffer;
     sha256: string;
@@ -325,7 +331,7 @@ async function openObservation(
         if (rows.some(row => !configuration.tables.includes(row.table)))
           throw new Error("逆向捕获超出已配置物理表");
         driver.db.transaction(() => {
-          driver.db.pragma("defer_foreign_keys=ON");
+          driver.db.exec("PRAGMA defer_foreign_keys=ON");
           const apply = () => driver.applyCaptured(inverse, access.localInverse);
           if (
             driver.pages &&

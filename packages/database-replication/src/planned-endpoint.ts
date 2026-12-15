@@ -703,11 +703,11 @@ export class PlannedReplicaEndpoint {
   localSequence() {
     return this.mutate(store => store.localSequence());
   }
-  private async preparePageHorizon(store: ReplicaStore) {
+  private async preparePageRead(store: ReplicaStore, kind: "peers" | "horizon") {
     const cache = this.#cache;
     if (!this.access.checksPendingOnRead || !cache || cache.store !== store) return;
     // mutate 已核对读前水位。原生查询和再次读水位均检查空队列，不在候选事务内推进捕获。
-    await store.preparePageHorizon(async sql => {
+    const read = async (sql: string) => {
       const token = cache.token;
       const response = await this.access.request({ command: "query", sql }).catch(error => {
         if (String(error).includes("REPLICA_QUERY_CAPACITY")) return;
@@ -720,11 +720,13 @@ export class PlannedReplicaEndpoint {
       if (!current || typeof current !== "object" || Reflect.get(current, "token") !== token)
         return;
       return this.queryRows(response);
-    });
+    };
+    if (kind === "peers") await store.preparePagePeers(read);
+    else await store.preparePageHorizon(read);
   }
   peerPosition() {
     return this.mutate(async store => {
-      await this.preparePageHorizon(store);
+      await this.preparePageRead(store, "horizon");
       return store.peerPosition();
     });
   }
@@ -754,15 +756,22 @@ export class PlannedReplicaEndpoint {
   }
   preparePeerWatermark(input: Parameters<ReplicaStore["preparePeerWatermark"]>[0]) {
     return this.mutate(async store => {
-      await this.preparePageHorizon(store);
+      await this.preparePageRead(store, "horizon");
+      await this.preparePageRead(store, "peers");
       return store.preparePeerWatermark(input);
     });
   }
   peerView() {
-    return this.mutate(store => store.peerView());
+    return this.mutate(async store => {
+      await this.preparePageRead(store, "peers");
+      return store.peerView();
+    });
   }
   peerRecords() {
-    return this.mutate(store => store.peerRecords());
+    return this.mutate(async store => {
+      await this.preparePageRead(store, "peers");
+      return store.peerRecords();
+    });
   }
   knownPeerRecords(hashes: readonly string[]) {
     return this.mutate(store => store.knownPeerRecords(hashes));

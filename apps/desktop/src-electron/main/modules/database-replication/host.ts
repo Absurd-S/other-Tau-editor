@@ -892,7 +892,8 @@ export class DesktopReplicaHost {
           process.type === "browser" ? encodeDesktopCheckpointPart : undefined,
           database.name && database.name !== ":memory:"
             ? desktopReplicaJoinPages(database.name + ".replica-rollup-pages")
-            : undefined
+            : undefined,
+          "idle"
         ));
       };
       let activationError: Error | undefined;

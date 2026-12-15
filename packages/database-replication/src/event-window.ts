@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { canonicalJson, compareStamp, referenceKey } from "@tau/db-schema/replication";
 import type { LogicalRow, ReplicaEvent, RowReference } from "@tau/db-schema/replication";
 import { createHash } from "./crypto";
+import { packetLengthSql } from "./packet-storage";
 
 export interface EventWindowLimits {
   readonly maxTransactions?: number;
@@ -251,7 +252,13 @@ function restoreUpdate(
   budget: number
 ): Entry | undefined {
   const event = reader.event(id);
-  if (!event || reader.policy(event) !== "update" || event.mutations.length !== hint.origins.length)
+  const kind = event && reader.policy(event);
+  if (
+    !event ||
+    event.id !== id ||
+    (kind !== "update" && kind !== "edit") ||
+    event.mutations.length !== hint.origins.length
+  )
     return;
   const before: [string, LogicalRow][] = [];
   for (const [index, mutation] of event.mutations.entries()) {
@@ -335,6 +342,8 @@ export class PublicationTail {
     const hints: [string, RowOrigin[] | null][] = [];
     let budget = 128 * 1024;
     for (const [id, entry] of [...this.#entries].reverse()) {
+      // 持久提示没有整组的边界，不能让它在重开后退化成单笔证明。
+      if (entry && "before" in entry && entry.events.length !== 1) continue;
       if (entry && "before" in entry && entry.before.some(([, row]) => !row || row.deleted))
         continue;
       const origins = !entry
@@ -384,6 +393,7 @@ export class PublicationTail {
     before: ReadonlyMap<string, LogicalRow>,
     policy: LateEventPolicy
   ) {
+    if (events.length > 1) events = [...events].sort(compareStamp);
     const event = events.at(-1);
     if (!event) return;
     const clock = BigInt(event.clock);
@@ -393,18 +403,32 @@ export class PublicationTail {
       return;
     }
     this.#high = clock;
-    if (events.length !== 1) return;
+    if (events.length > this.limits.maxTransactions) return;
     const kind = policy(event);
     const budget = this.limits.maxBytes;
-    if (kind === "independent") this.#entries.set(event.id, null);
-    else if (kind === "update") {
-      const rows = event.mutations.map(m => {
-        const key = referenceKey(m.row);
-        return [key, before.get(key) ?? null] as const;
-      });
+    if (events.length === 1 && kind === "independent") this.#entries.set(event.id, null);
+    else if (
+      (events.length === 1 && kind === "update") ||
+      (kind === "edit" && events.every(member => policy(member) === "edit"))
+    ) {
+      const keys = new Set<string>();
+      for (const member of events)
+        for (const mutation of member.mutations) {
+          const key = referenceKey(mutation.row);
+          if (mutation.kind !== "update" && mutation.kind !== "create") return;
+          if (mutation.kind === "update" && !before.has(key) && !keys.has(key)) return;
+          keys.add(key);
+        }
+      const rows = [...keys].map(key => [key, before.get(key) ?? null] as const);
       const bytes = boundedSize({ events, before: rows }, budget);
       if (bytes > budget) return;
-      this.#entries.set(event.id, { event, events, firstClock: clock, before: rows, bytes });
+      this.#entries.set(event.id, {
+        event,
+        events,
+        firstClock: BigInt(events[0]!.clock),
+        before: rows,
+        bytes,
+      });
       this.#bytes += bytes;
     } else return;
     while (this.#entries.size > 1024 || this.#bytes > budget) {
@@ -420,38 +444,78 @@ export class PublicationTail {
     cut: bigint,
     firstIndependent: bigint,
     reader: TailReader
-  ): EventWindowSelection | undefined {
+  ):
+    | EventWindowSelection
+    | "late-proof-limit"
+    | "late-proof-group"
+    | "late-proof-origin"
+    | "late-proof-order"
+    | "late-proof-missing" {
     const tail = db
       .prepare(
         "SELECT e.id,e.lamport FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE a.status='applied' AND e.lamport>=? LIMIT 1025"
       )
       .all(cut) as { id: string; lamport: bigint }[];
-    // 已有成员后来被编入多事件发布组时，单事件前值不能再证明组边界。
-    const grouped = db.prepare(`SELECT 1 FROM replica_publication_members m
+    if (tail.length > 1024) return "late-proof-limit";
+    const ids = new Set(tail.map(row => row.id));
+    const grouped = db
+      .prepare(`SELECT s.event_id FROM replica_publication_members m
       JOIN replica_publication_members s ON s.publication_id=m.publication_id
-      WHERE m.event_id=? AND s.event_id<>m.event_id LIMIT 1`);
+      WHERE m.event_id=? AND s.event_id<>m.event_id LIMIT 129`)
+      .pluck();
+    const covered = new Set<string>();
+    let recoveryBudget = this.limits.maxBytes;
+    let length: Database.Statement | undefined;
     for (const row of tail) {
       const entry = this.#entries.get(row.id);
-      if (
-        entry === undefined ||
-        (entry === null && row.lamport >= firstIndependent) ||
-        grouped.get(row.id)
-      )
-        return;
-      // 重开后宿主的可交换性判定可能收紧，不能仅凭旧分类跳过事件。
-      if (entry === null && this.#fromReceipt) {
-        const event = reader.event(row.id);
-        if (!event || reader.policy(event) !== "independent") return;
+      if (entry && "events" in entry && entry.events.length > 1) {
+        // 组前值只覆盖原清单。跨越切点、成员改变或前值重叠都必须重新裁决。
+        const siblings = new Set(grouped.all(row.id) as string[]);
+        if (siblings.size !== entry.events.length - 1) return "late-proof-group";
+        for (const member of entry.events) {
+          if (
+            !ids.has(member.id) ||
+            covered.has(member.id) ||
+            (member.id !== row.id && (!siblings.has(member.id) || this.#entries.has(member.id)))
+          )
+            return "late-proof-group";
+          covered.add(member.id);
+        }
       }
     }
-    const ids = new Set(tail.map(row => row.id));
+    for (const row of tail) {
+      if (covered.has(row.id)) continue;
+      const entry = this.#entries.get(row.id);
+      if (grouped.get(row.id)) return "late-proof-group";
+      if (entry == null && row.lamport >= firstIndependent) return "late-proof-order";
+      // 丢失提示时只允许按原件重新证明独立性，普通更新没有前值仍完整重放。
+      if (entry === undefined || (entry === null && this.#fromReceipt)) {
+        length ??= db
+          .prepare(`SELECT ${packetLengthSql("payload")} FROM replica_events WHERE id=?`)
+          .pluck();
+        const size = Number(length.get(row.id));
+        if (!Number.isSafeInteger(size) || size <= 0 || size > recoveryBudget)
+          return "late-proof-limit";
+        recoveryBudget -= size;
+        const event = reader.event(row.id);
+        if (
+          !event ||
+          event.id !== row.id ||
+          BigInt(event.clock) !== row.lamport ||
+          reader.policy(event) !== "independent"
+        )
+          return "late-proof-missing";
+      }
+    }
     const entries: Entry[] = [];
     let budget = this.limits.maxBytes;
+    let remaining = this.limits.maxTransactions;
     for (const [id, entry] of this.#entries) {
       if (!entry || !ids.has(id)) continue;
-      if (entries.length >= this.limits.maxTransactions) return;
       const update = "origins" in entry ? restoreUpdate(id, entry, reader, budget) : entry;
-      if (!update || update.bytes > budget) return;
+      if (!update) return "late-proof-origin";
+      remaining -= update.events.length;
+      if (remaining < 0 || update.bytes > budget) return "late-proof-limit";
       budget -= update.bytes;
       entries.push(update);
     }

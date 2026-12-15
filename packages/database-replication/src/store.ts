@@ -2898,6 +2898,11 @@ export class ReplicaStore {
   localSequence(): string {
     return this.state().next_sequence.toString();
   }
+  async preparePagePeers(read: Parameters<typeof readCompletePageHorizon>[2]): Promise<void> {
+    if (!this.#pageSession || !this.driver.pages) return;
+    await this.peerStore().preparePageRecords(read, () => this.driver.stamp());
+    this.#pageSession.check();
+  }
   async preparePageHorizon(read: Parameters<typeof readCompletePageHorizon>[2]): Promise<void> {
     if (!this.#pageSession || !this.driver.pages) return;
     const { revision, profile_hash: profile } = this.state();

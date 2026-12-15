@@ -6,6 +6,7 @@ import { canonicalJson, decodeReplicaEvent, encodeReplicaEvent } from "@tau/db-s
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
 import { buildIncrementalReader, peer, binding, namespace, schema, policies } from "./fixture";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { desktopIncrementalPlanner } from "../../main/modules/database-replication/incremental-plan";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
@@ -665,6 +666,81 @@ it("尾段重算保留协同文字、仅删除更新、计数集合与记录内�
   expect(warm.replayDiagnostics.mode).toBe("window");
   expect(warm.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("远端本机");
   equal(warm, cold);
+});
+
+// 普通窗口已被独立后台写入挤出，迟到正文仍须以整组前值撤回另一端编辑。
+it.each([true, false])("迟到正文只重算具有完整前值的编辑组，组预算足够=%s", async fits => {
+  const checkpoint = await seed();
+  const source = await make(checkpoint, "author");
+  const late = await make(checkpoint, "late");
+  const full = await make(checkpoint, "oracle", false);
+  const warm = await peer(checkpoint, ":memory:", "receiver", {
+    storeOptions: {
+      eventWindow: { maxTransactions: fits ? 2 : 1 },
+      lateEventPolicy: event =>
+        event.mutations.every(m => m.row.table === "folders")
+          ? "independent"
+          : event.mutations.every(m => m.row.table === "notes" && m.kind === "update")
+            ? "edit"
+            : undefined,
+    },
+  });
+  stores.push(warm);
+  source.write(db => db.exec("UPDATE notes SET body='first'"));
+  source.write(db => db.exec("UPDATE notes SET title='paired'"));
+  source.registerPublication({ id: "editor", events: ["author#1", "author#2"] });
+  for (let i = 0; i < 8; i++)
+    source.write(db => db.prepare("INSERT INTO folders(title) VALUES(?)").run(String(i)));
+  late.write(db => db.exec("UPDATE notes SET body='late'"));
+  for (const store of [warm, full]) {
+    await apply(store, source.frames());
+    await apply(store, late.frames());
+  }
+  equal(warm, full);
+  expect(warm.replayDiagnostics.mode).toBe(fits ? "window" : "full");
+  warm.assertOriginalReplay();
+});
+
+// 真实归档事务会在写新版本时追加旧版本的退役标记，只有同笔归档可以进入迟到编辑组。
+it.each([true, false])("迟到的历史退役不能脱离版本创建使用正文窗口，同笔归档=%s", async paired => {
+  const open = async (actor: string, seed?: ReplicaCheckpoint, full = false) => {
+    const store = await peer(seed, ":memory:", actor, {
+      initialize(db) {
+        db.exec(`CREATE TABLE content_history_versions(id TEXT PRIMARY KEY NOT NULL,version_key TEXT NOT NULL);
+          CREATE TABLE content_history_retirements(version_id TEXT PRIMARY KEY NOT NULL);
+          CREATE TABLE knowledge_ai_insights(id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL)`);
+        if (!seed) db.exec("INSERT INTO content_history_versions VALUES('old','original')");
+      },
+      policies: {
+        ...policies,
+        content_history_versions: { identity: "natural" },
+        content_history_retirements: { identity: "natural", appendOnly: true },
+      },
+      storeOptions: {
+        eventWindow: full ? false : { maxTransactions: 2 },
+        lateEventPolicy: mainReplicaStoreOptions({}, {}).lateEventPolicy,
+      },
+    });
+    stores.push(store);
+    return store;
+  };
+  const mobile = await open("mobile");
+  const checkpoint = mobile.checkpoint();
+  const warm = await open("desktop", checkpoint),
+    full = await open("oracle", checkpoint, true);
+  mobile.write(db => {
+    if (paired) db.exec("INSERT INTO content_history_versions VALUES('next','archived')");
+    db.exec("INSERT INTO content_history_retirements VALUES('old')");
+  });
+  for (let i = 0; i < 6; i++)
+    warm.write(db =>
+      db.prepare("INSERT INTO knowledge_ai_insights(label) VALUES(?)").run(String(i))
+    );
+  await apply(full, warm.frames());
+  for (const side of [warm, full]) await apply(side, mobile.frames());
+  expect(warm.replayDiagnostics.mode).toBe(paired ? "window" : "full");
+  equal(warm, full);
+  warm.assertOriginalReplay();
 });
 
 // 删除 gg 的编辑发生在一段独立后台写入之前，迟到时接收端可能已经重开。

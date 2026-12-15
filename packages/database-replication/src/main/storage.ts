@@ -99,6 +99,9 @@ export function mainReplicaStoreOptions(
         )
       )
         return "update";
+      const addsHistory = mutations.some(
+        item => item.row.table === "content_history_versions" && item.kind === "create"
+      );
       if (
         mutations.every(m => {
           switch (m.row.table) {
@@ -109,6 +112,9 @@ export function mainReplicaStoreOptions(
               );
             case "content_document_states":
               return m.kind === "update" && Object.keys(m.fields).every(field => field === "state");
+            case "content_history_retirements":
+              // 自动归档会与新版本一起追加退役标记。单独退役和改写旧版本仍走完整裁决。
+              return m.kind === "create" && addsHistory;
             case "content_history_versions":
             case "content_history_resources":
               return m.kind === "create";

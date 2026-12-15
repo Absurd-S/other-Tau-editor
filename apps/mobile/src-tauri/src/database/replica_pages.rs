@@ -112,22 +112,40 @@ pub(super) fn block(
     first: u32,
     count: u32,
 ) -> Result<Vec<u8>, String> {
+    let mut result = Vec::with_capacity(count as usize * page_size);
+    visit_pages(tx, page_size, first, count, |_, page| {
+        result.extend_from_slice(page)
+    })?;
+    Ok(result)
+}
+
+// 核验只需要页摘要，直接消费 pager 返回的页，避免每段再分配和复制整块。
+pub(super) fn visit_pages(
+    tx: &Connection,
+    page_size: usize,
+    first: u32,
+    count: u32,
+    mut visit: impl FnMut(u32, &[u8]),
+) -> Result<(), String> {
     let mut query = tx
         .prepare_cached("SELECT data FROM sqlite_dbpage('main') WHERE pgno=?1")
         .map_err(read_error)?;
-    let mut result = Vec::with_capacity(count as usize * page_size);
     for index in 0..count {
-        query
+        let valid = query
             .query_row([first + index], |row| {
-                result.extend_from_slice(row.get_ref(0)?.as_blob()?);
-                Ok(())
+                let page = row.get_ref(0)?.as_blob()?;
+                if page.len() != page_size {
+                    return Ok(false);
+                }
+                visit(first + index, page);
+                Ok(true)
             })
             .map_err(read_error)?;
-        if result.len() != (index + 1) as usize * page_size {
+        if !valid {
             return Err(INVALID.into());
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 pub(super) fn check_receipt(

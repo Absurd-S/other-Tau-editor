@@ -1,6 +1,15 @@
 import type Database from "better-sqlite3";
 
 const scopeChanges = new WeakMap<Database.Database, bigint>();
+// 原生回放切换触发器时，SQLite 会遍历连接上的全部语句。只复用语句，每批仍重新读取开关。
+const scopeQueries = new WeakMap<
+  Database.Database,
+  {
+    exists: Database.Statement;
+    active?: Database.Statement;
+    update?: Database.Statement;
+  }
+>();
 
 /** 临时安装开关不属于持久资料变更，其余直接写入和触发器效果仍计入。 */
 export function replicaDataChanges(db: Database.Database): bigint {
@@ -16,26 +25,31 @@ export function withReplicaInstallScope(
   body: () => void,
   options: { required?: boolean } = {}
 ): void {
-  const present = Boolean(
-    db
-      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_install_context'")
-      .get()
-  );
-  if (!present) {
+  let queries = scopeQueries.get(db);
+  if (!queries) {
+    queries = {
+      exists: db.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_install_context'"
+      ),
+    };
+    scopeQueries.set(db, queries);
+  }
+  if (!queries.exists.get()) {
     if (options.required) throw new Error("复制安装作用域缺失，原数据保留");
     body();
     return;
   }
-  const active = db
+  queries.active ??= db
     .prepare("SELECT active FROM replica_install_context WHERE id='main'")
-    .pluck()
-    .get();
+    .pluck();
+  const active = queries.active.get();
   if (!db.inTransaction || (active !== 0n && active !== 0))
     throw new Error("复制安装作用域无效，原输入保留");
+  const update = (queries.update ??= db.prepare(
+    "UPDATE replica_install_context SET active=? WHERE id='main'"
+  ));
   const setActive = (value: number) => {
-    const result = db
-      .prepare("UPDATE replica_install_context SET active=? WHERE id='main'")
-      .run(value);
+    const result = update.run(value);
     scopeChanges.set(db, (scopeChanges.get(db) ?? 0n) + BigInt(result.changes));
   };
   setActive(1);

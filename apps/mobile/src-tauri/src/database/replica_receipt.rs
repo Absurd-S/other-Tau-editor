@@ -214,23 +214,22 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
         if pages::version(&tx)? != version {
             return Err(STALE.into());
         }
-        let block = pages::block(&tx, size, first, length)?;
-        drop(tx);
-        for (index, page) in block.chunks_exact(size).enumerate() {
+        let mut matched = true;
+        pages::visit_pages(&tx, size, first, length, |number, page| {
             let digest = digest::digest(&SHA256, page);
             if let Some(rewind) = &rewind {
-                match rewind.original(first + index as u32, digest.as_ref()) {
+                match rewind.original(number, digest.as_ref()) {
                     Some(Some(original)) => hash.update(&original),
                     Some(None) => {}
-                    None => {
-                        return Ok(
-                            json!({"status":"miss","bytes":u64::from(first-1+length)*size as u64}),
-                        )
-                    }
+                    None => matched = false,
                 }
             } else {
                 hash.update(digest.as_ref());
             }
+        })?;
+        drop(tx);
+        if !matched {
+            return Ok(json!({"status":"miss","bytes":u64::from(first-1+length)*size as u64}));
         }
         first += length;
     }

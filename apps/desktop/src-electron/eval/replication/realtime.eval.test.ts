@@ -291,6 +291,109 @@ it("实时连接空闲时延后兜底，空检查不展示传输或刷新数据�
   );
 });
 
+it("提交合并期可以准备本机原件，暂停须等准备退出且不能提前发布", async () => {
+  const f = await setup();
+  f.state("connected");
+  await vi.waitFor(() => expect(f.sync.status.phase).toBe("idle"));
+  const pending = Promise.withResolvers<void>();
+  const before = new Set(f.objects.keys());
+  let prepared = false;
+  Object.assign(f.target, {
+    async prepareLocal() {
+      prepared = true;
+      await pending.promise;
+    },
+  });
+  f.target.write(db => db.exec("INSERT INTO folders(title)VALUES('pending')"));
+  let stopped = false;
+  const stop = f.sync.stop().then(() => {
+    stopped = true;
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prepared).toBe(true);
+    expect(stopped).toBe(false);
+  } finally {
+    pending.resolve();
+    await stop;
+  }
+  expect(new Set(f.objects.keys())).toEqual(before);
+  expect(f.visible()).toEqual(["pending"]);
+});
+
+// 实库首次连接曾在自动滚动核验中停留数十秒，手动检查和新原件不能被它挡住。
+it("桌面自动整理只在没有收发的空闲轮次运行，停用后撤销预约", async () => {
+  const f = await setup();
+  await f.sync.stop();
+  const target = await peer(f.source.checkpoint(), ":memory:", "idle-maintenance", {
+    storeOptions: { protocolEpoch: 1, compatibleReadEpochs: [] },
+  });
+  const observed: string[][] = [];
+  const sync = new AutomaticReplicaSync(
+    target,
+    f.provider,
+    1,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async context => {
+      context.check();
+      observed.push(
+        target.driver.db
+          .prepare("SELECT title FROM folders ORDER BY title")
+          .pluck()
+          .all() as string[]
+      );
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "idle"
+  );
+  cleanup.push(async () => {
+    await sync.stop();
+    target.close();
+  });
+  await sync.start();
+  await sync.syncNow();
+  expect(observed).toEqual([]);
+  f.source.write(db => db.exec("INSERT INTO folders(title) VALUES('arrived')"));
+  for (const frame of f.source.frames())
+    f.objects.set(sync.eventsRoot + bytesHash(frame) + ".bin", frame);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(target.driver.db.prepare("SELECT title FROM folders").pluck().get()).toBe("arrived");
+  expect(observed).toEqual([]);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(observed).toEqual([["arrived"]]);
+  await sync.syncNow();
+  await sync.stop();
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(observed).toEqual([["arrived"]]);
+});
+
+it("移动工作线程被上一笔捕获占用时，轮次准备的等待可单独追溯", async () => {
+  const f = await setup();
+  const entered = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
+  f.target.setDiagnosticRound = async () => {
+    entered.resolve();
+    await ready.promise;
+  };
+  const task = f.sync.syncNow();
+  try {
+    await entered.promise;
+    await vi.advanceTimersByTimeAsync(30_000);
+  } finally {
+    ready.resolve();
+  }
+  await task;
+  expect(f.sync.diagnostics.snapshot().recent).toContainEqual(
+    expect.objectContaining({ step: "round-setup", durationMs: 30_000, state: "complete" })
+  );
+});
+
 it("目录请求未返回时先整理本机捕获，发布仍等待远端检查", async () => {
   const f = await setup();
   const listing = Promise.withResolvers<void>();
@@ -667,6 +770,8 @@ it("重开复用本机传输回执，漏收与游标失效能补齐，换空间�
       async (method, args) => {
         const path = args[0] as string;
         if (method === "listFiles") {
+          // 大量无关分片会让库根目录分页耗尽预算。按业务前缀重建也必须补齐丢失事件。
+          if (path === root) throw new Error("library-wide listing unavailable");
           listed++;
           return [...objects.keys()].filter(key => key.startsWith(path)).map(path => ({ path }));
         }

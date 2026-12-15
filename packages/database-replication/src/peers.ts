@@ -57,12 +57,62 @@ const position = (record: ReplicaPeerWatermark) =>
     )
   );
 
+type PeerRow = {
+  digest: string;
+  payload: Uint8Array;
+  actor_id: string;
+  issuer_id: string;
+  sequence: bigint;
+  kind: string;
+  published: bigint;
+};
+const peerRecordsSql =
+  "WITH latest AS (SELECT issuer_id,MAX(sequence) AS watermark FROM replica_peer_records WHERE status='known' AND kind='watermark' GROUP BY issuer_id) SELECT digest,payload,actor_id,issuer_id,sequence,kind,published FROM replica_peer_records LEFT JOIN latest USING(issuer_id) WHERE status='known' AND (kind='retirement' OR sequence=watermark) ORDER BY issuer_id,sequence,digest";
+const invalidPeerSql = "SELECT 1 FROM replica_peer_records WHERE status='invalid' LIMIT 1";
+
 /** 设备声明是本机耐久元数据；退役不可被后继active声明撤销。 */
 export class ReplicaPeers {
   constructor(
     private readonly db: Database.Database,
     private readonly configuration: ReplicaConfiguration
   ) {}
+
+  #page?: { current: () => boolean; rows: PeerRow[]; invalid: boolean };
+
+  private pageRecords() {
+    return this.#page?.current() ? this.#page : undefined;
+  }
+
+  // 设备水位原包分散在历史页中，按同一原生快照筛选，仍逐份核对摘要、身份和投影。
+  async preparePageRecords(
+    read: (sql: string) => Promise<readonly Record<string, unknown>[] | undefined>,
+    stamp: () => string
+  ) {
+    if (this.pageRecords()) return;
+    const before = stamp();
+    const result = await read(`WITH selected AS (${peerRecordsSql} LIMIT 513)
+      SELECT 0 AS summary,digest,payload,actor_id,issuer_id,sequence,kind,published FROM selected
+      UNION ALL SELECT 1,NULL,NULL,NULL,NULL,count(*),NULL,EXISTS(${invalidPeerSql}) FROM selected
+      ORDER BY summary,issuer_id,sequence,digest`);
+    const summary = result?.at(-1);
+    if (
+      !result ||
+      !summary ||
+      summary.summary !== 1n ||
+      summary.sequence !== BigInt(result.length - 1) ||
+      result.length > 513 ||
+      (summary.published !== 0n && summary.published !== 1n) ||
+      stamp() !== before
+    )
+      return;
+    const rows = result.slice(0, -1);
+    if (rows.some(row => row.summary !== 0n)) return;
+    this.#page = {
+      current: () => stamp() === before,
+      rows: rows as PeerRow[],
+      invalid: summary.published === 1n,
+    };
+  }
 
   private record(bytes: Uint8Array, value?: ReplicaPeerRecord, published = false): void {
     this.db
@@ -102,19 +152,7 @@ export class ReplicaPeers {
   }
 
   private records(): { record: ReplicaPeerRecord; confirmed: boolean }[] {
-    const rows = this.db
-      .prepare(
-        "WITH latest AS (SELECT issuer_id,MAX(sequence) AS watermark FROM replica_peer_records WHERE status='known' AND kind='watermark' GROUP BY issuer_id) SELECT digest,payload,actor_id,issuer_id,sequence,kind,published FROM replica_peer_records LEFT JOIN latest USING(issuer_id) WHERE status='known' AND (kind='retirement' OR sequence=watermark) ORDER BY issuer_id,sequence,digest"
-      )
-      .all() as {
-      digest: string;
-      payload: Buffer;
-      actor_id: string;
-      issuer_id: string;
-      sequence: bigint;
-      kind: string;
-      published: bigint;
-    }[];
+    const rows = this.pageRecords()?.rows ?? (this.db.prepare(peerRecordsSql).all() as PeerRow[]);
     return rows.map(row => {
       if (bytesHash(row.payload) !== row.digest)
         throw new Error("REPLICA_PEER_INVALID: 本机设备记录损坏，原材料保留");
@@ -187,9 +225,7 @@ export class ReplicaPeers {
       devices,
       verified:
         !forks.size &&
-        !this.db
-          .prepare("SELECT 1 FROM replica_peer_records WHERE status='invalid' LIMIT 1")
-          .get() &&
+        !(this.pageRecords()?.invalid ?? this.db.prepare(invalidPeerSql).get()) &&
         devices.every(device => device.state !== "unconfirmed"),
     };
   }
@@ -251,8 +287,9 @@ export class ReplicaPeers {
     >,
     now: number
   ): Uint8Array {
+    const records = this.records();
     if (
-      this.records().some(
+      records.some(
         item => item.record.kind === "retirement" && item.record.actor === this.configuration.actor
       )
     )
@@ -267,7 +304,7 @@ export class ReplicaPeers {
       actor: this.configuration.actor,
       issuer: this.configuration.actor,
     };
-    const latest = this.records()
+    const latest = records
       .map(item => item.record)
       .filter(record => record.kind === "watermark" && record.actor === this.configuration.actor)
       .at(-1) as ReplicaPeerWatermark | undefined;
