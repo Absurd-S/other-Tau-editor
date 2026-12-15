@@ -56,11 +56,16 @@ function decodePath(value: string): string {
     .join("/");
 }
 
-function localProtocolPath(value: string): string | null {
-  if (value.startsWith("ltoh:///")) {
+/** 历史数据入口。旧地址仅还原为文件路径，不能交给浏览器导航。 */
+export const isLegacyResourceUrl = (value: string) => /^ltoh:/i.test(value);
+export function storedFilePath(value: string): string | null {
+  if (isLegacyResourceUrl(value)) {
+    if (!/^ltoh:\/\/\//i.test(value)) throw new Error("旧资源地址无效");
     // 旧 ltoh 地址直接拼接文件名，裸百分号需保留为字面值。
     const path = value.slice("ltoh:///".length).replace(/%(?![0-9a-f]{2})/gi, "%25");
-    return decodePath(path);
+    const decoded = decodePath(path);
+    if (!/^(?:\/|[A-Za-z]:[\\/]|~[\\/])/.test(decoded)) throw new Error("旧资源地址缺少绝对路径");
+    return decoded;
   }
   if (!/^file:\/\//i.test(value)) return null;
   const parsed = new URL(value);
@@ -75,6 +80,7 @@ function httpRelative(value: string, context: LibraryResourceContext): string | 
   );
   if (!match) return null;
   const relative = safeRelative(decodePath(match[1].replace(/^\//, "")));
+  if (relative.startsWith("linked-media/")) return null;
   if (!relative.startsWith("libraries/")) return relative;
   const [, locationId, ...segments] = relative.split("/");
   if (locationId !== context.locationId) throw new Error("资源所属数据库或位置已更改，请重新读取");
@@ -86,19 +92,18 @@ export function resolveLibraryResourcePath(
   reference: string,
   context: LibraryResourceContext
 ): string {
-  const value = normalizeLocalResourcePath(reference);
+  const value = normalizeLocalResourcePath(storedFilePath(reference) ?? reference);
   if (value.startsWith("~/.editor/"))
     return `${withoutTrailingSlash(context.directory)}/${safeRelative(value.slice("~/.editor/".length))}`;
   const http = httpRelative(value, context);
   if (http !== null) return `${withoutTrailingSlash(context.directory)}/${http}`;
-  const local = localProtocolPath(value) ?? value;
   for (const directory of [context.directory, ...(context.historicalDirectories ?? [])]) {
-    const relative = relativeTo(directory, local);
+    const relative = relativeTo(directory, value);
     if (relative === "") return withoutTrailingSlash(context.directory);
     if (relative !== null)
       return `${withoutTrailingSlash(context.directory)}/${safeRelative(relative)}`;
   }
-  return local.startsWith("~/") ? `${withoutTrailingSlash(context.home)}${local.slice(1)}` : local;
+  return value.startsWith("~/") ? `${withoutTrailingSlash(context.home)}${value.slice(1)}` : value;
 }
 
 /** 写入正文的地址不包含本机盘符、位置代次或 HTTP 挂载身份。 */
@@ -107,6 +112,9 @@ export function toLibraryResourceReference(filename: string, directory: string):
   if (relative === null) throw new Error("文件不属于当前数据库目录");
   return `~/.editor/${safeRelative(relative)}`;
 }
+
+export const isLibraryFile = (filename: string, directory: string) =>
+  relativeTo(directory, filename) !== null;
 
 /** 运行时预览地址显式绑定位置，切库后不可能改指到另一个库的同名资源。 */
 export function libraryResourceUrl(reference: string, context: LibraryResourceContext): string {

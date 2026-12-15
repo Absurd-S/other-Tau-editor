@@ -198,9 +198,6 @@ export const mimeTypeOf = (fileName: string) => {
   return ext ? getMediaMimeType(`.${ext}`) : "application/octet-stream";
 };
 
-const stripLtohProtocol = (value: string) =>
-  value.startsWith("ltoh:///") ? tryDecode(value.slice("ltoh:///".length)) : value;
-
 /** 读取本机资源或 data URI 的字节；远程地址不在此处理 */
 export const readAssetBytes = async (
   src: string,
@@ -211,7 +208,7 @@ export const readAssetBytes = async (
     const ext = MIME_TO_EXTENSION[mimeType.toLowerCase()] || mimeType.split("/")[1] || "bin";
     return { bytes, mimeType, fileName: `embedded.${ext}` };
   }
-  const resolved = stripLtohProtocol((await io.resolveLocalMediaPath(src)) || src);
+  const resolved = (await io.resolveLocalMediaPath(src)) || src;
   const bytes = await io.readBinaryFile(resolved);
   const fileName = baseNameOf(resolved) || "file";
   if (src.startsWith("tau-resource:") || extensionOf(fileName) === "bin") {

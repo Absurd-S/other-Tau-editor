@@ -5,7 +5,7 @@ import { createMarkdownProcessor } from "@tau/markdown";
 import { paragraphCodec } from "@tau/editor/markdown";
 import { mediaMarkdownCodecs } from "@tau/editor/extensions/media/markdown";
 import { copyCollaborationFile, remoteResourceToLocal } from "../resouce";
-import { resolveLocalMediaPath, toLocalMediaPreviewUrl } from "../localMediaPath";
+import { isDirectMediaUrl, resolveLocalMediaPath, toLocalMediaPreviewUrl } from "../localMediaPath";
 
 const mocks = vi.hoisted(() => ({
   home: "C:\\Users\\Administrator",
@@ -35,6 +35,7 @@ vi.mock("@/electron", () => ({
   },
 }));
 
+vi.mock("@/platform", () => ({ platform: {} }));
 vi.mock("@/commands", () => ({
   getEditorDir: async () => mocks.editor,
   getHomeDir: async () => mocks.home,
@@ -62,6 +63,8 @@ vi.mock("@/commands/file", () => ({
 }));
 vi.mock("@/commands/library-storage", () => ({
   getRemoteResourceMapping: async (url: string) => mocks.remoteMappings.get(url) ?? null,
+  previewLinkedMedia: async () => "http://127.0.0.1:24678/linked-media/lease",
+  resolveLibraryResource: async () => win32.join(mocks.editor, "resources", "blobs", "asset.bin"),
   rememberRemoteResource: async (url: string, path: string) => {
     mocks.remoteMappings.set(url, path);
   },
@@ -121,6 +124,31 @@ describe("资源下载入口的本地路径", () => {
     expect(mocks.writeBinaryFile).not.toHaveBeenCalled();
   });
 
+  it("历史预览地址只解码一次并按本机文件读取，不能直接交给媒体元素", async () => {
+    const old = "ltoh:///C%3A/Users/Administrator/.editor/resources/old%2520file.mp4";
+    expect(isDirectMediaUrl(old)).toBe(false);
+    const path = await resolveLocalMediaPath(old);
+    expect(path).toBe(win32.join(mocks.editor, "resources", "old%20file.mp4"));
+    expect((await toLocalMediaPreviewUrl(path)).url).toBe("preview:" + path);
+    await expect(resolveLocalMediaPath("ltoh://unknown")).rejects.toThrow();
+  });
+
+  it("预览只返回当前位置挂载或库外临时地址，HTML 和错误位置不回退到协议地址", async () => {
+    const { convertFileSrc } =
+      await vi.importActual<typeof import("@/commands/file")>("@/commands/file");
+    const url = await convertFileSrc(
+      "ltoh:///C%3A/Users/Administrator/.editor/resources/old%2520file.mp4"
+    );
+    expect(new URL(url).pathname).toBe("/libraries/fixture-location/resources/old%2520file.mp4");
+    expect(new URL(await convertFileSrc("tau-resource:" + "b".repeat(64))).protocol).toBe("http:");
+    expect(new URL(await convertFileSrc("D:/media/private.mp4")).pathname).not.toContain(
+      "private.mp4"
+    );
+    await expect(convertFileSrc("~/.editor/resources/旧网页.html")).rejects.toThrow();
+    await expect(
+      convertFileSrc("http://localhost:24678/libraries/stale/resources/private.mp4")
+    ).rejects.toThrow();
+  });
   it("其他库的挂载地址不能被下载进当前库缓存", async () => {
     await expect(
       remoteResourceToLocal("http://localhost:24678/libraries/other-library/resources/fixture.pdf")
@@ -188,7 +216,7 @@ describe("Windows 协作图片引用", () => {
     expect(path).toBe(pathApi.normalize(written[0]));
     expect(await toLocalMediaPreviewUrl(path)).toEqual({
       url: `preview:${path}`,
-      method: "app-protocol",
+      method: "localhost",
     });
     expect(mocks.readBinaryFile).not.toHaveBeenCalled();
   });
@@ -239,25 +267,30 @@ describe("Windows 协作图片引用", () => {
   });
 
   it.each([
-    ["C:\\Users\\Administrator\\.editor", "\\"],
-    ["/Users/test/.editor", "/"],
-  ])("协作缓存经文件通道生成预览，不请求被禁止的静态目录：%s", async (editor, sep) => {
-    mocks.editor = editor;
-    const path = `${editor}${sep}collaboration${sep}assets${sep}local%3Aid${sep}image.png`;
-    const createObjectURL = vi.fn<(blob: Blob) => string>(() => "blob:local-image");
-    const original = URL.createObjectURL;
-    URL.createObjectURL = createObjectURL;
-    mocks.readBinaryFile.mockResolvedValue(new Uint8Array([1, 2, 3]));
-    try {
-      expect(await toLocalMediaPreviewUrl(path)).toEqual({
-        url: "blob:local-image",
-        method: "blob",
-      });
-      expect(mocks.readBinaryFile).toHaveBeenCalledWith(path);
-      expect(mocks.convertFileSrc).not.toHaveBeenCalled();
-      expect(createObjectURL.mock.calls[0][0]).toMatchObject({ type: "image/png" });
-    } finally {
-      URL.createObjectURL = original;
+    ["C:\\Users\\Administrator\\.editor", "\\", "collaboration"],
+    ["/Users/test/.editor", "/", "collaboration"],
+    ["/Users/test/独立库", "/", "whiteboard-documents"],
+    ["/Users/test/独立库", "/", "local-content"],
+  ])(
+    "文档私有缓存经文件通道生成预览，不请求被禁止的静态目录：%s %s %s",
+    async (editor, sep, folder) => {
+      mocks.editor = editor;
+      const path = `${editor}${sep}${folder}${sep}assets${sep}local%3Aid${sep}image.png`;
+      const createObjectURL = vi.fn<(blob: Blob) => string>(() => "blob:local-image");
+      const original = URL.createObjectURL;
+      URL.createObjectURL = createObjectURL;
+      mocks.readBinaryFile.mockResolvedValue(new Uint8Array([1, 2, 3]));
+      try {
+        expect(await toLocalMediaPreviewUrl(path)).toEqual({
+          url: "blob:local-image",
+          method: "blob",
+        });
+        expect(mocks.readBinaryFile).toHaveBeenCalledWith(path);
+        expect(mocks.convertFileSrc).not.toHaveBeenCalled();
+        expect(createObjectURL.mock.calls[0][0]).toMatchObject({ type: "image/png" });
+      } finally {
+        URL.createObjectURL = original;
+      }
     }
-  });
+  );
 });

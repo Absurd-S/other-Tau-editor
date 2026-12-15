@@ -19,7 +19,7 @@ const LocalAudio = memo(
   forwardRef<HTMLAudioElement, LocalAudioProps>((props, ref) => {
     const { src, onError, autoCacheRemote, ...rest } = props;
     const [previewUrl, setPreviewUrl] = useState<string>("");
-    // 解析出的本地文件路径：波形直接经 IPC 读文件（ltoh:// 协议不支持 fetch）
+    // 波形读取原件，避免再次通过预览地址传输。
     const [localFilePath, setLocalFilePath] = useState<string | null>(null);
     const [loading, setLoading] = useState(true);
     // 远程流式播放中（未命中缓存时先播远程地址，后台缓存）

@@ -77,7 +77,7 @@ it("解析与备用取源失败均向宿主报告真实原因，能够由宿主�
   );
   expect(host.querySelector("video")).toBeNull();
   expect(failures).toEqual([original]);
-  wire.resolve.mockResolvedValueOnce({ url: "app-video", method: "app-protocol" });
+  wire.resolve.mockResolvedValueOnce({ url: "app-video", method: "localhost" });
   const fallback = new Error("fallback unavailable");
   wire.local.mockRejectedValueOnce(fallback);
   await act(async () =>

@@ -63,7 +63,7 @@ const DENIED_TOP_DIRS = new Set([
   "sync-status",
 ]);
 
-const DENIED_FILE = /\.(db|db-wal|db-shm|db-journal|sqlite|bak|log)$/i;
+const DENIED_FILE = /\.(db|db-wal|db-shm|db-journal|sqlite|bak|log|html?|xhtml)$/i;
 
 /**
  * 静态服务是否允许返回该 URL 路径（未解码的 pathname）。

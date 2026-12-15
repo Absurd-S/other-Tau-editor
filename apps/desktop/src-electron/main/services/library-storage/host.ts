@@ -289,6 +289,32 @@ export function registerLibraryStorageCommands(): void {
     if (!path) throw new Error("RESOURCE_PENDING: 附件尚未就绪，请确认来源设备已上传原件后重试");
     return path;
   });
+  libraryStorageCommands.linkedMedia.register(async (event, filename, scope) => {
+    assertWindow(event);
+    const { fileContextForEvent } = await import("./request");
+    const { linkMedia, observeMediaLibraries } = await import("./linked-media");
+    const { default: database } = await import("../../modules/database");
+    const { containsPath } = await import("./files");
+    const sender = event.sender as WebContents;
+    observeMediaLibraries(database);
+    const verify = (path: string) => {
+      const current = fileContextForEvent({ sender });
+      if (
+        current.databaseName !== scope.databaseName ||
+        current.connectionId !== scope.connectionId ||
+        current.locationId !== scope.locationId
+      )
+        throw new Error("DATABASE_REPLACED: 媒体所属资料库已变化");
+      if (
+        containsPath(PathUtil.getAppDir(), path) ||
+        libraryRegistry.snapshot().libraries.some(item => containsPath(item.root, path))
+      )
+        throw new Error("库内附件须从所属资料库预览");
+    };
+    verify(filename);
+    const token = await linkMedia(sender, filename, verify, scope.databaseName);
+    return `http://127.0.0.1:24678/linked-media/${token}`;
+  });
   libraryStorageCommands.previewHtml.register(async (event, filename, context) => {
     assertWindow(event);
     const { previewHtml } = await import("./open-attachment");

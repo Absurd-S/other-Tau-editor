@@ -81,8 +81,8 @@ it.each(["换源", "卸载"])("%s后的迟到预览立即释放且不覆盖当�
   const view = render("/old.m4a");
   if (change === "换源") {
     wire.resolve.mockResolvedValueOnce({
-      url: "ltoh://current",
-      method: "app-protocol",
+      url: "http://localhost:24678/libraries/current/resources/audio.m4a",
+      method: "localhost",
       localPath: "/current.m4a",
     });
     view.rerender("/current.m4a");
@@ -92,7 +92,10 @@ it.each(["换源", "卸载"])("%s后的迟到预览立即释放且不覆盖当�
     await Promise.resolve();
   });
   expect(revoke).toHaveBeenCalledWith("blob:late");
-  if (change === "换源") expect(view.audio().getAttribute("src")).toBe("ltoh://current");
+  if (change === "换源")
+    expect(view.audio().getAttribute("src")).toBe(
+      "http://localhost:24678/libraries/current/resources/audio.m4a"
+    );
 });
 
 it("远程播放失败后改播缓存，卸载时释放回退预览", async () => {

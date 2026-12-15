@@ -72,18 +72,28 @@ function imageFailure(error: unknown): string {
   return error instanceof Error ? error.message : "本地图片读取失败";
 }
 
-export function readLocalImage(path: string): Buffer {
+export function readLocalImage(path: string, source: string): Buffer {
   try {
     return readFileSync(path);
   } catch (error) {
-    if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    // 带协议的地址和库内逻辑地址已解析，不能再解码到另一个同名文件。
+    if (
+      !isAbsolute(source) ||
+      !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")
+    )
+      throw error;
     let decoded: string;
     try {
       decoded = decodeURIComponent(path);
     } catch {
       throw error;
     }
-    if (decoded === path) throw error;
+    if (
+      decoded === path ||
+      /%2f|%5c|%00/i.test(path) ||
+      decoded.split(/[\\/]/).some(segment => segment === ".." || segment === ".")
+    )
+      throw error;
     return readFileSync(decoded);
   }
 }
@@ -127,7 +137,7 @@ export class PublishImages {
         try {
           const localPath = localImagePath(source, this.resourceContext);
           if (localPath === null) return undefined;
-          const content = readLocalImage(localPath);
+          const content = readLocalImage(localPath, source);
           let extension = extname(localPath)
             .toLowerCase()
             .replace(/^\.jpeg$/, ".jpg");

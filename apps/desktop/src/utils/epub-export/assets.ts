@@ -126,14 +126,6 @@ const getImageExtension = (mimeType: string, src: string) => {
   return "png";
 };
 
-const stripLtohProtocol = (value: string) => {
-  const prefix = "ltoh:///";
-  if (!value.startsWith(prefix)) {
-    return value;
-  }
-  return decodeURIComponent(value.slice(prefix.length));
-};
-
 const createMediaPlaceholder = (doc: Document, source?: string) => {
   const paragraph = doc.createElement("p");
   paragraph.className = "media-placeholder";
@@ -230,7 +222,6 @@ export const processEpubAssets = async (
           localPath = await dependencies.remoteResourceToLocal(resolvedValue);
         }
 
-        localPath = stripLtohProtocol(localPath);
         bytes = await dependencies.readBinaryFile(localPath);
         mimeType = getImageMimeType(rawSrc, resourceMimeFromBytes(bytes));
       }

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, memo, forwardRef, useCallback } from "react";
 import { useMemoizedFn } from "ahooks";
-import { getHomeDir } from "@/commands";
-import { remoteResourceToLocal } from "@/utils";
+import { isManagedResource } from "@tau/collaboration";
+import { isRemoteAttachmentUrl } from "@tau/shared/file-attachment";
 import {
   isDirectMediaUrl,
   resolveLocalMediaPath,
@@ -32,8 +32,11 @@ const LocalVideo = memo(
     const loadError = useRef(onLoadError);
     loadError.current = onLoadError;
     const sourceVersion = useRef(0);
+    const ownedUrl = useRef<string | undefined>(undefined);
     const cancelSource = useCallback(() => {
       sourceVersion.current++;
+      if (ownedUrl.current) URL.revokeObjectURL(ownedUrl.current);
+      ownedUrl.current = undefined;
     }, []);
 
     const [previewUrl, setPreviewUrl] = useState<string>("");
@@ -87,14 +90,18 @@ const LocalVideo = memo(
             autoCacheRemote: autoCacheRemoteVideo,
             title: videoTitleRef.current,
           });
-          if (version !== sourceVersion.current) return;
+          if (version !== sourceVersion.current) {
+            if (resolved?.method === "blob") URL.revokeObjectURL(resolved.url);
+            return;
+          }
+          if (resolved?.method === "blob") ownedUrl.current = resolved.url;
           if (!resolved) {
             setPreviewUrl("");
             currentMethod.current = "default";
             return;
           }
           currentMethod.current =
-            resolved.method === "app-protocol"
+            resolved.method === "localhost"
               ? "localhost"
               : resolved.method === "blob"
                 ? "read-file"
@@ -151,42 +158,31 @@ const LocalVideo = memo(
         console.error("视频错误:", errorMessage);
 
         try {
-          if (currentMethod.current === "localhost") {
-            let localUrl = await resolveLocalMediaPath(src);
-            if (version !== sourceVersion.current) return;
-
-            if (localUrl.startsWith("http")) {
-              try {
-                localUrl = await remoteResourceToLocal(localUrl);
-                if (version !== sourceVersion.current) return;
-              } catch (error) {
-                if (version !== sourceVersion.current) return;
-                console.error(error);
-                setPreviewUrl(localUrl);
-                currentMethod.current = "default";
-                return;
-              }
-            }
-
-            const homeDir = await getHomeDir();
-            if (version !== sourceVersion.current) return;
-            const absolutePath = localUrl.startsWith("~")
-              ? `${homeDir}${localUrl.slice(1)}`
-              : localUrl;
-            const { url: videoUrl } = await toLocalMediaPreviewUrl(absolutePath);
-            if (version !== sourceVersion.current) return;
-            setPreviewUrl(videoUrl);
-
-            currentMethod.current = "read-file";
-
-            return;
-          } else if (currentMethod.current === "read-file") {
-            setPreviewUrl(src);
+          if (currentMethod.current !== "default" && isRemoteAttachmentUrl(src)) {
             currentMethod.current = "default";
-          } else {
-            const found = await missing.inspect();
-            if (!found) onError?.(e);
+            setPreviewUrl(src);
+            return;
           }
+          if (currentMethod.current === "localhost") {
+            currentMethod.current = "default";
+            const source =
+              resolveResource && isManagedResource(src) ? await resolveResource(src) : src;
+            if (version !== sourceVersion.current) return;
+            const path = await resolveLocalMediaPath(source);
+            if (version !== sourceVersion.current) return;
+            const preview = await toLocalMediaPreviewUrl(path);
+            if (version !== sourceVersion.current) {
+              if (preview.method === "blob") URL.revokeObjectURL(preview.url);
+              return;
+            }
+            if (preview.method === "blob") ownedUrl.current = preview.url;
+            if (preview.url !== previewUrl) {
+              setPreviewUrl(preview.url);
+              return;
+            }
+          }
+          const found = await missing.inspect();
+          if (!found && version === sourceVersion.current) onError?.(e);
         } catch (error) {
           if (version !== sourceVersion.current) return;
           console.error("[video] 视频备用取源失败", error);

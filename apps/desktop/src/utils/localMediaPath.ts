@@ -6,14 +6,16 @@ import {
   readBinaryFile,
 } from "@/commands/file";
 import { resolvePath } from "@/commands/extra";
-import { normalizeLocalResourcePath } from "@tau/shared/resource-path";
-import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
+import {
+  normalizeLocalResourcePath,
+  resolveLibraryResourcePath,
+  isLegacyResourceUrl,
+  storedFilePath,
+} from "@tau/shared/resource-path";
 import { readLibraryFileContext, resolveLibraryResource } from "@/commands/library-storage";
 import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import type { LibraryFileContext } from "@/commands/contracts/library-storage";
 import { bindDatabaseCommands } from "@/services/command-context";
-
-const DIRECT_PREFIXES = ["data:", "blob:", "http://localhost", "http://127.0.0.1", "ltoh://"];
 
 const fileDirCache = new Map<string, string>();
 
@@ -40,6 +42,7 @@ export const isLocalMediaPath = (value: string) =>
   value.startsWith(RESOURCE_REFERENCE_PREFIX) ||
   isAbsoluteFilePath(value) ||
   /^file:/i.test(value) ||
+  isLegacyResourceUrl(value) ||
   !/^[a-z][a-z\d+.-]*:/i.test(value);
 
 const normalizeSlash = (value: string) => value.replace(/\\/g, "/");
@@ -77,7 +80,7 @@ export const getMediaMimeType = (ext: string): string => {
   return mimeTypes[ext.toLowerCase()] || "application/octet-stream";
 };
 
-export type LocalMediaPreviewMethod = "app-protocol" | "blob";
+export type LocalMediaPreviewMethod = "localhost" | "blob";
 
 export const toLocalMediaPreviewUrl = async (
   absolutePath: string,
@@ -92,11 +95,14 @@ export const toLocalMediaPreviewUrl = async (
   const editorDir = context?.directory;
   if (
     editorDir &&
-    isSubPath(path, editorDir) &&
-    !isSubPath(path, `${normalizeSlash(editorDir)}/collaboration`)
+    (isSubPath(path, editorDir) ||
+      /\.(?:mp3|wav|ogg|opus|m4a|aac|flac|mp4|webm|mov|mkv|avi|ogv|m4v)$/i.test(path)) &&
+    !["collaboration", "local-content", "whiteboard-documents"].some(folder =>
+      isSubPath(path, `${normalizeSlash(editorDir)}/${folder}`)
+    )
   ) {
     const url = await convertFileSrc(path, context);
-    return { url, method: "app-protocol" };
+    return { url, method: "localhost" };
   }
 
   const read = context
@@ -112,7 +118,7 @@ export const isDirectMediaUrl = (value: string) => {
   if (!value) {
     return false;
   }
-  return DIRECT_PREFIXES.some(prefix => value.startsWith(prefix));
+  return /^(?:data:|blob:|http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/?#]|$))/i.test(value);
 };
 
 const getSearchParamsFromLocation = () => {
@@ -142,28 +148,6 @@ const getCurrentFilePathFromSearch = () => {
   const params = getSearchParamsFromLocation();
   const encodedFilePath = params.get("filePath") || "";
   return tryDecodeURIComponent(encodedFilePath);
-};
-
-const parseFileUrlToPath = (value: string) => {
-  try {
-    const url = new URL(value);
-    if (url.protocol !== "file:") {
-      return "";
-    }
-
-    let filePath = tryDecodeURIComponent(url.pathname || "");
-    if (url.hostname) {
-      filePath = `//${url.hostname}${filePath}`;
-    }
-
-    if (/^\/[a-zA-Z]:\//.test(filePath)) {
-      filePath = filePath.slice(1);
-    }
-
-    return filePath;
-  } catch {
-    return "";
-  }
 };
 
 const expandHomeDir = async (value: string) => {
@@ -219,13 +203,19 @@ export const resolveLocalMediaPath = async (rawValue: string, input?: LibraryFil
     if (resolved !== trimmedValue || isAbsoluteFilePath(resolved))
       return normalizeAbsolutePath(resolved);
   }
-  if (trimmedValue.startsWith("~/.editor/")) throw new Error("本库资源缺少资料库上下文");
+  if (
+    !context &&
+    /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):24678\/(?:libraries|resources)\//i.test(
+      trimmedValue
+    )
+  )
+    throw new Error("本库资源缺少资料库上下文");
   if (isDirectMediaUrl(trimmedValue) || isHttpUrl(trimmedValue)) {
     return trimmedValue;
   }
 
-  const fileUrlPath = parseFileUrlToPath(trimmedValue);
-  const value = normalizeLocalResourcePath(fileUrlPath || trimmedValue);
+  const value = normalizeLocalResourcePath(storedFilePath(trimmedValue) ?? trimmedValue);
+  if (value.startsWith("~/.editor/")) throw new Error("本库资源缺少资料库上下文");
 
   const homeExpandedPath = await expandHomeDir(value);
 

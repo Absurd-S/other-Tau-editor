@@ -14,7 +14,7 @@ import {
   type ContentResourceKind,
 } from "@tau/db-schema/content-resources";
 import type { PublicationResourceContext } from "../../services/library-storage/resource-context";
-import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
+import { resolveLibraryResourcePath, isLegacyResourceUrl } from "@tau/shared/resource-path";
 import { PUBLISHED_HOST_ELEMENT_TYPES } from "@tau/plugins/publish-data";
 import {
   SHARE_LIMITS,
@@ -126,7 +126,7 @@ const DATA_OR_PROTOCOL_RELATIVE = /^(?:data:|\/\/)/i;
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const LOCAL_SERVER_PORT = "24678";
 /** 本机文件协议与 Windows 盘符路径按本地文件处理，其他协议（mailto: 等）原样保留。 */
-const LOCAL_PROTOCOL = /^(?:tau-resource:|file:|ltoh:|[a-z]:[\\/])/i;
+const LOCAL_PROTOCOL = /^(?:tau-resource:|file:|[a-z]:[\\/])/i;
 
 const startsWith = (bytes: Uint8Array, signature: readonly number[], at = 0) =>
   bytes.length >= at + signature.length &&
@@ -258,7 +258,11 @@ export async function buildShareSnapshot(input: ShareSnapshotInput): Promise<Bui
       if (!LOCAL_HOSTS.has(url.hostname)) return { kind: "external", host: url.hostname };
       if (url.port !== LOCAL_SERVER_PORT) return unsupportedOf("local-server");
     } else if (/^blob:/i.test(source)) return unsupportedOf("temporary");
-    else if (/^[a-z][a-z0-9+.-]*:/i.test(source) && !LOCAL_PROTOCOL.test(source))
+    else if (
+      /^[a-z][a-z0-9+.-]*:/i.test(source) &&
+      !LOCAL_PROTOCOL.test(source) &&
+      !isLegacyResourceUrl(source)
+    )
       return { kind: "keep" };
     if (kind !== "image") {
       let size: number | null = null;
@@ -278,7 +282,7 @@ export async function buildShareSnapshot(input: ShareSnapshotInput): Promise<Bui
     try {
       const path = localImagePath(source, input.resourceContext);
       if (path === null) return { kind: "keep" };
-      bytes = readLocalImage(path);
+      bytes = readLocalImage(path, source);
     } catch (error) {
       return unsupportedOf(failureReason(error));
     }

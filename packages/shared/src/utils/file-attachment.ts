@@ -1,3 +1,4 @@
+import { isLegacyResourceUrl, storedFilePath } from "../../resource-path.ts";
 import { extractManagedResourceFileName } from "../../sync-large-files.ts";
 
 export type AttachmentFileCategory =
@@ -174,23 +175,11 @@ export function isRemoteAttachmentUrl(rawPath: string | null | undefined): boole
 }
 
 function normalizeAttachmentLocalPath(rawPath: string): string {
-  let normalized = rawPath.replace(/\\/g, "/");
-  if (/^file:\/\//i.test(normalized)) {
-    try {
-      const url = new URL(normalized);
-      const pathname = decodeURIComponent(url.pathname).replace(/^\/([a-z]:\/)/i, "$1");
-      normalized = url.hostname ? `//${url.hostname}${pathname}` : pathname;
-    } catch {
-      return "";
-    }
-  } else if (/^ltoh:\/\/\//i.test(normalized)) {
-    try {
-      normalized = decodeURIComponent(normalized.slice("ltoh:///".length).split(/[?#]/)[0]);
-    } catch {
-      return "";
-    }
+  try {
+    return (storedFilePath(rawPath) ?? rawPath).replace(/\\/g, "/");
+  } catch {
+    return "";
   }
-  return normalized.replace(/\\/g, "/");
 }
 
 function summarizeLocalDirectory(rawPath: string): string | null {
@@ -248,7 +237,8 @@ export function describeAttachmentSource(
     /^[\\/]/.test(trimmed) ||
     trimmed.startsWith("~") ||
     /^[a-zA-Z]:[\\/]/.test(trimmed) ||
-    /^(?:file:\/\/|ltoh:\/\/\/)/i.test(trimmed)
+    /^file:\/\//i.test(trimmed) ||
+    isLegacyResourceUrl(trimmed)
   ) {
     return { kind: "local", detail: summarizeLocalDirectory(trimmed) };
   }

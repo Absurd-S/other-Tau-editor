@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
   ),
   toLocalMediaPreviewUrl: vi.fn(async (path: string) => ({
     url: `preview:${path}`,
-    method: "app-protocol" as const,
+    method: "localhost" as const,
   })),
 }));
 
@@ -52,7 +52,7 @@ it("空地址不解析，直接地址原样返回", async () => {
 it("本地路径展开 ~ 后转预览地址", async () => {
   expect(await resolveMediaSource("~/a.png", { kind: "image", autoCacheRemote: false })).toEqual({
     url: "preview:/home/me/a.png",
-    method: "app-protocol",
+    method: "localhost",
     localPath: "/home/me/a.png",
   });
 });

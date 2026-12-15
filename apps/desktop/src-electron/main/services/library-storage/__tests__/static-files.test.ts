@@ -1,4 +1,7 @@
 // @vitest-environment node
+import { EventEmitter } from "node:events";
+import type { WebContents } from "electron";
+import { linkedMediaFiles, linkMedia } from "../linked-media";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -37,6 +40,7 @@ beforeEach(async () => {
   a = await fixture("工作", "AAA0123456789");
   b = await fixture("私人", "BBB0123456789");
   const app = Express();
+  app.use("/linked-media", linkedMediaFiles(null));
   app.use(libraryStaticFiles(registry));
   app.use((_request, response) => {
     response.sendStatus(404);
@@ -60,6 +64,45 @@ const url = (location: LibraryLocation, relative = "resources/同名 100%.bin") 
   `${origin}/libraries/${location.locationId}/${relative.split("/").map(encodeURIComponent).join("/")}`;
 
 describe("真实 HTTP 中的分库资源挂载", () => {
+  it("库外媒体地址只读取选定文件，拖动播放支持范围请求，切库、导航和原件替换后失效", async () => {
+    const owner = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+    }) as unknown as WebContents;
+    const pathName = path.join(root, "库外 100%.mp4");
+    await fs.writeFile(pathName, "0123456789");
+    let current = true;
+    const preview = async () =>
+      origin +
+      "/linked-media/" +
+      (await linkMedia(owner, pathName, () => {
+        if (!current) throw new Error("切库");
+      }));
+    const first = await preview();
+    expect(first).not.toContain("mp4");
+    const range = await fetch(first, { headers: { Range: "bytes=3-5" } });
+    expect(range.status).toBe(206);
+    expect(range.headers.get("content-range")).toBe("bytes 3-5/10");
+    expect(range.headers.get("content-type")).toBe("video/mp4");
+    expect(await range.text()).toBe("345");
+    expect((await fetch(first, { method: "HEAD" })).headers.get("content-length")).toBe("10");
+    expect((await fetch(first, { headers: { Range: "bytes=12-" } })).status).toBe(416);
+    expect((await fetch(first, { headers: { Origin: "https://example.org" } })).status).toBe(404);
+    expect((await fetch(first + "/other.mp4")).status).toBe(404);
+    current = false;
+    expect((await fetch(first)).status).toBe(404);
+    current = true;
+    const second = await preview();
+    await fs.rename(pathName, pathName + ".old");
+    await fs.writeFile(pathName, "new");
+    expect((await fetch(second)).status).toBe(404);
+    const third = await preview();
+    expect(await (await fetch(third)).text()).toBe("new");
+    owner.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+    expect((await fetch(third)).status).toBe(404);
+    const html = path.join(root, "网页.html");
+    await fs.writeFile(html, "<script>1</script>");
+    await expect(linkMedia(owner, html, () => undefined)).rejects.toThrow();
+  });
   it("两个库的同名文件分别读取，Range 请求仍用于音视频", async () => {
     expect(await (await fetch(url(a))).text()).toBe("AAA0123456789");
     expect(await (await fetch(url(b))).text()).toBe("BBB0123456789");
@@ -80,6 +123,8 @@ describe("真实 HTTP 中的分库资源挂载", () => {
   });
   it("主库、模型、本机日志和根标记不能经分库路由读取", async () => {
     for (const relative of [
+      "resources/网页.html",
+      "resources/note.HTM",
       "local-content/secret.json",
       "whiteboard-documents/state.json",
       "models/weights.bin",

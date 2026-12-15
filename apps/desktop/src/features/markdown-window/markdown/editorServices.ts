@@ -5,6 +5,7 @@
  * - 链接打开：带协议的走系统浏览器；本地 / 相对路径按当前文件目录解析，.md 在本窗口打开，
  *   目录与其它文件交给系统默认应用。
  */
+import { isLegacyResourceUrl } from "@tau/shared/resource-path";
 import { IOpenerService, IResourceService } from "@tau/shared/host-services";
 
 import { useMemo } from "react";
@@ -110,6 +111,10 @@ export function useMarkdownEditorServices(
   const openUrl = useMemoizedFn(async (rawUrl: string) => {
     const url = rawUrl.trim();
     if (!url) return;
+    if (isLegacyResourceUrl(url) || url.startsWith("tau-resource:")) {
+      toast.error(markdownFileFeedback("file.linkFailed"));
+      return;
+    }
     if (!/^file:\/\//i.test(url) && hasScheme(url) && !isWindowsAbsolute(url)) {
       await openExternal(url);
       return;

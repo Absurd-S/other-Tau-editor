@@ -136,7 +136,7 @@ async function resolveRemote(
 /**
  * 把文档里的媒体引用解析为可加载的地址：协作资源走作用域解析；
  * 本地相对路径、`~`、绝对路径转预览地址；远程地址按类型的缓存策略落地。
- * 协作资源解析失败会抛出，其余失败回退到原地址。
+ * 本地资源解析失败交给调用方提示，只有远程缓存失败可以继续使用原网址。
  */
 export async function resolveMediaSource(
   source: string,
@@ -148,15 +148,11 @@ export async function resolveMediaSource(
   if (request.resolveCollaborationResource && isManagedResource(source)) {
     return await fromLocalPath(await request.resolveCollaborationResource(source), library);
   }
-  try {
-    const resolved = await resolveLocalMediaPath(source, library);
-    if (isDirectMediaUrl(resolved)) return { url: resolved, method: "direct" };
-    if (resolved.startsWith("http")) return await resolveRemote(source, resolved, request);
-    return await fromLocalPath(resolved, library);
-  } catch (error) {
-    console.error(error);
-    return fallback(source);
-  }
+  const resolved = await resolveLocalMediaPath(source, library);
+  if (isDirectMediaUrl(resolved)) return { url: resolved, method: "direct" };
+  if (/^https?:\/\//i.test(resolved)) return resolveRemote(source, resolved, request);
+  const { url, method } = await toLocalMediaPreviewUrl(resolved, library);
+  return { url, method, localPath: resolved };
 }
 
 /**

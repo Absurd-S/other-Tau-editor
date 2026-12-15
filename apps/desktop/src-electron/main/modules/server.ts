@@ -1,6 +1,7 @@
 import { Module } from "../types/module";
 import Express, { NextFunction, Request, Response } from "express";
 import PathUtil from "../utils/PathUtil";
+import { linkedMediaFiles } from "../services/library-storage/linked-media";
 import { libraryStaticFiles } from "../services/library-storage/static-files";
 import { libraryRegistry } from "../services/library-storage/host";
 import http from "http";
@@ -37,7 +38,7 @@ interface WsServer extends WebSocketServer {
 }
 
 // 固定端口为跨应用契约（浏览器伴读扩展硬编码 24678 发现本应用，
-// convertFileSrc 产出的资产 URL 会持久化进用户文档），不可动态分配
+// 历史资料可能保留此端口的资源地址），不可动态分配
 export const RPC_SERVER_PORT = 24678;
 
 // upgrade 请求的查询串里可能带连接 token，日志只留路径
@@ -97,6 +98,8 @@ class ServerModule implements Module {
           "Content-Length, Content-Range, Accept-Ranges"
         );
       };
+
+      this.app.use("/linked-media", linkedMediaFiles(devServerOrigin));
 
       // 在线视频流式代理：仅放行持有内存会话 token 的路由，位于静态文件拦截之前
       this.app.use("/video-stream", onlineVideoStreamService.createRouter(devServerOrigin));
@@ -196,7 +199,7 @@ class ServerModule implements Module {
         });
       });
       // 固定端口为跨应用契约（browser-extension 硬编码 24678 发现本应用，
-      // convertFileSrc 产出的资产 URL 会持久化进用户文档），不可动态分配；
+      // 历史资料可能保留此端口的资源地址），不可动态分配；
       // 占用失败时给出可定位的诊断，init 失败由 ModuleInitManager 记录为模块 ERROR
       this.server.on("error", (error: NodeJS.ErrnoException) => {
         if (error.code === "EADDRINUSE") {

@@ -128,7 +128,7 @@ beforeEach(() => {
   mocks.resolveMediaSource.mockReset();
   mocks.resolveMediaSource.mockImplementation(async (url: string) => ({
     url: `preview:${url}`,
-    method: "app-protocol",
+    method: "localhost",
   }));
 });
 

@@ -7,6 +7,7 @@ import { BookOpen } from "lucide-react";
 import { Button, Dialog, DialogBody, Input, Textarea, toast } from "@tau/ui";
 import { readBinaryFile, selectFile, showInFolder } from "@/commands";
 import type { EpubMetadataInput } from "@/types";
+import { resourceMimeFromBytes } from "@tau/collaboration";
 import { resolveLocalMediaPath } from "@/utils/localMediaPath";
 import { remoteResourceToLocal } from "@/utils/resouce";
 import {
@@ -101,12 +102,9 @@ const sourceToDataUri = async (source: string) => {
     resourcePath = await remoteResourceToLocal(resourcePath);
   }
 
-  if (resourcePath.startsWith("ltoh:///")) {
-    resourcePath = decodeURIComponent(resourcePath.slice("ltoh:///".length));
-  }
-
   const bytes = await readBinaryFile(resourcePath);
-  const mimeType = getMimeTypeFromPath(normalizedSource || resourcePath);
+  const mimeType =
+    resourceMimeFromBytes(bytes) ?? getMimeTypeFromPath(normalizedSource || resourcePath);
   return `data:${mimeType};base64,${uint8ArrayToBase64(bytes)}`;
 };
 

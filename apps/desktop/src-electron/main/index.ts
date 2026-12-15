@@ -3,11 +3,11 @@ import "./rpc/command-bridge-install";
 import "./startup-cpu-profile";
 // 紧随其后安装日志（session 文件 + console 代理），保证后续模块的所有输出都能落盘
 import { RpcMessageType, type RpcRequestMessage, type RpcResponseMessage } from "@/types";
-import { app, BrowserWindow, globalShortcut, protocol } from "electron";
+import { app, BrowserWindow, globalShortcut } from "electron";
 import log from "electron-log";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import os from "node:os";
-import path, { extname, isAbsolute } from "node:path";
+import path, { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setupQuitController } from "./app-quit-controller";
 import moduleInitManager from "./module-init/ModuleInitManager";
@@ -23,7 +23,6 @@ import { getDeepLinkFromArgs, isBrowserCompanionDeepLink } from "./services/deep
 import { initializeHardwareAcceleration } from "./services/hardware-acceleration";
 import { initializeQuickTodoShortcut } from "./services/quick-todo-shortcut";
 import BackendWebSocketServer from "./utils/BackendWebSocketServer";
-import PathUtil from "./utils/PathUtil";
 import {
   createMainWindow,
   createQuickCardWindow,
@@ -352,73 +351,6 @@ if (!gotTheLock) {
     } catch (error) {
       log.error("应用初始化失败:", error);
     }
-
-    protocol.handle("ltoh", async request => {
-      const startTime = Date.now();
-      // log.debug(`协议请求: ${request.url}`);
-
-      try {
-        // 转换URL为文件路径
-        const parsedUrl = new URL(request.url);
-        const filePath = parsedUrl.pathname.slice(1);
-
-        const realPath = PathUtil.getFilePath(filePath);
-        // log.debug(`真实路径: ${realPath}`);
-
-        // 验证文件存在
-        if (!existsSync(realPath) || !statSync(realPath).isFile()) {
-          log.warn(`文件不存在: ${realPath}`);
-          return new Response("Not Found", { status: 404 });
-        }
-
-        // 获取文件信息
-        const stats = statSync(realPath);
-        const fileSize = stats.size;
-        const rangeHeader = request.headers.get("range") || "";
-        const mimeType = getMimeType(extname(realPath));
-
-        // log.debug(`文件信息 [${realPath}]: 大小=${fileSize}, 类型=${mimeType}`);
-
-        // 处理范围请求
-        if ((rangeHeader && mimeType.startsWith("video/")) || mimeType.startsWith("audio/")) {
-          const ranges = rangeHeader.replace(/bytes=/, "").split("-");
-          const start = parseInt(ranges[0], 10);
-          const end = ranges[1] ? parseInt(ranges[1], 10) : fileSize - 1;
-
-          log.debug(`处理范围请求: ${start}-${end}/${fileSize}`);
-
-          return streamResponse(
-            realPath,
-            {
-              status: 206,
-              headers: {
-                "Content-Type": mimeType,
-                "Content-Length": (end - start + 1).toString(),
-                "Content-Range": `bytes ${start}-${end}/${fileSize}`,
-                "Accept-Ranges": "bytes",
-                "Cache-Control": "public, max-age=31536000",
-              },
-            },
-            { start, end }
-          );
-        }
-
-        // 完整文件请求
-        log.debug(`处理完整文件请求: ${realPath}`);
-        return streamResponse(realPath, {
-          status: 200,
-          headers: {
-            "Content-Type": mimeType,
-            "Content-Length": fileSize.toString(),
-            "Accept-Ranges": "bytes",
-            "Cache-Control": "max-age=604800", // 7天缓存
-          },
-        });
-      } catch (error) {
-        log.error(`协议请求失败 [${Date.now() - startTime}ms]:`, error);
-        return new Response("Internal Error", { status: 500 });
-      }
-    });
   });
 
   app.on("window-all-closed", () => {
@@ -446,32 +378,6 @@ if (!gotTheLock) {
       filesToOpen.push(filePath);
     }
   });
-}
-
-function getMimeType(ext: string): string {
-  const mimeTypes: Record<string, string> = {
-    ".mp4": "video/mp4",
-    ".webm": "video/webm",
-    ".ogg": "video/ogg",
-    ".mp3": "audio/mpeg",
-    ".wav": "audio/wav",
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-    ".bmp": "image/bmp",
-  };
-  return mimeTypes[ext.toLowerCase()] || "application/octet-stream";
-}
-
-function streamResponse(
-  path: string,
-  options: { status: number; headers: Record<string, string> },
-  streamOptions?: { start?: number; end?: number }
-) {
-  const stream = createReadStream(path, streamOptions);
-  return new Response(stream as unknown as ReadableStream, options);
 }
 
 // 从命令行参数中提取文件路径或文件夹路径

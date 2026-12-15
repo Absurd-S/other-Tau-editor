@@ -454,6 +454,7 @@ it("含百分号的原始文件优先读取，编码路径安全回退，缺失�
     await writeFile(percent, "百分号原图");
     await writeFile(literal, "字面百分号文件");
     await writeFile(spaced, "不能误读的空格文件");
+    await writeFile(path.join(directory, "missing space.png"), "二次解码误读的图片");
     await writeFile(encoded, "编码路径图片");
     const urls = [
       percent,
@@ -463,6 +464,7 @@ it("含百分号的原始文件优先读取，编码路径安全回退，缺失�
       `ltoh:///${percent}`,
       `ltoh:///${encodeURIComponent(encoded).replace(/%2F/g, "/")}`,
       path.join(directory, "missing%图片.png"),
+      `ltoh:///${directory}/missing%2520space.png`,
     ];
     const fixture = makePublishFixture();
     fixture.articles[0].content = deepFreeze(
@@ -479,7 +481,7 @@ it("含百分号的原始文件优先读取，编码路径安全回退，缺失�
     expect(media.map(item => item.content.toString()).sort()).toEqual(
       ["百分号原图", "字面百分号文件", "编码路径图片"].sort()
     );
-    expect(result.imageWarnings).toHaveLength(1);
+    expect(result.imageWarnings.map(item => item.url)).toEqual([urls[6], urls[7]]);
     expect(result.imageWarnings[0]).toMatchObject({
       url: urls[6],
       reason: "本地图片不存在，可能已移动或删除",

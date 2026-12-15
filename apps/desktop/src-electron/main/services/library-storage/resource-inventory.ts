@@ -1,3 +1,4 @@
+import { isLegacyResourceUrl } from "@tau/shared/resource-path";
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import * as Y from "yjs";
@@ -56,7 +57,8 @@ export class LibraryResourceReferences {
         if (
           http
             ? !/\s/.test(text) && URL.canParse(text)
-            : /^(?:~[\\/]|~\.editor[\\/]|[a-z]:[\\/]|\\\\|\/|file:|ltoh:|tau-collab-(?:asset|local):)/i.test(
+            : isLegacyResourceUrl(text) ||
+              /^(?:~[\\/]|~\.editor[\\/]|[a-z]:[\\/]|\\\\|\/|file:|tau-collab-(?:asset|local):)/i.test(
                 text
               )
         )

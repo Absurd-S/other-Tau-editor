@@ -3,6 +3,7 @@ import React, { forwardRef, useEffect, useState } from "react";
 import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import { useMemoizedFn } from "ahooks";
 import { remoteResourceToLocal } from "@/utils";
+import { isRemoteAttachmentUrl } from "@tau/shared/file-attachment";
 import { isOriginalUnavailable } from "@/utils/localMediaPath";
 import useSettingStore from "@/stores/useSettingStore";
 import { useOptionalService } from "@tau/editor";
@@ -59,6 +60,15 @@ const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) =
     },
   });
 
+  const reportMissing = useMemoizedFn(() => {
+    if (missing.fileName) {
+      void missing.inspect().then(found => {
+        if (!found) onLoadError?.();
+      });
+      return;
+    }
+    onLoadError?.();
+  });
   useEffect(() => {
     let active = true;
     const prepare = async () => {
@@ -91,7 +101,8 @@ const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) =
           setWaiting(!isOriginalUnavailable(e));
         } else {
           console.error(e);
-          setPreviewUrl(url);
+          setPreviewUrl(undefined);
+          reportMissing();
         }
       } finally {
         if (active) setIsConverting(false);
@@ -109,23 +120,18 @@ const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) =
     remoteResourceToLocalService,
     attempt,
     reloadNonce,
+    reportMissing,
   ]);
 
   const onError = useMemoizedFn(() => {
     // 缓存的地址失效了（本地缓存文件被清等）就作废，下次挂载重新解析
     previewCache.delete(cacheKey);
-    // 先回退到原始地址重试一次；仍失败才检查是否因同步跳过或交回调用方兜底
-    if (previewUrl !== url) {
+    // 只有公网图片可以在缓存失效后直接重试原网址。
+    if (previewUrl !== url && isRemoteAttachmentUrl(url)) {
       setPreviewUrl(url);
       return;
     }
-    if (missing.fileName) {
-      void missing.inspect().then(found => {
-        if (!found) onLoadError?.();
-      });
-      return;
-    }
-    onLoadError?.();
+    reportMissing();
   });
 
   if (missing.info) {

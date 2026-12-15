@@ -2,11 +2,18 @@ import { invoke } from "@/electron";
 import { platform } from "@/platform";
 import type { FileSelectOptions } from "@tau/platform";
 import type { LibraryFileContext } from "./contracts/library-storage";
-import { readLibraryFileContext, resolveLibraryResource } from "./library-storage";
+import {
+  previewLinkedMedia,
+  readLibraryFileContext,
+  resolveLibraryResource,
+} from "./library-storage";
 import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import { bindDatabaseCommands, currentCommandScope } from "@/services/command-context";
-import { libraryResourceUrl, resolveLibraryResourcePath } from "@tau/shared/resource-path";
-import { isElectron } from "@/electron";
+import {
+  isLibraryFile,
+  libraryResourceUrl,
+  resolveLibraryResourcePath,
+} from "@tau/shared/resource-path";
 
 export interface TextFileChangedPayload {
   filePath: string;
@@ -153,23 +160,13 @@ export const convertFileSrc = async (
   filePath: string,
   input?: LibraryFileContext
 ): Promise<string> => {
-  const context =
-    input ?? (isElectron ? await readLibraryFileContext().catch(() => undefined) : undefined);
-  if (filePath.startsWith(RESOURCE_REFERENCE_PREFIX)) {
-    if (!context) throw new Error("本库附件缺少资料库上下文");
-    filePath = await resolveLibraryResource(filePath, context);
-  }
-  if (context) {
-    const filename = resolveLibraryResourcePath(filePath, context);
-    const root = context.directory.replace(/\\/g, "/").replace(/\/+$/, "");
-    const normalized = filename.replace(/\\/g, "/");
-    if (normalized.toLowerCase().startsWith(root.toLowerCase() + "/"))
-      return libraryResourceUrl(filename, context);
-    filePath = filename;
-  }
-  if (filePath.startsWith("~/.editor/")) throw new Error("本库资源缺少资料库上下文");
-  const normalized = filePath.replace(/\\/g, "/");
-  return `ltoh:///${normalized.split("/").map(encodeURIComponent).join("/")}`;
+  const context = input ?? (await readLibraryFileContext());
+  const filename = filePath.startsWith(RESOURCE_REFERENCE_PREFIX)
+    ? await resolveLibraryResource(filePath, context)
+    : resolveLibraryResourcePath(filePath, context);
+  if (/\.html?$/i.test(filename)) throw new Error("请通过本地 HTML 预览打开网页");
+  if (isLibraryFile(filename, context.directory)) return libraryResourceUrl(filename, context);
+  return previewLinkedMedia(filename, context);
 };
 
 /** 打开 Markdown 窗口：文件或文件夹路径；不传打开欢迎页 */

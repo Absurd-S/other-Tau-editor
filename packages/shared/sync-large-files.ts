@@ -1,3 +1,5 @@
+import { isLegacyResourceUrl, storedFilePath } from "./resource-path.ts";
+
 /**
  * 资源同步大文件阈值与按方向分类的跨端共享规则。
  *
@@ -94,6 +96,7 @@ export function extractManagedResourceFileName(source: string | null | undefined
   if (!trimmed) return null;
   if (/^(data:|blob:|collab-resource:|asset:|tauri:)/i.test(trimmed)) return null;
 
+  const legacy = isLegacyResourceUrl(trimmed);
   let normalized = trimmed.replace(/^~\.editor(?=[\\/])/, "~/.editor").replace(/\\/g, "/");
   if (/^https?:\/\//i.test(normalized)) {
     const localMatch = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):24678\/([^?#]+)/i.exec(
@@ -103,8 +106,12 @@ export function extractManagedResourceFileName(source: string | null | undefined
     normalized = localMatch[1];
   } else if (/^file:\/\//i.test(normalized)) {
     normalized = normalized.replace(/^file:\/\//i, "").split(/[?#]/)[0];
-  } else if (/^ltoh:\/\/\//i.test(normalized)) {
-    normalized = normalized.slice("ltoh:///".length).split(/[?#]/)[0];
+  } else if (legacy) {
+    try {
+      normalized = storedFilePath(normalized)?.replace(/\\/g, "/") ?? "";
+    } catch {
+      return null;
+    }
   } else {
     normalized = normalized.split(/[?#]/)[0];
   }
@@ -113,7 +120,7 @@ export function extractManagedResourceFileName(source: string | null | undefined
   if (!marker) return null;
   let candidate = marker[1];
   try {
-    candidate = decodeURIComponent(candidate);
+    if (!legacy) candidate = decodeURIComponent(candidate);
   } catch {
     return null;
   }

@@ -177,6 +177,7 @@ export const libraryStorageCommands = {
   startResource: command<[LibraryFileScope], string>("library-storage:start-resource"),
   finishResource: command<[string, number | null], string>("library-storage:finish-resource"),
   resolveResource: command<[string, LibraryFileScope?], string>("library-storage:resolve-resource"),
+  linkedMedia: command<[string, LibraryFileScope], string>("library-storage:linked-media"),
   previewHtml: command<[string, LibraryFileContext], { url: string; partition: string }>(
     "library-storage:preview-html"
   ),

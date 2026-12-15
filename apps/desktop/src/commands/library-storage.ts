@@ -71,6 +71,8 @@ export const resolveLibraryResource = (
   reference: string,
   scope: LibraryFileScope | undefined = currentCommandScope()
 ) => withModule("setting", () => libraryStorageCommands.resolveResource.call(reference, scope));
+export const previewLinkedMedia = (filename: string, context: LibraryFileContext) =>
+  withModule("setting", () => libraryStorageCommands.linkedMedia.call(filename, context));
 export const prepareHtmlPreview = (filename: string, context: LibraryFileContext) =>
   withModule("setting", () => libraryStorageCommands.previewHtml.call(filename, context));
 export const releaseHtmlPreview = (url: string) =>
