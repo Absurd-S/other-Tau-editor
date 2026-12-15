@@ -1,0 +1,928 @@
+/* =========================================================================
+   通用组件、设置分组、弹层、移动端分组卡片与六阶段零抖动进度轨
+   铁律：--tau-bg-surface 内部子块只用 border/bg-hover/语义 soft，绝不用 --tau-bg-page
+   ========================================================================= */
+
+.icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+/* ---------------- 按钮与徽章 ---------------- */
+.btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--tau-radius-sm);
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--tau-dur-fast) var(--tau-ease-out),
+    border-color var(--tau-dur-fast) var(--tau-ease-out),
+    color var(--tau-dur-fast) var(--tau-ease-out);
+}
+
+.btn-sm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.btn-block {
+  width: 100%;
+  height: 38px;
+  font-size: 13.5px;
+}
+
+.btn-primary {
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--tau-accent-hover);
+}
+
+.btn-secondary {
+  background: var(--tau-bg-surface);
+  border-color: var(--tau-line-1);
+  color: var(--tau-ink-1);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: var(--tau-bg-hover);
+}
+
+.btn-ghost {
+  background: transparent;
+  color: var(--tau-ink-2);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+
+.btn-danger {
+  background: var(--tau-danger-soft);
+  border-color: rgba(176, 86, 77, 0.24);
+  color: var(--tau-danger);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: rgba(176, 86, 77, 0.2);
+}
+
+.btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.badge-accent {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+
+.badge-neutral {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-2);
+}
+
+.badge-ok {
+  background: var(--tau-ok-soft);
+  color: var(--tau-ok);
+}
+
+.badge-warn {
+  background: var(--tau-warn-soft);
+  color: var(--tau-warn);
+}
+
+.badge-danger {
+  background: var(--tau-danger-soft);
+  color: var(--tau-danger);
+}
+
+.badge-info {
+  background: var(--tau-info-soft);
+  color: var(--tau-info);
+}
+
+/* ---------------- 桌面端 SettingsGroup & LocalDatabasePanel ---------------- */
+.s-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.s-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+}
+
+.s-group-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+}
+
+.s-group-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.s-card {
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-md);
+  box-shadow: var(--tau-shadow-card);
+  overflow: hidden;
+}
+
+.db-cur-top {
+  padding: 14px 16px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.db-cur-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+}
+
+.db-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--tau-radius-sm);
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.db-avatar.tag3 {
+  background: var(--tau-tag-3-soft);
+  color: var(--tau-tag-3);
+}
+
+.db-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.db-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+
+.path-text {
+  margin-top: 3px;
+  font-family: var(--tau-font-mono);
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  word-break: break-all;
+}
+
+.path-text strong {
+  color: var(--tau-ink-2);
+  font-weight: 600;
+}
+
+.db-dl {
+  margin: 0;
+  padding: 10px 16px;
+  border-top: 1px solid var(--tau-line-2);
+  display: grid;
+  grid-template-columns: 72px 1fr;
+  row-gap: 4px;
+  font-size: 12px;
+}
+
+.db-dl dt {
+  color: var(--tau-ink-3);
+}
+
+.db-dl dd {
+  margin: 0;
+  color: var(--tau-ink-2);
+}
+
+/* 融入当前数据库卡片底部的低负担「空间优化」行 */
+.db-opt-row {
+  padding: 11px 16px;
+  border-top: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.db-opt-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.db-opt-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--tau-ink-1);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.db-opt-sub {
+  font-size: 12px;
+  color: var(--tau-ink-3);
+}
+
+.lib-row {
+  padding: 11px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lib-row + .lib-row {
+  border-top: 1px solid var(--tau-line-2);
+}
+
+.s-footnote {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--tau-ink-3);
+  padding: 0 2px;
+}
+
+/* ---------------- 横幅提示与收起态胶囊 ---------------- */
+.banner {
+  padding: 11px 14px;
+  border-radius: var(--tau-radius-md);
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+}
+
+.banner-warn {
+  background: var(--tau-warn-soft);
+  border-color: rgba(157, 133, 67, 0.28);
+}
+
+.banner-danger {
+  background: var(--tau-danger-soft);
+  border-color: rgba(176, 86, 77, 0.28);
+}
+
+.banner-info {
+  background: var(--tau-info-soft);
+  border-color: rgba(86, 120, 149, 0.26);
+}
+
+.banner-ok {
+  background: var(--tau-ok-soft);
+  border-color: rgba(94, 120, 91, 0.26);
+}
+
+.banner-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.banner-title {
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+
+.banner-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+}
+
+/* 桌面端 Titlebar 实时进度胶囊（30px 高，对齐 SubagentAttention） */
+.tb-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+
+.tb-pill:hover {
+  background: var(--tau-bg-hover);
+}
+
+.pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--tau-accent);
+  animation: tau-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes tau-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* ---------------- 移动端分组列表 ---------------- */
+.m-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.m-group-label {
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-ink-3);
+}
+
+.m-card {
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-md);
+  overflow: hidden;
+}
+
+.m-row {
+  width: 100%;
+  padding: 11px 13px;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.m-row + .m-row {
+  border-top: 1px solid var(--tau-line-2);
+}
+
+.m-row.clickable {
+  cursor: pointer;
+}
+
+.m-row.clickable:hover {
+  background: var(--tau-bg-hover);
+}
+
+.m-row-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.m-row-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--tau-ink-1);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.m-row-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+}
+
+.m-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--tau-ink-2);
+  flex: none;
+}
+
+.check-bubble {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1.5px solid var(--tau-line-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--tau-ink-inverse);
+}
+
+.check-bubble.on {
+  background: var(--tau-accent);
+  border-color: var(--tau-accent);
+}
+
+.m-note {
+  padding: 0 6px;
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  line-height: 1.45;
+}
+
+/* 移动端顶部活动进度条 */
+.m-activity-bar {
+  margin: 8px 12px 0;
+  padding: 8px 12px;
+  border-radius: var(--tau-radius-md);
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  box-shadow: var(--tau-shadow-card);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+/* ---------------- 桌面 Dialog 与移动 BottomSheet ---------------- */
+.modal-mask {
+  position: absolute;
+  inset: 0;
+  background: var(--tau-overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 20;
+}
+
+.tau-dialog {
+  width: 548px;
+  max-width: 100%;
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-lg);
+  box-shadow: var(--tau-shadow-float);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dlg-head {
+  padding: 15px 18px 12px;
+  border-bottom: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dlg-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+
+.dlg-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.dlg-foot {
+  padding: 12px 18px;
+  border-top: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.dlg-foot-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.sheet-mask {
+  position: absolute;
+  inset: 0;
+  background: var(--tau-overlay);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  z-index: 20;
+}
+
+.tau-sheet {
+  background: var(--tau-bg-surface);
+  border-top: 1px solid var(--tau-line-1);
+  border-radius: 22px 22px 0 0;
+  box-shadow: var(--tau-shadow-float);
+  max-height: 90%;
+  display: flex;
+  flex-direction: column;
+}
+
+.sheet-grab {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--tau-line-1);
+  margin: 8px auto 2px;
+  flex: none;
+}
+
+.sheet-head {
+  padding: 8px 16px 10px;
+  border-bottom: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.sheet-body {
+  padding: 13px 16px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.sheet-foot {
+  padding: 10px 16px 16px;
+  border-top: 1px solid var(--tau-line-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ---------------- 预检网格、对比条与六阶段零抖动进度 ---------------- */
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-md);
+  overflow: hidden;
+}
+
+.kv-cell {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.kv-cell:nth-child(2n) {
+  border-left: 1px solid var(--tau-line-2);
+}
+
+.kv-cell:nth-child(n + 3) {
+  border-top: 1px solid var(--tau-line-2);
+}
+
+.kv-label {
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+}
+
+.kv-val {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+
+.kv-val.accent {
+  color: var(--tau-accent-text);
+}
+
+.kv-val.ok {
+  color: var(--tau-ok);
+}
+
+.kv-hint {
+  font-size: 11px;
+  color: var(--tau-ink-3);
+}
+
+.notice-box {
+  padding: 10px 12px;
+  border-radius: var(--tau-radius-sm);
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-hover);
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* 六阶段零抖动核心区 */
+.prog-box {
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-md);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.prog-head {
+  min-height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.prog-task {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prog-right {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-accent-text);
+  flex: none;
+}
+
+.prog-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--tau-bg-track);
+  overflow: hidden;
+}
+
+.prog-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--tau-accent);
+  transition: width 260ms var(--tau-ease-out);
+}
+
+.prog-glide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 36%;
+  border-radius: 999px;
+  background: var(--tau-accent);
+  opacity: 0.82;
+  animation: tau-glide 1.55s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes tau-glide {
+  0% {
+    left: -36%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+
+.metric-strip {
+  display: grid;
+  grid-template-columns: 1.25fr 0.85fr 1fr;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--tau-line-2);
+}
+
+.metric-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.metric-k {
+  font-size: 11px;
+  color: var(--tau-ink-3);
+}
+
+.metric-v {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+  min-height: 19px;
+}
+
+/* 长时间无计数变化的定高说明槽（避免出现/消失时把下方阶段列表顶跳） */
+.stall-slot {
+  min-height: 36px;
+  padding: 7px 10px;
+  border-radius: var(--tau-radius-sm);
+  border: 1px solid var(--tau-line-2);
+  background: var(--tau-bg-hover);
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.stall-slot.is-stall {
+  background: var(--tau-info-soft);
+  border-color: rgba(86, 120, 149, 0.28);
+  color: var(--tau-ink-1);
+}
+
+/* 6 阶段固定行高列表 */
+.stage-list {
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-md);
+  padding: 4px 10px;
+  display: flex;
+  flex-direction: column;
+}
+
+.stage-row {
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.stage-row + .stage-row {
+  border-top: 1px solid var(--tau-line-2);
+}
+
+.stage-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.stage-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  flex: none;
+}
+
+.stage-row.done .stage-dot {
+  background: var(--tau-ok-soft);
+  color: var(--tau-ok);
+}
+
+.stage-row.done .stage-name {
+  color: var(--tau-ink-2);
+}
+
+.stage-row.active .stage-dot {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+
+.stage-row.active .stage-name {
+  color: var(--tau-ink-1);
+  font-weight: 600;
+}
+
+.stage-row.pending .stage-dot {
+  border: 1px solid var(--tau-line-1);
+  color: var(--tau-ink-3);
+}
+
+.stage-row.pending .stage-name {
+  color: var(--tau-ink-3);
+}
+
+.stage-tag {
+  font-size: 11px;
+  color: var(--tau-ink-3);
+  flex: none;
+}
+
+/* 行内停止确认条 */
+.stop-bar {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--tau-radius-sm);
+  background: var(--tau-warn-soft);
+  border: 1px solid rgba(157, 133, 67, 0.3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+/* 异常三要素信息卡（数据安全状态 / 可用性 / 下一步） */
+.safety-triad {
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-md);
+  overflow: hidden;
+}
+
+.triad-row {
+  padding: 9px 12px;
+  display: grid;
+  grid-template-columns: 78px 1fr;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.triad-row + .triad-row {
+  border-top: 1px solid var(--tau-line-2);
+}
+
+.triad-k {
+  color: var(--tau-ink-3);
+  font-weight: 500;
+}
+
+.triad-v {
+  color: var(--tau-ink-1);
+}
+
+/* 轻提示 Toast */
+.toast-host {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 60;
+  pointer-events: none;
+}
+
+.toast {
+  padding: 9px 14px;
+  border-radius: var(--tau-radius-sm);
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  box-shadow: var(--tau-shadow-lift);
+  font-size: 12.5px;
+  color: var(--tau-ink-1);
+}

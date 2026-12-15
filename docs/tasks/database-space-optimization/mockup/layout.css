@@ -1,0 +1,475 @@
+/* =========================================================================
+   工作台外框、桌面端窗口壳层与移动端手机壳层（严格遵守 --tau-* 暖纸令牌）
+   ========================================================================= */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--tau-bg-canvas);
+  color: var(--tau-ink-1);
+  font-family: var(--tau-font);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------- 顶部原型工作台控制栏 ---------------- */
+.workbench {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.wb-header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--tau-bg-surface);
+  border-bottom: 1px solid var(--tau-line-1);
+  padding: 10px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wb-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.wb-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.wb-logo {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--tau-radius-sm);
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 16px;
+}
+
+.wb-brand-text h1 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+
+.wb-sub {
+  margin: 1px 0 0;
+  font-size: 12px;
+  color: var(--tau-ink-3);
+}
+
+.wb-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.seg-group {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--tau-radius-sm);
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+}
+
+.seg-btn {
+  border: 0;
+  background: transparent;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  cursor: pointer;
+}
+
+.seg-btn:hover {
+  background: var(--tau-bg-hover);
+}
+
+.seg-btn.active {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-weight: 600;
+}
+
+.wb-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--tau-radius-sm);
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.wb-btn:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+
+.wb-theme-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--tau-accent);
+}
+
+.wb-nav-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.wb-row-label {
+  flex: none;
+  width: 44px;
+  font-size: 12px;
+  color: var(--tau-ink-3);
+}
+
+.pill-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.nav-pill {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  font-size: 12px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.nav-pill:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+
+.nav-pill.active {
+  background: var(--tau-accent);
+  border-color: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  font-weight: 500;
+}
+
+/* 固定高度设计说明条，切换场景绝不挤动下方画布 */
+.wb-brief-wrap {
+  padding: 10px 20px 0;
+}
+
+.wb-brief {
+  min-height: 42px;
+  padding: 8px 14px;
+  border-radius: var(--tau-radius-md);
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--tau-ink-2);
+}
+
+.wb-brief strong {
+  color: var(--tau-ink-1);
+  font-weight: 600;
+}
+
+.wb-sim-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+/* ---------------- 双端舞台网格 ---------------- */
+.wb-stage {
+  padding: 14px 20px 28px;
+  display: grid;
+  gap: 20px;
+  align-items: start;
+  max-width: 1480px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.wb-stage.both {
+  grid-template-columns: minmax(0, 1fr) 402px;
+}
+
+.wb-stage.desktop {
+  grid-template-columns: minmax(0, 980px);
+  justify-content: center;
+}
+
+.wb-stage.mobile {
+  grid-template-columns: 402px;
+  justify-content: center;
+}
+
+@media (max-width: 1180px) {
+  .wb-stage.both {
+    grid-template-columns: 1fr;
+    justify-items: center;
+  }
+}
+
+.device-col {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.device-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--tau-ink-3);
+  padding: 0 2px;
+}
+
+/* ---------------- 桌面端窗口壳层 ---------------- */
+.desk-win {
+  position: relative;
+  width: 100%;
+  min-height: 736px;
+  border-radius: var(--tau-radius-lg);
+  background: var(--tau-bg-page);
+  border: 1px solid var(--tau-line-1);
+  box-shadow: var(--tau-shadow-paper);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.desk-titlebar {
+  height: 40px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-page);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+}
+
+.traffic-dots {
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+}
+
+.traffic-dots span {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: var(--tau-line-1);
+  border: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.desk-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 196px minmax(0, 1fr);
+  min-height: 0;
+}
+
+.desk-nav {
+  border-right: 1px solid var(--tau-line-1);
+  padding: 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--tau-bg-page);
+}
+
+.desk-nav-title {
+  padding: 4px 10px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-ink-3);
+}
+
+.desk-nav-item {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--tau-radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--tau-ink-2);
+}
+
+.desk-nav-item.active {
+  background: var(--tau-bg-selected);
+  color: var(--tau-accent-text);
+  font-weight: 600;
+}
+
+.desk-main {
+  padding: 22px 28px 28px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.desk-page-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+
+.desk-page-head p {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: var(--tau-ink-3);
+}
+
+/* 桌面端收起后：笔记主工作区预览 */
+.desk-paper-wrap {
+  padding: 20px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.desk-paper {
+  background: var(--tau-bg-surface);
+  border: 1px solid var(--tau-line-1);
+  border-radius: var(--tau-radius-md);
+  box-shadow: var(--tau-shadow-card);
+  padding: 28px 36px;
+}
+
+.desk-paper h3 {
+  margin: 0 0 12px;
+  font-family: var(--tau-font-serif);
+  font-size: 20px;
+  color: var(--tau-ink-1);
+}
+
+.desk-paper p {
+  margin: 0 0 10px;
+  font-family: var(--tau-font-serif);
+  font-size: 14.5px;
+  line-height: 1.8;
+  color: var(--tau-ink-2);
+}
+
+/* ---------------- 移动端手机壳层（390 × 748） ---------------- */
+.phone-shell {
+  width: 402px;
+  padding: 6px;
+  border-radius: 40px;
+  background: var(--tau-phone-bezel);
+  box-shadow: var(--tau-shadow-paper);
+}
+
+.phone-screen {
+  position: relative;
+  width: 390px;
+  height: 736px;
+  border-radius: 34px;
+  background: var(--tau-bg-page);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.m-statusbar {
+  height: 32px;
+  padding: 0 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+  flex: none;
+}
+
+.m-header {
+  height: 44px;
+  padding: 0 14px;
+  display: grid;
+  grid-template-columns: 76px 1fr 76px;
+  align-items: center;
+  border-bottom: 1px solid var(--tau-line-2);
+  flex: none;
+}
+
+.m-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 13px;
+  color: var(--tau-ink-2);
+}
+
+.m-title {
+  text-align: center;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+}
+
+.m-head-action {
+  justify-self: end;
+}
+
+.m-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 14px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
