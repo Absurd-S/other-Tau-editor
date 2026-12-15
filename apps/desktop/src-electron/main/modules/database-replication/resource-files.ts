@@ -17,7 +17,7 @@ import {
 } from "@tau/database-replication/resource-sync-page";
 import Database from "better-sqlite3";
 import { lstatSync } from "node:fs";
-import { copyFile, open, mkdir, lstat, readFile, rename, rm, readdir } from "node:fs/promises";
+import { open, mkdir, lstat, readFile, rename, rm, readdir } from "node:fs/promises";
 import { join, isAbsolute } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -318,11 +318,8 @@ export class ReplicaResourceFiles {
     );
     if (result.changes) this.localChanged?.();
   }
-  private async verifyFile(
-    manifest: ChunkManifest,
-    check: Check,
-    path = this.filePath(manifest.rootHash)
-  ): Promise<boolean> {
+  private async verifyFile(manifest: ChunkManifest, check: Check, flat?: string): Promise<boolean> {
+    const path = flat ?? this.filePath(manifest.rootHash);
     try {
       const info = await lstat(path);
       if (!info.isFile() || info.isSymbolicLink() || info.size !== manifest.size) return false;
@@ -339,6 +336,9 @@ export class ReplicaResourceFiles {
             total += read.bytesRead;
           }
           if (digest(bytes) !== chunk.sha256) return false;
+          // 覆盖同步只交付整份文件，接管时一并补齐可离线恢复和增量上传的分片。
+          if (flat && !(await this.chunk(chunk.sha256, chunk.size, check)))
+            await this.atomic(this.chunkPath(chunk.sha256), bytes, check);
           offset += bytes.length;
         }
         this.checked(check);
@@ -352,8 +352,11 @@ export class ReplicaResourceFiles {
     }
   }
   private async assemble(manifest: ChunkManifest, check: Check) {
-    const path = this.filePath(manifest.rootHash);
     if (await this.verifyFile(manifest, check)) return true;
+    return this.assembleChunks(manifest, check);
+  }
+  private async assembleChunks(manifest: ChunkManifest, check: Check) {
+    const path = this.filePath(manifest.rootHash);
     this.forget(manifest.rootHash, check);
     const temporary = `${path}.${randomUUID()}.tmp`,
       file = await open(temporary, "wx", 0o600);
@@ -490,26 +493,18 @@ export class ReplicaResourceFiles {
       if (foreground) await this.cacheUse.eviction;
       await this.directories(check);
       let verified = await this.verifyFile(manifest, check);
-      if (!this.store.configuration && !verified) {
-        const flat = join(this.directory, "tau-blob-" + id + ".bin");
-        if (await this.verifyFile(manifest, check, flat)) {
-          const temporary = this.filePath(id) + "." + randomUUID() + ".tmp";
-          try {
-            await copyFile(flat, temporary);
-            if (!(await this.verifyFile(manifest, check, temporary)))
-              throw new Error("RESOURCE_INVALID");
-            await rename(temporary, this.filePath(id));
-            verified = true;
-          } finally {
-            await rm(temporary, { force: true });
-          }
-        }
-      }
       if (!verified) {
-        this.forget(id, check);
-        if (!foreground || !this.provider || !(await this.transfer(reference, check, foreground)))
-          return;
+        const flat = join(this.directory, "tau-blob-" + id + ".bin");
+        const recovered = await this.verifyFile(manifest, check, flat);
+        // 后台上传可直接读取已有分片，避免将已驱逐的文件全部重新组装。
+        if (recovered || foreground) verified = await this.assembleChunks(manifest, check);
+        else this.forget(id, check);
       }
+      if (
+        !verified &&
+        (!foreground || !this.provider || !(await this.transfer(reference, check, foreground)))
+      )
+        return;
       this.checked(check);
       this.remember(manifest, check);
       if (foreground) {
@@ -788,7 +783,10 @@ export class ReplicaResourceFiles {
       }
     );
   }
-  private async inventory(check: Check): Promise<ReplicaResourceInventory> {
+  private async inventory(
+    check: Check,
+    includeOverwrite = false
+  ): Promise<ReplicaResourceInventory> {
     await this.directories(check);
     let usedBytes = 0;
     const blobs: string[] = [],
@@ -804,6 +802,15 @@ export class ReplicaResourceFiles {
         const match = /^([a-f0-9]{64})\.(bin|part)$/.exec(name);
         if (match?.[1] && match[2] === (folder === "blobs" ? "bin" : "part"))
           (folder === "blobs" ? blobs : chunks).push(match[1]);
+      }
+    }
+    // 尚未打开的覆盖同步原件没有本机回执，也必须进入增量上传候选。
+    if (includeOverwrite) {
+      const known = new Set(blobs);
+      for (const entry of await readdir(this.directory, { withFileTypes: true })) {
+        this.checked(check);
+        const id = /^tau-blob-([a-f0-9]{64})\.bin$/.exec(entry.name)?.[1];
+        if (id && entry.isFile() && !known.has(id)) blobs.push(id);
       }
     }
     return { usedBytes, blobs, chunks };
@@ -827,7 +834,7 @@ export class ReplicaResourceFiles {
       this.uploadProgress.reset();
       return { examined: 0, pending: 0, failed: [] };
     }
-    const inventory = await this.inventory(check);
+    const inventory = await this.inventory(check, true);
     let refreshed = false;
     const refresh = async () => {
       if (refreshed) return;

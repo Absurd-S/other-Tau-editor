@@ -378,7 +378,7 @@ fn managed_resources(app: &AppHandle) -> Result<HashMap<String, PathBuf>, String
         .map_err(|e| e.to_string())?;
     let mut files = HashMap::new();
     let ids = query
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map(["[]"], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
     let ids = ids
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -1182,7 +1182,38 @@ pub(crate) fn inspect_missing_resource_file(
         });
     }
     let resources_dir = resource_local_dir(app)?;
-    if resources_dir.join(&trimmed).is_file() {
+    let mut present = resources_dir.join(&trimmed).is_file();
+    if let Some(id) = trimmed
+        .strip_prefix("tau-blob-")
+        .and_then(|name| name.strip_suffix(".bin"))
+        .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        use rusqlite::OptionalExtension;
+        let db = crate::database::open_active_database(app)
+            .map_err(|e| AppError::new("DB_OPEN_FAILED", e))?;
+        let source: Option<String> = db
+            .query_row(
+                "SELECT source_id FROM library_identity WHERE id=1 AND EXISTS(SELECT 1 FROM resource_blobs WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM replica_state)",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::new("DB_QUERY_FAILED", e.to_string()))?;
+        let Some(source) = source else {
+            return Ok(MissingResourceInfo {
+                file_name: trimmed,
+                reason: "missing".to_string(),
+                file_size: None,
+                can_download: false,
+            });
+        };
+        let root = resolve_app_dir(app).map_err(|e| AppError::new("RESOURCE_SYNC_FAILED", e))?;
+        present |= crate::library_resources::directory(&root, &source)
+            .join("blobs")
+            .join(format!("{id}.bin"))
+            .is_file();
+    }
+    if present {
         return Ok(MissingResourceInfo {
             file_name: trimmed,
             reason: "present".to_string(),

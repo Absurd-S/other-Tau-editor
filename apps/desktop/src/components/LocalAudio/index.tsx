@@ -32,6 +32,7 @@ const LocalAudio = memo(
     const missing = useMissingSyncedResource(src, {
       onDownloaded: () => setReloadNonce(n => n + 1),
     });
+    const { inspect } = missing;
 
     useEffect(() => {
       let active = true;
@@ -61,6 +62,7 @@ const LocalAudio = memo(
         })
         .catch(error => {
           if (active) {
+            void inspect();
             console.warn("音频播放源读取失败", error);
             setPreviewUrl("");
           }
@@ -72,7 +74,7 @@ const LocalAudio = memo(
         active = false;
         if (ownedUrl) URL.revokeObjectURL(ownedUrl);
       };
-    }, [src, autoCacheRemoteAudio, reloadNonce]);
+    }, [src, autoCacheRemoteAudio, reloadNonce, inspect]);
 
     // 远程地址播不了（跨域、鉴权等）时，等后台缓存就绪后改播本地文件
     useEffect(() => {
@@ -102,14 +104,14 @@ const LocalAudio = memo(
       event => {
         if (streaming) setStreamFailed(true);
         if (missing.fileName) {
-          void missing.inspect().then(found => {
+          void inspect().then(found => {
             if (!found) onError?.(event);
           });
           return;
         }
         onError?.(event);
       },
-      [streaming, onError, missing]
+      [streaming, onError, missing.fileName, inspect]
     );
 
     const loadWaveformData = useCallback(async () => {

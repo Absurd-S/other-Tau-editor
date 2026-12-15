@@ -24,6 +24,7 @@ const LocalImage = forwardRef<HTMLImageElement, LocalImageProps>(
     const missing = useMobileMissingSyncedResource(url, {
       onDownloaded: () => setReloadNonce(n => n + 1),
     });
+    const { inspect } = missing;
 
     useEffect(() => {
       let cancelled = false;
@@ -42,6 +43,7 @@ const LocalImage = forwardRef<HTMLImageElement, LocalImageProps>(
             url.startsWith("tau-resource:") &&
             String(error).includes("RESOURCE_PENDING")
           ) {
+            if ((await inspect()) || cancelled) return;
             retry = setTimeout(() => void resolve(), 1000);
             return;
           }
@@ -57,7 +59,7 @@ const LocalImage = forwardRef<HTMLImageElement, LocalImageProps>(
         cancelled = true;
         clearTimeout(retry);
       };
-    }, [url, thumbnail, resolveResource, reloadNonce]);
+    }, [url, thumbnail, resolveResource, reloadNonce, inspect]);
 
     const handleError = (event: SyntheticEvent<HTMLImageElement, Event>) => {
       if (resolvedUrl !== url) {
@@ -66,7 +68,7 @@ const LocalImage = forwardRef<HTMLImageElement, LocalImageProps>(
         return;
       }
       if (!thumbnail && missing.fileName) {
-        void missing.inspect().then(found => {
+        void inspect().then(found => {
           if (!found) onLoadError?.();
         });
         onError?.(event);

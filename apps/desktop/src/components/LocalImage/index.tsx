@@ -59,10 +59,11 @@ const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) =
       setReloadNonce(n => n + 1);
     },
   });
+  const { inspect } = missing;
 
   const reportMissing = useMemoizedFn(() => {
     if (missing.fileName) {
-      void missing.inspect().then(found => {
+      void inspect().then(found => {
         if (!found) onLoadError?.();
       });
       return;
@@ -98,7 +99,8 @@ const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) =
         if (!active) return;
         if (url.startsWith(RESOURCE_REFERENCE_PREFIX)) {
           setPreviewUrl(undefined);
-          setWaiting(!isOriginalUnavailable(e));
+          const placeholder = !isOriginalUnavailable(e) && (await inspect());
+          if (active) setWaiting(!isOriginalUnavailable(e) && !placeholder);
         } else {
           console.error(e);
           setPreviewUrl(undefined);
@@ -121,6 +123,7 @@ const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) =
     attempt,
     reloadNonce,
     reportMissing,
+    inspect,
   ]);
 
   const onError = useMemoizedFn(() => {

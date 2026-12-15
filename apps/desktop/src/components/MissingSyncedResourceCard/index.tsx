@@ -134,7 +134,9 @@ export function MissingSyncedResourceCard({
   useSyncI18n();
   const locale = syncDisplayContext().locale;
   const isExcluded = info.reason === "upload-excluded";
-  const label = displayName?.trim() || info.fileName;
+  const label =
+    displayName?.trim() ||
+    (/^tau-blob-[a-f0-9]{64}\.bin$/.test(info.fileName) ? "" : info.fileName);
   const sizeText =
     typeof info.fileSize === "number" && info.fileSize > 0
       ? formatSyncFileSize(info.fileSize, locale)

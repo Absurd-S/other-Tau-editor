@@ -15,6 +15,7 @@ import {
 import type { ResourceSyncSnapshot } from "@/types/resource-sync";
 import { pluginSyncStatusFile } from "../../services/plugin-sync-status";
 import { chunkDigest } from "../../services/chunked-sync";
+import { extractManagedResourceFileName } from "@tau/shared/sync-large-files";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const mock = vi.hoisted(() => ({
   root: "",
@@ -144,7 +145,7 @@ it.each([false, true])(
   "覆盖传输按接收库清单找回托管附件，原引用可读（曾退出增量同步 %s）",
   async exited => {
     const { ReplicaResourceFiles } = await import("../database-replication/resource-files");
-    remoteStore();
+    const { files } = remoteStore();
     const local = (db: Database.Database, root: string) =>
       new ReplicaResourceFiles(
         { driver: { db }, write: body => db.transaction(() => body(db))() },
@@ -156,22 +157,78 @@ it.each([false, true])(
     const bytes = Buffer.from("offline attachment");
     await writeFile(original, bytes);
     const ref = await local(source, mock.root).importFile(original);
+    const book =
+      "INSERT INTO pdfs(create_time,update_time,is_local,file_path,file_name) VALUES(1,1,1,?,'book.pdf')";
+    source.prepare(book).run(ref);
+    await writeFile(original, "cancelled before save");
+    const cancelled = await local(source, mock.root).importFile(original);
     const mark = "INSERT INTO schema_meta VALUES('replica:exit','intent',0)";
     if (exited) source.exec(mark);
     expect(await invoke("resource-sync:start", options)).toMatchObject({ ok: true });
+    const orphan = extractManagedResourceFileName(cancelled);
+    const fileName = extractManagedResourceFileName(ref);
+    if (!orphan || !fileName) throw new Error("无法定位覆盖同步对象");
+    const object = await resourceManifestObject(orphan, chunkDigest);
+    expect(files.has(object)).toBe(false);
+    // 用户重新保存同一份字节后，正文的嵌套引用应能触发正常上传。
+    source
+      .prepare("INSERT INTO contents(create_time,update_time,content) VALUES(1,1,?)")
+      .run(
+        JSON.stringify([{ type: "file-attachment", filePath: cancelled, children: [{ text: "" }] }])
+      );
+    expect(await invoke("resource-sync:start", options)).toMatchObject({ ok: true });
+    expect(files.has(object)).toBe(true);
     const other = await createLibrary("B.db");
     mock.active = "B.db";
     const receiver = mock.databases.get(mock.active);
     if (!receiver) throw new Error("receiver missing");
     if (exited) receiver.exec(mark);
-    const row = source.prepare("SELECT id,manifest FROM resource_blobs").get() as {
+    const row = source
+      .prepare("SELECT id,manifest FROM resource_blobs WHERE id=?")
+      .get(ref.slice("tau-resource:".length)) as {
       id: string;
       manifest: string;
     };
     receiver.prepare("INSERT INTO resource_blobs VALUES(?,?)").run(row.id, row.manifest);
+    receiver.prepare(book).run(ref);
+    if (exited) await invoke("resource-sync:skip-downloads-add", [{ fileName }]);
     expect(await invoke("resource-sync:start", options)).toMatchObject({ ok: true });
-    const restored = await local(receiver, other.root).resolve(ref);
+    const { default: PdfTable } = await import("../tables/pdf");
+    expect(PdfTable.getPdfLibrary(receiver)[0]).toMatchObject({
+      fileMissing: false,
+      filePending: true,
+    });
+    if (exited) {
+      expect(await invoke("resource-sync:inspect-file", options, fileName)).toMatchObject({
+        reason: "download-skipped",
+        canDownload: true,
+      });
+      expect(await invoke("resource-sync:download-file", options, fileName)).toMatchObject({
+        ok: true,
+      });
+    }
+    // 增量接管前未打开过附件，本机只有覆盖同步接收的平铺原件。
+    const dir = path.join(other.root, "resources");
+    const reader = exited
+      ? new ReplicaResourceFiles(
+          {
+            configuration: { source: "resources", epoch: "epoch", actor: "receiver" },
+            driver: { db: receiver },
+            write: body => receiver.transaction(() => body(receiver))(),
+          },
+          dir
+        )
+      : local(receiver, other.root);
+    const restored = await reader.resolve(ref);
     if (!restored) throw new Error("missing attachment");
+    expect(await readFile(restored)).toEqual(bytes);
+    expect(PdfTable.getPdfLibrary(receiver)[0]).toMatchObject({
+      fileMissing: false,
+      filePending: false,
+    });
+    await rm(path.join(dir, fileName));
+    await rm(restored);
+    expect(await reader.resolve(ref)).toBe(restored);
     expect(await readFile(restored)).toEqual(bytes);
   }
 );

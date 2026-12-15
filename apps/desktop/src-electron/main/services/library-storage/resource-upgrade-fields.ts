@@ -20,8 +20,8 @@ import { UpgradeIssue, type UpgradeFiles } from "./resource-upgrade-files";
 // 只允许这些业务字段进入转换和补偿写入。派生路径、同步队列与历史状态不在扫描范围内。
 export const fields = {
   web_link: ["url"],
-  pdfs: ["file_path"],
-  ebooks: ["file_path"],
+  pdfs: ["file_path", "remote_url", "is_local"],
+  ebooks: ["file_path", "remote_url", "is_local"],
   contents: ["content"],
   data_tables: ["rows"],
   whiteboard_documents: ["resources"],
@@ -41,7 +41,7 @@ export const fields = {
 } as const;
 export type UpgradeTable = keyof typeof fields;
 export type Row = Record<string, unknown>;
-export type Patch = Record<string, string>;
+export type Patch = Record<string, string | bigint | null>;
 export function contentAvailable(db: Database.Database, id: number) {
   if (!Number.isSafeInteger(id) || contentSession(db, id) || findCollaborationBinding(db, id))
     throw new UpgradeIssue("busy");
@@ -114,13 +114,20 @@ export async function prepareFields(
       if (row.source_type === "local") await file("url");
       break;
     case "pdfs":
-    case "ebooks":
-      if (row.is_local === 1n)
-        await file(
-          "file_path",
-          typeof row.content_hash === "string" ? row.content_hash : undefined
-        );
+    case "ebooks": {
+      const expected = typeof row.content_hash === "string" ? row.content_hash : undefined;
+      if (row.is_local === 1n) await file("file_path", expected);
+      // 早期上传曾把本库路径写入远程地址。只有确认原件属于本库后才切换来源。
+      else if (row.is_local === 0n && !row.file_path && typeof row.remote_url === "string") {
+        const reference = await files.replace(row.remote_url, expected);
+        if (reference !== row.remote_url) {
+          patch.file_path = reference;
+          patch.is_local = 1n;
+          patch.remote_url = "";
+        }
+      }
       break;
+    }
     case "articles":
       await file("banner_bg");
       break;

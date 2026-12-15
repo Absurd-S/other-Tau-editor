@@ -464,14 +464,16 @@ it("旧 PDF 先保全原行与文件，再从原库登记；重开重试不重�
   expect(pendingLibrary.tables).toEqual(
     expect.arrayContaining(["main.pdfs", "main.resource_local_files"])
   );
-  expect(pendingLibrary.value.find(pdf => pdf.filePath === item.reference)?.fileMissing).toBe(true);
+  expect(pendingLibrary.value.find(pdf => pdf.filePath === item.reference)).toMatchObject({
+    fileMissing: false,
+    filePending: true,
+  });
   await sender.transfer(item.reference);
   await sender.transfer(captureReference);
   expect(await receiver.transfer(item.reference)).toBe(true);
   expect(
     PdfTable.getPdfLibrary(right.driver.db).find(pdf => pdf.filePath === item.reference)
-      ?.fileMissing
-  ).toBe(false);
+  ).toMatchObject({ fileMissing: false, filePending: false });
   const resolved = await receiver.resolve(item.reference);
   if (!resolved) throw new Error("接收端 PDF 原件未就绪");
   expect(readFileSync(resolved)).toEqual(bytes);
@@ -775,6 +777,23 @@ it("正式宿主通过实际 HTTP 自动同步清单与文件，重开从同一�
     policies: catalogPolicies,
     resourceDirectory: join(path, `${actor}-files`),
   });
+  // 设备只接收过覆盖同步，未打开过原件就成为增量来源。
+  const legacy = new Database(":memory:");
+  legacy.exec(schema);
+  const incoming = join(path, "incoming.pdf");
+  writeFileSync(incoming, "%PDF-1.7\n来自覆盖同步的原件");
+  const seed = new ReplicaResourceFiles(
+    { driver: { db: legacy }, write: body => legacy.transaction(() => body(legacy))() },
+    join(path, "previous-files")
+  );
+  const previous = await seed.importFile(incoming);
+  const id = resourceReferenceId(previous);
+  const manifest = legacy.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id);
+  legacy.close();
+  sourceDb.prepare("INSERT INTO resource_blobs VALUES(?,?)").run(id, manifest);
+  const dir = registration("sender").resourceDirectory;
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "tau-blob-" + id + ".bin"), readFileSync(incoming));
   sender.register("library", registration("sender"));
   receiver.register("library", registration("receiver"));
   const sourceConnection = await sender.open("library", sourceDb, {
@@ -802,6 +821,9 @@ it("正式宿主通过实际 HTTP 自动同步清单与文件，重开从同一�
   );
   const output = await receiver.resolveResource("library", reference);
   if (!output) throw new Error("HTTP资源缺失");
+  const received = await receiver.resolveResource("library", previous);
+  if (!received) throw new Error("增量同步遗漏了从未打开的覆盖同步原件");
+  expect(readFileSync(received)).toEqual(readFileSync(incoming));
   expect(hash(readFileSync(output))).toBe(hash(readFileSync(input)));
   expect(sourceConnection.prepare("SELECT resource_connection_identity()").pluck().get()).toBe(
     sourceIdentity

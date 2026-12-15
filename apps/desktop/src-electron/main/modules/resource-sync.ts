@@ -822,8 +822,23 @@ class ResourceSyncModule {
     } catch {
       return { fileName: trimmed, reason: "missing", canDownload: false };
     }
-    const localPath = path.join(this.owner().root, RESOURCE_PREFIX, trimmed);
-    if (await pathExists(localPath)) {
+    const location = this.owner();
+    const directory = path.join(location.root, RESOURCE_PREFIX);
+    const id = /^tau-blob-([a-f0-9]{64})\.bin$/.exec(trimmed)?.[1];
+    if (id) {
+      const db = databaseModule.getDatabase(location.name);
+      if (
+        !db
+          ?.prepare(
+            "SELECT 1 FROM resource_blobs WHERE id=? AND NOT EXISTS (SELECT 1 FROM replica_state)"
+          )
+          .get(id)
+      )
+        return { fileName: trimmed, reason: "missing", canDownload: false };
+      if (await pathExists(path.join(directory, "blobs", id + ".bin")))
+        return { fileName: trimmed, reason: "present", canDownload: false };
+    }
+    if (await pathExists(path.join(directory, trimmed))) {
       return { fileName: trimmed, reason: "present", canDownload: false };
     }
     const blacklist = this.getResourceBlacklist();
@@ -977,10 +992,11 @@ class ResourceSyncModule {
     const resourcesDir = path.join(this.owner().root, RESOURCE_PREFIX);
     await ensureDir(resourcesDir);
 
-    const { names: referenced, issues } = await this.referencedNames();
+    const inventory = await this.referencedNames();
+    const { names: referenced, issues } = inventory;
     if (this.statusMeta) this.statusMeta.file.issues = issues;
     const failedFiles = new Map<string, { message: string; direction: "upload" | "download" }>();
-    const localFiles = await this.scanLocalFiles(resourcesDir, referenced, (name, error) => {
+    const localFiles = await this.scanLocalFiles(resourcesDir, inventory, (name, error) => {
       failedFiles.set(name, {
         message: this.logResourceFailure(path.join(resourcesDir, name), "read", error),
         direction: "upload",
@@ -1177,20 +1193,26 @@ class ResourceSyncModule {
     return message;
   }
 
-  private managedIds(location: LibraryLocation) {
+  private managedIds(location: LibraryLocation, documents?: ReadonlySet<string>) {
     const db = databaseModule.getDatabase(location.name);
-    const ids = new Set((db?.prepare(overwriteResources).pluck().all() ?? []) as string[]);
+    const ids = new Set(
+      (db
+        ?.prepare(overwriteResources)
+        .pluck()
+        .all(JSON.stringify(documents ? [...documents] : [])) ?? []) as string[]
+    );
     for (const id of ids) if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("RESOURCE_INVALID");
     return ids;
   }
 
-  private async referencedNames(): Promise<{ names: Set<string>; issues: ResourceSyncIssue[] }> {
+  private async referencedNames() {
     const location = this.owner();
     const references = await collectLibraryResourceReferences(location);
     const context = resourceContextForLocation(location);
     const directory = path.join(location.root, RESOURCE_PREFIX);
     const names = new Set<string>();
-    for (const id of this.managedIds(location)) names.add("tau-blob-" + id + ".bin");
+    const ids = this.managedIds(location, references.documentResourceIds);
+    for (const id of ids) names.add("tau-blob-" + id + ".bin");
     const issues: ResourceSyncIssue[] = [];
     for (const value of references.values) {
       try {
@@ -1214,23 +1236,21 @@ class ResourceSyncModule {
         });
       }
     }
-    return { names, issues };
+    return { names, issues, ids };
   }
 
   private async scanLocalFiles(
     baseDir: string,
-    referenced?: ReadonlySet<string>,
+    inventory?: { names: ReadonlySet<string>; ids: ReadonlySet<string> },
     onError?: (name: string, error: unknown) => void
   ) {
     const location = this.owner();
-    const selected =
-      location.layout === "legacy"
-        ? (referenced ?? (await this.referencedNames()).names)
-        : undefined;
+    if (!inventory && location.layout === "legacy") inventory = await this.referencedNames();
+    const selected = location.layout === "legacy" ? inventory?.names : undefined;
     const entries = await fs.readdir(baseDir, { withFileTypes: true });
     const files: Array<{ name: string; path: string; size: number }> = [];
 
-    const ids = this.managedIds(location);
+    const ids = inventory?.ids ?? this.managedIds(location);
     for (const id of ids) {
       const name = "tau-blob-" + id + ".bin";
       const file = path.join(baseDir, "blobs", id + ".bin");

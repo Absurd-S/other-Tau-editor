@@ -67,6 +67,52 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+it.each(["pdfs", "ebooks"] as const)(
+  "%s 远程地址中的本库原件可整理并离线重组，撤销后保留原始空值和远程来源",
+  async table => {
+    const name = table === "pdfs" ? "旧书.pdf" : "旧书.epub";
+    const original = "~/.editor/resources/" + name;
+    const bytes = Buffer.from(table === "pdfs" ? "%PDF-1.7\n旧书" : "PK\x03\x04旧书");
+    await writeFile(join(root, "resources", name), bytes);
+    const insert = db.prepare(
+      `INSERT INTO ${table}(create_time,update_time,is_local,file_name,file_path,remote_url) VALUES(1,1,0,?,?,?)`
+    );
+    insert.run(name, table === "pdfs" ? null : "", original);
+    insert.run(name, "", "https://example.org/resources/" + name);
+    const rows = () =>
+      db.prepare(`SELECT is_local,file_path,remote_url FROM ${table} ORDER BY id`).all() as {
+        file_path: string | null;
+      }[];
+    const before = rows();
+    expect(await finish()).toMatchObject({ changed: 1 });
+    const [book, remote] = rows();
+    expect(remote).toEqual(before[1]);
+    expect(book).toMatchObject({
+      is_local: 1,
+      file_path: expect.stringMatching(/^tau-resource:/),
+      remote_url: "",
+    });
+    const files = localResourceFixture(db, root);
+    if (!book.file_path) throw new Error("旧书没有生成本库引用");
+    const path = await files.resolve(book.file_path);
+    if (!path) throw new Error("旧书未完成导入");
+    await rm(path);
+    if (table === "ebooks") {
+      const { default: EbookTable } = await import("../../../modules/tables/ebook");
+      expect(
+        EbookTable.getEbookLibrary(db).find(item => item.filePath === book.file_path)
+      ).toMatchObject({
+        fileMissing: false,
+        filePending: true,
+      });
+    }
+    expect(await files.resolve(book.file_path)).toBe(path);
+    expect(await readFile(path)).toEqual(bytes);
+    await finish("undo");
+    expect(rows()).toEqual(before);
+  }
+);
+
 it("中断后从提交位置继续，缺件、库外链接和同名替换均不会被猜测修复", async () => {
   add(legacy);
   add("~/.editor/resources/missing.html");

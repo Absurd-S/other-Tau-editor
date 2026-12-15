@@ -111,7 +111,9 @@ export function MobileMissingSyncedResourceCard(props: {
   useSyncI18n();
   const locale = syncDisplayContext().locale;
   const isExcluded = props.info.reason === "upload-excluded";
-  const label = props.displayName?.trim() || props.info.fileName;
+  const label =
+    props.displayName?.trim() ||
+    (/^tau-blob-[a-f0-9]{64}\.bin$/.test(props.info.fileName) ? "" : props.info.fileName);
   const sizeText =
     typeof props.info.fileSize === "number" && props.info.fileSize > 0
       ? formatSyncFileSize(props.info.fileSize, locale)

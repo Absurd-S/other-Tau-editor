@@ -24,6 +24,7 @@ const LocalAudio = forwardRef<HTMLAudioElement, LocalAudioProps>(
     const missing = useMobileMissingSyncedResource(src, {
       onDownloaded: () => setReloadNonce(n => n + 1),
     });
+    const { inspect } = missing;
 
     useEffect(() => {
       let cancelled = false;
@@ -42,13 +43,14 @@ const LocalAudio = forwardRef<HTMLAudioElement, LocalAudioProps>(
             src.startsWith("tau-resource:") &&
             String(error).includes("RESOURCE_PENDING")
           ) {
+            if ((await inspect()) || cancelled) return;
             retry = setTimeout(() => void resolve(), 1000);
             return;
           }
           console.error("[mobile-local-audio] resolve failed", error);
           if (!cancelled) {
             setResolvedSrc(src);
-            void missing.inspect();
+            void inspect();
           }
         }
       };
@@ -58,13 +60,13 @@ const LocalAudio = forwardRef<HTMLAudioElement, LocalAudioProps>(
         cancelled = true;
         clearTimeout(retry);
       };
-    }, [src, resolveResource, reloadNonce, missing.inspect]);
+    }, [src, resolveResource, reloadNonce, inspect]);
 
     const handleError = (event: SyntheticEvent<HTMLAudioElement, Event>) => {
       if (resolvedSrc !== src) {
         setResolvedSrc(src);
       } else if (missing.fileName) {
-        void missing.inspect();
+        void inspect();
       }
       onError?.(event);
     };

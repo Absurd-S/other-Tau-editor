@@ -164,6 +164,26 @@ pub(crate) fn directory(app_root: &Path, source: &str) -> PathBuf {
         .join(hash(source.as_bytes()))
 }
 
+pub(crate) fn restore_local(
+    app_root: &Path,
+    root: &Path,
+    manifest: &Manifest,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<bool, String> {
+    if files::assemble(root, manifest, check)? {
+        return Ok(true);
+    }
+    let flat = app_root
+        .join("resources")
+        .join(format!("tau-blob-{}.bin", manifest.root_hash));
+    if !std::fs::symlink_metadata(&flat)
+        .is_ok_and(|info| info.is_file() && info.len() == manifest.size)
+    {
+        return Ok(false);
+    }
+    Ok(files::import(root, &flat, check)?.root_hash == manifest.root_hash)
+}
+
 pub(crate) fn read_manifest(db: &Connection, reference: &str) -> Result<Option<Manifest>, String> {
     let id = files::id(reference)?;
     let raw: Option<String> = db
@@ -734,7 +754,7 @@ fn process_resource(
     }
     if matches!(request.action, ResourceAction::CacheInventory) {
         return with_active(app, &request.scope, &source, token, |db| {
-            crate::replica_resource_cache::inventory(db, &root, &pinned)
+            crate::replica_resource_cache::inventory(db, &root, &pinned, &app_root)
         });
     }
     if matches!(request.action, ResourceAction::RetentionPins) {
@@ -755,19 +775,7 @@ fn process_resource(
     let mut execute = |request: &ResourceRequest| -> Result<Value, String> {
         match request.action {
             ResourceAction::Resolve => {
-                let mut ready = files::assemble(&root, &manifest, &check)?;
-                if !ready && token.is_none() {
-                    let flat = app_root
-                        .join("resources")
-                        .join(format!("tau-blob-{}.bin", manifest.root_hash));
-                    if std::fs::symlink_metadata(&flat)
-                        .is_ok_and(|info| info.is_file() && info.len() == manifest.size)
-                    {
-                        ready =
-                            files::import(&root, &flat, &check)?.root_hash == manifest.root_hash;
-                    }
-                }
-                if !ready {
+                if !restore_local(&app_root, &root, &manifest, &check)? {
                     check()?;
                     with_active(app, &request.scope, &source, token, |db| {
                         db.execute(

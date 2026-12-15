@@ -550,15 +550,23 @@ export default class EbookTable {
     const context = { directory: dirname(db.name), home: os.homedir(), locationId: "local" };
     const rows = db
       .prepare(
-        `SELECT e.*,f.file_path AS resource_file_path, (SELECT COUNT(*) FROM ebook_annotations a WHERE a.book_id = e.id) AS annotation_count
-         FROM ebooks e LEFT JOIN resource_local_files f ON f.blob_id=substr(e.file_path,length(:prefix)+1) AND substr(e.file_path,1,length(:prefix))=:prefix ORDER BY e.create_time DESC`
+        `SELECT e.*,f.file_path AS resource_file_path,
+           json_extract(b.manifest,'$.format')='tau-resource-unavailable' AS unavailable,
+           (SELECT COUNT(*) FROM ebook_annotations a WHERE a.book_id = e.id) AS annotation_count
+         FROM ebooks e LEFT JOIN resource_blobs b
+           ON b.id=substr(e.file_path,length(:prefix)+1) AND substr(e.file_path,1,length(:prefix))=:prefix
+         LEFT JOIN resource_local_files f ON f.blob_id=b.id
+         ORDER BY e.create_time DESC`
       )
       .all({ prefix: RESOURCE_REFERENCE_PREFIX }) as SqliteRow[];
     return rows.map(row => {
       const parsed = this.parseEbook(row);
-      const local = parsed.filePath.startsWith(RESOURCE_REFERENCE_PREFIX)
-        ? String(row.resource_file_path ?? "")
-        : parsed.filePath;
+      const managed = parsed.filePath.startsWith(RESOURCE_REFERENCE_PREFIX);
+      const local = managed ? String(row.resource_file_path ?? "") : parsed.filePath;
+      const available =
+        (managed || parsed.isLocal) &&
+        !!local &&
+        existsSync(resolveLibraryResourcePath(local, context));
       const coverExists = Boolean(parsed.coverPath && existsSync(parsed.coverPath));
       const coverVersion =
         coverExists && parsed.coverPath ? statSync(parsed.coverPath).mtimeMs : null;
@@ -567,8 +575,8 @@ export default class EbookTable {
         coverPath: coverExists ? parsed.coverPath : null,
         coverVersion,
         annotationCount: Number(row.annotation_count) || 0,
-        fileMissing:
-          parsed.isLocal && (!local || !existsSync(resolveLibraryResourcePath(local, context))),
+        fileMissing: managed ? Boolean(row.unavailable) : parsed.isLocal && !available,
+        filePending: managed && !row.unavailable && !available,
       };
     });
   }

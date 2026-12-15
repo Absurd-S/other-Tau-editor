@@ -21,6 +21,7 @@ const LocalVideo = forwardRef<HTMLVideoElement, LocalVideoProps>(
     const missing = useMobileMissingSyncedResource(src, {
       onDownloaded: () => setReloadNonce(n => n + 1),
     });
+    const { inspect } = missing;
 
     useEffect(() => {
       let cancelled = false;
@@ -39,13 +40,14 @@ const LocalVideo = forwardRef<HTMLVideoElement, LocalVideoProps>(
             src.startsWith("tau-resource:") &&
             String(error).includes("RESOURCE_PENDING")
           ) {
+            if ((await inspect()) || cancelled) return;
             retry = setTimeout(() => void resolve(), 1000);
             return;
           }
           console.error("[mobile-local-video] resolve failed", error);
           if (!cancelled) {
             setResolvedSrc(src);
-            void missing.inspect();
+            void inspect();
           }
         }
       };
@@ -55,13 +57,13 @@ const LocalVideo = forwardRef<HTMLVideoElement, LocalVideoProps>(
         cancelled = true;
         clearTimeout(retry);
       };
-    }, [src, resolveResource, reloadNonce, missing.inspect]);
+    }, [src, resolveResource, reloadNonce, inspect]);
 
     const handleError = (event: SyntheticEvent<HTMLVideoElement, Event>) => {
       if (resolvedSrc !== src) {
         setResolvedSrc(src);
       } else if (missing.fileName) {
-        void missing.inspect();
+        void inspect();
       }
       onError?.(event);
     };

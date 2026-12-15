@@ -30,15 +30,15 @@ it("资源切换后忽略旧诊断回执，当前资源仍能正常显示占位"
     await act(async () => {
       request = hook.inspect();
     });
-    await act(async () => root.render(<Probe source="~/.editor/resources/current.pdf" />));
+    await act(async () => root.render(<Probe source={`tau-resource:${"a".repeat(64)}`} />));
     await act(async () => {
       reply({ fileName: "old.pdf", reason: "download-skipped", canDownload: true });
       await request;
     });
     expect(hook.info).toBeNull();
     const current: MissingResourceInfo = {
-      fileName: "current.pdf",
-      reason: "not-downloaded",
+      fileName: `tau-blob-${"a".repeat(64)}.bin`,
+      reason: "download-skipped",
       canDownload: true,
     };
     transport.inspect.mockResolvedValueOnce(current);

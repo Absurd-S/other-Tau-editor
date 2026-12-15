@@ -55,7 +55,7 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
     assert_eq!(roots["stamp"], before);
     assert_eq!(crate::database::replica_commit::token(&db).unwrap(), before);
     assert_eq!(
-        cache::inventory(&db, &root, &pinned).unwrap()["candidates"],
+        cache::inventory(&db, &root, &pinned, &directory.0).unwrap()["candidates"],
         json!([])
     );
     assert_eq!(
@@ -201,7 +201,8 @@ fn background_resource_receipt_keeps_capture_tail_and_preserves_access_and_evict
         .exists([])
         .unwrap());
     let inventory =
-        crate::replica_resource_cache::inventory(&db, &root, &Default::default()).unwrap();
+        crate::replica_resource_cache::inventory(&db, &root, &Default::default(), &directory.0)
+            .unwrap();
     assert_eq!(inventory["candidates"][0]["id"], manifest.root_hash);
     crate::replica_resource_cache::touch(&db, &manifest.root_hash).unwrap();
     let accessed: i64 = db
@@ -318,6 +319,45 @@ fn db() -> (Connection, ResourceScope) {
             expected_source_id: Some("library".into()),
         },
     )
+}
+
+#[test]
+fn overwrite_copy_is_available_before_first_open_only_for_its_manifest() {
+    let (db, _) = db();
+    let directory = Directory::new();
+    let root = library_resources::directory(&directory.0, "library");
+    let input = directory.0.join("source");
+    let bytes = b"%PDF-1.7\nreceived";
+    fs::write(&input, bytes).unwrap();
+    let manifest = import(&directory.0.join("sender"), &input, &check).unwrap();
+    let id = &manifest.root_hash;
+    db.execute(
+        "INSERT INTO resource_blobs VALUES(?1,?2)",
+        rusqlite::params![id, serde_json::to_string(&manifest).unwrap()],
+    )
+    .unwrap();
+    let flat = directory
+        .0
+        .join("resources")
+        .join(format!("tau-blob-{id}.bin"));
+    fs::write(&flat, bytes).unwrap();
+    fs::write(
+        directory
+            .0
+            .join("resources")
+            .join(format!("tau-blob-{}.bin", "e".repeat(64))),
+        bytes,
+    )
+    .unwrap();
+    let inventory =
+        crate::replica_resource_cache::inventory(&db, &root, &Default::default(), &directory.0)
+            .unwrap();
+    assert_eq!(inventory["blobs"], json!([id]));
+    assert!(library_resources::restore_local(&directory.0, &root, &manifest, &check).unwrap());
+    fs::remove_file(flat).unwrap();
+    fs::remove_file(file_path(&root, &manifest)).unwrap();
+    assert!(library_resources::restore_local(&directory.0, &root, &manifest, &check).unwrap());
+    assert_eq!(fs::read(file_path(&root, &manifest)).unwrap(), bytes);
 }
 
 #[test]
@@ -963,7 +1003,7 @@ fn native_resource_ports() {
             let cache = crate::replica_resource_cache::pins(&root)?;
             let mut pinned = cache.lock().map_err(|_| "cache fixture poisoned")?;
             if input["action"] == "cacheInventory" {
-                return crate::replica_resource_cache::inventory(&db, &root, &pinned);
+                return crate::replica_resource_cache::inventory(&db, &root, &pinned, &app_root);
             }
             let reference = input["reference"]
                 .as_str()

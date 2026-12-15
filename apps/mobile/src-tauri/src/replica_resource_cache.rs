@@ -32,6 +32,7 @@ pub(crate) fn inventory(
     db: &Connection,
     root: &Path,
     pinned: &HashSet<String>,
+    app_root: &Path,
 ) -> Result<Value, String> {
     safe_root(root)?;
     let held: bool = db
@@ -88,6 +89,38 @@ pub(crate) fn inventory(
                 }
             }
         }
+    }
+    // 覆盖同步的平铺文件尚未打开时不在本机回执中，只接管当前库清单持有的原件。
+    match fs::read_dir(app_root.join("resources")) {
+        Ok(entries) => {
+            let mut known: HashSet<_> = blobs.iter().cloned().collect();
+            let mut owned = db
+                .prepare("SELECT 1 FROM resource_blobs WHERE id=?1")
+                .map_err(|e| e.to_string())?;
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let name = entry.file_name();
+                let Some(id) = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("tau-blob-"))
+                    .and_then(|name| name.strip_suffix(".bin"))
+                else {
+                    continue;
+                };
+                if id.len() == 64
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && known.insert(id.to_owned())
+                    && entry.file_type().map_err(|e| e.to_string())?.is_file()
+                    && owned.exists([id]).map_err(|e| e.to_string())?
+                {
+                    blobs.push(id.to_owned());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.to_string()),
     }
     let mut statement = db.prepare("SELECT b.id,b.manifest FROM resource_local_files f JOIN resource_blobs b ON b.id=f.blob_id LEFT JOIN replica_resource_cache c ON c.blob_id=b.id ORDER BY COALESCE(c.last_access,0),b.id").map_err(|e| e.to_string())?;
     let rows = statement

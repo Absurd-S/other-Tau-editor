@@ -87,13 +87,16 @@ export interface MissingResourceInfo {
 }
 
 /**
- * 从正文媒体/附件引用中提取 `resources/` 下的平铺文件名。
+ * 将托管引用和旧资源地址映射到覆盖同步的文件名。
  * 非托管资源（公网链接、data/blob、协作资源、嵌套子目录或非法路径）返回 null。
  */
 export function extractManagedResourceFileName(source: string | null | undefined): string | null {
   if (!source) return null;
   const trimmed = source.trim();
   if (!trimmed) return null;
+  const managed = /^tau-resource:([a-f0-9]{64})$/.exec(trimmed);
+  if (managed) return `tau-blob-${managed[1]}.bin`;
+  if (trimmed.startsWith("tau-resource:")) return null;
   if (/^(data:|blob:|collab-resource:|asset:|tauri:)/i.test(trimmed)) return null;
 
   const legacy = isLegacyResourceUrl(trimmed);

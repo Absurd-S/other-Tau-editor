@@ -164,8 +164,8 @@ export default class PdfTable {
       createTime: pdf.create_time as number,
       updateTime: pdf.update_time as number,
       fileName: pdf.file_name as string,
-      filePath: pdf.file_path as string,
-      remoteUrl: pdf.remote_url as string,
+      filePath: String(pdf.file_path ?? ""),
+      remoteUrl: String(pdf.remote_url ?? ""),
       originalUnavailable: synchronized && isRemoteFileWithoutSnapshot(fileIdentity(pdf)),
       pageCount: (pdf.page_count as number | null) ?? null,
       lastOpenTime: (pdf.last_open_time as number | null) ?? null,
@@ -352,10 +352,11 @@ export default class PdfTable {
     const rows = db
       .prepare(
         `SELECT p.*, f.file_path AS resource_file_path,
+           json_extract(b.manifest,'$.format')='tau-resource-unavailable' AS unavailable,
            (SELECT COUNT(*) FROM pdf_annotations a WHERE a.pdf_id = p.id) AS annotation_count
-         FROM pdfs p LEFT JOIN resource_local_files f
-           ON f.blob_id=substr(p.file_path,length(:prefix)+1)
-             AND substr(p.file_path,1,length(:prefix))=:prefix
+         FROM pdfs p LEFT JOIN resource_blobs b
+           ON b.id=substr(p.file_path,length(:prefix)+1) AND substr(p.file_path,1,length(:prefix))=:prefix
+         LEFT JOIN resource_local_files f ON f.blob_id=b.id
          ORDER BY p.create_time DESC`
       )
       .all({ prefix: RESOURCE_REFERENCE_PREFIX }) as SqliteRow[];
@@ -363,6 +364,10 @@ export default class PdfTable {
       const managed =
         typeof row.file_path === "string" && row.file_path.startsWith(RESOURCE_REFERENCE_PREFIX);
       const filePath = managed ? managedPath : row.file_path;
+      const available =
+        (managed || Boolean(row.is_local)) &&
+        !!filePath &&
+        existsSync(resolveLibraryResourcePath(filePath as string, context));
       const thumbnailPath = this.getThumbnailPath(db, row.id as number, fileIdentity(row));
       const thumbnailVersion = existsSync(thumbnailPath) ? statSync(thumbnailPath).mtimeMs : null;
       return {
@@ -370,9 +375,8 @@ export default class PdfTable {
         annotationCount: Number(row.annotation_count) || 0,
         thumbnailPath: thumbnailVersion === null ? null : thumbnailPath,
         thumbnailVersion,
-        fileMissing:
-          (managed || Boolean(row.is_local)) &&
-          (!filePath || !existsSync(resolveLibraryResourcePath(filePath as string, context))),
+        fileMissing: managed ? Boolean(row.unavailable) : Boolean(row.is_local) && !available,
+        filePending: managed && !row.unavailable && !available,
       };
     });
   }

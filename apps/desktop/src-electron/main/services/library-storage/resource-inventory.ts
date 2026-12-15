@@ -24,6 +24,7 @@ const object = (value: unknown): value is Record<string, unknown> =>
 export class LibraryResourceReferences {
   readonly values = new Set<string>();
   readonly managedIds = new Set<string>();
+  readonly documentResourceIds = new Set<string>();
   readonly onlineVideos = new Map<string, { providerId: string; ref: VideoRef }>();
 
   onlineVideo(raw: string, providerId?: string): void {
@@ -83,11 +84,16 @@ export class LibraryResourceReferences {
   document(doc: Y.Doc, kind?: "whiteboard"): void {
     if (doc.store.pendingStructs || doc.store.pendingDs)
       throw new Error("资源扫描遇到缺少先行增量的文档，未提交迁移");
-    this.add(
+    const resources =
       kind === "whiteboard" || doc.share.has("whiteboard:meta")
         ? collectWhiteboardDocumentResources(doc)
-        : collectDocumentResources(doc)
-    );
+        : collectDocumentResources(doc);
+    this.add(resources);
+    if (Array.isArray(resources)) {
+      for (const value of resources)
+        if (typeof value === "string" && /^tau-resource:[a-f0-9]{64}$/.test(value))
+          this.documentResourceIds.add(value.slice("tau-resource:".length));
+    }
   }
 
   state(bytes: Uint8Array, expectedHash?: string | null, kind?: "whiteboard"): void {

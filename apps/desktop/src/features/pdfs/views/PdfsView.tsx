@@ -208,7 +208,7 @@ export function PdfsView() {
   // 本地 PDF 缺缩略图：后台串行补生成（EPUB 封面在导入时由主进程直接解析）
   useEffect(() => {
     for (const e of all) {
-      if (!isEbookEntry(e) && e.isLocal && !e.fileMissing && !e.thumbnailUrl)
+      if (!isEbookEntry(e) && e.isLocal && !e.fileMissing && !e.raw.filePending && !e.thumbnailUrl)
         enqueueThumbnail(e.raw);
     }
   }, [all]);

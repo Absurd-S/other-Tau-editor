@@ -193,6 +193,8 @@ export interface PdfLibraryItem extends Pdf {
   thumbnailVersion: number | null;
   /** 本地文件已不在原路径 */
   fileMissing: boolean;
+  /** 托管原件尚无本机就绪回执，打开时按需解析。 */
+  filePending?: boolean;
 }
 
 export interface PdfRelatedChatItem {

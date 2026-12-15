@@ -96,6 +96,7 @@ export function toUnifiedEbookEntry(
     annotationCount: item.annotationCount,
     thumbnailPath: item.coverPath ?? null,
     thumbnailVersion: item.coverVersion,
+    filePending: item.filePending,
     fileMissing: item.fileMissing,
   };
 

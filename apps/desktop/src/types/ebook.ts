@@ -97,6 +97,8 @@ export interface EbookLibraryItem extends Ebook {
   annotationCount: number;
   coverVersion: number | null;
   fileMissing: boolean;
+  /** 托管原件尚无本机就绪回执，打开时按需解析。 */
+  filePending?: boolean;
 }
 
 export interface EbookAnnotation {

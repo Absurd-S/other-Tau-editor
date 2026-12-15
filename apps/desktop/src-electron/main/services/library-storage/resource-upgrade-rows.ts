@@ -63,6 +63,7 @@ function write(db: Database.Database, table: UpgradeTable, key: string, patch: P
   )
     throw new UpgradeIssue("invalid");
   if (table === "contents") {
+    if (typeof patch.content !== "string") throw new UpgradeIssue("invalid");
     const id = Number(key);
     contentAvailable(db, id);
     const stored = ContentDocumentTable.read(db, id);
@@ -166,6 +167,10 @@ function archivedValue(
   )
     throw new UpgradeIssue("invalid");
   const value = values[header.columns.findIndex(item => item.name === column)];
+  if (table === "pdfs" || table === "ebooks") {
+    if (column === "is_local" && value?.type === "integer") return BigInt(value.value);
+    if (column === "file_path" && value?.type === "null") return null;
+  }
   if (value?.type !== "text") throw new UpgradeIssue("invalid");
   return new TextDecoder(header.encoding, { fatal: true, ignoreBOM: true }).decode(value.bytes);
 }
