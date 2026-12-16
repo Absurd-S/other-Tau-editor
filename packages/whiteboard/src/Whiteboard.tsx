@@ -950,6 +950,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardRef, WhiteboardProps & { board: Bo
                           )}
                           {toolbarVisible && <HandwriteToolBar />}
 
+                          {/* 只裁剪平移余量，避免浏览器为显示文字光标滚动舞台，导致指针与画面错位。 */}
                           <div
                             data-whiteboard-stage
                             data-handwrite={
@@ -957,7 +958,7 @@ const WhiteboardCanvas = forwardRef<WhiteboardRef, WhiteboardProps & { board: Bo
                                 ? ""
                                 : undefined
                             }
-                            className="absolute inset-0 overflow-hidden"
+                            className="absolute inset-0 overflow-clip"
                             onMouseDownCapture={event => {
                               // 阻止 Windows/Linux Chromium 中键自动滚屏（含命中子元素时）
                               if (
