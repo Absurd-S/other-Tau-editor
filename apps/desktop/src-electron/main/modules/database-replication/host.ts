@@ -110,6 +110,9 @@ import {
   desktopReconcileScheduler,
 } from "./background-plan";
 import { reserveDesktopRollup } from "./rollup-process";
+import { desktopRollupPageKey, desktopRollupProofs } from "./registration-storage";
+import { desktopRollupReader } from "./rollup-reader";
+import { perfBuildId } from "../../../../shared/perf-build";
 
 export interface DesktopReplicaRegistration {
   readonly verifiedUpgrade?: Parameters<ReplicaStore["prepareOpening"]>[2];
@@ -824,7 +827,30 @@ export class DesktopReplicaHost {
               policies,
               registration.schemaRevision,
               check
+            ),
+          undefined,
+          desktopRollupProofs(registration.joinGeneration, activeStore.configuration, perfBuildId),
+          target => {
+            if (
+              (!provider.proveObject && !provider.proveObjects) ||
+              !registration.joinGeneration ||
+              !database.name ||
+              database.name === ":memory:"
             )
+              return;
+            const secret = desktopRollupPageKey(
+              registration.joinGeneration,
+              activeStore.configuration,
+              target
+            );
+            if (secret)
+              return desktopRollupReader(
+                provider,
+                target,
+                database.name + ".replica-maintenance-pages",
+                secret
+              );
+          }
         );
         const current = () => {
           const session = this.sessions.get(key(name));

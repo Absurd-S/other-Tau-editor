@@ -20,6 +20,7 @@ import {
   UnsupportedReplicaProtocol,
   appendLocalReplicaEvent,
   canonicalJson,
+  compareText,
   decodeReplicaCheckpoint,
   decodeReplicaEvent,
   encodeReplicaCheckpoint,
@@ -178,6 +179,7 @@ import {
   replicaFieldReferencesTarget,
   type ReplicaRootContributor,
 } from "./retention-roots";
+import type { RollupReplayPrefix } from "./rollup-replay";
 import { readReplicaRollupWitness, type ReplicaRollupWitness } from "./rollup-installation";
 import {
   decodeReplicaRollupManifest,
@@ -1443,7 +1445,7 @@ export class ReplicaStore {
       throw new Error("REPLICA_QUERY_INVALID");
     yield* this.rowStorage.currentPages(500, table);
   }
-  *rollupRowPages(): Generator<LogicalRow[]> {
+  *rollupRowPages() {
     yield* this.rowStorage.rollupPages();
   }
   logicalRow(ref: LogicalRow["ref"]): LogicalRow | undefined {
@@ -5017,7 +5019,8 @@ export class ReplicaStore {
     adoption?: LocalAdoption,
     forceFull = false,
     beforeFull?: () => void,
-    pendingRepairEvents?: ReadonlySet<string>
+    pendingRepairEvents?: ReadonlySet<string>,
+    prefix?: RollupReplayPrefix
   ): PreparedReplicaPlan {
     const started = Date.now();
     if (
@@ -5162,6 +5165,16 @@ export class ReplicaStore {
           ),
         verified && state.profile_hash === this.profile.hash
       );
+      if (prefix) {
+        // 保留全部历史的核对范围，只有合并起点和待执行的事件集合可以前移。
+        const rows = new Map(relevant.baseline.map(row => [referenceKey(row.ref), row]));
+        for (const [key, row] of prefix.rows) rows.set(key, row);
+        relevant.baseline = [...rows.values()].sort((a, b) =>
+          compareText(referenceKey(a.ref), referenceKey(b.ref))
+        );
+        inputs.decoded = inputs.decoded.filter(event => !prefix.applied.has(event.id));
+        inputs.knownApplied = new Set(prefix.applied);
+      }
       const current = new Map<string, LogicalRow>();
       if (checkScopes) for (const row of relevant.current) current.set(referenceKey(row.ref), row);
       const deferredEvents = new Map<string, readonly string[]>();
@@ -5205,7 +5218,16 @@ export class ReplicaStore {
       }
       if (deferredEvents.size && inputs.window)
         throw new EventWindowFallback("本机准备范围阻止尾段接纳");
-      return { state, ...inputs, relevant, publications, hasPublications, deferredEvents };
+      return {
+        state,
+        ...inputs,
+        relevant,
+        publications: prefix
+          ? publications.filter(group => group.events.every(id => !prefix.applied.has(id)))
+          : publications,
+        hasPublications,
+        deferredEvents,
+      };
     })();
     const inputsReady = Date.now();
     if (this.driver.stamp() !== before) {
@@ -5234,7 +5256,7 @@ export class ReplicaStore {
             : this.#eventWindow.empty());
     this.#replay = {
       ...this.#replay,
-      mode: window ? "window" : incremental ? "append" : "full",
+      mode: window ? "window" : incremental || prefix ? "append" : "full",
       events: decoded.length,
     };
     const current = relevant.current,
@@ -6205,12 +6227,12 @@ export class ReplicaStore {
       if (!released) db.exec("ROLLBACK TO preview_repair; RELEASE preview_repair");
     }
   }
-  assertOriginalReplay(): void {
+  assertOriginalReplay(prefix?: RollupReplayPrefix): void {
     this.requireLocalPlanning();
-    this.verifyReplay();
+    this.verifyReplay(undefined, prefix);
   }
-  private verifyReplay(pendingRepairEvents?: ReadonlySet<string>) {
-    const token = this.prepareOnce(false, undefined, true, undefined, pendingRepairEvents),
+  private verifyReplay(pendingRepairEvents?: ReadonlySet<string>, prefix?: RollupReplayPrefix) {
+    const token = this.prepareOnce(false, undefined, true, undefined, pendingRepairEvents, prefix),
       prepared = this.#prepared.get(token);
     this.#prepared.delete(token);
     if (!prepared || prepared.rowsChanged || prepared.outcomesChanged)

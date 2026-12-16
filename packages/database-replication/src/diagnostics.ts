@@ -117,6 +117,14 @@ const steps = [
   "resource-sync",
   "confirm-transfer",
   "maintenance",
+  "rollup-manifest",
+  "rollup-peers",
+  "rollup-inventory",
+  "rollup-publish",
+  "rollup-replay",
+  "rollup-history",
+  "rollup-proof-read",
+  "rollup-proof-save",
   "rollup-snapshot",
   "rollup-verify",
   "rollup-adopt",
@@ -238,6 +246,10 @@ export interface ReplicaDiagnosticDetail {
   readonly sessionCaptureBytes?: number;
   readonly replayReloads?: number;
   readonly decodedEvents?: number;
+  readonly reusedEvents?: number;
+  readonly reusedPages?: number;
+  readonly verifiedLocalBytes?: number;
+  readonly restoredPages?: number;
   readonly decodedEventBytes?: number;
   readonly admissionRows?: number;
   readonly admissionReads?: number;
@@ -829,6 +841,10 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "sessionCaptureBytes",
     "replayReloads",
     "decodedEvents",
+    "reusedEvents",
+    "reusedPages",
+    "verifiedLocalBytes",
+    "restoredPages",
     "decodedEventBytes",
     "admissionRows",
     "admissionReads",

@@ -2,9 +2,12 @@ import { canonicalJson } from "@tau/db-schema/replication";
 import { createHash } from "./crypto";
 import { validReplicaFrameCursor } from "./frame-pages";
 
-export interface ReplicaTransferReceipt {
+export interface ReplicaIndexCursor {
   readonly binding: string;
   readonly cursor: string;
+}
+
+export interface ReplicaTransferReceipt extends ReplicaIndexCursor {
   readonly frameCursor: string;
   readonly maintenance: boolean;
 }

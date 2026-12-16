@@ -322,7 +322,7 @@ it("同代升级复用已接纳清单，缺索引时只补原包，不重发已�
   }
 });
 
-it.each(["会话内重试", "重启后续传"])(
+it.each(["会话内重试", "重启后续传", "临时目录追赶"])(
   "%s 先收普通增量，拒绝损坏的缓存页且不重发归档事件",
   async mode => {
     const left = new ReplicaDriver(),
@@ -348,6 +348,9 @@ it.each(["会话内重试", "重启后续传"])(
     const directory = mkdtempSync(resolve(tmpdir(), "tau-rollup-retry-"));
     const cache = resolve(directory, "pages");
     const reopen = mode === "重启后续传";
+    const indexed = mode === "临时目录追赶";
+    let concurrent: string | undefined;
+    let baseline: Set<string> | undefined;
     let notify: (() => void) | undefined;
     let wakeOn: string | undefined;
     const open = () =>
@@ -355,6 +358,32 @@ it.each(["会话内重试", "重启后续传"])(
         b,
         {
           ...provider,
+          async proveObject(name, nonce) {
+            const bytes = provider.values.get(name);
+            return bytes
+              ? createHash("sha256")
+                  .update(`tau-object-v1\n${nonce}\n${name}\n`)
+                  .update(bytes)
+                  .digest("hex")
+              : null;
+          },
+          async index(_scope, cursor, prefixes) {
+            if (!indexed) return;
+            const all = [...provider.values.keys()];
+            if (!cursor) {
+              if (baseline) throw new Error("滚动页之间丢失了可用目录");
+              baseline = new Set(all);
+            }
+            const names = cursor
+              ? all.filter(name => !baseline?.has(name))
+              : all.filter(name => prefixes?.some(prefix => name.startsWith(prefix)));
+            return {
+              binding: "a".repeat(64),
+              cursor: String(all.length),
+              names,
+              baseline: !cursor,
+            };
+          },
           watch(_prefix, changed) {
             notify = changed;
             return () => {
@@ -367,7 +396,16 @@ it.each(["会话内重试", "重启后续传"])(
           },
           async get(name) {
             reads.push(name);
-            if (name === wakeOn) notify?.();
+            if (name === wakeOn) {
+              if (indexed && !concurrent) {
+                a.write(db => db.exec("INSERT INTO entries(title)VALUES('concurrent')"));
+                const frame = a.frames().at(-1);
+                if (!frame) throw new Error("未生成并发事件");
+                concurrent = sender.eventsRoot + bytesHash(frame) + ".bin";
+                provider.values.set(concurrent, frame);
+              }
+              notify?.();
+            }
             return provider.get(name);
           },
         },
@@ -422,6 +460,7 @@ it.each(["会话内重试", "重启后续传"])(
       provider.values.set(lastName, lastBytes.slice(1));
       await expect(receiver.start()).rejects.toThrow("REPLICA_ROLLUP_INVALID");
       expect(b.rollupReceipt()).toBeUndefined();
+      expect(b.transferReceipt()).toBeUndefined();
       expect(b.knownEncodings([bytesHash(tail)])).toContain(bytesHash(tail));
       const beforeRetry = reads.length;
       provider.values.set(lastName, lastBytes);
@@ -443,11 +482,19 @@ it.each(["会话内重试", "重启后续传"])(
         const resumed = reads.indexOf(pageName(pages[4].hash));
         expect(interrupted).toBeGreaterThanOrEqual(0);
         expect(resumed).toBeGreaterThan(interrupted);
-        expect(reads.slice(interrupted, resumed)).toContain(sender.eventsRoot);
+        expect(reads.slice(interrupted, resumed)).toContain(
+          indexed ? concurrent : sender.eventsRoot
+        );
         expect(reads.slice(resumed, reads.indexOf(lastName))).not.toContain(sender.eventsRoot);
         await receiver.flush();
         expect(reads).not.toContain(pageName(pages[2].hash));
         expect(reads.slice(beforeRetry)).not.toContain(pageName(pages[1].hash));
+      }
+      if (indexed) {
+        expect(b.transferReceipt()?.binding).toBe("a".repeat(64));
+        expect(
+          right.db.prepare("SELECT title FROM entries WHERE title='concurrent'").pluck().all()
+        ).toEqual(["concurrent"]);
       }
       expect(b.rollupReceipt()?.id).toBe(rollup.id);
       expect(right.db.prepare("SELECT title FROM entries WHERE title='tail'").get()).toEqual({
@@ -455,7 +502,7 @@ it.each(["会话内重试", "重启后续传"])(
       });
       expect(reads).not.toContain(pageName(pages[0].hash));
       for (const part of rollup.manifest.parts.filter(part => part.kind !== "frames"))
-        expect(reads).not.toContain(pageName(part.hash));
+        expect(reads).toContain(pageName(part.hash));
       expect(reads).toContain(name);
       expect(reads.indexOf(lastName)).toBeGreaterThan(reads.indexOf(name));
       expect(provider.puts.filter(key => key.includes("/events/"))).toEqual([]);
@@ -465,6 +512,116 @@ it.each(["会话内重试", "重启后续传"])(
       rmSync(directory, { recursive: true, force: true });
       a.close();
       b.close();
+    }
+  }
+);
+
+it.each(["并发后继", "切换目标"])(
+  "核验归档期间遇到%s，不能跨过未核验的材料确认游标",
+  async mode => {
+    const left = new ReplicaDriver(),
+      right = new ReplicaDriver();
+    for (const driver of [left, right])
+      driver.db.exec("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)");
+    const configuration = { source: "rollup-cursor", epoch: "epoch", actor: "writer" };
+    const policies = { entries: {} },
+      options = { protocolEpoch: 1, compatibleReadEpochs: [] };
+    const source = await ReplicaStore.open(
+      left,
+      configuration,
+      policies,
+      undefined,
+      undefined,
+      {},
+      options
+    );
+    const target = await ReplicaStore.open(
+      right,
+      { ...configuration, actor: "reader" },
+      policies,
+      source.checkpoint(),
+      undefined,
+      {},
+      options
+    );
+    const provider = objects(),
+      staged = objects();
+    const sender = new AutomaticReplicaSync(source, objects(), 1, 600000);
+    let trigger = "",
+      identity = "first";
+    const reconcile = target.reconcileRemote.bind(target);
+    vi.spyOn(target, "reconcileRemote").mockImplementation(async options => {
+      await reconcile(options);
+      if (mode === "切换目标" && !trigger && staged.values.size && identity === "first") {
+        identity = "second";
+        for (const key of provider.values.keys())
+          if (key.includes("/rollups/parts/")) provider.values.delete(key);
+      }
+    });
+    const receiver = new AutomaticReplicaSync(
+      target,
+      {
+        ...provider,
+        get targetIdentity() {
+          return identity;
+        },
+        async index(_scope, receipt) {
+          const names = [...provider.values.keys()];
+          return {
+            binding: "a".repeat(64),
+            cursor: String(names.length),
+            names: names.slice(Number(receipt?.cursor ?? 0)),
+            baseline: !receipt,
+          };
+        },
+        async get(name) {
+          if (name === trigger) {
+            trigger = "";
+            if (mode === "切换目标") return provider.get(name);
+            for (const [key, bytes] of staged.values) provider.values.set(key, bytes);
+            // 和推送一样唤醒下一轮，当前扫描已经固定了清单列表。
+            void receiver.syncNow().catch(() => undefined);
+          }
+          return provider.get(name);
+        },
+      },
+      1,
+      600000
+    );
+    try {
+      await receiver.start();
+      if (!target.transferReceipt()) throw new Error("增量游标尚未建立");
+      source.write(db => db.exec("INSERT INTO entries(title) VALUES('first')"));
+      await sender.start();
+      const first = await publishReplicaRollup(
+        provider,
+        await prepareReplicaRollupSource(source, 1)
+      );
+      source.write(db => db.exec("INSERT INTO entries(title) VALUES('second')"));
+      await sender.flush();
+      const second = await publishReplicaRollup(
+        staged,
+        await prepareReplicaRollupSource(source, 1)
+      );
+      const part = first.manifest.parts.find(part => part.kind === "current");
+      if (!part) throw new Error("缺少状态页");
+      trigger = replicaRollupObjectRoot(first.manifest) + "parts/" + part.hash + ".bin";
+      if (mode === "切换目标") {
+        await expect(receiver.flush()).rejects.toThrow("REPLICA_ROLLUP_INVALID");
+        expect(target.rollupReceipt()).toBeUndefined();
+        return;
+      }
+      await receiver.flush();
+      expect(target.rollupReceipt()?.id).toBe(second.id);
+      expect(right.db.prepare("SELECT title FROM entries ORDER BY title").pluck().all()).toEqual([
+        "first",
+        "second",
+      ]);
+    } finally {
+      await receiver.stop();
+      await sender.stop();
+      target.close();
+      source.close();
     }
   }
 );

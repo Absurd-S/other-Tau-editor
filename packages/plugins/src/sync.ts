@@ -35,6 +35,12 @@ export interface SyncChangeBatch {
 export interface SyncProvider {
   uploadFile(objectName: string, content: Uint8Array): Promise<boolean>;
   downloadFile(objectName: string): Promise<Uint8Array>;
+  /** 对实际对象字节计算本轮挑战摘要，旧服务不支持时返回 null。 */
+  proveObject?(objectName: string, nonce: string): Promise<string | null>;
+  /** 按请求顺序返回独立摘要。单项 null 需要下载原件，整批 null 回退到单项挑战。 */
+  proveObjects?(
+    challenges: readonly { name: string; nonce: string }[]
+  ): Promise<readonly (string | null)[] | null>;
   fileExists(objectName: string): Promise<boolean>;
   listFiles(prefix?: string): Promise<RemoteFileInfo[]>;
   createFileIfAbsent(objectName: string, content: Uint8Array): Promise<boolean>;

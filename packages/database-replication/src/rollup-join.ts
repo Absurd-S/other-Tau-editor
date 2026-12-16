@@ -98,7 +98,8 @@ export interface ReplicaJoinPageCache {
 /** 临时副本仅复用已核验的内容寻址页；清单、版本公告始终从本次提供方读取。 */
 export function cachedReplicaJoinRead(
   fetch: (name: string) => Promise<Uint8Array | undefined>,
-  cache: ReplicaJoinPageCache
+  cache: ReplicaJoinPageCache,
+  confirm?: (name: string, bytes: Uint8Array) => Promise<boolean>
 ) {
   return async (name: string) => {
     const page =
@@ -110,7 +111,13 @@ export function cachedReplicaJoinRead(
     const limit =
       (page[1] === "checkpoint-parts" ? 16 : page[1] === "rollups/parts" ? 128 : 1) * 1024 * 1024;
     const saved = await cache.read(hash, limit).catch(() => undefined);
-    if (saved && saved.length <= limit && bytesHash(saved) === hash) return saved;
+    if (
+      saved &&
+      saved.length <= limit &&
+      bytesHash(saved) === hash &&
+      (!confirm || (await confirm(name, saved)))
+    )
+      return saved;
     const bytes = await fetch(name);
     if (bytes && bytes.length <= limit && bytesHash(bytes) === hash)
       await cache.write(hash, bytes).catch(() => undefined);

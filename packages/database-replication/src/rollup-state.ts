@@ -10,11 +10,24 @@ import {
 } from "@tau/db-schema/replication";
 import type Database from "better-sqlite3";
 import { decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
+import { createHash } from "./crypto";
 import { quoteIdentifier } from "./catalog";
 import { readReplicaFramePage } from "./frame-pages";
 import { deflateReplicaFields, replicaFieldStorage, type ReplicaFieldKind } from "./large-field";
 import { bytesHash } from "./objects";
-import type { ReplicaRollupSection, ReplicaRollupSource } from "./rollup-transfer";
+import type {
+  ReplicaRollupSection,
+  ReplicaRollupSource,
+  ReplicaRollupManifest,
+} from "./rollup-transfer";
+import {
+  previousPages,
+  RollupPages,
+  sameRollupEncoding,
+  wireItem,
+  type PlannedRollupPage,
+  type RollupItem,
+} from "./rollup-pages";
 import { ReplicaRows } from "./rows";
 import { decodeReplicaProfileMaterial, encodeReplicaProfileMaterial } from "./schema-history";
 import type { ReplicaStore } from "./store";
@@ -36,20 +49,6 @@ export function createReplicaRollupFields(db: Database.Database) {
   return { ...storage, readFieldObject: storage.get, writeFieldObject: storage.put };
 }
 type Scalar = null | bigint | number | string | Uint8Array;
-function* batches(items: Iterable<Uint8Array>): Generator<Uint8Array[]> {
-  let page: Uint8Array[] = [],
-    bytes = 0;
-  for (const item of items) {
-    if (page.length && (page.length >= 1000 || bytes + item.byteLength > 4 * 1024 * 1024)) {
-      yield page;
-      page = [];
-      bytes = 0;
-    }
-    page.push(item);
-    bytes += item.byteLength;
-  }
-  if (page.length) yield page;
-}
 async function materials(
   store: ReplicaStore,
   profiles: readonly ReplicationProfile[]
@@ -88,7 +87,7 @@ async function materials(
   }
   return output;
 }
-function* metadata(db: Database.Database): Generator<Uint8Array> {
+function* metadata(db: Database.Database): Generator<RollupItem> {
   for (const table of REPLICA_ROLLUP_METADATA) {
     const columns = db.prepare(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as {
       name: string;
@@ -100,41 +99,65 @@ function* metadata(db: Database.Database): Generator<Uint8Array> {
       .map(column => column.name);
     if (!keys.length) throw new Error("REPLICA_ROLLUP_INVALID: 协议材料缺少持久主键");
     const order = keys.map(quoteIdentifier).join(",");
+    const first = db.prepare(`SELECT * FROM ${quoteIdentifier(table)} ORDER BY ${order} LIMIT 1`);
+    const next = db.prepare(
+      `SELECT * FROM ${quoteIdentifier(table)} WHERE (${order})>(${keys.map(() => "?").join(",")}) ORDER BY ${order} LIMIT 1`
+    );
     let after: Scalar[] | undefined;
     for (;;) {
-      const rows = db
-        .prepare(
-          `SELECT * FROM ${quoteIdentifier(table)} ${after ? `WHERE (${order})>(${keys.map(() => "?").join(",")})` : ""} ORDER BY ${order} LIMIT 1`
-        )
-        .all(...(after ?? [])) as Record<string, Scalar>[];
-      if (!rows.length) break;
-      for (const row of rows) {
-        after = keys.map(key => {
-          const value = row[key];
-          if (value === undefined || value === null) throw new Error("REPLICA_ROLLUP_INVALID");
-          return value;
-        });
-        const values = columns.map(column => {
-          const value = row[column.name];
-          if (value === undefined) throw new Error("REPLICA_ROLLUP_INVALID");
-          return sqlValue(
-            column.name === "payload" &&
-              (table === "replica_events" || table === "replica_inbox") &&
-              isReplicaBytes(value)
-              ? readPacket(db, value)
-              : value
-          );
-        });
-        yield encodeStoredKey([sqlValue(table), sqlValue(encodeStoredKey(values))]);
-      }
+      const row = (after ? next.get(...after) : first.get()) as Record<string, Scalar> | undefined;
+      if (!row) break;
+      after = keys.map(key => {
+        const value = row[key];
+        if (value === undefined || value === null) throw new Error("REPLICA_ROLLUP_INVALID");
+        return value;
+      });
+      const values = columns.map(column => {
+        const value = row[column.name];
+        if (value === undefined) throw new Error("REPLICA_ROLLUP_INVALID");
+        return column.name === "payload" &&
+          (table === "replica_events" || table === "replica_inbox") &&
+          isReplicaBytes(value)
+          ? readPacket(db, value)
+          : value;
+      });
+      let payloadSize = 0;
+      const key = canonicalJson([
+        table,
+        values.map(value => {
+          if (!isReplicaBytes(value)) return sqlValue(value);
+          payloadSize += value.length;
+          return { hash: bytesHash(value) };
+        }),
+      ]);
+      yield {
+        fingerprint: createHash("sha256").update(key).digest("hex"),
+        size: payloadSize + key.length,
+        encode: () =>
+          encodeStoredKey([sqlValue(table), sqlValue(encodeStoredKey(values.map(sqlValue)))]),
+      };
     }
   }
 }
-/** 同一事实快照包含可恢复原基线的差异和原包，后续迟到输入仍沿原历史裁决。 */
 export async function prepareReplicaRollupSource(
   store: ReplicaStore,
   schemaRevision: number
 ): Promise<ReplicaRollupSource> {
+  const source = await prepareRollupPages(store, schemaRevision);
+  return {
+    ...source,
+    async *pages(kind) {
+      for await (const page of source.pages(kind)) yield page.materialize();
+    },
+  };
+}
+
+/** 同一事实快照包含可恢复原基线的差异和原包，后续迟到输入仍沿原历史裁决。 */
+export async function prepareRollupPages(
+  store: ReplicaStore,
+  schemaRevision: number,
+  prior?: { manifest: ReplicaRollupManifest; index?: string }
+): Promise<ReplicaRollupSource<PlannedRollupPage>> {
   const protocolEpoch = store.protocolEpoch;
   if (protocolEpoch === undefined || protocolEpoch < 1)
     throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
@@ -180,10 +203,19 @@ export async function prepareReplicaRollupSource(
     const bytes = encodeUtf8(canonicalJson(row));
     return fields ? deflateReplicaFields(bytes, fields.put) : bytes;
   };
-  const currentPages = function* () {
-    for (const page of store.rollupRowPages()) for (const row of page) yield wireRow(row);
+  const currentPages = function* (): Generator<RollupItem> {
+    for (const page of store.rollupRowPages())
+      for (const { record, size, read } of page)
+        yield {
+          fingerprint: createHash("sha256")
+            .update(record.row_key)
+            .update(bytesHash(record.payload))
+            .digest("hex"),
+          size,
+          encode: () => wireRow(read()),
+        };
   };
-  const origins = function* () {
+  const origins = function* (): Generator<RollupItem> {
     const pages: Iterable<readonly LogicalRow[]> =
       profile.hash === store.profile.hash
         ? (function* () {
@@ -193,15 +225,45 @@ export async function prepareReplicaRollupSource(
     for (const page of pages)
       for (const row of page) {
         const baseline = rawBaseline.baseline(row.ref) ?? null;
-        if (baseline === null || canonicalJson(baseline) !== canonicalJson(row))
-          yield encodeUtf8(
-            canonicalJson({
-              ref: row.ref,
-              baseline: fields && baseline ? JSON.parse(decodeUtf8(wireRow(baseline))) : baseline,
-            })
-          );
+        const original = baseline && canonicalJson(baseline);
+        if (original !== null && original === canonicalJson(row)) continue;
+        const ref = row.ref;
+        const input = original ?? canonicalJson(ref);
+        yield {
+          fingerprint: createHash("sha256")
+            .update(baseline ? "baseline" : "created")
+            .update(input)
+            .digest("hex"),
+          size: input.length,
+          encode: () =>
+            encodeUtf8(
+              canonicalJson({
+                ref,
+                baseline: fields && baseline ? JSON.parse(decodeUtf8(wireRow(baseline))) : baseline,
+              })
+            ),
+        };
       }
   };
+  const header: ReplicaRollupSource["header"] = {
+    format: "tau-replica-rollup",
+    version: 1,
+    protocolEpoch,
+    source: store.configuration.source,
+    epoch: store.configuration.epoch,
+    schemaRevision,
+    original: original.header,
+    current: { ...original.header, profile: store.profile.hash },
+    baselineRowCount: original.rowCount,
+    currentRowCount: currentRows.currentCount(),
+    profiles: profiles.map(profile => profile.hash),
+    covered: position.applied,
+    clock: clock.toString(),
+  };
+  const previous =
+    prior && sameRollupEncoding(prior.manifest, header)
+      ? previousPages(prior.manifest, prior.index)
+      : undefined;
   return {
     ...(fields && fieldScratch
       ? {
@@ -212,57 +274,31 @@ export async function prepareReplicaRollupSource(
           close: () => fieldScratch.close(),
         }
       : {}),
-    header: {
-      format: "tau-replica-rollup",
-      version: 1,
-      protocolEpoch,
-      source: store.configuration.source,
-      epoch: store.configuration.epoch,
-      schemaRevision,
-      original: original.header,
-      current: { ...original.header, profile: store.profile.hash },
-      baselineRowCount: original.rowCount,
-      currentRowCount: currentRows.currentCount(),
-      profiles: profiles.map(profile => profile.hash),
-      covered: position.applied,
-      clock: clock.toString(),
-    },
+    header,
     check,
     async *pages(kind: ReplicaRollupSection) {
+      const pages = new RollupPages(kind, previous);
       if (kind === "frames") {
         const seen = store.driver.scratch();
         try {
           seen.db.exec("CREATE TABLE seen(hash TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID");
           const remember = seen.db.prepare("INSERT OR IGNORE INTO seen VALUES(?)");
           let cursor: string | undefined;
-          let pending: Uint8Array[] = [],
-            bytes = 0;
           for (;;) {
             check();
             const page = await readReplicaFramePage(
               async sql => store.driver.db.prepare(sql).all() as Record<string, unknown>[],
-              cursor,
-              0,
-              1
+              cursor
             );
             check();
             for (const frame of page.frames) {
-              if (!remember.run(bytesHash(frame)).changes) continue;
-              if (
-                pending.length &&
-                (pending.length >= 1000 || bytes + frame.byteLength > 4 * 1024 * 1024)
-              ) {
-                yield pending;
-                pending = [];
-                bytes = 0;
-              }
-              pending.push(frame);
-              bytes += frame.byteLength;
+              const item = wireItem(frame);
+              if (remember.run(item.fingerprint).changes) yield* pages.add(item);
             }
             if (!page.hasMore) break;
             cursor = page.cursor;
           }
-          if (pending.length) yield pending;
+          yield* pages.finish();
         } finally {
           seen.close();
         }
@@ -270,18 +306,16 @@ export async function prepareReplicaRollupSource(
       }
       const values =
         kind === "anchor"
-          ? [anchor]
+          ? [wireItem(anchor)]
           : kind === "profiles"
-            ? profileMaterials
+            ? profileMaterials.map(wireItem)
             : kind === "current"
               ? currentPages()
               : kind === "origins"
                 ? origins()
                 : metadata(store.driver.db);
-      for (const page of batches(values)) {
-        check();
-        yield page;
-      }
+      for (const item of values) yield* pages.add(item);
+      yield* pages.finish();
       check();
     },
   };

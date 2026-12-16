@@ -6,6 +6,10 @@
 
 同步插件从SDK0.10.0起通过渲染端context.sync.register注册，使用context.fetch访问宿主网络；不支持manifest.sync或Node后台执行，CLI不再提供同步。SDK0.11.0同时提供context.mcp，支持同一插件注册同步与多个MCP。内容codec的历史Node执行路径另记TODO，本轮不改其行为。同步插件的渲染进程边界见[跨端宿主架构](/docs/architecture/plugin-portability.md)与[桌面插件运行时](/docs/architecture/desktop/plugins.md)。
 
+提供方可以实现 `proveObject(objectName, nonce): Promise<string | null>`。每次调用都要在当前授权空间读取实际完整对象，返回 `SHA-256(UTF8("tau-object-v1\n" + nonce + "\n" + objectName + "\n") || 对象原字节)` 的小写十六进制值，其中 `||` 表示字节拼接。宿主为每次请求生成 32 个随机字节并编码为 64 个小写十六进制字符。对象名使用未转义的相对路径。旧服务或无法确认时返回 `null`，宿主会直接读取原件。不得缓存响应、回显文件名里的摘要或使用上传时的元数据。
+
+批量核验可选实现 `proveObjects(challenges)`，输入为 1 到 16 个 `{ name, nonce }`，路径和随机数各自唯一。每项使用与 `proveObject` 相同的计算方法。返回数组与输入一一对应，提供方须按请求顺序排列结果。缺项返回对应位置的 `null`，宿主回读该对象。整批不支持或结果无法可靠对应时返回 `null`，宿主重新逐项挑战。每次调用独立核验，不能跨批复用。
+
 `SyncProvider` 可选实现 `listChanges(cursor?)` 和 `watch(callbacks)`，类型从 SDK 根入口导出。能力由实例方法检测，已有字节提供方无需改动。`listChanges` 无游标返回当前索引位置及空 changes，带游标返回不超过 256 条 `{ path, type: "put" | "delete" }`、不透明 cursor 和可选 `hasMore/resetRequired`；路径相对于该提供方的存储空间，游标必须绑定同一空间和索引世代。宿主在取初始位置后列举基线，游标失效重新建立基线。
 
 `watch({ signal, onChange, onState })` 返回具备幂等 `close()` 的句柄，可异步创建和释放。`onChange()` 仅为唤醒；`onState("connected")` 仅在鉴权及订阅确认后报告，断线报告 `reconnecting/disconnected` 并在同一提供方内重试，不把通知当作唯一数据来源。取消后立即停止回调，`close()` 等待网络释放，包括异步迟到的连接。使用 `context.websocket.connect` 的 `signal` 或握手 headers，凭据也可放在首帧，禁止 URL query 携带令牌。自动调度、跨端归属及漏推补偿见[数据库增量复制](/docs/architecture/database-replication.md)。

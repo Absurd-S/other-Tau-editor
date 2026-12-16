@@ -431,14 +431,142 @@ it("提交合并期可以准备本机原件，暂停须等准备退出且不能�
   expect(f.visible()).toEqual(["pending"]);
 });
 
-// 实库首次连接曾在自动滚动核验中停留数十秒，手动检查和新原件不能被它挡住。
-it("桌面自动整理只在没有收发的空闲轮次运行，停用后撤销预约", async () => {
+it("后台先触发重绑时，停在旧目标检查之后的前台写入不能越过新协议检查", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const store = await peer(undefined, ":memory:", "rebind", {
+    storeOptions: { protocolEpoch: 1, compatibleReadEpochs: [] },
+  });
+  const pools = [new Map<string, Uint8Array>(), new Map<string, Uint8Array>()];
+  let active = 0;
+  const provider = new ReplicaProviderSession(async () => {
+    const index = active,
+      pool = pools[index];
+    return {
+      isCurrent: () => index === active,
+      async get(name) {
+        return pool.get(name);
+      },
+      async putImmutable(name, bytes) {
+        pool.set(name, bytes.slice());
+      },
+      async list(prefix) {
+        return { names: [...pool.keys()].filter(name => name.startsWith(prefix)).sort() };
+      },
+    };
+  });
+  const resume = Promise.withResolvers<void>(),
+    paused = Promise.withResolvers<void>(),
+    inspect = Promise.withResolvers<void>(),
+    inspected = Promise.withResolvers<void>();
+  const sync = new AutomaticReplicaSync(
+    store,
+    provider,
+    1,
+    60000,
+    undefined,
+    undefined,
+    undefined,
+    async context => {
+      await inspect.promise;
+      try {
+        await provider.get(context.dataRoot + "rollups/parts/" + "0".repeat(64) + ".bin");
+      } finally {
+        inspected.resolve();
+      }
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "idle"
+  );
+  cleanup.push(async () => {
+    resume.resolve();
+    inspect.resolve();
+    await sync.stop();
+    await provider.close();
+    store.close();
+  });
+  await sync.start();
+  await vi.advanceTimersByTimeAsync(60001);
+  const incompatible = sync.libraryRoot + "schema/epoch-2/3/" + store.profile.hash + ".json";
+  pools[1].set(incompatible, new Uint8Array());
+  const frames = store.framesPage.bind(store);
+  vi.spyOn(store, "framesPage").mockImplementationOnce(async (...args) => {
+    paused.resolve();
+    await resume.promise;
+    return frames(...args);
+  });
+  store.write(db => db.exec("INSERT INTO folders(title) VALUES('kept')"));
+  const finished = expect(sync.flush()).rejects.toThrow(/EPOCH/);
+  await paused.promise;
+  active = 1;
+  inspect.resolve();
+  await inspected.promise;
+  await vi.advanceTimersByTimeAsync(0);
+  resume.resolve();
+  await finished;
+  expect([...pools[1].keys()]).toEqual([incompatible]);
+  expect(store.driver.db.prepare("SELECT title FROM folders").pluck().get()).toBe("kept");
+});
+
+it("空闲整理跨过无变化的定时检查仍能继续，手动收发到达时让出", async () => {
+  const f = await setup();
+  await f.sync.stop();
+  const store = await peer(f.source.checkpoint(), ":memory:", "poll-maintenance", {
+    storeOptions: { protocolEpoch: 1, compatibleReadEpochs: [] },
+  });
+  const release = Promise.withResolvers<void>();
+  let shouldYield: (() => boolean) | undefined;
+  const sync = new AutomaticReplicaSync(
+    store,
+    f.provider,
+    1,
+    60000,
+    undefined,
+    undefined,
+    undefined,
+    async context => {
+      shouldYield = context.shouldYield;
+      await release.promise;
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "idle"
+  );
+  cleanup.push(async () => {
+    release.resolve();
+    await sync.stop();
+    store.close();
+  });
+  await sync.start();
+  await vi.advanceTimersByTimeAsync(60001);
+  expect(shouldYield?.()).toBe(false);
+  const checked = sync.status.lastCheckedAt;
+  await vi.advanceTimersByTimeAsync(120002);
+  if (checked === undefined) throw new Error("尚未完成首轮检查");
+  expect(sync.status.lastCheckedAt).toBeGreaterThan(checked);
+  expect(shouldYield?.()).toBe(false);
+  await sync.syncNow();
+  expect(shouldYield?.()).toBe(true);
+});
+
+// 实库滚动发布期间一次推送曾排队 40 分钟，后台核验未完成时也必须能接收原件。
+it("桌面整理只在空闲轮次运行，核验期间推送和手动同步仍可完成，停用后拒绝迟到接纳", async () => {
   const f = await setup();
   await f.sync.stop();
   const target = await peer(f.source.checkpoint(), ":memory:", "idle-maintenance", {
     storeOptions: { protocolEpoch: 1, compatibleReadEpochs: [] },
   });
   const observed: string[][] = [];
+  const release = Promise.withResolvers<void>();
+  const pageStarted = Promise.withResolvers<void>();
+  const finishPage = Promise.withResolvers<void>();
+  const stopRequested = Promise.withResolvers<void>();
+  let nextPage: unknown;
+  let adopted = false;
   const sync = new AutomaticReplicaSync(
     target,
     f.provider,
@@ -455,6 +583,21 @@ it("桌面自动整理只在没有收发的空闲轮次运行，停用后撤销�
           .pluck()
           .all() as string[]
       );
+      await release.promise;
+      await context.exclusive?.(async () => {
+        pageStarted.resolve();
+        await finishPage.promise;
+      });
+      await context.exclusive?.(async () => {
+        nextPage = target.driver.db
+          .prepare("SELECT title FROM folders ORDER BY title")
+          .pluck()
+          .all();
+      });
+      await stopRequested.promise;
+      await context.exclusive?.(async () => {
+        adopted = true;
+      });
     },
     undefined,
     undefined,
@@ -463,6 +606,9 @@ it("桌面自动整理只在没有收发的空闲轮次运行，停用后撤销�
     "idle"
   );
   cleanup.push(async () => {
+    release.resolve();
+    finishPage.resolve();
+    stopRequested.resolve();
     await sync.stop();
     target.close();
   });
@@ -477,8 +623,31 @@ it("桌面自动整理只在没有收发的空闲轮次运行，停用后撤销�
   expect(observed).toEqual([]);
   await vi.advanceTimersByTimeAsync(60_000);
   expect(observed).toEqual([["arrived"]]);
+  expect(sync.status.phase).toBe("idle");
+  f.source.write(db => db.exec("INSERT INTO folders(title) VALUES('during')"));
+  f.remote();
+  f.changed();
+  await vi.waitFor(() => {
+    expect(
+      target.driver.db.prepare("SELECT title FROM folders ORDER BY title").pluck().all()
+    ).toEqual(["arrived", "during"]);
+  });
   await sync.syncNow();
-  await sync.stop();
+  expect(sync.status.recentRounds?.[0]).toMatchObject({ trigger: "manual", outcome: "no-change" });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(observed).toEqual([["arrived"]]);
+  release.resolve();
+  await pageStarted.promise;
+  f.source.write(db => db.exec("INSERT INTO folders(title) VALUES('between')"));
+  f.remote();
+  const manual = sync.syncNow();
+  finishPage.resolve();
+  await manual;
+  await vi.waitFor(() => expect(nextPage).toEqual(["arrived", "between", "during"]));
+  const stopping = sync.stop();
+  stopRequested.resolve();
+  await stopping;
+  expect(adopted).toBe(false);
   await vi.advanceTimersByTimeAsync(600_000);
   expect(observed).toEqual([["arrived"]]);
 });

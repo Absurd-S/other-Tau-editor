@@ -193,10 +193,20 @@ export class ReplicaRows {
   *currentPages(size = 500, table?: string): Generator<LogicalRow[]> {
     yield* this.pages("COALESCE(materialized,baseline)", size, table);
   }
-  *rollupPages(): Generator<LogicalRow[]> {
+  *rollupPages() {
     // 原行沿用首次接纳顺序，新增行附在末尾，恢复差异后仍能逐页核验原检查点。
     for (const kind of ["rollupBaseline", "rollupCreated"] as const)
-      for (const page of this.records.pages(kind, 500)) yield page.map(row => this.decode(row));
+      for (const page of this.records.pages(kind, 500))
+        yield page.map(record => {
+          // 轻量见证依赖物理行和来源表，复用分页前仍须逐行核对。
+          const witness = readReplicaRowWitness(record.payload);
+          const restored = witness && this.decode(record);
+          return {
+            record,
+            size: witness?.bytes ?? record.payload.length,
+            read: () => restored ?? this.decode(record),
+          };
+        });
   }
   /** 全范围只读核验不依赖引用排序，连续读取避免每页重新查询逻辑索引。 */
   *scanCurrentPages(

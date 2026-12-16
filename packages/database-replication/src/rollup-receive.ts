@@ -12,11 +12,17 @@ import type { ReplicaRollupEndpoint, ReplicaRollupWitness } from "./rollup-insta
 import {
   encodeReplicaRollupPage,
   type ReplicaRollupPart,
+  type ConfirmRollupPart,
   readReplicaRollupPage,
+  replicaRollupObjectRoot,
   type VerifiedReplicaRollup,
 } from "./rollup-transfer";
 import { decodeStoredNativeValues } from "./stored-values";
-import type { ReplicaEndpoint, ReplicaObjectProvider } from "./transport";
+import type {
+  ReplicaEndpoint,
+  ReplicaMaintenanceContext,
+  ReplicaObjectProvider,
+} from "./transport";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 
 function schema(bytes: Uint8Array): ReplicaSchemaAnnouncement | undefined {
@@ -97,29 +103,79 @@ function localFrameReader(
   };
 }
 
+interface RestoredRollup {
+  readonly id: string;
+  readonly provider: Pick<ReplicaObjectProvider, "get">;
+  current(): boolean;
+  beginAdoption?(): ConfirmRollupPart | undefined;
+  reused(pages: number, bytes: number): void;
+}
+
 export async function receiveReplicaRollup(
   endpoint: ReplicaEndpoint & ReplicaRollupEndpoint,
   rollup: VerifiedReplicaRollup,
   schemaRevision: number,
-  check?: () => void
+  check?: () => void,
+  exclusive?: ReplicaMaintenanceContext["exclusive"],
+  restored?: RestoredRollup
 ) {
-  const scan = receiveReplicaRollupPages(endpoint, rollup, schemaRevision, check);
+  // 远端确认期间不持有主库收发互斥锁。真正接纳时再次检查快照仍适用。
+  let takeRestored: (() => Pick<ReplicaObjectProvider, "get"> | undefined) | undefined;
+  if (!rollup.confirmRemote) throw new Error("REPLICA_ROLLUP_INVALID: 缺少远端核验");
+  const reuse = restored && restored.id === rollup.id && restored.current() ? restored : undefined;
+  const confirm = reuse?.beginAdoption?.();
+  let bytes = 0;
+  const remote = rollup.confirmRemote(
+    check ?? (() => undefined),
+    !!reuse,
+    confirm &&
+      (async (name, part) => {
+        if (!(await confirm(name, part))) return false;
+        bytes += part.bytes;
+        return true;
+      })
+  );
+  let step = await remote.next();
+  while (!step.done) step = await remote.next();
+  const pages = step.value;
+  if (reuse)
+    takeRestored = () => {
+      if (!reuse.current()) return;
+      reuse.reused(pages, bytes);
+      return reuse.provider;
+    };
+  const scan = receivePages(endpoint, rollup, schemaRevision, check, undefined, takeRestored);
   for (;;) {
-    const step = await scan.next();
+    const step = exclusive ? await exclusive(() => scan.next()) : await scan.next();
     if (step.done) return step.value;
   }
 }
 
+interface IncrementalReceive {
+  provider: ReplicaObjectProvider;
+  progress: ReplicaProgressListener;
+  confirm?: (name: string, bytes: Uint8Array) => Promise<boolean>;
+}
+
 /** 既有设备只补齐原包；当前SQL、原基线、本机执行身份和未确认队列继续原地保留。 */
-export async function* receiveReplicaRollupPages(
+export function receiveReplicaRollupPages(
   endpoint: ReplicaEndpoint & ReplicaRollupEndpoint,
   rollup: VerifiedReplicaRollup,
   schemaRevision: number,
   check?: () => void,
-  incremental?: {
-    provider: ReplicaObjectProvider;
-    progress: ReplicaProgressListener;
-  }
+  incremental?: IncrementalReceive
+) {
+  return receivePages(endpoint, rollup, schemaRevision, check, incremental, undefined, true);
+}
+
+async function* receivePages(
+  endpoint: ReplicaEndpoint & ReplicaRollupEndpoint,
+  rollup: VerifiedReplicaRollup,
+  schemaRevision: number,
+  check?: () => void,
+  incremental?: IncrementalReceive,
+  takeRestored?: () => Pick<ReplicaObjectProvider, "get"> | undefined,
+  confirmRemote = false
 ): AsyncGenerator<void | "events", { witness: ReplicaRollupWitness; adopted: boolean }> {
   const { manifest } = rollup;
   const witness = { id: rollup.id, manifest: canonicalJson(manifest) };
@@ -169,13 +225,16 @@ export async function* receiveReplicaRollupPages(
     endpoint.readFieldObject && endpoint.writeFieldObject
       ? (endpoint as ReplicaEndpoint & ReplicaFieldObjects)
       : undefined;
-  const fast = incremental && !historical && manifest.current.profile === endpoint.profile.hash;
-  if (fast) {
+  const sameProfile = !historical && manifest.current.profile === endpoint.profile.hash;
+  const fast = sameProfile && incremental;
+  const local = sameProfile ? takeRestored?.() : undefined;
+  const fieldProvider = fast ? fast.provider : local;
+  if (fieldProvider) {
     for (const hash of manifest.fieldRoots ?? []) {
       check?.();
       if (!objects) throw new Error("REPLICA_FIELD_SCOPE_INVALID");
       await receiveReplicaFieldClosure(
-        incremental.provider,
+        fieldProvider,
         libraryObjectRoot(manifest.source, manifest.epoch),
         objects,
         hash,
@@ -186,8 +245,8 @@ export async function* receiveReplicaRollupPages(
   } else if (rollup.fields) {
     if (!objects) throw new Error("REPLICA_FIELD_SCOPE_INVALID");
     for (const kind of ["current", "origins"] as const)
-      for await (const page of rollup.pages(kind)) {
-        for (const item of page) {
+      for await (const { part, bytes } of rollup.parts(kind, { check })) {
+        for (const item of readReplicaRollupPage(bytes, part)) {
           check?.();
           await rollup.fields(item, kind, objects);
         }
@@ -196,7 +255,7 @@ export async function* receiveReplicaRollupPages(
   }
   const acceptSchema = endpoint.acceptSchema.bind(endpoint);
   async function* readSchemas() {
-    for await (const { part, bytes } of rollup.parts("metadata", incremental && { check })) {
+    for await (const { part, bytes } of rollup.parts("metadata", { check })) {
       check?.();
       for (const item of readReplicaRollupPage(bytes, part)) {
         await rollup.fields?.(item, "metadata", objects);
@@ -206,11 +265,21 @@ export async function* receiveReplicaRollupPages(
       yield;
     }
   }
-  let schemasRead = !fast;
+  // 同一份快照导出的规则登记已在隔离库逐项核验，原包仍须在主库补齐并建立索引。
+  let schemasRead = !fast && !local;
   if (schemasRead) yield* readSchemas();
-  const options = incremental && {
+  const confirm = fast && fast.confirm;
+  const candidate = confirm ? localFrameReader(endpoint, parts, check) : undefined;
+  const options = {
     check,
-    local: fast ? localFrameReader(endpoint, parts, check) : undefined,
+    local:
+      confirm && candidate
+        ? async (part: ReplicaRollupPart) => {
+            const bytes = await candidate(part);
+            const name = replicaRollupObjectRoot(manifest) + "parts/" + part.hash + ".bin";
+            if (bytes && (await confirm(name, bytes))) return bytes;
+          }
+        : undefined,
   };
   for await (const { part, bytes } of rollup.parts("frames", options)) {
     const page = readReplicaRollupPage(bytes, part);
@@ -240,6 +309,10 @@ export async function* receiveReplicaRollupPages(
     completed++;
     report(part);
     if (completed < total) yield;
+  }
+  if (confirmRemote && sameProfile) {
+    if (!rollup.confirmRemote) throw new Error("REPLICA_ROLLUP_INVALID: 缺少远端核验");
+    yield* rollup.confirmRemote(check ?? (() => undefined), !!fast);
   }
   check?.();
   incremental?.progress({ stage: "applying" });

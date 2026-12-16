@@ -1,11 +1,10 @@
-import type { ReplicaTransferReceipt } from "./transfer-receipt";
+import type { ReplicaIndexCursor } from "./transfer-receipt";
 import type { ReplicaObjectProvider, ReplicaWatchState } from "./transport";
 import { ReplicaProviderSessionChanged } from "./transport";
 import { replicaDeletionNames, readReplicaDeletedObjects } from "./object-deletion";
 
 type Provider = ReplicaObjectProvider & {
   close?(): Promise<void>;
-  isCurrent?(): boolean;
 };
 interface Watch {
   readonly prefix: string;
@@ -24,12 +23,29 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
   private permanent = false;
   private connectionFailure: unknown;
   private replaced = false;
+  private managed = false;
+  // 后台和前台共用连接，发现重绑的请求不能代替其他在途轮次确认新目标。
+  async beginRound(reset: () => Promise<void>): Promise<void> {
+    this.managed = true;
+    if (!this.replaced || !this.provider) return;
+    await reset();
+    this.replaced = false;
+  }
   private controller = new AbortController();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly watches = new Set<Watch>();
   private readonly cleanupFailures: unknown[] = [];
   constructor(private readonly connect: (signal: AbortSignal) => Promise<Provider>) {}
 
+  isCurrent(): boolean {
+    return (
+      !this.closed && !this.replaced && !!this.provider && this.provider.isCurrent?.() !== false
+    );
+  }
+  get targetIdentity(): string | undefined {
+    if (!this.isCurrent()) return;
+    return this.provider?.targetIdentity;
+  }
   private check(): void {
     if (this.closed) throw new DOMException("复制提供方会话已关闭", "AbortError");
     if (this.connectionFailure !== undefined) throw this.connectionFailure;
@@ -73,6 +89,8 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
   }
   private async open(): Promise<Provider> {
     this.check();
+    if (this.provider && this.replaced)
+      throw new ReplicaProviderSessionChanged("复制提供方等待重新核验");
     if (this.provider && this.provider.isCurrent?.() !== false) return this.provider;
     if (!this.opening) {
       const previous = this.provider;
@@ -128,7 +146,7 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
             throw error;
           }
           if (this.replaced) {
-            this.replaced = false;
+            if (!this.managed) this.replaced = false;
             throw new ReplicaProviderSessionChanged("复制提供方已重绑，需重新核验远端水位");
           }
           return provider;
@@ -149,6 +167,8 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
       if (attempt) await attempt;
       const provider = await this.open();
       this.check();
+      if (this.provider !== provider || this.replaced || provider.isCurrent?.() === false)
+        throw new ReplicaProviderSessionChanged("复制提供方已改变");
       const result = await body(provider);
       this.check();
       if (this.provider !== provider || provider.isCurrent?.() === false)
@@ -159,11 +179,27 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
     void task.finally(() => this.pending.delete(task)).catch(() => undefined);
     return task;
   }
-  index(scope: string, receipt?: ReplicaTransferReceipt, prefixes?: readonly string[]) {
+  index(scope: string, receipt?: ReplicaIndexCursor, prefixes?: readonly string[]) {
     return this.request(async provider => provider.index?.(scope, receipt, prefixes));
+  }
+  get pruneCursor(): ReplicaObjectProvider["pruneCursor"] {
+    return this.provider?.pruneCursor
+      ? (scope, receipt, names) =>
+          this.request(async provider => provider.pruneCursor?.(scope, receipt, names))
+      : undefined;
   }
   getListed(name: string) {
     return this.request(provider => provider.getListed?.(name) ?? provider.get(name));
+  }
+  get proveObject(): ReplicaObjectProvider["proveObject"] {
+    return this.provider?.proveObject
+      ? (name, nonce) => this.request(async provider => provider.proveObject?.(name, nonce) ?? null)
+      : undefined;
+  }
+  get proveObjects(): ReplicaObjectProvider["proveObjects"] {
+    return this.provider?.proveObjects
+      ? challenges => this.request(async provider => provider.proveObjects?.(challenges) ?? null)
+      : undefined;
   }
   get(name: string): Promise<Uint8Array | undefined> {
     return this.request(provider => provider.get(name));

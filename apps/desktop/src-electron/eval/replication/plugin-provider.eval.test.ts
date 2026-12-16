@@ -1,10 +1,11 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { desktopRollupReader } from "../../main/modules/database-replication/rollup-reader";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { build } from "esbuild";
@@ -122,6 +123,143 @@ async function plugin(storage: SyncProvider, owner = 10) {
   providers.push(provider);
   return { provider, sessions, host, registry };
 }
+
+it("本机页只在本轮挑战匹配时免下载，旧响应、同长度损坏和缺页不能被缓存掩盖", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tau-proof-"));
+  directories.push(directory);
+  const key = randomBytes(32),
+    bytes = randomBytes(512);
+  const name = root + "data/epoch-1/rollups/parts/" + bytesHash(bytes) + ".bin";
+  let stale: string | undefined;
+  let replay = false,
+    downloads = 0;
+  class ChallengeStorage extends ObjectStorage {
+    async proveObject(path: string, nonce: string) {
+      if (replay) return stale ?? null;
+      const data = this.objects.get(path);
+      if (!data) return null;
+      stale = createHash("sha256")
+        .update(`tau-object-v1\n${nonce}\n${path}\n`)
+        .update(data)
+        .digest("hex");
+      return stale;
+    }
+    override async downloadFile(path: string) {
+      downloads++;
+      return super.downloadFile(path);
+    }
+  }
+  const storage = new ChallengeStorage();
+  storage.objects.set(name, bytes);
+  const { provider } = await plugin(storage);
+  const target = provider.targetIdentity;
+  if (!target) throw new Error("缺少存储身份");
+  const cache = join(directory, "pages");
+  const open = () => desktopRollupReader(provider, target, cache, key, 1024);
+  await open()(name);
+  const read = open();
+  expect(Buffer.from((await read(name)) ?? [])).toEqual(bytes);
+  expect(downloads).toBe(1);
+  replay = true;
+  const damaged = randomBytes(bytes.length);
+  storage.objects.set(name, damaged);
+  await expect(read(name)).rejects.toThrow("REPLICA_ROLLUP_INVALID");
+  replay = false;
+  await expect(read(name)).rejects.toThrow("REPLICA_ROLLUP_INVALID");
+  storage.objects.delete(name);
+  await expect(read(name)).resolves.toBeUndefined();
+  storage.objects.set(name, bytes);
+  const before = downloads;
+  await read(name);
+  expect(downloads).toBe(before + 1);
+  const files = () =>
+    readdirSync(cache)
+      .filter(f => !f.startsWith("."))
+      .map(f => join(cache, f));
+  const [page] = files();
+  expect(readFileSync(page).includes(bytes)).toBe(false);
+  writeFileSync(page, randomBytes(64));
+  await read(name);
+  expect(downloads).toBe(before + 2);
+  const more = randomBytes(512);
+  const field = root + "data/epoch-1/fields/chunks/" + bytesHash(more) + ".bin";
+  storage.objects.set(field, more);
+  await read(field);
+  const size = files().reduce((n, path) => n + readFileSync(path).length, 0);
+  expect(size).toBeGreaterThanOrEqual(more.length);
+  expect(size).toBeLessThanOrEqual(1024);
+  const afterScan = downloads;
+  await open()(name);
+  expect(downloads).toBe(afterScan);
+});
+
+it("批量挑战只放行本轮逐项匹配的页，缺项直接下载，旧服务回退单页挑战", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tau-batch-"));
+  directories.push(directory);
+  const downloads: string[] = [],
+    singles: string[] = [];
+  let mode: "partial" | "stale" | "unsupported" = "partial";
+  let stale: string | null = null;
+  class BatchStorage extends ObjectStorage {
+    private answer(name: string, nonce: string) {
+      const data = this.objects.get(name);
+      return data
+        ? createHash("sha256")
+            .update(`tau-object-v1\n${nonce}\n${name}\n`)
+            .update(data)
+            .digest("hex")
+        : null;
+    }
+    async proveObject(name: string, nonce: string) {
+      singles.push(name);
+      return this.answer(name, nonce);
+    }
+    async proveObjects(challenges: readonly { name: string; nonce: string }[]) {
+      if (mode === "unsupported") return null;
+      if (mode === "stale") return [stale, stale];
+      stale = this.answer(challenges[0].name, challenges[0].nonce);
+      return [stale, null];
+    }
+    override async downloadFile(name: string) {
+      downloads.push(name);
+      return super.downloadFile(name);
+    }
+  }
+  const storage = new BatchStorage();
+  const names = [randomBytes(128), randomBytes(128)].map(bytes => {
+    const name = root + "data/epoch-1/rollups/parts/" + bytesHash(bytes) + ".bin";
+    storage.objects.set(name, bytes);
+    return name;
+  });
+  const { provider } = await plugin(storage);
+  if (!provider.targetIdentity) throw new Error("缺少存储身份");
+  const read = desktopRollupReader(
+    provider,
+    provider.targetIdentity,
+    join(directory, "pages"),
+    randomBytes(32)
+  );
+  if (!read.prepareRollup) throw new Error("缺少批量挑战");
+  await Promise.all(names.map(name => read(name)));
+  downloads.length = 0;
+  await read.prepareRollup(names);
+  await Promise.all(names.map(name => read(name)));
+  expect(downloads).toEqual([names[1]]);
+  expect(singles).toEqual([]);
+  await read(names[0]);
+  expect(singles).toEqual([names[0]]);
+  mode = "unsupported";
+  singles.length = 0;
+  await read.prepareRollup(names);
+  for (const name of names) await read(name);
+  expect(singles).toEqual(names);
+  mode = "stale";
+  storage.objects.set(names[0], randomBytes(128));
+  storage.objects.delete(names[1]);
+  await read.prepareRollup(names);
+  await expect(read(names[0])).rejects.toThrow("REPLICA_ROLLUP_INVALID");
+  await expect(read(names[1])).resolves.toBeUndefined();
+});
 
 it("真实插件会话并发发布不同内容时拒绝覆盖，重复和丢确认可回读确认", async () => {
   const storage = new ObjectStorage(),

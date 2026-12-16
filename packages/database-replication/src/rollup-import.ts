@@ -25,6 +25,13 @@ import { inflateReplicaFields, replicaFieldStorage, type ReplicaFieldKind } from
 import { bytesHash } from "./objects";
 import { replicaReadProtocolEpochs } from "./protocol-epochs";
 import { assertReplicaRollupInstallation, readReplicaRollupSchemas } from "./rollup-installation";
+import {
+  baselineDigest,
+  recoverReplayPrefix,
+  replayEvidence,
+  type RollupReplayProof,
+  type RollupVerification,
+} from "./rollup-replay";
 import { createReplicaRollupFields, REPLICA_ROLLUP_METADATA } from "./rollup-state";
 import {
   readReplicaRollupPage,
@@ -99,9 +106,13 @@ function verifyOriginals(
   profiles: readonly ReplicationProfile[],
   pages: Pages,
   covered: Readonly<Record<string, string>>,
-  clock: string
+  clock: string,
+  prior?: { clock: bigint; touched: Set<string> }
 ) {
   const db = store.driver.db;
+  const publicationManifest = db
+    .prepare("SELECT manifest FROM replica_publications WHERE id=?")
+    .pluck();
   const event = (
     bytes: Uint8Array
   ): {
@@ -115,10 +126,7 @@ function verifyOriginals(
     if (!profile) invalid();
     const { group: publication, event: value, eventBytes } = store.readStoredFrame(bytes, profile);
     if (publication) {
-      const manifest = db
-        .prepare("SELECT manifest FROM replica_publications WHERE id=?")
-        .pluck()
-        .get(publication.id);
+      const manifest = publicationManifest.get(publication.id);
       if (manifest !== canonicalJson(publication)) invalid();
     }
     if (
@@ -141,6 +149,8 @@ function verifyOriginals(
     equivocated: bigint;
   }>) {
     const value = event(item.payload);
+    if (prior && item.lamport <= prior.clock)
+      for (const mutation of value.event.mutations) prior.touched.add(referenceKey(mutation.row));
     if (
       value.grouped ||
       value.event.id !== item.id ||
@@ -190,6 +200,11 @@ function verifyOriginals(
     )
       invalid();
   }
+  const membersByGroup = db
+    .prepare(
+      "SELECT event_id FROM replica_publication_members WHERE publication_id=? ORDER BY event_id"
+    )
+    .pluck();
   for (const item of db
     .prepare("SELECT * FROM replica_publications ORDER BY rowid")
     .iterate() as Iterable<{
@@ -201,12 +216,7 @@ function verifyOriginals(
       store.limits.maxDependencies
     );
     if (item.id !== group.id || canonicalJson(group) !== item.manifest) invalid();
-    const members = db
-      .prepare(
-        "SELECT event_id FROM replica_publication_members WHERE publication_id=? ORDER BY event_id"
-      )
-      .pluck()
-      .all(item.id);
+    const members = membersByGroup.all(item.id);
     if (canonicalJson(members) !== canonicalJson(group.events)) invalid();
   }
   if (
@@ -279,16 +289,23 @@ function verifyRollupHistory(
 }
 
 /** 只向未登记的空目标接纳；正式配对在隔离候选内规划，当前状态与原包同事务封口。 */
-export async function importReplicaRollup(input: {
-  readonly driver: ReplicaDriver;
-  readonly configuration: ReplicaConfiguration;
-  readonly policies: Readonly<Record<string, TablePolicy>>;
-  readonly codecs?: ReplicaCodecs;
-  readonly options: ReplicaStoreOptions;
-  readonly schemaRevision: number;
-  readonly rollup: VerifiedReplicaRollup;
-  readonly profileHistory?: ReplicaCheckpointSource["profileHistory"];
-}): Promise<ReplicaStore> {
+export async function importReplicaRollup(
+  input: {
+    readonly driver: ReplicaDriver;
+    readonly configuration: ReplicaConfiguration;
+    readonly policies: Readonly<Record<string, TablePolicy>>;
+    readonly codecs?: ReplicaCodecs;
+    readonly options: ReplicaStoreOptions;
+    readonly schemaRevision: number;
+    readonly rollup: VerifiedReplicaRollup;
+    readonly profileHistory?: ReplicaCheckpointSource["profileHistory"];
+  },
+  verification?: {
+    baseline: string;
+    session: RollupVerification;
+    prior?: { proof: RollupReplayProof; material: VerifiedReplicaRollup };
+  }
+): Promise<ReplicaStore> {
   const { driver, configuration, rollup, options } = input,
     manifest = rollup.manifest;
   const readableEpochs = replicaReadProtocolEpochs(
@@ -325,13 +342,17 @@ export async function importReplicaRollup(input: {
       "CREATE TABLE pages(position INTEGER PRIMARY KEY,kind TEXT NOT NULL,part TEXT NOT NULL,payload BLOB NOT NULL);CREATE TABLE origins(row_key TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID"
     );
     const fields = createReplicaRollupFields(spool.db);
+    const prior = verification?.prior;
+    const touched = new Set<string>();
+    const currentPages = new Map<string, bigint | number>();
     const stage = spool.db.prepare("INSERT INTO pages(kind,part,payload) VALUES(?,?,?)");
     for (const kind of REPLICA_ROLLUP_SECTIONS)
-      for await (const item of rollup.parts(kind)) {
+      for await (const item of rollup.parts(kind, { check: options.checkBootstrap })) {
         const items = readReplicaRollupPage(item.bytes, item.part);
         if (fields && rollup.fields)
           for (const bytes of items) await rollup.fields(bytes, kind, fields);
-        stage.run(kind, canonicalJson(item.part), Buffer.from(item.bytes));
+        const result = stage.run(kind, canonicalJson(item.part), Buffer.from(item.bytes));
+        if (prior && kind === "current") currentPages.set(item.part.hash, result.lastInsertRowid);
       }
     const pages: Pages = function* (kind) {
       const next = spool.db.prepare(
@@ -373,11 +394,13 @@ export async function importReplicaRollup(input: {
     };
     const profiles: ReplicationProfile[] = [];
     let materialBytes = 0;
+    let currentMaterial = "";
     for (const page of pages("profiles"))
       for (const bytes of page) {
         const hash = manifest.profiles[profiles.length];
         if (!hash || (materialBytes += bytes.byteLength) > 64 * 1024 * 1024) invalid();
         profiles.push(decodeReplicaProfileMaterial(bytes, hash));
+        if (verification && hash === manifest.current.profile) currentMaterial = bytesHash(bytes);
       }
     if (profiles.length !== manifest.profiles.length) invalid();
     const original = profiles.find(profile => profile.hash === manifest.original.profile);
@@ -467,7 +490,8 @@ export async function importReplicaRollup(input: {
       [...new Map([...profiles, ...schemas].map(profile => [profile.hash, profile])).values()],
       pages,
       manifest.covered,
-      manifest.clock
+      manifest.clock,
+      prior && { clock: BigInt(prior.material.manifest.clock), touched }
     );
     const rows = new ReplicaRows(driver.db, original);
     if (
@@ -508,7 +532,31 @@ export async function importReplicaRollup(input: {
     );
     if (!store.peerPosition().settled) invalid();
     options.checkBootstrap?.();
-    store.assertOriginalReplay();
+    if (verification) {
+      const baseline = await baselineDigest(store.publicationCheckpointSource());
+      if (baseline !== verification.baseline)
+        throw new Error("REPLICA_ROLLUP_INVALID: 滚动原基线与所属资料库不符，保留原件");
+      const evidence = replayEvidence(driver.db, rollup, baseline, currentMaterial, prior);
+      const local = spool.db.prepare("SELECT payload FROM pages WHERE position=?").pluck();
+      const prefix =
+        prior && evidence?.applied
+          ? await recoverReplayPrefix(
+              prior.material,
+              store.profile,
+              evidence.applied,
+              touched,
+              hash => {
+                const position = currentPages.get(hash);
+                return position === undefined ? undefined : (local.get(position) as Uint8Array);
+              },
+              bytes => inflateReplicaFields(bytes, fields.get)
+            )
+          : undefined;
+      store.assertOriginalReplay(prefix);
+      verification.session.confirmed = evidence?.proof;
+      verification.session.replayed = store.replayDiagnostics.events;
+      verification.session.reused = prefix?.applied.size ?? 0;
+    } else store.assertOriginalReplay();
     options.checkBootstrap?.();
     driver.db.exec("RELEASE replica_rollup_import");
     active = false;

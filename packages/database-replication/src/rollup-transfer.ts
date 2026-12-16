@@ -19,11 +19,14 @@ import {
   type ReplicaFieldObjects,
 } from "./large-field-transport";
 import { bytesHash, libraryObjectRoot } from "./objects";
+import { rollupIndexLimit, type PlannedRollupPage, type PageSource } from "./rollup-pages";
 import { decodeStoredPayload, encodeStoredPayload } from "./stored-payload";
 import { decodeStoredNativeValues, StoredValueReader } from "./stored-values";
 import type { ReplicaObjectProvider } from "./transport";
 export type { ReplicaFieldObjects } from "./large-field-transport";
 const MANIFEST_BYTES = 4 * 1024 * 1024;
+const TRANSFER_PAGES = 4;
+const TRANSFER_BYTES = 8 * 1024 * 1024;
 const PAGE_BYTES = 65 * 1024 * 1024;
 const WIRE_PAGE_BYTES = 128 * 1024 * 1024;
 export const REPLICA_ROLLUP_SECTIONS = [
@@ -62,14 +65,22 @@ export interface ReplicaRollupManifest extends ReplicaRollupHeader {
   readonly fieldRoots?: readonly string[];
   readonly parts: readonly ReplicaRollupPart[];
 }
-export interface ReplicaRollupSource {
+export interface ReplicaRollupSource<Page = readonly Uint8Array[]> {
   readonly fieldObjects?: Pick<ReplicaFieldObjects, "readFieldObject">;
   close?(): void | Promise<void>;
   readonly header: ReplicaRollupHeader;
-  pages(kind: ReplicaRollupSection): AsyncIterable<readonly Uint8Array[]>;
+  pages(kind: ReplicaRollupSection): AsyncIterable<Page>;
   check(): void;
 }
+export type ConfirmRollupPart = (name: string, part: ReplicaRollupPart) => Promise<boolean>;
+
 export interface VerifiedReplicaRollup {
+  /** 接纳时独立确认未读取的分区和全部大字段，已在本轮完整恢复的页无需重复解压。 */
+  confirmRemote?(
+    check: () => void,
+    includeState: boolean,
+    confirm?: ConfirmRollupPart
+  ): AsyncGenerator<void, number>;
   fields?(item: Uint8Array, kind: ReplicaRollupSection, local?: ReplicaFieldObjects): Promise<void>;
   frameProtocolEpoch?(frame: Uint8Array): Promise<number>;
   readonly id: string;
@@ -253,12 +264,76 @@ export function encodeReplicaRollupPage(page: readonly Uint8Array[]) {
   if (bytes.byteLength > WIRE_PAGE_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
   return { raw, bytes };
 }
+type PublicationSource = ReplicaRollupSource<readonly Uint8Array[] | PlannedRollupPage>;
+
+// 复用的行没有经过大字段拆分，缺片时按需从同一快照还原。
+async function recoverField(source: PublicationSource, name: string) {
+  const match = /\/fields\/(roots|pages|chunks)\/([0-9a-f]{64})\.bin$/.exec(name);
+  if (!source.fieldObjects || !match) return;
+  const [, kind, hash] = match;
+  if (kind !== "roots" && kind !== "pages" && kind !== "chunks") return;
+  const { source: library, epoch, protocolEpoch } = source.header;
+  if (replicaFieldObjectName(libraryObjectRoot(library, epoch), kind, hash, protocolEpoch) !== name)
+    return invalid();
+  const read = () => source.fieldObjects?.readFieldObject(kind, hash);
+  let local = await read();
+  for (const section of ["current", "origins"] as const) {
+    if (local) break;
+    for await (const item of source.pages(section)) {
+      if (!("materialize" in item) || !item.prior || !item.source.roots?.length) continue;
+      if (kind === "roots" && !item.source.roots.includes(hash)) continue;
+      item.materialize();
+      local = await read();
+      if (local) break;
+    }
+  }
+  if (!local || bytesHash(local) !== hash) return invalid();
+  return local;
+}
+
+type RollupReader = Pick<ReplicaObjectProvider, "get" | "prepareRollup">;
+
+// 仅在隔离恢复读到缺失时尝试补齐。已有字节一律交给原校验流程，不覆盖坏页。
+function recoveryReader(
+  provider: ReplicaObjectProvider,
+  source: PublicationSource,
+  reused: Map<string, ReplicaRollupPart>
+): RollupReader {
+  return {
+    prepareRollup: provider.prepareRollup?.bind(provider),
+    async get(name) {
+      const saved = await provider.get(name);
+      if (saved !== undefined) return saved;
+      source.check();
+      const part = reused.get(name);
+      let bytes: Uint8Array | undefined;
+      if (part) {
+        for await (const input of source.pages(part.kind)) {
+          if (!("materialize" in input) || input.prior?.hash !== part.hash) continue;
+          bytes = encodeReplicaRollupPage(input.materialize()).bytes;
+          break;
+        }
+        if (!bytes || bytes.length !== part.bytes || bytesHash(bytes) !== part.hash)
+          return invalid();
+        reused.delete(name);
+      } else {
+        bytes = await recoverField(source, name);
+        if (!bytes) return;
+      }
+      source.check();
+      await provider.putImmutable(name, bytes);
+      return provider.get(name);
+    },
+  };
+}
+
 /** 状态页与原始输入分别封口；来源变化时不发布可见清单，重复发布复用原字节。 */
 export async function publishReplicaRollup(
   provider: ReplicaObjectProvider,
-  source: ReplicaRollupSource,
+  source: PublicationSource,
   beforeSeal?: (rollup: VerifiedReplicaRollup) => Promise<void>,
-  onProgress?: ReplicaProgressListener
+  onProgress?: ReplicaProgressListener,
+  report?: (index: string | undefined, reused: number) => void
 ): Promise<VerifiedReplicaRollup> {
   try {
     source.check();
@@ -266,13 +341,45 @@ export async function publishReplicaRollup(
     const declared = new Set<string>();
     const prefix = root(source.header),
       parts: ReplicaRollupPart[] = [];
-    let bytesCompleted = 0;
+    const reused = new Map<string, ReplicaRollupPart>();
+    const sources: PageSource[] = [];
+    const batch = new Map<string, Uint8Array>();
+    let bytesCompleted = 0,
+      pendingBytes = 0;
+    const flush = async () => {
+      if (!batch.size) return;
+      source.check();
+      // 任一页失败也要排空同批请求，清单始终按来源顺序封口。
+      const results = await Promise.allSettled(
+        [...batch].map(([hash, bytes]) => put(provider, `${prefix}parts/${hash}.bin`, bytes))
+      );
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+      source.check();
+      batch.clear();
+      pendingBytes = 0;
+      onProgress?.({ stage: "publishing-rollup", completed: parts.length, bytesCompleted });
+    };
     for (const kind of kinds)
-      for await (const page of source.pages(kind)) {
+      for await (const input of source.pages(kind)) {
         source.check();
+        const plan = "materialize" in input ? input : undefined;
+
+        if (plan?.prior) {
+          if (!beforeSeal || plan.prior.kind !== kind) return invalid();
+          sources.push(plan.source);
+          const part = plan.prior;
+          parts.push(part);
+          reused.set(`${prefix}parts/${part.hash}.bin`, part);
+          for (const root of plan.source.roots ?? []) declared.add(root);
+          bytesCompleted += part.bytes;
+          if (parts.length * 170 > MANIFEST_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
+          continue;
+        }
+        const page = "materialize" in input ? input.materialize() : input;
         if (!Array.isArray(page) || !page.length || page.length > 1000) return invalid();
         {
           const libraryRoot = libraryObjectRoot(source.header.source, source.header.epoch);
+          const roots = new Set<string>();
           for (const item of page) {
             const payload = fieldPayload(item, kind);
             for (const hash of payload
@@ -280,6 +387,8 @@ export async function publishReplicaRollup(
                   source.fieldObjects?.readFieldObject("roots", hash)
                 )
               : []) {
+              roots.add(hash);
+              if (declared.has(hash)) continue;
               declared.add(hash);
               if (!source.fieldObjects) throw new Error("REPLICA_FIELD_SCOPE_INVALID");
               await publishReplicaFieldClosure(
@@ -291,10 +400,15 @@ export async function publishReplicaRollup(
               );
             }
           }
+          if (plan) sources.push(roots.size ? { ...plan.source, roots: [...roots] } : plan.source);
         }
         const { raw, bytes } = encodeReplicaRollupPage(page);
         const hash = bytesHash(bytes);
-        await put(provider, `${prefix}parts/${hash}.bin`, bytes);
+        if (pendingBytes + bytes.byteLength > TRANSFER_BYTES) await flush();
+        if (!batch.has(hash)) {
+          batch.set(hash, bytes);
+          pendingBytes += bytes.byteLength;
+        }
         parts.push({
           kind,
           hash,
@@ -303,9 +417,10 @@ export async function publishReplicaRollup(
           bytes: bytes.byteLength,
         });
         bytesCompleted += bytes.byteLength;
-        onProgress?.({ stage: "publishing-rollup", completed: parts.length, bytesCompleted });
         if (parts.length * 170 > MANIFEST_BYTES) throw new Error("REPLICA_ROLLUP_CAPACITY");
+        if (batch.size >= TRANSFER_PAGES || pendingBytes >= TRANSFER_BYTES) await flush();
       }
+    await flush();
     source.check();
     const bytes = encodeUtf8(
         canonicalJson({
@@ -330,17 +445,22 @@ export async function publishReplicaRollup(
     });
     if (beforeSeal) {
       onProgress?.({ stage: "verifying-rollup" });
-      await beforeSeal(verified(provider, id, manifest));
+      const reader = reused.size ? recoveryReader(provider, source, reused) : provider;
+      await beforeSeal(verified(reader, id, manifest));
     }
     source.check();
     await put(provider, `${prefix}manifests/${id}.json`, bytes);
+    if (report) {
+      const index = sources.length === parts.length ? JSON.stringify(sources) : undefined;
+      report(index && index.length <= rollupIndexLimit ? index : undefined, reused.size);
+    }
     return verified(provider, id, manifest);
   } finally {
     await source.close?.();
   }
 }
 export async function readReplicaRollup(
-  provider: Pick<ReplicaObjectProvider, "get">,
+  provider: RollupReader,
   expected: {
     id: string;
     source: string;
@@ -364,26 +484,66 @@ export async function readReplicaRollup(
     onProgress
   );
 }
+// 挑战可以跨分区，正文仍按小批次读取。
+function proofWindows(manifest: ReplicaRollupManifest, first: ReplicaRollupSection) {
+  const windows = new Map<ReplicaRollupPart, string[]>();
+  const prefix = root(manifest) + "parts/";
+  let names: string[] = [];
+  let size = 0;
+  for (const kind of kinds.slice(kinds.indexOf(first))) {
+    for (const part of manifest.parts) {
+      if (part.kind !== kind) continue;
+      const name = prefix + part.hash + ".bin";
+      if (
+        !names.length ||
+        names.length === 16 ||
+        size + part.bytes > TRANSFER_BYTES ||
+        names.includes(name)
+      ) {
+        names = [];
+        size = 0;
+        windows.set(part, names);
+      }
+      names.push(name);
+      size += part.bytes;
+    }
+  }
+  return windows;
+}
+
 function verified(
-  provider: Pick<ReplicaObjectProvider, "get">,
+  provider: RollupReader,
   id: string,
   manifest: ReplicaRollupManifest,
   onProgress?: ReplicaProgressListener
 ): VerifiedReplicaRollup {
   let report: ReturnType<typeof downloadProgress> | undefined;
-  const parts: VerifiedReplicaRollup["parts"] = async function* (kind, options) {
+  let windows: ReturnType<typeof proofWindows> | undefined;
+  async function* scan(
+    kind: ReplicaRollupSection,
+    options?: Parameters<VerifiedReplicaRollup["parts"]>[1],
+    confirm?: ConfirmRollupPart
+  ) {
     if (onProgress && !report) {
       report = downloadProgress(manifest.parts, onProgress);
       report();
     }
     if (!kinds.includes(kind)) return invalid();
+    if (provider.prepareRollup && options && !options.local)
+      windows ??= proofWindows(manifest, kind);
     const selected = manifest.parts.filter(part => part.kind === kind);
     for (let offset = 0; offset < selected.length;) {
+      const window = windows?.get(selected[offset]);
+      if (window && window.length > 1 && provider.prepareRollup) {
+        options?.check?.();
+        await provider.prepareRollup(window);
+        options?.check?.();
+      }
       const batch: ReplicaRollupPart[] = [];
       let size = 0;
-      while (offset < selected.length && batch.length < (options ? 4 : 1)) {
+      while (offset < selected.length && batch.length < (options ? TRANSFER_PAGES : 1)) {
         const part = selected[offset];
-        if (size && size + part.bytes > 8 * 1024 * 1024) break;
+        if (size && (size + part.bytes > TRANSFER_BYTES || windows?.has(part))) break;
         batch.push(part);
         size += part.bytes;
         offset++;
@@ -398,9 +558,9 @@ function verified(
       options?.check?.();
       const results = await Promise.allSettled(
         batch.map(async part => {
-          const bytes =
-            candidates.get(part.hash) ??
-            (await provider.get(`${root(manifest)}parts/${part.hash}.bin`));
+          const name = `${root(manifest)}parts/${part.hash}.bin`;
+          if (confirm && (await confirm(name, part))) return;
+          const bytes = candidates.get(part.hash) ?? (await provider.get(name));
           if (!bytes || bytes.byteLength !== part.bytes || bytesHash(bytes) !== part.hash)
             return invalid();
           return { part, bytes };
@@ -409,15 +569,37 @@ function verified(
       for (const result of results) {
         options?.check?.();
         if (result.status === "rejected") throw result.reason;
+        if (!result.value) continue;
         report?.(result.value.part);
         yield result.value;
       }
     }
-  };
+  }
+  const parts: VerifiedReplicaRollup["parts"] = (kind, options) => scan(kind, options);
   const libraryRoot = libraryObjectRoot(manifest.source, manifest.epoch);
   return {
     id,
     manifest,
+    async *confirmRemote(check, includeState, confirm) {
+      let count = 0;
+      for (const kind of kinds) {
+        // 原包总会逐页接收，完整接纳还会读取状态、来源和元数据。
+        if (kind === "frames" || (!includeState && kind !== "anchor" && kind !== "profiles"))
+          continue;
+        const remaining = scan(kind, { check }, confirm);
+        while (!(await remaining.next()).done) {
+          check();
+          yield;
+        }
+        count += manifest.parts.filter(part => part.kind === kind).length;
+      }
+      for (const hash of manifest.fieldRoots ?? []) {
+        check();
+        await verifyReplicaFieldClosure(provider, libraryRoot, hash, manifest.protocolEpoch);
+        yield;
+      }
+      return count;
+    },
     ...{
       async fields(item: Uint8Array, kind: ReplicaRollupSection, local?: ReplicaFieldObjects) {
         const payload = fieldPayload(item, kind);

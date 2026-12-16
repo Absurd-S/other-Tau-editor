@@ -150,6 +150,48 @@ it("分页滚动材料规范往返保留基线差异及原始输入，重复发�
   }
 });
 
+it("同批归档页有一份上传失败时排空在途请求，清单保持不可见，重试可恢复", async () => {
+  const { publishReplicaRollup } = await import("@tau/database-replication/rollup-transfer");
+  const f = await rollupTransferFixture();
+  const release = Promise.withResolvers<void>();
+  const overlap = Promise.withResolvers<void>();
+  const put = f.provider.putImmutable;
+  let pending = false,
+    failed = false;
+  f.provider.putImmutable = async (name, bytes) => {
+    if (!pending) {
+      pending = true;
+      await release.promise;
+      pending = false;
+    } else if (!failed) {
+      failed = true;
+      overlap.resolve();
+      throw new Error("page refused");
+    }
+    await put(name, bytes);
+  };
+  try {
+    const publishing = publishReplicaRollup(f.provider, f.source);
+    const drained = publishing.then(
+      () => false,
+      () => !pending
+    );
+    await overlap.promise;
+    release.resolve();
+    await expect(publishing).rejects.toThrow("page refused");
+    await expect(drained).resolves.toBe(true);
+    expect([...f.objects.keys()].some(name => name.includes("/manifests/"))).toBe(false);
+    f.provider.putImmutable = put;
+    const rollup = await publishReplicaRollup(f.provider, f.source);
+    expect(
+      [...f.objects.keys()].some(name => name.endsWith("/manifests/" + rollup.id + ".json"))
+    ).toBe(true);
+  } finally {
+    release.resolve();
+    f.store.close();
+  }
+});
+
 it("来源变更不封口滚动清单，坏片和伪造展开长度拒绝接纳并保留原输入", async () => {
   const { publishReplicaRollup, readReplicaRollup } =
     await import("@tau/database-replication/rollup-transfer");

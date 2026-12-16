@@ -162,6 +162,8 @@ export class RendererSyncRegistry {
       ] as const)
         if (typeof provider?.[method] !== "function") throw new Error("同步提供方实现不完整");
       const capabilities = {
+        ...(typeof provider.proveObject === "function" && { proveObject: true }),
+        ...(typeof provider.proveObjects === "function" && { proveObjects: true }),
         deleteObjects: typeof provider.deleteObjects === "function",
         listChanges: typeof provider.listChanges === "function",
         watch: typeof provider.watch === "function",
@@ -246,9 +248,51 @@ export class RendererSyncRegistry {
           throw syncDeletionError(error);
         }
       }
+      if (request.method === "proveObjects") {
+        if (!provider.proveObjects || !Array.isArray(name) || !name.length || name.length > 16)
+          throw new Error("同步对象挑战批次无效");
+        const paths = new Set<string>(),
+          nonces = new Set<string>();
+        const batch = name.map((item: unknown) => {
+          if (
+            !item ||
+            typeof item !== "object" ||
+            !("name" in item) ||
+            !("nonce" in item) ||
+            typeof item.name !== "string" ||
+            !item.name ||
+            item.name.length > 4096 ||
+            item.name.includes("\0") ||
+            typeof item.nonce !== "string" ||
+            !/^[a-f0-9]{64}$/.test(item.nonce) ||
+            paths.has(item.name) ||
+            nonces.has(item.nonce)
+          )
+            throw new Error("同步对象挑战无效");
+          paths.add(item.name);
+          nonces.add(item.nonce);
+          return { name: item.name, nonce: item.nonce };
+        });
+        const proofs = await provider.proveObjects(batch);
+        if (
+          !Array.isArray(proofs) ||
+          proofs.length !== name.length ||
+          proofs.some(
+            proof => proof !== null && (typeof proof !== "string" || !/^[a-f0-9]{64}$/.test(proof))
+          )
+        )
+          return null;
+        return [...proofs];
+      }
       if (request.method === "listFiles" && (name === undefined || typeof name === "string"))
         return provider.listFiles(name);
       if (typeof name !== "string") throw new Error("同步文件名无效");
+      if (request.method === "proveObject") {
+        if (!provider.proveObject || typeof data !== "string" || !/^[a-f0-9]{64}$/.test(data))
+          throw new Error("同步对象挑战无效");
+        const proof = await provider.proveObject(name, data);
+        return typeof proof === "string" && /^[a-f0-9]{64}$/.test(proof) ? proof : null;
+      }
       if (request.method === "fileExists") return provider.fileExists(name);
       if (request.method === "downloadFile") return provider.downloadFile(name);
       if (

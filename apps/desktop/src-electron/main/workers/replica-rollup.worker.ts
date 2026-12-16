@@ -1,7 +1,10 @@
 import Database from "better-sqlite3";
 import { constants, setPriority } from "node:os";
 import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
-import { buildVerifiedReplicaRollup } from "@tau/database-replication/rollup-maintenance";
+import {
+  buildVerifiedReplicaRollup,
+  type RollupVerification,
+} from "@tau/database-replication/rollup-maintenance";
 import { readReplicaRollup } from "@tau/database-replication/rollup-transfer";
 import { ReplicaStore } from "@tau/database-replication/store";
 import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
@@ -19,11 +22,12 @@ if (!port) throw new Error("REPLICA_ROLLUP_PROCESS_REQUIRED");
 const send = (message: RollupMessage) => port.postMessage(message);
 const pending = new Map<number, (bytes?: Uint8Array) => void>();
 let sequence = 0;
-function request(name: string, bytes?: Uint8Array) {
+function request(name: string | readonly string[], bytes?: Uint8Array) {
   return new Promise<Uint8Array | undefined>(resolve => {
     const id = ++sequence;
     pending.set(id, resolve);
-    send(bytes ? { kind: "put", id, name, bytes } : { kind: "get", id, name });
+    if (typeof name !== "string") send({ kind: "prepare", id, names: name });
+    else send(bytes ? { kind: "put", id, name, bytes } : { kind: "get", id, name });
   });
 }
 
@@ -39,6 +43,10 @@ const provider: ReplicaObjectProvider = {
 };
 
 async function run(job: RollupJob) {
+  if (job.batchProofs && !job.existing)
+    provider.prepareRollup = async names => {
+      await request(names);
+    };
   try {
     setPriority(0, constants.priority.PRIORITY_LOW);
   } catch {
@@ -72,6 +80,7 @@ async function run(job: RollupJob) {
           id: job.existing,
         })
       : undefined;
+    const verification: RollupVerification = { previous: job.previous };
     const result = await buildVerifiedReplicaRollup(
       store,
       provider,
@@ -79,9 +88,11 @@ async function run(job: RollupJob) {
       job.policies,
       options,
       existing,
-      progress => send({ kind: "progress", progress })
+      progress => send({ kind: "progress", progress }),
+      verification
     );
-    return result.id;
+    delete verification.previous;
+    return { digest: result.id, verification };
   } finally {
     if (store) store.close();
     else if (driver.db.open) driver.close();
@@ -96,7 +107,7 @@ port.on("message", ({ data }: { data: RollupCommand }) => {
     return;
   }
   void run(data.job).then(
-    digest => send({ kind: "done", digest }),
+    result => send({ kind: "done", ...result }),
     error => send({ kind: "failed", code: replicaDiagnosticError(error) })
   );
 });

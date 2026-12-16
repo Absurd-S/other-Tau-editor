@@ -17,7 +17,19 @@ import {
 } from "@tau/database-replication/main/storage";
 import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
+import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
+import {
+  desktopRollupPageKey,
+  desktopRollupProofs,
+} from "../../main/modules/database-replication/registration-storage";
+import { desktopRollupReader } from "../../main/modules/database-replication/rollup-reader";
+import { openDesktopReplicaRollupSnapshot } from "../../main/modules/database-replication/rollup-snapshot";
 import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
+import {
+  replicaRollupObjectRoot,
+  type ReplicaRollupManifest,
+} from "@tau/database-replication/rollup-transfer";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import {
   canonicalJson,
@@ -317,6 +329,311 @@ function fixture(persistent?: string) {
     },
   };
 }
+
+it("本机重启复用已核验历史，目标、构建或凭据变化后重新核验", async () => {
+  const f = fixture();
+  const file = join(f.directory, "rollup.sqlite");
+  const configuration = { source: "persistent-proof", epoch: "epoch", actor: "writer" };
+  const objects = new Map<string, Uint8Array>();
+  const downloads = new Set<string>();
+  const verified = new Set<string>();
+  const batches: (readonly { name: string; nonce: string }[])[] = [];
+  const policies = { entries: {} };
+  const options = { protocolEpoch: 1, compatibleReadEpochs: [] };
+  const run = async (build: string, targetIdentity: string, checkPrune = false) => {
+    const local = f.open();
+    const driver = new ReplicaDriver({}, file);
+    driver.db.exec(
+      "CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)"
+    );
+    const source = await ReplicaStore.open(
+      driver,
+      configuration,
+      policies,
+      undefined,
+      undefined,
+      {},
+      options
+    );
+    const previousId = source.rollupReceipt()?.id;
+    let blockedPrune = false;
+    const deleted: string[] = [];
+    async function proveObject(name: string, nonce: string) {
+      const bytes = objects.get(name);
+      if (!bytes) return null;
+      verified.add(name);
+      return createHash("sha256")
+        .update(`tau-object-v1\n${nonce}\n${name}\n`)
+        .update(bytes)
+        .digest("hex");
+    }
+    const provider = new ReplicaProviderSession(async () => ({
+      targetIdentity,
+      ...(checkPrune && {
+        async deleteObjects(names: readonly string[]) {
+          deleted.push(...names);
+          for (const name of names) objects.delete(name);
+          return { deleted: names };
+        },
+      }),
+      proveObject,
+      async proveObjects(challenges: readonly { name: string; nonce: string }[]) {
+        batches.push(challenges);
+        return Promise.all(challenges.map(({ name, nonce }) => proveObject(name, nonce)));
+      },
+      async get(name: string) {
+        // 同一轮接纳后立即裁剪，即使挑战仍能通过也必须确认云端能读回原件。
+        if (
+          checkPrune &&
+          name.includes("/rollups/parts/") &&
+          source.rollupReceipt()?.id !== previousId
+        ) {
+          blockedPrune = true;
+          return objects.get(name)?.slice(1);
+        }
+        if (objects.has(name)) downloads.add(name);
+        return objects.get(name)?.slice();
+      },
+      async putImmutable(name: string, bytes: Uint8Array) {
+        objects.set(name, bytes.slice());
+      },
+      async list(prefix: string) {
+        return { names: [...objects.keys()].filter(name => name.startsWith(prefix)).sort() };
+      },
+    }));
+    const maintenance = new ReplicaRollupMaintenance(
+      source,
+      provider,
+      1,
+      policies,
+      options,
+      check => openDesktopReplicaRollupSnapshot(source, policies, options, check),
+      { events: 1, bytes: 1024, intervalMs: 0 },
+      desktopRollupProofs(library.generation, configuration, build, local.store),
+      target => {
+        const key = desktopRollupPageKey(library.generation, configuration, target, local.store);
+        return key && desktopRollupReader(provider, target, join(f.directory, "pages"), key);
+      }
+    );
+    const sync = new AutomaticReplicaSync(
+      source,
+      provider,
+      1,
+      600000,
+      undefined,
+      undefined,
+      undefined,
+      context => maintenance.run(context)
+    );
+    try {
+      source.write(db => db.exec("INSERT INTO entries(title) VALUES('append')"));
+      await sync.start();
+      await sync.flush();
+      expect(sync.status.phase).toBe("idle");
+      const history = source.diagnostics
+        .snapshot()
+        .recent.find(event => event.step === "rollup-history");
+      if (!history) throw new Error("本轮归档没有通过核验并接纳");
+      if (checkPrune) {
+        expect(blockedPrune).toBe(true);
+        expect(deleted).toEqual([]);
+      }
+      return history;
+    } finally {
+      await sync.stop();
+      await provider.close();
+      source.close();
+      local.store.close();
+    }
+  };
+  expect(await run("first", "cloud")).toMatchObject({ mode: "full", count: 1 });
+  const previous = new Set(objects.keys());
+  downloads.clear();
+  verified.clear();
+  batches.length = 0;
+  const restarted = await run("first", "cloud");
+  expect(restarted).toMatchObject({ mode: "append", count: 1, reusedEvents: 1 });
+  expect(restarted.reusedPages).toBeGreaterThan(0);
+  expect(restarted.restoredPages).toBeGreaterThan(0);
+  const reused = [...verified].filter(name => previous.has(name));
+  expect(reused.length).toBeGreaterThan(0);
+  expect(reused.filter(name => downloads.has(name))).toEqual([]);
+  expect(restarted.verifiedLocalBytes).toBeGreaterThan(0);
+  const challenged = batches.flat();
+  // 隔离恢复和接纳分别核验同一页，不能共享响应。
+  expect(new Set(challenged.map(item => item.name)).size).toBeLessThan(challenged.length);
+  expect(new Set(challenged.map(item => item.nonce)).size).toBe(challenged.length);
+  expect(await run("upgrade", "cloud")).toMatchObject({ mode: "full", count: 3, reusedPages: 0 });
+  expect(await run("upgrade", "cloud")).toMatchObject({ mode: "append", reusedEvents: 3 });
+  expect(await run("upgrade", "other")).toMatchObject({ mode: "full", count: 5 });
+  f.unavailable(true);
+  expect(await run("upgrade", "other")).toMatchObject({
+    mode: "full",
+    count: 6,
+    verifiedLocalBytes: 0,
+  });
+  f.unavailable(false);
+  expect(await run("upgrade", "other")).toMatchObject({ mode: "full", count: 7 });
+  expect(await run("upgrade", "other")).toMatchObject({ mode: "append", reusedEvents: 7 });
+  await run("upgrade", "other", true);
+});
+
+it.each([
+  "并发提交",
+  "重放旧响应",
+  "丢失原件",
+  "移走本机缓存",
+  "anchor",
+  "profiles",
+  "frames",
+  "origins",
+  "metadata",
+] as const)("清单发布后遇到%s时只在远端证明和主库仍匹配时复用结果", async fault => {
+  const f = fixture();
+  const driver = new ReplicaDriver();
+  driver.db.exec(
+    "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);CREATE TABLE drafts(id INTEGER PRIMARY KEY,title TEXT)"
+  );
+  const policies = { entries: {}, drafts: { scope: "local" as const } };
+  const options = { protocolEpoch: 1, compatibleReadEpochs: [] };
+  const store = await ReplicaStore.open(
+    driver,
+    { source: "handoff", epoch: "epoch", actor: "writer" },
+    policies,
+    undefined,
+    undefined,
+    {},
+    options
+  );
+  const objects = new Map<string, Uint8Array>(),
+    before = new Map<string, string>();
+  let page = "",
+    interrupted = false,
+    returnedToDownload = false;
+  const provider = {
+    targetIdentity: "cloud",
+    async get(name: string) {
+      if (interrupted && name === page) returnedToDownload = true;
+      return objects.get(name)?.slice();
+    },
+    async putImmutable(name: string, bytes: Uint8Array) {
+      objects.set(name, Uint8Array.from(bytes));
+      if (name.includes("/rollups/manifests/")) {
+        const manifest = JSON.parse(new TextDecoder().decode(bytes)) as ReplicaRollupManifest;
+        const kind = manifest.parts.some(part => part.kind === fault) ? fault : "current";
+        const part = manifest.parts.find(p => p.kind === kind);
+        if (!part) throw new Error("缺少已核验的状态页");
+        page = replicaRollupObjectRoot(manifest) + "parts/" + part.hash + ".bin";
+      }
+    },
+    async list(prefix: string) {
+      return { names: [...objects.keys()].filter(name => name.startsWith(prefix)).sort() };
+    },
+    async proveObjects(challenges: readonly { name: string; nonce: string }[]) {
+      return challenges.map(({ name, nonce }) => {
+        if (name === page && !interrupted) {
+          interrupted = true;
+          if (fault === "并发提交")
+            store.write(db => db.exec("INSERT INTO drafts(title) VALUES('kept')"));
+          else if (fault === "移走本机缓存")
+            renameSync(join(f.directory, "pages"), join(f.directory, "detached"));
+          else if (fault !== "重放旧响应") objects.delete(name);
+          else {
+            const original = objects.get(name);
+            if (!original || !before.has(name)) throw new Error("缺少发布前的挑战结果");
+            original[0] ^= 1;
+            return before.get(name) ?? null;
+          }
+        }
+        const data = objects.get(name);
+        if (!data) return null;
+        const proof = createHash("sha256")
+          .update(`tau-object-v1\n${nonce}\n${name}\n`)
+          .update(data)
+          .digest("hex");
+        if (!page) before.set(name, proof);
+        return proof;
+      });
+    },
+  };
+  const maintenance = new ReplicaRollupMaintenance(
+    store,
+    provider,
+    1,
+    policies,
+    options,
+    check => openDesktopReplicaRollupSnapshot(store, policies, options, check),
+    { events: 1, bytes: 1024, intervalMs: 0 },
+    undefined,
+    target => desktopRollupReader(provider, target, join(f.directory, "pages"), randomBytes(32))
+  );
+  const sync = new AutomaticReplicaSync(store, provider, 1, 600000);
+  try {
+    store.write(db => db.exec("INSERT INTO entries(title) VALUES('original')"));
+    await sync.start();
+    await sync.maintain(context => maintenance.run(context));
+    expect(interrupted).toBe(true);
+    const history = store.diagnostics
+      .snapshot()
+      .recent.find(event => event.step === "rollup-history");
+    if (fault === "移走本机缓存") {
+      expect(returnedToDownload).toBe(false);
+      expect(history?.restoredPages).toBeGreaterThan(0);
+      expect(store.rollupReceipt({ requireFrameIndex: true })?.id).toMatch(/^[a-f0-9]{64}$/);
+    } else if (fault === "并发提交") {
+      expect(driver.db.prepare("SELECT title FROM drafts").all()).toEqual([{ title: "kept" }]);
+      expect(history).toMatchObject({ restoredPages: 0 });
+      expect(store.rollupReceipt({ requireFrameIndex: true })?.id).toMatch(/^[a-f0-9]{64}$/);
+    } else {
+      expect(returnedToDownload).toBe(true);
+      expect(store.rollupReceipt()).toBeUndefined();
+      // 普通收发也会发现刚发布的清单，不能用本机完整的原件代替云端确认。
+      await expect(sync.flush()).rejects.toThrow("REPLICA_ROLLUP_INVALID");
+      expect(store.rollupReceipt()).toBeUndefined();
+      const frames = store.frames();
+      expect(frames.length).toBeGreaterThan(0);
+      for (const frame of frames)
+        expect(objects.get(sync.eventsRoot + bytesHash(frame) + ".bin")).toEqual(
+          Uint8Array.from(frame)
+        );
+    }
+  } finally {
+    await sync.stop();
+    store.close();
+  }
+});
+
+it("可解密的滚动证明也必须认证内容、设备和资料库身份", () => {
+  const f = fixture();
+  const { store, database } = f.open();
+  const configuration = { source: "library", epoch: "epoch", actor: "writer" };
+  const pageDigest = randomBytes(32).toString("hex");
+  const proof = {
+    id: randomBytes(32).toString("hex"),
+    inputs: randomBytes(32).toString("hex"),
+    pages: JSON.stringify([{ digest: pageDigest }]),
+  };
+  const cache = (scope = configuration) =>
+    desktopRollupProofs(library.generation, scope, "build", store);
+  cache()?.save("cloud", proof);
+  expect(cache()?.read("cloud", proof.id)).toEqual(proof);
+  for (const change of [{ actor: "another" }, { source: "other" }, { epoch: "other" }])
+    expect(cache({ ...configuration, ...change })?.read("cloud", proof.id)).toBeUndefined();
+
+  // 用相同的系统加密器重新加密被改写的摘要，单靠解密成功不能接纳它。
+  const keys = database()
+    .prepare("SELECT key FROM secrets WHERE workspace=? AND plugin=?")
+    .pluck()
+    .all(workspace, owner) as string[];
+  const slot = keys.find(key => store.get(workspace, owner, key)?.includes(proof.inputs));
+  if (!slot) throw new Error("本机未保存归档证明");
+  const saved = store.get(workspace, owner, slot);
+  if (!saved) throw new Error("无法读回归档证明");
+  for (const digest of [proof.inputs, pageDigest]) {
+    store.set(workspace, owner, slot, saved.replace(digest, randomBytes(32).toString("hex")));
+    expect(cache()?.read("cloud", proof.id)).toBeUndefined();
+  }
+});
 
 it.each(["正常引用", "并发编辑", "并发恢复", "新增草稿"])(
   "旧表格正文只读检查允许另一连接写入并拒绝过期修复（%s）",

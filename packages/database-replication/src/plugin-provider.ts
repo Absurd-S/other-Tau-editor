@@ -1,6 +1,6 @@
 import { canonicalJson } from "@tau/db-schema/replication";
 import { createHash } from "./crypto";
-import type { ReplicaIndex, ReplicaTransferReceipt } from "./transfer-receipt";
+import type { ReplicaIndex, ReplicaIndexCursor } from "./transfer-receipt";
 import { isReplicaBytes } from "./bytes";
 import { bytesHash, ReplicaProviderCursorExpired } from "./transport";
 import type { ReplicaObjectProvider } from "./transport";
@@ -10,6 +10,8 @@ type Call = (
   method:
     | "fileExists"
     | "downloadFile"
+    | "proveObject"
+    | "proveObjects"
     | "listFiles"
     | "createFileIfAbsent"
     | "deleteObjects"
@@ -20,7 +22,11 @@ type Call = (
 export class PluginReplicaProvider implements ReplicaObjectProvider {
   #closed = false;
   #closing: Promise<void> | undefined;
+  readonly targetIdentity?: string;
   readonly index?: NonNullable<ReplicaObjectProvider["index"]>;
+  readonly pruneCursor?: ReplicaObjectProvider["pruneCursor"];
+  readonly proveObject?: ReplicaObjectProvider["proveObject"];
+  readonly proveObjects?: ReplicaObjectProvider["proveObjects"];
   readonly deleteObjects?: NonNullable<ReplicaObjectProvider["deleteObjects"]>;
   readonly changes?: NonNullable<ReplicaObjectProvider["changes"]>;
   readonly watch?: NonNullable<ReplicaObjectProvider["watch"]>;
@@ -43,19 +49,50 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
       Reflect.get(capabilities, "deleteObjects") === true
     )
       this.deleteObjects = names => this.remove(names);
+    if (target)
+      this.targetIdentity = createHash("sha256")
+        .update(canonicalJson([root, target.pluginId, target.config]))
+        .digest("hex");
     if (capabilities && typeof capabilities === "object") {
+      if (Reflect.get(capabilities, "proveObject") === true)
+        this.proveObject = async (name, nonce) => {
+          this.name(name);
+          if (!/^[a-f0-9]{64}$/.test(nonce)) throw new Error("同步对象挑战无效");
+          const proof = await this.request("proveObject", [name, nonce]);
+          return typeof proof === "string" && /^[a-f0-9]{64}$/.test(proof) ? proof : null;
+        };
+      if (Reflect.get(capabilities, "proveObjects") === true)
+        this.proveObjects = async challenges => {
+          if (!challenges.length || challenges.length > 16) throw new Error("同步对象挑战批次无效");
+          for (const { name, nonce } of challenges) {
+            this.name(name);
+            if (!/^[a-f0-9]{64}$/.test(nonce)) throw new Error("同步对象挑战无效");
+          }
+          const proofs = await this.request("proveObjects", [challenges]);
+          if (
+            !Array.isArray(proofs) ||
+            proofs.length !== challenges.length ||
+            proofs.some(
+              value =>
+                value !== null && (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))
+            )
+          )
+            return null;
+          return proofs;
+        };
       if (Reflect.get(capabilities, "listChanges") === true) {
         this.changes = (prefix, cursor) => this.changedObjects(prefix, cursor);
-        if (target) {
-          const identity = createHash("sha256")
-            .update(canonicalJson([root, target.pluginId, target.config]))
-            .digest("hex");
+        const identity = this.targetIdentity;
+        if (identity) {
+          const binding = (scope: string) =>
+            createHash("sha256").update(identity).update(scope).digest("hex");
           this.index = (scope, receipt, prefixes) =>
-            this.readIndex(
-              createHash("sha256").update(identity).update(scope).digest("hex"),
-              receipt,
-              prefixes
-            );
+            this.readIndex(binding(scope), receipt, prefixes);
+          if (this.deleteObjects)
+            this.pruneCursor = async (scope, receipt, names) => {
+              if (receipt.binding !== binding(scope)) return;
+              return this.matchPrune(receipt.cursor, names);
+            };
         }
       }
       if (Reflect.get(capabilities, "watch") === true && watcher)
@@ -215,9 +252,25 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
       resetRequired: Reflect.get(raw, "resetRequired") === true,
     };
   }
+  // 推送本身没有对象名。只有从原游标到末页恰好是本批删除，才能保留本轮恢复核验。
+  private async matchPrune(cursor: string, names: readonly string[]) {
+    const remaining = new Set(replicaDeletionNames(names));
+    const seen = new Set([cursor]);
+    while (remaining.size) {
+      const page = await this.changeBatch(cursor);
+      if (page.resetRequired || !page.entries.length || seen.has(page.cursor)) return;
+      for (const { path, type } of page.entries) {
+        if (type !== "delete" || !path.startsWith(this.root) || !remaining.delete(path)) return;
+      }
+      if (!page.hasMore) return remaining.size === 0 ? page.cursor : undefined;
+      cursor = page.cursor;
+      seen.add(cursor);
+    }
+  }
+
   private async readIndex(
     binding: string,
-    receipt?: ReplicaTransferReceipt,
+    receipt?: ReplicaIndexCursor,
     prefixes?: readonly string[]
   ): Promise<ReplicaIndex> {
     const started = Date.now();

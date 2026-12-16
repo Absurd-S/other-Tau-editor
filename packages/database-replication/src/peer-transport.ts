@@ -65,8 +65,9 @@ export class ReplicaPeerChannel {
     return { ...view, verified: view.verified && this.healthy };
   }
 
-  private async receive(names: readonly string[], interrupted?: () => boolean) {
+  private async receive(names: readonly string[], interrupted?: () => boolean | void) {
     for (let offset = 0; offset < names.length; offset += 128) {
+      if (interrupted?.()) return false;
       const batch = names.slice(offset, offset + 128).map(name => ({
         name,
         parts: name.startsWith(this.root)
@@ -144,7 +145,8 @@ export class ReplicaPeerChannel {
 
   async before(
     changes?: readonly string[],
-    deferOthers?: () => boolean
+    deferOthers?: () => boolean,
+    inspection?: { names: readonly string[]; check(): void }
   ): Promise<{
     publishedSequence: string;
     canPublish: boolean;
@@ -155,7 +157,9 @@ export class ReplicaPeerChannel {
     this.ownUnconfirmed = false;
     this.currentDigest = undefined;
     const names =
-      changes?.filter(name => name.startsWith(this.root)) ?? (await this.names(this.root));
+      changes?.filter(name => name.startsWith(this.root)) ??
+      inspection?.names ??
+      (await this.names(this.root));
     const listed = new Set(names);
     if (deferOthers && names.some(name => !name.startsWith(this.root + this.actorHash + "/"))) {
       // 退役记录按被退役设备归档。只有已确认的本机才能先传业务，完整目录到齐前不能签发水位或回收。
@@ -184,16 +188,26 @@ export class ReplicaPeerChannel {
               this.healthy = false;
               return;
             }
-            return this.confirm(Boolean(changes), listed);
+            const paused = new Error("设备核验等待下一轮");
+            try {
+              return await this.confirm(Boolean(changes), listed, () => {
+                if (deferOthers()) throw paused;
+              });
+            } catch (error) {
+              if (error !== paused) throw error;
+              this.healthy = false;
+              return;
+            }
           },
         };
       }
       await this.receive(names.filter(name => !name.startsWith(own)));
-    } else await this.receive(names);
-    return this.confirm(Boolean(changes), listed);
+    } else await this.receive(names, inspection?.check);
+    return this.confirm(Boolean(changes), listed, inspection?.check);
   }
 
-  private async confirm(changes: boolean, listed: ReadonlySet<string>) {
+  private async confirm(changes: boolean, listed: ReadonlySet<string>, check?: () => void) {
+    check?.();
     let retired = false;
     await this.endpoint.preparePeerHorizon?.("records");
     const records = await this.endpoint.peerRecords();
@@ -203,6 +217,7 @@ export class ReplicaPeerChannel {
         if (receipt.status === "known" && receipt.published === 1n) confirmed.add(receipt.digest);
     }
     for (const record of records) {
+      check?.();
       const digest = bytesHash(record);
       if (!confirmed.has(digest)) await this.publish(record, false, listed.has(this.name(record)));
       const value = decodeReplicaPeerRecord(record);
@@ -210,6 +225,7 @@ export class ReplicaPeerChannel {
         this.currentDigest = digest;
       retired ||= value.kind === "retirement" && value.actor === this.endpoint.configuration.actor;
     }
+    check?.();
     let current = (await this.view()).devices.find(device => device.current);
     if (retired || current?.state === "retired")
       throw new Error("REPLICA_DEVICE_RETIRED: 本机离线修改已保留，须重新加入");

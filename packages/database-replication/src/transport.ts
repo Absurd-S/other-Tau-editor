@@ -1,5 +1,5 @@
 import { frameLimit, receiveWindow } from "./receive-window";
-import type { ReplicaIndex, ReplicaTransferReceipt } from "./transfer-receipt";
+import type { ReplicaIndex, ReplicaIndexCursor, ReplicaTransferReceipt } from "./transfer-receipt";
 export type { ReplicaTransferReceipt } from "./transfer-receipt";
 export type {
   ReplicaCheckDetail,
@@ -69,6 +69,7 @@ import {
   scanReadableRollupNames,
   scanReplicaRollups,
 } from "./rollup-join";
+import { createHash } from "./crypto";
 import { receiveReplicaRollupPages } from "./rollup-receive";
 import { replicaRollupObjectRoot } from "./rollup-transfer";
 import {
@@ -86,17 +87,59 @@ export interface ReplicaObjectChanges {
   readonly cursor: string;
   readonly hasMore: boolean;
 }
+/** 重建页和续传缓存都只能提供候选正文，不能代替本次接纳的远端确认。 */
+async function confirmReplicaRollupCandidate(
+  provider: ReplicaObjectProvider,
+  name: string,
+  bytes: Uint8Array
+) {
+  if (!provider.proveObject) return false;
+  const nonce = Buffer.from(globalThis.crypto.getRandomValues(new Uint8Array(32))).toString("hex");
+  const digest = createHash("sha256")
+    .update(`tau-object-v1\n${nonce}\n${name}\n`)
+    .update(bytes)
+    .digest("hex");
+  try {
+    return (await provider.proveObject(name, nonce)) === digest;
+  } catch (error) {
+    if (
+      error instanceof ReplicaProviderSessionChanged ||
+      (error instanceof DOMException && error.name === "AbortError")
+    )
+      throw error;
+    return false;
+  }
+}
+
 export class ReplicaProviderCursorExpired extends Error {}
 export class ReplicaProviderSessionChanged extends Error {}
 export type ReplicaWatchState = "connected" | "reconnecting" | "disconnected" | "unsupported";
 export interface ReplicaObjectProvider {
+  /** 目标重绑后，等传输任务撤销旧轮次并清空水位再放行请求。 */
+  beginRound?(reset: () => Promise<void>): Promise<void>;
+  isCurrent?(): boolean;
+  /** 由宿主计算的实际存储目标摘要，只用于隔离本机缓存。 */
+  readonly targetIdentity?: string;
   /** 前缀仅限定游标重建时的基线列举。增量页仍须检查整个库的删除和规则变更。 */
   index?(
     scope: string,
-    receipt?: ReplicaTransferReceipt,
+    receipt?: ReplicaIndexCursor,
     prefixes?: readonly string[]
   ): Promise<ReplicaIndex | undefined>;
+  /** 只读核对原游标后的完整变更是否恰好等于本批裁剪。 */
+  pruneCursor?(
+    scope: string,
+    receipt: ReplicaIndexCursor,
+    names: readonly string[]
+  ): Promise<string | undefined>;
   getListed?(name: string): Promise<Uint8Array | undefined>;
+  /** 每次使用独立随机数，只接受由当前完整对象计算的响应。 */
+  proveObject?(name: string, nonce: string): Promise<string | null>;
+  proveObjects?(
+    challenges: readonly { name: string; nonce: string }[]
+  ): Promise<readonly (string | null)[] | null>;
+  /** 仅供本轮归档读取器准备一组待核验的页，不参与裁剪。 */
+  prepareRollup?(names: readonly string[]): Promise<void>;
   get(name: string): Promise<Uint8Array | undefined>;
   putImmutable(name: string, bytes: Uint8Array): Promise<void>;
   /** 已在存储端完成分页的提供方可一次交付完整目录。 */
@@ -175,8 +218,13 @@ export interface ReplicaDataScope {
   readonly profile: string;
 }
 export interface ReplicaMaintenanceContext {
+  /** 空闲整理按页借用主库，普通收发优先于下一页。 */
+  exclusive?<T>(operation: () => Promise<T>): Promise<T>;
+  readonly remoteWake?: number;
   readonly shouldYield?: () => boolean;
   readonly noRemoteCollection?: boolean;
+  /** 收齐删除回执后登记，逐件确认缺失后才能调用返回的确认函数。 */
+  trackPrune?(names: readonly string[]): (() => Promise<void>) | undefined;
   onDeletePermission?(forbidden: boolean): void;
   readonly onProgress?: ReplicaProgressListener;
   onRollupUpload?(bytes: number): void;
@@ -260,6 +308,11 @@ const pendingCapture = (error: unknown) =>
     error instanceof Error ? error.message : String(error)
   );
 
+interface RoundIndex extends ReplicaIndex {
+  /** 已核验基线之后的变化。仍按完整目录收发，不能凭目录进度确认检查点。 */
+  readonly changes?: readonly string[];
+}
+
 export class AutomaticReplicaSync {
   readonly #peers: ReplicaPeerChannel | undefined;
   #peerView: ReplicaPeerView | undefined;
@@ -287,18 +340,24 @@ export class AutomaticReplicaSync {
   #schemaHistoryUploaded = false;
   #rollupUnion: Readonly<Record<string, string>> | undefined;
   #rollupNames: string | undefined;
-  #rollupScan?: AsyncGenerator<void | "events", void>;
+  #rollupScan?: {
+    readonly pages: AsyncGenerator<void | "events", void>;
+    readonly cursor?: string;
+  };
   #rollupCache = new Map<string, Uint8Array>();
   #rollupCacheBytes = 0;
   #receivingCursor?: string;
   #receivingCoverage?: Readonly<Record<string, string>>;
   #rollupArchive: ReplicaRollupWitness | undefined;
-  #rollupPending: ReplicaRollupWitness | undefined;
+  #rollupPending = false;
+  #recheckArchive = false;
   #providerGeneration = 0;
   #deleteForbidden = false;
   #waitingForPreparation = false;
   #backlog: ReplicaBacklog | undefined;
   #receipt?: ReplicaTransferReceipt;
+  #discovery?: ReplicaIndex;
+  #skippedRollup = false;
   #collectionSeen?: boolean;
   #savedReceipt?: ReplicaTransferReceipt;
   #restoreReceipt = true;
@@ -310,6 +369,13 @@ export class AutomaticReplicaSync {
   #task: Promise<void> | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #maintenancePending = false;
+  #idleMaintenance?: Promise<void>;
+  #interruptIdleWait?: () => void;
+  #maintenanceStep?: Promise<unknown>;
+  #pendingPrune?: { receipt: ReplicaIndexCursor; names: readonly string[] };
+  #maintenanceGeneration = 0;
+  #maintenanceInterrupt = 0;
+  #maintenanceRebind?: number;
   #configuration: ReplicaSyncConfiguration;
   #pollOverride: number | undefined;
   #failures = 0;
@@ -457,6 +523,8 @@ export class AutomaticReplicaSync {
     this.#configuration = readReplicaSyncConfiguration(value);
     this.#pollOverride = undefined;
     if (!value.autoSyncEnabled) {
+      this.#maintenanceGeneration++;
+      this.#maintenancePending = false;
       this.#localQueuedAt = this.#pushQueuedAt = undefined;
       clearTimeout(this.#localTimer);
       this.#localTimer = undefined;
@@ -665,6 +733,138 @@ export class AutomaticReplicaSync {
         return name;
       },
     };
+  }
+  private startIdleMaintenance(): void {
+    if (this.#idleMaintenance || !this.maintenance) return;
+    const run = this.maintenance;
+    const context = this.maintenanceContext();
+    const generation = this.#maintenanceGeneration;
+    const interrupt = this.#maintenanceInterrupt;
+    let wake = this.#remoteWake;
+    const check = () => {
+      context.check();
+      if (generation !== this.#maintenanceGeneration)
+        throw new DOMException("空闲整理已撤销", "AbortError");
+    };
+    const interrupted = new Promise<void>(resolve => {
+      this.#interruptIdleWait = resolve;
+    });
+    const waitForForeground = (task: Promise<void>) =>
+      Promise.race([task.catch(() => undefined), interrupted]).then(check);
+    const exclusive = async <T>(operation: () => Promise<T>): Promise<T> => {
+      while (this.#task) await waitForForeground(this.#task);
+      check();
+      if (this.#status.phase !== "idle") throw new DOMException("资料库尚未结清", "AbortError");
+      const step = Promise.resolve().then(() => {
+        check();
+        return operation();
+      });
+      this.#maintenanceStep = step;
+      try {
+        return await step;
+      } finally {
+        this.#maintenanceStep = undefined;
+      }
+    };
+    const shouldYield = () =>
+      this.#maintenanceInterrupt !== interrupt ||
+      this.#remoteWake !== wake ||
+      this.#pendingLocal ||
+      !this.#running;
+    const started = Date.now();
+    this.#idleMaintenance = Promise.resolve()
+      .then(async () => {
+        while (this.#task) await waitForForeground(this.#task);
+        check();
+        if (shouldYield() || this.#status.phase !== "idle") return;
+        await run({
+          generation: context.generation,
+          remoteWake: this.#remoteWake,
+          dataRoot: context.dataRoot,
+          eventRoots: context.eventRoots,
+          rollupUnion: context.rollupUnion,
+          onDeletePermission: forbidden => {
+            check();
+            context.onDeletePermission?.(forbidden);
+            if (!this.#task) this.statusChanged(this.#status);
+          },
+          check,
+          shouldYield,
+          exclusive,
+          trackPrune: names => {
+            check();
+            const receipt = this.#receipt;
+            if (!receipt || !this.provider.pruneCursor || this.#discovery) return;
+            const target = this.provider.targetIdentity;
+            const batch = { receipt, names };
+            this.#pendingPrune = batch;
+            return async () => {
+              check();
+              const observed = this.#remoteWake;
+              const cursor = await this.provider.pruneCursor?.(this.indexScope(), receipt, names);
+              await exclusive(async () => {
+                check();
+                if (
+                  this.provider.isCurrent?.() === false ||
+                  this.provider.targetIdentity !== target
+                )
+                  throw new ReplicaProviderSessionChanged("裁剪期间提供方已改变");
+                if (
+                  !cursor ||
+                  cursor === receipt.cursor ||
+                  this.#pendingPrune !== batch ||
+                  this.#receipt?.binding !== receipt.binding ||
+                  this.#receipt.cursor !== receipt.cursor ||
+                  this.#rollupScan ||
+                  this.#discovery
+                )
+                  throw new DOMException("裁剪期间远端目录已变化", "AbortError");
+                // 只移动本会话的读取位置。耐久游标仍由下一轮正常收发确认。
+                this.#receipt = { ...this.#receipt, cursor };
+                this.#pendingPrune = undefined;
+                wake = observed;
+              });
+            };
+          },
+          peers: async () => {
+            check();
+            const names = await this.names(this.libraryRoot + "peers/");
+            return exclusive(async () => {
+              const checkPeers = () => {
+                check();
+                if (shouldYield()) throw new DOMException("设备核验已让出", "AbortError");
+              };
+              if (!this.#peers) throw new Error("REPLICA_PEER_UNAVAILABLE");
+              checkPeers();
+              await this.#peers.before(undefined, undefined, { names, check: checkPeers });
+              check();
+              return this.#peers.view();
+            });
+          },
+        });
+      })
+      .catch(error => {
+        if (error instanceof ReplicaProviderSessionChanged) {
+          if (this.#running && this.#providerGeneration === context.generation) {
+            // 游标归收发任务所有，后台不能重置另一轮正在使用的游标。
+            this.#maintenanceRebind = context.generation;
+            this.schedule("connected");
+          }
+        } else if (!(error instanceof DOMException && error.name === "AbortError"))
+          this.diagnostics.changed("transport", "unconfirmed", {}, error);
+      })
+      .finally(() => {
+        this.#idleMaintenance = undefined;
+        this.#interruptIdleWait = undefined;
+        if (this.#pendingPrune) {
+          // 回读或日志不完整，重走原游标的正常删除处理。
+          this.#pendingPrune = undefined;
+          this.schedule("push");
+        }
+        const durationMs = Date.now() - started;
+        if (durationMs >= 500)
+          this.diagnostics.emit("transport", "summary", { step: "maintenance", durationMs });
+      });
   }
   async maintain<T>(operation: (context: ReplicaMaintenanceContext) => Promise<T>): Promise<T> {
     const context = this.maintenanceContext();
@@ -952,6 +1152,9 @@ export class AutomaticReplicaSync {
     clearTimeout(this.#localTimer);
     this.#localTimer = undefined;
     this.#dirty = true;
+    // 空轮询不撤销副本，推送由 remoteWake 独立追踪，便于核对本机裁剪回推。
+    if (trigger !== "poll" && trigger !== "follow-up" && trigger !== "push")
+      this.#maintenanceInterrupt++;
     if (this.#trigger !== "manual") this.#trigger = trigger;
     if (trigger === "manual" && this.#quietCheck) {
       this.#quietCheck = false;
@@ -960,8 +1163,8 @@ export class AutomaticReplicaSync {
     if (!this.#task)
       this.#task = (async () => {
         this.#rebuiltCursors.clear();
-        // 先发布共享任务，避免状态监听器同步重入时启动第二个 pump。
-        await Promise.resolve();
+        // 只等正在提交的维护步骤，独立副本的生成和完整回放不占用收发任务。
+        await this.#maintenanceStep?.catch(() => undefined);
         do {
           const lifecycle = this.#lifecycleGeneration;
           await this.pump();
@@ -1015,6 +1218,15 @@ export class AutomaticReplicaSync {
     try {
       while (this.#running && this.#dirty) {
         this.#dirty = false;
+        await this.provider.beginRound?.(async () => {
+          this.resetBinding();
+          // 后台可能正等本轮让出主库，先唤醒它退出，不能相互等待。
+          this.#interruptIdleWait?.();
+          await this.#idleMaintenance;
+        });
+        if (!this.#running) return;
+        if (this.#maintenanceRebind === this.#providerGeneration) this.resetBinding();
+        this.#maintenanceRebind = undefined;
         const started = Date.now();
         const timing = this.newTiming();
         this.#timing = timing;
@@ -1073,7 +1285,7 @@ export class AutomaticReplicaSync {
           roundError = error instanceof Error ? error : new Error(String(error));
           if (error instanceof ReplicaProviderSessionChanged) {
             this.diagnostics.emit("transport", "session-reset");
-            this.resetTransfers(true);
+            this.resetBinding();
             if (!rebound) {
               rebound = true;
               willRebind = true;
@@ -1192,6 +1404,7 @@ export class AutomaticReplicaSync {
     this.#recentRounds = [summary, ...this.#recentRounds].slice(0, 6);
   }
   private transferred(kind: PayloadKind, direction: "upload" | "download", bytes: number) {
+    if (this.#idleMaintenance) this.#maintenanceInterrupt++;
     const stats = this.#transfers.get(kind) ?? { uploadBytes: 0, downloadBytes: 0, count: 0 };
     stats.count++;
     if (direction === "upload") stats.uploadBytes += bytes;
@@ -1205,8 +1418,13 @@ export class AutomaticReplicaSync {
       this.#roundStages.add("syncing-resources");
     }
   }
+  private resetBinding(): void {
+    this.#recheckArchive = true;
+    this.resetTransfers(true);
+  }
   private rebuildCursor(reason: ReplicaIndex["rebuild"] | "frames" | "changes"): void {
-    this.resetTransfers(reason !== "changes");
+    if (reason === "binding") this.resetBinding();
+    else this.resetTransfers(reason !== "changes");
     // 切换空间后补发规则会再建一次基线，同一原因连续重置才交给退避。
     if (this.#rebuiltCursors.has(reason))
       throw new ReplicaProviderCursorExpired("同步变更游标连续失效");
@@ -1215,6 +1433,9 @@ export class AutomaticReplicaSync {
   }
   private resetTransfers(providerChanged = false): void {
     this.#receipt = undefined;
+    this.#pendingPrune = undefined;
+    this.#discovery = undefined;
+    this.#skippedRollup = false;
     this.#collectionSeen = undefined;
     this.#restoreReceipt = false;
     this.#providerGeneration++;
@@ -1235,7 +1456,7 @@ export class AutomaticReplicaSync {
     this.#rollupNames = undefined;
     this.#rollupUnion = undefined;
     this.#rollupArchive = undefined;
-    this.#rollupPending = undefined;
+    this.#rollupPending = false;
   }
   // 只统计新增对象和接收所需的载荷，排除列目录、存在性探测和上传后回读。
   private payloadProvider(
@@ -1366,7 +1587,16 @@ export class AutomaticReplicaSync {
     )
       throw new Error("REPLICA_DATA_SCOPE_CONFLICT: 远端原数据命名空间不同，原队列保留");
   }
-  private async remoteIndex(): Promise<ReplicaIndex | undefined> {
+  private indexScope() {
+    return canonicalJson([
+      this.endpoint.configuration.actor,
+      this.eventsRoot,
+      this.dataScope,
+      this.schemaRevision,
+      this.endpoint.profile.hash,
+    ]);
+  }
+  private async remoteIndex(): Promise<RoundIndex | undefined> {
     if (
       !this.provider.index ||
       !this.endpoint.transferReceipt ||
@@ -1379,20 +1609,14 @@ export class AutomaticReplicaSync {
       this.#savedReceipt = this.#receipt;
       this.#restoreReceipt = false;
     }
-    const scope = canonicalJson([
-      this.endpoint.configuration.actor,
-      this.eventsRoot,
-      this.dataScope,
-      this.schemaRevision,
-      this.endpoint.profile.hash,
-    ]);
+    const scope = this.indexScope();
     const prefixes = [
       this.eventsRoot,
       this.libraryRoot + "resources/gc/",
       this.libraryRoot + "facts/gc/",
       this.rollupRoot() + "manifests/",
     ];
-    const read = async (receipt?: ReplicaTransferReceipt, changedSchema = false) => {
+    const read = async (receipt?: ReplicaIndexCursor, changedSchema = false) => {
       const started = Date.now();
       const result = await this.provider.index!(scope, receipt, prefixes);
       const durationMs = Date.now() - started;
@@ -1413,9 +1637,22 @@ export class AutomaticReplicaSync {
         });
       return result;
     };
-    let index = await read(this.#receipt);
+    const discovery = this.#discovery;
+    const cursor = discovery ?? this.#receipt;
+    const batch = this.#pendingPrune;
+    // 缺失回读可能尚在进行。前台照常收发，但不能抢先提交本批删除后的游标。
+    if (
+      batch &&
+      cursor &&
+      !discovery &&
+      cursor.binding === batch.receipt.binding &&
+      cursor.cursor === batch.receipt.cursor &&
+      (await this.provider.pruneCursor?.(scope, cursor, batch.names))
+    )
+      return { binding: cursor.binding, cursor: cursor.cursor, names: [], baseline: false };
+    let index = await read(cursor);
     if (!index) {
-      this.#receipt = undefined;
+      if (cursor) this.resetBinding();
       return;
     }
     if (
@@ -1433,7 +1670,15 @@ export class AutomaticReplicaSync {
       if (!index?.baseline) throw new Error("复制提供方未能重新确认基线");
     }
     if (index.baseline) {
-      if (this.#receipt) this.rebuildCursor(index.rebuild);
+      if (cursor) this.rebuildCursor(index.rebuild);
+    } else if (discovery) {
+      if (discovery.binding !== index.binding) throw new Error("同步提供方身份不匹配");
+      // 固定在首次列举之前，续页失败、未收齐的组和并发清单都能再次发现。
+      return {
+        ...discovery,
+        names: [...new Set([...discovery.names, ...index.names])],
+        changes: index.names,
+      };
     } else {
       if (this.#receipt?.binding !== index.binding) throw new Error("同步提供方身份不匹配");
       this.#frameCursor = this.#receipt.frameCursor;
@@ -1532,7 +1777,7 @@ export class AutomaticReplicaSync {
     const wakeAtList = this.#remoteWake;
     this.#activePhase = "transport";
     this.#listing = true;
-    let index: ReplicaIndex | undefined;
+    let index: RoundIndex | undefined;
     try {
       if (!this.#captureFailure) {
         this.progress({ stage: "checking-remote", detail: "list-remote" });
@@ -1602,7 +1847,7 @@ export class AutomaticReplicaSync {
         failed: preparation.failed.length,
       });
     this.#activePhase = "transport";
-    if (!index || index.baseline) {
+    if (!index || (index.baseline && !index.changes)) {
       this.progress({ stage: "checking-remote", detail: "schema" });
       await this.observe("schema-check", () => this.checkSchema());
     }
@@ -1626,14 +1871,18 @@ export class AutomaticReplicaSync {
     );
     if (recovered && this.#replayError) this.#retryAt = undefined;
     if (this.#peers) this.progress({ stage: "checking-remote", detail: "peers" });
+    const interrupted = () =>
+      !this.#running ||
+      this.#localQueuedAt !== undefined ||
+      this.#remoteWake !== wakeAtList ||
+      this.#trigger === "manual";
     const peerRound = await this.observe("peer-before", () =>
-      this.#peers?.before(
-        index && !index.baseline ? index.names : undefined,
-        () => !this.#running || this.#localQueuedAt !== undefined || this.#remoteWake !== wakeAtList
-      )
+      this.#peers?.before(index?.baseline ? index.changes : index?.names, interrupted)
     );
     this.#waitingForPreparation ||= peerRound?.canPublish === false;
     let rollupReady = true;
+    // 续页时列举范围已固定，只能确认开始扫描时的游标，后到的清单留给下一轮。
+    const scannedCursor = this.#rollupScan?.cursor ?? index?.cursor;
     if (
       peerRound?.canPublish !== false &&
       (!index ||
@@ -1645,7 +1894,20 @@ export class AutomaticReplicaSync {
     ) {
       try {
         this.progress({ stage: "checking-remote", detail: "rollups" });
-        await this.observe("rollup-read", () => this.receiveRollups(local));
+        const urgent =
+          interrupted() ||
+          local ||
+          this.#activeTrigger === "push" ||
+          this.#activeTrigger === "manual";
+        // 覆盖范围已知后可先收普通事件。连续编辑仍让快照至少每隔一轮推进一页。
+        if (this.#rollupScan && this.#receivingCoverage && urgent && !this.#skippedRollup) {
+          this.#skippedRollup = true;
+        } else {
+          this.#skippedRollup = false;
+          await this.observe("rollup-read", () =>
+            this.receiveRollups(local || interrupted(), index?.cursor)
+          );
+        }
         if (this.#rollupScan && this.#receivingCoverage) this.#dirty = true;
       } catch (error) {
         if (!(error instanceof ReplicaFieldWaiting)) throw error;
@@ -1934,9 +2196,21 @@ export class AutomaticReplicaSync {
       }
       peerRound.complete = finished.complete;
     }
+    if (
+      index?.baseline &&
+      !index.changes &&
+      this.#rollupScan &&
+      peerRound?.complete !== false &&
+      peerRound?.canPublish !== false &&
+      index.names.length <= 32_768 &&
+      index.names.reduce((size, name) => size + name.length, 0) <= 4 * 1024 * 1024
+    ) {
+      this.#discovery = index;
+    }
     // 发布组未封口、成员尚未到齐或已有下一轮时，暂不发布中间水位，也不授予回收资格。
     const deferWatermark =
-      !maintenance && (this.#dirty || this.#waitingForPreparation || this.#backlog.waiting);
+      (this.#recheckArchive && (!!this.#rollupScan || !rollupReady)) ||
+      (!maintenance && (this.#dirty || this.#waitingForPreparation || this.#backlog.waiting));
     const peers = this.#peers;
     if (peers && fieldsReady)
       this.#peerView = await this.observe("peer-after", async () =>
@@ -1949,6 +2223,7 @@ export class AutomaticReplicaSync {
       );
     const receipt =
       index &&
+      rollupReady &&
       fieldsReady &&
       !this.#rollupScan &&
       this.#checkpointUploaded &&
@@ -1957,13 +2232,13 @@ export class AutomaticReplicaSync {
       peerRound?.complete !== false
         ? {
             binding: index.binding,
-            cursor: index.cursor,
+            cursor: scannedCursor ?? index.cursor,
             frameCursor: this.#frameCursor,
             maintenance,
           }
         : undefined;
     // 基线目录可能已过时；先用原游标追平并发改动，再开始附件和维护。
-    if (receipt && index?.baseline) this.#dirty = true;
+    if (receipt && (index?.baseline || receipt.cursor !== index?.cursor)) this.#dirty = true;
     const runResources = !this.#dirty;
     if (runResources && this.syncResources)
       await this.observe("resource-sync", () => this.drainResources());
@@ -1988,6 +2263,7 @@ export class AutomaticReplicaSync {
         this.#savedReceipt = receipt;
       }
       this.#receipt = receipt;
+      this.#discovery = undefined;
     }
     if (
       this.#running &&
@@ -2008,7 +2284,14 @@ export class AutomaticReplicaSync {
           this.#roundUploaded > 0 ||
           this.#roundDownloaded > 0 ||
           this.#roundAttachmentChunks > 0);
-      if (this.#maintenancePending) return;
+      if (this.maintenanceSchedule === "idle") {
+        if (
+          !this.#maintenancePending &&
+          (this.#configuration.autoSyncEnabled || this.#activeTrigger === "manual")
+        )
+          this.startIdleMaintenance();
+        return;
+      }
       await this.observe("maintenance", () =>
         this.maintenance?.({ ...this.maintenanceContext(), shouldYield: () => this.#dirty })
       );
@@ -2123,7 +2406,7 @@ export class AutomaticReplicaSync {
       this.#schemas.add(name);
     }
   }
-  private async receiveRollups(local: boolean): Promise<void> {
+  private async receiveRollups(local: boolean, cursor?: string): Promise<void> {
     const endpoint = this.endpoint;
     if (
       endpoint.protocolEpoch === undefined ||
@@ -2134,14 +2417,17 @@ export class AutomaticReplicaSync {
       !endpoint.archivedEncodings
     )
       return;
-    this.#rollupScan ??= this.discoverRollups(
-      endpoint as ReplicaEndpoint & ReplicaRollupEndpoint,
-      endpoint.protocolEpoch
-    );
+    this.#rollupScan ??= {
+      cursor,
+      pages: this.discoverRollups(
+        endpoint as ReplicaEndpoint & ReplicaRollupEndpoint,
+        endpoint.protocolEpoch
+      ),
+    };
     try {
       // 先收发普通事件，静默续传共用本轮检查。推送、本机提交或手动请求到达时逐页让出。
       for (let operations = 0; operations < 16; operations++) {
-        const step = await this.#rollupScan.next();
+        const step = await this.#rollupScan.pages.next();
         if (step.done) {
           this.#rollupScan = undefined;
           this.#receivingCoverage = undefined;
@@ -2170,11 +2456,19 @@ export class AutomaticReplicaSync {
     endpoint: ReplicaEndpoint & ReplicaRollupEndpoint,
     protocolEpoch: number
   ): AsyncGenerator<void | "events", void> {
+    const target = this.provider.targetIdentity;
+    const generation = this.#providerGeneration;
     const check = () => {
       if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
+      if (
+        generation !== this.#providerGeneration ||
+        this.provider.isCurrent?.() === false ||
+        this.provider.targetIdentity !== target
+      )
+        throw new ReplicaProviderSessionChanged("滚动接纳期间提供方已改变");
     };
     const scope = { ...endpoint.configuration, protocolEpoch };
-    if (!this.#rollupArchive && this.#rollupNames === undefined) {
+    if (!this.#recheckArchive && !this.#rollupArchive && this.#rollupNames === undefined) {
       const receipt = await endpoint.rollupReceipt();
       if (receipt) {
         const name = `${replicaRollupObjectRoot(scope)}manifests/${receipt.id}.json`;
@@ -2189,55 +2483,44 @@ export class AutomaticReplicaSync {
       endpoint.compatibleReadEpochs
     );
     const stamp = bytesHash(Buffer.from(canonicalJson(names)));
-    if (stamp === this.#rollupNames) {
-      if (this.#rollupPending) {
-        try {
-          await this.endpoint.reconcileRemote?.({ retryFailed: true });
-          await endpoint.preparePeerHorizon?.();
-          check();
-          await endpoint.adoptRollup({
-            witness: this.#rollupPending,
-            schemaRevision: this.schemaRevision,
-          });
-          this.#rollupPending = undefined;
-        } catch (error) {
-          if (
-            !(error instanceof Error) ||
-            (!error.message.startsWith("REPLICA_ROLLUP_WAITING") &&
-              !error.message.startsWith("REPLICA_PLAN_STALE"))
-          )
-            throw error;
-        }
-      }
-      return;
-    }
+    // 等待本机水位的旧见证不能跨轮授权接纳，重试仍须核对远端材料。
+    if (stamp === this.#rollupNames && !this.#rollupPending) return;
     const baseline = await (endpoint.publicationCheckpointSource?.() ??
       endpoint.checkpointSource());
     let union: Readonly<Record<string, string>> | undefined;
     let witnesses: readonly string[] = [];
     const provider = this.payloadProvider("rollup", true);
+    const confirm = this.provider.proveObject
+      ? (name: string, bytes: Uint8Array) =>
+          confirmReplicaRollupCandidate(this.provider, name, bytes)
+      : undefined;
     const slots = new Map<string, string>();
     const cache = this.resumePages;
-    provider.get = cachedReplicaJoinRead(provider.get, {
-      read: async hash => {
-        const slot = slots.get(hash);
-        return (
-          this.#rollupCache.get(hash) ??
-          (slot && cache ? cache.read(slot, 4 * 1024 * 1024) : undefined)
-        );
-      },
-      write: async (hash, bytes) => {
-        if (
-          !this.#rollupCache.has(hash) &&
-          this.#rollupCacheBytes + bytes.length <= 24 * 1024 * 1024
-        ) {
-          this.#rollupCache.set(hash, bytes);
-          this.#rollupCacheBytes += bytes.length;
-        }
-        const slot = slots.get(hash);
-        if (slot && cache && bytes.length <= 4 * 1024 * 1024) await cache.write(slot, bytes);
-      },
-    });
+    if (confirm)
+      provider.get = cachedReplicaJoinRead(
+        provider.get,
+        {
+          read: async hash => {
+            const slot = slots.get(hash);
+            return (
+              this.#rollupCache.get(hash) ??
+              (slot && cache ? cache.read(slot, 4 * 1024 * 1024) : undefined)
+            );
+          },
+          write: async (hash, bytes) => {
+            if (
+              !this.#rollupCache.has(hash) &&
+              this.#rollupCacheBytes + bytes.length <= 24 * 1024 * 1024
+            ) {
+              this.#rollupCache.set(hash, bytes);
+              this.#rollupCacheBytes += bytes.length;
+            }
+            const slot = slots.get(hash);
+            if (slot && cache && bytes.length <= 4 * 1024 * 1024) await cache.write(slot, bytes);
+          },
+        },
+        confirm
+      );
     const rollup = yield* scanReplicaRollups(provider, names, {
       ...scope,
       profile: endpoint.profile.hash,
@@ -2253,7 +2536,7 @@ export class AutomaticReplicaSync {
     const revision = this.schemaRevision;
     const receive = (material: NonNullable<typeof rollup>) => {
       // 固定槽限制中断后遗留的磁盘用量，命中仍须按本轮云端清单核对摘要。
-      if (cache && !union) {
+      if (cache && confirm && !union) {
         for (const part of material.manifest.parts) {
           if (slots.size >= 32) break;
           if (part.kind === "frames" && part.bytes <= 4 * 1024 * 1024 && !slots.has(part.hash))
@@ -2265,7 +2548,7 @@ export class AutomaticReplicaSync {
         material,
         revision,
         check,
-        union ? undefined : { provider, progress }
+        union ? undefined : { provider, progress, confirm }
       );
     };
     // 两侧的原事件可能已分别裁剪，只能从各水位的滚动原包补齐并集。
@@ -2281,6 +2564,14 @@ export class AutomaticReplicaSync {
       const restored = yield* receive(material);
       this.#rollupArchive = restored.witness;
     }
+    // 同名清单和旧目标上的接纳回执都不能证明新目标具备恢复原件。
+    if (this.#recheckArchive && rollup && (await endpoint.rollupReceipt())?.id === rollup.id) {
+      if (!rollup.confirmRemote) throw new Error("REPLICA_ROLLUP_INVALID: 缺少远端核验");
+      yield* rollup.confirmRemote(check, true);
+      const frames = rollup.parts("frames", { check })[Symbol.asyncIterator]();
+      while (!(await frames.next()).done) yield;
+      check();
+    }
     // 同代升级不改变已接纳的原包。旧规则回执仍不能作为当前规则的裁剪依据。
     const receipt = rollup && (await endpoint.rollupReceipt({ requireFrameIndex: true }));
     const received = !rollup
@@ -2291,12 +2582,12 @@ export class AutomaticReplicaSync {
     if (received?.adopted && cache && slots.size) await cache.clear().catch(() => undefined);
     if (!witnesses.length) this.#rollupArchive = received?.witness;
     this.#rollupPending =
-      received &&
+      !!received &&
       !received.adopted &&
       rollup?.manifest.protocolEpoch === protocolEpoch &&
-      rollup?.manifest.current.profile === endpoint.profile.hash
-        ? received.witness
-        : undefined;
+      rollup?.manifest.current.profile === endpoint.profile.hash;
+    check();
+    this.#recheckArchive = false;
     this.#rollupNames = stamp;
     this.#rollupUnion =
       union ??
@@ -2551,8 +2842,13 @@ export class AutomaticReplicaSync {
     this.#stopWatch?.();
     this.#stopWatch = undefined;
     this.#watchState = "unsupported";
-    await this.#task;
+    try {
+      await this.#task;
+    } finally {
+      await this.#idleMaintenance;
+    }
     await this.#preparingLocal;
+    this.#discovery = undefined;
     await this.#extraRead;
     this.statusChanged({ phase: "stopped" });
   }

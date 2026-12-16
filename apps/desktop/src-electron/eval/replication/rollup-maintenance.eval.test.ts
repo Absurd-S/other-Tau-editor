@@ -1,6 +1,12 @@
+import { PluginReplicaProvider } from "@tau/database-replication/plugin-provider";
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
 import { importReplicaRollup } from "@tau/database-replication/rollup-import";
-import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
+import {
+  buildVerifiedReplicaRollup,
+  ReplicaRollupMaintenance,
+  type RollupVerification,
+} from "@tau/database-replication/rollup-maintenance";
+import { receiveReplicaRollup } from "@tau/database-replication/rollup-receive";
 import { prepareReplicaRollupSource } from "@tau/database-replication/rollup-state";
 import {
   publishReplicaRollup,
@@ -8,7 +14,11 @@ import {
   type ReplicaRollupManifest,
 } from "@tau/database-replication/rollup-transfer";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
+import {
+  AutomaticReplicaSync,
+  bytesHash,
+  libraryObjectRoot,
+} from "@tau/database-replication/transport";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { canonicalJson, wrapReplicaPublicationFrame } from "@tau/db-schema/replication";
 import replicaMetadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
@@ -197,7 +207,33 @@ it("桌面自动滚动先验证完整恢复，慢移动端确认后才裁剪；�
       );
     try {
       await cold.start();
+      // 无可裁剪对象时仅推迟重查，远端唤醒和兜底期限都必须重新核验设备。
+      vi.useFakeTimers({ toFake: ["Date"] });
+      let inspected = 0;
+      const inspect = (remoteWake: number) =>
+        cold.maintain(context =>
+          reopenedMaintenance.run({
+            ...context,
+            remoteWake,
+            peers: async () => {
+              inspected++;
+              return context.peers();
+            },
+          })
+        );
+      await inspect(0);
+      const first = inspected;
+      expect(first).toBeGreaterThan(0);
+      await inspect(0);
+      expect(inspected).toBe(first);
+      await inspect(1);
+      expect(inspected).toBeGreaterThan(first);
+      const afterWake = inspected;
+      vi.advanceTimersByTime(3_600_000);
+      await inspect(1);
+      expect(inspected).toBeGreaterThan(afterWake);
     } finally {
+      vi.useRealTimers();
       await cold.stop();
     }
     expect(snapshots.length).toBe(beforeCold);
@@ -262,6 +298,197 @@ it("桌面自动滚动先验证完整恢复，慢移动端确认后才裁剪；�
   }
 });
 
+// 服务会把删除推送给发起端，曾导致同一归档每删一批就重新在空库恢复。
+it.each([
+  "自身删除",
+  "夹带归档删除",
+  "变更游标过期",
+  "删除回执缺项",
+  "删除后原件仍在",
+  "旧服务无变更日志",
+] as const)("空闲裁剪遇到%s时按变更日志区分回推与失效", async mode => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const driver = new ReplicaDriver();
+  driver.db.exec(
+    "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT); INSERT INTO entries(title) VALUES('baseline')"
+  );
+  const config = { source: "prune-wake", epoch: "epoch", actor: "writer" };
+  const policies = { entries: {} },
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] };
+  const store = await ReplicaStore.open(
+    driver,
+    config,
+    policies,
+    undefined,
+    undefined,
+    {},
+    options
+  );
+  const objects = new Map<string, Uint8Array>();
+  const changes: { path: string; type: "put" | "delete" }[] = [];
+  const batches: string[][] = [];
+  const release = Promise.withResolvers<void>();
+  let verifying = false,
+    checkedDuringReadback = false;
+  let wake = () => undefined as void,
+    snapshots = 0,
+    finished = 0;
+  const provider = new ReplicaProviderSession(
+    async () =>
+      new PluginReplicaProvider(
+        libraryObjectRoot(config.source, config.epoch),
+        async (method, args) => {
+          const path = args[0] as string;
+          if (method === "listFiles")
+            return [...objects.keys()].filter(key => key.startsWith(path)).map(path => ({ path }));
+          if (method === "listChanges") {
+            if (verifying) checkedDuringReadback = true;
+            const start = path === undefined ? changes.length : Number(path);
+            if (mode === "变更游标过期" && batches.length && start < changes.length)
+              return { changes: [], cursor: String(changes.length), resetRequired: true };
+            const end = Math.min(changes.length, start + 60);
+            return {
+              changes: changes.slice(start, end),
+              cursor: String(end),
+              hasMore: end < changes.length,
+            };
+          }
+          if (method === "createFileIfAbsent") {
+            if (objects.has(path)) return false;
+            objects.set(path, (args[1] as Uint8Array).slice());
+            changes.push({ path, type: "put" });
+            return true;
+          }
+          if (method === "fileExists") {
+            if (mode === "自身删除" && path === batches[0]?.[0]) {
+              verifying = true;
+              await release.promise;
+              verifying = false;
+            }
+            return objects.has(path);
+          }
+          if (method === "downloadFile") return objects.get(path)?.slice();
+          if (method === "deleteObjects") {
+            const deleted = args[0] as string[];
+            batches.push(deleted);
+            for (const key of deleted) {
+              if (mode !== "删除后原件仍在" || key !== deleted[0]) objects.delete(key);
+              changes.push({ path: key, type: "delete" });
+            }
+            if (mode === "夹带归档删除" && batches.length === 1) {
+              const part = [...objects.keys()].find(key => key.includes("/rollups/parts/"));
+              if (!part) throw new Error("缺少归档分页");
+              objects.delete(part);
+              changes.push({ path: part, type: "delete" });
+            }
+            wake();
+            return { deleted: mode === "删除回执缺项" ? deleted.slice(1) : deleted };
+          }
+          throw new Error(method);
+        },
+        async () => undefined,
+        undefined,
+        undefined,
+        { listChanges: mode !== "旧服务无变更日志", deleteObjects: true, watch: true },
+        (_prefix, changed) => {
+          wake = changed;
+          return () => {
+            wake = () => undefined;
+          };
+        },
+        { pluginId: "test.sync", config: {} }
+      )
+  );
+  const maintenance = new ReplicaRollupMaintenance(
+    store,
+    provider,
+    1,
+    policies,
+    options,
+    check => {
+      snapshots++;
+      return openDesktopReplicaRollupSnapshot(store, policies, options, check);
+    },
+    { events: 1, bytes: 1024, intervalMs: 0 }
+  );
+  const sync = new AutomaticReplicaSync(
+    store,
+    provider,
+    1,
+    60000,
+    undefined,
+    undefined,
+    undefined,
+    async context => {
+      try {
+        await maintenance.run(context);
+      } finally {
+        finished++;
+      }
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "idle"
+  );
+  try {
+    for (let i = 0; i < 257; i++)
+      store.write(db => db.prepare("INSERT INTO entries(title) VALUES(?)").run(String(i)));
+    await sync.start();
+    const material = await publishReplicaRollup(
+      provider,
+      await prepareReplicaRollupSource(store, 1)
+    );
+    await receiveReplicaRollup(store, material, 1);
+    await sync.flush();
+    await sync.flush();
+    const originals = [...objects.keys()].filter(
+      key => key.startsWith(sync.eventsRoot) || key.includes("/checkpoint-parts/")
+    );
+    expect(originals.length).toBeGreaterThan(256);
+    const previous = store.transferReceipt();
+    if (mode === "自身删除" && !previous) throw new Error("缺少裁剪前的传输游标");
+    await vi.advanceTimersByTimeAsync(60000);
+    if (mode === "自身删除") {
+      // 推送可以先完成普通收发，但不能在后台确认实际缺失之前推进游标。
+      await vi.waitFor(() => expect(verifying).toBe(true));
+      await vi.advanceTimersByTimeAsync(100);
+      await vi.waitFor(() =>
+        expect(checkedDuringReadback && sync.status.phase === "idle").toBe(true)
+      );
+      expect(store.transferReceipt()).toEqual(previous);
+      release.resolve();
+    }
+    await vi.waitFor(() => expect(finished).toBeGreaterThan(0));
+    if (mode === "自身删除") {
+      await sync.flush();
+      await vi.advanceTimersByTimeAsync(60000);
+      await vi.waitFor(() => expect(finished).toBeGreaterThan(1));
+      expect(new Set(batches.flat())).toEqual(new Set(originals));
+      expect(snapshots).toBe(1);
+      expect(originals.some(key => objects.has(key))).toBe(false);
+      expect(store.transferReceipt()?.cursor).toBe(String(changes.length));
+    } else {
+      expect(batches).toHaveLength(1);
+      expect(originals.some(key => objects.has(key))).toBe(true);
+      expect(store.frames()).toHaveLength(
+        originals.filter(key => key.startsWith(sync.eventsRoot)).length
+      );
+      if (mode === "旧服务无变更日志") {
+        await sync.flush();
+        expect(sync.status.phase).toBe("idle");
+      }
+    }
+  } finally {
+    release.resolve();
+    await sync.stop();
+    await provider.close();
+    store.close();
+    vi.useRealTimers();
+  }
+});
+
 it("提供方真正重绑到空存储后从保留原件重建滚动材料，原队列和原检查点不变", async () => {
   const driver = new ReplicaDriver();
   driver.db.exec(
@@ -281,7 +508,7 @@ it("提供方真正重绑到空存储后从保留原件重建滚动材料，原�
       {},
       options
     );
-  const pools = [new Map<string, Uint8Array>(), new Map<string, Uint8Array>()];
+  const pools = Array.from({ length: 3 }, () => new Map<string, Uint8Array>());
   let generation = 0,
     denied = 0;
   const provider = new ReplicaProviderSession(async () => {
@@ -289,6 +516,7 @@ it("提供方真正重绑到空存储后从保留原件重建滚动材料，原�
       pool = pools[current];
     if (!pool) throw new Error("缺少隔离提供方");
     return {
+      targetIdentity: String(current),
       isCurrent: () => current === generation,
       async get(name: string) {
         return pool.get(name)?.slice();
@@ -369,6 +597,16 @@ it("提供方真正重绑到空存储后从保留原件重建滚动材料，原�
         `${replicaRollupObjectRoot({ source: store.configuration.source, epoch: store.configuration.epoch, protocolEpoch: 1 })}manifests/${receipt.id}.json`
       )
     ).toEqual(Buffer.from(receipt.manifest));
+    // 部分迁移可能只复制了清单和原头，旧目标的回执不能确认新目标也有正文。
+    const partial = pools[2];
+    for (const [key, bytes] of remote)
+      if (!key.includes("/rollups/parts/") && !key.includes("/events/")) partial.set(key, bytes);
+    generation = 2;
+    await expect(sync.start()).rejects.toThrow("REPLICA_ROLLUP_INVALID");
+    await expect(sync.flush()).rejects.toThrow("REPLICA_ROLLUP_INVALID");
+    for (const [key, bytes] of remote) if (key.includes("/rollups/parts/")) partial.set(key, bytes);
+    await sync.flush();
+    expect(sync.status.phase).toBe("idle");
     expect(originals()).toEqual(before);
     expect(driver.db.prepare("SELECT title FROM entries ORDER BY id").all()).toEqual([
       ...Array.from({ length: 256 }, (_, i) => ({ title: `原基线${i + 1}` })),
@@ -484,6 +722,258 @@ it("字节摘要正确但当前值违背原事件的滚动材料不能封口，�
     writer.close();
     if (restored) restored.close();
     else if (target.db.open) target.close();
+  }
+});
+
+it("滚动核验只重放严格追加段，失去本机证明或收到迟到事件时独立核对全历史", async () => {
+  const sql = "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT UNIQUE)";
+  const configuration = { source: "rollup-prefix", epoch: "epoch", actor: "writer" };
+  const policies = { entries: {} },
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] };
+  const driver = () => {
+    const result = new ReplicaDriver();
+    result.db.exec(sql);
+    return result;
+  };
+  const writer = await ReplicaStore.open(
+    driver(),
+    configuration,
+    policies,
+    undefined,
+    undefined,
+    {},
+    options
+  );
+  const offline = await ReplicaStore.open(
+    driver(),
+    { ...configuration, actor: "late" },
+    policies,
+    writer.checkpoint(),
+    undefined,
+    {},
+    options
+  );
+  const objects = new Map<string, Uint8Array>();
+  const provider = {
+    async get(name: string) {
+      return objects.get(name)?.slice();
+    },
+    async putImmutable(name: string, bytes: Uint8Array) {
+      objects.set(name, bytes.slice());
+    },
+    async list(prefix: string) {
+      return { names: [...objects.keys()].filter(name => name.startsWith(prefix)).sort() };
+    },
+  };
+  const sync = new AutomaticReplicaSync(writer, provider, 1, 600000);
+  const build = (verification: RollupVerification) =>
+    buildVerifiedReplicaRollup(
+      writer,
+      provider,
+      1,
+      policies,
+      options,
+      undefined,
+      undefined,
+      verification
+    );
+  try {
+    offline.write(db => db.exec("INSERT INTO entries(title) VALUES('late')"));
+    writer.write(db => db.exec("INSERT INTO entries(title) VALUES('before')"));
+    writer.write(db => db.exec("INSERT INTO entries(title) VALUES('kept')"));
+    await sync.start();
+    const first: RollupVerification = {};
+    const parent = await build(first);
+    await receiveReplicaRollup(writer, parent, 1);
+    writer.write(db => db.exec("UPDATE entries SET title='after' WHERE title='before'"));
+    await sync.flush();
+    const next: RollupVerification = { previous: first.confirmed };
+    const successor = await build(next);
+    expect(next).toMatchObject({ replayed: 1, reused: 2 });
+    if (!first.confirmed) throw new Error("首轮未完成本机核验");
+    // 新事件只改了第一行，第二行仍须由上次已验证状态独立推出。
+    const valid = await prepareReplicaRollupSource(writer, 1);
+    const forged = {
+      ...valid,
+      async *pages(kind: Parameters<typeof valid.pages>[0]) {
+        for await (const page of valid.pages(kind)) {
+          yield kind === "current"
+            ? page.map(item =>
+                new TextEncoder().encode(
+                  new TextDecoder().decode(item).replace('"kept"', '"forged"')
+                )
+              )
+            : page;
+        }
+      },
+    };
+    const badTarget = driver();
+    const proof = first.confirmed;
+    const baseline = bytesHash(new TextEncoder().encode(canonicalJson(valid.header.original)));
+    const accept = async (rollup: typeof parent) => {
+      const testStore = await importReplicaRollup(
+        { driver: badTarget, configuration, policies, options, schemaRevision: 1, rollup },
+        { baseline, session: {}, prior: { proof, material: parent } }
+      );
+      testStore.close();
+    };
+    try {
+      await expect(publishReplicaRollup(provider, forged, accept)).rejects.toThrow(
+        "当前状态与原基线完整重放不符"
+      );
+      expect(badTarget.db.prepare("SELECT title FROM entries").all()).toEqual([]);
+    } finally {
+      if (badTarget.db.open) badTarget.close();
+    }
+    const damaged: RollupVerification = {
+      previous: { ...first.confirmed, inputs: "0".repeat(64) },
+    };
+    await build(damaged);
+    expect(damaged).toMatchObject({ replayed: 3, reused: 0 });
+    const oldPage = parent.manifest.parts.find(part => part.kind === "current");
+    if (!oldPage) throw new Error("未找到旧状态页");
+    const oldName = replicaRollupObjectRoot(parent.manifest) + "parts/" + oldPage.hash + ".bin";
+    const bytes = objects.get(oldName);
+    if (!bytes) throw new Error("未找到旧状态页原件");
+    objects.set(oldName, bytes.slice(1));
+    const corrupt: RollupVerification = { previous: first.confirmed };
+    await build(corrupt);
+    expect(corrupt).toMatchObject({ replayed: 3, reused: 0 });
+    objects.set(oldName, bytes);
+    const full: RollupVerification = {};
+    expect((await build(full)).id).toBe(successor.id);
+    expect(full).toMatchObject({ replayed: 3, reused: 0 });
+    const joined = await importReplicaRollup({
+      driver: driver(),
+      configuration: { ...configuration, actor: "join" },
+      policies,
+      options,
+      schemaRevision: 1,
+      rollup: successor,
+    });
+    try {
+      expect(joined.replayDiagnostics).toMatchObject({ mode: "full", events: 3 });
+      expect(joined.logicalRows()).toEqual(writer.logicalRows());
+    } finally {
+      joined.close();
+    }
+    await receiveReplicaRollup(writer, successor, 1);
+    for (const frame of offline.frames())
+      objects.set(sync.eventsRoot + bytesHash(frame) + ".bin", frame);
+    await sync.flush();
+    const late: RollupVerification = { previous: next.confirmed };
+    await build(late);
+    expect(late).toMatchObject({ replayed: 4, reused: 0 });
+  } finally {
+    await sync.stop();
+    offline.close();
+    writer.close();
+  }
+});
+
+it("复用状态页只回读一次，坏页阻止封口，缺页和大字段补齐后可独立恢复", async () => {
+  const configuration = { source: "rollup-pages", epoch: "epoch", actor: "writer" };
+  const policies = { entries: {} },
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] };
+  const driver = () => {
+    const result = new ReplicaDriver();
+    result.db.exec("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)");
+    return result;
+  };
+  const source = driver();
+  source.db.prepare("INSERT INTO entries(title) VALUES(?)").run("x".repeat(1024 * 1024 + 1));
+  source.db.exec(
+    "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<1100) INSERT INTO entries(title) SELECT i FROM ids"
+  );
+  const writer = await ReplicaStore.open(
+    source,
+    configuration,
+    policies,
+    undefined,
+    undefined,
+    {},
+    options
+  );
+  const objects = new Map<string, Uint8Array>(),
+    reads: string[] = [],
+    writes: string[] = [];
+  const provider = {
+    async get(name: string) {
+      reads.push(name);
+      return objects.get(name)?.slice();
+    },
+    async putImmutable(name: string, bytes: Uint8Array) {
+      writes.push(name);
+      objects.set(name, bytes.slice());
+    },
+    async list(prefix: string) {
+      return { names: [...objects.keys()].filter(name => name.startsWith(prefix)).sort() };
+    },
+  };
+  const sync = new AutomaticReplicaSync(writer, provider, 1, 600000);
+  const build = (verification: RollupVerification) =>
+    buildVerifiedReplicaRollup(
+      writer,
+      provider,
+      1,
+      policies,
+      options,
+      undefined,
+      undefined,
+      verification
+    );
+  try {
+    writer.write(db => db.exec("INSERT INTO entries(title) VALUES('before')"));
+    await sync.start();
+    const first: RollupVerification = {};
+    const parent = await build(first);
+    await receiveReplicaRollup(writer, parent, 1);
+    writer.write(db => db.exec("UPDATE entries SET title='after' WHERE title='before'"));
+    await sync.flush();
+    const root = replicaRollupObjectRoot(parent.manifest);
+    const page = parent.manifest.parts.find(part => part.kind === "current");
+    const anchor = parent.manifest.parts.find(part => part.kind === "anchor");
+    const chunk = [...objects.keys()].find(name => name.includes("/fields/chunks/"));
+    if (!page || !anchor || !chunk) throw new Error("缺少带大字段的归档原件");
+    const name = root + "parts/" + page.hash + ".bin";
+    const missing = root + "parts/" + anchor.hash + ".bin";
+    const original = objects.get(name);
+    if (!original) throw new Error("缺少状态页原件");
+    const broken = Uint8Array.from(original);
+    broken[0] ^= 1;
+    objects.set(name, broken);
+    writes.length = 0;
+    await expect(build({ previous: first.confirmed })).rejects.toThrow("REPLICA_ROLLUP_INVALID");
+    expect(writes.some(key => key.startsWith(root + "manifests/"))).toBe(false);
+    expect(objects.get(name)).toBe(broken);
+    objects.set(name, original);
+    objects.delete(missing);
+    objects.delete(chunk);
+    reads.length = writes.length = 0;
+    const next: RollupVerification = { previous: first.confirmed };
+    const successor = await build(next);
+    expect(next.reusedPages).toBeGreaterThan(0);
+    expect(successor.manifest.parts).toContainEqual(page);
+    expect(reads.filter(key => key === name)).toHaveLength(1);
+    expect(writes).not.toContain(name);
+    expect(writes).toEqual(expect.arrayContaining([missing, chunk]));
+    objects.delete(root + "manifests/" + parent.id + ".json");
+    const joined = await importReplicaRollup({
+      driver: driver(),
+      configuration: { ...configuration, actor: "join" },
+      policies,
+      options,
+      schemaRevision: 1,
+      rollup: successor,
+    });
+    try {
+      expect(joined.logicalRows()).toEqual(writer.logicalRows());
+    } finally {
+      joined.close();
+    }
+  } finally {
+    await sync.stop();
+    writer.close();
   }
 });
 
