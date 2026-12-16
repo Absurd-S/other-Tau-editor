@@ -253,6 +253,12 @@ export type ReplicationStatus = {
     }[];
   };
 };
+
+const pendingCapture = (error: unknown) =>
+  /^(?:Error: )?REPLICA_CAPTURE_PENDING:/.test(
+    error instanceof Error ? error.message : String(error)
+  );
+
 export class AutomaticReplicaSync {
   readonly #peers: ReplicaPeerChannel | undefined;
   #peerView: ReplicaPeerView | undefined;
@@ -315,6 +321,7 @@ export class AutomaticReplicaSync {
   #localQueuedAt?: number;
   #listing = false;
   #preparingLocal?: Promise<void>;
+  #captureFailure?: Error;
   #extraRead?: Promise<void>;
   #pushQueuedAt?: number;
   #localTimer: ReturnType<typeof setTimeout> | undefined;
@@ -505,6 +512,12 @@ export class AutomaticReplicaSync {
     this.armLocalCommit();
   }
   private armLocalCommit(): void {
+    if (
+      this.#retryAt !== undefined &&
+      Date.now() < this.#retryAt &&
+      pendingCapture(this.#failureError)
+    )
+      return;
     if (
       this.#localQueuedAt !== undefined &&
       !this.#task &&
@@ -1012,6 +1025,7 @@ export class AutomaticReplicaSync {
         this.#trigger = "follow-up";
         this.#activeTrigger = trigger;
         this.#roundStartedAt = started;
+        this.#captureFailure = undefined;
         this.#roundUploaded = 0;
         this.#roundDownloaded = 0;
         this.#roundAttachmentChunks = 0;
@@ -1074,7 +1088,7 @@ export class AutomaticReplicaSync {
             this.#running &&
             this.#configuration.autoSyncEnabled &&
             error !== this.#replayError &&
-            /^(?:Error: )?REPLICA_CAPTURE_PENDING:/.test(roundError.message)
+            pendingCapture(roundError)
           ) {
             retriedCapture = true;
             this.#localQueuedAt ??= Date.now();
@@ -1158,7 +1172,12 @@ export class AutomaticReplicaSync {
         });
     } catch (error) {
       this.#dirty = false;
-      if (this.#peers) this.#peerView = await this.#peers.view().catch(() => undefined);
+      // 读取设备状态也会准备本机队列，不能在退避前再次触发同一批核验。
+      if (pendingCapture(error)) {
+        this.#pendingLocal = true;
+        if (this.#running && this.#configuration.autoSyncEnabled)
+          this.#localQueuedAt ??= Date.now();
+      } else if (this.#peers) this.#peerView = await this.#peers.view().catch(() => undefined);
       if (this.#running)
         this.statusChanged({
           phase: "error",
@@ -1497,9 +1516,13 @@ export class AutomaticReplicaSync {
   }
   // 原生捕获只在本机排队转换。远端身份、回收许可和发布条件仍由本轮顺序核对。
   private prepareLocalCapture(): void {
-    if (!this.endpoint.prepareLocal || this.#preparingLocal) return;
+    if (!this.endpoint.prepareLocal || this.#preparingLocal || this.#captureFailure) return;
     this.#preparingLocal = this.observe("capture-queue", () => this.endpoint.prepareLocal?.())
-      .catch(error => this.diagnostics.changed("capture", "unconfirmed", {}, error))
+      .catch(error => {
+        this.diagnostics.changed("capture", "unconfirmed", {}, error);
+        if (pendingCapture(error))
+          this.#captureFailure = error instanceof Error ? error : new Error(String(error));
+      })
       .finally(() => {
         this.#preparingLocal = undefined;
       });
@@ -1510,13 +1533,20 @@ export class AutomaticReplicaSync {
     this.#listing = true;
     let index: ReplicaIndex | undefined;
     try {
-      this.progress({ stage: "checking-remote", detail: "list-remote" });
-      index = await this.observe("list", () => this.remoteIndex());
+      if (!this.#captureFailure) {
+        this.progress({ stage: "checking-remote", detail: "list-remote" });
+        index = await this.observe("list", () => this.remoteIndex());
+      }
     } finally {
       this.#listing = false;
       const pending = this.#preparingLocal;
-      if (pending) await this.observe("capture-wait", () => pending);
+      if (pending || this.#captureFailure) {
+        this.#activePhase = "capture";
+        this.progress({ stage: "preparing-local" });
+        if (pending) await this.observe("capture-wait", () => pending);
+      }
     }
+    if (this.#captureFailure) throw this.#captureFailure;
     const collection =
       !index ||
       index.names.some(
@@ -1534,6 +1564,7 @@ export class AutomaticReplicaSync {
       this.#collectionSeen || Boolean(this.#receipt?.maintenance || rollupChanged);
     this.#activePhase = "capture";
     if (this.control && this.#running && this.#peers && (this.endpoint.protocolEpoch ?? 1) >= 1) {
+      this.progress({ stage: "checking-remote", detail: "diff-local" });
       try {
         await this.observe("collection-control", () =>
           this.control?.({
@@ -1543,6 +1574,7 @@ export class AutomaticReplicaSync {
         );
       } catch (error) {
         if (
+          pendingCapture(error) ||
           error instanceof ReplicaProviderSessionChanged ||
           (error instanceof DOMException && error.name === "AbortError")
         )

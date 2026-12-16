@@ -537,6 +537,46 @@ it("目录请求未返回时先整理本机捕获，发布仍等待远端检查"
   expect(saved && Buffer.from(saved)).toEqual(Buffer.from(frame));
 });
 
+// Android 目录已返回后，未确认的捕获曾被当成成功，维护查询随即再次核验整库。
+it("目录返回后显示本机整理，持续写入时保留原件并退避，恢复后再发布", async () => {
+  const f = await setup();
+  await f.sync.syncNow();
+  const listed = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.provider.index = async () => {
+    listed.resolve();
+    return undefined;
+  };
+  let busy = true;
+  Object.assign(f.target, {
+    async prepareLocal() {
+      await release.promise;
+      if (busy) throw new Error("REPLICA_CAPTURE_PENDING: 本机仍在写入");
+    },
+  });
+  f.target.write(db => db.exec("INSERT INTO folders(title)VALUES('retained')"));
+  const frame = f.target.frames().at(-1);
+  if (!frame) throw new Error("本机编辑未进入发件队列");
+  const name = f.sync.eventsRoot + bytesHash(frame) + ".bin";
+  const sync = f.sync.syncNow();
+  const rejected = expect(sync).rejects.toThrow("REPLICA_CAPTURE_PENDING");
+  try {
+    await listed.promise;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.sync.status.progress?.stage).toBe("preparing-local");
+  } finally {
+    release.resolve();
+    await rejected;
+  }
+  const retryAt = f.sync.status.retryAt;
+  if (!retryAt || retryAt <= Date.now()) throw new Error("未等待本机写入结束");
+  expect(f.objects.has(name)).toBe(false);
+  busy = false;
+  await vi.advanceTimersByTimeAsync(retryAt - Date.now());
+  const saved = f.objects.get(name);
+  expect(saved && Buffer.from(saved)).toEqual(Buffer.from(frame));
+});
+
 it.each(["开始前", "进行中"])(
   "离线追赶设备声明%s追加句号，对端在积压清空前就能应用修改",
   async timing => {

@@ -523,8 +523,11 @@ export class MobileReplicaHost {
           provider,
           this.diagnostics,
           progress => {
-            if (!controller.signal.aborted && this.wanted)
-              this.publish({ phase: "syncing", progress });
+            if (controller.signal.aborted || !this.wanted || generation !== this.generation) return;
+            if (!this.session) return this.publish({ phase: "syncing", progress });
+            // 本机捕获也可能在设备检查中触发整库核验，保留当前轮次和已观测的状态。
+            if (this.state.phase === "syncing" && progress.stage === "verifying-facts")
+              this.publish({ ...this.state, quietCheck: undefined, progress });
           }
         );
         check();

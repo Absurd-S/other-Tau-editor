@@ -135,14 +135,19 @@ it("分页重规划不能让远端删除留下未改写的孤儿行", async () =
   await f.replay();
 });
 
-function pageCandidate(runtime: WasmReplicaRuntime, image: Uint8Array, full = false) {
+function pageCandidate(
+  runtime: WasmReplicaRuntime,
+  image: Uint8Array,
+  full = false,
+  valid = () => true
+) {
   const size = new DataView(image.buffer, image.byteOffset).getUint16(16);
   const slots = new Map<number, Uint8Array>();
   return runtime.openPages(
     {
       pageSize: size,
       pages: image.length / size,
-      valid: () => true,
+      valid,
       close: () => undefined,
       read(first, count) {
         return new Uint8Array(image.subarray((first - 1) * size, (first - 1 + count) * size));
@@ -206,6 +211,7 @@ async function fixture(
   initialize?: (driver: ReplicaDriver) => void,
   rules: {
     yieldToHost?: () => Promise<void>;
+    captureProgress?: ReplicaStoreOptions["onBootstrapProgress"];
     checksPendingOnRead?: boolean;
     openSnapshot?: PlannedReplicaAccess["createDriver"];
     policies?: Record<string, TablePolicy>;
@@ -291,6 +297,7 @@ async function fixture(
     });
   };
   const captureRaces: string[] = [];
+  let duringProof: string | undefined;
   const access: CapturedSourceAccess = {
     localInverse: rules.createDriver ? true : undefined,
     openSnapshot:
@@ -317,6 +324,10 @@ async function fixture(
       return bytes;
     },
     async tail({ expected, after }) {
+      if (after === "0" && duringProof) {
+        write(duringProof);
+        duringProof = undefined;
+      }
       const start = links.findIndex(link => link.before === expected);
       if (start < 0) return { status: "snapshot-required" };
       const tail = links.slice(start);
@@ -370,7 +381,11 @@ async function fixture(
       }
     : undefined;
   const planner = new CapturedSourcePlanner(access, {
-    storeOptions: { pageSession, publicationPolicy: rules.publicationPolicy },
+    storeOptions: {
+      pageSession,
+      publicationPolicy: rules.publicationPolicy,
+      onBootstrapProgress: rules.captureProgress,
+    },
     configuration: scope,
     policies,
     codecs,
@@ -540,6 +555,9 @@ async function fixture(
     },
     raceCaptureCommits(...sql: string[]) {
       captureRaces.push(...sql);
+    },
+    writeDuringProof(sql: string) {
+      duringProof = sql;
     },
     raceNextInstall(...sql: string[]) {
       installationRaces.push(...sql);
@@ -1254,6 +1272,34 @@ it("冻结后追加的本机写入沿原生证明接续，原捕获和接收副�
   });
   expect(f.native.db.prepare("SELECT id FROM replica_capture_batches").all()).toEqual([]);
   expect(f.endpoint.diagnostics.snapshots).toBe(snapshots);
+  await f.replay();
+});
+
+it("取证时追加的编辑可接续，旧接收副本和过期页不使已确认的捕获重新核验整库", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  let generation = 0;
+  const f = await fixture(64, driver => driver.db.exec("INSERT INTO facts VALUES(1,'local',0)"), {
+    createDriver: image => pageCandidate(runtime, image),
+    openSnapshot(image) {
+      const opened = generation;
+      return pageCandidate(runtime, image, false, () => opened === generation);
+    },
+    captureProgress(progress) {
+      if (progress.stage === "verifying-facts") throw new Error("可证明的连续编辑触发了完整核验");
+    },
+  });
+  await f.endpoint.reconcile();
+  const edit = "UPDATE facts SET score=score+1 WHERE id=1";
+  f.write(edit);
+  f.writeDuringProof(edit);
+  expect(await f.planner.convert()).toMatchObject({ status: "committed", pending: false });
+  // 来源已确认，但接收副本还停在编辑前，原分页租约也已失效。
+  generation++;
+  f.write(edit);
+  await f.endpoint.prepareLocal();
+  expect(f.native.db.prepare("SELECT id FROM replica_capture_batches").all()).toEqual([]);
+  expect(f.native.db.prepare("SELECT score FROM facts").pluck().get()).toBe(3n);
   await f.replay();
 });
 

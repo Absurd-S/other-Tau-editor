@@ -659,14 +659,11 @@ export class CapturedSourcePlanner {
           this.options
         );
         const snapshotStamp = this.#observation?.stamp;
-        const verified = this.#observation?.store.verifiedPageToken;
-        const origin = previous ?? verified;
-        if (origin && this.#observation) {
-          if (this.access.openSnapshot) await this.extend();
-          await this.connectPreviousObservation(origin);
+        if (this.#observation) {
+          await this.connectPreviousObservation(previous);
           if (!this.#observation) return { status: "stale", converted: 0 };
-          if (this.access.localInverse && this.#observation.continuation?.expected === origin)
-            this.#observation.store.restorePageFacts(origin);
+          if (this.access.localInverse && this.#observation.continuation)
+            this.#observation.store.restorePageFacts(this.#observation.continuation.expected);
         }
         // 原生先核对整份写前映像和各批页差，私有副本已逐批验原件并逆转。
         if (
@@ -676,8 +673,18 @@ export class CapturedSourcePlanner {
           this.#observation.stamp === snapshotStamp
         )
           await this.#observation.store.restorePageReceipt(this.#observation.stamp);
-        // 观察期间业务仍可写入，只接续原生能证明连续的新增批次。
-        if (!origin && this.access.openSnapshot && this.#observation) await this.extend();
+        // 冷核验前先排除已无法提交的快照，连续追加仍可沿原观察处理。
+        if (this.access.openSnapshot && this.#observation && !this.#observation.continuation) {
+          const latest = await this.access.observe();
+          this.check();
+          if (
+            latest.stamp !== this.#observation.stamp &&
+            (!latest.pending || !(await this.extend()))
+          ) {
+            this.discard();
+            return { status: "stale", converted: 0 };
+          }
+        }
       }
       this.check();
       const observed = this.#observation;
@@ -711,7 +718,7 @@ export class CapturedSourcePlanner {
         }
         const bytes = readBytes(driver, batch);
         if (!replayLocalCapture(store, bytes, this.options.policies, touched)) {
-          await store.preparePageFacts();
+          await store.preparePageFacts(this.options.storeOptions?.onBootstrapProgress);
           this.check();
           store.applyCaptured(bytes);
         }
@@ -896,11 +903,20 @@ export class CapturedSourcePlanner {
       await release?.();
     }
   }
-  private async connectPreviousObservation(previous: string): Promise<void> {
+  private async connectPreviousObservation(previous?: string): Promise<void> {
     const observed = this.#observation;
     if (!observed) return;
-    const tail = await this.access.tail({ expected: previous, after: "0" });
+    const verified = observed.store.verifiedPageToken;
+    let expected = previous ?? verified;
+    if (!expected) return;
+    let tail = await this.access.tail({ expected, after: "0" });
     this.check();
+    // 分批确认后接收副本可能落后。旧水位断链时仍可从已核验的水位独立取证。
+    if (tail.status === "snapshot-required" && verified && verified !== expected) {
+      expected = verified;
+      tail = await this.access.tail({ expected, after: "0" });
+      this.check();
+    }
     if (tail.status === "snapshot-required") {
       this.#trace.emit("capture", "summary", {
         step: "capture-queue",
@@ -908,8 +924,11 @@ export class CapturedSourcePlanner {
       });
       return;
     }
-    if (tail.stamp !== observed.stamp) {
-      // 取证期间又有提交，旧观察已经无法通过原生 CAS，不为它做完整核验。
+    // 快照之后可能又有编辑。只接纳从快照水位出发且与完整尾段到达同一水位的追加。
+    if (
+      tail.stamp !== observed.stamp &&
+      (!this.access.openSnapshot || !(await this.extend()) || tail.stamp !== observed.stamp)
+    ) {
       this.#trace.emit("capture", "stale", { step: "capture-queue", reason: "receipt-stale" });
       this.discard();
       return;
@@ -950,7 +969,7 @@ export class CapturedSourcePlanner {
       if (bytes > 16 * 1024 * 1024) throw new Error("原生捕获尾段超过预算");
     }
     observed.sequences = { ...tail.sequences };
-    observed.continuation = { expected: previous, sequences: observed.sequences };
+    observed.continuation = { expected, sequences: observed.sequences };
   }
   private async extend(): Promise<boolean> {
     const observed = this.#observation;

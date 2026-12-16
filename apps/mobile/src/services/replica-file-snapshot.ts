@@ -227,7 +227,12 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
       const port = receiptPorts.get(driver);
       if (!port) return;
       const started = Date.now();
-      const reply = await port(token, context).catch(() => {
+      const reply = await port(token, context).catch(error => {
+        // 取证期间原库已变，不能把过期观察当作回执缺失再扫描整库。
+        if ((error instanceof Error ? error.message : error) === "REPLICA_PAGES_STALE") {
+          report("receipt-stale", started);
+          throw new Error("REPLICA_PAGES_STALE");
+        }
         report("receipt-error", started);
         return undefined;
       });
