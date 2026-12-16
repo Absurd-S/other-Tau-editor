@@ -51,13 +51,25 @@ export function prepareReplicaImage(
   operation: "read" | "save",
   evidence?: ReplicaImageEvidence
 ) {
-  if (db.memory || !db.name) return;
+  const skip = (reason: NonNullable<ReplicaImageEvidence["skipReason"]>) => {
+    if (evidence) evidence.skipReason = reason;
+    return undefined;
+  };
+  if (db.memory || !db.name) return skip("receipt-unavailable");
   const schema = temporarySchema(db);
-  if (schema !== (eventSchemas.get(db)?.schema ?? "[]")) return;
+  if (schema !== (eventSchemas.get(db)?.schema ?? "[]")) return skip("receipt-temporary-schema");
   const folder = join(app.getPath("userData"), "replica-verification");
   const file = join(folder, createHash("sha256").update(scope).digest("hex"));
-  const previous: unknown =
-    operation === "read" ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+  let previous: unknown;
+  if (operation === "read") {
+    try {
+      previous = JSON.parse(readFileSync(file, "utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return skip("receipt-miss");
+      if (error instanceof SyntaxError) return skip("receipt-rejected");
+      throw error;
+    }
+  }
   if (
     operation === "read" &&
     (!Array.isArray(previous) ||
@@ -68,7 +80,7 @@ export function prepareReplicaImage(
       !previous[0] ||
       typeof previous[1] !== "string")
   )
-    return;
+    return skip("receipt-rejected");
   // 用回执原日期核对摘要，日期本身损坏也不能跳过刷新。
   const savedDay: string = Array.isArray(previous) ? previous[0] : context;
   const tail: string | undefined = Array.isArray(previous)
@@ -77,10 +89,11 @@ export function prepareReplicaImage(
   const reads: unknown = Array.isArray(previous) ? previous[3] : evidence?.admissionReads;
   const includeReads =
     Array.isArray(reads) && Buffer.byteLength(JSON.stringify(reads)) <= 256 * 1024;
-  if (Array.isArray(previous) && previous.length === 4 && !includeReads) return;
+  if (Array.isArray(previous) && previous.length === 4 && !includeReads)
+    return skip("receipt-rejected");
   const pages = Number(db.pragma("main.page_count", { simple: true }));
   const pageSize = Number(db.pragma("main.page_size", { simple: true }));
-  if (pages * pageSize < chunkSize) return;
+  if (pages * pageSize < chunkSize) return skip("receipt-small-database");
   let header = JSON.stringify([
     VERIFICATION_VERSION,
     scope,
@@ -96,7 +109,10 @@ export function prepareReplicaImage(
     pages,
     pageSize,
     finish(digest: string): boolean | "day-changed" {
-      if (temporarySchema(db) !== schema) return false;
+      if (temporarySchema(db) !== schema) {
+        skip("receipt-temporary-schema");
+        return false;
+      }
       if (Array.isArray(previous)) {
         if (previous[1] !== digest) return false;
         if (evidence) {

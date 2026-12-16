@@ -89,6 +89,12 @@ export interface StreamedCapturedRow extends CapturedRow {
   };
 }
 export interface ReplicaImageEvidence {
+  skipReason?:
+    | "receipt-miss"
+    | "receipt-rejected"
+    | "receipt-temporary-schema"
+    | "receipt-small-database"
+    | "receipt-unavailable";
   tail?: string;
   previousDay?: string;
   admissionReads?: unknown;

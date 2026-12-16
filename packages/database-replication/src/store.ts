@@ -1367,7 +1367,7 @@ export class ReplicaStore {
     if (!Array.isArray(value.rows) || value.rows.length) return;
     const bytes = Buffer.from(canonicalJson({ ...value, transferReceipt: receipt }));
     if (Buffer.from(before).equals(bytes)) return;
-    this.metadataMutation(() => {
+    this.receiptMutation(() => {
       this.driver.db.prepare("UPDATE replica_state SET checkpoint=? WHERE id='main'").run(bytes);
     });
   }
@@ -1394,7 +1394,7 @@ export class ReplicaStore {
       return;
     const bytes = Buffer.from(canonicalJson({ ...value, publicationReceipt: receipt }));
     if (Buffer.from(before).equals(bytes)) return;
-    this.metadataMutation(() =>
+    this.receiptMutation(() =>
       this.driver.db.transaction(() => {
         this.driver.db.prepare("UPDATE replica_state SET checkpoint=? WHERE id='main'").run(bytes);
       })()
@@ -3456,7 +3456,11 @@ export class ReplicaStore {
     if (!this.#peers) throw new Error("REPLICA_PEER_UNAVAILABLE");
     return this.#peers;
   }
-  private metadataMutation<T>(body: () => T): T {
+  // 传输确认与设备水位不改变收件或发布分组，只有原连接已经协调的前值可接续。
+  private receiptMutation<T>(body: () => T): T {
+    return this.metadataMutation(body, "receipt");
+  }
+  private metadataMutation<T>(body: () => T, kind?: "receipt"): T {
     if (this.#installing) throw new Error("REPLICA_PLAN_STALE: 收件正在安装，保留原输入重试");
     const before = this.driver.stamp();
     const result = body();
@@ -3467,6 +3471,8 @@ export class ReplicaStore {
         (!this.driver.stampChange ||
           this.driver.stampChange(before, this.#verifiedFactsStamp) === "connection-changes")
       ) {
+        if (kind === "receipt" && this.driver.stampChange && before === this.#reconciledStamp)
+          this.#reconciledStamp = this.#verifiedFactsStamp;
         this.#peers?.advanceFacts(before, this.#verifiedFactsStamp);
         if (this.#peerHorizon?.stamp === before) this.#peerHorizon.stamp = this.#verifiedFactsStamp;
         if (this.#ledger?.stamp === before) this.#ledger.stamp = this.#verifiedFactsStamp;
@@ -3774,7 +3780,7 @@ export class ReplicaStore {
           covered: Readonly<Record<string, string>>;
         })
       : undefined;
-    return this.metadataMutation(() =>
+    return this.receiptMutation(() =>
       this.peerStore().watermark(
         {
           name: input.deviceName ?? this.#getDeviceName?.() ?? "Tau",
@@ -3807,7 +3813,7 @@ export class ReplicaStore {
     return this.metadataMutation(() => this.peerStore().receive(bytes));
   }
   confirmPeer(digest: string): void {
-    this.metadataMutation(() => this.peerStore().confirm(digest));
+    this.receiptMutation(() => this.peerStore().confirm(digest));
   }
   retirePeer(actor: string): Uint8Array {
     return this.metadataMutation(() => this.peerStore().retire(actor, Date.now()));
@@ -5876,28 +5882,46 @@ export class ReplicaStore {
     if (changed) this.notify("remote", appliedTables, updates, documentKeys);
     return result;
   }
+  private skipImage(operation: "read" | "save", reason: string, error?: unknown) {
+    this.diagnostics.emit(
+      "plan",
+      "skip",
+      {
+        step: operation === "save" ? "receipt-save" : "receipt-read",
+        role: this.#diagnosticRole,
+        reason,
+      },
+      error
+    );
+    return undefined;
+  }
   private imageRequest(operation: "read" | "save") {
+    if (!this.driver.verifiedImage && !this.#backgroundVerification) return;
     const db = this.driver.db;
     const context = this.#openedScope;
+    if (!context) return this.skipImage(operation, "receipt-no-scope");
+    if (!db.open) return this.skipImage(operation, "storage-closed");
+    if (db.inTransaction) return this.skipImage(operation, "receipt-transaction");
     if (
-      !context ||
-      (!this.driver.verifiedImage && !this.#backgroundVerification) ||
-      !db.open ||
-      db.inTransaction ||
       context !== this.#verificationScope?.() ||
       this.#openedZone !== new Date().getTimezoneOffset()
     )
-      return;
+      return this.skipImage(operation, "receipt-context-changed");
     const stamp = this.driver.stamp();
-    if (
-      operation === "save" &&
-      (stamp === this.#restoredStamp ||
-        stamp !== this.#verifiedFactsStamp ||
-        stamp !== this.#reconciledStamp ||
-        this.#projections.pending ||
-        this.#publicationReplayRequired)
-    )
-      return;
+    if (operation === "save") {
+      if (stamp === this.#restoredStamp) return this.skipImage(operation, "receipt-unchanged");
+      if (stamp !== this.#verifiedFactsStamp)
+        return this.skipImage(
+          operation,
+          (this.#verifiedFactsStamp &&
+            this.driver.stampChange?.(this.#verifiedFactsStamp, stamp)) ||
+            "facts-unverified"
+        );
+      if (this.#publicationReplayRequired) return this.skipImage(operation, "publication-replay");
+      if (this.#projections.pending)
+        return this.skipImage(operation, "receipt-projections-pending");
+      if (stamp !== this.#reconciledStamp) return this.skipImage(operation, "receipt-unreconciled");
+    }
     const scope = canonicalJson([
       this.configuration.source,
       this.configuration.epoch,
@@ -5937,12 +5961,14 @@ export class ReplicaStore {
         evidence
       );
       if (operation === "read") this.assertActive();
-      if (!finish || this.#closed || !this.driver.db.open || this.driver.db.inTransaction) return;
+      if (!finish) return this.skipImage(operation, evidence.skipReason ?? "receipt-unavailable");
+      if (this.#closed || !this.driver.db.open) return this.skipImage(operation, "storage-closed");
+      if (this.driver.db.inTransaction) return this.skipImage(operation, "receipt-transaction");
       return this.finishImage(request, finish);
     } catch (error) {
       if (operation === "save") throw error;
       this.assertActive();
-      this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
+      this.skipImage(operation, "receipt-error", error);
     }
   }
   async saveVerifiedImage() {
@@ -5950,7 +5976,7 @@ export class ReplicaStore {
     try {
       await this.verifyBackgroundImage("save");
     } catch (error) {
-      this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
+      this.skipImage("save", "receipt-error", error);
     }
   }
   private finishImage(
@@ -5961,17 +5987,24 @@ export class ReplicaStore {
     let refreshed = false;
     let projected: readonly string[] = [];
     let verified: string | undefined;
+    let reason = "receipt-stale";
     try {
       verified = db.transaction(() => {
-        if (
-          this.driver.stamp() !== stamp ||
-          context !== this.#verificationScope?.() ||
-          zone !== new Date().getTimezoneOffset() ||
-          this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
-        )
+        if (this.driver.stamp() !== stamp) return;
+        if (context !== this.#verificationScope?.() || zone !== new Date().getTimezoneOffset()) {
+          reason = "receipt-context-changed";
           return;
+        }
+        if (this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))) {
+          reason = "receipt-temporary-schema";
+          return;
+        }
         const result = finish();
-        if (!result || this.driver.stamp() !== stamp) return;
+        if (!result) {
+          reason = evidence.skipReason ?? "receipt-rejected";
+          return;
+        }
+        if (this.driver.stamp() !== stamp) return;
         if (result === "day-changed") {
           refreshed = true;
           projected = this.refreshStoredProjections("day", evidence.previousDay);
@@ -5982,10 +6015,10 @@ export class ReplicaStore {
       })();
     } catch (error) {
       if (operation === "save") throw error;
-      this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
+      this.skipImage(operation, "receipt-error", error);
       return;
     }
-    if (!verified || this.driver.stamp() !== verified) return;
+    if (!verified || this.driver.stamp() !== verified) return this.skipImage(operation, reason);
     if (operation === "read") {
       if (this.#backgroundVerification) {
         this.#verifiedGeneration = {};
@@ -5999,6 +6032,11 @@ export class ReplicaStore {
       this.#projectionScope = context + ":" + zone;
       if (projected.length) this.notify("local", projected);
     }
+    this.diagnostics.emit("plan", "summary", {
+      step: operation === "save" ? "receipt-save" : "receipt-read",
+      role: this.#diagnosticRole,
+      reason: operation === "save" ? "receipt-saved" : "receipt-hit",
+    });
     return verified;
   }
   // 墓碑可能仍占用绑定，须逐个匹配现存主键，不能只比较行数。
@@ -6252,7 +6290,7 @@ export class ReplicaStore {
       try {
         this.verifiedImage("save");
       } catch (error) {
-        this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
+        this.skipImage("save", "receipt-error", error);
       }
     }
     this.#closed = true;

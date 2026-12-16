@@ -289,6 +289,13 @@ it("后台核验拒绝过时副本，等待的发布组补齐后由原连接原�
   await target.prepareOpening(() => setImmediate());
   expect(target.outcomes()).toEqual(f.target.outcomes());
   await target.receive(f.last);
+  // 确认传输游标不能把刚收到、还没合并的发布组标为已协调。
+  target.confirmTransfer({
+    binding: "a".repeat(64),
+    cursor: "received",
+    frameCursor: f.cursor,
+    maintenance: false,
+  });
   // 本机等待解除和传输收件可同时到达，不能让同一水位的两个安装互相作废。
   await Promise.all([target.reconcileRemote(), target.reconcileRemote({ retryFailed: true })]);
   await equalFull(target, f.checkpoint, [...f.observed, f.last]);

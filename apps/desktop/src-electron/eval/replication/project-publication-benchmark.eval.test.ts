@@ -33,6 +33,7 @@ import {
 import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import { createContentPublicationPolicy } from "@tau/database-replication/main/content-publication";
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
+import { bytesHash } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
@@ -688,6 +689,18 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
   const cold = await connect();
   try {
     await cold.store.prepareOpening(yieldTask);
+    cold.store.write(db => RandomWalkTable.markSeen(db, { kind: "project-item", id: 2 }));
+    await cold.store.reconcileRemote();
+    // 同步在收件协调之后才发布并确认设备水位，紧接着退出仍应能复用核验结果。
+    await cold.store.preparePeerHorizon();
+    const watermark = cold.store.preparePeerWatermark({ schemaRevision: 1, now: 1 });
+    cold.store.confirmPeer(bytesHash(watermark));
+    cold.store.confirmTransfer({
+      binding: bytesHash(watermark),
+      cursor: "confirmed",
+      frameCursor: (await cold.store.framesPage()).cursor,
+      maintenance: false,
+    });
   } finally {
     await cold.close();
   }
@@ -700,6 +713,7 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
   const warm = await connect();
   try {
     await warm.store.prepareOpening(yieldTask);
+    expect(warm.store.transferReceipt()?.cursor).toBe("confirmed");
     await warm.store.warmIncrementalPlanner();
     warm.store.write(db => ProjectTable.recordOpen(db, 1, 2));
     expect(audits()).toEqual([]);
@@ -735,6 +749,12 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
       // 收件协调与当日刷新之间另一连接抢先提交，须重新验算后才能刷新。
       await changed.store.reconcileRemote();
       other.exec("UPDATE schema_meta SET value='3' WHERE key='interleaved'");
+      await changed.store.saveVerifiedImage();
+      expect(events.at(-1)).toMatchObject({
+        step: "receipt-save",
+        action: "skip",
+        reason: "external-commit",
+      });
       const previous = audits().length;
       await changed.store.refreshProjections();
       expect(audits().length).toBeGreaterThan(previous);

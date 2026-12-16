@@ -1581,6 +1581,12 @@ export class DesktopReplicaHost {
       try {
         session.stopStatus();
         if (!keepDatabase) await session.store.saveVerifiedImage();
+        else
+          session.store.diagnostics.emit("plan", "skip", {
+            step: "receipt-save",
+            role: "source",
+            reason: "receipt-keep-database",
+          });
         session.release();
         session.store.close({ keepDatabase });
         session.store.diagnostics.emit("lifecycle", "stop", { state: "closed" });
