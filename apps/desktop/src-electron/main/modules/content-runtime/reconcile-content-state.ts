@@ -17,6 +17,7 @@ export async function reconcileContentState(
     | "head"
     | "checkpoint"
     | "snapshot"
+    | "prepareWrite"
     | "commitCheckpoint"
     | "pendingIntents"
     | "initial"
@@ -64,6 +65,8 @@ export async function reconcileContentState(
     );
     for (const entry of intentHistory) Y.applyUpdate(before, entry.state);
     const original = Y.encodeStateAsUpdate(before);
+    const ready = repository.prepareWrite();
+    if (ready) await ready;
     check();
     const next = ContentDocumentStateTable.capture(candidate);
     return repository.commitCheckpoint({

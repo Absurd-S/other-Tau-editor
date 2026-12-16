@@ -6,6 +6,7 @@ import { whiteboardResourceReferences, type WhiteboardResourceInput } from "./re
 import { canonicalJson, resourceReferenceId, sqlValue } from "@tau/db-schema/replication";
 import type { CollaborationAssetService } from "../collaboration/asset-service";
 import databaseModule from "../database";
+import { prepareReplicaWrite } from "../database-replication/managed";
 import { prepareReplicaFileForDatabase } from "../content-runtime/file-source-input";
 import { hasReplicaResources } from "../content-runtime/resource-input-guard";
 
@@ -71,6 +72,8 @@ export async function prepareWhiteboardResources(
       mime: metadata?.mime ?? "application/octet-stream",
     };
   }
+  const ready = prepareReplicaWrite(db);
+  if (ready) await ready;
   check();
   return db.transaction(() => {
     check();

@@ -1,5 +1,6 @@
 import * as Y from "yjs";
 import { createHash, randomUUID } from "node:crypto";
+import { isUint8Array } from "node:util/types";
 import {
   applyNodeDocumentUpdate,
   validateNodeDocument,
@@ -133,8 +134,10 @@ export class NodeSessionUpdates {
     onAccepted?: () => void,
     historyMetadata?: HistoryMetadata
   ): Promise<void> {
-    const scoped = update instanceof Uint8Array ? undefined : update;
-    const raw = update instanceof Uint8Array ? new Uint8Array(update) : undefined;
+    // SQLite 返回的 Buffer 可能来自不同的 JS 上下文，不能靠 instanceof 区分更新与候选。
+    const binary = isUint8Array(update);
+    const scoped = binary ? undefined : update;
+    const raw = binary ? new Uint8Array(update) : undefined;
     const size = raw?.byteLength ?? (scoped ? scoped.bytes : 0);
     const started = performance.now();
     let stage = "delta.queue",
@@ -183,8 +186,9 @@ export class NodeSessionUpdates {
               };
               const built = scoped ? await scoped.build() : raw;
               if (!built) return;
-              if (!(built instanceof Uint8Array)) prepared = built;
-              const bytes = built instanceof Uint8Array ? built : built.update;
+              const isDelta = isUint8Array(built);
+              if (!isDelta) prepared = built;
+              const bytes = isDelta ? built : built.update;
               if (scoped) {
                 assertWritable();
                 if (!stateUnchanged()) continue;

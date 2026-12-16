@@ -331,6 +331,10 @@ export async function openContent(
     try {
       if (checkpoint)
         await validateNodeDocument(doc, undefined, undefined, { allowLocalResources: true });
+      else {
+        const ready = repository.prepareWrite();
+        if (ready) await ready;
+      }
       check();
       if (repository.shared()) return runtime.openSharedContent(event, target, check);
       if (runtime.sessions.has(id)) return runtime.openContent(event, target, { db, name }, check);

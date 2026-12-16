@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { isSupportedContentStorageVersion } from "@tau/db-schema";
 import type { ContentIntentReplay, DocumentHistoryWrite } from "@tau/collaboration";
 import { findCollaborationBinding } from "../collaboration-guard";
+import { prepareReplicaWrite } from "../database-replication/managed";
 import { repairContentForOpen } from "../content-repair";
 import { ContentDocumentTable } from "../tables/content-document";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
@@ -71,6 +72,10 @@ export class LocalContentSource {
   }
   title() {
     return findContentTitle(this.db, this.contentId);
+  }
+
+  prepareWrite() {
+    return prepareReplicaWrite(this.db);
   }
 
   commitCheckpoint(write: {

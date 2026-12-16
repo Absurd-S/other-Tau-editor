@@ -25,6 +25,7 @@ import { setup } from "./manager-node-document.helpers";
 import { readCacheRecoveryPackets } from "./cache-recovery.helpers";
 import { preserveSessionCheckpoints } from "../../content-runtime/drain";
 import { LocalContentSource } from "../../content-runtime/local-content-source";
+import * as managed from "../../database-replication/managed";
 import { must } from "../../../test-support";
 
 afterEach(resetAfterEach);
@@ -60,6 +61,67 @@ describe("冷缓存恢复与资料库切换", () => {
     expect(store.db.prepare("SELECT status FROM cache_recovery_batches").pluck().all()).toEqual([
       "pending",
     ]);
+  });
+
+  it("关页排空在事务外等待主库可写，核验放行后才确认正文", async () => {
+    const { local, localSessions, localId, db } = await setup();
+    const session = must(localSessions.get(localId), "local session");
+    await local.project(session);
+    const before = ContentDocumentTable.read(db, 7);
+    const tree = new NodeTree(session.doc);
+    tree.insertText("paragraph", 0, "排空前输入", {});
+    tree.dispose();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    vi.spyOn(managed, "prepareReplicaWrite").mockImplementationOnce(database => {
+      if (database !== db) throw new Error("等待了错误的连接");
+      entered.resolve();
+      return release.promise;
+    });
+    const draining = local.drainDatabase({ reason: "window-close" });
+    try {
+      await Promise.race([entered.promise, draining]);
+      expect(db.inTransaction).toBe(false);
+      expect(ContentDocumentTable.read(db, 7)).toEqual(before);
+    } finally {
+      release.resolve();
+    }
+    const drain = await draining;
+    drain.commit();
+    expect(JSON.stringify(ContentDocumentTable.read(db, 7)?.content)).toContain("排空前输入");
+    expect(session.projectionDirty).toBe(false);
+  });
+
+  it("仅标题投影等待时替换同名库，不确认旧修订并保留可重试输入", async () => {
+    const { local, localSessions, localId, db } = await setup();
+    const session = must(localSessions.get(localId), "local session");
+    await local.project(session);
+    db.exec(
+      "INSERT INTO articles(id,title,create_time,update_time,content_id) VALUES (1,'',1,50,7)"
+    );
+    const title = () => db.prepare("SELECT title FROM articles WHERE id=1").pluck().get();
+    session.doc.getText("title").insert(0, "等待期间切库");
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    vi.spyOn(managed, "prepareReplicaWrite").mockImplementationOnce(() => {
+      entered.resolve();
+      return release.promise;
+    });
+    const saving = local.project(session);
+    const replacement = new Database(":memory:");
+    try {
+      await Promise.race([entered.promise, saving]);
+      host.databases.set("library", replacement);
+      release.resolve();
+      await saving;
+      expect(title()).toBe("");
+      expect(session.projectionDirty).toBe(true);
+    } finally {
+      host.databases.set("library", db);
+      replacement.close();
+    }
+    await local.project(session);
+    expect(title()).toBe("等待期间切库");
   });
 
   it("取消超时保存立即恢复编辑，迟到的资源准备不能再写入主库", async () => {

@@ -127,6 +127,70 @@ const sourceEvents = (target: Peer) =>
     target.db.prepare("SELECT count(*) FROM replica_events WHERE actor='target'").pluck().get()
   );
 
+function pauseWrite(target: Peer) {
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  vi.spyOn(target.store, "prepareWrite").mockImplementationOnce(() => {
+    entered.resolve();
+    return resume.promise;
+  });
+  return { entered: entered.promise, resume: resume.resolve };
+}
+
+it("创建白板等待核验时切换同名连接，两个库都不接收旧请求", async () => {
+  const f = await fixture();
+  const model = board();
+  model.submit([{ type: "create_page", title: "创建期间切库" }], "seed");
+  const state = Y.encodeStateAsUpdate(model.doc);
+  const gate = pauseWrite(f.target);
+  const creating = f.host.sessions.create("library", "new-board", state, "board");
+  await Promise.race([gate.entered, creating]);
+  f.host.swap(f.source.db);
+  gate.resume();
+  await expect(creating).rejects.toThrow("切换了数据库连接");
+  for (const side of [f.source, f.target]) expect(repository(side.db).read("new-board")).toBeNull();
+  f.host.swap(f.target.db);
+  const created = await f.host.sessions.create("library", "new-board", state, "board");
+  expect(created.contentIds).toHaveLength(1);
+});
+
+it.each(["lease", "document"])(
+  "按 %s 冲刷在事务外等待安装，合入等待期间到达的远端修改后再确认本机日志",
+  async path => {
+    const control = { fail: false };
+    const f = await fixture(control);
+    control.fail = true;
+    const local = await append(f.host, f.opened, f.view, f.content.id, "-待冲刷");
+    expect(local.projectedRevision).toBeLessThan(local.revision);
+    control.fail = false;
+    const gate = pauseWrite(f.target);
+    const saving =
+      path === "lease"
+        ? f.host.sessions.flush(f.opened.leaseId, 7)
+        : f.host.sessions.flushDocument("library", "document");
+    try {
+      await Promise.race([gate.entered, saving]);
+      expect(f.target.db.inTransaction).toBe(false);
+      expect(sourceEvents(f.target)).toBe(0);
+      change(f.content.model, f.content.id, "-安装到达");
+      update(f.source.db, f.content.model);
+      await exchange(f.source.store, f.target.store);
+    } finally {
+      gate.resume();
+    }
+    await saving;
+    const stored = repository(f.target.db).read("document");
+    if (!stored) throw new Error("白板丢失");
+    const merged = text(board(stored.state), f.content.id);
+    expect(merged).toContain("-安装到达");
+    expect(merged).toContain("-待冲刷");
+    expect(f.host.journal.load(journalKey(f.opened.identity))?.projectedRevision).toBe(
+      stored.revision
+    );
+    expect(sourceEvents(f.target)).toBe(1);
+  }
+);
+
 it("远端状态进入原租约和 Y.Doc，纯接收不制造编辑事件或改动来源时间", async () => {
   const f = await fixture(),
     originalDoc = f.view.doc,

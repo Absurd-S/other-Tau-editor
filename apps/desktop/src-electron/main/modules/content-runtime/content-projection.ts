@@ -8,6 +8,7 @@ import {
 } from "@tau/collaboration";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import databaseModule from "../database";
+import { prepareReplicaWrite } from "../database-replication/managed";
 import { findCollaborationBinding } from "../collaboration-guard";
 import type { projectContentTitle } from "../collaboration/content-sessions";
 import {
@@ -220,8 +221,7 @@ export async function projectSession(
     };
     if (changes && head.revision !== expectedRevision)
       throw new Error("正文投影修订冲突，已保留原缓存并暂停写入");
-    let changed = false;
-    let titles: ReturnType<typeof projectContentTitle> = [];
+    let write: ContentProjectionWrite;
     if (!changes || changes.content || changes.contracts) {
       const tree = session.projectionTree;
       const incrementalScope =
@@ -271,23 +271,9 @@ export async function projectSession(
         content = value.content;
       }
       selectedBlocks = content.length;
-      checkScope?.();
-      if (
-        databaseModule.getDatabase(source.databaseName) !== database ||
-        !database.open ||
-        runtime.sessions.get(session.info.id) !== session ||
-        session.info.source !== source
-      ) {
-        session.projectionDirty = true;
-        reportContentSaveIssue(session, "target-changed");
-        return;
-      }
-      stage = "commit";
-      // 资源本地化期间，其他入口可能已提交并推进会话观察到的修订。
-      let result: ReturnType<ContentProjectionStore["commit"]>;
       if (incrementalScope) {
         if (!expectedRevision) throw new Error("增量投影缺少基准修订");
-        result = projection.commit({
+        write = {
           kind: "blocks",
           ...common,
           expectedRevision,
@@ -295,31 +281,47 @@ export async function projectSession(
           order: structural ? content.map(node => String(node.collabId)) : undefined,
           count: blocks => getContentLength(blocks as import("slate").Descendant[]),
           countRules: JSON.stringify(desktopContentMetrics.rules),
-        });
+        };
       } else {
-        result = projection.commit({
+        write = {
           kind: "snapshot",
           ...common,
           expectedRevision,
           content,
           count: getContentLength(content as import("slate").Descendant[]),
           changes,
-        });
+        };
       }
-      changed = result.changed;
-      writtenBlocks = result.writtenBlocks;
-      titles = result.titles;
-      committed = true;
     } else {
       path = "state";
-      stage = "commit";
-      titles = projection.commit({
-        ...common,
-        kind: "state",
-        expectedRevision: head.revision,
-      }).titles;
-      committed = true;
+      write = { ...common, kind: "state", expectedRevision: head.revision };
     }
+    stage = "commit";
+    // 资源本地化后仍可能遇到独占安装。等待期间不能推进本轮快照的修订。
+    const targetCurrent = () => {
+      checkScope?.();
+      if (
+        database.open &&
+        databaseModule.getDatabase(source.databaseName) === database &&
+        runtime.sessions.get(session.info.id) === session &&
+        session.info.source === source
+      )
+        return true;
+      session.projectionDirty = true;
+      reportContentSaveIssue(session, "target-changed");
+      return false;
+    };
+    if (!targetCurrent()) return;
+    const ready = prepareReplicaWrite(database);
+    if (ready) {
+      await ready;
+      if (!targetCurrent()) return;
+    }
+    const result = projection.commit(write);
+    const changed = result.changed;
+    writtenBlocks = result.writtenBlocks;
+    const titles = result.titles;
+    committed = true;
     stage = "acknowledge";
     const saved = projection.readHead();
     source.projectionRevision = saved.revision;

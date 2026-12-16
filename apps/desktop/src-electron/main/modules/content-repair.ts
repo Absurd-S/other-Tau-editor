@@ -12,6 +12,7 @@ import { ContentDocumentTable } from "./tables/content-document";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { emitContentWritten } from "./content-events";
 import { findCollaborationBinding } from "./collaboration-guard";
+import { prepareReplicaWrite } from "./database-replication/managed";
 import { isSupportedContentStorageVersion } from "@tau/db-schema";
 import { readContractDictionary } from "@tau/database-replication/main/content-contract-store";
 import { ContentDocumentStateTable } from "./tables/content-document-state";
@@ -106,6 +107,8 @@ export async function repairContentForOpen(
     content: ContentNode[];
     contracts: ContentContractDictionary;
   }>({ operation: "repair-content", content, contracts: contracts ?? {} });
+  const ready = prepareReplicaWrite(db);
+  if (ready) await ready;
   if (!current() || !db.open) throw new Error("资料库已切换，请重新打开内容");
   if (findCollaborationBinding(db, contentId)) return false;
   const latest = readRaw(db, contentId);

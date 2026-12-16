@@ -106,6 +106,7 @@ export interface ContentRuntimeStorage {
     | "head"
     | "snapshot"
     | "checkpoint"
+    | "prepareWrite"
     | "commitCheckpoint"
     | "pendingIntents"
     | "initial"

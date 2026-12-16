@@ -23,6 +23,7 @@ import type { AgentBoardRequest } from "../../../../shared/whiteboard-agent";
 import { agentContracts, editAgentCandidate, identifyAgentBatch } from "./agent";
 import { mindError, mindErrorDetails } from "../../../../shared/whiteboard-mindmap";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import { prepareReplicaWrite } from "../database-replication/managed";
 import { WhiteboardJournal, journalKey, stateHash, type JournalDocument } from "./journal";
 import {
   WhiteboardDocumentRepository,
@@ -171,13 +172,20 @@ export class WhiteboardDocumentSessions {
       ...(session.error ? { error: session.error } : {}),
     };
   }
-  private project(
+  private async project(
     session: Session,
     prepared?: PreparedProjection,
     bodyOnly = false,
     verified?: JournalDocument
-  ): void {
+  ): Promise<void> {
     try {
+      const value = session.value;
+      const ready = prepareReplicaWrite(session.db);
+      if (ready) {
+        await ready;
+        if (!this.journal.db.open || session.value !== value)
+          throw new Error("白板投影期间会话已变化，原日志保留");
+      }
       const previous = session.value.projectedRevision;
       const repo = this.sessionRepository(session);
       if (
@@ -237,6 +245,9 @@ export class WhiteboardDocumentSessions {
       !this.replicated(session.value.databaseName)
     )
       return false;
+    // 安装可能推进同一白板的修订，须从安装后的主库读取合并基线。
+    const ready = prepareReplicaWrite(session.db);
+    if (ready) await ready;
     const repo = this.connection(session),
       observed = repo.read(session.value.documentId),
       previous = session.value;
@@ -293,7 +304,7 @@ export class WhiteboardDocumentSessions {
     });
     session.needsReclaim = prepared.facts.needsReclaim;
     session.value = next;
-    this.project(session, prepared.projection);
+    await this.project(session, prepared.projection);
     this.notify(session, update);
     return true;
   }
@@ -315,7 +326,7 @@ export class WhiteboardDocumentSessions {
       try {
         const changed = await this.run(key, 0, async () => {
           const changed = await this.mergeReplica(session);
-          if (!changed && session.error) this.project(session);
+          if (!changed && session.error) await this.project(session);
           if (session.error) throw new Error(session.error);
           return changed;
         });
@@ -404,6 +415,8 @@ export class WhiteboardDocumentSessions {
     try {
       if (this.repository(databaseName).db !== repo.db) throw new Error("创建期间切换了数据库连接");
       const resources = await this.prepareResources(repo.db, documentId, state);
+      const ready = prepareReplicaWrite(repo.db);
+      if (ready) await ready;
       if (this.repository(databaseName).db !== repo.db) throw new Error("创建期间切换了数据库连接");
       const created = repo.create(documentId, model, owner, resources);
       const emptyHolds = !collectWhiteboardRelations(model, true).length;
@@ -580,7 +593,7 @@ export class WhiteboardDocumentSessions {
         needsReclaim: facts.needsReclaim,
       };
       try {
-        if (!(await this.mergeReplica(session))) this.project(session);
+        if (!(await this.mergeReplica(session))) await this.project(session);
       } catch (error) {
         session.appendWorker?.dispose();
         throw error;
@@ -666,7 +679,7 @@ export class WhiteboardDocumentSessions {
       if (lease.seals.size) throw new Error("白板视图已经封存");
       if (this.journal.receipt(lease.key, batchId, update) !== null) {
         this.connection(session);
-        this.project(session);
+        await this.project(session);
         return this.receipt(session);
       }
       const { databaseName, documentId, sourceId, baselineId, epoch, revision, state } =
@@ -690,7 +703,7 @@ export class WhiteboardDocumentSessions {
         this.blocked(databaseName, documentId)
       )
         throw new Error("白板提交期间会话已变化");
-      this.commitCandidate(
+      await this.commitCandidate(
         session,
         batchId,
         update,
@@ -700,7 +713,7 @@ export class WhiteboardDocumentSessions {
       return this.receipt(session);
     });
   }
-  private commitCandidate(
+  private async commitCandidate(
     session: Session,
     batchId: string,
     update: Uint8Array,
@@ -713,7 +726,7 @@ export class WhiteboardDocumentSessions {
     rememberValidatedCheckpoint(next.hash, { ...facts, emptyHolds: !retained.length });
     session.needsReclaim = facts.needsReclaim;
     session.value = next;
-    this.project(session, projection, bodyOnly, previous);
+    await this.project(session, projection, bodyOnly, previous);
     this.notify(session, update, origin);
   }
   async applyAgent(
@@ -806,7 +819,7 @@ export class WhiteboardDocumentSessions {
               state
             );
             commitAttempted = true;
-            this.commitCandidate(
+            await this.commitCandidate(
               session,
               batch.batchId,
               Y.encodeStateAsUpdate(doc, vector),
@@ -819,7 +832,7 @@ export class WhiteboardDocumentSessions {
             doc.destroy();
           }
         } else if (session.value.projectedRevision < revision) {
-          this.project(session);
+          await this.project(session);
           this.notify(session);
         }
         return {
@@ -886,7 +899,7 @@ export class WhiteboardDocumentSessions {
     const { lease, session } = this.require(leaseId, owner);
     return this.run(lease.key, 0, async () => {
       await this.mergeReplica(session);
-      this.project(session);
+      await this.project(session);
       this.notify(session);
       if (session.error) throw new Error(session.error);
       return this.receipt(session);
@@ -1008,6 +1021,7 @@ export class WhiteboardDocumentSessions {
       document_id: string;
     }[];
     for (const row of rows) {
+      if (this.repository(databaseName).db !== repo.db) throw new Error("冲刷期间切换了数据库连接");
       await this.flushDocument(databaseName, row.document_id);
     }
   }
@@ -1030,8 +1044,9 @@ export class WhiteboardDocumentSessions {
           if (this.opening.get(key) === pending) this.opening.delete(key);
         }
       }
+      if (session.db !== repo.db) throw new Error("冲刷期间切换了数据库连接");
       await this.mergeReplica(session);
-      this.project(session);
+      await this.project(session);
       if (session.error) throw new Error(session.error);
       this.evict(key);
     });
@@ -1045,7 +1060,7 @@ export class WhiteboardDocumentSessions {
         ![...this.leases.values()].some(lease => lease.key === key)
       ) {
         await this.mergeReplica(session);
-        this.project(session);
+        await this.project(session);
         if (session.error) throw new Error(session.error);
         this.evict(key);
       }
