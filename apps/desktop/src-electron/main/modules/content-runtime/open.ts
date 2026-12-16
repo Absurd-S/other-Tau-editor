@@ -177,6 +177,7 @@ export async function openContent(
         throw new Error("资料库或正文身份已变化");
     });
   const source = session?.info.source;
+  let cacheRecovered = false;
   if (session) runtime.idleClosures.delete(session);
   if (session?.info.mode === "local" && source) {
     if (!matches(source, head)) {
@@ -238,27 +239,33 @@ export async function openContent(
         source.contentDocumentId &&
         source.projectionRevision === head.revision
       ) {
-        await recoverContentDrafts(runtime.store, session, runtime.contentUpdates(), () => {
-          try {
-            check();
-          } catch {
-            return false;
-          }
-          if (
-            runtime.sessions.get(id) !== recovered ||
-            recovered.info.source !== source ||
-            recovered.info.frozen ||
-            hasViews() ||
-            repository.shared()
-          )
-            return false;
-          const latest = repository.head();
-          return Boolean(
-            matches(source, latest) &&
-            latest?.revision === head.revision &&
-            source.projectionRevision === head.revision
-          );
-        });
+        cacheRecovered = await recoverContentDrafts(
+          runtime.store,
+          session,
+          runtime.contentUpdates(),
+          () => {
+            try {
+              check();
+            } catch {
+              return false;
+            }
+            if (
+              runtime.sessions.get(id) !== recovered ||
+              recovered.info.source !== source ||
+              recovered.info.frozen ||
+              !runtime.canRecoverInput(recovered) ||
+              repository.shared()
+            )
+              return false;
+            const latest = repository.head();
+            return Boolean(
+              matches(source, latest) &&
+              latest?.revision === head.revision &&
+              source.projectionRevision === head.revision
+            );
+          },
+          checkpoint?.state
+        );
       }
       check();
       if (repository.shared()) return runtime.openSharedContent(event, target, check);
@@ -374,7 +381,7 @@ export async function openContent(
       if (runtime.sessions.get(id)?.doc !== doc) doc.destroy();
     }
   }
-  if (!session.info.frozen && !session.info.leaving) {
+  if (!cacheRecovered && !session.info.frozen && !session.info.leaving) {
     const opened = session,
       source = opened.info.source,
       checkpoint = repository.checkpoint();

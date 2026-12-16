@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { host, resetAfterEach } from "../collaboration/__tests__/manager-node-document.mocks";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
@@ -74,6 +74,7 @@ it("后台从归档发现关闭正文，资料库改名后仍按稳定来源保�
     await f.db.backup(join(output, `${stage}-main.db`));
   };
   await snapshot("before");
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   const page = await f.sessionRuntime.preparePendingContent();
   expect(page?.results).toContainEqual(
     expect.objectContaining({ status: "prepared", contentId: 7, pending: false })
@@ -83,6 +84,25 @@ it("后台从归档发现关闭正文，资料库改名后仍按稳定来源保�
     f.localStore.db.prepare("SELECT * FROM cache_recovery_sources").all().length
   ).toBeGreaterThan(0);
   await snapshot("restored");
+  // 已接纳的批次仍需保护原件，过去每个后台周期都会为此重开正文。
+  vi.setSystemTime(Date.now() + 600_000);
+  expect((await f.sessionRuntime.preparePendingContent())?.results).toEqual([]);
+  const restored = f.localSessions.get(f.localId);
+  if (!restored) throw new Error("恢复会话不存在");
+  f.localState.saveInputDraft({ ...identity, workspaceId: "renamed" }, "new-view", {
+    nodeId: "source",
+    field: "code",
+    value: "后到的源码",
+    revision: "next",
+    sequence: 1,
+  });
+  f.localStore.set(sourceDraftKey("new-view", "source", "code"), {
+    value: "关闭后恢复的源码",
+    sequence: 1,
+  });
+  f.sessionRuntime.releaseReplacedSession(restored, "新归档");
+  await f.sessionRuntime.preparePendingContent();
+  expect(ContentDocumentTable.read(f.db, 7)?.content[0].code).toBe("后到的源码");
 });
 
 it("损坏原包按页保留，后面的有效来源仍可发现且出生变化不定位旧稿", async () => {
@@ -114,7 +134,13 @@ it("损坏原包按页保留，后面的有效来源仍可发现且出生变化�
     discovery = new ClosedCacheRecoveryDiscovery(f.localStore);
   await discovery.index(() => undefined);
   await discovery.index(() => undefined);
-  expect(discovery.page(f.db)).toEqual([7]);
+  const targets = discovery.page(f.db);
+  expect(targets.map(item => item.contentId)).toEqual([7]);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  discovery.finish(f.db, targets[0], { status: "pending", contentId: 7 });
+  expect(discovery.page(f.db)).toEqual([]);
+  vi.setSystemTime(Date.now() + 600_000);
+  expect(discovery.page(f.db).map(item => item.contentId)).toEqual([7]);
   f.db.exec("UPDATE contents SET create_time=2 WHERE id=7");
   expect(discovery.page(f.db)).toEqual([]);
   expect(
@@ -201,6 +227,7 @@ it("整库缓存让位后的两份源码按原会话分别恢复，工作区材�
       )
       .all()
   ).toHaveLength(1);
+  expect((await f.sessionRuntime.preparePendingContent())?.results).toEqual([]);
   if (directory) {
     await f.localStore.db.backup(join(directory, "result-cache.db"));
     await f.db.backup(join(directory, "result-main.db"));

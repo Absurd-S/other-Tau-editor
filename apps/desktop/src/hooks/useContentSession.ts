@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { ContentSessionTarget } from "@tau/collaboration";
 import useSettingStore from "@/stores/useSettingStore";
 import { useHooksFeedbackI18n } from "@/hooks/i18n";
@@ -15,9 +15,11 @@ export default function useContentSession(
   const databaseName = useSettingStore(state => state.setting.database.active);
   const key = contentSessionKey(databaseName, contentId || 0);
   const entry = useContentSessionStore(state => state.entries[key]);
-  const revision = useContentSessionStore(state => state.revision);
+  const revision = useContentSessionStore(state => state.revisions[key] ?? 0);
+  const connection = useContentSessionStore(state => state.connections[databaseName] ?? 0);
   const [error, setError] = useState<string>();
   const { t } = useHooksFeedbackI18n();
+  const loadFailed = useEffectEvent(() => t("content.loadFailed"));
   const sourceRef = useRef(source);
   sourceRef.current = source;
   useEffect(() => {
@@ -34,12 +36,12 @@ export default function useContentSession(
       })
       .catch(failure => {
         operation.end("error");
-        if (active) setError(failure instanceof Error ? failure.message : t("content.loadFailed"));
+        if (active) setError(failure instanceof Error ? failure.message : loadFailed());
       });
     return () => {
       active = false;
       operation.end("cancelled");
     };
-  }, [contentId, databaseName, revision, source?.sourceType, source?.sourceId]);
+  }, [contentId, databaseName, connection, revision, source?.sourceType, source?.sourceId]);
   return { entry, error, databaseName };
 }

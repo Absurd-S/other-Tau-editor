@@ -10,7 +10,8 @@ export async function recoverContentDrafts(
   store: CollaborationLocalStore,
   session: RuntimeSession,
   updates: NodeSessionUpdates,
-  isCurrent: () => boolean
+  isCurrent: () => boolean,
+  trustedState?: Uint8Array
 ) {
   const info = session.info;
   if (
@@ -23,12 +24,13 @@ export async function recoverContentDrafts(
     !info.source?.librarySourceId ||
     !info.source.contentDocumentId
   )
-    return;
+    return false;
   const check = () => {
     if (!isCurrent()) throw new Error("正文草稿恢复期间视图或来源已变化，原稿保留");
   };
   promoteCacheDrafts(store, info, check);
-  await recoverArchivedCache(store, updates, session, check);
+  await recoverArchivedCache(store, updates, session, check, trustedState);
+  return true;
 }
 
 export function saveSourceInput(

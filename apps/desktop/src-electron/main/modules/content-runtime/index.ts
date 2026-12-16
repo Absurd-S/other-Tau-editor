@@ -632,6 +632,14 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
     return this.storage.nodeUpdates;
   }
 
+  canRecoverInput(session: RuntimeSession) {
+    return (
+      !this.draining.has(session) &&
+      !session.drainingViews?.size &&
+      ![...this.views.values()].some(view => view.documentId === session.info.id)
+    );
+  }
+
   recoverCache(session: RuntimeSession, check: () => void, trustedState?: Uint8Array) {
     return recoverArchivedCache(
       this.store,
@@ -639,10 +647,7 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
       session,
       check,
       trustedState,
-      () =>
-        !this.draining.has(session) &&
-        !session.drainingViews?.size &&
-        ![...this.views.values()].some(view => view.documentId === session.info.id)
+      () => this.canRecoverInput(session)
     );
   }
 

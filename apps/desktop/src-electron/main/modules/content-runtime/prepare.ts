@@ -109,15 +109,24 @@ export async function prepareContent(
     if (borrowed) {
       const recovered = session;
       trace?.at("draft-recovery");
-      await recoverContentDrafts(runtime.store, recovered, runtime.contentUpdates(), () => {
-        assertCurrent();
-        return (
-          ![...runtime.views.values()].some(view => view.documentId === recovered.info.id) &&
-          recovered.info.source?.projectionRevision === repository.head()?.revision
-        );
-      });
-      trace?.at("cache-recovery");
-      await runtime.recoverCache(session, assertCurrent, repository.checkpoint()?.state);
+      const checkpoint = repository.checkpoint();
+      const restored = await recoverContentDrafts(
+        runtime.store,
+        recovered,
+        runtime.contentUpdates(),
+        () => {
+          assertCurrent();
+          return (
+            runtime.canRecoverInput(recovered) &&
+            recovered.info.source?.projectionRevision === repository.head()?.revision
+          );
+        },
+        checkpoint?.state
+      );
+      if (!restored) {
+        trace?.at("cache-recovery");
+        await runtime.recoverCache(session, assertCurrent, checkpoint?.state);
+      }
     }
     trace?.at("resource-update");
     if (prepareResources)
@@ -292,13 +301,23 @@ export class PendingContentPreparation {
         );
         check();
         const prepared = new Set(page.results.map(result => result.contentId));
-        for (const contentId of recovery.page(db)) {
-          check();
+        for (const item of recovery.page(db)) {
+          const { contentId } = item;
           if (prepared.has(contentId)) continue;
+          await setImmediate();
+          check();
+          const session = this.runtime.findContent(name.replace(/\.db$/, ""), contentId);
+          if (session && !this.runtime.canRecoverInput(session)) continue;
           try {
-            page.results.push(await this.runtime.prepareContent({ db, name }, contentId, check));
+            const result = await this.runtime.prepareContent({ db, name }, contentId, check);
+            check();
+            const current = this.runtime.findContent(name.replace(/\.db$/, ""), contentId);
+            if (!current || this.runtime.canRecoverInput(current))
+              recovery.finish(db, item, result);
+            page.results.push(result);
           } catch (error) {
             check();
+            recovery.finish(db, item);
             page.results.push({
               status: "failed",
               contentId,

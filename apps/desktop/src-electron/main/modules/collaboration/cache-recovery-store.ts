@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
 import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import { RECOVERY_PART_BYTES } from "@tau/db-schema/recovery";
 import {
   cacheRecoverySourceKey,
@@ -20,15 +21,27 @@ import {
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const columns = `r.id,r.component_id AS batchId,r.table_name AS "table",r.source_id AS source,
   r.reason_code AS reason,r.byte_length AS bytes,r.part_count AS parts`;
+// 新归档可能尚未建索引，仍须从原件核验归属。
+const witnesses = `FROM cache_recovery_members m
+  JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id
+  LEFT JOIN cache_recovery_sources s ON s.record_id=r.id
+  WHERE b.status='pending' AND r.table_name='sessions' AND r.component_id=m.batch_id
+    AND (s.record_id IS NULL OR s.source_key=?)`;
 
 /** 只提供保全原件和原子接纳回执，不能释放恢复持有。 */
 export class SqliteCacheRecovery implements CacheRecoveryPort, CacheRecoveryDiscoveryPort {
   constructor(private readonly db: Database.Database) {}
 
+  // 首次保全缓存时才建 recovery_records，空缓存不能直接联查。
+  private hasPendingBatches() {
+    return this.db
+      .prepare("SELECT 1 FROM cache_recovery_batches WHERE status='pending' LIMIT 1")
+      .get();
+  }
+
   hasMaterials(info: CollaborationSession, doc: Y.Doc): boolean {
-    if (
-      this.db.prepare("SELECT 1 FROM cache_recovery_batches WHERE status='pending' LIMIT 1").get()
-    )
+    const sourceKey = cacheRecoverySourceKey(info);
+    if (this.hasPendingBatches() && this.db.prepare(`SELECT 1 ${witnesses} LIMIT 1`).get(sourceKey))
       return true;
     const identity = readDocumentIdentity(doc);
     return Boolean(
@@ -36,15 +49,12 @@ export class SqliteCacheRecovery implements CacheRecoveryPort, CacheRecoveryDisc
         .prepare(
           "SELECT 1 FROM cache_recovery_adoptions WHERE source_key=? AND baseline_id=? AND epoch=? LIMIT 1"
         )
-        .get(cacheRecoverySourceKey(info), identity.baselineId, identity.epoch)
+        .get(sourceKey, identity.baselineId, identity.epoch)
     );
   }
 
   async unindexed(after: string, limit: number) {
-    if (
-      !this.db.prepare("SELECT 1 FROM cache_recovery_batches WHERE status='pending' LIMIT 1").get()
-    )
-      return { entries: [], after, hasMore: false };
+    if (!this.hasPendingBatches()) return { entries: [], after, hasMore: false };
     const entries = this.db
       .prepare(`SELECT ${columns} FROM cache_recovery_members m
       JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id
@@ -93,17 +103,12 @@ export class SqliteCacheRecovery implements CacheRecoveryPort, CacheRecoveryDisc
       .immediate();
   }
 
-  async batches(_cacheId: string, _sourceKey: string, after: string) {
-    if (
-      !this.db.prepare("SELECT 1 FROM cache_recovery_batches WHERE status='pending' LIMIT 1").get()
-    )
-      return { entries: [], after, hasMore: false };
+  async batches(_cacheId: string, sourceKey: string, after: string) {
+    if (!this.hasPendingBatches()) return { entries: [], after, hasMore: false };
     const rows = this.db
-      .prepare(`SELECT ${columns},b.scope_kind AS scope,b.document_id AS scopeId FROM cache_recovery_members m
-      JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id
-      WHERE b.status='pending' AND r.table_name='sessions' AND r.component_id=m.batch_id
+      .prepare(`SELECT ${columns},b.scope_kind AS scope,b.document_id AS scopeId ${witnesses}
       AND r.id>? ORDER BY r.id LIMIT 17`)
-      .all(after) as (CacheRecoveryMaterial & {
+      .all(sourceKey, after) as (CacheRecoveryMaterial & {
       scope: "document" | "workspace";
       scopeId: string;
     })[];
@@ -139,6 +144,7 @@ export class SqliteCacheRecovery implements CacheRecoveryPort, CacheRecoveryDisc
 
   async parts(material: CacheRecoveryMaterial, after: number) {
     if (!Number.isSafeInteger(after) || after < 0) throw new Error("缓存材料分片游标无效");
+    if (after > 0) await setImmediate();
     const rows = this.db
       .prepare(`SELECT p.part_index,CASE WHEN typeof(p.data)='blob' AND length(p.data)<=? THEN p.data END AS data FROM recovery_record_parts p
       JOIN cache_recovery_members m ON m.record_id=p.record_id
