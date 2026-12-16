@@ -807,6 +807,7 @@ it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
     const { directory, desktopBackgroundPlan, desktopBackgroundVerification } =
       await upgradeWorkers(onTestFinished);
     const results = [];
+    const browseBudgetMs = 100;
     for (const [size, extraRows] of [
       [16, 0],
       [160, 0],
@@ -817,6 +818,8 @@ it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
       writeFileSync(file, await projectImage(size, extraRows));
       const seedMs = Math.round(performance.now() - seedStart);
       const db = new Database(file);
+      // 内存库序列化后落盘默认使用回滚日志，测量前恢复桌面主库的 WAL 模式。
+      expect(db.pragma("journal_mode=WAL", { simple: true })).toBe("wal");
       const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
       const events: ReplicaDiagnosticEvent[] = [];
       const { signal } = new AbortController();
@@ -883,11 +886,20 @@ it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
         let maxRows = 0,
           maxChecks = 0;
         const measurements = events.length;
+        const slowWrites = [];
         for (let i = 0; i < 12; i++) {
+          const firstEvent = events.length;
           const before = performance.now();
           if (i % 2) RandomWalkTable.markSeen(proxy, { kind: "project-item", id: i + 1 });
           else ProjectTable.recordOpen(proxy, 1, i + 1);
-          (i % 2 ? walk : project).push(performance.now() - before);
+          const elapsedMs = performance.now() - before;
+          (i % 2 ? walk : project).push(elapsedMs);
+          if (elapsedMs >= browseBudgetMs)
+            slowWrites.push({
+              operation: i % 2 ? "walk" : "project",
+              elapsedMs,
+              events: events.slice(firstEvent),
+            });
         }
         for (const event of events.slice(measurements)) {
           if (event.action !== "transaction" || event.role !== "source") continue;
@@ -978,6 +990,7 @@ it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
           project: summarize(project),
           walk: summarize(walk),
           publication: summarize(publication),
+          slowWrites,
           maxRows,
           maxChecks,
           wait: summarize(wait),
@@ -1019,8 +1032,8 @@ it.runIf(process.env.TAU_PROJECT_PUBLICATION_BENCH === "1")(
       expect(sample.audits).toBeGreaterThanOrEqual(sample.recoveries + 1);
       expect(sample.replays).toBeGreaterThan(0);
       expect(sample.recoveries).toBe(sample.wait.count);
-      expect(sample.project.p95).toBeLessThan(100);
-      expect(sample.walk.p95).toBeLessThan(100);
+      expect(sample.project.p95).toBeLessThan(browseBudgetMs);
+      expect(sample.walk.p95).toBeLessThan(browseBudgetMs);
       expect(sample.stall.max).toBeLessThan(500);
     }
   },

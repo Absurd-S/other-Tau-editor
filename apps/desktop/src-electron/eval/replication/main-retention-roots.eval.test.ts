@@ -242,7 +242,7 @@ for (const platform of ["node", "wasm"] as const) {
           .map(value => value.rootHash)
           .sort()
       );
-      expect(f.driver.db.serialize()).toEqual(before);
+      expect(Buffer.compare(f.driver.db.serialize(), before)).toBe(0);
       const directory = resolve("../../output/replica-business/main-retention-roots", randomUUID());
       mkdirSync(directory, { recursive: true });
       writeFileSync(join(directory, `${platform}.sqlite`), before);
@@ -274,21 +274,21 @@ for (const platform of ["node", "wasm"] as const) {
         complete: false,
         blockers: expect.arrayContaining(["opaque-material"]),
       });
-      expect(f.driver.db.serialize()).toEqual(before);
+      expect(Buffer.compare(f.driver.db.serialize(), before)).toBe(0);
       f.driver.db.exec("UPDATE content_document_states SET state_hash='mismatch'");
       const mismatched = f.driver.db.serialize();
       expect(f.read()).toMatchObject({
         complete: false,
         blockers: expect.arrayContaining(["inspection-failed"]),
       });
-      expect(f.driver.db.serialize()).toEqual(mismatched);
+      expect(Buffer.compare(f.driver.db.serialize(), mismatched)).toBe(0);
       f.driver.db.exec("UPDATE content_document_states SET state=x'FF'");
       const damaged = f.driver.db.serialize();
       expect(f.read()).toMatchObject({
         complete: false,
         blockers: expect.arrayContaining(["inspection-failed"]),
       });
-      expect(f.driver.db.serialize()).toEqual(damaged);
+      expect(Buffer.compare(f.driver.db.serialize(), damaged)).toBe(0);
     } finally {
       f.store.close();
     }
@@ -379,8 +379,8 @@ it.runIf(process.env.TAU_REPLICA_RETENTION_ROOTS === "1")(
       });
       expect(result.rootIds).toContain(f.blobs.hot.rootHash);
       expect(errors).toEqual([]);
-      expect(cache.serialize()).toEqual(image);
-      expect(f.driver.db.serialize()).toEqual(original);
+      expect(Buffer.compare(cache.serialize(), image)).toBe(0);
+      expect(Buffer.compare(f.driver.db.serialize(), original)).toBe(0);
       const output = resolve("../../output/replica-business/mobile-cache-roots", randomUUID());
       mkdirSync(output, { recursive: true });
       writeFileSync(join(output, "main.sqlite"), original);
