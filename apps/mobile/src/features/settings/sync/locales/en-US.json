@@ -1,4 +1,7 @@
 {
+  "recover.reason": "Local data differs from sync history. Repair this library or keep a copy.",
+  "recover.open": "Recover library",
+  "pair.wrongLibrary": "Use the pairing code and sync service for the original library.",
   "deviceName.label": "Device name",
   "deviceName.hint": "This name appears in the synced devices list and is visible to collaborators.",
   "deviceName.edit": "Edit device name",

@@ -494,3 +494,59 @@ fn stamp_proves_only_an_uninterrupted_chain_of_rolled_back_writes() {
         false
     );
 }
+
+#[test]
+fn recovery_accepts_only_current_fact_updates_and_keeps_outbox_and_backup() {
+    use super::super::replica_recovery::{preview, repair};
+    let (db, scope) = fixture();
+    db.execute_batch("INSERT INTO replica_events VALUES('offline','native',1,1,x'01',0);INSERT INTO replica_outbox VALUES('offline');UPDATE facts SET label='external'").unwrap();
+    let mut session = Session::new(&db).unwrap();
+    session.attach(Some("facts")).unwrap();
+    db.execute_batch("UPDATE facts SET label='original'")
+        .unwrap();
+    let mut bytes = Vec::new();
+    session.changeset_strm(&mut bytes).unwrap();
+    drop(session);
+    db.execute_batch("UPDATE facts SET label='external'")
+        .unwrap();
+    let root = std::env::temp_dir().join(format!("tau-repair-{}", uuid::Uuid::new_v4()));
+    let label = |db: &Connection| {
+        db.query_row("SELECT label FROM facts", [], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    let stage = |data: &[u8], digest: &str| {
+        preview(
+            &db,
+            &scope,
+            "main",
+            &replica_commit::token(&db).unwrap(),
+            &STANDARD.encode(data),
+            digest,
+        )
+    };
+    let digest = crate::chunked_sync::hash(&bytes);
+    let invalid = delta();
+    assert!(stage(&invalid, &crate::chunked_sync::hash(&invalid)).is_err());
+    assert!(stage(&bytes, &crate::chunked_sync::hash(&invalid)).is_err());
+    let (stale, _) = stage(&bytes, &digest).unwrap();
+    db.execute_batch("INSERT INTO fact_effects VALUES(1,'late')")
+        .unwrap();
+    let apply = |token: &str| repair(&db, &root, &scope, "main", token);
+    assert!(apply(&stale).is_err());
+    let (replaced, _) = stage(&bytes, &digest).unwrap();
+    let (token, affected) = stage(&bytes, &digest).unwrap();
+    assert_eq!(affected, ["facts"]);
+    assert!(apply(&replaced).is_err());
+    assert!(repair(&db, &root, &scope, "other", &token).is_err());
+    assert_eq!(label(&db), "external");
+    let backup = apply(&token).unwrap();
+    assert!(apply(&token).is_err());
+    assert_eq!(label(&db), "original");
+    assert_eq!(label(&Connection::open(backup).unwrap()), "external");
+    assert!(db
+        .prepare("SELECT 1 FROM replica_outbox")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    std::fs::remove_dir_all(root).unwrap();
+}

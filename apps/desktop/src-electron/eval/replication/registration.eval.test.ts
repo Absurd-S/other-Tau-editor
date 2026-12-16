@@ -1958,6 +1958,7 @@ it("旧登记原密文不改写即可建立代次发现，未知或冲突索引�
     current.database().prepare("SELECT key,value FROM secrets ORDER BY key").all();
   const original = cipher();
   expect(await current.registrations.readGeneration(library.generation)).toBeUndefined();
+  expect(await current.registrations.read(library)).toEqual(record);
   expect(await current.registrations.request(library, request)).toEqual(record);
   expect(await current.registrations.readGeneration(library.generation)).toEqual(record);
   expect(

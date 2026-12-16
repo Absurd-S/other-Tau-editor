@@ -21,6 +21,7 @@ import {
 import { PAIRING_WORKSPACE_PREFIX } from "../../../../shared/sync-renderer";
 import { getLibraryCatalog, libraryRegistry } from "./host";
 import { normalizeLibraryName } from "./files";
+import { recoveryOwners } from "./recovery-owner";
 import { libraryNameForRequest } from "./request";
 import database from "../../modules/database";
 import settings from "../../modules/user-setting";
@@ -36,7 +37,20 @@ function pairingOwner(event: PairingEvent) {
   const workspace = syncRendererWorkspace(sender.id);
   if (!window || !workspace || event.senderFrame !== sender.mainFrame)
     throw new Error("REPLICA_PROVIDER_UNAVAILABLE: 同步服务尚未就绪");
-  const name = database.windowToDatabase.has(window.id) ? libraryNameForRequest(event) : undefined;
+  const owner = recoveryOwners.get(sender);
+  const recovery =
+    workspace.startsWith(PAIRING_WORKSPACE_PREFIX) && owner?.pairing ? owner : undefined;
+  const pairing = recovery?.pairing;
+  const name =
+    !recovery && database.windowToDatabase.has(window.id)
+      ? libraryNameForRequest(event)
+      : undefined;
+  const checkPairing = (request: ReplicaLibraryPairingRequest) => {
+    if (!pairing) return;
+    const remote = readReplicaPairing(request.pairing);
+    if (remote.sourceId !== pairing.sourceId || remote.epoch !== pairing.epoch)
+      throw new Error("REPLICA_PAIRING_CONFLICT: 请使用原资料库的配对码");
+  };
   const connection = name ? database.commandConnection(name) : undefined;
   // 同步桥只接受主窗口登记，首次配对还没有可绑定的数据库连接。
   if (
@@ -46,18 +60,21 @@ function pairingOwner(event: PairingEvent) {
   )
     throw new Error("DATABASE_REPLACED: 配对所属资料库已断开");
   const check = () => {
+    recovery?.check();
     if (
+      recovery?.pairing !== pairing ||
       window.isDestroyed() ||
       event.senderFrame !== sender.mainFrame ||
       syncRendererWorkspace(sender.id) !== workspace ||
       (name
         ? libraryNameForRequest(event) !== name ||
           database.commandConnection(name).connectionId !== connection?.connectionId
-        : database.windowToDatabase.has(window.id))
+        : !recovery && database.windowToDatabase.has(window.id))
     )
       throw new Error("DATABASE_REPLACED: 配对所属窗口或原资料库已变化");
   };
-  return { name, sender, check };
+  check();
+  return { name: name ?? recovery?.name, sender, check, checkPairing };
 }
 
 export async function beginDesktopReplicaPairing(
@@ -65,6 +82,7 @@ export async function beginDesktopReplicaPairing(
   input: ReplicaLibraryPairingRequest
 ) {
   const owner = pairingOwner(event);
+  owner.checkPairing(input);
   const name = normalizeLibraryName(input.name);
   const catalog = await getLibraryCatalog();
   const parent = await catalog.pairingParent(owner.name, name, input.parent);
@@ -106,7 +124,7 @@ export async function describeDesktopReplicaLibrary(event: PairingEvent) {
   });
 }
 export async function continueDesktopReplicaPairing(event: PairingEvent, id: string) {
-  const { name, sender, check } = pairingOwner(event);
+  const { name, sender, check, checkPairing } = pairingOwner(event);
   if (!name) {
     const { libraries } = await (await getLibraryCatalog()).read();
     if (libraries.some(item => item.id !== id))
@@ -134,6 +152,7 @@ export async function continueDesktopReplicaPairing(event: PairingEvent, id: str
     id,
     check,
     async install(request) {
+      checkPairing(request);
       const pairing = readReplicaPairing(request.pairing);
       const snapshot = await settings.getSettingSnapshot();
       const config = snapshot.sync?.plugin?.configurations?.[request.providerId];
@@ -197,6 +216,7 @@ export async function continueDesktopReplicaPairing(event: PairingEvent, id: str
       if (failure !== undefined) throw failure;
     },
     async publish(request) {
+      checkPairing(request);
       onProgress({ stage: "registering" });
       if (!request.parent) throw new Error("REPLICA_PAIRING_TARGET_INVALID: 原配对目标位置缺失");
       return publishDesktopReplicaLibrary({

@@ -3,6 +3,8 @@ import {
   AlertCircle,
   BookOpen,
   ChevronRight,
+  CloudDownload,
+  Copy,
   Database,
   History,
   PauseCircle,
@@ -20,6 +22,9 @@ import { databaseDisplayName, validateDatabaseName } from "../services/database-
 import { recoveryLibraries, recoveryCards, rememberUpgradeFailure } from "../services/tauri";
 import { UploadStartupFeedback } from "./StartupFailure";
 import { useShellI18n } from "./shell.i18n";
+
+import type { RecoveryPairing, previewRecovery } from "../services/replica-recovery";
+import { PairLibraryForm } from "../features/settings/sync/PairLibrarySection";
 
 function RowIcon({ tone = "muted", children }: { tone?: "accent" | "muted"; children: ReactNode }) {
   return (
@@ -129,19 +134,27 @@ export function LibraryRecovery({
   onRetry,
   onOpen,
   onCreate,
+  onRecovered,
+  onLoadSettings,
 }: {
   detail: string;
   onRetry(): void;
   onOpen(database: string, name: string, timestamp?: number): Promise<void>;
   onCreate(name: string): Promise<void>;
+  onLoadSettings(): Promise<unknown>;
+  onRecovered(name: string, paired: boolean): Promise<void>;
 }) {
   const { t } = useShellI18n();
   const [view, setView] = useState<"libraries" | "read">("libraries");
-  const [dialog, setDialog] = useState<"restore" | "create">();
+  const [dialog, setDialog] = useState<"restore" | "create" | "copy">();
   const [name, setName] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState("");
+  const untracked = detail.includes("REPLICA_UNTRACKED_WRITE:");
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof previewRecovery>>>();
+  const [pairing, setPairing] = useState<RecoveryPairing>();
+  const [scanner, setScanner] = useState(false);
   const list = useQuery({
     queryKey: ["recovery-libraries"],
     queryFn: recoveryLibraries,
@@ -150,16 +163,28 @@ export function LibraryRecovery({
   });
   const info = list.data;
   useEffect(() => {
-    if (info) rememberUpgradeFailure(info.database);
-  }, [info]);
+    if (info) rememberUpgradeFailure(info.database, detail);
+  }, [info, detail]);
   const submit = async (action: () => Promise<void>) => {
     if (busy) return;
     setBusy(true);
-    setFailed(false);
+    setFailure("");
     try {
       await action();
-    } catch {
-      setFailed(true);
+    } catch (error) {
+      const reason = String(error);
+      setFailure(
+        reason.includes("REPLICA_BACKUP_FAILED")
+          ? t("recover.backupFailed")
+          : reason.includes("REPLICA_PLAN_STALE")
+            ? t("recover.stale")
+            : reason.includes("DB_ALREADY_EXISTS")
+              ? t("recovery.invalid")
+              : untracked
+                ? t("recover.failed")
+                : t("recovery.unavailable")
+      );
+      setPreview(undefined);
       setDialog(undefined);
     } finally {
       setBusy(false);
@@ -169,6 +194,28 @@ export function LibraryRecovery({
   const backup = info?.backup;
   const currentName = databaseDisplayName(info?.database) || t("recovery.current");
 
+  if (pairing)
+    return (
+      <main className="mobile-kb-screen bg-page text-ink-1 flex flex-col">
+        <PageHeader
+          onBack={() => {
+            if (!busy && !scanner) setPairing(undefined);
+          }}
+          backLabel={t("recovery.libraries")}
+        />
+        <div className="mobile-page-scroll flex-1 overflow-y-auto px-4">
+          <div className="mx-auto max-w-lg">
+            <PairLibraryForm
+              providerId={pairing.registration.providerId}
+              scannerOpen={scanner}
+              setScannerOpen={setScanner}
+              adopt={name => onRecovered(name, true)}
+              recovery={{ ...pairing, setBusy }}
+            />
+          </div>
+        </div>
+      </main>
+    );
   if (view === "read") {
     return (
       <div className="mobile-kb-screen bg-page text-ink-1 flex flex-col">
@@ -232,7 +279,9 @@ export function LibraryRecovery({
                 </div>
               </div>
 
-              <p className="text-ink-2 text-[14px] leading-[1.6]">{t("recovery.reason")}</p>
+              <p className="text-ink-2 text-[14px] leading-[1.6]">
+                {t(untracked ? "recover.reason" : "recovery.reason")}
+              </p>
 
               <div className="text-ok flex items-start gap-1.5 text-[13px] leading-snug font-medium">
                 <ShieldCheck
@@ -241,7 +290,7 @@ export function LibraryRecovery({
                   className="mt-[2px] shrink-0"
                   aria-hidden="true"
                 />
-                <span>{t("recovery.safe")}</span>
+                <span>{t(untracked ? "recover.safe" : "recovery.safe")}</span>
               </div>
 
               <div className="flex flex-wrap gap-2.5 pt-1">
@@ -304,7 +353,67 @@ export function LibraryRecovery({
             </p>
           )}
 
-          {(list.isError || failed) && (
+          {untracked && info && (
+            <section>
+              <GroupLabel inset="settings" className="mt-0">
+                {t("recover.open")}
+              </GroupLabel>
+              <div className="setting-group">
+                {[
+                  {
+                    icon: History,
+                    title: t("recover.repair"),
+                    body: t("recover.repairBody"),
+                    run: () =>
+                      submit(async () => {
+                        const service = await import("../services/replica-recovery");
+                        setPreview(await service.previewRecovery(info.database));
+                      }),
+                  },
+                  {
+                    icon: CloudDownload,
+                    title: t("recover.pair"),
+                    body: t("recover.remoteBody"),
+                    run: () =>
+                      submit(async () => {
+                        await onLoadSettings();
+                        const service = await import("../services/replica-recovery");
+                        setPairing(await service.prepareRecoveryPairing(info.database));
+                      }),
+                  },
+                  {
+                    icon: Copy,
+                    title: t("recover.local"),
+                    body: t("recover.localBody"),
+                    run: () => {
+                      setName(t("recover.newName", { name: currentName }));
+                      setDialog("copy");
+                    },
+                  },
+                ].map(({ icon: Icon, title, body, run }) => (
+                  <button
+                    key={title}
+                    className="setting-row disabled:opacity-50"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void run()}
+                  >
+                    <RowIcon>
+                      <Icon size={16} />
+                    </RowIcon>
+                    <span className="min-w-0 flex-1 text-left">
+                      <span className="block text-[15px] font-medium">{title}</span>
+                      <span className="text-ink-2 mt-1 block text-[13px] leading-relaxed">
+                        {body}
+                      </span>
+                    </span>
+                    <ChevronRight size={15} className="text-ink-3 shrink-0" />
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+          {(list.isError || failure) && (
             <div
               role="alert"
               className="bg-danger-soft text-danger flex items-start gap-2.5 rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed"
@@ -315,7 +424,7 @@ export function LibraryRecovery({
                 className="mt-[2px] shrink-0"
                 aria-hidden="true"
               />
-              <span>{t("recovery.unavailable")}</span>
+              <span>{failure || t("recovery.unavailable")}</span>
             </div>
           )}
 
@@ -423,15 +532,45 @@ export function LibraryRecovery({
       </div>
 
       <MobileConfirmDialog
+        open={!!preview}
+        loading={busy}
+        title={t("recover.repair")}
+        description={
+          preview
+            ? t("recover.impact", {
+                count: preview.affected.length,
+                tables: [...new Set(preview.affected)].join(" · "),
+              })
+            : ""
+        }
+        confirmText={t("recover.confirm")}
+        onCancel={() => setPreview(undefined)}
+        onConfirm={() => {
+          if (preview)
+            void submit(async () => {
+              await preview.apply();
+              onRetry();
+            });
+        }}
+      />
+      <MobileConfirmDialog
         open={!!dialog}
         loading={busy}
-        title={dialog === "restore" ? t("recovery.restore") : t("database.onboarding.title")}
+        title={
+          dialog === "copy"
+            ? t("recover.copy")
+            : dialog === "restore"
+              ? t("recovery.restore")
+              : t("database.onboarding.title")
+        }
         description={
           <>
             <span>
-              {dialog === "restore" && backup != null
-                ? t("recovery.snapshot", { time: new Date(backup).toLocaleString() })
-                : t("database.onboarding.subtitle")}
+              {dialog === "copy"
+                ? t("recover.localImpact")
+                : dialog === "restore" && backup != null
+                  ? t("recovery.snapshot", { time: new Date(backup).toLocaleString() })
+                  : t("database.onboarding.subtitle")}
             </span>
             <input
               type="text"
@@ -454,6 +593,16 @@ export function LibraryRecovery({
         onCancel={() => setDialog(undefined)}
         onConfirm={() => {
           if (!choice.ok || !info) return;
+          if (dialog === "copy") {
+            void submit(async () => {
+              const service = await import("../services/replica-recovery");
+              await onRecovered(
+                await service.copyRecoveryLibrary(info.database, choice.normalized),
+                false
+              );
+            });
+            return;
+          }
           void submit(() =>
             dialog === "restore" && backup != null
               ? onOpen(info.database, choice.normalized, backup)

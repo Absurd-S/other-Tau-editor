@@ -6,10 +6,17 @@ import type {
   LibraryFileContext,
   LibraryFileScope,
   ResourceUpgradeAction,
+  ReplicaRecoveryAction,
+  LibraryLocation,
 } from "./contracts/library-storage";
 import type { ReplicaLibraryPairingRequest } from "@tau/database-replication/main/library-pairing";
 import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
 import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
+
+export const recoverReplica = (location: LibraryLocation, action: ReplicaRecoveryAction) =>
+  withModule("setting", () =>
+    libraryStorageCommands.recoverReplica.call(location.name, location.locationId, action)
+  );
 
 export const readReplicaDiagnostics = (scope: LibraryFileScope = { ...currentCommandScope() }) =>
   withModule("setting", () => libraryStorageCommands.replicaDiagnostics.call(scope));

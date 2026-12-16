@@ -130,6 +130,8 @@ import { createConstraintChangeCheck, createReplicaConstraintScope } from "./con
 import {
   assertMaterializedScope,
   auditStoredReplicaFacts,
+  untrackedWrite,
+  planFactUpdates,
   normalizedMaterializedValues,
   preserveUpgradeEncoding,
 } from "./materialized-audit";
@@ -1974,8 +1976,7 @@ export class ReplicaStore {
         .filter(row => !row.deleted && row.ref.table === table.name)
         .map(row => normalizedValues(physical.values(row).map(sqlValue)))
         .sort();
-      if (canonicalJson(current) !== canonicalJson(expected))
-        throw new Error(`检测到未进入复制事务的写入，保留本机数据并暂停覆盖: ${table.name}`);
+      if (canonicalJson(current) !== canonicalJson(expected)) throw untrackedWrite(table.name);
     }
   }
   private assertActive() {
@@ -5009,7 +5010,8 @@ export class ReplicaStore {
     allowWindow: boolean,
     adoption?: LocalAdoption,
     forceFull = false,
-    beforeFull?: () => void
+    beforeFull?: () => void,
+    pendingRepairEvents?: ReadonlySet<string>
   ): PreparedReplicaPlan {
     const started = Date.now();
     if (
@@ -5125,6 +5127,8 @@ export class ReplicaStore {
         !checkScopes,
         bytes => this.replayEvent(bytes)
       );
+      if (pendingRepairEvents)
+        inputs.decoded = inputs.decoded.filter(event => !pendingRepairEvents.has(event.id));
       inputsAt = Date.now();
       const publications =
         inputs.incremental || inputs.window
@@ -6088,9 +6092,87 @@ export class ReplicaStore {
     this.#onReconcileNeeded?.();
     throw new Error("REPLICA_VERIFICATION_PENDING: 资料库需要后台协调，本次操作未执行");
   }
+  /** 仅供隔离副本试算。实际安装只接受经原基线全量重放验证的变化集。 */
+  previewFactRepair() {
+    const { driver, profile } = this;
+    const db = driver.db;
+    const tables = profile.tables.map(table => table.name);
+    const updates = planFactUpdates(
+      driver,
+      profile,
+      this.rowStorage,
+      this.codecs,
+      this.#localScope
+    );
+    if (driver.pages && (db.inTransaction || this.#diagnosticRole !== "candidate"))
+      throw new Error("REPLICA_PLAN_INVALID");
+    let released = false;
+    db.exec("SAVEPOINT preview_repair");
+    try {
+      driver.start(tables);
+      let changes;
+      try {
+        withReplicaInstallScope(
+          db,
+          () => {
+            for (const { sql, values } of updates) {
+              if (db.prepare(sql).run(...values).changes !== 1)
+                throw new Error("REPLICA_PLAN_STALE");
+            }
+          },
+          { required: true }
+        );
+        changes = driver.take();
+      } finally {
+        driver.stop();
+      }
+      db.exec("ROLLBACK TO preview_repair");
+      if (changes.length > 8 * 1024 * 1024) throw new Error("REPLICA_REPAIR_TOO_LARGE");
+      const effects = driver.inspect(changes);
+      if (
+        effects.length !== updates.length ||
+        effects.some(row => row.operation !== "update" || row.indirect)
+      )
+        throw new Error("REPLICA_REPAIR_UNEXPECTED_EFFECT");
+      driver.applyVerified(changes, tables, effects);
+      if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("REPLICA_REPAIR_INVALID");
+      // 分页镜像只能分叉已提交的页，先在即将销毁的私有候选中落页。
+      if (driver.pages) {
+        db.exec("RELEASE preview_repair");
+        released = true;
+      }
+      // 收件已落盘但还没有裁决时，当前事实只应与收件前的历史相符。
+      const pending = new Set(
+        db
+          .prepare(
+            `SELECT DISTINCT e.id FROM replica_inbox i JOIN replica_events e ON e.id=i.event_id
+           WHERE i.status='received' AND e.equivocated=0
+           AND NOT EXISTS(SELECT 1 FROM replica_applications a WHERE a.event_id=e.id)
+           AND NOT EXISTS(SELECT 1 FROM replica_outbox o WHERE o.event_id=e.id)`
+          )
+          .pluck()
+          .all() as string[]
+      );
+      if (pending.size) {
+        this.verifyReplay(pending);
+        // 只在隔离快照试装收件，交给正式库的补丁不含收件及回执。
+        if (this.commit(this.prepareOnce(false, undefined, true)) === "stale")
+          throw new Error("REPLICA_PLAN_STALE");
+      }
+      this.assertOriginalReplay();
+      if (pending.size && db.prepare("PRAGMA foreign_key_check").get())
+        throw new Error("REPLICA_REPAIR_INVALID");
+      return { changes, tables, affected: effects.map(row => row.table) };
+    } finally {
+      if (!released) db.exec("ROLLBACK TO preview_repair; RELEASE preview_repair");
+    }
+  }
   assertOriginalReplay(): void {
     this.requireLocalPlanning();
-    const token = this.prepareOnce(false, undefined, true),
+    this.verifyReplay();
+  }
+  private verifyReplay(pendingRepairEvents?: ReadonlySet<string>) {
+    const token = this.prepareOnce(false, undefined, true, undefined, pendingRepairEvents),
       prepared = this.#prepared.get(token);
     this.#prepared.delete(token);
     if (!prepared || prepared.rowsChanged || prepared.outcomesChanged)

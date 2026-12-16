@@ -41,6 +41,7 @@ import {
   prepareDatabaseCommand,
   runDatabaseCommand,
 } from "./database-command";
+import { recoveryOwners } from "../services/library-storage/recovery-owner";
 import { recoverLibraryDownload } from "../services/library-storage/sync-download";
 import EbookTable from "./tables/ebook";
 import { broadcastDatabaseChange } from "./database-notifications";
@@ -1518,6 +1519,7 @@ class DatabaseModule implements Module {
             )
           : run();
       const owner = { name };
+      recoveryOwners.delete(event.sender);
       this.connectingOwners.set(event.sender.id, owner);
       try {
         if (previousName && previousName !== name)
@@ -1526,6 +1528,42 @@ class DatabaseModule implements Module {
             connect
           );
         return await connect();
+      } catch (error) {
+        const sender = event.sender;
+        if (
+          error instanceof Error &&
+          error.message.startsWith("REPLICA_UNTRACKED_WRITE:") &&
+          this.connectingOwners.get(sender.id) === owner &&
+          ownerWindow &&
+          !sender.isDestroyed() &&
+          event.senderFrame === sender.mainFrame
+        ) {
+          const frame = sender.mainFrame;
+          const location = libraryRegistry.location(name);
+          const file = libraryRegistry.databasePath(name, location.locationId);
+          const identity = statSync(file, { bigint: true });
+          const recovery = {
+            name,
+            locationId: location.locationId,
+            check: () => {
+              const current = statSync(file, { bigint: true });
+              if (
+                current.dev !== identity.dev ||
+                current.ino !== identity.ino ||
+                sender.isDestroyed() ||
+                sender.mainFrame !== frame ||
+                recoveryOwners.get(sender) !== recovery ||
+                this.windowToDatabase.get(ownerWindow.id) !== previousName ||
+                this.getDatabase(name)?.open ||
+                this.readyDatabaseTasks.has(name) ||
+                libraryRegistry.location(name, location.locationId).id !== location.id
+              )
+                throw new Error("REPLICA_PLAN_STALE");
+            },
+          };
+          recoveryOwners.set(sender, recovery);
+        }
+        throw error;
       } finally {
         if (this.connectingOwners.get(event.sender.id) === owner)
           this.connectingOwners.delete(event.sender.id);

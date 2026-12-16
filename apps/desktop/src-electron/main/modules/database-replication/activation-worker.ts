@@ -1,3 +1,4 @@
+import type { FactRepair } from "./fact-repair";
 import { beginReplicaPlanning } from "./planning-load";
 import { recordMemory, type ReplicaMemoryMessage } from "../../services/replica-memory";
 import type { UpgradeStep, UpgradeJob } from "./upgrade";
@@ -52,6 +53,15 @@ export type InstallationStep =
   | { phase: "committed"; notice: ReplicaCommitted; events: number };
 
 export type ActivationJob =
+  | { kind: "repair-preview"; file: string; registration: UpgradeJob["registration"] }
+  | {
+      kind: "repair-install";
+      backup: string;
+      file: string;
+      device: bigint;
+      inode: bigint;
+      repair: FactRepair;
+    }
   | JoinJob
   | UpgradeJob
   | { kind: "verify"; file: string }
@@ -102,6 +112,8 @@ export type ActivationMessage =
   | { ranges: ReturnType<ReplicaStore["collectAdmissionRanges"]> }
   | { join: JoinRequest }
   | { board: HistoricalBoard }
+  | { beforeRepair: true }
+  | { repair: FactRepair }
   | { state: ReplicaDiagnosticState }
   | { progress: ReplicaSyncProgress }
   | { result: ReplicaBackgroundPlan }
@@ -125,6 +137,8 @@ export function runActivationWorker(
     installBaseline?: (step: "before" | "committed") => void;
     imageDigest?: (digest: string, threadId: number) => void;
     board?: (board: HistoricalBoard) => Promise<void>;
+    beforeRepair?: () => Promise<void>;
+    repair?: (repair: FactRepair) => void;
     state?: (state: ReplicaDiagnosticState) => void;
   }
 ) {
@@ -174,6 +188,7 @@ export function runActivationWorker(
           }
         })();
       } else if (
+        "beforeRepair" in message ||
         "confirm" in message ||
         "board" in message ||
         "installBaseline" in message ||
@@ -197,6 +212,12 @@ export function runActivationWorker(
               handlers?.installation
             )
               handlers.installation(message.installation);
+            else if (
+              "beforeRepair" in message &&
+              job.kind === "repair-install" &&
+              handlers?.beforeRepair
+            )
+              await handlers.beforeRepair();
             else if ("references" in message && job.kind === "references" && handlers?.references)
               handlers.references();
             else if ("board" in message && job.kind === "whiteboards" && handlers?.board)
@@ -217,6 +238,7 @@ export function runActivationWorker(
         progress?.(message.progress);
       } else if ("result" in message) result = message.result;
       else if ("ranges" in message) handlers?.admissions?.(message.ranges);
+      else if ("repair" in message) handlers?.repair?.(message.repair);
       else if ("state" in message) handlers?.state?.(message.state);
       else if ("digest" in message) handlers?.imageDigest?.(message.digest, threadId);
       else if ("diagnostic" in message) diagnostics?.forward({ ...message.diagnostic, threadId });

@@ -1,4 +1,14 @@
 // @vitest-environment node
+import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import { previewMobileRepairSnapshot } from "../../../../mobile/src/services/replica-worker/repair";
+import { mobileReplicaCodecs } from "../../../../mobile/src/services/replica-codecs";
+import { mobileContentReplicaProjection } from "../../../../mobile/src/services/replica-content-projection";
 import { jsonValueReplicaCodec, standardReplicaCodecs } from "@tau/collaboration/replication";
 import {
   CapturedSourcePlanner,
@@ -171,6 +181,80 @@ function pageCandidate(
     }
   );
 }
+
+it("移动端分页修复保留离线标题，待收修改只在恢复同步后应用", async () => {
+  const native = new ReplicaDriver();
+  native.db.exec(MAIN_SQL);
+  const sourceId = ContentIdentityTable.establishBaseline(native.db).sourceId;
+  native.db.exec(
+    "INSERT INTO project_item(id,create_time,update_time,title)VALUES(1,1,1,'tracked')"
+  );
+  const policies = requireMainReplicationPolicies(readReplicationCatalog(native.db));
+  const source = await ReplicaStore.open(
+    native,
+    { ...configuration, source: sourceId },
+    policies,
+    undefined,
+    undefined,
+    mobileReplicaCodecs,
+    mainReplicaStoreOptions(policies, { content: mobileContentReplicaProjection })
+  );
+  owned.push(() => source.close());
+  rememberMainReplicaProfile(native.db, source.profile);
+  const remoteDriver = new ReplicaDriver();
+  remoteDriver.db.exec(MAIN_SQL);
+  remoteDriver.db.exec("DELETE FROM excerpt_provider");
+  const remote = await ReplicaStore.open(
+    remoteDriver,
+    { ...configuration, source: sourceId, actor: "remote" },
+    policies,
+    source.checkpoint(),
+    undefined,
+    mobileReplicaCodecs,
+    mainReplicaStoreOptions(policies, { content: mobileContentReplicaProjection })
+  );
+  owned.push(() => remote.close());
+  source.write(db => db.exec("UPDATE project_item SET title='offline' WHERE id=1"));
+  remote.write(db => db.exec("UPDATE project_item SET update_time=2 WHERE id=1"));
+  for (const frame of remote.frames()) await source.receive(frame);
+  native.db.exec("UPDATE project_item SET title='external' WHERE id=1");
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  const mirror = pageCandidate(runtime, native.db.serialize());
+  const anchor = {
+    sourceId,
+    generation: "generation",
+    profileHash: source.profile.hash,
+    actor: configuration.actor,
+    epoch: configuration.epoch,
+    schemaRevision: SCHEMA_REVISION,
+  };
+  const preview = await previewMobileRepairSnapshot(
+    mirror,
+    {
+      database: "test.db",
+      configuration: { ...anchor, tables: source.profile.tables.map(table => table.name) },
+    },
+    anchor
+  );
+  expect(native.db.prepare("SELECT title FROM project_item").pluck().get()).toBe("external");
+  native.db.transaction(() =>
+    native.applyVerified(
+      Buffer.from(preview.changes, "base64"),
+      source.profile.tables.map(table => table.name)
+    )
+  )();
+  const read = () => native.db.prepare("SELECT title,update_time FROM project_item").get();
+  expect(read()).toEqual({ title: "offline", update_time: 1n });
+  source.reconcile();
+  source.assertOriginalReplay();
+  expect(read()).toEqual({ title: "offline", update_time: 2n });
+  for (const frame of source.frames()) await remote.receive(frame);
+  remote.reconcile();
+  expect(remoteDriver.db.prepare("SELECT title,update_time FROM project_item").get()).toEqual(
+    read()
+  );
+});
 
 it("分页候选在写入溢出和回滚后仍能独立分叉，原页始终不变", async () => {
   const original = new ReplicaDriver();

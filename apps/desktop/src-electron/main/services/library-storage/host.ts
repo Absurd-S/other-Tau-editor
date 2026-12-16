@@ -110,6 +110,17 @@ export function registerLibraryStorageCommands(): void {
     if (!window || event.senderFrame !== sender.mainFrame)
       throw new Error("请在应用窗口中管理数据库");
   };
+  libraryStorageCommands.recoverReplica.register(
+    coded(async (event, name, locationId, action) => {
+      assertWindow(event);
+      return (await import("./replica-recovery")).recoverReplica(
+        event.sender as WebContents,
+        name,
+        locationId,
+        action
+      );
+    })
+  );
   libraryStorageCommands.replicaDiagnostics.register(async (event, scope) => {
     assertWindow(event);
     return (await import("./replica-control")).replicaControlForWindow(event, scope).diagnostics();

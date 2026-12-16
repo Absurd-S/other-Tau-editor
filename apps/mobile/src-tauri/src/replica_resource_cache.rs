@@ -1,5 +1,5 @@
 use crate::chunked_sync::Manifest;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -26,6 +26,86 @@ pub(crate) fn retention_pins(db: &Connection, pinned: &HashSet<String>) -> Resul
     let mut ids: Vec<_> = pinned.iter().cloned().collect();
     ids.sort();
     Ok(json!({"stamp":crate::database::replica_commit::token(db)?,"ids":ids,"complete":true}))
+}
+
+// 本机副本沿用来源目录。只有当前库的云端原件已经核验，不能替其他库授权删除。
+fn sharing_libraries(
+    db: &Connection,
+    app_root: &Path,
+    root: &Path,
+) -> Result<Vec<Connection>, String> {
+    let mut libraries = Vec::new();
+    let mut names: HashSet<_> = crate::library_files::managed_names(app_root)?
+        .into_iter()
+        .collect();
+    // 原库也可能位于旧版根目录或配对发布目录，副本重新开启同步后仍要保护原库。
+    let settings = app_root.join("setting.json");
+    if settings.try_exists().map_err(|e| e.to_string())? {
+        let bytes = fs::read(settings).map_err(|e| e.to_string())?;
+        let setting = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        names.extend(
+            crate::setting::get_database_items(&setting)
+                .into_iter()
+                .map(|item| item.name),
+        );
+    }
+    // SQLite 返回规范化路径，系统临时目录和应用目录可能经由别名访问。
+    let current = db
+        .path()
+        .filter(|path| !path.is_empty())
+        .map(fs::canonicalize)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    for name in names {
+        let path = crate::setting::resolve_database_path_at(app_root, &name)?;
+        if !path.symlink_metadata().is_ok_and(|info| info.is_file()) {
+            return Err("RESOURCE_CACHE_INVALID".into());
+        }
+        if let Some(active) = &current {
+            if &path.canonicalize().map_err(|e| e.to_string())? == active {
+                continue;
+            }
+        }
+        let other = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+        other
+            .execute_batch("PRAGMA trusted_schema=OFF;PRAGMA query_only=ON")
+            .map_err(|e| e.to_string())?;
+        if !other
+            .table_exists(None, "library_identity")
+            .map_err(|e| e.to_string())?
+            || !other
+                .table_exists(None, "resource_blobs")
+                .map_err(|e| e.to_string())?
+        {
+            continue;
+        }
+        let source: Option<String> = other
+            .query_row(
+                "SELECT source_id FROM library_identity WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if source.is_some_and(|id| crate::library_resources::directory(app_root, &id) == root) {
+            libraries.push(other);
+        }
+    }
+    Ok(libraries)
+}
+
+fn held_by_copy(libraries: &[Connection], id: &str) -> Result<bool, String> {
+    for db in libraries {
+        if db
+            .prepare_cached("SELECT 1 FROM resource_blobs WHERE id=?1")
+            .and_then(|mut stmt| stmt.exists([id]))
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn inventory(
@@ -126,10 +206,17 @@ pub(crate) fn inventory(
     let rows = statement
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .map_err(|e| e.to_string())?;
+    // 其他库暂时不可读时暂停淘汰，仍允许当前库核对本机原件并继续传输。
+    let Ok(libraries) = sharing_libraries(db, app_root, root) else {
+        return Ok(json!({"usedBytes":used,"candidates":[],"blobs":blobs,"chunks":chunks}));
+    };
     let mut candidates = Vec::new();
     for row in rows {
         let (id, raw) = row.map_err(|e| e.to_string())?;
-        if pinned.contains(&id) || crate::replica_resource_files::unavailable(&raw, &id)? {
+        if pinned.contains(&id)
+            || held_by_copy(&libraries, &id).unwrap_or(true)
+            || crate::replica_resource_files::unavailable(&raw, &id)?
+        {
             continue;
         }
         candidates.push(json!({ "id": id, "manifest": raw }));
@@ -142,6 +229,7 @@ pub(crate) fn inventory(
 
 pub(crate) fn evict(
     db: &mut Connection,
+    app_root: &Path,
     root: &Path,
     manifest: &Manifest,
     pinned: &HashSet<String>,
@@ -158,6 +246,13 @@ pub(crate) fn evict(
     if held || pinned.contains(&manifest.root_hash) {
         return Ok(0);
     }
+    // 清单列举和云端核验期间可能创建副本，在文件锁和活动库锁内重查。
+    let Ok(libraries) = sharing_libraries(db, app_root, root) else {
+        return Ok(0);
+    };
+    if held_by_copy(&libraries, &manifest.root_hash).unwrap_or(true) {
+        return Ok(0);
+    }
     safe_root(root)?;
     let tx = db.transaction().map_err(|e| e.to_string())?;
     tx.execute("INSERT INTO replica_resource_cache VALUES(?1,0,1) ON CONFLICT(blob_id)DO UPDATE SET evicted=1", [&manifest.root_hash]).map_err(|e| e.to_string())?;
@@ -171,6 +266,8 @@ pub(crate) fn evict(
         manifest
             .chunks
             .iter()
+            // 不同清单也能共享分片，其他库可能只有分片尚未组装原件。
+            .filter(|_| libraries.is_empty())
             .map(|part| root.join("chunks").join(format!("{}.part", part.sha256))),
     );
     let mut freed = 0;

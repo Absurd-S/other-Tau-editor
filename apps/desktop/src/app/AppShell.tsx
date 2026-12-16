@@ -188,6 +188,9 @@ function BootState({
     return <StartupScreen title={t("shell.dbConnecting")} detail={detail} indeterminate />;
   }
   const upgradeMatch = parseUpgradeRequiredError(bootError);
+  const recoveryTable = bootError.includes("REPLICA_UNTRACKED_WRITE:")
+    ? (/:\s*([a-zA-Z_][a-zA-Z_0-9]*)$/.exec(bootError)?.[1] ?? "")
+    : undefined;
   return (
     <div className={shellRootClass}>
       {upgradeMatch ? (
@@ -205,6 +208,7 @@ function BootState({
       ) : (
         <div className="col-span-full min-w-0">
           <LibraryUnavailable
+            recoveryTable={recoveryTable}
             onRetry={onRetry}
             onEnterAnyway={onEnterAnyway}
             enterAnywayDisabled={enterAnywayDisabled}
@@ -355,7 +359,9 @@ function ShellBody() {
         progress={progress}
         onRetry={connect}
         onEnterAnyway={() => setBoot("ready")}
-        enterAnywayDisabled={/KNOWLEDGE_MIGRATION|DB_MODEL_INCOMPATIBLE|DB_SCHEMA_/.test(bootError)}
+        enterAnywayDisabled={/KNOWLEDGE_MIGRATION|DB_MODEL_INCOMPATIBLE|DB_SCHEMA_|REPLICA_UNTRACKED_WRITE/.test(
+          bootError
+        )}
       />
     );
   }

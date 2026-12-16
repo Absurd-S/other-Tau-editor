@@ -8,6 +8,7 @@ import {
   useActivationI18n,
 } from "@tau/shared/sync-activation";
 import { describeActivationProgress } from "@tau/database-replication/progress";
+import { useAppContext } from "../../../app/AppContext";
 import { BottomSheet } from "../../../components/BottomSheet";
 import { usePageGuard } from "../../../router";
 import { formatDatabaseSyncStatus } from "@tau/shared/sync-progress";
@@ -363,6 +364,10 @@ export function SyncCenterSection(props: SyncCenterProps) {
   const { locale } = useSyncI18n();
   const navigator = useNavigator();
   const automatic = useAutomaticSync(props.activeDatabase);
+  const app = useAppContext();
+  const recoveryError = [automatic.status?.runtime.error, automatic.error].find(error =>
+    String(error).includes("REPLICA_UNTRACKED_WRITE:")
+  );
   const plugins = useMobilePlugins();
   const [checking, setChecking] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -899,6 +904,21 @@ export function SyncCenterSection(props: SyncCenterProps) {
   return (
     <div className="page-enter space-y-1 pt-1">
       {exitSheet}
+      {recoveryError !== undefined && props.activeDatabase && (
+        <div className="setting-group mb-3.5 space-y-3 p-4">
+          <p className="text-ink-2 text-tau-sm">{syncTranslator.t("recover.reason")}</p>
+          <Button
+            variant="primary"
+            disabled={syncing || automatic.busy || busy}
+            onClick={() =>
+              props.activeDatabase &&
+              void app.handleRecoverDatabase(props.activeDatabase, String(recoveryError))
+            }
+          >
+            {syncTranslator.t("recover.open")}
+          </Button>
+        </div>
+      )}
       {(!automatic.blocked || registration) && (
         <div
           role="radiogroup"

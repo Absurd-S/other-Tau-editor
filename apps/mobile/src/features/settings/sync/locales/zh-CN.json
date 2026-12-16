@@ -1,4 +1,7 @@
 {
+  "recover.reason": "本机资料与同步记录不一致。你可以修复原库，也可以保留副本。",
+  "recover.open": "恢复资料库",
+  "pair.wrongLibrary": "请使用原资料库的配对码和同步服务。",
   "deviceName.label": "本机名称",
   "deviceName.hint": "用于区分已同步设备，协作成员也会看到这个名字。",
   "deviceName.edit": "修改本机名称",

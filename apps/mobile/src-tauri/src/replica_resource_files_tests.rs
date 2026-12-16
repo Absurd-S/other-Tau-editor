@@ -59,7 +59,7 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
         json!([])
     );
     assert_eq!(
-        cache::evict(&mut db, &root, &manifest, &pinned, &check).unwrap(),
+        cache::evict(&mut db, &directory.0, &root, &manifest, &pinned, &check).unwrap(),
         0
     );
     assert!(verify(&root, &manifest, &check).unwrap());
@@ -74,7 +74,15 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
         true
     );
     assert_eq!(
-        cache::evict(&mut db, &root, &manifest, &HashSet::new(), &check).unwrap(),
+        cache::evict(
+            &mut db,
+            &directory.0,
+            &root,
+            &manifest,
+            &HashSet::new(),
+            &check
+        )
+        .unwrap(),
         0
     );
     assert!(verify(&root, &manifest, &check).unwrap());
@@ -92,11 +100,16 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
     )
     .unwrap();
     db.execute_batch("CREATE TABLE cache_parent(id INTEGER PRIMARY KEY);CREATE TABLE cache_child(id INTEGER REFERENCES cache_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER cache_commit_failure AFTER INSERT ON replica_resource_cache BEGIN INSERT INTO cache_child VALUES(404);END").unwrap();
-    assert!(
-        cache::evict(&mut db, &root, &manifest, &HashSet::new(), &check)
-            .unwrap_err()
-            .contains("FOREIGN KEY")
-    );
+    assert!(cache::evict(
+        &mut db,
+        &directory.0,
+        &root,
+        &manifest,
+        &HashSet::new(),
+        &check
+    )
+    .unwrap_err()
+    .contains("FOREIGN KEY"));
     assert!(verify(&root, &manifest, &check).unwrap());
     assert_eq!(
         db.query_row("SELECT count(*) FROM resource_local_files", [], |row| row
@@ -115,7 +128,15 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
     db.execute_batch("DROP TRIGGER cache_commit_failure")
         .unwrap();
     assert_eq!(
-        cache::evict(&mut db, &root, &manifest, &HashSet::new(), &check).unwrap(),
+        cache::evict(
+            &mut db,
+            &directory.0,
+            &root,
+            &manifest,
+            &HashSet::new(),
+            &check
+        )
+        .unwrap(),
         bytes.len() as u64 * 2
     );
     assert_eq!(
@@ -319,6 +340,78 @@ fn db() -> (Connection, ResourceScope) {
             expected_source_id: Some("library".into()),
         },
     )
+}
+
+#[test]
+fn recovery_copy_keeps_downloaded_files_even_if_created_after_eviction_inventory() {
+    use crate::replica_resource_cache as cache;
+    let directory = Directory::new();
+    let app_root = &directory.0;
+    let root = library_resources::directory(app_root, "library");
+    let input = app_root.join("download");
+    let bytes = b"only local bytes";
+    fs::write(&input, bytes).unwrap();
+    let manifest = import(&root, &input, &check).unwrap();
+    fs::remove_file(input).unwrap();
+    let (mut db, scope) = db();
+    library_resources::remember(
+        &mut db,
+        &scope,
+        "library",
+        &manifest,
+        &file_path(&root, &manifest),
+        true,
+    )
+    .unwrap();
+    let pinned = Default::default();
+    assert_eq!(
+        cache::inventory(&db, &root, &pinned, app_root).unwrap()["candidates"][0]["id"],
+        manifest.root_hash
+    );
+    crate::library_files::create(
+        app_root,
+        "saved.db",
+        |path| {
+            db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        cache::evict(&mut db, app_root, &root, &manifest, &pinned, &check).unwrap(),
+        0
+    );
+    assert_eq!(
+        cache::inventory(&db, &root, &pinned, app_root).unwrap()["candidates"],
+        json!([])
+    );
+    assert_eq!(fs::read(file_path(&root, &manifest)).unwrap(), bytes);
+    fs::remove_file(file_path(&root, &manifest)).unwrap();
+    assert!(library_resources::restore_local(app_root, &root, &manifest, &check).unwrap());
+    assert_eq!(fs::read(file_path(&root, &manifest)).unwrap(), bytes);
+    // 副本重新启用同步并切为活动库时，原库的清单同样不能被越过。
+    let mut copy = Connection::open(crate::library_files::main_path(app_root, "saved.db")).unwrap();
+    let original = app_root.join("legacy.db");
+    db.execute("VACUUM INTO ?1", [original.to_str().unwrap()])
+        .unwrap();
+    let mut setting = crate::setting::normalize_setting(json!({}));
+    crate::setting::ensure_database_entry(&mut setting, "legacy.db");
+    crate::setting::save_setting_value_at(app_root, &setting).unwrap();
+    assert_eq!(
+        cache::evict(&mut copy, app_root, &root, &manifest, &pinned, &check).unwrap(),
+        0
+    );
+    assert_eq!(fs::read(file_path(&root, &manifest)).unwrap(), bytes);
+    Connection::open(original)
+        .unwrap()
+        .execute(
+            "UPDATE library_identity SET source_id='independent' WHERE id=1",
+            [],
+        )
+        .unwrap();
+    assert!(cache::evict(&mut copy, app_root, &root, &manifest, &pinned, &check).unwrap() > 0);
 }
 
 #[test]
@@ -1065,7 +1158,7 @@ fn native_resource_ports() {
                         Ok(json!(path.to_string_lossy()))
                     }
                     ResourceAction::EvictCache => crate::replica_resource_cache::evict(
-                        &mut db, &root, &manifest, &pinned, &check,
+                        &mut db, &app_root, &root, &manifest, &pinned, &check,
                     )
                     .map(|freed| json!(freed)),
                     ResourceAction::ReadChunk => Ok(recover_chunk(

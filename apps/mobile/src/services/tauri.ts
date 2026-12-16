@@ -255,10 +255,19 @@ let bootstrapInFlight: Promise<BootstrapResponse> | null = null;
 
 export class LibraryUpgradeFailure extends Error {}
 
-export function rememberUpgradeFailure(database: string | null) {
+export function rememberUpgradeFailure(database: string | null, detail = "") {
   try {
     if (database)
-      localStorage.setItem("tau.failedUpgrade", JSON.stringify([database, import.meta.url]));
+      localStorage.setItem(
+        "tau.failedUpgrade",
+        JSON.stringify([
+          database,
+          import.meta.url,
+          detail.includes("REPLICA_UNTRACKED_WRITE:")
+            ? "REPLICA_UNTRACKED_WRITE:"
+            : "REPLICA_UPGRADE_REQUIRED",
+        ])
+      );
     else localStorage.removeItem("tau.failedUpgrade");
   } catch {
     // 浏览器存储不可用时仍允许正常重试。
@@ -267,11 +276,13 @@ export function rememberUpgradeFailure(database: string | null) {
 
 function failedOnThisBuild(database: string) {
   try {
-    return (
-      localStorage.getItem("tau.failedUpgrade") === JSON.stringify([database, import.meta.url])
-    );
+    const saved: unknown = JSON.parse(localStorage.getItem("tau.failedUpgrade") ?? "null");
+    if (Array.isArray(saved) && saved[0] === database && saved[1] === import.meta.url)
+      return saved[2] === "REPLICA_UNTRACKED_WRITE:"
+        ? "REPLICA_UNTRACKED_WRITE:"
+        : "REPLICA_UPGRADE_REQUIRED";
   } catch {
-    return false;
+    return;
   }
 }
 
@@ -286,13 +297,10 @@ async function runBootstrap(): Promise<BootstrapResponse> {
     return await load();
   } catch (error) {
     if (!String(error).includes("REPLICA_UPGRADE_REQUIRED:")) throw error;
-    if (
-      await listDatabases()
-        .then(({ activeDatabase }) => failedOnThisBuild(activeDatabase))
-        .catch(() => false)
-    ) {
-      throw new LibraryUpgradeFailure("REPLICA_UPGRADE_REQUIRED");
-    }
+    const previous = await listDatabases()
+      .then(({ activeDatabase }) => failedOnThisBuild(activeDatabase))
+      .catch(() => undefined);
+    if (previous) throw new LibraryUpgradeFailure(previous);
     beginStartupUpgrade();
     try {
       const { prepareActiveMobileReplicaUpgrade } = await import("./replica-upgrade");
@@ -380,8 +388,8 @@ export function setActiveDatabase(name: string, adopt: (result: ActiveDatabaseRe
     );
     adopt(result);
     if (result.replicaUpgradeRequired) {
-      if (failedOnThisBuild(result.activeDatabase))
-        throw new LibraryUpgradeFailure("REPLICA_UPGRADE_REQUIRED");
+      const previous = failedOnThisBuild(result.activeDatabase);
+      if (previous) throw new LibraryUpgradeFailure(previous);
       const { prepareActiveMobileReplicaUpgrade } = await import("./replica-upgrade");
       await prepareActiveMobileReplicaUpgrade();
       const ready = await trackedInvoke<BootstrapResponse>("bootstrap_app", undefined, true);

@@ -12,6 +12,7 @@ import { useLibraryStorageI18n } from "./i18n";
 import { isDialogCancel, libraryFailure, type LibraryFailure } from "./errors";
 import { joinDirectory, libraryDisplayName, locationPath, parentDirectory } from "./move-state";
 import { Banner, GateFrame, GateHeading, RawError, Route } from "./parts";
+import { ReplicaRecovery } from "./ReplicaRecovery";
 import { CreateLibraryForm } from "./CreateLibraryForm";
 
 const MISSING_QUERY = ["library-storage", "missing"] as const;
@@ -24,11 +25,13 @@ export function LibraryUnavailable({
   onRetry,
   onEnterAnyway,
   enterAnywayDisabled,
+  recoveryTable,
   children,
 }: {
   onRetry(): void;
   onEnterAnyway(): void;
   enterAnywayDisabled: boolean;
+  recoveryTable?: string;
   children: ReactNode;
 }) {
   const active = useSettingStore(state => state.setting.database.active);
@@ -47,10 +50,19 @@ export function LibraryUnavailable({
         location.layout === "directory" && !(await pathExists(parentDirectory(location.root)));
       return { driveOffline };
     },
-    enabled: Boolean(location),
+    enabled: Boolean(location) && recoveryTable === undefined,
     retry: false,
     gcTime: 0,
   });
+  if (location && catalog.data && recoveryTable !== undefined)
+    return (
+      <ReplicaRecovery
+        location={location}
+        catalog={catalog.data}
+        table={recoveryTable}
+        onRetry={onRetry}
+      />
+    );
   if (!location || !catalog.data || !probe.data) return children;
   return (
     <UnavailablePage

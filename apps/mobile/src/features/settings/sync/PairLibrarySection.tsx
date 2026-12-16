@@ -14,19 +14,43 @@ import { pairMobileReplicaLibrary } from "../../../services/replica-pairing";
 import { toast } from "../../../components/toast";
 import { GroupLabel } from "../../../components/GroupLabel";
 import { ActionButton } from "../storage/fields";
+import type { RecoveryPairing } from "../../../services/replica-recovery";
 import { usePageLifecycle } from "../../../router";
 import { PairQrScannerSheet } from "./PairQrScannerSheet";
 import { syncTranslator, useSyncI18n } from "./i18n";
 
 export function PairLibrarySection({ providerId }: { providerId: string }) {
-  useSyncI18n();
   const app = useAppContext();
+  const [scannerOpen, setScannerOpen] = useState(false);
+  usePageLifecycle({ onPause: () => setScannerOpen(false), onLeave: () => setScannerOpen(false) });
+  return (
+    <PairLibraryForm
+      adopt={name => app.handleSwitchDatabase(name, { report: false })}
+      providerId={providerId}
+      scannerOpen={scannerOpen}
+      setScannerOpen={setScannerOpen}
+    />
+  );
+}
+
+export function PairLibraryForm({
+  providerId,
+  scannerOpen,
+  setScannerOpen,
+  recovery,
+  adopt,
+}: {
+  providerId: string;
+  scannerOpen: boolean;
+  setScannerOpen: (value: boolean) => void;
+  adopt: (name: string) => Promise<void>;
+  recovery?: RecoveryPairing & { setBusy: (value: boolean) => void };
+}) {
+  useSyncI18n();
   const plugins = useMobilePlugins();
   const [operation, setOperation] = useState<ReplicaLibraryPairingOperation>();
   const [loaded, setLoaded] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const [scannerOpen, setScannerOpen] = useState(false);
-  usePageLifecycle({ onPause: () => setScannerOpen(false), onLeave: () => setScannerOpen(false) });
   const [name, setName] = useState("");
   const [pairing, setPairing] = useState("");
   const [progress, setProgress] = useState<ReplicaSyncProgress>();
@@ -36,7 +60,7 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
   const pending =
     operation && operation.phase !== "complete" && !operation.retained ? operation : undefined;
   const pendingId = pending?.request.id;
-  const isOpen = expanded || Boolean(pending) || Boolean(operation?.retained);
+  const isOpen = !!recovery || expanded || Boolean(pending) || Boolean(operation?.retained);
 
   const retain = async (retained: boolean) => {
     if (!operation || busy) return;
@@ -83,7 +107,8 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
   }, [pendingId, read]);
 
   const run = async () => {
-    if (busy || !loaded || !plugins) return;
+    if (busy || !loaded || (!recovery && !plugins)) return;
+    recovery?.setBusy(true);
     setBusy(true);
     setError("");
     const current = life.current;
@@ -91,13 +116,24 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
       if (!current.active) throw new Error("REPLICA_CLOSED: 配对页面已离开，原请求保留");
     };
     try {
-      const context = await captureContentWriteContext();
+      const context = recovery ? undefined : await captureContentWriteContext();
       check();
-      if (plugins.workspaceId !== context.database)
+      if (context && plugins?.workspaceId !== context.database)
         throw new Error("DATABASE_REPLACED: 原同步服务所属资料库已变化");
       const normalized = name.trim().endsWith(".db") ? name.trim() : `${name.trim()}.db`;
       if (!pending && (!/^[A-Za-z\d_.-]+$/.test(normalized) || normalized.includes("..")))
         throw new Error(syncTranslator.t("pair.nameInvalid"));
+      if (recovery) {
+        await recovery.check();
+        check();
+        const remote = readReplicaPairing(pending?.request.pairing ?? pairing);
+        if (
+          remote.sourceId !== recovery.registration.sourceId ||
+          remote.epoch !== recovery.registration.epoch ||
+          (pending && pending.request.providerId !== providerId)
+        )
+          throw new Error(syncTranslator.t("pair.wrongLibrary"));
+      }
       const request =
         pending ??
         (await mobileReplicaPairings.begin({
@@ -111,19 +147,42 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
         readReplicaPairing(request.request.pairing).schemaRevision > SCHEMA_REVISION
       )
         throw new Error(syncTranslator.t("pair.updateRequired"));
-      await pairMobileReplicaLibrary({
-        onProgress: value => {
-          if (current.active) setProgress(value);
-        },
-        id: request.request.id,
-        context,
-        registry: plugins.sync,
-        check,
-        adopt: nextName => app.handleSwitchDatabase(nextName, { report: false }),
-      });
+      const id = request.request.id;
+      const onProgress = (value: ReplicaSyncProgress) => {
+        if (current.active) setProgress(value);
+      };
+      if (recovery) {
+        const { withRecoveryProvider } = await import("../../../app/plugins/recovery-provider");
+        check();
+        await withRecoveryProvider(recovery.database, providerId, async registry => {
+          check();
+          await pairMobileReplicaLibrary({
+            id,
+            onProgress,
+            check,
+            registry,
+            recovery: recovery.registration,
+            adopt: async next => {
+              await recovery.check();
+              check();
+              await adopt(next);
+            },
+          });
+        });
+      } else if (context && plugins) {
+        await pairMobileReplicaLibrary({
+          id,
+          onProgress,
+          check,
+          context,
+          registry: plugins.sync,
+          adopt,
+        });
+      }
     } catch (failure) {
       if (current.active) setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
+      recovery?.setBusy(false);
       if (current.active) {
         setProgress(undefined);
         setBusy(false);
@@ -141,7 +200,7 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
           <p className="text-ink-2 text-tau-sm min-w-0 flex-1">
             {syncTranslator.t(pending ? "pair.retained" : "pair.description")}
           </p>
-          {!pending && !operation?.retained && (
+          {!recovery && !pending && !operation?.retained && (
             <button
               type="button"
               onClick={() => setExpanded(value => !value)}
@@ -202,7 +261,10 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
                 label={syncTranslator.t(pending ? "pair.continue" : "pair.add")}
                 busy={busy}
                 disabled={
-                  busy || !loaded || !plugins || (!pending && (!name.trim() || !pairing.trim()))
+                  busy ||
+                  !loaded ||
+                  (!plugins && !recovery) ||
+                  (!pending && (!name.trim() || !pairing.trim()))
                 }
                 onClick={() => void run()}
               />

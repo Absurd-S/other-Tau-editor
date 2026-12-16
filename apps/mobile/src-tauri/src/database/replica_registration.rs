@@ -473,7 +473,11 @@ fn backup_before_create(db: &Connection, root: &std::path::Path, name: &str) -> 
     }
     save_backup(db, &directory, "before-incremental-sync.db")
 }
-fn save_backup(db: &Connection, directory: &std::path::Path, filename: &str) -> Result<(), String> {
+pub(super) fn save_backup(
+    db: &Connection,
+    directory: &std::path::Path,
+    filename: &str,
+) -> Result<(), String> {
     use std::fs;
     let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4()));
     let save = || -> Result<(), String> {

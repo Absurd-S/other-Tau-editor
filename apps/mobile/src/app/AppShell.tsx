@@ -1,4 +1,3 @@
-import { LibraryRecovery } from "./LibraryRecovery";
 import { StartupLoading } from "./StartupLoading";
 import { shellT } from "./shell.binding";
 import { cardsTranslator } from "../features/cards/i18n";
@@ -6,7 +5,7 @@ import { waitForMobilePluginReady } from "./plugins/content";
 import { MobilePluginProvider } from "./plugins/PluginProvider";
 // AppShell：全局数据编排 + Provider 组装。导航/页面/浮层全部交给 router。
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useMemoizedFn } from "ahooks";
 import { DndProvider } from "react-dnd";
@@ -126,6 +125,10 @@ async function withTimeout<T>(
     }
   }
 }
+
+const LibraryRecovery = lazy(() =>
+  import("./LibraryRecovery").then(({ LibraryRecovery }) => ({ default: LibraryRecovery }))
+);
 
 type StartupState =
   | { phase: "starting" }
@@ -363,6 +366,27 @@ function AppShellInner() {
     }
   });
 
+  const handleRecoverDatabase = useMemoizedFn(async (database: string, detail: string) => {
+    if (
+      database !== databaseName ||
+      !detail.includes("REPLICA_UNTRACKED_WRITE:") ||
+      changingDatabase.current ||
+      syncSettings.isSyncing ||
+      resourceSync.isResourceSyncing
+    )
+      return;
+    changingDatabase.current = true;
+    try {
+      const { replaceLocalLibrary } = await import("../services/database-runtime");
+      await replaceLocalLibrary(database, async () => undefined);
+      flushSync(() => setStartupState({ phase: "recovery", detail }));
+    } catch (error) {
+      presentError(error, shellT("database.switchFailed"));
+    } finally {
+      changingDatabase.current = false;
+    }
+  });
+
   const handleSwitchDatabase = useMemoizedFn(
     async (name: string, options?: { report?: boolean }) => {
       if (bootstrap.databases?.activeDatabase === name) return;
@@ -496,6 +520,7 @@ function AppShellInner() {
       handleDeleteCard,
       handleCreateDatabase,
       handleSwitchDatabase,
+      handleRecoverDatabase,
       handleSaveSetting,
       handleCheckVersions,
       handleSyncUpload,
@@ -517,6 +542,7 @@ function AppShellInner() {
       handleDeleteCard,
       handleCreateDatabase,
       handleSwitchDatabase,
+      handleRecoverDatabase,
       handleSaveSetting,
       handleCheckVersions,
       handleSyncUpload,
@@ -551,20 +577,34 @@ function AppShellInner() {
   if (startupState.phase === "recovery") {
     return (
       <KeyboardViewportProvider>
-        <LibraryRecovery
-          detail={startupState.detail}
-          onRetry={() => {
-            tauri.rememberUpgradeFailure(null);
-            void startup();
-          }}
-          onOpen={async (database, name, timestamp) => {
-            await tauri.openRecoveryLibrary(database, name, timestamp, selected =>
-              flushSync(() => bootstrap.selectDatabase(selected))
-            );
-            await startup();
-          }}
-          onCreate={handleCreateFirstDatabase}
-        />
+        <Suspense fallback={<StartupLoading />}>
+          <LibraryRecovery
+            detail={startupState.detail}
+            onLoadSettings={syncSettings.loadSetting}
+            onRecovered={async (name, paired) => {
+              getQueryClient().removeQueries();
+              tauri.rememberUpgradeFailure(null);
+              if (paired)
+                await tauri.setActiveDatabase(name, result =>
+                  flushSync(() => bootstrap.adoptDatabase(result))
+                );
+              else flushSync(() => bootstrap.selectDatabase(name));
+              await startup();
+            }}
+            onRetry={() => {
+              getQueryClient().removeQueries();
+              tauri.rememberUpgradeFailure(null);
+              void startup();
+            }}
+            onOpen={async (database, name, timestamp) => {
+              await tauri.openRecoveryLibrary(database, name, timestamp, selected =>
+                flushSync(() => bootstrap.selectDatabase(selected))
+              );
+              await startup();
+            }}
+            onCreate={handleCreateFirstDatabase}
+          />
+        </Suspense>
         <ToastViewport />
       </KeyboardViewportProvider>
     );

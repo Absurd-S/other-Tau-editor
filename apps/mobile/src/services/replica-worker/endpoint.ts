@@ -1000,3 +1000,25 @@ export async function upgradeMobileReplicaWorker(
     await client.close();
   }
 }
+
+export async function previewMobileRepairWorker(
+  input: WorkerReplicaCalls["previewRepair"]["input"],
+  check: () => void
+) {
+  const client = await createWorkerClient("upgrade", input.scope, { policies: {} }, check);
+  try {
+    const preview = await client.request("previewRepair", {
+      scope: client.scope,
+      anchor: structuredClone(input.anchor),
+    });
+    check();
+    return await trackLibraryRequest(
+      invoke<{ token: string; affected: string[] }>("startup_recovery", {
+        payload: { command: "previewRepair", scope: client.scope, ...preview },
+      }),
+      "startup_recovery"
+    );
+  } finally {
+    await client.close();
+  }
+}

@@ -1470,7 +1470,12 @@ fn native_capture_ports() {
                                 return Ok(json!(0));
                             }
                             crate::replica_resource_cache::evict(
-                                &mut db, &root, &manifest, &pinned, &check,
+                                &mut db,
+                                path.parent().ok_or("fixture root missing")?,
+                                &root,
+                                &manifest,
+                                &pinned,
+                                &check,
                             )
                             .map(|freed| json!(freed))
                         }

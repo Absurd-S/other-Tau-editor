@@ -27,7 +27,8 @@ import {
 } from "@tau/database-replication/main/registration";
 import { ReplicaResourceFiles } from "../resource-files";
 import { DesktopReplicaHost } from "../host";
-import { readDesktopReplicaControl, setDesktopReplicaControl } from "../control";
+import { createRecoveryCopy } from "../../../services/library-storage/recovery-copy";
+import { backupLibrary, readDesktopReplicaControl, setDesktopReplicaControl } from "../control";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { startLocalReplicaRelay, LoopbackReplicaProvider } from "../local-relay";
 import { readReplicaValidation } from "../validation";
@@ -389,6 +390,55 @@ it("普通启用尊重安全备份及整库文件租约，拒绝时原数据与�
   ).toEqual(["after-refusal", "untouched"]);
 });
 
+it("恢复本机副本只解除副本登记，原库及备份仍保留待发材料", async () => {
+  const f = await fixture("recovery");
+  await setDesktopReplicaControl({
+    ...f.input,
+    policies,
+    request: { enabled: true, providerId: "control.bytes" },
+  });
+  await f.input.host.pause(f.input.name);
+  f.input.database.exec("INSERT INTO home_panel_layout VALUES('pending',0,0,1)");
+  f.raw.exec("UPDATE home_panel_layout SET panel_id='external' WHERE panel_id='untouched'");
+  const backup = await backupLibrary(f.raw);
+  const destination = realpathSync(mkdtempSync(join(tmpdir(), "tau-copy-")));
+  try {
+    const filename = join(destination, "copy.db");
+    const sourceId = ContentIdentityTable.library(f.raw)?.sourceId;
+    await createRecoveryCopy(
+      {
+        root: f.directory,
+        id: "original-generation",
+        locationId: "location",
+        sourceId,
+        layout: "directory",
+        name: f.input.name,
+        historicalRoots: [],
+        modelDirectories: {},
+      },
+      backup,
+      filename,
+      f.input.check
+    );
+    for (const file of [filename, backup, f.raw.name]) {
+      const db = new Database(file, { readonly: true });
+      try {
+        expect(
+          db.prepare("SELECT panel_id FROM home_panel_layout ORDER BY panel_id").pluck().all()
+        ).toEqual(["external", "pending"]);
+        expect(mainReplicaMaterial(db)).toBe(file !== filename);
+        if (file !== filename)
+          expect(db.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBeGreaterThan(
+            0
+          );
+      } finally {
+        db.close();
+      }
+    }
+  } finally {
+    rmSync(destination, { recursive: true, force: true });
+  }
+});
 it("离线退出备份未发送事件，原连接保留修改，重新启用不沿用旧登记", async () => {
   const f = await fixture("overwrite");
   const input = { ...f.input, policies };

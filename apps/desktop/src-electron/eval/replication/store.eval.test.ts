@@ -32,16 +32,119 @@ import {
 } from "@tau/db-schema/replication";
 import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import {
+  installFactRepair,
+  previewFactRepair,
+} from "../../main/modules/database-replication/fact-repair";
+import { upgradeImageDigest, ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { binding, exchange, namespace, peer, policies, schema, visible } from "./fixture";
 
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
+
+it("手改已同步字段后只预览可重放的更新，保留待发修改并拒绝猜测缺失行", async () => {
+  const store = await peer();
+  owned.push(store);
+  store.write(db => db.exec("INSERT INTO notes(title,body) VALUES('tracked','offline')"));
+  const frames = store.frames();
+  const { db } = store.driver;
+  db.exec("UPDATE notes SET title='external'");
+  expect(() => store.reconcile()).toThrow("REPLICA_UNTRACKED_WRITE");
+  const repair = store.previewFactRepair();
+  expect(db.prepare("SELECT title FROM notes").pluck().get()).toBe("external");
+  db.transaction(() => store.driver.applyVerified(repair.changes, repair.tables))();
+  store.assertOriginalReplay();
+  expect(db.prepare("SELECT title,body FROM notes").get()).toEqual({
+    title: "tracked",
+    body: "offline",
+  });
+  expect(store.frames()).toEqual(frames);
+  db.exec("DELETE FROM notes");
+  expect(() => store.previewFactRepair()).toThrow("REPLICA_UNTRACKED_WRITE");
+});
+
+it("修复只撤销库外修改，重开后能接纳已落盘的远端事件并继续双向同步", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tau-repair-inbox-"));
+  directories.push(home);
+  const file = join(home, "source.db");
+  const source = await peer(undefined, file, "local");
+  const remote = await peer(source.checkpoint());
+  owned.push(source, remote);
+  source.write(db => db.exec("INSERT INTO notes(title,body) VALUES('base','initial')"));
+  await exchange(source, remote);
+  source.write(db => db.exec("UPDATE notes SET title='offline'"));
+  remote.write(db => db.exec("UPDATE notes SET body='remote'"));
+  for (const frame of remote.frames()) await source.receive(frame);
+  const { db } = source.driver;
+  db.exec("UPDATE notes SET title='external'");
+  const repair = source.previewFactRepair();
+  db.transaction(() => source.driver.applyVerified(repair.changes, repair.tables))();
+  expect(db.prepare("SELECT title,body FROM notes").get()).toEqual({
+    title: "offline",
+    body: "initial",
+  });
+  source.close();
+  const reopened = await peer(undefined, file, "local");
+  owned.push(reopened);
+  reopened.reconcile();
+  expect(reopened.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("remote");
+  await exchange(reopened, remote);
+  expect(remote.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("offline");
+  reopened.write(db => db.exec("UPDATE notes SET title='local-after'"));
+  await exchange(reopened, remote);
+  remote.write(db => db.exec("UPDATE notes SET body='remote-after'"));
+  await exchange(remote, reopened);
+  for (const store of [remote, reopened]) {
+    expect(store.driver.db.prepare("SELECT title,body FROM notes").get()).toEqual({
+      title: "local-after",
+      body: "remote-after",
+    });
+    store.assertOriginalReplay();
+  }
+});
+
+it("修复确认会复核主库与备份的内容，预览之后的库外写入使提交失效", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tau-fact-repair-"));
+  directories.push(home);
+  const file = join(home, "source.db");
+  const copy = join(home, "backup.db");
+  const source = await peer(undefined, file, "recovery");
+  owned.push(source);
+  const db = source.driver.db;
+  db.pragma("journal_mode=WAL");
+  source.write(db => db.exec("INSERT INTO notes(title,body) VALUES('tracked','draft')"));
+  db.exec("UPDATE notes SET title='external'");
+  await db.backup(copy);
+  const check = () => undefined;
+  const snapshot = new Database(copy);
+  const digest = upgradeImageDigest(snapshot, check);
+  snapshot.close();
+  const candidate = await peer(undefined, copy, "recovery");
+  owned.push(candidate);
+  const info = statSync(file, { bigint: true });
+  const target = {
+    file,
+    backup: copy,
+    device: info.dev,
+    inode: info.ino,
+    repair: previewFactRepair(candidate, digest),
+  };
+  await installFactRepair(db, target, check, async () => undefined);
+  expect(db.prepare("SELECT title FROM notes").pluck().get()).toBe("tracked");
+  db.exec("UPDATE notes SET title='external',body='late'");
+  await expect(installFactRepair(db, target, check, async () => undefined)).rejects.toThrow(
+    "REPLICA_PLAN_STALE"
+  );
+  expect(db.prepare("SELECT title,body FROM notes").get()).toEqual({
+    title: "external",
+    body: "late",
+  });
+});
 
 it.each(["Node", "WASM"] as const)(
   "%s 追加版本时保全旧链，同轮修改祖先必须生效，过期计划不能重新安装旧引用",

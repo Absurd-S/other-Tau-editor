@@ -128,7 +128,19 @@ export interface ResourceUpgradeStatus {
   run: string;
 }
 
+export type ReplicaRecoveryAction =
+  | { kind: "preview" | "pair" }
+  | { kind: "repair"; token: string }
+  | { kind: "copy"; name: string };
+export type ReplicaRecoveryResult =
+  | { kind: "preview"; token: string; affected: string[] }
+  | { kind: "copy"; location: LibraryLocation }
+  | { kind: "pair" | "repair" };
+
 export const libraryStorageCommands = {
+  recoverReplica: command<[string, string, ReplicaRecoveryAction], ReplicaRecoveryResult>(
+    "library-storage:recover-replica"
+  ),
   resourceUpgrade: command<
     [LibraryFileScope, ResourceUpgradeAction, string],
     ResourceUpgradeStatus

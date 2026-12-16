@@ -122,6 +122,16 @@ function sameScalar(expected: NativeScalar, actual: NativeScalar) {
   return true;
 }
 
+export const untrackedWrite = (table: string) =>
+  new Error(
+    `REPLICA_UNTRACKED_WRITE: 检测到未进入复制事务的写入，保留本机数据并暂停覆盖: ${table}`
+  );
+
+type RepairUpdate = {
+  sql: string;
+  values: NativeScalar[];
+};
+
 /** 逐行原值核对，加上物理主键单射与全范围计数，证明全部事实恰好一一对应。 */
 export function* auditStoredReplicaFacts(
   driver: ReplicaDriver,
@@ -129,12 +139,12 @@ export function* auditStoredReplicaFacts(
   rows: ReplicaRows,
   codecs: ReplicaCodecs,
   localScope?: ReplicaLocalScope,
-  pages?: ReturnType<ReplicaRows["scanCurrentPages"]>
+  pages?: ReturnType<ReplicaRows["scanCurrentPages"]>,
+  collect?: (update: RepairUpdate, previous: NativeScalar[]) => void
 ): Generator<number, LocalRows> {
   assertMaterializedScope(driver, profile, true);
   const proof = driver.scratch();
-  const mismatch = (table: string) =>
-    new Error(`检测到未进入复制事务的写入，保留本机数据并暂停覆盖: ${table}`);
+
   try {
     proof.db.exec(
       "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-24576;CREATE TABLE expected(table_name TEXT NOT NULL,local_key BLOB NOT NULL,PRIMARY KEY(table_name,local_key)) WITHOUT ROWID"
@@ -173,7 +183,8 @@ export function* auditStoredReplicaFacts(
         const actual = read.get(...physical.binding(row.ref).local.map(bindValue)) as
           | Record<string, NativeScalar>
           | undefined;
-        if (!actual || local.isLocal(table, actual, undefined, true)) throw mismatch(table.name);
+        if (!actual || local.isLocal(table, actual, undefined, true))
+          throw untrackedWrite(table.name);
         // 相等的原值已经由物理映射核对类型，只有差异才需要 codec 规范化和二进制转码。
         const expected = physical.values(row);
         const identical = table.columns.every((column, index) => {
@@ -188,8 +199,30 @@ export function* auditStoredReplicaFacts(
               codecs,
               table.columns.map(column => sqlValue(actual[column.name] ?? null))
             )
-        )
-          throw mismatch(table.name);
+        ) {
+          if (!collect || table.appendOnly) throw untrackedWrite(table.name);
+          const fields = table.columns.flatMap(({ name }, index) =>
+            sameScalar(expected[index], actual[name] ?? null)
+              ? []
+              : [{ name, value: expected[index] }]
+          );
+          if (
+            fields.some(({ name }) => table.primaryKey.includes(name) || table.columnScopes[name])
+          )
+            throw untrackedWrite(table.name);
+          const assignments = fields.map(({ name }) => quoteIdentifier(name) + "=?").join(",");
+          const where = table.primaryKey.map(name => quoteIdentifier(name) + " IS ?").join(" AND ");
+          collect(
+            {
+              sql: `UPDATE ${quoteIdentifier(table.name)} SET ${assignments} WHERE ${where}`,
+              values: [
+                ...fields.map(field => field.value),
+                ...table.primaryKey.map(name => actual[name]),
+              ],
+            },
+            fields.map(({ name }) => actual[name])
+          );
+        }
         const key = table.primaryKey.map(column => sqlValue(actual[column] ?? null));
         const addresses = keys.get(table.name) ?? [];
         addresses.push(table.name, encodeStoredKey(key));
@@ -210,7 +243,7 @@ export function* auditStoredReplicaFacts(
             );
             inserts.set(count, insert);
           }
-          if (insert.run(...params).changes !== count) throw mismatch(name);
+          if (insert.run(...params).changes !== count) throw untrackedWrite(name);
         }
       }
       yield page.length;
@@ -221,7 +254,7 @@ export function* auditStoredReplicaFacts(
         // SQLite 的 count(*) 快路径会在一次 step 中同步读取整棵树。
         const rows = driver.db.prepare(`SELECT 1 FROM ${quoteIdentifier(table.name)}`).iterate();
         for (const value of rows) {
-          if (!value) throw mismatch(table.name);
+          if (!value) throw untrackedWrite(table.name);
           if (++actual % 32n === 0n) yield 0;
         }
       } else {
@@ -241,11 +274,43 @@ export function* auditStoredReplicaFacts(
           if (driver.pages && ++visited % 8 === 0) yield 0;
         }
       }
-      if (actual !== (counts.get(table.name) ?? 0n)) throw mismatch(table.name);
+      if (actual !== (counts.get(table.name) ?? 0n)) throw untrackedWrite(table.name);
     }
     proof.db.exec("COMMIT");
     return local;
   } finally {
     proof.close();
   }
+}
+
+/** 只为主键仍一一对应的更新生成有界补丁，缺行和多行均不推断用户意图。 */
+export function planFactUpdates(
+  driver: ReplicaDriver,
+  profile: ReplicationProfile,
+  rows: ReplicaRows,
+  codecs: ReplicaCodecs,
+  scope: ReplicaLocalScope
+) {
+  const updates: RepairUpdate[] = [];
+  let budget = 4 * 1024 * 1024;
+  const audit = auditStoredReplicaFacts(
+    driver,
+    profile,
+    rows,
+    codecs,
+    scope,
+    undefined,
+    (update, previous) => {
+      for (const value of [...update.values, ...previous])
+        budget -=
+          typeof value === "string" ? value.length * 3 : isReplicaBytes(value) ? value.length : 8;
+      if (budget < 0 || updates.length >= 1024) throw new Error("REPLICA_REPAIR_TOO_LARGE");
+      updates.push(update);
+    }
+  );
+  while (!audit.next().done) {
+    /* 完整消费，末尾还要核对全表计数。 */
+  }
+  if (!updates.length) throw new Error("REPLICA_REPAIR_NO_CHANGES");
+  return updates;
 }

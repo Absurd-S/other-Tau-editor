@@ -1,3 +1,4 @@
+import { previewMobileRepairSnapshot } from "./repair";
 import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { drainCapturedChanges } from "@tau/database-replication/capture-registration";
 import { openPlanningStorage } from "./storage";
@@ -280,5 +281,32 @@ export async function upgradeMobileReplica(
     spool?.close();
     await spools.close();
     await runtime.closePlanningFiles();
+  }
+}
+
+/** 从未迁移的捕获快照试算，不在正在升级的候选上修复用户数据。 */
+export async function previewMobileFactRepair(
+  { scope, anchor }: WorkerReplicaCalls["previewRepair"]["input"],
+  transport: ReplicaInvoke
+): Promise<WorkerReplicaCalls["previewRepair"]["output"]> {
+  const configuration = { source: anchor.sourceId, epoch: anchor.epoch, actor: anchor.actor };
+  const storage = await openPlanningStorage(
+    scope,
+    transport,
+    new ReplicaDiagnostics(configuration)
+  );
+  try {
+    const { driver, stamp } = await openMobileReplicaFileSnapshot(
+      scope,
+      "capture",
+      storage.runtime,
+      () => undefined,
+      transport,
+      storage.overlay
+    );
+    const preview = await previewMobileRepairSnapshot(driver, scope, anchor);
+    return { expected: stamp, ...preview };
+  } finally {
+    await storage.runtime.closePlanningFiles();
   }
 }

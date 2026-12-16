@@ -2,7 +2,7 @@
 import { it, expect } from "vitest";
 import { upgradeWorkers } from "./activation-worker-fixture";
 import { join } from "node:path";
-import { copyFileSync } from "node:fs";
+import { statSync, copyFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import {
@@ -104,6 +104,78 @@ async function seed(file: string, rows: number, events: number, pending = false)
     intentId: "upgrade",
   } as const;
 }
+
+it("旧库手改字段可按旧规则预演修复和升级，正式升级保留离线事件", async ({ onTestFinished }) => {
+  const { directory, runActivationWorker } = await upgradeWorkers(onTestFinished);
+  const file = join(directory, "source.db");
+  const registration = await seed(file, 2, 1);
+  const db = new Database(file);
+  try {
+    const read = () =>
+      db.prepare("SELECT sort FROM home_panel_layout WHERE panel_id='0'").pluck().get();
+    const frames = () =>
+      db
+        .prepare(
+          "SELECT o.event_id,e.payload FROM replica_outbox o JOIN replica_events e ON e.id=o.event_id"
+        )
+        .all();
+    const pending = frames();
+    expect(pending.length).toBeGreaterThan(0);
+    db.exec("UPDATE home_panel_layout SET sort=999 WHERE panel_id='0'");
+    const backup = join(directory, "backup.db");
+    const candidate = join(directory, "candidate.db");
+    await db.backup(backup);
+    copyFileSync(backup, candidate);
+    let repair:
+      | import("../../main/modules/database-replication/fact-repair").FactRepair
+      | undefined;
+    await runActivationWorker(
+      { kind: "repair-preview", file: candidate, registration },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        repair: plan => {
+          repair = plan;
+        },
+      }
+    );
+    if (!repair) throw new Error("missing repair");
+    expect(read()).toBe(999);
+    const info = statSync(file, { bigint: true });
+    await runActivationWorker(
+      { kind: "repair-install", file, backup, device: info.dev, inode: info.ino, repair },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { beforeRepair: async () => undefined }
+    );
+    expect(read()).toBe(1);
+    expect(db.prepare("SELECT profile_hash FROM replica_state").pluck().get()).toBe(
+      registration.profileHash
+    );
+    await runActivationWorker(
+      {
+        kind: "upgrade",
+        file,
+        snapshot: join(directory, "upgrade.db"),
+        registration,
+        originalProfile: registration.profileHash,
+      },
+      undefined,
+      undefined,
+      undefined,
+      async () => undefined
+    );
+    assertCurrentMainSchema(db);
+    expect(read()).toBe(1);
+    expect(frames()).toEqual(pending);
+  } finally {
+    db.close();
+  }
+}, 60000);
 
 it("副本通过后登记失效、源库并发变化或取消都不能安装过期规则，原事件可继续升级", async ({
   onTestFinished,

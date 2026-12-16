@@ -27,6 +27,7 @@ export type AppContextValue = {
   }) => Promise<CardsOverviewResponse | null>;
   handleDeleteCard: (cardId: number) => Promise<void>;
   handleCreateDatabase: (name: string) => Promise<void>;
+  handleRecoverDatabase: (database: string, detail: string) => Promise<void>;
   handleSwitchDatabase: (name: string, options?: { report?: boolean }) => Promise<void>;
   handleSaveSetting: () => Promise<void>;
   handleCheckVersions: () => Promise<SyncVersionResponse>;

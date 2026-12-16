@@ -198,6 +198,9 @@ impl RowChange {
         };
         Some((old, new))
     }
+    pub(super) fn indirect(&self) -> bool {
+        self.indirect
+    }
     pub(crate) fn operation(&self) -> &str {
         self.operation
     }

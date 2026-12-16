@@ -38,7 +38,7 @@ import type {
   WorkerReplicaReply,
 } from "./protocol";
 import { openPlanningStorage, type MobilePlanningStorage } from "./storage";
-import { upgradeMobileReplica } from "./upgrade";
+import { previewMobileFactRepair, upgradeMobileReplica } from "./upgrade";
 
 let diagnostics: ReplicaDiagnostics | undefined;
 let openRollupPages: MobilePlanningStorage["pages"] | undefined;
@@ -67,6 +67,10 @@ const boundary = <T>(message: (id: number) => WorkerReplicaReply): Promise<T> =>
 const transport: ReplicaInvoke = <T>(command: string, args: { payload: unknown }) =>
   boundary<T>(id => ({ type: "native", id, command, args }));
 async function call(request: WorkerReplicaCall): Promise<unknown> {
+  if (request.method === "previewRepair") {
+    if (endpoint || typeof document !== "undefined") throw new Error("REPLICA_WORKER_REQUIRED");
+    return previewMobileFactRepair(request.input, transport);
+  }
   if (request.method === "upgrade") {
     if (endpoint || typeof document !== "undefined")
       throw new Error("REPLICA_WORKER_REQUIRED: 升级要求独立规划线程");

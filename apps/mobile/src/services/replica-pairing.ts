@@ -12,20 +12,39 @@ import { installMobileReplicaLibrary, publishMobileReplicaLibrary } from "./repl
 import { openMobileReplicaProvider } from "../app/plugins/replica";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
 
-export async function pairMobileReplicaLibrary(input: {
-  readonly onProgress?: ReplicaProgressListener;
-  readonly id: string;
-  readonly context: ContentWriteContext;
-  readonly registry: RendererSyncRegistry;
-  readonly check: () => void;
-  readonly adopt: (name: string) => Promise<void>;
-  readonly pairings?: ReplicaLibraryPairings;
-}) {
+export async function pairMobileReplicaLibrary(
+  input: (
+    | {
+        readonly context: ContentWriteContext;
+        readonly recovery?: never;
+      }
+    | {
+        readonly context?: never;
+        readonly recovery: { sourceId: string; epoch: string; providerId: string };
+      }
+  ) & {
+    readonly onProgress?: ReplicaProgressListener;
+    readonly id: string;
+    readonly registry: RendererSyncRegistry;
+    readonly check: () => void;
+    readonly adopt: (name: string) => Promise<void>;
+    readonly pairings?: ReplicaLibraryPairings;
+  }
+) {
   const check = () => {
     input.check();
-    assertContentWriteContext(input.context);
+    if (input.context) assertContentWriteContext(input.context);
   };
   const options = (request: ReplicaLibraryPairingRequest) => {
+    if (input.recovery) {
+      const remote = readReplicaPairing(request.pairing);
+      if (
+        request.providerId !== input.recovery.providerId ||
+        remote.sourceId !== input.recovery.sourceId ||
+        remote.epoch !== input.recovery.epoch
+      )
+        throw new Error("REPLICA_PAIRING_CONFLICT");
+    }
     if (request.parent !== undefined)
       throw new Error("REPLICA_PAIRING_CONFLICT: 配对目标不属于移动端");
     return {
@@ -44,6 +63,7 @@ export async function pairMobileReplicaLibrary(input: {
     id: input.id,
     check,
     async install(request) {
+      const target = options(request);
       input.onProgress?.({ stage: "reading-manifest" });
       const pairing = readReplicaPairing(request.pairing);
       const provider = new ReplicaProviderSession(signal =>
@@ -57,7 +77,7 @@ export async function pairMobileReplicaLibrary(input: {
       let failure: unknown;
       try {
         await installMobileReplicaLibrary({
-          ...options(request),
+          ...target,
           checkpointProvider: provider,
           onProgress: input.onProgress,
         });

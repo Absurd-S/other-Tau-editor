@@ -1,3 +1,4 @@
+use super::{capture_exchange::CaptureScope, replica_recovery};
 use super::{common, migrator, replica_library_publication, replica_registration, replica_upgrade};
 use crate::{library_files, setting};
 use rusqlite::{Connection, OpenFlags};
@@ -10,6 +11,23 @@ use tauri::{AppHandle, WebviewWindow};
 #[serde(tag = "command", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Recovery {
     List,
+    Protect {
+        scope: CaptureScope,
+    },
+    PreviewRepair {
+        scope: CaptureScope,
+        expected: String,
+        changes: String,
+        digest: String,
+    },
+    Repair {
+        scope: CaptureScope,
+        token: String,
+    },
+    Copy {
+        scope: CaptureScope,
+        name: String,
+    },
     Read {
         database: String,
         query: String,
@@ -86,13 +104,29 @@ fn backup_time(path: &Path) -> Option<u64> {
         .then_some(time.as_millis() as u64)
 }
 
-fn restore(source: &Path, target: &Path) -> Result<(), String> {
+fn restore(source: &Path, target: &Path, detach: bool) -> Result<(), String> {
     let original = readonly(source)?;
-    if !local(&original)? {
+    if !detach && !local(&original)? {
         return Err(UNAVAILABLE.into());
     }
     let copy = Connection::open(target).map_err(|_| UNAVAILABLE)?;
     replica_upgrade::copy_database(&original, &copy)?;
+    if detach {
+        migrator::ensure_main_schema(&copy)?;
+        let tx = copy.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch(include_str!(
+            "../../../../../packages/db-schema/src/replication/exit.sql"
+        ))
+        .map_err(|e| e.to_string())?;
+        if tx
+            .prepare("PRAGMA foreign_key_check")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(|e| e.to_string())?
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
     if !local(&copy)?
         || copy
             .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
@@ -101,7 +135,9 @@ fn restore(source: &Path, target: &Path) -> Result<(), String> {
     {
         return Err(UNAVAILABLE.into());
     }
-    migrator::ensure_main_schema(&copy)?;
+    if !detach {
+        migrator::ensure_main_schema(&copy)?;
+    }
     copy.execute("INSERT INTO schema_meta(key,value,updated_at) VALUES('local_generation',?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",rusqlite::params![uuid::Uuid::new_v4().to_string(),common::now_millis()]).map_err(|_|UNAVAILABLE)?;
     Ok(())
 }
@@ -130,7 +166,7 @@ fn read_cards(db: &Connection, query: &str, offset: u32) -> Result<Value, String
     Ok(json!({"items":items,"more":false}))
 }
 
-fn recover(app: &AppHandle, request: Recovery) -> Result<Value, String> {
+fn recover(app: &AppHandle, owner: &str, request: Recovery) -> Result<Value, String> {
     let root = setting::resolve_app_dir(app)?;
     let settings = setting::load_or_init_setting(app)?;
     let active = setting::get_active_database_name(&settings);
@@ -139,7 +175,42 @@ fn recover(app: &AppHandle, request: Recovery) -> Result<Value, String> {
         return Err(UNAVAILABLE.into());
     }
     let snapshot = backup(&root, &active);
+    let mut source_scope = None;
     let (database, name, timestamp) = match request {
+        Recovery::Protect { ref scope }
+        | Recovery::PreviewRepair { ref scope, .. }
+        | Recovery::Repair { ref scope, .. } => {
+            if scope.database != active {
+                return Err("DATABASE_REPLACED".into());
+            }
+            let _lock = super::replica_library_lock::acquire(&root, &active)?;
+            let db = super::schema::open_active_replica_database(app)?;
+            if db.database_name() != active {
+                return Err("DATABASE_REPLACED".into());
+            }
+            if let Recovery::PreviewRepair {
+                expected,
+                changes,
+                digest,
+                ..
+            } = &request
+            {
+                let (token, affected) =
+                    replica_recovery::preview(&db, scope, owner, expected, changes, digest)?;
+                return Ok(json!({"token":token,"affected":affected}));
+            }
+            if let Recovery::Repair { token, .. } = &request {
+                replica_recovery::repair(&db, &root, scope, owner, token)?;
+            } else {
+                replica_recovery::protect(&db, &root, scope)?;
+            }
+            return Ok(json!(active));
+        }
+        Recovery::Copy { scope, name } => {
+            let original = scope.database.clone();
+            source_scope = Some(scope);
+            (original, setting::normalize_database_name(&name)?, None)
+        }
         Recovery::List => {
             let names: Vec<_> = items
                 .iter()
@@ -183,14 +254,14 @@ fn recover(app: &AppHandle, request: Recovery) -> Result<Value, String> {
             if setting::get_active_database_name(current) != active {
                 return Err("DATABASE_REPLACED".into());
             }
-            if timestamp.is_some() {
+            if timestamp.is_some() || source_scope.is_some() {
                 setting::ensure_database_entry(current, &name);
             }
             setting::set_active_database_name(current, &name);
             Ok(())
         })
     };
-    if let Some(time) = timestamp {
+    if timestamp.is_some() || source_scope.is_some() {
         if items
             .iter()
             .any(|item| setting::database_name_key(&item.name) == setting::database_name_key(&name))
@@ -199,10 +270,37 @@ fn recover(app: &AppHandle, request: Recovery) -> Result<Value, String> {
             return Err("DB_ALREADY_EXISTS".into());
         }
         let _source = super::replica_library_lock::acquire(&root, &active)?;
-        if backup_time(&snapshot) != Some(time) {
-            return Err(UNAVAILABLE.into());
+        if let Some(scope) = &source_scope {
+            let db = super::schema::open_active_replica_database(app)?;
+            if db.database_name() != active {
+                return Err("DATABASE_REPLACED".into());
+            }
+            let before = super::replica_commit::token(&db)?;
+            let saved = replica_recovery::protect(&db, &root, scope)?;
+            library_files::create(
+                &root,
+                &name,
+                |path| {
+                    restore(&saved, path, true)?;
+                    replica_recovery::copy_sessions(&root, &active, path)?;
+                    if super::replica_commit::token(&db)? != before {
+                        return Err("REPLICA_PLAN_STALE".into());
+                    }
+                    Ok(())
+                },
+                activate,
+            )?;
+        } else {
+            if backup_time(&snapshot) != timestamp {
+                return Err(UNAVAILABLE.into());
+            }
+            library_files::create(
+                &root,
+                &name,
+                |path| restore(&snapshot, path, false),
+                activate,
+            )?;
         }
-        library_files::create(&root, &name, |path| restore(&snapshot, path), activate)?;
     } else {
         if !items.iter().any(|item| item.name == name) {
             return Err(UNAVAILABLE.into());
@@ -223,7 +321,7 @@ pub async fn startup_recovery(
     payload: Recovery,
 ) -> Result<Value, String> {
     crate::plugin_transport::window_allowed(&window)?;
-    tauri::async_runtime::spawn_blocking(move || recover(&app, payload))
+    tauri::async_runtime::spawn_blocking(move || recover(&app, window.label(), payload))
         .await
         .map_err(|_| UNAVAILABLE.to_string())?
 }
@@ -264,6 +362,56 @@ mod tests {
     }
 
     #[test]
+    fn independent_recovery_detaches_only_the_new_copy_and_keeps_original_queue() {
+        let root = std::env::temp_dir().join(format!("tau-copy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("sessions/failed")).unwrap();
+        std::fs::write(root.join("sessions/failed/chat.jsonl"), "original").unwrap();
+        let source = root.join("failed.db");
+        let db = Connection::open(&source).unwrap();
+        migrator::ensure_main_schema(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO replica_events VALUES('pending','native',1,1,x'CAFE',0);
+            INSERT INTO replica_outbox VALUES('pending');
+            INSERT INTO project_item(id,title,create_time,update_time)VALUES(1,'manual',1,2);",
+        )
+        .unwrap();
+        library_files::create(
+            &root,
+            "keep.db",
+            |target| {
+                restore(&source, target, true)?;
+                replica_recovery::copy_sessions(&root, "failed.db", target)
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        local_target(&root, "keep.db").unwrap();
+        let copy = Connection::open(library_files::main_path(&root, "keep.db")).unwrap();
+        assert_eq!(
+            copy.query_row("SELECT title FROM project_item WHERE id=1", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            "manual"
+        );
+        assert!(db
+            .prepare("SELECT 1 FROM replica_outbox WHERE event_id='pending'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        assert_eq!(
+            std::fs::read_to_string(
+                library_files::auxiliary_path(&root, "keep.db", "sessions", "keep")
+                    .join("chat.jsonl")
+            )
+            .unwrap(),
+            "original"
+        );
+        drop((db, copy));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn backup_restore_keeps_the_snapshot_unchanged_and_publishes_a_separate_writable_library() {
         let root = std::env::temp_dir().join(format!("tau-restore-{}", uuid::Uuid::new_v4()));
         let source = backup(&root, "failed.db");
@@ -283,7 +431,7 @@ mod tests {
             library_files::create(
                 &root,
                 "copy.db",
-                |target| restore(&source, target),
+                |target| restore(&source, target, false),
                 || Ok(()),
             )
         };

@@ -1,4 +1,7 @@
 {
+  "recover.reason": "本機資料與同步記錄不一致。你可以修復原資料庫，也可以保留副本。",
+  "recover.open": "復原資料庫",
+  "pair.wrongLibrary": "請使用原資料庫的配對碼和同步服務。",
   "deviceName.label": "本機名稱",
   "deviceName.hint": "用來辨識已同步的裝置，協作成員也會看到這個名字。",
   "deviceName.edit": "修改本機名稱",

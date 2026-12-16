@@ -1,3 +1,7 @@
+import {
+  installFactRepair,
+  previewDesktopRepair,
+} from "../modules/database-replication/fact-repair";
 import { joinDesktopReplica } from "../modules/database-replication/join-activation";
 import { prepareHistoricalBoards } from "../modules/whiteboard-documents/resource-references";
 import { memorySample } from "../services/replica-memory";
@@ -47,6 +51,7 @@ async function confirm(
     | { board: unknown }
     | { installBaseline: unknown }
     | { installation: unknown }
+    | { beforeRepair: true }
     | { references: true }
   >
 ) {
@@ -72,6 +77,15 @@ async function run() {
       job.kind === "references",
   });
   try {
+    if (job.kind === "repair-preview") {
+      db.loadExtension(sqliteVecExtensionPath());
+      send({ repair: await previewDesktopRepair(db, job.registration, check) });
+      return;
+    }
+    if (job.kind === "repair-install") {
+      await installFactRepair(db, job, check, () => confirm({ beforeRepair: true }));
+      return;
+    }
     if (job.kind === "join") {
       await joinDesktopReplica(db, job, check, send);
       return;

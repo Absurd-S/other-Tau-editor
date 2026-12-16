@@ -805,7 +805,14 @@ fn process_resource(
                     return Ok(json!(0));
                 }
                 with_active(app, &request.scope, &source, token, |db| {
-                    crate::replica_resource_cache::evict(db, &root, &manifest, &pinned, &|| Ok(()))
+                    crate::replica_resource_cache::evict(
+                        db,
+                        &app_root,
+                        &root,
+                        &manifest,
+                        &pinned,
+                        &|| Ok(()),
+                    )
                 })
                 .map(|freed| json!(freed))
             }

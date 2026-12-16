@@ -30,7 +30,7 @@ import {
 } from "./registration";
 import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
 
-async function backupLibrary(
+export async function backupLibrary(
   database: Database.Database,
   signal?: AbortSignal,
   filename = "before-incremental-sync.db"
@@ -54,6 +54,7 @@ async function backupLibrary(
     }
     activationDiagnostics()?.at("backup-install");
     await rename(temporary, join(directory, filename));
+    return join(directory, filename);
   } catch (cause) {
     activationDiagnostics()?.backupFailed(cause);
     throw new Error("REPLICA_BACKUP_FAILED");
