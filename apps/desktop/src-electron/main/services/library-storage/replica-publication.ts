@@ -167,7 +167,8 @@ async function observe(
           generation: registration.generation,
           epoch: registration.epoch,
           actor: registration.actor,
-          profileHash: registration.profileHash,
+          // 登记保留配对时的规则，捕获配置使用安装后已核验的本机规则。
+          profileHash: inspected.profile.hash,
           tables: mainReplicaCaptureTables(inspected.policies),
         })
     )

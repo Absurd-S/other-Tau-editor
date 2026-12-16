@@ -10,10 +10,11 @@ vi.mock("../../../modules/video-note-index-queue");
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { ReplicaRegistrations } from "@tau/database-replication/registration";
-import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import { encodeReplicaSchemaHistory } from "@tau/database-replication/schema-history";
+import { AutomaticReplicaSync, schemaHistoryObjectName } from "@tau/database-replication/transport";
 import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication";
 import schemaRevision from "@tau/db-schema/schema/main-version.json";
-import type { TablePolicy } from "@tau/db-schema/replication";
+import { compileReplicationProfile, type TablePolicy } from "@tau/db-schema/replication";
 import { ReplicaDriver } from "../../../modules/database-replication/driver";
 import { assertCurrentMainSchema, ensureMainSchema } from "../../../modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
@@ -70,7 +71,7 @@ async function writeLocal(
     await host.close(input.name);
   }
 }
-async function setup() {
+async function setup(revision = schemaRevision) {
   const profileDirectory = path.join(root, "profile"),
     parent = path.join(root, "selected");
   await fs.mkdir(profileDirectory);
@@ -83,6 +84,18 @@ async function setup() {
   );
   policies.library_identity = libraryIdentityReplicationPolicy;
   policies.home_panel_layout = {};
+  const baselineRevision = revision < schemaRevision ? revision - 1 : revision;
+  let pairingProfile;
+  if (revision < schemaRevision) {
+    // 原基线、出码端和加入端依次移除普通索引，三者的同步规则指纹各不相同。
+    source.exec("CREATE INDEX legacy_sort ON home_panel_layout(sort)");
+    pairingProfile = await compileReplicationProfile(
+      readReplicationCatalog(source),
+      policies,
+      async bytes => createHash("sha256").update(bytes).digest("hex")
+    );
+    source.exec("CREATE INDEX legacy_hidden ON home_panel_layout(hidden)");
+  }
   const store = await ReplicaStore.open(
     new ReplicaDriver({}, source),
     { source: identity.sourceId, epoch: "publication", actor: "source" },
@@ -110,7 +123,7 @@ async function setup() {
           objects.set(name, bytes);
         },
       },
-      schemaRevision,
+      baselineRevision,
       60000
     );
     try {
@@ -129,6 +142,22 @@ async function setup() {
         return true;
       },
     });
+    const dataScope = { schemaRevision: baselineRevision, profile: store.profile.hash };
+    const history = pairingProfile
+      ? await encodeReplicaSchemaHistory({
+          source: identity.sourceId,
+          epoch: "publication",
+          steps: [
+            { schemaRevision: baselineRevision, profile: store.profile },
+            { schemaRevision: revision, profile: pairingProfile },
+          ],
+        })
+      : undefined;
+    if (history)
+      objects.set(
+        schemaHistoryObjectName(identity.sourceId, "publication", history.hash),
+        history.bytes
+      );
     const input = {
       profileDirectory,
       parent,
@@ -143,8 +172,9 @@ async function setup() {
           version: 1,
           sourceId: identity.sourceId,
           epoch: "publication",
-          profileHash: store.profile.hash,
-          schemaRevision,
+          profileHash: pairingProfile?.hash ?? store.profile.hash,
+          schemaRevision: revision,
+          ...(history ? { dataScope, schemaHistory: history.hash } : {}),
         }),
       },
       registrations,
@@ -197,7 +227,6 @@ async function setup() {
 }
 beforeEach(async () => {
   root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tau-replica-publication-")));
-  fixture = await setup();
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -232,7 +261,18 @@ async function verifyPublished() {
   }
 }
 
+it("带旧规则见证的配对在本机升级后仍可发布，重开保留原登记和未确认增量", async () => {
+  fixture = await setup(schemaRevision - 1);
+  const published = await publishDesktopReplicaLibrary(fixture.input);
+  expect(published.registration).toEqual(fixture.prepared.registration);
+  await verifyPublished();
+});
+
 describe("独立候选的耐久发布", () => {
+  beforeEach(async () => {
+    fixture = await setup();
+  });
+
   it("完整门禁先于冻结，正式发布保留固定身份、实际增量及主库外原字节", async () => {
     const last = fixture.downloads.at(-1);
     expect(last?.bytesTotal).toBeGreaterThan(0);

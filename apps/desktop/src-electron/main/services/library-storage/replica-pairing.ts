@@ -169,6 +169,11 @@ export async function continueDesktopReplicaPairing(event: PairingEvent, id: str
         await traceActivation(request.id, "join", async () => {
           const trace = activationDiagnostics();
           trace?.registered(pairing.sourceId, pairing.epoch);
+          trace?.at("pairing-schema", {
+            localRevision: SCHEMA_REVISION,
+            pairingRevision: pairing.schemaRevision,
+            hasSchemaHistory: !!pairing.schemaHistory,
+          });
           await installDesktopReplicaLibrary({
             ...options(request),
             checkpointProvider: provider,

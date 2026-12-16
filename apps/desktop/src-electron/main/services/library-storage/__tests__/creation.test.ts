@@ -82,7 +82,7 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
-async function pairingFixture() {
+async function pairingFixture(revision = schemaRevision) {
   await fs.mkdir(profile, { recursive: true });
   const database = new Database(":memory:");
   const records = new Map<string, string>();
@@ -125,7 +125,7 @@ async function pairingFixture() {
           sourceId: "remote-library",
           epoch: "paired",
           profileHash: compiled.hash,
-          schemaRevision,
+          schemaRevision: revision,
         }),
       },
       registrations,
@@ -145,6 +145,27 @@ async function pairingFixture() {
 }
 
 describe("配对候选与普通建库隔离", () => {
+  it("配对码要求更高版本时不创建旧结构候选，也不占用本机登记", async () => {
+    const { input, records } = await pairingFixture(schemaRevision + 1);
+    await expect(prepareDesktopReplicaLibrary(input)).rejects.toThrow("REPLICA_PROFILE_CHANGED");
+    expect(records.size).toBe(0);
+    await expect(
+      fs.lstat(path.join(profile, "replica-candidates", input.id))
+    ).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("旧配对码缺少规则历史时只拒绝不同结构，同一结构仍可加入", async () => {
+    const { input, policies, records } = await pairingFixture(schemaRevision - 1);
+    await expect(prepareDesktopReplicaLibrary(input)).rejects.toThrow(
+      "REPLICA_SCHEMA_HISTORY_MISSING"
+    );
+    expect(records.size).toBe(0);
+    const prepared = await prepareDesktopReplicaLibrary({ ...input, policies: () => policies });
+    expect(await input.registrations.readGeneration(input.id)).toEqual(prepared.registration);
+  });
+
   it("完整准入仍拒绝未接管资料，候选保留而普通资料库目录不被登记", async () => {
     const { input, records } = await pairingFixture();
     await expect(prepareDesktopReplicaLibrary(input)).rejects.toThrow("REPLICA_PROFILE_CHANGED");

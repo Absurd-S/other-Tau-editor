@@ -4,6 +4,7 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { canonicalJson, type TableDefinition, type TablePolicy } from "@tau/db-schema/replication";
 import {
+  assertMainReplicaPairingRevision,
   assertMainReplicaRegistration,
   mainReplicaLibraryRequest,
   observeMainReplicaRegistration,
@@ -11,9 +12,10 @@ import {
   type MainReplicaEnrollment,
   type ReplicaLibraryRequest,
 } from "@tau/database-replication/main/registration";
-import type {
-  ReplicaRegistration,
-  ReplicaRegistrations,
+import {
+  readReplicaPairing,
+  type ReplicaRegistration,
+  type ReplicaRegistrations,
 } from "@tau/database-replication/registration";
 import { replicaSchemaCookieMatches } from "@tau/database-replication/metadata-maintenance";
 import { assertCurrentMainSchema, initializeReplicaMainSchema } from "../../modules/main-schema";
@@ -172,6 +174,8 @@ async function prepareCandidate<T>(
     normalizeLibraryName(input.name),
     input.enrollment
   );
+  // 避免本机升级后被上次尝试创建的旧结构空库挡住。
+  assertMainReplicaPairingRevision(readReplicaPairing(input.enrollment.pairing));
   const candidate = await claimCandidate(input.profileDirectory, request);
   input.check();
   const filename = path.join(candidate, "data.db");
