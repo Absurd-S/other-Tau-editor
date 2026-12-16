@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, statSync, truncateSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import Database from "better-sqlite3";
+import schema from "@tau/db-schema/schema/main.sql?raw";
 import * as Y from "yjs";
 import { Awareness, encodeAwarenessUpdate } from "y-protocols/awareness";
 import { createNodeDocument } from "@tau/collaboration";
@@ -205,6 +207,9 @@ it("共享资源转换绑定视图，公网地址不触发上传，本地资产�
 });
 
 it("粘贴中的本地文件必须属于真实来源正文，不能借图片契约读取私有路径", async () => {
+  const db = new Database(":memory:");
+  cleanup.push(() => db.close());
+  db.exec(schema);
   const image = await prepareContentContract("tau.image", {
     type: "image",
     dataVersion: 1,
@@ -219,6 +224,7 @@ it("粘贴中的本地文件必须属于真实来源正文，不能借图片契�
     views: new Map([["view", { documentId: "target", windowId: 1 }]]),
     requireSession: () => session,
     findSession: () => undefined,
+    databaseForEvent: () => ({ db, name: "library" }),
     assets: { shareDocument },
   } as unknown as CollaborationIpcContext;
   registerCollaborationIpc(context);

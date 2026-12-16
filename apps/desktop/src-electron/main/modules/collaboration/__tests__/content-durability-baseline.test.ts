@@ -9,12 +9,16 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { createEditor, Editor, Transforms, type Descendant } from "slate";
-import { NodeTree, readNodeDocument, type ContentNode } from "@tau/collaboration";
+import {
+  NodeTree,
+  prepareNodeResourceUpdate,
+  readNodeDocument,
+  type ContentNode,
+} from "@tau/collaboration";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { withNodeTree } from "@tau/editor-collab";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import agentSchema from "@tau/db-schema/schema/content-agent.sql?raw";
-import type { ContentSessionRuntime } from "../../content-runtime";
 import { createLocalContentRuntime } from "../../content-runtime/composition";
 import { ContentDocumentTable } from "../../tables/content-document";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
@@ -31,7 +35,10 @@ const host = vi.hoisted(() => ({
   databases: new Map<string, Database.Database>(),
 }));
 vi.mock("electron", () => ({
-  BrowserWindow: { getAllWindows: () => [], fromWebContents: () => ({ id: 1 }) },
+  BrowserWindow: {
+    getAllWindows: () => [],
+    fromWebContents: () => ({ id: 1, isDestroyed: () => false }),
+  },
   ipcMain: { handle: vi.fn() },
   app: { getPath: () => host.directory },
 }));
@@ -53,11 +60,6 @@ afterEach(() => {
   for (const dispose of cleanup.splice(0).reverse()) dispose();
   host.databases.clear();
 });
-
-type ProjectingRuntime = Pick<ContentSessionRuntime, "acceptUpdates"> & {
-  drainDatabase: ContentSessionRuntime["drainDatabase"];
-  project(session: RuntimeSession): Promise<void>;
-};
 
 const mainSnapshot = (db: Database.Database) =>
   Object.fromEntries(
@@ -188,7 +190,7 @@ async function fixture(
     const session = sessions.get(opened.documentId);
     if (!session) throw new Error("正文打开后未登记会话");
     return {
-      runtime: runtime as unknown as ProjectingRuntime,
+      runtime,
       nodeUpdates: runtime.storage.nodeUpdates,
       session,
       store,
@@ -202,30 +204,96 @@ async function fixture(
   return { db, directory, openRuntime, ...active };
 }
 
+function contentHandlers(f: Awaited<ReturnType<typeof fixture>>) {
+  const registered = vi.fn<typeof ipcMain.handle>();
+  registerContentIpc(
+    {
+      nodeUpdates: f.nodeUpdates,
+      store: f.store,
+      assets: f.assets,
+      contentState: f.state,
+      views: new Map(),
+      requireSession: id => f.runtime.requireSession(id),
+      findSession: id => f.runtime.findSession(id),
+      databaseForEvent: () => ({ db: f.db, name: "library" }),
+      changed: vi.fn(),
+      removeView: vi.fn(),
+      acknowledgeFreeze: vi.fn(),
+      presenceSnapshot: vi.fn(),
+      user: () => ({ id: "local", nickname: "本机" }),
+    },
+    localContentCommands,
+    registered
+  );
+  return new Map(registered.mock.calls);
+}
+
 describe("正文耐久与投影的独立基准", () => {
+  it("跨文档粘贴按正文身份核验附件，关闭来源后仍可粘贴且不能冒用其他路径", async () => {
+    const f = await fixture();
+    const image = await prepareContentContract("tau.image", {
+      type: "image",
+      kind: "block",
+      dataVersion: 1,
+      isVoid: true,
+      resources: [{ path: "url", kind: "image" }],
+    });
+    const contracts = { [image.id]: image.contract };
+    const url = join(f.directory, "resources", "photo.png");
+    const node = {
+      type: "image",
+      collabId: "photo",
+      tauContract: image.id,
+      url,
+      children: [{ text: "" }],
+    };
+    f.db.exec(
+      "INSERT INTO contents(id,create_time,update_time,content,count,ref_count) VALUES(8,1,1,'[]',0,1)"
+    );
+    ContentDocumentTable.commit(
+      f.db,
+      8,
+      { documentId: "source-document", contracts, content: [node] },
+      { installDocument: true, count: 0 }
+    );
+    const opened = await f.runtime.open({ db: f.db, name: "library" }, { contentId: 8 });
+    const source = f.runtime.requireSession(opened.documentId);
+    const handlers = contentHandlers(f);
+    const event = { sender: {} } as IpcMainInvokeEvent;
+    const subscribe = must(handlers.get(localContentCommands.subscribe.channel), "subscribe");
+    const { documentIdentity } = await subscribe(event, source.info.id, "source");
+    await subscribe(event, f.session.info.id, "target");
+    const prepare = must(
+      handlers.get(localContentCommands.prepareFragment.channel),
+      "prepareFragment"
+    );
+    const paste = (reference: string) =>
+      prepare(
+        event,
+        "target",
+        documentIdentity.documentId,
+        [{ ...node, url: reference, collabId: "copy" }],
+        contracts
+      );
+    await expect(paste(url)).resolves.toMatchObject([{ url }]);
+    // 图片刚转为资料库引用时，磁盘上的旧正文还没有这条引用。
+    const saved = "tau-resource:" + "a".repeat(64);
+    const update = await prepareNodeResourceUpdate(
+      Y.encodeStateAsUpdate(source.doc),
+      async () => saved,
+      () => undefined
+    );
+    await f.runtime.acceptUpdates(source, must(update, "图片引用更新"), () => undefined);
+    await expect(paste(saved)).resolves.toMatchObject([{ url: saved }]);
+    await f.runtime.project(source);
+    await f.runtime.removeSession(source);
+    await expect(paste(saved)).resolves.toMatchObject([{ url: saved }]);
+    await expect(paste(join(f.directory, "setting.json"))).rejects.toThrow("不属于复制来源");
+  });
+
   it("右侧历史的两个并发撤销只生效一次，重送成功回执保持正文", async () => {
     const f = await fixture();
-    const registered = vi.fn<typeof ipcMain.handle>();
-    registerContentIpc(
-      {
-        nodeUpdates: f.nodeUpdates,
-        store: f.store,
-        assets: f.assets,
-        contentState: f.state,
-        views: new Map(),
-        requireSession: () => f.session,
-        findSession: () => f.session,
-        databaseForEvent: () => ({ db: f.db, name: "library" }),
-        changed: vi.fn(),
-        removeView: vi.fn(),
-        acknowledgeFreeze: vi.fn(),
-        presenceSnapshot: vi.fn(),
-        user: () => ({ id: "local", nickname: "本机" }),
-      },
-      localContentCommands,
-      registered
-    );
-    const handlers = new Map(registered.mock.calls);
+    const handlers = contentHandlers(f);
     const event = { sender: {} } as IpcMainInvokeEvent;
     const request = (name: string, ...args: unknown[]) =>
       must(handlers.get("local-content:history-" + name), name)(event, f.session.info.id, ...args);
@@ -396,7 +464,7 @@ describe("正文耐久与投影的独立基准", () => {
       renderer.destroy();
     }
 
-    const drain = await f.runtime.drainDatabase({ reason: "quit" });
+    const drain = await f.runtime["drainDatabase"]({ reason: "quit" });
     drain.commit();
     f.close();
 

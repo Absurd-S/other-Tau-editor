@@ -25,7 +25,9 @@ import type { CollaborationIpcContext, RuntimeSession } from "../collaboration/t
 import { validateContentContractsSync } from "@tau/db-schema/content-contracts-node";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import { saveSourceInput } from "./recovery";
-import { contentRevision } from "../collaboration/content-sessions";
+import { contentRevision, contentSession } from "../collaboration/content-sessions";
+import { findCollaborationBinding } from "../collaboration-guard";
+import { ContentDocumentStateTable } from "../tables/content-document-state";
 import { localContentHistoryId } from "../collaboration/session-identity";
 import { prepareReplicaResourceReference } from "./resource-preparation";
 import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
@@ -65,6 +67,30 @@ type OpenContentHandler = (
   event: IpcMainInvokeEvent,
   ...args: Parameters<typeof localContentCommands.openContent.call>
 ) => ReturnType<typeof localContentCommands.openContent.call>;
+
+// 本机剪贴板携带稳定正文 ID，切页后编辑会话和本机缓存都可能已释放。
+function localFragmentSource(
+  context: ContentIpcContext,
+  event: IpcMainInvokeEvent,
+  documentId: string
+) {
+  const { db } = context.databaseForEvent(event);
+  const row = db
+    .prepare("SELECT content_id,revision FROM content_documents WHERE document_id=?")
+    .get(documentId) as { content_id: number; revision: string } | undefined;
+  if (!row || findCollaborationBinding(db, row.content_id)) return;
+  const session = contentSession(db, row.content_id);
+  if (session) return { db, session };
+  const checkpoint = ContentDocumentStateTable.read(db, row.content_id);
+  if (!checkpoint || checkpoint.projectionRevision !== row.revision) return;
+  const doc = ContentDocumentStateTable.restore(checkpoint);
+  try {
+    if (readDocumentIdentity(doc).documentId !== documentId) return;
+    return { db, references: collectNodeDocumentResources(doc) };
+  } finally {
+    doc.destroy();
+  }
+}
 
 export function registerContentIpc(
   context: ContentIpcContext,
@@ -375,12 +401,24 @@ export function registerContentIpc(
       );
       candidate.destroy();
       if (!references.length && target.info.mode === "local") return content;
-      const source = context.findSession(sourceId);
+      const direct = context.findSession(sourceId);
+      const local =
+        !direct && references.length ? localFragmentSource(context, event, sourceId) : undefined;
+      const source = direct ?? local?.session;
       if (references.length) {
-        if (!source) throw new Error("附件的原文档尚未打开，请打开后重新复制");
-        const allowed = new Set(collectNodeDocumentResources(source.doc));
+        const owned = source ? collectNodeDocumentResources(source.doc) : local?.references;
+        if (!owned) throw new Error("无法核验附件的原文档，请在原资料库中重新复制");
+        const allowed = new Set(owned);
         if (references.some(reference => !allowed.has(reference)))
           throw new Error("附件不属于复制来源，不能读取");
+        if (
+          !source &&
+          references.some(
+            reference =>
+              reference.startsWith(ASSET_PREFIX) || reference.startsWith(LOCAL_ASSET_PREFIX)
+          )
+        )
+          throw new Error("附件需要原文档会话，请打开原文档后重新复制");
       }
       const localized = source
         ? await (source.assets ?? context.assets).localizeDocument(
@@ -392,17 +430,26 @@ export function registerContentIpc(
         : value;
       const sourceBinding = source?.info.source;
       const sourceDatabase =
-        sourceBinding && databaseModule.getDatabase(sourceBinding.databaseName);
-      const checkSource = () => {
+        local?.db ?? (sourceBinding && databaseModule.getDatabase(sourceBinding.databaseName));
+      const checkTarget = () => {
+        if (local && (!local.db.open || context.databaseForEvent(event).db !== local.db))
+          throw new Error("粘贴来源资料库已变化");
         if (
           context.views.get(viewId) !== view ||
           context.findSession(target.info.id) !== target ||
-          (source && context.findSession(source.info.id) !== source) ||
-          source?.info.source !== sourceBinding ||
           target.info.frozen
+        )
+          throw new Error("粘贴视图已切换");
+      };
+      const checkSource = () => {
+        checkTarget();
+        if (
+          (source && context.findSession(source.info.id) !== source) ||
+          source?.info.source !== sourceBinding
         )
           throw new Error("粘贴来源或目标已变化");
       };
+      checkTarget();
       const prepared =
         target.info.mode === "local"
           ? await context.assets.prepareLocalDocument(target.info.id, localized, contracts)
@@ -420,12 +467,7 @@ export function registerContentIpc(
                     )
                 : undefined
             );
-      if (
-        context.views.get(viewId) !== view ||
-        context.findSession(target.info.id) !== target ||
-        target.info.frozen
-      )
-        throw new Error("粘贴视图已切换");
+      checkTarget();
       return prepared.content;
     }
   );
