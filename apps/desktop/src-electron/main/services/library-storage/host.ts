@@ -338,10 +338,10 @@ export function registerLibraryStorageCommands(): void {
     const { releaseHtmlPreview } = await import("./html-preview");
     releaseHtmlPreview(event.sender as WebContents, url);
   });
-  libraryStorageCommands.openCopy.register(async (event, filename, name, context) => {
+  libraryStorageCommands.openCopy.register(async (event, filename, name, context, action) => {
     assertWindow(event);
     const { openAttachmentCopy } = await import("./open-attachment");
-    return openAttachmentCopy(event.sender as WebContents, filename, name, context);
+    return openAttachmentCopy(event.sender as WebContents, filename, name, context, action);
   });
   libraryStorageCommands.remoteCached.register(async (event, url, scope) => {
     assertWindow(event);

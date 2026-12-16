@@ -17,6 +17,7 @@ import FileAttachment from "..";
 const io = vi.hoisted(() => ({
   open: vi.fn(),
   copy: vi.fn(),
+  confirm: vi.fn(),
   reveal: vi.fn(),
   fetch: vi.fn(),
   files: new Map<string, Uint8Array>(),
@@ -33,6 +34,7 @@ vi.mock("@/commands", () => ({
   downloadSingleResourceFile: vi.fn(),
 }));
 vi.mock("@/commands/file", () => ({
+  showInFolder: io.reveal,
   pathExists: async (path: string) => io.files.has(path),
   createDir: async () => undefined,
   writeBinaryFile: async (path: string, bytes: Uint8Array) => {
@@ -52,6 +54,7 @@ vi.mock("@/commands/file", () => ({
 vi.mock("@/commands/extra", () => ({ resolvePath: async (path: string) => path }));
 vi.mock("@/commands/library-storage", () => ({
   openAttachmentCopy: io.copy,
+  resolveLibraryResource: async () => "/library/resources/blobs/original.bin",
   getRemoteResourceMapping: async (url: string) => io.mappings.get(url) ?? null,
   rememberRemoteResource: async (url: string, path: string) => {
     io.mappings.set(url, path);
@@ -77,6 +80,7 @@ beforeEach(() => {
   io.mappings.clear();
   io.open.mockResolvedValue("");
   io.copy.mockResolvedValue({ path: "/copies/report.pdf" });
+  io.confirm.mockResolvedValue(false);
   io.reveal.mockResolvedValue(undefined);
   io.fetch.mockImplementation(async () => new Response(Uint8Array.of(37, 80, 68, 70)));
   vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -92,7 +96,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function mount({ remote = false, readOnly = false, touch = false } = {}) {
+async function mount({ remote = false, managed = false, readOnly = false, touch = false } = {}) {
   const kit = createEditorKit({
     extensions: [
       defineExtension({
@@ -137,7 +141,7 @@ async function mount({ remote = false, readOnly = false, touch = false } = {}) {
               },
             };
           },
-          confirm: async () => false,
+          confirm: io.confirm,
           prompt: async () => null,
         });
       },
@@ -146,8 +150,12 @@ async function mount({ remote = false, readOnly = false, touch = false } = {}) {
   const attachment: FileAttachmentElement = {
     type: "file-attachment",
     fileName: "report.pdf",
-    filePath: remote ? "https://files.test/download?id=42" : "/tmp/report.pdf",
-    isLocal: !remote,
+    filePath: managed
+      ? `tau-resource:${"a".repeat(64)}`
+      : remote
+        ? "https://files.test/download?id=42"
+        : "/tmp/report.pdf",
+    isLocal: !remote && !managed,
     uuid: "attachment-test",
     children: [{ type: "formatted", text: "" }],
   };
@@ -201,6 +209,41 @@ it.each(["Enter", " "] as const)("辅助按钮用 %s 激活自身动作，不打
   await activate(more, key);
   expect(document.querySelector('[role="menu"]')).not.toBeNull();
   expect(io.open).not.toHaveBeenCalled();
+});
+
+it("定位托管附件时只显示带原始文件名的副本，不打开或定位库内原件", async () => {
+  await mount({ managed: true });
+  await activate(button(getPlatformLabels().revealInFileManagerLabel), "Enter");
+  expect(io.copy).toHaveBeenCalledExactlyOnceWith(
+    "/library/resources/blobs/original.bin",
+    "report.pdf",
+    expect.objectContaining({ databaseName: "test.db" }),
+    "reveal"
+  );
+  expect(io.reveal).toHaveBeenCalledExactlyOnceWith("/copies/report.pdf");
+  expect(io.open).not.toHaveBeenCalled();
+});
+
+it("需确认的附件取消后不打开，再次点击并确认才交给系统", async () => {
+  await mount({ managed: true });
+  const warning = { warning: "unknown", name: "report.pdf" };
+  io.copy
+    .mockResolvedValueOnce({ ...warning, requestId: "first" })
+    .mockResolvedValueOnce("cancelled")
+    .mockResolvedValueOnce({ ...warning, requestId: "second" });
+  await act(async () => mainButton().click());
+  expect(notices).toEqual([]);
+  expect(io.copy.mock.calls.map(call => call[3])).toEqual([
+    "open",
+    { requestId: "first", accept: false },
+  ]);
+  io.confirm.mockResolvedValueOnce(true);
+  await act(async () => mainButton().click());
+  expect(io.copy.mock.calls.slice(2).map(call => call[3])).toEqual([
+    "open",
+    { requestId: "second", accept: true },
+  ]);
+  expect(notices).toEqual([{ kind: "success" }]);
 });
 
 it("点选后的 Escape 与删除按键继续由块外框处理", async () => {

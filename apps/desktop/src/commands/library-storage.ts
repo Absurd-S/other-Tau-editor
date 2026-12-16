@@ -3,6 +3,7 @@ import type { CreateLibraryRequest, MoveLibraryRequest } from "./contracts/libra
 import { withModule } from "./module-init";
 import { currentCommandScope } from "@/services/command-context";
 import type {
+  AttachmentCopyAction,
   LibraryFileContext,
   LibraryFileScope,
   ResourceUpgradeAction,
@@ -86,8 +87,15 @@ export const prepareHtmlPreview = (filename: string, context: LibraryFileContext
   withModule("setting", () => libraryStorageCommands.previewHtml.call(filename, context));
 export const releaseHtmlPreview = (url: string) =>
   withModule("setting", () => libraryStorageCommands.releaseHtml.call(url));
-export const openAttachmentCopy = (filename: string, name: string, context: LibraryFileContext) =>
-  withModule("setting", () => libraryStorageCommands.openCopy.call(filename, name, context));
+export const openAttachmentCopy = (
+  filename: string,
+  name: string,
+  context: LibraryFileContext,
+  action: AttachmentCopyAction
+) =>
+  withModule("setting", () =>
+    libraryStorageCommands.openCopy.call(filename, name, context, action)
+  );
 export const getRemoteResourceMapping = (
   url: string,
   scope: LibraryFileScope | undefined = currentCommandScope()

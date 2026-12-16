@@ -1,6 +1,7 @@
 import { toast } from "@tau/ui";
 import { getPlatformLabels } from "@/platform/i18n";
 import type { LocalHtmlPreview } from "@tau/shared/host-services";
+import type { AttachmentCopyAction } from "@/commands/contracts/library-storage";
 import { appTranslator } from "@/app/i18n/messages";
 import {
   openAttachmentCopy,
@@ -38,6 +39,7 @@ export async function previewLocalHtml(reference: string): Promise<LocalHtmlPrev
 interface CopyFeedback {
   success(message: string, action?: { label: string; onClick(): void }): void;
   error(message: string, action?: { label: string; onClick(): void }): void;
+  confirm?(options: { title: string; description: string; confirmText: string }): Promise<boolean>;
 }
 
 const defaultFeedback: CopyFeedback = {
@@ -48,27 +50,58 @@ const defaultFeedback: CopyFeedback = {
 export async function openManagedCopy(
   reference: string,
   name: string,
-  current = () => true,
-  feedback: CopyFeedback = defaultFeedback
+  options: {
+    action?: "open" | "reveal";
+    current?: () => boolean;
+    feedback?: CopyFeedback;
+  } = {}
 ) {
+  const { action = "open", current = () => true, feedback = defaultFeedback } = options;
   const { context, commands } = await captureLibraryFiles();
   const filename = await remoteResourceToLocal(reference, name, context);
   if (!current()) return;
-  const open = async (notify: CopyFeedback) => {
+  const open = async (intent: AttachmentCopyAction): Promise<void> => {
     try {
-      const result = await openAttachmentCopy(filename, name, context);
-      if (notify === feedback && !current()) return;
+      const result = await openAttachmentCopy(filename, name, context, intent);
+      if (typeof result !== "string" && "warning" in result) {
+        const answer = (accept: boolean) =>
+          open({ requestId: result.requestId, accept: accept && current() });
+        if (!current()) return answer(false);
+        const description = t(
+          result.warning === "web" ? "resource.externalHtml" : "resource.externalUnknown"
+        );
+        const confirmText = t("resource.continue");
+        if (feedback.confirm) {
+          const accepted = await feedback.confirm({ title: result.name, description, confirmText });
+          await answer(accepted);
+        } else {
+          toast.warning(`${result.name} · ${description}`, {
+            action: { label: confirmText, onClick: () => answer(true) },
+          });
+        }
+        return;
+      }
+      if (!current() || result === "cancelled") return;
+      if (result === "expired") {
+        feedback.error(t("resource.copyExpired"));
+        return;
+      }
       if (typeof result !== "string") {
-        notify.success(t("resource.copyOpened"), {
+        if (intent === "reveal") {
+          await commands.showInFolder(result.path);
+          if (current()) feedback.success(t("resource.copyRevealed"));
+          return;
+        }
+        feedback.success(t("resource.copyOpened"), {
           label: getPlatformLabels().revealInFileManagerLabel,
           onClick: () =>
             void commands
               .showInFolder(result.path)
-              .catch(() => toast.error(t("resource.copyFailed"))),
+              .catch(() => toast.error(t("resource.revealFailed"))),
         });
         return;
       }
-      notify.error(t(result === "unsupported" ? "resource.copyBlocked" : "resource.copyFailed"), {
+      feedback.error(t(result === "unsupported" ? "resource.copyBlocked" : "resource.copyFailed"), {
         label: t("resource.saveAs"),
         onClick: async () => {
           try {
@@ -83,15 +116,17 @@ export async function openManagedCopy(
         },
       });
     } catch (error) {
-      if (notify !== feedback || current())
-        notify.error(
-          t(String(error).includes("ENOSPC") ? "resource.space" : "resource.copyFailed")
+      if (current())
+        feedback.error(
+          t(
+            String(error).includes("ENOSPC")
+              ? "resource.space"
+              : intent === "reveal"
+                ? "resource.revealFailed"
+                : "resource.copyFailed"
+          )
         );
     }
   };
-  if (/\.html?$/i.test(name.trim())) {
-    toast.warning(t("resource.externalHtml"), {
-      action: { label: t("resource.continue"), onClick: () => open(defaultFeedback) },
-    });
-  } else await open(feedback);
+  await open(action);
 }

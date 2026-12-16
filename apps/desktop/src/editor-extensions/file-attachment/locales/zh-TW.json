@@ -13,7 +13,6 @@
   "file.missing": "檔案不存在",
   "file.downloading": "正在下載至本機快取…",
   "file.downloadingShort": "下載中",
-  "file.revealed": "已在資料夾中顯示",
   "file.opened": "已開啟檔案",
   "file.downloadFailed": "下載失敗",
   "file.openFailed": "無法開啟檔案",

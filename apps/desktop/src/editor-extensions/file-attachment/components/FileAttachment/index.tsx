@@ -37,7 +37,6 @@ import {
 import { openManagedCopy } from "@/services/open-attachment";
 import { openFileWithDefaultApp, showInFolder } from "@/commands";
 import { usePlatformLabels } from "@/platform/i18n";
-import { remoteResourceToLocal } from "@/utils/resouce";
 import { resolveLocalMediaPath } from "@/utils/localMediaPath";
 import {
   MissingSyncedResourceCard,
@@ -124,7 +123,8 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
   const classification = classifyAttachmentFile(fileName);
   const source = describeAttachmentSource(rawPath, isLocal);
   const isRemote = isRemoteAttachmentUrl(rawPath);
-  const managed = !isLocal || source.kind === "library" || rawPath.startsWith("tau-resource:");
+  const managed =
+    !isLocal || isRemote || source.kind === "library" || rawPath.startsWith("tau-resource:");
   const openLabel = isRemote
     ? t("action.download")
     : managed
@@ -159,13 +159,15 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
       | "file.openFailed"
       | "file.revealFailed" = isRemote ? "file.downloadFailed" : "file.missing";
     try {
-      if (action === "open" && managed) {
-        await openManagedCopy(rawPath, fileName, isCurrent, notifier);
+      if (managed) {
+        await openManagedCopy(rawPath, fileName, {
+          action,
+          current: isCurrent,
+          feedback: notifier,
+        });
         return;
       }
-      const localPath = isRemote
-        ? await remoteResourceToLocal(rawPath, fileName)
-        : await resolveLocalMediaPath(rawPath);
+      const localPath = await resolveLocalMediaPath(rawPath);
       if (!isCurrent()) return;
       setPhase("action");
       failureKey = action === "open" ? "file.openFailed" : "file.revealFailed";
@@ -174,9 +176,6 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
         if (failure) throw new Error(failure);
       } else {
         await showInFolder(localPath);
-      }
-      if (isCurrent() && isRemote) {
-        notifier.success(fileAttachmentTranslator.t("file.revealed"));
       }
     } catch (error) {
       if (isCurrent()) {

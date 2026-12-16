@@ -2,17 +2,18 @@
  * Node 原生文档转 Markdown 转换器
  *
  * 基于 @firecrawl/anydoc（Rust 实现，NAPI 绑定，输出 GitHub Flavored Markdown）：
- * - Word（doc/docx/docm）/PPT（ppt/pptx 等）/Excel（xls/xlsx 等）/ODF/RTF/EPUB/PDF/CSV
+ * - Word（doc/docx）/PPT（ppt/pptx 等）/Excel（xls/xlsx 等）/ODF/RTF/EPUB/PDF/CSV
  * - HTML：turndown
  * - 纯文本/TSV/JSON/XML 等：直接读取（TSV 转 Markdown 表格）
  */
 
 import { promises as fs } from "fs";
 import path from "path";
+import { inspectAttachment } from "../services/library-storage/attachment-inspection";
 import TurndownService from "turndown";
 import type { PiSingleShotRequest } from "@/types/pi-llm";
 import type { LlmRef } from "./llm-usage-slot";
-import { toMarkdown } from "@firecrawl/anydoc";
+import { type Format, toMarkdown, toMarkdownBytes } from "@firecrawl/anydoc";
 import { buildTranscriptionOutputLanguageRule } from "@/constants/prompts/transcription-optimization";
 
 export interface ConvertFileResult {
@@ -58,17 +59,13 @@ const PLAIN_TEXT_EXTENSIONS = [
 const ANYDOC_EXTENSIONS = [
   ".doc",
   ".docx",
-  ".docm",
   ".ppt",
   ".pps",
   ".pot",
   ".pptx",
-  ".pptm",
   ".ppsx",
-  ".ppsm",
   ".xls",
   ".xlsx",
-  ".xlsm",
   ".xlsb",
   ".odt",
   ".ods",
@@ -133,9 +130,12 @@ function extractTitleFromMarkdown(markdown: string, fallback: string): string | 
 /**
  * 将普通文档转换为 Markdown
  */
-export async function convertDocumentToMarkdown(filePath: string): Promise<ConvertFileResult> {
-  const ext = path.extname(filePath).toLowerCase();
-  const baseName = path.basename(filePath, ext);
+export async function convertDocumentToMarkdown(
+  filePath: string,
+  fileName = filePath
+): Promise<ConvertFileResult> {
+  const { name: baseName, ext: extension } = path.parse(fileName);
+  let ext = extension.toLowerCase();
   const fail = (error: unknown): ConvertFileResult => ({
     success: false,
     textContent: null,
@@ -145,14 +145,39 @@ export async function convertDocumentToMarkdown(filePath: string): Promise<Conve
   });
 
   try {
-    let markdown = "";
+    const format = await inspectAttachment(filePath, fileName);
+    if (format.extension) ext = "." + format.extension;
+    if (format.status === "blocked") return fail("无法转换此类文件");
+    if (
+      !ANYDOC_EXTENSIONS.includes(ext) &&
+      !PLAIN_TEXT_EXTENSIONS.includes(ext) &&
+      ![".html", ".htm"].includes(ext)
+    )
+      return fail(`不支持的文件类型: ${ext}`);
+    if (format.status !== "matched") {
+      if ([".docx", ".xlsx", ".pptx"].includes(ext))
+        return fail(`文档已损坏或格式无效（无法核对 ${ext} 的 zip 容器）`);
+      return fail(`文件内容与格式不符或无法识别: ${ext}`);
+    }
 
-    if (ANYDOC_EXTENSIONS.includes(ext)) {
-      // anydoc 从文件内容探测格式（无签名的 CSV 以扩展名兜底）
-      markdown = await toMarkdown(filePath);
-    } else if (PLAIN_TEXT_EXTENSIONS.includes(ext)) {
-      const content = await fs.readFile(filePath, "utf-8");
-      if (ext === ".tsv") {
+    let markdown = "";
+    if (format.encoding) {
+      // 头部检查只覆盖前 4 KiB，全文仍须严格解码，避免将二进制乱码写进索引。
+      const content = new TextDecoder(format.encoding, { fatal: true }).decode(
+        await fs.readFile(filePath)
+      );
+      if (content.includes("\0")) return fail("文件包含二进制数据，无法作为文本转换");
+      if (ext === ".csv") {
+        markdown = await toMarkdownBytes(Buffer.from(content), "csv" as Format.csv);
+      } else if (ext === ".html" || ext === ".htm") {
+        try {
+          markdown = turndownService.turndown(content);
+        } catch {
+          markdown = stripHtmlToText(content);
+        }
+      } else if (ext === ".rtf") {
+        markdown = await toMarkdown(filePath);
+      } else if (ext === ".tsv") {
         // TSV 转为 Markdown 表格（首行视为表头）
         const lines = content.split(/\r?\n/).filter(line => line.trim());
         if (lines.length > 0) {
@@ -168,16 +193,8 @@ export async function convertDocumentToMarkdown(filePath: string): Promise<Conve
       } else {
         markdown = content;
       }
-    } else if (ext === ".html" || ext === ".htm") {
-      const html = await fs.readFile(filePath, "utf-8");
-      try {
-        markdown = turndownService.turndown(html);
-      } catch {
-        markdown = stripHtmlToText(html);
-      }
     } else {
-      // 其余类型（如 zip 等）不再支持，避免静默错误
-      return fail(`不支持的文件类型: ${ext}`);
+      markdown = await toMarkdown(filePath);
     }
 
     markdown = markdown.trim();

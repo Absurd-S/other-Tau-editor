@@ -30,8 +30,8 @@ describe("convertDocumentToMarkdown：anydoc 错误码映射", () => {
     ["missingPart", "文档缺少必要内容，无法完整转换"],
     ["io", "读取文档失败"],
   ])("%s 映射为中文提示并保留原始细节", async (code, summary) => {
-    const filePath = path.join(tempDir, "test.docx");
-    await fs.writeFile(filePath, Buffer.from("stub"));
+    const filePath = path.join(tempDir, "test.pdf");
+    await fs.writeFile(filePath, Buffer.from("%PDF-1.7\n"));
     mockedToMarkdown.mockRejectedValue(
       Object.assign(new Error(`${code} detail: some part`), { code })
     );
@@ -44,8 +44,8 @@ describe("convertDocumentToMarkdown：anydoc 错误码映射", () => {
   });
 
   it("无错误码的异常透传原始 message", async () => {
-    const filePath = path.join(tempDir, "test.docx");
-    await fs.writeFile(filePath, Buffer.from("stub"));
+    const filePath = path.join(tempDir, "test.pdf");
+    await fs.writeFile(filePath, Buffer.from("%PDF-1.7\n"));
     mockedToMarkdown.mockRejectedValue(new Error("unexpected failure"));
 
     const result = await convertDocumentToMarkdown(filePath);

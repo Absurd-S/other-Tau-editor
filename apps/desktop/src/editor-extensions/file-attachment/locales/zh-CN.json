@@ -13,7 +13,6 @@
   "file.missing": "文件不存在",
   "file.downloading": "正在下载到本地缓存…",
   "file.downloadingShort": "下载中",
-  "file.revealed": "已在文件夹中显示",
   "file.opened": "已打开文件",
   "file.downloadFailed": "下载失败",
   "file.openFailed": "无法打开文件",

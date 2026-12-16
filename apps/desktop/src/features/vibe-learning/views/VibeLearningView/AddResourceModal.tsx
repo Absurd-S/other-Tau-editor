@@ -58,7 +58,8 @@ import {
 } from "@/services/material-action-scope";
 import { useDatabaseConnectionId } from "@/hooks/useDatabaseCommands";
 import type { Pdf } from "@/types";
-import type { VLResource, VLResourceType, NoteSourceMeta } from "@/types/vibe-learning";
+import { notebookResourceType } from "../../../../../shared/attachment-format";
+import type { VLResource, NoteSourceMeta } from "@/types/vibe-learning";
 import { parsePdfResourceMeta, serializePdfResourceMeta } from "./stage/viewers/pdfResourceBridge";
 const t = notebookTranslator.t;
 
@@ -81,46 +82,6 @@ export type AddResourceTab = "file" | "pdf" | "url" | "video" | "note";
 type TabType = AddResourceTab;
 type ProcessingStep = "idle" | "fetching" | "extracting" | "saving" | "done";
 type VideoPhase = "idle" | "adding" | "done";
-
-// 根据文件扩展名获取资源类型
-const getResourceType = (fileName: string): VLResourceType => {
-  const ext = fileName.split(".").pop()?.toLowerCase() || "";
-
-  const typeMap: Record<string, VLResourceType> = {
-    pdf: "pdf",
-    mp3: "audio",
-    wav: "audio",
-    m4a: "audio",
-    ogg: "audio",
-    flac: "audio",
-    aac: "audio",
-    wma: "audio",
-    mp4: "video",
-    webm: "video",
-    mov: "video",
-    avi: "video",
-    mkv: "video",
-    wmv: "video",
-    flv: "video",
-    jpg: "image",
-    jpeg: "image",
-    png: "image",
-    gif: "image",
-    webp: "image",
-    bmp: "image",
-    doc: "doc",
-    docx: "docx",
-    ppt: "ppt",
-    pptx: "pptx",
-    xls: "xls",
-    xlsx: "xlsx",
-    txt: "txt",
-    md: "md",
-    html: "html",
-  };
-
-  return typeMap[ext] || "other";
-};
 
 // 从 URL 提取域名作为资源名称
 const extractNameFromUrl = (url: string): string => {
@@ -386,7 +347,7 @@ const AddResourceModal = memo((props: AddResourceModalProps) => {
         );
       }
 
-      const resourceType = getResourceType(file.name);
+      const resourceType = notebookResourceType(file.name);
       const isRemote = /^https?:\/\//i.test(uploadedUrl);
       let sourceMetaInfo: string | undefined;
 

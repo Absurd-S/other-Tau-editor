@@ -14,7 +14,7 @@ import { resolveVLOptimizationLanguage } from "../vibe-learning-transcription";
 import { buildTranscriptionOptimizationSystemPrompt } from "@/constants/prompts/transcription-optimization";
 import type { VibeLearningIndexQueue } from "./index";
 import { optimizeTranscriptionWithLLM } from "./transcription-optimization";
-import { formatTimestamp, isAudioFile } from "./utils";
+import { formatTimestamp } from "./utils";
 
 /**
  * 将转录 segments 格式化为带时间戳的 Markdown
@@ -55,10 +55,10 @@ export async function processMediaResource(
   resourceName: string,
   mainDbName: string,
   sourceStableId: string,
+  mediaKind: "audio" | "video",
   videoUrl?: string
 ): Promise<string> {
   const vibeLearningMediaCache = libraryMediaCache(mainDbName);
-  const isAudioResource = isAudioFile(localFilePath);
   let audioPath = localFilePath;
   let tempAudioPath: string | null = null;
 
@@ -75,7 +75,7 @@ export async function processMediaResource(
   manager.processingStatus.set(resourceId, "converting");
   manager.emit("status-change", resourceId, "converting");
 
-  if (!isAudioResource) {
+  if (mediaKind === "video") {
     const audioKey = vibeLearningMediaCache.buildAudioKey({
       sourceStableId,
       mediaFingerprint,

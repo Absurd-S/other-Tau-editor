@@ -109,6 +109,17 @@ export interface LibraryFileContext extends LibraryResourceContext {
   databaseName: string;
   connectionId: string;
 }
+
+export type AttachmentCopyAction = "open" | "reveal" | { requestId: string; accept: boolean };
+export type AttachmentCopyWarning = "web" | "unknown";
+export type AttachmentCopyResult =
+  | { path: string }
+  | { warning: AttachmentCopyWarning; name: string; requestId: string }
+  | "cancelled"
+  | "expired"
+  | "unsupported"
+  | "failed";
+
 export interface LibraryFileScope {
   databaseName?: string;
   connectionId?: string;
@@ -195,8 +206,8 @@ export const libraryStorageCommands = {
   ),
   releaseHtml: command<[string], void>("library-storage:release-html"),
   openCopy: command<
-    [string, string, LibraryFileContext],
-    { path: string } | "unsupported" | "failed"
+    [string, string, LibraryFileContext, AttachmentCopyAction],
+    AttachmentCopyResult
   >("library-storage:open-copy"),
   remoteCached: command<[string, LibraryFileScope?], string | null>(
     "library-storage:remote-cached"

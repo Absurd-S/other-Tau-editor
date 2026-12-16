@@ -14,11 +14,12 @@ import { promises as fs } from "fs";
 import path from "path";
 import os from "os";
 import { v4 as uuidv4 } from "uuid";
-import sharp from "sharp";
+import { attachmentImageMime, notebookResourceType } from "../../../shared/attachment-format";
 import {
   readTranscriptionOptimizationLocale,
   readTranscriptionSettings,
 } from "../services/transcription-settings";
+import { checkMediaKind } from "../services/library-storage/attachment-inspection";
 import MediaUtil from "../utils/MediaUtil";
 import { transcriptionService, type TranscriptionOptions } from "./transcription";
 import {
@@ -28,17 +29,6 @@ import {
 } from "./markitdown-node";
 import PiAiRuntimeModule from "./pi-ai-runtime";
 
-// ==================== 文件类型定义 ====================
-
-/** 支持的音频文件扩展名 */
-const AUDIO_EXTENSIONS = [".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".wma"];
-
-/** 支持的视频文件扩展名 */
-const VIDEO_EXTENSIONS = [".mp4", ".webm", ".mov", ".avi", ".mkv", ".wmv", ".flv"];
-
-/** 支持的图片文件扩展名 */
-const IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"];
-
 /** 默认图片描述 Prompt */
 const DEFAULT_IMAGE_PROMPT = `请详细描述这张图片的内容，包括：
 1. 图片的主要内容和主题
@@ -47,37 +37,6 @@ const DEFAULT_IMAGE_PROMPT = `请详细描述这张图片的内容，包括：
 4. 图片的整体风格或类型
 
 请用中文回答，输出格式为 Markdown。`;
-
-/**
- * 检查是否为音频文件
- */
-function isAudioFile(fileName: string): boolean {
-  const ext = path.extname(fileName).toLowerCase();
-  return AUDIO_EXTENSIONS.includes(ext);
-}
-
-/**
- * 检查是否为视频文件
- */
-function isVideoFile(fileName: string): boolean {
-  const ext = path.extname(fileName).toLowerCase();
-  return VIDEO_EXTENSIONS.includes(ext);
-}
-
-/**
- * 检查是否为图片文件
- */
-function isImageFile(fileName: string): boolean {
-  const ext = path.extname(fileName).toLowerCase();
-  return IMAGE_EXTENSIONS.includes(ext);
-}
-
-/**
- * 检查是否为媒体文件（音频或视频）
- */
-function isMediaFile(fileName: string): boolean {
-  return isAudioFile(fileName) || isVideoFile(fileName);
-}
 
 interface ConvertFileParams {
   /** 文件内容 (base64 编码) - 与 filePath 二选一 */
@@ -161,13 +120,14 @@ class MarkItDownModule implements Module {
     const { fileName } = params;
 
     // 检查是否为音视频文件
-    if (isMediaFile(fileName)) {
+    const kind = notebookResourceType(fileName);
+    if (kind === "audio" || kind === "video") {
       console.log("[MarkItDown] Detected media file, using transcription flow:", fileName);
-      return this.convertMediaFile(params);
+      return this.convertMediaFile(params, kind);
     }
 
     // 检查是否为图片文件，直接在 Node 端使用 LLM 处理
-    if (isImageFile(fileName)) {
+    if (kind === "image") {
       console.log("[MarkItDown] Detected image file, using LLM vision flow:", fileName);
       return this.convertImageFile(params);
     }
@@ -184,7 +144,6 @@ class MarkItDownModule implements Module {
 
     let targetFilePath: string | null = null;
     let originalTempFilePath: string | null = null; // 原始临时文件路径（用于清理）
-    let convertedWebpPath: string | null = null; // webp 转换后的临时文件
 
     try {
       // 1. 确定文件路径
@@ -209,18 +168,8 @@ class MarkItDownModule implements Module {
         throw new Error("Either filePath or fileContent must be provided");
       }
 
-      // 1.5 处理 webp 格式：markitdown 不支持 webp，需要先转换为 png
-      const fileExt = path.extname(targetFilePath).toLowerCase();
-      if (fileExt === ".webp" && this.tempDir) {
-        const pngFileName = `${uuidv4()}.png`;
-        convertedWebpPath = path.join(this.tempDir, pngFileName);
-        await sharp(targetFilePath).png().toFile(convertedWebpPath);
-        console.log("[MarkItDown] Converted webp to png:", convertedWebpPath);
-        targetFilePath = convertedWebpPath;
-      }
-
       // 2. Node 原生转换
-      const result = await convertDocumentToMarkdown(targetFilePath);
+      const result = await convertDocumentToMarkdown(targetFilePath, fileName);
 
       console.log("[MarkItDown] Conversion result:", {
         success: result.success,
@@ -243,15 +192,6 @@ class MarkItDownModule implements Module {
       };
     } finally {
       // 3. 清理临时文件
-      // 清理 webp 转换后的 png 临时文件
-      if (convertedWebpPath) {
-        try {
-          await fs.unlink(convertedWebpPath);
-          console.log("[MarkItDown] Cleaned up webp file:", convertedWebpPath);
-        } catch (e) {
-          console.warn("[MarkItDown] Failed to clean up webp file:", e);
-        }
-      }
       // 清理原始临时文件（仅当使用 fileContent 创建的临时文件时）
       if (originalTempFilePath) {
         try {
@@ -309,19 +249,9 @@ class MarkItDownModule implements Module {
 
       // 3. 读取图片并转换为 base64
       const imageBuffer = await fs.readFile(targetFilePath);
+      const mimeType = attachmentImageMime(imageBuffer);
+      if (!mimeType) throw new Error("无法识别图片格式");
       const base64Image = imageBuffer.toString("base64");
-
-      // 获取 MIME 类型
-      const ext = path.extname(targetFilePath).toLowerCase();
-      const mimeTypes: Record<string, string> = {
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".png": "image/png",
-        ".gif": "image/gif",
-        ".webp": "image/webp",
-        ".bmp": "image/bmp",
-      };
-      const mimeType = mimeTypes[ext] || "image/png";
 
       // 4. 经 pi 单发调用图片理解模型（与其他功能共用 provider 注册表与用量采集）
       const prompt = llmPrompt || DEFAULT_IMAGE_PROMPT;
@@ -373,7 +303,10 @@ class MarkItDownModule implements Module {
    * 转换音视频文件
    * 流程: 视频提取音频 → 转录 → LLM断句 → 格式化Markdown
    */
-  async convertMediaFile(params: ConvertFileParams): Promise<ConvertFileResult> {
+  private async convertMediaFile(
+    params: ConvertFileParams,
+    kind: "audio" | "video"
+  ): Promise<ConvertFileResult> {
     const {
       fileContent,
       fileName,
@@ -413,10 +346,11 @@ class MarkItDownModule implements Module {
         throw new Error("Either filePath or fileContent must be provided");
       }
 
+      await checkMediaKind(mediaFilePath, kind);
       this.sendProgress("extracting", 0, "准备处理媒体文件...");
 
       // 2. 如果是视频，提取音频
-      if (isVideoFile(fileName)) {
+      if (kind === "video") {
         this.sendProgress("extracting", 10, "正在从视频中提取音频...");
         if (!this.tempDir) {
           throw new Error("Temp directory not initialized");
@@ -502,6 +436,7 @@ class MarkItDownModule implements Module {
           console.warn("[MarkItDown] LLM optimization failed, using fallback format:", error);
           // 如果 LLM 优化失败，使用简单格式化
           markdown = this.formatTranscriptionToMarkdown(
+            kind,
             fileName,
             segments,
             transcribeResult.language || transcriptionLanguage
@@ -516,6 +451,7 @@ class MarkItDownModule implements Module {
         );
         this.sendProgress("formatting", 90, "正在生成 Markdown...");
         markdown = this.formatTranscriptionToMarkdown(
+          kind,
           fileName,
           segments,
           transcribeResult.language || transcriptionLanguage
@@ -546,7 +482,7 @@ class MarkItDownModule implements Module {
 
       // 如果是视频文件，提取的音频文件始终需要清理（它是临时创建的）
       // 如果是音频文件，audioFilePath 和 mediaFilePath 是同一个文件
-      if (isVideoFile(fileName) && audioFilePath) {
+      if (kind === "video" && audioFilePath) {
         filesToClean.push(audioFilePath);
       }
 
@@ -573,13 +509,13 @@ class MarkItDownModule implements Module {
    * 将转录结果格式化为 Markdown（fallback，无 LLM 时使用）
    */
   private formatTranscriptionToMarkdown(
+    kind: "audio" | "video",
     fileName: string,
     segments: TranscriptionSegment[],
     language: string
   ): string {
     const title = path.basename(fileName, path.extname(fileName));
-    const isVideo = isVideoFile(fileName);
-    const mediaType = isVideo ? "视频" : "音频";
+    const mediaType = kind === "video" ? "视频" : "音频";
 
     // 格式化时间戳为 MM:SS 格式
     const formatTime = (ms: number): string => {

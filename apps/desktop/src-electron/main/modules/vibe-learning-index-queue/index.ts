@@ -682,6 +682,7 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
     resourceName: string,
     mainDbName: string,
     sourceStableId: string,
+    mediaKind: "audio" | "video",
     videoUrl?: string
   ): Promise<string> {
     return processMediaResource(
@@ -691,6 +692,7 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
       resourceName,
       mainDbName,
       sourceStableId,
+      mediaKind,
       videoUrl
     );
   }

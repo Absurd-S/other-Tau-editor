@@ -4,13 +4,20 @@ import log from "electron-log";
 import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
 import { isOnlineVideoSourceType } from "@/types/vibe-learning";
 import { onlineVideoRef } from "@/types/online-video";
+import {
+  isKnownAttachmentExtension,
+  mediaKindForExtension,
+  notebookFileName,
+  notebookResourceType,
+} from "../../../../shared/attachment-format";
 import { libraryExecution, libraryRegistry } from "../../services/library-storage/host";
 import { resourceContextForLocation } from "../../services/library-storage/resource-context";
 import databaseModule from "../database";
 import markitdownModule from "../markitdown";
 import { getOnlineVideoCacheStatus } from "../online-video-cache";
 import { buildSourceStableId, downloadRemoteFile } from "./media-download";
-import { isMediaFile, isRemoteUrl } from "./utils";
+import { checkMediaKind } from "../../services/library-storage/attachment-inspection";
+import { isRemoteUrl } from "./utils";
 import type { VibeLearningIndexQueue } from "./index";
 
 export interface VLSourceConvertContext {
@@ -53,18 +60,16 @@ export interface VLSourceHandler {
   convert(ctx: VLSourceConvertContext): Promise<string>;
 }
 
-/** 从本地路径或带 query/hash 的远程 URL 中可靠提取文件名，供格式分发使用 */
-function extractFileName(originalPath: string, localFilePath: string): string {
-  if (isRemoteUrl(originalPath)) {
-    try {
-      const base = path.posix.basename(new URL(originalPath).pathname);
-      if (base && base !== "/") return base;
-    } catch {
-      // 回落本地临时文件名
-    }
-  }
-  const base = path.basename(localFilePath || originalPath);
-  return base || "file";
+function extractFileName(ctx: VLSourceConvertContext, localFilePath: string): string {
+  const { resourceName, resourceType } = ctx;
+  const name = notebookFileName(resourceName, resourceType);
+  const ext = path.extname(name).slice(1).toLowerCase();
+  if (ext && ext !== "bin" && ext !== "tmp") return name;
+  // 下载地址只为缺少格式的旧记录补充已知后缀，不能把接口路径当作文档格式。
+  const fallback = path.extname(localFilePath).slice(1).toLowerCase();
+  return isKnownAttachmentExtension(fallback) || mediaKindForExtension(fallback)
+    ? path.parse(name).name + "." + fallback
+    : name;
 }
 
 const noteSourceHandler: VLSourceHandler = {
@@ -152,32 +157,36 @@ const fileOrRemoteSourceHandler: VLSourceHandler = {
     }
 
     try {
-      if (
-        ctx.resourceType === "audio" ||
-        ctx.resourceType === "video" ||
-        isMediaFile(localFilePath) ||
-        isMediaFile(resourceName)
-      ) {
+      const fileName = extractFileName(ctx, localFilePath);
+      const kind =
+        ctx.resourceType && ctx.resourceType !== "other"
+          ? ctx.resourceType
+          : notebookResourceType(fileName);
+      if (kind === "audio" || kind === "video") {
+        await checkMediaKind(localFilePath, kind);
+        ctx.check?.();
         const sourceStableId = await buildSourceStableId(originalPath, localFilePath);
         return await manager.processMediaResource(
           localFilePath,
           resourceId,
           resourceName,
           mainDbName,
-          sourceStableId
+          sourceStableId,
+          kind
         );
       }
 
       manager.processingStatus.set(resourceId, "converting");
       manager.emit("status-change", resourceId, "converting");
-      const imageDescConfig = await manager.getImageDescriptionConfig();
-      const result = await markitdownModule.convertFile({
+      const params = {
         filePath: localFilePath,
-        fileName: originalPath.startsWith("tau-resource:")
-          ? `${resourceName}.${ctx.resourceType ?? "bin"}`
-          : extractFileName(originalPath, localFilePath),
-        imageLlm: imageDescConfig,
-      });
+        fileName,
+        imageLlm: await manager.getImageDescriptionConfig(),
+      };
+      const result =
+        kind === "image"
+          ? await markitdownModule.convertImageFile(params)
+          : await markitdownModule.convertFile(params);
       if (!result.success || !result.textContent) {
         throw new Error(result.error || "Conversion failed");
       }

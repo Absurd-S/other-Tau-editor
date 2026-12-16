@@ -236,3 +236,26 @@ describe("convertDocumentToMarkdown：anydoc 支持的格式", () => {
     expect(result.error).toBe("不支持的文件类型: .zip");
   });
 });
+
+// 受管原件误标为 TXT 或 CSV 时曾把压缩数据当作成功的正文写入索引。
+it("格式冲突或正文后段包含二进制时不返回可供索引的文本", async () => {
+  const file = await writeFixture("stored.bin", buildDocxBuffer());
+  for (const name of ["笔记.txt", "清单.csv", "网页.html", "错标.xlsx", "书.epub"]) {
+    expect(await convertDocumentToMarkdown(file, name)).toMatchObject({
+      success: false,
+      textContent: null,
+    });
+  }
+  await fs.writeFile(file, "a".repeat(4096) + "\0tail");
+  expect(await convertDocumentToMarkdown(file, "笔记.md")).toMatchObject({
+    success: false,
+    textContent: null,
+  });
+});
+
+it("按字节序解码带 BOM 的文本和 CSV，保留中文正文", async () => {
+  const file = await writeFixture("stored.bin", Buffer.from("\ufeff标题\n正文", "utf16le"));
+  expect((await convertDocumentToMarkdown(file, "笔记.txt")).textContent).toBe("标题\n正文");
+  await fs.writeFile(file, Buffer.from("\ufeff名称,数量\n苹果,3", "utf16le").swap16());
+  expect((await convertDocumentToMarkdown(file, "表格.csv")).textContent).toContain("| 苹果 | 3 |");
+});

@@ -133,6 +133,7 @@ export async function processOnlineVideo(
       title,
       mainDbName,
       sourceStableId,
+      media.mediaKind,
       pageUrl
     );
   } finally {

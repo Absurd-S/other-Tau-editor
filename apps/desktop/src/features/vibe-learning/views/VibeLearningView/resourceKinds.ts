@@ -16,6 +16,7 @@ import type { VLResource, VLResourceType } from "@/types/vibe-learning";
 import { openManagedCopy } from "@/services/open-attachment";
 import { openExternal } from "@/commands/extra";
 import { toast } from "@tau/ui";
+import { notebookFileName } from "../../../../../shared/attachment-format";
 
 export function resourceIcon(resource: VLResource): LucideIcon {
   if (resource.sourceType === "note") return NotebookPen;
@@ -83,12 +84,10 @@ export async function openResourceExternally(resource: VLResource) {
         // 元信息损坏时回退到本地文件打开
       }
     }
-    const type = resource.resourceType;
-    const name =
-      type !== "other" && !/\.[a-z\d]{1,10}$/i.test(resource.name)
-        ? `${resource.name}.${type}`
-        : resource.name;
-    await openManagedCopy(resource.originalPath, name);
+    await openManagedCopy(
+      resource.originalPath,
+      notebookFileName(resource.name, resource.resourceType)
+    );
   } catch (error) {
     console.error("Open file failed:", error);
     toast.error(notebookTranslator.t("resource.openFailed"));

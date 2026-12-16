@@ -4,7 +4,9 @@ import { promisify } from "node:util";
 import { createReadStream, createWriteStream, promises as fs } from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import { matchingExtensions } from "../../../../shared/attachment-format";
+import type { AttachmentCopyWarning } from "@/commands/contracts/library-storage";
+import { fileHeader, inspectAttachment } from "./attachment-inspection";
+import { matchingExtensions, textEncoding } from "../../../../shared/attachment-format";
 import { containsPath } from "./files";
 
 const WEEK = 7 * 24 * 60 * 60 * 1000;
@@ -19,37 +21,44 @@ export function attachmentName(value: string) {
     return "attachment" + path.extname(leaf);
   const extension = path.extname(leaf);
   const stem = path.basename(leaf, extension);
-  return Array.from(stem).slice(0, 52).join("") + (extension.length <= 12 ? extension : "");
-}
-
-async function fileHeader(source: string) {
-  const file = await fs.open(source, "r");
-  try {
-    const { buffer, bytesRead } = await file.read(Buffer.alloc(4096), 0, 4096, 0);
-    return buffer.subarray(0, bytesRead);
-  } finally {
-    await file.close();
+  if (Buffer.byteLength(leaf) <= 255) return leaf;
+  if (Buffer.byteLength(extension) > 64) return "attachment";
+  let prefix = "";
+  for (const char of stem) {
+    if (Buffer.byteLength(prefix + char + extension) > 255) break;
+    prefix += char;
   }
+  return prefix + extension;
 }
 
 export async function htmlContentType(source: string) {
   const bytes = await fileHeader(source);
   if (!bytes.length || !matchingExtensions(bytes).includes("html"))
     throw new Error("RESOURCE_INVALID_FORMAT");
+  const encoding = textEncoding(bytes);
+  if (encoding !== "utf-8") return "text/html; charset=" + encoding;
   // 明确声明编码的历史网页交给浏览器按 BOM / meta 识别。
   return /<meta\b[^>]*charset\s*=/i.test(bytes.toString("latin1"))
     ? "text/html"
     : "text/html; charset=utf-8";
 }
 
-export async function copyNameForOpen(source: string, suggested: string) {
-  const formats = matchingExtensions(await fileHeader(source));
+interface AttachmentCopyPlan {
+  name: string;
+  warning?: AttachmentCopyWarning;
+}
+
+export async function planAttachmentCopy(
+  source: string,
+  suggested: string
+): Promise<AttachmentCopyPlan | null> {
   const name = attachmentName(suggested);
-  const ext = path.extname(name).slice(1).toLowerCase();
-  if (formats.includes(ext)) return name;
-  if ((!ext || ext === "bin") && formats.length === 1)
-    return path.parse(name).name + "." + formats[0];
-  return null;
+  const format = await inspectAttachment(source, name);
+  if (format.status === "blocked" || format.status === "conflict" || !format.extension) return null;
+  const filename = format.inferred ? path.parse(name).name + "." + format.extension : name;
+  if (format.status === "unverified") return { name: filename, warning: "unknown" };
+  if (["html", "htm", "svg"].includes(format.extension)) return { name: filename, warning: "web" };
+  return { name: filename };
 }
 
 export const copyRoot = (userData: string) => path.join(userData, "attachment-copies");
@@ -62,11 +71,23 @@ export async function createAttachmentCopy(
 ) {
   await fs.mkdir(root, { recursive: true, mode: 0o700 });
   if (!(await fs.lstat(root)).isDirectory()) throw new Error("RESOURCE_OUTSIDE_LIBRARY");
-  const { size } = await fs.stat(source);
+  const original = await fs.lstat(source, { bigint: true });
+  if (!original.isFile()) throw new Error("RESOURCE_OUTSIDE_LIBRARY");
+  const size = Number(original.size);
+  const unchanged = async () => {
+    const current = await fs.lstat(source, { bigint: true });
+    return (
+      current.dev === original.dev &&
+      current.ino === original.ino &&
+      current.ctimeNs === original.ctimeNs &&
+      current.size === original.size
+    );
+  };
   const space = await fs.statfs(root);
   if (space.bavail * space.bsize < size) throw new Error("ENOSPC");
   const folder = await fs.mkdtemp(path.join(root, "copy-"));
-  const target = path.join(folder, attachmentName(name));
+  // 校验与外部使用必须针对同一份字节，不能在检查后重新按原件路径复制。
+  const target = path.join(folder, "input");
   const hash = createHash("sha256");
   try {
     check();
@@ -82,14 +103,39 @@ export async function createAttachmentCopy(
       createWriteStream(target, { flags: "wx", mode: 0o600 })
     );
     check();
-    if ((await fs.stat(target)).size !== size) throw new Error("RESOURCE_CHANGED");
-    const final = folder + "-" + hash.digest("hex");
+    if ((await fs.stat(target)).size !== size || !(await unchanged()))
+      throw new Error("RESOURCE_CHANGED");
+    const digest = hash.digest("hex");
+    const plan = await planAttachmentCopy(target, name);
+    check();
+    if (!plan) return null;
+    const final = folder + "-" + digest;
     await fs.rename(folder, final);
-    return path.join(final, path.basename(target));
-  } catch (error) {
-    await fs.rm(target, { force: true });
-    await fs.rmdir(folder);
-    throw error;
+    const staged = path.join(final, "input");
+    const discard = async () => {
+      await fs.rm(staged, { force: true });
+      await fs.rmdir(final);
+    };
+    const publish = async () => {
+      check();
+      if (plan.warning) {
+        const info = await fs.lstat(staged);
+        if (!info.isFile() || info.size !== size || !(await unchanged())) return null;
+        const current = createHash("sha256");
+        for await (const chunk of createReadStream(staged)) {
+          check();
+          current.update(chunk);
+        }
+        if (current.digest("hex") !== digest) return null;
+      }
+      check();
+      const destination = path.join(final, attachmentName(plan.name));
+      await fs.rename(staged, destination);
+      return destination;
+    };
+    return { plan, publish, discard };
+  } finally {
+    await fs.rm(folder, { recursive: true, force: true });
   }
 }
 
