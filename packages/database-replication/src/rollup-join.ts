@@ -325,10 +325,12 @@ export async function* scanReplicaRollups(
     )
       throw new Error("REPLICA_PROFILE_CHANGED: 当前结构版本的滚动规则与本机不符");
     const restorable = !scope.joining || manifest.current.profile === scope.profile;
+    // 发布快照和出示配对码的设备可能跳过不同版本。中间规则随选中快照的原件一起核验。
     if (
       restorable &&
       scope.profiles &&
-      canonicalJson(scope.profiles) !== canonicalJson(manifest.profiles)
+      (scope.profiles[0] !== manifest.profiles[0] ||
+        scope.profiles.at(-1) !== manifest.profiles.at(-1))
     )
       throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 滚动规则路径与配对见证不符");
     eligible ||= restorable;

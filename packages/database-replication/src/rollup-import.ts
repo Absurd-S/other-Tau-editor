@@ -1,5 +1,6 @@
 import {
   canonicalJson,
+  classifyReplicaSchemaChange,
   decodeReplicaCheckpoint,
   encodeReplicaCheckpoint,
   readLogicalRows,
@@ -11,6 +12,7 @@ import {
   type ReplicaCheckpointSource,
   type ReplicaCodecs,
   type ReplicaEvent,
+  type ReplicaProfileHistoryStep,
   type ReplicationProfile,
   type TablePolicy,
 } from "@tau/db-schema/replication";
@@ -225,6 +227,57 @@ function verifyOriginals(
   )
     invalid();
 }
+/** 配对路径固定本机升级历史，快照独有的中间规则必须能从已安装的公开材料独立恢复。 */
+function verifyRollupHistory(
+  db: Database.Database,
+  paired: readonly ReplicaProfileHistoryStep[],
+  profiles: readonly ReplicationProfile[],
+  protocolEpoch: number
+) {
+  const hashes = profiles.map(profile => profile.hash);
+  if (canonicalJson(paired.map(step => step.profile.hash)) === canonicalJson(hashes)) return;
+  const mismatch = () => new Error("REPLICA_SCHEMA_HISTORY_INVALID: 滚动规则路径与配对见证不符");
+  const first = paired[0],
+    last = paired.at(-1);
+  if (!first || !last || first.profile.hash !== hashes[0] || last.profile.hash !== hashes.at(-1))
+    throw mismatch();
+  const steps = new Map(paired.map(step => [step.profile.hash, step]));
+  const revision = db
+    .prepare(
+      "SELECT schema_revision FROM replica_schema_versions WHERE profile_hash=? AND protocol_epoch=?"
+    )
+    .pluck();
+  let previous = 0;
+  for (const profile of profiles) {
+    let step = steps.get(profile.hash);
+    if (!step) {
+      const schemaRevision = Number(revision.get(profile.hash, protocolEpoch));
+      if (
+        !Number.isSafeInteger(schemaRevision) ||
+        schemaRevision <= first.schemaRevision ||
+        schemaRevision >= last.schemaRevision
+      )
+        throw mismatch();
+      step = { schemaRevision, profile };
+      steps.set(profile.hash, step);
+    }
+    if (step.schemaRevision <= previous) throw mismatch();
+    previous = step.schemaRevision;
+  }
+  const ordered = [...steps.values()].sort((a, b) => a.schemaRevision - b.schemaRevision);
+  for (let index = 1; index < ordered.length; index++) {
+    const before = ordered[index - 1],
+      after = ordered[index];
+    if (
+      !before ||
+      !after ||
+      before.schemaRevision === after.schemaRevision ||
+      classifyReplicaSchemaChange(before.profile, after.profile).kind !== "additive"
+    )
+      throw mismatch();
+  }
+}
+
 /** 只向未登记的空目标接纳；正式配对在隔离候选内规划，当前状态与原包同事务封口。 */
 export async function importReplicaRollup(input: {
   readonly driver: ReplicaDriver;
@@ -371,7 +424,9 @@ export async function importReplicaRollup(input: {
       resolvePreviousProfiles: async (db, current, source) => {
         if (current.hash !== manifest.current.profile) invalid();
         const supplied = resolve ? await resolve(db, current, source) : options.previousProfiles;
-        const previous = profiles.slice(0, -1);
+        const previous = input.profileHistory
+          ? input.profileHistory.slice(0, -1).map(step => step.profile)
+          : profiles.slice(0, -1);
         if (
           supplied &&
           canonicalJson(supplied.map(profile => profile.hash)) !==
@@ -405,6 +460,8 @@ export async function importReplicaRollup(input: {
     restoreOrigins(driver, pages, original, manifest.original.id, spool.db);
     restoreMetadata(driver, pages);
     const schemas = readReplicaRollupSchemas(driver.db, manifest.protocolEpoch, previousEpochs);
+    if (input.profileHistory)
+      verifyRollupHistory(driver.db, input.profileHistory, profiles, manifest.protocolEpoch);
     verifyOriginals(
       store,
       [...new Map([...profiles, ...schemas].map(profile => [profile.hash, profile])).values()],

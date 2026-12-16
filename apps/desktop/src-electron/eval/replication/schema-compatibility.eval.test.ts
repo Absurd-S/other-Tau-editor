@@ -89,6 +89,17 @@ it("仅调整SQL的引号、列顺序和常量括号不造成伪破坏", async (
   expect(classifyReplicaSchemaChange(old, next).kind).toBe("unchanged");
 });
 
+it("增加索引时允许触发器跨平台换行，但保留 SQL 字符串中的换行语义", async () => {
+  const trigger = (newline: string, literal: string) =>
+    `${base};CREATE TRIGGER notify AFTER INSERT ON entries BEGIN${newline}SELECT '${literal}'; END`;
+  const policy = { triggerRoles: { notify: "notification" as const } };
+  const old = await profile(trigger("\n", "a\nb"), policy);
+  const withIndex = (literal: string) =>
+    profile(trigger("\r\n", literal) + ";CREATE INDEX by_title ON entries(title)", policy);
+  expect(classifyReplicaSchemaChange(old, await withIndex("a\nb")).kind).toBe("additive");
+  expect(classifyReplicaSchemaChange(old, await withIndex("a\r\nb")).kind).toBe("breaking");
+});
+
 it("可选引用只向新增表扩展，旧目标改绑仍需新代次", async () => {
   const sql =
     "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, target INTEGER)";

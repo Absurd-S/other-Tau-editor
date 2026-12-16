@@ -131,13 +131,9 @@ export class ReplicaProfileHistory {
   private schemaDirection(profile: ReplicationProfile) {
     if (this.accepts(profile.hash) || this.future.has(profile.hash) || this.prior.has(profile.hash))
       return "known";
-    const forward = classifyReplicaSchemaChange(this.current, profile).kind;
-    if (forward === "additive") return "future";
-    if (
-      forward === "unchanged" ||
-      classifyReplicaSchemaChange(profile, this.current).kind === "additive"
-    )
-      return "prior";
+    // 仅普通索引有差异时双向都可升级，没有未知字段需要留待未来版本处理。
+    if (classifyReplicaSchemaChange(profile, this.current).kind !== "breaking") return "prior";
+    if (classifyReplicaSchemaChange(this.current, profile).kind === "additive") return "future";
     return "incompatible";
   }
   canReadSchema(profile: ReplicationProfile): boolean {

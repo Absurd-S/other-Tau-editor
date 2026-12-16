@@ -2,6 +2,7 @@
 import { receiveReplicaCheckpointRow } from "@tau/database-replication/large-field-transport";
 import { standaloneImage } from "@tau/database-replication/physical";
 import { importReplicaRollup } from "@tau/database-replication/rollup-import";
+import { encodeReplicaSchemaHistory } from "@tau/database-replication/schema-history";
 import { replicaRollupBarrier } from "@tau/database-replication/rollup-installation";
 import {
   cachedReplicaJoinRead,
@@ -16,7 +17,11 @@ import {
   replicaRollupObjectRoot,
 } from "@tau/database-replication/rollup-transfer";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
+import {
+  AutomaticReplicaSync,
+  bytesHash,
+  schemaHistoryObjectName,
+} from "@tau/database-replication/transport";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import {
   canonicalJson,
@@ -862,6 +867,132 @@ it("桌面普通宿主从已裁剪原基线分片的滚动材料首次加入，�
     if (target.db.open) target.close();
   }
 });
+
+for (const platform of ["node", "wasm"] as const)
+  it(`${platform}配对设备跳过中间版本时仍能安装逐版升级的滚动快照并重开`, async () => {
+    // 一台设备跳过了中间版，另一台逐版升级并发布快照。最后一次升级只增加普通索引。
+    const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const source = runtime ? runtime.open() : new ReplicaDriver();
+    const target = runtime ? runtime.open() : new ReplicaDriver();
+    const sql = "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)";
+    const column = "ALTER TABLE entries ADD COLUMN extra TEXT";
+    const index = "CREATE INDEX by_title ON entries(title)";
+    source.db.exec(sql);
+    target.db.exec([sql, column, index].join(";"));
+    const config = { source: "skipped-step", epoch: "epoch", actor: "writer" };
+    const recipient = { ...config, actor: "phone" };
+    const policies = { entries: {} };
+    const options = { protocolEpoch: 1 };
+    const provider = objects();
+    const open = (previousProfiles: ReplicaStore["previousProfiles"]) =>
+      ReplicaStore.open(
+        source,
+        config,
+        policies,
+        undefined,
+        undefined,
+        {},
+        { ...options, previousProfiles }
+      );
+    let store = await open([]);
+    const initial = store.profile;
+    const dataScope = { schemaRevision: 1, profile: initial.hash };
+    let sync = new AutomaticReplicaSync(store, provider, 1, 60000);
+    let joined: ReplicaStore | undefined;
+    try {
+      await sync.start();
+      await sync.stop();
+      store.close({ keepDatabase: true });
+      source.db.exec(column);
+      store = await open([initial]);
+      const middle = store.profile;
+      store.write(db => db.exec("INSERT INTO entries(title,extra) VALUES('mid','retained')"));
+      sync = new AutomaticReplicaSync(store, provider, 2, 60000, undefined, dataScope);
+      await sync.start();
+      await sync.stop();
+      store.close({ keepDatabase: true });
+      source.db.exec(index);
+      store = await open([initial, middle]);
+      sync = new AutomaticReplicaSync(store, provider, 3, 60000, undefined, dataScope);
+      await sync.start();
+      await sync.stop();
+      const history = await encodeReplicaSchemaHistory({
+        ...config,
+        steps: [
+          { schemaRevision: 1, profile: initial },
+          { schemaRevision: 3, profile: store.profile },
+        ],
+      });
+      provider.values.set(
+        schemaHistoryObjectName(config.source, config.epoch, history.hash),
+        history.bytes
+      );
+      const origin = {
+        sourceId: config.source,
+        epoch: config.epoch,
+        schemaRevision: 3,
+        profileHash: store.profile.hash,
+        dataScope,
+        schemaHistory: history.hash,
+      };
+      const read = async () => {
+        const selected = await readReplicaJoinSource(provider, origin, store.profile, 3);
+        if (!("rollup" in selected)) throw new Error("没有选中滚动快照");
+        return selected;
+      };
+      const install = async () =>
+        importReplicaRollup({
+          driver: target,
+          configuration: recipient,
+          policies,
+          options: { ...options, previousProfiles: [initial] },
+          ...(await read()),
+        });
+      const setRevision = source.db.prepare(
+        "UPDATE replica_schema_versions SET schema_revision=? WHERE profile_hash=?"
+      );
+      setRevision.run(3, middle.hash);
+      const conflict = await publishReplicaRollup(
+        provider,
+        await prepareReplicaRollupSource(store, 3)
+      );
+      await expect(install()).rejects.toThrow("REPLICA_SCHEMA_HISTORY_INVALID");
+      expect(target.db.prepare("SELECT * FROM entries").all()).toEqual([]);
+      provider.values.delete(
+        `${replicaRollupObjectRoot(conflict.manifest)}manifests/${conflict.id}.json`
+      );
+      setRevision.run(2, middle.hash);
+      await publishReplicaRollup(provider, await prepareReplicaRollupSource(store, 3));
+      joined = await install();
+      joined.close({ keepDatabase: true });
+      joined = await ReplicaStore.open(
+        target,
+        recipient,
+        policies,
+        undefined,
+        undefined,
+        {},
+        {
+          ...options,
+          initialization: "resume",
+          previousProfiles: [initial],
+        }
+      );
+      expect(target.db.prepare("SELECT title,extra FROM entries").all()).toEqual([
+        { title: "mid", extra: "retained" },
+      ]);
+      expect(joined.peerPosition().settled).toBe(true);
+      expect(joined.publicationCheckpointSource().header).toEqual(
+        store.publicationCheckpointSource().header
+      );
+    } finally {
+      await sync.stop();
+      joined?.close({ keepDatabase: true });
+      store.close({ keepDatabase: true });
+      source.close();
+      target.close();
+    }
+  });
 
 for (const platform of ["node", "wasm"] as const)
   it(`${platform}滚动原包携带实际使用的中间规则原件，空目标冷恢复后继续接纳旧端增量`, async () => {

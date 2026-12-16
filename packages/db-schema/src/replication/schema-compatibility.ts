@@ -39,8 +39,8 @@ export function classifyReplicaSchemaChange(
       reject("removed-table");
       continue;
     }
-    const semantics = (table: ReplicationTable) =>
-      Object.fromEntries(
+    const semantics = (table: ReplicationTable) => ({
+      ...Object.fromEntries(
         Object.entries(table).filter(
           ([key]) =>
             ![
@@ -53,7 +53,13 @@ export function classifyReplicaSchemaChange(
               "columnDefaults",
             ].includes(key)
         )
-      );
+      ),
+      // 与指纹一样按 SQL 词法比较，跨平台换行不改变触发器语义。
+      triggers: table.triggers.map(trigger => ({
+        ...trigger,
+        sql: canonicalSql(trigger.sql, names),
+      })),
+    });
     if (!equal(semantics(old), semantics(next))) reject("storage-contract");
     const existingColumns = new Set(old.columns.map(column => column.name));
     for (const key of ["columnScopes", "columnDefaults"] as const) {
