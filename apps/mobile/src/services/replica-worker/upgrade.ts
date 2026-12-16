@@ -25,6 +25,7 @@ import {
   compileReplicationProfile,
   REPLICA_METADATA,
   replicaMetadataPolicies,
+  type ReplicationProfile,
 } from "@tau/db-schema/replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import REPLICA_VERSION from "@tau/db-schema/schema/replication-version.json";
@@ -37,6 +38,29 @@ import {
   openMobileReplicaFileSnapshot,
 } from "../replica-file-snapshot";
 import type { WorkerReplicaCalls } from "./protocol";
+
+export function originalCaptureOptions(
+  previous: ReplicationProfile,
+  previousProfiles: readonly ReplicationProfile[]
+) {
+  if (!previous.definition) throw new Error("REPLICA_PROFILE_MATERIAL_MISSING: 原复制定义缺失");
+  const policies = previous.definition.policies;
+  // 旧队列仍需保护待发正文，元数据整理和投影留给后续升级与开库。
+  const { localScope, publicationPolicy, protocolEpoch } = mainReplicaStoreOptions(policies, {
+    content: mobileContentReplicaProjection,
+  });
+  return {
+    policies,
+    codecs: mobileReplicaCodecs,
+    storeOptions: {
+      initialization: "resume" as const,
+      previousProfiles,
+      protocolEpoch,
+      localScope,
+      publicationPolicy,
+    },
+  };
+}
 
 /** 旧队列仍按旧布局确认；新布局只在原生与复制元数据一起提交。 */
 export async function upgradeMobileReplica(
@@ -113,18 +137,9 @@ export async function upgradeMobileReplica(
     } finally {
       original.close();
     }
-    if (!previous.definition) throw new Error("REPLICA_PROFILE_MATERIAL_MISSING: 原复制定义缺失");
     const capture = await createMobileCapturePlanner(
       scope,
-      {
-        policies: previous.definition.policies,
-        codecs: mobileReplicaCodecs,
-        storeOptions: {
-          initialization: "resume",
-          previousProfiles: history.previousProfiles,
-          protocolEpoch: REPLICA_VERSION.protocolEpoch,
-        },
-      },
+      originalCaptureOptions(previous, history.previousProfiles),
       () => undefined,
       transport,
       storage

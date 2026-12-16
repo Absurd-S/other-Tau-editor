@@ -59,6 +59,7 @@ import { contentResourceFixture } from "./content-resource-fixture";
 import { registerContentIpc } from "../../main/modules/content-runtime/ipc";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { mobileContentReplicaProjection } from "../../../../mobile/src/services/replica-content-projection";
+import { originalCaptureOptions } from "../../../../mobile/src/services/replica-worker/upgrade";
 import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
 import { createTestDocument } from "@tau/collaboration/src/testing/node-document";
 import {
@@ -315,6 +316,62 @@ it.each(["stable", "legacy", "mixed", "closed", "unverified", "recovery"])(
     );
   }
 );
+
+it("移动升级确认旧捕获时，未就绪正文和后续关联修改都留在原发件队列", async () => {
+  // Android 升级曾因旧队列缺少正文发布策略而无法启动。
+  const db = new Database(":memory:");
+  ensureMainSchema(db);
+  const policies = noteValidationPolicies(readReplicationCatalog(db), true, true);
+  const configuration = {
+    source: String(db.prepare("SELECT source_id FROM library_identity").pluck().get()),
+    actor: "phone",
+    epoch: "initial",
+  };
+  const native = new ReplicaDriver({}, db);
+  const owner = await ReplicaStore.open(
+    native,
+    configuration,
+    policies,
+    undefined,
+    undefined,
+    desktopReplicaCodecs,
+    mainReplicaStoreOptions(policies, { content: contentReplicaProjection })
+  );
+  cleanup.push(() => owner.close());
+  owner.write(connection =>
+    connection.exec(`
+    INSERT INTO contents(id,create_time,update_time) VALUES(42,10,20);
+    INSERT INTO articles(title,create_time,update_time,content_id) VALUES('',10,20,42);
+  `)
+  );
+  expect(owner.flushPublications().waiting).toEqual(["phone#1"]);
+
+  const runtime = await WasmReplicaRuntime.create();
+  cleanup.push(() => runtime.closePlanningFiles());
+  const candidate = runtime.open(db.serialize());
+  cleanup.push(() => candidate.close());
+  const options = originalCaptureOptions(owner.profile, []);
+  const resumed = await ReplicaStore.open(
+    candidate,
+    configuration,
+    options.policies,
+    undefined,
+    undefined,
+    options.codecs,
+    options.storeOptions
+  );
+  cleanup.push(() => resumed.close({ keepDatabase: true }));
+  native.start(["articles"]);
+  try {
+    db.exec("UPDATE articles SET update_time=99 WHERE content_id=42");
+    resumed.applyCaptured(native.take());
+  } finally {
+    native.stop();
+  }
+  expect(resumed.flushPublications().waiting).toEqual(["phone#1", "phone#2"]);
+  expect(resumed.frames()).toEqual([]);
+});
+
 it.each(["stable", "legacy", "unverified"])(
   "配对提交时还原卡片正文，旧会话须有同一正文的完整历史证明（%s）",
   async kind => {
