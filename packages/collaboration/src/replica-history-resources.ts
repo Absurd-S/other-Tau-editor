@@ -73,13 +73,26 @@ export function createHistoryResourceAdmission(
   }
   function expectedHistoryResourceValue(
     target: HistoryResourceVersion,
-    read: ReplicaSqlRead
+    read: ReplicaSqlRead,
+    budget?: { versions: number; bytes: number }
   ): HistoryResourceSet {
     if (Number(target.retired) === 1 && !target.state) return resourceValue(target, []);
     const chain = historyResourceChain(target, id => {
       const row = read("content_history_versions", [sqlValue(id)]);
       return row && version(row);
     });
+    if (budget) {
+      for (const part of chain) {
+        if (part.checkpoint) {
+          budget.versions = 0;
+          budget.bytes = 0;
+        } else {
+          budget.versions++;
+          if (!part.state) throw new Error("历史回放增量缺失");
+          budget.bytes += part.state.byteLength;
+        }
+      }
+    }
     const key = digest(
         new TextEncoder().encode(canonicalJson(chain.map(historyResourcePayloadHash)))
       ),

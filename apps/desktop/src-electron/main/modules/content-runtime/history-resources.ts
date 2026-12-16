@@ -53,19 +53,28 @@ export class HistoryResourceSets {
       }
     );
   }
-  private expected(version: Version): HistoryResourceSet {
-    return expectedHistoryResourceValue(version, (table, key) => {
-      if (table !== "content_history_versions" || key.length !== 1 || key[0]?.kind !== "text")
-        throw new Error("历史资源准备读取地址无效");
-      const row = this.db
-        .prepare("SELECT * FROM content_history_versions WHERE id=?")
-        .safeIntegers(true)
-        .get(key[0].value) as Record<string, null | string | bigint | Buffer> | undefined;
-      return (
-        row &&
-        Object.fromEntries(Object.entries(row).map(([column, value]) => [column, sqlValue(value)]))
-      );
-    });
+  private expected(
+    version: Version,
+    budget?: { versions: number; bytes: number }
+  ): HistoryResourceSet {
+    return expectedHistoryResourceValue(
+      version,
+      (table, key) => {
+        if (table !== "content_history_versions" || key.length !== 1 || key[0]?.kind !== "text")
+          throw new Error("历史资源准备读取地址无效");
+        const row = this.db
+          .prepare("SELECT * FROM content_history_versions WHERE id=?")
+          .safeIntegers(true)
+          .get(key[0].value) as Record<string, null | string | bigint | Buffer> | undefined;
+        return (
+          row &&
+          Object.fromEntries(
+            Object.entries(row).map(([column, value]) => [column, sqlValue(value)])
+          )
+        );
+      },
+      budget
+    );
   }
   prepare(documentId: string, limit = 16, { requireProgress = false } = {}): boolean {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 64)
@@ -134,7 +143,7 @@ export class HistoryResourceSets {
     })();
     return expected;
   }
-  verify(id: string): HistoryResourceSet {
+  verify(id: string, budget?: { versions: number; bytes: number }): HistoryResourceSet {
     const version = this.read(id),
       raw = this.db
         .prepare("SELECT data FROM content_history_resources WHERE version_id=?")
@@ -142,7 +151,7 @@ export class HistoryResourceSets {
         .get(id);
     if (!version || typeof raw !== "string") throw new Error("历史资源清单尚未准备，原版本保留");
     const set = readHistoryResourceSet(JSON.parse(raw));
-    if (canonicalJson(set) !== canonicalJson(this.expected(version)))
+    if (canonicalJson(set) !== canonicalJson(this.expected(version, budget)))
       throw new Error("历史资源清单与原版本不一致，原材料保留");
     return set;
   }

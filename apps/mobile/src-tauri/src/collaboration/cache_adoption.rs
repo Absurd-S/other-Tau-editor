@@ -223,7 +223,7 @@ pub struct CacheAdoption {
     epoch: i64,
     records: Vec<String>,
     #[serde(default)]
-    recovered_input: bool,
+    pub(super) recovered_input: bool,
 }
 pub(super) fn source_key(metadata: &Value) -> Result<String, String> {
     let value = if metadata["mode"] == "local" {
@@ -710,6 +710,19 @@ mod tests {
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?,
                 )
                 .map(|value| json!(value)),
+                "history" => {
+                    let db = main.as_mut().ok_or("missing main")?;
+                    let document = input["document"].as_str().ok_or("missing document")?;
+                    let sequence = input["sequence"].as_i64();
+                    crate::history_archive::capture(
+                        db,
+                        std::path::Path::new(cache.path().ok_or("missing cache")?),
+                        Some(document),
+                        false,
+                        sequence,
+                    )?;
+                    crate::history_archive::read_versions(db, document, None, sequence)
+                }
                 "discard" => {
                     super::super::discard_cache_with_revision(
                         &mut cache,

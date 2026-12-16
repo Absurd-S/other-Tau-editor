@@ -1,9 +1,11 @@
 import { isReplicaBytes } from "../bytes";
 import * as Y from "yjs";
+import { createHistoryResourceAdmission } from "@tau/collaboration/replication";
 import { inspectNodeDocumentResources } from "@tau/collaboration";
 import {
   canonicalJson,
   resourceValueReference,
+  sqlValue,
   type RowReference,
 } from "@tau/db-schema/replication";
 import type Database from "better-sqlite3";
@@ -16,6 +18,7 @@ export interface ContentCacheHistoryVersion {
   readonly operation: string;
   readonly metadata: string;
   readonly baselineKeys: readonly string[];
+  readonly baselineRevision?: string;
 }
 export function* desktopCacheHistoryVersions(
   db: Database.Database
@@ -36,12 +39,74 @@ export function* desktopCacheHistoryVersions(
       sequence: row.sequence,
       operation: row.operation_id,
       metadata: row.metadata,
+      baselineRevision: row.revision,
       baselineKeys: [
         `observed-base:${JSON.stringify([row.document_id, row.revision, row.metadata])}`,
         `base:${row.revision}`,
       ],
     };
 }
+const { historyResourceRowValidation } = createHistoryResourceAdmission(bytesHash);
+
+// 桌面归档可能直接接续已封口的远端版本，须证明紧邻的编辑确实引用了同一份起点。
+function coveredByPredecessor(
+  cache: Database.Database,
+  main: Database.Database,
+  document: string,
+  baseline: ContentCacheHistoryVersion
+) {
+  if (!baseline.baselineRevision) return false;
+  const next = cache
+    .prepare(`SELECT metadata,revision FROM document_history_entries
+    WHERE document_id=? AND sequence=? AND checkpoint=? AND json_extract(metadata,'$.kind')='edit'
+    AND json_extract(metadata,'$.sealed')=1`)
+    .get(baseline.cache, Number(baseline.sequence) + 1, baseline.sequence) as
+    | { metadata: string; revision: string }
+    | undefined;
+  if (!next) return false;
+  const entry = JSON.parse(next.metadata);
+  // 退役标记只控制预览资格。已归档的关联仍可由原载荷和清单证明。
+  const pair = main
+    .prepare(`SELECT p.id AS parent,pv.data AS proof,v.id AS child,cv.data AS edit
+    FROM content_history_versions v JOIN content_history_versions p ON p.id=v.previous_id AND p.document_id=v.document_id
+    JOIN content_history_resources pv ON pv.version_id=p.id
+    JOIN content_history_resources cv ON cv.version_id=v.id
+    WHERE v.document_id=? AND v.version_key=? AND v.metadata=? AND v.checkpoint=0
+      AND p.retired=0 AND v.retired=0 AND json_extract(p.metadata,'$.sealed')=1
+      AND json_extract(pv.data,'$.stateHash')=? AND json_extract(cv.data,'$.stateHash')=?`)
+    .get(
+      document,
+      "op:" + (entry.groupOperationId ?? entry.operationId),
+      next.metadata,
+      baseline.baselineRevision,
+      next.revision
+    ) as { parent: string; proof: string; child: string; edit: string } | undefined;
+  if (!pair) return false;
+  const read = main
+    .prepare("SELECT * FROM content_history_versions WHERE id=? AND document_id=?")
+    .safeIntegers(true);
+  for (const [id, data] of [
+    [pair.parent, pair.proof],
+    [pair.child, pair.edit],
+  ]) {
+    historyResourceRowValidation.validate(
+      { version_id: sqlValue(id), data: sqlValue(data) },
+      (table, key) => {
+        if (table !== "content_history_versions" || key.length !== 1 || key[0]?.kind !== "text")
+          return;
+        const row = read.get(key[0].value, document) as
+          | Record<string, null | string | bigint | Uint8Array>
+          | undefined;
+        return (
+          row &&
+          Object.fromEntries(Object.entries(row).map(([name, value]) => [name, sqlValue(value)]))
+        );
+      }
+    );
+  }
+  return true;
+}
+
 function contentCacheHistoryRoots(
   cache: Database.Database,
   main: Database.Database,
@@ -90,8 +155,10 @@ function contentCacheHistoryRoots(
       documents.set(document, result);
       return result;
     };
-    const missing: { document: string; sequence: number; baseline: boolean }[] = [],
-      last = new Map<string, number>();
+    const missing = new Set<string>();
+    const baselines = new Map<string, Map<number, ContentCacheHistoryVersion>>();
+    const targets = new Map<string, Set<string | number>>();
+    const last = new Map<string, number>();
     for (const row of versions) {
       const document = owned(row.cache);
       if (!document) continue;
@@ -111,15 +178,37 @@ function contentCacheHistoryRoots(
         throw new Error("REPLICA_ROOTS_INVALID");
       if (metadata.kind === "edit" && metadata.sealed !== true) complete = false;
       last.set(document, Math.max(last.get(document) ?? -1, sequence));
-      const baseline = metadata.kind === "baseline";
-      const covered = baseline
-        ? row.baselineKeys.some(key => available.metadata.get(key) === row.metadata)
-        : available.operations.get(row.operation)?.has(row.metadata);
-      if (!covered) missing.push({ document, sequence, baseline });
+      const target = metadata.targetVersion ?? metadata.target;
+      if (target != null) {
+        if (typeof target !== "string" && !Number.isSafeInteger(target))
+          throw new Error("REPLICA_ROOTS_INVALID");
+        const refs = targets.get(document) ?? new Set<string | number>();
+        refs.add(target);
+        targets.set(document, refs);
+      }
+      if (metadata.kind === "baseline") {
+        const inputs = baselines.get(document) ?? new Map<number, ContentCacheHistoryVersion>();
+        inputs.set(sequence, row);
+        baselines.set(document, inputs);
+      } else if (!available.operations.get(row.operation)?.has(row.metadata)) {
+        missing.add(document);
+      }
     }
-    for (const row of missing)
-      if (!row.baseline || last.get(row.document)! > row.sequence)
-        for (const id of read(row.document).ids) identities.add(id);
+    // 与归档选择规则一致：连续起点中只有直接接续编辑或被历史动作引用的版本需要入库。
+    for (const [document, inputs] of baselines) {
+      if (missing.has(document)) continue;
+      const refs = targets.get(document);
+      const available = read(document);
+      for (const [sequence, row] of inputs) {
+        const targeted = refs?.has(sequence) || row.baselineKeys.some(key => refs?.has(key));
+        if (!targeted && (last.get(document) === sequence || inputs.has(sequence + 1))) continue;
+        if (row.baselineKeys.some(key => available.metadata.get(key) === row.metadata)) continue;
+        if (!targeted && complete && coveredByPredecessor(cache, main, document, row)) continue;
+        missing.add(document);
+        break;
+      }
+    }
+    for (const document of missing) for (const id of read(document).ids) identities.add(id);
     if (
       cache
         .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='library_history_backup'")

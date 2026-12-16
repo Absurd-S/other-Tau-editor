@@ -7,6 +7,7 @@ import { mobileReplicaDiagnosticContext } from "./replica-background";
 import * as Y from "yjs";
 import {
   base64ToBytes,
+  bytesToBase64,
   readDocumentIdentity,
   readNodeDocument,
   contentProjectionsEqual,
@@ -56,8 +57,11 @@ const sameHead = (left: ContentDetailResponse, right: ContentDetailResponse) =>
   left.stateHash === right.stateHash &&
   left.documentTitle === right.documentTitle &&
   left.stateIntent === right.stateIntent;
-const sameBytes = (left: Uint8Array, right: Uint8Array) =>
-  left.length === right.length && left.every((value, index) => value === right[index]);
+function sameBytes(left: Uint8Array, right: Uint8Array) {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return false;
+  return true;
+}
 
 /** 主库头只随完整状态接纳或准确回执前进，不把详情刷新当作保存确认。 */
 export class LocalContentCheckpoint {
@@ -72,6 +76,16 @@ export class LocalContentCheckpoint {
   private readonly initialMetadata: CheckpointAccess["initialMetadata"];
   private readonly pending = new Set<Promise<unknown>>();
   private diagnosticContext?: ReplicaDiagnosticContext;
+  private receiving?: { bytes: Uint8Array; encoded: string };
+
+  // 本机草稿或迟到输入会改变完整状态，不能只凭状态向量复用远端编码。
+  replicaBaseline(): string {
+    const state = Y.encodeStateAsUpdate(this.doc);
+    return this.receiving && sameBytes(state, this.receiving.bytes)
+      ? this.receiving.encoded
+      : bytesToBase64(state);
+  }
+
   private readonly changed = (update: Uint8Array, origin: unknown) => {
     if (origin !== this) this.generation++;
     else {
@@ -175,7 +189,9 @@ export class LocalContentCheckpoint {
         canonical = new Y.Doc({ gc: false }),
         candidate = new Y.Doc({ gc: false });
       try {
-        Y.applyUpdate(canonical, base64ToBytes(prepared.documentState.state));
+        const encoded = prepared.documentState.state;
+        const bytes = base64ToBytes(encoded);
+        Y.applyUpdate(canonical, bytes);
         if (!sameIdentity(readDocumentIdentity(canonical), readDocumentIdentity(this.doc)))
           throw new Error("CONTENT_BASELINE_CHANGED: 正文共同基线已变化，原输入已保留");
         Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.doc));
@@ -184,7 +200,12 @@ export class LocalContentCheckpoint {
           allowLocalResources: true,
         });
         this.check();
-        Y.applyUpdate(this.doc, Y.encodeStateAsUpdate(candidate), this);
+        this.receiving = { bytes, encoded };
+        try {
+          Y.applyUpdate(this.doc, Y.encodeStateAsUpdate(candidate), this);
+        } finally {
+          this.receiving = undefined;
+        }
         await this.access.flush();
         this.check();
       } finally {
@@ -239,22 +260,54 @@ export class LocalContentCheckpoint {
     this.check();
   }
 
+  private async acceptHead(head: ContentDetailResponse) {
+    if (this.synchronized && sameHead(this.head, head)) return;
+    try {
+      await this.synchronize(head);
+    } catch (error) {
+      const code =
+        error && typeof error === "object" && "code" in error
+          ? error.code
+          : parseInvokeError(error).code;
+      if (code !== "CONTENT_STATE_CONFLICT") throw error;
+      const latest = await this.access.load();
+      this.check();
+      if (!this.synchronized || !sameHead(this.head, latest)) await this.synchronize(latest);
+    }
+  }
+
   receive(head: ContentDetailResponse): Promise<void> {
     const frozen = structuredClone(head);
-    return this.enqueue(async () => {
-      if (!this.synchronized || !sameHead(this.head, frozen)) {
-        try {
-          await this.synchronize(frozen);
-        } catch (error) {
-          const code =
-            error && typeof error === "object" && "code" in error
-              ? error.code
-              : parseInvokeError(error).code;
-          if (code !== "CONTENT_STATE_CONFLICT") throw error;
-          const latest = await this.access.load();
-          if (!this.synchronized || !sameHead(this.head, latest)) await this.synchronize(latest);
-        }
-      }
+    return this.enqueue(() => this.acceptHead(frozen));
+  }
+
+  private refreshQueued = false;
+
+  refreshFromReplica(trace?: unknown): void {
+    if (this.stopped || this.refreshQueued) return;
+    this.refreshQueued = true;
+    const queued = Date.now();
+    let entered = false;
+    // 在同一条写队列中读取最新头。读取期间的新提交至多再排一次，不冲洗本机草稿。
+    void this.enqueue(async () => {
+      entered = true;
+      this.refreshQueued = false;
+      const started = Date.now();
+      const latest = await this.access.load();
+      this.check();
+      const read = Date.now();
+      if (this.synchronized && sameHead(this.head, latest)) return;
+      await this.acceptHead(latest);
+      recordReplicaDiagnostic(trace, "apply", "summary", {
+        step: "editor-refresh",
+        queueMs: started - queued,
+        readMs: read - started,
+        applyMs: Date.now() - read,
+        rowHash: replicaDiagnosticId(this.head.documentId ?? ""),
+      });
+    }).catch(error => {
+      if (!entered) this.refreshQueued = false;
+      recordReplicaDiagnostic(trace, "apply", "unconfirmed", { step: "editor-refresh" }, error);
     });
   }
 

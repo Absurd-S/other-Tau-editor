@@ -160,6 +160,7 @@ fn capture_inner(
             tx.execute_batch(archive_sql!("retirements-backup"))?;
             tx.execute_batch(archive_sql!("recover-retirements"))?;
             tx.execute_batch(archive_sql!("recover"))?;
+            bind_pending_baselines(&tx)?;
             for (stage, input) in [
                 ("history-closed-input", archive_sql!("closed-input")),
                 ("history-mobile-input", archive_sql!("mobile-input")),
@@ -187,12 +188,19 @@ fn capture_inner(
             }
             if document.is_none() || preview.is_some() || publication.is_some() {
                 trace.step = "history-seal";
-                tx.execute("UPDATE history_cache.local_content_history AS e SET metadata=json_set(metadata,'$.sealed',json('true'))
-            WHERE document_id IN (SELECT cache_id FROM temp.history_documents) AND sequence=(
-            SELECT MAX(sequence) FROM history_cache.local_content_history WHERE document_id=e.document_id)
-            AND json_extract(metadata,'$.kind')='edit' AND json_extract(metadata,'$.sealed') IS NOT 1
-            AND (?1 OR EXISTS(SELECT 1 FROM content_history_versions v JOIN temp.history_documents d USING(document_id)
-              WHERE d.cache_id=e.document_id AND v.sequence=?2 AND json_extract(v.metadata,'$.operationId')=e.operation_id))",params![document.is_none()||publication.is_some(),preview])?;
+                // 同步起点可能在编辑之后到达，按主库实际封口的操作对账，不能只看缓存尾行。
+                tx.execute(
+                    "UPDATE history_cache.local_content_history AS e
+                     SET metadata=json_set(metadata,'$.sealed',json('true'))
+                     WHERE document_id IN (SELECT cache_id FROM temp.history_documents)
+                       AND json_extract(metadata,'$.kind')='edit' AND json_extract(metadata,'$.sealed') IS NOT 1
+                       AND EXISTS(SELECT 1 FROM temp.history_documents d JOIN content_history_versions v USING(document_id)
+                         WHERE d.cache_id=e.document_id AND (?1 IS NULL OR v.sequence=?1)
+                           AND v.version_key IN ('op:'||coalesce(json_extract(e.metadata,'$.groupOperationId'),e.operation_id),'revision:'||e.operation_id)
+                           AND json_extract(v.metadata,'$.operationId')=e.operation_id
+                           AND v.metadata=json_set(e.metadata,'$.sealed',json('true')))",
+                    [preview],
+                )?;
             }
             if let Some(payload) = publication {
                 trace.step = "history-receipt";
@@ -215,6 +223,33 @@ fn capture_inner(
         }
         (Ok(prepared), Ok(())) => Ok(prepared),
     }
+}
+
+// 只为尚未归档的旧起点补原件摘要，已发布的稳定键和元数据保持不变。
+fn bind_pending_baselines(tx: &Connection) -> rusqlite::Result<()> {
+    use sha2::{Digest, Sha256};
+    let ids = tx.prepare(
+        "SELECT e.rowid FROM temp.history_documents d
+         JOIN history_cache.local_content_history e ON e.document_id=d.cache_id
+         WHERE e.sequence=e.checkpoint AND json_extract(e.metadata,'$.kind')='baseline'
+           AND json_extract(e.metadata,'$.stateHash') IS NULL
+           AND EXISTS(SELECT 1 FROM history_cache.local_content_history n
+             WHERE n.document_id=e.document_id AND n.sequence=e.sequence+1 AND json_extract(n.metadata,'$.kind')!='baseline')
+           AND NOT EXISTS(SELECT 1 FROM content_history_versions v WHERE v.document_id=d.document_id
+             AND (v.version_key='observed-mobile-base:'||json_array(e.document_id,e.baseline_id,e.metadata)
+               OR (v.version_key='mobile-base:'||e.baseline_id AND v.metadata=e.metadata)))"
+    )?.query_map([], |row|row.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut read =
+        tx.prepare("SELECT state FROM history_cache.local_content_history WHERE rowid=?")?;
+    let mut bind=tx.prepare("UPDATE history_cache.local_content_history SET metadata=json_set(metadata,'$.stateHash',?) WHERE rowid=?")?;
+    for id in ids {
+        let state: Vec<u8> = read.query_row([id], |row| row.get(0))?;
+        bind.execute(params![format!("{:x}", Sha256::digest(state)), id])?;
+    }
+    Ok(())
 }
 
 fn selected_documents(conn: &Connection) -> rusqlite::Result<Vec<String>> {

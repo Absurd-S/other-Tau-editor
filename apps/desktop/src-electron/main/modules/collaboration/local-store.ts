@@ -27,7 +27,13 @@ export class CollaborationLocalStore {
       if (this.db.open) this.db.close();
       throw failure;
     }
-    this.history = sqliteDocumentHistory(this.db);
+    this.history = sqliteDocumentHistory(this.db, (id, checkpoint) => {
+      const budget = this.get<{ checkpoint: number; versions: number } | null>(
+        `history-predecessor:${id}`,
+        null
+      );
+      return budget?.checkpoint === checkpoint ? budget.versions : 0;
+    });
   }
   get<T>(key: string, fallback: T): T {
     const row = this.db.prepare("SELECT value FROM settings WHERE key=?").get(key) as

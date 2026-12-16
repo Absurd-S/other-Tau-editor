@@ -80,15 +80,20 @@ export function* mobileReplicaHistoryVersions(
     operation_id: string;
     baseline_id: string;
     metadata: string;
-  }>)
+  }>) {
+    const { stateHash } = JSON.parse(row.metadata) as { stateHash?: string };
     yield {
       cache: row.document_id,
       sequence: row.sequence,
       operation: row.operation_id,
       metadata: row.metadata,
       baselineKeys: [
+        ...(stateHash
+          ? [`observed-base:${JSON.stringify([row.document_id, stateHash, row.metadata])}`]
+          : []),
         `observed-mobile-base:${JSON.stringify([row.document_id, row.baseline_id, row.metadata])}`,
         `mobile-base:${row.baseline_id}`,
       ],
     };
+  }
 }

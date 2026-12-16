@@ -134,6 +134,7 @@ const steps = [
   "collection-control",
   "frame-page",
   "refresh",
+  "editor-refresh",
   "replay",
   "intake",
   "before-write",

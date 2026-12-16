@@ -2,6 +2,36 @@
 pub(crate) mod capture;
 #[path = "../../../apps/mobile/src-tauri/src/database/replica_diagnostics.rs"]
 mod replica_diagnostics;
+// 独立进程只传完整 SQLite 映像，没有 Tauri 宿主的页回执缓存。
+mod replica_snapshot {
+    pub(crate) mod receipt {
+        use rusqlite::Connection;
+
+        pub(crate) enum FirstCommit {}
+        impl FirstCommit {
+            pub(crate) fn pin(_: &Connection, _: &str) -> Option<Self> {
+                None
+            }
+            pub(crate) fn committed(self, _: &Connection, _: &str) -> Option<()> {
+                match self {}
+            }
+        }
+
+        pub(crate) mod tail {
+            use rusqlite::Connection;
+
+            pub(crate) enum Pending {}
+            pub(crate) fn pin(_: &Connection, _: &str) -> Option<Pending> {
+                None
+            }
+            impl Pending {
+                pub(crate) fn committed(self, _: &Connection, _: i64, _: &str) -> Option<()> {
+                    match self {}
+                }
+            }
+        }
+    }
+}
 mod history_preparation {
     pub struct HistoryPreparationPayload {
         pub expected_generation: String,

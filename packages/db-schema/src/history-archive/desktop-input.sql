@@ -1,8 +1,10 @@
+CREATE TEMP TABLE history_predecessor(document_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, version_key TEXT NOT NULL);
 CREATE TEMP VIEW history_raw AS
 SELECT d.document_id, e.sequence, e.checkpoint, e.metadata, e.document_id AS native_id,
-  CASE WHEN json_extract(e.metadata,'$.kind')='baseline' THEN 'observed-base:'||json_array(e.document_id,e.revision,e.metadata) ELSE 'op:'||COALESCE(json_extract(e.metadata,'$.groupOperationId'),e.operation_id) END AS native_key,
+  CASE WHEN json_extract(e.metadata,'$.kind')='baseline' THEN COALESCE(p.version_key,'observed-base:'||json_array(e.document_id,e.revision,e.metadata)) ELSE 'op:'||COALESCE(json_extract(e.metadata,'$.groupOperationId'),e.operation_id) END AS native_key,
   CASE WHEN json_extract(e.metadata,'$.kind')='baseline' THEN 'base:'||e.revision END AS legacy_key
-FROM temp.history_documents d JOIN history_cache.document_history_entries e ON e.document_id=d.cache_id;
+FROM temp.history_documents d JOIN history_cache.document_history_entries e ON e.document_id=d.cache_id
+LEFT JOIN temp.history_predecessor p ON p.document_id=d.document_id AND p.sequence=e.sequence;
 CREATE TEMP VIEW history_payload AS
 SELECT n.document_id,n.sequence,
   (SELECT CASE WHEN min(part)=0 AND count(*)=max(part)+1 THEN CAST(group_concat(state,X'') AS BLOB) END FROM (

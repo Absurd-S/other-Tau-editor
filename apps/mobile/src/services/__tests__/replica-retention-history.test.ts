@@ -92,6 +92,44 @@ it("原生缓存的基线观察与已归档操作不阻止回收，未归档编�
       .prepare("INSERT INTO content_history_versions VALUES(?,'document','op:first',?)")
       .run(id("op:first"), edited);
     expect(inspect()).toEqual({ complete: true, identities: [] });
+    // 初始起点后直接收到同步起点，前者未被引用，归档不会为它建立主库版本。
+    cache.db.exec("SAVEPOINT consecutive");
+    try {
+      const remote = JSON.stringify({
+        kind: "baseline",
+        operationId: "baseline:1",
+        time: 2,
+        source: "replica",
+      });
+      const key = `observed-mobile-base:${JSON.stringify([cacheId, "base", remote])}`;
+      cache.db.exec("UPDATE local_content_history SET sequence=2,checkpoint=1 WHERE sequence=1");
+      cache.db
+        .prepare("INSERT INTO local_content_history VALUES(?,1,'base',1,?,'baseline:1',?)")
+        .run(cacheId, Y.encodeStateAsUpdate(doc), remote);
+      main.db
+        .prepare(
+          "UPDATE content_history_versions SET id=?,version_key=?,metadata=? WHERE version_key=?"
+        )
+        .run(id(key), key, remote, observed);
+      expect(inspect()).toEqual({ complete: true, identities: [] });
+      // 显式撤销目标即使不是紧邻前驱，也不能作为无引用起点跳过。
+      const action = JSON.stringify({ kind: "restore", operationId: "first", target: 0, time: 2 });
+      cache.db.prepare("UPDATE local_content_history SET metadata=? WHERE sequence=2").run(action);
+      main.db
+        .prepare("UPDATE content_history_versions SET metadata=? WHERE version_key='op:first'")
+        .run(action);
+      expect(inspect().identities).toContain(id("old"));
+      main.db
+        .prepare("UPDATE content_history_versions SET metadata=? WHERE version_key='op:first'")
+        .run(edited);
+      main.db
+        .prepare(
+          "UPDATE content_history_versions SET id=?,version_key=?,metadata=? WHERE version_key=?"
+        )
+        .run(id(observed), observed, baseline, key);
+    } finally {
+      cache.db.exec("ROLLBACK TO consecutive; RELEASE consecutive");
+    }
     cache.db.exec(
       "UPDATE local_content_history SET metadata=json_remove(metadata,'$.sealed') WHERE sequence=1"
     );

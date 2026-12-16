@@ -58,6 +58,8 @@ export interface DocumentHistoryReader {
 
 type SqlValue = string | number | Uint8Array;
 export interface DocumentHistorySql {
+  /** 本机起点在归档时接续的前序增量条数。 */
+  inheritedVersions?(id: string, checkpoint: number): number;
   exec(sql: string, ...values: SqlValue[]): void;
   all<Row>(sql: string, ...values: SqlValue[]): Row[];
 }
@@ -344,10 +346,10 @@ export class DocumentHistoryStore {
     const reset = head?.revision !== write.previousRevision;
     const seed = reset ? write.before() : undefined;
     const checkpoint =
-      !reset &&
-      head &&
-      (sequence - head.checkpoint >= CHECKPOINT_INTERVAL ||
-        head.byte_count + write.update.byteLength >= CHECKPOINT_REPLAY_BYTES);
+      (reset ? 0 : head.byte_count) + write.update.byteLength >= CHECKPOINT_REPLAY_BYTES ||
+      (!reset &&
+        sequence - head.checkpoint + (this.sql.inheritedVersions?.(id, head.checkpoint) ?? 0) >=
+          CHECKPOINT_INTERVAL);
     const state = checkpoint ? write.after() : write.update;
     write.checkBytes?.(state.byteLength + (seed?.byteLength ?? 0) + 1024);
     if (seed) {

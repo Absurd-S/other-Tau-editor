@@ -20,6 +20,7 @@ import {
   ContentSaveSnapshot,
   normalizeContentStateRead,
 } from "../../services/content-document-state";
+import { refreshReplicaReaders } from "../../services/contentWriteCoordinator";
 import { useEditContent } from "../useEditContent";
 const native = localContentNative();
 import { ElementContractCatalog } from "../../../../../packages/plugins/src/editor-contracts";
@@ -360,7 +361,18 @@ it("后台接收合入原编辑器并保留光标、撤销和未保存输入，�
       writeContext: snapshot.context,
       count: 0,
     });
+    await document?.flush();
+    io.write.mockClear();
     loading.length = 0;
+    await act(async () => {
+      refreshReplicaReaders(snapshot.context);
+      await vi.waitFor(() => expect(Node.string(original)).toBe("本机原文远端"));
+      await document?.flush();
+    });
+    // 详情查询返回前已接收远端输入，不能把它算进上一次本机编辑。
+    expect(io.write.mock.calls.some(([write]) => write.history)).toBe(false);
+    const baseline = io.write.mock.calls.find(([write]) => write.replicaBaseline)?.[0]
+      .replicaBaseline;
     await act(async () => refresh?.());
     await vi.waitFor(() => expect(Node.string(original)).toBe("本机原文远端"));
     expect(editor).toBe(original);
@@ -369,6 +381,22 @@ it("后台接收合入原编辑器并保留光标、撤销和未保存输入，�
     expect(loading.every(value => !value)).toBe(true);
     await act(async () => original.undo());
     expect(Node.string(original)).toBe("原文远端");
+    await document?.flush();
+    const next = io.write.mock.calls.find(([write]) => write.history)?.[0];
+    expect(next.history.mergeInto).toBeUndefined();
+    const reopened = new Y.Doc({ gc: false });
+    try {
+      Y.applyUpdate(reopened, base64ToBytes(baseline));
+      Y.applyUpdate(reopened, base64ToBytes(next.state));
+      const replay = new NodeTree(reopened);
+      try {
+        expect(Node.string(replay.read()[0] as Descendant)).toBe("原文远端");
+      } finally {
+        replay.dispose();
+      }
+    } finally {
+      reopened.destroy();
+    }
   } finally {
     peer.destroy();
   }
@@ -672,3 +700,167 @@ it("嵌套页面和面板分别隐藏时保留同一文档，恢复后仍可撤�
   await act(async () => previous.undo());
   expect(Node.string(previous)).toBe("原文");
 });
+
+it
+  .runIf(Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN))
+  .each(["后台旧视图先接收", "只读接收后恢复可写", "返回旧视图后生成完整检查点"])(
+  "%s时，下一笔输入可从原生缓存和最近历史起点分别恢复",
+  async scenario => {
+    const { nativeCachePort } =
+      await import("../../services/__tests__/cache-recovery.native-ports");
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const { DatabaseSync } = await import("node:sqlite");
+    const dir = mkdtempSync(join(tmpdir(), "tau-view-replay-"));
+    const port = nativeCachePort(dir);
+    io.read.mockImplementation(id => port.request({ action: "cache", id }));
+    io.write.mockImplementation((payload, snapshot) =>
+      port.request({ action: snapshot ? "snapshot" : "append", payload })
+    );
+    const peer = new Y.Doc({ gc: false });
+    let setWritable: ((value: boolean) => void) | undefined;
+    function Switchable() {
+      const [enabled, setEnabled] = useState(true);
+      setWritable = setEnabled;
+      document = useLocalContentDocument({
+        contentId: 7,
+        content: metadata.content,
+        metadata,
+        version: 1,
+        kit,
+        canWrite: () => enabled,
+        onChange: () => undefined,
+      });
+      return document ? (
+        <Editor
+          kit={kit}
+          document={document}
+          readonly={!enabled}
+          onInit={value => {
+            editor = value as NodeTreeEditor;
+          }}
+        />
+      ) : null;
+    }
+    try {
+      const concurrent = scenario !== "只读接收后恢复可写";
+      await mount(concurrent);
+      const first = document,
+        old = editor;
+      if (concurrent) metadata = await native.load(7);
+      definePage({
+        key: "other",
+        params: {},
+        component: Switchable,
+        transition: { preset: "none", enterMs: 0, exitMs: 0 },
+      });
+      await push("other");
+      await vi.waitFor(() => {
+        if (!editor?.nodeTree || editor === old || !document?.checkpoint)
+          throw new Error("编辑器未就绪");
+      });
+      const head = await native.load(7),
+        base = await native.read(head);
+      if (!base || !document || !editor) throw new Error("缺少编辑器检查点");
+      Y.applyUpdate(peer, base64ToBytes(base.state));
+      const tree = new NodeTree(peer);
+      try {
+        tree.insertText("p", 2, "乙", {});
+      } finally {
+        tree.dispose();
+      }
+      if (concurrent) {
+        const active = editor;
+        await act(async () => {
+          Transforms.insertText(active, "甲", { at: { path: [0, 0], offset: 0 } });
+          await document?.flush();
+        });
+      } else {
+        await act(async () => setWritable?.(false));
+        await vi.waitFor(() => expect(document?.readonly).toBe(true));
+      }
+      const snapshot = ContentSaveSnapshot.capture(
+        peer,
+        head,
+        { database: "", generation: "", version: 0 },
+        { base }
+      );
+      metadata = await native.save({
+        ...(await snapshot.prepare()),
+        snapshot,
+        writeContext: snapshot.context,
+        count: 0,
+      });
+      const before = concurrent ? "甲原文乙" : "原文乙";
+      io.write.mockClear();
+      await act(async () => refreshReplicaReaders(snapshot.context));
+      await vi.waitFor(() => expect(editor && Node.string(editor)).toBe(before));
+      await first?.flush();
+      await document.flush();
+      if (!concurrent) {
+        expect(io.write.mock.calls).toHaveLength(0);
+        await act(async () => setWritable?.(true));
+        await vi.waitFor(() => {
+          expect(document?.readonly).toBe(false);
+          expect(editor && Node.string(editor)).toBe(before);
+        });
+      }
+      let suffix = "";
+      if (scenario === "返回旧视图后生成完整检查点") {
+        if (!old || !first) throw new Error("旧页面未保留");
+        await back("home");
+        // 旧视图没有“甲”，但原生缓存里已有该输入。完整检查点也必须包含它。
+        suffix = "丁".repeat(350000);
+        await act(async () => {
+          Transforms.insertText(old, suffix, { at: { path: [0, 0], offset: 3 } });
+          await first.flush();
+        });
+        expect(io.write.mock.calls.some(([p]) => p.history?.checkpoint)).toBe(true);
+        const previous = editor;
+        await push("other");
+        await vi.waitFor(() => {
+          if (!editor?.nodeTree || editor === previous || !document?.checkpoint)
+            throw new Error("正文尚未重开");
+        });
+      }
+      const active = editor;
+      await act(async () => {
+        Transforms.insertText(active, "丙", { at: { path: [0, 0], offset: concurrent ? 1 : 3 } });
+        await document?.flush();
+      });
+      const expected = concurrent ? "甲丙原文乙" + suffix : "原文乙丙";
+      expect(Node.string(active)).toBe(expected);
+      const db = new DatabaseSync(join(dir, "collaboration.db"), { readOnly: true });
+      try {
+        for (const sql of [
+          "SELECT state FROM sessions UNION ALL SELECT state FROM (SELECT state FROM updates ORDER BY id)",
+          "SELECT state FROM local_content_history WHERE sequence >= (SELECT MAX(checkpoint) FROM local_content_history) ORDER BY sequence",
+        ]) {
+          const doc = new Y.Doc({ gc: false });
+          try {
+            for (const row of db.prepare(sql).all())
+              Y.applyUpdate(doc, new Uint8Array(row.state as Uint8Array));
+            expect(doc.store.pendingStructs).toBeNull();
+            expect(doc.store.pendingDs).toBeNull();
+            const reopened = new NodeTree(doc);
+            try {
+              expect(Node.string(reopened.read()[0] as Descendant)).toBe(expected);
+            } finally {
+              reopened.dispose();
+            }
+          } finally {
+            doc.destroy();
+          }
+        }
+      } finally {
+        db.close();
+      }
+    } finally {
+      peer.destroy();
+      await act(async () => root.unmount());
+      await port.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+);

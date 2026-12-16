@@ -287,6 +287,9 @@ it("等候存储要求补写快照时，固定版本不包含下一笔输入", a
     await vi.waitFor(() => expect(io.tree).not.toBeNull());
     const tree = io.tree;
     if (!tree || !model) throw new Error("正文尚未打开");
+    const seed = io.write.mock.calls.find(([, snapshot]) => snapshot)?.[0];
+    if (!seed) throw new Error("缺少缓存快照");
+    io.read.mockResolvedValue({ ...seed, updates: [], revision: "saved" });
     io.write
       .mockImplementationOnce(
         () =>

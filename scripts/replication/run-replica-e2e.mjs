@@ -61,7 +61,7 @@ await build({
     "@tau/db-schema": join(root, "packages/db-schema"),
     "@tau/collaboration": join(root, "packages/collaboration"),
   },
-  external: ["better-sqlite3", "ws"],
+  external: ["better-sqlite3", "ws", "electron-log", "electron"],
   plugins: [
     {
       name: "raw-sql",

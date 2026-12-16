@@ -15,8 +15,12 @@ import { ContentDocumentIntents } from "../tables/content-document-intents";
 
 const revision = (state: Uint8Array) => createHash("sha256").update(state).digest("hex");
 
-export function sqliteDocumentHistory(db: Database.Database): DocumentHistoryStore {
+export function sqliteDocumentHistory(
+  db: Database.Database,
+  inheritedVersions?: (id: string, checkpoint: number) => number
+): DocumentHistoryStore {
   return new DocumentHistoryStore({
+    inheritedVersions,
     exec: (sql, ...values) => {
       db.prepare(sql).run(...values);
     },

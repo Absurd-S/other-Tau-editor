@@ -122,7 +122,7 @@ it.runIf(process.env.TAU_MOBILE_HISTORY_PREVIEW_PRESSURE === "1")(
                   cache.prepare("SELECT metadata FROM sessions WHERE id=?").pluck().get(cacheId)
                 )
               );
-            const payload = (state: string, checkpoint?: string) => ({
+            const payload = (state: string) => ({
               documentId: cacheId,
               metadata,
               resources: [],
@@ -133,7 +133,6 @@ it.runIf(process.env.TAU_MOBILE_HISTORY_PREVIEW_PRESSURE === "1")(
                 targetVersion: version.versionKey,
                 targetOperationId: version.entry.operationId,
                 resourceProofs: [proof],
-                checkpoint,
                 strictGroup: true,
               },
             });
@@ -143,8 +142,7 @@ it.runIf(process.env.TAU_MOBILE_HISTORY_PREVIEW_PRESSURE === "1")(
                 commitLocalHistoryUpdate(doc, update, {
                   check: () => undefined,
                   origin: "history",
-                  write: (state, checkpoint) =>
-                    port.request({ action: "historyWrite", payload: payload(state, checkpoint) }),
+                  write: state => port.request({ action: "historyWrite", payload: payload(state) }),
                 })
               ).rejects.toThrow("native historical write fault");
               await port.request({ action: "resumeCache" });
@@ -166,8 +164,7 @@ it.runIf(process.env.TAU_MOBILE_HISTORY_PREVIEW_PRESSURE === "1")(
                 commitLocalHistoryUpdate(doc, update, {
                   check: () => undefined,
                   origin: "history",
-                  write: (state, checkpoint) =>
-                    port.request({ action: "historyWrite", payload: payload(state, checkpoint) }),
+                  write: state => port.request({ action: "historyWrite", payload: payload(state) }),
                 })
               ).rejects.toThrow("依据已变化");
               db.prepare("UPDATE content_history_versions SET metadata=? WHERE id=?").run(
@@ -178,10 +175,10 @@ it.runIf(process.env.TAU_MOBILE_HISTORY_PREVIEW_PRESSURE === "1")(
               races++;
             }
             let lost = round % 5 === 2;
-            const write = async (state: string, checkpoint?: string) => {
+            const write = async (state: string) => {
               const reply = await port.request({
                 action: "historyWrite",
-                payload: payload(state, checkpoint),
+                payload: payload(state),
               });
               if (lost) {
                 lost = false;
@@ -198,7 +195,7 @@ it.runIf(process.env.TAU_MOBILE_HISTORY_PREVIEW_PRESSURE === "1")(
                 await expect(
                   port.request({ action: "version", scope, sequence })
                 ).rejects.toThrow();
-                const attempted = payload(state, checkpoint);
+                const attempted = payload(state);
                 await expect(
                   port.request({
                     action: "historyWrite",

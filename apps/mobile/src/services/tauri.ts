@@ -2536,6 +2536,7 @@ export function collabWriteCache(
     state: string;
     expectedRevision?: string;
     confirmedDrafts?: CachedInputDraft[];
+    replicaBaseline?: string;
     history?: {
       operationId: string;
       checkpoint?: string;

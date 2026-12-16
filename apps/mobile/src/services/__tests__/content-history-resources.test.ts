@@ -357,3 +357,50 @@ it("归档等待期间换库后不读取或提交旧库资源依据", async () =
     )
   ).rejects.toThrow("DATABASE_REPLACED");
 });
+
+it("旧会话正文沿移动端归档的同步起点回放，并拒绝篡改的原件摘要", async () => {
+  const f = await sample(`local:${"a".repeat(64)}`);
+  const { DatabaseSync } = await import("node:sqlite");
+  const { readFileSync } = await import("node:fs");
+  const db = new DatabaseSync(":memory:");
+  try {
+    const edit = f.candidate.chain[1];
+    if (!edit) throw new Error("缺少编辑历史");
+    db.exec(`ATTACH ':memory:' AS history_cache;
+      CREATE TEMP TABLE history_documents(document_id,cache_id);
+      INSERT INTO history_documents VALUES('doc','["library","doc"]');
+      CREATE TABLE history_cache.local_content_history(document_id,sequence,operation_id,baseline_id,checkpoint,metadata,state);`);
+    const insert = db.prepare(
+      "INSERT INTO history_cache.local_content_history VALUES(?,0,'baseline:0','baseline',0,?,?)"
+    );
+    const cache = JSON.stringify(["library", "doc"]);
+    db.exec(readFileSync("../../packages/db-schema/src/history-archive/mobile-input.sql", "utf8"));
+    const replay = async (stateHash: string) => {
+      db.exec("DELETE FROM history_cache.local_content_history");
+      insert.run(
+        cache,
+        JSON.stringify({ kind: "baseline", source: "replica", stateHash }),
+        f.state
+      );
+      const row = db.prepare("SELECT native_key,metadata FROM history_raw").get();
+      if (!row || typeof row.native_key !== "string" || typeof row.metadata !== "string")
+        throw new Error("归档缺少起点");
+      const [baseline] = f.candidate.chain;
+      const id = JSON.stringify(["doc", row.native_key]);
+      return calculateHistoryResourceCandidate(
+        {
+          ...f.candidate,
+          chain: [
+            { ...baseline, id, metadata: row.metadata, version_key: row.native_key },
+            { ...edit, previous_id: id },
+          ],
+        },
+        () => undefined
+      );
+    };
+    expect((await replay(digest(f.state))).value.stateHash).toBe(digest(f.after));
+    await expect(replay(digest(f.after))).rejects.toThrow("回放无效");
+  } finally {
+    db.close();
+  }
+});

@@ -1,6 +1,6 @@
 import type {
   LogicalRow,
-  ReplicaEvent,
+  ReplicaReferenceInput,
   ReplicationProfile,
   RowReference,
   SqlValue,
@@ -355,7 +355,7 @@ export class ReplicaRows {
     };
   }
   relevant(
-    events: readonly ReplicaEvent[],
+    events: readonly ReplicaReferenceInput[],
     previousRows: Iterable<LogicalRow> = [],
     admissions?: CodecRowAdmissions,
     verifiedAppend = false,

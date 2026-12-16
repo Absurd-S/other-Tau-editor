@@ -11,7 +11,11 @@ import { localContentHistoryId } from "../collaboration/session-identity";
 import type Database from "better-sqlite3";
 import type { ContentDocumentState } from "../tables/content-document-state";
 import { ContentDocumentStateTable } from "../tables/content-document-state";
-import { captureLibraryHistory, historyCheckpointCurrent } from "./library-history";
+import {
+  captureLibraryHistory,
+  historyCheckpointCurrent,
+  historyCachePrefix,
+} from "./library-history";
 import { HistoryResourceSets } from "./history-resources";
 import databaseModule from "../database";
 
@@ -25,8 +29,16 @@ export async function prepareContentHistory(
   checkpoint: ContentDocumentState,
   checkActivation?: () => void
 ): Promise<boolean> {
-  const current = ContentDocumentStateTable.restore(checkpoint),
-    cached = runtime.store.load(session.info.id);
+  const history = db
+    .prepare("SELECT json_array(source_id,?) FROM library_identity WHERE id=1")
+    .pluck()
+    .get(documentId);
+  if (typeof history !== "string") return false;
+  const { cachePrefix, cached } = runtime.store.db.transaction(() => ({
+    cachePrefix: historyCachePrefix(runtime.store.db, session.info.id, history),
+    cached: runtime.store.load(session.info.id),
+  }))();
+  const current = ContentDocumentStateTable.restore(checkpoint);
   try {
     const before = Y.encodeStateAsUpdate(current);
     Y.applyUpdate(current, Y.encodeStateAsUpdate(cached.doc));
@@ -41,11 +53,13 @@ export async function prepareContentHistory(
     const evidence = captureLibraryHistory(db, runtime.store, documentId, false, undefined, {
       contentId,
       stateHash: checkpoint.hash,
+      cachePrefix,
       legacyBaseline:
         identity.documentId !== documentId && /^local:[a-f0-9]{64}$/.test(identity.documentId)
           ? checkpoint.state
           : undefined,
     });
+    if (evidence.pending) return false;
     activationDiagnostics()?.at("history-inventory", evidence);
     const resources = new HistoryResourceSets(db);
     if (!checkActivation)
@@ -131,6 +145,8 @@ export async function prepareInstalledHistory(
     doc.destroy();
   }
   check();
+  if (!history) return;
+  const cachePrefix = historyCachePrefix(runtime.store.db, id, history);
   const current = source.head();
   if (
     current?.librarySourceId !== head.librarySourceId ||
@@ -143,10 +159,12 @@ export async function prepareInstalledHistory(
     source.checkpoint()?.hash !== checkpoint.hash
   )
     return;
-  captureLibraryHistory(db, runtime.store, documentId, false, undefined, {
+  const evidence = captureLibraryHistory(db, runtime.store, documentId, false, undefined, {
     contentId,
     stateHash: checkpoint.hash,
+    cachePrefix,
   });
+  if (evidence.pending) return { status: "pending", contentId };
   const pending =
     databaseModule.replicaIncludes(name, "content_history_resources") &&
     !new HistoryResourceSets(db).prepare(documentId);

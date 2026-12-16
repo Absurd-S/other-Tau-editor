@@ -7,7 +7,7 @@ export async function commitLocalHistoryUpdate(
   update: Uint8Array,
   access: {
     check(): void;
-    write(update: string, checkpoint: string | undefined, candidate: Y.Doc): Promise<unknown>;
+    write(update: string, candidate: Y.Doc): Promise<unknown>;
     origin: unknown;
   }
 ) {
@@ -20,14 +20,7 @@ export async function commitLocalHistoryUpdate(
       allowLocalResources: true,
     });
     access.check();
-    const raw = bytesToBase64(update);
-    try {
-      await access.write(raw, undefined, candidate);
-    } catch (error) {
-      if (!String(error).includes("HISTORY_CHECKPOINT_REQUIRED")) throw error;
-      access.check();
-      await access.write(raw, bytesToBase64(Y.encodeStateAsUpdate(candidate)), candidate);
-    }
+    await access.write(bytesToBase64(update), candidate);
     access.check();
     Y.applyUpdate(doc, update, access.origin);
   } finally {

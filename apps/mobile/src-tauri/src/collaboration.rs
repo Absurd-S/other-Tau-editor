@@ -830,6 +830,7 @@ pub struct SessionCacheWrite {
     state: String,
     expected_revision: Option<String>,
     history: Option<crate::content_history::ContentHistoryWrite>,
+    replica_baseline: Option<String>,
 }
 fn cache_bytes(input: &SessionCacheWrite) -> Result<Vec<u8>, String> {
     use base64::Engine;
@@ -1012,10 +1013,14 @@ fn write_cache_snapshot_inner(
     draft_revision: Option<&str>,
 ) -> Result<String, String> {
     let bytes = cache_bytes(&payload)?;
+    if payload.replica_baseline.is_some() {
+        return Err("同步历史基线必须与增量共同提交".into());
+    }
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    if cache_baseline(&tx, &payload)?
+    let existing_session = cache_baseline(&tx, &payload)?;
+    if existing_session
         && payload.expected_revision.as_deref()
             != Some(cache_revision(&tx, &payload.document_id)?.as_str())
     {
@@ -1035,7 +1040,15 @@ fn write_cache_snapshot_inner(
     )
     .map_err(|e| e.to_string())?;
     confirm_input_drafts(&tx, &payload)?;
-    crate::content_history::record(&tx, &payload.metadata, &bytes, true, None)?;
+    // 压缩沿用原历史；草稿接纳会另写恢复版本，普通离线增量则需要完整起点。
+    let reuse_history_head =
+        existing_session && (!recovery || adoption.is_some_and(|plan| plan.recovered_input));
+    crate::content_history::record_session_snapshot(
+        &tx,
+        &payload.metadata,
+        &bytes,
+        reuse_history_head,
+    )?;
     if let Some(adoption) = adoption {
         cache_adoption::commit(&tx, &payload.metadata, &bytes, adoption)?;
     }
@@ -1109,11 +1122,46 @@ pub(crate) fn write_cache_update(
     payload: SessionCacheWrite,
 ) -> Result<String, String> {
     let bytes = cache_bytes(&payload)?;
+    let baseline = payload
+        .replica_baseline
+        .as_ref()
+        .map(|encoded| {
+            use base64::Engine;
+            if bytes.is_empty()
+                || payload.history.is_some()
+                || payload.metadata["mode"] != "local"
+                || encoded.len() > 12 * 1024 * 1024
+            {
+                return Err("同步历史基线参数无效".to_string());
+            }
+            let state = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|e| e.to_string())?;
+            if state.is_empty() || state.len() > 8 * 1024 * 1024 {
+                return Err("同步历史基线大小无效".to_string());
+            }
+            Ok(state)
+        })
+        .transpose()?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     if !cache_baseline(&tx, &payload)? {
         return Err("COLLAB_CACHE_MISSING: 本机快照尚未建立".into());
+    }
+    // 同一远端增量可能从不同视图到达，起点只能绑定生成它的耐久前缀。
+    if let Some(expected) = &payload.expected_revision {
+        if &cache_revision(&tx, &payload.document_id)? != expected {
+            return Err("COLLAB_CACHE_CONFLICT: 本机缓存已变化".into());
+        }
+    } else if baseline.is_some()
+        || (payload.metadata["mode"] == "local"
+            && payload
+                .history
+                .as_ref()
+                .is_some_and(|write| write.has_checkpoint()))
+    {
+        return Err("COLLAB_CACHE_CONFLICT: 完整历史状态缺少缓存修订".into());
     }
     if !bytes.is_empty() {
         let appended = tx
@@ -1127,13 +1175,17 @@ pub(crate) fn write_cache_update(
             )
             .map_err(|e| e.to_string())?;
         if appended != 0 {
-            crate::content_history::record(
-                &tx,
-                &payload.metadata,
-                &bytes,
-                false,
-                payload.history.as_ref(),
-            )?;
+            if let Some(state) = baseline {
+                crate::content_history::record_replica_baseline(&tx, &payload.metadata, &state)?;
+            } else {
+                crate::content_history::record(
+                    &tx,
+                    &payload.metadata,
+                    &bytes,
+                    false,
+                    payload.history.as_ref(),
+                )?;
+            }
         }
     }
     let metadata = cache_metadata(&tx, &payload)?;
@@ -1240,6 +1292,7 @@ mod cache_tests {
             state: base64::engine::general_purpose::STANDARD.encode(bytes),
             expected_revision: expected,
             history: None,
+            replica_baseline: None,
         }
     }
     #[test]
@@ -1478,6 +1531,50 @@ mod cache_tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(archive, vec![vec![1], vec![2]]);
+    }
+    #[test]
+    fn replica_updates_preserve_edits_and_only_seed_the_next_local_history() {
+        let mut db = database();
+        let local = |value, baseline: Option<&[u8]>| {
+            let mut input = payload(&[value], None);
+            input.metadata["mode"] = json!("local");
+            input.metadata["source"] =
+                json!({"librarySourceId":"library","contentDocumentId":"body"});
+            input.replica_baseline =
+                baseline.map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
+            input
+        };
+        let start = write_cache_snapshot(&mut db, local(1, None)).unwrap();
+        let revision = write_cache_update(&mut db, local(2, None)).unwrap();
+        let mut stale = local(3, Some(&[1, 3]));
+        stale.expected_revision = Some(start);
+        assert!(write_cache_update(&mut db, stale)
+            .unwrap_err()
+            .starts_with("COLLAB_CACHE_CONFLICT"));
+        assert_eq!(cache_revision(&db, "doc").unwrap(), revision);
+        let mut append = |value, state: Option<&[u8]>| {
+            let mut update = local(value, state);
+            update.expected_revision = Some(cache_revision(&db, "doc").unwrap());
+            write_cache_update(&mut db, update).unwrap();
+        };
+        append(3, Some(&[1, 2, 3]));
+        append(4, Some(&[1, 2, 3, 4]));
+        append(5, None);
+        append(4, Some(&[1, 2, 3, 4]));
+        append(6, Some(&[1, 2, 3, 4, 5, 6]));
+        let rows = db.prepare("SELECT json_extract(metadata,'$.kind'),state,checkpoint FROM local_content_history ORDER BY sequence").unwrap()
+            .query_map([],|row| Ok((row.get::<_,String>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,i64>(2)?))).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("baseline".into(), vec![1], 0),
+                ("edit".into(), vec![2], 0),
+                ("baseline".into(), vec![1, 2, 3, 4], 2),
+                ("edit".into(), vec![5], 2),
+                ("baseline".into(), vec![1, 2, 3, 4, 5, 6], 4),
+            ]
+        );
     }
     #[test]
     fn local_history_merges_into_expected_unsealed_head_and_appends_otherwise() {

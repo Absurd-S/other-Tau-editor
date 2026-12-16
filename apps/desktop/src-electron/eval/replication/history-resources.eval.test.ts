@@ -78,14 +78,21 @@ import {
   validateNoteConnection,
 } from "../../main/modules/database-replication/content-validation";
 import { ContentDocumentTable } from "../../main/modules/tables/content-document";
+import {
+  desktopCacheHistoryVersions,
+  readContentCacheHistoryRoots,
+} from "@tau/database-replication/main/content-cache-roots";
+import { SqliteNodeSessionJournal } from "../../main/modules/content-runtime/sqlite-node-session-journal";
 import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
 import { tmpdir } from "node:os";
 import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
 import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
 import {
   captureLibraryHistory,
+  historyCachePrefix,
   LibraryHistory,
 } from "../../main/modules/content-runtime/library-history";
+import historyPolicy from "@tau/db-schema/document-history-policy.json";
 import { compressHistoryPayload } from "../../main/modules/history-payload";
 import {
   retainDocumentHistory,
@@ -112,6 +119,298 @@ const { peer, create, documentId, localContent, hash } = contentResourceFixture(
   cleanup,
   true
 );
+it.each(["换端立即超限", "换端后继续写入超限", "核验后缓存变化", "核验后正文追加"])(
+  "%s时保留独立回放起点，已封口的前序仍可回放",
+  async scenario => {
+    const db = new Database(":memory:");
+    const path = mkdtempSync(join(tmpdir(), "replica-history-budget-"));
+    const first = new CollaborationLocalStore(join(path, "first"));
+    const next = new CollaborationLocalStore(join(path, "next"));
+    ensureMainSchema(db);
+    validateNoteConnection(db, false);
+    const scope = JSON.stringify([
+      db.prepare("SELECT source_id FROM library_identity").pluck().get(),
+      "doc",
+    ]);
+    db.exec(`INSERT INTO contents(id,create_time,update_time) VALUES(42,10,20);
+      INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision) VALUES(42,'doc',4,'[]','rev')`);
+    const doc = await createTestDocument(
+      {
+        title: "",
+        bannerBg: "",
+        bannerPosition: "center",
+        content: [{ type: "paragraph", collabId: "p", children: [{ text: "正文" }] }],
+      },
+      { documentId: "doc", baselineId: "initial", epoch: 0 }
+    );
+    const tree = new NodeTree(doc);
+    const append = (cache: CollaborationLocalStore, operationId: string, value: string) => {
+      const before = Y.encodeStateAsUpdate(doc),
+        vector = Y.encodeStateVector(doc);
+      tree.insertText("p", 2, value, null);
+      const after = Y.encodeStateAsUpdate(doc);
+      cache.history.append(scope, {
+        operationId,
+        actor: { actorId: "user", actorName: "user" },
+        previousRevision: hash(before),
+        revision: hash(after),
+        before: () => before,
+        after: () => after,
+        update: Y.encodeStateAsUpdate(doc, vector),
+      });
+      db.prepare("INSERT OR REPLACE INTO content_document_states VALUES(42,'rev',?,?)").run(
+        hash(after),
+        after
+      );
+      const archive = () =>
+        captureLibraryHistory(db, cache, "doc", false, undefined, {
+          contentId: 42,
+          stateHash: hash(Y.encodeStateAsUpdate(doc)),
+          cachePrefix: historyCachePrefix(cache.db, "cache", scope),
+        });
+      const result = archive();
+      if (scenario === "核验后正文追加" && cache === next) {
+        expect(result.pending).toBe(true);
+        expect(
+          db
+            .prepare("SELECT state_hash FROM content_document_history_receipts WHERE content_id=42")
+            .pluck()
+            .get()
+        ).toBe(hash(before));
+        expect(
+          db
+            .prepare(
+              "SELECT version_key FROM content_history_versions WHERE version_key IN ('op:late','op:next')"
+            )
+            .all()
+        ).toEqual([]);
+        expect(cache.history.head(scope)?.revision).toBe(hash(Y.encodeStateAsUpdate(doc)));
+        const latest = Y.encodeStateAsUpdate(doc);
+        db.prepare(
+          "UPDATE content_document_states SET state_hash=?,state=? WHERE content_id=42"
+        ).run(hash(latest), latest);
+        expect(archive().pending).toBe(false);
+        expect(
+          db
+            .prepare("SELECT state_hash FROM content_document_history_receipts WHERE content_id=42")
+            .pluck()
+            .get()
+        ).toBe(hash(latest));
+      }
+      expect(new HistoryResourceSets(db).prepare("doc")).toBe(true);
+      return hash(after);
+    };
+    try {
+      const half = "a".repeat(Math.ceil(historyPolicy.checkpointReplayBytes / 2));
+      const original = append(first, "first", half);
+      const payload = db
+        .prepare("SELECT state FROM content_history_versions WHERE version_key='op:first'")
+        .pluck()
+        .get() as Buffer;
+      const compressed = await compressHistoryPayload(payload);
+      if (!compressed) throw new Error("前驱未压缩");
+      db.prepare(
+        "UPDATE content_history_versions SET payload_codec='gzip-v1',state=? WHERE version_key='op:first'"
+      ).run(compressed);
+      if (scenario === "核验后缓存变化" || scenario === "核验后正文追加") {
+        next.db
+          .prepare("INSERT INTO sessions(id,metadata,state,state_hash) VALUES('cache','{}',?,?)")
+          .run(Y.encodeStateAsUpdate(doc), original);
+        const verify = HistoryResourceSets.prototype.verify;
+        vi.spyOn(HistoryResourceSets.prototype, "verify").mockImplementationOnce(function (
+          this: HistoryResourceSets,
+          ...args
+        ) {
+          const result = verify.apply(this, args);
+          // 另一条连接在核验完成后提交，若仍持有两库写锁，这里会被阻塞。
+          next.db.pragma("busy_timeout=0");
+          if (scenario === "核验后正文追加") {
+            const before = Y.encodeStateAsUpdate(doc),
+              vector = Y.encodeStateVector(doc);
+            tree.insertText("p", 2, "迟到", null);
+            const after = Y.encodeStateAsUpdate(doc),
+              update = Y.encodeStateAsUpdate(doc, vector);
+            new SqliteNodeSessionJournal(next).commitUpdate(
+              "cache",
+              update,
+              () => undefined,
+              undefined,
+              {
+                documentId: scope,
+                write: {
+                  operationId: "late",
+                  actor: { actorId: "peer", actorName: "peer" },
+                  previousRevision: hash(before),
+                  revision: hash(after),
+                  before: () => before,
+                  after: () => after,
+                  update,
+                  mergeable: false,
+                },
+              }
+            );
+            return result;
+          }
+          next.db
+            .prepare(
+              "UPDATE document_history_entries SET metadata=json_set(metadata,'$.sealed',json('true')) WHERE document_id=? AND sequence=1"
+            )
+            .run(scope);
+          return result;
+        });
+      }
+      const second = append(next, "next", scenario === "换端立即超限" ? half : "b");
+      const history = new LibraryHistory(db);
+      const version = (key: string) => {
+        const entry = history.list("doc").find(row => row.operationId === key);
+        if (!entry) throw new Error("归档缺失 " + key);
+        return entry.sequence;
+      };
+      const previous = history.entry("doc", history.previousSequence("doc", version("next")));
+      if (scenario === "换端后继续写入超限") {
+        expect(previous.operationId).toBe("first");
+        append(next, "continued", half);
+        expect(
+          db
+            .prepare(
+              "SELECT checkpoint FROM content_history_versions WHERE version_key='op:continued'"
+            )
+            .pluck()
+            .get()
+        ).toBe(1);
+      } else expect(previous.kind).toBe("baseline");
+      for (const [operation, expected] of [
+        ["first", original],
+        ["next", second],
+        ["continued", hash(Y.encodeStateAsUpdate(doc))],
+      ]) {
+        if (operation === "continued" && scenario !== "换端后继续写入超限") continue;
+        const replay = history.replay("doc", version(operation));
+        try {
+          expect(hash(Y.encodeStateAsUpdate(replay))).toBe(expected);
+        } finally {
+          replay.destroy();
+        }
+      }
+    } finally {
+      tree.dispose();
+      doc.destroy();
+      first.db.close();
+      next.db.close();
+      db.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+  }
+);
+
+it("换设备后从已证明的同一正文继续删除，前后版本独立可回放且重复准备不改写历史", async () => {
+  const db = new Database(":memory:");
+  const path = mkdtempSync(join(tmpdir(), "replica-history-"));
+  ensureMainSchema(db);
+  validateNoteConnection(db, false);
+  const source = db.prepare("SELECT source_id FROM library_identity").pluck().get();
+  const scope = JSON.stringify([source, "doc"]);
+  db.exec(`INSERT INTO contents(id,create_time,update_time) VALUES(42,10,20);
+    INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision) VALUES(42,'doc',4,'[]','rev')`);
+  const doc = await createTestDocument(
+    {
+      title: "",
+      bannerBg: "",
+      bannerPosition: "center",
+      content: [{ type: "paragraph", collabId: "p", children: [{ text: "正文" }] }],
+    },
+    { documentId: "doc", baselineId: "initial", epoch: 0 }
+  );
+  const tree = new NodeTree(doc);
+  try {
+    for (const actor of ["phone", "desktop"]) {
+      const cache = new CollaborationLocalStore(join(path, actor));
+      try {
+        const before = Y.encodeStateAsUpdate(doc),
+          vector = Y.encodeStateVector(doc);
+        if (actor === "phone") tree.insertText("p", 2, "55", null);
+        else tree.deleteText("p", 2, 2, null);
+        const after = Y.encodeStateAsUpdate(doc);
+        cache.history.append(scope, {
+          operationId: actor,
+          actor: { actorId: actor, actorName: actor },
+          previousRevision: hash(before),
+          revision: hash(after),
+          before: () => before,
+          after: () => after,
+          update: Y.encodeStateAsUpdate(doc, vector),
+        });
+        db.prepare("INSERT OR REPLACE INTO content_document_states VALUES(42,'rev',?,?)").run(
+          hash(after),
+          after
+        );
+        const archive = () =>
+          captureLibraryHistory(db, cache, "doc", false, undefined, {
+            contentId: 42,
+            stateHash: hash(after),
+          });
+        archive();
+        expect(new HistoryResourceSets(db).prepare("doc")).toBe(true);
+        const original = db
+          .prepare("SELECT id,previous_id,state FROM content_history_versions ORDER BY id")
+          .all();
+        archive();
+        expect(
+          db.prepare("SELECT id,previous_id,state FROM content_history_versions ORDER BY id").all()
+        ).toEqual(original);
+        if (actor === "desktop") {
+          const roots = () =>
+            readContentCacheHistoryRoots(cache.db, db, desktopCacheHistoryVersions(cache.db), {
+              complete: true,
+            });
+          expect(roots()).toEqual({ complete: true, identities: [] });
+          // 缓存起点或实际前序的证明发生变化时，不能沿用之前的覆盖判断。
+          db.exec("SAVEPOINT damage");
+          try {
+            db.exec(
+              "INSERT INTO content_history_retirements(version_id,document_id,version_key) SELECT id,document_id,version_key FROM content_history_versions WHERE version_key='op:phone'"
+            );
+            expect(roots()).toEqual({ complete: true, identities: [] });
+            db.prepare(
+              "UPDATE content_history_resources SET data=json_set(data,'$.stateHash',?) WHERE version_id=(SELECT previous_id FROM content_history_versions WHERE version_key='op:desktop')"
+            ).run(hash(after));
+            expect(roots().identities).toContain(JSON.stringify(["doc", "op:phone"]));
+          } finally {
+            db.exec("ROLLBACK TO damage; RELEASE damage");
+          }
+        }
+      } finally {
+        cache.db.close();
+      }
+    }
+    const history = new LibraryHistory(db);
+    const last = history.list("doc").find(entry => entry.operationId === "desktop");
+    if (!last) throw new Error("桌面编辑未归档");
+    const prior = history.previousSequence("doc", last.sequence);
+    expect(history.entry("doc", prior).operationId).toBe("phone");
+    for (const [sequence, expected] of [
+      [prior, "正文55"],
+      [last.sequence, "正文"],
+    ] as const) {
+      const replay = history.replay("doc", sequence);
+      try {
+        expect(
+          readNodeDocument(replay)
+            .content[0].children?.map(child => child.text)
+            .join("")
+        ).toBe(expected);
+      } finally {
+        replay.destroy();
+      }
+    }
+  } finally {
+    tree.dispose();
+    doc.destroy();
+    db.close();
+    rmSync(path, { recursive: true, force: true });
+  }
+});
+
 it.each(["stable", "legacy", "mixed", "closed", "unverified", "recovery"])(
   "首次启用在基线提交前拒绝只有回执的旧身份并保留本机写入（%s）",
   async kind => {

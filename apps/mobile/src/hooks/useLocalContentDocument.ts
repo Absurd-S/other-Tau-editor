@@ -28,8 +28,10 @@ import {
   loadLocalContent,
   localContentCacheId,
   projectLocalContent,
+  appendLocalCache,
 } from "../services/load-local-content";
 import { captureContentWriteContext } from "../services/content-write-context";
+import { registerReplicaReader } from "../services/contentWriteCoordinator";
 import { registerCacheDraftView } from "../services/cache-draft-views";
 import {
   LocalContentCheckpoint,
@@ -108,6 +110,7 @@ export default function useLocalContentDocument(options: {
     mobileContentPlugins.getRevision,
     mobileContentPlugins.getRevision
   );
+  const [reopen, setReopen] = useState(0);
   const [loaded, setLoaded] = useState<{
     key: string;
     tree: NodeTree;
@@ -123,6 +126,7 @@ export default function useLocalContentDocument(options: {
     flush: () => Promise<void>;
     history: HistoryApi;
     checkpoint: LocalContentCheckpoint;
+    needsWritableOpen(): boolean;
     map: (
       nodes: ContentNode[],
       transform: (url: string) => string,
@@ -152,6 +156,7 @@ export default function useLocalContentDocument(options: {
     let dispose = () => {};
     let releaseResourceSource = () => {};
     let releaseDraftView = () => {};
+    let releaseReader: (() => void) | undefined;
     let flush = async () => {};
     let retirementKey = "";
     let checkpoint: LocalContentCheckpoint | undefined;
@@ -199,21 +204,28 @@ export default function useLocalContentDocument(options: {
         return detail;
       };
       const historicalOrigin = {};
-      const { doc, metadata, cached, base, source, recover } = await loadLocalContent({
-        source: current.metadata,
-        context,
-        cacheId,
-        check,
-        load,
-        project: projectLocalContent,
-        paths,
-        recoveryOrigin: historicalOrigin,
-        cacheMode: canWrite() ? undefined : "read-only",
-      });
+      let needsWritableOpen = !canWrite();
+      const { doc, metadata, cached, base, source, recover, cacheRevision } =
+        await loadLocalContent({
+          source: current.metadata,
+          context,
+          cacheId,
+          check,
+          load,
+          project: projectLocalContent,
+          paths,
+          recoveryOrigin: historicalOrigin,
+          cacheMode: needsWritableOpen ? "read-only" : undefined,
+        });
       for (const [reference, path] of Object.entries(metadata.resourcePaths ?? {}))
         paths.set(reference, path);
+      // 只有连续成功复核过的缓存修订，才能用视图快照直接接续历史。
+      let coveredRevision = cacheRevision;
       let tail = Promise.resolve();
-      const pendingUpdates: Uint8Array[] = [];
+      const pendingBatches: {
+        updates: Uint8Array[];
+        replicaBaseline?: string;
+      }[] = [];
 
       // 本次打开内最新一条编辑记录；重新打开正文时清空，即自动封口
       let historyHead:
@@ -234,113 +246,118 @@ export default function useLocalContentDocument(options: {
         metadata.resourcePaths = Object.fromEntries(paths);
         assertActive();
         check();
-        const persist = (update: Uint8Array = new Uint8Array()) => {
-          if (update.byteLength) pendingUpdates.push(Uint8Array.from(update));
+        const writeBatch = async () => {
+          assertStorageActive();
+          // 跨来源不能合并。写失败时保留原顺序和边界，重试仍使用当时的检查点。
+          const batch = pendingBatches[0];
+          const replicaBaseline = batch?.replicaBaseline;
+          const updates = batch?.updates.slice() ?? [];
+          const drafts = [...inputDrafts.values()];
+          const confirmedDrafts =
+            pendingBatches.length <= 1 ? matchingInputDrafts(doc, drafts) : [];
+          const merged = updates.length ? Y.mergeUpdates(updates) : new Uint8Array();
+          const state = bytesToBase64(merged);
+          const now = Date.now();
+          const mergeHead =
+            !replicaBaseline &&
+            updates.length &&
+            historyHead &&
+            canMergeHistoryEntry(
+              {
+                kind: "edit",
+                actorId: "local",
+                time: historyHead.time,
+                startTime: historyHead.startTime,
+              },
+              { kind: "edit", actorId: "local", time: now }
+            )
+              ? historyHead
+              : undefined;
+          const mergedState = mergeHead && Y.mergeUpdates([mergeHead.state, merged]);
+          const operationId = crypto.randomUUID();
+          await validateNodeDocument(
+            doc,
+            {
+              documentId: String(doc.getMap("meta").get("documentId")),
+              baselineId: metadata.baselineId,
+              epoch: metadata.epoch,
+            },
+            undefined,
+            { allowLocalResources: true }
+          );
+          for (const draft of drafts) {
+            assertStorageActive();
+            await tauri.collabInputDraft({
+              ...draft,
+              documentId: cacheId,
+              baselineId: metadata.baselineId,
+              epoch: metadata.epoch,
+            });
+          }
+          assertStorageActive();
+          metadata.resourcePaths = Object.fromEntries(paths);
+          const result = await appendLocalCache(
+            {
+              documentId: cacheId,
+              ...nodeRetentions(doc),
+              metadata,
+              state,
+              confirmedDrafts,
+              expectedRevision: coveredRevision,
+              replicaBaseline,
+              history:
+                !replicaBaseline && updates.length
+                  ? {
+                      operationId,
+                      mergeInto: mergeHead?.operationId,
+                      strictGroup: true,
+                      mergedState: mergedState && bytesToBase64(mergedState),
+                    }
+                  : undefined,
+            },
+            doc,
+            merged,
+            assertStorageActive
+          );
+          coveredRevision = result.coveredRevision;
+          assertStorageActive();
+          if (batch) {
+            batch.updates.splice(0, updates.length);
+            if (!batch.updates.length) pendingBatches.shift();
+          }
+          if (updates.length) {
+            historyHead =
+              replicaBaseline || result.checkpoint
+                ? undefined
+                : {
+                    operationId,
+                    startTime: result.merged && mergeHead ? mergeHead.startTime : now,
+                    time: now,
+                    state: result.merged && mergedState ? mergedState : merged,
+                  };
+          }
+          for (const draft of confirmedDrafts) {
+            const key = JSON.stringify([draft.viewId, draft.nodeId, draft.field]);
+            if (inputDrafts.get(key)?.sequence === draft.sequence) inputDrafts.delete(key);
+          }
+        };
+        const persist = (update?: Uint8Array, replicaBaseline?: string) => {
+          if (update?.byteLength) {
+            const bytes = Uint8Array.from(update);
+            const last = pendingBatches.at(-1);
+            if (replicaBaseline) {
+              pendingBatches.push({ updates: [bytes], replicaBaseline });
+            } else if (last && !last.replicaBaseline) {
+              last.updates.push(bytes);
+            } else {
+              pendingBatches.push({ updates: [bytes] });
+            }
+          }
           tail = tail
             .catch(() => undefined)
             .then(async () => {
-              assertStorageActive();
-              const updates = pendingUpdates.slice();
-              const observed = updates.length ? Y.snapshot(doc) : undefined;
-              const drafts = [...inputDrafts.values()];
-              const confirmedDrafts = matchingInputDrafts(doc, drafts);
-              const merged = updates.length ? Y.mergeUpdates(updates) : new Uint8Array();
-              const state = bytesToBase64(merged);
-              const now = Date.now();
-              let mergeHead =
-                updates.length &&
-                historyHead &&
-                canMergeHistoryEntry(
-                  {
-                    kind: "edit",
-                    actorId: "local",
-                    time: historyHead.time,
-                    startTime: historyHead.startTime,
-                  },
-                  { kind: "edit", actorId: "local", time: now }
-                )
-                  ? historyHead
-                  : undefined;
-              let mergedState = mergeHead && Y.mergeUpdates([mergeHead.state, merged]);
-              const operationId = crypto.randomUUID();
-              await validateNodeDocument(
-                doc,
-                {
-                  documentId: String(doc.getMap("meta").get("documentId")),
-                  baselineId: metadata.baselineId,
-                  epoch: metadata.epoch,
-                },
-                undefined,
-                { allowLocalResources: true }
-              );
-              for (const draft of drafts) {
-                assertStorageActive();
-                await tauri.collabInputDraft({
-                  ...draft,
-                  documentId: cacheId,
-                  baselineId: metadata.baselineId,
-                  epoch: metadata.epoch,
-                });
-              }
-              assertStorageActive();
-              metadata.resourcePaths = Object.fromEntries(paths);
-              const write = (checkpoint?: string) =>
-                tauri.collabWriteCache({
-                  documentId: cacheId,
-                  ...nodeRetentions(doc),
-                  metadata,
-                  state,
-                  confirmedDrafts,
-                  history: updates.length
-                    ? {
-                        operationId,
-                        checkpoint,
-                        mergeInto: mergeHead?.operationId,
-                        strictGroup: true,
-                        mergedState: mergedState && bytesToBase64(mergedState),
-                      }
-                    : undefined,
-                });
-              let checkpoint: string | undefined;
-              for (;;) {
-                try {
-                  await write(checkpoint);
-                  break;
-                } catch (error) {
-                  if (mergeHead && String(error).includes("HISTORY_GROUP_CHANGED")) {
-                    mergeHead = undefined;
-                    mergedState = undefined;
-                    checkpoint = undefined;
-                  } else if (
-                    observed &&
-                    !checkpoint &&
-                    String(error).includes("HISTORY_CHECKPOINT_REQUIRED")
-                  ) {
-                    const frozen = Y.createDocFromSnapshot(doc, observed);
-                    try {
-                      checkpoint = bytesToBase64(Y.encodeStateAsUpdate(frozen));
-                    } finally {
-                      frozen.destroy();
-                    }
-                  } else throw error;
-                }
-              }
-              assertStorageActive();
-              pendingUpdates.splice(0, updates.length);
-              if (updates.length) {
-                historyHead = checkpoint
-                  ? undefined
-                  : {
-                      operationId,
-                      startTime: mergeHead?.startTime ?? now,
-                      time: now,
-                      state: mergedState ?? merged,
-                    };
-              }
-              for (const draft of confirmedDrafts) {
-                const key = JSON.stringify([draft.viewId, draft.nodeId, draft.field]);
-                if (inputDrafts.get(key)?.sequence === draft.sequence) inputDrafts.delete(key);
-              }
+              const count = Math.max(1, pendingBatches.length);
+              for (let index = 0; index < count; index++) await writeBatch();
               if (!cancelled) setStorageError(undefined);
             });
           void tail.catch(failure => {
@@ -359,8 +376,13 @@ export default function useLocalContentDocument(options: {
             if (ready) latest.current.onStateChange?.();
             return;
           }
-          metadata.pending = true;
-          void persist(bytes).catch(() => {});
+          const replica = origin === checkpoint ? checkpoint : undefined;
+          if (replica && (!canWrite() || needsWritableOpen)) {
+            needsWritableOpen = true;
+          } else {
+            metadata.pending = true;
+            void persist(bytes, replica?.replicaBaseline()).catch(() => {});
+          }
           if (ready) latest.current.onStateChange?.();
         };
         doc.on("update", update);
@@ -381,7 +403,7 @@ export default function useLocalContentDocument(options: {
           import("@tau/editor-collab").ContentCollaborationBinding["preserveInputDraft"]
         > = (nodeId, field, draft) => {
           assertActive();
-          if (!canWrite()) throw new Error("当前正文不可编辑");
+          if (needsWritableOpen || !canWrite()) throw new Error("当前正文不可编辑");
           const payload = {
             documentId: cacheId,
             baselineId: metadata.baselineId,
@@ -411,7 +433,7 @@ export default function useLocalContentDocument(options: {
           cacheId,
           doc,
           () => {
-            if (!canWrite()) throw new Error("当前正文不可编辑");
+            if (needsWritableOpen || !canWrite()) throw new Error("当前正文不可编辑");
           },
           flush,
           async (bytes, action) => {
@@ -419,29 +441,34 @@ export default function useLocalContentDocument(options: {
               .catch(() => undefined)
               .then(async () => {
                 check();
+                coveredRevision = undefined;
                 await commitLocalHistoryUpdate(doc, bytes, {
                   check,
                   origin: historicalOrigin,
-                  write: async (state, checkpoint, candidate) =>
-                    tauri.collabWriteCache({
-                      documentId: cacheId,
-                      ...nodeRetentions(candidate),
-                      metadata: {
-                        ...metadata,
-                        title: candidate.getText("title").toString(),
-                        pending: true,
+                  write: async (state, candidate) =>
+                    appendLocalCache(
+                      {
+                        documentId: cacheId,
+                        ...nodeRetentions(candidate),
+                        metadata: {
+                          ...metadata,
+                          title: candidate.getText("title").toString(),
+                          pending: true,
+                        },
+                        state,
+                        history: {
+                          operationId: action.operationId,
+                          kind: action.kind,
+                          targetVersion: action.targetVersion,
+                          targetOperationId: action.targetOperationId,
+                          resourceProofs: action.resourceProofs,
+                          strictGroup: true,
+                        },
                       },
-                      state,
-                      history: {
-                        operationId: action.operationId,
-                        kind: action.kind,
-                        targetVersion: action.targetVersion,
-                        targetOperationId: action.targetOperationId,
-                        resourceProofs: action.resourceProofs,
-                        strictGroup: true,
-                        checkpoint,
-                      },
-                    }),
+                      doc,
+                      bytes,
+                      check
+                    ),
                 });
                 historyHead = undefined;
               });
@@ -459,7 +486,8 @@ export default function useLocalContentDocument(options: {
           flush,
           paths,
           recover: async (head, base) => {
-            if (canWrite()) await recover(head, base);
+            if (canWrite() && !needsWritableOpen && (await recover(head, base)))
+              coveredRevision = undefined;
           },
           initialMetadata: metadata,
           hasDrafts: () => inputDrafts.size > 0,
@@ -469,10 +497,10 @@ export default function useLocalContentDocument(options: {
             metadata.source.projectionRevision = revision;
             metadata.pending = pending;
             metadata.title = doc.getText("title").toString();
-            await persist();
+            if (canWrite() && !needsWritableOpen) await persist();
           },
         });
-        if (canWrite()) {
+        if (canWrite() && !needsWritableOpen) {
           const initialized = await checkpoint.save(
             latest.current.storage?.save ?? tauri.updateContent
           );
@@ -481,6 +509,9 @@ export default function useLocalContentDocument(options: {
         } else await checkpoint.receive(source);
         check();
         ready = true;
+        releaseReader = registerReplicaReader(context, trace =>
+          checkpoint?.refreshFromReplica(trace)
+        );
         setLoaded({
           key,
           tree,
@@ -509,6 +540,7 @@ export default function useLocalContentDocument(options: {
           flush,
           history,
           checkpoint,
+          needsWritableOpen: () => needsWritableOpen,
         });
         const restored = map(
           readNodeDocument(doc).content,
@@ -520,6 +552,7 @@ export default function useLocalContentDocument(options: {
             tree.contracts.toJSON() as ContentContractDictionary
           );
       } catch (failure) {
+        releaseReader?.();
         checkpoint?.dispose();
         releaseResourceSource();
         releaseDraftView();
@@ -539,6 +572,7 @@ export default function useLocalContentDocument(options: {
     });
     return () => {
       cancelled = true;
+      releaseReader?.();
       const session = tree;
       if (!session) return;
       retireLocalContent(retirementKey, databaseName, async () => {
@@ -552,18 +586,26 @@ export default function useLocalContentDocument(options: {
         session.doc.destroy();
       });
     };
-  }, [key, databaseName, replacement.version, replacement.active]);
+  }, [key, databaseName, replacement.version, replacement.active, reopen]);
 
   usePageResourceEffect(() => {
     if (!loaded || loaded.key !== key) return;
+    if (writable && loaded.needsWritableOpen()) {
+      // 只读期间接收的结构尚未写入缓存。沿原会话退场屏障重新加载后才能编辑。
+      setLoaded(undefined);
+      setPrepared(undefined);
+      setReopen(value => value + 1);
+      return;
+    }
     let cancelled = false;
+    const editorWritable = () => !loaded.needsWritableOpen() && canWrite();
     const kit = options.kit ?? getMobileContentKit();
     void mobileContentPlugins
       .prepareEditorContracts(kit.extensions)
       .then(async catalog => {
         if (cancelled) return;
         assertActive();
-        if (canWrite())
+        if (editorWritable())
           await loaded.tree.installContracts(
             catalog.additionalContracts(loaded.tree.contracts.toJSON()),
             null
@@ -577,7 +619,7 @@ export default function useLocalContentDocument(options: {
             assertActive();
             const result = await localizeFragmentResources(sourceId, content, contracts);
             assertActive();
-            if (cancelled || loaded.key !== identity(latest.current) || !canWrite())
+            if (cancelled || loaded.key !== identity(latest.current) || !editorWritable())
               throw new Error("粘贴目标已变化");
             const { prepareLibraryContentResources } =
               await import("../services/library-content-resources");
@@ -586,7 +628,7 @@ export default function useLocalContentDocument(options: {
                 prepare: reference => loaded.importResource(reference),
                 check: () => {
                   assertActive();
-                  if (cancelled || !canWrite()) throw new Error("粘贴目标已变化");
+                  if (cancelled || !editorWritable()) throw new Error("粘贴目标已变化");
                 },
               })
             ).content;
@@ -595,11 +637,11 @@ export default function useLocalContentDocument(options: {
           versions: catalog,
           cursors: false,
           normalizeOnConnect: false,
-          readonly: !!storageError || !canWrite(),
-          canWrite,
+          readonly: !!storageError || !editorWritable(),
+          canWrite: editorWritable,
           preserveInputDraft: loaded.preserveDraft,
           onChange: value => {
-            if (identity(latest.current) !== key || !canWrite()) return;
+            if (identity(latest.current) !== key || !editorWritable()) return;
             const content = loaded.map(
               value as ContentNode[],
               reference => loaded.paths.get(reference) ?? reference
@@ -619,7 +661,7 @@ export default function useLocalContentDocument(options: {
           checkpoint: loaded.checkpoint,
           prepareResource: path => {
             assertActive();
-            if (cancelled || !canWrite()) throw new Error("当前正文不可编辑");
+            if (cancelled || !editorWritable()) throw new Error("当前正文不可编辑");
             return loaded.importResource(path);
           },
           services: register => {
@@ -628,7 +670,7 @@ export default function useLocalContentDocument(options: {
               read: nodeId => loaded.views[nodeId] ?? {},
               write: async (nodeId, patch) => {
                 assertActive();
-                if (!canWrite()) throw new Error("当前正文不可编辑");
+                if (!editorWritable()) throw new Error("当前正文不可编辑");
                 const owner = loaded.tree.contract(nodeId)?.owner;
                 if (!owner || loaded.tree.isDeleted(nodeId)) throw new Error("节点已失效");
                 const value = await tauri.collabUpdateNodeView(
@@ -638,7 +680,7 @@ export default function useLocalContentDocument(options: {
                   patch
                 );
                 assertActive();
-                if (!canWrite()) throw new Error("当前正文不可编辑");
+                if (!editorWritable()) throw new Error("当前正文不可编辑");
                 loaded.views[nodeId] = value;
                 return value;
               },
@@ -655,10 +697,10 @@ export default function useLocalContentDocument(options: {
               },
               upload: async file => {
                 assertActive();
-                if (!canWrite()) throw new Error("当前正文不可编辑");
+                if (!editorWritable()) throw new Error("当前正文不可编辑");
                 const path = await resources.upload(file);
                 assertActive();
-                if (!canWrite()) throw new Error("当前正文不可编辑");
+                if (!editorWritable()) throw new Error("当前正文不可编辑");
                 return loaded.importResource(path);
               },
             });

@@ -1,5 +1,8 @@
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
+import { createHash } from "node:crypto";
+import policy from "@tau/db-schema/document-history-policy.json";
+import { HistoryResourceSets } from "./history-resources";
 import { type DocumentHistoryEntry, type DocumentHistoryReader } from "@tau/collaboration";
 import backup from "@tau/db-schema/src/history-archive/backup.sql?raw";
 import retirementsBackup from "@tau/db-schema/src/history-archive/retirements-backup.sql?raw";
@@ -121,25 +124,156 @@ export function historyCheckpointCurrent(
     .get(contentId, document, hash);
 }
 
-// The cache is attached only while the synchronous transfer holds both SQLite write locks.
+// 同一连接上的两个 data_version 覆盖其他连接对缓存头、前驱及任一祖先的修改。
+function historyVersions(db: Database.Database) {
+  return `${db.pragma("main.data_version", { simple: true })}:${db.pragma("history_cache.data_version", { simple: true })}`;
+}
+
+function prepareHistoryPredecessor(db: Database.Database, document: string) {
+  if (db.inTransaction) return;
+  const versions = historyVersions(db);
+  const seed = db
+    .prepare(`SELECT e.document_id AS cacheId,e.sequence,e.revision,v.id,v.version_key,
+    (SELECT sum(length(state)) FROM history_cache.document_history_payloads
+     WHERE document_id=e.document_id AND sequence=n.sequence) AS bytes
+    FROM library_identity l
+    JOIN history_cache.document_history_entries e ON e.document_id=json_array(l.source_id,@document)
+    JOIN history_cache.document_history_entries n ON n.document_id=e.document_id AND n.sequence=e.sequence+1
+    JOIN content_history_versions v ON v.document_id=@document
+      AND v.sequence=(SELECT MAX(sequence) FROM content_history_versions WHERE document_id=@document)
+    JOIN content_history_resources r ON r.version_id=v.id
+    WHERE l.id=1 AND n.sequence=(SELECT MAX(sequence) FROM history_cache.document_history_entries WHERE document_id=e.document_id)
+      AND e.checkpoint=e.sequence AND json_extract(e.metadata,'$.kind')='baseline'
+      AND json_extract(n.metadata,'$.kind')='edit' AND n.checkpoint=e.sequence
+      AND v.retired=0 AND v.sequence>=0 AND json_extract(v.metadata,'$.sealed')=1
+      AND json_extract(r.data,'$.stateHash')=e.revision
+      AND NOT EXISTS(SELECT 1 FROM content_history_retirements WHERE version_id=v.id)
+      AND NOT EXISTS(SELECT 1 FROM content_history_versions WHERE document_id=@document
+        AND version_key='op:'||coalesce(json_extract(n.metadata,'$.groupOperationId'),n.operation_id))`)
+    .get({ document }) as
+    | {
+        cacheId: string;
+        sequence: number;
+        revision: string;
+        id: string;
+        version_key: string;
+        bytes: number | null;
+      }
+    | undefined;
+  if (!seed?.bytes || seed.bytes >= policy.checkpointReplayBytes) return;
+  const parts = db
+    .prepare(`SELECT part,state FROM history_cache.document_history_payloads
+    WHERE document_id=? AND sequence=? ORDER BY part`)
+    .iterate(seed.cacheId, seed.sequence) as Iterable<{ part: number; state: Buffer }>;
+  const hash = createHash("sha256");
+  let next = 0;
+  for (const part of parts) {
+    if (part.part !== next++) return;
+    hash.update(part.state);
+  }
+  if (!next || hash.digest("hex") !== seed.revision) return;
+  const budget = { versions: 0, bytes: 0 };
+  const proof = new HistoryResourceSets(db).verify(seed.id, budget);
+  if (
+    proof.stateHash !== seed.revision ||
+    budget.versions + 1 >= policy.checkpointVersions ||
+    budget.bytes + seed.bytes >= policy.checkpointReplayBytes
+  )
+    return;
+  return {
+    versions,
+    seed,
+    inheritedVersions: budget.versions,
+    replayBytes: budget.bytes + seed.bytes,
+  };
+}
+
+function reuseHistoryPredecessor(
+  db: Database.Database,
+  document: string,
+  prepared: NonNullable<ReturnType<typeof prepareHistoryPredecessor>>
+) {
+  const { seed, inheritedVersions, replayBytes } = prepared;
+  const used = db
+    .prepare(`INSERT INTO temp.history_predecessor
+    SELECT b.document_id,b.sequence,? FROM temp.history_input b
+    JOIN temp.history_input n ON n.document_id=b.document_id AND n.sequence=b.sequence+1
+    WHERE b.document_id=? AND b.native_id=? AND b.sequence=?
+      AND NOT EXISTS(SELECT 1 FROM content_history_versions WHERE document_id=b.document_id AND version_key IN (b.version_key,n.version_key))`)
+    .run(seed.version_key, document, seed.cacheId, seed.sequence);
+  if (!used.changes) return;
+  // 缓存自身仍可从原始基线回放，后续输入按主库实际链长和解码字节建立检查点。
+  db.prepare(
+    "UPDATE history_cache.document_history_entries SET byte_count=? WHERE document_id=? AND sequence=?"
+  ).run(replayBytes, seed.cacheId, seed.sequence + 1);
+  db.prepare("INSERT OR REPLACE INTO history_cache.settings(key,value) VALUES(?,?)").run(
+    `history-predecessor:${seed.cacheId}`,
+    JSON.stringify({ checkpoint: seed.sequence, versions: inheritedVersions })
+  );
+}
+
+// 缓存快照只在压缩时替换，增量仅追加。尾序号可能在清空后复用，须连同摘要核对。
+export function historyCachePrefix(
+  db: Database.Database,
+  session: string,
+  history: string,
+  schema: "main" | "history_cache" = "main"
+) {
+  const stamp = db
+    .prepare(`SELECT json_array(
+    (SELECT state_hash FROM ${schema}.sessions WHERE id=@session),
+    (SELECT json_array(id,hash) FROM ${schema}.updates WHERE document_id=@session ORDER BY id DESC LIMIT 1),
+    (SELECT json_array(sequence,operation_id,revision) FROM ${schema}.document_history_entries
+      WHERE document_id=@history ORDER BY sequence DESC LIMIT 1))`)
+    .pluck()
+    .get({ session, history }) as string;
+  return { session, history, stamp };
+}
+
 export function captureLibraryHistory(
   db: Database.Database,
   store: CollaborationLocalStore,
   id?: string,
   replacing = false,
   preview?: number,
-  publication?: { contentId: number; stateHash: string; legacyBaseline?: Uint8Array }
+  publication?: {
+    contentId: number;
+    stateHash: string;
+    legacyBaseline?: Uint8Array;
+    cachePrefix?: ReturnType<typeof historyCachePrefix>;
+  }
 ) {
   prepareHistoryBackup(store.db);
-  const evidence = { baselines: 0, digestMatches: 0, byteMatches: 0, added: 0, retired: 0 };
+  const evidence = {
+    baselines: 0,
+    digestMatches: 0,
+    byteMatches: 0,
+    added: 0,
+    retired: 0,
+    pending: false,
+  };
   db.prepare("ATTACH DATABASE ? AS history_cache").run(store.db.name);
   try {
+    const predecessor =
+      id && publication && !publication.legacyBaseline
+        ? prepareHistoryPredecessor(db, id)
+        : undefined;
     db.transaction(() => {
       if (
         publication &&
         (!id || !historyCheckpointCurrent(db, publication.contentId, id, publication.stateHash))
       )
         throw new Error("历史归档期间正文检查点已变化，原材料保留");
+      const prefix = publication?.cachePrefix;
+      if (
+        prefix &&
+        historyCachePrefix(db, prefix.session, prefix.history, "history_cache").stamp !==
+          prefix.stamp
+      ) {
+        // 新输入不在正文覆盖证明内，不能连同旧正文一起封口或确认。
+        evidence.pending = true;
+        return;
+      }
       db.exec(documents);
       db.prepare(selectDocuments.replaceAll("?1", "@id")).run({ id: id ?? null });
       db.exec(backup);
@@ -173,6 +307,10 @@ export function captureLibraryHistory(
         db.exec("DROP TABLE temp.history_documents");
         return;
       }
+      // 本连接随后的恢复和闭库历史归档也可能改写祖先，发生任何写入即保留原始基线。
+      const changes = () => db.prepare("SELECT total_changes()").safeIntegers(true).pluck().get();
+      const verified =
+        predecessor && predecessor.versions === historyVersions(db) ? changes() : undefined;
       db.exec(recoverRetirements);
       db.exec(recover);
       const selectedDocuments = () =>
@@ -184,6 +322,14 @@ export function captureLibraryHistory(
       for (const input of [closedInput, desktopInput]) {
         db.exec(input);
         db.exec(resolveVersions);
+        if (
+          input === desktopInput &&
+          id &&
+          predecessor &&
+          verified !== undefined &&
+          verified === changes()
+        )
+          reuseHistoryPredecessor(db, id, predecessor);
         db.exec(capture);
         if (publication?.legacyBaseline && id)
           captureLegacyBaseline(
@@ -199,6 +345,7 @@ export function captureLibraryHistory(
           "DROP VIEW temp.history_payload; DROP VIEW temp.history_input; DROP VIEW temp.history_raw"
         );
       }
+      db.exec("DROP TABLE temp.history_predecessor");
       if (!id || preview !== undefined || publication)
         db.prepare(`UPDATE history_cache.document_history_entries AS e SET metadata=json_set(metadata,'$.sealed',json('true'))
         WHERE document_id IN (SELECT cache_id FROM temp.history_documents) AND sequence=(

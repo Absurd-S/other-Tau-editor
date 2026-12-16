@@ -3038,7 +3038,7 @@ export class ReplicaStore {
     }
     return true;
   }
-  /** 本机历史回执可晚于正文事务。只有完整占据已应用末尾的本机待封组才不会重排其他事务。 */
+  /** 后台封组前可能已有独立计数结算。只允许连续成员之后紧跟已封存的独立单笔。 */
   private isPendingLocalSuffix(members: readonly string[]): boolean {
     if (
       this.#publicationReplayRequired ||
@@ -3052,7 +3052,10 @@ export class ReplicaStore {
     const state = this.state();
     if (state.actor_id !== this.configuration.actor || state.profile_hash !== this.profile.hash)
       return false;
-    const remaining = new Set(members);
+    const selected = new Set(members);
+    const limit = this.#eventWindow.maxTransactions;
+    const suffix: { id: string }[] = [];
+    let matched = 0;
     const tail = this.driver.db
       .prepare(
         `SELECT e.id,e.actor,e.sequence,e.lamport,a.status,p.event_id AS pending,o.event_id AS outgoing
@@ -3063,7 +3066,7 @@ export class ReplicaStore {
        ORDER BY e.lamport DESC,e.actor DESC,e.sequence DESC LIMIT ?`
       )
       .safeIntegers(true)
-      .iterate(members.length + 1) as Iterable<{
+      .iterate(limit + 1) as Iterable<{
       id: string;
       actor: string;
       sequence: bigint;
@@ -3080,20 +3083,28 @@ export class ReplicaStore {
         (sequence === state.next_sequence && row.lamport !== state.lamport)
       )
         return false;
-      if (!remaining.size) return true;
+      // 多读一行，排除成员起点与前一个事件同钟。
+      if (matched === members.length) break;
       if (
+        suffix.length === limit ||
         row.actor !== this.configuration.actor ||
         row.sequence !== sequence ||
         row.status !== "applied" ||
-        row.pending !== row.id ||
-        row.outgoing !== row.id ||
-        !remaining.delete(row.id)
+        row.outgoing !== row.id
       )
         return false;
+      if (selected.has(row.id)) {
+        if (row.pending !== row.id) return false;
+        matched++;
+      } else if (matched || row.pending !== null) return false;
+      suffix.push(row);
       sequence--;
       clock = row.lamport;
     }
-    return !remaining.size;
+    return (
+      matched === members.length &&
+      (suffix.length === matched || this.independentPublicationGaps(suffix, selected))
+    );
   }
   private recordPublication(
     group: ReplicaPublicationGroup,
@@ -5143,8 +5154,11 @@ export class ReplicaStore {
         inputs.incremental || inputs.window
           ? this.publicationsFor(inputs.decoded)
           : this.publications();
+      const references = inputs.references;
       const relevant = this.rowStorage.relevant(
-        inputs.decoded,
+        references?.size
+          ? inputs.decoded.map(event => references.get(event) ?? event)
+          : inputs.decoded,
         state.profile_hash !== this.profile.hash
           ? this.rowStorage.modifiedRows()
           : inputs.window?.previousRows,
@@ -5384,7 +5398,8 @@ export class ReplicaStore {
               if (this.#lateEventPolicy)
                 nextWindow.tail.remember(events, before, this.#lateEventPolicy);
             }
-          : undefined
+          : undefined,
+        data.references
       );
       if (progress && replayed < plan.outcomes.length)
         progress({ stage: "applying", completed: plan.outcomes.length, total: decoded.length });

@@ -11,6 +11,7 @@ import {
 } from "@tau/collaboration";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { ContentSaveSnapshot } from "../content-document-state";
+import { registerReplicaReader, refreshReplicaReaders } from "../contentWriteCoordinator";
 import { LocalContentCheckpoint } from "../local-content-checkpoint";
 import { localContentNative } from "./content-state-native";
 import { writeFileSync } from "node:fs";
@@ -84,7 +85,7 @@ async function fixture() {
   return { doc, tree, native, head, base, checkpoint };
 }
 
-it("收到另一端保存时合入同一文档，保留本机尚未保存的输入", async () => {
+it.each(["详情", "提交通知"])("通过%s合入另一端的保存，保留本机尚未保存的输入", async via => {
   const f = await fixture(),
     peer = track(new Y.Doc({ gc: false }));
   Y.applyUpdate(peer, base64ToBytes(f.base.state));
@@ -95,6 +96,10 @@ it("收到另一端保存时合入同一文档，保留本机尚未保存的输�
     remote.dispose();
   }
   const snapshot = ContentSaveSnapshot.capture(peer, f.head, context, { base: f.base });
+  if (via === "提交通知") {
+    cleanups.push(registerReplicaReader(context, trace => f.checkpoint.refreshFromReplica(trace)));
+    await f.checkpoint.settle();
+  }
   const incoming = await f.native.save({
     ...(await snapshot.prepare()),
     snapshot,
@@ -102,7 +107,10 @@ it("收到另一端保存时合入同一文档，保留本机尚未保存的输�
     count: 0,
   });
   f.tree.insertText("p", 0, "本机", {});
-  await f.checkpoint.receive(incoming);
+  if (via === "提交通知") {
+    refreshReplicaReaders(context);
+    await f.checkpoint.settle();
+  } else await f.checkpoint.receive(incoming);
   expect(f.checkpoint.doc).toBe(f.doc);
   expect(text(f.doc)).toBe("本机原文远端");
   expect(f.checkpoint.dirty).toBe(true);

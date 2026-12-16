@@ -9,7 +9,13 @@ import { LocalContentCheckpoint } from "../local-content-checkpoint";
 import { localContentNative } from "./content-state-native";
 import type { ContentDetailResponse } from "../../types";
 import * as Y from "yjs";
-import { NodeTree, readDocumentIdentity, indexCacheRecoveryPage } from "@tau/collaboration";
+import {
+  base64ToBytes,
+  NodeTree,
+  readDocumentIdentity,
+  indexCacheRecoveryPage,
+  type DocumentHistoryEntry,
+} from "@tau/collaboration";
 import { recoverNativeCache, NativeCacheRecovery } from "../cache-recovery";
 import type { CachedContentSession } from "../tauri";
 import {
@@ -111,7 +117,106 @@ async function fixture(
     });
   return { ...f, recover };
 }
+
+function archivedHistory(port: ReturnType<typeof nativeCachePort>) {
+  const request = { action: "history", document: "document" };
+  return {
+    list: () => port.request<DocumentHistoryEntry[]>(request),
+    read: (sequence: number) =>
+      port.request<{ updates: string[]; previousUpdates: string[] | null }>({
+        ...request,
+        sequence,
+      }),
+  };
+}
+
+// 从归档返回的链独立回放，混入旧缓存前缀会掩盖缺失的起点或离线增量。
+function expectReplay(updates: string[] | null, expected: Uint8Array) {
+  if (!updates) throw new Error("归档缺少前态");
+  const replay = new Y.Doc({ gc: false });
+  try {
+    for (const update of updates) {
+      Y.applyUpdate(replay, base64ToBytes(update));
+      expect(replay.store.pendingStructs).toBeNull();
+      expect(replay.store.pendingDs).toBeNull();
+    }
+    expect(Y.encodeStateAsUpdate(replay)).toEqual(expected);
+  } finally {
+    replay.destroy();
+  }
+}
+
 const run = it.runIf(Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN));
+run("同一正文换代后用新快照接续历史，保留先前编辑", async () => {
+  const f = await fixture("", false, false, false, false);
+  const history = archivedHistory(f.port);
+  const earlier = (await history.list()).find(entry => entry.kind === "edit");
+  if (!earlier) throw new Error("缺少换代前的编辑");
+  const original = Y.encodeStateAsUpdate(f.peer);
+  const tree = new NodeTree(f.peer);
+  try {
+    tree.textField("source", "code").insert(4, "乙");
+    const metadata = structuredClone(f.metadata);
+    if (!metadata.source) throw new Error("缺少会话来源");
+    metadata.source.generation = "next";
+    metadata.id = "local:library:document:next";
+    const write = (state: Uint8Array) => ({ ...f.write(state), metadata, documentId: metadata.id });
+    const before = Y.encodeStateAsUpdate(f.peer);
+    const revision = await f.port.request({
+      action: "snapshot",
+      payload: write(before),
+    });
+    const vector = Y.encodeStateVector(f.peer);
+    tree.textField("source", "code").insert(5, "丙");
+    expect(code(f.peer)).toBe("原文离线乙丙");
+    await f.port.request({
+      action: "append",
+      payload: {
+        ...write(Y.encodeStateAsUpdate(f.peer, vector)),
+        expectedRevision: revision,
+        history: { operationId: "next-edit" },
+      },
+    });
+    const edit = (await history.list()).find(entry => entry.operationId === "next-edit");
+    if (!edit) throw new Error("缺少换代后的编辑");
+    const version = await history.read(edit.sequence);
+    expectReplay(version.previousUpdates, before);
+    expectReplay(version.updates, Y.encodeStateAsUpdate(f.peer));
+    expectReplay((await history.read(earlier.sequence)).updates, original);
+  } finally {
+    tree.dispose();
+  }
+});
+
+run("普通离线增量恢复后继续编辑，归档独立回放包含恢复的前态与后续输入", async () => {
+  const f = await fixture("", false, false);
+  const revision = await f.recover();
+  expect(code(f.doc)).toBe("原文离线");
+  const before = Y.encodeStateAsUpdate(f.doc);
+  const vector = Y.encodeStateVector(f.doc);
+  const tree = new NodeTree(f.doc);
+  try {
+    tree.textField("source", "code").insert(4, "丙");
+    expect(code(f.doc)).toBe("原文离线丙");
+    await f.port.request({
+      action: "append",
+      payload: {
+        ...f.write(Y.encodeStateAsUpdate(f.doc, vector)),
+        expectedRevision: revision,
+        history: { operationId: "after-recovery" },
+      },
+    });
+    const history = archivedHistory(f.port);
+    const edit = (await history.list()).find(entry => entry.operationId === "after-recovery");
+    if (!edit) throw new Error("缺少恢复后的编辑");
+    const version = await history.read(edit.sequence);
+    expectReplay(version.previousUpdates, before);
+    expectReplay(version.updates, Y.encodeStateAsUpdate(f.doc));
+  } finally {
+    tree.dispose();
+  }
+});
+
 run("只剩原行时按稳定正文和出生定位当前编号，改名与旧编号不影响恢复发现", async () => {
   const f = await fixture("关闭正文的源码", false, true, false);
   expect(f.read("SELECT id FROM sessions")).toEqual([]);
@@ -541,6 +646,12 @@ run(
     const rows = f.read("SELECT id,state_hash FROM cache_recovery_adoptions ORDER BY id");
     await f.recover();
     expect(f.read("SELECT id,state_hash FROM cache_recovery_adoptions ORDER BY id")).toEqual(rows);
+    const history = archivedHistory(f.port);
+    const restored = (await history.list()).find(entry => entry.source === "cache-recovery");
+    if (!restored) throw new Error("缺少草稿恢复版本");
+    const version = await history.read(restored.sequence);
+    expectReplay(version.previousUpdates, f.base);
+    expectReplay(version.updates, Y.encodeStateAsUpdate(f.doc));
     expect(
       f.read(
         "SELECT metadata FROM local_content_history WHERE json_extract(metadata,'$.source')='cache-recovery'"

@@ -29,6 +29,105 @@ export function localContentCacheId(source: ContentDetailResponse, context: Cont
   return `local:${source.librarySourceId}:${source.documentId}${context.generation ? `:${context.generation}` : ""}`;
 }
 
+/** 其他视图已写入缓存时，本视图的完整编码不足以证明历史起点。 */
+async function readCacheCheckpoint(
+  metadata: tauri.CachedContentSession,
+  view: Y.Doc,
+  update: Uint8Array
+) {
+  const cached = await tauri.collabReadCache(metadata.id, { preserveCorrupt: true });
+  const source = cached?.metadata.source;
+  if (
+    !cached ||
+    !source ||
+    !metadata.source ||
+    cached.metadata.id !== metadata.id ||
+    cached.metadata.mode !== "local" ||
+    cached.metadata.baselineId !== metadata.baselineId ||
+    cached.metadata.epoch !== metadata.epoch ||
+    (source.generation != null && source.generation !== metadata.source.generation) ||
+    source.librarySourceId !== metadata.source.librarySourceId ||
+    source.contentDocumentId !== metadata.source.contentDocumentId ||
+    source.contentId !== metadata.source.contentId ||
+    source.contentCreatedAt !== metadata.source.contentCreatedAt
+  )
+    throw new Error("CONTENT_SOURCE_CONFLICT: 同步期间缓存来源已变化，保留原输入");
+  const doc = new Y.Doc({ gc: false });
+  try {
+    Y.applyUpdate(doc, base64ToBytes(cached.state));
+    const identity = readDocumentIdentity(view);
+    for (const delta of cached.updates) Y.applyUpdate(doc, base64ToBytes(delta));
+    Y.applyUpdate(doc, update);
+    await validateNodeDocument(
+      doc,
+      { ...identity, baselineId: metadata.baselineId, epoch: metadata.epoch },
+      undefined,
+      { allowLocalResources: true }
+    );
+    return { revision: cached.revision, state: bytesToBase64(Y.encodeStateAsUpdate(doc)) };
+  } finally {
+    doc.destroy();
+  }
+}
+
+/** 完整回放起点必须覆盖同一修订的耐久缓存，并且只包含本次提交的增量。 */
+export async function appendLocalCache(
+  payload: Parameters<typeof tauri.collabWriteCache>[0],
+  view: Y.Doc,
+  update: Uint8Array,
+  check: () => void
+) {
+  let { expectedRevision, history } = payload;
+  let checkpointRequired = false;
+  let conflicts = 0;
+  for (;;) {
+    let replicaBaseline = payload.replicaBaseline;
+    let revision = expectedRevision;
+    if (checkpointRequired || (replicaBaseline && !revision)) {
+      const latest = await readCacheCheckpoint(payload.metadata, view, update);
+      revision = latest.revision;
+      if (checkpointRequired && history) history = { ...history, checkpoint: latest.state };
+      else replicaBaseline = latest.state;
+    }
+    check();
+    try {
+      const committed = await tauri.collabWriteCache({
+        ...payload,
+        expectedRevision: revision,
+        replicaBaseline,
+        history,
+      });
+      const covered =
+        (expectedRevision && revision === expectedRevision) ||
+        (replicaBaseline && replicaBaseline === payload.replicaBaseline);
+      return {
+        coveredRevision: covered ? committed : undefined,
+        checkpoint: checkpointRequired,
+        merged: !!history?.mergeInto,
+      };
+    } catch (error) {
+      const message = String(error);
+      if (revision && message.includes("COLLAB_CACHE_CONFLICT") && conflicts++ < 3) {
+        expectedRevision = undefined;
+      } else if (history?.mergeInto && message.includes("HISTORY_GROUP_CHANGED")) {
+        history = {
+          ...history,
+          mergeInto: undefined,
+          mergedState: undefined,
+          checkpoint: undefined,
+        };
+        checkpointRequired = false;
+      } else if (
+        history &&
+        !checkpointRequired &&
+        message.includes("HISTORY_CHECKPOINT_REQUIRED")
+      ) {
+        checkpointRequired = true;
+      } else throw error;
+    }
+  }
+}
+
 export function projectLocalContent(doc: Y.Doc, paths: ReadonlyMap<string, string>): ContentNode[] {
   const contracts = doc.getMap("node-tree:contracts").toJSON() as ContentContractDictionary;
   const map = (nodes: ContentNode[]): ContentNode[] =>
@@ -262,8 +361,9 @@ export async function loadLocalContent(options: {
       )
         metadata.source.projectionRevision = source.revision ?? undefined;
       options.check();
+      let cacheRevision = cached?.revision;
       if (!cached && options.cacheMode !== "read-only")
-        await tauri.collabWriteCache(
+        cacheRevision = await tauri.collabWriteCache(
           {
             documentId: options.cacheId,
             ...nodeRetentions(doc),
@@ -315,7 +415,7 @@ export async function loadLocalContent(options: {
         return revision;
       };
       if (options.cacheMode !== "read-only") await recover(source, base);
-      return { doc, metadata, cached, base, source, paths, recoveryOrigin, recover };
+      return { doc, metadata, cached, cacheRevision, base, source, paths, recoveryOrigin, recover };
     } catch (error) {
       doc?.destroy();
       throw error;

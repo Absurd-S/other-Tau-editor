@@ -39,6 +39,10 @@ pub struct ContentHistoryWrite {
     pub(crate) resource_proofs: Option<Vec<crate::history_resources::HistoryResourceCommit>>,
 }
 impl ContentHistoryWrite {
+    pub(crate) fn has_checkpoint(&self) -> bool {
+        self.checkpoint.is_some()
+    }
+
     pub(crate) fn is_action(&self) -> bool {
         matches!(self.kind.as_deref(), Some("undo" | "restore"))
     }
@@ -201,6 +205,70 @@ pub fn prepare(connection: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+pub(crate) fn record_replica_baseline(
+    connection: &Connection,
+    metadata: &Value,
+    state: &[u8],
+) -> Result<(), String> {
+    let id = archive_id(metadata).ok_or("同步历史缺少正文来源")?;
+    let baseline = metadata["baselineId"].as_str().ok_or("同步历史缺少基线")?;
+    let digest = format!("{:x}", Sha256::digest(state));
+    // 只有尚无后继的同步起点可以被下一次接收替换，已被本机编辑引用的版本永不改写。
+    let replaced = connection
+        .execute(
+            "UPDATE local_content_history SET state=?3,metadata=json_set(metadata,'$.stateHash',?4)
+         WHERE document_id=?1 AND baseline_id=?2
+         AND sequence=(SELECT MAX(sequence) FROM local_content_history WHERE document_id=?1)
+         AND checkpoint=sequence AND json_extract(metadata,'$.kind')='baseline'
+         AND json_extract(metadata,'$.source')='replica'",
+            params![id, baseline, state, digest],
+        )
+        .map_err(|e| e.to_string())?;
+    if replaced == 0 {
+        let sequence: i64 = connection.query_row(
+            "SELECT coalesce(max(sequence),-1)+1 FROM local_content_history WHERE document_id=?1",
+            [&id], |row| row.get(0)
+        ).map_err(|e| e.to_string())?;
+        let operation = format!("baseline:{sequence}");
+        let entry = json!({"sequence": sequence, "operationId": operation, "actorId": "",
+            "actorName": "", "kind": "baseline", "time": now_millis()?, "source": "replica", "stateHash": digest});
+        connection
+            .execute(
+                "INSERT INTO local_content_history VALUES(?1,?2,?3,?4,?2,?5,?6)",
+                params![id, sequence, operation, baseline, entry.to_string(), state],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record_session_snapshot(
+    connection: &Connection,
+    metadata: &Value,
+    bytes: &[u8],
+    reuse_history_head: bool,
+) -> Result<(), String> {
+    let Some(id) = archive_id(metadata) else {
+        return Ok(());
+    };
+    let baseline = metadata["baselineId"].as_str().ok_or("正文历史缺少基线")?;
+    // 会话重建或合入离线增量后，只有完整原件相同才能沿用旧头。
+    let covered = connection
+        .query_row(
+            "SELECT baseline_id=?2 AND (?3 OR (checkpoint=sequence AND state=?4))
+         FROM local_content_history WHERE document_id=?1 ORDER BY sequence DESC LIMIT 1",
+            params![id, baseline, reuse_history_head, bytes],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
+    if covered {
+        return Ok(());
+    }
+    record(connection, metadata, bytes, true, None)
+}
+
 pub fn record(
     connection: &Connection,
     metadata: &Value,
@@ -225,12 +293,9 @@ pub fn record(
         .optional()
         .map_err(|error| error.to_string())?;
     let sequence = head.as_ref().map(|row| row.0 + 1).unwrap_or(0);
-    let prior = head.as_ref().filter(|row| row.1 == baseline);
-    if snapshot {
-        if prior.is_some() {
-            return Ok(());
-        }
-    } else if prior.is_none() {
+    // 归档起点没有前序，完整快照必须从自身开始回放。
+    let prior = head.as_ref().filter(|row| !snapshot && row.1 == baseline);
+    if !snapshot && prior.is_none() {
         return Err("本机历史缺少当前正文基线，请重新打开正文".into());
     }
     let mut replay_bytes = 0i64;
@@ -294,7 +359,7 @@ pub fn record(
         None=>write.and_then(|w|w.target)
     };
     let millis = now_millis()?;
-    let value = json!({
+    let mut value = json!({
         "sequence": sequence,
         "operationId": operation_id,
         "actorId": if snapshot { "" } else { "local" },
@@ -304,6 +369,9 @@ pub fn record(
         "target": native_target,
         "targetVersion": write.and_then(|input| input.target_version.as_ref()),
     });
+    if snapshot {
+        value["stateHash"] = json!(format!("{:x}", Sha256::digest(&state)));
+    }
     connection
         .execute(
             "INSERT INTO local_content_history VALUES (?1,?2,?3,?4,?5,?6,?7)",

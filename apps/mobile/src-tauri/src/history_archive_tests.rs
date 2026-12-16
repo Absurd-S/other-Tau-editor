@@ -81,6 +81,82 @@ fn compressed_backup_keeps_original_bytes_and_empty_retired_markers() {
 }
 
 #[test]
+fn mobile_archive_binds_the_original_bytes_even_when_the_replica_seed_changes() {
+    use sha2::{Digest, Sha256};
+    let directory = TempDir::new();
+    let path = directory.path().join("mobile.db");
+    let cache = Connection::open(&path).unwrap();
+    content_history::prepare(&cache).unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!(
+        "../../../../packages/db-schema/schema/main.sql"
+    ))
+    .unwrap();
+    db.execute_batch("INSERT INTO library_identity VALUES(1,'library','original',NULL,1);INSERT INTO contents(id,create_time,update_time,content)VALUES(1,1,1,'[]');INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(1,'article',4,'[]','body');").unwrap();
+    content_history::record(&cache, &metadata(), b"first", true, None).unwrap();
+    cache
+        .execute(
+            "UPDATE local_content_history SET metadata=json_remove(metadata,'$.stateHash')",
+            [],
+        )
+        .unwrap();
+    content_history::record(
+        &cache,
+        &metadata(),
+        b"one",
+        false,
+        Some(&edit("one", None, None)),
+    )
+    .unwrap();
+    for value in [b"remote-a", b"remote-b"] {
+        content_history::record_replica_baseline(&cache, &metadata(), value).unwrap();
+    }
+    content_history::record(
+        &cache,
+        &metadata(),
+        b"two",
+        false,
+        Some(&edit("two", None, None)),
+    )
+    .unwrap();
+    let sealed = |op: &str| {
+        cache.query_row(
+        "SELECT json_extract(metadata,'$.sealed') IS 1 FROM local_content_history WHERE operation_id=?",
+        [op],|r|r.get::<_,bool>(0)).unwrap()
+    };
+    capture(&mut db, &path, Some("article"), false, None).unwrap();
+    let first = db
+        .query_row(
+            "SELECT sequence FROM content_history_versions WHERE version_key='op:one'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    capture(&mut db, &path, Some("article"), false, Some(first)).unwrap();
+    assert!(sealed("one"));
+    assert!(!sealed("two"));
+    for _ in 0..2 {
+        capture(&mut db, &path, None, false, None).unwrap();
+        assert!(sealed("one") && sealed("two"));
+        for (op, original) in [("op:one", &b"first"[..]), ("op:two", &b"remote-b"[..])] {
+            let (key,meta,state):(String,String,Vec<u8>)=db.query_row("SELECT p.version_key,p.metadata,p.state FROM content_history_versions v JOIN content_history_versions p ON p.id=v.previous_id WHERE v.version_key=?",[op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(state, original);
+            assert_eq!(
+                key,
+                format!(
+                    "observed-base:{}",
+                    json!([
+                        json!(["library", "article"]).to_string(),
+                        format!("{:x}", Sha256::digest(original)),
+                        meta
+                    ])
+                )
+            );
+        }
+    }
+}
+
+#[test]
 fn downgraded_reader_keeps_the_local_undo_target() {
     let db = Connection::open_in_memory().unwrap();
     content_history::prepare(&db).unwrap();

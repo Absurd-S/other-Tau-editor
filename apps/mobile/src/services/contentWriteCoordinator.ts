@@ -1,4 +1,5 @@
 import { PluginConflictError } from "@tau/plugins";
+import type { ContentWriteContext } from "./content-write-context";
 import type { ContentDetailResponse } from "../types";
 
 type Writer = {
@@ -10,6 +11,33 @@ const writers = new Map<string, Set<Writer>>();
 const keyOf = (library: string, document: string) => JSON.stringify([library, document]);
 const operations = new Map<string, Promise<unknown>>();
 
+// 只通知当前代次的活动视图，包含没有注册保存动作的只读视图。
+const readers = new Set<{ context: ContentWriteContext; refresh(trace?: unknown): void }>();
+
+export function registerReplicaReader(
+  context: ContentWriteContext,
+  refresh: (trace?: unknown) => void
+) {
+  const reader = { context, refresh };
+  readers.add(reader);
+  refresh();
+  return () => {
+    readers.delete(reader);
+  };
+}
+
+export function refreshReplicaReaders(context: ContentWriteContext, trace?: unknown) {
+  for (const reader of readers) {
+    const target = reader.context;
+    if (
+      target.database === context.database &&
+      target.generation === context.generation &&
+      target.version === context.version
+    )
+      reader.refresh(trace);
+  }
+}
+
 export function contentWritesSettled(): boolean {
   return (
     operations.size === 0 &&
@@ -19,7 +47,7 @@ export function contentWritesSettled(): boolean {
 
 /** 同一资料代次内的正文初始化与候选提交串行，界面输入不持有这个锁。 */
 export function serializeContentWrite<T>(
-  context: import("./content-write-context").ContentWriteContext,
+  context: ContentWriteContext,
   document: string,
   write: () => Promise<T>
 ): Promise<T> {

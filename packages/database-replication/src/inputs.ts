@@ -9,6 +9,7 @@ import { decodeReplicaEvent, valueReferences } from "@tau/db-schema/replication"
 import type {
   ReplicaDecodeLimits,
   ReplicaEvent,
+  ReplicaReferenceInput,
   EventOutcome,
   ReplicationProfile,
   RowReference,
@@ -18,6 +19,8 @@ import type { EventWindowSelection, PublicationTail, TailReader } from "./event-
 // 重放仍需全部事件的顺序和身份。超额正文只保留原件见证，按需从同一资料库读回。
 class ReplayBodies {
   private remaining = 8 * 1024 * 1024;
+  // 给超额原件的依赖和行地址留出空间，避免扫描引用时反复解码大字段。
+  private readonly reserved = 512 * 1024;
   private last?: { id: string; hash: string; event: ReplicaEvent };
   private readonly payload: Database.Statement;
   constructor(
@@ -26,18 +29,51 @@ class ReplayBodies {
   ) {
     this.payload = db.prepare("SELECT payload FROM replica_events WHERE id=?").pluck();
   }
-  retain(event: ReplicaEvent, bytes: Uint8Array): ReplicaEvent {
-    const size = boundedSize(event, this.remaining);
-    if (size <= this.remaining) {
+  retain(
+    event: ReplicaEvent,
+    bytes: Uint8Array,
+    references: Map<ReplicaEvent, ReplicaReferenceInput>
+  ): ReplicaEvent {
+    const available = this.remaining - this.reserved;
+    const size = boundedSize(event, available);
+    // 避免历史开头的整篇快照耗尽后续小事务的驻留预算。
+    if (size <= available && (size <= 64 * 1024 || this.remaining - size >= 4 * 1024 * 1024)) {
       this.remaining -= size;
       replicaWork(this.db).replayRetainedBytes += size;
       return event;
     }
     const { protocol, actor, sequence, clock, source, epoch, profile, id } = event;
-    return this.deferred(
+    const deferred = this.deferred(
       { protocol, actor, sequence, clock, source, epoch, profile, id },
       bytesHash(bytes)
     );
+    if (this.remaining > 0) {
+      const input: ReplicaReferenceInput = {
+        id,
+        dependencies: event.dependencies,
+        mutations: event.mutations.map(mutation => {
+          if (mutation.kind === "delete") return mutation;
+          const fields = Object.fromEntries(
+            Object.entries(mutation.fields)
+              .filter(([, value]) => valueReferences(value).length)
+              .map(([key, value]) => [
+                key,
+                value.kind === "reference"
+                  ? value
+                  : { kind: "values" as const, values: [], references: value.references },
+              ])
+          );
+          return { ...mutation, fields };
+        }),
+      };
+      const retained = boundedSize(input, this.remaining);
+      if (retained <= this.remaining) {
+        this.remaining -= retained;
+        replicaWork(this.db).replayRetainedBytes += retained;
+        references.set(deferred, input);
+      }
+    }
+    return deferred;
   }
   private deferred(
     header: Omit<ReplicaEvent, "dependencies" | "mutations">,
@@ -180,18 +216,20 @@ export function readReplicaInputs(
   const allEvents = (reason: string) => {
     beforeFull?.(reason);
     const bodies = new ReplayBodies(db, reload);
+    const references = new Map<ReplicaEvent, ReplicaReferenceInput>();
     const decoded: ReplicaEvent[] = [],
       quarantined: string[] = [];
     for (const row of db
       .prepare("SELECT payload,equivocated FROM replica_events")
       .iterate() as Iterable<StoredEvent>) {
       const bytes = readPacket(db, row.payload);
-      const event = bodies.retain(decode(bytes), bytes);
+      const event = bodies.retain(decode(bytes), bytes, references);
       decoded.push(event);
       if (row.equivocated) quarantined.push(event.id);
     }
     return {
       decoded,
+      references,
       quarantined,
       incremental: false,
       appendOnly: false,
@@ -391,6 +429,7 @@ export function readReplicaInputs(
   );
   return {
     decoded,
+    references: undefined,
     quarantined,
     incremental,
     appendOnly: incremental && !retryTail,

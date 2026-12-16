@@ -14,6 +14,7 @@ vi.mock("@tauri-apps/api/event", () => ({
     return events.stop;
   }),
 }));
+import { registerReplicaReader } from "../contentWriteCoordinator";
 import { subscribeReplicaNotices } from "../replica-notices";
 import { setActiveDatabase } from "../database-runtime";
 
@@ -162,6 +163,43 @@ it("原查询保持旧数据，接收期间的新提交在进行中的读取完�
   } finally {
     logs.mockRestore();
     stop();
+    unsubscribe();
+    client.clear();
+  }
+});
+
+it("活动正文只接收本库同代次的提交，查询未完成也能合入，关闭后不再唤醒", async () => {
+  setActiveDatabase("library");
+  const context = { database: "library", generation: "generation", version: 0 };
+  const client = new QueryClient();
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const observer = new QueryObserver(client, { queryKey: ["pending"], queryFn: () => waiting });
+  const unsubscribe = observer.subscribe(() => undefined);
+  const stop = await subscribeReplicaNotices(context, client);
+  let dirty = false;
+  const close = registerReplicaReader(context, () => {
+    dirty = true;
+  });
+  const deliver = (table: string, generation = context.generation) =>
+    events.deliver?.({ payload: { ...context, generation, tables: [table] } });
+  try {
+    dirty = false;
+    deliver("content_document_states", "old");
+    deliver("content_document_history_receipts");
+    expect(dirty).toBe(false);
+    deliver("content_document_states");
+    expect(dirty).toBe(true);
+    close();
+    dirty = false;
+    deliver("contents");
+    expect(dirty).toBe(false);
+  } finally {
+    close();
+    stop();
+    release();
     unsubscribe();
     client.clear();
   }

@@ -316,8 +316,11 @@ export function appendLocalReplicaEvent(
   );
 }
 
+/** 仅供定位行和依赖；合并及约束校验必须读取完整原件。 */
+export type ReplicaReferenceInput = Pick<ReplicaEvent, "id" | "dependencies" | "mutations">;
+
 function effectiveDependencies(
-  event: ReplicaEvent,
+  event: ReplicaReferenceInput,
   baseline: ReadonlyMap<string, LogicalRow>,
   profile: ReplicationProfile
 ): string[] {
@@ -362,7 +365,8 @@ export function reconcileReplicaEvents(
   ) => void,
   publicationGroups: readonly ReplicaPublicationGroup[] = [],
   deferredEvents: ReadonlyMap<string, readonly string[]> = new Map(),
-  onAppliedUnit?: AppliedUnitObserver
+  onAppliedUnit?: AppliedUnitObserver,
+  references?: ReadonlyMap<ReplicaEvent, ReplicaReferenceInput>
 ): MergePlan {
   const decisions: MergeDecisions = { codec: 0, lww: 0, deleteWins: 0, atomic: 0, yjs: 0, chat: 0 };
   if (checkpoint.profile !== profile.hash) throw new Error("复制检查点 schema 不兼容");
@@ -413,7 +417,8 @@ export function reconcileReplicaEvents(
       onApplied,
       deferredEvents,
       onAppliedUnit,
-      decisions
+      decisions,
+      references
     );
   const ordered = [...events.values()].filter(event => !invalid.has(event.id)).sort(compareStamp);
   const outcomes = new Map<string, EventOutcome>();
@@ -426,7 +431,7 @@ export function reconcileReplicaEvents(
     });
   let state: ReadonlyMap<string, LogicalRow> = baseline;
   for (const event of ordered) {
-    const dependencies = effectiveDependencies(event, baseline, profile);
+    const dependencies = effectiveDependencies(references?.get(event) ?? event, baseline, profile);
     if (
       dependencies.some(id => {
         const dependency = events.get(id);
@@ -594,14 +599,18 @@ function reconcilePublications(
     | undefined,
   deferredEvents: ReadonlyMap<string, readonly string[]>,
   onAppliedUnit: AppliedUnitObserver | undefined,
-  decisions: MergeDecisions
+  decisions: MergeDecisions,
+  references?: ReadonlyMap<ReplicaEvent, ReplicaReferenceInput>
 ): MergePlan {
   let pending = publicationUnits(events, groups, knownApplied);
   const outcomes = new Map<string, EventOutcome>();
   let state: ReadonlyMap<string, LogicalRow> = baseline;
   const dependencies = new Map<string, readonly string[]>();
   for (const event of events.values())
-    dependencies.set(event.id, effectiveDependencies(event, baseline, profile));
+    dependencies.set(
+      event.id,
+      effectiveDependencies(references?.get(event) ?? event, baseline, profile)
+    );
   const conflict = (unit: PublicationUnit, reason: string) => {
     const conflictId = canonicalJson([
       unit.group ? "publication" : "constraint",

@@ -1,6 +1,7 @@
 import { recordReplicaDiagnostic } from "@tau/database-replication/diagnostics";
 import { listen } from "@tauri-apps/api/event";
 import type { QueryClient } from "@tanstack/react-query";
+import { refreshReplicaReaders } from "./contentWriteCoordinator";
 import { getQueryClient } from "../router/query/PageQueryProvider";
 import { publishReminderChange } from "../features/reminders/changes";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
@@ -161,6 +162,18 @@ export async function subscribeReplicaNotices(
   };
   const stop = await subscribeReplicaCommits(context, (tables, trace) => {
     diagnosticContext = trace;
+    if (
+      tables.some(table =>
+        [
+          "*",
+          "content_document_states",
+          "content_documents",
+          "contents",
+          "content_document_intents",
+        ].includes(table)
+      )
+    )
+      refreshReplicaReaders(context, trace);
     for (const table of tables) pendingTables?.add(table);
     if (pendingTables && (pendingTables.size > 256 || pendingTables.has("*")))
       pendingTables = undefined;
@@ -168,6 +181,7 @@ export async function subscribeReplicaNotices(
       chatsDirty = true;
     refresh();
   });
+  refreshReplicaReaders(context);
   refresh();
   return () => {
     closed = true;
