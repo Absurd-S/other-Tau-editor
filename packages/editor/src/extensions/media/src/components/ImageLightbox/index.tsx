@@ -89,11 +89,11 @@ const LightboxView = ({ items, index, setIndex, close }: LightboxViewProps) => {
   const item = items[index];
   const hasMany = items.length > 1;
 
-  // 打开时接管焦点，关闭时还给原处
+  // 关闭时恢复焦点，避免正文滚回原光标位置。
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     rootRef.current?.focus();
-    return () => previous?.focus?.();
+    return () => previous?.focus?.({ preventScroll: true });
   }, []);
 
   useEffect(() => {
