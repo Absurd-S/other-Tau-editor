@@ -6,6 +6,8 @@
 import type { BoardElement } from "@tau/whiteboard";
 import type { Whiteboard } from "@/types";
 
+export type WhiteboardInfo = Pick<Whiteboard, "title" | "description" | "tags">;
+
 export interface WhiteboardPage {
   /** 子白板 id（whiteboard-content 页面参数） */
   id: number;

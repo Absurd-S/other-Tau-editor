@@ -13,6 +13,7 @@
   "delete": "Delete",
   "deleteFailed": "Could not delete",
   "saveFailed": "Could not save",
+  "titleConflict": "The whiteboard title changed. Copy any edits you want to keep, then reopen the dialog and try again.",
   "createFailed": "Could not create",
   "operationFailed": "Operation failed",
   "deleted": "Deleted “{{title}}”",

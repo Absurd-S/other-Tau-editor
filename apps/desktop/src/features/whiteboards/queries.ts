@@ -35,7 +35,9 @@ import { WHITEBOARD_DOCUMENT_VERSION } from "@tau/whiteboard";
 import type { ContentEntityTarget } from "@tau/db-schema/content-identities";
 import type { Whiteboard, WhiteboardDirectoryEntry, WhiteboardPageHeader } from "@/types";
 import { toast } from "@tau/ui";
-import { normalizeTags, toItem, type WhiteboardItem } from "./model";
+import { normalizeTags, toItem, type WhiteboardInfo, type WhiteboardItem } from "./model";
+import type { BoardCanvasHandle } from "./components/BoardCanvas";
+import { saveWhiteboardInfo } from "./save-info";
 import { useDatabaseCommands, useDatabaseConnectionId } from "@/hooks/useDatabaseCommands";
 import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
 
@@ -164,11 +166,7 @@ const invalidateList = (client: QueryClient) =>
 
 /* ───────── 写入 ───────── */
 
-export interface WhiteboardInfo {
-  title: string;
-  description: string;
-  tags: string[];
-}
+const infoCommands = { getWhiteboardDirectory, updateWhiteboardMeta };
 
 /** 新白板的第一页：空画布 */
 const emptyPage = (name: string) => ({
@@ -186,6 +184,7 @@ export function useWhiteboardMutations() {
   const client = useQueryClient();
   const uploadResource = useUploadResource();
   const database = useSettingStore(state => state.setting.database.active);
+  const { commands } = useDatabaseCommands(infoCommands, database);
 
   return useMemo(() => {
     const patchItem = (board: Whiteboard) => {
@@ -200,7 +199,7 @@ export function useWhiteboardMutations() {
       id: number,
       patch: Partial<Pick<Whiteboard, "title" | "description" | "tags" | "snapshot">>
     ) => {
-      const board = await updateWhiteboardMeta(id, patch);
+      const board = await commands.updateWhiteboardMeta(id, patch);
       patchItem(board);
       return board;
     };
@@ -219,12 +218,13 @@ export function useWhiteboardMutations() {
         return board;
       },
 
-      saveInfo(id: number, info: WhiteboardInfo, titleInDocument = false) {
-        return updateMeta(id, {
-          ...(titleInDocument ? {} : { title: info.title.trim() }),
-          description: info.description.trim(),
-          tags: normalizeTags(info.tags),
-        });
+      async saveInfo(
+        initial: WhiteboardInfo & { id: number },
+        next: WhiteboardInfo,
+        canvas?: BoardCanvasHandle
+      ) {
+        const board = await saveWhiteboardInfo(database, commands, initial, next, canvas);
+        if (board) patchItem(board);
       },
 
       /** 选本地图片作封面；取消选择返回 false */
@@ -262,7 +262,7 @@ export function useWhiteboardMutations() {
         }
       },
     };
-  }, [client, uploadResource, database]);
+  }, [client, uploadResource, database, commands]);
 }
 
 /* ───────── 详情（多页） ───────── */

@@ -15,8 +15,10 @@ import {
   resolveActiveWhiteboardHost,
 } from "@/services/whiteboard-documents/agent-scope";
 import { queryClient } from "@/queryClient";
+import { rememberDatabaseConnection } from "@/services/command-context";
 import { desktopLocaleSource } from "@/app/i18n/runtime";
 import { whiteboardChromeTranslator } from "../i18n-chrome";
+import { saveWhiteboardInfo, WhiteboardTitleConflict } from "../save-info";
 import { DocumentBoardCanvas } from "../components/DocumentBoardCanvas";
 import { OutlineToggle } from "../components/OutlineToggle";
 import { ShelfToggle } from "../components/ShelfToggle";
@@ -55,6 +57,9 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("@/commands", () => ({
   getAllWhiteboards: vi.fn(),
+  getWhiteboardDirectory: vi.fn(),
+  updateWhiteboardMeta: vi.fn(),
+  rememberWhiteboardPage: vi.fn(),
   getWhiteboardById: vi.fn(),
   getWhiteboardByContentId: vi.fn(),
   searchEntities: async () => [],
@@ -164,6 +169,7 @@ vi.mock("@/features/shared/whiteboard/DesktopWhiteboard", async () => {
 let root: ReturnType<typeof createRoot> | undefined;
 let source: Y.Doc;
 beforeEach(() => {
+  rememberDatabaseConnection({ databaseName: "A", connectionId: "whiteboard-test" });
   queryClient.clear();
   vi.clearAllMocks();
   vi.stubGlobal(
@@ -263,12 +269,56 @@ it("右栏让位后释放高优先级句柄并恢复页面宿主，画布会话�
   expect(resolveActiveWhiteboardHost("A")?.hostId).not.toBe(dock.hostId);
 });
 
-it("项目关联的白板通过文档会话编辑，离页前确认增量保存", async () => {
-  // 关联入口曾把托管页当旧快照打开，误报版本过高且无法保存。
+function persistAppends() {
   mocks.append.mockImplementation(async (_lease: string, _batch: string, update: Uint8Array) => {
     Y.applyUpdate(source, update);
     return { revision: ++mocks.revision, projectedRevision: mocks.revision };
   });
+}
+
+it("列表给未命名白板命名后可以再次改名，过期表单不能覆盖新标题或改动页名", async () => {
+  // 列表曾把托管标题交给元信息接口，导致首次命名被主进程拒绝。
+  const initial = { id: 3, title: "", description: "", tags: [] };
+  const commands = {
+    getWhiteboardDirectory: async () => [
+      {
+        ...initial,
+        documentId: mocks.docId,
+        activeWhiteboardContentId: null,
+        whiteboardContentIds: [41],
+        whiteboardContentList: [
+          { id: 41, name: "甲", data: { documentId: mocks.docId, pageId: mocks.pageId } },
+        ],
+      },
+    ],
+    updateWhiteboardMeta: async () => {
+      throw new Error("只改托管标题不应写入元信息");
+    },
+  };
+  persistAppends();
+  const saved = new WhiteboardModel(source);
+  const entry = whiteboardDocumentEntry({ databaseName: "A", contentId: 41 }, mocks.docId);
+  const release = entry.retain();
+  try {
+    const named = { ...initial, title: "第一版" };
+    await saveWhiteboardInfo("A", commands, initial, named);
+    expect(saved.read().title).toBe("第一版");
+    await saveWhiteboardInfo("A", commands, named, { ...named, title: "  修订  " });
+    await expect(
+      saveWhiteboardInfo("A", commands, named, { ...named, title: "过期编辑" })
+    ).rejects.toBeInstanceOf(WhiteboardTitleConflict);
+    expect(saved.read().title).toBe("修订");
+    expect(saved.read().pages.map(page => page.title)).toEqual(["甲", "乙"]);
+  } finally {
+    saved.dispose();
+    release();
+  }
+  await vi.waitFor(() => expect(entry.getSnapshot().phase).toBe("idle"));
+});
+
+it("项目关联的白板通过文档会话编辑，离页前确认增量保存", async () => {
+  // 关联入口曾把托管页当旧快照打开，误报版本过高且无法保存。
+  persistAppends();
   const container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);

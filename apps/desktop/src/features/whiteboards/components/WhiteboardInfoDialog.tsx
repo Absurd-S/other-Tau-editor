@@ -8,8 +8,8 @@ import { useEffect, useState } from "react";
 import { Hash, Plus, X } from "lucide-react";
 import { Button, Dialog, DialogBody, Input, Textarea, toast } from "@tau/ui";
 import { useWhiteboardI18n, whiteboardTranslator } from "../i18n";
-import { normalizeTags } from "../model";
-import type { WhiteboardInfo } from "../queries";
+import { normalizeTags, type WhiteboardInfo } from "../model";
+import { WhiteboardTitleConflict } from "../save-info";
 
 export interface WhiteboardInfoDialogProps {
   open: boolean;
@@ -66,7 +66,15 @@ export function WhiteboardInfoDialog({
     setSaving(true);
     onSubmit({ title, description, tags: normalizeTags([...tags, draft]) })
       .then(onClose)
-      .catch(() => toast.error(whiteboardTranslator.t(editing ? "saveFailed" : "createFailed")))
+      .catch(error => {
+        const key =
+          error instanceof WhiteboardTitleConflict
+            ? "titleConflict"
+            : editing
+              ? "saveFailed"
+              : "createFailed";
+        toast.error(whiteboardTranslator.t(key));
+      })
       .finally(() => setSaving(false));
   };
 

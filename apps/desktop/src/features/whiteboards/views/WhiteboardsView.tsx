@@ -257,7 +257,7 @@ export function WhiteboardsView() {
         onClose={() => setDialog(null)}
         onSubmit={async info => {
           if (dialog?.mode === "edit") {
-            await mutations.saveInfo(dialog.item.id, info);
+            await mutations.saveInfo(dialog.item, info);
             toast.success(whiteboardTranslator.t("saved"));
             return;
           }

@@ -25,7 +25,7 @@ import {
   WHITEBOARD_PAGE_HOST,
 } from "@/features/shared/whiteboard/components/Document/DocumentHostContext";
 import { WhiteboardInfoDialog } from "../components/WhiteboardInfoDialog";
-import { parseTrail, rankTags, type TrailStep } from "../model";
+import { parseTrail, rankTags, type TrailStep, type WhiteboardInfo } from "../model";
 import type { WhiteboardDirectoryEntry } from "@/types";
 import {
   WhiteboardNavContext,
@@ -61,8 +61,7 @@ function Detail({ id, page, trailParam }: { id: number; page?: number; trailPara
   const mutations = useWhiteboardMutations();
   const { items } = useWhiteboardDirectory();
   const canvasRef = useRef<BoardCanvasHandle>(null);
-  const [infoOpen, setInfoOpen] = useState(false);
-  const infoTitle = useRef("");
+  const [info, setInfo] = useState<WhiteboardInfo | null>(null);
   const [newPageName, setNewPageName] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: number; name: string } | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -213,9 +212,11 @@ function Detail({ id, page, trailParam }: { id: number; page?: number; trailPara
             type="button"
             title={t("edit")}
             onClick={() => {
-              infoTitle.current =
-                canvasRef.current?.document?.snapshot().title ?? board?.title ?? "";
-              setInfoOpen(true);
+              setInfo({
+                title: canvasRef.current?.document?.snapshot().title ?? board.title,
+                description: board.description ?? "",
+                tags: board.tags,
+              });
             }}
             className="text-ink-1 hover:bg-hover min-w-0 truncate rounded-[6px] px-1.5 py-0.5 font-medium"
           >
@@ -234,18 +235,6 @@ function Detail({ id, page, trailParam }: { id: number; page?: number; trailPara
   usePageBreadcrumb(PAGE_KEY, breadcrumb);
 
   const knownTags = useMemo(() => rankTags(items ?? []).map(t => t.name), [items]);
-  // 只随信息本身变化（切页也会更新 board，不能让打开着的编辑弹窗被重置）
-  const title = board?.title;
-  const description = board?.description;
-  const tagsKey = JSON.stringify(board?.tags ?? []);
-  const info = useMemo(
-    () =>
-      title === undefined
-        ? null
-        : { title, description: description ?? "", tags: JSON.parse(tagsKey) as string[] },
-    [title, description, tagsKey]
-  );
-
   if (loading) return <Loading />;
   if (!board || activeId === null)
     return <div className="text-ink-2 p-6">{chromeT("chrome.readFailed")}</div>;
@@ -384,31 +373,15 @@ function Detail({ id, page, trailParam }: { id: number; page?: number; trailPara
       />
 
       <WhiteboardInfoDialog
-        open={infoOpen}
+        open={info !== null}
         initial={info}
         knownTags={knownTags}
-        onClose={() => setInfoOpen(false)}
+        onClose={() => setInfo(null)}
         onSubmit={async next => {
-          if (documentId) {
-            const api = canvasRef.current?.document;
-            if (!api) throw new Error("白板文档尚未就绪");
-            const current = api.snapshot().title,
-              desired = next.title.trim();
-            if (
-              desired !== infoTitle.current.trim() &&
-              current !== infoTitle.current &&
-              current !== desired
-            )
-              throw new Error("标题已被其他编辑更新，当前输入已保留，请核对后再保存");
-            if (desired !== infoTitle.current.trim() && current !== desired)
-              await api.submit([
-                {
-                  type: "edit_title",
-                  edit: { offset: 0, remove: current.length, text: desired },
-                },
-              ]);
-          }
-          await mutations.saveInfo(id, next, !!documentId);
+          if (!info) return;
+          const canvas = canvasRef.current;
+          if (documentId && !canvas?.document) throw new Error("白板文档尚未就绪");
+          await mutations.saveInfo({ id, ...info }, next, canvas ?? undefined);
           toast.success(whiteboardChromeTranslator.t("chrome.saved"));
         }}
       />

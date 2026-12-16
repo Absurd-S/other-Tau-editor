@@ -13,6 +13,7 @@
   "delete": "刪除",
   "deleteFailed": "刪除失敗",
   "saveFailed": "儲存失敗",
+  "titleConflict": "白板標題已被修改。請保留需要的輸入，重新開啟編輯資訊後再試。",
   "createFailed": "建立失敗",
   "operationFailed": "操作失敗",
   "deleted": "已刪除「{{title}}」",

@@ -13,6 +13,7 @@
   "delete": "删除",
   "deleteFailed": "删除失败",
   "saveFailed": "保存失败",
+  "titleConflict": "白板标题已被修改。请保留需要的输入，重新打开编辑信息后再试。",
   "createFailed": "创建失败",
   "operationFailed": "操作失败",
   "deleted": "已删除「{{title}}」",
