@@ -55,6 +55,8 @@ describe("buildProjectTreeData", () => {
 
     expect(tree.nodes.map(node => node.item.id)).toEqual([2, 1]);
     expect(tree.nodes[1].children.map(node => node.item.id)).toEqual([3]);
+    expect(tree.nodes[1].isRoot).toBe(true);
+    expect(tree.nodes[1].children[0].isRoot).toBe(false);
     expect(tree.itemNodeMap.get(3)?.[0]?.parentId).toBe(1);
     expect(tree.itemNodeMap.get(3)?.[0]?.path).toEqual([1, 0]);
     expect(tree.nodeMap.get("3@1.0")?.parentId).toBe(1);
@@ -102,7 +104,7 @@ describe("canMoveProjectTreeItem", () => {
   ): IDragItem => ({
     itemId,
     parentId,
-    isRoot: parentId === 1,
+    isRoot: path.length === 1,
     path,
     children: [],
     parentChildren,
@@ -227,6 +229,24 @@ describe("canMoveProjectTreeItem", () => {
         insertParentIsRoot: false,
       })
     ).toBe(true);
+  });
+
+  it("同号父条目下的文档已经挂在根目录时不能重复拖入根目录", () => {
+    const tree = buildProjectTreeData(
+      createProject([1, 2, 3]),
+      createMap([createItem(1, [3]), createItem(2), createItem(3)])
+    );
+    expect(
+      canMoveProjectTreeItem({
+        treeData: tree,
+        dragItem: createDragItem(3, 1, [3], [0, 0]),
+        dropTargetId: 2,
+        dragPosition: EDragPosition.Bottom,
+        insertParentId: 1,
+        insertParentChildren: [1, 2, 3],
+        insertParentIsRoot: true,
+      })
+    ).toBe(false);
   });
 });
 

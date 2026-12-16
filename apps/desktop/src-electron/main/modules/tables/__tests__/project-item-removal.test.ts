@@ -43,6 +43,37 @@ const remove = (targets: ProjectItemRemovalTarget[]) => {
   return ProjectTable.removeItemsBatch(db, 10, targets, impact.revision, "test-operation");
 };
 
+// 项目与父条目同号时，子文档曾被当成根条目，实际未删除却返回成功。
+it("拒绝错误的移除位置，按实际父条目删除后才释放文档", () => {
+  project(10, [10, 11]);
+  project(20, []);
+  item(10, [6], [], [10]);
+  item(11, [], [], [10]);
+  item(6, [], [10], [10]);
+
+  expect(ProjectTable.removeRootProjectItem(db, 10, 6)).toBeNull();
+  expect(ProjectTable.removeChildProjectItem(db, 10, 11, 6)).toBeNull();
+  expect(ProjectTable.removeChildProjectItem(db, 20, 10, 6)).toBeNull();
+  expect(ProjectTable.getProjectItem(db, 10)?.children).toEqual([6]);
+  expect(ProjectTable.getProjectItem(db, 6)?.parents).toEqual([10]);
+
+  ProjectTable.removeChildProjectItem(db, 10, 10, 6);
+  expect(ProjectTable.getProjectItem(db, 10)?.children).toEqual([]);
+  expect(exists(6)).toBe(false);
+});
+
+it("只移除同号父条目下的挂载时保留根目录文档及正文", () => {
+  project(10, [10, 6]);
+  item(10, [6], [], [10]);
+  item(6, [], [10], [10]);
+
+  ProjectTable.removeChildProjectItem(db, 10, 10, 6);
+  expect(ProjectTable.getProject(db, 10).children).toEqual([10, 6]);
+  expect(ProjectTable.getProjectItem(db, 10)?.children).toEqual([]);
+  expect(ProjectTable.getProjectItem(db, 6)?.parents).toEqual([]);
+  expect(ContentTable.getContentById(db, 6)?.refCount).toBe(1);
+});
+
 // 回归：共用父目录内的子节点曾被视为安全解绑，但实际释放了两个项目共用的边。
 it("共用父子边的预检与真实删除一致，预检本身不改变任何记录", async () => {
   project(10, [1]);

@@ -266,9 +266,10 @@ it("经工具新建的 Markdown 正文可读，删除实体只释放自己的正
       db.prepare("SELECT content,ref_count FROM content_snapshots WHERE id=?").get(entity.contentId)
     ).toMatchObject({ content: expect.stringContaining("正文保留"), ref_count: 1 });
     await remove(must(ref).id, projectId, 0);
+    expect(ProjectTable.getProjectItem(db, must(ref).id)).toBeNull();
     expect(
-      db.prepare("SELECT id FROM content_snapshots WHERE id=?").get(entity.contentId)
-    ).toBeUndefined();
+      db.prepare("SELECT content,ref_count FROM content_snapshots WHERE id=?").get(entity.contentId)
+    ).toMatchObject({ content: expect.stringContaining("正文保留"), ref_count: 0 });
   }
 }, 60000);
 

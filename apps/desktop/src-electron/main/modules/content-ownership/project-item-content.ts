@@ -260,9 +260,10 @@ export class ProjectItemOwnership {
 
   removeRoot(projectId: number, itemId: number, keepItem?: boolean): [Project, ProjectItem] | null {
     return this.store.transaction(() => {
-      const project = this.store.readProject(projectId);
+      const project = this.store.readProjectOrNull(projectId);
+      if (!project?.children.includes(itemId)) return null;
       const item = this.store.readItem(itemId);
-      if (!item) return null;
+      if (!item?.projects.includes(projectId)) return null;
       project.children = project.children.filter(id => id !== itemId);
       this.store.writeProject(project);
       if (!keepItem) this.releasePlacement(itemId, [projectId]);
@@ -278,9 +279,9 @@ export class ProjectItemOwnership {
   ): [ProjectItem, ProjectItem] | null {
     return this.store.transaction(() => {
       const parent = this.store.readItem(parentId);
-      if (!parent) return null;
+      if (!parent?.projects.includes(projectId) || !parent.children.includes(itemId)) return null;
       const item = this.store.readItem(itemId);
-      if (!item) return null;
+      if (!item?.projects.includes(projectId)) return null;
       parent.children = parent.children.filter(id => id !== itemId);
       this.store.writeDirectoryItem(parent);
       if (!keepItem) {

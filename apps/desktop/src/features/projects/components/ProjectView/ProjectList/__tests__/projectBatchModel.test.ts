@@ -45,6 +45,25 @@ function firstNodeOf(treeData: ReturnType<typeof buildProjectTreeData>, itemId: 
 }
 
 describe("projectBatchModel", () => {
+  it("白板与项目同号时，只选中白板下的文档不会连带根目录的同一文档", () => {
+    const tree = buildProjectTreeData(
+      makeProject([10, 6]),
+      new Map([
+        [10, makeItem(10, { projectItemType: EProjectItemType.Whiteboard, children: [6] })],
+        [6, makeItem(6, { parents: [10] })],
+      ])
+    );
+    const child = tree.nodes[0].children[0];
+    const selection = analyzeProjectTreeSelection(
+      tree,
+      10,
+      new Set([projectNodeSelectionKey(child)])
+    );
+
+    expect(selection.affectedNodeIds).toEqual(new Set([child.nodeId]));
+    expect(selection.multiMountItems.map(item => item.id)).toEqual([6]);
+  });
+
   it("同一真实父子边的多个投影只生成一次删除", () => {
     const itemMap = new Map<number, ProjectTreeItem>([
       [1, makeItem(1, { children: [2] })],

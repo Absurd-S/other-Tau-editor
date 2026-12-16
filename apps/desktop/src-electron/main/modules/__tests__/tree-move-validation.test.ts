@@ -16,11 +16,13 @@ vi.mock("electron", () => ({
 vi.mock("../video-note-index-queue");
 
 import MAIN_SCHEMA_SQL from "../../../../../../packages/db-schema/schema/main.sql?raw";
-import { EProjectItemType } from "@/types/project";
+import { EProjectItemType, type CreateProjectItem } from "@/types/project";
 import ProjectTable from "../tables/project";
 import { must } from "../../test-support";
 
-const emptyContent = [{ type: "paragraph", children: [{ text: "" }] }] as any;
+const emptyContent: CreateProjectItem["content"] = [
+  { type: "paragraph", children: [{ type: "formatted", text: "" }] },
+];
 
 function createTestDatabase() {
   const db = new Database(":memory:");
@@ -87,6 +89,48 @@ describe("tree item move validation", () => {
       must(child, "child").id,
     ]);
     expect(ProjectTable.getProjectItem(db, must(parent, "parent").id)?.parents).toEqual([]);
+  });
+
+  it("从根目录移入与项目同号的条目时，按目标子目录的顺序插入", () => {
+    const project = ProjectTable.createProject(db, {
+      title: "项目",
+      desc: [],
+      children: [],
+      archived: false,
+      pinned: false,
+    });
+    const addRoot = (title: string) =>
+      must(ProjectTable.addRootProjectItem(db, project.id, createProjectItem(title))[1], title);
+    const parent = addRoot("父条目");
+    expect(parent.id).toBe(project.id);
+    const moving = addRoot("移动文档");
+    const addChild = (title: string) =>
+      must(ProjectTable.addChildProjectItem(db, parent.id, createProjectItem(title))?.[1], title);
+    const first = addChild("开头");
+    const last = addChild("末尾");
+
+    ProjectTable.moveProjectTreeItem(db, project.id, {
+      dragItem: {
+        itemId: moving.id,
+        parentId: project.id,
+        isRoot: true,
+        parentChildren: [parent.id, moving.id],
+      },
+      dropTargetId: last.id,
+      dropTargetParentId: parent.id,
+      dropTargetIsRoot: false,
+      dragPosition: "bottom",
+      insertParentId: parent.id,
+      insertParentIsRoot: false,
+      insertIndex: 2,
+    });
+
+    expect(ProjectTable.getProject(db, project.id).children).toEqual([parent.id]);
+    expect(ProjectTable.getProjectItem(db, parent.id)?.children).toEqual([
+      first.id,
+      last.id,
+      moving.id,
+    ]);
   });
 
   it("ProjectTable.moveProjectTreeItem 中途写入失败时回滚源父级 children", () => {

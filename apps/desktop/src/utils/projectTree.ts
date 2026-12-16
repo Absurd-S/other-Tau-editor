@@ -83,7 +83,7 @@ export const buildProjectTreeData = (
       item,
       parentId,
       parentNodeId,
-      isRoot: parentId === project.id,
+      isRoot: parentNodeId === undefined,
       path,
       parentChildren,
       children: [],

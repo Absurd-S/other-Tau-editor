@@ -135,23 +135,8 @@ export const canMoveTreeItem = <
     return true;
   }
 
-  if (
-    typeof targetParentId === "number" &&
-    targetParentId !== dragItem.parentId &&
-    insertParentChildren?.includes(dragItem.itemId)
-  ) {
-    return false;
-  }
-
-  if (
-    typeof targetParentId === "number" &&
-    targetParentId === dragItem.parentId &&
-    targetParentIsRoot === dragItem.isRoot
-  ) {
-    return true;
-  }
-
-  return true;
+  if (targetParentId === undefined || !insertParentChildren?.includes(dragItem.itemId)) return true;
+  return targetParentId === dragItem.parentId && targetParentIsRoot === dragItem.isRoot;
 };
 
 export const getAdjustedTreeInsertIndex = ({

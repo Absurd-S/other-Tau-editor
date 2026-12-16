@@ -1358,8 +1358,11 @@ export default class ProjectTable {
       if (request.action === "remove") {
         if (item.projectItemType !== EProjectItemType.Document)
           throw new Error("指定条目不是项目文档");
-        if (position.parentId === 0) this.removeRootProjectItem(db, position.projectId, documentId);
-        else this.removeChildProjectItem(db, position.projectId, position.parentId, documentId);
+        const removed =
+          position.parentId === 0
+            ? this.removeRootProjectItem(db, position.projectId, documentId)
+            : this.removeChildProjectItem(db, position.projectId, position.parentId, documentId);
+        if (!removed) throw new Error("文档已不在指定位置，请重新读取目录");
         return {
           ...position,
           documentId,
@@ -1584,7 +1587,9 @@ export default class ProjectTable {
             throw new Error("Project tree move target parent no longer exists");
           }
           const sourceChildren =
-            dragParentId === insertParentId ? dragItem.parentChildren : targetParent.children;
+            !dragIsRoot && dragParentId === insertParentId
+              ? dragItem.parentChildren
+              : targetParent.children;
           targetParent.children = targetParent.children.filter(id => id !== dragId);
           targetParent.children.splice(
             getAdjustedInsertIndex({
@@ -1606,7 +1611,9 @@ export default class ProjectTable {
           throw new Error("Project tree move target no longer exists");
         }
         const sourceChildren =
-          dragParentId === dropTargetId ? dragItem.parentChildren : targetItem.children;
+          !dragIsRoot && dragParentId === dropTargetId
+            ? dragItem.parentChildren
+            : targetItem.children;
         targetItem.children = targetItem.children.filter(id => id !== dragId);
         if (typeof childInsertIndex === "number") {
           targetItem.children.splice(
