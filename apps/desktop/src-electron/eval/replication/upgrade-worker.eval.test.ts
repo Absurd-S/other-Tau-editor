@@ -15,6 +15,8 @@ import type { ReplicaDiagnosticEvent } from "@tau/database-replication/diagnosti
 import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
 import initCounts from "@tau/db-schema/src/operation-counts/initialize.sql?raw";
 import { bootstrapCalendarRecords } from "../../main/modules/main-calendar-records";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { desktopIncrementalPlanner } from "../../main/modules/database-replication/incremental-plan";
 import main from "@tau/db-schema/schema/main.sql?raw";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
@@ -22,10 +24,12 @@ import { desktopMainReplicaStoreOptions } from "../../main/modules/database-repl
 import {
   runReplicaUpgrade,
   type UpgradeJob,
+  type UpgradeStep,
+  verifiedUpgradeOpening,
 } from "../../main/modules/database-replication/upgrade";
 import { assertCurrentMainSchema, ensureMainSchema } from "../../main/modules/main-schema";
 
-async function seed(file: string, rows: number, events: number) {
+async function seed(file: string, rows: number, events: number, pending = false) {
   const driver = new ReplicaDriver({}, file);
   const db = driver.db;
   db.exec(main);
@@ -61,6 +65,24 @@ async function seed(file: string, rows: number, events: number) {
     store.write(db =>
       db.prepare("UPDATE home_panel_layout SET sort=sort+1 WHERE panel_id=?").run(String(i % rows))
     );
+  if (pending) {
+    await db.backup(file + ".sender");
+    const sender = await ReplicaStore.open(
+      new ReplicaDriver({}, file + ".sender"),
+      configuration,
+      policies,
+      undefined,
+      undefined,
+      desktopReplicaCodecs,
+      desktopMainReplicaStoreOptions(policies)
+    );
+    try {
+      sender.write(db => db.exec("INSERT INTO home_panel_layout VALUES('incoming',7,0,1)"));
+      for (const frame of sender.frames()) expect(await store.receive(frame)).toBe("known");
+    } finally {
+      sender.close();
+    }
+  }
   db.exec(
     "INSERT OR REPLACE INTO replica_capture_state VALUES('main','{}',(SELECT schema_version FROM pragma_schema_version))"
   );
@@ -154,11 +176,131 @@ it("副本通过后登记失效、源库并发变化或取消都不能安装过�
   }
 }, 60000);
 
+async function openUpgraded(
+  driver: ReplicaDriver,
+  registration: UpgradeJob["registration"],
+  workers: Awaited<ReturnType<typeof upgradeWorkers>>,
+  verified: Parameters<ReplicaStore["prepareOpening"]>[2],
+  progress: NonNullable<Parameters<ReplicaStore["prepareOpening"]>[1]>
+) {
+  const policies = requireMainReplicationPolicies(readReplicationCatalog(driver.db));
+  const { signal } = new AbortController();
+  const planner = desktopIncrementalPlanner(
+    policies,
+    signal,
+    join(workers.directory, "replica-incremental-worker.js")
+  );
+  const store = await ReplicaStore.open(
+    driver,
+    { source: registration.sourceId, epoch: registration.epoch, actor: registration.actor },
+    policies,
+    undefined,
+    undefined,
+    desktopReplicaCodecs,
+    {
+      ...desktopMainReplicaStoreOptions(policies),
+      initialization: "resume",
+      resolvePreviousProfiles: async (db, profile) =>
+        (await recoverMainReplicaProfilePath(db, registration, profile, SCHEMA_REVISION))
+          .previousProfiles,
+      incrementalPlanner: planner,
+      onReconcileNeeded: () => undefined,
+      backgroundVerification: workers.desktopBackgroundVerification(
+        { getPath: () => workers.directory },
+        policies,
+        signal
+      ),
+      backgroundPlan: workers.desktopBackgroundPlan(policies, () => undefined, signal),
+    }
+  );
+  try {
+    await store.prepareOpening(async () => undefined, progress, verified);
+    await store.refreshProjections();
+  } finally {
+    store.close({ keepDatabase: true });
+    await planner.drain();
+  }
+}
+
+it("升级只沿用原连接已完成的回放，待收事件仍在开库时应用，外部写入使证明失效", async ({
+  onTestFinished,
+}) => {
+  const workers = await upgradeWorkers(onTestFinished);
+  for (const mode of ["settled", "pending", "changed", "orphan"]) {
+    const file = join(workers.directory, mode + ".db");
+    const registration = await seed(file, 16, 3, mode === "pending");
+    const driver = new ReplicaDriver({}, file);
+    const { db } = driver;
+    try {
+      if (mode === "orphan") {
+        db.pragma("foreign_keys = OFF");
+        db.exec("INSERT INTO replica_outbox VALUES('missing-event')");
+        db.pragma("foreign_keys = ON");
+      }
+      let verified: ReturnType<typeof verifiedUpgradeOpening> | undefined;
+      const stages = new Set<string>();
+      await workers.runActivationWorker(
+        {
+          kind: "upgrade",
+          file,
+          snapshot: file + ".snapshot",
+          registration,
+          originalProfile: registration.profileHash,
+        },
+        undefined,
+        p => stages.add(p.upgrade + "." + p.stage),
+        undefined,
+        async step => {
+          if (typeof step === "object") verified = verifiedUpgradeOpening(driver, step.verified);
+        }
+      );
+      const incoming = () =>
+        db.prepare("SELECT sort FROM home_panel_layout WHERE panel_id='incoming'").pluck().get();
+      expect(incoming()).toBeUndefined();
+      if (mode === "orphan") {
+        await expect(
+          openUpgraded(driver, registration, workers, verified, () => undefined)
+        ).rejects.toThrow(/外键核验/);
+        continue;
+      }
+      if (mode === "changed") {
+        const writer = new Database(file);
+        try {
+          writer.exec("UPDATE home_panel_layout SET sort=99 WHERE panel_id='0'");
+        } finally {
+          writer.close();
+        }
+        await expect(
+          openUpgraded(driver, registration, workers, verified, () => undefined)
+        ).rejects.toThrow(/未进入复制事务/);
+        expect(
+          db.prepare("SELECT sort FROM home_panel_layout WHERE panel_id='0'").pluck().get()
+        ).toBe(99n);
+        continue;
+      }
+      await openUpgraded(driver, registration, workers, verified, p =>
+        stages.add("opening." + p.stage)
+      );
+      if (mode === "pending") {
+        expect(incoming()).toBe(7n);
+      } else {
+        expect(stages.has("preflight.verifying-facts")).toBe(true);
+        expect(stages.has("install.verifying-facts")).toBe(false);
+        expect(stages.has("opening.scanning")).toBe(false);
+        expect(stages.has("opening.applying")).toBe(false);
+        expect(db.prepare("SELECT sum(sort) FROM home_panel_layout").pluck().get()).toBe(123n);
+      }
+    } finally {
+      driver.close();
+    }
+  }
+}, 60000);
+
 it.runIf(process.env.TAU_UPGRADE_BENCH)(
   "对照同一份旧库的前台双重规划和后台升级，保留原身份与离线事件",
   async ({ onTestFinished }) => {
-    const { directory, runActivationWorker, desktopBackgroundPlan } =
-      await upgradeWorkers(onTestFinished);
+    const workers = await upgradeWorkers(onTestFinished);
+    const { directory, runActivationWorker } = workers;
     const original = join(directory, "old.db");
     const rows = Number(process.env.TAU_UPGRADE_ROWS ?? 2000);
     const events = Number(process.env.TAU_UPGRADE_EVENTS ?? 200);
@@ -207,9 +349,9 @@ it.runIf(process.env.TAU_UPGRADE_BENCH)(
             );
         };
         const driver = new ReplicaDriver({}, db);
-        let verified: string | undefined;
-        const confirm = async (step: string) => {
-          if (step === "verified") verified = driver.stamp();
+        let verified: ReturnType<typeof verifiedUpgradeOpening> | undefined;
+        const confirm = async (step: UpgradeStep) => {
+          if (typeof step === "object") verified = verifiedUpgradeOpening(driver, step.verified);
         };
         let upgraded = 0;
         try {
@@ -237,36 +379,7 @@ it.runIf(process.env.TAU_UPGRADE_BENCH)(
           tick();
           upgraded = performance.now() - start;
           upgradeGap = maxGap;
-          const policies = requireMainReplicationPolicies(readReplicationCatalog(db));
-          const store = await ReplicaStore.open(
-            driver,
-            { source: registration.sourceId, epoch: registration.epoch, actor: registration.actor },
-            policies,
-            undefined,
-            undefined,
-            desktopReplicaCodecs,
-            {
-              ...desktopMainReplicaStoreOptions(policies),
-              initialization: "resume",
-              resolvePreviousProfiles: async (db, profile) =>
-                (await recoverMainReplicaProfilePath(db, registration, profile, 57))
-                  .previousProfiles,
-              backgroundPlan: desktopBackgroundPlan(
-                policies,
-                () => undefined,
-                new AbortController().signal
-              ),
-            }
-          );
-          try {
-            await store.prepareOpening(
-              async () => undefined,
-              () => openingCount++,
-              verified ? source => source.stamp() === verified : undefined
-            );
-          } finally {
-            store.close({ keepDatabase: true });
-          }
+          await openUpgraded(driver, registration, workers, verified, () => openingCount++);
         } finally {
           tick();
           clearInterval(interval);

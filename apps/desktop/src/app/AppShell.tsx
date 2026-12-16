@@ -73,6 +73,58 @@ import {
 } from "@tau/database-replication/progress";
 import { STARTUP_PROGRESS_CHANNEL, type StartupProgressEvent } from "../../shared/startup-progress";
 
+type DatabaseStage = ReplicaSyncProgress["stage"] | "admission";
+const upgradeStages: readonly DatabaseStage[] = [
+  "preparing",
+  "building",
+  "verifying-facts",
+  "scanning",
+  "applying",
+  "writing-changes",
+  "registering",
+];
+const openingStages: readonly DatabaseStage[] = [
+  "verifying-facts",
+  "admission",
+  "scanning",
+  "applying",
+  "registering",
+];
+const phases = {
+  preflight: { step: 1, title: "shell.dbPreflight", stages: ["backing-up", ...upgradeStages] },
+  install: { step: 2, title: "shell.dbInstall", stages: upgradeStages },
+  opening: { step: 3, title: "shell.dbConnecting", stages: openingStages },
+} as const;
+
+interface DatabaseProgress {
+  event?: ReplicaSyncProgress;
+  upgrade?: { phase: keyof typeof phases; current: number };
+}
+
+function databaseStage(event: ReplicaSyncProgress) {
+  return event.stage === "verifying-facts" && event.table === "admission"
+    ? "admission"
+    : event.stage;
+}
+
+// 每个阶段占一段，按实际完成量推进。跳过已核验的步骤或切换计数单位时不回退。
+function advanceDatabaseProgress(
+  previous?: DatabaseProgress,
+  event?: ReplicaSyncProgress
+): DatabaseProgress {
+  if (!event?.upgrade && event?.stage === "applying" && event.completed === undefined)
+    return previous ?? {};
+  if (!event?.upgrade && !previous?.upgrade) return { event };
+  const phase = event?.upgrade ?? "opening";
+  const { stages, step } = phases[phase];
+  const index = event ? stages.indexOf(databaseStage(event)) : 0;
+  if (index < 0) return previous ?? {};
+  const fraction = event?.total ? Math.min(1, (event.completed ?? 0) / event.total) : 0;
+  const current = step - 1 + (index + fraction) / stages.length;
+  if (previous?.upgrade && current < previous.upgrade.current) return previous;
+  return { event, upgrade: { phase, current } };
+}
+
 /** 启动态叶子：只订阅语言刷新启动文案，不连带壳层主树重渲染。 */
 function BootState({
   boot,
@@ -88,7 +140,7 @@ function BootState({
   bootError: string;
   databaseName: string;
   upgrading: boolean;
-  progress?: ReplicaSyncProgress;
+  progress?: DatabaseProgress;
   onRetry: () => void;
   onEnterAnyway: () => void;
   enterAnywayDisabled: boolean;
@@ -101,31 +153,35 @@ function BootState({
       : t("shell.dbUpgrading")
     : displayName || undefined;
   if (boot === "connecting") {
-    if (
-      progress &&
-      (progress.upgrade || ["scanning", "verifying-facts", "applying"].includes(progress.stage))
-    ) {
-      const titles: Partial<Record<ReplicaSyncProgress["stage"], Parameters<typeof t>[0]>> = {
+    const event = progress?.event;
+    const upgrade = progress?.upgrade;
+    if (upgrade || (event && openingStages.includes(event.stage))) {
+      const preflight = upgrade?.phase === "preflight";
+      const tasks: Partial<Record<DatabaseStage, Parameters<typeof t>[0]>> = {
         "backing-up": "shell.dbBackup",
-        preparing: "shell.dbUpgrading",
-        building: "shell.dbImage",
+        preparing: preflight ? "shell.dbPrepareCopy" : "shell.dbUpgrading",
+        building: preflight ? "shell.dbCopyDigest" : "shell.dbImage",
         "verifying-facts": "shell.dbChecking",
-        scanning: progress.upgrade ? "shell.dbHistory" : "shell.dbChecking",
-        applying: progress.upgrade ? "shell.dbReplay" : "shell.dbApplying",
-        "writing-changes": "shell.dbWriting",
-        registering: "shell.dbRegistering",
+        admission: "shell.dbAdmission",
+        scanning: "shell.dbHistory",
+        applying: event?.upgrade ? "shell.dbReplay" : "shell.dbApplying",
+        "writing-changes": preflight ? "shell.dbTrialWrite" : "shell.dbWriting",
+        registering: preflight ? "shell.dbTrialFinish" : "shell.dbRegistering",
       };
-      const phase =
-        progress.upgrade &&
-        t(progress.upgrade === "preflight" ? "shell.dbPreflight" : "shell.dbInstall");
+      const task = event && tasks[databaseStage(event)];
+      const { title, step } = phases[upgrade?.phase ?? "opening"];
       return (
         <StartupScreen
-          title={t(titles[progress.stage] ?? "shell.dbUpgrading")}
-          detail={[displayName, phase].filter(Boolean).join(" · ")}
+          title={t(title)}
+          detail={[task && t(task), displayName].filter(Boolean).join(" · ")}
           progress={
-            progress.total ? { current: progress.completed ?? 0, total: progress.total } : undefined
+            upgrade
+              ? { current: upgrade.current, total: 3, label: `${step} / 3` }
+              : event?.total
+                ? { current: event.completed ?? 0, total: event.total }
+                : undefined
           }
-          indeterminate={!progress.total}
+          indeterminate={!upgrade && !event?.total}
         />
       );
     }
@@ -224,7 +280,7 @@ function ShellBody() {
   const [boot, setBoot] = useState<"connecting" | "failed" | "ready">("connecting");
   const [bootError, setBootError] = useState("");
   const [upgrading, setUpgrading] = useState(false);
-  const [progress, setProgress] = useState<ReplicaSyncProgress>();
+  const [progress, setProgress] = useState<DatabaseProgress>();
   const startedAt = useRef(performance.now());
 
   const connect = useCallback(() => {
@@ -241,19 +297,21 @@ function ShellBody() {
   useEffect(() => {
     if (boot !== "connecting") return;
     const handleProgress = (_event: unknown, payload: StartupProgressEvent) => {
-      if (payload?.kind !== "database" || payload.phase !== "upgrading") return;
-      if (!databaseName || payload.databaseName === databaseName) {
-        setUpgrading(true);
-      }
+      if (payload?.kind !== "database" || (databaseName && payload.databaseName !== databaseName))
+        return;
+      setUpgrading(payload.phase === "upgrading");
+      if (payload.phase === "opening") setProgress(previous => advanceDatabaseProgress(previous));
     };
     on(STARTUP_PROGRESS_CHANNEL, handleProgress);
-    const report = throttleReplicaProgress(setProgress);
+    const report = throttleReplicaProgress(event =>
+      setProgress(previous => advanceDatabaseProgress(previous, event))
+    );
     const stop = on(
       "database:replica-progress",
       (_event, payload: { databaseName: string; progress?: ReplicaSyncProgress }) => {
         if (payload.databaseName !== databaseName) return;
         if (payload.progress) report(payload.progress);
-        else setProgress(undefined);
+        else setProgress(previous => advanceDatabaseProgress(previous));
       }
     );
     return () => {
@@ -302,11 +360,25 @@ function ShellBody() {
     );
   }
 
-  return <ShellReady startedAt={startedAt.current} databaseName={databaseName} />;
+  return (
+    <ShellReady
+      startedAt={startedAt.current}
+      databaseName={databaseName}
+      upgraded={!!progress?.upgrade && !bootError}
+    />
+  );
 }
 
 /** 新建的工作区先选用途，再进入主界面；偏好读不到时直接进入 */
-function ShellReady({ startedAt, databaseName }: { startedAt: number; databaseName: string }) {
+function ShellReady({
+  startedAt,
+  databaseName,
+  upgraded,
+}: {
+  startedAt: number;
+  databaseName: string;
+  upgraded: boolean;
+}) {
   const { t } = useAppI18n();
   const preferences = useWorkspacePreferences();
   // 同库同步会临时暂停查询，保留已进入的界面和插件宿主；切库由 ShellBody 的 key 重置。
@@ -320,7 +392,8 @@ function ShellReady({ startedAt, databaseName }: { startedAt: number; databaseNa
       <StartupScreen
         title={t("shell.dbConnecting")}
         detail={databaseName ? libraryDisplayName(databaseName) : undefined}
-        indeterminate
+        progress={upgraded ? { current: 3, total: 3 } : undefined}
+        indeterminate={!upgraded}
       />
     );
   }

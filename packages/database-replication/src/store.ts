@@ -307,11 +307,22 @@ interface PageVerification {
 }
 const pageVerifications = new WeakMap<PageSession, PageVerification>();
 
+export interface ReplicaUpgradeProof {
+  readonly profile: string;
+  readonly revision: bigint;
+  readonly scope: string;
+  readonly zone: number;
+  readonly reads: ReturnType<CodecRowAdmissions["coverage"]>;
+}
+type VerifiedOpening = (driver: ReplicaDriver) => boolean | "baseline" | ReplicaUpgradeProof;
+
 /** 仅在同一次隔离升级内从预检向正式库传递一次，不能跨会话保存。 */
 interface UpgradeSession {
+  readonly installing: boolean;
   digest(db: ReplicaDriver["db"]): string;
   beforeCommit(): Promise<void>;
   finalize(db: ReplicaDriver["db"]): void;
+  settled(proof: ReplicaUpgradeProof): void;
   check(): void;
 }
 const upgradePlans = new WeakMap<UpgradeSession, { key: string; data: PreparedData }>();
@@ -423,6 +434,7 @@ class LocalAdoptionRequired extends Error {
 }
 class PublicationConflict extends Error {}
 interface PreparedData {
+  readonly upgradeSettled?: boolean;
   readonly unchangedAdmissions?: ReturnType<CodecRowAdmissions["snapshot"]>;
   readonly stamp: string;
   readonly revision: bigint;
@@ -974,7 +986,7 @@ export class ReplicaStore {
           store.#upgradeProgress = options.onUpgradeProgress;
           if (options.upgradeOnly) {
             await store.commitUpgrade(options.upgradeSession);
-            // 规则已经安装，但本轮有意延后的收件仍需要普通重放。
+            // 交接证明只供原连接首次开库使用，升级连接不能代替普通接收。
             store.#reconciledStamp = undefined;
           } else store.reconcile();
           store.diagnostics.emit("lifecycle", "upgrade", {
@@ -4275,6 +4287,7 @@ export class ReplicaStore {
     const zone = new Date().getTimezoneOffset();
     const key =
       session &&
+      (!session.installing || saved) &&
       canonicalJson([
         this.configuration,
         this.state().profile_hash,
@@ -4303,7 +4316,7 @@ export class ReplicaStore {
     // 含事实写入、局部窗口或本机接管的计划依赖原镜像，必须在目标连接重新规划。
     if (
       session &&
-      !saved &&
+      !session.installing &&
       key &&
       data &&
       !data.changeset.length &&
@@ -4313,6 +4326,27 @@ export class ReplicaStore {
       !data.window
     )
       upgradePlans.set(session, { key, data });
+
+    // 只有完整回放、投影及准入均已提交，且没有为升级延后任何输入，才可免去开库重放。
+    if (
+      session?.installing &&
+      data?.upgradeSettled &&
+      !data.changeset.length &&
+      !data.rowsChanged &&
+      !data.adoption &&
+      scope &&
+      this.#projectionScope === scope + ":" + zone &&
+      this.#reconciledStamp === this.driver.stamp() &&
+      this.#admissions.reusable &&
+      !this.driver.db.prepare("SELECT 1 FROM replica_inbox WHERE status='received' LIMIT 1").get()
+    )
+      session.settled({
+        profile: this.profile.hash,
+        revision: this.state().revision,
+        scope,
+        zone,
+        reads: this.#admissions.coverage(this.#admissions.snapshot()),
+      });
   }
 
   private verifyStoredFacts(): void {
@@ -4332,7 +4366,7 @@ export class ReplicaStore {
   async prepareOpening(
     yieldToHost: () => Promise<void>,
     progress?: ReplicaStoreOptions["onBootstrapProgress"],
-    verifiedOpening?: (driver: ReplicaDriver) => boolean | "baseline"
+    verifiedOpening?: VerifiedOpening
   ): Promise<void> {
     this.assertActive();
     if (this.driver.db.inTransaction) throw new Error("复制开库核验需要空闲连接");
@@ -4486,7 +4520,7 @@ export class ReplicaStore {
   private async installBackgroundPlan(
     yieldToHost: () => Promise<void>,
     progress?: ReplicaStoreOptions["onBootstrapProgress"],
-    verifiedOpening?: (driver: ReplicaDriver) => boolean | "baseline"
+    verifiedOpening?: VerifiedOpening
   ) {
     if (
       !this.#backgroundPlan ||
@@ -4501,20 +4535,25 @@ export class ReplicaStore {
     const scope = this.#verificationScope?.();
     const zone = new Date().getTimezoneOffset();
     const opening = verifiedOpening?.(this.driver);
-    // 仅首次创建可同时证明没有待回放输入，升级后仍须核对历史事件。
+    const upgrade = typeof opening === "object" ? opening : undefined;
+    const current =
+      upgrade &&
+      upgrade.profile === this.profile.hash &&
+      upgrade.revision === this.state().revision;
     if (
-      opening === "baseline" &&
+      (opening === "baseline" || (current && upgrade.scope === scope && upgrade.zone === zone)) &&
       this.#backgroundVerification &&
       scope &&
       this.driver.stamp() === stamp
     ) {
       this.#verifiedGeneration = {};
       this.acceptVerifiedFacts(stamp);
+      if (upgrade?.reads) this.#admissions.restoreVerifiedImage(upgrade.reads);
       this.#projectionScope = scope + ":" + zone;
       return;
     }
     const verified =
-      opening === true || (this.#verifiedFactsStamp === stamp && !!this.planningBase);
+      opening === true || current || (this.#verifiedFactsStamp === stamp && !!this.planningBase);
     let release: (() => void) | undefined;
     let notice: ReplicaCommitted | undefined;
     let handoff: Awaited<ReturnType<NonNullable<ReplicaStoreOptions["backgroundPlan"]>>>;
@@ -5443,6 +5482,14 @@ export class ReplicaStore {
       // 逻辑与裁决均相等时 commit 只处理待更新投影，候选的规范化编码不会写回。
       const noInstall = compact && !rowsChanged && !outcomesChanged;
       this.#prepared.set(token, {
+        upgradeSettled:
+          upgrading &&
+          !incremental &&
+          !window &&
+          !deferredEvents.size &&
+          !quarantined.length &&
+          plan.outcomes.length === decoded.length &&
+          plan.outcomes.every(outcome => outcome.status === "applied"),
         unchangedAdmissions,
         stamp: before,
         revision: state.revision,

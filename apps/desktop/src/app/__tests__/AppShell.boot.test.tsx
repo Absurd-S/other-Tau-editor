@@ -217,6 +217,49 @@ it("设置已就绪时直接连接，真实连接失败仍显示错误并可重�
   expect(connectDatabaseByName).toHaveBeenCalledTimes(2);
 });
 
+it("升级从副本切到原库再进入开库时，局部计数归零不会让总进度倒退", async ({ onTestFinished }) => {
+  const ipc = new EventEmitter();
+  const subscription = vi.spyOn(electron, "on").mockImplementation((channel, listener) => {
+    ipc.on(channel, listener);
+    return () => ipc.off(channel, listener);
+  });
+  onTestFinished(() => subscription.mockRestore());
+  const opening = Promise.withResolvers<void>();
+  vi.mocked(connectDatabaseByName).mockReturnValueOnce(opening.promise);
+  useSettingStore.setState({ inited: true });
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <AppShell />
+      </QueryClientProvider>
+    )
+  );
+  const report = (stage: string, completed: number, upgrade?: string) => {
+    act(() => {
+      ipc.emit("database:replica-progress", null, {
+        databaseName: "data.db",
+        progress: { stage, completed, total: 100, upgrade },
+      });
+    });
+    const bar = container.querySelector('[role="progressbar"]');
+    if (!bar) throw new Error("升级进度中断");
+    return Number(bar.getAttribute("aria-valuenow")) / Number(bar.getAttribute("aria-valuemax"));
+  };
+  const checked = report("verifying-facts", 100, "preflight");
+  const replay = report("scanning", 0, "preflight");
+  expect(replay).toBeGreaterThanOrEqual(checked);
+  const install = report("preparing", 0, "install");
+  expect(install).toBeGreaterThan(replay);
+  const saved = report("writing-changes", 100, "install");
+  expect(saved).toBeGreaterThan(install);
+  expect(report("scanning", 0)).toBeGreaterThan(saved);
+  await act(async () => {
+    rememberDatabaseConnection({ databaseName: "data.db", connectionId: "data.db" });
+    opening.resolve();
+  });
+  await waitForPluginHost();
+});
+
 it("切换库时释放旧网页与返回目标，再连接新库", async ({ onTestFinished }) => {
   const ipc = new EventEmitter();
   const subscription = vi.spyOn(electron, "on").mockImplementation((channel, listener) => {

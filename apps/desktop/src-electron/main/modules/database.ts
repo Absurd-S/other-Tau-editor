@@ -947,22 +947,23 @@ class DatabaseModule implements Module {
 
       const schemaStartAt = Date.now();
       step = "main-schema";
+      let upgrading = false;
+      const reportPhase = (phase: "upgrading" | "opening") => {
+        const payload: StartupProgressEvent = { kind: "database", databaseName: name, phase };
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (window.isDestroyed() || window.webContents.isDestroyed()) continue;
+          try {
+            window.webContents.send(STARTUP_PROGRESS_CHANNEL, payload);
+          } catch {
+            /* 窗口关闭中忽略 */
+          }
+        }
+      };
       const migrateSchema = (db: Database.Database) =>
         ensureMainSchema(db, {
           onUpgradeStart: () => {
-            const payload: StartupProgressEvent = {
-              kind: "database",
-              databaseName: name,
-              phase: "upgrading",
-            };
-            for (const window of BrowserWindow.getAllWindows()) {
-              if (window.isDestroyed() || window.webContents.isDestroyed()) continue;
-              try {
-                window.webContents.send(STARTUP_PROGRESS_CHANNEL, payload);
-              } catch {
-                /* 窗口关闭中忽略 */
-              }
-            }
+            upgrading = true;
+            reportPhase("upgrading");
           },
         });
       if (
@@ -991,8 +992,10 @@ class DatabaseModule implements Module {
             )
               throw new Error("REPLICA_UPGRADE_STALE: 资料库位置已变更");
           },
-          onUpgradeProgress: progress =>
-            broadcastDatabaseChange("database:replica-progress", name, { progress }),
+          onUpgradeProgress: progress => {
+            upgrading = true;
+            broadcastDatabaseChange("database:replica-progress", name, { progress });
+          },
           diagnostics: {
             forward: event => log.info(`[replica:${event.phase}]`, JSON.stringify(event)),
           },
@@ -1001,6 +1004,7 @@ class DatabaseModule implements Module {
       }
       if (mainReplicaMaterial(database)) assertCurrentMainSchema(database);
       else migrateSchema(database);
+      if (upgrading) reportPhase("opening");
       log.info(
         `[database] openDatabase main schema done: db=${name}, elapsedMs=${Date.now() - schemaStartAt}`
       );

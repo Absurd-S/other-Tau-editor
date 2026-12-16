@@ -14,7 +14,11 @@ import {
   type ReplicaProgressListener,
 } from "@tau/database-replication/progress";
 import type { ReplicaRegistration } from "@tau/database-replication/registration";
-import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
+import {
+  ReplicaStore,
+  type ReplicaStoreOptions,
+  type ReplicaUpgradeProof,
+} from "@tau/database-replication/store";
 import { bytesHash } from "@tau/database-replication/transport";
 import {
   mainReplicaStorageTypes,
@@ -31,7 +35,20 @@ import { desktopReplicaCodecs } from "./codecs";
 import { ReplicaDriver, upgradeImageDigest } from "./driver";
 import { desktopMainReplicaStoreOptions } from "./main-storage";
 
-export type UpgradeStep = "migrate" | "commit" | "verified";
+export type UpgradeStep = "migrate" | "commit" | { verified: true | ReplicaUpgradeProof };
+
+export function verifiedUpgradeOpening(
+  driver: ReplicaStore["driver"],
+  verified: true | ReplicaUpgradeProof
+): NonNullable<Parameters<ReplicaStore["prepareOpening"]>[2]> {
+  const stamp = driver.stamp();
+  let proof: boolean | ReplicaUpgradeProof = verified;
+  return source => {
+    const result = proof;
+    proof = false;
+    return source.db === driver.db && source.stamp() === stamp && result;
+  };
+}
 
 export interface UpgradeJob {
   kind: "upgrade";
@@ -77,6 +94,7 @@ export async function runReplicaUpgrade(
     send({ ...progress, upgrade });
   };
   let finalized = false;
+  let settled: ReplicaUpgradeProof | undefined;
   const finalize = (db: Database.Database) => {
     report({ stage: "registering" });
     check();
@@ -88,8 +106,14 @@ export async function runReplicaUpgrade(
     finalized = true;
   };
   const session: NonNullable<ReplicaStoreOptions["upgradeSession"]> = {
+    get installing() {
+      return upgrade === "install";
+    },
     check,
     finalize,
+    settled(proof) {
+      settled = proof;
+    },
     async beforeCommit() {
       if (upgrade === "install") await input.confirm("commit");
       check();
@@ -163,9 +187,11 @@ export async function runReplicaUpgrade(
     try {
       if (!finalized) db.transaction(() => finalize(db)).immediate();
       else if (expected) {
+        // 迁移只保证不新增外键错误。省去开库镜像前仍须验证正式库的全部外键。
+        if (settled && db.prepare("PRAGMA foreign_key_check").get()) settled = undefined;
         // 两次 data_version 核对夹住原连接取水位，不能把并发写入认作刚核验过的事实。
         check();
-        await input.confirm("verified");
+        await input.confirm({ verified: settled ?? true });
         check();
       }
       return profile;

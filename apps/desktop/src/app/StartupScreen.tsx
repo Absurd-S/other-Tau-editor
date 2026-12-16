@@ -11,6 +11,7 @@ export interface StartupScreenProps {
   progress?: {
     current: number;
     total: number;
+    label?: string;
   };
   /** 无确定总量但需要表达持续进展时展示柔和流光进度轨 */
   indeterminate?: boolean;
@@ -32,7 +33,9 @@ export function StartupScreen({
   const ratio = determinate
     ? Math.max(0, Math.min(100, (determinate.current / determinate.total) * 100))
     : 0;
-  const countText = determinate ? `${determinate.current} / ${determinate.total}` : "";
+  const countText = determinate
+    ? (determinate.label ?? `${determinate.current} / ${determinate.total}`)
+    : "";
   const hasDetailRow = Boolean(detail || countText);
   const showTrack = !error && (Boolean(determinate) || indeterminate);
 
@@ -106,6 +109,7 @@ export function StartupScreen({
                   role="progressbar"
                   aria-label={title}
                   aria-valuenow={determinate.current}
+                  aria-valuetext={determinate.label}
                   aria-valuemin={0}
                   aria-valuemax={determinate.total}
                   style={{ width: `${ratio}%` }}

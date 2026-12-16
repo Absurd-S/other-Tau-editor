@@ -3,7 +3,7 @@ import { runActivationWorker } from "./activation-worker";
 import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { settleOperationDailyCounts } from "@tau/database-replication/main/operation-counts";
 import { replaceReplicaActor } from "@tau/database-replication/actor-replacement";
-import { runReplicaUpgrade, type UpgradeStep } from "./upgrade";
+import { runReplicaUpgrade, verifiedUpgradeOpening, type UpgradeStep } from "./upgrade";
 import { prepareLegacySchema } from "@tau/database-replication/main/legacy-schema";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
 import {
@@ -553,7 +553,7 @@ async function upgradeDesktopReplicaRegistration(
       input.signal?.throwIfAborted();
       input.checkCurrent?.();
     };
-    let verifiedStamp: string | undefined;
+    let verifiedOpening: DesktopReplicaRegistration["verifiedUpgrade"];
     const confirm = async (step: UpgradeStep) => {
       const saved = await requireCurrentReplicaRegistration(input.registrations, registration);
       if (
@@ -562,7 +562,7 @@ async function upgradeDesktopReplicaRegistration(
         saved.sourceId !== registration.sourceId
       )
         throw new Error("REPLICA_UPGRADE_STALE: 升级期间登记已变化");
-      if (step === "verified") verifiedStamp = driver.stamp();
+      if (typeof step === "object") verifiedOpening = verifiedUpgradeOpening(driver, step.verified);
       check();
       if (step === "migrate" && driver.stamp() !== stamp)
         throw new Error("REPLICA_UPGRADE_STALE: 升级预检期间原库变化，原资料保留，可重试");
@@ -589,12 +589,7 @@ async function upgradeDesktopReplicaRegistration(
     await confirm("commit");
     input.assertCurrentSchema();
     completed = true;
-    if (verifiedStamp)
-      return (source: ReplicaStore["driver"]) => {
-        const current = source.db === database && source.stamp() === verifiedStamp;
-        verifiedStamp = undefined;
-        return current;
-      };
+    return verifiedOpening;
   } finally {
     capture.finish(!completed);
     if (directory) await rm(directory, { recursive: true, force: true });
