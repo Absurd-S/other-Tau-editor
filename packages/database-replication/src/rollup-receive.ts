@@ -140,12 +140,6 @@ export async function* receiveReplicaRollupPages(
     })
   )
     throw new Error("REPLICA_ROLLUP_INVALID: 原基线不符");
-  if (!endpoint.acceptSchema) throw new Error("REPLICA_PROTOCOL_EPOCH_INVALID");
-  const objects =
-    endpoint.readFieldObject && endpoint.writeFieldObject
-      ? (endpoint as ReplicaEndpoint & ReplicaFieldObjects)
-      : undefined;
-  const fast = incremental && !historical && manifest.current.profile === endpoint.profile.hash;
   const parts = manifest.parts.filter(part => part.kind === "frames");
   const total = parts.length;
   let completed = 0;
@@ -154,6 +148,28 @@ export async function* receiveReplicaRollupPages(
   );
   if (incremental) yield "events";
   report();
+  // 已接纳但缺索引时只核对原包页。分叉补齐与维护核验仍须读取完整材料。
+  const receipt =
+    incremental && manifest.protocolEpoch === endpoint.protocolEpoch
+      ? await endpoint.rollupReceipt()
+      : undefined;
+  if (receipt?.id === witness.id && receipt.manifest === witness.manifest) {
+    const local = localFrameReader(endpoint, parts, check);
+    for await (const { part, bytes } of rollup.parts("frames", { check, local })) {
+      check?.();
+      await endpoint.indexRollupPart({ witness, part, bytes });
+      report(part);
+      if (++completed < total) yield;
+    }
+    check?.();
+    return { witness, adopted: true };
+  }
+  if (!endpoint.acceptSchema) throw new Error("REPLICA_PROTOCOL_EPOCH_INVALID");
+  const objects =
+    endpoint.readFieldObject && endpoint.writeFieldObject
+      ? (endpoint as ReplicaEndpoint & ReplicaFieldObjects)
+      : undefined;
+  const fast = incremental && !historical && manifest.current.profile === endpoint.profile.hash;
   if (fast) {
     for (const hash of manifest.fieldRoots ?? []) {
       check?.();

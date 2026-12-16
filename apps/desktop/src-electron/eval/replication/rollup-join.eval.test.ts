@@ -245,6 +245,78 @@ for (const platform of ["node", "wasm"] as const)
     }
   });
 
+it("同代升级复用已接纳清单，缺索引时只补原包，不重发已裁剪事件或为旧规则确认水位", async () => {
+  const driver = new ReplicaDriver();
+  driver.db.exec("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)");
+  const config = { source: "rollup-upgrade", epoch: "epoch", actor: "desktop" },
+    policies = { entries: {} },
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] };
+  let store = await ReplicaStore.open(driver, config, policies, undefined, undefined, {}, options);
+  const provider = objects();
+  let sync = new AutomaticReplicaSync(store, provider, 1, 600000);
+  try {
+    store.write(db => db.exec("INSERT INTO entries(title)VALUES('已归档')"));
+    await sync.start();
+    await sync.stop();
+    const rollup = await publishReplicaRollup(provider, await prepareReplicaRollupSource(store, 1));
+    await receiveReplicaRollup(store, rollup, 1);
+    const previous = store.profile;
+    store.close({ keepDatabase: true });
+    driver.db.exec("ALTER TABLE entries ADD COLUMN flag TEXT");
+    store = await ReplicaStore.open(
+      driver,
+      config,
+      policies,
+      undefined,
+      undefined,
+      {},
+      {
+        ...options,
+        initialization: "resume",
+        previousProfiles: [previous],
+      }
+    );
+    const prefix = replicaRollupObjectRoot(rollup.manifest) + "parts/";
+    const reads: string[] = [];
+    for (const key of provider.values.keys())
+      if (key.startsWith(sync.eventsRoot)) provider.values.delete(key);
+    provider.puts.length = 0;
+    const resume = async () => {
+      sync = new AutomaticReplicaSync(
+        store,
+        {
+          ...provider,
+          async get(name) {
+            if (name.startsWith(prefix)) reads.push(name);
+            return provider.get(name);
+          },
+        },
+        2,
+        600000,
+        undefined,
+        { schemaRevision: 1, profile: previous.hash }
+      );
+      await sync.start();
+      await sync.stop();
+    };
+    await resume();
+    expect(reads).toEqual([]);
+    driver.db.exec("DELETE FROM replica_rollup_frames");
+    await resume();
+    expect(store.rollupReceipt({ requireFrameIndex: true })?.id).toBe(rollup.id);
+    for (const part of rollup.manifest.parts.filter(part => part.kind !== "frames"))
+      expect(reads).not.toContain(prefix + part.hash + ".bin");
+    expect(provider.puts.filter(name => name.startsWith(sync.eventsRoot))).toEqual([]);
+    const position = decodeReplicaPeerRecord(
+      store.preparePeerWatermark({ schemaRevision: 2, now: 42 })
+    );
+    expect(position.kind === "watermark" && position.rollup).toBeUndefined();
+  } finally {
+    await sync.stop();
+    store.close();
+  }
+});
+
 it.each(["会话内重试", "重启后续传"])(
   "%s 先收普通增量，拒绝损坏的缓存页且不重发归档事件",
   async mode => {
@@ -271,13 +343,26 @@ it.each(["会话内重试", "重启后续传"])(
     const directory = mkdtempSync(resolve(tmpdir(), "tau-rollup-retry-"));
     const cache = resolve(directory, "pages");
     const reopen = mode === "重启后续传";
+    let notify: (() => void) | undefined;
+    let wakeOn: string | undefined;
     const open = () =>
       new AutomaticReplicaSync(
         b,
         {
           ...provider,
+          watch(_prefix, changed) {
+            notify = changed;
+            return () => {
+              notify = undefined;
+            };
+          },
+          async list(prefix, after) {
+            reads.push(prefix);
+            return provider.list(prefix, after);
+          },
           async get(name) {
             reads.push(name);
+            if (name === wakeOn) notify?.();
             return provider.get(name);
           },
         },
@@ -294,7 +379,7 @@ it.each(["会话内重试", "重启后续传"])(
       );
     let receiver = open();
     try {
-      for (let index = 0; index < (reopen ? 4 : 9); index++)
+      for (let index = 0; index < (reopen ? 4 : 13); index++)
         a.write(db => db.prepare("INSERT INTO entries(title)VALUES(?)").run(String(index)));
       await sender.start();
       await sender.stop();
@@ -328,6 +413,7 @@ it.each(["会话内重试", "重启后续传"])(
       const lastName = pageName(last.hash);
       const lastBytes = provider.values.get(lastName);
       if (!lastBytes) throw new Error("缺少末页");
+      if (!reopen) wakeOn = pageName(pages[1].hash);
       provider.values.set(lastName, lastBytes.slice(1));
       await expect(receiver.start()).rejects.toThrow("REPLICA_ROLLUP_INVALID");
       expect(b.rollupReceipt()).toBeUndefined();
@@ -347,6 +433,13 @@ it.each(["会话内重试", "重启后续传"])(
         expect(reads.slice(beforeRetry)).toContain(pageName(pages[3].hash));
         expect(readdirSync(directory)).toEqual([]);
       } else {
+        // 在途推送要先获得普通收发机会，静默续传的后续批次无需逐批重列目录。
+        const interrupted = reads.indexOf(pageName(pages[1].hash));
+        const resumed = reads.indexOf(pageName(pages[4].hash));
+        expect(interrupted).toBeGreaterThanOrEqual(0);
+        expect(resumed).toBeGreaterThan(interrupted);
+        expect(reads.slice(interrupted, resumed)).toContain(sender.eventsRoot);
+        expect(reads.slice(resumed, reads.indexOf(lastName))).not.toContain(sender.eventsRoot);
         await receiver.flush();
         expect(reads).not.toContain(pageName(pages[2].hash));
         expect(reads.slice(beforeRetry)).not.toContain(pageName(pages[1].hash));

@@ -280,7 +280,7 @@ export class AutomaticReplicaSync {
   #schemaHistoryUploaded = false;
   #rollupUnion: Readonly<Record<string, string>> | undefined;
   #rollupNames: string | undefined;
-  #rollupScan?: AsyncGenerator<void, void>;
+  #rollupScan?: AsyncGenerator<void | "events", void>;
   #rollupCache = new Map<string, Uint8Array>();
   #rollupCacheBytes = 0;
   #receivingCursor?: string;
@@ -2106,9 +2106,10 @@ export class AutomaticReplicaSync {
       endpoint.protocolEpoch
     );
     try {
-      // 每轮给普通事件留出收发机会，历史目录无需在一次前台窗口内读完。
+      // 先收发普通事件，静默续传共用本轮检查。推送、本机提交或手动请求到达时逐页让出。
       for (let operations = 0; operations < 16; operations++) {
-        if ((await this.#rollupScan.next()).done) {
+        const step = await this.#rollupScan.next();
+        if (step.done) {
           this.#rollupScan = undefined;
           this.#receivingCoverage = undefined;
           this.#receivingCursor = undefined;
@@ -2116,8 +2117,13 @@ export class AutomaticReplicaSync {
           this.#rollupCacheBytes = 0;
           break;
         }
-        if (this.#receivingCoverage) break;
-        if (local || this.#localQueuedAt !== undefined) {
+        if (step.value === "events") break;
+        if (
+          local ||
+          this.#dirty ||
+          this.#pushQueuedAt !== undefined ||
+          (this.#receivingCoverage && this.#activeTrigger !== "follow-up")
+        ) {
           this.#dirty = true;
           break;
         }
@@ -2130,7 +2136,7 @@ export class AutomaticReplicaSync {
   private async *discoverRollups(
     endpoint: ReplicaEndpoint & ReplicaRollupEndpoint,
     protocolEpoch: number
-  ): AsyncGenerator<void, void> {
+  ): AsyncGenerator<void | "events", void> {
     const check = () => {
       if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
     };
@@ -2212,7 +2218,7 @@ export class AutomaticReplicaSync {
     });
     const progress = this.progress;
     const revision = this.schemaRevision;
-    const receive = async function* (material: NonNullable<typeof rollup>) {
+    const receive = (material: NonNullable<typeof rollup>) => {
       // 固定槽限制中断后遗留的磁盘用量，命中仍须按本轮云端清单核对摘要。
       if (cache && !union) {
         for (const part of material.manifest.parts) {
@@ -2221,24 +2227,18 @@ export class AutomaticReplicaSync {
             slots.set(part.hash, slots.size.toString(16).padStart(64, "0"));
         }
       }
-      const scan = receiveReplicaRollupPages(
+      return receiveReplicaRollupPages(
         endpoint,
         material,
         revision,
         check,
         union ? undefined : { provider, progress }
       );
-      let pages = 0;
-      for (;;) {
-        const step = await scan.next();
-        if (step.done) return step.value;
-        if (step.value === "events" || ++pages % 4 === 0) yield;
-      }
     };
     // 两侧的原事件可能已分别裁剪，只能从各水位的滚动原包补齐并集。
     this.#receivingCoverage = union ?? rollup?.manifest.covered;
     for (const name of witnesses) {
-      yield;
+      yield "events";
       const material = await readListedReplicaRollup(
         provider,
         scope,
@@ -2248,13 +2248,11 @@ export class AutomaticReplicaSync {
       const restored = yield* receive(material);
       this.#rollupArchive = restored.witness;
     }
-    // 已接纳的同一份快照无需重新下载。裁剪前的独立恢复核验仍由维护任务执行。
+    // 同代升级不改变已接纳的原包。旧规则回执仍不能作为当前规则的裁剪依据。
     const receipt = rollup && (await endpoint.rollupReceipt({ requireFrameIndex: true }));
     const received = !rollup
       ? undefined
-      : receipt?.id === rollup.id &&
-          rollup.manifest.protocolEpoch === protocolEpoch &&
-          rollup.manifest.current.profile === endpoint.profile.hash
+      : receipt?.id === rollup.id && rollup.manifest.protocolEpoch === protocolEpoch
         ? { witness: receipt, adopted: true }
         : yield* receive(rollup);
     if (received?.adopted && cache && slots.size) await cache.clear().catch(() => undefined);
