@@ -159,6 +159,7 @@
   "pair.title": "Connect a library from another device",
   "pair.description": "Scan a QR code or paste a pairing code from another device using incremental sync.",
   "pair.retained": "A previous pairing is unfinished. Continue with its original request and saved data.",
+  "pair.updateRequired": "This pairing code requires a newer version of Tau. Update Tau on this device, then tap “Resume retained pairing”.",
   "pair.name": "Local library name",
   "pair.code": "Pairing information",
   "pair.location": "Choose location",

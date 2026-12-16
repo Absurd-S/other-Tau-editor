@@ -152,6 +152,7 @@
   "pair.title": "连接其他设备的资料库",
   "pair.description": "另一台设备已开启增量同步时，扫码或粘贴配对码加入。",
   "pair.retained": "上次配对尚未结束，继续使用原请求和已保存的资料。",
+  "pair.updateRequired": "此配对码需要更新版本的 Tau。请先更新本机应用，再点「继续保留的配对」。",
   "pair.name": "本机资料库名称",
   "pair.code": "配对信息",
   "pair.location": "选择位置",

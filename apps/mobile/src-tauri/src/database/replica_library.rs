@@ -320,6 +320,38 @@ pub(super) fn open_prepared(
     Ok(db)
 }
 
+fn advance_candidate_revision(
+    db: &mut MainConnection,
+    directory: &Path,
+    request: &ReplicaLibraryRequest,
+) -> Result<(), String> {
+    verify_ready_directory(directory, request)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    verify_generation(&tx, &request.id)?;
+    let current = migrator::main_schema_version();
+    let previous =
+        migrator::get_meta(&tx, "main_schema_version")?.and_then(|value| value.parse::<i64>().ok());
+    if !previous.is_some_and(|version| version > 0 && version < current)
+        || replica_registration::has_replica_material(&tx)?
+        || migrator::get_meta(&tx, "replica_registration_generation")?.is_some()
+        || tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM library_identity)", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .map_err(|e| e.to_string())?
+    {
+        return Err(
+            "REPLICA_CANDIDATE_MIGRATION_REQUIRED: 原候选须显式升级，不能重新初始化".into(),
+        );
+    }
+    // 仅修订号变化时可续用未登记的候选，SQL 摘要或其他迁移检查不通过则回滚。
+    migrator::set_meta(&tx, "main_schema_version", &current.to_string())?;
+    verify_initialized(&tx, &request.id)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 pub(crate) fn prepare(
     root: &Path,
     request: &ReplicaLibraryRequest,
@@ -350,7 +382,7 @@ pub(crate) fn prepare(
     claim_ownership(&directory, "database.created", &request.id)?;
     #[cfg(test)]
     crash_at("allocated");
-    let db = MainConnection::open_existing(&filename).map_err(|e| e.to_string())?;
+    let mut db = MainConnection::open_existing(&filename).map_err(|e| e.to_string())?;
     let empty: bool = db
         .query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
@@ -364,7 +396,11 @@ pub(crate) fn prepare(
         }
         migrator::initialize_replica_schema(&db, &request.id)?;
     } else {
-        verify_initialized(&db, &request.id)?;
+        if migrator::needs_main_initialization(&db)? {
+            advance_candidate_revision(&mut db, &directory, request)?;
+        } else {
+            verify_generation(&db, &request.id)?;
+        }
         super::document_task_identities::prepare(&db)?;
     }
     claim_ownership(&directory, "schema.ready", &request.id)?;

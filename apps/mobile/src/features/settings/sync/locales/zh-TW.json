@@ -152,6 +152,7 @@
   "pair.title": "連接其他裝置的資料庫",
   "pair.description": "另一台裝置已開啟增量同步時，掃碼或貼上配對碼加入。",
   "pair.retained": "上次配對尚未結束，繼續使用原請求和已儲存的資料。",
+  "pair.updateRequired": "此配對碼需要更新版本的 Tau。請先更新本機應用程式，再點「繼續保留的配對」。",
   "pair.name": "本機資料庫名稱",
   "pair.code": "配對資訊",
   "pair.location": "選擇位置",

@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { useMemoizedFn } from "ahooks";
 import { QrCode } from "lucide-react";
 import type { ReplicaLibraryPairingOperation } from "@tau/database-replication/main/library-pairing";
+import { readReplicaPairing } from "@tau/database-replication/registration";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { useMobilePlugins } from "../../../app/plugins/context";
 import { useAppContext } from "../../../app/AppContext";
 import { captureContentWriteContext } from "../../../services/content-write-context";
@@ -104,6 +106,11 @@ export function PairLibrarySection({ providerId }: { providerId: string }) {
           providerId,
           pairing,
         }));
+      if (
+        request.phase === "requested" &&
+        readReplicaPairing(request.request.pairing).schemaRevision > SCHEMA_REVISION
+      )
+        throw new Error(syncTranslator.t("pair.updateRequired"));
       await pairMobileReplicaLibrary({
         onProgress: value => {
           if (current.active) setProgress(value);

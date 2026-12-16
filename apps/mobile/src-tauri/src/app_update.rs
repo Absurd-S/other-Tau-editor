@@ -195,6 +195,7 @@ pub async fn app_update_download(
     let partial = dir.join(format!("{}.part", release.file));
     let response = client
         .get(format!("{RELEASE_BASE_URL}/{}", release.file))
+        .query(&[("sha256", &release.sha256)])
         .send()
         .await
         .map_err(|e| format!("APP_UPDATE_NETWORK: {e}"))?

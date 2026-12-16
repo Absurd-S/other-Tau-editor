@@ -516,6 +516,56 @@ fn failed_schema_statement_or_commit_leaves_empty_owned_candidate_retryable() {
 }
 
 #[test]
+fn retry_advances_only_the_revision_of_an_unbound_candidate_with_matching_sql() {
+    // 旧版扫码在建库后才拒绝较新的配对码，两版使用相同的建库 SQL。
+    let fixture = Fixture::new();
+    let request = fixture.request();
+    let db = prepare(&fixture.0, &request).unwrap();
+    let original = schema(&db);
+    let previous = (migrator::main_schema_version() - 1).to_string();
+    migrator::set_meta(&db, "main_schema_version", &previous).unwrap();
+    migrator::set_meta(&db, "retained", "original").unwrap();
+    drop(db);
+    assert!(open(&fixture.0, &request).is_err());
+    let db = prepare(&fixture.0, &request).unwrap();
+    assert_eq!(schema(&db), original);
+    assert_eq!(
+        migrator::get_meta(&db, "retained").unwrap().as_deref(),
+        Some("original")
+    );
+    assert!(!migrator::needs_main_initialization(&db).unwrap());
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM diary_tag_settings", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    drop(db);
+    assert_eq!(prepare(&fixture.0, &request).unwrap().total_changes(), 0);
+}
+
+#[test]
+fn retry_keeps_the_old_revision_when_candidate_upgrade_is_unsafe() {
+    for change in [
+        "UPDATE schema_meta SET value='other' WHERE key='main_schema_hash'",
+        "UPDATE schema_meta SET value='other' WHERE key='local_generation'",
+        "INSERT INTO library_identity VALUES(1,'remote-source','original-baseline',NULL,1)",
+        "INSERT INTO replica_inbox(encoding_id,payload,status)VALUES('original',x'ABCD','received')",
+    ] {
+        let fixture = Fixture::new();
+        let request = fixture.request();
+        let db = prepare(&fixture.0, &request).unwrap();
+        let previous = (migrator::main_schema_version() - 1).to_string();
+        migrator::set_meta(&db, "main_schema_version", &previous).unwrap();
+        db.execute_batch(change).unwrap();
+        drop(db);
+        assert!(prepare(&fixture.0, &request).is_err(), "{change}");
+        let db = Connection::open(fixture.database()).unwrap();
+        assert_eq!(migrator::get_meta(&db, "main_schema_version").unwrap(), Some(previous));
+    }
+}
+
+#[test]
 fn candidate_retry_preserves_installed_source_and_unconfirmed_queue_without_reinitializing() {
     let fixture = Fixture::new();
     let request = fixture.request();

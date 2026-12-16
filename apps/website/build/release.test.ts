@@ -153,23 +153,22 @@ describe("浏览器扩展", () => {
 });
 
 describe("fetchReleaseInfo", () => {
-  it("Android 安装包与清单同目录，页面主版本仍取桌面端", async () => {
+  it("Android 下载链接携带清单摘要，页面主版本仍取桌面端", async () => {
     const info = await fetchReleaseInfo(
       fakeFetch({ "desktop/latest.yml": WINDOWS_YML, "mobile/android/latest.json": ANDROID_JSON })
     );
     expect(info.version).toBe("0.58.0");
+    const apk = `${RELEASE_BASE_URL}/mobile/android/Tau-v0.2.5-android-arm64.apk?sha256=${"a".repeat(64)}`;
     expect(info.targets.find(t => t.target === "android")).toEqual({
       target: "android",
-      url: `${RELEASE_BASE_URL}/mobile/android/Tau-v0.2.5-android-arm64.apk`,
+      url: apk,
       size: 62914560,
       version: "0.2.5",
     });
     expect(renderReleaseMeta(info)).toBe(
       "v0.58.0 · 2026.10.15 发布 · Windows 约 233 MB · Android v0.2.5 约 60 MB"
     );
-    expect(renderDownloadButtons(info)).toContain(
-      `href="${RELEASE_BASE_URL}/mobile/android/Tau-v0.2.5-android-arm64.apk"`
-    );
+    expect(renderDownloadButtons(info)).toContain(`href="${apk}"`);
   });
 
   it("未发布的平台缺席，不影响其他平台", async () => {

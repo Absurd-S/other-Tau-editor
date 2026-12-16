@@ -276,14 +276,16 @@ async function main() {
 
   // 先传安装包再写清单，保证清单指向的文件一定已存在
   console.log(`▶ 上传 ${ANDROID_PREFIX}/${fileName} ...`);
-  await client.putFile(`${ANDROID_PREFIX}/${fileName}`, apk, "public, max-age=31536000, immutable");
+  await client.putFile(`${ANDROID_PREFIX}/${fileName}`, apk, "public, no-cache");
   console.log(`▶ 上传 ${manifestKey} ...`);
   await client.putText(manifestKey, JSON.stringify(manifest), "no-cache");
 
   createVersionTag(version);
   await cleanReleaseHistory(client, ANDROID_PREFIX, version, new Set([manifest.file]));
   console.log(`✔ 发布完成`);
-  console.log(`  下载地址: ${R2_PUBLIC_BASE_URL}/${ANDROID_PREFIX}/${fileName}`);
+  console.log(
+    `  下载地址: ${R2_PUBLIC_BASE_URL}/${ANDROID_PREFIX}/${fileName}?sha256=${manifest.sha256}`
+  );
   console.log(`  版本信息: ${R2_PUBLIC_BASE_URL}/${manifestKey}`);
 }
 

@@ -123,16 +123,24 @@ interface AndroidManifest {
   releaseDate?: string;
   file?: string;
   size?: number;
+  sha256?: string;
 }
 
 /** Android 清单（scripts/publish-mobile.mjs 生成）只描述一个安装包 */
 export function parseAndroidManifest(text: string, targets: DownloadTarget[]) {
-  const { version, releaseDate, file, size } = JSON.parse(text) as AndroidManifest;
-  return pickInstallers({ version, releaseDate, files: file ? [{ url: file, size }] : [] }, targets);
+  const { version, releaseDate, file, size, sha256 } = JSON.parse(text) as AndroidManifest;
+  if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(sha256))
+    throw new Error("Android 发布清单的 SHA-256 无效");
+  return {
+    ...pickInstallers({ version, releaseDate, files: file ? [{ url: file, size }] : [] }, targets),
+    sha256: sha256.toLowerCase(),
+  };
 }
 
 function parseFeed(feed: string, text: string, targets: DownloadTarget[]) {
-  return feed.endsWith(".json") ? parseAndroidManifest(text, targets) : parseLatestYml(text, targets);
+  return feed.endsWith(".json")
+    ? parseAndroidManifest(text, targets)
+    : { ...parseLatestYml(text, targets), sha256: undefined };
 }
 
 const feedDir = (feed: string) => feed.slice(0, feed.lastIndexOf("/"));
@@ -196,7 +204,7 @@ export async function fetchReleaseInfo(fetcher: Fetcher = fetch): Promise<Releas
     compareVersion(b.version, a.version) > 0 ? b : a
   );
   const files = available.flatMap(r =>
-    r.files.map(f => ({ ...f, dir: feedDir(r.feed), version: r.version }))
+    r.files.map(f => ({ ...f, dir: feedDir(r.feed), version: r.version, sha256: r.sha256 }))
   );
   return {
     version: latest.version,
@@ -204,7 +212,9 @@ export async function fetchReleaseInfo(fetcher: Fetcher = fetch): Promise<Releas
     targets: DOWNLOAD_TARGETS.flatMap(({ target }) => {
       const hit = files.find(f => f.target === target);
       if (!hit) return [];
-      const url = `${RELEASE_BASE_URL}/${hit.dir}/${hit.file}`;
+      // Android 同版本重新发布时，旧文件名仍可能命中 CDN 缓存。
+      const query = hit.sha256 ? `?sha256=${hit.sha256}` : "";
+      const url = `${RELEASE_BASE_URL}/${hit.dir}/${hit.file}${query}`;
       return [{ target, url, size: hit.size, version: hit.version }];
     }),
     extension,
