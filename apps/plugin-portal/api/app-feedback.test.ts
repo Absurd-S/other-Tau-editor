@@ -163,7 +163,8 @@ it("同一请求ID重试返回原记录，不重复写入；改了内容则冲�
 it("每个匿名身份每天限额，超出不写对象", async () => {
   for (let i = 0; i < APP_FEEDBACK_LIMITS.perVisitorDaily; i++)
     expect((await submit(form())).status).toBe(200);
-  const limited = await submit(form({}, { image: [PNG] }));
+  // 换一个 IP，避免 IP 限额掩盖身份限额失效。
+  const limited = await submit(form({}, { image: [PNG] }), { "CF-Connecting-IP": "192.0.2.1" });
   expect(limited.status).toBe(429);
   expect(f.feedback.size).toBe(0);
 });
@@ -353,7 +354,8 @@ it("反馈者只能读写自己的反馈；回复需要文字或附件，重试�
 });
 
 it("带附件的回复与新反馈共用每日提交额度，纯文字回复不占用", async () => {
-  const { id } = (await (await submit(form())).json()).data;
+  const first = await submit(form(), { "CF-Connecting-IP": "192.0.2.1" });
+  const { id } = (await first.json()).data;
   for (let i = 1; i < APP_FEEDBACK_LIMITS.perVisitorDaily; i++)
     expect((await userReply(id, replyForm("", { image: [PNG] }))).status).toBe(200);
   expect((await userReply(id, replyForm("再来一张", { image: [PNG] }))).status).toBe(429);

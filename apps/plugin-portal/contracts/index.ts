@@ -414,7 +414,7 @@ export const APP_FEEDBACK_LIMITS = {
   /** 普通日志与性能日志各一份，均为 gzip。 */
   logBytes: 3 * 1024 * 1024,
   requestBytes: 12 * 1024 * 1024,
-  perVisitorDaily: 5,
+  perVisitorDaily: 20,
   perIpDaily: 20,
   note: 4000,
   reply: 2000,
