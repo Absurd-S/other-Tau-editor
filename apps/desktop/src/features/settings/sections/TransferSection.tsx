@@ -34,7 +34,7 @@ const recordMeta = (record: ImportRecord, text: ImportText) => {
       hour: "2-digit",
       minute: "2-digit",
     }),
-    docs(record.docCount, record.target === "card" ? "card" : "article"),
+    docs(record.docCount, record.target === "project" ? "new-project" : record.target),
     record.assetCount ? count("count.assets", record.assetCount) : "",
     record.stopped ? t(record.stopped === "canceled" ? "history.stopped" : "history.failed") : "",
     issues ? count("history.issues", issues) : "",

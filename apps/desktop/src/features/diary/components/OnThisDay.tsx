@@ -162,7 +162,7 @@ function EchoItem({
       className="hover:bg-hover -mx-2.5 grid cursor-pointer grid-cols-[42px_minmax(0,1fr)] gap-2 rounded-[10px] py-2 pr-2.5 pl-1"
     >
       <span className="text-tau-meta text-ink-3 font-tau-mono pt-1 tabular-nums">
-        {formatTime(moment.createTime, locale)}
+        {!moment.dateOnly && formatTime(moment.createTime, locale)}
       </span>
       <div className="min-w-0">
         <ErrorBoundary>

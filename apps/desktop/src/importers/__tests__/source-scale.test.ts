@@ -214,6 +214,7 @@ it.runIf(process.env.TAU_KEEP_STRESS === "1" || isBear)(
               history.add(runId, receipt);
               return receipt;
             })(),
+          createDiary: unexpected,
           createCard: unexpected,
           createProject: unexpected,
           addProjectItem: unexpected,

@@ -17,9 +17,7 @@ export function useImportDrop(target: ImportTarget) {
   const { t } = useImportI18n();
   const [dragging, setDragging] = useState(false);
   const depth = useRef(0);
-  const destination = t(
-    target === "project" ? "dest.newProject" : target === "article" ? "dest.article" : "dest.card"
-  );
+  const destination = t(target === "project" ? "dest.newProject" : `dest.${target}`);
 
   const openFrom = async (files: File[]) => {
     const result = await readDropSource(files);

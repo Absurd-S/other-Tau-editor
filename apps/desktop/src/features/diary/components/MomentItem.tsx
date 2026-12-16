@@ -157,15 +157,17 @@ export const MomentItem = memo(function MomentItem({
     >
       {/* 与正文留 10px：编辑框外扩 4px + 焦点环 3px 后仍与时间 / 操作行隔开，阅读 ⇄ 编辑正文不动 */}
       <div className="mb-2.5 flex h-[22px] items-center gap-2">
-        <span
-          className="text-tau-meta text-ink-3 font-tau-mono font-medium tabular-nums"
-          title={t("moment.written", {
-            date: shortDate(dayKey(moment.createTime), today, locale),
-            time: formatTime(moment.createTime, locale),
-          })}
-        >
-          {formatTime(moment.createTime, locale)}
-        </span>
+        {!moment.dateOnly && (
+          <span
+            className="text-tau-meta text-ink-3 font-tau-mono font-medium tabular-nums"
+            title={t("moment.written", {
+              date: shortDate(dayKey(moment.createTime), today, locale),
+              time: formatTime(moment.createTime, locale),
+            })}
+          >
+            {formatTime(moment.createTime, locale)}
+          </span>
+        )}
         {backfill && (
           <span className="text-tau-sm text-ink-3">
             · {t("moment.backfill", { date: shortDate(dayKey(moment.createTime), today, locale) })}

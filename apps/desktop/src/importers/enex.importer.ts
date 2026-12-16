@@ -69,6 +69,15 @@ function normalizeEnml(html: string) {
   return document.body.innerHTML;
 }
 
+function enexCreatedAt(value?: string) {
+  const match = value?.trim().match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/);
+  if (!match) return;
+  const [, year, month, day, hour, minute, second] = match;
+  const iso = year + "-" + month + "-" + day + "T" + hour + ":" + minute + ":" + second + ".000Z";
+  const date = new Date(iso);
+  if (Number.isFinite(date.getTime()) && date.toISOString() === iso) return date.getTime();
+}
+
 export default defineImporter({
   id: "enex",
   name: "Evernote ENEX",
@@ -179,8 +188,10 @@ export default defineImporter({
                   marker,
                   `\n\n:::file-attachment{fileName="${resource.fileName.replace(/["\r\n]/g, "'")}" filePath="${importResourceUrl(resource.path)}" isLocal=true}\n:::\n\n`
                 );
+              const createdAt = enexCreatedAt(fields.created);
               yield {
                 kind: "document",
+                metadata: createdAt === undefined ? undefined : { createdAt },
                 sourceId,
                 title: fields.title?.trim() || "未命名",
                 folder: [],

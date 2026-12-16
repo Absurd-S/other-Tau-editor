@@ -20,9 +20,12 @@ export function useImportText() {
               ? t("dest.projectAt", { title: value.projectTitle, parent: value.parentTitle })
               : t("dest.projectNamed", { title: value.projectTitle })
             : t("dest.currentProject")
-          : t(value.kind === "article" ? "dest.article" : "dest.card");
+          : t(`dest.${value.kind}`);
     const docs = (value: number, kind: Destination["kind"]) =>
-      count(kind === "card" ? "count.cards" : "count.docs", value);
+      count(
+        kind === "diary" ? "count.diary" : kind === "card" ? "count.cards" : "count.docs",
+        value
+      );
     const list = (items: readonly string[]) => new Intl.ListFormat(locale).format(items);
     return { t, locale, number, count, destination, docs, list };
   }, [t, locale]);

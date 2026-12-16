@@ -82,6 +82,9 @@ it("imports a published ENEX image export and writes only durable resource addre
   const { plan, workspace } = await scan("image-size.enex", enex);
   expect(plan.diagnostics).toEqual([]);
   expect(plan.docs.map(doc => doc.title)).toEqual(["One image placed at several sizes"]);
+  expect((await readPlanDocument(plan, plan.docs[0])).metadata?.createdAt).toBe(
+    Date.UTC(2025, 2, 10, 10, 15)
+  );
   expect(plan.assets.size).toBe(1);
   const asset = [...plan.assets.values()][0];
   const bytes = await workspace.bytes(asset.location, 1024);
@@ -103,6 +106,9 @@ it("imports a published ENEX image export and writes only durable resource addre
       createArticle: async input => {
         persisted = JSON.parse(JSON.stringify(input.content));
         return { id: 1, contentId: 1 };
+      },
+      createDiary: async () => {
+        throw new Error("unexpected target");
       },
       createCard: async () => {
         throw new Error("wrong target");

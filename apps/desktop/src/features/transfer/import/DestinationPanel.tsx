@@ -12,18 +12,20 @@ import type { ReviewFilter } from "./ContentTree";
 import { useImportText } from "./useImportText";
 
 type Kind = Destination["kind"];
-const KINDS: Kind[] = ["new-project", "existing-project", "article", "card"];
+const KINDS: Kind[] = ["new-project", "existing-project", "article", "card", "diary"];
 const KIND_LABEL = {
   "new-project": "dest.newProject",
   "existing-project": "dest.existingProject",
   article: "dest.article",
   card: "dest.card",
+  diary: "dest.diary",
 } as const;
 const KIND_HINT = {
   "new-project": "dest.newProjectHint",
   "existing-project": "dest.existingProjectHint",
   article: "dest.articleHint",
   card: "dest.cardHint",
+  diary: "dest.diaryHint",
 } as const;
 
 function ProjectNameInput({
@@ -137,6 +139,7 @@ export function DestinationPanel({
   selected,
   tables,
   useSourceTags,
+  diaryDates,
   onDestination,
   onSourceTags,
   onFilter,
@@ -147,6 +150,7 @@ export function DestinationPanel({
   selected: ReadonlySet<number>;
   tables: ReadonlySet<string>;
   useSourceTags: boolean;
+  diaryDates?: ReadonlyMap<number, string>;
   onDestination: (destination: Destination) => void;
   onSourceTags: (value: boolean) => void;
   onFilter: (filter: ReviewFilter) => void;
@@ -233,7 +237,25 @@ export function DestinationPanel({
         </section>
       )}
 
-      {sample && <Sample doc={sample} destination={destination} />}
+      {sample &&
+        (destination.kind === "diary" ? (
+          <section className="bg-hover text-tau-meta flex flex-col gap-1.5 rounded-[10px] px-3 py-2.5">
+            <span className="text-ink-3 truncate">
+              {t("review.sample", { title: sample.title })}
+            </span>
+            <b className="text-ink-1">
+              {(diaryDates?.get(sample.key) ?? sample.diaryDate) || t("review.noDate")}
+            </b>
+            {useSourceTags && sample.sourceTags.length > 0 && (
+              <span className="text-accent-text truncate">
+                {sample.sourceTags.map(tag => "#" + tag).join(" ")}
+              </span>
+            )}
+            <span className="text-ink-2">{t("review.diaryHint")}</span>
+          </section>
+        ) : (
+          <Sample doc={sample} destination={destination} />
+        ))}
 
       <section>
         <h3 className="text-ink-2 text-tau-body mb-0.5 font-semibold">{t("review.keep")}</h3>
@@ -274,20 +296,23 @@ export function DestinationPanel({
             })}
           />
         )}
-        {(destination.kind === "article" || destination.kind === "card") && hasTags && (
-          <label className="text-tau-meta flex items-center gap-2.5 px-0.5 py-1.5">
-            <span className="min-w-0 flex-1">
-              <span className="text-ink-1 block">{t("review.tags")}</span>
-              <span className="text-ink-3 block">{t("review.tagsHint")}</span>
-            </span>
-            <Switch
-              size="sm"
-              checked={useSourceTags}
-              aria-label={t("review.tags")}
-              onCheckedChange={onSourceTags}
-            />
-          </label>
-        )}
+        {(destination.kind === "article" ||
+          destination.kind === "card" ||
+          destination.kind === "diary") &&
+          hasTags && (
+            <label className="text-tau-meta flex items-center gap-2.5 px-0.5 py-1.5">
+              <span className="min-w-0 flex-1">
+                <span className="text-ink-1 block">{t("review.tags")}</span>
+                <span className="text-ink-3 block">{t("review.tagsHint")}</span>
+              </span>
+              <Switch
+                size="sm"
+                checked={useSourceTags}
+                aria-label={t("review.tags")}
+                onCheckedChange={onSourceTags}
+              />
+            </label>
+          )}
       </section>
     </aside>
   );

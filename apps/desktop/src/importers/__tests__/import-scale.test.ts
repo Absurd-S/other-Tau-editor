@@ -178,6 +178,9 @@ it.runIf(process.env.TAU_IMPORT_STRESS === "1")(
                 });
                 return receipt;
               },
+              createDiary: async () => {
+                throw new Error("unexpected target");
+              },
               createCard: async () => {
                 throw new Error("unexpected target");
               },

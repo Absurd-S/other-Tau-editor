@@ -86,6 +86,7 @@ export interface DiaryEntry {
 
 // 朋友圈流用的扁平 segment 项：一个 segment + 父 entry 摘要
 export interface DiarySegmentItem {
+  dateOnly?: boolean;
   id: number;
   diaryId: number;
   contentId: number;
@@ -759,7 +760,12 @@ export default class DiaryTable {
 
   static createDiarySegment(
     db: Database.Database,
-    params: { diaryId: number; content: Descendant[]; contracts?: ContentContractDictionary }
+    params: {
+      diaryId: number;
+      content: Descendant[];
+      contracts?: ContentContractDictionary;
+      createTime?: number;
+    }
   ): DiarySegment {
     return db.transaction(() => {
       const { diaryId, content } = params;
@@ -774,7 +780,7 @@ export default class DiaryTable {
         .prepare(
           `INSERT INTO diary_segments (diary_id, content_id, create_time, update_time) VALUES (?, ?, ?, ?)`
         )
-        .run(diaryId, contentId, now, now);
+        .run(diaryId, contentId, params.createTime ?? now, now);
 
       // 同步 diary_entries.word_count
       this.syncDiaryWordCount(db, diaryId);
@@ -798,6 +804,7 @@ export default class DiaryTable {
     db: Database.Database,
     params: {
       date: string;
+      createTime?: number;
       content: Descendant[];
       contracts?: ContentContractDictionary;
       tags?: string[];
@@ -821,6 +828,7 @@ export default class DiaryTable {
         }).id;
       const segment = this.createDiarySegment(db, {
         diaryId,
+        createTime: params.createTime,
         content: params.content,
         contracts: params.contracts,
       });
@@ -957,12 +965,14 @@ export default class DiaryTable {
   ): DiarySegmentItem[] {
     const stmt = db.prepare(`
       SELECT s.id, s.diary_id, s.content_id, s.create_time,
+             o.content_id IS NOT NULL AND o.created_at IS NOT s.create_time AS date_only,
              MAX(s.update_time, COALESCE(c.update_time, 0)) AS update_time,
              c.content, c.count as word_count, s.tags,
              d.type as entry_type, d.date as entry_date, d.weather, d.mood
       FROM diary_segments s
       LEFT JOIN content_snapshots c ON s.content_id = c.id
       LEFT JOIN diary_entries d ON s.diary_id = d.id
+      LEFT JOIN content_import_origins o ON o.content_id = s.content_id
       ${where}
       ORDER BY
         CASE
@@ -980,6 +990,7 @@ export default class DiaryTable {
       update_time: number;
       content: string | null;
       word_count: number | null;
+      date_only: number;
       entry_type: "daily" | "weekly" | "monthly" | null;
       entry_date: string | null;
       weather: string | null;
@@ -1004,6 +1015,7 @@ export default class DiaryTable {
         createTime: row.create_time,
         updateTime: row.update_time,
         content,
+        dateOnly: Boolean(row.date_only),
         entryDate: row.entry_date ?? "",
         entryDateMs: this.getEntrySortTime(row.entry_type, row.entry_date ?? "", row.create_time),
         weather: row.weather,

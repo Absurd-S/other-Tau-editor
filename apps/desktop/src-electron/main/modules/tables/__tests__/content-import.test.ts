@@ -5,6 +5,7 @@ import schema from "@tau/db-schema/schema/main.sql?raw";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import ContentImportTable from "../content-import";
 import ContentTable from "../content";
+import DiaryTable from "../diary";
 import {
   openImportTable,
   appendImportRows,
@@ -22,6 +23,63 @@ beforeEach(() => {
 afterEach(() => {
   closeImportTables(db);
   db.close();
+});
+
+it("同日导入保留原日记和真实时间，撤销只移除回执指向的记录", async () => {
+  const date = "2024-02-29";
+  const contract = await prepareContentContract("host.paragraph", {
+    type: "paragraph",
+    dataVersion: 1,
+    kind: "block",
+  });
+  const contracts = { [contract.id]: contract.contract };
+  const content = [
+    {
+      type: "paragraph" as const,
+      collabId: "entry",
+      tauContract: contract.id,
+      children: [{ type: "formatted" as const, text: "原文" }],
+    },
+  ];
+  const original = DiaryTable.createDiaryMoment(db, { date, content, contracts });
+  const createdAt = new Date(2024, 1, 29, 9, 7, 3).getTime();
+  const input = {
+    target: "diary" as const,
+    date,
+    title: "",
+    tags: ["旅行"],
+    content,
+    contracts,
+    origin: { importerId: "tau:generic", sourceId: "旧日记.md", createdAt },
+  };
+  const first = ContentImportTable.create(db, input);
+  const second = ContentImportTable.create(db, {
+    ...input,
+    origin: { importerId: "tau:generic", sourceId: "2024-02-29.md" },
+  });
+  expect(DiaryTable.getDiaryMoment(db, first.id)).toMatchObject({
+    diaryId: original.diaryId,
+    entryDate: date,
+    createTime: createdAt,
+    dateOnly: false,
+    tags: JSON.stringify(["旅行"]),
+  });
+  expect(DiaryTable.getDiaryMoment(db, second.id)).toMatchObject({
+    diaryId: original.diaryId,
+    dateOnly: true,
+  });
+  expect(() =>
+    ContentImportTable.undo(db, {
+      ...first,
+      contentId: second.contentId,
+      documentId: second.documentId,
+    })
+  ).toThrow();
+  expect(DiaryTable.getDiaryMoment(db, first.id)?.contentId).toBe(first.contentId);
+  ContentImportTable.undo(db, first);
+  expect(DiaryTable.getDiaryMoment(db, second.id)?.contentId).toBe(second.contentId);
+  ContentImportTable.undo(db, second);
+  expect(DiaryTable.getAllDiarySegmentsFlat(db)).toEqual([original]);
 });
 
 it("creates an independently owned editable body and returns the committed revision", async () => {

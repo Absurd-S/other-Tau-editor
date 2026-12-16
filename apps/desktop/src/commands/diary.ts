@@ -39,6 +39,7 @@ interface RawDiarySegment {
 }
 
 interface RawDiarySegmentItem {
+  dateOnly?: boolean;
   id: number;
   diaryId: number;
   contentId: number;
@@ -168,6 +169,7 @@ function deserializeDiarySegmentItem(item: RawDiarySegmentItem): DiarySegmentIte
     createTime: item.createTime,
     updateTime: item.updateTime,
     content: item.content,
+    dateOnly: item.dateOnly,
     entryDate: item.entryDate,
     entryDateMs: item.entryDateMs,
     weather: item.weather != null ? JSON.parse(item.weather) : null,

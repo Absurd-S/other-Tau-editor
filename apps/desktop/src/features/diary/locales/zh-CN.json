@@ -1,4 +1,5 @@
 {
+  "action.import": "导入",
   "title": "日记",
   "untagged": "无标签",
   "delete.failed": "删除失败",

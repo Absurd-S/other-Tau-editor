@@ -12,6 +12,7 @@ import type { DiarySegmentItem, DiaryTagSetting } from "@/types/diary";
 import { dayKey, normalizeDiaryDay } from "@/utils/diary-day";
 
 export interface DiaryMoment {
+  dateOnly?: boolean;
   id: number;
   diaryId: number;
   contentId: number;
@@ -192,6 +193,7 @@ export function toMoment(item: DiarySegmentItem): DiaryMoment {
     id: item.id,
     diaryId: item.diaryId,
     contentId: item.contentId,
+    dateOnly: item.dateOnly,
     day: normalizeDay(item.entryDate, item.createTime),
     createTime: item.createTime,
     updateTime: item.updateTime,
@@ -202,7 +204,7 @@ export function toMoment(item: DiarySegmentItem): DiaryMoment {
 }
 
 /** 补记：写下的那天与归属日不同 */
-export const isBackfill = (m: DiaryMoment) => dayKey(m.createTime) !== m.day;
+export const isBackfill = (m: DiaryMoment) => !m.dateOnly && dayKey(m.createTime) !== m.day;
 
 /** 流的顺序：归属日倒序，同日内写下时间倒序（最新在上） */
 export function sortMoments(list: DiaryMoment[]): DiaryMoment[] {

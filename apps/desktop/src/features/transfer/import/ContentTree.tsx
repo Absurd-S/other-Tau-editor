@@ -7,7 +7,8 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ChevronRight, FileText, Folder, Info, Search, Table2 } from "lucide-react";
-import { Checkbox, FilterPill, Input, cn } from "@tau/ui";
+import { Checkbox, DatePicker, FilterPill, Input, cn } from "@tau/ui";
+import { validDiaryDate } from "@tau/content-import";
 import type { ImportDiagnostic, ImportPlan, PlanDoc, PlanTable } from "@tau/content-import";
 import { docIssueCount, docIssues, skippedEntries, sourceNotes } from "./issues";
 import {
@@ -70,6 +71,9 @@ export function ContentTree({
   onFilter,
   onSelected,
   onTables,
+  diaryDates,
+  onDate,
+  missing,
 }: {
   plan: ImportPlan;
   model: ReviewModel;
@@ -79,6 +83,9 @@ export function ContentTree({
   onFilter: (filter: ReviewFilter) => void;
   onSelected: (next: Set<number>) => void;
   onTables: (next: Set<string>) => void;
+  diaryDates?: ReadonlyMap<number, string>;
+  missing: PlanDoc[];
+  onDate?: (key: number, date: string) => void;
 }) {
   const text = useImportText();
   const { t, number, count } = text;
@@ -92,6 +99,9 @@ export function ContentTree({
   const skipped = useMemo(() => skippedEntries(plan), [plan]);
   const notices = useMemo(() => sourceNotes(plan), [plan]);
 
+  // 补日期时固定当前列表，避免刚选完一项其余行就向上跳动。
+  const [dateReview, setDateReview] = useState<PlanDoc[]>();
+  const diary = !!onDate;
   const rows = useMemo<Row[]>(() => {
     const list: Row[] = [];
     const withIssues = (docs: PlanDoc[], expand: boolean) => {
@@ -100,7 +110,8 @@ export function ContentTree({
         if (expand && docIssueCount(doc)) list.push({ kind: "issue", doc });
       }
     };
-    if (query.trim()) {
+    if (dateReview && diary) withIssues(dateReview, false);
+    else if (query.trim()) {
       const needle = query.trim().toLocaleLowerCase();
       withIssues(searchDocs(plan.docs, query), false);
       for (const table of plan.tables)
@@ -137,7 +148,7 @@ export function ContentTree({
     }
     if (!list.length) list.push({ kind: "empty" });
     return list;
-  }, [plan, model, expanded, filter, query, skipped, notices]);
+  }, [plan, model, expanded, filter, query, skipped, notices, dateReview, diary]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -253,6 +264,31 @@ export function ContentTree({
             .filter(Boolean)
             .join(" · ");
 
+  const dateField = (doc: PlanDoc) => {
+    if (!onDate) return null;
+    const value = diaryDates?.get(doc.key) ?? doc.diaryDate ?? "";
+    return (
+      <div
+        key={doc.key}
+        className="ml-auto shrink-0"
+        role="group"
+        aria-label={t("review.diaryDate", { title: doc.title })}
+        onClick={event => event.stopPropagation()}
+        onKeyDown={event => event.stopPropagation()}
+      >
+        <DatePicker
+          size="sm"
+          placeholder={t("review.noDate")}
+          status={selected.has(doc.key) && !validDiaryDate(value) ? "error" : undefined}
+          className="w-[154px]"
+          value={value || null}
+          isDateDisabled={day => !validDiaryDate(day)}
+          onValueChange={date => onDate(doc.key, date ?? "")}
+        />
+      </div>
+    );
+  };
+
   const renderRow = (row: Row, index: number) => {
     const focused = index === focusIndex;
     const common = {
@@ -340,6 +376,7 @@ export function ContentTree({
           ) : (
             tag && <Tag tone={tag.tone}>{tag.label}</Tag>
           )}
+          {doc && dateField(doc)}
         </div>
       );
     }
@@ -372,6 +409,7 @@ export function ContentTree({
           </span>
           <span className="text-ink-3 text-tau-meta min-w-0 truncate">{parentPath(row.doc)}</span>
           {tag && <Tag tone={tag.tone}>{tag.label}</Tag>}
+          {dateField(row.doc)}
         </div>
       );
     }
@@ -461,7 +499,10 @@ export function ContentTree({
           lead={Search}
           clearable
           value={query}
-          onChange={event => setQuery(event.target.value)}
+          onChange={event => {
+            setDateReview(undefined);
+            setQuery(event.target.value);
+          }}
           placeholder={t("review.search")}
           aria-label={t("review.search")}
           wrapperClassName="w-[240px] min-w-[140px] shrink"
@@ -470,9 +511,10 @@ export function ContentTree({
           key === "all" || value > 0 ? (
             <FilterPill
               key={key}
-              active={!query.trim() && filter === key}
+              active={!(dateReview && diary) && !query.trim() && filter === key}
               onClick={() => {
                 setQuery("");
+                setDateReview(undefined);
                 onFilter(key);
               }}
               label={t(`review.filter.${key}`)}
@@ -481,6 +523,41 @@ export function ContentTree({
           ) : null
         )}
       </div>
+      {diary && (missing.length > 0 || dateReview) && (
+        <div className="text-tau-meta mr-3.5 flex flex-wrap items-center gap-2 px-2.5 pb-2">
+          <span className="text-warn">{count("review.missingDates", missing.length)}</span>
+          <button
+            type="button"
+            className="text-accent-text hover:underline"
+            onClick={() => {
+              setQuery("");
+              onFilter("all");
+              setDateReview(dateReview ? undefined : missing);
+              if (viewport.current) viewport.current.scrollTop = 0;
+            }}
+          >
+            {t(dateReview ? "review.filter.all" : "review.fixDates")}
+          </button>
+          {missing.length > 0 && (
+            <button
+              type="button"
+              className="text-accent-text hover:underline"
+              onClick={() => {
+                onSelected(
+                  toggleDocs(
+                    selected,
+                    missing.map(doc => doc.key),
+                    false
+                  )
+                );
+                setDateReview(undefined);
+              }}
+            >
+              {t("review.skipDates")}
+            </button>
+          )}
+        </div>
+      )}
       <div className="bg-hover text-ink-2 text-tau-meta mr-3.5 flex items-center gap-2.5 rounded-[9px] px-2.5 py-1.5">
         <span className="tabular-nums" aria-live="polite">
           {selection}

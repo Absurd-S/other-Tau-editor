@@ -53,6 +53,7 @@ export type UpdateDiaryEntry = Partial<
 
 // 朋友圈流用的扁平 segment 项：一个 segment + 父 entry 摘要
 export interface DiarySegmentItem {
+  dateOnly?: boolean;
   id: number;
   diaryId: number;
   contentId: number;

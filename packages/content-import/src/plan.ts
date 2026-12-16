@@ -22,7 +22,7 @@ export interface ImportTableData {
   rows: string[][];
 }
 
-export type ImportTarget = "project" | "article" | "card";
+export type ImportTarget = "project" | "article" | "card" | "diary";
 
 export type AssetLocation = { kind: "source"; path: string } | { kind: "disk"; path: string };
 
@@ -34,6 +34,7 @@ export interface PlanAsset {
 }
 
 export interface PlanDoc {
+  diaryDate?: string;
   parentSourceId?: string;
   snapshotKey?: string;
   folderName?: string;

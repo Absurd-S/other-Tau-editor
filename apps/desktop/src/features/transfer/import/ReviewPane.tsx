@@ -6,7 +6,7 @@
 import { useMemo, useState } from "react";
 import { ArrowLeft } from "lucide-react";
 import { Button, cn } from "@tau/ui";
-import type { ImportPlan } from "@tau/content-import";
+import type { ImportPlan, PlanDoc } from "@tau/content-import";
 import type { ReviewDraft } from "./importFlow";
 import { ContentTree, type ReviewFilter } from "./ContentTree";
 import { DestinationPanel } from "./DestinationPanel";
@@ -16,11 +16,13 @@ import { useImportText } from "./useImportText";
 export function ReviewPane({
   plan,
   draft,
+  missingDates,
   locked,
   onDraft,
 }: {
   plan: ImportPlan;
   draft: ReviewDraft;
+  missingDates: PlanDoc[];
   locked: boolean;
   onDraft: (patch: Partial<Omit<ReviewDraft, "dirty">>) => void;
 }) {
@@ -66,6 +68,13 @@ export function ReviewPane({
             model={model}
             selected={draft.selected}
             tables={draft.tables}
+            diaryDates={draft.diaryDates}
+            missing={missingDates}
+            onDate={
+              draft.destination.kind === "diary"
+                ? (key, date) => onDraft({ diaryDates: new Map(draft.diaryDates).set(key, date) })
+                : undefined
+            }
             filter={filter}
             onFilter={setFilter}
             onSelected={selected => onDraft({ selected })}
@@ -79,6 +88,7 @@ export function ReviewPane({
             locked={locked}
             selected={draft.selected}
             tables={draft.tables}
+            diaryDates={draft.diaryDates}
             useSourceTags={draft.useSourceTags}
             onDestination={value => onDraft({ destination: value })}
             onSourceTags={useSourceTags => onDraft({ useSourceTags })}

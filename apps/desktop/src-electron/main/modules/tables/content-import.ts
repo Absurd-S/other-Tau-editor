@@ -1,3 +1,8 @@
+import { basename } from "node:path";
+import { validDiaryDate } from "@tau/content-import";
+import { dayKey } from "@/utils/diary-day";
+import DiaryTable from "./diary";
+import { broadcastDatabaseChange } from "../database-notifications";
 import type Database from "better-sqlite3";
 import type {
   ImportCreateRequest,
@@ -26,10 +31,25 @@ import { prepareReplicaContentInput } from "../content-runtime/resource-input";
 const entityTables = {
   article: "articles",
   card: "cards",
+  "diary-moment": "diary_segments",
   project: "project",
   "project-item": "project_item",
   database: "database_item",
 } as const;
+
+// 日记页会重读整条时间线，连续提交只在批次停顿时通知一次。
+const pendingDiaryChanges = new WeakMap<Database.Database, ReturnType<typeof setTimeout>>();
+function notifyDiaryChange(db: Database.Database) {
+  clearTimeout(pendingDiaryChanges.get(db));
+  const name = basename(db.name);
+  pendingDiaryChanges.set(
+    db,
+    setTimeout(() => {
+      pendingDiaryChanges.delete(db);
+      broadcastDatabaseChange("diary:changed", name);
+    }, 250)
+  );
+}
 
 export default class ContentImportTable {
   static getListenEvents() {
@@ -41,12 +61,14 @@ export default class ContentImportTable {
           if (!runId) throw new Error("缺少导入运行身份");
           importHistory(db).assert(runId, this.identity(db));
           const prepared = await prepareReplicaContentInput(db, input);
-          return db.transaction(() => {
+          const committed = db.transaction(() => {
             importHistory(db).assert(runId, this.identity(db));
             const receipt = this.create(db, prepared);
             importHistory(db).add(runId, receipt);
             return receipt;
           })();
+          if (committed.kind === "diary-moment") notifyDiaryChange(db);
+          return committed;
         }
       ),
       "content-import:create-project": asynchronousDatabaseCommand(
@@ -89,6 +111,7 @@ export default class ContentImportTable {
         ) => {
           const receipt = importHistory(db).receipt(runId, this.identity(db), entry.id);
           this.undo(db, receipt);
+          if (receipt.kind === "diary-moment") notifyDiaryChange(db);
           importHistory(db).remove(runId, entry.id);
         }
       ),
@@ -114,7 +137,12 @@ export default class ContentImportTable {
   static create(db: Database.Database, input: ImportCreateRequest): ImportDocumentReceipt {
     return db.transaction(() => {
       let created: { id: number; contentId: number };
-      const kind = input.target === "project" ? "project-item" : input.target;
+      const kind =
+        input.target === "project"
+          ? "project-item"
+          : input.target === "diary"
+            ? "diary-moment"
+            : input.target;
       if (input.target === "article")
         created = ArticleTable.createArticle(db, {
           title: input.title,
@@ -136,7 +164,17 @@ export default class ContentImportTable {
           count: 0,
           isTop: false,
         });
-      else {
+      else if (input.target === "diary") {
+        if (!validDiaryDate(input.date)) throw new Error("无效的日记日期");
+        const time = input.origin?.createdAt;
+        created = DiaryTable.createDiaryMoment(db, {
+          date: input.date,
+          content: input.content,
+          contracts: input.contracts,
+          tags: input.tags,
+          createTime: time !== undefined && dayKey(time) === input.date ? time : undefined,
+        });
+      } else {
         if (input.projectId === undefined) throw new Error("缺少导入目标项目");
         if (
           input.parentItemId !== undefined &&
@@ -240,7 +278,17 @@ export default class ContentImportTable {
       else if (receipt.kind === "project-item") ProjectTable.deleteProjectItem(db, receipt.id);
       else if (receipt.kind === "article") ArticleTable.deleteArticleById(db, receipt.id);
       else if (receipt.kind === "card") CardTable.deleteCard(db, receipt.id);
-      else DatabaseItemTable.remove(db, receipt.id);
+      else if (receipt.kind === "diary-moment") {
+        if (
+          !receipt.documentId ||
+          !receipt.contentId ||
+          !db
+            .prepare("SELECT 1 FROM diary_segments WHERE id=? AND content_id=?")
+            .get(receipt.id, receipt.contentId)
+        )
+          throw new Error("导入日记身份已变化，不能删除");
+        DiaryTable.deleteDiarySegment(db, receipt.id);
+      } else DatabaseItemTable.remove(db, receipt.id);
     })();
   }
 }

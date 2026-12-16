@@ -6,6 +6,7 @@ import type { ImportSource, ImportBody, ImportDiagnostic } from "./types.ts";
 import type { ImporterRegistry } from "./registry.ts";
 import type { ImportPlan, ImportPlanSource, PlanDoc, PlanTable, PlanAsset } from "./plan.ts";
 import { readPlanDocument } from "./plan.ts";
+import { resolveDiaryDate } from "./diary-date.ts";
 import { buildPlanTree } from "./pipeline.ts";
 import { ImportMetadataBudget, ImportMetadataLimit } from "./metadata-budget.ts";
 import { assertImportMarkdownBudget } from "./structure-budget.ts";
@@ -281,6 +282,7 @@ export async function scanImportPlan(options: ScanImportOptions): Promise<Import
         resources.set(resource.path, resource);
       }
       const doc: PlanDoc = {
+        diaryDate: resolveDiaryDate(item.sourceId, item.title, metadata),
         parentSourceId: item.parentSourceId,
         snapshotKey: `document:${plan.docs.length}`,
         folderName: item.folderName,

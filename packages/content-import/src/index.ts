@@ -3,6 +3,7 @@ export { isSkippedImportDiagnostic } from "./diagnostics.ts";
 export { scanImportPlan, normalizeRelativePath } from "./scan.ts";
 export type { ScanImportOptions } from "./scan.ts";
 export type * from "./plan.ts";
+export { validDiaryDate } from "./diary-date.ts";
 export { readPlanDocument, readPlanTable, readPlanTableRows } from "./plan.ts";
 export { buildPlanTree, runImport, summarizePlan } from "./pipeline.ts";
 export type {

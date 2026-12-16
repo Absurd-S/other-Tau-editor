@@ -65,6 +65,7 @@ const fakeDeps = () => {
       calls.push(`article:${title}[${tags.join(",")}]`);
       return make();
     },
+    createDiary: async () => make(),
     createCard: async ({ tags }) => {
       calls.push(`card[${tags.join(",")}]`);
       return make();
@@ -241,6 +242,58 @@ describe("执行", () => {
     expect(findNode(updates.get(principleContentId), "image")).toMatchObject({
       url: "~/.editor/resources/p.png",
     });
+  });
+
+  it("日记按来源日期归档，保留标题、原标签与互链，手动修正无效日期", async () => {
+    const plan = await scanFixture(
+      memorySource({
+        "journals/2024_02_29.md": "今天 [回看](2023-02-29.md)",
+        "journals/2023-02-29.md": "需要补日期",
+        "journals/2020-01-01.md":
+          "---\ndate: 2024-02-29 18:03:02\ntitle: 散步\ntags: [春天]\n---\n晚霞",
+      }),
+      scanDeps()
+    );
+    const invalid = plan.docs.find(doc => doc.path.endsWith("2023-02-29.md"));
+    if (!invalid) throw new Error("缺日期的文档应保留在检查计划中");
+    expect(invalid.diaryDate).toBeUndefined();
+    const { deps, updates } = fakeDeps();
+    const written: Parameters<ImportDeps["createDiary"]>[0][] = [];
+    deps.createDiary = async input => {
+      written.push(input);
+      return { id: written.length, contentId: written.length };
+    };
+    const result = await runImport(
+      plan,
+      {
+        target: "diary",
+        projectTitle: "",
+        selected: new Set(plan.docs.map(doc => doc.key)),
+        diaryDates: new Map([[invalid.key, "2023-02-28"]]),
+        useSourceTags: true,
+        importTables: false,
+      },
+      deps
+    );
+    expect(result.stopped).toBeUndefined();
+    expect(result.firstDiaryDate).toBe(written[0].date);
+    const byPath = (path: string) => {
+      const item = written.find(item => item.origin?.sourceId === "journals/" + path);
+      if (!item) throw new Error("未创建日记 " + path);
+      return item;
+    };
+    expect(byPath("2023-02-29.md").date).toBe("2023-02-28");
+    expect(byPath("2020-01-01.md")).toMatchObject({
+      date: "2024-02-29",
+      tags: ["春天"],
+      origin: { createdAt: new Date(2024, 1, 29, 18, 3, 2).getTime() },
+    });
+    expect(JSON.stringify(byPath("2020-01-01.md").content)).toContain("散步");
+    const leap = byPath("2024_02_29.md");
+    expect(leap.date).toBe("2024-02-29");
+    const linked = JSON.stringify(updates.get(written.indexOf(leap) + 1));
+    expect(linked).toContain("diary-moment");
+    expect(linked).not.toContain("2024_02_29");
   });
 
   it("文章：顶层文件夹 + frontmatter 为标签；只导选中，指向未选中文档的链接不回填", async () => {

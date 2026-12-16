@@ -26,7 +26,7 @@ export const recordTitle = (record: ImportRecord, { t }: ImportText) =>
             source: record.sourceName,
             title: record.projectTitle || record.sourceName,
           })
-      : t(record.target === "card" ? "history.card" : "history.article", {
+      : t(`history.${record.target}`, {
           source: record.sourceName,
         });
 
@@ -68,6 +68,7 @@ export function ImportRecordDialog({
     const projectId = record.projectId ?? record.existingProjectId;
     if (record.target === "project" && projectId !== undefined)
       openPage("project-detail", { id: projectId });
+    else if (record.target === "diary") openPage("diary", { id: "", date: record.firstDiaryDate });
     else openPage(record.target === "article" ? "articles" : "cards");
   };
 

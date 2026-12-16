@@ -77,10 +77,7 @@ function UndoConfirm({
         ? record.existingProjectId !== undefined
           ? count("undo.intoProject", record.docCount)
           : t("undo.newProject", { title: record.projectTitle || record.sourceName })
-        : count(
-            record.target === "card" ? "undo.entries.card" : "undo.entries.article",
-            record.docCount
-          ),
+        : count(`undo.entries.${record.target}`, record.docCount),
     databases ? count("undo.databases", databases) : null,
     t("undo.edits"),
   ].filter((item): item is string => !!item);

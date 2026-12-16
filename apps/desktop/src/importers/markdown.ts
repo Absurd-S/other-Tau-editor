@@ -11,7 +11,7 @@ import {
   mapOutsideCode,
   type SourceDialect,
 } from "@/utils/content-transfer/dialects";
-import { readFrontmatter } from "./metadata";
+import { frontmatterDate, readFrontmatter } from "./metadata";
 
 const markdownFile = (path: string) => /\.(md|markdown)$/i.test(path);
 
@@ -110,6 +110,7 @@ export function markdownImporter(dialect: SourceDialect) {
           yield {
             kind: "document",
             sourceId: path,
+            metadata: frontmatterDate(meta.date),
             title:
               transformed.title ||
               meta.title ||

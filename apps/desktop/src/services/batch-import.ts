@@ -62,7 +62,11 @@ export const scanImport = async (
   }
 };
 
-const refreshLists = () => {
+const refreshLists = (target: ImportResult["target"]) => {
+  if (target === "diary") {
+    void queryClient.invalidateQueries({ queryKey: ["diary"] });
+    void queryClient.invalidateQueries({ queryKey: ["home"] });
+  }
   for (const key of ["cards", "articles", "projects", "databases"]) {
     void queryClient.invalidateQueries({ queryKey: [key] });
   }
@@ -105,6 +109,7 @@ export const executeImport = async (
       sourceName: plan.source.name,
       sourcePath: plan.source.rootPath,
       target: result.target,
+      firstDiaryDate: result.firstDiaryDate,
       importerId: plan.dialect,
       existingProjectId: options.projectId,
       projectId: result.projectId,
@@ -178,6 +183,7 @@ export const executeImport = async (
       },
       addProjectItem: input => create({ ...input, target: "project", tags: [] }),
       createArticle: input => create({ ...input, target: "article" }),
+      createDiary: input => create({ ...input, target: "diary", title: "" }),
       createCard: input => create({ ...input, target: "card", title: "" }),
       replaceContent: (contentId, nodes, revision) =>
         command.replaceContent(contentId, { nodes }, revision),
@@ -221,7 +227,7 @@ export const executeImport = async (
     }
   );
   remember(result, true);
-  refreshLists();
+  refreshLists(result.target);
   if (options.parentItemId !== undefined) {
     try {
       const parent = await bindDatabaseCommands(
@@ -316,7 +322,7 @@ export const undoImport = async (
     }
   }
   const remaining = await command.invoke<number>("content-import:history-count", record.runId);
-  refreshLists();
+  refreshLists(record.target);
   try {
     if (remaining) useImportHistoryStore.getState().update(record.id, { undoRemaining: remaining });
     else useImportHistoryStore.getState().remove(record.id);

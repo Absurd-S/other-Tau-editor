@@ -4,6 +4,7 @@
  * 在线令牌不进入状态，来源引用只记服务与公开来源身份。
  */
 
+import { validDiaryDate } from "@tau/content-import";
 import type {
   ImportDiagnostic,
   ImportPhase,
@@ -29,11 +30,13 @@ export type Destination =
       parentTitle?: string;
     }
   | { kind: "article" }
-  | { kind: "card" };
+  | { kind: "card" }
+  | { kind: "diary" };
 
 export interface ReviewDraft {
   destination: Destination;
   selected: ReadonlySet<number>;
+  diaryDates?: ReadonlyMap<number, string>;
   tables: ReadonlySet<string>;
   useSourceTags: boolean;
   /** 用户改过勾选：换来源或换格式前需要确认 */
@@ -199,12 +202,18 @@ export function importFlow(state: FlowState, event: FlowEvent): FlowState {
       if (state.stage !== "review") return state;
       const dirty =
         state.draft.dirty ||
+        "diaryDates" in event.patch ||
         ("selected" in event.patch && event.patch.selected !== state.draft.selected) ||
         ("tables" in event.patch && event.patch.tables !== state.draft.tables);
       return { ...state, draft: { ...state.draft, ...event.patch, dirty } };
     }
     case "start":
-      if (state.stage !== "review" || state.plan !== event.plan) return state;
+      if (
+        state.stage !== "review" ||
+        state.plan !== event.plan ||
+        missingDiaryDates(state.plan, state.draft).length
+      )
+        return state;
       return {
         stage: "run",
         source: state.source,
@@ -227,7 +236,19 @@ export function importFlow(state: FlowState, event: FlowEvent): FlowState {
 }
 
 export const targetOf = (destination: Destination): ImportTarget =>
-  destination.kind === "article" || destination.kind === "card" ? destination.kind : "project";
+  destination.kind === "new-project" || destination.kind === "existing-project"
+    ? "project"
+    : destination.kind;
+
+export function missingDiaryDates(plan: ImportPlan, draft: ReviewDraft) {
+  return draft.destination.kind === "diary"
+    ? plan.docs.filter(
+        doc =>
+          draft.selected.has(doc.key) &&
+          !validDiaryDate(draft.diaryDates?.get(doc.key) ?? doc.diaryDate)
+      )
+    : [];
+}
 
 /** 去向是否已经足够执行：新项目需要名字，已有项目需要选中项目 */
 export const destinationReady = (destination: Destination) =>

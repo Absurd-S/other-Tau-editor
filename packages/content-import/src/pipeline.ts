@@ -1,6 +1,7 @@
 import type { ContentImportOrigin } from "@tau/db-schema/content-import";
 import type { Descendant } from "slate";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
+import { isDateTitle, validDiaryDate } from "./diary-date.ts";
 import { readPlanDocument, readPlanTableRows } from "./plan.ts";
 import { readImportReference } from "./stream.ts";
 import { isSkippedImportDiagnostic } from "./diagnostics.ts";
@@ -121,7 +122,8 @@ export interface ImportOptions {
   projectTitle: string;
   /** 选中的文档 key */
   selected: Set<number>;
-  /** 来源自带的标签（frontmatter tags、#tag、tags::）写进标签（文章 / 卡片） */
+  diaryDates?: ReadonlyMap<number, string>;
+  /** 来源自带的标签（frontmatter tags、#tag、tags::）写进标签（文章 / 卡片 / 日记） */
   useSourceTags: boolean;
   /** CSV 表格导入为「数据库」模块的表格 */
   importTables: boolean;
@@ -132,6 +134,13 @@ export interface CreatedEntity {
   id: number;
   contentId: number;
   revision?: string;
+}
+
+interface ImportBodyInput {
+  content: Descendant[];
+  contracts?: ContentContractDictionary;
+  origin?: ContentImportOrigin;
+  tags: string[];
 }
 
 export interface ImportDeps {
@@ -155,19 +164,9 @@ export interface ImportDeps {
     contracts?: ContentContractDictionary;
     origin?: ContentImportOrigin;
   }) => Promise<CreatedEntity>;
-  createArticle: (input: {
-    title: string;
-    content: Descendant[];
-    contracts?: ContentContractDictionary;
-    origin?: ContentImportOrigin;
-    tags: string[];
-  }) => Promise<CreatedEntity>;
-  createCard: (input: {
-    content: Descendant[];
-    contracts?: ContentContractDictionary;
-    origin?: ContentImportOrigin;
-    tags: string[];
-  }) => Promise<CreatedEntity>;
+  createArticle: (input: ImportBodyInput & { title: string }) => Promise<CreatedEntity>;
+  createDiary: (input: ImportBodyInput & { date: string }) => Promise<CreatedEntity>;
+  createCard: (input: ImportBodyInput) => Promise<CreatedEntity>;
   /** 整篇替换已有正文（回填链接）；实现须绑定契约与身份，不能裸写节点 */
   replaceContent: (
     contentId: number,
@@ -203,7 +202,8 @@ export interface ImportIssue {
 export interface ImportResult {
   target: ImportTarget;
   projectId?: number;
-  /** 文章或卡片 id（项目导入为空，撤销删除项目即可） */
+  firstDiaryDate?: string;
+  /** 文章、卡片或日记段 id */
   entityIds: number[];
   /** CSV 建出的数据库 id */
   databaseIds: number[];
@@ -223,12 +223,13 @@ const CONTENT_TYPE: Record<ImportTarget, string> = {
   project: "project-item",
   article: "article",
   card: "card",
+  diary: "diary-moment",
 };
 
 /** 文章取顶层文件夹名为标签，卡片取完整文件夹路径为层级标签（a/b） */
 const folderTags = (doc: PlanDoc, target: ImportTarget) => {
   const folder = doc.folder;
-  if (folder.length === 0) return [];
+  if (target === "diary" || folder.length === 0) return [];
   return target === "card" ? [folder.join("/")] : [folder[0]];
 };
 
@@ -281,7 +282,13 @@ export const runImport = async (
     return fn();
   };
 
+  const diaryDate = (doc: PlanDoc) => {
+    const date = options.diaryDates?.get(doc.key) ?? doc.diaryDate;
+    if (!validDiaryDate(date)) throw new Error(doc.path + "：请指定有效的日记日期");
+    return date;
+  };
   try {
+    if (options.target === "diary") docs.forEach(diaryDate);
     // ① 资源：本批选中文档引用到的才上传，同一来源只传一次
     const assetKeys = [...new Set(docs.flatMap(doc => doc.assetKeys))];
     const uploaded = new Map<string, string>();
@@ -328,7 +335,10 @@ export const runImport = async (
         },
         contracts
       );
-      if (options.target === "card" && doc.title.trim()) {
+      if (
+        (options.target === "card" || (options.target === "diary" && !isDateTitle(doc.title))) &&
+        doc.title.trim()
+      ) {
         const textOf = (value: unknown): string => {
           if (!value || typeof value !== "object") return "";
           if (Array.isArray(value)) return value.map(textOf).join("");
@@ -353,9 +363,10 @@ export const runImport = async (
       return {
         links,
         contracts,
-        origin: metadata
-          ? { importerId: plan.dialect, sourceId: doc.path, ...metadata }
-          : undefined,
+        origin:
+          metadata || options.target === "diary"
+            ? { importerId: plan.dialect, sourceId: doc.path, ...metadata }
+            : undefined,
         content: keepPendingLinks
           ? localizedContent
           : mapLinks(localizedContent, node => {
@@ -439,8 +450,11 @@ export const runImport = async (
         const entity = await write(() =>
           options.target === "article"
             ? deps.createArticle({ title: doc.title, ...input })
-            : deps.createCard(input)
+            : options.target === "diary"
+              ? deps.createDiary({ ...input, date: diaryDate(doc) })
+              : deps.createCard(input)
         );
+        if (options.target === "diary") result.firstDiaryDate ??= diaryDate(doc);
         result.entityIds.push(entity.id);
         created.set(doc.key, {
           id: entity.id,

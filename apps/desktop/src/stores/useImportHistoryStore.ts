@@ -20,6 +20,7 @@ export interface ImportRecord {
   target: ImportTarget;
   projectId?: number;
   projectTitle?: string;
+  firstDiaryDate?: string;
   /** 文章或卡片 id */
   entityIds: number[];
   /** CSV 建出的数据库 id（旧记录缺省） */

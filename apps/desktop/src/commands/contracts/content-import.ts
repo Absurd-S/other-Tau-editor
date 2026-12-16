@@ -6,6 +6,7 @@ export interface ImportCreateRequest {
   origin?: import("@tau/db-schema/content-import").ContentImportOrigin;
   runId?: string;
   target: ImportTarget;
+  date?: string;
   title: string;
   content: Descendant[];
   contracts?: ContentContractDictionary;
@@ -15,7 +16,7 @@ export interface ImportCreateRequest {
 }
 
 export interface ImportObjectReceipt {
-  kind: "project" | "project-item" | "article" | "card" | "database";
+  kind: "project" | "project-item" | "article" | "card" | "diary-moment" | "database";
   sourceId: string;
   id: number;
   createdAt: number;

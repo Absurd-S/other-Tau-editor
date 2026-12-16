@@ -37,6 +37,39 @@ describe("importFlow", () => {
     expect(state).toMatchObject({ stage: "scan", scanId: 2 });
   });
 
+  it("选中的日记必须补齐有效日期，跳过的条目不阻止导入", () => {
+    const current = plan(2);
+    const review = run([
+      { type: "scan-start", scanId: 1, source: local },
+      {
+        type: "scan-done",
+        scanId: 1,
+        plan: current,
+        draft: { ...draft, destination: { kind: "diary" }, selected: new Set([0, 1]) },
+      },
+      {
+        type: "draft",
+        patch: {
+          diaryDates: new Map([
+            [0, "2024-02-29"],
+            [1, "2023-02-29"],
+          ]),
+        },
+      },
+      { type: "start", plan: current },
+    ]);
+    expect(review.stage).toBe("review");
+    expect(
+      run(
+        [
+          { type: "draft", patch: { selected: new Set([0]) } },
+          { type: "start", plan: current },
+        ],
+        review
+      ).stage
+    ).toBe("run");
+  });
+
   it("只有当前检查的计划能开始导入", () => {
     const current = plan();
     const review = run([

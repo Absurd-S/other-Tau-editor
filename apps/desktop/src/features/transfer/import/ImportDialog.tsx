@@ -9,7 +9,7 @@ import { Button, ConfirmDialog, Dialog, Menu } from "@tau/ui";
 import { usePage } from "@/page/PageProvider";
 import type { ImportWizardRequest } from "@/app/transferStore";
 import { useImportHistoryStore } from "@/stores/useImportHistoryStore";
-import { canClose, destinationReady, type FlowState } from "./importFlow";
+import { canClose, destinationReady, missingDiaryDates, type FlowState } from "./importFlow";
 import { requestDestination, useImportSession } from "./useImportSession";
 import { RouteLine, type RouteSegment } from "./RouteLine";
 import { SourcePane, importerName, useLocalImporters } from "./SourcePane";
@@ -166,16 +166,25 @@ export function ImportDialog({
   const selectedDocs = review
     ? review.plan.docs.filter(doc => review.draft.selected.has(doc.key)).length
     : 0;
+  const missingDates = review ? missingDiaryDates(review.plan, review.draft) : [];
   const canStart =
     !!review &&
     destinationReady(review.draft.destination) &&
+    !missingDates.length &&
     (selectedDocs > 0 || review.draft.tables.size > 0);
   const startLabel = review
     ? selectedDocs > 0
-      ? t(review.draft.destination.kind === "card" ? "action.import.cards" : "action.import.docs", {
-          count: selectedDocs,
-          amount: text.number(selectedDocs),
-        })
+      ? t(
+          review.draft.destination.kind === "diary"
+            ? "action.import.diary"
+            : review.draft.destination.kind === "card"
+              ? "action.import.cards"
+              : "action.import.docs",
+          {
+            count: selectedDocs,
+            amount: text.number(selectedDocs),
+          }
+        )
       : count("action.import.tables", review.draft.tables.size)
     : "";
 
@@ -198,6 +207,12 @@ export function ImportDialog({
           ? { id: projectId, itemId: destination.parentItemId }
           : { id: projectId }
       );
+    else if (result.target === "diary")
+      navigator.push("diary", {
+        id: "",
+        date: result.firstDiaryDate,
+        moment: result.entityIds[0]?.toString(),
+      });
     else navigator.push(result.target === "article" ? "articles" : "cards");
   };
 
@@ -290,6 +305,7 @@ export function ImportDialog({
       <ReviewPane
         plan={state.plan}
         draft={state.draft}
+        missingDates={missingDates}
         locked={destinationLocked}
         onDraft={session.updateDraft}
       />

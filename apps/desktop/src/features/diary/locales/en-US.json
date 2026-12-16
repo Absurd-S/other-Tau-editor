@@ -1,4 +1,5 @@
 {
+  "action.import": "Import",
   "title": "Diary",
   "untagged": "Untagged",
   "delete.failed": "Could not delete entry",

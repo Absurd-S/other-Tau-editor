@@ -13,6 +13,7 @@ import type { OnlineImportProvider } from "../../../../shared/content-import-onl
 import {
   importFlow,
   initialFlow,
+  missingDiaryDates,
   targetOf,
   type Destination,
   type ReviewDraft,
@@ -28,7 +29,7 @@ export const requestDestination = (request: ImportWizardRequest): Destination | 
         projectId: request.projectId,
         parentItemId: request.parentItemId,
       }
-    : request.target === "article" || request.target === "card"
+    : request.target && request.target !== "project"
       ? { kind: request.target }
       : request.target === "project"
         ? { kind: "new-project", title: "" }
@@ -183,6 +184,7 @@ export function useImportSession(request: ImportWizardRequest) {
     )
       return;
     const { plan, draft } = state;
+    if (missingDiaryDates(plan, draft).length) return;
     const controller = new AbortController();
     runAbort.current = controller;
     dispatch({ type: "start", plan });
@@ -206,6 +208,7 @@ export function useImportSession(request: ImportWizardRequest) {
               ? destination.title.trim() || plan.source.name
               : plan.source.name,
           selected: new Set(draft.selected),
+          diaryDates: draft.diaryDates,
           useSourceTags: draft.useSourceTags,
           importTables: tables.size > 0,
           selectedTables: tables,

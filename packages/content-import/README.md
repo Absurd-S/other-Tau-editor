@@ -16,6 +16,7 @@
 
 - `ScanImportOptions` 注入规范化、资源声明读取及受控本机资源定位，`ImportPlanSource.snapshots` 保存逐篇正文和表格页。
 - `ImportDeps` 注入业务创建、资源上传和带观察修订的正文替换；创建回执必须代表实际提交，且只能包含身份与修订，不能在运行期夹带正文。取消在写入之间生效，已经提交的结果仍需返回并记账。
+- 日记目标在 `PlanDoc.diaryDate` 提供识别出的日历日期。宿主用 `ImportOptions.diaryDates` 按文档 key 覆盖，执行时选中项须都有有效日期，`ImportDeps.createDiary` 返回单条日记的身份。
 - `ImportHooks.beforeWrite` 复核批次连接，`onCommit` 保存可撤销范围。正文修订冲突保留用户修改，报告后继续其他回填；其他写入错误停止，返回已提交部分。
 - 同一计划只能执行一次；重试需重扫。插件停用取消进行中的解析，但已经完成的计划及正文由宿主管理。
 

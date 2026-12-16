@@ -181,6 +181,7 @@ it("preserves an explicit source omission independently of warning severity", as
     createProject: unexpectedWrite,
     addProjectItem: unexpectedWrite,
     createArticle: unexpectedWrite,
+    createDiary: unexpectedWrite,
     createCard: unexpectedWrite,
     replaceContent: unexpectedWrite,
     createDatabaseStream: unexpectedWrite,

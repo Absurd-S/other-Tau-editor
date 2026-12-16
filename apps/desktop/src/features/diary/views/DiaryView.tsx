@@ -13,7 +13,8 @@ import { useDiaryI18n } from "../i18n";
 import type { Descendant } from "slate";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { History, Loader2, PenLine, Search, SearchX, X } from "lucide-react";
+import { useTransferStore } from "@/app/transferStore";
+import { History, Import, Loader2, PenLine, Search, SearchX, X } from "lucide-react";
 import { Button, IconButton, Loading, Tag, cn, toast } from "@tau/ui";
 import { FadeScroll } from "@tau/ui";
 import { usePage, usePageParams } from "@/page/PageProvider";
@@ -404,6 +405,14 @@ export function DiaryView() {
               <History className="size-4" strokeWidth={1.75} />
             </IconButton>
           )}
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={Import}
+            onClick={() => useTransferStore.getState().openImportWizard({ target: "diary" })}
+          >
+            {t("action.import")}
+          </Button>
           <CalendarPopover today={today} stats={stats} range={range} onRange={setRange} />
           <label className="bg-surface border-line-1 focus-within:border-accent flex h-[30px] w-[220px] items-center gap-2 rounded-[10px] border pr-2 pl-2.5 transition-[border-color,box-shadow] duration-[160ms] focus-within:shadow-[var(--tau-focus-ring)]">
             {searching ? (
