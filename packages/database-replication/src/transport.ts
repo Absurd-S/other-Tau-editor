@@ -1021,6 +1021,11 @@ export class AutomaticReplicaSync {
     if (!this.#running || !this.#configuration.autoSyncEnabled) return;
     const now = Date.now();
     if (this.#retryAt !== undefined && now < this.#retryAt) {
+      // 定时器可能比系统时间先到期，提前返回前须补上剩余等待。
+      if (trigger === "retry") {
+        this.armTimer();
+        return;
+      }
       // 订阅恢复不能证明传输恢复。仅本机变更或补片可提前唤醒失败的回放。
       if (!this.#replayError) return;
       if (trigger === "push" || trigger === "connected") {

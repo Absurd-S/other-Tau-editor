@@ -254,6 +254,39 @@ it("订阅反复重连不能解除传输退避，期限内漏掉的事件到期�
   expect(f.visible()).toEqual(["missed"]);
 });
 
+it("重试定时器提前唤醒时保留原期限，到期后无新推送也能补发离线事务", async () => {
+  const f = await setup();
+  const list = f.provider.list.bind(f.provider);
+  let offline = true;
+  f.provider.list = async (prefix, after) => {
+    if (offline && prefix === f.sync.eventsRoot) throw new Error("offline");
+    return list(prefix, after);
+  };
+  await expect(f.sync.syncNow()).rejects.toThrow("offline");
+  const first = f.sync.status.retryAt;
+  if (first === undefined) throw new Error("首次失败未安排重试");
+  await vi.advanceTimersByTimeAsync(first - Date.now());
+  const retry = f.sync.status.retryAt;
+  if (retry === undefined || retry <= first) throw new Error("再次失败未安排重试");
+
+  f.target.write(db => db.exec("INSERT INTO folders(title) VALUES('offline')"));
+  offline = false;
+  f.state("connected");
+  await vi.advanceTimersByTimeAsync(retry - Date.now() - 1);
+  // 模拟三端断网重连时，计时器到期而系统时间还差一毫秒的情况。
+  vi.setSystemTime(Date.now() - 1);
+  await vi.advanceTimersByTimeAsync(1);
+  const [frame] = f.target.frames();
+  const name = f.sync.eventsRoot + bytesHash(frame) + ".bin";
+  expect(f.sync.status.retryAt).toBe(retry);
+  expect(f.objects.has(name)).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  const uploaded = f.objects.get(name);
+  expect(uploaded && Buffer.from(uploaded)).toEqual(Buffer.from(frame));
+  expect(f.sync.status.phase).toBe("idle");
+  expect(f.sync.retryState().failures).toBe(0);
+});
+
 it("游标在分页中连续失效时结束本轮，恢复后从基线补齐原件", async () => {
   const f = await setup();
   await f.sync.syncNow();
