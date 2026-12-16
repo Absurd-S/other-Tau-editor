@@ -9,7 +9,7 @@ fn main() {
     {
         Some("1" | "true") => true,
         Some("0" | "false") => false,
-        _ => target_os != "ios",
+        _ => target_os != "ios" || cfg!(feature = "ios-ai"),
     };
     if ai_enabled {
         println!("cargo:rustc-cfg=tau_mobile_ai");

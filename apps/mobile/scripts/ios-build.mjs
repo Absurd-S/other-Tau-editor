@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import {
   acquireIOSBuildLock,
   appleRoot,
+  iosBuildArgs,
   mobileRoot,
   preflightIOSSigning,
   prepareIOSProject,
@@ -70,17 +71,7 @@ async function main() {
     await run("pnpm", ["run", "db:schema:prepare"]);
     await run("pnpm", ["-w", "docs:skill:build"]);
     await run("pnpm", ["run", "sync:ios:icons"]);
-    await run("pnpm", [
-      "exec",
-      "tauri",
-      "ios",
-      "build",
-      "--target",
-      "aarch64",
-      "--export-method",
-      "app-store-connect",
-      "--ci",
-    ]);
+    await run("pnpm", [...iosBuildArgs, "--export-method", "app-store-connect", "--ci"]);
     const archiveApp = path.join(
       appleRoot,
       "build",

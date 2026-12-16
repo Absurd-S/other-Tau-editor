@@ -5,6 +5,8 @@ import { spawn, execFileSync } from "node:child_process";
 import {
   acquireIOSBuildLock,
   appleRoot,
+  iosAiEnabled as aiEnabled,
+  iosBuildArgs,
   mobileRoot,
   preflightIOSSigning,
   prepareIOSProject,
@@ -136,8 +138,6 @@ async function main() {
       path.basename(temporary)
     );
     fs.mkdirSync(output, { recursive: true });
-    const aiRaw = process.env.TAU_MOBILE_ENABLE_AI?.trim().toLowerCase();
-    const aiEnabled = aiRaw === "1" || aiRaw === "true";
     console.log(
       `\n目标：${device.deviceProperties.name}，Release ${config.version}（${config.bundle.iOS.bundleVersion}），AI：${aiEnabled ? "开启（开发者自用）" : "关闭（App Store 默认）"}\n产物：${output}`
     );
@@ -149,7 +149,7 @@ async function main() {
       // archive-only 保留内嵌前端的 Release，签名仅用于连接的设备安装。
       await run(
         "pnpm",
-        ["exec", "tauri", "ios", "build", "--target", "aarch64", "--archive-only", "--ci"],
+        [...iosBuildArgs, "--archive-only", "--ci"],
         path.join(output, "build.log")
       );
     } finally {

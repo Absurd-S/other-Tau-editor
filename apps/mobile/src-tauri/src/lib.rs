@@ -567,6 +567,7 @@ pub fn run() {
         .setup(|app| {
             // 最先打开日志文件，后续所有模块的启动输出才能落盘
             logger::init(app.handle());
+            logger::info(format!("[plugins] 原生宿主能力 {:?}", plugin_center::host_capabilities()));
             history_preparation::start(app.handle().clone());
             database::register_pomodoro_live_app(app.handle().clone());
             {

@@ -10,6 +10,20 @@ import { selectProfiles, validateBundle } from "./ios-signing.mjs";
 export const mobileRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const appleRoot = path.join(mobileRoot, "src-tauri/gen/apple");
 
+// Xcode 的 Rust 编译阶段不继承启动 Tauri 时的自定义环境变量。
+export const iosAiEnabled = ["1", "true"].includes(
+  process.env.TAU_MOBILE_ENABLE_AI?.trim().toLowerCase()
+);
+export const iosBuildArgs = [
+  "exec",
+  "tauri",
+  "ios",
+  "build",
+  "--target",
+  "aarch64",
+  ...(iosAiEnabled ? ["--features", "ios-ai"] : []),
+];
+
 function capture(command, args, input) {
   return execFileSync(command, args, {
     cwd: mobileRoot,
