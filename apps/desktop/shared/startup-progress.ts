@@ -14,3 +14,4 @@ export type StartupProgressEvent =
     };
 
 export const STARTUP_PROGRESS_CHANNEL = "startup:progress";
+export const SHELL_PAINT_READY_CHANNEL = "startup:shell-paint-ready";

@@ -66,12 +66,17 @@ import { LibraryUnavailable } from "@/features/library-storage/LibraryUnavailabl
 import { SpaceOptimizationReadOnlyStrip } from "@/features/library-storage/space-optimization/SpaceOptimizationAttention";
 import { libraryDisplayName } from "@/features/library-storage/move-state";
 import { StartupScreen } from "./StartupScreen";
-import { off, on } from "@/electron";
+import { off, on, platform, send } from "@/electron";
+import { isMainWindow } from "@/utils/window-role";
 import {
   throttleReplicaProgress,
   type ReplicaSyncProgress,
 } from "@tau/database-replication/progress";
-import { STARTUP_PROGRESS_CHANNEL, type StartupProgressEvent } from "../../shared/startup-progress";
+import {
+  SHELL_PAINT_READY_CHANNEL,
+  STARTUP_PROGRESS_CHANNEL,
+  type StartupProgressEvent,
+} from "../../shared/startup-progress";
 
 type DatabaseStage = ReplicaSyncProgress["stage"] | "admission";
 const upgradeStages: readonly DatabaseStage[] = [
@@ -424,6 +429,21 @@ function ShellReady({
 function ShellLayout({ startedAt }: { startedAt: number }) {
   useExternalWebLinkClick();
   useEffect(() => recordPerfStage("startup:shell-ready", startedAt), [startedAt]);
+  useEffect(() => {
+    if (platform !== "win32" || !isMainWindow()) return;
+    // 跨过首帧的绘制机会，避免重绘请求与启动界面切换合并。
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        send(
+          SHELL_PAINT_READY_CHANNEL,
+          window.innerWidth,
+          window.innerHeight,
+          window.devicePixelRatio
+        );
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
   const { state } = usePage();
   const chatEnabled = useFeatureEnabled("chat");
   const assistExpanded = useVisibleAssist().expanded;

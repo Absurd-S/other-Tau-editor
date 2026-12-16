@@ -374,6 +374,7 @@ const init = async (): Promise<void> => {
   app.on("child-process-gone", childGone);
   const gpuDeadline = setTimeout(() => {
     graphicsInfo = { status: "failed", reason: "gpu-info-timeout" };
+    if (process.platform === "win32") log.warn("[graphics] 显卡信息采集超时");
   }, 5000);
   // 完整查询会在部分 Windows 驱动上阻塞 GPU 合成，常态仅采集基础信息。
   void app
@@ -386,7 +387,10 @@ const init = async (): Promise<void> => {
         graphicsInfo = { status: "failed", reason: "gpu-info-unavailable" };
       }
     )
-    .finally(() => clearTimeout(gpuDeadline));
+    .finally(() => {
+      clearTimeout(gpuDeadline);
+      if (process.platform === "win32") log.info("[graphics] 启动显卡信息", graphicsInfo);
+    });
   const graphics = new PerfGraphicsRecorder((id, value) =>
     perfDiagnostics.updateGraphics(id, value)
   );
