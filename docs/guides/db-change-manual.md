@@ -5,11 +5,12 @@
 ## 1. 确定变更与基线
 
 1. 查看 `packages/db-schema/schema/main-version.json` 和目标表分片。
-2. 只新增表或索引时，可保持当前主库版本；新对象必须使用 `IF NOT EXISTS`。
+2. 新增表或索引必须使用 `IF NOT EXISTS`。仅当同步规则指纹不变时，才可沿用当前主库版本。事实表的普通索引也参与指纹计算，指纹变化时必须提升 `main-version.json`，以便已登记资料库按版本顺序追加规则。
 3. 修改既有字段、主键、约束、索引定义或删除对象时，修改当前 SQL 并提升共享主库版本。
 4. 实际结构变化必须提供保留数据的升级，并同时验证新库与已有库；不得以版本号拒绝代替升级，不删除真实开发库。
-5. `pnpm db:schema:check` 同时将实际SQL与相邻同步声明编译为profile，对照 `packages/db-schema/schema/replication-baseline.json` 判定纯加法／破坏性变更。破坏性变更必须提升 `schema/replication-version.json` 的 `protocolEpoch`；可空或常量默认值新列、新表只有保持旧身份、字段、原子组、codec、引用与SQL约束不变才允许同代次。如同一新代次仍能读取旧轨道，须在同一配置中显式列出compatibleReadEpochs；只允许更早的无重复代次，保留原规则与原包，不能借此跳过真实结构／codec核验。发布兼容基线推进时运行 `pnpm db:replication:baseline`，该命令仍先核验旧基线与协议代次，不能用更新快照绕过破坏性判定。
-6. 开库协议与保留边界见 [桌面架构的数据基线门禁](/docs/architecture/desktop/data-baseline.md#数据基线门禁)。
+5. `pnpm db:schema:check` 同时将实际SQL与相邻同步声明编译为profile，对照 `packages/db-schema/schema/replication-baseline.json` 核对主库版本并判定纯加法／破坏性变更。破坏性变更必须提升 `schema/replication-version.json` 的 `protocolEpoch`；可空或常量默认值新列、新表只有保持旧身份、字段、原子组、codec、引用与SQL约束不变才允许同代次。如同一新代次仍能读取旧轨道，须在同一配置中显式列出compatibleReadEpochs；只允许更早的无重复代次，保留原规则与原包，不能借此跳过真实结构／codec核验。
+6. 发布前若主库版本或同步规则指纹有变化，运行 `pnpm db:replication:baseline` 并提交更新后的基线，供下一次变更对照。该命令先核验旧基线、主库版本和协议代次，不能用更新快照绕过检查。
+7. 开库协议与保留边界见 [桌面架构的数据基线门禁](/docs/architecture/desktop/data-baseline.md#数据基线门禁)。
 
 ## 2. 修改唯一 SQL 来源
 

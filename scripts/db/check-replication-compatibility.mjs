@@ -38,6 +38,14 @@ try {
       ? current
       : readJson(baselineFile);
   const result = assertReplicaProtocolEpoch(baseline, current);
+  // 已登记资料库只能按严格递增的主库版本追加同步规则。
+  if (
+    schemaRevision < baseline.schemaRevision ||
+    (schemaRevision === baseline.schemaRevision && profile.hash !== baseline.profile.hash)
+  )
+    throw new Error(
+      `REPLICA_SCHEMA_REVISION_REQUIRED: 同步规则版本冲突，请将 main-version.json 提升至大于 ${baseline.schemaRevision} 的整数`
+    );
   if (process.argv.includes("--baseline"))
     writeFileSync(baselineFile, JSON.stringify(current) + "\n");
   console.log(
