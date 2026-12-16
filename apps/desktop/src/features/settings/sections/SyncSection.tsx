@@ -19,7 +19,11 @@ import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 /** 统一云端同步：数据库、对话记录与资源文件合为一次同步流程，大文件按阈值温和拦截。 */
 
 import { formatDatabaseSyncStatus, type DatabaseSyncStatus } from "@tau/shared/sync-progress";
-import type { LargeFileCandidate } from "@tau/shared/sync-large-files";
+import {
+  type LargeFileCandidate,
+  managedUploadId,
+  pendingReplicaUploads,
+} from "@tau/shared/sync-large-files";
 import { syncCount, syncDisplayContext, syncTranslator, useSyncI18n } from "../sync/i18n";
 import { formatSyncFileSize } from "../sync/format";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -47,7 +51,7 @@ import { SyncHelpPopover } from "../components/SyncHelpPopover";
 import { SyncModeSelector, type DesktopSyncMode } from "../components/SyncModeSelector";
 import { LocalDatabasePanel } from "./LocalDatabasePanel";
 import { isProviderSection, ProviderChoiceList } from "../components/ProviderChoiceList";
-import { SyncRulesAndFiles } from "./ResourceSync";
+import { LargeFileProtection, SyncRulesAndFiles } from "./ResourceSync";
 import { LargeFileConfirmDialog, type LargeFileDecision } from "./LargeFileConfirmDialog";
 import { useResourceSyncModel, type FileFilter } from "./useResourceSyncModel";
 import { PairLibrarySection } from "./PairLibrarySection";
@@ -72,7 +76,8 @@ import type { LibraryFileScope } from "@/commands/contracts/library-storage";
 type SyncTab = "overview" | "database";
 
 interface PendingLargePrompt {
-  mode: "upload" | "download-resources" | "review";
+  mode: "upload" | "download-resources" | "review" | "incremental";
+  owner?: string;
   files: LargeFileCandidate[];
   normalCount: number;
 }
@@ -241,8 +246,11 @@ export function SyncSection() {
     },
   });
   const manualSync = useMutation({
-    mutationFn: (input: { scope: LibraryFileScope; key: typeof controlKey }) =>
-      syncReplicaNow(input.scope),
+    mutationFn: (input: {
+      scope: LibraryFileScope;
+      key: typeof controlKey;
+      approved?: readonly string[];
+    }) => syncReplicaNow(input.scope, input.approved),
     onSuccess: async (status, input) => {
       await queryClient.cancelQueries({ queryKey: input.key, exact: true });
       queryClient.setQueryData<typeof status>(input.key, current => ({
@@ -265,6 +273,9 @@ export function SyncSection() {
   const inFlight = useRef(new Set<string>());
   const [controlPending, setControlPending] = useState<ReadonlySet<string>>(inFlight.current);
   const controlOwner = JSON.stringify([controlScope.databaseName, controlScope.connectionId]);
+  useEffect(() => {
+    setLargePrompt(null);
+  }, [controlOwner]);
   const control = useMutation({
     mutationFn: (input: {
       request: MainReplicaControlRequest;
@@ -647,6 +658,19 @@ export function SyncSection() {
     const prompt = largePrompt;
     setLargePrompt(null);
     if (!prompt) return;
+    if (prompt.mode === "incremental") {
+      if (prompt.owner !== controlOwner || !isCurrentScope(controlScope)) return;
+      try {
+        await persistLargeDecision(decision);
+      } catch {
+        toast.error(syncTranslator.t("large.saveFailed"));
+        return;
+      }
+      if (!isCurrentScope(controlScope)) return;
+      const approved = decision.approvedNames.flatMap(name => managedUploadId(name) ?? []);
+      if (approved.length) manualSync.mutate({ scope: controlScope, key: controlKey, approved });
+      return;
+    }
     await persistLargeDecision(decision);
     if (prompt.mode === "upload") {
       await executeUploadFlow(decision.approvedNames);
@@ -680,6 +704,11 @@ export function SyncSection() {
   );
   const hasRegistration = Boolean(automatic.data?.registration);
   const requestOverwrite = registration ? () => setExitIntent(registration.intentId) : undefined;
+  const pendingUploads = pendingReplicaUploads(
+    automatic.data?.runtime.pendingLargeUploads,
+    resourceSync.blacklist.items,
+    resourceSync.thresholdMB
+  );
   const effectiveMode: DesktopSyncMode = hasRegistration ? "incremental" : selectedMode;
 
   const resourceError =
@@ -891,6 +920,21 @@ export function SyncSection() {
                   mode === "overwrite" && registration
                     ? setExitIntent(registration.intentId)
                     : setSelectedMode(mode)
+                }
+              />
+
+              <LargeFileProtection
+                model={resourceSync}
+                incremental={effectiveMode === "incremental"}
+                busy={manualSync.isPending || controlPending.has(controlOwner)}
+                files={pendingUploads}
+                onReview={() =>
+                  setLargePrompt({
+                    mode: "incremental",
+                    owner: controlOwner,
+                    files: pendingUploads,
+                    normalCount: 0,
+                  })
                 }
               />
 
@@ -1270,7 +1314,13 @@ export function SyncSection() {
       </Dialog>
 
       <LargeFileConfirmDialog
-        open={largePrompt !== null}
+        key={`${controlOwner}:${largePrompt?.mode}`}
+        incremental={largePrompt?.mode === "incremental"}
+        open={
+          largePrompt !== null &&
+          (largePrompt.mode !== "incremental" ||
+            (largePrompt.owner === controlOwner && effectiveMode === "incremental"))
+        }
         thresholdMB={resourceSync.thresholdMB}
         files={largePrompt?.files ?? []}
         normalCount={largePrompt?.normalCount ?? 0}

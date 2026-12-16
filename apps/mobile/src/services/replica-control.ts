@@ -70,10 +70,13 @@ export async function writeMobileReplicaSyncConfiguration(
   await configureMobileReplicaBackground(input.context, config);
   return config;
 }
-export async function syncMobileReplicaNow(input: ControlInput): Promise<MainReplicaControlStatus> {
+export async function syncMobileReplicaNow(
+  input: ControlInput,
+  approved?: readonly string[]
+): Promise<MainReplicaControlStatus> {
   input.check();
   assertContentWriteContext(input.context);
-  await syncMobileReplicaBackgroundNow(input.context);
+  await syncMobileReplicaBackgroundNow(input.context, approved);
   input.check();
   return readMobileReplicaControl(input);
 }

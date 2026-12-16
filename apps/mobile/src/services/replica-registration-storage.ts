@@ -30,5 +30,9 @@ const port: ReplicaRegistrationPort = {
     return result.applied;
   },
 };
-export const mobileReplicaRegistrations = new ReplicaRegistrations(port);
+export const mobileReplicaRegistrations = new ReplicaRegistrations(port, async () => {
+  const { readSettingJson } = await import("./tauri");
+  const setting: { sync?: { largeFileThresholdMB?: number } } = JSON.parse(await readSettingJson());
+  return setting.sync?.largeFileThresholdMB;
+});
 export const mobileReplicaPairings = new ReplicaLibraryPairings(port);

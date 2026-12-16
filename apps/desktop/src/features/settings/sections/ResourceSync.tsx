@@ -79,6 +79,99 @@ function matchFilter(status: IFileSyncStatus, filter: FileFilter): boolean {
   }
 }
 
+export function LargeFileProtection({
+  model,
+  incremental,
+  busy,
+  files,
+  onReview,
+}: {
+  model: ResourceSyncModel;
+  incremental: boolean;
+  busy: boolean;
+  files: readonly { size: number }[];
+  onReview: () => void;
+}) {
+  const { locale } = useSyncI18n();
+  const setLargeFileThresholdMB = useSettingStore(s => s.setLargeFileThresholdMB);
+  const { thresholdMB, blacklist } = model;
+  return (
+    <SettingsGroup title={syncTranslator.t("large.protection")}>
+      <SettingRow
+        title={syncTranslator.t("rules.threshold.title")}
+        description={syncTranslator.t(
+          incremental ? "large.incrementalHint" : "rules.threshold.description"
+        )}
+      >
+        <Segmented
+          label={syncTranslator.t("rules.threshold.title")}
+          size="sm"
+          value={String(thresholdMB)}
+          onValueChange={value => setLargeFileThresholdMB(Number(value))}
+        >
+          {LARGE_FILE_THRESHOLD_PRESETS_MB.map(preset => (
+            <Segmented.Item
+              key={preset}
+              value={String(preset)}
+              label={preset === 0 ? syncTranslator.t("rules.threshold.unlimited") : `${preset} MB`}
+            />
+          ))}
+        </Segmented>
+      </SettingRow>
+
+      {incremental && files.length > 0 && (
+        <SettingRow
+          title={syncTranslator.t("large.waiting", {
+            amount: files.length,
+            size: formatSyncFileSize(
+              files.reduce((sum, file) => sum + file.size, 0),
+              locale
+            ),
+          })}
+        >
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={busy || blacklist.loading}
+            onClick={onReview}
+          >
+            {syncTranslator.t("large.review")}
+          </Button>
+        </SettingRow>
+      )}
+      {incremental && blacklist.items.length > 0 && (
+        <details className="px-3 py-2.5">
+          <summary className="text-tau-body text-ink-2 cursor-pointer">
+            {syncTranslator.t("exclude.title")} · {blacklist.items.length}
+          </summary>
+          {blacklist.items.map(item => (
+            <div key={item.fileName} className="flex items-center gap-3 py-2">
+              <span
+                className="text-tau-meta text-ink-2 min-w-0 flex-1 truncate"
+                title={item.fileName}
+              >
+                {item.fileName}
+              </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy || blacklist.loading}
+                onClick={() =>
+                  void blacklist
+                    .removeItems({ fileNames: [item.fileName] })
+                    .catch(() => toast.error(syncTranslator.t("large.saveFailed")))
+                }
+              >
+                {syncTranslator.t("exclude.restore")}
+              </Button>
+            </div>
+          ))}
+        </details>
+      )}
+    </SettingsGroup>
+  );
+}
+
 export function SyncRulesAndFiles({
   model,
   filter,
@@ -95,7 +188,6 @@ export function SyncRulesAndFiles({
   useSyncI18n();
   const syncSetting = useSettingStore(s => s.setting.sync);
   const setCheckUpdateOnLaunch = useSettingStore(s => s.setCheckUpdateOnLaunch);
-  const setLargeFileThresholdMB = useSettingStore(s => s.setLargeFileThresholdMB);
   const checkUpdateOnLaunch = syncSetting.checkUpdateOnLaunch ?? true;
   const thresholdMB = normalizeLargeFileThresholdMB(syncSetting.largeFileThresholdMB);
   const locale = syncDisplayContext().locale;
@@ -203,10 +295,7 @@ export function SyncRulesAndFiles({
 
   return (
     <>
-      <SettingsGroup
-        title={syncTranslator.t("rules.title")}
-        description={syncTranslator.t("rules.description")}
-      >
+      <SettingsGroup title={syncTranslator.t("rules.title")}>
         <SettingRow
           title={syncTranslator.t("rules.launchCheck.title")}
           description={syncTranslator.t("rules.launchCheck.description")}
@@ -216,28 +305,6 @@ export function SyncRulesAndFiles({
             onCheckedChange={setCheckUpdateOnLaunch}
             aria-label={syncTranslator.t("rules.launchCheck.title")}
           />
-        </SettingRow>
-
-        <SettingRow
-          title={syncTranslator.t("rules.threshold.title")}
-          description={syncTranslator.t("rules.threshold.description")}
-        >
-          <Segmented
-            label={syncTranslator.t("rules.threshold.title")}
-            size="sm"
-            value={String(thresholdMB)}
-            onValueChange={value => setLargeFileThresholdMB(Number(value))}
-          >
-            {LARGE_FILE_THRESHOLD_PRESETS_MB.map(preset => (
-              <Segmented.Item
-                key={preset}
-                value={String(preset)}
-                label={
-                  preset === 0 ? syncTranslator.t("rules.threshold.unlimited") : `${preset} MB`
-                }
-              />
-            ))}
-          </Segmented>
         </SettingRow>
 
         {configured && (

@@ -198,11 +198,15 @@ pub(crate) fn add_upload_blacklist(
         .map_err(|e| AppError::new("DB_OPEN_FAILED", e))?;
     let now = now_millis_u64() as i64;
     for name in normalized {
+        let managed = name
+            .strip_prefix("tau-blob-")
+            .and_then(|s| s.strip_suffix(".bin"));
         conn.execute(
-            "INSERT INTO resource_sync_blacklist (file_name, create_time, update_time) \
-             VALUES (?1, ?2, ?3) \
-             ON CONFLICT(file_name) DO UPDATE SET update_time = excluded.update_time",
-            rusqlite::params![name, now, now],
+            "INSERT INTO resource_sync_blacklist (file_name, create_time, update_time, resource_id) \
+             VALUES (?1, ?2, ?2, (SELECT id FROM resource_blobs WHERE id=?3)) \
+             ON CONFLICT(file_name) DO UPDATE SET update_time=excluded.update_time, \
+             resource_id=COALESCE(excluded.resource_id,resource_sync_blacklist.resource_id)",
+            rusqlite::params![name, now, managed],
         )
         .map_err(|e| AppError::new("DB_WRITE_FAILED", e.to_string()))?;
     }

@@ -32,7 +32,7 @@ export function replicaControlForWindow(
     readSyncConfiguration: () => database.readReplicaSyncConfiguration(name, check),
     writeSyncConfiguration: (value: ReplicaSyncConfiguration) =>
       database.writeReplicaSyncConfiguration(name, value, check),
-    syncNow: () => database.syncReplicaNow(name, check),
+    syncNow: (approved?: readonly string[]) => database.syncReplicaNow(name, check, approved),
     diagnostics: () => database.readReplicaDiagnostics(name, check),
     set: async (request: MainReplicaControlRequest) => {
       if (!window || (!request?.exitToOverwrite && (!request?.activationId || !request.enabled)))

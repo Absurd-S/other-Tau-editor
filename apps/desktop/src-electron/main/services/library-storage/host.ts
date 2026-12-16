@@ -126,9 +126,11 @@ export function registerLibraryStorageCommands(): void {
       .replicaControlForWindow(event, scope)
       .writeSyncConfiguration(value);
   });
-  libraryStorageCommands.replicaSyncNow.register(async (event, scope) => {
+  libraryStorageCommands.replicaSyncNow.register(async (event, scope, approved) => {
     assertWindow(event);
-    return (await import("./replica-control")).replicaControlForWindow(event, scope).syncNow();
+    return (await import("./replica-control"))
+      .replicaControlForWindow(event, scope)
+      .syncNow(approved);
   });
   libraryStorageCommands.replicaStatus.register(async (event, scope) => {
     assertWindow(event);

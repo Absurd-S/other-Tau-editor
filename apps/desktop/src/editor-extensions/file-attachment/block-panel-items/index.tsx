@@ -1,7 +1,8 @@
 import { Paperclip } from "lucide-react";
-import { IBlockPanelListItem } from "@tau/editor";
+import type { IBlockPanelListItem } from "@tau/editor";
+import { captureInsertionSubmission } from "@tau/editor/api";
 import SelectFileModal from "../components/SelectFileModal";
-import { insertFileAttachment } from "../utils.ts";
+import { insertFileAttachments } from "../utils.ts";
 import { showMediaNode } from "@/editor-providers/mediaModalHost";
 
 import { fileAttachmentTranslator } from "../i18n";
@@ -18,16 +19,21 @@ const items: IBlockPanelListItem[] = [
       return fileAttachmentTranslator.t("title");
     },
     onClick: async editor => {
+      const submission = captureInsertionSubmission(editor);
+      if (submission.check()) return;
       const close = showMediaNode(
         <SelectFileModal
           open
-          onOk={(filePath: string, isLocal: boolean, fileName, fileSize) => {
-            insertFileAttachment(editor, filePath, isLocal, fileName, fileSize);
-            close();
+          signal={submission.signal}
+          onOk={attachment => {
+            submission.commit(({ range }) => {
+              insertFileAttachments(editor, range, [attachment]);
+            });
           }}
-          onCancel={() => close()}
+          onCancel={submission.dispose}
         />
       );
+      submission.signal.addEventListener("abort", close, { once: true });
     },
   },
 ];

@@ -142,7 +142,7 @@ export const libraryStorageCommands = {
   replicaConfigure: command<[ReplicaSyncConfiguration, LibraryFileScope], ReplicaSyncConfiguration>(
     "library-storage:replica-configure"
   ),
-  replicaSyncNow: command<[LibraryFileScope], MainReplicaControlStatus>(
+  replicaSyncNow: command<[LibraryFileScope, (readonly string[])?], MainReplicaControlStatus>(
     "library-storage:replica-sync-now"
   ),
   replicaStatus: command<[LibraryFileScope], MainReplicaControlStatus>(

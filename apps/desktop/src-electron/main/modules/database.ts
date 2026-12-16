@@ -491,9 +491,13 @@ class DatabaseModule implements Module {
     context.check();
     return config;
   }
-  async syncReplicaNow(name: string, check: () => void): Promise<MainReplicaControlStatus> {
+  async syncReplicaNow(
+    name: string,
+    check: () => void,
+    approved?: readonly string[]
+  ): Promise<MainReplicaControlStatus> {
     const context = this.replicaControlContext(name, check);
-    await this.replicaHost.syncNow(name);
+    await this.replicaHost.syncNow(name, approved, context.check);
     context.check();
     return this.readReplicaControl(name, check);
   }

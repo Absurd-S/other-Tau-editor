@@ -113,6 +113,7 @@ import { reserveDesktopRollup } from "./rollup-process";
 
 export interface DesktopReplicaRegistration {
   readonly verifiedUpgrade?: Parameters<ReplicaStore["prepareOpening"]>[2];
+  readonly uploadPolicy?: import("@tau/database-replication/resource-sync-page").ReplicaUploadPolicy;
   readonly schedule?: ReplicaSyncConfigurationPort;
   readonly canIdlePrefetch?: () => boolean;
   readonly configuration: ReplicaConfiguration;
@@ -238,6 +239,7 @@ export class DesktopReplicaHost {
     return session
       ? {
           ...session.sync.status,
+          pendingLargeUploads: session.resources?.pendingLargeUploads,
           ...(session.verification
             ? { phase: "syncing" as const, progress: session.verification }
             : {}),
@@ -794,7 +796,8 @@ export class DesktopReplicaHost {
               provider,
               id => notifyProjection("resource_local_files", id),
               undefined,
-              registration.canIdlePrefetch
+              registration.canIdlePrefetch,
+              registration.uploadPolicy
             )
           : undefined;
       retentionResources = resources;
@@ -1188,11 +1191,23 @@ export class DesktopReplicaHost {
     }
     return saved;
   }
-  async syncNow(name: string): Promise<void> {
+  async syncNow(
+    name: string,
+    approved: readonly string[] = [],
+    check: () => void = () => undefined
+  ): Promise<void> {
     if (this.optimizing.has(key(name))) throw Error("SPACE_BUSY");
     const session = this.sessions.get(key(name));
     if (!session || session.closing) throw new Error("REPLICA_CLOSED");
     if (this.openings.has(key(name))) throw new Error("REPLICA_CONNECTION_OPENING");
+    if (approved.length) {
+      if (!session.resources) throw new Error("REPLICA_CLOSED");
+      await session.resources.approveLargeUploads(approved, () => {
+        check();
+        if (session.closing || this.sessions.get(key(name)) !== session)
+          throw new Error("DATABASE_REPLACED");
+      });
+    }
     await this.retryActivation(name);
     if (session.closing || this.sessions.get(key(name)) !== session)
       throw new Error("DATABASE_REPLACED");

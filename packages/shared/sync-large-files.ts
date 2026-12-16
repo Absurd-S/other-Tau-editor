@@ -16,9 +16,29 @@ const BYTES_PER_MIB = 1024 * 1024;
 export type ResourceDirection = "upload" | "download";
 
 export interface LargeFileCandidate {
+  label?: string;
   name: string;
   direction: ResourceDirection;
   size: number;
+}
+
+/** 两种同步方式用同一托管文件名保存排除选择，授权只认不可变资源身份。 */
+export function pendingReplicaUploads(
+  pending: readonly { id: string; size: number; label?: string }[] | undefined,
+  exclusions: readonly { fileName: string }[],
+  thresholdMB: number
+): LargeFileCandidate[] {
+  const excluded = new Set(exclusions.map(item => item.fileName));
+  return (pending ?? []).flatMap(({ id, size, label }) => {
+    const name = `tau-blob-${id}.bin`;
+    return excluded.has(name) || !isLargeResourceFile(size, thresholdMB)
+      ? []
+      : [{ name, label, size, direction: "upload" as const }];
+  });
+}
+
+export function managedUploadId(name: string): string | undefined {
+  return /^tau-blob-([a-f0-9]{64})\.bin$/.exec(name)?.[1];
 }
 
 export interface ResourceSyncPlan {

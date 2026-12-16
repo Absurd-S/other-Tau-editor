@@ -212,6 +212,7 @@ function readDataScope(input: unknown): ReplicaDataScope {
   return { schemaRevision: Number(value.schemaRevision), profile: value.profile };
 }
 export type ReplicationStatus = {
+  readonly pendingLargeUploads?: readonly import("./resource-sync-page").PendingLargeUpload[];
   readonly checkpointPublished?: boolean;
   readonly deleteForbidden?: boolean;
   readonly progress?: ReplicaSyncProgress;

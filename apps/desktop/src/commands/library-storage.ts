@@ -19,8 +19,10 @@ export const writeReplicaSchedule = (
   value: ReplicaSyncConfiguration,
   scope: LibraryFileScope = { ...currentCommandScope() }
 ) => withModule("setting", () => libraryStorageCommands.replicaConfigure.call(value, scope));
-export const syncReplicaNow = (scope: LibraryFileScope = { ...currentCommandScope() }) =>
-  withModule("setting", () => libraryStorageCommands.replicaSyncNow.call(scope));
+export const syncReplicaNow = (
+  scope: LibraryFileScope = { ...currentCommandScope() },
+  approved?: readonly string[]
+) => withModule("setting", () => libraryStorageCommands.replicaSyncNow.call(scope, approved));
 export const readReplicaControl = (scope: LibraryFileScope = { ...currentCommandScope() }) =>
   withModule("setting", () => libraryStorageCommands.replicaStatus.call(scope));
 export const setReplicaControl = (

@@ -153,7 +153,8 @@ export class ReplicaResourceObjects {
   async publish(
     part: Part,
     bytes: Uint8Array,
-    check: () => void
+    check: () => void,
+    allowWrite?: () => Promise<boolean>
   ): Promise<{ readonly name: string; readonly available: boolean; readonly uploaded: boolean }> {
     this.verify(part, bytes);
     check();
@@ -165,6 +166,8 @@ export class ReplicaResourceObjects {
     check();
     if (existing) this.verify(part, existing);
     else {
+      if (allowWrite && !(await allowWrite())) return { name, available: false, uploaded: false };
+      check();
       if ((await this.held()) || this.name(part.sha256) !== name)
         return { name, available: false, uploaded: false };
       check();

@@ -2,6 +2,7 @@
 import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
 import {
+  type ReplicaUploadPolicy,
   ReplicaResourceDownloads,
   ReplicaResourceUploads,
 } from "@tau/database-replication/resource-sync-page";
@@ -113,13 +114,15 @@ async function fixture(
   count = 2,
   size = 100,
   quota = 10000,
-  material?: { originals: string[]; blacklistLast: boolean }
+  material?: { originals: string[]; blacklistLast: boolean },
+  policy?: ReplicaUploadPolicy
 ) {
   // 合成用例只验证抢占与配额契约；真实材料压测保留实际分页时钟。
   if (!material) vi.spyOn(performance, "now").mockReturnValue(0);
   const root = mkdtempSync(join(tmpdir(), `tau-download-${backend}-`));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-  const source = await peer(join(root, "source.db"), "source", undefined, material?.blacklistLast);
+  const blacklist = Boolean(material?.blacklistLast || policy);
+  const source = await peer(join(root, "source.db"), "source", undefined, blacklist);
   const objects = new Map<string, Uint8Array>();
   const gets: string[] = [];
   const transfers: { kind: "get" | "put"; name: string }[] = [];
@@ -170,12 +173,7 @@ async function fixture(
   expect(objects.size).toBeGreaterThan(0);
   const targetRoot = join(root, "target");
   mkdirSync(targetRoot);
-  const target = await peer(
-    join(targetRoot, "main.db"),
-    "target",
-    source.checkpoint(),
-    material?.blacklistLast
-  );
+  const target = await peer(join(targetRoot, "main.db"), "target", source.checkpoint(), blacklist);
   await exchange(source, target);
   const db = target.driver.db;
   let gate = true;
@@ -207,7 +205,7 @@ async function fixture(
             tables: [
               "resource_blobs",
               "resource_local_files",
-              ...(material?.blacklistLast ? ["resource_sync_blacklist"] : []),
+              ...(blacklist ? ["resource_sync_blacklist"] : []),
             ],
           },
         },
@@ -241,9 +239,10 @@ async function fixture(
         },
         undefined,
         quota,
-        () => gate
+        () => gate,
+        policy
       )
-    : new ReplicaResourceFiles(target, cache, provider, undefined, quota, () => gate);
+    : new ReplicaResourceFiles(target, cache, provider, undefined, quota, () => gate, policy);
   const sync = (context?: Parameters<ReplicaResourceFiles["sync"]>[2], limit = 32) =>
     resources instanceof ReplicaResourceFiles
       ? resources.sync(undefined, limit, context)
@@ -351,6 +350,68 @@ it("远端原件晚于清单时仅前台补读，损坏与切库立即终止，�
     vi.useRealTimers();
   }
 });
+
+it.each(["desktop", "mobile"] as const)(
+  "%s 超限按整件暂缓，不阻塞临界大小的附件，授权和不限只放行各自的原件",
+  async backend => {
+    const approved = new Set<string>();
+    let threshold = 1;
+    const f = await fixture(backend, 1, 100, 100 * 1024 ** 2, undefined, {
+      thresholdMB: async () => threshold,
+      approved: async id => approved.has(id),
+      approve: async id => {
+        approved.add(id);
+      },
+    });
+    const size = Math.max(CHUNK_BYTES, 1024 ** 2) + 1;
+    const large = await f.importLocal("large", Buffer.alloc(size, 4));
+    const other = await f.importLocal("other", Buffer.alloc(size, 5));
+    const normal = await f.importLocal("normal", Buffer.alloc(1024 ** 2, 6));
+    const chunks = (reference: string) => {
+      const raw = f.db
+        .prepare("SELECT manifest FROM resource_blobs WHERE id=?")
+        .pluck()
+        .get(resourceReferenceId(reference));
+      const manifest = JSON.parse(String(raw)) as { chunks: { sha256: string }[] };
+      return manifest.chunks.map(
+        part => `${libraryObjectRoot("library", "epoch")}resources/chunks/${part.sha256}.bin`
+      );
+    };
+    const pending = () => f.resources.pendingLargeUploads.map(item => item.id).sort();
+    expect(await f.sync()).toMatchObject({ pending: 0, failed: [] });
+    expect(pending()).toEqual([resourceReferenceId(large), resourceReferenceId(other)].sort());
+    for (const name of chunks(normal)) expect(f.objects.has(name)).toBe(true);
+    for (const name of [...chunks(large), ...chunks(other)])
+      expect(f.objects.has(name)).toBe(false);
+    await expect(
+      f.resources.approveLargeUploads([resourceReferenceId(normal)], () => undefined)
+    ).rejects.toThrow("REPLICA_PLAN_STALE");
+    await f.resources.approveLargeUploads([resourceReferenceId(large)], () => undefined);
+    await f.sync();
+    for (const name of chunks(large)) expect(f.objects.has(name)).toBe(true);
+    for (const name of chunks(other)) expect(f.objects.has(name)).toBe(false);
+    expect(pending()).toEqual([resourceReferenceId(other)]);
+    const excludedId = resourceReferenceId(other);
+    f.target.write(db =>
+      db
+        .prepare(
+          "INSERT INTO resource_sync_blacklist(file_name,create_time,update_time,resource_id) VALUES(?,1,1,?)"
+        )
+        .run(`tau-blob-${excludedId}.bin`, excludedId)
+    );
+    threshold = 0;
+    await f.sync();
+    expect(pending()).toEqual([]);
+    for (const name of chunks(other)) expect(f.objects.has(name)).toBe(false);
+    f.target.write(db =>
+      db.prepare("DELETE FROM resource_sync_blacklist WHERE resource_id=?").run(excludedId)
+    );
+    await f.sync();
+    expect(pending()).toEqual([]);
+    for (const name of chunks(other)) expect(f.objects.has(name)).toBe(true);
+  },
+  60000
+);
 
 it("同一批附件有一件中断时保留其余回执，重试只补未发布原件", async () => {
   const f = await fixture("desktop", 1);

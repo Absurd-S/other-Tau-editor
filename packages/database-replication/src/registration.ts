@@ -228,7 +228,32 @@ const exitedRegistration = (scope: ReplicaRegistrationScope) =>
   canonicalJson(["tau-replica-exit", 1, scope.generation, scope.sourceId]);
 /** 本机安全存储先保存准确意图，基线就绪后才确认；重试不重新分配actor。 */
 export class ReplicaRegistrations {
-  constructor(private readonly port: ReplicaRegistrationPort) {}
+  constructor(
+    private readonly port: ReplicaRegistrationPort,
+    private readonly thresholdMB: () => Promise<number | undefined> = async () => undefined
+  ) {}
+  uploadPolicy(
+    registration: ReplicaRegistration
+  ): import("./resource-sync-page").ReplicaUploadPolicy {
+    // 启停会更换 intentId，已确认的原件只按本机库、云端代次和服务隔离。
+    const { generation, sourceId, epoch, providerId } = registration;
+    const scope = createHash("sha256")
+      .update(encodeUtf8(canonicalJson([generation, sourceId, epoch, providerId])))
+      .digest("hex");
+    const key = (id: string) => canonicalJson(["large-upload", scope, id]);
+    return {
+      thresholdMB: this.thresholdMB,
+      approved: async id => (await this.port.read(key(id))) === "1",
+      approve: async id => {
+        const name = key(id);
+        if (
+          !(await this.port.compare(name, undefined, "1")) &&
+          (await this.port.read(name)) !== "1"
+        )
+          throw new Error("REPLICA_SCHEDULE_CONFLICT");
+      },
+    };
+  }
   async readSyncConfiguration(generation: string): Promise<ReplicaSyncConfiguration> {
     if (!identifier(generation)) throw new Error("REPLICA_SCHEDULE_INVALID");
     const value = await this.port.read(canonicalJson(["sync-schedule", generation]));

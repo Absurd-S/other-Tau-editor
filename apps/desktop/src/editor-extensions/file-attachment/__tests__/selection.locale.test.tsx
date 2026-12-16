@@ -17,12 +17,11 @@ vi.mock("@/commands", () => ({
   readBinaryFile: io.readBinaryFile,
   getFileBaseName: io.getFileBaseName,
 }));
-vi.mock("@/hooks/useUploadResource.ts", () => ({ default: () => io.upload }));
+vi.mock("@/hooks/useUploadResource", () => ({ uploadResource: io.upload }));
 
-it("附件选择和在途上传跨语保留同一文件与开关，只提交原始路径及文件名一次", async () => {
+it("切换语言保留所选附件，保存成功后只提交一次资源引用和原文件信息", async () => {
   const locale = desktopLocaleSource.getSnapshot();
-  const stored = localStorage.getItem("file-attachment-upload");
-  localStorage.removeItem("file-attachment-upload");
+  const controller = new AbortController();
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -44,24 +43,19 @@ it("附件选择和在途上传跨语保留同一文件与开关，只提交原�
     await act(async () =>
       root.render(
         <I18nRuntimeProvider runtime={desktopI18n}>
-          <SelectFileModal open onOk={confirm} onCancel={cancel} />
+          <SelectFileModal open signal={controller.signal} onOk={confirm} onCancel={cancel} />
         </I18nRuntimeProvider>
       )
     );
     const choose = document.querySelector("button[data-autofocus]");
     if (!(choose instanceof HTMLButtonElement)) throw new Error("File selector unavailable");
     await act(async () => choose.click());
-    const toggle = document.querySelector('[role="switch"]');
-    if (!(toggle instanceof HTMLButtonElement)) throw new Error("Upload toggle unavailable");
-    await act(async () => toggle.click());
     const dialog = document.querySelector('[role="dialog"]');
     if (!dialog) throw new Error("Attachment dialog unavailable");
     for (const language of ["zh-TW", "en-US"]) {
       await act(async () => desktopLocaleSource.setLocale(language));
       expect(document.querySelector('[role="dialog"]')).toBe(dialog);
       expect(document.querySelector("button[data-autofocus]")).toBe(choose);
-      expect(document.querySelector('[role="switch"]')).toBe(toggle);
-      expect(toggle.getAttribute("aria-checked")).toBe("true");
       expect(io.selectFile).toHaveBeenCalledTimes(1);
       expect(io.readBinaryFile).toHaveBeenCalledExactlyOnceWith("/original/报告 原文.bin");
       expect(io.upload).not.toHaveBeenCalled();
@@ -84,17 +78,17 @@ it("附件选择和在途上传跨语保留同一文件与开关，只提交原�
     }
     await act(async () => finish?.("https://example.com/original?name=原文"));
     expect(confirm).toHaveBeenCalledExactlyOnceWith(
-      "https://example.com/original?name=原文",
-      false,
-      "报告 原文.bin",
-      4
+      expect.objectContaining({
+        filePath: "https://example.com/original?name=原文",
+        isLocal: false,
+        fileName: "报告 原文.bin",
+        fileSize: 4,
+      })
     );
     expect(io.upload).toHaveBeenCalledTimes(1);
   } finally {
     await act(async () => root.unmount());
     container.remove();
     desktopLocaleSource.setLocale(locale);
-    if (stored === null) localStorage.removeItem("file-attachment-upload");
-    else localStorage.setItem("file-attachment-upload", stored);
   }
 });

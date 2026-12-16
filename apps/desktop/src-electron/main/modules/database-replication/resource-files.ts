@@ -9,6 +9,7 @@ import {
   ReplicaResourceDownloads,
   ReplicaResourceUploads,
   ReplicaResourcePrefetchYield,
+  type ReplicaUploadPolicy,
   type ReplicaResourceRequest,
   type ReplicaResourceInventory,
 } from "@tau/database-replication/resource-sync-page";
@@ -77,7 +78,13 @@ export class ReplicaResourceFiles {
   private readonly objects?: ReplicaResourceObjects;
   private referencesPrepared = false;
   private readonly published = new Set<string>();
-  private readonly uploads = new ReplicaResourceUploads();
+  private readonly uploads: ReplicaResourceUploads;
+  get pendingLargeUploads() {
+    return this.uploads.pendingLargeUploads;
+  }
+  approveLargeUploads(ids: readonly string[], check: () => void) {
+    return this.uploads.approveLargeUploads(ids, check);
+  }
   private readonly failures = new Map<string, string>();
   private readonly downloads = new ReplicaResourceDownloads();
   private readonly cacheUse: CacheUse;
@@ -89,8 +96,10 @@ export class ReplicaResourceFiles {
     private readonly provider?: ReplicaObjectProvider,
     private readonly localChanged?: (blobId: string) => void,
     private readonly quotaBytes = 512 * 1024 * 1024,
-    private readonly canIdlePrefetch: () => boolean = () => true
+    private readonly canIdlePrefetch: () => boolean = () => true,
+    policy?: ReplicaUploadPolicy
   ) {
+    this.uploads = new ReplicaResourceUploads(policy);
     if (!isAbsolute(directory)) throw new Error("资源缓存目录必须是绝对路径");
     if (store.configuration) {
       const configuration = store.configuration;
@@ -654,8 +663,10 @@ export class ReplicaResourceFiles {
         let uploaded = false;
         const name = objects.name(part.sha256);
         if (!this.published.has(name)) {
-          const published = await objects.publish(part, bytes, check);
-          if (!published.available && !requested) return false;
+          const published = await objects.publish(part, bytes, check, () =>
+            this.uploads.allowWrite(id, manifest.size, !!upload)
+          );
+          if (!published.available && upload) return false;
           uploaded = published.uploaded;
           if (published.uploaded) {
             onTransfer?.("upload", bytes.length);
@@ -682,7 +693,9 @@ export class ReplicaResourceFiles {
         const published =
           source.name === objects.name(part.sha256)
             ? { name: source.name, available: true }
-            : await objects.publish(part, bytes, check);
+            : await objects.publish(part, bytes, check, () =>
+                this.uploads.allowWrite(id, manifest.size, !!upload)
+              );
         await this.atomic(this.chunkPath(part.sha256), bytes, check);
         onTransfer?.("download", bytes.length);
         this.store.diagnostics?.emit("resource", "download", {

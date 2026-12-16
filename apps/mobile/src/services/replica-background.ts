@@ -177,12 +177,15 @@ export async function configureMobileReplicaBackground(
   if (current && ownsContext(current, context)) await current.host?.applySyncConfiguration(value);
   assertContentWriteContext(context);
 }
-export async function syncMobileReplicaBackgroundNow(context: ContentWriteContext): Promise<void> {
+export async function syncMobileReplicaBackgroundNow(
+  context: ContentWriteContext,
+  approved?: readonly string[]
+): Promise<void> {
   assertContentWriteContext(context);
   const current = owner;
   if (!current || !ownsContext(current, context) || !current.host || current.lease?.closed)
     throw new Error("REPLICA_CLOSED");
-  await current.host.syncNow();
+  await current.host.syncNow(approved);
   assertContentWriteContext(context);
   if (current !== owner || current.lease?.closed) throw new Error("DATABASE_REPLACED");
 }

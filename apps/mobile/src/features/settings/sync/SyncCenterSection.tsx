@@ -12,7 +12,10 @@ import { BottomSheet } from "../../../components/BottomSheet";
 import { usePageGuard } from "../../../router";
 import { formatDatabaseSyncStatus } from "@tau/shared/sync-progress";
 import {
+  type LargeFileCandidate,
   LARGE_FILE_THRESHOLD_PRESETS_MB,
+  pendingReplicaUploads,
+  managedUploadId,
   normalizeLargeFileThresholdMB,
 } from "@tau/shared/sync-large-files";
 import { syncTranslator, syncCount, useSyncI18n, syncDisplayContext } from "./i18n";
@@ -37,7 +40,6 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import type {
-  LargeFileCandidate,
   LocalSkipDownloadItem,
   ResourceSyncActionResponse,
   ResourceSyncBlacklistItem,
@@ -95,7 +97,8 @@ export type SyncCenterProps = {
 };
 
 type PendingLargePrompt = {
-  mode: "upload" | "download-resources";
+  mode: "upload" | "download-resources" | "incremental";
+  owner?: string;
   files: LargeFileCandidate[];
 };
 
@@ -371,7 +374,12 @@ export function SyncCenterSection(props: SyncCenterProps) {
   const [helpTopic, setHelpTopic] = useState<MobileSyncHelpTopic | null>(null);
   const [exitIntent, setExitIntent] = useState<string>();
   const [selectedMode, setSelectedMode] = useState<"incremental" | "overwrite">("overwrite");
-  useEffect(() => setSelectedMode("overwrite"), [props.activeDatabase]);
+  useEffect(() => {
+    setSelectedMode("overwrite");
+    setLargePrompt(null);
+    setUploadBlacklist([]);
+    setLocalSkipDownloads([]);
+  }, [automatic.scopeKey]);
   const modeName = useId();
   const pendingPlan = useRef<AbortController | null>(null);
   useEffect(() => () => pendingPlan.current?.abort(), []);
@@ -387,12 +395,16 @@ export function SyncCenterSection(props: SyncCenterProps) {
   const thresholdMB = normalizeLargeFileThresholdMB(props.setting?.sync.largeFileThresholdMB);
   const checkUpdateOnLaunch = props.setting?.sync.checkUpdateOnLaunch !== false;
 
+  const currentScope = useRef(automatic.scopeKey);
+  currentScope.current = automatic.scopeKey;
   const loadExclusions = useCallback(async () => {
+    const key = currentScope.current;
     try {
       const [bl, dl] = await Promise.all([
         tauri.resourceSyncBlacklistList().catch(() => []),
         tauri.resourceSyncSkipDownloadsList().catch(() => []),
       ]);
+      if (currentScope.current !== key) return;
       if (Array.isArray(bl)) setUploadBlacklist(bl);
       if (Array.isArray(dl)) setLocalSkipDownloads(dl);
     } catch {
@@ -418,6 +430,10 @@ export function SyncCenterSection(props: SyncCenterProps) {
       setChecking(false);
     }
   };
+
+  useEffect(() => {
+    if (automatic.status?.registration?.intentId) void loadExclusions();
+  }, [automatic.scopeKey, automatic.status?.registration?.intentId, loadExclusions]);
 
   // 进入与从服务页返回时各检查一次：服务或配置可能刚被改过
   useEffect(() => {
@@ -556,10 +572,12 @@ export function SyncCenterSection(props: SyncCenterProps) {
     const prompt = largePrompt;
     setLargePrompt(null);
     if (!prompt) return;
+    if (prompt.mode === "incremental" && prompt.owner !== automatic.scopeKey) return;
     if (decision.rememberSkipped) {
       try {
         if (decision.skippedUploadNames.length > 0) {
           const nextBl = await tauri.resourceSyncBlacklistAdd(decision.skippedUploadNames);
+          if (currentScope.current !== automatic.scopeKey) return;
           setUploadBlacklist(nextBl);
         }
         if (decision.skippedDownloadItems.length > 0) {
@@ -567,8 +585,19 @@ export function SyncCenterSection(props: SyncCenterProps) {
           setLocalSkipDownloads(nextDl);
         }
       } catch {
-        // 忽略写入异常，仍按本次选择继续同步
+        if (prompt.mode === "incremental") {
+          toast.error(syncTranslator.t("large.saveFailed"));
+          return;
+        }
       }
+    }
+    if (prompt.mode === "incremental") {
+      const approved = decision.approvedNames.flatMap(name => managedUploadId(name) ?? []);
+      if (approved.length)
+        await automatic
+          .syncNow(approved)
+          .catch(() => toast.error(syncTranslator.t("automatic.syncNowFailed")));
+      return;
     }
     if (prompt.mode === "upload") {
       await executeUploadFlow(decision.approvedNames);
@@ -616,9 +645,11 @@ export function SyncCenterSection(props: SyncCenterProps) {
     setRestoringName(fileName);
     try {
       if (scope === "upload") {
-        setUploadBlacklist(await tauri.resourceSyncBlacklistRemove([fileName]));
+        const remaining = await tauri.resourceSyncBlacklistRemove([fileName]);
+        if (currentScope.current !== automatic.scopeKey) return;
+        setUploadBlacklist(remaining);
         toast.success(syncTranslator.t("exclude.restored", { name: fileName }));
-        startResourcesSafely([fileName]);
+        if (!automatic.blocked) startResourcesSafely([fileName]);
       } else {
         setLocalSkipDownloads(await tauri.resourceSyncSkipDownloadsRemove([fileName]));
         const result = await tauri.resourceSyncDownloadFile(fileName);
@@ -629,6 +660,8 @@ export function SyncCenterSection(props: SyncCenterProps) {
           void props.onResourceSyncRefresh().catch(() => undefined);
         }
       }
+    } catch {
+      toast.error(syncTranslator.t("large.saveFailed"));
     } finally {
       setRestoringName(null);
     }
@@ -836,6 +869,11 @@ export function SyncCenterSection(props: SyncCenterProps) {
     );
   }
 
+  const pendingUploads = pendingReplicaUploads(
+    automatic.status?.runtime.pendingLargeUploads,
+    uploadBlacklist,
+    thresholdMB
+  );
   const effectiveMode: "incremental" | "overwrite" = automatic.blocked
     ? "incremental"
     : selectedMode;
@@ -854,6 +892,10 @@ export function SyncCenterSection(props: SyncCenterProps) {
   const incrementalActive =
     effectiveMode === "incremental" && Boolean(automatic.status?.registration);
 
+  const visibleExclusions =
+    effectiveMode === "overwrite"
+      ? excludedRows
+      : excludedRows.filter(row => row.scope === "upload");
   return (
     <div className="page-enter space-y-1 pt-1">
       {exitSheet}
@@ -904,6 +946,66 @@ export function SyncCenterSection(props: SyncCenterProps) {
             <span>{syncTranslator.t("mode.overwrite")}</span>
           </label>
         </div>
+      )}
+
+      {props.onUpdateSetting && (
+        <>
+          <GroupLabel className="text-[12.5px] font-medium">
+            {syncTranslator.t("large.protection")}
+          </GroupLabel>
+          <GroupCard>
+            <div className="space-y-2 px-4 py-3">
+              <div>
+                <div className="text-ink-1 text-[15px] font-medium">
+                  {syncTranslator.t("rules.threshold")}
+                </div>
+                <div className="text-ink-3 mt-0.5 text-[12.5px]">
+                  {syncTranslator.t(
+                    effectiveMode === "incremental"
+                      ? "large.incrementalHint"
+                      : "rules.thresholdHint"
+                  )}
+                </div>
+              </div>
+              <SyncSegments
+                label={syncTranslator.t("rules.threshold")}
+                options={LARGE_FILE_THRESHOLD_PRESETS_MB.map(preset => ({
+                  value: preset,
+                  label: preset === 0 ? syncTranslator.t("rules.unlimited") : `${preset} MB`,
+                }))}
+                value={thresholdMB}
+                onChange={largeFileThresholdMB => updateSyncField({ largeFileThresholdMB })}
+              />
+            </div>
+
+            {effectiveMode === "incremental" && pendingUploads.length > 0 && (
+              <GroupRow
+                disabled={automatic.busy || automatic.syncingNow}
+                onClick={() =>
+                  setLargePrompt({
+                    mode: "incremental",
+                    owner: automatic.scopeKey,
+                    files: pendingUploads,
+                  })
+                }
+              >
+                <span className="text-ink-1 min-w-0 flex-1 text-[15px] font-medium">
+                  {syncTranslator.t("large.waiting", {
+                    amount: pendingUploads.length,
+                    size: formatSyncFileSize(
+                      pendingUploads.reduce((sum, item) => sum + item.size, 0),
+                      syncDisplayContext().locale
+                    ),
+                  })}
+                </span>
+                <span className="text-accent-text text-tau-sm">
+                  {syncTranslator.t("large.review")}
+                </span>
+                <ChevronRight size={15} aria-hidden="true" />
+              </GroupRow>
+            )}
+          </GroupCard>
+        </>
       )}
 
       {effectiveMode === "incremental" ? (
@@ -1032,63 +1134,6 @@ export function SyncCenterSection(props: SyncCenterProps) {
                     aria-label={syncTranslator.t("rules.launchCheck")}
                   />
                 </div>
-                <div className="border-line-2 space-y-2 border-t px-4 py-3">
-                  <div>
-                    <div className="text-ink-1 text-[15px] font-medium">
-                      {syncTranslator.t("rules.threshold")}
-                    </div>
-                    <div className="text-ink-3 mt-0.5 text-[12.5px]">
-                      {syncTranslator.t("rules.thresholdHint")}
-                    </div>
-                  </div>
-                  <SyncSegments
-                    label={syncTranslator.t("rules.threshold")}
-                    options={LARGE_FILE_THRESHOLD_PRESETS_MB.map(preset => ({
-                      value: preset,
-                      label: preset === 0 ? syncTranslator.t("rules.unlimited") : `${preset} MB`,
-                    }))}
-                    value={thresholdMB}
-                    onChange={largeFileThresholdMB => updateSyncField({ largeFileThresholdMB })}
-                  />
-                </div>
-              </GroupCard>
-            </>
-          )}
-
-          {excludedRows.length > 0 && (
-            <>
-              <GroupLabel className="text-[12.5px] font-medium">
-                {syncTranslator.t("exclude.title")}
-              </GroupLabel>
-              <GroupCard>
-                {excludedRows.map(row => (
-                  <div
-                    key={row.key}
-                    className="border-line-2 flex items-center gap-3 border-t px-4 py-3 first:border-t-0"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="text-ink-1 truncate text-[15px] font-medium">
-                        {row.fileName}
-                      </div>
-                      <div className="text-ink-3 mt-0.5 truncate text-[12.5px]">
-                        {row.fileSize
-                          ? `${formatSyncFileSize(row.fileSize, syncDisplayContext().locale)} · `
-                          : ""}
-                        {row.scope === "upload"
-                          ? syncTranslator.t("exclude.scopeUpload")
-                          : syncTranslator.t("exclude.scopeDownload")}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={restoringName === row.fileName}
-                      onClick={() => void handleRestore(row.fileName, row.scope)}
-                      className="border-line-1 bg-hover text-accent-text text-tau-micro min-h-10 shrink-0 rounded-full border px-3 font-semibold disabled:opacity-50"
-                    >
-                      {syncTranslator.t("exclude.restore")}
-                    </button>
-                  </div>
-                ))}
               </GroupCard>
             </>
           )}
@@ -1105,16 +1150,57 @@ export function SyncCenterSection(props: SyncCenterProps) {
               <ChevronRight size={15} className="text-ink-3 shrink-0" aria-hidden="true" />
             </GroupRow>
           </GroupCard>
-
-          <LargeFileConfirmSheet
-            open={largePrompt !== null}
-            thresholdMB={thresholdMB}
-            files={largePrompt?.files ?? []}
-            onCancel={() => setLargePrompt(null)}
-            onConfirm={decision => void handleLargeDecision(decision)}
-          />
         </>
       )}
+      {visibleExclusions.length > 0 && (
+        <>
+          <GroupLabel className="text-[12.5px] font-medium">
+            {syncTranslator.t("exclude.title")}
+          </GroupLabel>
+          <GroupCard>
+            {visibleExclusions.map(row => (
+              <div
+                key={row.key}
+                className="border-line-2 flex items-center gap-3 border-t px-4 py-3 first:border-t-0"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="text-ink-1 truncate text-[15px] font-medium">{row.fileName}</div>
+                  <div className="text-ink-3 mt-0.5 truncate text-[12.5px]">
+                    {row.fileSize
+                      ? `${formatSyncFileSize(row.fileSize, syncDisplayContext().locale)} · `
+                      : ""}
+                    {row.scope === "upload"
+                      ? syncTranslator.t("exclude.scopeUpload")
+                      : syncTranslator.t("exclude.scopeDownload")}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={restoringName === row.fileName}
+                  onClick={() => void handleRestore(row.fileName, row.scope)}
+                  className="border-line-1 bg-hover text-accent-text text-tau-micro min-h-10 shrink-0 rounded-full border px-3 font-semibold disabled:opacity-50"
+                >
+                  {syncTranslator.t("exclude.restore")}
+                </button>
+              </div>
+            ))}
+          </GroupCard>
+        </>
+      )}
+
+      <LargeFileConfirmSheet
+        incremental={largePrompt?.mode === "incremental"}
+        open={
+          largePrompt !== null &&
+          (largePrompt.mode === "incremental"
+            ? largePrompt.owner === automatic.scopeKey && effectiveMode === "incremental"
+            : effectiveMode === "overwrite")
+        }
+        thresholdMB={thresholdMB}
+        files={largePrompt?.files ?? []}
+        onCancel={() => setLargePrompt(null)}
+        onConfirm={decision => void handleLargeDecision(decision)}
+      />
       <SyncHelpSheet topic={helpTopic} onClose={() => setHelpTopic(null)} />
     </div>
   );

@@ -1,51 +1,53 @@
 import { useState } from "react";
-import { useLocalStorageState } from "ahooks";
 import { Check, Paperclip, Upload } from "lucide-react";
-import { Button, Dialog, DialogBody, Spinner, Switch, cn, toast } from "@tau/ui";
+import { Button, Dialog, DialogBody, Spinner, cn, toast } from "@tau/ui";
 import { formatAttachmentFileSize } from "@tau/shared/file-attachment";
 import { selectFile, readBinaryFile, getFileBaseName } from "@/commands";
-import useUploadResource from "@/hooks/useUploadResource.ts";
-
+import useSettingStore, { EImageBed } from "@/stores/useSettingStore";
+import { uploadFileAttachment } from "../../utils";
+import type { FileAttachmentElement } from "../../types";
 import { fileAttachmentTranslator, useFileAttachmentI18n } from "../../i18n";
 
 interface SelectFileModalProps {
   open: boolean;
-  onOk: (filePath: string, isLocal: boolean, fileName?: string, fileSize?: number) => void;
+  signal: AbortSignal;
+  onOk: (attachment: FileAttachmentElement) => void;
   onCancel: () => void;
 }
 
-/** 文件附件：选本地文件，可选上传到图床后以远程地址插入 */
-const SelectFileModal = ({ open, onOk, onCancel }: SelectFileModalProps) => {
+const SelectFileModal = ({ open, signal, onOk, onCancel }: SelectFileModalProps) => {
   const { t } = useFileAttachmentI18n();
-  const uploadFile = useUploadResource();
-  const [filePath, setFilePath] = useState<string>();
-  const [fileName, setFileName] = useState<string>();
-  const [file, setFile] = useState<File>();
+  const local = useSettingStore(state => state.setting.imageBed.active === EImageBed.Local);
+  const [selection, setSelection] = useState<{ path: string; file: File }>();
+  const [reading, setReading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [isUpload, setIsUpload] = useLocalStorageState("file-attachment-upload", {
-    defaultValue: false,
-  });
+  const file = selection?.file;
 
   const handleSelect = async () => {
-    const selected = await selectFile();
-    if (!selected) return;
-    if (Array.isArray(selected) && selected.length > 1) return;
-    const fileData = (await readBinaryFile(selected[0])) as Uint8Array<ArrayBuffer>;
-    const baseName = await getFileBaseName(selected[0]);
-    setFilePath(selected[0]);
-    setFileName(baseName);
-    setFile(new File([fileData], baseName));
+    setReading(true);
+    try {
+      const selected = await selectFile();
+      if (signal.aborted || !selected || selected.length !== 1) return;
+      const path = selected[0];
+      const [bytes, name] = await Promise.all([readBinaryFile(path), getFileBaseName(path)]);
+      if (!signal.aborted)
+        setSelection({ path, file: new File([bytes as Uint8Array<ArrayBuffer>], name) });
+    } catch {
+      if (!signal.aborted) toast.error(fileAttachmentTranslator.t("select.failed"));
+    } finally {
+      setReading(false);
+    }
   };
 
   const handleOk = async () => {
-    if (!file || !filePath || !fileName) {
-      toast.warning(fileAttachmentTranslator.t("select.required"));
-      return;
-    }
+    if (!file || reading || submitting || signal.aborted) return;
     setSubmitting(true);
     try {
-      const realFilePath = isUpload ? await uploadFile(file) : filePath;
-      if (realFilePath) onOk(realFilePath, !isUpload, fileName, file.size);
+      const attachment = await uploadFileAttachment(file, signal);
+      if (!signal.aborted) onOk(attachment);
+    } catch {
+      if (!signal.aborted)
+        toast.error(fileAttachmentTranslator.t("upload.failed", { name: file.name }));
     } finally {
       setSubmitting(false);
     }
@@ -66,9 +68,9 @@ const SelectFileModal = ({ open, onOk, onCancel }: SelectFileModalProps) => {
           <Button
             variant="primary"
             size="sm"
-            disabled={!file}
+            disabled={!file || reading}
             loading={submitting}
-            loadingText={isUpload ? t("upload.pending") : t("insert.pending")}
+            loadingText={t("insert.pending")}
             onClick={() => void handleOk()}
           >
             {t("insert")}
@@ -85,9 +87,10 @@ const SelectFileModal = ({ open, onOk, onCancel }: SelectFileModalProps) => {
               "border-line-1 rounded-tau-md hover:border-accent hover:bg-accent-soft/40 flex cursor-pointer flex-col items-center gap-2 border border-dashed px-6 py-7 text-center transition-colors",
               submitting && "pointer-events-none"
             )}
+            disabled={reading || submitting}
             onClick={() => void handleSelect()}
           >
-            {submitting ? (
+            {reading || submitting ? (
               <Spinner className="size-5" />
             ) : file ? (
               <Check className="text-ok size-5" strokeWidth={2} />
@@ -95,20 +98,15 @@ const SelectFileModal = ({ open, onOk, onCancel }: SelectFileModalProps) => {
               <Upload className="text-ink-2 size-5" strokeWidth={1.75} />
             )}
             <span className="text-tau-body text-ink-1 max-w-full truncate font-medium">
-              {fileName || t("select.local")}
+              {file?.name || t("select.local")}
             </span>
-            <span className="text-tau-sm text-ink-3 max-w-full truncate" title={filePath}>
+            <span className="text-tau-sm text-ink-3 max-w-full truncate" title={selection?.path}>
               {file
-                ? [formatAttachmentFileSize(file.size), filePath].filter(Boolean).join(" · ")
+                ? [formatAttachmentFileSize(file.size), selection?.path].filter(Boolean).join(" · ")
                 : t("select.anyType")}
             </span>
           </button>
-          <Switch
-            size="sm"
-            checked={isUpload}
-            onCheckedChange={setIsUpload}
-            label={t("upload.label")}
-          />
+          <p className="text-tau-sm text-ink-2">{t(local ? "save.local" : "save.remote")}</p>
         </div>
       </DialogBody>
     </Dialog>

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, Check, File as FileIcon, Image as ImageIcon } from "lucide-react";
-import type { LargeFileCandidate } from "../../../types";
+import type { LargeFileCandidate } from "@tau/shared/sync-large-files";
 import { BottomSheet } from "../../../components/BottomSheet";
 import { ActionButton } from "../storage/fields";
 import { formatSyncFileSize } from "./format";
@@ -17,6 +17,7 @@ export interface MobileLargeFileDecision {
 
 export function LargeFileConfirmSheet(props: {
   open: boolean;
+  incremental?: boolean;
   thresholdMB: number;
   files: LargeFileCandidate[];
   onCancel: () => void;
@@ -24,14 +25,14 @@ export function LargeFileConfirmSheet(props: {
 }) {
   useSyncI18n();
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
-  const [rememberSkipped, setRememberSkipped] = useState(true);
+  const [rememberSkipped, setRememberSkipped] = useState(!props.incremental);
 
   useEffect(() => {
     if (props.open) {
       setSelected(new Set());
-      setRememberSkipped(true);
+      setRememberSkipped(!props.incremental);
     }
-  }, [props.open, props.files]);
+  }, [props.open, props.files, props.incremental]);
 
   const selectedFiles = useMemo(
     () => props.files.filter(item => selected.has(item.name)),
@@ -75,7 +76,7 @@ export function LargeFileConfirmSheet(props: {
     >
       <div className="space-y-3 px-4 pb-5">
         <p className="text-ink-2 text-tau-sm leading-relaxed">
-          {syncTranslator.t("large.sheetHint")}
+          {syncTranslator.t(props.incremental ? "large.selectionHint" : "large.sheetHint")}
         </p>
 
         <div className="border-line-1 max-h-[260px] divide-y divide-[var(--tau-line-2)] overflow-y-auto rounded-2xl border">
@@ -103,7 +104,7 @@ export function LargeFileConfirmSheet(props: {
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="text-ink-1 text-tau-body block truncate font-medium">
-                    {item.name}
+                    {item.label ?? item.name}
                   </span>
                   <span className="text-ink-3 text-tau-sm flex items-center gap-1">
                     {item.direction === "upload" ? (
@@ -140,18 +141,29 @@ export function LargeFileConfirmSheet(props: {
           >
             {rememberSkipped && <Check size={11} strokeWidth={2.5} aria-hidden="true" />}
           </span>
-          <span>{syncTranslator.t("large.remember")}</span>
+          <span>
+            {syncTranslator.t(props.incremental ? "large.excludeUnchecked" : "large.remember")}
+          </span>
         </button>
 
         <div className="space-y-2 pt-1">
           <ActionButton
             label={
               selectedFiles.length === 0
-                ? syncTranslator.t("large.confirmSkipAll")
-                : syncTranslator.t("large.confirmWithSelected", {
-                    amount: selectedFiles.length,
-                    size: formatSyncFileSize(selectedBytes, locale),
-                  })
+                ? syncTranslator.t(
+                    props.incremental
+                      ? rememberSkipped
+                        ? "large.exclude"
+                        : "large.defer"
+                      : "large.confirmSkipAll"
+                  )
+                : syncTranslator.t(
+                    props.incremental ? "large.uploadSelected" : "large.confirmWithSelected",
+                    {
+                      amount: selectedFiles.length,
+                      size: formatSyncFileSize(selectedBytes, locale),
+                    }
+                  )
             }
             emphasis
             busy={false}

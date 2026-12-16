@@ -1,3 +1,5 @@
+import { replicaResourceLabel } from "./resource-facts";
+import { isLargeResourceFile } from "@tau/shared/sync-large-files";
 import { resourceReferenceId } from "@tau/db-schema/replication";
 import type { ChunkManifest } from "@tau/db-schema/sync-protocol";
 import { ReplicaResourceUploadProgress } from "./progress";
@@ -32,6 +34,18 @@ export function readReplicaResourceInventory(value: unknown): ReplicaResourceInv
   return { usedBytes: Number(usedBytes), blobs: blobs as string[], chunks: chunks as string[] };
 }
 
+export interface ReplicaUploadPolicy {
+  thresholdMB(): Promise<number | undefined>;
+  approved(id: string): Promise<boolean>;
+  approve(id: string): Promise<void>;
+}
+
+export interface PendingLargeUpload {
+  readonly label?: string;
+  readonly id: string;
+  readonly size: number;
+}
+
 interface UploadQueue {
   candidates: Map<string, number>;
   usedBytes: number;
@@ -41,6 +55,42 @@ interface UploadQueue {
 
 /** 一次排空复用同一批上传候选，资格、清单和实际分片仍按页在当前库复核。 */
 export class ReplicaResourceUploads {
+  private readonly waiting = new Map<string, PendingLargeUpload>();
+  private readonly approved = new Set<string>();
+  private thresholdMB?: number;
+  constructor(private readonly policy?: ReplicaUploadPolicy) {}
+
+  get pendingLargeUploads(): PendingLargeUpload[] {
+    return [...this.waiting.values()];
+  }
+
+  async approveLargeUploads(ids: readonly string[], check: () => void) {
+    if (!Array.isArray(ids) || ids.some(id => !this.waiting.has(id)))
+      throw new Error("REPLICA_PLAN_STALE");
+    for (const id of new Set(ids)) {
+      check();
+      await this.policy?.approve(id);
+      check();
+      this.approved.add(id);
+      this.waiting.delete(id);
+    }
+  }
+
+  // 云端已有分片只需校验。只有首次需要写入时才按整份文件判断。
+  async allowWrite(id: string, size: number, uploading: boolean) {
+    if (!uploading) {
+      const limit = await this.policy?.thresholdMB();
+      return !isLargeResourceFile(size, limit);
+    }
+    if (!isLargeResourceFile(size, this.thresholdMB) || this.approved.has(id)) return true;
+    if (await this.policy?.approved(id)) {
+      this.approved.add(id);
+      return true;
+    }
+    this.waiting.set(id, { id, size });
+    return false;
+  }
+
   readonly completed = new Set<string>();
   readonly recheck = new Set<string>();
   private readonly partial = new Map<string, Set<string>>();
@@ -64,6 +114,7 @@ export class ReplicaResourceUploads {
   reset() {
     this.drains = new WeakMap();
     this.missingCount = 0;
+    this.waiting.clear();
     this.completed.clear();
     this.partial.clear();
     this.recheck.clear();
@@ -97,6 +148,13 @@ export class ReplicaResourceUploads {
       this.recheck.clear();
       const candidates = await uploadCandidates(query, fact, blobs, chunks, this.completed);
       if (generation !== this.drains) throw new Error("REPLICA_PLAN_STALE");
+      const threshold = candidates.size ? await this.policy?.thresholdMB() : undefined;
+      if (generation !== this.drains) throw new Error("REPLICA_PLAN_STALE");
+      this.thresholdMB = threshold;
+      for (const [id, { size }] of this.waiting) {
+        if (!candidates.has(id) || !isLargeResourceFile(size, threshold)) this.waiting.delete(id);
+        else candidates.delete(id);
+      }
       queue = {
         candidates,
         reserved: new Set(),
@@ -138,7 +196,17 @@ export class ReplicaResourceUploads {
           current.reserved.add(id);
           current.usedBytes += (current.candidates.get(id) ?? 0) * 2;
         }
-        if ((await current.transfer.upload(id, transfer)) && generation === this.drains) {
+        const done = await current.transfer.upload(id, transfer);
+        if (generation !== this.drains) return;
+        const waiting = this.waiting.get(id);
+        if (waiting) {
+          current.transfer.discard(id);
+          current.candidates.delete(id);
+          current.reserved.delete(id);
+          const label = await replicaResourceLabel(id, query);
+          if (label && this.waiting.get(id) === waiting)
+            this.waiting.set(id, { ...waiting, label });
+        } else if (done) {
           current.reserved.delete(id);
           current.candidates.delete(id);
           this.completed.add(id);

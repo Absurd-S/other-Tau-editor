@@ -659,6 +659,7 @@ export async function restoreDesktopReplicaRegistration(input: {
   const { default: collaboration } = await import("../collaboration");
   input.host.register(input.name, {
     verifiedUpgrade,
+    uploadPolicy: input.registrations.uploadPolicy(registration),
     schedule: {
       read: () => input.registrations.readSyncConfiguration(registration.generation),
       write: value => input.registrations.writeSyncConfiguration(registration.generation, value),

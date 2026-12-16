@@ -260,7 +260,7 @@ export function useAutomaticSync(database: string | null) {
       }
     }
   });
-  const syncNow = useMemoizedFn(async () => {
+  const syncNow = useMemoizedFn(async (approved?: readonly string[]) => {
     const current = owner.current;
     if (!database || !current?.active || current.key !== key || current.changing) return;
     const runtimeVersion = current.runtimeVersion;
@@ -273,7 +273,7 @@ export function useAutomaticSync(database: string | null) {
     try {
       const context = await captureContentWriteContext(database);
       check();
-      const next = await syncMobileReplicaNow({ context, check });
+      const next = await syncMobileReplicaNow({ context, check }, approved);
       check();
       applySnapshot(next, runtimeVersion !== current.runtimeVersion);
       return next;

@@ -6,6 +6,7 @@ import {
   replicaDatabaseProfile,
   replicaDatabasePhysicalConnection,
 } from "../database-replication/managed";
+import { managedUploadId } from "@tau/shared/sync-large-files";
 import { resourceReferenceId } from "@tau/db-schema/replication";
 import { prepareReplicaFileSource } from "../database-replication/resource-source";
 import { localResourcePath } from "../collaboration/local-resource-path";
@@ -285,6 +286,8 @@ export async function prepareReplicaExclusion(
   db: Database.Database,
   name: string
 ): Promise<string | null> {
+  const managed = managedUploadId(name);
+  if (managed && db.prepare("SELECT 1 FROM resource_blobs WHERE id=?").get(managed)) return managed;
   if (name.startsWith("tau-resource:")) return resourceReferenceId(name);
   if (!replicaDatabaseProfile(db)?.tables.some(table => table.name === "resource_sync_blacklist"))
     return null;

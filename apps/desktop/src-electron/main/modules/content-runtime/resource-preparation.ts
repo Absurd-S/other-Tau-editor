@@ -3,6 +3,7 @@ import { prepareNodeResourceUpdate } from "@tau/collaboration";
 import databaseModule from "../database";
 import type { ContentSessionRuntime } from ".";
 import type { RuntimeSession } from "../collaboration/types";
+import { isLegacyResourcePreparation } from "./legacy-resources";
 import { prepareLibraryResourceReference } from "./resource-reference";
 
 export async function prepareReplicaResourceReference(
@@ -59,6 +60,7 @@ export async function prepareReplicaSessionResources(
     )
       throw new Error("资源准备期间正文来源已变化，原输入保留");
   };
+  let clearReplacedPaths: ((doc: Y.Doc) => void) | undefined;
   await runtime.contentUpdates().apply(
     session,
     {
@@ -77,10 +79,28 @@ export async function prepareReplicaSessionResources(
             ),
           assertCurrent
         ),
+      commit: candidate => {
+        if (!isLegacyResourcePreparation(database)) return;
+        // 只清理本次替换的属性。缓存与增量同事务落盘，重试时不能把原路径带进检查点。
+        const previous = Y.createDeleteSetFromStructStore(session.doc.store);
+        const replaced = Y.createDeleteSetFromStructStore(candidate.store);
+        clearReplacedPaths = doc =>
+          Y.tryGc(
+            replaced,
+            doc.store,
+            item => item.parentSub !== null && !Y.isDeleted(previous, item.id)
+          );
+        clearReplacedPaths(candidate);
+        runtime.store.compact(session.info.id, candidate);
+      },
       history: false,
     },
     assertCurrent
   );
+  if (clearReplacedPaths) {
+    assertCurrent();
+    clearReplacedPaths(session.doc);
+  }
 }
 
 export async function prepareReplicaCandidateResources(

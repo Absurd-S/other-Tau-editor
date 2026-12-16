@@ -29,6 +29,7 @@ import type { WorkerReplicaOptions } from "./replica-worker/protocol";
 
 type MobileReplicaProvider = ReplicaObjectProvider & { close?(): Promise<void> };
 export interface MobileReplicaRegistration {
+  readonly uploadPolicy?: import("@tau/database-replication/resource-sync-page").ReplicaUploadPolicy;
   readonly schedule?: ReplicaSyncConfigurationPort;
   readonly canIdlePrefetch?: () => boolean;
   readonly pendingLocal?: (scope: MobileCaptureScope) => Promise<boolean>;
@@ -110,6 +111,7 @@ export class MobileReplicaHost {
     const collection = this.session?.collection;
     return {
       ...this.state,
+      pendingLargeUploads: this.session?.resources?.pendingLargeUploads,
       ...(this.session?.historyCollection
         ? {
             historyCollection: {
@@ -326,7 +328,15 @@ export class MobileReplicaHost {
     if (this.session) this.session.sync.localCommitted();
     else this.publishLocalPending(true);
   }
-  async syncNow(): Promise<void> {
+  async syncNow(approved: readonly string[] = []): Promise<void> {
+    if (approved.length) {
+      const session = this.session;
+      if (!session?.resources) throw new Error("REPLICA_CLOSED");
+      await session.resources.approveLargeUploads(approved, () => {
+        this.check();
+        if (this.session !== session) throw new Error("DATABASE_REPLACED");
+      });
+    }
     const wanted = this.wanted;
     clearTimeout(this.recoveryTimer);
     this.recoveryTimer = undefined;
@@ -547,7 +557,8 @@ export class MobileReplicaHost {
               undefined,
               () =>
                 (typeof document === "undefined" || document.visibilityState === "visible") &&
-                (this.registration.canIdlePrefetch?.() ?? true)
+                (this.registration.canIdlePrefetch?.() ?? true),
+              this.registration.uploadPolicy
             )
           : undefined;
         let yieldSessions: (() => boolean) | undefined;

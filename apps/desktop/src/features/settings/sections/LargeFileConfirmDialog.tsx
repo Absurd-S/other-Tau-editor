@@ -16,6 +16,7 @@ export interface LargeFileDecision {
 }
 
 export function LargeFileConfirmDialog({
+  incremental = false,
   open,
   thresholdMB,
   files,
@@ -24,6 +25,7 @@ export function LargeFileConfirmDialog({
   onConfirm,
 }: {
   open: boolean;
+  incremental?: boolean;
   thresholdMB: number;
   files: LargeFileCandidate[];
   normalCount: number;
@@ -32,7 +34,7 @@ export function LargeFileConfirmDialog({
 }) {
   useSyncI18n();
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
-  const [rememberSkipped, setRememberSkipped] = useState(true);
+  const [rememberSkipped, setRememberSkipped] = useState(!incremental);
 
   const selectedFiles = useMemo(
     () => files.filter(item => selected.has(item.name)),
@@ -78,10 +80,10 @@ export function LargeFileConfirmDialog({
       }}
       onAfterClose={() => {
         setSelected(new Set());
-        setRememberSkipped(true);
+        setRememberSkipped(!incremental);
       }}
       title={syncTranslator.t("large.dialogTitle", { threshold: thresholdMB })}
-      subtitle={syncTranslator.t("large.dialogSubtitle")}
+      subtitle={syncTranslator.t(incremental ? "large.selectionHint" : "large.dialogSubtitle")}
       footer={
         <>
           <Button variant="secondary" size="sm" onClick={onCancel}>
@@ -89,20 +91,31 @@ export function LargeFileConfirmDialog({
           </Button>
           <Button variant="primary" size="sm" onClick={handleSubmit}>
             {selectedFiles.length === 0
-              ? syncTranslator.t("large.confirmSkipAll")
-              : syncTranslator.t("large.confirmWithSelected", {
-                  amount: selectedFiles.length,
-                  size: formatSyncFileSize(selectedBytes, locale),
-                })}
+              ? syncTranslator.t(
+                  incremental
+                    ? rememberSkipped
+                      ? "large.exclude"
+                      : "large.defer"
+                    : "large.confirmSkipAll"
+                )
+              : syncTranslator.t(
+                  incremental ? "large.uploadSelected" : "large.confirmWithSelected",
+                  {
+                    amount: selectedFiles.length,
+                    size: formatSyncFileSize(selectedBytes, locale),
+                  }
+                )}
           </Button>
         </>
       }
     >
       <DialogBody>
-        <div className="bg-hover text-tau-meta text-ink-2 mb-3 flex items-center gap-2 rounded-lg px-3 py-2">
-          <span className="bg-ok size-1.5 shrink-0 rounded-full" />
-          <span>{syncTranslator.t("large.normalHint", { count: normalCount })}</span>
-        </div>
+        {!incremental && (
+          <div className="bg-hover text-tau-meta text-ink-2 mb-3 flex items-center gap-2 rounded-lg px-3 py-2">
+            <span className="bg-ok size-1.5 shrink-0 rounded-full" />
+            <span>{syncTranslator.t("large.normalHint", { count: normalCount })}</span>
+          </div>
+        )}
 
         <div className="border-line-1 max-h-[260px] overflow-y-auto rounded-xl border">
           {files.map(item => {
@@ -123,7 +136,7 @@ export function LargeFileConfirmDialog({
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="font-tau-mono text-ink-1 truncate text-[12px]" title={item.name}>
-                    {item.name}
+                    {item.label ?? item.name}
                   </div>
                   <div className="text-tau-meta text-ink-2 flex items-center gap-1">
                     {item.direction === "upload" ? (
@@ -151,7 +164,7 @@ export function LargeFileConfirmDialog({
             checked={rememberSkipped}
             onChange={e => setRememberSkipped(e.target.checked)}
           />
-          <span>{syncTranslator.t("large.remember")}</span>
+          <span>{syncTranslator.t(incremental ? "large.excludeUnchecked" : "large.remember")}</span>
         </label>
       </DialogBody>
     </Dialog>

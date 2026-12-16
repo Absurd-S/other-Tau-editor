@@ -9,6 +9,7 @@ import {
   ReplicaResourceDownloads,
   ReplicaResourceUploads,
   ReplicaResourcePrefetchYield,
+  type ReplicaUploadPolicy,
   type ReplicaResourceRequest,
 } from "@tau/database-replication/resource-sync-page";
 import type { ReplicaResourceDownloadMode } from "@tau/database-replication/schedule";
@@ -73,7 +74,13 @@ export async function archiveMobileReplicaResource(
 /** 清单随事实复制，分片逐个校验；完整原件确认后才记录本机可用。 */
 export class MobileReplicaResources {
   private readonly factSql = createReplicaResourceFactReader(sql => this.endpoint.rows(sql));
-  private readonly uploads = new ReplicaResourceUploads();
+  private readonly uploads: ReplicaResourceUploads;
+  get pendingLargeUploads() {
+    return this.uploads.pendingLargeUploads;
+  }
+  approveLargeUploads(ids: readonly string[], check: () => void) {
+    return this.uploads.approveLargeUploads(ids, check);
+  }
   private failures = new Map<string, string>();
   private published = new Set<string>();
   private readonly scope: MobileCaptureScope;
@@ -94,8 +101,10 @@ export class MobileReplicaResources {
       actor: scope.configuration.actor,
     }),
     private readonly quotaBytes = 256 * 1024 * 1024,
-    private readonly canIdlePrefetch: () => boolean = () => true
+    private readonly canIdlePrefetch: () => boolean = () => true,
+    policy?: ReplicaUploadPolicy
   ) {
+    this.uploads = new ReplicaResourceUploads(policy);
     this.scope = structuredClone(scope);
     this.root = `${libraryObjectRoot(scope.configuration.sourceId, scope.configuration.epoch)}resources/chunks/`;
     this.objects = new ReplicaResourceObjects(
@@ -255,8 +264,10 @@ export class MobileReplicaResources {
         check();
         let uploaded = false;
         if (!this.published.has(this.objects.name(part.sha256))) {
-          const published = await this.objects.publish(part, bytes, check);
-          if (!published.available && !requested) return false;
+          const published = await this.objects.publish(part, bytes, check, () =>
+            this.uploads.allowWrite(id, manifest.size, !!upload)
+          );
+          if (!published.available && upload) return false;
           uploaded = published.uploaded;
           if (published.uploaded) {
             onTransfer?.("upload", bytes.length);
@@ -286,7 +297,9 @@ export class MobileReplicaResources {
         const published =
           source.name === this.objects.name(part.sha256)
             ? { name: source.name, available: true }
-            : await this.objects.publish(part, bytes, check);
+            : await this.objects.publish(part, bytes, check, () =>
+                this.uploads.allowWrite(id, manifest.size, !!upload)
+              );
         check();
         const installed = await this.request<unknown>("installChunk", id, index, bytes);
         if (installed !== true) throw new Error("RESOURCE_INVALID: 原生分片未确认安装");

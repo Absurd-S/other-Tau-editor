@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { readDocumentState } from "@tau/collaboration";
 import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
 import { quoteIdentifier, readReplicationCatalog } from "@tau/database-replication/catalog";
 import { readReplicaJoinCheckpoint } from "@tau/database-replication/checkpoint-transfer";
@@ -1864,6 +1865,27 @@ it("电子书批注准备期间原行被编辑时，拒绝用旧结果覆盖新�
   }
 });
 
+it("大文件授权在暂停、恢复和重开后保留，换库或重建云端时重新确认", async () => {
+  const f = fixture();
+  const { registrations, store } = f.open();
+  const initial = await registrations.request(library, request);
+  const active = await registrations.update(initial, { phase: "active" });
+  const id = bytesHash(Buffer.from("user-approved attachment"));
+  await registrations.uploadPolicy(active).approve(id);
+  const paused = await registrations.update(active, { enabled: false });
+  const resumed = await registrations.update(paused, { enabled: true });
+  store.close();
+  const reopened = f.open().registrations;
+  expect(await reopened.uploadPolicy(resumed).approved(id)).toBe(true);
+  for (const changed of [
+    { generation: "other" },
+    { epoch: "new-epoch" },
+    { providerId: "other-service" },
+  ]) {
+    expect(await reopened.uploadPolicy({ ...resumed, ...changed }).approved(id)).toBe(false);
+  }
+});
+
 it("并发登记只保留一份actor，重开保留启停意图且迟到恢复不能覆盖新的暂停", async () => {
   const f = fixture(),
     left = f.open(),
@@ -2118,6 +2140,11 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
   const coldBytes = Buffer.from("ordinary enrollment original resource bytes");
   const unresolvedResource = "blob:expired-preview";
   const missingResource = join(dirname(coldResource), "legacy-missing.png");
+  // 旧正文里仍存在的库外绝对路径曾阻塞整库启用，不能为此导入库外字节。
+  const externalResource = join(f.directory, "external.png");
+  const absentExternalResource = join(f.directory, "absent-external.png");
+  const externalBytes = Buffer.from("private external bytes");
+  writeFileSync(externalResource, externalBytes);
   mkdirSync(dirname(coldResource), { recursive: true });
   writeFileSync(coldResource, coldBytes);
   const image = await prepareContentContract("tau.image", {
@@ -2139,12 +2166,12 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       tauContract: paragraph.id,
       children: [{ type: "formatted" as const, text: coldText }],
     },
-    {
+    ...[unresolvedResource, externalResource, absentExternalResource].map(url => ({
       type: "image" as const,
       tauContract: image.id,
-      url: unresolvedResource,
+      url,
       children: [{ type: "formatted" as const, text: "" }],
-    },
+    })),
     {
       type: "image" as const,
       tauContract: image.id,
@@ -2242,6 +2269,14 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
         () => undefined
       )
     ).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(
+      prepareLibraryResourceReference(
+        { db: source, name: "complete-source.db" },
+        externalResource,
+        value => value,
+        () => undefined
+      )
+    ).rejects.toThrow();
     expect(source.prepare("SELECT 1 FROM resource_blobs").get()).toBeUndefined();
     const enroll = (
       database: Database.Database,
@@ -2293,7 +2328,11 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       state_hash: expect.any(String),
     });
     expect(readFileSync(coldResource).equals(coldBytes)).toBe(true);
-    expect(source.prepare("SELECT 1 FROM resource_blobs LIMIT 1").get()).toBeDefined();
+    const chunk = source.prepare(
+      "SELECT id FROM resource_blobs WHERE json_extract(manifest,'$.chunks[0].sha256')=?"
+    );
+    expect(chunk.get(bytesHash(coldBytes))).toMatchObject({ id: expect.any(String) });
+    expect(chunk.get(bytesHash(externalBytes))).toBeUndefined();
     const missing = source
       .prepare(
         "SELECT id,manifest FROM resource_blobs WHERE json_extract(manifest,'$.reason')='legacy-original-missing'"
@@ -2304,13 +2343,17 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       referenceHash: bytesHash(new TextEncoder().encode(missingResource)),
       reason: "legacy-original-missing",
     });
-    const unresolved = source
+    expect(readFileSync(externalResource)).toEqual(externalBytes);
+    const findUnresolved = source
       .prepare(
         "SELECT id FROM resource_blobs WHERE json_extract(manifest,'$.reason')='legacy-source-unresolved' AND json_extract(manifest,'$.referenceHash')=?"
       )
-      .pluck()
-      .get(bytesHash(new TextEncoder().encode(unresolvedResource)));
-    expect(unresolved).toEqual(expect.any(String));
+      .pluck();
+    const unresolved = [unresolvedResource, externalResource, absentExternalResource].map(url => {
+      const id = findUnresolved.get(bytesHash(new TextEncoder().encode(url)));
+      expect(id).toEqual(expect.any(String));
+      return id;
+    });
     const preservedBody = (
       source
         .prepare(
@@ -2353,6 +2396,11 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     });
     sourceHost.databases.set("complete-target.db", received);
     await right.start("complete-target.db");
+    const receivedState = received
+      .prepare("SELECT state FROM content_document_states JOIN cards USING(content_id)")
+      .pluck()
+      .get() as Buffer;
+    expect(Buffer.from(readDocumentState(receivedState)).includes(externalResource)).toBe(false);
     for (const connection of [managed, received]) {
       const bodies = connection
         .prepare("SELECT s.content FROM content_snapshots s JOIN cards c ON c.content_id=s.id")
@@ -2360,7 +2408,8 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
         .all()
         .join("\n");
       expect(bodies).toContain(coldText);
-      expect(bodies).toContain(`tau-resource:${unresolved}`);
+      for (const id of unresolved) expect(bodies).toContain(`tau-resource:${id}`);
+      expect(bodies).not.toContain(externalResource);
       expect(bodies).toContain(`tau-resource:${missing.id}`);
       expect(
         connection.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(missing.id)

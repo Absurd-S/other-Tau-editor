@@ -1087,6 +1087,7 @@ export async function restoreMobileReplicaRegistration(input: {
           throw new Error("REPLICA_REPLY_INVALID: 本机待同步回执无效");
         return result.pendingLocal;
       },
+      uploadPolicy: input.registrations.uploadPolicy(registration),
       schedule: {
         read: () => input.registrations.readSyncConfiguration(registration.generation),
         write: value =>

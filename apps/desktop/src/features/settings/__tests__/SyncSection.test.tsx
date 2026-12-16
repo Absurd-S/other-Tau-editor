@@ -3,7 +3,8 @@ import { appTranslator } from "@/app/i18n/messages";
 import { desktopLocaleSource } from "@/app/i18n/runtime";
 import { EventEmitter } from "node:events";
 import * as electron from "@/electron";
-import { syncTranslator } from "../sync/i18n";
+import { syncDisplayContext, syncTranslator } from "../sync/i18n";
+import { formatSyncFileSize } from "../sync/format";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -739,6 +740,53 @@ it("首次发现超阈值大文件时弹出确认窗，跳过并记住后写入�
   await vi.waitFor(() => expect(startResourceSync).toHaveBeenCalledOnce());
   expect(addResourceSyncBlacklist).toHaveBeenCalledWith(["demo.mp4"]);
   expect(upload).toHaveBeenCalledOnce();
+});
+
+it("后台发现大附件不弹窗，确认时只放行勾选的原件，暂缓项不写长期排除", async () => {
+  const selected = "a".repeat(64);
+  const pendingLargeUploads = [
+    { id: selected, size: 90 * 1024 ** 2, label: "course.mp4" },
+    { id: "b".repeat(64), size: 80 * 1024 ** 2, label: "book.pdf" },
+  ];
+  const registration = {
+    providerId: "test.sync",
+    enabled: true,
+    phase: "active" as const,
+    intentId: "original",
+  };
+  libraries.controlRead.mockResolvedValue({
+    registration,
+    runtime: { phase: "idle", pendingLargeUploads },
+  });
+  render();
+  await vi.waitFor(() => expect(button(syncTranslator.t("large.review")).disabled).toBe(false));
+  const approvalDialog = () =>
+    [...document.querySelectorAll('[role="dialog"]')].find(node =>
+      node.textContent?.includes("course.mp4")
+    );
+  expect(approvalDialog()).toBeUndefined();
+  await act(async () => button(syncTranslator.t("large.review")).click());
+  const dialog = approvalDialog();
+  const checkbox = dialog?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  if (!checkbox || !dialog) throw new Error("大文件选择不可用");
+  await act(async () => checkbox.click());
+  const confirm = [...dialog.querySelectorAll("button")].find(item =>
+    item.textContent?.includes(
+      syncTranslator.t("large.uploadSelected", {
+        size: formatSyncFileSize(pendingLargeUploads[0].size, syncDisplayContext().locale),
+      })
+    )
+  );
+  if (!confirm) throw new Error("附件授权不可用");
+  await act(async () => confirm.click());
+  await vi.waitFor(() =>
+    expect(libraries.syncNow).toHaveBeenCalledWith(
+      { databaseName: "data.db", connectionId: "settings-fixture" },
+      [selected]
+    )
+  );
+  expect(addResourceSyncBlacklist).not.toHaveBeenCalled();
+  expect(startResourceSync).not.toHaveBeenCalled();
 });
 
 it("在云端存储筛出失败原因，可单独重试该文件", async () => {

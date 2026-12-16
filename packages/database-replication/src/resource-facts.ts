@@ -1,5 +1,7 @@
 import type Database from "better-sqlite3";
-import { storedTextKeySql } from "./stored-values";
+import { readReference, referenceKey, resourceValueReference } from "@tau/db-schema/replication";
+import { queryReplicaReferenceBasis } from "./reference-storage";
+import { decodeStoredKey, encodeStoredReference, storedTextKeySql } from "./stored-values";
 
 type Options = { readonly requireReference?: boolean };
 function predicate(idSql: string, options: Options): string {
@@ -30,4 +32,45 @@ export function createReplicaResourceFactReader(
   _query: (sql: string) => Promise<readonly Record<string, unknown>[]>
 ) {
   return async (idSql: string, options: Options = {}) => predicate(idSql, options);
+}
+
+/** 只沿已有反向引用找显示名，不为大文件提醒扫描全库正文或传输本机路径。 */
+export async function replicaResourceLabel(
+  id: string,
+  query: (sql: string) => Promise<Record<string, unknown>[]>
+): Promise<string | undefined> {
+  const reference = `tau-resource:${id}`;
+  const target = referenceKey(resourceValueReference(reference).target);
+  const owners = await query(`SELECT owner_key FROM replica_reference_index
+    WHERE target_key='${target.replaceAll("'", "''")}' LIMIT 12`);
+  if (!owners.length) return;
+  const basis = await queryReplicaReferenceBasis(query);
+  if (!basis) return;
+  for (const row of owners) {
+    const [table, key, birth] = JSON.parse(String(row.owner_key));
+    if (
+      !["video_notes", "audio_note_sources", "pdfs", "ebooks", "content_document_states"].includes(
+        table
+      )
+    )
+      continue;
+    const owner = encodeStoredReference(readReference({ table, key, birth }), basis);
+    const [identity] = await query(
+      `SELECT local_key FROM replica_identity WHERE row_key=X'${owner.toString("hex")}'`
+    );
+    if (!identity?.local_key) continue;
+    const [local] = decodeStoredKey(identity.local_key);
+    if (local?.kind !== "integer" || !/^\d+$/.test(local.value)) continue;
+    const sql =
+      table === "content_document_states"
+        ? `SELECT coalesce(json_extract(node.value,'$.fileName'),json_extract(node.value,'$.title')) AS label
+         FROM content_snapshots c, json_tree(c.content) node WHERE c.id=${local.value}
+         AND node.type='object' AND (json_extract(node.value,'$.filePath')='${reference}' OR json_extract(node.value,'$.src')='${reference}') LIMIT 1`
+        : table === "pdfs" || table === "ebooks"
+          ? `SELECT coalesce(nullif(file_name,''),title) AS label FROM ${table} WHERE id=${local.value} AND file_path='${reference}'`
+          : `SELECT title AS label FROM ${table} WHERE id=${local.value} AND json_extract(meta_info,'$.filePath')='${reference}'`;
+    const label = (await query(sql))[0]?.label;
+    if (typeof label === "string" && label.trim())
+      return label.split(/[\\/]/).at(-1)?.slice(0, 180);
+  }
 }

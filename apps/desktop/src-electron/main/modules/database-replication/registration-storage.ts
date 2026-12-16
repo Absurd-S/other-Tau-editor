@@ -17,5 +17,8 @@ const port: ReplicaRegistrationPort = {
   compare: async (key, expected, value) =>
     localSecrets.compare(workspace, owner, key, expected, value),
 };
-export const desktopReplicaRegistrations = new ReplicaRegistrations(port);
+export const desktopReplicaRegistrations = new ReplicaRegistrations(port, async () => {
+  const { default: settings } = await import("../user-setting");
+  return (await settings.getSettingSnapshot()).sync?.largeFileThresholdMB;
+});
 export const desktopReplicaPairings = new ReplicaLibraryPairings(port);
