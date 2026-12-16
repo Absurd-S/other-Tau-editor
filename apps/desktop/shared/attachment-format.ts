@@ -1,5 +1,7 @@
 import { resourceMimeFromBytes } from "@tau/collaboration";
 
+export const markdownExtensions: readonly string[] = ["md", "markdown"];
+
 const documentTypes = [
   "pdf",
   "doc",
@@ -16,6 +18,7 @@ const imageExtensions = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]);
 
 export function notebookResourceType(fileName: string) {
   const extension = /\.([a-z0-9]+)$/i.exec(fileName.trim())?.[1].toLowerCase() ?? "";
+  if (markdownExtensions.includes(extension)) return "md";
   if (imageExtensions.has(extension)) return "image";
   return (
     mediaKindForExtension(extension) ?? documentTypes.find(type => type === extension) ?? "other"
@@ -26,7 +29,7 @@ export function notebookResourceType(fileName: string) {
 export function notebookFileName(name: string, type?: string) {
   if (!type || !documentTypes.some(extension => extension === type)) return name;
   const title = name.trim().replace(/\.(bin|tmp)$/i, "");
-  return title.toLowerCase().endsWith(`.${type}`) ? title : `${title}.${type}`;
+  return notebookResourceType(title) === type ? title : `${title}.${type}`;
 }
 
 const audioExtensions = new Set(["mp3", "wav", "m4a", "ogg", "flac", "aac", "wma", "opus", "oga"]);
@@ -71,8 +74,7 @@ const families = {
   transport: ["ts"],
   text: [
     "txt",
-    "md",
-    "markdown",
+    ...markdownExtensions,
     "csv",
     "tsv",
     "json",

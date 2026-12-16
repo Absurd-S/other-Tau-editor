@@ -223,7 +223,7 @@
   "generate.noResources": "还没有处理完成的资料，等资料转换、索引好再来生成",
   "resource.uploading": "上传中…",
   "resource.uploadDrop": "点击或拖入文件",
-  "resource.formats": "PDF、Office、Markdown、音视频、图片",
+  "resource.formats": "PDF、Office、Markdown（.md / .markdown）、音视频、图片",
   "resource.processing": "已加入资料，正在后台转换与索引",
   "resource.clipped": "剪藏完成",
   "resource.indexing": "已加入资料，正在后台索引",

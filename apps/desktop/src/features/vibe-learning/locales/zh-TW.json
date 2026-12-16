@@ -223,7 +223,7 @@
   "generate.noResources": "還沒有處理完成的資料，請等資料轉換及索引完成後再產生",
   "resource.uploading": "上傳中…",
   "resource.uploadDrop": "點擊或拖入檔案",
-  "resource.formats": "PDF、Office、Markdown、影音、圖片",
+  "resource.formats": "PDF、Office、Markdown（.md / .markdown）、影音、圖片",
   "resource.processing": "已加入資料，正在背景轉換與索引",
   "resource.clipped": "擷取完成",
   "resource.indexing": "已加入資料，正在背景索引",

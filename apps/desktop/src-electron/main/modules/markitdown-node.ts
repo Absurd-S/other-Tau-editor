@@ -9,6 +9,7 @@
 
 import { promises as fs } from "fs";
 import path from "path";
+import { markdownExtensions } from "../../../shared/attachment-format";
 import { inspectAttachment } from "../services/library-storage/attachment-inspection";
 import TurndownService from "turndown";
 import type { PiSingleShotRequest } from "@/types/pi-llm";
@@ -45,8 +46,7 @@ const turndownService = new TurndownService({
 /** 纯文本类扩展名（直接读取，不做转换；CSV 交给 anydoc） */
 const PLAIN_TEXT_EXTENSIONS = [
   ".txt",
-  ".md",
-  ".markdown",
+  ...markdownExtensions.map(ext => `.${ext}`),
   ".tsv",
   ".json",
   ".xml",
@@ -197,10 +197,12 @@ export async function convertDocumentToMarkdown(
       markdown = await toMarkdown(filePath);
     }
 
-    markdown = markdown.trim();
-    if (!markdown) {
+    const trimmed = markdown.trim();
+    if (!trimmed) {
       return fail("文档内容为空或无法提取文本");
     }
+    // Markdown 首行的缩进可能是代码块的一部分。
+    if (!markdownExtensions.includes(format.extension)) markdown = trimmed;
 
     return {
       success: true,

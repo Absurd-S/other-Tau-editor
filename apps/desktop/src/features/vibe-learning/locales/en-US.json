@@ -223,7 +223,7 @@
   "generate.noResources": "Wait for resources to finish conversion and indexing before generating",
   "resource.uploading": "Uploading…",
   "resource.uploadDrop": "Click or drop files here",
-  "resource.formats": "PDF, Office, Markdown, audio, video and images",
+  "resource.formats": "PDF, Office, Markdown (.md / .markdown), audio, video and images",
   "resource.processing": "Added to resources. Conversion and indexing continue in the background.",
   "resource.clipped": "Web page clipped",
   "resource.indexing": "Added to resources. Indexing continues in the background.",

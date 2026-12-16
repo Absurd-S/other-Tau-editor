@@ -98,6 +98,8 @@ function convertStoredFile(
 // 受管原件统一落为 .bin，曾导致 Notebook 在解析前拒绝全部文档。
 it.each([
   ["pdf", "改名后的资料", textPdf(), "Notebook text"],
+  ["md", "讲义.MD", "\ufeff    print(1)\n\n# 示例", "    print(1)\n\n# 示例"],
+  ["md", "讲义.markdown", "    # 代码示例\n", "    # 代码示例"],
   ["html", "网页.html", "<h1>正文</h1>", "# 正文"],
   ["other", "清单.csv", "name,age\nAlice,30", "| Alice | 30 |"],
 ])(

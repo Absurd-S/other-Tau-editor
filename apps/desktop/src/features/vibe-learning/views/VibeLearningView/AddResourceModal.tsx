@@ -58,13 +58,18 @@ import {
 } from "@/services/material-action-scope";
 import { useDatabaseConnectionId } from "@/hooks/useDatabaseCommands";
 import type { Pdf } from "@/types";
-import { notebookResourceType } from "../../../../../shared/attachment-format";
+import { markdownExtensions, notebookResourceType } from "../../../../../shared/attachment-format";
 import type { VLResource, NoteSourceMeta } from "@/types/vibe-learning";
 import { parsePdfResourceMeta, serializePdfResourceMeta } from "./stage/viewers/pdfResourceBridge";
 const t = notebookTranslator.t;
 
-const ACCEPTED_UPLOAD_TYPES =
-  ".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.md,.html,.mp3,.wav,.m4a,.ogg,.flac,.aac,.mp4,.webm,.mov,.avi,.mkv,.jpg,.jpeg,.png,.gif,.webp,.bmp";
+const ACCEPTED_UPLOAD_TYPES = [
+  ".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.html",
+  ...markdownExtensions.map(ext => `.${ext}`),
+  "text/markdown",
+  ".mp3,.wav,.m4a,.ogg,.flac,.aac,.mp4,.webm,.mov,.avi,.mkv",
+  ".jpg,.jpeg,.png,.gif,.webp,.bmp",
+].join(",");
 
 interface AddResourceModalProps {
   open: boolean;

@@ -100,7 +100,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
-async function upload(read: () => Promise<ArrayBuffer>) {
+async function uploadFiles(files: File[]) {
   await act(async () =>
     root.render(
       <AddResourceModal
@@ -114,11 +114,26 @@ async function upload(read: () => Promise<ArrayBuffer>) {
   );
   const input = document.querySelector<HTMLInputElement>('input[type="file"]');
   if (!input) throw new Error("文件输入未就绪");
-  const file = new File(["pdf"], "paper.pdf", { type: "application/pdf" });
-  Object.defineProperty(file, "arrayBuffer", { value: read });
-  Object.defineProperty(input, "files", { value: [file] });
+  Object.defineProperty(input, "files", { value: files });
   await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
 }
+
+async function upload(read: () => Promise<ArrayBuffer>) {
+  const file = new File(["pdf"], "paper.pdf", { type: "application/pdf" });
+  Object.defineProperty(file, "arrayBuffer", { value: read });
+  await uploadFiles([file]);
+}
+
+it("批量上传缺少 MIME 类型的 Markdown 文件时，保留原名并识别为 Markdown 资料", async () => {
+  const names = ["笔记.md", "README.MD", "章节.v2.markdown"];
+  const files = names.map(name => new File(["# 标题\n\n正文"], name));
+  boundary.upload.mockImplementation(async (file: File) => `/library/resources/${file.name}`);
+  await uploadFiles(files);
+  const created = resources.map(({ params }) => params);
+  for (const name of names) {
+    expect(created).toContainEqual(expect.objectContaining({ name, resourceType: "md" }));
+  }
+});
 
 it("上传 PDF 和创建 Notebook 资料使用同一库代次及文件上下文", async () => {
   await upload(async () => new Uint8Array([1, 2, 3]).buffer);
