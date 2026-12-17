@@ -3,6 +3,7 @@ import { useBoard } from "../../../hooks/useBoard";
 import { PointUtil } from "../../../utils";
 import { rotatePoint } from "../../../utils/tilt";
 import { useMemoizedFn } from "ahooks";
+import { BOARD_TO_CONTAINER } from "../../../constants/map";
 import { TextBoxPadding } from "../../../constants/text-style";
 
 interface UseHandlePointerProps {
@@ -54,6 +55,12 @@ const useHandlePointer = ({
     const isHitPadding = isInPadding(offset.offsetX, offset.offsetY);
     if (!isSelected && !isHitPadding) {
       e.stopPropagation();
+      return;
+    }
+    // 内边距也在编辑器内，阻止原生聚焦，避免选中后编辑器变为 inert 时丢失键盘焦点。
+    if (isHitPadding && e.button === 0) {
+      e.preventDefault();
+      BOARD_TO_CONTAINER.get(board)?.focus({ preventScroll: true });
     }
   });
 

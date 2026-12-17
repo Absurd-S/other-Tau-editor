@@ -40,11 +40,19 @@ try {
         ])
       )
     );
+  const stored = await page.evaluate(() =>
+    Object.fromEntries(
+      window.measurement.model.read().pages[0].children.map(node => [node.id, node.geometry])
+    )
+  );
   // 事故回归：文档只存初始小宽度，重新进入后必须直接恢复内容尺寸，不能靠选中后逐像素增长。
   const settled = async () => {
-    await page.evaluate(
-      () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-    );
+    await page.waitForFunction(({ mind, text }) => {
+      const api = window.measurementApi;
+      return (
+        api.getElement("mind").width !== mind.width && api.getElement("text").width !== text.width
+      );
+    }, stored);
     const first = await read();
     assert.ok(first.mind.width > 100, "脑图首次挂载未按内容恢复宽度");
     assert.ok(first.text.width > 100, "普通文本在非编辑状态未恢复宽度");
@@ -55,11 +63,6 @@ try {
     return first;
   };
   const initial = await settled();
-  const stored = await page.evaluate(() =>
-    Object.fromEntries(
-      window.measurement.model.read().pages[0].children.map(node => [node.id, node.geometry])
-    )
-  );
   assert.equal(initial.fixed.width, stored.fixed.width, "手动设置的宽度被自动测量覆盖");
   assert.equal(initial.fixed.height, stored.fixed.height, "手动设置的高度被自动测量覆盖");
   assert.equal(initial.auto.width, stored.auto.width, "自适应高度改变了固定宽度");
@@ -132,6 +135,24 @@ try {
     for (let frame = 0; frame < 12; frame++) await new Promise(requestAnimationFrame);
   });
   assert.deepEqual(await read(), short, "屏幕缩放污染了画布中的文字尺寸");
+
+  // 内容框选中后编辑器会失焦，首次点击内边距就应能用 Delete 删除该框。
+  await page.locator("#rich-text-container-text").click({ position: { x: 4, y: 16 } });
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.measurementApi.selection.selectedElements.map(node => node.id)
+    ),
+    ["text"],
+    "点击内容框内边距未选中元素"
+  );
+  await page.keyboard.press("Delete");
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.measurement.model.read().pages[0].children.map(node => node.id)
+    ),
+    Object.keys(stored).filter(id => id !== "text"),
+    "首次选中内容框后 Delete 应只删除该框"
+  );
   assert.deepEqual(errors, []);
   console.log("白板文字重新进入、Activity 恢复与稳定尺寸回归通过", initial);
 } finally {
