@@ -144,14 +144,22 @@ function observedProfileHistory(observation: MainReplicaRegistrationObservation)
   };
 }
 
-export async function describeMobileReplicaLibrary(input: ObservationInput) {
-  const observation = await observeMobileReplicaRegistration(input);
-  const inspected = await inspectMainReplicaRegistrationObservation(
+export function inspectMobileReplicaRegistration(
+  observation: MainReplicaRegistrationObservation,
+  registrations: ReplicaRegistrations,
+  policies?: (catalog: readonly TableDefinition[]) => Readonly<Record<string, TablePolicy>>
+) {
+  return inspectMainReplicaRegistrationObservation(
     observation,
-    mobileReplicaRegistrations,
-    undefined,
+    registrations,
+    policies,
     observedProfileHistory(observation)
   );
+}
+
+export async function describeMobileReplicaLibrary(input: ObservationInput) {
+  const observation = await observeMobileReplicaRegistration(input);
+  const inspected = await inspectMobileReplicaRegistration(observation, mobileReplicaRegistrations);
   input.check();
   assertContentWriteContext(input.context);
   if (!inspected?.initialized || inspected.registration.phase !== "active")
@@ -768,11 +776,10 @@ export async function prepareMobileReplicaLibrary(input: {
     input.check
   );
   const observation = await observe();
-  await inspectMainReplicaRegistrationObservation(
+  await inspectMobileReplicaRegistration(
     observation,
     input.registrations ?? mobileReplicaRegistrations,
-    input.policies,
-    observedProfileHistory(observation)
+    input.policies
   );
   return { candidate, registration };
 }
@@ -804,12 +811,7 @@ export async function installMobileReplicaLibrary(
   const observe = () =>
     observeReplicaCandidate(prepared.candidate, { ...input, check }, "replica_library_observe");
   const observed = await observe();
-  const inspected = await inspectMainReplicaRegistrationObservation(
-    observed,
-    registrations,
-    input.policies,
-    observedProfileHistory(observed)
-  );
+  const inspected = await inspectMobileReplicaRegistration(observed, registrations, input.policies);
   if (!inspected) throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选缺少原登记");
   await current();
   const configuration = captureConfiguration(
@@ -971,12 +973,7 @@ export async function publishMobileReplicaLibrary(
   };
   // 发布重试只观察原目标，不能重新准备或安装已迁出的候选。
   const observed = await observe();
-  const inspected = await inspectMainReplicaRegistrationObservation(
-    observed,
-    registrations,
-    input.policies,
-    observedProfileHistory(observed)
-  );
+  const inspected = await inspectMobileReplicaRegistration(observed, registrations, input.policies);
   if (!inspected || !inspected.initialized)
     throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选基线未就绪，禁止发布");
   let registration = inspected.registration;
@@ -1005,12 +1002,7 @@ export async function publishMobileReplicaLibrary(
   if (published.database !== candidate.name || published.generation !== candidate.id)
     throw new Error("REPLICA_REPLY_INVALID: 正式资料库发布回执无效");
   const confirmed = await observe();
-  const verified = await inspectMainReplicaRegistrationObservation(
-    confirmed,
-    registrations,
-    input.policies,
-    observedProfileHistory(confirmed)
-  );
+  const verified = await inspectMobileReplicaRegistration(confirmed, registrations, input.policies);
   if (!confirmed.published || !verified?.initialized)
     throw new Error("REPLICA_PUBLICATION_PENDING: 正式资料库尚未确认，固定目标保留");
   assertObservedMainReplicaRegistration(confirmed, {
@@ -1049,11 +1041,10 @@ export async function restoreMobileReplicaRegistration(input: {
     transport: input.transport,
     check,
   });
-  const inspected = await inspectMainReplicaRegistrationObservation(
+  const inspected = await inspectMobileReplicaRegistration(
     observation,
     input.registrations,
-    input.policies,
-    observedProfileHistory(observation)
+    input.policies
   );
   check();
   if (!inspected) return;

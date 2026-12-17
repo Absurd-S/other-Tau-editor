@@ -4,7 +4,6 @@ import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
 import { DocumentNodeError } from "@tau/plugins/content";
 import { ReplicaActivations } from "@tau/database-replication/main/activation";
 import {
-  inspectMainReplicaRegistrationObservation,
   isReplicaCollectionRequest,
   type MainReplicaControlRequest,
   type MainReplicaControlStatus,
@@ -31,6 +30,7 @@ import {
 } from "./replica-background";
 import {
   type ActivationTrace,
+  inspectMobileReplicaRegistration,
   observeMobileReplicaRegistration,
   prepareMobileReplicaRegistration,
   requestMobileReplicaRegistration,
@@ -229,7 +229,7 @@ async function changeControl(
         });
         saved = await registrations.readGeneration(input.context.generation);
         if (!saved) throw conflict();
-        const inspected = await inspectMainReplicaRegistrationObservation(
+        const inspected = await inspectMobileReplicaRegistration(
           observation,
           registrations,
           input.policies
@@ -237,7 +237,7 @@ async function changeControl(
         check();
         if (!inspected) throw conflict();
         const admitted = await prepareMobileReplicaRegistration({ ...input, check });
-        const confirmed = await inspectMainReplicaRegistrationObservation(
+        const confirmed = await inspectMobileReplicaRegistration(
           admitted,
           registrations,
           input.policies

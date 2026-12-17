@@ -1,6 +1,11 @@
 import { it, expect, vi } from "vitest";
+import { resolveReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaRegistrations } from "@tau/database-replication/registration";
+import { bytesHash } from "@tau/database-replication/transport";
+import { compileReplicationProfile, replicaMetadataPolicies } from "@tau/db-schema/replication";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { setMobileReplicaControl } from "../replica-control";
+import type { NativeRegistrationObservation } from "../replica-registration";
 import { setActiveDatabase } from "../database-runtime";
 
 it("批注正文异常能定位到笔记和子节点，日志不包含正文", async () => {
@@ -48,6 +53,96 @@ it("批注正文异常能定位到笔记和子节点，日志不包含正文", a
     expect(JSON.stringify(log.mock.calls)).not.toContain("private-sample");
   } finally {
     log.mockRestore();
+    setActiveDatabase("");
+  }
+});
+
+it("升级后手动恢复核验原身份和升级路径，失败保持暂停并可重试", async () => {
+  const records = new Map<string, string>();
+  const registrations = new ReplicaRegistrations({
+    read: async key => records.get(key),
+    compare: async (key, expected, value) => {
+      if (records.get(key) !== expected) return false;
+      records.set(key, value);
+      return true;
+    },
+  });
+  const scope = { sourceId: "source", generation: "generation" };
+  // 旧库升级后安全登记仍绑定初始规则，只有主库记录了后续升级。
+  const original = { schemaRevision: SCHEMA_REVISION - 1, profile: "a".repeat(64) };
+  const initial = await registrations.request(
+    {
+      ...scope,
+      schemaRevision: original.schemaRevision,
+      profileHash: original.profile,
+      hasReplicaMaterial: false,
+    },
+    { initialization: "create", providerId: "local" }
+  );
+  const paused = await registrations.update(initial, { phase: "active", enabled: false });
+  const { actor, epoch, providerId, intentId } = paused;
+  const catalog = ["notes", ...Object.keys(replicaMetadataPolicies)].map(name => ({
+    name,
+    sql: `CREATE TABLE ${name}(id TEXT PRIMARY KEY NOT NULL)`,
+    columns: [{ name: "id", type: "TEXT", pk: 1, notnull: 1, dflt_value: null }],
+    indexOrigins: [],
+    indexes: [],
+    triggers: [],
+    foreign: [],
+  }));
+  const profile = await compileReplicationProfile(
+    resolveReplicationCatalog(catalog),
+    replicaMetadataPolicies,
+    async bytes => bytesHash(bytes)
+  );
+  const observation = {
+    ...scope,
+    schemaRevision: SCHEMA_REVISION,
+    hasReplicaMaterial: true,
+    catalog,
+    state: { sourceId: scope.sourceId, actor, epoch, profileHash: profile.hash },
+    profilePath: JSON.stringify({
+      version: 1,
+      ...scope,
+      actor,
+      epoch,
+      steps: [original, { schemaRevision: SCHEMA_REVISION, profile: profile.hash }],
+    }),
+  } satisfies NativeRegistrationObservation;
+  const resume = (
+    observed: NativeRegistrationObservation,
+    prepared: NativeRegistrationObservation = observation
+  ) =>
+    setMobileReplicaControl({
+      context: { database: "library", generation: scope.generation, version: 0 },
+      check: () => undefined,
+      registrations,
+      request: { enabled: true, providerId, intentId },
+      policies: () => ({}),
+      transport: async <T>(command: string) => {
+        if (command === "replica_registration_observe") return observed as T;
+        if (command === "replica_registration_prepare") return prepared as T;
+        throw new Error(command);
+      },
+    });
+  setActiveDatabase("library");
+  try {
+    await expect(
+      resume({ ...observation, state: { ...observation.state, actor: "other" } })
+    ).rejects.toThrow("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
+    await expect(resume(observation, { ...observation, profilePath: undefined })).rejects.toThrow(
+      "REPLICA_PROFILE_PATH_INVALID"
+    );
+    expect(await registrations.read(scope)).toEqual(paused);
+    await resume(observation);
+    expect(await registrations.read(scope)).toMatchObject({
+      enabled: true,
+      actor,
+      epoch,
+      profileHash: original.profile,
+      schemaRevision: original.schemaRevision,
+    });
+  } finally {
     setActiveDatabase("");
   }
 });
