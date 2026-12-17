@@ -198,7 +198,7 @@
     "juice": "^11.0.3",
     "katex": "^0.16.8",
     "lodash": "^4.17.21",
-    "lucide-react": "^0.399.0",
+    "lucide-react": "^0.468.0",
     "markdown-table": "^3.0.4",
     "mathjax-full": "^3.2.2",
     "mathml-to-latex": "^1.4.1",

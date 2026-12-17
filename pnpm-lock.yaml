@@ -820,8 +820,8 @@ importers:
         specifier: ^4.17.21
         version: 4.18.1
       lucide-react:
-        specifier: ^0.399.0
-        version: 0.399.0(react@19.2.0)
+        specifier: ^0.468.0
+        version: 0.468.0(react@19.2.0)
       markdown-table:
         specifier: ^3.0.4
         version: 3.0.4
