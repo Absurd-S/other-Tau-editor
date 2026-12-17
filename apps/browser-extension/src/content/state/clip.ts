@@ -5,6 +5,7 @@
  */
 import {
   COMPANION_METHODS,
+  randomHex,
   type ClipArchiveRecord,
   type ClipEngine,
   type ClipEventNotification,
@@ -16,7 +17,9 @@ import {
   type ClipUploadImageParams,
   type ClipUploadImageResult,
 } from "@tau/shared/browser-companion";
+import { actionsTranslator } from "../actions.i18n";
 import { clipTranslator } from "../clip.i18n";
+import { copyMarkdown } from "../../shared/annotations-export";
 import { pageKeyOf } from "../../shared/messages";
 import { hostSupportsMethod, isUnsupportedMethodError } from "../../shared/compat";
 import { storageGet } from "../../shared/chrome-storage";
@@ -182,9 +185,12 @@ export class PageClip {
   }
 
   async copyMarkdown(copiedToast: string): Promise<void> {
-    const md = extractQuickMarkdown(document, this.customRoot);
-    await navigator.clipboard.writeText(md);
-    showToast(copiedToast);
+    try {
+      await copyMarkdown(extractQuickMarkdown(document, this.customRoot));
+      showToast(copiedToast);
+    } catch {
+      showToast(actionsTranslator.t("toast.copyFailed"));
+    }
   }
 
   async submit(options: ClipSubmitOptions): Promise<ClipStartResult | null> {
@@ -197,7 +203,7 @@ export class PageClip {
     )
       return null;
     const contextId = state.clip.targets.contextId;
-    const taskId = crypto.randomUUID();
+    const taskId = randomHex();
     this.activeTaskId = taskId;
     this.terminalTaskId = null;
     const controller = new AbortController();
