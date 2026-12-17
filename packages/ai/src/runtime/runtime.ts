@@ -300,6 +300,10 @@ export class AiRuntime {
     await record.result;
   }
 
+  get hasActiveRuns(): boolean {
+    return this.active.size > 0 || this.generations.size > 0;
+  }
+
   async waitForIdle(ref?: AiSessionRef): Promise<void> {
     await Promise.all(
       [...this.records.values()]
@@ -453,7 +457,7 @@ export class AiRuntime {
         validateGenerationLimits(request);
         if (!request.messages.length || request.messages.at(-1)?.role !== "user")
           throw new AiError("AI_SESSION_INVALID", "单次生成必须以用户消息结束");
-        const ref = { databaseName: request.databaseName, sessionId: request.requestId };
+        const ref = { databaseName: request.databaseName };
         release = await this.options.store.beginRun(ref, request.requestId);
         model = await this.options.resolveModel(request.model, ref, request.expectedModelRevision);
         const resolvedModel = model;

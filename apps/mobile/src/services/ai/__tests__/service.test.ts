@@ -8,6 +8,8 @@ import {
   type SessionEntry,
 } from "@tau/ai/session";
 import { createMobileAiService, type MobileAiOptions, type MobileAiService } from "../service";
+import { aiErrorDetail } from "../diagnostics";
+import { bindMobileAiLifecycle, trackAiSubmission } from "../lifecycle";
 import * as native from "../native";
 import { scriptedFetch } from "../../../../validation/ai/fixtures";
 import { createMobilePluginAI } from "../../../app/plugins/ai";
@@ -100,7 +102,11 @@ beforeEach(() => {
   }));
   vi.mocked(native.assertLibrary).mockImplementation(async lease => lease);
   vi.mocked(native.releaseLibrary).mockResolvedValue(undefined);
-  vi.mocked(native.setRunActive).mockResolvedValue(undefined);
+  // 原生层对声明了会话的运行会先查库，单发请求没有对应的会话行。
+  vi.mocked(native.setRunActive).mockImplementation(async (_lease, _id, active, sessionId) => {
+    if (active && sessionId !== undefined && !records.has(sessionId))
+      throw "AI_SESSION_NOT_FOUND:会话不存在";
+  });
   vi.mocked(native.createSession).mockImplementation(async (_lease, input) => {
     const record: RecordState = {
       document: parseSessionFile(JSON.stringify(input.header) + "\n"),
@@ -472,6 +478,36 @@ it("冻结模型配置不完整时释放原生上下文，不伪装为已接受�
   );
 });
 
+it("测试连接无需历史会话，服务商拒绝请求时只记录脱敏诊断", async () => {
+  const value = service();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const message = "invalid parameter: private-input Bearer test-credential";
+  vi.mocked(native.createModelFetch).mockResolvedValue({
+    config: structuredClone(config),
+    dispose: async () => undefined,
+    fetch: async () =>
+      new Response(JSON.stringify({ error: { message } }), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      }),
+  });
+  try {
+    const result = await value.models.verify(ref.databaseName, request("").model);
+    expect(result.ok).toBe(false);
+    const detail = aiErrorDetail(result.error?.message ?? "");
+    expect(detail).toContain("invalid parameter");
+    expect(detail).not.toContain("test-credential");
+    expect(warn).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ status: 400, kind: "http" })
+    );
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private-input|test-credential/);
+    expect(records.size).toBe(0);
+  } finally {
+    warn.mockRestore();
+  }
+});
+
 it("单次生成透传快照且不创建聊天历史，只持有一次原生运行租约", async () => {
   const value = service();
   await create(value);
@@ -722,6 +758,65 @@ it("工具返回后仍验证原生租约，失效结果不能被当成成功展�
   expect(result.error?.code).toBe("AI_TOOL_OUTCOME_UNKNOWN");
   expect(JSON.stringify(result.messages)).toContain("写入结果未知");
   expect(JSON.stringify(result.messages)).not.toContain("不应显示为成功");
+});
+
+it("首条消息还在保存标题时切后台，仍能启动生成并在回前台后读取回答", async () => {
+  const value = service();
+  const initial = await create(value);
+  const owner = document.implementation.createHTMLDocument();
+  let visibility = "visible";
+  Object.defineProperty(owner, "visibilityState", { get: () => visibility });
+  const unbind = bindMobileAiLifecycle(value, owner);
+  try {
+    const sending = trackAiSubmission(
+      value.sessions.patch(ref, initial.revision, { title: "首条问题" }).then(async titled => {
+        const history = await value.sessions.get(ref);
+        expect(history.revision).toBe(titled.revision);
+        return value.runs.start(request(titled.revision));
+      })
+    );
+    visibility = "hidden";
+    owner.dispatchEvent(new Event("visibilitychange"));
+    expect((await (await sending).result).outcome).toBe("completed");
+    await vi.waitFor(() => expect(native.releaseLibrary).toHaveBeenCalled());
+    visibility = "visible";
+    owner.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(async () => {
+      const restored = await value.sessions.get(ref);
+      expect(restored.messages.at(-1)).toMatchObject({ role: "assistant", content: "回复" });
+    });
+  } finally {
+    unbind();
+  }
+});
+
+it.each(["生成中", "完成后"])("切后台后保留回答，%s回前台不重发", async timing => {
+  const value = service();
+  const initial = await create(value);
+  const api = scriptedFetch("openai-completions", [{ text: "后台完成的回答" }]);
+  let respond!: () => void;
+  const ready = new Promise<void>(resolve => {
+    respond = resolve;
+  });
+  vi.mocked(native.createModelFetch).mockResolvedValue({
+    config: structuredClone(config),
+    dispose: async () => undefined,
+    fetch: async (input, init) => {
+      await ready;
+      init?.signal?.throwIfAborted();
+      return api.fetch(input, init);
+    },
+  });
+  const handle = await value.runs.start(request(initial.revision));
+  const suspended = value.lifecycle.suspend();
+  if (timing === "生成中") await value.lifecycle.resume();
+  respond();
+  expect((await handle.result).outcome).toBe("completed");
+  await suspended;
+  if (timing === "完成后") await value.lifecycle.resume();
+  const restored = await value.sessions.get(ref);
+  expect(restored.messages.at(-1)).toMatchObject({ role: "assistant", content: "后台完成的回答" });
+  expect(api.requests).toHaveLength(1);
 });
 
 it("后台暂停阻止新调用，恢复前台不重放任务", async () => {

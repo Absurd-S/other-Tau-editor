@@ -33,6 +33,12 @@ export interface AiStoredSession {
   revision: string;
 }
 
+/** 单次生成只占用资料库，持久对话还须占用对应会话。 */
+export interface AiRunScope {
+  databaseName: string;
+  sessionId?: string;
+}
+
 export interface AiSessionStore {
   read(ref: AiSessionRef): Promise<AiStoredSession>;
   append(
@@ -41,7 +47,7 @@ export interface AiSessionStore {
     entries: SessionEntry[],
     operationId: string
   ): Promise<AiStoredSession>;
-  beginRun(ref: AiSessionRef, runId: string): Promise<() => Promise<void>>;
+  beginRun(ref: AiRunScope, runId: string): Promise<() => Promise<void>>;
 }
 
 export interface AiResolvedModel {
@@ -112,7 +118,7 @@ export interface AiRuntimeOptions {
   tools: AiToolRegistry;
   resolveModel(
     ref: AiModelRef,
-    session: AiSessionRef,
+    scope: AiRunScope,
     expectedModelRevision?: string
   ): Promise<AiResolvedModel>;
   prepareInput?(

@@ -40,10 +40,7 @@ it("单发保留system并输出中立的流式/最终消息，不创建持久会
   ).toBe(true);
   expect(result.response?.assistant_blocks?.every(block => block.state === "final")).toBe(true);
   expect(store.read().document.entries).toHaveLength(0);
-  expect(begin).toHaveBeenCalledWith(
-    { databaseName: session.databaseName, sessionId: "generation-1" },
-    "generation-1"
-  );
+  expect(begin).toHaveBeenCalledWith({ databaseName: session.databaseName }, "generation-1");
   expect(store.releases()).toBe(1);
 });
 

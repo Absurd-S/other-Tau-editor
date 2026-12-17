@@ -29,6 +29,8 @@
   "error.balanceHint": "Add funds in the provider console and try again.",
   "error.rateTitle": "Too many requests",
   "error.rateHint": "The provider has limited requests. Wait a moment and try again.",
+  "error.timeoutTitle": "Model request timed out",
+  "error.providerTitle": "Model request failed",
   "error.networkTitle": "Network connection failed",
   "error.networkHint": "Check your connection and try again.",
   "error.modelTitle": "Model unavailable",

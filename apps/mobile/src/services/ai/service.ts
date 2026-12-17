@@ -13,6 +13,7 @@ import {
   type AiGenerationRequest,
   type AiResolvedModel,
   type AiRunHandle,
+  type AiRunScope,
   type AiRetryRunRequest,
   type AiRuntimeOptions,
   type AiSessionStore,
@@ -41,6 +42,7 @@ import {
   type AiMcpConnectionOptions,
   type AiMcpServerState,
 } from "@tau/ai/mcp";
+import { reportAiFailure } from "./diagnostics";
 import * as native from "./native";
 
 type NativeContext = Pick<Awaited<ReturnType<typeof native.createModelFetch>>, "fetch" | "dispose">;
@@ -183,8 +185,8 @@ export class MobileAiService {
     this.runtime = new AiRuntime({
       store,
       tools: this.registry,
-      resolveModel: (model, session, expectedModelRevision) =>
-        this.resolveModel(model, session, expectedModelRevision),
+      resolveModel: (model, scope, expectedModelRevision) =>
+        this.resolveModel(model, scope, expectedModelRevision),
       prepareInput: options.prepareInput,
       prepareTools: (request, signal, base) => this.prepareTools(request, signal, base),
       preparePrompt: async (request, signal) => {
@@ -244,7 +246,7 @@ export class MobileAiService {
     },
     get: async (ref: AiSessionRef): Promise<MobileAiSessionSnapshot> => {
       this.assertOpen(ref.databaseName);
-      return this.snapshot(await this.readStored(ref));
+      return this.action(ref.databaseName, async () => this.snapshot(await this.readStored(ref)));
     },
     list: async (databaseName: string, filter: SessionFilter = {}) => {
       this.assertOpen(databaseName);
@@ -304,9 +306,15 @@ export class MobileAiService {
         try {
           this.assertOpen(request.databaseName);
           const handle = await this.runtime.generate(request, onSnapshot);
-          const result = handle.result.finally(() => {
-            this.generations.delete(request.requestId);
-          });
+          const result = handle.result
+            .then(value => {
+              if (value.outcome === "failed" && value.error)
+                reportAiFailure("generate", value.error);
+              return value;
+            })
+            .finally(() => {
+              this.generations.delete(request.requestId);
+            });
           const wrapped = { ...handle, result };
           this.generations.set(request.requestId, {
             databaseName: request.databaseName,
@@ -317,7 +325,9 @@ export class MobileAiService {
           void result.catch(() => undefined);
           return wrapped;
         } catch (error) {
-          throw errorOf(error);
+          const failure = errorOf(error);
+          reportAiFailure("generate", failure);
+          throw failure;
         }
       }),
   };
@@ -457,7 +467,7 @@ export class MobileAiService {
 
   readonly lifecycle = {
     assertExecution: (context: AiToolExecutionContext) => this.assertExecution(context),
-    suspend: () => this.suspend(),
+    suspend: (submissions: Promise<unknown>[] = []) => this.suspend(submissions),
     resume: async () => {
       const intent = ++this.pauseIntent;
       await this.suspendPromise;
@@ -613,9 +623,18 @@ export class MobileAiService {
     return lease;
   }
 
-  private suspend(): Promise<void> {
-    this.pauseIntent++;
-    if (this.disposed) return Promise.reject(new AiError("AI_LIBRARY_CHANGED", "AI 服务已释放"));
+  private async suspend(submissions: Promise<unknown>[]): Promise<void> {
+    const intent = ++this.pauseIntent;
+    if (this.disposed) throw new AiError("AI_LIBRARY_CHANGED", "AI 服务已释放");
+    if (submissions.length) {
+      await Promise.allSettled(submissions);
+      if (this.disposed || intent !== this.pauseIntent) return;
+    }
+    // 等待回复及其持久化时不能阻塞前台恢复，审批和提问还需要用户回来作答。
+    while (this.runtime.hasActiveRuns || this.busy.size) {
+      await Promise.allSettled([this.runtime.waitForIdle(), ...this.actions.keys()]);
+      if (this.disposed || intent !== this.pauseIntent) return;
+    }
     this.paused = true;
     if (this.suspendPromise) return this.suspendPromise;
     const databases = new Set([
@@ -753,10 +772,10 @@ export class MobileAiService {
 
   private async resolveModel(
     ref: AiModelRef,
-    session: AiSessionRef,
+    scope: AiRunScope,
     expectedModelRevision?: string
   ): Promise<AiResolvedModel> {
-    const lease = await this.lease(session.databaseName);
+    const lease = await this.lease(scope.databaseName);
     let context: Awaited<ReturnType<typeof native.createModelFetch>>;
     try {
       context = await native.createModelFetch(
@@ -768,7 +787,7 @@ export class MobileAiService {
     } catch (error) {
       throw errorOf(error);
     }
-    if (this.disposed || this.blocks.has(session.databaseName)) {
+    if (this.disposed || this.blocks.has(scope.databaseName)) {
       await context.dispose();
       throw new AiError("AI_LIBRARY_CHANGED", "模型准备期间库或服务已释放");
     }
@@ -779,9 +798,9 @@ export class MobileAiService {
       await context.dispose();
       throw error;
     }
-    const contexts = this.contexts.get(session.databaseName) ?? new Set<NativeContext>();
+    const contexts = this.contexts.get(scope.databaseName) ?? new Set<NativeContext>();
     contexts.add(context);
-    this.contexts.set(session.databaseName, contexts);
+    this.contexts.set(scope.databaseName, contexts);
     return {
       model: configured.model,
       fetch: context.fetch,

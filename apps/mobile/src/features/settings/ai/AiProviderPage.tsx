@@ -12,6 +12,7 @@ import { PageHeader, PageHeaderTextButton } from "../../../components/PageHeader
 import { toast } from "../../../components/toast";
 import { useEdgeFade } from "../../../hooks/useScrollState";
 import { useNavigator } from "../../../router";
+import { aiErrorDetail } from "../../../services/ai/diagnostics";
 import { LLM_FEATURES, modelLabel } from "../../../services/ai-settings";
 import type { MobileLlmProvider } from "../../../types";
 import { GroupCard, GroupNote, GroupRow, SwitchButton } from "../components/ui";
@@ -143,12 +144,16 @@ export function AiProviderPage(props: { providerId: string; preset?: string }) {
       setTest(
         result.ok
           ? { status: "ok", ms: Math.round(performance.now() - started) }
-          : { status: "error", message: result.error?.message, code: "noReply" }
+          : {
+              status: "error",
+              message: result.error && aiErrorDetail(result.error.message),
+              code: "noReply",
+            }
       );
     } catch (error) {
       setTest({
         status: "error",
-        message: error instanceof Error ? error.message : undefined,
+        message: error instanceof Error ? aiErrorDetail(error.message) : undefined,
         code: "connectionFailed",
       });
     }

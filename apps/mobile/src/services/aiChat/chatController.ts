@@ -10,6 +10,8 @@ import {
 } from "@tau/shared/chat-core";
 import type { AiModelRef } from "@tau/ai/contracts";
 import type { AiApproval, AiQuestion, MobileAiService } from "../ai";
+import { trackAiSubmission } from "../ai/lifecycle";
+import { reportAiFailure } from "../ai/diagnostics";
 import { useChatStore, type ChatState, type ContentChatTarget } from "./chatStore";
 import { getQueryClient } from "../../router/query/PageQueryProvider";
 import { toolSourceOf } from "./tool";
@@ -98,9 +100,9 @@ export async function chatCapabilities(databaseName: string) {
   return (await capabilitiesFor(databaseName)).service;
 }
 
-const toError = (error: unknown) => {
+const reportChatError = (error: unknown, stage: "chat" | "refresh" = "chat") => {
   const record = (error ?? {}) as { code?: unknown; message?: unknown };
-  return {
+  const failure = {
     code: typeof record.code === "string" ? record.code : "AI_RUN_FAILED",
     message:
       typeof record.message === "string" && record.message
@@ -109,6 +111,8 @@ const toError = (error: unknown) => {
           ? error.message
           : "对话失败",
   };
+  reportAiFailure(stage, failure);
+  return failure;
 };
 
 /** 首条消息截前 24 字作为标题，用户改过（titleDirty）后不再覆盖 */
@@ -307,18 +311,14 @@ async function follow(service: MobileAiService, state: ChatState, runId: string)
       revision: result.committedRevision,
       error:
         result.outcome === "failed" || result.outcome === "interrupted"
-          ? toError(result.error)
+          ? reportChatError(result.error)
           : null,
     });
     void invalidateChatLists(state.databaseName);
     const settled = useChatStore.getState().chats[state.sessionId];
     if (settled)
       void refreshChatState(service, settled, () => undefined).catch(error =>
-        console.warn(
-          "[ai-chat] 生成结束后重读对话失败",
-          { databaseName: state.databaseName, sessionId: state.sessionId },
-          error
-        )
+        reportChatError(error, "refresh")
       );
   });
   if (finished) unsubscribe();
@@ -410,7 +410,11 @@ export async function deleteMessage(sessionId: string, index: number) {
 }
 
 /** 发起一次运行：prepare 在运行前改写会话（命名、回退），失败统一落到 error；未给档位时用模型默认 */
-async function runChat(
+function runChat(...args: Parameters<typeof submitChat>) {
+  return trackAiSubmission(submitChat(...args));
+}
+
+async function submitChat(
   sessionId: string,
   message: MessageContent[],
   thinkingLevel: ThinkingLevel | undefined,
@@ -434,7 +438,7 @@ async function runChat(
   } catch (error) {
     const current = useChatStore.getState().chats[sessionId];
     if (current?.databaseName === before.databaseName && !current.runId)
-      useChatStore.getState().patch(sessionId, { error: toError(error) });
+      useChatStore.getState().patch(sessionId, { error: reportChatError(error) });
     return false;
   }
   const { service, toolIds } = capability;
@@ -473,9 +477,11 @@ async function runChat(
     if (current?.databaseName === state.databaseName && current.runId === runId) {
       useChatStore
         .getState()
-        .patch(sessionId, { runId: null, status: "idle", error: toError(error) });
+        .patch(sessionId, { runId: null, status: "idle", error: reportChatError(error) });
       const failed = useChatStore.getState().chats[sessionId];
-      void refreshChatState(service, failed, () => undefined).catch(() => undefined);
+      void refreshChatState(service, failed, () => undefined).catch(error =>
+        reportChatError(error, "refresh")
+      );
     }
     return accepted;
   }

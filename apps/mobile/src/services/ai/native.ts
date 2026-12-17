@@ -184,6 +184,16 @@ export async function createCustomMcpFetch(lease: NativeLibraryLease, serverId: 
   });
   return createContextFetch(contextId);
 }
+// SDK 只会沿 Error.cause 读取底层原因，原生 IPC 拒绝时返回的是字符串。
+async function invokeHttp<T>(command: string, args: Record<string, unknown>): Promise<T> {
+  try {
+    return await invoke<T>(command, args);
+  } catch (error) {
+    if (typeof error === "string") throw new Error(error);
+    throw error;
+  }
+}
+
 function createContextFetch(contextId: string) {
   let disposed = false;
   const active = new Set<string>();
@@ -191,7 +201,7 @@ function createContextFetch(contextId: string) {
     if (disposed) throw new Error("AI_TRANSPORT_FAILED:网络上下文已释放");
     const request = new Request(input, init);
     request.signal.throwIfAborted();
-    const id = await invoke<string>("ai_http_open", {
+    const id = await invokeHttp<string>("ai_http_open", {
       contextId,
       request: {
         url: request.url,
@@ -219,7 +229,7 @@ function createContextFetch(contextId: string) {
             if (done) break;
             for (let offset = 0; offset < value.length; offset += 64 * 1024) {
               request.signal.throwIfAborted();
-              await invoke("ai_http_upload", {
+              await invokeHttp("ai_http_upload", {
                 id,
                 chunk: encode(value.slice(offset, offset + 64 * 1024)),
               });
@@ -228,9 +238,9 @@ function createContextFetch(contextId: string) {
         } finally {
           reader.releaseLock();
         }
-        await invoke("ai_http_upload", { id, chunk: null });
+        await invokeHttp("ai_http_upload", { id, chunk: null });
       }
-      const metadata = await invoke<{
+      const metadata = await invokeHttp<{
         status: number;
         statusText: string;
         headers: [string, string][];
@@ -242,7 +252,7 @@ function createContextFetch(contextId: string) {
             async pull(controller) {
               try {
                 request.signal.throwIfAborted();
-                const bytes = await invoke<string | null>("ai_http_read", { id });
+                const bytes = await invokeHttp<string | null>("ai_http_read", { id });
                 if (bytes === null) {
                   cleanup();
                   active.delete(id);

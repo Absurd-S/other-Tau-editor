@@ -29,6 +29,8 @@
   "error.balanceHint": "到服务商控制台充值后再试。",
   "error.rateTitle": "请求太频繁",
   "error.rateHint": "服务商限流了，稍等片刻再试。",
+  "error.timeoutTitle": "模型请求超时",
+  "error.providerTitle": "模型请求失败",
   "error.networkTitle": "网络连接失败",
   "error.networkHint": "检查网络后重试。",
   "error.modelTitle": "模型不可用",

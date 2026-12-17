@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ModelUsageConfig } from "@tau/ai/models";
 import { useAppContext } from "../../app/AppContext";
+import { trackAiSubmission } from "../../services/ai/lifecycle";
 import { findAssignedModel } from "../../services/ai-settings";
 import {
   createChat,
@@ -118,7 +119,7 @@ export function useChatSession(options: {
     ready,
     loadError: loadError?.message ? loadError : null,
     thinking,
-    send,
+    send: (input: ChatInput | string) => (created ? send(input) : trackAiSubmission(send(input))),
     pickModel,
   };
 }

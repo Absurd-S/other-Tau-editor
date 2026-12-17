@@ -29,6 +29,8 @@
   "error.balanceHint": "請至服務商控制台儲值後再試。",
   "error.rateTitle": "請求過於頻繁",
   "error.rateHint": "服務商已限制請求頻率，請稍後再試。",
+  "error.timeoutTitle": "模型請求逾時",
+  "error.providerTitle": "模型請求失敗",
   "error.networkTitle": "網路連線失敗",
   "error.networkHint": "檢查網路後重試。",
   "error.modelTitle": "模型無法使用",

@@ -48,7 +48,7 @@
 
 构造运行时需要 `AiRuntimeOptions`：
 
-- `store.read / append / beginRun`：读取会话、按 expectedRevision 提交和占用运行租约。append 必须保证 operationId 重试不会重复追加。
+- `store.read / append / beginRun`：读取会话、按 expectedRevision 提交和占用运行租约。单次生成只传 databaseName，持久对话同时传 sessionId，宿主按此校验会话可写性。append 必须保证 operationId 重试不会重复追加。
 - `tools`：AiToolRegistry，运行开始捕获选定定义与执行器。
 - `resolveModel`：返回解析后的 pi Model、绑定当前提供方的 fetch 和 dispose；不由业务请求传入密钥。
 - 可选 `prepareInput / preparePrompt / prepareTools`：宿主附件解析、提示词和本轮辅助工具装配。
@@ -121,7 +121,7 @@ retryLast 使用 AiRetryRunRequest，按末尾用户 entryId 定位，复用问�
 
 内置输入解析支持纯文本与 data URL 内联图片，允许没有文字的纯图片消息。工具执行上下文携带当前模型输入能力，工具结果的 `modelContent` 支持纯文本或多模态文本+图片块。工具图片仅供本轮模型使用，pi v3 历史写入工具的文本摘要（`content`）及轻量元数据，`read_image` 的内联图片参数在持久化副本中以 `data:image` 占位。包含图片的新输入、工具结果、宿主解析结果或恢复上下文要求模型 input 包含 image，不支持时在网络请求与新用户消息落盘前拒绝，不由 SDK 静默丢图。跨端历史投影使用权威 pi 用户消息中的内联图片字节填充展示图片，原 display.path 只保留来源信息。文件、普通 URL、设备路径和其他附件必须由 `prepareInput` 解析成模型输入；服务不会把桌面绝对路径当成手机可用资源，也不因 JSONL 同步自动恢复外部附件。
 
-releaseLibrary 停止并等待该库运行、释放网络上下文与有作用域的注册；prepareMaintenance 忙时拒绝，释放连接与租约但保留工具、Skill 和 MCP 声明，成功返回用于结束本地维护门闩的函数；dispose 释放服务。suspend 停止并等待工作、关闭 MCP 和网络并释放原生租约，保留工具、Skill 和 MCP 声明；resume 解除暂停并恢复尚未连接的远程 MCP，重新取得租约与执行身份，不重放任务或继承旧授权。同一声明的在途连接去重，恢复全部服务后报告失败项；显式 disconnect 或 releaseLibrary 撤销声明，迟到连接只回收、不注册工具。mcp.list 是纯内存观察接口，暂停/释放期间仍可读取断开状态。工厂实例由宿主显式绑定 `bindMobileAiLifecycle`，返回函数可注销监听；惰性单例在首次调用时绑定 document 的 visibilitychange 与 pagehide / pageshow，不创建功能入口。系统立即冻结或杀进程时仍依靠已提交数据与事务恢复，不承诺后台继续运行。
+releaseLibrary 停止并等待该库运行、释放网络上下文与有作用域的注册；prepareMaintenance 忙时拒绝，释放连接与租约但保留工具、Skill 和 MCP 声明，成功返回用于结束本地维护门闩的函数；dispose 释放服务。suspend 等待在途生成与会话写入结束，再关闭 MCP 和网络并释放原生租约，保留工具、Skill 和 MCP 声明；resume 撤销仍在等待的暂停或解除已完成的暂停，恢复尚未连接的远程 MCP，重新取得租约与执行身份，不重放任务或继承旧授权。同一声明的在途连接去重，恢复全部服务后报告失败项；显式 disconnect 或 releaseLibrary 撤销声明，迟到连接只回收、不注册工具。mcp.list 是纯内存观察接口，暂停/释放期间仍可读取断开状态。工厂实例由宿主显式绑定 `bindMobileAiLifecycle`，返回函数可注销监听；惰性单例在首次调用时绑定 document 的 visibilitychange 与 pagehide / pageshow，不创建功能入口。系统立即冻结或杀进程时仍依靠已提交数据与事务恢复，未完成的请求不会自动重发。
 
 ## 模型与传输
 
