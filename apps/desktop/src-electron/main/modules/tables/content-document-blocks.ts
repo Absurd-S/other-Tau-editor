@@ -115,7 +115,13 @@ export class ContentDocumentBlocks {
     return cost;
   }
 
-  static commit(db: Database.Database, contentId: number, value: ContentBlockWrite) {
+  static commit(
+    db: Database.Database,
+    contentId: number,
+    value: ContentBlockWrite,
+    updatedAt = Date.now(),
+    applyRelations = applyContentEntityRelations
+  ) {
     return db.transaction(() => {
       const previous = db
         .prepare(
@@ -298,7 +304,7 @@ export class ContentDocumentBlocks {
           relation.target.kind,
           relation.target.entityId
         );
-      applyContentEntityRelations(
+      applyRelations(
         db,
         before.filter(relation => !newKeys.has(relationKey(relation))),
         after.filter(relation => !oldKeys.has(relationKey(relation)))
@@ -321,7 +327,7 @@ export class ContentDocumentBlocks {
       if (contentChanged)
         db.prepare("UPDATE contents SET count=count+?,update_time=? WHERE id=?").run(
           delta,
-          Date.now(),
+          updatedAt,
           contentId
         );
       db.prepare("UPDATE content_document_block_counts SET rules=? WHERE content_id=?").run(

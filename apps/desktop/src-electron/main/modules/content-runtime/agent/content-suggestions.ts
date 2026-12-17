@@ -3,6 +3,7 @@ import type { ScopedContentEdit, ScopedContentEdits } from "@tau/collaboration";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import {
   SUGGESTION_HISTORY_MS,
+  SUGGESTION_BATCH_SIZE,
   type ContentQuestionRequest,
   type ContentSuggestion,
   type ContentSuggestionBatch,
@@ -149,13 +150,13 @@ export class ContentSuggestionStore {
         const contracts = batch.contracts ? JSON.stringify(batch.contracts) : null;
         metrics.contractBytes = contracts ? Buffer.byteLength(contracts) : 0;
         metrics.contractCount = contracts ? 1 : 0;
-        this.db.transaction(() => {
+        return this.db.transaction(() => {
           // 同一对话对同一正文的新提案替换旧的未处理与已过期改动，避免两轮改法叠在一起
-          this.db
-            .prepare(
-              `UPDATE content_suggestions SET status='superseded',updated_at=? WHERE workspace_id=? AND content_id=? AND conversation_key=? AND kind='edit' AND status IN ('pending','expired') AND proposal_id<>?`
+          const superseded = this.db
+            .prepare<unknown[], { proposal_id: string }>(
+              `UPDATE content_suggestions SET status='superseded',updated_at=? WHERE workspace_id=? AND content_id=? AND conversation_key=? AND kind='edit' AND status IN ('pending','expired') AND proposal_id<>? RETURNING proposal_id`
             )
-            .run(at, workspaceId, contentId, batch.conversationKey, batch.proposalId);
+            .all(at, workspaceId, contentId, batch.conversationKey, batch.proposalId);
           batch.items.forEach((item, sequence) => {
             const parameters = [
               suggestionId(batch.proposalId, sequence),
@@ -183,7 +184,10 @@ export class ContentSuggestionStore {
             metrics.bytes += suggestionPayloadBytes(parameters);
             insert.run(...parameters);
           });
-          this.prune(workspaceId, at);
+          return {
+            superseded: superseded.map(row => row.proposal_id),
+            pruned: this.prune(workspaceId, at),
+          };
         })();
       },
       contentId
@@ -192,7 +196,7 @@ export class ContentSuggestionStore {
 
   createQuestion(workspaceId: string, contentId: number, request: ContentQuestionRequest) {
     const at = Date.now();
-    this.db.transaction(() => {
+    const pruned = this.db.transaction(() => {
       this.db
         .prepare(INSERT)
         .run(
@@ -218,9 +222,9 @@ export class ContentSuggestionStore {
           at,
           at
         );
-      this.prune(workspaceId, at);
+      return this.prune(workspaceId, at);
     })();
-    return suggestionId(request.proposalId, 0);
+    return { id: suggestionId(request.proposalId, 0), pruned };
   }
 
   /** 直接改让出时，剩下的文字转成同一提案里的一条待处理条目（接在已落地文字之后，接受即接着改）。 */
@@ -259,11 +263,13 @@ export class ContentSuggestionStore {
   }
 
   private prune(workspaceId: string, at: number) {
-    this.db
-      .prepare(
-        `DELETE FROM content_suggestions WHERE workspace_id=? AND status NOT IN ('pending','applying') AND updated_at<?`
-      )
-      .run(workspaceId, at - RETENTION_MS);
+    return (
+      this.db
+        .prepare(
+          `DELETE FROM content_suggestions WHERE workspace_id=? AND status NOT IN ('pending','applying') AND updated_at<?`
+        )
+        .run(workspaceId, at - RETENTION_MS).changes > 0
+    );
   }
 
   list(workspaceId: string, query: ContentSuggestionQuery): ContentSuggestion[] {
@@ -282,6 +288,20 @@ export class ContentSuggestionStore {
             | SuggestionRow
             | undefined;
           rows = row ? [row] : [];
+        } else if (query.proposalIds !== undefined) {
+          const ids = query.proposalIds;
+          if (
+            !Array.isArray(ids) ||
+            ids.length > SUGGESTION_BATCH_SIZE ||
+            ids.some(id => typeof id !== "string")
+          )
+            throw new Error("建议批量查询参数无效");
+          if (!ids.length) return [];
+          rows = this.db
+            .prepare(
+              `SELECT ${SUGGESTION_COLUMNS} FROM content_suggestions WHERE workspace_id=? AND proposal_id IN (${ids.map(() => "?").join(",")}) ORDER BY proposal_id, sequence`
+            )
+            .all(workspaceId, ...ids) as SuggestionRow[];
         } else if (query.proposalId) {
           rows = this.db
             .prepare(

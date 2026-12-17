@@ -1,3 +1,4 @@
+import { watchPluginRelay } from "./plugin-relay-lifecycle";
 import type { WebContents } from "electron";
 import type { ImagesRendererRequest, ImagesRendererReply } from "../../../shared/images-renderer";
 interface Host {
@@ -34,20 +35,11 @@ export class PluginImagesRelay {
   private readonly hosts = new Map<number, Host>();
   private readonly sessions = new Map<string, Session>();
   private readonly pending = new Map<string, Pending>();
-  private readonly watched = new WeakSet<WebContents>();
   connect(contents: WebContents, generation: string) {
     this.release(contents.id);
     this.hosts.set(contents.id, { contents, generation });
-    this.watch(contents);
+    watchPluginRelay(contents, this);
     this.onChange?.();
-  }
-  private watch(contents: WebContents) {
-    if (this.watched.has(contents)) return;
-    this.watched.add(contents);
-    const release = () => this.release(contents.id);
-    contents.once("destroyed", release);
-    contents.on("did-navigate", release);
-    contents.on("render-process-gone", release);
   }
   private close(id: string, notifyHost = true) {
     const session = this.sessions.get(id);
@@ -95,7 +87,7 @@ export class PluginImagesRelay {
     request: ImagesRendererRequest
   ): Promise<ImagesRendererReply> {
     if (caller.isDestroyed()) throw new Error("图片调用窗口已关闭");
-    this.watch(caller);
+    watchPluginRelay(caller, this);
     if (this.pending.has(requestId)) throw new Error("图片请求已存在");
     let session = this.sessions.get(request.session);
     if (request.kind === "open") {

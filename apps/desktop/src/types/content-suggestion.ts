@@ -93,11 +93,15 @@ export interface ContentSuggestionsChange {
   databaseName: string;
   contentId: number;
   proposalIds: string[];
+  pruned?: boolean;
 }
+
+export const SUGGESTION_BATCH_SIZE = 64;
 
 export interface ContentSuggestionQuery {
   contentId?: number;
   proposalId?: string;
+  proposalIds?: string[];
   suggestionId?: string;
 }
 

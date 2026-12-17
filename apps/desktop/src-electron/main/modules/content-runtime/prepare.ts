@@ -36,7 +36,8 @@ export async function prepareContent(
   binding: ContentDatabase,
   contentId: number,
   checkScope?: () => void,
-  prepareResources = false
+  prepareResources = false,
+  background = false
 ): Promise<ContentPreparationResult> {
   if (!Number.isSafeInteger(contentId) || contentId <= 0) throw new Error("内容 ID 不合法");
   const trace = activationDiagnostics();
@@ -53,7 +54,6 @@ export async function prepareContent(
   const original = repository.head();
   if (!original) return { status: "deleted", contentId };
   if (repository.shared()) return { status: "shared", contentId };
-  repository.checkpoint();
   let session = runtime.findContent(name.replace(/\.db$/, ""), contentId);
   const assertCurrent = () => {
     check();
@@ -83,6 +83,10 @@ export async function prepareContent(
     )
       throw new Error("正文会话正在关闭或已更换，原输入已保留");
   };
+  const busy = () =>
+    background && session && (session.agentEditCount || runtime.projecting.has(session));
+  if (busy()) return { status: "pending", contentId };
+  repository.checkpoint();
   const borrowed = Boolean(session);
   try {
     if (!session) {
@@ -131,6 +135,7 @@ export async function prepareContent(
     trace?.at("resource-update");
     if (prepareResources)
       await prepareReplicaSessionResources(runtime, session, assertCurrent, true);
+    if (busy()) return { status: "pending", contentId };
     trace?.at("projection");
     await runtime.project(session, assertCurrent);
     assertCurrent();
@@ -153,6 +158,7 @@ export async function prepareContent(
       });
       return { status: "pending", contentId };
     }
+    if (busy()) return { status: "pending", contentId };
     trace?.at("history-reconcile");
     const historyPrepared = await prepareContentHistory(
       runtime,
@@ -234,11 +240,26 @@ export async function prepareContentPage(
     const trace = activationDiagnostics();
     trace?.content(id);
     try {
+      if (options.pendingOnly) {
+        const session = runtime.findContent(binding.name.replace(/\.db$/, ""), id);
+        if (session && (session.agentEditCount || runtime.projecting.has(session))) {
+          results.push({ status: "pending", contentId: id });
+          continue;
+        }
+      }
       const installed = background
         ? await prepareInstalledHistory(runtime, binding, id, check)
         : undefined;
       const result =
-        installed ?? (await prepareContent(runtime, binding, id, check, options.prepareResources));
+        installed ??
+        (await prepareContent(
+          runtime,
+          binding,
+          id,
+          check,
+          options.prepareResources,
+          options.pendingOnly
+        ));
       if (result.status === "pending" || (result.status === "prepared" && result.pending))
         trace?.blockedContent();
       results.push(result);
@@ -307,9 +328,17 @@ export class PendingContentPreparation {
           await setImmediate();
           check();
           const session = this.runtime.findContent(name.replace(/\.db$/, ""), contentId);
-          if (session && !this.runtime.canRecoverInput(session)) continue;
+          if (session && (session.agentEditCount || !this.runtime.canRecoverInput(session)))
+            continue;
           try {
-            const result = await this.runtime.prepareContent({ db, name }, contentId, check);
+            const result = await prepareContent(
+              this.runtime,
+              { db, name },
+              contentId,
+              check,
+              false,
+              true
+            );
             check();
             const current = this.runtime.findContent(name.replace(/\.db$/, ""), contentId);
             if (!current || this.runtime.canRecoverInput(current))

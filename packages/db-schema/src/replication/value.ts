@@ -33,6 +33,15 @@ export function valueReferences(value: FieldValue): readonly ValueReference[] {
 export const MAX_COUNTER = 9223372036854775807n;
 const MIN_INTEGER = -9223372036854775808n;
 const binaryText = new TextDecoder();
+const nativeBuffer = (
+  globalThis as {
+    Buffer?: {
+      from(bytes: Uint8Array): { toString(encoding: "hex"): string };
+      from(text: string, encoding: "hex"): Uint8Array;
+    };
+  }
+).Buffer;
+const invalidHex = /[^0-9a-f]/;
 const isWellFormed = (String.prototype as { isWellFormed?: (this: string) => boolean })
   .isWellFormed;
 const hexDigits = new Int16Array(128).fill(-1);
@@ -40,6 +49,7 @@ for (let index = 0; index < 10; index++) hexDigits[index + 48] = index;
 for (let index = 0; index < 6; index++) hexDigits[index + 97] = index + 10;
 
 function hex(value: Uint8Array): string {
+  if (nativeBuffer && value.byteLength >= 1024) return nativeBuffer.from(value).toString("hex");
   const encoded = new Uint8Array(value.byteLength * 2);
   for (let index = 0; index < value.byteLength; index++) {
     const byte = value[index],
@@ -123,6 +133,11 @@ export function nativeValue(value: SqlValue): null | bigint | number | string | 
       return unicodeText(value.value);
     case "blob": {
       if (value.value.length % 2) throw new Error("SQLite 二进制编码无效");
+      if (nativeBuffer && value.value.length >= 2048) {
+        // Buffer 接受大写并会静默截断非法输入，必须先验证协议的规范小写表示。
+        if (invalidHex.test(value.value)) throw new Error("SQLite 二进制编码无效");
+        return new Uint8Array(nativeBuffer.from(value.value, "hex"));
+      }
       const bytes = new Uint8Array(value.value.length / 2);
       for (let index = 0; index < bytes.length; index++) {
         const high = hexDigits[value.value.charCodeAt(index * 2)] ?? -1,
@@ -170,11 +185,8 @@ export function readSqlValue(input: unknown): SqlValue {
       if (typeof value.value !== "string") throw new Error("SQLite 文本无效");
       return { kind: "text", value: unicodeText(value.value) };
     case "blob":
-      if (typeof value.value !== "string" || value.value.length % 2)
+      if (typeof value.value !== "string" || value.value.length % 2 || invalidHex.test(value.value))
         throw new Error("SQLite 二进制编码无效");
-      for (let index = 0; index < value.value.length; index++)
-        if ((hexDigits[value.value.charCodeAt(index)] ?? -1) < 0)
-          throw new Error("SQLite 二进制编码无效");
       return { kind: "blob", value: value.value };
     default:
       throw new Error("未知 SQLite 值类型");

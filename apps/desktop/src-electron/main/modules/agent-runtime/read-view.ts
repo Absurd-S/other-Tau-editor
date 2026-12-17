@@ -1,12 +1,12 @@
 import {
   SessionManager,
-  parseSessionEntries,
   type AgentSession,
   type AgentSessionEvent,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
   AgentProtocolError,
+  agentJson,
   parseAgentSessionContext,
   sameAgentSessionContext,
 } from "@tau/plugins/agent-protocol";
@@ -26,6 +26,18 @@ export type ReadonlyPiSessionManager = Pick<
   | "getLeafId"
 >;
 
+function isSessionEntry(value: unknown): value is SessionEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entry = value as Record<string, unknown>;
+  return (
+    typeof entry.type === "string" &&
+    entry.type !== "session" &&
+    typeof entry.id === "string" &&
+    typeof entry.timestamp === "string" &&
+    (entry.parentId === null || typeof entry.parentId === "string")
+  );
+}
+
 export function parsePiSessionCheckpoint(value: unknown): PiSessionCheckpoint {
   const input = runtimeRecord(value, "会话投影");
   const history = runtimeRecord(input.history, "会话历史投影");
@@ -35,8 +47,8 @@ export function parsePiSessionCheckpoint(value: unknown): PiSessionCheckpoint {
   const sessionId = runtimeString(input.sessionId, "sessionId");
   if (header.id !== sessionId)
     throw new AgentProtocolError("INVALID_PROJECTION", "会话 header 身份不一致");
-  runtimeString(header.timestamp, "会话 timestamp");
-  runtimeString(header.cwd, "会话 cwd");
+  const timestamp = runtimeString(header.timestamp, "会话 timestamp");
+  const cwd = runtimeString(header.cwd, "会话 cwd");
   if (
     !Array.isArray(history.entries) ||
     typeof history.reset !== "boolean" ||
@@ -76,21 +88,13 @@ export function parsePiSessionCheckpoint(value: unknown): PiSessionCheckpoint {
   )
     throw new AgentProtocolError("INVALID_PROJECTION", "会话运行身份无效");
   const model = input.model === undefined ? undefined : runtimeRecord(input.model, "会话模型");
-  const parsed = parseSessionEntries(
-    [header, ...history.entries].map(entry => JSON.stringify(entry)).join("\n")
-  );
-  const parsedHeader = parsed[0];
-  if (
-    !parsedHeader ||
-    parsedHeader.type !== "session" ||
-    parsed.length !== history.entries.length + 1
-  )
-    throw new AgentProtocolError("INVALID_PROJECTION", "会话投影包含无效原生 entry");
-  const entries = parsed
-    .slice(1)
-    .filter((entry): entry is SessionEntry => entry.type !== "session");
-  if (entries.length !== history.entries.length)
-    throw new AgentProtocolError("INVALID_PROJECTION", "会话投影包含重复 header");
+  // IPC 已交付 JSON 对象。隔离可变字段，复用不可变字符串，避免整份历史往返 JSONL。
+  const entries = history.entries.map((value: unknown): SessionEntry => {
+    const entry = agentJson(value);
+    if (!isSessionEntry(entry))
+      throw new AgentProtocolError("INVALID_PROJECTION", "会话投影包含无效原生 entry");
+    return entry;
+  });
   return {
     sequence: input.sequence,
     context: parseAgentSessionContext(input.context),
@@ -119,7 +123,16 @@ export function parsePiSessionCheckpoint(value: unknown): PiSessionCheckpoint {
     revision: runtimeString(input.revision, "revision"),
     history: {
       reset: history.reset,
-      header: parsedHeader,
+      header: {
+        type: "session",
+        version: header.version,
+        id: sessionId,
+        timestamp,
+        cwd,
+        ...(typeof header.parentSession === "string"
+          ? { parentSession: header.parentSession }
+          : {}),
+      },
       baseSize: history.baseSize,
       baseId: history.baseId,
       entries,

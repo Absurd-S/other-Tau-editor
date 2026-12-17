@@ -2,7 +2,9 @@
  * 对话卡片的审阅状态与文案从主进程建议记录派生。
  */
 
+import { isEqual } from "lodash";
 import type { ContentSuggestion } from "@/types/content-suggestion";
+import type { ContentNode } from "@tau/collaboration";
 import { MAIN_AGENT_NAME } from "@/services/agent-identity";
 
 /** 待用户处理：待接受的改动、待回答的提问、过期待决定（重写 / 忽略）的改动 */
@@ -21,6 +23,35 @@ export const clipText = (text: string, limit = 80) => {
 };
 
 const isWordChar = (char: string | undefined) => Boolean(char && /[A-Za-z0-9_]/.test(char));
+
+// 只有单一文字段可以安全剥离协议包装。跨叶的共同前缀可能已经换了链接或样式。
+function singleRun(nodes: ContentNode[]) {
+  if (nodes.length !== 1) return;
+  const { children, ...block } = nodes[0];
+  if (children?.length !== 1) return;
+  const { text, ...marks } = children[0];
+  if (typeof text === "string" && !marks.children) return { text, block, marks };
+}
+
+export function suggestionDiff({
+  edit,
+  beforeText,
+  afterText,
+}: Pick<ContentSuggestion, "edit" | "beforeText" | "afterText">) {
+  if (edit.kind === "blocks" && (beforeText.includes(":::tau ") || afterText.includes(":::tau "))) {
+    const before = singleRun(edit.expected);
+    const after = singleRun(edit.nodes);
+    if (
+      before &&
+      after &&
+      before.text !== after.text &&
+      isEqual(before.block, after.block) &&
+      isEqual(before.marks, after.marks)
+    )
+      return splitTextChange(before.text, after.text);
+  }
+  return splitTextChange(beforeText, afterText);
+}
 
 /** 改动拆成「共同前缀 / 删掉的 / 新写的 / 共同后缀」；英文按整词切，不把一个单词劈成两半 */
 export function splitTextChange(before: string, after: string) {

@@ -1,3 +1,4 @@
+import { watchPluginRelay } from "./plugin-relay-lifecycle";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { WebContents } from "electron";
@@ -39,7 +40,6 @@ export class PluginEmbeddingsRelay {
   constructor(private readonly validate: (pluginId: string) => Promise<void>) {}
   private readonly hosts = new Map<number, Host>();
   private readonly pending = new Map<string, Pending>();
-  private readonly watched = new WeakSet<WebContents>();
   private readonly listeners = new Set<() => void>();
 
   onProvidersChanged(listener: () => void) {
@@ -59,7 +59,7 @@ export class PluginEmbeddingsRelay {
   connect(contents: WebContents, generation: string, providers: EmbeddingsProviderInfo[]) {
     this.release(contents.id);
     this.hosts.set(contents.id, { contents, generation, providers: toProviderMap(providers) });
-    this.watch(contents);
+    watchPluginRelay(contents, this);
     this.notifyProvidersChanged();
   }
 
@@ -190,15 +190,6 @@ export class PluginEmbeddingsRelay {
     } catch {
       /* 渲染进程退出的竞态不能阻塞本地回收。 */
     }
-  }
-
-  private watch(contents: WebContents) {
-    if (this.watched.has(contents)) return;
-    this.watched.add(contents);
-    const release = () => this.release(contents.id);
-    contents.once("destroyed", release);
-    contents.on("did-navigate", release);
-    contents.on("render-process-gone", release);
   }
 }
 

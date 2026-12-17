@@ -81,10 +81,16 @@ export class ContentSuggestionService {
     ) => AgentPermissionLevel
   ) {}
 
-  private changed(workspaceId: string, contentId: number, proposalIds: Iterable<string>) {
+  private changed(
+    workspaceId: string,
+    contentId: number,
+    proposalIds: Iterable<string>,
+    pruned = false
+  ) {
     broadcastDatabaseChange(CONTENT_SUGGESTIONS_CHANGED, workspaceId, {
       contentId,
       proposalIds: [...new Set(proposalIds)],
+      ...(pruned ? { pruned } : {}),
     });
   }
 
@@ -94,15 +100,15 @@ export class ContentSuggestionService {
 
   create(db: Database.Database, contentId: number, batch: ContentSuggestionBatch) {
     const workspaceId = workspaceOf(db);
-    this.store.create(workspaceId, contentId, batch);
-    this.changed(workspaceId, contentId, [batch.proposalId]);
+    const { superseded, pruned } = this.store.create(workspaceId, contentId, batch);
+    this.changed(workspaceId, contentId, [batch.proposalId, ...superseded], pruned);
     return this.store.list(workspaceId, { proposalId: batch.proposalId });
   }
 
   createQuestion(db: Database.Database, contentId: number, request: ContentQuestionRequest) {
     const workspaceId = workspaceOf(db);
-    const id = this.store.createQuestion(workspaceId, contentId, request);
-    this.changed(workspaceId, contentId, [request.proposalId]);
+    const { id, pruned } = this.store.createQuestion(workspaceId, contentId, request);
+    this.changed(workspaceId, contentId, [request.proposalId], pruned);
     const created = this.store.suggestion(id);
     if (!created) throw new Error("提问记录写入失败");
     return created;

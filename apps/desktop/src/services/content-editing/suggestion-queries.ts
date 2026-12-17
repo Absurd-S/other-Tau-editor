@@ -1,12 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
 import { listAgentPermissions, listContentSuggestions } from "@/commands/content";
-import { bindDatabaseCommands } from "@/services/command-context";
+import { bindDatabaseCommands, getDatabaseConnection } from "@/services/command-context";
 import { isElectron, on } from "@/electron";
 import { queryClient } from "@/queryClient";
 import useSettingStore from "@/stores/useSettingStore";
 import {
   CONTENT_AGENT_PERMISSIONS_CHANGED,
   CONTENT_SUGGESTIONS_CHANGED,
+  SUGGESTION_BATCH_SIZE,
+  type ContentSuggestion,
   type AgentPermissionLevel,
   type ContentAgentPermissionsChange,
   type ContentSuggestionsChange,
@@ -25,9 +27,17 @@ export const suggestionKeys = {
 };
 
 // 显式绑定全局 queryClient：对话工具卡与正文编辑器可能挂在独立渲染根里，不保证在 Provider 下
-// 主进程是建议的唯一来源：任一窗口处理后广播，所有视图按库失效重读
+// 正文列表与定位记录按正文刷新，卡片只重读本次变动的提案。
 on(CONTENT_SUGGESTIONS_CHANGED, (_event, change: ContentSuggestionsChange) => {
-  void queryClient.invalidateQueries({ queryKey: suggestionKeys.root(change.databaseName) });
+  const affected = new Set(change.proposalIds);
+  void queryClient.invalidateQueries({
+    queryKey: suggestionKeys.root(change.databaseName),
+    predicate: ({ queryKey }) =>
+      change.pruned ||
+      (queryKey[2] === "proposal"
+        ? typeof queryKey[3] === "string" && affected.has(queryKey[3])
+        : queryKey[3] === change.contentId),
+  });
 });
 
 const permissionKey = (database: string, contentId: number) =>
@@ -106,6 +116,42 @@ export function useFocusedContentSuggestion(
   );
 }
 
+interface ProposalBatch {
+  ids: Set<string>;
+  result: Promise<Map<string, ContentSuggestion[]>>;
+}
+
+const batches = new Map<string, ProposalBatch>();
+
+// 同一轮挂载共享一次读取；每张卡仍独立缓存，空结果也归还给对应的提案。
+async function readProposal(database: string, proposalId: string) {
+  const connectionId = getDatabaseConnection(database)?.connectionId;
+  const key = JSON.stringify([databaseId(database), connectionId]);
+  let batch = batches.get(key);
+  if (!batch || batch.ids.size >= SUGGESTION_BATCH_SIZE) {
+    const ids = new Set<string>();
+    const commands = bindDatabaseCommands(
+      { listContentSuggestions },
+      { databaseName: database, connectionId }
+    );
+    const result = Promise.resolve().then(async () => {
+      if (batches.get(key)?.ids === ids) batches.delete(key);
+      const items = await commands.listContentSuggestions({ proposalIds: [...ids] });
+      const groups = new Map<string, ContentSuggestion[]>();
+      for (const item of items) {
+        const group = groups.get(item.proposalId);
+        if (group) group.push(item);
+        else groups.set(item.proposalId, [item]);
+      }
+      return groups;
+    });
+    batch = { ids, result };
+    batches.set(key, batch);
+  }
+  batch.ids.add(proposalId);
+  return (await batch.result).get(proposalId) ?? [];
+}
+
 /** 对话卡片用：一次提案的全部条目及其状态。 */
 export function useProposalSuggestions(proposalId: string | undefined, databaseName?: string) {
   const active = useSettingStore(state => state.setting.database.active);
@@ -113,13 +159,10 @@ export function useProposalSuggestions(proposalId: string | undefined, databaseN
   return useQuery(
     {
       queryKey: suggestionKeys.proposal(database, proposalId ?? ""),
-      queryFn: () =>
-        bindDatabaseCommands(
-          { listContentSuggestions },
-          { databaseName: database }
-        ).listContentSuggestions({ proposalId }),
+      queryFn: () => (proposalId ? readProposal(database, proposalId) : []),
       enabled: isElectron && Boolean(proposalId) && Boolean(database),
       staleTime: 30_000,
+      gcTime: 5 * 60_000,
     },
     queryClient
   );

@@ -1,8 +1,10 @@
 import * as Y from "yjs";
-import { prepareNodeResourceUpdate } from "@tau/collaboration";
+import { collectNodeDocumentResources, prepareNodeResourceUpdate } from "@tau/collaboration";
+import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import databaseModule from "../database";
 import type { ContentSessionRuntime } from ".";
 import type { RuntimeSession } from "../collaboration/types";
+import type { CandidateResources } from "./node-references";
 import { isLegacyResourcePreparation } from "./legacy-resources";
 import { prepareLibraryResourceReference } from "./resource-reference";
 
@@ -60,6 +62,32 @@ export async function prepareReplicaSessionResources(
     )
       throw new Error("资源准备期间正文来源已变化，原输入保留");
   };
+  assertCurrent();
+  if (!required) {
+    const references = collectNodeDocumentResources(session.doc);
+    if (!references.length) return;
+    // 已托管资源仍须查清单，远程链接仍走地址校验。没有本机路径时避免为无改动的投影重建正文。
+    const version = session.projectionVersion?.state;
+    if (
+      version !== undefined &&
+      references.every(
+        reference => reference.startsWith(RESOURCE_REFERENCE_PREFIX) || /^https?:/i.test(reference)
+      )
+    ) {
+      let unchanged = true;
+      for (const reference of references) {
+        if (
+          (await prepareReplicaResourceReference(runtime, session, reference, assertCurrent)) !==
+          reference
+        ) {
+          unchanged = false;
+          break;
+        }
+      }
+      assertCurrent();
+      if (unchanged && version === session.projectionVersion?.state) return;
+    }
+  }
   let clearReplacedPaths: ((doc: Y.Doc) => void) | undefined;
   await runtime.contentUpdates().apply(
     session,
@@ -107,7 +135,8 @@ export async function prepareReplicaCandidateResources(
   runtime: Pick<ContentSessionRuntime, "assets">,
   session: RuntimeSession,
   state: Uint8Array,
-  check: () => void
+  check: () => void,
+  resources?: CandidateResources
 ) {
   const source = session.info.source;
   if (
@@ -127,10 +156,23 @@ export async function prepareReplicaCandidateResources(
     )
       throw new Error("资源准备期间正文来源已变化，原输入保留");
   };
+  const prepare = (reference: string, field: string) =>
+    prepareReplicaResourceReference(runtime, session, reference, assertCurrent, field);
+  if (!resources) return prepareNodeResourceUpdate(state, prepare, assertCurrent);
+
+  // 工作线程已遍历可撤销节点。仍核对每个资源，只在引用实际变化时回放正文。
+  const replacements = new Map<string, string>();
+  for (const reference of resources.references) {
+    const next = await prepare(reference, "");
+    if (next !== reference) replacements.set(reference, next);
+  }
+  const banner = resources.banner && (await prepare(resources.banner, "bannerBg"));
+  assertCurrent();
+  if (!replacements.size && banner === resources.banner) return null;
   return prepareNodeResourceUpdate(
     state,
-    (reference, field) =>
-      prepareReplicaResourceReference(runtime, session, reference, assertCurrent, field),
+    async (reference, field) =>
+      field === "bannerBg" ? (banner ?? reference) : (replacements.get(reference) ?? reference),
     assertCurrent
   );
 }

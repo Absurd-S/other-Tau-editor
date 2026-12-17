@@ -3,7 +3,7 @@ import { captureLibraryHistory, LibraryHistory } from "./library-history";
 import { readDocumentHistoryPreview, readDocumentIdentity } from "@tau/collaboration";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { localContentCommands } from "@/commands/contracts/collaboration";
-import * as Y from "yjs";
+import { readEditState } from "../collaboration/edit-state";
 import { applyAwarenessUpdate } from "y-protocols/awareness";
 import {
   memberColor,
@@ -529,7 +529,7 @@ export function registerContentIpc(
     return {
       documentIdentity: { documentId, baselineId, epoch },
       nodeViews,
-      state: Y.encodeStateAsUpdate(session.doc),
+      state: readEditState(session),
       awareness: context.presenceSnapshot(session),
       session: session.info,
       user: {

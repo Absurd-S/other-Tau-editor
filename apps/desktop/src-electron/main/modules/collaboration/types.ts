@@ -34,6 +34,7 @@ export interface RuntimeSession {
   dirty: boolean;
   cacheWriteFailed?: boolean;
   projectionDirty?: boolean;
+  agentEditCount?: number;
   projectionVersion?: ContentProjectionVersion;
   projectedVersion?: ContentProjectionVersion;
   projectionTree?: NodeTree;
@@ -42,7 +43,9 @@ export interface RuntimeSession {
   drainingViews?: Set<string>;
   /** 宿主补丁在应用和广播前先写入协作缓存。 */
   persistNodeUpdate?: (update: Uint8Array, candidate: Y.Doc) => void;
-  retainNodeState?: (candidate: Y.Doc) => void;
+  retainNodeState?: (
+    candidate: import("../content-runtime/node-references").RetainedNodeState
+  ) => void;
 }
 
 export interface ContentProjectionVersion {

@@ -1,3 +1,4 @@
+import { watchPluginRelay } from "./plugin-relay-lifecycle";
 import {
   VideoHostFailure,
   videoHostFailureData,
@@ -43,13 +44,12 @@ export class PluginMediaRelay<
 
   private readonly hosts = new Map<number, Host>();
   private readonly pending = new Map<string, Pending>();
-  private readonly watched = new WeakSet<WebContents>();
   private readonly providerListeners = new Set<() => void>();
 
   connect(contents: WebContents, session: string) {
     this.release(contents.id);
     this.hosts.set(contents.id, { contents, session, state: { ready: false, providers: [] } });
-    this.watch(contents);
+    watchPluginRelay(contents, this);
   }
 
   /** 调用窗口自身是宿主时就地执行，否则交给任一主窗口。 */
@@ -120,15 +120,6 @@ export class PluginMediaRelay<
     }
   }
 
-  private watch(contents: WebContents) {
-    if (this.watched.has(contents)) return;
-    this.watched.add(contents);
-    const release = () => this.release(contents.id);
-    contents.once("destroyed", release);
-    contents.on("did-navigate", release);
-    contents.on("render-process-gone", release);
-  }
-
   release(owner: number, session?: string) {
     const host = this.hosts.get(owner);
     // 过期会话的迟到释放不影响同一窗口重新连接后的宿主。
@@ -163,7 +154,7 @@ export class PluginMediaRelay<
     if (!host || host.contents.isDestroyed())
       return Promise.reject(new VideoHostFailure("hostUnavailable"));
     if (caller?.isDestroyed()) return Promise.reject(new VideoHostFailure("callerClosed"));
-    if (caller) this.watch(caller);
+    if (caller) watchPluginRelay(caller, this);
     if (this.pending.has(requestId))
       return Promise.reject(new VideoHostFailure("requestDuplicate"));
     return new Promise<unknown>((resolve, reject) => {

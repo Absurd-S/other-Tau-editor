@@ -1,3 +1,4 @@
+import { watchPluginRelay } from "./plugin-relay-lifecycle";
 import { randomUUID } from "node:crypto";
 import type { WebContents } from "electron";
 import type { UploadRequest, UploadRendererReply } from "../../../shared/upload-renderer";
@@ -16,22 +17,12 @@ export class PluginUploadRelay {
       reject(error: Error): void;
     }
   >();
-  private readonly watched = new WeakSet<WebContents>();
 
   connect(contents: WebContents, session: string) {
     const previous = this.hosts.get(contents.id);
     if (previous) this.release(contents.id, previous.session);
     this.hosts.set(contents.id, { contents, session });
-    this.watch(contents);
-  }
-
-  private watch(contents: WebContents) {
-    if (this.watched.has(contents)) return;
-    this.watched.add(contents);
-    const release = () => this.release(contents.id);
-    contents.once("destroyed", release);
-    contents.on("did-navigate", release);
-    contents.on("render-process-gone", release);
+    watchPluginRelay(contents, this);
   }
 
   release(owner: number, session?: string) {
@@ -63,7 +54,7 @@ export class PluginUploadRelay {
     if (!host || host.contents.isDestroyed())
       return Promise.reject(new Error("主窗口插件宿主不可用，请打开主窗口后重试"));
     if (caller.isDestroyed()) return Promise.reject(new Error("上传窗口已关闭"));
-    this.watch(caller);
+    watchPluginRelay(caller, this);
     if (this.pending.has(requestId)) return Promise.reject(new Error("上传请求已存在"));
     return new Promise((resolve, reject) => {
       this.pending.set(requestId, {

@@ -12,6 +12,7 @@ export async function upgradeWorkers(onTestFinished: (cleanup: () => void) => vo
     entryPoints: {
       baseline: join(__dirname, "../../main/modules/database-replication/isolated-baseline.ts"),
       background: join(__dirname, "background-worker-fixture.ts"),
+      "content-edit-worker": join(__dirname, "../../main/workers/content-edit.worker.ts"),
       "replica-incremental-worker": join(
         __dirname,
         "../../main/workers/replica-incremental.worker.ts"

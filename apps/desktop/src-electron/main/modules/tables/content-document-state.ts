@@ -30,9 +30,9 @@ function assertComplete(doc: Y.Doc): void {
 }
 
 export class ContentDocumentStateTable {
-  static capture(doc: Y.Doc): ContentDocumentState {
+  static capture(doc: Y.Doc, encoded?: Uint8Array): ContentDocumentState {
     assertComplete(doc);
-    const state = Y.encodeStateAsUpdate(doc);
+    const state = encoded ?? Y.encodeStateAsUpdate(doc);
     if (state.byteLength > NODE_DOCUMENT_MAX_BYTES) throw new Error("正文检查点超过容量限制");
     return { state, hash: digest(state) };
   }

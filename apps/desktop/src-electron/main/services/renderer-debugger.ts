@@ -29,7 +29,10 @@ interface Connection {
 const connections = new WeakMap<DebuggerTarget, Connection>();
 
 /** Media 与 Profiler 共享本进程拥有的连接，不接管 DevTools 或外部调试器。 */
-export function acquireRendererDebugger(contents: DebuggerTarget, owner: "media" | "profiler") {
+export function acquireRendererDebugger(
+  contents: DebuggerTarget,
+  owner: "media" | "profiler" | "allocation"
+) {
   if (contents.isDestroyed()) throw new Error("target-gone");
   let connection = connections.get(contents);
   if (connection && !contents.debugger.isAttached()) connection.alive = false;
@@ -52,7 +55,12 @@ export function acquireRendererDebugger(contents: DebuggerTarget, owner: "media"
         for (const listener of client.detached) listener();
     });
   }
-  if (connection.clients.has(owner)) throw new Error("debugger-busy");
+  if (
+    connection.clients.has(owner) ||
+    connection.clients.has("allocation") ||
+    (owner === "allocation" && connection.clients.size)
+  )
+    throw new Error("debugger-busy");
   const current = connection;
   const client: Client = { message: new Set(), detached: new Set() };
   current.clients.set(owner, client);

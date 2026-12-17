@@ -539,6 +539,7 @@ export const ChatContainerCore = React.forwardRef<ChatContainerCoreHandle, ChatC
         ) : null}
 
         <div
+          data-chat-scroll-root=""
           ref={setScrollElementAndForwardRef}
           className={messagesContainerClassName || "flex-1 overflow-y-auto p-4"}
         >

@@ -7,11 +7,7 @@ import {
   readNodeDocument,
   type CollaborationSession,
 } from "@tau/collaboration";
-import {
-  CONTENT_ENTITY_NODE_CONTRACTS,
-  isContentEntityReference,
-  type ContentEntityReference,
-} from "@tau/db-schema/content-identities";
+import { readEntityReferences, type RetainedNodeState } from "./node-references";
 import databaseModule from "../database";
 import ContentTable from "../tables/content";
 import { bindingMatches } from "../collaboration/content-repository";
@@ -144,7 +140,8 @@ export function restore(runtime: ContentSessionRuntime, info: CollaborationSessi
         }
       }
       try {
-        runtime.retainNodeState(session, doc);
+        if (origin !== "renderer-persisted" && !authoritative)
+          runtime.retainNodeState(session, doc);
       } catch (failure) {
         session.info.error = failure instanceof Error ? failure.message : "实体持有记录尚未保存";
         runtime.changed(session);
@@ -216,37 +213,24 @@ export function restore(runtime: ContentSessionRuntime, info: CollaborationSessi
 export function retainNodeState(
   runtime: ContentSessionRuntime,
   session: RuntimeSession,
-  doc: Y.Doc
+  state: RetainedNodeState
 ) {
-  if (doc.getMap("meta").get("version") !== NODE_DOCUMENT_VERSION) return;
+  if (!Array.isArray(state) && state.getMap("meta").get("version") !== NODE_DOCUMENT_VERSION)
+    return;
   if (!runtime.contentState) throw new Error("本机持有服务尚未就绪");
-  const tree = new NodeTree(doc);
-  try {
-    const references: ContentEntityReference[] = [];
-    for (const id of tree.nodes.keys()) {
-      const contract = tree.contract(id);
-      const entity = contract && CONTENT_ENTITY_NODE_CONTRACTS[contract.type];
-      if (!contract || !entity || contract.owner !== entity.owner) continue;
-      const reference = tree.properties(id).get("entityRef");
-      if (!isContentEntityReference(reference) || reference.kind !== entity.kind)
-        throw new Error("实体引用缺少稳定来源身份");
-      references.push(reference);
-    }
-    runtime.contentState.replaceHolds(
-      session.info.source?.databaseName ?? "application",
-      `document:${session.info.id}`,
-      session.info.mode === "local" ? "undo" : "shared-membership",
-      [
-        ...runtime.contentState.holders(
-          session.info.source?.databaseName ?? "application",
-          `document:${session.info.id}`
-        ),
-        ...references,
-      ]
-    );
-  } finally {
-    tree.dispose();
-  }
+  const references = Array.isArray(state) ? state : readEntityReferences(state);
+  runtime.contentState.replaceHolds(
+    session.info.source?.databaseName ?? "application",
+    `document:${session.info.id}`,
+    session.info.mode === "local" ? "undo" : "shared-membership",
+    [
+      ...runtime.contentState.holders(
+        session.info.source?.databaseName ?? "application",
+        `document:${session.info.id}`
+      ),
+      ...references,
+    ]
+  );
 }
 
 export function findSession(

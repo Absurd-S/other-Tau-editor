@@ -28,6 +28,7 @@ import {
 } from "./perf-record";
 import { PerfIncidentStore } from "../services/perf-incident-store";
 import { PerfCpuScheduler } from "../services/perf-cpu-scheduler";
+import { PerfAllocationSampler } from "../services/perf-allocations";
 import { captureCpu } from "../services/perf-cpu-capture";
 import { VideoPlaybackDiagnostics } from "../services/video-playback-diagnostics";
 import { mergeVideoSnapshots, completeVideoProbes } from "../services/video-playback-store";
@@ -52,6 +53,7 @@ const rates = new Map<number, { second: number; count: number }>();
 let histogram: IntervalHistogram | undefined;
 const gpu = new PerfGpuSampler();
 let stopped = false;
+let allocations: PerfAllocationSampler | undefined;
 let video: VideoPlaybackDiagnostics | undefined;
 
 export async function captureVideoFeedback(contentsId?: number) {
@@ -130,6 +132,10 @@ function receive(contents: WebContents, payload: unknown) {
     const context = { ...event.context, role: source.role };
     if (event.kind === "context") setPerfWindowContext(contents.id, context);
     recordPerf({ ...event, context }, source);
+    if (event.kind === "heap" && source.role === "main" && event.values?.usedMB !== undefined) {
+      const win = BrowserWindow.fromWebContents(contents);
+      if (win && !win.isDestroyed()) allocations?.observe(win, source, event.values.usedMB);
+    }
   }
   if (dropped) recordPerf({ t: Date.now(), kind: "collector", values: { dropped } }, source);
   if (rates.size > 32) rates.delete(rates.keys().next().value as number);
@@ -399,6 +405,7 @@ const init = async (): Promise<void> => {
     capture: captureCpu,
     update: (id, value) => perfDiagnostics.updateCpu(id, value),
   });
+  allocations = new PerfAllocationSampler(app.getAppPath(), recordPerf);
   const save = (incident: Parameters<typeof store.save>[0]) => {
     void store
       .save({
@@ -442,6 +449,7 @@ const init = async (): Promise<void> => {
     clearInterval(rateInterval);
     histogram?.disable();
     cpu.close();
+    allocations?.close();
     graphics.close();
     gpu.close();
     perfDiagnostics.finish();

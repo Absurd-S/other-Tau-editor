@@ -29,12 +29,59 @@ import type { RuntimeSession } from "../types";
 import { unregisterContentSession } from "../content-sessions";
 import { collaborationImageStorage } from "../../../services/collaboration-image-storage";
 import { TaskAssistantEngine, readTask } from "../../task-assistant/engine";
+import { scheduleIdleClose } from "../../content-runtime/removal";
 import { setup } from "./manager-node-document.helpers";
 import { must } from "../../../test-support";
 
 afterEach(resetAfterEach);
 
 describe("桌面编辑投影与资产保全", () => {
+  it("先等旧投影的保存请求启动追加投影后，关页不能删除还没保存的输入", async () => {
+    const { sessionRuntime, localId, db } = await setup();
+    const session = must(sessionRuntime.sessions.get(localId), "会话");
+    await sessionRuntime.project(session);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const previous = Promise.withResolvers<void>();
+    sessionRuntime.projecting.set(session, previous.promise);
+    const tree = new NodeTree(session.doc);
+    tree.insertText("paragraph", 0, "收尾", {});
+    tree.dispose();
+    const saving = sessionRuntime.save(session);
+    scheduleIdleClose(sessionRuntime, session);
+    await vi.advanceTimersToNextTimerAsync();
+    sessionRuntime.projecting.delete(session);
+    previous.resolve();
+    await saving;
+    expect(ContentDocumentTable.read(db, 7)?.content[0].children?.[0].text).toBe("收尾正文");
+    await vi.runOnlyPendingTimersAsync();
+    await sessionRuntime.projecting.get(session);
+    expect(sessionRuntime.sessions.has(localId)).toBe(false);
+  });
+
+  it("关闭末个视图后投影期间开始打字，输入结束仍能回收正文", async () => {
+    const { sessionRuntime, localId, db } = await setup();
+    const session = must(sessionRuntime.sessions.get(localId), "会话");
+    await sessionRuntime.project(session);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const pending = Promise.withResolvers<void>();
+    sessionRuntime.projecting.set(session, pending.promise);
+    scheduleIdleClose(sessionRuntime, session);
+    await vi.advanceTimersToNextTimerAsync();
+    session.agentEditCount = 1;
+    sessionRuntime.projecting.delete(session);
+    pending.resolve();
+    await pending.promise;
+    expect(sessionRuntime.sessions.get(localId)).toBe(session);
+    const tree = new NodeTree(session.doc);
+    tree.insertText("paragraph", 0, "新增", {});
+    tree.dispose();
+    session.agentEditCount = 0;
+    await vi.runOnlyPendingTimersAsync();
+    await sessionRuntime.projecting.get(session);
+    expect(sessionRuntime.sessions.has(localId)).toBe(false);
+    expect(ContentDocumentTable.read(db, 7)?.content[0].children?.[0].text).toBe("新增正文");
+  });
+
   it("并发保存调用等待同一在途提交，不能在正文落库前返回完成", async () => {
     const { local, localSessions, localAssets, db, localId } = await setup();
     const session = must(localSessions.get(localId), "localSessions.get(localId)");

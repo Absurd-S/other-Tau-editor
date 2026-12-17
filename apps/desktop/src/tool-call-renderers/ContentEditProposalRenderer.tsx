@@ -164,7 +164,13 @@ const ContentEditProposalRenderer = ({ execution, isDark }: ToolCallCustomRender
   } | null>(null);
   const proposalFilePath = liveProposal?.proposalFilePath;
   const cacheDatabaseName = liveProposal?.databaseName;
-  const suggestions = liveProposal?.suggestions;
+  const suggestionContentId =
+    liveProposal?.contentId ?? session?.payload.contentId ?? outputResult?.contentId;
+  const suggestions = Boolean(
+    proposalId &&
+    suggestionContentId &&
+    (liveProposal?.suggestions || Array.isArray(outputResult?.items))
+  );
   const hasPreview =
     session?.payload.beforeMarkdown !== undefined && session.payload.proposedMarkdown !== undefined;
   useEffect(() => {
@@ -189,6 +195,7 @@ const ContentEditProposalRenderer = ({ execution, isDark }: ToolCallCustomRender
     cachedProposal && cachedProposal.proposalId === proposalId ? cachedProposal.payload : null;
 
   const proposal = useMemo(() => {
+    if (suggestions || failure) return null;
     if (session) {
       const merged = {
         ...session.payload,
@@ -231,17 +238,10 @@ const ContentEditProposalRenderer = ({ execution, isDark }: ToolCallCustomRender
       proposedMarkdown: cached?.markdown ?? outputResult.proposal.proposedMarkdown,
     };
     return merged as ContentEditRendererPayload & Partial<ContentEditProposalIndex>;
-  }, [cached, liveProposal, outputResult, session]);
-
-  const previewContent = useMemo(() => {
-    if (!proposal?.proposedMarkdown) {
-      return [];
-    }
-    return markdownToContent(proposal.proposedMarkdown);
-  }, [proposal?.proposedMarkdown]);
+  }, [cached, liveProposal, outputResult, session, suggestions, failure]);
 
   const mergedReviewContent = useMemo(() => {
-    if (!proposal?.proposedMarkdown) return null;
+    if (!showDiffView || !proposal?.proposedMarkdown) return null;
     const proposedMarkdown = proposal.proposedMarkdown;
     const beforeMarkdown =
       proposal.beforeMarkdown ||
@@ -270,6 +270,7 @@ const ContentEditProposalRenderer = ({ execution, isDark }: ToolCallCustomRender
       return null;
     }
   }, [
+    showDiffView,
     proposal?.patches,
     proposal?.proposedMarkdown,
     proposal?.snapshotId,
@@ -277,10 +278,15 @@ const ContentEditProposalRenderer = ({ execution, isDark }: ToolCallCustomRender
     proposal?.contentId,
   ]);
 
+  const previewContent = useMemo(() => {
+    if (mergedReviewContent || !proposal?.proposedMarkdown) return [];
+    return markdownToContent(proposal.proposedMarkdown);
+  }, [mergedReviewContent, proposal?.proposedMarkdown]);
+
   const changePreviews = useMemo(() => {
-    if (!proposal?.patches) return [];
+    if (!expandedPreview || !proposal?.patches) return [];
     return generateChangePreviews(proposal.patches);
-  }, [proposal?.patches]);
+  }, [expandedPreview, proposal?.patches]);
 
   const withBusy = async (action: string, runner: () => Promise<void>) => {
     setBusyAction(action);
@@ -345,13 +351,7 @@ const ContentEditProposalRenderer = ({ execution, isDark }: ToolCallCustomRender
   }
 
   // 逐条建议：对话里是按条卡片，与正文右栏操作同一份主进程记录
-  const suggestionContentId =
-    liveProposal?.contentId ?? session?.payload.contentId ?? outputResult?.contentId;
-  if (
-    proposalId &&
-    suggestionContentId &&
-    (liveProposal?.suggestions || Array.isArray(outputResult?.items))
-  )
+  if (suggestions && proposalId && suggestionContentId)
     return (
       <SuggestionProposalCard
         proposalId={proposalId}

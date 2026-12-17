@@ -94,6 +94,7 @@ export class PiSessionProjector {
       id: entries.at(-1)?.id ?? null,
       sequence,
     });
-    return structuredClone(checkpoint);
+    // 所有发送入口都会同步经过 nativeRuntimeJson，那里已经隔离了会话的可变对象。
+    return checkpoint;
   }
 }

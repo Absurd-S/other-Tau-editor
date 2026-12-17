@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useMemoizedFn } from "ahooks";
 import type { EditTextHandle } from "@tau/ui";
 import type { ChatMessage } from "@/types";
@@ -156,7 +156,7 @@ export function useChatRuntime({
   };
   const actualChatRef = piChatRuntime.ensureConversation(sessionKey, currentChat, runtimeDeps);
   // 挂载引用：挂着的条目不回收；卸载后条目常驻（后台运行），空闲时才可能被 LRU 回收
-  useEffect(() => piChatRuntime.retain(sessionKey), [sessionKey]);
+  useLayoutEffect(() => piChatRuntime.retain(sessionKey), [sessionKey]);
   // 登记当前可见对话面：供 AI 通知在用户正注视本对话时抑制提醒
   useEffect(() => {
     if (isVisible === false) return;

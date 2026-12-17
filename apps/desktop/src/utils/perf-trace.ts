@@ -19,6 +19,13 @@ let current: PerfTrace | undefined;
 let sendWindow = 0;
 let sends = 0;
 
+// 聊天模块按需装载，启动探针不能反向引入会话运行时。
+let chatMemory: (() => Record<string, number>) | undefined;
+export function registerChatMemory(reader: () => Record<string, number>) {
+  chatMemory = reader;
+}
+export const currentChatMemory = () => chatMemory?.();
+
 function context(): PerfContext {
   return {
     ...page,

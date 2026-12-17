@@ -17,9 +17,11 @@ import {
 import { MAIN_AGENT_NAME } from "@/services/agent-identity";
 import { CONTENT_AGENT_PRESENCE_CHANGED } from "@/types/agent-presence";
 import { broadcastDatabaseChange } from "../../database-notifications";
+import { readEditState } from "../../collaboration/edit-state";
 import { contentRevision, contentSession } from "../../collaboration/content-sessions";
 import type { RuntimeSession } from "../../collaboration/types";
 import type { NodeSessionUpdates } from "../../collaboration/node-session-updates";
+import { prepareBackgroundEdit } from "./edit-worker";
 import { AgentPermissionStore } from "./agent-permissions";
 import { AgentPresenceHub } from "./agent-presence";
 import type { TypingHost } from "./agent-typing";
@@ -86,18 +88,25 @@ export class ContentAgent {
     const session = await this.openSession(db, contentId);
     if (!session) throw new Error("正文会话未就绪");
     const identity = readDocumentIdentity(session.doc);
+    if (session.info.mode === "local") {
+      const state = readEditState(session);
+      return {
+        content: readNodeDocument(session.doc, session.projectionTree).content,
+        state,
+        identity,
+        revision: createHash("sha256").update(state).digest("hex"),
+      };
+    }
     const candidate = new Y.Doc({ gc: false });
     try {
-      if (session.info.mode !== "local") {
-        Y.applyUpdate(candidate, await this.host.readSharedState(session));
-        const confirmed = readDocumentIdentity(candidate);
-        if (
-          confirmed.documentId !== identity.documentId ||
-          confirmed.epoch !== identity.epoch ||
-          confirmed.baselineId !== identity.baselineId
-        )
-          throw new Error("DOCUMENT_CHANGED: 正文基线已变化，请重新读取");
-      }
+      Y.applyUpdate(candidate, await this.host.readSharedState(session));
+      const confirmed = readDocumentIdentity(candidate);
+      if (
+        confirmed.documentId !== identity.documentId ||
+        confirmed.epoch !== identity.epoch ||
+        confirmed.baselineId !== identity.baselineId
+      )
+        throw new Error("DOCUMENT_CHANGED: 正文基线已变化，请重新读取");
       if (contentSession(db, contentId) !== session) throw new Error("正文会话已变化");
       Y.applyUpdate(candidate, Y.encodeStateAsUpdate(session.doc));
       return {
@@ -147,6 +156,7 @@ export class ContentAgent {
     const context = options.context ?? new ScopedContentEditContext();
     const key = receiptKey(request);
     let inverse: ScopedContentEdits | undefined;
+    session.agentEditCount = (session.agentEditCount ?? 0) + 1;
     try {
       await this.host.acceptUpdates(
         session,
@@ -161,7 +171,7 @@ export class ContentAgent {
             },
             kind: undo ? "undo" : "edit",
           },
-          build: async () => {
+          build: async baseline => {
             const previous = store.get<{
               hash: string;
               inverse?: ScopedContentEdits;
@@ -171,11 +181,13 @@ export class ContentAgent {
               inverse = previous.inverse;
               return null;
             }
-            const prepared = await context.prepare(session.doc, request.scope, { undo });
+            const prepared = baseline
+              ? await prepareBackgroundEdit({ baseline, scope: request.scope, undo })
+              : await context.prepare(session.doc, request.scope, { undo });
             inverse = prepared.inverse;
             return prepared;
           },
-          commit: () => store.set(key, { hash: updateHash, inverse }),
+          receipt: () => store.set(key, { hash: updateHash, inverse }),
         },
         check
       );
@@ -185,10 +197,15 @@ export class ContentAgent {
       if (error instanceof ScopedUndoLimitError) return { status: "rejected", reason: error.code };
       throw error;
     } finally {
+      session.agentEditCount--;
       if (!options.context) context.dispose();
     }
-    void this.host.save(session).catch(error => this.host.reportSaveFailure(session, error));
+    if (!options.context) this.save(session);
     return { status: "committed", inverse };
+  }
+
+  private save(session: RuntimeSession) {
+    void this.host.save(session).catch(error => this.host.reportSaveFailure(session, error));
   }
 
   /** 直接改的落地环境：正文会话（没打开就先打开）、按块检查有没有人在编辑、光标随写随走 */
@@ -203,9 +220,28 @@ export class ContentAgent {
     const agent = row.agent_label ?? MAIN_AGENT_NAME;
     return {
       local: session.info.mode === "local",
+      beginTyping: () => {
+        session.agentEditCount = (session.agentEditCount ?? 0) + 1;
+        return () => {
+          session.agentEditCount = (session.agentEditCount ?? 1) - 1;
+          if (
+            !session.agentEditCount &&
+            session.projectionDirty &&
+            contentSession(db, contentId) === session
+          )
+            this.save(session);
+        };
+      },
       session: () => {
         const current = contentSession(db, contentId);
-        return current && { doc: current.doc, awareness: current.awareness };
+        return current === session
+          ? {
+              doc: current.doc,
+              awareness: current.awareness,
+              version: current.projectionVersion?.state,
+              tree: current.projectionTree,
+            }
+          : undefined;
       },
       submit: (request, assertCanWrite, context) =>
         this.applyScopedEdit(db, contentId, request, { assertCanWrite, context }),

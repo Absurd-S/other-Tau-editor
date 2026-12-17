@@ -1,4 +1,5 @@
 import {
+  currentChatMemory,
   currentPerfContext,
   flushPerfEvents,
   flushPerfPhases,
@@ -39,15 +40,12 @@ function report(payload: Record<string, unknown>): void {
     longtask: "longtask",
     "event-timing": "interaction",
     loaf: "frame",
-    heap: "heap",
     "query-rate": "query",
   };
   const kind = kinds[String(payload.kind)];
   if (!kind) return;
   const values: Record<string, number> = {};
   for (const key of [
-    "usedMB",
-    "totalMB",
     "count",
     "scriptMs",
     "longestScriptMs",
@@ -319,17 +317,45 @@ function watchSlowInteractions(): (() => void) | undefined {
 }
 
 // --- JS 堆内存趋势（泄漏检测） ---
-function watchHeap(): void {
-  window.setInterval(() => {
+function watchHeap() {
+  const cache = queryClient.getQueryCache();
+  const existing = cache.getAll();
+  const suggestions = existing.filter(query => query.queryKey[0] === "content-suggestions");
+  let queryCount = existing.length,
+    suggestionQueries = suggestions.length,
+    suggestionObservers = suggestions.reduce((n, query) => n + query.getObserversCount(), 0),
+    suggestionFetches = 0;
+  const unsubscribe = cache.subscribe(event => {
+    const delta = event.type === "added" ? 1 : event.type === "removed" ? -1 : 0;
+    queryCount += delta;
+    if (event.query.queryKey[0] !== "content-suggestions") return;
+    suggestionQueries += delta;
+    if (event.type === "observerAdded") suggestionObservers++;
+    if (event.type === "observerRemoved") suggestionObservers--;
+    if (event.type === "updated" && event.action.type === "fetch") suggestionFetches++;
+  });
+  const interval = window.setInterval(() => {
     reportPerfEvent({ kind: "context" });
     const memory = (performance as unknown as { memory?: PerformanceMemoryLike }).memory;
     if (!memory) return;
-    report({
+    reportPerfEvent({
       kind: "heap",
-      usedMB: Math.round(memory.usedJSHeapSize / 1024 / 1024),
-      totalMB: Math.round(memory.totalJSHeapSize / 1024 / 1024),
+      values: {
+        usedMB: Math.round(memory.usedJSHeapSize / 1024 / 1024),
+        totalMB: Math.round(memory.totalJSHeapSize / 1024 / 1024),
+        queryCount,
+        suggestionQueries,
+        suggestionObservers,
+        suggestionFetches,
+        ...currentChatMemory(),
+      },
     });
+    suggestionFetches = 0;
   }, HEAP_SAMPLE_MS);
+  return () => {
+    window.clearInterval(interval);
+    unsubscribe();
+  };
 }
 
 // --- react-query 刷新频率（刷新风暴检测） ---
@@ -360,8 +386,11 @@ export function startPerfObserver(): (() => void) | undefined {
   watchLongTasks();
   watchLongAnimationFrames();
   const stopInput = watchSlowInteractions();
-  watchHeap();
+  const stopHeap = watchHeap();
   watchQueryRate();
   window.addEventListener("pagehide", flushPerfEvents);
-  return stopInput;
+  return () => {
+    stopInput?.();
+    stopHeap();
+  };
 }

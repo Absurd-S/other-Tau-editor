@@ -4,7 +4,7 @@ import { useReviewToolI18n, type ReviewToolTranslate } from "./review.i18n";
  * 每处一行直接显示差异；多处全部处理完后收起成一行摘要，可展开回看或整体撤销。
  */
 
-import { useState } from "react";
+import { memo, startTransition, useEffect, useRef, useState } from "react";
 import { CheckCheck, ChevronDown, FileText, Undo2 } from "lucide-react";
 import { Button, cn } from "@tau/ui";
 import { ToolCard, ToolCardHeader, ToolMutedText } from "@tau/chat-ui";
@@ -62,27 +62,111 @@ const verbOf = (
     .join(t("review.verb.join"));
 };
 
-export function SuggestionProposalCard({
-  proposalId,
-  contentId,
-  databaseName,
-  isDark,
-  waiting,
-}: {
+interface ProposalCardProps {
   proposalId: string;
   contentId: number;
   databaseName?: string;
   isDark: boolean;
   /** 发起它的工具调用还在等逐条结果 */
   waiting: boolean;
-}) {
+}
+
+// 一条助手消息可以包含很多历史提案，消息级虚拟列表无法分摊这些卡片的挂载。
+const pendingCards = new WeakMap<Element, () => void>();
+const observers = new WeakMap<Element | Document, IntersectionObserver>();
+const heights = new Map<string, { width: number; height: number }>();
+
+function observeCard(element: HTMLElement, load: () => void) {
+  const root = element.closest("[data-chat-scroll-root]");
+  const key = root ?? element.ownerDocument;
+  let observer = observers.get(key);
+  if (!observer) {
+    observer = new IntersectionObserver(
+      entries => {
+        startTransition(() => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) pendingCards.get(entry.target)?.();
+          }
+        });
+      },
+      { root, rootMargin: "360px 0px" }
+    );
+    observers.set(key, observer);
+  }
+  pendingCards.set(element, load);
+  observer.observe(element);
+  return () => {
+    observer.unobserve(element);
+    pendingCards.delete(element);
+  };
+}
+
+export const SuggestionProposalCard = memo(function SuggestionProposalCard(
+  props: ProposalCardProps
+) {
+  const key = JSON.stringify([props.databaseName, props.contentId, props.proposalId]);
+  const placeholder = useRef<HTMLDivElement>(null);
+  const [loaded, setLoaded] = useState(false);
+  const locating = useSuggestionFocus(
+    state => state.focused?.from === "mark" && state.focused.id.startsWith(`${props.proposalId}.`)
+  );
+  const ready = loaded || props.waiting || locating || typeof IntersectionObserver === "undefined";
+  useEffect(() => {
+    const element = placeholder.current;
+    if (!element) return;
+    if (!ready) {
+      const previous = heights.get(key);
+      if (previous && Math.abs(element.clientWidth - previous.width) > 1)
+        element.style.height = "6rem";
+      return observeCard(element, () => setLoaded(true));
+    }
+    setLoaded(true);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(
+      ([
+        {
+          contentRect: { width, height },
+        },
+      ]) => {
+        if (!width || !height) return;
+        heights.delete(key);
+        heights.set(key, { width, height });
+        const oldest = heights.keys().next().value;
+        if (heights.size > 512 && oldest !== undefined) heights.delete(oldest);
+      }
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [ready, key]);
+  const size = heights.get(key);
+  return (
+    <div
+      ref={placeholder}
+      aria-busy={!ready || undefined}
+      className={!ready && !size ? "min-h-24" : undefined}
+      style={!ready && size ? { height: size.height } : undefined}
+    >
+      {ready && <ProposalCard {...props} locating={locating} />}
+    </div>
+  );
+});
+
+function ProposalCard({
+  proposalId,
+  contentId,
+  databaseName,
+  isDark,
+  waiting,
+  locating,
+}: ProposalCardProps & { locating: boolean }) {
   const { t, locale } = useReviewToolI18n();
   const active = useSettingStore(state => state.setting.database.active);
   const database = databaseName ?? active;
   const { data: items } = useProposalSuggestions(proposalId, database);
   const { data: target } = useSuggestionTarget(contentId, database);
   const actions = useSuggestionActions(database);
-  const [expanded, setExpanded] = useState(false);
+  const [opened, setExpanded] = useState(false);
+  const expanded = opened || locating;
 
   if (!items?.length)
     return (
@@ -116,7 +200,7 @@ export function SuggestionProposalCard({
         useSuggestionFocus.getState().clear(activeId);
       }
     }
-    setExpanded(value => !value);
+    setExpanded(!expanded);
   };
 
   return (

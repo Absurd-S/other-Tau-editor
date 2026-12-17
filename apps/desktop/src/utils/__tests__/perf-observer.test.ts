@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const sent = vi.hoisted(() => vi.fn<(channel: string, batch: PerfBatch) => void>());
-vi.mock("@/queryClient", () => ({
-  queryClient: { getQueryCache: () => ({ subscribe: vi.fn() }) },
-}));
+vi.mock("@/queryClient", async () => {
+  const { QueryClient } = await import("@tanstack/react-query");
+  return { queryClient: new QueryClient() };
+});
 import { startPerfObserver } from "../perf-observer";
 import { flushPerfEvents } from "../perf-trace";
 import type { PerfBatch } from "../../../shared/perf-diagnostics";

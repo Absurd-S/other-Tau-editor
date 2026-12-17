@@ -3,7 +3,7 @@
  * 提问在行内给出选项按钮；处理过的行原地去色并换成状态胶囊。
  */
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Check,
   CircleAlert,
@@ -18,7 +18,7 @@ import {
 import { Button, Textarea, Tooltip, cn } from "@tau/ui";
 import { agentColorStyle } from "@/services/agent-identity";
 import type { ContentSuggestion } from "@/types/content-suggestion";
-import { agentNameOf, clipHead, clipTail, clipText, splitTextChange } from "./model";
+import { agentNameOf, clipHead, clipTail, clipText, suggestionDiff } from "./model";
 import { focusSuggestionInDocument, useSuggestionFocus, type SuggestionActions } from "./actions";
 import { useSuggestionI18n, type SuggestionMessageKey } from "./i18n";
 
@@ -26,7 +26,7 @@ const CONTEXT_CHARS = 24;
 
 /** 前后文 + 删掉的（红色删除线）+ 新写的（绿色下划线）；待处理时再铺浅底，处理过后只去底色 */
 export function SuggestionDiff({ item, muted }: { item: ContentSuggestion; muted?: boolean }) {
-  const { prefix, removed, added, suffix } = splitTextChange(item.beforeText, item.afterText);
+  const { prefix, removed, added, suffix } = useMemo(() => suggestionDiff(item), [item]);
   return (
     <div className="text-ink-1 max-h-48 overflow-y-auto leading-[1.75] break-words whitespace-pre-wrap">
       {prefix ? <span>{clipHead(prefix, CONTEXT_CHARS)}</span> : null}

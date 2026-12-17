@@ -1,5 +1,6 @@
-import { replicaDatabaseProfile } from "../database-replication/managed";
+import { replicaDatabaseBatch, replicaDatabaseProfile } from "../database-replication/managed";
 import type Database from "better-sqlite3";
+import { setImmediate as yieldTask } from "node:timers/promises";
 import isEqual from "lodash/isEqual";
 import {
   contentProjectionsEqual,
@@ -72,7 +73,29 @@ export class SqliteContentProjection implements ContentProjectionStore {
     };
   }
 
-  commit(write: ContentProjectionWrite): ReturnType<ContentProjectionStore["commit"]> {
+  async commitCheckpoint(write: ContentProjectionWrite, check: () => void) {
+    if (write.checkpoint && write.checkpoint.state.byteLength >= 64 * 1024) await yieldTask();
+    check();
+    // 试写和真实提交的捕获内容必须逐字节相同。关系变动会唤醒外部索引，只走一次正式事务。
+    const now = Date.now();
+    const relationsChanged = new Error("正文引用变动需要直接提交");
+    try {
+      return await replicaDatabaseBatch(this.db, "content-checkpoint", preview => {
+        check();
+        return this.commit(write, now, preview ? relationsChanged : undefined);
+      });
+    } catch (error) {
+      if (error !== relationsChanged) throw error;
+      check();
+      return this.commit(write, now);
+    }
+  }
+
+  commit(
+    write: ContentProjectionWrite,
+    now = Date.now(),
+    stopPreview?: Error
+  ): ReturnType<ContentProjectionStore["commit"]> {
     const { db, source } = this;
     return db.transaction(() => {
       const head = this.readHead();
@@ -82,7 +105,17 @@ export class SqliteContentProjection implements ContentProjectionStore {
         preserveUnavailableContentRows(db, source.contentId, write.checkpoint.state);
       const { changed, writtenBlocks } =
         write.kind === "blocks"
-          ? ContentDocumentBlocks.commit(db, source.contentId, write)
+          ? ContentDocumentBlocks.commit(
+              db,
+              source.contentId,
+              write,
+              now,
+              stopPreview
+                ? (_db, removed, added) => {
+                    if (removed.length || added.length) throw stopPreview;
+                  }
+                : undefined
+            )
           : {
               changed:
                 write.kind === "snapshot" ? this.commitSnapshot(write, head.documentId) : false,
@@ -91,7 +124,7 @@ export class SqliteContentProjection implements ContentProjectionStore {
       if (write.kind === "state" && write.expectedRevision !== head.revision)
         throw new Error("正文投影修订冲突，已保留原缓存并暂停写入");
       const saved = this.readHead();
-      const titles = projectContentTitle(db, source.contentId, write.title);
+      const titles = projectContentTitle(db, source.contentId, write.title, now);
       ContentDocumentIntents.clear(db, source.contentId);
       if (write.checkpoint)
         ContentDocumentStateTable.commit(db, source.contentId, saved.revision, write.checkpoint);
@@ -103,7 +136,7 @@ export class SqliteContentProjection implements ContentProjectionStore {
       if (changed)
         db.prepare(
           "INSERT INTO operation(operation_time,operation_id,operation_content_type,operation_action) VALUES (?,?,'content','update')"
-        ).run(Date.now(), source.contentId);
+        ).run(now, source.contentId);
       return { changed, writtenBlocks, titles };
     })();
   }

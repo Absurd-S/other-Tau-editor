@@ -291,8 +291,18 @@ export async function validateNodeDocument(
   previous?: Y.Doc,
   options: NodeDocumentOptions = {}
 ): Promise<void> {
+  await validateAndEncodeNodeDocument(doc, identity, previous, options);
+}
+
+/** 独占候选的写入方可以复用容量校验时的编码，避免重复遍历整篇文档。 */
+export async function validateAndEncodeNodeDocument(
+  doc: Y.Doc,
+  identity?: NodeDocumentIdentity,
+  previous?: Y.Doc,
+  options: NodeDocumentOptions = {}
+): Promise<Uint8Array> {
   try {
-    await validateCompleteDocument(doc, identity, previous, options);
+    return await validateCompleteDocument(doc, identity, previous, options);
   } catch (error) {
     if (error instanceof CollaborationError) throw error;
     throw new CollaborationError("INVALID_DOCUMENT", "文档结构或契约无效", 400);
@@ -304,10 +314,10 @@ async function validateCompleteDocument(
   identity?: NodeDocumentIdentity,
   previous?: Y.Doc,
   options: NodeDocumentOptions = {}
-): Promise<void> {
+): Promise<Uint8Array> {
   complete(doc);
-  if (Y.encodeStateAsUpdate(doc).byteLength > NODE_DOCUMENT_MAX_BYTES)
-    fail("DOCUMENT_TOO_LARGE", "文档超过容量限制");
+  const encoded = Y.encodeStateAsUpdate(doc);
+  if (encoded.byteLength > NODE_DOCUMENT_MAX_BYTES) fail("DOCUMENT_TOO_LARGE", "文档超过容量限制");
   if (!doc.share.has("meta") || [...doc.share.keys()].some(key => !ROOTS.includes(key)))
     fail("INVALID_DOCUMENT", "文档根结构与协议不匹配");
   const meta = doc.getMap("meta");
@@ -360,6 +370,7 @@ async function validateCompleteDocument(
       fail("BASELINE_CONFLICT", "普通增量不能切换文档基线");
   }
   await validateNodeTree(doc, "content", previous, options);
+  return encoded;
 }
 
 /** 正文与白板富文本根共用候选校验，不依赖任何渲染或插件代码。 */

@@ -365,12 +365,15 @@ export function encodeSqlFieldValue(
   if (codec.sqlReferences) sql = [...encodeCodecSqlReferences(field, codec, sql, resolve)];
   const encoded = codec.fromSql(sql, previous, context);
   const merged = previous ? codec.merge(previous, encoded) : encoded;
-  if (field.codecReferences) {
+  const decoded = field.codecReferences ? codec.toSqlWithReferences?.(merged) : undefined;
+  if (decoded) {
+    references = checkedCodecReferences(field, decoded.references);
+  } else if (field.codecReferences) {
     const complete = withCodecValueReferences(field, merged, codecs);
     references = complete.kind === "values" ? complete.references : undefined;
   }
   if (
-    canonicalJson(codec.toSql(merged)) !==
+    canonicalJson(decoded?.values ?? codec.toSql(merged)) !==
     canonicalJson(codec.normalizeSql ? codec.normalizeSql(sql, context.row) : sql)
   )
     throw new Error(`合并类型不能还原本机写入，保留原状态: ${field.id}`);

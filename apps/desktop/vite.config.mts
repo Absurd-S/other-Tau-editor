@@ -189,6 +189,7 @@ export default defineConfig(({ mode, command }) => {
             "local-inference-worker": "src-electron/main/workers/local-inference.worker.ts",
             "perf-stall-worker": "src-electron/main/workers/perf-stall.worker.ts",
             "perf-cpu-worker": "src-electron/main/workers/perf-cpu.worker.ts",
+            "content-edit-worker": "src-electron/main/workers/content-edit.worker.ts",
             "content-import-worker": "src-electron/main/workers/content-import.worker.ts",
             "plugin-backend-worker": "src-electron/main/workers/plugin-backend.worker.ts",
             // PDF 文本与目录抽取跑在 worker_threads 里，复用渲染端产出的单份 WASM

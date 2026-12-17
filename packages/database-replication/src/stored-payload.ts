@@ -6,6 +6,7 @@ import { REPLICA_ROW_WITNESS_PREFIX } from "./row-witness";
 
 const prefix = Buffer.from([0x54, 0x52, 1, 0]);
 const lengthBytes = 11;
+const nativeDeflate = globalThis.process?.getBuiltinModule?.("node:zlib")?.deflateSync;
 
 export function storedPayloadSizeSql(projection: string): string {
   const header = `hex(substr(${projection},${prefix.length + 1},${lengthBytes}))`;
@@ -44,7 +45,11 @@ export function encodeStoredPayload(
     logicalByteLength > 0xffffffff
   )
     throw damagedReplicaStorage();
-  const compressed = zlibSync(bytes, { level, ...(dictionary ? { dictionary } : {}) });
+  // 大型物化行在主库事务内编码，复用宿主的 zlib，仍走同一套字典与原文核验。
+  const compressed =
+    typeof nativeDeflate === "function" && dictionary && bytes.length >= 65536 && level !== 0
+      ? nativeDeflate(bytes, { level, dictionary })
+      : zlibSync(bytes, { level, ...(dictionary ? { dictionary } : {}) });
   const header = encoding.createEncoder();
   encoding.writeUint8Array(header, prefix);
   encoding.writeUint8Array(header, encodeUtf8(String(logicalByteLength) + "|"));

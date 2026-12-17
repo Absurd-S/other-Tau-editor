@@ -309,7 +309,12 @@ export function findContentTitle(db: Database.Database, contentId: number) {
   return "";
 }
 
-export function projectContentTitle(db: Database.Database, contentId: number, title: string) {
+export function projectContentTitle(
+  db: Database.Database,
+  contentId: number,
+  title: string,
+  now = Date.now()
+) {
   const changed: { channel: string; field: string; id: number }[] = [];
   db.transaction(() => {
     for (const [table, entity, field] of [
@@ -324,7 +329,6 @@ export function projectContentTitle(db: Database.Database, contentId: number, ti
         )
         .all(contentId, title) as { id: number }[];
       if (!rows.length) continue;
-      const now = Date.now();
       db.prepare(
         `INSERT INTO operation(operation_time,operation_id,operation_content_type,operation_action)
          SELECT ?,id,?,'update' FROM ${table} WHERE content_id=? AND title<>?${table === "project_item" ? " AND project_item_type='document'" : ""}`

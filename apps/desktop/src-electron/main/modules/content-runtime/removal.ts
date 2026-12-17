@@ -178,12 +178,28 @@ export function scheduleIdleClose(
   };
   setTimeout(() => {
     if (!idle()) return;
+    if (session.agentEditCount) {
+      scheduleIdleClose(runtime, session, checkScope);
+      return;
+    }
+    const version = session.projectionVersion?.state;
+    const joining = runtime.projecting.has(session);
     void runtime
       .project(session)
       .then(() => {
+        if (!idle()) return;
+        // 投影让出线程后可能刚开始打字，下一轮只追赶新输入，不空转重试持久错误。
         if (
-          idle() &&
+          session.agentEditCount ||
+          runtime.projecting.has(session) ||
+          (session.projectionDirty && (joining || version !== session.projectionVersion?.state))
+        ) {
+          scheduleIdleClose(runtime, session, checkScope);
+          return;
+        }
+        if (
           !session.projectionDirty &&
+          session.projectedVersion?.state === session.projectionVersion?.state &&
           !runtime.contentState?.hasPendingDrafts(session.info.id) &&
           session.info.source &&
           databaseModule.getDatabase(session.info.source.databaseName)?.open

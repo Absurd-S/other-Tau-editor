@@ -24,7 +24,8 @@ export function createDesktopContentServices(
     nodeUpdates: new NodeSessionUpdates(
       new SqliteNodeSessionJournal(store),
       contentState,
-      (session, state, check) => prepareReplicaCandidateResources({ assets }, session, state, check)
+      (session, state, check, resources) =>
+        prepareReplicaCandidateResources({ assets }, session, state, check, resources)
     ),
     retention: new ContentRetention(contentState),
     source: (db, name, contentId) => new LocalContentSource(db, name, contentId),

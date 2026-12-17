@@ -168,6 +168,25 @@ it("同一对话的新提案替换旧的待处理建议，正文只列出当前�
   expect(service.list(main, { contentId: 7 }).map(item => item.proposalId)).toEqual(["p2"]);
 });
 
+it("批量回看按提案隔离资料库，保留被替换的状态和提案内顺序", () => {
+  service.create(main, 7, batch("old", ["a", "b"]));
+  service.create(main, 7, batch("current", ["c"]));
+  const other = new ContentSuggestionStore(db);
+  other.create("other", 7, batch("private", ["d"]));
+  const proposalIds = ["old", "private", "current", "missing", "old"];
+  const rows = service.list(main, { proposalIds });
+  expect(
+    rows.filter(row => row.proposalId === "old").map(row => [row.edit.id, row.status])
+  ).toEqual([
+    ["a", "superseded"],
+    ["b", "superseded"],
+  ]);
+  expect(rows.filter(row => row.proposalId !== "old")).toEqual(
+    service.list(main, { proposalId: "current" })
+  );
+  expect(service.list(main, { proposalIds: [] })).toEqual([]);
+});
+
 it("按建议 ID 定位历史改动，严格限定原资料库与正文", async () => {
   const [item] = service.create(main, 7, batch("history", ["a"]));
   await service.accept(main, 7, [item.id]);

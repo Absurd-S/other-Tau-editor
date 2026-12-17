@@ -9,6 +9,7 @@ import {
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import databaseModule from "../database";
 import { prepareReplicaWrite } from "../database-replication/managed";
+import { currentEditState, rememberEditState } from "../collaboration/edit-state";
 import { findCollaborationBinding } from "../collaboration-guard";
 import type { projectContentTitle } from "../collaboration/content-sessions";
 import {
@@ -62,6 +63,10 @@ export type ContentProjectionWrite = {
 
 export interface ContentProjectionStore {
   readHead(): ContentProjectionHead;
+  commitCheckpoint(
+    write: ContentProjectionWrite,
+    check: () => void
+  ): Promise<ReturnType<ContentProjectionStore["commit"]>>;
   commit(write: ContentProjectionWrite): {
     changed: boolean;
     writtenBlocks: number;
@@ -207,8 +212,9 @@ export async function projectSession(
     const title = session.doc.getText("title").toString();
     const checkpoint =
       local && (!version || !confirmed || version.state !== confirmed.state)
-        ? ContentDocumentStateTable.capture(session.doc)
+        ? ContentDocumentStateTable.capture(session.doc, currentEditState(session))
         : undefined;
+    if (checkpoint) rememberEditState(session, checkpoint.state);
     const contracts = session.doc
       .getMap("node-tree:contracts")
       .toJSON() as ContentContractDictionary;
@@ -317,7 +323,15 @@ export async function projectSession(
       await ready;
       if (!targetCurrent()) return;
     }
-    const result = projection.commit(write);
+    const result =
+      local &&
+      write.checkpoint &&
+      write.kind !== "snapshot" &&
+      databaseModule.replicaIncludes(source.databaseName, "content_document_states")
+        ? await projection.commitCheckpoint(write, () => {
+            if (!targetCurrent()) throw new Error("投影期间正文会话已切换，原输入已保留");
+          })
+        : projection.commit(write);
     const changed = result.changed;
     writtenBlocks = result.writtenBlocks;
     const titles = result.titles;

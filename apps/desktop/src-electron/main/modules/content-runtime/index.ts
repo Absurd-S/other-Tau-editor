@@ -63,6 +63,7 @@ import {
   removeStoredSession,
   removeView,
   removeWindowViews,
+  scheduleIdleClose,
 } from "./removal";
 import { findContent, findSession, loadCached, restore, retainNodeState } from "./sessions";
 import {
@@ -204,7 +205,12 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
   get agent(): ContentAgent {
     if (!("createAgent" in this.host)) throw new Error("正文 Agent 由本机运行时提供");
     return (this.contentAgent ??= this.host.createAgent({
-      openForDatabase: this.openForDatabase.bind(this),
+      openForDatabase: async (db, contentId) => {
+        const opened = await this.openForDatabase(db, contentId);
+        const session = this.sessions.get(opened.documentId);
+        if (session) scheduleIdleClose(this, session);
+        return opened;
+      },
       acceptUpdates: this.acceptUpdates.bind(this),
       save: this.save.bind(this),
       reportSaveFailure: this.reportSaveFailure.bind(this),
@@ -324,7 +330,17 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
     this.unfreeze(session);
   }
 
-  save(session: RuntimeSession) {
+  async save(session: RuntimeSession) {
+    const pending = this.projecting.get(session);
+    if (pending) {
+      await pending;
+      if (
+        this.sessions.get(session.info.id) !== session ||
+        session.agentEditCount ||
+        !session.projectionDirty
+      )
+        return;
+    }
     return this.project(session);
   }
 
@@ -526,7 +542,7 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
     return restore(this, info, doc);
   }
 
-  retainNodeState(session: RuntimeSession, doc: Y.Doc) {
+  retainNodeState(session: RuntimeSession, doc: import("./node-references").RetainedNodeState) {
     return retainNodeState(this, session, doc);
   }
 
@@ -748,6 +764,8 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
   }
 
   private flushProjection(session: RuntimeSession) {
+    // 逐段输入已写入本机日志，自动投影等到该条结束。显式保存屏障仍直接调用 project。
+    if (session.agentEditCount) return;
     if (session.projectionDirty && !session.info.leaving && session.info.status === "active")
       void this.project(session).catch(error => {
         session.info.error = error instanceof Error ? error.message : "本地保存失败";

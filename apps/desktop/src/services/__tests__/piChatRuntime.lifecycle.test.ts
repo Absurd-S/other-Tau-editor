@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ChatMessage } from "@/types";
+import { Role } from "@/constants";
 import { piChatRuntime, type PiChatRuntimeDeps } from "../piChatRuntime";
 import { receivePiSessionContext, forgetPiSessionContext } from "../piSessionContexts";
 import { usePiInteractionStore } from "../piInteractions";
@@ -108,8 +109,46 @@ describe("runtime 条目回收", () => {
     const release = piChatRuntime.retain(key);
     expect(piChatRuntime.sweepIdle(0)).not.toContain(key);
     release();
-    // release 内部做了一次上限回收（默认上限远大于 1，所以还在），显式清零才淘汰
     expect(piChatRuntime.sweepIdle(0)).toContain(key);
+  });
+
+  it("切页中途释放旧视图不会清掉即将挂载的会话，手动压缩结束后重新核算空闲载荷", async () => {
+    const old = open("previous");
+    const release = piChatRuntime.retain(old);
+    const key = open("returning");
+    const container = piChatRuntime.ensureConversation(key, chat("returning"), deps());
+    // 重用同一文本模拟超预算的历史，不分配对应大小的独立正文。
+    const chunk = "字".repeat(64 * 1024);
+    container.current.messages = Array.from({ length: 600 }, () => ({
+      role: Role.User,
+      content: chunk,
+    }));
+    release();
+    const unmount = piChatRuntime.retain(key);
+    await Promise.resolve();
+    expect(piChatRuntime.findByKey(key)?.chatId).toBe("returning");
+    piChatRuntime.setPending(key, true);
+    unmount();
+    await Promise.resolve();
+    expect(piChatRuntime.findByKey(key)?.chatId).toBe("returning");
+    piChatRuntime.setPending(key, false);
+    await Promise.resolve();
+    expect(piChatRuntime.findByKey(key)).toBeUndefined();
+  });
+
+  it("超出空闲载荷预算时释放大对话，正在显示的对话不占空闲预算", () => {
+    const small = open("small");
+    const large = open("large");
+    const mounted = open("mounted");
+    const release = piChatRuntime.retain(mounted);
+    for (const key of [small, large, mounted]) {
+      const container = piChatRuntime.ensureConversation(key, chat(key), deps());
+      container.current.messages = [
+        { role: Role.User, content: key === small ? "短" : "很长的历史" },
+      ];
+    }
+    expect(piChatRuntime.sweepIdle(3, 4)).toEqual([large]);
+    release();
   });
 
   it("在跑、等待交互、有队列的条目不回收；切库清掉其余空闲条目", () => {

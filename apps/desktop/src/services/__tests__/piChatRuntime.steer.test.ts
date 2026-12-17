@@ -61,6 +61,20 @@ describe("待发送队列归属运行时", () => {
   beforeEach(() => usePiInteractionStore.setState({ sessions: {}, readySessions: {} }));
   afterEach(() => piChatRuntime.disposeConversation(key));
 
+  it("停止后切页仍能收到宿主收尾并刷新历史", async () => {
+    const { deps } = setup();
+    const release = piChatRuntime.retain(key);
+    emit({ type: "agent_start" });
+    piChatRuntime.forceStopStreaming(key);
+    release();
+    await flush();
+    expect(piChatRuntime.sweepIdle(0)).not.toContain(key);
+    emit({ type: "agent_settled" });
+    await flush();
+    expect(deps.settle).toHaveBeenCalledOnce();
+    expect(piChatRuntime.sweepIdle(0)).toContain(key);
+  });
+
   it("入队、编辑取出、删除都在运行时里，组件重挂载后仍在", () => {
     setup();
     piChatRuntime.enqueueMessage(key, text("第一条"));

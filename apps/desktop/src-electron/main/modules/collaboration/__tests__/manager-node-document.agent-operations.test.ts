@@ -1,7 +1,9 @@
 // @vitest-environment node
 import { host, resetAfterEach } from "./manager-node-document.mocks";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { build } from "esbuild";
+import * as editing from "../../content-runtime/agent/edit-worker";
+import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
@@ -89,6 +91,18 @@ it.each([false, true])("大段修改可原样撤销，超限不写入（共享=%
     "第二段保留",
     longOriginal,
   ]);
+  if (!shared) {
+    const entry = join(host.dir, "content-edit-worker.js");
+    await build({
+      entryPoints: [join(__dirname, "../../../workers/content-edit.worker.ts")],
+      platform: "node",
+      bundle: true,
+      format: "cjs",
+      outfile: entry,
+    });
+    const prepare = editing.prepareBackgroundEdit;
+    vi.spyOn(editing, "prepareBackgroundEdit").mockImplementation(job => prepare(job, entry));
+  }
   const sessionId = shared ? (await runtime.createContent(event, 7)).documentId : localId;
   const original = await local.agent.readEditSnapshot(db, 7);
   const originalSequence = shared ? server.store.operations.sequence(sessionId) : 0;
@@ -213,6 +227,10 @@ it("停止 Agent 后真实本机队列只保留首个已提交片段并可撤销
     expect(
       local.agent.suggestions.list(db, { proposalId: "manager-stop" }).map(row => row.status)
     ).toEqual(["accepted", "pending"]);
+    // 停止会跳过余下的片段，已持久化的前缀仍需独立投影，不能等下一笔编辑才可见。
+    await vi.waitFor(() => {
+      expect(ContentDocumentTable.read(db, 7)?.content[0].children?.[0].text).toBe("甲乙段原文");
+    });
     expect((await local.agent.suggestions.undo(db, 7, [item.id]))[0].status).toBe("undone");
     expect((await local.agent.readEditSnapshot(db, 7)).content).toEqual(original.content);
   } finally {

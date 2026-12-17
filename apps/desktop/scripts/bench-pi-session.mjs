@@ -79,6 +79,7 @@ try {
     app.whenReady().then(async () => {
       const { PiSessionReadView } = await import('./read-view.mjs');
       const results = [];
+      const heapMiB = () => process.memoryUsage().heapUsed / 1024 / 1024;
       const historyEntries = ${stress ? 20000 : 128}, count = ${stress ? 3600 : 240}, replyBytes = ${stress ? 131072 : 4096};
       for (const historyMiB of ${JSON.stringify(stress ? [100] : [10, 100])}) for (const mode of ${JSON.stringify(stress ? ["stream"] : ["stream", "burst"])}) {
         const context = { workspaceId: 'benchmark', sessionId: 'benchmark-session', epoch: 'benchmark' };
@@ -93,9 +94,11 @@ try {
           isIdle: false, isStreaming: true, isCompacting: false, thinkingLevel: 'off', activeTools: [], revision: 'initial',
           history: { reset: true, header, baseSize: 0, baseId: null, entries, leafId: entries.at(-1).id } };
         const view = new PiSessionReadView();
+        const initialHeap = heapMiB();
         const initialStarted = performance.now();
         view.accept(checkpoint, context);
         const initialMs = performance.now() - initialStarted;
+        const initialHeapDeltaMiB = rounded(heapMiB() - initialHeap);
         const metadataStarted = performance.now();
         view.sessionManager.getSessionId(); view.sessionManager.getSessionFile();
         view.sessionManager.getCwd(); view.sessionManager.getLeafId();
@@ -171,7 +174,7 @@ try {
         view.accept({ ...delta, sequence: count + 1, history: { ...delta.history, entries: [appended], leafId: appended.id } }, context);
         const appendMs = performance.now() - appendStarted;
         assert.equal(view.sessionManager.getLeafId(), appended.id);
-        const result = { historyMiB, historyEntries, replyBytes, mode, count, initialMs: rounded(initialMs), metadataMs: rounded(metadataMs),
+        const result = { historyMiB, historyEntries, replyBytes, mode, count, initialMs: rounded(initialMs), initialHeapDeltaMiB, metadataMs: rounded(metadataMs),
           elapsedMs: rounded(elapsedMs), eventP95Ms: rounded(percentile(durations, .95)), eventMaxMs: rounded(Math.max(...durations)),
           deliveryP95Ms: rounded(percentile(latencies, .95)), deliveryMaxMs: rounded(Math.max(...latencies)),
           eventLoopMaxMs: rounded(histogram.max / 1e6), appendMs: rounded(appendMs) };

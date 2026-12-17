@@ -24,6 +24,8 @@ const MAX_CHUNKS = 40;
 export interface TypingSession {
   doc: Y.Doc;
   awareness: Awareness;
+  version?: number;
+  tree?: NodeTree;
 }
 
 export interface TypingHost {
@@ -31,6 +33,7 @@ export interface TypingHost {
   local: boolean;
   /** 正文当前的主进程会话；会话没了就停手 */
   session(): TypingSession | undefined;
+  beginTyping?(): () => void;
   submit(
     request: ScopedContentSubmission,
     assertCanWrite?: () => void,
@@ -42,29 +45,40 @@ export interface TypingHost {
   delay(ms: number): Promise<void>;
 }
 
+const focusedBlock = new WeakMap<Y.Doc, { version: number; focus: string; block: string }>();
+
 /** 有人（非 Agent）在这一块里编辑：光标落在同一顶层块且处于编辑态 */
 export function humanEditing(session: TypingSession, blockId: string): boolean {
-  const tree = new NodeTree(session.doc);
+  let tree: NodeTree | undefined;
   try {
-    const root = tree.rootBlockId(blockId);
-    if (!root) return false;
     for (const state of session.awareness.getStates().values()) {
       const user = state?.user as { agent?: boolean } | undefined;
       const focus = (state?.nodeTreeSelection as { range?: { focus?: unknown } } | undefined)?.range
         ?.focus;
       if (state?.activity !== "editing" || user?.agent || typeof focus !== "string") continue;
+      tree ??= session.tree ?? new NodeTree(session.doc);
+      const root = tree.rootBlockId(blockId);
+      if (!root) return false;
       try {
+        const cached = focusedBlock.get(session.doc);
+        if (cached && cached.version === session.version && cached.focus === focus) {
+          if (cached.block === root) return true;
+          continue;
+        }
         const position = tree.resolvePosition(
           Y.decodeRelativePosition(Buffer.from(focus, "base64"))
         );
-        if (position && tree.rootBlockId(position.parent) === root) return true;
+        const block = position && tree.rootBlockId(position.parent);
+        if (block && session.version !== undefined)
+          focusedBlock.set(session.doc, { version: session.version, focus, block });
+        if (block === root) return true;
       } catch {
         // 解析不了的选区（别的文档、旧状态）不算在这一块里
       }
     }
     return false;
   } finally {
-    tree.dispose();
+    if (tree !== session.tree) tree?.dispose();
   }
 }
 
@@ -136,6 +150,7 @@ export async function typeEdit(
         }
       : undefined;
   };
+  const finish = host.beginTyping?.();
   const context = new ScopedContentEditContext();
   try {
     for (const [index, chunk] of chunks.entries()) {
@@ -204,5 +219,6 @@ export async function typeEdit(
     return { status: "accepted", inverse };
   } finally {
     context.dispose();
+    finish?.();
   }
 }

@@ -15,6 +15,7 @@
  * 无组件生命周期的引用（store action / IPC command），组件卸载后调用依然安全。
  */
 import { produce } from "immer";
+import { registerChatMemory } from "@/utils/perf-trace";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ChatMessage, ChatSessionMessage, RequestMessage, ResponseMessage } from "@/types";
 // 类型导入（运行时不引入 @tau/shared，避免把编辑器包拉进测试模块图，见坑 9）
@@ -107,6 +108,7 @@ interface ConversationEntry {
   deps: PiChatRuntimeDeps;
   /** 标题生成进行中（防同一会话并发重复生成） */
   titleGenerating: boolean;
+  settling: number;
   /** 用户已请求停止，收尾轮的报错不展示（下一轮 agent_start 复位） */
   stopRequested: boolean;
   /** 挂载中的视图数（挂着的不回收） */
@@ -117,6 +119,36 @@ interface ConversationEntry {
 
 /** 空闲条目最多保留几条：超出按最近使用淘汰；在跑、等待交互、有队列/插话、挂着的不计入也不淘汰 */
 const MAX_IDLE_CONVERSATIONS = 20;
+// 只计算消息载荷的 UTF-16 预算，避免为了回收再序列化一份完整历史。
+const MAX_IDLE_PAYLOAD_BYTES = 64 * 1024 * 1024;
+const payloadSizes = new WeakMap<ChatSessionMessage[], number>();
+
+function payloadBytes(messages: ChatSessionMessage[]) {
+  const cached = payloadSizes.get(messages);
+  if (cached !== undefined) return cached;
+  let chars = 0;
+  for (const message of messages) {
+    if (typeof message.content === "string") chars += message.content.length;
+    else
+      for (const part of message.content)
+        chars += (part.type === "text" ? part.text : part.type === "image" ? part.image : part.file)
+          .length;
+    chars += message.reasoning_content?.length ?? 0;
+    for (const call of message.tool_calls ?? []) chars += call.function.arguments?.length ?? 0;
+    if ("assistant_blocks" in message) {
+      for (const block of message.assistant_blocks ?? []) {
+        if (block.type === "tool_call") {
+          chars += block.toolCall.function.arguments?.length ?? 0;
+          chars += block.execution?.input.length ?? 0;
+          chars += block.execution?.output?.length ?? 0;
+        } else chars += block.content.length;
+      }
+    }
+    if (chars * 2 > MAX_IDLE_PAYLOAD_BYTES) break;
+  }
+  payloadSizes.set(messages, chars * 2);
+  return chars * 2;
+}
 
 /** 一轮对话结束或失败时发布给壳层观察者（如 AI 任务通知），避免运行时耦合 UI */
 export interface PiChatRunOutcome {
@@ -193,6 +225,28 @@ class PiChatRuntime {
   constructor() {
     subscribePiSessionContexts(change => this.acceptSessionContext(change));
   }
+
+  memoryUsage() {
+    let chatMessages = 0,
+      idleChatBytes = 0,
+      chatRunning = 0,
+      sampledChats = 0;
+    for (const entry of this.conversations.values()) {
+      if (sampledChats >= 64) break;
+      sampledChats++;
+      const messages = entry.chat.current.messages;
+      chatMessages += messages.length;
+      if (entry.streaming || entry.pending) chatRunning++;
+      if (this.isIdle(entry)) idleChatBytes += payloadSizes.get(messages) ?? 0;
+    }
+    return {
+      chatCount: this.conversations.size,
+      sampledChats,
+      chatMessages,
+      chatRunning,
+      idleChatBytes,
+    };
+  }
   private acceptSessionContext(change: PiSessionContextChange): void {
     for (const [key, entry] of this.conversations) {
       if (entry.sessionId === change.sessionId && key === change.conversationKey) {
@@ -227,6 +281,7 @@ class PiChatRuntime {
       entry.reducer?.reset();
       entry.reducer = null;
       entry.sessionId = null;
+      runStats.delete(entry);
       entry.streaming = false;
       entry.pending = false;
       entry.queuePaused = true;
@@ -321,7 +376,21 @@ class PiChatRuntime {
     return undefined;
   }
 
+  private sweepScheduled = false;
+
+  // 同一轮提交先卸载旧视图再挂载新视图，等挂载计数稳定后再回收。
+  private scheduleSweep() {
+    if (this.sweepScheduled) return;
+    this.sweepScheduled = true;
+    queueMicrotask(() => {
+      this.sweepScheduled = false;
+      this.sweepIdle();
+    });
+  }
+
   private notify(conversationKey: string): void {
+    const entry = this.conversations.get(conversationKey);
+    if (entry && this.isIdle(entry)) this.scheduleSweep();
     this.listeners.forEach(listener => listener(conversationKey));
   }
 
@@ -342,6 +411,7 @@ class PiChatRuntime {
         pending: false,
         deps,
         titleGenerating: false,
+        settling: 0,
         stopRequested: false,
         mounts: 0,
         lastUsed: Date.now(),
@@ -368,13 +438,22 @@ class PiChatRuntime {
         current.lastUsed = Date.now();
         if (current.mounts === 0) current.deps = { ...current.deps, ui: undefined };
       }
-      this.sweepIdle();
+      this.scheduleSweep();
     };
   }
 
   /** 可回收 = 没挂着、不在跑、没有待处理交互、队列与插话为空、没在生成标题 */
   private isIdle(entry: ConversationEntry): boolean {
-    if (entry.mounts > 0 || entry.pending || entry.streaming || entry.titleGenerating) return false;
+    // 停止按钮先恢复输入框，宿主的最终回执仍需由订阅者收尾。
+    if (entry.stopRequested && runStats.has(entry)) return false;
+    if (
+      entry.mounts > 0 ||
+      entry.pending ||
+      entry.streaming ||
+      entry.settling ||
+      entry.titleGenerating
+    )
+      return false;
     if (entry.queue.length > 0 || entry.pendingSteers.length > 0) return false;
     if (entry.sessionId) {
       const snapshot = usePiInteractionStore.getState().sessions[entry.sessionId];
@@ -385,11 +464,20 @@ class PiChatRuntime {
   }
 
   /** 空闲条目超出上限时按最近使用淘汰（只清渲染端归约条目；宿主会话由主进程自己的空闲回收管） */
-  public sweepIdle(limit = MAX_IDLE_CONVERSATIONS): string[] {
+  public sweepIdle(limit = MAX_IDLE_CONVERSATIONS, budget = MAX_IDLE_PAYLOAD_BYTES): string[] {
     const idle = [...this.conversations.entries()]
       .filter(([, entry]) => this.isIdle(entry))
       .sort(([, a], [, b]) => b.lastUsed - a.lastUsed);
-    const doomed = idle.slice(limit).map(([key]) => key);
+    const doomed: string[] = [];
+    let retained = 0;
+    for (const [key, entry] of idle) {
+      const size = payloadBytes(entry.chat.current.messages);
+      if (retained >= limit || size > budget) doomed.push(key);
+      else {
+        retained++;
+        budget -= size;
+      }
+    }
     doomed.forEach(key => {
       const entry = this.conversations.get(key);
       if (entry) entry.deps.evict?.(entry.chat.current);
@@ -426,6 +514,7 @@ class PiChatRuntime {
     if (!entry || entry.sessionId === sessionId) return;
     entry.unsubscribe?.();
     entry.reducer?.reset();
+    if (entry.sessionId && entry.stopRequested) runStats.delete(entry);
     entry.sessionId = sessionId;
     const binding = getPiSessionContext(sessionId);
     if (binding?.conversationKey && binding.conversationKey !== key) {
@@ -904,7 +993,11 @@ class PiChatRuntime {
           // 退回待发送队首，由排空按普通消息发出（用户按过停止时队列是暂停的，等他处置）
           this.requeuePendingSteers(entry, key);
           entry.deps.ui?.onSettled?.(key);
-          void this.settleFromTranscript(entry);
+          entry.settling++;
+          void this.settleFromTranscript(entry).finally(() => {
+            entry.settling--;
+            if (!entry.mounts) this.scheduleSweep();
+          });
         },
       },
       entry.sessionId ?? undefined
@@ -1003,3 +1096,4 @@ class PiChatRuntime {
 }
 
 export const piChatRuntime = new PiChatRuntime();
+registerChatMemory(() => piChatRuntime.memoryUsage());
