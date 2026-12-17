@@ -497,6 +497,19 @@ it("测试连接无需历史会话，服务商拒绝请求时只记录脱敏诊�
     const detail = aiErrorDetail(result.error?.message ?? "");
     expect(detail).toContain("invalid parameter");
     expect(detail).not.toContain("test-credential");
+    for (const echo of [
+      "Incorrect API key provided: ",
+      "Authorization: Basic ",
+      "API key is ",
+      "HTTP 400 API key ",
+      "Invalid token ",
+      "Rate limit exceeded for API key ",
+      '400 {"client_secret":"',
+      '400 {"x_api_key":"',
+      '400 {"user_token":"',
+      "Set-Cookie: session=",
+    ])
+      expect(aiErrorDetail(echo + "test-credential")).not.toContain("test-credential");
     expect(warn).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ status: 400, kind: "http" })
@@ -768,15 +781,25 @@ it("首条消息还在保存标题时切后台，仍能启动生成并在回前�
   Object.defineProperty(owner, "visibilityState", { get: () => visibility });
   const unbind = bindMobileAiLifecycle(value, owner);
   try {
-    const sending = trackAiSubmission(
-      value.sessions.patch(ref, initial.revision, { title: "首条问题" }).then(async titled => {
-        const history = await value.sessions.get(ref);
-        expect(history.revision).toBe(titled.revision);
-        return value.runs.start(request(titled.revision));
-      })
+    const sending = trackAiSubmission(ticket =>
+      value.sessions
+        .patch(ref, initial.revision, { title: "首条问题" }, ticket)
+        .then(async titled => {
+          const history = await value.sessions.get(ref);
+          expect(history.revision).toBe(titled.revision);
+          return value.runs.start(request(titled.revision), ticket);
+        })
     );
     visibility = "hidden";
     owner.dispatchEvent(new Event("visibilitychange"));
+    await expect(
+      value.generation.start({
+        requestId: "late-generation",
+        databaseName: ref.databaseName,
+        model: request("").model,
+        messages: [{ role: "user", content: "后台新请求" }],
+      })
+    ).rejects.toMatchObject({ code: "AI_LIBRARY_BUSY" });
     expect((await (await sending).result).outcome).toBe("completed");
     await vi.waitFor(() => expect(native.releaseLibrary).toHaveBeenCalled());
     visibility = "visible";
@@ -809,6 +832,9 @@ it.each(["生成中", "完成后"])("切后台后保留回答，%s回前台不�
   });
   const handle = await value.runs.start(request(initial.revision));
   const suspended = value.lifecycle.suspend();
+  await expect(
+    value.sessions.create({ databaseName: ref.databaseName, scope: "other" })
+  ).rejects.toMatchObject({ code: "AI_LIBRARY_BUSY" });
   if (timing === "生成中") await value.lifecycle.resume();
   respond();
   expect((await handle.result).outcome).toBe("completed");
@@ -840,6 +866,93 @@ it("后台暂停阻止新调用，恢复前台不重放任务", async () => {
   await value.lifecycle.resume();
   expect(native.createModelFetch).not.toHaveBeenCalled();
   expect((await value.sessions.get(ref)).messages).toEqual([]);
+});
+
+it("后台初始化保留插件声明，已停用的远程工具不会在恢复时建立连接", async () => {
+  const value = service();
+  const scope = { databaseName: ref.databaseName };
+  await value.lifecycle.suspend();
+  value.tools.register(
+    {
+      id: "notes",
+      name: "notes",
+      description: "读取",
+      risk: "read",
+      sourceId: "plugin",
+      executionIdentity: "activation",
+      inputSchema: { type: "object" },
+    },
+    async () => ({ content: "ok" }),
+    scope
+  );
+  value.skills.registerSource(
+    {
+      id: "plugin",
+      revision: "v1",
+      list: async () => [{ id: "guide", path: "guide/SKILL.md" }],
+      read: async () => "---\nname: guide\ndescription: 文档读取\n---\n说明",
+    },
+    scope
+  );
+  const unsubscribe = value.mcp.subscribe(ref.databaseName, () => undefined);
+  await value.mcp.connect(ref.databaseName, {
+    id: "remote",
+    name: "远程",
+    transport: { type: "streamable-http", url: "https://validation.invalid/mcp" },
+  });
+  await value.mcp.disconnect(ref.databaseName, "remote");
+  unsubscribe();
+  await value.lifecycle.resume();
+  expect(value.tools.list(scope).map(tool => tool.id)).toContain("notes");
+  expect((await value.skills.list()).map(skill => skill.id)).toContain("plugin:guide");
+  expect(native.createMcpFetch).not.toHaveBeenCalled();
+  await value.lifecycle.releaseLibrary(ref.databaseName);
+  expect(value.tools.list(scope).map(tool => tool.id)).not.toContain("notes");
+  expect((await value.skills.list()).map(skill => skill.id)).not.toContain("plugin:guide");
+});
+
+it.each(["提交前", "等待释放时"])("快速返回后在%s重新切走，已接纳的首发不丢失", async phase => {
+  const value = service();
+  await create(value);
+  const owner = document.implementation.createHTMLDocument();
+  let visibility = "visible";
+  Object.defineProperty(owner, "visibilityState", { get: () => visibility });
+  const unbind = bindMobileAiLifecycle(value, owner);
+  const show = (visible: boolean) => {
+    visibility = visible ? "visible" : "hidden";
+    owner.dispatchEvent(new Event("visibilitychange"));
+  };
+  let finish!: () => void;
+  vi.mocked(native.releaseLibrary).mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        finish = resolve;
+      })
+  );
+  try {
+    show(false);
+    await vi.waitFor(() => expect(native.releaseLibrary).toHaveBeenCalled());
+    show(true);
+    let entered!: () => void;
+    const waiting = new Promise<void>(resolve => {
+      entered = resolve;
+    });
+    const submission = trackAiSubmission(async ticket => {
+      const ready = value.lifecycle.waitForResume(ticket);
+      entered();
+      await ready;
+      return value.sessions.create(
+        { databaseName: ref.databaseName, scope: "main-chat", id: "new-chat" },
+        ticket
+      );
+    });
+    if (phase === "等待释放时") await waiting;
+    show(false);
+    finish();
+    await expect(submission).resolves.toMatchObject({ messages: [] });
+  } finally {
+    unbind();
+  }
 });
 
 it("前台恢复请求不能越过随后发生的后台暂停", async () => {

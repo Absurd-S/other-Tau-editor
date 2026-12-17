@@ -12,7 +12,11 @@ import { PageHeader, PageHeaderTextButton } from "../../../components/PageHeader
 import { toast } from "../../../components/toast";
 import { useEdgeFade } from "../../../hooks/useScrollState";
 import { useNavigator } from "../../../router";
-import { aiErrorDetail } from "../../../services/ai/diagnostics";
+import {
+  aiErrorDetail,
+  aiFailureKind,
+  containsAiCredential,
+} from "../../../services/ai/diagnostics";
 import { LLM_FEATURES, modelLabel } from "../../../services/ai-settings";
 import type { MobileLlmProvider } from "../../../types";
 import { GroupCard, GroupNote, GroupRow, SwitchButton } from "../components/ui";
@@ -129,6 +133,12 @@ export function AiProviderPage(props: { providerId: string; preset?: string }) {
     }
   };
 
+  const testError = (message: string) =>
+    aiFailureKind({ code: "", message }) === "auth"
+      ? llmText("test.auth")
+      : containsAiCredential(message)
+        ? llmText("test.connectionFailed")
+        : aiErrorDetail(message);
   const runTest = async () => {
     const model = provider.models[0];
     if (!model) return setErrors({ models: "modelsRequired" });
@@ -146,14 +156,14 @@ export function AiProviderPage(props: { providerId: string; preset?: string }) {
           ? { status: "ok", ms: Math.round(performance.now() - started) }
           : {
               status: "error",
-              message: result.error && aiErrorDetail(result.error.message),
+              message: result.error && testError(result.error.message),
               code: "noReply",
             }
       );
     } catch (error) {
       setTest({
         status: "error",
-        message: error instanceof Error ? aiErrorDetail(error.message) : undefined,
+        message: error instanceof Error ? testError(error.message) : undefined,
         code: "connectionFailed",
       });
     }

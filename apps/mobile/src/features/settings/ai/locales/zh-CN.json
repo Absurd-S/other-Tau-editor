@@ -65,6 +65,7 @@
   "validation.maxTokensInvalid": "最大输出须为正整数",
   "validation.duplicateModel": "已有同 ID 的模型",
   "test.noReply": "模型没有正常回复",
+  "test.auth": "认证失败，请检查 API Key 和服务商权限",
   "test.connectionFailed": "连接失败",
   "feature.chat.label": "对话",
   "feature.chat.description": "聊天、提问笔记、整理内容",

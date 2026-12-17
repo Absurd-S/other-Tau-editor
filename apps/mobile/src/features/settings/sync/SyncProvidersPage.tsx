@@ -1,5 +1,6 @@
 // 同步服务列表：点已配置的行即切换（先探测云端），点 ⓘ 进服务页修改配置；未配置的行整行进服务页。
 
+import { storageTranslator } from "../storage/i18n";
 import { syncTranslator, useSyncI18n } from "./i18n";
 import { useRef } from "react";
 import { Check, ChevronRight, Info, LoaderCircle, Plus } from "lucide-react";
@@ -79,6 +80,11 @@ export function SyncProvidersPage() {
                         <span className="text-ink-3 text-tau-sm block truncate">
                           {provider.summary(setting)}
                         </span>
+                        {provider.foregroundOnly && (
+                          <span className="text-ink-3 text-tau-sm block">
+                            {storageTranslator.t("provider.foregroundOnly")}
+                          </span>
+                        )}
                       </span>
                       {switcher.probing === provider.id ? (
                         <LoaderCircle

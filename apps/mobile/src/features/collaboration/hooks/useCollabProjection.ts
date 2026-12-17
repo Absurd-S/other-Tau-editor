@@ -1,3 +1,4 @@
+import { isMobileForeground, observeMobileLifecycle } from "../../../services/mobile-lifecycle";
 import { useEffect, useRef } from "react";
 import type { ContentCollaborationBinding } from "@tau/editor-collab";
 import { NODE_DOCUMENT_VERSION } from "@tau/collaboration";
@@ -21,7 +22,10 @@ export function useCollabProjection(
     )
       return;
     let notified = false;
+    const active = () =>
+      isMobileForeground() && !collaborationManager.session(binding.doc.guid)?.suspended;
     const project = () => {
+      if (!active()) return;
       try {
         latest.current.guard?.();
         if (latest.current.canWrite?.() === false) return;
@@ -30,15 +34,26 @@ export function useCollabProjection(
       }
       void (latest.current.project?.() ?? collaborationManager.project(binding.doc.guid)).catch(
         failure => {
-          if (!notified) {
+          if (
+            !notified &&
+            active() &&
+            !(failure instanceof DOMException && failure.name === "AbortError")
+          ) {
             notified = true;
             toast.warning(roomFailureText(failure, "projection.failed"));
           }
         }
       );
     };
-    const timer = setInterval(project, 2000);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const poll = (foreground: boolean) => {
+      clearInterval(timer);
+      if (foreground) timer = setInterval(project, 2000);
+    };
+    const stop = observeMobileLifecycle(poll);
+    poll(isMobileForeground());
     return () => {
+      stop();
       clearInterval(timer);
       project();
     };

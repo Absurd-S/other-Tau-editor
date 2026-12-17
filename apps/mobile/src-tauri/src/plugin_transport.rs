@@ -23,11 +23,24 @@ fn transport() -> &'static Mutex<Transport> {
     STATE.get_or_init(|| Mutex::new(Transport::default()))
 }
 
-struct PendingRequest(String);
-impl Drop for PendingRequest {
+struct PendingRequest<'a> {
+    id: String,
+    upload: Option<(&'a AppHandle, &'a str)>,
+}
+impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = transport().lock() {
-            state.pending.remove(&self.0);
+        let cancelled = transport()
+            .lock()
+            .is_ok_and(|mut state| state.pending.remove(&self.id).is_some());
+        if let (true, Some((app, token))) = (cancelled, self.upload) {
+            crate::plugin_fetch::cancel_upload(&self.id);
+            let _ = app.emit_to(
+                "main",
+                "plugin-provider-request",
+                json!({
+                    "kind": "cancel", "requestId": self.id, "token": token,
+                }),
+            );
         }
     }
 }
@@ -47,8 +60,19 @@ pub(crate) fn with_host<T>(
     token: &str,
     run: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
+    with_request(token, None, run)
+}
+
+pub(crate) fn with_request<T>(
+    token: &str,
+    request_id: Option<&str>,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let state = transport().lock().map_err(|_| "插件传输状态不可用")?;
     assert_host(&state, token)?;
+    if request_id.is_some_and(|id| !state.pending.contains_key(id)) {
+        return Err("FETCH_CANCELLED:上传任务已结束".into());
+    }
     run()
 }
 pub(crate) fn with_database<T>(
@@ -172,7 +196,10 @@ pub(crate) async fn request(app: &AppHandle, token: &str, mut message: Value) ->
         }
         state.pending.insert(id.clone(), sender);
     }
-    let _pending = PendingRequest(id.clone());
+    let _pending = PendingRequest {
+        id: id.clone(),
+        upload: (message["kind"] == "upload").then_some((app, token)),
+    };
     message["requestId"] = json!(id);
     message["token"] = json!(token);
     let result = match app.emit_to("main", "plugin-provider-request", message) {
@@ -224,7 +251,10 @@ mod tests {
             .pending
             .insert(id.clone(), sender);
         {
-            let _pending = PendingRequest(id.clone());
+            let _pending = PendingRequest {
+                id: id.clone(),
+                upload: None,
+            };
         }
         assert!(!transport().lock().unwrap().pending.contains_key(&id));
     }

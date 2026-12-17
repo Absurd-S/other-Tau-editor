@@ -4,7 +4,12 @@ import { toast } from "@tau/ui";
 import { RendererTTSRegistry } from "@tau/plugins/tts-host";
 import { ImageProviderRegistry } from "@tau/plugins/images-host";
 import type { PluginWebSocket } from "@tau/plugins";
-import { RendererSyncRegistry, RendererUploadRegistry } from "@tau/plugins/provider-host";
+import { isMobileForeground } from "../../services/mobile-lifecycle";
+import {
+  RendererSyncRegistry,
+  RendererUploadRegistry,
+  type ProviderTask,
+} from "@tau/plugins/provider-host";
 import { copyJson } from "@tau/plugins/host";
 import { getMobileSettingSnapshot } from "../../services/mobileSettingsBridge";
 import {
@@ -87,8 +92,14 @@ export class MobilePluginRuntime {
   readonly asr = new ASRProviderRegistry();
   readonly tts = new RendererTTSRegistry();
   readonly images = new ImageProviderRegistry();
-  websocket?: PluginWebSocket;
-  fetch?: (input: RequestInfo | URL, init?: RequestInit, pluginId?: string) => Promise<Response>;
+  websocket?: (task?: ProviderTask) => PluginWebSocket;
+  fetch?: (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+    pluginId?: string,
+    uploadRequestId?: string,
+    task?: ProviderTask
+  ) => Promise<Response>;
   readonly content = new ContentPluginRegistry();
   readonly pages = new Map<string, MobilePluginPage>();
   readonly entries = new Map<
@@ -264,11 +275,15 @@ export class MobilePluginRuntime {
             images: this.images,
           }
         : {}),
-      websocket: {
-        connect: (url, protocols, options) => {
-          if (!this.websocket) throw new Error("插件网络尚未就绪");
-          return this.websocket.connect(url, protocols, options);
-        },
+      websocket: (context, task) => {
+        if (!this.websocket) throw new Error("插件网络尚未就绪");
+        if (task?.kind === "replica") return this.websocket(task);
+        if (
+          this.sync.list().some(item => item.context === context) ||
+          this.upload.list().some(item => item.context === context)
+        )
+          return this.websocket({ kind: "foreground" });
+        return this.websocket();
       },
       upload: {
         register: (context, definition) => this.upload.register(context, definition),
@@ -293,7 +308,18 @@ export class MobilePluginRuntime {
       },
       fetch: (input, init, owner) => {
         if (!this.fetch) throw new Error("插件网络尚未就绪");
-        return this.fetch(input, init, owner?.pluginId);
+        let task = owner?.task;
+        if (
+          !task &&
+          owner &&
+          (this.sync.list().some(item => item.context.pluginId === owner.pluginId) ||
+            this.upload.list().some(item => item.context.pluginId === owner.pluginId))
+        ) {
+          // 旧提供方和绕过任务 fetch 的请求都没有后台授权。
+          if (!isMobileForeground()) throw new DOMException("存储插件仅支持前台请求", "AbortError");
+          task = { kind: "foreground" };
+        }
+        return this.fetch(input, init, owner?.pluginId, owner?.uploadRequestId, task);
       },
       pages: {
         register: (context, definition) => {

@@ -107,8 +107,7 @@ export async function requestToolApprovalRevision(
 ): Promise<boolean> {
   const found = findBySession(execution);
   if (found?.approval?.requestId !== requestId) return false;
-  await requestApprovalRevision(found.chat.sessionId, found.approval, feedback);
-  return true;
+  return requestApprovalRevision(found.chat.sessionId, found.approval, feedback);
 }
 
 let configured = false;

@@ -2,6 +2,7 @@
   "destination.add": "添加上传服务",
   "destination.current": "当前",
   "processing.title": "处理",
+  "provider.foregroundOnly": "仅支持前台运行，请更新插件以支持后台任务",
   "provider.legacy": "插件版本较旧，更新后才能修改配置",
   "provider.configured": "已配置",
   "provider.notConfigured": "尚未配置",

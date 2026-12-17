@@ -1,3 +1,4 @@
+import { replaceLocalLibrary, setActiveDatabase } from "../../database-runtime";
 import { beforeEach, expect, it, vi } from "vitest";
 import { Role, type ChatSessionMessage } from "@tau/shared/chat-core";
 import type { AiRuntimeNotification } from "@tau/ai/runtime";
@@ -7,6 +8,7 @@ import {
   createChat,
   listRecentChats,
   regenerateLast,
+  requestApprovalRevision,
   releaseChatLibrary,
   refreshChatLibrary,
   sendMessage,
@@ -16,6 +18,11 @@ import { selectActiveChatActivity, type ChatState } from "../chatStore";
 import { getQueryClient } from "../../../router/query/PageQueryProvider";
 
 const service = vi.hoisted(() => ({
+  lifecycle: {
+    waitForResume: async () => undefined,
+    prepareMaintenance: async () => () => undefined,
+    restoreMcp: vi.fn(async (_name: string) => undefined),
+  },
   tools: { list: vi.fn() },
   sessions: {
     create: vi.fn(async () => ({ row: { title: "已有对话" }, messages: [], revision: "r1" })),
@@ -28,6 +35,7 @@ const service = vi.hoisted(() => ({
     })),
   },
   runs: {
+    abort: vi.fn(async (_runId: string) => undefined),
     start: vi.fn(async (_request: AiRunStartRequest) => undefined),
     subscribe: vi.fn(
       (_id: string, _listener: (event: AiRuntimeNotification) => void) => () => undefined
@@ -288,7 +296,7 @@ it("每轮读取本库当前工具，插件新增和停用立即反映到聊天�
   service.tools.list.mockReturnValue([{ id: "host:read" }, { id: "plugin:notes:lookup" }]);
   await sendMessage("chat-1", "查找笔记");
   expect(service.tools.list).toHaveBeenCalledWith({ databaseName: "one.db" });
-  expect(service.runs.start).toHaveBeenLastCalledWith(
+  expect(service.runs.start.mock.calls.at(-1)?.[0]).toEqual(
     expect.objectContaining({
       toolIds: ["host:read", "plugin:notes:lookup"],
     })
@@ -296,7 +304,7 @@ it("每轮读取本库当前工具，插件新增和停用立即反映到聊天�
   useChatStore.getState().patch("chat-1", { runId: null });
   service.tools.list.mockReturnValue([{ id: "plugin:calendar:lookup" }]);
   await sendMessage("chat-1", "再查日程");
-  expect(service.runs.start).toHaveBeenLastCalledWith(
+  expect(service.runs.start.mock.calls.at(-1)?.[0]).toEqual(
     expect.objectContaining({
       toolIds: ["host:read", "plugin:calendar:lookup"],
     })
@@ -348,7 +356,7 @@ it("订阅同步回放已结束运行时仍完成收尾并释放订阅，不把�
 it("手动 Skill 绑定消息并进入运行，历史重新生成仍携带原选择", async () => {
   const input = { text: "整理周报", skillIds: ["notes:weekly", "notes:weekly"] };
   await sendMessage("chat-1", input);
-  expect(service.runs.start).toHaveBeenLastCalledWith(
+  expect(service.runs.start.mock.calls.at(-1)?.[0]).toEqual(
     expect.objectContaining({
       skillIds: ["notes:weekly"],
       message: [{ type: "text", text: "整理周报", skills: ["notes:weekly"] }],
@@ -362,9 +370,10 @@ it("手动 Skill 绑定消息并进入运行，历史重新生成仍携带原选
   expect(service.sessions.editHistory).toHaveBeenCalledWith(
     { databaseName: "one.db", sessionId: "chat-1" },
     "r1",
-    { kind: "rewind", entryId: "user-entry" }
+    { kind: "rewind", entryId: "user-entry" },
+    expect.any(Symbol)
   );
-  expect(service.runs.start).toHaveBeenLastCalledWith(
+  expect(service.runs.start.mock.calls.at(-1)?.[0]).toEqual(
     expect.objectContaining({
       expectedRevision: "r2",
       skillIds: ["notes:weekly"],
@@ -383,7 +392,7 @@ it("纯图片的手动 Skill 保留在展示消息中，不改变图片输入", 
 
 it("内置 Skill 的历史标识与桌面一致，运行时恢复来源限定", async () => {
   await sendMessage("chat-1", { text: "查数据库", skillIds: ["internal:database-schema"] });
-  expect(service.runs.start).toHaveBeenLastCalledWith(
+  expect(service.runs.start.mock.calls.at(-1)?.[0]).toEqual(
     expect.objectContaining({
       message: [{ type: "text", text: "查数据库", skills: ["database-schema"] }],
       skillIds: ["internal:database-schema"],
@@ -487,7 +496,63 @@ it("较早运行的延迟重读不能覆盖后续已完成运行", async () => {
   await Promise.resolve();
   expect(useChatStore.getState().chats["chat-1"]).toMatchObject({ revision: "r3", title: "new" });
   await sendMessage("chat-1", "继续");
-  expect(service.runs.start).toHaveBeenLastCalledWith(
+  expect(service.runs.start.mock.calls.at(-1)?.[0]).toEqual(
     expect.objectContaining({ expectedRevision: "r3" })
   );
+});
+
+it("切库完成后不再刷新上个库的已打开对话", async () => {
+  setActiveDatabase("one.db");
+  try {
+    await replaceLocalLibrary("one.db", async () => setActiveDatabase("other.db"));
+    await refreshChatLibrary("one.db", () => undefined);
+    expect(service.sessions.get).not.toHaveBeenCalled();
+    await expect(
+      createChat("one.db", "stale", { providerId: "provider", modelId: "model" })
+    ).rejects.toThrow("DATABASE_REPLACED");
+  } finally {
+    setActiveDatabase("");
+  }
+});
+
+it("审批修改已提交时，结束旧运行期间切后台也能发送原修改意见", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const approval = {
+    requestId: "approval",
+    executionId: "operation",
+    revision: 1,
+    toolName: "create_card",
+  } as ChatState["approvals"][number];
+  useChatStore.getState().patch("chat-1", { runId: "old", approvals: [approval] });
+  service.runs.abort.mockImplementationOnce(async () => {
+    visibility.mockReturnValue("hidden");
+    useChatStore.getState().patch("chat-1", { runId: null, approvals: [] });
+  });
+  try {
+    await expect(requestApprovalRevision("chat-1", approval, "删去第二段")).resolves.toBe(true);
+    expect(service.runs.start.mock.calls.at(-1)?.[0].message).toEqual([
+      { type: "text", text: expect.stringContaining("删去第二段") },
+    ]);
+  } finally {
+    visibility.mockRestore();
+  }
+});
+
+it("切库失败解除阻塞后，仍在原库时恢复声明和历史刷新", async () => {
+  setActiveDatabase("one.db");
+  try {
+    await expect(
+      replaceLocalLibrary("one.db", async () => {
+        throw new Error("切库失败");
+      })
+    ).rejects.toThrow("切库失败");
+    expect(service.lifecycle.restoreMcp).toHaveBeenCalledWith("one.db");
+    await refreshChatLibrary("one.db", () => undefined);
+    expect(service.sessions.get).toHaveBeenCalledWith({
+      databaseName: "one.db",
+      sessionId: "chat-1",
+    });
+  } finally {
+    setActiveDatabase("");
+  }
 });

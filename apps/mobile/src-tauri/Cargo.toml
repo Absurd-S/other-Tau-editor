@@ -28,6 +28,7 @@ tauri-plugin-native-speech = { path = "plugins/native-speech" }
 tauri-plugin-native-record = { path = "plugins/native-record" }
 tauri-plugin-plugin-secrets = { path = "plugins/plugin-secrets" }
 tauri-plugin-local-notify = { path = "plugins/local-notify" }
+tauri-plugin-replica-work = { path = "plugins/replica-work" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 ryu-js = "1.0.4"

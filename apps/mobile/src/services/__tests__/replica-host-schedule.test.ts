@@ -1,4 +1,7 @@
 // @vitest-environment node
+import { Channel } from "@tauri-apps/api/core";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { bindMobileReplicaWork } from "../replica-work";
 import { afterEach, expect, it, vi } from "vitest";
 import { MobileReplicaHost } from "../replica-host";
 import { peer } from "../../../../desktop/src-electron/eval/replication/fixture";
@@ -67,6 +70,7 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
       schemaRevision: 1,
       options: { policies: { folders: {} } },
       pendingLocal: async () => false,
+      supportsBackground: () => true,
       async provider() {
         online = true;
         return {
@@ -108,7 +112,7 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
       await host.suspend();
       expect(saving).toBe(true);
     }
-    expect(online).toBe(false);
+    expect(online).toBe(phase === "已就绪");
     if (phase === "核验超时") {
       expect(closed).toBe(true);
       return;
@@ -116,13 +120,16 @@ it.each(["核验中", "已就绪", "核验超时"])("%s隐藏后按期限复用�
     expect(closed).toBe(false);
     store.write(db => db.exec("INSERT INTO folders(title)VALUES('offline')"));
     const suffix = "/events/" + bytesHash(store.frames().at(-1)!) + ".bin";
-    expect([...objects.keys()].some(name => name.endsWith(suffix))).toBe(false);
+    await vi.advanceTimersByTimeAsync(500);
+    expect([...objects.keys()].some(name => name.endsWith(suffix))).toBe(phase === "已就绪");
     await host.resume();
     // 挂起时的签发晚于前台恢复失败，不能撤销恢复后重新确认的离线修改。
     if (saving) rejectSigning(new Error("REPLICA_PAGES_STALE"));
     await vi.advanceTimersByTimeAsync(0);
     expect(host.status.phase).not.toBe("error");
     expect([...objects.keys()].some(name => name.endsWith(suffix))).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(closed).toBe(false);
     await host.pause();
     expect(closed).toBe(true);
     expect(online).toBe(false);
@@ -221,6 +228,7 @@ it("关闭自动同步的冷宿主只读耐久状态，不创建网络会话；�
       },
       schemaRevision: 1,
       options: { policies: { entries: {} } },
+      supportsBackground: () => true,
       schedule: {
         async read() {
           return config;
@@ -247,6 +255,16 @@ it("关闭自动同步的冷宿主只读耐久状态，不创建网络会话；�
     await vi.advanceTimersByTimeAsync(3_600_000);
     await host.resume();
     expect(connects).toBe(0);
+    // 点击立即同步时仍在等资料库身份，回复到达时用户已经切走。
+    vi.stubGlobal("document", { visibilityState: "hidden" });
+    try {
+      await host.suspend();
+      await expect(host.syncNow()).rejects.toMatchObject({ name: "AbortError" });
+      expect(host.status.phase).toBe("stopped");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    await host.resume();
     await host.writeSyncConfiguration({
       ...config,
       pollIntervalMs: 600_000,
@@ -275,5 +293,135 @@ it("关闭自动同步的冷宿主只读耐久状态，不创建网络会话；�
     expect(connects).toBe(0);
   } finally {
     await host.close();
+  }
+});
+
+it("iOS 快切时只接受本次收尾到期通知，未确认编辑由下一次系统刷新补传", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const store = await peer();
+  const view = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  vi.stubGlobal("document", view);
+  vi.stubGlobal("window", globalThis);
+  vi.stubGlobal("navigator", { platform: "MacIntel", maxTouchPoints: 5, userAgent: "Macintosh" });
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  vi.stubGlobal("__TAURI_EVENT_PLUGIN_INTERNALS__", {});
+  const listeners = new Map<string, Channel<unknown>>();
+  const drains: { owner: string; drain: string }[] = [];
+  let completed: unknown;
+  mockIPC((command, args) => {
+    if (args && "handler" in args && args.handler instanceof Channel)
+      listeners.set(String(args.event), args.handler);
+    if (command.endsWith("|configure") && args && "drain" in args && typeof args.drain === "string")
+      drains.push({ owner: String(args.owner), drain: args.drain });
+    if (command.endsWith("|claim")) return Date.now() + 25_000;
+    if (command.endsWith("|finish") && args && "outcome" in args) completed = args.outcome;
+  });
+  const remote = new Map<string, Uint8Array>();
+  let waiting = false;
+  let needsPreparation = false;
+  let prepared = "";
+  let notifyPreparation: () => void = () => undefined;
+  const preparation = {
+    subscribe(listener: () => void) {
+      notifyPreparation = listener;
+      return () => {
+        notifyPreparation = () => undefined;
+      };
+    },
+    pending: () => needsPreparation,
+    async flush(check: () => void) {
+      check();
+      store.write(db => db.exec("INSERT INTO folders(title)VALUES('prepared')"));
+      const frame = store.frames().at(-1);
+      if (!frame) throw new Error("缺少正文变更");
+      prepared = `/events/${bytesHash(frame)}.bin`;
+      needsPreparation = false;
+    },
+  };
+  planning.open.mockResolvedValue({
+    endpoint: store,
+    closed: false,
+    close: async () => undefined,
+    flushPageReceipt: async () => undefined,
+  });
+  const host = new MobileReplicaHost(
+    {
+      scope: {
+        database: "library",
+        configuration: {
+          sourceId: store.configuration.source,
+          epoch: store.configuration.epoch,
+          actor: store.configuration.actor,
+          generation: "current",
+          profileHash: store.profile.hash,
+          tables: ["folders"],
+        },
+      },
+      schemaRevision: 1,
+      options: { policies: { folders: {} } },
+      preparation: () => preparation,
+      supportsBackground: () => true,
+      provider: async signal => ({
+        get: async name => remote.get(name),
+        putImmutable: async (name, bytes) => {
+          if (name.includes("/events/") && !waiting) {
+            waiting = true;
+            await new Promise<void>(resolve =>
+              signal.addEventListener("abort", () => resolve(), { once: true })
+            );
+            signal.throwIfAborted();
+          }
+          remote.set(name, bytes.slice());
+        },
+        list: async prefix => ({ names: [...remote.keys()].filter(key => key.startsWith(prefix)) }),
+      }),
+    },
+    () => undefined
+  );
+  const stop = bindMobileReplicaWork(host);
+  const show = (visible: boolean) => {
+    view.visibilityState = visible ? "visible" : "hidden";
+    view.dispatchEvent(new Event("visibilitychange"));
+    return visible ? host.resume() : host.suspend();
+  };
+  try {
+    await host.resume();
+    drains.length = 0;
+    needsPreparation = true;
+    notifyPreparation();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(drains.at(-1)).toMatchObject({ owner: expect.any(String), drain: expect.any(String) });
+    drains.length = 0;
+    needsPreparation = false;
+    notifyPreparation();
+    store.write(db => db.exec("INSERT INTO folders(title)VALUES('last edit')"));
+    const frame = store.frames().at(-1);
+    if (!frame) throw new Error("缺少本机编辑");
+    const uploaded = () =>
+      [...remote.keys()].some(name => name.endsWith(`/events/${bytesHash(frame)}.bin`));
+    await vi.advanceTimersByTimeAsync(0);
+    const previous = drains.at(-1);
+    if (!previous) throw new Error("编辑未登记收尾");
+    await show(false);
+    await vi.waitFor(() => expect(waiting).toBe(true));
+    await show(true);
+    await show(false);
+    await vi.advanceTimersByTimeAsync(0);
+    listeners.get("expire")?.onmessage(previous);
+    expect(host.canPrepareInBackground).toBe(true);
+    listeners.get("expire")?.onmessage(drains.at(-1));
+    await vi.waitFor(() => expect(host.status.phase).toBe("stopped"));
+    expect(uploaded()).toBe(false);
+    needsPreparation = true;
+    listeners.get("run")?.onmessage({ owner: previous.owner, id: "refresh", upload: false });
+    await vi.waitFor(() => expect(completed).toBe("done"));
+    expect(uploaded()).toBe(true);
+    expect(prepared && [...remote.keys()].some(name => name.endsWith(prepared))).toBe(true);
+  } finally {
+    await stop();
+    await host.close();
+    store.close();
+    planning.open.mockReset();
+    vi.unstubAllGlobals();
   }
 });

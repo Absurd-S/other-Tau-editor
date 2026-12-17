@@ -1,3 +1,4 @@
+import { isMobileForeground, observeMobileLifecycle } from "../../services/mobile-lifecycle";
 import { mobileDeviceName } from "../../services/device-name";
 import { useEffect, useSyncExternalStore } from "react";
 import { useAppContext } from "../../app/AppContext";
@@ -14,7 +15,7 @@ export function CollaborationBackground() {
     let retained: { release(): void } | undefined;
     let running: Promise<void> | undefined;
     const resume = () => {
-      if (disposed || document.visibilityState === "hidden") return;
+      if (disposed || !isMobileForeground()) return;
       running ??= (async () => {
         const cached = await collabListCache();
         if (
@@ -45,12 +46,12 @@ export function CollaborationBackground() {
         });
     };
     window.addEventListener("online", resume);
-    document.addEventListener("visibilitychange", resume);
+    const unsubscribe = observeMobileLifecycle(resume);
     resume();
     return () => {
       disposed = true;
       window.removeEventListener("online", resume);
-      document.removeEventListener("visibilitychange", resume);
+      unsubscribe();
       retained?.release();
     };
   }, [setting, phase]);

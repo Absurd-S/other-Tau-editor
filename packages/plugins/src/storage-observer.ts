@@ -9,7 +9,7 @@ export interface PluginStorageObserverOptions {
 
 /** 插件侧有界观察，不依赖宿主额外通知或解释业务字段。 */
 export function observePluginValue<T>(
-  context: Pick<PluginContext, "signal">,
+  context: Pick<PluginContext, "signal"> & Partial<Pick<PluginContext, "environmentChanges">>,
   read: () => Promise<T>,
   changed: (value: T) => void | Promise<void>,
   options: PluginStorageObserverOptions = {}
@@ -20,7 +20,7 @@ export function observePluginValue<T>(
   let disposed = false;
   let running = false;
   let previous: string | undefined;
-  let appForeground = true;
+  let appForeground = context.environmentChanges?.isForeground?.() ?? true;
   const visible = () => appForeground && globalThis.document?.visibilityState !== "hidden";
   const active = () => !disposed && !context.signal.aborted;
   const dispose = () => {
@@ -79,7 +79,8 @@ export function observePluginValue<T>(
 }
 
 export function observePluginStorage(
-  context: Pick<PluginContext, "storage" | "signal">,
+  context: Pick<PluginContext, "storage" | "signal"> &
+    Partial<Pick<PluginContext, "environmentChanges">>,
   keys: readonly string[],
   changed: (snapshot: PluginStorageSnapshot) => void | Promise<void>,
   options: PluginStorageObserverOptions = {}

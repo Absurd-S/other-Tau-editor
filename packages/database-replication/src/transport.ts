@@ -333,6 +333,7 @@ export class AutomaticReplicaSync {
   readonly #session = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   #status: ReplicationStatus = { phase: "stopped" };
   #running = false;
+  #backgroundUntil?: number;
   #lifecycleGeneration = 0;
   #projectionDay: string | undefined;
   #checkpointUploaded = false;
@@ -385,6 +386,7 @@ export class AutomaticReplicaSync {
   #nextInputCheck = 0;
   #rebuiltCursors = new Set<ReplicaIndex["rebuild"] | "frames" | "changes">();
   #pendingLocal = false;
+  #deferredLocal = false;
   #localQueuedAt?: number;
   #listing = false;
   #preparingLocal?: Promise<void>;
@@ -523,6 +525,7 @@ export class AutomaticReplicaSync {
     this.#configuration = readReplicaSyncConfiguration(value);
     this.#pollOverride = undefined;
     if (!value.autoSyncEnabled) {
+      if (this.#task && this.#backgroundUntil !== undefined) this.#deferredLocal = true;
       this.#maintenanceGeneration++;
       this.#maintenancePending = false;
       this.#localQueuedAt = this.#pushQueuedAt = undefined;
@@ -574,6 +577,12 @@ export class AutomaticReplicaSync {
       this.diagnostics.emit("capture", "start", { trigger: "local", watchState: this.#watchState });
       if (this.#listing) this.prepareLocalCapture();
     }
+    if (this.#task && this.#backgroundUntil !== undefined && !this.#configuration.autoSyncEnabled) {
+      // 只收尾离开前授权的手动轮次，后续提交留到下一次主动同步。
+      this.#deferredLocal = true;
+      this.publishPending();
+      return;
+    }
     if (this.#task) {
       this.#dirty = true;
       if (this.#trigger !== "manual") this.#trigger = "local";
@@ -592,7 +601,7 @@ export class AutomaticReplicaSync {
       !this.#task &&
       this.#running &&
       this.#configuration.autoSyncEnabled &&
-      (this.#pushAvailable || this.#replayError) &&
+      (this.#pushAvailable || this.#replayError || this.#backgroundUntil !== undefined) &&
       !this.#localTimer
     ) {
       this.#localTimer = setTimeout(() => {
@@ -603,6 +612,60 @@ export class AutomaticReplicaSync {
       // 合并等待期间可以转换已提交的本机事务，不提前发送或确认任何原件。
       this.prepareLocalCapture();
     }
+  }
+  /** 后台只处理现有工作和变更通知，普通轮询、空闲维护与断线重订阅留给前台。 */
+  setBackgroundDeadline(until: number | undefined): void {
+    if (this.#backgroundUntil === until) return;
+    this.#backgroundUntil = until;
+    if (!this.#running) return;
+    if (until === undefined) {
+      if (!this.#stopWatch && this.#watchState === "disconnected") this.bindWatch();
+    } else {
+      // 原生提交通知可能迟到。手动收尾只传已读取的数据，不再获取会补捕获的新发件页。
+      if (this.#task && !this.#configuration.autoSyncEnabled) this.#deferredLocal = true;
+      this.#maintenanceGeneration++;
+      this.#maintenanceInterrupt++;
+      this.#interruptIdleWait?.();
+      if (this.#watchState === "reconnecting" || this.#watchState === "disconnected")
+        this.deferWatch();
+      // 切走前的最后一批写入不再等合并定时器，也不能借切后台跳过原有退避。
+      if (
+        this.#configuration.autoSyncEnabled &&
+        this.#pendingLocal &&
+        !this.#task &&
+        this.#retryAt === undefined
+      ) {
+        this.#localQueuedAt ??= Date.now();
+        this.schedule("local");
+      }
+    }
+    this.armTimer();
+  }
+  private deferWatch(): void {
+    // 断开订阅只撤销后续通知，已收到的变化仍须在剩余时间内补拉。
+    const queued = this.#pushTimer !== undefined;
+    clearTimeout(this.#pushTimer);
+    this.#pushTimer = undefined;
+    this.#watchGeneration++;
+    this.#stopWatch?.();
+    this.#stopWatch = undefined;
+    this.#pushAvailable = false;
+    this.#watchState = "disconnected";
+    this.statusChanged(this.#status);
+    if (queued) this.schedule("push");
+  }
+  /** 系统唤醒只做本轮自动收发，不清除离线退避，也不为此建立实时订阅。 */
+  async runBackgroundCheck(): Promise<boolean> {
+    if (
+      !this.#running ||
+      !this.#configuration.autoSyncEnabled ||
+      this.#backgroundUntil === undefined ||
+      Date.now() >= this.#backgroundUntil ||
+      (this.#retryAt !== undefined && Date.now() < this.#retryAt)
+    )
+      return false;
+    await this.perform("poll");
+    return this.#running && this.#status.phase === "idle" && !this.#pendingLocal;
   }
   async foreground(): Promise<void> {
     if (
@@ -876,6 +939,8 @@ export class AutomaticReplicaSync {
     return () => this.#listeners.delete(listener);
   }
   private statusChanged(status: ReplicationStatus): void {
+    // 本机没有待发内容也不能证明被中断的手动检查已经读完远端。
+    if (this.#deferredLocal && status.phase === "idle") status = { ...status, phase: "waiting" };
     status = {
       ...status,
       sessionId: this.#session,
@@ -944,6 +1009,11 @@ export class AutomaticReplicaSync {
   private armTimer(): void {
     this.clearTimer();
     if (!this.#running || !this.#configuration.autoSyncEnabled || this.#task) return;
+    if (
+      this.#backgroundUntil !== undefined &&
+      (this.#retryAt === undefined || this.#retryAt >= this.#backgroundUntil)
+    )
+      return;
     const idlePush =
       this.#watchState === "connected" &&
       this.#status.phase === "idle" &&
@@ -973,7 +1043,7 @@ export class AutomaticReplicaSync {
     this.#stopWatch = undefined;
     this.#pushAvailable = false;
     this.#watchState = "unsupported";
-    if (this.#running && this.#configuration.autoSyncEnabled)
+    if (this.#running && this.#configuration.autoSyncEnabled && this.#backgroundUntil === undefined)
       this.#stopWatch = this.provider.watch?.(
         this.libraryRoot,
         () => {
@@ -1004,6 +1074,13 @@ export class AutomaticReplicaSync {
           )
             return;
           this.#pushAvailable = state !== "unsupported";
+          if (
+            this.#backgroundUntil !== undefined &&
+            (state === "disconnected" || state === "reconnecting")
+          ) {
+            this.deferWatch();
+            return;
+          }
           const previous = this.#watchState;
           this.#watchState = state;
           if (state !== previous) {
@@ -1020,6 +1097,8 @@ export class AutomaticReplicaSync {
   private schedule(trigger: Trigger): void {
     if (!this.#running || !this.#configuration.autoSyncEnabled) return;
     const now = Date.now();
+    if (this.#backgroundUntil !== undefined && (now >= this.#backgroundUntil || trigger === "poll"))
+      return;
     if (this.#retryAt !== undefined && now < this.#retryAt) {
       // 定时器可能比系统时间先到期，提前返回前须补上剩余等待。
       if (trigger === "retry") {
@@ -1167,6 +1246,7 @@ export class AutomaticReplicaSync {
     }
     if (!this.#task)
       this.#task = (async () => {
+        this.#deferredLocal = false;
         this.#rebuiltCursors.clear();
         // 只等正在提交的维护步骤，独立副本的生成和完整回放不占用收发任务。
         await this.#maintenanceStep?.catch(() => undefined);
@@ -1203,8 +1283,8 @@ export class AutomaticReplicaSync {
         this.#failures = 0;
         this.#retryAt = undefined;
         this.#failureError = undefined;
-        this.#pendingLocal = Boolean(this.#backlog?.waiting);
-        this.#lastCheckedAt = Date.now();
+        this.#pendingLocal = this.#deferredLocal || Boolean(this.#backlog?.waiting);
+        if (!this.#deferredLocal) this.#lastCheckedAt = Date.now();
         if (this.#running) this.statusChanged(this.#status);
       })().finally(() => {
         this.#task = undefined;
@@ -1284,6 +1364,7 @@ export class AutomaticReplicaSync {
           if (local !== undefined) this.prepareLocalCapture();
           await setup;
           await this.once(local !== undefined);
+          if (this.#deferredLocal) this.#dirty = false;
           retriedCapture = false;
           if (this.#running && this.#transfers.size) this.#lastSyncedAt = Date.now();
         } catch (error) {
@@ -1337,7 +1418,12 @@ export class AutomaticReplicaSync {
                 durationMs: durationMs - covered,
               });
           }
-          if (this.#running && trigger !== "flush" && !willRebind) {
+          if (
+            this.#running &&
+            trigger !== "flush" &&
+            !willRebind &&
+            (!this.#deferredLocal || roundError !== undefined)
+          ) {
             const hasActivity =
               this.#roundUploaded > 0 ||
               this.#roundDownloaded > 0 ||
@@ -1382,7 +1468,10 @@ export class AutomaticReplicaSync {
       if (this.#running)
         this.statusChanged({
           phase:
-            this.#waitingForPreparation || this.#backlog?.waiting || this.#resources?.pending
+            this.#deferredLocal ||
+            this.#waitingForPreparation ||
+            this.#backlog?.waiting ||
+            this.#resources?.pending
               ? "waiting"
               : "idle",
           backlog: this.#backlog,
@@ -1798,6 +1887,7 @@ export class AutomaticReplicaSync {
       }
     }
     if (this.#captureFailure) throw this.#captureFailure;
+    if (this.#deferredLocal) return;
     const collection =
       !index ||
       index.names.some(
@@ -1841,6 +1931,7 @@ export class AutomaticReplicaSync {
       this.#backlog = await this.endpoint.backlog();
       return;
     }
+    if (this.#deferredLocal) return;
     const preparation = await this.observe(
       "publication",
       () => this.endpoint.flushPublicationsRemote?.() ?? this.endpoint.flushPublications?.()
@@ -1856,6 +1947,7 @@ export class AutomaticReplicaSync {
       this.progress({ stage: "checking-remote", detail: "schema" });
       await this.observe("schema-check", () => this.checkSchema());
     }
+    if (this.#deferredLocal) return;
     const checkpoint = !this.#checkpointUploaded
       ? await this.observe(
           "checkpoint",
@@ -1919,6 +2011,7 @@ export class AutomaticReplicaSync {
         rollupReady = false;
       }
     }
+    if (this.#deferredLocal) return;
     if (!this.#checkpointUploaded && !this.#rollupScan && rollupReady) {
       if (!checkpoint) throw new Error("检查点发布依据缺失");
       const started = Date.now();
@@ -2025,7 +2118,10 @@ export class AutomaticReplicaSync {
     let scanFrameCursor = this.#receivingCursor ?? this.#frameCursor;
     let page: ReplicaFramePage;
     do {
+      // 发件页会补捕获，后台新提交不能混入原手动轮次或越过未发游标。
+      if (this.#deferredLocal) return;
       page = await this.observe("frame-page", () => this.endpoint.framesPage(scanFrameCursor));
+      if (this.#deferredLocal) return;
       if (index && !index.baseline && page.restarted) {
         this.rebuildCursor("frames");
         this.#dirty = true;
@@ -2244,6 +2340,7 @@ export class AutomaticReplicaSync {
         : undefined;
     // 基线目录可能已过时；先用原游标追平并发改动，再开始附件和维护。
     if (receipt && (index?.baseline || receipt.cursor !== index?.cursor)) this.#dirty = true;
+    if (this.#deferredLocal) return;
     const runResources = !this.#dirty;
     if (runResources && this.syncResources)
       await this.observe("resource-sync", () => this.drainResources());
@@ -2279,6 +2376,7 @@ export class AutomaticReplicaSync {
       !this.#dirty &&
       !this.#rollupScan &&
       fieldsReady &&
+      this.#backgroundUntil === undefined &&
       this.maintenance
     ) {
       // 桌面滚动快照会重放历史，留给无业务收发的自动轮次。回收屏障和收发核验仍在每轮执行。
@@ -2298,7 +2396,10 @@ export class AutomaticReplicaSync {
         return;
       }
       await this.observe("maintenance", () =>
-        this.maintenance?.({ ...this.maintenanceContext(), shouldYield: () => this.#dirty })
+        this.maintenance?.({
+          ...this.maintenanceContext(),
+          shouldYield: () => this.#dirty || this.#backgroundUntil !== undefined,
+        })
       );
     }
   }
@@ -2346,6 +2447,7 @@ export class AutomaticReplicaSync {
           continuation: Number.isFinite(previousPending),
           shouldYield: () => this.#dirty || !this.#running,
           canIdlePrefetch: () =>
+            this.#backgroundUntil === undefined &&
             this.#running &&
             !this.#dirty &&
             !pendingLocal &&
@@ -2828,6 +2930,7 @@ export class AutomaticReplicaSync {
     return { complete, received };
   }
   async stop(): Promise<void> {
+    this.#backgroundUntil = undefined;
     this.#running = false;
     this.#maintenancePending = false;
     this.#localQueuedAt = this.#pushQueuedAt = undefined;

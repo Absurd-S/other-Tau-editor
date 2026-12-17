@@ -18,6 +18,7 @@ import {
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import type * as tauri from "../../../services/tauri";
 import type { RuntimeSession } from "./types";
+import type { CollaborationBackgroundPeriod } from "./background";
 import {
   retain,
   release,
@@ -107,6 +108,13 @@ export class CollaborationManager {
   lifecycleCleanup: (() => void) | null = null;
   refCount = 0;
   stopped = true;
+  background?: CollaborationBackgroundPeriod;
+  lifecycleVersion = 0;
+
+  get transfersPaused() {
+    return this.stopped || (!!this.background && Date.now() >= this.background.until);
+  }
+
   broadcastSummary = "";
 
   retain() {
@@ -274,7 +282,10 @@ export class CollaborationManager {
     return assertResourceSession(this, session);
   }
 
-  prepareResource(documentId: string, reference: string): Promise<string> {
+  prepareResource(
+    documentId: string,
+    reference: Parameters<typeof prepareResource>[2]
+  ): Promise<string> {
     return prepareResource(this, documentId, reference);
   }
 
@@ -344,8 +355,8 @@ export class CollaborationManager {
     return discardCache(this, info, reason, expectedRevision, draftRevision);
   }
 
-  loadState(documentId: string) {
-    return loadState(this, documentId);
+  loadState(documentId: string, version?: number) {
+    return loadState(this, documentId, version);
   }
 
   transport(url: string) {

@@ -1,3 +1,4 @@
+import { cancelCollaborationTransfers } from "../../../services/collaboration-transfers";
 import * as Y from "yjs";
 import { Awareness } from "y-protocols/awareness";
 import {
@@ -70,17 +71,19 @@ async function recoverSharedCache(
   });
   check();
   current.title = metadata.title;
-  current.pending = metadata.pending;
+  current.pending ||= metadata.pending;
 }
 
 // 持久化在每次输入后触发，持续失败时每个会话只留首条
 const persistFailureLogged = new WeakSet<RuntimeSession>();
 
 export async function reconnect(manager: CollaborationManager, documentId: string) {
+  const version = manager.lifecycleVersion;
   const session = manager.sessions.get(documentId);
   if (!session || session.info.status !== "active" || session.info.leaving) return;
   try {
     await manager.flushCache(documentId);
+    if (version !== manager.lifecycleVersion || manager.background || session.suspended) return;
     await manager.refreshProtocol(session);
   } catch (failure) {
     session.info.connection = "error";
@@ -88,7 +91,13 @@ export async function reconnect(manager: CollaborationManager, documentId: strin
     manager.changed();
     return;
   }
-  if (session.info.frozen || manager.sessions.get(documentId) !== session) return;
+  if (
+    version !== manager.lifecycleVersion ||
+    session.suspended ||
+    session.info.frozen ||
+    manager.sessions.get(documentId) !== session
+  )
+    return;
   manager.pauseProvider(session);
   session.info.connection = "connecting";
   session.info.error = undefined;
@@ -102,6 +111,7 @@ export async function openSession(
   manager: CollaborationManager,
   info: SharedDocumentInfo
 ): Promise<RuntimeSession> {
+  const version = manager.lifecycleVersion;
   manager.pendingJoins.delete(info.id);
   const existing = manager.sessions.get(info.id);
   if (existing) {
@@ -114,7 +124,24 @@ export async function openSession(
       pending: existing.info.pending,
       leaving: existing.info.leaving,
     };
+    if (existing.suspended && existing.saveError) {
+      await manager.flushCache(info.id);
+      if (manager.sessions.get(info.id) !== existing) throw new Error("COLLAB_SESSION_CHANGED");
+    }
+    if (version !== manager.lifecycleVersion || manager.background) return existing;
     await manager.refreshProtocol(existing);
+    if (
+      existing.suspended &&
+      version === manager.lifecycleVersion &&
+      !manager.background &&
+      !manager.stopped &&
+      manager.sessions.get(info.id) === existing
+    ) {
+      existing.suspended = false;
+      if (existing.assetsPending || existing.resourcesDirty)
+        void manager.processResources(existing).catch(() => undefined);
+      manager.attach(existing);
+    }
     manager.changed();
     // 换代重建后返回新会话
     return manager.sessions.get(info.id) ?? existing;
@@ -131,7 +158,9 @@ export async function refreshProtocol(
   manager: CollaborationManager,
   session: RuntimeSession
 ): Promise<void> {
+  const version = manager.lifecycleVersion;
   const protocol = await rest.getDocumentProtocol(session.info.serverUrl, session.info.id);
+  if (version !== manager.lifecycleVersion) return;
   if (manager.sessions.get(session.info.id) !== session || manager.stopped) return;
   const meta = session.doc.getMap("meta");
   if (
@@ -149,6 +178,7 @@ export async function refreshProtocol(
     // 协作端是更新版本应用写入的格式：权威数据，不能用旧客户端改写
     session.info.frozen = true;
     session.info.error = "协作端需要更新版本的应用，请升级后再编辑";
+    cancelCollaborationTransfers(session.info.id);
     session.provider?.destroy();
     session.provider = null;
     manager.changed();
@@ -203,6 +233,7 @@ async function replaceSession(
     throw failure;
   }
   if (manager.sessions.get(id) !== session) return;
+  cancelCollaborationTransfers(id);
   session.provider?.destroy();
   session.provider = null;
   session.detachDocListener?.();
@@ -228,6 +259,7 @@ export async function createSession(
   info: SharedDocumentInfo
 ): Promise<RuntimeSession> {
   if (manager.stopped) throw new Error("COLLAB_STOPPED: 协作运行时已停止");
+  const version = manager.lifecycleVersion;
   const listed = manager.rooms.has(info.id);
   let cached = await tauri.collabReadCache(info.id);
   const recovery = await tauri.collabRecovery(info.id);
@@ -261,7 +293,7 @@ export async function createSession(
       }
     }
     try {
-      const { state } = await manager.loadState(info.id);
+      const { state } = await manager.loadState(info.id, version);
       const remote = new Y.Doc({ gc: false });
       try {
         Y.applyUpdate(remote, base64ToBytes(state));
@@ -292,7 +324,12 @@ export async function createSession(
         remote.destroy();
       }
     } catch (failure) {
-      if (!cached || !canRetryRead(failure)) throw failure;
+      if (
+        !cached ||
+        (!canRetryRead(failure) &&
+          !(failure instanceof DOMException && failure.name === "AbortError"))
+      )
+        throw failure;
     }
     if (manager.stopped) throw new Error("COLLAB_STOPPED: 协作运行时已停止");
     const session: RuntimeSession = {
@@ -366,6 +403,8 @@ export async function createSession(
         manager.changed();
         return;
       }
+      // 在后台打开完成的文档尚无 provider，离线编辑仍须随增量登记待补传。
+      if (!session.provider || session.suspended) session.info.pending = true;
       void manager.persist(session, update).catch(error => {
         if (persistFailureLogged.has(session)) return;
         persistFailureLogged.add(session);
@@ -386,7 +425,17 @@ export async function createSession(
           references
         ),
     });
-    manager.attach(session);
+    if (manager.background || manager.lifecycleVersion !== version) {
+      session.suspended = true;
+      session.awareness.setLocalState(null);
+      if (!manager.background) {
+        // 当前轮目录可能在本次打开结束之前已完成核对。
+        void Promise.resolve(manager.refreshing).then(() => {
+          if (session.suspended && manager.sessions.get(info.id) === session)
+            void manager.refresh();
+        });
+      }
+    } else manager.attach(session);
     manager.changed();
     return session;
   } catch (failure) {
@@ -419,9 +468,15 @@ export async function discardCache(
 }
 
 /** 服务端 state 采用 base64；弱网下允许有限重试，避免单个文档阻塞整个列表。 */
-export async function loadState(manager: CollaborationManager, documentId: string) {
+export async function loadState(
+  manager: CollaborationManager,
+  documentId: string,
+  version = manager.lifecycleVersion
+) {
   let lastError: unknown;
   for (let attempt = 1; attempt <= DOCUMENT_STATE_MAX_ATTEMPTS; attempt += 1) {
+    if (manager.stopped || manager.background || manager.lifecycleVersion !== version)
+      throw new DOMException("协作正文加载已暂停", "AbortError");
     try {
       return await rest.getDocumentState(manager.serverUrl, documentId);
     } catch (failure) {
@@ -453,6 +508,7 @@ export function revokeSession(
 export function disposeSession(manager: CollaborationManager, documentId: string) {
   const session = manager.sessions.get(documentId);
   if (!session) return;
+  cancelCollaborationTransfers(documentId);
   if (session.provider) {
     session.provider.destroy();
     session.provider = null;

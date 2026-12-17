@@ -134,6 +134,11 @@ export function UploadTargetsPage() {
                         <span className="text-ink-3 text-tau-sm block truncate">
                           {provider.summary(setting)}
                         </span>
+                        {provider.foregroundOnly && (
+                          <span className="text-ink-3 text-tau-sm block">
+                            {storageTranslator.t("provider.foregroundOnly")}
+                          </span>
+                        )}
                       </span>
                       {provider.id === current && (
                         <Check

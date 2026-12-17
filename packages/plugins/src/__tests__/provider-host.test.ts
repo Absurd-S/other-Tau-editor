@@ -85,7 +85,14 @@ it("宿主独占的上传字节不复制，普通上传仍隔离调用方字节"
   const { RendererUploadRegistry } = await import("../provider-host");
   const registry = new RendererUploadRegistry();
   const received: Uint8Array[] = [];
+  const requests: (string | undefined)[] = [];
+  const tasks: unknown[] = [];
   const host = new PluginHost({
+    fetch: async (_input, _init, owner) => {
+      requests.push(owner?.uploadRequestId);
+      tasks.push(owner?.task);
+      return new Response();
+    },
     workspaceId: "fixture",
     storage: createMemoryStorage(),
     upload: registry,
@@ -100,7 +107,10 @@ it("宿主独占的上传字节不复制，普通上传仍隔离调用方字节"
           context.upload.register({
             id: context.pluginId,
             name: "upload",
-            upload: async file => {
+            background: "scoped-fetch-v1",
+            upload: async (file, _config, signal, fetch) => {
+              if (!fetch) throw new Error("缺少上传请求通道");
+              await fetch("https://example.com/file", { signal: AbortSignal.any([signal]) });
               received.push(file.content);
               return "https://example.com/file";
             },
@@ -112,8 +122,10 @@ it("宿主独占的上传字节不复制，普通上传仍隔离调用方字节"
   await host.enable("fixture.upload");
   const content = new Uint8Array([1, 2]);
   const file = { name: "file", mimeType: "application/octet-stream", content };
-  await registry.uploadOwned("fixture.upload", file, {});
+  await registry.uploadOwned("fixture.upload", file, {}, undefined, "first");
   await registry.upload("fixture.upload", file, {});
+  expect(requests).toEqual(["first", undefined]);
+  expect(tasks).toEqual([{ kind: "upload" }, undefined]);
   expect(received[0]).toBe(content);
   expect(received[1]).not.toBe(content);
   expect(received[1]).toEqual(content);

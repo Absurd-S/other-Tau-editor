@@ -1,0 +1,9 @@
+[default]
+description = "允许主窗口登记移动端后台增量同步任务并确认执行结果。"
+permissions = [
+  "allow-configure",
+  "allow-claim",
+  "allow-finish",
+  "allow-register-listener",
+  "allow-remove-listener",
+]

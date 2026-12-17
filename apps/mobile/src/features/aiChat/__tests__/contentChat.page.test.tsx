@@ -33,6 +33,7 @@ const service = vi.hoisted(() => {
   const listeners = new Map<string, Listener>();
   return {
     listeners,
+    lifecycle: { waitForResume: async () => undefined },
     tools: { list: vi.fn(() => []) },
     sessions: {
       create: vi.fn(),
@@ -182,6 +183,45 @@ afterEach(() => {
   host.remove();
 });
 
+it("同步使查询失效时，未发的就近对话草稿仍留在同一个编辑框", async () => {
+  service.sessions.list.mockResolvedValue({ items: [], nextOffset: 0, hasMore: false });
+  mount();
+  await open("aiContentChat", target);
+  await vi.waitFor(() => expect(activePage().querySelector("textarea")).not.toBeNull());
+  const input = activePage().querySelector("textarea");
+  const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+  if (!input || !set) throw new Error("缺少输入框");
+  act(() => {
+    set.call(input, "还没发出的草稿");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.setSelectionRange(1, 4);
+  });
+  await act(async () => {
+    await getQueryClient().invalidateQueries({ refetchType: "active" });
+    await vi.waitFor(() => expect(getQueryClient().isFetching()).toBe(0));
+  });
+  expect(activePage().querySelector("textarea")).toBe(input);
+  expect(input.value).toBe("还没发出的草稿");
+  expect([input.selectionStart, input.selectionEnd]).toEqual([1, 4]);
+});
+
+it("历史查询暂时失败后重试打开已有会话，不误建空对话", async () => {
+  service.sessions.list.mockRejectedValueOnce(new Error("AI_LIBRARY_BUSY")).mockResolvedValue({
+    items: [{ id: "recovered", scope: "content-chat", domainRef: "content:12" }],
+    hasMore: false,
+    nextOffset: 1,
+  });
+  service.sessions.get.mockResolvedValue(
+    session("recovered", [{ role: "user", content: "已有的问题" }])
+  );
+  mount();
+  await open("aiContentChat", target);
+  await vi.waitFor(() => expect(pressable(workspaceT("action.retry"))).not.toBeUndefined());
+  await click(pressable(workspaceT("action.retry")));
+  await vi.waitFor(() => expect(useChatStore.getState().chats.recovered?.revision).toBe("r1"));
+  expect(service.sessions.create).not.toHaveBeenCalled();
+});
+
 it("首次就近提问：选中片段作为引用，快捷问法发出时以 content-chat 建会话", async () => {
   service.sessions.list.mockResolvedValue({ items: [], nextOffset: 0, hasMore: false });
   service.sessions.create.mockImplementation(async (input: { id: string; title: string }) => ({
@@ -212,7 +252,7 @@ it("首次就近提问：选中片段作为引用，快捷问法发出时以 con
   }
   await click(pressable(workspaceT("prompt.explainQuote")));
   await waitFor(() => service.runs.start.mock.calls.length === 1);
-  expect(service.sessions.create).toHaveBeenCalledWith(
+  expect(service.sessions.create.mock.calls[0][0]).toEqual(
     expect.objectContaining({
       scope: "content-chat",
       domainRef: "content:12",

@@ -1,4 +1,4 @@
-import { aiErrorDetail, aiFailureKind } from "../../services/ai/diagnostics";
+import { aiErrorDetail, aiFailureKind, containsAiCredential } from "../../services/ai/diagnostics";
 import type { workspaceT } from "./workspace.binding";
 
 export type ChatErrorAction = "settings" | "retry" | "model";
@@ -11,7 +11,9 @@ export function describeChatError(
   detail: string;
   action?: ChatErrorAction;
 } {
-  const detail = aiErrorDetail(error.message);
+  const detail = containsAiCredential(error.message)
+    ? t("error.privateHint")
+    : aiErrorDetail(error.message);
   switch (aiFailureKind(error)) {
     case "auth":
       return { title: t("error.authTitle"), detail: t("error.authHint"), action: "settings" };

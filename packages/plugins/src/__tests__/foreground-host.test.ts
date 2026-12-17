@@ -67,3 +67,23 @@ it("WebView 不更新可见性时仍接受原生恢复，后台和清理会取�
     window.removeEventListener(APP_FOREGROUND_EVENT, foreground);
   }
 });
+
+it.each([100, 800])("原生恢复后 %i ms 页面可见但没有新事件，只恢复一次并重置后台期限", delay => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const source = createAppForegroundBridge(window);
+  bridge = source;
+  const states: boolean[] = [];
+  source.subscribe(() => states.push(source.isForeground()));
+  source.background();
+  visibility.mockReturnValue("hidden");
+  source.resume();
+  vi.advanceTimersByTime(delay);
+  expect(states).toEqual([false]);
+  visibility.mockReturnValue("visible");
+  vi.advanceTimersByTime(2000);
+  expect(states).toEqual([false, true]);
+  expect(source.hiddenSince()).toBeUndefined();
+  source.background();
+  expect(source.hiddenSince()).toBe(Date.now());
+});

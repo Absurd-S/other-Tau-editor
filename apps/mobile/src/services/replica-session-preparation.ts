@@ -46,7 +46,7 @@ export type SessionObservations = Partial<Record<"capture" | "apply", string>>;
 
 export function mobilePdfSessionSync(
   scope: MobileCaptureScope,
-  check: () => void,
+  checkSession: () => void,
   transport: ReplicaInvoke = invoke,
   diagnostics?: ReplicaDiagnostics,
   resolve?: Access["resolve"],
@@ -63,9 +63,12 @@ export function mobilePdfSessionSync(
     capture: frozen.configuration,
     request,
   });
+  const check = () => {
+    checkSession();
+    if (shouldYield?.()) throw interrupted;
+  };
   const call = async <T>(request: object): Promise<T> => {
     check();
-    if (shouldYield?.()) throw interrupted;
     const result = await trackLibraryRequest(
       transport<T>("replica_pdf_sessions", { payload: payload(request) }),
       "replica_pdf_sessions"

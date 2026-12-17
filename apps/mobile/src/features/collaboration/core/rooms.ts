@@ -44,32 +44,42 @@ export async function openDocument(
 }
 
 export function listRooms(manager: CollaborationManager) {
-  manager.listing ??= rest
+  if (manager.listing) return manager.listing;
+  const version = manager.lifecycleVersion;
+  const listing = rest
     .listDocuments(manager.serverUrl)
     .then(({ documents }) => {
+      if (manager.lifecycleVersion !== version)
+        throw new Error("COLLAB_SESSION_CHANGED: 协作目录已过期");
       const rooms = new Map(documents.map(info => [info.id, info]));
       if (!manager.stopped) manager.rooms = rooms;
       return rooms;
     })
     .finally(() => {
-      manager.listing = undefined;
+      if (manager.listing === listing) manager.listing = undefined;
     });
-  return manager.listing;
+  manager.listing = listing;
+  return listing;
 }
 
 export function refresh(manager: CollaborationManager): Promise<void> {
   if (manager.refreshing) return manager.refreshing;
-  if (manager.stopped) return Promise.resolve();
-  manager.refreshing = manager.refreshRooms().finally(() => {
-    manager.refreshing = undefined;
+  if (manager.stopped || manager.background) return Promise.resolve();
+  const refreshing = manager.refreshRooms().finally(() => {
+    if (manager.refreshing === refreshing) manager.refreshing = undefined;
   });
-  return manager.refreshing;
+  manager.refreshing = refreshing;
+  return refreshing;
 }
 
 export async function refreshRooms(manager: CollaborationManager) {
+  const version = manager.lifecycleVersion;
+  const current = () =>
+    !manager.stopped && !manager.background && manager.lifecycleVersion === version;
   try {
     const serverUrl = manager.serverUrl;
     const recovery = await tauri.collabListCache();
+    if (!current()) return;
     const closing = recovery.filter(record => record.close);
     for (const session of manager.sessions.values()) {
       if (session.close && !closing.some(record => record.id === session.info.id))
@@ -90,14 +100,16 @@ export async function refreshRooms(manager: CollaborationManager) {
       }
     }
     for (const record of closing) {
+      if (!current()) return;
       try {
         await manager.leave(record.id);
       } catch (failure) {
         failures.push(describeError(failure, "共享收尾尚未完成"));
       }
     }
+    if (!current()) return;
     const rooms = await manager.listRooms();
-    if (manager.stopped) return;
+    if (!current()) return;
     for (const info of rooms.values())
       if (info.kind === "content") manager.pendingJoins.delete(info.id);
     manager.changed();
@@ -111,12 +123,15 @@ export async function refreshRooms(manager: CollaborationManager) {
     for (const result of settled)
       if (result.status === "rejected")
         failures.push(describeError(result.reason, "协作会话暂未完成对账"));
-    manager.requests = (await rest.listJoinRequests(serverUrl)).requests;
+    if (!current()) return;
+    const requests = await rest.listJoinRequests(serverUrl);
+    if (!current()) return;
+    manager.requests = requests.requests;
     manager.error = failures[0];
     void manager.connectEvents(serverUrl).catch(() => manager.scheduleEventsReconnect(serverUrl));
     manager.recoverCachedSessions(recovery);
   } catch (failure) {
-    manager.error = describeError(failure, "协作服务器暂时无法连接");
+    if (current()) manager.error = describeError(failure, "协作服务器暂时无法连接");
   } finally {
     // refresh 等待期间被 stop：重新收敛到空闲态，避免迟到会话污染状态
     if (manager.stopped) manager.stop();
@@ -128,7 +143,7 @@ export function recoverCachedSessions(
   manager: CollaborationManager,
   cached: tauri.CachedContentSession[]
 ) {
-  if (manager.stopped) return;
+  if (manager.stopped || manager.background) return;
   for (const record of cached) {
     const room = manager.rooms.get(record.id);
     if (

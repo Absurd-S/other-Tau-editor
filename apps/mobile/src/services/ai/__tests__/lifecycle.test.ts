@@ -1,6 +1,8 @@
 import { expect, it, vi } from "vitest";
+import { createAppForegroundBridge } from "@tau/plugins/environment-host";
+import { bindMobileLifecycle } from "../../mobile-lifecycle";
 import type { MobileAiService } from "../service";
-import { bindMobileAiLifecycle } from "../lifecycle";
+import { bindMobileAiLifecycle, trackAiSubmission } from "../lifecycle";
 
 function owner() {
   const document = new EventTarget();
@@ -60,4 +62,49 @@ it("生命周期收尾失败可被观察，观察者失败不会产生未处理�
   await Promise.resolve();
   expect(onError).toHaveBeenCalledWith(error);
   unbind();
+});
+
+it("已隐藏时自动发起的分享预设不能领取首次绑定的发送资格", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  try {
+    await expect(trackAiSubmission(async () => "sent")).rejects.toMatchObject({
+      code: "AI_LIBRARY_BUSY",
+    });
+  } finally {
+    visibility.mockRestore();
+  }
+});
+
+it("原生先恢复、页面迟到且只触发焦点时，AI 也能恢复", () => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const bridge = createAppForegroundBridge(window);
+  const release = bindMobileLifecycle(bridge);
+  let paused = false;
+  const lifecycle = {
+    suspend: async () => {
+      paused = true;
+    },
+    resume: async () => {
+      paused = false;
+    },
+  };
+  const stop = bindMobileAiLifecycle({ lifecycle } as unknown as MobileAiService);
+  try {
+    bridge.background();
+    expect(paused).toBe(true);
+    visibility.mockReturnValue("hidden");
+    bridge.resume();
+    vi.advanceTimersByTime(1000);
+    expect(paused).toBe(true);
+    visibility.mockReturnValue("visible");
+    window.dispatchEvent(new Event("focus"));
+    expect(paused).toBe(false);
+  } finally {
+    stop();
+    release();
+    bridge.dispose();
+    visibility.mockRestore();
+    vi.useRealTimers();
+  }
 });

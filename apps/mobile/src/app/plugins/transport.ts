@@ -1,3 +1,5 @@
+import { supportsBackground, type ProviderTask } from "@tau/plugins/provider-host";
+import { isMobileForeground, observeMobileLifecycle } from "../../services/mobile-lifecycle";
 import { createMobileAppActions } from "./app-actions";
 import { createMobileFlashcards } from "./flashcards";
 import { PluginPermissionError, PLUGIN_ENTITY_READ_PERMISSIONS } from "@tau/plugins";
@@ -48,7 +50,7 @@ export function decodePluginBytes(value: string): Uint8Array {
 interface ProviderRequest {
   token: string;
   requestId?: string;
-  kind: "sync" | "upload" | "close";
+  kind: "sync" | "upload" | "close" | "cancel";
   session: string;
   pluginId: string;
   config: JsonValue;
@@ -72,14 +74,21 @@ export function createPluginFetch(
   token: string,
   budget: (pluginId?: string) => number | undefined = () => undefined
 ) {
-  return (input: RequestInfo | URL, init?: RequestInit, pluginId?: string) => {
+  return (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+    pluginId?: string,
+    uploadRequestId?: string,
+    task?: ProviderTask
+  ) => {
     const responseLimit = budget(pluginId);
     return createBridgeFetch({
       open: async request => {
         const { bufferedBody, ...metadata } = request;
         const id = await networkCall<number>("plugin_fetch_open", {
           token,
-          request: { ...metadata, responseLimit },
+          request: { ...metadata, responseLimit, ...(task ? { task } : {}) },
+          ...(uploadRequestId ? { uploadRequestId } : {}),
         });
         if (bufferedBody) {
           try {
@@ -182,17 +191,23 @@ export async function connectMobilePluginTransport(
   let stopExcerpts: (() => void) | undefined;
   const openings = new Map<string, Promise<unknown>>();
   let fileQueue = Promise.resolve();
+  const uploads = new Map<string, AbortController>();
   const activeSync = new Map<string, number>();
   const stop = await listen<ProviderRequest>("plugin-provider-request", async ({ payload }) => {
     if (disposed || payload.token !== token) return;
+    if (payload.kind === "cancel") {
+      if (payload.requestId) uploads.get(payload.requestId)?.abort();
+      return;
+    }
     if (payload.kind === "close") {
       await openings.get(payload.session)?.catch(() => undefined);
       await runtime.sync.execute({ kind: "close", session: payload.session });
       openings.delete(payload.session);
       return;
     }
+    const upload = payload.kind === "upload" ? new AbortController() : undefined;
     const execute = async () => {
-      if (disposed || payload.token !== token) return;
+      if (disposed || payload.token !== token || upload?.signal.aborted) return;
       let result: unknown;
       let error: string | undefined;
       try {
@@ -200,16 +215,36 @@ export async function connectMobilePluginTransport(
           activeSync.set(payload.pluginId, (activeSync.get(payload.pluginId) ?? 0) + 1);
         if (payload.kind === "upload") {
           if (!payload.file) throw new Error("插件上传缺少源文件");
+          const allowed = () =>
+            isMobileForeground() ||
+            (!!payload.requestId &&
+              runtime.upload
+                .list()
+                .some(
+                  item =>
+                    item.context.pluginId === payload.pluginId &&
+                    supportsBackground(item.definition)
+                ));
+          if (!allowed()) throw new DOMException("上传插件仅支持前台运行", "AbortError");
+          const content = await readProviderFile(
+            payload.token,
+            payload.file,
+            () => !disposed && !upload?.signal.aborted && allowed()
+          );
+          if (!allowed()) throw new DOMException("上传插件仅支持前台运行", "AbortError");
           result = await runtime.upload.uploadOwned(
             payload.pluginId,
             {
               name: payload.name ?? "file",
               mimeType: payload.mimeType ?? "application/octet-stream",
-              content: await readProviderFile(payload.token, payload.file, () => !disposed),
+              content,
             },
-            payload.config
+            payload.config,
+            upload?.signal,
+            payload.requestId
           );
         } else {
+          if (!isMobileForeground()) throw new DOMException("同步服务操作已暂停", "AbortError");
           let opening = openings.get(payload.session);
           if (!opening) {
             opening = runtime.sync.execute({
@@ -257,17 +292,27 @@ export async function connectMobilePluginTransport(
           error: error ?? null,
         }).catch(() => undefined);
     };
-    if (payload.file && payload.kind === "upload") {
+    if (payload.file && upload && payload.requestId) {
+      uploads.set(payload.requestId, upload);
       const pending = fileQueue.then(execute);
       fileQueue = pending.catch(() => undefined);
-      await pending;
+      try {
+        await pending;
+      } finally {
+        uploads.delete(payload.requestId);
+      }
     } else await execute();
   });
   try {
     token = await invoke<string>("plugin_transport_connect", { database: runtime.workspaceId });
-    runtime.events = await createMobileEvents(runtime.workspaceId, token, () => {
-      void getQueryClient().invalidateQueries();
-    });
+    runtime.events = await createMobileEvents(
+      runtime.workspaceId,
+      token,
+      () => {
+        void getQueryClient().invalidateQueries();
+      },
+      runtime.environment?.isForeground
+    );
     runtime.data = createMobileData(
       runtime.workspaceId,
       token,
@@ -282,7 +327,11 @@ export async function connectMobilePluginTransport(
         await runtime.own?.ready(context);
       }
     );
-    runtime.permissions = createMobilePermissions(runtime.workspaceId, token);
+    runtime.permissions = createMobilePermissions(
+      runtime.workspaceId,
+      token,
+      runtime.events.canPrompt
+    );
     runtime.excerpts = createMobileExcerpts(runtime.workspaceId, token, runtime.data, () => {
       void getQueryClient().invalidateQueries();
     });
@@ -309,16 +358,9 @@ export async function connectMobilePluginTransport(
           (await ai()).skills.registerSource(source, { databaseName: runtime.workspaceId }),
       });
       if (typeof document !== "undefined") {
-        const foreground = () => {
-          if (!disposed && document.visibilityState !== "hidden")
-            void runtime.aiSkills?.refresh().catch(() => undefined);
-        };
-        document.addEventListener("visibilitychange", foreground);
-        window.addEventListener("focus", foreground);
-        stopAiRefresh = () => {
-          document.removeEventListener("visibilitychange", foreground);
-          window.removeEventListener("focus", foreground);
-        };
+        stopAiRefresh = observeMobileLifecycle(foreground => {
+          if (!disposed && foreground) void runtime.aiSkills?.refresh().catch(() => undefined);
+        });
       }
     }
     runtime.flashcards = createMobileFlashcards(
@@ -376,7 +418,8 @@ export async function connectMobilePluginTransport(
         }
       )
     );
-    runtime.websocket = createPluginWebSocket(token);
+    const socketToken = token;
+    runtime.websocket = task => createPluginWebSocket(socketToken, task);
     runtime.fetch = createPluginFetch(token, pluginId =>
       pluginId && activeSync.has(pluginId) ? CHUNK_BYTES * 2 : undefined
     );
@@ -399,6 +442,8 @@ export async function connectMobilePluginTransport(
   }
   return () => {
     disposed = true;
+    for (const task of uploads.values()) task.abort();
+    uploads.clear();
     stopExcerpts?.();
     runtime.excerpts?.dispose();
     stopAiRefresh?.();
@@ -419,9 +464,14 @@ export async function connectMobilePluginTransport(
   };
 }
 
-export function createPluginWebSocket(socketToken: string) {
+export function createPluginWebSocket(socketToken: string, task?: ProviderTask) {
   return createBridgeWebSocket({
-    open: (id, request) => networkCall("plugin_socket_open", { token: socketToken, id, request }),
+    open: (id, request) =>
+      networkCall("plugin_socket_open", {
+        token: socketToken,
+        id,
+        request: task ? { ...request, task } : request,
+      }),
     send: (id, message: SocketMessage) =>
       networkCall("plugin_socket_send", {
         token: socketToken,

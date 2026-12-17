@@ -3,6 +3,7 @@ import {
   IFileService,
   IOpenerService,
   IResourceService,
+  type ResourceService,
 } from "@tau/shared/host-services";
 import { mobileHostFetch } from "../app/plugins/host-fetch";
 import { convertFileSrc as tauriConvertFileSrc } from "@tauri-apps/api/core";
@@ -56,13 +57,15 @@ function readLastPathSegment(filePath: string): string {
   return segments[segments.length - 1] || "";
 }
 
-async function uploadResourceInMobile(file: File): Promise<string> {
+const uploadResourceInMobile: ResourceService["upload"] = (file, options) => {
   return uploadResourceCommand({
     fileName: file.name,
     mimeType: file.type || "application/octet-stream",
     content: file,
+    signal: options?.signal,
+    transferId: options?.transferId,
   });
-}
+};
 
 export const mobileEditorSlots: EditorSlots = {
   Image: LocalImage,
@@ -77,7 +80,7 @@ export const mobileEditorServices: ServiceRegistration = register => {
   // 媒体等带手柄的块改用触屏交互，操作由配件栏的媒体上下文承接
   register(IEditorInteraction, { touch: true });
   register(IResourceService, {
-    upload: async file => {
+    upload: async (file, options) => {
       // 分步日志经 WebView console 进 logcat，用于真机排查上传链路
       console.log(`[resource-upload] start: ${file.name}, ${file.size}B, ${file.type}`);
       const providerId =
@@ -85,7 +88,7 @@ export const mobileEditorServices: ServiceRegistration = register => {
           ? (getMobileSettingByPath<string>("imageBed.plugin.id") ?? "")
           : "local";
       try {
-        const url = await uploadResourceInMobile(file);
+        const url = await uploadResourceInMobile(file, options);
         console.log("[resource-upload] done");
         if (!url) {
           throw new Error("RESOURCE_UPLOAD_FAILED: 资源上传失败");
@@ -93,6 +96,7 @@ export const mobileEditorServices: ServiceRegistration = register => {
         recordUploadSuccess(providerId);
         return url;
       } catch (error) {
+        if (options?.signal?.aborted) throw error;
         console.log(`[resource-upload] failed: ${String(error)}`);
         recordUploadFailure(providerId, error);
         throw error;

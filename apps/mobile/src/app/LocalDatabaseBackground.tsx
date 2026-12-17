@@ -1,8 +1,12 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
 import { subscribeContentUpdateAll } from "../features/cards/contentSyncBus";
 import { captureContentWriteContext } from "../services/content-write-context";
-import { startMobileReplicaBackground } from "../services/replica-background";
+import {
+  canPrepareReplicaChanges,
+  startMobileReplicaBackground,
+} from "../services/replica-background";
+import { isMobileForeground, observeMobileLifecycle } from "../services/mobile-lifecycle";
 import { observePreparationTasks } from "../utils/perf";
 import { subscribeReplicaCommits } from "../services/replica-notices";
 import { useMobilePlugins } from "./plugins/context";
@@ -13,6 +17,9 @@ import {
 } from "../services/database-runtime";
 
 export function LocalDatabaseBackground({ database }: { database: string }) {
+  const preparation = useRef<
+    import("../services/replica-host").ReplicaContentPreparation | undefined
+  >(undefined);
   const plugins = useMobilePlugins();
   const sync = plugins?.workspaceId === database ? plugins.sync : undefined;
   const intent = useSyncExternalStore(subscribeDatabaseReplacement, () =>
@@ -23,7 +30,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
   );
   useEffect(() => {
     if (!database || replacement.active) return;
-    const lease = startMobileReplicaBackground(database, sync);
+    const lease = startMobileReplicaBackground(database, sync, () => preparation.current);
     return () => {
       void lease.close().catch(error =>
         console.warn("[replica] 同步后台关闭未完成", {
@@ -42,14 +49,22 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
     let wake = false;
     let failureDelay = 0;
     let task: Promise<void> | undefined;
-    const check = () => {
-      if (disposed || document.visibilityState === "hidden")
-        throw new Error("CONTENT_SESSION_CHANGED: 正文后台准备已暂停");
+    const hidden = () => !isMobileForeground();
+    const listeners = new Set<() => void>();
+    const changed = () => {
+      for (const listener of listeners) listener();
     };
-    const run = () => {
-      if (disposed || document.visibilityState === "hidden" || task) return;
+    let preparingChanges = false;
+    const canRun = () => !disposed && (!hidden() || canPrepareReplicaChanges(database));
+    const run = (checkWork?: () => void) => {
+      const check = () => {
+        checkWork?.();
+        if (!canRun()) throw new Error("CONTENT_SESSION_CHANGED: 正文后台准备已暂停");
+      };
+      if (!canRun() || task || (hidden() && !earlyChanges.size && !worker?.hasChanges)) return;
       clearTimeout(timer);
       wake = false;
+      preparingChanges = !!(earlyChanges.size || worker?.hasChanges);
       task = (async () => {
         const context = await captureContentWriteContext(database);
         check();
@@ -67,7 +82,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         for (const id of earlyChanges) worker.changed(id);
         earlyChanges.clear();
         const finish = observePreparationTasks();
-        const results = await worker.flush(context, check).finally(finish);
+        const results = await worker.flush(context, check, hidden).finally(finish);
         failureDelay = 0;
         const failed = results.filter(result => result.status === "failed");
         if (failed.length)
@@ -84,7 +99,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
       })()
         .catch(error => {
           failureDelay = Math.min(60_000, (failureDelay || 1000) * 2);
-          if (!disposed && document.visibilityState !== "hidden")
+          if (!disposed && isMobileForeground())
             console.warn("[local-content] 后台准备暂未完成，原输入已保留", {
               step: "scan",
               code: replicaDiagnosticError(
@@ -94,9 +109,29 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         })
         .finally(() => {
           task = undefined;
-          if (!disposed && document.visibilityState !== "hidden")
+          preparingChanges = false;
+          if (!disposed) changed();
+          if (canRun() && (!hidden() || wake || worker?.hasChanges))
             timer = setTimeout(run, wake ? 250 : failureDelay || worker?.nextDelay || 1000);
         });
+    };
+    // 系统唤醒不触发 visibilitychange，直接接续当前库已知的正文任务。
+    preparation.current = {
+      pending: () => !!(earlyChanges.size || worker?.hasChanges || preparingChanges),
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      async flush(checkWork) {
+        await task;
+        checkWork();
+        if (!earlyChanges.size && !worker?.hasChanges) return;
+        run(checkWork);
+        await task;
+        checkWork();
+      },
     };
     const unsubscribe = subscribeContentUpdateAll(({ contentId, sourceId }) => {
       if (sourceId === "local-content-preparation") return;
@@ -107,14 +142,24 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         timer = setTimeout(run, 250);
       }
       wake = true;
+      if (task) preparingChanges = true;
+      changed();
     });
-    document.addEventListener("visibilitychange", run);
+    const onVisibility = () => {
+      clearTimeout(timer);
+      // 同一事件里先让同步宿主确定是否允许收尾，再决定是否处理刚保存的正文。
+      if (hidden()) timer = setTimeout(run, 0);
+      else run();
+    };
+    const stopVisibility = observeMobileLifecycle(onVisibility);
     run();
     return () => {
       disposed = true;
+      preparation.current = undefined;
       unsubscribe();
       clearTimeout(timer);
-      document.removeEventListener("visibilitychange", run);
+      stopVisibility();
+      listeners.clear();
       stopNotices?.();
       worker?.stop();
     };
@@ -127,11 +172,11 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
     let task: Promise<void> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const check = () => {
-      if (disposed || document.visibilityState === "hidden")
+      if (disposed || !isMobileForeground())
         throw new Error("DATABASE_REPLACED: 活动日桶结算已暂停");
     };
     const run = () => {
-      if (disposed || task || document.visibilityState === "hidden") return;
+      if (disposed || task || !isMobileForeground()) return;
       clearTimeout(timer);
       const delay = 1000;
       task = (async () => {
@@ -145,7 +190,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
       })()
         .catch(error => {
           const errorName = error instanceof Error ? error.name : "Error";
-          if (!disposed && document.visibilityState !== "hidden" && lastErrorName !== errorName) {
+          if (!disposed && isMobileForeground() && lastErrorName !== errorName) {
             lastErrorName = errorName;
             console.warn("[database] 活动日桶结算失败，明细保留", {
               errorName,
@@ -154,15 +199,15 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         })
         .finally(() => {
           task = undefined;
-          if (!disposed && document.visibilityState !== "hidden") timer = setTimeout(run, delay);
+          if (!disposed && isMobileForeground()) timer = setTimeout(run, delay);
         });
     };
-    document.addEventListener("visibilitychange", run);
+    const stopVisibility = observeMobileLifecycle(run);
     run();
     return () => {
       disposed = true;
       clearTimeout(timer);
-      document.removeEventListener("visibilitychange", run);
+      stopVisibility();
     };
   }, [database, replacement.active, replacement.version]);
   return null;

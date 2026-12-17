@@ -166,6 +166,8 @@ it("共享受管附件携带原库代次，换库后拒绝交付旧资源结果"
   let payload: unknown;
   vi.mocked(invoke).mockImplementation((command, args) => {
     if (command === "database_generation") return Promise.resolve("resource-generation");
+    if (command === "collab_transfer") return Promise.resolve("transfer-id");
+    if (command !== "collab_resource") throw new Error(command);
     payload = args;
     return native.promise;
   });

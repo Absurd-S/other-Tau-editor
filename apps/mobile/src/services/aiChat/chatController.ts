@@ -10,6 +10,11 @@ import {
 } from "@tau/shared/chat-core";
 import type { AiModelRef } from "@tau/ai/contracts";
 import type { AiApproval, AiQuestion, MobileAiService } from "../ai";
+import {
+  activeDatabase,
+  closeBeforeLibraryReplacement,
+  libraryRequestsFenced,
+} from "../database-runtime";
 import { trackAiSubmission } from "../ai/lifecycle";
 import { reportAiFailure } from "../ai/diagnostics";
 import { useChatStore, type ChatState, type ContentChatTarget } from "./chatStore";
@@ -46,6 +51,8 @@ const customMcpSync = new Map<string, () => void>();
 const historyReads = new WeakMap<object, Map<string, symbol>>();
 
 function capabilitiesFor(databaseName: string, options: { connectCustomMcp?: boolean } = {}) {
+  if (libraryRequestsFenced() || (activeDatabase() && activeDatabase() !== databaseName))
+    throw new Error("DATABASE_REPLACED: AI 所属资料库已变化");
   let entry = capabilities.get(databaseName);
   if (!entry) {
     entry = Promise.all([loadService(), import("./hostTools")]).then(
@@ -54,9 +61,39 @@ function capabilitiesFor(databaseName: string, options: { connectCustomMcp?: boo
         ...registerHostCapabilities(service, databaseName),
       })
     );
-    entry.catch(() => {
-      if (capabilities.get(databaseName) === entry) capabilities.delete(databaseName);
+    const stop = closeBeforeLibraryReplacement(databaseName, async () => {
+      const current = await entry?.catch(() => undefined);
+      if (!current || capabilities.get(databaseName) !== entry) return;
+      // 切库前先确认没有正在运行的对话，再释放同名工具和自定义 MCP 订阅。
+      const reconnectCustom = customMcpSync.has(databaseName);
+      const unblock = await current.service.lifecycle.prepareMaintenance(databaseName);
+      try {
+        await releaseChatLibrary(databaseName);
+      } finally {
+        unblock();
+      }
+      return () => {
+        // 只恢复仍然有效的声明，不重放已结束的对话或工具操作。
+        void current.service.lifecycle
+          .restoreMcp(databaseName)
+          .catch(error => reportChatError(error, "refresh"));
+        if (reconnectCustom)
+          void capabilitiesFor(databaseName).catch(error => reportChatError(error, "refresh"));
+      };
     });
+    entry.then(
+      current => {
+        const dispose = current.dispose;
+        current.dispose = () => {
+          stop();
+          dispose();
+        };
+      },
+      () => {
+        stop();
+        if (capabilities.get(databaseName) === entry) capabilities.delete(databaseName);
+      }
+    );
     capabilities.set(databaseName, entry);
   }
   if (options.connectCustomMcp !== false)
@@ -182,6 +219,7 @@ export async function refreshChatLibrary(databaseName: string, check: () => void
   const owner = capabilities.get(databaseName);
   if (!owner) return;
   const { service } = await owner;
+  await service.lifecycle.waitForResume();
   check();
   if (capabilities.get(databaseName) !== owner) return;
   await Promise.all(
@@ -229,16 +267,21 @@ export async function createChat(
   databaseName: string,
   sessionId: string,
   model: AiModelRef,
-  domain?: ContentChatTarget
+  domain?: ContentChatTarget,
+  ticket?: symbol
 ) {
   const { service } = await capabilitiesFor(databaseName);
-  const snapshot = await service.sessions.create({
-    databaseName,
-    id: sessionId,
-    scope: domain ? CONTENT_CHAT_SCOPE : CHAT_SCOPE,
-    domainRef: domain ? contentDomainRef(domain.contentId) : null,
-    title: domain ? `关于「${domain.title}」` : "新对话",
-  });
+  await service.lifecycle.waitForResume(ticket);
+  const snapshot = await service.sessions.create(
+    {
+      databaseName,
+      id: sessionId,
+      scope: domain ? CONTENT_CHAT_SCOPE : CHAT_SCOPE,
+      domainRef: domain ? contentDomainRef(domain.contentId) : null,
+      title: domain ? `关于「${domain.title}」` : "新对话",
+    },
+    ticket
+  );
   setChat({
     sessionId,
     databaseName,
@@ -353,23 +396,35 @@ export function buildMessage(input: ChatInput): MessageContent[] {
 export async function sendMessage(
   sessionId: string,
   input: ChatInput | string,
-  thinkingLevel?: ThinkingLevel
+  thinkingLevel?: ThinkingLevel,
+  ticket?: symbol
 ) {
   const value = typeof input === "string" ? { text: input } : input;
   const message = buildMessage(value);
   if (!message.length) return false;
   const text = value.text.trim();
-  return runChat(sessionId, message, thinkingLevel, async (service, state, ref) => {
-    // 就近对话的标题是「关于《篇名》」，不随首句改名
-    if (state.messages.length || state.title !== "新对话") return;
-    const titled = await service.sessions.patch(ref, state.revision, {
-      title: titleFrom(text || value.mentions?.[0]?.title || "图片提问"),
-    });
-    useChatStore
-      .getState()
-      .patch(sessionId, { title: titled.row.title, revision: titled.revision });
-    void invalidateChatLists(state.databaseName);
-  });
+  return runChat(
+    sessionId,
+    message,
+    thinkingLevel,
+    async (service, state, ref, permit) => {
+      // 就近对话的标题是「关于《篇名》」，不随首句改名
+      if (state.messages.length || state.title !== "新对话") return;
+      const titled = await service.sessions.patch(
+        ref,
+        state.revision,
+        {
+          title: titleFrom(text || value.mentions?.[0]?.title || "图片提问"),
+        },
+        permit
+      );
+      useChatStore
+        .getState()
+        .patch(sessionId, { title: titled.row.title, revision: titled.revision });
+      void invalidateChatLists(state.databaseName);
+    },
+    ticket
+  );
 }
 
 /** 重新生成最后一个问题的回答：会话回退到这条问题之前再原样发出，旧回答留在会话树上 */
@@ -382,11 +437,16 @@ export async function regenerateLast(sessionId: string, thinkingLevel?: Thinking
     typeof question.content === "string"
       ? [{ type: "text", text: question.content }]
       : structuredClone(question.content);
-  await runChat(sessionId, message, thinkingLevel, async (service, current, ref) => {
-    const rewound = await service.sessions.editHistory(ref, current.revision, {
-      kind: "rewind",
-      entryId,
-    });
+  await runChat(sessionId, message, thinkingLevel, async (service, current, ref, permit) => {
+    const rewound = await service.sessions.editHistory(
+      ref,
+      current.revision,
+      {
+        kind: "rewind",
+        entryId,
+      },
+      permit
+    );
     useChatStore.getState().patch(sessionId, { revision: rewound.revision });
   });
 }
@@ -410,80 +470,85 @@ export async function deleteMessage(sessionId: string, index: number) {
 }
 
 /** 发起一次运行：prepare 在运行前改写会话（命名、回退），失败统一落到 error；未给档位时用模型默认 */
-function runChat(...args: Parameters<typeof submitChat>) {
-  return trackAiSubmission(submitChat(...args));
-}
-
-async function submitChat(
+function runChat(
   sessionId: string,
   message: MessageContent[],
   thinkingLevel: ThinkingLevel | undefined,
   prepare: (
     service: MobileAiService,
     state: ChatState,
-    ref: { databaseName: string; sessionId: string }
-  ) => Promise<void>
-) {
-  const before = useChatStore.getState().chats[sessionId];
-  if (!before || before.runId) return false;
-  if (!before.model) {
-    useChatStore.getState().patch(sessionId, {
-      error: { code: "AI_MODEL_UNAVAILABLE", message: "还没有为对话选择模型" },
-    });
-    return false;
-  }
-  let capability: Awaited<ReturnType<typeof capabilitiesFor>>;
-  try {
-    capability = await capabilitiesFor(before.databaseName);
-  } catch (error) {
-    const current = useChatStore.getState().chats[sessionId];
-    if (current?.databaseName === before.databaseName && !current.runId)
-      useChatStore.getState().patch(sessionId, { error: reportChatError(error) });
-    return false;
-  }
-  const { service, toolIds } = capability;
-  const state = useChatStore.getState().chats[sessionId];
-  if (!state || state.databaseName !== before.databaseName || state.runId || !state.model)
-    return false;
-  const runId = crypto.randomUUID();
-  const ref = { databaseName: state.databaseName, sessionId };
-  useChatStore.getState().patch(sessionId, { runId, status: "preparing", error: null });
-  let accepted = false;
-  try {
-    await prepare(service, state, ref);
-    const current = useChatStore.getState().chats[sessionId] ?? state;
-    await service.runs.start({
-      runId,
-      session: ref,
-      expectedRevision: current.revision,
-      message,
-      model: state.model,
-      ...(thinkingLevel && { thinkingLevel }),
-      toolIds: enabledToolIds(service, state.databaseName, toolIds),
-      skillIds: [
-        ...new Set(
-          message
-            .flatMap(block => (block.type === "text" ? (block.skills ?? []) : []))
-            .map(id => (id.includes(":") ? id : `${INTERNAL_SKILL_SOURCE_ID}:${id}`))
-        ),
-      ],
-      interactionMode: "host",
-    });
-    accepted = true;
-    await follow(service, current, runId);
-    return true;
-  } catch (error) {
-    const current = useChatStore.getState().chats[sessionId];
-    if (current?.databaseName === state.databaseName && current.runId === runId) {
-      useChatStore
-        .getState()
-        .patch(sessionId, { runId: null, status: "idle", error: reportChatError(error) });
-      const failed = useChatStore.getState().chats[sessionId];
-      void refreshChatState(service, failed, () => undefined).catch(error =>
-        reportChatError(error, "refresh")
-      );
+    ref: { databaseName: string; sessionId: string },
+    ticket: symbol
+  ) => Promise<void>,
+  ticket?: symbol
+): Promise<boolean> {
+  return ticket ? submit(ticket) : trackAiSubmission(submit);
+  async function submit(ticket: symbol) {
+    const before = useChatStore.getState().chats[sessionId];
+    if (!before || before.runId) return false;
+    if (!before.model) {
+      useChatStore.getState().patch(sessionId, {
+        error: { code: "AI_MODEL_UNAVAILABLE", message: "还没有为对话选择模型" },
+      });
+      return false;
     }
-    return accepted;
+    let capability: Awaited<ReturnType<typeof capabilitiesFor>>;
+    try {
+      capability = await capabilitiesFor(before.databaseName);
+      await capability.service.lifecycle.waitForResume(ticket);
+    } catch (error) {
+      const current = useChatStore.getState().chats[sessionId];
+      if (current?.databaseName === before.databaseName && !current.runId)
+        useChatStore.getState().patch(sessionId, { error: reportChatError(error) });
+      return false;
+    }
+    const { service, toolIds } = capability;
+    const state = useChatStore.getState().chats[sessionId];
+    if (!state || state.databaseName !== before.databaseName || state.runId || !state.model)
+      return false;
+    const runId = crypto.randomUUID();
+    const ref = { databaseName: state.databaseName, sessionId };
+    useChatStore.getState().patch(sessionId, { runId, status: "preparing", error: null });
+    let accepted = false;
+    try {
+      await prepare(service, state, ref, ticket);
+      const current = useChatStore.getState().chats[sessionId] ?? state;
+      await service.runs.start(
+        {
+          runId,
+          session: ref,
+          expectedRevision: current.revision,
+          message,
+          model: state.model,
+          ...(thinkingLevel && { thinkingLevel }),
+          toolIds: enabledToolIds(service, state.databaseName, toolIds),
+          skillIds: [
+            ...new Set(
+              message
+                .flatMap(block => (block.type === "text" ? (block.skills ?? []) : []))
+                .map(id => (id.includes(":") ? id : `${INTERNAL_SKILL_SOURCE_ID}:${id}`))
+            ),
+          ],
+          interactionMode: "host",
+        },
+        ticket
+      );
+      accepted = true;
+      await follow(service, current, runId);
+      return true;
+    } catch (error) {
+      const current = useChatStore.getState().chats[sessionId];
+      if (current?.databaseName === state.databaseName && current.runId === runId) {
+        useChatStore
+          .getState()
+          .patch(sessionId, { runId: null, status: "idle", error: reportChatError(error) });
+        const failed = useChatStore.getState().chats[sessionId];
+        void refreshChatState(service, failed, () => undefined).catch(error =>
+          reportChatError(error, "refresh")
+        );
+      }
+      return accepted;
+    }
   }
 }
 
@@ -528,26 +593,44 @@ export async function requestApprovalRevision(
   feedback: string
 ) {
   const trimmed = feedback.trim();
-  if (!trimmed) return;
+  if (!trimmed) return false;
   const state = useChatStore.getState().chats[sessionId];
-  if (!state?.runId) return;
-  const { service } = await capabilitiesFor(state.databaseName);
-  await service.runs.abort(state.runId);
-  const DRAFT_LABELS: Record<string, string> = {
-    create_card: "卡片草稿",
-    create_diary_moment: "日记草稿",
-    create_article: "文章草稿",
-    create_project_document: "项目文档草稿",
-    apply_content_edit_operations: "正文修改方案",
-  };
-  const targetLabel = DRAFT_LABELS[approval.toolName] ?? "内容草稿";
-  const toolHint = DRAFT_LABELS[approval.toolName]
-    ? `重新调用 ${approval.toolName} 请我确认`
-    : "重新整理后再发起确认";
-  await sendMessage(
-    sessionId,
-    `请先不要写入刚才那版${targetLabel}，按以下修改意见调整后${toolHint}：\n${trimmed}`
-  );
+  if (!state?.runId) return false;
+  const runId = state.runId;
+  return trackAiSubmission(async ticket => {
+    const { service } = await capabilitiesFor(state.databaseName);
+    await service.lifecycle.waitForResume(ticket);
+    const current = useChatStore.getState().chats[sessionId];
+    if (
+      current?.runId !== runId ||
+      !current.approvals.some(
+        item =>
+          item.requestId === approval.requestId &&
+          item.executionId === approval.executionId &&
+          item.revision === approval.revision
+      )
+    )
+      return false;
+    await service.runs.abort(runId);
+    if (useChatStore.getState().chats[sessionId]?.databaseName !== state.databaseName) return false;
+    const DRAFT_LABELS: Record<string, string> = {
+      create_card: "卡片草稿",
+      create_diary_moment: "日记草稿",
+      create_article: "文章草稿",
+      create_project_document: "项目文档草稿",
+      apply_content_edit_operations: "正文修改方案",
+    };
+    const targetLabel = DRAFT_LABELS[approval.toolName] ?? "内容草稿";
+    const toolHint = DRAFT_LABELS[approval.toolName]
+      ? `重新调用 ${approval.toolName} 请我确认`
+      : "重新整理后再发起确认";
+    return sendMessage(
+      sessionId,
+      `请先不要写入刚才那版${targetLabel}，按以下修改意见调整后${toolHint}：\n${trimmed}`,
+      undefined,
+      ticket
+    );
+  });
 }
 
 export async function answerQuestion(

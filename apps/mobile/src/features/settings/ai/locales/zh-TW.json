@@ -14,6 +14,7 @@
   "message.savedLeaveBlankToKeep": "已保存 · …{{ending}}，留空不修改",
   "provider.modelCount": "{{count}} 個模型",
   "provider.needsKey": "{{count}} · 填寫 Key 後可用",
+  "test.auth": "驗證失敗，請檢查 API Key 和服務商權限",
   "test.connectionFailed": "連接失敗",
   "test.noReply": "模型沒有正常回復",
   "ui.account": "賬號",

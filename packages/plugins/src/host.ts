@@ -142,7 +142,8 @@ import {
   type PluginContentInput,
 } from "./content-input";
 import type { SyncProviderDefinition } from "./sync";
-import type { UploadFile, UploadProviderDefinition } from "./upload";
+import { providerTasks, supportsBackground, type ProviderTask } from "./provider-task";
+import { uploadRequests, type UploadFile, type UploadProviderDefinition } from "./upload";
 import type {
   TTSAudio,
   TTSProviderDefinition,
@@ -1642,7 +1643,9 @@ export class PluginHost {
       tts?: { register(context: PluginContext, definition: TTSProviderDefinition): Disposable };
       ttsSynthesis?: TTSSynthesisAdapter;
       asr?: { register(context: PluginContext, definition: ASRProviderDefinition): Disposable };
-      websocket?: PluginWebSocket;
+      websocket?:
+        | PluginWebSocket
+        | ((context: PluginContext, task?: ProviderTask) => PluginWebSocket);
       images?: {
         register(context: PluginContext, definition: ImageProviderDefinition): Disposable;
       };
@@ -1706,7 +1709,7 @@ export class PluginHost {
       fetch?: (
         input: RequestInfo | URL,
         init?: RequestInit,
-        owner?: { pluginId: string }
+        owner?: { pluginId: string; uploadRequestId?: string; task?: ProviderTask }
       ) => Promise<Response>;
       services?: PluginServices;
       /** 同一运行环境重建宿主时共享，避免旧副作用未结束就重启插件。 */
@@ -2257,6 +2260,7 @@ export class PluginHost {
         resolveText({ kind: "i18n", key, ...(values ? { values } : {}) }),
     });
     context.environmentChanges = Object.freeze({
+      isForeground: environmentSource?.isForeground,
       subscribe: (listener: (environment: PluginEnvironment) => void) => {
         this.assertActive(entry, activation);
         if (!environmentSource) throw new Error("当前宿主未提供插件环境");
@@ -2296,7 +2300,17 @@ export class PluginHost {
       const source =
         init?.signal === undefined && input instanceof Request ? input.signal : init?.signal;
       const signal = AbortSignal.any([scope.signal, ...(source ? [source] : [])]);
-      const response = await execute(input, { ...init, signal }, { pluginId: entry.metadata.id });
+      const response = await execute(
+        input,
+        { ...init, signal },
+        {
+          pluginId: entry.metadata.id,
+          ...(source && providerTasks.has(source) ? { task: providerTasks.get(source) } : {}),
+          ...(source && uploadRequests.has(source)
+            ? { uploadRequestId: uploadRequests.get(source) }
+            : {}),
+        }
+      );
       if (signal.aborted) {
         void response.body?.cancel().catch(() => undefined);
         signal.throwIfAborted();
@@ -2906,7 +2920,14 @@ export class PluginHost {
         this.assertActive(entry, activation);
         if (!this.options.websocket) throw new Error("当前宿主不支持 WebSocket");
         const signal = AbortSignal.any([scope.signal, ...(options.signal ? [options.signal] : [])]);
-        return this.options.websocket.connect(url, protocols, { ...options, signal });
+        const websocket =
+          typeof this.options.websocket === "function"
+            ? this.options.websocket(
+                deps.context,
+                options.signal && providerTasks.get(options.signal)
+              )
+            : this.options.websocket;
+        return websocket.connect(url, protocols, { ...options, signal });
       },
     });
   }
@@ -3045,6 +3066,7 @@ export class PluginHost {
           throw new Error("上传提供方必须属于当前插件");
         if (!this.options.upload) throw new Error("当前宿主不支持资源上传提供方");
         const upload = definition.upload.bind(definition);
+        const background = supportsBackground(definition);
         return registerAs(
           "upload",
           this.options.upload.register(
@@ -3052,12 +3074,28 @@ export class PluginHost {
             Object.freeze({
               id: scope.pluginId,
               name: definition.name,
+              ...(background ? { background: "scoped-fetch-v1" as const } : {}),
               upload: async (file: UploadFile, config: JsonValue, signal: AbortSignal) => {
                 this.assertActive(entry, activation);
                 if (entry.state !== "active") throw new Error("上传插件尚未激活");
                 const executionSignal = AbortSignal.any([scope.signal, signal]);
                 executionSignal.throwIfAborted();
-                const result = await upload(file, config, executionSignal);
+                const requestId = uploadRequests.get(signal);
+                if (requestId) uploadRequests.set(executionSignal, requestId);
+                const fetch: typeof globalThis.fetch = (input, init) => {
+                  const source =
+                    init?.signal ?? (input instanceof Request ? input.signal : undefined);
+                  const combined = AbortSignal.any(
+                    source ? [executionSignal, source] : [executionSignal]
+                  );
+                  combined.throwIfAborted();
+                  if (requestId) {
+                    uploadRequests.set(combined, requestId);
+                    if (background) providerTasks.set(combined, { kind: "upload" });
+                  }
+                  return context.fetch(input, { ...init, signal: combined });
+                };
+                const result = await upload(file, config, executionSignal, fetch);
                 executionSignal.throwIfAborted();
                 this.assertActive(entry, activation);
                 const url = new URL(result);

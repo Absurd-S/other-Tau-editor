@@ -1,9 +1,11 @@
+pub(crate) mod transfer;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
+use transfer::Transfer;
 
 use base64::Engine;
 use rusqlite::{params, OptionalExtension};
@@ -45,6 +47,7 @@ pub struct AssetRequest {
     #[serde(flatten)]
     context: AssetContext,
     action: AssetAction,
+    transfer_id: Option<String>,
     #[serde(default)]
     references: Vec<String>,
     #[serde(default)]
@@ -563,7 +566,7 @@ fn asset_endpoint(context: &AssetContext, id: Option<&str>) -> Result<url::Url, 
     Ok(url)
 }
 
-async fn flush(app: &AppHandle, context: &AssetContext) -> Result<(), String> {
+async fn flush(app: &AppHandle, context: &AssetContext, transfer: &Transfer) -> Result<(), String> {
     let lock = lock_for(format!(
         "flush:{}:{}",
         context.server_url, context.document_id
@@ -581,12 +584,16 @@ async fn flush(app: &AppHandle, context: &AssetContext) -> Result<(), String> {
         Ok(ids)
     })?;
     for id in ids {
+        transfer.check()?;
         let Some(mut resource) = row(app, &context.document_id, &id)? else {
             continue;
         };
         let path = local_path(app, &resource.path)?;
         let _memory = crate::plugin_files::memory_permit().await?;
-        upload_file(context, &bearer(app, context).await?, &path, &resource).await?;
+        transfer.check()?;
+        let token = bearer(app, context).await?;
+        transfer.check()?;
+        upload_file(context, &token, &path, &resource, transfer).await?;
         resource.uploaded = 1;
         record(app, &context.document_id, &resource)?;
     }
@@ -598,6 +605,7 @@ async fn upload_file(
     token: &str,
     path: &Path,
     resource: &Resource,
+    transfer: &Transfer,
 ) -> Result<(), String> {
     if fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_BYTES {
         return Err("协作资源超过 25 MB".into());
@@ -607,6 +615,7 @@ async fn upload_file(
         .file_name(resource.name.clone())
         .mime_str(&resource.mime)
         .map_err(|e| e.to_string())?;
+    transfer.check()?;
     let response = asset_client()
         .post(asset_endpoint(context, None)?)
         .bearer_auth(token)
@@ -629,6 +638,7 @@ async fn resolve(
     app: &AppHandle,
     context: &AssetContext,
     reference: &str,
+    transfer: &Transfer,
 ) -> Result<PathBuf, String> {
     let (id, local) = if let Some(id) = reference.strip_prefix(ASSET) {
         (id, false)
@@ -648,9 +658,12 @@ async fn resolve(
     if local {
         return Err("资源仅在添加它的设备上可用".into());
     }
+    transfer.check()?;
+    let token = bearer(app, context).await?;
+    transfer.check()?;
     let mut response = asset_client()
         .get(asset_endpoint(context, Some(id))?)
-        .bearer_auth(bearer(app, context).await?)
+        .bearer_auth(token)
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -720,6 +733,7 @@ async fn localize(
     window: &WebviewWindow,
     context: &AssetContext,
     reference: &str,
+    transfer: &Transfer,
 ) -> Result<String, String> {
     if !reference.starts_with(ASSET) && !reference.starts_with(LOCAL) {
         return Ok(reference.into());
@@ -732,7 +746,7 @@ async fn localize(
     if let Some(saved) = owned(app, &context.document_id, reference)? {
         return Ok(saved);
     }
-    let path = match resolve(app, context, reference).await {
+    let path = match resolve(app, context, reference, transfer).await {
         Ok(path) => path,
         Err(_) if reference.starts_with(LOCAL) => return Ok(reference.into()),
         Err(error) => return Err(error),
@@ -755,6 +769,7 @@ async fn localize(
             record(app, &context.document_id, &resource)?;
         }
     }
+    transfer.check()?;
     let saved = if resource.mime.starts_with("image/")
         && session_role(app, context)?.as_deref() == Some("owner")
     {
@@ -804,60 +819,81 @@ pub async fn collab_resource(
     }
     session_role(&app, &context)?;
     match payload.action {
-        AssetAction::Prepare => {
-            let owner = session_role(&app, &context)?.as_deref() != Some("editor");
-            let mut mapped = serde_json::Map::new();
-            for reference in payload.references {
-                let prepared = prepare(
-                    &app,
-                    &window,
-                    &context,
-                    &reference,
-                    payload.required,
-                    owner,
-                    payload.resource_scope.as_ref(),
+        AssetAction::Pending => {
+            return with_store(&app, |db| {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM resources WHERE document_id=?1 AND uploaded=0)",
+                    [&context.document_id],
+                    |r| r.get::<_, bool>(0),
                 )
-                .await?;
-                mapped.insert(reference, json!(prepared));
-            }
-            Ok(Value::Object(mapped))
+                .map(Value::Bool)
+                .map_err(|e| e.to_string())
+            })
         }
-        AssetAction::Resolve => Ok(json!(resolve(
-            &app,
-            &context,
-            payload.references.first().ok_or("缺少资源地址")?
-        )
-        .await?
-        .to_string_lossy())),
-        AssetAction::Localize => {
-            let mut mapped = serde_json::Map::new();
-            for reference in payload.references {
-                let saved = localize(&app, &window, &context, &reference).await?;
-                mapped.insert(reference, json!(saved));
-            }
-            Ok(Value::Object(mapped))
-        }
-        AssetAction::Flush => {
-            flush(&app, &context).await?;
-            Ok(Value::Null)
-        }
-        AssetAction::Pending => with_store(&app, |db| {
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM resources WHERE document_id=?1 AND uploaded=0)",
-                [&context.document_id],
-                |r| r.get::<_, bool>(0),
-            )
-            .map(Value::Bool)
-            .map_err(|e| e.to_string())
-        }),
         AssetAction::Release => {
             let directory = cache_directory(&app, &context.document_id)?;
             with_store(&app, |db| {
                 release_cache_files(db, &context.document_id, &directory)
             })?;
-            Ok(Value::Null)
+            return Ok(Value::Null);
         }
+        _ => {}
     }
+    let transfer = Transfer::open(
+        payload
+            .transfer_id
+            .as_deref()
+            .ok_or("协作传输缺少任务标识")?,
+    )?;
+    transfer
+        .run(async {
+            match payload.action {
+                AssetAction::Prepare => {
+                    let owner = session_role(&app, &context)?.as_deref() != Some("editor");
+                    let mut mapped = serde_json::Map::new();
+                    for reference in payload.references {
+                        transfer.check()?;
+                        let prepared = prepare(
+                            &app,
+                            &window,
+                            &context,
+                            &reference,
+                            payload.required,
+                            owner,
+                            payload.resource_scope.as_ref(),
+                        )
+                        .await?;
+                        mapped.insert(reference, json!(prepared));
+                    }
+                    Ok(Value::Object(mapped))
+                }
+                AssetAction::Resolve => Ok(json!(resolve(
+                    &app,
+                    &context,
+                    payload.references.first().ok_or("缺少资源地址")?,
+                    &transfer,
+                )
+                .await?
+                .to_string_lossy())),
+                AssetAction::Localize => {
+                    let mut mapped = serde_json::Map::new();
+                    for reference in payload.references {
+                        transfer.check()?;
+                        let saved =
+                            localize(&app, &window, &context, &reference, &transfer).await?;
+                        mapped.insert(reference, json!(saved));
+                    }
+                    Ok(Value::Object(mapped))
+                }
+                AssetAction::Flush => {
+                    flush(&app, &context, &transfer).await?;
+                    Ok(Value::Null)
+                }
+
+                AssetAction::Pending | AssetAction::Release => unreachable!(),
+            }
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -1016,6 +1052,7 @@ mod tests {
             path: path.to_string_lossy().into_owned(),
             uploaded: 0,
         };
+        let (_lifetime, transfer) = transfer::unrestricted();
         upload_file(
             &AssetContext {
                 server_url: format!("http://{address}"),
@@ -1024,6 +1061,7 @@ mod tests {
             "device:test",
             &path,
             &resource,
+            &transfer,
         )
         .await
         .unwrap();

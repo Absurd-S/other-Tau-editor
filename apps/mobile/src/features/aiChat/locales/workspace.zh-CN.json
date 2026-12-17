@@ -30,6 +30,7 @@
   "error.rateTitle": "请求太频繁",
   "error.rateHint": "服务商限流了，稍等片刻再试。",
   "error.timeoutTitle": "模型请求超时",
+  "error.privateHint": "服务商返回的详情可能含有凭据，请检查模型和服务商配置。",
   "error.providerTitle": "模型请求失败",
   "error.networkTitle": "网络连接失败",
   "error.networkHint": "检查网络后重试。",

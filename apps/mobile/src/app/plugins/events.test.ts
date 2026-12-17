@@ -21,7 +21,9 @@ vi.mock("../../services/replica-notices", () => ({
   },
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-beforeEach(() => vi.mocked(invoke).mockReset());
+beforeEach(() => {
+  vi.mocked(invoke).mockReset();
+});
 it("远端提交立即唤醒消费，读取中的第二次提交会补追且销毁后取消订阅", async () => {
   vi.useFakeTimers();
   let finish: ((batch: unknown) => void) | undefined;
@@ -69,6 +71,54 @@ it("远端提交立即唤醒消费，读取中的第二次提交会补追且销�
     vi.useRealTimers();
   }
 });
+it("切后台前发起的读取不越过未投递事件，恢复后只补发一次", async () => {
+  vi.useFakeTimers();
+  let finish!: (value: unknown) => void;
+  const event = {
+    type: "entity.updated",
+    id: "new",
+    ownerPluginId: "example",
+    at: 1,
+    origin: { kind: "app" },
+  };
+  const batch = { cursor: 4, dataCursor: 6, events: [event] };
+  vi.mocked(invoke)
+    .mockResolvedValueOnce({ cursor: 3, dataCursor: 5, events: [] })
+    .mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          finish = resolve;
+        })
+    )
+    .mockImplementation(async (_, args) => {
+      const { request } = args as { request: { after: number; dataAfter: number } };
+      return request.after === 3 && request.dataAfter === 5 ? batch : { ...batch, events: [] };
+    });
+  const source = await createMobileEvents("one.db", "session", vi.fn());
+  const receive = vi.fn();
+  source.adapter.subscribe(
+    { pluginId: "example", signal: new AbortController().signal } as PluginContext,
+    receive
+  );
+  try {
+    replica.changed?.();
+    window.dispatchEvent(new Event("tau:app-background"));
+    expect(source.canPrompt()).toBe(false);
+    finish(batch);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(receive).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event("tau:app-foreground"));
+    expect(source.canPrompt()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(receive).toHaveBeenCalledWith(expect.objectContaining({ id: "new" }));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(receive).toHaveBeenCalledOnce();
+  } finally {
+    source.dispose();
+    vi.useRealTimers();
+  }
+});
+
 it("仅投递提交事件、合并重复更新，停用后不继续通知", async () => {
   vi.useFakeTimers();
   vi.mocked(invoke)
@@ -305,6 +355,29 @@ it("对象事件在同一订阅中按读取权限和公开 ID 投递，分页继
   } finally {
     source.dispose();
     await host.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("插件初始化期间切入后台，即使页面仍可见也不能唤醒或申请权限", async () => {
+  vi.useFakeTimers();
+  let foreground = true;
+  vi.mocked(invoke).mockImplementation(async () => {
+    foreground = false;
+    return { cursor: 0, dataCursor: 0, events: [] };
+  });
+  const events = await createMobileEvents("one.db", "session", vi.fn(), () => foreground);
+  try {
+    expect(events.canPrompt()).toBe(false);
+    vi.mocked(invoke).mockClear();
+    replica.changed?.();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(invoke).not.toHaveBeenCalled();
+    foreground = true;
+    window.dispatchEvent(new Event("tau:app-foreground"));
+    expect(invoke).toHaveBeenCalled();
+  } finally {
+    events.dispose();
     vi.useRealTimers();
   }
 });

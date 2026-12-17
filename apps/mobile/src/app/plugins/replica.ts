@@ -3,13 +3,30 @@ import { libraryObjectRoot } from "@tau/database-replication/transport";
 import type { ReplicaRegistration } from "@tau/database-replication/registration";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { getMobileSettingSnapshot } from "../../services/mobileSettingsBridge";
-import type { RendererSyncRegistry } from "@tau/plugins/provider-host";
+import {
+  providerTasks,
+  supportsBackground,
+  type RendererSyncRegistry,
+} from "@tau/plugins/provider-host";
+import { isMobileForeground } from "../../services/mobile-lifecycle";
+
+export function supportsReplicaBackground(registry: RendererSyncRegistry, id: string) {
+  return registry
+    .list()
+    .some(
+      item =>
+        item.context.pluginId === id &&
+        !item.context.signal.aborted &&
+        supportsBackground(item.definition)
+    );
+}
 
 export async function openMobileReplicaProvider(
   registry: RendererSyncRegistry,
   registration: Pick<ReplicaRegistration, "providerId" | "sourceId" | "epoch">,
   signal: AbortSignal,
-  check: () => void
+  check: () => void,
+  task?: { workId?: string }
 ): Promise<PluginReplicaProvider> {
   check();
   signal.throwIfAborted();
@@ -17,11 +34,16 @@ export async function openMobileReplicaProvider(
   const config = getMobileSettingSnapshot()?.sync.plugin?.configurations?.[registration.providerId];
   if (!selected || selected.context.signal.aborted || config === undefined)
     throw new Error("原同步提供方或配置不可用，原队列保留");
+  const workId = task?.workId;
+  const background = !!task && supportsBackground(selected.definition);
+  if (!background && (workId || !isMobileForeground()))
+    throw new DOMException("同步插件仅支持前台运行", "AbortError");
   const encoded = canonicalJson(config);
   const current = () => {
     try {
       check();
       return (
+        (background || isMobileForeground()) &&
         !signal.aborted &&
         !selected.context.signal.aborted &&
         registry.list().includes(selected) &&
@@ -33,13 +55,31 @@ export async function openMobileReplicaProvider(
       return false;
     }
   };
+  // 插件的一次调用可能包含多页、多次网络请求，不能只在整次调用返回后检查。
+  const sessionFetch: typeof fetch = async (input, init) => {
+    if (!current()) throw new DOMException("同步插件会话已结束", "AbortError");
+    const caller =
+      init?.signal === undefined && input instanceof Request ? input.signal : init?.signal;
+    const request = AbortSignal.any(caller ? [signal, caller] : [signal]);
+    if (background)
+      providerTasks.set(request, workId ? { kind: "system", id: workId } : { kind: "replica" });
+    const response = await selected.context.fetch(input, { ...init, signal: request });
+    if (!current()) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new DOMException("同步插件会话已结束", "AbortError");
+    }
+    return response;
+  };
   const session = crypto.randomUUID();
-  const capabilities = await registry.execute({
-    kind: "open",
-    session,
-    pluginId: registration.providerId,
-    config,
-  });
+  const capabilities = await registry.execute(
+    {
+      kind: "open",
+      session,
+      pluginId: registration.providerId,
+      config,
+    },
+    { fetch: sessionFetch, current }
+  );
   const release = async () => {
     await registry.execute({ kind: "close", session });
   };

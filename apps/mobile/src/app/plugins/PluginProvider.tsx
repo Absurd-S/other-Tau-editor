@@ -35,7 +35,7 @@ import { mobileContentPlugins, mobilePluginElementSupport, mobilePluginState } f
 import { MobilePluginRuntime } from "./runtime";
 import { connectMobilePluginTransport } from "./transport";
 import { MobilePluginReloadContext, MobilePluginsContext } from "./context";
-import { subscribePluginForeground, connectPluginForeground } from "./foreground";
+import { subscribePluginForeground, mobileForeground } from "./foreground";
 import { getMobileCenterInstallStore, type CenterInstallTask } from "./center-install";
 import { disposeMobileRuntimeStyles } from "../../services/runtimeStyles";
 import { installMobileEntityHost } from "../../services/pluginEntities";
@@ -111,13 +111,13 @@ export function MobilePluginProvider({
         gcTime: 0,
       });
       if (cancelled) return;
-      const environment = createBrowserPluginEnvironment(data.platform, window, mobileLocaleSource);
-      const stopEnvironment = environment.connect();
-      const stopForeground = connectPluginForeground(environment);
-      disconnect = () => {
-        stopForeground();
-        stopEnvironment();
-      };
+      const environment = createBrowserPluginEnvironment(
+        data.platform,
+        window,
+        mobileLocaleSource,
+        mobileForeground
+      );
+      disconnect = environment.connect();
       runtime = new MobilePluginRuntime(
         environment,
         mobilePluginStorage(database),
@@ -206,7 +206,13 @@ export function MobilePluginProvider({
       const activeRuntime = runtime;
       // 撤回状态先用本地缓存启动，联网核验放在会话就绪之后，命中撤回再按 blockFromCenter 停用
       const refreshStatus = async () => {
-        if (document.visibilityState === "hidden" || checking || cancelled) return;
+        if (
+          !environment.isForeground() ||
+          document.visibilityState === "hidden" ||
+          checking ||
+          cancelled
+        )
+          return;
         checking = true;
         try {
           await refreshMobileCenterInstallations().catch(() => undefined);
@@ -228,7 +234,7 @@ export function MobilePluginProvider({
         void refreshStatus().catch(() => undefined);
       };
       if (data.packages.some(item => item.centerSource)) {
-        stopStatusRefresh = subscribePluginForeground(onVisible);
+        stopStatusRefresh = subscribePluginForeground(onVisible, environment.isForeground);
         onVisible();
       }
       if (import.meta.env.MODE === "plugin-validation") {

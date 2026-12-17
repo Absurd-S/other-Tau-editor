@@ -7,6 +7,7 @@ import {
   defaultReplicaSyncConfiguration,
   type ReplicaSyncConfiguration,
 } from "@tau/database-replication/schedule";
+import { replicaSyncState } from "@tau/database-replication/progress";
 import { ReplicaRegistrations } from "@tau/database-replication/registration";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { peer } from "./fixture";
@@ -93,6 +94,30 @@ it("附件分页之间不反复检查云端，新写入在下一页之前发布"
   expect(boundaries[1]).toBe(boundaries[0]);
   expect(uploaded).toEqual([false, false, true, true]);
   expect(f.sync.status.resources?.pending).toBe(0);
+});
+
+it("切到后台会发送非实时提供方积压，遵守离线退避且空闲时不再轮询", async () => {
+  const f = await fixture(config({ syncOnForeground: false }), 5000);
+  await f.sync.start();
+  f.store.write(db => db.exec("INSERT INTO folders(title)VALUES('saved-before-hide')"));
+  f.fail("REPLICA_HTTP_503");
+  f.sync.setBackgroundDeadline(Date.now() + 60_000);
+  await vi.advanceTimersByTimeAsync(300);
+  const retryAt = f.sync.status.retryAt;
+  if (!retryAt) throw new Error("离线发布失败后未安排重试");
+  const failedReads = f.lists.length;
+  f.fail();
+  f.sync.localCommitted();
+  await vi.advanceTimersByTimeAsync(retryAt - Date.now() - 1);
+  expect(f.lists).toHaveLength(failedReads);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(f.puts.some(name => name.includes("/events/"))).toBe(true);
+  const settled = f.lists.length;
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(f.lists).toHaveLength(settled);
+  f.sync.setBackgroundDeadline(undefined);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(f.lists.length).toBeGreaterThan(settled);
 });
 
 it("关闭自动同步时持续耐久捕获，经过多日也不联网，立即同步完整发送后清除待同步状态", async () => {
@@ -415,4 +440,79 @@ it("未启动周期服务也可执行一次立即同步，关闭自动开关时�
   await f.sync.start();
   await vi.advanceTimersByTimeAsync(600_000);
   expect(f.lists).toHaveLength(before);
+});
+
+it("自动同步关闭时，手动收尾期间的后台写入保留到下次主动发送", async () => {
+  let saved = false;
+  const f = await fixture(config({ autoSyncEnabled: false }), undefined, async () => {
+    if (!saved) {
+      saved = true;
+      f.sync.setBackgroundDeadline(Date.now() + 60_000);
+      f.store.write(db => db.exec("INSERT INTO folders(title)VALUES('late reply')"));
+    }
+    return { examined: 0, pending: 0, failed: [] };
+  });
+  await f.sync.start();
+  await f.sync.syncNow();
+  expect(f.puts.some(name => name.includes("/events/"))).toBe(false);
+  expect(f.sync.status.pendingLocal).toBe(true);
+  f.sync.setBackgroundDeadline(undefined);
+  await f.sync.syncNow();
+  expect(f.puts.some(name => name.includes("/events/"))).toBe(true);
+  expect(f.sync.status.pendingLocal).toBe(false);
+});
+
+it.each(["正常", "延迟"])("手动同步列目录时切走，提交通知%s都不能混入后台新写入", async timing => {
+  const f = await fixture(config({ autoSyncEnabled: false }));
+  if (timing === "延迟") vi.spyOn(f.store, "onCommitted").mockImplementation(() => () => undefined);
+  await f.sync.start();
+  const list = f.provider.list.bind(f.provider);
+  f.provider.list = async (...args) => {
+    f.provider.list = list;
+    f.sync.setBackgroundDeadline(Date.now() + 60_000);
+    f.store.write(db => db.exec("INSERT INTO folders(title)VALUES('saved in background')"));
+    return list(...args);
+  };
+  await f.sync.syncNow();
+  expect(f.puts.some(name => name.includes("/events/"))).toBe(false);
+  expect(f.sync.status.pendingLocal).toBe(true);
+  f.sync.setBackgroundDeadline(undefined);
+  await f.sync.syncNow();
+  expect(f.puts.some(name => name.includes("/events/"))).toBe(true);
+});
+
+it("手动检查被切后台中断时，本地待办清空不能沿用上一轮的成功回执", async () => {
+  const f = await fixture(config({ autoSyncEnabled: false }));
+  await f.sync.start();
+  await f.sync.syncNow();
+  expect(replicaSyncState(f.sync.status).confirmed).toBe(true);
+  const last = f.sync.status.recentRounds?.[0];
+  if (!last) throw new Error("缺少首次手动检查记录");
+  const list = f.provider.list.bind(f.provider);
+  f.provider.list = async (...args) => {
+    f.provider.list = list;
+    f.sync.setBackgroundDeadline(Date.now() + 60_000);
+    return list(...args);
+  };
+  await f.sync.syncNow();
+  await f.sync.refreshPending(false);
+  expect(replicaSyncState(f.sync.status).confirmed).toBe(false);
+  expect(f.sync.status.recentRounds?.[0]?.roundId).toBe(last.roundId);
+  f.sync.setBackgroundDeadline(undefined);
+  await f.sync.syncNow();
+  expect(replicaSyncState(f.sync.status).confirmed).toBe(true);
+});
+
+it("系统收发仍有无法推进的附件时不能确认完成", async () => {
+  let pending = 1;
+  const f = await fixture(config({ syncOnForeground: false }), undefined, async () => ({
+    examined: 0,
+    pending,
+    failed: [],
+  }));
+  f.sync.setBackgroundDeadline(Date.now() + 60_000);
+  await f.sync.start({ foreground: false });
+  expect(await f.sync.runBackgroundCheck()).toBe(false);
+  pending = 0;
+  expect(await f.sync.runBackgroundCheck()).toBe(true);
 });

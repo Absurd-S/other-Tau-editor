@@ -140,6 +140,7 @@ export class MobileAiService {
   private disposed = false;
   private disposePromise?: Promise<void>;
   private paused = false;
+  private draining?: ReadonlyMap<symbol, Promise<unknown>>;
   private pauseIntent = 0;
   private suspendPromise?: Promise<void>;
 
@@ -225,24 +226,31 @@ export class MobileAiService {
   };
 
   readonly sessions = {
-    create: async (input: {
-      databaseName: string;
-      id?: string;
-      scope: string;
-      domainRef?: string | null;
-      title?: string;
-    }) => {
+    create: async (
+      input: {
+        databaseName: string;
+        id?: string;
+        scope: string;
+        domainRef?: string | null;
+        title?: string;
+      },
+      ticket?: symbol
+    ) => {
       const ref = { databaseName: input.databaseName, sessionId: input.id ?? crypto.randomUUID() };
-      return this.mutate(ref, async lease => {
-        await native.createSession(lease, {
-          id: ref.sessionId,
-          scope: input.scope,
-          domainRef: input.domainRef,
-          title: input.title,
-          header: createSessionFile({ id: ref.sessionId }).header,
-        });
-        return this.snapshot(await this.readStored(ref));
-      });
+      return this.mutate(
+        ref,
+        async lease => {
+          await native.createSession(lease, {
+            id: ref.sessionId,
+            scope: input.scope,
+            domainRef: input.domainRef,
+            title: input.title,
+            header: createSessionFile({ id: ref.sessionId }).header,
+          });
+          return this.snapshot(await this.readStored(ref));
+        },
+        ticket
+      );
     },
     get: async (ref: AiSessionRef): Promise<MobileAiSessionSnapshot> => {
       this.assertOpen(ref.databaseName);
@@ -256,33 +264,51 @@ export class MobileAiService {
         throw errorOf(error);
       }
     },
-    patch: async (ref: AiSessionRef, expectedRevision: string, patch: SessionPatch) =>
-      this.mutate(ref, async lease => {
-        await native.patchSession(lease, ref.sessionId, expectedRevision, patch);
-        return this.snapshot(await this.readStored(ref));
-      }),
+    patch: async (
+      ref: AiSessionRef,
+      expectedRevision: string,
+      patch: SessionPatch,
+      ticket?: symbol
+    ) =>
+      this.mutate(
+        ref,
+        async lease => {
+          await native.patchSession(lease, ref.sessionId, expectedRevision, patch);
+          return this.snapshot(await this.readStored(ref));
+        },
+        ticket
+      ),
     remove: async (ref: AiSessionRef, expectedRevision: string) =>
       this.mutate(ref, lease => native.removeSession(lease, ref.sessionId, expectedRevision)),
-    editHistory: async (ref: AiSessionRef, expectedRevision: string, edit: SessionEdit) =>
-      this.mutate(ref, async lease => {
-        const current = await this.readStored(ref);
-        if (current.revision !== expectedRevision)
-          throw new AiError("AI_SESSION_REVISION_CONFLICT", "会话已变化，请重新读取");
-        const edited = applySessionEdit(current.document, edit);
-        this.assertOpen(ref.databaseName);
-        await native.commitSession(lease, {
-          sessionId: ref.sessionId,
-          operationId: crypto.randomUUID(),
-          expectedRevision,
-          entries: edited.entries.slice(current.document.entries.length),
-        });
-        return this.snapshot(await this.readStored(ref));
-      }),
+    editHistory: async (
+      ref: AiSessionRef,
+      expectedRevision: string,
+      edit: SessionEdit,
+      ticket?: symbol
+    ) =>
+      this.mutate(
+        ref,
+        async lease => {
+          const current = await this.readStored(ref);
+          if (current.revision !== expectedRevision)
+            throw new AiError("AI_SESSION_REVISION_CONFLICT", "会话已变化，请重新读取");
+          const edited = applySessionEdit(current.document, edit);
+          this.assertOpen(ref.databaseName);
+          await native.commitSession(lease, {
+            sessionId: ref.sessionId,
+            operationId: crypto.randomUUID(),
+            expectedRevision,
+            entries: edited.entries.slice(current.document.entries.length),
+          });
+          return this.snapshot(await this.readStored(ref));
+        },
+        ticket
+      ),
   };
 
   readonly runs = {
-    start: (request: AiRunStartRequest): Promise<AiRunHandle> =>
-      this.startRun(request, () => this.runtime.start(request)),
+    start: (request: AiRunStartRequest, ticket?: symbol): Promise<AiRunHandle> =>
+      this.startRun(request, () => this.runtime.start(request), ticket),
     retryLast: (request: AiRetryRunRequest): Promise<AiRunHandle> =>
       this.startRun(request, () => this.runtime.retryLast(request)),
     subscribe: (...args: Parameters<AiRuntime["subscribe"]>) => {
@@ -301,6 +327,7 @@ export class MobileAiService {
     ): Promise<GenerationHandle> =>
       this.action(request.databaseName, async () => {
         this.assertOpen(request.databaseName);
+        this.assertSubmission();
         if (this.generations.has(request.requestId))
           throw new AiError("AI_RUN_ID_CONFLICT", "单次生成标识正在使用");
         try {
@@ -347,7 +374,7 @@ export class MobileAiService {
       execute: AiToolExecutor,
       scope?: { databaseName: string }
     ) => {
-      this.assertOpen(scope?.databaseName);
+      this.assertRegistration(scope?.databaseName);
       const owner = scope
         ? {
             databaseName: scope.databaseName,
@@ -391,7 +418,7 @@ export class MobileAiService {
 
   readonly skills = {
     registerSource: (source: AiSkillSource, scope?: { databaseName: string }) => {
-      this.assertOpen(scope?.databaseName);
+      this.assertRegistration(scope?.databaseName);
       return this.own(this.skillRegistry.registerSource(source), scope?.databaseName);
     },
     list: (signal?: AbortSignal) => {
@@ -416,7 +443,7 @@ export class MobileAiService {
 
   readonly mcp = {
     subscribe: (databaseName: string, listener: () => void) => {
-      this.assertOpen(databaseName);
+      this.assertRegistration(databaseName);
       return this.mcpEntry(databaseName).manager.subscribe(listener);
     },
     list: (databaseName: string) => {
@@ -428,7 +455,7 @@ export class MobileAiService {
       options?: AiMcpConnectionOptions,
       customServerId?: string
     ) => {
-      this.assertOpen(databaseName);
+      this.assertRegistration(databaseName);
       const entry = this.mcpEntry(databaseName);
       const previous = entry.registrations.get(config.id);
       const registration: McpRegistration = {
@@ -438,6 +465,15 @@ export class MobileAiService {
       };
       entry.registrations.set(config.id, registration);
       const closing = entry.manager.disconnect(config.id);
+      if (this.draining || this.paused) {
+        await closing;
+        return {
+          id: config.id,
+          name: config.name,
+          status: "disconnected",
+          toolIds: [],
+        } satisfies AiMcpServerState;
+      }
       return this.connectMcp(
         databaseName,
         entry,
@@ -467,30 +503,24 @@ export class MobileAiService {
 
   readonly lifecycle = {
     assertExecution: (context: AiToolExecutionContext) => this.assertExecution(context),
-    suspend: (submissions: Promise<unknown>[] = []) => this.suspend(submissions),
+    suspend: (submissions: ReadonlyMap<symbol, Promise<unknown>> = new Map()) =>
+      this.suspend(submissions),
     resume: async () => {
       const intent = ++this.pauseIntent;
+      this.draining = undefined;
       await this.suspendPromise;
       if (this.disposed) throw new AiError("AI_LIBRARY_CHANGED", "AI 服务已释放");
       if (intent !== this.pauseIntent) return;
       this.paused = false;
-      const results = await Promise.allSettled(
-        [...this.mcpEntries].flatMap(([databaseName, entry]) =>
-          [...entry.registrations.values()]
-            .filter(registration => {
-              const state = entry.manager.list().find(state => state.id === registration.config.id);
-              return (
-                registration.config.transport.type === "streamable-http" &&
-                state?.status !== "connected"
-              );
-            })
-            .map(registration => this.connectMcp(databaseName, entry, registration))
-        )
-      );
-      const failed = results.find(
-        (result): result is PromiseRejectedResult => result.status === "rejected"
-      );
-      if (failed) throw errorOf(failed.reason);
+      await this.restoreMcp();
+    },
+    restoreMcp: (databaseName: string) => this.restoreMcp(databaseName),
+    waitForResume: async (ticket?: symbol) => {
+      await this.suspendPromise;
+      // 释放完成时，发送方可能先于第二次隐藏的回调恢复，只放行已接纳的提交。
+      if (ticket && this.paused && !this.disposed && (!this.draining || this.draining.has(ticket)))
+        this.paused = false;
+      this.assertOpen();
     },
     releaseLibrary: (databaseName: string) => this.releaseLibrary(databaseName),
     prepareMaintenance: async (databaseName: string) => {
@@ -513,9 +543,42 @@ export class MobileAiService {
     dispose: () => this.dispose(),
   };
 
+  private async restoreMcp(only?: string) {
+    if (this.disposed || this.paused || this.draining) return;
+    const results = await Promise.allSettled(
+      [...this.mcpEntries]
+        .filter(([name]) => !this.blocks.has(name) && (!only || only === name))
+        .flatMap(([databaseName, entry]) =>
+          [...entry.registrations.values()]
+            .filter(registration => {
+              const state = entry.manager.list().find(state => state.id === registration.config.id);
+              return (
+                registration.config.transport.type === "streamable-http" &&
+                state?.status !== "connected"
+              );
+            })
+            .map(registration => this.connectMcp(databaseName, entry, registration))
+        )
+    );
+    const failed = results.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected"
+    );
+    if (failed) throw errorOf(failed.reason);
+  }
+
+  private assertSubmission(ticket?: symbol) {
+    if (this.draining && (!ticket || !this.draining.has(ticket)))
+      throw new AiError("AI_LIBRARY_BUSY", "应用在后台，不能发起新的 AI 请求");
+  }
+
   private assertOpen(databaseName?: string) {
-    if (this.disposed) throw new AiError("AI_LIBRARY_CHANGED", "AI 服务已释放");
+    this.assertRegistration(databaseName);
     if (this.paused) throw new AiError("AI_LIBRARY_BUSY", "应用在后台，AI 服务已暂停");
+  }
+
+  // 插件加载时只登记本地声明，暂停期间不创建网络连接或数据库租约。
+  private assertRegistration(databaseName?: string) {
+    if (this.disposed) throw new AiError("AI_LIBRARY_CHANGED", "AI 服务已释放");
     if (databaseName && this.blocks.has(databaseName))
       throw new AiError("AI_LIBRARY_BUSY", "数据库正在释放或维护");
   }
@@ -623,11 +686,20 @@ export class MobileAiService {
     return lease;
   }
 
-  private async suspend(submissions: Promise<unknown>[]): Promise<void> {
+  private async suspend(submissions: ReadonlyMap<symbol, Promise<unknown>>): Promise<void> {
     const intent = ++this.pauseIntent;
     if (this.disposed) throw new AiError("AI_LIBRARY_CHANGED", "AI 服务已释放");
-    if (submissions.length) {
-      await Promise.allSettled(submissions);
+    // 重复的 pagehide 不得把隐藏后才开始的提交加入本轮。
+    this.draining ??= submissions;
+    const admitted = this.draining;
+    if (admitted.size) {
+      // 快切时新提交可能仍在等上一次释放，先放行这批已接纳的请求。
+      if (this.paused) {
+        await this.suspendPromise;
+        if (this.disposed || intent !== this.pauseIntent) return;
+        this.paused = false;
+      }
+      await Promise.allSettled(admitted.values());
       if (this.disposed || intent !== this.pauseIntent) return;
     }
     // 等待回复及其持久化时不能阻塞前台恢复，审批和提问还需要用户回来作答。
@@ -672,8 +744,10 @@ export class MobileAiService {
 
   private async startRun(
     request: Pick<AiRunStartRequest, "runId" | "session" | "toolIds">,
-    start: () => Promise<AiRunHandle>
+    start: () => Promise<AiRunHandle>,
+    ticket?: symbol
   ): Promise<AiRunHandle> {
+    this.assertSubmission(ticket);
     this.assertOpen(request.session.databaseName);
     const specs = new Map(this.registry.list().map(spec => [spec.id, spec]));
     for (const id of request.toolIds) {
@@ -709,8 +783,10 @@ export class MobileAiService {
 
   private async mutate<T>(
     ref: AiSessionRef,
-    apply: (lease: native.NativeLibraryLease) => Promise<T>
+    apply: (lease: native.NativeLibraryLease) => Promise<T>,
+    ticket?: symbol
   ): Promise<T> {
+    this.assertSubmission(ticket);
     this.assertOpen(ref.databaseName);
     const key = keyOf(ref);
     if (this.busy.has(key)) throw new AiError("AI_SESSION_BUSY", "当前会话正在执行其他操作");
@@ -787,7 +863,7 @@ export class MobileAiService {
     } catch (error) {
       throw errorOf(error);
     }
-    if (this.disposed || this.blocks.has(scope.databaseName)) {
+    if (this.disposed || this.paused || this.blocks.has(scope.databaseName)) {
       await context.dispose();
       throw new AiError("AI_LIBRARY_CHANGED", "模型准备期间库或服务已释放");
     }
@@ -1025,7 +1101,8 @@ export class MobileAiService {
       return keepRegistrations
         ? previous
         : previous.finally(() => this.releaseLibrary(databaseName));
-    const unblock = this.block(databaseName);
+    // 保留声明的释放已由暂停状态或维护调用方阻止新操作。
+    const unblock = keepRegistrations ? undefined : this.block(databaseName);
     const result = (async () => {
       let failure: unknown;
       const attempt = async (apply: () => void | Promise<unknown>) => {
@@ -1081,7 +1158,7 @@ export class MobileAiService {
         }
         if (failure) throw errorOf(failure);
       } finally {
-        unblock();
+        unblock?.();
         this.releases.delete(databaseName);
       }
     })();

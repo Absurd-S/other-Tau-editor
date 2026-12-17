@@ -141,3 +141,29 @@ it("隐藏时不读取，回到前台立即交付最新值", async () => {
   observer.dispose();
   expect(received).toEqual(["first", "resumed"]);
 });
+
+it("晚于原生后台通知才启动的观察器不提前读取", async () => {
+  const { context, values } = fixture();
+  const window = new EventTarget();
+  vi.stubGlobal("window", window);
+  values.set("prefs", "ready");
+  let foreground = false;
+  const source = {
+    ...context,
+    environmentChanges: { isForeground: () => foreground, subscribe: () => ({ dispose() {} }) },
+  };
+  const received: unknown[] = [];
+  const observer = observePluginStorage(source, ["prefs"], snapshot => {
+    received.push(snapshot.get("prefs"));
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(received).toEqual([]);
+    foreground = true;
+    window.dispatchEvent(new Event("tau:app-foreground"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(received).toEqual(["ready"]);
+  } finally {
+    observer.dispose();
+  }
+});

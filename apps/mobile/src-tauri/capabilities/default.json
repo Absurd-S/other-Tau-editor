@@ -13,6 +13,7 @@
     "opener:default",
     "native-speech:default",
     "local-notify:default",
+    "replica-work:default",
     "plugin-secrets:default"
   ]
 }

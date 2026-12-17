@@ -1021,7 +1021,25 @@ it("切换资料库取消在途读取，不向新资料库提交旧候选", asyn
   expect(io.caches).toEqual(before);
 });
 
-it("应用后台暂停处理，返回前台后无需页面就处理持久队列", async () => {
+it("同步收尾只处理本轮编辑，未打开的历史积压留到前台", async () => {
+  await fixture(7, true);
+  await fixture(8, true);
+  io.page.mockResolvedValue({ contentIds: [8], after: 8, hasMore: false });
+  const worker = new LocalContentPreparation();
+  try {
+    worker.changed(7);
+    await worker.flush(context, undefined, () => true);
+    expect((await native.load(7)).stateIntent).toBeNull();
+    expect((await native.load(8)).stateHash).toBeUndefined();
+    expect(io.page).not.toHaveBeenCalled();
+    await worker.flush(context);
+    expect((await native.load(8)).stateIntent).toBeNull();
+  } finally {
+    worker.stop();
+  }
+});
+
+it("没有活动同步时，返回前台后无需页面就处理持久队列", async () => {
   await fixture(7, true);
   const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
   io.page.mockResolvedValue({ contentIds: [7], after: 7, hasMore: false });

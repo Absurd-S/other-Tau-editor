@@ -79,11 +79,11 @@ export function useChatSession(options: {
     if (chat?.databaseName === databaseName && chat.revision) setLoadError(null);
   }, [databaseName, chat?.databaseName, chat?.revision]);
 
-  const send = async (input: ChatInput | string) => {
+  const send = async (input: ChatInput | string, ticket?: symbol) => {
     if (!model || !databaseName || !ready) return false;
     if (!created) {
       try {
-        await createChat(databaseName, options.sessionId, model, options.domain);
+        await createChat(databaseName, options.sessionId, model, options.domain, ticket);
         setCreated(true);
       } catch (error) {
         setLoadError(
@@ -94,7 +94,7 @@ export function useChatSession(options: {
     }
     setLoadError(null);
     try {
-      return await sendMessage(options.sessionId, input, thinking.level);
+      return await sendMessage(options.sessionId, input, thinking.level, ticket);
     } catch (error) {
       setLoadError(
         error instanceof Error ? error : new Error(typeof error === "string" ? error : "发送失败")
@@ -119,7 +119,8 @@ export function useChatSession(options: {
     ready,
     loadError: loadError?.message ? loadError : null,
     thinking,
-    send: (input: ChatInput | string) => (created ? send(input) : trackAiSubmission(send(input))),
+    send: (input: ChatInput | string) =>
+      created ? send(input) : trackAiSubmission(ticket => send(input, ticket)),
     pickModel,
   };
 }

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { listen } from "@tauri-apps/api/event";
 import { subscribePluginForeground, connectPluginForeground } from "./foreground";
-import { APP_FOREGROUND_EVENT } from "@tau/plugins/environment-host";
+import { APP_FOREGROUND_EVENT, createAppForegroundBridge } from "@tau/plugins/environment-host";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => vi.fn()) }));
 afterEach(() => {
@@ -62,4 +62,28 @@ it("原生恢复与焦点使用通用源，停用后的迟到回调不再发送"
   stop();
   handlers.get("app-foreground")?.();
   expect(source.notifyForeground).toHaveBeenCalledTimes(2);
+});
+
+it.each(["visibilitychange", "focus"])("原生先恢复，随后只收到 %s 也会恢复撤回核验", event => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const source = createAppForegroundBridge(window);
+  const refresh = vi.fn();
+  const stop = subscribePluginForeground(refresh, source.isForeground);
+  try {
+    source.background();
+    visibility.mockReturnValue("hidden");
+    source.resume();
+    vi.advanceTimersByTime(1000);
+    expect(refresh).not.toHaveBeenCalled();
+    visibility.mockReturnValue("visible");
+    (event === "focus" ? window : document).dispatchEvent(new Event(event));
+    expect(refresh).toHaveBeenCalled();
+    refresh.mockClear();
+    vi.advanceTimersByTime(30_000);
+    expect(refresh).toHaveBeenCalled();
+  } finally {
+    stop();
+    source.dispose();
+  }
 });

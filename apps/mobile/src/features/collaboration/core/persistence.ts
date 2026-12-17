@@ -95,6 +95,7 @@ export function persist(
 /** 等待同步；调用方在超时后检查状态，不放行尚未确认的改动。 */
 export async function flush(manager: CollaborationManager, session: RuntimeSession) {
   await manager.flushCache(session.info.id);
+  if (manager.transfersPaused || session.suspended) return;
   if (!session.assetsPending) {
     if (!session.provider) manager.attach(session, true);
     else session.provider.attach();

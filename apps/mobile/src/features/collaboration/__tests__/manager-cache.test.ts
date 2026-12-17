@@ -15,6 +15,7 @@ import {
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { collaborationManager, type RuntimeSession } from "../core/manager";
 import type { CachedContentSession } from "../../../services/tauri";
+import { enterBackground, leaveBackground } from "../core/background";
 import { useCollaborationStore } from "../core/store";
 const io = vi.hoisted(() => ({
   read: vi.fn(),
@@ -35,6 +36,13 @@ const io = vi.hoisted(() => ({
   records: new Map<string, CachedContentSession>(),
   unbind: vi.fn(),
 }));
+vi.mock("@tauri-apps/api/core", async importOriginal => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  invoke: async (command: string) => {
+    if (command !== "collab_transfer") throw new Error(command);
+    return crypto.randomUUID();
+  },
+}));
 vi.mock("../../../services/tauri", () => ({
   collabInputDraft: io.draft,
   collabAdoptCache: io.adopt,
@@ -53,6 +61,7 @@ vi.mock("../../../services/tauri", () => ({
 }));
 vi.mock("../core/rest", () => ({
   getDocumentState: io.remote,
+  fetchTicket: async () => ({ ticket: "fixture" }),
   getDocumentProtocol: io.protocol,
   listAssets: io.assets,
   closeDocument: io.close,
@@ -363,6 +372,172 @@ it("冷缓存恢复后的作者图片无需正文或原库打开，存储失败�
   expect(session.info.error).toBeUndefined();
   expect(session.resourcesDirty).toBe(false);
   doc.destroy();
+});
+
+it("作者正在保存成员图片时插入新图，切走后仍在同一轮发送新图", async () => {
+  const { doc, info, state } = await imageFixture();
+  delete info.source;
+  io.read.mockResolvedValue({ metadata: info, state, updates: [], revision: "cache" });
+  const session = await manager.createSession(info);
+  let release!: () => void;
+  let pending = false;
+  io.resource.mockImplementation(async (_context, action, refs: string[]) => {
+    if (action === "pending") return pending;
+    if (action === "flush") pending = false;
+    if (action === "localize") {
+      if (!release)
+        await new Promise<void>(resolve => {
+          release = resolve;
+        });
+      return Object.fromEntries(refs.map(ref => [ref, "~/.editor/resources/received.webp"]));
+    }
+  });
+  try {
+    const task = collaborationManager.processResources(session);
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    pending = true;
+    await collaborationManager.notePendingAssets(session);
+    enterBackground(collaborationManager);
+    release();
+    await task;
+    expect(pending).toBe(false);
+    expect(session.assetsPending).toBe(false);
+  } finally {
+    leaveBackground(collaborationManager);
+    doc.destroy();
+  }
+});
+
+it("未确认编辑切后台后仍可发送，超时断开后核验原会话再恢复", async () => {
+  const { doc, info, state } = await fixture();
+  info.role = "editor";
+  delete info.source;
+  io.read.mockResolvedValue({ metadata: info, state, updates: [], revision: "cache" });
+  const session = await manager.createSession(info);
+  const socket = new HocuspocusProviderWebsocket({
+    url: "ws://127.0.0.1:9/ws",
+    autoConnect: false,
+  });
+  vi.spyOn(socket, "connect").mockResolvedValue(undefined);
+  vi.mocked(manager.attach).mockRestore();
+  manager.transports.set(info.serverUrl, socket);
+  manager.attach(session);
+  vi.useFakeTimers();
+  const tree = new NodeTree(session.doc);
+  try {
+    tree.insertText("p", 0, "待确认", {});
+    session.awareness.setLocalState({ activity: "editing", nodeTreeSelection: { node: "p" } });
+    // 服务端转发仍存在的状态，null 删除帧不会覆盖上一次广播。
+    let remote = session.awareness.getLocalState();
+    session.awareness.on("update", () => {
+      remote = session.awareness.getLocalState() ?? remote;
+    });
+    enterBackground(collaborationManager);
+    expect(remote?.activity).toBe("background");
+    expect(remote?.nodeTreeSelection).toBeUndefined();
+    await session.writeTail;
+    expect(session.awareness.getLocalState()).toBeNull();
+    expect(session.provider?.isAttached).toBe(true);
+    expect(io.records.get(info.id)?.pending).toBe(true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    leaveBackground(collaborationManager);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(session.provider?.isAttached).toBe(true);
+    enterBackground(collaborationManager);
+    vi.setSystemTime(Date.now() + 61_000);
+    leaveBackground(collaborationManager);
+    expect(session.provider?.isAttached).toBe(false);
+    io.protocol.mockRejectedValueOnce(new Error("offline"));
+    await expect(manager.openSession(info)).rejects.toThrow("offline");
+    expect(session.provider?.isAttached).toBe(false);
+    await manager.openSession(info);
+    expect(session.provider?.isAttached).toBe(true);
+    expect(session.info.pending).toBe(true);
+  } finally {
+    leaveBackground(collaborationManager);
+    tree.dispose();
+    session.provider?.destroy();
+    socket.destroy();
+    manager.transports.clear();
+    doc.destroy();
+  }
+});
+
+it("切走前的目录和协议回执均不能提前恢复暂停的会话", async () => {
+  const { doc, info, state } = await fixture();
+  info.role = "editor";
+  info.pending = false;
+  delete info.source;
+  io.read.mockResolvedValue({ metadata: info, state, updates: [], revision: "cache" });
+  const session = await manager.createSession(info);
+  const room: SharedDocumentListing = { ...info, kind: "content", protocolVersion: 2 };
+  let finishList!: () => void;
+  let finishProtocol!: () => void;
+  io.list.mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        finishList = () => resolve({ documents: [room] });
+      })
+  );
+  io.protocol.mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        finishProtocol = () => resolve({ id: info.id, version: 2, baselineId: "base", epoch: 0 });
+      })
+  );
+  try {
+    const stale = manager.openSession(info);
+    const listing = collaborationManager.listRooms();
+    enterBackground(collaborationManager);
+    leaveBackground(collaborationManager);
+    finishProtocol();
+    finishList();
+    await expect(listing).rejects.toThrow("COLLAB_SESSION_CHANGED");
+    await stale;
+    expect(session.suspended).toBe(true);
+    expect(manager.rooms.has(info.id)).toBe(false);
+    io.list.mockResolvedValueOnce({ documents: [room] });
+    await collaborationManager.refresh();
+    expect(session.suspended).toBe(false);
+  } finally {
+    leaveBackground(collaborationManager);
+    doc.destroy();
+  }
+});
+
+it("协作图片回执在后台期限后到达，留待前台核对再恢复文档", async () => {
+  const { doc, info, state } = await fixture();
+  info.role = "editor";
+  delete info.source;
+  io.read.mockResolvedValue({ metadata: info, state, updates: [], revision: "cache" });
+  const session = await manager.createSession(info);
+  vi.useFakeTimers();
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => {
+    finish = resolve;
+  });
+  session.assetsPending = true;
+  io.resource.mockImplementation(async (_context, action) =>
+    action === "flush" ? waiting : false
+  );
+  try {
+    enterBackground(collaborationManager);
+    await vi.waitFor(() => expect(io.resource).toHaveBeenCalledWith(expect.anything(), "flush"));
+    await vi.advanceTimersByTimeAsync(61_000);
+    finish();
+    await session.resourceTask;
+    expect(session.assetsPending).toBe(true);
+    expect(session.info.pending).toBe(true);
+    leaveBackground(collaborationManager);
+    await manager.openSession(info);
+    await session.resourceTask;
+    expect(session.assetsPending).toBe(false);
+    expect(session.info.pending).toBe(true);
+  } finally {
+    finish();
+    leaveBackground(collaborationManager);
+    doc.destroy();
+  }
 });
 
 it("上传期间新入队的图片在恢复正文发送前继续冲刷", async () => {
@@ -1138,3 +1313,212 @@ it("插件组件投影在缓存落盘等待后重新核验访问，不把撤权�
     doc.destroy();
   }
 });
+
+it.each(["主动暂停", "首帧前断线", "过期重试", "过期握手"])(
+  "协作连接%s后旧关闭与重试不影响新连接",
+  async mode => {
+    const { doc, info, state } = await fixture();
+    info.role = "editor";
+    delete info.source;
+    io.read.mockResolvedValue({ metadata: info, state, updates: [], revision: "cache" });
+    const session = await manager.createSession(info);
+    vi.mocked(manager.attach).mockRestore();
+    vi.useFakeTimers();
+    const sockets: Socket[] = [];
+    class Socket extends EventTarget {
+      readyState = 1;
+      constructor() {
+        super();
+        sockets.push(this);
+      }
+      send = vi.fn();
+      close() {
+        this.readyState = 2;
+      }
+      closed() {
+        this.readyState = 3;
+        this.dispatchEvent(new Event("close"));
+      }
+    }
+    vi.stubGlobal("WebSocket", Socket);
+    try {
+      manager.attach(session);
+      if (mode.startsWith("过期")) {
+        if (mode === "过期握手") await vi.advanceTimersByTimeAsync(1500);
+        enterBackground(collaborationManager);
+        vi.setSystemTime(Date.now() + 61_000);
+        if (mode === "过期握手") {
+          sockets[0].send.mockClear();
+          sockets[0].dispatchEvent(new Event("open"));
+          await vi.advanceTimersByTimeAsync(0);
+          expect(sockets[0].readyState).toBe(2);
+          expect(sockets[0].send).not.toHaveBeenCalled();
+        } else {
+          await vi.advanceTimersByTimeAsync(1500);
+          expect(sockets).toHaveLength(0);
+        }
+        return;
+      }
+      await vi.advanceTimersByTimeAsync(1500);
+      vi.spyOn(Math, "random").mockReturnValue(0.99999);
+      sockets[0].closed();
+      await vi.advanceTimersByTimeAsync(1000);
+      if (mode === "首帧前断线") {
+        sockets.at(-1)?.closed();
+        await vi.advanceTimersByTimeAsync(2050);
+      }
+      const first = sockets.at(-1);
+      if (!first || first === sockets[0]) throw new Error("未进入连接重试");
+      first.dispatchEvent(new Event("open"));
+      if (mode === "首帧前断线") {
+        first.closed();
+        await vi.advanceTimersByTimeAsync(50);
+      }
+      enterBackground(collaborationManager);
+      vi.setSystemTime(Date.now() + 61_000);
+      leaveBackground(collaborationManager);
+      await manager.openSession(info);
+      await vi.advanceTimersByTimeAsync(1500);
+      first.closed();
+      const current = sockets.at(-1);
+      if (!current || current === first) throw new Error("旧连接关闭前未重新建连");
+      current.dispatchEvent(new Event("open"));
+      current.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([9]).buffer }));
+      await vi.advanceTimersByTimeAsync(4500);
+      expect(sockets.at(-1)).toBe(current);
+      expect(session.info.connection).toBe("connected");
+      enterBackground(collaborationManager);
+      await vi.advanceTimersByTimeAsync(59_500);
+      current.closed();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(sockets.at(-1)).toBe(current);
+      expect(session.info.connection).toBe("offline");
+    } finally {
+      leaveBackground(collaborationManager);
+      session.provider?.destroy();
+      for (const socket of manager.transports.values()) socket.destroy();
+      manager.transports.clear();
+      vi.unstubAllGlobals();
+      doc.destroy();
+    }
+  }
+);
+
+it("插图尚在写入本地文件时切走，入队后能在原收尾时段完成冲刷", async () => {
+  const { doc, info, state } = await fixture();
+  info.role = "editor";
+  info.pending = false;
+  delete info.source;
+  io.read.mockResolvedValue({ metadata: info, state, updates: [], revision: "cache" });
+  const session = await manager.createSession(info);
+  let finish!: (ref: string) => void;
+  io.upload.mockReturnValueOnce(
+    new Promise(resolve => {
+      finish = resolve;
+    })
+  );
+  let pending = true;
+  io.resource.mockImplementation(async (_context, action) => {
+    if (action === "pending") return pending;
+    if (action === "flush") pending = false;
+  });
+  try {
+    const uploading = collaborationManager.uploadSharedResource(
+      "doc",
+      new File(["image"], "image.png", { type: "image/png" })
+    );
+    enterBackground(collaborationManager);
+    finish("tau-collab-asset:new");
+    await uploading;
+    await session.resourceTask;
+    expect(pending).toBe(false);
+    expect(session.assetsPending).toBe(false);
+  } finally {
+    leaveBackground(collaborationManager);
+    doc.destroy();
+  }
+});
+
+it("成员会话在后台载入，恢复时仍离线的本机输入会进入下次补传", async () => {
+  const { doc, info, state } = await fixture();
+  info.role = "editor";
+  info.pending = false;
+  delete info.source;
+  io.read.mockResolvedValue({ metadata: info, state, updates: [], revision: "cache" });
+  enterBackground(collaborationManager);
+  try {
+    const session = await manager.createSession(info);
+    expect(io.remote).not.toHaveBeenCalled();
+    leaveBackground(collaborationManager);
+    io.protocol.mockRejectedValueOnce(new Error("offline"));
+    await expect(manager.openSession(info)).rejects.toThrow("offline");
+    const tree = new NodeTree(session.doc);
+    try {
+      tree.insertText("p", 0, "离线补传", {});
+      await session.writeTail;
+      expect(io.records.get(info.id)?.pending).toBe(true);
+      const saved = io.write.mock.calls.at(-1)?.[0];
+      Y.applyUpdate(doc, base64ToBytes(saved.state));
+      expect(JSON.stringify(readNodeDocument(doc))).toContain("离线补传");
+      io.write.mockRejectedValueOnce(new Error("暂时不可写"));
+      tree.insertText("p", 0, "重试", {});
+      await expect(session.writeTail).rejects.toThrow("暂时不可写");
+      await manager.openSession(info);
+      expect(session.info.frozen).toBe(false);
+      expect(io.records.get(info.id)?.pending).toBe(true);
+      Y.applyUpdate(doc, base64ToBytes(io.write.mock.calls.at(-1)?.[0].state));
+      expect(JSON.stringify(readNodeDocument(doc))).toContain("重试离线补传");
+    } finally {
+      tree.dispose();
+    }
+  } finally {
+    leaveBackground(collaborationManager);
+    doc.destroy();
+  }
+});
+
+it.each(["正常", "上传过期", "准备回执过期"])(
+  "作者上传换图时切后台，只有期限内的结果可写入共享正文（%s）",
+  async phase => {
+    const expired = phase !== "正常";
+    const { doc, info, state } = await fixture();
+    info.pending = false;
+    io.read.mockResolvedValue({ metadata: info, state, updates: [], revision: "cache" });
+    const session = await manager.createSession(info);
+    session.resourcesDirty = false;
+    vi.useFakeTimers();
+    try {
+      let finish!: () => void;
+      let started!: () => void;
+      const ready = new Promise<void>(resolve => {
+        started = resolve;
+      });
+      const delay = () =>
+        new Promise<void>(resolve => {
+          finish = resolve;
+          started();
+        });
+      if (phase === "准备回执过期")
+        io.resource.mockImplementationOnce(async (_context, _action, references: string[]) => {
+          await delay();
+          return Object.fromEntries(references.map(reference => [reference, reference]));
+        });
+      const uploading = collaborationManager.prepareResource(info.id, async ({ signal }) => {
+        if (phase !== "准备回执过期") await delay();
+        signal.throwIfAborted();
+        return "https://owner.test/replaced.webp";
+      });
+      await ready;
+      enterBackground(collaborationManager);
+      expect(collaborationManager.transfersPaused).toBe(false);
+      if (expired) await vi.advanceTimersByTimeAsync(61_000);
+      finish();
+      if (expired) await expect(uploading).rejects.toMatchObject({ name: "AbortError" });
+      else await expect(uploading).resolves.toBe("https://owner.test/replaced.webp");
+      await session.resourceTask;
+    } finally {
+      leaveBackground(collaborationManager);
+      doc.destroy();
+    }
+  }
+);

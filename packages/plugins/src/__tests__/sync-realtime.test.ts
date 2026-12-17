@@ -76,6 +76,9 @@ it("异步订阅关闭先取消信号，迟到句柄被释放且旧回调不交�
   });
   const closing = f.registry.execute({ kind: "close", session: "session" });
   expect(callbacks.signal.aborted).toBe(true);
+  expect(() => callbacks.websocket?.connect("wss://example.invalid")).toThrow(
+    expect.objectContaining({ name: "AbortError" })
+  );
   callbacks.onChange();
   finish({
     close() {

@@ -83,6 +83,7 @@ export class MobileReplicaResources {
   }
   private failures = new Map<string, string>();
   private published = new Set<string>();
+  private publicationTarget?: string;
   private readonly scope: MobileCaptureScope;
   private readonly root: string;
   private readonly objects: ReplicaResourceObjects;
@@ -167,7 +168,9 @@ export class MobileReplicaResources {
     this.check();
     return result;
   }
-  private rememberPublished(hash: string) {
+  private rememberPublished(hash: string, publication: Set<string>) {
+    if (publication !== this.published || this.publicationTarget !== this.provider.targetIdentity)
+      return;
     this.published.delete(hash);
     this.published.add(hash);
     if (this.published.size > 4096) {
@@ -190,10 +193,14 @@ export class MobileReplicaResources {
     return value as { held: boolean; evicted: boolean };
   }
   private async refreshObjects() {
-    if (await this.objects.refresh(this.check)) this.resetPublication();
+    const changed = await this.objects.refresh(this.check);
+    // 同一插件换目录时回收标记可能完全相同，旧目录的分片回执不能沿用。
+    const target = this.provider.targetIdentity;
+    if (changed || target !== this.publicationTarget) this.resetPublication();
+    this.publicationTarget = target;
   }
   resetPublication() {
-    this.published.clear();
+    this.published = new Set();
     this.uploads.reset();
     this.failures.clear();
   }
@@ -209,6 +216,7 @@ export class MobileReplicaResources {
   ): Promise<boolean> {
     if (!requested && (await this.readSyncState(id)).evicted) return true;
     await refresh();
+    const publication = this.published;
     if (!requested && manifest.chunks.some(part => this.objects.marked(part.sha256))) {
       if (!this.referencesPrepared) {
         if (!this.endpoint.prepareReferenceTarget)
@@ -277,7 +285,7 @@ export class MobileReplicaResources {
             });
           }
           check();
-          if (published.available) this.rememberPublished(published.name);
+          if (published.available) this.rememberPublished(published.name, publication);
         }
         upload?.confirmed(part.size, uploaded);
       } else {
@@ -308,7 +316,7 @@ export class MobileReplicaResources {
           bytes: bytes.length,
           eventHash: part.sha256,
         });
-        if (published.available) this.rememberPublished(published.name);
+        if (published.available) this.rememberPublished(published.name, publication);
       }
     }
     if (upload) return true;

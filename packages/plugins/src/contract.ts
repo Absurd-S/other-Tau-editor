@@ -78,6 +78,8 @@ export interface PluginContext {
   readonly environment: PluginEnvironment;
   readonly i18n: Translator;
   readonly environmentChanges: {
+    /** 读取订阅之前已经发生的应用切换。 */
+    isForeground?(): boolean;
     subscribe(listener: (environment: PluginEnvironment) => void): Disposable;
   };
   readonly navigation: PluginNavigation;

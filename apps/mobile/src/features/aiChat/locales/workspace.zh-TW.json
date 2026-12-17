@@ -30,6 +30,7 @@
   "error.rateTitle": "請求過於頻繁",
   "error.rateHint": "服務商已限制請求頻率，請稍後再試。",
   "error.timeoutTitle": "模型請求逾時",
+  "error.privateHint": "服務商回傳的詳情可能包含憑證，請檢查模型和服務商設定。",
   "error.providerTitle": "模型請求失敗",
   "error.networkTitle": "網路連線失敗",
   "error.networkHint": "檢查網路後重試。",

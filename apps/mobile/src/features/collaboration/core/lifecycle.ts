@@ -1,4 +1,10 @@
+import { isMobileForeground, observeMobileLifecycle } from "../../../services/mobile-lifecycle";
+import {
+  cancelCollaborationTransfers,
+  limitCollaborationTransfers,
+} from "../../../services/collaboration-transfers";
 import * as rest from "./rest";
+import { enterBackground, leaveBackground } from "./background";
 import { mobileDeviceName } from "../../../services/device-name";
 import {
   getMobileSettingSnapshot,
@@ -72,15 +78,24 @@ export function start(manager: CollaborationManager, options: { nickname: string
 export function bindLifecycle(manager: CollaborationManager) {
   if (manager.lifecycleCleanup || typeof window === "undefined") return;
   const recover = () => {
-    if (manager.stopped || document.visibilityState === "hidden") return;
+    if (manager.stopped) return;
+    if (!isMobileForeground()) {
+      stopPolling(manager);
+      enterBackground(manager);
+      return;
+    }
+    leaveBackground(manager);
+    if (manager.deviceId) manager.startPolling();
     void manager.refresh();
     for (const session of manager.sessions.values()) {
+      if (session.suspended) continue;
       if (session.info.connection === "offline" || session.info.connection === "error")
         void manager.reconnect(session.info.id);
     }
   };
+  if (!isMobileForeground()) enterBackground(manager);
   window.addEventListener("online", recover);
-  document.addEventListener("visibilitychange", recover);
+  const unsubscribeLifecycle = observeMobileLifecycle(recover);
   const unsubscribe = subscribeDatabaseReplacement(() => {
     if (databaseReplacementState().active) return;
     for (const session of manager.sessions.values()) session.resourcesDirty = true;
@@ -96,7 +111,7 @@ export function bindLifecycle(manager: CollaborationManager) {
     unsubscribeName();
     unsubscribe();
     window.removeEventListener("online", recover);
-    document.removeEventListener("visibilitychange", recover);
+    unsubscribeLifecycle();
     manager.lifecycleCleanup = null;
   };
 }
@@ -195,14 +210,9 @@ export async function readStoredNickname(): Promise<string> {
 }
 
 export function startPolling(manager: CollaborationManager) {
-  if (manager.refreshTimer) return;
-  manager.refreshTimer = setInterval(() => {
-    // 后台不轮询：WebView 挂起时连接自然断开，回前台由 refresh 补齐
-    if (document.visibilityState === "hidden") return;
-    void manager.refresh();
-  }, REFRESH_INTERVAL_MS);
+  if (manager.refreshTimer || manager.background || manager.stopped) return;
+  manager.refreshTimer = setInterval(() => void manager.refresh(), REFRESH_INTERVAL_MS);
   manager.resourceTimer = setInterval(() => {
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     for (const session of manager.sessions.values()) {
       if (
         session.info.status === "active" &&
@@ -214,8 +224,7 @@ export function startPolling(manager: CollaborationManager) {
   }, 2000);
 }
 
-export function teardown(manager: CollaborationManager) {
-  manager.stopped = true;
+function stopPolling(manager: CollaborationManager) {
   if (manager.resourceTimer) {
     clearInterval(manager.resourceTimer);
     manager.resourceTimer = null;
@@ -224,6 +233,18 @@ export function teardown(manager: CollaborationManager) {
     clearInterval(manager.refreshTimer);
     manager.refreshTimer = null;
   }
+}
+
+export function teardown(manager: CollaborationManager) {
+  manager.stopped = true;
+  manager.lifecycleVersion++;
+  manager.listing = undefined;
+  manager.refreshing = undefined;
+  manager.background?.cancel();
+  manager.background = undefined;
+  cancelCollaborationTransfers();
+  limitCollaborationTransfers();
+  stopPolling(manager);
   for (const socket of manager.eventSockets.values()) socket.close();
   manager.eventSockets.clear();
   for (const documentId of [...manager.sessions.keys()]) manager.disposeSession(documentId);

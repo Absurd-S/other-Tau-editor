@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { PluginPermissionBroker, type PermissionSnapshot } from "@tau/plugins/permission-host";
 
-export function createMobilePermissions(database: string, token: string) {
+export function createMobilePermissions(database: string, token: string, canPrompt: () => boolean) {
   return new PluginPermissionBroker(
     {
       usage: pluginId =>
@@ -15,6 +15,6 @@ export function createMobilePermissions(database: string, token: string) {
       write: (pluginId, permission, grant) =>
         invoke("plugin_permissions_write", { database, token, pluginId, permission, grant }),
     },
-    () => globalThis.document?.visibilityState === "visible"
+    canPrompt
   );
 }

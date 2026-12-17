@@ -2,6 +2,7 @@
   "destination.add": "新增上傳服務",
   "destination.current": "目前",
   "processing.title": "處理",
+  "provider.foregroundOnly": "僅支援前景執行，請更新外掛程式以支援背景工作",
   "provider.legacy": "外掛版本較舊，更新後才能修改設定",
   "provider.configured": "已設定",
   "provider.notConfigured": "尚未設定",

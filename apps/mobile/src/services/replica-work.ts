@@ -1,0 +1,119 @@
+import { addPluginListener, invoke, type PluginListener } from "@tauri-apps/api/core";
+import { isMobileForeground, observeMobileLifecycle } from "./mobile-lifecycle";
+import type { MobileReplicaHost } from "./replica-host";
+
+export type ReplicaWorkOutcome = "done" | "idle" | "retry" | "busy" | "stale";
+type Wake = { owner: string; id: string; upload: boolean };
+const plugin = "replica-work";
+
+/** 任务只携带本次宿主身份，资料库和插件凭据仍由当前受管会话解析。 */
+export function bindMobileReplicaWork(host: MobileReplicaHost) {
+  if (typeof navigator === "undefined" || !("__TAURI_INTERNALS__" in globalThis))
+    return () => undefined;
+  const ios =
+    /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  if (!ios && !/Android/i.test(navigator.userAgent)) return () => undefined;
+  const owner = crypto.randomUUID();
+  let turn = crypto.randomUUID();
+  const listeners: PluginListener[] = [];
+  let closed = false;
+  let unsubscribe: (() => void) | undefined;
+  let active: { id: string; controller: AbortController } | undefined;
+  let configured: { enabled: boolean; pending: boolean; drain?: string } | undefined;
+  let configuring = Promise.resolve();
+  const report = (error: unknown) => host.diagnostics.changed("lifecycle", "state", {}, error);
+  const configure = () => {
+    const enabled = !closed && host.systemWorkEnabled;
+    const pending = enabled && host.systemUploadPending;
+    const needsTime = ios && !closed && host.needsBackgroundTime;
+    if (needsTime && !configured?.drain) turn = crypto.randomUUID();
+    const drain = needsTime ? turn : undefined;
+    if (
+      configured?.enabled === enabled &&
+      configured.pending === pending &&
+      configured.drain === drain
+    )
+      return;
+    const next = { enabled, pending, drain };
+    configured = next;
+    configuring = configuring
+      .then(async () => {
+        if (configured === next) await invoke(`plugin:${plugin}|configure`, { owner, ...next });
+      })
+      .catch(error => {
+        if (configured === next) configured = undefined;
+        report(error);
+      });
+  };
+  const onVisibility = (foreground: boolean) => {
+    // 快速切回再隐藏时，上一轮 UIKit 到期通知可能还在 WebView 队列里。
+    if (foreground) turn = crypto.randomUUID();
+    configure();
+  };
+  const run = async (event: Wake) => {
+    if (closed || event.owner !== owner || active) return;
+    const controller = new AbortController();
+    active = { id: event.id, controller };
+    let outcome: ReplicaWorkOutcome = "stale";
+    try {
+      const deadline = await invoke<number>(`plugin:${plugin}|claim`, { id: event.id });
+      // WebView 也可能在领取任务和收到回执之间被冻结。
+      const budget = deadline - Date.now() - 5000;
+      if (budget > 0 && !controller.signal.aborted)
+        outcome = await host.runSystemWork(event.upload, budget, controller.signal, event.id);
+    } finally {
+      active = undefined;
+      await invoke(`plugin:${plugin}|finish`, { id: event.id, outcome });
+    }
+  };
+  const install = async () => {
+    const cancel = await addPluginListener<{ id: string }>(plugin, "cancel", event => {
+      if (active?.id === event.id) active.controller.abort();
+    });
+    if (closed) return cancel.unregister();
+    listeners.push(cancel);
+    if (ios) {
+      const expiry = await addPluginListener<{ owner: string; drain: string }>(
+        plugin,
+        "expire",
+        event => {
+          if (
+            !closed &&
+            event.owner === owner &&
+            event.drain === configured?.drain &&
+            !isMobileForeground()
+          )
+            void host.expireBackgroundTime().catch(report);
+        }
+      );
+      if (closed) return expiry.unregister();
+      listeners.push(expiry);
+    }
+    const wake = await addPluginListener<Wake>(
+      plugin,
+      "run",
+      event => void run(event).catch(report)
+    );
+    if (closed) return wake.unregister();
+    listeners.push(wake);
+    const stopStatus = host.onStatus(configure);
+    const stopPreparation = host.onPreparationChanged(configure);
+    const stopVisibility = observeMobileLifecycle(onVisibility);
+    unsubscribe = () => {
+      stopStatus();
+      stopPreparation?.();
+      stopVisibility();
+    };
+    configure();
+  };
+  void install().catch(report);
+  return async () => {
+    closed = true;
+    unsubscribe?.();
+    active?.controller.abort();
+    if (configured) configure();
+    for (const listener of listeners) void listener.unregister().catch(report);
+    await configuring;
+  };
+}

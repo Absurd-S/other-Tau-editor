@@ -13,7 +13,8 @@ export const notifyReplicaIntent = (name: string) => {
 };
 type Preparation = () => Promise<(() => void) | void>;
 const preparations = new Map<string, Set<Preparation>>();
-const closures = new Map<string, Set<() => Promise<void>>>();
+type CloseLibrary = () => Promise<void | (() => void)>;
+const closures = new Map<string, Set<CloseLibrary>>();
 const busySnapshots = new Map<string, typeof idle>();
 let replacing = false;
 let fenced = false;
@@ -56,7 +57,7 @@ function register<T>(entries: Map<string, Set<T>>, name: string, value: T) {
 }
 export const prepareLibraryReplacement = (name: string, prepare: Preparation) =>
   register(preparations, name, prepare);
-export const closeBeforeLibraryReplacement = (name: string, close: () => Promise<void>) =>
+export const closeBeforeLibraryReplacement = (name: string, close: CloseLibrary) =>
   register(closures, name, close);
 export const subscribeDatabaseReplacement = (listener: () => void) => {
   listeners.add(listener);
@@ -94,16 +95,24 @@ export async function replaceLocalLibrary<T>(name: string, action: () => Promise
     if (activeName !== name) throw new Error("DATABASE_REPLACED: 准备期间活动资料库已变化");
     for (const check of checks) check();
     const finish = beginDatabaseReplacement(name);
+    const restore: Array<() => void> = [];
+    let completed = false;
     try {
       const stopped = await Promise.allSettled(
-        [...(closures.get(name) ?? [])].map(async stop => stop())
+        [...(closures.get(name) ?? [])].map(async stop => {
+          const rollback = await stop();
+          if (rollback) restore.push(rollback);
+        })
       );
       const failure = stopped.find(result => result.status === "rejected");
       if (failure?.status === "rejected") throw failure.reason;
       await settleLibraryRequests();
-      return await action();
+      const result = await action();
+      completed = true;
+      return result;
     } finally {
       finish();
+      if (!completed && activeName === name) for (const rollback of restore) rollback();
     }
   } finally {
     replacing = false;

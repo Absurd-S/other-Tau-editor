@@ -4,7 +4,7 @@
 
 生产边界：构建器生成格式 4，宿主按目标平台、最低客户端版本与实际运行 profile 选版；桌面、Android、iOS 通过固定插件中心安装。作者只使用公开插件 API 与平台声明，构建器自动生成白板装配信息；内部宿主入口不随作者 tarball 发布。当前边界见[跨端宿主架构](/docs/architecture/plugin-portability.md)。
 
-同步插件从SDK0.10.0起通过渲染端context.sync.register注册，使用context.fetch访问宿主网络；不支持manifest.sync或Node后台执行，CLI不再提供同步。SDK0.11.0同时提供context.mcp，支持同一插件注册同步与多个MCP。内容codec的历史Node执行路径另记TODO，本轮不改其行为。同步插件的渲染进程边界见[跨端宿主架构](/docs/architecture/plugin-portability.md)与[桌面插件运行时](/docs/architecture/desktop/plugins.md)。
+同步插件从SDK0.10.0起通过渲染端context.sync.register注册，使用宿主提供的请求函数访问网络，移动端同步和上传的后台准入见[后台能力约定](/plugins/tau-plugin-template/docs/providers/README.md#移动端后台能力)；不支持manifest.sync或Node后台执行，CLI不再提供同步。SDK0.11.0同时提供context.mcp，支持同一插件注册同步与多个MCP。内容codec的历史Node执行路径另记TODO，本轮不改其行为。同步插件的渲染进程边界见[跨端宿主架构](/docs/architecture/plugin-portability.md)与[桌面插件运行时](/docs/architecture/desktop/plugins.md)。
 
 提供方可以实现 `proveObject(objectName, nonce): Promise<string | null>`。每次调用都要在当前授权空间读取实际完整对象，返回 `SHA-256(UTF8("tau-object-v1\n" + nonce + "\n" + objectName + "\n") || 对象原字节)` 的小写十六进制值，其中 `||` 表示字节拼接。宿主为每次请求生成 32 个随机字节并编码为 64 个小写十六进制字符。对象名使用未转义的相对路径。旧服务或无法确认时返回 `null`，宿主会直接读取原件。不得缓存响应、回显文件名里的摘要或使用上传时的元数据。
 

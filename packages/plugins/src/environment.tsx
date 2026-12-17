@@ -10,7 +10,11 @@ import {
   type ReactNode,
 } from "react";
 import { createAppForegroundBridge } from "./foreground-host";
-export { APP_FOREGROUND_EVENT, APP_BACKGROUND_EVENT } from "./foreground-host";
+export {
+  APP_FOREGROUND_EVENT,
+  APP_BACKGROUND_EVENT,
+  createAppForegroundBridge,
+} from "./foreground-host";
 
 export interface PluginEnvironment {
   readonly locale: string;
@@ -20,6 +24,7 @@ export interface PluginEnvironment {
 }
 
 export interface PluginEnvironmentSource {
+  isForeground?(): boolean;
   getSnapshot(): PluginEnvironment;
   subscribe(listener: () => void): () => void;
 }
@@ -71,7 +76,8 @@ const EnvironmentContext = createContext<PluginEnvironmentSource | undefined>(un
 export function createBrowserPluginEnvironment(
   platform: PluginEnvironment["platform"],
   viewport: Window,
-  localeSource?: LocaleSource
+  localeSource?: LocaleSource,
+  application?: ReturnType<typeof createAppForegroundBridge>
 ) {
   const coarse = viewport.matchMedia("(any-pointer: coarse)");
   const fine = viewport.matchMedia("(any-pointer: fine)");
@@ -86,11 +92,13 @@ export function createBrowserPluginEnvironment(
   let foreground: ReturnType<typeof createAppForegroundBridge> | undefined;
   return {
     ...source,
+    isForeground: () =>
+      foreground?.isForeground() ?? viewport.document.visibilityState !== "hidden",
     notifyForeground: (force = true) => foreground?.resume(force),
     notifyBackground: () => foreground?.background(),
     connect() {
-      foreground?.dispose();
-      const bridge = createAppForegroundBridge(viewport);
+      if (!application) foreground?.dispose();
+      const bridge = application ?? createAppForegroundBridge(viewport);
       foreground = bridge;
       const update = () =>
         source.update({
@@ -104,7 +112,7 @@ export function createBrowserPluginEnvironment(
       return () => {
         queries.forEach(query => query.removeEventListener("change", update));
         stopLocale?.();
-        bridge.dispose();
+        if (!application) bridge.dispose();
         if (foreground === bridge) foreground = undefined;
       };
     },

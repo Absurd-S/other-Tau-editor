@@ -44,14 +44,18 @@ export function reportAiFailure(stage: "chat" | "refresh" | "generate", error: F
   });
 }
 
+export function containsAiCredential(message: string) {
+  return /(?:api[-_ ]?key|authorization|cookie|token|secret|password)(?![a-z0-9])|密钥|密鑰|密碼|密码/i.test(
+    message
+  );
+}
+
 export function aiErrorDetail(message: string) {
+  if (containsAiCredential(message) || aiFailureKind({ code: "", message }) === "auth")
+    return "***";
   return message
     .replace(/https?:\/\/\S+/gi, "[URL]")
     .replace(/\b(?:Bearer\s+|sk-)[\w./+=-]+/gi, "***")
-    .replace(
-      /(["']?(?:api[-_ ]?key|access_token|authorization|token|secret|password)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,}]+)/gi,
-      "$1***"
-    )
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 320);

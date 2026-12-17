@@ -65,6 +65,7 @@
   "validation.maxTokensInvalid": "Maximum output must be a positive integer",
   "validation.duplicateModel": "A model with this ID already exists",
   "test.noReply": "The model did not respond correctly",
+  "test.auth": "Authentication failed. Check the API key and provider permissions.",
   "test.connectionFailed": "Connection failed",
   "feature.chat.label": "Chat",
   "feature.chat.description": "Chat, ask about notes, and organize content",

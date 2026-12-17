@@ -1,3 +1,4 @@
+import { withCollaborationTransfer } from "../../../services/collaboration-transfers";
 import {
   isCollaborationResource,
   isVideoResource,
@@ -26,24 +27,43 @@ export function assertResourceSession(manager: CollaborationManager, session: Ru
     throw new Error("协作资源会话已变化，请重新打开正文");
 }
 
+async function preparingAsset<T>(session: RuntimeSession, apply: () => Promise<T>) {
+  session.preparingAssets = (session.preparingAssets ?? 0) + 1;
+  try {
+    return await apply();
+  } finally {
+    session.preparingAssets--;
+  }
+}
+
 export async function prepareResource(
   manager: CollaborationManager,
   documentId: string,
-  reference: string
+  source: string | ((options: { transferId: string; signal: AbortSignal }) => Promise<string>)
 ): Promise<string> {
   const session = manager.sessions.get(documentId);
   if (!session) throw new Error("协作会话尚未就绪");
   manager.assertResourceSession(session);
   if (session.info.role !== "owner") throw new Error("成员图片必须直接上传协作服务器");
-  const mapped = await tauri.collabResource<Record<string, string>>(
-    manager.resourceContext(session),
-    "prepare",
-    [reference],
-    true
+  return preparingAsset(session, () =>
+    withCollaborationTransfer(documentId, async (transferId, signal) => {
+      const reference = typeof source === "string" ? source : await source({ transferId, signal });
+      signal.throwIfAborted();
+      manager.assertResourceSession(session);
+      const mapped = await tauri.collabResource<Record<string, string>>(
+        manager.resourceContext(session),
+        "prepare",
+        [reference],
+        true,
+        transferId
+      );
+      signal.throwIfAborted();
+      manager.assertResourceSession(session);
+      await manager.notePendingAssets(session);
+      manager.assertResourceSession(session);
+      return mapped[reference];
+    })
   );
-  manager.assertResourceSession(session);
-  await manager.notePendingAssets(session);
-  return mapped[reference];
 }
 
 export async function uploadSharedResource(
@@ -56,15 +76,17 @@ export async function uploadSharedResource(
   manager.assertResourceSession(session);
   if (session.info.role !== "editor" && !isVideoResource(file.name, file.type))
     throw new Error("作者图片必须使用自己的存储配置");
-  const reference = await tauri.uploadResource({
-    fileName: file.name,
-    mimeType: file.type || "application/octet-stream",
-    content: file,
-    collaboration: manager.resourceContext(session),
+  return preparingAsset(session, async () => {
+    const reference = await tauri.uploadResource({
+      fileName: file.name,
+      mimeType: file.type || "application/octet-stream",
+      content: file,
+      collaboration: manager.resourceContext(session),
+    });
+    manager.assertResourceSession(session);
+    await manager.notePendingAssets(session);
+    return reference;
   });
-  manager.assertResourceSession(session);
-  await manager.notePendingAssets(session);
-  return reference;
 }
 
 export function resolveResource(
@@ -89,16 +111,18 @@ export async function prepareFragment(
   const session = manager.sessions.get(documentId);
   if (!session) throw new Error("协作会话尚未就绪");
   manager.assertResourceSession(session);
-  let value: SharedContent = {
-    title: "",
-    bannerBg: "",
-    bannerPosition: "center",
-    content: await localizeFragmentResources(sourceId, content, contracts),
-  };
-  value = await prepareDocumentResources(manager.resourceContext(session), value, contracts);
-  manager.assertResourceSession(session);
-  await manager.notePendingAssets(session);
-  return value.content;
+  return preparingAsset(session, async () => {
+    let value: SharedContent = {
+      title: "",
+      bannerBg: "",
+      bannerPosition: "center",
+      content: await localizeFragmentResources(sourceId, content, contracts),
+    };
+    value = await prepareDocumentResources(manager.resourceContext(session), value, contracts);
+    manager.assertResourceSession(session);
+    await manager.notePendingAssets(session);
+    return value.content;
+  });
 }
 
 export async function notePendingAssets(manager: CollaborationManager, session: RuntimeSession) {
@@ -123,22 +147,41 @@ export function processResources(
   session: RuntimeSession
 ): Promise<void> {
   if (session.resourceTask) return session.resourceTask;
+  const active = () =>
+    !manager.transfersPaused &&
+    !session.suspended &&
+    manager.sessions.get(session.info.id) === session &&
+    session.info.status === "active";
+  const check = () => {
+    if (!active()) throw new DOMException("协作资源任务已暂停", "AbortError");
+  };
+  if (!active()) {
+    session.resourcesDirty = true;
+    return Promise.resolve();
+  }
   session.resourcesDirty = false;
-  const task = (async () => {
+  const task: Promise<void> = (async () => {
     await manager.flushCache(session.info.id);
+    check();
     while (session.assetsPending) {
       const generation = session.resourceGeneration;
       await tauri.collabResource(manager.resourceContext(session), "flush");
+      check();
       const pending = await tauri.collabResource<boolean>(
         manager.resourceContext(session),
         "pending"
       );
-      if (manager.sessions.get(session.info.id) !== session) return;
+      check();
       session.assetsPending = pending || session.resourceGeneration !== generation;
       if (session.assetsPending) continue;
-      session.info.pending = Boolean(session.provider?.hasUnsyncedChanges);
+      // 图片提交成功后仍要等文档协议确认，不能提前清掉离线编辑。
+      session.info.pending = !session.provider?.synced || session.provider.hasUnsyncedChanges;
       if (!session.info.leaving && !session.info.frozen) {
-        if (session.provider) session.provider.attach();
+        if (
+          session.provider &&
+          manager.transports.get(session.info.serverUrl)?.shouldConnect !== false
+        )
+          session.provider.attach();
         else manager.attach(session);
       }
     }
@@ -146,21 +189,27 @@ export function processResources(
       const references = collectNodeDocumentResources(session.doc).filter(isCollaborationResource);
       if (references.length)
         await tauri.collabResource(manager.resourceContext(session), "localize", references);
-      await manager.project(session.info.id, undefined, undefined, true);
+      check();
+      await manager.project(session.info.id, undefined, async () => check(), true);
     }
-    if (manager.sessions.get(session.info.id) !== session) return;
+    check();
     if (session.info.error?.startsWith("协作图片尚未保存：")) session.info.error = undefined;
     await manager.persist(session);
     manager.changed();
   })()
     .catch(failure => {
       session.resourcesDirty = true;
+      if (!active()) return;
       session.info.error = `协作图片尚未保存：${describeError(failure, "请稍后重试")}`;
       manager.changed();
       throw failure;
     })
     .finally(() => {
       if (session.resourceTask === task) session.resourceTask = undefined;
+    })
+    .then(() => {
+      // 旧任务进入本地化或投影后仍可能有新图入队，后台没有轮询兜底。
+      if (session.assetsPending && active()) return processResources(manager, session);
     });
   session.resourceTask = task;
   return task;

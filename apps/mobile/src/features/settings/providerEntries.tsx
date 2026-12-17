@@ -4,6 +4,7 @@ import { storageTranslator, useStorageI18n } from "./storage/i18n";
 import { savePluginProviderConfig } from "../../services/tauri";
 import { enqueueProviderConfigWrite, mergeProviderSettings } from "../../services/provider-config";
 import { useEffect, useMemo, useState } from "react";
+import { supportsBackground } from "@tau/plugins/provider-host";
 import { copyJson } from "@tau/plugins/host";
 import {
   isProviderFormComplete,
@@ -19,6 +20,7 @@ import type { SettingCompat } from "../../types";
 export interface ProviderEntry {
   id: string;
   name: string;
+  foregroundOnly?: boolean;
   tile: { letter: string; className: string };
   /** 旧版插件以组件注册设置时为 null：宿主不渲染其表单，只提示更新 */
   form: ProviderForm | null;
@@ -63,6 +65,7 @@ export function useProviderEntries(target: "sync" | "upload"): readonly Provider
         return {
           id: context.pluginId,
           name: definition.name,
+          foregroundOnly: !supportsBackground(definition),
           tile: { letter: definition.name.slice(0, 1), className: "bg-surface text-ink-2" },
           form,
           stored,

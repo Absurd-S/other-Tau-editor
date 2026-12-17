@@ -1014,11 +1014,15 @@ export async function publishMobileReplicaLibrary(
 }
 
 export async function restoreMobileReplicaRegistration(input: {
+  readonly preparation?: MobileReplicaRegistration["preparation"];
   readonly context: ContentWriteContext;
   readonly registrations: ReplicaRegistrations;
+  readonly supportsBackground?: (providerId: string) => boolean;
   readonly provider: (
     registration: ReplicaRegistration,
-    signal: AbortSignal
+    signal: AbortSignal,
+    checkSession: () => void,
+    workId?: string
   ) => ReturnType<MobileReplicaRegistration["provider"]>;
   readonly check: () => void;
   readonly transport?: ReplicaInvoke;
@@ -1068,6 +1072,7 @@ export async function restoreMobileReplicaRegistration(input: {
   };
   return new MobileReplicaHost(
     {
+      preparation: input.preparation,
       async pendingLocal(scope) {
         const result = await (input.transport ?? invoke)<{ pendingLocal: boolean }>(
           "replica_capture_observe",
@@ -1177,11 +1182,12 @@ export async function restoreMobileReplicaRegistration(input: {
         registration = await input.registrations.update(await current(), { phase: "active" });
         check();
       },
-      async provider(signal) {
+      supportsBackground: () => input.supportsBackground?.(registration.providerId) ?? false,
+      async provider(signal, checkSession, workId) {
         const saved = await current();
         signal.throwIfAborted();
         if (!saved.enabled) throw new Error("REPLICA_REGISTRATION_PAUSED: 同步已暂停");
-        return input.provider(saved, signal);
+        return input.provider(saved, signal, checkSession, workId);
       },
     },
     check,

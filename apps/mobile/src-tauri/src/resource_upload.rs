@@ -1,3 +1,4 @@
+use crate::collaboration_assets::transfer::Transfer;
 use crate::plugin_files::{FileLease, TemporaryFile};
 use crate::plugin_transport::{window_allowed, with_host};
 use std::collections::HashMap;
@@ -316,8 +317,13 @@ pub async fn upload_resource(
     window: WebviewWindow,
     id: String,
     size: u64,
+    transfer_id: Option<String>,
 ) -> Result<String, String> {
     window_allowed(&window)?;
+    let transfer = transfer_id.as_deref().map(Transfer::open).transpose()?;
+    if let Some(transfer) = &transfer {
+        transfer.check()?;
+    }
     let stage = uploads()
         .lock()
         .map_err(|_| "资源上传状态不可用")?
@@ -360,6 +366,17 @@ pub async fn upload_resource(
     .map_err(|e| e.to_string())??;
     drop(compression_memory);
     with_host(&token, || Ok(()))?;
+    if let Some(transfer) = transfer {
+        transfer.check()?;
+        // 只中断网络传输，本机资源登记一旦提交就等事务结束。
+        if matches!(provider, ResourceProvider::Plugin(_)) {
+            return transfer
+                .run(store_file(
+                    &app, provider, &file.path, &file_name, &mime_type,
+                ))
+                .await;
+        }
+    }
     store_file(&app, provider, &file.path, &file_name, &mime_type).await
 }
 

@@ -403,6 +403,7 @@ const resourceBrowser = {
       options: input.options,
       schemaRevision: input.schemaRevision ?? 1,
       pollMilliseconds: 60000,
+      supportsBackground: () => true,
       provider: async signal => {
         const actual = new HttpReplicaProvider(location.origin, input.relayToken);
         const check = () => {
@@ -473,7 +474,8 @@ const resourceBrowser = {
             version: databaseReplacementState(input.scope.database).version,
           },
           registrations: registrationStore(),
-          provider: (_saved, signal) => registration.provider(signal),
+          supportsBackground: registration.supportsBackground,
+          provider: (_saved, signal, checkSession) => registration.provider(signal, checkSession),
           check,
           transport,
           policies,

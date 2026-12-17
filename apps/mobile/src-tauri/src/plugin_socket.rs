@@ -43,6 +43,7 @@ impl Frame {
 }
 #[derive(Deserialize)]
 pub struct SocketRequest {
+    task: Option<crate::plugin_fetch::work::Task>,
     url: String,
     headers: HashMap<String, String>,
     protocols: Vec<String>,
@@ -70,6 +71,7 @@ struct SendRequest {
     done: oneshot::Sender<Result<(), String>>,
 }
 struct Connection {
+    task: Option<crate::plugin_fetch::work::Task>,
     send: mpsc::Sender<SendRequest>,
     receive: AsyncMutex<mpsc::Receiver<Result<Incoming, String>>>,
     cancel: watch::Sender<bool>,
@@ -87,6 +89,17 @@ struct Sockets {
 fn sockets() -> &'static Mutex<Sockets> {
     static STATE: OnceLock<Mutex<Sockets>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(Sockets::default()))
+}
+pub(crate) fn revoke_expired(gate: &crate::plugin_fetch::work::Gate) {
+    if let Ok(mut state) = sockets().lock() {
+        state.connections.retain(|_, connection| {
+            if gate.allows(connection.task.as_ref()) {
+                return true;
+            }
+            connection.cancel.send_replace(true);
+            false
+        });
+    }
 }
 pub(crate) fn invalidate() {
     if let Ok(mut state) = sockets().lock() {
@@ -193,20 +206,23 @@ pub async fn plugin_socket_open(
     let (responses, receive) = mpsc::channel(2);
     let (cancel, mut cancelled) = watch::channel(false);
     let connection = Arc::new(Connection {
+        task: request.task,
         send,
         receive: AsyncMutex::new(receive),
         cancel,
     });
     with_host(&token, || {
-        let mut state = sockets().lock().map_err(|_| "WebSocket 状态不可用")?;
-        if state.cancelled.remove(&id) {
-            return Err("WebSocket 已取消".into());
-        }
-        if state.connections.len() >= 32 || state.connections.contains_key(&id) {
-            return Err("WebSocket 连接过多或重复".into());
-        }
-        state.connections.insert(id.clone(), connection.clone());
-        Ok(())
+        crate::plugin_fetch::work::register(connection.task.as_ref(), || {
+            let mut state = sockets().lock().map_err(|_| "WebSocket 状态不可用")?;
+            if state.cancelled.remove(&id) {
+                return Err("WebSocket 已取消".into());
+            }
+            if state.connections.len() >= 32 || state.connections.contains_key(&id) {
+                return Err("WebSocket 连接过多或重复".into());
+            }
+            state.connections.insert(id.clone(), connection.clone());
+            Ok(())
+        })
     })?;
     let mut config = WebSocketConfig::default();
     config.max_message_size = Some(MESSAGE_BYTES);
@@ -296,6 +312,36 @@ pub async fn plugin_socket_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn expiry_closes_only_replica_watch_without_waiting_for_the_webview() {
+        use crate::plugin_fetch::work::{update, Task};
+        let _guard = crate::plugin_transport::test_host("watch");
+        let add = |id: &str, task| {
+            let (cancel, rx) = watch::channel(false);
+            let connection = Arc::new(Connection {
+                task,
+                send: mpsc::channel(1).0,
+                receive: AsyncMutex::new(mpsc::channel(1).1),
+                cancel,
+            });
+            sockets()
+                .lock()
+                .unwrap()
+                .connections
+                .insert(id.to_owned(), connection);
+            rx
+        };
+        let watch = add("replica", Some(Task::Replica));
+        let other = add("other", None);
+        update("background", "", 0);
+        assert!(!*watch.borrow());
+        update("expire", "", 0);
+        assert!(*watch.borrow());
+        assert!(!*other.borrow());
+        update("foreground", "", 0);
+        invalidate();
+    }
 
     #[test]
     fn handshake_http_error_keeps_status_without_headers_or_body() {

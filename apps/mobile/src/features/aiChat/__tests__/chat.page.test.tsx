@@ -46,6 +46,10 @@ const service = vi.hoisted(() => {
   };
   return {
     listeners,
+    lifecycle: {
+      waitForResume: async () => undefined,
+      prepareMaintenance: async () => () => undefined,
+    },
     tools: { list: vi.fn((): Array<{ id: string }> => []) },
     skills,
     sessions: {
@@ -443,6 +447,25 @@ it("PDF拥有者删除导致启动拒绝时，原页面保留草稿与输入选�
   expect(service.runs.start).toHaveBeenCalledTimes(1);
 });
 
+it("首次建会话暂时失败，原输入仍可直接重发", async () => {
+  setting = makeSetting(true);
+  service.sessions.create
+    .mockRejectedValueOnce(new Error("AI_LIBRARY_BUSY"))
+    .mockResolvedValue(session("retry-first"));
+  service.sessions.patch.mockResolvedValue(session("retry-first", [], "保留首发"));
+  service.runs.start.mockResolvedValue({ runId: "retry" });
+  mount();
+  await open("aiChat", { sessionId: "retry-first", isNew: "1" });
+  await vi.waitFor(() => expect(activePage().querySelector("textarea")).not.toBeNull());
+  type("保留首发");
+  await click(pressable(workspaceT("composer.send")));
+  await vi.waitFor(() => expect(activePage().querySelector('[role="alert"]')).not.toBeNull());
+  expect(activePage().querySelector("textarea")?.value).toBe("保留首发");
+  await click(pressable(workspaceT("composer.send")));
+  await vi.waitFor(() => expect(service.runs.start).toHaveBeenCalledOnce());
+  expect(service.runs.start.mock.calls[0][0].message).toEqual([{ type: "text", text: "保留首发" }]);
+});
+
 it("新对话：首条消息才建会话，命名标题，流式回答后收尾", async () => {
   setting = makeSetting(true);
   service.sessions.create.mockResolvedValue(session("s1"));
@@ -458,7 +481,7 @@ it("新对话：首条消息才建会话，命名标题，流式回答后收尾"
   type("今天该做什么");
   await click(pressable("发送"));
   await waitFor(() => service.runs.start.mock.calls.length === 1);
-  expect(service.sessions.create).toHaveBeenCalledWith(
+  expect(service.sessions.create.mock.calls.at(-1)?.[0]).toEqual(
     expect.objectContaining({ databaseName: "data.db", id: "s1", scope: "main-chat" })
   );
   const [request] = service.runs.start.mock.calls[0];
@@ -570,7 +593,7 @@ it("从输入框选择手动 Skill，发送携带选择并清空待发送标签"
   type("整理周报");
   await click(pressable("发送"));
   await waitFor(() => service.runs.start.mock.calls.length === 1);
-  expect(service.runs.start).toHaveBeenCalledWith(
+  expect(service.runs.start.mock.calls.at(-1)?.[0]).toEqual(
     expect.objectContaining({
       skillIds: ["notes:weekly"],
       message: [{ type: "text", text: "整理周报", skills: ["notes:weekly"] }],
@@ -816,7 +839,8 @@ it("重新生成：会话先回退到最后一个问题之前，再原样发出"
   expect(service.sessions.editHistory).toHaveBeenCalledWith(
     { databaseName: "data.db", sessionId: "s4" },
     "r1",
-    { kind: "rewind", entryId: "u1" }
+    { kind: "rewind", entryId: "u1" },
+    expect.any(Symbol)
   );
   expect(service.runs.start.mock.calls[0][0]).toMatchObject({
     expectedRevision: "r2",
@@ -1001,7 +1025,7 @@ it("图片分享未配置模型时保留，首次建会话失败后可原样重�
     expect(service.runs.start).not.toHaveBeenCalled();
     await click(pressable(workspaceT("action.retry")));
     await vi.waitFor(() => expect(getPendingAiShareImages(sessionId)).toEqual([]));
-    expect(service.runs.start).toHaveBeenCalledWith(
+    expect(service.runs.start.mock.calls.at(-1)?.[0]).toEqual(
       expect.objectContaining({
         message: [
           { type: "image", image: images[0] },

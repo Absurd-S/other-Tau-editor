@@ -2,6 +2,7 @@
   "destination.add": "Add upload service",
   "destination.current": "Current",
   "processing.title": "Processing",
+  "provider.foregroundOnly": "Foreground only. Update the plugin for background support.",
   "provider.legacy": "Update the plugin before editing its configuration",
   "provider.configured": "Configured",
   "provider.notConfigured": "Not configured",

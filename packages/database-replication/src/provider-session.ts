@@ -35,7 +35,10 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
   private readonly pending = new Set<Promise<unknown>>();
   private readonly watches = new Set<Watch>();
   private readonly cleanupFailures: unknown[] = [];
-  constructor(private readonly connect: (signal: AbortSignal) => Promise<Provider>) {}
+  constructor(
+    private readonly connect: (signal: AbortSignal) => Promise<Provider>,
+    private readonly checkScope?: () => void
+  ) {}
 
   isCurrent(): boolean {
     return (
@@ -48,6 +51,7 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
   }
   private check(): void {
     if (this.closed) throw new DOMException("复制提供方会话已关闭", "AbortError");
+    this.checkScope?.();
     if (this.connectionFailure !== undefined) throw this.connectionFailure;
   }
   private bind(watch: Watch, provider: Provider): void {

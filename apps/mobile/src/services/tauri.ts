@@ -1,3 +1,4 @@
+import { withCollaborationTransfer } from "./collaboration-transfers";
 import { beginStartupUpgrade, startupUpgrade } from "./replica-upgrade-progress";
 import { mediaSourceLocation } from "@tau/collaboration/replication";
 import type { TodoReminderAnchor } from "@tau/shared/reminders";
@@ -1977,6 +1978,7 @@ export async function uploadResource(params: {
   content: Blob;
   database?: string;
   signal?: AbortSignal;
+  transferId?: string;
   collaboration?: CollaborationResourceContext;
 }) {
   params.signal?.throwIfAborted();
@@ -2000,7 +2002,11 @@ export async function uploadResource(params: {
       await trackedInvoke("resource_upload_write", { id, offset, chunk: btoa(binary) });
     }
     params.signal?.throwIfAborted();
-    const url = await trackedInvoke<string>("upload_resource", { id, size: params.content.size });
+    const url = await trackedInvoke<string>("upload_resource", {
+      id,
+      size: params.content.size,
+      transferId: params.transferId,
+    });
     params.signal?.throwIfAborted();
     return url;
   } finally {
@@ -2362,29 +2368,38 @@ export async function collabResource<T>(
   context: CollaborationResourceContext,
   action: "prepare" | "resolve" | "localize" | "flush" | "pending" | "release",
   references: string[] = [],
-  required = false
+  required = false,
+  activeTransferId?: string
 ): Promise<T> {
   const writeContext =
     action === "prepare" && references.some(reference => reference.startsWith("tau-resource:"))
       ? await captureContentWriteContext()
       : undefined;
   if (writeContext) assertContentWriteContext(writeContext);
-  const result = await trackedInvoke<T>("collab_resource", {
-    payload: {
-      ...context,
-      action,
-      references,
-      required,
-      ...(writeContext
-        ? {
-            resourceScope: {
-              expectedDatabaseName: writeContext.database,
-              expectedGeneration: writeContext.generation,
-            },
-          }
-        : {}),
-    },
-  });
+  const run = (transferId?: string) =>
+    trackedInvoke<T>("collab_resource", {
+      payload: {
+        transferId,
+        ...context,
+        action,
+        references,
+        required,
+        ...(writeContext
+          ? {
+              resourceScope: {
+                expectedDatabaseName: writeContext.database,
+                expectedGeneration: writeContext.generation,
+              },
+            }
+          : {}),
+      },
+    });
+  const result =
+    action === "pending" || action === "release"
+      ? await run()
+      : activeTransferId
+        ? await run(activeTransferId)
+        : await withCollaborationTransfer(context.documentId, run);
   if (writeContext) assertContentWriteContext(writeContext);
   return result;
 }

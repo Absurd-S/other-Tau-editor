@@ -1,0 +1,12 @@
+[package]
+name = "tauri-plugin-replica-work"
+version = "0.1.0"
+edition = "2021"
+links = "tauri-plugin-replica-work"
+build = "build.rs"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }

@@ -1,0 +1,2 @@
+-keep class app.tauri.replica_work.ReplicaWorker { public <init>(...); }
+-keep class app.tauri.replica_work.ReplicaNetwork { *; }

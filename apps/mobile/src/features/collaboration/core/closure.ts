@@ -117,7 +117,13 @@ export async function leaveSession(manager: CollaborationManager, documentId: st
   } catch (failure) {
     if (!session.close) {
       session.info.leaving = false;
-      if (!session.info.frozen && !session.assetsPending) session.provider?.attach();
+      if (
+        !manager.transfersPaused &&
+        !session.suspended &&
+        !session.info.frozen &&
+        !session.assetsPending
+      )
+        session.provider?.attach();
     }
     session.info.error = describeError(failure, "结束或退出共享尚未完成，请稍后重试");
     manager.changed();
@@ -173,7 +179,8 @@ export async function finishClose(
       if (session) {
         session.close = undefined;
         session.info.leaving = false;
-        if (!session.info.frozen) session.provider?.attach();
+        if (!manager.transfersPaused && !session.suspended && !session.info.frozen)
+          session.provider?.attach();
       }
     }
     if (session)

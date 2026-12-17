@@ -267,7 +267,7 @@ export function ChatPage(props: {
                 key={databaseName}
                 databaseName={databaseName}
                 running={running}
-                disabled={!!loadError || !ready}
+                disabled={!ready}
                 imageInput={!!modelInfo?.input.includes("image")}
                 {...(thinking.level && {
                   thinking: {

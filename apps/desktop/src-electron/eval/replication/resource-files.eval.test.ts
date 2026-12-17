@@ -1306,6 +1306,9 @@ it("移动资源清单超过原生查询预算时，排除项恢复后仍能按�
   const unavailable = async () => {
     throw new Error("native transport unavailable");
   };
+  let recovered = false;
+  let target = "A";
+  const remote = memoryProvider();
   const mobile = new MobileReplicaResources(
     {
       database: "main.db",
@@ -1324,11 +1327,20 @@ it("移动资源清单超过原生查询预算时，排除项恢复后仍能按�
         return db.prepare(sql).all() as Record<string, unknown>[];
       },
     },
-    { get: async () => undefined, putImmutable: unavailable, list: async () => ({ names: [] }) },
+    {
+      ...remote.provider,
+      get targetIdentity() {
+        return target;
+      },
+    },
     () => undefined,
     async <T>(_command: string, args: { payload: unknown }): Promise<T> => {
       const payload = args.payload as { action: string };
       if (payload.action === "cacheInventory") return { usedBytes: 8, blobs: [], chunks } as T;
+      if (recovered && payload.action === "readSyncState")
+        return { held: false, evicted: false } as T;
+      if (recovered && payload.action === "readSyncInput")
+        return { path: file, chunk: readFileSync(file).toString("base64") } as T;
       return unavailable();
     }
   );
@@ -1337,6 +1349,17 @@ it("移动资源清单超过原生查询预算时，排除项恢复后仍能按�
   const progress = await mobile.sync();
   expect(progress.pending).toBe(1);
   expect(progress.failed).toEqual([{ id, error: "native transport unavailable" }]);
+  recovered = true;
+  expect(await mobile.sync()).toMatchObject({ pending: 0, failed: [] });
+  const chunk = [...remote.objects.keys()].find(name =>
+    name.endsWith(hash(readFileSync(file)) + ".bin")
+  );
+  if (!chunk) throw new Error("原目标未收到分片");
+  // 同库更换目录且两边均无回收标记，原目录的发布确认不能掩盖新目录缺片。
+  remote.objects.clear();
+  target = "B";
+  expect(await mobile.sync()).toMatchObject({ pending: 0, failed: [] });
+  expect(Buffer.from(remote.objects.get(chunk) ?? [])).toEqual(readFileSync(file));
 });
 
 it.each(["node", "wasm"])(

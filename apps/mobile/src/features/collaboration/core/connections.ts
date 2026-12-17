@@ -1,4 +1,8 @@
-import { HocuspocusProvider, HocuspocusProviderWebsocket } from "@hocuspocus/provider";
+import {
+  HocuspocusProvider,
+  HocuspocusProviderWebsocket,
+  WebSocketStatus,
+} from "@hocuspocus/provider";
 import { NODE_DOCUMENT_VERSION, type CollaborationEvent } from "@tau/collaboration";
 import * as rest from "./rest";
 import type { RuntimeSession } from "./types";
@@ -6,14 +10,80 @@ import type { CollaborationManager } from "./manager";
 
 const EVENT_RECONNECT_MS = 5_000;
 
-export function transport(manager: CollaborationManager, url: string) {
-  let transport = manager.transports.get(url);
-  if (!transport) {
-    transport = new HocuspocusProviderWebsocket({
-      url: `${url.replace(/^http/, "ws")}/ws`,
+class CollaborationSocket extends HocuspocusProviderWebsocket {
+  constructor(
+    private readonly manager: CollaborationManager,
+    private readonly server: string
+  ) {
+    super({
+      url: `${server.replace(/^http/, "ws")}/ws`,
+      autoConnect: false,
       initialDelay: 1000,
       maxDelay: 30000,
     });
+  }
+
+  private get canTransfer() {
+    return (
+      !this.manager.transfersPaused &&
+      this.manager.transports.get(this.server) === this &&
+      this.configuration.providerMap.size > 0
+    );
+  }
+
+  override async connect() {
+    if (this.canTransfer) return super.connect();
+  }
+
+  // 库内退避直接重建连接，WebView 恢复时可能先于截止定时器执行。
+  override async createWebSocketConnection() {
+    if (this.canTransfer && this.shouldConnect) return super.createWebSocketConnection();
+  }
+
+  protected override emit(event: string, ...args: unknown[]) {
+    // 文档和传输层分别订阅 open，必须在分派前截住过期握手。
+    if ((event === "open" || event === "message") && !this.canTransfer) {
+      this.disconnect();
+      return this;
+    }
+    return super.emit(event, ...args);
+  }
+
+  override send(message: unknown) {
+    if (this.canTransfer) super.send(message);
+  }
+
+  override async onOpen(event: Event) {
+    // 握手到首帧之间仍可能自然断线，保留内部退避的取消句柄。
+    const retry = this.cancelWebsocketRetry;
+    const opened = super.onOpen(event);
+    if (this.connectionAttempt && this.shouldConnect) this.cancelWebsocketRetry = retry;
+    return opened;
+  }
+
+  override resolveConnectionAttempt() {
+    if (this.connectionAttempt) this.cancelWebsocketRetry = undefined;
+    super.resolveConnectionAttempt();
+  }
+
+  override disconnect() {
+    this.cancelWebsocketRetry?.();
+    this.cancelWebsocketRetry = undefined;
+    super.disconnect();
+    // 快速返回时旧 close 尚未送达，不能让它影响新连接或复用旧 open。
+    this.cleanupWebSocket();
+    // 拒绝握手会触发库内层重试，旧尝试必须静默结束。
+    this.connectionAttempt?.resolve();
+    this.stopConnectionAttempt();
+    this.receivedOnOpenPayload = undefined;
+    this.status = WebSocketStatus.Disconnected;
+  }
+}
+
+export function transport(manager: CollaborationManager, url: string) {
+  let transport = manager.transports.get(url);
+  if (!transport) {
+    transport = new CollaborationSocket(manager, url);
     manager.transports.set(url, transport);
   }
   return transport;
@@ -37,6 +107,8 @@ export function pauseProvider(manager: CollaborationManager, session: RuntimeSes
 export function attach(manager: CollaborationManager, session: RuntimeSession, closing = false) {
   const { id, serverUrl } = session.info;
   if (
+    manager.transfersPaused ||
+    session.suspended ||
     session.assetsPending ||
     session.info.frozen ||
     (session.info.leaving && !closing) ||
@@ -45,6 +117,19 @@ export function attach(manager: CollaborationManager, session: RuntimeSession, c
   )
     return;
   if (!session.provider) {
+    const updatePending = (pending: boolean) => {
+      const confirmed = session.info.pending && !pending;
+      session.info.pending = pending;
+      if (
+        confirmed &&
+        manager.background &&
+        !manager.transfersPaused &&
+        manager.sessions.get(id) === session
+      )
+        void manager.persist(session).catch(() => {
+          // 持久化失败已冻结会话并保留未写入内容。
+        });
+    };
     session.provider = new HocuspocusProvider({
       name: id,
       document: session.doc,
@@ -67,14 +152,13 @@ export function attach(manager: CollaborationManager, session: RuntimeSession, c
         if (!state) return;
         session.info.connection = "connected";
         session.info.error = undefined;
-        if (!session.provider?.hasUnsyncedChanges && !session.assetsPending)
-          session.info.pending = false;
+        if (!session.provider?.hasUnsyncedChanges && !session.assetsPending) updatePending(false);
         session.resourcesDirty = true;
         manager.changed();
       },
       onUnsyncedChanges: ({ number }) => {
         if (session.info.status !== "active" || session.info.leaving) return;
-        session.info.pending = number > 0 || Boolean(session.assetsPending);
+        updatePending(number > 0 || Boolean(session.assetsPending));
         manager.changed();
       },
       onAuthenticationFailed: () => {
@@ -87,6 +171,7 @@ export function attach(manager: CollaborationManager, session: RuntimeSession, c
     // 服务端会以设备身份覆写 user 与 activity，本地先写入可获得即时正确光标
     session.awareness.setLocalStateField("user", { id: manager.deviceId, name: manager.nickname });
     session.awareness.setLocalStateField("activity", "background");
+    if (manager.background) session.awareness.setLocalState(null);
   }
   session.provider.attach();
   void manager
@@ -99,13 +184,16 @@ export function attach(manager: CollaborationManager, session: RuntimeSession, c
 }
 
 export async function connectEvents(manager: CollaborationManager, url: string) {
-  if (manager.eventSockets.has(url) || manager.stopped) return;
+  if (manager.eventSockets.has(url) || manager.stopped || manager.background) return;
   const { ticket } = await rest.fetchTicket(url, null);
-  if (manager.eventSockets.has(url) || manager.stopped) return;
+  if (manager.eventSockets.has(url) || manager.stopped || manager.background) return;
   const socket = new WebSocket(`${url.replace(/^http/, "ws")}/events`);
   manager.eventSockets.set(url, socket);
-  socket.onopen = () => socket.send(JSON.stringify({ ticket }));
+  socket.onopen = () => {
+    if (manager.eventSockets.get(url) === socket) socket.send(JSON.stringify({ ticket }));
+  };
   socket.onmessage = event => {
+    if (manager.eventSockets.get(url) !== socket) return;
     let payload: CollaborationEvent;
     try {
       payload = JSON.parse(String(event.data)) as CollaborationEvent;
@@ -130,6 +218,7 @@ export async function connectEvents(manager: CollaborationManager, url: string) 
     else if (removed) manager.changed();
   };
   socket.onclose = () => {
+    if (manager.eventSockets.get(url) !== socket) return;
     manager.eventSockets.delete(url);
     manager.scheduleEventsReconnect(url);
   };
@@ -139,9 +228,21 @@ export async function connectEvents(manager: CollaborationManager, url: string) 
  *  只重连当前配置的服务器——切换服务器时 teardown 关闭旧连接触发的
  *  onclose 不得把已废弃的旧服务器拉回重连循环。 */
 export function scheduleEventsReconnect(manager: CollaborationManager, url: string) {
-  if (manager.stopped || url !== manager.serverUrl || manager.eventSockets.has(url)) return;
+  if (
+    manager.stopped ||
+    manager.background ||
+    url !== manager.serverUrl ||
+    manager.eventSockets.has(url)
+  )
+    return;
   setTimeout(() => {
-    if (manager.stopped || url !== manager.serverUrl || manager.eventSockets.has(url)) return;
+    if (
+      manager.stopped ||
+      manager.background ||
+      url !== manager.serverUrl ||
+      manager.eventSockets.has(url)
+    )
+      return;
     void manager.connectEvents(url).catch(() => manager.scheduleEventsReconnect(url));
   }, EVENT_RECONNECT_MS);
 }

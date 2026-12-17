@@ -1,3 +1,4 @@
+import { isMobileForeground, observeMobileLifecycle } from "./mobile-lifecycle";
 import { recordReplicaDiagnostic } from "@tau/database-replication/diagnostics";
 import { listen } from "@tauri-apps/api/event";
 import type { QueryClient } from "@tanstack/react-query";
@@ -98,10 +99,14 @@ export async function subscribeReplicaNotices(
   };
   const refreshChats = () => {
     if (!__TAU_MOBILE_AI_ENABLED__) return;
-    if (chatsTask || !chatsDirty || !active()) return;
+    if (chatsTask || !chatsDirty || !active() || !isMobileForeground()) return;
     chatsDirty = false;
     chatsTask = import("./aiChat/chatController")
       .then(async ({ refreshChatLibrary }) => {
+        if (!isMobileForeground()) {
+          chatsDirty = true;
+          return;
+        }
         if (active())
           await refreshChatLibrary(context.database, () => {
             if (!active()) throw new Error("DATABASE_REPLACED: 对话接收作用域已失效");
@@ -181,9 +186,14 @@ export async function subscribeReplicaNotices(
       chatsDirty = true;
     refresh();
   });
+  const stopLifecycle = observeMobileLifecycle(foreground => {
+    if (!foreground && chatsTask) chatsDirty = true;
+    if (foreground) refreshChats();
+  });
   refreshReplicaReaders(context);
   refresh();
   return () => {
+    stopLifecycle();
     closed = true;
     dirty = false;
     chatsDirty = false;

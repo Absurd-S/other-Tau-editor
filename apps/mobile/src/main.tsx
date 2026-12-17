@@ -12,6 +12,7 @@ import "./styles.css";
 import { isTauri } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "./components/toast";
+import { startMobileForeground } from "./app/plugins/foreground";
 import { installExternalLinkBridge } from "./services/external-links";
 
 type ErrorBoundaryState = {
@@ -65,6 +66,8 @@ const stopI18n = connectMobileI18n();
 import.meta.hot?.dispose(stopI18n);
 
 if (isTauri()) {
+  const stopForeground = startMobileForeground();
+  import.meta.hot?.dispose(stopForeground);
   const release = installExternalLinkBridge(window, openUrl, message => {
     toast.error(message);
   });

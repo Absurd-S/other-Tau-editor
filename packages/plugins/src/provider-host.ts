@@ -1,8 +1,11 @@
 import { syncDeletionError } from "@tau/shared/sync-deletion";
 import type { PluginContext, Disposable } from "./index";
+import { providerTasks, supportsBackground } from "./provider-task";
+import { uploadRequests } from "./upload";
 import { copyJson } from "./host";
 import type { SyncProvider, SyncProviderDefinition, SyncWatchHandle, SyncWatchState } from "./sync";
 import type { UploadFile, UploadProviderDefinition, JsonValue } from "./index";
+export { providerTasks, supportsBackground, type ProviderTask } from "./provider-task";
 export type SyncRendererRequest =
   | { kind: "open"; session: string; pluginId: string; config: import("./json").JsonValue }
   | { kind: "call"; session: string; method: keyof SyncProvider; args: unknown[] }
@@ -27,6 +30,7 @@ interface Registration {
   definition: SyncProviderDefinition;
 }
 interface Session {
+  current?: () => boolean;
   registration: Registration;
   provider: SyncProvider;
   pending: Set<Promise<unknown>>;
@@ -94,8 +98,26 @@ export class RendererSyncRegistry {
         if (!active()) return;
         const attemptController = new AbortController();
         try {
+          const watchSignal = AbortSignal.any([signal, attemptController.signal]);
+          const isCurrent = () => active() && !watchSignal.aborted && (session.current?.() ?? true);
           const handle = await session.provider.watch!({
-            signal: AbortSignal.any([signal, attemptController.signal]),
+            signal: watchSignal,
+            isCurrent,
+            websocket: {
+              connect(url, protocols, options) {
+                if (!isCurrent()) throw new DOMException("同步订阅已结束", "AbortError");
+                const signal = AbortSignal.any(
+                  options?.signal ? [watchSignal, options.signal] : [watchSignal]
+                );
+                signal.throwIfAborted();
+                if (session.current && supportsBackground(session.registration.definition))
+                  providerTasks.set(signal, { kind: "replica" });
+                return session.registration.context.websocket.connect(url, protocols, {
+                  ...options,
+                  signal,
+                });
+              },
+            },
             onChange: () => {
               if (active()) this.emit({ session: sessionId, subscription: id, type: "change" });
             },
@@ -146,13 +168,16 @@ export class RendererSyncRegistry {
       },
     };
   }
-  async execute(request: SyncRendererRequest): Promise<unknown> {
+  async execute(
+    request: SyncRendererRequest,
+    scope?: { fetch: typeof globalThis.fetch; current(): boolean }
+  ): Promise<unknown> {
     if (request.kind === "open") {
       if (this.sessions.has(request.session)) throw new Error("同步任务重复");
       const registration = this.registrations.get(request.pluginId);
       if (!registration || registration.context.signal.aborted)
         throw new Error("同步插件未在当前窗口启用");
-      const provider = registration.definition.create(copyJson(request.config));
+      const provider = registration.definition.create(copyJson(request.config), scope?.fetch);
       for (const method of [
         "uploadFile",
         "downloadFile",
@@ -169,6 +194,7 @@ export class RendererSyncRegistry {
         watch: typeof provider.watch === "function",
       };
       this.sessions.set(request.session, {
+        current: scope?.current,
         registration,
         provider,
         pending: new Set(),
@@ -369,9 +395,10 @@ export class RendererUploadRegistry {
     id: string,
     file: UploadFile,
     config: JsonValue,
-    callSignal?: AbortSignal
+    callSignal?: AbortSignal,
+    requestId?: string
   ): Promise<string> {
-    return this.runUpload(id, file, config, callSignal, false);
+    return this.runUpload(id, file, config, callSignal, false, requestId);
   }
   upload(
     id: string,
@@ -386,7 +413,8 @@ export class RendererUploadRegistry {
     file: UploadFile,
     config: JsonValue,
     callSignal: AbortSignal | undefined,
-    copyContent: boolean
+    copyContent: boolean,
+    requestId?: string
   ): Promise<string> {
     const registration = this.registrations.get(id);
     if (!registration || registration.context.signal.aborted)
@@ -396,6 +424,7 @@ export class RendererUploadRegistry {
       ...(callSignal ? [callSignal] : []),
     ]);
     signal.throwIfAborted();
+    if (requestId) uploadRequests.set(signal, requestId);
     let onAbort: () => void = () => undefined;
     const aborted = new Promise<never>((_resolve, reject) => {
       onAbort = () => reject(new DOMException("上传插件已停用", "AbortError"));

@@ -204,3 +204,26 @@ it("活动正文只接收本库同代次的提交，查询未完成也能合入�
     client.clear();
   }
 });
+
+it("后台收到对话变更时保留通知，回前台补读最新历史", async () => {
+  setActiveDatabase("library");
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const context = { database: "library", generation: "generation", version: 0 };
+  const client = new QueryClient();
+  const stop = await subscribeReplicaNotices(context, client);
+  try {
+    await vi.waitFor(() => expect(chats.refresh).toHaveBeenCalledOnce());
+    visibility.mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    events.deliver?.({ payload: { ...context, tables: ["chat_session"] } });
+    await client.invalidateQueries();
+    expect(chats.refresh).toHaveBeenCalledOnce();
+    visibility.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => expect(chats.refresh).toHaveBeenCalledTimes(2));
+  } finally {
+    stop();
+    visibility.mockRestore();
+    client.clear();
+  }
+});

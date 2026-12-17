@@ -137,6 +137,11 @@ export function subscribeMobileReplicaProgress(
     progressListeners.delete(listener);
   };
 }
+export function canPrepareReplicaChanges(database: string): boolean {
+  return (
+    owner?.database === database && !owner.lease?.closed && !!owner.host?.canPrepareInBackground
+  );
+}
 export function mobileReplicaBackgroundStatus(context: ContentWriteContext): ReplicationStatus {
   assertContentWriteContext(context);
   return owner && ownsContext(owner, context)
@@ -241,7 +246,8 @@ export async function cancelMobileReplicaCollection(
 }
 export function startMobileReplicaBackground(
   database: string,
-  registry?: RendererSyncRegistry
+  registry?: RendererSyncRegistry,
+  preparation?: () => import("./replica-host").ReplicaContentPreparation | undefined
 ): ReplicaBackgroundLease {
   const currentOwner: BackgroundOwner = {
     database,
@@ -271,7 +277,7 @@ export function startMobileReplicaBackground(
         { restoreMobileReplicaRegistration },
         { mobileReplicaRegistrations },
         { bindMobileReplicaLifecycle },
-        { openMobileReplicaProvider },
+        { openMobileReplicaProvider, supportsReplicaBackground },
       ] = await Promise.all([
         import("./replica-registration"),
         import("./replica-registration-storage"),
@@ -280,11 +286,13 @@ export function startMobileReplicaBackground(
       ]);
       active();
       const host = await restoreMobileReplicaRegistration({
+        preparation,
         context: current,
         registrations: mobileReplicaRegistrations,
         check: active,
-        provider: (registration, signal) =>
-          openMobileReplicaProvider(registry, registration, signal, active),
+        supportsBackground: id => supportsReplicaBackground(registry, id),
+        provider: (registration, signal, checkSession, workId) =>
+          openMobileReplicaProvider(registry, registration, signal, checkSession, { workId }),
       });
       if (!host) return;
       try {

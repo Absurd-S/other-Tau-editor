@@ -17,7 +17,9 @@ export type RuntimeSession = {
   projection?: Promise<void>;
   close?: tauri.CachedContentSession["close"];
   sourceVersion?: string;
+  suspended?: boolean;
   assetsPending?: boolean;
+  preparingAssets?: number;
   resourceGeneration?: number;
   resourcesDirty?: boolean;
   resourceTask?: Promise<void>;

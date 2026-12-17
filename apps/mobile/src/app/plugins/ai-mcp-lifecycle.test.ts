@@ -83,7 +83,7 @@ async function remoteFixture() {
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`, methods };
 }
 
-async function setupRemote(failFirst = false) {
+async function setupRemote(failFirst = false, background = false) {
   const { url, methods } = await remoteFixture();
   const lease = { leaseId: "test-lease", databaseName: "one.db", generation: 1 };
   vi.mocked(native.acquireLibrary).mockResolvedValue(lease);
@@ -99,6 +99,7 @@ async function setupRemote(failFirst = false) {
       dispose: vi.fn(async () => undefined),
     });
   const ai = createMobileAiService();
+  if (background) await ai.lifecycle.suspend();
   cleanups.push(() => ai.lifecycle.dispose());
   const plugin = createMobilePluginMcp({ databaseName: "one.db", ai: () => ai });
   cleanups.push(plugin.dispose);
@@ -118,6 +119,15 @@ async function setupRemote(failFirst = false) {
   else await plugin.ready();
   return { ai, plugin, close, methods, context, url };
 }
+
+it("插件在后台完成加载，回到前台才连接远程工具", async () => {
+  const { ai, plugin, methods } = await setupRemote(false, true);
+  expect(methods).toEqual([]);
+  expect(plugin.getSnapshot()[0].status).toBe("disconnected");
+  await ai.lifecycle.resume();
+  expect(plugin.getSnapshot()[0].status).toBe("connected");
+  expect(methods.filter(method => method === "initialize")).toHaveLength(1);
+});
 
 it("真实 HTTP MCP 回前台重新发现工具，重复恢复共用连接且不沿用执行身份", async () => {
   const { ai, plugin, close, methods } = await setupRemote();

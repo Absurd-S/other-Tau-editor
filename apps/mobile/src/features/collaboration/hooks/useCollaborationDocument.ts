@@ -171,11 +171,10 @@ export default function useCollaborationDocument(
         if (!canWrite()) throw new Error("当前正文不可编辑");
         const result =
           runtime.info.role === "owner" && !isVideoResource(file.name, file.type)
-            ? await collaborationManager.prepareResource(
-                runtime.info.id,
-                await (latest.current.kit ?? getMobileContentKit()).registry
+            ? await collaborationManager.prepareResource(runtime.info.id, options =>
+                (latest.current.kit ?? getMobileContentKit()).registry
                   .get(IResourceService)
-                  .upload(file)
+                  .upload(file, options)
               )
             : await collaborationManager.uploadSharedResource(runtime.info.id, file);
         assertActive();

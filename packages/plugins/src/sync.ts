@@ -17,6 +17,9 @@ export interface RemoteFileInfo {
 
 export type SyncWatchState = "connected" | "reconnecting" | "disconnected";
 export interface SyncWatchCallbacks {
+  /** 仅供本次实时订阅使用，取消订阅时宿主同步关闭连接。 */
+  readonly websocket?: import("./websocket").PluginWebSocket;
+  isCurrent?(): boolean;
   readonly signal: AbortSignal;
   onChange(): void;
   onState(state: SyncWatchState): void;
@@ -55,7 +58,10 @@ export interface SyncProvider {
 export interface SyncProviderDefinition {
   id: string;
   name: string;
-  create(config: JsonValue): SyncProvider;
+  /** 仅使用宿主下发的任务 fetch，遵守会话取消和截止时间。未声明时仅前台运行。 */
+  readonly background?: "scoped-fetch-v1";
+  /** 增量同步提供的 fetch 绑定本次会话的期限和取消信号，插件内部的分页也应使用它。 */
+  create(config: JsonValue, fetch?: typeof globalThis.fetch): SyncProvider;
 }
 
 export function defineSyncProvider(

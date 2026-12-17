@@ -13,6 +13,8 @@ use crate::plugin_files::{
 };
 use crate::plugin_transport::{window_allowed, with_host};
 
+pub(crate) mod work;
+
 type NetworkReply = Result<reqwest::Response, String>;
 struct Download {
     ready: Option<oneshot::Receiver<NetworkReply>>,
@@ -25,6 +27,8 @@ struct Spool {
     _file: TemporaryFile,
 }
 struct Transfer {
+    upload_request_id: Option<String>,
+    task: Option<work::Task>,
     spool: Mutex<Option<Spool>>,
     limit: Option<u64>,
     upload: AsyncMutex<Option<mpsc::Sender<Vec<u8>>>>,
@@ -47,12 +51,25 @@ impl Drop for Transfer {
 }
 #[derive(Default)]
 struct Network {
+    work: work::Gate,
     next_id: u64,
     transfers: HashMap<u64, Arc<Transfer>>,
 }
 fn network() -> &'static Mutex<Network> {
     static STATE: OnceLock<Mutex<Network>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(Network::default()))
+}
+// WebView 挂起时仍需停止与该次上传关联的原生请求。
+pub(crate) fn cancel_upload(request_id: &str) {
+    if let Ok(mut state) = network().lock() {
+        state.transfers.retain(|_, transfer| {
+            if transfer.upload_request_id.as_deref() != Some(request_id) {
+                return true;
+            }
+            transfer.stop();
+            false
+        });
+    }
 }
 pub(crate) fn invalidate() {
     if let Ok(mut state) = network().lock() {
@@ -114,6 +131,9 @@ fn cancel(token: &str, id: u64) -> Result<(), String> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FetchRequest {
+    #[serde(skip)]
+    upload_request_id: Option<String>,
+    task: Option<work::Task>,
     url: String,
     method: String,
     headers: Vec<(String, String)>,
@@ -224,6 +244,8 @@ fn open_with_timeout(
     let (cancel, mut cancelled) = watch::channel(false);
     let (activity, mut progress) = watch::channel(tokio::time::Instant::now());
     let transfer = Arc::new(Transfer {
+        upload_request_id: request.upload_request_id,
+        task: request.task,
         spool: Mutex::new(None),
         limit: request.response_limit,
         upload: AsyncMutex::new(request.has_body.then_some(upload)),
@@ -369,11 +391,16 @@ async fn read(transfer: &Transfer) -> Result<Option<Bytes>, String> {
 pub fn plugin_fetch_open(
     window: WebviewWindow,
     token: String,
-    request: FetchRequest,
+    mut request: FetchRequest,
+    upload_request_id: Option<String>,
 ) -> Result<u64, String> {
     window_allowed(&window)?;
-    with_host(&token, || {
+    request.upload_request_id = upload_request_id.clone();
+    crate::plugin_transport::with_request(&token, upload_request_id.as_deref(), || {
         let mut state = network().lock().map_err(|_| "插件网络状态不可用")?;
+        if !state.work.allows(request.task.as_ref()) {
+            return Err("FETCH_CANCELLED:后台任务已结束".into());
+        }
         if state.transfers.len() >= 16 {
             return Err("插件网络任务过多，请稍后重试".into());
         }
@@ -484,6 +511,8 @@ mod tests {
     use std::io::{Read, Write};
     fn request(url: String, method: &str, length: Option<usize>) -> FetchRequest {
         FetchRequest {
+            upload_request_id: None,
+            task: None,
             url,
             method: method.into(),
             headers: length
@@ -801,6 +830,8 @@ mod tests {
         let (sender, _receiver) = mpsc::channel(1);
         let (cancel, _) = watch::channel(false);
         let transfer = Transfer {
+            upload_request_id: None,
+            task: None,
             spool: Mutex::new(None),
             limit: None,
             upload: AsyncMutex::new(Some(sender)),
@@ -828,10 +859,75 @@ mod tests {
         assert!(read(&transfer).await.is_err());
     }
     #[tokio::test]
+    async fn native_expiry_revokes_in_flight_and_late_requests_only_for_that_scope() {
+        let _guard = crate::plugin_transport::test_host("replica");
+        let start = |task| {
+            let mut input = request("http://127.0.0.1:9/".into(), "PUT", Some(1));
+            input.task = task;
+            let mut state = network().lock().unwrap();
+            if !state.work.allows(input.task.as_ref()) {
+                return None;
+            }
+            let transfer = open(input).unwrap();
+            state.next_id += 1;
+            let id = state.next_id;
+            state.transfers.insert(id, transfer.clone());
+            Some(transfer)
+        };
+        let foreground = start(Some(work::Task::Foreground)).unwrap();
+        let replica = start(Some(work::Task::Replica)).unwrap();
+        let unrelated = start(None).unwrap();
+        work::update("background", "", 0);
+        assert!(*foreground.cancel.borrow());
+        assert!(!*replica.cancel.borrow());
+        work::update("expire", "", 0);
+        assert!(*replica.cancel.borrow());
+        assert!(start(Some(work::Task::Replica)).is_none());
+        let system = || {
+            Some(work::Task::System {
+                id: "worker".into(),
+            })
+        };
+        work::update("claim", "worker", 25_000);
+        let transfer = start(system()).unwrap();
+        work::update("finish", "old", 0);
+        assert!(!*transfer.cancel.borrow());
+        work::update("finish", "worker", 0);
+        assert!(*transfer.cancel.borrow());
+        assert!(start(system()).is_none());
+        assert!(!*unrelated.cancel.borrow());
+        work::update("foreground", "", 0);
+        assert!(start(Some(work::Task::Replica)).is_some());
+        invalidate();
+    }
+
+    #[tokio::test]
+    async fn upload_cancellation_stops_only_its_native_requests() {
+        let _guard = crate::plugin_transport::test_host("uploads");
+        let mut input = request("http://127.0.0.1:9/".into(), "PUT", Some(1));
+        input.upload_request_id = Some("image".into());
+        let transfer = open(input).unwrap();
+        let id = {
+            let mut state = network().lock().unwrap();
+            state.next_id += 1;
+            let id = state.next_id;
+            state.transfers.insert(id, transfer.clone());
+            id
+        };
+        cancel_upload("other");
+        assert!(get("uploads", id).is_ok());
+        cancel_upload("image");
+        assert!(get("uploads", id).is_err());
+        assert!(*transfer.cancel.borrow());
+    }
+
+    #[tokio::test]
     async fn unconsumed_response_releases_native_slot_after_idle() {
         let _guard = crate::plugin_transport::test_host("expiry");
         let (cancel, _) = watch::channel(false);
         let transfer = Arc::new(Transfer {
+            upload_request_id: None,
+            task: None,
             spool: Mutex::new(None),
             limit: None,
             upload: AsyncMutex::new(None),
@@ -868,6 +964,8 @@ mod tests {
         let (cancel, _) = watch::channel(false);
         let (_sender, receiver) = oneshot::channel();
         let transfer = Arc::new(Transfer {
+            upload_request_id: None,
+            task: None,
             spool: Mutex::new(None),
             limit: None,
             upload: AsyncMutex::new(None),

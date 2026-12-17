@@ -1,5 +1,8 @@
 import type { Disposable, JsonValue } from "./contract";
 
+// 上传信号在宿主和插件层可能被合并，只给本次上传的请求传递原生取消范围。
+export const uploadRequests = new WeakMap<AbortSignal, string>();
+
 export interface UploadFile {
   /** 提供方收到宿主唯一命名后的文件；uploadRemote的调用者传原始文件名。 */
   name: string;
@@ -9,8 +12,15 @@ export interface UploadFile {
 export interface UploadProviderDefinition {
   id: string;
   name: string;
+  /** 仅使用宿主下发的任务 fetch，遵守会话取消和截止时间。未声明时仅前台运行。 */
+  readonly background?: "scoped-fetch-v1";
   /** 返回可供正文直接引用的HTTP(S)地址，不返回临时签名URL。 */
-  upload(file: UploadFile, config: JsonValue, signal: AbortSignal): Promise<string>;
+  upload(
+    file: UploadFile,
+    config: JsonValue,
+    signal: AbortSignal,
+    fetch?: typeof globalThis.fetch
+  ): Promise<string>;
 }
 export interface PluginUpload {
   register(definition: UploadProviderDefinition): Disposable;

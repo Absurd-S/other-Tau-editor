@@ -1,4 +1,9 @@
 // @vitest-environment node
+import { definePlugin } from "@tau/plugins";
+import { PluginHost, createMemoryStorage } from "@tau/plugins/host";
+import { RendererSyncRegistry } from "@tau/plugins/provider-host";
+import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
+import { openMobileReplicaProvider } from "./replica";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -216,12 +221,19 @@ it("本机上传请求串行加载文件，上一提供方执行结束才读下�
   const first = receive({ payload });
   await vi.waitFor(() => expect(uploadOwned).toHaveBeenCalledTimes(1));
   const second = receive({ payload: { ...payload, requestId: "2", file: { id: "two", size: 1 } } });
+  const cancelled = receive({
+    payload: { ...payload, requestId: "3", file: { id: "three", size: 1 } },
+  });
+  await receive({ payload: { token: "token", kind: "cancel", requestId: "3" } });
+  await receive({ payload: { token: "token", kind: "cancel", requestId: "1" } });
+  expect(uploadOwned.mock.calls[0][3].aborted).toBe(true);
   await Promise.resolve();
   expect(
     vi.mocked(invoke).mock.calls.filter(([command]) => command === "plugin_file_read")
   ).toHaveLength(2);
   finish();
-  await Promise.all([first, second]);
+  await Promise.all([first, second, cancelled]);
+  expect(uploadOwned.mock.calls[1][3].aborted).toBe(false);
   expect(uploadOwned).toHaveBeenCalledTimes(2);
   disconnect();
 });
@@ -379,4 +391,106 @@ it("并发同步元数据调用共享响应预算，全部完成后才解除", a
     .mock.calls.filter(([command]) => command === "plugin_fetch_open");
   expect(requests.at(-1)?.[1]).toMatchObject({ request: { responseLimit: undefined } });
   disconnect();
+});
+
+vi.mock("../../services/mobileSettingsBridge", async importOriginal => ({
+  ...(await importOriginal<typeof import("../../services/mobileSettingsBridge")>()),
+  getMobileSettingSnapshot: () => ({
+    sync: { plugin: { configurations: { "fixture.sync": {} } } },
+  }),
+}));
+
+it.each(["deadline", "abort"])("同步会话 %s 后不再发起下一次插件请求", async mode => {
+  const registry = new RendererSyncRegistry();
+  let expired = false;
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => {
+    entered = resolve;
+  });
+  const sent: string[] = [];
+  const tasks: unknown[] = [];
+  const host = new PluginHost({
+    workspaceId: "db",
+    storage: createMemoryStorage(),
+    sync: registry,
+    fetch: async (input, init, owner) => {
+      tasks.push(owner?.task);
+      sent.push(String(input));
+      entered();
+      if (mode === "abort") {
+        const signal = init?.signal;
+        if (!signal) throw new Error("未传递会话信号");
+        await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+        signal.throwIfAborted();
+      }
+      expired = true;
+      return new Response(null);
+    },
+  });
+  host.registerTrusted(
+    definePlugin({
+      id: "fixture.sync",
+      name: "fixture",
+      version: "1.0.0",
+      create: () => ({
+        activate(context) {
+          context.sync.register({
+            id: context.pluginId,
+            name: "fixture",
+            background: "scoped-fetch-v1",
+            create(_config, request = context.fetch) {
+              return {
+                uploadFile: async () => true,
+                createFileIfAbsent: async () => false,
+                listFiles: async () => [],
+                async fileExists() {
+                  await request("https://example.invalid/probe");
+                  return true;
+                },
+                async downloadFile() {
+                  await request("https://example.invalid/get");
+                  return new Uint8Array([1]);
+                },
+              };
+            },
+          });
+        },
+      }),
+    })
+  );
+  await host.enable("fixture.sync");
+  const check = () => {
+    if (expired) throw new DOMException("expired", "AbortError");
+  };
+  const session = new ReplicaProviderSession(
+    async signal =>
+      openMobileReplicaProvider(
+        registry,
+        {
+          providerId: "fixture.sync",
+          sourceId: "source",
+          epoch: "epoch",
+        },
+        signal,
+        check,
+        { workId: mode === "abort" ? "worker" : undefined }
+      ),
+    check
+  );
+  try {
+    const { libraryObjectRoot } = await import("@tau/database-replication/transport");
+    const read = expect(
+      session.get(libraryObjectRoot("source", "epoch") + "object")
+    ).rejects.toMatchObject({ name: "AbortError" });
+    await started;
+    if (mode === "abort") await session.close();
+    await read;
+    expect(sent).toEqual(["https://example.invalid/probe"]);
+    expect(tasks).toEqual([
+      mode === "abort" ? { kind: "system", id: "worker" } : { kind: "replica" },
+    ]);
+  } finally {
+    await session.close();
+    await host.dispose();
+  }
 });

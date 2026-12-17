@@ -113,8 +113,12 @@ pub fn run() {
         .plugin(tauri_plugin_native_record::init())
         .plugin(tauri_plugin_plugin_secrets::init())
         .plugin(tauri_plugin_local_notify::init())
+        .plugin(tauri_plugin_replica_work::init())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
+                if window.label() == "main" {
+                    collaboration_assets::transfer::close_all();
+                }
                 database::replica_snapshot::pages::release_window(window.label());
                 let owner = window.label().to_owned();
                 let destroyed = std::time::Instant::now();
@@ -512,6 +516,7 @@ pub fn run() {
             collaboration::collab_update_nickname,
             collaboration::collab_request,
             collaboration_assets::collab_resource,
+            collaboration_assets::transfer::collab_transfer,
             collaboration::collab_input_draft,
             collaboration::collab_cache_read,
             collaboration::collab_cache_recovery_read,
@@ -602,20 +607,16 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, _event| {
-            if matches!(_event, tauri::RunEvent::Resumed) {
-                use tauri::Emitter;
-                let _ = _app.emit("app-foreground", ());
-            }
             #[cfg(any(target_os = "android", target_os = "ios"))]
-            if matches!(
-                _event,
-                tauri::RunEvent::WindowEvent {
-                    event: tauri::WindowEvent::Suspended,
-                    ..
-                }
-            ) {
+            if let tauri::RunEvent::WindowEvent { ref label, ref event, .. } = _event {
                 use tauri::Emitter;
-                let _ = _app.emit("app-background", ());
+                if label == "main" {
+                    match event {
+                        tauri::WindowEvent::Resumed => { let _ = _app.emit("app-foreground", ()); }
+                        tauri::WindowEvent::Suspended => { let _ = _app.emit("app-background", ()); }
+                        _ => {}
+                    }
+                }
             }
             #[cfg(target_os = "ios")]
             if let tauri::RunEvent::Opened { urls } = _event {

@@ -6,7 +6,7 @@ export interface ResourceService {
   /**
    * 上传资源文件，返回可写入文档的资源地址（上传失败返回空串或抛错）
    */
-  upload: (file: File) => Promise<string>;
+  upload: (file: File, options?: { signal?: AbortSignal; transferId?: string }) => Promise<string>;
 
   /**
    * 将远程资源转换为宿主本地路径。

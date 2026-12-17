@@ -171,6 +171,12 @@ export function createMobilePluginMcp(options: {
       );
       const state = await waitForSignal(connecting, entry.controller.signal);
       assertActive(entry);
+      if (state.status === "disconnected") {
+        entry.state = { ...entry.state, status: "disconnected", toolIds: [], connectionId };
+        syncState();
+        publish();
+        return;
+      }
       if (state.status !== "connected")
         throw new AiError("AI_MCP_CONNECTION_FAILED", "插件 MCP 未连接");
       entry.state = { ...entry.state, status: "connected", toolIds: state.toolIds, connectionId };
