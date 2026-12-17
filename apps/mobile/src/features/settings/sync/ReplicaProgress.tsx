@@ -2,7 +2,8 @@ import {
   describeReplicaProgress,
   type ReplicaSyncProgress,
 } from "@tau/database-replication/progress";
-import { syncTranslator, useSyncI18n } from "./i18n";
+import { describeLocalVerification } from "./format";
+import { useSyncI18n } from "./i18n";
 
 export function ReplicaProgress({
   progress,
@@ -13,23 +14,26 @@ export function ReplicaProgress({
   fallbackStage?: ReplicaSyncProgress["stage"];
   lastSyncedLine?: string;
 }) {
-  useSyncI18n();
+  const { t, locale } = useSyncI18n();
   const effective = progress ?? (fallbackStage ? { stage: fallbackStage } : undefined);
   if (!effective) return null;
 
   const { label, value } = describeReplicaProgress(
     effective,
-    syncTranslator.t(`progress.${effective.stage}`),
-    time => syncTranslator.t("progress.remaining", { time }),
-    amount => syncTranslator.t("progress.parts", { amount })
+    t(`progress.${effective.stage}`),
+    time => t("progress.remaining", { time }),
+    amount => t("progress.parts", { amount })
   );
 
   const clamped = value === undefined ? undefined : Math.max(0, Math.min(100, value));
   const scale = effective.stage === "syncing-resources" ? 10 : 1;
   const percent = clamped === undefined ? undefined : Math.floor(clamped * scale) / scale;
-  const [stage, ...details] = label.split(" · ");
+  const verification = describeLocalVerification(effective, { t, locale });
+  const [stage, ...details] = verification
+    ? [verification.title, verification.count].filter(Boolean)
+    : label.split(" · ");
   if (effective.saved !== undefined)
-    details.push(syncTranslator.t("progress.saved", { amount: String(effective.saved) }));
+    details.push(t("progress.saved", { amount: String(effective.saved) }));
 
   return (
     <div className="mt-2.5 space-y-1.5 text-left tabular-nums">
@@ -51,7 +55,7 @@ export function ReplicaProgress({
         aria-valuenow={percent}
         aria-valuemin={0}
         aria-valuemax={100}
-        aria-label={label}
+        aria-label={[stage, ...details].join(" · ")}
         className="bg-hover h-[5px] w-full overflow-hidden rounded-full"
       >
         {clamped === undefined ? (

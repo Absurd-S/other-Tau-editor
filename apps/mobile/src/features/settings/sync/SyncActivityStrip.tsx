@@ -5,9 +5,11 @@ import {
   formatRoundSummary,
   type ReplicaActivityProps,
 } from "@tau/database-replication/activity";
+import { formatElapsedClock } from "@tau/shared/space-optimization";
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
 import { BottomSheet } from "../../../components/BottomSheet";
+import { describeLocalVerification } from "./format";
 import { useSyncI18n } from "./i18n";
 
 export function SyncActivityStrip(props: ReplicaActivityProps) {
@@ -18,6 +20,17 @@ export function SyncActivityStrip(props: ReplicaActivityProps) {
     t,
     locale
   );
+  const progress =
+    view.activityMode === "active" && view.macroStep !== "check" ? view.progress : undefined;
+  const verification = describeLocalVerification(progress, { t, locale });
+  const step =
+    progress && view.stepIndex
+      ? t("activity.currentStep", { step: view.stepIndex, total: view.pipeline.length })
+      : undefined;
+  const elapsed =
+    view.elapsedSeconds === undefined
+      ? undefined
+      : t("activity.roundElapsed", { time: formatElapsedClock(view.elapsedSeconds) });
   const dotClass =
     tone === "warn"
       ? "bg-warn"
@@ -42,7 +55,7 @@ export function SyncActivityStrip(props: ReplicaActivityProps) {
       >
         {/* 严格 55px 两行 + 3px 进度轨 + 2px 边框 = 恒定 60px，零横纵跳动 */}
         <div className="flex h-[55px] flex-col justify-center gap-0.5 px-2.5">
-          <div className="grid grid-cols-[12px_minmax(0,1fr)_54px_14px] items-center gap-2">
+          <div className="grid grid-cols-[12px_minmax(0,1fr)_minmax(54px,max-content)_14px] items-center gap-2">
             <span
               className={`size-[7px] justify-self-center rounded-full transition-colors duration-300 ${dotClass}`}
               aria-hidden="true"
@@ -51,19 +64,24 @@ export function SyncActivityStrip(props: ReplicaActivityProps) {
               role="status"
               className="text-ink-1 text-tau-sm min-w-0 truncate font-semibold tabular-nums"
             >
-              {lead}
+              {progress ? t(`progress.${progress.stage}`) : lead}
             </span>
             <span
               className={`text-tau-micro min-w-0 truncate text-right font-semibold tabular-nums ${
                 metricAccent ? "text-accent-text" : "text-ink-2"
               }`}
             >
-              {metric}
+              {step ?? elapsed ?? metric}
             </span>
             <ChevronRight size={14} className="text-ink-3 justify-self-end" aria-hidden="true" />
           </div>
-          <div className="text-ink-2 text-tau-micro h-4 truncate pl-5 leading-4 tabular-nums">
-            {sub}
+          <div className="text-ink-2 text-tau-micro flex h-4 items-center justify-between gap-2 pl-5 leading-4 tabular-nums">
+            <span className="truncate">{verification?.count ?? sub}</span>
+            {step && (
+              <span className="shrink-0">
+                {view.trackMode === "determinate" ? metric : elapsed}
+              </span>
+            )}
           </div>
         </div>
 
@@ -124,8 +142,21 @@ export function SyncActivityStrip(props: ReplicaActivityProps) {
           <div>
             <div className="text-tau-micro text-ink-3 mb-2 flex items-center justify-between font-semibold">
               <span>{t("activity.pipelineTitle")}</span>
-              <span>{t("activity.pipelineSource")}</span>
+              <span className="tabular-nums">{elapsed ?? t("activity.pipelineSource")}</span>
             </div>
+            {verification && (
+              <div className="mb-3 space-y-1">
+                <p className="text-ink-1 text-tau-sm font-medium tabular-nums">
+                  {[verification.title, verification.count].filter(Boolean).join(" · ")}
+                </p>
+                <p className="text-ink-2 text-tau-micro">{t("activity.verificationHint")}</p>
+                {props.retryError && (
+                  <p className="text-warn text-tau-micro [overflow-wrap:anywhere]">
+                    {t("automatic.retryingAfterError", { reason: props.retryError })}
+                  </p>
+                )}
+              </div>
+            )}
             <ol className="space-y-2.5">
               {view.pipeline.map(item => (
                 <li key={item.step} className="flex items-center gap-2.5 text-left">

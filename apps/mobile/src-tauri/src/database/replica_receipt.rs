@@ -20,6 +20,8 @@ pub(crate) use verified::FirstCommit;
 const INVALID: &str = "REPLICA_RECEIPT_INVALID";
 const STALE: &str = "REPLICA_PAGES_STALE";
 const LIMIT: usize = 512 * 1024;
+// 仅在核验语义或摘要格式与旧回执不兼容时递增，普通发版可复用已核验的映像。
+const VERIFICATION_VERSION: u32 = 3;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,8 +133,8 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     let context = hex(digest::digest(
         &SHA256,
         &serde_json::to_vec(&(
-            "tau-page-receipt-v2",
-            env!("CARGO_PKG_VERSION"),
+            "tau-page-receipt",
+            VERIFICATION_VERSION,
             key,
             &request.context,
         ))
