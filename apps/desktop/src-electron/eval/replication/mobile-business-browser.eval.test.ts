@@ -983,10 +983,14 @@ it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
           faults++;
         }
         if (round % 4 === 1) {
+          // 调度器会排空抢先写入后重试一次。核对真实编辑与远端安装都只提交一次。
+          const order = db.prepare("SELECT sort_index FROM todo_item WHERE id=?").pluck();
+          const before = Number(order.get(parent.id));
           await page.evaluate(() => window.mobileBusiness.arm("late"));
-          await expect(page.evaluate(() => window.mobileBusiness.flush())).rejects.toThrow(
-            "CAPTURE_PENDING"
-          );
+          await page.evaluate(() => window.mobileBusiness.flush());
+          expect(Number(order.get(parent.id))).toBe(before + 1);
+          expect(db.prepare("SELECT 1 FROM replica_capture_batches LIMIT 1").get()).toBeUndefined();
+          expect(visible(db)).toEqual(visible(store.driver.db));
           faults++;
         }
         if (round % 4 === 2) {

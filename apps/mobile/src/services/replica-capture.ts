@@ -12,7 +12,11 @@ import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { invoke } from "@tauri-apps/api/core";
 import { trackLibraryRequest } from "./ipc-requests";
 import { createMobileDeltaSpool, transferMobileReplicaChanges } from "./replica-changeset-transfer";
-import { createPageReceipts, openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
+import {
+  createPageReceipts,
+  openMobileReplicaFileSnapshot,
+  pageReads,
+} from "./replica-file-snapshot";
 
 export interface MobileCaptureScope {
   readonly database: string;
@@ -56,6 +60,7 @@ export async function createMobileCapturePlanner(
       ? {
           check,
           yieldToHost,
+          pageReads,
           onSettled: (token: string): void => planner.prepareBranch(token),
           receipts: createPageReceipts(options.storeOptions?.diagnostics),
           dailyReceiptScope:

@@ -456,6 +456,11 @@ fn page_benchmark_bridge() -> String {
                 tokio::spawn(async move {
                     let service =
                         service_fn(|request: Request<hyper::body::Incoming>| async move {
+                            if let Ok(delay) = std::env::var("TAU_PAGE_LATENCY_MS") {
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    delay.parse().unwrap(),
+                                ));
+                            }
                             let reply = super::super::replica_snapshot::pages::respond(
                                 "main",
                                 request.map(|_| Vec::new()),
@@ -485,6 +490,11 @@ fn native_capture_ports() {
     db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     let page_url =
         (std::env::var("TAU_FACT_PAGE_BENCH").as_deref() == Ok("1")).then(page_benchmark_bridge);
+    if page_url.is_some() {
+        super::super::replica_snapshot::receipt::tail::observe_open(&db, "library", || {
+            Some(path.parent()?.join("replica-verification"))
+        });
+    }
     let mut join_commit_failure = false;
     for line in std::io::stdin().lock().lines() {
         let input: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();

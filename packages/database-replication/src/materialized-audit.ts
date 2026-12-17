@@ -2,6 +2,8 @@ import type { ReplicaLocalScope } from "@tau/db-schema/replication";
 import {
   canonicalJson,
   normalizeJsonSql,
+  referenceKey,
+  type RowReference,
   sqlValue,
   type ReplicaCodecs,
   type ReplicationProfile,
@@ -17,7 +19,7 @@ import { validateReplicaHierarchies } from "./hierarchy";
 import { LocalRows } from "./local-rows";
 import { bindValue, type IdentityBinding, PhysicalRows } from "./physical";
 import { encodeStoredKey } from "./stored-values";
-import type { ReplicaRows } from "./rows";
+import type { AuditCursor, ReplicaRows } from "./rows";
 import { validateReplicaSlotKeys } from "./slot-keys";
 import { validateReplicaUniqueKeys } from "./unique-keys";
 
@@ -132,6 +134,88 @@ type RepairUpdate = {
   values: NativeScalar[];
 };
 
+export interface PageAudit {
+  cursor?: AuditCursor;
+  counts: Map<string, bigint>;
+  completed: number;
+  countingAt?: number;
+  foreignAt?: number;
+}
+
+export function readAuditPrefix(
+  material: string | undefined,
+  revision: bigint,
+  profile: ReplicationProfile
+): PageAudit | undefined {
+  if (!material || material.length > 64 * 1024) return;
+  try {
+    const { after, completed, counts, version } = JSON.parse(material);
+    if (
+      version !== String(revision) ||
+      typeof after !== "string" ||
+      !/^-?\d{1,19}$/.test(after) ||
+      !Number.isSafeInteger(completed) ||
+      completed <= 0 ||
+      !Array.isArray(counts) ||
+      counts.length !== profile.tables.length
+    )
+      return;
+    const cursor = BigInt(after);
+    if (BigInt.asIntN(64, cursor) !== cursor) return;
+    const verified = new Map<string, bigint>();
+    let remaining = completed;
+    for (const [index, table] of profile.tables.entries()) {
+      const count = counts[index];
+      if (!Number.isSafeInteger(count) || count < 0 || count > remaining) return;
+      remaining -= count;
+      verified.set(table.name, BigInt(count));
+    }
+    return { cursor: { after: cursor, keys: new Map() }, completed, counts: verified };
+  } catch {
+    return;
+  }
+}
+
+const legacyAddress = Symbol("legacy-address");
+
+export function* auditPagePrefix(
+  driver: ReplicaDriver,
+  profile: ReplicationProfile,
+  rows: ReplicaRows,
+  codecs: ReplicaCodecs,
+  localScope: ReplicaLocalScope,
+  audit: PageAudit
+) {
+  try {
+    return yield* auditStoredReplicaFacts(
+      driver,
+      profile,
+      rows,
+      codecs,
+      localScope,
+      undefined,
+      undefined,
+      audit
+    );
+  } catch (error) {
+    if (error !== legacyAddress) throw error;
+    // 旧库允许文本地址、未绑定的自然键或等价 SQL 编码，必须从头用独立临时表证明单射。
+    audit.cursor = undefined;
+    audit.completed = 0;
+    audit.counts.clear();
+    return yield* auditStoredReplicaFacts(
+      driver,
+      profile,
+      rows,
+      codecs,
+      localScope,
+      undefined,
+      undefined,
+      audit
+    );
+  }
+}
+
 /** 逐行原值核对，加上物理主键单射与全范围计数，证明全部事实恰好一一对应。 */
 export function* auditStoredReplicaFacts(
   driver: ReplicaDriver,
@@ -140,31 +224,59 @@ export function* auditStoredReplicaFacts(
   codecs: ReplicaCodecs,
   localScope?: ReplicaLocalScope,
   pages?: ReturnType<ReplicaRows["scanCurrentPages"]>,
-  collect?: (update: RepairUpdate, previous: NativeScalar[]) => void
+  collect?: (update: RepairUpdate, previous: NativeScalar[]) => void,
+  audit?: PageAudit
 ): Generator<number, LocalRows> {
   assertMaterializedScope(driver, profile, true);
-  const proof = driver.scratch();
+  const proof = audit?.cursor ? undefined : driver.scratch();
 
   try {
-    proof.db.exec(
+    proof?.db.exec(
       "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-24576;CREATE TABLE expected(table_name TEXT NOT NULL,local_key BLOB NOT NULL,PRIMARY KEY(table_name,local_key)) WITHOUT ROWID"
     );
     const tables = new Map(profile.tables.map(table => [table.name, table]));
     const inserts = new Map<number, Database.Statement>();
-    const counts = new Map<string, bigint>(),
+    const counts = audit?.counts ?? new Map<string, bigint>(),
       reads = new Map<string, Database.Statement>();
     const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
     // 只有私有临时库保持事务。开库分批让出线程时，来源连接由调用方复核。
-    proof.db.exec("BEGIN");
+    proof?.db.exec("BEGIN");
+    // 只有每行实际主键都与同一身份记录的规范 BLOB 相等时，才能用全表唯一性证明跨段单射。
+    if (
+      audit?.cursor &&
+      driver.db
+        .prepare(
+          "SELECT 1 FROM replica_identity WHERE local_key IS NOT NULL GROUP BY table_name,local_key HAVING count(*)>1 LIMIT 1"
+        )
+        .get()
+    )
+      throw legacyAddress;
+    // 只在同一次冻结核验内记住已解码的活引用，不保留目标正文或把存在性当作字段值。
+    const live = new Set<string>();
+    let budget = 2 * 1024 * 1024;
+    const available = (ref: RowReference) => {
+      const key = referenceKey(ref);
+      if (live.has(key)) return true;
+      const row = rows.current(ref);
+      if (!row || row.deleted) return false;
+      const cost = key.length * 2 + 96;
+      if (budget >= cost) {
+        budget -= cost;
+        live.add(key);
+      }
+      return true;
+    };
     const bindings: IdentityBinding[] = [];
     for (const page of pages ??
       rows.scanCurrentPages(
         driver.pages ? 32 : 64,
         bindings,
-        driver.pages ? 512 * 1024 : undefined
+        driver.pages ? 512 * 1024 : undefined,
+        audit?.cursor
       )) {
       const physical = new PhysicalRows(profile, page, bindings, driver.db, codecs, {
         existingOnly: true,
+        live: audit ? available : undefined,
         row: ref => rows.current(ref),
         binding: ref => rows.byReference(ref),
       });
@@ -224,35 +336,47 @@ export function* auditStoredReplicaFacts(
           );
         }
         const key = table.primaryKey.map(column => sqlValue(actual[column] ?? null));
-        const addresses = keys.get(table.name) ?? [];
-        addresses.push(table.name, encodeStoredKey(key));
-        keys.set(table.name, addresses);
+        const encoded = encodeStoredKey(key);
+        if (audit?.cursor) {
+          const address = audit.cursor.keys.get(row);
+          if (!address || !encoded.equals(address)) throw legacyAddress;
+        } else {
+          const addresses = keys.get(table.name) ?? [];
+          addresses.push(table.name, encoded);
+          keys.set(table.name, addresses);
+        }
         counts.set(table.name, (counts.get(table.name) ?? 0n) + 1n);
       }
       // 唯一性由同一临时表跨页保证，批量插入减少 WASM 往返。
-      for (const [name, addresses] of keys) {
-        for (let offset = 0; offset < addresses.length; offset += 64) {
-          const params = addresses.slice(offset, offset + 64);
-          const count = params.length / 2;
-          let insert = inserts.get(count);
-          if (!insert) {
-            insert = proof.db.prepare(
-              "INSERT INTO expected VALUES" +
-                Array(count).fill("(?,?)").join(",") +
-                " ON CONFLICT DO NOTHING"
-            );
-            inserts.set(count, insert);
+      if (proof)
+        for (const [name, addresses] of keys) {
+          for (let offset = 0; offset < addresses.length; offset += 64) {
+            const params = addresses.slice(offset, offset + 64);
+            const count = params.length / 2;
+            let insert = inserts.get(count);
+            if (!insert) {
+              insert = proof.db.prepare(
+                "INSERT INTO expected VALUES" +
+                  Array(count).fill("(?,?)").join(",") +
+                  " ON CONFLICT DO NOTHING"
+              );
+              inserts.set(count, insert);
+            }
+            if (insert.run(...params).changes !== count) throw untrackedWrite(name);
           }
-          if (insert.run(...params).changes !== count) throw untrackedWrite(name);
         }
-      }
+      if (audit) audit.completed += page.length;
       yield page.length;
     }
+    if (audit) audit.countingAt = Date.now();
     for (const table of profile.tables) {
       let actual = 0n;
       if (driver.pages) {
         // SQLite 的 count(*) 快路径会在一次 step 中同步读取整棵树。
-        const rows = driver.db.prepare(`SELECT 1 FROM ${quoteIdentifier(table.name)}`).iterate();
+        const rows = driver.db
+          .prepare(`SELECT 1 FROM ${quoteIdentifier(table.name)}`)
+          .pluck()
+          .iterate();
         for (const value of rows) {
           if (!value) throw untrackedWrite(table.name);
           if (++actual % 32n === 0n) yield 0;
@@ -276,10 +400,10 @@ export function* auditStoredReplicaFacts(
       }
       if (actual !== (counts.get(table.name) ?? 0n)) throw untrackedWrite(table.name);
     }
-    proof.db.exec("COMMIT");
+    proof?.db.exec("COMMIT");
     return local;
   } finally {
-    proof.close();
+    proof?.close();
   }
 }
 

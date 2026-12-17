@@ -90,6 +90,7 @@ fn sockets() -> &'static Mutex<Sockets> {
     static STATE: OnceLock<Mutex<Sockets>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(Sockets::default()))
 }
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 pub(crate) fn revoke_expired(gate: &crate::plugin_fetch::work::Gate) {
     if let Ok(mut state) = sockets().lock() {
         state.connections.retain(|_, connection| {

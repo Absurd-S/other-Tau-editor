@@ -171,13 +171,20 @@ export class ReplicaRowRecords {
     table?: string,
     key?: string,
     pair = false,
-    withBinding = false
+    withBinding = false,
+    cursor?: { after?: bigint }
   ): Generator<StoredReplicaRow & { local_key?: Uint8Array | null }> {
     if (!this.identities.initialized) return;
     const p = this.projection(projection),
       scope = this.scope(table, key);
-    const sql = `SELECT ${integerColumns},${withBinding ? "i.local_key," : ""}${p} AS payload,${pair ? "r.baseline,r.materialized," : ""}${storedPayloadSizeSql(p)} AS bytes FROM ${fromInteger} WHERE ${p} IS NOT NULL${scope.sql}`;
-    for (const row of this.statement(sql).iterate(...scope.values) as Iterable<Record>)
+    const order = cursor
+      ? cursor.after === undefined
+        ? " ORDER BY r.id"
+        : " AND r.id>? ORDER BY r.id"
+      : "";
+    const values = cursor?.after === undefined ? scope.values : [...scope.values, cursor.after];
+    const sql = `SELECT ${integerColumns},${withBinding ? "i.local_key," : ""}${p} AS payload,${pair ? "r.baseline,r.materialized," : ""}${storedPayloadSizeSql(p)} AS bytes FROM ${fromInteger} WHERE ${p} IS NOT NULL${scope.sql}${order}`;
+    for (const row of this.statement(sql).iterate(...values) as Iterable<Record>)
       yield this.normalize(row);
   }
   *pages(

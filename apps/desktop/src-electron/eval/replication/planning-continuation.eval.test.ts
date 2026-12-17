@@ -1448,12 +1448,18 @@ it("分页重开跨日只刷新日期投影，校验环境改变仍需重新核�
     }
   );
   let saved: { token: string; context: string; material: string } | undefined;
-  const open = (day: string, environment: string, onlyDay: boolean) =>
-    f.openEndpoint({
-      verificationScope: () => day,
+  let activeDay = "";
+  let onlyDay = false;
+  const open = (day: string, environment: string, requireDayOnly: boolean) => {
+    activeDay = day;
+    onlyDay = requireDayOnly;
+    return f.openEndpoint({
+      verificationScope: () => activeDay,
       projector(database) {
         const refresh = () => {
-          database.prepare("UPDATE facts SET today=? WHERE today IS NOT ?").run(day, day);
+          database
+            .prepare("UPDATE facts SET today=? WHERE today IS NOT ?")
+            .run(activeDay, activeDay);
           return ["facts"];
         };
         return {
@@ -1466,7 +1472,7 @@ it("分页重开跨日只刷新日期投影，校验环境改变仍需重新核�
         };
       },
       pageSession: {
-        scope: () => JSON.stringify([environment, day]),
+        scope: () => JSON.stringify([environment, activeDay]),
         dailyReceiptScope: () => environment,
         check: () => {},
         yieldToHost: async () => {
@@ -1486,6 +1492,7 @@ it("分页重开跨日只刷新日期投影，校验环境改变仍需重新核�
         },
       },
     });
+  };
   for (const [day, zone, reuse] of [
     ["2026-12-14", "east", false],
     ["2026-12-15", "east", true],
@@ -1493,6 +1500,14 @@ it("分页重开跨日只刷新日期投影，校验环境改变仍需重新核�
   ] as const) {
     const endpoint = await open(day, zone, reuse);
     await endpoint.reconcile();
+    if (reuse) {
+      // 同一工作线程跨日后仍能续签，下一次回拨也只处理日期依赖。
+      activeDay = "2026-12-16";
+      await endpoint.refreshProjections();
+      expect(f.native.db.prepare("SELECT today FROM facts").pluck().get()).toBe(activeDay);
+      activeDay = day;
+      await endpoint.refreshProjections();
+    }
     await endpoint.close();
     expect(f.native.db.prepare("SELECT title,today FROM facts").get()).toEqual({
       title: "kept",
@@ -2018,3 +2033,92 @@ it("规划端查询当前原生参与状态，捕获新输入时继续保留栅�
   expect(await f.endpoint.resourceCollectionHeld()).toBe(false);
   expect(f.native.db.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(1n);
 });
+
+it.runIf(process.env.TAU_CONTINUATION_STRESS === "1")(
+  "多轮离线同号创建、乱序重传和安装抢占后，各表事实与冷重放一致",
+  async () => {
+    const runtime = await WasmReplicaRuntime.create();
+    owned.push(() => runtime.closePlanningFiles());
+    const f = await fixture(
+      16,
+      driver =>
+        driver.db.exec(`
+      CREATE TABLE attachments(id INTEGER PRIMARY KEY AUTOINCREMENT, note_id INTEGER NOT NULL REFERENCES facts(id), address TEXT NOT NULL);
+      CREATE TABLE plugin_kv(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+      INSERT INTO facts VALUES(1,'shared',0);
+      INSERT INTO plugin_kv VALUES('shared','initial');
+    `),
+      {
+        policies: { attachments: {}, plugin_kv: { identity: "natural" } },
+        createDriver: image => pageCandidate(runtime, image),
+      }
+    );
+    const remote = await f.peer("remote");
+    let seed = 20261217;
+    const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0);
+    const local = f.native.db;
+    const sql = (actor: string, index: number) => {
+      const title = actor + "-" + index;
+      return `
+        INSERT INTO facts(title,score) VALUES('${title}',${random()});
+        INSERT INTO attachments(note_id,address) VALUES(last_insert_rowid(),'tau-resource:${digest(Buffer.from(title))}');
+        UPDATE plugin_kv SET value='${title}-${random()}' WHERE key='shared';
+        UPDATE facts SET score=score+1 WHERE title='${actor}-${random() % (index + 1)}';
+        DELETE FROM attachments WHERE note_id IN (SELECT id FROM facts WHERE title='${actor}-${random() % (index + 1)}');
+      `;
+    };
+    const known = new Set<string>();
+    let installed = 0;
+    for (let round = 0; round < 16; round++) {
+      for (let offset = 0; offset < 16; offset++) {
+        const index = round * 16 + offset;
+        f.write(sql("mobile", index));
+        remote.write(db => db.exec(sql("desktop", index)));
+      }
+      const batch = remote
+        .frames()
+        .filter(frame => !known.has(digest(frame)))
+        .reverse();
+      expect(batch.length).toBeGreaterThan(0);
+      await f.endpoint.receiveBatch(batch, 1);
+      await f.endpoint.receiveBatch(batch, 1);
+      f.raceNextInstall("UPDATE facts SET score=score+1 WHERE title='shared'");
+      await f.endpoint.reconcile();
+      expect(local.prepare("SELECT score FROM facts WHERE title='shared'").pluck().get()).toBe(
+        BigInt(round + 1)
+      );
+      for (const frame of batch) known.add(digest(frame));
+      for (const frame of (await f.endpoint.frames()).reverse()) {
+        if (known.has(digest(frame))) continue;
+        await remote.receive(frame);
+        await remote.receive(frame);
+        known.add(digest(frame));
+        installed++;
+      }
+      remote.reconcile();
+      expect(local.pragma("foreign_key_check")).toEqual([]);
+      expect(remote.driver.db.pragma("foreign_key_check")).toEqual([]);
+      expect(new ReplicaRows(local, remote.profile).all("current")).toEqual(remote.logicalRows());
+      expect(local.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(
+        BigInt(known.size)
+      );
+    }
+    expect(f.endpoint.diagnostics.staleCommits).toBeGreaterThan(0);
+    expect(local.prepare("SELECT count(*) FROM facts").pluck().get()).toBe(513n);
+    expect(local.prepare("SELECT 1 FROM replica_capture_batches").get()).toBeUndefined();
+    expect(
+      local
+        .prepare(
+          "SELECT actor FROM replica_events GROUP BY actor HAVING min(sequence)<>1 OR count(DISTINCT sequence)<>max(sequence)"
+        )
+        .all()
+    ).toEqual([]);
+    await f.replay();
+    console.info("offline convergence", {
+      events: known.size,
+      installed,
+      stale: f.endpoint.diagnostics.staleCommits,
+    });
+  },
+  600000
+);

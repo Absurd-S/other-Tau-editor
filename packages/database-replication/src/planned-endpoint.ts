@@ -269,6 +269,15 @@ export class PlannedReplicaEndpoint {
   };
   private async readPrepared(request: { command: "stamp" } | { command: "query"; sql: string }) {
     this.access.check();
+    // 长驻工作线程跨日后，旧观察不能再签发回执。新租约仍可按完整映像只补日期投影。
+    if (this.#cache?.store.pageContextChanged) {
+      this.#trace.emit("plan", "summary", {
+        step: "fact-receipt",
+        reason: "receipt-context-changed",
+      });
+      this.discardCache();
+      this.#receiptAttempt = undefined;
+    }
     // 原生同一快照已核对身份、配置和待发队列，不另做一次跨线程观察。
     if (this.access.checksPendingOnRead) {
       try {

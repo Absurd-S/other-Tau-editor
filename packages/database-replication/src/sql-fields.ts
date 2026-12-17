@@ -20,7 +20,7 @@ import {
   type SqlValue,
 } from "@tau/db-schema/replication";
 import { ReplicaReferenceMissing } from "./diagnostics";
-import { Buffer } from "./bytes";
+import { Buffer, encodeUtf8 } from "./bytes";
 import { quoteIdentifier } from "./catalog";
 import type { NativeScalar } from "./driver";
 
@@ -49,7 +49,7 @@ export function replicaSqlReader(
       const value = values[index];
       if (typeof value !== "string") continue;
       sqlValue(value);
-      const expected = Buffer.from(value, encoding === "UTF-8" ? "utf8" : "utf16le");
+      const expected = encoding === "UTF-8" ? encodeUtf8(value) : Buffer.from(value, "utf16le");
       if (encoding === "UTF-16be") expected.swap16();
       const original = input[columns.length + index];
       if (!Buffer.isBuffer(original) || !expected.equals(original))

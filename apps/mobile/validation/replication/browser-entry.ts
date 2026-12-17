@@ -126,6 +126,13 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         barrier.reached();
         await barrier.wait;
       }
+      if (
+        command === "replica_snapshot_open" &&
+        result &&
+        typeof result === "object" &&
+        Reflect.get(result, "status") === "pages"
+      )
+        Object.assign(result, { receipt: true });
       if (fileBarrier?.command === command) {
         const barrier = fileBarrier;
         fileBarrier = undefined;
@@ -371,7 +378,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     });
   for (const { command, lostReply } of [
     { command: "replica_snapshot_open" },
-    { command: "replica_snapshot_read" },
+    { command: "replica_snapshot_receipt" },
     { command: "replica_snapshot_open", lostReply: true },
   ]) {
     let reached: () => void = () => undefined,

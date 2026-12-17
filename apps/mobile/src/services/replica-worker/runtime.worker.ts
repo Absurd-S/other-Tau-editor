@@ -44,6 +44,7 @@ let diagnostics: ReplicaDiagnostics | undefined;
 let openRollupPages: MobilePlanningStorage["pages"] | undefined;
 let endpoint: Awaited<ReturnType<typeof createMobileReplicaEndpoint>> | undefined;
 let queue: Promise<unknown> = Promise.resolve();
+let firstReconcile = true;
 let nativeId = 0,
   streamId = 0;
 const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
@@ -288,6 +289,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
         pins: () => boundary<MobileReplicaResourcePins>(id => ({ type: "retentionPins", id })),
       }
     );
+    // 启动捕获可能已确认并删除队首。即使提供方尚未连接，也要留下只证明事实的新映像。
+    await endpoint.flushPageReceipt?.(true);
     openRollupPages = () => storage.pages("rollup");
     endpoint.endpoint.onCommitted(change => post({ type: "committed", change }));
     return {
@@ -334,9 +337,15 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
     case "retryRejectedInputs":
       return value.retryRejectedInputs(request.input);
     case "reconcile":
-      return value.reconcile(
+      await value.reconcile(
         throttleReplicaProgress(progress => post({ type: "progress", id: request.id, progress }))
       );
+      // 首轮协调补齐收件和投影证明，进入下一步网络传输前完成签发尝试。
+      if (firstReconcile) {
+        firstReconcile = false;
+        await endpoint.flushPageReceipt?.(true);
+      }
+      return;
     case "retentionRoots":
       return value.retentionRoots(request.input);
     case "fieldOriginal":

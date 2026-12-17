@@ -13,7 +13,7 @@ import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import type { TablePolicy } from "@tau/db-schema/replication";
 import replicaSql from "@tau/db-schema/schema/main-replica.sql?raw";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { buildFactBaseline, factRules, identity } from "./mobile-fact-baseline";
+import { buildFactBaseline, factRules, identity, mixedOpening } from "./mobile-fact-baseline";
 import { encodeReplicaEvent, sqlValue } from "@tau/db-schema/replication";
 import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import { nativeResourcePort, prepareNativeResourceExecutable } from "./native-resource-port";
@@ -124,6 +124,9 @@ async function runBenchmark(factMiB?: number) {
   const prefetch = Boolean(factMiB && process.env.TAU_FACT_PREFETCH === "1");
   const log = join(dir, "native.log");
   const executable = process.env.TAU_PAGE_FIXTURE ?? prepareNativeResourceExecutable(log);
+  let businessDay = "2026-12-17";
+  const backgroundLimit = process.env.TAU_MOBILE_BACKGROUND_LIMIT === "1";
+  const resumedDuring = backgroundLimit ? "interrupted" : "resume";
   const server = await createServer({
     root: resolve("../mobile"),
     configFile: false,
@@ -145,6 +148,14 @@ async function runBenchmark(factMiB?: number) {
       {
         name: "replica-meter",
         transform(code, id) {
+          if (mixedOpening && id.includes("/replica-worker/runtime.worker.ts")) {
+            if (!code.includes("content: mobileContentReplicaProjection"))
+              throw new Error("缺少业务时钟入口");
+            code = code.replace(
+              "content: mobileContentReplicaProjection",
+              `taskDay: () => "${businessDay}", content: mobileContentReplicaProjection`
+            );
+          }
           if (id.includes("/replica-worker/runtime.worker.ts"))
             return (
               `${workerRestriction()}\nimport {installPlanningMeter} from "/validation/replication/planning-meter.ts";installPlanningMeter(${prefetch}, ${auditRows});\n` +
@@ -205,7 +216,12 @@ async function runBenchmark(factMiB?: number) {
     const page = await context.newPage();
     await installStorageProtocol(page);
     let nativeLeases = 0;
+    const trace: unknown[] = [];
+    let invokes = 0,
+      jsonBytes = 0;
     page.on("console", message => {
+      const event = message.text().match(/^\[replica:\w+\] (\{.*\})$/);
+      if (event) trace.push(JSON.parse(event[1]));
       if (message.text().startsWith("[bench]"))
         appendFileSync(join(dir, "failure.log"), message.text() + "\n");
     });
@@ -215,7 +231,7 @@ async function runBenchmark(factMiB?: number) {
       headerCalls = 0,
       race = false,
       races = 0;
-    const receipts: { status: string; bytes: number; ms: number }[] = [];
+    const receipts: { status: string; bytes: number; ms: number; partial: boolean }[] = [];
     let sealed: string | undefined;
     let notifySave: (() => void) | undefined;
     const writeTimes: number[] = [];
@@ -275,12 +291,19 @@ async function runBenchmark(factMiB?: number) {
                 ? { action, ...payload }
                 : { action, payload }
         );
+        invokes++;
+        jsonBytes += Buffer.byteLength(JSON.stringify([command, payload, value]));
         if (action === "storage" && payload.command === "open") nativeLeases++;
         if (action === "snapshotOpen") expect(value).toMatchObject({ status: "pages" });
         if (action === "snapshotReceipt") {
           const { status, bytes } = value as { status: string; bytes: number };
-          receipts.push({ status, bytes, ms: performance.now() - start });
-          if (status === "saved") {
+          receipts.push({
+            status,
+            bytes,
+            ms: performance.now() - start,
+            partial: payload.partial === true,
+          });
+          if (status === "saved" && !payload.partial) {
             sealed = String(payload.expected);
             notifySave?.();
           }
@@ -419,7 +442,9 @@ async function runBenchmark(factMiB?: number) {
           clearInterval(memory);
         }
         const ms = performance.now() - started;
-        const heartbeat = await page.evaluate(() => Reflect.get(window, "probeGap")(false));
+        const heartbeat: { gap: number; above50: number } = await page.evaluate(() =>
+          Reflect.get(window, "probeGap")(false)
+        );
         const worker = page.workers().find(w => w.url().includes("runtime.worker"));
         if (!worker) throw failure ?? new Error("worker absent");
         const usage: PlanningUsage = await worker.evaluate(
@@ -432,6 +457,9 @@ async function runBenchmark(factMiB?: number) {
         const original = header + usage.original - previous.original;
         const pageCalls = usage.pageCalls - previous.pageCalls;
         const row = {
+          invokes,
+          jsonBytes,
+          trace: trace.splice(0),
           persistent,
           receipts: receipts.splice(0),
           writeTimes: writeTimes.splice(0),
@@ -477,6 +505,7 @@ async function runBenchmark(factMiB?: number) {
           wait,
           wal: statSync(path + "-wal").size,
         };
+        invokes = jsonBytes = 0;
         const incoming = previous.pendingPageBytes + original;
         previous = usage;
         report.push(row);
@@ -487,6 +516,28 @@ async function runBenchmark(factMiB?: number) {
           incoming
         );
         expect(row.peak).toBeLessThan(fileBytes);
+        if (mixedOpening && factMiB) {
+          const audited = usage.scans.reduce((total, scan) => total + scan.rows, usage.currentRows);
+          if (phase === "full") expect(audited).toBe(mib * 16 + 24001);
+          else if (phase === resumedDuring) {
+            expect(row.receipts.some(item => item.partial && item.status === "hit")).toBe(true);
+            expect(audited).toBeLessThan(mib * 16 + 24001);
+          } else expect(audited, phase).toBe(0);
+          if (
+            [
+              "reopen",
+              "next-day",
+              "startup-writes",
+              "kill-after-commit",
+              "before-network",
+            ].includes(phase)
+          )
+            expect(
+              row.receipts.some(item => !item.partial && item.status === "hit"),
+              phase
+            ).toBe(true);
+          return;
+        }
         if (!factMiB) expect(row.original).toBeLessThan(fileBytes);
         else {
           const visited = usage.scans.reduce((total, scan) => total + scan.rows, usage.currentRows);
@@ -556,6 +607,167 @@ async function runBenchmark(factMiB?: number) {
         await measure("verified-reconcile" + suffix, reconcile);
       };
       await measure("cold", open);
+      if (mixedOpening && factMiB) {
+        await measure("full", reconcile);
+        await verifyRestart("");
+        businessDay = "2026-12-18";
+        server.moduleGraph.invalidateAll();
+        await restart();
+        await measure("next-day", open);
+        await measure("next-day-reconcile", reconcile);
+        await restart();
+        for (let n = 1; n <= 12; n++)
+          await port.request({
+            action: "write",
+            sql: `
+            UPDATE plugin_kv SET value='${n}',update_time=${n + 1} WHERE key='1';
+            UPDATE walk_visits SET seen_count=seen_count+1 WHERE entity_id=1;
+            UPDATE chat_session SET message_count=message_count+1 WHERE id='bench';
+          `,
+          });
+        await port.request({ action: "snapshotEvidenceFlushed" });
+        await measure("startup-writes", open);
+        await measure("startup-reconcile", reconcile);
+        await restart();
+        await measure("kill-after-commit", open);
+        await measure("kill-reconcile", reconcile);
+        expect(driver.db.prepare("SELECT message_count FROM chat_session").pluck().get()).toBe(12n);
+        expect(
+          driver.db.prepare("SELECT seen_count FROM walk_visits WHERE entity_id=1").pluck().get()
+        ).toBe(13n);
+        expect(driver.db.prepare("SELECT value FROM plugin_kv WHERE key='1'").pluck().get()).toBe(
+          "12"
+        );
+        expect(driver.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        await restart();
+        rmSync(join(dir, "replica-verification"), { recursive: true, force: true });
+        await measure("missing", open);
+        const interrupted = await page.evaluate(
+          limited =>
+            new Promise<{ rows: number; elapsedMs: number }>((resolve, reject) => {
+              let rows = 0;
+              const start = performance.now();
+              const interrupt = () => resolve({ rows, elapsedMs: performance.now() - start });
+              if (limited) setTimeout(interrupt, 60000);
+              Promise.resolve(
+                window.pageProbe.mobile.endpoint.reconcile(progress => {
+                  if (progress.stage !== "verifying-facts") return;
+                  rows = progress.completed ?? 0;
+                  if (!limited && rows >= 18000) interrupt();
+                })
+              ).then(() => reject(new Error("故障注入前已完成核验，请增加页桥延迟")), reject);
+            }),
+          backgroundLimit
+        );
+        console.info("interrupt at", interrupted);
+        await restart();
+        if (backgroundLimit) {
+          await write();
+          await port.request({ action: "snapshotEvidenceFlushed" });
+        }
+        await measure("interrupted", open);
+        await measure("resume", reconcile);
+        expect(driver.db.prepare("SELECT 1 FROM replica_capture_batches").get()).toBeUndefined();
+        expect(driver.db.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(
+          backgroundLimit ? 13n : 12n
+        );
+        expect(driver.db.prepare("SELECT score FROM notes WHERE id=1").pluck().get()).toBe(
+          backgroundLimit ? 1n : 0n
+        );
+        if (!backgroundLimit && process.env.TAU_MOBILE_OPEN_RACES === "1") {
+          await restart();
+          rmSync(join(dir, "replica-verification"), { recursive: true, force: true });
+          driver.db.exec(
+            "UPDATE schema_meta SET updated_at=updated_at+1 WHERE key='local_generation'"
+          );
+          await open();
+          const started = performance.now();
+          const entering = page.waitForEvent(
+            "console",
+            message => message.text() === "[bench] audit-race"
+          );
+          const audit = page.evaluate(async () => {
+            let announced = false;
+            try {
+              await window.pageProbe.mobile.endpoint.reconcile(progress => {
+                if (!announced && progress.stage === "verifying-facts" && progress.completed) {
+                  announced = true;
+                  console.info("[bench] audit-race");
+                }
+              });
+            } catch (error) {
+              if (!String(error).includes("REPLICA_CAPTURE_PENDING")) throw error;
+            }
+          });
+          await Promise.race([
+            entering,
+            audit.then(() => {
+              throw new Error("未进入核验竞争窗口");
+            }),
+          ]);
+          for (let i = 1; i <= 64; i++) {
+            await port.request({
+              action: "write",
+              sql: `
+              UPDATE notes SET body=body||'#${i}',score=score+1 WHERE id=${i};
+              UPDATE plugin_kv SET value='${i + 12}',update_time=${i + 13} WHERE key='1';
+              UPDATE chat_session SET message_count=message_count+1,session_file='' WHERE id='bench';
+              UPDATE walk_visits SET seen_count=seen_count+1 WHERE entity_id=1;
+              DELETE FROM attachments WHERE id=${i};
+              INSERT INTO attachments(note_id,address) VALUES(${i},'tau-resource:'||printf('%064x',${i + 8000}));
+            `,
+            });
+          }
+          await audit;
+          await reconcile();
+          expect(
+            driver.db
+              .prepare("SELECT count(*) FROM notes WHERE id<=64 AND body LIKE '%#'||id AND score=1")
+              .pluck()
+              .get()
+          ).toBe(64n);
+          expect(driver.db.prepare("SELECT value FROM plugin_kv WHERE key='1'").pluck().get()).toBe(
+            "76"
+          );
+          expect(
+            driver.db.prepare("SELECT message_count,session_file FROM chat_session").get()
+          ).toEqual({ message_count: 76n, session_file: "bench.jsonl" });
+          expect(
+            driver.db.prepare("SELECT seen_count FROM walk_visits WHERE entity_id=1").pluck().get()
+          ).toBe(77n);
+          expect(
+            driver.db.prepare("SELECT count(*) FROM attachments WHERE id<=64").pluck().get()
+          ).toBe(0n);
+          expect(
+            driver.db.prepare("SELECT count(*) FROM attachments WHERE id>8000").pluck().get()
+          ).toBe(64n);
+          expect(driver.db.pragma("foreign_key_check")).toEqual([]);
+          expect(driver.db.prepare("SELECT 1 FROM replica_capture_batches").get()).toBeUndefined();
+          expect(
+            driver.db
+              .prepare("SELECT count(*),max(sequence),count(DISTINCT sequence) FROM replica_events")
+              .raw()
+              .get()
+          ).toEqual([76n, 76n, 76n]);
+          console.info("audit-race", {
+            ms: performance.now() - started,
+            diagnostics: await page.evaluate(() => window.pageProbe.mobile.diagnostics()),
+          });
+          await page.evaluate(() => window.pageProbe.mobile.flushPageReceipt("suspend"));
+          await restart();
+          await write();
+          await port.request({ action: "snapshotEvidenceFlushed" });
+          await open();
+          // 排空成功后网络未启动，直接强杀，重开仍须恢复事实并完成协调。
+          await restart();
+          receipts.length = 0;
+          await measure("before-network", open);
+          await measure("before-network-reconcile", reconcile);
+          expect(driver.db.prepare("SELECT score FROM notes WHERE id=1").pluck().get()).toBe(2n);
+        }
+        await page.evaluate(() => window.pageProbe.mobile.close());
+        return;
+      }
       if (factMiB) {
         if (captureFirst) {
           // 小米在首轮收件协调完成前退出，重开须复用事实证明并保留协调义务。

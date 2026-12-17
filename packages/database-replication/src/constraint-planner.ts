@@ -155,9 +155,9 @@ export class ReplicaConstraintPlanner {
           const key = referenceKey(binding.ref);
           if (this.#original.has(key) || this.#accepted.has(key) || next.has(key)) dirty.add(key);
         }
-      let extended = true;
-      while (extended) {
-        extended = false;
+      // 每条读取边只访问一次，逆序长链也无需按深度反复扫描候选。
+      if (dirty.size) {
+        const owners = new Map<string, string[]>();
         for (const [key, row] of next) {
           if (dirty.has(key)) continue;
           let dependencies = this.#dependentColumns.get(row);
@@ -177,11 +177,13 @@ export class ReplicaConstraintPlanner {
             });
             this.#dependentColumns.set(row, dependencies);
           }
-          if (dependencies.some(key => dirty.has(key))) {
-            dirty.add(key);
-            extended = true;
+          for (const target of dependencies) {
+            const sources = owners.get(target);
+            if (sources) sources.push(key);
+            else owners.set(target, [key]);
           }
         }
+        for (const key of dirty) for (const owner of owners.get(key) ?? []) dirty.add(owner);
       }
       // 增量起点包含只读的祖先。逐列核对当前私有镜像，避免把相同原件当成删除再插入。
       const compareBaseline =

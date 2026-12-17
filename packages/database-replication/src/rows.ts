@@ -60,6 +60,10 @@ export function replicaRowsPageSql(
     )ORDER BY r.baseline_order`;
 }
 
+export interface AuditCursor {
+  after?: bigint;
+  readonly keys: Map<LogicalRow, Uint8Array>;
+}
 /** 逻辑版本按行耐久保存，普通写入不重写全库状态大对象。 */
 export class ReplicaRows {
   private dictionaryId: string | undefined;
@@ -212,7 +216,8 @@ export class ReplicaRows {
   *scanCurrentPages(
     size = 500,
     bindings?: IdentityBinding[],
-    byteLimit = 4 * 1024 * 1024
+    byteLimit = 4 * 1024 * 1024,
+    cursor?: AuditCursor
   ): Generator<LogicalRow[]> {
     if (
       !Number.isSafeInteger(size) ||
@@ -224,8 +229,15 @@ export class ReplicaRows {
     )
       throw new Error("复制分页大小无效");
     const projection = "COALESCE(materialized,baseline)",
-      records = this.records.scan(projection, undefined, undefined, false, !!bindings) as Iterable<
-        StoredReplicaRow & { bytes: bigint; local_key?: Uint8Array | null }
+      records = this.records.scan(
+        projection,
+        undefined,
+        undefined,
+        false,
+        !!bindings,
+        cursor
+      ) as Iterable<
+        StoredReplicaRow & { id: bigint; bytes: bigint; local_key?: Uint8Array | null }
       >;
     let page: LogicalRow[] = [],
       bytes = 0;
@@ -235,13 +247,24 @@ export class ReplicaRows {
       if (page.length && (page.length === size || bytes + length + 1 > byteLimit - 1)) {
         yield page;
         if (bindings) bindings.length = 0;
+        cursor?.keys.clear();
         page = [];
         bytes = 0;
       }
       const row = this.decode(record);
       // 沿同一身份连接读取本机键，避免核验每行时再随机查一次引用索引。
-      if (bindings && record.local_key != null && record.row_key === referenceKey(row.ref))
+      if (cursor) {
+        if (
+          typeof record.id !== "bigint" ||
+          (cursor.after !== undefined && record.id <= cursor.after)
+        )
+          throw new Error("复制核验游标无效");
+        cursor.after = record.id;
+      }
+      if (bindings && record.local_key != null && record.row_key === referenceKey(row.ref)) {
         bindings.push({ ref: row.ref, local: decodeStoredKey(record.local_key) });
+        if (isReplicaBytes(record.local_key)) cursor?.keys.set(row, record.local_key);
+      }
       page.push(row);
       bytes += length + 1;
     }

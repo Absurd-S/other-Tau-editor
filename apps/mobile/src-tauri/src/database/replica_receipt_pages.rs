@@ -56,12 +56,10 @@ impl VerifiedPages {
     }
 
     pub fn publish(self, verified: Option<(&str, &str)>) {
-        if self.position.is_none() {
-            if let Some((id, stamp)) = verified {
-                pages::bind_verified_base(id, stamp, self.hashes.clone());
-            } else {
-                return;
-            }
+        if let Some((id, stamp)) = verified {
+            pages::bind_verified_base(id, stamp, self.hashes.clone());
+        } else if self.position.is_none() {
+            return;
         }
         if let Ok(mut prior) = PREVIOUS.lock() {
             *prior = Some(self);

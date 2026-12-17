@@ -70,7 +70,7 @@ pub(crate) fn observe_open(
         return;
     };
     let path = directory.join(key);
-    if path.is_file() {
+    if path.is_file() || path.with_extension("audit").is_file() {
         activate(db, &path, revision);
     }
 }
@@ -319,9 +319,9 @@ pub(super) struct Rewind {
 }
 
 impl Rewind {
-    pub fn load(db: &Connection, anchor: &Path, count: u32) -> Option<Self> {
-        let mut query=db.prepare("SELECT id,transaction_id,payload_hash FROM replica_capture_batches ORDER BY id DESC LIMIT ?").ok()?;
-        let mut rows = query.query([SLOTS + 1]).ok()?;
+    pub fn load(db: &Connection, anchor: &Path, count: u32, through: i64) -> Option<Self> {
+        let mut query=db.prepare("SELECT id,transaction_id,payload_hash FROM replica_capture_batches WHERE id>?1 ORDER BY id DESC LIMIT ?2").ok()?;
+        let mut rows = query.query(rusqlite::params![through, SLOTS + 1]).ok()?;
         let mut result = Self {
             count,
             changes: Changes::new(),

@@ -629,7 +629,10 @@ export class CapturedSourcePlanner {
       this.check();
       if (typeof current.stamp !== "string" || typeof current.pending !== "boolean")
         throw new Error("原生捕获水位无效");
-      if (this.#observation?.driver.pages && !this.#observation.driver.pages.valid())
+      if (
+        this.#observation?.store.pageContextChanged ||
+        (this.#observation?.driver.pages && !this.#observation.driver.pages.valid())
+      )
         this.discard();
       if (this.#observation) {
         if (current.stamp !== this.#observation.stamp) {

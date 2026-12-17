@@ -1,7 +1,7 @@
 //! 系统撤销不依赖 WebView 消费事件。开请求和撤销共用网络锁，避免漏掉并发注册。
-use super::{network, Network};
+use super::network;
 use serde::Deserialize;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -47,7 +47,8 @@ pub(crate) fn register<T>(
     start()
 }
 
-impl Network {
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+impl super::Network {
     fn revoke_expired(&mut self) {
         crate::plugin_socket::revoke_expired(&self.work);
         if !self.work.allows(Some(&Task::Upload)) {
@@ -65,6 +66,7 @@ impl Network {
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
 pub(crate) fn update(event: &str, id: &str, millis: i64) {
+    use std::time::Duration;
     let Ok(mut state) = network().lock() else {
         return;
     };

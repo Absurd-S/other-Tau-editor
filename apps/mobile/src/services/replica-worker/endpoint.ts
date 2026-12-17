@@ -575,6 +575,7 @@ async function createWorkerClient(
                     expected: Reflect.get(incoming, "expected"),
                     context: Reflect.get(incoming, "context"),
                     save: Reflect.get(incoming, "save"),
+                    partial: Reflect.get(incoming, "partial") === true,
                   }
                 : data.command === "replica_snapshot_read"
                   ? {

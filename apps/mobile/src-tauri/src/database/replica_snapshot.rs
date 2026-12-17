@@ -259,9 +259,6 @@ pub(crate) fn read(db: &Connection, input: &ReadRequest) -> Result<Value, String
 }
 
 fn read_owned(input: &ReadRequest) -> Result<Value, String> {
-    if let Some(bytes) = pages::initial(input)? {
-        return Ok(json!({"offset":0,"bytes":STANDARD.encode(bytes)}));
-    }
     let file = {
         let state = snapshots()?;
         let owned = state.files.get(&input.id).ok_or(FAILURE)?;
@@ -955,6 +952,7 @@ mod tests {
             id: lease["id"].as_str().unwrap().into(),
             expected: lease["stamp"].as_str().unwrap().into(),
             context: context.into(),
+            partial: false,
             save: save.then(|| "[]".to_owned()),
         };
         let run = |input| receipt::run(input, "main", &folder, || Ok(&db)).unwrap();
@@ -1083,7 +1081,7 @@ mod tests {
             .unwrap();
         let db = MainConnection::new(Connection::open(&path).unwrap());
         db.execute_batch("PRAGMA journal_mode=WAL;UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)").unwrap();
-        let request = |db: &MainConnection, purpose, save: bool| {
+        let invoke = |db: &MainConnection, purpose, save: bool, partial: bool| {
             let lease = pages::open(
                 db,
                 &OpenRequest {
@@ -1098,6 +1096,7 @@ mod tests {
                 id: lease["id"].as_str().unwrap().into(),
                 expected: lease["stamp"].as_str().unwrap().into(),
                 context: "today".into(),
+                partial,
                 save: save.then(|| "[]".to_owned()),
             };
             let result = receipt::run(input, "main", &folder, || Ok(db));
@@ -1108,8 +1107,27 @@ mod tests {
             .unwrap();
             result
         };
+        let request = |db: &MainConnection, purpose, save| invoke(db, purpose, save, false);
+        let progress =
+            |db: &MainConnection, purpose, save| invoke(db, purpose, save, true).unwrap();
+        assert_eq!(
+            progress(&db, SnapshotPurpose::Receive, true)["status"],
+            "saved"
+        );
+        assert_eq!(
+            request(&db, SnapshotPurpose::Receive, false).unwrap()["status"],
+            "miss"
+        );
         assert_eq!(
             request(&db, SnapshotPurpose::Receive, true).unwrap()["status"],
+            "saved"
+        );
+        assert_eq!(
+            progress(&db, SnapshotPurpose::Receive, false)["status"],
+            "miss"
+        );
+        assert_eq!(
+            progress(&db, SnapshotPurpose::Receive, true)["status"],
             "saved"
         );
         // 新进程还没有内存中的页差记录位置，启动插件可能先于同步工作线程写入。
@@ -1133,11 +1151,39 @@ mod tests {
         assert!(request(&db, SnapshotPurpose::Capture, true).is_err());
         let read = || request(&db, SnapshotPurpose::Capture, false).unwrap();
         assert_eq!(read()["status"], "hit");
+        assert_eq!(
+            progress(&db, SnapshotPurpose::Capture, false)["status"],
+            "hit"
+        );
+        assert_eq!(
+            progress(&db, SnapshotPurpose::Capture, true)["status"],
+            "saved"
+        );
+        let audit = fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|f| f.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "audit"))
+            .unwrap();
+        let good = fs::read(&audit).unwrap();
+        fs::write(&audit, &good[..good.len() / 2]).unwrap();
+        assert_eq!(
+            progress(&db, SnapshotPurpose::Capture, false)["status"],
+            "miss"
+        );
+        fs::write(&audit, good).unwrap();
+        assert_eq!(
+            progress(&db, SnapshotPurpose::Capture, false)["status"],
+            "hit"
+        );
         let evidence = fs::read_dir(&folder)
             .unwrap()
             .flatten()
             .map(|f| f.path())
-            .find(|p| p.extension().is_some())
+            .find(|p| {
+                p.extension()
+                    .is_some_and(|ext| ext.to_string_lossy().starts_with("capture-"))
+            })
             .unwrap();
         let saved = fs::read(&evidence).unwrap();
         fs::remove_file(&evidence).unwrap();
@@ -1149,6 +1195,10 @@ mod tests {
         db.execute_batch("UPDATE facts SET value='other' WHERE id=1")
             .unwrap();
         assert_eq!(read()["status"], "miss");
+        assert_eq!(
+            progress(&db, SnapshotPurpose::Capture, false)["status"],
+            "miss"
+        );
         let write = capture::transaction(&db).unwrap();
         write
             .execute_batch("UPDATE facts SET value='final' WHERE id=1")

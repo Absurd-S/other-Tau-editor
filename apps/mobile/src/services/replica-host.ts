@@ -779,7 +779,7 @@ export class MobileReplicaHost {
           if (!controller.signal.aborted && this.wanted && generation === this.generation) {
             if (
               this.state.phase === "syncing" &&
-              (status.phase === "idle" || status.phase === "waiting")
+              (status.phase === "idle" || status.phase === "waiting" || status.phase === "error")
             )
               this.flushPageReceipt(planning, this.background ? "suspend" : "idle");
             this.publish(status);

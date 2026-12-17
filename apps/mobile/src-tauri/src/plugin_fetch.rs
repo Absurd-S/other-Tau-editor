@@ -28,6 +28,7 @@ struct Spool {
 }
 struct Transfer {
     upload_request_id: Option<String>,
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     task: Option<work::Task>,
     spool: Mutex<Option<Spool>>,
     limit: Option<u64>,
@@ -245,6 +246,7 @@ fn open_with_timeout(
     let (activity, mut progress) = watch::channel(tokio::time::Instant::now());
     let transfer = Arc::new(Transfer {
         upload_request_id: request.upload_request_id,
+        #[cfg(any(target_os = "android", target_os = "ios", test))]
         task: request.task,
         spool: Mutex::new(None),
         limit: request.response_limit,

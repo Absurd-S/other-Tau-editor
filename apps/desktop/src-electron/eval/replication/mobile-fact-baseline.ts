@@ -3,11 +3,23 @@ import { statfsSync } from "node:fs";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { mainReplicaProtocolOptions } from "@tau/database-replication/main/storage";
 import { ReplicaStore } from "@tau/database-replication/store";
-import type { TablePolicy } from "@tau/db-schema/replication";
+import { sqlValue, type TablePolicy } from "@tau/db-schema/replication";
 import replicaSql from "@tau/db-schema/schema/main-replica.sql?raw";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 export const identity = { source: "library", actor: "mobile", epoch: "facts" };
+
+export const mixedOpening = process.env.TAU_MOBILE_MIXED_OPEN === "1";
+const mixedPolicies: Record<string, TablePolicy> = {
+  plugin_kv: { identity: "natural" },
+  walk_visits: { identity: "natural" },
+  chat_session: {
+    identity: "natural",
+    columnScopes: { session_file: "projection", message_count: "projection" },
+    columnDefaults: { session_file: sqlValue("") },
+  },
+  attachments: {},
+};
 
 export function factRules(driver: ReplicaDriver): Record<string, TablePolicy> {
   return Object.fromEntries(
@@ -17,7 +29,7 @@ export function factRules(driver: ReplicaDriver): Record<string, TablePolicy> {
         ? {}
         : name === "versions"
           ? { appendOnly: true, rowSnapshot: "immutable-physical@1" }
-          : { scope: "local" },
+          : (mixedOpening && mixedPolicies[name]) || { scope: "local" },
     ])
   );
 }
@@ -69,6 +81,17 @@ export async function buildFactBaseline(driver: ReplicaDriver, mib: number) {
     insert(i);
     // 建库不计入测量，分段将执行权交还给评测进程。
     await new Promise<void>(resolve => setImmediate(resolve));
+  }
+  if (mixedOpening) {
+    db.exec(`
+      CREATE TABLE attachments(id INTEGER PRIMARY KEY AUTOINCREMENT, note_id INTEGER NOT NULL REFERENCES notes(id), address TEXT NOT NULL);
+      CREATE INDEX attachment_note ON attachments(note_id);
+      INSERT INTO chat_session(id,scope,session_file,create_time,update_time) VALUES('bench','library','bench.jsonl',1,1);
+      WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<8000)
+        INSERT INTO attachments SELECT x,1+(x-1)%${rows},'tau-resource:'||printf('%064x',x) FROM n;
+      INSERT INTO plugin_kv SELECT 'bench',cast(id as text),json_object('id',id),1 FROM attachments;
+      INSERT INTO walk_visits SELECT 'note',id,1,1,0,1,1 FROM attachments;
+    `);
   }
   db.pragma("wal_checkpoint(TRUNCATE)");
   await new Promise<void>(resolve => setImmediate(resolve));

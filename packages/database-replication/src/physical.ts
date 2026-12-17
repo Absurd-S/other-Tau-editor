@@ -40,6 +40,7 @@ export interface IdentityBinding {
 }
 export interface PhysicalLookup {
   readonly existingOnly?: true;
+  readonly live?: (ref: RowReference) => boolean;
   row(ref: RowReference): LogicalRow | undefined;
   binding(ref: RowReference): IdentityBinding | undefined;
 }
@@ -295,6 +296,14 @@ export class PhysicalRows {
     if (value) this.byReference.set(key, value);
     return value;
   }
+  private available(ref: RowReference, allowDeleted = false): boolean {
+    if (!allowDeleted && this.lookup?.live) {
+      const current = this.byRow.get(referenceKey(ref));
+      return current ? !current.deleted : this.lookup.live(ref);
+    }
+    const row = this.knownRow(ref);
+    return !!row && (allowDeleted || !row.deleted);
+  }
   private knownRow(ref: RowReference): LogicalRow | undefined {
     const key = referenceKey(ref),
       row = this.byRow.get(key) ?? this.lookup?.row(ref);
@@ -417,17 +426,12 @@ export class PhysicalRows {
           throw new Error("存储类型载荷与引用清单不一致");
         if (
           !row.deleted &&
-          checked.some(
-            reference =>
-              reference.required &&
-              (!this.knownRow(reference.target) || this.knownRow(reference.target)?.deleted)
-          )
+          checked.some(reference => reference.required && !this.available(reference.target))
         )
           throw new Error("存储类型引用目标不可用");
       }
       const resolveJsonReference = (ref: RowReference, required: boolean): SqlValue => {
-        const target = this.knownRow(ref);
-        if ((!target || (!row.deleted && target.deleted)) && required)
+        if (!this.available(ref, row.deleted) && required)
           throw new Error("JSON 复制引用目标不可用");
         const column = replicationTable(this.profile, ref.table).primaryKey[0];
         if (!column) throw new Error("JSON 引用目标主键缺失");
@@ -467,8 +471,7 @@ export class PhysicalRows {
       this.decodedFields.set(row, fields);
       return result;
     }
-    const target = this.knownRow(value.target);
-    if ((!target || (!row.deleted && target.deleted)) && field.reference?.required !== false)
+    if (!this.available(value.target, row.deleted) && field.reference?.required !== false)
       throw new Error("复制引用目标不可用");
     const targetColumn = field.reference?.columns[index];
     if (!targetColumn) throw new Error("复制引用列缺失");

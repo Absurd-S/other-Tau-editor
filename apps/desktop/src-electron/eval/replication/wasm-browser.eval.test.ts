@@ -631,7 +631,8 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       expect(fileSnapshots.capture).toBeGreaterThan(0);
       expect(fileSnapshots.bootstrap).toBeGreaterThan(0);
       expect(fileSnapshots.receive).toBeGreaterThan(0);
-      expect(fileSnapshots.reads).toBeGreaterThan(fileSnapshots.capture + fileSnapshots.receive);
+      // 引导文件按片读，普通规划的首块和缺页都走二进制桥。
+      expect(fileSnapshots.reads).toBeGreaterThanOrEqual(actions("bootstrapStream", "commit"));
       expect(fileSnapshots.pageRequests).toBeGreaterThan(0);
       expect(fileSnapshots.activeAfterClose).toBe(0);
       const bootstrapStream = {

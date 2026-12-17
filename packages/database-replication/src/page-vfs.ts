@@ -238,6 +238,11 @@ class PageFile {
         at = start % size;
       const n = Math.min(size - at, length - done);
       const part = bytes.subarray(done, done + n);
+      if (!write && n === size && !this.slots.has(index) && start + size <= this.inherited) {
+        part.set(this.arena.original(index));
+        done += n;
+        continue;
+      }
       // OPFS 只接收独立缓冲，避免把可增长 WASM 堆传入 WebKit。
       const page = new Uint8Array(size);
       if (!write || n !== size) this.load(index, page);

@@ -121,12 +121,28 @@ pub(super) fn bind_verified_base(id: &str, stamp: &str, hashes: Arc<Vec<[u8; 32]
     };
     if lease.receive && lease.stamp == stamp {
         let _ = lease.read(id, |reader| {
-            if reader.snapshot.is_none() && reader.pages as usize == hashes.len() {
+            if reader.pages as usize == hashes.len() {
                 reader.verified_base = Some(hashes);
             }
             Ok(())
         });
     }
+}
+
+// 多次保存同一核验前缀时只复用原租约已完整读取的页摘要，独立读者也必须未见提交。
+pub(super) fn unchanged_hashes(id: &str, stamp: &str, count: u32) -> Option<Arc<Vec<[u8; 32]>>> {
+    let lease = lookup(id).ok()??;
+    if !lease.receive || lease.stamp != stamp {
+        return None;
+    }
+    lease
+        .read(id, |reader| {
+            if reader.pages != count || version(&reader.connection)? != reader.version {
+                return Err(STALE.into());
+            }
+            Ok(reader.verified_base.clone())
+        })
+        .ok()?
 }
 
 pub(super) fn unchanged_base(stamp: &str) -> bool {
@@ -141,7 +157,8 @@ pub(super) fn unchanged_base(stamp: &str) -> bool {
     candidates.iter().any(|lease| {
         lease.reader.try_lock().is_ok_and(|slot| {
             slot.as_ref().is_some_and(|r| {
-                r.verified_base.is_some()
+                r.snapshot.is_none()
+                    && r.verified_base.is_some()
                     && r.last.elapsed() < TTL
                     && version(&r.connection).ok() == Some(r.version)
             })
@@ -456,23 +473,6 @@ fn with_reader(
         return Err(INVALID.into());
     }
     lease.read(id, f)
-}
-
-pub(super) fn initial(input: &super::ReadRequest) -> Result<Option<Vec<u8>>, String> {
-    let Some(lease) = lookup(&input.id)? else {
-        return Ok(None);
-    };
-    if !owns(&lease.scope, &input.scope) || input.offset != 0 || input.length > 256 * 1024 {
-        return Err(INVALID.into());
-    }
-    lease.read(&input.id, |reader| {
-        if input.length % reader.page_size != 0 {
-            return Err(INVALID.into());
-        }
-        reader
-            .read(1, (input.length / reader.page_size) as u32)
-            .map(Some)
-    })
 }
 
 #[cfg(test)]

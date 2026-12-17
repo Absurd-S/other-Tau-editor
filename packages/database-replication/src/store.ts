@@ -131,6 +131,9 @@ import { createConstraintChangeCheck, createReplicaConstraintScope } from "./con
 import {
   assertMaterializedScope,
   auditStoredReplicaFacts,
+  auditPagePrefix,
+  readAuditPrefix,
+  type PageAudit,
   untrackedWrite,
   planFactUpdates,
   normalizedMaterializedValues,
@@ -277,10 +280,19 @@ interface PageSession {
   yieldToHost(): Promise<void>;
   scope(): string;
   onSettled?(token: string): void;
+  pageReads?(
+    driver: ReplicaDriver
+  ): { count: number; bytes: number; durationMs: number } | undefined;
   /** 只在日期仅影响派生数据时提供，租约的内存作用域仍包含当天。 */
   dailyReceiptScope?(): string;
   receipts?: {
     read(driver: ReplicaDriver, token: string, context: string): Promise<string | undefined>;
+    checkpoint?(
+      driver: ReplicaDriver,
+      token: string,
+      context: string,
+      prefix?: string
+    ): Promise<string | undefined>;
     accepted(token: string, settled: boolean, context: string): void;
     schedule(
       driver: ReplicaDriver,
@@ -637,6 +649,7 @@ export class ReplicaStore {
   #factMirror: ReplicaDriver | undefined;
   readonly #pageSession?: PageSession;
   readonly #pageScope?: string;
+  #auditSource?: { token: string; stamp: string; context: string };
   #cleanMetadataStamp?: string;
   #excluded?: ReadonlyMap<string, ReplicaRowAddress>;
   #privateCandidates?: PrivateCandidates;
@@ -3945,9 +3958,12 @@ export class ReplicaStore {
       return this.prepareOnce(false, error.adoption, false, beforeFull);
     }
   }
+  get pageContextChanged() {
+    return !!this.#pageSession && this.#pageSession.scope() !== this.#pageScope;
+  }
   private pageVerification() {
     const session = this.#pageSession;
-    if (!session || session.scope() !== this.#pageScope) return;
+    if (!session || this.pageContextChanged) return;
     const proof = pageVerifications.get(session);
     return proof?.scope === canonicalJson([this.configuration, this.profile.hash, this.#pageScope])
       ? proof
@@ -3999,16 +4015,13 @@ export class ReplicaStore {
         durationMs: Date.now() - started,
       });
     if (this.#verifiedFactsStamp && this.#factMirror) return report("memory-proof");
-    if (
-      !session.receipts ||
-      this.#verifiedFactsStamp ||
-      this.#factMirror ||
-      this.driver.db.inTransaction ||
-      session.scope() !== this.#pageScope
-    )
+    if (this.driver.db.inTransaction) return report("receipt-transaction");
+    if (this.pageContextChanged) return report("receipt-context-changed");
+    if (!session.receipts || this.#verifiedFactsStamp || this.#factMirror)
       return report("receipt-unavailable");
     const stamp = this.driver.stamp();
     const context = this.receiptContext();
+    this.#auditSource = { token, stamp, context };
     const material = await session.receipts.read(this.driver, token, context);
     session.check();
     if (
@@ -4089,6 +4102,7 @@ export class ReplicaStore {
       if (typeof data.tail === "string" && this.#lateEventPolicy)
         this.#eventWindow?.tail.restoreReceipt(data.tail);
       session.receipts.accepted(token, settled && !this.#projections.pending, context);
+      if (this.#projections.pending) report("receipt-projections-pending");
       report(settled ? "receipt-hit" : "receipt-facts");
     } catch {
       // 缓存损坏或不再适用时，仍须从原库完成物化对账。
@@ -4280,30 +4294,104 @@ export class ReplicaStore {
     if (this.driver.db.inTransaction) throw new Error("分页核验需要空闲连接");
     const stamp = this.driver.stamp();
     const started = Date.now();
-    let slice = started,
-      rowsAt = started;
-    progress?.({ stage: "verifying-facts", completed: 0 });
+    const beforeReads = session.pageReads?.(this.driver);
+    const source = this.#auditSource;
+    const revision = this.state().revision;
+    const checkpoint =
+      source?.stamp === stamp &&
+      session.scope() === this.#pageScope &&
+      source.context === this.receiptContext() &&
+      session.receipts?.checkpoint
+        ? (prefix?: string) =>
+            session.receipts?.checkpoint?.(this.driver, source.token, source.context, prefix)
+        : undefined;
+    const prefix = checkpoint && (await checkpoint());
+    session.check();
+    const resumed = readAuditPrefix(prefix, revision, this.profile);
+    if (prefix)
+      this.diagnostics.emit("plan", "summary", {
+        step: "fact-receipt",
+        role: this.#diagnosticRole,
+        reason: resumed ? "receipt-resumed" : "receipt-rejected",
+        count: resumed?.completed,
+      });
+    const audit: PageAudit = resumed ?? {
+      cursor: { keys: new Map() },
+      completed: 0,
+      counts: new Map(),
+    };
+    let slice = Date.now(),
+      rowsAt = slice,
+      savedAt = slice,
+      persistMs = 0;
+    let nextSave = savedAt + 2500;
+    let savedCount = audit.completed;
+    progress?.({ stage: "verifying-facts", completed: audit.completed });
     // 迭代器和临时证明只占用串行规划器的私有连接，原库每次取页即结束读事务。
-    let count = 0;
-    for (const rows of this.auditFacts()) {
-      count += rows;
+    let count = audit.completed;
+    for (const rows of this.auditFacts(undefined, audit)) {
+      count = audit.completed;
       if (rows) rowsAt = Date.now();
       if (count > rows && Date.now() - slice < 12) continue;
+      if (
+        checkpoint &&
+        count > savedCount &&
+        audit.cursor?.after !== undefined &&
+        (Date.now() >= nextSave || (audit.countingAt !== undefined && Date.now() - savedAt >= 1000))
+      ) {
+        const before = Date.now();
+        if (session.scope() !== this.#pageScope || stamp !== this.driver.stamp())
+          throw new Error("REPLICA_PAGES_STALE");
+        await checkpoint(
+          JSON.stringify({
+            version: String(revision),
+            after: String(audit.cursor.after),
+            completed: count,
+            counts: this.profile.tables.map(table => Number(audit.counts.get(table.name) ?? 0n)),
+          })
+        );
+        savedAt = Date.now();
+        savedCount = count;
+        persistMs += savedAt - before;
+        // 大于页摘要预算的库需要原生重读映像，按实测成本限制额外 I/O。
+        nextSave = savedAt + Math.max(2500, (savedAt - before) * 8);
+      }
       progress?.({ stage: "verifying-facts", completed: count });
       await session.yieldToHost();
       session.check();
       slice = Date.now();
     }
     session.check();
-    if (this.driver.stamp() !== stamp || !this.driver.pages?.valid())
+    if (
+      this.driver.stamp() !== stamp ||
+      !this.driver.pages?.valid() ||
+      this.pageContextChanged ||
+      this.state().revision !== revision
+    )
       throw new Error("REPLICA_PAGES_STALE");
     this.#verifiedFactsStamp = stamp;
+    this.#auditSource = undefined;
+    const afterReads = session.pageReads?.(this.driver);
+    if (beforeReads && afterReads)
+      this.diagnostics.emit("plan", "summary", {
+        step: "fact-pages",
+        role: this.#diagnosticRole,
+        count: afterReads.count - beforeReads.count,
+        bytes: afterReads.bytes - beforeReads.bytes,
+        durationMs: afterReads.durationMs - beforeReads.durationMs,
+      });
     progress?.({ stage: "verifying-facts", completed: count });
     this.diagnostics.emit("lifecycle", "prepared", {
       role: this.#diagnosticRole,
       count,
       step: "fact-audit",
       readMs: rowsAt - started,
+      persistMs,
+      validateMs: audit.foreignAt === undefined ? undefined : Date.now() - audit.foreignAt,
+      inputMs:
+        audit.countingAt === undefined || !audit.foreignAt
+          ? undefined
+          : audit.foreignAt - audit.countingAt,
       verifyMs: Date.now() - rowsAt,
       durationMs: Date.now() - started,
     });
@@ -4985,7 +5073,7 @@ export class ReplicaStore {
       throw error;
     }
   }
-  private *auditFacts(pages?: Generator<LogicalRow[]>): Generator<number> {
+  private *auditFacts(pages?: Generator<LogicalRow[]>, audit?: PageAudit): Generator<number> {
     const mirror = this.#factMirror;
     if (this.#verifiedFactsStamp === this.driver.stamp() && mirror) return;
     this.diagnostics.emit("plan", "start", { step: "fact-audit", role: this.#diagnosticRole });
@@ -4996,14 +5084,23 @@ export class ReplicaStore {
     this.#factMirror?.close();
     this.#factMirror = undefined;
     this.#projections.auditSource();
-    const local = yield* auditStoredReplicaFacts(
-      this.driver,
-      this.profile,
-      this.rowStorage,
-      this.codecs,
-      this.#localScope,
-      pages
-    );
+    const local = audit
+      ? yield* auditPagePrefix(
+          this.driver,
+          this.profile,
+          this.rowStorage,
+          this.codecs,
+          this.#localScope,
+          audit
+        )
+      : yield* auditStoredReplicaFacts(
+          this.driver,
+          this.profile,
+          this.rowStorage,
+          this.codecs,
+          this.#localScope,
+          pages
+        );
     if (this.driver.pages) {
       const excluded = new Map<string, ReplicaRowAddress>();
       for (const { table, key } of local.knownAddresses()) {
@@ -5012,6 +5109,7 @@ export class ReplicaStore {
       }
       const fork = forkFactMirror(this.driver, this.profile, excluded.values());
       try {
+        if (audit) audit.foreignAt = Date.now();
         yield* checkPageForeignKeys(fork.db, this.profile);
         this.#factMirror = fork;
         this.#excluded = excluded;
@@ -5743,6 +5841,7 @@ export class ReplicaStore {
         );
       if (!prepared.rowsChanged && !prepared.outcomesChanged && !upgrading) {
         if (this.#projections.pending) {
+          stageStart = Date.now();
           projected = this.#projections.apply([]);
           timings.projectionMs = elapsed();
           appliedTables = [...projected];
@@ -5912,6 +6011,14 @@ export class ReplicaStore {
           waiting: transition.status === "waiting" ? 1 : 0,
           conflicts: transition.status === "conflict" ? 1 : 0,
         });
+    // 冷开补验投影可能没有写入，单独报告耗时，不能将其计作一次成功安装。
+    if (this.#pageSession && result === "unchanged" && timings.projectionMs !== undefined)
+      this.diagnostics.emit("plan", "summary", {
+        step: "refresh",
+        role: this.#diagnosticRole,
+        projectionMs: timings.projectionMs,
+        durationMs: Date.now() - started,
+      });
     if (result !== "unchanged")
       this.diagnostics.emit("commit", result === "stale" ? "stale" : "installed", {
         role: this.#diagnosticRole,

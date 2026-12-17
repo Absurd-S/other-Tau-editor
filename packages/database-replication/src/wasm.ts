@@ -245,7 +245,7 @@ export class WasmReplicaRuntime {
     return this.openDatabase(image, this.storage && !image ? this.fileName() : undefined);
   }
   private openDatabase(image?: Uint8Array, name?: string, lease?: object): ReplicaDriver {
-    const database = new WasmDatabase(this, image, name);
+    const database = new WasmDatabase(this, image, name, lease ? 4096 : 8192);
     if (name) this.files.add(name);
     return new ReplicaDriver({
       // 窄适配面遵循SQL引擎现有同步连接契约，额外宿主API不在WASM开放。
@@ -300,15 +300,17 @@ class WasmDatabase {
   private readonly idleStatements = new Map<string, PreparedStatement>();
   constructor(
     private readonly runtime: WasmReplicaRuntime,
-    image?: Uint8Array,
-    name?: string
+    image: Uint8Array | undefined,
+    name: string | undefined,
+    cacheKiB: number
   ) {
     this.name = name ?? ":memory:";
     this.memory = !name;
     this.handle = name ? runtime.openHandle(name) : new runtime.sqlite.oo1.DB(":memory:", "c");
     if (name) {
       try {
-        this.handle.exec("PRAGMA cache_size=-8192;PRAGMA journal_size_limit=0");
+        // 分页分支共享 VFS 原页缓存，避免为每个私有镜像重复保留整份热页。
+        this.handle.exec(`PRAGMA cache_size=-${cacheKiB};PRAGMA journal_size_limit=0`);
       } catch (error) {
         this.handle.close();
         throw runtime.releaseFile(name) ?? error;

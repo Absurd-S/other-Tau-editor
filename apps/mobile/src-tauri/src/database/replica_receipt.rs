@@ -31,6 +31,8 @@ pub struct Request {
     pub(super) expected: String,
     pub(super) context: String,
     pub(super) save: Option<String>,
+    #[serde(default)]
+    pub(super) partial: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,6 +41,13 @@ struct Receipt {
     context: String,
     digest: String,
     material: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditPrefix {
+    through: i64,
+    prefix: String,
 }
 
 fn hex(value: digest::Digest) -> String {
@@ -51,11 +60,24 @@ fn hex(value: digest::Digest) -> String {
 }
 
 pub(crate) fn directory(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(app
+    let directory = app
         .path()
-        .app_cache_dir()
+        .app_local_data_dir()
         .map_err(|_| INVALID)?
-        .join("replica-verification"))
+        .join("replica-verification");
+    // 旧回执和页差同目录迁移，仍按原版本完整核验。缓存已回收时重新签发。
+    if !directory.exists() {
+        if let Ok(cache) = app.path().app_cache_dir() {
+            let old = cache.join("replica-verification");
+            if old.is_dir() {
+                fs::create_dir_all(directory.parent().ok_or(INVALID)?).map_err(|_| INVALID)?;
+                if fs::rename(old, &directory).is_err() && !directory.exists() {
+                    eprintln!("replica-verification: migration failed");
+                }
+            }
+        }
+    }
+    Ok(directory)
 }
 
 fn receipt_key(scope: &CaptureScope) -> Result<String, String> {
@@ -76,6 +98,39 @@ fn load(path: &Path) -> Option<Receipt> {
     (receipt.digest.len() == 64 && receipt.material.len() <= LIMIT).then_some(receipt)
 }
 
+// 强杀可能留下尚未改名的临时文件。只回收本目录的旧写入，绝不触碰已发布的回执、前缀和页差。
+fn clean_interrupted_writes(directory: &Path) {
+    static CLEAN: std::sync::Once = std::sync::Once::new();
+    CLEAN.call_once(|| {
+        let Ok(files) = fs::read_dir(directory) else {
+            return;
+        };
+        for entry in files.flatten() {
+            let path = entry.path();
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem.len() != 64 || !stem.bytes().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Some(extension) = path.extension().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if extension.len() != 36
+                || uuid::Uuid::parse_str(extension).is_err()
+                || !entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                continue;
+            }
+            if let Ok(file) = fs::File::open(&path) {
+                if file.try_lock().is_ok() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    });
+}
+
 fn save(path: &Path, receipt: &Receipt) -> Result<(), String> {
     fs::create_dir_all(path.parent().ok_or(INVALID)?).map_err(|_| INVALID)?;
     let temporary = path.with_extension(uuid::Uuid::new_v4().to_string());
@@ -88,13 +143,13 @@ fn save(path: &Path, receipt: &Receipt) -> Result<(), String> {
     }
     let mut file = options.open(&temporary).map_err(|_| INVALID)?;
     let result = (|| {
+        file.try_lock().map_err(|_| INVALID)?;
         let bytes = serde_json::to_vec(receipt).map_err(|_| INVALID)?;
         if bytes.len() > LIMIT * 2 {
             return Err(INVALID.into());
         }
         file.write_all(&bytes).map_err(|_| INVALID)?;
         file.sync_all().map_err(|_| INVALID)?;
-        drop(file);
         fs::rename(&temporary, path).map_err(|_| INVALID.to_owned())
     })();
     if result.is_err() {
@@ -133,24 +188,28 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
             owner,
             &request.scope,
             &request.id,
-            (!saving).then_some(request.expected.as_str()),
+            (!saving || request.partial).then_some(request.expected.as_str()),
         )
     };
     let capture = check()?;
+    clean_interrupted_writes(directory);
     if request.context.is_empty() || request.context.len() > 4096 {
         return Err(INVALID.into());
     }
     let key = receipt_key(&request.scope)?;
-    let path = directory.join(&key);
+    let anchor = directory.join(&key);
+    let progress = anchor.with_extension("audit");
+    let path = if request.partial { &progress } else { &anchor };
+    // 前缀使用单独的摘要域，永远不能当作已核验的事实回执。
+    let domain = if request.partial {
+        "tau-page-audit-1"
+    } else {
+        "tau-page-receipt"
+    };
     let context = hex(digest::digest(
         &SHA256,
-        &serde_json::to_vec(&(
-            "tau-page-receipt",
-            VERIFICATION_VERSION,
-            key,
-            &request.context,
-        ))
-        .map_err(|_| INVALID)?,
+        &serde_json::to_vec(&(domain, VERIFICATION_VERSION, key, &request.context))
+            .map_err(|_| INVALID)?,
     ));
     let mut receipt = match request.save {
         Some(material) if material.len() <= LIMIT => Receipt {
@@ -159,9 +218,16 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
             material,
         },
         Some(_) => return Err(INVALID.into()),
-        None => match load(&path) {
+        None => match load(path) {
             Some(receipt) if receipt.context == context => receipt,
-            _ => return Ok(json!({"status":"miss","bytes":0})),
+            Some(_) => {
+                return Ok(json!({"status":"miss","bytes":0,"reason":"receipt-context-changed"}))
+            }
+            None => {
+                return Ok(
+                    json!({"status":"miss","bytes":0,"reason":if path.exists() {"receipt-damaged"} else {"receipt-absent"}}),
+                )
+            }
         },
     };
     let active = acquire()?;
@@ -210,16 +276,61 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     {
         return Err(INVALID.into());
     }
-    let rewind = if capture {
-        let Some(rewind) = tail::Rewind::load(&tx, &path, count) else {
-            return Ok(json!({"status":"miss","bytes":0}));
+    // 上次中断时已在队列里的原件受完整映像保护。只逆推后来追加的页差，Worker 仍逆放全部原件。
+    let mut prefix = None;
+    let mut through = 0;
+    let mut rewind_queue = capture;
+    if request.partial {
+        let last: i64 = tx
+            .query_row(
+                "SELECT coalesce(max(id),0) FROM replica_capture_batches",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| INVALID)?;
+        if saving {
+            if capture != (last > 0) || receipt.material.len() > 64 * 1024 {
+                return Err(INVALID.into());
+            }
+            receipt.material = serde_json::to_string(&AuditPrefix {
+                through: last,
+                prefix: receipt.material,
+            })
+            .map_err(|_| INVALID)?;
+            rewind_queue = false;
+        } else {
+            let Ok(saved) = serde_json::from_str::<AuditPrefix>(&receipt.material) else {
+                return Ok(json!({"status":"miss","bytes":0,"reason":"receipt-damaged"}));
+            };
+            if saved.through < 0 || saved.through > last {
+                return Ok(json!({"status":"miss","bytes":0,"reason":"receipt-tail-missing"}));
+            }
+            through = saved.through;
+            prefix = Some(saved.prefix);
+            rewind_queue = last > through;
+        }
+    }
+    let rewind = if rewind_queue {
+        let Some(rewind) = tail::Rewind::load(&tx, &anchor, count, through) else {
+            return Ok(json!({"status":"miss","bytes":0,"reason":"receipt-tail-missing"}));
         };
         Some(rewind)
     } else {
         None
     };
     let mut cache = verified::VerifiedPages::new(&tx, &stamp, &receipt.context, size, count);
-    let extended = frames.and_then(|frames| cache.as_mut()?.extend(&tx, count, frames));
+    let extended = if saving {
+        cache.as_mut().and_then(|current| {
+            if let Some(hashes) = pages::unchanged_hashes(&request.id, &stamp, count) {
+                current.hashes = hashes;
+                Some(0)
+            } else {
+                current.extend(&tx, count, frames?)
+            }
+        })
+    } else {
+        None
+    };
     if let Some(current) = &mut cache {
         if extended.is_none() {
             std::sync::Arc::make_mut(&mut current.hashes).reserve_exact(count as usize);
@@ -278,7 +389,9 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
         })?;
         drop(tx);
         if !matched {
-            return Ok(json!({"status":"miss","bytes":u64::from(first-1+length)*size as u64}));
+            return Ok(
+                json!({"status":"miss","reason":"receipt-tail-mismatch","bytes":u64::from(first-1+length)*size as u64}),
+            );
         }
         first += length;
     }
@@ -296,20 +409,23 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     let bytes = extended.unwrap_or(u64::from(count) * size as u64);
     if saving {
         receipt.digest = digest;
-        save(&path, &receipt)?;
+        save(path, &receipt)?;
         if let Some(current) = cache {
-            current.publish(None);
+            current.publish(Some((&request.id, &stamp)));
         }
-        tail::activate(&reader, &path, revision);
+        tail::activate(&reader, &anchor, revision);
+        if !request.partial {
+            let _ = fs::remove_file(progress);
+        }
         Ok(json!({"status":"saved","bytes":bytes,"fullScan":extended.is_none(),"rootPages":count}))
     } else if receipt.digest == digest {
         if let Some(current) = cache {
             current.publish((!capture).then_some((&request.id, &stamp)));
         }
-        tail::activate(&reader, &path, revision);
-        Ok(json!({"status":"hit","bytes":bytes,"material":receipt.material}))
+        tail::activate(&reader, &anchor, revision);
+        Ok(json!({"status":"hit","bytes":bytes,"material":prefix.unwrap_or(receipt.material)}))
     } else {
-        Ok(json!({"status":"miss","bytes":bytes}))
+        Ok(json!({"status":"miss","bytes":bytes,"reason":"receipt-image-changed"}))
     }
 }
 

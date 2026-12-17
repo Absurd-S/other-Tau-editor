@@ -295,11 +295,13 @@ it.runIf(process.env.TAU_CAPTURE_RESOURCES === "1")(
         if (!db.open) throw new Error("fixture closed");
       };
       for (let page = 0; page < 6; page++) await sourceFiles.sync(check, 8);
-      const absent = await targetFiles.sync(check, 8);
-      expect(absent.pending).toBeGreaterThan(0);
+      // 默认按需下载。明确请求同一原件，确认缺片和坏片都不能登记本机文件。
+      const requested = records[0].reference;
+      await expect(targetFiles.transfer(requested, check, true)).resolves.toBe(false);
+      expect(await targetFiles.resolve(requested, check, false)).toBeUndefined();
       delay = false;
-      const damaged = await targetFiles.sync(check, 8);
-      expect(damaged.failed.length).toBeGreaterThan(0);
+      await expect(targetFiles.transfer(requested, check, true)).rejects.toThrow("校验失败");
+      expect(await targetFiles.resolve(requested, check, false)).toBeUndefined();
       corrupt = false;
       targetFiles = new ReplicaResourceFiles(receiver, join(directory, "receiver-files"), delayed);
       for (let page = 0; page < 6; page++) await targetFiles.sync(check, 8);

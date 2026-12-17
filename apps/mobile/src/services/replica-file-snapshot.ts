@@ -18,8 +18,10 @@ export const replicaPlanningDirectory = (scope: MobileCaptureScope) =>
 type ReceiptPort = (
   expected: string,
   context: string,
-  save?: string
+  save?: string,
+  partial?: boolean
 ) => Promise<{
+  reason?: string;
   status: "saved" | "hit" | "miss" | "stale";
   material?: string;
   bytes?: number;
@@ -27,6 +29,11 @@ type ReceiptPort = (
   rootPages?: number;
 }>;
 const receiptPorts = new WeakMap<object, ReceiptPort>();
+const reads = new WeakMap<object, { count: number; bytes: number; durationMs: number }>();
+export function pageReads(driver: ReplicaDriver) {
+  const stats = reads.get(driver.pages?.lease ?? driver);
+  return stats && { ...stats };
+}
 const pageHints = new WeakMap<WasmReplicaRuntime, { scope: string; numbers: Set<number> }>();
 
 // 只记页号，历史租约的任何字节都不能进入新快照。命中提示后按历史访问顺序合并离散读取。
@@ -52,6 +59,7 @@ function pageReadAhead(
   let lastMiss = 0,
     stride = 0,
     repeated = 0,
+    predicted = 0,
     contiguous = 0;
   const plan = () => {
     blocks.clear();
@@ -101,7 +109,10 @@ function pageReadAhead(
       const hints = blocks.has(number) ? blocks : siblings;
       const block = hints.get(number);
       // 不同表的短记录和长原件交错落页。只对反复出现的短跨度缺页合并散读。
-      const step = number - lastMiss;
+      // 命中预读的中间页不会再进入 take，下一批应从已预测的末端继续计算间隔。
+      const step =
+        predicted && number >= predicted && number - predicted < span ? stride : number - lastMiss;
+      predicted = 0;
       repeated =
         !block && lastMiss && step > span * 2 && contiguous <= span
           ? step === stride
@@ -114,9 +125,10 @@ function pageReadAhead(
       if (!block) {
         if (repeated < 2) return;
         const group: number[] = [];
-        for (let i = 0; i < 6 && group.length + span <= width; i++) {
+        for (let i = 0; i < 8 && group.length + span <= width; i++) {
           const first = number + i * step;
           if (first > pages) break;
+          predicted = first + step;
           for (let n = first; n < first + span && n <= pages; n++)
             if (n === number || !cached(n)) group.push(n);
         }
@@ -161,13 +173,13 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
   let queuedAt: number | undefined;
   type Watermark = { token: string; settled: boolean; context: string };
   let saved: Watermark | undefined;
-  let pending: (Watermark & { run: () => Promise<void> }) | undefined;
+  let pending: (Watermark & { retried?: boolean; run: () => Promise<void> }) | undefined;
   const covers = (prior: Watermark | undefined, next: Watermark) =>
     prior?.token === next.token &&
     prior.context === next.context &&
     (prior.settled || !next.settled);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let writing = false;
+  let writing: Promise<void> | undefined;
   let lastStarted: number | undefined;
   let automaticAfter = 0;
   let requested: "idle" | "suspend" | undefined;
@@ -192,26 +204,34 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
       )
     );
   };
-  async function saveLatest() {
+  function saveLatest() {
     const task = pending;
     if (!task || writing) return;
     pending = undefined;
     queuedAt = undefined;
     requested = undefined;
-    writing = true;
-    lastStarted = Date.now();
-    try {
-      await task.run();
-    } catch {
-      automaticAfter = Date.now() + 10000;
-      report("receipt-error", lastStarted);
-    } finally {
-      writing = false;
-      arm();
-    }
+    const started = Date.now();
+    lastStarted = started;
+    writing = task
+      .run()
+      .catch(error => {
+        const code = error instanceof Error ? error.message : error;
+        if (code === "REPLICA_PAGES_STALE") return report("receipt-stale", started);
+        automaticAfter = Date.now() + 10000;
+        if (!pending && !task.retried) {
+          pending = { ...task, retried: true };
+          queuedAt = Date.now();
+        }
+        report("receipt-error", started);
+      })
+      .finally(() => {
+        writing = undefined;
+        arm();
+      });
   }
   return {
-    flush(suspending: boolean) {
+    async flush(suspending: boolean) {
+      if (suspending && writing) await writing;
       // 连续推送不逐轮扫描主库，进入后台时优先提交最后一份已确认水位。
       if (
         !pending ||
@@ -222,6 +242,25 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
         return;
       if (requested !== "suspend") requested = suspending ? "suspend" : "idle";
       arm();
+      if (suspending) await writing;
+    },
+    async checkpoint(driver: ReplicaDriver, token: string, context: string, prefix?: string) {
+      const port = receiptPorts.get(driver);
+      if (!port) return;
+      const started = Date.now();
+      try {
+        const reply = await port(token, context, prefix, true);
+        if (reply.status === "hit") return reply.material;
+        if (reply.status === "saved") report("receipt-prefix", started, reply);
+        else if (reply.reason && reply.reason !== "receipt-absent")
+          report(reply.reason, started, reply);
+      } catch (error) {
+        if ((error instanceof Error ? error.message : error) === "REPLICA_PAGES_STALE") {
+          report("receipt-stale", started);
+          // 保存进度的水位过期不代表原快照失效，已固定的捕获仍可按连续尾段提交。
+          if (!prefix) throw error;
+        } else report("receipt-error", started);
+      }
     },
     async read(driver: ReplicaDriver, token: string, context: string) {
       const port = receiptPorts.get(driver);
@@ -236,6 +275,7 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
         report("receipt-error", started);
         return undefined;
       });
+      if (reply?.status === "miss" && reply.reason) report(reply.reason, started, reply);
       if (reply?.status === "hit" && typeof reply.material === "string") {
         return reply.material;
       }
@@ -346,31 +386,13 @@ export async function openMobileReplicaFileSnapshot(
     )
       throw new Error("REPLICA_PAGES_INVALID");
     const length = Math.min(256 * 1024, pages * pageSize);
-    const part = await trackLibraryRequest(
-      transport<{ offset: number; bytes: string }>("replica_snapshot_read", {
-        payload: { scope: frozen, id, offset: 0, length },
-      }),
-      "replica_snapshot_read"
-    );
-    check();
-    if (
-      part?.offset !== 0 ||
-      typeof part.bytes !== "string" ||
-      part.bytes.length !== Math.ceil(length / 3) * 4
-    )
-      throw new Error("REPLICA_PAGES_INVALID");
-    const initial = Buffer.from(part.bytes, "base64");
-    if (initial.length !== length) throw new Error("REPLICA_PAGES_INVALID");
     file = await overlay(purpose);
     check();
     let stale = false;
+    const usage = { count: 0, bytes: 0, durationMs: 0 };
     const hints = lease.scatter ? pageReadAhead(runtime, frozen, pageSize, pages) : undefined;
     const read = (first: number, count: number, scatter?: readonly number[]) => {
       if (stale || closed) throw new Error("REPLICA_PAGES_STALE");
-      if (!scatter && count && (first + count - 1) * pageSize <= length)
-        return new Uint8Array(
-          initial.subarray((first - 1) * pageSize, (first + count - 1) * pageSize)
-        );
       const xhr = new XMLHttpRequest();
       xhr.open("GET", url, false);
       xhr.responseType = "arraybuffer";
@@ -379,10 +401,15 @@ export async function openMobileReplicaFileSnapshot(
         "x-tau-pages",
         JSON.stringify(scatter ? [id, scatter] : [id, first, count])
       );
+      const started = performance.now();
       try {
         xhr.send();
+        usage.bytes += xhr.response?.byteLength ?? 0;
       } catch (cause) {
         throw new Error("REPLICA_PAGES_IO", { cause });
+      } finally {
+        usage.count++;
+        usage.durationMs += performance.now() - started;
       }
       if (xhr.status === 409) stale = true;
       if (xhr.status === 400) throw new Error("REPLICA_PAGES_INVALID");
@@ -399,11 +426,17 @@ export async function openMobileReplicaFileSnapshot(
         throw new Error(stale ? "REPLICA_PAGES_STALE" : "REPLICA_PAGES_IO");
       return new Uint8Array(xhr.response);
     };
+    // 首块也走工作线程的二进制页桥，文件快照的分片仍由宿主按原协议读取。
+    const initial = read(1, length / pageSize);
     const driver = runtime.openPages(
       {
         pageSize,
         pages,
-        read,
+        read(first, count) {
+          if (count && (first + count - 1) * pageSize <= length)
+            return initial.slice((first - 1) * pageSize, (first + count - 1) * pageSize);
+          return read(first, count);
+        },
         accessed: hints?.accessed,
         readAhead(number, cached) {
           const numbers = hints?.take(number, cached);
@@ -423,8 +456,9 @@ export async function openMobileReplicaFileSnapshot(
       },
       file
     );
+    reads.set(driver.pages?.lease ?? driver, usage);
     if (lease.receipt) {
-      const port: ReceiptPort = async (expected, context, save) => {
+      const port: ReceiptPort = async (expected, context, save, partial) => {
         check();
         const run = (id: string) => {
           const command = "replica_snapshot_receipt";
@@ -435,16 +469,17 @@ export async function openMobileReplicaFileSnapshot(
                 id,
                 expected,
                 context,
-                save: save && hints ? hints.include(save) : save,
+                partial,
+                save: save && hints && !partial ? hints.include(save) : save,
               },
             }),
             command
           );
         };
-        if (save === undefined || (purpose === "receive" && !closed)) {
+        if (partial || save === undefined || (purpose === "receive" && !closed)) {
           if (closed) throw new Error("REPLICA_PAGES_STALE");
           const reply = await run(id);
-          if (reply.status === "hit" && typeof reply.material === "string")
+          if (!partial && reply.status === "hit" && typeof reply.material === "string")
             hints?.restore(reply.material);
           return reply;
         }
