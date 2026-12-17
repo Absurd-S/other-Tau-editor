@@ -636,20 +636,24 @@ pub(crate) fn start(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn prepare_content_history(
+pub async fn prepare_content_history(
     app: AppHandle,
     payload: HistoryPreparationPayload,
 ) -> Result<HistoryPreparationResult, String> {
-    let _lock = crate::collaboration::CACHE_WRITE_LOCK
-        .lock()
-        .map_err(|_| "缓存保存锁不可用")?;
-    let cache = crate::collaboration::session_store(&app)?;
-    let path = cache.path().ok_or("历史缓存路径缺失")?.to_owned();
-    let mut db = crate::database::open_active_database(&app)?;
-    if db.database_name() != payload.expected_database_name {
-        return Err("DATABASE_REPLACED: 历史资料库已切换".into());
-    }
-    prepare(&mut db, Path::new(&path), &payload)
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::collaboration::CACHE_WRITE_LOCK
+            .lock()
+            .map_err(|_| "缓存保存锁不可用")?;
+        let cache = crate::collaboration::session_store(&app)?;
+        let path = cache.path().ok_or("历史缓存路径缺失")?.to_owned();
+        let mut db = crate::database::open_active_database(&app)?;
+        if db.database_name() != payload.expected_database_name {
+            return Err("DATABASE_REPLACED: 历史资料库已切换".into());
+        }
+        prepare(&mut db, Path::new(&path), &payload)
+    })
+    .await
+    .map_err(|_| "CONTENT_PREPARATION_FAILED: 历史准备任务中断".to_owned())?
 }
 
 #[cfg(test)]

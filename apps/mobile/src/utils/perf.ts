@@ -63,3 +63,31 @@ export function initPerfObservers(): void {
     // WebView 不支持 longtask entry 时静默跳过
   }
 }
+
+/** 只汇总后台准备期间重叠的长任务，不能据此判断阻塞来自哪个任务。 */
+export function observePreparationTasks() {
+  if (
+    typeof PerformanceObserver !== "function" ||
+    !PerformanceObserver.supportedEntryTypes?.includes("longtask")
+  )
+    return;
+  let count = 0;
+  let maxMs = 0;
+  const collect = (entries: PerformanceEntry[]) => {
+    for (const entry of entries) {
+      count++;
+      maxMs = Math.max(maxMs, Math.round(entry.duration));
+    }
+  };
+  const observer = new PerformanceObserver(list => collect(list.getEntries()));
+  try {
+    observer.observe({ entryTypes: ["longtask"] });
+  } catch {
+    return;
+  }
+  return () => {
+    collect(observer.takeRecords());
+    observer.disconnect();
+    if (count) console.info("[local-content] 准备期间主线程长任务", { count, maxMs });
+  };
+}

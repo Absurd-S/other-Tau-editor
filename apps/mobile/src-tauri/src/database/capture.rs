@@ -598,17 +598,21 @@ impl CapturedTransaction<'_> {
         }
         Ok(())
     }
-    #[cfg(test)]
     pub fn rollback(self) -> rusqlite::Result<()> {
         let Self {
             database,
             transaction,
             capture,
-            ..
+            mut diagnostic,
         } = self;
         let rollback = capture.as_ref().map(|capture| capture.observation.clone());
         drop(capture);
-        transaction.rollback()?;
+        let result = transaction.rollback();
+        // 主动放弃未就绪的候选是正常等待，回滚本身失败仍需报告。
+        if let Some(diagnostic) = diagnostic.as_mut() {
+            diagnostic.finish(&result);
+        }
+        result?;
         if let Some(rollback) = rollback {
             rollback.rolled_back(database);
         }

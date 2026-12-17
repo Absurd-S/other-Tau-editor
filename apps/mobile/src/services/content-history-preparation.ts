@@ -2,6 +2,8 @@ import * as Y from "yjs";
 import { base64ToBytes, readDocumentIdentity, validateNodeDocument } from "@tau/collaboration";
 import {
   prepareHistoryResources,
+  type HistoryCalculator,
+  type HistoryResourceMetrics,
   type HistoryResourceCandidate,
   type ScopedHistoryResourceCommit,
   type HistoryResourceScope,
@@ -36,6 +38,17 @@ export interface HistoryPreparationHead {
   revision?: string | null;
   stateHash?: string | null;
 }
+export interface SavedHistoryHead extends HistoryPreparationHead {
+  documentId: string;
+  librarySourceId: string;
+  revision: string;
+  stateHash: string;
+  resourceTarget: string | null;
+  resourceArrived: boolean;
+}
+
+export type HistoryPreparationMode = "complete" | "archive" | "resources";
+
 export interface HistoryPreparationState {
   state: string;
   hash: string;
@@ -61,6 +74,13 @@ export interface PreparationTrace {
     | "history-resources"
     | "confirm-cache";
   documentHash?: string;
+  durationMs?: number;
+  readMs?: number;
+  cacheMs?: number;
+  checkpointMs?: number;
+  prefixMs?: number;
+  archiveMs?: number;
+  resources?: HistoryResourceMetrics;
 }
 
 export interface ContentHistoryPreparationResult {
@@ -80,11 +100,13 @@ export async function prepareContentHistoryWithAccess(
     readState(): Promise<HistoryPreparationState | null>;
     readCache(id: string): Promise<CachePrefix | null>;
     prepare(payload: ContentHistoryPreparationPayload): Promise<ContentHistoryPreparationResult>;
+    calculate?: HistoryCalculator;
     readResources(scope: HistoryResourceScope): Promise<HistoryResourceCandidate>;
     commitResources(payload: ScopedHistoryResourceCommit): Promise<unknown>;
     check(): void;
   },
-  trace?: PreparationTrace
+  trace?: PreparationTrace,
+  mode: HistoryPreparationMode = "complete"
 ): Promise<ContentHistoryPreparationResult> {
   access.check();
   if (!detail.documentId || !detail.librarySourceId || !detail.revision || !detail.stateHash)
@@ -97,24 +119,34 @@ export async function prepareContentHistoryWithAccess(
     expectedSourceId: detail.librarySourceId,
     expectedDocumentId: detail.documentId,
   };
-  const expectedRevision = detail.revision,
-    expectedStateHash = detail.stateHash;
-  if (trace) trace.step = "history-prefix";
-  const cachePrefix = await prepareHistoryCachePrefix(detail, context, access);
-  access.check();
-  if (trace) trace.step = "history-archive";
-  const result = await access.prepare({
-    ...scope,
-    expectedRevision,
-    expectedStateHash,
-    cachePrefix,
-  });
-  access.check();
-  if (!result.prepared) return result;
-  if (trace) trace.step = "history-resources";
+  if (mode !== "resources") {
+    if (trace) trace.step = "history-prefix";
+    const started = performance.now();
+    const cachePrefix = await prepareHistoryCachePrefix(detail, context, access);
+    const archivedAt = performance.now();
+    if (trace) trace.prefixMs = Math.round(archivedAt - started);
+    access.check();
+    if (trace) trace.step = "history-archive";
+    const result = await access.prepare({
+      ...scope,
+      expectedRevision: detail.revision,
+      expectedStateHash: detail.stateHash,
+      cachePrefix,
+    });
+    access.check();
+    if (trace) trace.archiveMs = Math.round(performance.now() - archivedAt);
+    // 后台由持久缺口单独驱动清单准备，首次配对必须等清单齐备。
+    if (!result.prepared || mode === "archive") return result;
+  }
+  if (trace) {
+    trace.step = "history-resources";
+    trace.resources = { versions: 0, bytes: 0, readMs: 0, replayMs: 0, commitMs: 0 };
+  }
   const resourceScope = (includeBaseline?: boolean) =>
     includeBaseline ? { ...scope, includeBaseline } : scope;
   const ready = await prepareHistoryResources({
+    calculate: access.calculate,
+    metrics: trace?.resources,
     read: includeBaseline => access.readResources(resourceScope(includeBaseline)),
     commit: (value, includeBaseline) =>
       access
@@ -123,7 +155,7 @@ export async function prepareContentHistoryWithAccess(
     check: () => access.check(),
   });
   access.check();
-  return ready ? result : { phase: "pending", prepared: false };
+  return ready ? { phase: "prepared", prepared: true } : { phase: "pending", prepared: false };
 }
 
 /** 完整编码包含删除信息；只有主库覆盖本轮耐久缓存才提交准确前缀。 */

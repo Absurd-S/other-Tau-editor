@@ -63,6 +63,8 @@ pub struct HistoryResourceCandidate {
     pub phase: &'static str,
     pub ready: bool,
     pub chain: Vec<HistoryResourceVersion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -118,7 +120,10 @@ fn read_version(db: &Connection, id: &str) -> Result<HistoryResourceVersion, Str
     let (mut version, state, codec) = db.query_row("SELECT id,document_id,version_key,previous_id,target_id,checkpoint,metadata,state,retired,payload_codec FROM content_history_versions WHERE id=?1",[id],|row| {
         let state: Option<Vec<u8>> = row.get(7)?;
         Ok((HistoryResourceVersion { id:row.get(0)?,document_id:row.get(1)?,version_key:row.get(2)?,previous_id:row.get(3)?,target_id:row.get(4)?,checkpoint:row.get(5)?,metadata:row.get(6)?,state:None,retired:row.get(8)?,state_length:0 }, state, row.get::<_, String>(9)?))
-    }).map_err(|e|format!("CONTENT_HISTORY_CONFLICT: 原历史版本缺失: {e}"))?;
+    }).map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => "HISTORY_DEPENDENCY_MISSING: 原历史版本缺失".to_owned(),
+        _ => e.to_string(),
+    })?;
     if let Some(state) = state {
         let raw = crate::history_payload::decode(&codec, &state)?;
         version.state_length = raw.len();
@@ -153,7 +158,7 @@ fn chain(
             || !seen.insert(current.id.clone())
             || current.state.is_none()
         {
-            return Err("CONTENT_HISTORY_CONFLICT: 历史链不完整或循环，原材料保留".into());
+            return Err("HISTORY_DEPENDENCY_MISSING: 历史链不完整或循环，原材料保留".into());
         }
         total += current.state_length;
         if total > 64 * 1024 * 1024 || result.len() >= 8192 {
@@ -171,7 +176,7 @@ fn chain(
         }
         current = read_version(
             db,
-            &previous.ok_or("CONTENT_HISTORY_CONFLICT: 原历史缺少检查点")?,
+            &previous.ok_or("HISTORY_DEPENDENCY_MISSING: 原历史缺少检查点")?,
         )?;
     }
     result.reverse();
@@ -188,6 +193,7 @@ pub(crate) fn version_candidate(
         phase: "pending",
         ready: false,
         chain: chain(db, id, request)?,
+        resource_target: None,
     })
 }
 
@@ -260,6 +266,30 @@ pub(crate) fn verify_basis(db: &Connection, request: &HistoryResourceCommit) -> 
     Ok(())
 }
 
+// 同一版本可在本机退役并裁剪载荷，分页和回放必须使用同一等待依据。
+pub(crate) fn next_resource_target(
+    db: &Connection,
+    document: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    db.query_row(
+        "SELECT v.id,v.retired,v.state IS NULL FROM content_history_versions v
+         LEFT JOIN content_history_resources r ON r.version_id=v.id
+         WHERE v.document_id=?1 AND r.version_id IS NULL
+           AND (json_extract(v.metadata,'$.kind')!='edit' OR json_extract(v.metadata,'$.sealed')=1)
+         ORDER BY v.sequence,v.id LIMIT 1",
+        [document],
+        |row| {
+            let id: String = row.get(0)?;
+            let retired: bool = row.get(1)?;
+            let empty: bool = row.get(2)?;
+            let stamp =
+                crate::chunked_sync::hash(json!([id, retired, empty]).to_string().as_bytes());
+            Ok((id, stamp))
+        },
+    )
+    .optional()
+}
+
 pub(crate) fn read_candidate(
     db: &mut Connection,
     request: &HistoryResourceScope,
@@ -274,14 +304,21 @@ pub(crate) fn read_candidate(
             phase: "migration-required",
             ready: false,
             chain: vec![],
+            resource_target: None,
         });
     }
-    let id: Option<String> = tx.query_row("SELECT v.id FROM content_history_versions v LEFT JOIN content_history_resources r ON r.version_id=v.id WHERE v.document_id=?1 AND r.version_id IS NULL AND (json_extract(v.metadata,'$.kind')!='edit' OR json_extract(v.metadata,'$.sealed')=1) ORDER BY v.sequence,v.id LIMIT 1",[&request.expected_document_id],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
-    if let Some(id) = id {
+    if let Some((id, target)) =
+        next_resource_target(&tx, &request.expected_document_id).map_err(|e| e.to_string())?
+    {
+        let versions = chain(&tx, &id, request).map_err(|error| {
+            // 读取后续版本也可能在返回候选前失败。
+            format!("{error} [target={target}]")
+        })?;
         return Ok(HistoryResourceCandidate {
             phase: "pending",
             ready: false,
-            chain: chain(&tx, &id, request)?,
+            chain: versions,
+            resource_target: Some(target),
         });
     }
     let missing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM content_history_versions v LEFT JOIN content_history_resources r ON r.version_id=v.id WHERE v.document_id=?1 AND r.version_id IS NULL)",[&request.expected_document_id],|row|row.get(0)).map_err(|e|e.to_string())?;
@@ -289,6 +326,7 @@ pub(crate) fn read_candidate(
         phase: if missing { "pending" } else { "prepared" },
         ready: !missing,
         chain: vec![],
+        resource_target: None,
     })
 }
 
@@ -351,7 +389,10 @@ pub(crate) fn commit(db: &mut Connection, request: &HistoryResourceCommit) -> Re
             )
             .map_err(|e| e.to_string())?
         {
-            return Err("CONTENT_HISTORY_PENDING: 资源清单缺失，原历史保留".into());
+            tx.rollback().map_err(|e| e.to_string())?;
+            return Err(format!(
+                "CONTENT_HISTORY_PENDING:{id}: 资源清单缺失，原历史保留"
+            ));
         }
     }
     let saved: Option<String> = tx
@@ -379,27 +420,35 @@ pub(crate) fn commit(db: &mut Connection, request: &HistoryResourceCommit) -> Re
 }
 
 #[tauri::command]
-pub fn read_content_history_resources(
+pub async fn read_content_history_resources(
     app: AppHandle,
     payload: HistoryResourceScope,
 ) -> Result<HistoryResourceCandidate, String> {
-    let mut db = crate::database::open_active_database(&app)?;
-    if db.database_name() != payload.expected_database_name {
-        return Err("DATABASE_REPLACED: 历史资源资料库已切换".into());
-    }
-    read_candidate(&mut db, &payload)
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = crate::database::open_active_database(&app)?;
+        if db.database_name() != payload.expected_database_name {
+            return Err("DATABASE_REPLACED: 历史资源资料库已切换".into());
+        }
+        read_candidate(&mut db, &payload)
+    })
+    .await
+    .map_err(|_| "CONTENT_PREPARATION_FAILED: 历史准备任务中断".to_owned())?
 }
 
 #[tauri::command]
-pub fn commit_content_history_resources(
+pub async fn commit_content_history_resources(
     app: AppHandle,
     payload: HistoryResourceCommit,
 ) -> Result<(), String> {
-    let mut db = crate::database::open_active_database(&app)?;
-    if db.database_name() != payload.scope.expected_database_name {
-        return Err("DATABASE_REPLACED: 历史资源资料库已切换".into());
-    }
-    commit(&mut db, &payload)
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = crate::database::open_active_database(&app)?;
+        if db.database_name() != payload.scope.expected_database_name {
+            return Err("DATABASE_REPLACED: 历史资源资料库已切换".into());
+        }
+        commit(&mut db, &payload)
+    })
+    .await
+    .map_err(|_| "CONTENT_PREPARATION_FAILED: 历史准备任务中断".to_owned())?
 }
 
 #[cfg(test)]

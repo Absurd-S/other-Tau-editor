@@ -24,6 +24,10 @@ import { LocalDatabaseBackground } from "../../app/LocalDatabaseBackground";
 import { writeFileSync } from "node:fs";
 import {
   prepareHistoryCachePrefix,
+  prepareContentHistoryWithAccess,
+  type HistoryPreparationMode,
+  type HistoryPreparationHead,
+  type PreparationTrace,
   type ContentCacheReceipt,
 } from "../content-history-preparation";
 
@@ -673,6 +677,315 @@ it("未确认的历史不会每轮空转，新编辑能唤醒原正文", async (
   worker.changed(7);
   expect(await worker.flush(context)).toMatchObject([{ contentId: 7, pending: false }]);
   expect(await worker.flush(context)).toEqual([]);
+});
+
+function archivedVersions(doc: Y.Doc, versions: string[], missing?: string) {
+  const committed: string[] = [];
+  const original = bytesToBase64(Y.encodeStateAsUpdate(doc));
+  io.history.mockImplementation(
+    async (
+      _context: unknown,
+      detail: HistoryPreparationHead,
+      trace: PreparationTrace,
+      mode: HistoryPreparationMode,
+      check: () => void
+    ) =>
+      prepareContentHistoryWithAccess(
+        detail,
+        context,
+        {
+          check,
+          readCache: async () => null,
+          readState: async () => null,
+          prepare: async () => ({ phase: "prepared", prepared: true }),
+          readResources: async () => {
+            const target = versions[committed.length];
+            if (!target) return { phase: "prepared", ready: true, chain: [] };
+            return {
+              phase: "pending",
+              ready: false,
+              resourceTarget: target,
+              chain: [
+                {
+                  id: target,
+                  document_id: required(detail.documentId),
+                  version_key: target,
+                  previous_id: null,
+                  target_id: null,
+                  checkpoint: 1,
+                  metadata: '{"kind":"baseline"}',
+                  retired: 0,
+                  state: original,
+                },
+              ],
+            };
+          },
+          commitResources: async value => {
+            if (value.versionId === missing)
+              throw new Error(`CONTENT_HISTORY_PENDING:${"b".repeat(64)}: unavailable`);
+            committed.push(value.versionId);
+          },
+        },
+        trace,
+        mode
+      )
+  );
+  return committed;
+}
+
+it.each(["刚编辑", "旧恢复项仍待处理"])(
+  "%s 时当轮补齐已归档版本，不依赖下一次全库扫描",
+  async reason => {
+    const { head, doc } = await fixture();
+    const committed = archivedVersions(doc, ["A"]);
+    const worker = new LocalContentPreparation();
+    io.page.mockResolvedValue({
+      contentIds: [7],
+      history: [{ ...head, resourceTarget: "A" }],
+      after: 7,
+      hasMore: false,
+    });
+    if (reason === "刚编辑") worker.changed(7);
+    else {
+      const id = cache(doc, head);
+      io.recoveryPage.mockResolvedValue({
+        entries: [cacheEntry(id)],
+        after: "original",
+        hasMore: false,
+      });
+    }
+    await worker.flush(context);
+    await worker.flush(context, undefined, () => true);
+    expect(committed).toEqual(["A"]);
+    expect(worker.hasChanges).toBe(false);
+  }
+);
+
+it("未完成的编辑和持续待处理的恢复项不阻塞已封口的历史", async () => {
+  const { head, doc } = await fixture();
+  const committed = archivedVersions(doc, ["A"]);
+  const id = cache(doc, head);
+  io.page.mockResolvedValue({
+    contentIds: [7],
+    history: [{ ...head, resourceTarget: "A" }],
+    after: 7,
+    hasMore: false,
+  });
+  io.recoveryPage.mockResolvedValue({
+    entries: [cacheEntry(id)],
+    after: "original",
+    hasMore: false,
+  });
+  cleanup.push(
+    registerContentWriter("source", required(head.documentId), {
+      flush: async () => false,
+      clean: () => false,
+    })
+  );
+  const worker = new LocalContentPreparation();
+  expect(await worker.flush(context)).toMatchObject([{ contentId: 7, pending: true }]);
+  expect(committed).toEqual(["A"]);
+  expect(required(io.caches.get(id)).metadata.pending).toBe(true);
+});
+
+it("清单缺件不重复保存已确认的缓存，到件后只续做这篇清单", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { head, doc } = await fixture();
+  const worker = new LocalContentPreparation();
+  const id = cache(doc, head);
+  const saved = { ...head, resourceTarget: "A", resourceArrived: false };
+  io.page.mockImplementation(async (_context, options) => {
+    if (options.resourceContentIds) expect(options.resourceContentIds).toEqual([7]);
+    return { contentIds: [7], history: [saved], after: 7, hasMore: false };
+  });
+  io.cachePage.mockResolvedValue({ entries: [cacheEntry(id)], after: id, hasMore: false });
+  let saves = 0;
+  io.beforeSave = () => {
+    saves++;
+  };
+  archivedVersions(doc, ["A"], "A");
+  worker.changed(7);
+  expect(await worker.flush(context)).toMatchObject([
+    { contentId: 7, status: "failed", retryMs: null },
+  ]);
+  expect(required(io.caches.get(id)).metadata.pending).toBe(false);
+  const committed = archivedVersions(doc, ["A"]);
+  vi.setSystemTime(Date.now() + 5000);
+  expect(await worker.flush(context, undefined, () => true)).toEqual([]);
+  saved.resourceArrived = true;
+  vi.setSystemTime(Date.now() + 5000);
+  await worker.flush(context, undefined, () => true);
+  expect(committed).toEqual(["A"]);
+  expect(saves).toBe(1);
+  expect(worker.hasChanges).toBe(false);
+});
+
+it("普通扫描先发现到件，回放中切后台仍保留本轮定向续做", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { head, doc } = await fixture();
+  const worker = new LocalContentPreparation();
+  const saved = { ...head, resourceTarget: "A", resourceArrived: false };
+  let hidden = false;
+  io.page.mockImplementation(async (_context, options) => {
+    if (hidden) expect(options.resourceContentIds).toEqual([7]);
+    return { contentIds: [7], history: [saved], after: 7, hasMore: false };
+  });
+  archivedVersions(doc, ["A"], "A");
+  worker.changed(7);
+  await worker.flush(context);
+  saved.resourceArrived = true;
+  io.history.mockImplementationOnce(async () => {
+    hidden = true;
+    throw new Error("CONTENT_SESSION_CHANGED");
+  });
+  await expect(worker.flush(context, undefined, () => hidden)).rejects.toThrow(
+    "CONTENT_SESSION_CHANGED"
+  );
+  expect(worker.hasChanges).toBe(true);
+  const committed = archivedVersions(doc, ["A"]);
+  vi.setSystemTime(Date.now() + 5000);
+  await worker.flush(context, undefined, () => hidden);
+  expect(committed).toEqual(["A"]);
+  expect(worker.hasChanges).toBe(false);
+});
+
+it("多批清单切后台后按已保存的正文续做，不再次冲刷编辑器", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { head, doc } = await fixture();
+  const versions = Array.from({ length: 10 }, (_, i) => String(i));
+  const committed = archivedVersions(doc, versions);
+  let flushes = 0;
+  cleanup.push(
+    registerContentWriter("source", required(head.documentId), {
+      flush: async () => {
+        flushes++;
+        return true;
+      },
+      clean: () => true,
+    })
+  );
+  io.page.mockImplementation(async () => ({
+    contentIds: [7],
+    history: [{ ...head, resourceTarget: versions[committed.length] }],
+    after: 7,
+    hasMore: false,
+  }));
+  const worker = new LocalContentPreparation();
+  worker.changed(7);
+  await worker.flush(context);
+  for (let i = 0; i < versions.length && worker.hasChanges; i++) {
+    vi.setSystemTime(Date.now() + 60000);
+    await worker.flush(context, undefined, () => true);
+  }
+  expect(committed).toEqual(versions);
+  expect(flushes).toBe(1);
+  expect(worker.hasChanges).toBe(false);
+});
+
+it("同一轮提交前一版后缺资源的版本保持等待，不再回放", async () => {
+  const { head, doc } = await fixture();
+  const committed = archivedVersions(doc, ["A", "B"], "B");
+  const worker = new LocalContentPreparation();
+  const saved = { ...head, resourceTarget: "A", resourceArrived: false };
+  io.page.mockResolvedValue({ contentIds: [7], history: [saved], after: 7, hasMore: false });
+  expect(await worker.flush(context)).toMatchObject([{ status: "failed", retryMs: null }]);
+  expect(committed).toEqual(["A"]);
+  saved.resourceTarget = "B";
+  expect(await worker.flush(context)).toEqual([]);
+});
+
+it("跨越单次查询预算的缺资源队列只重试已到齐的正文", async () => {
+  const { head } = await fixture();
+  const documents = Array.from({ length: 257 }, (_, i) => ({
+    ...head,
+    contentId: i + 1,
+    documentId: "doc-" + i,
+    resourceTarget: "version-" + i,
+  }));
+  const ready = new Set<number>();
+  io.page.mockImplementation(async (_context, { after, limit, waitingResources }) => {
+    const page = documents.slice(after, after + limit);
+    return {
+      contentIds: page.map(item => item.contentId),
+      history: page.map(item => ({
+        ...item,
+        resourceArrived:
+          ready.has(item.contentId) && waitingResources[item.contentId] === "a".repeat(64),
+      })),
+      after: after + page.length,
+      hasMore: after + page.length < documents.length,
+    };
+  });
+  io.history.mockImplementation(async (_context, head, trace) => {
+    if (ready.has(head.contentId)) return { phase: "prepared", prepared: true };
+    trace.resources = { stage: "commit" };
+    throw new Error(`CONTENT_HISTORY_PENDING:${"a".repeat(64)}: unavailable`);
+  });
+  const worker = new LocalContentPreparation();
+  const sweep = async () => {
+    const results = [];
+    for (let after = 0; after < documents.length; after += 4)
+      results.push(...(await worker.flush(context)));
+    return results;
+  };
+  expect((await sweep()).map(item => item.contentId)).toEqual(
+    documents.map(item => item.contentId)
+  );
+  ready.add(documents.length);
+  expect(await sweep()).toMatchObject([{ contentId: documents.length, status: "prepared" }]);
+});
+
+it("历史原件无法回放时只等待该版本，新输入和其他正文仍能保存", async () => {
+  const { doc, head } = await fixture(7);
+  await fixture(8, true);
+  const saved = { ...head, resourceTarget: "version" };
+  io.page
+    .mockResolvedValueOnce({ contentIds: [7, 8], history: [saved], after: 8, hasMore: false })
+    .mockResolvedValue({ contentIds: [7], history: [saved], after: 7, hasMore: false });
+  io.history.mockRejectedValueOnce(new Error("HISTORY_IDENTITY_MISMATCH"));
+  const worker = new LocalContentPreparation();
+  expect(await worker.flush(context)).toMatchObject([
+    { contentId: 7, status: "failed", retryMs: null },
+    { contentId: 8, status: "prepared" },
+  ]);
+  expect((await native.load(8)).stateIntent).toBeNull();
+  worker.historyChanged(["cards"]);
+  expect(await worker.flush(context)).toEqual([]);
+  worker.historyChanged(["content_history_versions"]);
+  io.history.mockRejectedValueOnce(new Error("HISTORY_REPLAY_INVALID"));
+  expect(await worker.flush(context)).toMatchObject([{ contentId: 7, retryMs: null }]);
+
+  const tree = new NodeTree(doc);
+  tree.insertText("p", 0, "新输入", {});
+  tree.dispose();
+  const id = cache(doc, head);
+  io.cachePage.mockResolvedValue({ entries: [cacheEntry(id)], after: id, hasMore: false });
+  await worker.flush(context);
+  expect((await savedText()).text).toBe("新输入原文");
+  expect(required(io.caches.get(id)).metadata.pending).toBe(false);
+});
+
+it("缺资源清单时只在对应资源到齐后继续，同一正文的新历史不沿用旧等待", async () => {
+  const { head } = await fixture();
+  const saved = { ...head, resourceTarget: "A", resourceArrived: false };
+  io.page.mockResolvedValue({ contentIds: [7], history: [saved], after: 7, hasMore: false });
+  const missing = "b".repeat(64);
+  const fail = (_context: unknown, _head: unknown, trace: { resources?: { stage: string } }) => {
+    trace.resources = { stage: "commit" };
+    throw new Error(`CONTENT_HISTORY_PENDING:${missing}: unavailable`);
+  };
+  io.history.mockImplementationOnce(fail).mockImplementationOnce(fail);
+  const worker = new LocalContentPreparation();
+  const initial = await worker.flush(context);
+  expect(initial).toMatchObject([{ status: "failed", retryMs: null }]);
+  expect(JSON.stringify(initial)).not.toContain(missing);
+  worker.historyChanged(["resource_blobs"]);
+  expect(await worker.flush(context)).toEqual([]);
+  saved.resourceArrived = true;
+  expect(await worker.flush(context)).toMatchObject([{ status: "failed", retryMs: null }]);
+  saved.resourceArrived = false;
+  saved.resourceTarget = "B";
+  expect(await worker.flush(context)).toMatchObject([{ status: "prepared", pending: false }]);
 });
 
 it("单篇损坏不阻断后续项，停止批次不消费尚未提交的意图", async () => {

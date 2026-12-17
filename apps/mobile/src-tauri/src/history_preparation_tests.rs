@@ -561,6 +561,14 @@ fn history_diagnostics_distinguish_wait_failure_and_recovery_without_private_dat
     assert!(!f.run().prepared);
     f.cache.execute("DELETE FROM document_drafts", []).unwrap();
     assert!(!f.run().prepared);
+    let waiting =
+        crate::database::replica_exchange::diagnostic_query(&f.db, "generation", "SELECT 1 AS ok")
+            .unwrap();
+    assert!(waiting["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["action"] != "rollback" && e.get("errorCode").is_none()));
     f.receipt();
     f.db.execute_batch("CREATE TEMP TRIGGER fail_history BEFORE INSERT ON main.content_document_history_receipts BEGIN SELECT RAISE(ABORT,'private fault');END").unwrap();
     assert!(prepare(&mut f.db, &f.directory.join("cache.db"), &f.request).is_err());

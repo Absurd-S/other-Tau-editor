@@ -24,7 +24,10 @@ import { matchingInputDrafts, nodeRetentions } from "../features/collaboration/c
 import { mapNodeResources } from "@tau/db-schema/content-resources";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 
-export function localContentCacheId(source: ContentDetailResponse, context: ContentWriteContext) {
+export function localContentCacheId(
+  source: Pick<ContentDetailResponse, "librarySourceId" | "documentId">,
+  context: ContentWriteContext
+) {
   if (!source.librarySourceId || !source.documentId) throw new Error("正文来源身份尚未建立");
   return `local:${source.librarySourceId}:${source.documentId}${context.generation ? `:${context.generation}` : ""}`;
 }

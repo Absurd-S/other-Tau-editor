@@ -11,6 +11,7 @@ import {
 import { canonicalJson, type HistoryResourceSet } from "@tau/db-schema/replication";
 
 export interface HistoryResourceCandidate {
+  resourceTarget?: string;
   phase: "prepared" | "pending" | "migration-required";
   ready: boolean;
   chain: (Omit<HistoryResourceVersion, "state"> & { state: string | null })[];
@@ -53,8 +54,17 @@ export async function calculateHistoryResourceCandidate(
   const target = chain.at(-1);
   if (!target) throw new Error("CONTENT_HISTORY_CONFLICT: 资源候选缺少原历史");
   if (!(target.retired === 1 && target.state === null)) {
-    const versions = new Map(chain.map(version => [version.id, version])),
+    const versions = new Map(chain.map(version => [version.id, version]));
+    let expected: HistoryResourceVersion[];
+    try {
       expected = historyResourceChain(target, id => versions.get(id));
+    } catch (error) {
+      if (error instanceof HistoryBaselineRequired) throw error;
+      throw new Error(
+        "HISTORY_REPLAY_INVALID: " + (error instanceof Error ? error.message : "历史链校验失败"),
+        { cause: error }
+      );
+    }
     if (
       versions.size !== chain.length ||
       canonicalJson(expected.map(v => v.id)) !== canonicalJson(chain.map(v => v.id))
@@ -66,11 +76,18 @@ export async function calculateHistoryResourceCandidate(
     check();
     return Array.from(value, byte => byte.toString(16).padStart(2, "0")).join("");
   };
-  const computed = historyResourceValue(
-    target,
-    () => replayHistoryResourceChain(target, chain),
-    digest
-  );
+  let computed;
+  try {
+    computed = historyResourceValue(
+      target,
+      () => replayHistoryResourceChain(target, chain),
+      digest
+    );
+  } catch (error) {
+    // 回放和资源契约校验只依赖原件；异步摘要失败仍交给调度器退避。
+    if (error instanceof Error && "historyIndex" in error) throw error;
+    throw new Error("HISTORY_REPLAY_INVALID: 历史资源校验失败", { cause: error });
+  }
   const [payloadHash, stateHash, unresolved, proof] = await Promise.all([
     computed.payloadHash,
     computed.stateHash,
@@ -90,39 +107,93 @@ export async function calculateHistoryResourceCandidate(
   };
 }
 
+export interface HistoryResourceMetrics {
+  resourceTarget?: string;
+  stage?: "read" | "baseline" | "replay" | "commit";
+  versions: number;
+  bytes: number;
+  readMs: number;
+  replayMs: number;
+  commitMs: number;
+}
+
+export type HistoryCalculator = typeof calculateHistoryResourceCandidate;
+
 /** 有界处理持久缺口；丢确认可重读，旧原件和旧路径不被改写。 */
 export async function prepareHistoryResources(
   access: {
     read(includeBaseline?: boolean): Promise<HistoryResourceCandidate>;
     commit(value: HistoryResourceCommit, includeBaseline?: boolean): Promise<void>;
     check(): void;
+    calculate?: HistoryCalculator;
+    metrics?: HistoryResourceMetrics;
   },
   limit = 4
 ): Promise<boolean> {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 16)
     throw new Error("历史资源准备批次超过预算");
+  const metrics = access.metrics;
+  const measure = async <T>(
+    stage: NonNullable<HistoryResourceMetrics["stage"]>,
+    run: () => Promise<T>
+  ) => {
+    if (metrics) metrics.stage = stage;
+    const start = performance.now();
+    try {
+      const result = await run();
+      access.check();
+      return result;
+    } finally {
+      if (metrics) {
+        const field = stage === "commit" ? "commitMs" : stage === "replay" ? "replayMs" : "readMs";
+        metrics[field] += Math.round(performance.now() - start);
+      }
+    }
+  };
+  const calculate = (candidate: HistoryResourceCandidate) => {
+    if (metrics) {
+      metrics.versions += candidate.chain.length;
+      for (const { state } of candidate.chain) {
+        if (state)
+          metrics.bytes +=
+            (state.length / 4) * 3 - (state.endsWith("==") ? 2 : state.endsWith("=") ? 1 : 0);
+      }
+    }
+    return measure("replay", () =>
+      (access.calculate ?? calculateHistoryResourceCandidate)(candidate, access.check)
+    );
+  };
   for (let index = 0; index <= limit; index++) {
     access.check();
-    const candidate = await access.read();
-    access.check();
+    if (metrics) metrics.resourceTarget = undefined;
+    const candidate = await measure("read", () => access.read());
+    if (metrics) metrics.resourceTarget = candidate.resourceTarget;
     if (candidate.ready) return true;
     if (!candidate.chain.length || index === limit) return false;
     let value: HistoryResourceCommit;
     let includeBaseline = false;
     try {
-      value = await calculateHistoryResourceCandidate(candidate, access.check);
+      value = await calculate(candidate);
     } catch (error) {
       if (!(error instanceof HistoryBaselineRequired)) throw error;
       access.check();
       includeBaseline = true;
-      const extended = await access.read(true);
-      if (extended.chain.at(-1)?.id !== candidate.chain.at(-1)?.id)
+      const extended = await measure("baseline", () => access.read(true));
+      if (
+        extended.chain.at(-1)?.id !== candidate.chain.at(-1)?.id ||
+        extended.resourceTarget !== candidate.resourceTarget
+      )
         throw new Error("CONTENT_HISTORY_CONFLICT: 追溯基线时目标版本已变化");
-      value = await calculateHistoryResourceCandidate(extended, access.check);
+      try {
+        value = await calculate(extended);
+      } catch (error) {
+        if (error instanceof HistoryBaselineRequired)
+          throw new Error("HISTORY_DEPENDENCY_MISSING: 追溯后仍缺少原始基线", { cause: error });
+        throw error;
+      }
     }
     access.check();
-    await access.commit(value, includeBaseline);
-    access.check();
+    await measure("commit", () => access.commit(value, includeBaseline));
   }
   return false;
 }

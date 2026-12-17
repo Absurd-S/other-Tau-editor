@@ -149,6 +149,7 @@ fn capture_inner(
         }
         if let Some(payload) = publication {
             if !crate::history_preparation::attached_guard(&tx, payload, trace)? {
+                tx.rollback().map_err(|e| trace.sql(e))?;
                 return Ok(false);
             }
         }

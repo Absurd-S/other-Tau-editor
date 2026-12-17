@@ -3,6 +3,8 @@ import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
 import { subscribeContentUpdateAll } from "../features/cards/contentSyncBus";
 import { captureContentWriteContext } from "../services/content-write-context";
 import { startMobileReplicaBackground } from "../services/replica-background";
+import { observePreparationTasks } from "../utils/perf";
+import { subscribeReplicaCommits } from "../services/replica-notices";
 import { useMobilePlugins } from "./plugins/context";
 import {
   databaseReplacementState,
@@ -36,6 +38,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
     let worker: import("../services/content-preparation").LocalContentPreparation | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const earlyChanges = new Set<number>();
+    let stopNotices: (() => void) | undefined;
     let wake = false;
     let failureDelay = 0;
     let task: Promise<void> | undefined;
@@ -52,19 +55,29 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         check();
         const { LocalContentPreparation } = await import("../services/content-preparation");
         check();
-        worker ??= new LocalContentPreparation();
+        if (!worker) {
+          worker = new LocalContentPreparation();
+          void subscribeReplicaCommits(context, tables => worker?.historyChanged(tables))
+            .then(stop => {
+              if (disposed) stop();
+              else stopNotices = stop;
+            })
+            .catch(() => worker?.retryWithoutNotices());
+        }
         for (const id of earlyChanges) worker.changed(id);
         earlyChanges.clear();
-        const results = await worker.flush(context, check);
+        const finish = observePreparationTasks();
+        const results = await worker.flush(context, check).finally(finish);
         failureDelay = 0;
         const failed = results.filter(result => result.status === "failed");
         if (failed.length)
           console.warn("[local-content] 后台准备保留待处理项", {
             failures: failed.map(result => ({
               contentId: result.contentId,
-              step: result.trace.step,
-              documentHash: result.trace.documentHash,
-              retryMs: result.retryMs,
+              ...result.trace,
+              ...(result.retryMs === null
+                ? { waitingForChange: true }
+                : { retryMs: result.retryMs }),
               code: replicaDiagnosticError(new Error(result.error)),
             })),
           });
@@ -102,6 +115,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
       unsubscribe();
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", run);
+      stopNotices?.();
       worker?.stop();
     };
   }, [database, replacement.active, replacement.version]);

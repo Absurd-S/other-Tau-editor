@@ -2,7 +2,13 @@ import { beginStartupUpgrade, startupUpgrade } from "./replica-upgrade-progress"
 import { mediaSourceLocation } from "@tau/collaboration/replication";
 import type { TodoReminderAnchor } from "@tau/shared/reminders";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
-import type { ContentCacheReceipt, PreparationTrace } from "./content-history-preparation";
+import type {
+  ContentCacheReceipt,
+  HistoryPreparationHead,
+  HistoryPreparationMode,
+  PreparationTrace,
+  SavedHistoryHead,
+} from "./content-history-preparation";
 import type { PomodoroNoteRequest, PomodoroNotePage } from "@tau/db-schema/pomodoro";
 import {
   normalizeContentStateRead,
@@ -486,12 +492,19 @@ export async function settleOperationDailyCounts(
 
 export async function readContentPreparationPage(
   context: import("./content-write-context").ContentWriteContext,
-  options: { after?: number; limit?: number; pendingOnly?: boolean } = {},
+  options: {
+    after?: number;
+    limit?: number;
+    pendingOnly?: boolean;
+    resourceContentIds?: number[];
+    waitingResources?: Record<number, string>;
+  } = {},
   transport: ReplicaInvoke = trackedInvoke
 ) {
   assertContentWriteContext(context);
   const page = await transport<{
     contentIds: number[];
+    history: SavedHistoryHead[];
     after: number;
     hasMore: boolean;
     total?: number;
@@ -502,6 +515,8 @@ export async function readContentPreparationPage(
       after: options.after ?? 0,
       limit: options.limit ?? 8,
       pendingOnly: options.pendingOnly ?? true,
+      resourceContentIds: options.resourceContentIds,
+      waitingResources: options.waitingResources,
     },
   });
   assertContentWriteContext(context);
@@ -510,8 +525,11 @@ export async function readContentPreparationPage(
 
 export async function prepareContentHistory(
   context: ContentWriteContext,
-  detail: ContentDetailResponse,
-  trace?: PreparationTrace
+  detail: HistoryPreparationHead,
+  trace?: PreparationTrace,
+  mode: HistoryPreparationMode = "complete",
+  checkScope?: () => void,
+  calculate?: import("./content-history-resources").HistoryCalculator
 ) {
   assertContentWriteContext(context);
   const { prepareContentHistoryWithAccess } = await import("./content-history-preparation");
@@ -519,14 +537,19 @@ export async function prepareContentHistory(
     detail,
     context,
     {
+      calculate,
       readState: () => readContentState(detail, context),
       readCache: id => collabReadCache(id, { preserveCorrupt: true }),
       prepare: payload => trackedInvoke("prepare_content_history", { payload }),
       readResources: payload => trackedInvoke("read_content_history_resources", { payload }),
       commitResources: payload => trackedInvoke("commit_content_history_resources", { payload }),
-      check: () => assertContentWriteContext(context),
+      check: () => {
+        assertContentWriteContext(context);
+        checkScope?.();
+      },
     },
-    trace
+    trace,
+    mode
   );
 }
 
@@ -584,7 +607,7 @@ export async function resolveLibraryResource(
 }
 
 export async function readContentState(
-  detail: ContentDetailResponse,
+  detail: HistoryPreparationHead,
   writeContext?: ContentWriteContext
 ) {
   const context = writeContext ?? (await captureContentWriteContext());

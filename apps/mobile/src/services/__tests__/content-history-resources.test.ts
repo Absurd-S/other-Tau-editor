@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { createHash } from "node:crypto";
 import { createNodeDocument, NodeTree, bytesToBase64 } from "@tau/collaboration";
@@ -244,6 +244,35 @@ it("浏览器历史回放包含删除节点的资源，旧路径仅记录摘要�
   await expect(calculateHistoryResourceCandidate(cycle, () => undefined)).rejects.toThrow("循环");
 });
 
+it("工作线程区分原件资源校验失败与可重试的摘要故障", async () => {
+  const f = await sample();
+  const replies: unknown[] = [];
+  const port = {
+    postMessage: (reply: unknown) => replies.push(reply),
+    onmessage: vi.fn<(event: { data: HistoryResourceCandidate }) => Promise<void>>(),
+  };
+  vi.stubGlobal("self", port);
+  const doc = new Y.Doc({ gc: false });
+  try {
+    await import("../history-replay.worker");
+    Y.applyUpdate(doc, f.state);
+    doc.getMap("meta").set("bannerBg", "tau-resource:broken");
+    const broken = structuredClone(f.candidate);
+    broken.chain[0].state = bytesToBase64(Y.encodeStateAsUpdate(doc));
+    await port.onmessage({ data: broken });
+    vi.spyOn(crypto.subtle, "digest").mockRejectedValueOnce(new Error("digest unavailable"));
+    await port.onmessage({ data: f.candidate });
+    expect(replies).toEqual([
+      { error: "HISTORY_REPLAY_INVALID" },
+      { error: "HISTORY_WORKER_FAILED" },
+    ]);
+  } finally {
+    doc.destroy();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("提交丢确认后从持久缺口继续，换代和未封口版本不会继续提交", async () => {
   const f = await sample();
   let saved = false,
@@ -316,7 +345,23 @@ it("已归档正文仍等待资源依据，重试后才报告历史准备完成"
     prepared: false,
   });
   available = true;
-  expect(await prepareContentHistoryWithAccess(detail, context, access)).toEqual({
+  const unexpected = async (): Promise<never> => {
+    throw new Error("清单重试不能重新装载或归档正文");
+  };
+  expect(
+    await prepareContentHistoryWithAccess(
+      detail,
+      context,
+      {
+        ...access,
+        readState: unexpected,
+        readCache: unexpected,
+        prepare: unexpected,
+      },
+      undefined,
+      "resources"
+    )
+  ).toEqual({
     phase: "prepared",
     prepared: true,
   });

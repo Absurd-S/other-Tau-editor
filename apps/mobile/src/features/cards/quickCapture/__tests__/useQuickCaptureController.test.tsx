@@ -261,7 +261,9 @@ it("真实本机正文绑定续写和拆段时保留原身份，并为新段落�
   vi.mocked(useLocalContentDocument).mockImplementation(actualLocalDocument.default);
   const native = localContentNative();
   await native.read(detail);
-  vi.mocked(tauri.readContentState).mockImplementation(native.read);
+  vi.mocked(tauri.readContentState).mockImplementation(async head =>
+    native.read(await native.load(head.contentId))
+  );
   vi.mocked(tauri.getContentDetail).mockImplementation(native.load);
   vi.mocked(tauri.updateContent).mockImplementation(async value => {
     if (!value.snapshot) throw new Error("正文缺少冻结候选");
